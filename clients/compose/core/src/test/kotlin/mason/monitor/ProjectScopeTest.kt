@@ -44,4 +44,38 @@ class ProjectScopeTest {
         m.apply(View(landing = LandingView(project = "", queue = listOf(TaskRow(id = 9)))))
         assertNull(m.landing)
     }
+
+    @Test fun aMissingViewIsHiddenThenLoadingThenSlowUntilTheNewOneArrives() {
+        var time = 1_000_000L
+        val m = MonitorModel(now = { time })
+        m.connected = true
+        m.go(Page.Landing)
+        val old = View(landing = LandingView(project = ""))
+        m.apply(old)
+        assertNull(m.loadState(AwaitedView.Landing))
+        time += 60_000
+        m.project = "b"
+        assertEquals(ViewLoadState.Hidden, m.loadState(AwaitedView.Landing))
+        time += 999
+        assertEquals(ViewLoadState.Hidden, m.loadState(AwaitedView.Landing))
+        time += 1
+        assertEquals(ViewLoadState.Loading, m.loadState(AwaitedView.Landing))
+        assertEquals("Loading Landing for b…", m.loadingText(AwaitedView.Landing))
+        assertNull(m.slowText(AwaitedView.Landing))
+        time += 9_000
+        assertEquals(ViewLoadState.Slow, m.loadState(AwaitedView.Landing))
+        assertEquals("10 s, masond is slow to answer", m.slowText(AwaitedView.Landing))
+        m.connected = false
+        assertEquals(ViewLoadState.Loading, m.loadState(AwaitedView.Landing))
+        m.connected = true
+        // A late view of the old project does not end it.
+        m.apply(old)
+        assertEquals(ViewLoadState.Slow, m.loadState(AwaitedView.Landing))
+        m.apply(View(landing = LandingView(project = "b")))
+        assertNull(m.loadState(AwaitedView.Landing))
+        assertEquals(ViewLoadState.Slow, m.loadState(AwaitedView.Sidebar))
+        // A new connection asks again for what is still missing.
+        m.apply(ServerMessage(welcome = Welcome()))
+        assertEquals(ViewLoadState.Hidden, m.loadState(AwaitedView.Sidebar))
+    }
 }

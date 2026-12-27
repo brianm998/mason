@@ -507,6 +507,8 @@ fun TaskGraphPage(model: MonitorModel) {
                     Text("${g.hidden_history} older failed tasks not shown", style = theme.small(),
                         modifier = Modifier.testTag("graph:hidden"))
                 }
+            } else if (g == null) {
+                ViewLoading(model, AwaitedView.TaskGraph)
             } else {
                 Text("Nothing to show", style = theme.body(color = theme.muted), modifier = Modifier.testTag("graph:empty"))
             }
@@ -531,7 +533,11 @@ internal const val MINI_GRAPH_HEIGHT = 180
 internal fun MiniTaskGraph(model: MonitorModel) {
     val theme = LocalTheme.current
     val g = model.taskGraph
-    if (g == null || (g.nodes.isEmpty() && g.landed_count == 0)) {
+    if (g == null) {
+        Box(Modifier.fillMaxWidth().testTag("home:graph-strip")) { ViewLoading(model, AwaitedView.TaskGraph) }
+        return
+    }
+    if (g.nodes.isEmpty() && g.landed_count == 0) {
         Text("Nothing to show", style = theme.small(), modifier = Modifier.fillMaxWidth().testTag("home:graph-strip"))
         return
     }

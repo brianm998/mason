@@ -127,4 +127,17 @@ class HomePageTest {
         assertEquals(TaskCardSize.M, model.taskCardSize(TaskCardGrid.sectionView("developing"), fallback = TaskCardGrid.SECTION_DEFAULT))
         assertEquals(TaskCardSize.S, model.taskCardSize(TaskCardGrid.homeView("testing"), fallback = TaskCardGrid.HOME_DEFAULT))
     }
+
+    /** #4214: nothing is called empty before the landing view arrived. */
+    @Test fun aMissingLandingViewLoadsAndIsNotCalledEmpty() = runComposeUiTest {
+        var time = 1_000_000L
+        val model = MonitorModel(now = { time })
+        time += 2_000
+        setContent { CompositionLocalProvider(LocalTheme provides theme) { MainPane(model) } }
+        onNodeWithTag("loading:landing").assertExists()
+        onNodeWithText("Nothing is landing.").assertDoesNotExist()
+        model.apply(View(landing = LandingView()))
+        onNodeWithTag("loading:landing").assertDoesNotExist()
+        onNodeWithText("Nothing is landing.").assertExists()
+    }
 }

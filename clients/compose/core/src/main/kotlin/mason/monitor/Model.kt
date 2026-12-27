@@ -15,7 +15,11 @@ import kotlin.math.roundToInt
  * and sends commands; it never re-derives pipeline rules: counts, sorting, allowed
  * actions and waiting text all arrive from the daemon.
  */
-class MonitorModel(private val prefs: Preferences = MemoryPreferences()) {
+class MonitorModel(
+    private val prefs: Preferences = MemoryPreferences(),
+    /** The clock the loading states are measured by, ms (task #4214). */
+    internal val now: () -> Long = System::currentTimeMillis,
+) {
     // From the daemon.
     private var headerState by mutableStateOf<HeaderView?>(null)
     var header: HeaderView?
@@ -468,6 +472,7 @@ class MonitorModel(private val prefs: Preferences = MemoryPreferences()) {
         timelineSpanMs = ms
         prefs.setDouble(KEY_TIMELINE_SPAN, ms.toDouble())
         timeline = null
+        noteAwaited()
         subscribe?.invoke()
     }
     fun toggleTimelineState(state: String) {
@@ -631,6 +636,7 @@ class MonitorModel(private val prefs: Preferences = MemoryPreferences()) {
         history = f(history, liveScroll)
         if (history.visit != before) liveScroll = history.restore
         if (page != Page.Landing) landingFocus = null
+        noteAwaited()
         subscribe?.invoke()
     }
 
@@ -688,6 +694,7 @@ class MonitorModel(private val prefs: Preferences = MemoryPreferences()) {
         if (by !in DownloadsRules.UNITS || by == downloadsBy) return
         downloadsBy = by
         downloads = null
+        noteAwaited()
         subscribe?.invoke()
     }
     /** Show or hide the releases that are no train's or version's, and ask the daemon. */
@@ -695,6 +702,7 @@ class MonitorModel(private val prefs: Preferences = MemoryPreferences()) {
         if (on == downloadsOther) return
         downloadsOther = on
         downloads = null
+        noteAwaited()
         subscribe?.invoke()
     }
     /** Pick the disk graph's span and ask the daemon for that range. */
@@ -2242,6 +2250,9 @@ class MonitorModel(private val prefs: Preferences = MemoryPreferences()) {
                 "This monitor speaks protocol $PROTOCOL, but the daemon needs ${w.min_protocol} or newer. Update the monitor; until then it can only look."
             else null
             chatReconnected()
+            // What is still missing is asked for again on this connection.
+            awaitedSince = emptyMap()
+            noteAwaited()
         }
         m.snapshot?.let { s ->
             lastSeq = max(lastSeq, s.seq)
@@ -2366,6 +2377,8 @@ class MonitorModel(private val prefs: Preferences = MemoryPreferences()) {
         taskGraph = null
         landed = null
         timeline = null
+        awaitedSince = emptyMap()
+        noteAwaited()
     }
 
     /** The project a view was computed for, when it is one of the project-scoped views. */
@@ -2424,6 +2437,7 @@ class MonitorModel(private val prefs: Preferences = MemoryPreferences()) {
         v.release?.let { x -> (page as? Page.Release)?.takeIf { it.id == x.id }?.let { if (releaseBuild != x) releaseBuild = x } }
         v.usage?.let { usage = it; settleAfterView(usage = true) }
         v.editor?.let { editor = it }
+        if (awaitedSince.isNotEmpty()) noteArrived()
     }
 
     /** The HTTP status the daemon refused this monitor with (401/403/426), or null: it answered, so it is not down. */
@@ -2479,6 +2493,12 @@ class MonitorModel(private val prefs: Preferences = MemoryPreferences()) {
         markPendingNotSent()
         announcer.connectionLost(nowMs)
     }
+
+    /** When each subscribed view that is not held was first asked for. Declared last with its
+     *  `init`, which reads the page and the views above. */
+    internal var awaitedSince by mutableStateOf(mapOf<AwaitedView, Long>())
+
+    init { noteAwaited() }
 
     companion object {
         /** A refusal about this client itself: a missing secret, a forbidden origin, a protocol too old. */
