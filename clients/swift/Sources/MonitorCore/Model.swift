@@ -102,6 +102,12 @@ public final class MonitorModel {
     /// sidebar or release trains after a reconnect or a project change, and what changed while
     /// the window was hidden. Unlike `sidebarEpoch` it does not say which connection.
     public private(set) var sidebarListEpoch: UInt64 = 0
+    /// Counts the headers whose banners are placed without motion (#3775): the first one after a
+    /// reconnect or a project change, and one that arrived while the window was hidden.
+    public private(set) var bannerEpoch: UInt64 = 0
+    @ObservationIgnored private var headerWelcome: UInt64 = 0
+    /// The next header is the first of its project.
+    @ObservationIgnored private var headerIsFresh = false
     @ObservationIgnored private var sidebarListWelcome: UInt64 = 0
     @ObservationIgnored private var releasesWelcome: UInt64 = 0
     /// The release trains of the current project (#1691); the sidebar block and the Releases page read it.
@@ -607,6 +613,7 @@ public final class MonitorModel {
         sidebar = nil
         heldSidebar = nil
         heldHeader = nil
+        headerIsFresh = true
         home = nil
         landing = nil
         landed = nil
@@ -2019,7 +2026,13 @@ public final class MonitorModel {
     var liveSidebar: SidebarView? { heldSidebar ?? sidebar }
 
     private func publishHeld() {
-        if let h = heldHeader { heldHeader = nil; if header != h { header = h } }
+        if let h = heldHeader {
+            heldHeader = nil
+            if header != h {
+                bannerEpoch &+= 1
+                header = h
+            }
+        }
         if let x = heldSidebar {
             heldSidebar = nil
             if sidebarEpoch != heldSidebarEpoch { sidebarEpoch = heldSidebarEpoch }
@@ -2219,9 +2232,15 @@ public final class MonitorModel {
         if let p = Self.scope(of: v), p != project { return }
         switch v.body {
         case .header(let x)?:
+            let firstHeader = header == nil || headerWelcome != welcomes || headerIsFresh
+            headerWelcome = welcomes
+            headerIsFresh = false
             if visible {
                 heldHeader = nil
-                if header != x { header = x }
+                if header != x {
+                    if firstHeader { bannerEpoch &+= 1 }
+                    header = x
+                }
             } else {
                 heldHeader = x
             }
