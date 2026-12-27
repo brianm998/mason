@@ -2432,20 +2432,23 @@ pub fn session_for(d: &Daemon, task: TaskId) -> Result<Value, String> {
         })
         .collect();
     hosts.sort_by_key(|(r, _)| *r);
+    // The account the task's sessions use, which a move may have changed from the project's.
+    let account = d.account_of_task(t);
+    let acct = d.accounts.iter().find(|a| a.name == account);
+    let agent_provider = acct.map_or_else(|| p.agent().provider, |a| a.adapter);
+    let desc = crate::adapter_registry::desc(agent_provider);
+    // The newest run of this provider: another's parser finds no id in the journal.
     let session = hosts.iter().rev().find_map(|(_, h)| {
         let raw = std::fs::read_to_string(h.info.dir.join("journal")).ok()?;
-        raw.lines().rev().find_map(|l| {
-            serde_json::from_str::<Value>(l)
-                .ok()
-                .and_then(|v| v["session_id"].as_str().map(String::from))
-        })
+        mason_adapters::claude::session_id_in(desc.dialect, &raw)
     });
     let running = w.open_run(task).is_some_and(|r| d.has_job(r));
-    let agent = p.agent();
-    let desc = crate::adapter_registry::desc(agent.provider);
-    let (provider, bin) = (desc.name, (desc.bin)(p));
+    let provider = desc.name;
+    // The binary a step would start: one borrowed from another project, else the project's own.
+    let bin = crate::agentbin::borrowed(d, t.project, agent_provider).or_else(|| (desc.bin)(p));
     let bin = bin.unwrap_or_else(|| std::path::PathBuf::from(provider));
     let argv = resume_argv(provider, &bin.display().to_string(), session.as_deref());
+    let missing = acct.map_or_else(Vec::new, |a| unset_environment(p, a));
     Ok(json!({
         "worktree": p.worktree(&d.cfg, task.0).display().to_string(),
         "branch": p.branch(task.0),
@@ -2456,8 +2459,40 @@ pub fn session_for(d: &Daemon, task: TaskId) -> Result<Value, String> {
         // The exact command to run in the worktree: a resume when there is a
         // session id, else a fresh session of the same provider.
         "argv": argv,
+        // What a step's environment has that the owner's shell may not: names only.
+        "missing": missing,
         "claude": p.claude_bin.as_ref().map(|b| b.display().to_string()),
     }))
+}
+
+/// What a session of this account is started with that `argv` run by hand lacks. It names
+/// variables and files and never their values, which may be secrets.
+fn unset_environment(
+    p: &crate::config::ProjectCfg,
+    a: &crate::providers::Account,
+) -> Vec<String> {
+    let desc = crate::adapter_registry::desc(a.adapter);
+    let (env_file, api_key_only) = a.session_env();
+    let mut out = vec![];
+    if let Some(f) = env_file {
+        out.push(format!("the lines of {}", f.display()));
+    }
+    if api_key_only {
+        out.push("ANTHROPIC_API_KEY".to_string());
+    }
+    if a.endpoint.is_some() || a.node.is_some() {
+        out.push(desc.endpoint_env.to_string());
+    }
+    // Where the CLI keeps its sessions, when the project moves it.
+    let home = match desc.name {
+        "claude" => "CLAUDE_CONFIG_DIR",
+        "codex" => "CODEX_HOME",
+        _ => "",
+    };
+    if p.agent_env.iter().any(|(k, _)| k == home) {
+        out.push(home.to_string());
+    }
+    out
 }
 
 /// The command that resumes `session` (or starts a fresh session when none) for a provider.

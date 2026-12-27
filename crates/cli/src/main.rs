@@ -440,6 +440,18 @@ fn run_session(s: &Value) -> i32 {
         Some(i) => println!("Resuming the {provider} session {i} in {wt}"),
         None => println!("No session to resume; starting a fresh {provider} one in {wt}"),
     }
+    let missing: Vec<&str> = s["missing"]
+        .as_array()
+        .into_iter()
+        .flatten()
+        .filter_map(|x| x.as_str())
+        .collect();
+    if !missing.is_empty() {
+        println!(
+            "A step's {provider} session also has these, which this shell may not: {}",
+            missing.join(", ")
+        );
+    }
     let mut cmd = std::process::Command::new(&argv[0]);
     cmd.args(&argv[1..]).current_dir(&wt);
     match cmd.status() {

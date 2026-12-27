@@ -13,6 +13,7 @@ use crate::config::{ProjectCfg, Provider};
 use crate::providers::{Billing, Tier, Where};
 use mason_adapter_api::editcheck::EditCheck;
 use mason_adapter_api::AgentAdapter;
+use mason_adapters::claude::Dialect;
 use mason_adapters::{hosted::HostLaunch, sandbox::SandboxPolicy, skills::Skills};
 use std::path::PathBuf;
 use std::sync::Arc;
@@ -56,6 +57,8 @@ pub struct AdapterDesc {
     pub billing: &'static [Billing],
     /// Does the adapter load skills (so the daemon reads them from the base commit for it)?
     pub skills: bool,
+    /// Which parser reads the CLI's output, its session id included.
+    pub dialect: Dialect,
     /// The CLI path the project sets, if it does.
     pub bin: fn(&ProjectCfg) -> Option<PathBuf>,
     /// The efforts the CLI accepts.
@@ -185,6 +188,7 @@ pub static ADAPTERS: &[AdapterDesc] = &[
             Billing::Api,
         ],
         skills: true,
+        dialect: Dialect::Claude,
         bin: claude_bin,
         effort_levels: || {
             mason_adapters::claude::EFFORT_LEVELS
@@ -213,6 +217,7 @@ pub static ADAPTERS: &[AdapterDesc] = &[
             Billing::Api,
         ],
         skills: false,
+        dialect: Dialect::Codex,
         bin: codex_bin,
         effort_levels: || {
             mason_adapters::codex::EFFORT_LEVELS
@@ -239,6 +244,7 @@ pub static ADAPTERS: &[AdapterDesc] = &[
         default_host: "cloudcode-pa.googleapis.com",
         billing: &[Billing::Free],
         skills: false,
+        dialect: Dialect::Antigravity,
         bin: agy_bin,
         effort_levels: || {
             mason_adapters::antigravity::EFFORT_LEVELS
@@ -267,6 +273,7 @@ pub static ADAPTERS: &[AdapterDesc] = &[
         default_host: "opencode.ai",
         billing: &[Billing::Free, Billing::Credits, Billing::Api],
         skills: false,
+        dialect: Dialect::Opencode,
         bin: opencode_bin,
         effort_levels: || {
             mason_adapters::opencode::EFFORT_LEVELS
@@ -297,6 +304,7 @@ pub static ADAPTERS: &[AdapterDesc] = &[
         default_host: "api.githubcopilot.com",
         billing: &[Billing::Free],
         skills: false,
+        dialect: Dialect::Copilot,
         bin: copilot_bin,
         effort_levels: || {
             mason_adapters::copilot::EFFORT_LEVELS

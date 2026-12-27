@@ -1398,6 +1398,20 @@ pub fn happy_script() -> Value {
     json!({"steps": {"explore": [explore_turn()], "develop": [develop_turn()]}})
 }
 
+/// The record of a finished step host of `task`'s run `run`, whose CLI wrote `journal`.
+pub fn finished_host(d: &Daemon, task: TaskId, run: u64, journal: &str) {
+    let id = format!("t{}r{run}", task.0);
+    let dir = d.cfg.hosts_dir().join(&id);
+    std::fs::create_dir_all(&dir).unwrap();
+    let kv = format!(
+        "id={id}\nhost_pid=0\nchild_pid=0\nsock={}\nstarted_ms=0\nheartbeat_ms=0\n",
+        dir.join("sock").display()
+    );
+    std::fs::write(dir.join("host.kv"), kv).unwrap();
+    std::fs::write(dir.join("exit.kv"), "code=0\n").unwrap();
+    std::fs::write(dir.join("journal"), journal).unwrap();
+}
+
 /// A path in the temporary directory that no other test has. The clock is no part of it: macOS
 /// counts whole microseconds, so two tests that started together shared one directory.
 pub fn outside_path(name: &str) -> PathBuf {

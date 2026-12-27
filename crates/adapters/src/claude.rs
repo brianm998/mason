@@ -1478,6 +1478,16 @@ pub fn usage_from_limit_info(i: &Value) -> UsageSnapshot {
     }
 }
 
+/// The session id the output of a `dialect` CLI names (a Codex thread id), read by that CLI's
+/// own parser. `None` when the output is another CLI's, or names none. It stops at the first one.
+pub fn session_id_in(dialect: Dialect, output: &str) -> Option<String> {
+    let mut st = ParseState::new(dialect);
+    output.lines().find_map(|line| {
+        parse_line(line, &mut st);
+        st.session_id.clone()
+    })
+}
+
 /// Parse one `stream-json` line. Unknown or malformed lines yield nothing.
 pub fn parse_line(line: &str, st: &mut ParseState) -> Vec<AgentEvent> {
     match st.dialect {
