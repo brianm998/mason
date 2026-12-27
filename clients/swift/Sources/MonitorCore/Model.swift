@@ -92,7 +92,10 @@ public final class MonitorModel {
     /// Which connection `taskGraph` came over (#3762): it changes with the first graph after a
     /// reconnect, which the graph places without motion.
     public private(set) var taskGraphEpoch: UInt64 = 0
-    @ObservationIgnored private var welcomes: UInt64 = 0
+    @ObservationIgnored private(set) var welcomes: UInt64 = 0
+    /// Which connection `landing` came over (#3771): it changes with the first landing view after
+    /// a reconnect, which the Landing page places without motion.
+    public private(set) var landingEpoch: UInt64 = 0
     /// Which connection `home` and `sidebar` came over (#3769): each changes with its first view
     /// after a reconnect, which the card grids place without motion.
     public private(set) var homeEpoch: UInt64 = 0
@@ -643,6 +646,8 @@ public final class MonitorModel {
     private var overrides: [String: Bool] = [:]
     /// Where the sidebar should scroll to (a tile was clicked).
     public var scrollTarget: String?
+    /// The click that set `scrollTarget` also opened a section, so its rows are still to be laid out.
+    @ObservationIgnored public private(set) var scrollTargetUnfolds = false
     public var lastResult: String?
     /// What the last Skip testing click did ("Skipped testing for 4 tasks", "Nothing to skip: ..."),
     /// kept apart from `lastResult` so the daemon's next ok result does not wipe it.
@@ -1037,6 +1042,7 @@ public final class MonitorModel {
     /// that has tasks.
     public func reveal(state: String) {
         let secs = tileSections(state)
+        scrollTargetUnfolds = secs.contains { !isExpanded($0) }
         for s in secs where s.state != state { setExpanded(s.state, true) }
         setExpanded(state, true)
         showSidebar()
@@ -2129,6 +2135,7 @@ public final class MonitorModel {
         if let x = heldSidebar {
             heldSidebar = nil
             if sidebarEpoch != heldSidebarEpoch { sidebarEpoch = heldSidebarEpoch }
+            progress.note(ProgressStamp(welcome: heldSidebarEpoch, project: x.project))
             if sidebar != x {
                 sidebarListEpoch &+= 1
                 sidebar = x
@@ -2348,6 +2355,7 @@ public final class MonitorModel {
             if visible {
                 heldSidebar = nil
                 if sidebarEpoch != welcomes { sidebarEpoch = welcomes }
+                progress.note(ProgressStamp(welcome: welcomes, project: x.project))
                 if sidebar != x {
                     if firstList { sidebarListEpoch &+= 1 }
                     sidebar = x
@@ -2369,13 +2377,16 @@ public final class MonitorModel {
         case .taskDetail(let x)?:
             // A different task's page starts its log over; the same task's view carries the tail again.
             progress.resetDetail()
+            progress.detail.note(ProgressStamp(welcome: welcomes, project: project))
             if taskDetail != x { taskDetail = x }
             var lines = x.logTail.split(separator: "\n", omittingEmptySubsequences: false).map(String.init)
             if lines.last == "" { lines.removeLast() }
             lines = Array(lines.suffix(Self.logKeep))
             if liveLog != lines { liveLog = lines }
             settleAfterView()
-        case .landing(let x)?: if landing != x { landing = x }
+        case .landing(let x)?:
+            if landingEpoch != welcomes { landingEpoch = welcomes }
+            if landing != x { landing = x }
         case .landed(let x)?: if landed != x { landed = x }
         case .projects(let x)?:
             if projectCards != x { projectCards = x }
