@@ -1791,6 +1791,18 @@ pub fn wait_state_settled(
     });
 }
 
+/// Nothing the daemon does by itself will run failed task `t` again, so what a test reads of
+/// it holds. With diagnoses on (the default) a recovery session starts as soon as a task
+/// fails; the scripted agent has no turn for it, and a session with no verdict retries the
+/// task from develop, so a test that looks late reads the retry's failure and counts
+/// (s1187). Such a test sets `diagnose = false` in the project.
+pub fn assert_stays_failed(d: &Arc<Daemon>, t: TaskId) {
+    assert_eq!(
+        mason_daemon::diagnose::start(d, t, StepRunId(0), false),
+        Err("the project has diagnoses off".to_string())
+    );
+}
+
 // ---- running the real binaries ----
 
 use std::process::{Child, Command, Output, Stdio};
