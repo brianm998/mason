@@ -17,6 +17,10 @@ fn a_late_row_carries_the_worst_stall() {
     let rows = d.store.health_since(&["late"], 0).unwrap();
     let (count, worst, work) = health::parse_late_detail(&rows.last().unwrap().detail);
     assert_eq!((count, worst, work.as_str()), (3, 900, "disk-probe"));
+    // The worst stall (900 ms) came after the first record had taken the mark.
+    let (load, marks) = health::parse_late_context(&rows.last().unwrap().detail);
+    assert_eq!(load.is_some(), cfg!(unix));
+    assert!(marks.is_empty(), "{marks:?}");
     health::note_late_loop(&d, 2_000);
     assert_eq!(d.store.health_since(&["late"], 0).unwrap().len(), rows.len());
 }
@@ -24,4 +28,23 @@ fn a_late_row_carries_the_worst_stall() {
 #[test]
 fn a_bare_count_row_reads_as_worst_zero() {
     assert_eq!(health::parse_late_detail("2"), (2, 0, "none".to_string()));
+}
+
+#[test]
+fn a_late_row_carries_the_load_and_the_marks_of_its_stall() {
+    let (_s, d, _t, _g) = crate::health::world(json!([]));
+    d.mark_work("disk-probe");
+    d.mark_work("disk-probe");
+    d.mark_work("GET /api/tasks");
+    d.record_stall(Duration::from_millis(900));
+    health::note_late_loop(&d, 1_000);
+    let rows = d.store.health_since(&["late"], 0).unwrap();
+    let (_, marks) = health::parse_late_context(&rows.last().unwrap().detail);
+    assert_eq!(marks, ["disk-probe", "GET_/api/tasks"]);
+    let row = health::late_detail(1, 5, "x", Some(100), &["a", "b c"]);
+    assert_eq!(
+        health::parse_late_context(&row),
+        (Some(100), vec!["a".to_string(), "b_c".to_string()])
+    );
+    assert_eq!(health::parse_late_context("2"), (None, vec![]));
 }
