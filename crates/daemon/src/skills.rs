@@ -23,16 +23,7 @@ fn valid_name(s: &str) -> bool {
 }
 
 fn git_bytes(repo: &Path, args: &[&str]) -> Result<Vec<u8>, String> {
-    let o = mason_landing::git::command_in(repo)
-        .args(args)
-        .current_dir(repo)
-        .output()
-        .map_err(|e| e.to_string())?;
-    if o.status.success() {
-        Ok(o.stdout)
-    } else {
-        Err(String::from_utf8_lossy(&o.stderr).trim().to_string())
-    }
+    mason_landing::git::run_bytes(repo, args).map_err(|e| e.stderr.trim().to_string())
 }
 
 fn try_load(p: &ProjectCfg) -> Result<Vec<SkillFile>, String> {

@@ -1022,6 +1022,10 @@ struct ProjectLandingCard: View {
                     .fixedSize(horizontal: false, vertical: true)
                     .accessibilityIdentifier("landing-drain:\(card.project)")
             }
+            if let red = LandingCards.developRed(card) {
+                LinkedText(model: model, text: red, color: theme.attention)
+                    .accessibilityIdentifier("landing-base-red:\(card.project)")
+            }
             ForEach(card.freezes, id: \.project) { f in
                 VStack(alignment: .leading, spacing: theme.spacingSmall) {
                     LinkedText(model: model, text: "Frozen: \(f.reason)", color: theme.attention)

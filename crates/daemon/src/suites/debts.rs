@@ -2775,6 +2775,7 @@ fn pay_inner(
         stop: Some(yield_flag.clone()),
         own_files: vec![],
         rerun_on: Default::default(),
+        cut: Default::default(),
         cover: Cover {
             giver: lease.as_ref().map(|l| l.giver()),
             runners: lease.as_ref().and_then(|l| l.granted_runners()),
