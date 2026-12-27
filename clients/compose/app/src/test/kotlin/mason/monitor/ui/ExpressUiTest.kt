@@ -39,7 +39,7 @@ class ExpressUiTest {
     @Test fun cardRendersOneExpressButtonThatOpensTheDialog() = runComposeUiTest {
         val m = MonitorModel().also { it.connected = true; it.isOwner = true }
         m.apply(View(landing = LandingView(cards = listOf(ProjectLanding(project = "mason")))))
-        setContent { CompositionLocalProvider(LocalTheme provides Theme(false, 1.0)) { ExpressButton(m, "mason"); TestingPauseHost(m) } }
+        setContent { CompositionLocalProvider(LocalTheme provides Theme(false, 1.0)) { ExpressButton(m, "mason"); ExpressHost(m) } }
         onNodeWithTag("express:mason").performClick()
         assertEquals("mason", m.expressAsk?.project)
         onNodeWithTag("express:dialog").assertIsDisplayed()

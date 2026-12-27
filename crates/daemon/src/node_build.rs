@@ -707,6 +707,8 @@ fn update_build_body(
             "command": "true",
             "build": job.build,
             "results_file": job.results.join(" "),
+            // The commit a runtime build stamps into `--version`.
+            "env": {"MASON_BUILD_SHA": job.sha},
         },
         "limit_s": job.limit_s, "lease_s": lease_s,
     })
@@ -1210,5 +1212,7 @@ mod tests {
         let req = crate::node_run::StartReq::parse(&body).expect("the node takes the body");
         assert_eq!(req.id, id.as_str());
         assert_eq!(req.project, "mason");
+        let commit = ("MASON_BUILD_SHA".to_string(), job.sha.clone());
+        assert!(req.env.contains(&commit), "{:?}", req.env);
     }
 }

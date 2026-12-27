@@ -91,6 +91,17 @@ class ExpressTest {
         assertEquals(listOf(3L), sent.mapNotNull { it.land_now?.task })
     }
 
+    @Test fun landNowOnATestingTaskAsksAndConfirmSendsIt() {
+        val (m, sent) = model()
+        m.askLandNowFromTask(9) // in Testing: no landing card holds it
+        assertNull(m.expressAsk)
+        assertEquals(LandNowTarget.Task(9), m.landNowAsk)
+        assertTrue(sent.isEmpty())
+        m.confirmLandNow()
+        assertEquals(listOf(9L), sent.mapNotNull { it.land_now?.task })
+        assertNull(m.landNowAsk)
+    }
+
     @Test fun pausedCardShowsBannerStateAndOffersEnd() {
         val (m, _) = model(paused = true)
         assertEquals("Resume testing", m.expressLabel(m.landingCard("mason")!!))

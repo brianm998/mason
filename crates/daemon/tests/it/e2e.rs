@@ -408,6 +408,27 @@ fn a_conflict_with_the_base_at_the_test_step_is_not_a_red_round() {
     );
 }
 
+/// Each step host's id and, for an agent, the tool results it got back as errors.
+fn agent_runs(hosts: &std::path::Path) -> String {
+    let mut runs: Vec<String> = std::fs::read_dir(hosts)
+        .into_iter()
+        .flatten()
+        .flatten()
+        .filter(|e| e.path().is_dir())
+        .map(|e| {
+            let journal = std::fs::read_to_string(e.path().join("journal")).unwrap_or_default();
+            let refused: String = journal
+                .lines()
+                .filter(|l| l.contains("\"is_error\":true"))
+                .map(|l| format!("\n  {l}"))
+                .collect();
+            format!("{}{refused}", e.file_name().to_string_lossy())
+        })
+        .collect();
+    runs.sort();
+    runs.join("\n")
+}
+
 #[test]
 fn a_base_the_agent_never_catches_up_with_still_fails_the_task() {
     // Every develop round merges the base and the base moves again before the
@@ -436,9 +457,12 @@ fn a_base_the_agent_never_catches_up_with_still_fails_the_task() {
     wait_state(&d, t, State::Failed, 240);
     let w = d.world().unwrap();
     let failure = w.tasks[&t].failure.clone().unwrap_or_default();
+    // The script has one turn per round, so a single refused submission or relaunch ends the
+    // task with another reason (s1187): say which agent runs there were and what was refused.
     assert!(
         failure.contains("still conflicting with the base after 5 merges"),
-        "{failure}"
+        "{failure}\n{}",
+        agent_runs(&s.data_dir.join("h"))
     );
     assert_eq!(w.tasks[&t].attempts[&State::Testing], 6);
     let conflicts = std::fs::read_to_string(d.task_dir(t).join("conflicts.txt")).unwrap();

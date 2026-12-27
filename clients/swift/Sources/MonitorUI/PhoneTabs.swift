@@ -234,12 +234,6 @@ struct PhoneTasksScreen: View {
             }
             Button("Keep", role: .cancel) { cancelAsk = nil }
         }
-        .alert(model.landNowAsk?.confirmText ?? "", isPresented: Binding(
-            get: { model.landNowAsk != nil }, set: { if !$0 { model.cancelLandNow() } }
-        )) {
-            Button("Land now") { model.confirmLandNow() }
-            Button("Cancel", role: .cancel) { model.cancelLandNow() }
-        }
         .toolbar {
             ToolbarItem(placement: .primaryAction) {
                 Button(action: add) { Image(systemName: "plus") }
