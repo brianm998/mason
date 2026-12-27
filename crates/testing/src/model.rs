@@ -142,6 +142,11 @@ pub struct Suite {
     /// in which no executed test matches one of them proved nothing about the change (#2374).
     /// Never read from a definition file.
     pub selected_tests: Vec<String>,
+    /// Set on the copy a step runs under the project's test groups: the picked tests it does not
+    /// run, because their group does not run in the step or this tree already has them green.
+    /// Such a run is narrowed and none of these names is evidence. Never read from a definition
+    /// file.
+    pub left_out: Vec<String>,
     /// Set by the test step's base check for its run at the base commit (#3737): the base holds
     /// no workflow edit of the task, so placement does not restrict it for one. Never read from a
     /// definition file.
@@ -338,6 +343,7 @@ impl Suite {
             narrow: None,
             narrowed: false,
             selected_tests: vec![],
+            left_out: vec![],
             base_run: false,
             isolate: vec![],
             narrow_packages: false,

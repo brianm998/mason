@@ -196,7 +196,8 @@ struct ProjectCardView: View {
         }
         if !ci.fullLine.isEmpty {
             HStack(spacing: theme.spacingSmall) {
-                Text(ci.fullLine).font(theme.small()).foregroundStyle(ci.fullTone.redBackground ? theme.ciRed : theme.ciMuted)
+                Text(ci.fullLine).font(theme.small())
+                    .foregroundStyle(ci.fullTone.redBackground ? theme.ciRed : ci.fullTone == .warn ? theme.slow : theme.ciMuted)
                     .accessibilityIdentifier("project-card:ci-full:\(content.project)")
                 if let url = ci.fullLink {
                     Link(CiCardContent.linkTitle, destination: url).font(theme.small())
@@ -206,8 +207,8 @@ struct ProjectCardView: View {
         }
         .padding(theme.spacingSmall)
         .frame(maxWidth: .infinity, alignment: .leading)
-        .background(RoundedRectangle(cornerRadius: theme.radius).fill(ci.tone.redBackground ? theme.ciRedBackground : theme.surface))
-        .overlay(RoundedRectangle(cornerRadius: theme.radius).stroke(ci.tone.redBackground ? theme.ciRed : theme.border))
+        .background(RoundedRectangle(cornerRadius: theme.radius).fill(ci.tone.redBackground ? theme.ciRedBackground : ci.tone == .warn ? theme.projectWarn : theme.surface))
+        .overlay(RoundedRectangle(cornerRadius: theme.radius).stroke(ci.tone.redBackground ? theme.ciRed : ci.tone == .warn ? theme.slow : theme.border))
         .hint(ci.line)
         .accessibilityElement(children: .contain)
         .accessibilityIdentifier("project-card:ci:\(content.project)")

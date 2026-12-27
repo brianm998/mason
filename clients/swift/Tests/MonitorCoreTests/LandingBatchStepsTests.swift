@@ -47,6 +47,12 @@ final class LandingBatchStepsTests: XCTestCase {
         XCTAssertFalse(rows[0].open)
     }
 
+    func testAWarnedStepIsYellowWithWords() {
+        let rows = LandingBatchSteps.rows([step("suites", "done", at: 0, took: 5, outcome: "warned")], nowMs: t0 + 10)
+        XCTAssertEqual(rows.map(\.outcome), ["passed with warnings"])
+        XCTAssertEqual(rows.map(\.tone), ["warn"])
+    }
+
     func testRoundsAreLabelledOnlyWhenMoreThanOne() {
         let one = [step("forming", "forming", at: 0, took: 1000), step("merging", "merging", at: 1000, took: 1000)]
         XCTAssertEqual(LandingBatchSteps.rows(one, nowMs: t0, timeZone: utc).map(\.round), [nil, nil])

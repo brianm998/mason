@@ -1102,17 +1102,43 @@ pub(super) fn narrow_packages_for_step(
     // adds for itself does not add the smoke set (decision 1978).
     let own_only =
         crate::scope::wants_tests(dc) && crate::scope::only_new_own_files_in(&c.wt, &paths);
-    let n = crate::scope::narrow_with_selected(
-        &c.wt,
-        &paths,
-        crate::scope::wants_tests(dc),
-        !own_only,
-        &named,
-        budget.as_ref(),
-        true,
-    );
-    let (n, deferred, what_drove, selected) = match n {
-        Ok((n, notes, deferred, selected)) => (n, deferred, notes.first().cloned(), selected),
+    // The project's test groups: what the testing step does not run of the pick (rule `testing`).
+    let groups_plan = crate::scope::wants_tests(dc)
+        .then(|| testing_plan(c, suite, reds))
+        .flatten();
+    let narrow = |plan: Option<&crate::group_run::Plan<'_>>| {
+        let known = plan.map(|_| crate::filtercheck::universe(&c.wt).tests);
+        let filter = |pkgs: &[crate::affected::Pkg], lines: &[String]| match (plan, &known) {
+            (Some(p), Some(k)) => crate::group_run::apply(p, pkgs, k, lines),
+            _ => Default::default(),
+        };
+        crate::scope::narrow_grouped(
+            &c.wt,
+            &paths,
+            crate::scope::wants_tests(dc),
+            !own_only,
+            &named,
+            budget.as_ref(),
+            true,
+            &filter,
+        )
+    };
+    let n = narrow(groups_plan.as_ref());
+    // A list too long to pass leaves nothing out; the pick itself still stands.
+    let mut too_long = false;
+    let n = match n {
+        Ok(((filtered, ..), Some(_)))
+            if crate::scope::expand(dc, &filtered, false).len() > NARROWED_COMMAND_MAX_BYTES =>
+        {
+            too_long = true;
+            narrow(None)
+        }
+        n => n,
+    };
+    let (n, deferred, what_drove, selected, grouped) = match n {
+        Ok(((n, notes, deferred, selected), grouped)) => {
+            (n, deferred, notes.first().cloned(), selected, grouped)
+        }
         Err(why) if own_only && why == "no test target reads what changed" => {
             return Err(Some(format!(
                 "{}: only new stage/exit files changed; smoke set not added, and no test reads them, so it does not run",
@@ -1129,10 +1155,17 @@ pub(super) fn narrow_packages_for_step(
             return Err(None);
         }
     };
+    if let Some((f, _)) = &grouped {
+        if matches!(&n, crate::scope::Narrow::Targets(t) if t.is_empty()) {
+            return Err(Some(nothing_in_groups(&suite.name, f)));
+        }
+    }
     let mut s = suite.clone();
     s.command = crate::scope::expand(dc, &n, false);
     let medians = c.d.store.target_medians(&c.project.id, &suite.name).ok();
-    let (shard, split_note) = dev_shard_noted(suite, &n, medians.as_ref(), false);
+    // A shard runner reads the names left out from its `run.json`.
+    let shard_pick = grouped.as_ref().map_or(&n, |(_, bare)| bare);
+    let (shard, split_note) = dev_shard_noted(suite, shard_pick, medians.as_ref(), false);
     s.dev_shard_command = shard;
     if let Some(db) = &suite.dev_build {
         s.build = Some(crate::scope::expand(db, &n, true));
@@ -1192,10 +1225,20 @@ pub(super) fn narrow_packages_for_step(
         eprintln!("suite {}: {line}", suite.name);
         note = format!("{note}; {line}");
     }
+    // A run that leaves tests out is no run of the targets it names: none is reused or recorded.
     let groups = match &n {
-        crate::scope::Narrow::Targets(t) => Some(t.clone()),
-        crate::scope::Narrow::Packages(_) => None,
+        crate::scope::Narrow::Targets(t) if grouped.is_none() => Some(t.clone()),
+        _ => None,
     };
+    if let Some((f, _)) = grouped {
+        s.selected_tests
+            .retain(|x| f.kept.iter().any(|k| k.contains(x.as_str())));
+        note = format!("{note}; {}", f.note());
+        s.left_out = f.left;
+    }
+    if too_long {
+        note = format!("{note}; test groups: the list to leave out is too long to pass, so nothing is left out");
+    }
     if own_only {
         note = format!(
             "{note}; {}: only new stage/exit files changed; smoke set not added",
@@ -1203,6 +1246,138 @@ pub(super) fn narrow_packages_for_step(
         );
     }
     Ok((s, note, groups))
+}
+
+/// The note of a suite whose every picked test is left out: not run, which is neither a pass of
+/// those tests nor a failure.
+pub(super) fn nothing_in_groups(suite: &str, f: &crate::group_run::Filtered) -> String {
+    if f.by_group.is_empty() {
+        return format!("{suite}: {ALL_CREDITED}; {}", f.note());
+    }
+    format!(
+        "{suite}: not run, nothing in this step's groups; {}",
+        f.note()
+    )
+}
+
+/// What [`nothing_in_groups`] says when every picked test is green on the tree already: the suite
+/// is reused, not merely left out.
+pub(super) const ALL_CREDITED: &str = "every picked test already green on this tree, not run again";
+
+/// What the testing step's test groups say of `suite` for this task, or `None` when the project
+/// has none or the owner's `--testing-override` asked for everything.
+fn testing_plan<'a>(
+    c: &'a Ctx,
+    suite: &Suite,
+    reds: Option<&Vec<String>>,
+) -> Option<crate::group_run::Plan<'a>> {
+    let t = testing_of(&c.d, c.task.0);
+    if t.exact && t.level == mason_core::testing_level::TestingLevel::Full {
+        return None;
+    }
+    crate::test_groups::groups_of(&c.d, &c.project.id)?;
+    // A red whose test is not named cannot be picked out: run all of it.
+    if reds.is_some_and(Vec::is_empty) {
+        return None;
+    }
+    let forced: std::collections::BTreeSet<String> = reds.into_iter().flatten().cloned().collect();
+    let tree = git::run(&c.wt, &["rev-parse", "HEAD^{tree}"]).ok()?;
+    // Passed on this very tree already, here or elsewhere: not run again, unless known red.
+    let mut credited: std::collections::BTreeSet<String> = super::credit_for(
+        &c.d,
+        &c.project.id,
+        &c.def,
+        suite,
+        tree.trim(),
+        "local",
+        Some(&c.wt),
+    )
+    .map(|cr| cr.names)
+    .unwrap_or_default();
+    credited.extend(develop_passes(c, suite, tree.trim()));
+    for known in crate::knownred::known_for(&c.d.store, &suite.name) {
+        credited.remove(&known.test);
+    }
+    Some(crate::group_run::Plan {
+        d: &c.d,
+        project: &c.project.id,
+        suites: vec![suite.name.clone()],
+        step: mason_core::test_groups::Step::Testing,
+        forced,
+        credited,
+    })
+}
+
+/// The tests of a `develop` group that a local `run_check` saw pass on this very tree. A name
+/// two source files hold is left out: the pass may be the other one's.
+fn develop_passes(c: &Ctx, suite: &Suite, tree: &str) -> Vec<String> {
+    let family = super::family_hash(&c.def, suite);
+    let passed: Vec<String> = c
+        .d
+        .store
+        .credited_all(&c.project.id, &family, tree, super::DEVELOP_KIND)
+        .unwrap_or_default()
+        .into_iter()
+        .collect();
+    if passed.is_empty() {
+        return passed;
+    }
+    let out: std::collections::BTreeSet<String> = crate::test_groups::left_out_in(
+        &c.d,
+        &c.project.id,
+        &[&suite.name],
+        &passed,
+        mason_core::test_groups::Step::Develop,
+    )
+    .into_iter()
+    .map(|(name, _)| name)
+    .collect();
+    let universe = crate::filtercheck::universe(&c.wt).tests;
+    passed
+        .into_iter()
+        .filter(|n| !out.contains(n) && universe.iter().filter(|k| &k.full == n).count() < 2)
+        .collect()
+}
+
+/// The test groups on a suite the step would run whole (a level widened to `full`, a changed
+/// definition, a red outside the pick): its `dev_command` over the workspace less what is left
+/// out. `whole` as it is when the groups leave nothing out or the command cannot be filtered.
+pub(super) fn grouped_whole(c: &Ctx, suite: &Suite, reds: Option<&Vec<String>>) -> StepNarrow {
+    let Some(dc) = suite
+        .dev_command
+        .as_ref()
+        .filter(|dc| crate::scope::wants_tests(dc))
+    else {
+        return StepNarrow::Whole;
+    };
+    let Some(plan) = testing_plan(c, suite, reds) else {
+        return StepNarrow::Whole;
+    };
+    let Some(pkgs) = crate::group_run::packages_of(&c.wt) else {
+        return StepNarrow::Whole;
+    };
+    let known = crate::filtercheck::universe(&c.wt).tests;
+    let f = crate::group_run::apply(&plan, &pkgs, &known, &["--workspace".to_string()]);
+    if f.left.is_empty() {
+        return StepNarrow::Whole;
+    }
+    if f.nothing() {
+        return StepNarrow::NotRun(nothing_in_groups(&suite.name, &f));
+    }
+    let mut s = suite.clone();
+    s.command = crate::scope::expand(dc, &crate::scope::Narrow::Targets(f.lines.clone()), false);
+    if oversized_command(&s).is_some() {
+        return StepNarrow::Whole;
+    }
+    s.narrowed = true;
+    s.min_tests = 1;
+    let note = format!(
+        "{}: runs less than the whole suite; {}",
+        suite.name,
+        f.note()
+    );
+    s.left_out = f.left;
+    StepNarrow::Run(Box::new(s), note, None)
 }
 
 /// The log line for impact picks the budget deferred to landing.
@@ -1680,7 +1855,7 @@ pub(super) fn landing_tier(d: &Daemon, pid: ProjectId) -> Vec<String> {
 }
 
 /// One `sh -c` argument is capped at 128 KiB on Linux; a narrowed command over this runs whole.
-const NARROWED_COMMAND_MAX_BYTES: usize = 96 * 1024;
+pub(crate) const NARROWED_COMMAND_MAX_BYTES: usize = 96 * 1024;
 
 /// The longest of a suite's command, build and shard command, when it is over the bound.
 fn oversized_command(s: &Suite) -> Option<usize> {

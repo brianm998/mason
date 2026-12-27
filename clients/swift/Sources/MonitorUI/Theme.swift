@@ -66,6 +66,7 @@ public struct Theme {
         case .green: return ciGreen
         case .running, .rerunning: return ciRunning
         case .red: return ciRed
+        case .warn: return slow
         case .unknown, .none: return ciMuted
         }
     }

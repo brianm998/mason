@@ -112,6 +112,13 @@ pub fn read_full(runs: &[BranchRun], timed_out: &dyn Fn(&BranchRun) -> bool) -> 
 pub fn with_full(mut card: Reading, full: Option<FullRun>) -> Reading {
     card.push_state.clone_from(&card.state);
     if let Some(f) = &full {
+        // A full run that only warns shows over a green push run, never over a red or running
+        // one.
+        if f.state == "warn" && card.state == "green" {
+            card.line.clone_from(&f.line);
+            card.state = "warn".into();
+            card.url = f.url.clone();
+        }
         if f.state == "red" && card.state != "red" {
             card.line = if f.line.is_empty() {
                 format!("CI red: full run on {} failed", short(&f.sha))

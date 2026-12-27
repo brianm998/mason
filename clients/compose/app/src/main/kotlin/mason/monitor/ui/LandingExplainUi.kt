@@ -25,13 +25,13 @@ internal fun RedTestsSection(tests: List<RedTest>) {
                 Text(LandingExplain.title(t), style = theme.body(FontWeight.SemiBold))
                 Row(horizontalArrangement = Arrangement.spacedBy(theme.spacing)) {
                     LandingExplain.chips(t).forEach { c ->
-                        val color = when (c.tone) { "bad" -> theme.attention; "good" -> theme.ok; else -> theme.muted }
+                        val color = when (c.tone) { "bad" -> theme.attention; "warn" -> theme.slow; "good" -> theme.ok; else -> theme.muted }
                         Text(c.text, style = theme.small(FontWeight.SemiBold, color), modifier = Modifier.testTag("batch:red:$i:chip"))
                     }
                 }
                 if (t.first_failure_line.isNotEmpty()) Text(t.first_failure_line, style = theme.small())
                 LandingExplain.suspects(t).takeIf { it.isNotEmpty() }?.let { Text("Suspects: $it", style = theme.small()) }
-                LandingExplain.outcome(t).takeIf { it.isNotEmpty() }?.let { Text("Outcome: $it", style = theme.small(), modifier = Modifier.testTag("batch:red:$i:outcome")) }
+                LandingExplain.outcome(t).takeIf { it.isNotEmpty() }?.let { Text("Outcome: $it", style = if (LandingExplain.isWarning(t)) theme.small(FontWeight.SemiBold, theme.slow) else theme.small(), modifier = Modifier.testTag("batch:red:$i:outcome")) }
                 LandingExplain.reproducers(t).takeIf { it.isNotEmpty() }?.let { Text("Reproduced in ${it.joinToString(", ")}", style = theme.small()) }
             }
         }
@@ -46,7 +46,7 @@ internal fun SuiteRunsSection(runs: List<BatchSuiteRun>) {
     Section("Suite runs") {
         runs.forEachIndexed { i, r ->
             Column(verticalArrangement = Arrangement.spacedBy(theme.spacingSmall), modifier = Modifier.testTag("batch:run:$i")) {
-                Text(LandingExplain.suiteHead(r), style = theme.body(FontWeight.SemiBold, if (r.result == "red") theme.attention else theme.text))
+                Text(LandingExplain.suiteHead(r), style = theme.body(FontWeight.SemiBold, if (r.result == "red") theme.attention else if (LandingExplain.isWarning(r)) theme.slow else theme.text))
                 LandingExplain.scope(r).takeIf { it.isNotEmpty() }?.let { Text(it, style = theme.small()) }
                 LandingExplain.placement(r).takeIf { it.isNotEmpty() }?.let { Text(it, style = theme.small()) }
                 val (wait, run) = LandingExplain.barShares(r)
