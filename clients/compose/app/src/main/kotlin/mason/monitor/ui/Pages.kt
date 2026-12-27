@@ -1543,7 +1543,7 @@ private fun CardSlot(fresh: Boolean, slide: Boolean, moved: Int, card: @Composab
     val alpha = remember { Animatable(if (fresh && motion.normal > 0) 0f else 1f) }
     LaunchedEffect(alpha) { if (alpha.value < 1f) alpha.animateTo(1f, motion.normalSpec()) }
     Box(
-        Modifier.animatePlacement(slide, motion.moveSpec(moved))
+        Modifier.animatePlacement(slide) { motion.moveSpec(moved) }
             // Without a layer of its own size, which would cut off the badge.
             .graphicsLayer { this.alpha = alpha.value; compositingStrategy = CompositingStrategy.ModulateAlpha },
     ) { card() }
