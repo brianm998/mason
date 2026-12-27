@@ -1036,6 +1036,12 @@ fn run_suite_credited(
         if let Some(v) = credit.as_ref().and_then(|p| p.skip_env()) {
             e.push((crate::remote::SKIP_TESTS_ENV.into(), v));
         }
+        if !suite.left_out.is_empty() {
+            e.push((
+                crate::remote::LEAVE_TESTS_ENV.into(),
+                suite.left_out.join("\n"),
+            ));
+        }
         e
     };
     let limit = suite.timeout.unwrap_or(Duration::from_secs(1800));
