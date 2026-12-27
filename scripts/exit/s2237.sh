@@ -5,8 +5,14 @@ set -euo pipefail
 cd "$(git rev-parse --show-toplevel)"
 
 test -f docs/decisions/2012-github-shard-counts.md
-out=$(cargo test -q -p mason-daemon --lib shard_count:: 2>&1) || { echo "$out"; exit 1; }
-# `shard_count::`, not `shard_count`: an answer from the suite's log counts every passing name
-# that holds the filter, and an `it` test is named the_shard_count_...
-echo "$out" | grep -q 'test result: ok. 5 passed' || { echo "FAIL s2237: wanted 5 passed, got: $out" >&2; exit 1; }
+names=(
+  shard_count::tests::two_of_four_shards_say_so
+  shard_count::tests::finished_shard_logs_sum_and_are_read_once
+  shard_count::tests::a_low_quota_skips_the_fetch_and_catches_up_later
+  shard_count::tests::a_four_shard_run_reads_zero_then_partial_then_full
+  shard_count::tests::a_shard_whose_log_cannot_be_read_is_not_asked_again
+)
+out=$(cargo test -q -p mason-daemon --lib -- --exact "${names[@]}" 2>&1) \
+  && grep -q 'test result: ok. 5 passed; 0 failed' <<<"$out" \
+  || { tail -40 <<<"$out" >&2; echo "FAILED: s2237 shard counts" >&2; exit 1; }
 echo "OK s2237"

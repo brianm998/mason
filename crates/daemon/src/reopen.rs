@@ -374,10 +374,11 @@ fn finish_one(d: &Arc<Daemon>, b: &BatchRow, now: u64) {
 }
 
 /// At daemon start, for every unfinished batch of `project` that cannot be reopened: abandon it
-/// now. Batches that can be reopened are left for the coordinator's first pass.
+/// now. Batches that can be reopened are left for the coordinator's first pass, and a batch this
+/// daemon formed is not a dead daemon's: it is running.
 pub fn abandon_unreopenable(d: &Arc<Daemon>, project: &str, now: u64) {
     for b in d.store.batches(Some(project), 50).unwrap_or_default() {
-        if b.finished_at.is_some() {
+        if b.finished_at.is_some() || b.at >= d.started_ms {
             continue;
         }
         let resume = d.store.batch_resume(b.id).ok().flatten();
