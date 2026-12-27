@@ -5,6 +5,7 @@
 # change daemon.toml (with a backup) and `mason node list` reports them; out-of-range values
 # are refused and leave the file unchanged.
 set -euo pipefail
+. "$(dirname "${BASH_SOURCE[0]}")/../lib/e2e.sh"
 trap 'rc=$?; [ "$rc" -eq 0 ] || echo "FAILED (exit $rc) at line $LINENO: $BASH_COMMAND" >&2' ERR
 cd "$(git rev-parse --show-toplevel)"
 command -v python3 >/dev/null || { echo "s2915 needs python3" >&2; exit 1; }
@@ -32,8 +33,8 @@ MASON_NODE_ALLOW_UNSIGNED=1 \
 node=$!
 "$bin/masond" --port 0 --data-dir "$root/d" --config-dir "$root/c" --heartbeat-ms 100 --sweep-ms 3600000 --owner "$owner" 2>>"$root/masond.log" &
 daemon=$!
-until m status >/dev/null 2>&1; do kill -0 "$daemon" || fail "masond exited"; sleep 0.1; done
-until mn node status >/dev/null 2>&1; do kill -0 "$node" || fail "the node exited"; sleep 0.1; done
+daemon_wait "$daemon" "$root/masond.log" m status || fail "masond exited"
+daemon_wait "$node" "$root/node.log" mn node status || fail "the node exited"
 
 echo "== pair the node"
 code=$(mn node pair-code --json)

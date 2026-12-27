@@ -3994,8 +3994,9 @@ pub fn execute(
     }
     let mut poller = Poller::new(site.poll_s);
     let mut outage_since: Option<u64> = None;
-    // MASON's limit is judged only on a fresh view of the run: not before this process has read
-    // it, nor after a poll the quota refused, when it may have ended unseen.
+    // MASON's limit, the pickup timeout, the spill and the move to a node are judged only on a
+    // fresh view of the run: not before this process has read it, nor after a poll that failed
+    // (the quota, or GitHub not reached), when it may have been picked up or have ended unseen.
     let mut blind = true;
     let mut artifact_misses = 0u32;
     let mut live = Live::default();
@@ -4019,7 +4020,11 @@ pub fn execute(
         let now = site.clock.now_ms();
         // A run that a runner has, or that cannot be seen, waits in no node's line: a unit is
         // never held while waiting for GitHub (#3885).
-        if st.picked_ms.is_some() || work_started(&live.jobs) || github_budget::wait_s().is_some() {
+        if st.picked_ms.is_some()
+            || work_started(&live.jobs)
+            || github_budget::wait_s().is_some()
+            || outage_since.is_some()
+        {
             if let Some(l) = landing.as_mut() {
                 l.withdraw(now);
             }
@@ -4052,7 +4057,7 @@ pub fn execute(
         } else if github_budget::wait_s().is_some() {
             // GitHub's quota is used up until its reset: whether a runner has the run cannot be
             // seen, so the wait for one is not counted (and nothing can be cancelled either).
-        } else if !build_running(&live.jobs) {
+        } else if !blind && !build_running(&live.jobs) {
             // (A run whose `build` job is compiling is being worked: nothing below applies.)
             // Not picked up yet. A run that is due to come back here (favor-remote's
             // `spill_after`, or `pickup_timeout`) does so only with room for it here when the site
@@ -4346,11 +4351,11 @@ pub fn execute(
             }
             Err(e) => {
                 let ev = poller.observe(now / 1000, Observed::Failed(e.clone()));
+                blind = true;
                 // The quota being used up is not an outage: the run is still there, and the
                 // poller waits for the reset.
                 if matches!(e.kind, ErrorKind::RateLimited { .. }) {
                     outage_since = None;
-                    blind = true;
                     continue;
                 }
                 match ev {
@@ -9034,9 +9039,10 @@ mod tests {
         blackout: Mutex<Option<Blackout>>,
     }
 
-    /// Every request is refused for the quota for `len_ms`, from the first read of the run after
-    /// `looks` of them.
+    /// Every request is answered `status` (429: the quota; 502: an outage) for `len_ms`, from
+    /// the first read of the run after `looks` of them.
     struct Blackout {
+        status: u16,
         clock: Arc<FakeClock>,
         looks: u32,
         len_ms: u64,
@@ -9073,11 +9079,9 @@ mod tests {
                 blackout: Mutex::new(None),
             })
         }
-        fn refused(&self, url: &str) -> bool {
+        fn refused(&self, url: &str) -> Option<u16> {
             let mut b = self.blackout.lock().unwrap();
-            let Some(b) = b.as_mut() else {
-                return false;
-            };
+            let b = b.as_mut()?;
             let now = b.clock.now_ms();
             if b.until.is_none()
                 && url.ends_with("/actions/runs/4242")
@@ -9085,7 +9089,7 @@ mod tests {
             {
                 b.until = Some(now + b.len_ms);
             }
-            b.until.is_some_and(|u| now < u)
+            b.until.is_some_and(|u| now < u).then_some(b.status)
         }
         fn requests(&self) -> Vec<String> {
             self.log.lock().unwrap().clone()
@@ -9141,9 +9145,9 @@ mod tests {
                 .lock()
                 .unwrap()
                 .push(format!("{} {}", r.method, r.url));
-            if self.refused(&r.url) {
+            if let Some(status) = self.refused(&r.url) {
                 return Ok(Response {
-                    status: 429,
+                    status,
                     headers: vec![("retry-after".into(), "60".into())],
                     body: "{\"message\":\"API rate limit exceeded\"}".into(),
                 });
@@ -11403,6 +11407,7 @@ mod tests {
         let gh = FakeGh::new(&r, &zip, mode);
         let clk = clock();
         *gh.blackout.lock().unwrap() = Some(Blackout {
+            status: 429,
             clock: clk.clone(),
             looks: 2,
             len_ms: 900_000,
@@ -11786,6 +11791,70 @@ mod tests {
         let s2 = site(&r2, gh2, clock(), true);
         let out = run_or_fallback(&s2, &spec("x7"), logs.path(), &|| None, &Grant::test()).unwrap();
         assert!(out.is_none());
+    }
+
+    /// #3912: a run left before this process read it, and attached to again long past the
+    /// pickup timeout (masond was down), is read before it is judged: one that finished is
+    /// collected.
+    #[test]
+    fn a_resumed_run_older_than_the_pickup_timeout_that_finished_is_collected() {
+        token();
+        let r = repo();
+        let t = tempfile::tempdir().unwrap();
+        let zip = artifact(t.path(), GREEN, 0, None);
+        let gh = FakeGh::new(&r, &zip, Mode::Normal);
+        let clk = clock();
+        let s = site(&r, gh.clone(), clk.clone(), false);
+        let logs = tempfile::tempdir().unwrap();
+        let down = || (!gh.dispatches.lock().unwrap().is_empty()).then_some(StopWhy::Detached);
+        let left = execute(&s, &spec("x13"), logs.path(), &down, &Grant::test()).unwrap();
+        assert!(matches!(left, Outcome::Stopped(StopWhy::Detached)));
+        clk.sleep(30_600_000);
+        // It ran and ended while nothing looked.
+        *gh.looks.lock().unwrap() = 10;
+        let out = execute(&s, &spec("x13"), logs.path(), &|| None, &Grant::test());
+        let Ok(Outcome::Done(f)) = out else {
+            panic!("not collected");
+        };
+        assert_eq!((f.code, f.output.as_str()), (0, GREEN));
+        assert!(gh.cancels.lock().unwrap().is_empty());
+    }
+
+    /// #3912: GitHub not reached while the pickup timeout passes: whether a runner has the run
+    /// cannot be seen, so it is not retired, and it is collected once GitHub answers.
+    #[test]
+    fn an_unreachable_github_does_not_start_the_pickup_verdict() {
+        token();
+        let r = repo();
+        let t = tempfile::tempdir().unwrap();
+        let zip = artifact(t.path(), GREEN, 0, None);
+        let gh = FakeGh::picked_after(&r, &zip, Mode::Normal, 1);
+        let clk = clock();
+        // Queued and read once, then an outage that starts before the pickup timeout and is
+        // over well within the outage's own limit of the same length. A runner took the run in the
+        // meantime, which the first read after it shows.
+        *gh.blackout.lock().unwrap() = Some(Blackout {
+            status: 502,
+            clock: clk.clone(),
+            looks: 1,
+            len_ms: 1_150_000,
+            until: None,
+        });
+        let s = site(&r, gh.clone(), clk.clone(), false);
+        let logs = tempfile::tempdir().unwrap();
+        let out = execute(
+            &s,
+            &spec("x14"),
+            logs.path(),
+            &give_up_after_many_looks(),
+            &Grant::test(),
+        );
+        let Ok(Outcome::Done(f)) = out else {
+            panic!("not collected");
+        };
+        assert_eq!((f.code, f.output.as_str()), (0, GREEN));
+        assert!(clk.now_ms() - CLOCK_START_MS >= s.pickup_timeout.as_millis() as u64);
+        assert!(gh.cancels.lock().unwrap().is_empty());
     }
 
     /// A `github_only` run (its command refuses a Mac without CI) that no runner picks up is

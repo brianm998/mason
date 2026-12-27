@@ -9,6 +9,7 @@
 #     further compile waits with the reason "CPU 85% > 50%", `mason resources` shows the reading,
 #     and it runs when the file reads 20.
 set -euo pipefail
+. "$(dirname "${BASH_SOURCE[0]}")/../lib/e2e.sh"
 cd "$(git rev-parse --show-toplevel)"
 command -v python3 >/dev/null || { echo "s48 needs python3" >&2; exit 1; }
 root=$(mktemp -d /tmp/mason-s48.XXXXXX); daemon=""; gh=""; cc=""; first=""
@@ -82,7 +83,7 @@ export FAKE_GITHUB_TOKEN=recorded-test-token
 echo 5 > "$root/cpu"
 MASON_TEST_CONFIG="$(test_config cpu_file="$root/cpu")" "$bin/masond" --port 0 --data-dir "$root/d" --config-dir "$root/c" --heartbeat-ms 100 --sweep-ms 3600000 --max-concurrent 4 --owner "$owner" 2>>"$root/masond.log" &
 daemon=$!
-until m status >/dev/null 2>&1; do kill -0 "$daemon" || { cat "$root/masond.log" >&2; exit 1; }; sleep 0.1; done
+daemon_wait "$daemon" "$root/masond.log" m status || exit 1
 m pause --mode claims --for 1h >/dev/null
 
 echo "== 1. a non-owner flood still hits max_open (and the owner's tasks are not counted)"

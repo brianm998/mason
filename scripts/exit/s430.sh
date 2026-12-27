@@ -8,6 +8,7 @@
 #  4. masond's pid is the one it started with.
 #  5. `conformance features clients/features.toml` passes.
 set -euo pipefail
+. "$(dirname "${BASH_SOURCE[0]}")/../lib/e2e.sh"
 cd "$(git rev-parse --show-toplevel)"
 root=$(mktemp -d /tmp/mason-s430.XXXXXX); daemon=""
 cleanup() {
@@ -44,7 +45,7 @@ printf '# my routes\n[routing.failed]\nsound = "0"\n' > "$root/c/notify.toml"
 MASON_TEST_CONFIG="$(test_config cpu_file="$root/cpu")" "$bin/masond" --port 0 --data-dir "$root/d" --config-dir "$root/c" \
   --heartbeat-ms 100 --sweep-ms 3600000 2>>"$root/masond.log" &
 daemon=$!
-until [ -s "$root/d/daemon.json" ]; do kill -0 "$daemon" || fail "masond exited"; sleep 0.1; done
+daemon_wait "$daemon" "$root/masond.log" test -s "$root/d/daemon.json" || fail "masond exited"
 port=$(python3 -I -c "import json,sys; print(json.load(open(sys.argv[1]))['port'])" "$root/d/daemon.json")
 pid_before=$(python3 -I -c "import json,sys; print(json.load(open(sys.argv[1]))['pid'])" "$root/d/daemon.json")
 owner=${USER:-$(id -un)}
@@ -56,7 +57,8 @@ agent_api() {  # METHOD PATH [BODY]: as api, with a run token no live run holds 
   curl -H "x-mason-run-token: r999999.00" -s -o "$root/out" -w '%{http_code}' -X "$1" -H "x-mason-as: $owner" -H 'content-type: application/json' \
     ${3:+--data "$3"} "http://127.0.0.1:$port$2"
 }
-until [ "$(api "$owner" GET /projects/scratch/settings)" = 200 ]; do kill -0 "$daemon" || fail "masond exited"; sleep 0.2; done
+settings_up() { [ "$(api "$owner" GET /projects/scratch/settings)" = 200 ]; }
+daemon_wait "$daemon" "$root/masond.log" settings_up || fail "masond exited or does not answer"
 
 echo "== 1. a refused value and a stranger change nothing"
 before=$(cat "$root/c/projects/scratch.toml" "$root/c/notify.toml")

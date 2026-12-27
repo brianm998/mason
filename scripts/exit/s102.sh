@@ -5,6 +5,7 @@
 #   1. `mason notify status` lists the disk route (monitor, sound, speech, push after 10 min);
 #   2. a client claiming over HTTP is handed one announcement of kind disk, with sound and speech.
 set -euo pipefail
+. "$(dirname "${BASH_SOURCE[0]}")/../lib/e2e.sh"
 cd "$(dirname "$0")/../.."
 root=$(mktemp -d /tmp/mason-s102.XXXXXX); pids=()
 cleanup() { for p in "${pids[@]:-}"; do [ -n "$p" ] && kill -9 "$p" 2>/dev/null || true; done; rm -rf "$root"; }
