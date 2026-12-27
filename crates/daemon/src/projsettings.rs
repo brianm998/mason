@@ -27,6 +27,8 @@ pub enum Ty {
     Str,
     Int(i64, i64),
     Frac,
+    /// A number above 0, whole or not.
+    Num,
     Bool,
     List,
     Choice(&'static [&'static str]),
@@ -818,6 +820,17 @@ pub static KEYS: &[K] = &[
         Fixed,
         Restart,
     ),
+    // -- Test groups (docs/test-groups.md)
+    k("test_groups.*.up_to_s", "testing", Ty::Num, "null", Plain, Live),
+    k("test_groups.*.steps", "testing", List, "[]", Plain, Live),
+    k(
+        "test_groups.*.on_red",
+        "testing",
+        Choice(&["red", "warn"]),
+        "\"red\"",
+        Guard,
+        Live,
+    ),
 ];
 
 /// Keys that exist in the file and in the parsers but are not catalogued as editable rows: the
@@ -920,6 +933,7 @@ fn type_json(ty: Ty) -> Value {
             json!({"kind": "integer", "min": lo, "max": if hi == NOLIM { Value::Null } else { json!(hi) }})
         }
         Ty::Frac => json!({"kind": "number", "min": 0, "max": 1}),
+        Ty::Num => json!({"kind": "number", "min": 0.001, "max": null}),
         Ty::Bool => json!({"kind": "boolean"}),
         Ty::List => json!({"kind": "list"}),
         Ty::Choice(c) => json!({"kind": "choice", "choices": c}),
@@ -1286,6 +1300,17 @@ fn to_item(k: &K, path: &str, v: &Value) -> Result<Item, Refused> {
                 return Err(must("a number from 0 to 1"));
             }
             Ok(value(n))
+        }
+        Ty::Num => {
+            let n = v.as_f64().ok_or_else(|| must("a number above 0"))?;
+            if !(n.is_finite() && n >= 0.001) {
+                return Err(must("a number above 0"));
+            }
+            // A whole number stays written as one: `up_to_s = 20`.
+            Ok(match v.as_i64() {
+                Some(i) => value(i),
+                None => value(n),
+            })
         }
         Ty::Bool => Ok(value(v.as_bool().ok_or_else(|| must("true or false"))?)),
         Ty::List => {

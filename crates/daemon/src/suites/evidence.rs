@@ -26,6 +26,7 @@ pub(super) fn record_test_times(who: &Who, suite: &str, host: &str, results: &Re
         .d
         .store
         .record_test_times(&who.project, suite, host, &times, now_ms());
+    crate::test_groups::refresh(&who.d, &who.project, suite, &results.untimed());
 }
 
 /// Record each test executable's own time from a finished cargo run's log, whole or narrowed

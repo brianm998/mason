@@ -114,6 +114,15 @@ impl Results {
             .collect()
     }
 
+    /// The cases that ran and carried no time.
+    pub fn untimed(&self) -> Vec<String> {
+        self.cases
+            .iter()
+            .filter(|c| c.ms.is_none() && c.status != Status::Skip && !c.credited)
+            .map(|c| c.name.clone())
+            .collect()
+    }
+
     /// Cases that actually ran. A skipped test proves nothing, and a credited pass was not run
     /// here.
     pub fn executed(&self) -> usize {

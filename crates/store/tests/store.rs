@@ -2241,3 +2241,51 @@ fn published_world_includes_an_append_that_returned() {
     s.append(ev(2, file(1, "t"))).unwrap();
     assert_eq!(s.world().unwrap().tasks.len(), 1);
 }
+
+#[test]
+fn test_means_leave_out_wait_hosts_and_groups_follow_a_rename() {
+    let (_d, p) = db();
+    let s = Store::open(&p).unwrap();
+    let t = |ms| vec![("a".to_string(), ms)];
+    s.record_test_times("p", "cargo", "local", &t(10), 1)
+        .unwrap();
+    s.record_test_times("p", "cargo", "github", &t(20), 2)
+        .unwrap();
+    s.record_test_times("p", "cargo", "local", &t(60), 3)
+        .unwrap();
+    s.record_test_times("p", "cargo", "wait:local", &t(9_000), 4)
+        .unwrap();
+    // The mean of the three runs, not their median.
+    assert_eq!(
+        s.test_means("p", "cargo").unwrap(),
+        [("a".to_string(), 30.0, 3)]
+    );
+    assert_eq!(s.timed_suites("p").unwrap(), ["cargo"]);
+    let row = |test: &str, mean_ms| mason_store::TestGroupRow {
+        suite: "cargo".into(),
+        test: test.into(),
+        group: "fast".into(),
+        mean_ms,
+        since_ms: 5,
+        seen_ms: 6,
+    };
+    s.write_test_groups(
+        "p",
+        "cargo",
+        vec![row("a", Some(30.0)), row("b", None)],
+        vec![],
+    )
+    .unwrap();
+    s.set_test_group_borders("p", "fast;").unwrap();
+    s.rename_project("p", "q").unwrap();
+    assert_eq!(s.test_group_borders("q").unwrap().as_deref(), Some("fast;"));
+    s.write_test_groups("q", "cargo", vec![], vec!["b".into()])
+        .unwrap();
+    assert_eq!(
+        s.test_group_rows("q", Some("cargo")).unwrap(),
+        [row("a", Some(30.0))]
+    );
+    s.clear_test_groups("q").unwrap();
+    assert!(s.test_group_rows("q", None).unwrap().is_empty());
+    assert_eq!(s.test_group_borders("q").unwrap(), None);
+}
