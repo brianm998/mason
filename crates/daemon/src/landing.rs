@@ -10067,7 +10067,13 @@ impl Runner {
                         Rung::RerunFailed => {
                             // A red floor is rerun as the floor, a build, not as the whole
                             // runs of the suites it names: no names, no suites, the floor.
-                            let rerun: Vec<String> = if floor {
+                            // With a batch tier the floor may not run in this batch: a red that
+                            // is a suite's own build (#4153) is then rerun as its suites, or
+                            // nothing would run and the red would read as green.
+                            let floor_runs = self.cfg.batch_suites().is_none()
+                                || self.land_now()
+                                || !self.tests_taken(&def, false).is_empty();
+                            let rerun: Vec<String> = if floor && floor_runs {
                                 vec![]
                             } else {
                                 vr.failed.iter().cloned().collect()
@@ -21929,7 +21935,16 @@ fn run_for_revert(
             &log_dir,
             &format!("b{batch}-{what}"),
             &crate::suites::Members::default(),
-            None,
+            // No members to wait for: ranked as a landing, as the suites' own slots are below.
+            Some(Arc::new(crate::remote::BatchOwner {
+                task: TaskId(0),
+                rank: mason_scheduler::Rank::new(false, 0, 0, now_ms(), 0, false).landing(),
+                tasks: vec![],
+                runs: vec![],
+                watch: false,
+                project: p.id.clone(),
+                kept: Default::default(),
+            })),
             false,
             None,
         );

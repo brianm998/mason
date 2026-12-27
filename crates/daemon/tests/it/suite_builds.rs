@@ -841,8 +841,13 @@ fn a_suite_build_that_fails_in_the_batch_is_red_with_its_output() {
     let log = dir.path().join("builds");
     let w = batch_built("window = \"2s\"\nmax_size = 1\n", &log);
     let t = w.task("does not build", &[("a/red.build.alpha", "x")]);
-    wait_for("it to go back", 120, || w.sent_back(t).is_some());
-    let said = format!("{}\n{}", w.sent_back(t).unwrap(), batch_notes(&w));
+    wait_for("it to go back or land", 120, || {
+        w.sent_back(t).is_some() || w.landed(t)
+    });
+    assert!(w.sent_back(t).is_some(), "{}", batch_notes(&w));
+    let feedback =
+        std::fs::read_to_string(w.d.task_dir(t).join("feedback-history.txt")).unwrap_or_default();
+    let said = format!("{feedback}\n{}", batch_notes(&w));
     assert!(said.contains("error[E0061]"), "{said}");
     assert!(!w.on_main("a/red.build.alpha"), "{said}");
     assert_eq!(tasks_filed(&w), 1, "no fix task: {said}");
