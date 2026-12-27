@@ -758,6 +758,23 @@ pub static KEYS: &[K] = &[
         Plain,
         Live,
     ),
+    // `after_run = { workflow, run_name }` (decision 3988).
+    k(
+        "schedule.*.after_run.workflow",
+        "proposals",
+        Str,
+        "null",
+        Plain,
+        Live,
+    ),
+    k(
+        "schedule.*.after_run.run_name",
+        "proposals",
+        Str,
+        "null",
+        Plain,
+        Live,
+    ),
     k("schedule.*.settle", "proposals", Str, "null", Plain, Live),
     k("schedule.*.min_gap", "proposals", Str, "null", Plain, Live),
     k(

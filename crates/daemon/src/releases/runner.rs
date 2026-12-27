@@ -20,6 +20,7 @@ use mason_adapter_api::release_provider::{
     NEVER_GOT_A_RUNNER,
 };
 use mason_adapter_api::service::{ApiError, ErrorKind};
+use mason_core::release_auto::AFTER_RUN;
 use mason_core::*;
 use mason_engine::World;
 use mason_releases::release_run::*;
@@ -57,6 +58,10 @@ pub trait Host: Send + Sync {
     /// `Some(why)`: it could not, and the local base is not the remote's for that reason.
     fn sync_local_base(&self) -> Option<String> {
         None
+    }
+    /// Is `sha` an ancestor of the remote base (decision 3988)? Asked for a pinned build.
+    fn on_remote_base(&self, _sha: &str) -> Result<bool, String> {
+        Err("this host cannot compare a commit with the base".into())
     }
     /// `None`: the remote cannot be read.
     fn remote_sha(&self) -> Result<Option<String>, String>;
@@ -111,12 +116,26 @@ pub trait Host: Send + Sync {
         tag: &str,
         base_sha: &str,
     ) -> Result<Option<String>, String>;
+    /// [`Host::bump`] for a pinned build (decision 3988). On the base's head it is `bump`;
+    /// otherwise the commit has `sha` as its only parent, only the tag will reach it, and the
+    /// base is not touched.
+    fn bump_pinned(
+        &self,
+        _train: &Train,
+        _version: &str,
+        _build: u64,
+        _tag: &str,
+        _sha: &str,
+    ) -> Result<Option<String>, String> {
+        Err("this host cannot bump a pinned commit".into())
+    }
     /// How many commits landed on the base since `sha`, leaving out MASON's own release
     /// commits. `None`: not known (taken as "something landed").
     fn landed_since(&self, _sha: &str) -> Result<Option<u64>, String> {
         Ok(None)
     }
-    /// Undo `bump`'s commit with a new commit.
+    /// Undo `bump`'s commit with a new commit. A commit that never reached the base
+    /// (a pinned build's) leaves the base alone.
     fn revert_bump(&self, commit: &str) -> Result<(), String>;
     /// Tag `sha` and push the tag. A tag that exists at another sha is an error: tags do not move.
     fn push_tag(&self, tag: &str, sha: &str) -> Result<(), String>;
@@ -203,6 +222,15 @@ pub struct Job {
     pub version: Option<String>,
     /// The owner's reason for building on a sha whose CI is not green.
     pub ci_override: Option<String>,
+    /// The commit to build instead of the base's tip. Only the `after_run` schedule sets it;
+    /// the record keeps it as `base_sha` with the trigger [`AFTER_RUN`], and that is what
+    /// later steps read (decision 3988).
+    pub pinned: Option<String>,
+}
+
+/// The build builds a given commit, not the tip.
+fn is_pinned(r: &BuildRecord) -> bool {
+    r.trigger == AFTER_RUN
 }
 
 /// How a call ended.
@@ -677,7 +705,10 @@ impl Runner {
         let build = plan
             .next_build
             .max(w.next_build_number(job.project, &job.train.name));
-        let base_sha = self.host.local_sha().map_err(infra)?;
+        let (base_sha, trigger) = match &job.pinned {
+            Some(sha) => (sha.clone(), AFTER_RUN.to_string()),
+            None => (self.host.local_sha().map_err(infra)?, job.trigger.clone()),
+        };
         self.emit(EventKind::ReleaseBuildCreated {
             project: job.project,
             train: job.train.name.clone(),
@@ -685,7 +716,7 @@ impl Runner {
             version: version.clone(),
             tag: tag.clone(),
             base_sha,
-            trigger: job.trigger.clone(),
+            trigger,
             previous_build: plan.newest.as_ref().and_then(|e| e.build),
             last_public: plan.last_public.as_ref().and_then(|e| e.build),
             landed: 0,
@@ -758,6 +789,8 @@ impl Runner {
             Asked::NewBuild { version, why } => self.start_locked(&Job {
                 version: Some(version),
                 trigger: retry_trigger(why.as_deref()),
+                // A new build of a retry is of the tip.
+                pinned: None,
                 ..job.clone()
             }),
         }
@@ -1171,7 +1204,13 @@ impl Runner {
             })
             .map(|x| x.build);
         let unsynced = self.host.sync_local_base();
-        let local_sha = self.host.local_sha().map_err(before)?;
+        // A pinned build is judged on its own commit (decision 3988).
+        let (local_sha, pinned_on_base) = if is_pinned(r) {
+            let on = self.host.on_remote_base(&r.base_sha).map_err(before)?;
+            (r.base_sha.clone(), Some(on))
+        } else {
+            (self.host.local_sha().map_err(before)?, None)
+        };
         let base_red = self.host.base_red().map_err(before)?;
         let remote_sha = self.host.remote_sha().map_err(before)?;
         let mut reading = self.host.ci_reading(&local_sha).map_err(before)?;
@@ -1234,6 +1273,7 @@ impl Runner {
             local_sha,
             running,
             ci_override: job.ci_override.clone(),
+            pinned_on_base,
         };
         let log = gate(&facts).map_err(|mut g| {
             if g.gate == Gate::BaseNotRemote {
@@ -1267,9 +1307,13 @@ impl Runner {
     }
 
     fn bump(&self, job: &Job, r: &BuildRecord) -> Result<(), Stop> {
-        let commit = self
-            .host
-            .bump(&job.train, &r.version, r.build, &r.tag, &r.base_sha)
+        let (t, v, b) = (&job.train, &r.version, r.build);
+        let commit = if is_pinned(r) {
+            self.host.bump_pinned(t, v, b, &r.tag, &r.base_sha)
+        } else {
+            self.host.bump(t, v, b, &r.tag, &r.base_sha)
+        };
+        let commit = commit
             .map_err(|e| before(format!("the version bump did not land: {e}")))?;
         // No commit: the files already hold the values, so no `bump` run is attached and the
         // tag goes on the base (`tag_sha`).

@@ -136,6 +136,19 @@ impl Host for Spy {
         self.inner.ci_reading(sha)
     }
     fn ci_pause(&self, _cancelled: &dyn Fn() -> bool) {}
+    fn on_remote_base(&self, sha: &str) -> Result<bool, String> {
+        self.inner.on_remote_base(sha)
+    }
+    fn bump_pinned(
+        &self,
+        t: &Train,
+        v: &str,
+        b: u64,
+        tag: &str,
+        sha: &str,
+    ) -> Result<Option<String>, String> {
+        self.inner.bump_pinned(t, v, b, tag, sha)
+    }
     fn workflow_files(&self, sha: &str) -> Vec<(String, String)> {
         self.inner.workflow_files(sha)
     }
@@ -328,6 +341,7 @@ impl Rig {
             trigger: "test".into(),
             version: Some("3.0.4".into()),
             ci_override: None,
+            pinned: None,
         }
     }
 
@@ -837,6 +851,7 @@ fn resume_job(t: &Train) -> impl Fn(&BuildRecord) -> Option<Job> + '_ {
             trigger: "resume".into(),
             version: None,
             ci_override: None,
+            pinned: None,
         })
     }
 }
@@ -2248,4 +2263,51 @@ fn the_limit_is_three_times_the_trains_typical_build() {
         found[0].line,
         "scratch 3.0.4 build 1 has been running for 5 h, usually 1 h 30 min"
     );
+}
+
+#[test]
+fn a_pinned_build_resumed_after_a_restart_keeps_its_commit() {
+    let rig = Rig::new();
+    let a = gi(&rig.repo, &["rev-parse", "main"]).trim().to_string();
+    rig.land_elsewhere();
+    let b = gi(&rig.origin, &["rev-parse", "main"]).trim().to_string();
+    // The daemon died right after it recorded the build.
+    let mut first = created(1, "3.0.4");
+    if let EventKind::ReleaseBuildCreated {
+        base_sha, trigger, ..
+    } = &mut first
+    {
+        *base_sha = a.clone();
+        *trigger = "after-run".into();
+    }
+    StoreLedger(rig.store.clone()).emit(first).unwrap();
+    rig.fake.script(Scenario::Ready);
+    let t = rig.train.clone();
+    let out = rig.runner.resume(PROJECT, &resume_job(&t));
+    let fin = out.into_iter().next().unwrap().unwrap();
+    assert_eq!(fin.outcome, ReleaseOutcome::Ready, "{fin:?}");
+    let parent = gi(&rig.origin, &["rev-parse", "v3.0.4-1^"]);
+    assert_eq!(parent.trim(), a);
+    assert_eq!(gi(&rig.origin, &["rev-parse", "main"]).trim(), b);
+}
+
+#[test]
+fn a_pinned_build_that_fails_leaves_the_base_alone() {
+    let rig = Rig::new();
+    let a = gi(&rig.repo, &["rev-parse", "main"]).trim().to_string();
+    rig.land_elsewhere();
+    let b = gi(&rig.origin, &["rev-parse", "main"]).trim().to_string();
+    rig.fake.script(Scenario::FailedBeforeUpload);
+    let fin = rig
+        .runner
+        .start(&Job {
+            pinned: Some(a),
+            ..rig.job()
+        })
+        .unwrap();
+    assert_eq!(fin.outcome, ReleaseOutcome::FailedBeforeUpload, "{fin:?}");
+    assert!(!fin.errors.iter().any(|e| e.contains("revert")), "{fin:?}");
+    assert_eq!(gi(&rig.origin, &["rev-parse", "main"]).trim(), b);
+    assert!(rig.tags().is_empty());
+    assert_eq!(gi(&rig.origin, &["for-each-ref", "refs/mason"]).trim(), "");
 }
