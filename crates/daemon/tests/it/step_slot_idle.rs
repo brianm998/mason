@@ -139,6 +139,16 @@ impl Fx {
             .collect()
     }
 
+    /// What the broker and each task are doing, for a wait that gave up.
+    fn report(&self, tasks: &[TaskId]) -> String {
+        let s = self.d.broker.snapshot();
+        let mut out = format!("holders: {}\nwaiting: {}\n", s["holders"], s["waiting"]);
+        for t in tasks {
+            out.push_str(&describe_task(&self.d, *t));
+        }
+        out
+    }
+
     /// Let the cargo runs end, and wait for every exit-script run to be made.
     fn go(&self, tasks: usize) {
         std::fs::write(self.g.path().join("go"), "").unwrap();
@@ -167,16 +177,29 @@ fn with_one_slot_both_suites_of_a_step_run_one_after_the_other() {
 fn two_steps_sharing_two_slots_do_not_block_each_other() {
     let fx = Fx::new(2, 2);
     // Both slots are taken while the tasks reach their cargo suites, so that both cargo requests
-    // are in line and are granted before either run beside asks.
+    // are in line and are granted before either run beside asks. The daemon's own kind of lease,
+    // held until dropped: a `mason run` request with no process behind it is swept away (#4145).
     fx.d.broker.set_limit("test-suite", 2).unwrap();
-    let uses = std::collections::BTreeMap::from([("test-suite".to_string(), 2)]);
-    let blocker = fx.d.broker.lease_open("blocker", &uses);
-    fx.file("One");
-    fx.file("Two");
-    wait_for("both cargo suites in line", 180, || {
-        fx.slot_rows("waiting").len() == 2
-    });
-    fx.d.broker.lease_close(blocker);
+    let blocker = fx
+        .d
+        .broker
+        .acquire_beside(
+            TaskId(0),
+            "blocker",
+            mason_scheduler::Rank::new(true, 0, 0, 0, 0, false),
+            mason_scheduler::Needs::of(&[("test-suite", 2)]),
+            &|| true,
+            &mut |_| {},
+        )
+        .unwrap();
+    let tasks = [fx.file("One"), fx.file("Two")];
+    wait_for_reporting(
+        "both cargo suites in line",
+        180,
+        || fx.slot_rows("waiting").len() == 2,
+        || fx.report(&tasks),
+    );
+    drop(blocker);
     wait_for("both cargo runs and both runs beside in line", 180, || {
         fx.count("cargo-start") == 2 && fx.slot_rows("waiting").len() == 2
     });

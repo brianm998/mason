@@ -892,7 +892,8 @@ fn a_run_that_finds_no_tool_on_the_node_is_environmental_and_placed_elsewhere() 
     let again = spec("run-127-again", None, "mason-no-such-tool-s1468");
     assert!(matches!(
         run_on_b(&p, &again, &|| None),
-        Err(Fail::Environmental(why)) if why.contains("no node is taking work")
+        Err(Fail::Environmental(why))
+            if why.starts_with("no node is taking work (b: ") && why.contains("polled ")
     ));
     let (_, _, cands) = nodes::candidates_for(&p.a, "scratch", "", "mason-no-such-tool-s1468");
     assert!(cands.iter().all(|c| !c.covers), "{cands:?}");
