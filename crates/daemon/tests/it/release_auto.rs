@@ -2,11 +2,13 @@
 
 //! Task 1699 (decision 1847): a train builds by itself, nightly and when its queue drains. A
 //! scratch project with an origin, the fake provider and a clock the test moves; nothing
-//! sleeps. The `exit_` tests are run by scripts/exit/s2072.sh.
+//! sleeps. The `exit_` tests are run by scripts/exit/s2072.sh. The `after_run` tests (decision
+//! 3988) give the workflow's runs from a list in place of GitHub.
 
 use crate::support::lw::*;
 use crate::support::release_fake::{FakeRelease, Scenario};
 use crate::support::*;
+use mason_adapters::github::WorkflowRun;
 use mason_core::*;
 use mason_daemon::config::ProjectCfg;
 use mason_daemon::release_schedule;
@@ -16,7 +18,7 @@ use mason_daemon::schedule::{self, Spec};
 use mason_releases::release_run::Ci;
 use mason_releases::Train;
 use mason_store::ScheduleRow;
-use std::sync::Arc;
+use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
 const MIN: u64 = 60_000;
@@ -55,14 +57,23 @@ settle = "10m"
 min_gap = "1h"
 "#;
 
-struct Green;
+/// CI is green on every commit but those listed.
+#[derive(Default)]
+struct Green {
+    not: Mutex<Vec<(String, Ci)>>,
+    base_red: Mutex<bool>,
+}
 
 impl Judge for Green {
     fn base_red(&self) -> Result<bool, String> {
-        Ok(false)
+        Ok(*self.base_red.lock().unwrap())
     }
-    fn ci(&self, _sha: &str) -> Result<Ci, String> {
-        Ok(Ci::Green)
+    fn ci(&self, sha: &str) -> Result<Ci, String> {
+        let not = self.not.lock().unwrap();
+        Ok(not
+            .iter()
+            .find(|(s, _)| s == sha)
+            .map_or(Ci::Green, |(_, c)| c.clone()))
     }
     fn secret_missing(&self, _t: &Train) -> Result<Option<String>, String> {
         Ok(None)
@@ -72,14 +83,19 @@ impl Judge for Green {
 struct T {
     w: W,
     fake: Arc<FakeRelease>,
+    judge: Arc<Green>,
     /// The simulated midnight (UTC) the test's days start from.
     t0: u64,
 }
 
 fn rig() -> T {
+    rig_of(SCHEDULES, &["night", "drain"])
+}
+
+fn rig_of(schedules: &'static str, names: &[&str]) -> T {
     let w = world_cfg(
         "mode = \"direct\"\nwindow = \"30s\"\n",
-        &|_| SCHEDULES.to_string(),
+        &|_| schedules.to_string(),
         &|c| {
             c.owner_names = vec!["brian".into()];
         },
@@ -94,9 +110,10 @@ fn rig() -> T {
     );
     sync(&w);
     let fake = Arc::new(FakeRelease::new());
+    let judge = Arc::new(Green::default());
     w.d.release_cmds.set_kit(Some(Kit {
         provider: fake.clone(),
-        judge: Arc::new(Green),
+        judge: judge.clone(),
         poll: Duration::from_millis(5),
     }));
     // The next UTC midnight: after every record the real clock stamps, so gaps are positive.
@@ -106,7 +123,7 @@ fn rig() -> T {
         .as_millis() as u64;
     let t0 = (real / DAY + 1) * DAY;
     // The rows the tick would have made when the schedules were first seen.
-    for name in ["night", "drain"] {
+    for name in names {
         w.d.store
             .put_schedule(&ScheduleRow {
                 name: format!("scratch/{name}"),
@@ -118,7 +135,7 @@ fn rig() -> T {
             })
             .unwrap();
     }
-    T { w, fake, t0 }
+    T { w, fake, judge, t0 }
 }
 
 /// What a landing does right after its push (#2587): the local base follows the remote's, by
@@ -257,4 +274,168 @@ fn exit_a_failed_build_is_held_until_something_lands() {
         .expect("due");
     assert!(said.starts_with("started build 2 (nightly)"), "{said}");
     t.until(2, ReleaseOutcome::Ready);
+}
+
+const AFTER: &str = r#"
+[schedule.after]
+kind = "release"
+after_run = { workflow = "gherkin.yml", run_name = "Gherkin: full" }
+min_gap = "1h"
+"#;
+
+const FULL: &str = "Gherkin: full";
+
+/// The runs of `gherkin.yml`, as GitHub would list them.
+#[derive(Default)]
+struct List(Mutex<Vec<WorkflowRun>>, Mutex<Option<String>>);
+
+impl release_schedule::Runs for List {
+    fn runs(&self, workflow: &str, branch: &str) -> Result<Vec<WorkflowRun>, String> {
+        assert_eq!((workflow, branch), ("gherkin.yml", "main"));
+        match self.1.lock().unwrap().clone() {
+            Some(why) => Err(why),
+            None => Ok(self.0.lock().unwrap().clone()),
+        }
+    }
+}
+
+impl List {
+    fn add(&self, sha: &str, title: &str, conclusion: Option<&str>) {
+        let mut v = self.0.lock().unwrap();
+        let id = v.len() as u64 + 1;
+        v.push(WorkflowRun {
+            id,
+            sha: sha.into(),
+            status: if conclusion.is_some() {
+                "completed".into()
+            } else {
+                "in_progress".into()
+            },
+            conclusion: conclusion.map(String::from),
+            title: title.into(),
+            ..Default::default()
+        });
+    }
+
+    fn green(&self, sha: &str) {
+        self.add(sha, FULL, Some("success"));
+    }
+}
+
+fn after_rig() -> (T, Arc<List>) {
+    let t = rig_of(AFTER, &["after"]);
+    let list = Arc::new(List::default());
+    t.w.d.release_cmds.after_run.set_source(list.clone());
+    (t, list)
+}
+
+impl T {
+    fn origin(&self, args: &[&str]) -> String {
+        sh(&self.w.s.origin, args).trim().to_string()
+    }
+
+    fn head(&self) -> String {
+        self.origin(&["rev-parse", "main"])
+    }
+}
+
+#[test]
+fn after_run_builds_the_commit_that_passed_not_the_tip() {
+    let (t, list) = after_rig();
+    let a = t.head();
+    list.green(&a);
+    t.land("feature.txt");
+    let b = t.head();
+    // The base's red is about the tip; the pinned commit's own CI is green.
+    *t.judge.base_red.lock().unwrap() = true;
+    t.fake.script(Scenario::Ready);
+    let said = t.tick("after", t.t0 + HOUR).expect("due");
+    assert!(said.starts_with("started build 1 (after-run)"), "{said}");
+    assert_eq!(
+        t.outlook("after"),
+        format!("starting a build of {}, which passed {FULL}", &a[..10])
+    );
+    t.until(1, ReleaseOutcome::Ready);
+    let r = &t.records()[0];
+    assert_eq!((r.base_sha.as_str(), r.trigger.as_str()), (&*a, "after-run"));
+    // The tag is on a bump commit whose only parent is A; only the tag reaches it.
+    let parents = t.origin(&["rev-list", "--parents", "-n", "1", &r.tag]);
+    let parents: Vec<&str> = parents.split_whitespace().collect();
+    assert_eq!((parents.len(), parents[1]), (2, a.as_str()), "{parents:?}");
+    assert_eq!(t.origin(&["show", &format!("{}:BUILD", r.tag)]), "1");
+    assert_eq!(t.head(), b, "the base gets no commit");
+    assert_eq!(t.origin(&["for-each-ref", "refs/mason"]), "");
+}
+
+#[test]
+fn after_run_ignores_a_run_with_another_title_and_a_red_run() {
+    let (t, list) = after_rig();
+    let a = t.head();
+    list.add(&a, "Gherkin: uiOutlierClickKeeps", Some("success"));
+    list.add(&a, FULL, Some("failure"));
+    list.add(&a, FULL, None);
+    // Green, but not a commit of the base.
+    list.green(&"0".repeat(40));
+    assert_eq!(t.tick("after", t.t0 + HOUR), None);
+    assert_eq!(t.outlook("after"), "waiting for a green Gherkin: full run");
+    // An unreadable list waits and says so.
+    *list.1.lock().unwrap() = Some("HTTP 502".into());
+    assert_eq!(t.tick("after", t.t0 + 2 * HOUR), None);
+    assert_eq!(
+        t.outlook("after"),
+        "waiting: cannot read the runs of gherkin.yml: HTTP 502"
+    );
+    assert!(t.records().is_empty());
+}
+
+#[test]
+fn after_run_starts_one_build_per_green_commit() {
+    let (t, list) = after_rig();
+    list.green(&t.head());
+    t.fake.script(Scenario::Ready);
+    t.tick("after", t.t0 + HOUR).expect("due");
+    t.until(1, ReleaseOutcome::Ready);
+    sync(&t.w);
+    let nothing = "nothing newer than build 1 has passed Gherkin: full";
+    assert_eq!(t.tick("after", t.t0 + 3 * HOUR), None);
+    assert_eq!(t.outlook("after"), nothing);
+    // The release's own bump commit is nothing new, even when a run passes on it.
+    list.green(&t.head());
+    assert_eq!(t.tick("after", t.t0 + 4 * HOUR), None);
+    assert_eq!(t.outlook("after"), nothing);
+    // Something lands: not before a run passes on it.
+    t.land("feature.txt");
+    assert_eq!(t.tick("after", t.t0 + 5 * HOUR), None);
+    let b = t.head();
+    list.green(&b);
+    t.fake.script(Scenario::FailedBeforeUpload);
+    let said = t.tick("after", t.t0 + 6 * HOUR).expect("due");
+    assert!(said.starts_with("started build 2 (after-run)"), "{said}");
+    t.until(2, ReleaseOutcome::FailedBeforeUpload);
+    assert_eq!(t.records()[1].base_sha, b);
+    // A failed build is not tried again on its commit.
+    assert_eq!(t.tick("after", t.t0 + 9 * HOUR), None);
+    assert_eq!(t.records().len(), 2);
+}
+
+#[test]
+fn a_pinned_build_is_refused_when_its_own_ci_is_not_green_and_spends_no_number() {
+    let (t, list) = after_rig();
+    let a = t.head();
+    list.green(&a);
+    for (ci, at, what) in [(Ci::Red, HOUR, "red"), (Ci::Unknown, 2 * HOUR, "unknown")] {
+        *t.judge.not.lock().unwrap() = vec![(a.clone(), ci)];
+        let said = t.tick("after", t.t0 + at).expect("due");
+        let why = format!("not started: CI on {} is {what}", &a[..10]);
+        assert!(said.contains(&why), "{said}");
+        assert!(t.outlook("after").contains(&why), "{}", t.outlook("after"));
+        assert!(t.records().is_empty());
+    }
+    // The next green run, on a commit whose CI is green, takes build 1.
+    t.land("fix.txt");
+    list.green(&t.head());
+    t.fake.script(Scenario::Ready);
+    let said = t.tick("after", t.t0 + 3 * HOUR).expect("due");
+    assert!(said.starts_with("started build 1 (after-run)"), "{said}");
+    t.until(1, ReleaseOutcome::Ready);
 }

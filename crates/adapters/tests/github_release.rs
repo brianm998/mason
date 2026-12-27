@@ -543,6 +543,19 @@ fn a_failed_draft_job_is_marked_unless_a_destination_upload_ran() {
         let draft = failed.iter().find(|j| j.name == "Create draft").unwrap();
         (draft.fills_draft, only_for_want_of_a_runner(failed))
     };
+    // The failed step is named and the job's log end is read (task 3853).
+    let mut logged = script.clone();
+    logged.as_array_mut().unwrap().push(serde_json::json!({
+        "method": "GET", "url": "/actions/jobs/599/logs", "repeat": true,
+        "response": {"status": 200, "body": "first\nerror: last"}
+    }));
+    let t = provider_of(&logged.to_string(), false);
+    let f = t.p.failures(&run_at(0)).unwrap().unwrap();
+    let draft = f.runs[0].failed.iter().find(|j| j.name == "Create draft");
+    assert_eq!(draft.unwrap().step.as_deref(), Some("Collect"));
+    let log = t.p.failed_job_log(&run_at(0), "Create draft").unwrap();
+    assert!(log.unwrap().contains("error: last"));
+    assert_eq!(t.p.failed_job_log(&run_at(0), "no such job").unwrap(), None);
     // The fixture's first job uploaded to TestFlight.
     assert_eq!(marked(&script), (false, false));
     for r in script.as_array_mut().unwrap() {

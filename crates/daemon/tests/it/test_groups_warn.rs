@@ -447,7 +447,7 @@ fn filed_to_fix(w: &W, suite: &str, test: &str, t: TaskId) {
 #[test]
 fn a_new_test_of_a_skipped_task_that_only_warns_lands_unless_the_task_was_to_fix_it() {
     for fixing in [false, true] {
-        let w = world_new_tests("window = \"20m\"\nmax_size = 1\n");
+        let w = world_new_tests("window = \"5s\"\nmax_size = 1\n");
         let file = w.s.config_dir.join("projects/scratch.toml");
         let toml = std::fs::read_to_string(&file).unwrap();
         std::fs::write(&file, toml.replace("\n[agent_env]", &format!("{GROUPS}\n[agent_env]")))

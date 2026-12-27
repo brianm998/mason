@@ -136,6 +136,18 @@ pub struct Progress {
     pub line: String,
     pub settled: bool,
     pub checked_ms: u64,
+    /// The last answer about the green rows, asked for again only when it can have changed.
+    pub greens: Option<Greens>,
+}
+
+/// One answer of [`Store::green_rows_of`], with all it was asked with.
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct Greens {
+    names: Vec<String>,
+    trees: Vec<String>,
+    /// [`Store::green_marker`] of the trees, read before the rows.
+    marker: [i64; 4],
+    rows: Vec<(String, String)>,
 }
 
 impl Progress {
@@ -153,9 +165,12 @@ impl Progress {
                 (k.clone(), v)
             })
             .collect();
+        let greens = self.greens.as_ref().map(
+            |g| json!({"names": g.names, "trees": g.trees, "marker": g.marker, "rows": g.rows}),
+        );
         json!({"url": self.url, "passed": self.passed, "asked": self.asked, "jobs": jobs,
                "entered": entered, "line": self.line, "settled": self.settled,
-               "checked_ms": self.checked_ms})
+               "checked_ms": self.checked_ms, "greens": greens})
     }
 
     pub fn decode(v: &Value) -> Option<Progress> {
@@ -193,8 +208,53 @@ impl Progress {
             line: v["line"].as_str().unwrap_or_default().to_string(),
             settled: v["settled"].as_bool().unwrap_or(false),
             checked_ms: v["checked_ms"].as_u64().unwrap_or(0),
+            greens: Greens::decode(&v["greens"]),
         })
     }
+}
+
+impl Greens {
+    /// `None` for a part that cannot be read: the rows are then asked for again.
+    fn decode(v: &Value) -> Option<Greens> {
+        let get = |k: &str| v.get(k).cloned();
+        Some(Greens {
+            names: serde_json::from_value(get("names")?).ok()?,
+            trees: serde_json::from_value(get("trees")?).ok()?,
+            marker: serde_json::from_value(get("marker")?).ok()?,
+            rows: serde_json::from_value(get("rows")?).ok()?,
+        })
+    }
+}
+
+/// The green rows of `names` on the trees of the `later` commits, from `kept` while the names,
+/// the trees and the rows of those trees are as they were.
+fn green_rows(
+    store: &Store,
+    project: &str,
+    names: &[String],
+    later: &[(String, String)],
+    kept: &mut Option<Greens>,
+) -> Option<Vec<(String, String)>> {
+    let trees: BTreeSet<&String> = later.iter().map(|(_, t)| t).collect();
+    let trees: Vec<String> = trees.into_iter().cloned().collect();
+    if names.is_empty() || trees.is_empty() {
+        return Some(vec![]);
+    }
+    // Before the rows: a row written between the two reads shows in the next marker.
+    let marker = store.green_marker(project, &trees).ok()?;
+    if let Some(k) = kept {
+        if k.marker == marker && k.names == names && k.trees == trees {
+            return Some(k.rows.clone());
+        }
+    }
+    let rows = store.green_rows_of(project, names, &trees).ok()?;
+    *kept = Some(Greens {
+        names: names.to_vec(),
+        trees,
+        marker,
+        rows: rows.clone(),
+    });
+    Some(rows)
 }
 
 /// One failure of the run: a named test or script, or a job that names none.
@@ -471,7 +531,7 @@ fn look(
     // Read before the passes: a rerun notes its pass before it lifts the entry, so an entry
     // missing here has its pass in what is read next.
     let ledger = d.store.ledger().ok()?;
-    let greens = d.store.green_rows_of(&cfg.id, &names).ok()?;
+    let greens = green_rows(&d.store, &cfg.id, &names, &look.later, &mut p.greens)?;
     let reruns = ledger_passes(&d.store, &cfg.id)?;
     read_jobs(src, runs, f, &mut look, &open, p);
 

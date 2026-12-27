@@ -6,8 +6,8 @@ A filed task says how much testing it needs with one word. The word is stored on
 
 | Level    | What runs |
 | -------- | --------- |
-| `none`   | Lint and the build only. No test targets. |
-| `smoke`  | Lint, build and the smoke set (`.mason/smoke-tests.txt`). |
+| `none`   | Lint and the build only. No test targets. The test step still runs the suites that need nothing. |
+| `smoke`  | Lint, build and the smoke set (`.mason/smoke-tests.txt`). The test step still runs the suites that need nothing. |
 | `medium` | The default. The tests the coverage selector picks for the changed files, plus the smoke set (and the regression set when C0 code is touched). |
 | `full`   | Full regression: the whole cargo workspace, the regression set (`.mason/regression-tests.txt`), all exit scripts, and the client suites when clients are touched, at the test step and in the landing batch. |
 
@@ -49,6 +49,10 @@ widened by the selector (C0 code: at least `medium`; a path no coverage pick can
 reaches every target, such as `Cargo.toml`, `.mason/**`, a migration or `build.rs`: `full`), never
 narrowed unless `override`. It is said on the step ("testing level: filed smoke, widened to
 medium: C0 code in x.rs") and in `mason task show`. A batch runs the widest level of its members.
+At `none` and `smoke` the test step still runs every suite that needs nothing: no build of its own
+and no `uses`, its own or its environment's (the shell guards, the format check). They take seconds
+and no slot, and the landing `lint` tier would fail on the same findings. The step's level line
+names them.
 A task below `medium` records a `tests:level` debt for the full test. An `override` below what the
 selector wanted is noted in the debt and listed in `mason digest` as `forced_narrowing`.
 

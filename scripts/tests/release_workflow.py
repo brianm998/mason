@@ -196,6 +196,29 @@ def check(path):
             if not re.search(r"trap .*masond\.log.* ERR", r):
                 p.append(f"{jn}: step must dump masond.log on failure")
 
+    # Task 3698: the installed binaries land a task and the last release updates to this run's
+    # packages; those jobs take no secrets and no release environment, and upload waits for them.
+    collect = "\n".join(str(s.get("run", "")) for s in (up or {}).get("steps", []))
+    for jn, assets in (("linux-land-e2e", ("linux-cli-amd64", "linux-cli-arm64")),
+                       ("macos-land-e2e", ("macos-pkg", "macos-cli-tarballs"))):
+        job = jobs.get(jn)
+        if not job:
+            p.append(f"no {jn} job")
+            continue
+        body = json.dumps(job)
+        if re.search(r"\bsecrets\b", body) or "environment" in job or "write" in json.dumps(job.get("permissions", {})):
+            p.append(f"{jn} must take no secrets, release environment or write permission")
+        if "scripts/package/e2e-installed.sh" not in body or "scripts/package/e2e-previous.sh" not in body:
+            p.append(f"{jn} must run e2e-previous.sh and e2e-installed.sh")
+        for st in job.get("steps", []):
+            if "e2e-installed.sh" in st.get("run", "") and "GH_TOKEN" in json.dumps(st.get("env", {})):
+                p.append(f"{jn}: the step that runs the binaries must not hold the job token")
+        if up and jn not in needs_of(up):
+            p.append(f"upload does not need {jn}")
+        for a in assets:
+            if not re.search(rf"\b{a}:[a-z0-9+-]*\b{jn}\b", collect):
+                p.append(f"upload does not drop {a} when {jn} did not succeed")
+
     for line in text.splitlines():
         if re.search(r"\bapt-get\s+update\b", line) and not line.lstrip().startswith("#"):
             p.append("release.yml runs apt-get update directly; use scripts/package/apt-update.sh")

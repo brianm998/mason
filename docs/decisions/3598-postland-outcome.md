@@ -29,6 +29,10 @@ each batch of the run gets the line `post-land run: <word>: <reason>` in its not
 A red owed-scripts run whose rerun gives no result still holds nothing: the scripts stay owed, and
 the run is recorded as `no_result`.
 
+Task #3993: the landings of a `no_result` run are run again (decision 2870). A bisect or a
+confirming run is compared with the range run by the red names: red on one of them is red; none of
+them red and each finished is green; else it is no result.
+
 ## Waiting time
 
 `mason report` closes a landed batch when it finished. Its `post_land` step takes no waiting time.

@@ -708,10 +708,38 @@ pub(super) fn effective_for(c: &Ctx, paths: Option<&[String]>) -> crate::scope::
     crate::scope::effective_level(testing_of(&c.d, c.task.0), &crate::scope::wants_for(&c.wt, &all))
 }
 
+/// A suite with no build and no `uses` of its own or of its environment (a shell guard, the
+/// format check): it costs seconds and no slot, so testing levels `none` and `smoke` keep it
+/// (#3913). The step's own `uses` do not count, they are not the suite's need.
+fn needs_nothing(def: &Definition, suite: &Suite) -> bool {
+    suite.build.is_none() && suite_uses(def, suite).is_empty()
+}
+
 /// The level line the test step says, when the level is anything but the untouched default.
-pub(super) fn level_line(c: &Ctx) -> Option<String> {
+/// Below `medium` it names the `selected` suites that run because they need nothing.
+pub(super) fn level_line<'a>(
+    c: &Ctx,
+    selected: impl IntoIterator<Item = &'a Suite>,
+) -> Option<String> {
+    use mason_core::testing_level::TestingLevel as L;
     let all = worktree_paths(&c.wt, &c.project.base_ref()).unwrap_or_default();
-    crate::scope::step_line(testing_of(&c.d, c.task.0), &crate::scope::wants_for(&c.wt, &all))
+    let testing = testing_of(&c.d, c.task.0);
+    let wants = crate::scope::wants_for(&c.wt, &all);
+    let mut line = crate::scope::step_line(testing, &wants)?;
+    if matches!(
+        crate::scope::effective_level(testing, &wants).level,
+        L::None | L::Smoke
+    ) {
+        let run: Vec<&str> = selected
+            .into_iter()
+            .filter(|s| needs_nothing(&c.def, s))
+            .map(|s| s.name.as_str())
+            .collect();
+        if !run.is_empty() {
+            line.push_str(&format!("; run as they need nothing: {}", run.join(", ")));
+        }
+    }
+    Some(line)
 }
 
 /// What the effective level does to `suite` in the test step; `None` leaves it to the ordinary
@@ -734,7 +762,10 @@ fn level_step(c: &Ctx, suite: &Suite, reds: Option<&Vec<String>>) -> Option<Step
         L::None | L::Smoke => {
             let _ = ensure_level_debt(&c.d, c.task, eff.level, eff.forced.as_deref());
             // A suite red since its last green is never left to a thinner run.
-            if reds.is_some() || compile_only(&c.def, &c.step, suite) {
+            if reds.is_some()
+                || needs_nothing(&c.def, suite)
+                || compile_only(&c.def, &c.step, suite)
+            {
                 return None;
             }
             let word = eff.level.word();

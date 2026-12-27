@@ -77,6 +77,7 @@ fn reload(d: &Arc<Daemon>) {
 #[test]
 fn a_project_whose_agent_does_not_exist_is_held_until_a_reload_finds_it() {
     let s = Scratch::new("true", happy_script());
+    s.write_project("scratch", "true", "diagnose = true");
     point_at(&s, Path::new("/nonexistent/claude"));
     let d = s.start();
     let t = file_task(&d, "Wait for the agent");

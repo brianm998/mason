@@ -24,7 +24,7 @@ struct DownloadsPage: View {
                 } else if let d = model.downloads {
                     content(d)
                 } else {
-                    Text("Loading downloads…").font(theme.body()).foregroundStyle(theme.muted)
+                    ViewLoadingView(model: model, page: .downloads)
                 }
             }
             .padding(theme.spacingLarge)

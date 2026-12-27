@@ -57,7 +57,9 @@ pub(super) fn baseline(
     lock: &crate::daemon::RepoLock,
     dev: Option<&Dev>,
 ) -> Option<(Vec<String>, Vec<String>)> {
-    baseline_noted(who, c_repo, def, suite, base, lock, dev, &mut None)
+    baseline_noted(
+        who, c_repo, def, suite, base, lock, dev, &mut None, &mut None,
+    )
 }
 
 /// A stable hash of everything that defines how a suite runs, so a stored baseline is
@@ -320,6 +322,7 @@ pub(super) fn baseline_noted(
     lock: &crate::daemon::RepoLock,
     dev: Option<&Dev>,
     note: &mut Option<String>,
+    ran_on: &mut Option<String>,
 ) -> Option<(Vec<String>, Vec<String>)> {
     let hash = suite_def_hash(def, suite);
     // A narrowed run's tests are this change's pick, not the suite's: never cached (s386).
@@ -351,7 +354,7 @@ pub(super) fn baseline_noted(
             return Some((failing, names));
         }
     }
-    let (failing, names, executed, _) = run_on_base(
+    let (failing, names, executed, _, at) = run_on_base(
         who,
         c_repo,
         def,
@@ -362,6 +365,7 @@ pub(super) fn baseline_noted(
         &suite.command,
         "b",
     )?;
+    *ran_on = at;
     // A whole-suite baseline is kept by name only: it matches by name.
     let failing: Vec<String> = failing.into_iter().map(|(t, _)| t).collect();
     // A base that did not build says nothing of the suite's tests to a later reader.
