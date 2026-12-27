@@ -15,7 +15,7 @@ use axum::http::{HeaderMap, Method, StatusCode};
 use axum::middleware::Next;
 use axum::response::{IntoResponse, Response};
 use std::path::{Path, PathBuf};
-use std::sync::Arc;
+use std::sync::{Arc, Mutex};
 
 /// The secret's file name, in the data directory beside `daemon.json`.
 pub const SECRET_FILE: &str = "owner.secret";
@@ -29,6 +29,9 @@ pub fn secret_path(data_dir: &Path) -> PathBuf {
 /// Read the secret, or make it (32 random bytes in hex, mode 0600, by temp file and rename).
 /// It stays the same across restarts, so clients that reconnect after a takeover keep working.
 pub fn load_or_create(data_dir: &Path) -> std::io::Result<String> {
+    // Steps that start together all come here, and share one temp file.
+    static MAKING: Mutex<()> = Mutex::new(());
+    let _one = MAKING.lock().unwrap_or_else(|e| e.into_inner());
     let path = secret_path(data_dir);
     if let Ok(t) = std::fs::read_to_string(&path) {
         let t = t.trim();
@@ -399,6 +402,27 @@ mod tests {
             use std::os::unix::fs::PermissionsExt;
             let m = std::fs::metadata(secret_path(dir.path())).unwrap();
             assert_eq!(m.permissions().mode() & 0o777, 0o600);
+        }
+    }
+
+    #[test]
+    fn callers_at_the_same_moment_all_get_the_one_secret_on_disk() {
+        for _ in 0..20 {
+            let dir = tempfile::tempdir().unwrap();
+            let together = std::sync::Barrier::new(8);
+            let got: Vec<String> = std::thread::scope(|s| {
+                let callers: Vec<_> = (0..8)
+                    .map(|_| {
+                        s.spawn(|| {
+                            together.wait();
+                            load_or_create(dir.path()).unwrap()
+                        })
+                    })
+                    .collect();
+                callers.into_iter().map(|c| c.join().unwrap()).collect()
+            });
+            let kept = std::fs::read_to_string(secret_path(dir.path())).unwrap();
+            assert!(got.iter().all(|g| *g == kept), "{got:?} != {kept}");
         }
     }
 }
