@@ -14,6 +14,7 @@ fn train() -> Train {
 
 fn facts() -> GateFacts {
     GateFacts {
+        pinned_on_base: None,
         base_red: false,
         local_sha: "a".repeat(40),
         remote_sha: Some("a".repeat(40)),
@@ -191,4 +192,20 @@ fn trains_that_bump_one_branch_share_a_lock() {
         lock_key(2, Some("develop"), "a")
     );
     assert_ne!(lock_key(1, None, "a"), lock_key(1, None, "b"));
+}
+
+#[test]
+fn a_pinned_commit_is_judged_on_itself_not_on_the_tip() {
+    let mut f = GateFacts {
+        base_red: true,
+        remote_sha: None,
+        pinned_on_base: Some(true),
+        ..facts()
+    };
+    assert!(gate(&f).is_ok());
+    f.pinned_on_base = Some(false);
+    assert_eq!(gate(&f).unwrap_err().gate, Gate::BaseNotRemote);
+    f.pinned_on_base = Some(true);
+    f.ci = Ci::Red;
+    assert_eq!(gate(&f).unwrap_err().gate, Gate::CiNotGreen);
 }

@@ -916,8 +916,14 @@ fn run_hosted_resuming_unchecked(
             crate::place::note(project, task, &suite.name, "suite", &p);
             Some(crate::remote::Executor::of_place(p))
         });
-    let exec = match (kept, batch, place) {
-        (Some(here), ..) => here,
+    let pinned = match &cover.pin {
+        Some(pin) => Some(super::unrun::pinned_exec(d, project, place, pin)?),
+        None => None,
+    };
+    let exec = match (pinned.or(kept), batch, place) {
+        // A rerun sent back to the first run's host (#3849) goes there or nowhere; a task's run
+        // that keeps its slot here stays.
+        (Some(exec), ..) => exec,
         // A landing batch's suite goes to the host that binds it (#3876).
         (None, Some(b), Some((_, suite))) => {
             let red = cover
@@ -1009,6 +1015,9 @@ fn run_hosted_resuming_unchecked(
         };
         if let Some(ran) = ran {
             return Ok(ran);
+        }
+        if let Some(pin) = &cover.pin {
+            return Err(format!("{} did not take the run", pin.name));
         }
         // Not on GitHub after all: a batch's runner units go back before a node or this machine
         // takes the run.
@@ -2490,8 +2499,15 @@ pub(super) fn env_up(
 }
 
 /// What a run at the base found: each failure with its error, every name seen, tests run.
-/// The last is whether the run ended by itself with exit code 0 (not cut off, not signalled).
-pub(super) type BaseRun = (Vec<(String, String)>, Vec<String>, usize, bool);
+/// Then whether the run ended by itself with exit code 0 (not cut off, not signalled), and last
+/// where it ran, when not on this Mac (`ran on ...`).
+pub(super) type BaseRun = (
+    Vec<(String, String)>,
+    Vec<String>,
+    usize,
+    bool,
+    Option<String>,
+);
 
 /// Run `cmd` in a checkout of `base`: what failed, every name seen, and how many tests ran.
 /// `None` if the checkout, the run or its time limit did not give a result (a signal, a
@@ -2586,6 +2602,7 @@ pub(super) fn run_on_base(
             j.results.names(),
             j.results.executed(),
             ran_clean(&ran),
+            ran.ran_on.clone(),
         ))
     })();
     env_down(who, def, suite, &wt, dev);
@@ -2640,6 +2657,10 @@ pub(super) fn rerun_failing(
     };
     let id = match rec.attach {
         Some(id) => id,
+        // Its own id: the host of the rerun that could not run is not attached to.
+        None if who.cover.pin.is_some() => {
+            format!("{}-rb{}-{}", who.id_prefix, now_ms(), suite.name)
+        }
         None if attempt == 0 && !rec.had_any => format!("{}-r-{}", who.id_prefix, suite.name),
         None => format!("{}-r{}-{}", who.id_prefix, now_ms(), suite.name),
     };
@@ -3918,7 +3939,7 @@ pub(super) fn run_once(c: &Ctx, again: &std::cell::Cell<bool>, pass: u32) {
     // commands, so the step has nothing new to prove for them.
     let gate_greens = crate::greenreuse::load(&c.task_dir());
     // The effective testing level and why, on the step (#3303).
-    if let Some(line) = level_line(c) {
+    if let Some(line) = level_line(c, &chosen) {
         let _ = std::fs::write(c.task_dir().join(LEVEL_FILE), &line);
         details.push(line.clone());
         notes.push(line);
