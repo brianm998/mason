@@ -145,3 +145,29 @@ fn a_ledger_task_from_a_github_run_names_the_run() {
     assert!(tasks[0].body.contains("actions/runs/42"));
     assert!(tasks[0].body.contains("fetch_ci"));
 }
+
+#[test]
+fn a_base_run_on_a_node_is_named_in_the_fix_task() {
+    let (_s, d) = start();
+    let pid = d.project_id_by_name("scratch").unwrap();
+    let seen = Seen {
+        project: pid,
+        project_name: "scratch",
+        task: 1,
+        step: "unit",
+        base: "e1e5940921db",
+        cmd: "sh unit.sh",
+        log_tail: "test needs_the_port ... FAILED",
+        run: Some("ran on node studio (arm64), 3 s"),
+        follows: None,
+    };
+    record_red(&d, "unit", &seen, &["needs_the_port".to_string()]);
+    let tasks = fix_tasks(&d);
+    assert_eq!(tasks.len(), 1);
+    let body = &tasks[0].body;
+    assert!(
+        body.contains("(the merge base of task #1 in scratch on node studio)"),
+        "{body}"
+    );
+    assert!(!body.contains("Seen in a GitHub run"), "{body}");
+}

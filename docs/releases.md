@@ -197,6 +197,7 @@ A train must meet these items. The setup session's gap analysis walks this list.
   (same keys, plus `train` and `enabled`) replaces it for that train or, with `enabled = false`,
   switches it off. Either starts private builds with the trigger `nightly` or `drained`; see
   decisions 1847 and 2583. A repository schedule waits for the train's first ready build.
+  A registration table may instead take `after_run` (below), with the trigger `after-run`.
 - **C6** Progress: how MASON follows the run, step by step.
 - **C7** Outcome: how the run's result is read back and mapped to one of the five outcomes.
 - **C8** Resume: how an interrupted or unconfirmed run is picked up again by watching the tag.
@@ -219,6 +220,18 @@ A train must meet these items. The setup session's gap analysis walks this list.
   schedule: a `[schedule.x] kind = "release"` table for a train replaces the repository's
   schedule for it entirely, and `enabled = false` on such a table turns that train's
   automatic builds off. `every_days` is accepted there too.
+- A registration table may say `after_run = { workflow = "gherkin.yml", run_name = "Gherkin: full" }`
+  in place of `at` and `when_drained` (it is refused beside them: those build the tip). It builds
+  the commit that the newest green run of that workflow and title on the base branch tested, when
+  that commit is ahead of the newest build's and holds more than release commits. So a train never
+  goes backwards, one green run starts at most one build, and a failed build is not tried again on
+  its commit. `every_days` and `min_gap` still apply. The runs are read at most every 10 minutes,
+  with conditional requests, from the `[ci]` repository on GitHub; while they cannot be read the
+  train waits. The gate judges the pinned commit: its own CI and that it is on the remote base,
+  not the tip's state. If its CI is not green no build number is spent. When the commit is not the
+  base's head, the bump commit has it as its only parent and only the tag reaches it (it waits
+  under `refs/mason/release/<tag>` until the tag is out); the base gets no commit. A retry that
+  makes a new build builds the tip. See decision 3988.
 - A repository schedule is inert until the train has a build that ended `ready`, so landing
   a new release.toml never starts an unattended first build; the sidebar says "automatic
   builds start after the first ready build". A registration schedule starts as it always did.

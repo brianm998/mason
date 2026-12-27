@@ -35,22 +35,36 @@ impl std::fmt::Display for CallError {
     }
 }
 
+/// `why`, and the reason the daemon last refused to start, if that is why it is down.
+fn down(data_dir: &Path, why: String) -> CallError {
+    CallError::NotRunning(match mason_daemon::config_check::reason(data_dir) {
+        Some(r) => format!("{why}\nIt last refused to start: {r}"),
+        None => why,
+    })
+}
+
 pub fn find(data_dir: &Path) -> Result<Daemon, CallError> {
     let info = data_dir.join("daemon.json");
     let text = std::fs::read_to_string(&info).map_err(|_| {
-        CallError::NotRunning(format!(
-            "masond is not running (no {} yet). Start it with `masond`.",
-            info.display()
-        ))
+        down(
+            data_dir,
+            format!(
+                "masond is not running (no {} yet). Start it with `masond`.",
+                info.display()
+            ),
+        )
     })?;
     let v: Value = serde_json::from_str(&text)
         .map_err(|e| CallError::Io(format!("{}: {e}", info.display())))?;
     let pid = v["pid"].as_u64().unwrap_or(0) as u32;
     if !mason_step_host::registry::pid_alive(pid) {
-        return Err(CallError::NotRunning(format!(
-            "masond is not running (pid {pid} from {} is gone). Start it with `masond`.",
-            info.display()
-        )));
+        return Err(down(
+            data_dir,
+            format!(
+                "masond is not running (pid {pid} from {} is gone). Start it with `masond`.",
+                info.display()
+            ),
+        ));
     }
     let token = std::env::var("MASON_RUN_TOKEN")
         .unwrap_or_default()

@@ -4,9 +4,18 @@ package mason.android
 import androidx.compose.animation.core.SnapSpec
 import androidx.compose.animation.core.TweenSpec
 import androidx.compose.ui.geometry.Offset
+import kotlinx.coroutines.runBlocking
 import mason.MasonTokens
+import mason.android.ui.phoneCanvasScroll
+import mason.android.ui.phoneCardLines
 import mason.android.ui.phoneMotion
+import mason.android.ui.phonePageScroll
+import mason.monitor.GPoint
 import mason.monitor.Motion
+import mason.monitor.TaskCardContent
+import mason.monitor.TaskCardLayout
+import mason.monitor.ui.AnchorKeeper
+import mason.monitor.ui.LineFades
 import mason.monitor.TaskCardSize
 import mason.monitor.TaskGraphGeometry
 import mason.monitor.ui.GraphMotion
@@ -15,6 +24,7 @@ import mason.v1.GraphNode
 import mason.v1.TaskGraphView
 import org.junit.Assert.assertEquals
 import org.junit.Assert.assertNotSame
+import org.junit.Assert.assertNull
 import org.junit.Assert.assertSame
 import org.junit.Assert.assertTrue
 import org.junit.Test
@@ -105,9 +115,120 @@ class PhoneGraphMotionTest {
 
     @Test fun theFirstViewAfterAReconnectMovesAtOnce() = assertAtOnce(shown(), connection = 2)
 
-    @Test fun anotherOrientationMovesAtOnce() = assertAtOnce(shown(), g = geometry(after, vertical = true))
+    /** A rotate or a new card size starts where the cards are and ends where [g] puts them. */
+    private fun assertSlides(g: TaskGraphGeometry) {
+        val old = geometry(before)
+        val m = shown()
+        val two = m.card(2).position
+        m.update(before, g, 1, on)
+        assertSame(two, m.card(2).position)
+        assertEquals(MasonTokens.motionMove, (m.moveSpec as TweenSpec<*>).durationMillis)
+        assertEquals(MasonTokens.motionMove, (m.relaySpec as TweenSpec<*>).durationMillis)
+        assertEquals(MasonTokens.motionNormal, (m.lineFade as TweenSpec<*>).durationMillis)
+        assertEquals(0f, m.relay.value)
+        assertEquals(Offset(old.cardWidth.toFloat(), old.cardHeight.toFloat()), m.cardBox(g))
+        assertEquals(old.cardRect(before.nodes[1]), m.rects(old).getValue(2).copy(width = old.cardWidth, height = old.cardHeight))
+        assertEquals(maxOf(old.canvasWidth, g.canvasWidth).toFloat(), m.canvas(g).x)
+        assertEquals(maxOf(old.canvasHeight, g.canvasHeight).toFloat(), m.canvas(g).y)
+        val end = g.cardRect(before.nodes[1])
+        assertEquals(Offset(end.minX.toFloat(), end.minY.toFloat()), m.card(2).target)
+        runBlocking { m.relay.snapTo(1f) }
+        assertEquals(Offset(g.cardWidth.toFloat(), g.cardHeight.toFloat()), m.cardBox(g))
+        assertEquals(Offset(g.canvasWidth.toFloat(), g.canvasHeight.toFloat()), m.canvas(g))
+    }
 
-    @Test fun anotherCardSizeMovesAtOnce() = assertAtOnce(shown(), g = geometry(after, scale = 2.0))
+    @Test fun anotherOrientationSlidesThere() = assertSlides(geometry(before, vertical = true))
+
+    @Test fun anotherCardSizeGrowsThere() = assertSlides(geometry(before, scale = 2.0))
+
+    private fun assertRelaidAtOnce(g: TaskGraphGeometry, motion: Motion = on, view: TaskGraphView = after) {
+        val m = shown(view, motion)
+        assertAtOnce(m, view, g, motion = motion)
+        assertEquals(1f, m.relay.value)
+        assertTrue(m.lineFade is SnapSpec<*>)
+        assertEquals(Offset(g.cardWidth.toFloat(), g.cardHeight.toFloat()), m.cardBox(g))
+    }
+
+    @Test fun withoutMotionAnotherOrientationAndSizeAreAtOnce() {
+        for (motion in listOf(Motion(), Motion(enabled = true, reduced = true), phoneMotion(0f))) {
+            assertRelaidAtOnce(geometry(after, vertical = true), motion)
+            assertRelaidAtOnce(geometry(after, scale = 2.0), motion)
+        }
+    }
+
+    @Test fun overTheLimitAnotherSizeIsAtOnceThoughNoCardMoves() {
+        val many = TaskGraphView(nodes = (1..Motion.MOVE_LIMIT + 1).map { node(it.toLong(), 0) })
+        assertRelaidAtOnce(geometry(many, scale = 2.0), view = many)
+    }
+
+    private val wide = TaskGraphView(nodes = (0..30).map { node(it.toLong() + 1, it, it % 3) })
+
+    private fun nearestSlot(g: TaskGraphGeometry, scroll: GPoint): Int {
+        val along = if (g.vertical) scroll.y else scroll.x
+        return (0..30).minBy { kotlin.math.abs(g.slotOffset(it) - g.slotOffset(0) - along) }
+    }
+
+    @Test fun theSlotNearestTheOriginStaysThere() {
+        val flat = geometry(wide)
+        for (to in listOf(geometry(wide, vertical = true), geometry(wide, scale = 2.0), geometry(wide, scale = 0.75))) {
+            for (scroll in listOf(GPoint(0.0, 0.0), GPoint(700.0, 20.0), GPoint(1234.0, 0.0))) {
+                val kept = to.keptScroll(flat, scroll)
+                assertEquals(nearestSlot(flat, scroll), nearestSlot(to, kept))
+                // And back again.
+                assertEquals(nearestSlot(flat, scroll), nearestSlot(flat, flat.keptScroll(to, kept)))
+            }
+            assertEquals(GPoint(0.0, 0.0), to.keptScroll(flat, GPoint(0.0, 0.0)))
+        }
+        val far = GPoint(1.0e6, 0.0)
+        assertEquals(flat.canvasWidth - 300, flat.keptScroll(flat, far, viewportWidth = 300.0).x, 0.001)
+    }
+
+    @Test fun theKeeperReadsTheScrollOnlyForARelayout() {
+        val keeper = AnchorKeeper()
+        var reads = 0
+        val read = { reads++; GPoint(500.0, 0.0) }
+        val flat = geometry(wide)
+        val upright = geometry(wide, vertical = true)
+        assertNull(keeper.update(flat, 0.0, 0.0, read))
+        assertNull(keeper.update(geometry(wide), 0.0, 0.0, read))
+        val move = keeper.update(upright, 0.0, 0.0, read)!!
+        assertEquals(upright.keptScroll(flat, GPoint(500.0, 0.0)), move.end)
+        assertSame(move, keeper.update(upright, 0.0, 0.0, read))
+        assertEquals(1, reads)
+    }
+
+    @Test fun theScreenScrollMovesOnlyInsideTheCanvas() {
+        assertEquals(0, phoneCanvasScroll(40, 100))
+        assertEquals(60, phoneCanvasScroll(160, 100))
+        assertEquals(40, phonePageScroll(40, 100, 0))
+        assertEquals(350, phonePageScroll(160, 100, 250))
+        assertEquals(100, phonePageScroll(160, 100, 0))
+    }
+
+    @Test fun onlyAChangeOfSizeFadesALine() {
+        val fades = LineFades<Int, String>()
+        assertEquals(1f, fades.update("s", listOf(1 to "a"), fade = true).single().alpha.value)
+        // Another line at the same size is there at once.
+        assertEquals(listOf(1f, 1f), fades.update("s", listOf(1 to "a", 2 to "b"), fade = true).map { it.alpha.value })
+        val grown = fades.update("m", listOf(1 to "a", 2 to "b", 3 to "c"), fade = true)
+        assertEquals(listOf(1f, 1f, 0f), grown.map { it.alpha.value })
+        val shrunk = fades.update("s", listOf(1 to "a"), fade = true)
+        assertEquals(listOf(false, true, true), shrunk.map { it.leaving })
+        assertEquals("b", shrunk[1].value)
+        shrunk.drop(1).forEach { fades.drop(it) }
+        assertEquals(1, fades.update("s", listOf(1 to "a"), fade = true).size)
+        // Without motion a line goes at once.
+        fades.update("m", listOf(1 to "a", 2 to "b"), fade = false)
+        assertEquals(1, fades.update("s", listOf(1 to "a"), fade = false).size)
+    }
+
+    @Test fun aCardDrawsItsTitleAndActivityByItsSize() {
+        val content = TaskCardContent(title = "Title", activity = "doing")
+        fun lines(size: TaskCardSize) = phoneCardLines(TaskCardLayout.fit(content, size)).map { it.first }
+        assertEquals(emptyList<TaskCardLayout.Line>(), lines(TaskCardSize.XS))
+        assertEquals(listOf(TaskCardLayout.Line.TITLE), lines(TaskCardSize.S))
+        assertEquals(listOf(TaskCardLayout.Line.TITLE, TaskCardLayout.Line.ACTIVITY), lines(TaskCardSize.M))
+    }
 
     @Test fun anotherTextSizeMovesAtOnce() = assertAtOnce(shown(), g = geometry(after, zoom = 1.5))
 

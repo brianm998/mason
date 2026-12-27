@@ -39,17 +39,22 @@ struct GraphTipView: View {
     let tip: GraphProgressBar.Tip
     let width: CGFloat
     let theme: Theme
+    /// How the tip follows a growing fill; nil places it at once.
+    var move: Animation?
 
     var body: some View {
         TimelineView(.periodic(from: .now, by: 0.5)) { ctx in
             let now = UInt64(max(0, ctx.date.timeIntervalSince1970 * 1000))
             let flash = tip.flashing(nowMs: now, reduceMotion: reduceMotion)
             let o = tip.opacity(nowMs: now)
-            if o > 0 {
-                Rectangle().fill(Color.white.opacity(flash ? 1 : o)).frame(width: flash ? 3 : 2)
-                    .offset(x: min(max(0, width * CGFloat(tip.position) - 2), max(0, width - 2)))
-                    .shadow(color: .white.opacity(flash ? 0.9 : 0), radius: 2)
-            }
+            // Drawn while faded out too, so the next update moves it rather than adding it.
+            Rectangle().fill(Color.white.opacity(flash ? 1 : o)).frame(width: flash ? 3 : 2)
+                .shadow(color: .white.opacity(flash ? 0.9 : 0), radius: 2)
+                // The flash and the fade stay immediate: only the place moves.
+                .animation(nil, value: tip.position)
+                .opacity(o > 0 ? 1 : 0)
+                .offset(x: min(max(0, width * CGFloat(tip.position) - 2), max(0, width - 2)))
+                .animation(move, value: tip.position)
         }
         .accessibilityHidden(true)
     }

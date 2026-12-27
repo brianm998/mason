@@ -24,6 +24,7 @@
 use crate::contract_token::ServeSession;
 use crate::cpu::CpuSource;
 use crate::daemon::{now_ms, Daemon};
+use crate::downtime::{age_up, down_within, Entry};
 use mason_adapter_api::contract::HEALTH_ACTIONS;
 use mason_adapter_api::{AgentEvent, SessionSpec, StepKind};
 use mason_adapters::runner::{RunnerConfig, StepEnd, StepRunner};
@@ -43,7 +44,7 @@ const BATCH_MOVING_MS: u64 = 60 * 60_000;
 
 /// How long the unfinished batch that lists land step `t` has been quiet: since its last phase
 /// row or its runs' last report. `None` when no such batch exists.
-fn batch_quiet_ms(d: &Daemon, t: &Task, now: u64) -> Option<u64> {
+fn batch_quiet_ms(d: &Daemon, t: &Task, downs: &[Entry], now: u64) -> Option<u64> {
     let p = d.project(t.project)?;
     let b = d
         .store
@@ -53,11 +54,17 @@ fn batch_quiet_ms(d: &Daemon, t: &Task, now: u64) -> Option<u64> {
         .find(|b| {
             b.finished_at.is_none() && b.tasks.split(',').any(|x| x.trim().parse() == Ok(t.id.0))
         })?;
-    Some(quiet_of(d, p.id.as_str(), &b, now))
+    Some(quiet_of(d, p.id.as_str(), &b, downs, now))
 }
 
 /// Since batch `b` last progressed or changed phase.
-fn quiet_of(d: &Daemon, project: &str, b: &mason_store::BatchRow, now: u64) -> u64 {
+fn quiet_of(
+    d: &Daemon,
+    project: &str,
+    b: &mason_store::BatchRow,
+    downs: &[Entry],
+    now: u64,
+) -> u64 {
     let entered = d
         .store
         .batch_phase_rows(b.id)
@@ -70,12 +77,17 @@ fn quiet_of(d: &Daemon, project: &str, b: &mason_store::BatchRow, now: u64) -> u
         .filter_map(|x| x.trim().parse().ok())
         .collect();
     let live = crate::batch_progress::collect(d, project, b.id, &members, entered, &[]);
-    now.saturating_sub(live.last_progress_ms.max(entered))
+    age_up(downs, live.last_progress_ms.max(entered), now)
 }
 
 /// The unfinished batches of each project with a landing task, each with those tasks
 /// (`landing` is (project, task)).
-fn open_batches(d: &Daemon, landing: &[(String, u64)], now: u64) -> Vec<health::OpenBatchFact> {
+fn open_batches(
+    d: &Daemon,
+    landing: &[(String, u64)],
+    downs: &[Entry],
+    now: u64,
+) -> Vec<health::OpenBatchFact> {
     let projects: std::collections::BTreeSet<&str> =
         landing.iter().map(|(p, _)| p.as_str()).collect();
     let mut out = Vec::new();
@@ -89,7 +101,7 @@ fn open_batches(d: &Daemon, landing: &[(String, u64)], now: u64) -> Vec<health::
             if b.finished_at.is_none() {
                 out.push(health::OpenBatchFact {
                     batch: b.id,
-                    quiet_ms: quiet_of(d, project, &b, now),
+                    quiet_ms: quiet_of(d, project, &b, downs, now),
                     tasks: tasks.clone(),
                 });
             }
@@ -162,10 +174,16 @@ fn mask_hashes(line: &str) -> String {
 
 /// How long a step has been silent. The daemon's own idle note is never life. With a job, an
 /// answered poll counts (`alive_ms`); with none, only a real change does, so a host that answers
-/// but runs nothing is not kept looking alive.
-pub(crate) fn silence_ms(progress: &[mason_core::progress::Progress], running: bool, in_state_ms: u64, now: u64) -> u64 {
+/// but runs nothing is not kept looking alive. Time masond was down is not silence.
+pub(crate) fn silence_ms(
+    progress: &[mason_core::progress::Progress],
+    running: bool,
+    in_state_ms: u64,
+    downs: &[Entry],
+    now: u64,
+) -> u64 {
     crate::never_polled::life_ms(progress, running)
-        .map_or(in_state_ms, |at| now.saturating_sub(at))
+        .map_or(in_state_ms, |at| age_up(downs, at, now))
 }
 
 #[cfg(test)]
@@ -184,19 +202,19 @@ mod silence_tests {
     #[test]
     fn silence_ignores_the_idle_note() {
         let p = [rec("no job running for test; step open 5 min", 999_000, 999_000)];
-        assert_eq!(silence_ms(&p, false, 50_000, 1_000_000), 50_000);
+        assert_eq!(silence_ms(&p, false, 50_000, &[], 1_000_000), 50_000);
     }
 
     #[test]
     fn silence_ignores_poll_heartbeat_without_a_job() {
         let p = [rec("compiling", 400_000, 940_000)];
-        assert_eq!(silence_ms(&p, false, 9_999_999, 1_000_000), 600_000);
+        assert_eq!(silence_ms(&p, false, 9_999_999, &[], 1_000_000), 600_000);
     }
 
     #[test]
     fn silence_with_a_job_uses_the_poll() {
         let p = [rec("compiling", 400_000, 940_000)];
-        assert_eq!(silence_ms(&p, true, 9_999_999, 1_000_000), 60_000);
+        assert_eq!(silence_ms(&p, true, 9_999_999, &[], 1_000_000), 60_000);
     }
 
     #[test]
@@ -205,7 +223,7 @@ mod silence_tests {
             rec("no job running for test; step open 5 min", 990_000, 990_000),
             rec("real", 900_000, 900_000),
         ];
-        assert_eq!(silence_ms(&p, false, 9_999_999, 1_000_000), 100_000);
+        assert_eq!(silence_ms(&p, false, 9_999_999, &[], 1_000_000), 100_000);
     }
 }
 
@@ -341,6 +359,8 @@ pub fn gather(d: &Arc<Daemon>, now: u64) -> Facts {
     let run_waits = d.broker.run_waits_snapshot();
     let diagnoses = d.store.diagnoses(None).unwrap_or_default();
     let self_pid = crate::proposals::self_project(d).map(|(p, _)| p);
+    // Every age below that a stuck rule judges leaves out the time masond was down.
+    let downs = crate::downtime::entries(&d.cfg.data_dir);
     let mut landing_ids: Vec<(String, u64)> = Vec::new();
     let mut landing_failed = 0;
     let mut landed = 0;
@@ -360,7 +380,9 @@ pub fn gather(d: &Arc<Daemon>, now: u64) -> Facts {
         if crate::agentbin::is_waiting(d, t) {
             continue;
         }
-        let in_state = now.saturating_sub(t.state_entered_at.0);
+        let in_state = age_up(&downs, t.state_entered_at.0, now);
+        // "In the last day" is a span of the calendar, downtime included.
+        let entered_ago = now.saturating_sub(t.state_entered_at.0);
         let last_start = ix.last_start_of(t.id);
         let wait = waits.get(&t.id).cloned();
         let hf = holders
@@ -368,7 +390,7 @@ pub fn gather(d: &Arc<Daemon>, now: u64) -> Facts {
             .and_then(|(since, depth, position, check)| {
                 health::holder_fact(since, now, *depth, *position, *check)
             });
-        let since_run = now.saturating_sub(t.state_entered_at.0.max(last_start));
+        let since_run = age_up(&downs, t.state_entered_at.0.max(last_start), now);
         // A wait beside the step's own lease (a base check's slot) is not in the broker's task
         // snapshot: the task's open wait holds it.
         let beside = (wait.is_none() && t.state.is_step())
@@ -398,7 +420,7 @@ pub fn gather(d: &Arc<Daemon>, now: u64) -> Facts {
                 }
             }
             State::Landed if Some(t.project) == self_pid => {
-                if in_state < DAY_MS {
+                if entered_ago < DAY_MS {
                     landed += 1;
                 }
             }
@@ -407,7 +429,7 @@ pub fn gather(d: &Arc<Daemon>, now: u64) -> Facts {
                 let wants = class_code && d.project(t.project).is_some_and(|p| p.diagnose);
                 let failure = t.failure.clone().unwrap_or_default();
                 if Some(t.project) == self_pid
-                    && in_state < DAY_MS
+                    && entered_ago < DAY_MS
                     && failure.to_lowercase().contains("land")
                 {
                     landing_failed += 1;
@@ -439,14 +461,14 @@ pub fn gather(d: &Arc<Daemon>, now: u64) -> Facts {
             if running {
                 x.running += 1;
             }
-            let silent = silence_ms(&d.progress_of_task(t.id), running, in_state, now);
+            let silent = silence_ms(&d.progress_of_task(t.id), running, in_state, &downs, now);
             // A wait on a live GitHub run posts no progress.
             let silent =
                 crate::remote_runs::remote_quiet_ms(&d.cfg.hosts_dir(), t.id.0, silent, now);
             // A host queued for a lease is judged by overloaded:slots and
             // stuck:wait:N, not as silent.
             let batch_quiet = (t.state == State::Landing)
-                .then(|| batch_quiet_ms(d, t, now))
+                .then(|| batch_quiet_ms(d, t, &downs, now))
                 .flatten();
             if running
                 && silent > 0
@@ -554,6 +576,7 @@ pub fn gather(d: &Arc<Daemon>, now: u64) -> Facts {
                         .collect::<Vec<_>>(),
                     t.state_entered_at.0,
                     now,
+                    &|from, to| down_within(&downs, from, to),
                 ),
                 ci_progress_ms,
                 provider_pause: match &t.activity {
@@ -616,7 +639,7 @@ pub fn gather(d: &Arc<Daemon>, now: u64) -> Facts {
             x.slot_waits.push((t.id.0, r, ms));
         }
     }
-    x.open_batches = open_batches(d, &landing_ids, now);
+    x.open_batches = open_batches(d, &landing_ids, &downs, now);
     // Free slots: nothing that could start is waiting on a resource, and nothing runs.
     x.free_slots = x.running == 0 && waits.is_empty();
     x.paused = !d.store.pauses(now).unwrap_or_default().is_empty();

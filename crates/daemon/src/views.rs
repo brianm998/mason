@@ -4067,9 +4067,7 @@ fn log_tail(d: &Daemon, id: u64) -> String {
             return tail;
         }
     }
-    let log = crate::http::render_logs(d, id);
-    let lines: Vec<&str> = log.lines().collect();
-    let tail = lines[lines.len().saturating_sub(40)..].join("\n");
+    let tail = crate::http::last_log_lines(d, id, 40);
     if let Ok(mut c) = CACHE.lock() {
         let m = c.get_or_insert_with(Default::default);
         if m.len() >= 64 {
