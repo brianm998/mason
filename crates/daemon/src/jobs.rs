@@ -7328,6 +7328,7 @@ fn weakening_check(c: &Ctx, s: &crate::config::SelfCfg, note_file: PathBuf) -> W
                 &change.files,
                 &change.diff,
                 head,
+                &change.range,
                 model.as_deref(),
             );
             if let crate::trustreview::Judged::Approved(r) = &judged {
@@ -8962,6 +8963,17 @@ fn run_session(c: &Ctx, input: &SessionInput, dir: &Path) -> Option<Session> {
         return None;
     };
     record_usage(c, &spec, &report);
+    // A lost host whose work was accepted is not replaced, so what it left running is
+    // stopped here.
+    if report.after_accept.is_some() {
+        let root = c.d.cfg.hosts_dir();
+        for id in mason_adapters::hosted::lost_invocations(&root, &session_key(c)) {
+            mason_step_host::registry::reap_dir_by(
+                &root.join(id),
+                "daemon: reaping a lost host whose work was accepted",
+            );
+        }
+    }
 
     // The retry ladder: a step that ended with no result, or whose agent
     // crashed, is tried again from a fresh session on the next model up. Not
@@ -9305,7 +9317,29 @@ fn settle_holds(
             report = runner.resume(report, hold_note(), spec.clone(), contract);
         }
     }
-    crate::holds::session_ended(&c.d, &c.project.account, c.task.0, false);
+    let account = &c.project.account;
+    // The work was accepted, so there is nothing to wait for; a limit or an outage the
+    // session ran into after that still holds the account.
+    if let Some(end) = &report.after_accept {
+        tracing::warn!(
+            task = c.task.0,
+            run = c.run.0,
+            "accepted, though the session then ended badly: {}",
+            end.how
+        );
+        if !c.alt {
+            let said = format!("accepted; afterwards {}", end.how);
+            c.d.progress_report(c.run, |p, now| p.set_message(&said, now));
+        }
+    }
+    let held = report.hold();
+    if let Some(reason) = held {
+        if let Some(u) = &report.usage {
+            crate::usage::record_snapshot(&c.d, account, u);
+        }
+        crate::holds::observe_end(&c.d, account, c.task.0, reason);
+    }
+    crate::holds::session_ended(&c.d, account, c.task.0, held.is_some());
     Some(report)
 }
 

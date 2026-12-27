@@ -27,7 +27,7 @@ use crate::config::{ProjectCfg, SelfCfg};
 use crate::daemon::now_ms;
 use crate::jobs::Ctx;
 use crate::protect;
-use crate::update::{Boots, Runtimes};
+use crate::update::{Boots, Rule, Runtimes};
 use crate::Daemon;
 use mason_core::*;
 use mason_landing::git;
@@ -893,18 +893,18 @@ fn agent_review(
         files: &ch.files,
         diff: &ch.diff,
         head,
+        range: &ch.range,
         hash,
         own: &own,
     };
     match crate::trustreview::review(c, &input, cfg.review_model.as_deref()) {
         Ok(r) => {
-            crate::attention::intervene(
+            crate::trustreview::record(
                 d,
-                "trust_review",
                 Some(c.task),
-                &format!("{}{}", crate::submit::REVIEWER_PREFIX, r.model),
+                Ok(&r),
                 &format!("{}: {}", r.verdict.name(), r.summary),
-                &crate::trustreview::record_json(&r, hash),
+                hash,
             );
             if r.verdict == crate::trustreview::Verdict::Approve && own.is_empty() {
                 let mut reasons = format!(
@@ -931,14 +931,7 @@ fn agent_review(
             wait_for_owner(c, head, &format!("{why}; {note}"), hash, coverable)
         }
         Err(e) => {
-            crate::attention::intervene(
-                d,
-                "trust_review",
-                Some(c.task),
-                crate::submit::REVIEWER_PREFIX,
-                &format!("failed: {e}"),
-                &crate::trustreview::failed_json(&e, hash),
-            );
+            crate::trustreview::record(d, Some(c.task), Err(&e), &format!("failed: {e}"), hash);
             let note = crate::trustreview::failed_note(&e);
             wait_for_owner(c, head, &format!("{why}; {note}"), hash, coverable)
         }
@@ -1388,6 +1381,12 @@ pub fn on_start(d: &Arc<Daemon>) {
     if filed {
         return;
     }
+    // The rule the loader applied; without one, the database could not be read.
+    let said = match rt.rollback_rule().as_deref() {
+        Some("short") => Rule::Short.says(),
+        Some("long") => Rule::Long.says(),
+        _ => "could not read the database",
+    };
     let boots: Vec<String> = Boots::new(&rt)
         .all()
         .into_iter()
@@ -1406,8 +1405,8 @@ pub fn on_start(d: &Arc<Daemon>) {
             project: *pid,
             title: format!("Investigate the rollback from {}", &from[..from.len().min(12)]),
             body: format!(
-                "The update to {from} crashed three times in five minutes and the daemon rolled back to {to} (at {at} ms).\\n\\nStarts of that build, newest first:\\n{}\\n\\nFind out why it crashed and fix it. Self-tasks are on hold until the cooldown ends.",
-                boots.join("\\n")
+                "The update to {from} {said} and the daemon rolled back to {to} (at {at} ms).\n\nStarts of that build, newest first:\n{}\n\nFind out why and fix it. Self-tasks are on hold until the cooldown ends.",
+                boots.join("\n")
             ),
             priority: Priority::High,
             trust: TrustSource::Owner,
