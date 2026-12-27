@@ -320,7 +320,7 @@ pub fn judge_output(s: &SuiteSpec, output: &str, exit: Option<i32>, took: Durati
         Verdict::Vacuous { executed, needed } => {
             b.problem = Some(format!("proved nothing: {executed} test(s) found by the parser, at least {needed} needed. Either there are no tests yet or the output is in a form the `{}` parser does not read", s.parser))
         }
-        Verdict::Red { why, failures } => {
+        Verdict::Red { why, failures, .. } => {
             b.problem = Some(format!("red before any change: {why}{}", if failures.is_empty() { String::new() } else { format!(" ({})", failures.iter().take(3).cloned().collect::<Vec<_>>().join(", ")) }))
         }
     }
