@@ -1496,7 +1496,7 @@ fn run_suite_credited(
         };
         // Every failure is a warning: known before any rerun or base run is spent on it.
         let early = match &j.verdict {
-            Verdict::Red { failures, why }
+            Verdict::Red { failures, why, .. }
                 if network_failed_run(&ran, &j.output).is_none()
                     && !all_failures_missing_helper(&j.output, failures)
                     && in_place_marks(&j.output).0.is_empty() =>
@@ -1684,7 +1684,7 @@ fn run_suite_credited(
             }
             // A split run cut between shards with nothing failed is no result, never the
             // task's red (#3848).
-            Verdict::Red { failures, why }
+            Verdict::Red { failures, why, .. }
                 if why == RAN_OUT_OF_TIME
                     && failures.is_empty()
                     && crate::node_split::only_time_ran_out(&j.output) =>
@@ -1734,7 +1734,18 @@ fn run_suite_credited(
                 });
                 warned_run(suite, &j.results, &names, quarantine_note.into_iter().collect())
             }
-            Verdict::Red { failures, why } => {
+            Verdict::Red {
+                failures,
+                why,
+                unexplained,
+            } => {
+                // A run cut off whole is handled by its own rules; this is for one that ended
+                // by itself with a part of it lost (#3979).
+                let unexplained: &[String] = if run_finished(&ran) {
+                    unexplained
+                } else {
+                    &[]
+                };
                 // The network was not there: whatever "failed" says nothing about the change or
                 // the base, so nothing is rerun, excused, recorded as known red or filed. This
                 // holds when scripts are named failing (an exit-scripts run that could not
@@ -2228,7 +2239,8 @@ fn run_suite_credited(
                     own_selected: &own_selected,
                     // A run cut off never reached most of its tests: what it named as red being
                     // base-red, quarantined or flaky does not make it pass (decision 2437).
-                    finished: run_finished(&ran),
+                    // Nor does one in which an executable was killed or tests never ran (#3979).
+                    finished: run_finished(&ran) && unexplained.is_empty(),
                 });
                 // What still fails after the rerun and the excuses may be only warnings.
                 let warned = match &class {
@@ -2626,6 +2638,13 @@ fn run_suite_credited(
                         extra.push_str(&own_note);
                         if let Some(n) = &reuse_note {
                             extra.push_str(&format!(" {n}."));
+                        }
+                        if !unexplained.is_empty() {
+                            extra.push('\n');
+                            extra.push_str(&unfinished_note(
+                                unexplained,
+                                &j.results.not_finished(),
+                            ));
                         }
                         extra.push('\n');
                         if let Some(n) = set_aside_note(&tests, &excused, &flaky, &quarantined) {

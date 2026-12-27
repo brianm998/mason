@@ -97,6 +97,7 @@ pub(super) fn judge_ran_with(
             verdict: Verdict::Red {
                 failures: vec![],
                 why: why.clone(),
+                unexplained: vec![],
             },
             output: ran.output.clone(),
         };
@@ -110,6 +111,7 @@ pub(super) fn judge_ran_with(
                     verdict: Verdict::Red {
                         failures: vec![],
                         why: missing_results_why(f, &e.to_string(), ran),
+                        unexplained: vec![],
                     },
                     output: ran.output.clone(),
                 }
@@ -122,7 +124,11 @@ pub(super) fn judge_ran_with(
         None => parse(suite.parser, &text, suite),
     };
     match parsed {
-        Ok(results) => {
+        Ok(mut results) => {
+            // An exit script's log may quote a cargo run: the script's own line is its result.
+            if is_exit_runner(suite) {
+                results.broken.clear();
+            }
             let exit = if ran.signal != 0 {
                 Some(128 + ran.signal)
             } else {
@@ -132,6 +138,8 @@ pub(super) fn judge_ran_with(
                 Verdict::Red {
                     failures: results.failed_names(),
                     why: RAN_OUT_OF_TIME.into(),
+                    // A run cut off whole has its own rules (s702): nothing more to keep.
+                    unexplained: vec![],
                 }
             } else {
                 // Tests the shards left out because this tree already proved them are not run
@@ -162,6 +170,7 @@ pub(super) fn judge_ran_with(
             verdict: Verdict::Red {
                 failures: vec![],
                 why: e,
+                unexplained: vec![],
             },
             output: ran.output.clone(),
         },
@@ -311,7 +320,7 @@ pub(super) fn has_deferred(results: &Results) -> bool {
 /// after it, so that they run. A run that failed on its own stays as it was.
 #[cfg(test)]
 pub(super) fn settle_beside(ran: SuiteRun, passed: &[String]) -> Result<SuiteRun, Vec<String>> {
-    settle_beside_keep(ran, passed).map_err(|(_, unpassed)| unpassed)
+    settle_beside_keep(ran, passed).map_err(|e| e.1)
 }
 
 /// [`settle_beside`] that hands the settled run back with the unanswered scripts, so the follow-up
@@ -319,14 +328,14 @@ pub(super) fn settle_beside(ran: SuiteRun, passed: &[String]) -> Result<SuiteRun
 pub(super) fn settle_beside_keep(
     mut ran: SuiteRun,
     passed: &[String],
-) -> Result<SuiteRun, (SuiteRun, Vec<String>)> {
+) -> Result<SuiteRun, Box<(SuiteRun, Vec<String>)>> {
     if let SuiteRun::Done {
         results: Some(r), ..
     } = &mut ran
     {
         let unpassed = settle_deferred(r, passed);
         if !unpassed.is_empty() {
-            return Err((ran, unpassed));
+            return Err(Box::new((ran, unpassed)));
         }
     }
     Ok(ran)
@@ -1522,6 +1531,56 @@ pub(super) fn red_excuse(
         &base[..base.len().min(10)],
         parts.join("; ")
     ))
+}
+
+/// Starts the line of a red's feedback that says a test executable did not finish (#3979).
+pub(super) const UNFINISHED_MARK: &str = "Not a pass, part of the run never finished: ";
+
+/// Whether a red suite's feedback says part of its run never finished.
+pub(super) fn part_unfinished(feedback: &str) -> bool {
+    feedback.lines().any(|l| l.starts_with(UNFINISHED_MARK))
+}
+
+/// That line, with the tests known never to have reported.
+pub(super) fn unfinished_note(unexplained: &[String], tests: &[String]) -> String {
+    let named = if tests.is_empty() {
+        String::new()
+    } else {
+        format!(". Not finished: {}", tests.join(", "))
+    };
+    format!("{UNFINISHED_MARK}{}{named}.", unexplained.join("; "))
+}
+
+/// The requested `tests` a rerun gave no result for: not listed at all, or starved (#3979). A
+/// suite with no way to ask for names (the whole suite runs again) asks for none. A run that
+/// ended `clean` and named none of them reports no names for what passed (a summary line only),
+/// so its silence says nothing; one that named some of them, or did not end clean, owes them all.
+pub(super) fn unanswered(
+    suite: &Suite,
+    tests: &[String],
+    results: &Results,
+    clean: bool,
+) -> Vec<String> {
+    let by_id = is_exit_runner(suite) && exit_rerun_command(suite, tests).is_some();
+    if suite.rerun.is_none() && !by_id {
+        return vec![];
+    }
+    let key = |n: &str| reported_name(suite, n);
+    let answered: std::collections::BTreeSet<String> = results
+        .cases
+        .iter()
+        .filter(|c| !results.starved.iter().any(|s| s.name == c.name))
+        .map(|c| key(&c.name))
+        .collect();
+    let asked: Vec<&String> = tests.iter().filter(|t| !is_synthetic_case(t)).collect();
+    if clean && results.starved.is_empty() && !asked.iter().any(|t| answered.contains(&key(t))) {
+        return vec![];
+    }
+    asked
+        .into_iter()
+        .filter(|t| !answered.contains(&key(t)))
+        .cloned()
+        .collect()
 }
 
 /// The `why` of a run that was stopped at its time limit (s702).
