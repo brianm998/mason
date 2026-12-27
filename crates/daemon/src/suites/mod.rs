@@ -1526,6 +1526,19 @@ fn run_suite_credited(
             _ => Default::default(),
         };
         record_test_times(who, &suite.name, &ran.host, &j.results);
+        // A run of a develop commit's own tree counts for the rolling full test (#3750).
+        if who.task.is_none() && !who.candidate {
+            crate::rolling::record_run(
+                d,
+                &who.project,
+                suite,
+                c_repo,
+                (&tree.tree, &tree.base),
+                &ran.host,
+                &j.results,
+                &j.output,
+            );
+        }
         // Every test of a run the daemon ran itself from a snapshot is evidence for the tree,
         // whatever the run covered (decision 2864).
         {
