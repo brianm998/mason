@@ -91,7 +91,7 @@ public struct TestGroups: Equatable, Sendable {
     }
 
     public static let noGroupsText = "No groups: all tests run in every step."
-    public static let nightlyReason = "Nightly runs every group, so no test is never run."
+    public static let nightlyReason = "Nightly runs every group, so every test runs at least once a night."
     public static let ownerOnlyText = "Only the owner can change test groups."
     public static let localOnlyText = "What a failure does can only be changed from a monitor on the daemon's own Mac."
     public static let offDraftText = "Groups will be turned off when you save: all tests run in every step."

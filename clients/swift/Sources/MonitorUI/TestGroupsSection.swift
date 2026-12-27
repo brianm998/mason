@@ -141,13 +141,12 @@ struct TestGroupsSection: View {
                 step("Testing", field(id, \.testing, row), "testing", id: id, enabled: canEdit)
                 step("Nightly", .constant(true), "nightly", id: id, enabled: false)
             }
-            Picker("A failing test", selection: field(id, \.warnOnly, row)) {
-                Text("Stops work").tag(false)
-                Text("Warning only").tag(true)
+            // Label and control on one line, else the control under it; both start at the left edge.
+            // (A picker's own label is centred in the frame.)
+            ViewThatFits(in: .horizontal) {
+                HStack(spacing: theme.spacing) { failure(row, paired: saved.paired, canEdit: canEdit) }
+                VStack(alignment: .leading, spacing: theme.spacingSmall) { failure(row, paired: saved.paired, canEdit: canEdit) }
             }
-            .pickerStyle(.segmented).font(theme.body()).frame(maxWidth: 360)
-            .disabled(!canEdit || saved.paired)
-            .accessibilityIdentifier("settings:test-groups:\(id):failure")
             if saved.paired && canEdit { note(TestGroups.localOnlyText) }
             if saved.groups.contains(where: { $0.name == row.name }) {
                 Text(saved.summaryText(row.name)).font(theme.body())
@@ -168,6 +167,17 @@ struct TestGroupsSection: View {
         .frame(maxWidth: 560, alignment: .leading)
         .background(RoundedRectangle(cornerRadius: theme.radius).fill(theme.surface))
         .overlay(RoundedRectangle(cornerRadius: theme.radius).stroke(theme.border))
+    }
+
+    @ViewBuilder private func failure(_ row: TestGroupsDraft.Row, paired: Bool, canEdit: Bool) -> some View {
+        Text("A failing test").font(theme.body())
+        Picker("A failing test", selection: field(row.id, \.warnOnly, row)) {
+            Text("Stops work").tag(false)
+            Text("Warning only").tag(true)
+        }
+        .pickerStyle(.segmented).labelsHidden().font(theme.body()).fixedSize()
+        .disabled(!canEdit || paired)
+        .accessibilityIdentifier("settings:test-groups:\(row.id):failure")
     }
 
     private func step(_ title: String, _ on: Binding<Bool>, _ key: String, id: Int, enabled: Bool) -> some View {

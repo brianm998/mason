@@ -47,7 +47,7 @@ data class TestGroups(
 
     companion object {
         const val NO_GROUPS = "No groups: all tests run in every step."
-        const val NIGHTLY_REASON = "Nightly runs every group, so no test is never run."
+        const val NIGHTLY_REASON = "Nightly runs every group, so every test runs at least once a night."
         const val OWNER_ONLY = "Only the owner can change test groups."
         const val LOCAL_ONLY = "What a failure does can only be changed from a monitor on the daemon's own Mac."
         const val OFF_DRAFT = "Groups will be turned off when you save: all tests run in every step."
