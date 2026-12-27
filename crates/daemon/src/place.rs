@@ -848,7 +848,7 @@ pub fn decide(f: &Facts) -> Place {
 }
 
 /// What a run waits for when its task's workflow edit is not approved and no node can take it.
-pub const WAITS_FOR_WORKFLOW_APPROVAL: &str = "waits for the owner's approval of the workflow edit";
+pub const WAITS_FOR_WORKFLOW_APPROVAL: &str = mason_core::health::WORKFLOW_APPROVAL_MARK;
 
 /// [`WAITS_FOR_WORKFLOW_APPROVAL`] with what to do about it. An approval covers the workflow
 /// files as they were committed when it was given.
@@ -4407,6 +4407,16 @@ mod workflow_edit_tests {
                 );
             }
         }
+    }
+
+    #[test]
+    fn health_recognises_the_approval_wait_a_suite_publishes() {
+        let wait = format!(
+            "environment problem, not the task's fault: {}; retrying",
+            waits_for_workflow_approval(Some(9))
+        );
+        assert!(mason_core::health::workflow_approval_wait(&wait).is_some());
+        assert!(wait.contains("mason task approve-protected 9"), "{wait}");
     }
 
     #[test]

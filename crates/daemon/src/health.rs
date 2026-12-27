@@ -431,6 +431,15 @@ pub fn gather(d: &Arc<Daemon>, now: u64) -> Facts {
             let batch_quiet = (t.state == State::Landing)
                 .then(|| batch_quiet_ms(d, t, now))
                 .flatten();
+            // Parked for the owner's approval of a workflow edit: in the broker's line or in
+            // the task's activity.
+            let workflow_approval = wait
+                .as_deref()
+                .and_then(health::workflow_approval_wait)
+                .or_else(|| match &t.activity {
+                    Activity::Waiting(WaitReason::On(on)) => health::workflow_approval_wait(on),
+                    _ => None,
+                });
             if running && silent > 0 && wait.is_none() && !batch_moving(batch_quiet) {
                 x.silent_hosts
                     .push((t.id.0, batch_silence(batch_quiet, silent)));
@@ -551,6 +560,7 @@ pub fn gather(d: &Arc<Daemon>, now: u64) -> Facts {
                     .as_deref()
                     .filter(|w| w.contains("can never start here"))
                     .map(|w| w[w.find("can never start here").unwrap_or(0)..].to_string()),
+                workflow_approval,
             });
         } else if t.state == State::Queued {
             if let Some(r) = wait.clone() {
@@ -576,6 +586,7 @@ pub fn gather(d: &Arc<Daemon>, now: u64) -> Facts {
                     hold_on: None,
                     base_red: None,
                     never_starts: None,
+                    workflow_approval: None,
                 });
             }
         }
