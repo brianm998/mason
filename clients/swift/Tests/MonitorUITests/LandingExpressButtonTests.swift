@@ -59,6 +59,26 @@ final class LandingExpressButtonTests: XCTestCase {
         }
     }
 
+    /// The questions a root draws. The hosting view is in no window, so no alert is presented.
+    private func questions<V: View>(_ root: V) -> [String] {
+        var seen: [String] = []
+        let host = NSHostingView(rootView: root.onPreferenceChange(LandNowQuestion.self) { seen = $0 })
+        host.frame = CGRect(x: 0, y: 0, width: 900, height: 900)
+        host.layoutSubtreeIfNeeded()
+        RunLoop.main.run(until: Date().addingTimeInterval(0.2))
+        host.layoutSubtreeIfNeeded()
+        return seen
+    }
+
+    func testTheRootDrawsTheLandNowQuestion() {
+        let m = model(owner: true)
+        m.header = HeaderView()
+        m.askLandNow(.task(9))
+        let text = LandNowTarget.task(9).confirmText
+        XCTAssertEqual(questions(RootView(model: m)), [text], "Mac")
+        XCTAssertEqual(questions(PhoneRootView(model: m)), [text], "phone")
+    }
+
     func testNonOwnerSeesNone() {
         let m = model(owner: false)
         for ids in [identifiers(LandingPage(model: m)), identifiers(LandingPage(model: m, compact: true)),
