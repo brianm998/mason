@@ -47,6 +47,7 @@ public struct RootView: View {
                 mainLayout
             }
         }
+        .rootDialogs(model)
         .environment(\.theme, theme)
         .environment(\.features, features)
         .foregroundStyle(theme.text)

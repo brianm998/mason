@@ -59,6 +59,9 @@ fun RootView(model: MonitorModel, dark: Boolean = isSystemInDarkTheme()) {
             }
         }
         model.addProject?.let { AddProjectDialog(model, it) }
+        // Once for the window: a task's Land now is pressed on pages that have no host of their own.
+        LandNowHost(model)
+        ExpressHost(model)
     }
 }
 

@@ -10554,6 +10554,17 @@ fn started(c: &Ctx, suffix: &str, k: u32) -> bool {
     c.d.cfg.hosts_dir().join(id).join("host.kv").exists()
 }
 
+/// [`mason_step_host::client::drop_foreign_log`], said in the daemon's log. A failure is left to
+/// the collection that follows, which meets the same file and reports it.
+pub(crate) fn drop_foreign_log(host_dir: &Path, log: &Path, exit: &Path) {
+    if matches!(
+        mason_step_host::client::drop_foreign_log(host_dir, log, exit),
+        Ok(true)
+    ) {
+        tracing::info!(log = %log.display(), "removed a log an earlier run left under this name");
+    }
+}
+
 /// Stop what a step whose host died left running (only what that host recorded).
 pub(crate) fn reap_lost(dir: &Path) {
     mason_step_host::registry::reap_leftovers(dir, mason_step_host::registry::LEFTOVER_GRACE);
@@ -10778,6 +10789,9 @@ fn run_command_on(
     watch_limit(&dir, limit, done.clone());
     let name = format!("{suffix}-r{}{}{hsuf}", c.run.0, again(k));
     let log = c.task_dir().join(format!("{name}.log"));
+    let exit = c.task_dir().join(format!("{name}.exit"));
+    // Before anything reads the log: one an earlier run left under this name is not this host's.
+    drop_foreign_log(&dir, &log, &exit);
     // Silence, judged on the whole tree: continue what is stopped, kill what is stuck.
     let stall = crate::watch::Watch::start(
         &c.d,
@@ -10811,7 +10825,7 @@ fn run_command_on(
     let result = collect_to_file_until(
         &dir,
         &log,
-        &c.task_dir().join(format!("{name}.exit")),
+        &exit,
         &mut |off, b| c.d.progress_observe(c.run, &stream, off, b),
         Some(&|| c.d.is_shutting_down()),
     );
