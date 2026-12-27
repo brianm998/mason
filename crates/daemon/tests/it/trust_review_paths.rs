@@ -362,3 +362,20 @@ fn a_weakening_the_reviewer_objects_to_is_refused_with_its_concerns() {
         .unwrap()
         .is_none_or(|h| h.approved_by.is_none()));
 }
+
+#[test]
+fn a_review_at_submission_is_stored_with_its_reasons() {
+    let (_s, d) = submitting();
+    let _r = scripted(&d.cfg.config_dir, "weakening", "object");
+    let t = file_task_as(&d, "Weakens", "Please do it.", true, TrustSource::Owner, false);
+    wait_for("the stored review", 120, || {
+        trustreview::recorded(&d, t.0).is_some()
+    });
+    let r = trustreview::recorded(&d, t.0).unwrap();
+    assert_eq!(r.verdict, "object");
+    assert_eq!(r.summary, "it edits the verdict file");
+    assert_eq!(r.concerns, vec!["it loosens the verdict"]);
+    assert_eq!(r.recommendation, "reject it");
+    assert!(!r.hash.is_empty() && !r.model.is_empty());
+    assert_eq!(trustreview::task_json(&d, t.0)["verdict"], "object");
+}

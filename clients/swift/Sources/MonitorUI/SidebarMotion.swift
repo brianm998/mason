@@ -1,5 +1,6 @@
 // SPDX-License-Identifier: GPL-3.0-or-later
 
+import MasonTokens
 import MonitorCore
 import SwiftUI
 
@@ -46,10 +47,33 @@ extension SidebarMotionInput {
     }
 }
 
+/// Task #3780: how the sidebar goes to a section a tile asked for.
+struct SidebarScroll: Equatable {
+    /// Nil jumps.
+    var animation: Animation?
+    /// The wait before scrolling; 0 is the next main-queue turn.
+    var delayMs: Int
+
+    /// `appeared`: the panel appears with the target already set, a first view, which does not move.
+    /// `unfolds`: a section opens for the same click, so its rows finish unfolding first and the
+    /// scroll ends at the header, not short of it.
+    init(motion: Motion, appeared: Bool, unfolds: Bool) {
+        animation = appeared ? nil : motion.normal
+        delayMs = unfolds && animation != nil ? MasonTokens.motionNormal : 0
+    }
+}
+
 /// Decides, change by change, how a task list moves: it remembers the last input it saw.
 final class SidebarMotionMemory {
     private var input: SidebarMotionInput?
     private var animation: Animation?
+    /// Counts the scrolls asked for; only the latest runs.
+    private(set) var scrollTick = 0
+
+    func nextScroll() -> Int {
+        scrollTick += 1
+        return scrollTick
+    }
 
     /// The animation of the change to `new`; nil changes at once. Asking again for the same input
     /// gives the same answer.
