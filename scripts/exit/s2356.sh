@@ -6,6 +6,7 @@
 # path and the command, and the body has no per-item "Done:" tick lines. An item with a `value`
 # key, and a block with one, are refused. No model, no network, no timing assertions.
 set -euo pipefail
+. "$(dirname "${BASH_SOURCE[0]}")/../lib/e2e.sh"
 cd "$(git rev-parse --show-toplevel)"
 root=$(mktemp -d /tmp/mason-s2356.XXXXXX); daemon=""
 cleanup() {
@@ -42,7 +43,7 @@ TOML
 
 "$bin/masond" --port 0 --data-dir "$root/d" --config-dir "$cdir" --heartbeat-ms 100 --sweep-ms 3600000 --owner "$owner" 2>"$root/masond.log" &
 daemon=$!
-until m status >/dev/null 2>&1; do kill -0 "$daemon" || fail "masond did not start"; sleep 0.1; done
+daemon_wait "$daemon" "$root/masond.log" m status || fail "masond did not start"
 
 cat > "$root/items.json" <<'JSON'
 [{"name": "Reload the daemon config", "scope": "manual",

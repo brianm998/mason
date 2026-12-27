@@ -6,6 +6,7 @@
 # steps run, `mason provider list` shows each task under its own account and not under the other;
 # once they end, the lists are empty. No model, no network.
 set -euo pipefail
+. "$(dirname "${BASH_SOURCE[0]}")/../lib/e2e.sh"
 cd "$(git rev-parse --show-toplevel)"
 root=$(mktemp -d /tmp/mason-s2220.XXXXXX); daemon=""
 cleanup() {
@@ -63,7 +64,7 @@ done
 
 "$bin/masond" --port 0 --data-dir "$root/d" --config-dir "$cdir" --heartbeat-ms 100 --sweep-ms 3600000 --owner "$owner" 2>"$root/masond.log" &
 daemon=$!
-until m status >/dev/null 2>&1; do kill -0 "$daemon" || fail "masond did not start"; sleep 0.1; done
+daemon_wait "$daemon" "$root/masond.log" m status || fail "masond did not start"
 
 echo "== two tasks, one pinned to each account"
 m task add "first" --project one --body x >/dev/null

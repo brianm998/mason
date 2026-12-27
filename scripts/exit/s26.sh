@@ -16,6 +16,7 @@
 #  4. `mason remove --yes` takes it out again and leaves the tracker's tasks.
 # A real install timed against the 10-minute target is s26-manual.sh (not run here).
 set -euo pipefail
+. "$(dirname "${BASH_SOURCE[0]}")/../lib/e2e.sh"
 cd "$(git rev-parse --show-toplevel)"
 root=$(mktemp -d /tmp/mason-s26.XXXXXX); daemon=""
 stop_daemon() {
@@ -164,7 +165,7 @@ SH
 
   "$bin/masond" --port 0 --data-dir "$p/d" --config-dir "$p/c" --heartbeat-ms 100 --sweep-ms 3600000 --max-concurrent 2 2>>"$LOG" &
   daemon=$!
-  until m status >/dev/null 2>&1; do kill -0 "$daemon" 2>/dev/null || fail "masond did not start"; sleep 0.1; done
+  daemon_wait "$daemon" "$root/masond.log" m status || fail "masond did not start"
   out=$(m init --prove-only --id sample 2>&1) || { echo "$out" >&2; fail "the proof task was not filed ($t, $lang)"; }
   id=$(echo "$out" | sed -n 's/.*Filed task #\([0-9]*\).*/\1/p')
   [ -n "$id" ] || fail "no task id in: $out"

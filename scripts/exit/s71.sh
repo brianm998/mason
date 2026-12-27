@@ -9,6 +9,7 @@
 #     message, and output lines; with fewer than five successful runs there is no total, and the
 #     sixth run shows a `history` total (never a reported one).
 set -euo pipefail
+. "$(dirname "${BASH_SOURCE[0]}")/../lib/e2e.sh"
 cd "$(git rev-parse --show-toplevel)"
 command -v python3 >/dev/null || { echo "s71 needs python3 (its WebSocket client)" >&2; exit 1; }
 root=$(mktemp -d /tmp/mason-s71.XXXXXX); daemon=""; watcher=""
@@ -75,7 +76,7 @@ mkproject pb "$(todo), $(sleep_ms 3000), $commit, $submit"
 mkproject pc "$(tool Read '{"file_path": "crates/daemon/src/views.rs"}'), $(sleep_ms 1300), $(tool Edit '{"file_path": "crates/daemon/src/views.rs"}'), $(sleep_ms 1300), $(tool Bash '{"command": "cargo test API_TOKEN=hunter2"}'), $(sleep_ms 2000), $commit, $submit"
 "$bin/masond" --data-dir "$root/d" --config-dir "$root/c" --port "$port" --max-concurrent 6 --heartbeat-ms 100 --sweep-ms 3600000 --owner "$owner" 2>>"$root/masond.log" &
 daemon=$!
-until m status >/dev/null 2>&1; do kill -0 "$daemon" || { cat "$root/masond.log" >&2; exit 1; }; sleep 0.1; done
+daemon_wait "$daemon" "$root/masond.log" m status || exit 1
 python3 "$ws" watch "$port" 0 240 "$root/ws.jsonl" &
 watcher=$!
 sleep 1

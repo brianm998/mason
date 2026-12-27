@@ -65,6 +65,7 @@ impl ConflictAgent for SessionResolver {
                 format!("conflict resolver for task #{}", req.task),
             )),
             None,
+            None,
         )
         .0
     }
@@ -101,7 +102,8 @@ pub(crate) type StopCheck<'a> = dyn Fn() -> Option<String> + Sync + 'a;
 /// How often the stop function is asked while no event arrives.
 const STOP_POLL: Duration = Duration::from_millis(500);
 
-/// A bounded landing chat with write access to its worktree and no pipeline tools.
+/// A bounded landing chat with write access to its worktree. It has no pipeline tools, except
+/// that the fix session passes `checks`, a contract that offers `run_check` alone (task 3850).
 #[allow(clippy::too_many_arguments)]
 pub(crate) fn run_session(
     d: &Daemon,
@@ -115,6 +117,7 @@ pub(crate) fn run_session(
     live: Option<(String, String)>,
     // Asked on a short timer while the session runs: `Some(why)` stops it (`End::Stopped`).
     stop: Option<&StopCheck<'_>>,
+    checks: Option<&mason_adapter_api::ContractHandle>,
 ) -> (End, Vec<String>) {
     // One gate for every side session (task 2930): a held or paused account starts nothing, a
     // task's tokens count against its budget, and a limit holds the account.
@@ -142,9 +145,10 @@ pub(crate) fn run_session(
     let (_, eff) = crate::jobs::session_agent_for(d, p);
     let entry = crate::tier_uses::entry(&eff, "conflict-resolver");
     let adapter = crate::jobs::adapter_for(d, p, wt);
-    let mut spec = SessionSpec::new(StepKind::Chat, prompt, wt);
-    // Not an owner chat: no owner to offer choices to (task 2263).
-    spec.tools = Some(vec![]);
+    let (kind, tools) = session_tools(checks.is_some());
+    let mut spec = SessionSpec::new(kind, prompt, wt);
+    spec.tools = Some(tools);
+    spec.contract = checks.cloned();
     spec.model = entry.model.or_else(|| p.agent().ladder.first().cloned());
     spec.effort = entry.effort;
     crate::tier_uses::record(
@@ -158,7 +162,11 @@ pub(crate) fn run_session(
     spec.access = Some(Access::Write);
     spec.env = p.agent_env.clone();
     spec.env.retain(|(k, _)| k != "MASON_TASK");
-    spec.tool_timeout = Duration::from_secs(120);
+    // A check may take all the time the session has left.
+    spec.tool_timeout = match checks {
+        Some(_) => deadline + Duration::from_secs(60),
+        None => Duration::from_secs(120),
+    };
     spec.deadline = Some(deadline);
     spec.run_key = Some(key.clone());
     let mut tracker = live
@@ -184,6 +192,17 @@ pub(crate) fn run_session(
         t.finish();
     }
     (end, text)
+}
+
+/// The step kind and pipeline tools of a landing session: the fix session (`fix`) has
+/// `run_check` alone, the conflict resolver none. Neither is an owner chat with choices to
+/// offer (task 2263).
+fn session_tools(fix: bool) -> (StepKind, Vec<String>) {
+    if fix {
+        (StepKind::LandingFix, vec!["run_check".to_string()])
+    } else {
+        (StepKind::Chat, vec![])
+    }
 }
 
 /// Run `run` (a session's event loop) while `stop` is asked every `poll`. When it gives a
@@ -357,6 +376,15 @@ mod stop_tests {
         });
         assert_eq!(end, End::Stopped("abandoned by the owner: test".into()));
         assert!(cancelled.load(Ordering::SeqCst));
+    }
+
+    #[test]
+    fn only_the_fix_session_has_a_tool() {
+        assert_eq!(session_tools(false), (StepKind::Chat, vec![]));
+        let (kind, tools) = session_tools(true);
+        assert_eq!(tools, ["run_check"]);
+        assert_eq!(kind.tools(), ["run_check"]);
+        assert!(kind.terminal_tools().is_empty());
     }
 
     #[test]

@@ -4,6 +4,7 @@
 # s675 exit test: a daemon test killed with SIGKILL while its blocking world runs leaves no
 # step host, no test masond and no /tmp/ms* root once another test of the binary has started.
 set -uo pipefail
+. "$(dirname "${BASH_SOURCE[0]}")/../lib/e2e.sh"
 cd "$(dirname "$0")/../.."
 # The cargo shim (decision 2751) answers a `cargo test` from the cargo-workspace log without running
 # it. This one watches and kills a running test, so this script's tests must really run.
@@ -52,10 +53,17 @@ kill -KILL "$tpid" 2>/dev/null
 kill -KILL "$cargo_pid" 2>/dev/null
 wait "$cargo_pid" 2>/dev/null
 
-# Another test of the same binary: its first world sweeps.
+# Another test of the same binary: its first world sweeps. A binary skips that sweep when one ran
+# in the last minute (the killed test's own counts), so remove the mark of the last one.
+rm -f /tmp/.mason-test-sweep.stamp
 cargo test -q -p mason-daemon --test it a_failed_takeover_lets_landing_resume >"$out" 2>&1 || { echo "s675: the second test (a_failed_takeover_lets_landing_resume) failed"; tail -20 "$out"; exit 1; }
 
-left=$(/bin/ps -axo pid=,command= | grep -F -- "$root/" | grep -v grep || true)
+# A killed process takes a moment to leave the process table, so wait a bounded time for it.
+for _ in $(seq 1 120); do
+  left=$(/bin/ps -axo pid=,command= | grep -F -- "$root/" | grep -v grep || true)
+  [ -n "$left" ] || break
+  sleep 0.5
+done
 if [ -n "$left" ]; then echo "s675: processes remain under $root:"; echo "$left"; tail -20 "$out"; exit 1; fi
 # Dead roots are removed on a background thread, so wait a bounded time for it.
 for _ in $(seq 1 120); do [ -e "$root" ] || break; sleep 0.5; done

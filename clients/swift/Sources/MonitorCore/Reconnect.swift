@@ -64,6 +64,12 @@ public struct ConnectionTiming: Sendable {
     public var policy = ReconnectPolicy()
     /// The time source for liveness and pings; tests replace it so no test waits for a clock.
     public var clock: @Sendable () -> Date = { Date() }
+    /// An attempt not welcomed after this long is ended; nil: no limit (the daemon on this Mac).
+    public var attemptLimit: TimeInterval?
+    /// Waits out `attemptLimit`; tests replace it.
+    public var attemptDelay: @Sendable (TimeInterval) async throws -> Void = {
+        try await Task.sleep(nanoseconds: UInt64($0 * 1_000_000_000))
+    }
 
     public init() {}
 }
