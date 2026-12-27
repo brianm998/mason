@@ -364,10 +364,8 @@ pub fn narrow_for(
     regression: bool,
     named: &str,
 ) -> Result<Narrow, String> {
-    narrow_with_old(
-        wt, paths, tests, smoke, regression, named, None, false, None, None,
-    )
-    .map(|(n, _, _, _, _, _)| n)
+    narrow_with_old(wt, paths, tests, smoke, regression, named, None, false, None, None)
+        .map(|(n, _, _, _, _, _)| n)
 }
 
 /// [`narrow_for`] for a task's own checks and test step: the finer selection of
@@ -429,19 +427,8 @@ pub fn narrow_with(
     budget: Option<&crate::affected::Budget>,
     fine: bool,
 ) -> Result<(Narrow, Vec<String>, Vec<String>), String> {
-    narrow_with_old(
-        wt,
-        paths,
-        tests,
-        smoke,
-        regression_on(wt, paths, smoke),
-        named,
-        budget,
-        fine,
-        None,
-        None,
-    )
-    .map(|(n, notes, deferred, _, _, _)| (n, notes, deferred))
+    narrow_with_old(wt, paths, tests, smoke, regression_on(wt, paths, smoke), named, budget, fine, None, None)
+        .map(|(n, notes, deferred, _, _, _)| (n, notes, deferred))
 }
 
 /// A narrowing, its notes, its deferred groups and the selected libtest filters.
@@ -459,19 +446,8 @@ pub fn narrow_with_selected(
     budget: Option<&crate::affected::Budget>,
     fine: bool,
 ) -> Result<NarrowSelected, String> {
-    narrow_with_old(
-        wt,
-        paths,
-        tests,
-        smoke,
-        regression_on(wt, paths, smoke),
-        named,
-        budget,
-        fine,
-        None,
-        None,
-    )
-    .map(|(n, notes, deferred, _, selected, _)| (n, notes, deferred, selected))
+    narrow_with_old(wt, paths, tests, smoke, regression_on(wt, paths, smoke), named, budget, fine, None, None)
+        .map(|(n, notes, deferred, _, selected, _)| (n, notes, deferred, selected))
 }
 
 /// [`narrow_with_selected`] under a step's test groups: the third part is `Some` when `filter`
@@ -517,19 +493,8 @@ pub fn narrow_explained(
     fine: bool,
     old_rev: Option<&str>,
 ) -> Result<(Narrow, Vec<crate::affected::BinPick>), String> {
-    narrow_with_old(
-        wt,
-        paths,
-        tests,
-        smoke,
-        regression_on(wt, paths, smoke),
-        named,
-        budget,
-        fine,
-        old_rev,
-        None,
-    )
-    .map(|(n, _, _, bins, _, _)| (n, bins))
+    narrow_with_old(wt, paths, tests, smoke, regression_on(wt, paths, smoke), named, budget, fine, old_rev, None)
+        .map(|(n, _, _, bins, _, _)| (n, bins))
 }
 
 /// [`narrow_noted`] with the text each path is compared with taken from `old_rev`, not from the
@@ -544,19 +509,8 @@ pub fn narrow_against(
     named: &str,
     old_rev: &str,
 ) -> Result<(Narrow, Vec<String>), String> {
-    narrow_with_old(
-        wt,
-        paths,
-        tests,
-        smoke,
-        regression_on(wt, paths, smoke),
-        named,
-        None,
-        false,
-        Some(old_rev),
-        None,
-    )
-    .map(|(n, notes, _, _, _, _)| (n, notes))
+    narrow_with_old(wt, paths, tests, smoke, regression_on(wt, paths, smoke), named, None, false, Some(old_rev), None)
+        .map(|(n, notes, _, _, _, _)| (n, notes))
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -690,10 +644,7 @@ fn narrow_with_old(
             });
         }
     }
-    let deferred: Vec<String> = described
-        .values()
-        .flat_map(|g| g.deferred.clone())
-        .collect();
+    let deferred: Vec<String> = described.values().flat_map(|g| g.deferred.clone()).collect();
     let mut runs = crate::affected::render(&groups);
     runs.extend(raw);
     let grouped = filtered.map(|f| {
@@ -708,14 +659,7 @@ fn narrow_with_old(
     if smoke_only {
         notes.insert(0, "nothing reached its tests (smoke only)".into());
     }
-    Ok((
-        Narrow::Targets(runs),
-        notes,
-        deferred,
-        bins,
-        selected,
-        grouped,
-    ))
+    Ok((Narrow::Targets(runs), notes, deferred, bins, selected, grouped))
 }
 
 /// What `run_check unit` runs (a suite whose `check` is `unit`): the library unit tests of the
@@ -893,9 +837,10 @@ pub fn whole_run_why(paths: &[String], impact: Option<&mason_testing::model::Imp
 /// Does a non-catch-all pattern of `map` name `path`? Empty lists count: they place the path with
 /// no suite.
 fn impact_names(map: &mason_testing::model::ImpactMap, path: &str) -> bool {
-    map.entries.iter().chain(&map.overrides).any(|(g, _)| {
-        !matches!(g.as_str(), "**" | "*" | "**/*") && mason_testing::glob::matches(g, path)
-    })
+    map.entries
+        .iter()
+        .chain(&map.overrides)
+        .any(|(g, _)| !matches!(g.as_str(), "**" | "*" | "**/*") && mason_testing::glob::matches(g, path))
 }
 
 /// The `[impact]` map of the definition in `wt`, when it has one that parses.

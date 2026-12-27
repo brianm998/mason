@@ -23,9 +23,9 @@
 //! is added and `deny.toml` stays as it is. Only three named members are extracted, and only
 //! if they are regular files, because the zip is the runner's output and so untrusted.
 
+use crate::submit::BranchWorkflows;
 use crate::config::{ProjectCfg, RemoteCfg};
 use crate::daemon::{now_ms, Daemon};
-use crate::submit::BranchWorkflows;
 use mason_adapter_api::github_budget::{self, Priority};
 use mason_adapter_api::http::{Curl, Http};
 use mason_adapter_api::service::{ErrorKind, Observed, PollEvent, Poller};
@@ -5745,9 +5745,9 @@ impl Grant {
                 .iter()
                 .all(|(k, n)| g.held.get(k).copied().unwrap_or(0) >= *n);
             g.given_up
-                || g.giver
-                    .as_ref()
-                    .is_some_and(|gv| gv.short_of(&units) || (!holds && gv.never_granted(&units)))
+                || g.giver.as_ref().is_some_and(|gv| {
+                    gv.short_of(&units) || (!holds && gv.never_granted(&units))
+                })
         };
         !released || self.ask_again(units, stop)
     }
