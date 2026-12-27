@@ -7394,6 +7394,7 @@ fn refused_cancel() -> std::sync::MutexGuard<'static, std::collections::BTreeSet
 pub fn map_record_dirs(data_dir: &Path) -> Vec<PathBuf> {
     vec![
         data_dir.join("covmap").join("remote"),
+        data_dir.join("covmap").join("reads").join("remote"),
         data_dir.join("exitcov").join("remote"),
     ]
 }

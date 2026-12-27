@@ -1342,7 +1342,9 @@ pub(crate) fn select_inner(
                     .iter()
                     .filter(|b| {
                         !ignorable(path)
-                            || cov.is_some_and(|c| !c.tests_reading(&b.1, path).is_empty())
+                            || cov.is_some_and(|c| {
+                                c.reads_measured && !c.tests_reading(&b.1, path).is_empty()
+                            })
                     })
                     .map(|b| b.1.clone()),
             ),
@@ -1444,7 +1446,7 @@ pub(crate) fn select_inner(
                 _ => {}
             }
         }
-        for (_, id, _) in candidates {
+        for (p, id, _) in candidates {
             if !c.covers(id) {
                 acc.entry(id.clone())
                     .or_default()
@@ -1519,8 +1521,21 @@ pub(crate) fn select_inner(
             }
             let mut opened: BTreeSet<&str> = BTreeSet::new();
             // Tests that opened the path; for a file that came or went, tests that listed its
-            // directory. Without read data, an existing file that is not Rust has no answer.
-            if c.reads_measured {
+            // directory. Without read data of the map's commit, an existing file that is not Rust
+            // has no answer for the landing batch; a task's checks (`fine`) go by the last known
+            // reads and add every test that has no read record (#4259).
+            let answerless = !is_rs && !is_new && !ignorable(path);
+            let last_known = !c.reads_measured && fine && answerless && c.reads_base().is_some();
+            if last_known {
+                let unread = unread_tests(c, id, p, files, read, &dirs);
+                let fresh: Vec<String> = unread
+                    .into_iter()
+                    .filter(|t| !picked_by(&a.names, t))
+                    .collect();
+                a.names.extend(fresh.iter().cloned());
+                a.because("tests with no read record", fresh);
+            }
+            if c.reads_measured || last_known {
                 // A source file that shared setup opens for most tests is ambient: its reads
                 // pick nothing; its changed functions and residue pick as for any source file.
                 let ambient =
@@ -1534,7 +1549,7 @@ pub(crate) fn select_inner(
                     opened.extend(c.tests_reading(id, &parent));
                 }
                 picked.extend(opened.iter().copied());
-            } else if !is_rs && !is_new && !ignorable(path) {
+            } else if answerless {
                 a.run_whole(format!(
                     "`{path}` is not Rust and the map has no record of which files tests open"
                 ));
@@ -2002,6 +2017,26 @@ fn legacy_stale(
 }
 
 const NEVER_MEASURED: &str = "tests the map has never measured";
+
+/// The tests of binary `id` that have no read record: the ones the map lists or marks pending
+/// without one, and the ones it has never measured.
+fn unread_tests(
+    c: &CoverageMap,
+    id: &str,
+    p: &Pkg,
+    files: &[String],
+    read: &dyn Fn(&str) -> Option<String>,
+    dirs: &BTreeMap<String, DirTarget>,
+) -> BTreeSet<String> {
+    let prefix = format!("{id}/");
+    let pending = c.pending.iter().filter_map(|k| k.strip_prefix(&prefix));
+    c.tests_of_bin(id)
+        .chain(pending)
+        .filter(|n| !c.has_reads(&crate::covmap::test_key(id, n)))
+        .map(String::from)
+        .chain(unmeasured_tests(c, id, p, files, read, dirs))
+        .collect()
+}
 
 /// The tests a binary's sources hold that the map neither lists nor marks pending, as libtest
 /// names (or `module::` for a module of a directory target the map has no test of). Only what
@@ -3125,6 +3160,71 @@ mod tests {
         assert_eq!(
             fx.lines(&[data], Some(&map)),
             vec!["-p leaf --test own", "-p top --test uses"]
+        );
+    }
+
+    /// A map made without `strace` that carries reads measured earlier: `readers` opened `data`,
+    /// every other test of the map opened nothing, `unread` have no record.
+    fn last_known_reads(fx: &Fx, data: &str, readers: &[&str], unread: &[&str]) -> CoverageMap {
+        let mut map = fx.map();
+        map.reads_measured = true;
+        let keys: Vec<String> = map.test_keys().map(String::from).collect();
+        let mut out = CoverageMap::new(COMMIT, 1);
+        out.bins = map.bins.clone();
+        for key in keys {
+            let (bin, name) = crate::covmap::split_key(&key).unwrap();
+            if unread.contains(&name) {
+                out.insert_test(bin, name, &BTreeSet::new(), &BTreeSet::new());
+                continue;
+            }
+            let reads = BTreeSet::from([data.to_string()]);
+            let none = BTreeSet::new();
+            let fns: BTreeSet<String> = map.fns_of(&key).map(String::from).collect();
+            out.reads_measured = true;
+            let r = if readers.contains(&name) {
+                &reads
+            } else {
+                &none
+            };
+            out.insert_test(bin, name, &fns, r);
+            out.reads_measured = false;
+        }
+        map.reads_measured = false;
+        out.reads_commit = COMMIT.into();
+        out.reads_at = 1;
+        out
+    }
+
+    #[test]
+    fn a_data_file_uses_the_last_known_reads_in_a_check_and_runs_whole_at_landing() {
+        let mut fx = Fx::new();
+        let data = "crates/leaf/tests/data/x.json";
+        fx.base.insert(data.into(), "1".into());
+        fx.files.insert(data.into(), "2".into());
+        let map = last_known_reads(&fx, data, &["t_own", "t_uses"], &[]);
+        assert_eq!(
+            fx.lines_fine(&[data], Some(&map), true),
+            vec!["-p leaf --test own", "-p top --test uses"]
+        );
+        assert_eq!(
+            fx.lines_fine(&[data], Some(&map), false),
+            vec![
+                "-p leaf --lib --test other --test own",
+                "-p top --lib --test plain --test uses"
+            ]
+        );
+    }
+
+    #[test]
+    fn a_test_with_no_read_record_is_still_picked_for_a_data_file() {
+        let mut fx = Fx::new();
+        let data = "crates/leaf/tests/data/x.json";
+        fx.base.insert(data.into(), "1".into());
+        fx.files.insert(data.into(), "2".into());
+        let map = last_known_reads(&fx, data, &["t_own"], &["t_plain"]);
+        assert_eq!(
+            fx.lines_fine(&[data], Some(&map), true),
+            vec!["-p leaf --test own", "-p top --test plain"]
         );
     }
 

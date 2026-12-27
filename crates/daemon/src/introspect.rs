@@ -698,6 +698,9 @@ fn accept(d: &Arc<Daemon>, name: &str, trigger: &str, force: bool) -> Result<Acc
     if name == crate::covmap::ROW {
         return crate::covmap::request(d).map(Accepted::Done);
     }
+    if name == crate::covmap::READS_ROW {
+        return crate::covmap::request_reads(d).map(Accepted::Done);
+    }
     if name.starts_with("analyst:") {
         return Err("the analyst is now the pipeline review: use `mason review run`".into());
     }
