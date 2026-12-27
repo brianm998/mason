@@ -351,6 +351,24 @@ extension View {
     func pill(prominent: Bool = false) -> some View { modifier(Pill(prominent: prominent)) }
 }
 
+/// A small label in a coloured border. The corner is the one of a one-line label (half its
+/// height, scaled with the text zoom), so a label that wraps keeps it and its text stays inside.
+struct BorderedLabel: ViewModifier {
+    @Environment(\.theme) private var theme
+    let color: Color
+
+    func body(content: Content) -> some View {
+        content
+            .padding(.horizontal, CGFloat(6 * theme.scale))
+            .padding(.vertical, CGFloat(theme.scale))
+            .background(RoundedRectangle(cornerRadius: CGFloat(8.5 * theme.scale), style: .circular).strokeBorder(color))
+    }
+}
+
+extension View {
+    func borderedLabel(_ color: Color) -> some View { modifier(BorderedLabel(color: color)) }
+}
+
 public func copyToPasteboard(_ s: String) {
     CommandPasteboard.copy(s)
 }
