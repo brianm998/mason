@@ -85,7 +85,7 @@ rerun = '''MASON_TEST_HELPERS_BUILT=1 MASON_TEST_ENGINE=nextest MASON_SHARD=1 MA
 # Duration on the node: not measured (no measurement was taken in this session).
 # The full run stays owed under the skip debts.
 fast_command = '''MASON_TEST_HELPERS_BUILT=1 {project_test} --lib --bins --config 'target."cfg(unix)".runner=["env","RUSTC_BOOTSTRAP=1"]' -- -Z unstable-options --report-time'''
-# On GitHub the whole suite does not fit one runner's 40 minutes (the `it` binary alone is 553 tests),
+# On GitHub the whole suite does not fit one runner's 40 minutes (the `it` binary alone takes much of it),
 # so it is split `shards` ways, balanced by the per-test times recorded above (#701, decision 0722).
 # Each runner runs `shard_command` instead of `command`: scripts/test-shard.py lists every test
 # executable's tests, keeps this shard's and runs them with `--exact`, printing libtest's lines
@@ -310,7 +310,7 @@ uses = {}
 # #631/#634) bisected for an hour, while the same guard in the task's own test step takes seconds and
 # sends it back to its own developer. No build, no slot, like `fmt`. The landing tier still runs them
 # over the union. `guards` reads the whole tree (SPDX headers, workflow YAML); `exit-guards` reads
-# scripts/exit/ only (about 50 s for ~900 scripts), so only an exit-script change selects it.
+# every script under scripts/exit/ and nothing else, so only an exit-script change selects it.
 [suite.guards]
 command = '''if { bash "${MASON_GATES:-.}/scripts/check-spdx.sh" && bash "${MASON_GATES:-.}/scripts/check-workflows.sh" && bash "${MASON_GATES:-.}/scripts/check-stage-notes.sh"; } 2>&1; then echo "test guards_clean ... ok"; else echo "test guards_clean ... FAILED"; exit 1; fi'''
 parser = "regex"
