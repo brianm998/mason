@@ -9,6 +9,7 @@
 #  3. After several polls that change nothing the step is not shown as "no output for".
 # Nothing here needs the network: the fake GitHub listens on loopback.
 set -euo pipefail
+. "$(dirname "${BASH_SOURCE[0]}")/../lib/e2e.sh"
 cd "$(git rev-parse --show-toplevel)"
 root=$(mktemp -d /tmp/mason-s205.XXXXXX); daemon=""; gh=""
 cleanup() {
@@ -97,7 +98,7 @@ TOML
 export FAKE_GITHUB_TOKEN=recorded-test-token
 "$bin/masond" --port 0 --data-dir "$root/d" --config-dir "$root/c" --heartbeat-ms 100 --sweep-ms 3600000 --owner "$owner" 2>>"$root/masond.log" &
 daemon=$!
-until m status >/dev/null 2>&1; do kill -0 "$daemon" || { cat "$root/masond.log" >&2; exit 1; }; sleep 0.1; done
+daemon_wait "$daemon" "$root/masond.log" m status || exit 1
 t=$(m task add "change" --project proj --body "add a file" | sed -n 's/^Filed task #\([0-9]*\) .*/\1/p')
 
 field() {  # PYTHON-EXPRESSION over the first record `p` of the task's progress

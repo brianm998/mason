@@ -21,7 +21,7 @@ m() { "$bin/mason" --data-dir "$root/d" --config-dir "$root/c" "$@"; }
 start_daemon() {
   "$bin/masond" --port 0 --data-dir "$root/d" --config-dir "$root/c" --heartbeat-ms 100 --sweep-ms 3600000 2>>"$root/masond.log" &
   daemon=$!
-  until m status >/dev/null 2>&1; do kill -0 "$daemon" || { echo "masond died" >&2; cat "$root/masond.log" >&2; exit 1; }; sleep 0.1; done
+  daemon_wait "$daemon" "$root/masond.log" m status || { echo "masond died" >&2; exit 1; }
 }
 wait_state() {  # wait_state TASK STATE SECONDS
   local end=$((SECONDS + $3))

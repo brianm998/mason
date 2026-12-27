@@ -17,6 +17,7 @@
 #   6. Close the app, change something with `mason`, open it: it catches up from its last event.
 # Press Return to stop.
 set -euo pipefail
+. "$(dirname "${BASH_SOURCE[0]}")/../lib/e2e.sh"
 cd "$(git rev-parse --show-toplevel)"
 root=$(mktemp -d /tmp/mason-s24m.XXXXXX); daemon=""
 cleanup() { [ -n "$daemon" ] && kill -9 "$daemon" 2>/dev/null || true; rm -rf "$root"; }
@@ -27,7 +28,7 @@ mkdir -p "$root/c"
 m() { "$bin/mason" --data-dir "$root/d" --config-dir "$root/c" "$@"; }
 "$bin/masond" --data-dir "$root/d" --config-dir "$root/c" --port 0 --lan --lan-port 0 --demo 2>"$root/masond.log" &
 daemon=$!
-until m lan status >/dev/null 2>&1; do kill -0 "$daemon" || { cat "$root/masond.log" >&2; exit 1; }; sleep 0.2; done
+daemon_wait "$daemon" "$root/masond.log" m lan status || exit 1
 m lan status
 m pair
 m pair --viewer

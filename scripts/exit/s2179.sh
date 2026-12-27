@@ -5,6 +5,7 @@
 # POST /newproject/{id}/assess, and the stored inventory names both machines (the coordinator
 # and the node) with git found on each. A stranger is refused.
 set -euo pipefail
+. "$(dirname "${BASH_SOURCE[0]}")/../lib/e2e.sh"
 trap 'rc=$?; [ "$rc" -eq 0 ] || echo "FAILED (exit $rc) at line $LINENO: $BASH_COMMAND" >&2' ERR
 cd "$(git rev-parse --show-toplevel)"
 command -v python3 >/dev/null || { echo "s2179 needs python3" >&2; exit 1; }
@@ -53,9 +54,9 @@ MASON_NODE_ALLOW_UNSIGNED=1 \
 node=$!
 "$bin/masond" --port 0 --data-dir "$root/d" --config-dir "$root/c" --heartbeat-ms 100 --sweep-ms 3600000 --owner "$owner" 2>>"$root/masond.log" &
 daemon=$!
-until m status >/dev/null 2>&1; do kill -0 "$daemon" || fail "masond exited"; sleep 0.1; done
-until mn node status >/dev/null 2>&1; do kill -0 "$node" || fail "the node exited"; sleep 0.1; done
-until [ -s "$root/d/daemon.json" ]; do sleep 0.1; done
+daemon_wait "$daemon" "$root/masond.log" m status || fail "masond exited"
+daemon_wait "$node" "$root/node.log" mn node status || fail "the node exited"
+daemon_wait "$daemon" "$root/masond.log" test -s "$root/d/daemon.json" || fail "no daemon.json"
 port=$(python3 -I -c "import json,sys; print(json.load(open(sys.argv[1]))['port'])" "$root/d/daemon.json")
 api() {  # WHO METHOD PATH [BODY]: prints the status code, body in $root/out
   curl -H "x-mason-secret: $(cat "$root/d/owner.secret")" -s -o "$root/out" -w '%{http_code}' -X "$2" -H "x-mason-as: $1" -H 'content-type: application/json' \

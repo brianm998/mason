@@ -5,6 +5,7 @@
 # secret: 401 whose body says to update the monitor. Another says hello with protocol 0 (with the
 # secret): a Welcome, then an error frame that says the monitor is too old and to update it.
 set -euo pipefail
+. "$(dirname "${BASH_SOURCE[0]}")/../lib/e2e.sh"
 cd "$(git rev-parse --show-toplevel)"
 root=$(mktemp -d /tmp/mason-s2599.XXXXXX); daemon=""
 cleanup() {
