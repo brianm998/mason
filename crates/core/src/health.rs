@@ -369,6 +369,8 @@ pub struct Facts {
     pub free_slots: bool,
     pub paused: bool,
     /// Step hosts that are alive but silent: (task, silent ms).
+    /// Tasks whose agent's own `mason run` is queued for a slot: not stuck.
+    pub run_waits: Vec<u64>,
     pub silent_hosts: Vec<(u64, u64)>,
     /// Of those, the ones the sweep restarted as silent in the retry window: (task, restarts).
     pub silent_restarts: Vec<(u64, u64)>,
@@ -905,6 +907,7 @@ pub fn judge(x: &Facts, l: &Limits) -> Vec<Finding> {
             if t.in_state_ms.saturating_sub(t.capacity_wait_ms) > limit
                 && t.silent_ms >= l.stuck_min_ms
                 && !waits_for_capacity
+                && !x.run_waits.contains(&t.id)
                 && !t.pool_wait
                 && !t.grant_wait
                 && !frozen

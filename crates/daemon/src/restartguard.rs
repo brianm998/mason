@@ -108,6 +108,9 @@ fn waiting(d: &Daemon, t: &Task) -> Option<String> {
     if let Some(on) = d.broker.waits_snapshot().get(&t.id) {
         return Some(format!("for capacity ({on})"));
     }
+    if let Some((on, _)) = d.broker.run_waits_snapshot().get(&t.id) {
+        return Some(format!("for capacity (its `mason run`: {on})"));
+    }
     if let Some(on) = pool_wait(&d.cfg.hosts_dir(), t.id.0) {
         return Some(on);
     }

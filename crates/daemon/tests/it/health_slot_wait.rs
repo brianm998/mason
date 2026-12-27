@@ -1,11 +1,15 @@
 // SPDX-License-Identifier: GPL-3.0-or-later
 
-//! A step waiting for a test-suite slot beside its own lease (a base check) is not a silent
-//! host (#4106). The wait is only in the task's log, not in the broker's snapshot.
+//! A step waiting for a test-suite slot beside its own lease is not a silent host: a base check
+//! (#4106), whose wait is in the task's log, and its agent's own `mason run` (#4258), whose wait
+//! is the broker's alone.
 
 use crate::health::{submit, world};
-use mason_daemon::health;
+use mason_core::TaskId;
+use mason_daemon::{health, Daemon};
 use serde_json::json;
+use std::collections::BTreeMap;
+use std::sync::Arc;
 
 const MIN: u64 = 60_000;
 
@@ -47,4 +51,54 @@ fn a_base_check_slot_wait_is_not_a_silent_host() {
         found.contains(&format!("stuck:wait:{}", t.0)),
         "{found:?}"
     );
+}
+
+/// Queue a `mason run` of `t` for a test-suite slot, every one of them held. Returns the holder
+/// and the run.
+pub(crate) fn queued_run(d: &Arc<Daemon>, t: TaskId) -> (u64, u64) {
+    let units = d.broker.limit("test-suite").unwrap_or(1);
+    let holder = d
+        .broker
+        .lease_open("holder", &BTreeMap::from([("test-suite".to_string(), units)]));
+    let run = d.broker.lease_open(
+        &format!("task {} cargo test", t.0),
+        &BTreeMap::from([("test-suite".to_string(), 1)]),
+    );
+    d.broker.lease_set_task(run, t);
+    // A pass, which publishes the waits.
+    assert!(d.broker.task_runs(t).iter().any(|r| !r.held));
+    (holder, run)
+}
+
+#[test]
+fn an_agents_queued_mason_run_is_not_a_silent_host() {
+    let (_s, d, t, _g) = world(submit(json!({
+        "summary": "quiet", "false_alarm": {"finding": "stuck:host", "why": "x"}
+    })));
+    crate::support::wait_for("the task has no open wait", 60, || {
+        !d.world().unwrap().waits.contains_key(&t)
+    });
+    let host = format!("stuck:host:{}", t.0);
+    let stuck = format!("stuck:task:{}", t.0);
+    let keys = || -> Vec<String> {
+        health::report(&d, mason_daemon::daemon::now_ms() + 58 * MIN)
+            .1
+            .into_iter()
+            .map(|f| f.key)
+            .collect()
+    };
+    let (holder, run) = queued_run(&d, t);
+    let found = keys();
+    assert!(
+        !found.contains(&host) && !found.contains(&stuck),
+        "{found:?}"
+    );
+    // The control: the same run with its slot, and as silent.
+    d.broker.lease_close(holder);
+    crate::support::wait_for("the run to have its slot", 60, || {
+        d.broker.task_runs(t).iter().all(|r| r.held)
+    });
+    let found = keys();
+    assert!(found.contains(&host), "{found:?}");
+    d.broker.lease_close(run);
 }

@@ -338,6 +338,7 @@ pub fn gather(d: &Arc<Daemon>, now: u64) -> Facts {
     let ix = crate::views::RunIndex::of_world(&w);
     let waits = d.broker.waits_snapshot();
     let holders = d.broker.waits_holders();
+    let run_waits = d.broker.run_waits_snapshot();
     let diagnoses = d.store.diagnoses(None).unwrap_or_default();
     let self_pid = crate::proposals::self_project(d).map(|(p, _)| p);
     let mut landing_ids: Vec<(String, u64)> = Vec::new();
@@ -375,6 +376,15 @@ pub fn gather(d: &Arc<Daemon>, now: u64) -> Facts {
             .flatten()
             .filter(|x| health::is_capacity_wait(&x.on, x.class.as_deref()))
             .map(|x| (x.on.clone(), now.saturating_sub(x.since.0)));
+        // Its agent's own `mason run` in the queue (decision 4019): the task's wait too.
+        let run_wait = (wait.is_none() && t.state.is_step())
+            .then(|| run_waits.get(&t.id))
+            .flatten()
+            .map(|(on, since)| (on.clone(), now.saturating_sub(*since)));
+        if run_wait.is_some() {
+            x.run_waits.push(t.id.0);
+        }
+        let beside = run_wait.or(beside);
         match t.state {
             State::Queued => {
                 // An owner-action task waits on the owner, not on a slot: it is never "queued, nothing started".
