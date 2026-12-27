@@ -9427,8 +9427,15 @@ mod tests {
                         let started = (status != "queued").then_some("2026-11-20T10:00:06Z");
                         // A job that completed has an end time, as GitHub gives it.
                         let completed = (status == "completed").then_some(ended).flatten();
+                        // A run that leaves no artifact here is one whose setup failed.
+                        let steps = if self.mode == Mode::NoArtifact && status != "queued" {
+                            serde_json::json!([{"name": "Set up job", "status": "completed",
+                                "conclusion": "failure", "started_at": started}])
+                        } else {
+                            serde_json::json!([])
+                        };
                         serde_json::json!({"id": 9000 + i, "name": n, "status": status,
-                            "started_at": started, "completed_at": completed})
+                            "started_at": started, "completed_at": completed, "steps": steps})
                     })
                     .collect();
                 let mut jobs = jobs;
@@ -12650,19 +12657,10 @@ mod tests {
             matches!(&e, Fail::Environmental(w) if w.contains("failed in setup")),
             "{e:?}"
         );
-        let step = |name: &str, conclusion: &str| mason_adapters::github::ActionStep {
-            name: name.into(),
-            conclusion: Some(conclusion.into()),
-            started_at: Some("2026-12-16T15:30:00Z".into()),
-            ..Default::default()
-        };
-        let setup = [mason_adapters::github::ActionJob {
-            name: "run".into(),
-            steps: vec![step("Set up job", "failure"), step("run", "skipped")],
-            ..Default::default()
-        }];
-        let m = no_artifact_message(&setup, "", "u", "failure");
-        assert!(m.contains("failed in setup, at the step `Set up job`"), "{m}");
+        assert!(
+            format!("{e:?}").contains("at the step `Set up job`"),
+            "{e:?}"
+        );
         let base = Duration::from_secs(30);
         assert_eq!(env_backoff(base, 0), base);
         assert!(env_backoff(base, 3) > env_backoff(base, 2));
