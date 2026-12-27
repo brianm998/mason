@@ -27,7 +27,8 @@ on_red = "warn"                              # default "red"
 
 ## Which group a test is in
 
-- The mean of the kept times of the test (`test_times`), without `wait:` hosts and `~ledger` rows.
+- The mean of the kept times of the test (`test_times`), without `wait:` hosts and `~ledger` rows,
+  over the 14 days before its newest one: an old host's times do not hold it for ever.
 - A test that has a group changes it only when its mean is more than 10% past the border, so a test
   near a border does not flap. When the owner moves a border, all tests are sorted afresh.
 - A test with no time yet is `unmeasured`. It runs in `testing` and `nightly`, is never a warning,
@@ -58,6 +59,25 @@ The groups filter what the selection already picked; they never add a test to a 
 | testing | Picked tests in a `testing` group and unmeasured ones. One that already passed on the same tree is credited, not run again; one that did not is run. |
 | nightly | Every test in a `nightly` group, through MASON, so that its time is recorded. |
 | landing | As before: the groups filter nothing there. |
+
+A red to be proved again runs whatever its group, and so does a smoke or regression set line.
+`develop` also runs a test the change adds or edits, and under `testing` a level widened to
+`full` is filtered too; only an owner's `--testing-override` to `full` runs everything. A suite a
+landing split blamed for the task runs whole.
+
+Names are left out with libtest's `--skip`, which matches substrings: a name that would also skip
+a test that runs is left in. A shard runner gets the names as `leave` in `.mason/run.json`. A list
+too long for a command line leaves nothing out, and the note says so. Filtering needs a
+`dev_command` with `{tests_for_change}`: other suites (swift and other `narrow` units, exit
+scripts, a whole command of its own) run as before, doc tests are not filtered, and
+`mason check` shows and runs the unfiltered pick.
+
+`cargo-unit` and `cargo-build` checks read the groups of their own suite and then those of
+`cargo-workspace`. A gate check that left tests out records no green for the test step to reuse.
+
+The nightly is a `kind = "suites"` schedule that lists the timed suites. In a project with groups
+it runs a suite even when a CI job already proved it green at that commit, so that the tests are
+timed.
 
 A test left out by its group is **not run**, never passed: it is no credit, pays no debt, lifts no
 known red, and a filtered run is never recorded as a whole one. A pick with nothing left in the
