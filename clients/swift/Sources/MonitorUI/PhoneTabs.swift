@@ -132,6 +132,7 @@ struct PhoneTabRoot: View {
                     PhoneNotificationBar(model: model, windowHeight: windowHeight)
                     root(tab)
                 }
+                .bannerMotion(model) { BannerMotionKey(phone: model.phoneNotificationSummary()) }
                 .frame(width: listWidth)
                 Divider()
                 if let page = PhoneLandscape.detail(stack: model.phoneTabs.stack(tab)) {
@@ -146,6 +147,7 @@ struct PhoneTabRoot: View {
                 PhoneNotificationBar(model: model, windowHeight: windowHeight)
                 root(tab)
             }
+            .bannerMotion(model) { BannerMotionKey(phone: model.phoneNotificationSummary()) }
             .frame(maxWidth: contentWidth)
             .frame(maxWidth: .infinity)
         }
