@@ -2165,6 +2165,7 @@ pub fn alerts(d: &Daemon) -> Vec<(String, String, String)> {
             &d.store.diagnoses(None).unwrap_or_default(),
         ))
         .chain(crate::recovery::alerts(d))
+        .chain(crate::diagproblem::alerts(d))
         .chain(applied_alerts(d))
         .collect()
 }
@@ -2199,6 +2200,31 @@ fn did_text(r: &DiagnosisRow) -> String {
     }
 }
 
+/// What MASON did with a red base's card; `None` for one the owner answered.
+fn problem_applied_text(r: &DiagnosisRow) -> Option<String> {
+    let a: Value = serde_json::from_str(&r.args).ok()?;
+    if a["answered"]["by"] != "mason" {
+        return None;
+    }
+    let tasks: Vec<String> = a["fixed"]
+        .as_array()
+        .into_iter()
+        .flatten()
+        .filter_map(Value::as_u64)
+        .map(|t| format!("#{t}"))
+        .collect();
+    let fix = if tasks.is_empty() {
+        String::new()
+    } else {
+        format!(". Fixing: {}", tasks.join(", "))
+    };
+    Some(format!(
+        "{}: the red base, {}{fix}",
+        a["project"].as_str().unwrap_or_default(),
+        a["answered"]["option"].as_str().unwrap_or_default()
+    ))
+}
+
 /// One alert for each diagnosis the daemon applied by itself in the last hour, naming what it did.
 fn applied_alerts(d: &Daemon) -> Vec<(String, String, String)> {
     let now = now_ms();
@@ -2207,14 +2233,21 @@ fn applied_alerts(d: &Daemon) -> Vec<(String, String, String)> {
         .unwrap_or_default()
         .into_iter()
         .filter(|r| r.status == "applied" && now.saturating_sub(r.decided_ms) < APPLIED_ALERT_MS)
-        // One the daemon applied was decided as it was written; the owner's came later.
-        .filter(|r| r.decided_ms == r.at_ms)
-        .map(|r| {
-            (
+        .filter_map(|r| {
+            let text = match crate::diagproblem::key_of_row(&r) {
+                // A problem card is answered after it is written; its row says by whom.
+                Some(_) => problem_applied_text(&r)?,
+                // One the daemon applied was decided as it was written; the owner's came later.
+                None if r.decided_ms == r.at_ms => {
+                    format!("{}{}", row_text(&r), did_text(&r))
+                }
+                None => return None,
+            };
+            Some((
                 format!("diagnosis-applied:{}", r.id),
                 "environment".to_string(),
-                format!("Applied by itself: {}{}", row_text(&r), did_text(&r)),
-            )
+                format!("Applied by itself: {text}"),
+            ))
         })
         .collect()
 }
