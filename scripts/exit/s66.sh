@@ -123,7 +123,7 @@ claude_bin = "$PWD/$bin/fake-claude"
 FAKE_CLAUDE_SCRIPT = "$root/script.json"
 TOML
 : > "$root/masond.log"
-"$bin/masond" --data-dir "$root/d" --config-dir "$cdir" --heartbeat-ms 100 --sweep-ms 3600000 --owner "$owner" 2>>"$root/masond.log" &
+"$bin/masond" --port 0 --data-dir "$root/d" --config-dir "$cdir" --heartbeat-ms 100 --sweep-ms 3600000 --owner "$owner" 2>>"$root/masond.log" &
 daemon=$!
 daemon_wait "$daemon" "$root/masond.log" m status || exit 1
 

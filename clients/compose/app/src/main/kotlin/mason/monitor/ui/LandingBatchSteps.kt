@@ -23,7 +23,7 @@ internal fun BatchStepsSection(steps: List<BatchStep>, nowMs: Long) {
     Column(verticalArrangement = Arrangement.spacedBy(theme.spacingSmall), modifier = Modifier.testTag("batch:steps")) {
         Text("Steps", style = theme.body(FontWeight.SemiBold))
         rows.forEachIndexed { i, r ->
-            val color = when (r.tone) { "good" -> theme.ok; "bad" -> theme.attention; else -> theme.text }
+            val color = when (r.tone) { "good" -> theme.ok; "bad" -> theme.attention; "warn" -> theme.slow; else -> theme.text }
             Row(Modifier.fillMaxWidth().testTag("batch:step:$i"), horizontalArrangement = Arrangement.spacedBy(theme.spacing), verticalAlignment = Alignment.CenterVertically) {
                 Text(r.start, style = theme.small(color = theme.muted))
                 Text(listOfNotNull(r.label, r.round).joinToString(" · "), style = theme.body(), modifier = Modifier.weight(1f))

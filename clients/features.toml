@@ -1343,6 +1343,15 @@ ios = "done"
 android = "todo"
 android_reason = "Not in the first Android phone app (stage 469): the Android module has no Settings page yet"
 
+[feature.settings-test-groups]
+description = "Settings has a Test groups section after Work in progress (docs/test-groups.md): one row per group in time order with its name, time range, a switch for Develop, Testing and Nightly (Nightly always on), Stops work or Warning only, its test count and estimated run time with the time per suite, and the tests with no time yet. With no groups, one sentence and a button that fills in the three groups of the document as an unsaved draft. Add, remove, rename, move a border or turn groups off as a draft; Save sends one change through POST /projects/{name}/settings, asking first when more tests would only warn or when what a failure does changes. A viewer sees it read-only. A warning CI state and a warned red test are drawn in warning yellow with a word"
+swift = "done"
+compose = "done"
+platform_reason = "Android has no Settings page yet (stage 469), so the section is on the desktop clients and iOS; the Android phone app draws only the yellow CI warning on its project cards"
+ios = "done"
+android = "todo"
+android_reason = "Not in the first Android phone app (stage 469): the Android module has no Settings page yet"
+
 [feature.number-entry]
 description = "Every number the owner gives masond (Settings caps, tracker interval, in-flight cap, review days, runner pool, compile limit, CPU gate and settle, provider sessions, node limits) keeps its minus and plus and the number can be clicked (tapped on the phone) to type a new value: Return or leaving the field sends it once, Escape cancels, a value out of range or not a number is not sent and the range shows under the field. The control stays enabled and shows the new number while the save is pending, and the Settings notice line keeps its height so the page does not jump on the answer (#3031)"
 swift = "done"

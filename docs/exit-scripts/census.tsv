@@ -535,7 +535,7 @@ s2596.sh	e2e	-	signing keychain $kc: unlocked ;; signing keychain $kc: LOCKED ;;
 s2599.sh	e2e	-	-	y	n	-	-
 s26-manual.sh	e2e	-	-	n	n	-	hand-checked
 s26-real.sh	e2e	-	-	n	n	-	-
-s26.sh	e2e	-	# SPDX-License-Identifier: MIT ;; checksum ok ;; signature ok (minisign) ;; different `mason` is first on your PATH ;; Bricks, templates for Dart ;; dart pub global deactivate mason_cli ;; the one just installed ;; CHECKSUM MISMATCH	y	n	-	-
+s26.sh	e2e	-	# SPDX-License-Identifier: MIT ;; checksum ok ;; signature ok (minisign) ;; different `mason` is first on your PATH ;; Bricks, templates for Dart ;; dart pub global deactivate mason_cli ;; the one just installed ;; CHECKSUM MISMATCH	n	n	-	-
 s2606.sh	e2e	-	-	y	n	-	-
 s2611.sh	e2e	-	name=iPhone 16 ;; ^IOS_TEST_UDID ?=.*xcrun simctl list devices available ;; ^IOS_TEST_DEST ?= ;; make ios-test	n	n	-	-
 s2613.sh	e2e	-	minisign -G -f -W ;; minisign -G -E -f -W	n	n	-	-
@@ -682,6 +682,7 @@ s334.sh	e2e	-	topbar-busiest-mascot ;; var busiestState ;; val MonitorModel.busi
 s351.sh	e2e	-	macOS { ;; mason-monitor.icns ;; ic_launcher ;; ^include\(":android"\) ;; mason.android	n	n	-	-
 s357.sh	e2e	-p mason-conformance --lib tokens::	buttonStyle(.link)	n	n	-	-
 s361.sh	e2e	-	feature.back-restores-scroll ;; restore ;; restore	n	n	-	-
+s3644.sh	e2e	-	^e2e-installed: LAND passed ;; ^e2e-installed: UPDATE passed ;; ::group::masond.log ;; host .* never came up ;; ::group::task #	n	n	-	sources scripts/lib
 s379.sh	e2e	-	daemon.toml: lan\.\(hosts\|bind\) ;; mac.example.ts.net, 100.64.0.9 ;; 127.0.0.1, $second	n	n	-	-
 s399.sh	cargo+text	-p mason-daemon --test it a_killed_agent_host_is_resumed_and_the_task_lands ;; -p mason-daemon --lib hostloss	interrupted_note(lost_at)	n	n	-	-
 s40-real.sh	e2e	-	^$ ;; waiting for your approval ;; "approval:2"	y	n	-	-

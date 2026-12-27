@@ -15,6 +15,8 @@ pub enum WholeState {
     Flaky,
     /// Failed only on quarantined or known-red tests: set aside, no green recorded.
     Excused,
+    /// Failed only tests of `warn` groups: no green recorded, and nothing filed.
+    Warned,
     /// Red (after the rerun), or the suite could not be judged.
     Red,
 }
@@ -267,6 +269,14 @@ pub fn run_whole_ranked(
                 ..
             } => part(WholeState::Flaky, notes.join("; "), vec![]),
             SuiteRun::Done {
+                outcome: SuiteOutcome::Warned,
+                notes,
+                ..
+            } => {
+                let _ = d.store.clear_suite_red(&p.id, &s.name);
+                part(WholeState::Warned, notes.join("; "), vec![])
+            }
+            SuiteRun::Done {
                 outcome: SuiteOutcome::Excused | SuiteOutcome::NotSelected | SuiteOutcome::Skipped,
                 notes,
                 ..
@@ -436,6 +446,14 @@ pub const OWED_TO_FULL_TEST: &str = "Owed to the full test: ";
 /// the suite went unrun over the folded tree, so the batch's whole run before the fold proves
 /// nothing about it and [`batch_whole_proof`] must not settle it.
 pub const MOVED_BASE_DEBT: &str = "the base moved while ";
+
+/// Whether a debt's `reason` is that of a suite left unrun because the base moved.
+pub fn is_moved_base_debt(reason: &str) -> bool {
+    reason
+        .strip_prefix(OWED_TO_FULL_TEST)
+        .unwrap_or(reason)
+        .starts_with(MOVED_BASE_DEBT)
+}
 
 /// Landing did not run `scopes` again for `tasks` (the base moved under a verified batch: build
 /// and lint ran on the folded tree, the suites did not). Each is owed like a skipped suite. When

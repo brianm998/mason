@@ -217,6 +217,32 @@ fn an_id_no_green_refers_to_is_pruned() {
     assert_eq!(s.credited_all("p", "h", "new", "github").unwrap().len(), 1);
 }
 
+/// A local develop pass (test groups) can be taken back by name, and the red full-run card, which
+/// reads any host kind, does not see it.
+#[test]
+fn develop_passes_are_dropped_by_name_and_are_no_green_rows() {
+    let (_d, st) = open();
+    let ab = names(&["a", "b"]);
+    st.put_test_greens("p", "h", "T", "develop", &ab, 1, 10)
+        .unwrap();
+    assert!(st
+        .green_rows_of("p", &ab, &names(&["T"]))
+        .unwrap()
+        .is_empty());
+
+    st.put_test_greens("p", "h", "T", "tree", &ab, 1, 10)
+        .unwrap();
+    st.drop_test_greens("p", "h", "T", "develop", &names(&["a", "unknown"]))
+        .unwrap();
+    let left = |kind: &str| -> Vec<String> {
+        let set = st.credited_all("p", "h", "T", kind).unwrap();
+        set.into_iter().collect()
+    };
+    assert_eq!(left("develop"), names(&["b"]));
+    assert_eq!(left("tree"), ab, "another host kind keeps its rows");
+    assert_eq!(st.green_rows_of("p", &ab, &names(&["T"])).unwrap().len(), 2);
+}
+
 #[test]
 fn green_rows_are_only_of_the_trees_asked_for() {
     let (_d, s) = open();
@@ -265,5 +291,10 @@ fn green_rows_are_only_of_the_trees_asked_for() {
     let third = marker();
     assert_ne!(third, second);
     s.put_test_reds("p", "h", "t2", &names(&["a"]), 5).unwrap();
-    assert_ne!(marker(), third);
+    let fourth = marker();
+    assert_ne!(fourth, third);
+    // A local develop pass is no green row, so it moves nothing.
+    s.put_test_greens("p", "h", "t2", "develop", &names(&["b"]), 1, 60)
+        .unwrap();
+    assert_eq!(marker(), fourth);
 }

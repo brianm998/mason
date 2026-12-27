@@ -409,7 +409,8 @@ fn runner_of(text: &str) -> String {
     "this Mac".to_string()
 }
 
-/// What the run ended as: "green", "red" or "vacuous".
+/// What the run ended as: "green", "red", "vacuous", or "warn" (only `warn` test group tests
+/// failed).
 pub(crate) fn verdict(store: &Store, round: &str, suite: &str, word: &'static str) {
     edit(store, round, suite, move |r| r.result = word.to_string());
 }

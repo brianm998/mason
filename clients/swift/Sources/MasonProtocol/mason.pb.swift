@@ -6448,6 +6448,8 @@ public nonisolated struct Mason_V1_CiStatus: Sendable {
   // `Message` and `Message+*Additions` files in the SwiftProtobuf library for
   // methods supported on all messages.
 
+  /// `green`, `running`, `rerunning`, `unknown`, `red`, or `warn`: only tests of `warn` test
+  /// groups failed, in the push runs or the full run.
   public var state: String = String()
 
   /// One sentence ("CI green on 0374173").
@@ -6462,8 +6464,8 @@ public nonisolated struct Mason_V1_CiStatus: Sendable {
   public var sinceMs: UInt64 = 0
 
   /// The newest finished full run on the base branch (task 3324): `green`, `red`, `settled` (a
-  /// red one whose failures all passed later), or empty when there is none. A red one makes
-  /// `state` red.
+  /// red one whose failures all passed later), `warn` (only `warn` group tests failed), or empty
+  /// when there is none. A red one makes `state` red.
   public var fullState: String = String()
 
   public var fullURL: String = String()
@@ -6871,7 +6873,8 @@ public nonisolated struct Mason_V1_RedTest: Sendable {
 
   public var reproducedBy: [Mason_V1_RedTestSplit] = []
 
-  /// "parked" | "excused" | "flaky" | "unresolved"
+  /// "parked" | "excused" | "flaky" | "warned" | "unresolved"; `warned` is a test of a `warn`
+  /// test group (docs/test-groups.md), which holds nothing.
   public var outcome: String = String()
 
   public var parkedTasks: [UInt64] = []
@@ -7171,7 +7174,8 @@ public nonisolated struct Mason_V1_BatchSuiteRun: Sendable {
 
   public var actual: String = String()
 
-  /// When the command began, "green" / "red" / "vacuous", and the runner label it ran on
+  /// When the command began, "green" / "red" / "vacuous" / "warn" (only `warn` test group tests
+  /// failed), and the runner label it ran on
   /// ("ubuntu-latest", "windows-2022", a node's name) (s2959).
   public var startedMs: UInt64 = 0
 
