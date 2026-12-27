@@ -125,10 +125,50 @@ class SettingsModelTest {
         assertEquals(listOf(false, false, true), t.groups.map { it.warnOnly })
         assertEquals("901 tests, about 12 s to run", t.summaryText("fast"))
         assertEquals("No tests", t.summaryText("medium"))
-        assertEquals("4 tests with no time yet. They run in Testing and Nightly.", t.unmeasuredText)
+        assertEquals("4 tests with no time yet. They run in Testing, Landing and Nightly.", t.unmeasuredText)
         assertEquals(6, t.written.size)
         assertEquals(emptyList(), SettingsSnapshot.parse("""{"project":"web","test_groups":null}""").testGroups?.groups)
         assertNull(SettingsSnapshot.parse("""{"project":"web"}""").testGroups)
+    }
+
+    /** [groupsAnswer] with Landing on the fast and medium groups. */
+    private val withLanding get() =
+        SettingsSnapshot.parse(groupsAnswer().replace(""""testing","nightly"""", """"testing","landing","nightly"""")).testGroups!!
+
+    @Test fun landingIsReadWrittenInOrderAndCanBeCancelled() {
+        // Settings saved before the step: no box is ticked, and the line says what landing runs.
+        assertEquals(listOf(false, false, false), saved.groups.map { it.landing })
+        assertEquals(TestGroups.NO_LANDING, base.landingText)
+        assertEquals(listOf(true, true, false), withLanding.groups.map { it.landing })
+        assertEquals(TestGroups.CHANGED_AT_LANDING, TestGroupsDraft.of(withLanding).landingText)
+        assertFalse(TestGroupsDraft.of(withLanding).isDirty(withLanding))
+
+        val ticked = base.update(0) { it.copy(landing = true) }
+        assertEquals(TestGroups.CHANGED_AT_LANDING, ticked.landingText)
+        assertEquals(mapOf<String, Any?>("test_groups.fast.steps" to listOf("develop", "testing", "landing", "nightly")), ticked.changes(saved))
+        assertFalse(ticked.update(0) { it.copy(landing = false) }.isDirty(saved))
+        assertEquals(
+            mapOf<String, Any?>("test_groups.medium.steps" to listOf("testing", "nightly")),
+            TestGroupsDraft.of(withLanding).update(1) { it.copy(landing = false) }.changes(withLanding),
+        )
+
+        // A new group takes Landing when any group has it, so adding one neither drops its tests
+        // from landing nor turns landing's filter on.
+        assertEquals(listOf("testing", "landing", "nightly"), TestGroupsDraft.of(withLanding).add().changes(withLanding)["test_groups.group.steps"])
+        assertEquals(listOf("testing", "nightly"), base.add().changes(saved)["test_groups.group.steps"])
+        assertEquals(listOf(false), TestGroupsDraft().add().rows.map { it.landing })
+
+        val sent = mutableListOf<Command>()
+        val m = groupsModel(groupsAnswer(), sent)
+        m.editTestGroups { d -> d.update(2) { it.copy(landing = true) } }
+        assertTrue(m.activeTestGroupsDraft != null)
+        // A daemon without the step refuses the name: its words are shown like any refusal.
+        m.saveTestGroups()
+        assertEquals("""{"set":{"test_groups.slow.steps":["landing","nightly"]}}""", sent[0].raw?.json)
+        m.groupsSaved(false, 400, "unknown step `landing`")
+        assertEquals("unknown step `landing`", m.testGroupsError)
+        m.cancelTestGroups()
+        assertNull(m.activeTestGroupsDraft)
     }
 
     @Test fun rangesArePlainAndOneBorderMovesBothNeighbours() {
@@ -174,6 +214,9 @@ class SettingsModelTest {
         assertEquals(1L, preset["test_groups.fast.up_to_s"])
         assertEquals(20L, preset["test_groups.medium.up_to_s"])
         assertEquals("warn", preset["test_groups.slow.on_red"])
+        assertEquals(listOf("develop", "testing", "landing", "nightly"), preset["test_groups.fast.steps"])
+        assertEquals(listOf("testing", "landing", "nightly"), preset["test_groups.medium.steps"])
+        assertEquals(listOf("nightly"), preset["test_groups.slow.steps"])
         assertEquals(6, preset.size)
     }
 

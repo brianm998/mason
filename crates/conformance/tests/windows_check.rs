@@ -36,7 +36,7 @@ fn windows_check_runs_in_landing_on_windows_and_not_in_the_test_step() {
     assert!(s["command"]
         .as_str()
         .unwrap()
-        .contains("cargo check --workspace --all-targets"));
+        .contains("cargo clippy --workspace --all-targets -- -D warnings"));
     let l = read(".mason/landing.toml");
     let tiers = l["tier"].as_array_of_tables().unwrap();
     assert!(tiers.iter().any(|t| t["suites"]

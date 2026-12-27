@@ -104,6 +104,8 @@ fn the_trigger_keys_are_in_the_catalogue() {
         "schedule.x.settle",
         "schedule.x.min_gap",
         "schedule.x.at",
+        "schedule.x.after_run.workflow",
+        "schedule.x.after_run.run_name",
     ] {
         assert!(mason_daemon::projsettings::find(k).is_some(), "{k}");
     }
@@ -217,4 +219,24 @@ fn an_apply_after_the_base_moved_is_a_409() {
     w.s.push_files(&[(".mason/release.toml", &moved)], "somebody edits release");
     let (code, why) = editor::apply(&w.d, pid(&w), &owner(&w), "x").unwrap_err();
     assert_eq!(code, 409, "{why}");
+}
+
+#[test]
+fn saving_a_release_schedule_keeps_the_after_run_it_does_not_show() {
+    let w = world_with_release();
+    let path = w.s.config_dir.join("projects/scratch.toml");
+    let after = "after_run = { workflow = \"gherkin.yml\", run_name = \"Gherkin: full\" }";
+    let text = format!(
+        "{}\n[schedule.release-scratch]\nkind = \"release\"\n{after}\n",
+        registration(&w)
+    );
+    std::fs::write(&path, text).unwrap();
+    let save = |set: Value| post(&w.d, &owner(&w), json!({"set": set, "confirm": true}));
+    let (code, v) = save(json!({"schedule.release-scratch.min_gap": "2h"}));
+    assert_eq!(code, 200, "{v}");
+    assert!(registration(&w).contains(after), "{}", registration(&w));
+    let (code, v) = save(json!({"schedule.release-scratch.at": "02:30"}));
+    assert_ne!(code, 200, "{v}");
+    assert!(v.to_string().contains("build the tip"), "{v}");
+    assert!(!registration(&w).contains("02:30"));
 }

@@ -163,10 +163,57 @@ fn log_lines(e: &Env) -> Vec<String> {
         .collect()
 }
 
+/// Every setup in the device log gets its teardown, which can still be on its way when the
+/// task that used the device has landed.
+fn wait_for_teardowns(e: &Env) {
+    let balanced = |l: &[String]| {
+        l.iter().filter(|x| x.starts_with("setup")).count()
+            == l.iter().filter(|x| x.starts_with("teardown")).count()
+    };
+    let mut l = log_lines(e);
+    let _ = support::try_wait_for_exact("every setup to be torn down", 120, 200, || {
+        l = log_lines(e);
+        balanced(&l)
+    });
+    assert!(balanced(&l), "{l:?}");
+}
+
 fn waiting_on(d: &Arc<mason_daemon::Daemon>, t: TaskId) -> Option<String> {
     match task_of(d, t).activity {
         Activity::Waiting(WaitReason::On(w)) => Some(w),
         _ => None,
+    }
+}
+
+/// Wait for `done` while `tasks` can still get there. Gives up at once when one of them has
+/// failed, and says what each was doing: a bare timeout told nothing about why this test
+/// flaked (#4125).
+fn wait_on_tasks(
+    e: &Env,
+    d: &Arc<mason_daemon::Daemon>,
+    tasks: &[TaskId],
+    what: &str,
+    mut done: impl FnMut() -> bool,
+) {
+    let r = try_wait(what, min_wait_secs(), 50, || {
+        if done() {
+            return Poll::Done;
+        }
+        let dead = tasks
+            .iter()
+            .find(|&&t| matches!(state_of(d, t), State::Failed | State::Canceled));
+        match dead {
+            Some(t) => Poll::Never(format!("task {t} is {:?}", state_of(d, *t))),
+            None => Poll::Pending,
+        }
+    });
+    if let Err(why) = r {
+        let tasks: Vec<String> = tasks.iter().map(|&t| describe_task(d, t)).collect();
+        panic!(
+            "{why}\ndevice log: {:?}\n{}",
+            log_lines(e),
+            tasks.join("\n")
+        );
     }
 }
 
@@ -186,21 +233,36 @@ fn devices_are_leased_by_capability_and_never_shared() {
     let d = start(&e);
     let a = file_it(&d, "android one");
     let b = file_it(&d, "android two");
-    wait_for("two android suites to hold a device each", 60, || {
-        let l = log_lines(&e);
-        l.contains(&"suite emu-a1".to_string()) && l.contains(&"suite emu-a2".to_string())
-    });
+    wait_on_tasks(
+        &e,
+        &d,
+        &[a, b],
+        "two android suites to hold a device each",
+        || {
+            let l = log_lines(&e);
+            l.contains(&"suite emu-a1".to_string()) && l.contains(&"suite emu-a2".to_string())
+        },
+    );
     let c = file_it(&d, "android three");
-    wait_for("the third to wait with a place in line", 60, || {
-        waiting_on(&d, c).is_some_and(|w| w.contains("in line"))
-    });
-    let third = waiting_on(&d, c).unwrap();
+    let mut third = String::new();
+    wait_on_tasks(
+        &e,
+        &d,
+        &[a, b, c],
+        "the third to wait with a place in line",
+        || {
+            third = waiting_on(&d, c).unwrap_or_default();
+            third.contains("in line")
+        },
+    );
     assert!(third.contains("device:android-emulator"), "{third}");
     // The iOS task is not blocked by the android queue.
     let ios = file_it(&d, "ios one");
-    wait_for(
+    wait_on_tasks(
+        &e,
+        &d,
+        &[a, b, c, ios],
         "the ios suite to start beside the waiting android one",
-        60,
         || log_lines(&e).contains(&"suite sim-i1".to_string()),
     );
     assert!(waiting_on(&d, c).is_some(), "the third is still waiting");
@@ -213,8 +275,13 @@ fn devices_are_leased_by_capability_and_never_shared() {
         .filter(|x| !x["leased_by"].is_null())
         .collect();
     assert_eq!(held.len(), 3, "{v}");
-    assert_eq!(v["pools"][1]["name"], "device:android-emulator");
-    assert_eq!(v["pools"][1]["used"], 2);
+    let android = v["pools"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|p| p["name"] == "device:android-emulator");
+    assert!(android.is_some(), "no android emulator pool: {v}");
+    assert_eq!(android.unwrap()["used"], 2, "{v}");
     // Never two tasks on one device at once.
     let starts = log_lines(&e)
         .into_iter()
@@ -226,9 +293,11 @@ fn devices_are_leased_by_capability_and_never_shared() {
     ids.dedup();
     assert_eq!(ids.len(), 3, "{starts:?}");
     std::fs::remove_file(e.gate.join("hold")).unwrap();
-    for t in [a, b, c, ios] {
-        wait_state(&d, t, State::Landed, 90);
-    }
+    let tasks = [a, b, c, ios];
+    wait_on_tasks(&e, &d, &tasks, "all four tasks to land", || {
+        tasks.iter().all(|&t| state_of(&d, t) == State::Landed)
+    });
+    wait_for_teardowns(&e);
     let all: Vec<String> = log_lines(&e)
         .into_iter()
         .filter(|l| l.starts_with("suite "))
@@ -338,14 +407,5 @@ fn a_skipped_suite_still_tears_its_device_down() {
     // sets the device up again. Read at the moment of landing, that payment could be between its
     // setup and its teardown (red in busy whole runs, green alone). Every setup must still get
     // its teardown: wait for that, not for a moment.
-    let balanced = |l: &[String]| {
-        l.iter().filter(|x| x.starts_with("setup")).count()
-            == l.iter().filter(|x| x.starts_with("teardown")).count()
-    };
-    let mut l = log_lines(&e);
-    let _ = support::try_wait_for_exact("every setup to be torn down", 120, 200, || {
-        l = log_lines(&e);
-        balanced(&l)
-    });
-    assert!(balanced(&l), "{l:?}");
+    wait_for_teardowns(&e);
 }
