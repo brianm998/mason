@@ -601,7 +601,8 @@ pub fn new_script_known_red(
 /// What develop says of the tests that stayed red on the task's tree.
 pub(super) enum AtBase {
     /// The tests that failed there, each with its first error (empty: they all passed).
-    Failing(Vec<(String, String)>),
+    /// With them, where that run was, as its `ran on ...` text says.
+    Failing(Vec<(String, String)>, Option<String>),
     /// No run finished with the tests' names read.
     Unknown,
     /// A run finished (exit code 0, not cut off) and its filter selected no test: develop has no
@@ -673,7 +674,7 @@ pub(super) fn probation_at_base(
         return;
     }
     let names: Vec<String> = fixed.iter().map(|f| f.0.clone()).collect();
-    let AtBase::Failing(failing) = failing_at_base(
+    let AtBase::Failing(failing, _) = failing_at_base(
         who, c_repo, def, suite, base, lock, dev, template, &names,
     ) else {
         return;
@@ -710,9 +711,9 @@ pub(super) fn base_check_command(template: &str, tests: &[String]) -> String {
 /// What one base run says: `None` when it says nothing (no result, or a skipped crash boundary,
 /// which `run_on_base` reports as no result) and the check must be tried again.
 pub(super) fn base_answer(run: Option<BaseRun>) -> Option<AtBase> {
-    let (failing, _, executed, clean) = run?;
+    let (failing, _, executed, clean, ran_on) = run?;
     if executed > 0 {
-        Some(AtBase::Failing(failing))
+        Some(AtBase::Failing(failing, ran_on))
     } else if clean {
         Some(AtBase::NoneSelected)
     } else {
@@ -894,6 +895,7 @@ pub(super) fn block_error(lines: &[&str]) -> String {
 
 /// Add the tests seen red at the base to the ledger and file one fix task each (the first
 /// time only). Returns a note naming the fixes, or nothing.
+#[allow(clippy::too_many_arguments)]
 pub(super) fn record_known_red(
     who: &Who,
     suite: &Suite,
@@ -901,6 +903,7 @@ pub(super) fn record_known_red(
     tests: &[String],
     output: &str,
     ran_on: Option<&str>,
+    base_ran_on: Option<&str>,
     errors: &[(String, String)],
 ) -> String {
     if tests.is_empty() || crate::net::tool_failure(output).is_some() {
@@ -918,7 +921,10 @@ pub(super) fn record_known_red(
         base,
         cmd: &suite.command,
         log_tail: &tail,
-        run: ran_on.filter(|r| r.contains("GitHub")),
+        // The task's run on GitHub, to fetch its logs; else the node the base run was on.
+        run: ran_on
+            .filter(|r| r.contains("GitHub"))
+            .or(base_ran_on.filter(|r| crate::node_exec::node_in(r).is_some())),
         follows: None,
     };
     let fixes = crate::basecheck::record_red_in(&who.d, &suite.name, &seen, tests, errors, output);
@@ -1075,6 +1081,34 @@ pub(super) fn host_error(shutting_down: bool, e: &str) -> HostErr {
 /// Whether an environmental wait that began at `since` (ms) has lasted `bound` by `now` (ms).
 pub(super) fn env_wait_over(since: Option<u64>, now: u64, bound: Duration) -> bool {
     since.is_some_and(|s| now.saturating_sub(s) >= bound.as_millis() as u64)
+}
+
+/// The clock of a step's environmental wait (#3847): from the first environmental failure to
+/// now, less the time its runs since spent in the runner queue. Only a run tried, or a backoff,
+/// counts toward `env_wait`. A result starts it afresh.
+#[derive(Clone, Copy, Debug, Default)]
+pub(super) struct EnvClock {
+    since: Option<u64>,
+    queued_ms: u64,
+}
+
+impl EnvClock {
+    /// A wait is on at `now` (ms): the first call starts it.
+    pub(super) fn start(&mut self, now: u64) {
+        self.since.get_or_insert(now);
+    }
+
+    /// `ms` of the wait went to the runner queue. Before the wait starts there is none to take.
+    pub(super) fn queued(&mut self, ms: u64) {
+        if self.since.is_some() {
+            self.queued_ms = self.queued_ms.saturating_add(ms);
+        }
+    }
+
+    pub(super) fn over(&self, now: u64, bound: Duration) -> bool {
+        let from = self.since.map(|s| s.saturating_add(self.queued_ms));
+        env_wait_over(from, now, bound)
+    }
 }
 
 pub(super) fn infra_run(why: &str, feedback: String) -> SuiteRun {
@@ -1346,10 +1380,14 @@ pub(super) fn batch_ran_whole(filter: &str, detail: &str, suite: &str) -> Option
         .into_iter()
         .filter(|n| n.starts_with(&prefix))
         .collect();
-    if notes
-        .iter()
-        .any(|n| n.contains("by the owner") || n.contains("stopped") || n.contains("not selected"))
-    {
+    // Tests a test group left out were not run.
+    if notes.iter().any(|n| {
+        n.contains("by the owner")
+            || n.contains("stopped")
+            || n.contains("not selected")
+            || n.contains("picked tests left out (")
+            || n.contains(super::MEMBER_PASSED)
+    }) {
         return None;
     }
     if parts.contains(&"narrow=narrow")
@@ -1933,8 +1971,8 @@ mod crash_base_tests {
         assert!(answers.iter().all(Option::is_none));
         // A real result still answers.
         assert!(matches!(
-            base_answer(Some((vec![], vec![], 1, true))),
-            Some(AtBase::Failing(f)) if f.is_empty()
+            base_answer(Some((vec![], vec![], 1, true, None))),
+            Some(AtBase::Failing(f, None)) if f.is_empty()
         ));
     }
 }

@@ -117,6 +117,11 @@ jobs:
           shared-key: mason-run
           save-if: ${{ github.ref == 'refs/heads/develop' }}
           cache-on-failure: true
+      # cargo-nextest runs the cargo-workspace suite (#3347); the version is pinned in the script.
+      - name: install cargo-nextest
+        if: contains(fromJSON(inputs.toolchains), 'rust')
+        shell: bash
+        run: bash scripts/install-nextest.sh
       - name: build and pack the test executables
         shell: bash
         run: |
@@ -131,7 +136,9 @@ jobs:
           case "$command" in
           *test-shard.py*)
             # The same command the shards run: test-shard.py builds it, copies the executables
-            # and the helper binaries under $dir and writes manifest.json.
+            # and the helper binaries under $dir and writes manifest.json. With
+            # MASON_TEST_ENGINE=nextest it runs `cargo nextest archive` instead and leaves
+            # tests.tar.zst (plus helpers/) there, which each shard runs with --partition.
             MASON_EMIT_MANIFEST="$dir" sh -c "$command"
             ;;
           *)
@@ -150,6 +157,8 @@ jobs:
           path: ${{ runner.temp }}/mason-prebuilt.tar
           if-no-files-found: error
           compression-level: 1
+          # Only this run's shards read it, and it is 1 to 2 GB each time.
+          retention-days: 1
 
   run:
     # MASON finds the job by this name: `run`, or `run (3)` for shard 3.
@@ -218,6 +227,12 @@ jobs:
           shared-key: mason-run
           save-if: ${{ github.ref == 'refs/heads/develop' }}
           cache-on-failure: true
+      # cargo-nextest runs the cargo-workspace suite (#3347); the version is pinned in the script.
+      # Windows runs only `cargo check` (windows-check), and the script has no pinned build for it.
+      - name: install cargo-nextest
+        if: runner.os != 'Windows' && contains(fromJSON(inputs.toolchains), 'rust')
+        shell: bash
+        run: bash scripts/install-nextest.sh
       - name: Select Xcode
         if: runner.os == 'macOS' && contains(fromJSON(inputs.toolchains), 'swift')
         shell: bash
@@ -235,17 +250,6 @@ jobs:
             xcode-select -p >/dev/null 2>&1 || { echo "no Xcode is installed on this runner" >&2; exit 1; }
           fi
           xcodebuild -version
-      # SwiftPM's build directory (#2896). Run branches only restore; mason-cache.yml's `warm-swift`
-      # saves it from develop. The key must match the one there.
-      - name: Restore SwiftPM build
-        if: runner.os == 'macOS' && contains(fromJSON(inputs.toolchains), 'swift')
-        uses: actions/cache/restore@0057852bfaa89a56745cba8c7296529d2fc39830 # v4.3.0
-        with:
-          path: clients/swift/.build
-          key: swiftpm-run-${{ runner.os }}-${{ hashFiles('clients/swift/Package.resolved') }}-${{ hashFiles('clients/swift/Package.swift', 'clients/swift/Sources/**', 'clients/swift/Tests/**') }}
-          restore-keys: |
-            swiftpm-run-${{ runner.os }}-${{ hashFiles('clients/swift/Package.resolved') }}-
-            swiftpm-run-${{ runner.os }}-
       - uses: actions/setup-java@d1374f8ac74474200d16ef8ecee22c7ae7a51880 # v6.3.0
         if: contains(fromJSON(inputs.toolchains), 'java')
         with: { distribution: temurin, java-version: "21" }
@@ -301,7 +305,7 @@ jobs:
               # executables (and fails, naming the file, when one is missing; it never rebuilds).
               export MASON_PREBUILT="$RUNNER_TEMP/mason-prebuilt"
               build=""
-              if [ ! -f "$MASON_PREBUILT/manifest.json" ]; then
+              if [ ! -f "$MASON_PREBUILT/manifest.json" ] && [ ! -f "$MASON_PREBUILT/tests.tar.zst" ]; then
                 command="echo 'the build job produced no prebuilt tests (it failed); see its log' >&2; exit 1"
               fi
               ;;
@@ -343,6 +347,9 @@ jobs:
           if-no-files-found: error
           # upload-artifact v4.4+ skips dot-directories (.build/) unless told not to.
           include-hidden-files: true
+          # Read after the run: MASON's verdict and coverage map, and a task that fetches the
+          # logs of a red.
+          retention-days: 7
 
       # The verdict is result.json, which MASON reads from the artifact. A red suite
       # does not fail the run (GitHub emails the owner for every failed run); only a

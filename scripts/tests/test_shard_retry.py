@@ -59,13 +59,32 @@ class ShardRetry(unittest.TestCase):
     def tearDownClass(cls):
         cls.tmp.cleanup()
 
-    def shard(self, target, **extra):
+    def shard(self, target, *libtest, **extra):
         env = dict(self.env, **extra)
+        tail = ["--", *libtest] if libtest else []
         p = subprocess.run([sys.executable, "-I", SHARD, "--shard", "1", "--", "cargo", "test",
-                            "--test", target], cwd=self.fx, env=env, capture_output=True, text=True)
+                            "--test", target, *tail], cwd=self.fx, env=env, capture_output=True,
+                           text=True)
         return p.returncode, p.stdout + p.stderr
 
+    def forget_runs(self):
+        for name in ("flaky.marker", "steady.count"):
+            try:
+                os.remove(os.path.join(self.env["FX_DIR"], name))
+            except FileNotFoundError:
+                pass
+
+    def test_timed_lines_are_retried_and_marked(self):
+        self.forget_runs()
+        rc, out = self.shard("flaky", "-Z", "unstable-options", "--report-time")
+        self.assertEqual(rc, 1, out)
+        self.assertRegex(out, r"test flaky \.\.\. FAILED <")
+        self.assertRegex(out, r"test steady \.\.\. ok <")
+        self.assertIn("test-shard: rerun in place: flaky: ok", out)
+        self.assertIn("test-shard: rerun in place: always: FAILED", out)
+
     def test_flaky_passes_in_place_and_always_fails(self):
+        self.forget_runs()
         rc, out = self.shard("flaky")
         self.assertEqual(rc, 1, out)
         self.assertIn("test-shard: rerun in place: flaky: ok", out)

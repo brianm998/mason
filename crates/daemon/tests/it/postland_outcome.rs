@@ -39,7 +39,10 @@ fn land(w: &W, files: &[(&str, &str)]) -> PostlandRun {
     let t = w.task("one", files);
     wait_for("it to land", 300, || w.landed(t));
     wait_for("the post-land run to be recorded", 300, || {
-        !runs(w).is_empty() && w.d.store.postland_pending().unwrap().is_empty()
+        // A run with no result leaves its landing owed one.
+        runs(w)
+            .first()
+            .is_some_and(|r| r.outcome == "no_result" || w.d.store.postland_pending().unwrap().is_empty())
     });
     let mut all = runs(w);
     assert_eq!(all.len(), 1, "{all:?}");
@@ -92,10 +95,8 @@ fn a_red_run_is_recorded_with_what_it_led_to() {
     assert!(note.contains("post-land run: red"), "{note}");
 }
 
-#[test]
-fn a_run_with_no_result_says_why() {
-    let mut w = world();
-    // The same world, with the waits between network reruns cut short.
+/// Start the daemon again, with the waits between network reruns cut short.
+fn restart(w: &mut W) {
     w.d.shut_down();
     w.d = w.s.start_with(|c| {
         c.env_retry = Duration::from_millis(200);
@@ -106,12 +107,46 @@ fn a_run_with_no_result_says_why() {
         c.outage_step = Duration::from_millis(20);
         c.network_suite_hold = Duration::from_millis(200);
     });
+}
+
+#[test]
+fn a_run_with_no_result_says_why() {
+    let mut w = world();
+    restart(&mut w);
     let run = land(&w, &[("netdown.integration", "1")]);
     assert_eq!(run.outcome, "no_result", "{run:?}");
     assert!(run.detail.contains("network"), "{run:?}");
     let (_, note, steps) = batch_of(&w, &run);
     assert_eq!(steps, [Some("no_result".to_string())]);
     assert!(note.contains("post-land run: no_result"), "{note}");
+}
+
+#[test]
+fn a_run_with_no_result_is_made_again_up_to_three_times() {
+    let mut w = world();
+    restart(&mut w);
+    let first = land(&w, &[("netdown.integration", "1")]);
+    let (id, _, _) = batch_of(&w, &first);
+    // Each start makes the run owed to the landing again.
+    for made in 2..=4 {
+        assert_eq!(w.d.store.postland_pending().unwrap().len(), 1, "still owed");
+        assert!(w.d.store.debts(None, true).unwrap().is_empty());
+        restart(&mut w);
+        wait_for("the run to be made again", 300, || runs(&w).len() == made);
+    }
+    wait_for("the landing to be given up", 60, || {
+        w.d.store.postland_pending().unwrap().is_empty()
+    });
+    assert!(runs(&w).iter().all(|r| r.outcome == "no_result"));
+    let (_, note, _) = batch_of(&w, &first);
+    assert!(note.contains("post-land run lost"), "{note}");
+    let landed = w.d.store.batch(id).unwrap().unwrap().landed;
+    let owed = w.d.store.debts(None, true).unwrap();
+    assert!(
+        owed.iter()
+            .any(|x| x.scope == "suite:integration" && x.task.to_string() == landed),
+        "{owed:?}"
+    );
 }
 
 #[test]

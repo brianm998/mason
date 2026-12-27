@@ -159,3 +159,73 @@ e2e_daemon() {
   e2e_track "$E2E_DAEMON_PID"
   daemon_wait "$E2E_DAEMON_PID" "$log" test -s "$data/daemon.json"
 }
+
+# --- A fake-agent project taken from `mason init` to a landed task (s26, scripts/package/e2e-installed.sh).
+# e2e_wait_landed and e2e_prove_landed call `m`, which the caller defines: the `mason` CLI, run in
+# the project's repository with its data and config directories.
+
+# e2e_reap_hosts DATA: kill the step hosts, and their commands, recorded under DATA.
+e2e_reap_hosts() {
+  local f hp cp
+  for f in "$1"/h/*/host.kv; do
+    [ -e "$f" ] || continue
+    hp=$(sed -n "s/^host_pid=//p" "$f"); cp=$(sed -n "s/^child_pid=//p" "$f")
+    if [ -n "$hp" ] && ps -o command= -p "$hp" 2>/dev/null | grep -qF "step-host --dir $(dirname "$f")"; then
+      kill -9 "-$cp" 2>/dev/null || true; kill -9 "$hp" 2>/dev/null || true
+    fi
+  done
+}
+
+# e2e_sample_python DIR: a repository with one passing test.
+e2e_sample_python() {
+  mkdir -p "$1"
+  printf 'def add(a, b):\n    return a + b\n' > "$1/calc.py"
+  printf 'import unittest\nimport calc\n\nclass CalcTests(unittest.TestCase):\n    def test_add(self):\n        self.assertEqual(calc.add(1, 2), 3)\n\nif __name__ == "__main__":\n    unittest.main()\n' > "$1/test_calc.py"
+  printf '' > "$1/requirements.txt"; printf '__pycache__/\n' > "$1/.gitignore"
+}
+
+# e2e_fake_agent DIR: DIR/script.json for fake-claude: each developer turn adds a line to
+# MASON-WORKS.md and submits; each review approves.
+e2e_fake_agent() {
+  local turn rev
+  cat > "$1/agent.sh" <<SH
+printf 'MASON landed this task.\n' >> MASON-WORKS.md
+git add -A; git -c user.name=t -c user.email=t@t commit -qm "prove MASON works"
+SH
+  turn='[{"sh": "sh '"$1"'/agent.sh"}, {"call": {"tool": "submit_change", "args": {"summary": "added the file", "head": "$HEAD"}}}]'
+  rev='[{"call": {"tool": "submit_review", "args": {"verdict": "approve", "summary": "fine"}}}]'
+  echo '{"steps": {"develop": ['"$turn,$turn,$turn"'], "review": ['"$rev,$rev,$rev"']}}' > "$1/script.json"
+}
+
+# e2e_merge_setup REPO PROJECT_TOML SCRIPT_JSON: the owner merges mason/setup, pushes it and goes
+# back to their own work; the project's agent gets the fake's script.
+e2e_merge_setup() {
+  git -C "$1" merge -q --ff-only mason/setup
+  git -C "$1" push -q origin main
+  git -C "$1" checkout -q -b owner-work
+  printf '\n[agent_env]\nFAKE_CLAUDE_SCRIPT = "%s"\n' "$3" >> "$2"
+}
+
+# e2e_task_state ID: the task's state, empty when it cannot be read.
+e2e_task_state() { m task show "$1" --json 2>/dev/null | sed -n 's/^  "state": "\(.*\)",$/\1/p'; }
+
+# e2e_prove_landed PROJECT DEADLINE_S [HOOK]: file the proof task and wait until it reads landed.
+# HOOK ID runs on each poll. Sets E2E_TASK and E2E_STATE; returns 1, with the task shown, when the
+# task fails or the deadline (a hang guard, not a measure of speed) passes.
+e2e_prove_landed() {
+  local out hook=${3:-}
+  out=$(m init --prove-only --id "$1" 2>&1) || { echo "$out" >&2; echo "the proof task was not filed" >&2; return 1; }
+  E2E_TASK=$(echo "$out" | sed -n 's/.*Filed task #\([0-9]*\).*/\1/p')
+  [ -n "$E2E_TASK" ] || { echo "no task id in: $out" >&2; return 1; }
+  E2E_STATE=""
+  _e2e_settled() {
+    E2E_STATE=$(e2e_task_state "$E2E_TASK")
+    [ -z "$hook" ] || [ "$E2E_STATE" = landed ] || "$hook" "$E2E_TASK" || E2E_STATE=hook-failed
+    case "$E2E_STATE" in landed|failed|hook-failed) return 0 ;; *) return 1 ;; esac
+  }
+  if ! wait_for "$2" _e2e_settled || [ "$E2E_STATE" != landed ]; then
+    echo "task #$E2E_TASK did not land; it is ${E2E_STATE:-unreadable}" >&2
+    m task show "$E2E_TASK" >&2 || true
+    return 1
+  fi
+}

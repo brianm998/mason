@@ -82,7 +82,7 @@ fn cancel_card() -> Value {
 
 fn start(steps: Value, second_stage: bool) -> (Scratch, Arc<mason_daemon::Daemon>) {
     let s = Scratch::new("true", json!({"steps": steps}));
-    s.write_project("scratch", "true", "auto_retry = false");
+    s.write_project("scratch", "true", "auto_retry = false\ndiagnose = true");
     s.push_files(&[(".mason/mason.toml", DEF)], "project setup");
     let d = s.start_with(move |c| c.second_stage = second_stage);
     (s, d)

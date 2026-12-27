@@ -19,6 +19,8 @@ data class SettingsSnapshot(
     val tracker: Tracker? = null,
     /** The in-flight cap and what it counts (#2839); null when the daemon does not report it. */
     val inFlight: InFlight? = null,
+    /** The test groups; null when the daemon is too old to send them. */
+    val testGroups: TestGroups? = null,
 ) {
     /** [cap] is null for no cap. */
     data class InFlight(val cap: Int?, val takingSlots: Int, val held: Int) {
@@ -51,6 +53,7 @@ data class SettingsSnapshot(
                 schedules = (v["schedules"] as? List<Map<String, Any?>> ?: emptyList()).map {
                     Schedule(it["name"] as? String ?: "?", it["kind"] as? String ?: "task", it["every"] as? String ?: "", it["title"] as? String ?: "")
                 },
+                testGroups = TestGroups.parse(v),
                 inFlight = (v["in_flight"] as? Map<String, Any?>)?.let {
                     InFlight(
                         (it["cap"] as? Number)?.toInt(),

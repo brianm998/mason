@@ -48,7 +48,10 @@ Built by `scripts/package/tarball.sh <target> [--out DIR]`, `deb.sh <target>` an
 3. `.github/workflows/release.yml` runs `check-secrets` first, then `scripts/release-version.sh`
    (version and build from the tag), builds every asset above, installs each one on a fresh
    runner (`*-e2e` jobs), and in `upload` drops any asset whose end-to-end job did not succeed
-   (an `::error::` names it), writes `SHA256SUMS`, fails if an asset from the table is missing,
+   (an `::error::` names it). `linux-land-e2e` and `macos-land-e2e` also take a task from filed to
+   landed with the installed binaries and the fake agent, and update the newest published release to
+   this run's tarball through the release channel (skipped, and said, when there is none);
+   the package is dropped when they fail. `upload` then writes `SHA256SUMS`, fails if an asset from the table is missing,
    checks the release is still a draft and uploads onto it. It writes no release notes.
 4. The owner reviews the draft: all assets present, `SHA256SUMS` matches, installers start.
 5. The owner publishes the release.

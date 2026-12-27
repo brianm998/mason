@@ -62,6 +62,9 @@ class MonitorModel(private val prefs: Preferences = MemoryPreferences()) {
         private set
     var viewsFrom by mutableStateOf(0)
         private set
+    /** Like [viewsFrom], for the Landing view alone: its cards animate only within one connection. */
+    var landingFrom by mutableStateOf(0)
+        private set
     private var connections = 0
 
     /** The latest landed tasks, one column per project; null until it arrives and after the project selection changes. */
@@ -125,6 +128,14 @@ class MonitorModel(private val prefs: Preferences = MemoryPreferences()) {
     var settingsNotice by mutableStateOf<String?>(null)
     /** Counts the answers to settings saves, so a control showing a pending number drops it when its save is refused. */
     var settingsAnswers by mutableStateOf(0)
+    /** The test groups being edited, for [testGroupsProject]; null while nothing is changed. */
+    var testGroupsDraft by mutableStateOf<TestGroupsDraft?>(null)
+    var testGroupsProject by mutableStateOf("")
+    /** The daemon's refusal of the last save. */
+    var testGroupsError by mutableStateOf<String?>(null)
+    /** What a save means, while it waits for the owner's yes. */
+    var testGroupsAsk by mutableStateOf<String?>(null)
+    var testGroupsSaving by mutableStateOf(false)
     /** The release settings sheet (the gear on a configured project, #1703) is showing. */
     var releaseSettingsOpen by mutableStateOf(false)
     /** The preview of the trigger change the sheet asked for (a unified diff), and the answer to a confirmed one. */
@@ -1965,6 +1976,7 @@ class MonitorModel(private val prefs: Preferences = MemoryPreferences()) {
 
     /** Ask for the Settings page's data: the project's settings and the notification routes. */
     fun loadSettings() {
+        testGroupsSaving = false
         val p = editorProject
         if (p.isNotEmpty()) raw("GET", SettingsPayload.path(p), id = "settings")
         raw("GET", "/notify/settings", id = "notify-settings")
@@ -2000,6 +2012,67 @@ class MonitorModel(private val prefs: Preferences = MemoryPreferences()) {
     fun changeProjectSetting(body: String) {
         settingsNotice = null
         raw("POST", SettingsPayload.path(editorProject), id = "settings-save", json = body)
+    }
+
+    // ---- test groups (docs/test-groups.md) ----
+
+    /** May this client change the groups of the loaded project? */
+    val canEditTestGroups: Boolean get() = canAct && settings?.testGroups?.owner != false
+
+    /** The draft of the loaded project, or null while it shows what is saved. */
+    val activeTestGroupsDraft: TestGroupsDraft?
+        get() = testGroupsDraft?.takeIf { testGroupsProject == settings?.project }
+
+    /** Change the draft, starting it from what is saved. */
+    fun editTestGroups(edit: (TestGroupsDraft) -> TestGroupsDraft) {
+        val s = settings ?: return
+        val saved = s.testGroups ?: return
+        if (!canEditTestGroups || testGroupsSaving) return
+        val d = edit(activeTestGroupsDraft ?: TestGroupsDraft.of(saved))
+        testGroupsProject = s.project
+        testGroupsDraft = d
+        testGroupsError = null
+        testGroupsAsk = null
+    }
+
+    fun presetTestGroups() = editTestGroups { TestGroupsDraft.preset(warnSlow = settings?.testGroups?.paired != true) }
+
+    fun cancelTestGroups() {
+        testGroupsDraft = null
+        testGroupsError = null
+        testGroupsAsk = null
+    }
+
+    /** Send the draft as one change; asks first when it must be confirmed. */
+    fun saveTestGroups(confirmed: Boolean = false) {
+        val s = settings ?: return
+        val saved = s.testGroups ?: return
+        val d = activeTestGroupsDraft ?: return
+        if (!canEditTestGroups || testGroupsSaving || !d.isValid || !d.isDirty(saved)) return
+        val ask = d.confirmation(saved)
+        if (!confirmed && ask != null) {
+            testGroupsAsk = ask
+            return
+        }
+        testGroupsAsk = null
+        testGroupsError = null
+        testGroupsSaving = true
+        settingsNotice = null
+        raw("POST", SettingsPayload.path(s.project), id = "test-groups-save", json = d.payload(saved, confirmed))
+    }
+
+    private fun testGroupsAnswered(r: mason.v1.CommandResult) {
+        testGroupsSaving = false
+        when {
+            r.ok -> {
+                cancelTestGroups()
+                settingsNotice = SettingsPayload.done(r.id)
+                loadSettings()
+            }
+            // The daemon wants a yes this client did not foresee.
+            r.status == 409 && "confirm: true" in r.error -> testGroupsAsk = TestGroupsDraft.ON_RED
+            else -> testGroupsError = r.error
+        }
     }
 
     fun changeNotifySetting(body: String) {
@@ -2267,6 +2340,7 @@ class MonitorModel(private val prefs: Preferences = MemoryPreferences()) {
                 releaseTriggerNotice = if (r.ok) "Saved. The schedule reloaded." else r.error
                 if (r.ok) loadSettings()
             }
+            if (r.id == "test-groups-save") testGroupsAnswered(r)
             if (r.id in SETTINGS_RESULTS) {
                 settingsNotice = if (r.ok) SettingsPayload.done(r.id) else r.error
                 settingsAnswers++
@@ -2340,7 +2414,7 @@ class MonitorModel(private val prefs: Preferences = MemoryPreferences()) {
         }
         v.cpu_history?.let { cpuHistory = it }
         v.disk_history?.let { noteDisk(it) }
-        v.landing?.let { landing = it }
+        v.landing?.let { landingFrom = connections; landing = it }
         v.testing_pause_options?.let { noteTestingPauseOptions(it) }
         v.task_graph?.let {
             taskGraphFrom = connections

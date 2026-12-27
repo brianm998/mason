@@ -81,6 +81,7 @@ mod resources;
 mod schedule_run;
 mod service;
 mod submit;
+mod test_groups;
 mod testing;
 #[cfg(test)]
 mod testing_words;
@@ -304,6 +305,11 @@ mason: command-line client for the MASON pipeline
   mason project fix P KEY                 start a strong-tier diagnosis of a red problem (the Fix button)
   mason project answer P KEY OPTION [--route tasks|deep|strong] [--context TEXT]
                                           answer a problem's card; a code change goes by the route
+  mason project test-groups P             the test groups: border, steps, on red, tests, estimated time
+  mason project test-groups P set NAME [--up-to S|none] [--steps a,b] [--on-red red|warn] [--yes]
+                                          change one group; the whole set is checked before it is written
+  mason project test-groups P remove NAME [--yes] | --preset time [--yes]
+                                          remove a group, or write the three groups fast, medium, slow
   mason project show NAME                 the adapters a project runs on and the protections of each
   mason extension list|show|approve [NAME] [--project P]   project extensions; approving is the owner's
   mason intake list [--project P] [--all] [--json]   open issues MASON did not take that you may want to look at, with why (--all adds counts)
@@ -521,6 +527,42 @@ fn or_die<T>(r: Result<T, CallError>) -> T {
 /// typed, and `1 3` arrives as two words and is joined with a space.
 fn answer_text(words: &[String]) -> String {
     words.join(" ")
+}
+
+/// Cut what follows a literal `--` off a `task answer` line, so that no global option
+/// (`--json`, `--help`) is read out of the answer's text.
+fn split_answer_literal(rest: &mut Vec<String>) -> Vec<String> {
+    let Some(i) = rest.iter().position(|x| x == "--") else {
+        return vec![];
+    };
+    let words: Vec<&String> = rest[..i].iter().filter(|x| !x.starts_with("--")).collect();
+    if !words.windows(2).any(|w| w[0] == "task" && w[1] == "answer") {
+        return vec![];
+    }
+    let tail = rest.split_off(i + 1);
+    rest.pop();
+    tail
+}
+
+/// What is left of `task answer <id>` once its options are read: the reason, and the words
+/// that make the answer. A word that looks like an option is refused, so that it is not
+/// sent as free text; one with a space (quoted) and whatever followed `--` are text.
+fn answer_words(
+    a: &mut Args,
+    literal: Vec<String>,
+) -> Result<(Option<String>, Vec<String>), String> {
+    let reason = a.opt("--reason");
+    let mut words = std::mem::take(&mut a.rest);
+    if let Some(x) = words
+        .iter()
+        .find(|x| x.starts_with("--") && !x.contains(char::is_whitespace))
+    {
+        return Err(format!(
+            "unknown option {x:?} for `task answer`; to send it as text, write it after `--`"
+        ));
+    }
+    words.extend(literal);
+    Ok((reason, words))
 }
 
 /// What `land-now` and `force` print: the debts recorded, if any, then what happens now.
@@ -777,6 +819,7 @@ fn main() {
             _ => break,
         }
     }
+    let answer_literal = split_answer_literal(&mut rest);
     let mut a = Args { rest };
     if a.rest.first().map(String::as_str) == Some("--version") {
         println!(
@@ -932,37 +975,21 @@ fn main() {
         rest.remove(0);
         exit(node::export_runtime(rest, &data_dir, &config_dir));
     }
-    if cmd == "remote" && a.rest.first().map(String::as_str) == Some("setup") {
+    if cmd == "remote" && a.peek_pos().and_then(remote::Sub::parse) == Some(remote::Sub::Setup) {
         exit(remote::run(std::mem::take(&mut a.rest), &config_dir));
     }
     if cmd == "remote" {
         // Validate the subcommand before the daemon lookup, so a typo gets the
         // command list even when no daemon is running.
-        match a.rest.first().map(String::as_str) {
-            None | Some("on" | "off" | "status" | "mode") => {}
-            Some(other) => die(&format!(
+        if let Some(other) = a.peek_pos().filter(|w| remote::Sub::parse(w).is_none()) {
+            die(&format!(
                 "unknown remote command {other:?}: {}\n\n{HELP}",
                 remote::COMMANDS
-            )),
+            ));
         }
     }
-    if cmd == "provider"
-        && !matches!(
-            a.rest.first().map(String::as_str),
-            Some(
-                "pause"
-                    | "resume"
-                    | "stats"
-                    | "list"
-                    | "order"
-                    | "map"
-                    | "add"
-                    | "remove"
-                    | "reload"
-                    | "adapters"
-            )
-        )
-    {
+    // `test` and `bench` need no daemon; any other word goes to them for their message.
+    if cmd == "provider" && a.peek_pos().and_then(provider_cmd::Sub::parse).is_none() {
         exit(provider_test::run(
             std::mem::take(&mut a.rest),
             &config_dir,
@@ -1066,18 +1093,6 @@ fn main() {
         } else {
             definition::dry(&file, scenarios.as_deref())
         });
-    }
-
-    // A word that is no remote command is the typist's error, whether or not masond runs.
-    if cmd == "remote" {
-        if let Some(other) = a.rest.first().filter(|w| !w.starts_with('-')) {
-            if !matches!(other.as_str(), "on" | "off" | "status" | "mode") {
-                die(&format!(
-                    "unknown remote command {other:?}: {}\n\n{HELP}",
-                    remote::COMMANDS
-                ));
-            }
-        }
     }
 
     let d: Daemon = or_die(client::find(&data_dir));
@@ -1193,13 +1208,16 @@ fn main() {
         return;
     }
     if cmd == "remote" {
-        let sub = a.pos().unwrap_or_else(|| "status".into());
+        // The words were checked before the daemon lookup.
+        let sub = a
+            .pos()
+            .map_or(Some(remote::Sub::Status), |w| remote::Sub::parse(&w));
         let mut project: Option<String> = None;
-        let to = match sub.as_str() {
-            "on" => Some("remote".to_string()),
-            "off" => Some("local".to_string()),
-            "status" => None,
-            "runs" => {
+        let to = match sub.unwrap_or_else(|| die(remote::COMMANDS)) {
+            remote::Sub::On => Some("remote".to_string()),
+            remote::Sub::Off => Some("local".to_string()),
+            remote::Sub::Status => None,
+            remote::Sub::Runs => {
                 finish(&a);
                 let r = or_die(d.call("GET", "/remote/runs", None));
                 if json_out {
@@ -1208,7 +1226,7 @@ fn main() {
                 remote::print_runs(&r);
                 return;
             }
-            "mode" => {
+            remote::Sub::Mode => {
                 let m = a.pos().unwrap_or_else(|| {
                     die("which mode? local, remote, favor-local or favor-remote")
                 });
@@ -1221,10 +1239,8 @@ fn main() {
                 project = a.opt("--project");
                 Some(m)
             }
-            other => die(&format!(
-                "unknown remote command {other:?}: {}\n\n{HELP}",
-                remote::COMMANDS
-            )),
+            // `setup` needs no daemon and has already run.
+            remote::Sub::Setup => die(remote::COMMANDS),
         };
         finish(&a);
         if let Some(to) = &to {
@@ -1963,6 +1979,16 @@ fn main() {
                 }
                 return;
             }
+            if sub == "test-groups" {
+                let project = a
+                    .opt("--project")
+                    .or_else(|| a.pos())
+                    .unwrap_or_else(|| die(test_groups::USAGE));
+                let yes = a.flag("--yes");
+                let args = std::mem::take(&mut a.rest);
+                return test_groups::run(&d, &project, args, yes, json_out)
+                    .unwrap_or_else(|e| die(&e));
+            }
             if sub == "set" {
                 let project = project_of(&mut a);
                 let key = a.pos().unwrap_or_else(|| {
@@ -2271,7 +2297,7 @@ fn main() {
                                 .unwrap_or_else(|_| die("--hours is a number 1 to 24"))
                         })
                         .unwrap_or(24);
-                    let reason = a.opt("--reason").unwrap_or_default();
+                    let reason = own_reason(&mut a);
                     finish(&a);
                     act_as_owner();
                     or_die(d.call(
@@ -2312,7 +2338,7 @@ fn main() {
                                 .unwrap_or_else(|_| die("--hours is a number 1 to 24"))
                         })
                         .unwrap_or(24);
-                    let reason = a.opt("--reason").unwrap_or_default();
+                    let reason = own_reason(&mut a);
                     finish(&a);
                     act_as_owner();
                     or_die(d.call(
@@ -2443,7 +2469,10 @@ fn main() {
                 );
             }
         },
-        "provider" if a.rest.first().map(String::as_str) == Some("stats") => {
+        "provider"
+            if a.peek_pos().and_then(provider_cmd::Sub::parse)
+                == Some(provider_cmd::Sub::Stats) =>
+        {
             a.pos();
             let days = a.opt("--days").map_or(14, |v| match v.parse::<u32>() {
                 Ok(n) if n > 0 => n,
@@ -2466,11 +2495,13 @@ fn main() {
                 print!("{}", provider_stats_text(&r));
             }
         }
+        // Every other daemon subcommand but `pause` and `resume`, which hold an account below.
         "provider"
-            if matches!(
-                a.peek_pos(),
-                Some("list" | "order" | "map" | "add" | "remove" | "reload" | "adapters")
-            ) =>
+            if a.peek_pos()
+                .and_then(provider_cmd::Sub::parse)
+                .is_some_and(|s| {
+                    !matches!(s, provider_cmd::Sub::Pause | provider_cmd::Sub::Resume)
+                }) =>
         {
             let rest = std::mem::take(&mut a.rest);
             match provider_cmd::run(&d, rest, json_out) {
@@ -2490,15 +2521,8 @@ fn main() {
             match sub.as_str() {
                 "hold" | "pause" => {
                     let paused = sub == "pause";
-                    let for_s = a
-                        .opt("--for")
-                        .and_then(|v| mason_definition::model::parse_duration(&v))
-                        .map(|d| d.as_secs());
-                    // `--reason` is read as a global option before the command, so it arrives in the environment.
-                    let reason = a
-                        .opt("--reason")
-                        .or_else(|| std::env::var("MASON_REASON").ok())
-                        .unwrap_or_default();
+                    let for_s = hold_secs(a.opt("--for")).unwrap_or_else(|e| die(&e));
+                    let reason = own_reason(&mut a);
                     finish(&a);
                     let path = if paused {
                         format!("/providers/{name}/pause")
@@ -2510,10 +2534,11 @@ fn main() {
                         &path,
                         Some(&json!({"account": name, "for_s": for_s, "reason": reason, "by": by})),
                     ));
+                    let ends = hold_ends_text(for_s, now_ms());
                     if paused {
-                        println!("Paused {name}: no new session starts on it; running ones finish. `mason provider resume {name}` lifts it.");
+                        println!("Paused {name} {ends}: no new session starts on it; running ones finish. `mason provider resume {name}` lifts it.");
                     } else {
-                        println!("Held {name}: no new session starts on it. `mason account release {name}` lifts it.");
+                        println!("Held {name} {ends}: no new session starts on it. `mason account release {name}` lifts it.");
                     }
                 }
                 "release" | "resume" => {
@@ -3812,6 +3837,15 @@ fn main() {
                     p["title"].as_str().unwrap_or(""),
                     p["reason"].as_str().unwrap_or("")
                 );
+                let by: Vec<String> = p["reporters"]
+                    .as_array()
+                    .into_iter()
+                    .flatten()
+                    .map(|t| format!("#{t}"))
+                    .collect();
+                if !by.is_empty() {
+                    println!("      reported by {}", by.join(" "));
+                }
             }
         }
         "proposals" => {
@@ -3919,8 +3953,8 @@ fn main() {
                 }
                 "reject" => {
                     let id = task_id(&mut a);
-                    let reason = a
-                        .opt("--reason")
+                    let reason = Some(own_reason(&mut a))
+                        .filter(|r| !r.is_empty())
                         .unwrap_or_else(|| "no reason given".into());
                     finish(&a);
                     or_die(d.call(
@@ -4151,7 +4185,7 @@ fn main() {
                 .pos()
                 .and_then(|x| x.trim_start_matches('#').parse().ok())
                 .unwrap_or_else(|| die("usage: mason landing abandon <batch> --reason R"));
-            let reason = a.opt("--reason").unwrap_or_default();
+            let reason = own_reason(&mut a);
             if reason.trim().is_empty() {
                 die("usage: mason landing abandon <batch> --reason R (a reason is required)");
             }
@@ -4744,6 +4778,12 @@ fn main() {
                 println!(
                     "pool {name}: {} queued of {} ({} threads)",
                     p["queued"], p["queue_capacity"], p["threads"]
+                );
+            }
+            for (name, r) in s["readers"].as_object().into_iter().flatten() {
+                println!(
+                    "readers {name}: {} of {} in use, {} waiting",
+                    r["in_use"], r["connections"], r["waiting"]
                 );
             }
             let stalls = s["event_loop_stalls"].as_u64().unwrap_or(0);
@@ -5707,7 +5747,7 @@ fn main() {
                     let id = task_id(&mut a);
                     let suite = a.opt("--suite");
                     let step = a.opt("--step");
-                    let reason = a.opt("--reason").unwrap_or_default();
+                    let reason = own_reason(&mut a);
                     std::env::set_var("MASON_REASON", &reason);
                     let owner = a
                         .opt("--owner")
@@ -5759,7 +5799,11 @@ fn main() {
                             .unwrap_or_else(|_| die("--after takes a task number"))
                     });
                     let cancel_wait = a.flag("--cancel-wait");
-                    let answer: Vec<String> = std::mem::take(&mut a.rest);
+                    let (reason, answer) =
+                        answer_words(&mut a, answer_literal).unwrap_or_else(|e| die(&e));
+                    if let Some(why) = reason {
+                        std::env::set_var("MASON_REASON", why);
+                    }
                     if answer.is_empty() && !cancel_wait {
                         die("give the answer: an option number, or text for \"Other\"");
                     }
@@ -5802,7 +5846,7 @@ fn main() {
                 }
                 "land-now" | "force" => {
                     let id = task_id(&mut a);
-                    let reason = a.opt("--reason").unwrap_or_default();
+                    let reason = own_reason(&mut a);
                     let off = sub == "land-now" && a.flag("--off");
                     let whole = sub == "land-now" && a.flag("--batch");
                     // Passes the landing minimum; the daemon wants a reason with it.
@@ -6133,8 +6177,8 @@ fn main() {
                 }
                 "reject" => {
                     let id = task_id(&mut a);
-                    let reason = a
-                        .opt("--reason")
+                    let reason = Some(own_reason(&mut a))
+                        .filter(|r| !r.is_empty())
                         .unwrap_or_else(|| "no reason given".into());
                     std::env::set_var("MASON_REASON", &reason);
                     finish(&a);
@@ -7612,6 +7656,9 @@ fn print_ci_watch(project: &str, w: &Value) {
     if let Some(e) = w["error"].as_str() {
         println!("  CANNOT LOOK: {e}");
     }
+    for line in w["excluded_failing"].as_array().into_iter().flatten() {
+        println!("  {}", line.as_str().unwrap_or("?"));
+    }
     if let Some(f) = w["freeze"].as_object() {
         println!(
             "  LANDING FROZEN: {} (fix task #{})",
@@ -7863,8 +7910,27 @@ fn github_line(r: &Value) -> Option<String> {
     Some(line)
 }
 
-/// Name this user as the actor for an owner-only act, unless `--as` or the
-/// environment already named one.
+/// The `--for` of an account hold in seconds; none holds until it is released.
+fn hold_secs(v: Option<String>) -> Result<Option<u64>, String> {
+    v.map(|v| {
+        mason_definition::model::parse_duration(&v)
+            .map(|d| d.as_secs())
+            .ok_or_else(|| format!("--for {v:?}: say a length such as 2h or 30m"))
+    })
+    .transpose()
+}
+
+/// When a hold of `for_s` seconds that starts at `now` (ms since the epoch) ends.
+fn hold_ends_text(for_s: Option<u64>, now: u64) -> String {
+    match for_s {
+        Some(s) => {
+            let end = now.saturating_add(s.saturating_mul(1000));
+            format!("until {} ({})", local_clock(end), ago_until(end, now))
+        }
+        None => "until it is released".into(),
+    }
+}
+
 /// `--for 4h` as whole hours, 1 to 168 (the daemon limits it again).
 fn standing_hours(v: &str) -> Result<u64, String> {
     let secs = mason_definition::model::parse_duration(v)
@@ -7922,6 +7988,8 @@ fn testing_pause_text(project: &str, r: &Value) -> String {
     }
 }
 
+/// Name this user as the actor for an owner-only act, unless `--as` or the
+/// environment already named one.
 fn act_as_owner() {
     if std::env::var("MASON_AS").is_err() {
         if let Ok(u) = std::env::var("USER") {
@@ -7937,6 +8005,81 @@ fn owner_identity() -> String {
         .iter()
         .find_map(|k| std::env::var(k).ok())
         .unwrap_or_else(|| "owner".into())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn args(line: &str) -> Args {
+        Args {
+            rest: line.split(' ').map(String::from).collect(),
+        }
+    }
+
+    #[test]
+    fn answer_refuses_an_unknown_option_and_keeps_a_reason() {
+        // As `main` reads `task answer 2 ...` once the words before the answer are taken.
+        let mut a = args("1 --reason why");
+        assert_eq!(
+            answer_words(&mut a, vec![]),
+            Ok((Some("why".into()), vec!["1".into()]))
+        );
+        let e = answer_words(&mut args("1 --force"), vec![]).unwrap_err();
+        assert!(e.contains("\"--force\""), "{e}");
+        let mut quoted = Args {
+            rest: vec!["--force is wrong".into()],
+        };
+        assert_eq!(
+            answer_words(&mut quoted, vec![]).unwrap().1,
+            ["--force is wrong"]
+        );
+        let mut line = args("task answer 2 -- use --json --reason").rest;
+        let literal = split_answer_literal(&mut line);
+        assert_eq!(line, ["task", "answer", "2"]);
+        assert_eq!(
+            answer_words(&mut args("x"), literal).unwrap().1,
+            ["x", "use", "--json", "--reason"]
+        );
+    }
+
+    #[test]
+    fn a_reason_before_the_command_reaches_every_command_that_records_one() {
+        for command in [
+            "task skip 1",
+            "task land-now 1",
+            "task force 1",
+            "task reject 1",
+            "proposal reject 1",
+            "testing-pause start",
+            "express on",
+            "landing abandon 1",
+            "account hold x",
+        ] {
+            std::env::remove_var("MASON_REASON");
+            let mut a = args(&format!("--reason R {command}"));
+            take_globals(&mut a);
+            assert_eq!(own_reason(&mut a), "R", "{command}");
+        }
+        std::env::remove_var("MASON_REASON");
+        // A command that reads the option by itself loses a reason written before it: only
+        // `take_globals`, `own_reason` and `answer_words` may.
+        let needle = concat!(".opt(", "\"--reason\")");
+        assert_eq!(include_str!("main.rs").matches(needle).count(), 3);
+    }
+
+    #[test]
+    fn a_hold_with_an_unreadable_time_is_refused() {
+        for bad in ["2hr", "soon", "0h", ""] {
+            let e = hold_secs(Some(bad.into())).unwrap_err();
+            assert!(e.contains(&format!("{bad:?}")), "{e}");
+        }
+        assert_eq!(hold_secs(Some("2h".into())), Ok(Some(7200)));
+        assert_eq!(hold_secs(None), Ok(None));
+        let ends = hold_ends_text(Some(7200), 0);
+        assert!(ends.ends_with("(in 2h)"), "{ends}");
+        assert_eq!(hold_ends_text(None, 0), "until it is released");
+    }
 }
 
 #[cfg(test)]

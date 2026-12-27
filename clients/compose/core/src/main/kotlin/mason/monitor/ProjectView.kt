@@ -27,10 +27,11 @@ enum class ProjectCardTone {
 
 /**
  * How the CI card inside a project card is coloured (task 3061). Independent of the project card's tone: only
- * RED turns the card's background red, never RERUNNING or UNKNOWN.
+ * RED turns the card's background red, never RERUNNING or UNKNOWN. WARN (only tests of a warning-only group
+ * failed) turns it warning yellow.
  */
 enum class CiCardTone(val word: String) {
-    GREEN("Green"), RUNNING("Running"), RED("Red"), RERUNNING("Rerunning"), UNKNOWN("Unknown"), NONE("No CI configured");
+    GREEN("Green"), RUNNING("Running"), RED("Red"), WARN("Warning"), RERUNNING("Rerunning"), UNKNOWN("Unknown"), NONE("No CI configured");
 
     /** The card's background is red. */
     val redBackground: Boolean get() = this == RED
@@ -40,6 +41,7 @@ enum class CiCardTone(val word: String) {
             "green" -> GREEN
             "running" -> RUNNING
             "red" -> RED
+            "warn" -> WARN
             "rerunning" -> RERUNNING
             "none" -> NONE
             else -> UNKNOWN
@@ -81,9 +83,14 @@ data class CiCardContent(
         }
 
         private fun fullLine(c: mason.v1.CiStatus?, nowMs: Long): String {
-            if (c != null && c.full_line.isNotEmpty()) return c.full_line
+            if (c != null && c.full_line.isNotEmpty()) {
+                // A warning is never shown by colour alone.
+                val unsaid = c.full_state == "warn" && !c.full_line.contains("warn", ignoreCase = true)
+                return if (unsaid) "${c.full_line} (warning)" else c.full_line
+            }
             if (c == null || c.full_state.isEmpty()) return ""
-            var t = "Full CI: ${c.full_state} ${c.full_sha.take(7)}"
+            val state = if (c.full_state == "warn") "warning" else c.full_state
+            var t = "Full CI: $state ${c.full_sha.take(7)}"
             if (c.full_since_ms != 0L) t += " " + ago((nowMs - c.full_since_ms) / 1000)
             if (c.full_behind > 0) t += ", ${c.full_behind} behind"
             if (c.full_running) t += ", another running"
