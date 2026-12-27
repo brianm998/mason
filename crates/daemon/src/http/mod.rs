@@ -33,6 +33,7 @@ mod serve;
 mod sessions;
 mod status;
 mod tasks;
+pub(crate) use tasks::restart_landing_step;
 mod update;
 
 pub use notifications::alert_json;

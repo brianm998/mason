@@ -359,6 +359,13 @@ pub fn gather(d: &Arc<Daemon>, now: u64) -> Facts {
         if crate::agentbin::is_waiting(d, t) {
             continue;
         }
+        // Held from landing by the owner (task 4179): neither stuck nor slow.
+        if w.waits
+            .get(&t.id)
+            .is_some_and(|x| x.class_name() == crate::landing_hold::CLASS)
+        {
+            continue;
+        }
         let in_state = now.saturating_sub(t.state_entered_at.0);
         let last_start = ix.last_start_of(t.id);
         let wait = waits.get(&t.id).cloned();

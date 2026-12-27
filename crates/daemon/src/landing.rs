@@ -50,6 +50,8 @@ use std::time::{Duration, Instant};
 /// How a task's landing ended, as its landing job sees it.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum Verdict {
+    /// The owner holds the task from landing (task 4179): it left the queue and waits.
+    OwnerHold,
     /// In the base (or was already).
     Landed,
     /// In the base with a verified fix-forward commit.
@@ -423,6 +425,9 @@ struct State {
     /// Tasks in a running batch that have not been given a verdict yet: what a batch that
     /// panics owes an answer to.
     owed: HashSet<TaskId>,
+    /// Members whose push to the base has begun or happened: they can no longer be held
+    /// (task 4179). A task leaves it when it joins the queue again.
+    pushing: BTreeSet<TaskId>,
     /// The head each task joined the queue with, kept until its verdict (what a force binds to
     /// once the task is in a running batch and no longer in `waiting`).
     heads: HashMap<TaskId, String>,
@@ -1699,6 +1704,44 @@ impl Landing {
         idle(&g)
     }
 
+    /// Run `store` unless the push of `task` has begun (task 4179). `Some` holds whether the
+    /// task is in a running batch, and `store`'s answer; the task has left the queue. The
+    /// landing lock is held around it, so no push or batch can take the task in between.
+    pub(crate) fn unless_pushing<T>(
+        &self,
+        task: TaskId,
+        store: impl FnOnce() -> T,
+    ) -> Option<(bool, T)> {
+        let mut g = self.lock();
+        if g.pushing.contains(&task) {
+            return None;
+        }
+        let out = store();
+        for q in g.waiting.values_mut() {
+            q.retain(|w| w.task != task);
+        }
+        Some((g.owed.contains(&task), out))
+    }
+
+    /// May these members be pushed to the base? Not while the owner holds one of them. A yes
+    /// marks them, and a hold is refused from then on.
+    fn claim_push(&self, d: &Daemon, tasks: &[TaskId]) -> bool {
+        let mut g = self.lock();
+        if tasks.iter().any(|t| crate::landing_hold::of(d, *t).is_some()) {
+            return false;
+        }
+        g.pushing.extend(tasks.iter().copied());
+        true
+    }
+
+    /// The push claimed for `tasks` did not happen.
+    fn release_push(&self, tasks: &[TaskId]) {
+        let mut g = self.lock();
+        for t in tasks {
+            g.pushing.remove(t);
+        }
+    }
+
     /// The head a task waits to land with, in the queue or in a running batch.
     pub fn head_of(&self, t: TaskId) -> Option<String> {
         let g = self.lock();
@@ -2208,6 +2251,10 @@ pub fn submit_and_wait(c: &Ctx, head: &str) -> Option<Verdict> {
     crate::testing_pause::on_enter(d, pid, c.task);
     {
         let mut g = d.landing.lock();
+        if crate::landing_hold::of(d, c.task).is_some() {
+            return Some(Verdict::OwnerHold);
+        }
+        g.pushing.remove(&c.task);
         g.verdicts.remove(&c.task);
         g.heads.insert(c.task, head.to_string());
         let q = g.waiting.entry(pid).or_default();
@@ -2232,6 +2279,15 @@ pub fn submit_and_wait(c: &Ctx, head: &str) -> Option<Verdict> {
             }
             g.heads.remove(&c.task);
             return None;
+        }
+        // Held while it waits in the queue. A member of a running batch is taken out by the
+        // restart of its step instead.
+        if !g.owed.contains(&c.task) && crate::landing_hold::of(d, c.task).is_some() {
+            if let Some(q) = g.waiting.get_mut(&pid) {
+                q.retain(|w| w.task != c.task);
+            }
+            g.heads.remove(&c.task);
+            return Some(Verdict::OwnerHold);
         }
         let _ = d
             .landing
@@ -6257,6 +6313,8 @@ fn moving_tasks(d: &Daemon, pid: ProjectId) -> Vec<u64> {
         .values()
         .filter(|t| t.project == pid && !t.paused)
         .filter(|t| !queued.contains(&t.id) && !g.owed.contains(&t.id))
+        // Held by the owner (task 4179): it joins no batch, so nothing waits for it.
+        .filter(|t| crate::landing_hold::of(d, t.id).is_none())
         .filter(|t| match t.state {
             mason_core::State::Exploring
             | mason_core::State::Developing
@@ -11354,7 +11412,11 @@ impl Runner {
                 yield_batch!('outer);
             }
             if self.cfg.mode.uses_pr() && !force {
-                let end = self.finish_pr(&batch, &int_wt);
+                let ids: Vec<TaskId> = active.iter().map(|t| TaskId(t.id)).collect();
+                let end = self.finish_pr(&batch, &int_wt, &ids);
+                if !matches!(end, Ok(PrEnd::Merged(_))) {
+                    d.landing.release_push(&ids);
+                }
                 match end {
                     Err(e) => break Err(e),
                     Ok(PrEnd::Merged(c)) => {
@@ -11398,14 +11460,19 @@ impl Runner {
             }
             // The repository lock is held only around git (the fold and the promote);
             // the re-verification between them runs with it released.
+            let ids: Vec<TaskId> = active.iter().map(|t| TaskId(t.id)).collect();
             let fin = self.over_network(|| {
-                batch.finish_with(
+                batch.finish_gated(
                     &asm,
                     &|| Box::new(lock.lock().unwrap_or_else(|e| e.into_inner())),
                     &mut reverify,
                     &point,
+                    &|| d.landing.claim_push(d, &ids),
                 )
             });
+            if !matches!(fin, Ok(Ok(Finish::Promoted { .. }))) {
+                d.landing.release_push(&ids);
+            }
             crate::batch_progress::clear_promote(batch_id);
             match fin {
                 Err(e) => break Err(format!("landing failed: {e}")),
@@ -11414,6 +11481,12 @@ impl Runner {
                 }
                 Ok(Err(_red)) => continue 'outer, // red after folding: assemble on the new base, blame properly
                 Ok(Ok(Finish::Conflict(_))) => continue 'outer, // the conflict shows up as an ejection
+                // The owner holds a member: its step was restarted, so the next round drops
+                // it and verifies the rest again.
+                Ok(Ok(Finish::Withheld)) => {
+                    limit += 1;
+                    continue 'outer;
+                }
                 Ok(Ok(Finish::BaseKeptMoving)) => {
                     // Contention, not the change's fault: queue the tasks again.
                     for t in &active {
@@ -17253,7 +17326,12 @@ impl Runner {
     /// review it needs. If the base moved so the host refuses, fold the new tip
     /// in and push (a plain push: the PR's own branch only grows), and the
     /// checks run again.
-    fn finish_pr(&self, batch: &Batch, int_wt: &Path) -> Result<PrEnd, String> {
+    fn finish_pr(
+        &self,
+        batch: &Batch,
+        int_wt: &Path,
+        ids: &[TaskId],
+    ) -> Result<PrEnd, String> {
         let host = self
             .host
             .clone()
@@ -17305,6 +17383,14 @@ impl Runner {
                 }
                 PrState::Open => {}
             }
+            // A member the owner holds (task 4179): assemble again without it.
+            if ids
+                .iter()
+                .any(|t| crate::landing_hold::of(&self.d, *t).is_some())
+            {
+                self.d.landing.clear(self.pid, &waiting);
+                return Ok(PrEnd::Red);
+            }
             if st.checks == Checks::Red {
                 self.d.landing.clear(self.pid, &waiting);
                 return Ok(PrEnd::Red);
@@ -17342,6 +17428,9 @@ impl Runner {
             if queue {
                 self.note(StepId::Promoting, "in the host's merge queue", None);
                 if !queued {
+                    if !self.d.landing.claim_push(&self.d, ids) {
+                        return Ok(PrEnd::Red);
+                    }
                     self.ask("the merge queue", started, timeout, poll, || {
                         host.enqueue(open.number).map(Some)
                     })?;
@@ -17369,7 +17458,14 @@ impl Runner {
                 continue;
             }
             self.note(StepId::Promoting, "merging the pull request", None);
-            match host.merge_pr(open.number, &last_head) {
+            if !self.d.landing.claim_push(&self.d, ids) {
+                return Ok(PrEnd::Red);
+            }
+            let merged = host.merge_pr(open.number, &last_head);
+            if merged.is_err() {
+                self.d.landing.release_push(ids);
+            }
+            match merged {
                 Ok(()) => continue, // read Merged on the next look
                 Err(e) if e.permanent() => {
                     // Refused. Did the base move under us? Then fold it in and let checks run again.
@@ -20392,14 +20488,19 @@ impl Runner {
             }
             self.point(s)
         };
+        let ids: Vec<TaskId> = subset.iter().map(|t| TaskId(*t)).collect();
         let fin = self.over_network(|| {
-            batch.finish_with(
+            batch.finish_gated(
                 a,
                 &|| Box::new(lock.lock().unwrap_or_else(|e| e.into_inner())),
                 &mut reverify,
                 &point,
+                &|| self.d.landing.claim_push(&self.d, &ids),
             )
         });
+        if !matches!(fin, Ok(Ok(Finish::Promoted { .. }))) {
+            self.d.landing.release_push(&ids);
+        }
         crate::batch_progress::clear_promote(batch_id);
         match fin {
             Ok(Ok(Finish::Promoted { commit, .. })) => {
@@ -21541,6 +21642,7 @@ impl Runner {
                 .set_batch(id, "landed", "", "", &note, &commit, true, now_ms());
         }
         tracing::warn!(project = %p.id, batch = cb, revert = %commit, "post-land red reverted: {names}");
+        d.landing.release_push(&[TaskId(task)]);
         // The task goes back to development, its branch restarted at the revert with its change
         // applied again.
         let applied = {
@@ -22115,6 +22217,8 @@ fn revert_batch(
         .map_err(|e| e.to_string())?;
     tracing::warn!(project = %p.id, batch = c.batch, revert = %commit, "reverted: {red}");
     for task in &c.tasks {
+        // It is off the base again, so it can be held again (task 4179).
+        d.landing.release_push(&[TaskId(*task)]);
         let applied = {
             let _g = lock.lock().unwrap_or_else(|e| e.into_inner());
             reapply_branch(d, p, *task, c, &commit, &wt)
