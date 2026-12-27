@@ -29,7 +29,7 @@ if [ -f crash ]; then
   chmod +x target/release/masond
 fi
 if [ -f bad-start ]; then
-  printf '#!/bin/sh\n[ "$1" = selftest ] && exec "%s/masond" "$@"\n[ "$1" = compat ] && exec "%s/masond" "$@"\nexec "%s/masond" "$@" --config-dir "%s"\n' "$BINDIR" "$BINDIR" "$BINDIR" "$(cat bad-start)" > target/release/masond
+  printf '#!/bin/sh\n[ "$1" = selftest ] && exec "%s/masond" "$@"\n[ "$1" = compat ] && exec "%s/masond" "$@"\nexec "%s/masond" "$@" --data-dir "%s"\n' "$BINDIR" "$BINDIR" "$BINDIR" "$(cat bad-start)" > target/release/masond
   chmod +x target/release/masond
 fi
 if [ -f selftest-noisy ]; then

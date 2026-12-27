@@ -431,3 +431,27 @@ fn s117_and_s244_are_deleted_and_retired() {
     let m = fs::read_to_string(repo().join("docs/exit-scripts/cargo-manifest.txt")).unwrap();
     assert!(m.contains("s244 mason-daemon --lib a_slot_held_outside_the_broker_is_not_granted_again"));
 }
+
+/// #4254: a narrowed cargo run that lacks a row's tests makes its script red, so the tests the
+/// s1646 lib row names are in the regression set, which a narrowed run of a C0 change includes.
+#[test]
+fn the_s1646_lib_row_is_answered_by_the_regression_set() {
+    let read = |p: &str| fs::read_to_string(repo().join(p)).unwrap();
+    let regression = read(".mason/regression-tests.txt");
+    let named: Vec<&str> = regression
+        .lines()
+        .filter_map(|l| l.strip_prefix("-p mason-daemon --lib -- "))
+        .flat_map(str::split_whitespace)
+        .collect();
+    let manifest = read("docs/exit-scripts/cargo-manifest.txt");
+    let filters = manifest
+        .lines()
+        .find_map(|l| l.strip_prefix("s1646 mason-daemon --lib "))
+        .expect("s1646 has a lib row");
+    for f in filters.split_whitespace() {
+        assert!(
+            named.iter().any(|n| n.contains(f)),
+            "no regression test answers {f}"
+        );
+    }
+}

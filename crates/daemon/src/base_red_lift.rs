@@ -30,6 +30,11 @@
 //! One retest runs at a time for a project of a daemon (they share the test worlds, and a
 //! checkout named for its base). What is asked meanwhile is served once, after it, on the base
 //! branch's tip as it is then.
+//!
+//! Only a base that contains the red commit is retested: one from before it, such as a local base
+//! branch left behind, is green with nothing fixed. In its place the base branch's fetched tip
+//! is retested ([`retest_base`]). That tip answers too for a red commit that is no longer on the
+//! branch (gone from the repository, or rewritten away), so that no hold is left without a way out.
 
 use crate::daemon::{now_ms, Daemon};
 use mason_adapters::github::ActionsJob;
@@ -274,6 +279,80 @@ fn ci_says<'g>(
     Some(says)
 }
 
+/// Does commit `of` contain commit `c`? `Err` when git could not say.
+fn contains(repo: &std::path::Path, of: &str, c: &str) -> Result<bool, String> {
+    match mason_landing::git::run(repo, &["merge-base", "--is-ancestor", c, of]) {
+        Ok(_) => Ok(true),
+        Err(e) if e.code == Some(1) => Ok(false),
+        Err(e) => Err(e.to_string()),
+    }
+}
+
+/// The commit to retest for a hold or freeze that began on `red`, when `asked` is asked for:
+/// `asked` if it contains `red`, else the base branch's tip as last fetched if that does.
+/// A `red` that is not in the repository, or that the branch went on without (its history was
+/// rewritten), is on no later base: the tip answers for it. `Err`: no commit to retest yet.
+fn retest_base(
+    p: &crate::config::ProjectCfg,
+    red: &str,
+    asked: &str,
+) -> Result<String, String> {
+    use mason_landing::git;
+    let repo = &p.path;
+    let known = match git::rev_parse(repo, red) {
+        Ok(_) => true,
+        // No exit code: git was cut off, which says nothing of the commit.
+        Err(e) if e.code.is_none() => return Err(e.to_string()),
+        Err(_) => false,
+    };
+    if known && contains(repo, asked, red)? {
+        return Ok(asked.to_string());
+    }
+    let tip = git::rev_parse(repo, &p.base_ref()).map_err(|e| e.to_string())?;
+    let tip = tip.trim();
+    // A tip that `red` itself contains may only be waiting for a fetch.
+    if known && !contains(repo, tip, red)? && contains(repo, red, tip)? {
+        return Err(format!("it does not contain {red}, which was red"));
+    }
+    Ok(tip.to_string())
+}
+
+/// May `base` itself prove the end of a hold or freeze that began on `red`? A refusal is logged.
+fn may_prove(d: &Daemon, pid: ProjectId, red: &str, base: &str) -> bool {
+    let Some(p) = d.project(pid) else {
+        return false;
+    };
+    let why = match retest_base(p, red, base) {
+        Ok(b) if b == base => return true,
+        Ok(tip) => instead(red, &tip),
+        Err(why) => why,
+    };
+    log_refused(d, pid, base, &why);
+    false
+}
+
+/// Why the base asked for is not retested, and where the base branch is.
+fn instead(red: &str, tip: &str) -> String {
+    format!("it does not contain {red}, which was red; the base branch is fetched at {tip}")
+}
+
+/// The last refusal logged for each project of a daemon: the watch asks every few seconds.
+static REFUSED: std::sync::Mutex<Vec<(std::path::PathBuf, ProjectId, String)>> =
+    std::sync::Mutex::new(Vec::new());
+
+/// [`log_not_run`] for a base that is not retested, once until another is refused.
+fn log_refused(d: &Daemon, pid: ProjectId, base: &str, why: &str) {
+    let mut all = REFUSED.lock().unwrap_or_else(|e| e.into_inner());
+    let now = (d.cfg.data_dir.clone(), pid, format!("{base}: {why}"));
+    if all.contains(&now) {
+        return;
+    }
+    all.retain(|e| e.0 != now.0 || e.1 != pid);
+    all.push(now);
+    drop(all);
+    log_not_run(d, pid, base, why);
+}
+
 /// [`lift_base_red`], and a freeze whose trailer names CI-less suites, or globs whose jobs CI
 /// skipped, lifts when `probe` finds those suites green on `base`.
 pub fn lift_base_red_with(
@@ -287,6 +366,9 @@ pub fn lift_base_red_with(
     let (reason, _, held) = frozen_or_held(d, pid)?;
     let (froze_on, globs, mut suites) = parse_trailer_suites(&reason)?;
     if (globs.is_empty() && suites.is_empty()) || base.is_empty() || base == froze_on {
+        return None;
+    }
+    if !may_prove(d, pid, &froze_on, base) {
         return None;
     }
     let mut proof = Vec::new();
@@ -460,22 +542,30 @@ fn log_not_run(d: &Daemon, pid: ProjectId, base: &str, why: &str) {
 }
 
 /// The hold's or freeze's fix task will not land anything: run every frozen suite once on
-/// `base`, wherever CI and the base branch are, and lift when they are green.
+/// `base`, whatever CI says and even where the base branch has not moved, and lift when they are
+/// green. False: `base` was refused, so the fix task has not been answered.
 fn lift_without_fix(
     d: &Arc<Daemon>,
     pid: ProjectId,
     base: &str,
     probe: &dyn SuiteProbe,
-) -> Option<String> {
-    let (reason, _, held) = frozen_or_held(d, pid)?;
-    let (froze_on, globs, mut suites) = parse_trailer_suites(&reason)?;
+) -> bool {
+    let Some((reason, _, held)) = frozen_or_held(d, pid) else {
+        return true;
+    };
+    let Some((froze_on, globs, mut suites)) = parse_trailer_suites(&reason) else {
+        return true;
+    };
     for s in suites_of(d, pid, &globs.iter().collect::<Vec<_>>()) {
         if !suites.contains(&s) {
             suites.push(s);
         }
     }
     if suites.is_empty() || base.is_empty() {
-        return None;
+        return true;
+    }
+    if !may_prove(d, pid, &froze_on, base) {
+        return false;
     }
     let found = Found {
         reason,
@@ -485,7 +575,8 @@ fn lift_without_fix(
         proof: vec![],
         ran_in_ci: vec![],
     };
-    judge(d, pid, base, probe, found)
+    judge(d, pid, base, probe, found);
+    true
 }
 
 /// Lift the freeze or hold that `reason` names. A newer red (another reason, or a hold whose
@@ -662,22 +753,20 @@ impl WorktreeProbe {
         // of running (the recovery of a run a restart cut off), so nothing would be run again.
         let id = format!("redbase-lift-p{}-{nonce}", self.pid.0);
         let r = match crate::jobs::setup_own_checkout(&def, &wt) {
-            Ok(()) => Some(crate::suites::run_over(
-                d,
-                &p,
-                &run_def,
-                &run,
-                &wt,
-                base,
-                &log_dir,
-                &id,
-                None,
-                false,
-                &crate::suites::Members::default(),
-                false,
-                &crate::suites::BatchCover::default(),
-                None,
-            )),
+            Ok(()) => {
+                let members = crate::suites::Members::default();
+                let cover = crate::suites::BatchCover {
+                    builds: crate::suites::build_first(
+                        d, &p, &run_def, &run, &wt, base, &log_dir, &id, &members, None, false,
+                        None,
+                    ),
+                    ..Default::default()
+                };
+                Some(crate::suites::run_over(
+                    d, &p, &run_def, &run, &wt, base, &log_dir, &id, None, false, &members, false,
+                    &cover, None,
+                ))
+            }
             Err(e) => {
                 tracing::warn!("base-red lift: checkout not set up: {e}");
                 None
@@ -987,6 +1076,20 @@ fn run_one(d: &Arc<Daemon>, pid: ProjectId, ask: Ask, given: Option<Given>) {
             Err(e) => return log_not_run(d, pid, &p.base_ref(), &e.to_string()),
         },
     };
+    // As the hold stands now: one renewed during the run has not been run for.
+    let reason = frozen_or_held(d, pid).map_or_else(String::new, |h| h.0);
+    let base = match parse_trailer_suites(&reason) {
+        None => base,
+        Some((red, _, _)) => match retest_base(&p, &red, &base) {
+            Ok(b) => {
+                if b != base {
+                    log_refused(d, pid, &base, &instead(&red, &b));
+                }
+                b
+            }
+            Err(why) => return log_refused(d, pid, &base, &why),
+        },
+    };
     // Taken only now that the run starts.
     let answered = fix.map(|fix| (d.cfg.data_dir.clone(), pid, fix));
     if let Some(a) = &answered {
@@ -997,8 +1100,6 @@ fn run_one(d: &Arc<Daemon>, pid: ProjectId, ask: Ask, given: Option<Given>) {
             fix_answered().retain(|e| e != a);
         }
     };
-    // As the hold stands now: one renewed during the run has not been run for.
-    let reason = frozen_or_held(d, pid).map_or_else(String::new, |h| h.0);
     let probe: Given = given.unwrap_or_else(|| {
         Arc::new(WorktreeProbe {
             d: d.clone(),
@@ -1008,13 +1109,14 @@ fn run_one(d: &Arc<Daemon>, pid: ProjectId, ask: Ask, given: Option<Given>) {
         })
     });
     let mut panicked = false;
+    let mut refused = false;
     crate::bg::guarded(
         d,
         "base-red lift",
         || panicked = true,
         || {
             if fix.is_some() {
-                lift_without_fix(d, pid, &base, probe.as_ref());
+                refused = !lift_without_fix(d, pid, &base, probe.as_ref());
             } else {
                 match crate::ci_watch::source(&p, "ci_jobs") {
                     Ok((gh, _)) => lift_base_red_with(d, pid, &gh, &base, probe.as_ref()),
@@ -1027,7 +1129,7 @@ fn run_one(d: &Arc<Daemon>, pid: ProjectId, ask: Ask, given: Option<Given>) {
         pause(d, pid, (&base, &reason));
     }
     // A run that answered nothing is not this fix task's one run: ask again after it.
-    if panicked || pausing(d, pid, &reason) {
+    if panicked || refused || pausing(d, pid, &reason) {
         release();
     }
 }
@@ -1103,6 +1205,16 @@ pub fn spawn_suite_lift(d: &Arc<Daemon>, pid: ProjectId, base: &str) {
     if !globs.is_empty() || suites.is_empty() || base == froze_on {
         return;
     }
+    let Some(p) = d.project(pid) else {
+        return;
+    };
+    let base = match retest_base(p, &froze_on, base) {
+        // The branch has not moved past the red commit.
+        Ok(b) if b == froze_on => return log_refused(d, pid, base, &instead(&froze_on, &b)),
+        Ok(b) => b,
+        Err(why) => return log_refused(d, pid, base, &why),
+    };
+    let base = base.as_str();
     let ran = probed()
         .iter()
         .any(|e| e.is(d, pid) && e.ran((base, &reason)) && !may_run(e.retry_at, false, now_ms()));

@@ -6,14 +6,16 @@
 //! found" would be a lie about a file that could not be read.
 
 use crate::model::{ParserKind, Suite};
-use crate::results::{Case, Results, Starved, Status};
+use crate::results::{Broken, Case, Results, Starved, Status};
 use regex::Regex;
 use serde_json::Value;
 
 pub fn parse(kind: ParserKind, text: &str, suite: &Suite) -> Result<Results, String> {
     if kind == ParserKind::Regex {
         let (cases, starved) = world_starvation(regex_lines(text, suite)?, text);
-        return Ok(Results::new(subtract_world_waits(cases, text)).with_starved(starved));
+        return Ok(Results::new(subtract_world_waits(cases, text))
+            .with_starved(starved)
+            .with_broken(broken_executables(text)));
     }
     Ok(Results::new(match kind {
         ParserKind::Junit => junit(text),
@@ -27,6 +29,116 @@ pub fn parse(kind: ParserKind, text: &str, suite: &Suite) -> Result<Results, Str
         ParserKind::Cucumber => cucumber(text)?,
         ParserKind::Regex => unreachable!("handled above"),
     }))
+}
+
+/// The executables of a cargo log that did not finish (#3979): a status other than 0 (passed) or
+/// 101 (a test failed), or a `Running` section with no `test result:` line. A section counts only
+/// when libtest's `running N tests` follows its header, so a `harness = false` target and a header
+/// quoted in other output are not read as one.
+fn broken_executables(text: &str) -> Vec<Broken> {
+    struct Section {
+        exe: String,
+        running: Vec<String>,
+        reported: std::collections::BTreeSet<String>,
+    }
+    fn close(open: Option<Section>, out: &mut Vec<Broken>) {
+        if let Some(mut s) = open {
+            s.running.retain(|n| !s.reported.contains(n));
+            out.push(Broken {
+                exe: s.exe,
+                why: "printed no `test result:` line".into(),
+                tests: s.running,
+            });
+        }
+    }
+    let mut out = vec![];
+    let mut captured = CapturedBlock::default();
+    let mut header: Option<String> = None;
+    let mut open: Option<Section> = None;
+    for l in text.lines() {
+        if captured.inside(l) {
+            continue;
+        }
+        let t = l.trim();
+        if let Some(exe) = section_header(t) {
+            close(open.take(), &mut out);
+            header = Some(exe);
+            continue;
+        }
+        if header.is_some() && !t.is_empty() {
+            let counted =
+                t.starts_with("running ") && (t.ends_with(" tests") || t.ends_with(" test"));
+            let exe = header.take().filter(|_| counted);
+            if let Some(exe) = exe {
+                open = Some(Section {
+                    exe,
+                    running: vec![],
+                    reported: Default::default(),
+                });
+                continue;
+            }
+        }
+        if let Some((exe, status)) = bad_exit(l) {
+            out.push(Broken {
+                exe,
+                why: format!("ended with {status}"),
+                tests: vec![],
+            });
+        }
+        if t.starts_with("test result:") {
+            open = None;
+        } else if let (Some(s), Some(rest)) = (open.as_mut(), t.strip_prefix("test ")) {
+            if let Some((name, _)) = rest.split_once(" has been running for over ") {
+                s.running.push(name.to_string());
+            } else if let Some((name, _)) = rest.split_once(" ... ") {
+                s.reported.insert(name.to_string());
+            }
+        }
+    }
+    close(open, &mut out);
+    out
+}
+
+/// The executable a cargo `Running` or `Doc-tests` line names.
+fn section_header(t: &str) -> Option<String> {
+    if let Some(name) = t.strip_prefix("Doc-tests ") {
+        return Some(format!("doc tests of {name}"));
+    }
+    let rest = t.strip_prefix("Running ")?.strip_suffix(')')?;
+    let (_, path) = rest.rsplit_once(" (")?;
+    path.rsplit(['/', '\\']).next().map(str::to_string)
+}
+
+/// The executable and status of a line that says a test executable ended with a status other than
+/// 0 or 101: `error: test failed, ...` (cargo and test-shard) or cargo's `Caused by` line.
+fn bad_exit(l: &str) -> Option<(String, String)> {
+    let failed = l.starts_with("error: test failed, to rerun pass ");
+    let caused = l
+        .trim_start()
+        .starts_with("process didn't exit successfully: ");
+    if !failed && !caused {
+        return None;
+    }
+    let quoted = l.split('`').nth(1)?;
+    let exe = if failed {
+        quoted.to_string()
+    } else {
+        let path = quoted.split_whitespace().next()?;
+        path.rsplit(['/', '\\']).next()?.to_string()
+    };
+    if let Some((_, signal)) = l.rsplit_once("(signal: ") {
+        let n = signal.split([',', ')']).next()?;
+        return Some((exe, format!("signal {n}")));
+    }
+    let (_, rest) = l
+        .rsplit_once("(exit status")
+        .or_else(|| l.rsplit_once("(exit code"))?;
+    let code = rest
+        .trim_start_matches(':')
+        .trim_start()
+        .split(')')
+        .next()?;
+    (code != "0" && code != "101").then(|| (exe, format!("exit status {code}")))
 }
 
 /// A test that waited for a scratch-world slot prints `mason-world-wait <ms> <test name>` to

@@ -286,7 +286,7 @@ impl StepKind {
                 "batch_state",
                 "node_state",
             ],
-            StepKind::TrustReview => &["submit_trust_review", "report_progress"],
+            StepKind::TrustReview => &["submit_trust_review", "report_progress", "git_read"],
             StepKind::Critique => &["submit_critique", "report_progress"],
             StepKind::Steps => &["revise_steps", "offer_choices", "suggest_reply"],
             StepKind::PipelineReview => &["file_review_tickets", "offer_choices", "suggest_reply"],
@@ -4900,7 +4900,7 @@ mod tests {
     fn git_read_is_offered_to_read_only_kinds_and_not_to_develop() {
         for t in GIT_TOOLS {
             assert!(ALL_TOOLS.contains(&t) && tool_spec(t).is_some());
-            for k in [StepKind::Explore, StepKind::Review] {
+            for k in [StepKind::Explore, StepKind::Review, StepKind::TrustReview] {
                 assert!(k.read_only() && k.tools().contains(&t), "{t} in {k:?}");
                 assert!(!k.terminal_tools().contains(&t));
                 assert!(preamble(k).contains("You have no Bash; use git_read"));

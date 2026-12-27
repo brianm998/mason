@@ -192,17 +192,36 @@ pub fn stale_objects(files: &[(String, u64)], now_ms: u64) -> Vec<String> {
         .collect()
 }
 
-/// Delete the stale codegen-unit objects in `<dir>/debug/deps` (see [`stale_objects`]). Called
-/// before a suite build in a task's build directory. Returns the count removed.
+/// The units among `names` (the entries of `debug/deps`) whose executable is still there: an
+/// executable is named exactly like its unit, `<crate>-<hash>`.
+fn executable_units(names: &[String]) -> BTreeSet<String> {
+    let with_objects: BTreeSet<&str> = names.iter().filter_map(|n| object_unit(n)).collect();
+    names
+        .iter()
+        .filter(|n| !n.contains('.') && with_objects.contains(n.as_str()))
+        .cloned()
+        .collect()
+}
+
+/// Delete the stale codegen-unit objects in `<dir>/debug/deps` (see [`stale_objects`]), keeping
+/// those of every unit that still has an executable there: cargo does not look at the objects
+/// when it finds the executable fresh, so one of an older hash can still be run, and without
+/// them its backtraces name no file and line (decision 3930). Called before a suite build.
+/// Returns the count removed.
 pub fn prune_objects(dir: &Path, now_ms: u64) -> usize {
     let deps = dir.join("debug").join("deps");
     let Ok(rd) = std::fs::read_dir(&deps) else {
         return 0;
     };
-    let files: Vec<(String, u64)> = rd
+    let entries: Vec<(String, std::fs::DirEntry)> = rd
         .flatten()
-        .filter_map(|e| {
-            let name = e.file_name().into_string().ok()?;
+        .filter_map(|e| Some((e.file_name().into_string().ok()?, e)))
+        .collect();
+    let names: Vec<String> = entries.iter().map(|(n, _)| n.clone()).collect();
+    let runnable = executable_units(&names);
+    let files: Vec<(String, u64)> = entries
+        .into_iter()
+        .filter_map(|(name, e)| {
             if !name.ends_with(".rcgu.o") {
                 return None;
             }
@@ -212,7 +231,11 @@ pub fn prune_objects(dir: &Path, now_ms: u64) -> usize {
         })
         .collect();
     let mut n = 0;
+    // Filtered after the choice: a runnable unit's set still counts as its crate's newest.
     for f in stale_objects(&files, now_ms) {
+        if object_unit(&f).is_some_and(|u| runnable.contains(u)) {
+            continue;
+        }
         if std::fs::remove_file(deps.join(&f)).is_ok() {
             n += 1;
         }
@@ -1277,6 +1300,28 @@ mod tests {
     }
 
     #[test]
+    fn keeps_objects_of_an_executable_still_in_deps() {
+        let t = tempfile::tempdir().unwrap();
+        let deps = t.path().join("debug/deps");
+        std::fs::create_dir_all(&deps).unwrap();
+        let write = |n: &str, secs: u64| {
+            let f = std::fs::File::create(deps.join(n)).unwrap();
+            let at = std::time::UNIX_EPOCH + std::time::Duration::from_secs(secs);
+            f.set_modified(at).unwrap();
+        };
+        // An older hash that can still be run, the crate's newest set, and an older hash
+        // whose executable is gone.
+        write("backtrace_lines-aaaa1111", 1_000);
+        write("backtrace_lines-aaaa1111.a.rcgu.o", 1_000);
+        write("backtrace_lines-bbbb2222.a.rcgu.o", 2_000);
+        write("backtrace_lines-cccc3333.a.rcgu.o", 1_000);
+        assert_eq!(prune_objects(t.path(), u64::MAX / 4), 1);
+        assert!(deps.join("backtrace_lines-aaaa1111.a.rcgu.o").exists());
+        assert!(deps.join("backtrace_lines-bbbb2222.a.rcgu.o").exists());
+        assert!(!deps.join("backtrace_lines-cccc3333.a.rcgu.o").exists());
+    }
+
+    #[test]
     fn a_good_path_passes() {
         let e = expand("$HOME/.cache/mason-target/{task}", 7, &home());
         assert_eq!(e, "/Users/me/.cache/mason-target/7");
@@ -1838,10 +1883,20 @@ mod tests {
         let dir = t.path().join("mason-b0");
         std::fs::create_dir_all(dir.join("debug/deps")).unwrap();
         for i in 1..=5u64 {
-            incr(&dir, &format!("mason_daemon-compiled{i}"), true, now - (10 - i) * H);
+            incr(
+                &dir,
+                &format!("mason_daemon-compiled{i}"),
+                true,
+                now - (10 - i) * H,
+            );
         }
         for i in 1..=4u64 {
-            incr(&dir, &format!("mason_daemon-checked0{i}"), false, now - (10 - i) * H);
+            incr(
+                &dir,
+                &format!("mason_daemon-checked0{i}"),
+                false,
+                now - (10 - i) * H,
+            );
         }
         for i in 1..=4u64 {
             incr(&dir, &format!("busy-compiled0{i}"), true, now - 1000 - i);
@@ -1877,8 +1932,11 @@ mod tests {
         }
         let dir = t.path().join("7");
         std::fs::create_dir_all(dir.join("debug")).unwrap();
-        std::os::unix::fs::symlink(other.join("debug/incremental"), dir.join("debug/incremental"))
-            .unwrap();
+        std::os::unix::fs::symlink(
+            other.join("debug/incremental"),
+            dir.join("debug/incremental"),
+        )
+        .unwrap();
         assert_eq!(prune_incremental(&dir, now, &mut |_| panic!()), 0);
         assert_eq!(names(&other.join("debug/incremental")).len(), 5);
     }
