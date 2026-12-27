@@ -1,19 +1,19 @@
 #!/usr/bin/env bash
 # SPDX-License-Identifier: GPL-3.0-or-later
 # A constant daemon port (s51) exit test: real masond processes.
-#  1. Started with no --port, masond listens on the default port (7423) and daemon.json says so;
-#     killed and started again it is the same port.
+#  1. Started with no --port, masond listens on the default port and daemon.json says so; killed
+#     and started again it is the same port.
 #  2. A monitor-core-style client opened before the restart reconnects by itself and shows the same
 #     tasks, also when the daemon comes back on another port (--port 0) and daemon.json changes.
 #  3. With the port held by another process masond exits 1 with a message naming the port, the
 #     holder and the way to change it; it does not pick another port.
 #  4. With --port 0 two daemons (two data directories) run side by side.
-# The default port must be free to run this: if something holds it, the script says so and stops
-# (it never picks another port for the daemon under test).
+# The real default (7423) is held by the machine's own masond, so these daemons take a free port as
+# their default from the test config (`default_port`). That the built-in default is 7423 is cargo's
+# port::port_precedence.
 set -euo pipefail
 cd "$(git rev-parse --show-toplevel)"
 command -v python3 >/dev/null || { echo "s51 needs python3 (its WebSocket client)" >&2; exit 1; }
-DEFAULT=7423
 root=$(mktemp -d /tmp/mason-s51.XXXXXX); daemon=""; daemon2=""; client=""; holder=""
 export MASON_OWNER_SECRET_FILE="$root/d/owner.secret"
 cleanup() {
@@ -24,14 +24,10 @@ cleanup() {
   rm -rf "$root"
 }
 trap cleanup EXIT
-# Bound with SO_REUSEADDR as masond does, so a port in TIME_WAIT after a restart counts as free.
-free_port() { python3 -c 'import socket,sys; s=socket.socket(); s.setsockopt(socket.SOL_SOCKET, socket.SO_REUSEADDR, 1); s.bind(("127.0.0.1",int(sys.argv[1])))' "$1" 2>/dev/null; }
-if ! free_port "$DEFAULT"; then
-  who=unknown
-  if listing=$(lsof -nP -iTCP:$DEFAULT -sTCP:LISTEN 2>/dev/null); then who=$(printf '%s\n' "$listing" | sed -n 2p); fi
-  echo "FAILED: port $DEFAULT, masond's default, is held by another process (${who:-unknown}); stop it and run again. This test does not pick another port." >&2
-  exit 1
-fi
+# A free port for this run's default, bound with SO_REUSEADDR as masond does.
+DEFAULT=$(python3 -c 'import socket; s=socket.socket(); s.setsockopt(socket.SOL_SOCKET, socket.SO_REUSEADDR, 1); s.bind(("127.0.0.1",0)); print(s.getsockname()[1])')
+. scripts/lib/test-config.sh
+MASON_TEST_CONFIG=$(test_config "default_port=$DEFAULT"); export MASON_TEST_CONFIG
 cargo build -q --features mason-daemon/test-config --workspace --bins
 bin=target/debug
 ws=scripts/exit/fixtures/s51/wsclient.py

@@ -1510,12 +1510,16 @@ fn a_demo_client_gets_all_three_views_at_every_step_even_when_nothing_changed() 
     c.hello(0, false).unwrap();
     collect(&mut c, Duration::from_secs(5), |m| !m.is_empty());
     for _ in 0..8 {
-        next_step(&mut c);
+        // Views of the step may arrive before the command's answer does; they count too, as the
+        // daemon sends a kind once at a seq.
+        let mut got = next_step(&mut c);
         let seq = d.store.last_seq().unwrap();
         // Wait on the messages themselves: a view of each kind stamped at the step's seq.
-        let got = collect(&mut c, Duration::from_secs(30), |m| {
-            let kinds: std::collections::HashSet<_> = m
+        let early = got.clone();
+        got.extend(collect(&mut c, Duration::from_secs(30), |m| {
+            let kinds: std::collections::HashSet<_> = early
                 .iter()
+                .chain(m)
                 .filter_map(|m| match &m.body {
                     Some(server_message::Body::View(u)) if u.seq >= seq => {
                         u.view.as_ref()?.body.as_ref().map(std::mem::discriminant)
@@ -1524,7 +1528,7 @@ fn a_demo_client_gets_all_three_views_at_every_step_even_when_nothing_changed() 
                 })
                 .collect();
             kinds.len() >= 3
-        });
+        }));
         assert!(!got.is_empty(), "no views at seq {seq}");
         let n = got
             .iter()

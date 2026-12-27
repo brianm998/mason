@@ -92,6 +92,11 @@ pub fn finished_units(units: &[Unit], log: &str) -> Option<Vec<bool>> {
     if shows_failure(log) {
         return None;
     }
+    finished_blocks(units, log)
+}
+
+/// [`finished_units`] whatever the log says about failures. `None`: no section was cut off.
+fn finished_blocks(units: &[Unit], log: &str) -> Option<Vec<bool>> {
     let cut: Vec<Vec<Block>> = sections(log)
         .iter()
         .filter(|s| !s.finished)
@@ -218,7 +223,10 @@ fn render_units(units: &[Unit], idx: &[usize]) -> Vec<String> {
 /// when the log cannot say, nothing finished, or everything did (a cut-off run's exit status is
 /// unknown).
 pub fn rest_of_pick(units: &[Unit], log: &str, pick: &[String]) -> Option<Rest> {
-    let done = finished_units(units, log)?;
+    rest_after(units, &finished_units(units, log)?, pick)
+}
+
+fn rest_after(units: &[Unit], done: &[bool], pick: &[String]) -> Option<Rest> {
     let (mut rest, mut kept, mut total) = (vec![], 0, 0);
     for g in pick {
         let idx = group_units(units, g)?;
@@ -236,6 +244,48 @@ pub fn rest_of_pick(units: &[Unit], log: &str, pick: &[String]) -> Option<Rest> 
         }
     }
     (kept > 0 && !rest.is_empty()).then_some(Rest { rest, kept, total })
+}
+
+/// The part of a task's test step's run `log` that did not finish (decision 3834). Unlike
+/// [`rest_of_pick`] the log may show failures, as long as every `test <name> ... FAILED` line
+/// names one of `set_aside` (flaky, quarantined or red at the base): an executable that ended
+/// with only those is finished. `pick`: the groups the run was given; `None`: it ran the whole
+/// workspace. `None` (the whole pick runs again) for a failure not set aside, or as
+/// [`rest_of_pick`].
+pub fn task_rest(
+    units: &[Unit],
+    log: &str,
+    pick: Option<&[String]>,
+    set_aside: &[String],
+) -> Option<Rest> {
+    let other_failure = log.lines().any(|l| {
+        l.trim()
+            .strip_prefix("test ")
+            .and_then(|t| t.rsplit_once(" ... "))
+            .is_some_and(|(name, result)| {
+                result.starts_with("FAILED") && !set_aside.iter().any(|a| a == name)
+            })
+    });
+    if other_failure {
+        return None;
+    }
+    let whole: Vec<String>;
+    let pick = match pick {
+        Some(p) => p,
+        // One group of targets (and one of doc tests) per package.
+        None => {
+            let mut by_pkg: BTreeMap<&str, Vec<usize>> = BTreeMap::new();
+            for (i, u) in units.iter().enumerate() {
+                by_pkg.entry(u.pkg.as_str()).or_default().push(i);
+            }
+            whole = by_pkg
+                .values()
+                .flat_map(|idx| render_units(units, idx))
+                .collect();
+            &whole
+        }
+    };
+    rest_after(units, &finished_blocks(units, log)?, pick)
 }
 
 /// The tests libtest reported "has been running for over N seconds" that never printed a result,

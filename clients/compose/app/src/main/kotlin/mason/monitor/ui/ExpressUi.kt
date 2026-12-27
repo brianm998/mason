@@ -36,7 +36,19 @@ internal fun ExpressButton(model: MonitorModel, project: String) {
     else OutlinedButton(onClick = { model.askExpress(project) }, modifier = tag) { Text(label) }
 }
 
-/** Presents the Express dialog; [TestingPauseHost] calls it, so a page that hosts one hosts both. */
+/** The one-line confirm of a task's or batch's Land now; [RootView] draws it once for the window. */
+@Composable
+internal fun LandNowHost(model: MonitorModel) {
+    val target = model.landNowAsk ?: return
+    AlertDialog(
+        onDismissRequest = { model.cancelLandNow() },
+        text = { Text(target.confirmText) },
+        confirmButton = { Button(onClick = { model.confirmLandNow() }, modifier = Modifier.testTag("landnow-confirm")) { Text("Land now") } },
+        dismissButton = { Button(onClick = { model.cancelLandNow() }) { Text("Cancel") } },
+    )
+}
+
+/** Presents the Express dialog; [RootView] draws it once for the window. */
 @Composable
 internal fun ExpressHost(model: MonitorModel) {
     val ask = model.expressAsk ?: return
