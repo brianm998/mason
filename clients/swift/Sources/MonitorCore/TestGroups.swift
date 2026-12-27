@@ -95,8 +95,8 @@ public struct TestGroups: Equatable, Sendable {
 
     public static let noGroupsText = "No groups: all tests run in every step."
     public static let nightlyReason = "Nightly runs every group, so every test runs at least once a night."
-    public static let noLandingText = "No group has Landing ticked, so landing runs every test a batch's changes select."
-    public static let changedAtLandingText = "Tests a batch adds or edits always run at landing."
+    public static let noLandingText = "No group has Landing ticked, so landing runs tests of every group that a batch's changes select."
+    public static let changedAtLandingText = "Landing also runs tests a batch adds or edits, whatever their group. It skips tests that already passed and that no other change can affect."
     public static let ownerOnlyText = "Only the owner can change test groups."
     public static let localOnlyText = "What a failure does can only be changed from a monitor on the daemon's own Mac."
     public static let offDraftText = "Groups will be turned off when you save: all tests run in every step."

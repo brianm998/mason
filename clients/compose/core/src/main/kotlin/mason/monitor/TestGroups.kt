@@ -49,8 +49,8 @@ data class TestGroups(
     companion object {
         const val NO_GROUPS = "No groups: all tests run in every step."
         const val NIGHTLY_REASON = "Nightly runs every group, so every test runs at least once a night."
-        const val NO_LANDING = "No group has Landing ticked, so landing runs every test a batch's changes select."
-        const val CHANGED_AT_LANDING = "Tests a batch adds or edits always run at landing."
+        const val NO_LANDING = "No group has Landing ticked, so landing runs tests of every group that a batch's changes select."
+        const val CHANGED_AT_LANDING = "Landing also runs tests a batch adds or edits, whatever their group. It skips tests that already passed and that no other change can affect."
         const val OWNER_ONLY = "Only the owner can change test groups."
         const val LOCAL_ONLY = "What a failure does can only be changed from a monitor on the daemon's own Mac."
         const val OFF_DRAFT = "Groups will be turned off when you save: all tests run in every step."
