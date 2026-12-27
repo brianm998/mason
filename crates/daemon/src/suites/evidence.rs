@@ -628,7 +628,7 @@ fn record_ci_red(
         got.extend(
             log.lines()
                 .filter_map(|l| l.trim().strip_prefix("test "))
-                .filter_map(|r| r.strip_suffix(" ... FAILED"))
+                .filter_map(failed_verdict)
                 .map(str::to_string),
         );
         let ran: Vec<String> = got
@@ -1664,6 +1664,16 @@ pub(super) fn credited_not_run(output: &str) -> usize {
         .sum()
 }
 
+/// The name in what follows `test ` on a `FAILED` line, with or without the ` <0.123s>` that
+/// `--report-time` adds.
+fn failed_verdict(rest: &str) -> Option<&str> {
+    let untimed = match rest.rsplit_once(" <") {
+        Some((head, time)) if time.ends_with("s>") => head,
+        _ => rest,
+    };
+    untimed.strip_suffix(" ... FAILED")
+}
+
 /// Names libtest printed as `FAILED` at any point of the output: a test that failed and passed
 /// on an in-place repeat is flaky, so red on the tree.
 fn failed_lines(output: &str) -> Vec<String> {
@@ -1671,7 +1681,7 @@ fn failed_lines(output: &str) -> Vec<String> {
         .lines()
         .filter_map(|l| {
             let rest = l.trim().strip_prefix("test ")?;
-            let name = rest.strip_suffix(" ... FAILED")?;
+            let name = failed_verdict(rest)?;
             (!name.is_empty() && !name.contains(' ')).then(|| name.to_string())
         })
         .collect()
@@ -3202,6 +3212,13 @@ mod credit_tests {
     }
 
     const LOG: &str = "test a ... ok\ntest b ... ok\ntest c ... FAILED\n";
+
+    #[test]
+    fn failed_lines_read_timed_lines() {
+        let out = "test a ... FAILED <1.0s>\ntest m::b ... FAILED <0.000s>\ntest c ... FAILED\n\
+                   test d ... ok <0.1s>\ntest result: FAILED. 1 passed; 3 failed\n";
+        assert_eq!(failed_lines(out), names(&["a", "m::b", "c"]));
+    }
 
     #[test]
     fn a_check_run_records_its_passes_and_reds_and_a_total_only_for_a_whole_green_run() {
