@@ -823,7 +823,10 @@ impl Batch<'_> {
         command
             .env("MASON_TASK", task.to_string())
             .env("MASON_CONFLICT_FILES", files.trim().replace('\n', " "))
-            .env("GIT_TERMINAL_PROMPT", "0");
+            .env("GIT_TERMINAL_PROMPT", "0")
+            .envs(mason_platform::process::coverage_profile(&|k| {
+                std::env::var(k).ok()
+            }));
         let ran = crate::proc::output(&mut command, resolver_deadline());
         if matches!(ran, Err(crate::proc::ProcError::TimedOut { .. })) {
             // Killed at its deadline: it may have held a lock.

@@ -8,8 +8,11 @@
 //! says so and returns. `stop_child` is the path `Masond::drop` takes under `MASON_COVMAP`.
 
 #[cfg(unix)]
-use crate::support::{stop_child, Stop};
+use crate::support::{
+    explore_turn, stop_child, wait_for, Scratch, Stop, TASK_SCRIPT_COMMIT,
+};
 use mason_daemon::covmap::{llvm_tools, CoverageMap};
+use serde_json::json;
 use std::io::{BufRead, BufReader};
 use std::path::Path;
 use std::process::{Command, Stdio};
@@ -190,4 +193,45 @@ fn stop_child_lets_a_child_that_obeys_sigterm_exit() {
         std::thread::sleep(std::time::Duration::from_millis(1))
     });
     assert_eq!(how, Stop::Exited);
+}
+
+/// What an instrumented program does when its profile variable is lost: it writes the profile
+/// into its current directory. Then the directory's state goes to `status`, and it is cleaned so
+/// that the task goes on either way. No quotes: the command is also a project's `test` string.
+#[cfg(unix)]
+fn like_an_instrumented_program(status: &Path) -> String {
+    let status = status.display();
+    format!(
+        "test x$LLVM_PROFILE_FILE != x || : > default_0_1.profraw; \
+         git status --porcelain --untracked-files=all > {status}.tmp; rm -f default_0_1.profraw; \
+         mv {status}.tmp {status}"
+    )
+}
+
+#[test]
+#[cfg(unix)]
+fn a_step_and_an_agent_leave_no_profile_in_the_worktree() {
+    let out = tempfile::tempdir().unwrap();
+    let agent = out.path().join("agent.status");
+    let step = out.path().join("step.status");
+    let script = json!({"steps": {"explore": [explore_turn()], "develop": [[
+        {"sh": like_an_instrumented_program(&agent)},
+        {"sh": TASK_SCRIPT_COMMIT},
+        {"call": {"tool": "submit_change", "args": {"summary": "added hello.txt", "head": "$HEAD"}}}
+    ]]}});
+    let s = Scratch::new(&like_an_instrumented_program(&step), script);
+    let profile = out.path().join("p-%p-%m.profraw").display().to_string();
+    let mut m = s.masond(
+        &[],
+        &[("MASON_COVMAP", "1"), ("LLVM_PROFILE_FILE", &profile)],
+    );
+    s.wait_daemon(&mut m);
+    s.mason_ok(&["task", "add", "One", "--body", "Do it.", "--explored"]);
+    wait_for("the agent and the suite step ran", 120, || {
+        agent.exists() && step.exists()
+    });
+    for f in [&agent, &step] {
+        let left = std::fs::read_to_string(f).unwrap();
+        assert!(!left.contains("profraw"), "{}: {left}", f.display());
+    }
 }

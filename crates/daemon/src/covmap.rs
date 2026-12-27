@@ -1338,6 +1338,9 @@ pub struct Job<'a> {
     pub shard: (u32, u32),
     /// Progress lines ("120/950 tests, 300 s").
     pub say: &'a (dyn Fn(&str) + Sync),
+    /// The run is on this machine, so a hung test holds what the pipeline's own tests wait for:
+    /// it is stopped sooner ([`test_limit_secs`]).
+    pub local: bool,
 }
 
 #[derive(Debug, PartialEq, Eq)]
@@ -1805,6 +1808,7 @@ pub fn measure(
                     .insert(key.to_string(), secs);
             }
             Err(e) if e.starts_with(OVER_LIMIT) => {
+                (r.say)(&format!("stopped {key}: {e}"));
                 over.lock()
                     .unwrap_or_else(|e| e.into_inner())
                     .insert(key.to_string());
@@ -1820,9 +1824,25 @@ pub fn measure(
             err.unwrap_or_else(|| "stopped before any test finished".into()),
         ));
     }
+    if !over.is_empty() {
+        (r.say)(&format!(
+            "{} tests stopped at the per-test limit: {}",
+            over.len(),
+            over.iter().cloned().collect::<Vec<_>>().join(" ")
+        ));
+    }
     assemble(&mut map, &tests, &done, r.cur);
     map.took
         .extend(took.into_inner().unwrap_or_else(|e| e.into_inner()));
+    // A test that was stopped, failed or not reached keeps the time it last took: the limit of a
+    // run on this machine follows it.
+    if let Some(p) = r.prior {
+        for k in &tests {
+            if let Some(t) = p.took.get(k) {
+                map.took.entry(k.clone()).or_insert(*t);
+            }
+        }
+    }
     // Left pending on purpose: selection always runs them.
     map.pending.extend(unmeasured.iter().cloned());
     map.never.extend(unmeasured);
@@ -2103,7 +2123,8 @@ pub fn run_job(j: &Job) -> Result<CoverageMap, JobError> {
         // run and loses every result of the shard (2026-12-06: 400 of 419 measured, then nothing,
         // and no map since 2026-12-05). One killed here is left out, so it stays pending and
         // selection always runs it.
-        let limit = test_limit_secs();
+        let was = j.prior.and_then(|p| p.took.get(key)).copied();
+        let limit = test_limit_secs(j.local, was, limit_override());
         if run_test_limited(&mut c, std::time::Duration::from_secs(limit), n)?.is_none() {
             let _ = std::fs::remove_dir_all(&dir);
             return Err(format!("{OVER_LIMIT} of {limit} s, killed"));
@@ -2372,6 +2393,14 @@ const BUDGET_SECS: u64 = 85 * 60;
 /// and stays pending, which selection always runs.
 pub const TEST_LIMIT_SECS: u64 = 900;
 
+/// The limit of a run on this machine (decision 4037): a hung test holds one of the shared test
+/// worlds, so it is stopped sooner. Under coverage 99.9 % of passing tests end within 93 s
+/// (2026-12-27, 8,698 tests).
+pub const LOCAL_TEST_LIMIT_SECS: u64 = 300;
+
+/// A test that last took more than this under coverage keeps [`TEST_LIMIT_SECS`] on this machine.
+pub const LONG_TEST_SECS: u32 = 150;
+
 /// Tests the job does not measure: they stay pending, which selection always runs. The 27 tests
 /// of `exit_runner_budget` each run the whole exit-script runner in a throwaway repository under
 /// `strace -f`, and 3 to 19 of them per run went past the per-test limit (2026-12-10, 12-14), a
@@ -2382,13 +2411,22 @@ fn not_measured(key: &str) -> bool {
     split_key(key).is_some_and(|(bin, _)| bin == "mason-daemon/exit_runner_budget")
 }
 
-/// The per-test limit now: [`TEST_LIMIT_SECS`], or `MASON_COVMAP_TEST_LIMIT_SECS` (tests).
-fn test_limit_secs() -> u64 {
+/// `MASON_COVMAP_TEST_LIMIT_SECS` (tests).
+fn limit_override() -> Option<u64> {
     std::env::var("MASON_COVMAP_TEST_LIMIT_SECS")
         .ok()
         .and_then(|v| v.parse::<u64>().ok())
         .filter(|n| *n >= 1)
-        .unwrap_or(TEST_LIMIT_SECS)
+}
+
+/// The limit of one test: `set` if given; else [`TEST_LIMIT_SECS`] away from this machine, and on
+/// it [`LOCAL_TEST_LIMIT_SECS`] unless the test last took `was` above [`LONG_TEST_SECS`].
+fn test_limit_secs(local: bool, was: Option<u32>, set: Option<u64>) -> u64 {
+    set.unwrap_or(if local && was.is_none_or(|t| t <= LONG_TEST_SECS) {
+        LOCAL_TEST_LIMIT_SECS
+    } else {
+        TEST_LIMIT_SECS
+    })
 }
 
 /// The environment variable that marks every process a measured test started (inherited by its
@@ -2545,6 +2583,7 @@ pub fn job_main() -> i32 {
         prior: prior.as_ref(),
         changed: &changed,
         shard: (shard, shards),
+        local: false,
         // Unbuffered, and one write a line: what is said before a kill is in the pipe.
         say: &|l| {
             use std::io::Write;
@@ -4030,6 +4069,7 @@ fn make(
                 changed: &changed,
                 shard: (1, 1),
                 say: &|l| tracing::info!("coverage map: {l}"),
+                local: true,
             })
         });
     {
@@ -4067,6 +4107,19 @@ pub const AMBIENT_MIN_TESTS: usize = 10;
 
 #[cfg(test)]
 mod tests {
+
+    #[test]
+    fn a_run_on_this_machine_stops_a_test_sooner_unless_it_is_known_to_be_long() {
+        let short = LOCAL_TEST_LIMIT_SECS;
+        assert_eq!(test_limit_secs(true, None, None), short);
+        assert_eq!(test_limit_secs(true, Some(LONG_TEST_SECS), None), short);
+        assert_eq!(
+            test_limit_secs(true, Some(LONG_TEST_SECS + 1), None),
+            TEST_LIMIT_SECS
+        );
+        assert_eq!(test_limit_secs(false, None, None), TEST_LIMIT_SECS);
+        assert_eq!(test_limit_secs(true, Some(700), Some(20)), 20);
+    }
 
     #[test]
     fn a_failed_build_says_its_first_error() {
