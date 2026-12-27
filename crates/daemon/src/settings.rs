@@ -338,11 +338,24 @@ pub fn set_project_as(
         return Ok(json!({"result": "unchanged", "changed": []}));
     }
     crate::projsettings::check_text(d, name, &new)?;
+    // Moving a border or removing a group can put more tests under `warn`: as much a weakening
+    // as setting `on_red`.
+    let groups = |doc: &DocumentMut| crate::config::parse_test_groups(name, doc).ok().flatten();
+    let was = old.parse::<DocumentMut>().ok().and_then(|o| groups(&o));
+    let widens = mason_core::test_groups::Groups::widens_warn(was.as_ref(), groups(&doc).as_ref());
+    if widens {
+        if let Some(why) = crate::projsettings::why_not_weaken(d, caller) {
+            return Err((
+                403,
+                format!("this change puts more tests under `warn`: {why}"),
+            ));
+        }
+    }
     let diff = crate::projsettings::diff(&old, &new);
     if preview {
         return Ok(json!({"result": "preview", "diff": diff}));
     }
-    if !confirm && touched.iter().any(|k| k.sens.local_only()) {
+    if !confirm && (widens || touched.iter().any(|k| k.sens.local_only())) {
         return Err((
             409,
             format!("this change runs a program or weakens a guard; send it again with confirm: true after reading the diff:\n{diff}"),

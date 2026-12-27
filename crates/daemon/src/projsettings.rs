@@ -1472,6 +1472,12 @@ pub fn diff(old: &str, new: &str) -> String {
     out
 }
 
+/// Why `c` may not make a change that weakens the guard `test_groups.<name>.on_red` covers.
+pub(crate) fn why_not_weaken(d: &Daemon, c: &Caller) -> Option<String> {
+    let key = find("test_groups.any.on_red")?;
+    why_not(d, c, key)
+}
+
 /// What a `set` request does to the file text; the keys it touched are checked for who may
 /// write them before anything is edited.
 pub fn apply_set(

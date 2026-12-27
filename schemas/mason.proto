@@ -2445,6 +2445,8 @@ message ProjectCard {
 
 // `green`, `running`, `red`, `rerunning`, `unknown` or `none` (no CI configured).
 message CiStatus {
+  // `green`, `running`, `rerunning`, `unknown`, `red`, or `warn`: only tests of `warn` test
+  // groups failed, in the push runs or the full run.
   string state = 1;
   // One sentence ("CI green on 0374173").
   string line = 2;
@@ -2454,8 +2456,8 @@ message CiStatus {
   // When the newest run was created, in ms; 0: not known.
   uint64 since_ms = 5;
   // The newest finished full run on the base branch (task 3324): `green`, `red`, `settled` (a
-  // red one whose failures all passed later), or empty when there is none. A red one makes
-  // `state` red.
+  // red one whose failures all passed later), `warn` (only `warn` group tests failed), or empty
+  // when there is none. A red one makes `state` red.
   string full_state = 6;
   string full_url = 7;
   string full_sha = 8;
@@ -2643,7 +2645,8 @@ message RedTest {
   string base = 8;
   repeated RedTestSuspect suspects = 9;
   repeated RedTestSplit reproduced_by = 10;
-  // "parked" | "excused" | "flaky" | "unresolved"
+  // "parked" | "excused" | "flaky" | "warned" | "unresolved"; `warned` is a test of a `warn`
+  // test group (docs/test-groups.md), which holds nothing.
   string outcome = 11;
   repeated uint64 parked_tasks = 12;
   // The rerun against the run that showed the red: "same" or "other" host and operating system,
@@ -2758,7 +2761,8 @@ message BatchSuiteRun {
   string placed = 4;
   repeated BatchSuiteSegment segments = 5;
   string actual = 6;
-  // When the command began, "green" / "red" / "vacuous", and the runner label it ran on
+  // When the command began, "green" / "red" / "vacuous" / "warn" (only `warn` test group tests
+  // failed), and the runner label it ran on
   // ("ubuntu-latest", "windows-2022", a node's name) (s2959).
   uint64 started_ms = 7;
   string result = 8;

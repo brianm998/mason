@@ -212,21 +212,36 @@ pub fn left_out_in(
         .collect()
 }
 
+/// The tests of `names` whose red is only a warning: measured and in a `warn` group.
+pub fn warn_names(d: &Daemon, project: &str, suite: &str, names: &[String]) -> BTreeSet<String> {
+    let Some(groups) = groups_of(d, project) else {
+        return BTreeSet::new();
+    };
+    if names.is_empty() || groups.all().iter().all(|g| g.on_red != OnRed::Warn) {
+        return BTreeSet::new();
+    }
+    let of = grouped(d, &groups, project, suite);
+    names
+        .iter()
+        .filter(|n| {
+            of.get(n.as_str())
+                .and_then(|g| groups.get(g))
+                .is_some_and(|g| g.on_red == OnRed::Warn)
+        })
+        .cloned()
+        .collect()
+}
+
 /// Whether a red of exactly these tests is only a warning: there is at least one, and every one
 /// is measured and in a `warn` group.
 pub fn all_warn(d: &Daemon, project: &str, suite: &str, names: &[String]) -> bool {
-    let Some(groups) = groups_of(d, project) else {
-        return false;
-    };
-    if names.is_empty() {
-        return false;
-    }
-    let of = grouped(d, &groups, project, suite);
-    names.iter().all(|n| {
-        of.get(n.as_str())
-            .and_then(|g| groups.get(g))
-            .is_some_and(|g| g.on_red == OnRed::Warn)
-    })
+    let warn = warn_names(d, project, suite, names);
+    !names.is_empty() && names.iter().all(|n| warn.contains(n))
+}
+
+/// Whether the project has any `warn` group at all.
+pub fn any_warn(d: &Daemon, project: &str) -> bool {
+    groups_of(d, project).is_some_and(|g| g.all().iter().any(|g| g.on_red == OnRed::Warn))
 }
 
 /// The tests of one group in one suite.

@@ -43,7 +43,9 @@ on_red = "warn"                              # default "red"
 `mason project test-groups <P>` prints each group with its tests and estimated time; `set`, `remove`
 and `--preset time` change them (`GET|POST /projects/{name}/settings`, keys
 `test_groups.<name>.up_to_s|steps|on_red`; several keys in one `set` are checked and written as one).
-Setting or unsetting `on_red` needs a confirmation (`--yes`); borders and steps do not.
+Setting or unsetting `on_red` needs a confirmation (`--yes`), and so does any change that puts
+more run time under `warn` groups: moving a border, or adding or removing a group beside one.
+Narrowing the `warn` range, and changing steps, do not.
 
 The estimated time of a group is, per suite, the sum of its tests' means over the suite's `shards`
 (1 without them), never less than its longest test. A test not recorded in the last 14 days is not
@@ -89,3 +91,11 @@ If every test that still fails is in a `warn` group, the run ends as passed with
 names are recorded and shown yellow. It sends no task back, holds and splits no landing, starts no
 red pause and files no urgent task. One failing test of another group, an unmeasured test, a build
 error, a crash or a cut run makes it red as before.
+
+A warned test proves nothing: it is no green evidence, pays no debt, and never enters the known-red
+ledger. A post-land hold whose remaining reds are all in `warn` groups lifts.
+
+A CI job is judged from its log, and is a warning only when the log accounts for every failure: the
+names match the summaries' counts, and, without `test-shard.py`, cargo's closing
+`error: N targets failed` shows that `--no-fail-fast` ran every target. A red that names no test
+(lint, build, floor, a job list with no log) stays red.
