@@ -73,6 +73,13 @@ sudo -u masonnode -H bash -lc 'rustup toolchain install 1.96.0'
 sudo -u masonnode -H bash -lc 'rustup default 1.96.0'
 ```
 
+MASON's own `cargo-workspace` suite runs with cargo-nextest (decision 3137), pinned in
+`scripts/install-nextest.sh`; install it for the node user from a checkout of the repository:
+
+```bash
+sudo -u masonnode -H bash -lc 'bash scripts/install-nextest.sh'
+```
+
 Install the Rust version each project pins in its `rust-toolchain.toml` (MASON's own is 1.96.0).
 The default matters: outside a project (which is where `mason node doctor` runs `cargo`), rustup
 has no version to choose without it.

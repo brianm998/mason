@@ -4771,6 +4771,12 @@ fn main() {
                     p["queued"], p["queue_capacity"], p["threads"]
                 );
             }
+            for (name, r) in s["readers"].as_object().into_iter().flatten() {
+                println!(
+                    "readers {name}: {} of {} in use, {} waiting",
+                    r["in_use"], r["connections"], r["waiting"]
+                );
+            }
             let stalls = s["event_loop_stalls"].as_u64().unwrap_or(0);
             if stalls > 0 {
                 println!(
