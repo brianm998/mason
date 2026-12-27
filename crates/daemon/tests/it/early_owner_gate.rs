@@ -67,7 +67,7 @@ fn write(dir: &Path, files: &[(&str, &str)]) {
 }
 
 /// A task that starts at its test step with a branch carrying `files`.
-fn task_at_test(w: &W, files: &[(&str, &str)]) -> TaskId {
+pub(crate) fn task_at_test(w: &W, files: &[(&str, &str)]) -> TaskId {
     let t = file_task_as(&w.d, "edit a verdict", "x", true, TrustSource::Owner, false);
     let pid = w.d.project_id_by_name("scratch").unwrap();
     let br = format!("mason/scratch/t{}", t.0);
