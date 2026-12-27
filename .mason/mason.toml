@@ -423,16 +423,19 @@ level = "landing"
 
 # The Windows build before landing (#2648): Unix-only APIs (`std::os::unix`, `/dev/urandom`) compiled on
 # the Linux and macOS suites and broke CI/windows and the release's windows-package job after the push
-# (#1723, #2047, #2060, #2068, #2162, #2559, #2605, #2618, #2633). `cargo check` only, no tests, on a
+# (#1723, #2047, #2060, #2068, #2162, #2559, #2605, #2618, #2633). `cargo clippy` with warnings as
+# errors (it does the same compile as `cargo check`; #3982: a Windows-only lint passed landing and
+# turned develop's CI red), no tests, on a
 # native Windows runner: it sees MSVC-specific errors that a `x86_64-pc-windows-gnu` cross check on
 # ubuntu would not (decision 2429). Run only by the landing `clients` tier (.mason/landing.toml) once
 # per batch, when the impact map picks it, and by the post-land CI's `windows` job (decision 2967): a
-# task's test step no longer runs it (up to 40 min on every Rust change). Not measured: the runner minutes of one run.
+# task's test step no longer runs it (up to 40 min on every Rust change). The `Run cargo clippy` step of
+# CI's `windows` job took 3 min 49 s (run 52008256426, 2026-12-26), well inside the 40 min.
 [suite.windows-check]
-command = "cargo check --workspace --all-targets"
+command = "cargo clippy --workspace --all-targets -- -D warnings"
 timeout = "40m"
 parser = "regex"
-# A clean check prints one `Finished` line and nothing blank: '^$' matched nothing, so every
+# A clean run prints one `Finished` line and nothing blank: '^$' matched nothing, so every
 # green Windows compile was judged vacuous (red). Named by the capture so the case keeps one name.
 pass_regex = '^\s*(Finished) '
 fail_regex = '^error'
@@ -441,7 +444,9 @@ min_tests = 1
 # `lint` (level "landing"). A Windows-only compile error is caught by that tier and the post-land CI.
 level = "portability"
 runs_on = "windows-2022"
-# The CI job that runs the same compile: a base-red freeze on this suite lifts when it is green on a later commit (task 3005).
+# The CI job that runs the same clippy step (after its own `cargo build`): a base-red freeze on this
+# suite lifts when it is green on a later commit (task 3005). The job's tests and its `masond --demo`
+# smoke are CI-only: this suite does not run them.
 ci_jobs = ["windows"]
 
 # The exit scripts the batch's members add or edit, plus those red for a member in its last round,
