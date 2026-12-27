@@ -48,11 +48,20 @@ fn say(e: CallError) -> String {
 /// never start here (#2198). The command is not run. 78 is sysexits' EX_CONFIG.
 pub const REFUSED_EXIT: i32 = 78;
 
+/// `mason run`'s exit code when the daemon went away while the request waited and did not come
+/// back: the command was not run, and did not fail. 75 is sysexits' EX_TEMPFAIL.
+pub const AWAY_EXIT: i32 = 75;
+
+/// How much longer than a takeover's serve deadline a waiting request gives the daemon.
+const AWAY_MARGIN: Duration = Duration::from_secs(60);
+
 /// Why a request did not get its resources.
 #[derive(Debug)]
 pub enum Acquire {
     /// Refused for good (see [`REFUSED_EXIT`]), with the daemon's words.
     Refused(String),
+    /// The daemon stayed away (see [`AWAY_EXIT`]).
+    Away(String),
     Failed(String),
 }
 
@@ -79,7 +88,7 @@ impl Acquire {
 
     fn text(self) -> String {
         match self {
-            Acquire::Refused(s) | Acquire::Failed(s) => s,
+            Acquire::Refused(s) | Acquire::Away(s) | Acquire::Failed(s) => s,
         }
     }
 }
@@ -96,6 +105,10 @@ fn after_open<T>(
             eprintln!("mason: {why}");
             Ok(REFUSED_EXIT)
         }
+        Err(Acquire::Away(why)) => {
+            eprintln!("mason: {why}");
+            Ok(AWAY_EXIT)
+        }
         Err(Acquire::Failed(e)) => Err(e),
     }
 }
@@ -106,6 +119,163 @@ pub struct OutsideArgs {
     pub pipeline: String,
     pub priority: Option<String>,
     pub progress: Option<u32>,
+}
+
+/// What a waiting request needs from the world: the daemon, its parent, a clock.
+trait Link {
+    fn call(&mut self, method: &str, path: &str, body: Option<&Value>) -> Result<Value, CallError>;
+    fn parent_gone(&mut self) -> bool;
+    /// Time on a clock that only goes forward.
+    fn now(&mut self) -> Duration;
+    fn sleep(&mut self, d: Duration);
+    fn say(&mut self, line: &str);
+}
+
+/// The real one. [`Daemon::call`] reads `daemon.json` again when it cannot connect, so a
+/// restarted daemon is found on its new port.
+struct Live<'a> {
+    d: &'a Daemon,
+    began: Instant,
+    parent: u32,
+}
+
+impl Link for Live<'_> {
+    fn call(&mut self, method: &str, path: &str, body: Option<&Value>) -> Result<Value, CallError> {
+        self.d.call(method, path, body)
+    }
+    fn parent_gone(&mut self) -> bool {
+        mason_platform::process::parent_pid() != self.parent
+    }
+    fn now(&mut self) -> Duration {
+        self.began.elapsed()
+    }
+    fn sleep(&mut self, d: Duration) {
+        std::thread::sleep(d);
+    }
+    fn say(&mut self, line: &str) {
+        eprintln!("mason: {line}");
+    }
+}
+
+/// A granted request: its id, the answer that opened it and the poll that granted it.
+#[derive(Debug)]
+struct Grant {
+    id: u64,
+    opened: Value,
+    state: Value,
+}
+
+/// Whether the call failed because the daemon is not there to answer (or is too busy to).
+fn daemon_away(e: &CallError) -> bool {
+    matches!(
+        e,
+        CallError::NotRunning(_) | CallError::Io(_) | CallError::Api(503, _)
+    )
+}
+
+/// Queue the request `body` and wait until it is granted. A daemon that restarts meanwhile is
+/// waited for, and asked again with the time of the first request, so it can keep its place
+/// (#3989). Only the first request fails at once when no daemon answers.
+fn wait_for_grant(link: &mut dyn Link, body: Value) -> Result<Grant, Acquire> {
+    let mut since_ms = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map_or(0, |t| t.as_millis() as u64);
+    let mut limit =
+        Duration::from_secs(mason_daemon::update::DEFAULT_SERVE_DEADLINE_S) + AWAY_MARGIN;
+    // The open request, and the one an earlier daemon had.
+    let mut open: Option<(u64, Value)> = None;
+    let mut before: Option<u64> = None;
+    let mut away_since: Option<Duration> = None;
+    let mut last = String::new();
+    loop {
+        if link.parent_gone() {
+            if let Some((id, _)) = &open {
+                let _ = link.call("POST", &format!("/leases/{id}/release"), Some(&json!({})));
+            }
+            return Err("the command that asked for this has gone; request dropped".into());
+        }
+        let answer = match &open {
+            Some((id, _)) => link.call("GET", &format!("/leases/{id}"), None),
+            None => {
+                let mut asked = body.clone();
+                if let Some(old) = before {
+                    asked["resume"] = json!({"lease": old, "since_ms": since_ms});
+                }
+                link.call("POST", "/leases", Some(&asked))
+            }
+        };
+        let answer = match answer {
+            Ok(v) => v,
+            Err(e) if daemon_away(&e) && (open.is_some() || before.is_some()) => {
+                let now = link.now();
+                let from = *away_since.get_or_insert_with(|| {
+                    link.say("the daemon is restarting; still waiting");
+                    now
+                });
+                if now.saturating_sub(from) > limit {
+                    return Err(Acquire::Away(format!(
+                        "the daemon has been away for over {} s ({e}); the command was not run",
+                        limit.as_secs()
+                    )));
+                }
+                link.sleep(Duration::from_millis(500));
+                continue;
+            }
+            Err(e) if open.is_none() => return Err(Acquire::from_call(e)),
+            Err(e) => return Err(say(e).into()),
+        };
+        away_since = None;
+        let Some((id, opened)) = &open else {
+            let id = answer["id"].as_u64().ok_or("the daemon sent no lease id")?;
+            if let Some(c) = conversion_line(&answer) {
+                link.say(c.trim_start_matches("mason: "));
+            }
+            if let Some(s) = answer["serve_deadline_s"].as_u64().filter(|s| *s > 0) {
+                limit = Duration::from_secs(s) + AWAY_MARGIN;
+            }
+            let kept = before.is_none() || answer["resumed"] == true;
+            if !kept {
+                link.say("the daemon could not keep the request's place; queued at the end");
+            }
+            // The daemon's own time for it, which is what a later restart is told.
+            if before.is_none() || !kept {
+                since_ms = answer["since_ms"].as_u64().unwrap_or(since_ms);
+            }
+            open = Some((id, answer));
+            continue;
+        };
+        match answer["state"].as_str() {
+            Some("waiting") => {
+                let why = answer["explain"].as_str().unwrap_or("waiting").to_string();
+                if why != last {
+                    link.say(&why);
+                    last = why;
+                }
+                link.sleep(Duration::from_millis(150));
+            }
+            Some("granted") => {
+                return Ok(Grant {
+                    id: *id,
+                    opened: opened.clone(),
+                    state: answer,
+                })
+            }
+            // Switched to `[nodes] coordinator_only` (or a limit set to 0 under it) while
+            // this waited: it can never start here (#2198).
+            Some("refused") => {
+                return Err(Acquire::Refused(
+                    answer["error"].as_str().unwrap_or("refused").to_string(),
+                ))
+            }
+            // An id from before the daemon restarted: nothing was started, so ask again.
+            _ if answer["stale_epoch"] == true => {
+                before = Some(*id);
+                open = None;
+                last.clear();
+            }
+            _ => return Err("the daemon dropped the request".into()),
+        }
+    }
 }
 
 /// Queue for `uses`, wait for the grant, and take the kernel locks ourselves
@@ -129,44 +299,20 @@ fn acquire(
         body["priority"] = json!(o.priority);
         body["progress"] = json!(o.progress);
     }
-    let opened = d
-        .call("POST", "/leases", Some(&body))
-        .map_err(Acquire::from_call)?;
-    if let Some(c) = conversion_line(&opened) {
-        eprintln!("{c}");
-    }
-    let id = opened["id"].as_u64().ok_or("the daemon sent no lease id")?;
+    let mut link = Live {
+        d,
+        began: Instant::now(),
+        // Whoever started us: if it goes (we are reparented), nobody will read what we run
+        // (s688).
+        parent: mason_platform::process::parent_pid(),
+    };
+    let Grant {
+        id,
+        opened,
+        state: granted,
+    } = wait_for_grant(&mut link, body)?;
     let release = |d: &Daemon| {
         let _ = d.call("POST", &format!("/leases/{id}/release"), Some(&json!({})));
-    };
-    let mut last = String::new();
-    // Whoever started us: if it goes (we are reparented), nobody will read what we run (s688).
-    let parent = mason_platform::process::parent_pid();
-    let granted = loop {
-        if mason_platform::process::parent_pid() != parent {
-            release(d);
-            return Err("the command that asked for this has gone; request dropped".into());
-        }
-        let s = d.call("GET", &format!("/leases/{id}"), None).map_err(say)?;
-        match s["state"].as_str() {
-            Some("waiting") => {
-                let why = s["explain"].as_str().unwrap_or("waiting").to_string();
-                if why != last {
-                    eprintln!("mason: {why}");
-                    last = why;
-                }
-                std::thread::sleep(Duration::from_millis(150));
-            }
-            Some("granted") => break s,
-            // Switched to `[nodes] coordinator_only` (or a limit set to 0 under it) while
-            // this waited: it can never start here (#2198).
-            Some("refused") => {
-                return Err(Acquire::Refused(
-                    s["error"].as_str().unwrap_or("refused").to_string(),
-                ))
-            }
-            _ => return Err("the daemon dropped the request".into()),
-        }
     };
     // A task's `mason run` is watched for silence like its other commands; a person's
     // (no task) never is, and neither is one whose project turns both rules off.
@@ -1254,18 +1400,25 @@ pub(crate) fn tool_start(words: &[&str]) -> usize {
         let Some(w) = words.get(i).map(|w| base_name(w)) else {
             return i;
         };
-        // The options of each runner that take a value as the next word.
-        let with_value: &[&str] = match w {
-            "timeout" | "gtimeout" => &["-k", "-s", "--kill-after", "--signal"],
-            "nice" => &["-n", "--adjustment"],
-            "env" => &["-u", "--unset", "-C", "--chdir", "-S", "--split-string"],
-            "xargs" => &["-n", "-I", "-L", "-P", "-s", "-d", "-E", "-a"],
-            "time" | "command" | "exec" | "nohup" | "stdbuf" | "caffeinate" => &[],
-            _ => return i,
-        };
+        if !matches!(
+            w,
+            "timeout"
+                | "gtimeout"
+                | "nice"
+                | "env"
+                | "xargs"
+                | "time"
+                | "command"
+                | "exec"
+                | "nohup"
+                | "stdbuf"
+                | "caffeinate"
+        ) {
+            return i;
+        }
         i += 1;
         while let Some(o) = words.get(i).filter(|o| o.starts_with('-')) {
-            i += if with_value.contains(o) { 2 } else { 1 };
+            i += 1 + usize::from(option_takes_next(w, o));
         }
         // `timeout`'s duration comes before the command.
         if matches!(w, "timeout" | "gtimeout")
@@ -1275,7 +1428,35 @@ pub(crate) fn tool_start(words: &[&str]) -> usize {
         {
             i += 1;
         }
+        i = i.min(words.len());
     }
+}
+
+/// Whether `option` of the command runner `wrapper` takes the next word as its value. `env -S`
+/// is left out: what follows it is the command.
+pub(crate) fn option_takes_next(wrapper: &str, option: &str) -> bool {
+    let with_value: &[&str] = match base_name(wrapper) {
+        "timeout" | "gtimeout" => &["-k", "-s", "--kill-after", "--signal"],
+        "nice" => &["-n", "--adjustment"],
+        "env" => &["-u", "-C", "-P", "--unset", "--chdir"],
+        "xargs" => &["-n", "-I", "-L", "-P", "-s", "-d", "-E", "-a"],
+        "sudo" => &[
+            "-u", "-g", "-h", "-p", "-r", "-t", "-C", "-D", "-R", "-T", "-U", "--user", "--group",
+            "--host", "--prompt", "--role", "--type", "--chdir",
+        ],
+        "time" => &["-o", "-f", "--output", "--format"],
+        "exec" => &["-a"],
+        "stdbuf" => &["-i", "-o", "-e", "--input", "--output", "--error"],
+        "caffeinate" => &["-t", "-w"],
+        _ => &[],
+    };
+    if option.starts_with("--") {
+        return with_value.contains(&option);
+    }
+    // In a bundle (`-vs KILL`) the first letter that takes a value takes the rest of the word.
+    let mut letters = option.chars().skip(1);
+    let takes = |c: char| with_value.iter().any(|v| v.len() == 2 && v.ends_with(c));
+    letters.by_ref().any(takes) && letters.next().is_none()
 }
 
 /// The parts of a command line between `& | ; ( ) { }` and newlines, leaving
@@ -1367,6 +1548,116 @@ mod tests {
         );
         let line = holder_class_lines(&row(serde_json::json!([])), 0).remove(0);
         assert!(!line.contains("waiting"), "{line}");
+    }
+
+    /// A daemon that answers from a list, and a clock that only moves when the waiter sleeps.
+    /// When the list runs out, every further call finds no daemon.
+    #[derive(Default)]
+    struct Scripted {
+        answers: std::collections::VecDeque<Result<Value, CallError>>,
+        asked: Vec<(String, Option<Value>)>,
+        said: Vec<String>,
+        clock: Duration,
+    }
+
+    impl Scripted {
+        fn new(answers: Vec<Result<Value, CallError>>) -> Self {
+            Scripted {
+                answers: answers.into(),
+                ..Default::default()
+            }
+        }
+    }
+
+    impl Link for Scripted {
+        fn call(
+            &mut self,
+            method: &str,
+            path: &str,
+            body: Option<&Value>,
+        ) -> Result<Value, CallError> {
+            self.asked.push((format!("{method} {path}"), body.cloned()));
+            self.answers
+                .pop_front()
+                .unwrap_or_else(|| Err(CallError::NotRunning("masond is not running".into())))
+        }
+        fn parent_gone(&mut self) -> bool {
+            false
+        }
+        fn now(&mut self) -> Duration {
+            self.clock
+        }
+        fn sleep(&mut self, d: Duration) {
+            self.clock += d;
+        }
+        fn say(&mut self, line: &str) {
+            self.said.push(line.to_string());
+        }
+    }
+
+    #[test]
+    fn a_waiting_run_asks_again_after_the_daemon_restarts() {
+        let down = || Err(CallError::NotRunning("refused".into()));
+        for resumed in [true, false] {
+            let mut d = Scripted::new(vec![
+                Ok(json!({"id": 11, "since_ms": 5000})),
+                Ok(json!({"state": "waiting", "explain": "1st in line"})),
+                down(),
+                Err(CallError::Io("closed".into())),
+                Ok(json!({"state": "gone", "stale_epoch": true})),
+                down(),
+                // An old daemon says nothing of `resumed`.
+                Ok(if resumed {
+                    json!({"id": 22, "since_ms": 5000, "resumed": true})
+                } else {
+                    json!({"id": 22})
+                }),
+                Ok(json!({"state": "granted"})),
+            ]);
+            let g = wait_for_grant(&mut d, json!({"label": "x"})).unwrap();
+            assert_eq!(g.id, 22);
+            let posts: Vec<&Value> = d
+                .asked
+                .iter()
+                .filter(|(c, _)| c == "POST /leases")
+                .map(|(_, b)| b.as_ref().unwrap())
+                .collect();
+            assert_eq!(posts.len(), 3);
+            assert!(posts[0].get("resume").is_none());
+            for p in &posts[1..] {
+                assert_eq!(p["resume"], json!({"lease": 11, "since_ms": 5000}));
+                assert_eq!(p["label"], "x");
+            }
+            let restarting = |l: &&String| l.contains("restarting");
+            assert_eq!(d.said.iter().filter(restarting).count(), 2, "{:?}", d.said);
+            assert_eq!(
+                d.said.iter().any(|l| l.contains("queued at the end")),
+                !resumed,
+                "{:?}",
+                d.said
+            );
+        }
+    }
+
+    #[test]
+    fn a_daemon_that_stays_away_is_not_reported_as_a_failed_command() {
+        let mut d = Scripted::new(vec![Ok(json!({"id": 11, "serve_deadline_s": 30}))]);
+        let got = wait_for_grant(&mut d, json!({}));
+        assert!(d.clock > Duration::from_secs(30) + AWAY_MARGIN);
+        assert!(d.clock < Duration::from_secs(30) + AWAY_MARGIN + Duration::from_secs(2));
+        match &got {
+            Err(Acquire::Away(why)) => assert!(why.contains("was not run"), "{why}"),
+            _ => panic!("{got:?}"),
+        }
+        let code = after_open(got.map(|_| ()), |()| panic!("the command must not run"));
+        assert_eq!(code, Ok(AWAY_EXIT));
+        // With no daemon to begin with it fails at once, as before.
+        let mut d = Scripted::new(vec![]);
+        assert!(matches!(
+            wait_for_grant(&mut d, json!({})),
+            Err(Acquire::Failed(_))
+        ));
+        assert_eq!(d.asked.len(), 1);
     }
 
     #[test]
