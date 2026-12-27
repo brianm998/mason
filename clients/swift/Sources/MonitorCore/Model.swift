@@ -92,7 +92,10 @@ public final class MonitorModel {
     /// Which connection `taskGraph` came over (#3762): it changes with the first graph after a
     /// reconnect, which the graph places without motion.
     public private(set) var taskGraphEpoch: UInt64 = 0
-    @ObservationIgnored private var welcomes: UInt64 = 0
+    @ObservationIgnored private(set) var welcomes: UInt64 = 0
+    /// Which connection `landing` came over (#3771): it changes with the first landing view after
+    /// a reconnect, which the Landing page places without motion.
+    public private(set) var landingEpoch: UInt64 = 0
     /// Which connection `home` and `sidebar` came over (#3769): each changes with its first view
     /// after a reconnect, which the card grids place without motion.
     public private(set) var homeEpoch: UInt64 = 0
@@ -2375,7 +2378,9 @@ public final class MonitorModel {
             lines = Array(lines.suffix(Self.logKeep))
             if liveLog != lines { liveLog = lines }
             settleAfterView()
-        case .landing(let x)?: if landing != x { landing = x }
+        case .landing(let x)?:
+            if landingEpoch != welcomes { landingEpoch = welcomes }
+            if landing != x { landing = x }
         case .landed(let x)?: if landed != x { landed = x }
         case .projects(let x)?:
             if projectCards != x { projectCards = x }

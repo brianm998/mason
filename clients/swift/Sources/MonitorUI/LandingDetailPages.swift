@@ -46,7 +46,7 @@ struct LandingBatchPage: View {
                 Text("\(b.severity): \(b.severityReason)").font(theme.body()).foregroundStyle(color)
             }
             if b.running && b.steps.isEmpty { Text(LandingCardText.timing(b)).font(theme.body()).foregroundStyle(theme.muted) }
-            if b.running { LandingStepStripView(batch: b, compact: compact) }
+            if b.running { LandingStepStripView(batch: b, compact: compact, epoch: model.landingPages.detailEpoch) }
             if b.lastProgressMs > 0 {
                 Text("Nothing reported for \(LandingCardText.duration(b.lastProgressMs))").font(theme.small()).foregroundStyle(theme.muted)
             }
