@@ -13,7 +13,7 @@
 //! subshells and substitutions marked) so that [`split_unquoted`] can cut it into
 //! simple commands; each is then read word by word, following `cd`.
 
-use crate::resources::split_unquoted;
+use crate::resources::{option_takes_next, split_unquoted};
 use mason_adapter_api::contract::HOOK_EDIT;
 use mason_adapters::skills::Policy;
 use mason_platform::net::UnixStream;
@@ -30,6 +30,11 @@ pub const STASH: &str = "The stash stack is shared with other worktrees and the 
 so this can take or destroy another session's work. Commit a WIP commit instead, or save with \
 `git stash push -m <tag>`, find its SHA with `git stash list --format='%H %gs'`, restore it with \
 `git stash apply <sha>` and leave the entry where it is.";
+
+pub const MOVE_BRANCH: &str =
+    "This moves the tip of a branch that exists, which can leave its commits \
+on no branch. Switch to it without `-B`/`-C`, or create a branch under a new name with \
+`git checkout -b <new> <start>`.";
 
 pub const BRANCH: &str = "`git branch -D` can delete commits that exist nowhere else. Use `git \
 branch -d`, which refuses an unmerged branch, or leave the branch where it is.";
@@ -678,19 +683,21 @@ const BEFORE: &[&str] = &[
 /// The command and its arguments, past assignments and the likes of `env` and `timeout`.
 fn command_of(words: &[Word]) -> &[Word] {
     let mut i = 0;
-    let mut wrapped = false;
+    let mut wrapper = None;
     while let Some(w) = words.get(i) {
         let t = w.text.as_str();
         if BEFORE.contains(&basename(t)) {
-            wrapped = true;
+            wrapper = Some(basename(t));
+        } else if let Some(wr) = wrapper.filter(|_| t.starts_with('-')) {
+            i += usize::from(option_takes_next(wr, t));
         } else if !(is_assignment(t)
-            || wrapped && (t.starts_with('-') || t.starts_with(|c: char| c.is_ascii_digit())))
+            || wrapper.is_some() && t.starts_with(|c: char| c.is_ascii_digit()))
         {
             break;
         }
         i += 1;
     }
-    &words[i..]
+    words.get(i..).unwrap_or_default()
 }
 
 /// The single-letter options among `args` (up to `--`) include `f`.
@@ -721,7 +728,7 @@ fn check_words(
     let cmd = command_of(words);
     let (first, args) = cmd.split_first()?;
     match basename(&first.text) {
-        "git" => git(args).map(|why| refuse(cmd, why)),
+        "git" => git(args, cwd.as_deref()).map(|why| refuse(cmd, why)),
         "rm" => rm(args, scope, cwd.as_deref()).map(|why| refuse(cmd, &why)),
         "cd" | "pushd" => {
             *cwd = change_dir(args, scope, cwd.as_deref());
@@ -921,7 +928,7 @@ fn find(args: &[Word], scope: &Scope, cwd: Option<&Path>) -> Option<String> {
 }
 
 /// Why this `git` command is refused.
-fn git(args: &[Word]) -> Option<&'static str> {
+fn git(args: &[Word], cwd: Option<&Path>) -> Option<&'static str> {
     let mut i = 0;
     while let Some(a) = args.get(i) {
         match a.text.as_str() {
@@ -930,7 +937,9 @@ fn git(args: &[Word]) -> Option<&'static str> {
             _ => break,
         }
     }
+    let globals = &args[..i.min(args.len())];
     let (sub, args) = args.get(i..)?.split_first()?;
+    let moves = |name: Option<String>| name.is_some_and(|n| branch_exists(globals, cwd, &n));
     match sub.text.as_str() {
         "push" => Some(PUSH),
         // git accepts any unambiguous start of a long option.
@@ -942,7 +951,25 @@ fn git(args: &[Word]) -> Option<&'static str> {
             let dry = short(args, 'n') || long(args, "--dry-run");
             (force && !dry).then_some(DISCARD)
         }
-        "checkout" => checkout(args).then_some(DISCARD),
+        "checkout" => {
+            // `-b` and `-B` take the rest of their word, or the next one, as the name.
+            let forced = flags(args, "bB").contains(&'f') || abbreviates(args, "--force");
+            if forced || checkout(args) {
+                Some(DISCARD)
+            } else {
+                moves(value_of(args, 'B', "bB", None)).then_some(MOVE_BRANCH)
+            }
+        }
+        "switch" => {
+            let forced = flags(args, "cC").contains(&'f')
+                || long(args, "--force")
+                || abbreviates(args, "--discard-changes");
+            if forced {
+                Some(DISCARD)
+            } else {
+                moves(value_of(args, 'C', "cC", Some("--force-create"))).then_some(MOVE_BRANCH)
+            }
+        }
         "restore" => {
             let staged = short(args, 'S') || long(args, "--staged");
             let worktree = short(args, 'W') || long(args, "--worktree");
@@ -957,6 +984,103 @@ fn git(args: &[Word]) -> Option<&'static str> {
         }
         _ => None,
     }
+}
+
+/// The single-letter options among `args` (up to `--`). A letter in `valued` takes the rest
+/// of its word, so `-bfix` names a branch and is no `-f`.
+fn flags(args: &[Word], valued: &str) -> Vec<char> {
+    let mut out = vec![];
+    for o in options(args).filter(|o| o.starts_with('-') && !o.starts_with("--")) {
+        for c in o[1..].chars() {
+            out.push(c);
+            if valued.contains(c) {
+                break;
+            }
+        }
+    }
+    out
+}
+
+/// Whether an option among `args` is `name` or a start of it that git accepts.
+fn abbreviates(args: &[Word], name: &str) -> bool {
+    options(args).any(|a| a.len() >= 4 && name.starts_with(a))
+}
+
+/// The value of the option `-<letter>` (or `long`), attached or in the next word. `None` when
+/// it is absent or only the shell can work it out.
+fn value_of(args: &[Word], letter: char, valued: &str, long: Option<&str>) -> Option<String> {
+    for (i, a) in args.iter().enumerate() {
+        let t = a.text.as_str();
+        if t == "--" {
+            break;
+        }
+        let attached = if let Some(rest) = long.and_then(|l| t.strip_prefix(l)) {
+            match rest.strip_prefix('=') {
+                Some(v) => v,
+                None if rest.is_empty() => "",
+                None => continue,
+            }
+        } else if t.starts_with('-') && !t.starts_with("--") {
+            match t[1..].find(|c| valued.contains(c)) {
+                Some(at) if t[1 + at..].starts_with(letter) => &t[2 + at..],
+                _ => continue,
+            }
+        } else {
+            continue;
+        };
+        let word = if attached.is_empty() {
+            args.get(i + 1)?
+        } else {
+            a
+        };
+        let name = if attached.is_empty() {
+            word.text.as_str()
+        } else {
+            attached
+        };
+        return (!word.dynamic && word.glob.is_none()).then(|| name.to_string());
+    }
+    None
+}
+
+/// Whether the repository this `git` command works on has the branch. Only the options that
+/// say where the repository is are passed on: a `-c` could make the hook run a program.
+fn branch_exists(globals: &[Word], cwd: Option<&Path>, name: &str) -> bool {
+    let mut at = vec![];
+    let mut i = 0;
+    while let Some(a) = globals.get(i) {
+        let t = a.text.as_str();
+        match t {
+            "-C" | "--git-dir" | "--work-tree" | "--namespace" => {
+                at.extend(globals[i..].iter().take(2).map(|w| w.text.as_str()));
+                i += 2;
+            }
+            "-c" | "--config-env" => i += 2,
+            _ => {
+                if ["--git-dir=", "--work-tree=", "--namespace="]
+                    .iter()
+                    .any(|p| t.starts_with(p))
+                {
+                    at.push(t);
+                }
+                i += 1;
+            }
+        }
+    }
+    // With the directory unknown, only an absolute `-C` says where to look.
+    let known = at
+        .windows(2)
+        .any(|w| w[0] == "-C" && Path::new(w[1]).is_absolute());
+    let Some(dir) = cwd.or(known.then(|| Path::new("/"))) else {
+        return false;
+    };
+    std::process::Command::new("git")
+        .current_dir(dir)
+        .args(&at)
+        .args(["rev-parse", "--verify", "--quiet"])
+        .arg(format!("refs/heads/{name}"))
+        .output()
+        .is_ok_and(|o| o.status.success())
 }
 
 /// `git checkout -- <paths>` and `git checkout .`; `<commit> -- <file>` is the way
@@ -1044,6 +1168,37 @@ mod tests {
         }
     }
 
+    /// Make the worktree a repository with a commit and the branches `main` and `old`.
+    fn repository(b: &Fixture) {
+        for args in [
+            &["init", "-q", "-b", "main"][..],
+            &[
+                "-c",
+                "user.name=t",
+                "-c",
+                "user.email=t@t",
+                "-c",
+                "commit.gpgsign=false",
+                "commit",
+                "-q",
+                "--no-verify",
+                "--allow-empty",
+                "-m",
+                "i",
+            ],
+            &["branch", "old"],
+        ] {
+            let ok = std::process::Command::new("git")
+                .arg("-C")
+                .arg(b.base.join("wt"))
+                .args(args)
+                .status()
+                .unwrap()
+                .success();
+            assert!(ok, "git {args:?}");
+        }
+    }
+
     fn refused(b: &Fixture, command: &str) -> String {
         check(command, &b.scope).unwrap_or_else(|| panic!("allowed: {command}"))
     }
@@ -1077,9 +1232,37 @@ mod tests {
             "git restore --source=HEAD~1 a.rs",
             "git restore --staged --worktree a.rs",
             "git restore -SW a.rs",
+            "git checkout -f",
+            "git checkout -f main",
+            "git checkout -qf main",
+            "git checkout --force main",
+            "git checkout -f -- a.rs",
+            "git checkout --force HEAD -- a.rs",
+            "git checkout -- -f",
+            "git switch -f main",
+            "git switch --force main",
+            "git switch -q --discard-changes main",
+            "git switch --discard main",
         ] {
             let why = refused(&b, c);
             assert!(why.contains(DISCARD), "{c}: {why}");
+        }
+        repository(&b);
+        let wt = b.base.join("wt").display().to_string();
+        for c in [
+            "git checkout -B old".to_string(),
+            "git checkout -Bold".into(),
+            "git checkout -qB main HEAD".into(),
+            "git switch -C old".into(),
+            "git switch -Cold HEAD".into(),
+            "git switch --force-create old".into(),
+            "git switch --force-create=old".into(),
+            "cd crates && git checkout -B old".into(),
+            format!("cd .. && git -C {wt} switch -C old"),
+            format!("cd $SOMEWHERE && git -C {wt} switch -C old"),
+        ] {
+            let why = refused(&b, &c);
+            assert!(why.contains(MOVE_BRANCH), "{c}: {why}");
         }
     }
 
@@ -1113,6 +1296,64 @@ mod tests {
             "grep -rn \"git stash clear\" docs",
             "echo git reset --hard",
             "ls # git reset --hard",
+            "git checkout -b new",
+            "git checkout -bfix",
+            "git checkout main",
+            "git checkout HEAD~1 -- -f",
+            "git checkout -b new -- -f",
+            "git switch main",
+            "git switch -c new",
+            "git switch -cfix",
+            "git switch --create new",
+            "git switch -",
+        ] {
+            allowed(&b, c);
+        }
+        repository(&b);
+        for c in [
+            "git checkout -B new",
+            "git checkout -Bnew HEAD",
+            "git switch -C new",
+            "git switch --force-create new",
+            "git checkout -b old-2",
+            "git checkout old",
+            "git switch old",
+            "git checkout -B \"$NAME\"",
+        ] {
+            allowed(&b, c);
+        }
+    }
+
+    #[test]
+    fn a_wrappers_option_value_is_not_the_command() {
+        let b = fixture();
+        for c in [
+            "timeout -s KILL 10 git push",
+            "timeout --signal KILL --kill-after 5s 10 git push",
+            "timeout -vs KILL 10 git push",
+            "timeout --signal=KILL 10 git push",
+            "timeout -sKILL 10 git push",
+            "nice -n 10 git push",
+            "env -u HOME git push",
+            "env -C crates git push",
+            "sudo -u nobody git push",
+            "stdbuf -o L git push",
+            "caffeinate -t 60 git push",
+            "exec -a name git push",
+            "env -i git push",
+            "env -S git push",
+            "nohup git push",
+            "nice git push",
+            "timeout --preserve-status 10 git push",
+        ] {
+            assert!(refused(&b, c).contains(PUSH), "{c}");
+        }
+        for c in [
+            "timeout -s KILL 10 git status",
+            "env -u PUSH git status",
+            "sudo -n git status",
+            "nice git status",
+            "env -u",
         ] {
             allowed(&b, c);
         }
