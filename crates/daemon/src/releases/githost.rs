@@ -62,6 +62,46 @@ fn g(dir: &Path, args: &[&str]) -> Result<String, String> {
     git::run(dir, args).map_err(|e| e.to_string())
 }
 
+/// Where a bump commit that is not on the base waits for its tag.
+const HELD: &str = "refs/mason/release/";
+
+fn held_ref(tag: &str) -> String {
+    format!("{HELD}{tag}")
+}
+
+/// Fetch the remote's base into a ref of MASON's own and return its sha; the local base when
+/// there is no remote.
+pub(crate) fn fetch_base(repo: &Repo) -> Result<String, String> {
+    let Some(r) = &repo.remote else {
+        let name = format!("refs/heads/{}", repo.base);
+        return g(&repo.path, &["rev-parse", "--verify", &name]).map(|s| s.trim().to_string());
+    };
+    g(
+        &repo.path,
+        &[
+            "fetch",
+            "--quiet",
+            r,
+            &format!("+refs/heads/{}:refs/mason/release-base", repo.base),
+        ],
+    )?;
+    g(
+        &repo.path,
+        &["rev-parse", "--verify", "refs/mason/release-base"],
+    )
+    .map(|s| s.trim().to_string())
+}
+
+/// The commits in `from..to`, leaving out MASON's own release commits.
+pub(crate) fn work_between(dir: &Path, from: &str, to: &str) -> Result<u64, String> {
+    let out = g(dir, &["log", "--format=%s", &format!("{from}..{to}")])?;
+    let own = |l: &str| l.starts_with("Release ") || l.starts_with("Revert release bump ");
+    Ok(out
+        .lines()
+        .filter(|l| !l.trim().is_empty() && !own(l))
+        .count() as u64)
+}
+
 impl GitHost {
     fn dir(&self) -> &Path {
         &self.repo.path
@@ -74,23 +114,7 @@ impl GitHost {
     /// Fetch the remote's base into a ref of MASON's own and return its sha; the local base
     /// when there is no remote.
     fn remote_head(&self) -> Result<String, String> {
-        let Some(r) = &self.repo.remote else {
-            return self.local_sha();
-        };
-        g(
-            self.dir(),
-            &[
-                "fetch",
-                "--quiet",
-                r,
-                &format!("+refs/heads/{0}:refs/mason/release-base", self.base()),
-            ],
-        )?;
-        g(
-            self.dir(),
-            &["rev-parse", "--verify", "refs/mason/release-base"],
-        )
-        .map(|s| s.trim().to_string())
+        fetch_base(&self.repo)
     }
 
     /// The file's exact text at `rev`: `Ok(None)` when git has no such file, an error when it is
@@ -208,6 +232,84 @@ impl GitHost {
             _ => vec![],
         };
         (train.version.files.clone(), build)
+    }
+
+    /// The bump commit of `parent`: `None` when the files already hold the build's values.
+    fn bump_commit(
+        &self,
+        train: &Train,
+        version: &str,
+        build: u64,
+        tag: &str,
+        parent: &str,
+    ) -> Result<Option<String>, String> {
+        let (vrules, brules) = Self::rules(train);
+        let mut files: BTreeMap<String, String> = BTreeMap::new();
+        for r in vrules.iter().chain(&brules) {
+            let t = self
+                .show_at(parent, &r.path)?
+                .ok_or_else(|| format!("{} is not on the base", r.path))?;
+            files.insert(r.path.clone(), t);
+            // A Cargo.toml's lockfile is written with it.
+            if r.path == "Cargo.toml" || r.path.ends_with("/Cargo.toml") {
+                let lock = format!("{}.lock", r.path.trim_end_matches(".toml"));
+                if let Some(t) = self.show_at(parent, &lock)? {
+                    files.insert(lock, t);
+                }
+            }
+        }
+        let mut changed = apply(&files, &vrules, version)?;
+        for (k, v) in &changed {
+            files.insert(k.clone(), v.clone());
+        }
+        let more = apply(&files, &brules, &build.to_string())?;
+        changed.extend(more);
+        // What did not change is not committed.
+        let mut unchanged = Vec::new();
+        for (k, v) in &changed {
+            if self.show_at(parent, k)?.as_deref() == Some(v.as_str()) {
+                unchanged.push(k.clone());
+            }
+        }
+        changed.retain(|k, _| !unchanged.contains(k));
+        if changed.is_empty() {
+            // Nothing to commit: the build is tagged on the parent itself.
+            return Ok(None);
+        }
+        let msg = format!(
+            "Release {tag}\n\nVersion {version}, build {build}. By MASON's release runner."
+        );
+        self.commit_files(parent, &changed, &msg).map(Some)
+    }
+
+    /// Put a bump commit that is not on the base where the remote has it (a draft can only
+    /// name a commit the remote has). The ref is neither a branch nor a tag, so it starts no
+    /// workflow, and it goes once the tag is out.
+    fn hold(&self, tag: &str, commit: &str) -> Result<(), String> {
+        let name = held_ref(tag);
+        g(self.dir(), &["update-ref", &name, commit])?;
+        if let Some(r) = &self.repo.remote {
+            g(
+                self.dir(),
+                &["push", "--quiet", "--force", r, &format!("{commit}:{name}")],
+            )
+            .map_err(|e| format!("the remote did not take the bump commit: {e}"))?;
+        }
+        Ok(())
+    }
+
+    /// Drop the ref [`GitHost::hold`] made for `tag`, if there is one. Best effort.
+    fn release_hold(&self, name: &str) {
+        if g(self.dir(), &["rev-parse", "--verify", "--quiet", name]).is_err() {
+            return;
+        }
+        if let Some(r) = &self.repo.remote {
+            if let Err(e) = g(self.dir(), &["push", "--quiet", r, &format!(":{name}")]) {
+                tracing::warn!("{name} is left on {r}: {e}");
+                return;
+            }
+        }
+        let _ = g(self.dir(), &["update-ref", "-d", name]);
     }
 
     /// The commit among `old..head` that is this build's bump.
@@ -349,45 +451,45 @@ impl Host for GitHost {
                     )
                 });
         }
-        let (vrules, brules) = Self::rules(train);
-        let mut files: BTreeMap<String, String> = BTreeMap::new();
-        for r in vrules.iter().chain(&brules) {
-            let t = self
-                .show_at(base_sha, &r.path)?
-                .ok_or_else(|| format!("{} is not on the base", r.path))?;
-            files.insert(r.path.clone(), t);
-            // A Cargo.toml's lockfile is written with it.
-            if r.path == "Cargo.toml" || r.path.ends_with("/Cargo.toml") {
-                let lock = format!("{}.lock", r.path.trim_end_matches(".toml"));
-                if let Some(t) = self.show_at(base_sha, &lock)? {
-                    files.insert(lock, t);
-                }
-            }
-        }
-        let mut changed = apply(&files, &vrules, version)?;
-        for (k, v) in &changed {
-            files.insert(k.clone(), v.clone());
-        }
-        let more = apply(&files, &brules, &build.to_string())?;
-        changed.extend(more);
-        // What did not change is not committed.
-        let mut unchanged = Vec::new();
-        for (k, v) in &changed {
-            if self.show_at(base_sha, k)?.as_deref() == Some(v.as_str()) {
-                unchanged.push(k.clone());
-            }
-        }
-        changed.retain(|k, _| !unchanged.contains(k));
-        if changed.is_empty() {
-            // Nothing to commit: the build is tagged on the base itself.
+        let Some(commit) = self.bump_commit(train, version, build, tag, base_sha)? else {
             return Ok(None);
-        }
-        let msg = format!(
-            "Release {tag}\n\nVersion {version}, build {build}. By MASON's release runner."
-        );
-        let commit = self.commit_files(base_sha, &changed, &msg)?;
+        };
         self.land(&commit, base_sha)?;
         Ok(Some(commit))
+    }
+
+    fn bump_pinned(
+        &self,
+        train: &Train,
+        version: &str,
+        build: u64,
+        tag: &str,
+        sha: &str,
+    ) -> Result<Option<String>, String> {
+        if train.branch_model == BranchModel::ReleaseBranch {
+            return Err("release-branch trains are not bumped by the runner yet".into());
+        }
+        let head = self.remote_head()?;
+        if head == sha {
+            match self.bump(train, version, build, tag, sha) {
+                // A landing got there between the look and the push: bump off the base.
+                Err(_) if self.remote_head()? != sha => {}
+                done => return done,
+            }
+        } else if let Some(done) = self.find_bump(sha, &head, tag) {
+            // A re-run after a crash finds its own bump already landed.
+            return Ok(Some(done));
+        }
+        let Some(commit) = self.bump_commit(train, version, build, tag, sha)? else {
+            return Ok(None);
+        };
+        self.hold(tag, &commit)?;
+        Ok(Some(commit))
+    }
+
+    fn on_remote_base(&self, sha: &str) -> Result<bool, String> {
+        let head = self.remote_head()?;
+        Ok(git::is_ancestor(self.dir(), sha, &head))
     }
 
     fn landed_since(&self, sha: &str) -> Result<Option<u64>, String> {
@@ -397,20 +499,26 @@ impl Host for GitHost {
         if head == sha {
             return Ok(Some(0));
         }
-        let out = g(
-            self.dir(),
-            &["log", "--format=%s", &format!("{sha}..{head}")],
-        )?;
-        let own = |l: &str| l.starts_with("Release ") || l.starts_with("Revert release bump ");
-        Ok(Some(
-            out.lines()
-                .filter(|l| !l.trim().is_empty() && !own(l))
-                .count() as u64,
-        ))
+        work_between(self.dir(), sha, &head).map(Some)
     }
 
     fn revert_bump(&self, commit: &str) -> Result<(), String> {
         let head = self.remote_head()?;
+        // A pinned build's bump that only its tag reached: there is nothing on the base.
+        if !git::is_ancestor(self.dir(), commit, &head) {
+            let held = g(
+                self.dir(),
+                &[
+                    "for-each-ref",
+                    "--format=%(refname)",
+                    "--points-at",
+                    commit,
+                    HELD,
+                ],
+            )?;
+            held.lines().for_each(|r| self.release_hold(r.trim()));
+            return Ok(());
+        }
         let parent = format!("{commit}^");
         let list = g(
             self.dir(),
@@ -481,6 +589,7 @@ impl Host for GitHost {
                 &["push", "--quiet", r, &format!("refs/tags/{tag}")],
             )?;
         }
+        self.release_hold(&held_ref(tag));
         Ok(())
     }
 

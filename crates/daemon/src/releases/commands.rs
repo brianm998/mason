@@ -95,6 +95,8 @@ pub struct Service {
     /// What `landed_since` answered for an automatic build's look, by (project, train): the
     /// sha asked about, when, and the answer. Keeps an idle queue from running git every tick.
     pub(crate) landed_cache: Mutex<BTreeMap<(u64, String), LandedLook>>,
+    /// What the `after_run` schedules last read (decision 3988).
+    pub after_run: crate::release_schedule::AfterState,
 }
 
 pub(super) fn lock<T>(m: &Mutex<T>) -> std::sync::MutexGuard<'_, T> {
@@ -384,6 +386,9 @@ pub struct StartReq {
     /// Who started it, as the record keeps it; `owner` when unset. Only MASON's own automatic
     /// builds set it (`release_schedule`): `from_json` never does, so no HTTP caller can.
     pub trigger: Option<String>,
+    /// The commit to build instead of the base's tip. Only the `after_run` schedule sets it
+    /// (decision 3988); `from_json` never does.
+    pub pinned: Option<String>,
 }
 
 impl StartReq {
@@ -402,6 +407,7 @@ impl StartReq {
             dry_run: v["dry_run"].as_bool().unwrap_or(false),
             ci_override: text("ci_override"),
             trigger: None,
+            pinned: None,
         }
     }
 }
@@ -419,6 +425,7 @@ pub fn start(d: &Arc<Daemon>, req: &StartReq) -> Out {
         trigger: req.trigger.clone().unwrap_or_else(|| "owner".into()),
         version: req.version.clone(),
         ci_override: req.ci_override.clone(),
+        pinned: req.pinned.clone(),
     };
     let w = world(d)?;
     let plan = c.runner.host.plan(&c.train, &w).map_err(|e| {
@@ -444,7 +451,26 @@ pub fn start(d: &Arc<Daemon>, req: &StartReq) -> Out {
         .ci_override
         .as_deref()
         .is_some_and(|s| !s.trim().is_empty());
-    if automatic && !overridden {
+    // A pinned commit whose own CI is not green never spends a number: the schedule asks
+    // again, and a newer green run moves it on (decision 3988).
+    if let Some(sha) = &req.pinned {
+        let short = &sha[..sha.len().min(10)];
+        let r = c
+            .runner
+            .host
+            .ci_reading(sha)
+            .map_err(|e| refuse(format!("cannot read CI on {short}: {e}")))?;
+        if r.pending {
+            return Err(refuse(format!("waiting: CI on {short} is {}", r.why)));
+        }
+        if r.ci != Ci::Green {
+            let what = if r.ci == Ci::Red { "red" } else { "unknown" };
+            return Err(refuse(format!(
+                "not started: CI on {short} is {what}{}",
+                ci_read::suffix(&r)
+            )));
+        }
+    } else if automatic && !overridden {
         if let Ok(sha) = c.runner.host.local_sha() {
             if let Ok(r) = c.runner.host.ci_reading(&sha) {
                 if r.pending {
@@ -457,7 +483,8 @@ pub fn start(d: &Arc<Daemon>, req: &StartReq) -> Out {
             }
         }
     }
-    if !req.allow_empty {
+    // The schedule has already asked what a pinned commit holds; the tip has no say in it.
+    if !req.allow_empty && req.pinned.is_none() {
         let newest = w
             .releases
             .values()
@@ -637,6 +664,7 @@ fn dry_run(c: &Ctx, job: &Job, plan: &mason_releases::Plan, w: &World) -> Value 
             local_sha,
             running: in_progress(w, job.project, &c.train.name),
             ci_override: job.ci_override.clone(),
+            pinned_on_base: None,
         })
     })();
     // Pending CI is not an error: the build waits for it (task 3060).
@@ -747,6 +775,7 @@ fn job_of(c: &Ctx, r: &BuildRecord, trigger: &str) -> Job {
         trigger: trigger.into(),
         version: None,
         ci_override: Some(r.ci_override.clone()).filter(|x| !x.is_empty()),
+        pinned: None,
     }
 }
 
@@ -824,6 +853,7 @@ pub fn retry(d: &Arc<Daemon>, id: &str, ci_override: Option<&str>) -> Out {
             let job = Job {
                 version: Some(version),
                 trigger: retry_trigger(why.as_deref()),
+                pinned: None,
                 ..job
             };
             let mut out = begin(d, &c, job, "retry").map_err(|mut refusal| {
@@ -1035,6 +1065,7 @@ pub fn clear_failed(d: &Arc<Daemon>, project: &str, train: Option<&str>) -> Out 
         trigger: "clear-failed".into(),
         version: None,
         ci_override: None,
+        pinned: None,
     };
     let _guard = c
         .runner

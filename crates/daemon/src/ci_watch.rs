@@ -816,7 +816,7 @@ pub(crate) fn source(p: &crate::config::ProjectCfg, what: &str) -> Result<(GitHu
 }
 
 /// [`source`] for the watch's own loop, whose requests are repeated: see [`Conditional`].
-fn watched(
+pub(crate) fn watched(
     p: &crate::config::ProjectCfg,
     what: &str,
     memory: &Arc<Memory>,
