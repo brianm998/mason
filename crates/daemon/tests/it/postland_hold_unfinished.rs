@@ -70,14 +70,6 @@ fn wait_for_hold(w: &W) {
     run_over(w);
 }
 
-fn outside(name: &str) -> std::path::PathBuf {
-    let nanos = std::time::SystemTime::now()
-        .duration_since(std::time::UNIX_EPOCH)
-        .unwrap()
-        .as_nanos();
-    std::env::temp_dir().join(format!("{name}-{}-{nanos}", std::process::id()))
-}
-
 fn assert_no_hold_and_no_fix(w: &W) {
     assert!(!held(w));
     assert!(w.d.store.postland_holds().unwrap().is_empty());
@@ -100,7 +92,7 @@ fn a_post_land_run_with_only_not_run_scripts_does_not_hold_admissions() {
 
     // A red naming no test, not cut at its limit, is run again and holds nothing either.
     let w = world_built(&toml(), &[("checks.sh", c.as_str())]);
-    let count = outside("nameless");
+    let count = outside_path("nameless");
     land(
         &w,
         "red naming nothing",
@@ -231,7 +223,7 @@ fn a_hold_whose_ci_jobs_are_skipped_on_the_base_lifts_by_a_suite_run() {
 fn a_canceled_fix_task_runs_the_lift_check_at_once() {
     let c = checks();
     let w = world_built(&toml(), &[("checks.sh", c.as_str())]);
-    let broken = outside("broken");
+    let broken = outside_path("broken");
     std::fs::write(&broken, "x").unwrap();
     land(
         &w,

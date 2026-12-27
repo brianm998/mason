@@ -18,5 +18,16 @@ plus about 25 min of exit scripts and split every red.
 ## Consequences
 
 A landing is run again after a restart that cut its run (a green rerun lifts the hold; a red one
-holds again, reusing the open fix task). A run that gave no result is not kept. Tasks that do not
-qualify still go through the batch path at `max_size = 4`.
+holds again, reusing the open fix task). Tasks that do not qualify still go through the batch path
+at `max_size = 4`.
+
+## Amended 2026-12-25 (task 3993, approved by the owner)
+
+Was: "A run that gave no result is not kept." On 2026-12-25 the suites of batches #2265 and #2266
+were never run after their landing for that reason.
+
+Now: the landings of a run that gave no result stay owed one. The run is made again with the next
+post-land run or at the next daemon start, up to three more times. After that the loss is noted on
+the batch and the suites the run picks are owed as debts by the landed tasks. A run cut by the
+daemon's own shutdown is not counted. When a run had both a range part and owed exit scripts, the
+range part alone decides: unrun scripts stay listed as owed anyway.

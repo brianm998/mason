@@ -54,7 +54,8 @@ fn call(
 
 // The comments sit above a table header, so they belong to no key a test sets or unsets:
 // unsetting a key removes that key's own comments.
-const EXTRA: &str = r#"tool_timeout_s = 900
+const EXTRA: &str = r#"diagnose = true
+tool_timeout_s = 900
 # keep this comment
 # trailing note
 [proposals]
