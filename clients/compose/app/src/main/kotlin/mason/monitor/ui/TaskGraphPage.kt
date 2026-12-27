@@ -50,6 +50,7 @@ import androidx.compose.ui.semantics.semantics
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
+import kotlin.math.roundToInt
 import mason.monitor.*
 import mason.v1.GraphNode
 import mason.v1.ProgressCell
@@ -338,7 +339,8 @@ internal fun TaskGraphCanvas(
     val theme = LocalTheme.current
     val g = remember(graph, size, vertical, theme.scale) { TaskGraphGeometry.of(graph, 1.0, vertical, theme.scale, size) }
     val shown = rememberGraphMotion(graph, g, model, motion)
-    Box(Modifier.size(g.canvasWidth.dp, g.canvasHeight.dp).testTag("graph:canvas")) {
+    GraphRelayAnimation(shown, shown.relay)
+    Box(Modifier.graphCanvasBox(shown, g).testTag("graph:canvas")) {
         if (labels) {
             TaskGraphHeadingCells(graph, g, model, openLanded, shown)
             TaskGraphBandCells(graph, g, motion = shown)
@@ -366,7 +368,7 @@ internal fun TaskGraphCanvas(
                     .background(if (g.bandGutter > 0) theme.text.copy(alpha = 0.7f) else theme.border).testTag("graph:band-rule:${b.priority}"))
             }
         }
-        TaskGraphEdges(graph, g, shown, Modifier.size(g.canvasWidth.dp, g.canvasHeight.dp).testTag("graph:edges"))
+        TaskGraphEdges(graph, g, shown, Modifier.graphCanvasBox(shown, g).testTag("graph:edges"))
         for (c in shown.cards()) {
             key(shown.generation, c.node.id) {
                 val leaving = c.leaving
@@ -377,7 +379,8 @@ internal fun TaskGraphCanvas(
                     // ModulateAlpha: an offscreen layer would cut off the badge, which sticks out of the card.
                     .graphicsLayer { this.alpha = alpha.value; compositingStrategy = CompositingStrategy.ModulateAlpha }
                     .let { if (leaving) it.clearAndSetSemantics {}.noInput() else it }) {
-                    TaskCard(TaskCardContent.of(c.node), size, model = model, node = c.node.takeUnless { leaving }, open = if (leaving) ({}) else open)
+                    TaskCard(TaskCardContent.of(c.node), size, model = model, node = c.node.takeUnless { leaving }, open = if (leaving) ({}) else open,
+                        resize = CardResize(Modifier.graphCardBox(shown, g), shown.lineFade))
                 }
             }
         }
@@ -450,8 +453,9 @@ fun TaskGraphPage(model: MonitorModel) {
     val density = LocalDensity.current.density
     val vertical = model.graphVertical
     val size = model.graphSize
-    LaunchedEffect(visit, g != null, vertical) {
-        if (g == null) return@LaunchedEffect
+    // The opening scroll is for the first view of a visit; a later rotate or size change keeps its place (#3766).
+    LaunchedEffect(visit, g != null) {
+        if (g == null || placed) return@LaunchedEffect
         val geo = TaskGraphGeometry.of(g, 1.0, vertical, theme.scale, size)
         val slot = g.openingSlot()
         if (vertical) {
@@ -462,7 +466,6 @@ fun TaskGraphPage(model: MonitorModel) {
             down.scrollTo(y.toInt())
             return@LaunchedEffect
         }
-        if (placed) return@LaunchedEffect
         placed = true
         if (restore > 0) {
             snapshotFlow { horizontal.maxValue }.first { it > 0 || restore == 0 }
@@ -480,6 +483,14 @@ fun TaskGraphPage(model: MonitorModel) {
     val filled = g != null && (g.nodes.isNotEmpty() || g.landed_count > 0)
     // Shared by the canvas and the pinned labels over it; a new visit starts with nothing to move from.
     val motion = remember(visit, filled) { GraphMotion() }
+    if (filled && g != null) {
+        val geo = remember(g, size, vertical, theme.scale) { TaskGraphGeometry.of(g, 1.0, vertical, theme.scale, size) }
+        rememberGraphMotion(g, geo, model, motion)
+        KeepAnchor(motion, geo,
+            viewport = { GPoint(horizontal.viewportSize / density.toDouble(), down.viewportSize / density.toDouble()) },
+            read = { GPoint(horizontal.value / density.toDouble(), down.value / density.toDouble()) },
+            write = { horizontal.scrollTo((it.x * density).roundToInt()); down.scrollTo((it.y * density).roundToInt()) })
+    }
     Column(Modifier.fillMaxSize().padding(theme.spacingLarge), verticalArrangement = Arrangement.spacedBy(theme.spacing)) {
         Row(Modifier.fillMaxWidth().testTag("graph:title-row"), verticalAlignment = androidx.compose.ui.Alignment.CenterVertically) {
             Text("Task graph", style = theme.title(), maxLines = 1, overflow = TextOverflow.Ellipsis, modifier = Modifier.weight(1f))

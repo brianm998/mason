@@ -557,7 +557,8 @@ struct TaskDetailPage: View {
             if ctl.stepSquares {
                 progressRow {
                     LiveProgress(live: model.progress.detail, fallback: r.progress) {
-                        ProgressCells(clock: model.live, cells: $0, slow: r.slow)
+                        ProgressCells(clock: model.live, cells: $0, slow: r.slow,
+                                      context: ProgressMotionContext(task: r.id, stamp: model.progress.detail.stamp))
                     }
                     if !r.typical.isEmpty { Text(r.typical).font(theme.small()).foregroundStyle(theme.muted) }
                 }
@@ -1000,6 +1001,8 @@ struct ProjectLandingCard: View {
     /// The phone: the batch's suites and CI sit behind a disclosure.
     var compact = false
     @Environment(\.theme) private var theme
+    @Environment(\.motion) private var motion
+    @State private var cardMotion = LandingMotionMemory<LandingCardKey>()
 
     /// The card's item for a task, or one made from the id alone (a member the items lack).
     private func item(_ task: UInt64) -> Mason_V1_TaskLanding {
@@ -1009,7 +1012,9 @@ struct ProjectLandingCard: View {
     }
 
     var body: some View {
-        VStack(alignment: .leading, spacing: theme.spacing) {
+        let key = LandingCardKey(card)
+        let animation = cardMotion.step(key, batch: 0, epoch: model.landingEpoch) { motion.move(count: key.moved(from: $0)) }
+        return VStack(alignment: .leading, spacing: theme.spacing) {
             HStack(alignment: .firstTextBaseline, spacing: theme.spacing) {
                 Text(card.project).font(theme.title())
                 Spacer(minLength: 0)
@@ -1061,6 +1066,7 @@ struct ProjectLandingCard: View {
                     .accessibilityIdentifier("landing-debts:\(card.project)")
             }
         }
+        .animation(animation, value: key)
     }
 
     @ViewBuilder private func batch(_ b: Mason_V1_BatchLine) -> some View {
@@ -1076,7 +1082,7 @@ struct ProjectLandingCard: View {
             if b.steps.isEmpty {
                 Text(LandingCardText.timing(b)).font(theme.small()).foregroundStyle(theme.muted)
             } else {
-                LandingStepStripView(batch: b, compact: compact)
+                LandingStepStripView(batch: b, compact: compact, epoch: model.landingEpoch)
             }
             ForEach(ConflictPlan.batchLines(b), id: \.self) { l in
                 LinkedText(model: model, text: l, font: theme.small(), color: theme.muted)

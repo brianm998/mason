@@ -442,7 +442,7 @@ pub fn run(
     if let Some(u) = &report.usage {
         crate::usage::record_snapshot(d, &p.account, u);
     }
-    if let StepEnd::Hold(reason) = &report.end {
+    if let Some(reason) = report.hold() {
         sess.ended_hold(d, reason);
     }
     sess.record(

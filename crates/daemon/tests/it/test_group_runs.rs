@@ -666,10 +666,15 @@ fn a_fast_test_that_passed_in_development_is_not_run_again_by_the_test_step() {
     assert_eq!(fx.develop_passes(), ["tests::quick"]);
     // Nothing else reads them: not the card of a red full run, not landing or debts.
     let names = ["tests::quick".to_string()];
+    let passed_on =
+        fx.d.store
+            .green_trees("scratch", &fx.family(), DEVELOP_KIND, 10)
+            .unwrap();
+    assert!(!passed_on.is_empty());
     assert!(fx
         .d
         .store
-        .green_rows_of("scratch", &names)
+        .green_rows_of("scratch", &names, &passed_on)
         .unwrap()
         .is_empty());
     let trees =

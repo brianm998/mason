@@ -78,7 +78,7 @@ private struct HomeLandingProject: View {
             }
 
             ForEach(project.batches.filter { !$0.steps.isEmpty }, id: \.id) { b in
-                LandingStepStripView(batch: b, compact: compact)
+                LandingStepStripView(batch: b, compact: compact, epoch: model.landingEpoch)
             }
 
             ForEach(Array(project.githubHeaders.enumerated()), id: \.offset) { _, g in
