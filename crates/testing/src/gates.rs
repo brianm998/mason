@@ -45,7 +45,8 @@ pub const OWN_RERUNS: usize = 5;
 /// Which of `failing` belong to the change: a test the base does not have (`base_names`, when
 /// known), or one whose module path has a segment equal to the stem of a file the change adds
 /// or edits (`crates/daemon/src/suites.rs` -> `suites`; `tests/it/a_b.rs` -> `a_b`). A name
-/// that matches neither is not the change's, and keeps the single rerun.
+/// that matches neither is not the change's, and keeps the single rerun. A name that says the
+/// test never ran ([`never_ran`]) is no failure, so it is not one of them (s901866).
 pub fn own_failing(
     failing: &[String],
     changed_files: &[String],
@@ -63,7 +64,40 @@ pub fn own_failing(
         .iter()
         .filter(|t| {
             let new = base_names.is_some_and(|b| !b.contains(t));
-            new || t.split("::").any(|seg| stems.contains(&seg))
+            !never_ran(t) && (new || t.split("::").any(|seg| stems.contains(&seg)))
+        })
+        .cloned()
+        .collect()
+}
+
+/// A runner's line for something it never started (`s12 (not run: out of time; ...)`,
+/// `NOT RUN s12 (...)`): neither a pass nor a failure.
+pub fn never_ran(name: &str) -> bool {
+    name.contains("(not run:") || name.starts_with("NOT RUN ")
+}
+
+/// [`own_failing`] for the exit-script runner. A script's line can carry a note after its id
+/// (`s12 (over 900 s)`), so it is compared by id: it is the change's only when the change adds or
+/// edits `scripts/exit/sN.sh`. A line that names no script (`select-exit-scripts`) is judged by
+/// [`own_failing`].
+pub fn own_failing_scripts(
+    failing: &[String],
+    changed_files: &[String],
+    base_names: Option<&[String]>,
+) -> Vec<String> {
+    let other = own_failing(failing, changed_files, base_names);
+    failing
+        .iter()
+        .filter(|t| {
+            let id = t.split_whitespace().next().unwrap_or("");
+            let script = id
+                .strip_prefix('s')
+                .is_some_and(|d| !d.is_empty() && d.bytes().all(|b| b.is_ascii_digit()));
+            if !script {
+                return other.contains(t);
+            }
+            let file = format!("scripts/exit/{id}.sh");
+            !never_ran(t) && changed_files.contains(&file)
         })
         .cloned()
         .collect()
@@ -431,6 +465,48 @@ pub fn quarantine_candidates(
 
 #[cfg(test)]
 mod tests {
+    fn strings(v: &[&str]) -> Vec<String> {
+        v.iter().map(|s| s.to_string()).collect()
+    }
+
+    #[test]
+    fn a_test_that_never_ran_is_not_the_changes_own_failure() {
+        let failing = strings(&[
+            "s90 (not run: out of time; run the check again to continue)",
+            "NOT RUN s91 (over 9 s)",
+            "added",
+        ]);
+        let base = strings(&["s90", "s91"]);
+        assert_eq!(
+            super::own_failing(&failing, &[], Some(&base)),
+            strings(&["added"])
+        );
+        let files = strings(&["scripts/exit/s90.sh"]);
+        assert!(super::own_failing_scripts(&failing[..1], &files, Some(&base)).is_empty());
+    }
+
+    #[test]
+    fn exit_scripts_are_own_by_id_only_when_the_change_touches_them() {
+        let failing = strings(&[
+            "s12 (over 900 s)",
+            "s13",
+            "s14 (over 900 s)",
+            "select-exit-scripts",
+        ]);
+        // s13 is old but not in the base run's names (the base ran a selection).
+        let base = strings(&["s12", "s14"]);
+        let files = strings(&["scripts/exit/s14.sh"]);
+        assert_eq!(
+            super::own_failing_scripts(&failing, &files, Some(&base)),
+            strings(&["s14 (over 900 s)", "select-exit-scripts"])
+        );
+        // The change's own script is own with no base names at all.
+        assert_eq!(
+            super::own_failing_scripts(&failing[2..3], &files, None),
+            strings(&["s14 (over 900 s)"])
+        );
+    }
+
     #[test]
     fn own_failing_takes_new_tests_and_tests_of_changed_files() {
         let f = |v: &[&str]| v.iter().map(|s| s.to_string()).collect::<Vec<_>>();
