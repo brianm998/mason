@@ -5083,6 +5083,19 @@ impl Store {
         })
     }
 
+    /// Count a post-land run of a landing that gave no result; the count so far (#3993).
+    pub fn count_postland_try(&self, project: &str, batch: u64) -> Result<u64, StoreError> {
+        let p = project.to_string();
+        self.write(move |c| {
+            c.query_row(
+                "UPDATE postland_pending SET tries = tries + 1
+                 WHERE project = ?1 AND batch = ?2 RETURNING tries",
+                params![p, batch as i64],
+                |r| r.get::<_, i64>(0).map(|n| n as u64),
+            )
+        })
+    }
+
     /// Landings still owed a post-land run: `(project, batch, commit)`, in landing order.
     pub fn postland_pending(&self) -> Result<Vec<(String, u64, String)>, StoreError> {
         self.read(|c| {

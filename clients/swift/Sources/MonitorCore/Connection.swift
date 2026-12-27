@@ -232,6 +232,7 @@ public final class MonitorConnection {
     public func sendSubscription() {
         var m = Mason_V1_ClientMessage()
         m.subscribe = Self.subscribe(for: model)
+        model.noteAwaited(m.subscribe.views)
         write(m)
     }
 

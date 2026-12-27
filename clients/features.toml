@@ -21,6 +21,15 @@ ios = "done"
 android = "todo"
 android_reason = "The reconnect schedule is shared, but the Daemon restarting text is not shown and a LAN daemon.json is not readable, so a changed port is found by discovery instead"
 
+[feature.view-loading-state]
+description = "A page or the sidebar whose view masond has not sent shows nothing for 1 s, then a spinner naming the page and project, and from 10 s the elapsed time and 'masond is slow to answer'; never a blank page or an empty-list text before the view arrives"
+swift = "done"
+compose = "todo"
+ios = "done"
+android = "todo"
+platform_reason = "The Compose task filed after #4213 takes over the same texts and thresholds"
+android_reason = "The Compose task filed after #4213 adds it to the shared module and the Android app"
+
 [feature.top-bar]
 description = "Back, forward, home; attention indicator; project filter; LLM usage; add task; mute"
 swift = "done"
