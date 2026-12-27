@@ -419,6 +419,8 @@ public struct ChatComposer: Equatable, Sendable {
     private var historyIndex: Int?
     private var recalled: String?
     private var nextId: UInt64 = 1
+    /// The draft holds text put back after a failed send; it outlives the dialog.
+    private(set) var holdsReturned = false
 
     public init() {}
 
@@ -430,7 +432,40 @@ public struct ChatComposer: Equatable, Sendable {
         let t = draft.trimmingCharacters(in: .whitespacesAndNewlines)
         guard !t.isEmpty else { return nil }
         draft = ""
+        holdsReturned = false
         return send(t, answers: nil, working: working)
+    }
+
+    /// Where the text put back ends, so that a later return goes after it and before the rest.
+    private var returned = ""
+
+    /// Put messages that did not go back in the draft, before what was typed since.
+    mutating func giveBack(_ texts: [String]) {
+        let t = texts.joined(separator: "\n\n")
+        guard !t.isEmpty else { return }
+        if holdsReturned, !returned.isEmpty, draft.hasPrefix(returned) {
+            let rest = draft.dropFirst(returned.count)
+            returned += "\n\n" + t
+            draft = returned + rest
+        } else {
+            draft = draft.isEmpty ? t : t + "\n\n" + draft
+            returned = t
+        }
+        holdsReturned = true
+        unfenced = nil
+        historyIndex = nil
+        recalled = nil
+    }
+
+    /// Queue a message there is no connection to send.
+    mutating func queue(_ text: String, answers: UInt64?) {
+        _ = send(text, answers: answers, working: true)
+    }
+
+    /// Empty the queue, handing back its texts in order.
+    mutating func takeQueued() -> [String] {
+        defer { queued = [] }
+        return queued.map(\.text)
     }
 
     /// An answer to a choices card (a click, or Other's text): sent now, or queued while a turn is
