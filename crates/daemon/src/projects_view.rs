@@ -345,7 +345,7 @@ fn ci_card(d: &Daemon, p: &crate::config::ProjectCfg) -> CiStatus {
     };
     // MASON's own full test (no CI run to read) keeps its warning on the run's row.
     if out.full_state.is_empty() {
-        let row = ctx.d.store.last_full_test(&p.id).ok().flatten();
+        let row = d.store.last_full_test(&p.id).ok().flatten();
         let said = row.as_ref().and_then(|r| {
             let at = r.note.find(crate::warnred::WARNING)?;
             Some((r, r.note[at..].to_string()))
