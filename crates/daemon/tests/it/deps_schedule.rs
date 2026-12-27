@@ -130,3 +130,134 @@ fn a_conflicted_group_task_is_filed_again_and_a_clean_one_is_left_alone() {
         !mason_landing::git::branch_exists(&s.repo, &branch)
     });
 }
+
+/// #4009: MASON's own `command`, `scripts/outdated.py`, on a small tree with every ecosystem and
+/// recorded registry answers, so no network.
+#[cfg(unix)]
+#[test]
+fn masons_own_list_command_prints_lines_the_schedule_accepts() {
+    let dir = tempfile::tempdir().unwrap();
+    let (tree, recorded) = (dir.path().join("tree"), dir.path().join("recorded"));
+    let put = |root: &std::path::Path, path: &str, text: &str| {
+        let at = root.join(path);
+        std::fs::create_dir_all(at.parent().unwrap()).unwrap();
+        std::fs::write(at, text).unwrap();
+    };
+    const INDEX: &str = "registry+https://github.com/rust-lang/crates.io-index";
+    put(
+        &tree,
+        "Cargo.lock",
+        &format!(
+            "version = 4\n\n[[package]]\nname = \"mine\"\nversion = \"0.1.0\"\ndependencies = [\n \"dep 1.0.0+spec-1\",\n \"mason-workspace-hack\",\n]\n\n\
+             [[package]]\nname = \"mason-workspace-hack\"\nversion = \"0.1.0\"\ndependencies = [\n \"hacked\",\n]\n\n\
+             [[package]]\nname = \"dep\"\nversion = \"1.0.0+spec-1\"\nsource = \"{INDEX}\"\ndependencies = [\n \"transitive\",\n]\n\n\
+             [[package]]\nname = \"dep\"\nversion = \"0.9.0\"\nsource = \"{INDEX}\"\n\n\
+             [[package]]\nname = \"hacked\"\nversion = \"1.0.0\"\nsource = \"{INDEX}\"\n\n\
+             [[package]]\nname = \"transitive\"\nversion = \"1.0.0\"\nsource = \"{INDEX}\"\n"
+        ),
+    );
+    put(
+        &tree,
+        "clients/swift/Package.resolved",
+        r#"{"pins":[{"identity":"swift-thing","location":"https://github.com/o/swift-thing.git","state":{"version":"1.0.0"}}],"version":3}"#,
+    );
+    put(
+        &tree,
+        "clients/compose/app/build.gradle.kts",
+        "plugins {\n    kotlin(\"jvm\") version \"2.1.0\"\n}\ndependencies {\n    implementation(\"g.h:lib:1.0.0\")\n    implementation(\"androidx.bom:managed\")\n}\n",
+    );
+    let sha = "0123456789abcdef0123456789abcdef01234567";
+    put(
+        &tree,
+        ".github/workflows/ci.yml",
+        &format!(
+            "steps:\n  - uses: o/act/sub@{sha} # v4.1.0\n  - uses: o/branch@{sha} # master\n  - uses: ./.github/actions/x\n"
+        ),
+    );
+
+    let date = "2026-01-02T03:04:05.123456+00:00";
+    let unix = "1767323045";
+    put(
+        &recorded,
+        "crates.io/api/v1/crates/dep/versions",
+        &format!(
+            r#"{{"versions":[{{"num":"1.0.1+spec-1","created_at":"{date}","yanked":false}},
+                {{"num":"1.0.2","created_at":"{date}","yanked":true}},
+                {{"num":"1.1.0-rc.1","created_at":"{date}","yanked":false}},
+                {{"num":"1.0.0+spec-1","created_at":"{date}","yanked":false}}]}}"#
+        ),
+    );
+    put(
+        &recorded,
+        "api.github.com/repos/o/swift-thing/releases",
+        r#"[{"tag_name":"1.1.0","published_at":"2026-01-02T03:04:05Z","html_url":"https://github.com/o/swift-thing/releases/tag/1.1.0"},
+            {"tag_name":"1.2.0","published_at":"2026-01-02T03:04:05Z","prerelease":true}]"#,
+    );
+    // A notes link outside the format's characters is left out, not the release.
+    put(
+        &recorded,
+        "api.github.com/repos/o/act/releases",
+        r#"[{"tag_name":"v4.2.0","published_at":"2026-01-02T03:04:05Z","html_url":"https://example.com/a b"}]"#,
+    );
+    // Not on Maven Central, found in the next repository.
+    put(
+        &recorded,
+        "repo1.maven.org/maven2/g/h/lib/maven-metadata.xml.404",
+        "",
+    );
+    let lib = "dl.google.com/dl/android/maven2/g/h/lib";
+    put(
+        &recorded,
+        &format!("{lib}/maven-metadata.xml"),
+        "<metadata><versioning><versions><version>1.0.0</version><version>1.0.3</version></versions></versioning></metadata>",
+    );
+    put(
+        &recorded,
+        &format!("{lib}/1.0.3/lib-1.0.3.pom"),
+        "Fri, 02 Jan 2026 03:04:05 GMT",
+    );
+    let plugin = "repo1.maven.org/maven2/org/jetbrains/kotlin/jvm/org.jetbrains.kotlin.jvm.gradle.plugin";
+    put(
+        &recorded,
+        &format!("{plugin}/maven-metadata.xml"),
+        "<version>2.1.0</version>",
+    );
+
+    let script =
+        std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("../../scripts/outdated.py");
+    let list = || {
+        std::process::Command::new("python3")
+            .arg("-I")
+            .arg(&script)
+            .arg("--recorded")
+            .arg(&recorded)
+            .current_dir(&tree)
+            .output()
+            .expect("python3 runs")
+    };
+    let out = list();
+    let said = String::from_utf8_lossy(&out.stderr).into_owned();
+    assert!(out.status.success(), "{said}");
+    let printed = String::from_utf8(out.stdout).unwrap();
+    assert_eq!(
+        printed.lines().collect::<Vec<_>>(),
+        [
+            format!("cargo\tdep\t1.0.0\t1.0.1\t{unix}\thttps://crates.io/crates/dep/1.0.1"),
+            format!("swift\tswift-thing\t1.0.0\t1.1.0\t{unix}\thttps://github.com/o/swift-thing/releases/tag/1.1.0"),
+            format!("gradle\tg.h:lib\t1.0.0\t1.0.3\t{unix}\thttps://maven.google.com/web/index.html#g.h:lib:1.0.3"),
+            format!("github-actions\to/act\tv4.1.0\tv4.2.0\t{unix}\t"),
+        ],
+        "{said}"
+    );
+    assert!(said.contains("notes link"), "{said}");
+    assert!(said.contains("o/branch: the version 'master'"), "{said}");
+    let accepted = mason_core::deps::parse_lines(&printed).unwrap();
+    assert_eq!(accepted.len(), 4);
+    assert_eq!(mason_core::deps::propose(&accepted, u64::MAX, 0).len(), 4);
+
+    // A registry that does not answer fails the whole list: nothing is printed.
+    std::fs::remove_file(recorded.join("api.github.com/repos/o/act/releases")).unwrap();
+    let out = list();
+    assert!(!out.status.success());
+    assert!(out.stdout.is_empty(), "{:?}", out.stdout);
+}
