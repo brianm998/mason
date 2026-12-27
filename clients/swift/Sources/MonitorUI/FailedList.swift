@@ -53,7 +53,11 @@ struct FailedList: View {
                 Text(c).font(theme.body()).foregroundStyle(theme.muted)
                     .accessibilityIdentifier("section-count:failed")
             }
-            if items.isEmpty { Text("Nothing here.").font(theme.body()).foregroundStyle(theme.muted) }
+            if model.home == nil {
+                ViewLoadingView(model: model, page: .home, name: MonitorModel.sectionTitle("failed"))
+            } else if items.isEmpty {
+                Text("Nothing here.").font(theme.body()).foregroundStyle(theme.muted)
+            }
             VStack(alignment: .leading, spacing: theme.spacingLarge) {
                 FailedQuestions(model: model, items: items, compact: compact)
             }

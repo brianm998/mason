@@ -11,8 +11,12 @@ use serde_json::{json, Value};
 use std::sync::Arc;
 
 fn world() -> (Scratch, Arc<Daemon>) {
+    world_with("")
+}
+
+fn world_with(extra: &str) -> (Scratch, Arc<Daemon>) {
     let s = Scratch::new("true", json!({"steps": {}}));
-    s.write_project("scratch", "true", "");
+    s.write_project("scratch", "true", extra);
     let d = s.start();
     // Nothing runs by itself: the test drives the state.
     mason_daemon::attention::pause(&d, "", "claims", "test", 3600).unwrap();
@@ -117,9 +121,11 @@ fn the_retry_waits_until_the_blocker_lands_and_keeps_its_note() {
 
 #[test]
 fn a_canceled_blocker_ends_the_wait_without_the_retry() {
-    let (_s, d) = world();
+    // Recovery is on, with no retry from develop left that a session without a verdict could make.
+    let (_s, d) = world_with("diagnose = true");
     let b = file(&d, "blocker");
     let a = file(&d, "waiter");
+    spend_ladder(&d, a);
     fail(&d, a);
     diagnose::apply_args_by(&d, a.0, "compound", &option(b), Some(Actor::Owner)).unwrap();
     d.emit(EventKind::Canceled {

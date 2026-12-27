@@ -41,6 +41,7 @@ struct TestGroupsSection: View {
             } else {
                 ForEach(draft.rows) { row in card(row, draft: draft, saved: saved, canEdit: canEdit) }
                 note(TestGroups.nightlyReason)
+                note(draft.landingText)
                 if !saved.groups.isEmpty {
                     if dirty { note(TestGroups.countsText) }
                     Text(saved.unmeasuredText).font(theme.body()).foregroundStyle(theme.muted)
@@ -139,6 +140,7 @@ struct TestGroupsSection: View {
                 Text("Runs in").font(theme.body())
                 step("Develop", field(id, \.develop, row), "develop", id: id, enabled: canEdit)
                 step("Testing", field(id, \.testing, row), "testing", id: id, enabled: canEdit)
+                step("Landing", field(id, \.landing, row), "landing", id: id, enabled: canEdit)
                 step("Nightly", .constant(true), "nightly", id: id, enabled: false)
             }
             // Label and control on one line, else the control under it; both start at the left edge.

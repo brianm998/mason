@@ -195,7 +195,7 @@ fn alerts(w: &W) -> Vec<(String, String, String)> {
 
 #[test]
 fn a_red_full_run_with_open_fix_tasks_reads_fixing_and_starts_no_diagnosis() {
-    let w = still(NIGHTLY);
+    let w = still(&format!("diagnose = true\n{NIGHTLY}"));
     full_run(&w, 500, "green");
     full_run(&w, 1_000, "red");
     let t = fix_task(&w, "suite red");
@@ -258,7 +258,7 @@ fn a_base_card_that_waits_for_the_owner_raises_one_alert() {
 
 #[test]
 fn a_spent_daily_limit_with_nobody_on_the_red_base_raises_one_alert() {
-    let w = still("");
+    let w = still("diagnose = true\n");
     std::fs::write(
         w.d.cfg.config_dir.join("daemon.toml"),
         "[diagnose]\nproblems_per_day = 1\n",
