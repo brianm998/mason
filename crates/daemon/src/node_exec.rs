@@ -299,6 +299,13 @@ pub fn ran_on(name: &str, arch: &str, secs: u64) -> String {
     format!("ran on node {name}{arch}, {took}")
 }
 
+/// The node's name in the text [`ran_on`] makes; `None` for any other text.
+pub fn node_in(ran_on: &str) -> Option<&str> {
+    let rest = ran_on.strip_prefix("ran on node ")?;
+    let (at, _took) = rest.rsplit_once(", ")?;
+    Some(at.split_once(" (").map_or(at, |(name, _)| name))
+}
+
 /// What a failure of a job's `origin/<base>` says, wherever it is reported. It is how such a
 /// failure is told from other ones ([`is_base_failure`]).
 const NOT_SET: &str = " not set on node ";
@@ -2223,6 +2230,9 @@ mod tests {
             "ran on node studio (arm64), 3 min"
         );
         assert_eq!(ran_on("studio", "", 100), "ran on node studio, 2 min");
+        assert_eq!(node_in(&ran_on("studio", "arm64", 12)), Some("studio"));
+        assert_eq!(node_in(&ran_on("studio", "", 100)), Some("studio"));
+        assert_eq!(node_in("ran on GitHub (ubuntu-latest), run u"), None);
     }
 
     fn answer(paths: &[&str]) -> Value {

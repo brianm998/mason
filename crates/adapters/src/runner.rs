@@ -271,9 +271,29 @@ pub struct StepReport {
     pub warnings: Vec<String>,
     /// The model the session last reported running, when it did (task 3794).
     pub model: Option<String>,
+    /// Set when the session ended badly after its submission was accepted: the step ends
+    /// as accepted all the same (task 3997).
+    pub after_accept: Option<AfterAccept>,
+}
+
+/// How a session ended after its submission had been accepted.
+#[derive(Clone, Debug, PartialEq)]
+pub struct AfterAccept {
+    /// For the log and the step's message.
+    pub how: String,
+    /// The provider hold the end stands for, if it is one: the account is still held.
+    pub hold: Option<HoldReason>,
 }
 
 impl StepReport {
+    /// The provider hold this session ran into, whether or not its work was accepted.
+    pub fn hold(&self) -> Option<&HoldReason> {
+        match &self.end {
+            StepEnd::Hold(reason) => Some(reason),
+            _ => self.after_accept.as_ref()?.hold.as_ref(),
+        }
+    }
+
     /// A report that says only how a session ended: for one whose result was kept on disk
     /// across a restart, where the session itself is not followed again.
     pub fn ended(end: StepEnd, proposals: Vec<Value>) -> StepReport {
@@ -286,6 +306,7 @@ impl StepReport {
 
     fn empty() -> StepReport {
         StepReport {
+            after_accept: None,
             end: StepEnd::Failed(FailReason::NoResult { nudges: 0 }),
             session_id: None,
             tokens: TokenTotals::default(),
@@ -537,6 +558,14 @@ impl<'a> StepRunner<'a> {
             r.rejections = st.rejections;
             r.progress = st.progress.clone();
             r.proposals = st.proposals.clone();
+            // What the contract accepted stays accepted, however the session ended after it.
+            let outcome = match st.accepted.as_ref().and_then(|_| after_accept(&outcome)) {
+                Some(end) => {
+                    r.after_accept = Some(end);
+                    Outcome::Accepted
+                }
+                None => outcome,
+            };
             match outcome {
                 Outcome::Accepted => {
                     let (tool, submission) = st.accepted.unwrap_or_default_pair();
@@ -610,6 +639,42 @@ impl<'a> StepRunner<'a> {
             }
         }
     }
+}
+
+/// `Some` for an end that would lose work already accepted. A host's refusal is not one: it
+/// outranks anything the agent submitted.
+fn after_accept(end: &Outcome) -> Option<AfterAccept> {
+    let (how, hold) = match end {
+        Outcome::Timeout => ("it ran out of time".to_string(), None),
+        Outcome::Crash { detail } => (format!("the agent crashed: {detail}"), None),
+        Outcome::HostLost { detail } => (format!("its host was lost: {detail}"), None),
+        Outcome::UsageLimit { resets_at } => (
+            "it hit a usage limit".to_string(),
+            Some(HoldReason::UsageLimit {
+                resets_at: resets_at.clone(),
+            }),
+        ),
+        Outcome::ProviderDown { detail } => (
+            format!("the provider was down: {detail}"),
+            Some(HoldReason::ProviderDown {
+                detail: detail.clone(),
+            }),
+        ),
+        Outcome::NotLoggedIn { detail } => (
+            format!("the agent was not logged in: {detail}"),
+            Some(HoldReason::NotLoggedIn {
+                detail: detail.clone(),
+            }),
+        ),
+        Outcome::CreditsExhausted { detail } => (
+            format!("the credits ran out: {detail}"),
+            Some(HoldReason::CreditsExhausted {
+                detail: detail.clone(),
+            }),
+        ),
+        Outcome::Accepted | Outcome::NoResult | Outcome::HostRefusal { .. } => return None,
+    };
+    Some(AfterAccept { how, hold })
 }
 
 trait OrDefaultPair {

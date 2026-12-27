@@ -225,13 +225,15 @@ pub fn is_capacity_wait(on: &str, recorded: Option<&str>) -> bool {
 /// (the ledger `wait_by_class` totals), oldest first. A wait ends at its `WaitEnded`, at the next
 /// wait of the task, or when a new run of the step starts (`run_starts`: a retry drops the wait
 /// without an event of its own); one still open counts up to `now`. `from` is when the task
-/// entered its state: no wait outlives a change of state.
+/// entered its state: no wait outlives a change of state. `down(a, b)` is the part of `[a, b]`
+/// masond did not run; it is not counted, as the step's own time already leaves it out.
 pub fn capacity_wait_ms(
     events: &[Event],
     task: TaskId,
     run_starts: &[u64],
     from: u64,
     now: u64,
+    down: &dyn Fn(u64, u64) -> u64,
 ) -> u64 {
     let mut total = 0u64;
     // The start of the open wait, when it is a capacity wait.
@@ -242,7 +244,8 @@ pub fn capacity_wait_ms(
             .copied()
             .filter(|s| *s > since)
             .fold(end.min(now), u64::min);
-        end.saturating_sub(since.max(from))
+        let since = since.max(from);
+        end.saturating_sub(since).saturating_sub(down(since, end))
     };
     for e in events {
         let (t, next) = match &e.kind {
@@ -584,28 +587,6 @@ fn saturated_pool(x: &Facts, l: &Limits, slow: &[&(u64, String, u64)]) -> bool {
         })
 }
 
-/// The first symptom that makes a high load reading worth a finding (stage s2397, decision 2172).
-fn load_symptom(x: &Facts, l: &Limits) -> Option<String> {
-    if x.queued > 0
-        && x.free_slots
-        && x.running == 0
-        && !x.paused
-        && x.queued_oldest_ms > l.queue_idle_ms
-    {
-        return Some("work is queued, slots are free and nothing started".into());
-    }
-    if x.slot_waits.iter().any(|(_, _, ms)| *ms > l.slot_wait_ms) {
-        return Some("tasks wait long for a slot".into());
-    }
-    if x.cpu_gate_held_ms >= l.cpu_gate_ms {
-        return Some("the CPU gate has held work back".into());
-    }
-    if x.late_loops >= l.late_loops {
-        return Some("the event loop woke late repeatedly".into());
-    }
-    None
-}
-
 pub fn judge(x: &Facts, l: &Limits) -> Vec<Finding> {
     let mut out = vec![];
     // stuck
@@ -712,23 +693,43 @@ pub fn judge(x: &Facts, l: &Limits) -> Vec<Finding> {
                         ev,
                     ));
                 } else if *ms > l.aged_wait_ms {
+                    // Progressing holders do not hide a wait past a bound: the note names it
+                    // (decision 3980). Position is at most depth, so the whole-queue bound is
+                    // the larger one and is named first.
+                    let passed: Vec<String> = [("whole-queue", queue_bound), ("position", bound)]
+                        .into_iter()
+                        .filter_map(|(name, b)| {
+                            let b = b.filter(|b| *ms > *b)?;
+                            Some(format!("the {name} bound {} min", mins(b)))
+                        })
+                        .collect();
+                    let mut summary = format!(
+                        "#{} has waited {} min for {what}; holders are progressing",
+                        t.id,
+                        mins(*ms)
+                    );
+                    if !passed.is_empty() {
+                        summary += &format!(", and that is past {}", passed.join(" and "));
+                    }
+                    let mut ev = vec![format!("#{} is {}; the wait is `{what}`", t.id, t.state)];
+                    if let Some(b) = queue_bound {
+                        ev.push(format!("whole-queue bound {} min", mins(b)));
+                    }
+                    if let Some(h) = t.holders.as_ref().filter(|h| !h.check) {
+                        ev.push(format!(
+                            "position {} of {} in line, longest holder run {} min, newest grant {} min ago",
+                            h.position,
+                            h.queue_depth,
+                            mins(h.run_ms),
+                            mins(h.last_grant_ms),
+                        ));
+                    }
                     out.push(f(
                         format!("stuck:aged-wait:{}", t.id),
                         "stuck",
                         Severity::Note,
-                        format!(
-                            "#{} has waited {} min for {what}; holders are progressing",
-                            t.id,
-                            mins(*ms)
-                        ),
-                        {
-                            let mut ev =
-                                vec![format!("#{} is {}; the wait is `{what}`", t.id, t.state)];
-                            if let Some(b) = queue_bound {
-                                ev.push(format!("whole-queue bound {} min", mins(b)));
-                            }
-                            ev
-                        },
+                        summary,
+                        ev,
                     ));
                 }
                 continue;
@@ -1049,14 +1050,15 @@ pub fn judge(x: &Facts, l: &Limits) -> Vec<Finding> {
     }
     // An assumed-busy reading is a placeholder, not a measurement: no finding.
     if let Some(p) = x.load_pct.filter(|p| !x.load_assumed && *p >= l.load_pct) {
-        // A high reading alone is expected during batches (stage s2397, decision 2172).
-        if let Some(sym) = load_symptom(x, l) {
+        // A high reading alone is expected during batches: only a task waiting for a
+        // slot makes it worth a finding (stage s4127, decision 3878).
+        if !slow.is_empty() {
             let summary = format!("the machine is at {p}% load");
             let mut evidence = match x.load_source {
                 Some(src) => vec![format!("CPU reading from {src}")],
                 None => vec![],
             };
-            evidence.push(format!("with {sym}"));
+            evidence.push("with tasks wait long for a slot".into());
             out.push(f(
                 "overloaded:load".into(),
                 "overloaded",
@@ -1606,7 +1608,7 @@ mod tests {
             start(400, task, "test-suite", ""),
         ];
         assert_eq!(
-            capacity_wait_ms(&events, task, &[100, 330], 100, 407),
+            capacity_wait_ms(&events, task, &[100, 330], 100, 407, &|_, _| 0),
             30 + 10 + 5 + 20 + 7
         );
     }
@@ -2512,6 +2514,54 @@ mod tests {
     }
 
     #[test]
+    fn an_aged_wait_past_a_bound_names_it() {
+        // One waiter, newest grant 10 min ago, depth 19.
+        let at = |position: u32, run: u64, wait: u64| {
+            let h = holder_fact(
+                &[100 * H - 10 * MIN, 100 * H - run],
+                100 * H,
+                19,
+                position,
+                false,
+            );
+            let x = Facts {
+                tasks: vec![waiter(4056, wait, h)],
+                ..Default::default()
+            };
+            let mut f = judge(&x, &l());
+            assert_eq!(keys(&f), ["stuck:aged-wait:4056"]);
+            assert_eq!(f[0].severity, Severity::Note);
+            f.remove(0)
+        };
+        // #4056: 8th in line, waited 894 min, whole-queue bound 19 x 29.1 min = 553 min.
+        let f = at(8, 29 * MIN + 7_000, 894 * MIN);
+        assert!(
+            f.summary.contains("past the whole-queue bound 553 min"),
+            "{}",
+            f.summary
+        );
+        assert!(f
+            .evidence
+            .iter()
+            .any(|e| e
+                == "position 8 of 19 in line, longest holder run 29 min, newest grant 10 min ago"));
+        // Past position 8 x 50 min = 400 min, under the queue's 950 min.
+        let f = at(8, 50 * MIN, 500 * MIN);
+        assert!(
+            f.summary.ends_with("past the position bound 400 min"),
+            "{}",
+            f.summary
+        );
+        // Under both bounds (19th of 19 at 50 min is 950 min).
+        let f = at(19, 50 * MIN, 500 * MIN);
+        assert!(
+            f.summary.ends_with("holders are progressing"),
+            "{}",
+            f.summary
+        );
+    }
+
+    #[test]
     fn check_holders_give_no_run_length_bound() {
         let at = |grant: u64, wait: u64| {
             let h = holder_fact(
@@ -2531,6 +2581,8 @@ mod tests {
         let f = at(MIN, 747 * MIN);
         assert_eq!(keys(&f), ["stuck:aged-wait:7"]);
         assert_eq!(f[0].severity, Severity::Note);
+        assert!(!f[0].summary.contains("past"), "{}", f[0].summary);
+        assert!(!f[0].evidence.iter().any(|e| e.contains("bound")));
         // No grant for 3 h: the quiet branch still fires.
         assert_eq!(keys(&at(3 * H, 4 * H)), ["stuck:wait:7"]);
     }
@@ -2639,40 +2691,62 @@ mod tests {
         assert!(judge(&x, &l()).is_empty());
     }
 
-    #[test]
-    fn each_symptom_with_load_raises_it() {
-        let base = || Facts {
+    fn busy() -> Facts {
+        Facts {
             load_pct: Some(100),
             load_source: Some("loadavg"),
             ..Default::default()
+        }
+    }
+
+    #[test]
+    fn a_slot_wait_with_load_raises_it() {
+        let x = Facts {
+            slot_waits: vec![(3, "compile".into(), H)],
+            ..busy()
         };
+        let v = judge(&x, &l());
+        let f = v.iter().find(|f| f.key == "overloaded:load").unwrap();
+        assert!(f.evidence.iter().any(|e| e.contains("loadavg")));
+        assert!(f
+            .evidence
+            .iter()
+            .any(|e| e == "with tasks wait long for a slot"));
+    }
+
+    #[test]
+    fn each_load_without_a_waiting_task_is_silent() {
         let cases = [
             Facts {
-                slot_waits: vec![(3, "compile".into(), H)],
-                ..base()
-            },
-            Facts {
                 cpu_gate_held_ms: H,
-                ..base()
+                ..busy()
             },
             Facts {
                 late_loops: 3,
-                ..base()
+                ..busy()
             },
             Facts {
                 queued: 2,
                 free_slots: true,
                 running: 0,
                 queued_oldest_ms: H,
-                ..base()
+                ..busy()
             },
         ];
         for x in cases {
-            let v = judge(&x, &l());
-            let f = v.iter().find(|f| f.key == "overloaded:load").unwrap();
-            assert!(f.evidence.iter().any(|e| e.contains("loadavg")));
-            assert!(f.evidence.iter().any(|e| e.starts_with("with ")));
+            let found = keys(&judge(&x, &l()));
+            assert!(!found.is_empty(), "the symptom keeps its own finding");
+            assert!(!found.contains(&"overloaded:load".to_string()), "{found:?}");
         }
+    }
+
+    #[test]
+    fn a_slot_wait_at_the_limit_does_not_raise_load() {
+        let x = Facts {
+            slot_waits: vec![(3, "compile".into(), l().slot_wait_ms)],
+            ..busy()
+        };
+        assert!(judge(&x, &l()).is_empty());
     }
 
     #[test]

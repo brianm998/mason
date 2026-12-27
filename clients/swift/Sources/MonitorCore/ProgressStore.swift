@@ -4,6 +4,17 @@ import Foundation
 import MasonProtocol
 import Observation
 
+/// Which connection and project the view carrying a task's cells was for: a change of it is a
+/// new list, whose values no bar animates to.
+public struct ProgressStamp: Equatable, Sendable {
+    public var welcome: UInt64
+    public var project: String
+    public init(welcome: UInt64 = 0, project: String = "") {
+        self.welcome = welcome
+        self.project = project
+    }
+}
+
 /// One task's live progress cells, observed apart from the model: a progress message for the task
 /// redraws the views that watch this object and nothing else. `nil` means "no live update since
 /// the last view": the view's own cells are the truth.
@@ -11,7 +22,13 @@ import Observation
 @Observable
 public final class TaskProgress {
     public var cells: [ProgressCell]?
+    public private(set) var stamp = ProgressStamp()
     public init() {}
+
+    /// An equal stamp is not written, so it redraws nothing.
+    func note(_ new: ProgressStamp) {
+        if stamp != new { stamp = new }
+    }
 }
 
 /// Live progress, keyed by task id and kept out of `sidebar` and `taskDetail`, so a StepProgress
@@ -24,12 +41,23 @@ public final class ProgressStore {
     /// clears only its own.
     public let detail = TaskProgress()
 
+    /// The stamp of the sidebar on show.
+    private var stamp = ProgressStamp()
+
     public init() {}
+
+    /// A sidebar is shown: every row's entry takes its stamp.
+    func note(_ new: ProgressStamp) {
+        guard stamp != new else { return }
+        stamp = new
+        for e in perTask.values { e.note(new) }
+    }
 
     /// The observable entry for a sidebar row (made on first ask).
     public func entry(_ id: UInt64) -> TaskProgress {
         if let e = perTask[id] { return e }
         let e = TaskProgress()
+        e.note(stamp)
         perTask[id] = e
         return e
     }

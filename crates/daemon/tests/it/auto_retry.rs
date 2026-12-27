@@ -85,6 +85,7 @@ fn failed_outside(d: &Arc<mason_daemon::Daemon>, t: TaskId) -> bool {
 #[test]
 fn an_outside_failure_is_retried_twice_and_the_third_stays_failed() {
     let s = Scratch::new("test -f hello.txt", happy_script());
+    s.write_project("scratch", "test -f hello.txt", "diagnose = true");
     hook(&s, true);
     let d = start(&s);
     let t = file_task_ladder_spent(&d, "Push is rejected");
@@ -140,6 +141,7 @@ fn an_outside_failure_is_retried_twice_and_the_third_stays_failed() {
 #[test]
 fn an_outside_failure_that_clears_lands_after_one_automatic_retry() {
     let s = Scratch::new("test -f hello.txt", happy_script());
+    s.write_project("scratch", "test -f hello.txt", "diagnose = true");
     hook(&s, true);
     let d = start(&s);
     let t = file_task(&d, "Push is rejected once");
@@ -167,6 +169,7 @@ fn an_outside_failure_that_clears_lands_after_one_automatic_retry() {
 fn a_failure_about_the_code_is_never_retried() {
     // Tests that always fail: the task fails after its rounds, about the code.
     let s = Scratch::new("false", happy_script());
+    s.write_project("scratch", "false", "diagnose = true");
     let d = start(&s);
     // Fallback retries from develop also emit Retried { auto: true }. Spend only
     // those retries so every such event would count against the policy under test.
@@ -195,6 +198,7 @@ fn a_failure_about_the_code_is_never_retried() {
 #[test]
 fn three_tasks_failing_the_same_way_raise_one_alert() {
     let s = Scratch::new("test -f hello.txt", unique_script());
+    s.write_project("scratch", "test -f hello.txt", "diagnose = true");
     hook(&s, true);
     let d = start(&s);
     let ts: Vec<TaskId> = (0..3)

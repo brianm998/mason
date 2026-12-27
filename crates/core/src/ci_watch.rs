@@ -27,7 +27,9 @@
 //!   a commit at or after the landing). The same run is never filed twice.
 //! - **Dedupe and caps.** Nothing is filed while an open task or issue names the job; with
 //!   `max_open_auto` auto-filed tasks open, a red is filed `proposed`.
-//! - **Excluded workflows** keep their baseline but are never filed and never freeze.
+//! - **Excluded workflows** keep their baseline but are never filed, never freeze and do not
+//!   colour the project card. One that fails [`EXCLUDED_RED_RUNS`] finished runs in a row is
+//!   named in the watch's status.
 
 use std::collections::{BTreeMap, BTreeSet};
 
@@ -36,7 +38,7 @@ use std::collections::{BTreeMap, BTreeSet};
 pub struct Rules {
     /// Workflows to watch (run name or workflow file name); empty means all.
     pub workflows: Vec<String>,
-    /// Workflows kept for their baseline but never filed.
+    /// Workflows that are no gate: kept for their baseline, never filed, left off the card.
     pub exclude: Vec<String>,
     /// `workflow` (every job in it) or `workflow/job`.
     pub gate: Option<String>,
@@ -74,6 +76,36 @@ impl Rules {
             },
         }
     }
+}
+
+/// Failed finished runs in a row after which an excluded workflow is named (task 3819).
+pub const EXCLUDED_RED_RUNS: usize = 5;
+
+/// The excluded workflows whose last [`EXCLUDED_RED_RUNS`] finished runs all failed. A run
+/// that ended otherwise (cancelled by a newer push, skipped) says nothing and is passed over.
+pub fn excluded_failing(rules: &Rules, runs: &[RunRec]) -> Vec<String> {
+    let failed = |w: &str| {
+        let mut verdicts: Vec<(u64, u64, bool)> = runs
+            .iter()
+            .filter(|r| r.workflow == w)
+            .filter_map(|r| {
+                let red = match r.conclusion.as_deref()? {
+                    "success" => false,
+                    "failure" | "timed_out" | "startup_failure" => true,
+                    _ => return None,
+                };
+                Some((r.created_ms, r.id, red))
+            })
+            .collect();
+        verdicts.sort_by(|a, b| b.cmp(a));
+        verdicts.len() >= EXCLUDED_RED_RUNS && verdicts.iter().take(EXCLUDED_RED_RUNS).all(|v| v.2)
+    };
+    rules
+        .exclude
+        .iter()
+        .filter(|w| failed(w))
+        .cloned()
+        .collect()
 }
 
 /// The key a job goes by in titles and dedupe: `workflow/job`.
