@@ -34,7 +34,7 @@ wait_state() {  # TASK STATE SECONDS
 }
 add() { m task add "$2" --project "$1" --body "do it" | sed -n 's/^Filed task #\([0-9]*\) .*/\1/p'; }
 start_daemon() {
-  "$bin/masond" --data-dir "$root/d" --config-dir "$root/c" --max-concurrent 1 --heartbeat-ms 100 --sweep-ms 3600000 --owner "$owner" 2>>"$root/masond.log" &
+  "$bin/masond" --port 0 --data-dir "$root/d" --config-dir "$root/c" --max-concurrent 1 --heartbeat-ms 100 --sweep-ms 3600000 --owner "$owner" 2>>"$root/masond.log" &
   daemon=$!
   daemon_wait "$daemon" "$root/masond.log" m status || exit 1
 }
@@ -125,7 +125,7 @@ stop_daemon
 echo "== 4. a project naming a missing account stops the daemon starting, naming it"
 project p3 'account = "missing"'
 set +e
-out=$("$bin/masond" --data-dir "$root/d" --config-dir "$root/c" --heartbeat-ms 100 --owner "$owner" 2>&1)
+out=$("$bin/masond" --port 0 --data-dir "$root/d" --config-dir "$root/c" --heartbeat-ms 100 --owner "$owner" 2>&1)
 rc=$?
 set -e
 echo "$out" | sed 's/^/   /'
