@@ -29,8 +29,8 @@ nothing was penetration tested, and no exploit was run.
 - The release updater and `install.sh` verify a minisign signature against a pinned key before
   they believe `SHA256SUMS`, and refuse an unsigned release (`crates/daemon/src/release.rs`,
   `scripts/install.sh`).
-- Fork pull requests run CI with `pull_request`. The one `pull_request_target` workflow checks
-  out nothing (`.github/workflows/dependabot-issues.yml`).
+- Fork pull requests run CI with `pull_request`. No workflow uses `pull_request_target`
+  (`scripts/exit/s00.sh`).
 
 ## Findings
 
