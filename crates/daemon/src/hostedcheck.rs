@@ -2566,6 +2566,8 @@ fn collect_placed(
     }
     let log = spec.log_dir.join(format!("{id}.log"));
     let exit = spec.log_dir.join(format!("{id}.exit"));
+    // Before the progress feeder reads it.
+    crate::jobs::drop_foreign_log(&dir, &log, &exit);
     let rec = match progress {
         None => collect_to_file_until(
             &dir,
