@@ -1210,20 +1210,76 @@ fn diagnose(
         contract.shutdown();
         Ok(report)
     };
+    // No session ran: the failure waits, and recovery tries it again later.
+    let waiting = |why: &str| {
+        if opts.stall.is_none() {
+            crate::fallback::no_session(d, task, failed_at, why);
+        }
+    };
     let early = |e: Early| match e {
         Early::Socket(why) => crate::recovery::handoff_without_verdict(d, task, &why),
         Early::Slot => {
-            if opts.stall.is_none() {
-                crate::fallback::no_session(
-                    d,
-                    task,
-                    failed_at,
-                    "no LLM session slot was given (the task closed or the wait was too long)",
-                );
-            }
+            waiting("no LLM session slot was given (the task closed or the wait was too long)")
         }
+        Early::Network(why) => waiting(&why),
+        Early::Moot => {}
     };
-    let mut report = match attempt(spec, "") {
+    // A session that could not reach its API looked at nothing either (#3937): the network is
+    // waited out with no slot held and the same session runs again. It is not a crash, so it
+    // takes no rung of the ladder and leaves no diagnosis row.
+    let still_wanted = || {
+        d.world().is_ok_and(|w| {
+            w.tasks.get(&task).is_some_and(|t| {
+                if opts.stall.is_some() {
+                    !matches!(t.state, State::Landed | State::Canceled)
+                } else {
+                    t.state == State::Failed && t.state_entered_at.0 == failed_at
+                }
+            })
+        })
+    };
+    let mut net_waits = 0usize;
+    let mut net_waited = std::time::Duration::ZERO;
+    let mut reaching = |spec: SessionSpec, tag: &str| loop {
+        let again = match net_waits {
+            0 => tag.to_string(),
+            n => format!("{tag}net{n}"),
+        };
+        let report = attempt(spec.clone(), &again)?;
+        let detail = match &report.end {
+            StepEnd::Failed(mason_adapters::runner::FailReason::Crash { detail })
+                if crate::net::agent_unreachable(detail) =>
+            {
+                detail
+            }
+            _ => return Ok(report),
+        };
+        d.net.note(now_ms(), task.0);
+        if net_waited >= d.cfg.network_agent_hold {
+            return Err(Early::Network(format!(
+                "the agent could not reach its API after waiting {} s: {detail}",
+                net_waited.as_secs()
+            )));
+        }
+        let wait = d
+            .cfg
+            .network_backoff
+            .get(net_waits)
+            .or(d.cfg.network_backoff.last())
+            .copied()
+            .unwrap_or(std::time::Duration::from_secs(10));
+        tracing::warn!(
+            task = task.0,
+            "the diagnosis could not reach its API, trying again in {} s: {detail}",
+            wait.as_secs()
+        );
+        if d.wait_for_shutdown(wait) || !still_wanted() {
+            return Err(Early::Moot);
+        }
+        net_waited += wait;
+        net_waits += 1;
+    };
+    let mut report = match reaching(spec, "") {
         Ok(r) => r,
         Err(e) => return early(e),
     };
@@ -1246,7 +1302,7 @@ fn diagnose(
                 repeat_session_spec(&text, wt, &c.project, &eff, agent.provider);
             mark.ran_on(&ran2);
             rec.ran_on(&ran2);
-            match attempt(spec2, "alt") {
+            match reaching(spec2, "alt") {
                 Ok(r) => {
                     if let Some(said) = crate::agentbin::could_not_start(&r.end) {
                         if !closed_under_it(d, task, wt) {
@@ -1305,6 +1361,10 @@ enum Early {
     Socket(String),
     /// The slot wait ended without a slot.
     Slot,
+    /// The API stayed out of reach for all of `network_agent_hold`.
+    Network(String),
+    /// The task moved on, or the daemon stops, while the network was waited for.
+    Moot,
 }
 
 /// How a session that gave no verdict ended, in words a row can keep: `deadline`, `no_submission`
