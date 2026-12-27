@@ -81,6 +81,7 @@ mod resources;
 mod schedule_run;
 mod service;
 mod submit;
+mod test_groups;
 mod testing;
 #[cfg(test)]
 mod testing_words;
@@ -305,6 +306,11 @@ mason: command-line client for the MASON pipeline
   mason project fix P KEY                 start a strong-tier diagnosis of a red problem (the Fix button)
   mason project answer P KEY OPTION [--route tasks|deep|strong] [--context TEXT]
                                           answer a problem's card; a code change goes by the route
+  mason project test-groups P             the test groups: border, steps, on red, tests, estimated time
+  mason project test-groups P set NAME [--up-to S|none] [--steps a,b] [--on-red red|warn] [--yes]
+                                          change one group; the whole set is checked before it is written
+  mason project test-groups P remove NAME [--yes] | --preset time [--yes]
+                                          remove a group, or write the three groups fast, medium, slow
   mason project show NAME                 the adapters a project runs on and the protections of each
   mason extension list|show|approve [NAME] [--project P]   project extensions; approving is the owner's
   mason intake list [--project P] [--all] [--json]   open issues MASON did not take that you may want to look at, with why (--all adds counts)
@@ -1964,6 +1970,16 @@ fn main() {
                     println!("Nothing was changed. Run `mason project rename {old} {new} --yes` to do it.");
                 }
                 return;
+            }
+            if sub == "test-groups" {
+                let project = a
+                    .opt("--project")
+                    .or_else(|| a.pos())
+                    .unwrap_or_else(|| die(test_groups::USAGE));
+                let yes = a.flag("--yes");
+                let args = std::mem::take(&mut a.rest);
+                return test_groups::run(&d, &project, args, yes, json_out)
+                    .unwrap_or_else(|e| die(&e));
             }
             if sub == "set" {
                 let project = project_of(&mut a);
@@ -3814,6 +3830,15 @@ fn main() {
                     p["title"].as_str().unwrap_or(""),
                     p["reason"].as_str().unwrap_or("")
                 );
+                let by: Vec<String> = p["reporters"]
+                    .as_array()
+                    .into_iter()
+                    .flatten()
+                    .map(|t| format!("#{t}"))
+                    .collect();
+                if !by.is_empty() {
+                    println!("      reported by {}", by.join(" "));
+                }
             }
         }
         "proposals" => {

@@ -666,10 +666,47 @@ pub(crate) fn unproved_red(
         .map(|s| s.trim().to_string())
         .unwrap_or_default();
     let ran = d.landing.ran_on(&project.id, &tree);
-    red.iter()
+    let left: Vec<(String, String)> = red
+        .iter()
         .filter(|n| !red_proved(d, &project.id, def, &tree, &ran, n))
         .cloned()
-        .collect()
+        .collect();
+    // What is left only warns: nothing is held for it. It proves nothing, and one ordinary
+    // red among them keeps them all.
+    let warn_only = |(suite, test): &(String, String)| {
+        !test.is_empty()
+            && crate::test_groups::all_warn(d, &project.id, suite, std::slice::from_ref(test))
+    };
+    if left.iter().all(warn_only) {
+        return vec![];
+    }
+    left
+}
+
+/// Lift a post-land hold whose remaining red names have all become warnings: the owner changed
+/// the groups, or a time was recorded, and no run need come to say so.
+pub(crate) fn lift_warned_hold(d: &Daemon, pid: ProjectId) {
+    let Some(hold) = d.landing.post_land_hold(pid) else {
+        return;
+    };
+    let Some(p) = d.project(pid).cloned() else {
+        return;
+    };
+    if !crate::test_groups::any_warn(d, &p.id) {
+        return;
+    }
+    let warned = hold.red.iter().any(|(suite, test)| {
+        !test.is_empty()
+            && crate::test_groups::all_warn(d, &p.id, suite, std::slice::from_ref(test))
+    });
+    if !warned {
+        return;
+    }
+    let Ok(tip) = git::run(&p.path, &["rev-parse", &p.base_ref()]) else {
+        return;
+    };
+    let def = d.current_def(pid);
+    lift_proved(d, pid, &p, &def, tip.trim(), "only warn-group tests are still red");
 }
 
 /// Keep only `left` of a hold's red names, when it is still the hold `from` was read from: one
@@ -12153,7 +12190,19 @@ impl Runner {
         let own = crate::autoquarantine::fixed_by(&self.d.store, step, &members, now_ms());
         known.retain(|k| !own.contains(&k.test));
         if !crate::knownred::all_known(&failing, &known) {
-            return false;
+            let (new, _) = crate::knownred::split(&failing, &known);
+            // The times of the cargo tests are recorded under the cargo suite. A test a member
+            // was filed to fix is not warned away either.
+            let cargo = crate::suites::CARGO_SUITE;
+            let fixing = crate::autoquarantine::fixed_by(&self.d.store, cargo, &members, now_ms());
+            if new.iter().any(|t| own.contains(t) || fixing.contains(t))
+                || !crate::test_groups::all_warn(&self.d, &self.project().id, cargo, &new)
+                || !crate::warnred::only_named_failures(&text)
+            {
+                return false;
+            }
+            tracing::warn!(batch = batch_id, "the re-test: {}", crate::warnred::note(&new));
+            return true;
         }
         let (_, hit) = crate::knownred::split(&failing, &known);
         tracing::warn!(
@@ -14395,11 +14444,26 @@ impl Runner {
                         let stem = script.rsplit('/').next().unwrap_or_default();
                         vec![stem.trim_end_matches(".sh").to_string()]
                     };
-                    let known = crate::knownred::known_for(&d.store, &suite);
+                    // Nothing excuses what the task was filed to fix.
+                    let fixing =
+                        crate::autoquarantine::fixed_by(&d.store, &suite, &[task], now_ms());
+                    let mut known = crate::knownred::known_for(&d.store, &suite);
+                    known.retain(|k| !fixing.contains(&k.test));
                     if crate::knownred::all_known(&failing, &known) {
                         r.notes.push(format!(
                             "{suite}: own tests of task #{task} are red only in known-red tests: {}",
                             failing.join(", ")
+                        ));
+                        continue;
+                    }
+                    if crate::test_groups::all_warn(d, &self.project().id, &suite, &failing)
+                        && !failing.iter().any(|t| fixing.contains(t))
+                        && crate::warnred::only_named_failures(&o.full)
+                        && !o.timed_out
+                    {
+                        r.notes.push(format!(
+                            "{suite}: own tests of task #{task}: {}",
+                            crate::warnred::note(&failing)
                         ));
                         continue;
                     }
@@ -17018,7 +17082,18 @@ impl Runner {
             Some(note) => format!("{e}; {note}"),
             None => e,
         });
-        Ok(match r? {
+        let r = r?;
+        let warned = match &r {
+            CiState::Red { failed, jobs, .. } => self.ci_jobs_warned(jobs, failed),
+            _ => None,
+        };
+        Ok(match r {
+            CiState::Red { .. } if warned.is_some() => {
+                self.d.landing.clear(self.pid, "redbase");
+                let names = warned.unwrap_or_default();
+                let note = format!("CI on {name}: {}", crate::warnred::note(&names));
+                (true, vec![note], vec![])
+            }
             CiState::Green => {
                 self.d.landing.clear(self.pid, "redbase");
                 let reuse = reused_run
@@ -17112,6 +17187,43 @@ impl Runner {
         self.ev.real_ci_red
             .store(real, std::sync::atomic::Ordering::SeqCst);
         notes
+    }
+
+    /// The tests of a red CI run when it is only a warning: every failed job is one whose whole
+    /// log names only `warn` group tests.
+    fn ci_jobs_warned(
+        &self,
+        jobs: &[mason_adapter_api::service::JobFailure],
+        failed: &[String],
+    ) -> Option<Vec<String>> {
+        let project = &self.project().id;
+        if jobs.is_empty() || !crate::test_groups::any_warn(&self.d, project) {
+            return None;
+        }
+        let covered = |f: &String| {
+            jobs.iter()
+                .any(|j| *f == j.job || *f == format!("{}/{}", j.workflow, j.job))
+        };
+        if !failed.iter().all(covered) {
+            return None;
+        }
+        let def = self.d.current_def(self.pid);
+        let (gh, _) = crate::ci_watch::source(self.project(), "the landing CI warning check").ok()?;
+        let mut names = BTreeSet::new();
+        for j in jobs {
+            if j.infra.is_some() {
+                return None;
+            }
+            let (_, id) = mason_adapters::github::run_and_job_of(j.url.as_deref()?)?;
+            names.extend(crate::warnred::ci_job_warned_once(
+                &self.d,
+                project,
+                &def,
+                (id, &j.job),
+                &|| crate::ci_watch::Source::log_long(&gh, id),
+            )?);
+        }
+        Some(names.into_iter().collect())
     }
 
     /// What a red batch tells its tasks and the owner about the failed jobs (s174): the end
@@ -17290,7 +17402,10 @@ impl Runner {
                 })
                 .collect::<Vec<_>>(),
         );
-        if st.checks == Checks::Red || st.state == PrState::Closed {
+        let warned = (st.checks == Checks::Red && st.state != PrState::Closed)
+            .then(|| self.ci_jobs_warned(&st.jobs, &st.failed))
+            .flatten();
+        if warned.is_none() && (st.checks == Checks::Red || st.state == PrState::Closed) {
             let cancelled = self.abandon_pr(pr.number, &name, ref_id);
             let why = if st.state == PrState::Closed && st.checks != Checks::Red {
                 "the PR was closed"
@@ -17317,7 +17432,10 @@ impl Runner {
             branch: name.clone(),
             ref_id,
         });
-        let mut notes = vec![format!("PR #{}: checks green", pr.number)];
+        let mut notes = vec![match &warned {
+            Some(names) => format!("PR #{}: {}", pr.number, crate::warnred::note(names)),
+            None => format!("PR #{}: checks green", pr.number),
+        }];
         notes.extend(replaced);
         Ok((true, notes, vec![]))
     }
@@ -20942,12 +21060,14 @@ impl Runner {
             if !owed.is_empty() {
                 crate::suites::request_settle(d);
             }
+            let warned = crate::warnred::warned_in(&r);
             let results: Vec<crate::suites::RunSuite> = suites
                 .iter()
                 .map(|s| crate::suites::RunSuite {
                     suite: s.clone(),
                     failing: vec![],
-                    green: true,
+                    // A warned suite pays no debt: its failed tests are not proved.
+                    green: !warned.contains_key(s),
                 })
                 .collect();
             crate::suites::settle_by_run(
@@ -20957,7 +21077,11 @@ impl Runner {
                 &tip,
                 &results,
             );
-            return PostLandEnd::Green(String::new());
+            let said: Vec<String> = warned
+                .values()
+                .map(|n| crate::warnred::note(n))
+                .collect();
+            return PostLandEnd::Green(said.join("; "));
         }
         let ladder = &self.cfg.ladder;
         // Rung 1: a red that does not come back is not the landing's. A red in which nothing
@@ -21406,6 +21530,14 @@ impl Runner {
             let mut tests: Vec<String> = r.failing.get(s).cloned().unwrap_or_default();
             // A script that was cut is no red test.
             tests.retain(|t| crate::exhausted::ran(t));
+            // A `warn` group test never enters the ledger.
+            let warn = crate::test_groups::warn_names(d, &p.id, s, &tests);
+            if !warn.is_empty() {
+                tests.retain(|t| !warn.contains(t));
+                if tests.is_empty() {
+                    continue;
+                }
+            }
             let tests = if tests.is_empty() {
                 vec!["build".to_string()]
             } else {
