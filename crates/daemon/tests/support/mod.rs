@@ -1099,10 +1099,23 @@ impl Scratch {
         s
     }
 
+    /// Diagnoses are off unless `extra` says `diagnose = true`, the opposite of the product's
+    /// default. With them on, a task that fails gets a recovery session; the scripted agent has
+    /// no turn for it, and a session with no verdict retries the task from develop, so a test
+    /// that looks late reads the retry instead of the failure (s1187, s69).
     pub fn write_project(&self, id: &str, test_cmd: &str, extra: &str) {
+        let says = |l: &str| {
+            l.trim_start()
+                .strip_prefix("diagnose")
+                .is_some_and(|r| r.trim_start().starts_with('='))
+        };
+        let diagnose = match extra.lines().any(says) {
+            true => "",
+            false => "diagnose = false\n",
+        };
         let toml = format!(
             "path = \"{repo}\"\nbase = \"main\"\nremote = \"origin\"\ntest = \"{test}\"\nclaude_bin = \"{fake}\"\n\
-             step_timeout_s = 120\ntest_timeout_s = 60\n{extra}\n[agent_env]\nFAKE_CLAUDE_SCRIPT = \"{script}\"\n",
+             step_timeout_s = 120\ntest_timeout_s = 60\n{diagnose}{extra}\n[agent_env]\nFAKE_CLAUDE_SCRIPT = \"{script}\"\n",
             repo = self.repo.display(),
             test = test_cmd,
             fake = bin("mason-adapters", "fake-claude").display(),
@@ -1427,6 +1440,12 @@ pub fn file_task(d: &Arc<Daemon>, title: &str) -> TaskId {
 /// hand-off, the brief and the alert say; the ladder's own steps are tested in `fallback_ladder`.
 pub fn file_task_ladder_spent(d: &Arc<Daemon>, title: &str) -> TaskId {
     let t = file_task(d, title);
+    spend_ladder(d, t);
+    t
+}
+
+/// Use up the retries from develop of `t`'s recovery ladder (see `file_task_ladder_spent`).
+pub fn spend_ladder(d: &Arc<Daemon>, t: TaskId) {
     for _ in 0..mason_daemon::fallback::MAX_DEVELOP_RETRIES {
         d.store
             .add_recovery(
@@ -1439,7 +1458,6 @@ pub fn file_task_ladder_spent(d: &Arc<Daemon>, title: &str) -> TaskId {
             )
             .unwrap();
     }
-    t
 }
 
 /// File a task with a body and an explicit explored claim and trust.
@@ -1792,10 +1810,7 @@ pub fn wait_state_settled(
 }
 
 /// Nothing the daemon does by itself will run failed task `t` again, so what a test reads of
-/// it holds. With diagnoses on (the default) a recovery session starts as soon as a task
-/// fails; the scripted agent has no turn for it, and a session with no verdict retries the
-/// task from develop, so a test that looks late reads the retry's failure and counts
-/// (s1187). Such a test sets `diagnose = false` in the project.
+/// it holds: its project has diagnoses off, as `Scratch::write_project` leaves them.
 pub fn assert_stays_failed(d: &Arc<Daemon>, t: TaskId) {
     assert_eq!(
         mason_daemon::diagnose::start(d, t, StepRunId(0), false),
