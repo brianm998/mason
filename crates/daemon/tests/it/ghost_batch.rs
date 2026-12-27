@@ -42,6 +42,21 @@ fn the_start_sweep_abandons_unfinished_batches_without_any_task_landing() {
 }
 
 #[test]
+fn a_batch_formed_by_this_daemon_is_not_abandoned_by_the_start_sweep() {
+    let w = world(LANDING, &[]);
+    // A recovered land step's coordinator can form a batch before the sweep reaches its
+    // project: the row is as new as the daemon, or newer.
+    let ids = [w.d.started_ms, w.d.started_ms + 1]
+        .map(|at| w.d.store.add_batch("scratch", "1,2", at).unwrap());
+    landing::abandon_left_behind(&w.d);
+    for id in ids {
+        let b = w.d.store.batch(id).unwrap().unwrap();
+        assert!(b.finished_at.is_none(), "{b:?}");
+        assert_eq!(b.phase, "forming");
+    }
+}
+
+#[test]
 fn a_verifying_batch_with_a_resume_record_is_left_for_the_reopen_decision() {
     let w = world(LANDING, &[]);
     let id = w.d.store.add_batch("scratch", "1,2", 1_000).unwrap();

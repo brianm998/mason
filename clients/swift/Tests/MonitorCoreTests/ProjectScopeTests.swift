@@ -66,4 +66,45 @@ final class ProjectScopeTests: XCTestCase {
         m.apply(v)
         XCTAssertNil(m.landing)
     }
+
+    func testAMissingViewIsHiddenThenLoadingThenSlowUntilTheNewOneArrives() {
+        var time = Date(timeIntervalSince1970: 1_000)
+        let m = MonitorModel(now: { time })
+        m.connected = true
+        m.go(.landing)
+        var l = Mason_V1_LandingView()
+        var old = Mason_V1_View()
+        old.body = .landing(l)
+        m.apply(old)
+        XCTAssertNil(m.loadState(.landing))
+        time += 60
+        m.project = "b"
+        XCTAssertEqual(m.loadState(.landing), .hidden)
+        time += 0.9
+        XCTAssertEqual(m.loadState(.landing), .hidden)
+        time += 0.1
+        XCTAssertEqual(m.loadState(.landing), .loading)
+        XCTAssertEqual(m.loadingText(.landing), "Loading Landing for b…")
+        XCTAssertNil(m.slowText(.landing))
+        time += 9
+        XCTAssertEqual(m.loadState(.landing), .slow)
+        XCTAssertEqual(m.slowText(.landing), "10 s, masond is slow to answer")
+        m.connected = false
+        XCTAssertEqual(m.loadState(.landing), .loading)
+        m.connected = true
+        // A late view of the old project does not end it.
+        m.apply(old)
+        XCTAssertEqual(m.loadState(.landing), .slow)
+        l.project = "b"
+        var new = Mason_V1_View()
+        new.body = .landing(l)
+        m.apply(new)
+        XCTAssertNil(m.loadState(.landing))
+        XCTAssertEqual(m.loadState(.sidebar), .slow)
+        // A new connection asks again for what is still missing.
+        var w = Mason_V1_ServerMessage()
+        w.welcome = Mason_V1_Welcome()
+        m.apply(w)
+        XCTAssertEqual(m.loadState(.sidebar), .hidden)
+    }
 }

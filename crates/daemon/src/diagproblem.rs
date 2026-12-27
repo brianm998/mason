@@ -839,7 +839,11 @@ pub fn start(d: &Arc<Daemon>, key: &str, owner: bool) -> Result<u64, Refused> {
         .map_err(|e| Refused::new(429, e))?;
     let red_base = is_red_base(d, key);
     if !owner && red_base {
-        if let Some(t) = open_fix(d, &project) {
+        let other = d
+            .world()
+            .ok()
+            .and_then(|w| crate::problems::base_work(d, &w, &project, key).open.first().copied());
+        if let Some(t) = other {
             return Err(Refused::new(409, format!("#{t} is fixing the red base")));
         }
     }
@@ -1503,7 +1507,7 @@ fn file_parts_as(
 pub const GONE: &str = "no longer a problem";
 
 /// The freezes a red base causes: landing's two and the CI watch's.
-const RED_FREEZES: [&str; 3] = ["post-land", "base-red", "ci"];
+pub(crate) const RED_FREEZES: [&str; 3] = ["post-land", "base-red", "ci"];
 
 /// Whether the switch is on.
 fn switched_on(d: &Daemon) -> bool {
@@ -1739,7 +1743,15 @@ fn eligible(d: &Daemon, project: &str, key: &str, a: &Value) -> Result<Value, St
             other => return Err(format!("`{other}` is the owner's to choose")),
         }
     }
-    if let Some(t) = open_fix(d, project) {
+    // A second fix is never filed beside one, however the first was filed.
+    let files = actions_of(o)
+        .iter()
+        .any(|x| x["action"] == "fix" || x["action"] == "file_task");
+    let filed = files
+        .then(|| d.world().ok())
+        .flatten()
+        .and_then(|w| crate::problems::base_work(d, &w, project, key).open.first().copied());
+    if let Some(t) = open_fix(d, project).or(filed) {
         return Err(format!("#{t} is fixing the red base"));
     }
     Ok(o.clone())
@@ -1890,6 +1902,68 @@ pub fn settle(d: &Arc<Daemon>, id: u64) {
         }
     }
     d.poke();
+}
+
+// ---- alerts: only when MASON is stuck on a red base (task 3817) ------------------------------
+
+/// Why MASON is stuck on the red base `key`, and what the owner should do; `None` while it is not.
+fn stuck_on(d: &Daemon, w: &mason_engine::World, project: &str, key: &str) -> Option<String> {
+    let work = crate::problems::base_work(d, w, project, key);
+    if !work.open.is_empty() || work.rerun.is_some() || running_of(d, key).is_some() {
+        return None;
+    }
+    if let Some(row) = pending_row(d, key) {
+        let a: Value = serde_json::from_str(&row.args).unwrap_or_default();
+        // One MASON has not looked at yet may still be applied.
+        let why = a["auto"]["left"]
+            .as_str()
+            .or_else(|| a["auto"]["failed"].as_str())
+            .or_else(|| (!switched_on(d)).then_some("automatic fixes are off"))?;
+        return Some(format!(
+            "a card waits that MASON may not apply ({why}). Answer it on the project card"
+        ));
+    }
+    // A fix that failed or asks has its own alert: no second one.
+    if !work.stopped.is_empty() {
+        return None;
+    }
+    if is_spent(d, key) {
+        return Some(format!(
+            "{SPENT}. Press Fix on the project card, or fix it by hand"
+        ));
+    }
+    let rows = d.store.diagnoses(Some(0)).unwrap_or_default();
+    let (cap, _) = limits(d);
+    let unhelped = |r: &DiagnosisRow| crate::basecause::unhelped(d, r);
+    let due = matches!(past_of(&rows, key, &unhelped), Past::Fresh | Past::Again);
+    let diagnoses = d
+        .project_id_by_name(project)
+        .and_then(|i| d.project(i))
+        .is_some_and(|p| p.diagnose);
+    (diagnoses && due && spent_today(&rows, project, now_ms()) >= cap).then(|| {
+        format!(
+            "the {cap} diagnoses of the last day are used up and nobody is on it. Press Fix on the project card"
+        )
+    })
+}
+
+/// One alert for each red base problem MASON is stuck on, while it is.
+pub fn alerts(d: &Daemon) -> Vec<(String, String, String)> {
+    let Ok(w) = d.world() else { return vec![] };
+    let freezes = d.store.freezes().unwrap_or_default();
+    let mut out = vec![];
+    for p in d.projects().values() {
+        for (key, cause) in crate::projects_view::red_base_problems(d, p, &freezes) {
+            if let Some(why) = stuck_on(d, &w, &p.id, &key) {
+                out.push((
+                    format!("red-stuck:{key}"),
+                    "needs_you".to_string(),
+                    format!("{}: {cause}. MASON is stuck: {why}.", p.id),
+                ));
+            }
+        }
+    }
+    out
 }
 
 #[cfg(test)]

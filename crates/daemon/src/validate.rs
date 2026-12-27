@@ -262,7 +262,7 @@ pub fn run(c: &Ctx, plan: Option<&Value>, submission: &Value) -> Outcome {
     drop(slot);
     contract.shutdown();
     crate::jobs::record_usage(c, &spec, &report);
-    if let StepEnd::Hold(reason) = &report.end {
+    if let Some(reason) = report.hold() {
         sess.ended_hold(&c.d, reason);
     }
     if let Some(said) = crate::agentbin::could_not_start(&report.end) {

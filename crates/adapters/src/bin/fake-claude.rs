@@ -100,21 +100,22 @@ fn subst(v: &Value) -> Value {
 }
 
 /// Like the MCP bridge: ride out a controller that is briefly away.
-fn connect() -> Option<UnixStream> {
-    let sock = std::env::var("MASON_CONTRACT_SOCK").ok()?;
+fn connect() -> Result<UnixStream, String> {
+    let sock = std::env::var("MASON_CONTRACT_SOCK").map_err(|e| e.to_string())?;
     let end = std::time::Instant::now() + std::time::Duration::from_secs(30);
     loop {
         match UnixStream::connect(&sock) {
-            Ok(s) => return Some(s),
-            Err(_) if std::time::Instant::now() >= end => return None,
+            Ok(s) => return Ok(s),
+            Err(e) if std::time::Instant::now() >= end => return Err(format!("{sock}: {e}")),
             Err(_) => std::thread::sleep(std::time::Duration::from_millis(100)),
         }
     }
 }
 
 fn call(tool: &str, args: &Value) -> (bool, String) {
-    let Some(mut s) = connect() else {
-        return (false, "contract unavailable".into());
+    let mut s = match connect() {
+        Ok(s) => s,
+        Err(why) => return (false, format!("contract unavailable: {why}")),
     };
     let _ = writeln!(
         s,

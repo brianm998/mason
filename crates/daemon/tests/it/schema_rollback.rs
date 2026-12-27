@@ -270,3 +270,43 @@ fn a_build_refuses_a_newer_schema_naming_both_numbers() {
         .unwrap();
     assert_eq!(v, ours + 1, "left as it was");
 }
+
+#[test]
+fn a_missing_database_beside_a_stranded_one_is_not_started_empty() {
+    let s = Scratch::new("true", json!({"steps": {}}));
+    let backups = s.data_dir.join("runtimes/backups");
+    std::fs::create_dir_all(&backups).unwrap();
+    std::fs::write(backups.join("stranded-42.db"), "what was set aside").unwrap();
+    let cfg = s.config();
+    let said = s.data_dir.join("stderr.txt");
+    let mut c = Command::new(env!("CARGO_BIN_EXE_masond"))
+        .args(["--port", "0"])
+        .args([
+            "--data-dir",
+            &s.data_dir.display().to_string(),
+            "--config-dir",
+            &s.config_dir.display().to_string(),
+            "--host-bin",
+            &cfg.host_bin.display().to_string(),
+            "--mcp-bin",
+            &cfg.mcp_bin.display().to_string(),
+        ])
+        .stdout(Stdio::null())
+        .stderr(std::fs::File::create(&said).unwrap())
+        .spawn()
+        .unwrap();
+    // It either refuses and leaves, or comes up and says so in daemon.json.
+    let mut status = None;
+    wait_for("the daemon to refuse or to come up", 120, || {
+        status = c.try_wait().unwrap();
+        status.is_some() || s.data_dir.join("daemon.json").exists()
+    });
+    if status.is_none() {
+        let _ = c.kill();
+        let _ = c.wait();
+    }
+    let said = std::fs::read_to_string(&said).unwrap();
+    assert_eq!(status.and_then(|st| st.code()), Some(1), "{said}");
+    assert!(said.contains("stranded-42.db"), "{said}");
+    assert!(!cfg.store_path().exists(), "no empty database was made");
+}

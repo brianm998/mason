@@ -62,6 +62,7 @@ fn lands(d: &Arc<mason_daemon::Daemon>, t: TaskId) -> usize {
 #[test]
 fn a_first_outside_landing_failure_is_retried_with_no_diagnosis() {
     let s = Scratch::new("test -f hello.txt", script());
+    s.write_project("scratch", "test -f hello.txt", "diagnose = true");
     hook(&s, true);
     let d = start(&s);
     let t = file_task(&d, "Never got a runner");
@@ -76,6 +77,7 @@ fn a_first_outside_landing_failure_is_retried_with_no_diagnosis() {
 #[test]
 fn a_second_identical_outside_landing_failure_starts_a_diagnosis() {
     let s = Scratch::new("test -f hello.txt", script());
+    s.write_project("scratch", "test -f hello.txt", "diagnose = true");
     hook(&s, true);
     let d = start(&s);
     let t = file_task(&d, "Rejected twice");

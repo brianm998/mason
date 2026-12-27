@@ -58,6 +58,8 @@ struct State {
     /// draft is then complete only when a name mapped to `draft` is one of them.
     mapping: Option<Vec<(String, String)>>,
     jobs: Vec<String>,
+    /// What `failed_job_log` answers; `Err` is why it cannot be read.
+    job_log: Option<Result<String, String>>,
     /// The names `draft_assets` lists for the current tag.
     assets: Vec<String>,
 }
@@ -196,6 +198,12 @@ impl FakeRelease {
     /// What `failures` reports now.
     pub fn set_failures(&self, f: RunFailures) {
         self.s.lock().unwrap().failures = Some(f);
+    }
+
+    /// The log of any failed job, or why it cannot be read.
+    pub fn set_job_log(&self, log: Result<&str, &str>) {
+        let own = log.map(String::from).map_err(String::from);
+        self.s.lock().unwrap().job_log = Some(own);
     }
 
     /// A further attempt: what the next rerun not yet scripted will report.
@@ -491,6 +499,14 @@ impl ReleaseProvider for FakeRelease {
             }
         }
         Ok(s.failures.clone())
+    }
+    fn failed_job_log(&self, run: &RunRef, _job: &str) -> Result<Option<String>, ApiError> {
+        self.known(run)?;
+        match self.s.lock().unwrap().job_log.clone() {
+            Some(Ok(text)) => Ok(Some(text)),
+            Some(Err(why)) => Err(ApiError::new(ErrorKind::Unavailable, why)),
+            None => Ok(None),
+        }
     }
     fn rerun_reporting(&self, run: &RunRef) -> Result<Rerun, ApiError> {
         let green =

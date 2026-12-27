@@ -203,6 +203,8 @@ struct TimelineBody: View {
             } else if model.timeline != nil {
                 Text(TimelineRules.emptyText(spanMs: span)).font(theme.body()).foregroundStyle(theme.muted)
                     .padding(theme.spacingLarge).accessibilityIdentifier("timeline:empty")
+            } else {
+                ViewLoadingView(model: model, page: .timeline).padding(theme.spacingLarge)
             }
         }
     }

@@ -97,6 +97,7 @@ pub(super) fn judge_ran_with(
             verdict: Verdict::Red {
                 failures: vec![],
                 why: why.clone(),
+                unexplained: vec![],
             },
             output: ran.output.clone(),
         };
@@ -110,6 +111,7 @@ pub(super) fn judge_ran_with(
                     verdict: Verdict::Red {
                         failures: vec![],
                         why: missing_results_why(f, &e.to_string(), ran),
+                        unexplained: vec![],
                     },
                     output: ran.output.clone(),
                 }
@@ -122,7 +124,11 @@ pub(super) fn judge_ran_with(
         None => parse(suite.parser, &text, suite),
     };
     match parsed {
-        Ok(results) => {
+        Ok(mut results) => {
+            // An exit script's log may quote a cargo run: the script's own line is its result.
+            if is_exit_runner(suite) {
+                results.broken.clear();
+            }
             let exit = if ran.signal != 0 {
                 Some(128 + ran.signal)
             } else {
@@ -132,6 +138,8 @@ pub(super) fn judge_ran_with(
                 Verdict::Red {
                     failures: results.failed_names(),
                     why: RAN_OUT_OF_TIME.into(),
+                    // A run cut off whole has its own rules (s702): nothing more to keep.
+                    unexplained: vec![],
                 }
             } else {
                 // Tests the shards left out because this tree already proved them are not run
@@ -162,6 +170,7 @@ pub(super) fn judge_ran_with(
             verdict: Verdict::Red {
                 failures: vec![],
                 why: e,
+                unexplained: vec![],
             },
             output: ran.output.clone(),
         },
@@ -311,7 +320,7 @@ pub(super) fn has_deferred(results: &Results) -> bool {
 /// after it, so that they run. A run that failed on its own stays as it was.
 #[cfg(test)]
 pub(super) fn settle_beside(ran: SuiteRun, passed: &[String]) -> Result<SuiteRun, Vec<String>> {
-    settle_beside_keep(ran, passed).map_err(|(_, unpassed)| unpassed)
+    settle_beside_keep(ran, passed).map_err(|e| e.1)
 }
 
 /// [`settle_beside`] that hands the settled run back with the unanswered scripts, so the follow-up
@@ -319,14 +328,14 @@ pub(super) fn settle_beside(ran: SuiteRun, passed: &[String]) -> Result<SuiteRun
 pub(super) fn settle_beside_keep(
     mut ran: SuiteRun,
     passed: &[String],
-) -> Result<SuiteRun, (SuiteRun, Vec<String>)> {
+) -> Result<SuiteRun, Box<(SuiteRun, Vec<String>)>> {
     if let SuiteRun::Done {
         results: Some(r), ..
     } = &mut ran
     {
         let unpassed = settle_deferred(r, passed);
         if !unpassed.is_empty() {
-            return Err((ran, unpassed));
+            return Err(Box::new((ran, unpassed)));
         }
     }
     Ok(ran)
@@ -601,7 +610,10 @@ pub fn new_script_known_red(
 /// What develop says of the tests that stayed red on the task's tree.
 pub(super) enum AtBase {
     /// The tests that failed there, each with its first error (empty: they all passed).
-    Failing(Vec<(String, String)>),
+    /// With them, where that run was, as its `ran on ...` text says.
+    Failing(Vec<(String, String)>, Option<String>),
+    /// develop does not build: the build's first error.
+    Unbuilt(String),
     /// No run finished with the tests' names read.
     Unknown,
     /// A run finished (exit code 0, not cut off) and its filter selected no test: develop has no
@@ -629,6 +641,12 @@ pub(super) fn failing_at_base(
     for _ in 0..2 {
         let tag = format!("t{}", now_ms());
         let run = run_on_base(who, c_repo, def, suite, base, lock, dev, &cmd, &tag);
+        if let Some((_, error)) = run
+            .as_ref()
+            .and_then(|r| r.0.iter().find(|f| f.0 == BUILD_CASE))
+        {
+            return AtBase::Unbuilt(error.clone());
+        }
         if let Some(answer) = base_answer(run) {
             return answer;
         }
@@ -673,7 +691,7 @@ pub(super) fn probation_at_base(
         return;
     }
     let names: Vec<String> = fixed.iter().map(|f| f.0.clone()).collect();
-    let AtBase::Failing(failing) = failing_at_base(
+    let AtBase::Failing(failing, _) = failing_at_base(
         who, c_repo, def, suite, base, lock, dev, template, &names,
     ) else {
         return;
@@ -710,9 +728,9 @@ pub(super) fn base_check_command(template: &str, tests: &[String]) -> String {
 /// What one base run says: `None` when it says nothing (no result, or a skipped crash boundary,
 /// which `run_on_base` reports as no result) and the check must be tried again.
 pub(super) fn base_answer(run: Option<BaseRun>) -> Option<AtBase> {
-    let (failing, _, executed, clean) = run?;
+    let (failing, _, executed, clean, ran_on) = run?;
     if executed > 0 {
-        Some(AtBase::Failing(failing))
+        Some(AtBase::Failing(failing, ran_on))
     } else if clean {
         Some(AtBase::NoneSelected)
     } else {
@@ -894,6 +912,7 @@ pub(super) fn block_error(lines: &[&str]) -> String {
 
 /// Add the tests seen red at the base to the ledger and file one fix task each (the first
 /// time only). Returns a note naming the fixes, or nothing.
+#[allow(clippy::too_many_arguments)]
 pub(super) fn record_known_red(
     who: &Who,
     suite: &Suite,
@@ -901,6 +920,7 @@ pub(super) fn record_known_red(
     tests: &[String],
     output: &str,
     ran_on: Option<&str>,
+    base_ran_on: Option<&str>,
     errors: &[(String, String)],
 ) -> String {
     if tests.is_empty() || crate::net::tool_failure(output).is_some() {
@@ -918,7 +938,10 @@ pub(super) fn record_known_red(
         base,
         cmd: &suite.command,
         log_tail: &tail,
-        run: ran_on.filter(|r| r.contains("GitHub")),
+        // The task's run on GitHub, to fetch its logs; else the node the base run was on.
+        run: ran_on
+            .filter(|r| r.contains("GitHub"))
+            .or(base_ran_on.filter(|r| crate::node_exec::node_in(r).is_some())),
         follows: None,
     };
     let fixes = crate::basecheck::record_red_in(&who.d, &suite.name, &seen, tests, errors, output);
@@ -1075,6 +1098,34 @@ pub(super) fn host_error(shutting_down: bool, e: &str) -> HostErr {
 /// Whether an environmental wait that began at `since` (ms) has lasted `bound` by `now` (ms).
 pub(super) fn env_wait_over(since: Option<u64>, now: u64, bound: Duration) -> bool {
     since.is_some_and(|s| now.saturating_sub(s) >= bound.as_millis() as u64)
+}
+
+/// The clock of a step's environmental wait (#3847): from the first environmental failure to
+/// now, less the time its runs since spent in the runner queue. Only a run tried, or a backoff,
+/// counts toward `env_wait`. A result starts it afresh.
+#[derive(Clone, Copy, Debug, Default)]
+pub(super) struct EnvClock {
+    since: Option<u64>,
+    queued_ms: u64,
+}
+
+impl EnvClock {
+    /// A wait is on at `now` (ms): the first call starts it.
+    pub(super) fn start(&mut self, now: u64) {
+        self.since.get_or_insert(now);
+    }
+
+    /// `ms` of the wait went to the runner queue. Before the wait starts there is none to take.
+    pub(super) fn queued(&mut self, ms: u64) {
+        if self.since.is_some() {
+            self.queued_ms = self.queued_ms.saturating_add(ms);
+        }
+    }
+
+    pub(super) fn over(&self, now: u64, bound: Duration) -> bool {
+        let from = self.since.map(|s| s.saturating_add(self.queued_ms));
+        env_wait_over(from, now, bound)
+    }
 }
 
 pub(super) fn infra_run(why: &str, feedback: String) -> SuiteRun {
@@ -1346,10 +1397,14 @@ pub(super) fn batch_ran_whole(filter: &str, detail: &str, suite: &str) -> Option
         .into_iter()
         .filter(|n| n.starts_with(&prefix))
         .collect();
-    if notes
-        .iter()
-        .any(|n| n.contains("by the owner") || n.contains("stopped") || n.contains("not selected"))
-    {
+    // Tests a test group left out were not run.
+    if notes.iter().any(|n| {
+        n.contains("by the owner")
+            || n.contains("stopped")
+            || n.contains("not selected")
+            || n.contains("picked tests left out (")
+            || n.contains(super::MEMBER_PASSED)
+    }) {
         return None;
     }
     if parts.contains(&"narrow=narrow")
@@ -1484,6 +1539,56 @@ pub(super) fn red_excuse(
         &base[..base.len().min(10)],
         parts.join("; ")
     ))
+}
+
+/// Starts the line of a red's feedback that says a test executable did not finish (#3979).
+pub(super) const UNFINISHED_MARK: &str = "Not a pass, part of the run never finished: ";
+
+/// Whether a red suite's feedback says part of its run never finished.
+pub(super) fn part_unfinished(feedback: &str) -> bool {
+    feedback.lines().any(|l| l.starts_with(UNFINISHED_MARK))
+}
+
+/// That line, with the tests known never to have reported.
+pub(super) fn unfinished_note(unexplained: &[String], tests: &[String]) -> String {
+    let named = if tests.is_empty() {
+        String::new()
+    } else {
+        format!(". Not finished: {}", tests.join(", "))
+    };
+    format!("{UNFINISHED_MARK}{}{named}.", unexplained.join("; "))
+}
+
+/// The requested `tests` a rerun gave no result for: not listed at all, or starved (#3979). A
+/// suite with no way to ask for names (the whole suite runs again) asks for none. A run that
+/// ended `clean` and named none of them reports no names for what passed (a summary line only),
+/// so its silence says nothing; one that named some of them, or did not end clean, owes them all.
+pub(super) fn unanswered(
+    suite: &Suite,
+    tests: &[String],
+    results: &Results,
+    clean: bool,
+) -> Vec<String> {
+    let by_id = is_exit_runner(suite) && exit_rerun_command(suite, tests).is_some();
+    if suite.rerun.is_none() && !by_id {
+        return vec![];
+    }
+    let key = |n: &str| reported_name(suite, n);
+    let answered: std::collections::BTreeSet<String> = results
+        .cases
+        .iter()
+        .filter(|c| !results.starved.iter().any(|s| s.name == c.name))
+        .map(|c| key(&c.name))
+        .collect();
+    let asked: Vec<&String> = tests.iter().filter(|t| !is_synthetic_case(t)).collect();
+    if clean && results.starved.is_empty() && !asked.iter().any(|t| answered.contains(&key(t))) {
+        return vec![];
+    }
+    asked
+        .into_iter()
+        .filter(|t| !answered.contains(&key(t)))
+        .cloned()
+        .collect()
 }
 
 /// The `why` of a run that was stopped at its time limit (s702).
@@ -1933,8 +2038,8 @@ mod crash_base_tests {
         assert!(answers.iter().all(Option::is_none));
         // A real result still answers.
         assert!(matches!(
-            base_answer(Some((vec![], vec![], 1, true))),
-            Some(AtBase::Failing(f)) if f.is_empty()
+            base_answer(Some((vec![], vec![], 1, true, None))),
+            Some(AtBase::Failing(f, None)) if f.is_empty()
         ));
     }
 }
