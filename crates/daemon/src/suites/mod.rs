@@ -1882,6 +1882,7 @@ fn run_suite_credited(
                                         && !failing.contains(t)
                                 }))
                         });
+                let mut base_ran_on: Option<String> = None;
                 let base = if persistent.is_empty() || !unexcused || !who.trust_base {
                     None
                 } else if let (Some(tpl), false) = (suite.rerun.as_deref(), cached) {
@@ -1911,11 +1912,14 @@ fn run_suite_credited(
                             tpl,
                             &ask,
                         ) {
-                            AtBase::Failing(f) => Some(
-                                f.into_iter()
-                                    .filter(|(t, _)| !own_fixes.contains(t))
-                                    .collect::<Vec<_>>(),
-                            ),
+                            AtBase::Failing(f, on) => {
+                                base_ran_on = on;
+                                Some(
+                                    f.into_iter()
+                                        .filter(|(t, _)| !own_fixes.contains(t))
+                                        .collect::<Vec<_>>(),
+                                )
+                            }
                             AtBase::Unknown => {
                                 unknown_at_base = ask;
                                 None
@@ -1934,6 +1938,7 @@ fn run_suite_credited(
                         repo_lock,
                         dev.as_ref(),
                         &mut reuse_note,
+                        &mut base_ran_on,
                     )
                     .map(|b| {
                         // The fix task's own run is not excused for its tests.
@@ -2072,6 +2077,7 @@ fn run_suite_credited(
                     &known_red,
                     &j.output,
                     ran.ran_on.as_deref(),
+                    base_ran_on.as_deref(),
                     &errors,
                 );
                 let fixes = format!("{fixes}{absent_note}{ledger_note}");

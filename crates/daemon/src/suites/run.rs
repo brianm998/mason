@@ -2480,8 +2480,15 @@ pub(super) fn env_up(
 }
 
 /// What a run at the base found: each failure with its error, every name seen, tests run.
-/// The last is whether the run ended by itself with exit code 0 (not cut off, not signalled).
-pub(super) type BaseRun = (Vec<(String, String)>, Vec<String>, usize, bool);
+/// Then whether the run ended by itself with exit code 0 (not cut off, not signalled), and last
+/// where it ran, when not on this Mac (`ran on ...`).
+pub(super) type BaseRun = (
+    Vec<(String, String)>,
+    Vec<String>,
+    usize,
+    bool,
+    Option<String>,
+);
 
 /// Run `cmd` in a checkout of `base`: what failed, every name seen, and how many tests ran.
 /// `None` if the checkout, the run or its time limit did not give a result (a signal, a
@@ -2576,6 +2583,7 @@ pub(super) fn run_on_base(
             j.results.names(),
             j.results.executed(),
             ran_clean(&ran),
+            ran.ran_on.clone(),
         ))
     })();
     env_down(who, def, suite, &wt, dev);
