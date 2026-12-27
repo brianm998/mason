@@ -2197,7 +2197,21 @@ pub fn seen(task: Option<u64>) -> Vec<Value> {
 /// then the run itself) agree, and a run queued here is only re-placed by [`keep_or_move`].
 const STICKY_MS: u64 = 600_000;
 
-type StickyKey = (String, u64, String, &'static str);
+/// The daemon's data folder first, as in [`crate::step_home`]: another daemon in the process (the
+/// tests run many, each with a project `scratch` and tasks from 0) has placements of its own.
+type StickyKey = (String, String, u64, String, &'static str);
+
+/// Whether `key` is this run, whichever daemon placed it.
+fn same_run(
+    key: &StickyKey,
+    project: &str,
+    task: Option<u64>,
+    suite: &str,
+    kind: &'static str,
+) -> bool {
+    (key.1.as_str(), key.2, key.3.as_str(), key.4) == (project, task.unwrap_or(0), suite, kind)
+}
+
 static STICKY: Mutex<BTreeMap<StickyKey, (Place, u64)>> = Mutex::new(BTreeMap::new());
 
 /// The node that ran each task's last `build` or `unit` check, for the next one's warm build.
@@ -2223,18 +2237,11 @@ pub fn forget_task(task: u64) {
 
 /// Forget the standing placement of a run that is over, so the next one is decided afresh.
 pub fn forget(project: &str, task: Option<u64>, suite: &str, kind: &'static str) {
-    MOVED.lock().unwrap_or_else(|e| e.into_inner()).remove(&(
-        project.to_string(),
-        task.unwrap_or(0),
-        suite.to_string(),
-        kind,
-    ));
-    STICKY.lock().unwrap_or_else(|e| e.into_inner()).remove(&(
-        project.to_string(),
-        task.unwrap_or(0),
-        suite.to_string(),
-        kind,
-    ));
+    for map in [&MOVED, &STICKY] {
+        map.lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .retain(|k, _| !same_run(k, project, task, suite, kind));
+    }
 }
 
 /// A `favor-local` run placed at `placed_at` stays where it was, except that one placed here
@@ -2279,8 +2286,9 @@ static MOVED: Mutex<BTreeMap<StickyKey, (Place, u64)>> = Mutex::new(BTreeMap::ne
 
 /// Record that a test step's run waiting for GitHub runner units was moved to node `nid`, after
 /// `waited_ms`. It is the run's placement from now on ([`place_of`]) and shows in [`seen`] with
-/// the reason. Returns the placement.
+/// the reason. `data` is the daemon's data folder. Returns the placement.
 pub fn moved_to_node(
+    data: &str,
     project: &str,
     task: Option<u64>,
     suite: &str,
@@ -2299,6 +2307,7 @@ pub fn moved_to_node(
     };
     MOVED.lock().unwrap_or_else(|e| e.into_inner()).insert(
         (
+            data.to_string(),
             project.to_string(),
             task.unwrap_or(0),
             suite.to_string(),
@@ -2362,6 +2371,7 @@ pub fn place_of_at(
         }
     }
     let key = (
+        d.cfg.data_dir.to_string_lossy().to_string(),
         project.to_string(),
         task.unwrap_or(0),
         suite.name.clone(),
@@ -3994,6 +4004,7 @@ mod tests {
     #[test]
     fn a_run_moved_to_a_node_says_so_and_is_forgotten_with_the_run() {
         let p = moved_to_node(
+            "/d",
             "pmv",
             Some(9_001),
             "cargo-workspace",
@@ -4019,7 +4030,13 @@ mod tests {
         assert!(MOVED
             .lock()
             .unwrap()
-            .get(&("pmv".into(), 9_001, "cargo-workspace".into(), "suite"))
+            .get(&(
+                "/d".into(),
+                "pmv".into(),
+                9_001,
+                "cargo-workspace".into(),
+                "suite"
+            ))
             .is_none());
     }
 
