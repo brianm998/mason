@@ -80,6 +80,12 @@ fn mixed_batch_cli_after_restart() {
     assert_eq!(base.base, "red");
     assert_eq!(base.outcome, "excused");
     assert!(base.parked_tasks.is_empty());
+    assert!(
+        base.base_verdict
+            .starts_with("red at the base (ledger, fix #"),
+        "{base:?}"
+    );
+    let base_verdict = base.base_verdict.clone();
 
     let bad = red(&report, "culprit_test");
     assert_eq!(bad.suite, "integration");
@@ -112,7 +118,9 @@ fn mixed_batch_cli_after_restart() {
     s.wait_daemon(&mut restarted);
     let status = s.mason_ok(&["landing"]);
     assert!(
-        status.contains("base_test — real, red at the base, excused (base red)"),
+        status.contains(&format!(
+            "base_test — real, {base_verdict}, excused (base red) [integration]"
+        )),
         "{status}"
     );
     assert!(
