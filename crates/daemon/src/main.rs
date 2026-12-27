@@ -112,7 +112,14 @@ fn main() {
             .and_then(|i| args.get(i + 1))
             .map(PathBuf::from);
         let Some(db) = db else { usage() };
-        match mason_daemon::selftest::run(&db) {
+        // The live configuration, which this build must be able to read before it takes over.
+        // An older daemon does not pass it.
+        let config_dir = args
+            .iter()
+            .position(|a| a == "--config-dir")
+            .and_then(|i| args.get(i + 1))
+            .map(PathBuf::from);
+        match mason_daemon::selftest::run(&db, config_dir.as_deref()) {
             Ok(said) => {
                 println!("{said}\nself-test passed");
                 std::process::exit(0);
@@ -238,24 +245,21 @@ fn main() {
     let file_port = match mason_daemon::config::load_daemon_port(&cfg.config_dir) {
         Ok(p) => p,
         Err(e) => {
-            eprintln!("masond: {}: {e}", cfg.config_dir.display());
-            std::process::exit(1);
+            bad_config(&cfg, demo, &e);
         }
     };
     match mason_daemon::config::load_retention_days(&cfg.config_dir) {
         Ok(Some(n)) => cfg.retention_days = n,
         Ok(None) => {}
         Err(e) => {
-            eprintln!("masond: {}: {e}", cfg.config_dir.display());
-            std::process::exit(1);
+            bad_config(&cfg, demo, &e);
         }
     }
     match mason_daemon::config::load_force_ttl_h(&cfg.config_dir) {
         Ok(Some(n)) => cfg.force_ttl = std::time::Duration::from_secs(n.saturating_mul(3600)),
         Ok(None) => {}
         Err(e) => {
-            eprintln!("masond: {}: {e}", cfg.config_dir.display());
-            std::process::exit(1);
+            bad_config(&cfg, demo, &e);
         }
     }
     match mason_daemon::config::load_debts(&cfg.config_dir) {
@@ -268,82 +272,71 @@ fn main() {
             }
         }
         Err(e) => {
-            eprintln!("masond: {}: {e}", cfg.config_dir.display());
-            std::process::exit(1);
+            bad_config(&cfg, demo, &e);
         }
     }
     match mason_daemon::config::load_debt_pay(&cfg.config_dir) {
         Ok(p) => cfg.debt_pay = p,
         Err(e) => {
-            eprintln!("masond: {}: {e}", cfg.config_dir.display());
-            std::process::exit(1);
+            bad_config(&cfg, demo, &e);
         }
     }
     match mason_daemon::config::load_debt_budget(&cfg.config_dir) {
         Ok(b) => cfg.debt_budget = b,
         Err(e) => {
-            eprintln!("masond: {}: {e}", cfg.config_dir.display());
-            std::process::exit(1);
+            bad_config(&cfg, demo, &e);
         }
     }
     match mason_daemon::config::load_idle_end_h(&cfg.config_dir) {
         Ok(Some(n)) => cfg.idle_end_h = n,
         Ok(None) => {}
         Err(e) => {
-            eprintln!("masond: {}: {e}", cfg.config_dir.display());
-            std::process::exit(1);
+            bad_config(&cfg, demo, &e);
         }
     }
     match mason_daemon::config::load_move_after(&cfg.config_dir) {
         Ok(v) => cfg.move_after_ms = v,
         Err(e) => {
-            eprintln!("masond: {}: {e}", cfg.config_dir.display());
-            std::process::exit(1);
+            bad_config(&cfg, demo, &e);
         }
     }
     match mason_daemon::config::load_health(&cfg.config_dir) {
         Ok(Some(h)) => cfg.health = h,
         Ok(None) => {}
         Err(e) => {
-            eprintln!("masond: {}: {e}", cfg.config_dir.display());
-            std::process::exit(1);
+            bad_config(&cfg, demo, &e);
         }
     }
     match mason_daemon::config::load_flow(&cfg.config_dir) {
         Ok(Some(f)) => cfg.flow = f,
         Ok(None) => {}
         Err(e) => {
-            eprintln!("masond: {}: {e}", cfg.config_dir.display());
-            std::process::exit(1);
+            bad_config(&cfg, demo, &e);
         }
     }
     match mason_daemon::config::load_task_budget(&cfg.config_dir) {
         Ok(Some(b)) => cfg.task_budget = b,
         Ok(None) => {}
         Err(e) => {
-            eprintln!("masond: {}: {e}", cfg.config_dir.display());
-            std::process::exit(1);
+            bad_config(&cfg, demo, &e);
         }
     }
     match mason_daemon::config::load_second_stage(&cfg.config_dir) {
         Ok(on) => cfg.second_stage = on,
         Err(e) => {
-            eprintln!("masond: {}: {e}", cfg.config_dir.display());
-            std::process::exit(1);
+            bad_config(&cfg, demo, &e);
         }
     }
     match mason_daemon::config::load_onboarding(&cfg.config_dir) {
         Ok(o) => cfg.onboarding = o,
         Err(e) => {
-            eprintln!("masond: {}: {e}", cfg.config_dir.display());
-            std::process::exit(1);
+            bad_config(&cfg, demo, &e);
         }
     }
     match mason_daemon::config::load_newproject(&cfg.config_dir) {
         Ok(n) => cfg.newproject = n,
         Err(e) => {
-            eprintln!("masond: {}: {e}", cfg.config_dir.display());
-            std::process::exit(1);
+            bad_config(&cfg, demo, &e);
         }
     }
     // `default_port` stands in for the built-in default in a test-config build only (s51).
@@ -353,42 +346,36 @@ fn main() {
     cfg.lan = match mason_daemon::config::load_lan(&cfg.config_dir) {
         Ok(l) => l,
         Err(e) => {
-            eprintln!("masond: {}: {e}", cfg.config_dir.display());
-            std::process::exit(1);
+            bad_config(&cfg, demo, &e);
         }
     };
     cfg.node = match mason_daemon::config::load_node(&cfg.config_dir) {
         Ok(n) => n,
         Err(e) => {
-            eprintln!("masond: {}: {e}", cfg.config_dir.display());
-            std::process::exit(1);
+            bad_config(&cfg, demo, &e);
         }
     };
     cfg.llm_policy = match mason_daemon::config::load_llm_policy(&cfg.config_dir) {
         Ok(p) => p,
         Err(e) => {
-            eprintln!("masond: {}: {e}", cfg.config_dir.display());
-            std::process::exit(1);
+            bad_config(&cfg, demo, &e);
         }
     };
     cfg.llm_routing = match mason_daemon::config::load_llm_routing(&cfg.config_dir) {
         Ok(p) => p,
         Err(e) => {
-            eprintln!("masond: {}: {e}", cfg.config_dir.display());
-            std::process::exit(1);
+            bad_config(&cfg, demo, &e);
         }
     };
     cfg.telemetry = match mason_daemon::config::load_telemetry(&cfg.config_dir) {
         Ok(t) => t,
         Err(e) => {
-            eprintln!("masond: {}: {e}", cfg.config_dir.display());
-            std::process::exit(1);
+            bad_config(&cfg, demo, &e);
         }
     };
     // `[nodes]` is read live afterwards; a bad table is refused here, as a bad `[lan]` is.
     if let Err(e) = mason_daemon::config::load_nodes(&cfg.config_dir) {
-        eprintln!("masond: {}: {e}", cfg.config_dir.display());
-        std::process::exit(1);
+        bad_config(&cfg, demo, &e);
     }
     cfg.lan.enabled |= cli_lan;
     if let Some(p) = cli_lan_port {
@@ -426,8 +413,7 @@ fn main() {
                 home.and_then(|h| mason_daemon::store_move::default_store_dir(&cfg.data_dir, &h));
         }
         Err(e) => {
-            eprintln!("masond: {}: {e}", cfg.config_dir.display());
-            std::process::exit(1);
+            bad_config(&cfg, demo, &e);
         }
     }
     if let Some(dir) = cfg.store_dir.clone() {
@@ -543,6 +529,9 @@ fn main() {
         })
         .await
         .map_err(|e| e.to_string())??;
+        if !demo {
+            mason_daemon::config_check::clear(&d.cfg.data_dir);
+        }
         if demo && !demo_manual {
             d.spawn_demo_player(demo_step);
         }
@@ -650,10 +639,39 @@ fn main() {
             std::process::exit(mason_daemon::daemon::INCOMPATIBLE_EXIT);
         }
         Err(e) => {
+            // A database that cannot be opened still counts as a crash and rolls back.
+            if !demo
+                && !e.starts_with("cannot open the store")
+                && mason_daemon::config_check::check(&cfg_after.config_dir).is_err()
+            {
+                bad_config(&cfg_after, demo, &e);
+            }
             eprintln!("masond: {e}");
             std::process::exit(1);
         }
     }
+}
+
+/// A configuration file cannot be read: a refusal, not a crash. Say so in boots.log, so the
+/// loader does not count the start it recorded as a build that died and roll it back, and keep
+/// the reason for the owner (task #3990). A demo leaves nothing behind.
+fn bad_config(cfg: &DaemonConfig, demo: bool, e: &str) -> ! {
+    let why = mason_daemon::config_check::check(&cfg.config_dir)
+        .err()
+        .unwrap_or_else(|| format!("{}: {e}", cfg.config_dir.display()));
+    eprintln!("masond: {why}");
+    if let Some(sha) = &cfg.runtime_sha {
+        use mason_daemon::update::{Boots, Runtimes};
+        Boots::new(&Runtimes::new(&cfg.data_dir)).record(
+            mason_daemon::daemon::now_ms(),
+            sha,
+            "refused",
+        );
+    }
+    if !demo {
+        mason_daemon::config_check::note(&cfg.data_dir, &why);
+    }
+    std::process::exit(1);
 }
 
 /// Nothing that exists can read the database and no backup can be put back: leave an alert and
