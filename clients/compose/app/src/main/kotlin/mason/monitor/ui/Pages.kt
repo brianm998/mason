@@ -887,7 +887,7 @@ internal fun LandingItems(model: MonitorModel, items: List<mason.v1.TaskLanding>
             }
             val hasSteps = !grp.header?.steps.isNullOrEmpty()
             if (hasSteps) {
-                grp.header?.let { LandingStepStrip(it, model.daemonNow()) }
+                grp.header?.let { key(model.landingFrom) { LandingStepStrip(it, model.daemonNow()) } }
                 grp.header?.let { mason.monitor.LandingSteps.nothingReported(it) }?.let { Text(it, style = theme.small(color = theme.muted), modifier = Modifier.testTag("batchheader:progress:${grp.batch}")) }
             } else batchStepBar(grp)?.let { StepBar(it, theme) }
             val why = grp.header?.severity_reason.orEmpty()
