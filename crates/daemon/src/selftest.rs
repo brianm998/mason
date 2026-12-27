@@ -1,7 +1,7 @@
 // SPDX-License-Identifier: GPL-3.0-or-later
 
 //! What a new build proves before it takes over (`masond selftest --db COPY`):
-//! its migrations run on a copy of the real database and the copy is
+//! it reads the live configuration (`--config-dir`, task #3990), its migrations run on a copy of the real database and the copy is
 //! consistent; the golden event logs recorded from earlier builds still replay
 //! to the same states; and, in a sandbox of its own (a scratch repository, the
 //! scripted stand-in agent, a throwaway data directory), a scripted task goes
@@ -40,8 +40,17 @@ const GOLDEN: [(&str, &str); 5] = [
     ),
 ];
 
-pub fn run(db_copy: &Path) -> Result<String, String> {
+pub fn run(db_copy: &Path, config_dir: Option<&Path>) -> Result<String, String> {
+    let read = match config_dir {
+        Some(dir) => {
+            crate::config_check::check(dir)
+                .map_err(|e| format!("this build cannot read the live configuration:\n{e}"))?;
+            "configuration: the live files are readable"
+        }
+        None => "configuration: not given, so not checked",
+    };
     let said = [
+        read.to_string(),
         migrations(db_copy)?,
         golden()?,
         scripted_task(Kind::Lands)?,

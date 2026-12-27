@@ -142,6 +142,14 @@ fn a_clean_batch_merges_and_promotes() {
     assert_eq!(a.merged, [1, 2, 3]);
     assert!(a.ejected.is_empty() && a.already.is_empty());
     assert_eq!(b.union_diff(&a), ["a.txt", "b.txt", "c.txt"]);
+    // A refused push moves nothing (task 4179).
+    let base = fx.origin_main();
+    let held = b
+        .finish_gated(&a, &|| Box::new(()), &mut |_| true, &nop, &|| false)
+        .unwrap()
+        .unwrap();
+    assert!(matches!(held, Finish::Withheld), "{held:?}");
+    assert_eq!(fx.origin_main(), base);
     let f = b.finish(&a, &mut |_| true, &nop).unwrap().unwrap();
     let Finish::Promoted { commit, folds } = f else {
         panic!("{f:?}")

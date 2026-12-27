@@ -236,6 +236,28 @@ data class TaskGraphGeometry(
     private val slotOrigin get() =
         if (vertical) MARGIN + bandGutter + (if (groupGutter > 0) groupGutter else BAND_LABEL_HEIGHT) else MARGIN + bandGutter + groupGutter
 
+    /** Whether [other] draws the cards at another size or orientation than this. */
+    fun relaidFrom(other: TaskGraphGeometry) =
+        size != other.size || scale != other.scale || vertical != other.vertical || textZoom != other.textZoom
+
+    /**
+     * The scroll, in dp, that keeps the slot and lane nearest the origin of [from] nearest it here, when the card
+     * size or the orientation changes (#3766). [scroll] is (sideways, down) over [from]; the answer is the same
+     * here. The position is carried as a number of slots and lanes, so the start stays the start. A known
+     * viewport ([viewportWidth] or [viewportHeight] above 0) keeps the answer within what can be scrolled.
+     */
+    fun keptScroll(from: TaskGraphGeometry, scroll: GPoint, viewportWidth: Double = 0.0, viewportHeight: Double = 0.0): GPoint {
+        val slots = (if (from.vertical) scroll.y else scroll.x) / from.slotPitch
+        val lanes = (if (from.vertical) scroll.x else scroll.y) / from.lanePitch
+        val along = slots * slotPitch
+        val across = lanes * lanePitch
+        fun within(v: Double, canvas: Double, viewport: Double) = if (viewport > 0) min(v, max(0.0, canvas - viewport)) else v
+        return GPoint(
+            within(if (vertical) across else along, canvasWidth, viewportWidth),
+            within(if (vertical) along else across, canvasHeight, viewportHeight),
+        )
+    }
+
     /** The position along the slot axis of a slot's card (x when horizontal, y when vertical). */
     fun slotOffset(slot: Int) = slotOrigin + slot * slotPitch
 

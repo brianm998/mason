@@ -16,8 +16,11 @@ import androidx.compose.ui.test.ComposeUiTest
 import androidx.compose.ui.test.ExperimentalTestApi
 import androidx.compose.ui.test.assertIsEnabled
 import androidx.compose.ui.test.assertIsNotEnabled
+import androidx.compose.ui.test.assertIsOff
+import androidx.compose.ui.test.assertIsOn
 import androidx.compose.ui.test.captureToImage
 import androidx.compose.ui.test.getBoundsInRoot
+import androidx.compose.ui.test.onNodeWithText
 import androidx.compose.ui.test.onNodeWithTag
 import androidx.compose.ui.test.performClick
 import androidx.compose.ui.test.performScrollTo
@@ -29,6 +32,7 @@ import mason.monitor.MemoryPreferences
 import mason.monitor.MonitorModel
 import mason.monitor.ProjectCardContent
 import mason.monitor.SettingsSnapshot
+import mason.monitor.TestGroups
 import mason.v1.BatchStep
 import mason.v1.BatchSuiteRun
 import mason.v1.CiStatus
@@ -97,11 +101,13 @@ class TestGroupsUiTest {
                     m.editTestGroups { d -> d.update(0) { it.copy(upTo = "30") }.update(1) { it.copy(name = "Medium", warnOnly = true) } }
                     m.testGroupsError = "test group `medium` is not in `nightly`: nightly must cover every group, so every test runs at least once a night"
                 },
+                "landing" to model(answer.replace(""""testing","nightly"""", """"testing","landing","nightly"""")),
                 "viewer" to model(answer, owner = false),
             )
             for ((name, m) in scenes) runDesktopComposeUiTest(width = 800, height = 2200) {
                 show(dark, width) { TestGroupsBody(m, m.settings!!) }
                 if (name != "no-groups") {
+                    fits("settings:test-groups:0:landing", width)
                     fits("settings:test-groups:0:nightly", width)
                     fits("settings:test-groups:0:warns", width)
                 }
@@ -123,6 +129,24 @@ class TestGroupsUiTest {
             onNodeWithTag("settings:test-groups:confirm").performClick()
         }
         assertEquals(listOf("""{"confirm":true,"set":{"test_groups.medium.on_red":"warn"}}"""), sent.mapNotNull { it.raw?.json })
+    }
+
+    @Test fun theLandingLineGoesWhenAGroupTicksLanding() {
+        val sent = mutableListOf<Command>()
+        val m = model(answer, sent = sent)
+        runComposeUiTest {
+            show(false, 700.dp) { TestGroupsBody(m, m.settings!!) }
+            onNodeWithText(TestGroups.NO_LANDING).assertExists()
+            onNodeWithTag("settings:test-groups:0:landing").performScrollTo().assertIsOff().performClick().assertIsOn()
+            onNodeWithText(TestGroups.NO_LANDING).assertDoesNotExist()
+            onNodeWithText(TestGroups.CHANGED_AT_LANDING).assertExists()
+            onNodeWithTag("settings:test-groups:0:landing").performScrollTo().performClick().assertIsOff()
+            onNodeWithText(TestGroups.NO_LANDING).assertExists()
+            onNodeWithTag("settings:test-groups:save").assertDoesNotExist()
+            onNodeWithTag("settings:test-groups:0:landing").performScrollTo().performClick()
+            onNodeWithTag("settings:test-groups:save").performScrollTo().performClick()
+        }
+        assertEquals(listOf("""{"set":{"test_groups.fast.steps":["develop","testing","landing","nightly"]}}"""), sent.mapNotNull { it.raw?.json })
     }
 
     @Test fun aViewerCannotChangeAnything() = runComposeUiTest {

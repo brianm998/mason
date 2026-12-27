@@ -41,6 +41,10 @@ pub const STEPS: [&str; 8] = [
 const HASH_CAP: u64 = 512 * 1024 * 1024;
 /// Most bytes of a job log read.
 const LOG_CAP: u64 = 4 * 1024 * 1024;
+/// The largest log of a failed job that is downloaded to keep its end, and how much is kept.
+const FAILED_LOG_CAP: u64 = 64 * 1024 * 1024;
+const FAILED_LOG_BYTES: u64 = 64 * 1024;
+const FAILED_LOG_LINES: usize = 300;
 /// A run may be created a little before the clock MASON noted at the start.
 const SLACK_MS: u64 = 60_000;
 
@@ -217,6 +221,17 @@ fn worse(a: RunState, b: RunState) -> RunState {
 fn tail(text: &str, n: usize) -> String {
     let lines: Vec<&str> = text.lines().collect();
     lines[lines.len().saturating_sub(n)..].join("\n")
+}
+
+/// The last [`FAILED_LOG_LINES`] lines of a file, from at most its last [`FAILED_LOG_BYTES`].
+fn file_tail(path: &std::path::Path) -> std::io::Result<String> {
+    use std::io::{Read, Seek, SeekFrom};
+    let mut f = std::fs::File::open(path)?;
+    let start = f.metadata()?.len().saturating_sub(FAILED_LOG_BYTES);
+    f.seek(SeekFrom::Start(start))?;
+    let mut buf = vec![];
+    f.take(FAILED_LOG_BYTES).read_to_end(&mut buf)?;
+    Ok(tail(&String::from_utf8_lossy(&buf), FAILED_LOG_LINES))
 }
 
 /// `::release-step <name> [started|succeeded|failed]` lines of a log, as `name state`.
@@ -403,6 +418,16 @@ impl GitHubRelease {
                 name: j.name.clone(),
                 infra: self.reason_of(j),
                 fills_draft: self.train.step_of(&j.name) == Some("draft"),
+                step: j
+                    .steps
+                    .iter()
+                    .find(|s| {
+                        matches!(
+                            s.conclusion.as_deref(),
+                            Some("failure" | "timed_out" | "cancelled")
+                        )
+                    })
+                    .map(|s| s.name.clone()),
             })
             .collect();
         // A rerun also runs the dependants of a failed job: after a destination upload ran in
@@ -906,6 +931,28 @@ impl ReleaseProvider for GitHubRelease {
             });
         }
         Ok(Some(RunFailures { runs }))
+    }
+
+    fn failed_job_log(&self, run: &RunRef, job: &str) -> Result<Option<String>, ApiError> {
+        let seen = self.seen(&Run::parse(run)?)?;
+        let found = seen
+            .iter()
+            .flat_map(|s| &s.jobs)
+            .find(|j| j.name == job && j.id != 0 && Self::unsuccessful(j));
+        let Some(j) = found else {
+            return Ok(None);
+        };
+        let cannot = |m: String| ApiError::new(ErrorKind::Unavailable, m);
+        std::fs::create_dir_all(&self.scratch).map_err(|e| cannot(e.to_string()))?;
+        let p = self.scratch.join(format!("failed-job-{}.log", j.id));
+        let got = self.gh.job_log_capped(j.id, &p, FAILED_LOG_CAP);
+        let out = match got {
+            Ok(true) => file_tail(&p).map_err(|e| cannot(e.to_string())),
+            Ok(false) => Err(cannot("the log is missing or too large to download".into())),
+            Err(e) => Err(e),
+        };
+        let _ = std::fs::remove_file(&p);
+        out.map(Some)
     }
 
     fn rerun_failed(&self, run: &RunRef) -> Result<RunRef, ApiError> {

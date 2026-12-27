@@ -245,6 +245,36 @@ fn the_card_is_not_red_when_every_failure_passed_later() {
 }
 
 #[test]
+fn an_unchanged_store_is_not_asked_for_greens_again() {
+    let t = world_red(TWO_TESTS);
+    let (_, tree) = t.land("one.txt");
+    let reads = || t.w.d.store.green_rows_reads();
+    let left = |n: u32| {
+        let c = t.card();
+        let line = format!("Full run on {}: {n} of 2 failures left", T::short(&t.red));
+        assert_eq!(c.line, line);
+    };
+    left(2);
+    let first = reads();
+    left(2);
+    assert_eq!(reads(), first, "nothing changed");
+    t.passes(&tree, &["a::b"]);
+    left(1);
+    assert_eq!(reads(), first + 1, "a new green of the same tree");
+    // One name fewer is asked for once, then not again.
+    left(1);
+    left(1);
+    assert_eq!(reads(), first + 2);
+    // A green on a later commit is still seen.
+    let (tip, tree) = t.land("two.txt");
+    t.passes(&tree, &["a::c"]);
+    let c = t.card();
+    assert_eq!(c.full_state, "settled", "{}", c.line);
+    assert_eq!(c.sha, tip);
+    assert_eq!(reads(), first + 3);
+}
+
+#[test]
 fn a_pass_on_a_commit_without_the_fix_settles_nothing() {
     let t = world_red(r#"[{"workflow":"CI","job":"test (1)","group":"test","signatures":["a::b"]}]"#);
     let (before_sha, before) = t.land("one.txt");
@@ -470,7 +500,13 @@ fn entry(t: &T) -> Option<mason_store::LedgerRow> {
 
 fn no_greens(t: &T) -> bool {
     let names = ["a::b".to_string()];
-    t.w.d.store.green_rows_of("scratch", &names).unwrap().is_empty()
+    head(&t.w);
+    let trees: Vec<String> = sh(&t.w.s.repo, &["log", "--all", "--format=%T"])
+        .lines()
+        .map(String::from)
+        .collect();
+    let store = &t.w.d.store;
+    store.green_rows_of("scratch", &names, &trees).unwrap().is_empty()
 }
 
 #[test]

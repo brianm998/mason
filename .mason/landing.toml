@@ -29,6 +29,10 @@ window   = "10m"
 # first time at landing, went red, and needed about five split rounds to find the culprits.
 max_size = 4
 parallel = 1
+# A red the ladder could not pin goes to a light LLM session before every task is sent back; it may
+# name one task (or an interacting pair). It names none: every task goes back as before (#2100).
+# A top-level key: under [on_red] it was ignored until #3991.
+llm_blame = true
 # 2026-12-17, owner (#3012): a task whose test step ran on the current base, and whose files the
 # base has not moved in since, lands alone with lint and the build floor; the batch and exit tiers
 # run on the new tip afterwards (#1673). Landing a combined batch of tested tasks spent about 16 min
@@ -123,10 +127,6 @@ post_land_revert = true
 # and is not repeated on the same red, and at most 3 attempts may fail per batch (2026-12-15).
 fix_attempts = 3
 fix_failures = 3
-
-# A red the ladder could not pin goes to a light LLM session before every task is sent back; it may
-# name one task (or an interacting pair). It names none: every task goes back as before (#2100).
-llm_blame = true
 
 # Every batch is linted before it lands, whether its tests ran or were skipped (s521): the
 # `command` of each suite named here, in the batch's worktree (so its build directory is reused).
