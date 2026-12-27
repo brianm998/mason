@@ -124,4 +124,6 @@ level = "unit"
         text.contains("ok 1 - only") && !text.contains("GitHub"),
         "{text}"
     );
+    // Left there, a later GitHub placement of this tree would read the local log as its own.
+    assert!(!logs.path().join(format!("{id}.remote")).exists());
 }
