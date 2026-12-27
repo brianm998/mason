@@ -32,6 +32,7 @@ use mason_adapter_api::service::{ErrorKind, Observed, PollEvent, Poller};
 use mason_adapters::github::{ActionRun, GitHub, TokenRef};
 use mason_landing::git;
 use mason_step_host::registry::{read_kv, write_kv};
+use std::collections::BTreeMap;
 use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
 use std::sync::{Arc, Mutex};
@@ -2652,10 +2653,11 @@ struct State {
     /// means "completed", so a failed artifact download is tried again (#1541).
     completed: bool,
     completed_ms: Option<u64>,
-    /// Artifact downloads that failed (an error, not "no such artifact") since the run ended,
-    /// and when the first did.
+    /// Failed reads of a finished coverage map's artifacts ([`collect_finished_map`]).
     dl_fails: u32,
-    dl_first_ms: Option<u64>,
+    /// Per artifact not yet downloaded: the downloads that failed (an error, not "no such
+    /// artifact") since the run ended, and when the first did.
+    dl_by: BTreeMap<String, (u32, u64)>,
     /// GitHub finished the run while no thread of ours was collecting it, and its units were
     /// given back (#787). The record is still attachable: a later call for the same run
     /// clears this and collects the result from GitHub.
@@ -2721,7 +2723,14 @@ impl State {
                 ("completed", (self.completed as u8).to_string()),
                 ("completed_ms", opt(self.completed_ms)),
                 ("dl_fails", self.dl_fails.to_string()),
-                ("dl_first_ms", opt(self.dl_first_ms)),
+                (
+                    "dl_by",
+                    self.dl_by
+                        .iter()
+                        .map(|(name, (n, first))| format!("{name}:{n}:{first}"))
+                        .collect::<Vec<_>>()
+                        .join(","),
+                ),
                 ("released", (self.released as u8).to_string()),
                 ("ref_deleted", (self.ref_deleted as u8).to_string()),
                 ("dispatched", (self.dispatched as u8).to_string()),
@@ -2779,7 +2788,14 @@ impl State {
             completed: flag("completed"),
             completed_ms: n("completed_ms"),
             dl_fails: s("dl_fails").parse().unwrap_or(0),
-            dl_first_ms: n("dl_first_ms"),
+            dl_by: s("dl_by")
+                .split(',')
+                .filter_map(|e| {
+                    let mut f = e.split(':');
+                    let name = f.next()?.to_string();
+                    Some((name, (f.next()?.parse().ok()?, f.next()?.parse().ok()?)))
+                })
+                .collect(),
             released: flag("released"),
             ref_deleted: flag("ref_deleted"),
             dispatched: flag("dispatched"),
@@ -4197,7 +4213,7 @@ fn execute_watched(
                 site.poll_s,
                 st.run_id.is_some(),
                 st.picked_ms.is_some(),
-                artifact_misses > 0 || st.dl_fails > 0,
+                artifact_misses > 0 || !st.dl_by.is_empty(),
                 waited,
                 deadline,
             ),
@@ -4555,7 +4571,7 @@ fn poll(
                     id,
                     // Unchanged since the last look: a run that ended is looked at again only
                     // while its artifact is awaited.
-                    status: if *misses > 0 || st.completed || st.dl_fails > 0 {
+                    status: if *misses > 0 || st.completed {
                         "completed".into()
                     } else if st.picked_ms.is_some() {
                         "in_progress".into()
@@ -4653,7 +4669,9 @@ fn poll(
             run.url
         )));
     }
-    let _ = std::fs::remove_dir_all(scratch);
+    // Kept from one poll to the next, so an artifact that arrived is not fetched again (#3992);
+    // by run, so nothing left of an earlier run is taken for this one's.
+    let scratch = &scratch.join(run.id.to_string());
     std::fs::create_dir_all(scratch).map_err(|e| {
         mason_adapter_api::service::ApiError::new(ErrorKind::Unavailable, e.to_string())
     })?;
@@ -4661,6 +4679,7 @@ fn poll(
         let (mut got, mut absent) = (vec![], vec![]);
         let mut cut: Vec<(u32, Vec<u8>)> = vec![];
         let mut cut_files: Files = vec![];
+        let (mut retry, mut gave_up) = (false, None);
         for k in st.shards.clone() {
             let zip = scratch.join(format!("artifact-{k}.zip"));
             match download(site, st, rec, run.id, &artifact_name(true, k), &zip, now)? {
@@ -4669,13 +4688,21 @@ fn poll(
                     absent.push(k);
                     continue;
                 }
+                // The other shards are fetched meanwhile.
                 Dl::Retry => {
-                    poller.observe(secs, Observed::Changed { etag: None });
-                    return Ok(Step::Wait);
+                    retry = true;
+                    continue;
                 }
-                Dl::Fail(why) => return Ok(Step::Fail(why)),
+                // A shard that cannot be downloaded is a missing one (#3992).
+                Dl::Fail(why) => {
+                    tracing::warn!(shard = k, "{why}");
+                    gave_up = Some(why);
+                    absent.push(k);
+                    continue;
+                }
             }
             let into = scratch.join(format!("files-{k}"));
+            let _ = std::fs::remove_dir_all(&into);
             std::fs::create_dir_all(&into).map_err(|e| {
                 mason_adapter_api::service::ApiError::new(ErrorKind::Unavailable, e.to_string())
             })?;
@@ -4690,6 +4717,10 @@ fn poll(
                 }
                 Err(e) => return Ok(Step::Fail(format!("run {}: shard {k}: {e}", run.url))),
             }
+        }
+        if retry {
+            poller.observe(secs, Observed::Changed { etag: None });
+            return Ok(Step::Wait);
         }
         if !cut.is_empty() {
             let jobs = fresh_jobs(site, run.id)?;
@@ -4718,9 +4749,9 @@ fn poll(
             return Ok(Step::Wait);
         }
         if got.is_empty() {
-            return Ok(Step::Fail(no_artifact_why(
-                site, live, st, run.id, &run.url, &conclusion, now,
-            )));
+            return Ok(Step::Fail(gave_up.unwrap_or_else(|| {
+                no_artifact_why(site, live, st, run.id, &run.url, &conclusion, now)
+            })));
         }
         return Ok(Step::Parts(got, absent));
     }
@@ -4745,6 +4776,7 @@ fn poll(
         return Ok(Step::Wait);
     }
     let into = scratch.join("files");
+    let _ = std::fs::remove_dir_all(&into);
     std::fs::create_dir_all(&into).map_err(|e| {
         mason_adapter_api::service::ApiError::new(ErrorKind::Unavailable, e.to_string())
     })?;
@@ -4777,9 +4809,9 @@ enum Dl {
     Fail(String),
 }
 
-/// Download one artifact. An error from GitHub or the blob store (Azure's 503 `ServerBusy`)
+/// Download one artifact to `zip`, unless an earlier poll already did. An error from GitHub or the blob store (Azure's 503 `ServerBusy`)
 /// is counted and tried again at the next poll, and ends the check after a bounded number of
-/// failures or time. A rate limit is the poller's to wait out.
+/// failures or time, counted for this artifact alone. A rate limit is the poller's to wait out.
 fn download(
     site: &Site,
     st: &mut State,
@@ -4789,26 +4821,30 @@ fn download(
     zip: &Path,
     now: u64,
 ) -> Result<Dl, mason_adapter_api::service::ApiError> {
+    // Present only when whole: a download goes to another name first.
+    if zip.is_file() {
+        return Ok(Dl::Got(true));
+    }
     match site.gh.download_artifact(run, name, zip) {
         Ok(b) => {
-            if st.dl_fails > 0 {
-                st.dl_fails = 0;
-                st.dl_first_ms = None;
+            if st.dl_by.remove(name).is_some() {
                 st.save(rec);
             }
             Ok(Dl::Got(b))
         }
         Err(e) if matches!(e.kind, ErrorKind::RateLimited { .. }) => Err(e),
         Err(e) => {
-            st.dl_fails += 1;
-            let first = *st.dl_first_ms.get_or_insert(now);
+            let (fails, first) = {
+                let f = st.dl_by.entry(name.to_string()).or_insert((0, now));
+                f.0 = f.0.saturating_add(1);
+                *f
+            };
             st.save(rec);
-            if st.dl_fails >= DOWNLOAD_FAILS_MAX
+            if fails >= DOWNLOAD_FAILS_MAX
                 || now.saturating_sub(first) >= DOWNLOAD_FAILS_WINDOW_MS
             {
                 Ok(Dl::Fail(format!(
-                    "the artifact of run {run} could not be downloaded ({} failures since the run ended): {e}",
-                    st.dl_fails
+                    "the artifact {name} of run {run} could not be downloaded ({fails} failures since the run ended): {e}"
                 )))
             } else {
                 Ok(Dl::Retry)
@@ -12644,12 +12680,13 @@ mod tests {
             sha: "abc".into(),
             completed: true,
             dl_fails: 2,
-            dl_first_ms: Some(7),
+            dl_by: BTreeMap::from([(artifact_name(true, 2), (3, 7))]),
             ..Default::default()
         };
         st.save(&p);
         let back = State::load(&p).unwrap();
-        assert!(back.completed && back.dl_fails == 2 && back.dl_first_ms == Some(7));
+        assert!(back.completed && back.dl_fails == 2);
+        assert_eq!(back.dl_by, st.dl_by);
         let text = std::fs::read_to_string(&p).unwrap();
         let old: String = text
             .lines()
@@ -12658,7 +12695,7 @@ mod tests {
             .collect();
         std::fs::write(&p, old).unwrap();
         let back = State::load(&p).unwrap();
-        assert!(!back.completed && back.dl_fails == 0 && back.dl_first_ms.is_none());
+        assert!(!back.completed && back.dl_fails == 0 && back.dl_by.is_empty());
     }
 
     #[test]
@@ -13910,6 +13947,10 @@ mod tests {
         /// The jobs ran for longer than the step limit allows (a cut-off at GitHub's limit); else
         /// a runner that was shut down part way.
         at_limit: bool,
+        /// How many more downloads of a shard's first-run artifact answer 503.
+        fails: Mutex<std::collections::BTreeMap<u32, u32>>,
+        /// The shard of each first-run download asked for.
+        downloads: Mutex<Vec<u32>>,
     }
 
     impl ShardGh {
@@ -14006,6 +14047,17 @@ mod tests {
 
         fn download(&self, r: &Request, dest: &Path) -> Result<Response, Transport> {
             let k: u32 = r.url.rsplit('/').next().unwrap().parse().unwrap();
+            if !self.branch().contains("-s1") {
+                self.downloads.lock().unwrap().push(k);
+                if let Some(n) = self.fails.lock().unwrap().get_mut(&k).filter(|n| **n > 0) {
+                    *n -= 1;
+                    return Ok(Response {
+                        status: 503,
+                        headers: vec![],
+                        body: "ServerBusy".into(),
+                    });
+                }
+            }
             let from = match self.cut_zips.get(&k) {
                 Some(z) if !self.branch().contains("-s1") => z,
                 _ => &self.zips[&k],
@@ -14072,11 +14124,13 @@ mod tests {
         width: u32,
         hang_wave: Option<usize>,
     ) -> (Finished, Arc<ShardGh>, Repo) {
-        run_shards_full(outputs, lost, width, hang_wave, &[], false)
+        run_shards_full(outputs, lost, width, hang_wave, &[], false, &[])
     }
 
     /// [`run_shards_hanging`] where the first run of the shards in `cut` (with the output given
-    /// for them) left no `result.json`; `at_limit`: its job ran past the step limit.
+    /// for them) left no `result.json`; `at_limit`: its job ran past the step limit; `fails`:
+    /// (shard, how many downloads of its first-run artifact fail). A run still asking after a
+    /// hundred downloads is stopped, and so does not finish.
     fn run_shards_full(
         outputs: &[(&str, i32)],
         lost: Vec<u32>,
@@ -14084,6 +14138,7 @@ mod tests {
         hang_wave: Option<usize>,
         cut: &[u32],
         at_limit: bool,
+        fails: &[(u32, u32)],
     ) -> (Finished, Arc<ShardGh>, Repo) {
         let r = repo();
         token();
@@ -14108,6 +14163,8 @@ mod tests {
             cancels: Mutex::new(0),
             cut_zips,
             at_limit,
+            fails: Mutex::new(fails.iter().copied().collect()),
+            downloads: Default::default(),
         });
         let site = Site {
             cwd: r.wt.clone(),
@@ -14154,8 +14211,8 @@ mod tests {
         };
         let mut spec = sharded_spec("sh1", &lists);
         spec.width = width;
-        let Ok(Outcome::Done(f)) = execute_sharded(&site, &spec, &dir, &|| None, &Grant::test())
-        else {
+        let stop = || (gh.downloads.lock().unwrap().len() > 100).then_some(StopWhy::Skipped);
+        let Ok(Outcome::Done(f)) = execute_sharded(&site, &spec, &dir, &stop, &Grant::test()) else {
             panic!("the sharded run did not finish");
         };
         (f, gh, r)
@@ -14164,6 +14221,41 @@ mod tests {
     const A: &str = "test a ... ok\ntest b ... ok\n";
     const C: &str = "test c ... ok\n";
     const D: &str = "test d ... ok\n";
+
+    fn downloads_of(gh: &ShardGh, k: u32) -> usize {
+        let all = gh.downloads.lock().unwrap();
+        all.iter().filter(|d| **d == k).count()
+    }
+
+    /// #3992: the shards that do download do not clear the count of the one that never does: it
+    /// ends as a missing shard, run again by itself, and the others' results are kept.
+    #[test]
+    fn a_shard_that_never_downloads_ends_as_missing_beside_shards_that_do() {
+        let outputs = [(A, 0), (C, 0), (D, 0)];
+        let (f, gh, _) =
+            run_shards_full(&outputs, vec![], 0, None, &[], false, &[(2, u32::MAX)]);
+        assert_eq!(f.output, format!("{A}{C}{D}"));
+        assert_eq!((f.code, f.missing.len(), f.parts.len()), (0, 0, 3));
+        assert!(downloads_of(&gh, 2) >= DOWNLOAD_FAILS_MAX as usize);
+        assert_eq!((downloads_of(&gh, 1), downloads_of(&gh, 3)), (1, 1));
+        // The first run and the rerun of the shard that was missing.
+        assert_eq!(gh.shas.lock().unwrap().len(), 2);
+    }
+
+    /// #3992: a shard that arrived stays on disk while another's download is tried again.
+    #[test]
+    fn a_shard_already_downloaded_is_not_fetched_again() {
+        let outputs = [(A, 0), (C, 0), (D, 0)];
+        let (f, gh, _) = run_shards_full(&outputs, vec![], 0, None, &[], false, &[(2, 1)]);
+        assert_eq!(f.output, format!("{A}{C}{D}"));
+        assert_eq!(
+            [1, 2, 3].map(|k| downloads_of(&gh, k)),
+            [1, 2, 1],
+            "{:?}",
+            gh.downloads.lock().unwrap()
+        );
+        assert_eq!(gh.shas.lock().unwrap().len(), 1);
+    }
 
     #[test]
     fn three_shards_are_one_result_in_shard_order() {
@@ -14326,7 +14418,7 @@ mod tests {
 
     #[test]
     fn a_shard_cut_off_at_the_step_limit_keeps_the_finished_shards_output_under_its_heading() {
-        let (f, _, _) = run_shards_full(&[(A, 0), (C, 0), (D, 0)], vec![], 0, None, &[2], true);
+        let (f, _, _) = run_shards_full(&[(A, 0), (C, 0), (D, 0)], vec![], 0, None, &[2], true, &[]);
         assert!(f.timed_out, "{f:?}");
         assert!(
             f.output
@@ -14350,7 +14442,7 @@ mod tests {
     fn a_shard_with_output_and_no_result_before_the_limit_is_made_again_alone() {
         // A runner shut down part way: its upload has output and no result. Not a cut-off, not a
         // red: that shard runs again by itself and the others are kept.
-        let (f, gh, _) = run_shards_full(&[(A, 0), (C, 0), (D, 0)], vec![], 0, None, &[2], false);
+        let (f, gh, _) = run_shards_full(&[(A, 0), (C, 0), (D, 0)], vec![], 0, None, &[2], false, &[]);
         assert!(!f.timed_out);
         assert_eq!((f.code, f.missing.len(), f.parts.len()), (0, 0, 3));
         assert_eq!(f.output, format!("{A}{C}{D}"));
@@ -14420,6 +14512,8 @@ mod tests {
             cancels: Mutex::new(0),
             cut_zips: Default::default(),
             at_limit: false,
+            fails: Default::default(),
+            downloads: Default::default(),
         });
         let mut s = site(
             &r,
@@ -15309,6 +15403,8 @@ mod tests {
             cancels: Mutex::new(0),
             cut_zips: Default::default(),
             at_limit: false,
+            fails: Default::default(),
+            downloads: Default::default(),
         });
         let mut s = site(
             &r,
