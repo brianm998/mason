@@ -4462,7 +4462,6 @@ impl TestChecks {
                                 )
                             };
                             self.phase(mason_core::checks::CheckPhase::Building);
-                            self.phase(mason_core::checks::CheckPhase::Building);
                             let grant = grant_of(lease);
                             let began = Instant::now();
                             let bpr = self.build_progress(&name);
@@ -5199,10 +5198,10 @@ impl TestChecks {
                 .or_else(|| e.early.take())
                 .or_else(|| lints.iter_mut().find_map(|l| l.early.take()))
             {
-                return r;
+                return self.answer_early(r);
             }
             if c.restart || e.restart || lints.iter().any(|l| l.restart) {
-                return self.run_suites_as(dev_in, scope, light, kind);
+                return self.run_suites_as(dev_in, orig_scope, light, kind);
             }
             let again = e.again.is_some().then(|| {
                 part(
@@ -5220,20 +5219,20 @@ impl TestChecks {
             outs.extend(lints);
             if let Some(mut a) = again {
                 if let Some(r) = a.early.take() {
-                    return r;
+                    return self.answer_early(r);
                 }
                 if a.restart {
-                    return self.run_suites_as(dev_in, scope, light, kind);
+                    return self.run_suites_as(dev_in, orig_scope, light, kind);
                 }
                 outs.push(a);
             }
         } else {
             let mut o = part(Which::All, false, true, (false, vec![]), None);
             if let Some(r) = o.early.take() {
-                return r;
+                return self.answer_early(r);
             }
             if o.restart {
-                return self.run_suites_as(dev_in, scope, light, kind);
+                return self.run_suites_as(dev_in, orig_scope, light, kind);
             }
             outs.push(o);
         }
@@ -5668,23 +5667,30 @@ impl TestChecks {
         if !self.slots.watch.ended(gen) {
             return None;
         }
-        self.slots.take_agent_slot_back();
         Some(CheckRun::Done {
             passed: false,
             summary: crate::earlyred::ENDED.into(),
         })
     }
 
-    /// The "Not run: skipped by the owner" answer when `suite` is skipped now, with the agent's
-    /// slot given back as at the end of a check.
+    /// The "Not run: skipped by the owner" answer when `suite` is skipped now.
     fn skipped_run(&self, suite: &str) -> Option<CheckRun> {
         let step = self.slots.test_step.as_deref()?;
         let debt = crate::suites::skip_for(&self.slots.d, TaskId(self.task), suite, step)?;
-        self.slots.take_agent_slot_back();
         Some(CheckRun::Done {
             passed: true,
             summary: not_run_skipped(debt, true, "The skip arrived while the check ran."),
         })
+    }
+
+    /// The answer of a check whose parts ended early, with the agent's slot taken back first as
+    /// at the end of a check. Called once, after the lanes have joined: a lane that queued for
+    /// the slot itself would queue beside the others. A step that is over takes none.
+    fn answer_early(&self, r: CheckRun) -> CheckRun {
+        if !matches!(&r, CheckRun::Done { summary, .. } if summary == STEP_OVER) {
+            self.slots.take_agent_slot_back();
+        }
+        r
     }
 
     /// Conflict markers the agent's work adds to the base, as a failed check. Read from the
@@ -6741,8 +6747,17 @@ impl CheckSlots {
         // keeps a new admission from taking it.
         self.d.set_parked(self.task, false);
         self.d.admit();
-        // Many agents returning together take their slots a few at a time (#1526).
-        self.d.pace_resume(self.task, &|| true);
+        // Many agents returning together take their slots a few at a time (#1526). The wait
+        // ends with the step, a newer check of the task or the daemon.
+        self.d.pace_resume(self.task, &|| {
+            !self.d.is_shutting_down()
+                && superseded_now().is_none()
+                && self
+                    .d
+                    .world()
+                    .map(|w| w.open_run(self.task) == Some(self.run))
+                    .unwrap_or(true)
+        });
         let needs = crate::sched::needs_of(&self.agent_uses, Some(&self.account));
         if let Ok(l) = self.acquire(needs, &self.step, false, None, None, false) {
             *self.lease.lock().unwrap_or_else(|e| e.into_inner()) = Some(l);

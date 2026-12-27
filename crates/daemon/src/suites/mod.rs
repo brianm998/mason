@@ -47,6 +47,8 @@ mod green;
 mod judge;
 mod ledger_group;
 mod narrow;
+#[cfg(test)]
+mod nextest;
 mod once;
 mod run;
 
