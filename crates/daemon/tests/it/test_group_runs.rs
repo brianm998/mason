@@ -82,6 +82,7 @@ level = "unit"
 check = "unit"
 command = "sh run.sh {log} unit-whole"
 dev_command = "sh run.sh {log} unit {{tests_for_change}}"
+rerun = "sh run.sh {log} named {{tests}}"
 {parser}
 level = "check"
 
@@ -559,4 +560,17 @@ fn a_list_too_long_for_a_command_line_leaves_nothing_out_and_says_so() {
     assert_eq!(fx.runs("step"), ["-p pk --lib"], "{}", fx.logs());
     let notes = fx.notes();
     assert!(notes.contains("too long to pass"), "{notes}");
+}
+
+#[test]
+fn a_test_the_agent_names_runs_whatever_its_group() {
+    let fx = start(Setup {
+        checks: &[json!({"name": "unit", "tests": ["tests::slow"]})],
+        ..Default::default()
+    });
+    fx.landed();
+    let named = fx.runs("named");
+    assert_eq!(named.len(), 1, "{named:?}\n{}", fx.logs());
+    assert!(named[0].contains("tests::slow"), "{named:?}");
+    assert!(!named[0].contains("--skip"), "{named:?}");
 }
