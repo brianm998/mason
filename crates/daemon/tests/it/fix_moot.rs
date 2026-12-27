@@ -15,7 +15,12 @@ use support::*;
 const T: &str = "access::tests::every_route_has_one_row";
 
 fn start() -> (Scratch, Arc<mason_daemon::Daemon>) {
-    let slow = json!([{"sh": "sleep 120"}]);
+    start_with("sleep 120")
+}
+
+/// A world whose develop round runs `develop` in its shell.
+fn start_with(develop: &str) -> (Scratch, Arc<mason_daemon::Daemon>) {
+    let slow = json!([{"sh": develop}]);
     let s = Scratch::new(
         "true",
         json!({"steps": {"explore": [explore_turn()], "develop": [slow]}}),
@@ -165,11 +170,16 @@ fn a_lift_of_every_named_test_cancels_a_queued_fix_task_with_the_commit() {
 
 #[test]
 fn a_lift_while_the_fix_is_developing_adds_the_note_and_cancels_nothing() {
-    let (s, d) = start();
+    let marks = tempfile::tempdir().unwrap();
+    let marker = marks.path().join("developing");
+    let (s, d) = start_with(&format!("touch '{}' && sleep 120", marker.display()));
     let a = commit(&s, "a");
     let b = commit(&s, "b");
     let t = file_fix(&d, &a, false);
     wait_state(&d, t, State::Developing, 30);
+    // A round takes the waiting note once, as it builds its prompt, which is after the task is
+    // Developing: lift only once its turn runs, so this round cannot take the lift's note.
+    wait_for("the develop round to start", 60, || marker.exists());
     green_at(&d, &b);
     assert_eq!(fix_moot::sweep(&d), vec![t.0]);
     let task = task_of(&d, t);
