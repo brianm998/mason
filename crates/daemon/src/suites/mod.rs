@@ -1047,7 +1047,7 @@ fn run_suite_credited(
     // Runs repeated because tests starved for a test world; once.
     let mut starved_reruns = 0usize;
     let mut waiting = false;
-    let mut wait_since: Option<u64> = None;
+    let mut env_clock = EnvClock::default();
     // How this run ended, for leaving out a host whose first runs are red (#3877).
     let mut end_note = crate::placetimes::EndNote::new(
         d,
@@ -1090,8 +1090,8 @@ fn run_suite_credited(
         }
         // A bounded wait: the environment did not come back in `env_wait`.
         if waiting {
-            let since = *wait_since.get_or_insert_with(now_ms);
-            if env_wait_over(Some(since), now_ms(), d.cfg.env_wait) {
+            env_clock.start(now_ms());
+            if env_clock.over(now_ms(), d.cfg.env_wait) {
                 on_wait(None);
                 let why = format!(
                     "the environment did not come back in {} s",
@@ -1207,6 +1207,8 @@ fn run_suite_credited(
             None
         };
         let hosted_from = now_ms();
+        // Only this run's queue time is taken from the wait.
+        crate::remote::take_queued_ms();
         let ran = match run_hosted_resuming(
             d,
             &who.project,
@@ -1254,16 +1256,40 @@ fn run_suite_credited(
                     Stop::Skipped => Some(crate::remote::StopWhy::Skipped),
                     Stop::Gone => Some(crate::remote::StopWhy::Gone),
                 };
-                if crate::remote::wait_again(
+                // Once it is asked for again the step only waits in line: the environment's wait
+                // text ends, and the queue's own is shown as for a first request (#3847).
+                let queue_on = who.task.map(|(t, _)| t).zip(who.run());
+                let mut queued_said = false;
+                if crate::remote::wait_again_noting(
                     &crate::remote::SystemClock,
                     d.cfg.env_retry,
                     &parked,
                     units,
                     remote_env_fails,
                     &stop,
+                    &mut |text| match (text, queue_on) {
+                        (None, _) => on_wait(None),
+                        (Some(text), Some((task, step))) if !queued_said => {
+                            queued_said = true;
+                            d.emit_for_run(
+                                task,
+                                step,
+                                mason_core::EventKind::WaitStarted {
+                                    task,
+                                    on: format!("waiting for gha: {text}"),
+                                    class: Some(mason_scheduler::GHA.to_string()),
+                                },
+                            );
+                        }
+                        _ => {}
+                    },
                 ) {
                     own.cover.giver = parked.giver();
                 }
+                if let (true, Some((task, step))) = (queued_said, queue_on) {
+                    d.emit_for_run(task, step, mason_core::EventKind::WaitEnded { task });
+                }
+                env_clock.queued(crate::remote::take_queued_ms());
                 // Told to stop while it waited: the top of the loop says which.
                 continue;
             }
@@ -1281,7 +1307,7 @@ fn run_suite_credited(
         if waiting {
             on_wait(None);
             waiting = false;
-            wait_since = None;
+            env_clock = EnvClock::default();
         }
         {
             // The time before the command ran is waiting (for a runner, a pickup); the rest is
@@ -2788,6 +2814,21 @@ mod infra_no_result_tests {
         assert!(!env_wait_over(None, 10_000_000, bound));
         assert!(!env_wait_over(Some(1_000), 1_000 + 7_199_999, bound));
         assert!(env_wait_over(Some(1_000), 1_000 + 7_200_000, bound));
+    }
+
+    #[test]
+    fn time_in_the_runner_queue_is_not_part_of_the_environmental_wait() {
+        let bound = Duration::from_secs(7200);
+        let mut c = EnvClock::default();
+        // Queue time before the wait starts is not held against a later one.
+        c.queued(5_000_000);
+        assert!(!c.over(10_000_000, bound));
+        c.start(1_000);
+        c.start(9_000_000);
+        assert!(c.over(1_000 + 7_200_000, bound));
+        c.queued(3_000_000);
+        assert!(!c.over(1_000 + 10_199_999, bound));
+        assert!(c.over(1_000 + 10_200_000, bound));
     }
 
     #[test]

@@ -3822,6 +3822,23 @@ pub fn execute(
     stop: &dyn Fn() -> Option<StopWhy>,
     grant: &Grant,
 ) -> Result<Outcome, Fail> {
+    let mut live = Live::default();
+    let began = site.clock.now_ms();
+    let out = execute_watched(site, spec, dir, stop, grant, &mut live);
+    let watched = site.clock.now_ms().saturating_sub(began);
+    note_queued_ms(runner_queue_ms(&live.jobs, live.created_s, watched));
+    out
+}
+
+/// [`execute`], leaving in `live` the last view of the run's jobs.
+fn execute_watched(
+    site: &Site,
+    spec: &RunSpec,
+    dir: &Path,
+    stop: &dyn Fn() -> Option<StopWhy>,
+    grant: &Grant,
+    live: &mut Live,
+) -> Result<Outcome, Fail> {
     let _caller = github_budget::as_caller("remote-run");
     let _ = std::fs::create_dir_all(dir);
     let rec = record_path(dir, &spec.id);
@@ -3981,7 +3998,6 @@ pub fn execute(
     // (the quota, or GitHub not reached), when it may have been picked up or have ended unseen.
     let mut blind = true;
     let mut artifact_misses = 0u32;
-    let mut live = Live::default();
     // The jobs whose runner unit has been given back (#820).
     let mut gave: std::collections::HashSet<String> = Default::default();
     let per_job = units_for(&spec.runs_on, 1);
@@ -4180,6 +4196,7 @@ pub fn execute(
             now,
             spec.limit,
         );
+        live.created_s = parse_iso(&st.created_at);
         // Each `run` job that has finished gives its runner unit back at once, so the next in
         // line need not wait for the slowest shard (#820). Until the run's jobs exist (the
         // `plan` job still runs) nothing is given.
@@ -4833,6 +4850,8 @@ struct Live {
     said: Option<String>,
     /// When the jobs were last asked for.
     read_ms: Option<u64>,
+    /// When GitHub made the run, in seconds.
+    created_s: Option<u64>,
 }
 
 impl Live {
@@ -4970,10 +4989,77 @@ fn no_artifact_message(
         format!(
             "run {url} ended ({conclusion}) without a result artifact (the `run` step failed before it left one)"
         )
+    } else if let Some(step) = jobs
+        .iter()
+        .flat_map(|j| &j.steps)
+        .find(|s| s.conclusion.as_deref() == Some("failure"))
+    {
+        format!(
+            "run {url} ended ({conclusion}) without a result artifact (the job failed in setup, at the step `{}`, before the `run` step, so the runner is at fault, not the tests)",
+            step.name
+        )
+    } else if jobs.iter().any(|j| is_run_job(&j.name))
+        && !jobs.iter().filter(|j| is_run_job(&j.name)).any(step_started)
+    {
+        format!(
+            "run {url} ended ({conclusion}) without a result artifact (the job {}: no step of it started)",
+            mason_adapters::ci_infra::NEVER_GOT_A_RUNNER
+        )
     } else {
         format!(
             "run {url} ended ({conclusion}) without a result artifact (the job failed in setup, before the `run` step, so the runner is at fault, not the tests)"
         )
+    }
+}
+
+/// Did any step of this job start? A job that never got a runner has none.
+fn step_started(j: &mason_adapters::github::ActionJob) -> bool {
+    j.steps
+        .iter()
+        .any(|s| s.started_at.is_some() && s.conclusion.as_deref() != Some("skipped"))
+}
+
+thread_local! {
+    /// Runner-queue time this thread's runs have spent, until [`take_queued_ms`] (#3847).
+    static QUEUED_MS: std::cell::Cell<u64> = const { std::cell::Cell::new(0) };
+}
+
+fn note_queued_ms(ms: u64) {
+    QUEUED_MS.with(|q| q.set(q.get().saturating_add(ms)));
+}
+
+/// The time the runs made on this thread since the last call spent in the runner queue: waiting
+/// on GitHub for a runner, or for runner units. It is not the environment being down.
+pub(crate) fn take_queued_ms() -> u64 {
+    QUEUED_MS.with(|q| q.replace(0))
+}
+
+/// How much of the `total_ms` a run was watched it spent waiting for a runner: all of it when no
+/// `build` or `run` job got one, else from the run's creation to its first step. A run whose jobs
+/// were never read counts none: nothing says it was queued.
+fn runner_queue_ms(
+    jobs: &[mason_adapters::github::ActionJob],
+    created_s: Option<u64>,
+    total_ms: u64,
+) -> u64 {
+    if jobs.is_empty() {
+        return 0;
+    }
+    let work = || {
+        jobs.iter()
+            .filter(|j| is_run_job(&j.name) || is_build_job(&j.name))
+    };
+    if !work().any(|j| j.status == "in_progress" || step_started(j)) {
+        return total_ms;
+    }
+    let first_step = work()
+        .flat_map(|j| &j.steps)
+        .filter(|s| s.conclusion.as_deref() != Some("skipped"))
+        .filter_map(|s| s.started_at.as_deref().and_then(parse_iso))
+        .min();
+    match (first_step, created_s) {
+        (Some(a), Some(c)) => (a.saturating_sub(c) * 1000).min(total_ms),
+        _ => 0,
     }
 }
 
@@ -5696,7 +5782,10 @@ impl Grant {
         let Some(giver) = self.lock().giver.clone() else {
             return true;
         };
-        match giver.ask_again(units.clone(), &|| stop().is_none(), on_wait) {
+        let asked = std::time::Instant::now();
+        let answer = giver.ask_again(units.clone(), &|| stop().is_none(), on_wait);
+        note_queued_ms(asked.elapsed().as_millis() as u64);
+        match answer {
             Ok(lease) => {
                 let mut g = self.lock();
                 g.given_up = false;
@@ -6337,6 +6426,20 @@ pub fn wait_again(
     fails: u32,
     stop: &dyn Fn() -> Option<StopWhy>,
 ) -> bool {
+    wait_again_noting(clock, base, grant, units, fails, stop, &mut |_| {})
+}
+
+/// [`wait_again`], telling `asking` when the backoff is over and the run is asked for again
+/// (`None`), then the broker's wait text while it queues for its units.
+pub fn wait_again_noting(
+    clock: &dyn Clock,
+    base: Duration,
+    grant: &Grant,
+    units: std::collections::BTreeMap<String, u32>,
+    fails: u32,
+    stop: &dyn Fn() -> Option<StopWhy>,
+    asking: &mut dyn FnMut(Option<&str>),
+) -> bool {
     grant.give(&grant.units());
     if fails >= 2 {
         let wait = env_backoff(base, fails - 2).as_millis() as u64;
@@ -6352,8 +6455,9 @@ pub fn wait_again(
             clock.sleep(left.min(500));
         }
     }
+    asking(None);
     // Nothing to ask for: the run is no longer placed on GitHub.
-    units.is_empty() || grant.ask_again(units, stop)
+    units.is_empty() || grant.ask_again_noting(units, stop, &mut |text| asking(Some(text)))
 }
 
 /// What a remote run holds, written when it starts and removed when it ends, so a daemon that
@@ -12546,6 +12650,19 @@ mod tests {
             matches!(&e, Fail::Environmental(w) if w.contains("failed in setup")),
             "{e:?}"
         );
+        let step = |name: &str, conclusion: &str| mason_adapters::github::ActionStep {
+            name: name.into(),
+            conclusion: Some(conclusion.into()),
+            started_at: Some("2026-12-16T15:30:00Z".into()),
+            ..Default::default()
+        };
+        let setup = [mason_adapters::github::ActionJob {
+            name: "run".into(),
+            steps: vec![step("Set up job", "failure"), step("run", "skipped")],
+            ..Default::default()
+        }];
+        let m = no_artifact_message(&setup, "", "u", "failure");
+        assert!(m.contains("failed in setup, at the step `Set up job`"), "{m}");
         let base = Duration::from_secs(30);
         assert_eq!(env_backoff(base, 0), base);
         assert!(env_backoff(base, 3) > env_backoff(base, 2));
@@ -15593,6 +15710,16 @@ mod tests {
             let failed = vec![job("run", vec![("run", Some("failure"))])];
             let m = no_artifact_message(&failed, "", "u", "failure");
             assert!(m.contains("`run` step failed"), "{m}");
+            // #3847: a job cancelled while it waited has no step at all.
+            let queued = vec![job("run", vec![]), job("build", vec![])];
+            let m = no_artifact_message(&queued, "", "u", "cancelled");
+            assert!(m.contains("never got a runner"), "{m}");
+            assert!(!m.contains("failed in setup"), "{m}");
+            // All of such a run was queue; one that got a runner was queued until its first step.
+            let made = parse_iso("2026-12-16T15:00:00Z");
+            assert_eq!(runner_queue_ms(&queued, made, 9_000_000), 9_000_000);
+            assert_eq!(runner_queue_ms(&failed, made, 9_000_000), 1_800_000);
+            assert_eq!(runner_queue_ms(&[], made, 9_000_000), 0);
         }
 
         #[test]
