@@ -3488,6 +3488,51 @@ pub(super) fn light_beside(
         .collect()
 }
 
+/// The suites a step that queues suite by suite starts side by side before its loop, when it has
+/// no cargo suite run to start them beside: those that only build (s345) and those that need
+/// nothing (no `uses`, no `build`, no `rerun`, not whole-only, not a candidate, not the exit
+/// scripts, not proven for this tree). `as_in_turn` gives a suite of the second kind as its turn
+/// would run it, or `None` to leave it to that turn. Empty when there are fewer than two.
+pub(super) fn side_first(
+    def: &Definition,
+    step: &Step,
+    sels: &[Sel],
+    project_test: Option<&str>,
+    is_proven: &dyn Fn(&str) -> bool,
+    as_in_turn: &dyn Fn(&Sel, Suite) -> Option<Suite>,
+) -> Vec<Suite> {
+    // With the cargo suite to run in the loop, they start beside it instead (#2893).
+    let beside_cargo = sels
+        .iter()
+        .any(|s| s.selected && !s.whole && s.suite.name == CARGO_SUITE)
+        && !is_proven(CARGO_SUITE);
+    if beside_cargo {
+        return vec![];
+    }
+    let first: Vec<Suite> = sels
+        .iter()
+        .filter(|s| s.selected && !s.whole)
+        .filter_map(|sel| {
+            let suite = with_project_test(&sel.suite, project_test).ok()?;
+            if compile_only(def, step, &suite) {
+                return Some(suite);
+            }
+            let needs_nothing = suite.build.is_none()
+                && suite.rerun.is_none()
+                && suite_uses(def, &suite).is_empty()
+                && !sel.candidate
+                && !runs_changed_exit_scripts(&suite)
+                && !is_proven(&suite.name);
+            needs_nothing.then(|| as_in_turn(sel, suite)).flatten()
+        })
+        .collect();
+    if first.len() > 1 {
+        first
+    } else {
+        vec![]
+    }
+}
+
 /// The exit-scripts suite to start beside the cargo suite, as it will run in this step (#1582), or
 /// `None` when it is left to its turn in the loop: not selected, already settled, carried from the
 /// last green step, not run in a step, narrowed to groups, built first, or already proven.
@@ -3997,26 +4042,6 @@ pub(super) fn run_once(c: &Ctx, again: &std::cell::Cell<bool>, pass: u32) {
             }
         }
     }
-    // Suites whose run needs nothing but `compile` (star's `build-*`) run side by side first,
-    // each on its own lease (s345): as many at once as the broker grants `compile` slots. The
-    // loop below then takes their results in order, so reds, debts and notes are as before.
-    let mut side: std::collections::HashMap<String, SuiteRun> = Default::default();
-    if per_suite {
-        let builds_only: Vec<Suite> = sels
-            .iter()
-            .filter(|s| s.selected && !s.whole)
-            .filter_map(|s| with_project_test(&s.suite, project_test.as_deref()).ok())
-            .filter(|s| compile_only(&c.def, &c.step, s))
-            .collect();
-        // With the cargo suite to run in this loop, they start beside it instead (#2893).
-        let beside_cargo = sels
-            .iter()
-            .any(|s| s.selected && !s.whole && s.suite.name == CARGO_SUITE)
-            && !proven(d, &tree, CARGO_SUITE);
-        if builds_only.len() > 1 && !beside_cargo {
-            side = run_side_by_side(c, &who, &lock, &builds_only, &tree, None);
-        }
-    }
     // From the second test step on: what changed since the last green one, and the suites that
     // were red since (#1289). The first test step has neither and runs as before.
     let since = since_last_green(c, &tree.tree);
@@ -4044,6 +4069,61 @@ pub(super) fn run_once(c: &Ctx, again: &std::cell::Cell<bool>, pass: u32) {
         details.push(line.clone());
         notes.push(line);
     }
+    // Whether the loop below carries `sel` from the last green step instead of running it.
+    let carried = |sel: &Sel| {
+        since.as_ref().filter(|_| !sel.whole).is_some_and(|s| {
+            // An identical tree is left to the exact-tree reuse below (#677).
+            (!s.paths.is_empty() || s.base_only > 0)
+                && !reds.contains_key(&sel.suite.name)
+                && since_impact
+                    .as_ref()
+                    .is_some_and(|impact| impact_leaves_alone(&c.def, &sel.suite, impact))
+        })
+    };
+    // Suites whose run needs nothing but `compile` (star's `build-*`) run side by side first,
+    // each on its own lease (s345): as many at once as the broker grants `compile` slots. The
+    // suites that need nothing go with them (s4259). The loop below then takes their results in
+    // order, so reds, debts and notes are as before.
+    let mut side: std::collections::HashMap<String, SuiteRun> = Default::default();
+    if per_suite {
+        // A suite that needs nothing starts early only when its turn would run it as it is: one
+        // carried, reused or narrowed there waits for its turn.
+        let as_in_turn = |sel: &Sel, suite: Suite| {
+            let name = &sel.suite.name;
+            let gate = crate::greenreuse::gate_green(&gate_greens, name, &tree.tree);
+            if gate.is_some() || carried(sel) {
+                return None;
+            }
+            let paths = since_impact.as_ref().unwrap_or(&impact);
+            let ordinary = paths
+                .change()
+                .filter(|_| !paths.whole(name))
+                .and(paths.paths.as_deref());
+            let red = reds.get(name);
+            match narrow_step(c, &suite, since.as_ref(), red, ordinary) {
+                StepNarrow::Whole
+                    if crate::blamed_whole::batch_of(&c.task_dir(), name).is_some() =>
+                {
+                    Some(suite)
+                }
+                StepNarrow::Whole => {
+                    matches!(grouped_whole(c, &suite, red), StepNarrow::Whole).then_some(suite)
+                }
+                _ => None,
+            }
+        };
+        let first = side_first(
+            &c.def,
+            &c.step,
+            &sels,
+            project_test.as_deref(),
+            &|n| proven(d, &tree, n),
+            &as_in_turn,
+        );
+        if !first.is_empty() {
+            side = run_side_by_side(c, &who, &lock, &first, &tree, None);
+        }
+    }
     for sel in &sels {
         who.fresh = sel.whole;
         who.candidate = sel.candidate;
@@ -4069,26 +4149,18 @@ pub(super) fn run_once(c: &Ctx, again: &std::cell::Cell<bool>, pass: u32) {
             outcomes.push((name, SuiteOutcome::Reused));
             continue;
         }
-        if let Some(s) = since.as_ref().filter(|_| !sel.whole) {
-            // An identical tree is left to the exact-tree reuse below (#677).
-            if (!s.paths.is_empty() || s.base_only > 0)
-                && !reds.contains_key(&name)
-                && since_impact
-                    .as_ref()
-                    .is_some_and(|impact| impact_leaves_alone(&c.def, &sel.suite, impact))
-            {
-                let note = format!(
-                    "{name}: green, carried from the last green test step (step run #{}); nothing changed since touches it ({} paths changed by the task, {} base-only left to landing)",
-                    s.run,
-                    s.paths.len(),
-                    s.base_only
-                );
-                details.push(note.clone());
-                notes.push(note);
-                d.progress_sub(c.run, &name, None, forget_whole_total);
-                outcomes.push((name, SuiteOutcome::Reused));
-                continue;
-            }
+        if let Some(s) = since.as_ref().filter(|_| carried(sel)) {
+            let note = format!(
+                "{name}: green, carried from the last green test step (step run #{}); nothing changed since touches it ({} paths changed by the task, {} base-only left to landing)",
+                s.run,
+                s.paths.len(),
+                s.base_only
+            );
+            details.push(note.clone());
+            notes.push(note);
+            d.progress_sub(c.run, &name, None, forget_whole_total);
+            outcomes.push((name, SuiteOutcome::Reused));
+            continue;
         }
         if let Some(s) = since.as_ref().filter(|s| s.base_only > 0) {
             let note = format!(
@@ -6912,6 +6984,48 @@ mod light_beside_tests {
         assert!(pick(&s, &[]).is_empty());
         // A cargo suite already proven for the tree is not run, so nothing goes beside it.
         assert!(pick(&sels(), &[CARGO_SUITE]).is_empty());
+    }
+
+    fn first(sels: &[Sel], proven: &[&str]) -> Vec<String> {
+        let def = Definition::empty();
+        let p = |n: &str| proven.contains(&n);
+        let got = side_first(&def, &step(), sels, None, &p, &|_, s| Some(s));
+        names(&got).into_iter().map(String::from).collect()
+    }
+
+    #[test]
+    fn suites_that_need_nothing_go_side_by_side_without_a_cargo_suite() {
+        let mut s = sels();
+        s[0].selected = false;
+        s.push(sel(suite("t0", &[]), true));
+        let mut again = suite("again", &[]);
+        again.rerun = Some("t {tests}".into());
+        s.push(sel(again, true));
+        // The quick suites and the ones that only build are handed over together. `rerun` only
+        // builds, so it goes as before; `again` needs nothing but has a rerun.
+        assert_eq!(
+            first(&s, &["proven"]),
+            ["fmt", "clippy", "client-conformance", "rerun", "t0"]
+        );
+        // With the cargo suite to run, they start beside it instead.
+        s[0].selected = true;
+        assert!(first(&s, &["proven"]).is_empty());
+    }
+
+    #[test]
+    fn a_whole_only_or_proven_suite_is_not_started_early() {
+        let mut whole = sel(suite("whole", &[]), true);
+        whole.whole = true;
+        let mut s = vec![
+            sel(suite("a", &[]), true),
+            sel(suite("b", &[]), true),
+            whole,
+            sel(suite("proven", &[]), true),
+        ];
+        assert_eq!(first(&s, &["proven"]), ["a", "b"]);
+        // One suite alone has nothing to go beside.
+        s.remove(1);
+        assert!(first(&s, &["proven"]).is_empty());
     }
 }
 
