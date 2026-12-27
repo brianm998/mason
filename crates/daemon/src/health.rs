@@ -875,11 +875,30 @@ const PENDING_DIAGNOSIS: &str = "failures:pending-diagnosis";
 /// Whether a finding already has its own owner card or alert, so a health session has nothing to
 /// ask the owner about it.
 fn with_owner(d: &Daemon, f: &Finding) -> bool {
-    f.key == PENDING_DIAGNOSIS || f.key.starts_with("proposed:") || has_open_card(d, &f.key)
+    f.key == PENDING_DIAGNOSIS
+        || f.key.starts_with("proposed:")
+        || f.key.starts_with("wait-owner:")
+        || has_open_card(d, &f.key)
 }
 
-/// The numbers of the open owner cards: the failed tasks whose diagnosis card is pending, and
-/// those diagnoses' ids.
+/// Whether the step task `t` waits for an approval only the owner gives: of a held change (the
+/// same test as views.rs `pending_hold`), or of the workflow edit a suite waits for (task 4260).
+fn waits_for_approval(d: &Daemon, t: &Task) -> bool {
+    if !t.state.is_step() {
+        return false;
+    }
+    let held = d
+        .store
+        .hold(t.id.0)
+        .ok()
+        .flatten()
+        .is_some_and(|h| h.approved_by.is_none());
+    held || matches!(&t.activity, Activity::Waiting(WaitReason::On(on))
+        if on.contains(crate::place::WAITS_FOR_WORKFLOW_APPROVAL))
+}
+
+/// The numbers of what already waits for the owner: the failed tasks whose diagnosis card is
+/// pending and those diagnoses' ids, and the tasks that wait for an approval.
 fn carded_numbers(d: &Daemon) -> std::collections::BTreeSet<u64> {
     let mut out = std::collections::BTreeSet::new();
     let Ok(w) = d.world() else { return out };
@@ -898,6 +917,12 @@ fn carded_numbers(d: &Daemon) -> std::collections::BTreeSet<u64> {
             out.insert(r.task);
         }
     }
+    out.extend(
+        w.tasks
+            .values()
+            .filter(|t| waits_for_approval(d, t))
+            .map(|t| t.id.0),
+    );
     out
 }
 
@@ -912,7 +937,7 @@ fn hash_numbers(text: &str) -> Vec<u64> {
         .collect()
 }
 
-/// Whether a question names only diagnoses or tasks that already have an open owner card.
+/// Whether a question names only diagnoses or tasks that already wait for the owner.
 fn only_carded(d: &Daemon, question: &str) -> bool {
     let nums = hash_numbers(question);
     if nums.is_empty() {
@@ -1676,7 +1701,7 @@ pub fn apply(d: &Arc<Daemon>, sid: u64, self_pid: ProjectId, a: &Value, now: u64
         if only_carded(d, question) {
             lines.push(format!(
                 "needs_owner refused: the question names only diagnoses or tasks that already \
-                 have an open owner card; record them as known and end with your own findings: \
+                 wait for the owner (an open card or a pending approval); record them as known and end with your own findings: \
                  {question}"
             ));
         } else {
