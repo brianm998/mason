@@ -56,6 +56,9 @@ class MonitorModel(private val prefs: Preferences = MemoryPreferences()) {
         private set
     var viewsFrom by mutableStateOf(0)
         private set
+    /** Which connection [landing] came over, for the same reason. */
+    var landingFrom by mutableStateOf(0)
+        private set
     private var connections = 0
 
     /** The latest landed tasks, one column per project; null until it arrives and after the project selection changes. */
@@ -2158,7 +2161,7 @@ class MonitorModel(private val prefs: Preferences = MemoryPreferences()) {
         }
         v.cpu_history?.let { cpuHistory = it }
         v.disk_history?.let { noteDisk(it) }
-        v.landing?.let { landing = it }
+        v.landing?.let { landingFrom = connections; landing = it }
         v.testing_pause_options?.let { noteTestingPauseOptions(it) }
         v.task_graph?.let {
             taskGraphFrom = connections
