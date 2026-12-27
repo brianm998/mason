@@ -131,6 +131,40 @@ class SettingsModelTest {
         assertNull(SettingsSnapshot.parse("""{"project":"web"}""").testGroups)
     }
 
+    /** [groupsAnswer] with Landing on the fast and medium groups. */
+    private val withLanding get() =
+        SettingsSnapshot.parse(groupsAnswer().replace(""""testing","nightly"""", """"testing","landing","nightly"""")).testGroups!!
+
+    @Test fun landingIsReadWrittenInOrderAndCanBeCancelled() {
+        // Settings saved before the step: no box is ticked, and the line says what landing runs.
+        assertEquals(listOf(false, false, false), saved.groups.map { it.landing })
+        assertEquals(TestGroups.NO_LANDING, base.landingText)
+        assertEquals(listOf(true, true, false), withLanding.groups.map { it.landing })
+        assertEquals(TestGroups.CHANGED_AT_LANDING, TestGroupsDraft.of(withLanding).landingText)
+        assertFalse(TestGroupsDraft.of(withLanding).isDirty(withLanding))
+
+        val ticked = base.update(0) { it.copy(landing = true) }
+        assertEquals(TestGroups.CHANGED_AT_LANDING, ticked.landingText)
+        assertEquals(mapOf<String, Any?>("test_groups.fast.steps" to listOf("develop", "testing", "landing", "nightly")), ticked.changes(saved))
+        assertFalse(ticked.update(0) { it.copy(landing = false) }.isDirty(saved))
+        assertEquals(
+            mapOf<String, Any?>("test_groups.medium.steps" to listOf("testing", "nightly")),
+            TestGroupsDraft.of(withLanding).update(1) { it.copy(landing = false) }.changes(withLanding),
+        )
+
+        val sent = mutableListOf<Command>()
+        val m = groupsModel(groupsAnswer(), sent)
+        m.editTestGroups { d -> d.update(2) { it.copy(landing = true) } }
+        assertTrue(m.activeTestGroupsDraft != null)
+        // A daemon without the step refuses the name: its words are shown like any refusal.
+        m.saveTestGroups()
+        assertEquals("""{"set":{"test_groups.slow.steps":["landing","nightly"]}}""", sent[0].raw?.json)
+        m.groupsSaved(false, 400, "unknown step `landing`")
+        assertEquals("unknown step `landing`", m.testGroupsError)
+        m.cancelTestGroups()
+        assertNull(m.activeTestGroupsDraft)
+    }
+
     @Test fun rangesArePlainAndOneBorderMovesBothNeighbours() {
         assertEquals(listOf("under 1 s", "1 to 20 s", "over 20 s"), base.rows.map { base.rangeText(it.id) })
         val d = base.update(1) { it.copy(upTo = "30") }
@@ -174,6 +208,9 @@ class SettingsModelTest {
         assertEquals(1L, preset["test_groups.fast.up_to_s"])
         assertEquals(20L, preset["test_groups.medium.up_to_s"])
         assertEquals("warn", preset["test_groups.slow.on_red"])
+        assertEquals(listOf("develop", "testing", "landing", "nightly"), preset["test_groups.fast.steps"])
+        assertEquals(listOf("testing", "landing", "nightly"), preset["test_groups.medium.steps"])
+        assertEquals(listOf("nightly"), preset["test_groups.slow.steps"])
         assertEquals(6, preset.size)
     }
 

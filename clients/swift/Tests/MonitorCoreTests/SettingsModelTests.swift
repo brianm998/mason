@@ -159,6 +159,44 @@ final class SettingsModelTests: XCTestCase {
         XCTAssertNil(SettingsSnapshot(json: ##"{"project":"web"}"##).testGroups)
     }
 
+    /// `groupsAnswer` with Landing on the fast and medium groups.
+    private var withLanding: TestGroups {
+        SettingsSnapshot(json: Self.groupsAnswer()
+            .replacingOccurrences(of: ##""testing","nightly""##, with: ##""testing","landing","nightly""##)).testGroups!
+    }
+
+    func testLandingIsReadWrittenInOrderAndCanBeCancelled() {
+        // Settings saved before the step: no box is ticked, and the line says what landing runs.
+        XCTAssertEqual(saved.groups.map(\.landing), [false, false, false])
+        XCTAssertEqual(TestGroupsDraft(saved).landingText, TestGroups.noLandingText)
+        XCTAssertEqual(withLanding.groups.map(\.landing), [true, true, false])
+        XCTAssertEqual(TestGroupsDraft(withLanding).landingText, TestGroups.changedAtLandingText)
+        XCTAssertFalse(TestGroupsDraft(withLanding).isDirty(from: withLanding))
+
+        var d = TestGroupsDraft(saved)
+        d.rows[0].landing = true
+        XCTAssertEqual(d.landingText, TestGroups.changedAtLandingText)
+        XCTAssertEqual(groupSet(d), ["test_groups.fast.steps": ["develop", "testing", "landing", "nightly"]])
+        d.rows[0].landing = false
+        XCTAssertFalse(d.isDirty(from: saved))
+
+        d = TestGroupsDraft(withLanding)
+        d.rows[1].landing = false
+        XCTAssertEqual(d.changes(from: withLanding) as NSDictionary, ["test_groups.medium.steps": ["testing", "nightly"]])
+
+        var sent: [Mason_V1_Command] = []
+        let m = groupsModel(Self.groupsAnswer()) { sent.append($0) }
+        m.editTestGroups { $0.rows[2].landing = true }
+        XCTAssertNotNil(m.activeTestGroupsDraft)
+        // A daemon without the step refuses the name: its words are shown like any refusal.
+        m.saveTestGroups()
+        XCTAssertEqual(sent.first?.raw.json, ##"{"set":{"test_groups.slow.steps":["landing","nightly"]}}"##)
+        groupsSaved(m, ok: false, status: 400, error: "unknown step `landing`")
+        XCTAssertEqual(m.testGroupsError, "unknown step `landing`")
+        m.cancelTestGroups()
+        XCTAssertNil(m.activeTestGroupsDraft)
+    }
+
     func testRangesAreWrittenPlainlyAndOneBorderMovesBothNeighbours() {
         var d = TestGroupsDraft(saved)
         XCTAssertEqual(d.rows.map { d.rangeText($0.id) }, ["under 1 s", "1 to 20 s", "over 20 s"])
@@ -223,8 +261,8 @@ final class SettingsModelTests: XCTestCase {
         let p = TestGroupsDraft.preset()
         XCTAssertEqual(p.rows.map { p.rangeText($0.id) }, ["under 1 s", "1 to 20 s", "over 20 s"])
         XCTAssertEqual(p.changes(from: none) as NSDictionary, [
-            "test_groups.fast.up_to_s": 1, "test_groups.fast.steps": ["develop", "testing", "nightly"],
-            "test_groups.medium.up_to_s": 20, "test_groups.medium.steps": ["testing", "nightly"],
+            "test_groups.fast.up_to_s": 1, "test_groups.fast.steps": ["develop", "testing", "landing", "nightly"],
+            "test_groups.medium.up_to_s": 20, "test_groups.medium.steps": ["testing", "landing", "nightly"],
             "test_groups.slow.steps": ["nightly"], "test_groups.slow.on_red": "warn",
         ])
         XCTAssertFalse(TestGroupsDraft.preset(warnSlow: false).rows[2].warnOnly)

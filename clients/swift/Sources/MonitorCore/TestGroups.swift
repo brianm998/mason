@@ -12,13 +12,15 @@ public struct TestGroups: Equatable, Sendable {
         public var upToMs: Int?
         public var develop: Bool
         public var testing: Bool
+        public var landing: Bool
         public var nightly: Bool
         /// A failing test only warns; false stops work.
         public var warnOnly: Bool
 
-        public init(name: String, upToMs: Int?, develop: Bool, testing: Bool, nightly: Bool = true, warnOnly: Bool = false) {
+        public init(name: String, upToMs: Int?, develop: Bool, testing: Bool, landing: Bool = false, nightly: Bool = true,
+                    warnOnly: Bool = false) {
             self.name = name; self.upToMs = upToMs; self.develop = develop
-            self.testing = testing; self.nightly = nightly; self.warnOnly = warnOnly
+            self.testing = testing; self.landing = landing; self.nightly = nightly; self.warnOnly = warnOnly
         }
     }
 
@@ -49,7 +51,8 @@ public struct TestGroups: Equatable, Sendable {
                 let steps = g["steps"] as? [String] ?? []
                 let up = (g["up_to_s"] as? NSNumber).map { Int(($0.doubleValue * 1000).rounded()) }
                 return Group(name: g["name"] as? String ?? "?", upToMs: up, develop: steps.contains("develop"),
-                             testing: steps.contains("testing"), nightly: steps.contains("nightly"),
+                             testing: steps.contains("testing"), landing: steps.contains("landing"),
+                             nightly: steps.contains("nightly"),
                              warnOnly: g["on_red"] as? String == "warn")
             }
             let summary = t["summary"] as? [String: Any] ?? [:]
@@ -92,6 +95,8 @@ public struct TestGroups: Equatable, Sendable {
 
     public static let noGroupsText = "No groups: all tests run in every step."
     public static let nightlyReason = "Nightly runs every group, so every test runs at least once a night."
+    public static let noLandingText = "No group has Landing ticked, so landing runs every test a batch's changes select."
+    public static let changedAtLandingText = "Tests a batch adds or edits always run at landing."
     public static let ownerOnlyText = "Only the owner can change test groups."
     public static let localOnlyText = "What a failure does can only be changed from a monitor on the daemon's own Mac."
     public static let offDraftText = "Groups will be turned off when you save: all tests run in every step."
@@ -124,6 +129,7 @@ public struct TestGroupsDraft: Equatable, Sendable {
         public var upTo: String
         public var develop: Bool
         public var testing: Bool
+        public var landing: Bool
         public var warnOnly: Bool
     }
 
@@ -136,7 +142,7 @@ public struct TestGroupsDraft: Equatable, Sendable {
     public init(_ t: TestGroups) {
         rows = t.groups.enumerated().map { i, g in
             Row(id: i, name: g.name, upTo: g.upToMs.map(TestGroups.seconds) ?? "",
-                develop: g.develop, testing: g.testing, warnOnly: g.warnOnly)
+                develop: g.develop, testing: g.testing, landing: g.landing, warnOnly: g.warnOnly)
         }
     }
 
@@ -144,9 +150,9 @@ public struct TestGroupsDraft: Equatable, Sendable {
     public static func preset(warnSlow: Bool = true) -> TestGroupsDraft {
         var d = TestGroupsDraft()
         d.rows = [
-            Row(id: 0, name: "fast", upTo: "1", develop: true, testing: true, warnOnly: false),
-            Row(id: 1, name: "medium", upTo: "20", develop: false, testing: true, warnOnly: false),
-            Row(id: 2, name: "slow", upTo: "", develop: false, testing: false, warnOnly: warnSlow),
+            Row(id: 0, name: "fast", upTo: "1", develop: true, testing: true, landing: true, warnOnly: false),
+            Row(id: 1, name: "medium", upTo: "20", develop: false, testing: true, landing: true, warnOnly: false),
+            Row(id: 2, name: "slow", upTo: "", develop: false, testing: false, landing: false, warnOnly: warnSlow),
         ]
         return d
     }
@@ -155,6 +161,11 @@ public struct TestGroupsDraft: Equatable, Sendable {
         guard let v = Double(text.trimmingCharacters(in: .whitespaces).replacingOccurrences(of: ",", with: ".")),
               v.isFinite, v >= 0, v < 1_000_000_000 else { return nil }
         return Int((v * 1000).rounded())
+    }
+
+    /// The line under the cards on what landing runs: the groups filter it only when one names it.
+    public var landingText: String {
+        rows.contains(where: \.landing) ? TestGroups.changedAtLandingText : TestGroups.noLandingText
     }
 
     public func isLast(_ id: Int) -> Bool { rows.last?.id == id }
@@ -207,13 +218,13 @@ public struct TestGroupsDraft: Equatable, Sendable {
     /// A new group just below the longest one; with none, one group of all tests.
     public mutating func add() {
         if rows.isEmpty {
-            rows = [Row(id: 0, name: "tests", upTo: "", develop: true, testing: true, warnOnly: false)]
+            rows = [Row(id: 0, name: "tests", upTo: "", develop: true, testing: true, landing: false, warnOnly: false)]
             return
         }
         let before = rows.count > 1 ? (Self.ms(rows[rows.count - 2].upTo) ?? 0) : 0
         let upTo = before > 0 ? before * 2 : 1000
         let row = Row(id: nextID, name: freeName("group"), upTo: TestGroups.seconds(upTo),
-                      develop: false, testing: true, warnOnly: false)
+                      develop: false, testing: true, landing: false, warnOnly: false)
         rows.insert(row, at: rows.count - 1)
     }
 
@@ -225,7 +236,8 @@ public struct TestGroupsDraft: Equatable, Sendable {
 
     private func groups() -> [TestGroups.Group] {
         rows.enumerated().map { i, r in
-            TestGroups.Group(name: r.name, upToMs: border(i), develop: r.develop, testing: r.testing, warnOnly: r.warnOnly)
+            TestGroups.Group(name: r.name, upToMs: border(i), develop: r.develop, testing: r.testing,
+                             landing: r.landing, warnOnly: r.warnOnly)
         }
     }
 
@@ -235,7 +247,7 @@ public struct TestGroupsDraft: Equatable, Sendable {
         let mine = groups()
         func seconds(_ ms: Int) -> Any { ms % 1000 == 0 ? ms / 1000 as Any : Double(ms) / 1000 as Any }
         func steps(_ g: TestGroups.Group) -> [String] {
-            (g.develop ? ["develop"] : []) + (g.testing ? ["testing"] : []) + ["nightly"]
+            (g.develop ? ["develop"] : []) + (g.testing ? ["testing"] : []) + (g.landing ? ["landing"] : []) + ["nightly"]
         }
         for old in saved.groups where !mine.contains(where: { $0.name == old.name }) {
             let prefix = "test_groups.\(old.name)."
