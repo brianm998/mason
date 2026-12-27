@@ -158,7 +158,8 @@ class CardGridMotionTest {
         val s = Shown(rows(1, 2, 3), 420.dp)
         show(s, m, on)
         val to = at(1).copy(x = at(2).x)
-        m.sidebarFrom++
+        m.apply(ServerMessage(welcome = Welcome()))
+        m.apply(View(sidebar = SidebarView()))
         s.rows = rows(1, 3)
         settle()
         assertEquals(to, at(3))
