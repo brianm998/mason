@@ -63,11 +63,11 @@ The groups filter what the selection already picked; they never add a test to a 
 | develop | Picked tests in a `develop` group. A test the agent names itself always runs. |
 | testing | Picked tests in a `testing` group and unmeasured ones. One that already passed on the same tree is credited, not run again; one that did not is run. |
 | nightly | Every test in a `nightly` group, through MASON, so that its time is recorded. |
-| landing | Picked tests in a `landing` group and unmeasured ones, when a group names `landing`; else everything picked. |
+| landing | Picked tests in a `landing` group and unmeasured ones, when a group names `landing`; else everything picked. Less, in every project, what a member already passed (below). |
 
 ### At landing
 
-The batch's pick (after what each member's own green already proved), a batch suite run whole
+The batch's pick, a batch suite run whole
 (it could not be narrowed, a changed definition, testing level `full`), the re-check after a split,
 the rerun of a cut-off run or of failing test binaries, the post-land runs and the check of an
 untested landing are filtered. Always run, whatever their group:
@@ -84,6 +84,37 @@ testing level `smoke`, the post-land tier while landing is frozen, the run of a 
 not make, and the nightly. A hold on a red that names no test leaves the post-land run unfiltered.
 A suite with nothing left is reported as not run, and the batch lands. The batch note says what
 was left out. Such a run is never taken for a whole one: it pays no suite debt.
+
+### What a member already passed
+
+This applies to every project, with test groups or without (#3133, decision 2965). Landing does
+not run a test again that a batch member's testing step passed on the member's current tree: the
+step's own runs, what it credited from an earlier tree, and the `run_check` passes it credited.
+The names are left out of whole targets and packages as well as filtered lines, in the same pass
+as the groups. It covers the batch's pick, a batch suite run whole because it could not be
+narrowed or its definition changed, the re-check after a split and the rerun of a cut-off run.
+
+When the batch's tree is the member's tree, every such pass counts. Otherwise a passed test still
+runs when:
+
+- another member's files, or what the base gained since the member's test step, reach it by the
+  coverage map (functions it ran, paths it read);
+- the batch's tree holds anything that is in no member and not in the base (a fix-forward commit,
+  a conflict resolved at landing, a regenerated file) and that reaches it;
+- the map does not know the test, its name is not unique, or one of those changed files is one the
+  map has never seen (and is not a doc);
+- there is no coverage map.
+
+It also runs when it is on the known-red ledger, when a member was filed to fix it, or when it
+was red for a member in its last round or in this batch. "Tests the batch adds or edits always
+run" holds against the groups only. Nothing is left out of a forced whole run (`whole_every`), a
+batch at testing level `full` or `smoke`, a search for the culprit of a red (its probes and
+reruns), the post-land runs or the nightly.
+
+The note says "N test(s) left out because a member already passed them", or in a few words why
+nothing could be. When the list is too long for a command line, the slowest are left out first
+and the note says how many still run. A left-out test is not proved again: the run is a narrowed
+one, so it records no whole green, pays no debt and lifts no known red.
 
 A red to be proved again runs whatever its group, and so does a smoke or regression set line.
 `develop` also runs a test the change adds or edits, and under `testing` a level widened to

@@ -1386,6 +1386,7 @@ pub(super) fn batch_ran_whole(filter: &str, detail: &str, suite: &str) -> Option
             || n.contains("stopped")
             || n.contains("not selected")
             || n.contains("picked tests left out (")
+            || n.contains(super::MEMBER_PASSED)
     }) {
         return None;
     }

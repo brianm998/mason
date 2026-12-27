@@ -1313,22 +1313,21 @@ fn testing_plan<'a>(
     }
     let forced: std::collections::BTreeSet<String> = reds.into_iter().flatten().cloned().collect();
     let tree = git::run(&c.wt, &["rev-parse", "HEAD^{tree}"]).ok()?;
-    // Passed on this very tree already, here or elsewhere: not run again, unless known red.
-    let mut credited: std::collections::BTreeSet<String> = super::credit_for(
+    // Passed on this very tree already, here or elsewhere: not run again, unless it must.
+    let mut credited =
+        step_credit(&c.d, &c.project.id, &c.def, suite, &c.wt, tree.trim()).0;
+    credited.extend(develop_passes(
         &c.d,
         &c.project.id,
         &c.def,
         suite,
+        &c.wt,
         tree.trim(),
-        "local",
-        Some(&c.wt),
-    )
-    .map(|cr| cr.names)
-    .unwrap_or_default();
-    credited.extend(develop_passes(c, suite, tree.trim()));
+    ));
     for known in crate::knownred::known_for(&c.d.store, &suite.name) {
         credited.remove(&known.test);
     }
+    credited.retain(|n| !forced.contains(n));
     Some(crate::group_run::Plan {
         d: &c.d,
         project: &c.project.id,
@@ -1339,14 +1338,42 @@ fn testing_plan<'a>(
     })
 }
 
-/// The tests of a `develop` group that a local `run_check` saw pass on this very tree. A name
-/// two source files hold is left out: the pass may be the other one's.
-fn develop_passes(c: &Ctx, suite: &Suite, tree: &str) -> Vec<String> {
-    let family = super::family_hash(&c.def, suite);
-    let passed: Vec<String> = c
-        .d
+/// The names the testing step counts as green on `tree` from earlier runs, and whether that
+/// tree has any of its own (else they are folded in from an earlier one, #3147).
+fn step_credit(
+    d: &Daemon,
+    project: &str,
+    def: &Definition,
+    suite: &Suite,
+    wt: &Path,
+    tree: &str,
+) -> (std::collections::BTreeSet<String>, bool) {
+    let own = super::credit_for(d, project, def, suite, tree, "local", None);
+    if let Some(cr) = own {
+        return (cr.names, true);
+    }
+    let folded = super::credit_for(d, project, def, suite, tree, "local", Some(wt));
+    (folded.map(|cr| cr.names).unwrap_or_default(), false)
+}
+
+/// The tests of a `develop` group that a local `run_check` saw pass on this very tree, as the
+/// testing step credits them: none without test groups. A name two source files hold is left
+/// out: the pass may be the other one's.
+fn develop_passes(
+    d: &Daemon,
+    project: &str,
+    def: &Definition,
+    suite: &Suite,
+    wt: &Path,
+    tree: &str,
+) -> Vec<String> {
+    if crate::test_groups::groups_of(d, project).is_none() {
+        return vec![];
+    }
+    let family = super::family_hash(def, suite);
+    let passed: Vec<String> = d
         .store
-        .credited_all(&c.project.id, &family, tree, super::DEVELOP_KIND)
+        .credited_all(project, &family, tree, super::DEVELOP_KIND)
         .unwrap_or_default()
         .into_iter()
         .collect();
@@ -1354,8 +1381,8 @@ fn develop_passes(c: &Ctx, suite: &Suite, tree: &str) -> Vec<String> {
         return passed;
     }
     let out: std::collections::BTreeSet<String> = crate::test_groups::left_out_in(
-        &c.d,
-        &c.project.id,
+        d,
+        project,
         &[&suite.name],
         &passed,
         mason_core::test_groups::Step::Develop,
@@ -1363,11 +1390,38 @@ fn develop_passes(c: &Ctx, suite: &Suite, tree: &str) -> Vec<String> {
     .into_iter()
     .map(|(name, _)| name)
     .collect();
-    let universe = crate::filtercheck::universe(&c.wt).tests;
+    let universe = crate::filtercheck::universe(wt).tests;
     passed
         .into_iter()
         .filter(|n| !out.contains(n) && universe.iter().filter(|k| &k.full == n).count() < 2)
         .collect()
+}
+
+/// Every test a batch member's testing step passed, or credited, on its green tree `tree`.
+/// `wt` holds that tree. A name seen red on it is not one.
+pub(crate) fn member_passes(
+    d: &Daemon,
+    project: &str,
+    def: &Definition,
+    suite: &Suite,
+    wt: &Path,
+    tree: &str,
+) -> std::collections::BTreeSet<String> {
+    let (mut names, own) = step_credit(d, project, def, suite, wt, tree);
+    // The step folded before its run gave the tree greens of its own.
+    if own {
+        if let Some((_, folded, _)) =
+            super::folded_credit(&d.store, wt, project, def, suite, tree)
+        {
+            names.extend(folded);
+        }
+    }
+    names.extend(develop_passes(d, project, def, suite, wt, tree));
+    let family = super::family_hash(def, suite);
+    for red in d.store.red_names(project, &family, tree).unwrap_or_default() {
+        names.remove(&red);
+    }
+    names
 }
 
 /// The test groups on a suite the step would run whole (a level widened to `full`, a changed
@@ -1423,7 +1477,13 @@ pub(crate) struct AtLanding<'a> {
     pub tasks: &'a [u64],
     /// Tests seen red in this run of them: run whatever their group.
     pub reds: &'a std::collections::BTreeSet<String>,
+    /// Tests a member passed with nothing since that reaches them: they need not run again.
+    pub passed: &'a std::collections::BTreeSet<String>,
 }
+
+/// What the note of a run says of the tests left out because a member passed them. A batch with
+/// it settles no debt.
+pub(crate) const MEMBER_PASSED: &str = "left out because a member already passed";
 
 /// What the landing step's test groups make of one suite.
 pub(crate) enum LandingGroups {
@@ -1454,7 +1514,9 @@ fn set_names(
 
 /// The test groups on the landing step: `picked` is `suite` as landing would run it, over the
 /// cargo command lines `lines`. `binaries`: `picked` is a rerun of whole test binaries, its
-/// command not made from `dev_command`, so the names left out are added to it.
+/// What a landing run of `picked` (`suite` as narrowed, its command lines `lines`) leaves out:
+/// by the landing step's test groups, and what a member already passed. `binaries` is a command
+/// that names test binaries, which is only added to.
 pub(crate) fn landing_groups(
     at: &AtLanding<'_>,
     suite: &Suite,
@@ -1464,6 +1526,14 @@ pub(crate) fn landing_groups(
 ) -> LandingGroups {
     use mason_core::test_groups::Step;
     let same = || LandingGroups::Same(None);
+    let grouped = crate::test_groups::groups_of(at.d, at.project)
+        .is_some_and(|g| g.filters(Step::Landing));
+    if lines.is_empty()
+        || suite.name == super::REGRESSION_SUITE
+        || (!grouped && at.passed.is_empty())
+    {
+        return same();
+    }
     let Some(dc) = suite
         .dev_command
         .as_deref()
@@ -1471,60 +1541,57 @@ pub(crate) fn landing_groups(
     else {
         return same();
     };
-    if lines.is_empty()
-        || suite.name == super::REGRESSION_SUITE
-        || !crate::test_groups::groups_of(at.d, at.project)
-            .is_some_and(|g| g.filters(Step::Landing))
-    {
-        return same();
-    }
     let Some(pkgs) = crate::group_run::packages_of(at.wt) else {
         return same();
     };
     let known = crate::filtercheck::universe(at.wt).tests;
-    let mut forced = crate::group_run::changed_tests(at.wt, at.base);
+    // Run whatever says otherwise: the known reds and what a member was filed to fix.
     let now = crate::daemon::now_ms();
+    let mut must = at.reds.clone();
+    let mut fixes = std::collections::BTreeSet::new();
     for name in [suite.name.as_str(), super::CARGO_SUITE] {
-        forced.extend(crate::autoquarantine::fixed_by(
+        fixes.extend(crate::autoquarantine::fixed_by(
             &at.d.store,
             name,
             at.tasks,
             now,
         ));
+        // The whole ledger: quarantines and the reds of the base.
+        must.extend(
+            crate::knownred::known_at(&at.d.store, name, at.base)
+                .into_iter()
+                .map(|k| k.test),
+        );
     }
-    forced.extend(set_names(at.wt, &pkgs, &known));
-    forced.extend(at.reds.iter().cloned());
+    must.extend(fixes.iter().cloned());
+    // Run whatever their group.
+    let mut forced = std::collections::BTreeSet::new();
+    if grouped {
+        forced = crate::group_run::changed_tests(at.wt, at.base);
+        forced.extend(fixes);
+        forced.extend(set_names(at.wt, &pkgs, &known));
+        forced.extend(at.reds.iter().cloned());
+    }
     let mut suites = vec![suite.name.clone()];
     if suite.name != super::CARGO_SUITE {
         suites.push(super::CARGO_SUITE.to_string());
     }
-    let plan = crate::group_run::Plan {
+    let mut plan = crate::group_run::Plan {
         d: at.d,
         project: at.project,
         suites,
         step: Step::Landing,
         forced,
-        credited: Default::default(),
+        credited: at.passed.difference(&must).cloned().collect(),
     };
-    let f = crate::group_run::apply(&plan, &pkgs, &known, lines);
-    if f.left.is_empty() {
-        return same();
-    }
-    if f.nothing() {
-        return LandingGroups::Nothing(nothing_in_groups(&suite.name, &f));
-    }
-    let too_long = || {
-        LandingGroups::Same(Some(format!(
-            "{}: test groups: the list to leave out is too long to pass, so nothing is left out",
-            suite.name
-        )))
-    };
-    let mut s = picked.clone();
-    if binaries {
-        let dashes = if s.command.contains(" -- ") { "" } else { " --" };
-        let skips: String = f.left.iter().map(|n| format!(" --skip {n}")).collect();
-        s.command = format!("{}{dashes}{skips}", s.command);
-    } else {
+    let build = |f: &crate::group_run::Filtered| -> Suite {
+        let mut s = picked.clone();
+        if binaries {
+            let dashes = if s.command.contains(" -- ") { "" } else { " --" };
+            let skips: String = f.left.iter().map(|n| format!(" --skip {n}")).collect();
+            s.command = format!("{}{dashes}{skips}", s.command);
+            return s;
+        }
         let run = crate::scope::Narrow::Targets(f.lines.clone());
         // A shard runner reads the names left out from its `run.json`.
         let bare = crate::scope::Narrow::Targets(f.bare.clone());
@@ -1543,15 +1610,82 @@ pub(crate) fn landing_groups(
                 .as_deref()
                 .map(|t| crate::scope::expand(t, &bare, false));
         }
+        s
+    };
+    let mut f = crate::group_run::apply(&plan, &pkgs, &known, lines);
+    let passed_picked = f.credited;
+    let mut s = build(&f);
+    // Too long to pass: fewer of the passed tests are left out, the slowest first kept out of
+    // the run. Running one is only slower.
+    let mut slowest: Option<Vec<String>> = None;
+    while oversized_command(&s).is_some() && !plan.credited.is_empty() {
+        let order = slowest.get_or_insert_with(|| {
+            let mut times = std::collections::BTreeMap::<String, f64>::new();
+            for name in &plan.suites {
+                for r in at
+                    .d
+                    .store
+                    .test_group_rows(at.project, Some(name))
+                    .unwrap_or_default()
+                {
+                    times.entry(r.test).or_insert(r.mean_ms.unwrap_or(0.0));
+                }
+            }
+            let mut names: Vec<String> = plan.credited.iter().cloned().collect();
+            let ms = |n: &String| times.get(n).copied().unwrap_or(0.0);
+            names.sort_by(|a, b| ms(b).total_cmp(&ms(a)).then_with(|| a.cmp(b)));
+            names
+        });
+        order.truncate(order.len() * 3 / 4);
+        plan.credited = order.iter().cloned().collect();
+        f = crate::group_run::apply(&plan, &pkgs, &known, lines);
+        s = build(&f);
     }
-    if oversized_command(&s).is_some() {
-        return too_long();
+    let too_long = if oversized_command(&s).is_some() {
+        return LandingGroups::Same(Some(format!(
+            "{}: test groups: the list to leave out is too long to pass, so nothing is left out",
+            suite.name
+        )));
+    } else if f.credited < passed_picked {
+        format!(
+            "; {} more a member passed still run: the command would be too long",
+            passed_picked - f.credited
+        )
+    } else {
+        String::new()
+    };
+    if f.left.is_empty() {
+        return LandingGroups::Same(
+            (!too_long.is_empty()).then(|| format!("{}{too_long}", suite.name)),
+        );
+    }
+    let mut parts = vec![];
+    if !f.by_group.is_empty() {
+        let groups = crate::group_run::Filtered {
+            credited: 0,
+            ..f.clone()
+        };
+        parts.push(groups.note());
+    }
+    if f.credited > 0 {
+        parts.push(format!(
+            "{} test(s) {MEMBER_PASSED} them{too_long}",
+            f.credited
+        ));
+    }
+    let said = parts.join("; ");
+    if f.nothing() {
+        return LandingGroups::Nothing(if f.by_group.is_empty() {
+            format!("{}: not run, every picked test passed for a member; {said}", suite.name)
+        } else {
+            format!("{}: not run, nothing in this step's groups; {said}", suite.name)
+        });
     }
     s.narrowed = true;
     s.min_tests = 1;
     s.selected_tests
         .retain(|x| f.kept.iter().any(|k| k.contains(x.as_str())));
-    let note = format!("{}: {}", suite.name, f.note());
+    let note = format!("{}: {said}", suite.name);
     s.left_out = f.left;
     LandingGroups::Run(Box::new(s), note)
 }

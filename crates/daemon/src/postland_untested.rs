@@ -336,6 +336,7 @@ fn targeted(
             base: &item.parent,
             tasks: &tasks,
             reds: &Default::default(),
+            passed: &Default::default(),
         };
         match crate::suites::landing_groups(&at, suite, &s, &lines, false) {
             LandingGroups::Same(said) => note(d, item, said),

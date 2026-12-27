@@ -3350,6 +3350,8 @@ mod debt_settle_rules {
         // Nor a run its test groups left tests out of.
         let grouped = detail(&["checks: test groups: 1 of 3 picked tests left out (slow 1)"], &[]);
         assert_eq!(batch_ran_whole(WHOLE, &grouped, "checks"), None);
+        let reused = detail(&["checks: 3 test(s) left out because a member already passed them"], &[]);
+        assert_eq!(batch_ran_whole(WHOLE, &reused, "checks"), None);
         // Another suite's stop note says nothing of this one.
         let other = detail(&["lint: skipped by the owner (debt #5)"], &[]);
         assert!(batch_ran_whole(WHOLE, &other, "checks").is_some());

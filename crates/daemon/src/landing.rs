@@ -3002,6 +3002,22 @@ fn split_why(red: bool, source: &str, notes: Option<&[String]>) -> String {
     }
 }
 
+/// Counts a search for a red's culprit while it runs.
+struct Searching<'a>(&'a std::sync::atomic::AtomicUsize);
+
+impl<'a> Searching<'a> {
+    fn new(n: &'a std::sync::atomic::AtomicUsize) -> Self {
+        n.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+        Searching(n)
+    }
+}
+
+impl Drop for Searching<'_> {
+    fn drop(&mut self) {
+        self.0.fetch_sub(1, std::sync::atomic::Ordering::SeqCst);
+    }
+}
+
 /// One run of a split batch's search: the tasks it held and what failed (s394).
 type SplitRun = (Vec<u64>, Vec<String>);
 
@@ -6775,6 +6791,7 @@ impl Runner {
                     picks: Default::default(),
                     cut_rest: Default::default(),
                     group_reds: Default::default(),
+                    searching: Default::default(),
                     forced_why: Default::default(),
                     forced_run: Default::default(),
                     red_light: Default::default(),
@@ -6904,6 +6921,8 @@ struct Runner {
     /// Tests seen red in a run of this batch: they run whatever their test group, so that a
     /// half of a split never reads green by leaving one out.
     group_reds: Mutex<BTreeSet<String>>,
+    /// Above zero while a red is being searched: nothing a member passed is left out then.
+    searching: std::sync::atomic::AtomicUsize,
     /// Why the batch tier runs whole for this batch (`whole_every`, #2388), once a run was forced.
     forced_why: Mutex<Option<String>>,
     /// Set by `narrowed_def` when the run being set up is a forced whole one.
@@ -12868,7 +12887,7 @@ impl Runner {
                         let Some(suite) = def.testing.suite(name) else {
                             continue;
                         };
-                        let s = match self.landing_groups(suite, s, lines, false, wt, base) {
+                        let s = match self.landing_groups(def, suite, s, lines, false, wt, base, Some(notes)) {
                             LandingGroups::Same(said) => {
                                 notes.extend(said);
                                 s.clone()
@@ -12946,7 +12965,16 @@ impl Runner {
                 .get(name)
                 .cloned();
             if let Some(mut cr) = cut {
-                match self.landing_groups(suite, &cr.suite, &cr.lines, cr.binaries, wt, base) {
+                match self.landing_groups(
+                    def,
+                    suite,
+                    &cr.suite,
+                    &cr.lines,
+                    cr.binaries,
+                    wt,
+                    base,
+                    Some(notes),
+                ) {
                     LandingGroups::Same(said) => {
                         notes.extend(said);
                         // The batch's pick may have left names out; this command leaves none.
@@ -12998,28 +13026,10 @@ impl Runner {
                 &mut explanation,
             ) {
                 Ok((s, note, groups)) => {
-                    // What each member's own green already proved leaves the pick (#3133).
-                    let (s, note, groups) = match self
-                        .cross_member_trim(def, suite, wt, base, &groups)
+                    // The landing step's test groups, and what a member already passed.
+                    let s = match self
+                        .landing_groups(def, suite, &s, &groups, false, wt, base, Some(notes))
                     {
-                        Some(t) if t.kept.is_empty() => {
-                            notes.push(format!("{}; nothing is left to run", t.note(name, self.waits.len())));
-                            not_run.push(name.clone());
-                            continue;
-                        }
-                        Some(t) => {
-                            match crate::suites::narrow_for_cut_rest(suite, &s, &t.kept, &[], medians.as_ref()) {
-                                Ok(trimmed) => {
-                                    let note = format!("{note}; {}", t.note(name, self.waits.len()));
-                                    (trimmed, note, t.kept)
-                                }
-                                Err(_) => (s, note, groups),
-                            }
-                        }
-                        None => (s, note, groups),
-                    };
-                    // The landing step's test groups, on what is left of the pick.
-                    let s = match self.landing_groups(suite, &s, &groups, false, wt, base) {
                         LandingGroups::Same(said) => {
                             notes.extend(said);
                             s
@@ -13064,26 +13074,30 @@ impl Runner {
                 Err(why) => {
                     notes.push(format!("{name}: the batch runs it whole because {why}"));
                     reasons.insert(name.clone(), why);
-                    any |= self.group_whole(def, name, wt, base, &mut out, notes, not_run);
+                    any |= self.group_whole(def, name, wt, base, &mut out, notes, not_run, true);
                 }
             }
         }
         // A suite the change to the definition runs whole, under the test groups too.
         for name in local.iter().filter(|s| tier.contains(s) && impact.whole(s)) {
-            any |= self.group_whole(def, name, wt, base, &mut out, notes, not_run);
+            any |= self.group_whole(def, name, wt, base, &mut out, notes, not_run, true);
         }
         any.then_some(out)
     }
 
-    /// [`crate::suites::landing_groups`] for this batch's run over `wt`.
+    /// [`crate::suites::landing_groups`] for this batch's run over `wt`. With `reuse` (the notes
+    /// to say why in when nothing can be), what members passed is left out too.
+    #[allow(clippy::too_many_arguments)]
     fn landing_groups(
         &self,
+        def: &mason_definition::Definition,
         suite: &mason_testing::Suite,
         picked: &mason_testing::Suite,
         lines: &[String],
         binaries: bool,
         wt: &Path,
         base: &str,
+        reuse: Option<&mut Vec<String>>,
     ) -> LandingGroups {
         let tasks: Vec<u64> = self.member_tasks.iter().map(|t| t.0).collect();
         let reds = self
@@ -13091,6 +13105,18 @@ impl Runner {
             .lock()
             .unwrap_or_else(|e| e.into_inner())
             .clone();
+        let mut passed = BTreeSet::new();
+        // A search for the culprit runs what it is asked to.
+        let searching = self.searching.load(std::sync::atomic::Ordering::SeqCst) > 0;
+        if let Some(notes) = reuse.filter(|_| !searching) {
+            match self.member_passed(def, suite, wt, base) {
+                Ok(names) => passed = names,
+                Err(why) => notes.push(format!(
+                    "{}: could not leave out what members passed: {why}",
+                    suite.name
+                )),
+            }
+        }
         let at = crate::suites::AtLanding {
             d: &self.d,
             project: &self.project().id,
@@ -13098,6 +13124,7 @@ impl Runner {
             base,
             tasks: &tasks,
             reds: &reds,
+            passed: &passed,
         };
         crate::suites::landing_groups(&at, suite, picked, lines, binaries)
     }
@@ -13114,11 +13141,14 @@ impl Runner {
         out: &mut mason_definition::Definition,
         notes: &mut Vec<String>,
         not_run: &mut Vec<String>,
+        reuse: bool,
     ) -> bool {
         let Some(suite) = def.testing.suite(name) else {
             return false;
         };
-        match self.landing_groups(suite, suite, &["--workspace".to_string()], false, wt, base) {
+        let all = ["--workspace".to_string()];
+        let said = reuse.then_some(&mut *notes);
+        match self.landing_groups(def, suite, suite, &all, false, wt, base, said) {
             LandingGroups::Same(said) => {
                 notes.extend(said);
                 false
@@ -13161,37 +13191,43 @@ impl Runner {
         let mut out = def.clone();
         let mut any = false;
         for name in local.iter().filter(|s| tier.contains(s)) {
-            any |= self.group_whole(def, name, wt, base, &mut out, notes, not_run);
+            any |= self.group_whole(def, name, wt, base, &mut out, notes, not_run, false);
         }
         any.then_some(out)
     }
 
-    /// The batch's pick for `suite` without the tests its members' own test steps ran green that
-    /// no other member's change reaches (#3133, decision 2965). `None` when nothing can be left
-    /// out: no fresh coverage map, no member with a green on its current head, or no test of the
-    /// pick that qualifies.
-    fn cross_member_trim(
+    /// The tests of `suite` that members' testing steps passed and nothing else in the tree at
+    /// `wt` can have changed (#3133, decision 2965), or in a few words why there are none. A
+    /// suite with no command for picked tests has nothing to leave out.
+    fn member_passed(
         &self,
         def: &mason_definition::Definition,
         suite: &mason_testing::Suite,
         wt: &Path,
         base: &str,
-        groups: &[String],
-    ) -> Option<crate::cross_member::Trim> {
-        if groups.is_empty() {
-            return None;
+    ) -> Result<BTreeSet<String>, String> {
+        let picks = suite
+            .dev_command
+            .as_deref()
+            .is_some_and(crate::scope::wants_tests);
+        if !picks || suite.name == crate::suites::REGRESSION_SUITE {
+            return Ok(BTreeSet::new());
         }
-        let now = std::time::SystemTime::now()
-            .duration_since(std::time::UNIX_EPOCH)
-            .map_or(0, |d| d.as_secs());
-        let cov = crate::covmap::load_fresh(now)?;
-        let hash = crate::suites::family_hash(def, suite);
+        let project = self.project().id.clone();
         let tree_of = |rev: &str| -> Option<String> {
             git::run(wt, &["rev-parse", &format!("{rev}^{{tree}}")])
                 .ok()
                 .map(|t| t.trim().to_string())
         };
+        let whole = tree_of("HEAD").ok_or("the batch's tree could not be read")?;
+        let extra = self.unmerged_paths(wt, base)?;
+        let hash = crate::suites::family_hash(def, suite);
         let mut members = vec![];
+        // Passes of a member whose green tree is the batch's own tree: they need no map.
+        let mut same_tree = BTreeSet::new();
+        // Seen red for a member: it runs.
+        let mut reds = BTreeSet::new();
+        let mut on_head = false;
         for w in &self.waits {
             let Some(f) = self.fps.get(&w.task.0) else {
                 continue;
@@ -13200,6 +13236,8 @@ impl Runner {
                 files: f.files.clone(),
                 ..Default::default()
             };
+            let failed = self.d.store.task_step_reds(w.task.0).unwrap_or_default();
+            reds.extend(failed.into_iter().flat_map(|(_, names)| names));
             let green = self.d.store.last_task_step_green(w.task.0).ok().flatten();
             let from = self
                 .d
@@ -13210,28 +13248,95 @@ impl Runner {
                 .filter(|b| !b.is_empty());
             if let (Some((gt, _)), Some(from), Some(head_tree)) = (green, from, tree_of(&w.head)) {
                 if tree_of(&gt).as_deref() == Some(head_tree.as_str()) {
+                    on_head = true;
+                    reds.extend(
+                        self.d
+                            .store
+                            .red_names(&project, &hash, &gt)
+                            .unwrap_or_default(),
+                    );
+                    let names =
+                        crate::suites::member_passes(&self.d, &project, def, suite, wt, &gt);
+                    if head_tree == whole {
+                        same_tree.extend(names.iter().cloned());
+                    }
                     if let Some(drift) = definition_selection::paths_between(wt, &from, base) {
                         m.drift = drift.into_iter().collect();
-                        m.greens = self
-                            .d
-                            .store
-                            .credited_all(
-                                &self.project().id,
-                                &hash,
-                                &gt,
-                                crate::suites::GREEN_KIND,
-                            )
-                            .unwrap_or_default();
+                        m.greens = names;
                     }
                 }
             }
             members.push(m);
         }
-        if members.iter().all(|m| m.greens.is_empty()) {
-            return None;
+        if !on_head {
+            return Err("no member has a green test step on its current head".into());
         }
-        let t = crate::cross_member::trim_pick(&cov, &members, groups);
-        (t.skipped > 0).then_some(t)
+        if same_tree.is_empty() && members.iter().all(|m| m.greens.is_empty()) {
+            return Err("no test is recorded as passed on a member's green tree".into());
+        }
+        let now = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .map_or(0, |d| d.as_secs());
+        let mut unknown = BTreeSet::new();
+        let mut names = BTreeSet::new();
+        match crate::covmap::load_fresh(now) {
+            Some(cov) => {
+                let found = crate::cross_member::droppable(&cov, &members, &extra);
+                // A name two source files hold may have passed in the other one.
+                let universe = crate::filtercheck::universe(wt).tests;
+                names = found.names;
+                names.retain(|n| universe.iter().filter(|k| &k.full == n).count() < 2);
+                unknown = found.unknown;
+            }
+            None if same_tree.is_empty() => return Err("there is no coverage map".into()),
+            None => {}
+        }
+        names.extend(same_tree);
+        names.retain(|n| !reds.contains(n));
+        if names.is_empty() {
+            let new = match unknown.iter().next() {
+                Some(f) => format!(
+                    " ({} changed file(s) the coverage map has never seen, such as {f})",
+                    unknown.len()
+                ),
+                None => String::new(),
+            };
+            return Err(format!(
+                "every passed test is new to the map, red for a member, or reached by another change{new}"
+            ));
+        }
+        Ok(names)
+    }
+
+    /// What the tree at `wt` holds that is in no member and not in `base`: a fix, a resolved
+    /// conflict, a regenerated file, or a member's file the tree has in another form.
+    fn unmerged_paths(&self, wt: &Path, base: &str) -> Result<BTreeSet<String>, String> {
+        let differ = |from: &str| -> Result<BTreeSet<String>, String> {
+            git::run(
+                wt,
+                &["diff", "--name-only", "--no-renames", "-z", from, "HEAD"],
+            )
+            .map(|t| {
+                t.split('\0')
+                    .map(str::trim)
+                    .filter(|p| !p.is_empty())
+                    .map(String::from)
+                    .collect()
+            })
+            .map_err(|_| "the batch's tree could not be compared".to_string())
+        };
+        let mut all = differ(base)?;
+        // The files the tree holds just as a member that changed them does.
+        let mut as_member = BTreeSet::new();
+        for w in &self.waits {
+            let Some(f) = self.fps.get(&w.task.0) else {
+                continue;
+            };
+            all.extend(f.files.iter().cloned());
+            let other = differ(&w.head)?;
+            as_member.extend(f.files.difference(&other).cloned());
+        }
+        Ok(all.difference(&as_member).cloned().collect())
     }
 
     /// What the rerun of a cut-off run needs to run, suite by suite (decision 2463): the batch's
@@ -18433,6 +18538,7 @@ impl Runner {
             .unwrap_or_else(|e| e.into_inner())
             .clear();
         let reading = self.with_red_evidence(|| {
+            let _searching = Searching::new(&self.searching);
             let result = if self.lint_only_red(&failed) {
                 self.lint_checks(def, wt, log_dir, &prefix)
             } else if let Some(mapped) = &mapped {
@@ -19161,6 +19267,7 @@ impl Runner {
         early: Option<EarlyLand<'_>>,
         round: Option<RedRound<'_>>,
     ) -> (plan::Pin, Vec<SplitRun>) {
+        let _searching = Searching::new(&self.searching);
         let ids: Vec<u64> = active.iter().map(|t| t.id).collect();
         // A red that came from CI jobs alone (the local suites and lint were green over the whole
         // batch) is searched by those jobs alone: each half's probe of CI is judged by them and
@@ -21047,6 +21154,7 @@ impl Runner {
             base,
             tasks,
             reds,
+            passed: &Default::default(),
         };
         let mut out = def.clone();
         let mut left = vec![];

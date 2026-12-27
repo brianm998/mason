@@ -28,7 +28,9 @@ pub struct Plan<'a> {
     /// Tests that run whatever their group: reds to prove again, and in `develop` the tests the
     /// change adds or edits and those the agent names.
     pub forced: BTreeSet<String>,
-    /// Tests already green on this very tree: not run again.
+    /// Tests that need not run again: green already on this tree, or passed for a batch member
+    /// with nothing since that reaches them. Left out even when `forced`, which speaks for the
+    /// group alone: the caller takes out what must run.
     pub credited: BTreeSet<String>,
 }
 
@@ -195,7 +197,7 @@ pub fn apply(plan: &Plan<'_>, pkgs: &[Pkg], known: &[Known], lines: &[String]) -
         bare: lines.to_vec(),
         ..Filtered::default()
     };
-    if crate::test_groups::groups_of(plan.d, plan.project).is_none() {
+    if plan.credited.is_empty() && crate::test_groups::groups_of(plan.d, plan.project).is_none() {
         return same();
     }
     let parsed: Vec<Line<'_>> = lines.iter().map(|l| Line::parse(l)).collect();
@@ -259,7 +261,7 @@ pub fn apply(plan: &Plan<'_>, pkgs: &[Pkg], known: &[Known], lines: &[String]) -
         picked
             .iter()
             .copied()
-            .filter(|n| plan.credited.contains(*n) && !forced(n)),
+            .filter(|n| plan.credited.contains(*n)),
     );
     left.retain(|n| plain(n));
     // `--skip` matches substrings: a name that would also skip a test that runs stays in.
