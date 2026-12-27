@@ -45,6 +45,11 @@ class LandingBatchStepsTest {
         assertFalse(rows[0].open)
     }
 
+    @Test fun aWarnedStepIsYellowWithWords() {
+        val rows = LandingBatchSteps.rows(listOf(step("suites", "suites", 0, 5, outcome = "warned")), t0 + 10, utc)
+        assertEquals(listOf("passed with warnings" to "warn"), rows.map { it.outcome to it.tone })
+    }
+
     @Test fun roundsAreLabelledOnlyWhenMoreThanOne() {
         val one = listOf(step("forming", "forming", 0, 1000), step("merging", "merging", 1000, 1000))
         assertEquals(listOf(null, null), LandingBatchSteps.rows(one, t0, utc).map { it.round })

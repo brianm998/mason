@@ -96,6 +96,12 @@ fun ProjectsPage(model: MonitorModel, onOpen: (Page) -> Unit) {
                             listOf("CI ${ci.word}", ci.sha, ci.age, ci.line).filter { it.isNotEmpty() }.joinToString(" · "),
                             style = MaterialTheme.typography.bodySmall,
                         )
+                        // A warning is yellow and says so; a red or warned full run is on the desktop monitor's card.
+                        if (ci.tone == CiCardTone.WARN || ci.fullTone == CiCardTone.WARN) Text(
+                            (if (ci.tone == CiCardTone.WARN) "CI" else "Full CI") + " warning: only tests of a warning-only group failed",
+                            Modifier.background(projectBackground(ProjectCardTone.WARN)).padding(4.dp).testTag("project-card:ci-warn:${c.project}"),
+                            style = MaterialTheme.typography.bodySmall, color = Color(0xFF14171A),
+                        )
                         if (p.releasesNote != null) {
                             Text("Releases: ${p.releasesNote}", style = MaterialTheme.typography.bodySmall, color = MaterialTheme.colorScheme.onSurfaceVariant)
                         } else {

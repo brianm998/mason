@@ -10,7 +10,7 @@ public enum LandingExplain {
     /// One verdict chip.
     public struct Chip: Equatable, Sendable {
         public let text: String
-        /// "bad", "good" or "neutral": the colour class.
+        /// "bad", "warn", "good" or "neutral": the colour class.
         public let tone: String
     }
 
@@ -18,33 +18,38 @@ public enum LandingExplain {
     /// `red at base: excused`). A verdict the daemon did not reach adds no chip.
     public static func chips(_ t: Mason_V1_RedTest) -> [Chip] {
         var out: [Chip] = []
+        // A warning-only test stops no work: what would be red is warning yellow.
+        let bad = isWarning(t) ? "warn" : "bad"
         switch t.rerun {
-        case "reproduced": out.append(Chip(text: "real", tone: "bad"))
+        case "reproduced": out.append(Chip(text: "real", tone: bad))
         case "passed": out.append(Chip(text: "flaky", tone: "neutral"))
         default: break
         }
         // The daemon's words for the base (#3572); an older daemon sends none.
         if !t.baseVerdict.isEmpty {
-            let tone = t.base == "red" ? "good" : t.base == "red_different" ? "bad" : "neutral"
+            let tone = t.base == "red" ? "good" : t.base == "red_different" ? bad : "neutral"
             out.append(Chip(text: t.baseVerdict, tone: tone))
             return out
         }
         switch t.base {
         case "green": out.append(Chip(text: "green at base", tone: "neutral"))
         case "red": out.append(Chip(text: "red at base: excused", tone: "good"))
-        case "red_different": out.append(Chip(text: "red differently at base", tone: "bad"))
+        case "red_different": out.append(Chip(text: "red differently at base", tone: bad))
         default: break
         }
         return out
     }
+
+    public static func isWarning(_ t: Mason_V1_RedTest) -> Bool { t.outcome == "warned" }
 
     /// "#12 (touches the same file)" for each suspect, joined.
     public static func suspects(_ t: Mason_V1_RedTest) -> String {
         t.suspects.map { $0.reason.isEmpty ? "#\($0.task)" : "#\($0.task) (\($0.reason))" }.joined(separator: ", ")
     }
 
-    /// "parked #2729", "excused", "flaky", "unresolved"; empty when the daemon gave none.
+    /// "parked #2729", "excused", "flaky", "unresolved", "warning only"; empty when the daemon gave none.
     public static func outcome(_ t: Mason_V1_RedTest) -> String {
+        if isWarning(t) { return "warning only" }
         if t.outcome == "parked", !t.parkedTasks.isEmpty {
             return "parked " + t.parkedTasks.map { "#\($0)" }.joined(separator: " ")
         }
@@ -77,9 +82,13 @@ public enum LandingExplain {
     /// "on marmot: GitHub full (~13 min there, took 35)"; empty when the daemon gave none.
     public static func placement(_ r: Mason_V1_BatchSuiteRun) -> String { r.placed.trimmingCharacters(in: .whitespaces) }
 
+    /// Its failures were all in warning-only groups.
+    public static func isWarning(_ r: Mason_V1_BatchSuiteRun) -> Bool { r.result == "warn" || r.result == "warned" }
+
     /// The suite's line heading: "cargo-workspace (round 2, red)".
     public static func suiteHead(_ r: Mason_V1_BatchSuiteRun) -> String {
-        let extra = [r.round.isEmpty ? "" : "round \(r.round)", r.result].filter { !$0.isEmpty }.joined(separator: ", ")
+        let result = isWarning(r) ? "warning" : r.result
+        let extra = [r.round.isEmpty ? "" : "round \(r.round)", result].filter { !$0.isEmpty }.joined(separator: ", ")
         return extra.isEmpty ? r.suite : "\(r.suite) (\(extra))"
     }
 

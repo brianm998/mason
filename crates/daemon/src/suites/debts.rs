@@ -2877,6 +2877,17 @@ fn pay_inner(
                 }
                 verdicts.push(notes.join("; "));
             }
+            SuiteRun::Done {
+                outcome: SuiteOutcome::Warned,
+                notes,
+                ..
+            } => {
+                // Not paid for the tests that failed, but nothing a code change is owed for.
+                all_green = false;
+                let why = notes.join("; ");
+                verdicts.push(why.clone());
+                flaky_only.get_or_insert(why);
+            }
             SuiteRun::Done { notes, .. } if repay.is_some() && only_unrun_excused(&notes) > 0 => {
                 // The same scripts never started at the base either: unfinished, not red.
                 all_green = false;
