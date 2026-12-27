@@ -59,6 +59,19 @@ pub struct Results {
     /// also in `cases` as a skipped case (it did not run, so it is never a failure); this keeps
     /// what held the worlds. The holder that hung is a failed case of its own.
     pub starved: Vec<Starved>,
+    /// Test executables that did not finish (#3979): their named failures do not say what
+    /// became of the rest of their tests.
+    pub broken: Vec<Broken>,
+}
+
+/// A test executable that was killed or crashed, or whose section of the output ends with no
+/// `test result:` line.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct Broken {
+    pub exe: String,
+    pub why: String,
+    /// The tests the output shows as still running and never reported.
+    pub tests: Vec<String>,
 }
 
 /// A test that never got a test world: not a failure, and not proof either.
@@ -74,6 +87,7 @@ impl Results {
         Results {
             cases,
             starved: vec![],
+            broken: vec![],
         }
     }
 
@@ -84,6 +98,35 @@ impl Results {
     pub fn with_starved(mut self, starved: Vec<Starved>) -> Results {
         self.starved = starved;
         self
+    }
+
+    pub fn with_broken(mut self, broken: Vec<Broken>) -> Results {
+        self.broken = broken;
+        self
+    }
+
+    /// What the named failures do not explain, one line each: executables that did not finish
+    /// and tests that starved for a world (#3979).
+    pub fn unexplained(&self) -> Vec<String> {
+        let broken = self.broken.iter().map(|b| format!("`{}` {}", b.exe, b.why));
+        let starved = self
+            .starved
+            .iter()
+            .map(|s| format!("`{}` starved for a test world", s.name));
+        broken.chain(starved).collect()
+    }
+
+    /// The tests that were asked for and are known never to have reported.
+    pub fn not_finished(&self) -> Vec<String> {
+        let mut names: Vec<String> = self
+            .broken
+            .iter()
+            .flat_map(|b| b.tests.iter().cloned())
+            .chain(self.starved.iter().map(|s| s.name.clone()))
+            .collect();
+        names.sort();
+        names.dedup();
+        names
     }
 
     /// The suite note for starved tests, or none when none starved.

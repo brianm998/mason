@@ -1,9 +1,10 @@
 // SPDX-License-Identifier: GPL-3.0-or-later
 
-//! When a train builds by itself (task 1699, decision 1847). Two optional triggers, both off
+//! When a train builds by itself (task 1699, decision 1847). Three optional triggers, all off
 //! unless the project's `[schedule.<name>] kind = "release"` entry turns them on: a nightly
-//! build, and a build once nothing that would ship is still in flight. Each starts a private
-//! build; nothing here publishes.
+//! build, a build once nothing that would ship is still in flight, and (decision 3988) a build of
+//! the commit a named workflow run passed on. Each starts a private build; nothing here
+//! publishes.
 //!
 //! Pure: the daemon gathers [`Facts`] (clock, the quiet timer, the records, the git count of
 //! what landed) and asks [`decide`]. The same facts give the sidebar's one-line [`outlook`].
@@ -21,6 +22,19 @@ pub const RETRY_MS: u64 = 10 * 60_000;
 pub const DEFAULT_SETTLE_MS: u64 = 10 * 60_000;
 /// Default minimum gap since the newest build.
 pub const DEFAULT_MIN_GAP_MS: u64 = 6 * 3_600_000;
+
+/// The `trigger` of a build of the commit an `after_run` run passed on. A build record with it
+/// is pinned: its `base_sha` is that commit, not the tip (decision 3988).
+pub const AFTER_RUN: &str = "after-run";
+
+/// The workflow run an `after_run` schedule waits for.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct AfterRun {
+    /// The workflow's file, `gherkin.yml`.
+    pub workflow: String,
+    /// The run's title; a run with another title does not count.
+    pub run_name: String,
+}
 
 /// Where a train's schedule was declared (task 2525).
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
@@ -53,6 +67,9 @@ pub struct Settings {
     pub nightly_at: Option<u32>,
     /// Build once nothing that would ship is in flight.
     pub when_drained: bool,
+    /// Build the commit a green run of this workflow tested. A trigger by itself: it is not
+    /// set together with `nightly_at` or `when_drained`.
+    pub after_run: Option<AfterRun>,
     pub settle_ms: u64,
     pub min_gap_ms: u64,
 }
@@ -65,6 +82,7 @@ impl Default for Settings {
             every_days: 1,
             nightly_at: None,
             when_drained: false,
+            after_run: None,
             settle_ms: DEFAULT_SETTLE_MS,
             min_gap_ms: DEFAULT_MIN_GAP_MS,
         }
@@ -76,10 +94,28 @@ impl Default for Settings {
 pub struct Newest {
     pub build: u64,
     pub created_ms: u64,
+    /// The commit it was recorded as building.
+    pub base_sha: String,
     /// It ended failed and its draft was not cleared: its changes are held back.
     pub failed: bool,
     /// When it failed (UTC ms); shown as `last build failed at 03:31`.
     pub failed_ms: u64,
+}
+
+/// What the runs of an `after_run` schedule say.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum Tested {
+    /// The runs or the repository cannot be read; why.
+    Unreadable(String),
+    /// No green run of the name on a commit of the base.
+    Nothing,
+    /// The newest such commit.
+    Commit {
+        sha: String,
+        /// It descends from the newest build's commit and holds work of its own (more than
+        /// MASON's release commits). Ignored when the train has no build.
+        descends: bool,
+    },
 }
 
 /// What the decision reads.
@@ -101,12 +137,17 @@ pub struct Facts {
     pub building: bool,
     /// Commits landed since the build the train would carry on from; `None` when unknown.
     pub landed: Option<u64>,
+    /// For `after_run`: what the runs say; `None` when they were not read.
+    pub tested: Option<Tested>,
+    /// The last pinned start was refused without a build: the commit and why.
+    pub refused: Option<(String, String)>,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Trigger {
     Nightly,
     Drained,
+    AfterRun,
 }
 
 impl Trigger {
@@ -115,6 +156,7 @@ impl Trigger {
         match self {
             Trigger::Nightly => "nightly",
             Trigger::Drained => "drained",
+            Trigger::AfterRun => AFTER_RUN,
         }
     }
 }
@@ -135,6 +177,13 @@ fn held(f: &Facts) -> bool {
 pub fn decide(s: &Settings, f: &Facts) -> Verdict {
     if !armed(s, f) {
         return Verdict::Wait(outlook(s, f).unwrap_or_default());
+    }
+    if s.after_run.is_some() {
+        // Its own rules: the commit, not what has landed since, says whether there is work.
+        return match newer_passed(f) {
+            Some(_) if !f.building && after_wait_ms(s, f) == 0 => Verdict::Build(Trigger::AfterRun),
+            _ => Verdict::Wait(outlook(s, f).unwrap_or_default()),
+        };
     }
     if f.building || held(f) || (f.newest.is_some() && f.landed == Some(0)) {
         return Verdict::Wait(outlook(s, f).unwrap_or_default());
@@ -202,6 +251,65 @@ fn drain_wait_ms(s: &Settings, f: &Facts) -> Option<u64> {
     Some(at.saturating_sub(f.now))
 }
 
+/// The tested commit a build is due for: any when the train has no build, else one that is
+/// ahead of the newest build's. So a train never goes backwards, and one green run starts at
+/// most one build, whatever that build's outcome.
+pub fn newer_passed(f: &Facts) -> Option<&str> {
+    let Some(Tested::Commit { sha, descends }) = &f.tested else {
+        return None;
+    };
+    match &f.newest {
+        Some(n) if !descends || n.base_sha == *sha => None,
+        _ => Some(sha),
+    }
+}
+
+/// How long `every_days`, `min_gap` and the retry gap still hold an `after_run` build back.
+fn after_wait_ms(s: &Settings, f: &Facts) -> u64 {
+    let mut at = 0;
+    if let Some(n) = &f.newest {
+        at = n.created_ms.saturating_add(s.min_gap_ms);
+        if s.every_days > 1 {
+            at = at
+                .max((n.created_ms + u64::from(s.every_days) * DAY_MS).saturating_sub(CATCH_UP_MS));
+        }
+    }
+    if f.last_run > 0 {
+        at = at.max(f.last_run.saturating_add(RETRY_MS));
+    }
+    at.saturating_sub(f.now)
+}
+
+fn after_outlook(a: &AfterRun, s: &Settings, f: &Facts) -> String {
+    let name = &a.run_name;
+    match &f.tested {
+        None => format!("waiting: the runs of {} are not read yet", a.workflow),
+        Some(Tested::Unreadable(why)) => {
+            format!("waiting: cannot read the runs of {}: {why}", a.workflow)
+        }
+        Some(Tested::Nothing) => format!("waiting for a green {name} run"),
+        Some(Tested::Commit { .. }) => {
+            let Some(sha) = newer_passed(f) else {
+                let n = f.newest.as_ref().map_or(0, |n| n.build);
+                return format!("nothing newer than build {n} has passed {name}");
+            };
+            if let Some((_, why)) = f.refused.as_ref().filter(|(c, _)| c == sha) {
+                return why.clone();
+            }
+            let short = sha.get(..10).unwrap_or(sha);
+            // The retry gap alone is not worth a word: the start is what is going on.
+            let held = Facts {
+                last_run: 0,
+                ..f.clone()
+            };
+            match after_wait_ms(s, &held).div_ceil(60_000) {
+                0 => format!("starting a build of {short}, which passed {name}"),
+                min => format!("{short} passed {name}; its build starts in about {min} min"),
+            }
+        }
+    }
+}
+
 fn clock(ms: u64, tz_min: i32) -> String {
     let m = (ms as i64 + i64::from(tz_min) * 60_000).div_euclid(60_000);
     let m = m.rem_euclid(24 * 60);
@@ -210,7 +318,7 @@ fn clock(ms: u64, tz_min: i32) -> String {
 
 /// The sidebar's one line for the train, or `None` when no trigger is on.
 pub fn outlook(s: &Settings, f: &Facts) -> Option<String> {
-    if !s.enabled || (s.nightly_at.is_none() && !s.when_drained) {
+    if !s.enabled || (s.nightly_at.is_none() && !s.when_drained && s.after_run.is_none()) {
         return None;
     }
     if s.source == Source::Repository && !f.has_ready {
@@ -222,6 +330,9 @@ pub fn outlook(s: &Settings, f: &Facts) -> Option<String> {
     if f.building {
         let n = f.newest.as_ref().map(|n| n.build)?;
         return Some(format!("build {n} is running"));
+    }
+    if let Some(a) = &s.after_run {
+        return Some(after_outlook(a, s, f));
     }
     if let (Some(n), true) = (&f.newest, held(f)) {
         return Some(format!(
@@ -280,6 +391,7 @@ mod tests {
         Newest {
             build,
             created_ms: created,
+            base_sha: "a".repeat(40),
             failed: false,
             failed_ms: 0,
         }
@@ -503,6 +615,108 @@ mod tests {
                 "next nightly build on {y:04}-{m:02}-{d:02} at 03:30 (from .mason/release.toml)"
             )
         );
+    }
+
+    fn after() -> Settings {
+        Settings {
+            after_run: Some(AfterRun {
+                workflow: "gherkin.yml".into(),
+                run_name: "Gherkin: full".into(),
+            }),
+            ..Default::default()
+        }
+    }
+    fn passed(sha: &str, descends: bool) -> Option<Tested> {
+        Some(Tested::Commit {
+            sha: sha.repeat(40),
+            descends,
+        })
+    }
+
+    #[test]
+    fn after_run_builds_only_a_green_commit_ahead_of_the_newest_build() {
+        let s = after();
+        let mut f = facts(D0 + HOUR);
+        let due = Verdict::Build(Trigger::AfterRun);
+        // No build yet: any tested commit. Nothing landed since has no say.
+        f.tested = passed("b", false);
+        f.landed = Some(0);
+        assert_eq!(decide(&s, &f), due);
+        assert_eq!(
+            outlook(&s, &f).unwrap(),
+            "starting a build of bbbbbbbbbb, which passed Gherkin: full"
+        );
+        f.newest = Some(newest(4, D0 - DAY));
+        f.tested = passed("b", true);
+        assert_eq!(decide(&s, &f), due);
+        // The same commit again, also after a failed build of it, and an older one.
+        for (failed, tested) in [
+            (false, passed("a", true)),
+            (true, passed("a", true)),
+            (false, passed("b", false)),
+        ] {
+            f.newest.as_mut().unwrap().failed = failed;
+            f.tested = tested;
+            assert!(matches!(decide(&s, &f), Verdict::Wait(_)));
+            assert_eq!(
+                outlook(&s, &f).unwrap(),
+                "nothing newer than build 4 has passed Gherkin: full"
+            );
+        }
+        // A newer commit after a failed build is built.
+        f.tested = passed("b", true);
+        assert_eq!(decide(&s, &f), due);
+        f.building = true;
+        assert_eq!(outlook(&s, &f).unwrap(), "build 4 is running");
+        assert!(matches!(decide(&s, &f), Verdict::Wait(_)));
+        f.building = false;
+        for (tested, say) in [
+            (
+                Some(Tested::Nothing),
+                "waiting for a green Gherkin: full run",
+            ),
+            (
+                Some(Tested::Unreadable("HTTP 502".into())),
+                "waiting: cannot read the runs of gherkin.yml: HTTP 502",
+            ),
+        ] {
+            f.tested = tested;
+            assert_eq!(decide(&s, &f), Verdict::Wait(say.into()));
+        }
+        // A refused start is said, and asked again after the retry gap.
+        f.tested = passed("b", true);
+        f.refused = Some(("b".repeat(40), "CI on bbbbbbbbbb is red".into()));
+        f.last_run = f.now - MIN;
+        assert_eq!(
+            decide(&s, &f),
+            Verdict::Wait("CI on bbbbbbbbbb is red".into())
+        );
+        f.now = f.last_run + RETRY_MS;
+        assert_eq!(decide(&s, &f), due);
+    }
+
+    #[test]
+    fn after_run_keeps_every_days_and_min_gap() {
+        let mut f = facts(D0 + 2 * DAY);
+        f.tested = passed("b", true);
+        let due = Verdict::Build(Trigger::AfterRun);
+        let s = after();
+        f.newest = Some(newest(4, f.now - 5 * HOUR));
+        assert!(matches!(decide(&s, &f), Verdict::Wait(_)));
+        assert_eq!(
+            outlook(&s, &f).unwrap(),
+            "bbbbbbbbbb passed Gherkin: full; its build starts in about 60 min"
+        );
+        f.newest = Some(newest(4, f.now - 6 * HOUR));
+        assert_eq!(decide(&s, &f), due);
+        let s = Settings {
+            every_days: 2,
+            ..after()
+        };
+        f.newest = Some(newest(4, f.now - 30 * HOUR));
+        assert!(matches!(decide(&s, &f), Verdict::Wait(_)));
+        f.newest = Some(newest(4, f.now - 47 * HOUR));
+        assert_eq!(decide(&s, &f), due);
     }
 
     #[test]

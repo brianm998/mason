@@ -33,6 +33,7 @@ mod serve;
 mod sessions;
 mod status;
 mod tasks;
+pub(crate) use tasks::restart_landing_step;
 mod update;
 
 pub use notifications::alert_json;
@@ -40,8 +41,9 @@ pub use projects::standing_json;
 pub use resources::LEASE_REFUSED;
 pub use serve::{ensure_single, port_taken_message, serve, serve_until};
 pub use tasks::{
-    activity_text, check_after, forget_red_runs, land_now_outcome, latest_run, log_signature, mark_land_override,
-    parse_state, render_logs, retry_task, retry_task_at, LandOverride, LogStamp, RetryAsk,
+    activity_text, check_after, forget_red_runs, land_now_outcome, last_log_lines, latest_run,
+    log_signature, logs_from, mark_land_override, parse_state, render_logs, retry_task,
+    retry_task_at, LandOverride, LogStamp, RetryAsk,
 };
 pub(crate) use tasks::{file_request, file_request_guarded, parse_after, record_testing};
 

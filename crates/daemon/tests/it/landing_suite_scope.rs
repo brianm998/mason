@@ -245,7 +245,16 @@ level = "unit"
         .filter(|s| s.phase != "wait")
         .map(|s| (s.phase.as_str(), s.host.as_str()))
         .collect();
-    assert_eq!(hosts, [("run", "this Mac"), ("rerun", "this Mac")], "{run:?}");
+    // The batch's run builds the suite before it runs it (#4153).
+    assert_eq!(
+        hosts,
+        [
+            ("build", "this Mac"),
+            ("run", "this Mac"),
+            ("rerun", "this Mac")
+        ],
+        "{run:?}"
+    );
 
     // The failing tests run alone, after the suite's own build.
     let pid = w.d.project_id_by_name("scratch").unwrap();

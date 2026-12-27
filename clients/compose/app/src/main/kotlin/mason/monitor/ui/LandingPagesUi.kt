@@ -45,7 +45,7 @@ private fun BatchPage(model: MonitorModel, id: Long) {
         }
         if (b.severity_reason.isNotEmpty() && b.severity != "ok") Text("${b.severity}: ${b.severity_reason}", style = theme.body(color = color))
         Text(LandingPages.phaseText(b), style = theme.body(), modifier = Modifier.testTag("batch:phase"))
-        if (b.running) LandingStepStrip(b, model.daemonNow())
+        if (b.running) key(model.viewsFrom) { LandingStepStrip(b, model.daemonNow()) }
         LandingSteps.nothingReported(b)?.let { Text(it, style = theme.small(color = theme.muted), modifier = Modifier.testTag("batch:progress")) }
         ConflictPlan.batchLines(b).forEach { LinkedText(model, it, theme.body(color = theme.muted)) }
         LandingPages.etaText(b)?.let { Text(it, style = theme.body(color = theme.muted), modifier = Modifier.testTag("batch:eta")) }
