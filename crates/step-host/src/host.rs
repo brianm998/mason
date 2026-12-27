@@ -569,7 +569,9 @@ fn serve(mut stream: UnixStream, s: &Arc<Shared>) -> Result<(), ProtoError> {
             if closed.load(Ordering::SeqCst) {
                 return Ok(());
             }
-            if g.size > off {
+            // Once the exit is recorded, its length is all there is to send: whatever a
+            // grandchild prints later stays in the journal only.
+            if g.exit.as_ref().map_or(g.size, |r| r.output_len) > off {
                 break Some(Frame::Data {
                     offset: off,
                     bytes: vec![],
@@ -595,7 +597,7 @@ fn serve(mut stream: UnixStream, s: &Arc<Shared>) -> Result<(), ProtoError> {
                     .unwrap_or_else(|e| e.into_inner())
                     .0;
         };
-        let size = g.size;
+        let size = g.exit.as_ref().map_or(g.size, |r| r.output_len);
         drop(g);
         match next {
             Some(Frame::Data { .. }) => {
