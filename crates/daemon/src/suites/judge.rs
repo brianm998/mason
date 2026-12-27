@@ -1514,8 +1514,15 @@ pub(super) fn unfinished_note(unexplained: &[String], tests: &[String]) -> Strin
 }
 
 /// The requested `tests` a rerun gave no result for: not listed at all, or starved (#3979). A
-/// suite with no way to ask for names (the whole suite runs again) asks for none.
-pub(super) fn unanswered(suite: &Suite, tests: &[String], results: &Results) -> Vec<String> {
+/// suite with no way to ask for names (the whole suite runs again) asks for none. A run that
+/// ended `clean` and named none of them reports no names for what passed (a summary line only),
+/// so its silence says nothing; one that named some of them, or did not end clean, owes them all.
+pub(super) fn unanswered(
+    suite: &Suite,
+    tests: &[String],
+    results: &Results,
+    clean: bool,
+) -> Vec<String> {
     let by_id = is_exit_runner(suite) && exit_rerun_command(suite, tests).is_some();
     if suite.rerun.is_none() && !by_id {
         return vec![];
@@ -1527,9 +1534,13 @@ pub(super) fn unanswered(suite: &Suite, tests: &[String], results: &Results) -> 
         .filter(|c| !results.starved.iter().any(|s| s.name == c.name))
         .map(|c| key(&c.name))
         .collect();
-    tests
-        .iter()
-        .filter(|t| !is_synthetic_case(t) && !answered.contains(&key(t)))
+    let asked: Vec<&String> = tests.iter().filter(|t| !is_synthetic_case(t)).collect();
+    if clean && results.starved.is_empty() && !asked.iter().any(|t| answered.contains(&key(t))) {
+        return vec![];
+    }
+    asked
+        .into_iter()
+        .filter(|t| !answered.contains(&key(t)))
         .cloned()
         .collect()
 }

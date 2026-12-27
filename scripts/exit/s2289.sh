@@ -6,6 +6,7 @@
 # setup filing path. `mason task show` prints both items, both tick commands and "0 of 2 done";
 # ticking both closes the task. State is polled, never timed.
 set -euo pipefail
+. "$(dirname "${BASH_SOURCE[0]}")/../lib/e2e.sh"
 trap 'rc=$?; [ "$rc" -eq 0 ] || echo "FAILED (exit $rc) at line $LINENO: $BASH_COMMAND" >&2' ERR
 cd "$(git rev-parse --show-toplevel)"
 root=$(mktemp -d /tmp/mason-s2289.XXXXXX); daemon=""
@@ -78,7 +79,7 @@ TOML
 "$bin/masond" --port 0 --data-dir "$root/d" --config-dir "$root/c" --heartbeat-ms 100 \
   --sweep-ms 3600000 --owner "$owner" 2>>"$root/masond.log" &
 daemon=$!
-until m status >/dev/null 2>&1; do kill -0 "$daemon" || { cat "$root/masond.log" >&2; exit 1; }; sleep 0.1; done
+daemon_wait "$daemon" "$root/masond.log" m status || exit 1
 
 echo "== the setup session files the owner-action task"
 m release setup start scratch >/dev/null || fail "release setup start"

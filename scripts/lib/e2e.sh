@@ -7,8 +7,15 @@
 #   e2e_repo "$E2E_ROOT"    # bare origin.git + clone repo (branch main); write files; e2e_base MSG
 #   e2e_daemon DATA CONFIG PROJECT 'path = "..."' 'base = "main"'      # project TOML, masond, daemon.json
 #   wait_for 30 CMD...      # poll CMD with a short backoff; on the deadline name CMD and return 1
+#   daemon_wait PID LOG CMD...   # wait until a test daemon answers CMD, with a give-up limit
+# Sourcing it drops an inherited MASON_RUN_TOKEN, so source it before the first call to a test
+# daemon (stage s901867; scripts/check-exit-guards.sh checks it).
 # There is no fixed sleep here for a script to copy: wait for something it can observe.
 . "$(dirname "${BASH_SOURCE[0]}")/bounded.sh"
+
+# An agent's run token is for the real daemon. A test daemon answers it 401, so the CLI must use the
+# test daemon's owner secret instead. A script that means to send a token sets it on that command.
+unset MASON_RUN_TOKEN
 
 E2E_PIDS=""
 
@@ -24,6 +31,27 @@ wait_for() {
     case $i in 0) d=0.05 ;; 1) d=0.1 ;; 2) d=0.2 ;; *) d=0.4 ;; esac
     i=$((i + 1))
     sleep "$d"
+  done
+}
+
+# daemon_wait PID LOG CMD...: run CMD (`m status`, `test -s .../daemon.json`) until it succeeds.
+# Returns 1 when process PID is gone, or after E2E_DAEMON_WAIT_S seconds (180: a give-up limit, not
+# an expectation), printing CMD's last error and the tail of LOG.
+daemon_wait() {
+  local pid=$1 log=$2 end err why limit=${E2E_DAEMON_WAIT_S:-180}; shift 2
+  end=$((SECONDS + limit))
+  until err=$("$@" 2>&1 >/dev/null); do
+    why=
+    kill -0 "$pid" 2>/dev/null || why="process $pid exited"
+    [ -n "$why" ] || [ "$SECONDS" -lt "$end" ] || why="gave up after ${limit}s"
+    if [ -n "$why" ]; then
+      echo "daemon_wait: $why while waiting for: $*" >&2
+      echo "daemon_wait: last error: ${err:-none}" >&2
+      echo "daemon_wait: tail of $log:" >&2
+      tail -n 200 "$log" >&2 || true
+      return 1
+    fi
+    sleep 0.1
   done
 }
 
@@ -129,6 +157,5 @@ e2e_daemon() {
     --sweep-ms 3600000 --owner "${USER:-owner}" ${E2E_DAEMON_ARGS:-} 2>>"$log" &
   E2E_DAEMON_PID=$!
   e2e_track "$E2E_DAEMON_PID"
-  _e2e_up() { kill -0 "$E2E_DAEMON_PID" 2>/dev/null || { cat "$log" >&2; exit 1; }; [ -s "$data/daemon.json" ]; }
-  wait_for 60 _e2e_up
+  daemon_wait "$E2E_DAEMON_PID" "$log" test -s "$data/daemon.json"
 }

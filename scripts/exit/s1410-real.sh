@@ -4,6 +4,7 @@
 # run; its test step must report it as a flaky new test (decision 1400). Needs no real service,
 # person or device; it is not part of the exit-script run, so run it by hand.
 set -euo pipefail
+. "$(dirname "${BASH_SOURCE[0]}")/../lib/e2e.sh"
 trap 'rc=$?; [ "$rc" -eq 0 ] || echo "FAILED (exit $rc) at line $LINENO: $BASH_COMMAND" >&2' ERR
 cd "$(git rev-parse --show-toplevel)"
 root=$(mktemp -d /tmp/mason-s1410.XXXXXX); daemon=""
@@ -97,7 +98,7 @@ TOML
 
 "$bin/masond" --port 0 --data-dir "$root/d" --config-dir "$root/c" --heartbeat-ms 100 --sweep-ms 3600000 --env-retry-ms 300 2>>"$root/masond.log" &
 daemon=$!
-until m status >/dev/null 2>&1; do kill -0 "$daemon" || { cat "$root/masond.log" >&2; exit 1; }; sleep 0.1; done
+daemon_wait "$daemon" "$root/masond.log" m status || exit 1
 
 m task add "A test that fails every other run" --project scratch --body x --explored >/dev/null
 state() { m task show 0 --json 2>/dev/null | sed -n 's/^  "state": "\(.*\)",$/\1/p'; }

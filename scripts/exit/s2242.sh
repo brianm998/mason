@@ -3,6 +3,7 @@
 # s2242 exit test (task 2192): `mason llm routing` on a scratch daemon prints the default
 # `preferred-always`, sets and reads back each mode, and refuses an invalid value.
 set -euo pipefail
+. "$(dirname "${BASH_SOURCE[0]}")/../lib/e2e.sh"
 trap 'rc=$?; [ "$rc" -eq 0 ] || echo "FAILED (exit $rc) at line $LINENO: $BASH_COMMAND" >&2' ERR
 cd "$(git rev-parse --show-toplevel)"
 
@@ -20,10 +21,7 @@ export MASON_NO_MDNS=1
 "$bin/masond" --port 0 --data-dir "$root/d" --config-dir "$root/c" --sweep-ms 3600000 2>>"$root/masond.log" &
 daemon=$!
 m() { "$bin/mason" --data-dir "$root/d" --config-dir "$root/c" "$@"; }
-until m status >/dev/null 2>&1; do
-  kill -0 "$daemon" 2>/dev/null || { cat "$root/masond.log" >&2; exit 1; }
-  sleep 0.1
-done
+daemon_wait "$daemon" "$root/masond.log" m status || exit 1
 [ "$(m llm routing)" = "preferred-always" ]
 for mode in preferred-normally preferred balanced preferred-always; do
   m llm routing "$mode" >/dev/null

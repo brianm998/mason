@@ -101,6 +101,42 @@ fn wait_for_names_the_command_when_the_deadline_passes() {
 }
 
 #[test]
+fn sourcing_the_harness_drops_an_inherited_run_token() {
+    let dir = tempfile::tempdir().unwrap();
+    let lib = repo_root().join("scripts/lib/e2e.sh");
+    let out = Command::new("bash")
+        .arg("-c")
+        .arg(format!(
+            ". '{}'\n[ -z \"${{MASON_RUN_TOKEN+set}}\" ]",
+            lib.display()
+        ))
+        .current_dir(dir.path())
+        .env("MASON_RUN_TOKEN", "dummy")
+        .output()
+        .unwrap();
+    assert!(out.status.success());
+}
+
+#[test]
+fn daemon_wait_gives_up_with_the_last_error_and_the_log() {
+    let dir = tempfile::tempdir().unwrap();
+    std::fs::write(dir.path().join("log"), "from the daemon log\n").unwrap();
+    let ask = "ask() { echo 'from the command' >&2; return 1; }";
+    // A live process and a limit already passed, then a process that is gone.
+    for (body, why) in [
+        ("E2E_DAEMON_WAIT_S=0; daemon_wait $$ log ask", "gave up after 0s"),
+        ("true & p=$!; wait $p; daemon_wait $p log ask", "exited"),
+    ] {
+        let out = bash(dir.path(), None, &format!("{ask}\n{body}\n"));
+        assert!(!out.status.success(), "{body}");
+        let err = String::from_utf8_lossy(&out.stderr);
+        for want in [why, "from the command", "from the daemon log"] {
+            assert!(err.contains(want), "{want}: {err}");
+        }
+    }
+}
+
+#[test]
 fn wait_for_returns_when_the_file_appears() {
     let dir = tempfile::tempdir().unwrap();
     let file = dir.path().join("there");

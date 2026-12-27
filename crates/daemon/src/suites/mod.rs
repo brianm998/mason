@@ -1688,6 +1688,28 @@ fn run_suite_credited(
                         }
                     }
                 };
+                // A script that had never run and failed in the rerun carries that run's line from
+                // here on: it is its first failure, so the ledger, the base and the step's red
+                // rounds judge it as one, not as a script still unrun (s901866).
+                let first_ran: Vec<String> = match &rerun {
+                    Some(again) if run::first_result_counts(suite) => failures
+                        .iter()
+                        .filter(|f| !crate::exhausted::ran(f))
+                        .map(|f| run::real_name(f, again))
+                        .filter(|f| crate::exhausted::ran(f))
+                        .collect(),
+                    _ => vec![],
+                };
+                let relabelled: Vec<String> = failures
+                    .iter()
+                    .map(|f| match &rerun {
+                        Some(again) if run::first_result_counts(suite) => run::real_name(f, again),
+                        _ => f.clone(),
+                    })
+                    .collect();
+                let failures = &relabelled;
+                let mut errors = errors;
+                errors.extend(first_ran.iter().map(|f| (f.clone(), String::new())));
                 // A failing test of the change's own that passed the one rerun is run again
                 // `OWN_RERUNS` times: it is flaky only if it passed them all, else it is the
                 // change's (#2390). A landing batch, a debt and a base run have no own files.
@@ -1700,7 +1722,11 @@ fn run_suite_credited(
                         .ok()
                         .flatten()
                         .map(|b| b.1);
-                    gates::own_failing(failures, &who.own_files, base_names.as_deref())
+                    if is_exit_runner(suite) {
+                        gates::own_failing_scripts(failures, &who.own_files, base_names.as_deref())
+                    } else {
+                        gates::own_failing(failures, &who.own_files, base_names.as_deref())
+                    }
                 };
                 let mut own_selected: Vec<String> = vec![];
                 let mut own_note = String::new();
@@ -1708,14 +1734,22 @@ fn run_suite_credited(
                     let own_passed = own_passed_rerun(&own_failing, rerun.as_deref());
                     if !own_passed.is_empty() {
                         let mut failed = vec![0usize; own_passed.len()];
+                        // The reruns each was in: one that failed is settled and left out.
+                        let mut asked = vec![0usize; own_passed.len()];
                         let mut done = 0usize;
                         for k in 0..gates::OWN_RERUNS {
+                            let owed: Vec<String> = own_passed
+                                .iter()
+                                .zip(&failed)
+                                .filter(|(_, f)| **f == 0)
+                                .map(|(t, _)| t.clone())
+                                .collect();
                             let from = now_ms();
                             let r = rerun_failing(
                                 who,
                                 suite,
                                 cwd,
-                                &own_passed,
+                                &owed,
                                 attempt + 1 + k as u32,
                                 dev.as_ref(),
                             );
@@ -1737,6 +1771,11 @@ fn run_suite_credited(
                             };
                             done += 1;
                             for (i, t) in own_passed.iter().enumerate() {
+                                if !owed.contains(t) {
+                                    continue;
+                                }
+                                asked[i] += 1;
+                                // By id for a script: its line may be worded differently.
                                 if still.contains(t) {
                                     failed[i] += 1;
                                 }
@@ -1749,8 +1788,9 @@ fn run_suite_credited(
                             if failed[i] > 0 || done < gates::OWN_RERUNS {
                                 own_selected.push(t.clone());
                                 own_note.push_str(&format!(
-                                    " `{t}` is this change's own test: it failed, passed one rerun, then failed {} of {done} further reruns (it counts as flaky only if it passes {} in a row).",
+                                    " `{t}` is this change's own test: it failed, passed one rerun, then failed {} of {} further reruns (it counts as flaky only if it passes {} in a row).",
                                     failed[i],
+                                    asked[i],
                                     gates::OWN_RERUNS
                                 ));
                             }
@@ -1985,7 +2025,8 @@ fn run_suite_credited(
                             continue;
                         }
                         let mut test = reported_red(suite, name, &id, &ran, &j.output, error);
-                        if let Some(again) = &rerun {
+                        // One that first ran in the rerun was not rerun at all.
+                        if let Some(again) = rerun.as_ref().filter(|_| !first_ran.contains(name)) {
                             test.rerun = if again.contains(name) {
                                 "reproduced"
                             } else {
@@ -2285,10 +2326,18 @@ fn run_suite_credited(
                                 fixes
                             ));
                         }
-                        if !flaky.is_empty() {
+                        // A script that had never run and passed did not flake.
+                        let (first_passed, flaked) = split_not_run(flaky.clone());
+                        if !flaked.is_empty() {
                             extra.push_str(&format!(
                                 " Flaked and passed on rerun: {}.",
-                                flaky.join(", ")
+                                flaked.join(", ")
+                            ));
+                        }
+                        if !first_passed.is_empty() {
+                            extra.push_str(&format!(
+                                " Not run in the first attempt, passed when run: {}.",
+                                first_passed.join(", ")
                             ));
                         }
                         extra.push_str(&own_note);
@@ -2461,12 +2510,14 @@ impl OverRun {
 }
 
 /// The change's own failing tests that passed the first rerun (in place or dispatched): each is
-/// run again `OWN_RERUNS` times with fresh dispatched reruns (#2390).
+/// run again `OWN_RERUNS` times with fresh dispatched reruns (#2390). An exit script the runner
+/// never started (`not run: out of time`) is left out: it did not fail, and that rerun was its
+/// first run, so there is no flake to prove.
 fn own_passed_rerun(own_failing: &[String], rerun: Option<&[String]>) -> Vec<String> {
     rerun.map_or(vec![], |again| {
         own_failing
             .iter()
-            .filter(|t| !again.contains(t))
+            .filter(|t| crate::exhausted::ran(t) && !again.contains(t))
             .cloned()
             .collect()
     })
@@ -2544,6 +2595,61 @@ mod in_place_tests {
         let Rerun::Ran(again) = r else { panic!("ran") };
         let own = names(&["own", "other"]);
         assert_eq!(own_passed_rerun(&own, Some(&again)), names(&["own"]));
+    }
+
+    /// A script the runner never started has its reason in its name, so the base never lists it
+    /// and it counts as the change's own. The rerun is its first run: a pass there is a pass,
+    /// not a flake to be run five more times (124 scripts of #3982, 30 minutes each time).
+    #[test]
+    fn a_script_that_never_started_is_not_repeated_after_it_passed() {
+        let failing = names(&[
+            "s1 (not run: out of time; run the check again to continue)",
+            "s2 (not run: out of time; cut at the run's time budget after 9 s; run again)",
+            "s3",
+            "s4",
+        ]);
+        let own = gates::own_failing(&failing, &names(&["docs/x.md"]), Some(&names(&["s0"])));
+        assert_eq!(own, failing, "the base lists none of them");
+        // `s4` failed again; `s3` failed, then passed, and is still repeated.
+        let again = names(&["s4"]);
+        assert_eq!(own_passed_rerun(&own, Some(&again)), names(&["s3"]));
+    }
+}
+
+#[cfg(test)]
+mod first_run_tests {
+    use super::*;
+    use mason_testing::{Case, Status};
+
+    const UNRUN: &str = "s5 (not run: out of time; run the check again to continue)";
+
+    fn case(name: &str, status: Status) -> Case {
+        Case {
+            name: name.into(),
+            status,
+            ms: None,
+            credited: false,
+        }
+    }
+
+    #[test]
+    fn a_script_that_ran_later_takes_that_line_and_one_still_unrun_keeps_its_own() {
+        let later = vec!["s5 (over 900 s)".to_string()];
+        assert_eq!(run::real_name(UNRUN, &later), "s5 (over 900 s)");
+        assert_eq!(run::real_name(UNRUN, &[UNRUN.to_string()]), UNRUN);
+        assert_eq!(run::real_name("s5 (over 412 s)", &later), "s5 (over 412 s)");
+    }
+
+    #[test]
+    fn an_unrun_script_with_no_result_of_its_own_is_never_passed() {
+        let asked = vec![UNRUN.to_string(), "s6".to_string()];
+        let other = Results::new(vec![case("s6", Status::Pass)]);
+        assert_eq!(
+            run::unanswered_scripts(&asked, &other),
+            vec![UNRUN.to_string()]
+        );
+        let passed = Results::new(vec![case("s5 (cached)", Status::Pass)]);
+        assert!(run::unanswered_scripts(&asked, &passed).is_empty());
     }
 }
 
