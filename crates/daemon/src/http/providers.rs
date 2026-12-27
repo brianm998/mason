@@ -2,10 +2,12 @@
 
 use super::{fail, pool_err, store_err, Res};
 use crate::daemon::{now_ms, Daemon};
+use crate::principal::{Caller, Refusal};
 use axum::extract::{Query, State as Shared};
 use axum::http::StatusCode;
 use axum::routing::{get, post};
 use axum::{Json, Router};
+use mason_core::access::Principal;
 use serde_json::{json, Value};
 use std::collections::HashMap;
 use std::sync::Arc;
@@ -158,8 +160,26 @@ async fn providers_order(Shared(d): Shared<Arc<Daemon>>, Json(b): Json<Value>) -
     Ok(Json(v))
 }
 
+/// SR-16: keys of an add or a test that only the owner on this Mac sends.
+const LOCAL_KEYS: [&str; 3] = ["bin", "endpoint", "env_file"];
+
+fn check_local_keys(p: &Principal, body: &Value) -> Result<(), (StatusCode, Json<Value>)> {
+    for key in LOCAL_KEYS {
+        if !body[key].is_null() {
+            crate::principal::require_local(p, &format!("set `{key}`"))
+                .map_err(|Refusal(c, m)| fail(c, m))?;
+        }
+    }
+    Ok(())
+}
+
 /// Add an account: `{"name": ..., "adapter": ..., "billing": ..., ...}`.
-async fn providers_add(Shared(d): Shared<Arc<Daemon>>, Json(b): Json<Value>) -> Res {
+async fn providers_add(
+    Shared(d): Shared<Arc<Daemon>>,
+    Caller(p): Caller,
+    Json(b): Json<Value>,
+) -> Res {
+    check_local_keys(&p, &b)?;
     let who = account_actor(&d, &b);
     let d2 = d.clone();
     let v = d
@@ -220,8 +240,10 @@ async fn providers_remove(
 async fn providers_test_start(
     Shared(d): Shared<Arc<Daemon>>,
     axum::extract::Path(name): axum::extract::Path<String>,
+    Caller(p): Caller,
     Json(opts): Json<Value>,
 ) -> Res {
+    check_local_keys(&p, &opts)?;
     let d2 = d.clone();
     let v = d
         .pool
