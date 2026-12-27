@@ -176,20 +176,39 @@ pub fn left_out(
     names: &[String],
     step: Step,
 ) -> Vec<String> {
+    left_out_in(d, project, &[suite], names, step)
+        .into_iter()
+        .map(|(n, _)| n)
+        .collect()
+}
+
+/// [`left_out`] with the group of each (`None`: unmeasured), for a suite whose times may be
+/// recorded under other suites: of `suites`, the first that holds a test names its group.
+pub fn left_out_in(
+    d: &Daemon,
+    project: &str,
+    suites: &[&str],
+    names: &[String],
+    step: Step,
+) -> Vec<(String, Option<String>)> {
     let Some(groups) = groups_of(d, project) else {
         return vec![];
     };
-    let of = grouped(d, &groups, project, suite);
+    let mut of: HashMap<String, String> = HashMap::new();
+    for suite in suites {
+        for (test, group) in grouped(d, &groups, project, suite) {
+            of.entry(test).or_insert(group);
+        }
+    }
     if of.is_empty() {
         return vec![];
     }
     names
         .iter()
-        .filter(|n| match of.get(n.as_str()).and_then(|g| groups.get(g)) {
-            Some(g) => !g.steps.contains(&step),
-            None => step == Step::Develop,
+        .filter_map(|n| match of.get(n.as_str()).and_then(|g| groups.get(g)) {
+            Some(g) => (!g.steps.contains(&step)).then(|| (n.clone(), Some(g.name.clone()))),
+            None => (step == Step::Develop).then(|| (n.clone(), None)),
         })
-        .cloned()
         .collect()
 }
 

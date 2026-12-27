@@ -112,6 +112,14 @@ fn cut_rerun_suite(
     cut: &CutRun,
 ) -> (Suite, String) {
     let id = &c.project.id;
+    // What a filtered run did not finish is not planned from the whole suite, which would run
+    // what the test groups left out.
+    if !ran.left_out.is_empty() {
+        return (
+            ran.clone(),
+            "ran out of time; ran the same tests again once".into(),
+        );
+    }
     let rest = crate::resume::units_at(&c.wt)
         .and_then(|u| crate::cutrerun::task_rest(&u, &cut.log, groups, &cut.set_aside));
     if let Some(rest) = rest {
@@ -1504,6 +1512,7 @@ pub(super) fn run_remote(
     }
     // The tests already green on this tree go to `run.json` as `skip` (decision 2864).
     rm::take_skip(&mut spec, "github");
+    rm::take_leave(&mut spec);
     let stop = || match check() {
         Stop::No => None,
         Stop::Skipped => Some(rm::StopWhy::Skipped),
@@ -1705,6 +1714,7 @@ pub(super) fn run_on_node(
     );
     // A node's run is not split by this daemon: the skip list is not for it (decision 2864).
     rm::take_skip(&mut spec, "node");
+    rm::take_leave(&mut spec);
     let stop = || match check() {
         Stop::No => None,
         Stop::Skipped => Some(rm::StopWhy::Skipped),
@@ -3919,6 +3929,14 @@ pub(super) fn run_once(c: &Ctx, again: &std::cell::Cell<bool>, pass: u32) {
                 .and(paths.paths.as_deref());
             narrow_step(c, &suite, since.as_ref(), red_names, ordinary)
         };
+        // Run whole or not, the project's test groups say what the testing step runs of it. Not
+        // for a suite a landing split blamed: it runs whole to find the red.
+        let pick = match pick {
+            StepNarrow::Whole if crate::blamed_whole::batch_of(&c.task_dir(), &name).is_none() => {
+                grouped_whole(c, &suite, red_names)
+            }
+            p => p,
+        };
         let (suite, groups) = match pick {
             StepNarrow::Run(narrowed, note, groups) => {
                 // Said in the closing note too: a narrowed green is not the whole suite's.
@@ -3931,9 +3949,14 @@ pub(super) fn run_once(c: &Ctx, again: &std::cell::Cell<bool>, pass: u32) {
             StepNarrow::NotRun(note) => {
                 // It runs whole at landing: the step has nothing to prove, and says so.
                 details.push(note.clone());
-                notes.push(note);
+                notes.push(note.clone());
                 d.progress_sub(c.run, &name, None, forget_whole_total);
-                outcomes.push((name, SuiteOutcome::NotSelected));
+                let outcome = if note.contains(ALL_CREDITED) {
+                    SuiteOutcome::Reused
+                } else {
+                    SuiteOutcome::NotSelected
+                };
+                outcomes.push((name, outcome));
                 continue;
             }
             StepNarrow::Whole => {
@@ -4442,7 +4465,20 @@ pub(super) fn run_once(c: &Ctx, again: &std::cell::Cell<bool>, pass: u32) {
                 };
                 // A narrowed run that executed no tests (the pick was a base class, say) says
                 // nothing about the change: run the suite whole once instead of going red.
+                // A filtered run that ran nothing says only that: it never widens to what the
+                // groups left out.
+                if !suite.left_out.is_empty() && narrow_vacuous(&ran) {
+                    let note = format!("{name}: nothing in this step's groups ran");
+                    details.push(note.clone());
+                    notes.push(note);
+                    ran = SuiteRun::Done {
+                        outcome: SuiteOutcome::NotSelected,
+                        results: None,
+                        notes: vec![],
+                    };
+                }
                 if suite.narrowed
+                    && suite.left_out.is_empty()
                     && follow_up.is_none()
                     && !whole_suite.narrowed
                     && narrow_vacuous(&ran)

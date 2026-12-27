@@ -168,7 +168,16 @@ type Narrowed5 = (
     Vec<String>,
     Vec<crate::affected::BinPick>,
     Vec<String>,
+    Option<Grouped>,
 );
+
+/// What a project's test groups made of a pick: what was left out, and the narrowing without the
+/// names, for a runner that reads them from a file.
+pub type Grouped = (crate::group_run::Filtered, Narrow);
+
+/// A step's test groups, applied to the picked command lines before the smoke set is added.
+pub type GroupFilter<'a> =
+    &'a dyn Fn(&[crate::affected::Pkg], &[String]) -> crate::group_run::Filtered;
 
 /// The packages of a plain whole-package group (`-p a`, `--package a -p b`, `--package=a`): one
 /// that names packages and nothing else, no target, kind flag or filter. `None` for any other.
@@ -355,8 +364,10 @@ pub fn narrow_for(
     regression: bool,
     named: &str,
 ) -> Result<Narrow, String> {
-    narrow_with_old(wt, paths, tests, smoke, regression, named, None, false, None)
-        .map(|(n, _, _, _, _)| n)
+    narrow_with_old(
+        wt, paths, tests, smoke, regression, named, None, false, None, None,
+    )
+    .map(|(n, _, _, _, _, _)| n)
 }
 
 /// [`narrow_for`] for a task's own checks and test step: the finer selection of
@@ -418,8 +429,19 @@ pub fn narrow_with(
     budget: Option<&crate::affected::Budget>,
     fine: bool,
 ) -> Result<(Narrow, Vec<String>, Vec<String>), String> {
-    narrow_with_old(wt, paths, tests, smoke, regression_on(wt, paths, smoke), named, budget, fine, None)
-        .map(|(n, notes, deferred, _, _)| (n, notes, deferred))
+    narrow_with_old(
+        wt,
+        paths,
+        tests,
+        smoke,
+        regression_on(wt, paths, smoke),
+        named,
+        budget,
+        fine,
+        None,
+        None,
+    )
+    .map(|(n, notes, deferred, _, _, _)| (n, notes, deferred))
 }
 
 /// A narrowing, its notes, its deferred groups and the selected libtest filters.
@@ -437,8 +459,48 @@ pub fn narrow_with_selected(
     budget: Option<&crate::affected::Budget>,
     fine: bool,
 ) -> Result<NarrowSelected, String> {
-    narrow_with_old(wt, paths, tests, smoke, regression_on(wt, paths, smoke), named, budget, fine, None)
-        .map(|(n, notes, deferred, _, selected)| (n, notes, deferred, selected))
+    narrow_with_old(
+        wt,
+        paths,
+        tests,
+        smoke,
+        regression_on(wt, paths, smoke),
+        named,
+        budget,
+        fine,
+        None,
+        None,
+    )
+    .map(|(n, notes, deferred, _, selected, _)| (n, notes, deferred, selected))
+}
+
+/// [`narrow_with_selected`] under a step's test groups: the third part is `Some` when `filter`
+/// left something out, and the lines then are the filtered ones, the smoke set after them.
+#[allow(clippy::too_many_arguments)]
+pub fn narrow_grouped(
+    wt: &Path,
+    paths: &[String],
+    tests: bool,
+    smoke: bool,
+    named: &str,
+    budget: Option<&crate::affected::Budget>,
+    fine: bool,
+    filter: GroupFilter<'_>,
+) -> Result<(NarrowSelected, Option<Grouped>), String> {
+    let regression = regression_on(wt, paths, smoke);
+    narrow_with_old(
+        wt,
+        paths,
+        tests,
+        smoke,
+        regression,
+        named,
+        budget,
+        fine,
+        None,
+        Some(filter),
+    )
+    .map(|(n, notes, deferred, _, selected, grouped)| ((n, notes, deferred, selected), grouped))
 }
 
 /// [`narrow_with`] with how each test binary was decided (`mason check --explain`, the replay):
@@ -455,8 +517,19 @@ pub fn narrow_explained(
     fine: bool,
     old_rev: Option<&str>,
 ) -> Result<(Narrow, Vec<crate::affected::BinPick>), String> {
-    narrow_with_old(wt, paths, tests, smoke, regression_on(wt, paths, smoke), named, budget, fine, old_rev)
-        .map(|(n, _, _, bins, _)| (n, bins))
+    narrow_with_old(
+        wt,
+        paths,
+        tests,
+        smoke,
+        regression_on(wt, paths, smoke),
+        named,
+        budget,
+        fine,
+        old_rev,
+        None,
+    )
+    .map(|(n, _, _, bins, _, _)| (n, bins))
 }
 
 /// [`narrow_noted`] with the text each path is compared with taken from `old_rev`, not from the
@@ -471,8 +544,19 @@ pub fn narrow_against(
     named: &str,
     old_rev: &str,
 ) -> Result<(Narrow, Vec<String>), String> {
-    narrow_with_old(wt, paths, tests, smoke, regression_on(wt, paths, smoke), named, None, false, Some(old_rev))
-        .map(|(n, notes, _, _, _)| (n, notes))
+    narrow_with_old(
+        wt,
+        paths,
+        tests,
+        smoke,
+        regression_on(wt, paths, smoke),
+        named,
+        None,
+        false,
+        Some(old_rev),
+        None,
+    )
+    .map(|(n, notes, _, _, _, _)| (n, notes))
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -486,10 +570,11 @@ fn narrow_with_old(
     budget: Option<&crate::affected::Budget>,
     fine: bool,
     old_rev: Option<&str>,
+    filter: Option<GroupFilter<'_>>,
 ) -> Result<Narrowed5, String> {
     if !tests {
         return changed_packages(wt, paths)
-            .map(|p| (Narrow::Packages(p), vec![], vec![], vec![], vec![]))
+            .map(|p| (Narrow::Packages(p), vec![], vec![], vec![], vec![], None))
             .ok_or_else(|| "no packages found for your changes".to_string());
     }
     // No path left for this suite (docs and client files only) runs the smoke set alone.
@@ -548,6 +633,21 @@ fn narrow_with_old(
     };
     let smoke_only = smoke && groups.is_empty();
     let selected = crate::affected::selected_filters(&groups);
+    // The groups filter the pick; the smoke and regression sets run whatever their tests' groups.
+    let filtered = filter
+        .map(|f| f(&pkgs, &crate::affected::render(&groups)))
+        .filter(|f| !f.left.is_empty());
+    let mut lines = vec![];
+    let mut bare = vec![];
+    let picks_of = std::mem::take(&mut groups);
+    let mut groups = match &filtered {
+        Some(f) => {
+            lines = f.lines.clone();
+            bare = f.bare.clone();
+            Default::default()
+        }
+        None => picks_of.clone(),
+    };
     let mut raw = vec![];
     if smoke {
         if let Ok(text) = std::fs::read_to_string(wt.join(SMOKE_FILE)) {
@@ -560,9 +660,15 @@ fn narrow_with_old(
             raw.extend(crate::affected::add_smoke(&mut groups, &text));
         }
     }
-    let mut notes: Vec<String> = groups.values().flat_map(|g| g.notes.clone()).collect();
+    // The notes and picks are the selection's, filtered or not.
+    let described = if filtered.is_some() {
+        &picks_of
+    } else {
+        &groups
+    };
+    let mut notes: Vec<String> = described.values().flat_map(|g| g.notes.clone()).collect();
     let mut bins: Vec<crate::affected::BinPick> =
-        groups.values().flat_map(|g| g.picks.clone()).collect();
+        described.values().flat_map(|g| g.picks.clone()).collect();
     if !bins.is_empty() {
         let mut line = crate::affected::summary(&bins);
         if let Some(c) = &cov {
@@ -575,7 +681,7 @@ fn narrow_with_old(
         notes.insert(0, line);
     }
     // A package run whole for its manifest or build script has no binary pick: say it too.
-    for (name, g) in &groups {
+    for (name, g) in described {
         if let (true, Some(why)) = (g.whole, &g.whole_why) {
             bins.push(crate::affected::BinPick {
                 id: format!("{name} (package)"),
@@ -584,16 +690,32 @@ fn narrow_with_old(
             });
         }
     }
-    let deferred: Vec<String> = groups.values().flat_map(|g| g.deferred.clone()).collect();
+    let deferred: Vec<String> = described
+        .values()
+        .flat_map(|g| g.deferred.clone())
+        .collect();
     let mut runs = crate::affected::render(&groups);
     runs.extend(raw);
-    if runs.is_empty() {
+    let grouped = filtered.map(|f| {
+        bare.extend(runs.clone());
+        lines.append(&mut runs);
+        runs = std::mem::take(&mut lines);
+        (f, Narrow::Targets(bare))
+    });
+    if runs.is_empty() && grouped.is_none() {
         return Err("no test target reads what changed".to_string());
     }
     if smoke_only {
         notes.insert(0, "nothing reached its tests (smoke only)".into());
     }
-    Ok((Narrow::Targets(runs), notes, deferred, bins, selected))
+    Ok((
+        Narrow::Targets(runs),
+        notes,
+        deferred,
+        bins,
+        selected,
+        grouped,
+    ))
 }
 
 /// What `run_check unit` runs (a suite whose `check` is `unit`): the library unit tests of the
@@ -771,10 +893,9 @@ pub fn whole_run_why(paths: &[String], impact: Option<&mason_testing::model::Imp
 /// Does a non-catch-all pattern of `map` name `path`? Empty lists count: they place the path with
 /// no suite.
 fn impact_names(map: &mason_testing::model::ImpactMap, path: &str) -> bool {
-    map.entries
-        .iter()
-        .chain(&map.overrides)
-        .any(|(g, _)| !matches!(g.as_str(), "**" | "*" | "**/*") && mason_testing::glob::matches(g, path))
+    map.entries.iter().chain(&map.overrides).any(|(g, _)| {
+        !matches!(g.as_str(), "**" | "*" | "**/*") && mason_testing::glob::matches(g, path)
+    })
 }
 
 /// The `[impact]` map of the definition in `wt`, when it has one that parses.
