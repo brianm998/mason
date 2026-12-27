@@ -11,6 +11,7 @@ use serde_json::{json, Value};
 use std::path::Path;
 use std::sync::Arc;
 use std::time::Duration;
+use support::lw::*;
 use support::*;
 
 /// A TAP suite of four tests that pass once `hello.txt` exists.
@@ -764,4 +765,103 @@ fn exit_scripts_without_the_cargo_suite_run_their_own_cargo_parts() {
             .any(|l| l == "step=test ran=unset in_check=unset"),
         "{ran}"
     );
+}
+
+/// A landing world with a batch tier of one suite, `alpha`, whose `build` notes where it ran in
+/// `log` and leaves a marker in the checkout, and whose `command` is red without the marker
+/// (#4153). The build is red when a file `red.build.alpha` is in the tree.
+fn batch_built(window: &str, log: &Path) -> W {
+    let landing = format!("{window}[[tier]]\nname = \"batch\"\nsuites = [\"alpha\"]\n");
+    let log = log.display().to_string();
+    world_built_tweaked(
+        &landing,
+        "",
+        &[(".gitignore", "built.marker\n")],
+        false,
+        &|def| {
+            let plain = "build = \"sh build.sh alpha\"\ncommand = \"sh checks.sh alpha\"\n";
+            assert!(def.contains(plain));
+            def.replacen(
+                plain,
+                &format!(
+                    "build = \'\'\'pwd >> \"{log}\"; sh build.sh alpha && touch built.marker\'\'\'\n\
+                     command = \'\'\'[ -f built.marker ] || {{ echo 1..1; echo \"not ok 1 - alpha\"; exit 1; }}; sh checks.sh alpha\'\'\'\n"
+                ),
+                1,
+            )
+        },
+    )
+}
+
+/// The directories the suite's build ran in, oldest first.
+fn builds_in(log: &Path) -> Vec<String> {
+    std::fs::read_to_string(log)
+        .unwrap_or_default()
+        .lines()
+        .map(str::to_string)
+        .collect()
+}
+
+/// Everything landing said of its batches.
+fn batch_notes(w: &W) -> String {
+    format!("{:?}", w.d.store.batches(Some("scratch"), 10).unwrap())
+}
+
+fn tasks_filed(w: &W) -> usize {
+    w.d.world().unwrap().tasks.len()
+}
+
+#[test]
+fn a_landing_batch_builds_a_suite_before_running_it_here() {
+    let dir = tempfile::tempdir().unwrap();
+    let log = dir.path().join("builds");
+    // The batch forms when the second task is admitted, so no test step has proven its tree.
+    let w = batch_built("window = \"20m\"\nmax_size = 2\n", &log);
+    let one = w.task("one", &[("a/one.txt", "1")]);
+    let two = w.task("two", &[("a/two.txt", "2")]);
+    wait_for("both to land", 120, || w.landed(one) && w.landed(two));
+    let builds = builds_in(&log);
+    assert_eq!(builds.len(), 1, "{builds:?}\n{}", batch_notes(&w));
+    assert!(
+        !builds[0].contains("base-alpha"),
+        "built in the batch worktree: {builds:?}"
+    );
+    let notes = batch_notes(&w);
+    assert!(!notes.contains("merge base"), "nothing is excused: {notes}");
+    assert_eq!(tasks_filed(&w), 2, "no fix task: {notes}");
+}
+
+#[test]
+fn the_base_run_builds_the_suite_first() {
+    let dir = tempfile::tempdir().unwrap();
+    let log = dir.path().join("builds");
+    let w = batch_built("window = \"2s\"\nmax_size = 1\n", &log);
+    let t = w.task("breaks alpha", &[("a/red.alpha", "x")]);
+    wait_for("it to go back", 120, || w.sent_back(t).is_some());
+    let builds = builds_in(&log);
+    assert!(
+        builds.iter().any(|b| b.contains("base-alpha")),
+        "the base checkout was built: {builds:?}\n{}",
+        batch_notes(&w)
+    );
+    assert!(!w.on_main("a/red.alpha"), "{}", batch_notes(&w));
+    assert_eq!(tasks_filed(&w), 1, "no fix task: {}", batch_notes(&w));
+}
+
+#[test]
+fn a_suite_build_that_fails_in_the_batch_is_red_with_its_output() {
+    let dir = tempfile::tempdir().unwrap();
+    let log = dir.path().join("builds");
+    let w = batch_built("window = \"2s\"\nmax_size = 1\n", &log);
+    let t = w.task("does not build", &[("a/red.build.alpha", "x")]);
+    wait_for("it to go back or land", 120, || {
+        w.sent_back(t).is_some() || w.landed(t)
+    });
+    assert!(w.sent_back(t).is_some(), "{}", batch_notes(&w));
+    let feedback =
+        std::fs::read_to_string(w.d.task_dir(t).join("feedback-history.txt")).unwrap_or_default();
+    let said = format!("{feedback}\n{}", batch_notes(&w));
+    assert!(said.contains("error[E0061]"), "{said}");
+    assert!(!w.on_main("a/red.build.alpha"), "{said}");
+    assert_eq!(tasks_filed(&w), 1, "no fix task: {said}");
 }

@@ -26,6 +26,7 @@ data class TestGroups(
         val upToMs: Long?,
         val develop: Boolean,
         val testing: Boolean,
+        val landing: Boolean = false,
         val nightly: Boolean = true,
         /** A failing test only warns; false stops work. */
         val warnOnly: Boolean = false,
@@ -43,11 +44,13 @@ data class TestGroups(
     }
 
     val unmeasuredText: String
-        get() = "$unmeasured test${if (unmeasured == 1) "" else "s"} with no time yet. They run in Testing and Nightly."
+        get() = "$unmeasured test${if (unmeasured == 1) "" else "s"} with no time yet. They run in Testing, Landing and Nightly."
 
     companion object {
         const val NO_GROUPS = "No groups: all tests run in every step."
         const val NIGHTLY_REASON = "Nightly runs every group, so every test runs at least once a night."
+        const val NO_LANDING = "No group has Landing ticked, so landing runs tests of every group that a batch's changes select."
+        const val CHANGED_AT_LANDING = "Landing also runs tests a batch adds or edits, whatever their group. It skips tests that already passed and that no other change can affect."
         const val OWNER_ONLY = "Only the owner can change test groups."
         const val LOCAL_ONLY = "What a failure does can only be changed from a monitor on the daemon's own Mac."
         const val OFF_DRAFT = "Groups will be turned off when you save: all tests run in every step."
@@ -78,7 +81,8 @@ data class TestGroups(
                 Group(
                     name = g["name"] as? String ?: "?",
                     upToMs = (g["up_to_s"] as? Number)?.let { (it.toDouble() * 1000).roundToLong() },
-                    develop = "develop" in steps, testing = "testing" in steps, nightly = "nightly" in steps,
+                    develop = "develop" in steps, testing = "testing" in steps,
+                    landing = "landing" in steps, nightly = "nightly" in steps,
                     warnOnly = g["on_red"] == "warn",
                 )
             }
@@ -112,9 +116,13 @@ data class TestGroupsDraft(val rows: List<Row> = emptyList()) {
         val develop: Boolean,
         val testing: Boolean,
         val warnOnly: Boolean,
+        val landing: Boolean = false,
     )
 
     enum class Field { NAME, BORDER }
+
+    /** The line under the cards on what landing runs: the groups filter it only when one names it. */
+    val landingText: String get() = if (rows.any { it.landing }) TestGroups.CHANGED_AT_LANDING else TestGroups.NO_LANDING
 
     fun isLast(id: Int) = rows.lastOrNull()?.id == id
 
@@ -171,7 +179,7 @@ data class TestGroupsDraft(val rows: List<Row> = emptyList()) {
         if (rows.isEmpty()) return TestGroupsDraft(listOf(Row(0, "tests", "", develop = true, testing = true, warnOnly = false)))
         val before = if (rows.size > 1) ms(rows[rows.size - 2].upTo) ?: 0 else 0
         val upTo = if (before > 0) before * 2 else 1000
-        val row = Row(nextId, freeName("group"), TestGroups.seconds(upTo), develop = false, testing = true, warnOnly = false)
+        val row = Row(nextId, freeName("group"), TestGroups.seconds(upTo), develop = false, testing = true, warnOnly = false, landing = rows.any { it.landing })
         return TestGroupsDraft(rows.dropLast(1) + row + rows.last())
     }
 
@@ -182,7 +190,7 @@ data class TestGroupsDraft(val rows: List<Row> = emptyList()) {
     }
 
     private fun groups(): List<TestGroups.Group> = rows.mapIndexed { i, r ->
-        TestGroups.Group(r.name, border(i), r.develop, r.testing, warnOnly = r.warnOnly)
+        TestGroups.Group(r.name, border(i), r.develop, r.testing, r.landing, warnOnly = r.warnOnly)
     }
 
     /** The keys of one atomic `set` that make the saved groups those of the draft (null unsets). */
@@ -190,7 +198,7 @@ data class TestGroupsDraft(val rows: List<Row> = emptyList()) {
         val set = sortedMapOf<String, Any?>()
         val mine = groups()
         fun seconds(ms: Long): Any = if (ms % 1000 == 0L) ms / 1000 else ms / 1000.0
-        fun steps(g: TestGroups.Group) = listOfNotNull("develop".takeIf { g.develop }, "testing".takeIf { g.testing }, "nightly")
+        fun steps(g: TestGroups.Group) = listOfNotNull("develop".takeIf { g.develop }, "testing".takeIf { g.testing }, "landing".takeIf { g.landing }, "nightly")
         for (old in saved.groups) {
             if (mine.any { it.name == old.name }) continue
             val prefix = "test_groups.${old.name}."
@@ -251,14 +259,14 @@ data class TestGroupsDraft(val rows: List<Row> = emptyList()) {
         const val ON_RED = "This changes what a failing test does in one or more groups: whether it stops work or only warns."
 
         fun of(t: TestGroups) = TestGroupsDraft(t.groups.mapIndexed { i, g ->
-            Row(i, g.name, g.upToMs?.let(TestGroups::seconds).orEmpty(), g.develop, g.testing, g.warnOnly)
+            Row(i, g.name, g.upToMs?.let(TestGroups::seconds).orEmpty(), g.develop, g.testing, g.warnOnly, g.landing)
         })
 
         /** The document's three groups. [warnSlow] false on a device that cannot set what a failure does. */
         fun preset(warnSlow: Boolean = true) = TestGroupsDraft(
             listOf(
-                Row(0, "fast", "1", develop = true, testing = true, warnOnly = false),
-                Row(1, "medium", "20", develop = false, testing = true, warnOnly = false),
+                Row(0, "fast", "1", develop = true, testing = true, warnOnly = false, landing = true),
+                Row(1, "medium", "20", develop = false, testing = true, warnOnly = false, landing = true),
                 Row(2, "slow", "", develop = false, testing = false, warnOnly = warnSlow),
             ),
         )
