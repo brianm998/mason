@@ -42,6 +42,7 @@ use mason_landing::config::{self, LandingConfig, Rung};
 use mason_landing::git;
 use mason_landing::plan::{self, Candidate, Footprint, Formation};
 use mason_testing::Selection;
+use std::cell::{OnceCell, RefCell};
 use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet, VecDeque};
 use std::path::{Path, PathBuf};
 use std::sync::{Arc, Condvar, Mutex};
@@ -3723,7 +3724,11 @@ fn forced_at(d: &Daemon, task: TaskId, head: &str) -> bool {
 /// The landing flag of a waiting task: a `force` mark that does not count is dropped and read
 /// as no flag.
 fn flag_of(d: &Daemon, w: &Wait) -> Option<String> {
-    let flag = d.store.landing_flag(w.task.0).ok().flatten();
+    checked_flag(d, w, d.store.landing_flag(w.task.0).ok().flatten())
+}
+
+/// [`flag_of`] from the task's flag, already read: a force mark that no longer holds is cleared.
+fn checked_flag(d: &Daemon, w: &Wait, flag: Option<String>) -> Option<String> {
     if flag.as_deref() == Some("force") && !forced_at(d, w.task, &w.head) {
         let _ = d.store.clear_force(w.task.0, Some((&w.head, now_ms())));
         return None;
@@ -3866,7 +3871,7 @@ fn queue_wait_text(d: &Daemon, pid: ProjectId, w: &Wait) -> String {
         .ok()
         .and_then(|v| v.into_iter().find(|f| f.project == pname))
     {
-        if f.fix_task != Some(w.task.0) && held_by_freeze(d, pid, &f, w) {
+        if f.fix_task != Some(w.task.0) && held_by_freeze(&QueueReads::new(d, pid), &f, w) {
             return match f.fix_task {
                 Some(n) => format!("frozen by {} (fix #{n})", f.reason),
                 None => format!("frozen by {}", f.reason),
@@ -4684,23 +4689,22 @@ fn test_names_in(diff: &str) -> BTreeSet<String> {
 /// excuse. Any other freeze, a task with no known pick, or a red the baselines do not name holds
 /// every task.
 fn held_by_freeze(
-    d: &Daemon,
-    pid: ProjectId,
+    reads: &QueueReads,
     f: &mason_store::FreezeRow,
     w: &Wait,
 ) -> bool {
     if f.source != "base-red" || w.footprint.suites.is_empty() {
         return true;
     }
-    let latest = |s: &str| d.store.latest_baseline(s).ok().flatten();
-    if w.footprint.suites.iter().any(|s| {
-        latest(s).is_some_and(|(_, red)| crate::base_red_once::has_failure(&red))
-    }) {
+    let latest = |s: &str| reads.baseline(s);
+    if w.footprint.suites.iter().any(|s| reads.red_at_base(s)) {
         return true;
     }
     // Keep the conservative fallback only for an unexplained freeze. A raw list
     // of skipped scripts explains the apparent red without holding any task.
-    !d.current_def(pid)
+    !reads
+        .d
+        .current_def(reads.pid)
         .testing
         .suites
         .iter()
@@ -4923,13 +4927,13 @@ fn passes_red_fixes(task: &Footprint, fixes: &[Footprint], base_red: &BTreeSet<S
 /// Is the red lane on, and which waiting tasks does it hold: every task but a red fix and those
 /// [`passes_red_fixes`] lets by. `form_and_start` and the plan view both ask this.
 fn red_lane_holds(
-    d: &Daemon,
-    pid: ProjectId,
+    reads: &QueueReads,
     waiting: &[Wait],
     red_tasks: &BTreeSet<u64>,
     freeze: Option<&mason_store::FreezeRow>,
 ) -> (bool, BTreeSet<u64>) {
-    let live = live_red_fixes(d, pid, waiting, red_tasks, freeze);
+    let (d, pid) = (reads.d, reads.pid);
+    let live = live_red_fixes(reads, waiting, red_tasks, freeze);
     let batch_running = red_batch_running(d, pid);
     let red_lane = in_red_lane(!live.is_empty(), batch_running);
     if !red_lane {
@@ -4951,7 +4955,7 @@ fn red_lane_holds(
         .iter()
         .filter(|w| w.footprint.lane == plan::Lane::Clients)
         .flat_map(|w| w.footprint.suites.iter())
-        .filter(|s| red_at_base(d, s))
+        .filter(|s| reads.red_at_base(s))
         .cloned()
         .collect();
     let held = waiting
@@ -4965,13 +4969,72 @@ fn red_lane_holds(
     (red_lane, held)
 }
 
-/// Does the latest baseline of `suite` name a test that ran and failed?
-fn red_at_base(d: &Daemon, suite: &str) -> bool {
-    d.store
-        .latest_baseline(suite)
-        .ok()
-        .flatten()
-        .is_some_and(|(_, red)| crate::base_red_once::has_failure(&red))
+/// What one look at a project's queue reads once for all its waiting tasks, each on first use.
+/// It lives no longer than that look, so a decision never acts on older rows than it did when
+/// each task read for itself.
+struct QueueReads<'a> {
+    d: &'a Daemon,
+    pid: ProjectId,
+    /// The project's newest 200 batches.
+    batches: OnceCell<Vec<mason_store::BatchRow>>,
+    /// The heads a batch kept, by batch.
+    heads: RefCell<HashMap<u64, Option<String>>>,
+    /// [`mason_store::Store::latest_baseline`], by suite.
+    baselines: RefCell<HashMap<String, Option<Baseline>>>,
+}
+
+/// What is red on the base for a suite: `(base, failing tests)`.
+type Baseline = (String, Vec<String>);
+
+impl<'a> QueueReads<'a> {
+    fn new(d: &'a Daemon, pid: ProjectId) -> QueueReads<'a> {
+        QueueReads {
+            d,
+            pid,
+            batches: OnceCell::new(),
+            heads: RefCell::default(),
+            baselines: RefCell::default(),
+        }
+    }
+
+    fn batches(&self) -> &[mason_store::BatchRow] {
+        self.batches.get_or_init(|| {
+            self.d
+                .project(self.pid)
+                .and_then(|p| self.d.store.batches(Some(&p.id), 200).ok())
+                .unwrap_or_default()
+        })
+    }
+
+    /// The heads `batch` kept when it formed, as stored.
+    fn batch_heads(&self, batch: u64) -> Option<String> {
+        self.heads
+            .borrow_mut()
+            .entry(batch)
+            .or_insert_with(|| {
+                self.d
+                    .store
+                    .batch_resume(batch)
+                    .ok()
+                    .flatten()
+                    .map(|r| r.heads)
+            })
+            .clone()
+    }
+
+    fn baseline(&self, suite: &str) -> Option<Baseline> {
+        self.baselines
+            .borrow_mut()
+            .entry(suite.to_string())
+            .or_insert_with(|| self.d.store.latest_baseline(suite).ok().flatten())
+            .clone()
+    }
+
+    /// Does the latest baseline of `suite` name a test that ran and failed?
+    fn red_at_base(&self, suite: &str) -> bool {
+        self.baseline(suite)
+            .is_some_and(|(_, red)| crate::base_red_once::has_failure(&red))
+    }
 }
 
 /// The footprints of the red fixes waiting that can land now, so the rest of the queue waits for
@@ -4979,12 +5042,12 @@ fn red_at_base(d: &Daemon, suite: &str) -> bool {
 /// that a freeze does not hold back, and while the pause is inside `red_pause_max_s` (0 turns
 /// the lane off with the pause). A red fix that cannot move never holds the queue.
 fn live_red_fixes(
-    d: &Daemon,
-    pid: ProjectId,
+    reads: &QueueReads,
     waiting: &[Wait],
     red_tasks: &BTreeSet<u64>,
     freeze: Option<&mason_store::FreezeRow>,
 ) -> Vec<Footprint> {
+    let (d, pid) = (reads.d, reads.pid);
     let Ok(w) = d.world() else { return vec![] };
     let cap = d.project(pid).map_or(0, |p| p.red_pause_max_s);
     waiting
@@ -4992,7 +5055,7 @@ fn live_red_fixes(
         .filter(|x| red_tasks.contains(&x.task.0))
         .filter(|x| {
             crate::redlane::fix_holds_landing(&w, pid, cap, now_ms(), &[x.task], &|t| {
-                freeze.is_some_and(|f| f.fix_task != Some(t.0) && held_by_freeze(d, pid, f, x))
+                freeze.is_some_and(|f| f.fix_task != Some(t.0) && held_by_freeze(reads, f, x))
             })
         })
         .map(|x| x.footprint.clone())
@@ -5033,11 +5096,13 @@ fn planned_candidates(d: &Daemon, pid: ProjectId) -> Option<(Vec<Candidate>, Lan
         .and_then(|v| v.into_iter().find(|f| f.project == pname));
     let mut normal: Vec<Candidate> = vec![];
     let red_tasks = red_fix_ids(d);
+    let reads = QueueReads::new(d, pid);
+    let flags = d.store.landing_flags().unwrap_or_default();
     // What `form_and_start` does: while a red fix waits or a batch of them runs, the plan leaves
     // out the tasks that wait for it.
-    let (_, held) = red_lane_holds(d, pid, &waiting, &red_tasks, freeze.as_ref());
+    let (_, held) = red_lane_holds(&reads, &waiting, &red_tasks, freeze.as_ref());
     for w in &waiting {
-        let flag = flag_of(d, w);
+        let flag = checked_flag(d, w, flags.get(&w.task.0).cloned());
         let alone = match flag.as_deref() {
             Some("force") => true,
             Some("now" | crate::suites::LAND_NOW_RUNNING) => {
@@ -5049,7 +5114,7 @@ fn planned_candidates(d: &Daemon, pid: ProjectId) -> Option<(Vec<Candidate>, Lan
             || held.contains(&w.task.0)
             || freeze
                 .as_ref()
-                .is_some_and(|f| f.fix_task != Some(w.task.0) && held_by_freeze(d, pid, f, w))
+                .is_some_and(|f| f.fix_task != Some(w.task.0) && held_by_freeze(&reads, f, w))
         {
             continue;
         }
@@ -5067,7 +5132,7 @@ fn planned_candidates(d: &Daemon, pid: ProjectId) -> Option<(Vec<Candidate>, Lan
             untested: untested_debt(d, pid, w.task).is_some(),
             passed_over,
             difficult: difficult_of(d, pid, w.task.0, &w.footprint.files, &cfg).is_some(),
-            risk: risk_of(d, pid, w.task, &w.footprint.files),
+            risk: risk_in(&reads, w.task, &w.footprint.files),
             red: red_tasks.contains(&w.task.0),
         });
     }
@@ -5222,14 +5287,11 @@ pub fn touches_landing(files: &std::collections::BTreeSet<String>) -> bool {
 /// Whether a batch parked the task at the head it waits with now (#3135). A park at an older head
 /// says nothing about the new one. A batch that kept no heads (stacked, forced, old) counts, as
 /// does a task whose current head is unknown.
-fn parked_at_head(d: &Daemon, batch: u64, task: u64, now_head: Option<&str>) -> bool {
+fn parked_at_head(reads: &QueueReads, batch: u64, task: u64, now_head: Option<&str>) -> bool {
     let Some(now) = now_head else { return true };
-    let heads = d
-        .store
-        .batch_resume(batch)
-        .ok()
-        .flatten()
-        .and_then(|r| crate::reopen::parse_heads(&r.heads));
+    let heads = reads
+        .batch_heads(batch)
+        .and_then(|h| crate::reopen::parse_heads(&h));
     match heads.and_then(|h| h.into_iter().find(|(t, _)| *t == task)) {
         Some((_, h)) => h == now,
         None => true,
@@ -5246,20 +5308,25 @@ pub fn risk_of(
     task: TaskId,
     files: &std::collections::BTreeSet<String>,
 ) -> plan::Risk {
+    risk_in(&QueueReads::new(d, pid), task, files)
+}
+
+/// [`risk_of`] in one look at the queue, which reads the batches once for all its tasks.
+fn risk_in(
+    reads: &QueueReads,
+    task: TaskId,
+    files: &std::collections::BTreeSet<String>,
+) -> plan::Risk {
+    let (d, pid) = (reads.d, reads.pid);
     if untested_debt(d, pid, task).is_some() {
         return plan::Risk::Never;
     }
     let id = task.0.to_string();
     let now_head = submitted_head(d, task);
-    let sent_back = d
-        .project(pid)
-        .and_then(|p| d.store.batches(Some(&p.id), 200).ok())
-        .is_some_and(|rows| {
-            rows.iter().any(|b| {
-                b.parked.split(',').any(|t| t == id)
-                    && parked_at_head(d, b.id, task.0, now_head.as_deref())
-            })
-        });
+    let sent_back = reads.batches().iter().any(|b| {
+        b.parked.split(',').any(|t| t == id)
+            && parked_at_head(reads, b.id, task.0, now_head.as_deref())
+    });
     if sent_back || d.landing.lock().resolved.contains(&task.0) || touches_landing(files) {
         plan::Risk::Iffy
     } else {
@@ -5806,7 +5873,8 @@ fn form_and_start(
     // on the base, and the client-only ones that cannot get in its way (#3803). A batch already
     // verifying is left to finish; the owner's force and land-now marks still stand.
     let red_tasks = red_fix_ids(d);
-    let (red_lane, held) = red_lane_holds(d, pid, &waiting, &red_tasks, freeze.as_ref());
+    let reads = QueueReads::new(d, pid);
+    let (red_lane, held) = red_lane_holds(&reads, &waiting, &red_tasks, freeze.as_ref());
     let mut singles: Vec<(Wait, String)> = vec![];
     // Tasks that qualify to land alone under `verify = "after"`: they land together (#3131).
     let mut solos: Vec<Wait> = vec![];
@@ -5857,7 +5925,7 @@ fn form_and_start(
                 // impact pick reaches the red tests wait (#3137).
                 if freeze
                     .as_ref()
-                    .is_some_and(|f| f.fix_task != Some(w.task.0) && held_by_freeze(d, pid, f, w))
+                    .is_some_and(|f| f.fix_task != Some(w.task.0) && held_by_freeze(&reads, f, w))
                 {
                     continue;
                 }
@@ -5897,7 +5965,7 @@ fn form_and_start(
                     untested: untested_debt(d, pid, w.task).is_some(),
                     passed_over,
                     difficult: difficult_of(d, pid, w.task.0, &w.footprint.files, &cfg).is_some(),
-                    risk: risk_of(d, pid, w.task, &w.footprint.files),
+                    risk: risk_in(&reads, w.task, &w.footprint.files),
                     red: red_tasks.contains(&w.task.0),
                 });
             }
@@ -24842,5 +24910,168 @@ mod red_lane_plan_tests {
         ];
         assert_eq!(super::blocking_batch(&open), Some((2039, "verifying".into())));
         assert_eq!(super::blocking_batch(&open[..2]), None);
+    }
+}
+
+/// Task 4218: one look at the queue reads the batches and each suite's baseline once, and
+/// decides what it did when every waiting task read them for itself.
+#[cfg(test)]
+mod queue_reads_tests {
+    use super::*;
+
+    const PROJECT: &str = "scratch";
+
+    fn daemon(root: &Path) -> (Arc<Daemon>, ProjectId) {
+        git::keep_global_config();
+        let repo = root.join("repo");
+        std::fs::create_dir_all(&repo).unwrap();
+        for args in [
+            &["init", "-q", "-b", "main"][..],
+            &[
+                "-c",
+                "user.name=t",
+                "-c",
+                "user.email=t@t",
+                "commit",
+                "-q",
+                "--allow-empty",
+                "-m",
+                "first",
+            ][..],
+        ] {
+            git::run(&repo, args).unwrap();
+        }
+        let projects = root.join("c").join("projects");
+        std::fs::create_dir_all(&projects).unwrap();
+        std::fs::write(
+            projects.join(format!("{PROJECT}.toml")),
+            format!(
+                "path = \"{}\"\nbase = \"main\"\ntest = \"true\"\n",
+                repo.display()
+            ),
+        )
+        .unwrap();
+        let d = Daemon::start(crate::config::DaemonConfig::new(
+            root.join("d"),
+            root.join("c"),
+            PathBuf::from("/usr/bin/false"),
+            PathBuf::from("/usr/bin/false"),
+        ))
+        .unwrap();
+        // Nothing is claimed or run: every task stays queued.
+        d.store
+            .add_pause(PROJECT, "all", "owner", 1, u64::MAX / 4)
+            .unwrap();
+        let pid = d.project_id_by_name(PROJECT).unwrap();
+        (d, pid)
+    }
+
+    /// File a task and give the queue entry it would have, with `files` and `suites`.
+    fn wait(
+        d: &Arc<Daemon>,
+        pid: ProjectId,
+        title: &str,
+        lane: plan::Lane,
+        files: &str,
+        suite: &str,
+    ) -> Wait {
+        let applied = d
+            .emit(EventKind::TaskFiled {
+                project: pid,
+                title: title.into(),
+                body: String::new(),
+                priority: Priority::Normal,
+                trust: TrustSource::Owner,
+                explored: false,
+                proposed: false,
+                blockers: vec![],
+                not_before: None,
+            })
+            .unwrap();
+        let task = applied
+            .effects
+            .iter()
+            .find_map(|e| match e {
+                Effect::TaskCreated { task } => Some(*task),
+                _ => None,
+            })
+            .unwrap();
+        let mut footprint = Footprint::new([files], [suite]);
+        footprint.lane = lane;
+        Wait {
+            task,
+            run: StepRunId(task.0),
+            branch: String::new(),
+            head: String::new(),
+            rank: task.0,
+            ready_at: 0,
+            footprint,
+        }
+    }
+
+    /// The candidates' risks by task, and the store reads it took to find them.
+    fn look(d: &Daemon, pid: ProjectId, waiting: &[&Wait]) -> (BTreeMap<u64, plan::Risk>, u64) {
+        d.landing
+            .lock()
+            .waiting
+            .insert(pid, waiting.iter().map(|w| (*w).clone()).collect());
+        let before = mason_store::reads_on_this_thread();
+        let (normal, _) = planned_candidates(d, pid).unwrap();
+        let reads = mason_store::reads_on_this_thread() - before;
+        (normal.iter().map(|c| (c.id, c.risk)).collect(), reads)
+    }
+
+    #[test]
+    fn planned_candidates_reads_do_not_grow_and_it_decides_as_before() {
+        use plan::Lane::{Clients, Rust};
+        let dir = tempfile::tempdir().unwrap();
+        let (d, pid) = daemon(dir.path());
+        let parked = wait(&d, pid, "parked", Rust, "crates/a/src/a.rs", "cargo");
+        let fix = wait(&d, pid, "t is red on abc", Rust, "crates/a/src/b.rs", "cargo");
+        let red_client = wait(&d, pid, "red client", Clients, "clients/swift/A.swift", "swift");
+        let client = wait(&d, pid, "client", Clients, "clients/compose/A.kt", "compose");
+        let red = ["t".to_string()];
+        d.store.put_baseline("abc", "swift", &red, &red, 1, 1).unwrap();
+        d.store.put_baseline("abc", "compose", &[], &red, 1, 1).unwrap();
+        let id = parked.task.0.to_string();
+        let batch = d.store.add_batch(PROJECT, &id, 1).unwrap();
+        d.store
+            .set_batch(batch, "done", "", &id, "", "", true, 2)
+            .unwrap();
+
+        let few = [&parked, &fix, &red_client, &client];
+        look(&d, pid, &few); // Fills the caches the store keeps between looks.
+        let ids = |ws: &[&Wait]| ws.iter().map(|w| w.task.0).collect::<Vec<_>>();
+
+        // The red fix waits: only it and the client task it cannot get in the way of go on.
+        let (risks, few_red) = look(&d, pid, &few);
+        assert_eq!(risks.keys().copied().collect::<Vec<_>>(), ids(&[&fix, &client]));
+        // No red fix waits: nothing is held, and the task a batch parked is doubtful.
+        let calm = [&parked, &red_client, &client];
+        let (risks, few_calm) = look(&d, pid, &calm);
+        let want = [
+            (parked.task.0, plan::Risk::Iffy),
+            (red_client.task.0, plan::Risk::Maybe),
+            (client.task.0, plan::Risk::Maybe),
+        ];
+        assert_eq!(risks, BTreeMap::from(want));
+
+        let more: Vec<Wait> = (0..30)
+            .map(|i| {
+                let (lane, suite) = if i % 2 == 0 {
+                    (Rust, "cargo")
+                } else {
+                    (Clients, "swift")
+                };
+                wait(&d, pid, &format!("more {i}"), lane, &format!("f{i}"), suite)
+            })
+            .collect();
+        let many: Vec<&Wait> = few.iter().copied().chain(&more).collect();
+        let (_, many_red) = look(&d, pid, &many);
+        assert_eq!(many_red, few_red, "reads with the red lane on");
+        let many: Vec<&Wait> = calm.iter().copied().chain(&more).collect();
+        let (risks, many_calm) = look(&d, pid, &many);
+        assert_eq!(risks.len(), many.len());
+        assert_eq!(many_calm, few_calm, "reads with no red fix");
     }
 }
