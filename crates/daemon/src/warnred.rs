@@ -4,6 +4,7 @@
 //! output shows every failure as a named test, and how a CI job's log is judged.
 
 use crate::daemon::Daemon;
+use mason_core::ci_watch::clean_line;
 use mason_definition::Definition;
 use std::collections::{BTreeMap, HashMap};
 use std::sync::Mutex;
@@ -37,7 +38,8 @@ fn starts_a_binary(line: &str) -> bool {
 /// a test binary that crashed or was killed, or a shard that stopped early.
 pub(crate) fn only_named_failures(output: &str) -> bool {
     let (mut started, mut ended, mut failed, mut reruns) = (0, 0, 0, 0);
-    for line in output.lines() {
+    for line in output.lines().map(clean_line) {
+        let line = line.as_str();
         if line.contains("could not compile")
             || line.contains("process didn't exit successfully")
             || line.contains("test-shard: stopped at a red")
@@ -69,6 +71,9 @@ pub(crate) fn only_named_failures(output: &str) -> bool {
 /// The tests a CI job's log names as failed, when those are all that went wrong in it and it
 /// ran every test target. `None` for anything else, a truncated or early-stopped log included.
 pub(crate) fn ci_log_names(log: &str) -> Option<Vec<String>> {
+    // A job's log has time stamps and cargo's colours.
+    let clean: Vec<String> = log.lines().map(clean_line).collect();
+    let log = &clean.join("\n");
     let items = mason_core::full_causes::failing_items(log);
     if items.is_empty() || items.iter().any(|i| i.script) || !only_named_failures(log) {
         return None;
@@ -86,9 +91,9 @@ pub(crate) fn ci_log_names(log: &str) -> Option<Vec<String>> {
         return None;
     }
     // cargo without --no-fail-fast stops at the first red target: the rest never ran.
-    let cargo = log.lines().any(|l| l.contains("error: test failed, to rerun pass "));
+    // Only cargo's closing count, or test-shard's own run of every target, shows that.
     let shard = log.lines().any(|l| l.contains("test-shard: shard "));
-    if cargo && !shard {
+    if !shard {
         let ended = log.lines().find_map(|l| {
             let (_, rest) = l.split_once("error: ")?;
             let mut words = rest.split_whitespace();
@@ -112,7 +117,8 @@ fn covers(globs: &[String], job: &str) -> bool {
 }
 
 /// Whether a red of `names` in CI job `job` is a warning: a suite that job proves records them
-/// all in `warn` groups.
+/// all in `warn` groups. A job that proves no suite (the macOS and Windows runs of the cargo
+/// tests) is judged by the cargo suite's times.
 pub(crate) fn ci_names_warned(
     d: &Daemon,
     project: &str,
@@ -120,11 +126,16 @@ pub(crate) fn ci_names_warned(
     job: &str,
     names: &[String],
 ) -> bool {
-    def.testing
+    let mut proves = def
+        .testing
         .suites
         .iter()
         .filter(|s| covers(&s.ci_jobs, job))
-        .any(|s| crate::test_groups::all_warn(d, project, &s.name, names))
+        .peekable();
+    if proves.peek().is_none() {
+        return crate::test_groups::all_warn(d, project, crate::suites::CARGO_SUITE, names);
+    }
+    proves.any(|s| crate::test_groups::all_warn(d, project, &s.name, names))
 }
 
 /// The tests of a failed CI job that is only a warning; `None` when it is a red.
@@ -207,6 +218,44 @@ mod tests {
         let timed_out = RED.replace("--lib`", "--lib` (exit status 124)");
         assert!(!only_named_failures(&timed_out));
         assert!(only_named_failures(&RED.replace("--lib`", "--lib` (exit status 101)")));
+    }
+
+    #[test]
+    fn a_job_log_is_read_through_its_time_stamps_and_colours() {
+        for os in ["ubuntu-latest", "macos-latest", "windows-2022"] {
+            let log = job_log(os, &["slow"]);
+            assert_eq!(ci_log_names(&log), Some(vec!["slow".into()]), "{os}");
+            // Cut before cargo's closing count.
+            let cut = log.split("1 target failed").next().unwrap();
+            assert_eq!(ci_log_names(cut), None, "{os}");
+        }
+    }
+
+    /// The end of a GitHub job's log: stamped lines, cargo's own lines coloured.
+    fn job_log(os: &str, failed: &[&str]) -> String {
+        let at = "2026-12-26T01:00:00.1234567Z";
+        let error = "\u{1b}[1m\u{1b}[91merror\u{1b}[0m";
+        let (slash, eol) = if os.starts_with("windows") {
+            ("\\", "\r\n")
+        } else {
+            ("/", "\n")
+        };
+        let mut lines = vec![
+            format!("##[group]Run cargo test --workspace --no-fail-fast ({os})"),
+            format!("\u{1b}[1m\u{1b}[92m     Running\u{1b}[0m unittests src{slash}lib.rs"),
+            format!("running {} tests", failed.len() + 1),
+            "test quick ... ok".into(),
+        ];
+        lines.extend(failed.iter().map(|t| format!("test {t} ... FAILED")));
+        lines.push(format!(
+            "test result: FAILED. 1 passed; {} failed; 0 ignored; finished in 61.00s",
+            failed.len()
+        ));
+        lines.push(format!("{error}: test failed, to rerun pass `-p a --lib`"));
+        lines.push(format!("{error}: 1 target failed:"));
+        lines.push("    `-p a --lib`".into());
+        lines.push("##[error]Process completed with exit code 101.".into());
+        lines.iter().map(|l| format!("{at} {l}{eol}")).collect()
     }
 
     #[test]

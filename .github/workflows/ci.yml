@@ -114,7 +114,6 @@ jobs:
       - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
       - run: cargo build --workspace --all-targets
       - run: cargo clippy --workspace --all-targets -- -D warnings
-      - run: cargo test -p mason-platform -p mason-step-host -p mason-adapters
       # masond --demo must start and answer on Windows (#2552: /dev/urandom failed it).
       - name: masond --demo smoke
         shell: pwsh
@@ -134,6 +133,9 @@ jobs:
             if (-not $ok) { Get-Content "$env:RUNNER_TEMP\masond.*" -ErrorAction SilentlyContinue; throw 'mason status never succeeded' }
             & "target\debug\mason.exe" status
           } finally { Stop-Process -Id $p.Id -Force -ErrorAction SilentlyContinue }
+      # The tests run last: a red of only long tests is a warning (docs/test-groups.md), so no
+      # later step may be skipped by one.
+      - run: cargo test -p mason-platform -p mason-step-host -p mason-adapters --no-fail-fast
 
   dco:
     if: (github.event_name == 'pull_request') && github.event.pull_request.user.login != 'dependabot[bot]'
@@ -175,14 +177,14 @@ jobs:
       # The libtest output is kept (decision 2751): `shell: bash` runs with pipefail, so the pipe
       # to tee keeps a red test red. The exit-scripts job answers the cargo lines of its scripts
       # from the names that passed here.
-      - run: cargo test --workspace --exclude mason-daemon 2>&1 | tee "$RUNNER_TEMP/libtest.txt"
+      - run: cargo test --workspace --exclude mason-daemon --no-fail-fast 2>&1 | tee "$RUNNER_TEMP/libtest.txt"
         shell: bash
         if: matrix.scope == 'rest'
       - run: bash scripts/check-daemon-shards.sh 3
         if: matrix.scope == 'daemon' && matrix.dshard == 1
       - run: |
           cargo test -p mason-daemon --no-run
-          cargo test -p mason-daemon -- --exact $(bash scripts/daemon-shard.sh ${{ matrix.dshard }} 3) 2>&1 | tee "$RUNNER_TEMP/libtest.txt"
+          cargo test -p mason-daemon --no-fail-fast -- --exact $(bash scripts/daemon-shard.sh ${{ matrix.dshard }} 3) 2>&1 | tee "$RUNNER_TEMP/libtest.txt"
         shell: bash
         if: matrix.scope == 'daemon'
       - run: |
@@ -231,14 +233,14 @@ jobs:
       # The libtest output is kept (decision 2751): `shell: bash` runs with pipefail, so the pipe
       # to tee keeps a red test red. The exit-scripts job answers the cargo lines of its scripts
       # from the names that passed here.
-      - run: cargo test --workspace --exclude mason-daemon 2>&1 | tee "$RUNNER_TEMP/libtest.txt"
+      - run: cargo test --workspace --exclude mason-daemon --no-fail-fast 2>&1 | tee "$RUNNER_TEMP/libtest.txt"
         shell: bash
         if: matrix.scope == 'rest'
       - run: bash scripts/check-daemon-shards.sh 3
         if: matrix.scope == 'daemon' && matrix.dshard == 1
       - run: |
           cargo test -p mason-daemon --no-run
-          cargo test -p mason-daemon -- --exact $(bash scripts/daemon-shard.sh ${{ matrix.dshard }} 3) 2>&1 | tee "$RUNNER_TEMP/libtest.txt"
+          cargo test -p mason-daemon --no-fail-fast -- --exact $(bash scripts/daemon-shard.sh ${{ matrix.dshard }} 3) 2>&1 | tee "$RUNNER_TEMP/libtest.txt"
         shell: bash
         if: matrix.scope == 'daemon'
       - run: |

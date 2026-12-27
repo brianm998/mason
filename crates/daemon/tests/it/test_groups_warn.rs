@@ -434,6 +434,161 @@ fn a_ci_push_red_only_in_a_warn_group_shows_warn_and_files_nothing() {
     }
 }
 
+/// The ledger entry that names task `t` as the fix of `test`.
+fn filed_to_fix(w: &W, suite: &str, test: &str, t: TaskId) {
+    let now = mason_daemon::daemon::now_ms();
+    w.d.store
+        .ledger_seen_red(suite, test, "base", "0123456789abcdef", now)
+        .unwrap();
+    w.d.store.ledger_set_fix(suite, test, t.0).unwrap();
+}
+
+/// The landing minimum runs a skipped task's new tests by name.
+#[test]
+fn a_new_test_of_a_skipped_task_that_only_warns_lands_unless_the_task_was_to_fix_it() {
+    for fixing in [false, true] {
+        let w = world_new_tests("window = \"20m\"\nmax_size = 1\n");
+        let file = w.s.config_dir.join("projects/scratch.toml");
+        let toml = std::fs::read_to_string(&file).unwrap();
+        std::fs::write(&file, toml.replace("\n[agent_env]", &format!("{GROUPS}\n[agent_env]")))
+            .unwrap();
+        w.d.reload_registration("scratch").unwrap();
+        let now = mason_daemon::daemon::now_ms();
+        let slow = [("m::adds_bad".to_string(), 60_000)];
+        w.d.store
+            .record_test_times("scratch", "alpha", "local", &slow, now)
+            .unwrap();
+        // The groups were sorted at the reload: sort the new time in, as a run does.
+        let name = ["m::adds_bad".to_string()];
+        mason_daemon::test_groups::refresh(&w.d, "scratch", "alpha", &name);
+        let t = w.task_with(
+            "bad",
+            &[("x/bad.rs", "#[test]\nfn adds_bad() {}\n")],
+            |w, t| {
+                w.d.store
+                    .add_debt(
+                        t.0,
+                        "scratch",
+                        mason_daemon::suites::ALL_TESTS,
+                        "owner skipped",
+                        "brian",
+                        false,
+                        0,
+                    )
+                    .unwrap();
+                if fixing {
+                    filed_to_fix(w, "alpha", "m::adds_bad", t);
+                }
+            },
+        );
+        wait_for("it to land or go back", 180, || {
+            w.landed(t) || w.sent_back(t).is_some()
+        });
+        assert_eq!(w.landed(t), !fixing, "{fixing}: {:?}", w.sent_back(t));
+    }
+}
+
+/// The re-test of a moved base runs the project's test command.
+#[test]
+fn a_retest_that_only_warns_lands_unless_a_member_was_to_fix_the_test() {
+    for fixing in [false, true] {
+        let dir = tempfile::tempdir().unwrap();
+        let started = dir.path().join("started");
+        let hook = format!("echo x >> {}; sleep 2", started.display());
+        let test_cmd = "echo 'test t_slow ... FAILED'; exit 1";
+        let w = world_assembled(&|_| GROUPS.to_string(), &hook, test_cmd);
+        times(&w.d, "cargo-workspace");
+        let t = w.task_with("moves", &[("x/m.txt", "1")], |w, t| {
+            if fixing {
+                filed_to_fix(w, "cargo-workspace", "t_slow", t);
+            }
+        });
+        wait_for("the batch to be assembled", 90, || started.exists());
+        w.s.push_files(&[("other.txt", "o")], "the base moves");
+        // A red re-test assembles the batch again on the new base; this world has no tier that
+        // would then send the task back.
+        wait_for("it to land", 180, || w.landed(t));
+        let assembled = std::fs::read_to_string(&started).unwrap().lines().count();
+        assert_eq!(assembled > 1, fixing, "assembled {assembled} times");
+    }
+}
+
+/// The names GitHub gives the three operating systems' cargo jobs; only the first is a job the
+/// cargo suite says it proves.
+const JOBS: [&str; 3] = [
+    "test (ubuntu-latest, daemon, 1)",
+    "test-macos (macos-latest, daemon, 1)",
+    "windows",
+];
+
+/// A job's log as GitHub serves it: stamped, with cargo's colours.
+fn github_log(failed: &[&str]) -> String {
+    let coloured = job_log(failed).replace("error:", "\u{1b}[1m\u{1b}[91merror\u{1b}[0m:");
+    coloured
+        .lines()
+        .map(|l| format!("2026-12-26T01:00:00.1234567Z {l}\r\n"))
+        .collect()
+}
+
+#[test]
+fn a_github_full_run_warns_for_every_operating_system_and_only_when_all_of_it_warns() {
+    let whole = |failed: &[&str]| github_log(failed);
+    let cut = github_log(&["t_slow"])
+        .split("2026-12-26T01:00:00.1234567Z \u{1b}[1m\u{1b}[91merror\u{1b}[0m: 1 target")
+        .next()
+        .unwrap()
+        .to_string();
+    for (what, last, warned) in [
+        ("warn only", whole(&["t_slow"]), true),
+        ("one ordinary failure beside it", whole(&["t_slow", "t_fast"]), false),
+        ("a cut log", cut, false),
+    ] {
+        let s = Scratch::new("true", happy_script());
+        s.write_project("scratch", "true", GROUPS);
+        let def = format!(
+            "{STEP_DEF}\n[suite.cargo-workspace]\ncommand = \"true\"\nparser = \"tap\"\n\
+             min_tests = 1\nlevel = \"unit\"\nci_jobs = [\"test (ubuntu-latest, *)\"]\n"
+        );
+        s.push_files(&[(".mason/mason.toml", &def)], "setup");
+        let d = s.start_with(|c| c.max_concurrent = 0);
+        times(&d, "cargo-workspace");
+        let pid = d.project_id_by_name("scratch").unwrap();
+        d.store
+            .add_full_test(&mason_store::FullTestRow {
+                project: "scratch".into(),
+                schedule: "nightly".into(),
+                commit: "tipsha".into(),
+                trigger: "nightly".into(),
+                started_ms: 3,
+                ..Default::default()
+            })
+            .unwrap();
+        let f = Fake::default();
+        let red = JOBS.map(|j| (j, "failure"));
+        finished(&f, 9, &red, &red);
+        for base in [900, 950] {
+            let mut logs = f.logs.lock().unwrap();
+            logs.insert(base, github_log(&["t_slow"]));
+            logs.insert(base + 1, github_log(&["t_slow"]));
+            logs.insert(base + 2, last.clone());
+        }
+        let mut r = row();
+        r.follow = following(9, 500);
+        for at in 0..6 {
+            let repo = crate::ci_schedule::repo_at("tipsha", None);
+            follow(&d, pid, &spec(6), "nightly", &f, &repo, &mut r, 1_000 + at);
+            if r.follow.is_empty() {
+                break;
+            }
+        }
+        let rows = d.store.full_tests("scratch", "nightly").unwrap();
+        let verdict = if warned { full::GREEN } else { full::RED };
+        assert_eq!(rows[0].verdict, verdict, "{what}: {}", rows[0].note);
+        let tasks = d.world().unwrap().tasks.len();
+        assert_eq!(tasks == 0, warned, "{what}");
+    }
+}
+
 /// A post-land hold on a red test lifts once that test's recorded time puts it in the `warn`
 /// group.
 #[test]

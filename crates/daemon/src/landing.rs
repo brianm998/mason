@@ -12050,13 +12050,18 @@ impl Runner {
         known.retain(|k| !own.contains(&k.test));
         if !crate::knownred::all_known(&failing, &known) {
             let (new, _) = crate::knownred::split(&failing, &known);
-            // The times of the cargo tests are recorded under the cargo suite.
-            if !crate::test_groups::all_warn(
+            // The times of the cargo tests are recorded under the cargo suite. A test a member
+            // was filed to fix is not warned away either.
+            let cargo = crate::suites::CARGO_SUITE;
+            let fixing = crate::autoquarantine::fixed_by(&self.d.store, cargo, &members, now_ms());
+            if new.iter().any(|t| own.contains(t) || fixing.contains(t))
+                || !crate::test_groups::all_warn(
                 &self.d,
                 &self.project().id,
-                crate::suites::CARGO_SUITE,
-                &new,
-            ) || !crate::warnred::only_named_failures(&text)
+                    cargo,
+                    &new,
+                )
+                || !crate::warnred::only_named_failures(&text)
             {
                 return false;
             }
@@ -14286,7 +14291,11 @@ impl Runner {
                         let stem = script.rsplit('/').next().unwrap_or_default();
                         vec![stem.trim_end_matches(".sh").to_string()]
                     };
-                    let known = crate::knownred::known_for(&d.store, &suite);
+                    // Nothing excuses what the task was filed to fix.
+                    let fixing =
+                        crate::autoquarantine::fixed_by(&d.store, &suite, &[task], now_ms());
+                    let mut known = crate::knownred::known_for(&d.store, &suite);
+                    known.retain(|k| !fixing.contains(&k.test));
                     if crate::knownred::all_known(&failing, &known) {
                         r.notes.push(format!(
                             "{suite}: own tests of task #{task} are red only in known-red tests: {}",
@@ -14295,6 +14304,7 @@ impl Runner {
                         continue;
                     }
                     if crate::test_groups::all_warn(d, &self.project().id, &suite, &failing)
+                        && !failing.iter().any(|t| fixing.contains(t))
                         && crate::warnred::only_named_failures(&o.full)
                         && !o.timed_out
                     {
