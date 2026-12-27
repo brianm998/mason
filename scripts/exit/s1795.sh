@@ -187,7 +187,8 @@ ls "$deps" | grep -q '^foo-bbb' && fail "an older set is left"
 
 echo "== 2. the cache directory was renamed aside and is removed"
 [ -e "$cache" ] && fail "the oversized cache directory is still there"
-end=$((SECONDS + 120))
+# The removal runs at background priority and there are 300000 files: minutes on a loaded runner.
+end=$((SECONDS + 600))
 while ls -d "$root"/home/.cache/mason-target/.removing-* >/dev/null 2>&1; do
   [ $SECONDS -lt $end ] || fail "the renamed directory was not removed"
   sleep 0.5
