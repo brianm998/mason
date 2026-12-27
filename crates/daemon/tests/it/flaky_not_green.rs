@@ -140,6 +140,123 @@ fn an_own_test_that_passes_every_further_rerun_is_flaky_and_recorded_as_own() {
     assert_eq!(d.store.own_flaky_since(0).unwrap().len(), 1);
 }
 
+/// A world whose suite is the exit runner (by its command's name). `runner` is a shell script; `$n`
+/// in it counts the runs, this one included, and each run logs what it was asked for. The change
+/// adds `u.txt` and `scripts/exit/<id>.sh` for each of `added`; `s90` is older. Only `s91` is the
+/// task's reserved number, so a world that is to land adds no other.
+fn exit_world(added: &[&str], runner: &str) -> (Scratch, Arc<mason_daemon::Daemon>, TaskId, PathBuf) {
+    let scripts: String = added
+        .iter()
+        .map(|id| format!("echo x > scripts/exit/{id}.sh && "))
+        .collect();
+    let write = format!("mkdir -p scripts/exit && {scripts}echo x > u.txt && git add -A && git -c user.name=t -c user.email=t@t commit -qm u");
+    let commit = serde_json::json!([
+        {"sh": write},
+        {"call": {"tool": "submit_change", "args": {"summary": "u", "head": "$HEAD"}}}
+    ]);
+    let s = Scratch::new("false", serde_json::json!({"steps": {"develop": [commit]}}));
+    let runs = s.root.path().join("runs");
+    let script = format!(
+        "#!/bin/sh\necho \"asked $MASON_EXIT_ONLY\" >> '{0}'\nn=$(wc -l < '{0}' | tr -d ' ')\n{runner}",
+        runs.display(),
+    );
+    let def = def("unused").replace("[suite.checks]", "[suite.exit]").replace(
+        "suites = [\"checks\"]",
+        "suites = [\"exit\"]",
+    );
+    let def = def
+        .replace(
+            "command = \"sh checks.sh\"\nrerun = \"unused\"\nparser = \"tap\"",
+            "command = \"sh run-changed-exit-scripts.sh\"\nparser = \"regex\"\npass_regex = '^PASS (.+)$'\nfail_regex = '^FAIL (.+)$'",
+        );
+    s.push_files(
+        &[
+            (".mason/mason.toml", &def),
+            ("run-changed-exit-scripts.sh", &script),
+            ("scripts/exit/s90.sh", "x\n"),
+        ],
+        "project setup",
+    );
+    s.write_project("scratch", "false", "diagnose = false");
+    let d = s.start_with(|c| {
+        c.env_retry = Duration::from_millis(200);
+        c.auto_retry_delays = vec![];
+    });
+    // The names a run at the base recorded, as a project that has run the suite there holds.
+    let base = std::process::Command::new("git")
+        .args(["rev-parse", "main"])
+        .current_dir(&s.origin)
+        .output()
+        .unwrap();
+    let base = String::from_utf8(base.stdout).unwrap();
+    d.store
+        .put_baseline(base.trim(), "exit", &[], &["s90".into()], 1, now_ms())
+        .unwrap();
+    let t = file_task_as(&d, "Own", "Please do it.", true, TrustSource::Owner, false);
+    (s, d, t, runs)
+}
+
+const UNRUN: &str = "echo 'FAIL s90 (not run: out of time; run the check again to continue)'";
+
+#[test]
+fn a_script_that_first_runs_in_the_rerun_and_passes_is_not_run_again() {
+    let (_s, d, t, runs) = exit_world(&["s91"], &format!(
+        "echo 'PASS s91'\nif [ $n = 1 ]; then {UNRUN}; exit 1; fi\necho 'PASS s90'\n"
+    ));
+    wait_state(&d, t, State::Landed, 120);
+    assert_eq!(count(&runs), 2);
+    assert!(d.store.flaky_since(0).unwrap().is_empty());
+    assert!(d.store.own_flaky_since(0).unwrap().is_empty());
+}
+
+#[test]
+fn a_script_that_first_runs_in_the_rerun_and_fails_is_red() {
+    // At the base, where `u.txt` is absent, it passes.
+    let (_s, d, t, _runs) = exit_world(&["s91"], &format!(
+        "echo 'PASS s91'\nif [ ! -f u.txt ]; then echo 'PASS s90'; exit 0; fi\n\
+         case \"$MASON_EXIT_ONLY\" in *s90*) echo 'FAIL s90';; *) {UNRUN};; esac\nexit 1\n"
+    ));
+    wait_for("the red to go back to development", 120, || {
+        sent_back(&d, t)
+    });
+    assert_ne!(state_of(&d, t), State::Landed);
+    assert!(d.store.flaky_since(0).unwrap().is_empty());
+}
+
+#[test]
+fn an_old_script_with_a_note_after_its_id_keeps_the_single_rerun() {
+    let (_s, d, t, runs) = exit_world(
+        &["s91"],
+        "echo 'PASS s91'\nif [ $n = 1 ]; then echo 'FAIL s90 (over 900 s)'; exit 1; fi\necho 'PASS s90'\n",
+    );
+    wait_state(&d, t, State::Landed, 120);
+    assert_eq!(count(&runs), 2);
+    assert!(d.store.own_flaky_since(0).unwrap().is_empty());
+}
+
+#[test]
+fn new_scripts_get_every_further_rerun_and_a_failed_one_is_not_asked_again() {
+    // Both fail, both pass the single rerun, s91 fails the first further one.
+    let (_s, d, t, runs) = exit_world(
+        &["s91", "s92"],
+        "case $n in 1) echo 'FAIL s91'; echo 'FAIL s92'; exit 1;; \
+         3) echo 'FAIL s91'; echo 'PASS s92'; exit 1;; esac\n\
+         echo 'PASS s91'\necho 'PASS s92'\n",
+    );
+    wait_for("the red to go back to development", 120, || {
+        sent_back(&d, t)
+    });
+    assert_ne!(state_of(&d, t), State::Landed);
+    let asked = std::fs::read_to_string(&runs).unwrap();
+    let asked: Vec<&str> = asked.lines().collect();
+    // The run, the single rerun and five further ones: s92 is in all five.
+    assert!(asked.len() >= 7, "{asked:?}");
+    assert!(asked[2].contains("s91.sh"), "{asked:?}");
+    for l in &asked[3..7] {
+        assert!(l.contains("s92.sh") && !l.contains("s91.sh"), "{asked:?}");
+    }
+}
+
 #[test]
 fn a_base_rerun_that_never_finishes_fails_the_step_outside_the_code() {
     // Red with the task's file in the tree; the rerun names the test there and prints nothing
