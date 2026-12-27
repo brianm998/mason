@@ -17,7 +17,10 @@ root=$(mktemp -d /tmp/mason-s816.XXXXXX); daemon=""; gh=""
 cleanup() {
   [ -n "$daemon" ] && kill -9 "$daemon" 2>/dev/null || true
   [ -n "$gh" ] && kill -9 "$gh" 2>/dev/null || true
+  # kill -9 returns before the process is gone, and one still writing leaves rm a full directory.
+  for pid in $daemon $gh; do wait "$pid" 2>/dev/null || true; done
   for hd in "$root"/d/h; do target/debug/step-host-ctl reap "$hd" >/dev/null 2>&1; done
+  for _ in 1 2 3 4 5; do rm -rf "$root" 2>/dev/null && return 0; sleep 1; done
   rm -rf "$root"
 }
 trap cleanup EXIT

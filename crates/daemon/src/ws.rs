@@ -45,9 +45,10 @@ pub async fn handler(
     let principal = principal
         .map(|p| p.0)
         .unwrap_or(mason_core::access::Principal::OwnerLocal);
+    let revoked = d.lan.revoked.subscribe(); // SR-17
     ws.on_upgrade(move |sock| {
         let labelled_d = d.clone();
-        let fut = session(d, sock, peer, principal);
+        let fut = session(d, sock, peer, principal, revoked);
         crate::loop_label::labelled(labelled_d, "ws-session", fut)
     })
 }
@@ -238,7 +239,12 @@ fn project_scoped(kind: ViewKind) -> bool {
 /// Build a subscription's views in the order it lists them, handing each to `emit` with the
 /// sequence number they are computed at. It stops before the next view once `wanted` says no,
 /// or `emit` returns false.
-fn build_views(d: &Daemon, sub: &Sub, wanted: impl Fn() -> bool, mut emit: impl FnMut(u64, View) -> bool) -> u64 {
+fn build_views(
+    d: &Daemon,
+    sub: &Sub,
+    wanted: impl Fn() -> bool,
+    mut emit: impl FnMut(u64, View) -> bool,
+) -> u64 {
     let seq = d.store.last_seq().unwrap_or(0);
     if !wanted() {
         return seq;
@@ -281,10 +287,15 @@ fn build_views(d: &Daemon, sub: &Sub, wanted: impl Fn() -> bool, mut emit: impl 
 /// The current views for a subscription, all at once.
 fn compute(d: &Daemon, sub: &Sub) -> (u64, Vec<View>) {
     let mut views = vec![];
-    let seq = build_views(d, sub, || true, |_, v| {
-        views.push(v);
-        true
-    });
+    let seq = build_views(
+        d,
+        sub,
+        || true,
+        |_, v| {
+            views.push(v);
+            true
+        },
+    );
     (seq, views)
 }
 
@@ -306,15 +317,58 @@ fn records(d: &Daemon, after: u64, limit: usize) -> Vec<EventRecord> {
         .collect()
 }
 
+/// SR-17: `talk`, for as long as the session's device (if it has one) may stay connected.
 async fn session(
     d: Arc<Daemon>,
     mut sock: WebSocket,
+    peer: Option<crate::lan::Peer>,
+    principal: mason_core::access::Principal,
+    revoked: tokio::sync::broadcast::Receiver<u64>,
+) {
+    let Some(device) = peer.as_ref().map(|p| p.device) else {
+        return talk(d, &mut sock, peer, principal).await;
+    };
+    tokio::select! {
+        biased;
+        () = revocation(revoked, device) => {
+            let _ = within(WS_SEND_TIMEOUT, sock.send(Message::Close(None))).await;
+        }
+        () = talk(d, &mut sock, peer, principal) => {}
+    }
+}
+
+/// Returns when `device` may no longer be connected.
+async fn revocation(mut revoked: tokio::sync::broadcast::Receiver<u64>, device: u64) {
+    loop {
+        match revoked.recv().await {
+            Ok(id) if id != device => {}
+            // This device, or some were missed: it must prove its token again.
+            _ => return,
+        }
+    }
+}
+
+/// Whether the device's row still allows it. No answer from the store is a no.
+async fn device_is_live(d: &Arc<Daemon>, device: u64) -> bool {
+    let d2 = d.clone();
+    let live = d.pool.run(move || d2.store.device_is_live(device)).await;
+    matches!(live, Ok(Ok(true)))
+}
+
+async fn talk(
+    d: Arc<Daemon>,
+    sock: &mut WebSocket,
     peer: Option<crate::lan::Peer>,
     principal: mason_core::access::Principal,
 ) {
     // The first frame must be a hello, and decides the encoding.
     let first = tokio::time::timeout(Duration::from_secs(10), sock.recv()).await;
     let Ok(Some(Ok(msg))) = first else { return };
+    if let Some(p) = &peer {
+        if !device_is_live(&d, p.device).await {
+            return;
+        }
+    }
     let Some((enc, decoded)) = decode(&msg) else {
         return;
     };
@@ -325,7 +379,7 @@ async fn session(
         Ok(_) => {
             let _ = send(
                 &d,
-                &mut sock,
+                sock,
                 server(S::Error(Error {
                     message: "say hello first".into(),
                 })),
@@ -337,7 +391,7 @@ async fn session(
         Err(e) => {
             let _ = send(
                 &d,
-                &mut sock,
+                sock,
                 server(S::Error(Error {
                     message: format!("not a message: {e}"),
                 })),
@@ -370,8 +424,8 @@ async fn session(
             role: String::new(),
             now_ms: crate::daemon::now_ms(),
         };
-        let _ = send(&d, &mut sock, server(S::Welcome(welcome)), enc).await;
-        let _ = send(&d, &mut sock, server(S::Error(Error { message: msg })), enc).await;
+        let _ = send(&d, sock, server(S::Welcome(welcome)), enc).await;
+        let _ = send(&d, sock, server(S::Error(Error { message: msg })), enc).await;
         return;
     }
     // Note this client for the update plan's lockout warning; the note ends with the connection.
@@ -390,7 +444,6 @@ async fn session(
     let mut bus = d.bus.subscribe();
     let mut progress_bus = d.progress_bus.subscribe();
     let mut session_bus = d.session_bus.subscribe();
-    let mut revoked = d.lan.revoked.subscribe();
     let mut restart_bus = d.restart_bus.subscribe();
     let mut sub = Sub::default();
     if hello.commands_only {
@@ -430,7 +483,7 @@ async fn session(
     };
     let viewer_owner = welcome.owner;
     sub.owner = viewer_owner;
-    if !send(&d, &mut sock, server(S::Welcome(welcome)), enc).await {
+    if !send(&d, sock, server(S::Welcome(welcome)), enc).await {
         return;
     }
     let mut sent = last;
@@ -466,14 +519,7 @@ async fn session(
                 return;
             };
             sent = seq.max(last);
-            if !send(
-                &d,
-                &mut sock,
-                server(S::Snapshot(Snapshot { seq, views })),
-                enc,
-            )
-            .await
-            {
+            if !send(&d, sock, server(S::Snapshot(Snapshot { seq, views })), enc).await {
                 return;
             }
         }
@@ -488,10 +534,10 @@ async fn session(
             if let Some(l) = events.last() {
                 sent = sent.max(l.seq);
             }
-            if !send(&d, &mut sock, server(S::Events(Events { events })), enc).await {
+            if !send(&d, sock, server(S::Events(Events { events })), enc).await {
                 return;
             }
-            match push_views(&d, &mut sock, &sub, enc).await {
+            match push_views(&d, sock, &sub, enc).await {
                 Push::Closed => return,
                 Push::Busy => owed = true,
                 Push::Sent => {}
@@ -548,7 +594,10 @@ async fn session(
                 owed = false;
                 gap_wait = false;
                 last_rebuild = Some(tokio::time::Instant::now());
-                let ordered = Sub { views: build_order(&sub.views), ..sub.clone() };
+                let ordered = Sub {
+                    views: build_order(&sub.views),
+                    ..sub.clone()
+                };
                 spawn_rebuild(&d, &out_tx, ordered, sent, &gen);
             }
         };
@@ -580,16 +629,16 @@ async fn session(
             Some(o) = out_rx.recv() => {
                 match o {
                     Out::Result(r) => {
-                        if !send(&d, &mut sock, server(S::Result(r)), enc).await { return }
+                        if !send(&d, sock, server(S::Result(r)), enc).await { return }
                     }
                     Out::Events(events) => {
                         sent = events.last().map_or(sent, |r| r.seq);
-                        if !send(&d, &mut sock, server(S::Events(Events { events })), enc).await { return }
+                        if !send(&d, sock, server(S::Events(Events { events })), enc).await { return }
                     }
                     // Stale if the subscription has changed since it was built.
                     Out::View { gen: g, seq, view } => {
                         if g == gen.load(Ordering::SeqCst)
-                            && !send_views(&d, &mut sock, seq, vec![*view], &mut shown, enc).await
+                            && !send_views(&d, sock, seq, vec![*view], &mut shown, enc).await
                         {
                             return;
                         }
@@ -628,10 +677,10 @@ async fn session(
                 let Some((_, decoded)) = decode(&msg) else { continue };
                 match decoded {
                     Err(e) => {
-                        if !send(&d, &mut sock, server(S::Error(Error { message: format!("not a message: {e}") })), enc).await { return }
+                        if !send(&d, sock, server(S::Error(Error { message: format!("not a message: {e}") })), enc).await { return }
                     }
                     Ok(ClientMessage { body: Some(C::Ping(p)) }) => {
-                        if !send(&d, &mut sock, server(S::Pong(Pong { nonce: p.nonce })), enc).await { return }
+                        if !send(&d, sock, server(S::Pong(Pong { nonce: p.nonce })), enc).await { return }
                     }
                     Ok(ClientMessage { body: Some(C::Subscribe(s)) }) => {
                         let old = std::mem::replace(&mut sub, Sub {
@@ -689,20 +738,8 @@ async fn session(
                         if cmd_tx.send(c).is_err() { return }
                     }
                     Ok(_) => {
-                        if !send(&d, &mut sock, server(S::Error(Error { message: "unexpected message".into() })), enc).await { return }
+                        if !send(&d, sock, server(S::Error(Error { message: "unexpected message".into() })), enc).await { return }
                     }
-                }
-            }
-            gone = revoked.recv() => {
-                use tokio::sync::broadcast::error::RecvError;
-                match (gone, &peer) {
-                    (Ok(id), Some(p)) if p.device == id => {
-                        let _ = sock.send(Message::Close(None)).await;
-                        return;
-                    }
-                    // Missed some: close, and the device must prove its token again.
-                    (Err(RecvError::Lagged(_)), Some(_)) => return,
-                    _ => {}
                 }
             }
             update = progress_bus.recv() => {
@@ -726,7 +763,7 @@ async fn session(
                 // A slow reader gets no progress for a while: the next one is whole.
                 if tokio::time::Instant::now() < skip_progress_until { continue }
                 let began = tokio::time::Instant::now();
-                if !send(&d, &mut sock, server(S::StepProgress(m)), enc).await { return }
+                if !send(&d, sock, server(S::StepProgress(m)), enc).await { return }
                 skip_progress_until = progress_pause(began, began.elapsed());
             }
             note = restart_bus.recv() => {
@@ -737,7 +774,7 @@ async fn session(
                     expected_back_ms: n.expected_back_ms as i64,
                     planned_downtime_ms: n.planned_downtime_ms as i64,
                 };
-                let ok = send(&d, &mut sock, server(S::Restarting(m)), enc).await;
+                let ok = send(&d, sock, server(S::Restarting(m)), enc).await;
                 // Counted either way, so the announcer does not wait for a session that is gone.
                 d.restart_acks.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
                 if !ok { return }
@@ -766,7 +803,7 @@ async fn session(
                     partial: u.partial.clone(),
                     working: u.working,
                 };
-                if !send(&d, &mut sock, server(S::SessionUpdate(m)), enc).await { return }
+                if !send(&d, sock, server(S::SessionUpdate(m)), enc).await { return }
             }
             tick = bus.recv() => {
                 match tick {
@@ -965,7 +1002,11 @@ fn spawn_first(
             let _ = out.send(Out::FirstRefused { gen });
         }
     };
-    tokio::spawn(crate::loop_label::labelled(labelled_d, "ws-first-view", task));
+    tokio::spawn(crate::loop_label::labelled(
+        labelled_d,
+        "ws-first-view",
+        task,
+    ));
 }
 
 type Kind = std::mem::Discriminant<mason_protocol::view::Body>;
@@ -1049,7 +1090,7 @@ async fn push_views(d: &Arc<Daemon>, sock: &mut WebSocket, sub: &Sub, e: Encodin
             disk_span_ms: sub.disk_span_ms,
             row_bodies: sub.row_bodies,
             release: sub.release,
-                    diagnosis: sub.diagnosis.clone(),
+            diagnosis: sub.diagnosis.clone(),
             downloads_by: sub.downloads_by.clone(),
             downloads_other: sub.downloads_other,
             timeline_span_ms: sub.timeline_span_ms,
