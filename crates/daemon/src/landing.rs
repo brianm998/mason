@@ -3801,11 +3801,12 @@ pub fn abandon_left_behind(d: &Arc<Daemon>) {
 
 /// One project's share of [`abandon_left_behind`]: the dead batch's tasks show that they wait to
 /// land again. A batch that cannot be reopened is abandoned here; the rest are reopened or
-/// abandoned by `reopen::on_start` in the coordinator's first pass (#2033).
+/// abandoned by `reopen::on_start` in the coordinator's first pass (#2033). Only batches made
+/// before this daemon started: a recovered land step's coordinator may have formed one already.
 fn abandon_project_left_behind(d: &Arc<Daemon>, pid: &str) {
     {
         for b in d.store.batches(Some(pid), 50).unwrap_or_default() {
-            if b.finished_at.is_none() {
+            if b.finished_at.is_none() && b.at < d.started_ms {
                 let tasks: Vec<u64> = b
                     .tasks
                     .split(',')
