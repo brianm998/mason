@@ -903,6 +903,69 @@ struct Dev {
     _lease: mason_devices::lease::DeviceLease,
 }
 
+/// The failures of `still` left after quarantine, when the red is only a warning: the command
+/// ran to its end, nothing but named tests failed, and each of those is in `warnable`.
+#[allow(clippy::too_many_arguments)]
+fn warned_reds(
+    suite: &Suite,
+    ran: &Ran,
+    output: &str,
+    signatures: &[Signature],
+    (why, failures): (&str, &[String]),
+    still: &[String],
+    (quarantined, own_fixes): (&[String], &[String]),
+    warnable: &std::collections::BTreeSet<String>,
+) -> Option<Vec<String>> {
+    let left: Vec<String> = still
+        .iter()
+        .filter(|t| !quarantined.contains(t))
+        .cloned()
+        .collect();
+    // A fix task's own tests are not warned away: a fix that fixed nothing would land.
+    let all = !left.is_empty()
+        && left
+            .iter()
+            .all(|t| warnable.contains(t) && !own_fixes.contains(t));
+    if !all
+        || !run_finished(ran)
+        || ran.signal != 0
+        || why != format!("{} failing", failures.len())
+        || narrow::stops_at_first_failure(suite, None)
+        || !crate::warnred::only_named_failures(output)
+    {
+        return None;
+    }
+    let machine = classify(&Inputs {
+        failing: &[],
+        output,
+        signatures,
+        rerun_failing: None,
+        baseline_failing: None,
+        failing_errors: &[],
+        quarantined: &[],
+        own_selected: &[],
+        finished: true,
+    });
+    (!matches!(machine, RedClass::Environmental { .. })).then_some(left)
+}
+
+/// A red of `warn` group tests only: it passes, with the names said. No rerun, base run, ledger
+/// entry or fix task, and no green is recorded.
+fn warned_run(
+    suite: &Suite,
+    results: &Results,
+    names: &[String],
+    more: Vec<String>,
+) -> SuiteRun {
+    SuiteRun::Done {
+        outcome: SuiteOutcome::Warned,
+        results: Some(results.clone()),
+        notes: std::iter::once(format!("{}: {}", suite.name, crate::warnred::note(names)))
+            .chain(more)
+            .collect(),
+    }
+}
+
 #[allow(clippy::too_many_arguments)]
 fn run_suite(
     who: &Who,
@@ -1094,6 +1157,12 @@ fn run_suite_credited(
         let mut e = who.env.clone();
         if let Some(v) = credit.as_ref().and_then(|p| p.skip_env()) {
             e.push((crate::remote::SKIP_TESTS_ENV.into(), v));
+        }
+        if !suite.left_out.is_empty() {
+            e.push((
+                crate::remote::LEAVE_TESTS_ENV.into(),
+                suite.left_out.join("\n"),
+            ));
         }
         e
     };
@@ -1416,6 +1485,14 @@ fn run_suite_credited(
         if let Some(report) = report.as_deref_mut() {
             report_passes(report, suite, &j.results);
         }
+        // Read before this run's times are recorded: a test with no time yet is never a
+        // warning.
+        let warnable = match &j.verdict {
+            Verdict::Red { failures, .. } => {
+                crate::test_groups::warn_names(d, &who.project, &suite.name, failures)
+            }
+            _ => Default::default(),
+        };
         record_test_times(who, &suite.name, &ran.host, &j.results);
         // Every test of a run the daemon ran itself from a snapshot is evidence for the tree,
         // whatever the run covered (decision 2864).
@@ -1444,6 +1521,30 @@ fn run_suite_credited(
                 tail(&j.output, 40)
             )
         };
+        // Every failure is a warning: known before any rerun or base run is spent on it.
+        let early = match &j.verdict {
+            Verdict::Red { failures, why }
+                if network_failed_run(&ran, &j.output).is_none()
+                    && !all_failures_missing_helper(&j.output, failures)
+                    && in_place_marks(&j.output).0.is_empty() =>
+            {
+                warned_reds(
+                    suite,
+                    &ran,
+                    &j.output,
+                    signatures,
+                    (why, failures),
+                    failures,
+                    (&quarantined, &own_fixes),
+                    &warnable,
+                )
+            }
+            _ => None,
+        };
+        // The batch's record of the run says `warn`, not `red`.
+        if early.is_some() && who.task.is_none() {
+            crate::batch_suite::verdict(&d.store, &who.id_prefix, &suite.name, "warn");
+        }
         {
             use crate::placetimes::End;
             match &j.verdict {
@@ -1451,7 +1552,8 @@ fn run_suite_credited(
                     end_note.judged(&ran.host, End::Rerun)
                 }
                 Verdict::Green => end_note.judged(&ran.host, End::Green),
-                Verdict::Red { .. } => end_note.judged(&ran.host, End::Red),
+                Verdict::Red { .. } if early.is_none() => end_note.judged(&ran.host, End::Red),
+                Verdict::Red { .. } => {}
                 Verdict::Vacuous { .. } => {}
             }
         }
@@ -1606,6 +1708,44 @@ fn run_suite_credited(
                     ),
                     feedback: out(""),
                 }
+            }
+            Verdict::Red { failures, .. } if early.is_some() => {
+                let names = early.clone().unwrap_or_default();
+                // The target is still not reused on these inputs (s707).
+                if let Some(plan) = &who.reuse {
+                    plan.record_red(
+                        &d.store,
+                        &j.output,
+                        &tree.tree,
+                        who.task.map_or(0, |t| t.0 .0),
+                        now_ms(),
+                    );
+                }
+                if let Some(report) = report.as_deref_mut() {
+                    for (name, error) in failure_errors(&j.results, &j.output, failures) {
+                        let mut test = reported_red(suite, &name, &id, &ran, &j.output, &error);
+                        test.outcome = if names.contains(&name) {
+                            "warned"
+                        } else {
+                            "excused"
+                        }
+                        .into();
+                        report.reds.push(test);
+                    }
+                }
+                let set_aside: Vec<&str> = failures
+                    .iter()
+                    .filter(|t| quarantined.contains(t))
+                    .map(String::as_str)
+                    .collect();
+                let quarantine_note = (!set_aside.is_empty()).then(|| {
+                    format!(
+                        "{}: excused, quarantined: {}",
+                        suite.name,
+                        set_aside.join(", ")
+                    )
+                });
+                warned_run(suite, &j.results, &names, quarantine_note.into_iter().collect())
             }
             Verdict::Red { failures, why } => {
                 // The network was not there: whatever "failed" says nothing about the change or
@@ -2053,6 +2193,23 @@ fn run_suite_credited(
                     // base-red, quarantined or flaky does not make it pass (decision 2437).
                     finished: run_finished(&ran),
                 });
+                // What still fails after the rerun and the excuses may be only warnings.
+                let warned = match &class {
+                    RedClass::Product { tests, .. } => warned_reds(
+                        suite,
+                        &ran,
+                        &j.output,
+                        signatures,
+                        (why, failures),
+                        tests,
+                        (&quarantined, &own_fixes),
+                        &warnable,
+                    ),
+                    _ => None,
+                };
+                if warned.is_some() && who.task.is_none() {
+                    crate::batch_suite::verdict(&d.store, &who.id_prefix, &suite.name, "warn");
+                }
                 // What failed at the base goes into the ledger, with one fix task each.
                 let known_red: Vec<String> = match &class {
                     RedClass::Baseline { tests } => tests.clone(),
@@ -2070,7 +2227,9 @@ fn run_suite_credited(
                 // and no fix task is filed for it.
                 let known_red: Vec<String> = known_red
                     .into_iter()
-                    .filter(|t| !absent_excused.contains(t))
+                    // A `warn` group test never enters the ledger: it would count toward the
+                    // limit that freezes landing.
+                    .filter(|t| !absent_excused.contains(t) && !warnable.contains(t))
                     .collect();
                 if let Some(report) = report.as_deref_mut() {
                     for (name, error) in &errors {
@@ -2102,6 +2261,8 @@ fn run_suite_credited(
                         };
                         if flaky {
                             test.outcome = "flaky".into();
+                        } else if warned.as_ref().is_some_and(|w| w.contains(name)) {
+                            test.outcome = "warned".into();
                         } else if quarantined.contains(name) {
                             // Excused whether or not the run finished (#3566).
                             test.outcome = "excused".into();
@@ -2269,6 +2430,37 @@ fn run_suite_credited(
                             )))
                             .collect(),
                     },
+                    RedClass::Product { excused, flaky, .. } if warned.is_some() => {
+                        let names = warned.clone().unwrap_or_default();
+                        for t in &flaky {
+                            let _ = d.store.record_flaky_in(
+                                &suite.name,
+                                t,
+                                who.task.map_or(0, |t| t.0 .0),
+                                Some(&who.project),
+                                now_ms(),
+                                own_failing.contains(t),
+                            );
+                        }
+                        let mut more = vec![];
+                        if !excused.is_empty() {
+                            more.push(format!(
+                                "{}: excused, failing at the base or quarantined: {}{fixes}",
+                                suite.name,
+                                excused.join(", ")
+                            ));
+                        }
+                        if !flaky.is_empty() {
+                            more.push(format!(
+                                "{}: flaky, passed on an immediate rerun: {}",
+                                suite.name,
+                                flaky.join(", ")
+                            ));
+                        }
+                        more.extend(fix_note);
+                        more.extend(quarantine_note);
+                        warned_run(suite, &j.results, &names, more)
+                    }
                     RedClass::Product {
                         tests,
                         excused,
@@ -2933,6 +3125,27 @@ mod not_selectable_tests {
             ran_on: None,
             host: "local".into(),
         }
+    }
+
+    #[test]
+    fn a_timed_out_run_is_never_a_warning() {
+        let suite = Suite::new("s", "x", mason_testing::ParserKind::Tap);
+        let names = vec!["slow".to_string()];
+        let warnable = names.iter().cloned().collect();
+        let warned = |timed_out| {
+            warned_reds(
+                &suite,
+                &ran(1, timed_out, Stop::No),
+                "not ok 1 - slow\n",
+                &[],
+                ("1 failing", &names),
+                &names,
+                (&[], &[]),
+                &warnable,
+            )
+        };
+        assert_eq!(warned(false), Some(names.clone()));
+        assert_eq!(warned(true), None);
     }
 
     #[test]

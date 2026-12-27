@@ -741,7 +741,10 @@ def main():
     first = set(plan.get("first") or [])
     # Tests the daemon already knows are green on this tree (decision 2864): left out of `mine`.
     skip = set(plan.get("skip") or [])
+    # Tests the project's test groups leave out of this step: not run, and no credit for them.
+    leave = set(plan.get("leave") or [])
     credited_total = 0
+    left_total = 0
 
     root = os.getcwd()
     # A name filter that matched a listed test in any binary this shard listed, per group.
@@ -792,6 +795,9 @@ def main():
                 picked.update(cands)
             cands = [n for n in names if n in picked]
             mine = [n for n in cands if shard_of(lists, n, shards) == shard]
+            if leave:
+                left_total += sum(1 for n in mine if n in leave)
+                mine = [n for n in mine if n not in leave]
             if skip:
                 credited_total += sum(1 for n in mine if n in skip)
                 mine = [n for n in mine if n not in skip]
@@ -849,6 +855,8 @@ def main():
         unmatched += [w for w in dict.fromkeys(g["wanted"]) if w not in g["matched"] and w not in unmatched]
     if credited_total:
         print(f"test-shard: {credited_total} credited test(s) not run")
+    if left_total:
+        print(f"test-shard: {left_total} test(s) left out by test groups")
     for w in unmatched:
         print(f"test-shard: name matched no test: {w}")
     print(f"test-shard: shard {shard} of {shards}: {ran_exes} executables, {kept_total} listed tests, "

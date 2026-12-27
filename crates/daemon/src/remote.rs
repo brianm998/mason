@@ -368,6 +368,9 @@ pub struct RunSpec {
     /// Tests the daemon already knows are green on this tree (`.mason/run.json` `skip`, read by
     /// scripts/test-shard.py): they are left out of every shard. Empty: none.
     pub skip: Vec<String>,
+    /// Tests the project's test groups leave out of this step (`.mason/run.json` `leave`, read by
+    /// scripts/test-shard.py): not run, and unlike `skip` counted as nothing.
+    pub leave: Vec<String>,
     /// What a shard's runner runs instead of `command`.
     pub shard_command: Option<String>,
     /// The lists name tests of the whole suite, not only of this narrowed run (#873): a shard
@@ -2105,6 +2108,20 @@ pub fn skip_env_value(kind: &str, names: &[String]) -> String {
     v
 }
 
+/// The tests a run's test groups leave out, one name per line (`.mason/run.json` `leave`).
+pub const LEAVE_TESTS_ENV: &str = "MASON_LEAVE_TESTS";
+
+/// Move the leave list out of a spec's env into `spec.leave`.
+pub fn take_leave(spec: &mut RunSpec) {
+    let Some(at) = spec.env.iter().position(|(k, _)| k == LEAVE_TESTS_ENV) else {
+        return;
+    };
+    let (_, v) = spec.env.remove(at);
+    if spec.shard_command.is_some() {
+        spec.leave = v.lines().map(str::to_string).collect();
+    }
+}
+
 /// Move the skip list out of a spec's env into `spec.skip`, when it was made for `kind`.
 pub fn take_skip(spec: &mut RunSpec, kind: &str) {
     let Some(at) = spec
@@ -2176,6 +2193,7 @@ pub fn run_json(spec: &RunSpec) -> String {
         "shard_lists": spec.shard_lists,
         "first": spec.first,
         "skip": spec.skip,
+        "leave": spec.leave,
         "shard_command": spec.shard_command,
     })
     .to_string()
@@ -8061,6 +8079,7 @@ pub fn spec_for(
         shard_lists: vec![],
         first: vec![],
         skip: vec![],
+        leave: vec![],
         shard_command: None,
         partial_lists: false,
         keep_delivered: false,
@@ -8942,6 +8961,7 @@ mod tests {
             shard_lists: vec![],
             first: vec![],
             skip: vec![],
+            leave: vec![],
             shard_command: None,
             partial_lists: false,
             keep_delivered: false,
@@ -13881,6 +13901,26 @@ mod tests {
                 headers: vec![],
                 body: String::new(),
             })
+        }
+    }
+
+    #[test]
+    fn the_leave_list_goes_to_run_json_under_its_own_key_for_a_sharded_run_only() {
+        for (shard_command, leave) in [
+            (Some("shard".to_string()), vec!["a::b", "c"]),
+            (None, vec![]),
+        ] {
+            let mut s = spec("x1");
+            s.shard_command = shard_command;
+            s.env
+                .push((LEAVE_TESTS_ENV.to_string(), "a::b\nc".to_string()));
+            take_leave(&mut s);
+            assert_eq!(s.leave, leave);
+            assert!(s.skip.is_empty(), "left out is not credited");
+            let v: serde_json::Value = serde_json::from_str(&run_json(&s)).unwrap();
+            assert_eq!(v["leave"], serde_json::json!(leave));
+            assert_eq!(v["skip"], serde_json::json!([]));
+            assert!(v["env"].get(LEAVE_TESTS_ENV).is_none());
         }
     }
 

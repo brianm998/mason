@@ -26,6 +26,7 @@ pub(super) fn record_test_times(who: &Who, suite: &str, host: &str, results: &Re
         .d
         .store
         .record_test_times(&who.project, suite, host, &times, now_ms());
+    crate::test_groups::refresh(&who.d, &who.project, suite, &results.untimed());
 }
 
 /// Record each test executable's own time from a finished cargo run's log, whole or narrowed
@@ -1806,6 +1807,55 @@ pub(super) fn record_evidence(
         who.task.map_or(0, |t| t.0 .0),
         run,
         &ev,
+        now_ms(),
+    );
+}
+
+/// The tests a finished local `run_check` of `suite` saw pass, kept under [`DEVELOP_KIND`] for
+/// the testing step's test groups. `tree` holds the worktree as the run saw it. Nothing else
+/// reads them, and a local red is not evidence: it only takes back an earlier pass of the name.
+#[allow(clippy::too_many_arguments)]
+pub(crate) fn record_develop_passes(
+    store: &mason_store::Store,
+    project: &str,
+    def: &Definition,
+    suite: &Suite,
+    task: u64,
+    tree: &str,
+    run: &str,
+    passed: bool,
+    log: &str,
+    env: &[(String, String)],
+    known: &[String],
+    cwd: &Path,
+) {
+    let ran = Ran {
+        code: if passed { 0 } else { 1 },
+        signal: 0,
+        output: log.to_string(),
+        stop: Stop::No,
+        timed_out: false,
+        stalled: None,
+        ran_ms: None,
+        narrowed: true,
+        resumed: None,
+        ran_on: Some(run.to_string()),
+        host: "local".to_string(),
+        step: None,
+    };
+    let j = judge_ran(suite, &ran, cwd);
+    let Some(ev) = evidence_of(suite, env, &ran, &j, known, false) else {
+        return;
+    };
+    let family = family_hash(def, suite);
+    let _ = store.drop_test_greens(project, &family, tree, DEVELOP_KIND, &ev.reds);
+    let _ = store.put_test_greens(
+        project,
+        &family,
+        tree,
+        DEVELOP_KIND,
+        &ev.greens,
+        task,
         now_ms(),
     );
 }
