@@ -1398,6 +1398,18 @@ pub fn happy_script() -> Value {
     json!({"steps": {"explore": [explore_turn()], "develop": [develop_turn()]}})
 }
 
+/// A path in the temporary directory that no other test has. The clock is no part of it: macOS
+/// counts whole microseconds, so two tests that started together shared one directory.
+pub fn outside_path(name: &str) -> PathBuf {
+    static NEXT: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+    let n = NEXT.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+    let path = std::env::temp_dir().join(format!("{name}-{}-{n}", std::process::id()));
+    // A process that had this id before may have left one.
+    let _ = std::fs::remove_dir_all(&path);
+    let _ = std::fs::remove_file(&path);
+    path
+}
+
 /// Like `happy_script`, but every task commits a file of its own (see `UNIQUE_COMMIT`),
 /// for tests where tasks run one after another.
 pub fn unique_script() -> Value {
