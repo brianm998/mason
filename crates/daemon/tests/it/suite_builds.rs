@@ -68,6 +68,20 @@ fn exists(p: &Path) -> bool {
     p.exists()
 }
 
+/// What the broker holds of `compile` and `test-suite`, once it reads `want` or the wait is
+/// over. A reading can be briefly high: a child that another test forked keeps a copy of a
+/// dropped slot lock until it execs, and a broker pass in that window counts the slot as held
+/// outside the queue. Each try takes a snapshot, whose pass lets such a holder go.
+fn holdings(d: &Arc<mason_daemon::Daemon>, want: (u32, u32)) -> (u32, u32) {
+    let mut got = (0, 0);
+    let _ = try_wait_for_exact("the holdings", 30, 20, || {
+        d.broker.snapshot();
+        got = (d.broker.used("compile"), d.broker.used("test-suite"));
+        got == want
+    });
+    got
+}
+
 #[test]
 fn a_build_holds_compile_and_the_run_holds_only_the_suites_own_uses() {
     let gates = tempfile::tempdir().unwrap();
@@ -117,29 +131,28 @@ uses = {{ test-suite = 1 }}
         false,
     );
     let (building, running) = (gates.path().join("building"), gates.path().join("running"));
-    wait_for("the build to start", 90, || exists(&building));
+    // The task's state, its logs and the broker, for a wait or a holding that fails.
+    let report = || describe_task(&d, t);
+    wait_for_reporting("the build to start", 90, || exists(&building), report);
     // Holdings, read from the broker: the build holds compile and nothing else.
-    assert_eq!(d.broker.used("compile"), 1, "the build holds compile");
-    assert_eq!(d.broker.used("test-suite"), 0, "and not the run's slot");
+    let (compile, suite) = holdings(&d, (1, 0));
+    assert_eq!(compile, 1, "the build holds compile\n{}", report());
+    assert_eq!(suite, 0, "and not the run's slot\n{}", report());
     std::fs::write(gates.path().join("go-build"), "").unwrap();
-    wait_for("the run to start", 90, || exists(&running));
-    assert_eq!(
-        d.broker.used("compile"),
-        0,
-        "compile was given back before the run"
-    );
-    assert_eq!(
-        d.broker.used("test-suite"),
-        1,
-        "the run holds the suite's own uses"
-    );
+    wait_for_reporting("the run to start", 90, || exists(&running), report);
+    let (compile, suite) = holdings(&d, (0, 1));
+    assert_eq!(compile, 0, "compile was given back before the run\n{}", report());
+    assert_eq!(suite, 1, "the run holds the suite's own uses\n{}", report());
     std::fs::write(gates.path().join("go-run"), "").unwrap();
-    wait_state(&d, t, State::Landed, 90);
+    let over = || matches!(state_of(&d, t), State::Landed | State::Failed | State::Canceled);
+    wait_for_reporting("the task to land", 90, over, report);
+    assert_eq!(state_of(&d, t), State::Landed, "{}", report());
     // The second suite has the same build command, so the tree was built once.
     let builds = std::fs::read_to_string(gates.path().join("builds")).unwrap();
     assert_eq!(builds.lines().count(), 1, "one build per tree: {builds}");
-    assert_eq!(d.broker.used("compile"), 0);
-    assert_eq!(d.broker.used("test-suite"), 0);
+    let (compile, suite) = holdings(&d, (0, 0));
+    assert_eq!(compile, 0, "{}", report());
+    assert_eq!(suite, 0, "{}", report());
 }
 
 fn two_suites(extra_binding: &str) -> String {
