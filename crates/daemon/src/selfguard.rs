@@ -427,13 +427,30 @@ pub fn set_protected_approval(
     // A submitted branch (`mason task submit`) is held for protected paths in any project.
     let submitted = crate::submit::is_submitted(d, task.0);
     let cfg = p.self_cfg.as_ref();
-    if cfg.is_none() && !submitted && !p.protect_minimal {
+    // A branch that changes a workflow needs a person's approval for GitHub to run its copy,
+    // whatever the project protects.
+    let workflows = || {
+        crate::remote::workflow_content_at(&p.path, &p.base_ref(), &p.branch(task.0))
+            .is_ok_and(|c| !c.is_empty())
+    };
+    if cfg.is_none() && !submitted && !p.protect_minimal && !workflows() {
         return Err((
             409,
             "this project has no protected files (no [self] section, and protect_minimal = false)"
                 .into(),
         ));
     }
+    // What a person approves of the workflows is the branch as it is committed now.
+    let branch = p.branch(task.0);
+    crate::submit::record_workflow_approval(
+        d,
+        task.0,
+        &p.path,
+        &p.base_ref(),
+        on.then_some(branch.as_str()),
+        who,
+    )
+    .map_err(|e| (500, e))?;
     d.store
         .set_protected_approval(task.0, on, who, now_ms())
         .map_err(|e| (500, e.to_string()))?;
@@ -1053,6 +1070,28 @@ pub fn approve(d: &Arc<Daemon>, task: TaskId, who: &str) -> Result<bool, (u16, S
             ));
         }
     }
+    let project = d
+        .world()
+        .ok()
+        .and_then(|w| w.tasks.get(&task).map(|t| t.project))
+        .and_then(|pid| d.project(pid));
+    if let Some(p) = project {
+        // Before the hold is released, so the run it releases is placed with the record there.
+        let rev = if hold.head.is_empty() {
+            p.branch(task.0)
+        } else {
+            hold.head.clone()
+        };
+        crate::submit::record_workflow_approval(
+            d,
+            task.0,
+            &p.path,
+            &p.base_ref(),
+            Some(&rev),
+            who,
+        )
+        .map_err(|e| (500, e))?;
+    }
     d.store
         .approve_hold(task.0, who, now_ms())
         .map_err(|e| (500, e.to_string()))?;
@@ -1224,6 +1263,32 @@ pub fn check_filing_as(d: &Daemon, pid: ProjectId, trust: TrustSource) -> Result
         return Ok(());
     };
     let u = usage(d, pid, cfg, now_ms());
+    check_as(&u.status, u.yours, cfg, trust)
+}
+
+/// Task override naming the step agent that filed a task with `POST /tasks`.
+pub const FILED_BY: &str = "filed.by";
+
+/// As `check_filing_as`, for a step agent's filing. Such a task waits for the owner's
+/// approval, but those still waiting count against `max_open` here, so that the cap holds.
+pub fn check_filing_agent(d: &Daemon, pid: ProjectId, trust: TrustSource) -> Result<(), String> {
+    let Some(p) = d.project(pid) else {
+        return Ok(());
+    };
+    let Some(cfg) = &p.self_cfg else {
+        return Ok(());
+    };
+    let mut u = usage(d, pid, cfg, now_ms());
+    let waiting = d.world().map_err(|e| e.to_string())?;
+    for t in waiting.tasks.values() {
+        if t.project != pid || t.state != State::Proposed {
+            continue;
+        }
+        let overrides = d.store.task_overrides(t.id.0).map_err(|e| e.to_string())?;
+        if overrides.iter().any(|(k, _)| k == FILED_BY) {
+            u.status.open += 1;
+        }
+    }
     check_as(&u.status, u.yours, cfg, trust)
 }
 

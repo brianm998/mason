@@ -1,54 +1,110 @@
 // SPDX-License-Identifier: GPL-3.0-or-later
 package mason.android.ui
 
+import androidx.compose.animation.core.animateFloatAsState
 import androidx.compose.foundation.clickable
 import androidx.compose.foundation.layout.*
+import androidx.compose.ui.graphics.graphicsLayer
 import androidx.compose.ui.platform.testTag
 import androidx.compose.foundation.lazy.LazyColumn
+import androidx.compose.foundation.lazy.LazyListState
+import androidx.compose.foundation.lazy.rememberLazyListState
 import androidx.compose.foundation.lazy.LazyRow
 import androidx.compose.foundation.lazy.items
 import androidx.compose.foundation.rememberScrollState
 import androidx.compose.foundation.verticalScroll
 import androidx.compose.material3.*
 import androidx.compose.runtime.*
+import androidx.compose.runtime.snapshots.Snapshot
 import androidx.compose.ui.Modifier
+import androidx.compose.ui.semantics.clearAndSetSemantics
 import androidx.compose.ui.semantics.contentDescription
 import androidx.compose.ui.semantics.semantics
+import androidx.compose.ui.semantics.text
+import androidx.compose.ui.text.AnnotatedString
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.unit.dp
 import mason.monitor.*
+import mason.monitor.ui.moveSpec
+import mason.monitor.ui.normalSpec
 import mason.v1.*
+
+/** One thing on the phone's first screen; [key] says what it is, not where it is. */
+sealed class PhoneSidebarItem(val key: String) {
+    data object Tiles : PhoneSidebarItem("tiles")
+    data class Link(val id: String, val title: String, val page: Page) : PhoneSidebarItem(id)
+    data class Header(val section: SidebarSection) : PhoneSidebarItem("h:${section.state}")
+    /** A task is in one section only, so its id is enough: a row that changes section moves. */
+    data class Row(val row: TaskRow) : PhoneSidebarItem("r:${row.id}")
+}
+
+/** The first screen's items in reading order (`PhoneLayout.sidebarOrder`, then the phone's own links). */
+fun phoneSidebarItems(model: MonitorModel): List<PhoneSidebarItem> = buildList {
+    for (block in PhoneLayout.sidebarOrder) when (block) {
+        PhoneBlock.Tiles -> add(PhoneSidebarItem.Tiles)
+        PhoneBlock.Home -> add(PhoneSidebarItem.Link("home", "Home", Page.Home))
+        PhoneBlock.Sections -> for (s in model.sidebar?.sections.orEmpty()) {
+            add(PhoneSidebarItem.Header(s))
+            if (model.isExpanded(s)) model.filteredRows(s).forEach { add(PhoneSidebarItem.Row(it)) }
+        }
+        PhoneBlock.Landing -> add(PhoneSidebarItem.Link("landing", "Landing", Page.Landing))
+        PhoneBlock.Usage -> add(PhoneSidebarItem.Link("usage", "LLM Providers", Page.Usage))
+    }
+    // Not in `PhoneLayout.sidebarOrder`, which the conformance items hold equal to the Swift core's.
+    add(PhoneSidebarItem.Link("releases", "Releases", Page.Releases))
+    add(PhoneSidebarItem.Link("projects", "Projects", Page.Projects))
+    add(PhoneSidebarItem.Link("timeline", "Timeline", Page.Timeline))
+}
 
 /** The sidebar, as the first screen: count tiles, Home, the state sections, Landing and Usage (`PhoneLayout.sidebarOrder`). */
 @Composable
 fun SidebarScreen(model: MonitorModel, push: (Page) -> Unit) {
-    val sections = model.sidebar?.sections.orEmpty()
-    LazyColumn(Modifier.fillMaxSize()) {
-        for (block in PhoneLayout.sidebarOrder) when (block) {
-            PhoneBlock.Tiles -> item(key = "tiles") {
-                LazyRow(Modifier.padding(12.dp), horizontalArrangement = Arrangement.spacedBy(8.dp)) {
-                    items(model.header?.counts.orEmpty(), key = { it.state }) { c -> Tile(model, c, push) }
+    val entries = phoneSidebarItems(model)
+    val keys = entries.map { it.key }
+    val search = model.search
+    val motion = LocalMotion.current
+    val moves = sidebarListAnimates(motion, search)
+    val state = rememberLazyListState()
+    // Another project, connection or search is another list: it starts with nothing to move or fade.
+    key(model.sidebarListEpoch()) {
+        HoldScroll(state, keys, search.isActive)
+        LazyColumn(Modifier.fillMaxSize(), state = state) {
+            items(entries, key = { it.key }) { e ->
+                val item = if (moves) {
+                    Modifier.animateItem(fadeInSpec = motion.normalSpec(), placementSpec = motion.moveSpec(), fadeOutSpec = motion.normalSpec())
+                } else Modifier
+                Column(item.fillMaxWidth()) {
+                    when (e) {
+                        PhoneSidebarItem.Tiles -> LazyRow(Modifier.padding(12.dp), horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+                            items(model.header?.counts.orEmpty(), key = { it.state }) { c -> Tile(model, c, push) }
+                        }
+                        is PhoneSidebarItem.Link -> NavRow(e.title) { push(e.page) }
+                        is PhoneSidebarItem.Header -> {
+                            val s = e.section
+                            SectionHeader("${s.title.ifEmpty { s.state }} (${model.countText(s)})", model.isExpanded(s)) { model.toggle(s) }
+                        }
+                        is PhoneSidebarItem.Row -> TaskRowItem(e.row, model.accountCount) { push(Page.Task(e.row.id)) }
+                    }
                 }
             }
-            PhoneBlock.Home -> item(key = "home") { NavRow("Home") { push(Page.Home) } }
-            PhoneBlock.Sections -> {
-                for (s in sections) {
-                    item(key = "h:${s.state}") {
-                        val open = model.isExpanded(s)
-                        SectionHeader("${s.title.ifEmpty { s.state }} (${model.countText(s)})", open) { model.toggle(s) }
-                    }
-                    if (model.isExpanded(s)) {
-                        items(model.filteredRows(s), key = { "r:${s.state}:${it.id}" }) { r -> TaskRowItem(r, model.accountCount) { push(Page.Task(r.id)) } }
-                    }
-                }
-            }
-            PhoneBlock.Landing -> item(key = "landing") { NavRow("Landing") { push(Page.Landing) } }
-            PhoneBlock.Usage -> item(key = "usage") { NavRow("LLM Providers") { push(Page.Usage) } }
         }
-        // Not in `PhoneLayout.sidebarOrder`, which the conformance items hold equal to the Swift core's.
-        item(key = "releases") { NavRow("Releases") { push(Page.Releases) } }
-        item(key = "projects") { NavRow("Projects") { push(Page.Projects) } }
-        item(key = "timeline") { NavRow("Timeline") { push(Page.Timeline) } }
+    }
+}
+
+/**
+ * Keeps the view where it is when the row at its top moves away, instead of following the row. To be composed
+ * before the list, so that it is in force when the new [keys] are first measured.
+ */
+@Composable
+private fun HoldScroll(state: LazyListState, keys: List<String>, searching: Boolean) {
+    val last = remember { arrayOf(keys) }
+    remember(keys) {
+        val before = last[0]
+        last[0] = keys
+        Snapshot.withoutReadObservation {
+            val i = state.firstVisibleItemIndex
+            if (!searching && rowMovedAway(before, keys, i)) state.requestScrollToItem(i, state.firstVisibleItemScrollOffset)
+        }
     }
 }
 
@@ -80,9 +136,21 @@ fun NavRow(label: String, onClick: () -> Unit) {
 @Composable
 private fun SectionHeader(text: String, open: Boolean, onClick: () -> Unit) {
     Row(Modifier.fillMaxWidth().clickable(onClick = onClick).padding(horizontal = 16.dp, vertical = 10.dp)) {
-        Text(if (open) "▾" else "▸", Modifier.padding(end = 8.dp))
+        Chevron(open, Modifier.padding(end = 8.dp))
         Text(text, style = MaterialTheme.typography.titleSmall, fontWeight = FontWeight.Bold)
     }
+}
+
+/** One chevron, turned down when the section is open; to a reader it is the two characters it always was. */
+@Composable
+private fun Chevron(open: Boolean, modifier: Modifier) {
+    val motion = LocalMotion.current
+    val target = chevronDegrees(open)
+    val turning = if (motion.normal == 0) null else animateFloatAsState(target, motion.normalSpec(), label = "chevron")
+    Text("▸", modifier
+        // Read in the draw phase: a turn does not recompose the row.
+        .graphicsLayer { rotationZ = turning?.value ?: target }
+        .clearAndSetSemantics { text = AnnotatedString(if (open) "▾" else "▸") })
 }
 
 @Composable
@@ -212,10 +280,18 @@ private fun HomeHosts(model: MonitorModel, home: HomeView, open: (Page) -> Unit)
                 Text(Hosts.title(h), Modifier.padding(horizontal = 16.dp), style = MaterialTheme.typography.titleSmall)
                 Text(Hosts.count(h), Modifier.padding(horizontal = 16.dp), style = MaterialTheme.typography.bodySmall, color = MaterialTheme.colorScheme.onSurfaceVariant)
                 val cards = Hosts.cards(h)
-                for (c in cards.tasks) {
-                    Column(Modifier.testTag("hosts:card:${h.name.ifEmpty { h.kind }}:${c.row.id}")) {
-                        TaskRowItem(c.row, model.accountCount) { open(Page.Task(c.row.id)) }
-                        for (r in c.runs) Text(Hosts.runLine(r, now), Modifier.padding(horizontal = 32.dp), style = MaterialTheme.typography.bodySmall)
+                // Keyed by host, so that a host's rows keep their state when the cards change places.
+                key(h.kind, h.name) {
+                    val shown = remember { RowMotion() }
+                    val keys = rowKeys(cards.tasks.map { it.row.id })
+                    shown.update(keys, model.project, model.homeFrom, LocalMotion.current)
+                    cards.tasks.forEachIndexed { i, c ->
+                        key(shown.generation, keys[i]) {
+                            Column(Modifier.movingRow(shown, keys[i]).testTag("hosts:card:${h.name.ifEmpty { h.kind }}:${c.row.id}")) {
+                                TaskRowItem(c.row, model.accountCount) { open(Page.Task(c.row.id)) }
+                                for (r in c.runs) Text(Hosts.runLine(r, now), Modifier.padding(horizontal = 32.dp), style = MaterialTheme.typography.bodySmall)
+                            }
+                        }
                     }
                 }
                 for (r in cards.other) Text(Hosts.runLine(r, now), Modifier.padding(horizontal = 16.dp, vertical = 2.dp), style = MaterialTheme.typography.bodySmall)
@@ -252,20 +328,27 @@ private fun SectionPage(model: MonitorModel, name: String, open: (Page) -> Unit)
             )
         }
     }
-    for (r in rows) {
-        TaskRowItem(r, model.accountCount) { open(Page.Task(r.id)) }
-        if (name == "landing") LandNowButton(model, LandNowTarget.Task(r.id), model.canAct && "land_now" in r.allowed_actions)
-        val progress = SectionPages.suiteProgress(r)
-        if (progress.isNotEmpty()) Text(progress, Modifier.padding(horizontal = 24.dp), style = MaterialTheme.typography.bodySmall)
+    val shown = remember(name) { RowMotion() }
+    val keys = rowKeys(rows.map { it.id })
+    shown.update(keys.takeIf { model.sidebar != null }, model.project, model.sidebarFrom, LocalMotion.current)
+    rows.forEachIndexed { i, r ->
+        key(name, shown.generation, keys[i]) {
+            Column(Modifier.movingRow(shown, keys[i])) {
+                TaskRowItem(r, model.accountCount) { open(Page.Task(r.id)) }
+                if (name == "landing") LandNowButton(model, LandNowTarget.Task(r.id), model.canAct && "land_now" in r.allowed_actions)
+                val progress = SectionPages.suiteProgress(r)
+                if (progress.isNotEmpty()) Text(progress, Modifier.padding(horizontal = 24.dp), style = MaterialTheme.typography.bodySmall)
+            }
+        }
     }
 }
 
-/** Land now on the landing queue: owner devices only, a one-line confirm, then the pending-command label. */
+/** Land now on the lists and the task page: owner devices only, a one-line confirm, then the pending-command label. */
 @Composable
-private fun LandNowButton(model: MonitorModel, target: LandNowTarget, shown: Boolean) {
+private fun LandNowButton(model: MonitorModel, target: LandNowTarget, shown: Boolean, modifier: Modifier = Modifier.padding(horizontal = 24.dp), busy: Boolean = false) {
     if (!shown) return
     val pending = model.landNowLabel(target)
-    OutlinedButton(onClick = { model.askLandNow(target) }, Modifier.padding(horizontal = 24.dp), enabled = pending == null) { Text(pending ?: "Land now") }
+    OutlinedButton(onClick = { model.askLandNow(target) }, modifier, enabled = pending == null && !busy) { Text(pending ?: "Land now") }
     if (model.landNowAsk == target) {
         AlertDialog(
             onDismissRequest = { model.cancelLandNow() },
@@ -492,7 +575,7 @@ private fun TaskActions(model: MonitorModel, row: TaskRow, failedPage: mason.mon
         } else if ("cancel" in row.allowed_actions) OutlinedButton(onClick = askCancel) { Text("Cancel") }
         model.actionError(row.id)?.let { Text(it, style = MaterialTheme.typography.bodySmall) }
         if ("skip_test" in row.allowed_actions) OutlinedButton(onClick = { model.skipTest(row.id, row.step) }, enabled = !model.isBusy(row.id)) { Text(model.pendingLabel(row.id, "skip_test") ?: "Skip testing") }
-        if ("land_now" in row.allowed_actions) OutlinedButton(onClick = { model.landNow(row.id) }, enabled = !model.isBusy(row.id)) { Text(model.pendingLabel(row.id, "land_now") ?: "Land now") }
+        LandNowButton(model, LandNowTarget.Task(row.id), "land_now" in row.allowed_actions, Modifier, model.isBusy(row.id))
     }
 }
 

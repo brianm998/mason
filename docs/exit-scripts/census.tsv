@@ -421,7 +421,7 @@ s2308.sh	cargo+text	-p mason-core --lib signatures_skip_a_failing_tests_captured
 s231.sh	text-lint	-	fetching the remote	n	n	-	calls repo gate: cargo check -q -p mason-daemon
 s2311.sh	e2e	-p mason-daemon --lib s2311_ 2>&1 | tee "$tmp/out" | grep -E 'test result|FAILED|panicked' || true	$tmp/out ;; ^test ${t} \.\.\. ok$	n	n	-	-
 s2312.sh	text-lint	-	"split-delta| ;; fn verify_split_delta ;; pub fn narrow_for_split_delta	n	n	-	-
-s2313.sh	e2e	-	public var kind: String ;; dash: holdDash ;; e.isHold ;; stripHoldDash	n	n	-	-
+s2313.sh	e2e	-	public var kind: String ;; dash: holdDash ;; case GraphEdgeKind.hold: return StrokeStyle(lineWidth: 1.5, dash: holdDash) ;; stripHoldDash	n	n	-	-
 s2314.sh	e2e	-	^data class ChatFollow( ;; fun historyDown( ;; chat-jump-latest ;; Key.DirectionDown ;; ^\[feature.chat-follow-history\] ;; ^compose = "done"	n	n	-	-
 s2315.sh	text-lint	-	val kind: String ;; dashPathEffect ;; dashPathEffect ;; holdEdgeKeepsItsKind	n	n	-	-
 s2318.sh	e2e	-	OwnerActionChecklist ;; feature.owner-action-checklist ;; func testOwnerAction	n	n	-	-
@@ -733,7 +733,7 @@ s494.sh	e2e	-	FAILED|tests completed|UnsatisfiedLinkError	n	n	-	-
 s495.sh	e2e	-	FAILED|tests completed	n	n	-	-
 s496.sh	e2e	-	FAILED|tests completed	n	n	-	-
 s502.sh	text-lint	-	syspolicyd_max_pct	n	n	-	-
-s51.sh	e2e	-	port $DEFAULT on 127.0.0.1 is taken by ;; pid $holder ;; --port ;; daemon.toml ;; does not pick another	y	n	-	-
+s51.sh	e2e	-	port $DEFAULT on 127.0.0.1 is taken by ;; pid $holder ;; --port ;; daemon.toml ;; does not pick another	y	n	-	sources scripts/lib
 s513.sh	e2e	-	adhoc_codesign ;; SIGN_APP=1	n	n	-	-
 s52.sh	e2e	-	1 of 1 agent steps in 24 h (1 of yours not counted) ;; 1 of 1 agent steps in 24 h (3 of yours not counted) ;; filing is blocked	y	n	-	-
 s521.sh	cargo+text	-p mason-daemon --test it -- --exact landing::a_batch_that_is_not_lint_clean_is_parked_with_the_lint_in_its_note landing	name   = "lint" ;; ^\[suite.lint\]	n	n	-	-
@@ -807,7 +807,7 @@ s669.sh	e2e	names" scripts/exit/s5.sh '#!/usr/bin/env bash\n# SPDX-License-Ident
 s671.sh	text-lint	-	ere=${pass//	n	n	-	-
 s672.sh	e2e	-	tileShowsCurrentTask ;; tileShowsCurrentTask ;; tileShowsCurrentTask ;; tileShowsCurrentTask	n	n	-	-
 s673.sh	e2e	-	\	n	n	-	-
-s675.sh	e2e	-p mason-daemon --test it --no-run >/dev/null 2>&1 || { echo "s675: build failed"; exit 1; } ;; -p mason-daemon --test it a_takeover_does_not_wait_for_a_batch_verifying_and_new_batches_go_on >"$out" 2>&1 & ;; -p mason-daemon --test it a_failed_takeover_lets_landing_resume >"$out" 2>&1 || { echo "s675: the second test (a_failed_	/deps/it-	y	n	-	-
+s675.sh	e2e	-p mason-daemon --test it --no-run >/dev/null 2>&1 || { echo "s675: build failed"; exit 1; } ;; -p mason-daemon --test it a_held_world_waits_to_be_killed >"$out" 2>&1 & ;; -p mason-daemon --test it a_failed_takeover_lets_landing_resume >"$out" 2>&1 || { echo "s675: the second test (a_failed_	/deps/it-	y	n	-	sources scripts/lib
 s677.sh	e2e	-	-	n	n	-	-
 s679.sh	wrapper	-	0620 ;; 0649 ;; 0630 ;; s627	n	n	-	-
 s68.sh	e2e	-	$1 ;; ^note ;; ^note  project plain: issues on acme/plain are not imported; see docs/self-hosting.md$ ;; issues on o/r ;; ^FAIL ;; plain.*issues ;; no tracker ;; nothing is imported from its issues until a \[tracker\] section is added to $root/c/projects/plain.toml	y	n	-	-
@@ -884,7 +884,7 @@ s816.sh	e2e	-	mode = "local" ;; runs on: GitHub (task choice)	y	n	-	-
 s819.sh	e2e	-p mason-daemon --test it placement_monitors	-	y	n	-	-
 s82.sh	e2e	-	-	y	n	-	-
 s83.sh	e2e	-	$dir ;; host lost .develop. \(.*\): host pid [0-9]+ gone at [0-9:]+, killed by signal 9, no exit record ;; --resume	y	n	-	-
-s84.sh	e2e	-	the step ran out of time	y	y:200	-	-
+s84.sh	e2e	-	the step ran out of time ;; the step ran out of time	y	y:200	-	-
 s840.sh	e2e	-	-	n	n	-	calls repo gate: bash scripts/check-exit-guards.sh
 s841.sh	e2e	-p mason-core	-	n	n	-	calls repo gate: bash scripts/check-pure.sh crates/core/src crates/engine/src crates/scheduler/sr
 s843.sh	e2e	-	-	n	n	-	-

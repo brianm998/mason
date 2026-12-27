@@ -23,6 +23,7 @@
 //! is added and `deny.toml` stays as it is. Only three named members are extracted, and only
 //! if they are regular files, because the zip is the runner's output and so untrusted.
 
+use crate::submit::BranchWorkflows;
 use crate::config::{ProjectCfg, RemoteCfg};
 use crate::daemon::{now_ms, Daemon};
 use mason_adapter_api::github_budget::{self, Priority};
@@ -244,25 +245,10 @@ pub fn remote_cfg(d: &Daemon, project: &str) -> Option<RemoteCfg> {
 /// The project whose repository `cwd` belongs to (a worktree of it), for a seam that is not
 /// told the project.
 pub fn project_of(d: &Daemon, cwd: &Path) -> Option<String> {
-    let key = |p: &Path| -> Option<PathBuf> {
-        let o = git::command_in(p)
-            .args(["rev-parse", "--git-common-dir"])
-            .current_dir(p)
-            .output()
-            .ok()
-            .filter(|o| o.status.success())?;
-        let t = String::from_utf8_lossy(&o.stdout).trim().to_string();
-        let full = if Path::new(&t).is_absolute() {
-            PathBuf::from(t)
-        } else {
-            p.join(t)
-        };
-        std::fs::canonicalize(&full).ok().or(Some(full))
-    };
-    let mine = key(cwd)?;
+    let mine = git::common_dir(cwd)?;
     d.projects()
         .values()
-        .find(|p| key(&p.path).as_ref() == Some(&mine))
+        .find(|p| git::common_dir(&p.path).as_ref() == Some(&mine))
         .map(|p| p.id.clone())
 }
 
@@ -516,7 +502,7 @@ pub struct Site {
     pub workflow: String,
     /// The branch's own changes to workflow files run, not the base's (a submitted branch whose
     /// protected changes the owner approved, decision 2019; see [`snapshot_with`]).
-    pub branch_workflows: bool,
+    pub branch_workflows: crate::submit::BranchWorkflows,
     pub pickup_timeout: Duration,
     pub fallback_local: bool,
     /// `favor-local` and `favor-remote` (#833): a run still unpicked after this long comes back
@@ -788,9 +774,11 @@ pub fn site_for_task(d: &Daemon, project: &str, cwd: &Path, task: Option<u64>) -
     Some(Site {
         cwd: cwd.to_path_buf(),
         remote,
-        base_ref,
+        base_ref: base_ref.clone(),
         workflow: r.workflow,
-        branch_workflows: task.is_some_and(|t| crate::submit::workflows_from_branch(d, t)),
+        branch_workflows: task.map_or_else(Default::default, |t| {
+            crate::submit::branch_workflows(d, t, cwd, &base_ref)
+        }),
         pickup_timeout: Duration::from_secs(r.pickup_timeout_s),
         // `favor-local` and `favor-remote` spill over to this machine after the pickup timeout
         // (s812), whether the task or project sets it or follows the global mode. Plain
@@ -2237,11 +2225,92 @@ pub fn snapshot(
     snapshot_with(wt, base_ref, workflow, false, run_json, message)
 }
 
+/// The `diff-tree --raw` lines of `.github/workflows` between `from` and `to`.
+const WORKFLOW_DIFF: [&str; 4] = ["diff-tree", "-r", "--no-renames", "--raw"];
+
+/// What a `diff-tree --raw` listing of the workflows holds, one line per file: `mode blob path`,
+/// or `D path`. The old side is left out, so a base that moved under the same files reads the same.
+fn workflow_lines(raw: &str) -> String {
+    let mut out = String::new();
+    for line in raw.lines() {
+        // ":100644 100644 <old> <new> M\t<path>"
+        let Some((meta, name)) = line.split_once('\t') else {
+            continue;
+        };
+        let f: Vec<&str> = meta.trim_start_matches(':').split_whitespace().collect();
+        let (Some(mode), Some(sha), Some(kind)) = (f.get(1), f.get(3), f.get(4)) else {
+            continue;
+        };
+        if kind.starts_with('D') {
+            out.push_str(&format!("D {name}\n"));
+        } else {
+            out.push_str(&format!("{mode} {sha} {name}\n"));
+        }
+    }
+    out
+}
+
+/// The workflow files the commit `rev` changes since its merge base with `base_ref`, as
+/// [`workflow_lines`]. Empty: none.
+pub(crate) fn workflow_content_at(repo: &Path, base_ref: &str, rev: &str) -> Result<String, String> {
+    let mb = git::run(repo, &["merge-base", base_ref, rev]).map_err(|e| e.to_string())?;
+    let mut args = WORKFLOW_DIFF.to_vec();
+    args.extend([mb.trim(), rev, "--", ".github/workflows"]);
+    let raw = git::run(repo, &args).map_err(|e| e.to_string())?;
+    Ok(workflow_lines(&raw))
+}
+
+/// [`workflow_content_at`] of what a snapshot of the worktree `wt` would hold, its uncommitted
+/// and untracked files included. The worktree and its index are not touched.
+pub(crate) fn workflow_content(wt: &Path, base_ref: &str) -> Result<String, String> {
+    with_temp_index(|index| {
+        let g = |args: &[&str]| git_in(wt, index, args, None);
+        g(&["read-tree", "HEAD"])?;
+        // `add` refuses a path that is neither on disk nor in the index.
+        if wt.join(".github/workflows").exists() {
+            g(&["add", "-A", "--", ".github/workflows"])?;
+        } else {
+            g(&[
+                "rm",
+                "-r",
+                "--cached",
+                "-q",
+                "--ignore-unmatch",
+                "--",
+                ".github/workflows",
+            ])?;
+        }
+        let tree = g(&["write-tree"])?;
+        let mb = g(&["merge-base", base_ref, "HEAD"])?;
+        let mut args = WORKFLOW_DIFF.to_vec();
+        args.extend([mb.as_str(), tree.as_str(), "--", ".github/workflows"]);
+        Ok(workflow_lines(&g(&args)?))
+    })
+}
+
+/// `f` with the path of an index file of its own, removed afterwards.
+fn with_temp_index<T>(f: impl FnOnce(&Path) -> Result<T, String>) -> Result<T, String> {
+    static N: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+    let tmp = std::env::temp_dir().join(format!(
+        "mason-snapshot-{}-{}-{}",
+        std::process::id(),
+        now_ms(),
+        N.fetch_add(1, std::sync::atomic::Ordering::SeqCst)
+    ));
+    std::fs::create_dir_all(&tmp).map_err(|e| e.to_string())?;
+    let r = f(&tmp.join("index"));
+    let _ = std::fs::remove_dir_all(&tmp);
+    r
+}
+
+/// Starts the refusal of a snapshot whose workflow files are not the ones approved.
+const WORKFLOWS_MOVED: &str = "the branch's workflow files changed since they were approved";
+
 /// [`snapshot`], and with `branch_workflows` the workflow files the branch itself changed
 /// (added, edited or deleted since its merge base with `base_ref`) are kept as the branch has
 /// them, so a workflow fix is proven by its own run. Every other workflow file is still the base
 /// branch's, and a kept one that runs on `mason/run/**` is refused like a base one. Only for a
-/// submitted branch whose protected changes the owner approved (decision 2019).
+/// task whose protected changes a person approved (decision 2019).
 pub fn snapshot_with(
     wt: &Path,
     base_ref: &str,
@@ -2254,7 +2323,11 @@ pub fn snapshot_with(
         wt,
         base_ref,
         workflow,
-        branch_workflows,
+        &if branch_workflows {
+            BranchWorkflows::Branch
+        } else {
+            BranchWorkflows::Base
+        },
         &[],
         run_json,
         message,
@@ -2269,28 +2342,19 @@ pub fn snapshot_gated(
     wt: &Path,
     base_ref: &str,
     workflow: Option<&str>,
-    branch_workflows: bool,
+    branch_workflows: &BranchWorkflows,
     gates: &[String],
     run_json: &str,
     message: &str,
 ) -> Result<String, String> {
-    static N: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
-    let tmp = std::env::temp_dir().join(format!(
-        "mason-snapshot-{}-{}-{}",
-        std::process::id(),
-        now_ms(),
-        N.fetch_add(1, std::sync::atomic::Ordering::SeqCst)
-    ));
-    std::fs::create_dir_all(&tmp).map_err(|e| e.to_string())?;
-    let index = tmp.join("index");
-    let r = (|| {
-        let g = |args: &[&str], stdin: Option<&[u8]>| git_in(wt, &index, args, stdin);
+    with_temp_index(|index| {
+        let g = |args: &[&str], stdin: Option<&[u8]>| git_in(wt, index, args, stdin);
         g(&["read-tree", "HEAD"], None)?;
         // Everything a local run would see: modified, deleted, new and untracked files (not the
         // ignored ones, which a local run's checkout does not carry either).
         g(&["add", "-A"], None)?;
         // What the branch has of workflows, before the base's replace them.
-        let branch_tree = if branch_workflows && workflow.is_some() {
+        let branch_tree = if *branch_workflows != BranchWorkflows::Base && workflow.is_some() {
             Some(g(&["write-tree"], None)?)
         } else {
             None
@@ -2419,6 +2483,13 @@ pub fn snapshot_gated(
                 ],
                 None,
             )?;
+            // The very listing that is kept below is the one checked against the approval.
+            if let BranchWorkflows::Approved(approved) = branch_workflows {
+                let now = workflow_lines(&changes);
+                if !now.is_empty() && now != *approved {
+                    return Err(format!("{WORKFLOWS_MOVED}; the run is placed again"));
+                }
+            }
             for line in changes.lines() {
                 // ":100644 100644 <old> <new> M\t<path>"
                 let Some((meta, name)) = line.split_once('\t') else {
@@ -2541,9 +2612,7 @@ pub fn snapshot_gated(
         }
         let tree = g(&["write-tree"], None)?;
         g(&["commit-tree", &tree, "-p", "HEAD", "-m", message], None)
-    })();
-    let _ = std::fs::remove_dir_all(&tmp);
-    r
+    })
 }
 
 // ---- the record -------------------------------------------------------------------------------
@@ -3791,13 +3860,13 @@ pub fn execute(
                 &site.cwd,
                 &site.base_ref,
                 Some(&site.workflow),
-                site.branch_workflows,
+                &site.branch_workflows,
                 &crate::gates::globs_of(&spec.env),
                 &run_json(spec),
                 &format!("mason run {} ({})", spec.id, spec.suite),
             )
             .map_err(|e| {
-                if e.contains("the base branch") {
+                if e.contains("the base branch") || e.starts_with(WORKFLOWS_MOVED) {
                     Fail::Environmental(e)
                 } else {
                     Fail::Error(format!("cannot snapshot the worktree: {e}"))
@@ -7995,6 +8064,15 @@ pub fn spec_for(
     }
 }
 
+/// A rerun watches no suite: its spec is still that suite's, for what the runner is told by name
+/// (the exit-scripts skips, the toolchains, the test executable limit). A named spec keeps its own.
+pub fn named_for(mut spec: RunSpec, suite: Option<&mason_testing::Suite>) -> RunSpec {
+    if spec.suite.is_empty() {
+        spec.suite = suite.map(|s| s.name.clone()).unwrap_or_default();
+    }
+    spec
+}
+
 /// The project's `[remote_runs] test_env` added to the run's environment; a name the run
 /// already sets keeps its own value.
 pub fn with_site_env(mut spec: RunSpec, site: &Site) -> RunSpec {
@@ -9361,7 +9439,7 @@ mod tests {
             remote: "origin".into(),
             base_ref: "origin/main".into(),
             workflow: "mason-run.yml".into(),
-            branch_workflows: false,
+            branch_workflows: Default::default(),
             pickup_timeout: Duration::from_secs(1200),
             fallback_local: fallback,
             spill_after: None,
@@ -9559,7 +9637,7 @@ mod tests {
             &r.wt,
             "origin/main",
             Some("mason-run.yml"),
-            false,
+            &BranchWorkflows::Base,
             &["scripts/*.sh".to_string()],
             "{}",
             "m",
@@ -9851,6 +9929,21 @@ mod tests {
                 let got = v["env"].get(k).and_then(|x| x.as_str());
                 assert_eq!(got, skip.then_some("1"), "{suite} {k}");
             }
+        }
+    }
+
+    #[test]
+    fn a_rerun_that_watches_no_suite_keeps_the_suites_skips() {
+        let cmd = "bash scripts/run-changed-exit-scripts.sh";
+        let suite = mason_testing::Suite::new("exit-scripts", cmd, mason_testing::ParserKind::Regex);
+        let limit = Duration::from_secs(60);
+        let sp = named_for(
+            spec_for("p", "r", None, "true", limit, &[], "ubuntu-latest", ""),
+            Some(&suite),
+        );
+        let v: serde_json::Value = serde_json::from_str(&run_json(&sp)).unwrap();
+        for k in ["MASON_SKIP_SWIFT", "MASON_SKIP_COMPOSE"] {
+            assert_eq!(v["env"][k], "1", "{k}");
         }
     }
 
@@ -13797,7 +13890,7 @@ mod tests {
             remote: "origin".into(),
             base_ref: "origin/main".into(),
             workflow: "mason-run.yml".into(),
-            branch_workflows: false,
+            branch_workflows: Default::default(),
             pickup_timeout: Duration::from_secs(1200),
             fallback_local: false,
             spill_after: None,

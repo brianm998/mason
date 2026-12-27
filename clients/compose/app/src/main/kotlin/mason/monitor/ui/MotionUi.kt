@@ -5,7 +5,6 @@ import androidx.compose.animation.core.Animatable
 import androidx.compose.animation.core.AnimationVector2D
 import androidx.compose.animation.core.FiniteAnimationSpec
 import androidx.compose.animation.core.Spring
-import androidx.compose.animation.core.VectorConverter
 import androidx.compose.animation.core.spring
 import androidx.compose.foundation.layout.offset
 import androidx.compose.runtime.Composable
@@ -42,7 +41,7 @@ internal fun MotionEnabled(content: @Composable () -> Unit) {
  */
 internal fun Modifier.animatePlacement(
     enabled: Boolean,
-    spec: FiniteAnimationSpec<IntOffset> = spring(stiffness = Spring.StiffnessMediumLow),
+    spec: FiniteAnimationSpec<IntOffset>,
 ): Modifier = composed {
     val scope = rememberCoroutineScope()
     val on by rememberUpdatedState(enabled)
@@ -68,3 +67,10 @@ private class PlacementAnimation {
     var last: IntOffset? = null
     var anim: Animatable<IntOffset, AnimationVector2D>? = null
 }
+
+/**
+ * [animatePlacement] with the desktop's spring. [enabled] is false for the dragged card, which
+ * follows the pointer.
+ */
+internal fun Modifier.animatePlacement(enabled: Boolean): Modifier =
+    animatePlacement(enabled, spring(stiffness = Spring.StiffnessMediumLow))

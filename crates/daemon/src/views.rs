@@ -2469,6 +2469,9 @@ impl<'a> Ctx<'a> {
                 max_size: cfg.as_ref().map_or(0, |c| c.max_size as u32),
                 window_s: cfg.as_ref().map_or(0, |c| c.window.as_secs()),
                 parallel: cfg.as_ref().map_or(0, |c| c.parallel as u32),
+                develop_red: crate::known_red_view::develop_red(self.d, self.w, *pid)
+                    .map(|r| r.line())
+                    .unwrap_or_default(),
                 ..Default::default()
             });
             modes.push(match cfg {
@@ -3425,7 +3428,14 @@ impl<'a> Ctx<'a> {
                 duration_ms: phases.get(i + 1).map_or(end, |n| n.at).saturating_sub(p.at),
             })
             .collect();
-        let red_tests = crate::batch_red_tests::read(&self.d.store, id);
+        let mut red_tests = crate::batch_red_tests::read(&self.d.store, id);
+        crate::known_red_view::annotate(
+            self.d,
+            &b.project,
+            id,
+            b.finished_at.is_none(),
+            &mut red_tests,
+        );
         let rows = self.d.store.batch_splits(id).unwrap_or_default();
         let frozen = self
             .d
@@ -3795,7 +3805,7 @@ impl<'a> Ctx<'a> {
                     Some(project)
                 };
                 let snaps = self.d.release_accounts();
-                Body::Releases(match one {
+                let mut view = match one {
                     Some(p) => {
                         crate::releases::view::project_releases(self.w, p, snaps.get(p), || {
                             crate::release_setup::open_progress(self.d, self.w, p).map(|o| o.1)
@@ -3817,7 +3827,10 @@ impl<'a> Ctx<'a> {
                             |n| crate::release_setup::open_progress(self.d, self.w, n).map(|o| o.1),
                         )
                     }
-                })
+                };
+                let warnings = self.d.release_cmds.lost.warnings(self.w);
+                crate::releases::view::add_warnings(&mut view, self.w, &warnings);
+                Body::Releases(view)
             }
             ViewKind::Release => {
                 let snap = self
