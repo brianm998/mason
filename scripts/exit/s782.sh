@@ -114,13 +114,13 @@ m schedule list | grep -qE 'next: (when )?quiet for' || fail "no next trigger"
 echo "== 3. a manual run starts one (same rule), and the list shows it running"
 said=$(m schedule run proj/full)
 echo "   $said"
-case "$said" in dispatched\ full.yml\ on\ main*"(manual)"*) ;; *) fail "not dispatched: $said" ;; esac
+grep -q '^proj/full finished after [^:]*: dispatched full\.yml on main (manual)' <<<"$said" || fail "not dispatched: $said"
 m schedule list | grep -q 'running now: ' || fail "the list does not show the full test running"
 m schedule list | grep 'last full test' | sed 's/^/   /'
 
 echo "== 4. a second manual run does not start another: the running one is followed"
 said=$(m schedule run proj/full)
 echo "   $said"
-case "$said" in dispatched*) fail "started a second: $said" ;; esac
+grep -q '^proj/full finished after [^:]*: following run 77' <<<"$said" || fail "started a second: $said"
 [ "$(wc -l < "$root/gh/dispatch.log" | tr -d ' ')" = 1 ] || fail "dispatched twice"
 echo "ok: the record shows, one rule decides, a running full test is not started twice"

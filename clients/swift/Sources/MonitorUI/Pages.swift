@@ -200,7 +200,7 @@ struct HomePage: View {
 
                 section("Landing", theme: theme, open: { model.go(.landing) }) {
                     TestingPauseBanners(model: model)
-                    HomeLandingPreview(model: model, compact: compact).testingPauseHost(model)
+                    HomeLandingPreview(model: model, compact: compact)
                     Button("Open landing queue ›") { model.go(.landing) }
                         .buttonStyle(.bordered)
                         .accessibilityIdentifier("home:open-landing")
@@ -440,7 +440,6 @@ struct TaskDetailPage: View {
             }
         }
         .releasePlanSheet(model)
-        .testingPauseHost(model)
         .safeAreaInset(edge: .bottom, spacing: 0) {
             if compact, let d = barDetail { phoneBar(d) }
         }
@@ -748,7 +747,6 @@ struct LandingPage: View {
                 content
             }
         }
-        .testingPauseHost(model)
     }
 
     private var content: some View {
@@ -1560,28 +1558,6 @@ struct PlacementControl: View {
     }
 }
 
-/// The Land now button of the landing queue: owner devices only (`shown`), one-line confirm,
-/// then the pending-command label ("Landing…", "Landing requested") until the queue changes.
-struct LandNowButton: View {
-    let model: MonitorModel
-    let target: LandNowTarget
-    let shown: Bool
-    @Environment(\.theme) private var theme
-
-    var body: some View {
-        if shown {
-            let pending = model.landNowLabel(target)
-            Button(pending ?? "Land now") { model.askLandNow(target) }
-                .disabled(pending != nil)
-                .accessibilityIdentifier("landnow:\(target.pendingKey.task)")
-                .alert(target.confirmText, isPresented: Binding(get: { model.landNowAsk == target }, set: { if !$0 { model.cancelLandNow() } })) {
-                    Button("Land now") { model.confirmLandNow() }
-                    Button("Cancel", role: .cancel) { model.cancelLandNow() }
-                }
-        }
-    }
-}
-
 /// The Close window button of the next planned group: owner devices only (`shown`), one-line
 /// confirm, then the pending label. It keeps the group's tests, which Land now skips.
 struct CloseWindowButton: View {
@@ -1957,7 +1933,6 @@ struct StageRows: View {
             if rows.isEmpty { Text("Nothing here.").font(theme.body()).foregroundStyle(theme.muted) }
             cards(rows, view: view)
         }
-        .testingPauseHost(model)
     }
 
     /// The cards: a grid of the size's width on a Mac, one fluid column of the screen's width on a phone.

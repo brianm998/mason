@@ -965,6 +965,14 @@ pub fn start(
     }
     let mut why: Vec<String> = vec![];
     let mut full_seen = false;
+    // A new job's output is fetched from the log's length: one an earlier run left under this
+    // id goes first, before any record a restart could follow it by.
+    match std::fs::remove_file(dir.join(format!("{}.log", spec.id))) {
+        Err(e) if e.kind() != std::io::ErrorKind::NotFound => {
+            return Err(Fail::Error(format!("cannot remove an earlier run's log: {e}")))
+        }
+        _ => {}
+    }
     'nodes: for c in &cands {
         // The record first: a daemon that dies from here on finds the run.
         let rec = Record {
