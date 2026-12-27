@@ -92,7 +92,10 @@ public final class MonitorModel {
     /// Which connection `taskGraph` came over (#3762): it changes with the first graph after a
     /// reconnect, which the graph places without motion.
     public private(set) var taskGraphEpoch: UInt64 = 0
-    @ObservationIgnored private var welcomes: UInt64 = 0
+    @ObservationIgnored private(set) var welcomes: UInt64 = 0
+    /// Which connection `landing` came over (#3771): it changes with the first landing view after
+    /// a reconnect, which the Landing page places without motion.
+    public private(set) var landingEpoch: UInt64 = 0
     /// Which connection `home` and `sidebar` came over (#3769): each changes with its first view
     /// after a reconnect, which the card grids place without motion.
     public private(set) var homeEpoch: UInt64 = 0
@@ -596,6 +599,10 @@ public final class MonitorModel {
     public private(set) var restarting: RestartNotice?
     /// The monitor's clock as of the last `pulse`, which the restart countdown reads.
     public private(set) var clock = Date()
+    /// The clock the loading states are measured by (task #4213).
+    @ObservationIgnored public var now: () -> Date
+    /// When each subscribed view that is not held was first asked for.
+    var awaitedSince: [AwaitedView: Date] = [:]
     /// This monitor's name when it asks to speak; one per launch.
     public let clientId = UUID().uuidString
     /// The selected project filter ("" is all projects). Everything the daemon computes for a
@@ -631,6 +638,8 @@ public final class MonitorModel {
         downloads = nil
         downloadsBy = "day"
         downloadsOther = false
+        awaitedSince = [:]
+        noteAwaited()
     }
     /// Called (on the main actor) when something new needs the owner and the monitor is not
     /// muted: a task asked a question, waits for approval, was proposed, or failed. The app
@@ -643,6 +652,8 @@ public final class MonitorModel {
     private var overrides: [String: Bool] = [:]
     /// Where the sidebar should scroll to (a tile was clicked).
     public var scrollTarget: String?
+    /// The click that set `scrollTarget` also opened a section, so its rows are still to be laid out.
+    @ObservationIgnored public private(set) var scrollTargetUnfolds = false
     public var lastResult: String?
     /// What the last Skip testing click did ("Skipped testing for 4 tasks", "Nothing to skip: ..."),
     /// kept apart from `lastResult` so the daemon's next ok result does not wipe it.
@@ -724,7 +735,9 @@ public final class MonitorModel {
     public static let scaleRange: ClosedRange<Double> = 0.8...2.4
     public static let scaleStep = 0.1
 
-    public init(preferences: Preferences = MemoryPreferences(), defaultTextScale: Double = 1.0) {
+    public init(preferences: Preferences = MemoryPreferences(), defaultTextScale: Double = 1.0,
+                now: @escaping () -> Date = { Date() }) {
+        self.now = now
         prefs = preferences
         disk = DiskModel(preferences: preferences)
         textScale = preferences.double(Keys.scale) ?? defaultTextScale
@@ -736,6 +749,7 @@ public final class MonitorModel {
         muteBox = box
         box.value = muted
         announcer.onSpokenChange = { [weak self] in self?.announcerSettingsChanged() }
+        noteAwaited()
     }
 
     /// Lets the announcer read `muted` without holding the model.
@@ -845,6 +859,7 @@ public final class MonitorModel {
             liveScroll = history.restore
             if page != .landing { landingFocus = nil }
         }
+        noteAwaited()
         subscribe?()
     }
 
@@ -1037,6 +1052,7 @@ public final class MonitorModel {
     /// that has tasks.
     public func reveal(state: String) {
         let secs = tileSections(state)
+        scrollTargetUnfolds = secs.contains { !isExpanded($0) }
         for s in secs where s.state != state { setExpanded(s.state, true) }
         setExpanded(state, true)
         showSidebar()
@@ -2129,6 +2145,7 @@ public final class MonitorModel {
         if let x = heldSidebar {
             heldSidebar = nil
             if sidebarEpoch != heldSidebarEpoch { sidebarEpoch = heldSidebarEpoch }
+            progress.note(ProgressStamp(welcome: heldSidebarEpoch, project: x.project))
             if sidebar != x {
                 sidebarListEpoch &+= 1
                 sidebar = x
@@ -2257,6 +2274,9 @@ public final class MonitorModel {
             anchor(daemonNow: w.nowMs)
             if isOwner != w.owner { isOwner = w.owner }
             chatReconnected()
+            // What is still missing is asked for again on this connection.
+            awaitedSince = [:]
+            noteAwaited()
             let why: String? = w.minProtocol > Self.protocolVersion
                 ? "This monitor speaks protocol \(Self.protocolVersion), but the daemon needs \(w.minProtocol) or newer. Update the monitor; until then it can only look."
                 : nil
@@ -2348,6 +2368,7 @@ public final class MonitorModel {
             if visible {
                 heldSidebar = nil
                 if sidebarEpoch != welcomes { sidebarEpoch = welcomes }
+                progress.note(ProgressStamp(welcome: welcomes, project: x.project))
                 if sidebar != x {
                     if firstList { sidebarListEpoch &+= 1 }
                     sidebar = x
@@ -2369,13 +2390,16 @@ public final class MonitorModel {
         case .taskDetail(let x)?:
             // A different task's page starts its log over; the same task's view carries the tail again.
             progress.resetDetail()
+            progress.detail.note(ProgressStamp(welcome: welcomes, project: project))
             if taskDetail != x { taskDetail = x }
             var lines = x.logTail.split(separator: "\n", omittingEmptySubsequences: false).map(String.init)
             if lines.last == "" { lines.removeLast() }
             lines = Array(lines.suffix(Self.logKeep))
             if liveLog != lines { liveLog = lines }
             settleAfterView()
-        case .landing(let x)?: if landing != x { landing = x }
+        case .landing(let x)?:
+            if landingEpoch != welcomes { landingEpoch = welcomes }
+            if landing != x { landing = x }
         case .landed(let x)?: if landed != x { landed = x }
         case .projects(let x)?:
             if projectCards != x { projectCards = x }
@@ -2405,6 +2429,7 @@ public final class MonitorModel {
         case .editor(let x)?: if editor != x { editor = x }
         default: break
         }
+        if !awaitedSince.isEmpty { noteArrived() }
     }
 
     static func settingsDone(_ id: String) -> String {

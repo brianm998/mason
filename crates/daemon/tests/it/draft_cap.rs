@@ -175,6 +175,7 @@ impl Rig {
             trigger: "test".into(),
             version: Some(version.into()),
             ci_override: None,
+            pinned: None,
         }
     }
 

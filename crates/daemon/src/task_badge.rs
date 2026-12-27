@@ -91,6 +91,12 @@ fn inputs(
             reason: "paused by you".into(),
             since_ms: state_since,
         });
+    } else if let Some(h) = crate::landing_hold::of(d, t.id) {
+        // Set before landing too, so the owner sees it from the start (task 4179).
+        i.held = Some(HeldIn {
+            reason: h.text(),
+            since_ms: h.since_ms,
+        });
     } else if step_wait && is_gate(&class) {
         i.held = Some(HeldIn {
             reason: gate_words(&class).into(),

@@ -102,7 +102,8 @@ struct TaskCard: View {
     @ViewBuilder private func inner(resting: [ProgressCell]) -> some View {
         if let model {
             LiveProgress(live: model.progress.entry(content.id), fallback: resting) { cells in
-                column(bar: GraphProgressBar(cells: cells, status: content.status))
+                column(bar: GraphProgressBar(cells: cells, status: content.status),
+                       context: ProgressMotionContext(task: content.id, stamp: model.progress.entry(content.id).stamp))
             }
         } else {
             column(bar: nil)
@@ -121,7 +122,7 @@ struct TaskCard: View {
     }
 
     /// Text on top, the bar block under it: one column, so no two lines share pixels.
-    private func column(bar: GraphProgressBar?) -> some View {
+    private func column(bar: GraphProgressBar?, context: ProgressMotionContext = .init()) -> some View {
         var c = content
         c.countText = bar?.countText ?? ""
         let fit = TaskCardLayout.fit(content: c, size: size, width: boxWidth, zoom: theme.scale)
@@ -136,7 +137,7 @@ struct TaskCard: View {
             .clipped()
             .foregroundStyle(theme.background)
             if let bar {
-                CardBarView(bar: bar, showCount: fit.showCount, theme: theme)
+                CardBarView(bar: bar, showCount: fit.showCount, theme: theme, context: context)
             } else {
                 Color.clear.frame(height: TaskCardLayout.barBlock(hasCount: false) * zoom)
             }
@@ -274,6 +275,7 @@ struct CardBarView: View {
     let bar: GraphProgressBar
     let showCount: Bool
     let theme: Theme
+    var context = ProgressMotionContext()
     private var zoom: CGFloat { CGFloat(theme.scale) }
 
     var body: some View {
@@ -283,20 +285,24 @@ struct CardBarView: View {
                     .frame(height: (TaskCardLayout.countLine * zoom), alignment: .topLeading)
             }
             HStack(spacing: GraphProgressBar.gap) {
-                ForEach(Array(bar.segments.enumerated()), id: \.offset) { _, seg in
-                    GeometryReader { geo in
-                        ZStack(alignment: .leading) {
-                            Rectangle().fill(theme.background.opacity(0.3))
-                            if seg.fraction > 0 {
+                ForEach(Array(bar.segments.enumerated()), id: \.offset) { i, seg in
+                    ProgressMotion(fraction: seg.fraction,
+                                   context: ProgressMotionContext(task: context.task, step: "\(i)/\(bar.segments.count)",
+                                                                  stamp: context.stamp)) { step in
+                        GeometryReader { geo in
+                            ZStack(alignment: .leading) {
+                                Rectangle().fill(theme.background.opacity(0.3))
+                                // Always drawn, one view for both kinds, so its width can grow.
                                 Rectangle().fill(theme.background.opacity(seg.kind == .typical ? 0.6 : 1))
                                     .frame(width: geo.size.width * CGFloat(seg.fraction))
-                            }
-                            ForEach(Array(seg.ticks.enumerated()), id: \.offset) { _, t in
-                                Rectangle().fill(theme.background.opacity(0.55)).frame(width: 0.5)
-                                    .offset(x: geo.size.width * CGFloat(t))
-                            }
-                            if let tip = seg.tip {
-                                GraphTipView(tip: tip, width: geo.size.width, theme: theme)
+                                    .animation(step.grow, value: seg.fraction)
+                                ForEach(Array(seg.ticks.enumerated()), id: \.offset) { _, t in
+                                    Rectangle().fill(theme.background.opacity(0.55)).frame(width: 0.5)
+                                        .offset(x: geo.size.width * CGFloat(t))
+                                }
+                                if let tip = seg.tip {
+                                    GraphTipView(tip: tip, width: geo.size.width, theme: theme, move: step.grow)
+                                }
                             }
                         }
                     }

@@ -34,7 +34,7 @@ pub use model::{
     ParserKind, Selection, Signature, Suite, Testing, When, WholeLater, CHECK_KINDS,
     IMPACT_BUDGET_TIERS, NEED_ENV,
 };
-pub use results::{Case, Results, Starved, Status};
+pub use results::{Broken, Case, Results, Starved, Status};
 pub use verdict::{
     classify, closing, judge, Closing, Evidence, Inputs, RedClass, SuiteOutcome, Verdict,
 };

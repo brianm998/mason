@@ -465,7 +465,7 @@ fn stuck_world() -> support::lw::W {
         &|_| {
             let status = "echo pending; echo 'running: trd (windows-2022)'; echo 'queued: 2'";
             format!(
-                "[ci]\nkind = \"command\"\ntrigger = \"echo $MASON_SHA\"\nstatus = \"{}\"\npoll_s = 1\ntimeout_s = 300\nstuck_after = \"1s\"\n",
+                "diagnose = true\n[ci]\nkind = \"command\"\ntrigger = \"echo $MASON_SHA\"\nstatus = \"{}\"\npoll_s = 1\ntimeout_s = 300\nstuck_after = \"1s\"\n",
                 q(status)
             )
         },
