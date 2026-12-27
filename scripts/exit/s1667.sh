@@ -11,6 +11,7 @@
 #     one is asked for, or one is a day old with changes.
 # Outcomes only, no timing assertions.
 set -euo pipefail
+. "$(dirname "${BASH_SOURCE[0]}")/../lib/e2e.sh"
 cd "$(git rev-parse --show-toplevel)"
 for t in \
   exitcov::tests::a_map_round_trips \

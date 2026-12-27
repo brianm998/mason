@@ -6,6 +6,7 @@
 #  2. The daemon is stopped and started again.
 #  3. `mason release setup open app` returns the same session, with its transcript.
 set -euo pipefail
+. "$(dirname "${BASH_SOURCE[0]}")/../lib/e2e.sh"
 cd "$(git rev-parse --show-toplevel)"
 root=$(mktemp -d /tmp/mason-s2103.XXXXXX); daemon=""
 cleanup() {
@@ -22,7 +23,7 @@ fail() { echo "FAILED: $*" >&2; m task list >&2 2>&1 || echo "(task list failed)
 start_daemon() {
   "$bin/masond" --port 0 --data-dir "$root/d" --config-dir "$root/c" --max-concurrent 1 --heartbeat-ms 100 --sweep-ms 3600000 --owner "$owner" 2>>"$root/masond.log" &
   daemon=$!
-  until m status >/dev/null 2>&1; do kill -0 "$daemon" || { cat "$root/masond.log" >&2; exit 1; }; sleep 0.1; done
+  daemon_wait "$daemon" "$root/masond.log" m status || exit 1
 }
 stop_daemon() { if [ -n "$daemon" ]; then kill "$daemon" 2>/dev/null || echo "(daemon already gone)" >&2; wait "$daemon" 2>/dev/null || echo "(daemon exited nonzero)" >&2; fi; daemon=""; }
 ci="git -c user.name=t -c user.email=t@t"

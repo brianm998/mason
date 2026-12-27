@@ -287,6 +287,28 @@ async fn lease_open(Shared(d): Shared<Arc<Daemon>>, Json(b): Json<Value>) -> Res
     // Who is really waiting (s552): `person` or any other origin (`agent`, `hook`, `task`,
     // `no-terminal`, ...). A request that names none is a person's, as before.
     let origin = b["origin"].as_str().map(str::to_string);
+    // A request made again after a restart (#3989) keeps its place, within the broker's bound.
+    let resume = &b["resume"];
+    let since = resume["lease"]
+        .as_u64()
+        .zip(resume["since_ms"].as_u64())
+        .and_then(|(old, since)| d.broker.resume_since(old, since));
+    // A repeat of it (the reply was lost) replaces the copy made before, whatever its time.
+    let arrival = crate::sched::Arrival {
+        since,
+        again_of: resume["lease"]
+            .as_u64()
+            .filter(|old| d.broker.earlier_boot(*old))
+            .unwrap_or(0),
+        pid,
+    };
+    // What the waiter needs to be made again after the next restart, and how long to wait.
+    let answer = json!({
+        "since_ms": since.unwrap_or_else(crate::daemon::now_ms),
+        "resumed": since.is_some(),
+        "serve_deadline_s": crate::update::UpdateCfg::load(&d.cfg.config_dir)
+            .map_or(crate::update::DEFAULT_SERVE_DEADLINE_S, |c| c.serve_deadline_s),
+    });
     // Another pipeline's work: ranked as pipeline work, never a person's, and
     // `task` is ignored (it names a MASON task).
     if let Some(name) = b["pipeline"].as_str() {
@@ -296,7 +318,12 @@ async fn lease_open(Shared(d): Shared<Arc<Daemon>>, Json(b): Json<Value>) -> Res
         let id = d
             .pool
             .run(move || {
-                let id = d2.broker.lease_open_outside(&label, &uses, &o);
+                let (id, replaced) = d2
+                    .broker
+                    .lease_open_outside_resumed(&label, &uses, &o, arrival);
+                if let Some(copy) = replaced {
+                    forget_uses(&d2, copy);
+                }
                 d2.broker.lease_set_pid(id, pid);
                 d2.broker.lease_set_origin(id, &shown);
                 remember_uses(&d2, id, uses);
@@ -304,7 +331,9 @@ async fn lease_open(Shared(d): Shared<Arc<Daemon>>, Json(b): Json<Value>) -> Res
             })
             .await
             .map_err(pool_err)?;
-        return Ok(Json(json!({"id": id})));
+        let mut answer = answer;
+        answer["id"] = json!(id);
+        return Ok(Json(answer));
     }
     let cmd = run_command(&b);
     let d2 = d.clone();
@@ -320,10 +349,18 @@ async fn lease_open(Shared(d): Shared<Arc<Daemon>>, Json(b): Json<Value>) -> Res
                     .ok()
                     .flatten()
             });
-            let opened =
-                d2.broker
-                    .lease_open_from(&label, &uses, standing, expected, origin.as_deref());
+            let opened = d2.broker.lease_open_resumed(
+                &label,
+                &uses,
+                standing,
+                expected,
+                origin.as_deref(),
+                arrival,
+            );
             let id = opened.id;
+            if let Some(copy) = opened.replaced {
+                forget_uses(&d2, copy);
+            }
             remember_uses(&d2, id, uses);
             d2.broker.lease_set_pid(id, pid);
             d2.broker.lease_set_origin(id, &shown);
@@ -337,11 +374,14 @@ async fn lease_open(Shared(d): Shared<Arc<Daemon>>, Json(b): Json<Value>) -> Res
         })
         .await
         .map_err(pool_err)?;
-    Ok(Json(json!({
-        "id": opened.id, "rank": opened.rank, "origin": b["origin"],
-        "converted": opened.converted,
-        "cont_after_s": th.cont_after_ms / 1000, "kill_after_s": th.kill_after_ms / 1000,
-    })))
+    let mut answer = answer;
+    answer["id"] = json!(opened.id);
+    answer["rank"] = json!(opened.rank);
+    answer["origin"] = b["origin"].clone();
+    answer["converted"] = json!(opened.converted);
+    answer["cont_after_s"] = json!(th.cont_after_ms / 1000);
+    answer["kill_after_s"] = json!(th.kill_after_ms / 1000);
+    Ok(Json(answer))
 }
 
 /// The processes of lease requests still waiting, for a `mason run` watching its own tree, and

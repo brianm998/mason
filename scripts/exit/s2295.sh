@@ -67,7 +67,7 @@ TOML
 "$bin/masond" --data-dir "$root/d" --config-dir "$root/c" --heartbeat-ms 100 --sweep-ms 3600000 \
   --introspect-ms 3600000 --owner "$owner" --port 0 2>>"$root/masond.log" &
 daemon=$!
-until m status >/dev/null 2>&1; do kill -0 "$daemon" || fail "masond exited"; sleep 0.1; done
+daemon_wait "$daemon" "$root/masond.log" m status || fail "masond exited"
 m pause --mode claims --for 2h >/dev/null
 
 # The start is 10:00 UTC today, or yesterday when today's is not yet 2 minutes past. Within

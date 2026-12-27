@@ -6,6 +6,7 @@
 # socket and the remote discovery, and receives a snapshot. Also: the Swift unit tests for attempt
 # order, fingerprint filtering, 401 and resume-on-foreground. macOS only (it builds the Swift package).
 set -euo pipefail
+. "$(dirname "${BASH_SOURCE[0]}")/../lib/e2e.sh"
 cd "$(git rev-parse --show-toplevel)"
 [ "$(uname)" = Darwin ] && [ -z "${MASON_SKIP_SWIFT:-}" ] || { echo "s456 SKIP: needs macOS for the Swift package"; exit 0; }
 root=$(mktemp -d /tmp/mason-s456.XXXXXX); daemon=""
@@ -18,7 +19,7 @@ bin=$PWD/target/debug
 mkdir -p "$root/c" "$root/d"
 "$bin/masond" --data-dir "$root/d" --config-dir "$root/c" --port 0 --lan --lan-port 0 2>"$root/masond.log" &
 daemon=$!
-until [ -s "$root/d/daemon.json" ]; do kill -0 "$daemon" 2>/dev/null || fail "masond did not start"; sleep 0.1; done
+daemon_wait "$daemon" "$root/masond.log" test -s "$root/d/daemon.json" || fail "masond did not start"
 field() { python3 -c 'import json,sys; print(json.load(sys.stdin)[sys.argv[1]])' "$1"; }
 port=$(field port < "$root/d/daemon.json")
 lan=$(field lan_port < "$root/d/daemon.json")

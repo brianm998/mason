@@ -15,6 +15,7 @@
 #   MASON_REAL_WEBHOOK_URL=url   optionally MASON_REAL_WEBHOOK_SECRET_FILE
 #   MASON_REAL_SPEECH=say        a program that speaks its last argument (say, espeak-ng, spd-say)
 set -euo pipefail
+. "$(dirname "${BASH_SOURCE[0]}")/../lib/e2e.sh"
 [ "${MASON_REAL_APPROVED:-}" = yes ] || { echo "refusing: set MASON_REAL_APPROVED=yes once you approve running this" >&2; exit 2; }
 cd "$(git rev-parse --show-toplevel)"
 root=$(mktemp -d /tmp/mason-s23r.XXXXXX); daemon=""
@@ -44,7 +45,7 @@ mkdir -p "$root/c"
 } > "$root/c/notify.toml"
 "$bin/masond" --data-dir "$root/d" --config-dir "$root/c" --port 0 --reload-ms 500 2>"$root/masond.log" &
 daemon=$!
-until m status >/dev/null 2>&1; do kill -0 "$daemon" || { cat "$root/masond.log" >&2; exit 1; }; sleep 0.2; done
+daemon_wait "$daemon" "$root/masond.log" m status || exit 1
 ran=0
 for ch in email push webhook; do
   case $ch in

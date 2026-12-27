@@ -4,6 +4,7 @@
 # A real masond. A task fails with no monitor present; `deliveries` in /notify shows nothing
 # played; a client then claims and is handed the failure; a repeat claim is handed nothing.
 set -euo pipefail
+. "$(dirname "${BASH_SOURCE[0]}")/../lib/e2e.sh"
 cd "$(git rev-parse --show-toplevel)"
 root=$(mktemp -d /tmp/mason-s114.XXXXXX); daemon=""
 cleanup() {

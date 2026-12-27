@@ -4,6 +4,7 @@
 # real provider, and prints them. Boots nothing and runs no suite. Not run in CI or by
 # run-exit-scripts.sh (it needs Xcode, the Android SDK or a device, and says what it sees).
 set -euo pipefail
+. "$(dirname "${BASH_SOURCE[0]}")/../lib/e2e.sh"
 cd "$(git rev-parse --show-toplevel)"
 root=$(mktemp -d /tmp/mason-s25-real.XXXXXX); daemon=""
 trap '[ -n "$daemon" ] && kill -9 "$daemon" 2>/dev/null; rm -rf "$root"' EXIT
@@ -22,7 +23,7 @@ printf '[targets]\nprovider = "system"\npoll_ms = 1000\n' > "$root/c/daemon.toml
 "$bin/masond" --port 0 --data-dir "$root/d" --config-dir "$root/c" 2>"$root/masond.log" &
 daemon=$!
 m() { "$bin/mason" --data-dir "$root/d" --config-dir "$root/c" "$@"; }
-until m status >/dev/null 2>&1; do kill -0 "$daemon" 2>/dev/null || { cat "$root/masond.log" >&2; exit 1; }; sleep 0.2; done
+daemon_wait "$daemon" "$root/masond.log" m status || exit 1
 sleep 3
 m targets list
 echo "(copy this output into docs/stages/s25.md under 'Manual run')"

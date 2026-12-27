@@ -16,6 +16,7 @@
 #      monitor raises "Daemon down" by itself, with a sound and a sentence unless muted.
 # Press Return to stop.
 set -euo pipefail
+. "$(dirname "${BASH_SOURCE[0]}")/../lib/e2e.sh"
 cd "$(git rev-parse --show-toplevel)"
 root=$(mktemp -d /tmp/mason-s23m.XXXXXX); daemon=""
 cleanup() { [ -n "$daemon" ] && kill -9 "$daemon" 2>/dev/null || true; rm -rf "$root"; }
@@ -33,7 +34,7 @@ after = "20s"
 TOML
 "$bin/masond" --data-dir "$root/d" --config-dir "$root/c" --port 0 --reload-ms 500 2>"$root/masond.log" &
 daemon=$!
-until m status >/dev/null 2>&1; do kill -0 "$daemon" || { cat "$root/masond.log" >&2; exit 1; }; sleep 0.2; done
+daemon_wait "$daemon" "$root/masond.log" m status || exit 1
 port=$(python3 -c "import json;print(json.load(open('$root/d/daemon.json'))['port'])")
 echo "masond is on port $port. Start a monitor with:  MasonMonitor --port $port   (or the Compose app with --port $port)"
 echo "Press Return to raise the first condition."; read -r _
