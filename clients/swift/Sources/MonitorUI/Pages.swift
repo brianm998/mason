@@ -1401,6 +1401,7 @@ struct HealthPage: View {
                     }
                 }
                 if let i = model.introspection {
+                    SlowViewsSection(lines: i.slowViews)
                     foldable("Findings") {
                         if i.findings.isEmpty {
                             MascotPicture(id: "all_clear", points: MasonTokens.sizeMascotStatus)
@@ -1431,6 +1432,20 @@ struct HealthPage: View {
         }
         // Once when the page appears, and again whenever the connection comes back while it is shown.
         .task(id: model.connected) { if model.connected { model.loadHealth() } }
+    }
+}
+
+/// The Health page's "Slow views": nothing while there are none.
+struct SlowViewsSection: View {
+    @Environment(\.theme) var theme
+    let lines: [String]
+
+    var body: some View {
+        if !lines.isEmpty {
+            section("Slow views", theme: theme) {
+                ForEach(Array(lines.enumerated()), id: \.offset) { Text($0.element).font(theme.small()) }
+            }
+        }
     }
 }
 

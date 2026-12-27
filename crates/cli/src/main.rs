@@ -3140,6 +3140,13 @@ fn main() {
                             println!("    {}", e.as_str().unwrap_or(""));
                         }
                     }
+                    let slow = r["slow_views"]["lines"].as_array();
+                    if let Some(slow) = slow.filter(|l| !l.is_empty()) {
+                        println!("Slow views:");
+                        for l in slow {
+                            println!("    {}", l.as_str().unwrap_or(""));
+                        }
+                    }
                     if let Some(s) = r["session"].as_u64() {
                         println!("health session #{s} is open (mason session show {s})");
                     }

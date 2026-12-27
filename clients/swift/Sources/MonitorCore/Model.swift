@@ -2692,6 +2692,8 @@ public struct IntrospectionSnapshot: Equatable, Sendable {
     }
     public var findings: [Finding] = []
     public var jobs: [Job] = []
+    /// The daemon's lines about views that were slow to arrive; empty while there are none.
+    public var slowViews: [String] = []
     public var triageOn = false
     public var triageWaiting = 0
     /// Lines of the digest, each a figure computed from recorded data.
@@ -2718,6 +2720,7 @@ public struct IntrospectionSnapshot: Equatable, Sendable {
                 status: $0["last_status"] as? String ?? ""
             )
         }
+        slowViews = (v["slow_views"] as? [String: Any])?["lines"] as? [String] ?? []
         let t = v["triage"] as? [String: Any] ?? [:]
         triageOn = t["enabled"] as? Bool ?? false
         triageWaiting = (t["queue"] as? [Any])?.count ?? 0

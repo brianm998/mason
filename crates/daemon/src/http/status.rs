@@ -261,6 +261,7 @@ async fn health(Shared(d): Shared<Arc<Daemon>>) -> Res {
         .run(move || {
             let mut v = crate::introspect::health(&d2);
             v["pipeline"] = crate::health::report_json(&d2, now_ms());
+            v["slow_views"] = d2.slow_views.json(now_ms());
             v
         })
         .await
