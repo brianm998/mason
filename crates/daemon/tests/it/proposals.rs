@@ -759,3 +759,85 @@ fn a_blocking_filing_the_weekly_cap_refuses_is_proposed_and_a_normal_one_is_held
     assert!(normal.contains("#H"), "held: {normal}");
     assert_eq!(d.store.held_proposals().unwrap().len(), 1);
 }
+
+/// MASON's project with its week spent, so every further normal filing is held.
+fn spent_week() -> P {
+    let p = setup(
+        "per_week = 1\n",
+        "[proposals]\nagent_normal = \"queued\"\n",
+        false,
+    );
+    let ev = format!("{MASON_FILE}:900 the one self-task of the week");
+    let c = pid(&p.w.d, CLIENT);
+    proposals::file(
+        &p.w.d,
+        &filing(p.client, c, "Spends the week", &ev, false),
+    )
+    .unwrap();
+    p
+}
+
+#[test]
+fn held_reports_join_by_the_file_they_name() {
+    let p = spent_week();
+    let d = &p.w.d;
+    let c = pid(d, CLIENT);
+    let other = emit_task(d, CLIENT, "another");
+    let ev = format!("{MASON_FILE}:100 a filter that matches nothing passes");
+    let e = proposals::file(d, &filing(p.client, c, "exact filter runs nothing", &ev, false))
+        .unwrap_err();
+    assert!(e.contains("#H") && e.contains("seen 1 time"), "{e}");
+    // Another title, a nearby line, and the file named only in the body.
+    let mut second = filing(
+        other,
+        c,
+        "green check without any test",
+        "it answered green and ran no test at all",
+        false,
+    );
+    second.body = format!("Read {MASON_FILE}:105.");
+    let e = proposals::file(d, &second).unwrap_err();
+    assert!(e.contains("seen 2 times"), "{e}");
+    // Far away in the same file is another defect.
+    let ev = format!("{MASON_FILE}:700 the queue never drains");
+    let e = proposals::file(d, &filing(other, c, "queue stays full", &ev, false)).unwrap_err();
+    assert!(e.contains("seen 1 time"), "{e}");
+    let held = d.store.held_proposals().unwrap();
+    assert_eq!(held.len(), 2);
+    assert_eq!(held[0].reporters, vec![p.client.0, other.0]);
+}
+
+#[test]
+fn a_defect_three_tasks_report_is_filed_once_as_proposed() {
+    let p = spent_week();
+    let d = &p.w.d;
+    let c = pid(d, CLIENT);
+    let ev = format!("{MASON_FILE}:100 a filter that matches nothing passes");
+    let n = task_count(d);
+    // One task reporting three times is one reporter.
+    for title in ["first words", "second saying", "third phrase"] {
+        proposals::file(d, &filing(p.client, c, title, &ev, false)).unwrap_err();
+    }
+    let second = emit_task(d, CLIENT, "second");
+    proposals::file(d, &filing(second, c, "fourth wording", &ev, false)).unwrap_err();
+    let third = emit_task(d, CLIENT, "third");
+    assert_eq!(task_count(d), n + 2, "only the two helper tasks");
+    let filed = proposals::file(d, &filing(third, c, "fifth account", &ev, false)).unwrap();
+    assert!(filed.proposed);
+    let task = d.world().unwrap().tasks[&filed.task].clone();
+    assert_eq!(task.state, State::Proposed);
+    assert_eq!(task.title, "first words");
+    let listed = format!(
+        "Reported by tasks #{}, #{}, #{}.",
+        p.client.0, second.0, third.0
+    );
+    assert!(task.body.contains(&listed), "{}", task.body);
+    let held = d.store.held_proposals().unwrap();
+    assert_eq!(held.len(), 1);
+    assert_eq!(held[0].filed_task, Some(filed.task.0));
+    // A fourth task is told where it went; nothing more is filed.
+    let fourth = emit_task(d, CLIENT, "fourth");
+    let e = proposals::file(d, &filing(fourth, c, "sixth telling", &ev, false)).unwrap_err();
+    assert!(e.contains(&format!("duplicate of #{}", filed.task.0)), "{e}");
+    assert_eq!(task_count(d), n + 4);
+}

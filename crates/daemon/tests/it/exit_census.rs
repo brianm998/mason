@@ -157,3 +157,71 @@ fn parse_refuses_a_short_row_and_an_empty_cell() {
     assert!(parse(&format!("{head}s1.sh\tdead\t-\t-\t-\t-\t\t-\n")).is_err());
     assert!(parse(&format!("{head}s1.sh\tdead\t-\t-\t-\t-\t-\t-\n")).is_ok());
 }
+
+/// Runs check-exit-census.sh over a scratch tree holding the scripts `(name, class)` and the
+/// allowed list; (exit ok, stdout, stderr).
+fn check_tree(scripts: &[(&str, &str)], allowed: &str) -> (bool, String, String) {
+    let dir = tempfile::tempdir().unwrap();
+    let exit = dir.path().join("scripts/exit");
+    let docs = dir.path().join("docs/exit-scripts");
+    std::fs::create_dir_all(&exit).unwrap();
+    std::fs::create_dir_all(&docs).unwrap();
+    let mut census = String::from("script\tclass\ta\tb\tc\td\te\tf\n");
+    for (name, class) in scripts {
+        std::fs::write(exit.join(name), "#!/usr/bin/env bash\n").unwrap();
+        census.push_str(&format!("{name}\t{class}\t-\t-\tn\tn\t-\t-\n"));
+    }
+    std::fs::write(docs.join("census.tsv"), census).unwrap();
+    std::fs::write(docs.join("not-e2e-allowed.txt"), allowed).unwrap();
+    let out = std::process::Command::new("bash")
+        .arg(root().join("scripts/check-exit-census.sh"))
+        .env("CENSUS_ROOT", dir.path())
+        .output()
+        .unwrap();
+    (
+        out.status.success(),
+        String::from_utf8_lossy(&out.stdout).into_owned(),
+        String::from_utf8_lossy(&out.stderr).into_owned(),
+    )
+}
+
+#[test]
+fn a_new_script_that_is_not_end_to_end_fails_on_its_own_line() {
+    for class in ["cargo-manifest", "text-lint"] {
+        let (ok, out, err) = check_tree(&[("s1.sh", "e2e"), ("s2.sh", class)], "# comment\n");
+        assert!(!ok, "{class}: {out}");
+        assert_eq!(
+            out,
+            "test exit_census_row::s1.sh ... ok\ntest exit_census_row::s2.sh ... FAILED\n"
+        );
+        assert!(err.contains(&format!("s2.sh has class \"{class}\"")), "{err}");
+        assert!(err.contains("docs/exit-scripts/lint.toml"), "{err}");
+    }
+}
+
+#[test]
+fn end_to_end_listed_real_and_manual_scripts_pass() {
+    let (ok, out, err) = check_tree(
+        &[
+            ("s1.sh", "e2e"),
+            ("s2.sh", "text-lint"),
+            ("s3-real.sh", "text-lint"),
+            ("s4-manual.sh", "cargo+text"),
+        ],
+        "s2.sh\n",
+    );
+    assert!(ok, "{out}{err}");
+    assert!(!out.contains("FAILED"), "{out}");
+}
+
+#[test]
+fn a_stale_entry_in_the_allowed_list_fails() {
+    // s1.sh became end-to-end; s9.sh is gone.
+    let (ok, out, err) = check_tree(&[("s1.sh", "e2e")], "s1.sh\ns9.sh\n");
+    assert!(!ok);
+    assert_eq!(
+        out,
+        "test exit_census_row::s1.sh ... FAILED\ntest exit_census_row::s9.sh ... FAILED\n"
+    );
+    assert!(err.contains("s1.sh is listed") && err.contains("s9.sh is listed"), "{err}");
+}

@@ -61,10 +61,15 @@ class PinningTrustManager(private val pinned: String) : X509TrustManager {
     override fun getAcceptedIssuers(): Array<X509Certificate> = emptyArray()
 }
 
+/** One address of a daemon. */
+data class Address(val host: String, val port: Int)
+
 /** A paired daemon: where it is, the certificate to expect, and our token. */
 data class PairedDaemon(
     val host: String, val port: Int, val fingerprint: String, val token: String, val role: String,
     val alternates: List<String> = emptyList(),
+    /** Where the last welcome came from; null before the first. */
+    val lastGood: Address? = null,
 ) {
     /** Every name, `host` first. */
     val hosts: List<String> get() = listOf(host) + alternates

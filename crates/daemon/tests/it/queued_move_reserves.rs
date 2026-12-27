@@ -205,6 +205,7 @@ fn follow_until(
         width: 0,
         first: vec![],
         skip: vec![],
+        leave: vec![],
     };
     let grant = Grant::borrowed(None, units_for("ubuntu-latest", 8));
     let end = clock.now_ms() + 20 * 60_000;
