@@ -29,6 +29,7 @@ use mason_engine::{reduce_in_place, ReduceError, Touched, World};
 use rusqlite::{
     params, Connection, OpenFlags, OptionalExtension, Transaction, TransactionBehavior,
 };
+use std::cell::Cell;
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::mpsc::{channel, Sender};
@@ -906,18 +907,75 @@ impl Shared {
     }
 }
 
-/// How many read connections the store keeps.
+/// How many read connections every thread shares.
 const READERS: usize = 3;
 
-/// A small pool of read-only connections, so reads wait only when all of them are busy.
+/// How many more are kept for interactive threads ([`mark_thread_interactive`]): one for each of
+/// the daemon's view threads, so a view never waits for a background read.
+const RESERVED_READERS: usize = 4;
+
+thread_local! {
+    static INTERACTIVE: Cell<bool> = const { Cell::new(false) };
+}
+
+/// Say that this thread does interactive work: its reads may use the reserved connections.
+pub fn mark_thread_interactive() {
+    INTERACTIVE.set(true);
+}
+
+/// Run background work on an interactive thread: while `f` runs, its reads use the shared
+/// connections only.
+pub fn in_background<T>(f: impl FnOnce() -> T) -> T {
+    struct Restore(bool);
+    impl Drop for Restore {
+        fn drop(&mut self) {
+            INTERACTIVE.set(self.0);
+        }
+    }
+    let _restore = Restore(INTERACTIVE.replace(false));
+    f()
+}
+
+/// One set of read connections, as `mason status` shows it.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct ReaderSet {
+    pub connections: usize,
+    pub in_use: usize,
+    /// Threads waiting for a connection. An interactive thread waits for either set and is
+    /// counted on the reserved one.
+    pub waiting: usize,
+}
+
+/// Both sets of read connections.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct ReaderStats {
+    pub shared: ReaderSet,
+    pub reserved: ReaderSet,
+}
+
+/// Read connections that are free, and who waits for one.
+#[derive(Default)]
+struct FreeReaders {
+    shared: Vec<Connection>,
+    reserved: Vec<Connection>,
+    background_waiting: usize,
+    interactive_waiting: usize,
+}
+
+/// A small pool of read-only connections in two sets, so reads wait only when all of those
+/// their thread may use are busy.
 struct ReaderPool {
-    free: Mutex<Vec<Connection>>,
-    cv: std::sync::Condvar,
+    free: Mutex<FreeReaders>,
+    /// Woken when a shared connection is returned.
+    background: std::sync::Condvar,
+    /// Woken when a connection of either set is returned.
+    interactive: std::sync::Condvar,
 }
 
 struct ReaderGuard<'a> {
     pool: &'a ReaderPool,
     conn: Option<Connection>,
+    reserved: bool,
 }
 
 impl std::ops::Deref for ReaderGuard<'_> {
@@ -930,46 +988,94 @@ impl std::ops::Deref for ReaderGuard<'_> {
 impl Drop for ReaderGuard<'_> {
     fn drop(&mut self) {
         if let Some(c) = self.conn.take() {
-            self.pool
-                .free
-                .lock()
-                .unwrap_or_else(|e| e.into_inner())
-                .push(c);
-            self.pool.cv.notify_one();
+            let mut g = self.pool.free.lock().unwrap_or_else(|e| e.into_inner());
+            if self.reserved {
+                g.reserved.push(c);
+            } else {
+                g.shared.push(c);
+                self.pool.background.notify_one();
+            }
+            self.pool.interactive.notify_one();
         }
     }
 }
 
+fn open_reader(path: &Path) -> Result<Connection, StoreError> {
+    let c = Connection::open_with_flags(
+        path,
+        OpenFlags::SQLITE_OPEN_READ_ONLY | OpenFlags::SQLITE_OPEN_NO_MUTEX,
+    )?;
+    c.pragma_update(None, "busy_timeout", 5000)?;
+    temp_in_memory(&c)?;
+    Ok(c)
+}
+
 impl ReaderPool {
-    fn open(path: &Path, n: usize) -> Result<ReaderPool, StoreError> {
-        let mut v = Vec::new();
-        for _ in 0..n {
-            let c = Connection::open_with_flags(
-                path,
-                OpenFlags::SQLITE_OPEN_READ_ONLY | OpenFlags::SQLITE_OPEN_NO_MUTEX,
-            )?;
-            c.pragma_update(None, "busy_timeout", 5000)?;
-            temp_in_memory(&c)?;
-            v.push(c);
-        }
+    fn open(path: &Path) -> Result<ReaderPool, StoreError> {
+        let set = |n| {
+            (0..n)
+                .map(|_| open_reader(path))
+                .collect::<Result<Vec<_>, _>>()
+        };
         Ok(ReaderPool {
-            free: Mutex::new(v),
-            cv: std::sync::Condvar::new(),
+            free: Mutex::new(FreeReaders {
+                shared: set(READERS)?,
+                reserved: set(RESERVED_READERS)?,
+                ..Default::default()
+            }),
+            background: std::sync::Condvar::new(),
+            interactive: std::sync::Condvar::new(),
         })
     }
 
     fn get(&self) -> ReaderGuard<'_> {
+        let interactive = INTERACTIVE.get();
         let mut g = self.free.lock().unwrap_or_else(|e| e.into_inner());
         loop {
-            if let Some(c) = g.pop() {
+            let reserved = interactive.then(|| g.reserved.pop()).flatten();
+            let from_reserved = reserved.is_some();
+            if let Some(c) = reserved.or_else(|| g.shared.pop()) {
                 return ReaderGuard {
                     pool: self,
                     conn: Some(c),
+                    reserved: from_reserved,
                 };
             }
-            g = self.cv.wait(g).unwrap_or_else(|e| e.into_inner());
+            g = if interactive {
+                g.interactive_waiting += 1;
+                let mut g = self.interactive.wait(g).unwrap_or_else(|e| e.into_inner());
+                g.interactive_waiting -= 1;
+                g
+            } else {
+                g.background_waiting += 1;
+                let mut g = self.background.wait(g).unwrap_or_else(|e| e.into_inner());
+                g.background_waiting -= 1;
+                g
+            };
         }
     }
+
+    fn stats(&self) -> ReaderStats {
+        let g = self.free.lock().unwrap_or_else(|e| e.into_inner());
+        ReaderStats {
+            shared: ReaderSet {
+                connections: READERS,
+                in_use: READERS - g.shared.len(),
+                waiting: g.background_waiting,
+            },
+            reserved: ReaderSet {
+                connections: RESERVED_READERS,
+                in_use: RESERVED_READERS - g.reserved.len(),
+                waiting: g.interactive_waiting,
+            },
+        }
+    }
+}
+
+/// Every shared read connection, held until this is dropped ([`Store::hold_shared_readers`]).
+#[doc(hidden)]
+pub struct HeldReaders<'a> {
+    _held: Vec<ReaderGuard<'a>>,
 }
 
 fn is_sqlite_full(e: &StoreError) -> bool {
@@ -1689,7 +1795,7 @@ impl Store {
             }
         };
         let newest = snapshot_if_due(&conn, &world, last, newest, every);
-        let reader = ReaderPool::open(&path, READERS)?;
+        let reader = ReaderPool::open(&path)?;
         shared.publish(&world);
         let (tx, rx) = channel();
         let writer = std::thread::Builder::new()
@@ -1884,6 +1990,20 @@ impl Store {
             .unwrap_or_else(|e| e.into_inner())
             .clone()
             .ok_or(StoreError::WriterGone)
+    }
+
+    /// How many read connections each set has, how many are in use and who waits.
+    pub fn reader_stats(&self) -> ReaderStats {
+        self.reader.stats()
+    }
+
+    /// Take every shared read connection, as long background reads would (tests). It waits for
+    /// those in use.
+    #[doc(hidden)]
+    pub fn hold_shared_readers(&self) -> HeldReaders<'_> {
+        HeldReaders {
+            _held: in_background(|| (0..READERS).map(|_| self.reader.get()).collect()),
+        }
     }
 
     /// Hold `n` read connections at once and run `f` (tests).
@@ -10153,8 +10273,11 @@ mod published_world_tests {
         const MEMORY: i64 = 2;
         let (_d, s) = open();
         assert_eq!(s.write(|c| Ok(temp_store(c))).unwrap(), MEMORY, "writer");
-        // Every reader of the pool, held at once so each is a different one.
-        let readers: Vec<_> = (0..READERS).map(|_| s.reader.get()).collect();
+        // Every reader of both sets, held at once so each is a different one.
+        mark_thread_interactive();
+        let readers: Vec<_> = (0..RESERVED_READERS + READERS)
+            .map(|_| s.reader.get())
+            .collect();
         for (i, c) in readers.iter().enumerate() {
             assert_eq!(temp_store(c), MEMORY, "reader {i}");
         }
