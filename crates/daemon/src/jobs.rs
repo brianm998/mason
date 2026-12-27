@@ -4136,7 +4136,8 @@ impl TestChecks {
                         if scope.packages.is_empty() {
                             return changed;
                         }
-                        // Packages the agent names run whole, beside what the change affects.
+                        // Packages the agent names run beside what the change affects: whole, but
+                        // only their unit targets in a `unit` check (#3855).
                         if !tests_mode {
                             return Ok(Narrow::Packages(scope.packages.clone()));
                         }
@@ -4144,8 +4145,10 @@ impl TestChecks {
                             Ok(Narrow::Targets(t)) => t,
                             _ => vec![],
                         };
-                        for p in &scope.packages {
-                            let own = format!("-p {p}");
+                        let pkgs = (kind == Some("unit"))
+                            .then(|| workspace_targets(&self.wt))
+                            .flatten();
+                        for own in named_package_groups(pkgs.as_deref(), &scope.packages) {
                             if !groups.contains(&own) {
                                 groups.push(own);
                             }
@@ -5383,6 +5386,47 @@ mod last_red_tests {
         save_last_red(d.path(), 1, 2, None);
         assert_eq!(load_last_red(d.path(), 1, 2), None);
     }
+}
+
+/// The workspace's packages and their targets in `wt`; `None` when cargo cannot say.
+fn workspace_targets(wt: &std::path::Path) -> Option<Vec<crate::affected::Pkg>> {
+    let out = std::process::Command::new("cargo")
+        .args([
+            "metadata",
+            "--no-deps",
+            "--format-version",
+            "1",
+            "--offline",
+        ])
+        .current_dir(wt)
+        .output()
+        .ok()
+        .filter(|o| o.status.success())?;
+    let meta = serde_json::from_slice(&out.stdout).ok()?;
+    crate::affected::packages(&meta, &std::fs::canonicalize(wt).ok()?)
+}
+
+/// The `cargo test` argument groups for the packages a check names. `unit_pkgs` is given for a
+/// `unit` check: each package then runs its unit targets only (`--lib`, or `--bins` without a
+/// library), since a plain `-p` also runs integration and doc tests. A package with neither, or
+/// one the list does not have, stays whole.
+fn named_package_groups(
+    unit_pkgs: Option<&[crate::affected::Pkg]>,
+    names: &[String],
+) -> Vec<String> {
+    names
+        .iter()
+        .flat_map(|name| {
+            let unit = unit_pkgs.map_or_else(Vec::new, |pkgs| {
+                crate::affected::own_unit_groups(pkgs, std::slice::from_ref(name), &[])
+            });
+            if unit.is_empty() {
+                vec![format!("-p {name}")]
+            } else {
+                unit
+            }
+        })
+        .collect()
 }
 
 /// What a check asked to run, in words: "full", "changed packages", "2 packages", "tests: a, b".
@@ -11379,6 +11423,40 @@ pub fn cleanup(d: &Arc<Daemon>, task: TaskId, delete_branch: bool) {
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn named_packages_run_only_their_unit_targets_in_a_unit_check() {
+        let pkg = |name: &str, lib: Option<&str>, bins: &[&str]| crate::affected::Pkg {
+            name: name.into(),
+            dir: format!("crates/{name}"),
+            deps: vec![],
+            lib: lib.map(String::from),
+            bins: bins.iter().map(|b| b.to_string()).collect(),
+            tests: vec![],
+        };
+        let pkgs = [
+            pkg("both", Some("both"), &["both"]),
+            pkg("tool", None, &["tool"]),
+            pkg("only-tests", None, &[]),
+        ];
+        let names: Vec<String> = ["tool", "both", "only-tests", "unknown"]
+            .map(String::from)
+            .into();
+        assert_eq!(
+            super::named_package_groups(Some(&pkgs), &names),
+            [
+                "-p tool --bins",
+                "-p both --lib",
+                "-p only-tests",
+                "-p unknown"
+            ]
+        );
+        // Any other check runs a named package whole.
+        assert_eq!(
+            super::named_package_groups(None, &names),
+            ["-p tool", "-p both", "-p only-tests", "-p unknown"]
+        );
+    }
+
     #[test]
     fn a_definition_model_of_the_preferred_provider_is_dropped_on_another_providers_account() {
         use mason_definition::layers::{Attr, Resolved, Source};
