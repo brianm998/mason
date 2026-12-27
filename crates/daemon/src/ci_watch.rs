@@ -679,16 +679,17 @@ fn save(d: &Daemon, project: &str, s: &Saved) {
     }
 }
 
-/// Whether five minutes have passed since the last look at CI runs for suite proof.
-fn ci_proof_due() -> bool {
-    use std::sync::atomic::{AtomicU64, Ordering};
-    static LAST: AtomicU64 = AtomicU64::new(0);
-    let now = now_ms();
-    let last = LAST.load(Ordering::SeqCst);
-    now.saturating_sub(last) >= 300_000
-        && LAST
-            .compare_exchange(last, now, Ordering::SeqCst, Ordering::SeqCst)
-            .is_ok()
+/// Whether five minutes have passed since the project's last look at CI runs for suite proof,
+/// which this then is. Each project has its own clock: with one for all, the first project of a
+/// pass took every turn.
+fn ci_proof_due(last: &mut BTreeMap<ProjectId, u64>, pid: ProjectId, now: u64) -> bool {
+    let due = last
+        .get(&pid)
+        .is_none_or(|at| now.saturating_sub(*at) >= 300_000);
+    if due {
+        last.insert(pid, now);
+    }
+    due
 }
 
 /// The commit the local base branch names: from the ref files, and from git only when they
@@ -704,6 +705,7 @@ fn base_sha(repo: &std::path::Path, base: &str) -> Result<String, mason_landing:
 /// `[watch.ci]` costs nothing (no call to the CI host).
 pub fn spawn(d: &Arc<Daemon>) {
     let memory = Arc::new(Memory::default());
+    let mut proof_at = BTreeMap::new();
     crate::bg::spawn_loop(d, "ci-watch", move |weak| {
         let Some(d) = weak.upgrade() else {
             return false;
@@ -730,7 +732,7 @@ pub fn spawn(d: &Arc<Daemon>) {
                 .iter()
                 .any(|s| !s.ci_jobs.is_empty())
                 && memory.wait_s().is_none()
-                && ci_proof_due()
+                && ci_proof_due(&mut proof_at, *pid, now_ms())
             {
                 if let Ok((gh, _)) = watched(p, "ci_jobs", &memory) {
                     crate::suites::record_ci_greens(&d, *pid, &gh);
@@ -2415,6 +2417,17 @@ pub fn view(d: &Daemon, pid: ProjectId) -> Value {
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn one_projects_look_at_ci_does_not_take_anothers_turn() {
+        use super::{ci_proof_due, ProjectId};
+        let mut last = std::collections::BTreeMap::new();
+        let (a, b) = (ProjectId(1), ProjectId(2));
+        assert!(ci_proof_due(&mut last, a, 1_000_000));
+        assert!(ci_proof_due(&mut last, b, 1_000_000));
+        assert!(!ci_proof_due(&mut last, a, 1_299_999));
+        assert!(ci_proof_due(&mut last, a, 1_300_000));
+    }
+
     use super::*;
 
     struct Fake(&'static str);

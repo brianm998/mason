@@ -163,6 +163,35 @@ fn a_step_waiting_for_a_full_github_pool_moves_to_the_node_when_it_has_room() {
     assert_eq!(seen[0]["where"], "node");
 }
 
+/// A move is remembered for the daemon that made it only. Every scratch world has a project
+/// `scratch` with tasks from 0, and one world's move sent another world's cargo suite to a node it
+/// did not have (`step_slot_idle` then waited 900 s for a line that never formed).
+#[test]
+fn a_move_in_one_daemon_places_nothing_in_another() {
+    let (_s, d) = world(ON);
+    let _other = hold(&d, "gha", 901);
+    let rx = ask(&d, 0, suite(None), &[("gha", 1)]);
+    queued(&d, 1);
+    d.nodes.seed(NID, "marmot", status(0, false));
+    d.broker
+        .set_pool_units(&mason_daemon::nodes::resource(NID), 2);
+    assert_eq!(mason_daemon::gha_hop::sweep(&d), 1);
+    let _lease = rx
+        .recv_timeout(Duration::from_secs(60))
+        .expect("granted the node's unit");
+    let at = |d: &Daemon| {
+        let p = mason_daemon::place::place_of(d, "scratch", Some(0), &suite(None), "suite");
+        matches!(p, mason_daemon::place::Place::Node { .. })
+    };
+    assert!(at(&d));
+    // A plain local world, as `step_slot_idle` has: a task's home host is not picked for it, so the
+    // remembered move is what decides.
+    let s2 = Scratch::new("true", happy_script());
+    s2.write_project("scratch", "true", "");
+    let other = s2.start();
+    assert!(!at(&other));
+}
+
 #[test]
 fn nothing_moves_when_nodes_prefer_github() {
     let (_s, d) = world("[nodes]\nenabled = true\nprefer = \"github\"\n");

@@ -22,6 +22,7 @@ use mason_protocol::{
 };
 use serde_json::{json, Value};
 use std::collections::HashMap;
+use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::Arc;
 use std::time::Duration;
 use tower::ServiceExt;
@@ -44,9 +45,10 @@ pub async fn handler(
     let principal = principal
         .map(|p| p.0)
         .unwrap_or(mason_core::access::Principal::OwnerLocal);
+    let revoked = d.lan.revoked.subscribe(); // SR-17
     ws.on_upgrade(move |sock| {
         let labelled_d = d.clone();
-        let fut = session(d, sock, peer, principal);
+        let fut = session(d, sock, peer, principal, revoked);
         crate::loop_label::labelled(labelled_d, "ws-session", fut)
     })
 }
@@ -198,12 +200,57 @@ fn decode(msg: &Message) -> Option<(Encoding, Result<ClientMessage, String>)> {
     }
 }
 
-/// The current views for a subscription, each stamped with the sequence
-/// number they were computed at.
-fn compute(d: &Daemon, sub: &Sub) -> (u64, Vec<View>) {
+/// The order to build a subscription's views in: the page's own, then the sidebar and header,
+/// then the rest. The monitors list the views every page shows first, so the list order does not
+/// name the page: its views are those outside that set. With none, Home counts as the page, and
+/// Releases (which every page asks for) goes ahead of it, being all the Releases page shows.
+fn build_order(views: &[ViewKind]) -> Vec<ViewKind> {
+    use ViewKind::{Header, Home, Releases, Sidebar, Usage};
+    let general = |k: ViewKind| matches!(k, Header | Sidebar | Home | Usage | Releases);
+    let has_page = views.iter().any(|k| !general(*k));
+    let mut ordered = views.to_vec();
+    // A stable sort: views of one rank keep the client's order.
+    ordered.sort_by_key(|k| match *k {
+        k if !general(k) => 0,
+        Releases if !has_page => 0,
+        Home if !has_page => 1,
+        Sidebar => 2,
+        Header => 3,
+        _ => 4,
+    });
+    ordered
+}
+
+/// Whether a view's content follows `Subscribe.project` and `projects`. A new kind is taken
+/// to, until it is listed here.
+fn project_scoped(kind: ViewKind) -> bool {
+    !matches!(
+        kind,
+        ViewKind::Usage
+            | ViewKind::TaskDetail
+            | ViewKind::CpuHistory
+            | ViewKind::DiskHistory
+            | ViewKind::Release
+            | ViewKind::Diagnosis
+            | ViewKind::Projects
+    )
+}
+
+/// Build a subscription's views in the order it lists them, handing each to `emit` with the
+/// sequence number they are computed at. It stops before the next view once `wanted` says no,
+/// or `emit` returns false.
+fn build_views(
+    d: &Daemon,
+    sub: &Sub,
+    wanted: impl Fn() -> bool,
+    mut emit: impl FnMut(u64, View) -> bool,
+) -> u64 {
     let seq = d.store.last_seq().unwrap_or(0);
+    if !wanted() {
+        return seq;
+    }
     let Ok(w) = d.world() else {
-        return (seq, vec![]);
+        return seq;
     };
     let mut ctx = Ctx::new(d, &w);
     ctx.row_bodies = sub.row_bodies;
@@ -216,20 +263,39 @@ fn compute(d: &Daemon, sub: &Sub) -> (u64, Vec<View>) {
     ctx.graph_expanded = sub.graph_expanded.clone();
     ctx.projects = sub.projects.clone();
     ctx.viewer_owner = sub.owner;
-    let views = sub
-        .views
-        .iter()
-        .filter_map(|k| {
-            ctx.view(
-                *k,
-                &sub.project,
-                sub.task,
-                &sub.editor_step,
-                sub.cpu_span_ms,
-                sub.disk_span_ms,
-            )
-        })
-        .collect();
+    for k in &sub.views {
+        if !wanted() {
+            break;
+        }
+        let view = ctx.view(
+            *k,
+            &sub.project,
+            sub.task,
+            &sub.editor_step,
+            sub.cpu_span_ms,
+            sub.disk_span_ms,
+        );
+        if let Some(v) = view {
+            if !emit(seq, v) {
+                break;
+            }
+        }
+    }
+    seq
+}
+
+/// The current views for a subscription, all at once.
+fn compute(d: &Daemon, sub: &Sub) -> (u64, Vec<View>) {
+    let mut views = vec![];
+    let seq = build_views(
+        d,
+        sub,
+        || true,
+        |_, v| {
+            views.push(v);
+            true
+        },
+    );
     (seq, views)
 }
 
@@ -251,15 +317,58 @@ fn records(d: &Daemon, after: u64, limit: usize) -> Vec<EventRecord> {
         .collect()
 }
 
+/// SR-17: `talk`, for as long as the session's device (if it has one) may stay connected.
 async fn session(
     d: Arc<Daemon>,
     mut sock: WebSocket,
+    peer: Option<crate::lan::Peer>,
+    principal: mason_core::access::Principal,
+    revoked: tokio::sync::broadcast::Receiver<u64>,
+) {
+    let Some(device) = peer.as_ref().map(|p| p.device) else {
+        return talk(d, &mut sock, peer, principal).await;
+    };
+    tokio::select! {
+        biased;
+        () = revocation(revoked, device) => {
+            let _ = within(WS_SEND_TIMEOUT, sock.send(Message::Close(None))).await;
+        }
+        () = talk(d, &mut sock, peer, principal) => {}
+    }
+}
+
+/// Returns when `device` may no longer be connected.
+async fn revocation(mut revoked: tokio::sync::broadcast::Receiver<u64>, device: u64) {
+    loop {
+        match revoked.recv().await {
+            Ok(id) if id != device => {}
+            // This device, or some were missed: it must prove its token again.
+            _ => return,
+        }
+    }
+}
+
+/// Whether the device's row still allows it. No answer from the store is a no.
+async fn device_is_live(d: &Arc<Daemon>, device: u64) -> bool {
+    let d2 = d.clone();
+    let live = d.pool.run(move || d2.store.device_is_live(device)).await;
+    matches!(live, Ok(Ok(true)))
+}
+
+async fn talk(
+    d: Arc<Daemon>,
+    sock: &mut WebSocket,
     peer: Option<crate::lan::Peer>,
     principal: mason_core::access::Principal,
 ) {
     // The first frame must be a hello, and decides the encoding.
     let first = tokio::time::timeout(Duration::from_secs(10), sock.recv()).await;
     let Ok(Some(Ok(msg))) = first else { return };
+    if let Some(p) = &peer {
+        if !device_is_live(&d, p.device).await {
+            return;
+        }
+    }
     let Some((enc, decoded)) = decode(&msg) else {
         return;
     };
@@ -270,7 +379,7 @@ async fn session(
         Ok(_) => {
             let _ = send(
                 &d,
-                &mut sock,
+                sock,
                 server(S::Error(Error {
                     message: "say hello first".into(),
                 })),
@@ -282,7 +391,7 @@ async fn session(
         Err(e) => {
             let _ = send(
                 &d,
-                &mut sock,
+                sock,
                 server(S::Error(Error {
                     message: format!("not a message: {e}"),
                 })),
@@ -315,8 +424,8 @@ async fn session(
             role: String::new(),
             now_ms: crate::daemon::now_ms(),
         };
-        let _ = send(&d, &mut sock, server(S::Welcome(welcome)), enc).await;
-        let _ = send(&d, &mut sock, server(S::Error(Error { message: msg })), enc).await;
+        let _ = send(&d, sock, server(S::Welcome(welcome)), enc).await;
+        let _ = send(&d, sock, server(S::Error(Error { message: msg })), enc).await;
         return;
     }
     // Note this client for the update plan's lockout warning; the note ends with the connection.
@@ -335,7 +444,6 @@ async fn session(
     let mut bus = d.bus.subscribe();
     let mut progress_bus = d.progress_bus.subscribe();
     let mut session_bus = d.session_bus.subscribe();
-    let mut revoked = d.lan.revoked.subscribe();
     let mut restart_bus = d.restart_bus.subscribe();
     let mut sub = Sub::default();
     if hello.commands_only {
@@ -375,7 +483,7 @@ async fn session(
     };
     let viewer_owner = welcome.owner;
     sub.owner = viewer_owner;
-    if !send(&d, &mut sock, server(S::Welcome(welcome)), enc).await {
+    if !send(&d, sock, server(S::Welcome(welcome)), enc).await {
         return;
     }
     let mut sent = last;
@@ -411,14 +519,7 @@ async fn session(
                 return;
             };
             sent = seq.max(last);
-            if !send(
-                &d,
-                &mut sock,
-                server(S::Snapshot(Snapshot { seq, views })),
-                enc,
-            )
-            .await
-            {
+            if !send(&d, sock, server(S::Snapshot(Snapshot { seq, views })), enc).await {
                 return;
             }
         }
@@ -433,10 +534,10 @@ async fn session(
             if let Some(l) = events.last() {
                 sent = sent.max(l.seq);
             }
-            if !send(&d, &mut sock, server(S::Events(Events { events })), enc).await {
+            if !send(&d, sock, server(S::Events(Events { events })), enc).await {
                 return;
             }
-            match push_views(&d, &mut sock, &sub, enc).await {
+            match push_views(&d, sock, &sub, enc).await {
                 Push::Closed => return,
                 Push::Busy => owed = true,
                 Push::Sent => {}
@@ -467,7 +568,8 @@ async fn session(
         ));
     }
     // At most one rebuild queued or running; a tick meanwhile only marks it dirty.
-    let mut gen: u64 = 0;
+    // `gen` counts subscriptions; a build for an older one stops at its next view.
+    let gen = Arc::new(AtomicU64::new(0));
     let mut pending = false;
     let mut dirty = false;
     let mut shown = Shown::default();
@@ -492,7 +594,11 @@ async fn session(
                 owed = false;
                 gap_wait = false;
                 last_rebuild = Some(tokio::time::Instant::now());
-                spawn_rebuild(&d, &out_tx, sub.clone(), sent, gen);
+                let ordered = Sub {
+                    views: build_order(&sub.views),
+                    ..sub.clone()
+                };
+                spawn_rebuild(&d, &out_tx, ordered, sent, &gen);
             }
         };
     }
@@ -523,43 +629,44 @@ async fn session(
             Some(o) = out_rx.recv() => {
                 match o {
                     Out::Result(r) => {
-                        if !send(&d, &mut sock, server(S::Result(r)), enc).await { return }
+                        if !send(&d, sock, server(S::Result(r)), enc).await { return }
                     }
-                    Out::Rebuilt { gen: g, res } => {
+                    Out::Events(events) => {
+                        sent = events.last().map_or(sent, |r| r.seq);
+                        if !send(&d, sock, server(S::Events(Events { events })), enc).await { return }
+                    }
+                    // Stale if the subscription has changed since it was built.
+                    Out::View { gen: g, seq, view } => {
+                        if g == gen.load(Ordering::SeqCst)
+                            && !send_views(&d, sock, seq, vec![*view], &mut shown, enc).await
+                        {
+                            return;
+                        }
+                    }
+                    Out::Rebuilt { gen: g, at, ok } => {
                         pending = false;
                         if let Some(t) = last_rebuild {
-                            last_gap = rebuild_gap(tokio::time::Instant::now().saturating_duration_since(t));
+                            last_gap = rebuild_gap(at.saturating_duration_since(t));
                         }
-                        match res {
-                            Err(()) => {
-                                owed = true;
-                                dirty = false;
-                            }
-                            Ok((events, seq, views)) => {
-                                if !events.is_empty() {
-                                    sent = events.last().map_or(sent, |r| r.seq);
-                                    if !send(&d, &mut sock, server(S::Events(Events { events })), enc).await { return }
-                                }
-                                if g == gen {
-                                    if !send_views(&d, &mut sock, seq, views, &mut shown, enc).await { return }
-                                } else {
-                                    // The subscription changed meanwhile: its views go out at once.
-                                    dirty = true;
-                                    last_rebuild = None;
-                                }
-                                if dirty {
-                                    rebuild!();
-                                }
-                            }
+                        if !ok {
+                            owed = true;
+                            dirty = false;
+                            continue;
+                        }
+                        if g != gen.load(Ordering::SeqCst) {
+                            // The subscription changed meanwhile: its views go out at once.
+                            dirty = true;
+                            last_rebuild = None;
+                        }
+                        if dirty {
+                            rebuild!();
                         }
                     }
-                    Out::First { gen: g, res } => {
-                        // The newly asked-for views, ahead of the rest; stale if the
-                        // subscription has changed since.
-                        if g == gen {
-                            if let Ok((_, seq, views)) = res {
-                                if !send_views(&d, &mut sock, seq, views, &mut shown, enc).await { return }
-                            }
+                    // The pool had no room for the newly asked-for views: they are owed, and a
+                    // rebuild brings them.
+                    Out::FirstRefused { gen: g } => {
+                        if g == gen.load(Ordering::SeqCst) {
+                            owed = true;
                         }
                     }
                 }
@@ -570,10 +677,10 @@ async fn session(
                 let Some((_, decoded)) = decode(&msg) else { continue };
                 match decoded {
                     Err(e) => {
-                        if !send(&d, &mut sock, server(S::Error(Error { message: format!("not a message: {e}") })), enc).await { return }
+                        if !send(&d, sock, server(S::Error(Error { message: format!("not a message: {e}") })), enc).await { return }
                     }
                     Ok(ClientMessage { body: Some(C::Ping(p)) }) => {
-                        if !send(&d, &mut sock, server(S::Pong(Pong { nonce: p.nonce })), enc).await { return }
+                        if !send(&d, sock, server(S::Pong(Pong { nonce: p.nonce })), enc).await { return }
                     }
                     Ok(ClientMessage { body: Some(C::Subscribe(s)) }) => {
                         let old = std::mem::replace(&mut sub, Sub {
@@ -595,11 +702,13 @@ async fn session(
                             session: s.session,
                             owner: viewer_owner,
                         });
-                        gen += 1;
-                        // What the client did not have (or what follows the task it
-                        // changed) goes first, on its own job.
-                        let first: Vec<ViewKind> = sub.views.iter().copied().filter(|k| {
+                        gen.fetch_add(1, Ordering::SeqCst);
+                        // What the client did not have (or what follows the task or project
+                        // it changed) goes first, on its own job.
+                        let moved = old.project != sub.project || old.projects != sub.projects;
+                        let first: Vec<ViewKind> = build_order(&sub.views).into_iter().filter(|k| {
                             !old.views.contains(k)
+                                || (moved && project_scoped(*k))
                                 || (*k == ViewKind::TaskDetail && old.task != sub.task)
                                 || (*k == ViewKind::Release && old.release != sub.release)
                                 || (*k == ViewKind::Diagnosis && old.diagnosis != sub.diagnosis)
@@ -614,11 +723,11 @@ async fn session(
                                 || (*k == ViewKind::DiskHistory && old.disk_span_ms != sub.disk_span_ms)
                         }).collect();
                         // A view asked for again, or for another project, goes out whole.
-                        if old.project != sub.project || old.projects != sub.projects || !first.is_empty() {
+                        if moved || !first.is_empty() {
                             shown.hash.clear();
                         }
                         if !first.is_empty() {
-                            spawn_first(&d, &out_tx, Sub { views: first, ..sub.clone() }, gen);
+                            spawn_first(&d, &out_tx, Sub { views: first, ..sub.clone() }, &gen);
                         }
                         // Then the rest, as one rebuild once any running one lands. A new
                         // subscription is not held back by the gap.
@@ -629,20 +738,8 @@ async fn session(
                         if cmd_tx.send(c).is_err() { return }
                     }
                     Ok(_) => {
-                        if !send(&d, &mut sock, server(S::Error(Error { message: "unexpected message".into() })), enc).await { return }
+                        if !send(&d, sock, server(S::Error(Error { message: "unexpected message".into() })), enc).await { return }
                     }
-                }
-            }
-            gone = revoked.recv() => {
-                use tokio::sync::broadcast::error::RecvError;
-                match (gone, &peer) {
-                    (Ok(id), Some(p)) if p.device == id => {
-                        let _ = sock.send(Message::Close(None)).await;
-                        return;
-                    }
-                    // Missed some: close, and the device must prove its token again.
-                    (Err(RecvError::Lagged(_)), Some(_)) => return,
-                    _ => {}
                 }
             }
             update = progress_bus.recv() => {
@@ -666,7 +763,7 @@ async fn session(
                 // A slow reader gets no progress for a while: the next one is whole.
                 if tokio::time::Instant::now() < skip_progress_until { continue }
                 let began = tokio::time::Instant::now();
-                if !send(&d, &mut sock, server(S::StepProgress(m)), enc).await { return }
+                if !send(&d, sock, server(S::StepProgress(m)), enc).await { return }
                 skip_progress_until = progress_pause(began, began.elapsed());
             }
             note = restart_bus.recv() => {
@@ -677,7 +774,7 @@ async fn session(
                     expected_back_ms: n.expected_back_ms as i64,
                     planned_downtime_ms: n.planned_downtime_ms as i64,
                 };
-                let ok = send(&d, &mut sock, server(S::Restarting(m)), enc).await;
+                let ok = send(&d, sock, server(S::Restarting(m)), enc).await;
                 // Counted either way, so the announcer does not wait for a session that is gone.
                 d.restart_acks.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
                 if !ok { return }
@@ -706,7 +803,7 @@ async fn session(
                     partial: u.partial.clone(),
                     working: u.working,
                 };
-                if !send(&d, &mut sock, server(S::SessionUpdate(m)), enc).await { return }
+                if !send(&d, sock, server(S::SessionUpdate(m)), enc).await { return }
             }
             tick = bus.recv() => {
                 match tick {
@@ -816,16 +913,44 @@ async fn on_view_pool<T: Send + 'static>(
 /// Something finished off the session loop.
 enum Out {
     Result(CommandResult),
-    /// Events since `sent` and the views, computed together on one job.
+    /// The events since `sent`, ahead of a rebuild's views.
+    Events(Vec<EventRecord>),
+    /// One view, as soon as it is built.
+    View {
+        gen: u64,
+        seq: u64,
+        view: Box<View>,
+    },
+    /// A rebuild ended at `at`; not `ok` if it never ran or was lost.
     Rebuilt {
         gen: u64,
-        res: Result<(Vec<EventRecord>, u64, Vec<View>), ()>,
+        at: tokio::time::Instant,
+        ok: bool,
     },
-    /// Only the views a subscription newly asked for.
-    First {
+    /// The newly asked-for views were never built.
+    FirstRefused {
         gen: u64,
-        res: Result<((), u64, Vec<View>), ()>,
     },
+}
+
+/// Build `sub`'s views on the pool thread, sending each as it is ready, until the session's
+/// subscription is no longer `gen` or the session is gone.
+fn stream_views(
+    d: &Daemon,
+    out: &tokio::sync::mpsc::UnboundedSender<Out>,
+    sub: &Sub,
+    gen: u64,
+    latest: &AtomicU64,
+) {
+    build_views(
+        d,
+        sub,
+        || latest.load(Ordering::SeqCst) == gen,
+        |seq, v| {
+            let view = Box::new(v);
+            out.send(Out::View { gen, seq, view }).is_ok()
+        },
+    );
 }
 
 fn spawn_rebuild(
@@ -833,42 +958,55 @@ fn spawn_rebuild(
     out: &tokio::sync::mpsc::UnboundedSender<Out>,
     sub: Sub,
     after: u64,
-    gen: u64,
+    latest: &Arc<AtomicU64>,
 ) {
-    let (d, out) = (d.clone(), out.clone());
+    let (d, out, latest) = (d.clone(), out.clone(), latest.clone());
+    let gen = latest.load(Ordering::SeqCst);
     let labelled_d = d.clone();
     let task = async move {
-        let d2 = d.clone();
-        let res = d
+        let (d2, out2) = (d.clone(), out.clone());
+        let ok = d
             .view_pool
             .run(move || {
+                // Events go out whatever the subscription has become.
                 let events = records(&d2, after, 1000);
-                let (seq, views) = compute(&d2, &sub);
-                (events, seq, views)
+                if !events.is_empty() {
+                    let _ = out2.send(Out::Events(events));
+                }
+                stream_views(&d2, &out2, &sub, gen, &latest);
             })
             .await
-            .map_err(|_| ());
-        let _ = out.send(Out::Rebuilt { gen, res });
+            .is_ok();
+        let at = tokio::time::Instant::now();
+        let _ = out.send(Out::Rebuilt { gen, at, ok });
     };
     tokio::spawn(crate::loop_label::labelled(labelled_d, "ws-rebuild", task));
 }
 
-fn spawn_first(d: &Arc<Daemon>, out: &tokio::sync::mpsc::UnboundedSender<Out>, sub: Sub, gen: u64) {
-    let (d, out) = (d.clone(), out.clone());
+fn spawn_first(
+    d: &Arc<Daemon>,
+    out: &tokio::sync::mpsc::UnboundedSender<Out>,
+    sub: Sub,
+    latest: &Arc<AtomicU64>,
+) {
+    let (d, out, latest) = (d.clone(), out.clone(), latest.clone());
+    let gen = latest.load(Ordering::SeqCst);
     let labelled_d = d.clone();
     let task = async move {
-        let d2 = d.clone();
+        let (d2, out2) = (d.clone(), out.clone());
         let res = d
             .view_pool
-            .run(move || {
-                let (seq, views) = compute(&d2, &sub);
-                ((), seq, views)
-            })
-            .await
-            .map_err(|_| ());
-        let _ = out.send(Out::First { gen, res });
+            .run(move || stream_views(&d2, &out2, &sub, gen, &latest))
+            .await;
+        if res.is_err() {
+            let _ = out.send(Out::FirstRefused { gen });
+        }
     };
-    tokio::spawn(crate::loop_label::labelled(labelled_d, "ws-first-view", task));
+    tokio::spawn(crate::loop_label::labelled(
+        labelled_d,
+        "ws-first-view",
+        task,
+    ));
 }
 
 type Kind = std::mem::Discriminant<mason_protocol::view::Body>;
@@ -952,7 +1090,7 @@ async fn push_views(d: &Arc<Daemon>, sock: &mut WebSocket, sub: &Sub, e: Encodin
             disk_span_ms: sub.disk_span_ms,
             row_bodies: sub.row_bodies,
             release: sub.release,
-                    diagnosis: sub.diagnosis.clone(),
+            diagnosis: sub.diagnosis.clone(),
             downloads_by: sub.downloads_by.clone(),
             downloads_other: sub.downloads_other,
             timeline_span_ms: sub.timeline_span_ms,
@@ -1508,6 +1646,51 @@ async fn dispatch(
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn the_page_is_built_first_then_the_sidebar_and_header() {
+        use ViewKind::*;
+        // What the monitors send: the general views, the page's, then Releases.
+        let sent = |page: &[ViewKind]| {
+            let mut v = vec![Header, Sidebar, Home, Usage];
+            v.extend_from_slice(page);
+            if !v.contains(&Releases) {
+                v.push(Releases);
+            }
+            v
+        };
+        let rest = [Home, Usage, Releases];
+        for page in [
+            &[TaskDetail][..],
+            &[Landing],
+            &[Landed],
+            &[Projects, Landing],
+            &[Timeline],
+            &[CpuHistory, DiskHistory],
+            &[Release],
+            &[Downloads],
+            &[Landing, CpuHistory, DiskHistory, TaskGraph],
+            &[TaskGraph],
+            &[Editor],
+            &[Diagnosis],
+        ] {
+            let want = [page, &[Sidebar, Header], &rest[..]].concat();
+            assert_eq!(build_order(&sent(page)), want, "{page:?}");
+        }
+        // Home with nothing of its own, and the Releases page: the same subscription.
+        assert_eq!(
+            build_order(&sent(&[])),
+            [Releases, Home, Sidebar, Header, Usage]
+        );
+        assert_eq!(
+            build_order(&[Header, Sidebar, Home]),
+            [Home, Sidebar, Header]
+        );
+        // A page this daemon does not know asks for nothing more than the general views; a
+        // hidden window for less.
+        assert_eq!(build_order(&[Header, Sidebar]), [Sidebar, Header]);
+        assert_eq!(build_order(&[]), []);
+    }
+
     #[test]
     fn a_rebuild_waits_for_the_gap_after_the_last_one() {
         let t0 = tokio::time::Instant::now();

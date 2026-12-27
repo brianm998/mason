@@ -149,6 +149,21 @@ impl Fx {
         out
     }
 
+    /// Wait until `tasks` cargo runs have started and the run beside each is in line for a slot.
+    /// A run beside that went first ends the wait at once: that order can never become this one.
+    fn wait_in_line(&self, tasks: usize) {
+        wait_poll("the cargo runs, and the runs beside in line", 180, || {
+            if self.count("exit-run") > 0 {
+                Poll::Never("a run beside had a slot before the cargo runs were let go".into())
+            } else if self.count("cargo-start") == tasks && self.slot_rows("waiting").len() == tasks
+            {
+                Poll::Done
+            } else {
+                Poll::Pending
+            }
+        });
+    }
+
     /// Let the cargo runs end, and wait for every exit-script run to be made.
     fn go(&self, tasks: usize) {
         std::fs::write(self.g.path().join("go"), "").unwrap();
@@ -162,9 +177,7 @@ impl Fx {
 fn with_one_slot_both_suites_of_a_step_run_one_after_the_other() {
     let fx = Fx::new(1, 1);
     fx.file("One");
-    wait_for("cargo running and the run beside in line", 180, || {
-        fx.count("cargo-start") == 1 && fx.slot_rows("waiting").len() == 1
-    });
+    fx.wait_in_line(1);
     // The view says that the slot's holder is itself waiting, and for what.
     let holders = fx.slot_rows("holders");
     assert_eq!(holders.len(), 1, "{holders:?}");
@@ -200,8 +213,6 @@ fn two_steps_sharing_two_slots_do_not_block_each_other() {
         || fx.report(&tasks),
     );
     drop(blocker);
-    wait_for("both cargo runs and both runs beside in line", 180, || {
-        fx.count("cargo-start") == 2 && fx.slot_rows("waiting").len() == 2
-    });
+    fx.wait_in_line(2);
     fx.go(2);
 }

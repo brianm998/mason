@@ -221,14 +221,19 @@ fn a_test_that_is_red_every_time_is_still_red_with_reruns() {
         "4",
         "each of the two rounds ran it twice"
     );
+    // Once red in CI with the task sent back after its second round (#4170), and nothing
+    // there said why: a round is counted from the earlier runs' outcomes, so print them.
+    let mut runs: Vec<_> = w.step_runs.values().filter(|r| r.task == t).collect();
+    runs.sort_by_key(|r| r.id.0);
     assert!(
         w.tasks[&t]
             .failure
             .as_deref()
             .unwrap_or("")
             .contains("red every time"),
-        "{:?}",
-        w.tasks[&t].failure
+        "{:?}\nstep runs: {runs:#?}\n{}",
+        w.tasks[&t].failure,
+        render_logs(&d, t.0)
     );
     assert!(
         !s.origin_log().contains(&"add hello".to_string()),
