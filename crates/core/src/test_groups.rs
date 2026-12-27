@@ -156,6 +156,42 @@ impl Groups {
             .collect()
     }
 
+    /// The time ranges `[from, to)` in ms whose reds are warnings; `None` as `to` is no end.
+    fn warn_ranges(&self) -> Vec<(u64, Option<u64>)> {
+        let mut out = vec![];
+        let mut from = 0;
+        for g in &self.0 {
+            let to = g.up_to_ms;
+            if g.on_red == OnRed::Warn {
+                out.push((from, to));
+            }
+            from = to.unwrap_or(from);
+        }
+        out
+    }
+
+    /// Whether going from `old` to `new` puts any run time under `warn` that was not under it:
+    /// this weakens a guard. A project without groups has no warning at all.
+    pub fn widens_warn(old: Option<&Groups>, new: Option<&Groups>) -> bool {
+        let had = old.map(Groups::warn_ranges).unwrap_or_default();
+        // Neighbouring warn groups are one range.
+        let mut merged: Vec<(u64, Option<u64>)> = vec![];
+        for (from, to) in had {
+            match merged.last_mut() {
+                Some(last) if last.1 == Some(from) => last.1 = to,
+                _ => merged.push((from, to)),
+            }
+        }
+        new.map(Groups::warn_ranges)
+            .unwrap_or_default()
+            .into_iter()
+            .any(|(from, to)| {
+                !merged
+                    .iter()
+                    .any(|(f, t)| *f <= from && t.is_none_or(|t| to.is_some_and(|to| to <= t)))
+            })
+    }
+
     /// The group of a test with this mean time. A test already in `prev` stays there unless its
     /// mean is more than 10% past that group's border; a `prev` that no longer exists is
     /// ignored. A mean equal to a border belongs to the longer group. `None` when the test is
@@ -231,6 +267,60 @@ mod tests {
         assert_eq!(of(&g, Some("fast"), 30_000.0), "slow");
         // A group that is gone is ignored.
         assert_eq!(of(&g, Some("tiny"), 1_050.0), "medium");
+    }
+
+    #[test]
+    fn only_a_wider_warn_range_is_a_weakening() {
+        use Step::*;
+        let build = |v: &[(&str, Option<u64>, bool)]| {
+            Groups::new(
+                v.iter()
+                    .map(|(n, up, warn)| Group {
+                        on_red: if *warn { OnRed::Warn } else { OnRed::Red },
+                        ..group(n, *up, &[Nightly])
+                    })
+                    .collect(),
+            )
+            .unwrap()
+        };
+        let widens = |a: &Groups, b: &Groups| Groups::widens_warn(Some(a), Some(b));
+        let base = build(&[
+            ("a", Some(1_000), false),
+            ("b", Some(20_000), false),
+            ("c", None, true),
+        ]);
+        // Lowering the border below the warn group, or raising it.
+        let lower = build(&[
+            ("a", Some(1_000), false),
+            ("b", Some(10_000), false),
+            ("c", None, true),
+        ]);
+        let higher = build(&[
+            ("a", Some(1_000), false),
+            ("b", Some(30_000), false),
+            ("c", None, true),
+        ]);
+        assert!(widens(&base, &lower));
+        assert!(!widens(&base, &higher));
+        assert!(!widens(&base, &base));
+        // Removing the group beside it widens it; adding one inside it does not.
+        let removed = build(&[("a", Some(1_000), false), ("c", None, true)]);
+        assert!(widens(&base, &removed));
+        assert!(!widens(&removed, &base));
+        // A warn group split in two covers the same times.
+        let split = build(&[
+            ("a", Some(1_000), false),
+            ("b", Some(20_000), false),
+            ("c", Some(60_000), true),
+            ("d", None, true),
+        ]);
+        assert!(!widens(&base, &split) && !widens(&split, &base));
+        // Removing the warn group beside another warn-free one.
+        let none = build(&[("a", Some(1_000), false), ("c", None, false)]);
+        assert!(!widens(&base, &none));
+        assert!(widens(&none, &base));
+        assert!(!Groups::widens_warn(Some(&base), None));
+        assert!(Groups::widens_warn(None, Some(&base)));
     }
 
     #[test]

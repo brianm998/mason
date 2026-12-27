@@ -119,9 +119,35 @@ fn groups_are_set_as_one_change_by_the_owner_and_on_red_needs_confirmation() {
         "test_groups.medium.up_to_s": null, "test_groups.medium.steps": null,
         "test_groups.fast.up_to_s": 5,
     });
-    let (code, v) = call(&d, "POST", "brian", false, json!({"set": drop}));
+    // Removing the group below the `warn` one widens the warning: confirmed like `on_red`.
+    let (code, v) = call(&d, "POST", "brian", false, json!({"set": drop.clone()}));
+    assert_eq!(code, 409, "{v}");
+    let (code, v) = call(&d, "POST", "brian", false, json!({"set": drop, "confirm": true}));
     assert_eq!(code, 200, "{v}");
     assert_eq!(test_groups::groups_of(&d, "scratch").unwrap().all().len(), 2);
+}
+
+#[test]
+fn a_change_that_puts_more_time_under_warn_needs_the_owner_and_a_confirmation() {
+    let (s, d) = world();
+    let body = json!({"set": three(), "confirm": true});
+    assert_eq!(call(&d, "POST", "brian", false, body).0, 200);
+    let lower = json!({"test_groups.medium.up_to_s": 10});
+    let before = file(&s);
+    for (who, paired) in [("guest", false), ("brian", true)] {
+        let body = json!({"set": lower.clone(), "confirm": true});
+        let (code, v) = call(&d, "POST", who, paired, body);
+        assert_eq!(code, 403, "{who}: {v}");
+    }
+    let (code, v) = call(&d, "POST", "brian", false, json!({"set": lower.clone()}));
+    assert_eq!(code, 409, "{v}");
+    assert_eq!(file(&s), before);
+    // Narrowing it needs none.
+    let higher = json!({"test_groups.medium.up_to_s": 40});
+    let (code, v) = call(&d, "POST", "brian", false, json!({"set": higher}));
+    assert_eq!(code, 200, "{v}");
+    let body = json!({"set": lower, "confirm": true});
+    assert_eq!(call(&d, "POST", "brian", false, body).0, 200);
 }
 
 #[test]
