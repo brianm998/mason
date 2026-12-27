@@ -5730,7 +5730,7 @@ mod tests {
     #[test]
     fn a_question_can_be_persisted_first_and_restored_later() {
         let kept = Arc::new(Mutex::new(Vec::<Option<Value>>::new()));
-        let c = ContractHandle::new(StepKind::Develop, Arc::new(NoChecks));
+        let c = ContractHandle::new(StepKind::Develop, Box::new(NoChecks));
         let k = kept.clone();
         c.set_on_ask(Box::new(move |card| k.lock().unwrap().push(card.cloned())));
         let r = c.call(
@@ -5743,13 +5743,13 @@ mod tests {
         assert_eq!(*kept.lock().unwrap(), vec![Some(card.clone())]);
 
         // A new controller starts from what was persisted.
-        let fresh = ContractHandle::new(StepKind::Develop, Arc::new(NoChecks));
+        let fresh = ContractHandle::new(StepKind::Develop, Box::new(NoChecks));
         fresh.restore_asked(card.clone());
         assert_eq!(fresh.state().asked, Some(card.clone()));
         assert!(!fresh.flag().is_set(), "a question is not a submission");
 
         // An accepted submission wins over a stored question.
-        let done = ContractHandle::new(StepKind::Develop, Arc::new(NoChecks));
+        let done = ContractHandle::new(StepKind::Develop, Box::new(NoChecks));
         done.restore_accepted("submit_change", json!({}));
         done.restore_asked(card);
         assert_eq!(done.state().asked, None);
