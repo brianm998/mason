@@ -45,6 +45,9 @@ pub struct Daemon {
     /// The release runner's owner commands: shared locks, the last attempt per train.
     pub release_cmds: crate::releases::commands::Service,
     pub store: Store,
+    /// Per step run and suite (`<id prefix>-<suite>`): how many reruns this process made, and
+    /// whether it looked for those of an earlier process.
+    pub(crate) reruns: Mutex<std::collections::HashMap<String, (u32, bool)>>,
     /// `known_red_max` of each project as the last pass read it (per daemon, not per process).
     pub(crate) known_red_max: Mutex<BTreeMap<String, usize>>,
     /// `ledger_rerun_grace` of each project as the last pass read it, in ms.
@@ -552,6 +555,7 @@ impl Daemon {
             demo_pos: Mutex::new(0),
             landing: Default::default(),
             release_cmds: Default::default(),
+            reruns: Default::default(),
             tracker: Default::default(),
             drafts: Default::default(),
             probes: Default::default(),

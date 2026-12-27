@@ -415,6 +415,9 @@ impl RunInfo {
             (true, true) => "skip list and selection",
             (true, false) => "skip list",
             (false, true) => "selection",
+            (false, false) if !old.sel.is_empty() && old.cmd != now.cmd => {
+                "the command around the selection"
+            }
             (false, false) => "other",
         }
     }
@@ -501,6 +504,24 @@ pub(super) fn plan_recovery(
     plan
 }
 
+/// The scripts or tests (space separated) that differ between two reruns' selections.
+fn selection_change(old: &str, now: &str) -> String {
+    let only = |a: &str, b: &str| -> Vec<String> {
+        let b: Vec<&str> = b.split(' ').collect();
+        a.split(' ')
+            .filter(|x| !x.is_empty() && !b.contains(x))
+            .map(str::to_string)
+            .collect()
+    };
+    let mut out = vec![];
+    for (word, list) in [("added", only(now, old)), ("left out", only(old, now))] {
+        if !list.is_empty() {
+            out.push(format!("{word} {}", list.join(" ")));
+        }
+    }
+    out.join("; ")
+}
+
 /// The progress line for what recovery did; none when there was nothing to say.
 pub(super) fn progress_text(plan: &Plan, suite: &str, changed: &str) -> Option<String> {
     if plan.attach.is_some() {
@@ -554,7 +575,14 @@ impl Wanted {
 /// the same tree whose command differs only in what the current one covers is kept: it is
 /// attached to, or its collected result is taken, and judged under the current command. The
 /// record keeps only that one.
-pub(super) fn recover_attempts(who: &Who, tag: &str, suite: &str, want: &Wanted) -> Recovered {
+pub(super) fn recover_attempts(
+    who: &Who,
+    tag: &str,
+    suite: &str,
+    want: &Wanted,
+    // Told each run of this tree before it is cancelled and its log removed.
+    salvage: &dyn Fn(&Attempt),
+) -> Recovered {
     let path = attempts_file(who, tag, suite);
     let all = read_attempts(&path);
     if all.is_empty() {
@@ -576,6 +604,11 @@ pub(super) fn recover_attempts(who: &Who, tag: &str, suite: &str, want: &Wanted)
             .iter()
             .find(|a| &a.id == id)
             .is_some_and(|a| !want.tree.is_empty() && a.tree == want.tree);
+        if same_tree {
+            if let Some(a) = all.iter().find(|a| &a.id == id) {
+                salvage(a);
+            }
+        }
         let why = if all.iter().find(|a| &a.id == id).is_some_and(|a| a.key == want.key) {
             "a newer attempt replaced it".to_string()
         } else if same_tree {
@@ -586,7 +619,11 @@ pub(super) fn recover_attempts(who: &Who, tag: &str, suite: &str, want: &Wanted)
         } else {
             "another tree".to_string()
         };
-        tracing::info!(%id, new = %want.key, %why, "not reusing an earlier run");
+        let selected = match read_info(who, id) {
+            Some(old) if tag == "r" => selection_change(&old.sel, &want.info.sel),
+            _ => String::new(),
+        };
+        tracing::info!(%id, new = %want.key, %why, %selected, "not reusing an earlier run");
         crate::remote::cancel_record(
             &who.d,
             &who.log_dir.join(format!("{id}.remote")),
@@ -642,6 +679,7 @@ pub(super) fn forget_attempts(who: &Who, suite: &str) {
         }
         let _ = std::fs::remove_file(path);
     }
+    super::kept::forget(who, suite);
 }
 
 /// One run as the restart decision sees it (see [`restart_decision`]).
@@ -2594,55 +2632,64 @@ pub(super) fn rerun_failing(
     attempt: u32,
     dev: Option<&Dev>,
 ) -> Rerun {
-    let cmd = crate::jobs::pty_wrap(
-        suite.pty,
-        &lifecycle::with_device(&rerun_command(suite, failures, false), dev_id(dev)),
-    );
+    let by_script = is_exit_runner(suite) && exit_rerun_command(suite, failures).is_some();
+    // A task step's script verdicts outlive a restart (#4146).
+    let keeps = by_script && who.task.is_some();
+    // Which of this step's reruns of the suite this is, and whether an earlier one of this
+    // process already looked for what an earlier process started: a later one (after a retry)
+    // is a new run.
+    let name = format!("{}-{}", who.id_prefix, suite.name);
+    let (pass, looked) = {
+        let mut m = who.d.reruns.lock().unwrap_or_else(|e| e.into_inner());
+        let e = m.entry(name.clone()).or_default();
+        let now = *e;
+        e.0 += 1;
+        now
+    };
     // A rerun's command is made of the named failures: a run of another command is not taken over.
-    let want = Wanted::new(
-        cwd,
-        RunInfo {
-            cmd: cmd.clone(),
-            ..Default::default()
-        },
-        false,
-    );
-    // Only the first rung of this suite in this process looks for what an earlier process
-    // started; a later one (after a retry) is a new run.
-    static LOOKED: Mutex<Vec<String>> = Mutex::new(Vec::new());
-    let first_here = {
-        let mut l = LOOKED.lock().unwrap_or_else(|e| e.into_inner());
-        let me = format!("{}-{}", who.id_prefix, suite.name);
-        let fresh = !l.contains(&me);
-        if fresh {
-            l.push(me);
+    let want_for = |names: &[String]| {
+        let cmd = crate::jobs::pty_wrap(
+            suite.pty,
+            &lifecycle::with_device(&rerun_command(suite, names, false), dev_id(dev)),
+        );
+        let mut ids: Vec<&str> = names
+            .iter()
+            .map(|n| if by_script { exit_id(n) } else { n.as_str() })
+            .collect();
+        ids.sort_unstable();
+        let mut want = Wanted::new(
+            cwd,
+            RunInfo {
+                cmd,
+                sel: ids.join(" "),
+                ..Default::default()
+            },
+            false,
+        );
+        // The same command in a later pass is a run of its own.
+        if keeps && pass > 0 && !want.key.is_empty() {
+            want.key = format!("{}#{pass}", want.key);
         }
-        fresh
+        want
     };
-    let rec = if first_here {
-        recover_attempts(who, "r", &suite.name, &want)
-    } else {
-        Recovered {
-            attach: None,
-            had_any: false,
-            old_cmd: None,
+    let mut want = want_for(failures);
+    let tree = want.tree.clone();
+    let left_now = || {
+        if keeps {
+            let kept = super::kept::read(who, &suite.name);
+            rerun_left(&kept, pass, &tree, cwd, failures)
+        } else {
+            (vec![], failures.to_vec())
         }
     };
-    let id = match rec.attach {
-        Some(id) => id,
-        None if attempt == 0 && !rec.had_any => format!("{}-r-{}", who.id_prefix, suite.name),
-        None => format!("{}-r{}-{}", who.id_prefix, now_ms(), suite.name),
-    };
-    note_attempt(who, "r", &suite.name, &id, &want);
-    let still = match run_tests_alone_in(who, suite, cwd, failures, &id, false, dev, None) {
-        Rerun::Ran(v) => v,
-        other => return other,
-    };
-    if is_exit_runner(suite) && exit_rerun_command(suite, failures).is_some() {
+    let answer = |still: Vec<String>| {
+        if !by_script {
+            return Rerun::Ran(still);
+        }
         // The rerun's lines may be worded differently (`over 900 s` against `over 412 s`): a
         // script is still red when its id is.
         let still_ids: Vec<&str> = still.iter().map(|t| exit_id(t)).collect();
-        return Rerun::Ran(
+        Rerun::Ran(
             failures
                 .iter()
                 .filter(|f| still_ids.contains(&exit_id(f)))
@@ -2651,9 +2698,67 @@ pub(super) fn rerun_failing(
                     false => f.clone(),
                 })
                 .collect(),
+        )
+    };
+    let (mut red, mut left) = left_now();
+    if left.is_empty() && !failures.is_empty() {
+        tracing::info!(run = %name, pass, "every script of this rerun already has a verdict");
+        return answer(red);
+    }
+    if left.len() < failures.len() {
+        want = want_for(&left);
+    }
+    let rec = if looked {
+        Recovered {
+            attach: None,
+            had_any: false,
+            old_cmd: None,
+        }
+    } else {
+        if let Some(e) = who
+            .d
+            .reruns
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .get_mut(&name)
+        {
+            e.1 = true;
+        }
+        recover_attempts(who, "r", &suite.name, &want, &|a| {
+            if keeps {
+                super::kept::keep_from_log(who, suite, cwd, a);
+            }
+        })
+    };
+    // A run cancelled just now may have answered some of what was left.
+    if rec.attach.is_none() && rec.had_any {
+        (red, left) = left_now();
+        if left.is_empty() && !failures.is_empty() {
+            return answer(red);
+        }
+        want = want_for(&left);
+    }
+    if left.len() < failures.len() {
+        tracing::info!(
+            run = %name,
+            pass,
+            kept = failures.len() - left.len(),
+            to_run = left.len(),
+            "scripts with a verdict are not run again"
         );
     }
-    Rerun::Ran(still)
+    let id = match rec.attach {
+        Some(id) => id,
+        None if attempt == 0 && !rec.had_any => format!("{}-r-{}", who.id_prefix, suite.name),
+        None => format!("{}-r{}-{}", who.id_prefix, now_ms(), suite.name),
+    };
+    note_attempt(who, "r", &suite.name, &id, &want);
+    let mut still = match run_tests_alone_in(who, suite, cwd, &left, &id, false, dev, None) {
+        Rerun::Ran(v) => v,
+        other => return other,
+    };
+    still.extend(red);
+    answer(still)
 }
 
 /// Whether a script that first ran in the rerun is judged by that run's line ([`real_name`]). Not
@@ -2945,6 +3050,12 @@ fn rerun_tests_inner(
         } else {
             Rerun::Unclear
         };
+    }
+    if who.task.is_some() && is_exit_runner(suite) {
+        let on_record = read_attempts(&attempts_file(who, "r", &suite.name));
+        if let Some(a) = on_record.iter().find(|a| a.id == id) {
+            super::kept::keep(who, suite, cwd, a, &j.results);
+        }
     }
     if let Some(report) = report {
         if let Some(system) = rerun_system(who, &suite.name, 0) {
@@ -6364,7 +6475,8 @@ mod raise_total_tests {
 mod attempts_tests {
     use super::{
         discard_host, host_is_stale, host_key_file, plan_recovery, progress_text, read_attempts,
-        restart_decision, run_key_for, write_attempts, Attempt, Plan, RestartRun, RunInfo,
+        restart_decision, run_key_for, selection_change, write_attempts, Attempt, Plan, RestartRun,
+        RunInfo,
     };
 
     fn at(list: &[(&str, &str)]) -> Vec<Attempt> {
@@ -6589,6 +6701,20 @@ mod attempts_tests {
             "selection"
         );
         assert_eq!(RunInfo::what_changed(None, &info("t", &[])), "other");
+        // A rerun names its selection: the scripts that came and went.
+        assert_eq!(
+            selection_change("s1 s2", "s2 s3"),
+            "added s3; left out s1"
+        );
+        assert_eq!(selection_change("s1", "s1"), "");
+        let ran = |cmd: &str| RunInfo {
+            cmd: cmd.into(),
+            ..info("s1", &[])
+        };
+        assert_eq!(
+            RunInfo::what_changed(Some(&ran("a")), &ran("b")),
+            "the command around the selection"
+        );
     }
 
     #[test]
