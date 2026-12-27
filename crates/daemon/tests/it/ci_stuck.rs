@@ -23,7 +23,7 @@ fn world(release: &Path) -> W {
                 r = release.display()
             );
             format!(
-                "[ci]\nkind = \"command\"\ntrigger = \"echo $MASON_SHA\"\nstatus = \"{}\"\npoll_s = 1\ntimeout_s = 120\nstuck_after = \"1s\"\n",
+                "diagnose = true\n[ci]\nkind = \"command\"\ntrigger = \"echo $MASON_SHA\"\nstatus = \"{}\"\npoll_s = 1\ntimeout_s = 120\nstuck_after = \"1s\"\n",
                 q(&status)
             )
         },
@@ -83,7 +83,7 @@ fn counted(dir: &Path, status: &str) -> W {
                 "echo >> '{dir}/polls'; if [ -f '{dir}/release' ]; then cat '{dir}/release'; else t=$(($(wc -l < '{dir}/triggers'))); {status}; fi"
             );
             format!(
-                "[ci]\nkind = \"command\"\ntrigger = \"{}\"\nstatus = \"{}\"\ncancel = \"{}\"\npoll_s = 1\ntimeout_s = 120\nstuck_after = \"1s\"\n",
+                "diagnose = true\n[ci]\nkind = \"command\"\ntrigger = \"{}\"\nstatus = \"{}\"\ncancel = \"{}\"\npoll_s = 1\ntimeout_s = 120\nstuck_after = \"1s\"\n",
                 q(&trigger),
                 q(&status),
                 q(&cancel)

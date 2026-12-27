@@ -45,6 +45,27 @@ final class LandingExpressButtonTests: XCTestCase {
         return ids
     }
 
+    private func states<V: View>(_ view: V) -> Set<String> {
+        var seen: [String] = []
+        let host = NSHostingView(rootView: view.environment(\.theme, Theme(dark: false, scale: 1))
+            .onPreferenceChange(ShownStates.self) { seen = $0 })
+        host.frame = CGRect(x: 0, y: 0, width: 900, height: 900)
+        host.layoutSubtreeIfNeeded()
+        RunLoop.main.run(until: Date().addingTimeInterval(0.2))
+        return Set(seen)
+    }
+
+    /// #4213: nothing is called empty before the landing view arrived.
+    func testAMissingLandingViewLoadsAndIsNotCalledEmpty() {
+        var time = Date(timeIntervalSince1970: 1_000)
+        let m = MonitorModel(preferences: MemoryPreferences(), now: { time })
+        time += 2
+        XCTAssertEqual(states(HomeLandingPreview(model: m, compact: false)), ["loading:landing"])
+        XCTAssertEqual(states(LandingPage(model: m)).filter { $0.hasSuffix(":landing") }, ["loading:landing"])
+        m.landing = LandingView()
+        XCTAssertEqual(states(HomeLandingPreview(model: m, compact: false)), ["empty:landing"])
+    }
+
     func testOwnerSeesExpressOnEveryLandingSurface() {
         let m = model(owner: true)
         let surfaces: [(String, Set<String>)] = [
