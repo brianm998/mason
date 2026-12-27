@@ -532,7 +532,11 @@ impl<'a> Ctx<'a> {
         let waiting_approval =
             t.activity == Activity::Waiting(WaitReason::On(APPROVAL_WAIT.into()));
         if (waiting_approval || self.pending_hold(t).is_some()) && !a.contains(&"approve") {
-            a.extend(["approve", "reject"]);
+            a.push("approve");
+            // A workflow edit is not rejected here: the task is cancelled or retried (#4255).
+            if !crate::selfguard::waits_on_workflows(self.d, t) {
+                a.push("reject");
+            }
         }
         if t.state.is_step() && t.route.is_some_and(Route::skipped_exploring) {
             a.push("explore_anyway");
@@ -740,6 +744,20 @@ impl<'a> Ctx<'a> {
                     .map(String::from)
                     .collect(),
                 diff_hash: h.diff_hash,
+                branch,
+                diff_command,
+            });
+        }
+        if crate::selfguard::waits_on_workflows(self.d, t) {
+            return Some(Approval {
+                kind: "approval".into(),
+                review: None,
+                waiting_for: format!(
+                    "Your approval of the workflow edit of task #{}, at the {} step",
+                    t.id.0, t.step
+                ),
+                lines: crate::selfguard::workflow_wait_lines(self.d, t),
+                diff_hash: String::new(),
                 branch,
                 diff_command,
             });

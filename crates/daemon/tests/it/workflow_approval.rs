@@ -10,9 +10,12 @@ use crate::support::*;
 use mason_core::*;
 use mason_daemon::place::{self, Place};
 use mason_daemon::submit::BranchWorkflows;
-use mason_daemon::{nodes, nodewait, remote, selfguard};
+use mason_daemon::{nodes, nodewait, remote, selfguard, Daemon};
 use mason_testing::{ParserKind, Suite};
+use serde_json::json;
 use std::path::PathBuf;
+use std::sync::Arc;
+use std::time::Duration;
 
 const CI: &str = ".github/workflows/ci.yml";
 const RUN: &str = ".github/workflows/mason-run.yml";
@@ -288,4 +291,136 @@ fn a_suite_that_names_an_os_never_goes_to_a_node_of_another() {
         panic!("not refused: {refused:?}");
     };
     assert!(e.contains(place::WAITS_FOR_WORKFLOW_APPROVAL), "{e}");
+}
+
+/// A daemon that runs a real test step: a command step commits `EDIT`, then the `test` step
+/// runs a `github_only` suite. The GitHub API refuses every connection.
+struct Stepped {
+    _s: Scratch,
+    d: Arc<Daemon>,
+    t: TaskId,
+}
+
+const STEPPED: &str = r#"schema = 1
+start = "edit"
+
+[resource.compile]
+count = 1
+
+[step.edit]
+type = "command"
+category = "developing"
+command = "mkdir -p .github/workflows && echo 'name: fixed' > EDIT && git add -A && git -c user.name=t -c user.email=t@t commit -qm change"
+next = "test"
+
+[step.test]
+type = "test"
+category = "testing"
+uses = { compile = 1 }
+suites = ["linux"]
+on_red = "edit"
+max_rounds = 3
+next = "land"
+
+[step.land]
+type = "landing"
+category = "landing"
+
+[suite.linux]
+command = "sh linux.sh"
+parser = "tap"
+min_tests = 1
+level = "unit"
+runs_on = "ubuntu-latest"
+github_only = true
+"#;
+
+fn stepped(edit: &str, env_wait: Duration) -> Stepped {
+    std::env::set_var("MASON_WORKFLOW_TOKEN", "x");
+    let s = Scratch::new("true", json!({"steps": {}}));
+    s.write_project(
+        "scratch",
+        "true",
+        "[remote_runs]\nkind = \"github-actions\"\napi = \"http://127.0.0.1:9\"\n\
+         repo = \"o/r\"\ntoken = \"env:MASON_WORKFLOW_TOKEN\"\nruns_on = \"ubuntu-latest\"\n",
+    );
+    s.push_files(
+        &[
+            (".mason/mason.toml", &STEPPED.replace("EDIT", edit)),
+            (RUN, "on: workflow_dispatch\n"),
+            (CI, "name: base\n"),
+        ],
+        "project setup",
+    );
+    let d = s.start_with(|c| {
+        c.env_retry = Duration::from_millis(100);
+        c.env_wait = env_wait;
+    });
+    place::set_global(&d, place::Mode::Remote, "test").unwrap();
+    let t = file_task(&d, "change a file");
+    Stepped { _s: s, d, t }
+}
+
+impl Stepped {
+    fn task(&self) -> Task {
+        self.d.world().unwrap().tasks[&self.t].clone()
+    }
+
+    fn waits_for_approval(&self) -> bool {
+        self.task().activity == Activity::Waiting(WaitReason::On(APPROVAL_WAIT.into()))
+    }
+
+    fn waits_for_environment(&self) -> bool {
+        let w = self.d.world().unwrap();
+        w.waits
+            .get(&self.t)
+            .is_some_and(|w| w.class.as_deref() == Some("environment"))
+    }
+}
+
+#[test]
+fn a_suite_waiting_for_approval_outlives_env_wait_and_holds_no_slot() {
+    let limit = Duration::from_millis(500);
+    let x = stepped(CI, limit);
+    wait_for("the approval wait", 60, || x.waits_for_approval());
+    // Well past the outage limit, so that a wait counted against it would have ended.
+    std::thread::sleep(limit * 6);
+    assert!(x.waits_for_approval(), "{:?}", x.task());
+    assert_eq!(x.task().state, State::Testing);
+    for pool in ["compile", "gha"] {
+        assert_eq!(x.d.broker.used(pool), 0, "{pool}");
+    }
+    let alert = mason_daemon::attention::alerts_now(&x.d)
+        .into_iter()
+        .find(|a| a.0 == format!("approval:{}", x.t.0))
+        .expect("one approval card")
+        .2;
+    let command = format!("mason task approve-protected {}", x.t.0);
+    assert!(alert.contains(CI) && alert.contains(&command), "{alert}");
+    // The card's Approve button ends the wait too, for the owner alone.
+    assert!(selfguard::approve_workflows(&x.d, x.t, "someone else").is_err());
+    let owner = x.d.cfg.owner_names[0].clone();
+    assert!(selfguard::approve_workflows(&x.d, x.t, &owner).unwrap());
+    wait_for("the approval wait to end", 60, || !x.waits_for_approval());
+}
+
+#[test]
+fn the_approval_starts_the_waiting_suite() {
+    let x = stepped(CI, Duration::from_secs(3600));
+    wait_for("the approval wait", 60, || x.waits_for_approval());
+    let owner = x.d.cfg.owner_names[0].clone();
+    selfguard::set_protected_approval(&x.d, x.t, true, &owner).unwrap();
+    // The suite is placed on GitHub, whose API is not there.
+    wait_for("the run to reach GitHub", 60, || x.waits_for_environment());
+    assert_eq!(x.task().state, State::Testing);
+}
+
+#[test]
+fn a_real_outage_still_ends_as_no_result() {
+    let x = stepped("src.txt", Duration::from_millis(500));
+    wait_for("the outage limit", 60, || {
+        x.task()
+            .failure
+            .is_some_and(|f| f.contains("the environment did not come back in"))
+    });
 }

@@ -324,9 +324,23 @@ pub fn env_err(why: &str) -> String {
     format!("{ENV_MARK}{why}")
 }
 
-/// The reason, when an error text came from [`env_err`].
+const APPROVAL_MARK: &str = "\u{1}remote-awaits-approval\u{1}";
+
+/// An `Err(String)` for a run refused because it waits for the owner's approval of a workflow
+/// edit (#4255). It is not an outage: the suite loop waits for the approval, with no limit.
+pub fn approval_err(why: &str) -> String {
+    format!("{APPROVAL_MARK}{why}")
+}
+
+/// The reason, when an error text came from [`approval_err`].
+pub fn awaits_approval(e: &str) -> Option<&str> {
+    e.strip_prefix(APPROVAL_MARK)
+}
+
+/// The reason, when an error text came from [`env_err`]. A caller that cannot wait for an
+/// approval (a check) reads an [`approval_err`] as one too.
 pub fn environmental(e: &str) -> Option<&str> {
-    e.strip_prefix(ENV_MARK)
+    e.strip_prefix(ENV_MARK).or_else(|| awaits_approval(e))
 }
 
 /// The environment variable that carries a suite run's first list (newline-separated test

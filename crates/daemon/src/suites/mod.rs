@@ -1301,6 +1301,36 @@ fn run_suite_credited(
                 env_down(who, def, suite, cwd, dev.as_ref());
                 return SuiteRun::Gone;
             }
+            Err(e) if crate::remote::awaits_approval(&e).is_some() => {
+                // Not an outage (#4255): no limit, no round, and nothing held meanwhile.
+                env_down(who, def, suite, cwd, dev.as_ref());
+                drop(dev);
+                if waiting {
+                    on_wait(None);
+                    waiting = false;
+                }
+                wait_since = None;
+                remote_env_fails = 0;
+                parked.give(&parked.units());
+                let why = crate::remote::awaits_approval(&e).unwrap_or_default();
+                let waited = await_workflow_approval(who, suite, why);
+                note_phase(who, &suite.name, "wait", hosted_from, now_ms(), None);
+                if !waited {
+                    return SuiteRun::Gone;
+                }
+                // The units the approved run's place takes, at its place in line.
+                let units = requeue_units(d, who, suite, &run_cmd);
+                let check = who.check(&suite.name);
+                let stop = || match check() {
+                    Stop::No => None,
+                    Stop::Skipped => Some(crate::remote::StopWhy::Skipped),
+                    Stop::Gone => Some(crate::remote::StopWhy::Gone),
+                };
+                if parked.ask_again(units, &stop) {
+                    own.cover.giver = parked.giver();
+                }
+                continue;
+            }
             Err(e) if crate::remote::environmental(&e).is_some() => {
                 note_phase(who, &suite.name, "wait", hosted_from, now_ms(), None);
                 // No runner, or GitHub is down: a wait charged to no task, as a missing device is.
@@ -2607,6 +2637,46 @@ fn run_suite_credited(
         };
         return result;
     }
+}
+
+/// Wait, holding nothing, until `suite` no longer waits for the owner's approval of the task's
+/// workflow edit, or is skipped or cancelled (#4255). The task shows [`APPROVAL_WAIT`] meanwhile.
+/// `false`: the daemon is stopping.
+fn await_workflow_approval(who: &Who, suite: &Suite, why: &str) -> bool {
+    let d = &who.d;
+    let Some((task, _)) = who.task else {
+        return false;
+    };
+    tracing::info!(task = task.0, suite = %suite.name, %why, "waiting for the owner's approval");
+    if let Some(run) = who.run() {
+        d.progress_report(run, |p, now| p.set_message(why, now));
+    }
+    let approval = Activity::Waiting(WaitReason::On(APPROVAL_WAIT.into()));
+    let activity = || d.world().ok().and_then(|w| w.tasks.get(&task).map(|t| t.activity.clone()));
+    let check = who.check(&suite.name);
+    loop {
+        // Another suite of the step may have ended its own wait over this one.
+        if !matches!(activity(), Some(Activity::Waiting(_))) {
+            let _ = d.emit(EventKind::WaitStarted {
+                task,
+                on: APPROVAL_WAIT.into(),
+                class: Some("approval".into()),
+            });
+        }
+        if d.wait_for_shutdown(Duration::from_millis(250)) {
+            return false;
+        }
+        if check() != Stop::No
+            || !crate::place::place_of(d, &who.project, Some(task.0), suite, "suite")
+                .waits_for_approval()
+        {
+            break;
+        }
+    }
+    if activity() == Some(approval) {
+        let _ = d.emit(EventKind::WaitEnded { task });
+    }
+    true
 }
 
 /// The runner units a run of `cmd` asks for again after GitHub failed it (#822): those of the

@@ -3832,7 +3832,13 @@ pub(super) fn run_once(c: &Ctx, again: &std::cell::Cell<bool>, pass: u32) {
         .filter(|s| s.selected)
         .map(|s| s.suite.clone())
         .collect();
-    let per_suite = impact.changed_definition() || queues_per_suite(&c.def, &c.step, &chosen);
+    // So does a step with a suite that waits for the owner's approval: it holds nothing (#4255).
+    let per_suite = impact.changed_definition()
+        || queues_per_suite(&c.def, &c.step, &chosen)
+        || chosen.iter().any(|s| {
+            crate::place::place_of(d, &c.project.id, Some(c.task.0), s, "suite")
+                .waits_for_approval()
+        });
     if per_suite {
         c.release_lease();
     }

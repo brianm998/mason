@@ -1733,6 +1733,17 @@ async fn approve(
                     ));
                 }
             }
+            // A test step waiting on a workflow edit (#4255) is approved for that edit alone.
+            match crate::selfguard::approve_workflows(&d2, TaskId(id), &who) {
+                Ok(true) => return Ok(None),
+                Ok(false) => {}
+                Err((code, msg)) => {
+                    return Err(fail(
+                        StatusCode::from_u16(code).unwrap_or(StatusCode::BAD_REQUEST),
+                        msg,
+                    ))
+                }
+            }
             // A self-change held for the owner is approved by the owner's identity alone.
             match crate::selfguard::approve(&d2, TaskId(id), &who) {
                 Ok(true) => return Ok(None),
