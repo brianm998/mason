@@ -10,10 +10,14 @@ each test executable's tests (`<exe> --list`), keeps the ones that belong to thi
 them with `--exact`. libtest's lines are printed unchanged, under cargo's own
 `     Running <src> (<exe>)` line, so the suite's regex parser reads them as it does for one run.
 
+MASON_TEST_ENGINE=nextest hands the whole command to scripts/nextest-run.py (cargo-nextest, a hash
+partition, per-test timeouts); everything below is the libtest engine, kept as the fallback.
+
 A test belongs to the shard whose list names it. A test in no list (new since the times were
 recorded) belongs to shard `fnv1a64(name) % shards + 1`, so every test runs on exactly one shard.
-An executable that cannot list its tests (`harness = false`) runs whole, on the shard its target
-name hashes to. Doc tests are listed and split the same way, with `cargo test --doc`; a command
+An executable whose `--list` succeeds in another format (`harness = false`) runs whole, on the shard
+its target name hashes to. A `--list` that fails is tried once more; when it fails again the shard
+ends with an error naming the executable, so no share of its tests is dropped in silence. Doc tests are listed and split the same way, with `cargo test --doc`; a command
 that selects targets (`--test x`, `--lib`) runs none, and `--doc` runs only them. Doc tests run only
 in the packages listed in `.mason/doc-test-packages.txt` (one name per line, `#` comments): a
 whole-workspace run gets `-p <name>` for each, an explicit `-p` set is cut down to the listed ones,
@@ -463,7 +467,9 @@ def listing(out):
 
 
 IN_PLACE_MAX = 20  # more failing tests than this in one executable are not retried in place
-FAILED_LINE = re.compile(r"^test (.+) \.\.\. FAILED$", re.M)
+# What `--report-time` puts after a test's verdict (` <0.123s>`); absent without it.
+TIMED = r"(?: <\d+(?:\.\d+)?s>)?"
+FAILED_LINE = re.compile(r"^test (.+) \.\.\. FAILED" + TIMED + "$", re.M)
 
 
 def failed_names(out):
@@ -481,7 +487,7 @@ def rerun_in_place(item, names, flags, env, limit):
     still = set(failed_names(out))
     for n in names:
         ok = (rc != 124 and n not in still
-              and re.search(r"^test " + re.escape(n) + r" \.\.\. ok$", out, re.M) is not None)
+              and re.search(r"^test " + re.escape(n) + r" \.\.\. ok" + TIMED + "$", out, re.M) is not None)
         emit(f"test-shard: rerun in place: {n}: " + ("ok" if ok else "FAILED"))
     return len(names)
 
@@ -704,6 +710,12 @@ def run_doc_tests(g, root, shard, shards, lists, skip, doc_done):
 
 
 def main():
+    if os.environ.get("MASON_TEST_ENGINE") == "nextest":
+        # #3347, decision 3137: the same command line, run by cargo-nextest. This file stays the
+        # entry the daemon and the workflow know; scripts/nextest-run.py does the work.
+        here = os.path.dirname(os.path.abspath(__file__))
+        target = os.path.join(here, "nextest-run.py")
+        os.execv(sys.executable, [sys.executable, "-I", target] + sys.argv[1:])
     ap = argparse.ArgumentParser(usage="test-shard.py [--run-json F] [--shard K] [--shards N] -- <cargo test command>")
     ap.add_argument("--run-json", default=".mason/run.json")
     ap.add_argument("--shard", type=int, default=int(os.environ.get("MASON_SHARD", "0") or "0"))
@@ -774,7 +786,14 @@ def main():
         wanted_any = any(g["wanted"] for g in gs)
         e = exe_env(item, env, libtest)
         rc, out = run([item["exe"], "--list"], item["dir"], e)
-        names = listing(out) if rc == 0 else None
+        if rc != 0:
+            rc, out = run([item["exe"], "--list"], item["dir"], e)
+        if rc != 0:
+            # Skipping it would leave this shard's share of its tests run by nobody.
+            emit(out)
+            raise SystemExit(f"test-shard: `{item['exe']} --list` failed twice (exit status {rc}): "
+                             f"cannot list the tests of {item['name']}")
+        names = listing(out)
         if names is None:
             # It cannot filter by name: the whole executable, on one shard.
             if shard_of([], "bin:" + item["name"], shards) != shard:

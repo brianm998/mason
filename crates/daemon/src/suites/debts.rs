@@ -763,11 +763,7 @@ pub(super) fn suite_settled(
     landed: &str,
     tip: &str,
 ) -> Option<String> {
-    let moved = row
-        .reason
-        .strip_prefix(OWED_TO_FULL_TEST)
-        .unwrap_or(&row.reason)
-        .starts_with(MOVED_BASE_DEBT);
+    let moved = is_moved_base_debt(&row.reason);
     suite_proof(d, p, row, suite, landed, tip)
         .or_else(|| {
             (!moved)
