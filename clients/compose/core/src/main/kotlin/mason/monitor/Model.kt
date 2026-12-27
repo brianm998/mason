@@ -157,11 +157,26 @@ class MonitorModel(private val prefs: Preferences = MemoryPreferences()) {
     /** The kinds of view applied at least once, for tools that wait for every subscribed view. */
     fun appliedKinds(): Set<String> = appliedViewSeq.keys.toSet()
 
+    /** One key per kind of view: views of different kinds do not arrive in one order. */
     private fun viewKind(v: View): String = when {
+        v.header_ != null -> "header"
         v.sidebar != null -> "sidebar"
         v.home != null -> "home"
-        v.header_ != null -> "header"
         v.task_detail != null -> "task"
+        v.landing != null -> "landing"
+        v.usage != null -> "usage"
+        v.editor != null -> "editor"
+        v.cpu_history != null -> "cpu_history"
+        v.disk_history != null -> "disk_history"
+        v.releases != null -> "releases"
+        v.release != null -> "release"
+        v.downloads != null -> "downloads"
+        v.task_graph != null -> "task_graph"
+        v.landed != null -> "landed"
+        v.timeline != null -> "timeline"
+        v.testing_pause_options != null -> "testing_pause_options"
+        v.projects != null -> "projects"
+        v.diagnosis != null -> "diagnosis"
         else -> "other"
     }
     var connected by mutableStateOf(false)
@@ -581,6 +596,8 @@ class MonitorModel(private val prefs: Preferences = MemoryPreferences()) {
         private set
 
     var sender: ((Command) -> Unit)? = null
+    /** The connection's sender, which says whether the command was handed over; used instead of [sender] when set. */
+    internal var deliver: ((Command) -> Boolean)? = null
     var subscribe: (() -> Unit)? = null
 
     /** Called with every command result (the tools read them). */
@@ -1048,7 +1065,12 @@ class MonitorModel(private val prefs: Preferences = MemoryPreferences()) {
         // Recorded before the write, so the pressed control redraws at once; a second click
         // while one is in flight sends nothing.
         val out = beginPending(withActor) ?: return false
-        sender?.invoke(out)
+        val handOver = deliver
+        if (handOver == null) sender?.invoke(out)
+        else if (!handOver(out)) {
+            markNotSent(out.id)
+            return false
+        }
         return true
     }
 
@@ -1212,10 +1234,13 @@ class MonitorModel(private val prefs: Preferences = MemoryPreferences()) {
      * page's button). [seed] is a drafted first message, placed in the composer and not sent.
      */
     fun openOwnerSession(id: Long, seed: String? = null) {
+        keepQueuedChat()
         ownerSessionDialog = id
         ownerSession = null
         ownerSessionError = null
+        chatRefreshing = false
         chatComposer = ChatComposer().let { if (!seed.isNullOrEmpty()) it.seed(seed) else it }
+        chatKept.remove(id)?.let { chatComposer = chatComposer.restore(it) }
         sessionHistoryOpen = false
         // Subscribe first, then fetch once: the pushed updates carry the rest.
         subscribe?.invoke()
@@ -1224,6 +1249,8 @@ class MonitorModel(private val prefs: Preferences = MemoryPreferences()) {
     }
 
     fun closeOwnerSession() {
+        keepQueuedChat()
+        chatRefreshing = false
         ownerSessionDialog = null
         ownerSession = null
         ownerSessionError = null
@@ -1236,21 +1263,34 @@ class MonitorModel(private val prefs: Preferences = MemoryPreferences()) {
         raw("GET", "/sessions/$id", id = "osession:$id")
     }
 
-    /** Send a message now (the composer decides whether it is sent or queued: [submitChat]). */
+    /**
+     * Send a message now (the composer decides whether it is sent or queued: [submitChat]). With no
+     * greeted connection it waits in the queue; one that is not handed over goes back to the composer.
+     */
     fun sendOwnerMessage(text: String, answers: Long? = null) {
         val id = ownerSessionDialog ?: return
         if (text.isBlank()) return
-        ownerSession = ownerSession?.copy(working = true)
-        raw("POST", "/sessions/$id/messages", id = "osession-send:$id", json = EditorJson.text(if (answers == null) mapOf("text" to text) else mapOf("text" to text, "answers" to answers)))
+        if (chatLinkDown || chatRefreshing) {
+            chatComposer = chatComposer.enqueue(text, answers)
+            return
+        }
+        val sent = ChatSent("osession-send:$id:${++chatSends}", id, text, answers, after = ownerSession?.takeIf { it.id == id }?.newestId)
+        chatSent.add(sent)
+        if (raw("POST", "/sessions/$id/messages", id = sent.id, json = EditorJson.text(if (answers == null) mapOf("text" to text) else mapOf("text" to text, "answers" to answers)))) {
+            ownerSession = ownerSession?.copy(working = true)
+        } else {
+            chatSent.remove(sent)
+            returnChat(id, listOf(text), readOnlyReason?.let { "Read-only: $it" } ?: CHAT_NOT_SENT)
+        }
     }
 
-    /** Return in the composer: send the draft, or queue it while a turn is in flight. */
+    /** Return in the composer: send the draft, or queue it while a turn is in flight or the link is down. */
     fun submitChat() {
         val s = ownerSession ?: return
         if (!ChatControls.canWrite(s)) return
-        val step = chatComposer.submit(working = s.working)
+        val step = chatComposer.submit(working = s.working || chatHeld())
         chatComposer = step.composer
-        step.send?.let { sendOwnerMessage(it) }
+        step.send?.let { sendOwnerMessage(it) } ?: sendQueuedIfIdle()
     }
 
     /**
@@ -1260,9 +1300,122 @@ class MonitorModel(private val prefs: Preferences = MemoryPreferences()) {
     fun answerChoices(card: Long, text: String) {
         val s = ownerSession ?: return
         if (ChatControls.openCard(s)?.id != card || chatComposer.queued.any { it.answers == card }) return
-        val step = chatComposer.submitAnswer(text, card, working = s.working)
+        val step = chatComposer.submitAnswer(text, card, working = s.working || chatHeld())
+        chatComposer = step.composer
+        step.send?.let { sendOwnerMessage(it, step.answers) } ?: sendQueuedIfIdle()
+    }
+
+    // ---- the chat's messages on their way (#3999) ----
+
+    /**
+     * A message handed to the socket and not yet seen in its session. [after] is the newest row the
+     * transcript held when it went (null: none was loaded), [accepted] that the daemon said yes, and
+     * [lost] that the link dropped since.
+     */
+    private data class ChatSent(
+        val id: String, val session: Long, val text: String, val answers: Long?, val after: Long?,
+        val accepted: Boolean = false, val lost: Boolean = false,
+    )
+
+    private val chatSent = ArrayList<ChatSent>()
+    private var chatSends = 0L
+    /** Messages not delivered to a session that is not on screen; its composer gets them when it opens. */
+    private val chatKept = HashMap<Long, ChatComposer>()
+    /** The paired daemon (its certificate's fingerprint) that the chat state above belongs to. */
+    private var chatDaemon: String? = null
+    /** No greeted connection: a chat message waits in the queue. */
+    internal var chatLinkDown = false
+    /** Reconnected, and the open session not yet fetched again: nothing is sent before what was lost is known. */
+    private var chatRefreshing = false
+
+    /** A new message goes behind what is already waiting. */
+    private fun chatHeld() = chatLinkDown || chatRefreshing || chatComposer.queued.isNotEmpty()
+
+    private fun sendQueuedIfIdle() {
+        if (ownerSession?.working == false && !chatLinkDown && !chatRefreshing) sendQueued()
+    }
+
+    private fun sendQueued() {
+        val step = chatComposer.turnEnded()
         chatComposer = step.composer
         step.send?.let { sendOwnerMessage(it, step.answers) }
+    }
+
+    private fun keepQueuedChat() {
+        val id = ownerSessionDialog ?: return
+        chatComposer.kept()?.let { chatKept[id] = it }
+    }
+
+    /** [texts] did not arrive: back to the composer, ahead of what was typed since, with what was queued behind them. */
+    private fun returnChat(session: Long, texts: List<String>, why: String?) {
+        if (session == ownerSessionDialog) {
+            val queued = chatComposer.queued.map { it.text }
+            // An ended session returns only its queue.
+            val (back, behind) = if (texts.isEmpty()) queued to emptyList<String>() else texts to queued
+            chatComposer = chatComposer.clearQueue().putBack(back.joinToString("\n"), behind.joinToString("\n"))
+            if (why != null) ownerSessionError = why
+        } else {
+            chatKept[session] = (chatKept[session] ?: ChatComposer()).putBack(texts.joinToString("\n"))
+        }
+    }
+
+    /**
+     * Session ids mean nothing to another daemon. Paired with another one, or with none (null), the
+     * dialog closes and what was kept or in flight for the last one is dropped. [chatSends] goes on,
+     * so a late answer never names a new message.
+     */
+    fun chatBelongsTo(daemon: String?) {
+        val old = chatDaemon
+        chatDaemon = daemon
+        if (old == null || old == daemon) return
+        if (ownerSessionDialog != null) closeOwnerSession()
+        chatKept.clear()
+        chatSent.clear()
+        chatRefreshing = false
+    }
+
+    /**
+     * A message arrived when its session holds an owner row newer than the ones seen as it went,
+     * with the same text and card. Each row accounts for one message, so of two identical ones the
+     * second needs a row of its own.
+     */
+    private fun matchChat(t: OwnerSessionTranscript) {
+        var i = 0
+        while (i < chatSent.size) {
+            val m = chatSent[i]
+            val row = m.after?.takeIf { m.session == t.id }?.let { after ->
+                t.messages.filter { it.isOwner && it.id > after && it.text == m.text && (it.meta["answers"] as? Number)?.toLong() == m.answers }.minOfOrNull { it.id }
+            }
+            if (row == null) { i++; continue }
+            chatSent.removeAt(i)
+            for (j in i until chatSent.size) {
+                val later = chatSent[j]
+                if (later.session == m.session && later.text == m.text && later.after != null) chatSent[j] = later.copy(after = maxOf(later.after, row))
+            }
+        }
+    }
+
+    /** The session was fetched after a drop: what is still unaccounted for is not known to have arrived, so it is asked for again. */
+    private fun giveUpChat(session: Long) {
+        val gone = chatSent.filter { it.session == session && it.lost }
+        chatSent.removeAll(gone.toSet())
+        val unknown = gone.filter { !it.accepted }.map { it.text }
+        if (unknown.isNotEmpty()) returnChat(session, unknown, CHAT_UNKNOWN)
+    }
+
+    /** A welcome: fetch the open session, and any other with a message whose fate is unknown. */
+    private fun chatReconnected() {
+        chatLinkDown = false
+        val open = ownerSessionDialog
+        chatRefreshing = open != null
+        refreshOwnerSession()
+        chatSent.filter { it.lost && it.session != open }.map { it.session }.distinct().forEach { raw("GET", "/sessions/$it", id = "osession:$it") }
+    }
+
+    private fun chatLost() {
+        chatLinkDown = true
+        chatRefreshing = false
+        for (i in chatSent.indices) chatSent[i] = chatSent[i].copy(lost = true)
     }
 
     /** Tab in the composer: fill an empty draft with the suggested reply. True when it did. */
@@ -1376,6 +1529,7 @@ class MonitorModel(private val prefs: Preferences = MemoryPreferences()) {
         if (u.session != ownerSessionDialog) return
         val applied = t.apply(u)
         ownerSession = applied.transcript
+        matchChat(applied.transcript)
         if (!applied.contiguous) refreshOwnerSession()
         chatChanged(t.working)
     }
@@ -1383,12 +1537,11 @@ class MonitorModel(private val prefs: Preferences = MemoryPreferences()) {
     /** A session changed in the transcript: send the next queued message when the turn ended. */
     private fun chatChanged(wasWorking: Boolean) {
         val s = ownerSession ?: return
-        if (s.ended) { chatComposer = chatComposer.clearQueue(); return }
-        if (wasWorking && !s.working) {
-            val step = chatComposer.turnEnded()
-            chatComposer = step.composer
-            step.send?.let { sendOwnerMessage(it, step.answers) }
+        if (s.ended) {
+            if (chatComposer.queued.isNotEmpty()) returnChat(s.id, emptyList(), null)
+            return
         }
+        if (wasWorking && !s.working && !chatLinkDown && !chatRefreshing) sendQueued()
     }
 
     private fun handleChat(r: CommandResult) {
@@ -1399,13 +1552,34 @@ class MonitorModel(private val prefs: Preferences = MemoryPreferences()) {
         if (id.startsWith("osession:") && r.ok) {
             // A late answer about another session is not this dialog's.
             val t = OwnerSessionTranscript.parse(r.json)
+            matchChat(t)
+            giveUpChat(t.id)
             if (t.id == ownerSessionDialog) {
-                val was = ownerSession?.working ?: false
+                // After a reconnect the turn may have ended while nothing was heard: an idle session takes the next message.
+                val was = chatRefreshing || ownerSession?.working ?: false
+                chatRefreshing = false
                 ownerSession = t
                 chatChanged(was)
             }
         }
-        if (!r.ok && listOf("osession:", "osession-send:", "osession-stop:", "osession-settings:", "osession-reopen:").any { id.startsWith(it) }) ownerSessionError = r.error
+        if (id.startsWith("osession:") && !r.ok) {
+            val session = id.removePrefix("osession:").toLongOrNull() ?: 0L
+            if (session == ownerSessionDialog) chatRefreshing = false
+            giveUpChat(session)
+        }
+        if (!r.ok && listOf("osession:", "osession-stop:", "osession-settings:", "osession-reopen:").any { id.startsWith(it) }) ownerSessionError = r.error
+        if (id.startsWith("osession-send:")) {
+            val i = chatSent.indexOfFirst { it.id == id }
+            val m = chatSent.getOrNull(i)
+            if (!r.ok && (m == null || m.session == ownerSessionDialog)) ownerSessionError = r.error
+            if (m != null && r.ok) {
+                if (m.after == null) chatSent.removeAt(i) else chatSent[i] = m.copy(accepted = true)
+            } else if (m != null) {
+                chatSent.removeAt(i)
+                if (m.session == ownerSessionDialog) ownerSession = ownerSession?.copy(working = false)
+                returnChat(m.session, listOf(m.text), r.error)
+            }
+        }
         // The daemon accepted it (or refused); the truth is one fetch away.
         if (id.startsWith("osession-send:")) refreshOwnerSession()
         if ((id.startsWith("osession-stop:") || id.startsWith("osession-settings:")) && r.ok) {
@@ -2064,6 +2238,7 @@ class MonitorModel(private val prefs: Preferences = MemoryPreferences()) {
             readOnlyReason = if (w.min_protocol > PROTOCOL)
                 "This monitor speaks protocol $PROTOCOL, but the daemon needs ${w.min_protocol} or newer. Update the monitor; until then it can only look."
             else null
+            chatReconnected()
         }
         m.snapshot?.let { s ->
             lastSeq = max(lastSeq, s.seq)
@@ -2256,6 +2431,7 @@ class MonitorModel(private val prefs: Preferences = MemoryPreferences()) {
         connected = false
         reconnecting = false
         refusedStatus = status
+        chatLost()
         markPendingNotSent()
         announcer.connectionRestored()
     }
@@ -2296,6 +2472,7 @@ class MonitorModel(private val prefs: Preferences = MemoryPreferences()) {
         refusedStatus = null
         connected = false
         reconnecting = true
+        chatLost()
         markPendingNotSent()
         announcer.connectionLost(nowMs)
     }
@@ -2303,6 +2480,9 @@ class MonitorModel(private val prefs: Preferences = MemoryPreferences()) {
     companion object {
         /** A refusal about this client itself: a missing secret, a forbidden origin, a protocol too old. */
         fun isClientRefusal(status: Int) = status == 401 || status == 403 || status == 426
+
+        const val CHAT_NOT_SENT = "Not sent: reconnecting. The message is back in the box."
+        const val CHAT_UNKNOWN = "The link dropped and the message is not in the session. It is back in the box: send it again if you still want to."
 
         const val REFUSED_TEXT = "This monitor is too old for this daemon: update the monitor."
 
