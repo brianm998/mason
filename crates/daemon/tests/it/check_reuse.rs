@@ -4,9 +4,16 @@
 
 //! An agent's `run_check` on a tree and command it was already answered for gets the earlier
 //! result back and nothing runs, unless it asks for `fresh` (#2874).
+//!
+//! And a check that a later call ended or replaced: its run is stopped, and its end leaves the
+//! newer check's state alone (#3994). The fixtures wait on marker files (bounded).
 
 use crate::support;
+use mason_core::checks::CheckPhase;
+use mason_core::TrustSource;
 use mason_daemon::hostedcheck::{release, run, CheckSpec};
+use mason_daemon::livework::Kind;
+use serde_json::json;
 use std::path::Path;
 use std::time::Duration;
 use support::*;
@@ -103,4 +110,154 @@ fn a_red_result_is_repeated_as_red() {
     assert_eq!(second.reused.as_deref(), Some(first.id.as_str()));
     assert!(second.output.contains("broken"));
     assert_eq!(lines(&marker), 1);
+}
+
+const DEFINITION: &str = r#"schema = 1
+start = "develop"
+
+[resource.compile]
+count = 2
+
+[resource.test-suite]
+count = 2
+
+[step.develop]
+type = "agent"
+category = "developing"
+next = "test"
+
+[step.test]
+type = "test"
+category = "testing"
+uses = { test-suite = 1 }
+suites = ["unit"]
+on_red = "develop"
+max_rounds = 2
+next = "land"
+
+[step.land]
+type = "landing"
+category = "landing"
+
+[suite.unit]
+command = "sh suite.sh @G@"
+build = "sh build.sh @G@"
+parser = "tap"
+min_tests = 1
+level = "unit"
+uses = { test-suite = 1 }
+
+[binding.unit]
+when = ["development", "test_step"]
+
+[impact]
+"hello.txt" = ["unit"]
+"#;
+
+/// The first run records itself, reports a failure and waits for `release`. A later one is
+/// green, after `release-second` when `hold-second` is set.
+const SUITE: &str = r#"#!/bin/sh
+G=$1
+n=$(( $(cat "$G/runs" 2>/dev/null || echo 0) + 1 )); echo $n > "$G/runs"
+i=0
+if [ $n = 1 ]; then
+  echo $$ > "$G/first-pid"
+  echo "test a::bad ... FAILED"
+  while [ ! -f "$G/release" ] && [ $i -lt 1200 ]; do sleep 0.1; i=$((i+1)); done
+  exit 1
+fi
+touch "$G/second-running"
+while [ -f "$G/hold-second" ] && [ ! -f "$G/release-second" ] && [ $i -lt 1200 ]; do sleep 0.1; i=$((i+1)); done
+printf '1..1\nok 1\n'
+"#;
+
+/// The second build comes before the second run of the suite. With `hold-second` it waits for
+/// `release-build`; without, it says whether the first run is still alive.
+const BUILD: &str = r#"#!/bin/sh
+G=$1
+n=$(( $(cat "$G/builds" 2>/dev/null || echo 0) + 1 )); echo $n > "$G/builds"
+[ $n = 2 ] || exit 0
+i=0
+if [ -f "$G/hold-second" ]; then
+  touch "$G/building"
+  while [ ! -f "$G/release-build" ] && [ $i -lt 1200 ]; do sleep 0.1; i=$((i+1)); done
+else
+  p=$(cat "$G/first-pid")
+  while kill -0 "$p" 2>/dev/null && [ $i -lt 600 ]; do sleep 0.1; i=$((i+1)); done
+  if kill -0 "$p" 2>/dev/null; then echo alive > "$G/old"; else echo gone > "$G/old"; fi
+  touch "$G/release"
+fi
+"#;
+
+/// A task whose agent asks for a check, hears of its failure while it goes on, changes the tree
+/// and asks again with `second` as the arguments.
+fn two_checks(
+    g: &Path,
+    second: serde_json::Value,
+) -> (Scratch, std::sync::Arc<mason_daemon::Daemon>) {
+    let turns = json!([
+        {"sh": "echo hello > hello.txt && git add -A && git -c user.name=t -c user.email=t@t commit -qm change"},
+        {"call": {"tool": "run_check", "args": {"name": "tests"}}},
+        {"sh": "echo fixed >> hello.txt"},
+        {"call": {"tool": "run_check", "args": second}},
+        {"sh": "git -c user.name=t -c user.email=t@t commit -qam fix"},
+        {"call": {"tool": "submit_change", "args": {"summary": "change", "head": "$HEAD"}}}
+    ]);
+    let s = Scratch::new("false", json!({"steps": {"develop": [turns]}}));
+    let def = DEFINITION.replace("@G@", &g.display().to_string());
+    s.push_files(
+        &[
+            (".mason/mason.toml", def.as_str()),
+            ("suite.sh", SUITE),
+            ("build.sh", BUILD),
+        ],
+        "project setup",
+    );
+    let d = s.start_with(|c| c.env_retry = Duration::from_millis(200));
+    file_task_as(&d, "Again", "Do it.", true, TrustSource::Owner, false);
+    (s, d)
+}
+
+#[test]
+fn a_check_ended_early_stops_its_remote_run() {
+    let g = tempfile::tempdir().unwrap();
+    let (_s, _d) = two_checks(g.path(), json!({"name": "tests"}));
+    let old = g.path().join("old");
+    wait_for("the second check's build to look", 240, || {
+        std::fs::read_to_string(&old).is_ok_and(|t| !t.is_empty())
+    });
+    // The first run was stopped when its check ended, not when the new one reached its suite.
+    assert_eq!(std::fs::read_to_string(&old).unwrap().trim(), "gone");
+}
+
+#[test]
+fn an_ended_check_leaves_the_newer_checks_state_alone() {
+    let g = tempfile::tempdir().unwrap();
+    let mark = |name: &str| std::fs::write(g.path().join(name), "").unwrap();
+    mark("hold-second");
+    // Another scope: the first check is replaced and runs on beside the second.
+    let (_s, d) = two_checks(g.path(), json!({"name": "tests", "changed": true}));
+    wait_for("the second check to build", 240, || {
+        g.path().join("building").exists()
+    });
+    let run = d
+        .live
+        .running()
+        .iter()
+        .find(|i| i.kind == Kind::Check)
+        .expect("a check is running")
+        .run;
+    let check = |i: usize| d.progress_of(run).expect("progress").checks[i].clone();
+    mark("release");
+    wait_for("the first check to end", 120, || !check(0).result.is_empty());
+    assert!(
+        d.live.running().iter().any(|i| i.kind == Kind::Check),
+        "the second check still counts as running"
+    );
+    mark("release-build");
+    wait_for("the second check's suite", 120, || {
+        g.path().join("second-running").exists()
+    });
+    assert_eq!(check(1).phase, CheckPhase::Running);
+    mark("release-second");
 }

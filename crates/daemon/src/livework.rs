@@ -24,6 +24,9 @@ pub struct Item {
     pub kind: Kind,
     pub task: u64,
     pub run: u64,
+    /// A check's own number: two checks of one step share `kind`, `task` and `run`. 0 for a
+    /// suite.
+    pub number: u64,
     /// The check's scope or the suite's name.
     pub what: String,
     /// Where it runs: `here`, `GitHub`, or the node's resource.
@@ -65,12 +68,14 @@ impl Live {
         self.items.lock().unwrap_or_else(|e| e.into_inner())
     }
 
-    /// A `run_check` call of `task`'s run is made. It counts only once it has begun.
-    pub fn enter_check(&self, task: u64, run: u64, what: &str, now_ms: u64) {
+    /// A `run_check` call of `task`'s run is made, known by `number`. It counts only once it
+    /// has begun.
+    pub fn enter_check(&self, number: u64, task: u64, run: u64, what: &str, now_ms: u64) {
         self.lock().push(Item {
             kind: Kind::Check,
             task,
             run,
+            number,
             what: what.into(),
             place: "here".into(),
             begun: false,
@@ -79,9 +84,9 @@ impl Live {
     }
 
     /// The call ended (a result, or the run is gone).
-    pub fn leave(&self, kind: Kind, task: u64, run: u64) {
+    pub fn leave_check(&self, number: u64) {
         self.lock()
-            .retain(|i| !(i.kind == kind && i.task == task && i.run == run));
+            .retain(|i| !(i.kind == Kind::Check && i.number == number));
     }
 
     /// A step's suites are over or between suites: none of `task`'s counts.
@@ -90,7 +95,14 @@ impl Live {
             .retain(|i| !(i.kind == Kind::Suite && i.task == task));
     }
 
-    /// Has the check passed its door already (a later phase of it goes on)?
+    /// Has this check passed its door already (a later phase of it goes on)?
+    pub fn check_has_begun(&self, number: u64) -> bool {
+        self.lock()
+            .iter()
+            .any(|i| i.kind == Kind::Check && i.number == number && i.begun)
+    }
+
+    /// Has any check or suite of the run passed its door?
     pub fn has_begun(&self, kind: Kind, task: u64, run: u64) -> bool {
         self.lock()
             .iter()
@@ -98,11 +110,11 @@ impl Live {
     }
 
     /// The check passes its door: it counts as running from here, at `place`.
-    pub fn begin_check(&self, task: u64, run: u64, place: &str, now_ms: u64) {
+    pub fn begin_check(&self, number: u64, place: &str, now_ms: u64) {
         if let Some(i) = self
             .lock()
             .iter_mut()
-            .find(|i| i.kind == Kind::Check && i.task == task && i.run == run)
+            .find(|i| i.kind == Kind::Check && i.number == number)
         {
             if !i.begun {
                 i.begun = true;
@@ -120,6 +132,7 @@ impl Live {
             kind: Kind::Suite,
             task,
             run,
+            number: 0,
             what: what.into(),
             place: place.into(),
             begun: true,
@@ -171,17 +184,32 @@ mod tests {
     #[test]
     fn a_check_counts_once_it_has_begun_and_not_after_it_leaves() {
         let l = Live::default();
-        l.enter_check(1291, 5, "exit-scripts", 0);
+        l.enter_check(1, 1291, 5, "exit-scripts", 0);
         assert!(l.running().is_empty());
-        l.begin_check(1291, 5, "marmot", 1_000);
+        l.begin_check(1, "marmot", 1_000);
         let r = l.running();
         assert_eq!(r.len(), 1);
         assert_eq!(
             r[0].line(721_000),
             "#1291 check (exit-scripts, marmot, 12 min)"
         );
-        l.leave(Kind::Check, 1291, 5);
+        l.leave_check(1);
         assert!(l.running().is_empty());
+    }
+
+    #[test]
+    fn a_check_that_leaves_takes_only_its_own_entry() {
+        let l = Live::default();
+        l.enter_check(1, 1291, 5, "old", 0);
+        l.begin_check(1, "GitHub", 0);
+        l.enter_check(2, 1291, 5, "new", 0);
+        assert!(!l.check_has_begun(2), "the older check's door is not its own");
+        l.begin_check(2, "marmot", 0);
+        assert_eq!(l.running()[0].place, "GitHub");
+        l.leave_check(1);
+        let r = l.running();
+        assert_eq!(r.len(), 1);
+        assert_eq!((r[0].what.as_str(), r[0].place.as_str()), ("new", "marmot"));
     }
 
     #[test]
