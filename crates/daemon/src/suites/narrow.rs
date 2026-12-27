@@ -1512,8 +1512,6 @@ fn set_names(
     crate::group_run::names_of(pkgs, known, &lines)
 }
 
-/// The test groups on the landing step: `picked` is `suite` as landing would run it, over the
-/// cargo command lines `lines`. `binaries`: `picked` is a rerun of whole test binaries, its
 /// What a landing run of `picked` (`suite` as narrowed, its command lines `lines`) leaves out:
 /// by the landing step's test groups, and what a member already passed. `binaries` is a command
 /// that names test binaries, which is only added to.
