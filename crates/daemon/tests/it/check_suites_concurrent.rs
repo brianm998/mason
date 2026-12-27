@@ -227,3 +227,19 @@ fn each_suite_keeps_its_own_verdict_and_log() {
         .collect();
     assert!(own.iter().all(|t| !(t.contains("own-output-lint-a") && t.contains("boom-b"))));
 }
+
+#[test]
+fn two_lanes_that_end_together_still_answer_the_agent() {
+    // Both suites hold until the owner skips testing, so both lanes end early. The gate that
+    // paces resumptions has just let its batch go, so whoever asks for the slot back waits in it:
+    // two lanes queueing there for the one task would leave one waiting for ever.
+    let fx = start(2, 2, &["hold"]);
+    wait_for("both suites to be running", 180, || fx.started() >= 2);
+    for other in 0..mason_daemon::pacing::RESUME_BATCH as u64 {
+        fx.d.pace_resume(TaskId(900_000 + other), &|| true);
+    }
+    fx.d.store
+        .add_debt(fx.t.0, "scratch", "step:test", "owner skipped", "brian", false, 0)
+        .unwrap();
+    fx.logs_with("The skip arrived while the check ran");
+}
