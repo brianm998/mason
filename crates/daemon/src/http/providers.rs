@@ -328,7 +328,7 @@ async fn account_release(Shared(d): Shared<Arc<Daemon>>, Json(b): Json<Value>) -
 async fn usage_status(Shared(d): Shared<Arc<Daemon>>) -> Res {
     let d2 = d.clone();
     let v = d
-        .pool
+        .view_pool
         .run(move || {
             let w = d2.world().map_err(store_err)?;
             let u = crate::views::Ctx::new(&d2, &w).usage();

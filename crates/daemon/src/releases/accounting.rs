@@ -129,7 +129,7 @@ pub fn wants(k: &EventKind) -> bool {
     )
 }
 
-/// Called from `Daemon::emit` after the event is stored. Queues a recompute on the blocking
+/// Called from `Daemon::emit` after the event is stored. Queues a recompute on the view
 /// pool and returns at once.
 pub fn on_event(d: &Arc<Daemon>, k: &EventKind) {
     if !wants(k) {
@@ -149,7 +149,8 @@ pub fn schedule(d: &Arc<Daemon>) {
     let queued = d.view_pool.spawn(move || {
         let a = d2.release_accounts();
         while a.dirty.swap(false, Ordering::SeqCst) {
-            refresh(&d2);
+            // Not something a person waits for: it leaves the views' connections alone.
+            mason_store::in_background(|| refresh(&d2));
         }
         a.running.store(false, Ordering::SeqCst);
         // An event that came between the last check and the store.
