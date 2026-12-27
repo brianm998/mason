@@ -584,28 +584,6 @@ fn saturated_pool(x: &Facts, l: &Limits, slow: &[&(u64, String, u64)]) -> bool {
         })
 }
 
-/// The first symptom that makes a high load reading worth a finding (stage s2397, decision 2172).
-fn load_symptom(x: &Facts, l: &Limits) -> Option<String> {
-    if x.queued > 0
-        && x.free_slots
-        && x.running == 0
-        && !x.paused
-        && x.queued_oldest_ms > l.queue_idle_ms
-    {
-        return Some("work is queued, slots are free and nothing started".into());
-    }
-    if x.slot_waits.iter().any(|(_, _, ms)| *ms > l.slot_wait_ms) {
-        return Some("tasks wait long for a slot".into());
-    }
-    if x.cpu_gate_held_ms >= l.cpu_gate_ms {
-        return Some("the CPU gate has held work back".into());
-    }
-    if x.late_loops >= l.late_loops {
-        return Some("the event loop woke late repeatedly".into());
-    }
-    None
-}
-
 pub fn judge(x: &Facts, l: &Limits) -> Vec<Finding> {
     let mut out = vec![];
     // stuck
@@ -1049,14 +1027,15 @@ pub fn judge(x: &Facts, l: &Limits) -> Vec<Finding> {
     }
     // An assumed-busy reading is a placeholder, not a measurement: no finding.
     if let Some(p) = x.load_pct.filter(|p| !x.load_assumed && *p >= l.load_pct) {
-        // A high reading alone is expected during batches (stage s2397, decision 2172).
-        if let Some(sym) = load_symptom(x, l) {
+        // A high reading alone is expected during batches: only a task waiting for a
+        // slot makes it worth a finding (stage s4127, decision 3878).
+        if !slow.is_empty() {
             let summary = format!("the machine is at {p}% load");
             let mut evidence = match x.load_source {
                 Some(src) => vec![format!("CPU reading from {src}")],
                 None => vec![],
             };
-            evidence.push(format!("with {sym}"));
+            evidence.push("with tasks wait long for a slot".into());
             out.push(f(
                 "overloaded:load".into(),
                 "overloaded",
@@ -2639,40 +2618,62 @@ mod tests {
         assert!(judge(&x, &l()).is_empty());
     }
 
-    #[test]
-    fn each_symptom_with_load_raises_it() {
-        let base = || Facts {
+    fn busy() -> Facts {
+        Facts {
             load_pct: Some(100),
             load_source: Some("loadavg"),
             ..Default::default()
+        }
+    }
+
+    #[test]
+    fn a_slot_wait_with_load_raises_it() {
+        let x = Facts {
+            slot_waits: vec![(3, "compile".into(), H)],
+            ..busy()
         };
+        let v = judge(&x, &l());
+        let f = v.iter().find(|f| f.key == "overloaded:load").unwrap();
+        assert!(f.evidence.iter().any(|e| e.contains("loadavg")));
+        assert!(f
+            .evidence
+            .iter()
+            .any(|e| e == "with tasks wait long for a slot"));
+    }
+
+    #[test]
+    fn each_load_without_a_waiting_task_is_silent() {
         let cases = [
             Facts {
-                slot_waits: vec![(3, "compile".into(), H)],
-                ..base()
-            },
-            Facts {
                 cpu_gate_held_ms: H,
-                ..base()
+                ..busy()
             },
             Facts {
                 late_loops: 3,
-                ..base()
+                ..busy()
             },
             Facts {
                 queued: 2,
                 free_slots: true,
                 running: 0,
                 queued_oldest_ms: H,
-                ..base()
+                ..busy()
             },
         ];
         for x in cases {
-            let v = judge(&x, &l());
-            let f = v.iter().find(|f| f.key == "overloaded:load").unwrap();
-            assert!(f.evidence.iter().any(|e| e.contains("loadavg")));
-            assert!(f.evidence.iter().any(|e| e.starts_with("with ")));
+            let found = keys(&judge(&x, &l()));
+            assert!(!found.is_empty(), "the symptom keeps its own finding");
+            assert!(!found.contains(&"overloaded:load".to_string()), "{found:?}");
         }
+    }
+
+    #[test]
+    fn a_slot_wait_at_the_limit_does_not_raise_load() {
+        let x = Facts {
+            slot_waits: vec![(3, "compile".into(), l().slot_wait_ms)],
+            ..busy()
+        };
+        assert!(judge(&x, &l()).is_empty());
     }
 
     #[test]
