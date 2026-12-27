@@ -49,7 +49,16 @@ import androidx.compose.ui.unit.dp
 import kotlinx.coroutines.flow.first
 import mason.monitor.TaskCardSize
 import androidx.compose.ui.unit.sp
+import androidx.compose.animation.core.SnapSpec
+import androidx.compose.ui.layout.onGloballyPositioned
+import androidx.compose.ui.layout.positionInParent
+import kotlin.math.roundToInt
 import mason.monitor.*
+import mason.monitor.ui.Fading
+import mason.monitor.ui.GraphRelayAnimation
+import mason.monitor.ui.KeepAnchor
+import mason.monitor.ui.graphCanvasBox
+import mason.monitor.ui.graphCardBox
 import mason.monitor.ui.GraphCardAnimation
 import mason.monitor.ui.GraphMotion
 import mason.monitor.ui.distinctKeys
@@ -137,9 +146,15 @@ internal fun phoneCardStyles(t: Typography): PhoneCardStyles {
     return PhoneCardStyles(key = body.copy(fontWeight = FontWeight.SemiBold), project = body, title = body, status = body)
 }
 
+/** The lines a phone card draws under its key line, each with its line count. */
+internal fun phoneCardLines(fit: TaskCardLayout.Fit): List<Pair<TaskCardLayout.Line, Int>> = listOfNotNull(
+    (TaskCardLayout.Line.TITLE to fit.titleLines).takeIf { fit.titleLines > 0 },
+    (TaskCardLayout.Line.ACTIVITY to 1).takeIf { fit.shows(TaskCardLayout.Line.ACTIVITY) },
+)
+
 @OptIn(ExperimentalFoundationApi::class)
 @Composable
-private fun Card(n: GraphNode, geo: TaskGraphGeometry, generation: Int, leaving: Boolean, onOpen: (Page) -> Unit) {
+private fun Card(n: GraphNode, geo: TaskGraphGeometry, holder: GraphMotion, leaving: Boolean, onOpen: (Page) -> Unit) {
     val ink = Color.White
     // Task #2835: the text uses the theme's styles (sp, so it follows the system text size) and the box and
     // line metrics grow with that same zoom.
@@ -152,6 +167,8 @@ private fun Card(n: GraphNode, geo: TaskGraphGeometry, generation: Int, leaving:
     val prioColor = phonePriorityColor(prio) ?: ink
     val styles = phoneCardStyles(MaterialTheme.typography)
     var panel by remember { mutableStateOf(false) }
+    val generation = holder.generation
+    val lineFade = holder.lineFade
     val badge = TaskBadgeStyle.of(n.badge)
     // The fill blends to a new status colour, but never from the colour shown before a reset.
     val motion = LocalMotion.current
@@ -159,7 +176,7 @@ private fun Card(n: GraphNode, geo: TaskGraphGeometry, generation: Int, leaving:
     val blended = if (motion.normal == 0) null else key(generation) { animateColorAsState(target, motion.normalSpec(), label = "card-fill") }
     Box {
     Column(
-        Modifier.size(geo.cardWidth.dp, geo.cardHeight.dp)
+        Modifier.graphCardBox(holder, geo)
             .clip(RoundedCornerShape(6.dp))
             // Read in the draw phase: a blend does not recompose the card.
             .drawBehind { drawRect(blended?.value ?: target) }
@@ -177,8 +194,13 @@ private fun Card(n: GraphNode, geo: TaskGraphGeometry, generation: Int, leaving:
             Text(n.project, color = ink, style = styles.project, maxLines = 1, overflow = TextOverflow.Ellipsis, modifier = Modifier.weight(1f, fill = false))
             if (prioWord.isNotEmpty()) Text(prioWord, color = prioColor, style = styles.key, maxLines = 1, softWrap = false, modifier = Modifier.testTag("graph:card:${n.id}:priority"))
         }
-        if (fit.titleLines > 0) Text(n.title, color = ink, style = styles.title, maxLines = fit.titleLines, overflow = TextOverflow.Ellipsis)
-        if (fit.shows(TaskCardLayout.Line.ACTIVITY)) Text(n.status_text, color = ink, style = styles.status, maxLines = 1, overflow = TextOverflow.Ellipsis)
+        // Keyed by the generation: nothing fades across a new project or connection.
+        key(generation) {
+            Fading(cardSize, phoneCardLines(fit), lineFade, fade = lineFade !is SnapSpec<*>) { line, count ->
+                if (line == TaskCardLayout.Line.TITLE) Text(n.title, color = ink, style = styles.title, maxLines = count, overflow = TextOverflow.Ellipsis)
+                else Text(n.status_text, color = ink, style = styles.status, maxLines = 1, overflow = TextOverflow.Ellipsis)
+            }
+        }
     }
     if (badge != null) {
         val d = (TaskBadgeStyle.DIAMETER * geo.scale).dp
@@ -276,13 +298,13 @@ private fun GraphControls(model: MonitorModel) {
  * view came over, and nothing moves across a new one.
  */
 @Composable
-private fun GraphCanvas(g: mason.v1.TaskGraphView, geo: TaskGraphGeometry, connection: Int, onOpen: (Page) -> Unit, modifier: Modifier, tag: String = "graph:canvas") {
+private fun GraphCanvas(g: mason.v1.TaskGraphView, geo: TaskGraphGeometry, connection: Int, onOpen: (Page) -> Unit, modifier: Modifier, tag: String = "graph:canvas", shown: GraphMotion = remember { GraphMotion() }) {
     val density = LocalDensity.current.density
     val edge = edgeColor()
     val sep = MaterialTheme.colorScheme.outlineVariant
-    val shown = remember { GraphMotion() }
     shown.update(g, geo, connection, LocalMotion.current)
-    Box(modifier.size(geo.canvasWidth.dp, geo.canvasHeight.dp).testTag(tag)) {
+    GraphRelayAnimation(shown, shown.relay)
+    Box(modifier.graphCanvasBox(shown, geo).testTag(tag)) {
         val zoneKeys = distinctKeys(g.zones.map { it.state })
         g.zones.forEachIndexed { i, z ->
             key(shown.generation, "zone", zoneKeys[i]) {
@@ -323,7 +345,7 @@ private fun GraphCanvas(g: mason.v1.TaskGraphView, geo: TaskGraphGeometry, conne
             }
         }
         val updates = shown.updates
-        Canvas(Modifier.size(geo.canvasWidth.dp, geo.canvasHeight.dp)) {
+        Canvas(Modifier.graphCanvasBox(shown, geo)) {
             val d = density
             if (updates == 0) return@Canvas
             for ((alpha, edges) in shown.edgesByAlpha(g.edges, geo)) for (e in edges) {
@@ -356,12 +378,22 @@ private fun GraphCanvas(g: mason.v1.TaskGraphView, geo: TaskGraphGeometry, conne
                     // ModulateAlpha: an offscreen layer would cut off the badge, which sticks out of the card.
                     .graphicsLayer { this.alpha = alpha.value; compositingStrategy = CompositingStrategy.ModulateAlpha }
                     .let { if (leaving) it.clearAndSetSemantics {}.noInput() else it }) {
-                    Card(c.node, geo, shown.generation, leaving, if (leaving) ({}) else onOpen)
+                    Card(c.node, geo, shown, leaving, if (leaving) ({}) else onOpen)
                 }
             }
         }
     }
 }
+
+/** The screen's scroll, for a page that keeps its place in it; null where the page is not in one. */
+internal val LocalPageScroll = compositionLocalOf<ScrollState?> { null }
+
+/** How far the screen, scrolled to [page] px, is into a canvas that starts at [canvasTop]; 0 above it. */
+internal fun phoneCanvasScroll(page: Int, canvasTop: Int): Int = (page - canvasTop).coerceAtLeast(0)
+
+/** The screen scroll that is [into] px into the canvas; a screen still above the canvas stays where it is. */
+internal fun phonePageScroll(page: Int, canvasTop: Int, into: Int): Int =
+    if (into <= 0 && page <= canvasTop) page else canvasTop + into
 
 /** The full page: controls, then the graph scrolling sideways (the screen scrolls it down): zone headings, edges in one layer, cards on top. */
 @Composable
@@ -374,11 +406,12 @@ fun GraphPage(model: MonitorModel, onOpen: (Page) -> Unit) {
     val scale = model.graphScale
     var placed by remember { mutableStateOf(false) }
     TextButton({ onOpen(Page.Timeline) }, Modifier.padding(horizontal = 8.dp).testTag("graph:timeline")) { Text("Timeline") }
-    LaunchedEffect(g != null, vertical) {
-        if (g == null) return@LaunchedEffect
-        // Vertical starts at the top (Queued); the page's own scroll handles the rest.
-        if (vertical || placed) return@LaunchedEffect
+    // The opening scroll is for the first view; a later rotate or size change keeps its place (#3766).
+    LaunchedEffect(g != null) {
+        if (g == null || placed) return@LaunchedEffect
         placed = true
+        // Vertical starts at the top (Queued); the page's own scroll handles the rest.
+        if (vertical) return@LaunchedEffect
         val slot = g.openingSlot() ?: return@LaunchedEffect
         scroll.scrollTo((TaskGraphGeometry.of(g, scale, false, fontScale0, TaskCardSize.fromLegacyScale(scale)).slotOffset(slot) * density).toInt())
     }
@@ -389,7 +422,20 @@ fun GraphPage(model: MonitorModel, onOpen: (Page) -> Unit) {
     val fontScale = LocalDensity.current.fontScale.toDouble()
     val geo = remember(g, scale, vertical, fontScale) { TaskGraphGeometry.of(g, scale, vertical, fontScale, TaskCardSize.fromLegacyScale(scale)) }
     GraphControls(model)
-    GraphCanvas(g, geo, model.taskGraphFrom, onOpen, Modifier.horizontalScroll(scroll))
+    val shown = remember { GraphMotion() }
+    shown.update(g, geo, model.taskGraphFrom, LocalMotion.current)
+    // The screen's own scroll is the graph's way down; [canvasTop] is where the canvas starts in it.
+    val page = LocalPageScroll.current
+    var canvasTop by remember { mutableStateOf(0) }
+    KeepAnchor(shown, geo,
+        viewport = { GPoint(scroll.viewportSize / density.toDouble(), 0.0) },
+        read = { GPoint(scroll.value / density.toDouble(), phoneCanvasScroll(page?.value ?: 0, canvasTop) / density.toDouble()) },
+        write = {
+            scroll.scrollTo((it.x * density).roundToInt())
+            page?.scrollTo(phonePageScroll(page.value, canvasTop, (it.y * density).roundToInt()))
+        })
+    GraphCanvas(g, geo, model.taskGraphFrom, onOpen,
+        Modifier.onGloballyPositioned { canvasTop = it.positionInParent().y.roundToInt() }.horizontalScroll(scroll), shown = shown)
     if (g.hidden_history > 0) {
         Text("${g.hidden_history} older landed or failed tasks not shown", Modifier.padding(16.dp).testTag("graph:hidden"),
             style = MaterialTheme.typography.bodySmall, color = MaterialTheme.colorScheme.onSurfaceVariant)
