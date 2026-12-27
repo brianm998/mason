@@ -2204,6 +2204,24 @@ impl Store {
         })
     }
 
+    /// One override of a task: its value, who set it and when.
+    pub fn task_override_row(
+        &self,
+        task: u64,
+        key: &str,
+    ) -> Result<Option<(String, String, u64)>, StoreError> {
+        let k = key.to_string();
+        self.read(move |c| {
+            let mut st = c.prepare(
+                "SELECT value, owner, created_at FROM task_overrides WHERE task = ?1 AND key = ?2",
+            )?;
+            let mut rows = st.query_map(params![task as i64, k], |r| {
+                Ok((r.get(0)?, r.get(1)?, r.get::<_, i64>(2)? as u64))
+            })?;
+            rows.next().transpose()
+        })
+    }
+
     pub fn task_overrides(&self, task: u64) -> Result<Vec<(String, String)>, StoreError> {
         self.read(move |c| {
             let mut st =
