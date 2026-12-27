@@ -643,6 +643,8 @@ public final class MonitorModel {
     private var overrides: [String: Bool] = [:]
     /// Where the sidebar should scroll to (a tile was clicked).
     public var scrollTarget: String?
+    /// The click that set `scrollTarget` also opened a section, so its rows are still to be laid out.
+    @ObservationIgnored public private(set) var scrollTargetUnfolds = false
     public var lastResult: String?
     /// What the last Skip testing click did ("Skipped testing for 4 tasks", "Nothing to skip: ..."),
     /// kept apart from `lastResult` so the daemon's next ok result does not wipe it.
@@ -1037,6 +1039,7 @@ public final class MonitorModel {
     /// that has tasks.
     public func reveal(state: String) {
         let secs = tileSections(state)
+        scrollTargetUnfolds = secs.contains { !isExpanded($0) }
         for s in secs where s.state != state { setExpanded(s.state, true) }
         setExpanded(state, true)
         showSidebar()
