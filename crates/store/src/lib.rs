@@ -576,6 +576,10 @@ pub struct HeldProposal {
     pub count: u32,
     pub first_at: u64,
     pub last_at: u64,
+    /// The tasks whose agents reported it, oldest first (`from_task` is the first).
+    pub reporters: Vec<u64>,
+    /// The proposed task it was filed as once enough tasks had reported it.
+    pub filed_task: Option<u64>,
 }
 
 /// The owner's standing approval of protected-file changes in one project (#2496).
@@ -3138,6 +3142,151 @@ impl Store {
         })
     }
 
+    /// The mean kept time of each test of a suite, over every host but `wait:` ones, and when
+    /// it was last recorded: `(test, mean_ms, at_ms)` (test groups). Only rows from the 14 days
+    /// before the test's newest one count, so a host that no longer runs it does not hold it in
+    /// its old group.
+    pub fn test_means(
+        &self,
+        project: &str,
+        suite: &str,
+    ) -> Result<Vec<(String, f64, u64)>, StoreError> {
+        let (p, s) = (project.to_string(), suite.to_string());
+        self.read(move |c| {
+            let mut st = c.prepare(
+                "SELECT test, AVG(ms), MAX(at_ms) FROM ( \
+                   SELECT test, ms, at_ms, MAX(at_ms) OVER (PARTITION BY test) AS newest \
+                   FROM test_times \
+                   WHERE project = ?1 AND suite = ?2 AND substr(host, 1, 5) != 'wait:') \
+                 WHERE at_ms >= newest - 1209600000 \
+                 GROUP BY test ORDER BY test",
+            )?;
+            let rows = st.query_map(params![p, s], |r| {
+                Ok((r.get(0)?, r.get(1)?, r.get::<_, i64>(2)?.max(0) as u64))
+            })?;
+            rows.collect()
+        })
+    }
+
+    /// The suites of a project that have recorded test times.
+    pub fn timed_suites(&self, project: &str) -> Result<Vec<String>, StoreError> {
+        let p = project.to_string();
+        self.read(move |c| {
+            let mut st = c.prepare(
+                "SELECT DISTINCT suite FROM test_times WHERE project = ?1 ORDER BY suite",
+            )?;
+            let rows = st.query_map(params![p], |r| r.get(0))?;
+            rows.collect()
+        })
+    }
+
+    /// The stored test groups of a project, of one suite or of all.
+    pub fn test_group_rows(
+        &self,
+        project: &str,
+        suite: Option<&str>,
+    ) -> Result<Vec<TestGroupRow>, StoreError> {
+        let (p, s) = (project.to_string(), suite.map(str::to_string));
+        self.read(move |c| {
+            // `suite` in its own branch, so that the primary key serves it.
+            let filter = if s.is_some() { " AND suite = ?2" } else { "" };
+            let mut st = c.prepare(&format!(
+                "SELECT suite, test, grp, mean_ms, since_ms, seen_ms FROM test_group \
+                 WHERE project = ?1{filter} ORDER BY suite, test"
+            ))?;
+            let read = |r: &rusqlite::Row| {
+                Ok(TestGroupRow {
+                    suite: r.get(0)?,
+                    test: r.get(1)?,
+                    group: r.get(2)?,
+                    mean_ms: r.get(3)?,
+                    since_ms: r.get::<_, i64>(4)?.max(0) as u64,
+                    seen_ms: r.get::<_, i64>(5)?.max(0) as u64,
+                })
+            };
+            let rows = match &s {
+                Some(s) => st.query_map(params![p, s], read)?,
+                None => st.query_map(params![p], read)?,
+            };
+            rows.collect()
+        })
+    }
+
+    /// Write the changed rows of one suite and drop the tests in `gone`, in one transaction.
+    pub fn write_test_groups(
+        &self,
+        project: &str,
+        suite: &str,
+        changed: Vec<TestGroupRow>,
+        gone: Vec<String>,
+    ) -> Result<(), StoreError> {
+        if changed.is_empty() && gone.is_empty() {
+            return Ok(());
+        }
+        let (p, s) = (project.to_string(), suite.to_string());
+        self.write(move |c| {
+            let mut ins = c.prepare(
+                "INSERT OR REPLACE INTO test_group(project, suite, test, grp, mean_ms, since_ms, \
+                 seen_ms) VALUES (?1,?2,?3,?4,?5,?6,?7)",
+            )?;
+            for r in &changed {
+                ins.execute(params![
+                    p,
+                    s,
+                    r.test,
+                    r.group,
+                    r.mean_ms,
+                    r.since_ms as i64,
+                    r.seen_ms as i64
+                ])?;
+            }
+            let mut del = c.prepare(
+                "DELETE FROM test_group WHERE project = ?1 AND suite = ?2 AND test = ?3",
+            )?;
+            for t in &gone {
+                del.execute(params![p, s, t])?;
+            }
+            Ok(())
+        })
+    }
+
+    /// The borders the project's tests were last sorted by.
+    pub fn test_group_borders(&self, project: &str) -> Result<Option<String>, StoreError> {
+        let p = project.to_string();
+        self.read(move |c| {
+            c.query_row(
+                "SELECT borders FROM test_group_borders WHERE project = ?1",
+                params![p],
+                |r| r.get(0),
+            )
+            .optional()
+        })
+    }
+
+    pub fn set_test_group_borders(&self, project: &str, borders: &str) -> Result<(), StoreError> {
+        let (p, b) = (project.to_string(), borders.to_string());
+        self.write(move |c| {
+            c.execute(
+                "INSERT OR REPLACE INTO test_group_borders(project, borders) VALUES (?1,?2)",
+                params![p, b],
+            )?;
+            Ok(())
+        })
+    }
+
+    /// Forget a project's groups (it has none any more).
+    pub fn clear_test_groups(&self, project: &str) -> Result<(), StoreError> {
+        let p = project.to_string();
+        self.write(move |c| {
+            c.execute("DELETE FROM test_group WHERE project = ?1", params![p])?;
+            c.execute(
+                "DELETE FROM test_group_borders WHERE project = ?1",
+                params![p],
+            )?;
+            Ok(())
+        })
+    }
+
     /// Record how long each test executable of a finished run took (s649): `(target, ms)`. The
     /// last [`TEST_TIME_RUNS`] are kept per project, suite and target.
     pub fn record_target_times(
@@ -3238,6 +3387,36 @@ impl Store {
             )?;
             for name in &n {
                 ins.execute(params![p, d, t, name, now_ms as i64])?;
+            }
+            Ok(())
+        })
+    }
+
+    /// Forget the green rows of `names` under this key: a later run of the same tree saw them
+    /// fail.
+    pub fn drop_test_greens(
+        &self,
+        project: &str,
+        def_hash: &str,
+        tree: &str,
+        host_kind: &str,
+        names: &[String],
+    ) -> Result<(), StoreError> {
+        let (p, d, t, h, n) = (
+            project.to_string(),
+            def_hash.to_string(),
+            tree.to_string(),
+            host_kind.to_string(),
+            names.to_vec(),
+        );
+        self.write(move |c| {
+            let mut del = c.prepare(
+                "DELETE FROM test_greens WHERE key_id = (SELECT id FROM test_green_keys \
+                 WHERE project = ?1 AND def_hash = ?2 AND tree = ?3 AND host_kind = ?4) \
+                 AND name_id = (SELECT id FROM test_green_names WHERE name = ?5)",
+            )?;
+            for name in &n {
+                del.execute(params![p, d, t, h, name])?;
             }
             Ok(())
         })
@@ -3349,7 +3528,8 @@ impl Store {
     }
 
     /// `(tree, test)` of every green row of `project` for one of `tests`, under any suite
-    /// definition or host, that no red row of the same tree and test is as new as (task 3818).
+    /// definition or host but `develop`, that no red row of the same tree and test is as new as
+    /// (task 3818).
     pub fn green_rows_of(
         &self,
         project: &str,
@@ -3365,7 +3545,8 @@ impl Store {
                 "SELECT DISTINCT k.tree, n.name FROM test_green_names n \
                  CROSS JOIN test_green_keys k \
                  CROSS JOIN test_greens g ON g.key_id = k.id AND g.name_id = n.id \
-                 WHERE k.project = ? AND n.name IN ({marks}) AND NOT EXISTS \
+                 WHERE k.project = ? AND k.host_kind <> 'develop' AND n.name IN ({marks}) \
+                   AND NOT EXISTS \
                    (SELECT 1 FROM test_reds r WHERE r.project = k.project AND r.tree = k.tree \
                     AND (r.test = n.name OR substr(r.test, 1, length(n.name) + 2) = n.name || ' (') \
                     AND r.at_ms >= g.at_ms)"
@@ -7372,11 +7553,13 @@ impl Store {
         })
     }
 
-    /// Count one more sighting of held proposal `id`; returns the new count.
+    /// Count one more sighting of held proposal `id`, by the task `reporter` if one made it;
+    /// returns the new count.
     pub fn bump_held_proposal(
         &self,
         id: u64,
         reason: &str,
+        reporter: Option<u64>,
         now_ms: u64,
     ) -> Result<u32, StoreError> {
         let r = reason.to_string();
@@ -7385,6 +7568,12 @@ impl Store {
                 "UPDATE held_proposals SET count = count + 1, last_at = ?2, reason = ?3 WHERE id = ?1",
                 params![id as i64, now_ms as i64, r],
             )?;
+            if let Some(t) = reporter {
+                c.execute(
+                    "UPDATE held_proposals SET reporters = reporters || ?2 || ' ' WHERE id = ?1",
+                    params![id as i64, t.to_string()],
+                )?;
+            }
             c.query_row("SELECT count FROM held_proposals WHERE id = ?1", params![id as i64], |r| r.get::<_, i64>(0))
                 .map(|n| n as u32)
         })
@@ -7393,7 +7582,7 @@ impl Store {
     /// Held proposals, most often seen first.
     pub fn held_proposals(&self) -> Result<Vec<HeldProposal>, StoreError> {
         self.read(move |c| {
-            let mut st = c.prepare("SELECT id, project, source, from_task, title, body, evidence, reason, count, first_at, last_at FROM held_proposals ORDER BY count DESC, id")?;
+            let mut st = c.prepare("SELECT id, project, source, from_task, title, body, evidence, reason, count, first_at, last_at, reporters, filed_task FROM held_proposals ORDER BY count DESC, id")?;
             let rows = st.query_map([], |r| {
                 Ok(HeldProposal {
                     id: r.get::<_, i64>(0)? as u64,
@@ -7407,9 +7596,33 @@ impl Store {
                     count: r.get::<_, i64>(8)? as u32,
                     first_at: r.get::<_, i64>(9)? as u64,
                     last_at: r.get::<_, i64>(10)? as u64,
+                    reporters: {
+                        let first = r.get::<_, Option<i64>>(3)?.map(|x| x as u64);
+                        let later: String = r.get(11)?;
+                        let mut all: Vec<u64> = first.into_iter().collect();
+                        for t in later.split_whitespace().filter_map(|x| x.parse().ok()) {
+                            if !all.contains(&t) {
+                                all.push(t);
+                            }
+                        }
+                        all
+                    },
+                    filed_task: r.get::<_, Option<i64>>(12)?.map(|x| x as u64),
                 })
             })?;
             rows.collect()
+        })
+    }
+
+    /// Record that held proposal `id` was filed as the proposed task `task`.
+    pub fn set_held_filed(&self, id: u64, task: u64, reason: &str) -> Result<(), StoreError> {
+        let r = reason.to_string();
+        self.write(move |c| {
+            c.execute(
+                "UPDATE held_proposals SET filed_task = ?2, reason = ?3 WHERE id = ?1",
+                params![id as i64, task as i64, r],
+            )
+            .map(|_| ())
         })
     }
 
@@ -9831,6 +10044,20 @@ pub const TEST_GREEN_KEEP_MS: u64 = 14 * 24 * 3600 * 1000;
 
 /// `(project, suite, test, host)`: what [`rank_slowest`] groups times by.
 pub type SlowKey = (String, String, String, String);
+
+/// One test's stored group (test groups). `group` empty and `mean_ms` `None`: the test ran and
+/// recorded no time.
+#[derive(Clone, Debug, PartialEq)]
+pub struct TestGroupRow {
+    pub suite: String,
+    pub test: String,
+    pub group: String,
+    pub mean_ms: Option<f64>,
+    /// When it entered this group.
+    pub since_ms: u64,
+    /// When a time (or an untimed run) of it was last recorded.
+    pub seen_ms: u64,
+}
 
 /// One entry of [`Store::slowest_tests`].
 #[derive(Clone, Debug, PartialEq, Eq)]

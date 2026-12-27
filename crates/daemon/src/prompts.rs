@@ -1076,6 +1076,7 @@ mod tests {
 
     fn proj() -> ProjectCfg {
         ProjectCfg {
+            test_groups: None,
             id: "p".into(),
             path: PathBuf::from("/r"),
             base: "main".into(),
