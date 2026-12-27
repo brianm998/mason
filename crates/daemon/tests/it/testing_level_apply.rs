@@ -6,6 +6,7 @@
 
 use crate::support::*;
 use mason_core::testing_level::{Testing, TestingLevel as L};
+use mason_core::{State, TrustSource};
 use mason_daemon::scope::{member_levels, step_line, wants_for, widest_level, Wants};
 use mason_daemon::Daemon;
 use serde_json::{json, Value};
@@ -144,4 +145,100 @@ fn step_summary_names_the_effective_level_and_why() {
     let none = Testing::from_overrides(&d.store.task_overrides(plain).unwrap());
     assert_eq!(step_line(none, &wants_for(dir.path(), &paths)), None);
     drop(s);
+}
+
+/// `guards` needs nothing and reds while `crates/x/bad.txt` exists; `slow` holds a slot.
+const DEF: &str = r#"schema = 1
+start = "develop"
+
+[resource.test-suite]
+count = 2
+
+[step.develop]
+type = "agent"
+category = "developing"
+next = "test"
+
+[step.test]
+type = "test"
+category = "testing"
+uses = { test-suite = 1 }
+suites = ["slow", "guards"]
+on_red = "develop"
+max_rounds = 2
+next = "land"
+
+[step.land]
+type = "landing"
+category = "landing"
+
+[suite.slow]
+command = "echo ran >> GDIR/slow; echo 'PASS slow'"
+parser = "regex"
+pass_regex = '^PASS (.+)$'
+fail_regex = '^FAIL (.+)$'
+min_tests = 1
+level = "unit"
+uses = { test-suite = 1 }
+
+[suite.guards]
+command = "if [ -e crates/x/bad.txt ]; then echo red >> GDIR/guards; echo 'FAIL guards'; exit 1; else echo green >> GDIR/guards; echo 'PASS guards'; fi"
+parser = "regex"
+pass_regex = '^PASS (.+)$'
+fail_regex = '^FAIL (.+)$'
+min_tests = 1
+level = "unit"
+uses = {}
+
+[binding.unit]
+when = ["development", "test_step"]
+
+[impact]
+"crates/**" = ["slow", "guards"]
+"#;
+
+/// A task at `level` whose first change reds `guards` and whose second takes that back: the
+/// test step must be red once and send it back, and never run the suite that holds a slot.
+fn red_guard_sends_back(level: &str) {
+    let g = tempfile::tempdir().unwrap();
+    let turn = |change: &str| {
+        json!([
+            {"sh": format!("{change} && git add -A && git -c user.name=t -c user.email=t@t commit -qm change")},
+            {"call": {"tool": "submit_change", "args": {"summary": "change", "head": "$HEAD"}}}
+        ])
+    };
+    let s = Scratch::new(
+        "false",
+        json!({"steps": {"develop": [
+            turn("mkdir -p crates/x && echo a > crates/x/bad.txt"),
+            turn("git rm -q crates/x/bad.txt && mkdir -p crates/x && echo a > crates/x/good.txt"),
+        ]}}),
+    );
+    let def = DEF.replace("GDIR", &g.path().display().to_string());
+    s.push_files(&[(".mason/mason.toml", def.as_str())], "project setup");
+    let d = s.start_with(|c| c.env_retry = std::time::Duration::from_millis(200));
+    let t = file_task_as(&d, "Guarded", "Do it.", true, TrustSource::Owner, false);
+    d.store
+        .set_task_override(t.0, "testing.level", level, "owner", 1)
+        .unwrap();
+    wait_state(&d, t, State::Landed, 240);
+    let read = |n: &str| std::fs::read_to_string(g.path().join(n)).unwrap_or_default();
+    assert!(read("guards").starts_with("red\n"), "{:?}", read("guards"));
+    assert_eq!(read("slow"), "", "a suite that holds a slot ran at {level}");
+    let line = std::fs::read_to_string(d.cfg.task_dir(t.0).join(mason_daemon::suites::LEVEL_FILE))
+        .unwrap();
+    assert_eq!(
+        line,
+        format!("testing level: {level}; run as they need nothing: guards")
+    );
+}
+
+#[test]
+fn a_smoke_task_still_runs_a_suite_that_needs_nothing() {
+    red_guard_sends_back("smoke");
+}
+
+#[test]
+fn a_none_task_still_runs_a_suite_that_needs_nothing() {
+    red_guard_sends_back("none");
 }

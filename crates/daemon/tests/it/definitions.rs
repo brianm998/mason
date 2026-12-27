@@ -1206,3 +1206,10 @@ fn favor_remote_runs_here_only_while_github_is_full_and_this_machine_has_room() 
     }
     forget();
 }
+
+#[test]
+fn masons_own_landing_file_turns_the_blame_step_on() {
+    let c = mason_landing::config::parse(include_str!("../../../../.mason/landing.toml")).unwrap();
+    assert!(c.llm_blame);
+    assert!(c.ignored.is_empty(), "{:?}", c.ignored);
+}

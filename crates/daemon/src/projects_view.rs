@@ -5,6 +5,7 @@
 //! project whatever the subscription's project filter says. The health comes from one pure
 //! function in `mason_core::project_health`; this module only gathers its facts.
 
+use crate::daemon::Daemon;
 use crate::views::Ctx;
 use mason_core::project_health::{health, problems, Facts, ReleaseFailure};
 use mason_core::{ReleaseStepState, State};
@@ -66,7 +67,7 @@ pub fn projects(ctx: &Ctx) -> ProjectsView {
             .filter(|f| f.project == name)
             .collect();
         let (release, release_failures) = release_card(ctx, &name, snaps.get(&name));
-        let ci = ci_card(ctx, p);
+        let ci = ci_card(ctx.d, p);
         let entered = |st: State| -> Vec<(u64, u64)> {
             let mut v: Vec<(u64, u64)> = tasks
                 .iter()
@@ -84,17 +85,7 @@ pub fn projects(ctx: &Ctx) -> ProjectsView {
                 .collect()
         });
         let ci_freeze = freeze_rows.iter().find(|f| f.source == "ci");
-        // A red is named by its cause, which a landing does not change (task 3816).
-        let red = ci.state == "red" || ci.full_state == "red" || ci_freeze.is_some();
-        let base_ref = if let Some(c) = red.then(|| crate::basecause::present(ctx.d, &name)).flatten() {
-            c.id
-        } else if ci.state == "red" && !ci.sha.is_empty() {
-            ci.sha.clone()
-        } else if ci.full_state == "red" && !ci.full_sha.is_empty() {
-            ci.full_sha.clone()
-        } else {
-            ci_freeze.map_or_else(String::new, |f| f.reason.clone())
-        };
+        let base_ref = base_ref_of(ctx.d, &name, &ci, ci_freeze);
         let facts = Facts {
             project: name.clone(),
             failed_tasks: entered(State::Failed),
@@ -137,9 +128,15 @@ pub fn projects(ctx: &Ctx) -> ProjectsView {
             .into_iter()
             .map(|p| {
                 let fix = crate::problems::fix_state(ctx.d, ctx.w, &p);
-                // Nobody on it and something to say: the clients show only the line then.
+                // Nobody on it and something to say: the clients show only the line then. A
+                // fix that says more than its first task's link goes on the line too, which
+                // wraps (task 3817).
+                let more = fix.line.starts_with("Fixing:")
+                    && fix.line != format!("Fixing: #{}", fix.task);
                 let line = if fix.state == "none" && !fix.line.is_empty() {
                     format!("{}: {}", p.line, fix.line)
+                } else if fix.state == "fixing" && more {
+                    format!("{}. {}", p.line, fix.line)
                 } else {
                     p.line
                 };
@@ -268,9 +265,58 @@ fn release_card(
 
 /// The CI card: what the base-branch watch read at its last poll, never a request of its own.
 /// A project with no `[ci]` has none; one with `[ci]` but no watch has no reading (`unknown`).
-fn ci_card(ctx: &Ctx, p: &crate::config::ProjectCfg) -> CiStatus {
+/// What the key of a red base ends in. A red is named by its cause, which a landing does not
+/// change (task 3816).
+fn base_ref_of(
+    d: &Daemon,
+    project: &str,
+    ci: &CiStatus,
+    ci_freeze: Option<&mason_store::FreezeRow>,
+) -> String {
+    let red = ci.state == "red" || ci.full_state == "red" || ci_freeze.is_some();
+    if let Some(c) = red.then(|| crate::basecause::present(d, project)).flatten() {
+        c.id
+    } else if ci.state == "red" && !ci.sha.is_empty() {
+        ci.sha.clone()
+    } else if ci.full_state == "red" && !ci.full_sha.is_empty() {
+        ci.full_sha.clone()
+    } else {
+        ci_freeze.map_or_else(String::new, |f| f.reason.clone())
+    }
+}
+
+/// The red-base problems of `p` as the card keys them, each with its cause in words, without
+/// building the card: the alert pass runs far more often than the card is looked at.
+pub(crate) fn red_base_problems(
+    d: &Daemon,
+    p: &crate::config::ProjectCfg,
+    freezes: &[mason_store::FreezeRow],
+) -> Vec<(String, String)> {
+    let ci = ci_card(d, p);
+    let mine = || freezes.iter().filter(|f| f.project == p.id);
+    let ci_freeze = mine().find(|f| f.source == "ci");
+    let mut out = vec![];
+    if let Some(f) = mine().find(|f| f.source != "ci") {
+        let key = format!("freeze:{}:{}", p.id, f.since);
+        if crate::diagproblem::is_red_base(d, &key) {
+            out.push((key, format!("Develop is frozen: {}", f.reason)));
+        }
+    }
+    if ci_freeze.is_some() || ci.state == "red" {
+        let cause = if ci.state == "red" && !ci.line.is_empty() {
+            ci.line.clone()
+        } else {
+            "The base branch is red".to_string()
+        };
+        let base_ref = base_ref_of(d, &p.id, &ci, ci_freeze);
+        out.push((format!("base:{}:{base_ref}", p.id), cause));
+    }
+    out
+}
+
+fn ci_card(d: &Daemon, p: &crate::config::ProjectCfg) -> CiStatus {
     let interval = p.services.ci.as_ref().map_or(20, |c| c.poll_s);
-    let saved = crate::ci_watch::load(ctx.d, &p.id);
+    let saved = crate::ci_watch::load(d, &p.id);
     let r = crate::ci_card::present(
         p.services.ci.is_some(),
         saved.card.as_ref(),
@@ -299,7 +345,7 @@ fn ci_card(ctx: &Ctx, p: &crate::config::ProjectCfg) -> CiStatus {
     };
     // MASON's own full test (no CI run to read) keeps its warning on the run's row.
     if out.full_state.is_empty() {
-        let row = ctx.d.store.last_full_test(&p.id).ok().flatten();
+        let row = d.store.last_full_test(&p.id).ok().flatten();
         let said = row.as_ref().and_then(|r| {
             let at = r.note.find(crate::warnred::WARNING)?;
             Some((r, r.note[at..].to_string()))

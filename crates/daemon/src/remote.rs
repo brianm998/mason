@@ -32,6 +32,7 @@ use mason_adapter_api::service::{ErrorKind, Observed, PollEvent, Poller};
 use mason_adapters::github::{ActionRun, GitHub, TokenRef};
 use mason_landing::git;
 use mason_step_host::registry::{read_kv, write_kv};
+use std::collections::BTreeMap;
 use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
 use std::sync::{Arc, Mutex};
@@ -2652,10 +2653,11 @@ struct State {
     /// means "completed", so a failed artifact download is tried again (#1541).
     completed: bool,
     completed_ms: Option<u64>,
-    /// Artifact downloads that failed (an error, not "no such artifact") since the run ended,
-    /// and when the first did.
+    /// Failed reads of a finished coverage map's artifacts ([`collect_finished_map`]).
     dl_fails: u32,
-    dl_first_ms: Option<u64>,
+    /// Per artifact not yet downloaded: the downloads that failed (an error, not "no such
+    /// artifact") since the run ended, and when the first did.
+    dl_by: BTreeMap<String, (u32, u64)>,
     /// GitHub finished the run while no thread of ours was collecting it, and its units were
     /// given back (#787). The record is still attachable: a later call for the same run
     /// clears this and collects the result from GitHub.
@@ -2721,7 +2723,14 @@ impl State {
                 ("completed", (self.completed as u8).to_string()),
                 ("completed_ms", opt(self.completed_ms)),
                 ("dl_fails", self.dl_fails.to_string()),
-                ("dl_first_ms", opt(self.dl_first_ms)),
+                (
+                    "dl_by",
+                    self.dl_by
+                        .iter()
+                        .map(|(name, (n, first))| format!("{name}:{n}:{first}"))
+                        .collect::<Vec<_>>()
+                        .join(","),
+                ),
                 ("released", (self.released as u8).to_string()),
                 ("ref_deleted", (self.ref_deleted as u8).to_string()),
                 ("dispatched", (self.dispatched as u8).to_string()),
@@ -2779,7 +2788,14 @@ impl State {
             completed: flag("completed"),
             completed_ms: n("completed_ms"),
             dl_fails: s("dl_fails").parse().unwrap_or(0),
-            dl_first_ms: n("dl_first_ms"),
+            dl_by: s("dl_by")
+                .split(',')
+                .filter_map(|e| {
+                    let mut f = e.split(':');
+                    let name = f.next()?.to_string();
+                    Some((name, (f.next()?.parse().ok()?, f.next()?.parse().ok()?)))
+                })
+                .collect(),
             released: flag("released"),
             ref_deleted: flag("ref_deleted"),
             dispatched: flag("dispatched"),
@@ -3840,6 +3856,23 @@ pub fn execute(
     stop: &dyn Fn() -> Option<StopWhy>,
     grant: &Grant,
 ) -> Result<Outcome, Fail> {
+    let mut live = Live::default();
+    let began = site.clock.now_ms();
+    let out = execute_watched(site, spec, dir, stop, grant, &mut live);
+    let watched = site.clock.now_ms().saturating_sub(began);
+    note_queued_ms(runner_queue_ms(&live.jobs, live.created_s, watched));
+    out
+}
+
+/// [`execute`], leaving in `live` the last view of the run's jobs.
+fn execute_watched(
+    site: &Site,
+    spec: &RunSpec,
+    dir: &Path,
+    stop: &dyn Fn() -> Option<StopWhy>,
+    grant: &Grant,
+    live: &mut Live,
+) -> Result<Outcome, Fail> {
     let _caller = github_budget::as_caller("remote-run");
     let _ = std::fs::create_dir_all(dir);
     let rec = record_path(dir, &spec.id);
@@ -3999,7 +4032,6 @@ pub fn execute(
     // (the quota, or GitHub not reached), when it may have been picked up or have ended unseen.
     let mut blind = true;
     let mut artifact_misses = 0u32;
-    let mut live = Live::default();
     // The jobs whose runner unit has been given back (#820).
     let mut gave: std::collections::HashSet<String> = Default::default();
     let per_job = units_for(&spec.runs_on, 1);
@@ -4181,7 +4213,7 @@ pub fn execute(
                 site.poll_s,
                 st.run_id.is_some(),
                 st.picked_ms.is_some(),
-                artifact_misses > 0 || st.dl_fails > 0,
+                artifact_misses > 0 || !st.dl_by.is_empty(),
                 waited,
                 deadline,
             ),
@@ -4192,12 +4224,13 @@ pub fn execute(
             &mut st,
             &mut poller,
             &mut artifact_misses,
-            &mut live,
+            live,
             &scratch,
             &rec,
             now,
             spec.limit,
         );
+        live.created_s = parse_iso(&st.created_at);
         // Each `run` job that has finished gives its runner unit back at once, so the next in
         // line need not wait for the slowest shard (#820). Until the run's jobs exist (the
         // `plan` job still runs) nothing is given.
@@ -4538,7 +4571,7 @@ fn poll(
                     id,
                     // Unchanged since the last look: a run that ended is looked at again only
                     // while its artifact is awaited.
-                    status: if *misses > 0 || st.completed || st.dl_fails > 0 {
+                    status: if *misses > 0 || st.completed {
                         "completed".into()
                     } else if st.picked_ms.is_some() {
                         "in_progress".into()
@@ -4636,7 +4669,9 @@ fn poll(
             run.url
         )));
     }
-    let _ = std::fs::remove_dir_all(scratch);
+    // Kept from one poll to the next, so an artifact that arrived is not fetched again (#3992);
+    // by run, so nothing left of an earlier run is taken for this one's.
+    let scratch = &scratch.join(run.id.to_string());
     std::fs::create_dir_all(scratch).map_err(|e| {
         mason_adapter_api::service::ApiError::new(ErrorKind::Unavailable, e.to_string())
     })?;
@@ -4644,6 +4679,7 @@ fn poll(
         let (mut got, mut absent) = (vec![], vec![]);
         let mut cut: Vec<(u32, Vec<u8>)> = vec![];
         let mut cut_files: Files = vec![];
+        let (mut retry, mut gave_up) = (false, None);
         for k in st.shards.clone() {
             let zip = scratch.join(format!("artifact-{k}.zip"));
             match download(site, st, rec, run.id, &artifact_name(true, k), &zip, now)? {
@@ -4652,13 +4688,21 @@ fn poll(
                     absent.push(k);
                     continue;
                 }
+                // The other shards are fetched meanwhile.
                 Dl::Retry => {
-                    poller.observe(secs, Observed::Changed { etag: None });
-                    return Ok(Step::Wait);
+                    retry = true;
+                    continue;
                 }
-                Dl::Fail(why) => return Ok(Step::Fail(why)),
+                // A shard that cannot be downloaded is a missing one (#3992).
+                Dl::Fail(why) => {
+                    tracing::warn!(shard = k, "{why}");
+                    gave_up = Some(why);
+                    absent.push(k);
+                    continue;
+                }
             }
             let into = scratch.join(format!("files-{k}"));
+            let _ = std::fs::remove_dir_all(&into);
             std::fs::create_dir_all(&into).map_err(|e| {
                 mason_adapter_api::service::ApiError::new(ErrorKind::Unavailable, e.to_string())
             })?;
@@ -4673,6 +4717,10 @@ fn poll(
                 }
                 Err(e) => return Ok(Step::Fail(format!("run {}: shard {k}: {e}", run.url))),
             }
+        }
+        if retry {
+            poller.observe(secs, Observed::Changed { etag: None });
+            return Ok(Step::Wait);
         }
         if !cut.is_empty() {
             let jobs = fresh_jobs(site, run.id)?;
@@ -4701,9 +4749,9 @@ fn poll(
             return Ok(Step::Wait);
         }
         if got.is_empty() {
-            return Ok(Step::Fail(no_artifact_why(
-                site, live, st, run.id, &run.url, &conclusion, now,
-            )));
+            return Ok(Step::Fail(gave_up.unwrap_or_else(|| {
+                no_artifact_why(site, live, st, run.id, &run.url, &conclusion, now)
+            })));
         }
         return Ok(Step::Parts(got, absent));
     }
@@ -4728,6 +4776,7 @@ fn poll(
         return Ok(Step::Wait);
     }
     let into = scratch.join("files");
+    let _ = std::fs::remove_dir_all(&into);
     std::fs::create_dir_all(&into).map_err(|e| {
         mason_adapter_api::service::ApiError::new(ErrorKind::Unavailable, e.to_string())
     })?;
@@ -4760,9 +4809,9 @@ enum Dl {
     Fail(String),
 }
 
-/// Download one artifact. An error from GitHub or the blob store (Azure's 503 `ServerBusy`)
+/// Download one artifact to `zip`, unless an earlier poll already did. An error from GitHub or the blob store (Azure's 503 `ServerBusy`)
 /// is counted and tried again at the next poll, and ends the check after a bounded number of
-/// failures or time. A rate limit is the poller's to wait out.
+/// failures or time, counted for this artifact alone. A rate limit is the poller's to wait out.
 fn download(
     site: &Site,
     st: &mut State,
@@ -4772,26 +4821,30 @@ fn download(
     zip: &Path,
     now: u64,
 ) -> Result<Dl, mason_adapter_api::service::ApiError> {
+    // Present only when whole: a download goes to another name first.
+    if zip.is_file() {
+        return Ok(Dl::Got(true));
+    }
     match site.gh.download_artifact(run, name, zip) {
         Ok(b) => {
-            if st.dl_fails > 0 {
-                st.dl_fails = 0;
-                st.dl_first_ms = None;
+            if st.dl_by.remove(name).is_some() {
                 st.save(rec);
             }
             Ok(Dl::Got(b))
         }
         Err(e) if matches!(e.kind, ErrorKind::RateLimited { .. }) => Err(e),
         Err(e) => {
-            st.dl_fails += 1;
-            let first = *st.dl_first_ms.get_or_insert(now);
+            let (fails, first) = {
+                let f = st.dl_by.entry(name.to_string()).or_insert((0, now));
+                f.0 = f.0.saturating_add(1);
+                *f
+            };
             st.save(rec);
-            if st.dl_fails >= DOWNLOAD_FAILS_MAX
+            if fails >= DOWNLOAD_FAILS_MAX
                 || now.saturating_sub(first) >= DOWNLOAD_FAILS_WINDOW_MS
             {
                 Ok(Dl::Fail(format!(
-                    "the artifact of run {run} could not be downloaded ({} failures since the run ended): {e}",
-                    st.dl_fails
+                    "the artifact {name} of run {run} could not be downloaded ({fails} failures since the run ended): {e}"
                 )))
             } else {
                 Ok(Dl::Retry)
@@ -4851,6 +4904,8 @@ struct Live {
     said: Option<String>,
     /// When the jobs were last asked for.
     read_ms: Option<u64>,
+    /// When GitHub made the run, in seconds.
+    created_s: Option<u64>,
 }
 
 impl Live {
@@ -4988,10 +5043,77 @@ fn no_artifact_message(
         format!(
             "run {url} ended ({conclusion}) without a result artifact (the `run` step failed before it left one)"
         )
+    } else if let Some(step) = jobs
+        .iter()
+        .flat_map(|j| &j.steps)
+        .find(|s| s.conclusion.as_deref() == Some("failure"))
+    {
+        format!(
+            "run {url} ended ({conclusion}) without a result artifact (the job failed in setup, at the step `{}`, before the `run` step, so the runner is at fault, not the tests)",
+            step.name
+        )
+    } else if jobs.iter().any(|j| is_run_job(&j.name))
+        && !jobs.iter().filter(|j| is_run_job(&j.name)).any(step_started)
+    {
+        format!(
+            "run {url} ended ({conclusion}) without a result artifact (the job {}: no step of it started)",
+            mason_adapters::ci_infra::NEVER_GOT_A_RUNNER
+        )
     } else {
         format!(
             "run {url} ended ({conclusion}) without a result artifact (the job failed in setup, before the `run` step, so the runner is at fault, not the tests)"
         )
+    }
+}
+
+/// Did any step of this job start? A job that never got a runner has none.
+fn step_started(j: &mason_adapters::github::ActionJob) -> bool {
+    j.steps
+        .iter()
+        .any(|s| s.started_at.is_some() && s.conclusion.as_deref() != Some("skipped"))
+}
+
+thread_local! {
+    /// Runner-queue time this thread's runs have spent, until [`take_queued_ms`] (#3847).
+    static QUEUED_MS: std::cell::Cell<u64> = const { std::cell::Cell::new(0) };
+}
+
+fn note_queued_ms(ms: u64) {
+    QUEUED_MS.with(|q| q.set(q.get().saturating_add(ms)));
+}
+
+/// The time the runs made on this thread since the last call spent in the runner queue: waiting
+/// on GitHub for a runner, or for runner units. It is not the environment being down.
+pub(crate) fn take_queued_ms() -> u64 {
+    QUEUED_MS.with(|q| q.replace(0))
+}
+
+/// How much of the `total_ms` a run was watched it spent waiting for a runner: all of it when no
+/// `build` or `run` job got one, else from the run's creation to its first step. A run whose jobs
+/// were never read counts none: nothing says it was queued.
+fn runner_queue_ms(
+    jobs: &[mason_adapters::github::ActionJob],
+    created_s: Option<u64>,
+    total_ms: u64,
+) -> u64 {
+    if jobs.is_empty() {
+        return 0;
+    }
+    let work = || {
+        jobs.iter()
+            .filter(|j| is_run_job(&j.name) || is_build_job(&j.name))
+    };
+    if !work().any(|j| j.status == "in_progress" || step_started(j)) {
+        return total_ms;
+    }
+    let first_step = work()
+        .flat_map(|j| &j.steps)
+        .filter(|s| s.conclusion.as_deref() != Some("skipped"))
+        .filter_map(|s| s.started_at.as_deref().and_then(parse_iso))
+        .min();
+    match (first_step, created_s) {
+        (Some(a), Some(c)) => (a.saturating_sub(c) * 1000).min(total_ms),
+        _ => 0,
     }
 }
 
@@ -5714,7 +5836,10 @@ impl Grant {
         let Some(giver) = self.lock().giver.clone() else {
             return true;
         };
-        match giver.ask_again(units.clone(), &|| stop().is_none(), on_wait) {
+        let asked = std::time::Instant::now();
+        let answer = giver.ask_again(units.clone(), &|| stop().is_none(), on_wait);
+        note_queued_ms(asked.elapsed().as_millis() as u64);
+        match answer {
             Ok(lease) => {
                 let mut g = self.lock();
                 g.given_up = false;
@@ -6355,6 +6480,20 @@ pub fn wait_again(
     fails: u32,
     stop: &dyn Fn() -> Option<StopWhy>,
 ) -> bool {
+    wait_again_noting(clock, base, grant, units, fails, stop, &mut |_| {})
+}
+
+/// [`wait_again`], telling `asking` when the backoff is over and the run is asked for again
+/// (`None`), then the broker's wait text while it queues for its units.
+pub fn wait_again_noting(
+    clock: &dyn Clock,
+    base: Duration,
+    grant: &Grant,
+    units: std::collections::BTreeMap<String, u32>,
+    fails: u32,
+    stop: &dyn Fn() -> Option<StopWhy>,
+    asking: &mut dyn FnMut(Option<&str>),
+) -> bool {
     grant.give(&grant.units());
     if fails >= 2 {
         let wait = env_backoff(base, fails - 2).as_millis() as u64;
@@ -6370,8 +6509,9 @@ pub fn wait_again(
             clock.sleep(left.min(500));
         }
     }
+    asking(None);
     // Nothing to ask for: the run is no longer placed on GitHub.
-    units.is_empty() || grant.ask_again(units, stop)
+    units.is_empty() || grant.ask_again_noting(units, stop, &mut |text| asking(Some(text)))
 }
 
 /// What a remote run holds, written when it starts and removed when it ends, so a daemon that
@@ -9343,8 +9483,15 @@ mod tests {
                         let started = (status != "queued").then_some("2026-11-20T10:00:06Z");
                         // A job that completed has an end time, as GitHub gives it.
                         let completed = (status == "completed").then_some(ended).flatten();
+                        // A run that leaves no artifact here is one whose setup failed.
+                        let steps = if self.mode == Mode::NoArtifact && status != "queued" {
+                            serde_json::json!([{"name": "Set up job", "status": "completed",
+                                "conclusion": "failure", "started_at": started}])
+                        } else {
+                            serde_json::json!([])
+                        };
                         serde_json::json!({"id": 9000 + i, "name": n, "status": status,
-                            "started_at": started, "completed_at": completed})
+                            "started_at": started, "completed_at": completed, "steps": steps})
                     })
                     .collect();
                 let mut jobs = jobs;
@@ -12533,12 +12680,13 @@ mod tests {
             sha: "abc".into(),
             completed: true,
             dl_fails: 2,
-            dl_first_ms: Some(7),
+            dl_by: BTreeMap::from([(artifact_name(true, 2), (3, 7))]),
             ..Default::default()
         };
         st.save(&p);
         let back = State::load(&p).unwrap();
-        assert!(back.completed && back.dl_fails == 2 && back.dl_first_ms == Some(7));
+        assert!(back.completed && back.dl_fails == 2);
+        assert_eq!(back.dl_by, st.dl_by);
         let text = std::fs::read_to_string(&p).unwrap();
         let old: String = text
             .lines()
@@ -12547,7 +12695,7 @@ mod tests {
             .collect();
         std::fs::write(&p, old).unwrap();
         let back = State::load(&p).unwrap();
-        assert!(!back.completed && back.dl_fails == 0 && back.dl_first_ms.is_none());
+        assert!(!back.completed && back.dl_fails == 0 && back.dl_by.is_empty());
     }
 
     #[test]
@@ -12564,6 +12712,10 @@ mod tests {
             .unwrap();
         assert!(
             matches!(&e, Fail::Environmental(w) if w.contains("failed in setup")),
+            "{e:?}"
+        );
+        assert!(
+            format!("{e:?}").contains("at the step `Set up job`"),
             "{e:?}"
         );
         let base = Duration::from_secs(30);
@@ -13795,6 +13947,10 @@ mod tests {
         /// The jobs ran for longer than the step limit allows (a cut-off at GitHub's limit); else
         /// a runner that was shut down part way.
         at_limit: bool,
+        /// How many more downloads of a shard's first-run artifact answer 503.
+        fails: Mutex<std::collections::BTreeMap<u32, u32>>,
+        /// The shard of each first-run download asked for.
+        downloads: Mutex<Vec<u32>>,
     }
 
     impl ShardGh {
@@ -13891,6 +14047,17 @@ mod tests {
 
         fn download(&self, r: &Request, dest: &Path) -> Result<Response, Transport> {
             let k: u32 = r.url.rsplit('/').next().unwrap().parse().unwrap();
+            if !self.branch().contains("-s1") {
+                self.downloads.lock().unwrap().push(k);
+                if let Some(n) = self.fails.lock().unwrap().get_mut(&k).filter(|n| **n > 0) {
+                    *n -= 1;
+                    return Ok(Response {
+                        status: 503,
+                        headers: vec![],
+                        body: "ServerBusy".into(),
+                    });
+                }
+            }
             let from = match self.cut_zips.get(&k) {
                 Some(z) if !self.branch().contains("-s1") => z,
                 _ => &self.zips[&k],
@@ -13957,11 +14124,13 @@ mod tests {
         width: u32,
         hang_wave: Option<usize>,
     ) -> (Finished, Arc<ShardGh>, Repo) {
-        run_shards_full(outputs, lost, width, hang_wave, &[], false)
+        run_shards_full(outputs, lost, width, hang_wave, &[], false, &[])
     }
 
     /// [`run_shards_hanging`] where the first run of the shards in `cut` (with the output given
-    /// for them) left no `result.json`; `at_limit`: its job ran past the step limit.
+    /// for them) left no `result.json`; `at_limit`: its job ran past the step limit; `fails`:
+    /// (shard, how many downloads of its first-run artifact fail). A run still asking after a
+    /// hundred downloads is stopped, and so does not finish.
     fn run_shards_full(
         outputs: &[(&str, i32)],
         lost: Vec<u32>,
@@ -13969,6 +14138,7 @@ mod tests {
         hang_wave: Option<usize>,
         cut: &[u32],
         at_limit: bool,
+        fails: &[(u32, u32)],
     ) -> (Finished, Arc<ShardGh>, Repo) {
         let r = repo();
         token();
@@ -13993,6 +14163,8 @@ mod tests {
             cancels: Mutex::new(0),
             cut_zips,
             at_limit,
+            fails: Mutex::new(fails.iter().copied().collect()),
+            downloads: Default::default(),
         });
         let site = Site {
             cwd: r.wt.clone(),
@@ -14039,8 +14211,8 @@ mod tests {
         };
         let mut spec = sharded_spec("sh1", &lists);
         spec.width = width;
-        let Ok(Outcome::Done(f)) = execute_sharded(&site, &spec, &dir, &|| None, &Grant::test())
-        else {
+        let stop = || (gh.downloads.lock().unwrap().len() > 100).then_some(StopWhy::Skipped);
+        let Ok(Outcome::Done(f)) = execute_sharded(&site, &spec, &dir, &stop, &Grant::test()) else {
             panic!("the sharded run did not finish");
         };
         (f, gh, r)
@@ -14049,6 +14221,41 @@ mod tests {
     const A: &str = "test a ... ok\ntest b ... ok\n";
     const C: &str = "test c ... ok\n";
     const D: &str = "test d ... ok\n";
+
+    fn downloads_of(gh: &ShardGh, k: u32) -> usize {
+        let all = gh.downloads.lock().unwrap();
+        all.iter().filter(|d| **d == k).count()
+    }
+
+    /// #3992: the shards that do download do not clear the count of the one that never does: it
+    /// ends as a missing shard, run again by itself, and the others' results are kept.
+    #[test]
+    fn a_shard_that_never_downloads_ends_as_missing_beside_shards_that_do() {
+        let outputs = [(A, 0), (C, 0), (D, 0)];
+        let (f, gh, _) =
+            run_shards_full(&outputs, vec![], 0, None, &[], false, &[(2, u32::MAX)]);
+        assert_eq!(f.output, format!("{A}{C}{D}"));
+        assert_eq!((f.code, f.missing.len(), f.parts.len()), (0, 0, 3));
+        assert!(downloads_of(&gh, 2) >= DOWNLOAD_FAILS_MAX as usize);
+        assert_eq!((downloads_of(&gh, 1), downloads_of(&gh, 3)), (1, 1));
+        // The first run and the rerun of the shard that was missing.
+        assert_eq!(gh.shas.lock().unwrap().len(), 2);
+    }
+
+    /// #3992: a shard that arrived stays on disk while another's download is tried again.
+    #[test]
+    fn a_shard_already_downloaded_is_not_fetched_again() {
+        let outputs = [(A, 0), (C, 0), (D, 0)];
+        let (f, gh, _) = run_shards_full(&outputs, vec![], 0, None, &[], false, &[(2, 1)]);
+        assert_eq!(f.output, format!("{A}{C}{D}"));
+        assert_eq!(
+            [1, 2, 3].map(|k| downloads_of(&gh, k)),
+            [1, 2, 1],
+            "{:?}",
+            gh.downloads.lock().unwrap()
+        );
+        assert_eq!(gh.shas.lock().unwrap().len(), 1);
+    }
 
     #[test]
     fn three_shards_are_one_result_in_shard_order() {
@@ -14211,7 +14418,7 @@ mod tests {
 
     #[test]
     fn a_shard_cut_off_at_the_step_limit_keeps_the_finished_shards_output_under_its_heading() {
-        let (f, _, _) = run_shards_full(&[(A, 0), (C, 0), (D, 0)], vec![], 0, None, &[2], true);
+        let (f, _, _) = run_shards_full(&[(A, 0), (C, 0), (D, 0)], vec![], 0, None, &[2], true, &[]);
         assert!(f.timed_out, "{f:?}");
         assert!(
             f.output
@@ -14235,7 +14442,7 @@ mod tests {
     fn a_shard_with_output_and_no_result_before_the_limit_is_made_again_alone() {
         // A runner shut down part way: its upload has output and no result. Not a cut-off, not a
         // red: that shard runs again by itself and the others are kept.
-        let (f, gh, _) = run_shards_full(&[(A, 0), (C, 0), (D, 0)], vec![], 0, None, &[2], false);
+        let (f, gh, _) = run_shards_full(&[(A, 0), (C, 0), (D, 0)], vec![], 0, None, &[2], false, &[]);
         assert!(!f.timed_out);
         assert_eq!((f.code, f.missing.len(), f.parts.len()), (0, 0, 3));
         assert_eq!(f.output, format!("{A}{C}{D}"));
@@ -14305,6 +14512,8 @@ mod tests {
             cancels: Mutex::new(0),
             cut_zips: Default::default(),
             at_limit: false,
+            fails: Default::default(),
+            downloads: Default::default(),
         });
         let mut s = site(
             &r,
@@ -15194,6 +15403,8 @@ mod tests {
             cancels: Mutex::new(0),
             cut_zips: Default::default(),
             at_limit: false,
+            fails: Default::default(),
+            downloads: Default::default(),
         });
         let mut s = site(
             &r,
@@ -15633,6 +15844,16 @@ mod tests {
             let failed = vec![job("run", vec![("run", Some("failure"))])];
             let m = no_artifact_message(&failed, "", "u", "failure");
             assert!(m.contains("`run` step failed"), "{m}");
+            // #3847: a job cancelled while it waited has no step at all.
+            let queued = vec![job("run", vec![]), job("build", vec![])];
+            let m = no_artifact_message(&queued, "", "u", "cancelled");
+            assert!(m.contains("never got a runner"), "{m}");
+            assert!(!m.contains("failed in setup"), "{m}");
+            // All of such a run was queue; one that got a runner was queued until its first step.
+            let made = parse_iso("2026-12-16T15:00:00Z");
+            assert_eq!(runner_queue_ms(&queued, made, 9_000_000), 9_000_000);
+            assert_eq!(runner_queue_ms(&failed, made, 9_000_000), 1_800_000);
+            assert_eq!(runner_queue_ms(&[], made, 9_000_000), 0);
         }
 
         #[test]

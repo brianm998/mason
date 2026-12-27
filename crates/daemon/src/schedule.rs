@@ -28,6 +28,7 @@ use crate::config::ProjectCfg;
 use crate::daemon::{now_ms, Daemon};
 use mason_core::deps::Level;
 use mason_core::introspect::{new_failures, parse_every};
+use mason_core::release_auto::AfterRun;
 use mason_core::*;
 use mason_store::ScheduleRow;
 use std::sync::Arc;
@@ -168,11 +169,12 @@ pub const KINDS: [&str; 9] = [
 ];
 
 /// The keys a `kind = "release"` schedule takes.
-const RELEASE_KEYS: [&str; 8] = [
+const RELEASE_KEYS: [&str; 9] = [
     "kind",
     "train",
     "at",
     "when_drained",
+    "after_run",
     "settle",
     "min_gap",
     "every_days",
@@ -192,6 +194,32 @@ const COMMAND_KEYS: [&str; 10] = [
     "env",
     "runs_here",
 ];
+
+/// `after_run = { workflow = "gherkin.yml", run_name = "Gherkin: full" }`.
+fn parse_after_run(at: &str, v: &toml_edit::Item) -> Result<AfterRun, String> {
+    let bad = || {
+        format!("{at} `after_run` must be a table with the strings `workflow` and `run_name`")
+    };
+    let table = v.as_table_like().ok_or_else(bad)?;
+    if let Some((k, _)) = table
+        .iter()
+        .find(|(k, _)| !["workflow", "run_name"].contains(k))
+    {
+        return Err(format!("{at} `after_run` has an unknown key `{k}`"));
+    }
+    let text = |k: &str| {
+        table
+            .get(k)
+            .and_then(|v| v.as_str())
+            .filter(|s| !s.trim().is_empty())
+            .map(String::from)
+            .ok_or_else(|| format!("{at} `after_run` needs `{k}`"))
+    };
+    Ok(AfterRun {
+        workflow: text("workflow")?,
+        run_name: text("run_name")?,
+    })
+}
 
 /// A duration like `30m`, `1h`, `90s`, `2d` of at least a second.
 fn parse_timeout(s: &str) -> Option<Duration> {
@@ -493,6 +521,10 @@ pub fn parse(id: &str, doc: &DocumentMut) -> Result<Vec<Spec>, String> {
                         .as_bool()
                         .ok_or_else(|| format!("{at} `when_drained` must be true or false"))?
                 }
+                "after_run" => {
+                    rel_keys.push(k);
+                    rel.settings.after_run = Some(parse_after_run(&at, v)?);
+                }
                 "enabled" => {
                     rel_keys.push(k);
                     rel.settings.enabled = v
@@ -562,12 +594,15 @@ pub fn parse(id: &str, doc: &DocumentMut) -> Result<Vec<Spec>, String> {
                 return Err(format!("{at} `{k}` is not a key of kind = \"release\""));
             }
             rel.settings.nightly_at = ci.at;
-            if rel.settings.enabled
-                && rel.settings.nightly_at.is_none()
-                && !rel.settings.when_drained
-            {
+            let tip = rel.settings.nightly_at.is_some() || rel.settings.when_drained;
+            if rel.settings.after_run.is_some() && tip {
                 return Err(format!(
-                    "{at} is a release schedule and needs `at = \"02:30\"`, `when_drained = true` or `enabled = false`"
+                    "{at} takes `after_run` without `at` or `when_drained`: those build the tip of the base branch, and `after_run` builds the commit its run tested"
+                ));
+            }
+            if rel.settings.enabled && !tip && rel.settings.after_run.is_none() {
+                return Err(format!(
+                    "{at} is a release schedule and needs `at = \"02:30\"`, `when_drained = true`, `after_run` or `enabled = false`"
                 ));
             }
             // A daily row: the once-a-night stamp lives in its last run.
@@ -1156,6 +1191,37 @@ every = "7d"
             "[schedule.x]\nkind = \"base-health\"\nevery = \"daily\"\nmin_age = \"7d\"\n",
         ] {
             assert!(parse("p", &bad.parse().unwrap()).is_err(), "{bad}");
+        }
+    }
+
+    #[test]
+    fn after_run_names_a_workflow_and_a_run_and_stands_alone() {
+        let doc = |rest: &str| -> DocumentMut {
+            format!("[schedule.x]\nkind = \"release\"\n{rest}\n")
+                .parse()
+                .unwrap()
+        };
+        let line = r#"after_run = { workflow = "gherkin.yml", run_name = "Gherkin: full" }"#;
+        let got = parse("p", &doc(line)).unwrap()[0].release.clone().unwrap();
+        assert_eq!(
+            got.settings.after_run,
+            Some(AfterRun {
+                workflow: "gherkin.yml".into(),
+                run_name: "Gherkin: full".into()
+            })
+        );
+        parse("p", &doc(&format!("{line}\nevery_days = 2\nmin_gap = \"1h\""))).unwrap();
+        for (bad, why) in [
+            (r#"after_run = { run_name = "n" }"#, "`workflow`"),
+            (r#"after_run = { workflow = "w.yml" }"#, "`run_name`"),
+            (r#"after_run = { workflow = "w.yml", run_name = "" }"#, "`run_name`"),
+            (r#"after_run = "w.yml""#, "table"),
+            (r#"after_run = { workflow = "w", run_name = "n", x = 1 }"#, "`x`"),
+            (&format!("{line}\nat = \"04:00\""), "build the tip"),
+            (&format!("{line}\nwhen_drained = true"), "build the tip"),
+        ] {
+            let e = parse("p", &doc(bad)).unwrap_err();
+            assert!(e.contains(why), "{bad}: {e}");
         }
     }
 
