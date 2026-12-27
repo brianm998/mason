@@ -1077,6 +1077,34 @@ pub(super) fn env_wait_over(since: Option<u64>, now: u64, bound: Duration) -> bo
     since.is_some_and(|s| now.saturating_sub(s) >= bound.as_millis() as u64)
 }
 
+/// The clock of a step's environmental wait (#3847): from the first environmental failure to
+/// now, less the time its runs since spent in the runner queue. Only a run tried, or a backoff,
+/// counts toward `env_wait`. A result starts it afresh.
+#[derive(Clone, Copy, Debug, Default)]
+pub(super) struct EnvClock {
+    since: Option<u64>,
+    queued_ms: u64,
+}
+
+impl EnvClock {
+    /// A wait is on at `now` (ms): the first call starts it.
+    pub(super) fn start(&mut self, now: u64) {
+        self.since.get_or_insert(now);
+    }
+
+    /// `ms` of the wait went to the runner queue. Before the wait starts there is none to take.
+    pub(super) fn queued(&mut self, ms: u64) {
+        if self.since.is_some() {
+            self.queued_ms = self.queued_ms.saturating_add(ms);
+        }
+    }
+
+    pub(super) fn over(&self, now: u64, bound: Duration) -> bool {
+        let from = self.since.map(|s| s.saturating_add(self.queued_ms));
+        env_wait_over(from, now, bound)
+    }
+}
+
 pub(super) fn infra_run(why: &str, feedback: String) -> SuiteRun {
     SuiteRun::Network {
         line: format!("{INFRA_MARK}{why}"),
