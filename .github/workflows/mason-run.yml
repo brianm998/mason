@@ -226,8 +226,9 @@ jobs:
           save-if: ${{ github.ref == 'refs/heads/develop' }}
           cache-on-failure: true
       # cargo-nextest runs the cargo-workspace suite (#3347); the version is pinned in the script.
+      # Windows runs only `cargo check` (windows-check), and the script has no pinned build for it.
       - name: install cargo-nextest
-        if: contains(fromJSON(inputs.toolchains), 'rust')
+        if: runner.os != 'Windows' && contains(fromJSON(inputs.toolchains), 'rust')
         shell: bash
         run: bash scripts/install-nextest.sh
       - name: Select Xcode
