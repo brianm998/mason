@@ -230,6 +230,7 @@ pub fn run_whole_ranked(
         stop: None,
         own_files: vec![],
         rerun_on: Default::default(),
+        cut: Default::default(),
         cover: Cover::default(),
     };
     let tree_hash = git::run(&wt, &["rev-parse", "HEAD^{tree}"])

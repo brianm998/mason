@@ -13,6 +13,8 @@
 //! - `adhoc_exit_start`: where ad-hoc exit numbers start.
 //! - `run_stop_grace_ms`: how long a stopped `mason run` command has to end on SIGTERM.
 //! - `update_plan_tick_ms`: how often the update planner looks again.
+//! - `default_port`: the port taken when neither `--port` nor `daemon.toml` sets one.
+//! - `s675_hold`: the test exit script s675 kills holds its blocking world until then.
 //! - `store_sync`: `off` stops the store syncing its commits to disk (a test world's store is
 //!   thrown away with it).
 //!

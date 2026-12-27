@@ -851,8 +851,8 @@ pub(crate) fn start_job(c: &Candidate, body: &Value) -> Result<Started, String> 
 /// It starts "no node had room", which a split run (#1252) also reads.
 const FULL: &str = "no node had room, a node is full";
 
-/// [`start`]'s answer when no node would be asked: none is accepting by its last poll, and none
-/// of those is full.
+/// How [`start`]'s answer begins when no node would be asked: none is accepting by its last poll,
+/// and none of those is full. What each node's view says follows.
 pub(crate) const NOT_TAKING: &str = "no node is taking work";
 
 /// Did [`start`] give up because a node was full? Such a run waits for a slot: it is not one of
@@ -940,7 +940,12 @@ pub fn start(
                 "{FULL}: every job slot is in use"
             )));
         }
-        return Err(Fail::Environmental(NOT_TAKING.into()));
+        let states =
+            crate::nodes::view_states(d, want.and_then(crate::place::only_for));
+        return Err(Fail::Environmental(match states.as_str() {
+            "" => NOT_TAKING.into(),
+            s => format!("{NOT_TAKING} ({s})"),
+        }));
     }
     let _sending: Vec<Sending> = cands.iter().map(|c| sending(d, &c.nid, &spec.id)).collect();
     let sha = crate::remote::snapshot_gated(

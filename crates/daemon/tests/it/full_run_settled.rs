@@ -517,6 +517,126 @@ fn an_entry_that_leaves_the_ledger_without_a_pass_clears_nothing() {
     assert!(c.line.ends_with("1 of 1 failures left"), "{}", c.line);
 }
 
+/// Lift the known-red entry of `a::b` with no pass the card reads, as a coverage wave does.
+fn lift(t: &T) {
+    let names = ["a::b".to_string()];
+    let lifted = t.w.d.store.ledger_lift("alpha", &names).unwrap();
+    assert_eq!(lifted, names);
+}
+
+impl T {
+    fn an_hour_later(&self) {
+        self.clock.set(self.clock.get() + 3_600_000);
+    }
+}
+
+/// `alpha` for a rerun that does not run `a::b` while the file `skip.path` names exists.
+const SKIPPED_WHILE: &str = r#"#!/bin/sh
+if [ -f "$(cat skip.path)" ]; then
+  echo "1..2"; echo "ok 1 - a::b # SKIP"; echo "ok 2 - a::z"; exit 0
+fi
+echo "1..1"; echo "ok 1 - a::b"
+"#;
+
+#[test]
+fn an_entry_lifted_before_its_rerun_is_entered_again_and_the_pass_clears_the_card() {
+    let dir = tempfile::tempdir().unwrap();
+    let skip = dir.path().join("skip");
+    std::fs::write(&skip, "").unwrap();
+    let t = world_red_files(
+        ONE_TEST,
+        &[
+            ("checks.sh", SKIPPED_WHILE),
+            ("skip.path", skip.to_str().unwrap()),
+        ],
+    );
+    land_fix(&t);
+    assert_eq!(t.card().state, "red");
+    wait_for("the rerun to end", 240, || {
+        !t.w.d.store.ledger_runs_since(0).unwrap().is_empty()
+    });
+    lift(&t);
+    std::fs::remove_file(&skip).unwrap();
+    // A new tip: the rerun of the first one's tree would be answered from its evidence.
+    t.land("two.txt");
+    // Not at once: entries are paced.
+    assert_eq!(t.card().state, "red");
+    assert!(entry(&t).is_none());
+    t.an_hour_later();
+    assert_eq!(t.card().state, "red");
+    assert!(entry(&t).is_some());
+    wait_for("the second rerun to lift the entry", 240, || {
+        mason_daemon::suites::rerun_owed_for(&t.w.d, "scratch");
+        entry(&t).is_none()
+    });
+    let c = t.card();
+    assert_eq!(c.full_state, "settled", "{}", c.line);
+    assert!(no_greens(&t));
+}
+
+#[test]
+fn progress_that_only_says_asked_is_asked_again() {
+    let t = world_red_files(ONE_TEST, &[("checks.sh", SKIPPED)]);
+    land_fix(&t);
+    assert_eq!(t.card().state, "red");
+    lift(&t);
+    // What a daemon before this kept: the name in `asked`, and nothing about its entry.
+    let store = &t.w.d.store;
+    let text = store.ci_watch_state("scratch").unwrap().unwrap();
+    let mut state: serde_json::Value = serde_json::from_str(&text).unwrap();
+    let settled = state["settled"].as_object_mut().unwrap();
+    settled.remove("entered");
+    assert_eq!(settled["asked"], serde_json::json!(["a::b"]));
+    store
+        .put_ci_watch_state("scratch", &state.to_string(), t.clock.get())
+        .unwrap();
+    assert_eq!(t.card().state, "red");
+    assert!(entry(&t).is_some());
+}
+
+#[test]
+fn a_failure_is_entered_a_bounded_number_of_times() {
+    let t = world_red_files(ONE_TEST, &[("checks.sh", SKIPPED)]);
+    land_fix(&t);
+    t.card();
+    lift(&t);
+    t.an_hour_later();
+    t.card();
+    // Looks while the ledger holds it use nothing up.
+    for _ in 0..3 {
+        t.an_hour_later();
+        t.card();
+    }
+    lift(&t);
+    t.card();
+    // The third and last.
+    lift(&t);
+    for _ in 0..3 {
+        t.an_hour_later();
+        assert_eq!(t.card().state, "red");
+        assert!(entry(&t).is_none());
+    }
+}
+
+#[test]
+fn a_quarantine_that_expired_does_not_use_up_the_entry() {
+    let t = world_red_files(ONE_TEST, &[("checks.sh", SKIPPED)]);
+    land_fix(&t);
+    let now = mason_daemon::daemon::now_ms();
+    let quarantine = |until: u64| {
+        t.w.d
+            .store
+            .put_quarantine("alpha", "a::b", "owner", until, "flaky", now)
+            .unwrap();
+    };
+    quarantine(now + 86_400_000);
+    t.card();
+    assert_eq!(entry(&t).unwrap().source, "owner");
+    quarantine(now - 1);
+    t.card();
+    assert_eq!(entry(&t).unwrap().source, "base");
+}
+
 #[test]
 fn a_rerun_that_passed_on_a_commit_without_the_fix_clears_nothing() {
     let t = world_red_files(ONE_TEST, &[("checks.sh", NAMED)]);

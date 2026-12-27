@@ -43,38 +43,6 @@ pub(crate) struct Had {
     pub passed: Vec<String>,
 }
 
-/// Ends the `Running` entries of one thread's names however the run ends: a name with no result,
-/// as after a panic, is unanswered. One left `Running` would keep the project from ever having
-/// another such run.
-struct Settle {
-    daemon: PathBuf,
-    project: String,
-    /// `(suite, name, how often it went unanswered)`.
-    names: Vec<(String, String, u32)>,
-    now: u64,
-    /// Each name the run answered, and whether it passed.
-    done: std::collections::BTreeMap<String, bool>,
-}
-
-impl Drop for Settle {
-    fn drop(&mut self) {
-        let mut l = asked();
-        for (_, name, tries) in &self.names {
-            let mine = |e: &&mut Entry| {
-                e.daemon == self.daemon && e.project == self.project && e.name == *name
-            };
-            for e in l.iter_mut().filter(mine) {
-                if e.state == State::Running {
-                    e.state = match self.done.get(name) {
-                        Some(passed) => State::Answered(*passed),
-                        None => State::Unanswered(tries + 1, self.now),
-                    };
-                }
-            }
-        }
-    }
-}
-
 /// Ask for one run of each of `wanted`, `(suite, name)`, for the red full run `run`, all in one
 /// thread with one run per suite; a project has one such thread at a time. Returns what has
 /// had its run by now, which the caller records so that it is not asked again.
@@ -141,30 +109,53 @@ pub(crate) fn run_once(
         return had_run;
     }
     let names: Vec<String> = start.iter().map(|s| s.1.clone()).collect();
-    let d2 = d.clone();
-    let mut settle = Settle {
-        daemon: me.clone(),
-        project: project.clone(),
-        names: start,
-        now,
-        done: Default::default(),
-    };
+    let (d2, of, at) = (d.clone(), project.clone(), me.clone());
+    let what = format!("full-rerun-{project}");
     let spawned = std::thread::Builder::new()
-        .name(format!("full-rerun-{project}"))
+        .name(what.clone())
         .spawn(move || {
-            let body = || {
-                settle.done = run_on_tip(&d2, pid, &settle.names).unwrap_or_else(|e| {
-                    tracing::warn!("rerun of a red full run's failures: {e}");
-                    Default::default()
-                });
-                drop(settle);
-            };
-            crate::bg::guarded(&d2, "the rerun of a red full run's failures", || {}, body);
+            // A panic answers nothing, so its names are tried again instead of staying
+            // `Running`, which would bar every later run of the project.
+            crate::bg::guarded(
+                &d2,
+                &what,
+                || settle(&at, &of, &start, now, &Default::default()),
+                || {
+                    let done = run_on_tip(&d2, pid, &start).unwrap_or_else(|e| {
+                        tracing::warn!("rerun of a red full run's failures: {e}");
+                        Default::default()
+                    });
+                    settle(&at, &of, &start, now, &done);
+                },
+            );
         });
     if spawned.is_err() {
         asked().retain(|e| e.daemon != me || e.project != project || !names.contains(&e.name));
     }
     had_run
+}
+
+/// Record what a run of `start` came to: a name in `done` is answered, any other of them still
+/// `Running` for this daemon and project counts as one unanswered try.
+fn settle(
+    daemon: &std::path::Path,
+    project: &str,
+    start: &[(String, String, u32)],
+    now: u64,
+    done: &std::collections::BTreeMap<String, bool>,
+) {
+    let mut l = asked();
+    for (_, name, tries) in start {
+        let mine = |e: &&mut Entry| e.daemon == daemon && e.project == project && e.name == *name;
+        for e in l.iter_mut().filter(mine) {
+            if e.state == State::Running {
+                e.state = match done.get(name) {
+                    Some(passed) => State::Answered(*passed),
+                    None => State::Unanswered(tries + 1, now),
+                };
+            }
+        }
+    }
 }
 
 /// Run each suite's names on the tip. Returns each name the run answered, and whether it passed.
@@ -260,6 +251,7 @@ fn run_on_tip(
             stop: Some(yield_flag),
             own_files: vec![],
             rerun_on: Default::default(),
+            cut: Default::default(),
             cover: Cover {
                 giver: lease.as_ref().map(|l| l.giver()),
                 runners: lease.as_ref().and_then(|l| l.granted_runners()),
@@ -314,34 +306,42 @@ fn run_on_tip(
 }
 
 #[cfg(test)]
-mod panic_guard_tests {
+mod tests {
     use super::*;
 
     #[test]
-    fn a_panic_in_the_rerun_leaves_no_name_running() {
-        let daemon = PathBuf::from("/nonexistent/once-panic-guard-test");
-        asked().push(Entry {
-            daemon: daemon.clone(),
-            project: "p".into(),
-            run: "r".into(),
-            name: "t".into(),
-            state: State::Running,
-        });
-        let settle = Settle {
-            daemon: daemon.clone(),
-            project: "p".into(),
-            names: vec![("s".into(), "t".into(), 1)],
-            now: 7,
-            done: Default::default(),
+    fn a_settled_run_leaves_no_name_running() {
+        // `ASKED` is the process's: a directory no other test uses.
+        let me = PathBuf::from("/once-settle-test");
+        let start = [
+            ("s".to_string(), "a".to_string(), 0),
+            ("s".to_string(), "b".to_string(), 1),
+        ];
+        let running = || {
+            let mut l = asked();
+            l.retain(|e| e.daemon != me);
+            l.extend(start.iter().map(|w| Entry {
+                daemon: me.clone(),
+                project: "p".into(),
+                run: "r".into(),
+                name: w.1.clone(),
+                state: State::Running,
+            }));
         };
-        let r = std::panic::catch_unwind(std::panic::AssertUnwindSafe(move || {
-            let _settle = settle;
-            panic!("injected rerun panic");
-        }));
-        assert!(r.is_err());
-        let mut l = asked();
-        let left = l.iter().find(|e| e.daemon == daemon).map(|e| e.state);
-        l.retain(|e| e.daemon != daemon);
-        assert!(left == Some(State::Unanswered(2, 7)));
+        let states = || {
+            let l = asked();
+            let mine = l.iter().filter(|e| e.daemon == me);
+            mine.map(|e| e.state).collect::<Vec<_>>()
+        };
+
+        // As after a panic: nothing answered, so each counts a try.
+        running();
+        settle(&me, "p", &start, 7, &Default::default());
+        assert!(states() == [State::Unanswered(1, 7), State::Unanswered(2, 7)]);
+
+        running();
+        settle(&me, "p", &start, 7, &[("a".to_string(), true)].into());
+        assert!(states() == [State::Answered(true), State::Unanswered(2, 7)]);
+        asked().retain(|e| e.daemon != me);
     }
 }
