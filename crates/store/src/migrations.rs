@@ -1691,6 +1691,8 @@ const STEPS: &[&str] = &[
          project TEXT PRIMARY KEY,
          borders TEXT NOT NULL
      );",
+    // (#3993) How many post-land runs of a landing gave no result. Additive.
+    "ALTER TABLE postland_pending ADD COLUMN tries INTEGER NOT NULL DEFAULT 0;",
 ];
 
 pub const SCHEMA_VERSION: u32 = STEPS.len() as u32;
