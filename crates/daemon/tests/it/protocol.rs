@@ -256,6 +256,21 @@ fn a_client_that_reconnects_gets_only_what_it_missed() {
 }
 
 #[test]
+fn a_view_is_sent_while_background_reads_hold_every_shared_connection() {
+    let (d, port, _dir) = demo();
+    let held = d.store.hold_shared_readers();
+    let mut c = support::connect(port, Encoding::Json).unwrap();
+    c.hello(0, false).unwrap();
+    // The bound only turns a view that is never sent into a failure.
+    let got = collect(&mut c, Duration::from_secs(60), |m| !views_of(m).is_empty());
+    drop(held);
+    assert!(
+        !views_of(&got).is_empty(),
+        "the view waited for a background read: {got:?}"
+    );
+}
+
+#[test]
 fn live_changes_arrive_as_events_and_fresh_views() {
     let (d, port, _dir) = demo();
     let mut c = support::connect(port, Encoding::Protobuf).unwrap();

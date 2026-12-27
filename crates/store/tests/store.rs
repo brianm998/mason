@@ -2241,3 +2241,46 @@ fn published_world_includes_an_append_that_returned() {
     s.append(ev(2, file(1, "t"))).unwrap();
     assert_eq!(s.world().unwrap().tasks.len(), 1);
 }
+
+#[test]
+fn an_interactive_read_finishes_while_every_shared_connection_is_held() {
+    let (_d, p) = db();
+    let s = Store::open(&p).unwrap();
+    register(&s);
+    let held = s.hold_shared_readers();
+    let (tx, rx) = std::sync::mpsc::channel();
+    std::thread::scope(|scope| {
+        scope.spawn(|| {
+            mason_store::mark_thread_interactive();
+            let _ = tx.send(s.last_seq().unwrap());
+        });
+        // The bound only turns a read that never ends into a failure.
+        let got = rx.recv_timeout(std::time::Duration::from_secs(60));
+        // Released before the assert, so that a stuck reader can end and the scope close.
+        drop(held);
+        assert_eq!(got.expect("the read waited for a shared connection"), 1);
+    });
+}
+
+#[test]
+fn a_background_read_never_takes_a_reserved_connection() {
+    let (_d, p) = db();
+    let s = Store::open(&p).unwrap();
+    register(&s);
+    let held = s.hold_shared_readers();
+    std::thread::scope(|scope| {
+        let read = scope.spawn(|| s.last_seq().unwrap());
+        // Until it is seen waiting, or has wrongly read.
+        while s.reader_stats().shared.waiting == 0 && !read.is_finished() {
+            std::thread::yield_now();
+        }
+        let stats = s.reader_stats();
+        let finished = read.is_finished();
+        drop(held);
+        assert!(!finished, "it read while every shared connection was held");
+        assert_eq!(stats.reserved.in_use, 0, "{stats:?}");
+        assert_eq!(stats.shared.in_use, stats.shared.connections, "{stats:?}");
+        assert_eq!(read.join().unwrap(), 1);
+    });
+    assert_eq!(s.reader_stats().shared.in_use, 0);
+}
