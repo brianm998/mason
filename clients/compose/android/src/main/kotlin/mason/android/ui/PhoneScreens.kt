@@ -1,7 +1,12 @@
 // SPDX-License-Identifier: GPL-3.0-or-later
 package mason.android.ui
 
+import androidx.compose.animation.AnimatedVisibility
 import androidx.compose.animation.core.animateFloatAsState
+import androidx.compose.animation.expandHorizontally
+import androidx.compose.animation.fadeIn
+import androidx.compose.animation.fadeOut
+import androidx.compose.animation.shrinkHorizontally
 import androidx.compose.foundation.clickable
 import androidx.compose.foundation.layout.*
 import androidx.compose.ui.graphics.graphicsLayer
@@ -176,7 +181,8 @@ fun TaskRowItem(r: TaskRow, accounts: Int, onClick: () -> Unit) {
 /** The page a row pushed. Pages a phone does not have (the pipeline's graph, health, agent sessions) are not offered. */
 @Composable
 fun DetailScreen(model: MonitorModel, page: Page, onOpen: (Page) -> Unit, settings: @Composable () -> Unit) {
-    Column(Modifier.fillMaxSize().verticalScroll(rememberScrollState()).padding(bottom = 24.dp)) {
+    val scroll = rememberScrollState()
+    Column(Modifier.fillMaxSize().verticalScroll(scroll).padding(bottom = 24.dp)) {
         if (!model.connected && page != Page.Settings) {
             Text("Not connected: showing nothing until the daemon answers.", Modifier.padding(16.dp))
             return@Column
@@ -192,7 +198,7 @@ fun DetailScreen(model: MonitorModel, page: Page, onOpen: (Page) -> Unit, settin
             Page.Usage -> UsagePage(model, onOpen)
             Page.Settings -> settings()
             is Page.Section -> SectionPage(model, page.name, onOpen)
-            Page.Graph -> GraphPage(model, onOpen)
+            Page.Graph -> CompositionLocalProvider(LocalPageScroll provides scroll) { GraphPage(model, onOpen) }
             Page.Timeline -> TimelinePage(model, onOpen)
             Page.Hosts -> Text("The Hosts page opens on the Mac or desktop monitor.", Modifier.padding(16.dp))
             Page.Projects -> ProjectsPage(model, onOpen)
@@ -570,13 +576,29 @@ private fun TaskActions(model: MonitorModel, row: TaskRow, failedPage: mason.mon
     Row(Modifier.padding(horizontal = 16.dp, vertical = 8.dp), horizontalArrangement = Arrangement.spacedBy(8.dp)) {
         if ("diagnose" in row.allowed_actions) OutlinedButton(onClick = { model.diagnose(row.id) }, enabled = !model.isBusy(row.id)) { Text(model.pendingLabel(row.id, "diagnose") ?: "Diagnose") }
         if (folded && "cancel" in row.allowed_actions) {
-            TextButton(onClick = { otherOpen = !otherOpen }) { Text(if (otherOpen) "Other actions ▾" else "Other actions ▸") }
-            if (otherOpen) OutlinedButton(onClick = askCancel) { Text("Cancel") }
+            // Another task starts closed, with nothing to animate.
+            key(row.id) {
+                // One item of the row, so that the gap before Cancel opens and closes with it.
+                Row {
+                    TextButton(onClick = { otherOpen = !otherOpen }) { Text(if (otherOpen) "Other actions ▾" else "Other actions ▸") }
+                    val motion = LocalMotion.current
+                    AnimatedVisibility(
+                        otherOpen,
+                        enter = expandHorizontally(motion.normalSpec(), expandFrom = androidx.compose.ui.Alignment.Start) + fadeIn(motion.normalSpec()),
+                        exit = shrinkHorizontally(motion.normalSpec(), shrinkTowards = androidx.compose.ui.Alignment.Start) + fadeOut(motion.normalSpec()),
+                    ) { OutlinedButton(onClick = { tapWhileOpen(otherOpen, askCancel) }, Modifier.padding(start = 8.dp)) { Text("Cancel") } }
+                }
+            }
         } else if ("cancel" in row.allowed_actions) OutlinedButton(onClick = askCancel) { Text("Cancel") }
         model.actionError(row.id)?.let { Text(it, style = MaterialTheme.typography.bodySmall) }
         if ("skip_test" in row.allowed_actions) OutlinedButton(onClick = { model.skipTest(row.id, row.step) }, enabled = !model.isBusy(row.id)) { Text(model.pendingLabel(row.id, "skip_test") ?: "Skip testing") }
         LandNowButton(model, LandNowTarget.Task(row.id), "land_now" in row.allowed_actions, Modifier, model.isBusy(row.id))
     }
+}
+
+/** A folded button stays on screen while it leaves; a tap on it then does nothing. */
+internal fun tapWhileOpen(open: Boolean, action: () -> Unit) {
+    if (open) action()
 }
 
 /** A question: each option is a button (several can be checked on a multi-select card), and Other takes free text. */

@@ -437,7 +437,8 @@ struct RowView: View, Equatable {
             .frame(maxWidth: .infinity, alignment: .leading)
             LiveProgress(live: store.entry(row.id), fallback: row.progress) { cells in
                 if let bar = GraphProgressBar(cells: cells, status: status) {
-                    CardBarView(bar: bar, showCount: false, theme: theme)
+                    CardBarView(bar: bar, showCount: false, theme: theme,
+                                context: ProgressMotionContext(task: row.id, stamp: store.entry(row.id).stamp))
                 } else {
                     Color.clear.frame(height: TaskCardLayout.barBlock(hasCount: false))
                 }

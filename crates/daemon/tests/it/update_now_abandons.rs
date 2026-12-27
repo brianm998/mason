@@ -46,6 +46,12 @@ fn held(phase: &str) -> (W, u64, std::path::PathBuf) {
     w.d.store
         .put_batch_resume(b.id, "scratch", "1:aa", "base", 1, 1_000)
         .unwrap();
+    // The sweep after the restart is a later daemon's: the batch is older than it. Here the
+    // same daemon runs it, so the row is dated back.
+    rusqlite::Connection::open(w.d.cfg.store_path())
+        .unwrap()
+        .execute("UPDATE batches SET at=1000 WHERE id=?1", [b.id as i64])
+        .unwrap();
     (w, b.id, release)
 }
 

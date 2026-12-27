@@ -21,13 +21,16 @@ struct ProgressCells: View {
     let clock: LiveState
     let cells: [Mason_V1_ProgressCell]
     var slow: Bool = false
+    /// Whose cells these are, for their motion.
+    var context = ProgressMotionContext()
 
     var body: some View {
         HStack(spacing: theme.spacingSmall) {
             ForEach(Array(cells.enumerated()), id: \.offset) { _, c in
                 let quiet = c.state == .part && c.isStale(now: clock.daemonNow())
                 Cell(state: c.state, fill: c.state == .part ? c.fill : .outline,
-                     tint: (slow || quiet) && c.state == .part ? theme.slow : theme.accent)
+                     tint: (slow || quiet) && c.state == .part ? theme.slow : theme.accent,
+                     context: ProgressMotionContext(task: context.task, step: c.step, stamp: context.stamp))
                     .frame(width: theme.cell, height: theme.cell)
                     .hint(helpText(c))
                     .accessibilityLabel(c.spokenLabel)
@@ -199,34 +202,46 @@ struct Cell: View {
     let state: Mason_V1_CellState
     var fill: CellFill = .outline
     let tint: Color
+    var context = ProgressMotionContext()
+
+    /// How much of the cell is filled: all of a finished one, none of a waiting or unstarted one.
+    var fraction: Double {
+        switch (state, fill) {
+        case (.filled, _): return 1
+        case (.part, .proportional(let f)), (.part, .typical(let f)): return f
+        default: return 0
+        }
+    }
+
+    /// The typical figure is lighter than a real count: it is not a measured one.
+    var fillOpacity: Double {
+        if state == .part, case .typical = fill { return 0.4 }
+        return 1
+    }
 
     var body: some View {
         let shape = RoundedRectangle(cornerRadius: 2)
-        ZStack {
-            switch state {
-            case .filled:
-                shape.fill(tint)
-            case .part:
-                shape.stroke(tint, lineWidth: 1)
-                switch fill {
-                case .proportional(let f):
-                    GeometryReader { g in
-                        Rectangle().fill(tint).frame(width: g.size.width * f).clipShape(shape)
-                    }
-                case .typical(let f):
-                    // Lighter than a real count: this is the typical figure, not a measured one.
-                    GeometryReader { g in
-                        Rectangle().fill(tint.opacity(0.4)).frame(width: g.size.width * f).clipShape(shape)
-                    }
-                case .outline:
+        ProgressMotion(fraction: fraction, context: context, tint: tint) { step in
+            ZStack {
+                switch state {
+                case .filled:
                     EmptyView()
+                case .part, .hatched:
+                    shape.stroke(tint, lineWidth: 1)
+                default:
+                    shape.stroke(theme.border, lineWidth: 1)
                 }
-            case .hatched:
-                shape.stroke(tint, lineWidth: 1)
-                Hatch().stroke(tint, lineWidth: 1).clipShape(shape)
-            default:
-                shape.stroke(theme.border, lineWidth: 1)
+                // One fill for every state and kind, always drawn, so its width can grow.
+                GeometryReader { g in
+                    Rectangle().fill(tint.opacity(fillOpacity)).frame(width: g.size.width * fraction)
+                        .animation(step.grow, value: fraction)
+                }
+                .clipShape(shape)
+                if state == .hatched {
+                    Hatch().stroke(tint, lineWidth: 1).clipShape(shape)
+                }
             }
+            .animation(step.fade, value: tint)
         }
     }
 }
