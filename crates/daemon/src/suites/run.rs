@@ -2028,6 +2028,8 @@ pub(super) fn run_hosted_once(
     let log = log_dir.join(format!("{id}.log"));
     // The step's generic progress: lines and bytes of this suite's output as it arrives.
     let exit = log_dir.join(format!("{id}.exit"));
+    // Before anything reads the log: one an earlier run left under this id is not this host's.
+    crate::jobs::drop_foreign_log(&dir, &log, &exit);
     // Silence, judged on the whole tree: continue what is stopped, kill what is stuck.
     let stall = crate::watch::Watch::start(d, id, log.clone(), th, {
         let d = d.clone();

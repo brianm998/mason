@@ -1969,3 +1969,37 @@ fn a_red_round_runs_the_suite_once_and_records_no_first_phase() {
     assert!(rows[0].task == t.0 && rows[0].round > 0, "{rows:?}");
     assert!(!runs.is_empty(), "the suite never ran");
 }
+
+#[test]
+fn a_suite_run_is_not_collected_into_a_log_an_earlier_run_left_under_its_id() {
+    // A run on a node or GitHub, or a host since gone, wrote `<id>.log`; the same id then gets a
+    // new host here.
+    let s = world(vec![commit(HELLO, "add hello")], &[], &def("", "", ""));
+    let d = start(&s);
+    let t = file_it(&d, "Stale log");
+    // The test step's run number is not known yet: every one it may get has such a log.
+    let logs: Vec<std::path::PathBuf> = (1..40)
+        .map(|r| {
+            let dir = s.data_dir.join(format!("t/{}/suites-r{r}", t.0));
+            std::fs::create_dir_all(&dir).unwrap();
+            let log = dir.join(format!("t{}r{r}-u-checks.log", t.0));
+            std::fs::write(&log, "an earlier run\n".repeat(100)).unwrap();
+            log
+        })
+        .collect();
+    wait_state(&d, t, State::Landed, 90);
+    let ran: Vec<_> = logs
+        .iter()
+        .filter(|l| l.with_extension("attempts").exists())
+        .collect();
+    assert!(!ran.is_empty(), "the suite ran under one of those ids");
+    for log in ran {
+        let text = std::fs::read_to_string(log).unwrap();
+        assert!(
+            text.starts_with("1..4\n") && !text.contains("an earlier run"),
+            "{}: {}",
+            log.display(),
+            &text[..text.len().min(200)]
+        );
+    }
+}
