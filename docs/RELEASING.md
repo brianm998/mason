@@ -6,7 +6,7 @@ The version is the workspace version in `Cargo.toml`; `scripts/release-version.s
 it and fails when the tag is malformed or differs from `Cargo.toml`. The Swift monitor
 (`scripts/bundle-monitor.sh`, or `MASON_VERSION`) and the Compose monitor (`-Pmason.version`)
 take the same version. `mason --version` and `masond --version` print
-`mason <version> (<commit>)`; the commit comes from `MASON_BUILD_SHA`, else git, else `unknown`.
+`mason <version> (<commit>)`; the commit comes from `MASON_BUILD_SHA`, else, in a release build, git, else `unknown`. Any other build says `dev`.
 
 ## Asset naming contract
 

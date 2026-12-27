@@ -8,6 +8,7 @@
 #  3. `mason doctor` against that branch's tree (a second project whose base is the setup
 #     branch) reports the workflow OK.
 set -euo pipefail
+. "$(dirname "${BASH_SOURCE[0]}")/../lib/e2e.sh"
 cd "$(git rev-parse --show-toplevel)"
 cargo build -q -p mason-pipeline --bin mason
 bin=$(pwd)/target/debug/mason

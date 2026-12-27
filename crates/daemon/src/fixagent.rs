@@ -2,10 +2,14 @@
 
 //! The landing fix session, the gates on its commit, and one record per attempt.
 
+use crate::contract_token::ServeSession as _;
 use crate::{config::ProjectCfg, Daemon};
+use mason_adapter_api::contract::{CheckHandler, CheckRun, CheckScope};
+use mason_adapter_api::{ContractHandle, StepKind};
 use mason_landing::{agent::End, audit, git, proc};
 use std::io::Write;
 use std::path::Path;
+use std::sync::{mpsc, Mutex};
 use std::time::{Duration, Instant};
 
 const RUNS_FILE: &str = "landing-fix-runs.jsonl";
@@ -21,7 +25,9 @@ exit scripts, workflows) when the fix needs it: a strong reviewing model judges 
 before it is verified, and sets the repair aside if it loosens a gate, so change only what the \
 fix needs and say why in the commit message. In an exit script (scripts/exit/*.sh) you add lines or change markers, and \
 never remove a command line: the weakening scan refuses a removed check. Leave the tree clean. \
-Landing will run the checks again.";
+Do not run tests in the shell, this machine may refuse it: run the failing ones with the \
+run_check tool (name \"tests\", the suite, its test names) before and after your change. A green \
+there is only a hint. Landing will run the checks again.";
 
 /// The instructions. `repairable` lists the protected files a task of this batch added: they
 /// are named so the agent knows they are within reach, and they go to the reviewer like any
@@ -97,6 +103,51 @@ impl Failure {
     }
 }
 
+/// What the fix session's `run_check` asked for, and where its answer goes.
+struct CheckAsk {
+    suite: Option<String>,
+    tests: Vec<String>,
+    reply: mpsc::Sender<(bool, String)>,
+}
+
+/// The session's `run_check`: it hands the call to the landing thread, which owns the runner.
+struct Checks(Mutex<mpsc::Sender<CheckAsk>>);
+
+impl CheckHandler for Checks {
+    fn run(&self, name: &str) -> CheckRun {
+        self.run_scoped(name, &CheckScope::default())
+    }
+
+    fn run_scoped(&self, name: &str, scope: &CheckScope) -> CheckRun {
+        let done = |passed, summary: String| CheckRun::Done { passed, summary };
+        if name != "tests" || scope.tests.is_empty() {
+            return done(
+                false,
+                "Refused: call run_check with name \"tests\" and `tests`, 1 to 20 test names."
+                    .into(),
+            );
+        }
+        let (reply, answer) = mpsc::channel();
+        let asked = self
+            .0
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .send(CheckAsk {
+                suite: scope.suite.clone(),
+                tests: scope.tests.clone(),
+                reply,
+            });
+        match asked.ok().and_then(|()| answer.recv().ok()) {
+            Some((passed, summary)) => done(passed, summary),
+            None => done(false, "Not run: the repair session is over.".into()),
+        }
+    }
+}
+
+/// Runs named tests for the session: the suite it named (if any), the tests, and the time the
+/// rung has left. Answers whether they are green, and what to tell the session.
+pub(crate) type Check<'a> = dyn Fn(Option<&str>, &[String], Duration) -> (bool, String) + 'a;
+
 #[allow(clippy::too_many_arguments)]
 pub(crate) fn session(
     d: &Daemon,
@@ -107,23 +158,56 @@ pub(crate) fn session(
     repairable: &[String],
     time_left: Duration,
     stop: Option<&crate::conflictagent::StopCheck<'_>>,
+    check: &Check<'_>,
 ) -> Result<(), Failure> {
     let prompt = format!("{}\n\n{context}", instructions(repairable));
     let before = git::rev_parse(wt, "HEAD").ok();
-    let (end, text) = crate::conflictagent::run_session(
-        d,
-        p,
-        wt,
-        &prompt,
-        time_left,
-        (
-            format!("fix{batch}x{}", crate::daemon::now_ms()),
-            crate::holds::SideKind::Fix,
-            None,
-        ),
-        Some((format!("b{batch}"), "repair session".to_string())),
-        stop,
-    );
+    let key = format!("fix{batch}x{}", crate::daemon::now_ms());
+    let (asks, asked) = mpsc::channel();
+    let contract =
+        ContractHandle::new(StepKind::LandingFix, Box::new(Checks(Mutex::new(asks))));
+    // Without its socket the session still runs, with no check to call.
+    if let Err(e) =
+        contract.serve_session(d, &d.cfg.sockets_dir().join(format!("{key}.sock")))
+    {
+        tracing::warn!(batch, "the fix session has no check tool: {e}");
+    }
+    let began = Instant::now();
+    // The session runs beside this thread, which answers its checks: the runner that does
+    // them stays here.
+    let (end, text) = std::thread::scope(|sc| {
+        let session = sc.spawn(|| {
+            crate::conflictagent::run_session(
+                d,
+                p,
+                wt,
+                &prompt,
+                time_left,
+                (key.clone(), crate::holds::SideKind::Fix, None),
+                Some((format!("b{batch}"), "repair session".to_string())),
+                stop,
+                Some(&contract),
+            )
+        });
+        while !session.is_finished() {
+            let Ok(ask) = asked.recv_timeout(Duration::from_millis(200)) else {
+                continue;
+            };
+            let left = time_left.saturating_sub(began.elapsed());
+            let answer = if left.is_zero() {
+                (false, "Not run: the repair has no time left.".to_string())
+            } else {
+                check(ask.suite.as_deref(), &ask.tests, left)
+            };
+            let _ = ask.reply.send(answer);
+        }
+        session
+            .join()
+            .unwrap_or_else(|e| std::panic::resume_unwind(e))
+    });
+    contract.shutdown();
+    // A call that came as the session ended is answered "over", not left waiting.
+    drop(asked);
     // What the session left, kept for the result the ladder records next (s2959).
     let after = git::rev_parse(wt, "HEAD").ok();
     let (commit, files) = match (&before, &after) {

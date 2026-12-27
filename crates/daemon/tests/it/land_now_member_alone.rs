@@ -14,6 +14,10 @@ const TOML: &str =
 
 fn two_members() -> (W, TaskId, TaskId, u64) {
     let w = world(TOML, &[("checks.sh", "#!/bin/sh\necho \"1..1\"\necho \"ok 1 - x\"\n")]);
+    // No coordinator: the batch row below is written by hand, and a coordinator's first pass
+    // abandons an unfinished row it did not write. A task's land step starts one, on its own
+    // thread, so on a busy machine that pass ran after the row was in.
+    mason_daemon::attention::pause(&w.d, "scratch", "landing", "test", 3600).unwrap();
     let a = w.task("one", &[("x/one.integration", "1")]);
     let b = w.task("two", &[("x/two.integration", "1")]);
     let id =

@@ -34,7 +34,7 @@ bin=target/debug
 mkdir -p "$root/d" "$root/c"
 "$bin/masond" --port 0 --demo-manual --data-dir "$root/d" --config-dir "$root/c" 2>>"$root/masond.log" &
 daemon=$!
-until [ -s "$root/d/daemon.json" ]; do kill -0 "$daemon" || { cat "$root/masond.log" >&2; exit 1; }; sleep 0.1; done
+daemon_wait "$daemon" "$root/masond.log" test -s "$root/d/daemon.json" || exit 1
 port=$(sed -n 's/.*"port": *\([0-9]*\).*/\1/p' "$root/d/daemon.json")
 "$bin/mason" --data-dir "$root/d" --config-dir "$root/c" usage | head -12
 "$bin/mason" --data-dir "$root/d" --config-dir "$root/c" usage --account api-main | grep -q 'spend:'

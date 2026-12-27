@@ -16,8 +16,8 @@
 #  4. `mason remove --yes` takes it out again and leaves the tracker's tasks.
 # A real install timed against the 10-minute target is s26-manual.sh (not run here).
 set -euo pipefail
+. "$(dirname "${BASH_SOURCE[0]}")/../lib/e2e.sh"
 cd "$(git rev-parse --show-toplevel)"
-. scripts/lib/e2e.sh
 root=$(mktemp -d /tmp/mason-s26.XXXXXX); daemon=""
 stop_daemon() {
   if [ -n "$daemon" ]; then kill -9 "$daemon" 2>/dev/null || true; wait "$daemon" 2>/dev/null || true; fi
@@ -149,7 +149,7 @@ pair() {  # N LANG TEMPLATE
 
   "$bin/masond" --port 0 --data-dir "$p/d" --config-dir "$p/c" --heartbeat-ms 100 --sweep-ms 3600000 --max-concurrent 2 2>>"$LOG" &
   daemon=$!
-  until m status >/dev/null 2>&1; do kill -0 "$daemon" 2>/dev/null || fail "masond did not start"; sleep 0.1; done
+  daemon_wait "$daemon" "$root/masond.log" m status || fail "masond did not start"
   # The human-gated workflow waits for the owner twice: approve, as the owner would. Approval is
   # refused until the task reaches the gate; that refusal is expected, any other is not.
   approve() {

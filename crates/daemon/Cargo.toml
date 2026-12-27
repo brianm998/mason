@@ -81,6 +81,8 @@ mason-modlist = { path = "../modlist" }
 [dev-dependencies]
 mason-daemon = { path = ".", features = ["test-config"] }
 mason-it-modules = { path = "../it-modules" }
+# tests/it/version_flag.rs includes build.rs, which uses it.
+mason-modlist = { path = "../modlist" }
 tokio = { version = "1.54.1", features = ["test-util"] }
 mason-conformance = { path = "../conformance" }
 tempfile = "3.27.0"

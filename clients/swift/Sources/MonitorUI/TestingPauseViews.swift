@@ -57,7 +57,7 @@ struct TestingPauseBanner: View {
     }
 }
 
-/// Presents the dialog and the end confirm once for a page.
+/// Presents the dialogs and the end confirm. Attached by `rootDialogs` only, never by a page.
 struct TestingPauseHost: ViewModifier {
     let model: MonitorModel
 
@@ -88,8 +88,34 @@ struct TestingPauseHost: ViewModifier {
     }
 }
 
+/// The land-now question the root is drawing, so a test can see it offscreen, where no alert is
+/// presented. One entry per place that draws it.
+struct LandNowQuestion: PreferenceKey {
+    static var defaultValue: [String] { [] }
+    static func reduce(value: inout [String], nextValue: () -> [String]) { value += nextValue() }
+}
+
+/// The "Land now?" alert for a task or batch no Express list covers.
+struct LandNowHost: ViewModifier {
+    let model: MonitorModel
+
+    func body(content: Content) -> some View {
+        let question = model.landNowAsk?.confirmText
+        content
+            .alert(question ?? "", isPresented: Binding(get: { model.landNowAsk != nil }, set: { if !$0 { model.cancelLandNow() } })) {
+                Button("Land now") { model.confirmLandNow() }
+                Button("Cancel", role: .cancel) { model.cancelLandNow() }
+            }
+            .transformPreference(LandNowQuestion.self) { if let question { $0.append(question) } }
+    }
+}
+
 extension View {
-    func testingPauseHost(_ model: MonitorModel) -> some View { modifier(TestingPauseHost(model: model)) }
+    /// The dialogs a menu, swipe or button on any page can ask for. Each root (the Mac window, the
+    /// pad and the phone) attaches them once.
+    func rootDialogs(_ model: MonitorModel) -> some View {
+        modifier(TestingPauseHost(model: model)).modifier(LandNowHost(model: model))
+    }
 }
 
 /// The dialog: the question, the cost, the options and Confirm / Cancel. A plain view over the

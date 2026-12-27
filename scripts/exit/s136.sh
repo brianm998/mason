@@ -7,6 +7,7 @@
 #  2. Project "plain" (the key absent): all three are imported, as before.
 # Only task counts are asserted; the doctor's wording and the rule's edge cases are unit tests.
 set -euo pipefail
+. "$(dirname "${BASH_SOURCE[0]}")/../lib/e2e.sh"
 cd "$(git rev-parse --show-toplevel)"
 root=$(mktemp -d /tmp/mason-s136.XXXXXX); daemon=""; gh=""; gh2=""
 cleanup() {
@@ -116,7 +117,7 @@ gh_issues "$root/gh2" \
   "$(issue 803 'Plain no label' '[]')"
 "$bin/masond" --port 0 --data-dir "$root/d" --config-dir "$root/c" --heartbeat-ms 100 --sweep-ms 3600000 --owner "$owner" 2>>"$root/masond.log" &
 daemon=$!
-until m status >/dev/null 2>&1; do kill -0 "$daemon" || { cat "$root/masond.log" >&2; exit 1; }; sleep 0.1; done
+daemon_wait "$daemon" "$root/masond.log" m status || exit 1
 
 echo "== wait for the first look at both trackers"
 end=$((SECONDS + 60))

@@ -2028,6 +2028,8 @@ pub(super) fn run_hosted_once(
     let log = log_dir.join(format!("{id}.log"));
     // The step's generic progress: lines and bytes of this suite's output as it arrives.
     let exit = log_dir.join(format!("{id}.exit"));
+    // Before anything reads the log: one an earlier run left under this id is not this host's.
+    crate::jobs::drop_foreign_log(&dir, &log, &exit);
     // Silence, judged on the whole tree: continue what is stopped, kill what is stuck.
     let stall = crate::watch::Watch::start(d, id, log.clone(), th, {
         let d = d.clone();
@@ -2300,6 +2302,16 @@ pub(super) fn run_beside<A, B: Send>(
         let b = h.join().unwrap_or_else(|e| std::panic::resume_unwind(e));
         (a, b)
     })
+}
+
+/// Give the step's lease back while the step goes on. Unlike `release_lease` the suites stay on
+/// the live list, so the runs beside still count as this step's work.
+fn give_back_slot(c: &Ctx) {
+    let lease = c.lease.lock().unwrap_or_else(|e| e.into_inner()).take();
+    if lease.is_some() {
+        drop(lease);
+        c.d.admit();
+    }
 }
 
 /// A device for a gate that runs a suite outside its own attempt loop.
@@ -2957,6 +2969,28 @@ pub fn run_alone(
     serial: bool,
     cover: &BatchCover,
 ) -> OverRun {
+    run_alone_until(
+        d, p, def, failing, wt, log_dir, id_prefix, sink, build, serial, cover, None,
+    )
+}
+
+/// [`run_alone`], whose runs end once `stop` is raised: the fix session's check, at the end of
+/// its time.
+#[allow(clippy::too_many_arguments)]
+pub(crate) fn run_alone_until(
+    d: &Arc<Daemon>,
+    p: &crate::config::ProjectCfg,
+    def: &Definition,
+    failing: &std::collections::BTreeMap<String, Vec<String>>,
+    wt: &Path,
+    log_dir: &Path,
+    id_prefix: &str,
+    sink: Option<StepRunId>,
+    build: bool,
+    serial: bool,
+    cover: &BatchCover,
+    stop: Option<Arc<std::sync::atomic::AtomicBool>>,
+) -> OverRun {
     let who = Who {
         d: d.clone(),
         task: None,
@@ -2972,7 +3006,7 @@ pub fn run_alone(
         credit: false,
         members: Members::default(),
         reuse: None,
-        stop: None,
+        stop,
         own_files: vec![],
         rerun_on: Default::default(),
         cut: Default::default(),
@@ -4385,7 +4419,15 @@ pub(super) fn run_once(c: &Ctx, again: &std::cell::Cell<bool>, pass: u32) {
                     let (phased, others) = run_beside(
                         &stop,
                         run_cargo,
-                        |p| !matches!(p, SuiteRun::Done { .. }),
+                        |p| {
+                            let done = matches!(p, SuiteRun::Done { .. });
+                            // Nothing more runs in the cargo suite's slot: give it back before
+                            // the wait for the runs beside, which may be waiting for it (#4145).
+                            if done {
+                                give_back_slot(c);
+                            }
+                            !done
+                        },
                         || {
                             std::thread::scope(|sc| {
                                 let exit = beside.as_ref().map(|es| {

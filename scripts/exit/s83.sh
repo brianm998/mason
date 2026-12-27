@@ -6,6 +6,7 @@
 # `--resume`), the task lands, `mason task show` names the loss, `mason alerts` shows no failure.
 # Only a host this script watched start is killed, after its start string and command line match.
 set -euo pipefail
+. "$(dirname "${BASH_SOURCE[0]}")/../lib/e2e.sh"
 cd "$(git rev-parse --show-toplevel)"
 root=$(mktemp -d /tmp/mason-s83.XXXXXX); daemon=""
 stop_daemon() {
@@ -116,7 +117,7 @@ TOML
 : > "$root/masond.log"
 "$bin/masond" --port 0 --data-dir "$root/d" --config-dir "$cdir" --heartbeat-ms 100 --sweep-ms 3600000 --owner "$owner" 2>>"$root/masond.log" &
 daemon=$!
-until m status >/dev/null 2>&1; do kill -0 "$daemon" || { cat "$root/masond.log" >&2; exit 1; }; sleep 0.1; done
+daemon_wait "$daemon" "$root/masond.log" m status || exit 1
 
 echo "== a killed develop host: the step is resumed, the task lands, no failure"
 m task add "first" --project p --body x >/dev/null
