@@ -1,7 +1,7 @@
 #!/usr/bin/env bash
 # SPDX-License-Identifier: GPL-3.0-or-later
 # s1110 exit test: every action is pinned to a commit SHA, check-action-pins.sh fails on a tag
-# pin naming the line, CI's lint job runs it and Dependabot moves the pins.
+# pin naming the line, CI's lint job runs it and the `deps` schedule's command lists newer releases of the pins.
 set -euo pipefail
 cd "$(dirname "$0")/../.."
 tmp=$(mktemp -d)
@@ -34,5 +34,5 @@ else
   if bash scripts/check-action-pins.sh "$tmp/pages.yml" 2>/dev/null; then fail "a tag pin in a workflow copy passed"; fi
   grep -qF -- '- run: bash scripts/check-action-pins.sh' .github/workflows/ci.yml || fail "CI does not run the check"
 fi
-grep -qF 'package-ecosystem: github-actions' .github/dependabot.yml || fail "no Dependabot block"
+grep -qF '"github-actions"' scripts/outdated.py || fail "scripts/outdated.py does not list the pins"
 echo "s1110 OK"
