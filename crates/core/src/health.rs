@@ -693,23 +693,43 @@ pub fn judge(x: &Facts, l: &Limits) -> Vec<Finding> {
                         ev,
                     ));
                 } else if *ms > l.aged_wait_ms {
+                    // Progressing holders do not hide a wait past a bound: the note names it
+                    // (decision 3980). Position is at most depth, so the whole-queue bound is
+                    // the larger one and is named first.
+                    let passed: Vec<String> = [("whole-queue", queue_bound), ("position", bound)]
+                        .into_iter()
+                        .filter_map(|(name, b)| {
+                            let b = b.filter(|b| *ms > *b)?;
+                            Some(format!("the {name} bound {} min", mins(b)))
+                        })
+                        .collect();
+                    let mut summary = format!(
+                        "#{} has waited {} min for {what}; holders are progressing",
+                        t.id,
+                        mins(*ms)
+                    );
+                    if !passed.is_empty() {
+                        summary += &format!(", and that is past {}", passed.join(" and "));
+                    }
+                    let mut ev = vec![format!("#{} is {}; the wait is `{what}`", t.id, t.state)];
+                    if let Some(b) = queue_bound {
+                        ev.push(format!("whole-queue bound {} min", mins(b)));
+                    }
+                    if let Some(h) = t.holders.as_ref().filter(|h| !h.check) {
+                        ev.push(format!(
+                            "position {} of {} in line, longest holder run {} min, newest grant {} min ago",
+                            h.position,
+                            h.queue_depth,
+                            mins(h.run_ms),
+                            mins(h.last_grant_ms),
+                        ));
+                    }
                     out.push(f(
                         format!("stuck:aged-wait:{}", t.id),
                         "stuck",
                         Severity::Note,
-                        format!(
-                            "#{} has waited {} min for {what}; holders are progressing",
-                            t.id,
-                            mins(*ms)
-                        ),
-                        {
-                            let mut ev =
-                                vec![format!("#{} is {}; the wait is `{what}`", t.id, t.state)];
-                            if let Some(b) = queue_bound {
-                                ev.push(format!("whole-queue bound {} min", mins(b)));
-                            }
-                            ev
-                        },
+                        summary,
+                        ev,
                     ));
                 }
                 continue;
@@ -2494,6 +2514,54 @@ mod tests {
     }
 
     #[test]
+    fn an_aged_wait_past_a_bound_names_it() {
+        // One waiter, newest grant 10 min ago, depth 19.
+        let at = |position: u32, run: u64, wait: u64| {
+            let h = holder_fact(
+                &[100 * H - 10 * MIN, 100 * H - run],
+                100 * H,
+                19,
+                position,
+                false,
+            );
+            let x = Facts {
+                tasks: vec![waiter(4056, wait, h)],
+                ..Default::default()
+            };
+            let mut f = judge(&x, &l());
+            assert_eq!(keys(&f), ["stuck:aged-wait:4056"]);
+            assert_eq!(f[0].severity, Severity::Note);
+            f.remove(0)
+        };
+        // #4056: 8th in line, waited 894 min, whole-queue bound 19 x 29.1 min = 553 min.
+        let f = at(8, 29 * MIN + 7_000, 894 * MIN);
+        assert!(
+            f.summary.contains("past the whole-queue bound 553 min"),
+            "{}",
+            f.summary
+        );
+        assert!(f
+            .evidence
+            .iter()
+            .any(|e| e
+                == "position 8 of 19 in line, longest holder run 29 min, newest grant 10 min ago"));
+        // Past position 8 x 50 min = 400 min, under the queue's 950 min.
+        let f = at(8, 50 * MIN, 500 * MIN);
+        assert!(
+            f.summary.ends_with("past the position bound 400 min"),
+            "{}",
+            f.summary
+        );
+        // Under both bounds (19th of 19 at 50 min is 950 min).
+        let f = at(19, 50 * MIN, 500 * MIN);
+        assert!(
+            f.summary.ends_with("holders are progressing"),
+            "{}",
+            f.summary
+        );
+    }
+
+    #[test]
     fn check_holders_give_no_run_length_bound() {
         let at = |grant: u64, wait: u64| {
             let h = holder_fact(
@@ -2513,6 +2581,8 @@ mod tests {
         let f = at(MIN, 747 * MIN);
         assert_eq!(keys(&f), ["stuck:aged-wait:7"]);
         assert_eq!(f[0].severity, Severity::Note);
+        assert!(!f[0].summary.contains("past"), "{}", f[0].summary);
+        assert!(!f[0].evidence.iter().any(|e| e.contains("bound")));
         // No grant for 3 h: the quiet branch still fires.
         assert_eq!(keys(&at(3 * H, 4 * H)), ["stuck:wait:7"]);
     }
