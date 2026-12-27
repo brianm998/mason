@@ -2,10 +2,12 @@
 
 use super::{code, fail, owner_only, pool_err, store_err, who_of, Res};
 use crate::daemon::Daemon;
+use crate::principal::Caller;
 use axum::extract::{Path, Query, State as Shared};
 use axum::http::StatusCode;
 use axum::routing::{get, post};
 use axum::{Json, Router};
+use mason_core::access::Principal;
 use mason_core::{EventKind, State, TaskId};
 use serde_json::{json, Value};
 use std::collections::HashMap;
@@ -64,14 +66,35 @@ async fn proposal_show(Shared(d): Shared<Arc<Daemon>>, Path(task): Path<u64>) ->
     Ok(Json(v))
 }
 
+/// The task a filing comes from (SR-15).
+fn filing_task(who: Principal, b: &Value) -> Result<Option<TaskId>, (StatusCode, Json<Value>)> {
+    let Principal::Agent { task, .. } = who else {
+        return Ok(b["task"].as_u64().map(TaskId));
+    };
+    let named = &b["task"];
+    let other_task = !named.is_null() && named.as_u64() != Some(task);
+    let project_alone = named.is_null() && !b["project"].is_null();
+    if other_task || project_alone {
+        return Err(fail(
+            StatusCode::FORBIDDEN,
+            format!("an agent may file only as its own task, #{task}"),
+        ));
+    }
+    Ok(Some(TaskId(task)))
+}
+
 /// File a proposal as the agent of task `task` would: every rule applies, and a refusal is the
 /// error. (An agent's own `file_proposal` calls are filed the same way when its step ends.)
-async fn proposal_file(Shared(d): Shared<Arc<Daemon>>, Json(b): Json<Value>) -> Res {
+async fn proposal_file(
+    Shared(d): Shared<Arc<Daemon>>,
+    Caller(caller): Caller,
+    Json(b): Json<Value>,
+) -> Res {
     let d2 = d.clone();
     let v = d
         .pool
         .run(move || {
-            let from = b["task"].as_u64().map(TaskId);
+            let from = filing_task(caller, &b)?;
             let w = d2.world().map_err(store_err)?;
             let project = match from.and_then(|t| w.tasks.get(&t)) {
                 Some(t) => t.project,

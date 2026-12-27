@@ -1,6 +1,11 @@
 // SPDX-License-Identifier: GPL-3.0-or-later
 package mason.monitor.ui
 
+import androidx.compose.animation.AnimatedVisibility
+import androidx.compose.animation.core.MutableTransitionState
+import androidx.compose.animation.fadeIn
+import androidx.compose.animation.fadeOut
+import androidx.compose.animation.shrinkVertically
 import androidx.compose.foundation.ExperimentalFoundationApi
 import androidx.compose.foundation.background
 import androidx.compose.foundation.clickable
@@ -36,6 +41,7 @@ import androidx.compose.ui.semantics.semantics
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.unit.dp
 import mason.monitor.*
+import mason.v1.BatchLine
 import mason.v1.ProjectLanding
 import mason.v1.TaskLanding
 
@@ -49,7 +55,10 @@ internal fun LandingCardRow(model: MonitorModel, cards: List<ProjectLanding>) {
         horizontalArrangement = Arrangement.spacedBy(theme.spacingLarge),
         verticalAlignment = Alignment.Top,
     ) {
-        layout.cards.forEach { card -> key(card.project) { LandingCard(model, card) } }
+        // Another project or connection is another list of cards: nothing in them moves or fades (#3772).
+        key(model.project, model.landingFrom) {
+            layout.cards.forEach { card -> key(card.project) { LandingCard(model, card) } }
+        }
         val waiting = layout.waiting
         if (waiting.isNotEmpty()) {
             Column(
@@ -109,67 +118,8 @@ private fun LandingCard(model: MonitorModel, c: ProjectLanding) {
                 }
             }
             LandingCards.holdLines(c).forEach { Text("Held: $it", style = theme.small(color = theme.attention)) }
-            val live = LandingCards.liveBatches(c)
-            live.forEach { cur -> key(cur.id) {
-                // A click on the batch part of the card opens the batch page; the buttons inside keep their own (#2988).
-                Column(
-                    Modifier.clickable { model.go(LandingCards.batchRoute(cur.id)) }.testTag(if (cur.id == live.first().id) "landing:batch-card:${c.project}" else "landing:batch-card:${c.project}:${cur.id}"),
-                    verticalArrangement = Arrangement.spacedBy(theme.spacing),
-                ) {
-                    val group = LandingBatchGroup(cur.id, cur, c.items.filter { it.batch == cur.id })
-                    val hasSteps = cur.steps.isNotEmpty()
-                    val color = batchSeverityColor(cur.severity, theme)
-                    Row(horizontalArrangement = Arrangement.spacedBy(theme.spacing), verticalAlignment = Alignment.CenterVertically) {
-                        Text(batchHeaderText(group, withTime = !hasSteps), style = theme.body(FontWeight.SemiBold, color = color), modifier = Modifier.weight(1f, fill = false))
-                        GithubHeaderLink(cur, "landing:github")
-                    }
-                    BadgeRows(model, LandingCards.batchBadges(cur), "landing:badges:${c.project}:${cur.id}")
-                    ConflictPlan.batchLines(cur).forEach { LinkedText(model, it, theme.small(color = theme.muted)) }
-                    if (hasSteps) LandingStepStrip(cur, model.daemonNow())
-                    else {
-                        batchStepBar(group)?.let { StepBar(it, theme) }
-                        if (cur.severity_reason.isNotEmpty() && cur.severity != "ok") Text(cur.severity_reason, style = theme.body(color = color))
-                    }
-                    LandingSteps.nothingReported(cur)?.let { Text(it, style = theme.small(color = theme.muted), modifier = Modifier.testTag("landing:progress:${cur.id}")) }
-                    cur.ci?.let { ci ->
-                        Text(batchCiText(ci), style = theme.body(color = if (batchCiFailed(ci)) theme.attention else theme.muted))
-                    }
-                    GithubLinks.batch(cur).takeIf { it.isNotEmpty() }?.let { GithubLinkList(it, "landing:github-list") }
-                    val split = LandingCards.split(cur)
-                    if (split.isEmpty()) {
-                        LandingCards.members(c, cur).forEach { LandingTaskCard(model, it) }
-                    } else {
-                        split.forEach { s ->
-                            Text(s.label, style = theme.small(FontWeight.SemiBold, if (s.label == "Parked") theme.attention else theme.muted),
-                                modifier = Modifier.testTag("landing:split:${c.project}:${s.label}"))
-                            s.tasks.forEach { t ->
-                                val standing = cur.members.firstOrNull { it.task == t }?.standing.orEmpty()
-                                val i = LandingCards.item(c, t)
-                                LandingTaskCard(model, if (standing.isNotEmpty()) i.copy(standing = standing) else i)
-                            }
-                        }
-                    }
-                    Pill("Batch view", modifier = Modifier.testTag(if (cur.id == live.first().id) "landing:batch:${c.project}" else "landing:batch:${c.project}:${cur.id}")) { model.go(LandingCards.batchRoute(cur.id)) }
-                }
-            } }
-            if (live.isEmpty()) Text("No batch is running.", style = theme.body(color = theme.muted))
-            val planned = LandingCards.plannedOrdered(c)
-            if (planned.isNotEmpty()) {
-                Text("Waiting to land", style = theme.body(FontWeight.SemiBold))
-                planned.forEachIndexed { n, g ->
-                    Row(horizontalArrangement = Arrangement.spacedBy(theme.spacing), verticalAlignment = Alignment.CenterVertically) {
-                        LinkedText(model, LandingCards.plannedText(g, n == 0), theme.body(color = theme.muted), modifier = Modifier.weight(1f, fill = false))
-                        CloseWindowButton(model, c.project, g.tasks.size, model.canCloseWindow(g))
-                    }
-                    BadgeRows(model, LandingCards.plannedBadges(g), "landing:badges:${c.project}:${g.ordinal}")
-                    g.tasks.forEach { t -> LandingTaskCard(model, LandingCards.item(c, t)) }
-                }
-            }
-            val rest = LandingCards.unplanned(c)
-            if (rest.isNotEmpty()) {
-                Text("Queued", style = theme.body(FontWeight.SemiBold), modifier = Modifier.testTag("landing:queued:${c.project}"))
-                rest.forEach { LandingTaskCard(model, it) }
-            }
+            LandingBatches(model, c)
+            LandingWaitingList(model, c)
             Pill("History", modifier = Modifier.testTag("landing:history:${c.project}")) { model.go(LandingCards.historyRoute(c.project)) }
             if (c.debts.isNotEmpty()) {
                 Row(horizontalArrangement = Arrangement.spacedBy(theme.spacing), verticalAlignment = Alignment.CenterVertically) {
@@ -179,6 +129,142 @@ private fun LandingCard(model: MonitorModel, c: ProjectLanding) {
             }
         } }
         DragEdge(left = false, onDelta = drag(false), tag = "landing:edge-right:${c.project}", grip = "landing:grip:${c.project}")
+    }
+}
+
+/** The live batches of a project card. A new one fades in, and one that ends collapses (#3772). */
+@Composable
+private fun LandingBatches(model: MonitorModel, c: ProjectLanding) {
+    val theme = LocalTheme.current
+    val motion = LocalMotion.current
+    val holder = remember { ShownRows<Pair<ProjectLanding, BatchLine>>() }
+    val live = LandingCards.liveBatches(c)
+    val rows = holder.update(live.map { it.id.toString() to (c to it) }, Unit, motion.normal > 0)
+    if (rows.isNotEmpty()) Column {
+        rows.forEachIndexed { i, row ->
+            key(row.key) {
+                val state = remember(holder.generation) { MutableTransitionState(!row.entering) }
+                state.targetState = !row.leaving
+                AnimatedVisibility(
+                    state,
+                    enter = fadeIn(motion.normalSpec()),
+                    exit = shrinkVertically(motion.normalSpec()) + fadeOut(motion.normalSpec()),
+                ) {
+                    val (card, batch) = row.value
+                    Box(Modifier.padding(top = if (i > 0) theme.spacing else 0.dp)) {
+                        LandingBatch(model, card, batch, first = batch.id == live.firstOrNull()?.id)
+                    }
+                }
+                if (row.leaving) LaunchedEffect(state.isIdle, state.currentState) {
+                    if (state.isIdle && !state.currentState) holder.drop(row.key)
+                }
+            }
+        }
+    }
+    if (live.isEmpty()) Text("No batch is running.", style = theme.body(color = theme.muted))
+}
+
+/** The batch part of a project card; [first] is the batch whose tags carry no batch number. */
+@Composable
+private fun LandingBatch(model: MonitorModel, c: ProjectLanding, cur: BatchLine, first: Boolean) {
+    val theme = LocalTheme.current
+    val tagSuffix = if (first) c.project else "${c.project}:${cur.id}"
+    // A click on the batch part of the card opens the batch page; the buttons inside keep their own (#2988).
+    Column(
+        Modifier.clickable { model.go(LandingCards.batchRoute(cur.id)) }.testTag("landing:batch-card:$tagSuffix"),
+        verticalArrangement = Arrangement.spacedBy(theme.spacing),
+    ) {
+        val group = LandingBatchGroup(cur.id, cur, c.items.filter { it.batch == cur.id })
+        val hasSteps = cur.steps.isNotEmpty()
+        val color = batchSeverityColor(cur.severity, theme)
+        Row(horizontalArrangement = Arrangement.spacedBy(theme.spacing), verticalAlignment = Alignment.CenterVertically) {
+            Text(batchHeaderText(group, withTime = !hasSteps), style = theme.body(FontWeight.SemiBold, color = color), modifier = Modifier.weight(1f, fill = false))
+            GithubHeaderLink(cur, "landing:github")
+        }
+        BadgeRows(model, LandingCards.batchBadges(cur), "landing:badges:${c.project}:${cur.id}")
+        ConflictPlan.batchLines(cur).forEach { LinkedText(model, it, theme.small(color = theme.muted)) }
+        if (hasSteps) LandingStepStrip(cur, model.daemonNow())
+        else {
+            batchStepBar(group)?.let { StepBar(it, theme) }
+            if (cur.severity_reason.isNotEmpty() && cur.severity != "ok") Text(cur.severity_reason, style = theme.body(color = color))
+        }
+        LandingSteps.nothingReported(cur)?.let { Text(it, style = theme.small(color = theme.muted), modifier = Modifier.testTag("landing:progress:${cur.id}")) }
+        cur.ci?.let { ci ->
+            Text(batchCiText(ci), style = theme.body(color = if (batchCiFailed(ci)) theme.attention else theme.muted))
+        }
+        GithubLinks.batch(cur).takeIf { it.isNotEmpty() }?.let { GithubLinkList(it, "landing:github-list") }
+        val split = LandingCards.split(cur)
+        val rows = if (split.isEmpty()) {
+            LandingCards.members(c, cur).map { taskRow(model, it) }
+        } else {
+            split.flatMap { s ->
+                val label = LandingRow("split:${s.label}") {
+                    Text(s.label, style = theme.small(FontWeight.SemiBold, if (s.label == "Parked") theme.attention else theme.muted),
+                        modifier = Modifier.testTag("landing:split:${c.project}:${s.label}"))
+                }
+                listOf(label) + s.tasks.map { t ->
+                    val standing = cur.members.firstOrNull { it.task == t }?.standing.orEmpty()
+                    val i = LandingCards.item(c, t)
+                    taskRow(model, if (standing.isNotEmpty()) i.copy(standing = standing) else i)
+                }
+            }
+        }
+        LandingRows(c, rows)
+        Pill("Batch view", modifier = Modifier.testTag("landing:batch:$tagSuffix")) { model.go(LandingCards.batchRoute(cur.id)) }
+    }
+}
+
+/** The planned groups and the queue, in one list so that a task keeps its state when it changes group. */
+@Composable
+private fun LandingWaitingList(model: MonitorModel, c: ProjectLanding) {
+    val theme = LocalTheme.current
+    val planned = LandingCards.plannedOrdered(c)
+    val rest = LandingCards.unplanned(c)
+    val rows = buildList {
+        if (planned.isNotEmpty()) add(LandingRow("waiting") { Text("Waiting to land", style = theme.body(FontWeight.SemiBold)) })
+        planned.forEachIndexed { n, g ->
+            add(LandingRow("group:${g.ordinal}") {
+                Row(horizontalArrangement = Arrangement.spacedBy(theme.spacing), verticalAlignment = Alignment.CenterVertically) {
+                    LinkedText(model, LandingCards.plannedText(g, n == 0), theme.body(color = theme.muted), modifier = Modifier.weight(1f, fill = false))
+                    CloseWindowButton(model, c.project, g.tasks.size, model.canCloseWindow(g))
+                }
+                BadgeRows(model, LandingCards.plannedBadges(g), "landing:badges:${c.project}:${g.ordinal}")
+            })
+            g.tasks.forEach { t -> add(taskRow(model, LandingCards.item(c, t))) }
+        }
+        if (rest.isNotEmpty()) {
+            add(LandingRow("queued") { Text("Queued", style = theme.body(FontWeight.SemiBold), modifier = Modifier.testTag("landing:queued:${c.project}")) })
+            rest.forEach { add(taskRow(model, it)) }
+        }
+    }
+    LandingRows(c, rows)
+}
+
+/** One entry of a list on a project card; a task's [key] is its id. */
+private class LandingRow(val key: Any, val isTask: Boolean = false, val content: @Composable () -> Unit)
+
+private fun taskRow(model: MonitorModel, item: TaskLanding) = LandingRow(item.task, isTask = true) { LandingTaskCard(model, item) }
+
+/**
+ * [rows] under one another, keyed. A task slides to its new place when [data] changed the order of the tasks;
+ * a change that keeps the order (a time, a text) moves nothing.
+ */
+@Composable
+private fun LandingRows(data: ProjectLanding, rows: List<LandingRow>) {
+    if (rows.isEmpty()) return
+    val theme = LocalTheme.current
+    val motion = LocalMotion.current
+    val order = rows.filter { it.isTask }.map { it.key }
+    val last = remember { arrayOf(order) }
+    val reordered = remember(data, order) { (last[0] != order).also { last[0] = order } }
+    Column(verticalArrangement = Arrangement.spacedBy(theme.spacing)) {
+        rows.forEach { r ->
+            key(r.key) {
+                if (r.isTask) {
+                    Box(Modifier.animatePlacement(reordered && motion.move(order.size) > 0) { motion.moveSpec(order.size) }) { r.content() }
+                } else r.content()
+            }
+        }
     }
 }
 
