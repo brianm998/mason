@@ -1983,7 +1983,8 @@ pub fn narrow_for_split_delta(
         .dev_command
         .as_ref()
         .ok_or_else(|| "it has no dev_command".to_string())?;
-    let diff = git::run(wt, &["diff", "--name-only", "HEAD", tested]).map_err(|e| e.to_string())?;
+    let diff = git::run(wt, &["diff", "--name-only", "--no-renames", "HEAD", tested])
+        .map_err(|e| e.to_string())?;
     let all: Vec<String> = diff
         .lines()
         .filter(|l| !l.is_empty())
@@ -3050,5 +3051,26 @@ timeout = "5s"
             picked_since(&def, suite, wt, gone, &pkgs, &known),
             Err("its tested tree is not here".to_string())
         );
+    }
+}
+
+#[cfg(test)]
+mod split_delta_tests {
+    use super::*;
+
+    /// The parked task moved a file of a crate to the docs. Its old name is what the remaining
+    /// tree holds, and git's rename detection would not name it.
+    #[test]
+    fn a_file_moved_away_selects_the_tests_of_its_old_path() {
+        let (dir, tested) = picked_since_tests::moved("tested");
+        // The remaining tree still holds the file where it was.
+        git::run(dir.path(), &["checkout", "-q", "HEAD~1"]).unwrap();
+        let def = mason_definition::parse(picked_since_tests::DEF).unwrap();
+        let suite = def.testing.suite("cargo").unwrap();
+        let pick = narrow_for_split_delta(&def, suite, dir.path(), &tested, None).unwrap();
+        let DeltaPick::Run(suite, ..) = pick else {
+            panic!("nothing picked");
+        };
+        assert!(suite.command.contains("-p b"), "{}", suite.command);
     }
 }
