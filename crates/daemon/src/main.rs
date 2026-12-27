@@ -526,6 +526,14 @@ fn main() {
         );
         std::process::exit(1);
     }
+    // A database that is gone while copies of it remain (a restore that failed half way) must
+    // not be replaced by an empty one (#3996).
+    if !demo {
+        let rt = mason_daemon::update::Runtimes::new(&cfg.data_dir);
+        if let Some(why) = mason_daemon::update::missing_database(&cfg.store_path(), &rt) {
+            refuse(&cfg, &why);
+        }
+    }
     let cfg_after = cfg.clone();
     let result = rt.block_on(async {
         // Starting the daemon touches git and the store: keep it off the loop.
@@ -660,7 +668,7 @@ fn main() {
 /// exit with the incompatible status, so launchd's restarts run nothing new (#2376).
 fn stranded_exit(rt: &mason_daemon::update::Runtimes, from: &str, why: &str, schema: u32) -> ! {
     let text = format!(
-        "nothing runs: the database is at schema {schema} and {} cannot be started on it; this build reads up to {}. {why}. There is no backup to restore, so the database was left as it is",
+        "nothing runs: the database is at schema {schema} and {} cannot be started on it; this build reads up to {}. {why}. The database was left as it is",
         &from[..from.len().min(12)],
         mason_store::migrations::SCHEMA_VERSION
     );
