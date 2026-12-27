@@ -201,17 +201,28 @@ fn a_red_slice_names_the_commits_since_the_last_pass() {
         .find(|t| t.title.starts_with("legacy fails on"))
         .cloned()
         .expect("a fix task");
-    assert!(task.body.contains("break the legacy check"), "{}", task.body);
+    assert!(
+        task.body.contains("break the legacy check"),
+        "{}",
+        task.body
+    );
     assert!(task.body.contains(&good), "{}", task.body);
     // The same red again files nothing more.
     let again = rolling::pass(&d, pid, "roll", &spec(), &All, now_ms());
     assert!(!again.contains("filed"), "{again}");
     // The status says how old the oldest result is.
     let p = d.project(pid).unwrap().clone();
-    let shown = p.schedules().into_iter().find(|x| x.name == "roll").unwrap();
+    let shown = p
+        .schedules()
+        .into_iter()
+        .find(|x| x.name == "roll")
+        .unwrap();
     let view = rolling::view(&d, &p, &shown);
     assert!(
-        view["line"].as_str().unwrap().contains("oldest result 0 h old"),
+        view["line"]
+            .as_str()
+            .unwrap()
+            .contains("oldest result 0 h old"),
         "{view}"
     );
 }
@@ -225,10 +236,25 @@ fn a_commit_is_fully_tested_when_every_test_has_a_standing_pass() {
     ]
     .into();
     // `b` passed on an earlier commit: it stands while what it covers is unchanged.
-    assert!(rules::fully_tested(&universe, &records, "c2", &mut |_, _| false));
-    assert!(!rules::fully_tested(&universe, &records, "c2", &mut |_, _| true));
+    assert!(rules::fully_tested(
+        &universe,
+        &records,
+        "c2",
+        &mut |_, _| false
+    ));
+    assert!(!rules::fully_tested(
+        &universe,
+        &records,
+        "c2",
+        &mut |_, _| true
+    ));
     records.get_mut(&universe[1]).unwrap().red_ms = 3;
-    assert!(!rules::fully_tested(&universe, &records, "c2", &mut |_, _| false));
+    assert!(!rules::fully_tested(
+        &universe,
+        &records,
+        "c2",
+        &mut |_, _| false
+    ));
 
     let (s, d, pid) = world();
     let at = run_on_tip(&d, pid);
@@ -272,6 +298,15 @@ fn shards_are_sized_by_measured_times() {
         assert!(out.status.success(), "{out:?}");
         String::from_utf8(out.stdout).unwrap()
     };
+    // A deleted script left in the macOS list would fail the shard it falls in.
+    let listed = std::fs::read_to_string(root.join(rolling::MACOS_ONLY)).unwrap();
+    for name in listed.lines().filter(|l| l.starts_with('s')) {
+        let name = name.split(' ').next().unwrap();
+        assert!(
+            root.join(format!("scripts/exit/{name}.sh")).exists(),
+            "{name} is in the macOS list but has no script"
+        );
+    }
     // As the workflow writes its input down.
     run(
         r#"printf '%s\n' "$W" | tr ',' '\n' | tr ':' ' ' > "$MASON_EXIT_DIR/weights.measured.txt""#,
@@ -291,7 +326,10 @@ fn shards_are_sized_by_measured_times() {
     assert_eq!(shard("2/2"), ["s02.sh", "s03.sh", "s04.sh"]);
     let count = run(
         "bash scripts/run-exit-scripts.sh",
-        &[("MASON_EXIT_SHARDS_FOR", "600"), ("MASON_EXIT_SHARDS_MIN", "1")],
+        &[
+            ("MASON_EXIT_SHARDS_FOR", "600"),
+            ("MASON_EXIT_SHARDS_MIN", "1"),
+        ],
     );
     assert_eq!(count.trim(), "2");
 }

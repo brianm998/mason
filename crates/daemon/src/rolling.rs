@@ -100,15 +100,10 @@ pub(crate) fn record_run(
         }
     }
     let system = system_of(suite, host);
-    if let Err(e) = d.store.record_test_history(
-        project,
-        &grp,
-        system,
-        base,
-        &passes,
-        &reds,
-        now_ms(),
-    ) {
+    if let Err(e) =
+        d.store
+            .record_test_history(project, &grp, system, base, &passes, &reds, now_ms())
+    {
         tracing::warn!(%e, "cannot keep the test history");
     }
 }
@@ -195,7 +190,9 @@ impl Maps {
         let mut keys: BTreeMap<String, Vec<String>> = BTreeMap::new();
         for k in cargo.iter().flat_map(|m| m.test_keys()) {
             if let Some((_, name)) = crate::covmap::split_key(k) {
-                keys.entry(name.to_string()).or_default().push(k.to_string());
+                keys.entry(name.to_string())
+                    .or_default()
+                    .push(k.to_string());
             }
         }
         Maps {
@@ -369,7 +366,10 @@ pub fn universe(
         if timed.is_empty() {
             out.extend(records.keys().filter(|i| i.group == grp).cloned());
         } else {
-            let macos = suite.runs_on.as_deref().is_some_and(|r| r.contains("macos"));
+            let macos = suite
+                .runs_on
+                .as_deref()
+                .is_some_and(|r| r.contains("macos"));
             out.extend(timed.into_iter().map(|name| Id {
                 group: grp.clone(),
                 name,
@@ -449,40 +449,39 @@ pub fn pass(
         .collect();
     let _ = d.store.note_tests_tried(&project.id, &tried, now);
     let dir = d.cfg.task_dir(0).join(format!("rolling-{}", project.id));
-    let results: Vec<SliceEnd> =
-        std::thread::scope(|s| {
-            let runs: Vec<_> = slices
-                .iter()
-                .enumerate()
-                .filter_map(|(n, slice)| {
-                    let grp = slice.first()?.group.clone();
-                    let suite = suites.iter().find(|x| group_of(x) == grp)?.name.clone();
-                    let macos = slice[0].system == "macos";
-                    let names: Vec<String> = slice.iter().map(|i| i.name.clone()).collect();
-                    let (dir, tip) = (dir.join(n.to_string()), &tip);
-                    let ids = slice.clone();
-                    Some(s.spawn(move || {
-                        crate::suites::run_slice(
-                            d,
-                            pid,
-                            tip,
-                            &suite,
-                            macos,
-                            &names,
-                            Duration::from_millis(rules::SLICE_MS),
-                            &dir,
-                        )
-                        .map(|run| (grp, ids, run))
-                    }))
-                })
-                .collect();
-            runs.into_iter()
-                .map(|r| {
-                    r.join()
-                        .unwrap_or_else(|_| Err("a slice thread failed".into()))
-                })
-                .collect()
-        });
+    let results: Vec<SliceEnd> = std::thread::scope(|s| {
+        let runs: Vec<_> = slices
+            .iter()
+            .enumerate()
+            .filter_map(|(n, slice)| {
+                let grp = slice.first()?.group.clone();
+                let suite = suites.iter().find(|x| group_of(x) == grp)?.name.clone();
+                let macos = slice[0].system == "macos";
+                let names: Vec<String> = slice.iter().map(|i| i.name.clone()).collect();
+                let (dir, tip) = (dir.join(n.to_string()), &tip);
+                let ids = slice.clone();
+                Some(s.spawn(move || {
+                    crate::suites::run_slice(
+                        d,
+                        pid,
+                        tip,
+                        &suite,
+                        macos,
+                        &names,
+                        Duration::from_millis(rules::SLICE_MS),
+                        &dir,
+                    )
+                    .map(|run| (grp, ids, run))
+                }))
+            })
+            .collect();
+        runs.into_iter()
+            .map(|r| {
+                r.join()
+                    .unwrap_or_else(|_| Err("a slice thread failed".into()))
+            })
+            .collect()
+    });
     let mut logs: BTreeMap<(String, String), String> = BTreeMap::new();
     let mut lost = vec![];
     for r in results {
@@ -492,11 +491,7 @@ pub fn pass(
                     // Red, then green on the rerun: its latest verdict is the pass.
                     passed_on_rerun(d, &project.id, &ids, &tip);
                 }
-                logs.extend(
-                    run.reds
-                        .into_iter()
-                        .map(|(n, log)| ((grp.clone(), n), log)),
-                );
+                logs.extend(run.reds.into_iter().map(|(n, log)| ((grp.clone(), n), log)));
             }
             Err(e) => lost.push(e),
         }
@@ -561,14 +556,7 @@ fn passed_on_rerun(d: &Daemon, project: &str, ids: &[Id], tip: &str) {
     }
 }
 
-fn note_tested(
-    d: &Daemon,
-    project: &str,
-    all: &[Id],
-    tip: &str,
-    changes: &mut Changes,
-    now: u64,
-) {
+fn note_tested(d: &Daemon, project: &str, all: &[Id], tip: &str, changes: &mut Changes, now: u64) {
     let records = d.store.test_history(project).unwrap_or_default();
     if rules::fully_tested(all, &records, tip, &mut |i, from| changes.changed(i, from)) {
         let _ = d.store.put_rolling_tested(project, tip, now);
@@ -613,7 +601,9 @@ fn file_reds(
     };
     let mut failures: BTreeMap<String, String> = BTreeMap::new();
     for (i, log) in reds {
-        failures.entry(i.name.clone()).or_insert_with(|| log.clone());
+        failures
+            .entry(i.name.clone())
+            .or_insert_with(|| log.clone());
     }
     let failures: Vec<Failure> = failures
         .into_iter()
@@ -687,8 +677,7 @@ fn file_reds(
 
 /// What `mason status`, `mason schedule list` and the monitor show for a rolling schedule.
 pub fn view(d: &Daemon, project: &ProjectCfg, spec: &Spec) -> Value {
-    let (Some(cfg), Some(pid)) = (spec.rolling.as_ref(), d.project_id_by_name(&project.id))
-    else {
+    let (Some(cfg), Some(pid)) = (spec.rolling.as_ref(), d.project_id_by_name(&project.id)) else {
         return Value::Null;
     };
     let now = now_ms();

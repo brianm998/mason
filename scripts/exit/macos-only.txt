@@ -78,7 +78,6 @@ s1599 branches on the system
 s1609 branches on the system
 s1661 branches on the system
 s1685 launchd or a plist; code signing or the keychain; branches on the system
-s1688 branches on the system
 s1693 branches on the system
 s1782 launchd or a plist; code signing or the keychain; branches on the system
 s1789 branches on the system
