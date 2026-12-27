@@ -3125,8 +3125,20 @@ pub fn log_signature(d: &Daemon, task: u64) -> Vec<LogStamp> {
     v
 }
 
-pub fn render_logs(d: &Daemon, task: u64) -> String {
-    // Live hosts and the ones the sweep moved to `t/<task>/hosts/`.
+/// How much of a task's log is served: the newest part (task 3988).
+const LOG_LIMIT: usize = 400_000;
+
+/// One host's part of a task's log.
+struct LogBlock {
+    /// The step run, when this is its first host: its rules notes lead the block.
+    rules_of: Option<u64>,
+    run: u64,
+    id: String,
+    dir: std::path::PathBuf,
+}
+
+/// Live hosts and the ones the sweep moved to `t/<task>/hosts/`, oldest first.
+fn log_blocks(d: &Daemon, task: u64) -> Vec<LogBlock> {
     let mut hosts: Vec<_> = crate::hostarchive::task_hosts(&d.cfg, task)
         .into_iter()
         .filter_map(|h| {
@@ -3136,59 +3148,209 @@ pub fn render_logs(d: &Daemon, task: u64) -> String {
         })
         .collect();
     hosts.sort_by(|a, b| (a.0, &a.1.info.id).cmp(&(b.0, &b.1.info.id)));
-    let mut out = String::new();
     let mut ruled = None;
-    for (run, h) in hosts {
-        // Rules that could not be applied (s1152): once, ahead of the run's first host.
-        if ruled != Some(run) {
+    hosts
+        .into_iter()
+        .map(|(run, h)| {
+            // Rules that could not be applied (s1152): once, ahead of the run's first host.
+            let first = ruled != Some(run);
             ruled = Some(run);
-            let file = crate::rules::log_file(&d.cfg.task_dir(task), run);
-            if let Ok(lines) = std::fs::read_to_string(file) {
-                out.push_str(&format!("=== step run {run} (rules) ===\n{lines}"));
+            LogBlock {
+                rules_of: first.then_some(run),
+                run,
+                id: h.info.id,
+                dir: h.info.dir,
             }
+        })
+        .collect()
+}
+
+fn render_block(d: &Daemon, task: u64, b: &LogBlock) -> String {
+    let mut out = String::new();
+    if let Some(run) = b.rules_of {
+        let file = crate::rules::log_file(&d.cfg.task_dir(task), run);
+        if let Ok(lines) = std::fs::read_to_string(file) {
+            out.push_str(&format!("=== step run {run} (rules) ===\n{lines}"));
         }
-        // `t<task>r<run>-test`, `-cmd`, a red test run again (`-test-again<k>`),
-        // and the build a test step with `build` runs first (`-build`).
-        let what = h.info.id.split_once('-').map_or("", |(_, w)| w);
-        let kind =
-            if what == "build" || what.starts_with("build-") || what.starts_with("checkbuild") {
-                "build"
-            } else if what == "test"
-                || what == "cmd"
-                || what.starts_with("test-again")
-                || what.starts_with("cmd-again")
-                || what.starts_with("check")
-            {
-                "test"
-            } else {
-                "agent"
-            };
-        let again = what
-            .split_once("-again")
-            .map_or(String::new(), |(_, k)| format!(", run again ({k})"));
+    }
+    let run = b.run;
+    // `t<task>r<run>-test`, `-cmd`, a red test run again (`-test-again<k>`),
+    // and the build a test step with `build` runs first (`-build`).
+    let what = b.id.split_once('-').map_or("", |(_, w)| w);
+    let kind = if what == "build" || what.starts_with("build-") || what.starts_with("checkbuild") {
+        "build"
+    } else if what == "test"
+        || what == "cmd"
+        || what.starts_with("test-again")
+        || what.starts_with("cmd-again")
+        || what.starts_with("check")
+    {
+        "test"
+    } else {
+        "agent"
+    };
+    let again = what
+        .split_once("-again")
+        .map_or(String::new(), |(_, k)| format!(", run again ({k})"));
+    out.push_str(&format!(
+        "=== step run {run} ({kind}{again}) [{}] ===\n",
+        b.id
+    ));
+    // Served redacted, whether the host is live or archived (task 2415).
+    let raw = mason_core::redact::secrets(&String::from_utf8_lossy(
+        &std::fs::read(b.dir.join("journal")).unwrap_or_default(),
+    ))
+    .0;
+    out.push_str(&if kind != "agent" {
+        raw
+    } else {
+        render_agent(&raw)
+    });
+    if !out.ends_with('\n') {
+        out.push('\n');
+    }
+    out
+}
+
+type FileStamp = Option<(u64, Option<std::time::SystemTime>)>;
+
+fn file_stamp(path: &std::path::Path) -> FileStamp {
+    std::fs::metadata(path)
+        .ok()
+        .map(|m| (m.len(), m.modified().ok()))
+}
+
+/// The rendered length of a host's block, kept while its files do not change: a finished
+/// host that is no longer shown is not read again.
+fn block_len(
+    d: &Daemon,
+    task: u64,
+    b: &LogBlock,
+) -> (usize, Option<String>) {
+    type Key = (std::path::PathBuf, String);
+    type Seen = (FileStamp, FileStamp, usize);
+    static LENS: std::sync::LazyLock<std::sync::Mutex<HashMap<Key, Seen>>> =
+        std::sync::LazyLock::new(Default::default);
+    let key = (d.cfg.task_dir(task), b.id.clone());
+    // Stamped before the read: a journal that grows meanwhile is read again next time.
+    let journal = file_stamp(&b.dir.join("journal"));
+    let rules = b
+        .rules_of
+        .and_then(|r| file_stamp(&crate::rules::log_file(&d.cfg.task_dir(task), r)));
+    if let Some(&(j, r, len)) = LENS.lock().unwrap_or_else(|e| e.into_inner()).get(&key) {
+        if (j, r) == (journal, rules) {
+            return (len, None);
+        }
+    }
+    let text = render_block(d, task, b);
+    let mut lens = LENS.lock().unwrap_or_else(|e| e.into_inner());
+    if lens.len() >= 20_000 {
+        lens.clear();
+    }
+    lens.insert(key, (journal, rules, text.len()));
+    (text.len(), Some(text))
+}
+
+/// Where the kept part of `text` starts when everything before `cut` is over the limit: the
+/// next line, else (a line longer than the limit) the next character outside a redaction.
+fn cut_point(text: &str, cut: usize) -> usize {
+    let bytes = text.as_bytes();
+    if cut == 0 || bytes.get(cut - 1) == Some(&b'\n') {
+        return cut;
+    }
+    if let Some(i) = bytes[cut..].iter().position(|&c| c == b'\n') {
+        if cut + i + 1 < text.len() {
+            return cut + i + 1;
+        }
+    }
+    let at = (cut..=text.len())
+        .find(|i| text.is_char_boundary(*i))
+        .unwrap_or(text.len());
+    // Past a redaction the cut falls in.
+    let marker = mason_core::redact::MARKER.as_bytes();
+    (at.saturating_sub(marker.len() - 1)..at)
+        .find(|&start| bytes[start..].starts_with(marker))
+        .map_or(at, |start| start + marker.len())
+}
+
+/// The task's log from byte `offset` of the whole text, and the whole text's length. Only the
+/// newest [`LOG_LIMIT`] bytes are served; a first line says how much before them was left out.
+pub fn logs_from(d: &Daemon, task: u64, offset: usize) -> (String, usize) {
+    let blocks = log_blocks(d, task);
+    // Newest first; a text is kept only while it can still be inside the limit.
+    let mut newer = 0;
+    let mut sized: Vec<(usize, Option<String>)> = blocks
+        .iter()
+        .rev()
+        .map(|b| {
+            let (len, text) = block_len(d, task, b);
+            let text = text.filter(|_| newer <= LOG_LIMIT);
+            newer += len;
+            (len, text)
+        })
+        .collect();
+    sized.reverse();
+    let total: usize = sized.iter().map(|s| s.0).sum();
+    // One byte before the limit too, to see whether it falls on a line's start.
+    let from = offset.max(total.saturating_sub(LOG_LIMIT + 1));
+    let (mut first, mut before) = (blocks.len(), total);
+    while first > 0 && before > from {
+        first -= 1;
+        before -= sized[first].0;
+    }
+    let tail: String = (first..blocks.len())
+        .map(|i| {
+            sized[i]
+                .1
+                .take()
+                .unwrap_or_else(|| render_block(d, task, &blocks[i]))
+        })
+        .collect();
+    let total = before + tail.len();
+    let cut = total.saturating_sub(LOG_LIMIT);
+    let shown_from = if offset < cut {
+        before + cut_point(&tail, cut.saturating_sub(before))
+    } else {
+        offset.min(total)
+    };
+    let at = shown_from.saturating_sub(before);
+    let at = (at..=tail.len())
+        .find(|i| tail.is_char_boundary(*i))
+        .unwrap_or(tail.len());
+    let mut out = String::new();
+    if offset < cut {
         out.push_str(&format!(
-            "=== step run {run} ({kind}{again}) [{}] ===\n",
-            h.info.id
+            "({} bytes of earlier output left out)\n",
+            shown_from - offset
         ));
-        // Served redacted, whether the host is live or archived (task 2415).
-        let raw = mason_core::redact::secrets(&String::from_utf8_lossy(
-            &std::fs::read(h.info.dir.join("journal")).unwrap_or_default(),
-        ))
-        .0;
-        out.push_str(&if kind != "agent" {
-            raw
-        } else {
-            render_agent(&raw)
-        });
-        if !out.ends_with('\n') {
-            out.push('\n');
-        }
-        if out.len() > 400_000 {
-            out.push_str("(truncated)\n");
+    }
+    out.push_str(&tail[at..]);
+    (out, total)
+}
+
+pub fn render_logs(d: &Daemon, task: u64) -> String {
+    logs_from(d, task, 0).0
+}
+
+/// The last `lines` lines of the task's log, reading only as many hosts from the end as
+/// they need.
+pub fn last_log_lines(d: &Daemon, task: u64, lines: usize) -> String {
+    let mut newest_first = Vec::new();
+    let (mut have, mut bytes) = (0, 0);
+    for b in log_blocks(d, task).iter().rev() {
+        let text = render_block(d, task, b);
+        have += text.lines().count();
+        bytes += text.len();
+        newest_first.push(text);
+        if have >= lines || bytes > LOG_LIMIT {
             break;
         }
     }
-    out
+    newest_first.reverse();
+    let text = newest_first.concat();
+    let text = &text[cut_point(&text, text.len().saturating_sub(LOG_LIMIT))..];
+    let all: Vec<&str> = text.lines().collect();
+    all[all.len().saturating_sub(lines)..].join("\n")
 }
 
 async fn logs(
@@ -3205,12 +3367,8 @@ async fn logs(
             if !w.tasks.contains_key(&TaskId(id)) {
                 return Err(fail(StatusCode::NOT_FOUND, format!("no task #{id}")));
             }
-            let text = render_logs(&d2, id);
-            let start = offset.min(text.len());
-            let start = (start..=text.len())
-                .find(|i| text.is_char_boundary(*i))
-                .unwrap_or(text.len());
-            Ok(json!({"text": &text[start..], "next": text.len()}))
+            let (text, next) = logs_from(&d2, id, offset);
+            Ok(json!({"text": text, "next": next}))
         })
         .await
         .map_err(pool_err)??;

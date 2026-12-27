@@ -200,6 +200,7 @@ impl Rig {
             trigger: "test".into(),
             version: Some("3.0.4".into()),
             ci_override: None,
+            pinned: None,
         }
     }
 

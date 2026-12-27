@@ -8,11 +8,11 @@ step. A project with no groups runs its tests as before: every rule below is off
 ```toml
 [test_groups.fast]
 up_to_s = 1                                  # mean time below this; borders may be fractions
-steps = ["develop", "testing", "nightly"]
+steps = ["develop", "testing", "landing", "nightly"]
 
 [test_groups.medium]
 up_to_s = 20
-steps = ["testing", "nightly"]
+steps = ["testing", "landing", "nightly"]
 
 [test_groups.slow]                           # no up_to_s: everything longer
 steps = ["nightly"]
@@ -22,6 +22,9 @@ on_red = "warn"                              # default "red"
 - Groups are ordered by `up_to_s`. Exactly one group has no `up_to_s`, and no two are equal.
 - A mean equal to a border belongs to the longer group.
 - A group's name is lowercase letters, digits, `-` and `_`, and a border is above 0.
+- The steps are `develop`, `testing`, `landing` and `nightly`.
+- `landing` is filtered only when at least one group names it. With none, as in settings written
+  before the step existed, landing runs everything it picked.
 - Every group names at least one step. `nightly` must cover every group, so every test runs at least once a night.
 - `on_red = "warn"` weakens a guard: only the owner sets it, with a confirmation.
 
@@ -60,7 +63,65 @@ The groups filter what the selection already picked; they never add a test to a 
 | develop | Picked tests in a `develop` group. A test the agent names itself always runs. |
 | testing | Picked tests in a `testing` group and unmeasured ones. One that already passed on the same tree is credited, not run again; one that did not is run. |
 | nightly | Every test in a `nightly` group, through MASON, so that its time is recorded. |
-| landing | As before: the groups filter nothing there. |
+| landing | Picked tests in a `landing` group and unmeasured ones, when a group names `landing`; else everything picked. Less, in every project, what a member already passed (below). |
+
+### At landing
+
+The batch's pick, a batch suite run whole
+(it could not be narrowed, a changed definition, testing level `full`), the re-check after a split,
+the rerun of a cut-off run or of failing test binaries, the post-land runs and the check of an
+untested landing are filtered. Always run, whatever their group:
+
+- tests the batch adds or edits;
+- tests a member of the batch was filed to fix;
+- tests already seen red in this batch, and the tests a post-land hold waits for;
+- the smoke and regression sets.
+
+A red of one of them is judged as before (`on_red` does not change). Not filtered: runs that name
+tests exactly (the `regression` suite, a skipped task's own tests, reruns and blame of named reds),
+a forced whole run (`whole_every`), a member with `--testing-override full`, the smoke set of
+testing level `smoke`, the post-land tier while landing is frozen, the run of a push landing did
+not make, and the nightly. A hold on a red that names no test leaves the post-land run unfiltered.
+A suite with nothing left is reported as not run, and the batch lands. The batch note says what
+was left out. Such a run is never taken for a whole one: it pays no suite debt.
+
+### What a member already passed
+
+This applies to every project, with test groups or without (#3133, decision 2965). Landing does
+not run a test again that a batch member's testing step passed on the member's current tree: the
+step's own runs, what it credited from an earlier tree, and the `run_check` passes it credited.
+The names are left out of whole targets and packages as well as filtered lines, in the same pass
+as the groups. It covers the batch's pick, a batch suite run whole because it could not be
+narrowed or its definition changed, the re-check after a split and the rerun of a cut-off run.
+
+When the batch's tree is the member's tree, every such pass counts. Otherwise landing asks the
+selection it narrows with, as the re-check after a split does, what may answer differently between
+the two trees: every file that differs (the other members' changes, what the base gained, resolved
+conflicts, regenerated files, fix-forward commits), less those the impact map sends only to other
+suites, each compared with its text in the member's tree. A passed test the pick holds, by name or
+by a whole target or package, runs. So the rule is as strict as landing itself: a file the
+selection places in no cargo test starts no test here either. A passed test also runs when:
+
+- the selection runs the suite whole over that difference (a `Cargo.toml`, a file the suite's
+  command names), or the member's tested tree is gone: none of that member's passes count, and the
+  note says why;
+- its name is held by no test of the tree, or by two.
+
+One member's pass is enough.
+
+A test that a smoke or regression set line names is never left out: some of them read the whole
+source tree (the config census), which the selection cannot see.
+
+It also runs when it is on the known-red ledger, when a member was filed to fix it, or when it
+was red for a member in its last round or in this batch. "Tests the batch adds or edits always
+run" holds against the groups only. Nothing is left out of a forced whole run (`whole_every`), a
+batch at testing level `full` or `smoke`, a search for the culprit of a red (its probes and
+reruns), the post-land runs or the nightly.
+
+The note says "N test(s) left out because a member already passed them", or in a few words why
+nothing could be. When the list is too long for a command line, the slowest are left out first
+and the note says how many still run. A left-out test is not proved again: the run is a narrowed
+one, so it records no whole green, pays no debt and lifts no known red.
 
 A red to be proved again runs whatever its group, and so does a smoke or regression set line.
 `develop` also runs a test the change adds or edits, and under `testing` a level widened to
@@ -79,7 +140,8 @@ scripts, a whole command of its own) run as before, doc tests are not filtered, 
 
 The nightly is a `kind = "suites"` schedule that lists the timed suites. In a project with groups
 it runs a suite even when a CI job already proved it green at that commit, so that the tests are
-timed.
+timed. It waits for its slots at a landing's rank, since nothing else runs the slow tests, and a
+nightly that a restart of masond cut off starts again with the new daemon.
 
 A test left out by its group is **not run**, never passed: it is no credit, pays no debt, lifts no
 known red, and a filtered run is never recorded as a whole one. A pick with nothing left in the
