@@ -1174,6 +1174,7 @@ fun SettingsPage(model: MonitorModel) {
                 else RemotePlacementBody(r, s.project, { model.changeGlobalMode(it) }, { model.changeProjectMode(it) })
             }
             Section("Work in progress") { InFlightBody(model, s.inFlight) }
+            Section("Test groups") { TestGroupsBody(model, s) }
         }
         Section("Approvals") {
             LaunchedEffect(model) { model.refreshStandingApprovals() }
