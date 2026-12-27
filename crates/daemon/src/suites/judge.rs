@@ -601,7 +601,8 @@ pub fn new_script_known_red(
 /// What develop says of the tests that stayed red on the task's tree.
 pub(super) enum AtBase {
     /// The tests that failed there, each with its first error (empty: they all passed).
-    Failing(Vec<(String, String)>),
+    /// With them, where that run was, as its `ran on ...` text says.
+    Failing(Vec<(String, String)>, Option<String>),
     /// No run finished with the tests' names read.
     Unknown,
     /// A run finished (exit code 0, not cut off) and its filter selected no test: develop has no
@@ -673,7 +674,7 @@ pub(super) fn probation_at_base(
         return;
     }
     let names: Vec<String> = fixed.iter().map(|f| f.0.clone()).collect();
-    let AtBase::Failing(failing) = failing_at_base(
+    let AtBase::Failing(failing, _) = failing_at_base(
         who, c_repo, def, suite, base, lock, dev, template, &names,
     ) else {
         return;
@@ -710,9 +711,9 @@ pub(super) fn base_check_command(template: &str, tests: &[String]) -> String {
 /// What one base run says: `None` when it says nothing (no result, or a skipped crash boundary,
 /// which `run_on_base` reports as no result) and the check must be tried again.
 pub(super) fn base_answer(run: Option<BaseRun>) -> Option<AtBase> {
-    let (failing, _, executed, clean) = run?;
+    let (failing, _, executed, clean, ran_on) = run?;
     if executed > 0 {
-        Some(AtBase::Failing(failing))
+        Some(AtBase::Failing(failing, ran_on))
     } else if clean {
         Some(AtBase::NoneSelected)
     } else {
@@ -894,6 +895,7 @@ pub(super) fn block_error(lines: &[&str]) -> String {
 
 /// Add the tests seen red at the base to the ledger and file one fix task each (the first
 /// time only). Returns a note naming the fixes, or nothing.
+#[allow(clippy::too_many_arguments)]
 pub(super) fn record_known_red(
     who: &Who,
     suite: &Suite,
@@ -901,6 +903,7 @@ pub(super) fn record_known_red(
     tests: &[String],
     output: &str,
     ran_on: Option<&str>,
+    base_ran_on: Option<&str>,
     errors: &[(String, String)],
 ) -> String {
     if tests.is_empty() || crate::net::tool_failure(output).is_some() {
@@ -918,7 +921,10 @@ pub(super) fn record_known_red(
         base,
         cmd: &suite.command,
         log_tail: &tail,
-        run: ran_on.filter(|r| r.contains("GitHub")),
+        // The task's run on GitHub, to fetch its logs; else the node the base run was on.
+        run: ran_on
+            .filter(|r| r.contains("GitHub"))
+            .or(base_ran_on.filter(|r| crate::node_exec::node_in(r).is_some())),
         follows: None,
     };
     let fixes = crate::basecheck::record_red_in(&who.d, &suite.name, &seen, tests, errors, output);
@@ -1961,8 +1967,8 @@ mod crash_base_tests {
         assert!(answers.iter().all(Option::is_none));
         // A real result still answers.
         assert!(matches!(
-            base_answer(Some((vec![], vec![], 1, true))),
-            Some(AtBase::Failing(f)) if f.is_empty()
+            base_answer(Some((vec![], vec![], 1, true, None))),
+            Some(AtBase::Failing(f, None)) if f.is_empty()
         ));
     }
 }
