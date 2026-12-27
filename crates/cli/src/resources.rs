@@ -1254,18 +1254,25 @@ pub(crate) fn tool_start(words: &[&str]) -> usize {
         let Some(w) = words.get(i).map(|w| base_name(w)) else {
             return i;
         };
-        // The options of each runner that take a value as the next word.
-        let with_value: &[&str] = match w {
-            "timeout" | "gtimeout" => &["-k", "-s", "--kill-after", "--signal"],
-            "nice" => &["-n", "--adjustment"],
-            "env" => &["-u", "--unset", "-C", "--chdir", "-S", "--split-string"],
-            "xargs" => &["-n", "-I", "-L", "-P", "-s", "-d", "-E", "-a"],
-            "time" | "command" | "exec" | "nohup" | "stdbuf" | "caffeinate" => &[],
-            _ => return i,
-        };
+        if !matches!(
+            w,
+            "timeout"
+                | "gtimeout"
+                | "nice"
+                | "env"
+                | "xargs"
+                | "time"
+                | "command"
+                | "exec"
+                | "nohup"
+                | "stdbuf"
+                | "caffeinate"
+        ) {
+            return i;
+        }
         i += 1;
         while let Some(o) = words.get(i).filter(|o| o.starts_with('-')) {
-            i += if with_value.contains(o) { 2 } else { 1 };
+            i += 1 + usize::from(option_takes_next(w, o));
         }
         // `timeout`'s duration comes before the command.
         if matches!(w, "timeout" | "gtimeout")
@@ -1275,7 +1282,35 @@ pub(crate) fn tool_start(words: &[&str]) -> usize {
         {
             i += 1;
         }
+        i = i.min(words.len());
     }
+}
+
+/// Whether `option` of the command runner `wrapper` takes the next word as its value. `env -S`
+/// is left out: what follows it is the command.
+pub(crate) fn option_takes_next(wrapper: &str, option: &str) -> bool {
+    let with_value: &[&str] = match base_name(wrapper) {
+        "timeout" | "gtimeout" => &["-k", "-s", "--kill-after", "--signal"],
+        "nice" => &["-n", "--adjustment"],
+        "env" => &["-u", "-C", "-P", "--unset", "--chdir"],
+        "xargs" => &["-n", "-I", "-L", "-P", "-s", "-d", "-E", "-a"],
+        "sudo" => &[
+            "-u", "-g", "-h", "-p", "-r", "-t", "-C", "-D", "-R", "-T", "-U", "--user", "--group",
+            "--host", "--prompt", "--role", "--type", "--chdir",
+        ],
+        "time" => &["-o", "-f", "--output", "--format"],
+        "exec" => &["-a"],
+        "stdbuf" => &["-i", "-o", "-e", "--input", "--output", "--error"],
+        "caffeinate" => &["-t", "-w"],
+        _ => &[],
+    };
+    if option.starts_with("--") {
+        return with_value.contains(&option);
+    }
+    // In a bundle (`-vs KILL`) the first letter that takes a value takes the rest of the word.
+    let mut letters = option.chars().skip(1);
+    let takes = |c: char| with_value.iter().any(|v| v.len() == 2 && v.ends_with(c));
+    letters.by_ref().any(takes) && letters.next().is_none()
 }
 
 /// The parts of a command line between `& | ; ( ) { }` and newlines, leaving
