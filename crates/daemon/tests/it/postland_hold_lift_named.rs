@@ -161,6 +161,13 @@ fn new_base(w: &W, msg: &str, change: &dyn Fn(&Path)) -> String {
         .to_string()
 }
 
+/// A base commit with the files of `tree`, on top of the base branch as it is now.
+fn base_of_tree(w: &W, tree: &str) -> String {
+    sh(&w.s.repo, &["commit-tree", tree, "-p", "origin/main", "-m", "side"])
+        .trim()
+        .to_string()
+}
+
 /// Record that a run of `scripts` listed the whole of it green on `commit`'s tree, as a run of
 /// the scripts its command picked does.
 fn listed_green(w: &W, commit: &str) {
@@ -329,13 +336,11 @@ echo "1..1"
         });
     };
     land("breaks it", ("state.dir", says.path()));
-    // A base that stays where it is while the hold changes.
-    let base = sh(
-        &w.s.repo,
-        &["commit-tree", "origin/main^{tree}", "-p", "origin/main", "-m", "side"],
-    );
+    // Bases of one tree, each on what has landed by then (the second takes the landing back).
+    let tree = sh(&w.s.repo, &["rev-parse", "origin/main^{tree}"]);
     let lift = || {
-        spawn_lift(&w.d, pid(&w.d), base.trim());
+        let base = base_of_tree(&w, tree.trim());
+        spawn_lift(&w.d, pid(&w.d), &base);
         wait_for("the lift run to be over", 300, || !retesting(&w.d, pid(&w.d)));
     };
     says.set("post", "1..1\nok 1 - s1336\n");
@@ -352,15 +357,18 @@ echo "1..1"
     assert_eq!(red_of(&w.d), named(&[("integration", "s9")]));
 }
 
-/// A lift run on a base lifts the hold; another landing is held, for `s1`, and the same base is
-/// asked again: `s1` is run there. With `earlier_green`, the store already has a green of the
+/// A lift run on a base lifts the hold; another landing is held, for `s1`, and a base with the
+/// same files is asked for: `s1` is run there. With `earlier_green`, the store already has a green of the
 /// base's tree under the name the named scripts run as, as a ledger re-run leaves.
-fn held_again_on_a_base_already_run(earlier_green: bool) {
+fn held_again_on_a_tree_already_run(earlier_green: bool) {
     let says = Says::new();
     let w = held_world(&says, &["s183", "s2"], &[], "\"scripts\"");
-    // A base of its own tree, which stays where it is while the hold changes.
-    let base = new_base(&w, "moved on", &|_| {});
+    // Bases of one tree of its own, each on what has landed by then (the second takes the
+    // landing back).
+    let moved = new_base(&w, "moved on", &|_| {});
+    let tree = sh(&w.s.repo, &["rev-parse", &format!("{moved}^{{tree}}")]);
     let lift = || {
+        let base = base_of_tree(&w, tree.trim());
         spawn_lift(&w.d, pid(&w.d), &base);
         wait_for("the lift run to be over", 300, || !retesting(&w.d, pid(&w.d)));
     };
@@ -385,7 +393,6 @@ fn held_again_on_a_base_already_run(earlier_green: bool) {
     says.unset("red.s1");
     says.set("named", "");
     if earlier_green {
-        let tree = sh(&w.s.repo, &["rev-parse", &format!("{base}^{{tree}}")]);
         w.d.store
             .put_evidence(tree.trim(), "scripts~ledger", 1, 1, 0, 1)
             .unwrap();
@@ -397,10 +404,10 @@ fn held_again_on_a_base_already_run(earlier_green: bool) {
 
 #[test]
 fn a_hold_made_after_a_lift_runs_its_script_on_the_base_already_run() {
-    held_again_on_a_base_already_run(false);
+    held_again_on_a_tree_already_run(false);
 }
 
 #[test]
 fn an_earlier_green_of_the_tree_does_not_stand_for_a_held_script() {
-    held_again_on_a_base_already_run(true);
+    held_again_on_a_tree_already_run(true);
 }
