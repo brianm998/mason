@@ -9,9 +9,17 @@ struct HomeLandingPreview: View {
     let compact: Bool
 
     var body: some View {
-        let preview = LandingPreview(cards: model.landing?.cards ?? [])
+        if let landing = model.landing {
+            loaded(LandingPreview(cards: landing.cards))
+        } else {
+            ViewLoadingView(model: model, page: .landing)
+        }
+    }
+
+    @ViewBuilder private func loaded(_ preview: LandingPreview) -> some View {
         if preview.isEmpty {
             Text("Nothing is landing.").font(theme.body()).foregroundStyle(theme.muted)
+                .preference(key: ShownStates.self, value: ["empty:landing"])
         } else {
             if !preview.projects.isEmpty {
                 let size: GridItem.Size = compact ? .flexible() : .adaptive(minimum: LandingPreview.cardMinimumWidth(zoom: theme.scale, spacing: theme.spacing))
@@ -78,7 +86,7 @@ private struct HomeLandingProject: View {
             }
 
             ForEach(project.batches.filter { !$0.steps.isEmpty }, id: \.id) { b in
-                LandingStepStripView(batch: b, compact: compact)
+                LandingStepStripView(batch: b, compact: compact, epoch: model.landingEpoch)
             }
 
             ForEach(Array(project.githubHeaders.enumerated()), id: \.offset) { _, g in

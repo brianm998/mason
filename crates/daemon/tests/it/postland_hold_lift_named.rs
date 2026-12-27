@@ -45,11 +45,7 @@ struct Says(PathBuf);
 
 impl Says {
     fn new() -> Says {
-        let nanos = std::time::SystemTime::now()
-            .duration_since(std::time::UNIX_EPOCH)
-            .unwrap()
-            .as_nanos();
-        let dir = std::env::temp_dir().join(format!("lift-says-{}-{nanos}", std::process::id()));
+        let dir = outside_path("lift-says");
         std::fs::create_dir_all(&dir).unwrap();
         Says(dir)
     }

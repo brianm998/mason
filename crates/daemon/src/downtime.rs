@@ -1,14 +1,18 @@
 // SPDX-License-Identifier: GPL-3.0-or-later
 
-//! How long the pipeline was down after the Mac rebooted (#1611).
+//! How long the pipeline was down (#1611, #3938).
 //!
 //! masond runs as a launch agent, which starts only at login. After a reboot with nobody at the
 //! Mac, nothing ran for hours and nothing said so. The daemon touches `alive` in the data
 //! directory every [`ALIVE_EVERY`]; at start, a boot time later than that last beat means the
 //! Mac restarted while masond was not running, and the span from the last beat to now is written
 //! to `downtime.log` (`from_ms to_ms boot_ms`, one line per reboot) and raised as an alert that
-//! names the tasks which lost a step host in the window. A plain masond restart (the boot is
-//! older than the last beat) records nothing.
+//! names the tasks which lost a step host in the window.
+//!
+//! A stop without a reboot (the boot is older than the last beat) is written the same way, with
+//! `boot_ms` 0, when the last beat is more than [`STOPPED_AFTER_MS`] old; a shorter gap (an
+//! update takeover) records nothing. The health check takes the recorded downtimes off the ages
+//! it judges ([`down_within`]).
 
 use crate::daemon::{now_ms, Daemon};
 use std::path::Path;
@@ -24,12 +28,38 @@ const KEEP: usize = 200;
 /// How long an entry stays an alert.
 const ALERT_MS: u64 = 3_600_000;
 
-/// One downtime: the last beat, the start that ended it, and the boot that caused it.
+/// A gap with no reboot longer than this is a downtime; a takeover is shorter.
+const STOPPED_AFTER_MS: u64 = 5 * 60_000;
+
+/// One downtime: the last beat, the start that ended it, and the boot that caused it (0: the Mac
+/// did not restart).
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct Entry {
     pub from_ms: u64,
     pub to_ms: u64,
     pub boot_ms: u64,
+}
+
+/// How much of `[from, now]` lies inside the downtimes; where entries overlap, once. Pure.
+pub fn down_within(entries: &[Entry], from: u64, now: u64) -> u64 {
+    let mut spans: Vec<(u64, u64)> = entries
+        .iter()
+        .map(|e| (e.from_ms.max(from), e.to_ms.min(now)))
+        .filter(|(a, b)| a < b)
+        .collect();
+    spans.sort_unstable();
+    let (mut total, mut counted_to) = (0, 0);
+    for (a, b) in spans {
+        total += b.saturating_sub(a.max(counted_to));
+        counted_to = counted_to.max(b);
+    }
+    total
+}
+
+/// The time from `from` to `now` in which masond ran: the age a stuck rule judges. Pure.
+pub fn age_up(entries: &[Entry], from: u64, now: u64) -> u64 {
+    now.saturating_sub(from)
+        .saturating_sub(down_within(entries, from, now))
 }
 
 /// The length of the downtime, if the Mac booted after the last beat. Pure.
@@ -68,18 +98,25 @@ pub fn entries(dir: &Path) -> Vec<Entry> {
         .collect()
 }
 
-/// Compare the boot time with the last beat and append one entry if the Mac rebooted in between.
-/// A boot already recorded is not recorded again. Returns the new entry.
+/// Compare the last beat with the boot time and `now_ms`, and append one entry if the Mac
+/// rebooted in between or the beat is more than [`STOPPED_AFTER_MS`] old. A boot or a beat
+/// already recorded is not recorded again. Returns the new entry.
 pub fn record(dir: &Path, boot_ms: Option<u64>, now_ms: u64) -> Option<Entry> {
-    let boot_ms = boot_ms?;
     let last: u64 = std::fs::read_to_string(alive_path(dir))
         .ok()?
         .trim()
         .parse()
         .ok()?;
-    downtime_ms(boot_ms, last, now_ms)?;
+    let reboot = boot_ms.filter(|b| downtime_ms(*b, last, now_ms).is_some());
+    if reboot.is_none() && now_ms.saturating_sub(last) <= STOPPED_AFTER_MS {
+        return None;
+    }
+    let boot_ms = reboot.unwrap_or(0);
     let mut all = entries(dir);
-    if all.iter().any(|e| e.boot_ms == boot_ms) {
+    if all
+        .iter()
+        .any(|e| e.from_ms == last || (boot_ms > 0 && e.boot_ms == boot_ms))
+    {
         return None;
     }
     let e = Entry {
@@ -109,12 +146,7 @@ pub fn on_start(d: &Arc<Daemon>) {
         None
     };
     if let Some(e) = record(dir, boot, now) {
-        tracing::warn!(
-            "masond was down for {}: the Mac restarted at {} and masond started at {}",
-            mason_core::progress_text::duration(e.to_ms - e.from_ms),
-            crate::hostloss::utc_text(e.boot_ms),
-            crate::hostloss::utc_text(e.to_ms)
-        );
+        tracing::warn!("{}", summary(&e));
     }
     beat(dir, now);
 }
@@ -131,6 +163,24 @@ pub fn spawn(d: &Arc<Daemon>) {
     });
 }
 
+/// What happened in one entry, in one sentence.
+fn summary(e: &Entry) -> String {
+    let down = mason_core::progress_text::duration(e.to_ms - e.from_ms);
+    let to = crate::hostloss::utc_text(e.to_ms);
+    if e.boot_ms == 0 {
+        format!(
+            "masond was down for {down}: it did not run from {} until it started at {to}",
+            crate::hostloss::utc_text(e.from_ms)
+        )
+    } else {
+        format!(
+            "masond was down for {down}: the Mac restarted at {} and masond did not run until it \
+             started at {to}",
+            crate::hostloss::utc_text(e.boot_ms)
+        )
+    }
+}
+
 /// The alert text of one entry; `tasks` are those that lost a step host in its window.
 pub fn text(e: &Entry, tasks: &[u64]) -> String {
     let list = if tasks.is_empty() {
@@ -143,11 +193,8 @@ pub fn text(e: &Entry, tasks: &[u64]) -> String {
             .join(", ")
     };
     format!(
-        "masond was down for {}: the Mac restarted at {} and masond did not run until it started \
-         at {}. Tasks that lost a step host in that window: {list}",
-        mason_core::progress_text::duration(e.to_ms - e.from_ms),
-        crate::hostloss::utc_text(e.boot_ms),
-        crate::hostloss::utc_text(e.to_ms)
+        "{}. Tasks that lost a step host in that window: {list}",
+        summary(e)
     )
 }
 
@@ -221,13 +268,51 @@ mod tests {
     fn a_plain_restart_or_a_repeat_records_nothing() {
         let d = dir("none");
         beat(&d, T0 + 2 * H);
-        assert_eq!(record(&d, Some(T0 + H), T0 + 3 * H), None, "boot < beat");
-        assert_eq!(record(&d, None, T0 + 3 * H), None);
+        let soon = T0 + 2 * H + 60_000;
+        assert_eq!(record(&d, Some(T0 + H), soon), None, "boot < beat");
+        assert_eq!(record(&d, None, soon), None);
         let d2 = dir("repeat");
         assert_eq!(record(&d2, Some(T0 + H), T0 + 3 * H), None, "no beat file");
         beat(&d2, T0);
         assert!(record(&d2, Some(T0 + H), T0 + 3 * H).is_some());
         assert_eq!(record(&d2, Some(T0 + H), T0 + 4 * H), None);
         assert_eq!(entries(&d2).len(), 1);
+    }
+
+    #[test]
+    fn a_long_gap_without_a_reboot_is_recorded() {
+        let d = dir("stopped");
+        beat(&d, T0 + 2 * H);
+        let e = record(&d, Some(T0 + H), T0 + 3 * H).unwrap();
+        assert_eq!((e.from_ms, e.to_ms, e.boot_ms), (T0 + 2 * H, T0 + 3 * H, 0));
+        assert_eq!(record(&d, Some(T0 + H), T0 + 4 * H), None, "same beat");
+        beat(&d, T0 + 5 * H);
+        assert!(record(&d, None, T0 + 6 * H).is_some(), "a second stop");
+        assert_eq!(entries(&d).len(), 2);
+        let t = text(&e, &[]);
+        assert!(t.contains("did not run") && !t.contains("restarted"), "{t}");
+    }
+
+    #[test]
+    fn a_takeover_gap_is_not_recorded() {
+        let d = dir("takeover");
+        beat(&d, T0);
+        assert_eq!(record(&d, Some(T0 - H), T0 + STOPPED_AFTER_MS), None);
+        assert!(entries(&d).is_empty());
+    }
+
+    #[test]
+    fn the_overlap_of_a_span_with_downtimes_is_counted_once() {
+        let e = |from_ms, to_ms| Entry {
+            from_ms,
+            to_ms,
+            boot_ms: 0,
+        };
+        let downs = [e(50, 80), e(10, 30), e(20, 40), e(25, 28), e(200, 300)];
+        assert_eq!(down_within(&downs, 0, 100), 60);
+        assert_eq!(down_within(&downs, 15, 60), 35);
+        assert_eq!(down_within(&downs, 90, 100), 0);
+        assert_eq!(down_within(&downs, 100, 90), 0);
+        assert_eq!(age_up(&downs, 0, 100), 40);
     }
 }
