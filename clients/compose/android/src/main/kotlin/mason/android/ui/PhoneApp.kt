@@ -3,6 +3,7 @@ package mason.android.ui
 
 import androidx.activity.compose.BackHandler
 import androidx.compose.animation.AnimatedVisibility
+import androidx.compose.animation.Crossfade
 import androidx.compose.animation.core.MutableTransitionState
 import androidx.compose.animation.expandVertically
 import androidx.compose.animation.fadeIn
@@ -13,6 +14,7 @@ import androidx.compose.foundation.layout.*
 import androidx.compose.foundation.lazy.LazyColumn
 import androidx.compose.material3.*
 import androidx.compose.runtime.*
+import androidx.compose.runtime.saveable.rememberSaveableStateHolder
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.unit.dp
 import mason.android.PairingFlow
@@ -47,23 +49,29 @@ fun PhoneApp(
 /** The sidebar is the first screen; choosing a row pushes its page; Back pops. */
 @Composable
 fun PhoneMonitor(model: MonitorModel, session: RemoteSession, pendingPage: Page?, onPageShown: () -> Unit) {
-    var nav by remember { mutableStateOf(PhoneNav()) }
+    var shown by remember { mutableStateOf(PhoneShown(project = model.project)) }
+    val nav = shown.nav
+    val motion = LocalMotion.current
+    val saved = rememberSaveableStateHolder()
     // The connection subscribes to the views of `model.page`, so the model follows the screen.
-    fun show(n: PhoneNav) {
-        nav = n
+    fun show(n: PhoneNav, link: Boolean = false) {
+        val next = shown.to(n, model.project, motion, link)
+        phoneNavDropped(shown, next).forEach(saved::removeState)
+        shown = next
         model.go(n.stack.lastOrNull() ?: Page.Home)
     }
     LaunchedEffect(pendingPage) {
-        pendingPage?.let { show(PhoneNav().select(it)); onPageShown() }
+        pendingPage?.let { show(PhoneNav().select(it), link = true); onPageShown() }
     }
-    BackHandler(enabled = nav.stack.isNotEmpty()) { show(nav.back()) }
+    // Read from `shown`, not `nav`: a second Back may come before the screen is composed again.
+    BackHandler(enabled = nav.stack.isNotEmpty()) { show(shown.nav.back()) }
     Column(Modifier.fillMaxSize().systemBarsPadding()) {
-        TopBar(model, nav, onBack = { show(nav.back()) }, onSettings = { show(nav.select(Page.Settings)) })
+        TopBar(model, nav, shown.generation, onBack = { show(shown.nav.back()) }, onSettings = { show(shown.nav.select(Page.Settings)) })
         Banners(model)
-        Box(Modifier.weight(1f)) {
-            when (val screen = nav.screen) {
-                PhoneScreen.Sidebar -> SidebarScreen(model) { show(nav.select(it)) }
-                is PhoneScreen.Detail -> DetailScreen(model, screen.page, onOpen = { show(nav.select(it)) }) {
+        PhoneNavHost(shown, saved, Modifier.weight(1f)) { screen ->
+            when (screen) {
+                PhoneScreen.Sidebar -> SidebarScreen(model) { show(shown.nav.select(it)) }
+                is PhoneScreen.Detail -> DetailScreen(model, screen.page, onOpen = { show(shown.nav.select(it)) }) {
                     PairedSettings(session.paired?.let(::PairedRecordView), session.reachedHost) { session.unpair() }
                 }
             }
@@ -73,9 +81,14 @@ fun PhoneMonitor(model: MonitorModel, session: RemoteSession, pendingPage: Page?
 
 @OptIn(ExperimentalMaterial3Api::class)
 @Composable
-private fun TopBar(model: MonitorModel, nav: PhoneNav, onBack: () -> Unit, onSettings: () -> Unit) {
+private fun TopBar(model: MonitorModel, nav: PhoneNav, generation: Int, onBack: () -> Unit, onSettings: () -> Unit) {
     TopAppBar(
-        title = { Text(if (nav.stack.isEmpty()) "MASON" else pageTitle(nav.stack.last())) },
+        title = {
+            val motion = LocalMotion.current
+            key(generation) {
+                Crossfade(if (nav.stack.isEmpty()) "MASON" else pageTitle(nav.stack.last()), animationSpec = motion.normalSpec(), label = "title") { Text(it) }
+            }
+        },
         navigationIcon = { if (nav.stack.isNotEmpty()) TextButton(onClick = onBack) { Text("‹ Back") } },
         actions = {
             if (model.attention > 0) Text("${model.attention} need you", color = MaterialTheme.colorScheme.error)
