@@ -121,6 +121,8 @@ struct Fx {
 struct Setup<'a> {
     /// No `[test_groups]` in the registration file.
     no_groups: bool,
+    /// More of the registration file, after the groups.
+    registration: &'a str,
     /// Recorded times of suite `full` and `cargo-workspace`; `None`: quick and slow.
     times: Option<&'a [(&'a str, u64)]>,
     /// The task's shell edit, run in its worktree.
@@ -185,7 +187,11 @@ fn start(setup: Setup<'_>) -> Fx {
         json!({"steps": {"develop": [Value::Array(turns)]}}),
     );
     if !setup.no_groups {
-        s.write_project("scratch", "true", GROUPS);
+        s.write_project(
+            "scratch",
+            "true",
+            &format!("{GROUPS}{}", setup.registration),
+        );
     }
     let mut def = definition(dir.path());
     if setup.gate {
@@ -794,4 +800,145 @@ fn the_rerun_after_a_red_check_filters_its_pick() {
     let runs = fx.runs("step");
     assert_eq!(runs.len(), 3, "{runs:?}\n{}", fx.logs());
     assert!(!runs_it(&runs[1], "tests::slow"), "{runs:?}");
+}
+
+/// What the nightly schedule of these tests is read from.
+fn nightly_spec() -> mason_daemon::schedule::Spec {
+    let doc: toml_edit::DocumentMut =
+        "[schedule.nightly-times]\nkind = \"suites\"\nat = \"04:00\"\nsuites = [\"cargo-workspace\"]\n"
+            .parse()
+            .unwrap();
+    mason_daemon::schedule::parse("scratch", &doc)
+        .unwrap()
+        .remove(0)
+}
+
+/// Hold the one `compile` slot, as another run does.
+fn hold_compile(d: &Arc<Daemon>) -> mason_daemon::sched::Lease {
+    d.broker.declare("compile", 1);
+    d.broker
+        .acquire(
+            TaskId(900),
+            "holder",
+            mason_scheduler::Rank::new(false, 1, 2, 1, 900, false),
+            mason_scheduler::Needs::of(&[("compile", 1)]),
+            &|| true,
+            &mut |_| {},
+        )
+        .unwrap()
+}
+
+fn nightly_thread(d: &Arc<Daemon>) -> std::thread::JoinHandle<String> {
+    let d = d.clone();
+    std::thread::spawn(move || {
+        let pid = d.project_id_by_name("scratch").unwrap();
+        let project = d.project(pid).unwrap().clone();
+        run_suites(
+            &d,
+            &project,
+            &nightly_spec(),
+            mason_daemon::daemon::now_ms(),
+        )
+    })
+}
+
+#[test]
+fn the_nightly_of_a_project_with_groups_gets_its_slot_before_an_older_task() {
+    let fx = start(Setup::default());
+    fx.landed();
+    let d = &fx.d;
+    let held = hold_compile(d);
+    // A task is in line first, and has been in the pipeline for longer.
+    let (go, wait) = std::sync::mpsc::channel::<()>();
+    let (d2, log) = (d.clone(), fx.dir.path().join("ran"));
+    let task = std::thread::spawn(move || {
+        let lease = d2
+            .broker
+            .acquire(
+                TaskId(901),
+                "a task",
+                mason_scheduler::Rank::new(false, 3, 2, 2, 901, false),
+                mason_scheduler::Needs::of(&[("compile", 1)]),
+                &|| true,
+                &mut |_| {},
+            )
+            .unwrap();
+        // What had run when the task got the slot.
+        let ran = std::fs::read_to_string(log).unwrap_or_default();
+        let _ = wait.recv();
+        drop(lease);
+        ran
+    });
+    wait_for("the task to be in line", 60, || {
+        d.broker.compilation().pending.len() == 1
+    });
+    let nightly = nightly_thread(d);
+    wait_for("both to be in line", 60, || {
+        d.broker.compilation().pending.len() == 2
+    });
+    drop(held);
+    go.send(()).unwrap();
+    let ran = task.join().unwrap();
+    let said = nightly.join().unwrap();
+    assert!(
+        ran.lines().any(|l| l.starts_with("whole")),
+        "the nightly had not run when the task got the slot: {said}\n{ran}"
+    );
+}
+
+#[test]
+fn a_nightly_cut_off_by_a_stopping_daemon_stays_open_on_the_record() {
+    let fx = start(Setup::default());
+    fx.landed();
+    let d = &fx.d;
+    let _held = hold_compile(d);
+    let nightly = nightly_thread(d);
+    wait_for("the nightly to be in line", 60, || {
+        !d.broker.compilation().pending.is_empty()
+    });
+    d.shut_down();
+    let said = nightly.join().unwrap();
+    assert!(said.contains("starts again"), "{said}");
+    let rows = d.store.full_tests("scratch", "nightly-times").unwrap();
+    assert_eq!(rows.len(), 1, "{rows:?}");
+    assert_eq!((rows[0].finished_ms, rows[0].verdict.as_str()), (0, ""));
+    assert!(mason_daemon::ci_schedule::lost_nightly(&rows));
+}
+
+#[test]
+fn a_nightly_an_earlier_daemon_left_open_starts_again_once() {
+    // `when_quiet` only: no time of day falls due while the test runs.
+    let fx = start(Setup {
+        registration: "\n[schedule.nightly-times]\nkind = \"suites\"\nwhen_quiet = \"30m\"\nsuites = [\"cargo-workspace\"]\n",
+        ..Default::default()
+    });
+    fx.landed();
+    let d = &fx.d;
+    let rows = || d.store.full_tests("scratch", "nightly-times").unwrap();
+    mason_daemon::introspect::tick(d);
+    assert!(rows().is_empty(), "nothing is due: {:?}", rows());
+    d.store
+        .add_full_test(&mason_store::FullTestRow {
+            project: "scratch".into(),
+            schedule: "nightly-times".into(),
+            commit: "gone".into(),
+            trigger: mason_core::full_test::NIGHTLY.into(),
+            started_ms: mason_daemon::daemon::now_ms(),
+            ..Default::default()
+        })
+        .unwrap();
+    mason_daemon::introspect::tick(d);
+    // A second look while it runs starts no other.
+    mason_daemon::introspect::tick(d);
+    wait_for("the nightly to run again", 120, || {
+        let r = rows();
+        r.len() == 2 && r.iter().all(|r| r.finished_ms > 0)
+    });
+    let r = rows();
+    assert_eq!(r[0].trigger, mason_core::full_test::NIGHTLY);
+    assert_eq!(r[0].verdict, mason_core::full_test::GREEN, "{r:?}");
+    assert_eq!(r[1].verdict, mason_core::full_test::CUT_OFF, "{r:?}");
+    assert_eq!(fx.runs("whole").len(), 1, "{:?}", fx.runs("whole"));
+    mason_daemon::introspect::tick(d);
+    assert_eq!(rows().len(), 2, "it is over, so nothing is due");
 }

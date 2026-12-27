@@ -354,7 +354,12 @@ pub fn tick(d: &Arc<Daemon>) {
             let name = crate::schedule::row_name(&p.id, &spec.name);
             let row = ensure_row(d, &name, &p.id, &spec.kind, spec.every_ms, now);
             let is_due = if spec.kind == "ci" || spec.kind == "suites" {
+                // A nightly still running here keeps its claim, so it is not started twice.
                 crate::ci_schedule::is_due(&row, &spec, now)
+                    || (spec.kind == "suites"
+                        && d.store
+                            .full_tests(&p.id, &spec.name)
+                            .is_ok_and(|rows| crate::ci_schedule::lost_nightly(&rows)))
             } else if spec.kind == "command" {
                 crate::command_schedule::due(&row, &spec, now)
             } else if spec.kind == "release" {

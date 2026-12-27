@@ -63,14 +63,26 @@ pub fn default_full_suites(d: &Daemon, pid: ProjectId, def: &Definition) -> Vec<
     names
 }
 
-/// Hold what the Test step `uses` as work below every task: the lowest rank there is, so a
-/// task's step never waits behind it. With remote on the units are `gha` pool units (#761).
-pub(super) fn hold_below_all(
+/// Where a whole run waits in the line for its slots.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum WholeRank {
+    /// Below every task: a task's step never waits behind it.
+    Below,
+    /// As ordinary task work, so it cannot be starved (a forced whole run, #2388).
+    Normal,
+    /// As a landing. The nightly of a project with test groups: it is the only run of the slow
+    /// tests, and below every task it waited two hours and never started (2026-12-27).
+    Landing,
+}
+
+/// Hold what the Test step `uses` for a whole run of `suites`, waiting at `rank`. With remote on the units are `gha` pool
+/// units (#761).
+fn hold_whole(
     d: &Arc<Daemon>,
     def: &Definition,
     project: &str,
-    label: &str,
-    normal_rank: bool,
+    suites: &[Suite],
+    rank: WholeRank,
     alive: &dyn Fn() -> bool,
 ) -> Result<Option<crate::sched::Lease>, String> {
     let Some(step) = def
@@ -84,7 +96,17 @@ pub(super) fn hold_below_all(
     if !needs.exclusive && needs.amounts.is_empty() {
         return Ok(None);
     }
-    let needs = crate::remote::pool_needs(d, project, &needs, None).unwrap_or(needs);
+    // At a landing's rank a run that will be placed here asks for this machine's slots, whatever
+    // the line is now: a node's unit would stand unused while the suites run here.
+    let here = rank == WholeRank::Landing
+        && suites.iter().all(|s| {
+            crate::place::landing_here(&crate::place::facts_for(d, project, None, s)).is_some()
+        });
+    let needs = if here {
+        needs
+    } else {
+        crate::remote::pool_needs(d, project, &needs, None).unwrap_or(needs)
+    };
     if needs.amounts.keys().any(|n| n.starts_with("device:")) {
         d.targets.declare_all(d);
     }
@@ -94,14 +116,17 @@ pub(super) fn hold_below_all(
                 .declare(name, def.resources.get(name).copied().unwrap_or(1));
         }
     }
-    // A forced whole run (#2388) waits at the rank of a landing, so it cannot be starved.
-    let rank = if normal_rank {
-        mason_scheduler::Rank::new(false, 0, 2, now_ms(), 0, false)
-    } else {
-        mason_scheduler::Rank::new(false, u32::MAX, u8::MAX, now_ms(), 0, false).maintenance()
+    let rank = match rank {
+        WholeRank::Landing => {
+            mason_scheduler::Rank::new(false, 0, 2, now_ms(), 0, false).landing()
+        }
+        WholeRank::Normal => mason_scheduler::Rank::new(false, 0, 2, now_ms(), 0, false),
+        WholeRank::Below => {
+            mason_scheduler::Rank::new(false, u32::MAX, u8::MAX, now_ms(), 0, false).maintenance()
+        }
     };
     d.broker
-        .acquire_beside(TaskId(0), label, rank, needs, alive, &mut |_| {})
+        .acquire_beside(TaskId(0), "scheduled full test", rank, needs, alive, &mut |_| {})
         .map(Some)
         .map_err(|_| PAY_CANCELLED.to_string())
 }
@@ -122,18 +147,17 @@ pub fn run_whole(
     force: bool,
     alive: &dyn Fn() -> bool,
 ) -> Result<Whole, String> {
-    run_whole_ranked(d, pid, names, at, force, false, alive)
+    run_whole_ranked(d, pid, names, at, force, WholeRank::Below, alive)
 }
 
-/// [`run_whole`] with the rank it waits at: `normal_rank` holds its slots at a landing's rank
-/// instead of below every task (#2388).
+/// [`run_whole`] with the rank it waits at.
 pub fn run_whole_ranked(
     d: &Arc<Daemon>,
     pid: ProjectId,
     names: &[String],
     at: &str,
     force: bool,
-    normal_rank: bool,
+    rank: WholeRank,
     alive: &dyn Fn() -> bool,
 ) -> Result<Whole, String> {
     let p = d.project(pid).ok_or("its project is gone")?.clone();
@@ -166,7 +190,7 @@ pub fn run_whole_ranked(
             }
         }
     };
-    let _lease = hold_below_all(d, &def, &p.id, "scheduled full test", normal_rank, alive)?;
+    let _lease = hold_whole(d, &def, &p.id, &suites, rank, alive)?;
     // The commit the caller decided on; nothing is fetched here, so the record and the run agree.
     let tip = git::run(&p.path, &["rev-parse", &format!("{at}^{{commit}}")])
         .map_err(|e| e.to_string())?
