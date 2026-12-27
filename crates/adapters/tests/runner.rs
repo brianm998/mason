@@ -135,6 +135,39 @@ fn usage_limit_is_a_hold_not_a_failure_and_keeps_the_figures() {
 }
 
 #[test]
+fn an_accepted_step_that_then_times_out_is_accepted() {
+    let a = FakeAdapter::new(vec![vec![
+        call("submit_change", change()),
+        A::Sleep(Duration::from_secs(30)),
+    ]]);
+    let c = ContractHandle::new(StepKind::Develop, Box::new(NoChecks));
+    let mut s = spec(StepKind::Develop);
+    // Long enough for the call before the sleep to be made on a busy machine.
+    s.deadline = Some(Duration::from_secs(3));
+    let r = StepRunner::new(&a, RunnerConfig::default()).run(s, &c);
+    assert!(matches!(r.end, StepEnd::Accepted { .. }), "{:?}", r.end);
+    assert_eq!(r.hold(), None);
+    let note = r.after_accept.expect("how the session ended is noted");
+    assert!(note.how.contains("ran out of time"), "{}", note.how);
+}
+
+#[test]
+fn an_accepted_step_that_then_hits_a_usage_limit_is_accepted_and_holds_the_account() {
+    let a = FakeAdapter::new(vec![vec![
+        call("submit_change", change()),
+        A::UsageLimit(Some("3pm".into())),
+    ]]);
+    let r = run(&a, StepKind::Develop);
+    assert!(matches!(r.end, StepEnd::Accepted { .. }), "{:?}", r.end);
+    assert_eq!(
+        r.hold(),
+        Some(&HoldReason::UsageLimit {
+            resets_at: Some("3pm".into())
+        })
+    );
+}
+
+#[test]
 fn provider_outage_is_a_hold_and_retries_are_counted() {
     let a = FakeAdapter::new(vec![vec![
         A::ApiRetry { attempt: 1 },

@@ -13,6 +13,8 @@ use crate::daemon::Daemon;
 use mason_core::project_health::Problem;
 use mason_core::{State, Task};
 use mason_engine::World;
+use serde_json::Value;
+use std::collections::BTreeMap;
 
 /// The fix state of one problem.
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
@@ -166,30 +168,157 @@ fn fix_of_task(w: &World, task: Option<u64>) -> Seen {
     }
 }
 
-/// The open fix task of a red base: the freeze's, and for a CI freeze the CI watch's filed one.
-fn base_fix(d: &Daemon, w: &World, project: &str, ci: bool) -> Option<u64> {
-    let freeze = d
-        .store
+/// The open fix task of a freeze that no red base caused.
+fn freeze_fix(d: &Daemon, w: &World, project: &str) -> Option<u64> {
+    d.store
         .freezes()
         .unwrap_or_default()
         .into_iter()
-        .find(|f| f.project == project && (f.source == "ci") == ci);
-    let mut task = freeze.and_then(|f| f.fix_task).filter(|t| open(w, *t));
-    if task.is_none() && ci {
-        task = crate::ci_watch::load(d, project)
-            .state
-            .filed
-            .iter()
-            .rev()
-            .filter_map(|f| f.task)
-            .find(|t| open(w, *t));
-    }
-    task
+        .find(|f| f.project == project && f.source != "ci")
+        .and_then(|f| f.fix_task)
+        .filter(|t| open(w, *t))
 }
 
-/// The open base-red fix task of a project, whichever way it was filed.
-fn base_fix_task(d: &Daemon, w: &World, project: &str) -> Option<u64> {
-    base_fix(d, w, project, true).or_else(|| base_fix(d, w, project, false))
+/// Who is on a red base of one project (task 3817).
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct BaseWork {
+    /// The open fix tasks, lowest first.
+    pub open: Vec<u64>,
+    /// Fix tasks of this red that have landed, and all of them (landed, open and failed).
+    pub landed: usize,
+    pub total: usize,
+    /// MASON filed every open one by itself.
+    pub by_mason: bool,
+    /// Fix tasks that failed or wait for the owner; each has its own alert.
+    pub stopped: Vec<u64>,
+    /// The failed ones among them.
+    pub failed: Vec<u64>,
+    /// An automatic rerun of the red jobs, when one goes on.
+    pub rerun: Option<String>,
+}
+
+impl BaseWork {
+    /// What the card says while somebody is on it; empty when nobody is.
+    pub fn line(&self) -> String {
+        let names = match self.open.as_slice() {
+            [] => return self.rerun.clone().unwrap_or_default(),
+            [a] => format!("#{a}"),
+            [a, b] => format!("#{a} and #{b}"),
+            [a, b, rest @ ..] => format!("#{a}, #{b} and {} more", rest.len()),
+        };
+        let mut s = format!("Fixing: {names}");
+        if self.total > 1 {
+            s.push_str(&format!(" ({} of {} landed)", self.landed, self.total));
+        }
+        if self.by_mason {
+            s.push_str(", filed by MASON");
+        }
+        s
+    }
+}
+
+/// Whether the diagnosis row's answer was MASON's own and filed tasks.
+fn mason_filed(a: &Value) -> bool {
+    let chosen = a["answered"]["option"].as_str();
+    a["answered"]["by"] == "mason"
+        && a["options"]
+            .as_array()
+            .into_iter()
+            .flatten()
+            .filter(|o| o["label"].as_str() == chosen)
+            .flat_map(|o| o["actions"].as_array().cloned().unwrap_or_else(|| vec![o.clone()]))
+            .any(|x| x["action"] == "fix" || x["action"] == "file_task")
+}
+
+/// The fix tasks of the red base of `project`, from every way one is filed: a red freeze, the CI
+/// watch, the red full test's schedule and the cards of the problem `key` (of its other keys, the
+/// open ones), with a rerun that goes on.
+pub fn base_work(d: &Daemon, w: &World, project: &str, key: &str) -> BaseWork {
+    // Each task, and whether MASON filed it by itself.
+    let mut found: BTreeMap<u64, bool> = BTreeMap::new();
+    let unlanded = |t: &u64| {
+        w.tasks
+            .get(&mason_core::TaskId(*t))
+            .is_some_and(|t| !t.state.is_terminal())
+    };
+    for f in d.store.freezes().unwrap_or_default() {
+        if f.project == project && crate::diagproblem::RED_FREEZES.contains(&f.source.as_str()) {
+            found.extend(f.fix_task.map(|t| (t, true)));
+        }
+    }
+    let saved = crate::ci_watch::load(d, project);
+    // The watch's list outlives a red: only what has not ended is this one's.
+    for t in saved.state.filed.iter().filter_map(|f| f.task).filter(unlanded) {
+        found.insert(t, true);
+    }
+    for t in crate::ci_schedule::red_run_fixes(d, project) {
+        found.insert(t, true);
+    }
+    for r in d.store.diagnoses(Some(0)).unwrap_or_default() {
+        let a: Value = serde_json::from_str(&r.args).unwrap_or_default();
+        let Some(k) = crate::diagproblem::key_of_row(&r) else {
+            continue;
+        };
+        if a["project"].as_str() != Some(project)
+            || !(a["red_base"] == true || crate::diagproblem::is_red_base(d, &k))
+        {
+            continue;
+        }
+        let by_mason = mason_filed(&a);
+        for t in a["fixed"].as_array().into_iter().flatten().filter_map(Value::as_u64) {
+            if k == key || unlanded(&t) {
+                found.entry(t).or_insert(by_mason);
+            }
+        }
+    }
+    let mut out = BaseWork {
+        by_mason: true,
+        ..BaseWork::default()
+    };
+    for (id, mason) in found {
+        let Some(t) = w.tasks.get(&mason_core::TaskId(id)) else {
+            continue;
+        };
+        match t.state {
+            State::Landed => out.landed += 1,
+            State::Failed => {
+                out.failed.push(id);
+                out.stopped.push(id);
+            }
+            State::Canceled | State::Deferred => continue,
+            state => {
+                if matches!(state, State::NeedsAttention | State::Proposed) {
+                    out.stopped.push(id);
+                }
+                out.open.push(id);
+                out.by_mason &= mason;
+            }
+        }
+        out.total += 1;
+    }
+    out.by_mason &= !out.open.is_empty();
+    out.rerun = rerun_line(d, project, &saved);
+    out
+}
+
+/// `Rerunning <job>`: the failed jobs of a followed full run, or a run whose jobs never got a
+/// runner, that MASON asked to run again.
+fn rerun_line(d: &Daemon, project: &str, saved: &crate::ci_watch::Saved) -> Option<String> {
+    let mut jobs = crate::ci_schedule::rerunning_jobs(d, project);
+    if saved.card.as_ref().is_some_and(|c| c.state == "rerunning") {
+        jobs.extend(
+            saved
+                .reruns
+                .iter()
+                .filter(|r| !r.given_up && !r.refused)
+                .map(|r| r.job.clone()),
+        );
+    }
+    match jobs.as_slice() {
+        [] => None,
+        [one] => Some(format!("Rerunning {one}")),
+        [one, rest @ ..] => Some(format!("Rerunning {one} and {} more", rest.len())),
+    }
 }
 
 /// The build was refused by the gate only because the base is red.
@@ -237,11 +366,46 @@ fn batch_search_line(d: &Daemon, batch: u64) -> Option<String> {
     search_line(&crate::landing::step_entries(&rows))
 }
 
+/// The ladder of a red base: a session or a waiting card, then the fix tasks or a rerun, then
+/// nobody (and why, when there is something to say).
+fn red_base_state(d: &Daemon, w: &World, project: &str, key: &str, own: Option<Fix>) -> Fix {
+    let diagnosis = match own {
+        Some(f) if f.state != "fixing" => return f,
+        own => own.map_or(0, |f| f.diagnosis),
+    };
+    let work = base_work(d, w, project, key);
+    if !work.open.is_empty() || work.rerun.is_some() {
+        return Fix {
+            state: "fixing",
+            line: work.line(),
+            task: work.open.first().copied().unwrap_or(0),
+            diagnosis,
+            ..Fix::default()
+        };
+    }
+    let line = if crate::diagproblem::is_spent(d, key) {
+        crate::diagproblem::SPENT.to_string()
+    } else {
+        work.failed
+            .first()
+            .map_or_else(String::new, |t| format!("#{t}, the fix, failed"))
+    };
+    Fix {
+        state: "none",
+        line,
+        ..Fix::default()
+    }
+}
+
 /// Who is on `p`.
 pub fn fix_state(d: &Daemon, w: &World, p: &Problem) -> Fix {
     let (project, last) = key_parts(&p.key);
     // A diagnosis of the problem itself (task 3292) speaks first.
-    if let Some(f) = crate::diagproblem::state_of(d, w, &p.key) {
+    let own = crate::diagproblem::state_of(d, w, &p.key);
+    if p.kind == "red_base" || (p.kind == "frozen" && crate::diagproblem::is_red_base(d, &p.key)) {
+        return red_base_state(d, w, &project, &p.key, own);
+    }
+    if let Some(f) = own {
         return f;
     }
     match p.kind {
@@ -277,21 +441,19 @@ pub fn fix_state(d: &Daemon, w: &World, p: &Problem) -> Fix {
             }
             resolve_all(&seen)
         }
-        "frozen" | "red_base" => {
-            let ci = p.kind == "red_base";
-            let mut fix = resolve(&fix_of_task(w, base_fix(d, w, &project, ci)));
-            if ci && fix.state == "none" && crate::diagproblem::is_spent(d, &p.key) {
-                fix.line = crate::diagproblem::SPENT.into();
-            }
-            fix
-        }
+        "frozen" => resolve(&fix_of_task(w, freeze_fix(d, w, &project))),
+        "red_base" => resolve(&Seen::default()),
         "release_failed" => {
             let rel = last.parse::<u64>().ok();
             let mut task = rel
                 .and_then(|r| crate::releases::fix::fix_task_of(w, r))
                 .map(|t| t.id.0);
             if task.is_none() && rel.is_some_and(|r| refused_for_base_red(w, r)) {
-                task = base_fix_task(d, w, &project);
+                task = base_work(d, w, &project, "")
+                    .open
+                    .first()
+                    .copied()
+                    .or_else(|| freeze_fix(d, w, &project));
             }
             resolve(&Seen {
                 retry: rel.and_then(|r| rebuilding(w, r)),

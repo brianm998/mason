@@ -527,6 +527,7 @@ fn parse_with(text: &str, lenient: bool) -> Result<LandingConfig, Vec<String>> {
     let mut p: Vec<String> = vec![];
     // Unknown keys: a problem when strict, a note when lenient.
     let mut unknown: Vec<String> = vec![];
+    let mut ignored_on_red: Vec<String> = vec![];
     for (k, v) in doc.iter() {
         match k {
             "mode" => match v.as_str().map(|s| (s, Mode::from_name(s))) {
@@ -933,9 +934,9 @@ fn parse_with(text: &str, lenient: bool) -> Result<LandingConfig, Vec<String>> {
                                 Some(b) => c.post_land_revert = b,
                                 None => p.push("on_red.post_land_revert: must be true or false".into()),
                             },
-                            // Other keys were always ignored here (the project's own
-                            // landing.toml has `llm_blame` under [on_red]); keep that.
-                            _ => {}
+                            // Another project may have keys of its own here: named, never
+                            // refused, so a key in the wrong table is seen.
+                            other => ignored_on_red.push(other.to_string()),
                         }
                     }
                     let mut earlier = false;
@@ -1008,6 +1009,15 @@ fn parse_with(text: &str, lenient: bool) -> Result<LandingConfig, Vec<String>> {
             .collect();
     } else {
         p.extend(unknown);
+    }
+    for key in ignored_on_red {
+        let hint = if TOP.contains(&key.as_str()) {
+            "it is a top-level key"
+        } else {
+            "a newer MASON?"
+        };
+        c.ignored
+            .push(format!("ignored unknown key `on_red.{key}` ({hint})"));
     }
     p.extend(validate(&c));
     if p.is_empty() {
@@ -1345,6 +1355,21 @@ mod tests {
         assert!(c.narrow_past_red);
         assert!(parse("request_full_test = \"no\"\n").is_err());
         assert!(parse("narrow_past_red = 1\n").is_err());
+    }
+
+    #[test]
+    fn an_unknown_on_red_key_is_named_as_ignored() {
+        let text = "[on_red]\nllm_blame = true\nfuture_rung = 1\n";
+        for c in [parse(text).unwrap(), parse_lenient(text).unwrap()] {
+            assert!(!c.llm_blame);
+            assert_eq!(
+                c.ignored,
+                vec![
+                    "ignored unknown key `on_red.llm_blame` (it is a top-level key)".to_string(),
+                    "ignored unknown key `on_red.future_rung` (a newer MASON?)".to_string(),
+                ]
+            );
+        }
     }
 
     #[test]

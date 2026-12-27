@@ -14,8 +14,9 @@ trap 'rc=$?; [ "$rc" -eq 0 ] || echo "FAILED (exit $rc) at line $LINENO: $BASH_C
 cd "$(git rev-parse --show-toplevel)"
 root=$(mktemp -d /tmp/mason-s1468.XXXXXX); daemon=""; node=""
 cleanup() {
-  [ -n "$daemon" ] && kill -9 "$daemon" 2>/dev/null || true
-  [ -n "$node" ] && kill -9 "$node" 2>/dev/null || true
+  # Waited for quietly: the shell's "Killed: 9" notices would follow the FAILED line.
+  { [ -n "$daemon" ] && kill -9 "$daemon" && wait "$daemon"; } 2>/dev/null || true
+  { [ -n "$node" ] && kill -9 "$node" && wait "$node"; } 2>/dev/null || true
   for hd in "$root"/d/h "$root"/nd/h; do target/debug/step-host-ctl reap "$hd" >/dev/null 2>&1 || true; done
   rm -rf "$root"
 }
@@ -30,7 +31,17 @@ jf() {  # FILTER: a python expression over the parsed document `j` on stdin
   python3 -I -c 'import json,sys; j=json.load(sys.stdin); print(eval(sys.argv[1]))' "$1"
 }
 jq_state() { sed -n 's/^  "state": "\(.*\)",$/\1/p'; }
-fail() { echo "FAILED: $*" >&2; set +e; m task show 0 >&2 2>&1; m task show 1 >&2 2>&1; m node list >&2 2>&1; cat "$root/ran" >&2; tail -40 "$root/masond.log" >&2; tail -20 "$root/node.log" >&2; exit 1; }
+# The harness keeps only the end of a script's output, so the check that failed is said again last,
+# after the fix task's text (stage s4200).
+fail() {
+  echo "FAILED: $*" >&2
+  set +e
+  m task show 0 >&2 2>&1; m task show 1 >&2 2>&1; m node list >&2 2>&1; cat "$root/ran" >&2
+  tail -40 "$root/masond.log" >&2; tail -20 "$root/node.log" >&2
+  if [ -f "$root/fix.txt" ]; then echo "--- the fix task ($root/fix.txt):" >&2; cat "$root/fix.txt" >&2; fi
+  echo "FAILED: $*" >&2
+  exit 1
+}
 landed() {  # TASK
   local end=$((SECONDS + 240))
   until [ "$(m task show "$1" --json 2>/dev/null | jq_state)" = landed ]; do
