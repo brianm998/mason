@@ -1,8 +1,9 @@
 // SPDX-License-Identifier: GPL-3.0-or-later
 
-//! The client suites reuse builds (#2896, decision 2670): a SwiftPM cache on GitHub, a scratch path
-//! and Gradle caches on a node, Gradle run once, and the iOS Release build only nightly and on
-//! release paths. Reads the repository's own files; nothing is timed.
+//! The client suites reuse builds (#2896, decision 2670): a scratch path and Gradle caches on a
+//! node, Gradle run once, and the iOS Release build only nightly and on release paths. GitHub
+//! keeps no SwiftPM cache and keeps run artifacts briefly (#4008). Reads the repository's own
+//! files; nothing is timed.
 
 fn read(rel: &str) -> String {
     std::fs::read_to_string(
@@ -23,28 +24,43 @@ fn suite(name: &str) -> mason_testing::Suite {
 }
 
 #[test]
-fn run_workflow_restores_swiftpm_cache_keyed_by_resolved_and_sources() {
-    let t = read(".github/workflows/mason-run.yml");
-    assert!(t.contains("actions/cache/restore@"));
-    assert!(t.contains("path: clients/swift/.build"));
-    assert!(t.contains("hashFiles('clients/swift/Package.resolved')"));
-    assert!(t.contains("hashFiles('clients/swift/Package.swift', 'clients/swift/Sources/**', 'clients/swift/Tests/**')"));
-    assert!(t.contains("restore-keys:"));
+fn no_workflow_builds_or_restores_an_unused_swiftpm_cache() {
+    // The suites build under their own `--scratch-path`, so a cached `clients/swift/.build` is
+    // read by no run and only pushes the Rust and Gradle caches out (#4008).
+    let dir = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("../../.github/workflows");
+    let mut seen = 0;
+    for entry in std::fs::read_dir(&dir).unwrap() {
+        let name = entry.unwrap().file_name().into_string().unwrap();
+        if !name.ends_with(".yml") {
+            continue;
+        }
+        let t = read(&format!(".github/workflows/{name}"));
+        for unused in ["clients/swift/.build", "swiftpm-run-", "warm-swift:"] {
+            assert!(!t.contains(unused), "{name} still has {unused}");
+        }
+        seen += 1;
+    }
+    assert!(seen > 0, "no workflows in {}", dir.display());
 }
 
 #[test]
-fn cache_workflow_saves_swiftpm_build_from_warm_swift_job() {
-    let t = read(".github/workflows/mason-cache.yml");
-    let at = t.find("  warm-swift:").expect("a warm-swift job");
-    assert!(
-        t.find("  warm:").unwrap() < at,
-        "warm-swift goes after warm"
-    );
-    let job = &t[at..];
-    assert!(job.contains("runs-on: macos-latest"));
-    assert!(job.contains("swift build --build-tests"));
-    assert!(job.contains("actions/cache/save@"));
-    assert!(job.contains("path: clients/swift/.build"));
+fn run_artifacts_have_a_short_retention() {
+    // Without `retention-days` GitHub keeps an artifact for 90 days (#4008).
+    let t = read(".github/workflows/mason-run.yml");
+    let uploads: Vec<&str> = t
+        .split("actions/upload-artifact@")
+        .skip(1)
+        .map(|s| s.split("\n      - ").next().unwrap())
+        .collect();
+    assert_eq!(uploads.len(), 2, "the built tests, and the results and logs");
+    for step in uploads {
+        let days = if step.contains("name: mason-prebuilt") {
+            "retention-days: 1"
+        } else {
+            "retention-days: 7"
+        };
+        assert!(step.lines().any(|l| l.trim() == days), "{days} in {step}");
+    }
 }
 
 #[test]

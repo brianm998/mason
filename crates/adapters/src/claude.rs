@@ -33,6 +33,31 @@ const PASS: &[&str] = &[
     "PATH", "HOME", "USER", "LOGNAME", "SHELL", "LANG", "LC_ALL", "TMPDIR", "TERM", "TZ",
 ];
 const PASS_PREFIX: &[&str] = &["LC_", "ANTHROPIC_", "CLAUDE_"];
+/// What a Windows program needs besides [`PASS`]: without `SystemRoot` Winsock loads no
+/// socket provider, so nothing in the session can reach the contract socket.
+const PASS_WINDOWS: &[&str] = &[
+    "SystemRoot",
+    "SystemDrive",
+    "windir",
+    "ComSpec",
+    "PATHEXT",
+    "TEMP",
+    "TMP",
+    "USERPROFILE",
+    "APPDATA",
+    "LOCALAPPDATA",
+];
+
+/// Whether the agent inherits the variable `name`. Windows ignores case in names.
+fn passes(name: &str, windows: bool) -> bool {
+    if windows {
+        PASS.iter()
+            .chain(PASS_WINDOWS)
+            .any(|p| p.eq_ignore_ascii_case(name))
+    } else {
+        PASS.contains(&name)
+    }
+}
 
 /// The variables that say who the agent is. When the env file sets one of them, none
 /// of them is inherited: an inherited `ANTHROPIC_API_KEY` would otherwise outrank the
@@ -125,7 +150,7 @@ pub fn sanitized_env_for(
         .collect();
     let mut env: Vec<(String, String)> = parent
         .into_iter()
-        .filter(|(k, _)| PASS.contains(&k.as_str()) || prefixes.iter().any(|p| k.starts_with(p)))
+        .filter(|(k, _)| passes(k, cfg!(windows)) || prefixes.iter().any(|p| k.starts_with(p)))
         .collect();
     let mut set = |k: &str, v: String| {
         env.retain(|(ek, _)| ek != k);
@@ -2545,6 +2570,14 @@ mod tests {
         assert_eq!(get("EXTRA"), Some("1"));
         assert_eq!(get("MASON_STEP_KIND"), Some("develop"));
         assert_eq!(env.iter().filter(|(k, _)| k == "GIT_ASKPASS").count(), 1);
+
+        // Windows: the system variables pass in any case, and only there.
+        for name in ["SystemRoot", "SYSTEMROOT", "Path", "TEMP", "PATHEXT"] {
+            assert!(passes(name, true), "{name}");
+        }
+        assert!(!passes("SystemRoot", false));
+        assert!(!passes("Path", false));
+        assert!(!passes("GITHUB_TOKEN", true));
     }
 
     #[test]

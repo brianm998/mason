@@ -1,6 +1,7 @@
 // SPDX-License-Identifier: GPL-3.0-or-later
 
-//! `mason remote` routes `setup` to the workflow writer and on/off/status to the daemon.
+//! `mason remote` routes `setup` to the workflow writer and the rest to the daemon, and no
+//! `remote` or `provider` subcommand of the daemon is refused before it gets there.
 
 use std::process::Command;
 
@@ -38,5 +39,19 @@ fn status_on_off_reach_the_daemon_handler() {
         let (_, out) = run(&["remote", sub]);
         assert!(!out.contains("the only remote command"), "{sub}: {out}");
         assert!(!out.contains("unknown remote command"), "{sub}: {out}");
+    }
+}
+
+#[test]
+fn remote_runs_and_provider_label_and_models_reach_their_handlers() {
+    for args in [
+        &["remote", "runs"][..],
+        &["provider", "label", "acct", "Text"],
+        &["provider", "models", "acct"],
+    ] {
+        // No daemon runs here: getting as far as looking for it is reaching the handler.
+        let (ok, out) = run(args);
+        assert!(!ok, "{args:?}: {out}");
+        assert!(out.contains("masond is not running"), "{args:?}: {out}");
     }
 }
