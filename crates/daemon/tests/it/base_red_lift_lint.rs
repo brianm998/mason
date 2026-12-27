@@ -3,12 +3,14 @@
 //! A base-red freeze on a suite with no CI job (lint) lifts when that suite is green on a newer
 //! base commit (task 3178).
 
+use crate::support::lw::*;
 use crate::support::*;
 use mason_adapters::github::{ActionsJob, ActionsRun};
 use mason_core::*;
 use mason_daemon::base_red_lift::{
     lift_base_red, lift_base_red_with, parse_trailer_suites, retesting, spawn_fix_gone,
-    spawn_lift_probed, with_trailer, with_trailer_suites, Asked, SuiteProbe,
+    spawn_lift, spawn_lift_probed, spawn_suite_lift, with_trailer, with_trailer_suites, Asked,
+    SuiteProbe,
 };
 use mason_daemon::ci_watch::Source;
 use mason_daemon::Daemon;
@@ -322,4 +324,117 @@ fn a_gone_fix_task_waits_its_turn_and_keeps_its_one_run() {
     idle(&d, pid);
     assert_eq!(ask_gone(), Asked::Nothing);
     assert_eq!(d.store.freezes().unwrap().len(), 1);
+}
+
+/// `integration` in a lift run: it notes the run in `runs`, waits while `gate` exists and `go`
+/// does not, and is red. Both files are outside the tree, where `state.dir` says.
+fn noting_checks() -> String {
+    CHECKS.replacen(
+        "echo \"1..1\"\n",
+        r#"if [ "$n" = integration ] && [ -f state.dir ]; then
+  d="$(cat state.dir)"; echo run >> "$d/runs"
+  while [ -f "$d/gate" ] && [ ! -f "$d/go" ]; do sleep 0.05; done
+  echo "1..1"; echo "not ok 1 - $n"; exit 1
+fi
+echo "1..1"
+"#,
+        1,
+    )
+}
+
+/// A world with a freeze on `integration` for the `first` batch, its checks noting their runs in
+/// `dir`, and the local base branch removed so that only the test asks for a retest.
+struct Noted {
+    w: W,
+    dir: tempfile::TempDir,
+    pid: ProjectId,
+    tip: String,
+}
+
+impl Noted {
+    fn new() -> Noted {
+        let dir = tempfile::tempdir().unwrap();
+        let checks = noting_checks();
+        let toml = "mode = \"direct\"\nwindow = \"1s\"\nmax_size = 4\nverify = \"after\"\n\
+                    [[tier]]\nname = \"batch\"\nsuites = [\"integration\"]\n";
+        let w = world_built(
+            toml,
+            &[
+                ("checks.sh", checks.as_str()),
+                ("state.dir", dir.path().to_str().unwrap()),
+            ],
+        );
+        let pid = w.d.project_id_by_name("scratch").unwrap();
+        let tip = sh(&w.s.repo, &["rev-parse", "origin/main"]).trim().to_string();
+        sh(&w.s.repo, &["checkout", "-q", "--detach"]);
+        sh(&w.s.repo, &["branch", "-q", "-D", "main"]);
+        let n = Noted { w, dir, pid, tip };
+        n.freeze("first");
+        n
+    }
+
+    /// Freeze, or renew the freeze, for `batch`.
+    fn freeze(&self, batch: &str) {
+        let reason = with_trailer_suites(batch, OLD, &[], &["integration".into()]);
+        self.w
+            .d
+            .store
+            .set_freeze("scratch", &reason, None, 1000)
+            .unwrap();
+    }
+
+    fn runs(&self) -> usize {
+        std::fs::read_to_string(self.dir.path().join("runs"))
+            .unwrap_or_default()
+            .lines()
+            .count()
+    }
+}
+
+#[test]
+fn a_renewed_freeze_is_retested_on_a_base_already_run() {
+    let n = Noted::new();
+    spawn_lift(&n.w.d, n.pid, &n.tip);
+    idle(&n.w.d, n.pid);
+    let once = n.runs();
+    assert!(once > 0);
+    // The same reason on the same base is not run again, by either way of asking.
+    spawn_suite_lift(&n.w.d, n.pid, &n.tip);
+    assert!(!retesting(&n.w.d, n.pid));
+    spawn_lift(&n.w.d, n.pid, &n.tip);
+    idle(&n.w.d, n.pid);
+    assert_eq!(n.runs(), once);
+    n.freeze("second");
+    spawn_suite_lift(&n.w.d, n.pid, &n.tip);
+    idle(&n.w.d, n.pid);
+    assert!(n.runs() > once, "{} runs", n.runs());
+}
+
+#[test]
+fn a_freeze_renewed_during_a_retest_is_retested_after_it() {
+    let n = Noted::new();
+    // How often one retest runs the command (a red is run again), on a commit of the same tree.
+    let side = sh(
+        &n.w.s.repo,
+        &["commit-tree", "origin/main^{tree}", "-p", &n.tip, "-m", "side"],
+    );
+    spawn_lift(&n.w.d, n.pid, side.trim());
+    idle(&n.w.d, n.pid);
+    let one = n.runs();
+    assert!(one > 0);
+    std::fs::write(n.dir.path().join("gate"), "").unwrap();
+    spawn_lift(&n.w.d, n.pid, &n.tip);
+    wait_for("the run to start", 300, || n.runs() > one);
+    let started = n.runs();
+    n.freeze("second");
+    spawn_suite_lift(&n.w.d, n.pid, &n.tip);
+    assert_eq!(n.runs(), started);
+    std::fs::write(n.dir.path().join("go"), "").unwrap();
+    idle(&n.w.d, n.pid);
+    // The run that was going, and one for the renewed freeze.
+    assert_eq!(n.runs(), 3 * one);
+    // Neither is started over.
+    spawn_suite_lift(&n.w.d, n.pid, &n.tip);
+    idle(&n.w.d, n.pid);
+    assert_eq!(n.runs(), 3 * one);
 }

@@ -531,6 +531,8 @@ fn lift(
 struct WorktreeProbe {
     d: Arc<Daemon>,
     pid: ProjectId,
+    /// The reason of the hold or freeze when the run started.
+    reason: String,
     /// Run even where this base commit was run already (the fix task is gone).
     again: bool,
 }
@@ -556,20 +558,21 @@ impl WorktreeProbe {
         let d = &self.d;
         let p = d.project(self.pid).ok_or("project gone")?.clone();
         let def = d.current_def(self.pid);
-        // One run per base commit.
+        // One run per base commit and hold: a renewed hold has a run of its own.
+        let key = (base, self.reason.as_str());
         {
             let mut seen = probed();
-            if !take_base(&mut seen, &d.cfg.data_dir, self.pid, base, self.again, now_ms()) {
-                return Err("this base commit was run already".into());
+            if !take_base(&mut seen, &d.cfg.data_dir, self.pid, key, self.again, now_ms()) {
+                return Err("this base commit was run already for this hold".into());
             }
         }
         // A run that proved nothing either way is asked again: at the next ask, or after the
         // pause when the fix task is gone, whose one run must not be spent on it.
         let forget = || {
             if self.again {
-                pause(d, self.pid, base);
+                pause(d, self.pid, key);
             } else {
-                probed().retain(|e| !e.is(d, self.pid) || e.base != base);
+                probed().retain(|e| !e.is(d, self.pid) || !e.ran(key));
             }
         };
         let short = base.get(..10).unwrap_or(base);
@@ -592,6 +595,9 @@ impl WorktreeProbe {
         }
         // A suite run for its red names is renamed, so that it really runs: a green the tree
         // has already stands for no name (as a batch's own run would, without them).
+        // Under a name of this run's own, too: an earlier lift run's green of the tree would else
+        // answer for it, and a name a renewed hold added would never be seen.
+        let nonce = now_ms();
         let mut run_def = (*def).clone();
         let mut run: Vec<String> = vec![];
         // `(the name it runs under, the suite, the names that are asked of it)`.
@@ -606,7 +612,7 @@ impl WorktreeProbe {
             match def.testing.suite(name) {
                 Some(s) if !tests.is_empty() => {
                     let mut s = s.clone();
-                    s.name = format!("{name}~lift");
+                    s.name = format!("{name}~lift{nonce}");
                     gate.push(s.name.clone());
                     run.push(s.name.clone());
                     asked.push((s.name.clone(), name.clone(), tests));
@@ -638,12 +644,23 @@ impl WorktreeProbe {
             asked.push((s.name.clone(), name.to_string(), tests));
             run_def.testing.suites.push(s);
         }
+        // The named scripts' copy keeps its suffix, so its name is not this run's own: a green
+        // another re-run of a few tests left under it, on this tree, would answer for them.
+        if let Ok(tree) = mason_landing::git::run(&p.path, &["rev-parse", &format!("{base}^{{tree}}")])
+        {
+            for (ran_as, _, _) in asked.iter().filter(|a| a.0.ends_with("~ledger")) {
+                let _ = d.store.forget_suite_green(0, tree.trim(), ran_as);
+            }
+        }
         let log_dir = d
             .cfg
             .task_dir(0)
             .parent()
             .map_or_else(|| std::path::PathBuf::from("."), std::path::Path::to_path_buf)
             .join("batches");
+        // An id of its own: under one used before, a run takes the earlier one's answer instead
+        // of running (the recovery of a run a restart cut off), so nothing would be run again.
+        let id = format!("redbase-lift-p{}-{nonce}", self.pid.0);
         let r = match crate::jobs::setup_own_checkout(&def, &wt) {
             Ok(()) => Some(crate::suites::run_over(
                 d,
@@ -653,7 +670,7 @@ impl WorktreeProbe {
                 &wt,
                 base,
                 &log_dir,
-                "redbase-lift",
+                &id,
                 None,
                 false,
                 &crate::suites::Members::default(),
@@ -700,7 +717,7 @@ impl WorktreeProbe {
         if r.network.is_some() {
             forget();
         } else if !named.is_empty() && !run.iter().all(|n| answered(n)) {
-            pause(d, self.pid, base);
+            pause(d, self.pid, key);
         }
         // `passed` holds the suites proven green: one excused as known red (by the very red
         // that holds) proves nothing.
@@ -722,12 +739,14 @@ impl WorktreeProbe {
 /// How long after a run that answered nothing the same base commit is run again.
 const RETRY_MS: u64 = 60 * 60 * 1000;
 
-/// A base commit whose red suites were run, or are being run.
+/// A base commit whose red suites were run, or are being run, for one hold or freeze.
 struct Probed {
     /// The daemon, by its data directory: several run in one process in tests.
     daemon: std::path::PathBuf,
     pid: ProjectId,
     base: String,
+    /// The reason of the hold or freeze the run was for.
+    reason: String,
     /// The run answered nothing for a name: when to run it again.
     retry_at: Option<u64>,
 }
@@ -735,6 +754,10 @@ struct Probed {
 impl Probed {
     fn is(&self, d: &Daemon, pid: ProjectId) -> bool {
         self.pid == pid && self.daemon == d.cfg.data_dir
+    }
+
+    fn ran(&self, (base, reason): (&str, &str)) -> bool {
+        self.base == base && self.reason == reason
     }
 }
 
@@ -744,21 +767,22 @@ fn may_run(retry_at: Option<u64>, again: bool, now: u64) -> bool {
     retry_at.map_or(again, |at| now >= at)
 }
 
-/// How many base commits of a project are remembered: a caller with an older tip than the last
+/// How many runs of a project are remembered: a caller with an older tip than the last
 /// one run must not start it over.
 const REMEMBERED: usize = 16;
 
-/// Mark `base` as being run, last in `seen`. False: it was run already and may not be again.
+/// Mark the `(base, reason)` of `key` as being run, last in `seen`. False: it was run already and
+/// may not be again.
 fn take_base(
     seen: &mut Vec<Probed>,
     daemon: &std::path::Path,
     pid: ProjectId,
-    base: &str,
+    key: (&str, &str),
     again: bool,
     now: u64,
 ) -> bool {
     let mine = |e: &Probed| e.pid == pid && e.daemon == daemon;
-    if let Some(i) = seen.iter().position(|e| mine(e) && e.base == base) {
+    if let Some(i) = seen.iter().position(|e| mine(e) && e.ran(key)) {
         if !may_run(seen[i].retry_at, again, now) {
             return false;
         }
@@ -772,23 +796,24 @@ fn take_base(
     seen.push(Probed {
         daemon: daemon.to_path_buf(),
         pid,
-        base: base.to_string(),
+        base: key.0.to_string(),
+        reason: key.1.to_string(),
         retry_at: None,
     });
     true
 }
 
-/// The base commits each project's red suites were run for (or are being run for), oldest first.
+/// The base commits and reasons each project's red suites were run for (or are being run for), oldest first.
 static PROBED: std::sync::Mutex<Vec<Probed>> = std::sync::Mutex::new(Vec::new());
 
 fn probed() -> std::sync::MutexGuard<'static, Vec<Probed>> {
     PROBED.lock().unwrap_or_else(|e| e.into_inner())
 }
 
-/// Leave `base` alone until the pause is over.
-fn pause(d: &Daemon, pid: ProjectId, base: &str) {
+/// Leave the `(base, reason)` of `key` alone until the pause is over.
+fn pause(d: &Daemon, pid: ProjectId, key: (&str, &str)) {
     for e in probed().iter_mut() {
-        if e.is(d, pid) && e.base == base {
+        if e.is(d, pid) && e.ran(key) {
             e.retry_at = Some(now_ms().saturating_add(RETRY_MS));
         }
     }
@@ -802,12 +827,12 @@ fn fix_answered() -> std::sync::MutexGuard<'static, Vec<(std::path::PathBuf, Pro
     FIX_GONE.lock().unwrap_or_else(|e| e.into_inner())
 }
 
-/// Did the project's last run answer nothing, with the pause before the next not over?
-fn pausing(d: &Daemon, pid: ProjectId) -> bool {
+/// Did the last run for this hold answer nothing, with the pause before the next not over?
+fn pausing(d: &Daemon, pid: ProjectId, reason: &str) -> bool {
     probed()
         .iter()
         .rev()
-        .find(|e| e.is(d, pid))
+        .find(|e| e.is(d, pid) && e.reason == reason)
         .is_some_and(|e| e.retry_at.is_some_and(|at| now_ms() < at))
 }
 
@@ -822,10 +847,10 @@ fn fix_gone(d: &Daemon, fix: u64) -> bool {
 
 /// The fix task of the hold or freeze, when it is gone, has had no run yet and one may start.
 fn unanswered_fix(d: &Daemon, pid: ProjectId) -> Option<u64> {
-    let (_, fix, _) = frozen_or_held(d, pid)?;
+    let (reason, fix, _) = frozen_or_held(d, pid)?;
     let fix = fix?;
     (fix_gone(d, fix)
-        && !pausing(d, pid)
+        && !pausing(d, pid, &reason)
         && !fix_answered().contains(&(d.cfg.data_dir.clone(), pid, fix)))
     .then_some(fix)
 }
@@ -972,10 +997,13 @@ fn run_one(d: &Arc<Daemon>, pid: ProjectId, ask: Ask, given: Option<Given>) {
             fix_answered().retain(|e| e != a);
         }
     };
+    // As the hold stands now: one renewed during the run has not been run for.
+    let reason = frozen_or_held(d, pid).map_or_else(String::new, |h| h.0);
     let probe: Given = given.unwrap_or_else(|| {
         Arc::new(WorktreeProbe {
             d: d.clone(),
             pid,
+            reason: reason.clone(),
             again: fix.is_some(),
         })
     });
@@ -996,10 +1024,10 @@ fn run_one(d: &Arc<Daemon>, pid: ProjectId, ask: Ask, given: Option<Given>) {
         },
     );
     if panicked {
-        pause(d, pid, &base);
+        pause(d, pid, (&base, &reason));
     }
     // A run that answered nothing is not this fix task's one run: ask again after it.
-    if panicked || pausing(d, pid) {
+    if panicked || pausing(d, pid, &reason) {
         release();
     }
 }
@@ -1066,9 +1094,10 @@ pub fn spawn_suite_lift(d: &Arc<Daemon>, pid: ProjectId, base: &str) {
     if spawn_fix_gone(d, pid, None) != Asked::Nothing {
         return;
     }
-    let Some((froze_on, globs, suites)) =
-        frozen_or_held(d, pid).and_then(|(r, _, _)| parse_trailer_suites(&r))
-    else {
+    let Some((reason, _, _)) = frozen_or_held(d, pid) else {
+        return;
+    };
+    let Some((froze_on, globs, suites)) = parse_trailer_suites(&reason) else {
         return;
     };
     if !globs.is_empty() || suites.is_empty() || base == froze_on {
@@ -1076,7 +1105,7 @@ pub fn spawn_suite_lift(d: &Arc<Daemon>, pid: ProjectId, base: &str) {
     }
     let ran = probed()
         .iter()
-        .any(|e| e.is(d, pid) && e.base == base && !may_run(e.retry_at, false, now_ms()));
+        .any(|e| e.is(d, pid) && e.ran((base, &reason)) && !may_run(e.retry_at, false, now_ms()));
     if !ran {
         spawn_lift(d, pid, base);
     }
@@ -1088,20 +1117,26 @@ mod tests {
     use std::path::Path;
 
     #[test]
-    fn an_older_base_is_not_run_again_after_a_newer_one() {
+    fn a_base_is_run_once_for_each_hold_and_not_again_after_a_newer_one() {
         let mut seen = vec![];
         let (d, p) = (Path::new("/d"), ProjectId(1));
-        assert!(take_base(&mut seen, d, p, "a", false, 10));
-        assert!(take_base(&mut seen, d, p, "b", false, 10));
-        assert!(!take_base(&mut seen, d, p, "a", false, 10));
+        let mut take = |d, base: &str, reason, again| {
+            take_base(&mut seen, d, p, (base, reason), again, 10)
+        };
+        assert!(take(d, "a", "hold", false));
+        assert!(take(d, "b", "hold", false));
+        assert!(!take(d, "a", "hold", false));
+        // A renewed hold has its own run of a commit.
+        assert!(take(d, "a", "renewed", false));
+        assert!(!take(d, "a", "renewed", false));
         // Another daemon's runs are its own, and a gone fix task runs a commit again.
-        assert!(take_base(&mut seen, Path::new("/e"), p, "a", false, 10));
-        assert!(take_base(&mut seen, d, p, "a", true, 10));
+        assert!(take(Path::new("/e"), "a", "hold", false));
+        assert!(take(d, "a", "hold", true));
         // Only so many are remembered, the oldest going first.
         for n in 0..REMEMBERED {
-            assert!(take_base(&mut seen, d, p, &n.to_string(), false, 10));
+            assert!(take(d, &n.to_string(), "hold", false));
         }
-        assert!(take_base(&mut seen, d, p, "b", false, 10));
+        assert!(take(d, "b", "hold", false));
         assert_eq!(seen.len(), REMEMBERED + 1);
     }
 
