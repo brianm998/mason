@@ -10,6 +10,7 @@
 # Needs macOS and Swift; skipped elsewhere, and when MASON_SKIP_SWIFT is set (CI's
 # Rust job: the Swift client has a job of its own).
 set -euo pipefail
+. "$(dirname "${BASH_SOURCE[0]}")/../lib/e2e.sh"
 cd "$(git rev-parse --show-toplevel)"
 if [ -n "${MASON_SKIP_SWIFT:-}" ] || [ "$(uname)" != Darwin ] || ! command -v swift >/dev/null; then
   echo "s12 skipped: needs macOS and Swift (and is not run by the Rust job)"; exit 0
@@ -37,7 +38,7 @@ start_demo() {
   rm -rf "$root/d"; mkdir -p "$root/d"
   "$bin/masond" --port 0 --demo-manual --data-dir "$root/d" --config-dir "$root/c" 2>>"$root/masond.log" &
   daemon=$!
-  until [ -s "$root/d/daemon.json" ]; do kill -0 "$daemon" || { cat "$root/masond.log" >&2; exit 1; }; sleep 0.1; done
+  daemon_wait "$daemon" "$root/masond.log" test -s "$root/d/daemon.json" || exit 1
 }
 stop_demo() { kill -9 "$daemon" 2>/dev/null || true; wait "$daemon" 2>/dev/null || true; daemon=""; }
 

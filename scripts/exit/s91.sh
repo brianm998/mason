@@ -5,6 +5,7 @@
 # The test command prints a \377 byte and fails: the agent's next prompt carries the
 # real output after it. The rerun prints it and passes: the task lands.
 set -euo pipefail
+. "$(dirname "${BASH_SOURCE[0]}")/../lib/e2e.sh"
 cd "$(git rev-parse --show-toplevel)"
 root=$(mktemp -d /tmp/mason-s91.XXXXXX); daemon=""
 stop_daemon() {
@@ -107,7 +108,7 @@ TOML
 : > "$root/masond.log"
 "$bin/masond" --port 0 --data-dir "$root/d" --config-dir "$cdir" --heartbeat-ms 100 --sweep-ms 3600000 --owner "$owner" 2>>"$root/masond.log" &
 daemon=$!
-until m status >/dev/null 2>&1; do kill -0 "$daemon" || { cat "$root/masond.log" >&2; exit 1; }; sleep 0.1; done
+daemon_wait "$daemon" "$root/masond.log" m status || exit 1
 
 echo "== a test that prints invalid UTF-8 and fails, then passes"
 m task add "first" --project p --body x >/dev/null

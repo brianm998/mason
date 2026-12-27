@@ -5,6 +5,7 @@
 # and ready_to_create), Create is pressed for a local brief, and the project is registered, its
 # repository has .mason/mason.toml on the base branch, and the proof task exists as proposed.
 set -euo pipefail
+. "$(dirname "${BASH_SOURCE[0]}")/../lib/e2e.sh"
 cd "$(git rev-parse --show-toplevel)"
 command -v python3 >/dev/null || { echo "s2164 needs python3" >&2; exit 1; }
 root=$(mktemp -d /tmp/mason-s2164.XXXXXX); daemon=""
@@ -54,7 +55,7 @@ FAKE_CLAUDE_SCRIPT = "$root/script.json"
 TOML
 "$bin/masond" --port 0 --data-dir "$root/d" --config-dir "$root/c" --heartbeat-ms 100 --sweep-ms 3600000 --owner "$owner" 2>>"$root/masond.log" &
 daemon=$!
-until [ -s "$root/d/daemon.json" ]; do kill -0 "$daemon" || fail "masond exited"; sleep 0.1; done
+daemon_wait "$daemon" "$root/masond.log" test -s "$root/d/daemon.json" || fail "masond exited"
 port=$(python3 -I -c "import json,sys; print(json.load(open(sys.argv[1]))['port'])" "$root/d/daemon.json")
 api() {  # WHO METHOD PATH [BODY]: prints the status code, body in $root/out
   curl -H "x-mason-secret: $(cat "$root/d/owner.secret")" -s -o "$root/out" -w '%{http_code}' -X "$2" -H "x-mason-as: $1" -H 'content-type: application/json' \
@@ -64,7 +65,7 @@ agent_api() {  # METHOD PATH [BODY]: as api, with a run token no live run holds 
   curl -H "x-mason-run-token: r999999.00" -s -o "$root/out" -w '%{http_code}' -X "$1" -H "x-mason-as: $owner" -H 'content-type: application/json' \
     ${3:+--data "$3"} "http://127.0.0.1:$port$2"
 }
-until m status >/dev/null 2>&1; do kill -0 "$daemon" || fail "masond exited"; sleep 0.1; done
+daemon_wait "$daemon" "$root/masond.log" m status || fail "masond exited"
 turns_ge() { api "$owner" GET "/sessions/$id" >/dev/null; [ "$(js "d['session']['turns']")" -ge "$1" ] && [ "$(js "d['session']['state']")" = open ]; }
 wait_turns() {
   local end=$((SECONDS + 90))

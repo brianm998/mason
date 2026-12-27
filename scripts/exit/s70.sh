@@ -10,6 +10,7 @@
 #  3. A command step writing MASON_PROGRESS_FILE shows its counts and message.
 # (The plugin protocol 2 and the CI check counts are covered by cargo tests, not here.)
 set -euo pipefail
+. "$(dirname "${BASH_SOURCE[0]}")/../lib/e2e.sh"
 cd "$(git rev-parse --show-toplevel)"
 command -v python3 >/dev/null || { echo "s70 needs python3 (its WebSocket client)" >&2; exit 1; }
 root=$(mktemp -d /tmp/mason-s70.XXXXXX); daemon=""; watcher=""
@@ -127,7 +128,7 @@ test = "true"
 TOML
 "$bin/masond" --data-dir "$root/d" --config-dir "$root/c" --port "$port" --max-concurrent 2 --heartbeat-ms 100 --sweep-ms 3600000 --owner "$owner" 2>>"$root/masond.log" &
 daemon=$!
-until m status >/dev/null 2>&1; do kill -0 "$daemon" || { cat "$root/masond.log" >&2; exit 1; }; sleep 0.1; done
+daemon_wait "$daemon" "$root/masond.log" m status || exit 1
 add() { m task add "$1" --project web --body "$1" | sed -n 's/^Filed task #\([0-9]*\) .*/\1/p'; }
 state_of() { m task show "$1" --json | sed -n 's/^  "state": "\(.*\)",$/\1/p'; }
 finished() { case "$(state_of "$1")" in done|landed|merged|failed|stopped) return 0 ;; *) return 1 ;; esac; }

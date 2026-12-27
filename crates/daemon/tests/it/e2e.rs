@@ -452,9 +452,11 @@ fn a_base_the_agent_never_catches_up_with_still_fails_the_task() {
         "test -f hello.txt",
         json!({"steps": {"explore": [explore_turn()], "develop": develop}}),
     );
+    s.write_project("scratch", "test -f hello.txt", "diagnose = false\n");
     let d = s.start();
     let t = file_task(&d, "The base keeps moving");
     wait_state(&d, t, State::Failed, 240);
+    assert_stays_failed(&d, t);
     let w = d.world().unwrap();
     let failure = w.tasks[&t].failure.clone().unwrap_or_default();
     // The script has one turn per round, so a single refused submission or relaunch ends the
@@ -485,10 +487,11 @@ fn a_retried_task_gets_its_test_rounds_again() {
         "n=$(cat {c} 2>/dev/null || echo 0); echo $((n+1)) > {c}; test -f hello.txt && [ $n -ge 3 ]",
         c = count.display()
     );
-    s.write_project("scratch", &cmd, "max_test_rounds = 2");
+    s.write_project("scratch", &cmd, "max_test_rounds = 2\ndiagnose = false\n");
     let d = s.start();
     let t = file_task(&d, "Retried");
     wait_state(&d, t, State::Failed, 120);
+    assert_stays_failed(&d, t);
     assert_eq!(std::fs::read_to_string(&count).unwrap().trim(), "2");
     d.emit(EventKind::Retried {
         task: t,
@@ -509,10 +512,11 @@ fn tests_that_never_pass_fail_the_task_after_the_round_limit() {
         "echo nope; exit 1",
         json!({"steps": {"explore": [explore_turn()], "develop": [develop_turn(), develop_turn()]}}),
     );
-    s.write_project("scratch", "echo nope; exit 1", "max_test_rounds = 2");
+    s.write_project("scratch", "echo nope; exit 1", "max_test_rounds = 2\ndiagnose = false\n");
     let d = s.start();
     let t = file_task(&d, "Never green");
     wait_state(&d, t, State::Failed, 90);
+    assert_stays_failed(&d, t);
     let w = d.world().unwrap();
     assert_eq!(w.tasks[&t].failures, 1);
     assert_eq!(w.tasks[&t].attempts[&State::Testing], 2);
@@ -526,9 +530,11 @@ fn tests_that_never_pass_fail_the_task_after_the_round_limit() {
 fn an_agent_that_never_submits_fails_its_step() {
     let script = json!({"steps": {"explore": [explore_turn()], "develop": [[{"say": "all done!"}], [{"say": "still done"}], [{"say": "done"}]]}});
     let s = Scratch::new("true", script);
+    s.write_project("scratch", "true", "diagnose = false\n");
     let d = s.start();
     let t = file_task(&d, "Silent agent");
     wait_state(&d, t, State::Failed, 60);
+    assert_stays_failed(&d, t);
     let w = d.world().unwrap();
     let dev: Vec<_> = w
         .step_runs

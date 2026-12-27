@@ -4,6 +4,7 @@
 # s675 exit test: a daemon test killed with SIGKILL while its blocking world runs leaves no
 # step host, no test masond and no /tmp/ms* root once another test of the binary has started.
 set -uo pipefail
+. "$(dirname "${BASH_SOURCE[0]}")/../lib/e2e.sh"
 cd "$(dirname "$0")/../.."
 # The cargo shim (decision 2751) answers a `cargo test` from the cargo-workspace log without running
 # it. This one watches and kills a running test, so this script's tests must really run.

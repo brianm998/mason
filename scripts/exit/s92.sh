@@ -4,6 +4,7 @@
 # answers `mason status`, and a new task runs and lands. Replay time is not asserted
 # (timing is load-dependent); the clone counts are in crates/store/tests/no_copy.rs.
 set -euo pipefail
+. "$(dirname "${BASH_SOURCE[0]}")/../lib/e2e.sh"
 cd "$(git rev-parse --show-toplevel)"
 root=$(mktemp -d /tmp/mason-s92.XXXXXX); daemon=""
 cleanup() {
@@ -59,7 +60,7 @@ TOML
 
 "$bin/masond" --port 0 --data-dir "$root/d" --config-dir "$root/c" --heartbeat-ms 100 --sweep-ms 3600000 2>>"$root/masond.log" &
 daemon=$!
-until m status >/dev/null 2>&1; do kill -0 "$daemon" || { echo "masond died" >&2; cat "$root/masond.log" >&2; exit 1; }; sleep 0.1; done
+daemon_wait "$daemon" "$root/masond.log" m status || { echo "masond died" >&2; exit 1; }
 echo "the daemon is up over the generated log and answers status"
 
 m task add "Add a hello file" --body "Create hello.txt containing hello." > /dev/null
