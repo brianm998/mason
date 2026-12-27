@@ -605,7 +605,7 @@ enum SameRed {
 
 /// Compare the red names of `at` (a bisect or confirming run) with `red`, those of the range
 /// run (#3993). A red on another name, or a part that ran out of time, moves no blame.
-fn same_red(at: &crate::suites::OverRun, red: &BTreeSet<(String, String)>) -> SameRed {
+fn range_red_in(at: &crate::suites::OverRun, red: &BTreeSet<(String, String)>) -> SameRed {
     if at.network.is_some() {
         return SameRed::NoResult;
     }
@@ -21344,7 +21344,7 @@ impl Runner {
                 );
                 // No result: hold all the same, naming the newest landing still suspected, and
                 // back nothing out (#3878).
-                match at.map_or(SameRed::NoResult, |a| same_red(&a, &red_now)) {
+                match at.map_or(SameRed::NoResult, |a| range_red_in(&a, &red_now)) {
                     SameRed::Green => lo = mid + 1,
                     SameRed::Red => hi = mid,
                     SameRed::NoResult => {
@@ -21580,7 +21580,7 @@ impl Runner {
         }
         // The red reproduces on the landing's own commit once more, and not on its parent.
         match self.run_at(def, suites, cc, log_dir, &format!("b{cb}-postconfirm")) {
-            Some(again) if same_red(&again, red) == SameRed::Red => {}
+            Some(again) if range_red_in(&again, red) == SameRed::Red => {}
             _ => return no("the red did not reproduce on the landing's commit"),
         }
         let lock = d.repo_lock(self.pid);
@@ -21595,7 +21595,7 @@ impl Runner {
             return no("the landing has no parent");
         };
         match self.run_at(def, suites, &parent, log_dir, &format!("b{cb}-postparent")) {
-            Some(at) if same_red(&at, red) == SameRed::Green => {}
+            Some(at) if range_red_in(&at, red) == SameRed::Green => {}
             _ => return no("the landing's parent is not green"),
         }
         // The revert, on the base as it is now.
