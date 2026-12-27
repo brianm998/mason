@@ -168,19 +168,39 @@ fn parse_stored(text: &str) -> Vec<OwnerStep> {
         .collect()
 }
 
-/// When a step on a node names the task's branch, push that branch to the project's remote so
-/// the node can fetch it. The problems say why that could not be done.
+/// Whether `text` names `branch` as a whole name: `mason/p/t3` is not named by `mason/p/t31`,
+/// `mason/p/t3-old` or `mason/p/t3.bak`, but is by `origin/mason/p/t3`, `mason/p/t3:file` or a
+/// sentence that ends with it.
+fn names_branch(text: &str, branch: &str) -> bool {
+    let word = |c: char| c.is_alphanumeric() || c == '_';
+    text.match_indices(branch).any(|(at, m)| {
+        let before = text[..at].chars().next_back();
+        let mut after = text[at + m.len()..].chars();
+        let longer = match after.next() {
+            // These join two parts of a name only when another part follows.
+            Some('-' | '.' | '/') => after.next().is_some_and(word),
+            next => next.is_some_and(word),
+        };
+        !longer && !before.is_some_and(|c| word(c) || c == '-')
+    })
+}
+
+/// When a step names the task's branch, whatever its host, push that branch to the project's
+/// remote so the command finds it there. A project without a remote has only the local branch,
+/// which is what a `coordinator` or `any` step means, so only a node step is a problem there.
+/// The problems say why the branch could not be pushed.
 pub fn ensure_branch(d: &Daemon, task: TaskId, steps: &[OwnerStep]) -> Vec<String> {
     let Ok(w) = d.world() else { return vec![] };
     let Some(p) = w.tasks.get(&task).and_then(|t| d.project(t.project)) else {
         return vec![];
     };
     let branch = p.branch(task.0);
-    let names = |s: &OwnerStep| s.run.contains(&branch);
-    if !steps
+    let naming: Vec<&OwnerStep> = steps
         .iter()
-        .any(|s| !card::STEP_HOSTS.contains(&s.host.as_str()) && names(s))
-    {
+        .filter(|s| names_branch(&s.run, &branch))
+        .collect();
+    let local = |s: &&OwnerStep| card::STEP_HOSTS.contains(&s.host.as_str());
+    if naming.is_empty() || (p.remote.is_none() && naming.iter().all(local)) {
         return vec![];
     }
     let refspec = format!("refs/heads/{branch}:refs/heads/{branch}");
@@ -843,6 +863,36 @@ mod tests {
         assert!(not_bash("Install a JDK (e.g. Temurin)").is_some());
         let t = step_text(0, &step(""));
         assert_eq!(t, "1. on any, by hand: w");
+    }
+
+    #[test]
+    fn a_branch_is_named_only_by_its_whole_name() {
+        let b = "mason/star/t364";
+        for named in [
+            "git push origin mason/star/t364",
+            "git checkout mason/star/t364 && cargo test",
+            "gh workflow run ci.yml --ref 'mason/star/t364'",
+            "git log \"mason/star/t364\"",
+            "git show mason/star/t364:README.md",
+            "git log develop..mason/star/t364",
+            "git diff mason/star/t364..develop",
+            "git fetch origin refs/heads/mason/star/t364",
+            "git checkout mason/star/t3641 mason/star/t364",
+            "Check out mason/star/t364.",
+        ] {
+            assert!(names_branch(named, b), "{named}");
+        }
+        for other in [
+            "git checkout mason/star/t3641",
+            "git checkout mason/star/t364a",
+            "git checkout mason/star/t364_old",
+            "git checkout mason/star/t364-old",
+            "git checkout mason/star/t364.bak",
+            "git checkout mason/star/t364/x",
+            "git checkout not-mason/star/t364",
+        ] {
+            assert!(!names_branch(other, b), "{other}");
+        }
     }
 
     #[test]

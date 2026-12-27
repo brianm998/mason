@@ -5,6 +5,7 @@ import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.setValue
 import java.util.concurrent.Executor
+import mason.monitor.Address
 import mason.monitor.ConnectionTiming
 import mason.monitor.MonitorConnection
 import mason.monitor.MonitorModel
@@ -51,6 +52,7 @@ class RemoteSession(
         if (connection != null) return
         val d = paired ?: run { forget(); return }
         state = RemoteState.Paired
+        model.chatBelongsTo(d.fingerprint)
         val disc = RemoteDiscovery(d, source)
         disc.onChoose { e, _ -> ui.execute { reachedHost = e.host } }
         discovery = disc
@@ -58,9 +60,17 @@ class RemoteSession(
             model, { disc.current() }, timing, socketFor(d), ui = ui,
             onAttemptEnd = { disc.attemptEnded(it) },
             onRefused = { ui.execute { unpair() } },
+            onWelcome = { disc.welcomed()?.let { at -> ui.execute { remember(disc, d.fingerprint, at) } } },
         )
         connection = c
         c.start()
+    }
+
+    /** Keep where the welcome came from, unless this link has been dropped or the pairing changed since. */
+    private fun remember(from: RemoteDiscovery, fingerprint: String, at: Address) {
+        if (discovery !== from) return
+        val r = store.load()?.takeIf { it.fingerprint == fingerprint } ?: return
+        if (r.lastGood != at) store.save(r.copy(lastGood = at))
     }
 
     /** The app went to the background: close the socket. */
@@ -82,6 +92,7 @@ class RemoteSession(
     private fun forget() {
         dropConnection()
         store.clear()
+        model.chatBelongsTo(null)
         state = RemoteState.Unpaired
     }
 
