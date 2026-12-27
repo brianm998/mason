@@ -19,6 +19,7 @@ fn line(test: &RedTest, splits: &[SplitNode]) -> String {
         _ => "not rerun",
     };
     let base = match test.base.as_str() {
+        _ if !test.base_verdict.is_empty() => test.base_verdict.as_str(),
         "red" => "red at the base",
         "green" => "green at the base",
         "red_different" => "different failure at the base",
@@ -49,4 +50,25 @@ fn line(test: &RedTest, splits: &[SplitNode]) -> String {
     };
     let name = test.name.replace(['\n', '\r'], " ");
     format!("{name} — {rerun}, {base}, {outcome} [{}]", test.suite)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn the_daemons_base_verdict_is_printed() {
+        let mut test = RedTest {
+            suite: "u".into(),
+            name: "t".into(),
+            base: "not_run".into(),
+            ..Default::default()
+        };
+        assert!(line(&test, &[]).contains("not run at the base"));
+        test.base_verdict = "known in another batch (#4)".into();
+        assert_eq!(
+            line(&test, &[]),
+            "t — not rerun, known in another batch (#4), unresolved [u]"
+        );
+    }
 }

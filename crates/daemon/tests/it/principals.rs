@@ -16,16 +16,16 @@ use std::sync::Arc;
 use std::time::Duration;
 use tower::ServiceExt;
 
-const SELF: &str = "[self]\nmax_open = 1\nper_week = 50\nmax_steps = 500\n";
+pub(super) const SELF: &str = "[self]\nmax_open = 1\nper_week = 50\nmax_steps = 500\n";
 
-struct Served {
-    d: Arc<Daemon>,
-    port: u16,
+pub(super) struct Served {
+    pub(super) d: Arc<Daemon>,
+    pub(super) port: u16,
     secret: String,
     _s: Scratch,
 }
 
-fn served(extra: &str) -> Served {
+pub(super) fn served(extra: &str) -> Served {
     let s = Scratch::new("true", json!({"steps": {}}));
     s.write_project("scratch", "true", extra);
     let d = s.start_with(|c| {
@@ -63,7 +63,7 @@ fn served(extra: &str) -> Served {
 }
 
 /// One request over real TCP: the status and the JSON body.
-fn call(
+pub(super) fn call(
     port: u16,
     method: &str,
     path: &str,
@@ -96,8 +96,13 @@ fn call(
 }
 
 /// A live step run for a fresh task: the task and its run.
-fn live_run(d: &Arc<Daemon>, title: &str) -> (TaskId, u64) {
+pub(super) fn live_run(d: &Arc<Daemon>, title: &str) -> (TaskId, u64) {
     let t = file_task(d, title);
+    live_run_of(d, t)
+}
+
+/// A live step run for `t`, which has none yet.
+pub(super) fn live_run_of(d: &Arc<Daemon>, t: TaskId) -> (TaskId, u64) {
     d.emit(EventKind::Admitted {
         task: t,
         entry: None,
@@ -114,7 +119,7 @@ fn live_run(d: &Arc<Daemon>, title: &str) -> (TaskId, u64) {
     (t, run)
 }
 
-fn token(s: &Served, run: u64) -> String {
+pub(super) fn token(s: &Served, run: u64) -> String {
     mason_daemon::principal::make_token(&s.secret, run)
 }
 

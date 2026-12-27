@@ -245,25 +245,10 @@ pub fn remote_cfg(d: &Daemon, project: &str) -> Option<RemoteCfg> {
 /// The project whose repository `cwd` belongs to (a worktree of it), for a seam that is not
 /// told the project.
 pub fn project_of(d: &Daemon, cwd: &Path) -> Option<String> {
-    let key = |p: &Path| -> Option<PathBuf> {
-        let o = git::command_in(p)
-            .args(["rev-parse", "--git-common-dir"])
-            .current_dir(p)
-            .output()
-            .ok()
-            .filter(|o| o.status.success())?;
-        let t = String::from_utf8_lossy(&o.stdout).trim().to_string();
-        let full = if Path::new(&t).is_absolute() {
-            PathBuf::from(t)
-        } else {
-            p.join(t)
-        };
-        std::fs::canonicalize(&full).ok().or(Some(full))
-    };
-    let mine = key(cwd)?;
+    let mine = git::common_dir(cwd)?;
     d.projects()
         .values()
-        .find(|p| key(&p.path).as_ref() == Some(&mine))
+        .find(|p| git::common_dir(&p.path).as_ref() == Some(&mine))
         .map(|p| p.id.clone())
 }
 
@@ -8079,6 +8064,15 @@ pub fn spec_for(
     }
 }
 
+/// A rerun watches no suite: its spec is still that suite's, for what the runner is told by name
+/// (the exit-scripts skips, the toolchains, the test executable limit). A named spec keeps its own.
+pub fn named_for(mut spec: RunSpec, suite: Option<&mason_testing::Suite>) -> RunSpec {
+    if spec.suite.is_empty() {
+        spec.suite = suite.map(|s| s.name.clone()).unwrap_or_default();
+    }
+    spec
+}
+
 /// The project's `[remote_runs] test_env` added to the run's environment; a name the run
 /// already sets keeps its own value.
 pub fn with_site_env(mut spec: RunSpec, site: &Site) -> RunSpec {
@@ -9935,6 +9929,21 @@ mod tests {
                 let got = v["env"].get(k).and_then(|x| x.as_str());
                 assert_eq!(got, skip.then_some("1"), "{suite} {k}");
             }
+        }
+    }
+
+    #[test]
+    fn a_rerun_that_watches_no_suite_keeps_the_suites_skips() {
+        let cmd = "bash scripts/run-changed-exit-scripts.sh";
+        let suite = mason_testing::Suite::new("exit-scripts", cmd, mason_testing::ParserKind::Regex);
+        let limit = Duration::from_secs(60);
+        let sp = named_for(
+            spec_for("p", "r", None, "true", limit, &[], "ubuntu-latest", ""),
+            Some(&suite),
+        );
+        let v: serde_json::Value = serde_json::from_str(&run_json(&sp)).unwrap();
+        for k in ["MASON_SKIP_SWIFT", "MASON_SKIP_COMPOSE"] {
+            assert_eq!(v["env"][k], "1", "{k}");
         }
     }
 
