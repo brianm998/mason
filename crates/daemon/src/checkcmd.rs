@@ -363,7 +363,7 @@ pub fn narrowed_explained(
     });
     let tests = crate::scope::wants_tests(dc);
     let own_only = tests && crate::scope::only_new_own_files_in(wt, &paths);
-    let (n, bins) = crate::scope::narrow_explained(
+    let (mut n, bins) = crate::scope::narrow_explained(
         wt,
         &paths,
         tests,
@@ -374,6 +374,8 @@ pub fn narrowed_explained(
         old_rev,
     )
     .map_err(Some)?;
+    let widened = crate::suites::fit_narrow(&mut n, |n| crate::suites::narrowed_len(suite, n))
+        .map_err(|len| Some(crate::suites::too_long_why(len)))?;
     let mut s = suite.clone();
     s.command = crate::scope::expand(dc, &n, false);
     s.build = suite
@@ -382,8 +384,13 @@ pub fn narrowed_explained(
         .map(|b| crate::scope::expand(b, &n, true));
     s.min_tests = 1;
     s.narrowed = true;
+    let note = format!("coverage: narrowed to {}", n.describe());
+    let note = match crate::suites::widened_note(&suite.name, &widened) {
+        Some(x) => format!("{note}; {x}"),
+        None => note,
+    };
     Ok(Narrowed {
-        note: format!("coverage: narrowed to {}", n.describe()),
+        note,
         suite: s,
         bins,
     })
