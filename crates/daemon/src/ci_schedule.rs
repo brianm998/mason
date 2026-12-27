@@ -2150,10 +2150,7 @@ fn open_fixes(d: &Daemon, project: &str, schedule: &str) -> Vec<u64> {
     let Ok(w) = d.world() else {
         return vec![];
     };
-    let marks = [
-        format!("Filed by the schedule `{schedule}`."),
-        format!("Filed by the scheduled CI run `{schedule}`."),
-    ];
+    let marks = fix_marks(schedule);
     let mut ids: Vec<u64> = w
         .tasks
         .values()
@@ -2163,6 +2160,70 @@ fn open_fixes(d: &Daemon, project: &str, schedule: &str) -> Vec<u64> {
         .collect();
     ids.sort_unstable();
     ids
+}
+
+/// The fix tasks of the red full tests of `project`, in any state: for each schedule whose last
+/// finished full test is red, what it filed since its last green one. Flaky tasks are no fix of
+/// the red. The record is the one the filing leaves: the task's body names its schedule.
+pub(crate) fn red_run_fixes(d: &Daemon, project: &str) -> Vec<u64> {
+    let Some(pid) = d.project_id_by_name(project) else {
+        return vec![];
+    };
+    let (Some(p), Ok(w)) = (d.project(pid), d.world()) else {
+        return vec![];
+    };
+    let mut ids = vec![];
+    for spec in p.schedules() {
+        if spec.kind != "ci" && spec.kind != "suites" {
+            continue;
+        }
+        let rows = d.store.full_tests(&p.id, &spec.name).unwrap_or_default();
+        let mut done = rows
+            .iter()
+            .filter(|r| r.finished_ms != 0 && (r.verdict == full::GREEN || r.verdict == full::RED));
+        if done.next().is_none_or(|r| r.verdict != full::RED) {
+            continue;
+        }
+        let since = done
+            .find(|r| r.verdict == full::GREEN)
+            .map_or(0, |r| r.started_ms);
+        let marks = fix_marks(&spec.name);
+        ids.extend(
+            w.tasks
+                .values()
+                .filter(|t| t.project == pid && t.enqueued_at.0 >= since)
+                .filter(|t| !t.title.contains(" flaky on "))
+                .filter(|t| marks.iter().any(|m| t.body.contains(m.as_str())))
+                .map(|t| t.id.0),
+        );
+    }
+    ids.sort_unstable();
+    ids.dedup();
+    ids
+}
+
+/// The jobs whose failed first attempt a followed run of `project` is running again.
+pub(crate) fn rerunning_jobs(d: &Daemon, project: &str) -> Vec<String> {
+    let Some(p) = d.project_id_by_name(project).and_then(|i| d.project(i)) else {
+        return vec![];
+    };
+    p.schedules()
+        .iter()
+        .filter_map(|spec| {
+            let name = crate::schedule::row_name(&p.id, &spec.name);
+            decode(&d.store.schedule(&name).ok()??.follow)
+        })
+        .filter(|f| f.phase == Phase::Await2)
+        .flat_map(|f| f.failures.into_iter().map(|x| x.job))
+        .collect()
+}
+
+/// The last line of a body a schedule's red files.
+fn fix_marks(schedule: &str) -> [String; 2] {
+    [
+        format!("Filed by the schedule `{schedule}`."),
+        format!("Filed by the scheduled CI run `{schedule}`."),
+    ]
 }
 
 /// What `mason status`, `mason schedule list` and the monitor show for one full-test schedule.

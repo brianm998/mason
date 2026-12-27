@@ -1480,7 +1480,7 @@ fn target_of(key: &str, kind: &str, resolve: &dyn Fn(&str, u64) -> Option<u64>) 
                 return format!("mason://task/{t}");
             }
         }
-        if matches!(prefix, "landing" | "testing-pause") {
+        if matches!(prefix, "landing" | "testing-pause" | "red-stuck") {
             return "mason://landing".into();
         }
         if matches!(prefix, "account-hold" | "extra-billing" | "usage-warn") {
@@ -1515,6 +1515,8 @@ fn task_behind(d: &Daemon, prefix: &str, id: u64) -> Option<u64> {
             .unwrap_or_default()
             .iter()
             .find(|r| r.id == id)
+            // A project problem's card (task 0) has no task to open.
+            .filter(|r| r.task != 0)
             .map(|r| r.task),
         "silent" => d
             .world()
