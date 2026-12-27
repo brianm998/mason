@@ -2646,11 +2646,55 @@ pub(super) fn rerun_failing(
             failures
                 .iter()
                 .filter(|f| still_ids.contains(&exit_id(f)))
-                .cloned()
+                .map(|f| match first_result_counts(suite) {
+                    true => real_name(f, &still),
+                    false => f.clone(),
+                })
                 .collect(),
         );
     }
     Rerun::Ran(still)
+}
+
+/// Whether a script that first ran in the rerun is judged by that run's line ([`real_name`]). Not
+/// in a `~ledger` re-run: its caller goes on with the scripts that never started by themselves,
+/// after keeping the ones that passed, so there they stay named as not run (#2655).
+pub(super) fn first_result_counts(suite: &Suite) -> bool {
+    is_exit_runner(suite) && !suite.name.ends_with("~ledger")
+}
+
+/// `name`, or, for a script that had never run and ran and failed in `later`, its line there:
+/// that run is its first result (s901866).
+pub(super) fn real_name(name: &str, later: &[String]) -> String {
+    let found = (!crate::exhausted::ran(name))
+        .then(|| {
+            later
+                .iter()
+                .find(|l| crate::exhausted::ran(l) && exit_id(l) == exit_id(name))
+        })
+        .flatten();
+    found.map_or_else(|| name.to_string(), Clone::clone)
+}
+
+/// The scripts of `asked` that had never run and have no result of their own in `results`: no
+/// pass, and no line that failed (a `NOT RUN` line parses as no case at all). They are still
+/// unanswered, never passed (s901866).
+pub(super) fn unanswered_scripts(asked: &[String], results: &Results) -> Vec<String> {
+    asked
+        .iter()
+        .filter(|t| !crate::exhausted::ran(t))
+        .filter(|t| {
+            !results.cases.iter().any(|c| {
+                exit_id(&c.name) == exit_id(t)
+                    && !c.name.contains(DEFERRED_SUFFIX)
+                    && matches!(
+                        c.status,
+                        mason_testing::Status::Pass | mason_testing::Status::Fail(_)
+                    )
+            })
+        })
+        .cloned()
+        .collect()
 }
 
 /// The line a sharded cargo run prints for a failed test it ran again where it was built.
@@ -2923,7 +2967,11 @@ fn rerun_tests_inner(
             }
         }
     }
-    Rerun::Ran(j.results.failed_names())
+    let mut failed = j.results.failed_names();
+    if is_exit_runner(suite) {
+        failed.extend(unanswered_scripts(tests, &j.results));
+    }
+    Rerun::Ran(failed)
 }
 
 /// Whether a host of run `id` is already there: one a daemon that went down left behind, which
@@ -2969,6 +3017,28 @@ pub fn run_alone(
     serial: bool,
     cover: &BatchCover,
 ) -> OverRun {
+    run_alone_until(
+        d, p, def, failing, wt, log_dir, id_prefix, sink, build, serial, cover, None,
+    )
+}
+
+/// [`run_alone`], whose runs end once `stop` is raised: the fix session's check, at the end of
+/// its time.
+#[allow(clippy::too_many_arguments)]
+pub(crate) fn run_alone_until(
+    d: &Arc<Daemon>,
+    p: &crate::config::ProjectCfg,
+    def: &Definition,
+    failing: &std::collections::BTreeMap<String, Vec<String>>,
+    wt: &Path,
+    log_dir: &Path,
+    id_prefix: &str,
+    sink: Option<StepRunId>,
+    build: bool,
+    serial: bool,
+    cover: &BatchCover,
+    stop: Option<Arc<std::sync::atomic::AtomicBool>>,
+) -> OverRun {
     let who = Who {
         d: d.clone(),
         task: None,
@@ -2984,7 +3054,7 @@ pub fn run_alone(
         credit: false,
         members: Members::default(),
         reuse: None,
-        stop: None,
+        stop,
         own_files: vec![],
         rerun_on: Default::default(),
         cut: Default::default(),

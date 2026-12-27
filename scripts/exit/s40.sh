@@ -46,7 +46,7 @@ echo "== 2. the owner is offered the buttons and a non-owner sees the card and n
 rm -rf "$root/d"; mkdir -p "$root/d"
 "$bin/masond" --port 0 --demo-manual --data-dir "$root/d" --config-dir "$root/c" 2>>"$root/masond.log" &
 daemon=$!
-until [ -s "$root/d/daemon.json" ]; do kill -0 "$daemon" || { cat "$root/masond.log" >&2; exit 1; }; sleep 0.1; done
+daemon_wait "$daemon" "$root/masond.log" test -s "$root/d/daemon.json" || exit 1
 port=$(sed -n 's/.*"port": *\([0-9]*\).*/\1/p' "$root/d/daemon.json")
 owner=${MASON_AS:-${USER:-owner}}
 "$bin/conformance" expected --port "$port" --actor "$owner" --out "$root/owner" >"$root/owner.log" 2>&1
@@ -54,7 +54,7 @@ kill -9 "$daemon" 2>/dev/null || true; wait "$daemon" 2>/dev/null || true
 rm -rf "$root/d"; mkdir -p "$root/d"
 "$bin/masond" --port 0 --demo-manual --data-dir "$root/d" --config-dir "$root/c" 2>>"$root/masond.log" &
 daemon=$!
-until [ -s "$root/d/daemon.json" ]; do kill -0 "$daemon" || { cat "$root/masond.log" >&2; exit 1; }; sleep 0.1; done
+daemon_wait "$daemon" "$root/masond.log" test -s "$root/d/daemon.json" || exit 1
 port=$(sed -n 's/.*"port": *\([0-9]*\).*/\1/p' "$root/d/daemon.json")
 "$bin/conformance" expected --port "$port" --actor "not-$owner" --out "$root/stranger" >"$root/stranger.log" 2>&1
 python3 -I - "$root" <<'PY'

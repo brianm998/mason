@@ -3,6 +3,7 @@
 # Task 2178 exit test: `mason provider test` with no --bin runs the project's `claude_bin`, and a
 # credits account's env file key reaches the CLI with no OAuth token. Stand-in CLI only.
 set -euo pipefail
+. "$(dirname "${BASH_SOURCE[0]}")/../lib/e2e.sh"
 cd "$(git rev-parse --show-toplevel)"
 root=$(mktemp -d /tmp/mason-s2219.XXXXXX)
 trap 'rm -rf "$root"' EXIT

@@ -7,6 +7,7 @@
 #  2. A change adding an or-true tail on `cargo test` to an existing script is refused at submit_change,
 #     and the refusal names the file and line.
 set -euo pipefail
+. "$(dirname "${BASH_SOURCE[0]}")/../lib/e2e.sh"
 # Built from pieces so this file does not itself contain the text the scan looks for.
 OT='|''| true'
 cd "$(git rev-parse --show-toplevel)"
@@ -71,7 +72,7 @@ FAKE_CLAUDE_SCRIPT = "$root/script.json"
 TOML
 "$bin/masond" --port 0 --data-dir "$root/d" --config-dir "$root/c" --heartbeat-ms 100 --sweep-ms 3600000 --max-concurrent 4 --owner "$owner" 2>>"$root/masond.log" &
 daemon=$!
-until m status >/dev/null 2>&1; do kill -0 "$daemon" || { cat "$root/masond.log" >&2; exit 1; }; sleep 0.1; done
+daemon_wait "$daemon" "$root/masond.log" m status || exit 1
 
 echo "== 1. or-true closure in Rust and grep -c counter in a script land without a hold"
 m task add "harmless idioms" --project mason --explored --body "x" >/dev/null   # 0

@@ -7,6 +7,7 @@
 #  4. Skip and cancel work through the CLI and leave the right records.
 #  5. Pause holds claims back; alerts follow their conditions; the metric counts it all.
 set -euo pipefail
+. "$(dirname "${BASH_SOURCE[0]}")/../lib/e2e.sh"
 cd "$(git rev-parse --show-toplevel)"
 root=$(mktemp -d /tmp/mason-s10.XXXXXX); daemon=""
 cleanup() {
@@ -117,7 +118,7 @@ printf '#!/bin/sh\nif [ -f %s/slow.flag ]; then sleep 120; fi\necho 1..1; echo "
 
 "$bin/masond" --port 0 --data-dir "$root/d" --config-dir "$root/c" --heartbeat-ms 100 --sweep-ms 3600000 --max-concurrent 3 --owner "$owner" 2>>"$root/masond.log" &
 daemon=$!
-until m status >/dev/null 2>&1; do kill -0 "$daemon" || { cat "$root/masond.log" >&2; exit 1; }; sleep 0.1; done
+daemon_wait "$daemon" "$root/masond.log" m status || exit 1
 
 echo "== 1. a bad card is rejected and rebuilt, so the question is not lost"
 q=$(m task add "Asks badly" --project asker --explored --body "x" | task_id)

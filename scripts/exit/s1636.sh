@@ -6,6 +6,7 @@
 #     (ANTHROPIC_BASE_URL without /v1, a placeholder token, no inherited API key).
 #  2. With the stand-in stopped, the next task waits: the account is held as an outage.
 set -euo pipefail
+. "$(dirname "${BASH_SOURCE[0]}")/../lib/e2e.sh"
 cd "$(git rev-parse --show-toplevel)"
 root=$(mktemp -d /tmp/mason-s1636.XXXXXX); daemon=""; server=""
 cleanup() {
@@ -104,7 +105,7 @@ dport=$(python3 -I -c 'import socket; s = socket.socket(); s.bind(("127.0.0.1", 
 printf '[daemon]\nport = %s\n' "$dport" > "$root/c/daemon.toml"
 ANTHROPIC_API_KEY=inherited-key "$bin/masond" --data-dir "$root/d" --config-dir "$root/c" --max-concurrent 1 --heartbeat-ms 100 --sweep-ms 3600000 --owner "$owner" 2>>"$root/masond.log" &
 daemon=$!
-until m status >/dev/null 2>&1; do kill -0 "$daemon" || { cat "$root/masond.log" >&2; exit 1; }; sleep 0.1; done
+daemon_wait "$daemon" "$root/masond.log" m status || exit 1
 t1=$(add p1 "on the local model")
 wait_state "$t1" landed 90
 got=$(cat "$root/env.txt")

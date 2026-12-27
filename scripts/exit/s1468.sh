@@ -6,9 +6,10 @@
 #  1. `mason node doctor` on the node names the missing need `env:MASON_S1468_SDK`;
 #  2. a task lands with the suite `kotlin-build`, which declares that need, run on this Mac and
 #     never on the node, while the suite `unit`, which needs nothing, runs on the node;
-#  3. `unit` turned red on the node alone: on the last round its base check is run on the node,
-#     finds it red there too, and says so; the task is not told its change broke it.
+#  3. `unit` turned red on the node alone: its base check is run on the node and finds it red
+#     there too; the task lands, is not told its change broke it, and a fix task is filed.
 set -euo pipefail
+. "$(dirname "${BASH_SOURCE[0]}")/../lib/e2e.sh"
 trap 'rc=$?; [ "$rc" -eq 0 ] || echo "FAILED (exit $rc) at line $LINENO: $BASH_COMMAND" >&2' ERR
 cd "$(git rev-parse --show-toplevel)"
 root=$(mktemp -d /tmp/mason-s1468.XXXXXX); daemon=""; node=""
@@ -38,6 +39,8 @@ landed() {  # TASK
   done
 }
 export MASON_NO_MDNS=1
+# A test daemon must not load this user's Keychain keys into their SSH agent.
+export MASON_SSH_ADD=/usr/bin/true
 # The suites below tell a node's run by this: one inherited from a node running this script
 # would make the coordinator's runs look like the node's.
 unset MASON_NODE
@@ -141,8 +144,8 @@ node=$!
 MASON_NODE_POLL_MS=50 MASON_TEST_CONFIG="$(test_config cpu_file="$root/cpu")" \
   "$bin/masond" --port 0 --data-dir "$root/d" --config-dir "$root/c" --heartbeat-ms 100 --sweep-ms 3600000 --owner "$owner" 2>>"$root/masond.log" &
 daemon=$!
-until m status >/dev/null 2>&1; do kill -0 "$daemon" || { cat "$root/masond.log" >&2; exit 1; }; sleep 0.1; done
-until mn node status >/dev/null 2>&1; do kill -0 "$node" || { cat "$root/node.log" >&2; exit 1; }; sleep 0.1; done
+daemon_wait "$daemon" "$root/masond.log" m status || exit 1
+daemon_wait "$node" "$root/node.log" mn node status || exit 1
 
 code=$(mn node pair-code --json)
 m node add --host "127.0.0.1:$(echo "$code" | jf "j['port']")" --fp "$(echo "$code" | jf "j['fingerprint']")" \
@@ -177,5 +180,11 @@ m task add "Red on the node" --project scratch --body "y" >/dev/null
 landed 1
 m task show 2 > "$root/fix.txt" 2>&1 || fail "no fix task was filed"
 grep -q 'needs_the_port' "$root/fix.txt" || fail "the fix task is not for the node's red"
-grep -q 'on node studio' "$root/fix.txt" || fail "the fix task does not say the base check ran on the node"
+m task show 1 > "$root/task.txt" 2>&1 || fail "cannot show task 1"
+grep -q 'unit: excused, also failing at the merge base (.*needs_the_port' "$root/task.txt" ||
+  fail "the task was not excused for a red also at the base"
+# `needs_the_port` is red only on the node, so the excuse above can only come from a base run
+# there. No run of `unit`, at the base or not, was on this Mac. (The fix task's `where` line says
+# "on node studio" too, once its test step has started: that says nothing about the base check.)
+grep -q '^unit here$' "$root/ran" && fail "unit ran on this Mac"
 echo "s1468 passed"

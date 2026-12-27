@@ -14,6 +14,7 @@
 # The steps chat's transcript JSON is recorded and read by the Compose core test RecordedFlowTest,
 # since Compose has no driver of its own. The Swift part is macOS only; nothing is drawn on screen.
 set -euo pipefail
+. "$(dirname "${BASH_SOURCE[0]}")/../lib/e2e.sh"
 cd "$(git rev-parse --show-toplevel)"
 [ "$(uname)" = Darwin ] && [ -z "${MASON_SKIP_SWIFT:-}" ] && command -v swift >/dev/null \
   || { echo "s1782 SKIP: needs macOS and Swift"; exit 0; }
@@ -116,7 +117,7 @@ TOML
   printf '[daemon]\nport = %s\n' "$dport" > "$root/c/daemon.toml"
   "$bin/masond" --data-dir "$root/d" --config-dir "$root/c" --max-concurrent 1 --heartbeat-ms 100 --sweep-ms 3600000 --owner "$owner" 2>>"$root/masond.log" &
   daemon=$!
-  until m status >/dev/null 2>&1; do kill -0 "$daemon" || { cat "$root/masond.log" >&2; exit 1; }; sleep 0.1; done
+  daemon_wait "$daemon" "$root/masond.log" m status || exit 1
   # A registered node (a fake one: the steps name it, nothing connects to it).
   python3 -I - "$root/d/store.db" <<'PY'
 import sqlite3, sys

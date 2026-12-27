@@ -150,7 +150,7 @@ billing = "subscription"
 TOML
 "$bin/masond" --port 0 --data-dir "$root/d" --config-dir "$root/c" --heartbeat-ms 100 --sweep-ms 3600000 --owner "$owner" 2>>"$root/masond.log" &
 daemon=$!
-until m status >/dev/null 2>&1; do kill -0 "$daemon" || { cat "$root/masond.log" >&2; exit 1; }; sleep 0.1; done
+daemon_wait "$daemon" "$root/masond.log" m status || exit 1
 
 echo "== 2. a custom step made entirely through the editor's API"
 m editor op '{"op":"insert_step","after":"develop","name":"stamp","type":"command","category":"developing","fields":{"command":"echo stamped > stamp.txt && git add -A && git -c user.name=t -c user.email=t@t commit -qm stamp"}}'

@@ -3,6 +3,7 @@
 # s1106 exit test: the content scan reports an added token and an added banned word, and its
 # output holds neither the token nor the list (decision 1095).
 set -euo pipefail
+. "$(dirname "${BASH_SOURCE[0]}")/../lib/e2e.sh"
 cd "$(dirname "$0")/../.."
 
 cargo build -q --features mason-daemon/test-config -p mason-daemon --bin masond

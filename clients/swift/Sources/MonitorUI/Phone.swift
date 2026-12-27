@@ -36,6 +36,7 @@ public struct PhoneRootView: View {
                 stack
             }
         }
+        .rootDialogs(model)
         .environment(\.theme, theme)
         .environment(\.features, .phone)
         .foregroundStyle(theme.text)

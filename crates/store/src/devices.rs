@@ -70,6 +70,14 @@ impl Store {
         })
     }
 
+    /// Whether this device exists and is not revoked.
+    pub fn device_is_live(&self, id: u64) -> Result<bool, StoreError> {
+        self.read(move |c| {
+            let mut st = c.prepare("SELECT 1 FROM devices WHERE id = ?1 AND revoked_at IS NULL")?;
+            st.exists(params![id as i64])
+        })
+    }
+
     pub fn touch_device(&self, id: u64, now: u64) -> Result<(), StoreError> {
         self.write(move |c| {
             c.execute(
