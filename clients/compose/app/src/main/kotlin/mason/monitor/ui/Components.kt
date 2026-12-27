@@ -1,6 +1,7 @@
 // SPDX-License-Identifier: GPL-3.0-or-later
 package mason.monitor.ui
 
+import androidx.compose.animation.animateColorAsState
 import androidx.compose.foundation.BorderStroke
 import androidx.compose.foundation.Canvas
 import androidx.compose.foundation.ExperimentalFoundationApi
@@ -215,27 +216,41 @@ fun ProgressDetail(model: MonitorModel, cell: ProgressCell) {
 
 @Composable
 fun Cell(state: CellState, tint: Color, border: Color, modifier: Modifier = Modifier, fill: CellFill = CellFill.Outline) {
+    val grown = rememberGrowing(when {
+        state == CellState.FILLED -> 1f
+        state != CellState.PART -> 0f
+        fill is CellFill.Proportional -> fill.fraction
+        fill is CellFill.Typical -> fill.fraction
+        else -> 0f
+    })
+    val motion = LocalMotion.current
+    // To amber and back; keyed so that a change of theme does not blend.
+    val blended = if (motion.normal == 0) null else key(LocalTheme.current.dark) {
+        animateColorAsState(tint, motion.normalSpec(), label = "cell-tint")
+    }
     Canvas(modifier) {
+        val shade = blended?.value ?: tint
+        val fraction = grown()
         val r = CornerRadius(2.dp.toPx())
         val stroke = Stroke(width = 1.dp.toPx())
-        when (state) {
-            CellState.FILLED -> drawRoundRect(tint, cornerRadius = r)
-            CellState.PART -> {
-                drawRoundRect(tint, cornerRadius = r, style = stroke)
-                val clip = Path().apply { addRoundRect(androidx.compose.ui.geometry.RoundRect(0f, 0f, size.width, size.height, r)) }
-                when (fill) {
-                    is CellFill.Proportional -> clipPath(clip) { drawRect(tint, size = Size(size.width * fill.fraction, size.height)) }
-                    // Lighter than a real count: this is the typical figure, not a measured one.
-                    is CellFill.Typical -> clipPath(clip) { drawRect(tint.copy(alpha = 0.4f), size = Size(size.width * fill.fraction, size.height)) }
-                    CellFill.Outline -> {}
+        fun outline() = Path().apply { addRoundRect(androidx.compose.ui.geometry.RoundRect(0f, 0f, size.width, size.height, r)) }
+        when {
+            state == CellState.FILLED && fraction >= 1f -> drawRoundRect(shade, cornerRadius = r)
+            // A cell on its way to filled is drawn like a running one.
+            state == CellState.PART || state == CellState.FILLED -> {
+                drawRoundRect(shade, cornerRadius = r, style = stroke)
+                // Lighter than a real count for a typical total: that is not a measured one.
+                val color = if (state == CellState.PART && fill is CellFill.Typical) shade.copy(alpha = 0.4f) else shade
+                if (state == CellState.FILLED || fill != CellFill.Outline) {
+                    clipPath(outline()) { drawRect(color, size = Size(size.width * fraction, size.height)) }
                 }
             }
-            CellState.HATCHED -> {
-                drawRoundRect(tint, cornerRadius = r, style = stroke)
-                clipPath(Path().apply { addRoundRect(androidx.compose.ui.geometry.RoundRect(0f, 0f, size.width, size.height, r)) }) {
+            state == CellState.HATCHED -> {
+                drawRoundRect(shade, cornerRadius = r, style = stroke)
+                clipPath(outline()) {
                     var x = -size.height
                     while (x < size.width) {
-                        drawLine(tint, Offset(x, size.height), Offset(x + size.height, 0f), strokeWidth = 1.dp.toPx())
+                        drawLine(shade, Offset(x, size.height), Offset(x + size.height, 0f), strokeWidth = 1.dp.toPx())
                         x += 4.dp.toPx()
                     }
                 }

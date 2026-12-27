@@ -123,7 +123,8 @@ internal fun TaskCard(
                     Text(c.countText, style = theme.small(color = theme.background), maxLines = 1, overflow = TextOverflow.Ellipsis,
                         modifier = Modifier.padding(horizontal = (TaskCardLayout.LEFT_PAD * zoom).dp).height((TaskCardLayout.COUNT_LINE * zoom).dp).testTag("graph:card:$id:count"))
                 }
-                if (segments.isNotEmpty()) GraphProgressBar(segments, theme.background, id)
+                // Keyed like the list the cells come from: another task, project or connection shows its value at once.
+                if (segments.isNotEmpty()) key(id, model?.sidebarFrom, model?.sidebarProject) { GraphProgressBar(segments, theme.background, id) }
                 else Spacer(Modifier.height((TaskCardLayout.barBlock(false) * zoom).dp))
             }
             if (badge != null) {
