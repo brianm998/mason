@@ -229,6 +229,22 @@ fn a_suite_that_reaches_the_network_on_its_second_run_is_green() {
 }
 
 #[test]
+fn a_bad_certificate_while_fetching_packages_blames_no_task() {
+    let (_s, d, t, runs) = step_world(
+        "if [ \"$(wc -l < $RUNS)\" -lt 2 ]; then\ncat <<'EOF'\n\
+         Fetching https://github.com/groue/Semaphore.git\n\
+         error: Failed to clone repository https://github.com/groue/Semaphore.git:\n    \
+         Cloning into bare repository '/tmp/repositories/Semaphore'...\n    \
+         fatal: unable to access 'https://github.com/groue/Semaphore.git/': SSL: no alternative \
+         certificate subject name matches target host name 'github.com'\n\
+         EOF\nexit 1\nfi\necho '1..1'\necho 'ok 1 - fetched'\n",
+    );
+    wait_state(&d, t, State::Landed, 120);
+    assert_eq!(count(&runs), 2);
+    assert_eq!(steps_run(&d, t), vec!["develop", "test", "land"]);
+}
+
+#[test]
 fn a_failing_test_beside_a_network_message_is_still_a_red_round() {
     // The test fails only with the task's file in the tree: it passes at the base.
     let (_s, d, t, _runs) = step_world(
