@@ -300,6 +300,10 @@ fn a_verified_batch_whose_base_moves_on_a_file_it_touches_is_built_not_tested_ag
     std::fs::remove_file(&gate).unwrap();
     wait_for("the batch to land", 240, || w.landed(t));
     assert!(w.on_main("a/x.txt") && w.on_main("a/other.txt"));
+    // The owed suite is not an owner's skip: no run of it is queued on the new tip. The note
+    // is written before any member has its verdict.
+    let n = notes(&w);
+    assert!(!n.contains("untested check"), "{n}");
     let runs = std::fs::read_to_string(&log).unwrap();
     let count = |what: &str| runs.lines().filter(|l| *l == what).count();
     assert_eq!(count("check alpha"), 1, "the suite ran again:\n{runs}");

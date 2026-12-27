@@ -447,6 +447,14 @@ pub const OWED_TO_FULL_TEST: &str = "Owed to the full test: ";
 /// nothing about it and [`batch_whole_proof`] must not settle it.
 pub const MOVED_BASE_DEBT: &str = "the base moved while ";
 
+/// Whether a debt's `reason` is that of a suite left unrun because the base moved.
+pub fn is_moved_base_debt(reason: &str) -> bool {
+    reason
+        .strip_prefix(OWED_TO_FULL_TEST)
+        .unwrap_or(reason)
+        .starts_with(MOVED_BASE_DEBT)
+}
+
 /// Landing did not run `scopes` again for `tasks` (the base moved under a verified batch: build
 /// and lint ran on the folded tree, the suites did not). Each is owed like a skipped suite. When
 /// the project has a full-test schedule (`scheduled`) the scheduled run pays it; without one the
