@@ -6,7 +6,7 @@
 use crate::protocol::{self, Frame, ProtoError};
 use crate::registry::{self, ExitRecord};
 use mason_platform::net::UnixStream;
-use std::fs::{self, OpenOptions};
+use std::fs::{self, File, OpenOptions};
 use std::io::{self, Read, Write};
 use std::path::Path;
 use std::time::Duration;
@@ -225,9 +225,56 @@ pub fn stop_or_reap(dir: &Path, grace_ms: u32, who: &str) -> bool {
     false
 }
 
+/// Is `received` a copy of the start of the output of the host in `host_dir`? A log that was
+/// never written is one; a host with no journal has nothing to compare it with, and counts too.
+fn copy_of_journal(host_dir: &Path, received: &Path) -> io::Result<bool> {
+    let open = |p: &Path| match File::open(p) {
+        Ok(f) => Ok(Some(f)),
+        Err(e) if e.kind() == io::ErrorKind::NotFound => Ok(None),
+        Err(e) => Err(e),
+    };
+    let (Some(mut log), Some(journal)) = (open(received)?, open(&host_dir.join("journal"))?) else {
+        return Ok(true);
+    };
+    let mut ours = vec![0u8; protocol::DATA_CHUNK];
+    let mut theirs = vec![0u8; protocol::DATA_CHUNK];
+    let mut at = 0u64;
+    loop {
+        let n = log.read(&mut ours)?;
+        if n == 0 {
+            return Ok(true);
+        }
+        match mason_platform::fs::read_exact_at(&journal, &mut theirs[..n], at) {
+            Ok(()) if ours[..n] == theirs[..n] => at += n as u64,
+            Ok(()) => return Ok(false),
+            Err(e) if e.kind() == io::ErrorKind::UnexpectedEof => return Ok(false),
+            Err(e) => return Err(e),
+        }
+    }
+}
+
+/// Take away a `received` log, and its `exit_path`, that the host in `host_dir` did not write:
+/// an earlier run under the same name left it (on a node, on GitHub, or under a host since gone),
+/// and collecting from its length would be refused, or would join two runs' output. A log that
+/// this host's journal starts with is a collection to go on with, and is left alone. Says whether
+/// it removed one. A caller that reads the log before collecting calls this first.
+pub fn drop_foreign_log(host_dir: &Path, received: &Path, exit_path: &Path) -> io::Result<bool> {
+    if registry::HostInfo::read(host_dir).is_err() || copy_of_journal(host_dir, received)? {
+        return Ok(false);
+    }
+    for p in [exit_path, received] {
+        match fs::remove_file(p) {
+            Err(e) if e.kind() != io::ErrorKind::NotFound => return Err(e),
+            _ => {}
+        }
+    }
+    Ok(true)
+}
+
 /// Bring `received` up to date with the host's output and report how the
 /// child ended. Resumes from `received`'s current length, so it can be called
-/// again after the controller itself was killed at any point. Writes the exit
+/// again after the controller itself was killed at any point; a `received` that
+/// this host did not write is replaced ([`drop_foreign_log`]). Writes the exit
 /// status to `exit_path` once everything is in `received`.
 ///
 /// Uses the socket when the host is up, and the files on disk when it isn't.
@@ -263,6 +310,7 @@ pub fn collect_to_file_until(
     if stop.is_some_and(|stop| stop()) {
         return Err(ClientError::Detached);
     }
+    drop_foreign_log(host_dir, received, exit_path)?;
     let mut out = OpenOptions::new()
         .create(true)
         .append(true)
