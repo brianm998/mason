@@ -148,17 +148,18 @@ impl SuiteProbe for Probe {
     }
 }
 
-const NEW: &str = "2222222222222222222222222222222222222222";
-
-/// One finished run at `NEW`: `lint` green and `test` as given.
-struct Ci(&'static str);
+/// One finished run at `sha`: `lint` green and `test` as given.
+struct Ci {
+    test: &'static str,
+    sha: String,
+}
 
 impl Source for Ci {
     fn runs(&self, _: &str) -> Result<Vec<ActionsRun>, String> {
         Ok(vec![ActionsRun {
             id: 9,
             workflow: "CI".into(),
-            sha: NEW.into(),
+            sha: self.sha.clone(),
             url: "https://github.com/o/r/actions/runs/9".into(),
             created_ms: 9000,
             conclusion: Some("success".into()),
@@ -173,7 +174,7 @@ impl Source for Ci {
             status: "completed".into(),
         };
         // A skipped matrix job keeps its bare id.
-        Ok(vec![job(90, "lint", "success"), job(91, "test", self.0)])
+        Ok(vec![job(90, "lint", "success"), job(91, "test", self.test)])
     }
     fn log_tail(&self, _: u64) -> Option<String> {
         None
@@ -196,6 +197,16 @@ fn a_hold_whose_ci_jobs_are_skipped_on_the_base_lifts_by_a_suite_run() {
     let (_, globs, ci_less) = parse_trailer_suites(&reason).unwrap();
     assert_eq!(globs, ["test (ubuntu-latest, *)"], "{reason}");
     assert!(ci_less.is_empty(), "{reason}");
+    // A base commit made on the one that was red.
+    let new = sh(
+        &w.s.repo,
+        &["commit-tree", "origin/main^{tree}", "-p", "origin/main", "-m", "moved"],
+    );
+    let new = new.trim();
+    let ci = |test| Ci {
+        test,
+        sha: new.into(),
+    };
     let probe = |green| Probe {
         green,
         asked: RefCell::new(vec![]),
@@ -203,15 +214,15 @@ fn a_hold_whose_ci_jobs_are_skipped_on_the_base_lifts_by_a_suite_run() {
 
     // A job that ran and failed is CI's answer: nothing is run.
     let p = probe(true);
-    assert!(lift_base_red_with(&w.d, pid(&w), &Ci("failure"), NEW, &p).is_none());
+    assert!(lift_base_red_with(&w.d, pid(&w), &ci("failure"), new, &p).is_none());
     assert!(p.asked.borrow().is_empty());
     let p = probe(false);
-    assert!(lift_base_red_with(&w.d, pid(&w), &Ci("skipped"), NEW, &p).is_none());
+    assert!(lift_base_red_with(&w.d, pid(&w), &ci("skipped"), new, &p).is_none());
     assert_eq!(p.asked.borrow().as_slice(), [vec!["integration".to_string()]]);
     assert!(held(&w), "red in the run: still held");
     let p = probe(true);
-    let note = lift_base_red_with(&w.d, pid(&w), &Ci("skipped"), NEW, &p).expect("lifted");
-    assert!(note.contains(NEW), "{note}");
+    let note = lift_base_red_with(&w.d, pid(&w), &ci("skipped"), new, &p).expect("lifted");
+    assert!(note.contains(new), "{note}");
     assert!(!held(&w));
     assert!(w.d.store.postland_holds().unwrap().is_empty());
 }
