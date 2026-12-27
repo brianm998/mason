@@ -123,14 +123,31 @@ else
   run_log=
 fi
 
-# Ends whatever is left of a script's process group: TERM, a short grace period, then KILL.
-# A leftover child (a daemon, a `sleep`) would otherwise hold the output pipe into `tee` and
-# stall the runner long after the script itself has ended.
+# The pids of process group $1 and of everything started under one of them, whatever group it
+# moved to (a test's own daemon). Read before a signal: once a parent is gone its children are init's.
+tree_pids() {
+  ps -A -o pid= -o ppid= -o pgid= 2>/dev/null | awk -v g="$1" -v me="$$" '
+    { ppid[$1] = $2; if ($3 == g) t[$1] = 1 }
+    END { do { more = 0; for (p in ppid) if (!(p in t) && (ppid[p] in t)) { t[p] = 1; more = 1 } } while (more)
+          for (p in t) if (p + 0 > 1 && p != me) print p }'
+}
+
+# Ends everything left of the script that leads process group $1: TERM, a short grace period, then
+# KILL. Only that group and what descends from it: no other script's, step's or person's processes.
 reap_group() {
-  local g=$1 n=0
-  kill -TERM -- "-$g" 2>/dev/null || return 0
-  while [ $n -lt 20 ] && kill -0 -- "-$g" 2>/dev/null; do sleep 0.1; n=$((n + 1)); done
-  kill -KILL -- "-$g" 2>/dev/null
+  local g=$1 n=0 pids p alive
+  kill -0 -- "-$g" 2>/dev/null || return 0
+  pids=$(tree_pids "$g")
+  kill -TERM -- "-$g" $pids 2>/dev/null
+  while [ $n -lt 20 ]; do
+    alive=
+    kill -0 -- "-$g" 2>/dev/null && alive=1
+    for p in $pids; do kill -0 "$p" 2>/dev/null && alive=1; done
+    [ -n "$alive" ] || return 0
+    sleep 0.1; n=$((n + 1))
+  done
+  pids="$pids $(tree_pids "$g")"
+  kill -KILL -- "-$g" $pids 2>/dev/null
   return 0
 }
 
@@ -140,12 +157,19 @@ start_group() {
   set -m
   "$@" </dev/null & pid=$!
   set +m
-  trap 'reap_group "$pid"; exit 130' INT TERM HUP
+  trap 'stop_script; exit 130' INT TERM HUP
+}
+
+# Ends the script in flight and its watcher. Reads run_limited's `pid` and `watcher`.
+stop_script() {
+  trap '' INT TERM HUP
+  reap_group "$pid"
+  if [ -n "${watcher:-}" ]; then pkill -P "$watcher" 2>/dev/null; kill "$watcher" 2>/dev/null; fi
 }
 
 # Runs one script under the limit. Returns 0 pass, 1 fail, 2 over the limit.
 run_limited() {
-  local s=$1 rc pid
+  local s=$1 rc pid watcher=
   if [ "$limit" -le 0 ] 2>/dev/null; then
     start_group bash "$s"; wait "$pid"; rc=$?; reap_group "$pid"
     [ $rc -eq 0 ] && return 0 || return 1
@@ -159,16 +183,17 @@ run_limited() {
     { [ $rc -eq 124 ] || [ $rc -eq 137 ]; } && return 2
     return 1
   fi
-  # No timeout(1) (macOS): a watcher kills the script and its children.
+  # No timeout(1) (macOS): a watcher ends the script and everything it started.
   local flag; flag=$(mktemp); rm -f "$flag"
   start_group bash "$s"
-  ( sleep "$limit"; if kill -0 "$pid" 2>/dev/null; then : > "$flag"; pkill -P "$pid" 2>/dev/null; kill "$pid" 2>/dev/null; fi ) </dev/null >/dev/null 2>&1 &
-  local watcher=$!
+  ( sleep "$limit"; if kill -0 "$pid" 2>/dev/null; then : > "$flag"; reap_group "$pid"; fi ) </dev/null >/dev/null 2>&1 &
+  watcher=$!
   wait "$pid"; rc=$?
   # Kill the watcher's sleep first: killing only the subshell orphans `sleep $limit`, which keeps
   # the stdout pipe into `tee` open until the limit passes (a 60-minute hang on macOS CI).
-  pkill -P "$watcher" 2>/dev/null
-  kill "$watcher" 2>/dev/null; wait "$watcher" 2>/dev/null
+  # A watcher that is ending the script is left to finish: it knows processes that are init's by now.
+  if [ ! -e "$flag" ]; then pkill -P "$watcher" 2>/dev/null; kill "$watcher" 2>/dev/null; fi
+  wait "$watcher" 2>/dev/null
   reap_group "$pid"
   if [ -e "$flag" ]; then rm -f "$flag"; return 2; fi
   [ $rc -eq 0 ] && return 0 || return 1
