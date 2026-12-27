@@ -8,7 +8,8 @@
 //!
 //! - (a) a struct's fields change while other code builds or destructures it without `..`
 //!   ([`against_sites`] for code already in a tree, [`between`] for another waiting task);
-//! - (b) a function's parameters change while another task adds a call to it;
+//! - (b) a function's parameters change while another task adds a call that can be to it
+//!   (same function: its `impl`, trait or module, not only its name; see `fns`);
 //! - (c) two tasks add the same field number to one proto message.
 //!
 //! The parse is textual: no macros, no `Self { .. }` literals, structs only (not enum variants),
@@ -17,6 +18,10 @@
 //! One such case is told apart: an unqualified literal in a file that declares its own struct of
 //! that name builds the local struct (a local item shadows a glob import, and a named import of
 //! the same name would not compile), so it is not a site of a struct changed in another file.
+
+mod fns;
+
+pub use fns::{Call, Changed, FileFacts, Owner, Qual};
 
 use crate::git;
 use crate::proc;
@@ -58,10 +63,16 @@ pub struct Site {
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
 pub struct Symbols {
     pub structs: BTreeMap<String, FieldChange>,
-    /// Functions whose parameter list changed.
+    /// The names of the functions whose parameter list changed.
     pub fns: BTreeSet<String>,
-    /// Functions called on added lines, with up to a few `path:line` places.
-    pub calls: BTreeMap<String, Vec<String>>,
+    /// Those functions, each with what it belongs to.
+    pub changed: Vec<Changed>,
+    /// Calls on added lines, by name.
+    pub calls: BTreeMap<String, Vec<Call>>,
+    /// What each Rust file of the diff declares and imports.
+    pub files: BTreeMap<String, FileFacts>,
+    /// Other names that types and traits go by (`as`, `type`).
+    pub aliases: BTreeSet<(String, String)>,
     /// Struct literals and patterns on added lines.
     pub literals: Vec<Site>,
     /// `(message, field number)` the diff adds.
@@ -264,67 +275,6 @@ fn t_field(t: &str) -> Option<(String, &str)> {
     Some((id.to_string(), p[id.len()..].trim_start()))
 }
 
-/// Function name to the set of its normalized parameter lists, for every `fn name(` in `lines`.
-fn rust_fns(lines: &[&str]) -> BTreeMap<String, BTreeSet<String>> {
-    let mut out: BTreeMap<String, BTreeSet<String>> = BTreeMap::new();
-    for (i, raw) in lines.iter().enumerate() {
-        let l = code(raw);
-        let mut from = 0;
-        while let Some(p) = l[from..].find("fn ") {
-            let at = from + p;
-            from = at + 3;
-            if l[..at].chars().next_back().is_some_and(is_ident) {
-                continue;
-            }
-            let name = leading_ident(l[at + 3..].trim_start());
-            if name.is_empty() {
-                continue;
-            }
-            let Some(open) = l[at..].find('(') else {
-                continue;
-            };
-            let mut text = String::new();
-            let mut depth = 0i32;
-            let mut done = false;
-            let mut first = true;
-            for seg in lines.iter().skip(i).take(40) {
-                let seg = code(seg);
-                let seg = if first { &seg[at + open..] } else { seg };
-                first = false;
-                for c in seg.chars() {
-                    match c {
-                        '(' => {
-                            depth += 1;
-                            if depth == 1 {
-                                continue;
-                            }
-                        }
-                        ')' => {
-                            depth -= 1;
-                            if depth == 0 {
-                                done = true;
-                                break;
-                            }
-                        }
-                        _ => {}
-                    }
-                    if !c.is_whitespace() {
-                        text.push(c);
-                    }
-                }
-                if done {
-                    break;
-                }
-            }
-            if done {
-                let text = text.trim_end_matches(',').to_string();
-                out.entry(name.to_string()).or_default().insert(text);
-            }
-        }
-    }
-    out
-}
-
 const NOT_A_LITERAL: [&str; 9] = [
     "struct", "enum", "impl", "for", "trait", "union", "mod", "dyn", "where",
 ];
@@ -366,6 +316,8 @@ fn strip_path(before: &str) -> &str {
 #[derive(Clone, Copy)]
 enum Str {
     Code,
+    /// A `/* */` comment.
+    Comment,
     Plain,
     /// A raw string with this many `#`.
     Raw(usize),
@@ -380,8 +332,23 @@ fn blank_strings(line: &str, st: &mut Str) -> String {
     while i < cs.len() {
         let c = cs[i];
         match *st {
+            Str::Comment => {
+                if c == '*' && cs.get(i + 1) == Some(&'/') {
+                    *st = Str::Code;
+                    out.push_str("  ");
+                    i += 1;
+                } else {
+                    out.push(' ');
+                }
+            }
             Str::Code => {
-                if c == '"' {
+                if c == '/' && cs.get(i + 1) == Some(&'/') {
+                    break;
+                } else if c == '/' && cs.get(i + 1) == Some(&'*') {
+                    *st = Str::Comment;
+                    out.push_str("  ");
+                    i += 1;
+                } else if c == '"' {
                     // A raw string starts with `r`, `br` and `#`s before the quote.
                     let mut h = 0;
                     let mut j = out.chars().count();
@@ -719,37 +686,6 @@ fn describe(name: &str, change: &FieldChange) -> String {
     }
 }
 
-/// Is the call a keyword or std noise no task would change the parameters of on purpose? No:
-/// every name counts, but the common keywords that take `(` are not calls.
-const NOT_CALLS: [&str; 12] = [
-    "if", "while", "match", "for", "return", "in", "loop", "fn", "Some", "Ok", "Err", "None",
-];
-
-fn calls_in(line: &str, out: &mut Vec<String>) {
-    let l = code(line);
-    let b = l.as_bytes();
-    let mut i = 0;
-    while i < b.len() {
-        if !((b[i] as char).is_ascii_alphabetic() || b[i] == b'_')
-            || (i > 0 && is_ident(b[i - 1] as char))
-        {
-            i += 1;
-            continue;
-        }
-        let mut j = i;
-        while j < b.len() && is_ident(b[j] as char) {
-            j += 1;
-        }
-        let name = &l[i..j];
-        let is_call = b.get(j) == Some(&b'(');
-        let is_def = l[..i].trim_end().ends_with("fn");
-        if is_call && !is_def && !NOT_CALLS.contains(&name) {
-            out.push(name.to_string());
-        }
-        i = j;
-    }
-}
-
 // ---- proto ----
 
 /// Message name to its field numbers, for the messages in `lines`. A `oneof` counts for its
@@ -858,23 +794,28 @@ impl Symbols {
         }
         self.structs
             .retain(|_, c| !c.added.is_empty() || !c.removed.is_empty());
-        let (of, nf) = (rust_fns(old), rust_fns(new_text));
-        for (name, params) in &nf {
-            if of.get(name).is_some_and(|o| o != params) {
-                self.fns.insert(name.clone());
-            }
+        let (before, after) = (fns::Scopes::new(old), fns::Scopes::new(new_text));
+        for f in fns::changed(path, &before, &after) {
+            self.fns.insert(f.name.clone());
+            self.changed.push(f);
         }
-        for (line, added, l) in new {
+        let facts = fns::file_facts(new, &after);
+        let have = self.files.entry(path.to_string()).or_default();
+        have.structs.extend(facts.structs);
+        have.uses.extend(facts.uses);
+        have.generics.extend(facts.generics);
+        self.aliases.extend(fns::aliases(new_text));
+        for (i, (line, added, l)) in new.iter().enumerate() {
             if !added {
                 continue;
             }
-            let mut names = vec![];
-            calls_in(l, &mut names);
-            for n in names {
-                let at = self.calls.entry(n).or_default();
-                if at.len() < 3 {
-                    at.push(format!("{path}:{line}"));
-                }
+            for (name, qual, col) in fns::calls_in(l) {
+                self.calls.entry(name).or_default().push(Call {
+                    path: path.to_string(),
+                    line: *line,
+                    qual,
+                    within: after.self_type(i, col),
+                });
             }
         }
         self.literals.extend(
@@ -1073,23 +1014,40 @@ fn resolve(site: &Site, change: &FieldChange, reexports: &BTreeSet<String>) -> O
     Some(true)
 }
 
+/// (b): the calls `y` adds that can be to a function whose parameters `x` changes.
+fn against_calls(x: &Symbols, y: &Symbols) -> Vec<Finding> {
+    let aliases: BTreeSet<(String, String)> = x.aliases.union(&y.aliases).cloned().collect();
+    let none = FileFacts::default();
+    let mut found: BTreeMap<String, Vec<String>> = BTreeMap::new();
+    for f in &x.changed {
+        for c in y.calls.get(&f.name).into_iter().flatten() {
+            let facts = y.files.get(&c.path).unwrap_or(&none);
+            if !fns::reaches(f, c, facts, &aliases) {
+                continue;
+            }
+            let at = found.entry(f.label()).or_default();
+            let line = format!("`{}:{}` adds a call to it", c.path, c.line);
+            if at.len() < 3 && !at.contains(&line) {
+                at.push(line);
+            }
+        }
+    }
+    found
+        .into_iter()
+        .map(|(f, evidence)| Finding {
+            kind: Kind::Params,
+            summary: format!("changes the parameters of `{f}`"),
+            evidence,
+        })
+        .collect()
+}
+
 /// Semantic overlaps of two waiting tasks, either way round.
 pub fn between(a: &Symbols, b: &Symbols) -> Vec<Finding> {
     let mut out = vec![];
     for (x, y) in [(a, b), (b, a)] {
         out.extend(against_sites(x, &y.literals));
-        for f in &x.fns {
-            if let Some(at) = y.calls.get(f) {
-                out.push(Finding {
-                    kind: Kind::Params,
-                    summary: format!("changes the parameters of `{f}`"),
-                    evidence: at
-                        .iter()
-                        .map(|p| format!("`{p}` adds a call to it"))
-                        .collect(),
-                });
-            }
-        }
+        out.extend(against_calls(x, y));
     }
     for (msg, n) in a.proto.intersection(&b.proto) {
         out.push(Finding {
@@ -1161,7 +1119,75 @@ pub fn symbols_of(repo: &Path, tip: &str, head: &str) -> Option<Symbols> {
         ],
     )
     .ok()?;
-    Some(Symbols::from_diff(&out))
+    let mut sym = Symbols::from_diff(&out);
+    other_names(repo, head, &mut sym);
+    shared_test_files(repo, head, &mut sym);
+    Some(sym)
+}
+
+/// Other names, anywhere in `head`'s tree, of the types and traits whose functions changed.
+fn other_names(repo: &Path, head: &str, sym: &mut Symbols) {
+    let mut names = BTreeSet::new();
+    for f in &sym.changed {
+        if let Owner::Type { name, of } = &f.owner {
+            names.insert(name.clone());
+            names.extend(of.clone());
+        }
+    }
+    if names.is_empty() {
+        return;
+    }
+    let any = names.into_iter().collect::<Vec<_>>().join("|");
+    let as_ = format!("({any})[[:space:]]+as[[:space:]]");
+    let ty = format!("type[[:space:]].*=.*({any})");
+    let args = [
+        "grep", "-h", "-E", "-e", &as_, "-e", &ty, head, "--", "*.rs",
+    ];
+    // No match is an error to `git grep`.
+    if let Ok(found) = git::run(repo, &args) {
+        sym.aliases
+            .extend(fns::aliases(&found.lines().collect::<Vec<_>>()));
+    }
+}
+
+/// Marks the changed functions of a `tests/` file that a file outside that directory
+/// includes with `#[path]`.
+fn shared_test_files(repo: &Path, head: &str, sym: &mut Symbols) {
+    for f in &mut sym.changed {
+        let Some(i) = f.path.find("/tests/") else {
+            continue;
+        };
+        let name = f.path.rsplit('/').next().unwrap_or(&f.path);
+        let pattern = format!("#\\[path[[:space:]]*=[[:space:]]*\"[^\"]*{name}\"");
+        let Ok(found) = git::run(repo, &["grep", "-E", &pattern, head, "--", "*.rs"]) else {
+            continue;
+        };
+        let (prefix, tree) = (format!("{head}:"), &f.path[..i + 7]);
+        f.shared = found.lines().any(|l| {
+            let l = l.strip_prefix(&prefix).unwrap_or(l);
+            let Some((from, rest)) = l.split_once(':') else {
+                return false;
+            };
+            let to = rest.split('"').nth(1).unwrap_or_default();
+            !from.starts_with(tree) && joined(from, to) == f.path
+        });
+    }
+}
+
+/// `to`, relative to the directory of the file `from`.
+fn joined(from: &str, to: &str) -> String {
+    let mut parts: Vec<&str> = from.split('/').collect();
+    parts.pop();
+    for p in to.split('/') {
+        match p {
+            "." => {}
+            ".." => {
+                parts.pop();
+            }
+            p => parts.push(p),
+        }
+    }
+    parts.join("/")
 }
 
 /// The semantic overlaps of `head`'s change with the code of `tip` (a trial merge of the two):
