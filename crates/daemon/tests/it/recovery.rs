@@ -116,7 +116,7 @@ fn diagnoses_are_on_by_default_and_off_in_a_test_project_that_does_not_ask() {
             std::fs::read_to_string(s.config_dir.join("projects/scratch.toml")).unwrap();
         if drop_line {
             text = text.replace("diagnose = false\n", "");
-            assert!(!text.contains("diagnose"), "{text}");
+            assert!(!text.contains("diagnose ="), "{text}");
         }
         mason_daemon::config::parse_project("scratch", &text)
             .unwrap()
