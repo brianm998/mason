@@ -39,6 +39,15 @@ class PhoneHomeTest {
         assertTrue(home.indexOf("Heading(\"Stages\")") < home.indexOf("MiniTaskGraph(model, open)\n    home.queue_hold"))
     }
 
+    /** #3985: Android unit tests draw nothing, so this reads which button the task page composes. */
+    @Test fun theTaskPageAsksBeforeLandNow() {
+        val actions = src.substringAfter("private fun TaskActions").substringBefore("private fun DecisionCardView")
+        assertTrue("LandNowButton(model, LandNowTarget.Task(row.id)" in actions)
+        assertFalse("model.landNow(" in actions)
+        val button = src.substringAfter("private fun LandNowButton").substringBefore("private fun LandingPage")
+        assertTrue("model.askLandNow(target)" in button && "model.confirmLandNow()" in button)
+    }
+
     @Test fun aHostCardPerTaskAndIdleWithNone() {
         val run = HostRun(kind = "agent", name = "develop", task = TaskRow(id = 7, key = "mason #7", title = "T"))
         val busy = HostView(kind = "node", name = "marmot", runs = listOf(run))
