@@ -1,3 +1,4 @@
+<!-- SPDX-License-Identifier: GPL-3.0-or-later -->
 # 3938: a test step keeps its exit-script rerun verdicts across a restart (#4146)
 
 - A verdict (pass or fail) counts only for the same pass of the step's reruns, the same tree and
