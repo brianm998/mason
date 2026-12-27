@@ -1452,6 +1452,11 @@ class MonitorCoreTest {
         m.apply(p.copy(log = (0 until 60).map { "l$it" }), local = 1_000_000)
         assertEquals(40, m.liveLog.size)
         assertEquals("l59", m.liveLog.last())
+        // A waiting step's push keeps the wait's words, so the view that follows changes nothing.
+        val waiting = c.copy(state = CellState.HATCHED, label = "Waiting for compile slot")
+        m.apply(p.copy(progress = waiting), local = 1_000_000)
+        assertEquals(waiting, m.sidebar!!.sections[0].rows[0].progress.first())
+        assertEquals(waiting, m.taskDetail!!.row!!.progress.first())
     }
 
     @Test fun framesAreDecodedOffTheUiThreadAndAppliedOnIt() {

@@ -1124,7 +1124,7 @@ pub fn execute(
     let mut failed = 0u32;
     let mut said = false;
     // A cell: a try ends the wait as soon as a node has the job.
-    let waiting = std::cell::RefCell::new(Waiting::new(d, &spec.id));
+    let waiting = std::cell::RefCell::new(Waiting::new(d, &spec.id, &spec.suite));
     // Refusals of a full node, which only slow the tries down.
     let mut fulls = 0u32;
     // How long to leave the nodes alone after an attempt that gave nothing.
@@ -1227,22 +1227,24 @@ struct Waiting<'a> {
     d: &'a Arc<Daemon>,
     id: String,
     task: Option<mason_core::TaskId>,
-    on: bool,
+    suite: String,
+    on: Option<crate::stepwait::Waiting>,
 }
 
 impl<'a> Waiting<'a> {
-    fn new(d: &'a Arc<Daemon>, id: &str) -> Self {
+    fn new(d: &'a Arc<Daemon>, id: &str, suite: &str) -> Self {
         Waiting {
             d,
             id: id.to_string(),
             task: crate::nodewait::task_of_run(id).map(mason_core::TaskId),
-            on: false,
+            suite: suite.to_string(),
+            on: None,
         }
     }
 
     fn start(&mut self, why: &crate::nodewait::Why) {
         crate::nodewait::set_waiting(&self.id, Some((why.clone(), now_ms())));
-        if self.on {
+        if self.on.is_some() {
             return;
         }
         if let Some(task) = self.task {
@@ -1268,25 +1270,18 @@ impl<'a> Waiting<'a> {
             } else {
                 text
             };
-            self.on = self
-                .d
-                .emit(mason_core::EventKind::WaitStarted {
-                    task,
-                    on: text,
-                    class: Some("environment".into()),
-                })
-                .is_ok();
+            if let Some(run) = self.d.world().ok().and_then(|w| w.open_run(task)) {
+                let mut wait = crate::stepwait::Waiting::new(self.d, task, run, Some(&self.suite));
+                wait.say(text, Some("environment".into()));
+                self.on = Some(wait);
+            }
         }
     }
 
     fn end(&mut self) {
         crate::nodewait::set_waiting(&self.id, None);
-        if self.on {
-            if let Some(task) = self.task {
-                let _ = self.d.emit(mason_core::EventKind::WaitEnded { task });
-            }
-            self.on = false;
-        }
+        // Dropping the wait ends it.
+        self.on = None;
     }
 }
 

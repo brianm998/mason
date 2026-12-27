@@ -157,6 +157,75 @@ struct Bulk {
 
 type LogCache = std::collections::HashMap<u64, (Vec<crate::http::LogStamp>, String)>;
 
+/// The state and label of a task's current step, for the view and the live push alike.
+pub(crate) fn step_cell(
+    activity: &Activity,
+    own_command: Option<String>,
+    why: impl FnOnce() -> String,
+) -> (CellState, String) {
+    match activity {
+        Activity::Waiting(_) | Activity::Held(_) => (CellState::Hatched, why()),
+        _ => match own_command {
+            Some(sentence) => (CellState::Hatched, sentence),
+            None => (CellState::Part, "running".to_string()),
+        },
+    }
+}
+
+/// The words of what a task waits on that are read from the daemon, not from the task itself,
+/// with what kind of wait it is (see `Ctx::why_waiting_kind`).
+fn step_wait_words(
+    d: &Daemon,
+    task: TaskId,
+    wait_view: &crate::waitview::WaitsView,
+    waits: &std::collections::BTreeMap<TaskId, String>,
+    red: impl FnOnce() -> Option<String>,
+    now: u64,
+) -> Option<(String, &'static str)> {
+    // A session waiting at a provider limit says so, with when it should pass (task 1645).
+    if let Some(l) = crate::moves::line(d, task.0) {
+        return Some((l, "resource"));
+    }
+    if let Some((_, sentence)) = d.own_command_wait(task) {
+        return Some((sentence, "other"));
+    }
+    // The sentence comes with the structured wait, from the same plan.
+    if let Some(i) = wait_view.tasks.get(&task.0) {
+        let line = crate::nodewait::line_for(d, i, now).unwrap_or_else(|| i.sentence.clone());
+        return Some((line, "resource"));
+    }
+    if let Some(w) = waits.get(&task) {
+        return Some((w.clone(), "resource"));
+    }
+    red().map(|s| (s, "other"))
+}
+
+/// [`step_cell`] for a live push of `step`, without building a view. `None` when `step` is
+/// not the task's current one.
+pub(crate) fn pushed_step(d: &Daemon, task: TaskId, step: &str) -> Option<(CellState, String)> {
+    let w = d.world().ok()?;
+    let t = w.tasks.get(&task)?;
+    if !t.state.is_step() || t.step != step {
+        return None;
+    }
+    let own = d.own_command_wait(task).map(|x| x.1);
+    Some(step_cell(&t.activity, own, || {
+        let now = now_ms();
+        let red = || {
+            let held = crate::redwatch::held(d, &w, now);
+            held.get(&task.0).map(crate::redwatch::held_sentence)
+        };
+        let (view, waits) = (d.broker.wait_view(), d.broker.waits_snapshot());
+        match step_wait_words(d, task, &view, &waits, red, now) {
+            Some((line, _)) => line,
+            None => match &t.activity {
+                Activity::Waiting(WaitReason::On(on)) => on.clone(),
+                _ => String::new(),
+            },
+        }
+    }))
+}
+
 /// Most rows a history section (landed, canceled, failed...) sends. `count`
 /// stays the true total; a task past the cap still opens by id.
 pub const HISTORY_ROW_CAP: usize = 500;
@@ -815,26 +884,10 @@ impl<'a> Ctx<'a> {
     /// owner, or held only by `--after` blockers): one call, so the words and the kind agree.
     pub(crate) fn why_waiting_kind(&self, t: &Task) -> (String, Option<TaskId>, &'static str) {
         let plain = |s: String, k: &'static str| (s, None, k);
-        // A session waiting at a provider limit says so, with when it should pass (task 1645).
-        if let Some(l) = crate::moves::line(self.d, t.id.0) {
-            return plain(l, "resource");
-        }
-        if let Some(i) = self.own_command(t) {
-            return plain(i.sentence, "other");
-        }
-        // The sentence comes with the structured wait, from the same plan.
-        if let Some(i) = self.wait_view.tasks.get(&t.id.0) {
-            return plain(
-                crate::nodewait::line_for(self.d, i, self.now)
-                    .unwrap_or_else(|| i.sentence.clone()),
-                "resource",
-            );
-        }
-        if let Some(w) = self.waits.get(&t.id) {
-            return plain(w.clone(), "resource");
-        }
-        if let Some(i) = self.red_wait(t) {
-            return plain(i.sentence, "other");
+        let red = || self.red_wait(t).map(|i| i.sentence);
+        let (view, waits) = (&self.wait_view, &self.waits);
+        if let Some((line, kind)) = step_wait_words(self.d, t.id, view, waits, red, self.now) {
+            return plain(line, kind);
         }
         if t.state == State::Proposed && !t.blockers.is_empty() {
             return plain(
@@ -914,23 +967,16 @@ impl<'a> Ctx<'a> {
                     .any(|r| r.name == s.name && r.outcome == Some(StepOutcome::Succeeded));
                 let current = t.state.is_step() && t.step == s.name;
                 let (state, label) = if current {
-                    match &t.activity {
-                        Activity::Waiting(_) | Activity::Held(_) => {
-                            (CellState::Hatched, self.why_waiting(t))
-                        }
-                        _ => match self.own_command(t) {
-                            Some(i) => (CellState::Hatched, i.sentence),
-                            None => (CellState::Part, "running".to_string()),
-                        },
-                    }
+                    let own = self.own_command(t).map(|i| i.sentence);
+                    step_cell(&t.activity, own, || self.why_waiting(t))
                 } else if done {
                     (CellState::Filled, String::new())
                 } else {
                     (CellState::Empty, String::new())
                 };
-                // A running step carries its live record: what it has counted, the
-                // output so far and when it last moved.
-                if current && state == CellState::Part {
+                // The current step carries its live record, running or waiting: what it has
+                // counted, the output so far and when it last moved.
+                if current {
                     if let Some(p) = live.iter().rev().find(|p| p.step == s.name) {
                         return crate::progress::cell_of(p, state, &label);
                     }
