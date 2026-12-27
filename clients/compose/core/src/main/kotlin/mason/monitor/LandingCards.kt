@@ -63,6 +63,9 @@ object LandingCards {
     /** The card header's "not forming: held for the masond update (since 18:48)", or null when no drain holds the project. Shown whatever else holds it. */
     fun drainHold(c: ProjectLanding): String? = c.drain_hold.ifEmpty { null }
 
+    /** "develop red at 0123456789: 2 tests (fix #7, #9)" (#3572), or null when nothing is known red. */
+    fun developRed(c: ProjectLanding): String? = c.develop_red.ifEmpty { null }
+
     /** The page line about a drain holding landing, or null when none runs. */
     fun drainLine(v: LandingView): String? = v.drain.ifEmpty { null }
 

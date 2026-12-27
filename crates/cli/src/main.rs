@@ -20,6 +20,7 @@
 //! mason task land-now <id> | force <id> [--reason R]
 //! mason landing abandon <batch> --reason R
 //! mason landing --conflicts
+//! mason landing --verbose
 //! mason landing lift-post-land --project P --reason R
 //! mason task open <id> [--anyway]
 //! mason approve-protected-always [--project P] --for 4h | --until-off | --off | --status
@@ -77,6 +78,7 @@ mod release;
 mod remote;
 mod remove;
 mod resources;
+mod schedule_run;
 mod service;
 mod submit;
 mod testing;
@@ -212,7 +214,7 @@ mason: command-line client for the MASON pipeline
                                       send-back rate per step by how full the agent's context got
   mason report [--days N] [--project P]   throughput, send-backs, waits, interventions, diagnosis causes, host losses, flakes, debts
   mason digest [--days N] [--project P]   landed, interventions, time by state, skips, forced landings (recorded data only)
-  mason schedule list | run <name> [--force]    recurring jobs (introspect, review, <project>/<schedule>); run one now (a full test follows the record unless --force)
+  mason schedule list | run <name> [--force]    recurring jobs (introspect, review, <project>/<schedule>); run one now and follow it (a full test follows the record unless --force)
   mason review [status | run]         the nightly pipeline review: its settings, last and next run; run one now
   mason review set [--enabled true|false] [--at HH:MM] [--every-days N] [--model M] [--effort E] [--max-proposals N]
   mason triage list | review <id> (--agree | --disagree)   triage's audited answers and the command's suggestions
@@ -341,6 +343,7 @@ mason: command-line client for the MASON pipeline
   mason release cleanup <project> [--train T] [--yes]   list the superseded drafts and, after you confirm, delete them from GitHub (owner only; never runs on its own)
   mason usage [--account A] [--json]  each provider account: limit windows, overage, tokens and cost
   mason landing                       batches, phases, freezes, and the landing queue (with each waiting task's conflicts and each batch's plan)
+  mason landing --verbose             also each test known red on the base, with its first base and fix
   mason landing --conflicts           the whole conflict graph of the waiting tasks: pairs, files, kind
   mason landing abandon <batch> --reason R   stop a running batch and queue its tasks again (owner only; no strike, debt or send-back)
   mason self                          MASON on its own repository: limits, and changes held for you
@@ -3274,7 +3277,7 @@ fn main() {
                     }
                     for s in r["schedules"].as_array().cloned().unwrap_or_default() {
                         println!(
-                            "{:<28} {:<12} every {:<10} runs {:<4} {}{}",
+                            "{:<28} {:<12} every {:<10} runs {:<4} {}{}{}",
                             s["name"].as_str().unwrap_or("?"),
                             s["kind"].as_str().unwrap_or("?"),
                             every_text(s["every_ms"].as_u64().unwrap_or(0)),
@@ -3288,7 +3291,10 @@ fn main() {
                                     })
                             } else {
                                 String::new()
-                            }
+                            },
+                            s["running_for_ms"]
+                                .as_u64()
+                                .map_or(String::new(), |ms| format!(" [running {}]", ms_text(ms)))
                         );
                         if let Some(line) = s["full"]["line"].as_str() {
                             println!("    {line}");
@@ -3305,12 +3311,17 @@ fn main() {
                         .pos()
                         .unwrap_or_else(|| die("usage: mason schedule run <name> [--force]"));
                     finish(&a);
-                    let r = or_die(d.call(
-                        "POST",
-                        "/schedules/run",
-                        Some(&json!({"name": name, "force": force})),
-                    ));
-                    println!("{}", r["said"].as_str().unwrap_or(""));
+                    let code = schedule_run::run(
+                        &name,
+                        force,
+                        |method, path, body| d.call(method, path, body),
+                        std::thread::sleep,
+                        |line| println!("{line}"),
+                    )
+                    .unwrap_or_else(|e| die(&e.to_string()));
+                    if code != 0 {
+                        exit(code);
+                    }
                 }
                 _ => die("usage: mason schedule list | run <name> [--force]"),
             }
@@ -4178,6 +4189,7 @@ fn main() {
         "landing" => {
             let close = a.rest.iter().any(|x| x == "close-window");
             let conflicts = a.flag("--conflicts");
+            let verbose = a.flag("--verbose");
             if close {
                 // Owner only: stop waiting for the batch window; the next group forms now and
                 // lands the normal way (suites, no override, no debt).
@@ -4242,6 +4254,9 @@ fn main() {
                     println!("  warning: {}", w.as_str().unwrap_or("?"));
                 }
                 if let Some(l) = p["express"].as_str() {
+                    println!("  {l}");
+                }
+                for l in develop_red_lines(p, verbose) {
                     println!("  {l}");
                 }
 
@@ -7393,6 +7408,35 @@ fn conflict_graph_lines(p: &Value) -> Vec<String> {
     out
 }
 
+/// The project's known red set on its base (#3572): one line, and with `--verbose` each test
+/// with the base it was first seen red at and its fix.
+fn develop_red_lines(p: &Value, verbose: bool) -> Vec<String> {
+    let red = &p["develop_red"];
+    let Some(line) = red["line"].as_str() else {
+        return vec![];
+    };
+    let mut out = vec![line.to_string()];
+    for t in red["tests"]
+        .as_array()
+        .into_iter()
+        .flatten()
+        .filter(|_| verbose)
+    {
+        let first = t["first_base"].as_str().unwrap_or("");
+        let first = match first.get(..10).unwrap_or(first) {
+            "" => "not recorded",
+            f => f,
+        };
+        out.push(format!(
+            "  {} [{}]: first base {first}, fix: {}",
+            t["test"].as_str().unwrap_or("?"),
+            t["suite"].as_str().unwrap_or("?"),
+            t["fix"].as_str().unwrap_or("not tracked")
+        ));
+    }
+    out
+}
+
 fn landing_queue_eta_lines(p: &Value) -> Vec<String> {
     let mut out = vec![];
     for g in p["queue_eta"].as_array().into_iter().flatten() {
@@ -8296,6 +8340,21 @@ mod landing_progress_tests {
         assert!(line.ends_with(" min (usually 4 min)"), "{line}");
         let none = json!({"step_line": "step 2 of 9: merging", "step": {"entered_ms": 1}});
         assert!(!landing_step_line(&none).unwrap().contains("usually"));
+    }
+
+    #[test]
+    fn the_known_red_set_lists_its_tests_under_verbose() {
+        let p = serde_json::json!({"develop_red": {"line": "develop red at abc: 1 test (fix #3)",
+            "tests": [{"suite": "u", "test": "a::b", "first_base": "0123456789abcdef", "fix": "task #3"}]}});
+        assert_eq!(
+            develop_red_lines(&p, false),
+            vec!["develop red at abc: 1 test (fix #3)"]
+        );
+        assert_eq!(
+            develop_red_lines(&p, true)[1],
+            "  a::b [u]: first base 0123456789, fix: task #3"
+        );
+        assert!(develop_red_lines(&serde_json::json!({"develop_red": null}), true).is_empty());
     }
 
     #[test]

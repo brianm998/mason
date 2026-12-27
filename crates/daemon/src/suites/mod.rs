@@ -114,7 +114,20 @@ struct Who {
     own_files: Vec<String>,
     /// For a landing batch: where each suite's last rerun ran, for the batch's report (#3825).
     rerun_on: RerunOn,
+    /// Per suite, its last run that was stopped at its time limit (decision 3834).
+    cut: CutRuns,
 }
+
+/// A run stopped at its time limit, as the test step's rerun of what is left reads it.
+#[derive(Clone)]
+struct CutRun {
+    log: String,
+    /// The failing tests that are not the task's: excused or passed on a rerun.
+    set_aside: Vec<String>,
+    ran_on: Option<String>,
+}
+
+type CutRuns = Arc<Mutex<std::collections::BTreeMap<String, CutRun>>>;
 
 /// Per suite, when its last rerun's command ended, its `ran on` text, and "same" or "other"
 /// against the run that showed the red (#3876).
@@ -1055,6 +1068,10 @@ fn run_suite_credited(
     );
     loop {
         let who = &own;
+        who.cut
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .remove(&suite.name);
         // A skip may arrive at any time, even before the suite starts.
         let check = who.check(&suite.name);
         match check() {
@@ -2202,8 +2219,10 @@ fn run_suite_credited(
                                 feedback: out(""),
                             };
                         }
-                        // A timeout whose named tests are all excused is not this task's red.
+                        // A timeout whose named tests are all excused is not this task's red. A
+                        // task's own step reruns what did not finish instead (decision 3834).
                         if why == RAN_OUT_OF_TIME
+                            && who.task.is_none()
                             && timeout_excused(&j.output, &tests, &excused)
                         {
                             let mut notes = vec![format!(
@@ -2223,6 +2242,14 @@ fn run_suite_credited(
                             let _ = std::fs::write(
                                 cut_log_path(&who.log_dir, &who.id_prefix, &suite.name),
                                 &j.output,
+                            );
+                            who.cut.lock().unwrap_or_else(|e| e.into_inner()).insert(
+                                suite.name.clone(),
+                                CutRun {
+                                    log: j.output.clone(),
+                                    set_aside: excused.iter().chain(&flaky).cloned().collect(),
+                                    ran_on: ran.ran_on.clone(),
+                                },
                             );
                         }
                         if why == RAN_OUT_OF_TIME && tests.is_empty() {

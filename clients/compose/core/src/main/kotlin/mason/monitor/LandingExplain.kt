@@ -19,10 +19,20 @@ object LandingExplain {
             "reproduced" -> add(Chip("real", "bad"))
             "passed" -> add(Chip("flaky", "neutral"))
         }
-        when (t.base) {
-            "green" -> add(Chip("green at base", "neutral"))
-            "red" -> add(Chip("red at base: excused", "good"))
-            "red_different" -> add(Chip("red differently at base", "bad"))
+        // The daemon's words for the base (#3572); an older daemon sends none.
+        if (t.base_verdict.isNotEmpty()) {
+            val tone = when (t.base) {
+                "red" -> "good"
+                "red_different" -> "bad"
+                else -> "neutral"
+            }
+            add(Chip(t.base_verdict, tone))
+        } else {
+            when (t.base) {
+                "green" -> add(Chip("green at base", "neutral"))
+                "red" -> add(Chip("red at base: excused", "good"))
+                "red_different" -> add(Chip("red differently at base", "bad"))
+            }
         }
     }
 

@@ -128,6 +128,9 @@ pub struct View {
     pub failures: u32,
     pub fault: Option<Fault>,
     pub polled_ms: u64,
+    /// The interval (s) of the poller that keeps this view, 0 when none runs: what
+    /// [`state_of`] judges a stale poll by.
+    pub every_s: u64,
     pub last_error: Option<String>,
     /// `host:port` the last poll went to.
     pub addr: Option<String>,
@@ -260,22 +263,13 @@ pub enum Fault {
     LocalNetworkUnapplied,
 }
 
-/// `[nodes] status_every_s` as the poller last read it (0 until it has): what [`state_of`] judges
-/// a stale poll by.
-static STATUS_EVERY_S: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
-
 /// A view whose last poll is older than this many poll intervals is as good as lost: the poller
 /// that would have refreshed it is gone or stuck.
 pub const STALE_POLLS: u64 = 3;
 
-/// The state a view amounts to, by the clock and the poll interval the poller last used.
+/// The state a view amounts to, by the clock and the interval of the poller that keeps it.
 pub fn state_of(v: &View, lost_after: u32) -> NodeState {
-    state_at(
-        v,
-        lost_after,
-        now_ms(),
-        STATUS_EVERY_S.load(std::sync::atomic::Ordering::Relaxed),
-    )
+    state_at(v, lost_after, now_ms(), v.every_s)
 }
 
 /// [`state_of`] at the time `now` with polls expected every `every_s` seconds (0: not known, so
@@ -333,6 +327,10 @@ pub struct Nodes {
     polled: std::sync::atomic::AtomicBool,
     /// Each node's open load bucket (task 3826).
     load: Mutex<crate::node_load::LoadHistory>,
+    /// `[nodes] status_every_s` as this daemon's poller last read it, 0 while none runs. It is
+    /// this daemon's own: a process may hold several (the tests do), and one's poller says
+    /// nothing of when another's views are refreshed.
+    every_s: std::sync::atomic::AtomicU64,
 }
 
 /// How long after a start a suite waits for the first node poll before it is placed without
@@ -425,6 +423,7 @@ impl Nodes {
             io: Mutex::new(None),
             polled: std::sync::atomic::AtomicBool::new(false),
             load: Mutex::default(),
+            every_s: std::sync::atomic::AtomicU64::new(0),
         }
     }
 
@@ -609,7 +608,8 @@ impl Nodes {
         self.lock().views.get(nid).cloned()
     }
 
-    fn set_view(&self, nid: &str, v: View) {
+    fn set_view(&self, nid: &str, mut v: View) {
+        v.every_s = self.every_s.load(std::sync::atomic::Ordering::Relaxed);
         self.lock().views.insert(nid.to_string(), v);
     }
 
@@ -887,7 +887,26 @@ pub async fn poll_once(d: &Arc<Daemon>) {
     push_runtimes(d, &cfg);
 }
 
-/// Does a node need the runtime `mine`? It is not running it, does not hold it (installed, and
+/// Ask the paired node `nid` for its status now, between the poller's passes, for a run that
+/// finds its view unusable (#4105). Only an answer replaces the view: a request that fails
+/// counts nothing towards losing the node, which stays the poller's to judge.
+pub(crate) fn poll_now(d: &Arc<Daemon>, nid: &str) {
+    let cfg = load_nodes(&d.cfg.config_dir).unwrap_or_default();
+    let Some(row) = paired(d).into_iter().find(|r| r.nid == nid) else {
+        return;
+    };
+    let Ok(identity) = d.nodes.identity(d) else {
+        return;
+    };
+    let needs = wanted_needs(d, &cfg);
+    let v = crate::node_client::block_on(poll_one(d, &cfg, &row, identity, &needs));
+    if v.failures == 0 {
+        set_capacity(d, nid, &v, cfg.lost_after_polls);
+        d.nodes.set_view(nid, v);
+    }
+}
+
+/// Does a node need the runtime `mine`? It is not running it,does not hold it (installed, and
 /// waiting to take over) and is of an architecture there is a build for. Its protocol does not
 /// matter: `PUT /node/runtime` is how a node on another protocol is brought up to date, so a
 /// protocol bump must not strand it (s1122). Pure.
@@ -2429,6 +2448,27 @@ pub fn candidates_for(
     (cfg.enabled, cfg.allows(project), cands)
 }
 
+/// What the view of each paired node (of `only`, when the run is bound to one) says at this
+/// moment, for the answer and the log of a run no node is asked to take. Empty with none paired.
+pub fn view_states(d: &Daemon, only: Option<&str>) -> String {
+    let lost_after = d.nodes.cfg(&d.cfg.config_dir).lost_after_polls;
+    let now = now_ms();
+    let g = d.nodes.lock();
+    g.paired
+        .iter()
+        .filter(|r| only.is_none_or(|o| o == r.nid))
+        .map(|r| {
+            let v = g.views.get(&r.nid).cloned().unwrap_or_default();
+            let age = match v.polled_ms {
+                0 => String::new(),
+                at => format!(", polled {} s ago", now.saturating_sub(at) / 1000),
+            };
+            format!("{}: {}{age}", r.name, state_of(&v, lost_after).text())
+        })
+        .collect::<Vec<_>>()
+        .join("; ")
+}
+
 /// May a node take a run of `project` once it is back (or has room)? `[nodes] enabled`, the
 /// project allowed, and a node paired. A node that is away or full still counts: it is waited for.
 pub fn may_take(d: &Daemon, project: &str) -> bool {
@@ -2467,11 +2507,13 @@ pub fn start(d: &Arc<Daemon>) {
                 let Some(d) = weak.upgrade() else {
                     return;
                 };
-                poll_pass(&d, &rt);
                 let every = load_nodes(&d.cfg.config_dir)
                     .map_or(5, |c| c.status_every_s)
                     .max(1);
-                STATUS_EVERY_S.store(every, std::sync::atomic::Ordering::Relaxed);
+                d.nodes
+                    .every_s
+                    .store(every, std::sync::atomic::Ordering::Relaxed);
+                poll_pass(&d, &rt);
                 drop(d);
                 std::thread::sleep(Duration::from_secs(every));
             }
@@ -3164,6 +3206,25 @@ mod tests {
             state_at(&View::default(), 6, 9_000_000, 5),
             NodeState::NotPolled
         );
+    }
+
+    #[test]
+    fn a_view_goes_stale_by_its_own_daemons_poller_only() {
+        let polled = Nodes::new();
+        let unpolled = Nodes::new();
+        polled
+            .every_s
+            .store(5, std::sync::atomic::Ordering::Relaxed);
+        let v = View {
+            status: Some(serde_json::json!({"accepting": true})),
+            polled_ms: 1,
+            ..View::default()
+        };
+        polled.set_view("n1", v.clone());
+        unpolled.set_view("n1", v);
+        let state = |n: &Nodes| state_of(&n.view("n1").unwrap(), 6);
+        assert_eq!(state(&polled), NodeState::Lost(6));
+        assert_eq!(state(&unpolled), NodeState::Accepting);
     }
 
     fn rec(nid: &str, name: &str, fp: &str) -> Discovered {
