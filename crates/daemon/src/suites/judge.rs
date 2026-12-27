@@ -602,6 +602,8 @@ pub fn new_script_known_red(
 pub(super) enum AtBase {
     /// The tests that failed there, each with its first error (empty: they all passed).
     Failing(Vec<(String, String)>),
+    /// develop does not build: the build's first error.
+    Unbuilt(String),
     /// No run finished with the tests' names read.
     Unknown,
     /// A run finished (exit code 0, not cut off) and its filter selected no test: develop has no
@@ -629,6 +631,12 @@ pub(super) fn failing_at_base(
     for _ in 0..2 {
         let tag = format!("t{}", now_ms());
         let run = run_on_base(who, c_repo, def, suite, base, lock, dev, &cmd, &tag);
+        if let Some((_, error)) = run
+            .as_ref()
+            .and_then(|r| r.0.iter().find(|f| f.0 == BUILD_CASE))
+        {
+            return AtBase::Unbuilt(error.clone());
+        }
         if let Some(answer) = base_answer(run) {
             return answer;
         }

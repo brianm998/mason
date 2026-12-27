@@ -363,7 +363,8 @@ pub(super) fn baseline_noted(
     )?;
     // A whole-suite baseline is kept by name only: it matches by name.
     let failing: Vec<String> = failing.into_iter().map(|(t, _)| t).collect();
-    if !suite.narrowed {
+    // A base that did not build says nothing of the suite's tests to a later reader.
+    if !suite.narrowed && !failing.iter().any(|f| f == BUILD_CASE) {
         let _ = who.d.store.put_baseline_hashed(
             base,
             &suite.name,

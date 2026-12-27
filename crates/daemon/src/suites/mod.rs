@@ -48,6 +48,7 @@ mod judge;
 mod ledger_group;
 mod narrow;
 mod once;
+mod prebuild;
 mod run;
 
 pub use self::confirm::*;
@@ -59,6 +60,9 @@ use self::judge::{base_ask, base_red, reason_names};
 pub use self::judge::*;
 pub use self::ledger_group::*;
 pub use self::narrow::*;
+use self::prebuild::{built_here, compile_slot, Unbuilt};
+pub use self::prebuild::Prebuilt;
+pub(crate) use self::prebuild::{build_first, forget_other_builds, note_built};
 pub(crate) use self::once::run_once;
 pub use self::run::*;
 
@@ -68,6 +72,54 @@ fn batch_project(who: &Who) -> Option<ProjectId> {
         .is_none()
         .then(|| who.d.project_id_by_name(&who.project))
         .flatten()
+}
+
+/// The [`Who`] of a run that belongs to no task: a landing batch's.
+fn batch_who(
+    d: &Arc<Daemon>,
+    project: &str,
+    log_dir: &Path,
+    id_prefix: &str,
+    sink: Option<StepRunId>,
+    members: &Members,
+    trust_base: bool,
+) -> Who {
+    Who {
+        d: d.clone(),
+        task: None,
+        step: String::new(),
+        project: project.to_string(),
+        log_dir: log_dir.to_path_buf(),
+        id_prefix: id_prefix.to_string(),
+        sink,
+        env: vec![],
+        trust_base,
+        fresh: false,
+        candidate: false,
+        credit: true,
+        members: members.clone(),
+        reuse: None,
+        stop: None,
+        own_files: vec![],
+        rerun_on: Default::default(),
+        cut: Default::default(),
+        cover: Cover::default(),
+    }
+}
+
+/// Is every test of `suite` credited for this tree, so that its run runs nothing (decision 2893)?
+fn credited_whole(who: &Who, def: &Definition, suite: &Suite, tree: &Tree) -> bool {
+    let known: Vec<String> = crate::knownred::known_at(&who.d.store, &suite.name, &tree.base)
+        .into_iter()
+        .filter(|k| k.base_error.is_none())
+        .map(|k| k.test)
+        .collect();
+    let skips = suite
+        .skip
+        .as_deref()
+        .is_some_and(|t| crate::knownred::skip_command(t, &known).is_some());
+    !skips
+        && credit_plan(who, def, suite, &tree.tree, &known).is_some_and(|p| p.whole_run.is_some())
 }
 
 /// Who is running, for skips and cancellation.
@@ -158,6 +210,8 @@ pub struct Cover {
     rerun: Option<String>,
     /// A run of the base: a batch's is placed as any other (#3876).
     base: bool,
+    /// The batch's lease holds a `compile` slot, or the whole machine (#4153).
+    compile_held: bool,
 }
 
 impl Cover {
@@ -254,6 +308,8 @@ pub struct BatchCover {
     pub held: Option<Needs>,
     /// The lease's runner units, when it holds any.
     pub pool: Option<Arc<BatchPool>>,
+    /// What was built for the runs before the lease was taken (#4153).
+    pub builds: Prebuilt,
 }
 
 impl BatchCover {
@@ -288,6 +344,9 @@ impl BatchCover {
             pool: self.pool.clone(),
             rerun: None,
             base: false,
+            compile_held: self.held.as_ref().is_some_and(|h| {
+                h.exclusive || h.amounts.contains_key(mason_scheduler::COMPILE)
+            }),
         }
     }
 
@@ -1916,6 +1975,12 @@ fn run_suite_credited(
                                     .filter(|(t, _)| !own_fixes.contains(t))
                                     .collect::<Vec<_>>(),
                             ),
+                            AtBase::Unbuilt(error) => Some(
+                                ask.into_iter()
+                                    .filter(|t| !own_fixes.contains(t))
+                                    .map(|t| (t, error.clone()))
+                                    .collect::<Vec<_>>(),
+                            ),
                             AtBase::Unknown => {
                                 unknown_at_base = ask;
                                 None
@@ -2656,6 +2721,7 @@ mod batch_cover_tests {
             owner: None,
             held: Some(needs(&[("test-suite", 2), ("compile", 1)])),
             pool: None,
+            ..Default::default()
         };
         assert!(lease.holds(&needs(&[("test-suite", 1)])));
         assert!(lease.holds(&needs(&[("test-suite", 2), ("compile", 1)])));
@@ -2696,6 +2762,7 @@ mod batch_pool_tests {
             owner: None,
             held: Some(Needs::of(&[("compile", 1)])),
             pool: Some(pool),
+            ..Default::default()
         };
         let run = cover.of(&Definition::empty(), "unit");
         assert!(run.units_held(), "a run just after the hold has its units");

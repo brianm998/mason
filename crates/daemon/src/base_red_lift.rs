@@ -662,22 +662,20 @@ impl WorktreeProbe {
         // of running (the recovery of a run a restart cut off), so nothing would be run again.
         let id = format!("redbase-lift-p{}-{nonce}", self.pid.0);
         let r = match crate::jobs::setup_own_checkout(&def, &wt) {
-            Ok(()) => Some(crate::suites::run_over(
-                d,
-                &p,
-                &run_def,
-                &run,
-                &wt,
-                base,
-                &log_dir,
-                &id,
-                None,
-                false,
-                &crate::suites::Members::default(),
-                false,
-                &crate::suites::BatchCover::default(),
-                None,
-            )),
+            Ok(()) => {
+                let members = crate::suites::Members::default();
+                let cover = crate::suites::BatchCover {
+                    builds: crate::suites::build_first(
+                        d, &p, &run_def, &run, &wt, base, &log_dir, &id, &members, None, false,
+                        None,
+                    ),
+                    ..Default::default()
+                };
+                Some(crate::suites::run_over(
+                    d, &p, &run_def, &run, &wt, base, &log_dir, &id, None, false, &members, false,
+                    &cover, None,
+                ))
+            }
             Err(e) => {
                 tracing::warn!("base-red lift: checkout not set up: {e}");
                 None
