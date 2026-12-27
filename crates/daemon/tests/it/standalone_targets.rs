@@ -16,6 +16,7 @@ const KEEP_APART: &[(&str, &str)] = &[
     ("git_blips", "stub git on PATH, sets MASON_GIT, process-wide SERIAL and STUB"),
     ("git_spawn", "std only, does not link the daemon"),
     ("holds", "in .mason/serial-tests.txt; SIGKILLs a child"),
+    ("landing_member_passes", "sets the coverage map (covmap::set_dir), which a process has one of"),
     ("landing_node", "sets MASON_NO_MDNS and MASON_NODE*; own WORLDS mutex"),
     ("leaks", "counts every step host, agent and daemon process with ps"),
     ("nodes", "sets MASON_NO_MDNS and MASON_NODE*; own WORLDS mutex"),
