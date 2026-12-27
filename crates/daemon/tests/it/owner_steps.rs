@@ -268,3 +268,48 @@ fn a_node_step_without_dir_and_expect_is_refused_and_a_complete_one_pushes_the_t
     );
     assert!(heads.contains("mason/scratch/t0"), "{heads}");
 }
+
+#[test]
+fn a_coordinator_step_naming_the_task_branch_pushes_it() {
+    for host in ["coordinator", "any"] {
+        let (s, d) = world(vec![
+            ask(branch_card(json!({"host": host}))),
+            develop_turn(),
+        ]);
+        let t = file_it(&d);
+        assert_eq!(t.0, 0);
+        wait_state(&d, t, State::NeedsAttention, 60);
+        let (c, _) = attention::card_of(&d, &task_of(&d, t)).expect("a card");
+        assert_eq!(c.origin, card::Origin::Agent, "{host}: {:?}", c.problems);
+        let heads = sh(
+            &s.origin,
+            &["for-each-ref", "--format=%(refname:short)", "refs/heads"],
+        );
+        assert!(heads.contains("mason/scratch/t0"), "{host}: {heads}");
+    }
+}
+
+#[test]
+fn a_coordinator_step_is_refused_when_the_task_branch_cannot_be_pushed() {
+    let (s, d) = world(vec![
+        ask(branch_card(json!({"host": "coordinator"}))),
+        develop_turn(),
+    ]);
+    // Fetches still work; only the push finds no remote.
+    let gone = s.root.path().join("gone.git");
+    sh(
+        &s.repo,
+        &["config", "remote.origin.pushurl", gone.to_str().unwrap()],
+    );
+    let t = file_it(&d);
+    wait_state(&d, t, State::NeedsAttention, 60);
+    let (c, _) = attention::card_of(&d, &task_of(&d, t)).expect("a card");
+    assert_eq!(c.origin, card::Origin::Fallback);
+    assert!(
+        c.problems
+            .iter()
+            .any(|p| p.contains("branch not on the remote")),
+        "{:?}",
+        c.problems
+    );
+}

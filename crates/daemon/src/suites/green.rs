@@ -10,6 +10,10 @@
 
 use super::*;
 
+/// The host kind of the rows a local `run_check` leaves: its passes, read only by the testing
+/// step of a project with test groups, for the tests of a `develop` group.
+pub const DEVELOP_KIND: &str = "develop";
+
 /// The host kind of every row of `test_greens` and `test_green_runs` the daemon writes.
 pub const GREEN_KIND: &str = "tree";
 

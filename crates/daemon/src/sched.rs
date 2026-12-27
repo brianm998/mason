@@ -732,6 +732,9 @@ enum Meta {
         /// The requester's process id (0: not told), so a watcher can tell a
         /// process tree that is waiting its turn from one that is stuck.
         pid: u32,
+        /// The id an earlier boot had for this request, when it was made again (0: not), so
+        /// that a repeat of it replaces this one.
+        again_of: u64,
     },
     /// A slot of a machine class the kernel says is held, by a process the
     /// broker has no lease for: one that took it before this daemon started
@@ -839,6 +842,8 @@ struct State {
     stall_ms: u64,
     mem: Option<(Instant, Option<u64>)>,
     rank_seq: u64,
+    /// When this boot's lease ids began: no request made before a restart is newer.
+    booted_ms: u64,
     cpu_max: u32,
     cpu: Arc<dyn CpuSource>,
     /// The latest reading, kept so the explanation matches the decision.
@@ -1046,6 +1051,20 @@ pub fn settled_hold(seen: Option<&(u64, String)>, now: u64, settle_ms: u64) -> O
             settle_ms / 1000
         )
     })
+}
+
+/// How long before this boot a request made again may claim to have arrived.
+pub const RESUME_MAX_AGE_MS: u64 = 24 * 60 * 60 * 1000;
+
+/// How a request made again after a restart arrives. The default is a new request.
+#[derive(Clone, Copy, Debug, Default)]
+pub struct Arrival {
+    /// The time its place in line counts from (see [`Broker::resume_since`]).
+    pub since: Option<u64>,
+    /// The id an earlier boot gave it (see [`Broker::earlier_boot`]), 0: none.
+    pub again_of: u64,
+    /// The requester's process id, 0: not told.
+    pub pid: u32,
 }
 
 pub struct Broker {
@@ -1366,6 +1385,8 @@ pub struct Opened {
     pub rank: &'static str,
     /// What was changed on the request, when its `--exclusive` was bounded.
     pub converted: Option<String>,
+    /// The earlier copy of this same request that was closed for it (see [`Arrival`]).
+    pub replaced: Option<u64>,
 }
 
 /// What an interactive caller sees of its request.
@@ -1610,6 +1631,7 @@ impl Broker {
                 stall_ms: cfg.disk_stall_ms,
                 mem: None,
                 rank_seq: 0,
+                booted_ms: 0,
                 cpu_max: cfg.compile_cpu_max,
                 cpu,
                 cpu_busy: None,
@@ -4793,6 +4815,23 @@ impl Broker {
         expected_ms: Option<u64>,
         origin: Option<&str>,
     ) -> Opened {
+        let new = Arrival::default();
+        self.lease_open_resumed(label, uses, standing, expected_ms, origin, new)
+    }
+
+    /// [`Broker::lease_open_from`] for a request that may be made again after a restart: it
+    /// takes its place in line, and its wait, from `arrival.since`. A copy this boot opened
+    /// for the same earlier id and process, whose reply was lost, is closed first and named in
+    /// [`Opened::replaced`], or it could be granted and hold what this one waits for.
+    pub fn lease_open_resumed(
+        &self,
+        label: &str,
+        uses: &BTreeMap<String, u32>,
+        standing: Option<Standing>,
+        expected_ms: Option<u64>,
+        origin: Option<&str>,
+        arrival: Arrival,
+    ) -> Opened {
         let person = standing.is_none() && origin.is_none_or(|o| o == PERSON);
         let (uses, converted) = match origin {
             Some(o) if o != PERSON => self.bound_exclusive(uses, o),
@@ -4804,7 +4843,7 @@ impl Broker {
         };
         // A task's exclusive is dropped, not turned into a drain of `compile`.
         let drains = converted.is_some() && origin != Some(TASK_ORIGIN);
-        let id = self.open_lease(&shown, &uses, None, expected_ms, drains, |st, now| {
+        let (id, replaced) = self.open_lease(&shown, &uses, None, expected_ms, drains, arrival, |st, now| {
             if person {
                 return Rank::new(true, 0, 0, now, st.rank_seq, false);
             }
@@ -4830,6 +4869,7 @@ impl Broker {
             id,
             rank: if person { "person" } else { "pipeline" },
             converted,
+            replaced,
         }
     }
 
@@ -4882,6 +4922,19 @@ impl Broker {
         uses: &BTreeMap<String, u32>,
         o: &crate::outside::Outside,
     ) -> u64 {
+        self.lease_open_outside_resumed(label, uses, o, Arrival::default())
+            .0
+    }
+
+    /// [`Broker::lease_open_outside`] for a request that may be made again, as
+    /// [`Broker::lease_open_resumed`]. Returns its id and the copy it replaced.
+    pub fn lease_open_outside_resumed(
+        &self,
+        label: &str,
+        uses: &BTreeMap<String, u32>,
+        o: &crate::outside::Outside,
+        arrival: Arrival,
+    ) -> (u64, Option<u64>) {
         let (uses, converted) = self.bound_exclusive(uses, &o.pipeline);
         let uses = &uses;
         let label = match &converted {
@@ -4895,6 +4948,7 @@ impl Broker {
             Some(o.pipeline.clone()),
             None,
             converted.is_some(),
+            arrival,
             |st, now| Rank::new(false, o.steps, o.priority, now, st.rank_seq, false),
         )
     }
@@ -4912,8 +4966,10 @@ impl Broker {
                 Some("mason".into()),
                 None,
                 false,
+                Arrival::default(),
                 |st, now| Rank::new(true, 0, 0, now, st.rank_seq, false),
             )
+            .0
         } else {
             let o = crate::outside::Outside {
                 pipeline: "mason".into(),
@@ -4933,6 +4989,7 @@ impl Broker {
         id
     }
 
+    #[allow(clippy::too_many_arguments)]
     fn open_lease(
         &self,
         label: &str,
@@ -4940,10 +4997,13 @@ impl Broker {
         pipeline: Option<String>,
         expected_ms: Option<u64>,
         drains_compile: bool,
+        arrival: Arrival,
         rank_of: impl FnOnce(&State, u64) -> Rank,
-    ) -> u64 {
+    ) -> (u64, Option<u64>) {
         let mut st = lock(&self.st);
-        let now = crate::daemon::now_ms();
+        // Under the same lock as the open, so two copies cannot both survive.
+        let replaced = Self::close_copy(&mut st, arrival);
+        let now = arrival.since.unwrap_or_else(crate::daemon::now_ms);
         st.rank_seq += 1;
         let rank = rank_of(&st, now);
         let needs = needs_of(uses, None);
@@ -4967,12 +5027,39 @@ impl Broker {
                 last_poll: Instant::now(),
                 granted_at: None,
                 locked: false,
-                pid: 0,
+                pid: arrival.pid,
+                again_of: arrival.again_of,
             },
         );
         self.quick_pass(&mut st);
         drop(st);
-        id
+        if replaced.is_some() {
+            self.cv.notify_all();
+        }
+        (id, replaced)
+    }
+
+    /// Close the request this boot already has for `arrival`'s earlier id and process, unless
+    /// its marker lock was seen held. Without a process id nothing says it is the same caller.
+    fn close_copy(st: &mut State, arrival: Arrival) -> Option<u64> {
+        if arrival.again_of == 0 || arrival.pid == 0 {
+            return None;
+        }
+        let copy = st.meta.iter().find_map(|(id, m)| match m {
+            Meta::External {
+                again_of,
+                pid,
+                locked: false,
+                ..
+            } if (*again_of, *pid) == (arrival.again_of, arrival.pid) => Some(*id),
+            _ => None,
+        })?;
+        st.ledger.release(copy);
+        st.meta.remove(&copy);
+        st.lease_tasks.remove(&copy);
+        st.self_waits.remove(&copy);
+        st.update_leases.remove(&copy);
+        Some(copy)
     }
 
     /// Note which task a `mason run` lease was opened for, so that a change of
@@ -5329,7 +5416,30 @@ impl Broker {
 
     /// Number this daemon boot's lease ids: call once, before any lease is opened.
     pub fn set_epoch(&self, epoch: u64) {
-        lock(&self.st).ledger.set_epoch(epoch);
+        let mut st = lock(&self.st);
+        st.ledger.set_epoch(epoch);
+        st.booted_ms = crate::daemon::now_ms();
+    }
+
+    /// Whether `id` was handed out by an earlier boot.
+    pub fn earlier_boot(&self, id: u64) -> bool {
+        Self::earlier(&lock(&self.st), id)
+    }
+
+    fn earlier(st: &State, id: u64) -> bool {
+        let epoch = Ledger::epoch_of(id);
+        epoch != 0 && epoch < st.ledger.epoch()
+    }
+
+    /// The arrival time a request made again after a restart may keep. `old` must be an id of
+    /// an earlier boot, and `since_ms` no later than this boot began (so never in the future,
+    /// nor ahead of anything that arrived since) and at most [`RESUME_MAX_AGE_MS`] before it.
+    /// `None`: it queues as a new request.
+    pub fn resume_since(&self, old: u64, since_ms: u64) -> Option<u64> {
+        let st = lock(&self.st);
+        let earlier = Self::earlier(&st, old);
+        let oldest = st.booted_ms.saturating_sub(RESUME_MAX_AGE_MS);
+        (earlier && (oldest..=st.booted_ms).contains(&since_ms)).then_some(since_ms)
     }
 
     /// Remove the free lease markers of other boots from the locks directory.
