@@ -124,3 +124,122 @@ fn an_old_clients_release_does_not_touch_the_new_daemons_lease() {
         "nothing is left over"
     );
 }
+
+#[test]
+fn a_request_made_again_after_a_restart_keeps_its_place() {
+    let s = Scratch::new("true", json!({"steps": {}}));
+    s.write_project("scratch", "true", "");
+    let d = s.start();
+    // A class nobody declared has one slot and no CPU or heat gate.
+    let ask = |d: &std::sync::Arc<mason_daemon::Daemon>, label: &str, resume: Value| {
+        let (code, v) = call(
+            d,
+            "POST",
+            "/leases",
+            json!({"uses": {"widget": 1}, "label": label, "resume": resume}),
+        );
+        assert_eq!(code, 200, "{v}");
+        v
+    };
+    ask(&d, "holds", Value::Null);
+    let waiting = ask(&d, "waits", Value::Null);
+    assert_eq!(waiting["resumed"], false);
+    let old = waiting["id"].as_u64().unwrap();
+    let since = waiting["since_ms"].as_u64().unwrap();
+    drop(d);
+
+    let d = s.start();
+    let holds = ask(&d, "holds again", Value::Null)["id"].as_u64().unwrap();
+    let newer = ask(&d, "newer", Value::Null);
+    let newer_id = newer["id"].as_u64().unwrap();
+    // No claim without an id of an earlier boot, and none of a time after this boot.
+    let hour = 60 * 60 * 1000;
+    let mut refused = vec![];
+    for resume in [
+        json!({"lease": holds, "since_ms": since}),
+        json!({"since_ms": since}),
+        json!({"lease": old, "since_ms": since + hour}),
+        json!({"lease": old, "since_ms": since - 25 * hour}),
+    ] {
+        let v = ask(&d, "claims", resume.clone());
+        assert_eq!(v["resumed"], false, "{resume}");
+        refused.push(v["id"].as_u64().unwrap());
+    }
+    let again = ask(&d, "waits", json!({"lease": old, "since_ms": since}));
+    assert_eq!(again["resumed"], true, "{again}");
+    assert_eq!(again["since_ms"], since);
+    let again = again["id"].as_u64().unwrap();
+
+    assert!(d.broker.lease_close(holds));
+    assert!(
+        matches!(d.broker.lease_poll(again), LeaseState::Granted { .. }),
+        "it goes ahead of what arrived after it: {}",
+        d.broker.snapshot()
+    );
+    for id in refused.into_iter().chain([newer_id]) {
+        assert!(matches!(d.broker.lease_poll(id), LeaseState::Waiting { .. }));
+    }
+}
+
+#[test]
+fn a_repeated_request_after_a_restart_leaves_one_lease() {
+    let s = Scratch::new("true", json!({"steps": {}}));
+    s.write_project("scratch", "true", "");
+    // Two processes that are alive.
+    let (me, other) = (std::process::id(), mason_platform::process::parent_pid());
+    let ask = |d: &std::sync::Arc<mason_daemon::Daemon>,
+               pid: u32,
+               pipeline: Value,
+               resume: Value| {
+        let (code, v) = call(
+            d,
+            "POST",
+            "/leases",
+            json!({"uses": {"widget": 1}, "label": "x", "pid": pid,
+                   "pipeline": pipeline, "resume": resume}),
+        );
+        assert_eq!(code, 200, "{v}");
+        (v["id"].as_u64().unwrap(), v)
+    };
+    for pipeline in [Value::Null, json!("starpipe")] {
+        let d = s.start();
+        let (old, first) = ask(&d, me, pipeline.clone(), Value::Null);
+        let since = first["since_ms"].as_u64().unwrap();
+        drop(d);
+
+        let d = s.start();
+        let gone = |id| matches!(d.broker.lease_poll(id), LeaseState::Gone);
+        let waits = |id| matches!(d.broker.lease_poll(id), LeaseState::Waiting { .. });
+        let (holder, _) = ask(&d, me, Value::Null, Value::Null);
+        let resume = json!({"lease": old, "since_ms": since});
+        let (lost, _) = ask(&d, me, pipeline.clone(), resume.clone());
+        let (theirs, _) = ask(&d, other, pipeline.clone(), resume.clone());
+        assert!(waits(lost), "another process's request closes nothing");
+        let (again, v) = ask(&d, me, pipeline.clone(), resume.clone());
+        assert_eq!(v["resumed"], true, "{v}");
+        assert!(gone(lost), "the first copy is closed: {}", d.broker.snapshot());
+        assert!(waits(again) && waits(theirs));
+        // A time out of bound keeps no place, but is still the same request.
+        let late = json!({"lease": old, "since_ms": since + 60 * 60 * 1000});
+        let (last, v) = ask(&d, me, pipeline.clone(), late);
+        assert_eq!(v["resumed"], false, "{v}");
+        assert!(gone(again));
+        // An id of this boot names no earlier request.
+        let now = json!({"lease": holder, "since_ms": since});
+        let (a, _) = ask(&d, me, pipeline.clone(), now.clone());
+        let (b, _) = ask(&d, me, pipeline.clone(), now);
+        assert!(waits(a) && waits(b));
+        for id in [theirs, a, b] {
+            assert!(d.broker.lease_close(id));
+        }
+        let (kept, _) = ask(&d, me, pipeline.clone(), resume);
+        assert!(gone(last));
+        assert!(d.broker.lease_close(holder));
+        assert!(
+            matches!(d.broker.lease_poll(kept), LeaseState::Granted { .. }),
+            "{}",
+            d.broker.snapshot()
+        );
+        assert!(d.broker.lease_close(kept));
+    }
+}
