@@ -9,7 +9,7 @@
 //! the same function the dry run walks.
 //!
 //! Crash-injection points used here (see `crate::crash`):
-//! `job_started:<State>`, `before_event:<State>`, `accepted_persisted`,
+//! `job_started:<State>`, `before_event:<State>`, `accepted_persisted`, `asked_persisted`,
 //! `land_after_fetch`, `land_after_fold`, `land_after_ff`, `land_after_push`,
 //! `land_before_event`, `land_after_event`.
 
@@ -8447,6 +8447,29 @@ fn run_session(c: &Ctx, input: &SessionInput, dir: &Path) -> Option<Session> {
     {
         contract.restore_accepted(v["tool"].as_str().unwrap_or_default(), v["args"].clone());
     }
+    // A question is made durable in the same way (task 4257): the agent ends its turn after
+    // asking, so a daemon that restarts before recording it must still find it.
+    let asked_file = dir.join(format!("asked-r{}.json", c.run.0));
+    if let Some(card) = std::fs::read_to_string(&asked_file)
+        .ok()
+        .and_then(|t| serde_json::from_str::<Value>(&t).ok())
+    {
+        contract.restore_asked(card);
+    }
+    {
+        let (path, d) = (asked_file, c.d.clone());
+        contract.set_on_ask(Box::new(move |card| {
+            let Some(card) = card else {
+                let _ = std::fs::remove_file(&path);
+                return;
+            };
+            let tmp = path.with_extension("tmp");
+            if std::fs::write(&tmp, card.to_string()).is_ok() {
+                let _ = std::fs::rename(&tmp, &path);
+            }
+            d.crash.point("asked_persisted");
+        }));
+    }
     // The answer given to each call id of this run, so a call the agent's bridge sends again
     // after a takeover is answered the same and not applied twice (#2087).
     contract.set_replay_file(&dir.join(format!("replies-r{}.jsonl", c.run.0)));
@@ -9912,7 +9935,10 @@ fn finish_agent_inner(c: &Ctx, report: StepReport, dir: &Path) {
                     earlier = None;
                 }
             }
-            if !c.emit(EventKind::QuestionAsked { task, question: card.to_text() }) {
+            let recorded = c.emit(EventKind::QuestionAsked { task, question: card.to_text() });
+            // Recorded, or refused for good: a stored question must not return.
+            let _ = std::fs::remove_file(dir.join(format!("asked-r{}.json", c.run.0)));
+            if !recorded {
                 // Refused (a review step may not ask): the step must not stay open with no job.
                 return c.fail(format!(
                     "the agent asked the owner a question from a step that cannot ask ({:?}): {}",
