@@ -42,11 +42,7 @@ struct Says(PathBuf);
 
 impl Says {
     fn new(batch: &str, post: &str) -> Says {
-        let nanos = std::time::SystemTime::now()
-            .duration_since(std::time::UNIX_EPOCH)
-            .unwrap()
-            .as_nanos();
-        let dir = std::env::temp_dir().join(format!("says-{}-{nanos}", std::process::id()));
+        let dir = outside_path("says");
         std::fs::create_dir_all(&dir).unwrap();
         let says = Says(dir);
         says.set("batch", batch);
@@ -113,6 +109,26 @@ fn held_world(says: &Says) -> W {
 fn land_two_more(w: &W) {
     land(w, "another", &[("one.more", "1")]);
     land(w, "and another", &[("two.more", "1")]);
+}
+
+/// Two of these tests that started together shared a directory, so each read what the other's
+/// `integration` printed.
+#[test]
+fn tests_that_start_together_share_no_directory_outside_the_tree() {
+    let start = std::sync::Barrier::new(8);
+    let made: Vec<PathBuf> = std::thread::scope(|sc| {
+        let threads: Vec<_> = (0..8)
+            .map(|_| {
+                sc.spawn(|| {
+                    start.wait();
+                    (0..5_000).map(|_| outside_path("n")).collect::<Vec<_>>()
+                })
+            })
+            .collect();
+        threads.into_iter().flat_map(|t| t.join().unwrap()).collect()
+    });
+    let names: std::collections::BTreeSet<_> = made.iter().collect();
+    assert_eq!(names.len(), made.len());
 }
 
 #[test]

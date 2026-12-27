@@ -192,6 +192,8 @@ pub struct FailedJob {
     /// The train maps it to the `draft` step and no destination upload ran beside it, so it
     /// may have failed only because another job's assets are not there (task 3806).
     pub fills_draft: bool,
+    /// The first of its steps that failed, when the provider lists steps (task 3853).
+    pub step: Option<String>,
 }
 
 /// Whether the failed jobs of one run may be run again by themselves: at least one never got a
@@ -289,6 +291,11 @@ pub trait ReleaseProvider: Send + Sync {
     /// Why the run failed, job by job. `None`: the provider cannot say, and nothing is rerun
     /// by itself.
     fn failures(&self, _run: &RunRef) -> Result<Option<RunFailures>, ApiError> {
+        Ok(None)
+    }
+    /// The end of the log of the failed job `job` of the run, a bounded text (task 3853).
+    /// `None`: the provider keeps no log for it. An error: there is one and it cannot be read.
+    fn failed_job_log(&self, _run: &RunRef, _job: &str) -> Result<Option<String>, ApiError> {
         Ok(None)
     }
     /// Run the failed jobs again; the run to follow afterwards.

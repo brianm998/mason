@@ -5,6 +5,7 @@
 //! `mason` for the test endpoint is a shell script; nothing touches the network.
 
 use crate::support::*;
+use mason_core::access::{Principal, Role};
 #[cfg(unix)]
 use mason_core::State;
 use mason_daemon::Daemon;
@@ -16,6 +17,16 @@ const PROVIDERS: &str = "# my accounts\n[provider.alpha]\nadapter = \"claude\"\n
     priority = 1\n";
 
 fn call(d: &Arc<Daemon>, method: &str, path: &str, body: Value) -> (u16, Value) {
+    call_as(d, Principal::OwnerLocal, method, path, body)
+}
+
+fn call_as(
+    d: &Arc<Daemon>,
+    who: Principal,
+    method: &str,
+    path: &str,
+    body: Value,
+) -> (u16, Value) {
     let d = d.clone();
     let method = method.to_string();
     let path = path.to_string();
@@ -25,12 +36,13 @@ fn call(d: &Arc<Daemon>, method: &str, path: &str, body: Value) -> (u16, Value) 
         .unwrap()
         .block_on(async move {
             use tower::ServiceExt;
-            let req = axum::http::Request::builder()
+            let mut req = axum::http::Request::builder()
                 .method(method.as_str())
                 .uri(path)
                 .header("content-type", "application/json")
                 .body(axum::body::Body::from(body.to_string()))
                 .unwrap();
+            req.extensions_mut().insert(who);
             let resp = mason_daemon::http::api_router(d)
                 .oneshot(req)
                 .await
@@ -279,6 +291,84 @@ fn a_hand_edit_is_picked_up_by_a_reload() {
     assert_eq!(d.accounts.len(), 2);
     assert_eq!(mason_daemon::provider_api::reload(&d).unwrap(), 3);
     assert_eq!(d.accounts.len(), 3);
+}
+
+const DEVICE: Principal = Principal::Device {
+    id: 1,
+    role: Role::Owner,
+};
+
+fn refused(code: u16, v: &Value, key: &str) {
+    assert_eq!(code, 403, "{v}");
+    let why = v["error"].as_str().unwrap();
+    assert!(why.contains(&format!("`{key}`")), "{why}");
+    assert!(why.contains("on the Mac running masond"), "{why}");
+}
+
+/// A claude account with a key of its own, as the two SR-16 tests add it.
+fn account_with(key: &str, value: &str) -> Value {
+    let mut v = json!({"name": "gamma", "adapter": "claude", "billing": "free"});
+    v[key] = json!(value);
+    v
+}
+
+#[test]
+fn a_device_cannot_add_an_account_with_an_endpoint_or_an_env_file() {
+    let (s, d) = world(PROVIDERS);
+    std::fs::write(s.config_dir.join("g.env"), "").unwrap();
+    let before = file(&s);
+    for (key, value) in [
+        ("endpoint", "http://127.0.0.1:9"),
+        ("env_file", "g.env"),
+        ("bin", "x"),
+    ] {
+        let body = account_with(key, value);
+        let (code, v) = call_as(&d, DEVICE, "POST", "/providers", body);
+        refused(code, &v, key);
+    }
+    assert_eq!(file(&s), before);
+    assert_eq!(d.accounts.len(), 2);
+    // Without those keys a device adds an account as before.
+    let body = json!({"name": "gamma", "adapter": "claude", "billing": "free"});
+    let (code, v) = call_as(&d, DEVICE, "POST", "/providers", body);
+    assert_eq!(code, 200, "{v}");
+}
+
+#[test]
+fn a_device_cannot_choose_the_program_of_a_test() {
+    let (_s, d) = world(PROVIDERS);
+    for (key, value) in [
+        ("bin", "x"),
+        ("endpoint", "http://127.0.0.1:9"),
+        ("env_file", "g.env"),
+    ] {
+        let mut body = json!({});
+        body[key] = json!(value);
+        let (code, v) = call_as(&d, DEVICE, "POST", "/providers/alpha/test", body);
+        refused(code, &v, key);
+    }
+    let (_, v) = call(&d, "GET", "/providers/alpha/test", Value::Null);
+    assert!(v.is_null(), "no test was started: {v}");
+}
+
+#[cfg(unix)]
+#[test]
+fn the_owner_on_this_mac_still_can() {
+    let s = Scratch::new("test -f hello.txt", happy_script());
+    std::fs::write(s.config_dir.join("providers.toml"), PROVIDERS).unwrap();
+    std::fs::write(s.config_dir.join("g.env"), "").unwrap();
+    s.write_project("scratch", "test -f hello.txt", "");
+    let cli = stand_in_cli(&s, "echo ok");
+    let d = s.start_with(|c| c.cli_bin = Some(cli.clone()));
+    let mut body = account_with("endpoint", "http://127.0.0.1:9");
+    body["env_file"] = json!("g.env");
+    let (code, v) = call(&d, "POST", "/providers", body);
+    assert_eq!(code, 200, "{v}");
+    let (code, v) = call(&d, "POST", "/providers/gamma/test", json!({"bin": "x"}));
+    assert_eq!(code, 200, "{v}");
+    let done = wait_test(&d, "gamma");
+    assert_eq!(done["state"], "passed", "{done}");
+    assert!(done["lines"].to_string().contains("--bin x"), "{done}");
 }
 
 /// The exit test's flow in one process: add an account, put it first, test it, and a task lands

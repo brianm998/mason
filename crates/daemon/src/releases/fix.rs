@@ -198,6 +198,7 @@ pub fn pass(
                     trigger: format!("{TRIGGER}{}", r.id.0),
                     version: Some(r.version.clone()),
                     ci_override: None,
+                    pinned: None,
                 };
                 match runner.start(&job) {
                     Ok(f) => done.started.push(f.build),
