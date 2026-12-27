@@ -10,13 +10,17 @@
 #  4. a bad mode is refused. (A project without `[remote_runs]` took none until #1150; it now
 #     takes one and is nodes only, which s1123 covers.)
 set -euo pipefail
+. "$(dirname "${BASH_SOURCE[0]}")/../lib/e2e.sh"
 trap 'rc=$?; [ "$rc" -eq 0 ] || echo "FAILED (exit $rc) at line $LINENO: $BASH_COMMAND" >&2' ERR
 cd "$(git rev-parse --show-toplevel)"
 root=$(mktemp -d /tmp/mason-s816.XXXXXX); daemon=""; gh=""
 cleanup() {
   [ -n "$daemon" ] && kill -9 "$daemon" 2>/dev/null || true
   [ -n "$gh" ] && kill -9 "$gh" 2>/dev/null || true
+  # kill -9 returns before the process is gone, and one still writing leaves rm a full directory.
+  for pid in $daemon $gh; do wait "$pid" 2>/dev/null || true; done
   for hd in "$root"/d/h; do target/debug/step-host-ctl reap "$hd" >/dev/null 2>&1; done
+  for _ in 1 2 3 4 5; do rm -rf "$root" 2>/dev/null && return 0; sleep 1; done
   rm -rf "$root"
 }
 trap cleanup EXIT
@@ -141,7 +145,7 @@ TOML
 export FAKE_GITHUB_TOKEN=recorded-test-token
 "$bin/masond" --port 0 --data-dir "$root/d" --config-dir "$root/c" --heartbeat-ms 100 --sweep-ms 3600000 --owner "$owner" 2>>"$root/masond.log" &
 daemon=$!
-until m status >/dev/null 2>&1; do kill -0 "$daemon" || { cat "$root/masond.log" >&2; exit 1; }; sleep 0.1; done
+daemon_wait "$daemon" "$root/masond.log" m status || exit 1
 
 
 jf() {  # JSON FILTER: a python expression over the parsed document `j`

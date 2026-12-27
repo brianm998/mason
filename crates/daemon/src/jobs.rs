@@ -7627,6 +7627,7 @@ fn agent_job(c: &Ctx) {
         StepKind::TrustReview => "triage",
         StepKind::Critique => "critique",
         StepKind::Steps | StepKind::PipelineReview => "chat",
+        StepKind::LandingFix => "chat",
         StepKind::Refine => "refine",
         StepKind::Judge => "judge",
         StepKind::Challenge => "challenge",
@@ -7749,6 +7750,7 @@ fn agent_job(c: &Ctx) {
             | StepKind::NewProjectPlan
             | StepKind::OwnerActionHelp
             | StepKind::OwnerHelp
+            | StepKind::LandingFix
             | StepKind::PipelineReview => String::new(),
         }
     };

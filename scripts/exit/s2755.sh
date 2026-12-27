@@ -4,6 +4,7 @@
 # from a phone; Allow over loopback (the owner) answers it with "scan" and no 8-digit code; a
 # denied source is refused at once (429) and so is everyone after the owner mutes.
 set -euo pipefail
+. "$(dirname "${BASH_SOURCE[0]}")/../lib/e2e.sh"
 cd "$(git rev-parse --show-toplevel)"
 root=$(mktemp -d /tmp/mason-s2755.XXXXXX); daemon=""; held=""
 cleanup() {
@@ -19,7 +20,7 @@ bin=$PWD/target/debug
 mkdir -p "$root/c" "$root/d"
 "$bin/masond" --data-dir "$root/d" --config-dir "$root/c" --port 0 --lan --lan-port 0 2>"$root/masond.log" &
 daemon=$!
-until [ -s "$root/d/daemon.json" ]; do kill -0 "$daemon" 2>/dev/null || fail "masond did not start"; sleep 0.1; done
+daemon_wait "$daemon" "$root/masond.log" test -s "$root/d/daemon.json" || fail "masond did not start"
 field() { python3 -c 'import json,sys; print(json.load(sys.stdin)[sys.argv[1]])' "$1"; }
 port=$(field port < "$root/d/daemon.json")
 lan=$(field lan_port < "$root/d/daemon.json")

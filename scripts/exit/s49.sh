@@ -13,6 +13,7 @@
 # The Swift half needs macOS; the Compose half needs Java and Gradle (MASON_SKIP_COMPOSE skips it).
 # The pixels (cell fill, amber, the counting time) are covered by the clients' unit tests, not here.
 set -euo pipefail
+. "$(dirname "${BASH_SOURCE[0]}")/../lib/e2e.sh"
 cd "$(git rev-parse --show-toplevel)"
 command -v python3 >/dev/null || { echo "s49 needs python3 (its WebSocket client)" >&2; exit 1; }
 root=$(mktemp -d /tmp/mason-s49.XXXXXX); daemon=""; watcher=""; w2=""; w3=""
@@ -33,7 +34,7 @@ start_demo() {
   rm -rf "$root/d"; mkdir -p "$root/d"
   "$bin/masond" --demo-manual --data-dir "$root/d" --config-dir "$root/c" 2>>"$root/masond.log" &
   daemon=$!
-  until [ -s "$root/d/daemon.json" ]; do kill -0 "$daemon" || { cat "$root/masond.log" >&2; exit 1; }; sleep 0.1; done
+  daemon_wait "$daemon" "$root/masond.log" test -s "$root/d/daemon.json" || exit 1
 }
 # The demo is killed with SIGKILL, so `wait` reports 137 (128 + 9). Under `set -e` a bare
 # `wait` ended the whole script there, before step 1's checks ran. Only that status is accepted.
@@ -160,7 +161,7 @@ test = "true"
 TOML
 "$bin/masond" --data-dir "$root/d" --config-dir "$root/c" --port "$port" --max-concurrent 4 --heartbeat-ms 100 --sweep-ms 3600000 --owner "$owner" 2>>"$root/masond.log" &
 daemon=$!
-until m status >/dev/null 2>&1; do kill -0 "$daemon" || { cat "$root/masond.log" >&2; exit 1; }; sleep 0.1; done
+daemon_wait "$daemon" "$root/masond.log" m status || exit 1
 add() { m task add "$1" --project web --body "$1" | sed -n 's/^Filed task #\([0-9]*\) .*/\1/p'; }
 prog() { m task show "$1" --json | python3 -c "import json,sys; r=json.load(sys.stdin)['progress']['runs']; print(json.dumps(r[0] if r else {}))"; }
 lines_of() { prog "$1" | python3 -c "import json,sys; print(json.load(sys.stdin).get('output',{}).get('lines',0))"; }

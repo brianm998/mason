@@ -17,6 +17,7 @@
 #   4. `mason update` takes over from the running daemon during that session;
 #   5. the session is the same process, and its task lands once.
 set -euo pipefail
+. "$(dirname "${BASH_SOURCE[0]}")/../lib/e2e.sh"
 cd "$(git rev-parse --show-toplevel)"
 root=$(mktemp -d /tmp/mason-s17real.XXXXXX); daemon=""
 cleanup() {
@@ -71,7 +72,7 @@ TOML
 printf 'repo = "%s"\nchannel = "main"\n' "$root/origin.git" > "$root/c/update.toml"
 "$bin/masond" --port 0 --managed --data-dir "$root/d" --config-dir "$root/c" --heartbeat-ms 100 --sweep-ms 3600000 --max-concurrent 4 --owner "$owner" --healthy-after-ms 2000 2>>"$root/masond.log" &
 daemon=$!
-until m status >/dev/null 2>&1; do kill -0 "$daemon" || { cat "$root/masond.log" >&2; exit 1; }; sleep 0.2; done
+daemon_wait "$daemon" "$root/masond.log" m status || exit 1
 m self | head -1
 
 echo "== 1. MASON lands a small change to its own source"

@@ -10,6 +10,7 @@
 #  3. Landing the first releases the second (and only it, the rest wait for their own blockers),
 #     one after another in order.
 set -euo pipefail
+. "$(dirname "${BASH_SOURCE[0]}")/../lib/e2e.sh"
 cd "$(git rev-parse --show-toplevel)"
 unset MASON_TASK MASON_STEP MASON_TITLE MASON_STEP_KIND  # a task's own, which the daemon would pass on
 root=$(mktemp -d /tmp/mason-s54.XXXXXX); daemon=""
@@ -85,7 +86,7 @@ per_week = 100
 TOML
 "$bin/masond" --data-dir "$root/d" --config-dir "$root/c" --port "$port" --max-concurrent 4 --heartbeat-ms 100 --sweep-ms 3600000 --owner "$owner" 2>>"$root/masond.log" &
 daemon=$!
-until m status >/dev/null 2>&1; do kill -0 "$daemon" || { cat "$root/masond.log" >&2; exit 1; }; sleep 0.1; done
+daemon_wait "$daemon" "$root/masond.log" m status || exit 1
 
 echo "== 1. a chain of five with --after: all accepted; 1 of yours open, the four held are not"
 c1=$(add "chain 1"); [ -n "$c1" ] || fail "chain 1 was not accepted"
