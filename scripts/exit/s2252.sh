@@ -4,6 +4,7 @@
 # show` lists both with their protections; a project naming an unknown adapter, a codex without
 # the acknowledgement, or an adapter with no account is refused (task 2195).
 set -euo pipefail
+. "$(dirname "${BASH_SOURCE[0]}")/../lib/e2e.sh"
 cd "$(git rev-parse --show-toplevel)"
 cargo build -q -p mason-pipeline --bin mason
 root=$(mktemp -d /tmp/mason-s2252.XXXXXX)

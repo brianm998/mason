@@ -5,6 +5,7 @@
 #      exits 1, boots.log says `refused`, no rollback, no alert;
 #   2. a daemon.json holding a live unrelated pid: masond starts.
 set -euo pipefail
+. "$(dirname "${BASH_SOURCE[0]}")/../lib/e2e.sh"
 cd "$(dirname "$0")/../.."
 root=$(mktemp -d /tmp/mason-s87.XXXXXX); pids=()
 cleanup() { for p in "${pids[@]:-}"; do [ -n "$p" ] && kill -9 "$p" 2>/dev/null || true; done; rm -rf "$root"; }

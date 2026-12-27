@@ -3,6 +3,7 @@
 # s2243 exit test: `mason hook bash` rewrites a build and a test through a project's [hook.bash],
 # refuses a UI-test run, and `mason doctor` flags a foreign Bash hook.
 set -euo pipefail
+. "$(dirname "${BASH_SOURCE[0]}")/../lib/e2e.sh"
 cd "$(dirname "$0")/../.."
 cargo build -q -p mason-pipeline
 bin="$(cargo metadata --format-version 1 --no-deps | python3 -c 'import json,sys; print(json.load(sys.stdin)["target_directory"])')/debug"

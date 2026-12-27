@@ -12,6 +12,7 @@
 # their default from the test config (`default_port`). That the built-in default is 7423 is cargo's
 # port::port_precedence.
 set -euo pipefail
+. "$(dirname "${BASH_SOURCE[0]}")/../lib/e2e.sh"
 cd "$(git rev-parse --show-toplevel)"
 command -v python3 >/dev/null || { echo "s51 needs python3 (its WebSocket client)" >&2; exit 1; }
 root=$(mktemp -d /tmp/mason-s51.XXXXXX); daemon=""; daemon2=""; client=""; holder=""
@@ -43,7 +44,7 @@ jq_pid() { python3 -c 'import json,sys; print(json.load(open(sys.argv[1]))["pid"
 start_daemon() {  # ARGS... (no --port unless given)
   "$bin/masond" --data-dir "$root/d" --config-dir "$root/c" --max-concurrent 4 --heartbeat-ms 100 --sweep-ms 3600000 --owner "$owner" "$@" 2>>"$root/masond.log" &
   daemon=$!
-  until m status >/dev/null 2>&1; do kill -0 "$daemon" || { cat "$root/masond.log" >&2; exit 1; }; sleep 0.1; done
+  daemon_wait "$daemon" "$root/masond.log" m status || exit 1
 }
 stop_daemon() { kill -9 "$daemon"; wait "$daemon" 2>/dev/null || true; daemon=""; sleep 0.5; }
 # the last record the client wrote: FIELD

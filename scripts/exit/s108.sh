@@ -4,6 +4,7 @@
 # --host-bin waits for a gate file before it runs the real host, with the threshold at 1.5 s:
 # `mason alerts` names the launch and its task; once the gate opens the alert clears and the step runs.
 set -euo pipefail
+. "$(dirname "${BASH_SOURCE[0]}")/../lib/e2e.sh"
 cd "$(git rev-parse --show-toplevel)"
 root=$(mktemp -d /tmp/mason-s108.XXXXXX); daemon=""
 cleanup() {
@@ -75,7 +76,7 @@ SH
 chmod +x "$root/slow-host"
 MASON_TEST_CONFIG="$(test_config launch_frozen_ms=1500)" "$bin/masond" --port 0 --data-dir "$root/d" --config-dir "$root/c" --host-bin "$root/slow-host" --heartbeat-ms 100 --sweep-ms 3600000 --max-concurrent 2 --owner "$owner" 2>>"$root/masond.log" &
 daemon=$!
-until m status >/dev/null 2>&1; do kill -0 "$daemon" || { cat "$root/masond.log" >&2; exit 1; }; sleep 0.1; done
+daemon_wait "$daemon" "$root/masond.log" m status || exit 1
 
 echo "== a task whose host does not come up"
 m task add "one" --project mason --explored --body "x" >/dev/null

@@ -5,6 +5,7 @@
 # directories move from h/ to t/<task>/hosts/; `mason logs` still shows them; a second task
 # whose agent is still running keeps its hosts in h/, and `mason status` counts exactly those.
 set -euo pipefail
+. "$(dirname "${BASH_SOURCE[0]}")/../lib/e2e.sh"
 cd "$(git rev-parse --show-toplevel)"
 command -v python3 >/dev/null || { echo "s98 needs python3" >&2; exit 1; }
 root=$(mktemp -d /tmp/mason-s98.XXXXXX); daemon=""
@@ -87,7 +88,7 @@ TOML
 # A grace period of 6 s instead of a day, and a sweep every 0.5 s.
 MASON_TEST_CONFIG="$(test_config host_grace_ms=6000)" "$bin/masond" --port 0 --data-dir "$root/d" --config-dir "$root/c" --heartbeat-ms 100 --sweep-ms 500 --max-concurrent 4 --owner "$owner" 2>>"$root/masond.log" &
 daemon=$!
-until m status >/dev/null 2>&1; do kill -0 "$daemon" || { cat "$root/masond.log" >&2; exit 1; }; sleep 0.1; done
+daemon_wait "$daemon" "$root/masond.log" m status || exit 1
 
 echo "== task one lands; its hosts are in the registry first"
 m task add "one" --project mason --explored --body "x" >/dev/null
