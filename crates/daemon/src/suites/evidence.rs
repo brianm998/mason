@@ -1810,6 +1810,55 @@ pub(super) fn record_evidence(
     );
 }
 
+/// The tests a finished local `run_check` of `suite` saw pass, kept under [`DEVELOP_KIND`] for
+/// the testing step's test groups. `tree` holds the worktree as the run saw it. Nothing else
+/// reads them, and a local red is not evidence: it only takes back an earlier pass of the name.
+#[allow(clippy::too_many_arguments)]
+pub(crate) fn record_develop_passes(
+    store: &mason_store::Store,
+    project: &str,
+    def: &Definition,
+    suite: &Suite,
+    task: u64,
+    tree: &str,
+    run: &str,
+    passed: bool,
+    log: &str,
+    env: &[(String, String)],
+    known: &[String],
+    cwd: &Path,
+) {
+    let ran = Ran {
+        code: if passed { 0 } else { 1 },
+        signal: 0,
+        output: log.to_string(),
+        stop: Stop::No,
+        timed_out: false,
+        stalled: None,
+        ran_ms: None,
+        narrowed: true,
+        resumed: None,
+        ran_on: Some(run.to_string()),
+        host: "local".to_string(),
+        step: None,
+    };
+    let j = judge_ran(suite, &ran, cwd);
+    let Some(ev) = evidence_of(suite, env, &ran, &j, known, false) else {
+        return;
+    };
+    let family = family_hash(def, suite);
+    let _ = store.drop_test_greens(project, &family, tree, DEVELOP_KIND, &ev.reds);
+    let _ = store.put_test_greens(
+        project,
+        &family,
+        tree,
+        DEVELOP_KIND,
+        &ev.greens,
+        task,
+        now_ms(),
+    );
+}
+
 /// What an agent's `run_check` run of `suite` proves about its tests, recorded under the key the
 /// test step reads. `host` is where it ran (`github`, a node's id, or `local`, which records
 /// nothing); `whole` says the run covered the whole suite. A diagnostic run is never passed here.

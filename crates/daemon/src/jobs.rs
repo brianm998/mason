@@ -4520,6 +4520,12 @@ impl TestChecks {
                     ),
                     &suite,
                 ));
+                // Under test groups a local run's passes are kept for the testing step, when the
+                // worktree is the same before and after it.
+                let tree_before = (!diag
+                    && crate::test_groups::groups_of(&self.slots.d, &self.project).is_some())
+                .then(|| crate::greenreuse::worktree_tree(&self.wt))
+                .flatten();
                 // The quick suites of a develop check that go to GitHub are one run (#3266).
                 let mut bundled: Option<Result<crate::hostedcheck::CheckOutcome, String>> = None;
                 if develop_check
@@ -4891,6 +4897,26 @@ impl TestChecks {
                             !ran_narrowed,
                             &self.wt,
                         );
+                        if let Some(tree) = tree_before.filter(|t| {
+                            host == "local"
+                                && !o.timed_out
+                                && crate::greenreuse::worktree_tree(&self.wt).as_ref() == Some(t)
+                        }) {
+                            crate::suites::record_develop_passes(
+                                &self.slots.d.store,
+                                &self.project,
+                                &def,
+                                &suite,
+                                self.task,
+                                &tree,
+                                &o.id,
+                                o.passed,
+                                &text,
+                                &rspec.env,
+                                &known,
+                                &self.wt,
+                            );
+                        }
                     }
                 }
                 match &res {

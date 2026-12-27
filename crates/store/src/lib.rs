@@ -3338,6 +3338,35 @@ impl Store {
         })
     }
 
+    /// Forget the green rows of `names` under this key: a later run of the same tree saw them
+    /// fail.
+    pub fn drop_test_greens(
+        &self,
+        project: &str,
+        def_hash: &str,
+        tree: &str,
+        host_kind: &str,
+        names: &[String],
+    ) -> Result<(), StoreError> {
+        let (p, d, t, h, n) = (
+            project.to_string(),
+            def_hash.to_string(),
+            tree.to_string(),
+            host_kind.to_string(),
+            names.to_vec(),
+        );
+        self.write(move |c| {
+            let mut del = c.prepare(
+                "DELETE FROM test_greens WHERE project = ?1 AND def_hash = ?2 AND tree = ?3 \
+                 AND host_kind = ?4 AND test = ?5",
+            )?;
+            for name in &n {
+                del.execute(params![p, d, t, h, name])?;
+            }
+            Ok(())
+        })
+    }
+
     /// The names among `names` with a green row for this key and no red row for the tree.
     pub fn credited(
         &self,
@@ -3442,7 +3471,8 @@ impl Store {
     }
 
     /// `(tree, test)` of every green row of `project` for one of `tests`, under any suite
-    /// definition or host, that no red row of the same tree and test is as new as (task 3818).
+    /// definition or host but `develop`, that no red row of the same tree and test is as new as
+    /// (task 3818).
     pub fn green_rows_of(
         &self,
         project: &str,
@@ -3456,7 +3486,8 @@ impl Store {
             let marks = vec!["?"; t.len()].join(",");
             let mut q = c.prepare(&format!(
                 "SELECT DISTINCT g.tree, g.test FROM test_greens g \
-                 WHERE g.project = ? AND g.test IN ({marks}) AND NOT EXISTS \
+                 WHERE g.project = ? AND g.host_kind <> 'develop' AND g.test IN ({marks}) \
+                   AND NOT EXISTS \
                    (SELECT 1 FROM test_reds r WHERE r.project = g.project AND r.tree = g.tree \
                     AND (r.test = g.test OR substr(r.test, 1, length(g.test) + 2) = g.test || ' (') \
                     AND r.at_ms >= g.at_ms)"

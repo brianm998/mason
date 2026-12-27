@@ -1294,6 +1294,7 @@ fn testing_plan<'a>(
     )
     .map(|cr| cr.names)
     .unwrap_or_default();
+    credited.extend(develop_passes(c, suite, tree.trim()));
     for known in crate::knownred::known_for(&c.d.store, &suite.name) {
         credited.remove(&known.test);
     }
@@ -1305,6 +1306,37 @@ fn testing_plan<'a>(
         forced,
         credited,
     })
+}
+
+/// The tests of a `develop` group that a local `run_check` saw pass on this very tree. A name
+/// two source files hold is left out: the pass may be the other one's.
+fn develop_passes(c: &Ctx, suite: &Suite, tree: &str) -> Vec<String> {
+    let family = super::family_hash(&c.def, suite);
+    let passed: Vec<String> = c
+        .d
+        .store
+        .credited_all(&c.project.id, &family, tree, super::DEVELOP_KIND)
+        .unwrap_or_default()
+        .into_iter()
+        .collect();
+    if passed.is_empty() {
+        return passed;
+    }
+    let out: std::collections::BTreeSet<String> = crate::test_groups::left_out_in(
+        &c.d,
+        &c.project.id,
+        &[&suite.name],
+        &passed,
+        mason_core::test_groups::Step::Develop,
+    )
+    .into_iter()
+    .map(|(name, _)| name)
+    .collect();
+    let universe = crate::filtercheck::universe(&c.wt).tests;
+    passed
+        .into_iter()
+        .filter(|n| !out.contains(n) && universe.iter().filter(|k| &k.full == n).count() < 2)
+        .collect()
 }
 
 /// The test groups on a suite the step would run whole (a level widened to `full`, a changed

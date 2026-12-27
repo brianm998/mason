@@ -9,10 +9,9 @@
 use crate::support;
 use mason_core::testing_level::{KEY_LEVEL, KEY_OVERRIDE};
 use mason_core::*;
-use mason_daemon::ci_schedule::{suites_as, Go, Repo};
+use mason_daemon::ci_schedule::run_suites;
 use mason_daemon::http::render_logs;
-use mason_daemon::schedule::CiSpec;
-use mason_daemon::suites::record_check_evidence;
+use mason_daemon::suites::{family_hash, record_check_evidence, DEVELOP_KIND, GREEN_KIND};
 use mason_daemon::Daemon;
 use serde_json::{json, Value};
 use std::path::{Path, PathBuf};
@@ -33,9 +32,21 @@ steps = ["nightly"]
 "#;
 
 /// `$1` is the log, `$2` what ran the script. With a `silent` file in the tree a run that leaves
-/// tests out prints no test line.
+/// tests out prints no test line. A file
+/// beside the log marks: `fail-twice`, the second check is red; `red-once`, the first is; `mutate`,
+/// a check writes into the worktree while it runs.
 const RUN: &str = r##"log="$1"; who="$2"; shift 2
 echo "$who $*" >> "$log"
+if [ "$who" = step ] && [ -e "$log.red-once" ] && [ ! -e "$log.red" ]; then
+  touch "$log.red"; echo "test tests::quick ... FAILED"; exit 1
+fi
+if [ "$who" = unit ]; then
+  if [ -e "$log.mutate" ]; then echo x >> during.txt; fi
+    if [ -e "$log.fail-twice" ]; then
+    if [ -e "$log.once" ]; then echo "test tests::quick ... FAILED"; exit 1; fi
+    touch "$log.once"
+  fi
+fi
 case "$*" in *--skip*) if [ -e silent ]; then exit 0; fi ;; esac
 if [ "$who" = whole ]; then echo "test tests::quick ... ok <30.000s>"; else echo "test tests::quick ... ok"; fi
 "##;
@@ -61,7 +72,7 @@ next = "test"
 [step.test]
 type = "test"
 category = "testing"
-suites = ["full"]
+suites = ["cargo-workspace"]
 uses = {{ compile = 1 }}
 on_red = "develop"
 max_rounds = 3
@@ -71,9 +82,10 @@ next = "land"
 type = "landing"
 category = "landing"
 
-[suite.full]
+[suite.cargo-workspace]
 command = "sh run.sh {log} whole"
 dev_command = "sh run.sh {log} step {{tests_for_change}}"
+rerun = "sh run.sh {log} named {{tests}}"
 narrow_packages = true
 {parser}
 level = "unit"
@@ -90,7 +102,7 @@ level = "check"
 when = ["development", "test_step"]
 
 [impact]
-"crates/**" = ["full", "cargo-unit"]
+"crates/**" = ["cargo-workspace", "cargo-unit"]
 "#
     )
 }
@@ -102,6 +114,7 @@ struct Fx {
     d: Arc<Daemon>,
     t: TaskId,
     dir: tempfile::TempDir,
+    def: mason_definition::Definition,
 }
 
 #[derive(Default)]
@@ -118,6 +131,16 @@ struct Setup<'a> {
     overrides: &'a [(&'a str, &'a str)],
     /// The library's source, instead of three small tests.
     lib: Option<&'a str>,
+    /// The agent commits after its checks, with this shell edit first.
+    commit_after: Option<&'a str>,
+    /// A test the ledger holds as known red before the task runs.
+    known_red: Option<&'a str>,
+    /// An open `tests:level` debt of the task.
+    level_debt: bool,
+    /// What the script is to do ([`RUN`]).
+    mark: Option<&'a str>,
+    /// The submit gate runs the step's suite.
+    gate: bool,
     /// The smoke set the project holds.
     smoke: Option<&'a str>,
     /// Tests recorded red for the task's `full` suite.
@@ -132,8 +155,14 @@ fn start(setup: Setup<'_>) -> Fx {
     let edit = setup.edit.unwrap_or("echo '// x' >> crates/pk/src/lib.rs");
     let tree = dir.path().join("tree");
     let ready: PathBuf = dir.path().join("ready");
+    let commit = "git add -A && git -c user.name=t -c user.email=t@t commit -qm change";
+    let now = if setup.commit_after.is_some() {
+        "true"
+    } else {
+        commit
+    };
     let wait = format!(
-        "while [ ! -e {go} ]; do sleep 0.1; done && {edit} && git add -A && git -c user.name=t -c user.email=t@t commit -qm change && git rev-parse 'HEAD^{{tree}}' > {tree}.part && mv {tree}.part {tree} && while [ ! -e {ready} ]; do sleep 0.1; done",
+        "while [ ! -e {go} ]; do sleep 0.1; done && {edit} && {now} && git rev-parse 'HEAD^{{tree}}' > {tree}.part && mv {tree}.part {tree} && while [ ! -e {ready} ]; do sleep 0.1; done",
         go = go.display(),
         tree = tree.display(),
         ready = ready.display(),
@@ -145,6 +174,9 @@ fn start(setup: Setup<'_>) -> Fx {
             .iter()
             .map(|a| json!({"call": {"tool": "run_check", "args": a}})),
     );
+    if let Some(after) = setup.commit_after {
+        turns.push(json!({"sh": format!("{after} && {commit}")}));
+    }
     turns.push(
         json!({"call": {"tool": "submit_change", "args": {"summary": "change", "head": "$HEAD"}}}),
     );
@@ -155,7 +187,13 @@ fn start(setup: Setup<'_>) -> Fx {
     if !setup.no_groups {
         s.write_project("scratch", "true", GROUPS);
     }
-    let def = definition(dir.path());
+    let mut def = definition(dir.path());
+    if setup.gate {
+        def = def.replace(
+            "[step.develop]\n",
+            "[step.develop]\nsubmit_gate = true\nsubmit_gate_suites = [\"cargo-workspace\"]\n",
+        );
+    }
     let manifest = "[package]\nname = \"pk\"\nversion = \"0.1.0\"\nedition = \"2021\"\n";
     s.push_files(
         &[
@@ -173,18 +211,20 @@ fn start(setup: Setup<'_>) -> Fx {
         "project setup",
     );
     let d = s.start();
+    let parsed = mason_definition::parse(&def).unwrap_or_else(|p| panic!("{p:?}"));
     let times: Vec<(String, u64)> = setup
         .times
         .unwrap_or(&[("tests::quick", 100), ("tests::slow", 60_000)])
         .iter()
         .map(|(n, ms)| (n.to_string(), *ms))
         .collect();
-    let now = mason_daemon::daemon::now_ms();
-    for suite in ["full", "cargo-workspace"] {
-        d.store
-            .record_test_times("scratch", suite, "local", &times, now)
-            .unwrap();
+    if let Some(m) = setup.mark {
+        std::fs::write(dir.path().join(format!("ran.{m}")), "").unwrap();
     }
+    let now = mason_daemon::daemon::now_ms();
+    d.store
+        .record_test_times("scratch", "cargo-workspace", "local", &times, now)
+        .unwrap();
     let t = file_task_as(
         &d,
         "Groups",
@@ -193,12 +233,30 @@ fn start(setup: Setup<'_>) -> Fx {
         TrustSource::Owner,
         false,
     );
+    if let Some(test) = setup.known_red {
+        mason_daemon::knownred::add(&d.store, "cargo-workspace", test, "task #9");
+    }
+    if setup.level_debt {
+        d.store
+            .add_debt(
+                t.0,
+                "scratch",
+                mason_daemon::suites::LEVEL_TESTS,
+                "level",
+                "mason",
+                true,
+                0,
+            )
+            .unwrap();
+    }
     for (k, v) in setup.overrides {
         d.store.set_task_override(t.0, k, v, "brian", 0).unwrap();
     }
     if !setup.reds.is_empty() {
         let reds: Vec<String> = setup.reds.iter().map(|r| r.to_string()).collect();
-        d.store.put_task_step_red(t.0, "full", &reds).unwrap();
+        d.store
+            .put_task_step_red(t.0, "cargo-workspace", &reds)
+            .unwrap();
     }
     std::fs::write(&go, "").unwrap();
     for _ in 0..1200 {
@@ -208,7 +266,6 @@ fn start(setup: Setup<'_>) -> Fx {
         std::thread::sleep(std::time::Duration::from_millis(100));
     }
     if !setup.green.is_empty() {
-        let def = mason_definition::parse(&def).unwrap_or_else(|p| panic!("{p:?}"));
         let log: String = setup
             .green
             .iter()
@@ -217,8 +274,8 @@ fn start(setup: Setup<'_>) -> Fx {
         assert!(record_check_evidence(
             &d.store,
             "scratch",
-            &def,
-            def.testing.suite("full").unwrap(),
+            &parsed,
+            parsed.testing.suite("cargo-workspace").unwrap(),
             t.0,
             std::fs::read_to_string(&tree).unwrap().trim(),
             "node-run",
@@ -232,7 +289,8 @@ fn start(setup: Setup<'_>) -> Fx {
         ));
     }
     std::fs::write(&ready, "").unwrap();
-    Fx { s, d, t, dir }
+    let def = parsed;
+    Fx { s, d, t, dir, def }
 }
 
 impl Fx {
@@ -248,6 +306,38 @@ impl Fx {
     /// What the test step noted of its suites.
     fn notes(&self) -> String {
         std::fs::read_to_string(self.d.cfg.task_dir(self.t.0).join("test-notes.txt")).unwrap()
+    }
+
+    /// The key of the cargo suites' per-test rows.
+    fn family(&self) -> String {
+        family_hash(
+            &self.def,
+            self.def.testing.suite("cargo-workspace").unwrap(),
+        )
+    }
+
+    /// The names a check run on this Mac left for the testing step, on the tree submitted.
+    fn develop_passes(&self) -> Vec<String> {
+        let tree = std::fs::read_to_string(self.dir.path().join("tree")).unwrap();
+        let trees = self
+            .d
+            .store
+            .green_trees("scratch", &self.family(), DEVELOP_KIND, 10)
+            .unwrap();
+        let tree = trees.first().cloned().unwrap_or(tree);
+        self.d
+            .store
+            .credited_all("scratch", &self.family(), tree.trim(), DEVELOP_KIND)
+            .unwrap()
+            .into_iter()
+            .collect()
+    }
+
+    /// Whether the testing step ran `tests::quick`.
+    fn step_runs_quick(&self) -> bool {
+        let step = self.runs("step");
+        assert!(!step.is_empty(), "{}", self.logs());
+        runs_it(step.last().unwrap(), "tests::quick")
     }
 
     /// The argument lines of the runs made by `who` (`unit`, `step`, `whole`).
@@ -352,7 +442,10 @@ fn the_test_step_leaves_out_other_groups_and_records_no_whole_run() {
         "{notes}"
     );
     // A run that left a test out is no whole run.
-    let greens = fx.d.store.suite_green_bases("scratch", "full").unwrap();
+    let greens =
+        fx.d.store
+            .suite_green_bases("scratch", "cargo-workspace")
+            .unwrap();
     assert!(greens.is_empty(), "{greens:?}");
 }
 
@@ -385,9 +478,12 @@ fn a_level_widened_to_full_is_filtered_and_only_an_override_runs_everything() {
         fx.runs("step"),
         ["--workspace -- --skip tests::slow"],
         "{}",
-        fx.logs()
+        fx.notes()
     );
-    let greens = fx.d.store.suite_green_bases("scratch", "full").unwrap();
+    let greens =
+        fx.d.store
+            .suite_green_bases("scratch", "cargo-workspace")
+            .unwrap();
     assert!(greens.is_empty(), "{greens:?}");
 
     let fx = start(Setup {
@@ -473,66 +569,36 @@ fn the_nightly_runs_a_suite_green_elsewhere_and_its_times_sort_the_groups_again(
     fx.landed();
     let d = &fx.d;
     let pid = d.project_id_by_name("scratch").unwrap();
-    let repo = Real { d: d.clone(), pid };
-    let tip = repo.tip().unwrap();
+    let project = d.project(pid).unwrap().clone();
+    let tip = mason_landing::git::run(&project.path, &["rev-parse", "main"]).unwrap();
     // A CI job proved the suite at the tip, and recorded no test time.
     d.store
-        .put_suite_green("scratch", "full", &tip, 3, mason_daemon::daemon::now_ms())
+        .put_suite_green(
+            "scratch",
+            "cargo-workspace",
+            tip.trim(),
+            3,
+            mason_daemon::daemon::now_ms(),
+        )
         .unwrap();
-    let ci = CiSpec {
-        suites: vec!["full".into()],
-        ..Default::default()
-    };
-    let go = Go {
-        schedule: "nightly-times",
-        trigger: mason_core::full_test::NIGHTLY,
-        force: false,
-    };
-    let said = suites_as(d, pid, &ci, &repo, mason_daemon::daemon::now_ms(), &go);
+    // The table MASON's own project holds, fired by its schedule with no trigger set.
+    let doc: toml_edit::DocumentMut = "[schedule.nightly-times]\nkind = \"suites\"\nat = \"04:00\"\nsuites = [\"cargo-workspace\"]\n"
+        .parse()
+        .unwrap();
+    let spec = mason_daemon::schedule::parse("scratch", &doc).unwrap();
+    let said = run_suites(d, &project, &spec[0], mason_daemon::daemon::now_ms());
+    let rows = d.store.full_tests("scratch", "nightly-times").unwrap();
+    assert_eq!(rows[0].trigger, mason_core::full_test::NIGHTLY, "{said}");
     assert_eq!(fx.runs("whole").len(), 1, "{said}\n{:?}", fx.runs("whole"));
     let quick = d
         .store
-        .test_group_rows("scratch", Some("full"))
+        .test_group_rows("scratch", Some("cargo-workspace"))
         .unwrap()
         .into_iter()
         .find(|r| r.test == "tests::quick")
         .unwrap();
     // The mean of 0.1 s and 30 s is past the fast group.
     assert_eq!(quick.group, "medium", "{quick:?}");
-}
-
-/// The repository as the schedule reads it.
-struct Real {
-    d: Arc<Daemon>,
-    pid: ProjectId,
-}
-
-impl Repo for Real {
-    fn fetch(&self) -> Result<(), String> {
-        self.d.fetch_remote(self.pid)
-    }
-    fn tip(&self) -> Result<String, String> {
-        let p = self.d.project(self.pid).ok_or("no project")?.clone();
-        mason_landing::git::run(&p.path, &["rev-parse", &p.base_ref()])
-            .map(|s| s.trim().to_string())
-            .map_err(|e| e.to_string())
-    }
-    fn file_at_tip(&self, _path: &str) -> Result<String, String> {
-        Err("no such file".into())
-    }
-    fn changed_since(&self, _sha: &str) -> Option<Vec<String>> {
-        None
-    }
-}
-
-#[test]
-fn the_nightly_timing_schedule_parses() {
-    let doc: toml_edit::DocumentMut = "[schedule.nightly-times]\nkind = \"suites\"\nat = \"04:00\"\nsuites = [\"cargo-workspace\"]\n"
-        .parse()
-        .unwrap();
-    let specs = mason_daemon::schedule::parse("mason", &doc).unwrap();
-    assert_eq!(specs.len(), 1);
-    assert_eq!(specs[0].ci.as_ref().unwrap().suites, ["cargo-workspace"]);
 }
 
 #[test]
@@ -573,4 +639,159 @@ fn a_test_the_agent_names_runs_whatever_its_group() {
     assert_eq!(named.len(), 1, "{named:?}\n{}", fx.logs());
     assert!(named[0].contains("tests::slow"), "{named:?}");
     assert!(!named[0].contains("--skip"), "{named:?}");
+}
+
+#[test]
+fn a_fast_test_that_passed_in_development_is_not_run_again_by_the_test_step() {
+    let fx = start(Setup {
+        checks: &[json!({"name": "unit"})],
+        commit_after: Some("true"),
+        ..Default::default()
+    });
+    fx.landed();
+    assert!(
+        !fx.step_runs_quick(),
+        "{:?}\n{}",
+        fx.runs("step"),
+        fx.logs()
+    );
+    let notes = fx.notes();
+    assert!(notes.contains("already green on this tree"), "{notes}");
+    assert_eq!(fx.develop_passes(), ["tests::quick"]);
+    // Nothing else reads them: not the card of a red full run, not landing or debts.
+    let names = ["tests::quick".to_string()];
+    assert!(fx
+        .d
+        .store
+        .green_rows_of("scratch", &names)
+        .unwrap()
+        .is_empty());
+    let trees =
+        fx.d.store
+            .green_trees("scratch", &fx.family(), GREEN_KIND, 10)
+            .unwrap();
+    assert!(trees.is_empty(), "{trees:?}");
+    println!("after landing: whole {:?}", fx.runs("whole"));
+}
+
+#[test]
+fn an_edit_after_the_check_makes_the_test_run_again() {
+    let fx = start(Setup {
+        checks: &[json!({"name": "unit"})],
+        commit_after: Some("echo '// y' >> crates/pk/src/lib.rs"),
+        ..Default::default()
+    });
+    fx.landed();
+    assert!(fx.step_runs_quick(), "{:?}", fx.runs("step"));
+}
+
+#[test]
+fn a_check_during_which_a_file_changed_records_nothing() {
+    let fx = start(Setup {
+        mark: Some("mutate"),
+        checks: &[json!({"name": "unit"})],
+        commit_after: Some("true"),
+        ..Default::default()
+    });
+    fx.landed();
+    assert!(fx.develop_passes().is_empty(), "{:?}", fx.develop_passes());
+    assert!(fx.step_runs_quick(), "{:?}", fx.runs("step"));
+}
+
+#[test]
+fn a_test_that_later_failed_on_the_same_tree_is_not_credited() {
+    let fx = start(Setup {
+        mark: Some("fail-twice"),
+        checks: &[
+            json!({"name": "unit"}),
+            json!({"name": "unit", "fresh": true}),
+        ],
+        commit_after: Some("true"),
+        ..Default::default()
+    });
+    fx.landed();
+    assert_eq!(fx.runs("unit").len(), 2, "{}", fx.logs());
+    assert!(fx.step_runs_quick(), "{:?}", fx.runs("step"));
+}
+
+#[test]
+fn a_known_red_test_is_not_credited() {
+    let fx = start(Setup {
+        checks: &[json!({"name": "unit"})],
+        commit_after: Some("true"),
+        known_red: Some("tests::quick"),
+        ..Default::default()
+    });
+    fx.landed();
+    assert!(fx.step_runs_quick(), "{:?}", fx.runs("step"));
+}
+
+#[test]
+fn a_project_without_groups_keeps_no_passes_of_a_check() {
+    let fx = start(Setup {
+        no_groups: true,
+        checks: &[json!({"name": "unit"})],
+        commit_after: Some("true"),
+        ..Default::default()
+    });
+    fx.landed();
+    assert!(fx.develop_passes().is_empty(), "{:?}", fx.develop_passes());
+    assert!(fx.step_runs_quick(), "{:?}", fx.runs("step"));
+}
+
+#[test]
+fn a_run_that_left_tests_out_pays_no_level_debt_and_lifts_no_known_red() {
+    let fx = start(Setup {
+        known_red: Some("tests::slow"),
+        level_debt: true,
+        ..Default::default()
+    });
+    fx.landed();
+    let debt = fx.d.store.debts(Some(fx.t.0), false).unwrap()[0].clone();
+    let pid = fx.d.project_id_by_name("scratch").unwrap();
+    let project = fx.d.project(pid).unwrap().clone();
+    let tip = mason_landing::git::run(&project.path, &["rev-parse", "main"]).unwrap();
+    fx.d.store.set_debt_landed(debt.id, tip.trim()).unwrap();
+    mason_daemon::suites::settle_debts(&fx.d);
+    let after = fx.d.store.debts(Some(fx.t.0), false).unwrap();
+    assert_eq!(after[0].status, "open", "{}", after[0].how);
+    let ledger = fx.d.store.ledger().unwrap();
+    assert!(ledger.iter().any(|r| r.test == "tests::slow"), "{ledger:?}");
+}
+
+#[test]
+fn a_gate_run_that_left_tests_out_is_no_green_for_the_test_step() {
+    let fx = start(Setup {
+        gate: true,
+        ..Default::default()
+    });
+    fx.landed();
+    // The gate's run, then the step's own, which runs what the gate left out as unmeasured.
+    let step = fx.runs("step");
+    assert_eq!(step.len(), 2, "{step:?}\n{}", fx.logs());
+    assert!(runs_it(&step[1], "tests::unmeasured"), "{step:?}");
+    let notes = fx.notes();
+    assert!(!notes.contains("green at the submit gate"), "{notes}");
+}
+
+#[test]
+fn the_rerun_after_a_red_check_filters_its_pick() {
+    // Only an unscoped check runs a red again: its suite is the step's own.
+    let fx = start(Setup {
+        mark: Some("red-once"),
+        commit_after: Some("true"),
+        checks: &[
+            json!({"name": "tests"}),
+            json!({"name": "tests", "fresh": true}),
+        ],
+        ..Default::default()
+    });
+    fx.landed();
+    let named = fx.runs("named");
+    assert_eq!(named.len(), 1, "{named:?}\n{}", fx.logs());
+    assert!(named[0].contains("tests::quick"), "{named:?}");
+    // The two checks, then the test step.
+    let runs = fx.runs("step");
+    assert_eq!(runs.len(), 3, "{runs:?}\n{}", fx.logs());
+    assert!(!runs_it(&runs[1], "tests::slow"), "{runs:?}");
 }
