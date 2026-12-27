@@ -3538,5 +3538,4 @@ mod tests {
         assert_eq!(job.log.lines().count(), JOB_LOG_LINES);
         assert_eq!(job.log_label(), "log tail");
     }
-
 }
