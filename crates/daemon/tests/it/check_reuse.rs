@@ -130,7 +130,7 @@ next = "test"
 type = "test"
 category = "testing"
 uses = { test-suite = 1 }
-suites = ["unit"]
+suites = ["early", "unit"]
 on_red = "develop"
 max_rounds = 2
 next = "land"
@@ -139,9 +139,17 @@ next = "land"
 type = "landing"
 category = "landing"
 
+[suite.early]
+command = "printf '1..1\\nok 1\\n'"
+build = "sh build.sh @G@"
+parser = "tap"
+min_tests = 1
+level = "unit"
+uses = { test-suite = 1 }
+
 [suite.unit]
 command = "sh suite.sh @G@"
-build = "sh build.sh @G@"
+build = "true"
 parser = "tap"
 min_tests = 1
 level = "unit"
@@ -151,7 +159,7 @@ uses = { test-suite = 1 }
 when = ["development", "test_step"]
 
 [impact]
-"hello.txt" = ["unit"]
+"hello.txt" = ["early", "unit"]
 "#;
 
 /// The first run records itself, reports a failure and waits for `release`. A later one is
@@ -171,7 +179,8 @@ while [ -f "$G/hold-second" ] && [ ! -f "$G/release-second" ] && [ $i -lt 1200 ]
 printf '1..1\nok 1\n'
 "#;
 
-/// The second build comes before the second run of the suite. With `hold-second` it waits for
+/// The build of the suite before it: the second one comes before the second check reaches the
+/// first run's suite, which would cancel that run anyway. With `hold-second` it waits for
 /// `release-build`; without, it says whether the first run is still alive.
 const BUILD: &str = r#"#!/bin/sh
 G=$1
