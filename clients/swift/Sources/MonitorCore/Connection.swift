@@ -295,11 +295,16 @@ public final class MonitorConnection {
         if case .raw(let r)? = c.body, r.path == "/announce/claim" { c.id = "announce" }
         var m = Mason_V1_ClientMessage()
         m.command = c
-        write(m)
+        let id = c.id
+        write(m) { [weak self] in self?.model.chatNotSent(command: id) }
     }
 
-    private func write(_ m: Mason_V1_ClientMessage) {
-        guard let t = socket, let text = try? m.jsonString() else { return }
-        Task { try? await t.send(text) }
+    /// `notSent` is called when the message was not handed to the socket: at once without one,
+    /// later when the send fails.
+    private func write(_ m: Mason_V1_ClientMessage, notSent: (@MainActor () -> Void)? = nil) {
+        guard let t = socket, let text = try? m.jsonString() else { notSent?(); return }
+        Task {
+            do { try await t.send(text) } catch { notSent?() }
+        }
     }
 }

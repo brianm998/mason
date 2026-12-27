@@ -283,6 +283,7 @@ public final class RemoteSession: ObservableObject {
         guard connection == nil else { connection?.start(); return }
         guard let d = paired else { forget(); return }
         state = .paired
+        model.chatBelongs(toDaemon: d.fingerprint)
         instance = LinkStatus.instance(host: d.host, record: nil)
         model.linkStatus = LinkStatus.looking(instance: instance)
         model.retryLink = { [weak self] in self?.pairingChanged() }
@@ -379,6 +380,7 @@ public final class RemoteSession: ObservableObject {
         if let r = store.load() { tokens.setToken(nil, forFingerprint: r.fingerprint) }
         dropConnection()
         store.clear()
+        model.chatBelongs(toDaemon: nil)
         model.linkStatus = nil
         model.retryLink = nil
         state = .unpaired
