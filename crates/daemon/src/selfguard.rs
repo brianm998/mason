@@ -893,18 +893,18 @@ fn agent_review(
         files: &ch.files,
         diff: &ch.diff,
         head,
+        range: &ch.range,
         hash,
         own: &own,
     };
     match crate::trustreview::review(c, &input, cfg.review_model.as_deref()) {
         Ok(r) => {
-            crate::attention::intervene(
+            crate::trustreview::record(
                 d,
-                "trust_review",
                 Some(c.task),
-                &format!("{}{}", crate::submit::REVIEWER_PREFIX, r.model),
+                Ok(&r),
                 &format!("{}: {}", r.verdict.name(), r.summary),
-                &crate::trustreview::record_json(&r, hash),
+                hash,
             );
             if r.verdict == crate::trustreview::Verdict::Approve && own.is_empty() {
                 let mut reasons = format!(
@@ -931,14 +931,7 @@ fn agent_review(
             wait_for_owner(c, head, &format!("{why}; {note}"), hash, coverable)
         }
         Err(e) => {
-            crate::attention::intervene(
-                d,
-                "trust_review",
-                Some(c.task),
-                crate::submit::REVIEWER_PREFIX,
-                &format!("failed: {e}"),
-                &crate::trustreview::failed_json(&e, hash),
-            );
+            crate::trustreview::record(d, Some(c.task), Err(&e), &format!("failed: {e}"), hash);
             let note = crate::trustreview::failed_note(&e);
             wait_for_owner(c, head, &format!("{why}; {note}"), hash, coverable)
         }
