@@ -1388,10 +1388,14 @@ pub(super) fn batch_ran_whole(filter: &str, detail: &str, suite: &str) -> Option
         .into_iter()
         .filter(|n| n.starts_with(&prefix))
         .collect();
-    if notes
-        .iter()
-        .any(|n| n.contains("by the owner") || n.contains("stopped") || n.contains("not selected"))
-    {
+    // Tests a test group left out were not run.
+    if notes.iter().any(|n| {
+        n.contains("by the owner")
+            || n.contains("stopped")
+            || n.contains("not selected")
+            || n.contains("picked tests left out (")
+            || n.contains(super::MEMBER_PASSED)
+    }) {
         return None;
     }
     if parts.contains(&"narrow=narrow")
