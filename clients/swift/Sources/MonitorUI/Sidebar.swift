@@ -94,9 +94,9 @@ struct SidebarPane: View {
                 // A new project is a new scroll view: top offset, no stale content-height estimate from the
                 // old list (#926). Later sidebar updates keep the project, so they keep the realised rows.
                 .id(model.project)
-                .onChange(of: model.scrollTarget) { _, target in scroll(target, proxy) }
+                .onChange(of: model.scrollTarget) { _, target in scroll(target, proxy, appeared: false) }
                 // The panel was hidden when the tile was clicked: it appears with the target already set.
-                .onAppear { scroll(model.scrollTarget, proxy) }
+                .onAppear { scroll(model.scrollTarget, proxy, appeared: true) }
             }
             ActiveSessionsPanel(model: model)
         }
@@ -105,12 +105,18 @@ struct SidebarPane: View {
         .paneProbe("sidebar-pane")
     }
 
-    /// Scrolls to a section a tile asked for, once. Next turn: the expanded section's rows are laid
-    /// out by then. The pinned area is outside the ScrollView, so the top is below it.
-    private func scroll(_ target: String?, _ proxy: ScrollViewProxy) {
+    /// Scrolls to a section a tile asked for, once: on a later turn, when the expanded section's rows
+    /// are laid out (`SidebarScroll`). The pinned area is outside the ScrollView, so the top is below it.
+    private func scroll(_ target: String?, _ proxy: ScrollViewProxy, appeared: Bool) {
         guard let t = target else { return }
         model.scrollTarget = nil
-        DispatchQueue.main.async { proxy.scrollTo(SidebarEntry.headerId(t), anchor: .top) }
+        let plan = SidebarScroll(motion: motion, appeared: appeared, unfolds: model.scrollTargetUnfolds)
+        let tick = memory.nextScroll()
+        DispatchQueue.main.asyncAfter(deadline: .now() + .milliseconds(plan.delayMs)) { [motion, memory] in
+            // A later click has its own scroll.
+            guard tick == memory.scrollTick else { return }
+            motion.run(plan.animation) { proxy.scrollTo(SidebarEntry.headerId(t), anchor: .top) }
+        }
     }
 
     @ViewBuilder func entry(_ e: SidebarEntry) -> some View {
