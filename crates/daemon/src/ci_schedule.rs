@@ -633,7 +633,12 @@ pub fn suites_as(
             started_ms: now,
             ..Default::default()
         });
-        let whole = match crate::suites::run_whole(d, pid, &ci.suites, &tip, asked.force, &|| {
+        // Under test groups the nightly is what times every test and sorts the groups again, so
+        // a suite some other run (a CI job) proved green at this commit still runs.
+        let timing = asked.trigger == full::NIGHTLY
+            && crate::test_groups::groups_of(d, &project_name(d, pid)).is_some();
+        let force = asked.force || timing;
+        let whole = match crate::suites::run_whole(d, pid, &ci.suites, &tip, force, &|| {
             !d.is_shutting_down()
         }) {
             Ok(w) => w,
