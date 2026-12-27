@@ -76,14 +76,7 @@ fn a_red_that_does_not_reproduce_files_fix_or_revert() {
     // `integration` is red on its first four invocations (the post-land run and its rerun, each
     // of which the suite judge repeats once when it is red) and green after (the confirmation
     // on the landing's own commit).
-    let counter = std::env::temp_dir().join(format!(
-        "postland-revert-{}-{}",
-        std::process::id(),
-        std::time::SystemTime::now()
-            .duration_since(std::time::UNIX_EPOCH)
-            .unwrap()
-            .as_nanos()
-    ));
+    let counter = outside_path("postland-revert");
     let flaky = format!(
         "#!/bin/sh\nc='{}'\nn=$(cat \"$c\" 2>/dev/null || echo 0)\necho $((n + 1)) > \"$c\"\n\
          echo 1..1\nif [ \"$n\" -lt 4 ]; then echo 'not ok 1 - integration (flaky)'; exit 1; fi\n\
