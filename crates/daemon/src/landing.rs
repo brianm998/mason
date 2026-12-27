@@ -21524,6 +21524,7 @@ impl Runner {
     /// hold (closing the "Fix or revert" task if one was filed). `false` in every other case: the
     /// caller files "Fix or revert" as before. A fix task for a known red, and a revert, are
     /// never reverted.
+    #[allow(clippy::too_many_arguments)]
     fn post_land_revert(
         &self,
         def: &mason_definition::Definition,
