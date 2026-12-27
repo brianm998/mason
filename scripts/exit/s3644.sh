@@ -3,9 +3,9 @@
 # Stage 3644: the release's installed-binary proof (scripts/package/e2e-installed.sh) against a
 # locally built tarball, with the fake agent. No network, no real LLM, no GitHub. A cargo test
 # cannot do this: it packages release binaries and drives several of them as installed programs.
-#  1. LAND and UPDATE pass on the unpacked tarball; the same tarball, signed with a throwaway key
-#     (a stand-in minisign where there is none), stands for the previous release, so this run's
-#     version is offered as its next patch.
+#  1. LAND and UPDATE pass on the unpacked tarball; the same build, with a fake agent that stops
+#     working after the update, signed with a throwaway key (a stand-in minisign where there is
+#     none), stands for the previous release, so this run's version is offered as its next patch.
 #  2. A step host that cannot start fails the script, which prints the daemon log.
 #  3. e2e-previous.sh: no published release leaves the folder empty; another API error fails.
 set -euo pipefail
@@ -52,8 +52,19 @@ SHIM
   PATH="$E2E_ROOT/shim:$PATH"; export PATH
 fi
 prev="$E2E_ROOT/previous"
-mkdir -p "$prev" "$E2E_ROOT/key"
-cp "$tarball" "$prev/"
+mkdir -p "$prev" "$E2E_ROOT/key" "$E2E_ROOT/old"
+# An older release's fake agent can stop working once the daemon is updated (0.1.0's sends no
+# contract token): this one drops the token as soon as the update's runtime is current, so the
+# second task lands only if the script moved the project to the new release's fake agent.
+tar -xzf "$tarball" -C "$E2E_ROOT/old"
+old=$(echo "$E2E_ROOT"/old/mason-*)
+cat > "$old/fake-claude" <<OLD
+#!/bin/sh
+[ ! -e "\$(dirname "\$0")/../../d/runtimes/current" ] || unset MASON_CONTRACT_TOKEN
+exec "$inst/fake-claude" "\$@"
+OLD
+chmod +x "$old/fake-claude"
+tar -C "$E2E_ROOT/old" -czf "$prev/$(basename "$tarball")" "$(basename "$old")"
 bash scripts/package/checksums.sh "$prev"
 minisign -G -E -f -W -p "$E2E_ROOT/key/pub" -s "$E2E_ROOT/key/sec" >/dev/null 2>&1 \
   || minisign -G -f -W -p "$E2E_ROOT/key/pub" -s "$E2E_ROOT/key/sec" >/dev/null

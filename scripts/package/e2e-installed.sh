@@ -12,7 +12,7 @@
 # UPDATE (when E2E_PREVIOUS_DIR holds the previous release): install it with install.sh into its
 # own prefix, start its daemon, land a task, offer E2E_NEW_TARBALL through the release channel
 # (file://, signed with a throwaway key), run `mason update`, and check that the new version runs,
-# the earlier task is still landed and another one lands.
+# the earlier task is still landed and another one lands (with the new release's fake agent).
 #
 # Environment:
 #   E2E_PREVIOUS_DIR     the previous release's tarball(s), SHA256SUMS and SHA256SUMS.minisig;
@@ -194,5 +194,12 @@ new_bin="$W/d/runtimes/$label"
 "$new_bin/masond" --version | grep -qF "$nv" || fail "the running runtime is not this run's build ($nv)"
 CLI="$new_bin/mason"
 [ "$(e2e_task_state "$first")" = landed ] || fail "task #$first is no longer landed after the update"
+# The project still names the previous release's fake agent, which need not work with the new daemon
+# (0.1.0's sends no contract token): point it at the new runtime's.
+toml="$W/c/projects/sample.toml"
+grep -q '^claude_bin = ' "$toml" || fail "$toml names no claude_bin"
+sed "s|^claude_bin = .*|claude_bin = \"$new_bin/fake-claude\"|" "$toml" > "$toml.new"
+mv "$toml.new" "$toml"
+m project reload --project sample || fail "mason project reload failed"
 land "updated to $label"
 echo "e2e-installed: UPDATE passed: $pv to $label; task #$first kept, task #$E2E_TASK landed"
