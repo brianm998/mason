@@ -370,11 +370,15 @@ fn replaced_history_and_odd_ref_files_are_left_to_git() {
     );
     same(&w.repo, &["rev-parse", "odd"]);
     std::fs::remove_file(&loose).unwrap();
-    std::os::unix::fs::symlink(w.repo.join(".git/refs/heads/main"), &loose).unwrap();
-    same(
-        &w.repo,
-        &["rev-parse", "--verify", "--quiet", "odd^{commit}"],
-    );
+    // A ref file that is a symbolic link; Windows has no `std::os::unix`.
+    #[cfg(unix)]
+    {
+        std::os::unix::fs::symlink(w.repo.join(".git/refs/heads/main"), &loose).unwrap();
+        same(
+            &w.repo,
+            &["rev-parse", "--verify", "--quiet", "odd^{commit}"],
+        );
+    }
 }
 
 #[test]

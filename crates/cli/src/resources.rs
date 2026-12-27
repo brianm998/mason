@@ -775,8 +775,18 @@ pub fn holder_class_lines(v: &Value, now: u64) -> Vec<String> {
                 .flatten()
                 .map(|(k, n)| format!("{k} x{n}"))
                 .collect();
+            let waits: Vec<&str> = h["waiting_for"]
+                .as_array()
+                .into_iter()
+                .flatten()
+                .filter_map(Value::as_str)
+                .collect();
+            let waits = match waits.is_empty() {
+                true => String::new(),
+                false => format!("; its task is also waiting for {}", waits.join(", ")),
+            };
             Some(format!(
-                "{} [{class}]: {} for {}",
+                "{} [{class}]: {} for {}{waits}",
                 h["label"].as_str().unwrap_or("?"),
                 uses.join(", "),
                 ago(now, h["since_ms"].as_u64().unwrap_or(0))
@@ -1343,6 +1353,21 @@ mod tests {
     }
 
     use super::*;
+
+    #[test]
+    fn a_holder_line_says_what_its_task_is_also_waiting_for() {
+        let row = |waiting_for: Value| {
+            serde_json::json!({"holders": [{"label": "#1 test", "pipeline": null, "class": "test",
+                "since_ms": 0, "uses": {"test-suite": 1}, "waiting_for": waiting_for}]})
+        };
+        let line = holder_class_lines(&row(serde_json::json!(["test-suite"])), 0).remove(0);
+        assert!(
+            line.ends_with("; its task is also waiting for test-suite"),
+            "{line}"
+        );
+        let line = holder_class_lines(&row(serde_json::json!([])), 0).remove(0);
+        assert!(!line.contains("waiting"), "{line}");
+    }
 
     #[test]
     fn a_refused_open_exits_with_the_refusal_code_and_never_runs_the_command() {

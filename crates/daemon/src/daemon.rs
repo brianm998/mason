@@ -51,6 +51,8 @@ pub struct Daemon {
     pub(crate) known_red_grace: Mutex<BTreeMap<String, u64>>,
     /// The `~ledger` re-runs this daemon started.
     pub(crate) ledger_reruns: crate::suites::LedgerReruns,
+    /// What this daemon's debt settling need not look at again yet.
+    pub(crate) settle_seen: crate::suites::SettleSeen,
     /// The answers `mason report` and `mason digest` are served from (F2).
     pub report_rollup: Arc<crate::report::Rollup>,
     /// `[order] unblock_credit_s` in ms (0: off), read at start.
@@ -471,6 +473,7 @@ impl Daemon {
             known_red_max: Mutex::default(),
             known_red_grace: Mutex::default(),
             ledger_reruns: Mutex::default(),
+            settle_seen: Mutex::default(),
             registry: std::sync::RwLock::new(registry),
             pool: Pool::with_workers("blocking", 4, 64, |t| shutdown.track(t)),
             view_pool: Pool::with_workers("views", 4, 64, |t| shutdown.track(t)),
