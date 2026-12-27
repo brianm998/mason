@@ -169,12 +169,12 @@ for step in "" test; do
   "$bin/conformance" editor-expected --data-dir "$root/d" --port "$port" --project web --step "$step" --out "$root/exp"
   if [ $swift_ok = 1 ]; then
     (cd clients/swift && swift build 2>&1 | tail -1)
-    clients/swift/.build/debug/monitor-tool editor --port "$port" --project web --step "$step" --out "$root/sw"
+    clients/swift/.build/debug/monitor-tool editor --data-dir "$root/d" --project web --step "$step" --out "$root/sw"
     "$bin/conformance" check --expected "$root/exp" --actual "$root/sw"
   fi
   if [ $kt_ok = 1 ]; then
     (cd clients/compose && gradle --no-daemon -q :app:installDist 2>&1 | grep -vE '^$' | head -5 || true)
-    clients/compose/app/build/install/app/bin/app editor --port "$port" --project web --step "$step" --out "$root/kt"
+    clients/compose/app/build/install/app/bin/app editor --data-dir "$root/d" --project web --step "$step" --out "$root/kt"
     "$bin/conformance" check --expected "$root/exp" --actual "$root/kt"
   fi
   if [ $swift_ok = 1 ] && [ $kt_ok = 1 ]; then "$bin/conformance" check --expected "$root/sw" --actual "$root/kt"; fi
