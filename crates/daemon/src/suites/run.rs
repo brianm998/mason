@@ -2646,11 +2646,21 @@ pub(super) fn rerun_failing(
             failures
                 .iter()
                 .filter(|f| still_ids.contains(&exit_id(f)))
-                .map(|f| real_name(f, &still))
+                .map(|f| match first_result_counts(suite) {
+                    true => real_name(f, &still),
+                    false => f.clone(),
+                })
                 .collect(),
         );
     }
     Rerun::Ran(still)
+}
+
+/// Whether a script that first ran in the rerun is judged by that run's line ([`real_name`]). Not
+/// in a `~ledger` re-run: its caller goes on with the scripts that never started by themselves,
+/// after keeping the ones that passed, so there they stay named as not run (#2655).
+pub(super) fn first_result_counts(suite: &Suite) -> bool {
+    is_exit_runner(suite) && !suite.name.ends_with("~ledger")
 }
 
 /// `name`, or, for a script that had never run and ran and failed in `later`, its line there:

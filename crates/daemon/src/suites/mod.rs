@@ -1681,7 +1681,7 @@ fn run_suite_credited(
                 // here on: it is its first failure, so the ledger, the base and the step's red
                 // rounds judge it as one, not as a script still unrun (s901866).
                 let first_ran: Vec<String> = match &rerun {
-                    Some(again) if is_exit_runner(suite) => failures
+                    Some(again) if run::first_result_counts(suite) => failures
                         .iter()
                         .filter(|f| !crate::exhausted::ran(f))
                         .map(|f| run::real_name(f, again))
@@ -1692,7 +1692,7 @@ fn run_suite_credited(
                 let relabelled: Vec<String> = failures
                     .iter()
                     .map(|f| match &rerun {
-                        Some(again) if is_exit_runner(suite) => run::real_name(f, again),
+                        Some(again) if run::first_result_counts(suite) => run::real_name(f, again),
                         _ => f.clone(),
                     })
                     .collect();
