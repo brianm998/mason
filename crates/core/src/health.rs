@@ -2558,8 +2558,11 @@ mod tests {
             "{}",
             f.summary
         );
-        assert!(f.evidence.iter().any(|e| e
-            == "position 8 of 19 in line, longest holder run 29 min, newest grant 10 min ago"));
+        assert!(f
+            .evidence
+            .iter()
+            .any(|e| e
+                == "position 8 of 19 in line, longest holder run 29 min, newest grant 10 min ago"));
         // Past position 8 x 50 min = 400 min, under the queue's 950 min.
         let f = at(8, 50 * MIN, 500 * MIN);
         assert!(
