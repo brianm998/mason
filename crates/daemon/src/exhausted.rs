@@ -189,7 +189,7 @@ pub fn across_tasks(
 /// filed 90 "fails at the merge base" tasks and known-red entries that way. Such a name is
 /// never recorded, compared at the base or added to the ledger.
 pub fn ran(name: &str) -> bool {
-    !name.contains("(not run:") && !name.starts_with("NOT RUN ")
+    !mason_testing::gates::never_ran(name)
 }
 
 /// Is this the last round the step may go back for (so another red fails the task)?
