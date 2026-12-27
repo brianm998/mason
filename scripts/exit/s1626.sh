@@ -7,6 +7,7 @@
 #  4. `overage` on a free account, and `credits` without `monthly_credit_usd`, stop the daemon
 #     starting; a missing env file does too.
 set -euo pipefail
+. "$(dirname "${BASH_SOURCE[0]}")/../lib/e2e.sh"
 cd "$(git rev-parse --show-toplevel)"
 root=$(mktemp -d /tmp/mason-s1626.XXXXXX); daemon=""
 cleanup() {
@@ -33,7 +34,7 @@ add() { m task add "$2" --project "$1" --body "do it" | sed -n 's/^Filed task #\
 start_daemon() {
   "$bin/masond" --port 0 --data-dir "$root/d" --config-dir "$root/c" --max-concurrent 1 --heartbeat-ms 100 --sweep-ms 3600000 --owner "$owner" 2>>"$root/masond.log" &
   daemon=$!
-  until m status >/dev/null 2>&1; do kill -0 "$daemon" || { cat "$root/masond.log" >&2; exit 1; }; sleep 0.1; done
+  daemon_wait "$daemon" "$root/masond.log" m status || exit 1
 }
 stop_daemon() { if [ -n "$daemon" ]; then kill "$daemon" 2>/dev/null || echo "(daemon already gone)" >&2; wait "$daemon" 2>/dev/null || echo "(daemon exited nonzero)" >&2; fi; daemon=""; }
 ci="git -c user.name=t -c user.email=t@t"

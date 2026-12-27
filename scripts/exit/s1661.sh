@@ -6,6 +6,7 @@
 # model, send again. The offscreen sheet snapshots (MonitorUITests) are the monitor-swift job's.
 # macOS only.
 set -euo pipefail
+. "$(dirname "${BASH_SOURCE[0]}")/../lib/e2e.sh"
 cd "$(git rev-parse --show-toplevel)"
 [ "$(uname)" = Darwin ] && [ -z "${MASON_SKIP_SWIFT:-}" ] && command -v swift >/dev/null \
   || { echo "s1661 SKIP: needs macOS and Swift"; exit 0; }
@@ -75,7 +76,7 @@ dport=$(python3 -I -c 'import socket; s = socket.socket(); s.bind(("127.0.0.1", 
 printf '[daemon]\nport = %s\n' "$dport" > "$root/c/daemon.toml"
 "$bin/masond" --data-dir "$root/d" --config-dir "$root/c" --max-concurrent 1 --heartbeat-ms 100 --sweep-ms 3600000 --owner "$owner" 2>>"$root/masond.log" &
 daemon=$!
-until m status >/dev/null 2>&1; do kill -0 "$daemon" || { cat "$root/masond.log" >&2; exit 1; }; sleep 0.1; done
+daemon_wait "$daemon" "$root/masond.log" m status || exit 1
 t=$(m task add "Quiet" --project p1 --body "talk about it" --proposed | sed -n 's/^Filed task #\([0-9]*\) .*/\1/p')
 [ -n "$t" ] || fail "no task was filed"
 mkdir -p "$root/d/w/p1/$t"

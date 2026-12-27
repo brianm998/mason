@@ -3,6 +3,7 @@
 # Stage 2804 exit test: `mason init --yes --workflow solo-fast` in a Swift package writes a
 # landing.toml with a `[[tier]]` naming the test step's suite, and the definition accepts it.
 set -euo pipefail
+. "$(dirname "${BASH_SOURCE[0]}")/../lib/e2e.sh"
 cd "$(git rev-parse --show-toplevel)"
 cargo build -q --workspace --bins
 bin=$PWD/target/debug/mason

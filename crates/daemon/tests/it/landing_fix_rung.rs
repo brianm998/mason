@@ -31,6 +31,11 @@ pub(crate) fn fixture(actions: Value, lint: bool, suite_times_out: bool) -> W {
 
 /// `fixture`, with `extra` landing.toml keys added at the top level.
 pub(crate) fn fixture_with(actions: Value, lint: bool, suite_times_out: bool, extra: &str) -> W {
+    fixture_of(actions, lint, suite_times_out, extra, false)
+}
+
+/// `rerun`: the integration suite can run named tests.
+fn fixture_of(actions: Value, lint: bool, suite_times_out: bool, extra: &str, rerun: bool) -> W {
     let scratch = Scratch::new("true", json!({"turns": [actions]}));
     scratch.write_project("scratch", "true", "");
     let mut definition = String::from(
@@ -71,6 +76,13 @@ level = "landing"
     );
     if !suite_times_out {
         definition = definition.replace("timeout = \"4s\"\n", "");
+    }
+    if rerun {
+        definition = definition.replacen(
+            "[suite.integration]\n",
+            "[suite.integration]\nrerun = \"sh checks.sh {tests}\"\n",
+            1,
+        );
     }
     let mut landing = String::from(
         r#"
@@ -158,6 +170,48 @@ pub(crate) fn both_landed(w: &W, a: TaskId, b: TaskId) {
     assert!(row.note.contains(head), "{}", row.note);
     assert_eq!(sh(&w.s.origin, &["rev-parse", "main"]).trim(), head);
     assert!(w.on_main("repair"));
+}
+
+#[test]
+fn a_fix_session_can_run_the_failing_test() {
+    let call = json!({"call": {"tool": "run_check",
+        "args": {"name": "tests", "suite": "integration", "tests": ["batch"]}}});
+    // The session commits its repair only when its context named the failing test and its error.
+    let repair = "printf '%s' \"$FAKE_PROMPT\" | grep -qF 'integration::batch failed with:' \
+                  && echo repaired > repair";
+    let mut turn = vec![call.clone(), json!({"sh": repair}), call];
+    turn.extend(
+        agent("test -f repair")
+            .as_array()
+            .unwrap()
+            .iter()
+            .cloned(),
+    );
+    let w = fixture_of(Value::Array(turn), false, false, "", true);
+    let (a, b) = pair(&w, "left");
+    both_landed(&w, a, b);
+    let logs = w.s.data_dir.join("t").join("batches").join("1");
+    let mut answers: Vec<_> = std::fs::read_dir(&logs)
+        .unwrap()
+        .map(|e| e.unwrap().path())
+        .filter(|p| p.extension().is_some_and(|e| e == "answer"))
+        .collect();
+    answers.sort();
+    let answers: Vec<String> = answers
+        .iter()
+        .map(|p| std::fs::read_to_string(p).unwrap())
+        .collect();
+    assert_eq!(answers.len(), 2, "{answers:?}");
+    // Before the repair the test is red, after it (not yet committed) green, each with the
+    // run's own output.
+    assert!(
+        answers[0].starts_with("FAILED") && answers[0].contains("not ok 1 - batch"),
+        "{answers:?}"
+    );
+    assert!(
+        answers[1].starts_with("PASSED") && answers[1].contains("ok 1 - batch"),
+        "{answers:?}"
+    );
 }
 
 #[test]

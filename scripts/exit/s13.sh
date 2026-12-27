@@ -10,6 +10,7 @@
 # The SwiftUI half needs macOS and Swift; it is skipped where they are missing.
 # Skipped, too, when MASON_SKIP_COMPOSE is set (CI's Rust job: the clients have jobs of their own).
 set -euo pipefail
+. "$(dirname "${BASH_SOURCE[0]}")/../lib/e2e.sh"
 cd "$(git rev-parse --show-toplevel)"
 if [ -n "${MASON_SKIP_COMPOSE:-}" ] || ! command -v java >/dev/null || ! command -v gradle >/dev/null; then
   echo "s13 skipped: needs Java and Gradle"; exit 0
@@ -62,7 +63,7 @@ start_demo() {
   rm -rf "$root/d"; mkdir -p "$root/d"
   "$bin/masond" --port 0 --demo-manual --data-dir "$root/d" --config-dir "$root/c" 2>>"$root/masond.log" &
   daemon=$!
-  until [ -s "$root/d/daemon.json" ]; do kill -0 "$daemon" || { cat "$root/masond.log" >&2; exit 1; }; sleep 0.1; done
+  daemon_wait "$daemon" "$root/masond.log" test -s "$root/d/daemon.json" || exit 1
 }
 stop_demo() { kill -9 "$daemon" 2>/dev/null || true; wait "$daemon" 2>/dev/null || true; daemon=""; }
 port() { sed -n 's/.*"port": *\([0-9]*\).*/\1/p' "$root/d/daemon.json"; }
@@ -219,7 +220,7 @@ printf '#!/bin/sh\nif [ -f %s/slow.flag ]; then mktemp %s/asleep.XXXXXX >/dev/nu
 rm -rf "$root/d"; mkdir -p "$root/d"
 "$bin/masond" --port 0 --data-dir "$root/d" --config-dir "$root/c" --heartbeat-ms 100 --sweep-ms 3600000 --max-concurrent 8 2>>"$root/masond.log" &
 daemon=$!
-until m status >/dev/null 2>&1; do kill -0 "$daemon" || { cat "$root/masond.log" >&2; exit 1; }; sleep 0.1; done
+daemon_wait "$daemon" "$root/masond.log" m status || exit 1
 # At start the daemon reads only what is already fetched, and the definition above was pushed
 # after the clone: until the watcher's first fetch the built-in pipeline is in force, and a task
 # admitted then runs `test = "true"` instead of the slow suite. Fetch and apply it now.

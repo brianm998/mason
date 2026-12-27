@@ -7,6 +7,7 @@
 #     back; the kept run-time choice is written as `fiscal-restraint`.
 #  3. The old name still works as a set (`mason llm policy spending`) and reads back as the new.
 set -euo pipefail
+. "$(dirname "${BASH_SOURCE[0]}")/../lib/e2e.sh"
 cd "$(git rev-parse --show-toplevel)"
 root=$(mktemp -d /tmp/mason-s2229.XXXXXX); daemon=""
 cleanup() {
@@ -26,7 +27,7 @@ dport=$(python3 -I -c 'import socket; s = socket.socket(); s.bind(("127.0.0.1", 
 printf '[daemon]\nport = %s\n\n[llm]\npolicy = "spending"\n' "$dport" > "$root/c/daemon.toml"
 "$bin/masond" --data-dir "$root/d" --config-dir "$root/c" --max-concurrent 1 --heartbeat-ms 100 --sweep-ms 3600000 --owner "$owner" 2>>"$root/masond.log" &
 daemon=$!
-until m status >/dev/null 2>&1; do kill -0 "$daemon" || { cat "$root/masond.log" >&2; exit 1; }; sleep 0.1; done
+daemon_wait "$daemon" "$root/masond.log" m status || exit 1
 
 echo "== 1. daemon.toml says spending: the policy reads as fiscal-restraint"
 got=$(m llm policy) || fail "mason llm policy failed"

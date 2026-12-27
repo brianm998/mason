@@ -24,7 +24,7 @@ mkdir -p "$root/c"
 m() { "$bin/mason" --data-dir "$root/d" --config-dir "$root/c" "$@"; }
 "$bin/masond" --data-dir "$root/d" --config-dir "$root/c" --port "$port" --owner "${USER:-owner}" 2>>"$root/masond.log" &
 daemon=$!
-until m status >/dev/null 2>&1; do kill -0 "$daemon" 2>/dev/null || fail "masond did not start"; sleep 0.1; done
+daemon_wait "$daemon" "$root/masond.log" m status || fail "masond did not start"
 m health pipeline --json | python3 -c 'import json,sys; d=json.load(sys.stdin); assert d["healthy"] is True and d["findings"]==[], d' \
   || fail "a healthy daemon reported findings: $(m health pipeline --json)"
 m health --json | python3 -c 'import json,sys; d=json.load(sys.stdin); assert d["pipeline"]["findings"]==[], d' \
