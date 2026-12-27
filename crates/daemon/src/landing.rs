@@ -13109,7 +13109,7 @@ impl Runner {
         // A search for the culprit runs what it is asked to.
         let searching = self.searching.load(std::sync::atomic::Ordering::SeqCst) > 0;
         if let Some(notes) = reuse.filter(|_| !searching) {
-            match self.member_passed(def, suite, wt, base) {
+            match self.member_passed(def, suite, wt) {
                 Ok(names) => passed = names,
                 Err(why) => notes.push(format!(
                     "{}: could not leave out what members passed: {why}",
@@ -13196,15 +13196,14 @@ impl Runner {
         any.then_some(out)
     }
 
-    /// The tests of `suite` that members' testing steps passed and nothing else in the tree at
-    /// `wt` can have changed (#3133, decision 2965), or in a few words why there are none. A
-    /// suite with no command for picked tests has nothing to leave out.
+    /// The tests of `suite` that members' testing steps passed and nothing since can have
+    /// changed (#3133, decision 2965), or in a few words why there are none. A suite with no
+    /// command for picked tests has nothing to leave out.
     fn member_passed(
         &self,
         def: &mason_definition::Definition,
         suite: &mason_testing::Suite,
         wt: &Path,
-        base: &str,
     ) -> Result<BTreeSet<String>, String> {
         let picks = suite
             .dev_command
@@ -13220,123 +13219,76 @@ impl Runner {
                 .map(|t| t.trim().to_string())
         };
         let whole = tree_of("HEAD").ok_or("the batch's tree could not be read")?;
-        let extra = self.unmerged_paths(wt, base)?;
+        let pkgs = crate::group_run::packages_of(wt).ok_or("cargo gave no package list")?;
+        let known = crate::filtercheck::universe(wt).tests;
         let hash = crate::suites::family_hash(def, suite);
         let mut members = vec![];
-        // Passes of a member whose green tree is the batch's own tree: they need no map.
+        // Passes of a member whose green tree is the batch's own tree: all of them count.
         let mut same_tree = BTreeSet::new();
         // Seen red for a member: it runs.
         let mut reds = BTreeSet::new();
-        let mut on_head = false;
+        let (mut on_head, mut recorded) = (false, false);
+        // Why the selection cannot say, for the members it cannot say it for.
+        let mut run_whole = vec![];
         for w in &self.waits {
-            let Some(f) = self.fps.get(&w.task.0) else {
-                continue;
-            };
-            let mut m = crate::cross_member::Member {
-                files: f.files.clone(),
-                ..Default::default()
-            };
             let failed = self.d.store.task_step_reds(w.task.0).unwrap_or_default();
             reds.extend(failed.into_iter().flat_map(|(_, names)| names));
             let green = self.d.store.last_task_step_green(w.task.0).ok().flatten();
-            let from = self
-                .d
-                .store
-                .last_task_step_green_base(w.task.0)
-                .ok()
-                .flatten()
-                .filter(|b| !b.is_empty());
-            if let (Some((gt, _)), Some(from), Some(head_tree)) = (green, from, tree_of(&w.head)) {
-                if tree_of(&gt).as_deref() == Some(head_tree.as_str()) {
-                    on_head = true;
-                    reds.extend(
-                        self.d
-                            .store
-                            .red_names(&project, &hash, &gt)
-                            .unwrap_or_default(),
-                    );
-                    let names =
-                        crate::suites::member_passes(&self.d, &project, def, suite, wt, &gt);
-                    if head_tree == whole {
-                        same_tree.extend(names.iter().cloned());
-                    }
-                    if let Some(drift) = definition_selection::paths_between(wt, &from, base) {
-                        m.drift = drift.into_iter().collect();
-                        m.greens = names;
-                    }
-                }
+            let (Some((gt, _)), Some(head_tree)) = (green, tree_of(&w.head)) else {
+                continue;
+            };
+            // A tested tree that is gone cannot be compared with anything.
+            if tree_of(&gt).as_deref() != Some(head_tree.as_str()) {
+                continue;
             }
-            members.push(m);
+            on_head = true;
+            reds.extend(
+                self.d
+                    .store
+                    .red_names(&project, &hash, &gt)
+                    .unwrap_or_default(),
+            );
+            let passed = crate::suites::member_passes(&self.d, &project, def, suite, wt, &gt);
+            if passed.is_empty() {
+                continue;
+            }
+            recorded = true;
+            if head_tree == whole {
+                same_tree.extend(passed);
+                continue;
+            }
+            let picked = crate::suites::picked_since(def, suite, wt, &gt, &pkgs, &known)
+                .map_err(|why| run_whole.push(why))
+                .ok();
+            members.push(crate::cross_member::Member { passed, picked });
         }
         if !on_head {
             return Err("no member has a green test step on its current head".into());
         }
-        if same_tree.is_empty() && members.iter().all(|m| m.greens.is_empty()) {
+        if !recorded {
             return Err("no test is recorded as passed on a member's green tree".into());
         }
-        let now = std::time::SystemTime::now()
-            .duration_since(std::time::UNIX_EPOCH)
-            .map_or(0, |d| d.as_secs());
-        let mut unknown = BTreeSet::new();
-        let mut names = BTreeSet::new();
-        match crate::covmap::load_fresh(now) {
-            Some(cov) => {
-                let found = crate::cross_member::droppable(&cov, &members, &extra);
-                // A name two source files hold may have passed in the other one.
-                let universe = crate::filtercheck::universe(wt).tests;
-                names = found.names;
-                names.retain(|n| universe.iter().filter(|k| &k.full == n).count() < 2);
-                unknown = found.unknown;
-            }
-            None if same_tree.is_empty() => return Err("there is no coverage map".into()),
-            None => {}
+        let mut places: std::collections::HashMap<&str, usize> = Default::default();
+        for k in &known {
+            *places.entry(k.full.as_str()).or_default() += 1;
         }
+        let mut names = crate::cross_member::droppable(&members, &|n| {
+            places.get(n).copied().unwrap_or(0)
+        });
         names.extend(same_tree);
-        names.retain(|n| !reds.contains(n));
+        let always = crate::suites::always_run(wt, &pkgs, &known);
+        names.retain(|n| !reds.contains(n) && !always.contains(n));
         if names.is_empty() {
-            let new = match unknown.iter().next() {
-                Some(f) => format!(
-                    " ({} changed file(s) the coverage map has never seen, such as {f})",
-                    unknown.len()
-                ),
-                None => String::new(),
-            };
-            return Err(format!(
-                "every passed test is new to the map, red for a member, or reached by another change{new}"
-            ));
+            return Err(match run_whole.first() {
+                Some(why) if run_whole.len() == members.len() => {
+                    format!("the selection runs the suite whole over what changed since: {why}")
+                }
+                _ => "every passed test is picked by what changed since, red for a member, in the \
+                      smoke or regression set, or cannot be placed"
+                    .to_string(),
+            });
         }
         Ok(names)
-    }
-
-    /// What the tree at `wt` holds that is in no member and not in `base`: a fix, a resolved
-    /// conflict, a regenerated file, or a member's file the tree has in another form.
-    fn unmerged_paths(&self, wt: &Path, base: &str) -> Result<BTreeSet<String>, String> {
-        let differ = |from: &str| -> Result<BTreeSet<String>, String> {
-            git::run(
-                wt,
-                &["diff", "--name-only", "--no-renames", "-z", from, "HEAD"],
-            )
-            .map(|t| {
-                t.split('\0')
-                    .map(str::trim)
-                    .filter(|p| !p.is_empty())
-                    .map(String::from)
-                    .collect()
-            })
-            .map_err(|_| "the batch's tree could not be compared".to_string())
-        };
-        let mut all = differ(base)?;
-        // The files the tree holds just as a member that changed them does.
-        let mut as_member = BTreeSet::new();
-        for w in &self.waits {
-            let Some(f) = self.fps.get(&w.task.0) else {
-                continue;
-            };
-            all.extend(f.files.iter().cloned());
-            let other = differ(&w.head)?;
-            as_member.extend(f.files.difference(&other).cloned());
-        }
-        Ok(all.difference(&as_member).cloned().collect())
     }
 
     /// What the rerun of a cut-off run needs to run, suite by suite (decision 2463): the batch's

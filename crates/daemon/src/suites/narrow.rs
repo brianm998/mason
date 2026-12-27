@@ -2000,16 +2000,7 @@ pub fn narrow_for_split_delta(
             "the impact map sends the parked tasks' files only to other suites".into(),
         ));
     }
-    let named = [
-        Some(suite.command.as_str()),
-        suite.build.as_deref(),
-        suite.dev_command.as_deref(),
-        suite.dev_build.as_deref(),
-    ]
-    .into_iter()
-    .flatten()
-    .collect::<Vec<_>>()
-    .join("\n");
+    let named = named_in(suite);
     let n = match crate::scope::narrow_against(
         wt,
         &paths,
@@ -2043,6 +2034,88 @@ pub fn narrow_for_split_delta(
         crate::scope::Narrow::Targets(t) => t,
     };
     Ok(DeltaPick::Run(Box::new(s), note, lines))
+}
+
+/// The tests of `suite` (of `known`, the worktree's) that may answer differently in `wt` than
+/// in the tree `tested`, on which a batch member passed: what the selection landing narrows with
+/// ([`narrow_for_split_delta`]) picks over every file that differs between the two, by name or
+/// by a whole target. `Err` says why it cannot say: nothing passed there vouches for `wt`.
+pub(crate) fn picked_since(
+    def: &Definition,
+    suite: &Suite,
+    wt: &Path,
+    tested: &str,
+    pkgs: &[crate::affected::Pkg],
+    known: &[crate::filtercheck::Known],
+) -> Result<std::collections::BTreeSet<String>, String> {
+    git::run(wt, &["cat-file", "-e", &format!("{tested}^{{tree}}")])
+        .map_err(|_| "its tested tree is not here".to_string())?;
+    // Without rename detection, so that the old name of a moved file is seen too.
+    let diff = git::run(
+        wt,
+        &["diff", "--name-only", "--no-renames", "-z", tested, "HEAD"],
+    )
+    .map_err(|_| "its tested tree could not be compared".to_string())?;
+    let all: Vec<String> = diff
+        .split('\0')
+        .filter(|p| !p.trim().is_empty())
+        .map(String::from)
+        .collect();
+    let (paths, _) = split_for_suite(def, suite, &all);
+    if paths.is_empty() {
+        return Ok(Default::default());
+    }
+    let (narrowed, _) = match crate::scope::narrow_against(
+        wt,
+        &paths,
+        true,
+        false,
+        &named_in(suite),
+        tested,
+    ) {
+        Ok(n) => n,
+        Err(why) if picks_nothing(&why) => return Ok(Default::default()),
+        Err(why) => return Err(why),
+    };
+    let lines = match narrowed {
+        crate::scope::Narrow::Packages(p) => p,
+        crate::scope::Narrow::Targets(t) => t,
+    };
+    Ok(crate::group_run::names_of(pkgs, known, &lines))
+}
+
+/// The tests of the worktree that the smoke set and the regression set name. Some of them read
+/// the source tree in ways no selection sees, so no member's pass stands in for them.
+pub(crate) fn always_run(
+    wt: &Path,
+    pkgs: &[crate::affected::Pkg],
+    known: &[crate::filtercheck::Known],
+) -> std::collections::BTreeSet<String> {
+    let lines: Vec<String> = [crate::scope::SMOKE_FILE, crate::scope::REGRESSION_FILE]
+        .iter()
+        .filter_map(|f| std::fs::read_to_string(wt.join(f)).ok())
+        .flat_map(|text| {
+            text.lines()
+                .map(|l| l.split('#').next().unwrap_or("").trim().to_string())
+                .collect::<Vec<_>>()
+        })
+        .filter(|l| !l.is_empty())
+        .collect();
+    crate::group_run::names_of(pkgs, known, &lines)
+}
+
+/// The text of a suite's commands: a change to a file they name runs the suite whole.
+fn named_in(suite: &Suite) -> String {
+    [
+        Some(suite.command.as_str()),
+        suite.build.as_deref(),
+        suite.dev_command.as_deref(),
+        suite.dev_build.as_deref(),
+    ]
+    .into_iter()
+    .flatten()
+    .collect::<Vec<_>>()
+    .join("\n")
 }
 
 /// Whether `suite`'s run stops at its first failing test binary (a `cargo test` or `cargo
@@ -2888,5 +2961,94 @@ mod shard_weight_tests {
         let lists = crate::shards::assign(&names, &w, 2);
         assert_eq!(lists[0].len(), 2);
         assert_eq!(lists[1].len(), 2);
+    }
+}
+
+#[cfg(test)]
+pub(super) mod picked_since_tests {
+    use super::*;
+
+    pub(super) const DEF: &str = r#"schema = 1
+start = "develop"
+
+[step.develop]
+type = "agent"
+category = "developing"
+next = "land"
+
+[step.land]
+type = "landing"
+category = "landing"
+on_red = "develop"
+max_rounds = 3
+
+[suite.cargo]
+command = "cargo test --workspace"
+dev_command = "cargo test {tests_for_change}"
+parser = "regex"
+pass_regex = '^test (.+) \.\.\. ok$'
+level = "unit"
+timeout = "5s"
+"#;
+
+    /// A one-crate workspace, then a commit that moves `b/src/data.txt` to `docs`. Gives the
+    /// tree before the move for `first`, and after it for anything else.
+    pub(super) fn moved(tested: &str) -> (tempfile::TempDir, String) {
+        let dir = tempfile::tempdir().unwrap();
+        let wt = dir.path();
+        let write = |p: &str, text: &str| {
+            std::fs::create_dir_all(wt.join(p).parent().unwrap()).unwrap();
+            std::fs::write(wt.join(p), text).unwrap();
+        };
+        let run = |args: &[&str]| git::run(wt, args).unwrap().trim().to_string();
+        write("Cargo.toml", "[workspace]\nresolver = \"2\"\nmembers = [\"b\"]\n");
+        write(
+            "b/Cargo.toml",
+            "[package]\nname = \"b\"\nversion = \"0.1.0\"\nedition = \"2021\"\n",
+        );
+        write("b/src/lib.rs", "#[test]\nfn b_one() {}\n");
+        write("b/src/data.txt", "a line that stays the same\n");
+        run(&["init", "-q"]);
+        let commit = |why: &str| {
+            run(&["add", "-A"]);
+            run(&[
+                "-c",
+                "user.name=T",
+                "-c",
+                "user.email=t@fixture",
+                "commit",
+                "-qm",
+                why,
+            ]);
+        };
+        commit("first");
+        let first = run(&["rev-parse", "HEAD^{tree}"]);
+        std::fs::create_dir_all(wt.join("docs")).unwrap();
+        run(&["mv", "b/src/data.txt", "docs/data.txt"]);
+        commit("moved");
+        let at = match tested {
+            "first" => first,
+            _ => run(&["rev-parse", "HEAD^{tree}"]),
+        };
+        (dir, at)
+    }
+
+    /// A file moved out of a crate is a deletion there. Git's rename detection would name only
+    /// where it went, a doc that picks nothing.
+    #[test]
+    fn the_old_name_of_a_moved_file_counts_as_a_change() {
+        let (dir, tested) = moved("first");
+        let wt = dir.path();
+        let def = mason_definition::parse(DEF).unwrap();
+        let suite = def.testing.suite("cargo").unwrap();
+        let pkgs = crate::group_run::packages_of(wt).unwrap();
+        let known = crate::filtercheck::universe(wt).tests;
+        let picked = picked_since(&def, suite, wt, &tested, &pkgs, &known).unwrap();
+        assert!(picked.contains("b_one"), "{picked:?}");
+        let gone = "0000000000000000000000000000000000000001";
+        assert_eq!(
+            picked_since(&def, suite, wt, gone, &pkgs, &known),
+            Err("its tested tree is not here".to_string())
+        );
     }
 }

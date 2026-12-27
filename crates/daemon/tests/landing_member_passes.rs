@@ -56,6 +56,22 @@ fn map() {
             let fns: BTreeSet<String> = fns.into_iter().map(String::from).collect();
             m.insert_test(bin, name, &fns, &BTreeSet::new());
         }
+        for bin in ["a/lib", "b/lib"] {
+            m.bins.insert(bin.into(), String::new());
+        }
+        // Measured with the change to `fa` that the members carry: a test is stale, and so run
+        // by landing's selection, only for what changes beyond it.
+        let a = changed(A, "fa");
+        for (file, text) in [
+            ("crates/a/src/lib.rs", a.as_str()),
+            ("crates/b/src/lib.rs", B),
+        ] {
+            for (name, hash) in mason_daemon::covtext::fn_hashes(text) {
+                m.fn_hashes.insert(covmap::fn_key(file, &name), hash);
+            }
+            m.file_hashes
+                .insert(file.into(), mason_daemon::covtext::residue_hash(text));
+        }
         std::fs::write(covmap::file_in(dir.path()), m.encode()).unwrap();
         covmap::set_dir(dir.path().to_path_buf());
         dir
@@ -91,6 +107,7 @@ max_rounds = 3
 "crates/**" = ["cargo"]
 "**.cfg" = ["cargo"]
 "**.md" = ["cargo"]
+"assets/**" = []
 
 [suite.cargo]
 command = "sh run.sh {log} whole"
@@ -111,7 +128,9 @@ timeout = "5s"
     );
     let manifest =
         |n: &str| format!("[package]\nname = \"{n}\"\nversion = \"0.1.0\"\nedition = \"2021\"\n");
-    let (ma, mb) = (manifest("a"), manifest("b"));
+    // a depends on b, so that the selection looks at a's tests for a change in b.
+    let ma = manifest("a") + "[dependencies]\nb = { path = \"../b\" }\n";
+    let mb = manifest("b");
     let extra = format!(
         "[schedule.nightly]\nkind = \"ci\"\nworkflow = \"full.yml\"\nrun_name = \"Full\"\n\
          when_quiet = \"24h\"\n{extra_toml}"
@@ -132,6 +151,8 @@ timeout = "5s"
             ("crates/a/src/lib.rs", A),
             ("crates/b/Cargo.toml", &mb),
             ("crates/b/src/lib.rs", B),
+            ("data.cfg", "base"),
+            ("assets/data.txt", "base"),
         ],
         "project setup",
     );
@@ -177,8 +198,11 @@ fn passed(w: &W, t: TaskId, kind: &str, names: &[&str]) {
 
 const ALL: &[&str] = &["a_one", "a_two", "a_new"];
 
-fn more(base: &str, name: &str) -> String {
-    format!("{base}\npub fn {name}() {{}}\n")
+/// `base` with the body of its `fn name` changed: a change that reaches what ran it.
+fn changed(base: &str, name: &str) -> String {
+    let was = format!("pub fn {name}() {{}}");
+    assert!(base.contains(&was));
+    base.replace(&was, &format!("pub fn {name}() {{ let _x = 1; }}"))
 }
 
 fn notes(w: &W) -> String {
@@ -227,7 +251,7 @@ fn skipped(line: &str) -> Vec<&'static str> {
 /// One task that edits `a`, with `seed` run once it exists. What its batch skipped.
 fn alone(seed: impl FnOnce(&W, TaskId)) -> (Vec<&'static str>, String) {
     let t = world(1, "", "", json!([]));
-    let a = more(A, "more_a");
+    let a = changed(A, "fa");
     let task = t.w.task_with("one", &[("crates/a/src/lib.rs", &a)], seed);
     land(&t, task);
     let ran = ran(&t.log);
@@ -244,6 +268,26 @@ fn a_whole_target_pick_leaves_out_what_the_member_passed_on_the_same_tree() {
         n.contains("3 test(s) left out because a member already passed them"),
         "{n}"
     );
+}
+
+#[test]
+fn a_smoke_or_regression_set_line_runs_though_a_member_passed_it() {
+    let t = world(1, "", "", json!([]));
+    t.w.s.push_files(
+        &[
+            (".mason/smoke-tests.txt", "-p a --lib -- a_one\n"),
+            (".mason/regression-tests.txt", "-p a --lib -- a_two # why\n"),
+        ],
+        "sets",
+    );
+    let a = changed(A, "fa");
+    let task =
+        t.w.task_with("one", &[("crates/a/src/lib.rs", &a)], |w, id| {
+            passed(w, id, "tree", ALL)
+        });
+    land(&t, task);
+    let ran = ran(&t.log);
+    assert_eq!(skipped(&ran[0]), ["a_new"], "{ran:?}\n{}", notes(&t.w));
 }
 
 #[test]
@@ -290,7 +334,7 @@ fn a_pass_the_testing_step_credited_from_run_check_is_not_run_again() {
             mason_daemon::daemon::now_ms(),
         )
         .unwrap();
-    let a = more(A, "more_a");
+    let a = changed(A, "fa");
     let task =
         t.w.task_with("one", &[("crates/a/src/lib.rs", &a)], |w, id| {
             passed(w, id, "develop", &["a_one"])
@@ -304,53 +348,97 @@ fn a_pass_the_testing_step_credited_from_run_check_is_not_run_again() {
 fn what_the_base_gained_since_the_members_step_is_run_again() {
     let (skip, n) = alone(|w, t| {
         passed(w, t, "tree", ALL);
-        w.s.push_files(&[("crates/b/src/lib.rs", &more(B, "drifted"))], "drift");
+        w.s.push_files(&[("crates/b/src/lib.rs", &changed(B, "fb"))], "drift");
     });
-    // a_two runs code of b; a_new is not in the map and the tree is no longer the member's.
+    // a_two runs the code of b that changed; a_new, which the map never measured, runs with
+    // the pick of its binary.
     assert_eq!(skip, ["a_one"], "{n}");
 }
 
-/// Two members: one edits `a` and passed [`ALL`], the other brings `files`.
+/// Two members: one edits `a` and passed [`ALL`], the other brings `files`. The second is filed
+/// before the first is admitted, so that one batch takes both; the markers make its run say so.
 fn two(files: &[(&str, &str)]) -> (World, TaskId, TaskId) {
     let t = world(2, "", "", json!([]));
-    let a = more(A, "more_a");
-    let one =
-        t.w.task_with("one", &[("crates/a/src/lib.rs", &a)], |w, id| {
-            passed(w, id, "tree", ALL)
-        });
-    let other = t.w.task("two", files);
-    (t, one, other)
+    let a = changed(A, "fa");
+    let mut theirs = files.to_vec();
+    theirs.push(("red-b.md", "x"));
+    let mut other = None;
+    let one = t.w.task_with(
+        "one",
+        &[("crates/a/src/lib.rs", &a), ("red-a.md", "x")],
+        |w, id| {
+            passed(w, id, "tree", ALL);
+            other = Some(w.task("two", &theirs));
+        },
+    );
+    (t, one, other.unwrap())
+}
+
+/// Lands both and gives the words of the first run, which was both members'.
+fn land_both(t: &World, one: TaskId, other: TaskId) -> Vec<String> {
+    land(t, one);
+    land(t, other);
+    let ran = ran(&t.log);
+    assert!(ran[0].starts_with("both "), "{ran:?}");
+    ran
 }
 
 #[test]
 fn another_members_change_that_reaches_a_passed_test_runs_it() {
-    let b = more(B, "more_b");
+    let b = changed(B, "fb");
     let (t, one, other) = two(&[("crates/b/src/lib.rs", &b)]);
-    land(&t, one);
-    land(&t, other);
-    let ran = ran(&t.log);
+    let ran = land_both(&t, one, other);
     assert_eq!(skipped(&ran[0]), ["a_one"], "{ran:?}\n{}", notes(&t.w));
 }
 
 #[test]
-fn a_file_the_map_has_never_seen_runs_everything() {
-    let (t, one, other) = two(&[("crates/b/data.cfg", "x")]);
-    land(&t, one);
-    land(&t, other);
-    let ran = ran(&t.log);
+fn a_file_the_selection_cannot_place_runs_everything() {
+    let (t, one, other) = two(&[("data.cfg", "x")]);
+    let ran = land_both(&t, one, other);
     assert!(skipped(&ran[0]).is_empty(), "{ran:?}");
     let n = notes(&t.w);
-    assert!(
-        n.contains("could not leave out what members passed") && n.contains("crates/b/data.cfg"),
-        "{n}"
+    assert!(n.contains("could not leave out what members passed"), "{n}");
+}
+
+#[test]
+fn a_change_that_runs_the_suite_whole_leaves_nothing_out() {
+    let manifest = "[workspace]\nresolver = \"2\"\nmembers = [\"crates/*\"]\n# changed\n";
+    let (t, one, other) = two(&[("Cargo.toml", manifest)]);
+    let ran = land_both(&t, one, other);
+    assert!(skipped(&ran[0]).is_empty(), "{ran:?}");
+    let n = notes(&t.w);
+    assert!(n.contains("`Cargo.toml` changed"), "{n}");
+}
+
+/// The other member's file is one the impact map sends to no cargo suite, or a doc: neither
+/// starts a test.
+fn starts_no_test(path: &str) {
+    let (t, one, other) = two(&[(path, "x")]);
+    let ran = land_both(&t, one, other);
+    assert_eq!(
+        skipped(&ran[0]),
+        ["a_one", "a_two", "a_new"],
+        "{ran:?}\n{}",
+        notes(&t.w)
     );
+}
+
+#[test]
+fn a_file_the_impact_map_sends_elsewhere_runs_nothing_again() {
+    starts_no_test("assets/data.txt");
+}
+
+#[test]
+fn a_doc_of_another_member_runs_nothing_again() {
+    starts_no_test("NOTES.md");
 }
 
 #[test]
 fn two_members_that_each_pass_a_test_and_break_it_together_turn_the_batch_red() {
     let t = world(2, "", "", json!([]));
-    let a = more(A, "more_a");
-    let b = more(B, "more_b");
+    let a = changed(A, "fa");
+    let b = changed(B, "fb");
+    let mut other = None;
     let one = t.w.task_with(
         "one",
         &[
@@ -358,13 +446,16 @@ fn two_members_that_each_pass_a_test_and_break_it_together_turn_the_batch_red() 
             ("red-a.md", "x"),
             ("named.cfg", "x"),
         ],
-        |w, id| passed(w, id, "tree", &["a_two"]),
+        |w, id| {
+            passed(w, id, "tree", &["a_two"]);
+            other = Some(w.task_with(
+                "two",
+                &[("crates/b/src/lib.rs", &b), ("red-b.md", "x")],
+                |w, id| passed(w, id, "tree", &["a_two"]),
+            ));
+        },
     );
-    let other = t.w.task_with(
-        "two",
-        &[("crates/b/src/lib.rs", &b), ("red-b.md", "x")],
-        |w, id| passed(w, id, "tree", &["a_two"]),
-    );
+    let other = other.unwrap();
     wait_for_reporting(
         "one to be sent back, or both to land",
         240,
@@ -385,8 +476,9 @@ fn two_members_that_each_pass_a_test_and_break_it_together_turn_the_batch_red() 
 #[test]
 fn a_probe_of_a_search_for_the_culprit_leaves_nothing_out() {
     let t = world(2, "", "", json!([]));
-    let a = more(A, "more_a");
-    let b = more(B, "more_b");
+    let a = changed(A, "fa");
+    let b = changed(B, "fb");
+    let mut other = None;
     let one = t.w.task_with(
         "one",
         &[
@@ -394,13 +486,16 @@ fn a_probe_of_a_search_for_the_culprit_leaves_nothing_out() {
             ("red-a.md", "x"),
             ("unnamed.cfg", "x"),
         ],
-        |w, id| passed(w, id, "tree", &["a_one"]),
+        |w, id| {
+            passed(w, id, "tree", &["a_one"]);
+            other = Some(w.task_with(
+                "two",
+                &[("crates/b/src/lib.rs", &b), ("red-b.md", "x")],
+                |w, id| passed(w, id, "tree", &["b_one"]),
+            ));
+        },
     );
-    let other = t.w.task_with(
-        "two",
-        &[("crates/b/src/lib.rs", &b), ("red-b.md", "x")],
-        |w, id| passed(w, id, "tree", &["b_one"]),
-    );
+    let other = other.unwrap();
     wait_for_reporting(
         "a probe of one member alone",
         240,
@@ -419,7 +514,7 @@ fn a_probe_of_a_search_for_the_culprit_leaves_nothing_out() {
 
 #[test]
 fn what_a_fix_forward_commit_changes_is_run_again() {
-    let fix = json!([{"sh": "git rm -q broken.md && echo 'pub fn fixed() {}' >> crates/b/src/lib.rs \
+    let fix = json!([{"sh": "git rm -q broken.md && sed -i.bak 's/pub fn fb() {}/pub fn fb() { let _x = 1; }/' crates/b/src/lib.rs && rm crates/b/src/lib.rs.bak \
         && git add -A && git -c user.name=Fix -c user.email=fix@fixture commit -sm 'Repair the batch'"}]);
     let t = world(
         1,
@@ -427,7 +522,7 @@ fn what_a_fix_forward_commit_changes_is_run_again() {
         "\n[on_red]\nladder = [\"rerun-failed\", \"fix\", \"bisect\"]\n",
         fix,
     );
-    let a = more(A, "more_a");
+    let a = changed(A, "fa");
     let task = t.w.task_with(
         "one",
         &[("crates/a/src/lib.rs", &a), ("broken.md", "x")],

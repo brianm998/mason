@@ -94,16 +94,23 @@ The names are left out of whole targets and packages as well as filtered lines, 
 as the groups. It covers the batch's pick, a batch suite run whole because it could not be
 narrowed or its definition changed, the re-check after a split and the rerun of a cut-off run.
 
-When the batch's tree is the member's tree, every such pass counts. Otherwise a passed test still
-runs when:
+When the batch's tree is the member's tree, every such pass counts. Otherwise landing asks the
+selection it narrows with, as the re-check after a split does, what may answer differently between
+the two trees: every file that differs (the other members' changes, what the base gained, resolved
+conflicts, regenerated files, fix-forward commits), less those the impact map sends only to other
+suites, each compared with its text in the member's tree. A passed test the pick holds, by name or
+by a whole target or package, runs. So the rule is as strict as landing itself: a file the
+selection places in no cargo test starts no test here either. A passed test also runs when:
 
-- another member's files, or what the base gained since the member's test step, reach it by the
-  coverage map (functions it ran, paths it read);
-- the batch's tree holds anything that is in no member and not in the base (a fix-forward commit,
-  a conflict resolved at landing, a regenerated file) and that reaches it;
-- the map does not know the test, its name is not unique, or one of those changed files is one the
-  map has never seen (and is not a doc);
-- there is no coverage map.
+- the selection runs the suite whole over that difference (a `Cargo.toml`, a file the suite's
+  command names), or the member's tested tree is gone: none of that member's passes count, and the
+  note says why;
+- its name is held by no test of the tree, or by two.
+
+One member's pass is enough.
+
+A test that a smoke or regression set line names is never left out: some of them read the whole
+source tree (the config census), which the selection cannot see.
 
 It also runs when it is on the known-red ledger, when a member was filed to fix it, or when it
 was red for a member in its last round or in this batch. "Tests the batch adds or edits always
