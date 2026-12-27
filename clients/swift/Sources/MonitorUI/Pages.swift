@@ -150,6 +150,9 @@ struct HomePage: View {
                     }
                 }
                 versionLine
+                if model.home == nil {
+                    ViewLoadingView(model: model, page: .home)
+                }
 
                 let questions = model.home?.attention.count ?? 0
                 if questions > 0 {
@@ -805,6 +808,8 @@ struct LandingPage: View {
                         .scrollToLandingFocus(model: model, proxy: proxy, anchor: .leading)
                     }
                 }
+            } else {
+                ViewLoadingView(model: model, page: .landing).padding(.horizontal, theme.spacingLarge)
             }
         }
     }
@@ -1704,6 +1709,10 @@ struct SectionPage: View {
                 case "compilation":
                     if let h = model.home, h.hasCompilation {
                         CompilationSection(model: model, c: h.compilation)
+                    } else if model.home == nil {
+                        section(MonitorModel.sectionTitle(name), theme: theme) {
+                            ViewLoadingView(model: model, page: .home, name: MonitorModel.sectionTitle(name))
+                        }
                     } else {
                         section(MonitorModel.sectionTitle(name), theme: theme) {
                             Text("Nothing is compiling.").font(theme.body()).foregroundStyle(theme.muted)
@@ -1789,7 +1798,11 @@ struct NeedsYouList: View {
                 Text(c).font(theme.body()).foregroundStyle(theme.muted)
                     .accessibilityIdentifier("section-count:needs_attention")
             }
-            if attention.isEmpty { Text("Nothing here.").font(theme.body()).foregroundStyle(theme.muted) }
+            if model.home == nil {
+                ViewLoadingView(model: model, page: .home, name: MonitorModel.sectionTitle("needs_attention"))
+            } else if attention.isEmpty {
+                Text("Nothing here.").font(theme.body()).foregroundStyle(theme.muted)
+            }
             VStack(alignment: .leading, spacing: theme.spacingLarge) {
                 NeedsYouQuestions(model: model, items: attention)
             }
@@ -1936,7 +1949,11 @@ struct StageRows: View {
                 Text(c).font(theme.body()).foregroundStyle(theme.muted)
                     .accessibilityIdentifier("section-count:\(name)")
             }
-            if rows.isEmpty { Text("Nothing here.").font(theme.body()).foregroundStyle(theme.muted) }
+            if model.sidebar == nil {
+                ViewLoadingView(model: model, page: .sidebar, name: MonitorModel.sectionTitle(name))
+            } else if rows.isEmpty {
+                Text("Nothing here.").font(theme.body()).foregroundStyle(theme.muted)
+            }
             cards(rows, view: view)
         }
     }

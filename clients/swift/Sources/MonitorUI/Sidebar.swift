@@ -83,6 +83,9 @@ struct SidebarPane: View {
                                     .accessibilityIdentifier("search:no-results")
                             }.frame(maxWidth: .infinity).padding(theme.spacing)
                         }
+                        if model.sidebar == nil {
+                            ViewLoadingView(model: model, page: .sidebar).padding(theme.spacing)
+                        }
                         ForEach(entries) { e in
                             entry(e).transition(.opacity)
                         }
