@@ -15,6 +15,8 @@ pub enum WholeState {
     Flaky,
     /// Failed only on quarantined or known-red tests: set aside, no green recorded.
     Excused,
+    /// Failed only tests of `warn` groups: no green recorded, and nothing filed.
+    Warned,
     /// Red (after the rerun), or the suite could not be judged.
     Red,
 }
@@ -266,6 +268,14 @@ pub fn run_whole_ranked(
                 notes,
                 ..
             } => part(WholeState::Flaky, notes.join("; "), vec![]),
+            SuiteRun::Done {
+                outcome: SuiteOutcome::Warned,
+                notes,
+                ..
+            } => {
+                let _ = d.store.clear_suite_red(&p.id, &s.name);
+                part(WholeState::Warned, notes.join("; "), vec![])
+            }
             SuiteRun::Done {
                 outcome: SuiteOutcome::Excused | SuiteOutcome::NotSelected | SuiteOutcome::Skipped,
                 notes,

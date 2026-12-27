@@ -157,6 +157,14 @@ public final class MonitorModel {
     public var settingsNotice: String?
     /// Counts the answers to settings saves, so a control showing a pending number can drop it when its save is refused.
     public var settingsAnswers = 0
+    /// The test groups being edited, for `testGroupsProject`; nil while nothing is changed.
+    public var testGroupsDraft: TestGroupsDraft?
+    public var testGroupsProject = ""
+    /// The daemon's refusal of the last save.
+    public var testGroupsError: String?
+    /// What a save means, while it waits for the owner's yes.
+    public var testGroupsAsk: String?
+    public var testGroupsSaving = false
     /// The release settings sheet (the gear on a configured project, #1703) is showing.
     public var releaseSettingsOpen = false
     /// The preview of the trigger change the sheet asked for (a unified diff), and the daemon's
@@ -1736,6 +1744,7 @@ public final class MonitorModel {
     }
 
     public func loadSettings() {
+        testGroupsSaving = false
         let p = editorProject
         if !p.isEmpty { raw("GET", SettingsPayload.settingsPath(project: p), id: "settings") }
         raw("GET", "/notify/settings", id: "notify-settings")
@@ -1767,6 +1776,64 @@ public final class MonitorModel {
         settingsNotice = nil
         raw("POST", SettingsPayload.settingsPath(project: editorProject), json: body, id: "settings-save")
     }
+    // MARK: test groups (docs/test-groups.md)
+
+    /// May this client change the groups of the loaded project?
+    public var canEditTestGroups: Bool { canAct && settings?.testGroups?.owner != false }
+
+    /// The draft of the loaded project, or nil while it shows what is saved.
+    public var activeTestGroupsDraft: TestGroupsDraft? {
+        testGroupsProject == settings?.project ? testGroupsDraft : nil
+    }
+
+    /// Change the draft, starting it from what is saved.
+    public func editTestGroups(_ edit: (inout TestGroupsDraft) -> Void) {
+        guard canEditTestGroups, !testGroupsSaving, let s = settings, let saved = s.testGroups else { return }
+        var d = activeTestGroupsDraft ?? TestGroupsDraft(saved)
+        edit(&d)
+        testGroupsProject = s.project
+        testGroupsDraft = d
+        testGroupsError = nil
+        testGroupsAsk = nil
+    }
+
+    public func presetTestGroups() {
+        editTestGroups { $0 = .preset(warnSlow: settings?.testGroups?.paired != true) }
+    }
+
+    public func cancelTestGroups() {
+        testGroupsDraft = nil
+        testGroupsError = nil
+        testGroupsAsk = nil
+    }
+
+    /// Send the draft as one change; asks first when it must be confirmed.
+    public func saveTestGroups(confirmed: Bool = false) {
+        guard canEditTestGroups, !testGroupsSaving, let s = settings, let saved = s.testGroups,
+              let d = activeTestGroupsDraft, d.isValid, d.isDirty(from: saved) else { return }
+        if !confirmed, let ask = d.confirmation(from: saved) { testGroupsAsk = ask; return }
+        testGroupsAsk = nil
+        testGroupsError = nil
+        testGroupsSaving = true
+        settingsNotice = nil
+        raw("POST", SettingsPayload.settingsPath(project: s.project),
+            json: d.payload(from: saved, confirm: confirmed), id: "test-groups-save")
+    }
+
+    private func testGroupsAnswered(_ r: Mason_V1_CommandResult) {
+        testGroupsSaving = false
+        if r.ok {
+            cancelTestGroups()
+            settingsNotice = Self.settingsDone(r.id)
+            loadSettings()
+        } else if r.status == 409 && r.error.contains("confirm: true") {
+            // The daemon wants a yes this client did not foresee.
+            testGroupsAsk = TestGroupsDraft.onRedText
+        } else {
+            testGroupsError = r.error
+        }
+    }
+
     public func changeNotifySetting(_ body: String) {
         settingsNotice = nil
         raw("POST", "/notify/settings", json: body, id: "notify-save")
@@ -2450,6 +2517,7 @@ public final class MonitorModel {
             releaseTriggerNotice = r.ok ? "Saved. The schedule reloaded." : r.error
             if r.ok { loadSettings() }
         }
+        if r.id == "test-groups-save" { testGroupsAnswered(r) }
         if ["settings-save", "notify-save", "notify-test", "schedule-run"].contains(r.id) {
             settingsNotice = r.ok ? Self.settingsDone(r.id) : r.error
             settingsAnswers += 1
