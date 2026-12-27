@@ -1,8 +1,9 @@
 // SPDX-License-Identifier: GPL-3.0-or-later
 
-//! A step waiting for a test-suite slot beside its own lease is not a silent host: a base check
-//! (#4106), whose wait is in the task's log, and its agent's own `mason run` (#4258), whose wait
-//! is the broker's alone.
+//! A step waiting for a test-suite slot beside its own lease (a base check) is not a silent
+//! host (#4106). The wait is only in the task's log, not in the broker's snapshot.
+//!
+//! Nor is one whose agent's own `mason run` waits (#4258): that wait is the broker's alone.
 
 use crate::health::{submit, world};
 use mason_core::TaskId;
