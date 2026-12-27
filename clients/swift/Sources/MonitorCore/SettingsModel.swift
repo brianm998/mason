@@ -47,6 +47,8 @@ public struct SettingsSnapshot: Equatable, Sendable {
     public var tracker: Tracker? = nil
     /// Absent when the daemon is too old to send it.
     public var inFlight: InFlight? = nil
+    /// The test groups; absent when the daemon is too old to send them.
+    public var testGroups: TestGroups? = nil
 
     public init() {}
 
@@ -64,6 +66,7 @@ public struct SettingsSnapshot: Equatable, Sendable {
             Schedule(name: $0["name"] as? String ?? "?", kind: $0["kind"] as? String ?? "task",
                      every: $0["every"] as? String ?? "", title: $0["title"] as? String ?? "")
         }
+        testGroups = TestGroups(answer: v)
         if let f = v["in_flight"] as? [String: Any] {
             inFlight = InFlight(cap: f["cap"] as? Int, takingSlots: f["taking_slots"] as? Int ?? 0,
                                 held: f["held"] as? Int ?? 0)
