@@ -1,0 +1,101 @@
+# Test groups
+
+A project may sort its tests into groups by how long they take, and say which groups run in which
+step. A project with no groups runs its tests as before: every rule below is off.
+
+## Settings (owner's, in the project's registration file)
+
+```toml
+[test_groups.fast]
+up_to_s = 1                                  # mean time below this; borders may be fractions
+steps = ["develop", "testing", "nightly"]
+
+[test_groups.medium]
+up_to_s = 20
+steps = ["testing", "nightly"]
+
+[test_groups.slow]                           # no up_to_s: everything longer
+steps = ["nightly"]
+on_red = "warn"                              # default "red"
+```
+
+- Groups are ordered by `up_to_s`. Exactly one group has no `up_to_s`, and no two are equal.
+- A mean equal to a border belongs to the longer group.
+- A group's name is lowercase letters, digits, `-` and `_`, and a border is above 0.
+- Every group names at least one step. `nightly` must cover every group, so every test runs at least once a night.
+- `on_red = "warn"` weakens a guard: only the owner sets it, with a confirmation.
+
+## Which group a test is in
+
+- The mean of the kept times of the test (`test_times`), without `wait:` hosts and `~ledger` rows,
+  over the 14 days before its newest one: an old host's times do not hold it for ever.
+- A test that has a group changes it only when its mean is more than 10% past the border, so a test
+  near a border does not flap. When the owner moves a border, all tests are sorted afresh.
+- A test with no time yet is `unmeasured`. It runs in `testing` and `nightly`, is never a warning,
+  and gets its group from its first recorded time.
+- A suite that records no time per test (exit scripts, fmt, clippy, guards) is not grouped and runs
+  as before. So does a suite with no recorded time yet, in every step.
+- Times are kept by bare test name, so tests of one name in two crates of a suite share a time and a
+  group.
+
+## Changing and reading them
+
+`mason project test-groups <P>` prints each group with its tests and estimated time; `set`, `remove`
+and `--preset time` change them (`GET|POST /projects/{name}/settings`, keys
+`test_groups.<name>.up_to_s|steps|on_red`; several keys in one `set` are checked and written as one).
+Setting or unsetting `on_red` needs a confirmation (`--yes`), and so does any change that puts
+more run time under `warn` groups: moving a border, or adding or removing a group beside one.
+Narrowing the `warn` range, and changing steps, do not.
+
+The estimated time of a group is, per suite, the sum of its tests' means over the suite's `shards`
+(1 without them), never less than its longest test. A test not recorded in the last 14 days is not
+counted. The unmeasured count is the tests that ran in those 14 days and recorded no time.
+
+## What runs
+
+The groups filter what the selection already picked; they never add a test to a narrowed pick.
+
+| Step    | Runs |
+| ------- | ---- |
+| develop | Picked tests in a `develop` group. A test the agent names itself always runs. |
+| testing | Picked tests in a `testing` group and unmeasured ones. One that already passed on the same tree is credited, not run again; one that did not is run. |
+| nightly | Every test in a `nightly` group, through MASON, so that its time is recorded. |
+| landing | As before: the groups filter nothing there. |
+
+A red to be proved again runs whatever its group, and so does a smoke or regression set line.
+`develop` also runs a test the change adds or edits, and under `testing` a level widened to
+`full` is filtered too; only an owner's `--testing-override` to `full` runs everything. A suite a
+landing split blamed for the task runs whole.
+
+Names are left out with libtest's `--skip`, which matches substrings: a name that would also skip
+a test that runs is left in. A shard runner gets the names as `leave` in `.mason/run.json`. A list
+too long for a command line leaves nothing out, and the note says so. Filtering needs a
+`dev_command` with `{tests_for_change}`: other suites (swift and other `narrow` units, exit
+scripts, a whole command of its own) run as before, doc tests are not filtered, and
+`mason check` shows and runs the unfiltered pick.
+
+`cargo-unit` and `cargo-build` checks read the groups of their own suite and then those of
+`cargo-workspace`. A gate check that left tests out records no green for the test step to reuse.
+
+The nightly is a `kind = "suites"` schedule that lists the timed suites. In a project with groups
+it runs a suite even when a CI job already proved it green at that commit, so that the tests are
+timed.
+
+A test left out by its group is **not run**, never passed: it is no credit, pays no debt, lifts no
+known red, and a filtered run is never recorded as a whole one. A pick with nothing left in the
+step's groups is said as such; it does not fall back to the whole suite.
+
+## A red in a `warn` group
+
+If every test that still fails is in a `warn` group, the run ends as passed with a warning. The
+names are recorded and shown yellow. It sends no task back, holds and splits no landing, starts no
+red pause and files no urgent task. One failing test of another group, an unmeasured test, a build
+error, a crash or a cut run makes it red as before.
+
+A warned test proves nothing: it is no green evidence, pays no debt, and never enters the known-red
+ledger. A post-land hold whose remaining reds are all in `warn` groups lifts.
+
+A CI job is judged from its log, and is a warning only when the log accounts for every failure: the
+names match the summaries' counts, and, without `test-shard.py`, cargo's closing
+`error: N targets failed` shows that `--no-fail-fast` ran every target. A red that names no test
+(lint, build, floor, a job list with no log) stays red.

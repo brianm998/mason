@@ -37,6 +37,17 @@ impl Pool {
         name: &str,
         threads: usize,
         queue: usize,
+        track: impl FnMut(thread::JoinHandle<()>),
+    ) -> Pool {
+        Self::with_start(name, threads, queue, || {}, track)
+    }
+
+    /// `with_workers`, running `start` once on each thread before it takes any work.
+    pub(crate) fn with_start(
+        name: &str,
+        threads: usize,
+        queue: usize,
+        start: fn(),
         mut track: impl FnMut(thread::JoinHandle<()>),
     ) -> Pool {
         let (tx, rx) = sync_channel::<Work>(queue);
@@ -47,14 +58,17 @@ impl Pool {
             let queued = queued.clone();
             let worker = thread::Builder::new()
                 .name(format!("{name}-{i}"))
-                .spawn(move || loop {
-                    let work = { rx.lock().unwrap_or_else(|e| e.into_inner()).recv() };
-                    match work {
-                        Ok(w) => {
-                            queued.fetch_sub(1, Ordering::SeqCst);
-                            let _ = std::panic::catch_unwind(std::panic::AssertUnwindSafe(w));
+                .spawn(move || {
+                    start();
+                    loop {
+                        let work = { rx.lock().unwrap_or_else(|e| e.into_inner()).recv() };
+                        match work {
+                            Ok(w) => {
+                                queued.fetch_sub(1, Ordering::SeqCst);
+                                let _ = std::panic::catch_unwind(std::panic::AssertUnwindSafe(w));
+                            }
+                            Err(_) => break,
                         }
-                        Err(_) => break,
                     }
                 })
                 .expect("spawn pool thread");

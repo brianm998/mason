@@ -26,6 +26,7 @@ pub(super) fn record_test_times(who: &Who, suite: &str, host: &str, results: &Re
         .d
         .store
         .record_test_times(&who.project, suite, host, &times, now_ms());
+    crate::test_groups::refresh(&who.d, &who.project, suite, &results.untimed());
 }
 
 /// Record each test executable's own time from a finished cargo run's log, whole or narrowed
@@ -626,7 +627,7 @@ fn record_ci_red(
         got.extend(
             log.lines()
                 .filter_map(|l| l.trim().strip_prefix("test "))
-                .filter_map(|r| r.strip_suffix(" ... FAILED"))
+                .filter_map(failed_verdict)
                 .map(str::to_string),
         );
         let ran: Vec<String> = got
@@ -1662,6 +1663,16 @@ pub(super) fn credited_not_run(output: &str) -> usize {
         .sum()
 }
 
+/// The name in what follows `test ` on a `FAILED` line, with or without the ` <0.123s>` that
+/// `--report-time` adds.
+fn failed_verdict(rest: &str) -> Option<&str> {
+    let untimed = match rest.rsplit_once(" <") {
+        Some((head, time)) if time.ends_with("s>") => head,
+        _ => rest,
+    };
+    untimed.strip_suffix(" ... FAILED")
+}
+
 /// Names libtest printed as `FAILED` at any point of the output: a test that failed and passed
 /// on an in-place repeat is flaky, so red on the tree.
 fn failed_lines(output: &str) -> Vec<String> {
@@ -1669,7 +1680,7 @@ fn failed_lines(output: &str) -> Vec<String> {
         .lines()
         .filter_map(|l| {
             let rest = l.trim().strip_prefix("test ")?;
-            let name = rest.strip_suffix(" ... FAILED")?;
+            let name = failed_verdict(rest)?;
             (!name.is_empty() && !name.contains(' ')).then(|| name.to_string())
         })
         .collect()
@@ -1805,6 +1816,55 @@ pub(super) fn record_evidence(
         who.task.map_or(0, |t| t.0 .0),
         run,
         &ev,
+        now_ms(),
+    );
+}
+
+/// The tests a finished local `run_check` of `suite` saw pass, kept under [`DEVELOP_KIND`] for
+/// the testing step's test groups. `tree` holds the worktree as the run saw it. Nothing else
+/// reads them, and a local red is not evidence: it only takes back an earlier pass of the name.
+#[allow(clippy::too_many_arguments)]
+pub(crate) fn record_develop_passes(
+    store: &mason_store::Store,
+    project: &str,
+    def: &Definition,
+    suite: &Suite,
+    task: u64,
+    tree: &str,
+    run: &str,
+    passed: bool,
+    log: &str,
+    env: &[(String, String)],
+    known: &[String],
+    cwd: &Path,
+) {
+    let ran = Ran {
+        code: if passed { 0 } else { 1 },
+        signal: 0,
+        output: log.to_string(),
+        stop: Stop::No,
+        timed_out: false,
+        stalled: None,
+        ran_ms: None,
+        narrowed: true,
+        resumed: None,
+        ran_on: Some(run.to_string()),
+        host: "local".to_string(),
+        step: None,
+    };
+    let j = judge_ran(suite, &ran, cwd);
+    let Some(ev) = evidence_of(suite, env, &ran, &j, known, false) else {
+        return;
+    };
+    let family = family_hash(def, suite);
+    let _ = store.drop_test_greens(project, &family, tree, DEVELOP_KIND, &ev.reds);
+    let _ = store.put_test_greens(
+        project,
+        &family,
+        tree,
+        DEVELOP_KIND,
+        &ev.greens,
+        task,
         now_ms(),
     );
 }
@@ -3151,6 +3211,13 @@ mod credit_tests {
     }
 
     const LOG: &str = "test a ... ok\ntest b ... ok\ntest c ... FAILED\n";
+
+    #[test]
+    fn failed_lines_read_timed_lines() {
+        let out = "test a ... FAILED <1.0s>\ntest m::b ... FAILED <0.000s>\ntest c ... FAILED\n\
+                   test d ... ok <0.1s>\ntest result: FAILED. 1 passed; 3 failed\n";
+        assert_eq!(failed_lines(out), names(&["a", "m::b", "c"]));
+    }
 
     #[test]
     fn a_check_run_records_its_passes_and_reds_and_a_total_only_for_a_whole_green_run() {

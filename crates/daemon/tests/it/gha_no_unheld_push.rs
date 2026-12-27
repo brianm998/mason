@@ -128,6 +128,7 @@ fn spec(id: &str) -> RunSpec {
         width: 0,
         first: vec![],
         skip: vec![],
+        leave: vec![],
     }
 }
 

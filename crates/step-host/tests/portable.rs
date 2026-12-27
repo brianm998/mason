@@ -1,6 +1,4 @@
 // SPDX-License-Identifier: GPL-3.0-or-later
-#![cfg(unix)]
-// Unix-only until the Windows IPC transport lands: mason-platform net.rs is a stub there, so the host cannot bind.
 //! The step host through its transport: connect, reattach after the controller
 //! is gone, and stop the child's tree.
 
@@ -14,16 +12,27 @@ use std::time::{Duration, Instant};
 const HOST: &str = env!("CARGO_BIN_EXE_step-host");
 
 /// A command that prints `first` and then stays alive for a minute.
-fn print_then_wait() -> Vec<&'static str> {
-    vec!["sh", "-c", "echo first; sleep 60"]
+fn print_then_wait() -> Vec<String> {
+    sh("echo first; sleep 60")
 }
 
-fn echo_and_exit() -> Vec<&'static str> {
-    vec!["sh", "-c", "echo out"]
+fn echo_and_exit() -> Vec<String> {
+    sh("echo out")
 }
 
-fn start(root: &Path, id: &str, cmd: &[&str]) -> HostInfo {
-    let mut o = SpawnOptions::new(HOST, root, id, cmd);
+/// `script` under the shell project commands run in: `sh`, or Git Bash on Windows (decision 0261).
+fn sh(script: &str) -> Vec<String> {
+    let shell = mason_platform::shell::shell_program().unwrap();
+    vec![
+        shell.to_string_lossy().into_owned(),
+        "-c".into(),
+        script.into(),
+    ]
+}
+
+fn start(root: &Path, id: &str, cmd: &[String]) -> HostInfo {
+    let cmd: Vec<&str> = cmd.iter().map(String::as_str).collect();
+    let mut o = SpawnOptions::new(HOST, root, id, &cmd);
     o.heartbeat = Duration::from_millis(50);
     o.linger = Duration::from_secs(30);
     spawn_host(&o).unwrap()

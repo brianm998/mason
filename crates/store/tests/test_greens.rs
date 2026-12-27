@@ -214,3 +214,26 @@ fn an_id_no_green_refers_to_is_pruned() {
     assert_eq!(count("test_greens"), 1);
     assert_eq!(s.credited_all("p", "h", "new", "github").unwrap().len(), 1);
 }
+
+/// A local develop pass (test groups) can be taken back by name, and the red full-run card, which
+/// reads any host kind, does not see it.
+#[test]
+fn develop_passes_are_dropped_by_name_and_are_no_green_rows() {
+    let (_d, st) = open();
+    let ab = names(&["a", "b"]);
+    st.put_test_greens("p", "h", "T", "develop", &ab, 1, 10)
+        .unwrap();
+    assert!(st.green_rows_of("p", &ab).unwrap().is_empty());
+
+    st.put_test_greens("p", "h", "T", "tree", &ab, 1, 10)
+        .unwrap();
+    st.drop_test_greens("p", "h", "T", "develop", &names(&["a", "unknown"]))
+        .unwrap();
+    let left = |kind: &str| -> Vec<String> {
+        let set = st.credited_all("p", "h", "T", kind).unwrap();
+        set.into_iter().collect()
+    };
+    assert_eq!(left("develop"), names(&["b"]));
+    assert_eq!(left("tree"), ab, "another host kind keeps its rows");
+    assert_eq!(st.green_rows_of("p", &ab).unwrap().len(), 2);
+}

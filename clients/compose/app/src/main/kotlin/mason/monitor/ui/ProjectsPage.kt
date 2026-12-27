@@ -192,9 +192,10 @@ internal fun CiCard(c: ProjectCardContent) {
     val ci = c.ci
     val shape = RoundedCornerShape(theme.radius)
     val red = ci.tone.redBackground
+    val warn = ci.tone == CiCardTone.WARN
     Column(
-        Modifier.fillMaxWidth().background(if (red) theme.ciRedBackground else theme.surface, shape)
-            .border(BorderStroke(1.dp, if (red) theme.ciRed else theme.border), shape)
+        Modifier.fillMaxWidth().background(if (red) theme.ciRedBackground else if (warn) theme.projectWarn else theme.surface, shape)
+            .border(BorderStroke(1.dp, if (red) theme.ciRed else if (warn) theme.slow else theme.border), shape)
             .padding(theme.spacingSmall)
             .testTag("project-card:ci:${c.project}:${ci.tone.name.lowercase()}"),
     ) {
@@ -218,7 +219,7 @@ internal fun CiCard(c: ProjectCardContent) {
         Row(verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.spacedBy(theme.spacingSmall)) {
             Text(
                 ci.fullLine,
-                style = theme.small(color = if (ci.fullTone.redBackground) theme.ciRed else theme.ciMuted),
+                style = theme.small(color = if (ci.fullTone.redBackground) theme.ciRed else if (ci.fullTone == CiCardTone.WARN) theme.slow else theme.ciMuted),
                 modifier = Modifier.testTag("project-card:ci-full:${c.project}"),
             )
             ci.fullLink?.let { url ->

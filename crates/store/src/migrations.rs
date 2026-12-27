@@ -1674,6 +1674,23 @@ const STEPS: &[&str] = &[
     // it was filed as once enough had. Additive.
     "ALTER TABLE held_proposals ADD COLUMN reporters TEXT NOT NULL DEFAULT '';
      ALTER TABLE held_proposals ADD COLUMN filed_task INTEGER;",
+    // Test groups (docs/test-groups.md): the group each measured test is in, and the borders
+    // the tests of a project were last sorted by. `grp` empty and `mean_ms` NULL: the test ran
+    // and recorded no time (unmeasured). Additive.
+    "CREATE TABLE test_group (
+         project  TEXT NOT NULL,
+         suite    TEXT NOT NULL,
+         test     TEXT NOT NULL,
+         grp      TEXT NOT NULL,
+         mean_ms  REAL,
+         since_ms INTEGER NOT NULL,
+         seen_ms  INTEGER NOT NULL,
+         PRIMARY KEY (project, suite, test)
+     );
+     CREATE TABLE test_group_borders (
+         project TEXT PRIMARY KEY,
+         borders TEXT NOT NULL
+     );",
 ];
 
 pub const SCHEMA_VERSION: u32 = STEPS.len() as u32;
