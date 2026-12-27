@@ -52,8 +52,8 @@ env:
 # Only `windows` runs on a Dependabot pull request (s2944 keeps it unconditional). Each run was
 # the full matrix with no max-parallel, and Dependabot rebased its open pull requests whenever
 # develop changed the files they touch: on 2026-12-16 three rebases took 17 of the account's 20
-# runners and queued 76 more jobs, ahead of a landing. dependabot-issues.yml files each one as an
-# issue MASON imports; the task makes the change on its own branch, where MASON tests it.
+# runners and queued 76 more jobs, ahead of a landing. The repository has no Dependabot
+# configuration now; the `deps` schedule (scripts/outdated.py) files updates as MASON tasks.
 jobs:
   lint:
     if: github.event.pull_request.user.login != 'dependabot[bot]'

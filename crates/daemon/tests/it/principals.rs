@@ -334,3 +334,84 @@ fn a_websocket_opened_with_a_run_token_carries_the_agent_into_every_command() {
     assert_eq!(state_of(&s.d, target), before);
     c.close();
 }
+
+/// The LAN routes over plain TCP (the guard and the socket, without TLS), and two paired owner
+/// devices: the port, and each device's id.
+fn lan_served(d: &Arc<Daemon>) -> (u16, u64, u64) {
+    let pair = |name: &str| {
+        let hash = mason_daemon::lan::sha256_hex(name.as_bytes());
+        d.store.create_device(name, "owner", &hash, 1).unwrap()
+    };
+    let ids = (pair("first-token"), pair("second-token"));
+    let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+    listener.set_nonblocking(true).unwrap();
+    let port = listener.local_addr().unwrap().port();
+    let app = mason_daemon::lan::router(d.clone());
+    std::thread::spawn(move || {
+        let rt = tokio::runtime::Builder::new_multi_thread()
+            .worker_threads(2)
+            .enable_all()
+            .build()
+            .unwrap();
+        rt.block_on(async move {
+            let listener = tokio::net::TcpListener::from_std(listener).unwrap();
+            let _ = axum::serve(listener, app).await;
+        });
+    });
+    (port, ids.0, ids.1)
+}
+
+fn revoke(port: u16, id: u64) {
+    let hdr = [("authorization", "Bearer second-token")];
+    let path = format!("/devices/{id}/revoke");
+    let (code, out) = call(port, "POST", &path, &hdr, &json!({}));
+    assert_eq!(code, 200, "{out}");
+}
+
+/// Read until the daemon ends the connection; silence for 20 s is a failure.
+fn closed(c: &mut Client) {
+    while let Ok(m) = c.recv(Duration::from_secs(20)) {
+        assert!(m.is_some(), "the connection stayed open");
+    }
+}
+
+#[test]
+fn a_device_revoked_before_its_first_message_is_disconnected() {
+    let s = Scratch::new("true", json!({"steps": {}}));
+    s.write_project("scratch", "true", "");
+    let d = s.start_with(|c| c.owner_names = vec!["brian".into()]);
+    let (port, first, second) = lan_served(&d);
+    let mut told = Client::connect_as_device(port, Encoding::Json, "first-token").unwrap();
+    revoke(port, first);
+    assert!(told.hello(0, true).is_err(), "a revoked device was welcomed");
+    // The row alone decides too, with nothing announced.
+    let mut silent = Client::connect_as_device(port, Encoding::Json, "second-token").unwrap();
+    assert!(d.store.revoke_device(second, 2).unwrap());
+    assert!(silent.hello(0, true).is_err(), "a revoked row was welcomed");
+}
+
+#[test]
+fn a_device_revoked_during_a_session_is_disconnected() {
+    let s = Scratch::new("true", json!({"steps": {}}));
+    s.write_project("scratch", "true", "");
+    let d = s.start_with(|c| c.owner_names = vec!["brian".into()]);
+    let (port, first, _second) = lan_served(&d);
+    let mut gone = Client::connect_as_device(port, Encoding::Json, "first-token").unwrap();
+    let mut stays = Client::connect_as_device(port, Encoding::Json, "second-token").unwrap();
+    gone.hello(0, true).unwrap();
+    stays.hello(0, true).unwrap();
+    revoke(port, first);
+    closed(&mut gone);
+    stays
+        .send(&ClientMessage {
+            body: Some(client_message::Body::Ping(Ping { nonce: 7 })),
+        })
+        .unwrap();
+    loop {
+        let m = stays.recv(Duration::from_secs(20)).unwrap();
+        let m = m.expect("no answer on the other device's session");
+        if matches!(m.body, Some(server_message::Body::Pong(_))) {
+            break;
+        }
+    }
+}
