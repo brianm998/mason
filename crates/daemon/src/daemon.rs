@@ -946,6 +946,9 @@ impl Daemon {
             }
             tracing::info!(project = name, changed = ?changed, "registration reloaded");
         }
+        if changed.iter().any(|k| k == "test_groups") {
+            crate::test_groups::sync(self, name);
+        }
         // The repository's own remote is not part of the registration, so the credential look
         // is repeated for every reload, changed file or not.
         if changed

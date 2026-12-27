@@ -157,6 +157,16 @@ class GroupsTest(unittest.TestCase):
         self.assertEqual(ran(r.stdout), sorted(ALL))
         self.assertEqual(fx.cargo_calls(), [])
 
+    def test_the_names_test_groups_leave_out_run_nowhere_and_are_no_credit(self):
+        fx = Fixture(shards=1)
+        with open(fx.run_json, "w") as f:
+            json.dump({"shards": 1, "leave": ["t_a_two", "t_b_one"]}, f)
+        r = fx.sh(1, *two())
+        self.assertEqual(r.returncode, 0, r.stdout + r.stderr)
+        self.assertEqual(ran(r.stdout), sorted(set(ALL) - {"t_a_two", "t_b_one"}))
+        self.assertIn("2 test(s) left out by test groups", r.stdout)
+        self.assertNotIn("credited", r.stdout)
+
 
 if __name__ == "__main__":
     unittest.main()
