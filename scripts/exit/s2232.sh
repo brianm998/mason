@@ -6,6 +6,7 @@
 # same request without the switch queues (it is an owner's pause), and is refused on its next
 # poll once the switch goes on.
 set -euo pipefail
+. "$(dirname "${BASH_SOURCE[0]}")/../lib/e2e.sh"
 cd "$(git rev-parse --show-toplevel)"
 
 root=$(mktemp -d /tmp/mason-s2232.XXXXXX); daemon=""; waiter=""
@@ -25,7 +26,7 @@ die() { echo "$1" >&2; tail -20 "$root/masond.log" >&2 || true; exit 1; }
 : > "$root/masond.log"
 "$bin/masond" --port 0 --data-dir "$root/d" --config-dir "$cdir" --heartbeat-ms 100 --sweep-ms 3600000 2>>"$root/masond.log" &
 daemon=$!
-until m status >/dev/null 2>&1; do kill -0 "$daemon" || die "masond did not start"; sleep 0.1; done
+daemon_wait "$daemon" "$root/masond.log" m status || die "masond did not start"
 m resources limit test-suite 0 >/dev/null
 
 echo "== coordinator_only: refused at once, the command never runs"

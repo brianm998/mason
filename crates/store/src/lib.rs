@@ -3145,16 +3145,20 @@ impl Store {
             names.to_vec(),
         );
         self.write(move |c| {
-            let mut ins = c.prepare(
-                "INSERT INTO test_greens(project, def_hash, tree, host_kind, test, task, at_ms) \
-                 VALUES (?1,?2,?3,?4,?5,?6,?7) \
-                 ON CONFLICT(project, def_hash, tree, host_kind, test) DO NOTHING",
-            )?;
-            for name in &n {
-                ins.execute(params![p, d, t, h, name, task as i64, now_ms as i64])?;
+            if !n.is_empty() {
+                put_greens(c, [&p, &d, &t, &h], &n, task, now_ms)?;
             }
             let cut = now_ms.saturating_sub(TEST_GREEN_KEEP_MS) as i64;
             c.execute("DELETE FROM test_greens WHERE at_ms < ?1", params![cut])?;
+            // An id whose newest green is past the cut has none left.
+            c.execute(
+                "DELETE FROM test_green_keys WHERE last_ms < ?1",
+                params![cut],
+            )?;
+            c.execute(
+                "DELETE FROM test_green_names WHERE last_ms < ?1",
+                params![cut],
+            )?;
             c.execute("DELETE FROM test_reds WHERE at_ms < ?1", params![cut])?;
             c.execute("DELETE FROM test_green_runs WHERE at_ms < ?1", params![cut])?;
             Ok(())
@@ -3226,10 +3230,12 @@ impl Store {
         );
         self.read(move |c| {
             let mut q = c.prepare(
-                "SELECT g.test FROM test_greens g \
-                 WHERE g.project = ?1 AND g.def_hash = ?2 AND g.tree = ?3 AND g.host_kind = ?4 \
-                 AND NOT EXISTS (SELECT 1 FROM test_reds r WHERE r.project = g.project \
-                   AND r.def_hash = g.def_hash AND r.tree = g.tree AND r.test = g.test)",
+                "SELECT n.name FROM test_green_keys k \
+                 CROSS JOIN test_greens g ON g.key_id = k.id \
+                 CROSS JOIN test_green_names n ON n.id = g.name_id \
+                 WHERE k.project = ?1 AND k.def_hash = ?2 AND k.tree = ?3 AND k.host_kind = ?4 \
+                 AND NOT EXISTS (SELECT 1 FROM test_reds r WHERE r.project = k.project \
+                   AND r.def_hash = k.def_hash AND r.tree = k.tree AND r.test = n.name)",
             )?;
             let rows = q.query_map(params![p, d, t, h], |r| r.get::<_, String>(0))?;
             rows.collect()
@@ -3252,9 +3258,9 @@ impl Store {
         );
         self.read(move |c| {
             let mut q = c.prepare(
-                "SELECT tree FROM test_greens \
+                "SELECT tree FROM test_green_keys \
                  WHERE project = ?1 AND def_hash = ?2 AND host_kind = ?3 \
-                 GROUP BY tree ORDER BY MAX(at_ms) DESC LIMIT ?4",
+                 ORDER BY last_ms DESC, tree LIMIT ?4",
             )?;
             let rows = q.query_map(params![p, d, h, limit as i64], |r| r.get::<_, String>(0))?;
             rows.collect()
@@ -3310,10 +3316,12 @@ impl Store {
         self.read(move |c| {
             let marks = vec!["?"; t.len()].join(",");
             let mut q = c.prepare(&format!(
-                "SELECT DISTINCT g.tree, g.test FROM test_greens g \
-                 WHERE g.project = ? AND g.test IN ({marks}) AND NOT EXISTS \
-                   (SELECT 1 FROM test_reds r WHERE r.project = g.project AND r.tree = g.tree \
-                    AND (r.test = g.test OR substr(r.test, 1, length(g.test) + 2) = g.test || ' (') \
+                "SELECT DISTINCT k.tree, n.name FROM test_green_names n \
+                 CROSS JOIN test_green_keys k \
+                 CROSS JOIN test_greens g ON g.key_id = k.id AND g.name_id = n.id \
+                 WHERE k.project = ? AND n.name IN ({marks}) AND NOT EXISTS \
+                   (SELECT 1 FROM test_reds r WHERE r.project = k.project AND r.tree = k.tree \
+                    AND (r.test = n.name OR substr(r.test, 1, length(n.name) + 2) = n.name || ' (') \
                     AND r.at_ms >= g.at_ms)"
             ))?;
             let args = std::iter::once(&p).chain(t.iter());
@@ -9628,6 +9636,56 @@ fn src_of(n: i64) -> mason_core::progress::Source {
         5 => Minimum,
         _ => None,
     }
+}
+
+/// The greens of one key `[project, def_hash, tree, host_kind]` (#3976): the key and each name
+/// are stored once; a green already there stays as it is. `last_ms` moves only with a new green.
+fn put_greens(
+    c: &Connection,
+    key: [&String; 4],
+    names: &[String],
+    task: u64,
+    now_ms: u64,
+) -> rusqlite::Result<()> {
+    let [p, d, t, h] = key;
+    let at = now_ms as i64;
+    c.execute(
+        "INSERT INTO test_green_keys(project, def_hash, tree, host_kind, last_ms) \
+         VALUES (?1,?2,?3,?4,?5) ON CONFLICT(project, def_hash, tree, host_kind) DO NOTHING",
+        params![p, d, t, h, at],
+    )?;
+    let key_id: i64 = c.query_row(
+        "SELECT id FROM test_green_keys \
+         WHERE project = ?1 AND def_hash = ?2 AND tree = ?3 AND host_kind = ?4",
+        params![p, d, t, h],
+        |r| r.get(0),
+    )?;
+    let mut new_name = c.prepare(
+        "INSERT INTO test_green_names(name, last_ms) VALUES (?1,?2) ON CONFLICT(name) DO NOTHING",
+    )?;
+    let mut name_id = c.prepare("SELECT id FROM test_green_names WHERE name = ?1")?;
+    let mut green = c.prepare(
+        "INSERT INTO test_greens(key_id, name_id, task, at_ms) VALUES (?1,?2,?3,?4) \
+         ON CONFLICT(key_id, name_id) DO NOTHING",
+    )?;
+    let mut touch =
+        c.prepare("UPDATE test_green_names SET last_ms = ?2 WHERE id = ?1 AND last_ms < ?2")?;
+    let mut added = false;
+    for name in names {
+        new_name.execute(params![name, at])?;
+        let id: i64 = name_id.query_row(params![name], |r| r.get(0))?;
+        if green.execute(params![key_id, id, task as i64, at])? > 0 {
+            touch.execute(params![id, at])?;
+            added = true;
+        }
+    }
+    if added {
+        c.execute(
+            "UPDATE test_green_keys SET last_ms = ?2 WHERE id = ?1 AND last_ms < ?2",
+            params![key_id, at],
+        )?;
+    }
+    Ok(())
 }
 
 fn marks_text(m: &std::collections::BTreeMap<String, u64>) -> String {

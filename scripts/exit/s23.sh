@@ -12,6 +12,7 @@
 #  5. The daemon speaks only with speech turned on and no monitor claiming, in order, through its
 #     configured command.
 set -euo pipefail
+. "$(dirname "${BASH_SOURCE[0]}")/../lib/e2e.sh"
 cd "$(git rev-parse --show-toplevel)"
 root=$(mktemp -d /tmp/mason-s23.XXXXXX); daemon=""; pids=()
 export MASON_OWNER_SECRET_FILE="$root/d/owner.secret"

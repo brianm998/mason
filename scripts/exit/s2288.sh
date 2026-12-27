@@ -43,7 +43,7 @@ TOML
 
 "$bin/masond" --port 0 --data-dir "$root/d" --config-dir "$cdir" --heartbeat-ms 100 --sweep-ms 3600000 --owner "$owner" 2>"$root/masond.log" &
 daemon=$!
-until m status >/dev/null 2>&1; do kill -0 "$daemon" || fail "masond did not start"; sleep 0.1; done
+daemon_wait "$daemon" "$root/masond.log" m status || fail "masond did not start"
 
 cat > "$root/items.json" <<'JSON'
 [{"name": "APPLE_P12", "scope": "env:release", "how": "Export the certificate", "encode": "base64"},
