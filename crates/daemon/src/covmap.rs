@@ -3021,6 +3021,24 @@ pub fn clear_wait(dir: &Path) {
     }
 }
 
+/// Forget a run that ended with an earlier daemon, so that the next one need not wait out its
+/// limit. `left` is the `out_since` this daemon found at its start; a run started since has
+/// another. A run made on this machine works inside the daemon and cannot outlive it. One on
+/// GitHub or a node can, and has a live record: it is adopted, not forgotten. `true` if forgotten.
+pub fn forget_lost_run(dir: &Path, left: u64) -> bool {
+    let mut st = load_state(dir);
+    if left == 0
+        || st.out_since != left
+        || !crate::remote::live_run_ids(&dir.join("remote"), "covmap-").is_empty()
+    {
+        return false;
+    }
+    st.out_since = 0;
+    save_state(dir, &st);
+    tracing::info!("coverage map: the run an earlier daemon was making ended with it; a new one may start");
+    true
+}
+
 /// Wait for lease `id` until it is granted. `true` when granted. A shutdown ends the wait: the
 /// lease is closed and the wait forgotten. A moving base does not: the lease keeps its place,
 /// and the caller reads the tip once it is granted.
@@ -3298,7 +3316,9 @@ pub fn spawn(d: &std::sync::Arc<crate::daemon::Daemon>) {
     if every.is_zero() {
         return;
     }
-    set_dir(d.cfg.data_dir.join("covmap"));
+    let dir = d.cfg.data_dir.join("covmap");
+    set_dir(dir.clone());
+    let left = load_state(&dir).out_since;
     let mut first = true;
     crate::bg::spawn_loop(d, "covmap", move |weak| {
         crate::bg::sleep(if first {
@@ -3306,10 +3326,15 @@ pub fn spawn(d: &std::sync::Arc<crate::daemon::Daemon>) {
         } else {
             every
         });
-        first = false;
         let Some(d) = weak.upgrade() else {
             return false;
         };
+        if first {
+            // Only now: the tests of the lost run may outlive its daemon by some seconds, and a
+            // new run uses the same folders.
+            forget_lost_run(&dir, left);
+        }
+        first = false;
         pass(&d);
         true
     });
@@ -5462,6 +5487,38 @@ mod tests {
         );
         note(d.path(), &Made::Partial);
         assert_eq!(load_state(d.path()).failures, 0);
+    }
+
+    #[test]
+    fn a_run_lost_with_its_daemon_no_longer_holds_the_next_one() {
+        let d = tempfile::tempdir().unwrap();
+        let out = |at| {
+            let mut s = RunState::default();
+            s.started(at);
+            save_state(d.path(), &s);
+        };
+        // Made on this machine: it ended with its daemon.
+        out(1000);
+        assert!(load_state(d.path()).may_start(1300).is_err());
+        assert!(forget_lost_run(d.path(), 1000));
+        let s = load_state(d.path());
+        assert_eq!((s.out_since, s.failures), (0, 0), "lost, not failed");
+        assert!(s.may_start(1300).is_ok());
+        assert!(!forget_lost_run(d.path(), 0), "nothing was left");
+        // Started by this daemon since: kept.
+        out(1200);
+        assert!(!forget_lost_run(d.path(), 1000));
+        assert_eq!(load_state(d.path()).out_since, 1200);
+        // On GitHub: it goes on without the daemon and is adopted.
+        let remote = d.path().join("remote");
+        std::fs::create_dir_all(&remote).unwrap();
+        std::fs::write(
+            remote.join("covmap-abc.remote"),
+            "sha=abc\nref=mason/run/p/abc\nrun_id=42\ndispatched=1\n",
+        )
+        .unwrap();
+        assert!(!forget_lost_run(d.path(), 1200));
+        assert_eq!(load_state(d.path()).out_since, 1200);
     }
 
     #[test]

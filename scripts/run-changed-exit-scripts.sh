@@ -102,19 +102,68 @@ else
   run_log=
 fi
 fail=0; n=0
+# The pids of process group $1 and of everything started under one of them, whatever group it
+# moved to (a test's own daemon). Read before a signal: once a parent is gone its children are init's.
+tree_pids() {
+  ps -A -o pid= -o ppid= -o pgid= 2>/dev/null | awk -v g="$1" -v me="$$" '
+    { ppid[$1] = $2; if ($3 == g) t[$1] = 1 }
+    END { do { more = 0; for (p in ppid) if (!(p in t) && (ppid[p] in t)) { t[p] = 1; more = 1 } } while (more)
+          for (p in t) if (p + 0 > 1 && p != me) print p }'
+}
+
+# Ends everything left of the script that leads process group $1: TERM, a short grace period, then
+# KILL. Only that group and what descends from it: no other script's, step's or person's processes.
+reap_group() {
+  local g=$1 n=0 pids p alive
+  kill -0 -- "-$g" 2>/dev/null || return 0
+  pids=$(tree_pids "$g")
+  kill -TERM -- "-$g" $pids 2>/dev/null
+  while [ $n -lt 20 ]; do
+    alive=
+    kill -0 -- "-$g" 2>/dev/null && alive=1
+    for p in $pids; do kill -0 "$p" 2>/dev/null && alive=1; done
+    [ -n "$alive" ] || return 0
+    sleep 0.1; n=$((n + 1))
+  done
+  pids="$pids $(tree_pids "$g")"
+  kill -KILL -- "-$g" $pids 2>/dev/null
+  return 0
+}
+
+# The script this shell is running and its time watcher (each side-by-side worker has its own).
+script_pid=
+watcher=
+# Ends both: an interrupted run, a step the daemon stops, or a worker the runner stops.
+stop_script() {
+  trap '' INT TERM HUP
+  [ -z "$script_pid" ] || reap_group "$script_pid"
+  if [ -n "$watcher" ]; then pkill -P "$watcher" 2>/dev/null; kill "$watcher" 2>/dev/null; fi
+}
 # run_limited SCRIPT SECONDS LOG: runs the script with its output in LOG; 124, with killed=1, when it was
-# killed for time (a script may itself exit 124).
+# killed for time (a script may itself exit 124). The script leads a process group of its own, and
+# nothing it started is left when this returns, however it ended: a `cargo test` two levels down
+# that outlives its script keeps running for hours and holds its test world.
 run_limited() {
-  local s=$1 secs=$2 out=$3 pid watcher flag rc
+  local s=$1 secs=$2 out=$3 flag= rc
   killed=0
-  if ! [ "$secs" -gt 0 ] 2>/dev/null; then bash "$s" > "$out" 2>&1; return $?; fi
-  flag=$(mktemp); rm -f "$flag"
-  bash "$s" > "$out" 2>&1 & pid=$!
-  ( sleep "$secs"; if kill -0 "$pid" 2>/dev/null; then : > "$flag"; pkill -P "$pid" 2>/dev/null; kill "$pid" 2>/dev/null; fi ) >/dev/null 2>&1 &
-  watcher=$!
-  wait "$pid"; rc=$?
-  kill "$watcher" 2>/dev/null; wait "$watcher" 2>/dev/null
-  if [ -e "$flag" ]; then rm -f "$flag"; killed=1; return 124; fi
+  set -m
+  bash "$s" </dev/null > "$out" 2>&1 & script_pid=$!
+  set +m
+  if [ "$secs" -gt 0 ] 2>/dev/null; then
+    flag=$(mktemp); rm -f "$flag"
+    ( trap - EXIT; sleep "$secs"; if kill -0 "$script_pid" 2>/dev/null; then : > "$flag"; reap_group "$script_pid"; fi ) </dev/null >/dev/null 2>&1 &
+    watcher=$!
+  fi
+  wait "$script_pid"; rc=$?
+  if [ -n "$watcher" ]; then
+    # A watcher that is ending the script is left to finish: it knows processes that are init's by now.
+    if [ ! -e "$flag" ]; then pkill -P "$watcher" 2>/dev/null; kill "$watcher" 2>/dev/null; fi
+    wait "$watcher" 2>/dev/null
+    watcher=
+  fi
+  reap_group "$script_pid"
+  script_pid=
+  if [ -n "$flag" ] && [ -e "$flag" ]; then rm -f "$flag"; killed=1; return 124; fi
   return $rc
 }
 # The scripts the daemon selected (scripts/select-exit-scripts.sh, decision 1658).
@@ -210,6 +259,19 @@ unset MASON_EXIT_JOBS
 # The scripts in flight, by number; j_* hold what settling each one needs.
 flying=; inflight=0; peak=0
 j_pid=(); j_id=(); j_this=(); j_ckey=(); j_rkey=()
+# A signal does not reach the scripts' own groups, so it is passed on: to the workers, which end
+# theirs, and to the script this shell runs itself.
+interrupted() {
+  local i
+  trap '' INT TERM HUP
+  for i in $flying; do kill -TERM "${j_pid[i]}" 2>/dev/null; done
+  stop_script
+  for i in $flying; do wait "${j_pid[i]}" 2>/dev/null; done
+  exit "$1"
+}
+trap 'interrupted 130' INT
+trap 'interrupted 143' TERM
+trap 'interrupted 129' HUP
 # run_one NUMBER SCRIPT SECONDS: runs it and leaves `rc killed seconds` in $jobdir/NUMBER.rc.
 run_one() {
   local i=$1 s=$2 rc=0 t0=$SECONDS out="$jobdir/$1.log"
@@ -341,7 +403,7 @@ for s in $selected; do
     run_one "$n" "$s" "$this"
     settle "$n"
   else
-    ( trap - EXIT; run_one "$n" "$s" "$this" ) &
+    ( trap - EXIT; flying=; trap 'stop_script; exit 143' INT TERM HUP; run_one "$n" "$s" "$this" ) &
     j_pid[n]=$!
     flying="$flying $n"
     inflight=$((inflight + 1))
