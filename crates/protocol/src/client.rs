@@ -68,6 +68,13 @@ impl Client {
         Client::connect_credential(port, enc, "x-mason-run-token", token)
     }
 
+    /// Connect as a paired device: its token as the bearer. For a LAN router served without TLS,
+    /// as a test serves it.
+    pub fn connect_as_device(port: u16, enc: Encoding, token: &str) -> Result<Client, String> {
+        let bearer = format!("Bearer {token}");
+        Client::connect_credential(port, enc, "authorization", &bearer)
+    }
+
     fn connect_credential(
         port: u16,
         enc: Encoding,
