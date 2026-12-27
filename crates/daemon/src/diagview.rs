@@ -21,10 +21,11 @@
 //! a diagnosis, seeded with its brief, its facts, the transcript so far and its verdict.
 
 use crate::daemon::{now_ms, Daemon};
-use crate::usersession::Settings;
+use crate::usersession::{Settings, KIND_PROBLEM};
 use mason_adapter_api::{AgentEvent, AgentEventSink};
 use mason_core::TaskId;
 use mason_store::owner_sessions::OwnerSessionRow;
+use mason_store::DiagnosisRow;
 use serde_json::{json, Value};
 use std::io::Write;
 use std::path::{Path, PathBuf};
@@ -546,14 +547,41 @@ fn tokens_of(at: &Located) -> Vec<String> {
         .collect()
 }
 
+/// The row of the project problem a diagnosis of no task is about: the numbered one, or for a
+/// running one the newest of the problem its session is labelled with.
+fn problem_row(d: &Daemon, at: &Located) -> Option<DiagnosisRow> {
+    let rows = d.store.diagnoses(Some(0)).ok()?;
+    let row = match at.id {
+        Some(n) => rows.into_iter().find(|r| r.id == n),
+        None => {
+            let meta = meta_of(&at.dir);
+            if meta["kind"] != "problem" || meta["task"] != 0 {
+                return None;
+            }
+            let key = meta["label"].as_str()?.to_string();
+            rows.into_iter()
+                .rfind(|r| crate::diagproblem::key_of_row(r).as_deref() == Some(&key))
+        }
+    }?;
+    crate::diagproblem::key_of_row(&row).map(|_| row)
+}
+
 /// The open owner session about this diagnosis, if the owner has one.
 fn chat_session(d: &Daemon, at: &Located, task: u64) -> Option<OwnerSessionRow> {
-    let marks: Vec<String> = tokens_of(at).iter().map(|t| marker(t)).collect();
+    let problem = (task == 0).then(|| problem_row(d, at)).flatten();
+    // A problem's chat is a session of the project, marked with the number of its diagnosis.
+    let marks: Vec<String> = match &problem {
+        Some(r) => vec![marker(&r.id.to_string())],
+        None => tokens_of(at).iter().map(|t| marker(t)).collect(),
+    };
     d.store
         .open_owner_sessions()
         .unwrap_or_default()
         .into_iter()
-        .filter(|s| s.task == Some(task))
+        .filter(|s| match problem {
+            Some(_) => s.task.is_none() && s.kind == KIND_PROBLEM,
+            None => s.task == Some(task),
+        })
         .find(|s| {
             d.store
                 .owner_messages(s.id, 0)
@@ -608,32 +636,9 @@ pub fn seed_text(
     s
 }
 
-/// Open the owner session about a diagnosis, or return the one open (`true`: made now). Read-only
-/// unless `b["access"]` is `write`. While the diagnosis runs, the chat opens next to it.
-pub fn chat(
-    d: &Arc<Daemon>,
-    id: &str,
-    who: &str,
-    b: &Value,
-) -> Result<(OwnerSessionRow, bool), (u16, String)> {
-    static OPEN: Mutex<()> = Mutex::new(());
-    let _one = lock(&OPEN);
-    let at = locate(d, id).ok_or((404, format!("no diagnosis {id}")))?;
-    let v = view(d, id, 0, usize::MAX).ok_or((404, format!("no diagnosis {id}")))?;
-    let task = v["task"].as_u64().unwrap_or(0);
-    if let Some(s) = chat_session(d, &at, task) {
-        return Ok((s, false));
-    }
-    let chosen = Settings::from_json(b);
-    let opened = crate::usersession::open_for_task_with(d, TaskId(task), who, true, &chosen)
-        .map_err(|e| match e {
-            crate::usersession::OpenError::StepRunning => {
-                (409, "the task's step is running".to_string())
-            }
-            crate::usersession::OpenError::Other(e) => (500, e),
-        })?;
-    let lines = read_lines(&at.dir);
-    let facts = std::fs::read_to_string(at.dir.join("facts.json"))
+/// The facts a diagnosis was given: its folder's `facts.json`, else its row's.
+fn facts_of(d: &Daemon, at: &Located) -> String {
+    std::fs::read_to_string(at.dir.join("facts.json"))
         .ok()
         .and_then(|t| serde_json::from_str::<Value>(&t).ok())
         .map(|f| f.to_string())
@@ -648,21 +653,66 @@ pub fn chat(
                     .and_then(|a| a["facts"].as_str().map(String::from))
             })
         })
-        .unwrap_or_default();
+        .unwrap_or_default()
+}
+
+/// The seed of a chat about the diagnosis `view` shows, marked with `token`.
+fn seed_of(d: &Daemon, at: &Located, view: &Value, token: &str, brief: &str) -> String {
+    seed_text(
+        token,
+        brief,
+        &facts_of(d, at),
+        &read_lines(&at.dir),
+        view["verdict"].as_str().unwrap_or(""),
+        view["running"].as_bool().unwrap_or(false),
+    )
+}
+
+fn stored(d: &Daemon, session: u64) -> Result<OwnerSessionRow, (u16, String)> {
+    d.store
+        .owner_session(session)
+        .ok()
+        .flatten()
+        .ok_or((500, "the session was not stored".to_string()))
+}
+
+/// Held while a chat is looked up and opened, so asking twice gives one session.
+static OPEN: Mutex<()> = Mutex::new(());
+
+/// Open the owner session about a diagnosis, or return the one open (`true`: made now). Read-only
+/// unless `b["access"]` is `write`. While the diagnosis runs, the chat opens next to it.
+pub fn chat(
+    d: &Arc<Daemon>,
+    id: &str,
+    who: &str,
+    b: &Value,
+) -> Result<(OwnerSessionRow, bool), (u16, String)> {
+    let _one = lock(&OPEN);
+    let at = locate(d, id).ok_or((404, format!("no diagnosis {id}")))?;
+    let v = view(d, id, 0, usize::MAX).ok_or((404, format!("no diagnosis {id}")))?;
+    let task = v["task"].as_u64().unwrap_or(0);
+    if let Some(s) = chat_session(d, &at, task) {
+        return Ok((s, false));
+    }
+    let chosen = Settings::from_json(b);
+    if let Some(row) = (task == 0).then(|| problem_row(d, &at)).flatten() {
+        let s = new_problem_session(d, &at, &v, &row, who, &chosen, None)?;
+        return Ok((s, true));
+    }
+    let opened = crate::usersession::open_for_task_with(d, TaskId(task), who, true, &chosen)
+        .map_err(|e| match e {
+            crate::usersession::OpenError::StepRunning => {
+                (409, "the task's step is running".to_string())
+            }
+            crate::usersession::OpenError::Other(e) => (500, e),
+        })?;
     let brief = v["card"]["question"]
         .as_str()
         .or_else(|| v["subject"].as_str())
         .unwrap_or("")
         .to_string();
     let token = at.id.map_or_else(|| at.key.clone().unwrap_or_default(), |n| n.to_string());
-    let seed = seed_text(
-        &token,
-        &brief,
-        &facts,
-        &lines,
-        v["verdict"].as_str().unwrap_or(""),
-        v["running"].as_bool().unwrap_or(false),
-    );
+    let seed = seed_of(d, &at, &v, &token, &brief);
     let _ = d
         .store
         .add_owner_message(opened.session.id, "tool", &seed, now_ms());
@@ -675,13 +725,96 @@ pub fn chat(
         "",
     );
     d.poke();
-    let s = d
+    Ok((stored(d, opened.session.id)?, true))
+}
+
+/// The `open_session` option of a problem with no tasks: the problem's chat, with write access
+/// and the option's `brief` in its seed. The one already open is given both.
+pub fn open_problem_session(
+    d: &Arc<Daemon>,
+    diagnosis: u64,
+    brief: &str,
+    who: &str,
+) -> Result<OwnerSessionRow, (u16, String)> {
+    let _one = lock(&OPEN);
+    let id = diagnosis.to_string();
+    let at = locate(d, &id).ok_or((404, format!("no diagnosis {id}")))?;
+    let row = problem_row(d, &at).ok_or((404, format!("diagnosis {id} is of no problem")))?;
+    let write = Settings {
+        access: Some("write".into()),
+        ..Default::default()
+    };
+    let asked = (!brief.is_empty()).then(|| format!("What the owner chose to do: {brief}"));
+    let Some(s) = chat_session(d, &at, 0) else {
+        let v = view(d, &id, 0, usize::MAX).ok_or((404, format!("no diagnosis {id}")))?;
+        return new_problem_session(d, &at, &v, &row, who, &write, asked.as_deref());
+    };
+    if s.access != "write" {
+        crate::usersession::settings(d, s.id, &write, who).map_err(|e| (409, e))?;
+    }
+    if let Some(text) = asked {
+        add_seed(d, s.id, row.id, &text);
+    }
+    d.poke();
+    stored(d, s.id)
+}
+
+/// A seed row of a problem's chat: its meta names the diagnosis, and so its worktree.
+fn add_seed(d: &Daemon, session: u64, diagnosis: u64, text: &str) {
+    let meta = json!({"diagnosis": diagnosis}).to_string();
+    let _ = d
         .store
-        .owner_session(opened.session.id)
-        .ok()
-        .flatten()
-        .ok_or((500, "the session was not stored".to_string()))?;
-    Ok((s, true))
+        .add_owner_message_kind(session, "tool", "tool", text, &meta, now_ms());
+}
+
+/// A new owner session about the project of a problem, in the diagnosis' worktree at its base.
+fn new_problem_session(
+    d: &Arc<Daemon>,
+    at: &Located,
+    v: &Value,
+    row: &DiagnosisRow,
+    who: &str,
+    chosen: &Settings,
+    asked: Option<&str>,
+) -> Result<OwnerSessionRow, (u16, String)> {
+    let args: Value = serde_json::from_str(&row.args).unwrap_or_default();
+    let key = args["key"].as_str().unwrap_or_default();
+    let name = crate::diagproblem::project_of(key).unwrap_or_default();
+    let pid = d
+        .project_id_by_name(&name)
+        .ok_or((404, format!("no project {name}")))?;
+    let project = d
+        .project(pid)
+        .ok_or((404, format!("no project {name}")))?
+        .clone();
+    let (wt, branch) =
+        crate::diagcause::make_diag_worktree(d, row.id, &project).map_err(|e| (500, e))?;
+    let session = d
+        .store
+        .add_owner_session_for_project(pid.0, KIND_PROBLEM, d.account_of(pid), who, now_ms())
+        .map_err(|e| (500, e.to_string()))?;
+    if !chosen.is_empty() {
+        if let Err(e) = crate::usersession::settings(d, session, chosen, who) {
+            let _ = d.store.set_owner_session_state(session, "ended", now_ms());
+            d.poke();
+            return Err((500, e));
+        }
+    }
+    let token = row.id.to_string();
+    let brief = args["problem_line"].as_str().unwrap_or(key);
+    let mut seed = seed_of(d, at, v, &token, brief);
+    seed.push_str(&format!(
+        "\n\nThis is about project {name}, problem `{key}`. A worktree of the project at its base \
+         is at {} on branch {branch}. Nothing is pushed or landed from it by itself.",
+        wt.display()
+    ));
+    if let Some(a) = asked {
+        seed.push_str(&format!("\n\n{a}"));
+    }
+    add_seed(d, session, row.id, &seed);
+    crate::attention::intervene(d, "open_diagnosis_chat", None, who, &token, "");
+    d.poke();
+    stored(d, session)
 }
 
 #[cfg(test)]

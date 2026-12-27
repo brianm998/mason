@@ -89,6 +89,11 @@ fn world() -> World {
         {"sh": crate::support::gate_loop(&gate, "0.05")},
         {"call": {"tool": "submit_diagnosis", "args": card}}
     ]]);
+    let at = gate_dir.path().display();
+    script["steps"]["chat"] = json!([[
+        {"sh": format!("printf '%s' \"$FAKE_PROMPT\" > {at}/prompt; pwd -P > {at}/cwd")},
+        {"say": "I see the problem."}
+    ]]);
     let s = Scratch::new("test -f hello.txt", script);
     s.write_project(
         "scratch",
@@ -278,4 +283,52 @@ fn chat_twice_returns_the_same_session() {
         .filter(|m| m.text.starts_with("[diagnosis-chat"))
         .count();
     assert_eq!(seeds, 1, "one seed, not one per call");
+}
+
+#[test]
+fn a_chat_about_a_project_problem_is_a_session_of_the_project() {
+    let w = world();
+    let args = json!({"kind": "problem", "key": "base:scratch:x", "project": "scratch",
+        "problem_line": "main is red", "facts": "FACT: the build fails on main", "tasks": []});
+    let n = w
+        .d
+        .store
+        .add_diagnosis(0, "problem", &args.to_string(), "pending", mason_daemon::daemon::now_ms(), 0)
+        .unwrap();
+    let (s, created) = chat(&w, &n.to_string());
+    assert!(created);
+    assert_eq!((s.task, s.kind.as_str()), (None, "problem"));
+    assert_eq!(s.project, w.d.project_id_by_name("scratch").map(|p| p.0));
+    assert_eq!(s.access, "read_only");
+    let seed = w.d.store.owner_messages(s.id, 0).unwrap().pop().unwrap().text;
+    assert!(seed.starts_with(&format!("[diagnosis-chat {n}]")), "{seed}");
+    assert!(seed.contains("main is red"), "{seed}");
+    assert!(seed.contains("FACT: the build fails on main"), "{seed}");
+    let wt = diagcause::diag_worktree(&w.d, n);
+    assert_eq!(
+        mason_landing::git::run(&wt, &["branch", "--show-current"]).unwrap().trim(),
+        format!("claude/diag-{n}")
+    );
+    // Asking again, and the view, find the same session.
+    let (again, created) = chat(&w, &n.to_string());
+    assert!(!created);
+    assert_eq!(again.id, s.id);
+    let v = diagview::view(&w.d, &n.to_string(), 0, 10).unwrap();
+    assert_eq!(v["chat_session"], s.id);
+    // The first turn runs in that worktree and is given the seed.
+    mason_daemon::usersession::post(&w.d, s.id, "What is wrong?", "brian").unwrap();
+    wait_for("the reply", 180, || {
+        w.d.store
+            .owner_session(s.id)
+            .unwrap()
+            .is_some_and(|s| s.turns >= 1 && s.state == "open")
+    });
+    let read = |f: &str| std::fs::read_to_string(w.gate_dir.path().join(f)).unwrap();
+    let prompt = read("prompt");
+    assert!(prompt.contains("FACT: the build fails on main"), "{prompt}");
+    assert!(prompt.ends_with("What is wrong?"), "{prompt}");
+    assert_eq!(
+        PathBuf::from(read("cwd").trim()),
+        wt.canonicalize().unwrap()
+    );
 }

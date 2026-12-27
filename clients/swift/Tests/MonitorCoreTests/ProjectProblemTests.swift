@@ -159,6 +159,10 @@ final class ProjectProblemTests: XCTestCase {
         m.handle(result: r)
         XCTAssertNil(m.problemSheet)
         XCTAssertEqual(m.problemNotice, "fix by deep: #9")
+        XCTAssertNil(m.ownerSessionDialog, "an answer without a session opens none")
+        r.json = "{\"said\":\"opened owner session #55\",\"session\":55}"
+        m.handle(result: r)
+        XCTAssertEqual(m.ownerSessionDialog, 55)
         // A plain option sends no route.
         m.answerProblem(project: "p", key: "k", option: 2, route: nil)
         let plain = try XCTUnwrap(JSONSerialization.jsonObject(with: Data(try XCTUnwrap(sent.commands.last).raw.json.utf8)) as? [String: Any])

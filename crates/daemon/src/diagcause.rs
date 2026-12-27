@@ -2871,6 +2871,35 @@ pub fn diag_worktree(d: &Daemon, id: u64) -> std::path::PathBuf {
     d.cfg.data_dir.join("diag-wt").join(format!("diag-{id}"))
 }
 
+/// The worktree at the project's base on `claude/diag-<id>`, made once, and its branch. It is
+/// never removed here: it may hold work that is not committed or landed.
+pub(crate) fn make_diag_worktree(
+    d: &Daemon,
+    id: u64,
+    p: &crate::config::ProjectCfg,
+) -> Result<(std::path::PathBuf, String), String> {
+    let wt = diag_worktree(d, id);
+    let branch = format!("claude/diag-{id}");
+    if !wt.exists() {
+        let _ = std::fs::create_dir_all(wt.parent().unwrap_or(&wt));
+        let dir = wt.to_string_lossy();
+        let base = p.base_ref();
+        // A branch left by an earlier worktree keeps its commits: check it out again.
+        let there = mason_landing::git::ok(
+            &p.path,
+            &["rev-parse", "--verify", "-q", &format!("refs/heads/{branch}")],
+        );
+        let args: &[&str] = if there {
+            &["worktree", "add", &dir, &branch]
+        } else {
+            &["worktree", "add", "-b", &branch, &dir, &base]
+        };
+        mason_landing::git::run(&p.path, args)
+            .map_err(|e| format!("the worktree could not be made: {e}"))?;
+    }
+    Ok((wt, branch))
+}
+
 /// The seed of an `open_session` action and the place it works in. For `where: base` the fresh
 /// worktree at the project's base on `claude/diag-<id>` is made first (once).
 fn seed_and_place(d: &Arc<Daemon>, task: u64, a: &Value) -> Result<(String, String), String> {
@@ -2887,28 +2916,12 @@ fn seed_and_place(d: &Arc<Daemon>, task: u64, a: &Value) -> Result<(String, Stri
     let mut seed = format!("Diagnosis #{id}: {brief}");
     let mut place = "the task's worktree".to_string();
     if a["where"].as_str() == Some("base") {
-        let (p, wt) = {
+        let p = {
             let w = d.world().map_err(|e| e.to_string())?;
             let t = w.tasks.get(&TaskId(task)).ok_or("no such task")?;
-            let p = d.project(t.project).ok_or("no such project")?.clone();
-            (p, diag_worktree(d, id))
+            d.project(t.project).ok_or("no such project")?.clone()
         };
-        let _ = std::fs::create_dir_all(wt.parent().unwrap_or(&wt));
-        let branch = format!("claude/diag-{id}");
-        if !wt.exists() {
-            mason_landing::git::run(
-                &p.path,
-                &[
-                    "worktree",
-                    "add",
-                    "-b",
-                    &branch,
-                    &wt.to_string_lossy(),
-                    &p.base_ref(),
-                ],
-            )
-            .map_err(|e| format!("the worktree could not be made: {e}"))?;
-        }
+        let (wt, branch) = make_diag_worktree(d, id, &p)?;
         seed.push_str(&format!(
             "\n\nA fresh worktree of the project at its base is at {} on branch {branch}. Nothing is pushed or landed from it by itself.",
             wt.display()
