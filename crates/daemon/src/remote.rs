@@ -4190,7 +4190,7 @@ fn execute_watched(
             &mut st,
             &mut poller,
             &mut artifact_misses,
-            &mut live,
+            live,
             &scratch,
             &rec,
             now,
