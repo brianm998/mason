@@ -1380,6 +1380,151 @@ pub(super) fn grouped_whole(c: &Ctx, suite: &Suite, reds: Option<&Vec<String>>) 
     StepNarrow::Run(Box::new(s), note, None)
 }
 
+/// The batch (or landed range) a landing run of the test groups is for.
+pub(crate) struct AtLanding<'a> {
+    pub d: &'a Daemon,
+    pub project: &'a str,
+    /// The tree under test.
+    pub wt: &'a Path,
+    /// What it is compared with: the tests added or edited since run whatever their group.
+    pub base: &'a str,
+    /// The tasks in it: the tests one of them was filed to fix run whatever their group.
+    pub tasks: &'a [u64],
+    /// Tests seen red in this run of them: run whatever their group.
+    pub reds: &'a std::collections::BTreeSet<String>,
+}
+
+/// What the landing step's test groups make of one suite.
+pub(crate) enum LandingGroups {
+    /// Nothing is left out; with a note when the list was too long to pass.
+    Same(Option<String>),
+    /// Every picked test is left out: the suite is not run.
+    Nothing(String),
+    /// The suite that runs, and what it leaves out.
+    Run(Box<Suite>, String),
+}
+
+/// The tests of the smoke and regression sets: they run whatever their group.
+fn set_names(
+    wt: &Path,
+    pkgs: &[crate::affected::Pkg],
+    known: &[crate::filtercheck::Known],
+) -> std::collections::BTreeSet<String> {
+    let mut lines = vec![];
+    for file in [crate::scope::SMOKE_FILE, crate::scope::REGRESSION_FILE] {
+        if let Ok(text) = std::fs::read_to_string(wt.join(file)) {
+            let mut groups = Default::default();
+            lines.extend(crate::affected::add_smoke(&mut groups, &text));
+            lines.extend(crate::affected::render(&groups));
+        }
+    }
+    crate::group_run::names_of(pkgs, known, &lines)
+}
+
+/// The test groups on the landing step: `picked` is `suite` as landing would run it, over the
+/// cargo command lines `lines`. `binaries`: `picked` is a rerun of whole test binaries, its
+/// command not made from `dev_command`, so the names left out are added to it.
+pub(crate) fn landing_groups(
+    at: &AtLanding<'_>,
+    suite: &Suite,
+    picked: &Suite,
+    lines: &[String],
+    binaries: bool,
+) -> LandingGroups {
+    use mason_core::test_groups::Step;
+    let same = || LandingGroups::Same(None);
+    let Some(dc) = suite
+        .dev_command
+        .as_deref()
+        .filter(|dc| crate::scope::wants_tests(dc))
+    else {
+        return same();
+    };
+    if lines.is_empty()
+        || suite.name == super::REGRESSION_SUITE
+        || !crate::test_groups::groups_of(at.d, at.project)
+            .is_some_and(|g| g.filters(Step::Landing))
+    {
+        return same();
+    }
+    let Some(pkgs) = crate::group_run::packages_of(at.wt) else {
+        return same();
+    };
+    let known = crate::filtercheck::universe(at.wt).tests;
+    let mut forced = crate::group_run::changed_tests(at.wt, at.base);
+    let now = crate::daemon::now_ms();
+    for name in [suite.name.as_str(), super::CARGO_SUITE] {
+        forced.extend(crate::autoquarantine::fixed_by(
+            &at.d.store,
+            name,
+            at.tasks,
+            now,
+        ));
+    }
+    forced.extend(set_names(at.wt, &pkgs, &known));
+    forced.extend(at.reds.iter().cloned());
+    let mut suites = vec![suite.name.clone()];
+    if suite.name != super::CARGO_SUITE {
+        suites.push(super::CARGO_SUITE.to_string());
+    }
+    let plan = crate::group_run::Plan {
+        d: at.d,
+        project: at.project,
+        suites,
+        step: Step::Landing,
+        forced,
+        credited: Default::default(),
+    };
+    let f = crate::group_run::apply(&plan, &pkgs, &known, lines);
+    if f.left.is_empty() {
+        return same();
+    }
+    if f.nothing() {
+        return LandingGroups::Nothing(nothing_in_groups(&suite.name, &f));
+    }
+    let too_long = || {
+        LandingGroups::Same(Some(format!(
+            "{}: test groups: the list to leave out is too long to pass, so nothing is left out",
+            suite.name
+        )))
+    };
+    let mut s = picked.clone();
+    if binaries {
+        let dashes = if s.command.contains(" -- ") { "" } else { " --" };
+        let skips: String = f.left.iter().map(|n| format!(" --skip {n}")).collect();
+        s.command = format!("{}{dashes}{skips}", s.command);
+    } else {
+        let run = crate::scope::Narrow::Targets(f.lines.clone());
+        // A shard runner reads the names left out from its `run.json`.
+        let bare = crate::scope::Narrow::Targets(f.bare.clone());
+        s.command = crate::scope::expand(dc, &run, false);
+        if let Some(db) = &suite.dev_build {
+            s.build = Some(crate::scope::expand(db, &run, true));
+        }
+        if !picked.narrowed {
+            let medians = at.d.store.target_medians(at.project, &suite.name).ok();
+            let (shard, _) = dev_shard_noted(suite, &bare, medians.as_ref(), true);
+            cap_landing_shards(&mut s, shard.is_some());
+            s.dev_shard_command = shard;
+        } else if picked.dev_shard_command.is_some() {
+            s.dev_shard_command = suite
+                .dev_shard_command
+                .as_deref()
+                .map(|t| crate::scope::expand(t, &bare, false));
+        }
+    }
+    if oversized_command(&s).is_some() {
+        return too_long();
+    }
+    s.narrowed = true;
+    s.min_tests = 1;
+    s.selected_tests
+        .retain(|x| f.kept.iter().any(|k| k.contains(x.as_str())));
+    let note = format!("{}: {}", suite.name, f.note());
+    s.left_out = f.left;
+    LandingGroups::Run(Box::new(s), note)
+}
+
 /// The log line for impact picks the budget deferred to landing.
 pub(super) fn deferred_line(n: usize, budget: Duration) -> String {
     format!(
@@ -1637,9 +1782,9 @@ pub fn narrow_for_batch_smoke(
 /// What the re-check after a split (#2262) runs of one batch-tier suite.
 #[derive(Debug)]
 pub enum DeltaPick {
-    /// The suite narrowed to what differs, with its note and the number of test groups (or
-    /// packages) it runs.
-    Run(Box<Suite>, String, usize),
+    /// The suite narrowed to what differs, with its note and the test groups (or packages) it
+    /// runs.
+    Run(Box<Suite>, String, Vec<String>),
     /// Nothing the parked tasks changed is read by the suite's tests: it runs only the tests
     /// that were red. Says why.
     Nothing(String),
@@ -1712,10 +1857,6 @@ pub fn narrow_for_split_delta(
         Err(why) if picks_nothing(&why) => return Ok(DeltaPick::Nothing(why)),
         Err(why) => return Err(why),
     };
-    let count = match &n {
-        crate::scope::Narrow::Packages(p) => p.len(),
-        crate::scope::Narrow::Targets(t) => t.len(),
-    };
     let mut s = suite.clone();
     s.command = crate::scope::expand(dc, &n, false);
     let (shard, _) = dev_shard_noted(suite, &n, medians, true);
@@ -1732,7 +1873,11 @@ pub fn narrow_for_split_delta(
         n.describe(),
         all.len()
     );
-    Ok(DeltaPick::Run(Box::new(s), note, count))
+    let lines = match n {
+        crate::scope::Narrow::Packages(p) => p,
+        crate::scope::Narrow::Targets(t) => t,
+    };
+    Ok(DeltaPick::Run(Box::new(s), note, lines))
 }
 
 /// Whether `suite`'s run stops at its first failing test binary (a `cargo test` or `cargo

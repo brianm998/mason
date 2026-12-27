@@ -8,11 +8,11 @@ step. A project with no groups runs its tests as before: every rule below is off
 ```toml
 [test_groups.fast]
 up_to_s = 1                                  # mean time below this; borders may be fractions
-steps = ["develop", "testing", "nightly"]
+steps = ["develop", "testing", "landing", "nightly"]
 
 [test_groups.medium]
 up_to_s = 20
-steps = ["testing", "nightly"]
+steps = ["testing", "landing", "nightly"]
 
 [test_groups.slow]                           # no up_to_s: everything longer
 steps = ["nightly"]
@@ -22,6 +22,9 @@ on_red = "warn"                              # default "red"
 - Groups are ordered by `up_to_s`. Exactly one group has no `up_to_s`, and no two are equal.
 - A mean equal to a border belongs to the longer group.
 - A group's name is lowercase letters, digits, `-` and `_`, and a border is above 0.
+- The steps are `develop`, `testing`, `landing` and `nightly`.
+- `landing` is filtered only when at least one group names it. With none, as in settings written
+  before the step existed, landing runs everything it picked.
 - Every group names at least one step. `nightly` must cover every group, so every test runs at least once a night.
 - `on_red = "warn"` weakens a guard: only the owner sets it, with a confirmation.
 
@@ -60,7 +63,27 @@ The groups filter what the selection already picked; they never add a test to a 
 | develop | Picked tests in a `develop` group. A test the agent names itself always runs. |
 | testing | Picked tests in a `testing` group and unmeasured ones. One that already passed on the same tree is credited, not run again; one that did not is run. |
 | nightly | Every test in a `nightly` group, through MASON, so that its time is recorded. |
-| landing | As before: the groups filter nothing there. |
+| landing | Picked tests in a `landing` group and unmeasured ones, when a group names `landing`; else everything picked. |
+
+### At landing
+
+The batch's pick (after what each member's own green already proved), a batch suite run whole
+(it could not be narrowed, a changed definition, testing level `full`), the re-check after a split,
+the rerun of a cut-off run or of failing test binaries, the post-land runs and the check of an
+untested landing are filtered. Always run, whatever their group:
+
+- tests the batch adds or edits;
+- tests a member of the batch was filed to fix;
+- tests already seen red in this batch, and the tests a post-land hold waits for;
+- the smoke and regression sets.
+
+A red of one of them is judged as before (`on_red` does not change). Not filtered: runs that name
+tests exactly (the `regression` suite, a skipped task's own tests, reruns and blame of named reds),
+a forced whole run (`whole_every`), a member with `--testing-override full`, the smoke set of
+testing level `smoke`, the post-land tier while landing is frozen, the run of a push landing did
+not make, and the nightly. A hold on a red that names no test leaves the post-land run unfiltered.
+A suite with nothing left is reported as not run, and the batch lands. The batch note says what
+was left out. Such a run is never taken for a whole one: it pays no suite debt.
 
 A red to be proved again runs whatever its group, and so does a smoke or regression set line.
 `develop` also runs a test the change adds or edits, and under `testing` a level widened to

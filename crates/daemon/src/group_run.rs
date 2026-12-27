@@ -356,6 +356,26 @@ pub fn apply(plan: &Plan<'_>, pkgs: &[Pkg], known: &[Known], lines: &[String]) -
     out
 }
 
+/// The tests of the worktree that `lines` picks: those of the targets a line names, or those its
+/// filters match.
+pub fn names_of(pkgs: &[Pkg], known: &[Known], lines: &[String]) -> BTreeSet<String> {
+    let parsed: Vec<Line<'_>> = lines.iter().map(|l| Line::parse(l)).collect();
+    known
+        .iter()
+        .filter(|k| {
+            let Some(at) = target_of(pkgs, &k.path) else {
+                return false;
+            };
+            parsed.iter().any(|l| {
+                !l.doc
+                    && l.reaches(&at)
+                    && (l.filters.is_empty() || l.filters.iter().any(|f| k.full.contains(f)))
+            })
+        })
+        .map(|k| k.full.clone())
+        .collect()
+}
+
 /// The full names of the tests the change adds or edits: every test fn whose lines differ from
 /// the merge base with `base_ref`, committed or not.
 pub fn changed_tests(wt: &Path, base_ref: &str) -> BTreeSet<String> {

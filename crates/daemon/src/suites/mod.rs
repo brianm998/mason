@@ -1575,6 +1575,19 @@ fn run_suite_credited(
                     )],
                 }
             }
+            // A landing run its test groups left nothing to execute in: not red, and nothing
+            // wider is run for it. The test step says its own (`run.rs`).
+            Verdict::Vacuous { .. }
+                if who.task.is_none()
+                    && !suite.left_out.is_empty()
+                    && j.results.executed() == 0 =>
+            {
+                SuiteRun::Done {
+                    outcome: SuiteOutcome::NotSelected,
+                    results: None,
+                    notes: vec![format!("{}: nothing in this step's groups ran", suite.name)],
+                }
+            }
             Verdict::Vacuous { .. } if only_credited(&j.results) => {
                 // Every pass was answered from elsewhere: listed, not counted, and no new proof.
                 SuiteRun::Done {
