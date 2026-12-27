@@ -1476,6 +1476,10 @@ fn run_suite_credited(
             }
             _ => None,
         };
+        // The batch's record of the run says `warn`, not `red`.
+        if early.is_some() && who.task.is_none() {
+            crate::batch_suite::verdict(&d.store, &who.id_prefix, &suite.name, "warn");
+        }
         {
             use crate::placetimes::End;
             match &j.verdict {
@@ -2092,6 +2096,9 @@ fn run_suite_credited(
                     ),
                     _ => None,
                 };
+                if warned.is_some() && who.task.is_none() {
+                    crate::batch_suite::verdict(&d.store, &who.id_prefix, &suite.name, "warn");
+                }
                 // What failed at the base goes into the ledger, with one fix task each.
                 let known_red: Vec<String> = match &class {
                     RedClass::Baseline { tests } => tests.clone(),

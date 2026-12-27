@@ -2761,7 +2761,8 @@ message BatchSuiteRun {
   string placed = 4;
   repeated BatchSuiteSegment segments = 5;
   string actual = 6;
-  // When the command began, "green" / "red" / "vacuous", and the runner label it ran on
+  // When the command began, "green" / "red" / "vacuous" / "warn" (only `warn` test group tests
+  // failed), and the runner label it ran on
   // ("ubuntu-latest", "windows-2022", a node's name) (s2959).
   uint64 started_ms = 7;
   string result = 8;

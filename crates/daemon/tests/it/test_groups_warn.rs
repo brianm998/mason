@@ -72,6 +72,27 @@ fn a_batch_red_only_in_a_warn_group_lands_without_a_split() {
     let b = w.task("two", &[("x/two.txt", "2")]);
     wait_for("both to land", 240, || w.landed(a) && w.landed(b));
     assert!(w.sent_back(a).is_none() && w.sent_back(b).is_none());
+    // What a client can show as yellow: the suite run and the named test.
+    let world = w.d.world().unwrap();
+    let details: Vec<_> = (1..5)
+        .map(|batch| Ctx::new(&w.d, &world).batch_detail(batch))
+        .collect();
+    let results: Vec<&str> = details
+        .iter()
+        .flat_map(|b| &b.suite_runs)
+        .filter(|r| r.suite == "integration")
+        .map(|r| r.result.as_str())
+        .collect();
+    assert!(results.iter().any(|r| r == &"warn"), "{results:?}");
+    assert!(!results.iter().any(|r| r == &"red"), "{results:?}");
+    let outcomes: Vec<&str> = details
+        .iter()
+        .flat_map(|b| &b.red_tests)
+        .filter(|t| t.name == "t_slow")
+        .map(|t| t.outcome.as_str())
+        .collect();
+    assert!(!outcomes.is_empty(), "the warned test is listed");
+    assert!(outcomes.iter().all(|o| o == &"warned"), "{outcomes:?}");
     nothing_kept_for_the_failed_test(&w.d);
     assert!(w
         .d
