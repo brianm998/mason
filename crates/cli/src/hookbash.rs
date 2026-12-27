@@ -9,8 +9,11 @@
 //! with a class, and a `rewrite` script), and answers with the command run under `mason run`.
 //! It fails open: an unreadable config leaves the built-in behaviour.
 
-use crate::resources::{base_name, split_unquoted, tool_start, CARGO_NO_COMPILE, WRAPPED};
+use crate::resources::{
+    base_name, parse_needs, split_unquoted, tool_start, CARGO_NO_COMPILE, WRAPPED,
+};
 use serde_json::{json, Value};
+use std::collections::BTreeMap;
 use std::path::{Path, PathBuf};
 
 /// The queue class a command part takes.
@@ -47,6 +50,8 @@ pub struct Ctx {
     pub rewrite: Option<PathBuf>,
     /// The project directory the rewrite script runs in.
     pub dir: Option<PathBuf>,
+    /// The session's `MASON_HELD`: the classes an enclosing `mason run` or step holds.
+    pub held: Option<String>,
 }
 
 /// Read a `[hook.bash]` table from `.mason/mason.toml` text.
@@ -117,7 +122,10 @@ pub fn parse_extension(text: &str) -> Result<(Vec<Pattern>, Option<String>), Str
 
 /// The registered project the session is in, and the context its config gives. Fails open.
 pub fn load_ctx(input: &Value, env: &dyn Fn(&str) -> Option<String>, config_dir: &Path) -> Ctx {
-    let mut ctx = Ctx::default();
+    let mut ctx = Ctx {
+        held: env("MASON_HELD"),
+        ..Ctx::default()
+    };
     if let Ok(n) = mason_daemon::config::load_nodes(config_dir) {
         ctx.coordinator_only = n.coordinator_only;
     }
@@ -243,6 +251,55 @@ pub fn coordinator_refusal(class: Class) -> String {
     )
 }
 
+/// Classes and counts, and whether the whole machine is asked for.
+type Asked = (BTreeMap<String, u32>, bool);
+
+/// What the `mason run` parts of a line will ask the queue for, and whether one asks for the
+/// whole machine. The line's own request must hold all of it, or an inner run would wait for a
+/// second slot while the line holds one, for ever when no slot is left. `Err` says why a part
+/// waits for slots that cannot be taken in advance.
+fn inner_runs(parts: &[Vec<String>]) -> Result<Option<Asked>, String> {
+    let bare = |w: &str| w.trim_matches(['"', '\'']).to_string();
+    let mut found = None;
+    for p in parts {
+        if base_name(&bare(&p[0])) != "mason" {
+            continue;
+        }
+        let args: Vec<String> = p[1..]
+            .iter()
+            .take_while(|w| *w != "--")
+            .map(|w| bare(w))
+            .collect();
+        let has = |f: &str| args.iter().any(|a| a == f);
+        let waits = match args
+            .iter()
+            .find(|a| !a.starts_with('-'))
+            .map(String::as_str)
+        {
+            Some("run") if !has("--pipeline") => {
+                let (uses, exclusive): &mut Asked = found.get_or_insert_with(Default::default);
+                let spec = args.iter().position(|a| a == "--needs");
+                if let Some(Ok(more)) = spec.and_then(|i| args.get(i + 1)).map(|s| parse_needs(s)) {
+                    for (class, n) in more {
+                        let most = uses.entry(class).or_insert(0);
+                        *most = n.max(*most);
+                    }
+                }
+                *exclusive |= has("--exclusive");
+                continue;
+            }
+            Some("run") => "mason run --pipeline",
+            Some("hold") => "mason hold",
+            Some("check") if !has("--explain") => "mason check",
+            _ => continue,
+        };
+        return Err(format!(
+            "refused: `{waits}` waits for its own queue slots, so it cannot share a command line with a build or test, which would hold a slot while it waits. Run them as separate commands"
+        ));
+    }
+    Ok(found)
+}
+
 fn deny(reason: &str) -> Value {
     json!({"hookSpecificOutput": {
         "hookEventName": "PreToolUse",
@@ -289,9 +346,8 @@ pub fn run(input: &str, needs: &str, mason: &str, ctx: &Ctx) -> Option<Value> {
         return None;
     }
     let command = v["tool_input"]["command"].as_str()?;
-    if command.trim_start().starts_with("mason ") {
-        return None;
-    }
+    // A `mason` part takes no slot here: `mason run` queues for itself, and the others only
+    // hold text (`mason task add --body "cargo test"`). The rest of the line is classified.
     let ps = parts(command);
     let classes: Vec<Class> = ps
         .iter()
@@ -311,14 +367,43 @@ pub fn run(input: &str, needs: &str, mason: &str, ctx: &Ctx) -> Option<Value> {
     if ctx.coordinator_only {
         return Some(deny(&coordinator_refusal(class)));
     }
-    let run_cmd = rewrite_command(ctx, command);
-    let need = match class {
+    let mut need = match class {
         Class::TestSuite => "test-suite",
         Class::Compile => needs,
-    };
+    }
+    .to_string();
+    let mut exclusive = "";
+    match inner_runs(&ps) {
+        Err(why) => return Some(deny(&why)),
+        Ok(None) => {}
+        Ok(Some((mut uses, whole))) => {
+            for (class, n) in parse_needs(&need).unwrap_or_default() {
+                let most = uses.entry(class).or_insert(0);
+                *most = n.max(*most);
+            }
+            // What the session holds already is not asked for again, unless that is all of it
+            // (then `mason run` runs the line directly).
+            let held: Vec<&str> = ctx.held.as_deref().unwrap_or_default().split(',').collect();
+            if uses.keys().any(|k| !held.contains(&k.as_str())) {
+                uses.retain(|k, _| !held.contains(&k.as_str()));
+            }
+            need = uses
+                .iter()
+                .map(|(k, n)| match n {
+                    1 => k.clone(),
+                    n => format!("{k}={n}"),
+                })
+                .collect::<Vec<_>>()
+                .join(",");
+            if whole {
+                exclusive = " --exclusive";
+            }
+        }
+    }
+    let run_cmd = rewrite_command(ctx, command);
     let mut input = v["tool_input"].clone();
     input["command"] = json!(format!(
-        "{} run --needs {need} --origin hook -- bash -c {}",
+        "{} run --needs {need}{exclusive} --origin hook -- bash -c {}",
         if mason
             .chars()
             .all(|c| c.is_ascii_alphanumeric() || "/._-".contains(c))
@@ -407,6 +492,56 @@ mod tests {
         let b = run(&input("cargo build"), "compile", "mason", &c).unwrap();
         assert!(cmd(&b).starts_with("mason run --needs compile "));
         assert!(run(&input("ls -la"), "compile", "mason", &c).is_none());
+    }
+
+    #[test]
+    fn a_build_after_a_mason_command_is_queued() {
+        let c = Ctx::default();
+        let ask = |line: &str, c: &Ctx| run(&input(line), "compile", "mason", c);
+        let needs = |line: &str, c: &Ctx| {
+            let v = ask(line, c).unwrap_or_else(|| panic!("left alone: {line}"));
+            let cmd = cmd(&v);
+            let at = cmd.find("--needs ").unwrap() + 8;
+            cmd[at..cmd.find(" --origin").unwrap()].to_string()
+        };
+        assert_eq!(needs("mason task show 5; cargo test", &c), "test-suite");
+        assert_eq!(needs("mason resources && cargo build", &c), "compile");
+        assert_eq!(needs("mason check --explain; cargo test", &c), "test-suite");
+        // Text, and work that queues for itself, pass unchanged.
+        for line in [
+            "mason task show 5",
+            "mason task add t --body \"cargo test\"",
+            "mason task add t --body 'x; cargo test && make'",
+            "mason task add t --body-file - <<'EOF'\ncargo test\nEOF",
+            "mason run --needs compile -- cargo build",
+            "cd x && mason run --needs compile -- bash -c 'cargo build && cargo test'",
+            "mason check",
+        ] {
+            assert!(ask(line, &c).is_none(), "{line}");
+        }
+        // The line holds what an inner run asks for, so that run does not queue inside it.
+        let line = "mason run --needs compile -- cargo build && cargo test";
+        assert_eq!(needs(line, &c), "compile,test-suite");
+        assert_eq!(
+            needs(
+                "cargo build && mason run --needs compile=3,gradle --exclusive -- make",
+                &c
+            ),
+            "compile=3,gradle --exclusive"
+        );
+        // What the session holds is not asked for a second time.
+        let holds = Ctx {
+            held: Some("compile".into()),
+            ..Default::default()
+        };
+        assert_eq!(needs(line, &holds), "test-suite");
+        for line in [
+            "mason check; cargo test",
+            "mason hold --needs compile --pipeline p --label l && cargo build",
+            "mason run --needs compile --pipeline p -- make; cargo build",
+        ] {
+            assert_eq!(decision(&ask(line, &c).unwrap()), "deny", "{line}");
+        }
     }
 
     #[test]
