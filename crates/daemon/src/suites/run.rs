@@ -2967,18 +2967,17 @@ fn rerun_tests_inner(
             }
         }
     }
-    let mut still = j.results.failed_names();
-    // A requested name with no result is not a pass: it stays on the list (#3979).
-    let mut unheard = unanswered(suite, tests, &j.results, ran_clean(&ran));
+    let mut failed = j.results.failed_names();
     if is_exit_runner(suite) {
-        unheard.extend(unanswered_scripts(tests, &j.results));
+        failed.extend(unanswered_scripts(tests, &j.results));
     }
-    for t in unheard {
-        if !still.contains(&t) {
-            still.push(t);
+    // A requested name with no result is not a pass: it stays on the list (#3979).
+    for t in unanswered(suite, tests, &j.results, ran_clean(&ran)) {
+        if !failed.contains(&t) {
+            failed.push(t);
         }
     }
-    Rerun::Ran(still)
+    Rerun::Ran(failed)
 }
 
 /// Whether a host of run `id` is already there: one a daemon that went down left behind, which
