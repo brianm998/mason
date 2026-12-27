@@ -361,7 +361,7 @@ struct BorderedLabel: ViewModifier {
         content
             .padding(.horizontal, CGFloat(6 * theme.scale))
             .padding(.vertical, CGFloat(theme.scale))
-            .background(RoundedRectangle(cornerRadius: CGFloat(8.5 * theme.scale), style: .circular).strokeBorder(color))
+            .background(RoundedRectangle(cornerRadius: CGFloat(8 * theme.scale), style: .circular).strokeBorder(color))
     }
 }
 
