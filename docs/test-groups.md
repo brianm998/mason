@@ -79,7 +79,8 @@ scripts, a whole command of its own) run as before, doc tests are not filtered, 
 
 The nightly is a `kind = "suites"` schedule that lists the timed suites. In a project with groups
 it runs a suite even when a CI job already proved it green at that commit, so that the tests are
-timed.
+timed. It waits for its slots at a landing's rank, since nothing else runs the slow tests, and a
+nightly that a restart of masond cut off starts again with the new daemon.
 
 A test left out by its group is **not run**, never passed: it is no credit, pays no debt, lifts no
 known red, and a filtered run is never recorded as a whole one. A pick with nothing left in the

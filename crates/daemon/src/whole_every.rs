@@ -309,7 +309,7 @@ pub fn run_idle(d: &Arc<Daemon>, pid: ProjectId) -> String {
             })
             .map_err(|e| e.to_string())?;
         let mut row = RowGuard { d, id, armed: true };
-        let res = crate::suites::run_whole_ranked(d, pid, &names, &tip, true, true, &|| {
+        let res = crate::suites::run_whole_ranked(d, pid, &names, &tip, true, crate::suites::WholeRank::Normal, &|| {
             !d.is_shutting_down()
         });
         row.armed = false;

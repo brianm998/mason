@@ -17,10 +17,17 @@ func stepStyleColor(_ s: StepStyle, _ theme: Theme) -> Color {
 /// nothing for a batch without `steps` (an older daemon).
 struct LandingStepStripView: View {
     @Environment(\.theme) private var theme
+    @Environment(\.motion) private var motion
+    /// The one highlight behind the current chip (#3771) moves in this namespace.
+    @Namespace private var highlight
+    @State private var chipMotion = LandingMotionMemory<[LandingStripChipKey]>()
+    @State private var progressMotion = LandingMotionMemory<Double?>()
     let batch: Mason_V1_BatchLine
     var nowMs: UInt64 = UInt64(Date().timeIntervalSince1970 * 1000)
     /// A phone page: the current step with "step i of N", the whole list behind a disclosure.
     var compact = false
+    /// The connection the batch came over; its first view after a reconnect does not animate.
+    var epoch: UInt64 = 0
 
     var body: some View {
         if let m = LandingStepStrip.model(batch, nowMs: nowMs) {
@@ -29,15 +36,18 @@ struct LandingStepStripView: View {
                     narrow(m)
                     DisclosureGroup("All steps") {
                         VStack(alignment: .leading, spacing: 2) {
-                            ForEach(m.chips, id: \.id) { chip($0) }
-                        }.frame(maxWidth: .infinity, alignment: .leading)
+                            ForEach(m.chips, id: \.id) { chip($0, m) }
+                        }
+                        .modifier(highlighted(m))
+                        .frame(maxWidth: .infinity, alignment: .leading)
                     }
                     .font(theme.small())
                 } else {
                     ViewThatFits(in: .horizontal) {
                         HStack(spacing: theme.spacing) {
-                            ForEach(m.chips, id: \.id) { chip($0) }
+                            ForEach(m.chips, id: \.id) { chip($0, m) }
                         }
+                        .modifier(highlighted(m))
                         .fixedSize(horizontal: true, vertical: false)
                         narrow(m)
                     }
@@ -45,6 +55,8 @@ struct LandingStepStripView: View {
                 current(m)
             }
             .frame(maxWidth: .infinity, alignment: .leading)
+            // Another batch is a new strip: nothing moves over from the last one.
+            .id(batch.id)
             .accessibilityElement(children: .contain)
             .accessibilityIdentifier("landing-step-strip:\(batch.id)")
         }
@@ -56,7 +68,16 @@ struct LandingStepStripView: View {
             .accessibilityIdentifier("landing-step-narrow:\(batch.id)")
     }
 
-    private func chip(_ c: StepChip) -> some View {
+    /// The highlight behind the row or list of chips, and the animation of a step. On the chips
+    /// only, so the choice between the wide and the narrow form is not animated.
+    private func highlighted(_ m: StepStripModel) -> LandingStripHighlight {
+        let key = m.chips.map(LandingStripChipKey.init)
+        let animation = chipMotion.step(key, batch: batch.id, epoch: epoch) { _ in motion.move(count: key.count) }
+        return LandingStripHighlight(chip: LandingStripHighlight.chip(m), namespace: highlight,
+                                     animation: animation, key: key)
+    }
+
+    private func chip(_ c: StepChip, _ m: StepStripModel) -> some View {
         let color: Color = c.stuck ? theme.attention : (c.state == .failed ? theme.attention : theme.text)
         return HStack(spacing: 3) {
             switch c.state {
@@ -74,9 +95,12 @@ struct LandingStepStripView: View {
         .foregroundStyle(color)
         .opacity(c.state == .pending ? 0.5 : 1)
         .padding(.horizontal, c.state == .current || c.stuck ? 4 : 0)
+        .matchedGeometryEffect(id: c.id, in: highlight)
+        // A stuck step that is not the current one keeps its own alert background.
         .background {
-            if c.stuck { RoundedRectangle(cornerRadius: 4).fill(theme.attention.opacity(0.18)) }
-            else if c.state == .current { RoundedRectangle(cornerRadius: 4).fill(theme.accent.opacity(0.18)) }
+            if c.stuck && c.id != LandingStripHighlight.chip(m)?.id {
+                RoundedRectangle(cornerRadius: 4).fill(theme.attention.opacity(0.18))
+            }
         }
         .accessibilityIdentifier("landing-step:\(c.id)")
     }
@@ -86,6 +110,7 @@ struct LandingStepStripView: View {
             HStack(spacing: theme.spacing) {
                 if let f = m.progressFraction {
                     ProgressView(value: f).frame(maxWidth: 120)
+                        .animation(progressMotion.step(f, batch: batch.id, epoch: epoch) { _ in motion.normal }, value: f)
                 }
                 Text(p).font(theme.small()).foregroundStyle(theme.muted)
             }
