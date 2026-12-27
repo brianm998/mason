@@ -1,10 +1,12 @@
 // SPDX-License-Identifier: GPL-3.0-or-later
 
 //! Records the commit this binary is built from as `MASON_COMMIT`, for `--version`:
-//! `MASON_BUILD_SHA` when given (a build from a source archive), else `git rev-parse`,
-//! else `unknown`.
+//! `MASON_BUILD_SHA` when given (self-update, node and release builds), else in a release build
+//! `git rev-parse`, else `unknown`. Any other build is stamped `dev` and does not look at git,
+//! so that a commit alone recompiles nothing (#4010).
 //!
-//! The script reruns when the checked-out commit changes: it watches `HEAD` and the branch file
+//! A release build without `MASON_BUILD_SHA` reruns the script when the checked-out commit
+//! changes: it watches `HEAD` and the branch file
 //! `HEAD` names, at the paths git reports. It must not name a path that does not exist. Cargo
 //! treats a missing `rerun-if-changed` file as always changed, so it reruns this script and
 //! rebuilds the crate and everything that depends on it on every build. That happened in every
@@ -17,18 +19,30 @@ use std::process::Command;
 fn main() {
     println!("cargo:rerun-if-env-changed=MASON_BUILD_SHA");
     println!("cargo:rerun-if-changed=build.rs");
-    for p in head_files() {
+    let (sha, watched) = stamp(
+        &std::env::var("PROFILE").unwrap_or_default(),
+        std::env::var("MASON_BUILD_SHA").ok(),
+    );
+    for p in watched {
         println!("cargo:rerun-if-changed={}", p.display());
     }
-    let given = std::env::var("MASON_BUILD_SHA")
-        .ok()
+    println!("cargo:rustc-env=MASON_COMMIT={sha}");
+}
+
+/// The commit to stamp, and the files in git whose change must rerun this script. `profile` is
+/// cargo's `PROFILE`, `given` is `MASON_BUILD_SHA`.
+pub fn stamp(profile: &str, given: Option<String>) -> (String, Vec<PathBuf>) {
+    if let Some(sha) = given
         .map(|s| s.trim().to_string())
-        .filter(|s| !s.is_empty());
-    let sha = given.or_else(|| git(&["rev-parse", "--short=12", "HEAD"]));
-    println!(
-        "cargo:rustc-env=MASON_COMMIT={}",
-        sha.unwrap_or_else(|| "unknown".into())
-    );
+        .filter(|s| !s.is_empty())
+    {
+        return (sha, Vec::new());
+    }
+    if profile != "release" {
+        return ("dev".into(), Vec::new());
+    }
+    let sha = git(&["rev-parse", "--short=12", "HEAD"]);
+    (sha.unwrap_or_else(|| "unknown".into()), head_files())
 }
 
 /// `HEAD`, the branch file it points at and `packed-refs`, those that exist. Empty outside a git

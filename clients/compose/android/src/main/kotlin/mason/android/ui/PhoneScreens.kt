@@ -343,12 +343,12 @@ private fun SectionPage(model: MonitorModel, name: String, open: (Page) -> Unit)
     }
 }
 
-/** Land now on the landing queue: owner devices only, a one-line confirm, then the pending-command label. */
+/** Land now on the lists and the task page: owner devices only, a one-line confirm, then the pending-command label. */
 @Composable
-private fun LandNowButton(model: MonitorModel, target: LandNowTarget, shown: Boolean) {
+private fun LandNowButton(model: MonitorModel, target: LandNowTarget, shown: Boolean, modifier: Modifier = Modifier.padding(horizontal = 24.dp), busy: Boolean = false) {
     if (!shown) return
     val pending = model.landNowLabel(target)
-    OutlinedButton(onClick = { model.askLandNow(target) }, Modifier.padding(horizontal = 24.dp), enabled = pending == null) { Text(pending ?: "Land now") }
+    OutlinedButton(onClick = { model.askLandNow(target) }, modifier, enabled = pending == null && !busy) { Text(pending ?: "Land now") }
     if (model.landNowAsk == target) {
         AlertDialog(
             onDismissRequest = { model.cancelLandNow() },
@@ -575,7 +575,7 @@ private fun TaskActions(model: MonitorModel, row: TaskRow, failedPage: mason.mon
         } else if ("cancel" in row.allowed_actions) OutlinedButton(onClick = askCancel) { Text("Cancel") }
         model.actionError(row.id)?.let { Text(it, style = MaterialTheme.typography.bodySmall) }
         if ("skip_test" in row.allowed_actions) OutlinedButton(onClick = { model.skipTest(row.id, row.step) }, enabled = !model.isBusy(row.id)) { Text(model.pendingLabel(row.id, "skip_test") ?: "Skip testing") }
-        if ("land_now" in row.allowed_actions) OutlinedButton(onClick = { model.landNow(row.id) }, enabled = !model.isBusy(row.id)) { Text(model.pendingLabel(row.id, "land_now") ?: "Land now") }
+        LandNowButton(model, LandNowTarget.Task(row.id), "land_now" in row.allowed_actions, Modifier, model.isBusy(row.id))
     }
 }
 
