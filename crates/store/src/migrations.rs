@@ -1670,6 +1670,10 @@ const STEPS: &[&str] = &[
          CROSS JOIN test_green_names n ON n.name = o.test;
      CREATE INDEX test_greens_at ON test_greens(at_ms);
      DROP TABLE test_greens_old;",
+    // (#3852) every task that reported a held proposal (space-separated), and the proposed task
+    // it was filed as once enough had. Additive.
+    "ALTER TABLE held_proposals ADD COLUMN reporters TEXT NOT NULL DEFAULT '';
+     ALTER TABLE held_proposals ADD COLUMN filed_task INTEGER;",
 ];
 
 pub const SCHEMA_VERSION: u32 = STEPS.len() as u32;
