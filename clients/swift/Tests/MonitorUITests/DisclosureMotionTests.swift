@@ -29,6 +29,9 @@ final class DisclosureMotionTests: XCTestCase {
 
     /// Closed and open differ, open is taller unless said, and motion changes neither.
     private func check(_ name: String, taller: Bool = true, _ view: (Bool) -> some View) throws {
+        // The process's first drawing of a symbol or a font can differ from later ones by a pixel.
+        _ = try draw(view(false), Motion())
+        _ = try draw(view(true), Motion())
         let closed = try draw(view(false), Motion())
         let open = try draw(view(true), Motion())
         XCTAssertNotEqual(closed, open, name)
