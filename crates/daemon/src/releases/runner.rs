@@ -95,6 +95,10 @@ pub trait Host: Send + Sync {
     fn registration_file(&self) -> String {
         "the project's registration file".into()
     }
+    /// Where the log of a failed build of the train is kept (task 3853). `None`: nowhere.
+    fn log_path(&self, _train: &str, _build: u64) -> Option<String> {
+        None
+    }
     /// The version and build rules' answer for the train, from the facts of the repository.
     fn plan(&self, train: &Train, world: &World) -> Result<Plan, String>;
     /// The branch the train's bump commit goes to; `None` when it has none (`tag-only`).
@@ -690,7 +694,10 @@ impl Runner {
             last_public: plan.last_public.as_ref().and_then(|e| e.build),
             landed: 0,
             incoming: 0,
-            log_path: String::new(),
+            log_path: self
+                .host
+                .log_path(&job.train.name, build)
+                .unwrap_or_default(),
         })?;
         if let Some(reason) = job
             .ci_override
@@ -1454,17 +1461,54 @@ impl Runner {
         Ok(())
     }
 
-    /// The run's failed jobs and why, as far as the provider knows: `name: reason; ...`.
-    fn failed_jobs(&self, run: &RunRef) -> Option<String> {
+    /// The run's failed jobs and why, as far as the provider knows (`name: reason at step
+    /// "..."; ...`), and the job whose log says most: the first that failed of its own, else the
+    /// first that had a runner.
+    fn failed_jobs(&self, run: &RunRef) -> Option<(String, Option<String>)> {
         let failures = self.provider.failures(run).ok()??;
+        let all: Vec<&FailedJob> = failures.runs.iter().flat_map(|x| &x.failed).collect();
         let mut jobs: Vec<String> = vec![];
-        for j in failures.runs.iter().flat_map(|x| &x.failed) {
-            let job = format!("{}: {}", j.name, j.infra.as_deref().unwrap_or("failed"));
+        for j in &all {
+            let mut job = format!("{}: {}", j.name, j.infra.as_deref().unwrap_or("failed"));
+            if let Some(step) = &j.step {
+                job = format!("{job} at step \"{}\"", short(step));
+            }
             if !jobs.contains(&job) {
                 jobs.push(job);
             }
         }
-        (!jobs.is_empty()).then(|| jobs.join("; "))
+        let tell = all.iter().find(|j| j.infra.is_none()).or_else(|| {
+            all.iter()
+                .find(|j| j.infra.as_deref() != Some(NEVER_GOT_A_RUNNER))
+        });
+        (!jobs.is_empty()).then(|| (jobs.join("; "), tell.map(|j| j.name.clone())))
+    }
+
+    /// Keep the end of the failed job's log at the build's `log_path`, without its secrets
+    /// (task 3853). `Some`: what to add to the build's reason because it could not be.
+    fn keep_log(&self, r: &BuildRecord, run: &RunRef, job: &str) -> Option<String> {
+        if r.log_path.is_empty() {
+            return None;
+        }
+        let (text, lost) = match self.provider.failed_job_log(run, job) {
+            Ok(Some(log)) => (format!("== {job} ==\n{log}\n"), false),
+            Ok(None) => return None,
+            // The detail goes in the file: its words must not class the failure.
+            Err(e) => (format!("the log of {job} could not be read: {e}\n"), true),
+        };
+        let path = std::path::Path::new(&r.log_path);
+        let written = path
+            .parent()
+            .map_or(Ok(()), std::fs::create_dir_all)
+            .and_then(|()| std::fs::write(path, mason_core::redact::secrets(&text).0));
+        if let Err(e) = &written {
+            tracing::warn!(train = %r.train, build = r.build, "release log not kept: {e}");
+        }
+        match (lost, written) {
+            (true, _) => Some(format!("the log of {job} could not be read")),
+            (false, Err(_)) => Some(format!("the log of {job} could not be kept")),
+            (false, Ok(())) => None,
+        }
     }
 
     /// Every run a rerun was asked for is on a higher attempt than it was.
@@ -1559,6 +1603,10 @@ impl Runner {
         };
 
         enter("build")?;
+        // A log an earlier attempt left is not this one's.
+        if !r.log_path.is_empty() {
+            let _ = std::fs::remove_file(&r.log_path);
+        }
         // The run: the one recorded, else the provider's own for this tag, else a new one.
         let run = match run_of(&r, "build") {
             Some(x) => RunRef(x.run_id.clone()),
@@ -1741,8 +1789,11 @@ impl Runner {
             if let Some(jobs) = &runnerless {
                 why = format!("{why}: {jobs}");
             } else if evidence.run == RunEnd::Failed {
-                if let Some(jobs) = self.failed_jobs(&run) {
+                if let Some((jobs, tell)) = self.failed_jobs(&run) {
                     why = format!("{why}: {jobs}");
+                    if let Some(lost) = tell.and_then(|j| self.keep_log(&r, &run, &j)) {
+                        why = format!("{why}; {lost}");
+                    }
                 }
             }
             fail("build", &why)?;
