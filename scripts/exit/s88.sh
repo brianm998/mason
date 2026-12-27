@@ -7,6 +7,7 @@
 #  2. After the limit the "git work is stuck" alert appears, naming what holds the lock.
 #  3. When the lock is released the stuck alert clears and the task's alert is still there.
 set -euo pipefail
+. "$(dirname "${BASH_SOURCE[0]}")/../lib/e2e.sh"
 cd "$(git rev-parse --show-toplevel)"
 root=$(mktemp -d /tmp/mason-s88.XXXXXX); daemon=""
 cleanup() {

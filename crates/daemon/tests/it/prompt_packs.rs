@@ -193,10 +193,12 @@ fn a_step_whose_prompt_file_is_missing_fails_and_names_it() {
             "review": [[{"call": {"tool": "submit_review", "args": {"verdict": "approve", "summary": "fine"}}}]],
         }}),
     );
+    s.write_project("scratch", "false", "diagnose = false\n");
     s.push_files(&[(".mason/mason.toml", DEF)], "project setup");
     let d = s.start();
     let t = file_task(&d, "No pack on file");
     wait_state(&d, t, State::Failed, 600);
+    assert_stays_failed(&d, t);
     let why = task_of(&d, t).failure.unwrap_or_default();
     assert!(why.contains("security-review.md"), "{why}");
 }

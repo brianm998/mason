@@ -191,6 +191,21 @@ fn more_than_eight_full_refusals_do_not_end_the_run() {
 }
 
 #[test]
+fn a_new_job_is_not_collected_into_an_earlier_runs_log() {
+    // The node's output is asked for from the log's length, so a log left under the job's id
+    // (a run on this machine, or an earlier job) would be joined to the new job's tail.
+    let mut w = World::new();
+    let seen = w.node("n1", |_| StatusCode::CREATED);
+    let logs = w.s.root.path().join("logs");
+    std::fs::create_dir_all(&logs).unwrap();
+    let log = logs.join("t37383r1-a.log");
+    std::fs::write(&log, "an earlier run\n").unwrap();
+    let r = w.run(37383, &|| took(&seen));
+    assert!(matches!(r, Ok(Outcome::Stopped(_))), "{r:?}");
+    assert!(!log.exists(), "the earlier log is gone");
+}
+
+#[test]
 fn eight_real_failures_still_end_the_run() {
     let mut w = World::new();
     let seen = w.node("n1", |_| StatusCode::INTERNAL_SERVER_ERROR);

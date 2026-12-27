@@ -7,6 +7,7 @@
 # Then the Rust, Swift and Compose tests run by name (Swift and Compose when swift / gradle are
 # installed; MASON_SKIP_SWIFT or MASON_SKIP_COMPOSE skips one).
 set -euo pipefail
+. "$(dirname "${BASH_SOURCE[0]}")/../lib/e2e.sh"
 trap 'rc=$?; [ "$rc" -eq 0 ] || echo "FAILED (exit $rc) at line $LINENO: $BASH_COMMAND" >&2' ERR
 cd "$(git rev-parse --show-toplevel)"
 root=$(mktemp -d /tmp/mason-s819.XXXXXX); daemon=""
@@ -48,7 +49,7 @@ TOML
 export S819_TOKEN=unused
 "$bin/masond" --port 0 --data-dir "$root/d" --config-dir "$root/c" --heartbeat-ms 100 --sweep-ms 3600000 --owner "$owner" 2>>"$root/masond.log" &
 daemon=$!
-until m status >/dev/null 2>&1; do kill -0 "$daemon" || { cat "$root/masond.log" >&2; exit 1; }; sleep 0.1; done
+daemon_wait "$daemon" "$root/masond.log" m status || exit 1
 m task add "Held" --project alpha --body "x" --proposed >/dev/null
 
 echo "== a non-owner credential's set is refused"

@@ -16,6 +16,7 @@ public struct RootView: View {
     let model: MonitorModel
     @Environment(\.colorScheme) private var scheme
     @State private var windowHeight: CGFloat = 800
+    @Environment(\.motion) private var motion
     #if !canImport(AppKit)
     @Environment(\.scenePhase) private var scenePhase
     #endif
@@ -47,6 +48,7 @@ public struct RootView: View {
                 mainLayout
             }
         }
+        .rootDialogs(model)
         .environment(\.theme, theme)
         .environment(\.features, features)
         .foregroundStyle(theme.text)
@@ -62,20 +64,29 @@ public struct RootView: View {
         VStack(spacing: 0) {
             TopBar(model: model).paneProbe("top-bar")
             Divider()
-            BannersView(model: model, windowHeight: windowHeight)
-            GeometryReader { geo in
-                let factor = MonitorModel.sidebarFactor(scale: model.textScale)
-                let width = MonitorModel.fit(
-                    desired: model.panelWidth(scale: model.textScale), available: geo.size.width, scale: model.textScale)
-                HStack(spacing: 0) {
-                    if !model.sidebarHidden {
-                        SidebarPane(model: model, width: width)
-                        SidebarHandle(model: model, factor: factor, width: width).zIndex(1)
+            VStack(spacing: 0) {
+                BannersView(model: model, windowHeight: windowHeight)
+                GeometryReader { geo in
+                    let factor = MonitorModel.sidebarFactor(scale: model.textScale)
+                    let width = MonitorModel.fit(
+                        desired: model.panelWidth(scale: model.textScale), available: geo.size.width, scale: model.textScale)
+                    HStack(spacing: 0) {
+                        if !model.sidebarHidden {
+                            HStack(spacing: 0) {
+                                SidebarPane(model: model, width: width)
+                                SidebarHandle(model: model, factor: factor, width: width).zIndex(1)
+                            }
+                            .zIndex(1)
+                            .transition(.sidebar)
+                        }
+                        MainPane(model: model)
                     }
-                    MainPane(model: model)
+                    // Only hiding and showing: a drag of the handle changes the width at once.
+                    .animation(motion.normal, value: model.sidebarHidden)
+                    .coordinateSpace(name: SidebarHandle.space)
                 }
-                .coordinateSpace(name: SidebarHandle.space)
             }
+            .bannerMotion(model) { BannerMotionKey(model.notificationRows()) }
         }
         .onGeometryChange(for: CGFloat.self) { $0.size.height } action: { windowHeight = $0 }
         .coordinateSpace(name: Self.windowSpace)

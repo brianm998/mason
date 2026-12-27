@@ -14,6 +14,7 @@
 # The first run records a baseline (nothing is filed). The second must file nothing new unless
 # something regressed in between.
 set -euo pipefail
+. "$(dirname "${BASH_SOURCE[0]}")/../lib/e2e.sh"
 [ "${MASON_REAL_APPROVED:-}" = yes ] || { echo "refusing: set MASON_REAL_APPROVED=yes once you approve running this" >&2; exit 2; }
 command -v cargo-mutants >/dev/null || { echo "needs cargo-mutants (cargo install cargo-mutants)" >&2; exit 2; }
 cd "$(git rev-parse --show-toplevel)"
@@ -53,7 +54,7 @@ $live
 TOML
 "$bin/masond" --data-dir "$root/d" --config-dir "$root/c" --owner "${USER:-owner}" 2>>"$root/masond.log" &
 daemon=$!
-until m status >/dev/null 2>&1; do kill -0 "$daemon" || { cat "$root/masond.log" >&2; exit 1; }; sleep 0.2; done
+daemon_wait "$daemon" "$root/masond.log" m status || exit 1
 m pause --mode claims --for 2h >/dev/null
 echo "== cargo-mutants, first run (records the survivors as the baseline)"
 m schedule run scratch/mutants

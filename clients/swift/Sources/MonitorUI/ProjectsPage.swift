@@ -36,7 +36,6 @@ struct ProjectsPage: View {
                     .padding(theme.spacingLarge)
             }
         }
-        .testingPauseHost(model)
         .accessibilityIdentifier("projects-page")
     }
 }

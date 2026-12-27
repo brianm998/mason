@@ -12,7 +12,28 @@ use support::*;
 
 #[test]
 fn a_stalled_fetch_neither_blocks_cleanup_nor_outlives_its_deadline() {
-    // This binary holds only this test (it is not part of `it` for that reason), so the process-wide default is ours to set.
+    const TEST: &str =
+        "fetch_deadline::a_stalled_fetch_neither_blocks_cleanup_nor_outlives_its_deadline";
+    const DONE: &str = "stalled fetch assertions passed";
+    // The deadline below is the whole process's, and every test of `it` shares one: set there,
+    // it cut any git call of a test running later at 5 s. So this runs in a process of its own.
+    // A direct invocation with these arguments is already isolated.
+    let child_args = ["--exact", TEST, "--nocapture"];
+    if !std::env::args_os().skip(1).eq(child_args) {
+        let output = std::process::Command::new(std::env::current_exe().unwrap())
+            .args(child_args)
+            .output()
+            .expect("run isolated stalled fetch test");
+        // Libtest also exits successfully when the filter matches no tests.
+        let stderr = String::from_utf8_lossy(&output.stderr);
+        assert!(
+            output.status.success() && stderr.lines().any(|line| line == DONE),
+            "isolated {TEST} did not complete ({})\nstdout:\n{}\nstderr:\n{stderr}",
+            output.status,
+            String::from_utf8_lossy(&output.stdout),
+        );
+        return;
+    }
     git::set_default_deadline(Duration::from_secs(5));
     let s = Scratch::new("true", json!({"steps": {}}));
     let d = s.start();
@@ -60,4 +81,5 @@ fn a_stalled_fetch_neither_blocks_cleanup_nor_outlives_its_deadline() {
     let err = fetching.join().unwrap().unwrap_err();
     assert!(err.contains("timed out"), "{err}");
     assert!(started.elapsed() < Duration::from_secs(15));
+    eprintln!("{DONE}");
 }

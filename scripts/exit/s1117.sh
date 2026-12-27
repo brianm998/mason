@@ -7,6 +7,7 @@
 #  3. `mason pause list` then says who lifted it.
 #  4. The daemon and command line tests for the same.
 set -euo pipefail
+. "$(dirname "${BASH_SOURCE[0]}")/../lib/e2e.sh"
 cd "$(dirname "$0")/../.."
 root=$(mktemp -d /tmp/mason-s1117.XXXXXX); daemon=""
 cleanup() {
@@ -25,7 +26,7 @@ mkdir -p "$root/c/projects" "$root/d"
 MASON_TEST_CONFIG="$(test_config cpu_file="$root/cpu")" "$bin/masond" --port 0 --data-dir "$root/d" --config-dir "$root/c" \
   --heartbeat-ms 100 --sweep-ms 3600000 2>>"$root/masond.log" &
 daemon=$!
-until [ -s "$root/d/daemon.json" ]; do kill -0 "$daemon" || fail "masond exited"; sleep 0.1; done
+daemon_wait "$daemon" "$root/masond.log" test -s "$root/d/daemon.json" || fail "masond exited"
 cli() { "$bin/mason" --data-dir "$root/d" --config-dir "$root/c" "$@"; }
 
 echo "== 1. a 2 h pause"

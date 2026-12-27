@@ -1,6 +1,7 @@
 // SPDX-License-Identifier: GPL-3.0-or-later
 package mason.android
 
+import mason.monitor.Address
 import mason.monitor.PairedDaemon
 import mason.monitor.PhoneNav
 import mason.monitor.PhoneScreen
@@ -22,6 +23,26 @@ class RemoteDiscoveryTest {
             listOf(Endpoint("192.168.1.5", 9000, true), Endpoint("m.local", 7443, false), Endpoint("m.ts.net", 7443, false), Endpoint("100.1.1.1", 7443, false)),
             d.candidates(),
         )
+    }
+
+    @Test fun theAddressThatLastWorkedIsTriedFirst() {
+        val stored = paired.copy(lastGood = Address("100.1.1.1", 7443))
+        assertEquals(listOf("100.1.1.1", "m.local", "m.ts.net"), RemoteDiscovery(stored, null).candidates().map { it.host })
+        assertEquals(
+            listOf("192.168.1.5", "100.1.1.1", "m.local", "m.ts.net"),
+            RemoteDiscovery(stored, source(found(fp, "192.168.1.5", 9000))).candidates().map { it.host },
+            "an address found on the local network still goes first",
+        )
+        // The welcome of this link counts from its next attempt on.
+        val d = RemoteDiscovery(paired, null)
+        d.current()
+        d.attemptEnded(welcomed = false)
+        assertEquals("m.ts.net", d.current()?.host)
+        assertEquals(Address("m.ts.net", 7443), d.welcomed())
+        d.attemptEnded(welcomed = true)
+        assertEquals("m.ts.net", d.current()?.host)
+        d.attemptEnded(welcomed = false)
+        assertEquals("m.local", d.current()?.host, "the walk goes on from there")
     }
 
     @Test fun aRecordWithAnotherFingerprintIsIgnored() {
@@ -97,7 +118,22 @@ class RemoteDiscoveryTest {
         kv.put(KeyValuePairedStore.KEY, "m.local\n7443\nshort\nowner")
         assertNull(store.load())
         store.save(r)
+        // The last good address is kept beside the pairing, whose own lines an older app still reads.
+        val old = kv.get(KeyValuePairedStore.KEY)
+        val last = r.copy(lastGood = Address("100.1.1.1", 9000))
+        store.save(last)
+        assertEquals(last, store.load())
+        assertEquals(old, kv.get(KeyValuePairedStore.KEY))
+        kv.put(KeyValuePairedStore.LAST_KEY, "${"cd".repeat(32)}\n100.1.1.1\n9000")
+        assertEquals(r, store.load(), "another daemon's address is not this one's")
+        kv.put(KeyValuePairedStore.LAST_KEY, "damaged")
+        assertEquals(r, store.load())
+        store.save(last)
+        store.save(r)  // paired again
+        assertNull(kv.get(KeyValuePairedStore.LAST_KEY))
+        store.save(last)
         store.clear()
         assertNull(store.load())
+        assertNull(kv.get(KeyValuePairedStore.LAST_KEY))
     }
 }

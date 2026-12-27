@@ -15,6 +15,7 @@
 #  7. Neither a code nor a token is in the daemon log.
 # Real mDNS discovery over Wi-Fi and real phones are s24-real.sh / s24-manual.sh (not run here).
 set -euo pipefail
+. "$(dirname "${BASH_SOURCE[0]}")/../lib/e2e.sh"
 cd "$(git rev-parse --show-toplevel)"
 command -v python3 >/dev/null || { echo "s24 needs python3 (its fake phone)" >&2; exit 1; }
 root=$(mktemp -d /tmp/mason-s24.XXXXXX); daemon=""
@@ -32,7 +33,7 @@ fail() { echo "FAIL: $*" >&2; tail -20 "$root/masond.log" >&2 || true; exit 1; }
 start() {  # EXTRA-ARGS...
   "$bin/masond" --data-dir "$root/d" --config-dir "$root/c" --port "$port" --owner "$owner" "$@" 2>>"$root/masond.log" &
   daemon=$!
-  until m status >/dev/null 2>&1; do kill -0 "$daemon" 2>/dev/null || fail "masond did not start"; sleep 0.1; done
+  daemon_wait "$daemon" "$root/masond.log" m status || fail "masond did not start"
 }
 stop() {
   [ -n "$daemon" ] || return 0

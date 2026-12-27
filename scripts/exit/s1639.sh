@@ -5,6 +5,7 @@
 # CLI is reported, and a usage probe through the stand-in fills the account's weekly window.
 # Stand-in only: no real agy run was possible (docs/stages/s1639.md).
 set -euo pipefail
+. "$(dirname "${BASH_SOURCE[0]}")/../lib/e2e.sh"
 cd "$(git rev-parse --show-toplevel)"
 root=$(mktemp -d /tmp/mason-s1639.XXXXXX)
 trap 'rm -rf "$root"' EXIT
