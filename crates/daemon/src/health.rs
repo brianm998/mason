@@ -338,6 +338,17 @@ pub fn gather(d: &Arc<Daemon>, now: u64) -> Facts {
     let ix = crate::views::RunIndex::of_world(&w);
     let waits = d.broker.waits_snapshot();
     let holders = d.broker.waits_holders();
+    x.slot_holders = d
+        .broker
+        .non_task_holds(now)
+        .into_iter()
+        .map(|h| health::SlotHolder {
+            label: h.label,
+            pid: h.pid,
+            held_ms: h.held_ms,
+            units: h.units.into_iter().collect(),
+        })
+        .collect();
     let diagnoses = d.store.diagnoses(None).unwrap_or_default();
     let self_pid = crate::proposals::self_project(d).map(|(p, _)| p);
     let mut landing_ids: Vec<(String, u64)> = Vec::new();
