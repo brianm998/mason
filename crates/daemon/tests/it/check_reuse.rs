@@ -171,7 +171,7 @@ i=0
 if [ $n = 1 ]; then
   echo $$ > "$G/first-pid"
   echo "test a::bad ... FAILED"
-  while [ ! -f "$G/release" ] && [ $i -lt 1200 ]; do sleep 0.1; i=$((i+1)); done
+  while [ ! -f "$G/release" ] && [ $i -lt 6000 ]; do sleep 0.1; i=$((i+1)); done
   exit 1
 fi
 touch "$G/second-running"
@@ -214,6 +214,14 @@ fn two_checks(
     ]);
     let s = Scratch::new("false", json!({"steps": {"develop": [turns]}}));
     let def = DEFINITION.replace("@G@", &g.display().to_string());
+    // The rig's 60 s check limit would end the first run by itself.
+    let project = s.config_dir.join("projects/scratch.toml");
+    let text = std::fs::read_to_string(&project).unwrap();
+    std::fs::write(
+        &project,
+        text.replace("test_timeout_s = 60", "test_timeout_s = 900"),
+    )
+    .unwrap();
     s.push_files(
         &[
             (".mason/mason.toml", def.as_str()),
