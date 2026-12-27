@@ -295,6 +295,25 @@ pub enum Finish {
     },
     /// Nobody may move a checked-out local base.
     LocalBaseCheckedOut(PathBuf),
+    /// The caller's [`PushHold`] gave up the wait. Nothing was pushed.
+    Stopped,
+}
+
+/// The caller's reason to keep a verified batch off the base for a while.
+pub struct PushHold<'a> {
+    /// Is the push held now? Read under the lock, just before pushing.
+    pub held: Box<dyn Fn() -> bool + 'a>,
+    /// Wait, without the lock, until it is not. `false`: give up.
+    pub wait: Box<dyn Fn() -> bool + 'a>,
+}
+
+impl PushHold<'_> {
+    pub fn none() -> Self {
+        PushHold {
+            held: Box::new(|| false),
+            wait: Box::new(|| true),
+        }
+    }
 }
 
 /// The batch note for a recreated integration worktree.
@@ -1042,6 +1061,19 @@ impl Batch<'_> {
         reverify: &mut dyn FnMut(&[String]) -> bool,
         point: &dyn Fn(&str),
     ) -> Result<Result<Finish, RedAfterFold>, GitError> {
+        self.finish_held(a, lock, &PushHold::none(), reverify, point)
+    }
+
+    /// [`Batch::finish_with`], not pushing while `hold` says so. The wait comes before the
+    /// fold, so a base that moved meanwhile is folded in and verified as usual.
+    pub fn finish_held<'l>(
+        &self,
+        a: &Assembled,
+        lock: &dyn Fn() -> Guard<'l>,
+        hold: &PushHold<'_>,
+        reverify: &mut dyn FnMut(&[String]) -> bool,
+        point: &dyn Fn(&str),
+    ) -> Result<Result<Finish, RedAfterFold>, GitError> {
         let base_ref = self.base_ref();
         let wt = self.int_wt;
         // The base tip the tree in the worktree has been verified on (or built on).
@@ -1058,6 +1090,9 @@ impl Batch<'_> {
             .saturating_mul(UNRELATED_FOLDS_PER_MAX)
             .saturating_add(UNRELATED_FOLDS_EXTRA);
         loop {
+            if !(hold.wait)() {
+                return Ok(Ok(Finish::Stopped));
+            }
             // -- fold, under the lock
             let moved = {
                 let _g = lock();
@@ -1117,6 +1152,10 @@ impl Batch<'_> {
             if tip != seen {
                 // The base moved during the re-verification: this tree was not
                 // verified on it. Fold again.
+                continue;
+            }
+            // A hold that began during the re-verification: wait it out with the lock released.
+            if (hold.held)() {
                 continue;
             }
             point("batch_before_promote");

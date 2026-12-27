@@ -4281,6 +4281,9 @@ fn main() {
                     p["running_batches"],
                     p["queue_idle_ms"].as_u64().unwrap_or(0) / 1000
                 );
+                if let Some(l) = p["pause"]["text"].as_str() {
+                    println!("  {l}");
+                }
                 if let Some(n) = p["in_base_marked"].as_u64().filter(|n| *n > 0) {
                     println!("  {n} marked landed: already on the base");
                 }

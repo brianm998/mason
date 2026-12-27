@@ -37,7 +37,7 @@ use mason_core::landing_step::{place, steps_view, PostLandEnd, StepId};
 use mason_core::progress::{Change, Figure};
 use mason_core::*;
 use mason_landing::audit::{self, Removal};
-use mason_landing::batch::{Assembled, Batch, BatchTask, Finish};
+use mason_landing::batch::{Assembled, Batch, BatchTask, Finish, PushHold};
 use mason_landing::config::{self, LandingConfig, Rung};
 use mason_landing::git;
 use mason_landing::plan::{self, Candidate, Footprint, Formation};
@@ -3898,6 +3898,11 @@ fn coordinate(
 /// Why a queued task is not in a batch, in words for the `landing` wait. Reads only.
 fn queue_wait_text(d: &Daemon, pid: ProjectId, w: &Wait) -> String {
     let pname = d.project(pid).map(|p| p.id.clone()).unwrap_or_default();
+    if let Some(p) = landing_pause(d, pid) {
+        if !ordered(flag_of(d, w).as_deref()) {
+            return crate::attention::pause_words(&p);
+        }
+    }
     if let Some(f) = d
         .store
         .freezes()
@@ -4009,7 +4014,11 @@ fn record_queue_waits(d: &Arc<Daemon>, pid: ProjectId) {
             EventKind::WaitStarted {
                 task: w.task,
                 on: text.clone(),
-                class: Some("landing".into()),
+                class: Some(if text.starts_with("paused by ") {
+                    "pause".into()
+                } else {
+                    "landing".into()
+                }),
             },
         ) {
             d.landing.lock().queue_waits.insert(w.task, (w.run, text));
@@ -5775,6 +5784,16 @@ fn form_and_start(
     };
     // Trial merges of the waiting tasks run in the background; forming uses what is cached (#2822).
     crate::conflictpredict::refresh(d, pid, &cfg, &queued);
+    if landing_pause(d, pid).is_some() {
+        start_ordered_only(d, pid, &waiting, &cfg);
+        // A deliberate hold is not idleness. A lift wakes this; an expiry is seen at the next
+        // look.
+        let mut g = d.landing.lock();
+        g.idle_ms.remove(&pid);
+        g.collecting.remove(&pid);
+        let left = g.waiting.get(&pid).map_or(0, Vec::len);
+        return (left, Some(Duration::from_secs(1)));
+    }
     // Batches of the dead daemon that can be reopened start again as they were, before anything
     // new is formed: their tasks may not go into another batch meanwhile.
     let mut hold_for_offer = false;
@@ -6100,6 +6119,42 @@ fn form_and_start(
     }
     let left = d.landing.lock().waiting.get(&pid).map_or(0, Vec::len);
     (left, next_wait.or(solo_wait))
+}
+
+/// The pause that holds the project's landing, if one is in force (#4266).
+fn landing_pause(d: &Daemon, pid: ProjectId) -> Option<mason_store::PauseRow> {
+    let p = d.project(pid)?;
+    crate::attention::paused(d, &p.id, crate::attention::What::Landing)
+}
+
+/// Is the task marked by the owner to land now, or to be forced? Both pass a pause.
+fn ordered(flag: Option<&str>) -> bool {
+    matches!(
+        flag,
+        Some("force" | "now" | crate::suites::LAND_NOW_RUNNING)
+    )
+}
+
+/// What forms while landing is paused: only the owner's explicit orders, each in a batch of its
+/// own. Land now does not pass a freeze, as ever.
+fn start_ordered_only(d: &Arc<Daemon>, pid: ProjectId, waiting: &[Wait], cfg: &LandingConfig) {
+    let pname = d.project(pid).map(|p| p.id.clone()).unwrap_or_default();
+    let freeze = d
+        .store
+        .freezes()
+        .ok()
+        .and_then(|v| v.into_iter().find(|f| f.project == pname));
+    for w in waiting {
+        let kind = match flag_of(d, w).as_deref() {
+            Some("force") => "force",
+            f if ordered(f) && freeze.as_ref().is_none_or(|x| x.fix_task == Some(w.task.0)) => {
+                "now"
+            }
+            _ => continue,
+        };
+        take(d, pid, w.task);
+        start(d, pid, vec![w.clone()], cfg.clone(), kind, None);
+    }
 }
 
 /// One batch for every task that qualifies alone and is not kept apart from another in it: one
@@ -6577,6 +6632,8 @@ enum PrEnd {
     Closed(String),
     Conflict,
     BaseKeptMoving,
+    /// The batch stopped while a pause held its merge: it queues its tasks again.
+    Stopped,
 }
 
 /// Cancel the CI runs of a ref MASON stops waiting on, before it is deleted (task 1108).
@@ -11409,6 +11466,9 @@ impl Runner {
                     }
                     // Red after it was green, or a conflict with the moved base: assemble again.
                     Ok(PrEnd::Red) | Ok(PrEnd::Conflict) => continue 'outer,
+                    Ok(PrEnd::Stopped) => {
+                        yield_batch!('outer);
+                    }
                     Ok(PrEnd::BaseKeptMoving) => {
                         // Contention, not the change's fault: queue the tasks again.
                         for t in &active {
@@ -11439,9 +11499,10 @@ impl Runner {
             // The repository lock is held only around git (the fold and the promote);
             // the re-verification between them runs with it released.
             let fin = self.over_network(|| {
-                batch.finish_with(
+                batch.finish_held(
                     &asm,
                     &|| Box::new(lock.lock().unwrap_or_else(|e| e.into_inner())),
+                    &self.push_hold(),
                     &mut reverify,
                     &point,
                 )
@@ -11454,6 +11515,9 @@ impl Runner {
                 }
                 Ok(Err(_red)) => continue 'outer, // red after folding: assemble on the new base, blame properly
                 Ok(Ok(Finish::Conflict(_))) => continue 'outer, // the conflict shows up as an ejection
+                Ok(Ok(Finish::Stopped)) => {
+                    yield_batch!('outer);
+                }
                 Ok(Ok(Finish::BaseKeptMoving)) => {
                     // Contention, not the change's fault: queue the tasks again.
                     for t in &active {
@@ -13518,6 +13582,57 @@ impl Runner {
             .find(|s| s.kind == mason_definition::StepType::Test)
             .map(|s| s.suites.clone())
             .unwrap_or_default()
+    }
+
+    /// The pause that holds this batch's push to the base, if one does (#4266). The owner's
+    /// force and Land now pass it. Checks already running are not touched.
+    fn push_held(&self) -> Option<mason_store::PauseRow> {
+        if self.kind == "force" || self.kind == "now" || self.land_now() {
+            return None;
+        }
+        landing_pause(&self.d, self.pid)
+    }
+
+    /// How [`Batch::finish_held`] asks about a pause and waits it out.
+    fn push_hold(&self) -> PushHold<'_> {
+        PushHold {
+            held: Box::new(|| self.push_held().is_some()),
+            wait: Box::new(|| self.wait_before_push()),
+        }
+    }
+
+    /// Wait, before a push, until no pause holds it. `false`: the batch must stop instead
+    /// (abandoned, a member left or was forced, an update or the daemon is stopping); it is
+    /// marked as yielded.
+    fn wait_before_push(&self) -> bool {
+        let batch = self.batch_id.load(std::sync::atomic::Ordering::SeqCst);
+        let mut said = String::new();
+        let go = loop {
+            let Some(p) = self.push_held() else {
+                break true;
+            };
+            if self.forced() || self.d.landing.draining() || self.d.is_shutting_down() {
+                self.yielded
+                    .store(true, std::sync::atomic::Ordering::SeqCst);
+                break false;
+            }
+            let text = format!(
+                "waits to push until the pause ends: landing is {}",
+                crate::attention::pause_words(&p)
+            );
+            if text != said {
+                crate::landing_stuck::hold(&self.d, batch);
+                self.say(&format!("batch #{batch} {text}"));
+                self.note(StepId::Promoting, &text, None);
+                said = text;
+            }
+            self.alive(1);
+            self.d.wait_for_shutdown(Duration::from_millis(200));
+        };
+        if !said.is_empty() {
+            crate::landing_stuck::release(&self.d, batch, now_ms());
+        }
+        go
     }
 
     /// The members that are forced at the head they joined with. Read live, as the owner may
@@ -17460,6 +17575,14 @@ impl Runner {
                 continue;
             }
             self.d.landing.clear(self.pid, &waiting);
+            // Not merged and not queued for merging while a pause lasts. A pull request the
+            // host already queued merges by itself.
+            if !queued && self.push_held().is_some() {
+                if !self.wait_before_push() {
+                    return Ok(PrEnd::Stopped);
+                }
+                continue;
+            }
             if queue {
                 self.note(StepId::Promoting, "in the host's merge queue", None);
                 if !queued {
@@ -20515,9 +20638,10 @@ impl Runner {
             self.point(s)
         };
         let fin = self.over_network(|| {
-            batch.finish_with(
+            batch.finish_held(
                 a,
                 &|| Box::new(lock.lock().unwrap_or_else(|e| e.into_inner())),
+                &self.push_hold(),
                 &mut reverify,
                 &point,
             )
