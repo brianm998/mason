@@ -225,13 +225,15 @@ pub fn is_capacity_wait(on: &str, recorded: Option<&str>) -> bool {
 /// (the ledger `wait_by_class` totals), oldest first. A wait ends at its `WaitEnded`, at the next
 /// wait of the task, or when a new run of the step starts (`run_starts`: a retry drops the wait
 /// without an event of its own); one still open counts up to `now`. `from` is when the task
-/// entered its state: no wait outlives a change of state.
+/// entered its state: no wait outlives a change of state. `down(a, b)` is the part of `[a, b]`
+/// masond did not run; it is not counted, as the step's own time already leaves it out.
 pub fn capacity_wait_ms(
     events: &[Event],
     task: TaskId,
     run_starts: &[u64],
     from: u64,
     now: u64,
+    down: &dyn Fn(u64, u64) -> u64,
 ) -> u64 {
     let mut total = 0u64;
     // The start of the open wait, when it is a capacity wait.
@@ -242,7 +244,8 @@ pub fn capacity_wait_ms(
             .copied()
             .filter(|s| *s > since)
             .fold(end.min(now), u64::min);
-        end.saturating_sub(since.max(from))
+        let since = since.max(from);
+        end.saturating_sub(since).saturating_sub(down(since, end))
     };
     for e in events {
         let (t, next) = match &e.kind {
@@ -1606,7 +1609,7 @@ mod tests {
             start(400, task, "test-suite", ""),
         ];
         assert_eq!(
-            capacity_wait_ms(&events, task, &[100, 330], 100, 407),
+            capacity_wait_ms(&events, task, &[100, 330], 100, 407, &|_, _| 0),
             30 + 10 + 5 + 20 + 7
         );
     }
