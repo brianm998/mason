@@ -280,6 +280,7 @@ fn devices_are_leased_by_capability_and_never_shared() {
         .unwrap()
         .iter()
         .find(|p| p["name"] == "device:android-emulator");
+    assert!(android.is_some(), "no android emulator pool: {v}");
     assert_eq!(android.unwrap()["used"], 2, "{v}");
     // Never two tasks on one device at once.
     let starts = log_lines(&e)
