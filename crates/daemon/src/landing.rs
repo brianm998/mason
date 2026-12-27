@@ -25036,7 +25036,7 @@ mod queue_reads_tests {
         let id = parked.task.0.to_string();
         let batch = d.store.add_batch(PROJECT, &id, 1).unwrap();
         d.store
-            .set_batch(batch, "done", "", &id, "", "", true, 2)
+            .set_batch(batch, "parked", "", &id, "", "", true, 2)
             .unwrap();
 
         let few = [&parked, &fix, &red_client, &client];
