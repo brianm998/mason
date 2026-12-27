@@ -115,13 +115,13 @@ s13.sh	e2e	-	^t${1}r[0-9]*-u-slow$ ;; Applied|Nothing changed ;; ^asleep\. ;; te
 s130.sh	e2e	-	held by interactive	y	n	-	-
 s1308.sh	e2e	-p mason-daemon --test it recovery::	-	n	n	-	-
 s131.sh	cargo+text	"$@" 2>&1) ;; run -p mason-landing audit ;; run -p mason-landing --test audit ;; run -p mason-landing --test batch ;; run -p mason-daemon --test it audit_e2e:: ;; run -p mason-adapter-api contract	-	n	n	-	cargo via helper function
-s1315.sh	e2e	-p mason-daemon --test it suite_builds::exit_scripts_ 2>&1) || ! grep 'test result: ok. 2 passed' <<<"$out"; then	-	n	n	-	tests MASON_TESTS_ALREADY_RAN
+s1315.sh	e2e	-p mason-daemon --test it -- --exact "${names[@]}" 2>&1) && grep 'test result: ok. 2 passed; 0 failed' <<<"$out" || { ta	-	n	n	-	tests MASON_TESTS_ALREADY_RAN
 s132.sh	e2e	-	app_icon_macos.png	n	n	-	-
 s133.sh	e2e	-	compile .* 1/2 in use ;; source loadavg ;; no gate now ;; ^  cpu ;; compile waiting: CPU 100% > 50% ;; "source": "loadavg" ;; "failed_reads" ;; cpu reading failed	y	n	-	-
 s1334.sh	cargo+text	-p mason-daemon --test it suite_builds -- --quiet	folded = Some(b.clone()) ;; s.build = folded.clone()	n	n	-	-
 s1335.sh	e2e	-	s100 5 ;; s999 77 ;; s100 9 ;; s999 77	n	n	-	-
 s1336.sh	e2e	-p mason-daemon --test exit_runner_budget ;; -p mason-daemon --lib suites::debts::debt_units_tests::	# mason: cargo-only	n	n	-	marked cargo-only; tests MASON_TESTS_ALREADY_RAN; calls repo gate: bash scripts/check-exit-guards.sh
-s1339.sh	cargo+text	-p mason-daemon --test it batch_jobs:: 2>&1) || { tail -40 <<<"$out" >&2; exit 1; } ;; -p mason-adapters --test github -- named_jobs a_run_not_started 2>&1) || { tail -40 <<<"$out" >&2; exit 1; }	test result: ok. 3 passed	n	n	-	tests MASON_TESTS_ALREADY_RAN
+s1339.sh	cargo+text	-p mason-daemon --test it -- --exact "${names[@]}" 2>&1) && grep 'test result: ok. 3 passed; 0 failed' <<<"$out" || { ta ;; -p mason-adapters --test github -- --exact "${names[@]}" 2>&1) && grep 'test result: ok. 2 passed; 0 failed' <<<"$out" |	-	n	n	-	tests MASON_TESTS_ALREADY_RAN; hand-checked
 s134.sh	e2e	-	-	n	n	-	-
 s1342.sh	cargo+text	-p mason-daemon --lib repeatred::tests:: -- --quiet	pub fn on_test_red ;; pub fn on_circling ;; crate::repeatred::on_test_red ;; crate::repeatred::on_circling ;; diagnose_repeat_model	n	y:300	-	-
 s1349.sh	cargo+text	-p mason-conformance --test ci_gates	^      max_runners: ;; max-parallel:	n	n	-	calls repo gate: bash scripts/check-workflows.sh
@@ -159,7 +159,7 @@ s1483.sh	wrapper	-	grep -v '^MASON-EXIT-TIME ' | grep -v '^exit-scripts: ')\	n	n
 s1484.sh	wrapper	-	-	n	n	-	-
 s1495.sh	e2e	-	in line for compile ;; 1st in line for compile	y	n	-	-
 s15-real.sh	e2e	-	-	y	n	-	-
-s15.sh	e2e	-p mason-daemon --test it -- --exact "${args[@]}" 2>&1 | tail -3 | grep 'test result: ok. 13 passed' || { echo "FAILED:  ;; -p mason-daemon --test it landing_crash::ci_at:: 2>&1 | tail -3 | grep 'test result: ok. 13 passed' || { echo "FAILED: l ;; -p mason-adapter-api 2>&1 | grep 'test result' ;; -p mason-adapters --test github 2>&1 | grep 'test result' ;; -p mason-daemon --test it tracker:: 2>&1 | grep 'test result' ;; -p mason-pipeline doctor 2>&1 | grep 'test result' ;; -p mason-landing config 2>&1 | grep 'test result' | head -1 ;; -p mason-engine --test matrix 2>&1 | grep 'test result: ok' ;; -p mason-store --lib codec:: 2>&1 | grep 'test result: ok'	-	n	y:900	-	tests MASON_TESTS_ALREADY_RAN
+s15.sh	e2e	-p mason-daemon --test it -- --exact "${args[@]}" 2>&1 | tail -3 | grep 'test result: ok. 13 passed' || { echo "FAILED:  ;; -p mason-daemon --test it -- --exact "${names[@]}" 2>&1) && grep 'test result: ok. 13 passed; 0 failed' <<<"$out" || { t ;; -p mason-adapter-api 2>&1 | grep 'test result' ;; -p mason-adapters --test github 2>&1 | grep 'test result' ;; -p mason-daemon --test it tracker:: 2>&1 | grep 'test result' ;; -p mason-pipeline doctor 2>&1 | grep 'test result' ;; -p mason-landing config 2>&1 | grep 'test result' | head -1 ;; -p mason-engine --test matrix 2>&1 | grep 'test result: ok' ;; -p mason-store --lib codec:: 2>&1 | grep 'test result: ok'	-	n	y:900	-	tests MASON_TESTS_ALREADY_RAN
 s151.sh	e2e	-	-	y	n	-	-
 s1518.sh	e2e	-	agent_wait_with ;; agent_wait ;; string summary = 21 ;; queued for a check ;; queued for a check	n	n	-	-
 s152.sh	e2e	-	-	y	n	-	-
@@ -196,7 +196,7 @@ s1628.sh	e2e	-	$pat ;; no account "nope"	n	n	-	-
 s1631.sh	cargo+text	-p mason-conformance --test ci_gates	^      max_macos_runners:	n	n	-	calls repo gate: bash scripts/check-workflows.sh
 s1632.sh	cargo+text	-p mason-store --test store persistent_reds_since_for 2>&1) && grep 'test result: ok. 1 passed' <<<"$out" || { printf '% ;; -p mason-daemon --lib red_rows_are_the_projects_own 2>&1) && grep 'test result: ok. 1 passed' <<<"$out" || { printf '%s\	-	n	n	-	tests MASON_TESTS_ALREADY_RAN
 s1634.sh	cargo+text	-p mason-daemon --test it credits_account:: ;; -p mason-daemon --lib credit_cycles_start_on_the_cycle_day ;; -p mason-adapters --lib credit	^# Stage 1634	n	n	-	mentions docs/stages
-s1635.sh	cargo+text	-p mason-daemon --lib proxy:: 2>&1) && grep 'test result: ok' <<<"$out" || { printf '%s\n' "$out" | tail -30 >&2; echo " ;; -p mason-daemon --test it proxy:: -- --skip expired_hold_proxy:: 2>&1) && grep 'test result: ok. 3 passed' <<<"$out" ||	-	n	n	-	tests MASON_TESTS_ALREADY_RAN
+s1635.sh	cargo+text	-p mason-daemon --lib proxy:: 2>&1) && grep 'test result: ok\. [1-9][0-9]* passed' <<<"$out" || { printf '%s\n' "$out" | ;; -p mason-daemon --test it -- --exact "${names[@]}" 2>&1) && grep 'test result: ok. 3 passed; 0 failed' <<<"$out" || { ta	-	n	n	-	tests MASON_TESTS_ALREADY_RAN; hand-checked
 s1636.sh	e2e	-	not available	y	n	-	-
 s1637.sh	e2e	-p mason-adapters --lib codex::	usage limit is reached ;; 3:00 pm	n	n	-	-
 s1639.sh	e2e	-p mason-adapters --lib antigravity:: ;; -p mason-adapters --test antigravity the_usage_probe_reads_the_weekly_window ;; run ok o1 ;; run lim o2 ;; run out o3	result: PASS ;; 3h12m5s ;; log	n	n	-	mentions docs/stages; cargo via helper function
@@ -231,7 +231,7 @@ s17-real.sh	e2e	-	state=running	y	n	-	-
 s17.sh	e2e	-p mason-daemon --lib protect 2>&1 | grep 'test result' ;; -p mason-daemon --test it selfguard:: 2>&1 | grep 'test result'	waiting for your approval ;; waiting for your approval ;; waiting for your approval ;; task #0 .*WAITING FOR YOU.*crates/testing/src/verdict.rs ;; task #1 .*WAITING FOR YOU.*removed assertion at crates/engine/tests/matrix.rs ;; waits for your approval ;; task #1 ;; task #3	y	n	-	tests MASON_TESTS_ALREADY_RAN
 s1706.sh	wrapper	-	-	n	n	-	-
 s1711.sh	e2e	-	MascotPicture(id: "nothing_landing" ;; l.queue.isEmpty ;; MascotPicture("nothing_landing"	n	n	-	-
-s1717.sh	cargo+text	-p mason-daemon --lib proxy:: 2>&1) && grep 'test result: ok' <<<"$out" || { printf '%s\n' "$out" | tail -30 >&2; echo " ;; -p mason-daemon --test it llm_policy:: 2>&1) && grep 'test result: ok. 3 passed' <<<"$out" || { printf '%s\n' "$out" | t	-	n	n	-	tests MASON_TESTS_ALREADY_RAN
+s1717.sh	cargo+text	-p mason-daemon --lib proxy:: 2>&1) && grep 'test result: ok\. [1-9][0-9]* passed' <<<"$out" || { printf '%s\n' "$out" | ;; -p mason-daemon --test it -- --exact "${names[@]}" 2>&1) && grep 'test result: ok. 3 passed; 0 failed' <<<"$out" || { ta	-	n	n	-	tests MASON_TESTS_ALREADY_RAN; hand-checked
 s1718.sh	e2e	-	-	n	n	-	-
 s1719.sh	e2e	-p mason-daemon --lib -- --exact "exitcov::tests::$t" 2>&1) || { echo "$out" >&2; fail "$t"; } ;; -p mason-daemon --lib -- --exact "greenreuse::tests::$t" 2>&1) || { echo "$out" >&2; fail "$t"; } ;; -p mason-daemon --test it run_check_own_exits 2>&1) || { echo "$out" >&2; fail "run_check_own_exits"; }	^scripts/ ;; ^scripts/ ;; exit-scripts: 1 script(s): your own (s2). The test step runs the same; the scripts your change may affect run in the landing batch. ;; all ;; exit-scripts: not run here, your change adds or edits no exit script; the test step runs none either, and the landing batch runs the ones it may affect.	n	n	-	tests MASON_TESTS_ALREADY_RAN
 s1722.sh	cargo+text	-p mason-releases ;; -p mason-daemon --test it release_version ;; -p mason-pipeline --lib a_version_answer	-	n	n	-	mentions docs/stages; calls repo gate: bash scripts/check-pure.sh crates/releases/src
@@ -280,7 +280,7 @@ s2056.sh	e2e	-	feature.providers-page	n	n	-	-
 s2059.sh	cargo+text	-p mason-testing --lib narrow:: ;; -p mason-daemon --test it narrow_vacuous_whole::	-	n	n	-	mentions docs/stages
 s2067.sh	e2e	-	-	n	n	-	-
 s2072.sh	cargo+text	-p mason-core release_auto::tests ;; -p mason-daemon --lib a_release_schedule_reads_its_triggers ;; -p mason-daemon --test it release_auto::exit_ -- --test-threads 1	Not verified	n	n	-	mentions docs/stages
-s2073.sh	cargo+text	-p mason-daemon --test it release_plans::exit_ -- --test-threads 1 2>&1) || { echo "$out"; exit 1; }	-	n	n	-	-
+s2073.sh	cargo+text	-p mason-daemon --test it -- --exact "${names[@]}" --test-threads 1 2>&1) && grep 'test result: ok. 11 passed; 0 failed'	-	n	n	-	hand-checked
 s2074.sh	e2e	-	feature.providers-page	n	n	-	-
 s2075.sh	e2e	-	^android_reason = ".\+"	n	n	-	-
 s2082.sh	e2e	-	feature.releases-page ;; feature.releases-sidebar-page ;; ReleasesView	n	n	-	-
@@ -368,7 +368,7 @@ s2233.sh	e2e	-	CFBundleURLSchemes</key><array><string>mason</string></array> ;; 
 s2234.sh	e2e	-	-	y	n	-	sources scripts/lib
 s2235.sh	e2e	-	TopBarProviders(model: model) ;; topbar-provider: ;; topBarUsageLines\|topBarUsageSplit ;; testUnknownOrEmptyLevelWordIsUnknown	n	n	-	-
 s2236.sh	e2e	-	string level_text = 42; ;; one small card per account ;; topbar-provider: ;; topbar-providers	n	n	-	-
-s2237.sh	cargo+text	-p mason-daemon --lib shard_count:: 2>&1) || { echo "$out"; exit 1; }	-	n	n	-	-
+s2237.sh	cargo+text	-p mason-daemon --lib -- --exact "${names[@]}" 2>&1) && grep 'test result: ok. 5 passed; 0 failed' <<<"$out" || { tail -	-	n	n	-	hand-checked
 s2239.sh	e2e	-p mason-daemon --test fold_recheck_beats --no-run ;; -p mason-daemon --test it --no-run ;; -p mason-daemon --test it -- --exact "${beside[@]}" >"$log" 2>&1 & ;; -p mason-daemon --test fold_recheck_beats	-	n	n	-	-
 s224.sh	e2e	-	-	n	n	-	-
 s2240.sh	e2e	-	dragLabel ;; LLM Providers	n	n	-	-
