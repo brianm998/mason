@@ -112,15 +112,19 @@ jobs:
       - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
       - run: cargo build --workspace --all-targets
       - run: cargo clippy --workspace --all-targets -- -D warnings
-      - run: cargo test -p mason-platform -p mason-step-host -p mason-adapters
+      # --no-fail-fast here and !cancelled() below: one Windows run names every gap, not the first
+      # only. Any failure still fails the job.
+      - run: cargo test -p mason-platform -p mason-step-host -p mason-adapters --no-fail-fast
       # The socket every agent step talks to the daemon through.
       - name: contract socket tests
+        if: ${{ !cancelled() }}
         run: >-
           cargo test -p mason-adapter-api --lib -- --exact
           contract::tests::the_socket_speaks_json_lines
           contract::tests::a_token_socket_refuses_a_call_without_its_token_and_changes_nothing
       # masond --demo must start and answer on Windows (#2552: /dev/urandom failed it).
       - name: masond --demo smoke
+        if: ${{ !cancelled() }}
         shell: pwsh
         run: |
           $ErrorActionPreference = 'Stop'
@@ -141,6 +145,7 @@ jobs:
       # One task end to end: scratch repository, local bare origin, `mason init`, a scripted agent
       # (no model, no network), landed on the origin. The waits are hang guards only.
       - name: one task lands (fake-claude)
+        if: ${{ !cancelled() }}
         shell: bash
         timeout-minutes: 15
         run: |

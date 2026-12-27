@@ -53,12 +53,24 @@ mod winsock {
         Ok(unsafe { OwnedSocket::from_raw_socket(s as RawSocket) })
     }
 
+    /// Clear the handle's inherit flag. `WSA_FLAG_NO_HANDLE_INHERIT` is not enough:
+    /// on the CI runner one of these `AF_UNIX` sockets was still inheritable.
+    fn no_inherit(s: &impl AsRawSocket) -> io::Result<()> {
+        // SAFETY: a socket handle of ours.
+        let ok =
+            unsafe { SetHandleInformation(s.as_raw_socket() as HANDLE, HANDLE_FLAG_INHERIT, 0) };
+        if ok == 0 {
+            return Err(io::Error::last_os_error());
+        }
+        Ok(())
+    }
+
     /// A new stream socket that children do not inherit. Overlapped, so that a
     /// blocked read in one thread does not hold up a write on a clone.
     fn new_socket() -> io::Result<OwnedSocket> {
         startup()?;
         // SAFETY: no protocol information is passed.
-        owned(unsafe {
+        let sock = owned(unsafe {
             ws::WSASocketW(
                 i32::from(ws::AF_UNIX),
                 ws::SOCK_STREAM,
@@ -67,7 +79,9 @@ mod winsock {
                 0,
                 ws::WSA_FLAG_OVERLAPPED | ws::WSA_FLAG_NO_HANDLE_INHERIT,
             )
-        })
+        })?;
+        no_inherit(&sock)?;
+        Ok(sock)
     }
 
     fn address(path: &Path) -> io::Result<(ws::SOCKADDR_UN, i32)> {
@@ -134,8 +148,10 @@ mod winsock {
         }
 
         pub fn try_clone(&self) -> io::Result<UnixStream> {
+            let sock = self.sock.try_clone()?;
+            no_inherit(&sock)?;
             Ok(UnixStream {
-                sock: self.sock.try_clone()?,
+                sock,
                 options: self.options.clone(),
             })
         }
@@ -252,13 +268,7 @@ mod winsock {
                     std::ptr::null_mut(),
                 )
             })?;
-            // SAFETY: a socket handle of ours.
-            let ok = unsafe {
-                SetHandleInformation(s.as_raw_socket() as HANDLE, HANDLE_FLAG_INHERIT, 0)
-            };
-            if ok == 0 {
-                return Err(io::Error::last_os_error());
-            }
+            no_inherit(&s)?;
             // Winsock hands the listener's blocking mode on to the accepted socket.
             let options = Options {
                 nonblocking: AtomicBool::new(self.nonblocking.load(Ordering::SeqCst)),
@@ -294,13 +304,13 @@ mod winsock {
             let c = UnixStream::connect(&p).unwrap();
             let (a, ()) = l.accept().unwrap();
             let clone = a.try_clone().unwrap();
-            for s in [
-                l.sock.as_raw_socket(),
-                c.sock.as_raw_socket(),
-                a.sock.as_raw_socket(),
-                clone.sock.as_raw_socket(),
+            for (which, s) in [
+                ("listener", l.sock.as_raw_socket()),
+                ("connected", c.sock.as_raw_socket()),
+                ("accepted", a.sock.as_raw_socket()),
+                ("clone", clone.sock.as_raw_socket()),
             ] {
-                assert!(!inheritable(s));
+                assert!(!inheritable(s), "{which} socket is inheritable");
             }
         }
     }
