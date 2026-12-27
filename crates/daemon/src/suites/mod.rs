@@ -2969,6 +2969,27 @@ mod not_selectable_tests {
     }
 
     #[test]
+    fn a_timed_out_run_is_never_a_warning() {
+        let suite = Suite::new("s", "x", mason_testing::ParserKind::Tap);
+        let names = vec!["slow".to_string()];
+        let warnable = names.iter().cloned().collect();
+        let warned = |timed_out| {
+            warned_reds(
+                &suite,
+                &ran(1, timed_out, Stop::No),
+                "not ok 1 - slow\n",
+                &[],
+                ("1 failing", &names),
+                &names,
+                (&[], &[]),
+                &warnable,
+            )
+        };
+        assert_eq!(warned(false), Some(names.clone()));
+        assert_eq!(warned(true), None);
+    }
+
+    #[test]
     fn parser_cases_are_synthetic_and_real_tests_are_not() {
         assert!(is_synthetic_case("world_slot_hung::x"));
         assert!(is_synthetic_case("world_slot_leak::a::b"));
