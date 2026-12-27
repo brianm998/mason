@@ -73,4 +73,31 @@ fn the_search_hands_over_to_blame_after_six_runs() {
     assert!(handed);
     let runs: usize = calls.iter().sum();
     assert!(runs <= SEARCH_RUN_CAP + 3, "runs {runs}");
+
+    // The run that crosses the cap is still read: of 1 and 2, alone, 2 is green and lands and
+    // 1 is blamed. The other half would need a new run, so it is handed over.
+    let mut probe = |sets: &[Vec<u64>]| -> Vec<bool> {
+        sets.iter()
+            .map(|s| s.contains(&1) || s.contains(&3))
+            .collect()
+    };
+    let mut finish = |_: &[u64]| Finished::Landed;
+    let halt = || false;
+    let mut ops = SubOps {
+        probe: &mut probe,
+        finish: &mut finish,
+        halt: &halt,
+    };
+    let ids: Vec<u64> = (1..=8).collect();
+    let (f, handed) = pin_sub_batches_bounded(
+        &ids,
+        None,
+        true,
+        BaseKnown::Unknown,
+        SEARCH_RUN_CAP,
+        &mut ops,
+    );
+    assert!(handed);
+    assert_eq!(f.pin, Pin::Groups(vec![vec![1]]));
+    assert_eq!(f.landed, vec![vec![5, 6, 7, 8], vec![2]]);
 }
