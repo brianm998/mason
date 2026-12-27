@@ -3,6 +3,8 @@
 //! A shard of the cargo-workspace suite runs the archive the build job made (#3347, decision
 //! 3137). A stand-in `cargo` on PATH records what it was asked, so neither cargo nor nextest runs.
 
+#![cfg(unix)]
+
 use std::os::unix::fs::PermissionsExt;
 use std::path::Path;
 use std::process::Command;
