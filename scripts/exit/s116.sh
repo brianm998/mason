@@ -4,6 +4,7 @@
 # through /debug/store-writes. `mason alerts` still shows the disk alert, says the store cannot
 # be written, and after writes are restored the alert is in the table once, with the same time.
 set -euo pipefail
+. "$(dirname "${BASH_SOURCE[0]}")/../lib/e2e.sh"
 cd "$(dirname "$0")/../.."
 root=$(mktemp -d /tmp/mason-s116.XXXXXX); pids=()
 cleanup() { for p in "${pids[@]:-}"; do [ -n "$p" ] && kill -9 "$p" 2>/dev/null || true; done; rm -rf "$root"; }

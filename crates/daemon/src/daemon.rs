@@ -51,6 +51,8 @@ pub struct Daemon {
     pub(crate) known_red_grace: Mutex<BTreeMap<String, u64>>,
     /// The `~ledger` re-runs this daemon started.
     pub(crate) ledger_reruns: crate::suites::LedgerReruns,
+    /// What this daemon's debt settling need not look at again yet.
+    pub(crate) settle_seen: crate::suites::SettleSeen,
     /// The answers `mason report` and `mason digest` are served from (F2).
     pub report_rollup: Arc<crate::report::Rollup>,
     /// `[order] unblock_credit_s` in ms (0: off), read at start.
@@ -471,9 +473,17 @@ impl Daemon {
             known_red_max: Mutex::default(),
             known_red_grace: Mutex::default(),
             ledger_reruns: Mutex::default(),
+            settle_seen: Mutex::default(),
             registry: std::sync::RwLock::new(registry),
             pool: Pool::with_workers("blocking", 4, 64, |t| shutdown.track(t)),
-            view_pool: Pool::with_workers("views", 4, 64, |t| shutdown.track(t)),
+            // The view threads read through connections kept for them (s4226).
+            view_pool: Pool::with_start(
+                "views",
+                4,
+                64,
+                mason_store::mark_thread_interactive,
+                |t| shutdown.track(t),
+            ),
             crash: Crash::from_env(),
             started: Instant::now(),
             started_ms: now_ms(),
@@ -938,6 +948,9 @@ impl Daemon {
                 }
             }
             tracing::info!(project = name, changed = ?changed, "registration reloaded");
+        }
+        if changed.iter().any(|k| k == "test_groups") {
+            crate::test_groups::sync(self, name);
         }
         // The repository's own remote is not part of the registration, so the credential look
         // is repeated for every reload, changed file or not.

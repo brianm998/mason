@@ -308,6 +308,117 @@ pub fn evidence_ok(text: &str) -> Result<(), String> {
     Ok(())
 }
 
+/// The evidence a filing is kept with. When the evidence names no file but the body does,
+/// the body's files are added to it; text that names no file anywhere is refused, as is an
+/// empty or very short evidence.
+pub fn evidence_with_body(evidence: &str, body: &str) -> Result<String, String> {
+    let Err(why) = evidence_ok(evidence) else {
+        return Ok(evidence.to_string());
+    };
+    let mut named: Vec<String> = vec![];
+    for (file, line) in files_named(body) {
+        let at = line.map_or(file.clone(), |l| format!("{file}:{l}"));
+        if !named.contains(&at) {
+            named.push(at);
+        }
+    }
+    let t = evidence.trim();
+    if t.chars().count() < 20 || !locators(t).is_empty() || named.is_empty() {
+        return Err(why);
+    }
+    named.truncate(8);
+    Ok(format!("{t}\nNamed in the body: {}", named.join(", ")))
+}
+
+/// The files a text names, each with its line when it gives one: a name with a file extension,
+/// or anything with a `:<line>` suffix. Stricter than [`locators`], which also takes `and/or`
+/// and `e.g.`, so that it can be used on a whole body.
+fn files_named(text: &str) -> Vec<(String, Option<u32>)> {
+    let mut out = vec![];
+    for raw in text.split(|c: char| c.is_whitespace() || "`'\"()[],;<>".contains(c)) {
+        let tok = raw.trim_matches(|c: char| ".:!?".contains(c));
+        if tok.contains("://") {
+            continue;
+        }
+        let (name, rest) = tok.split_once(':').unwrap_or((tok, ""));
+        let digits: String = rest.chars().take_while(char::is_ascii_digit).collect();
+        let line = digits.parse::<u32>().ok();
+        let base = name.rsplit('/').next().unwrap_or(name);
+        let has_ext = base.rsplit_once('.').is_some_and(|(stem, ext)| {
+            stem.len() >= 2
+                && (1..=5).contains(&ext.len())
+                && ext.chars().all(|c| c.is_ascii_alphanumeric())
+                && ext.chars().any(|c| c.is_ascii_alphabetic())
+        });
+        let numbered = line.is_some() && name.chars().any(|c| c.is_ascii_alphabetic());
+        if has_ext || numbered {
+            out.push((name.trim_start_matches("./").to_string(), line));
+        }
+    }
+    out
+}
+
+/// The functions a text names: `fn name`, `name()`, or a snake_case `name(`.
+fn functions_named(text: &str) -> BTreeSet<String> {
+    const COMMON: [&str; 8] = [
+        "clone",
+        "collect",
+        "default",
+        "expect",
+        "format",
+        "main",
+        "to_string",
+        "unwrap",
+    ];
+    let ident = |c: char| c.is_ascii_alphanumeric() || c == '_';
+    let mut out = BTreeSet::new();
+    for (i, _) in text.match_indices('(') {
+        let head = &text[..i];
+        let name = &head[head.trim_end_matches(ident).len()..];
+        if text[i..].starts_with("()") || name.contains('_') {
+            out.insert(name.to_string());
+        }
+    }
+    for (i, _) in text.match_indices("fn ") {
+        if !text[..i].ends_with(ident) {
+            out.insert(text[i + 3..].chars().take_while(|c| ident(*c)).collect());
+        }
+    }
+    out.retain(|n: &String| n.len() >= 4 && !COMMON.contains(&n.as_str()));
+    out
+}
+
+/// Two lines of one file this close are taken to be the same place.
+const NEAR_LINES: u32 = 20;
+
+/// Whether two paths name one file: equal, or one is the tail of the other (`proposals.rs`
+/// and `crates/daemon/src/proposals.rs`). A bare `lib.rs`, `mod.rs` or `main.rs` names too
+/// many files to be a tail.
+fn same_file(a: &str, b: &str) -> bool {
+    let tail = |short: &str, long: &str| {
+        !matches!(short, "lib.rs" | "mod.rs" | "main.rs")
+            && long
+                .strip_suffix(short)
+                .is_some_and(|head| head.ends_with('/'))
+    };
+    a == b || tail(a, b) || tail(b, a)
+}
+
+/// Whether two reports point at the same place: they name the same file, and either lines
+/// close to each other in it or the same function.
+pub fn same_place(a: &str, b: &str) -> bool {
+    let (fa, fb) = (files_named(a), files_named(b));
+    let mut shared = fa.iter().flat_map(|x| {
+        fb.iter()
+            .filter(|y| same_file(&x.0, &y.0))
+            .map(|y| (x.1, y.1))
+    });
+    let same_function = !functions_named(a).is_disjoint(&functions_named(b));
+    shared.any(|lines| {
+        same_function || matches!(lines, (Some(x), Some(y)) if x.abs_diff(y) <= NEAR_LINES)
+    })
+}
+
 /// The path-like tokens in a text: they contain a `/`, or end in a short
 /// extension, or carry a `:<line>` suffix.
 pub fn locators(text: &str) -> Vec<String> {
@@ -511,6 +622,27 @@ mod tests {
         assert!(evidence_ok("the panic message came from main.rs when run twice").is_ok());
         assert!(evidence_ok("see https://example.com for details and more details").is_err());
         assert!(evidence_ok("the output at src:42 shows it dying at once").is_ok());
+
+        // A file named only in the body is enough, and is added to the evidence.
+        let said = "the filter matched nothing and it said green";
+        let got = evidence_with_body(said, "See `crates/daemon/src/jobs.rs:120`.").unwrap();
+        assert!(got.starts_with(said) && got.ends_with("crates/daemon/src/jobs.rs:120"));
+        assert!(evidence_ok(&got).is_ok());
+        assert!(evidence_with_body(said, "it happens and/or not, e.g. on CI").is_err());
+        assert!(evidence_with_body("", "see main.rs").is_err());
+        assert!(evidence_with_body("broken", "see main.rs").is_err());
+
+        // The same place: one file, with near lines or the same function.
+        let a = "crates/daemon/src/jobs.rs:120 unwraps";
+        assert!(same_place(a, "jobs.rs:131 panics"));
+        assert!(!same_place(a, "jobs.rs:400 panics"));
+        assert!(!same_place(a, "queue.rs:120 panics"));
+        assert!(same_place(
+            "in jobs.rs, run_check() passes",
+            "crates/daemon/src/jobs.rs: fn run_check"
+        ));
+        assert!(!same_place("jobs.rs: run_check()", "queue.rs: run_check()"));
+        assert!(!same_place("src/lib.rs:3 here", "lib.rs:3 there"));
     }
 
     #[test]

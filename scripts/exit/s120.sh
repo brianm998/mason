@@ -6,6 +6,7 @@
 #  2. Moved away: `mason alerts` names the failed fetch and git's error.
 #  3. Moved back: the next good fetch clears the alert.
 set -euo pipefail
+. "$(dirname "${BASH_SOURCE[0]}")/../lib/e2e.sh"
 cd "$(git rev-parse --show-toplevel)"
 root=$(mktemp -d /tmp/mason-s120.XXXXXX); daemon=""
 cleanup() {

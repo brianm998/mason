@@ -376,7 +376,8 @@ impl Daemon {
     }
 
     /// One look for changes: has the base branch moved, or the overlay file changed?
-    pub(crate) fn watch_definitions(&self, fetch: bool) {
+    /// Public for the git launch budget (s901864), which runs idle passes itself.
+    pub fn watch_definitions(&self, fetch: bool) {
         for (pid, p) in &self.projects() {
             if fetch {
                 self.fetch_project(p);

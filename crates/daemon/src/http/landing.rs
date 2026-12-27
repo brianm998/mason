@@ -58,13 +58,18 @@ pub(super) fn debt_json(d: &Daemon, x: &mason_store::DebtRow) -> Value {
 async fn landing_status(Shared(d): Shared<Arc<Daemon>>) -> Res {
     let d2 = d.clone();
     let v = d
-        .pool
+        .view_pool
         .run(move || {
+            let world = d2.world().ok();
             let projects: Vec<Value> = d2
                 .projects()
                 .iter()
                 .map(|(pid, p)| {
                     json!({
+                        "develop_red": world
+                            .as_ref()
+                            .and_then(|w| crate::known_red_view::develop_red(&d2, w, *pid))
+                            .map(|r| r.json()),
                         "project": p.id,
                         "config": match crate::landing::load_config(&d2, *pid) {
                             Ok(c) => json!({
@@ -212,7 +217,14 @@ async fn landing_status(Shared(d): Shared<Arc<Daemon>>) -> Res {
                     } else {
                         None
                     };
-                    let red_tests = crate::batch_red_tests::read(&d2.store, b.id);
+                    let mut red_tests = crate::batch_red_tests::read(&d2.store, b.id);
+                    crate::known_red_view::annotate(
+                        &d2,
+                        &b.project,
+                        b.id,
+                        b.finished_at.is_none(),
+                        &mut red_tests,
+                    );
                     let splits = if red_tests.is_empty() {
                         vec![]
                     } else {

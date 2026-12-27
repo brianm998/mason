@@ -337,6 +337,16 @@ internal fun MonitorModel.settleAfterView(usage: Boolean = false) {
     pending = next
 }
 
+/** The connection did not take this command: say so beside its control. */
+internal fun MonitorModel.markNotSent(id: String) {
+    val p = pending[id] ?: return
+    val named = p.named
+    if (named != null) {
+        namedErrors = namedErrors + (named to "Not sent: reconnecting; press again")
+        pending = pending - id
+    } else pending = pending + (id to p.copy(stage = PendingStage.NOT_SENT))
+}
+
 internal fun MonitorModel.markPendingNotSent() {
     // A named control has nothing to wait for: free it and say so beside it.
     pending.values.filter { it.stage == PendingStage.SENDING }.forEach { p ->

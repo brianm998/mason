@@ -481,6 +481,71 @@ fn release_ends_the_host_but_the_files_stay_readable() {
     assert_eq!(std::fs::read(dir.join("rx2")).unwrap(), b"kept\n");
 }
 
+/// A new host's collection into the log and exit status an earlier run left under its name.
+fn collect_over(script: &str, old: &str, finished_first: bool) {
+    let (_d, r) = root();
+    let dir = r.join("a");
+    let (rx, ex) = (r.join("a.log"), r.join("a.exit"));
+    std::fs::create_dir_all(&r).unwrap();
+    std::fs::write(&rx, old).unwrap();
+    std::fs::write(&ex, "code=1\nsignal=0\n").unwrap();
+    spawn_host(&opts(&r, "a", script)).unwrap();
+    if finished_first {
+        wait_until("the exit record", || dir.join("exit.kv").exists());
+    }
+    let mut seen = vec![];
+    let rec = mason_step_host::client::collect_to_file_observed(&dir, &rx, &ex, &mut |off, b| {
+        assert_eq!(off, seen.len() as u64, "from the start, contiguous");
+        seen.extend_from_slice(b);
+    })
+    .unwrap_or_else(|e| panic!("cannot collect the command's result: {e}"));
+    assert_eq!(rec.code, 0);
+    assert_eq!(std::fs::read_to_string(&rx).unwrap(), "the new run\n");
+    assert_eq!(seen, b"the new run\n");
+    assert_eq!(read_kv(&ex).unwrap()["code"], "0");
+}
+
+#[test]
+fn a_new_host_is_not_refused_over_a_longer_log_of_an_earlier_run() {
+    collect_over("echo the new run", &"an earlier run\n".repeat(100), false);
+}
+
+#[test]
+fn a_new_host_past_the_length_of_an_earlier_log_is_not_joined_to_it() {
+    collect_over("echo the new run", "old\n", true);
+}
+
+#[test]
+fn a_detached_collection_goes_on_where_it_was() {
+    let (d, r) = root();
+    let go = d.path().join("go");
+    let script = format!(
+        "echo one; while [ ! -e '{}' ]; do sleep 0.02; done; echo two",
+        go.display()
+    );
+    spawn_host(&opts(&r, "a", &script)).unwrap();
+    let dir = r.join("a");
+    let (rx, ex) = (r.join("a.log"), r.join("a.exit"));
+    let got = std::cell::Cell::new(0);
+    let first = mason_step_host::client::collect_to_file_until(
+        &dir,
+        &rx,
+        &ex,
+        &mut |_, b| got.set(got.get() + b.len()),
+        Some(&|| got.get() >= 4),
+    );
+    assert!(matches!(first, Err(ClientError::Detached)), "{first:?}");
+    std::fs::write(&go, "").unwrap();
+    let mut rest = vec![];
+    mason_step_host::client::collect_to_file_observed(&dir, &rx, &ex, &mut |off, b| {
+        assert_eq!(off, 4 + rest.len() as u64, "nothing is read again");
+        rest.extend_from_slice(b);
+    })
+    .unwrap();
+    assert_eq!(rest, b"two\n");
+    assert_eq!(std::fs::read(&rx).unwrap(), b"one\ntwo\n");
+}
+
 #[test]
 fn an_uncollected_result_lingers_then_the_host_leaves() {
     let (_d, r) = root();
@@ -547,6 +612,42 @@ fn in_process(dir: &Path, linger: Duration) -> HostConfig {
         linger,
         heartbeat: Duration::from_millis(50),
     }
+}
+
+#[test]
+fn a_host_stops_heartbeating_once_the_exit_is_on_disk() {
+    let (_d, r) = root();
+    let mut o = opts(&r, "a", "echo x");
+    o.heartbeat = Duration::from_millis(20);
+    let info = spawn_host(&o).unwrap();
+    let dir = r.join("a");
+    wait_until("the exit record", || dir.join("exit.kv").exists());
+    // A host that still beats puts the file back within 20 ms of each removal, so only one
+    // that has stopped leaves it gone for a second.
+    wait_until("the heartbeat to stop", || {
+        let _ = std::fs::remove_file(dir.join("hb"));
+        std::thread::sleep(Duration::from_secs(1));
+        !dir.join("hb").exists()
+    });
+    assert!(pid_alive(info.host_pid), "the host waits to be collected");
+    let rec = collect_to_file(&dir, &dir.join("rx"), &dir.join("ex")).unwrap();
+    assert_eq!(rec.output_len, 2);
+}
+
+#[test]
+fn a_finished_host_whose_directory_is_removed_leaves_at_once() {
+    let (_d, r) = root();
+    let mut o = opts(&r, "a", "echo x");
+    // Far longer than the test may take: only the missing directory can end this host.
+    o.linger = Duration::from_secs(3600);
+    let info = spawn_host(&o).unwrap();
+    let dir = r.join("a");
+    wait_until("the exit record", || dir.join("exit.kv").exists());
+    // A beat in flight can put a file back while the directory is being removed.
+    wait_until("the directory to go", || {
+        std::fs::remove_dir_all(&dir).is_ok()
+    });
+    wait_until("the host to leave", || !pid_alive(info.host_pid));
 }
 
 #[test]

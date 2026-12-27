@@ -29,6 +29,7 @@ use mason_engine::{reduce_in_place, ReduceError, Touched, World};
 use rusqlite::{
     params, Connection, OpenFlags, OptionalExtension, Transaction, TransactionBehavior,
 };
+use std::cell::Cell;
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::mpsc::{channel, Sender};
@@ -576,6 +577,10 @@ pub struct HeldProposal {
     pub count: u32,
     pub first_at: u64,
     pub last_at: u64,
+    /// The tasks whose agents reported it, oldest first (`from_task` is the first).
+    pub reporters: Vec<u64>,
+    /// The proposed task it was filed as once enough tasks had reported it.
+    pub filed_task: Option<u64>,
 }
 
 /// The owner's standing approval of protected-file changes in one project (#2496).
@@ -902,18 +907,75 @@ impl Shared {
     }
 }
 
-/// How many read connections the store keeps.
+/// How many read connections every thread shares.
 const READERS: usize = 3;
 
-/// A small pool of read-only connections, so reads wait only when all of them are busy.
+/// How many more are kept for interactive threads ([`mark_thread_interactive`]): one for each of
+/// the daemon's view threads, so a view never waits for a background read.
+const RESERVED_READERS: usize = 4;
+
+thread_local! {
+    static INTERACTIVE: Cell<bool> = const { Cell::new(false) };
+}
+
+/// Say that this thread does interactive work: its reads may use the reserved connections.
+pub fn mark_thread_interactive() {
+    INTERACTIVE.set(true);
+}
+
+/// Run background work on an interactive thread: while `f` runs, its reads use the shared
+/// connections only.
+pub fn in_background<T>(f: impl FnOnce() -> T) -> T {
+    struct Restore(bool);
+    impl Drop for Restore {
+        fn drop(&mut self) {
+            INTERACTIVE.set(self.0);
+        }
+    }
+    let _restore = Restore(INTERACTIVE.replace(false));
+    f()
+}
+
+/// One set of read connections, as `mason status` shows it.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct ReaderSet {
+    pub connections: usize,
+    pub in_use: usize,
+    /// Threads waiting for a connection. An interactive thread waits for either set and is
+    /// counted on the reserved one.
+    pub waiting: usize,
+}
+
+/// Both sets of read connections.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct ReaderStats {
+    pub shared: ReaderSet,
+    pub reserved: ReaderSet,
+}
+
+/// Read connections that are free, and who waits for one.
+#[derive(Default)]
+struct FreeReaders {
+    shared: Vec<Connection>,
+    reserved: Vec<Connection>,
+    background_waiting: usize,
+    interactive_waiting: usize,
+}
+
+/// A small pool of read-only connections in two sets, so reads wait only when all of those
+/// their thread may use are busy.
 struct ReaderPool {
-    free: Mutex<Vec<Connection>>,
-    cv: std::sync::Condvar,
+    free: Mutex<FreeReaders>,
+    /// Woken when a shared connection is returned.
+    background: std::sync::Condvar,
+    /// Woken when a connection of either set is returned.
+    interactive: std::sync::Condvar,
 }
 
 struct ReaderGuard<'a> {
     pool: &'a ReaderPool,
     conn: Option<Connection>,
+    reserved: bool,
 }
 
 impl std::ops::Deref for ReaderGuard<'_> {
@@ -926,46 +988,94 @@ impl std::ops::Deref for ReaderGuard<'_> {
 impl Drop for ReaderGuard<'_> {
     fn drop(&mut self) {
         if let Some(c) = self.conn.take() {
-            self.pool
-                .free
-                .lock()
-                .unwrap_or_else(|e| e.into_inner())
-                .push(c);
-            self.pool.cv.notify_one();
+            let mut g = self.pool.free.lock().unwrap_or_else(|e| e.into_inner());
+            if self.reserved {
+                g.reserved.push(c);
+            } else {
+                g.shared.push(c);
+                self.pool.background.notify_one();
+            }
+            self.pool.interactive.notify_one();
         }
     }
 }
 
+fn open_reader(path: &Path) -> Result<Connection, StoreError> {
+    let c = Connection::open_with_flags(
+        path,
+        OpenFlags::SQLITE_OPEN_READ_ONLY | OpenFlags::SQLITE_OPEN_NO_MUTEX,
+    )?;
+    c.pragma_update(None, "busy_timeout", 5000)?;
+    temp_in_memory(&c)?;
+    Ok(c)
+}
+
 impl ReaderPool {
-    fn open(path: &Path, n: usize) -> Result<ReaderPool, StoreError> {
-        let mut v = Vec::new();
-        for _ in 0..n {
-            let c = Connection::open_with_flags(
-                path,
-                OpenFlags::SQLITE_OPEN_READ_ONLY | OpenFlags::SQLITE_OPEN_NO_MUTEX,
-            )?;
-            c.pragma_update(None, "busy_timeout", 5000)?;
-            temp_in_memory(&c)?;
-            v.push(c);
-        }
+    fn open(path: &Path) -> Result<ReaderPool, StoreError> {
+        let set = |n| {
+            (0..n)
+                .map(|_| open_reader(path))
+                .collect::<Result<Vec<_>, _>>()
+        };
         Ok(ReaderPool {
-            free: Mutex::new(v),
-            cv: std::sync::Condvar::new(),
+            free: Mutex::new(FreeReaders {
+                shared: set(READERS)?,
+                reserved: set(RESERVED_READERS)?,
+                ..Default::default()
+            }),
+            background: std::sync::Condvar::new(),
+            interactive: std::sync::Condvar::new(),
         })
     }
 
     fn get(&self) -> ReaderGuard<'_> {
+        let interactive = INTERACTIVE.get();
         let mut g = self.free.lock().unwrap_or_else(|e| e.into_inner());
         loop {
-            if let Some(c) = g.pop() {
+            let reserved = interactive.then(|| g.reserved.pop()).flatten();
+            let from_reserved = reserved.is_some();
+            if let Some(c) = reserved.or_else(|| g.shared.pop()) {
                 return ReaderGuard {
                     pool: self,
                     conn: Some(c),
+                    reserved: from_reserved,
                 };
             }
-            g = self.cv.wait(g).unwrap_or_else(|e| e.into_inner());
+            g = if interactive {
+                g.interactive_waiting += 1;
+                let mut g = self.interactive.wait(g).unwrap_or_else(|e| e.into_inner());
+                g.interactive_waiting -= 1;
+                g
+            } else {
+                g.background_waiting += 1;
+                let mut g = self.background.wait(g).unwrap_or_else(|e| e.into_inner());
+                g.background_waiting -= 1;
+                g
+            };
         }
     }
+
+    fn stats(&self) -> ReaderStats {
+        let g = self.free.lock().unwrap_or_else(|e| e.into_inner());
+        ReaderStats {
+            shared: ReaderSet {
+                connections: READERS,
+                in_use: READERS - g.shared.len(),
+                waiting: g.background_waiting,
+            },
+            reserved: ReaderSet {
+                connections: RESERVED_READERS,
+                in_use: RESERVED_READERS - g.reserved.len(),
+                waiting: g.interactive_waiting,
+            },
+        }
+    }
+}
+
+/// Every shared read connection, held until this is dropped ([`Store::hold_shared_readers`]).
+#[doc(hidden)]
+pub struct HeldReaders<'a> {
+    _held: Vec<ReaderGuard<'a>>,
 }
 
 fn is_sqlite_full(e: &StoreError) -> bool {
@@ -1685,7 +1795,7 @@ impl Store {
             }
         };
         let newest = snapshot_if_due(&conn, &world, last, newest, every);
-        let reader = ReaderPool::open(&path, READERS)?;
+        let reader = ReaderPool::open(&path)?;
         shared.publish(&world);
         let (tx, rx) = channel();
         let writer = std::thread::Builder::new()
@@ -1880,6 +1990,20 @@ impl Store {
             .unwrap_or_else(|e| e.into_inner())
             .clone()
             .ok_or(StoreError::WriterGone)
+    }
+
+    /// How many read connections each set has, how many are in use and who waits.
+    pub fn reader_stats(&self) -> ReaderStats {
+        self.reader.stats()
+    }
+
+    /// Take every shared read connection, as long background reads would (tests). It waits for
+    /// those in use.
+    #[doc(hidden)]
+    pub fn hold_shared_readers(&self) -> HeldReaders<'_> {
+        HeldReaders {
+            _held: in_background(|| (0..READERS).map(|_| self.reader.get()).collect()),
+        }
     }
 
     /// Hold `n` read connections at once and run `f` (tests).
@@ -3092,6 +3216,151 @@ impl Store {
         })
     }
 
+    /// The mean kept time of each test of a suite, over every host but `wait:` ones, and when
+    /// it was last recorded: `(test, mean_ms, at_ms)` (test groups). Only rows from the 14 days
+    /// before the test's newest one count, so a host that no longer runs it does not hold it in
+    /// its old group.
+    pub fn test_means(
+        &self,
+        project: &str,
+        suite: &str,
+    ) -> Result<Vec<(String, f64, u64)>, StoreError> {
+        let (p, s) = (project.to_string(), suite.to_string());
+        self.read(move |c| {
+            let mut st = c.prepare(
+                "SELECT test, AVG(ms), MAX(at_ms) FROM ( \
+                   SELECT test, ms, at_ms, MAX(at_ms) OVER (PARTITION BY test) AS newest \
+                   FROM test_times \
+                   WHERE project = ?1 AND suite = ?2 AND substr(host, 1, 5) != 'wait:') \
+                 WHERE at_ms >= newest - 1209600000 \
+                 GROUP BY test ORDER BY test",
+            )?;
+            let rows = st.query_map(params![p, s], |r| {
+                Ok((r.get(0)?, r.get(1)?, r.get::<_, i64>(2)?.max(0) as u64))
+            })?;
+            rows.collect()
+        })
+    }
+
+    /// The suites of a project that have recorded test times.
+    pub fn timed_suites(&self, project: &str) -> Result<Vec<String>, StoreError> {
+        let p = project.to_string();
+        self.read(move |c| {
+            let mut st = c.prepare(
+                "SELECT DISTINCT suite FROM test_times WHERE project = ?1 ORDER BY suite",
+            )?;
+            let rows = st.query_map(params![p], |r| r.get(0))?;
+            rows.collect()
+        })
+    }
+
+    /// The stored test groups of a project, of one suite or of all.
+    pub fn test_group_rows(
+        &self,
+        project: &str,
+        suite: Option<&str>,
+    ) -> Result<Vec<TestGroupRow>, StoreError> {
+        let (p, s) = (project.to_string(), suite.map(str::to_string));
+        self.read(move |c| {
+            // `suite` in its own branch, so that the primary key serves it.
+            let filter = if s.is_some() { " AND suite = ?2" } else { "" };
+            let mut st = c.prepare(&format!(
+                "SELECT suite, test, grp, mean_ms, since_ms, seen_ms FROM test_group \
+                 WHERE project = ?1{filter} ORDER BY suite, test"
+            ))?;
+            let read = |r: &rusqlite::Row| {
+                Ok(TestGroupRow {
+                    suite: r.get(0)?,
+                    test: r.get(1)?,
+                    group: r.get(2)?,
+                    mean_ms: r.get(3)?,
+                    since_ms: r.get::<_, i64>(4)?.max(0) as u64,
+                    seen_ms: r.get::<_, i64>(5)?.max(0) as u64,
+                })
+            };
+            let rows = match &s {
+                Some(s) => st.query_map(params![p, s], read)?,
+                None => st.query_map(params![p], read)?,
+            };
+            rows.collect()
+        })
+    }
+
+    /// Write the changed rows of one suite and drop the tests in `gone`, in one transaction.
+    pub fn write_test_groups(
+        &self,
+        project: &str,
+        suite: &str,
+        changed: Vec<TestGroupRow>,
+        gone: Vec<String>,
+    ) -> Result<(), StoreError> {
+        if changed.is_empty() && gone.is_empty() {
+            return Ok(());
+        }
+        let (p, s) = (project.to_string(), suite.to_string());
+        self.write(move |c| {
+            let mut ins = c.prepare(
+                "INSERT OR REPLACE INTO test_group(project, suite, test, grp, mean_ms, since_ms, \
+                 seen_ms) VALUES (?1,?2,?3,?4,?5,?6,?7)",
+            )?;
+            for r in &changed {
+                ins.execute(params![
+                    p,
+                    s,
+                    r.test,
+                    r.group,
+                    r.mean_ms,
+                    r.since_ms as i64,
+                    r.seen_ms as i64
+                ])?;
+            }
+            let mut del = c.prepare(
+                "DELETE FROM test_group WHERE project = ?1 AND suite = ?2 AND test = ?3",
+            )?;
+            for t in &gone {
+                del.execute(params![p, s, t])?;
+            }
+            Ok(())
+        })
+    }
+
+    /// The borders the project's tests were last sorted by.
+    pub fn test_group_borders(&self, project: &str) -> Result<Option<String>, StoreError> {
+        let p = project.to_string();
+        self.read(move |c| {
+            c.query_row(
+                "SELECT borders FROM test_group_borders WHERE project = ?1",
+                params![p],
+                |r| r.get(0),
+            )
+            .optional()
+        })
+    }
+
+    pub fn set_test_group_borders(&self, project: &str, borders: &str) -> Result<(), StoreError> {
+        let (p, b) = (project.to_string(), borders.to_string());
+        self.write(move |c| {
+            c.execute(
+                "INSERT OR REPLACE INTO test_group_borders(project, borders) VALUES (?1,?2)",
+                params![p, b],
+            )?;
+            Ok(())
+        })
+    }
+
+    /// Forget a project's groups (it has none any more).
+    pub fn clear_test_groups(&self, project: &str) -> Result<(), StoreError> {
+        let p = project.to_string();
+        self.write(move |c| {
+            c.execute("DELETE FROM test_group WHERE project = ?1", params![p])?;
+            c.execute(
+                "DELETE FROM test_group_borders WHERE project = ?1",
+                params![p],
+            )?;
+            Ok(())
+        })
+    }
+
     /// Record how long each test executable of a finished run took (s649): `(target, ms)`. The
     /// last [`TEST_TIME_RUNS`] are kept per project, suite and target.
     pub fn record_target_times(
@@ -3145,16 +3414,20 @@ impl Store {
             names.to_vec(),
         );
         self.write(move |c| {
-            let mut ins = c.prepare(
-                "INSERT INTO test_greens(project, def_hash, tree, host_kind, test, task, at_ms) \
-                 VALUES (?1,?2,?3,?4,?5,?6,?7) \
-                 ON CONFLICT(project, def_hash, tree, host_kind, test) DO NOTHING",
-            )?;
-            for name in &n {
-                ins.execute(params![p, d, t, h, name, task as i64, now_ms as i64])?;
+            if !n.is_empty() {
+                put_greens(c, [&p, &d, &t, &h], &n, task, now_ms)?;
             }
             let cut = now_ms.saturating_sub(TEST_GREEN_KEEP_MS) as i64;
             c.execute("DELETE FROM test_greens WHERE at_ms < ?1", params![cut])?;
+            // An id whose newest green is past the cut has none left.
+            c.execute(
+                "DELETE FROM test_green_keys WHERE last_ms < ?1",
+                params![cut],
+            )?;
+            c.execute(
+                "DELETE FROM test_green_names WHERE last_ms < ?1",
+                params![cut],
+            )?;
             c.execute("DELETE FROM test_reds WHERE at_ms < ?1", params![cut])?;
             c.execute("DELETE FROM test_green_runs WHERE at_ms < ?1", params![cut])?;
             Ok(())
@@ -3193,6 +3466,36 @@ impl Store {
         })
     }
 
+    /// Forget the green rows of `names` under this key: a later run of the same tree saw them
+    /// fail.
+    pub fn drop_test_greens(
+        &self,
+        project: &str,
+        def_hash: &str,
+        tree: &str,
+        host_kind: &str,
+        names: &[String],
+    ) -> Result<(), StoreError> {
+        let (p, d, t, h, n) = (
+            project.to_string(),
+            def_hash.to_string(),
+            tree.to_string(),
+            host_kind.to_string(),
+            names.to_vec(),
+        );
+        self.write(move |c| {
+            let mut del = c.prepare(
+                "DELETE FROM test_greens WHERE key_id = (SELECT id FROM test_green_keys \
+                 WHERE project = ?1 AND def_hash = ?2 AND tree = ?3 AND host_kind = ?4) \
+                 AND name_id = (SELECT id FROM test_green_names WHERE name = ?5)",
+            )?;
+            for name in &n {
+                del.execute(params![p, d, t, h, name])?;
+            }
+            Ok(())
+        })
+    }
+
     /// The names among `names` with a green row for this key and no red row for the tree.
     pub fn credited(
         &self,
@@ -3226,10 +3529,12 @@ impl Store {
         );
         self.read(move |c| {
             let mut q = c.prepare(
-                "SELECT g.test FROM test_greens g \
-                 WHERE g.project = ?1 AND g.def_hash = ?2 AND g.tree = ?3 AND g.host_kind = ?4 \
-                 AND NOT EXISTS (SELECT 1 FROM test_reds r WHERE r.project = g.project \
-                   AND r.def_hash = g.def_hash AND r.tree = g.tree AND r.test = g.test)",
+                "SELECT n.name FROM test_green_keys k \
+                 CROSS JOIN test_greens g ON g.key_id = k.id \
+                 CROSS JOIN test_green_names n ON n.id = g.name_id \
+                 WHERE k.project = ?1 AND k.def_hash = ?2 AND k.tree = ?3 AND k.host_kind = ?4 \
+                 AND NOT EXISTS (SELECT 1 FROM test_reds r WHERE r.project = k.project \
+                   AND r.def_hash = k.def_hash AND r.tree = k.tree AND r.test = n.name)",
             )?;
             let rows = q.query_map(params![p, d, t, h], |r| r.get::<_, String>(0))?;
             rows.collect()
@@ -3252,9 +3557,9 @@ impl Store {
         );
         self.read(move |c| {
             let mut q = c.prepare(
-                "SELECT tree FROM test_greens \
+                "SELECT tree FROM test_green_keys \
                  WHERE project = ?1 AND def_hash = ?2 AND host_kind = ?3 \
-                 GROUP BY tree ORDER BY MAX(at_ms) DESC LIMIT ?4",
+                 ORDER BY last_ms DESC, tree LIMIT ?4",
             )?;
             let rows = q.query_map(params![p, d, h, limit as i64], |r| r.get::<_, String>(0))?;
             rows.collect()
@@ -3297,7 +3602,8 @@ impl Store {
     }
 
     /// `(tree, test)` of every green row of `project` for one of `tests`, under any suite
-    /// definition or host, that no red row of the same tree and test is as new as (task 3818).
+    /// definition or host but `develop`, that no red row of the same tree and test is as new as
+    /// (task 3818).
     pub fn green_rows_of(
         &self,
         project: &str,
@@ -3310,10 +3616,13 @@ impl Store {
         self.read(move |c| {
             let marks = vec!["?"; t.len()].join(",");
             let mut q = c.prepare(&format!(
-                "SELECT DISTINCT g.tree, g.test FROM test_greens g \
-                 WHERE g.project = ? AND g.test IN ({marks}) AND NOT EXISTS \
-                   (SELECT 1 FROM test_reds r WHERE r.project = g.project AND r.tree = g.tree \
-                    AND (r.test = g.test OR substr(r.test, 1, length(g.test) + 2) = g.test || ' (') \
+                "SELECT DISTINCT k.tree, n.name FROM test_green_names n \
+                 CROSS JOIN test_green_keys k \
+                 CROSS JOIN test_greens g ON g.key_id = k.id AND g.name_id = n.id \
+                 WHERE k.project = ? AND k.host_kind <> 'develop' AND n.name IN ({marks}) \
+                   AND NOT EXISTS \
+                   (SELECT 1 FROM test_reds r WHERE r.project = k.project AND r.tree = k.tree \
+                    AND (r.test = n.name OR substr(r.test, 1, length(n.name) + 2) = n.name || ' (') \
                     AND r.at_ms >= g.at_ms)"
             ))?;
             let args = std::iter::once(&p).chain(t.iter());
@@ -7318,11 +7627,13 @@ impl Store {
         })
     }
 
-    /// Count one more sighting of held proposal `id`; returns the new count.
+    /// Count one more sighting of held proposal `id`, by the task `reporter` if one made it;
+    /// returns the new count.
     pub fn bump_held_proposal(
         &self,
         id: u64,
         reason: &str,
+        reporter: Option<u64>,
         now_ms: u64,
     ) -> Result<u32, StoreError> {
         let r = reason.to_string();
@@ -7331,6 +7642,12 @@ impl Store {
                 "UPDATE held_proposals SET count = count + 1, last_at = ?2, reason = ?3 WHERE id = ?1",
                 params![id as i64, now_ms as i64, r],
             )?;
+            if let Some(t) = reporter {
+                c.execute(
+                    "UPDATE held_proposals SET reporters = reporters || ?2 || ' ' WHERE id = ?1",
+                    params![id as i64, t.to_string()],
+                )?;
+            }
             c.query_row("SELECT count FROM held_proposals WHERE id = ?1", params![id as i64], |r| r.get::<_, i64>(0))
                 .map(|n| n as u32)
         })
@@ -7339,7 +7656,7 @@ impl Store {
     /// Held proposals, most often seen first.
     pub fn held_proposals(&self) -> Result<Vec<HeldProposal>, StoreError> {
         self.read(move |c| {
-            let mut st = c.prepare("SELECT id, project, source, from_task, title, body, evidence, reason, count, first_at, last_at FROM held_proposals ORDER BY count DESC, id")?;
+            let mut st = c.prepare("SELECT id, project, source, from_task, title, body, evidence, reason, count, first_at, last_at, reporters, filed_task FROM held_proposals ORDER BY count DESC, id")?;
             let rows = st.query_map([], |r| {
                 Ok(HeldProposal {
                     id: r.get::<_, i64>(0)? as u64,
@@ -7353,9 +7670,33 @@ impl Store {
                     count: r.get::<_, i64>(8)? as u32,
                     first_at: r.get::<_, i64>(9)? as u64,
                     last_at: r.get::<_, i64>(10)? as u64,
+                    reporters: {
+                        let first = r.get::<_, Option<i64>>(3)?.map(|x| x as u64);
+                        let later: String = r.get(11)?;
+                        let mut all: Vec<u64> = first.into_iter().collect();
+                        for t in later.split_whitespace().filter_map(|x| x.parse().ok()) {
+                            if !all.contains(&t) {
+                                all.push(t);
+                            }
+                        }
+                        all
+                    },
+                    filed_task: r.get::<_, Option<i64>>(12)?.map(|x| x as u64),
                 })
             })?;
             rows.collect()
+        })
+    }
+
+    /// Record that held proposal `id` was filed as the proposed task `task`.
+    pub fn set_held_filed(&self, id: u64, task: u64, reason: &str) -> Result<(), StoreError> {
+        let r = reason.to_string();
+        self.write(move |c| {
+            c.execute(
+                "UPDATE held_proposals SET filed_task = ?2, reason = ?3 WHERE id = ?1",
+                params![id as i64, task as i64, r],
+            )
+            .map(|_| ())
         })
     }
 
@@ -9630,6 +9971,56 @@ fn src_of(n: i64) -> mason_core::progress::Source {
     }
 }
 
+/// The greens of one key `[project, def_hash, tree, host_kind]` (#3976): the key and each name
+/// are stored once; a green already there stays as it is. `last_ms` moves only with a new green.
+fn put_greens(
+    c: &Connection,
+    key: [&String; 4],
+    names: &[String],
+    task: u64,
+    now_ms: u64,
+) -> rusqlite::Result<()> {
+    let [p, d, t, h] = key;
+    let at = now_ms as i64;
+    c.execute(
+        "INSERT INTO test_green_keys(project, def_hash, tree, host_kind, last_ms) \
+         VALUES (?1,?2,?3,?4,?5) ON CONFLICT(project, def_hash, tree, host_kind) DO NOTHING",
+        params![p, d, t, h, at],
+    )?;
+    let key_id: i64 = c.query_row(
+        "SELECT id FROM test_green_keys \
+         WHERE project = ?1 AND def_hash = ?2 AND tree = ?3 AND host_kind = ?4",
+        params![p, d, t, h],
+        |r| r.get(0),
+    )?;
+    let mut new_name = c.prepare(
+        "INSERT INTO test_green_names(name, last_ms) VALUES (?1,?2) ON CONFLICT(name) DO NOTHING",
+    )?;
+    let mut name_id = c.prepare("SELECT id FROM test_green_names WHERE name = ?1")?;
+    let mut green = c.prepare(
+        "INSERT INTO test_greens(key_id, name_id, task, at_ms) VALUES (?1,?2,?3,?4) \
+         ON CONFLICT(key_id, name_id) DO NOTHING",
+    )?;
+    let mut touch =
+        c.prepare("UPDATE test_green_names SET last_ms = ?2 WHERE id = ?1 AND last_ms < ?2")?;
+    let mut added = false;
+    for name in names {
+        new_name.execute(params![name, at])?;
+        let id: i64 = name_id.query_row(params![name], |r| r.get(0))?;
+        if green.execute(params![key_id, id, task as i64, at])? > 0 {
+            touch.execute(params![id, at])?;
+            added = true;
+        }
+    }
+    if added {
+        c.execute(
+            "UPDATE test_green_keys SET last_ms = ?2 WHERE id = ?1 AND last_ms < ?2",
+            params![key_id, at],
+        )?;
+    }
+    Ok(())
+}
+
 fn marks_text(m: &std::collections::BTreeMap<String, u64>) -> String {
     m.iter()
         .map(|(k, v)| format!("{k}={v}"))
@@ -9707,6 +10098,20 @@ pub const TEST_GREEN_KEEP_MS: u64 = 14 * 24 * 3600 * 1000;
 
 /// `(project, suite, test, host)`: what [`rank_slowest`] groups times by.
 pub type SlowKey = (String, String, String, String);
+
+/// One test's stored group (test groups). `group` empty and `mean_ms` `None`: the test ran and
+/// recorded no time.
+#[derive(Clone, Debug, PartialEq)]
+pub struct TestGroupRow {
+    pub suite: String,
+    pub test: String,
+    pub group: String,
+    pub mean_ms: Option<f64>,
+    /// When it entered this group.
+    pub since_ms: u64,
+    /// When a time (or an untimed run) of it was last recorded.
+    pub seen_ms: u64,
+}
 
 /// One entry of [`Store::slowest_tests`].
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -9868,8 +10273,11 @@ mod published_world_tests {
         const MEMORY: i64 = 2;
         let (_d, s) = open();
         assert_eq!(s.write(|c| Ok(temp_store(c))).unwrap(), MEMORY, "writer");
-        // Every reader of the pool, held at once so each is a different one.
-        let readers: Vec<_> = (0..READERS).map(|_| s.reader.get()).collect();
+        // Every reader of both sets, held at once so each is a different one.
+        mark_thread_interactive();
+        let readers: Vec<_> = (0..RESERVED_READERS + READERS)
+            .map(|_| s.reader.get())
+            .collect();
         for (i, c) in readers.iter().enumerate() {
             assert_eq!(temp_store(c), MEMORY, "reader {i}");
         }

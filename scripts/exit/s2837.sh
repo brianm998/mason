@@ -4,6 +4,7 @@
 # daemon (scripted stand-in agent) opens a design-mode session whose first message holds every
 # paragraph of the file; `--design --skeleton` is refused; the new in-chat commands answer.
 set -euo pipefail
+. "$(dirname "${BASH_SOURCE[0]}")/../lib/e2e.sh"
 cd "$(git rev-parse --show-toplevel)"
 root=$(mktemp -d /tmp/mason-s2837.XXXXXX); daemon=""
 cleanup() {
@@ -48,7 +49,7 @@ TXT
 
 "$bin/masond" --port 0 --data-dir "$root/d" --config-dir "$root/c" --heartbeat-ms 100 --sweep-ms 3600000 --reload-interval-ms 200 --fetch-interval-ms 300 2>>"$root/masond.log" &
 daemon=$!
-until m status >/dev/null 2>&1; do kill -0 "$daemon" || { cat "$root/masond.log" >&2; exit 1; }; sleep 0.1; done
+daemon_wait "$daemon" "$root/masond.log" m status || exit 1
 
 echo "== --design and --skeleton exclude each other"
 if m new --design --skeleton </dev/null >"$root/both.out" 2>&1; then echo "both flags were accepted" >&2; exit 1; fi

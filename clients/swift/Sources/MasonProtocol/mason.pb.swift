@@ -6271,6 +6271,13 @@ public nonisolated struct Mason_V1_ProjectLanding: @unchecked Sendable {
     set {_uniqueStorage()._offerReason = newValue}
   }
 
+  /// "develop red at 0123456789: 2 tests (fix #7, #9)": the base branch's known red set (#3572).
+  /// Empty when nothing is known red.
+  public var developRed: String {
+    get {_storage._developRed}
+    set {_uniqueStorage()._developRed = newValue}
+  }
+
   public var unknownFields = SwiftProtobuf.UnknownStorage()
 
   public init() {}
@@ -6441,6 +6448,8 @@ public nonisolated struct Mason_V1_CiStatus: Sendable {
   // `Message` and `Message+*Additions` files in the SwiftProtobuf library for
   // methods supported on all messages.
 
+  /// `green`, `running`, `rerunning`, `unknown`, `red`, or `warn`: only tests of `warn` test
+  /// groups failed, in the push runs or the full run.
   public var state: String = String()
 
   /// One sentence ("CI green on 0374173").
@@ -6455,8 +6464,8 @@ public nonisolated struct Mason_V1_CiStatus: Sendable {
   public var sinceMs: UInt64 = 0
 
   /// The newest finished full run on the base branch (task 3324): `green`, `red`, `settled` (a
-  /// red one whose failures all passed later), or empty when there is none. A red one makes
-  /// `state` red.
+  /// red one whose failures all passed later), `warn` (only `warn` group tests failed), or empty
+  /// when there is none. A red one makes `state` red.
   public var fullState: String = String()
 
   public var fullURL: String = String()
@@ -6864,7 +6873,8 @@ public nonisolated struct Mason_V1_RedTest: Sendable {
 
   public var reproducedBy: [Mason_V1_RedTestSplit] = []
 
-  /// "parked" | "excused" | "flaky" | "unresolved"
+  /// "parked" | "excused" | "flaky" | "warned" | "unresolved"; `warned` is a test of a `warn`
+  /// test group (docs/test-groups.md), which holds nothing.
   public var outcome: String = String()
 
   public var parkedTasks: [UInt64] = []
@@ -6872,6 +6882,11 @@ public nonisolated struct Mason_V1_RedTest: Sendable {
   /// The rerun against the run that showed the red: "same" or "other" host and operating system,
   /// "" when there was no rerun.
   public var rerunSystem: String = String()
+
+  /// What is known of this test on the base, in words (#3572): "red at the base (ledger, fix #7)",
+  /// "green at the base", "unknown at the base" or "known in another batch (#12)". Filled in when
+  /// the view is made; `base` above is what the batch itself saw.
+  public var baseVerdict: String = String()
 
   public var unknownFields = SwiftProtobuf.UnknownStorage()
 
@@ -7159,7 +7174,8 @@ public nonisolated struct Mason_V1_BatchSuiteRun: Sendable {
 
   public var actual: String = String()
 
-  /// When the command began, "green" / "red" / "vacuous", and the runner label it ran on
+  /// When the command began, "green" / "red" / "vacuous" / "warn" (only `warn` test group tests
+  /// failed), and the runner label it ran on
   /// ("ubuntu-latest", "windows-2022", a node's name) (s2959).
   public var startedMs: UInt64 = 0
 
@@ -20066,7 +20082,7 @@ nonisolated extension Mason_V1_LandingView: SwiftProtobuf.Message, SwiftProtobuf
 
 nonisolated extension Mason_V1_ProjectLanding: SwiftProtobuf.Message, SwiftProtobuf._MessageImplementationBase, SwiftProtobuf._ProtoNameProviding {
   public static let protoMessageName: String = _protobuf_package + ".ProjectLanding"
-  public static let _protobuf_nameMap = SwiftProtobuf._NameMap(bytecode: "\0\u{1}project\0\u{1}mode\0\u{1}tracker\0\u{1}batches\0\u{1}items\0\u{1}freezes\0\u{1}debts\0\u{1}planned\0\u{3}queue_idle_ms\0\u{3}max_size\0\u{3}window_s\0\u{1}parallel\0\u{1}holds\0\u{3}drain_hold\0\u{3}testing_pause\0\u{3}offer_testing_pause\0\u{3}offer_reason\0")
+  public static let _protobuf_nameMap = SwiftProtobuf._NameMap(bytecode: "\0\u{1}project\0\u{1}mode\0\u{1}tracker\0\u{1}batches\0\u{1}items\0\u{1}freezes\0\u{1}debts\0\u{1}planned\0\u{3}queue_idle_ms\0\u{3}max_size\0\u{3}window_s\0\u{1}parallel\0\u{1}holds\0\u{3}drain_hold\0\u{3}testing_pause\0\u{3}offer_testing_pause\0\u{3}offer_reason\0\u{3}develop_red\0")
 
   fileprivate class _StorageClass {
     var _project: String = String()
@@ -20086,6 +20102,7 @@ nonisolated extension Mason_V1_ProjectLanding: SwiftProtobuf.Message, SwiftProto
     var _testingPause: Mason_V1_TestingPauseState? = nil
     var _offerTestingPause: Bool = false
     var _offerReason: String = String()
+    var _developRed: String = String()
 
       // This property is used as the initial default value for new instances of the type.
       // The type itself is protecting the reference to its storage via CoW semantics.
@@ -20113,6 +20130,7 @@ nonisolated extension Mason_V1_ProjectLanding: SwiftProtobuf.Message, SwiftProto
       _testingPause = source._testingPause
       _offerTestingPause = source._offerTestingPause
       _offerReason = source._offerReason
+      _developRed = source._developRed
     }
   }
 
@@ -20148,6 +20166,7 @@ nonisolated extension Mason_V1_ProjectLanding: SwiftProtobuf.Message, SwiftProto
         case 15: try { try decoder.decodeSingularMessageField(value: &_storage._testingPause) }()
         case 16: try { try decoder.decodeSingularBoolField(value: &_storage._offerTestingPause) }()
         case 17: try { try decoder.decodeSingularStringField(value: &_storage._offerReason) }()
+        case 18: try { try decoder.decodeSingularStringField(value: &_storage._developRed) }()
         default: break
         }
       }
@@ -20211,6 +20230,9 @@ nonisolated extension Mason_V1_ProjectLanding: SwiftProtobuf.Message, SwiftProto
       if !_storage._offerReason.isEmpty {
         try visitor.visitSingularStringField(value: _storage._offerReason, fieldNumber: 17)
       }
+      if !_storage._developRed.isEmpty {
+        try visitor.visitSingularStringField(value: _storage._developRed, fieldNumber: 18)
+      }
     }
     try unknownFields.traverse(visitor: &visitor)
   }
@@ -20237,6 +20259,7 @@ nonisolated extension Mason_V1_ProjectLanding: SwiftProtobuf.Message, SwiftProto
         if _storage._testingPause != rhs_storage._testingPause {return false}
         if _storage._offerTestingPause != rhs_storage._offerTestingPause {return false}
         if _storage._offerReason != rhs_storage._offerReason {return false}
+        if _storage._developRed != rhs_storage._developRed {return false}
         return true
       }
       if !storagesAreEqual {return false}
@@ -21298,7 +21321,7 @@ nonisolated extension Mason_V1_SplitNode: SwiftProtobuf.Message, SwiftProtobuf._
 
 nonisolated extension Mason_V1_RedTest: SwiftProtobuf.Message, SwiftProtobuf._MessageImplementationBase, SwiftProtobuf._ProtoNameProviding {
   public static let protoMessageName: String = _protobuf_package + ".RedTest"
-  public static let _protobuf_nameMap = SwiftProtobuf._NameMap(bytecode: "\0\u{1}suite\0\u{1}name\0\u{3}first_failure_line\0\u{1}location\0\u{3}first_run\0\u{3}first_run_url\0\u{1}rerun\0\u{1}base\0\u{1}suspects\0\u{3}reproduced_by\0\u{1}outcome\0\u{3}parked_tasks\0\u{3}rerun_system\0")
+  public static let _protobuf_nameMap = SwiftProtobuf._NameMap(bytecode: "\0\u{1}suite\0\u{1}name\0\u{3}first_failure_line\0\u{1}location\0\u{3}first_run\0\u{3}first_run_url\0\u{1}rerun\0\u{1}base\0\u{1}suspects\0\u{3}reproduced_by\0\u{1}outcome\0\u{3}parked_tasks\0\u{3}rerun_system\0\u{3}base_verdict\0")
 
   public mutating func decodeMessage<D: SwiftProtobuf.Decoder>(decoder: inout D) throws {
     while let fieldNumber = try decoder.nextFieldNumber() {
@@ -21319,6 +21342,7 @@ nonisolated extension Mason_V1_RedTest: SwiftProtobuf.Message, SwiftProtobuf._Me
       case 11: try { try decoder.decodeSingularStringField(value: &self.outcome) }()
       case 12: try { try decoder.decodeRepeatedUInt64Field(value: &self.parkedTasks) }()
       case 13: try { try decoder.decodeSingularStringField(value: &self.rerunSystem) }()
+      case 14: try { try decoder.decodeSingularStringField(value: &self.baseVerdict) }()
       default: break
       }
     }
@@ -21364,6 +21388,9 @@ nonisolated extension Mason_V1_RedTest: SwiftProtobuf.Message, SwiftProtobuf._Me
     if !self.rerunSystem.isEmpty {
       try visitor.visitSingularStringField(value: self.rerunSystem, fieldNumber: 13)
     }
+    if !self.baseVerdict.isEmpty {
+      try visitor.visitSingularStringField(value: self.baseVerdict, fieldNumber: 14)
+    }
     try unknownFields.traverse(visitor: &visitor)
   }
 
@@ -21381,6 +21408,7 @@ nonisolated extension Mason_V1_RedTest: SwiftProtobuf.Message, SwiftProtobuf._Me
     if lhs.outcome != rhs.outcome {return false}
     if lhs.parkedTasks != rhs.parkedTasks {return false}
     if lhs.rerunSystem != rhs.rerunSystem {return false}
+    if lhs.baseVerdict != rhs.baseVerdict {return false}
     if lhs.unknownFields != rhs.unknownFields {return false}
     return true
   }

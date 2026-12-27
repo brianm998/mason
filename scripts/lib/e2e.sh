@@ -7,8 +7,15 @@
 #   e2e_repo "$E2E_ROOT"    # bare origin.git + clone repo (branch main); write files; e2e_base MSG
 #   e2e_daemon DATA CONFIG PROJECT 'path = "..."' 'base = "main"'      # project TOML, masond, daemon.json
 #   wait_for 30 CMD...      # poll CMD with a short backoff; on the deadline name CMD and return 1
+#   daemon_wait PID LOG CMD...   # wait until a test daemon answers CMD, with a give-up limit
+# Sourcing it drops an inherited MASON_RUN_TOKEN, so source it before the first call to a test
+# daemon (stage s901867; scripts/check-exit-guards.sh checks it).
 # There is no fixed sleep here for a script to copy: wait for something it can observe.
 . "$(dirname "${BASH_SOURCE[0]}")/bounded.sh"
+
+# An agent's run token is for the real daemon. A test daemon answers it 401, so the CLI must use the
+# test daemon's owner secret instead. A script that means to send a token sets it on that command.
+unset MASON_RUN_TOKEN
 
 E2E_PIDS=""
 
@@ -24,6 +31,27 @@ wait_for() {
     case $i in 0) d=0.05 ;; 1) d=0.1 ;; 2) d=0.2 ;; *) d=0.4 ;; esac
     i=$((i + 1))
     sleep "$d"
+  done
+}
+
+# daemon_wait PID LOG CMD...: run CMD (`m status`, `test -s .../daemon.json`) until it succeeds.
+# Returns 1 when process PID is gone, or after E2E_DAEMON_WAIT_S seconds (180: a give-up limit, not
+# an expectation), printing CMD's last error and the tail of LOG.
+daemon_wait() {
+  local pid=$1 log=$2 end err why limit=${E2E_DAEMON_WAIT_S:-180}; shift 2
+  end=$((SECONDS + limit))
+  until err=$("$@" 2>&1 >/dev/null); do
+    why=
+    kill -0 "$pid" 2>/dev/null || why="process $pid exited"
+    [ -n "$why" ] || [ "$SECONDS" -lt "$end" ] || why="gave up after ${limit}s"
+    if [ -n "$why" ]; then
+      echo "daemon_wait: $why while waiting for: $*" >&2
+      echo "daemon_wait: last error: ${err:-none}" >&2
+      echo "daemon_wait: tail of $log:" >&2
+      tail -n 200 "$log" >&2 || true
+      return 1
+    fi
+    sleep 0.1
   done
 }
 
@@ -129,6 +157,75 @@ e2e_daemon() {
     --sweep-ms 3600000 --owner "${USER:-owner}" ${E2E_DAEMON_ARGS:-} 2>>"$log" &
   E2E_DAEMON_PID=$!
   e2e_track "$E2E_DAEMON_PID"
-  _e2e_up() { kill -0 "$E2E_DAEMON_PID" 2>/dev/null || { cat "$log" >&2; exit 1; }; [ -s "$data/daemon.json" ]; }
-  wait_for 60 _e2e_up
+  daemon_wait "$E2E_DAEMON_PID" "$log" test -s "$data/daemon.json"
+}
+
+# --- A fake-agent project taken from `mason init` to a landed task (s26, scripts/package/e2e-installed.sh).
+# e2e_wait_landed and e2e_prove_landed call `m`, which the caller defines: the `mason` CLI, run in
+# the project's repository with its data and config directories.
+
+# e2e_reap_hosts DATA: kill the step hosts, and their commands, recorded under DATA.
+e2e_reap_hosts() {
+  local f hp cp
+  for f in "$1"/h/*/host.kv; do
+    [ -e "$f" ] || continue
+    hp=$(sed -n "s/^host_pid=//p" "$f"); cp=$(sed -n "s/^child_pid=//p" "$f")
+    if [ -n "$hp" ] && ps -o command= -p "$hp" 2>/dev/null | grep -qF "step-host --dir $(dirname "$f")"; then
+      kill -9 "-$cp" 2>/dev/null || true; kill -9 "$hp" 2>/dev/null || true
+    fi
+  done
+}
+
+# e2e_sample_python DIR: a repository with one passing test.
+e2e_sample_python() {
+  mkdir -p "$1"
+  printf 'def add(a, b):\n    return a + b\n' > "$1/calc.py"
+  printf 'import unittest\nimport calc\n\nclass CalcTests(unittest.TestCase):\n    def test_add(self):\n        self.assertEqual(calc.add(1, 2), 3)\n\nif __name__ == "__main__":\n    unittest.main()\n' > "$1/test_calc.py"
+  printf '' > "$1/requirements.txt"; printf '__pycache__/\n' > "$1/.gitignore"
+}
+
+# e2e_fake_agent DIR: DIR/script.json for fake-claude: each developer turn adds a line to
+# MASON-WORKS.md and submits; each review approves.
+e2e_fake_agent() {
+  local turn rev
+  cat > "$1/agent.sh" <<SH
+printf 'MASON landed this task.\n' >> MASON-WORKS.md
+git add -A; git -c user.name=t -c user.email=t@t commit -qm "prove MASON works"
+SH
+  turn='[{"sh": "sh '"$1"'/agent.sh"}, {"call": {"tool": "submit_change", "args": {"summary": "added the file", "head": "$HEAD"}}}]'
+  rev='[{"call": {"tool": "submit_review", "args": {"verdict": "approve", "summary": "fine"}}}]'
+  echo '{"steps": {"develop": ['"$turn,$turn,$turn"'], "review": ['"$rev,$rev,$rev"']}}' > "$1/script.json"
+}
+
+# e2e_merge_setup REPO PROJECT_TOML SCRIPT_JSON: the owner merges mason/setup, pushes it and goes
+# back to their own work; the project's agent gets the fake's script.
+e2e_merge_setup() {
+  git -C "$1" merge -q --ff-only mason/setup
+  git -C "$1" push -q origin main
+  git -C "$1" checkout -q -b owner-work
+  printf '\n[agent_env]\nFAKE_CLAUDE_SCRIPT = "%s"\n' "$3" >> "$2"
+}
+
+# e2e_task_state ID: the task's state, empty when it cannot be read.
+e2e_task_state() { m task show "$1" --json 2>/dev/null | sed -n 's/^  "state": "\(.*\)",$/\1/p'; }
+
+# e2e_prove_landed PROJECT DEADLINE_S [HOOK]: file the proof task and wait until it reads landed.
+# HOOK ID runs on each poll. Sets E2E_TASK and E2E_STATE; returns 1, with the task shown, when the
+# task fails or the deadline (a hang guard, not a measure of speed) passes.
+e2e_prove_landed() {
+  local out hook=${3:-}
+  out=$(m init --prove-only --id "$1" 2>&1) || { echo "$out" >&2; echo "the proof task was not filed" >&2; return 1; }
+  E2E_TASK=$(echo "$out" | sed -n 's/.*Filed task #\([0-9]*\).*/\1/p')
+  [ -n "$E2E_TASK" ] || { echo "no task id in: $out" >&2; return 1; }
+  E2E_STATE=""
+  _e2e_settled() {
+    E2E_STATE=$(e2e_task_state "$E2E_TASK")
+    [ -z "$hook" ] || [ "$E2E_STATE" = landed ] || "$hook" "$E2E_TASK" || E2E_STATE=hook-failed
+    case "$E2E_STATE" in landed|failed|hook-failed) return 0 ;; *) return 1 ;; esac
+  }
+  if ! wait_for "$2" _e2e_settled || [ "$E2E_STATE" != landed ]; then
+    echo "task #$E2E_TASK did not land; it is ${E2E_STATE:-unreadable}" >&2
+    m task show "$E2E_TASK" >&2 || true
+    return 1
+  fi
 }

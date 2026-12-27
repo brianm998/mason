@@ -256,6 +256,21 @@ fn a_client_that_reconnects_gets_only_what_it_missed() {
 }
 
 #[test]
+fn a_view_is_sent_while_background_reads_hold_every_shared_connection() {
+    let (d, port, _dir) = demo();
+    let held = d.store.hold_shared_readers();
+    let mut c = support::connect(port, Encoding::Json).unwrap();
+    c.hello(0, false).unwrap();
+    // The bound only turns a view that is never sent into a failure.
+    let got = collect(&mut c, Duration::from_secs(60), |m| !views_of(m).is_empty());
+    drop(held);
+    assert!(
+        !views_of(&got).is_empty(),
+        "the view waited for a background read: {got:?}"
+    );
+}
+
+#[test]
 fn live_changes_arrive_as_events_and_fresh_views() {
     let (d, port, _dir) = demo();
     let mut c = support::connect(port, Encoding::Protobuf).unwrap();
@@ -1295,6 +1310,110 @@ fn views_are_stamped_and_none_for_the_old_project_follows_the_new_one() {
     );
 }
 
+/// The general views and LANDING, in the order the monitors list them.
+const LANDING_PAGE: [ViewKind; 6] = [
+    ViewKind::Header,
+    ViewKind::Sidebar,
+    ViewKind::Home,
+    ViewKind::Usage,
+    ViewKind::Landing,
+    ViewKind::Releases,
+];
+
+/// A demo client showing the landing page of `alpha`, with nothing left to arrive.
+fn on_the_landing_page(port: u16) -> Client {
+    let mut c = support::connect(port, Encoding::Protobuf).unwrap();
+    c.hello(0, false).unwrap();
+    collect(&mut c, Duration::from_secs(5), |m| !m.is_empty());
+    c.subscribe(&LANDING_PAGE, "alpha", 0).unwrap();
+    while c.recv(Duration::from_millis(500)).unwrap().is_some() {}
+    c
+}
+
+fn has_landing_of(m: &[ServerMessage], project: &str) -> bool {
+    views_of(m)
+        .iter()
+        .any(|v| matches!(&v.body, Some(Body::Landing(l)) if l.project == project))
+}
+
+#[test]
+fn a_project_change_sends_the_page_on_screen_first() {
+    let (_d, port, _dir) = demo();
+    let mut c = on_the_landing_page(port);
+    c.subscribe(&LANDING_PAGE, "beta", 0).unwrap();
+    let of_beta = |v: &View| match &v.body {
+        Some(Body::Header(h)) => h.project == "beta",
+        Some(Body::Sidebar(s)) => s.project == "beta",
+        Some(Body::Home(h)) => h.project == "beta",
+        Some(Body::Landing(l)) => l.project == "beta",
+        _ => false,
+    };
+    let got = collect(&mut c, Duration::from_secs(10), |m| {
+        views_of(m).iter().any(of_beta)
+    });
+    let first = views_of(&got).into_iter().find(of_beta);
+    assert!(
+        matches!(first.and_then(|v| v.body), Some(Body::Landing(_))),
+        "{got:?}"
+    );
+}
+
+#[test]
+fn a_project_change_does_not_wait_for_the_running_rebuild() {
+    let (d, port, _dir) = demo();
+    let mut c = on_the_landing_page(port);
+    let gates: [Arc<std::sync::Mutex<()>>; 3] = Default::default();
+    let [others, one, after] = &gates;
+    let others_held = others.lock().unwrap();
+    let one_held = one.lock().unwrap();
+    let after_held = after.lock().unwrap();
+    hold_threads(&d.view_pool, others, 3);
+    hold_threads(&d.view_pool, one, 1);
+    // A tick with no event, so the rebuild for `alpha` is all it queues.
+    d.bus.send(0).unwrap();
+    wait_for("the old rebuild to queue", 20, || {
+        d.view_pool.queue_depth() == 1
+    });
+    c.subscribe(&LANDING_PAGE, "beta", 0).unwrap();
+    wait_for("the new page's job to queue", 20, || {
+        d.view_pool.queue_depth() == 2
+    });
+    // The one free thread runs those two and is then held: a rebuild asked for once the
+    // old one has ended never runs.
+    let g = after.clone();
+    d.view_pool.spawn(move || drop(g.lock())).unwrap();
+    drop(one_held);
+    let got = collect(&mut c, Duration::from_secs(10), |m| {
+        has_landing_of(m, "beta")
+    });
+    drop(after_held);
+    drop(others_held);
+    assert!(has_landing_of(&got, "beta"), "{got:?}");
+}
+
+#[test]
+fn a_view_refused_by_a_full_pool_is_sent_when_it_clears() {
+    let (d, port, _dir) = demo();
+    let mut c = support::connect(port, Encoding::Protobuf).unwrap();
+    c.hello(0, false).unwrap();
+    collect(&mut c, Duration::from_secs(5), |m| !m.is_empty());
+    let gate = Arc::new(std::sync::Mutex::new(()));
+    let held = gate.lock().unwrap();
+    clog(&d.view_pool, &gate);
+    std::thread::sleep(Duration::from_millis(300));
+    clog(&d.view_pool, &gate);
+    c.subscribe(&LANDING_PAGE, "alpha", 0).unwrap();
+    let got = collect(&mut c, Duration::from_millis(800), |m| {
+        !views_of(m).is_empty()
+    });
+    assert!(views_of(&got).is_empty(), "nothing while the pool is full");
+    drop(held);
+    let got = collect(&mut c, Duration::from_secs(10), |m| {
+        has_landing_of(m, "alpha")
+    });
+    assert!(has_landing_of(&got, "alpha"), "{got:?}");
+}
+
 /// Two fake volumes read twice, as a daemon's sampler would.
 fn disk_history_fixture(d: &Arc<Daemon>) {
     use mason_daemon::disk::FakeDisk;
@@ -1510,12 +1629,16 @@ fn a_demo_client_gets_all_three_views_at_every_step_even_when_nothing_changed() 
     c.hello(0, false).unwrap();
     collect(&mut c, Duration::from_secs(5), |m| !m.is_empty());
     for _ in 0..8 {
-        next_step(&mut c);
+        // Views of the step may arrive before the command's answer does; they count too, as the
+        // daemon sends a kind once at a seq.
+        let mut got = next_step(&mut c);
         let seq = d.store.last_seq().unwrap();
         // Wait on the messages themselves: a view of each kind stamped at the step's seq.
-        let got = collect(&mut c, Duration::from_secs(30), |m| {
-            let kinds: std::collections::HashSet<_> = m
+        let early = got.clone();
+        got.extend(collect(&mut c, Duration::from_secs(30), |m| {
+            let kinds: std::collections::HashSet<_> = early
                 .iter()
+                .chain(m)
                 .filter_map(|m| match &m.body {
                     Some(server_message::Body::View(u)) if u.seq >= seq => {
                         u.view.as_ref()?.body.as_ref().map(std::mem::discriminant)
@@ -1524,7 +1647,7 @@ fn a_demo_client_gets_all_three_views_at_every_step_even_when_nothing_changed() 
                 })
                 .collect();
             kinds.len() >= 3
-        });
+        }));
         assert!(!got.is_empty(), "no views at seq {seq}");
         let n = got
             .iter()

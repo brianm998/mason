@@ -10,6 +10,7 @@
 #  3. Publishing: the preview is redacted and attaches no client code; nothing is sent without
 #     --confirm; a merged pull request returns the channel to main.
 set -euo pipefail
+. "$(dirname "${BASH_SOURCE[0]}")/../lib/e2e.sh"
 cd "$(git rev-parse --show-toplevel)"
 root=$(mktemp -d /tmp/mason-s21.XXXXXX); daemon=""
 cleanup() {
@@ -149,9 +150,9 @@ repo = "$root/mason-origin.git"
 channel = "stable"
 build = "mkdir -p target/release; for b in masond step-host mason-mcp fake-claude mason; do cp '$bindir'/\$b target/release/\$b; ! command -v codesign >/dev/null || codesign -s - -f target/release/\$b; done"
 TOML
-"$bin/masond" --data-dir "$root/d" --config-dir "$root/c" --heartbeat-ms 100 --sweep-ms 3600000 --owner "$owner" 2>>"$root/masond.log" &
+"$bin/masond" --port 0 --data-dir "$root/d" --config-dir "$root/c" --heartbeat-ms 100 --sweep-ms 3600000 --owner "$owner" 2>>"$root/masond.log" &
 daemon=$!
-until m status >/dev/null 2>&1; do kill -0 "$daemon" || { cat "$root/masond.log" >&2; exit 1; }; sleep 0.1; done
+daemon_wait "$daemon" "$root/masond.log" m status || exit 1
 m pause --mode claims --for 2h >/dev/null
 
 echo "== 1. an agent files a proposal through its tool"

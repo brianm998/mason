@@ -11,18 +11,35 @@ import mason.v1.RedTest
  * `red_tests` or `suite_runs`; then nothing is shown.
  */
 object LandingExplain {
-    /** One verdict chip; [tone] is "bad", "good" or "neutral". */
+    /** One verdict chip; [tone] is "bad", "warn", "good" or "neutral". */
     data class Chip(val text: String, val tone: String)
 
+    fun isWarning(t: RedTest): Boolean = t.outcome == "warned"
+
+    /** Its failures were all in warning-only groups. */
+    fun isWarning(r: BatchSuiteRun): Boolean = r.result == "warn" || r.result == "warned"
+
     fun chips(t: RedTest): List<Chip> = buildList {
+        // A warning-only test stops no work: what would be red is warning yellow.
+        val bad = if (isWarning(t)) "warn" else "bad"
         when (t.rerun) {
-            "reproduced" -> add(Chip("real", "bad"))
+            "reproduced" -> add(Chip("real", bad))
             "passed" -> add(Chip("flaky", "neutral"))
         }
-        when (t.base) {
-            "green" -> add(Chip("green at base", "neutral"))
-            "red" -> add(Chip("red at base: excused", "good"))
-            "red_different" -> add(Chip("red differently at base", "bad"))
+        // The daemon's words for the base (#3572); an older daemon sends none.
+        if (t.base_verdict.isNotEmpty()) {
+            val tone = when (t.base) {
+                "red" -> "good"
+                "red_different" -> bad
+                else -> "neutral"
+            }
+            add(Chip(t.base_verdict, tone))
+        } else {
+            when (t.base) {
+                "green" -> add(Chip("green at base", "neutral"))
+                "red" -> add(Chip("red at base: excused", "good"))
+                "red_different" -> add(Chip("red differently at base", bad))
+            }
         }
     }
 
@@ -30,9 +47,9 @@ object LandingExplain {
     fun suspects(t: RedTest): String =
         t.suspects.joinToString(", ") { if (it.reason.isEmpty()) "#${it.task}" else "#${it.task} (${it.reason})" }
 
-    /** "parked #2729", "excused", "flaky", "unresolved"; empty when the daemon gave none. */
+    /** "parked #2729", "excused", "flaky", "unresolved", "warning only"; empty when the daemon gave none. */
     fun outcome(t: RedTest): String =
-        if (t.outcome == "parked" && t.parked_tasks.isNotEmpty()) "parked " + t.parked_tasks.joinToString(" ") { "#$it" } else t.outcome
+        if (isWarning(t)) "warning only" else if (t.outcome == "parked" && t.parked_tasks.isNotEmpty()) "parked " + t.parked_tasks.joinToString(" ") { "#$it" } else t.outcome
 
     /** The row's heading: "suite: name". */
     fun title(t: RedTest): String = if (t.suite.isEmpty()) t.name else "${t.suite}: ${t.name}"
@@ -52,7 +69,7 @@ object LandingExplain {
 
     /** "cargo-workspace (round 2, red)". */
     fun suiteHead(r: BatchSuiteRun): String {
-        val extra = listOf(if (r.round.isEmpty()) "" else "round ${r.round}", r.result).filter { it.isNotEmpty() }.joinToString(", ")
+        val extra = listOf(if (r.round.isEmpty()) "" else "round ${r.round}", if (isWarning(r)) "warning" else r.result).filter { it.isNotEmpty() }.joinToString(", ")
         return if (extra.isEmpty()) r.suite else "${r.suite} ($extra)"
     }
 

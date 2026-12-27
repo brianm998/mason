@@ -65,7 +65,10 @@ ci_jobs = ["test (ubuntu-latest, *)"]
 # The whole suite takes 22-35 min (landing.toml) and the 1800 s default killed it at 30 on a busy
 # machine, seven times in b387-b418 (s702, decision 0695). The per-task narrowed runs are far
 # shorter and are not affected in practice; a run that hangs still ends here.
-timeout = "60m"
+# 60m until 2026-12-26: with every run on the coordinator and one node, runs share the machine-wide
+# test world slots, and 31 runs in two days were stopped at 60 min while tests were still passing.
+# 90 min matches what an agent's own check gets (the project's `test_timeout_s`).
+timeout = "90m"
 build = "{project_test} --no-run && bash \"${MASON_GATES:-.}/scripts/build-test-helpers.sh\" --workspace"
 # Per-test times (s634, decision 0627): libtest's `--report-time` ends each result line in
 # `<1.234s>`. Stable libtest accepts it only with RUSTC_BOOTSTRAP=1 in the test process's own
@@ -73,8 +76,8 @@ build = "{project_test} --no-run && bash \"${MASON_GATES:-.}/scripts/build-test-
 # doc tests through `RUSTDOC`, never to cargo or rustc: anyhow, thiserror and proc-macro2 rerun
 # their build scripts when it changes, and a run or build that differs from the last recompiles
 # most of the workspace (the in-test `cargo build` of tests/support strips it for the same reason).
-command = '''MASON_TEST_HELPERS_BUILT=1 RUSTDOC="${MASON_GATES:-$PWD}/scripts/rustdoc-bootstrap.sh" {project_test} --config 'target."cfg(unix)".runner=["env","RUSTC_BOOTSTRAP=1"]' -- -Z unstable-options --report-time'''
-rerun = "MASON_TEST_HELPERS_BUILT=1 {project_test} -- --exact {tests}"
+command = '''MASON_TEST_HELPERS_BUILT=1 MASON_TEST_ENGINE=nextest MASON_SHARD=1 MASON_SHARDS=1 RUSTDOC="${MASON_GATES:-$PWD}/scripts/rustdoc-bootstrap.sh" python3 -I "${MASON_GATES:-.}/scripts/test-shard.py" -- {project_test} --config 'target."cfg(unix)".runner=["env","RUSTC_BOOTSTRAP=1"]' -- -Z unstable-options --report-time'''
+rerun = '''MASON_TEST_HELPERS_BUILT=1 MASON_TEST_ENGINE=nextest MASON_SHARD=1 MASON_SHARDS=1 python3 -I "${MASON_GATES:-.}/scripts/test-shard.py" -- {project_test} -- --exact {tests}'''
 # The fast unit tier (#500, #2152): a landing batch whose tasks were all skipped by the owner runs this
 # instead of nothing, so two green tasks whose merge breaks a quick test are parked naming it (develop
 # went red twice on codec::tests::every_event_kind_round_trips). The library and binary tests of the
@@ -90,7 +93,7 @@ fast_command = '''MASON_TEST_HELPERS_BUILT=1 {project_test} --lib --bins --confi
 # ignores both keys; a narrowed run (`dev_command`) is not split.
 # On since 2026-11-20, now that the daemon that reads these keys is running (s729 had them commented out).
 shards = 8
-shard_command = '''MASON_TEST_HELPERS_BUILT=1 RUSTDOC="${MASON_GATES:-$PWD}/scripts/rustdoc-bootstrap.sh" python3 -I "${MASON_GATES:-.}/scripts/test-shard.py" -- {project_test} --config 'target."cfg(unix)".runner=["env","RUSTC_BOOTSTRAP=1"]' -- -Z unstable-options --report-time'''
+shard_command = '''MASON_TEST_HELPERS_BUILT=1 MASON_TEST_ENGINE=nextest RUSTDOC="${MASON_GATES:-$PWD}/scripts/rustdoc-bootstrap.sh" python3 -I "${MASON_GATES:-.}/scripts/test-shard.py" -- {project_test} --config 'target."cfg(unix)".runner=["env","RUSTC_BOOTSTRAP=1"]' -- -Z unstable-options --report-time'''
 # The affected tests, not the whole workspace (decision 0539, superseding 0205). `{tests_for_change}`
 # is the test targets a change can affect, selected from the measured coverage map
 # (crates/daemon/src/affected.rs): a changed test file runs itself, and a changed `src` file runs
@@ -101,14 +104,14 @@ shard_command = '''MASON_TEST_HELPERS_BUILT=1 RUSTDOC="${MASON_GATES:-$PWD}/scri
 # (owner-edited). The landing batch keeps the narrowed selection past a red (`narrow_past_red` in
 # landing.toml) and the nightly full test (`[schedule.full-ci]`) is the backstop.
 # `: {packages}` is a no-op that a daemon older than s546 needs to accept the key.
-dev_command = ''': {packages}; MASON_TEST_HELPERS_BUILT=1 RUSTDOC="${MASON_GATES:-$PWD}/scripts/rustdoc-bootstrap.sh" {project_test} {tests_for_change} --config 'target."cfg(unix)".runner=["env","RUSTC_BOOTSTRAP=1"]' -- -Z unstable-options --report-time'''
+dev_command = ''': {packages}; MASON_TEST_HELPERS_BUILT=1 MASON_TEST_ENGINE=nextest MASON_SHARD=1 MASON_SHARDS=1 RUSTDOC="${MASON_GATES:-$PWD}/scripts/rustdoc-bootstrap.sh" python3 -I "${MASON_GATES:-.}/scripts/test-shard.py" -- {project_test} {tests_for_change} --config 'target."cfg(unix)".runner=["env","RUSTC_BOOTSTRAP=1"]' -- -Z unstable-options --report-time'''
 dev_build = ": {packages}; {project_test} {tests_for_change} --no-run && bash \"${MASON_GATES:-.}/scripts/build-test-helpers.sh\" {tests_for_change}"
 # A narrowed run that picks the packages or one whole test target is split like the whole run, with
 # the same script, so a change that selects the daemon's `it` binary is not one runner's 90 minutes
 # (#880, decision 0836). Several groups are one call of the script, split together (decision 2924); a
 # single name-filtered group, or groups that are all filtered, stay on one runner unless their
 # recorded time is long (#1278).
-dev_shard_command = '''MASON_TEST_HELPERS_BUILT=1 RUSTDOC="${MASON_GATES:-$PWD}/scripts/rustdoc-bootstrap.sh" python3 -I "${MASON_GATES:-.}/scripts/test-shard.py" -- {project_test} {tests_for_change} --config 'target."cfg(unix)".runner=["env","RUSTC_BOOTSTRAP=1"]' -- -Z unstable-options --report-time'''
+dev_shard_command = '''MASON_TEST_HELPERS_BUILT=1 MASON_TEST_ENGINE=nextest RUSTDOC="${MASON_GATES:-$PWD}/scripts/rustdoc-bootstrap.sh" python3 -I "${MASON_GATES:-.}/scripts/test-shard.py" -- {project_test} {tests_for_change} --config 'target."cfg(unix)".runner=["env","RUSTC_BOOTSTRAP=1"]' -- -Z unstable-options --report-time'''
 narrow_packages = true
 parser = "regex"
 pass_regex = '^test (.+) \.\.\. ok(?: <[0-9.]+s>)?$'
@@ -269,6 +272,9 @@ ci_jobs = ["exit-scripts (ubuntu-latest, *)"]
 # its budget allows (decision 2809, amending 2200); with no fresh map it runs only the own ones.
 # The nightly full run of every script is the `[schedule.full-ci]` run of ci.yml in the project
 # registration.
+# A task's testing level changes the test step (decisions 3116 and 3693): at `full` this suite is
+# not narrowed to the own and red scripts and takes the coverage selection above; below `medium`
+# it does not run unless it was red in an earlier test step.
 timeout = "90m"
 command = '''bash "${MASON_GATES:-.}/scripts/run-changed-exit-scripts.sh"'''
 # On GitHub the selected scripts are split four ways (#880, decision 0836): every runner selects the
@@ -536,6 +542,8 @@ when = ["development", "test_step"]
 "scripts/gen-app-icon-macos.swift" = ["swift-clients"]
 "scripts/install.sh" = []
 "scripts/rustdoc-bootstrap.sh" = ["cargo-workspace"]
+# cargo-nextest's settings (timeouts, retries) change every result of the cargo suite.
+".config/nextest.toml" = ["cargo-workspace"]
 # Python helpers (rerun-failed.py, test-parallel.py, test-shard.py behind shard_command, s729/#722)
 # have no suite of their own; the cargo tests are what exercises them.
 "scripts/*.py" = ["cargo-workspace"]

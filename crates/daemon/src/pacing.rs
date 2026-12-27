@@ -126,25 +126,27 @@ pub fn context_hold(parked_tokens: u64, cap: u64) -> bool {
 /// An agent waiting to take a session slot back.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct Waiter {
+    /// The waiter's own number in the gate: two develop attempts share a task number.
+    pub ticket: u64,
     pub task: u64,
     /// Epoch ms it was parked.
     pub parked_at: u64,
 }
 
-/// Which of the waiting agents may go now. `recent` is how many were let go in the last
+/// Which of the waiting agents may go now, by ticket. `recent` is how many were let go in the last
 /// interval. While the waiting and the recent together fit one batch, everyone goes; in a burst
 /// only what is left of the batch does, warm caches first, then the longest parked.
 pub fn release(waiting: &[Waiter], recent: usize, batch: usize, now_ms: u64) -> Vec<u64> {
     if waiting.len() + recent <= batch {
-        return waiting.iter().map(|w| w.task).collect();
+        return waiting.iter().map(|w| w.ticket).collect();
     }
     let mut order: Vec<&Waiter> = waiting.iter().collect();
     let warm = |w: &Waiter| now_ms.saturating_sub(w.parked_at) < CACHE_WARM_SECS * 1000;
-    order.sort_by_key(|w| (!warm(w), w.parked_at, w.task));
+    order.sort_by_key(|w| (!warm(w), w.parked_at, w.task, w.ticket));
     order
         .into_iter()
         .take(batch.saturating_sub(recent))
-        .map(|w| w.task)
+        .map(|w| w.ticket)
         .collect()
 }
 
@@ -153,36 +155,44 @@ pub fn release(waiting: &[Waiter], recent: usize, batch: usize, now_ms: u64) -> 
 #[derive(Default)]
 pub struct ResumeGate {
     pub waiting: Vec<Waiter>,
+    /// Tickets let go and not yet noticed.
     granted: std::collections::HashSet<u64>,
     released: Vec<u64>,
+    last_ticket: u64,
 }
 
 impl ResumeGate {
-    /// Join the queue of agents waiting to resume.
-    pub fn join(&mut self, task: u64, parked_at: u64) {
-        self.waiting.retain(|w| w.task != task);
-        self.waiting.push(Waiter { task, parked_at });
+    /// Join the queue of agents waiting to resume. The ticket is this waiter's own.
+    pub fn join(&mut self, task: u64, parked_at: u64) -> u64 {
+        self.last_ticket += 1;
+        let ticket = self.last_ticket;
+        self.waiting.push(Waiter {
+            ticket,
+            task,
+            parked_at,
+        });
+        ticket
     }
 
-    /// Leave without a slot (the step ended).
-    pub fn leave(&mut self, task: u64) {
-        self.waiting.retain(|w| w.task != task);
-        self.granted.remove(&task);
+    /// Leave without a slot (the wait is over).
+    pub fn leave(&mut self, ticket: u64) {
+        self.waiting.retain(|w| w.ticket != ticket);
+        self.granted.remove(&ticket);
     }
 
-    /// Is `task` let go at `now_ms`? When it is, it is forgotten.
-    pub fn poll(&mut self, task: u64, now_ms: u64, batch: usize, interval_ms: u64) -> bool {
-        if self.granted.remove(&task) {
+    /// Is the waiter with `ticket` let go at `now_ms`? When it is, it is forgotten.
+    pub fn poll(&mut self, ticket: u64, now_ms: u64, batch: usize, interval_ms: u64) -> bool {
+        if self.granted.remove(&ticket) {
             return true;
         }
         self.released
             .retain(|t| now_ms.saturating_sub(*t) < interval_ms);
         for t in release(&self.waiting, self.released.len(), batch, now_ms) {
-            self.waiting.retain(|w| w.task != t);
+            self.waiting.retain(|w| w.ticket != t);
             self.granted.insert(t);
             self.released.push(now_ms);
         }
-        self.granted.remove(&task)
+        self.granted.remove(&ticket)
     }
 }
 
@@ -342,7 +352,8 @@ impl Daemon {
             .unwrap_or_else(|e| e.into_inner())
             .remove(&task)
             .unwrap_or_else(now_ms);
-        self.resume_gate
+        let ticket = self
+            .resume_gate
             .lock()
             .unwrap_or_else(|e| e.into_inner())
             .join(task.0, since);
@@ -351,7 +362,7 @@ impl Daemon {
                 .resume_gate
                 .lock()
                 .unwrap_or_else(|e| e.into_inner())
-                .poll(task.0, now_ms(), RESUME_BATCH, RESUME_INTERVAL_MS);
+                .poll(ticket, now_ms(), RESUME_BATCH, RESUME_INTERVAL_MS);
             if go {
                 return;
             }
@@ -359,7 +370,7 @@ impl Daemon {
                 self.resume_gate
                     .lock()
                     .unwrap_or_else(|e| e.into_inner())
-                    .leave(task.0);
+                    .leave(ticket);
                 return;
             }
             std::thread::sleep(std::time::Duration::from_millis(200));
@@ -459,6 +470,7 @@ mod tests {
 
     fn w(task: u64, age_s: u64, now: u64) -> Waiter {
         Waiter {
+            ticket: task,
             task,
             parked_at: now - age_s * 1000,
         }
@@ -475,8 +487,9 @@ mod tests {
         let now = 10_000_000;
         // Tasks 1..=5: 3 and 5 are warm (under 5 min), 1, 2 and 4 are cold.
         let mut gate = ResumeGate::default();
+        // Joined in task order, so each ticket is its task's number.
         for (t, age) in [(1, 3000), (2, 2000), (3, 100), (4, 4000), (5, 10)] {
-            gate.join(t, now - age * 1000);
+            assert_eq!(gate.join(t, now - age * 1000), t);
         }
         let batch = 3;
         let interval = 30_000;
@@ -494,8 +507,27 @@ mod tests {
     #[test]
     fn leaving_forgets_the_waiter() {
         let mut gate = ResumeGate::default();
-        gate.join(1, 0);
-        gate.leave(1);
+        let ticket = gate.join(1, 0);
+        gate.leave(ticket);
         assert!(gate.waiting.is_empty());
+    }
+
+    #[test]
+    fn two_waiters_of_one_task_are_both_let_go() {
+        let mut gate = ResumeGate::default();
+        let (a, b) = (gate.join(7, 0), gate.join(7, 0));
+        assert_ne!(a, b);
+        assert!(gate.poll(a, 0, 3, 30_000));
+        assert!(gate.poll(b, 0, 3, 30_000));
+    }
+
+    #[test]
+    fn a_waiter_whose_wait_is_over_leaves_the_gate() {
+        let mut gate = ResumeGate::default();
+        let (a, b) = (gate.join(7, 0), gate.join(7, 0));
+        gate.leave(a);
+        assert_eq!(gate.waiting.len(), 1, "the other waiter of the task stays");
+        assert!(gate.poll(b, 0, 3, 30_000));
+        assert!(!gate.poll(a, 0, 3, 30_000));
     }
 }

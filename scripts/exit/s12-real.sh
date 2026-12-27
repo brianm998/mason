@@ -5,6 +5,7 @@
 # answers it with the card's hash, and the task resumes and lands.
 # The agent is the scripted stand-in, so no model is used. Needs macOS and Swift.
 set -euo pipefail
+. "$(dirname "${BASH_SOURCE[0]}")/../lib/e2e.sh"
 cd "$(git rev-parse --show-toplevel)"
 [ "$(uname)" = Darwin ] && command -v swift >/dev/null || { echo "s12-real skipped: needs macOS and Swift"; exit 0; }
 root=$(mktemp -d /tmp/mason-s12r.XXXXXX); daemon=""
@@ -51,7 +52,7 @@ FAKE_CLAUDE_SCRIPT = "$root/script.json"
 TOML
 "$bin/masond" --port 0 --data-dir "$root/d" --config-dir "$root/c" --heartbeat-ms 100 --sweep-ms 3600000 2>>"$root/masond.log" &
 daemon=$!
-until m status >/dev/null 2>&1; do kill -0 "$daemon" || { cat "$root/masond.log" >&2; exit 1; }; sleep 0.1; done
+daemon_wait "$daemon" "$root/masond.log" m status || exit 1
 
 m task add "Token lifetime" --explored --body "Choose and implement a token lifetime." >/dev/null
 end=$((SECONDS + 60))

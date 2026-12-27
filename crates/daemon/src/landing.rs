@@ -661,10 +661,47 @@ pub(crate) fn unproved_red(
         .map(|s| s.trim().to_string())
         .unwrap_or_default();
     let ran = d.landing.ran_on(&project.id, &tree);
-    red.iter()
+    let left: Vec<(String, String)> = red
+        .iter()
         .filter(|n| !red_proved(d, &project.id, def, &tree, &ran, n))
         .cloned()
-        .collect()
+        .collect();
+    // What is left only warns: nothing is held for it. It proves nothing, and one ordinary
+    // red among them keeps them all.
+    let warn_only = |(suite, test): &(String, String)| {
+        !test.is_empty()
+            && crate::test_groups::all_warn(d, &project.id, suite, std::slice::from_ref(test))
+    };
+    if left.iter().all(warn_only) {
+        return vec![];
+    }
+    left
+}
+
+/// Lift a post-land hold whose remaining red names have all become warnings: the owner changed
+/// the groups, or a time was recorded, and no run need come to say so.
+pub(crate) fn lift_warned_hold(d: &Daemon, pid: ProjectId) {
+    let Some(hold) = d.landing.post_land_hold(pid) else {
+        return;
+    };
+    let Some(p) = d.project(pid).cloned() else {
+        return;
+    };
+    if !crate::test_groups::any_warn(d, &p.id) {
+        return;
+    }
+    let warned = hold.red.iter().any(|(suite, test)| {
+        !test.is_empty()
+            && crate::test_groups::all_warn(d, &p.id, suite, std::slice::from_ref(test))
+    });
+    if !warned {
+        return;
+    }
+    let Ok(tip) = git::run(&p.path, &["rev-parse", &p.base_ref()]) else {
+        return;
+    };
+    let def = d.current_def(pid);
+    lift_proved(d, pid, &p, &def, tip.trim(), "only warn-group tests are still red");
 }
 
 /// Keep only `left` of a hold's red names, when it is still the hold `from` was read from: one
@@ -6958,6 +6995,64 @@ fn task_is_open(s: mason_core::State) -> bool {
     )
 }
 
+/// Each failing test's error, as the run that found it read it, for the fix session.
+fn failing_errors(red: &crate::suites::OverRun) -> String {
+    let mut out = String::new();
+    let mut shown = 0;
+    for (suite, tests) in &red.failing {
+        for test in tests {
+            let error = red
+                .test_report
+                .errors
+                .get(suite)
+                .and_then(|e| e.iter().find(|(n, _)| n == test))
+                .map(|(_, e)| e.as_str())
+                .filter(|e| !e.is_empty())
+                .or_else(|| {
+                    red.test_report
+                        .reds
+                        .iter()
+                        .find(|r| r.suite == *suite && r.name == *test)
+                        .map(|r| r.first_failure_line.as_str())
+                })
+                .filter(|e| !e.is_empty())
+                // A bare `not ok` line says nothing more, and the test is still named.
+                .unwrap_or("(its run read no error text)");
+            if shown == 20 {
+                return out;
+            }
+            shown += 1;
+            let error: String = error.chars().take(800).collect();
+            out.push_str(&format!("\n\n{suite}::{test} failed with:\n{error}"));
+        }
+    }
+    out
+}
+
+/// The last `lines` of the logs that the runs under `prefix` wrote.
+fn run_log_tail(log_dir: &Path, prefix: &str, lines: usize) -> String {
+    let start = format!("{prefix}-");
+    let mut logs: Vec<std::path::PathBuf> = std::fs::read_dir(log_dir)
+        .into_iter()
+        .flatten()
+        .flatten()
+        .map(|e| e.path())
+        .filter(|p| {
+            p.extension().is_some_and(|e| e == "log")
+                && p.file_name()
+                    .is_some_and(|n| n.to_string_lossy().starts_with(&start))
+        })
+        .collect();
+    logs.sort();
+    let text: String = logs
+        .iter()
+        .filter_map(|p| std::fs::read(p).ok())
+        .map(|b| String::from_utf8_lossy(&b).into_owned())
+        .collect::<Vec<_>>()
+        .join("\n");
+    mason_landing::judge::tail(&text, lines)
+}
+
 /// Whether `title` names the failing test `name` as a whole name: a full test path (it has
 /// `::`) or an exit-script id (`s` and digits), with no letter, digit or `_` next to it. A bare
 /// word that is no test path (`build`, `lint`, a suite name) names nothing, so it never covers
@@ -10153,6 +10248,16 @@ impl Runner {
                                 );
                                 continue;
                             }
+                            // No session where nothing could run its change: nothing is
+                            // charged, and the ladder goes on.
+                            if let Some(why) = self.no_fix_host(&def, &vr) {
+                                let note = format!(
+                                    "fix-forward skipped ({why}); going to the next rung"
+                                );
+                                self.say(&format!("batch #{batch_id}: {note}"));
+                                fix_notes.push(note);
+                                continue;
+                            }
                             let base_fix = !floor
                                 && d.store.freezes().ok().is_some_and(|v| {
                                     v.iter().any(|f| {
@@ -12012,7 +12117,19 @@ impl Runner {
         let own = crate::autoquarantine::fixed_by(&self.d.store, step, &members, now_ms());
         known.retain(|k| !own.contains(&k.test));
         if !crate::knownred::all_known(&failing, &known) {
-            return false;
+            let (new, _) = crate::knownred::split(&failing, &known);
+            // The times of the cargo tests are recorded under the cargo suite. A test a member
+            // was filed to fix is not warned away either.
+            let cargo = crate::suites::CARGO_SUITE;
+            let fixing = crate::autoquarantine::fixed_by(&self.d.store, cargo, &members, now_ms());
+            if new.iter().any(|t| own.contains(t) || fixing.contains(t))
+                || !crate::test_groups::all_warn(&self.d, &self.project().id, cargo, &new)
+                || !crate::warnred::only_named_failures(&text)
+            {
+                return false;
+            }
+            tracing::warn!(batch = batch_id, "the re-test: {}", crate::warnred::note(&new));
+            return true;
         }
         let (_, hit) = crate::knownred::split(&failing, &known);
         tracing::warn!(
@@ -13081,6 +13198,22 @@ impl Runner {
         build: bool,
         serial: bool,
     ) -> crate::suites::OverRun {
+        self.run_alone_until(def, failing, wt, log_dir, prefix, build, serial, None)
+    }
+
+    /// [`Self::run_alone`], whose runs end once `stop` is raised.
+    #[allow(clippy::too_many_arguments)]
+    fn run_alone_until(
+        &self,
+        def: &mason_definition::Definition,
+        failing: &std::collections::BTreeMap<String, Vec<String>>,
+        wt: &Path,
+        log_dir: &Path,
+        prefix: &str,
+        build: bool,
+        serial: bool,
+        stop_runs: Option<Arc<std::sync::atomic::AtomicBool>>,
+    ) -> crate::suites::OverRun {
         let names: Vec<String> = failing.keys().cloned().collect();
         let (names, stopped) = self.without_stopped(def, names);
         if names.is_empty() {
@@ -13110,7 +13243,7 @@ impl Runner {
         let stop = std::sync::atomic::AtomicBool::new(false);
         std::thread::scope(|sc| {
             sc.spawn(|| self.mirror(&stop));
-            let r = crate::suites::run_alone(
+            let r = crate::suites::run_alone_until(
                 &self.d,
                 self.project(),
                 def,
@@ -13122,6 +13255,7 @@ impl Runner {
                 build,
                 serial,
                 &cover,
+                stop_runs,
             );
             stop.store(true, std::sync::atomic::Ordering::SeqCst);
             self.heed_network(&r);
@@ -14237,11 +14371,26 @@ impl Runner {
                         let stem = script.rsplit('/').next().unwrap_or_default();
                         vec![stem.trim_end_matches(".sh").to_string()]
                     };
-                    let known = crate::knownred::known_for(&d.store, &suite);
+                    // Nothing excuses what the task was filed to fix.
+                    let fixing =
+                        crate::autoquarantine::fixed_by(&d.store, &suite, &[task], now_ms());
+                    let mut known = crate::knownred::known_for(&d.store, &suite);
+                    known.retain(|k| !fixing.contains(&k.test));
                     if crate::knownred::all_known(&failing, &known) {
                         r.notes.push(format!(
                             "{suite}: own tests of task #{task} are red only in known-red tests: {}",
                             failing.join(", ")
+                        ));
+                        continue;
+                    }
+                    if crate::test_groups::all_warn(d, &self.project().id, &suite, &failing)
+                        && !failing.iter().any(|t| fixing.contains(t))
+                        && crate::warnred::only_named_failures(&o.full)
+                        && !o.timed_out
+                    {
+                        r.notes.push(format!(
+                            "{suite}: own tests of task #{task}: {}",
+                            crate::warnred::note(&failing)
                         ));
                         continue;
                     }
@@ -16860,7 +17009,18 @@ impl Runner {
             Some(note) => format!("{e}; {note}"),
             None => e,
         });
-        Ok(match r? {
+        let r = r?;
+        let warned = match &r {
+            CiState::Red { failed, jobs, .. } => self.ci_jobs_warned(jobs, failed),
+            _ => None,
+        };
+        Ok(match r {
+            CiState::Red { .. } if warned.is_some() => {
+                self.d.landing.clear(self.pid, "redbase");
+                let names = warned.unwrap_or_default();
+                let note = format!("CI on {name}: {}", crate::warnred::note(&names));
+                (true, vec![note], vec![])
+            }
             CiState::Green => {
                 self.d.landing.clear(self.pid, "redbase");
                 let reuse = reused_run
@@ -16954,6 +17114,43 @@ impl Runner {
         self.ev.real_ci_red
             .store(real, std::sync::atomic::Ordering::SeqCst);
         notes
+    }
+
+    /// The tests of a red CI run when it is only a warning: every failed job is one whose whole
+    /// log names only `warn` group tests.
+    fn ci_jobs_warned(
+        &self,
+        jobs: &[mason_adapter_api::service::JobFailure],
+        failed: &[String],
+    ) -> Option<Vec<String>> {
+        let project = &self.project().id;
+        if jobs.is_empty() || !crate::test_groups::any_warn(&self.d, project) {
+            return None;
+        }
+        let covered = |f: &String| {
+            jobs.iter()
+                .any(|j| *f == j.job || *f == format!("{}/{}", j.workflow, j.job))
+        };
+        if !failed.iter().all(covered) {
+            return None;
+        }
+        let def = self.d.current_def(self.pid);
+        let (gh, _) = crate::ci_watch::source(self.project(), "the landing CI warning check").ok()?;
+        let mut names = BTreeSet::new();
+        for j in jobs {
+            if j.infra.is_some() {
+                return None;
+            }
+            let (_, id) = mason_adapters::github::run_and_job_of(j.url.as_deref()?)?;
+            names.extend(crate::warnred::ci_job_warned_once(
+                &self.d,
+                project,
+                &def,
+                (id, &j.job),
+                &|| crate::ci_watch::Source::log_long(&gh, id),
+            )?);
+        }
+        Some(names.into_iter().collect())
     }
 
     /// What a red batch tells its tasks and the owner about the failed jobs (s174): the end
@@ -17132,7 +17329,10 @@ impl Runner {
                 })
                 .collect::<Vec<_>>(),
         );
-        if st.checks == Checks::Red || st.state == PrState::Closed {
+        let warned = (st.checks == Checks::Red && st.state != PrState::Closed)
+            .then(|| self.ci_jobs_warned(&st.jobs, &st.failed))
+            .flatten();
+        if warned.is_none() && (st.checks == Checks::Red || st.state == PrState::Closed) {
             let cancelled = self.abandon_pr(pr.number, &name, ref_id);
             let why = if st.state == PrState::Closed && st.checks != Checks::Red {
                 "the PR was closed"
@@ -17159,7 +17359,10 @@ impl Runner {
             branch: name.clone(),
             ref_id,
         });
-        let mut notes = vec![format!("PR #{}: checks green", pr.number)];
+        let mut notes = vec![match &warned {
+            Some(names) => format!("PR #{}: {}", pr.number, crate::warnred::note(names)),
+            None => format!("PR #{}: checks green", pr.number),
+        }];
         notes.extend(replaced);
         Ok((true, notes, vec![]))
     }
@@ -17856,6 +18059,7 @@ impl Runner {
             .map(|(s, tests)| format!("{s}: {}", tests.join(", ")))
             .collect::<Vec<_>>()
             .join("\n");
+        let failing = format!("{failing}{}", failing_errors(red));
         let notes = mason_landing::judge::tail(&red.notes.join("\n"), 80);
         let context = format!(
             "This repair runs beside the search for the culprit; protected files are off limits to it (a repair that touches one is refused).\nBase: {}\nFailing suites: {}\n{failing}\nCI:{}\nLint places:{}\n\n{notes}\n\nTask descriptions\n{tasks}\n\nCombined diff\n{diff}",
@@ -17881,6 +18085,7 @@ impl Runner {
                 return Err(Failure::Stopped("no LLM slot free".into()));
             }
         };
+        let checks = std::cell::Cell::new(0u32);
         let session_result = session(
             &self.d,
             self.project(),
@@ -17890,6 +18095,13 @@ impl Runner {
             &[],
             remaining(began, timeout)?,
             Some(&stop),
+            &|suite, tests, left| {
+                checks.set(checks.get() + 1);
+                let prefix = format!("{prefix}-check{}", checks.get());
+                self.fix_check(
+                    def, &inp.suites, red, suite, tests, wt, &inp.log_dir, &prefix, left, &stop,
+                )
+            },
         );
         drop(lease);
         session_result?;
@@ -18100,6 +18312,167 @@ impl Runner {
         Ok(reading)
     }
 
+    /// Can any host run `suite` now: this Mac (unless it only coordinates), GitHub, or a node?
+    fn has_test_host(&self, suite: &mason_testing::Suite) -> bool {
+        use crate::remote::{Executor, Kind};
+        let (d, project) = (&self.d, &self.project().id);
+        match crate::remote::executor_for(d, project, Kind::Suite, Some((None, suite))) {
+            Executor::Local => !crate::place::coordinator_only(d),
+            Executor::GitHub { .. } => true,
+            // No node chosen yet: one may be full or busy, or there may be none at all.
+            Executor::Node { name, .. } => {
+                !name.is_empty()
+                    || !crate::nodes::rooms_with_notes(d, project, Some(suite))
+                        .rooms
+                        .is_empty()
+                    || !crate::nodes::rooms_with_full(d, project, Some(suite)).is_empty()
+            }
+        }
+    }
+
+    /// Why no fix session is started for `red`: none of its suites has a host that can run it,
+    /// so the session could not try its change and no verification of it could run.
+    fn no_fix_host(
+        &self,
+        def: &mason_definition::Definition,
+        red: &crate::suites::OverRun,
+    ) -> Option<String> {
+        let suites: Vec<&mason_testing::Suite> = red
+            .failed
+            .iter()
+            .filter_map(|n| def.testing.suite(n))
+            .collect();
+        if suites.is_empty() || suites.iter().any(|s| self.has_test_host(s)) {
+            return None;
+        }
+        let names: Vec<&str> = suites.iter().map(|s| s.name.as_str()).collect();
+        Some(format!("no host can run {}", names.join(", ")))
+    }
+
+    /// The fix session's `run_check`: `tests` of one of the batch's suites, run alone where the
+    /// suite runs, for at most `left`. The answer is for the session only; it is also kept in
+    /// `{prefix}.answer` of the batch's logs.
+    #[allow(clippy::too_many_arguments)]
+    fn fix_check(
+        &self,
+        def: &mason_definition::Definition,
+        suites: &[String],
+        red: &crate::suites::OverRun,
+        suite: Option<&str>,
+        tests: &[String],
+        wt: &Path,
+        log_dir: &Path,
+        prefix: &str,
+        left: Duration,
+        stop: &crate::conflictagent::StopCheck<'_>,
+    ) -> (bool, String) {
+        let answer = self.fix_check_run(
+            def, suites, red, suite, tests, wt, log_dir, prefix, left, stop,
+        );
+        let verdict = if answer.0 { "PASSED" } else { "FAILED" };
+        if let Err(e) = std::fs::write(
+            log_dir.join(format!("{prefix}.answer")),
+            format!("{verdict}\n{}", answer.1),
+        ) {
+            tracing::warn!("could not keep the fix check's answer: {e}");
+        }
+        answer
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn fix_check_run(
+        &self,
+        def: &mason_definition::Definition,
+        suites: &[String],
+        red: &crate::suites::OverRun,
+        suite: Option<&str>,
+        tests: &[String],
+        wt: &Path,
+        log_dir: &Path,
+        prefix: &str,
+        left: Duration,
+        stop: &crate::conflictagent::StopCheck<'_>,
+    ) -> (bool, String) {
+        let runnable = |n: &str| {
+            let one = [(n.to_string(), tests.to_vec())].into_iter().collect();
+            let names = [n.to_string()].into_iter().collect();
+            crate::suites::can_run_alone(def, &names, &one)
+        };
+        let mine = |n: &str| red.failed.contains(n) || suites.iter().any(|s| s == n);
+        let name = match suite {
+            Some(n) if mine(n) && runnable(n) => n.to_string(),
+            other => {
+                let red_ones: Vec<&String> = red.failed.iter().filter(|n| runnable(n)).collect();
+                match (other, red_ones.as_slice()) {
+                    (None, [one]) => (*one).clone(),
+                    _ => {
+                        let valid: BTreeSet<&String> = red
+                            .failed
+                            .iter()
+                            .chain(suites)
+                            .filter(|n| runnable(n))
+                            .collect();
+                        return (
+                            false,
+                            format!("Not run: name a `suite` of this batch that can run named tests: {valid:?}."),
+                        );
+                    }
+                }
+            }
+        };
+        if def.testing.suite(&name).is_some_and(|s| !self.has_test_host(s)) {
+            return (false, format!("Not run: no host can run {name} now."));
+        }
+        let (_, stopped) = self.without_stopped(def, vec![name.clone()]);
+        if !stopped.is_empty() {
+            return (false, format!("Not run: {}", stopped.join("; ")));
+        }
+        let failing = [(name.clone(), tests.to_vec())].into_iter().collect();
+        let deadline = Instant::now() + left;
+        let over = Arc::new(std::sync::atomic::AtomicBool::new(false));
+        let done = std::sync::atomic::AtomicBool::new(false);
+        // The wait for a slot ends with the rung's time too.
+        let before = self
+            .slot_deadline
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .replace(deadline);
+        let result = std::thread::scope(|sc| {
+            sc.spawn(|| {
+                while !done.load(std::sync::atomic::Ordering::SeqCst) {
+                    if Instant::now() >= deadline || stop().is_some() {
+                        over.store(true, std::sync::atomic::Ordering::SeqCst);
+                        return;
+                    }
+                    std::thread::sleep(Duration::from_millis(100));
+                }
+            });
+            let r = self.run_alone_until(
+                def,
+                &failing,
+                wt,
+                log_dir,
+                prefix,
+                true,
+                false,
+                Some(over.clone()),
+            );
+            done.store(true, std::sync::atomic::Ordering::SeqCst);
+            r
+        });
+        *self.slot_deadline.lock().unwrap_or_else(|e| e.into_inner()) = before;
+        let mut out = result.notes.join("\n");
+        // A service that failed this run is the session's to read, not the batch's verdict.
+        if let Some(e) = self.take_service_error() {
+            out = format!("{out}\nNot run: {e}");
+        }
+        if over.load(std::sync::atomic::Ordering::SeqCst) {
+            out = format!("{out}\nStopped: the repair has no time left.");
+        }
+        let log = run_log_tail(log_dir, prefix, 120);
+        (result.green, format!("{out}\n{log}"))
+    }
+
     #[allow(clippy::too_many_arguments)]
     fn fix_round(
         &self,
@@ -18296,6 +18669,7 @@ impl Runner {
             let pages = self.ev.ci_red_pages.lock().unwrap_or_else(|e| e.into_inner()).clone();
             let links = red_links(repo.as_deref(), &pages);
             let lint = self.ev.lint_where.lock().unwrap_or_else(|e| e.into_inner()).clone();
+            let failing = format!("{failing}{}", failing_errors(red));
             let notes = mason_landing::judge::tail(&red.notes.join("\n"), 80);
             let context = format!(
                 "Base: {}\nFailing suites: {}\n{failing}\nCI:{links}\nLint places:{lint}\n\n{notes}\n{mechanical_notes}\n\nTask descriptions\n{tasks}\n\nCombined diff\n{diff}",
@@ -18310,6 +18684,7 @@ impl Runner {
                 &asm.base_tip,
                 &member_heads,
             );
+            let checks = std::cell::Cell::new(0u32);
             session(
                 &self.d,
                 self.project(),
@@ -18319,6 +18694,11 @@ impl Runner {
                 &repairable,
                 remaining(began, timeout)?,
                 Some(&stop),
+                &|suite, tests, left| {
+                    checks.set(checks.get() + 1);
+                    let prefix = format!("{prefix}-check{}", checks.get());
+                    self.fix_check(def, suites, red, suite, tests, wt, log_dir, &prefix, left, &stop)
+                },
             )?;
             drop(lease);
             remaining(began, timeout)?;
@@ -20579,12 +20959,14 @@ impl Runner {
             if !owed.is_empty() {
                 crate::suites::request_settle(d);
             }
+            let warned = crate::warnred::warned_in(&r);
             let results: Vec<crate::suites::RunSuite> = suites
                 .iter()
                 .map(|s| crate::suites::RunSuite {
                     suite: s.clone(),
                     failing: vec![],
-                    green: true,
+                    // A warned suite pays no debt: its failed tests are not proved.
+                    green: !warned.contains_key(s),
                 })
                 .collect();
             crate::suites::settle_by_run(
@@ -20594,7 +20976,11 @@ impl Runner {
                 &tip,
                 &results,
             );
-            return PostLandEnd::Green(String::new());
+            let said: Vec<String> = warned
+                .values()
+                .map(|n| crate::warnred::note(n))
+                .collect();
+            return PostLandEnd::Green(said.join("; "));
         }
         let ladder = &self.cfg.ladder;
         // Rung 1: a red that does not come back is not the landing's. A red in which nothing
@@ -21043,6 +21429,14 @@ impl Runner {
             let mut tests: Vec<String> = r.failing.get(s).cloned().unwrap_or_default();
             // A script that was cut is no red test.
             tests.retain(|t| crate::exhausted::ran(t));
+            // A `warn` group test never enters the ledger.
+            let warn = crate::test_groups::warn_names(d, &p.id, s, &tests);
+            if !warn.is_empty() {
+                tests.retain(|t| !warn.contains(t));
+                if tests.is_empty() {
+                    continue;
+                }
+            }
             let tests = if tests.is_empty() {
                 vec!["build".to_string()]
             } else {

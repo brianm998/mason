@@ -763,11 +763,7 @@ pub(super) fn suite_settled(
     landed: &str,
     tip: &str,
 ) -> Option<String> {
-    let moved = row
-        .reason
-        .strip_prefix(OWED_TO_FULL_TEST)
-        .unwrap_or(&row.reason)
-        .starts_with(MOVED_BASE_DEBT);
+    let moved = is_moved_base_debt(&row.reason);
     suite_proof(d, p, row, suite, landed, tip)
         .or_else(|| {
             (!moved)
@@ -1184,13 +1180,13 @@ pub(super) fn proof_inputs(
     Some(h.finish())
 }
 
-pub(super) type SettleSeen = std::collections::HashMap<(usize, u64), (u64, std::time::Instant)>;
-
-/// The debts [`settle_debts_counting`] looked at, by daemon and debt, with the inputs of their
-/// last look that closed nothing and when it was. A debt whose inputs are the same is not
-/// looked at again until an hour has passed (the hour bounds what an input missed here could
-/// delay). Lost on a restart: the first pass looks at everything.
-pub(super) static SETTLE_SEEN: Mutex<Option<SettleSeen>> = Mutex::new(None);
+/// The debts [`settle_debts_counting`] looked at, by debt id, with the inputs of their last look
+/// that closed nothing and when it was. A debt whose inputs are the same is not looked at again
+/// until an hour has passed (the hour bounds what an input missed here could delay). Lost on a
+/// restart: the first pass looks at everything. Kept in the [`Daemon`], not by its address in a
+/// process-wide map: a later daemon can get the address of a dropped one (several run in one
+/// process in tests), its debt ids start at 1 again, and it would take the record for its own.
+pub(crate) type SettleSeen = Mutex<std::collections::HashMap<u64, (u64, std::time::Instant)>>;
 
 pub(super) const SETTLE_SEEN_FOR: Duration = Duration::from_secs(3600);
 
@@ -1267,7 +1263,6 @@ fn settle_pass(d: &Arc<Daemon>) -> (usize, usize) {
     let Ok(rows) = d.store.debts(None, true) else {
         return (0, 0);
     };
-    let me = Arc::as_ptr(d) as usize;
     let open: std::collections::HashSet<u64> = rows.iter().map(|r| r.id).collect();
     let (mut closed, mut skipped) = (0, 0);
     for row in rows {
@@ -1320,11 +1315,10 @@ fn settle_pass(d: &Arc<Daemon>) -> (usize, usize) {
         }
         let inputs = proof_inputs(d, &row, &suites, &tip, &landed);
         let unchanged = inputs.is_some_and(|i| {
-            SETTLE_SEEN
+            d.settle_seen
                 .lock()
                 .unwrap_or_else(|e| e.into_inner())
-                .as_ref()
-                .and_then(|m| m.get(&(me, row.id)))
+                .get(&row.id)
                 .is_some_and(|(j, at)| *j == i && at.elapsed() < SETTLE_SEEN_FOR)
         });
         if unchanged {
@@ -1340,11 +1334,10 @@ fn settle_pass(d: &Arc<Daemon>) -> (usize, usize) {
         }
         if proofs.len() != suites.len() {
             if let Some(i) = inputs {
-                SETTLE_SEEN
+                d.settle_seen
                     .lock()
                     .unwrap_or_else(|e| e.into_inner())
-                    .get_or_insert_with(Default::default)
-                    .insert((me, row.id), (i, std::time::Instant::now()));
+                    .insert(row.id, (i, std::time::Instant::now()));
             }
         }
         if proofs.len() == suites.len() {
@@ -1359,13 +1352,10 @@ fn settle_pass(d: &Arc<Daemon>) -> (usize, usize) {
             }
         }
     }
-    if let Some(m) = SETTLE_SEEN
+    d.settle_seen
         .lock()
         .unwrap_or_else(|e| e.into_inner())
-        .as_mut()
-    {
-        m.retain(|(who, id), _| *who != me || open.contains(id));
-    }
+        .retain(|id, _| open.contains(id));
     (closed, skipped)
 }
 
@@ -2775,6 +2765,7 @@ fn pay_inner(
         stop: Some(yield_flag.clone()),
         own_files: vec![],
         rerun_on: Default::default(),
+        cut: Default::default(),
         cover: Cover {
             giver: lease.as_ref().map(|l| l.giver()),
             runners: lease.as_ref().and_then(|l| l.granted_runners()),
@@ -2881,6 +2872,17 @@ fn pay_inner(
                     );
                 }
                 verdicts.push(notes.join("; "));
+            }
+            SuiteRun::Done {
+                outcome: SuiteOutcome::Warned,
+                notes,
+                ..
+            } => {
+                // Not paid for the tests that failed, but nothing a code change is owed for.
+                all_green = false;
+                let why = notes.join("; ");
+                verdicts.push(why.clone());
+                flaky_only.get_or_insert(why);
             }
             SuiteRun::Done { notes, .. } if repay.is_some() && only_unrun_excused(&notes) > 0 => {
                 // The same scripts never started at the base either: unfinished, not red.

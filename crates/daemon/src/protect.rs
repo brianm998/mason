@@ -32,6 +32,10 @@ pub const PROTECTED: &[(&str, &str)] = &[
         "crates/daemon/tests/it/exit_lint.rs",
         "gates: exit-test lint table",
     ),
+    (
+        "docs/exit-scripts/not-e2e-allowed.txt",
+        "gates: the exit scripts allowed not to be end-to-end",
+    ),
     ("scripts/check-*.sh", "gates: the repository checks"),
     (
         "scripts/gen-*.sh",

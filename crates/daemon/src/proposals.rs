@@ -159,6 +159,7 @@ impl ProjectCfg {
 // ---- filing --------------------------------------------------------------------------------
 
 /// What an agent (or the owner's command, for tests) asks to file.
+#[derive(Clone)]
 pub struct Filing {
     /// The task whose agent noticed it.
     pub from_task: Option<TaskId>,
@@ -334,7 +335,11 @@ fn file_as(d: &Arc<Daemon>, f: &Filing, filer: Filer) -> Result<Filed, String> {
     if f.body.trim().is_empty() {
         return Err("body must not be empty".into());
     }
-    evidence_ok(&f.evidence)?;
+    // A file named only in the body counts, and is added to the evidence (#3852).
+    let f = &Filing {
+        evidence: evidence_with_body(&f.evidence, &f.body)?,
+        ..f.clone()
+    };
     // Where a task runs is the owner's choice: an agent's filing cannot claim it (#699).
     mason_definition::filing::refuse_run_on_claim(&mason_definition::filing::parse(&f.body))?;
     // The testing level is accepted from an agent's filing; `testing_override` is not (#3302).
@@ -529,20 +534,21 @@ fn file_as(d: &Arc<Daemon>, f: &Filing, filer: Filer) -> Result<Filed, String> {
                 .map_err(|e| e.to_string())?
                 .len() as u32;
             let max = d.cfg.health.health_proposals_per_week;
+            let to = Held {
+                pid: tid,
+                project: &tproj.id,
+                source: "health",
+                route,
+            };
             if week >= max {
-                return Err(hold(
-                    d,
-                    f,
-                    &tproj.id,
-                    "health",
-                    format!(
-                        "the health session filed {week} proposals this week and the limit is {max}"
-                    ),
-                    now,
-                ));
+                let why = format!(
+                    "the health session filed {week} proposals this week and the limit is {max}"
+                );
+                return hold(d, f, to, why, now);
             }
-            crate::selfguard::check_filing_health(d, tid)
-                .map_err(|e| hold(d, f, &tproj.id, "health", e, now))?;
+            if let Err(e) = crate::selfguard::check_filing_health(d, tid) {
+                return hold(d, f, to, e, now);
+            }
         } else {
             let limit_trust = if outside_from.is_some() {
                 TrustSource::Outside
@@ -558,7 +564,13 @@ fn file_as(d: &Arc<Daemon>, f: &Filing, filer: Filer) -> Result<Filed, String> {
                     proposed = true;
                     rule = format!("{CAP_PROPOSED}: {e}");
                 } else {
-                    return Err(hold(d, f, &tproj.id, "agent", e, now));
+                    let to = Held {
+                        pid: tid,
+                        project: &tproj.id,
+                        source: "agent",
+                        route,
+                    };
+                    return hold(d, f, to, e, now);
                 }
             }
         }
@@ -667,36 +679,80 @@ pub fn resume_filers(d: &Arc<Daemon>, w: &mason_engine::World) -> Vec<u64> {
     out
 }
 
+/// Where a refused filing would have gone.
+struct Held<'a> {
+    pid: ProjectId,
+    project: &'a str,
+    source: &'a str,
+    route: Dest,
+}
+
+/// One filing at a time joins the held list, so that a held item is filed only once.
+static HOLDING: std::sync::Mutex<()> = std::sync::Mutex::new(());
+
 /// Keep a proposal a cap refused (#1494): merge it into an earlier held one with the same
-/// title or a similar one (the duplicate check filing uses), else add a row. Returns the refusal
-/// message, naming the held item. Files nothing and changes no limit.
+/// title or a similar one (the duplicate check filing uses), or that names the same place
+/// (#3852), else add a row. `Err` is the refusal, naming the held item. When this report is
+/// the one that brings the item to [`crate::selfguard::REPEAT_REPORTERS`] tasks, the item is
+/// filed as a proposed task and returned instead.
 fn hold(
     d: &Arc<Daemon>,
     f: &Filing,
-    project: &str,
-    source: &str,
+    to: Held<'_>,
     reason: String,
     now: u64,
-) -> String {
+) -> Result<Filed, String> {
+    let _one = HOLDING.lock().unwrap_or_else(|e| e.into_inner());
     let title = f.title.trim().to_string();
-    let held = d.store.held_proposals().unwrap_or_default();
-    let same = held.iter().find(|h| {
-        h.project == project
-            && (normalise(&h.title) == normalise(&title)
-                || similar(&title, &f.body, &h.title, &h.body))
-    });
-    let kept = match same {
-        Some(h) => d
-            .store
-            .bump_held_proposal(h.id, &reason, now)
-            .map(|n| (h.id, n)),
-        None => d
-            .store
-            .add_held_proposal(&mason_store::HeldProposal {
+    let w = d.world().map_err(|e| e.to_string())?;
+    // An item filed as a task that has been over for a week no longer takes in reports: the
+    // defect is back, and is counted afresh.
+    let answered = |h: &mason_store::HeldProposal| {
+        h.filed_task.is_some_and(|t| {
+            w.tasks.get(&TaskId(t)).is_none_or(|t| {
+                matches!(t.state, State::Landed | State::Canceled | State::Failed)
+                    && now.saturating_sub(t.state_entered_at.0) >= REJECTED_MEMORY_MS
+            })
+        })
+    };
+    let mut held = d.store.held_proposals().unwrap_or_default();
+    held.retain(|h| h.project == to.project && !answered(h));
+    let text = |title: &str, body: &str, evidence: &str| format!("{title}\n{body}\n{evidence}");
+    let mine = text(&title, &f.body, &f.evidence);
+    let same = held
+        .iter()
+        .find(|h| {
+            normalise(&h.title) == normalise(&title)
+                || similar(&title, &f.body, &h.title, &h.body)
+        })
+        .or_else(|| {
+            held.iter()
+                .find(|h| same_place(&mine, &text(&h.title, &h.body, &h.evidence)))
+        });
+    let reporter = f.from_task.map(|t| t.0);
+    let mut item = match same {
+        Some(h) => {
+            // A filed item keeps the reason that names its task.
+            let why = if h.filed_task.is_some() {
+                &h.reason
+            } else {
+                &reason
+            };
+            let Ok(n) = d.store.bump_held_proposal(h.id, why, reporter, now) else {
+                return Err(reason);
+            };
+            let mut item = h.clone();
+            item.count = n;
+            item.reporters
+                .extend(reporter.filter(|t| !h.reporters.contains(t)));
+            item
+        }
+        None => {
+            let mut item = mason_store::HeldProposal {
                 id: 0,
-                project: project.to_string(),
-                source: source.to_string(),
-                from_task: f.from_task.map(|t| t.0),
+                project: to.project.to_string(),
+                source: to.source.to_string(),
+                from_task: reporter,
                 title,
                 body: f.body.trim().to_string(),
                 evidence: f.evidence.trim().to_string(),
@@ -704,16 +760,128 @@ fn hold(
                 count: 1,
                 first_at: now,
                 last_at: now,
-            })
-            .map(|id| (id, 1)),
+                reporters: reporter.into_iter().collect(),
+                filed_task: None,
+            };
+            let Ok(id) = d.store.add_held_proposal(&item) else {
+                return Err(reason);
+            };
+            item.id = id;
+            item
+        }
     };
-    match kept {
-        Ok((id, n)) => format!(
-            "{reason}; not filed, already held as #H{id}, seen {n} time{} (the owner sees it with `mason proposals held`; do not propose it again)",
-            if n == 1 { "" } else { "s" }
-        ),
-        Err(_) => reason,
+    if let Some(task) = item.filed_task {
+        return Err(format!(
+            "{DUPLICATE_OF}{task}: {:?}, filed from held item #H{} for the owner; do not file it again",
+            item.title, item.id
+        ));
     }
+    if f.from_task.is_some()
+        && crate::selfguard::check_filing_repeated(d, to.pid, item.reporters.len()).is_ok()
+    {
+        item.reason = reason.clone();
+        return file_repeated(d, &w, f, &to, &item, now);
+    }
+    let n = item.count;
+    Err(format!(
+        "{reason}; not filed, already held as #H{}, seen {n} time{} (the owner sees it with `mason proposals held`; do not propose it again)",
+        item.id,
+        if n == 1 { "" } else { "s" }
+    ))
+}
+
+/// File a held item that enough tasks have reported, as a proposed task listing them.
+fn file_repeated(
+    d: &Arc<Daemon>,
+    w: &mason_engine::World,
+    f: &Filing,
+    to: &Held<'_>,
+    item: &mason_store::HeldProposal,
+    now: u64,
+) -> Result<Filed, String> {
+    let tasks: Vec<String> = item.reporters.iter().map(|t| format!("#{t}")).collect();
+    let body = format!(
+        "{}\n\nReported by tasks {}. A weekly cap held the reports, so this waits for your approval.",
+        item.body,
+        tasks.join(", ")
+    );
+    // One outside reporter makes the whole item outside work (task 2414).
+    let outside = item
+        .reporters
+        .iter()
+        .any(|t| inherited_trust(d, w, Some(TaskId(*t))) == Some(TrustSource::Outside));
+    let appended = d
+        .emit(EventKind::TaskFiled {
+            project: to.pid,
+            title: item.title.clone(),
+            body: compose_body(&body, &item.evidence, None),
+            priority: Priority::Normal,
+            trust: if outside {
+                TrustSource::Outside
+            } else {
+                TrustSource::OwnerAgent
+            },
+            explored: false,
+            proposed: true,
+            blockers: vec![],
+            not_before: None,
+        })
+        .map_err(|e| e.to_string())?;
+    let task = appended
+        .effects
+        .iter()
+        .find_map(|e| match e {
+            Effect::TaskCreated { task } => Some(*task),
+            _ => None,
+        })
+        .ok_or("the task was not created")?;
+    let rule = format!("repeated report: {} tasks, past the cap", tasks.len());
+    let level = mason_definition::filing::testing_claim(&mason_definition::filing::parse(
+        &item.body,
+    ))
+    .unwrap_or_default();
+    let _ = crate::http::record_testing(d, task.0, level, false, "agent");
+    d.store
+        .set_held_filed(
+            item.id,
+            task.0,
+            &format!("filed as proposed task #{}; {}", task.0, item.reason),
+        )
+        .map_err(|e| e.to_string())?;
+    d.store
+        .put_proposal(&ProposalRow {
+            task: task.0,
+            project: to.project.to_string(),
+            source: if outside {
+                Source::Outside.name()
+            } else {
+                Source::Agent.name()
+            }
+            .into(),
+            severity: Severity::Normal.name().into(),
+            route: to.route.name().into(),
+            filed_by: f.from_task.map(|t| t.0),
+            title: item.title.clone(),
+            body,
+            evidence: item.evidence.clone(),
+            key: normalise(&item.title),
+            status: "open".into(),
+            reject_reason: String::new(),
+            publish_state: "local".into(),
+            access: String::new(),
+            branch: String::new(),
+            pr: None,
+            pr_state: String::new(),
+            at: now,
+            decided_by: rule,
+        })
+        .map_err(|e| e.to_string())?;
+    Ok(Filed {
+        task,
+        route: to.route.name(),
+        proposed: true,
+        project: to.project.to_string(),
+    })
 }
 
 /// The held proposals as JSON, most often seen first.
@@ -725,7 +893,8 @@ pub fn held_json(d: &Arc<Daemon>) -> Vec<Value> {
         .map(|h| {
             json!({"id": h.id, "project": h.project, "source": h.source, "from_task": h.from_task,
                    "title": h.title, "body": h.body, "evidence": h.evidence, "reason": h.reason,
-                   "count": h.count, "first_at": h.first_at, "last_at": h.last_at})
+                   "count": h.count, "first_at": h.first_at, "last_at": h.last_at,
+                   "reporters": h.reporters, "filed_task": h.filed_task})
         })
         .collect()
 }

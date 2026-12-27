@@ -20,6 +20,7 @@
 //! mason task land-now <id> | force <id> [--reason R]
 //! mason landing abandon <batch> --reason R
 //! mason landing --conflicts
+//! mason landing --verbose
 //! mason landing lift-post-land --project P --reason R
 //! mason task open <id> [--anyway]
 //! mason approve-protected-always [--project P] --for 4h | --until-off | --off | --status
@@ -77,8 +78,10 @@ mod release;
 mod remote;
 mod remove;
 mod resources;
+mod schedule_run;
 mod service;
 mod submit;
+mod test_groups;
 mod testing;
 #[cfg(test)]
 mod testing_words;
@@ -212,7 +215,7 @@ mason: command-line client for the MASON pipeline
                                       send-back rate per step by how full the agent's context got
   mason report [--days N] [--project P]   throughput, send-backs, waits, interventions, diagnosis causes, host losses, flakes, debts
   mason digest [--days N] [--project P]   landed, interventions, time by state, skips, forced landings (recorded data only)
-  mason schedule list | run <name> [--force]    recurring jobs (introspect, review, <project>/<schedule>); run one now (a full test follows the record unless --force)
+  mason schedule list | run <name> [--force]    recurring jobs (introspect, review, <project>/<schedule>); run one now and follow it (a full test follows the record unless --force)
   mason review [status | run]         the nightly pipeline review: its settings, last and next run; run one now
   mason review set [--enabled true|false] [--at HH:MM] [--every-days N] [--model M] [--effort E] [--max-proposals N]
   mason triage list | review <id> (--agree | --disagree)   triage's audited answers and the command's suggestions
@@ -302,6 +305,11 @@ mason: command-line client for the MASON pipeline
   mason project fix P KEY                 start a strong-tier diagnosis of a red problem (the Fix button)
   mason project answer P KEY OPTION [--route tasks|deep|strong] [--context TEXT]
                                           answer a problem's card; a code change goes by the route
+  mason project test-groups P             the test groups: border, steps, on red, tests, estimated time
+  mason project test-groups P set NAME [--up-to S|none] [--steps a,b] [--on-red red|warn] [--yes]
+                                          change one group; the whole set is checked before it is written
+  mason project test-groups P remove NAME [--yes] | --preset time [--yes]
+                                          remove a group, or write the three groups fast, medium, slow
   mason project show NAME                 the adapters a project runs on and the protections of each
   mason extension list|show|approve [NAME] [--project P]   project extensions; approving is the owner's
   mason intake list [--project P] [--all] [--json]   open issues MASON did not take that you may want to look at, with why (--all adds counts)
@@ -341,6 +349,7 @@ mason: command-line client for the MASON pipeline
   mason release cleanup <project> [--train T] [--yes]   list the superseded drafts and, after you confirm, delete them from GitHub (owner only; never runs on its own)
   mason usage [--account A] [--json]  each provider account: limit windows, overage, tokens and cost
   mason landing                       batches, phases, freezes, and the landing queue (with each waiting task's conflicts and each batch's plan)
+  mason landing --verbose             also each test known red on the base, with its first base and fix
   mason landing --conflicts           the whole conflict graph of the waiting tasks: pairs, files, kind
   mason landing abandon <batch> --reason R   stop a running batch and queue its tasks again (owner only; no strike, debt or send-back)
   mason self                          MASON on its own repository: limits, and changes held for you
@@ -1960,6 +1969,16 @@ fn main() {
                 }
                 return;
             }
+            if sub == "test-groups" {
+                let project = a
+                    .opt("--project")
+                    .or_else(|| a.pos())
+                    .unwrap_or_else(|| die(test_groups::USAGE));
+                let yes = a.flag("--yes");
+                let args = std::mem::take(&mut a.rest);
+                return test_groups::run(&d, &project, args, yes, json_out)
+                    .unwrap_or_else(|e| die(&e));
+            }
             if sub == "set" {
                 let project = project_of(&mut a);
                 let key = a.pos().unwrap_or_else(|| {
@@ -3274,7 +3293,7 @@ fn main() {
                     }
                     for s in r["schedules"].as_array().cloned().unwrap_or_default() {
                         println!(
-                            "{:<28} {:<12} every {:<10} runs {:<4} {}{}",
+                            "{:<28} {:<12} every {:<10} runs {:<4} {}{}{}",
                             s["name"].as_str().unwrap_or("?"),
                             s["kind"].as_str().unwrap_or("?"),
                             every_text(s["every_ms"].as_u64().unwrap_or(0)),
@@ -3288,7 +3307,10 @@ fn main() {
                                     })
                             } else {
                                 String::new()
-                            }
+                            },
+                            s["running_for_ms"]
+                                .as_u64()
+                                .map_or(String::new(), |ms| format!(" [running {}]", ms_text(ms)))
                         );
                         if let Some(line) = s["full"]["line"].as_str() {
                             println!("    {line}");
@@ -3305,12 +3327,17 @@ fn main() {
                         .pos()
                         .unwrap_or_else(|| die("usage: mason schedule run <name> [--force]"));
                     finish(&a);
-                    let r = or_die(d.call(
-                        "POST",
-                        "/schedules/run",
-                        Some(&json!({"name": name, "force": force})),
-                    ));
-                    println!("{}", r["said"].as_str().unwrap_or(""));
+                    let code = schedule_run::run(
+                        &name,
+                        force,
+                        |method, path, body| d.call(method, path, body),
+                        std::thread::sleep,
+                        |line| println!("{line}"),
+                    )
+                    .unwrap_or_else(|e| die(&e.to_string()));
+                    if code != 0 {
+                        exit(code);
+                    }
                 }
                 _ => die("usage: mason schedule list | run <name> [--force]"),
             }
@@ -3801,6 +3828,15 @@ fn main() {
                     p["title"].as_str().unwrap_or(""),
                     p["reason"].as_str().unwrap_or("")
                 );
+                let by: Vec<String> = p["reporters"]
+                    .as_array()
+                    .into_iter()
+                    .flatten()
+                    .map(|t| format!("#{t}"))
+                    .collect();
+                if !by.is_empty() {
+                    println!("      reported by {}", by.join(" "));
+                }
             }
         }
         "proposals" => {
@@ -4178,6 +4214,7 @@ fn main() {
         "landing" => {
             let close = a.rest.iter().any(|x| x == "close-window");
             let conflicts = a.flag("--conflicts");
+            let verbose = a.flag("--verbose");
             if close {
                 // Owner only: stop waiting for the batch window; the next group forms now and
                 // lands the normal way (suites, no override, no debt).
@@ -4242,6 +4279,9 @@ fn main() {
                     println!("  warning: {}", w.as_str().unwrap_or("?"));
                 }
                 if let Some(l) = p["express"].as_str() {
+                    println!("  {l}");
+                }
+                for l in develop_red_lines(p, verbose) {
                     println!("  {l}");
                 }
 
@@ -4729,6 +4769,12 @@ fn main() {
                 println!(
                     "pool {name}: {} queued of {} ({} threads)",
                     p["queued"], p["queue_capacity"], p["threads"]
+                );
+            }
+            for (name, r) in s["readers"].as_object().into_iter().flatten() {
+                println!(
+                    "readers {name}: {} of {} in use, {} waiting",
+                    r["in_use"], r["connections"], r["waiting"]
                 );
             }
             let stalls = s["event_loop_stalls"].as_u64().unwrap_or(0);
@@ -7393,6 +7439,35 @@ fn conflict_graph_lines(p: &Value) -> Vec<String> {
     out
 }
 
+/// The project's known red set on its base (#3572): one line, and with `--verbose` each test
+/// with the base it was first seen red at and its fix.
+fn develop_red_lines(p: &Value, verbose: bool) -> Vec<String> {
+    let red = &p["develop_red"];
+    let Some(line) = red["line"].as_str() else {
+        return vec![];
+    };
+    let mut out = vec![line.to_string()];
+    for t in red["tests"]
+        .as_array()
+        .into_iter()
+        .flatten()
+        .filter(|_| verbose)
+    {
+        let first = t["first_base"].as_str().unwrap_or("");
+        let first = match first.get(..10).unwrap_or(first) {
+            "" => "not recorded",
+            f => f,
+        };
+        out.push(format!(
+            "  {} [{}]: first base {first}, fix: {}",
+            t["test"].as_str().unwrap_or("?"),
+            t["suite"].as_str().unwrap_or("?"),
+            t["fix"].as_str().unwrap_or("not tracked")
+        ));
+    }
+    out
+}
+
 fn landing_queue_eta_lines(p: &Value) -> Vec<String> {
     let mut out = vec![];
     for g in p["queue_eta"].as_array().into_iter().flatten() {
@@ -8296,6 +8371,21 @@ mod landing_progress_tests {
         assert!(line.ends_with(" min (usually 4 min)"), "{line}");
         let none = json!({"step_line": "step 2 of 9: merging", "step": {"entered_ms": 1}});
         assert!(!landing_step_line(&none).unwrap().contains("usually"));
+    }
+
+    #[test]
+    fn the_known_red_set_lists_its_tests_under_verbose() {
+        let p = serde_json::json!({"develop_red": {"line": "develop red at abc: 1 test (fix #3)",
+            "tests": [{"suite": "u", "test": "a::b", "first_base": "0123456789abcdef", "fix": "task #3"}]}});
+        assert_eq!(
+            develop_red_lines(&p, false),
+            vec!["develop red at abc: 1 test (fix #3)"]
+        );
+        assert_eq!(
+            develop_red_lines(&p, true)[1],
+            "  a::b [u]: first base 0123456789, fix: task #3"
+        );
+        assert!(develop_red_lines(&serde_json::json!({"develop_red": null}), true).is_empty());
     }
 
     #[test]

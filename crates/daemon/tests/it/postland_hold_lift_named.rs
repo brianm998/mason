@@ -11,7 +11,7 @@
 use crate::support::lw::*;
 use crate::support::*;
 use mason_core::*;
-use mason_daemon::base_red_lift::spawn_lift;
+use mason_daemon::base_red_lift::{retesting, spawn_lift};
 use mason_daemon::suites::{family_hash, GREEN_KIND};
 use mason_daemon::Daemon;
 use std::path::{Path, PathBuf};
@@ -161,6 +161,13 @@ fn new_base(w: &W, msg: &str, change: &dyn Fn(&Path)) -> String {
         .to_string()
 }
 
+/// A base commit with the files of `tree`, on top of the base branch as it is now.
+fn base_of_tree(w: &W, tree: &str) -> String {
+    sh(&w.s.repo, &["commit-tree", tree, "-p", "origin/main", "-m", "side"])
+        .trim()
+        .to_string()
+}
+
 /// Record that a run of `scripts` listed the whole of it green on `commit`'s tree, as a run of
 /// the scripts its command picked does.
 fn listed_green(w: &W, commit: &str) {
@@ -299,4 +306,108 @@ echo "1..1"
     let tip = sh(&w.s.repo, &["rev-parse", "origin/main"]);
     spawn_lift(&w.d, pid(&w.d), tip.trim());
     wait_for_judged(&w, &[("integration", "s1336")]);
+}
+
+#[test]
+fn a_renewed_hold_is_not_lifted_by_an_earlier_lift_runs_green() {
+    let says = Says::new();
+    // `integration` prints what `post` says in a post-land or lift run.
+    let checks = CHECKS.replacen(
+        "echo \"1..1\"\n",
+        r#"if [ "$n" = integration ] && [ -f state.dir ]; then
+  d="$(cat state.dir)"
+  case "$(git rev-parse --abbrev-ref HEAD 2>/dev/null)" in mason/*) echo "1..1"; echo "ok 1 - other"; exit 0;; esac
+  cat "$d/post"; if grep -q '^not ok' "$d/post"; then exit 1; fi; exit 0
+fi
+echo "1..1"
+"#,
+        1,
+    );
+    says.set("post", "1..1\nnot ok 1 - s1336\n");
+    let toml = "mode = \"direct\"\nwindow = \"1s\"\nmax_size = 4\nverify = \"after\"\n\
+                [[tier]]\nname = \"batch\"\nsuites = [\"integration\"]\n";
+    let w = world_built(toml, &[("checks.sh", checks.as_str())]);
+    let land = |title: &str, file: (&str, &str)| {
+        let t = w.task(title, &[file]);
+        wait_for("it to land", 300, || w.landed(t));
+        wait_for("the hold", 300, || red_of(&w.d).is_some());
+        wait_for("the post-land run to be over", 300, || {
+            w.d.store.postland_pending().unwrap().is_empty()
+        });
+    };
+    land("breaks it", ("state.dir", says.path()));
+    // Bases of one tree, each on what has landed by then (the second takes the landing back).
+    let tree = sh(&w.s.repo, &["rev-parse", "origin/main^{tree}"]);
+    let lift = || {
+        let base = base_of_tree(&w, tree.trim());
+        spawn_lift(&w.d, pid(&w.d), &base);
+        wait_for("the lift run to be over", 300, || !retesting(&w.d, pid(&w.d)));
+    };
+    says.set("post", "1..1\nok 1 - s1336\n");
+    lift();
+    assert_eq!(red_of(&w.d), None);
+    // Another landing is held for another name.
+    says.set("post", "1..1\nnot ok 1 - s9\n");
+    land("another", ("one.more", "1"));
+    // Only the lifts of this test from here: the daemon's own look reads the local base branch.
+    sh(&w.s.repo, &["checkout", "-q", "--detach"]);
+    sh(&w.s.repo, &["branch", "-q", "-D", "main"]);
+    // It is red on the lift's base too, which only a run there can show.
+    lift();
+    assert_eq!(red_of(&w.d), named(&[("integration", "s9")]));
+}
+
+/// A lift run on a base lifts the hold; another landing is held, for `s1`, and a base with the
+/// same files is asked for: `s1` is run there. With `earlier_green`, the store already has a green of the
+/// base's tree under the name the named scripts run as, as a ledger re-run leaves.
+fn held_again_on_a_tree_already_run(earlier_green: bool) {
+    let says = Says::new();
+    let w = held_world(&says, &["s183", "s2"], &[], "\"scripts\"");
+    // Bases of one tree of its own, each on what has landed by then (the second takes the
+    // landing back).
+    let moved = new_base(&w, "moved on", &|_| {});
+    let tree = sh(&w.s.repo, &["rev-parse", &format!("{moved}^{{tree}}")]);
+    let lift = || {
+        let base = base_of_tree(&w, tree.trim());
+        spawn_lift(&w.d, pid(&w.d), &base);
+        wait_for("the lift run to be over", 300, || !retesting(&w.d, pid(&w.d)));
+    };
+    says.unset("red.s183");
+    says.unset("red.s2");
+    says.set("selected", "s183 s2");
+    lift();
+    assert_eq!(red_of(&w.d), None);
+    says.set("red.s1", "");
+    says.set("selected", "s1");
+    let t = w.task("another", &[("one.more", "1")]);
+    wait_for("it to land", 300, || w.landed(t));
+    wait_for("the new hold", 300, || {
+        red_of(&w.d) == named(&[("scripts", "s1")])
+    });
+    wait_for("the post-land run to be over", 300, || {
+        w.d.store.postland_pending().unwrap().is_empty()
+    });
+    // Only the lift of this test from here: the daemon's own look reads the local base branch.
+    sh(&w.s.repo, &["checkout", "-q", "--detach"]);
+    sh(&w.s.repo, &["branch", "-q", "-D", "main"]);
+    says.unset("red.s1");
+    says.set("named", "");
+    if earlier_green {
+        w.d.store
+            .put_evidence(tree.trim(), "scripts~ledger", 1, 1, 0, 1)
+            .unwrap();
+    }
+    lift();
+    assert_eq!(red_of(&w.d), None, "ran: {}", says.named());
+    assert!(says.named().lines().any(|l| l.trim() == "s1"));
+}
+
+#[test]
+fn a_hold_made_after_a_lift_runs_its_script_on_the_base_already_run() {
+    held_again_on_a_tree_already_run(false);
+}
+
+#[test]
+fn an_earlier_green_of_the_tree_does_not_stand_for_a_held_script() {
+    held_again_on_a_tree_already_run(true);
 }

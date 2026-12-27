@@ -5,6 +5,7 @@
 # fetch fails. The task's steps start and work from the last-known base (no step fails on the
 # fetch), it reaches landing and is held there; when the remote is back it lands.
 set -euo pipefail
+. "$(dirname "${BASH_SOURCE[0]}")/../lib/e2e.sh"
 cd "$(git rev-parse --show-toplevel)"
 root=$(mktemp -d /tmp/mason-s119.XXXXXX); daemon=""
 cleanup() {
@@ -57,7 +58,7 @@ TOML
 
 "$bin/masond" --port 0 --data-dir "$root/d" --config-dir "$root/c" --heartbeat-ms 100 --sweep-ms 3600000 2>>"$root/masond.log" &
 daemon=$!
-until m status >/dev/null 2>&1; do kill -0 "$daemon" || { echo "masond died" >&2; cat "$root/masond.log" >&2; exit 1; }; sleep 0.1; done
+daemon_wait "$daemon" "$root/masond.log" m status || { echo "masond died" >&2; exit 1; }
 
 # The remote goes away: every fetch and push now fails.
 mv "$root/origin.git" "$root/origin.gone"

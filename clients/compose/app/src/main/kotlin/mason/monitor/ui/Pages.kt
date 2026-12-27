@@ -887,7 +887,7 @@ internal fun LandingItems(model: MonitorModel, items: List<mason.v1.TaskLanding>
             }
             val hasSteps = !grp.header?.steps.isNullOrEmpty()
             if (hasSteps) {
-                grp.header?.let { LandingStepStrip(it, model.daemonNow()) }
+                grp.header?.let { key(model.landingFrom) { LandingStepStrip(it, model.daemonNow()) } }
                 grp.header?.let { mason.monitor.LandingSteps.nothingReported(it) }?.let { Text(it, style = theme.small(color = theme.muted), modifier = Modifier.testTag("batchheader:progress:${grp.batch}")) }
             } else batchStepBar(grp)?.let { StepBar(it, theme) }
             val why = grp.header?.severity_reason.orEmpty()
@@ -973,30 +973,6 @@ internal fun PlacementControl(model: MonitorModel, scope: PlacementScope, stacke
             },
             dismissButton = {
                 androidx.compose.material3.Button(onClick = { model.cancelPlacement() }) { Text("Cancel") }
-            },
-        )
-    }
-}
-
-/** The Land now button of the landing queue: owner devices only ([shown]), a one-line confirm, then the pending-command label until the queue changes. */
-@Composable
-internal fun LandNowButton(model: MonitorModel, target: LandNowTarget, shown: Boolean) {
-    if (!shown) return
-    val pending = model.landNowLabel(target)
-    androidx.compose.material3.OutlinedButton(
-        onClick = { model.askLandNow(target) },
-        enabled = pending == null,
-        modifier = Modifier.testTag("landnow:${target.pendingKey.first}"),
-    ) { Text(pending ?: "Land now") }
-    if (model.landNowAsk == target) {
-        androidx.compose.material3.AlertDialog(
-            onDismissRequest = { model.cancelLandNow() },
-            text = { Text(target.confirmText) },
-            confirmButton = {
-                androidx.compose.material3.Button(onClick = { model.confirmLandNow() }, modifier = Modifier.testTag("landnow-confirm")) { Text("Land now") }
-            },
-            dismissButton = {
-                androidx.compose.material3.Button(onClick = { model.cancelLandNow() }) { Text("Cancel") }
             },
         )
     }
@@ -1198,6 +1174,7 @@ fun SettingsPage(model: MonitorModel) {
                 else RemotePlacementBody(r, s.project, { model.changeGlobalMode(it) }, { model.changeProjectMode(it) })
             }
             Section("Work in progress") { InFlightBody(model, s.inFlight) }
+            Section("Test groups") { TestGroupsBody(model, s) }
         }
         Section("Approvals") {
             LaunchedEffect(model) { model.refreshStandingApprovals() }

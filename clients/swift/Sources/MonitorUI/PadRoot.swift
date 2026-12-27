@@ -22,6 +22,7 @@ public struct PadRootView: View {
         Group {
             if model.header == nil { StartView(model: model) } else { split }
         }
+        .rootDialogs(model)
         .environment(\.theme, theme)
         .environment(\.features, .iPad)
         .foregroundStyle(theme.text)
@@ -56,28 +57,31 @@ public struct PadRootView: View {
         return VStack(spacing: 0) {
             TopBar(model: model)
             Divider()
-            BannersView(model: model, windowHeight: windowHeight)
-            NavigationSplitView(columnVisibility: $visibility) {
-                SidebarPane(model: model, width: nil)
-                    .navigationSplitViewColumnWidth(
-                        min: CGFloat(MasonTokens.sizeSidebarWidthMin) * CGFloat(MonitorModel.sidebarFactor(scale: model.textScale)),
-                        ideal: CGFloat(column), max: CGFloat(max(column, 1)))
-            } detail: {
-                NavigationStack {
-                    MainPane(model: model)
-                        .toolbar {
-                            if portrait {
-                                ToolbarItem(placement: .navigation) {
-                                    Button {
-                                        visibility = visibility == .detailOnly ? .all : .detailOnly
-                                    } label: { Image(systemName: "sidebar.left") }
-                                        .accessibilityLabel("Sidebar")
+            VStack(spacing: 0) {
+                BannersView(model: model, windowHeight: windowHeight)
+                NavigationSplitView(columnVisibility: $visibility) {
+                    SidebarPane(model: model, width: nil)
+                        .navigationSplitViewColumnWidth(
+                            min: CGFloat(MasonTokens.sizeSidebarWidthMin) * CGFloat(MonitorModel.sidebarFactor(scale: model.textScale)),
+                            ideal: CGFloat(column), max: CGFloat(max(column, 1)))
+                } detail: {
+                    NavigationStack {
+                        MainPane(model: model)
+                            .toolbar {
+                                if portrait {
+                                    ToolbarItem(placement: .navigation) {
+                                        Button {
+                                            visibility = visibility == .detailOnly ? .all : .detailOnly
+                                        } label: { Image(systemName: "sidebar.left") }
+                                            .accessibilityLabel("Sidebar")
+                                    }
                                 }
                             }
-                        }
+                    }
                 }
+                .navigationSplitViewStyle(.balanced)
             }
-            .navigationSplitViewStyle(.balanced)
+            .bannerMotion(model) { BannerMotionKey(model.notificationRows()) }
         }
         .background(shortcuts)
         .onGeometryChange(for: CGSize.self) { $0.size } action: { size = $0; windowHeight = $0.height }

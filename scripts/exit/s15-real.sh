@@ -18,6 +18,7 @@
 # (rerun, then bisection over real candidate refs or pull requests).
 # Afterwards `mason landing`, the pull requests and the remote branches are shown.
 set -euo pipefail
+. "$(dirname "${BASH_SOURCE[0]}")/../lib/e2e.sh"
 : "${MASON_REAL_REPO:?name the scratch repository, owner/name}"
 [ "${MASON_REAL_APPROVED:-}" = yes ] || { echo "refusing: set MASON_REAL_APPROVED=yes once you approve running this against $MASON_REAL_REPO" >&2; exit 2; }
 : "${GH_TOKEN:?a token for the scratch repository}"
@@ -104,7 +105,7 @@ TOML
   "$bin/mason" --data-dir "$root/d" --config-dir "$root/c" doctor || true
   "$bin/masond" --port 0 --data-dir "$root/d" --config-dir "$root/c" --heartbeat-ms 100 --sweep-ms 3600000 2>>"$root/masond.log" &
   daemon=$!
-  until m status >/dev/null 2>&1; do kill -0 "$daemon" || { cat "$root/masond.log" >&2; exit 1; }; sleep 0.2; done
+  daemon_wait "$daemon" "$root/masond.log" m status || exit 1
   m task add "clean change" --explored --body "Add a file." >/dev/null
   m task add "culprit" --explored --body "Add a file and break the workflow." >/dev/null
   end=$((SECONDS + 1800))

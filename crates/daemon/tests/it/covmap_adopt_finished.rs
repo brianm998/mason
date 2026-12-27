@@ -149,3 +149,43 @@ fn a_map_run_that_cannot_be_collected_is_given_up_and_a_fresh_run_starts_at_the_
     .unwrap();
     assert_eq!(m.test_count(), 1);
 }
+
+#[test]
+fn a_base_that_moves_while_the_map_waits_keeps_its_wait_and_the_run_takes_the_new_tip() {
+    let w = world(false);
+    let s = &w.scratch;
+    let root = s.root.path();
+    // No run is left going: a fresh one queues for the only unit.
+    fs::remove_file(&w.record).unwrap();
+    fs::write(w.dir.join("request"), "requested\n").unwrap();
+    let held = crate::gha_hop::hold(&w.daemon, "gha", 901);
+    let (daemon, dir) = (w.daemon.clone(), w.dir.clone());
+    let pass = std::thread::spawn(move || covmap::pass_in(&daemon, dir));
+    wait_for("the map queued for a runner", 60, || {
+        covmap::load_state(&w.dir).waiting_since > 0
+    });
+    let since = covmap::load_state(&w.dir).waiting_since;
+    s.push_files(&[("later.txt", "x\n")], "a landing");
+    sh(&s.repo, &["fetch", "-q", "origin"]);
+    let moved = sh(&s.repo, &["rev-parse", "origin/main"]).trim().to_owned();
+    assert_ne!(moved, w.tip);
+    artifact(&root.join("run-artifact.zip"), &moved, 1);
+    assert_eq!(covmap::load_state(&w.dir).waiting_since, since);
+    assert_eq!(w.daemon.broker.runners().waiting, 1);
+    drop(held);
+    pass.join().unwrap();
+    let dispatch = fs::read_to_string(root.join("dispatch.log")).unwrap();
+    assert!(
+        dispatch.contains(&format!("covmap-{}", &moved[..12])),
+        "{dispatch}"
+    );
+    assert!(
+        !dispatch.contains(&format!("covmap-{}", &w.tip[..12])),
+        "{dispatch}"
+    );
+    covmap::accept(
+        &fs::read_to_string(covmap::file_in(&w.dir)).unwrap(),
+        &moved,
+    )
+    .unwrap();
+}

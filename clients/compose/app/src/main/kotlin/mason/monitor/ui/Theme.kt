@@ -54,6 +54,7 @@ class Theme(val dark: Boolean, val scale: Double) {
         mason.monitor.CiCardTone.GREEN -> ciGreen
         mason.monitor.CiCardTone.RUNNING, mason.monitor.CiCardTone.RERUNNING -> ciRunning
         mason.monitor.CiCardTone.RED -> ciRed
+        mason.monitor.CiCardTone.WARN -> slow
         mason.monitor.CiCardTone.UNKNOWN, mason.monitor.CiCardTone.NONE -> ciMuted
     }
     val border get() = c(T.colorLightBorder, T.colorDarkBorder)
