@@ -914,7 +914,7 @@ mod report_time {
         let seen = "mason-world-hung 600000 a::b killed after 600 s\n\
                     mason-world-hung-detail a::b waiting for: the host to be stopped\n\
                     mason-world-hung-detail other::t not in a wait\n";
-        let r = parse(ParserKind::CargoTest, seen, &suite()).unwrap();
+        let r = parse(ParserKind::Regex, seen, &suite()).unwrap();
         let Status::Fail(why) = &r.cases[0].status else {
             panic!("{:?}", r.cases)
         };
