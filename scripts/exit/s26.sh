@@ -16,16 +16,13 @@
 #  4. `mason remove --yes` takes it out again and leaves the tracker's tasks.
 # A real install timed against the 10-minute target is s26-manual.sh (not run here).
 set -euo pipefail
+. "$(dirname "${BASH_SOURCE[0]}")/../lib/e2e.sh"
 cd "$(git rev-parse --show-toplevel)"
 root=$(mktemp -d /tmp/mason-s26.XXXXXX); daemon=""
 stop_daemon() {
   if [ -n "$daemon" ]; then kill -9 "$daemon" 2>/dev/null || true; wait "$daemon" 2>/dev/null || true; fi
   daemon=""
-  for f in "$root"/*/d/h/*/host.kv; do
-    [ -e "$f" ] || continue
-    hp=$(sed -n "s/^host_pid=//p" "$f"); cp=$(sed -n "s/^child_pid=//p" "$f")
-    if [ -n "$hp" ] && ps -o command= -p "$hp" 2>/dev/null | grep -qF "step-host --dir $(dirname "$f")"; then kill -9 "-$cp" 2>/dev/null || true; kill -9 "$hp" 2>/dev/null || true; fi
-  done
+  for f in "$root"/*/d; do e2e_reap_hosts "$f"; done
 }
 cleanup() { stop_daemon; rm -rf "$root"; }
 trap cleanup EXIT
@@ -102,10 +99,7 @@ mk_sample() {  # LANG
       printf '[package]\nname = "sample"\nversion = "0.1.0"\nedition = "2021"\n' > "$d/Cargo.toml"
       printf 'pub fn add(a: i32, b: i32) -> i32 { a + b }\n\n#[cfg(test)]\nmod tests {\n    #[test]\n    fn adds() { assert_eq!(super::add(1, 2), 3); }\n}\n' > "$d/src/lib.rs"
       printf 'target/\nCargo.lock\n' > "$d/.gitignore" ;;
-    python)
-      printf 'def add(a, b):\n    return a + b\n' > "$d/calc.py"
-      printf 'import unittest\nimport calc\n\nclass CalcTests(unittest.TestCase):\n    def test_add(self):\n        self.assertEqual(calc.add(1, 2), 3)\n\nif __name__ == "__main__":\n    unittest.main()\n' > "$d/test_calc.py"
-      printf '' > "$d/requirements.txt"; printf '__pycache__/\n' > "$d/.gitignore" ;;
+    python) e2e_sample_python "$d" ;;
     swift)
       mkdir -p "$d/Sources/Sample" "$d/Tests/SampleTests"
       printf '// swift-tools-version:5.5\nimport PackageDescription\nlet package = Package(\n    name: "Sample",\n    targets: [\n        .target(name: "Sample"),\n        .testTarget(name: "SampleTests", dependencies: ["Sample"]),\n    ]\n)\n' > "$d/Package.swift"
@@ -130,7 +124,7 @@ for l in $langs; do mk_sample "$l"; done
 pair() {  # N LANG TEMPLATE
   n=$1; lang=$2; t=$3; p="$root/q$1"; daemon=""
   LOG="$p/masond.log"
-  trap 'if [ -n "$daemon" ]; then kill -9 "$daemon" 2>/dev/null || true; wait "$daemon" 2>/dev/null || true; fi; for f in "$p"/d/h/*/host.kv; do [ -e "$f" ] || continue; hp=$(sed -n "s/^host_pid=//p" "$f"); cp=$(sed -n "s/^child_pid=//p" "$f"); if [ -n "$hp" ] && ps -o command= -p "$hp" 2>/dev/null | grep -qF "step-host --dir $(dirname "$f")"; then kill -9 "-$cp" 2>/dev/null || true; kill -9 "$hp" 2>/dev/null || true; fi; done' EXIT
+  trap 'if [ -n "$daemon" ]; then kill -9 "$daemon" 2>/dev/null || true; wait "$daemon" 2>/dev/null || true; fi; e2e_reap_hosts "$p/d"' EXIT
   mkdir -p "$p"
   cp -R "$samples/$lang" "$p/repo"
   git init -q --bare -b main "$p/origin.git"
@@ -139,13 +133,7 @@ pair() {  # N LANG TEMPLATE
   git -C "$p/repo" remote add origin "$p/origin.git"; git -C "$p/repo" push -q origin main
   m() { (cd "$p/repo" && "$bin/mason" --data-dir "$p/d" --config-dir "$p/c" "$@"); }
   # The agent's script: change the repository, submit; approve any review.
-  cat > "$p/agent.sh" <<SH
-printf 'MASON landed this task.\n' > MASON-WORKS.md
-git add -A; git -c user.name=t -c user.email=t@t commit -qm "prove MASON works"
-SH
-  turn='[{"sh": "sh '"$p"'/agent.sh"}, {"call": {"tool": "submit_change", "args": {"summary": "added the file", "head": "$HEAD"}}}]'
-  rev='[{"call": {"tool": "submit_review", "args": {"verdict": "approve", "summary": "fine"}}}]'
-  echo '{"steps": {"develop": ['"$turn,$turn,$turn"'], "review": ['"$rev,$rev,$rev"']}}' > "$p/script.json"
+  e2e_fake_agent "$p"
 
   out=$(m init --workflow "$t" --yes --no-prove --landing direct --agent-bin "$bin/fake-claude" --id sample 2>&1) || { echo "$out" >&2; fail "init failed for $t on $lang"; }
   grep -qF 'This is only a starting point. You can change anything, any time, in the monitor or in `.mason/`.' <<< "$out" || fail "the starting-point sentence is missing ($t, $lang)"
@@ -156,32 +144,22 @@ SH
   git -C "$p/repo" show mason/setup:AGENTS.md | grep -q 'explored: true' || fail "no Filing notes on the setup branch"
   [ ! -e "$p/repo/.mason" ] || fail "init touched the working tree"
   # The owner reviews and merges the branch, pushes it, and goes back to their own work.
-  git -C "$p/repo" merge -q --ff-only mason/setup
-  git -C "$p/repo" push -q origin main
-  git -C "$p/repo" checkout -q -b owner-work
-  printf '\n[agent_env]\nFAKE_CLAUDE_SCRIPT = "%s/script.json"\n' "$p" >> "$p/c/projects/sample.toml"
+  e2e_merge_setup "$p/repo" "$p/c/projects/sample.toml" "$p/script.json"
   if m doctor 2>&1 | grep -q '^FAIL' ; then m doctor | grep '^FAIL' >&2; fail "doctor reports failures for $t on $lang"; fi
 
   "$bin/masond" --port 0 --data-dir "$p/d" --config-dir "$p/c" --heartbeat-ms 100 --sweep-ms 3600000 --max-concurrent 2 2>>"$LOG" &
   daemon=$!
-  until m status >/dev/null 2>&1; do kill -0 "$daemon" 2>/dev/null || fail "masond did not start"; sleep 0.1; done
-  out=$(m init --prove-only --id sample 2>&1) || { echo "$out" >&2; fail "the proof task was not filed ($t, $lang)"; }
-  id=$(echo "$out" | sed -n 's/.*Filed task #\([0-9]*\).*/\1/p')
-  [ -n "$id" ] || fail "no task id in: $out"
-  end=$((SECONDS + 240)); state=""
-  until [ "$state" = landed ]; do
-    state=$(m task show "$id" --json 2>/dev/null | sed -n 's/^  "state": "\(.*\)",$/\1/p')
-    [ "$state" != failed ] || { m task show "$id" >&2; fail "the task failed ($t, $lang)"; }
-    [ $SECONDS -lt $end ] || { m task show "$id" >&2; fail "timed out; task is $state ($t, $lang)"; }
-    # The human-gated workflow waits for the owner twice: approve, as the owner would.
-    if [ "$t" = human-gated ]; then
-      # Approval is refused until the task reaches the gate; that refusal is expected, any other is not.
-      if ! out=$(m task approve "$id" 2>&1); then
-        case "$out" in *"not waiting for approval"*|*"is not in a step"*) ;; *) echo "$out" >&2; fail "approve failed unexpectedly ($t, $lang)";; esac
-      fi
-    fi
-    sleep 0.5
-  done
+  daemon_wait "$daemon" "$root/masond.log" m status || fail "masond did not start"
+  # The human-gated workflow waits for the owner twice: approve, as the owner would. Approval is
+  # refused until the task reaches the gate; that refusal is expected, any other is not.
+  approve() {
+    local out
+    out=$(m task approve "$1" 2>&1) && return 0
+    case "$out" in *"not waiting for approval"*|*"is not in a step"*) return 0 ;; *) echo "$out" >&2; return 1 ;; esac
+  }
+  hook=""; [ "$t" != human-gated ] || hook=approve
+  e2e_prove_landed sample 240 $hook || fail "the proof task did not land ($t, $lang)"
+  id=$E2E_TASK
   git -C "$p/origin.git" show main:MASON-WORKS.md | grep -qx 'MASON landed this task.' || fail "the landed change is not on origin/main ($t, $lang)"
   echo "  $t on $lang: init, merge, task #$id landed"
 

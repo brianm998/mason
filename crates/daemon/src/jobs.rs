@@ -3952,6 +3952,74 @@ impl TestChecks {
                 };
                 let before = suite.command.clone();
                 let mut split_kept = false;
+                // The project's test groups: a develop check runs the picked tests of a `develop`
+                // group, those the change adds or edits, those named and those red for the task.
+                // A diagnostic run is asked for by name and is not filtered.
+                let mut left_some = false;
+                let groups_apply = !diag
+                    && suite
+                        .dev_command
+                        .as_deref()
+                        .is_some_and(crate::scope::wants_tests)
+                    && crate::test_groups::groups_of(&self.slots.d, &self.project).is_some();
+                let group_filter = |n: crate::scope::Narrow, suite: &mason_testing::Suite| {
+                    let crate::scope::Narrow::Targets(picked) = &n else {
+                        return (n, None);
+                    };
+                    let pkgs = groups_apply
+                        .then(|| crate::group_run::packages_of(&self.wt))
+                        .flatten();
+                    let Some(pkgs) = pkgs else {
+                        return (n, None);
+                    };
+                    let known = crate::filtercheck::universe(&self.wt).tests;
+                    let mut forced = crate::group_run::changed_tests(&self.wt, &dev.base_ref);
+                    forced.extend(red.iter().flatten().cloned());
+                    forced.extend(
+                        self.slots
+                            .d
+                            .store
+                            .task_step_reds(self.task)
+                            .unwrap_or_default()
+                            .into_iter()
+                            .flat_map(|(_, names)| names),
+                    );
+                    forced.extend(
+                        known
+                            .iter()
+                            .filter(|k| orig_scope.tests.iter().any(|f| k.full.contains(f)))
+                            .map(|k| k.full.clone()),
+                    );
+                    let mut suites = vec![suite.name.clone()];
+                    // A light check suite's tests are mostly timed under the whole suite.
+                    if suite.check.is_some() {
+                        suites.push(crate::suites::CARGO_SUITE.to_string());
+                    }
+                    let plan = crate::group_run::Plan {
+                        d: &self.slots.d,
+                        project: &self.project,
+                        suites,
+                        step: mason_core::test_groups::Step::Develop,
+                        forced,
+                        credited: Default::default(),
+                    };
+                    let f = crate::group_run::apply(&plan, &pkgs, &known, picked);
+                    if f.left.is_empty() {
+                        return (n, None);
+                    }
+                    (crate::scope::Narrow::Targets(f.lines.clone()), Some(f))
+                };
+                // A list too long to pass leaves nothing out; the pick itself still stands.
+                let grouped = |n: crate::scope::Narrow, suite: &mason_testing::Suite, dc: &str| {
+                    let (filtered, f) = group_filter(n.clone(), suite);
+                    if f.is_some()
+                        && crate::scope::expand(dc, &filtered, false).len()
+                            > crate::suites::NARROWED_COMMAND_MAX_BYTES
+                    {
+                        return (n, None);
+                    }
+                    (filtered, f)
+                };
                 // What a changed path can be named in: the commands that run and build the suite.
                 let named = [
                     Some(suite.command.as_str()),
@@ -3994,12 +4062,22 @@ impl TestChecks {
                                 .map(|n| shell_word(n))
                                 .collect::<Vec<_>>()
                                 .join(" ");
-                            suite.command = both_commands(
-                                &t.replace("{tests}", &tests),
-                                &crate::scope::expand(&dc, &pk, false),
-                            );
-                            if let Some(db) = &suite.dev_build {
-                                suite.build = Some(crate::scope::expand(db, &pk, true));
+                            let (pk, f) = grouped(pk, &suite, &dc);
+                            if let Some(f) = &f {
+                                left_some = true;
+                                narrowed.push(format!("{name}: {}", f.note()));
+                            }
+                            // Nothing of the change's pick is left: the reds run by name.
+                            if f.is_some_and(|f| f.nothing()) {
+                                suite.command = t.replace("{tests}", &tests);
+                            } else {
+                                suite.command = both_commands(
+                                    &t.replace("{tests}", &tests),
+                                    &crate::scope::expand(&dc, &pk, false),
+                                );
+                                if let Some(db) = &suite.dev_build {
+                                    suite.build = Some(crate::scope::expand(db, &pk, true));
+                                }
                             }
                             auto_narrowed = true;
                         } else if from_green.is_some()
@@ -4021,6 +4099,7 @@ impl TestChecks {
                         }
                     }
                 } else if !scope.is_empty() {
+                    let mut groups_said: Option<crate::group_run::Filtered> = None;
                     let mut narrow = |scope: &CheckScope,
                                       tests_mode: bool|
                      -> Result<crate::scope::Narrow, String> {
@@ -4043,10 +4122,22 @@ impl TestChecks {
                         } else {
                             Err("no change to narrow by".to_string())
                         };
+                        // Only the change's own pick is filtered: named packages run whole.
+                        let changed = changed.map(|n| match suite.dev_command.as_deref() {
+                            Some(dc) if tests_mode => {
+                                let (n, f) = grouped(n, &suite, dc);
+                                if let Some(f) = f {
+                                    groups_said = Some(f);
+                                }
+                                n
+                            }
+                            _ => n,
+                        });
                         if scope.packages.is_empty() {
                             return changed;
                         }
-                        // Packages the agent names run whole, beside what the change affects.
+                        // Packages the agent names run beside what the change affects: whole, but
+                        // only their unit targets in a `unit` check (#3855).
                         if !tests_mode {
                             return Ok(Narrow::Packages(scope.packages.clone()));
                         }
@@ -4054,8 +4145,10 @@ impl TestChecks {
                             Ok(Narrow::Targets(t)) => t,
                             _ => vec![],
                         };
-                        for p in &scope.packages {
-                            let own = format!("-p {p}");
+                        let pkgs = (kind == Some("unit"))
+                            .then(|| workspace_targets(&self.wt))
+                            .flatten();
+                        for own in named_package_groups(pkgs.as_deref(), &scope.packages) {
                             if !groups.contains(&own) {
                                 groups.push(own);
                             }
@@ -4095,6 +4188,19 @@ impl TestChecks {
                     ) {
                         match narrow(scope, crate::scope::wants_tests(&dc)) {
                             Ok(n) => {
+                                if let Some(f) = &groups_said {
+                                    left_some = true;
+                                    narrowed.push(format!("{name}: {}", f.note()));
+                                }
+                                // Every picked test is left out: not run, which is neither a
+                                // pass of them nor a failure.
+                                if matches!(&n, crate::scope::Narrow::Targets(t) if t.is_empty()) {
+                                    lines.push(format!(
+                                        "{name}: not run, nothing in this step's groups; {}",
+                                        groups_said.as_ref().map_or_else(String::new, |f| f.note())
+                                    ));
+                                    continue;
+                                }
                                 suite.command = crate::scope::expand(&dc, &n, false);
                                 // A pick with name filters splits too when its recorded time is
                                 // long (#1278).
@@ -4127,7 +4233,13 @@ impl TestChecks {
                                 if let Some(db) = &suite.dev_build {
                                     suite.build = Some(crate::scope::expand(db, &n, true));
                                 }
-                                narrowed.push(format!("{name}: {}", n.describe()));
+                                narrowed.push(match &n {
+                                    // The groups' lines name every test they leave out.
+                                    crate::scope::Narrow::Targets(t) if left_some => {
+                                        format!("{name}: {} test groups of your change", t.len())
+                                    }
+                                    n => format!("{name}: {}", n.describe()),
+                                });
                                 // How a directory target's modules were picked (#656).
                                 if kind.is_none() && crate::scope::wants_tests(&dc) {
                                     if let Some((_, notes)) = kept.as_deref().and_then(|p| {
@@ -4322,7 +4434,6 @@ impl TestChecks {
                                 )
                             };
                             self.phase(mason_core::checks::CheckPhase::Building);
-                            self.phase(mason_core::checks::CheckPhase::Building);
                             let grant = grant_of(lease);
                             let began = Instant::now();
                             let bpr = self.build_progress(&name);
@@ -4411,6 +4522,12 @@ impl TestChecks {
                     ),
                     &suite,
                 ));
+                // Under test groups a local run's passes are kept for the testing step, when the
+                // worktree is the same before and after it.
+                let tree_before = (!diag
+                    && crate::test_groups::groups_of(&self.slots.d, &self.project).is_some())
+                .then(|| crate::greenreuse::worktree_tree(&self.wt))
+                .flatten();
                 // The quick suites of a develop check that go to GitHub are one run (#3266).
                 let mut bundled: Option<Result<crate::hostedcheck::CheckOutcome, String>> = None;
                 if develop_check
@@ -4782,6 +4899,26 @@ impl TestChecks {
                             !ran_narrowed,
                             &self.wt,
                         );
+                        if let Some(tree) = tree_before.filter(|t| {
+                            host == "local"
+                                && !o.timed_out
+                                && crate::greenreuse::worktree_tree(&self.wt).as_ref() == Some(t)
+                        }) {
+                            crate::suites::record_develop_passes(
+                                &self.slots.d.store,
+                                &self.project,
+                                &def,
+                                &suite,
+                                self.task,
+                                &tree,
+                                &o.id,
+                                o.passed,
+                                &text,
+                                &rspec.env,
+                                &known,
+                                &self.wt,
+                            );
+                        }
                     }
                 }
                 match &res {
@@ -4789,9 +4926,12 @@ impl TestChecks {
                         // A pass over what changed since the green (or over the branch's whole
                         // selection) is a green of the whole tree; a re-run after a red with no
                         // green behind it is not (#1283).
-                        if let (true, Some(now)) =
-                            (use_greens && record && check_mine.is_none(), &now_tree)
-                        {
+                        // The test step reuses the gate's green of a suite, so a gate run
+                        // that left tests out records none.
+                        if let (true, Some(now)) = (
+                            use_greens && record && check_mine.is_none() && !(gating && left_some),
+                            &now_tree,
+                        ) {
                             if from_green.is_some() || red.is_none() {
                                 greens.insert(
                                     name.clone(),
@@ -5030,10 +5170,10 @@ impl TestChecks {
                 .or_else(|| e.early.take())
                 .or_else(|| lints.iter_mut().find_map(|l| l.early.take()))
             {
-                return r;
+                return self.answer_early(r);
             }
             if c.restart || e.restart || lints.iter().any(|l| l.restart) {
-                return self.run_suites_as(dev_in, scope, light, kind);
+                return self.run_suites_as(dev_in, orig_scope, light, kind);
             }
             let again = e.again.is_some().then(|| {
                 part(
@@ -5051,20 +5191,20 @@ impl TestChecks {
             outs.extend(lints);
             if let Some(mut a) = again {
                 if let Some(r) = a.early.take() {
-                    return r;
+                    return self.answer_early(r);
                 }
                 if a.restart {
-                    return self.run_suites_as(dev_in, scope, light, kind);
+                    return self.run_suites_as(dev_in, orig_scope, light, kind);
                 }
                 outs.push(a);
             }
         } else {
             let mut o = part(Which::All, false, true, (false, vec![]), None);
             if let Some(r) = o.early.take() {
-                return r;
+                return self.answer_early(r);
             }
             if o.restart {
-                return self.run_suites_as(dev_in, scope, light, kind);
+                return self.run_suites_as(dev_in, orig_scope, light, kind);
             }
             outs.push(o);
         }
@@ -5245,6 +5385,47 @@ mod last_red_tests {
         save_last_red(d.path(), 1, 2, None);
         assert_eq!(load_last_red(d.path(), 1, 2), None);
     }
+}
+
+/// The workspace's packages and their targets in `wt`; `None` when cargo cannot say.
+fn workspace_targets(wt: &std::path::Path) -> Option<Vec<crate::affected::Pkg>> {
+    let out = std::process::Command::new("cargo")
+        .args([
+            "metadata",
+            "--no-deps",
+            "--format-version",
+            "1",
+            "--offline",
+        ])
+        .current_dir(wt)
+        .output()
+        .ok()
+        .filter(|o| o.status.success())?;
+    let meta = serde_json::from_slice(&out.stdout).ok()?;
+    crate::affected::packages(&meta, &std::fs::canonicalize(wt).ok()?)
+}
+
+/// The `cargo test` argument groups for the packages a check names. `unit_pkgs` is given for a
+/// `unit` check: each package then runs its unit targets only (`--lib`, or `--bins` without a
+/// library), since a plain `-p` also runs integration and doc tests. A package with neither, or
+/// one the list does not have, stays whole.
+fn named_package_groups(
+    unit_pkgs: Option<&[crate::affected::Pkg]>,
+    names: &[String],
+) -> Vec<String> {
+    names
+        .iter()
+        .flat_map(|name| {
+            let unit = unit_pkgs.map_or_else(Vec::new, |pkgs| {
+                crate::affected::own_unit_groups(pkgs, std::slice::from_ref(name), &[])
+            });
+            if unit.is_empty() {
+                vec![format!("-p {name}")]
+            } else {
+                unit
+            }
+        })
+        .collect()
 }
 
 /// What a check asked to run, in words: "full", "changed packages", "2 packages", "tests: a, b".
@@ -5499,23 +5680,30 @@ impl TestChecks {
         if !self.slots.watch.ended(gen) {
             return None;
         }
-        self.slots.take_agent_slot_back();
         Some(CheckRun::Done {
             passed: false,
             summary: crate::earlyred::ENDED.into(),
         })
     }
 
-    /// The "Not run: skipped by the owner" answer when `suite` is skipped now, with the agent's
-    /// slot given back as at the end of a check.
+    /// The "Not run: skipped by the owner" answer when `suite` is skipped now.
     fn skipped_run(&self, suite: &str) -> Option<CheckRun> {
         let step = self.slots.test_step.as_deref()?;
         let debt = crate::suites::skip_for(&self.slots.d, TaskId(self.task), suite, step)?;
-        self.slots.take_agent_slot_back();
         Some(CheckRun::Done {
             passed: true,
             summary: not_run_skipped(debt, true, "The skip arrived while the check ran."),
         })
+    }
+
+    /// The answer of a check whose parts ended early, with the agent's slot taken back first as
+    /// at the end of a check. Called once, after the lanes have joined: a lane that queued for
+    /// the slot itself would queue beside the others. A step that is over takes none.
+    fn answer_early(&self, r: CheckRun) -> CheckRun {
+        if !matches!(&r, CheckRun::Done { summary, .. } if summary == STEP_OVER) {
+            self.slots.take_agent_slot_back();
+        }
+        r
     }
 
     /// Conflict markers the agent's work adds to the base, as a failed check. Read from the
@@ -6572,8 +6760,17 @@ impl CheckSlots {
         // keeps a new admission from taking it.
         self.d.set_parked(self.task, false);
         self.d.admit();
-        // Many agents returning together take their slots a few at a time (#1526).
-        self.d.pace_resume(self.task, &|| true);
+        // Many agents returning together take their slots a few at a time (#1526). The wait
+        // ends with the step, a newer check of the task or the daemon.
+        self.d.pace_resume(self.task, &|| {
+            !self.d.is_shutting_down()
+                && superseded_now().is_none()
+                && self
+                    .d
+                    .world()
+                    .map(|w| w.open_run(self.task) == Some(self.run))
+                    .unwrap_or(true)
+        });
         let needs = crate::sched::needs_of(&self.agent_uses, Some(&self.account));
         if let Ok(l) = self.acquire(needs, &self.step, false, None, None, false) {
             *self.lease.lock().unwrap_or_else(|e| e.into_inner()) = Some(l);
@@ -7103,6 +7300,7 @@ fn weakening_check(c: &Ctx, s: &crate::config::SelfCfg, note_file: PathBuf) -> W
                 &change.files,
                 &change.diff,
                 head,
+                &change.range,
                 model.as_deref(),
             );
             if let crate::trustreview::Judged::Approved(r) = &judged {
@@ -7612,6 +7810,7 @@ fn agent_job(c: &Ctx) {
         StepKind::TrustReview => "triage",
         StepKind::Critique => "critique",
         StepKind::Steps | StepKind::PipelineReview => "chat",
+        StepKind::LandingFix => "chat",
         StepKind::Refine => "refine",
         StepKind::Judge => "judge",
         StepKind::Challenge => "challenge",
@@ -7734,6 +7933,7 @@ fn agent_job(c: &Ctx) {
             | StepKind::NewProjectPlan
             | StepKind::OwnerActionHelp
             | StepKind::OwnerHelp
+            | StepKind::LandingFix
             | StepKind::PipelineReview => String::new(),
         }
     };
@@ -8735,6 +8935,17 @@ fn run_session(c: &Ctx, input: &SessionInput, dir: &Path) -> Option<Session> {
         return None;
     };
     record_usage(c, &spec, &report);
+    // A lost host whose work was accepted is not replaced, so what it left running is
+    // stopped here.
+    if report.after_accept.is_some() {
+        let root = c.d.cfg.hosts_dir();
+        for id in mason_adapters::hosted::lost_invocations(&root, &session_key(c)) {
+            mason_step_host::registry::reap_dir_by(
+                &root.join(id),
+                "daemon: reaping a lost host whose work was accepted",
+            );
+        }
+    }
 
     // The retry ladder: a step that ended with no result, or whose agent
     // crashed, is tried again from a fresh session on the next model up. Not
@@ -9078,7 +9289,29 @@ fn settle_holds(
             report = runner.resume(report, hold_note(), spec.clone(), contract);
         }
     }
-    crate::holds::session_ended(&c.d, &c.project.account, c.task.0, false);
+    let account = &c.project.account;
+    // The work was accepted, so there is nothing to wait for; a limit or an outage the
+    // session ran into after that still holds the account.
+    if let Some(end) = &report.after_accept {
+        tracing::warn!(
+            task = c.task.0,
+            run = c.run.0,
+            "accepted, though the session then ended badly: {}",
+            end.how
+        );
+        if !c.alt {
+            let said = format!("accepted; afterwards {}", end.how);
+            c.d.progress_report(c.run, |p, now| p.set_message(&said, now));
+        }
+    }
+    let held = report.hold();
+    if let Some(reason) = held {
+        if let Some(u) = &report.usage {
+            crate::usage::record_snapshot(&c.d, account, u);
+        }
+        crate::holds::observe_end(&c.d, account, c.task.0, reason);
+    }
+    crate::holds::session_ended(&c.d, account, c.task.0, held.is_some());
     Some(report)
 }
 
@@ -11239,6 +11472,40 @@ pub fn cleanup(d: &Arc<Daemon>, task: TaskId, delete_branch: bool) {
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn named_packages_run_only_their_unit_targets_in_a_unit_check() {
+        let pkg = |name: &str, lib: Option<&str>, bins: &[&str]| crate::affected::Pkg {
+            name: name.into(),
+            dir: format!("crates/{name}"),
+            deps: vec![],
+            lib: lib.map(String::from),
+            bins: bins.iter().map(|b| b.to_string()).collect(),
+            tests: vec![],
+        };
+        let pkgs = [
+            pkg("both", Some("both"), &["both"]),
+            pkg("tool", None, &["tool"]),
+            pkg("only-tests", None, &[]),
+        ];
+        let names: Vec<String> = ["tool", "both", "only-tests", "unknown"]
+            .map(String::from)
+            .into();
+        assert_eq!(
+            super::named_package_groups(Some(&pkgs), &names),
+            [
+                "-p tool --bins",
+                "-p both --lib",
+                "-p only-tests",
+                "-p unknown"
+            ]
+        );
+        // Any other check runs a named package whole.
+        assert_eq!(
+            super::named_package_groups(None, &names),
+            ["-p tool", "-p both", "-p only-tests", "-p unknown"]
+        );
+    }
+
     #[test]
     fn a_definition_model_of_the_preferred_provider_is_dropped_on_another_providers_account() {
         use mason_definition::layers::{Attr, Resolved, Source};

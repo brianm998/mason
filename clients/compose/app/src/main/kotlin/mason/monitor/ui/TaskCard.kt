@@ -2,6 +2,8 @@
 package mason.monitor.ui
 
 import androidx.compose.animation.animateColorAsState
+import androidx.compose.animation.core.FiniteAnimationSpec
+import androidx.compose.animation.core.SnapSpec
 import androidx.compose.foundation.background
 import androidx.compose.foundation.border
 import androidx.compose.foundation.clickable
@@ -36,6 +38,9 @@ import kotlinx.coroutines.delay
 import mason.monitor.*
 import mason.v1.GraphNode
 
+/** The graph's hold on a card's box while its size changes (#3766): [box] sizes it, [fade] is for its lines. */
+internal class CardResize(val box: Modifier, val fade: FiniteAnimationSpec<Float>)
+
 /**
  * Task #2217 (mirror of the Swift `TaskCard`, #2216): the one task card. Filled with the status colour, text
  * in the canvas colour, the progress bar along the bottom, the health badge in the corner. The first line is
@@ -65,6 +70,7 @@ internal fun TaskCard(
     selected: Boolean = false,
     tagPrefix: String? = null,
     description: String? = null,
+    resize: CardResize? = null,
     body: (@Composable ColumnScope.() -> Unit)? = null,
 ) {
     val theme = LocalTheme.current
@@ -101,7 +107,7 @@ internal fun TaskCard(
     Column {
         Box(Modifier.onPointerEvent(PointerEventType.Enter) { overCard = true }.onPointerEvent(PointerEventType.Exit) { overCard = false }) {
             Column(
-                (if (width == null) Modifier.size(size.width(zoom).dp, size.height(zoom).dp) else Modifier.width(width))
+                (resize?.box ?: if (width == null) Modifier.size(size.width(zoom).dp, size.height(zoom).dp) else Modifier.width(width))
                     .clip(shape)
                     // Read in the draw phase: a blend does not recompose the card.
                     .drawBehind { drawRect(blended?.value ?: target) }
@@ -117,12 +123,17 @@ internal fun TaskCard(
                         end = (TaskCardLayout.RIGHT_PAD * zoom).dp, bottom = 4.dp), verticalArrangement = Arrangement.spacedBy(2.dp), content = body)
                 } else Column(textModifier) {
                     KeyLine(c, size)
-                    for (line in fit.lines) CardLine(line, c, fit, model, open, approve)
+                    if (resize == null || motion.normal == 0) for (line in fit.lines) CardLine(line, c, fit, model, open, approve)
+                    else Fading(size, fit.lines.map { it to fit }, resize.fade, fade = resize.fade !is SnapSpec<*>) { line, was ->
+                        CardLine(line, c, was, model, open, approve)
+                    }
                 }
-                if (fit.showCount) {
+                val count: @Composable () -> Unit = {
                     Text(c.countText, style = theme.small(color = theme.background), maxLines = 1, overflow = TextOverflow.Ellipsis,
                         modifier = Modifier.padding(horizontal = (TaskCardLayout.LEFT_PAD * zoom).dp).height((TaskCardLayout.COUNT_LINE * zoom).dp).testTag("graph:card:$id:count"))
                 }
+                if (resize == null || motion.normal == 0) { if (fit.showCount) count() }
+                else Fading(size, if (fit.showCount) listOf(0 to Unit) else emptyList(), resize.fade, fade = resize.fade !is SnapSpec<*>) { _, _ -> count() }
                 if (segments.isNotEmpty()) GraphProgressBar(segments, theme.background, id)
                 else Spacer(Modifier.height((TaskCardLayout.barBlock(false) * zoom).dp))
             }

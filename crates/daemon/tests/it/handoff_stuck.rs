@@ -13,7 +13,7 @@ use std::sync::Arc;
 
 fn world() -> (Scratch, Arc<Daemon>) {
     let s = Scratch::new("true", json!({"steps": {}}));
-    s.write_project("scratch", "true", "");
+    s.write_project("scratch", "true", "diagnose = true");
     let d = s.start();
     mason_daemon::attention::pause(&d, "", "claims", "test", 3600).unwrap();
     (s, d)

@@ -6,6 +6,7 @@
 #  2. A scratch daemon with a providers.toml of one labelled account and one without a label:
 #     `mason usage --json` gives the label (the name when there is none), a level and its text.
 set -euo pipefail
+. "$(dirname "${BASH_SOURCE[0]}")/../lib/e2e.sh"
 trap 'rc=$?; [ "$rc" -eq 0 ] || echo "FAILED (exit $rc) at line $LINENO: $BASH_COMMAND" >&2' ERR
 cd "$(git rev-parse --show-toplevel)"
 
@@ -35,10 +36,7 @@ export MASON_NO_MDNS=1
 "$bin/masond" --port 0 --data-dir "$root/d" --config-dir "$root/c" --sweep-ms 3600000 2>>"$root/masond.log" &
 daemon=$!
 m() { "$bin/mason" --data-dir "$root/d" --config-dir "$root/c" "$@"; }
-until m status >/dev/null 2>&1; do
-  kill -0 "$daemon" 2>/dev/null || { cat "$root/masond.log" >&2; exit 1; }
-  sleep 0.1
-done
+daemon_wait "$daemon" "$root/masond.log" m status || exit 1
 m usage --json > "$root/usage.json"
 python3 -I - "$root/usage.json" <<'PY'
 import json, sys

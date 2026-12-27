@@ -92,7 +92,10 @@ public final class MonitorModel {
     /// Which connection `taskGraph` came over (#3762): it changes with the first graph after a
     /// reconnect, which the graph places without motion.
     public private(set) var taskGraphEpoch: UInt64 = 0
-    @ObservationIgnored private var welcomes: UInt64 = 0
+    @ObservationIgnored private(set) var welcomes: UInt64 = 0
+    /// Which connection `landing` came over (#3771): it changes with the first landing view after
+    /// a reconnect, which the Landing page places without motion.
+    public private(set) var landingEpoch: UInt64 = 0
     /// Which connection `home` and `sidebar` came over (#3769): each changes with its first view
     /// after a reconnect, which the card grids place without motion.
     public private(set) var homeEpoch: UInt64 = 0
@@ -102,6 +105,12 @@ public final class MonitorModel {
     /// sidebar or release trains after a reconnect or a project change, and what changed while
     /// the window was hidden. Unlike `sidebarEpoch` it does not say which connection.
     public private(set) var sidebarListEpoch: UInt64 = 0
+    /// Counts the headers whose banners are placed without motion (#3775): the first one after a
+    /// reconnect or a project change, and one that arrived while the window was hidden.
+    public private(set) var bannerEpoch: UInt64 = 0
+    @ObservationIgnored private var headerWelcome: UInt64 = 0
+    /// The next header is the first of its project.
+    @ObservationIgnored private var headerIsFresh = false
     @ObservationIgnored private var sidebarListWelcome: UInt64 = 0
     @ObservationIgnored private var releasesWelcome: UInt64 = 0
     /// The release trains of the current project (#1691); the sidebar block and the Releases page read it.
@@ -151,6 +160,14 @@ public final class MonitorModel {
     public var settingsNotice: String?
     /// Counts the answers to settings saves, so a control showing a pending number can drop it when its save is refused.
     public var settingsAnswers = 0
+    /// The test groups being edited, for `testGroupsProject`; nil while nothing is changed.
+    public var testGroupsDraft: TestGroupsDraft?
+    public var testGroupsProject = ""
+    /// The daemon's refusal of the last save.
+    public var testGroupsError: String?
+    /// What a save means, while it waits for the owner's yes.
+    public var testGroupsAsk: String?
+    public var testGroupsSaving = false
     /// The release settings sheet (the gear on a configured project, #1703) is showing.
     public var releaseSettingsOpen = false
     /// The preview of the trigger change the sheet asked for (a unified diff), and the daemon's
@@ -444,7 +461,8 @@ public final class MonitorModel {
         var parts: [String] = []
         if let np = newProject, np.created == nil { parts.append("a New Project in progress") }
         if addProject != nil { parts.append("the Add Project wizard") }
-        if !chatComposer.draft.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty { parts.append("an unsent chat message") }
+        if !chatComposer.draft.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty || !chatComposer.queued.isEmpty
+            || !chatOutbox.held.isEmpty { parts.append("an unsent chat message") }
         if let i = instructions, !i.draft.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty { parts.append("an unsent answer in the Instructions dialog") }
         if parts.isEmpty { return nil }
         return parts.joined(separator: ", ")
@@ -581,6 +599,10 @@ public final class MonitorModel {
     public private(set) var restarting: RestartNotice?
     /// The monitor's clock as of the last `pulse`, which the restart countdown reads.
     public private(set) var clock = Date()
+    /// The clock the loading states are measured by (task #4213).
+    @ObservationIgnored public var now: () -> Date
+    /// When each subscribed view that is not held was first asked for.
+    var awaitedSince: [AwaitedView: Date] = [:]
     /// This monitor's name when it asks to speak; one per launch.
     public let clientId = UUID().uuidString
     /// The selected project filter ("" is all projects). Everything the daemon computes for a
@@ -607,6 +629,7 @@ public final class MonitorModel {
         sidebar = nil
         heldSidebar = nil
         heldHeader = nil
+        headerIsFresh = true
         home = nil
         landing = nil
         landed = nil
@@ -615,6 +638,8 @@ public final class MonitorModel {
         downloads = nil
         downloadsBy = "day"
         downloadsOther = false
+        awaitedSince = [:]
+        noteAwaited()
     }
     /// Called (on the main actor) when something new needs the owner and the monitor is not
     /// muted: a task asked a question, waits for approval, was proposed, or failed. The app
@@ -627,6 +652,8 @@ public final class MonitorModel {
     private var overrides: [String: Bool] = [:]
     /// Where the sidebar should scroll to (a tile was clicked).
     public var scrollTarget: String?
+    /// The click that set `scrollTarget` also opened a section, so its rows are still to be laid out.
+    @ObservationIgnored public private(set) var scrollTargetUnfolds = false
     public var lastResult: String?
     /// What the last Skip testing click did ("Skipped testing for 4 tasks", "Nothing to skip: ..."),
     /// kept apart from `lastResult` so the daemon's next ok result does not wipe it.
@@ -672,6 +699,7 @@ public final class MonitorModel {
     /// The chat's composer (s1661), the picker's choices, the ended sessions and the task whose
     /// Chat button found its step running (it needs the owner's confirm).
     public var chatComposer = ChatComposer()
+    @ObservationIgnored var chatOutbox = ChatOutbox()
     public var chatChoices: ChatChoices?
     public var sessionHistory: [SessionHistoryEntry]?
     public var sessionHistoryOpen = false
@@ -707,7 +735,9 @@ public final class MonitorModel {
     public static let scaleRange: ClosedRange<Double> = 0.8...2.4
     public static let scaleStep = 0.1
 
-    public init(preferences: Preferences = MemoryPreferences(), defaultTextScale: Double = 1.0) {
+    public init(preferences: Preferences = MemoryPreferences(), defaultTextScale: Double = 1.0,
+                now: @escaping () -> Date = { Date() }) {
+        self.now = now
         prefs = preferences
         disk = DiskModel(preferences: preferences)
         textScale = preferences.double(Keys.scale) ?? defaultTextScale
@@ -719,6 +749,7 @@ public final class MonitorModel {
         muteBox = box
         box.value = muted
         announcer.onSpokenChange = { [weak self] in self?.announcerSettingsChanged() }
+        noteAwaited()
     }
 
     /// Lets the announcer read `muted` without holding the model.
@@ -828,6 +859,7 @@ public final class MonitorModel {
             liveScroll = history.restore
             if page != .landing { landingFocus = nil }
         }
+        noteAwaited()
         subscribe?()
     }
 
@@ -1020,6 +1052,7 @@ public final class MonitorModel {
     /// that has tasks.
     public func reveal(state: String) {
         let secs = tileSections(state)
+        scrollTargetUnfolds = secs.contains { !isExpanded($0) }
         for s in secs where s.state != state { setExpanded(s.state, true) }
         setExpanded(state, true)
         showSidebar()
@@ -1488,11 +1521,13 @@ public final class MonitorModel {
     /// Open the owner-session dialog on a session (the health banner's, the sidebar's and the task
     /// page's button). `seed` is a drafted first message, placed in the composer and not sent.
     public func openOwnerSession(_ id: UInt64, seed: String? = nil) {
+        holdChat()
         ownerSessionDialog = id
         ownerSession = nil
         ownerSessionError = nil
         chatComposer = ChatComposer()
         if let seed, !seed.isEmpty { chatComposer.seed(seed) }
+        restoreChat(id)
         sessionHistoryOpen = false
         // Subscribe first, then fetch once: the pushed updates carry the rest.
         subscribe?()
@@ -1501,6 +1536,7 @@ public final class MonitorModel {
     }
 
     public func closeOwnerSession() {
+        holdChat()
         ownerSessionDialog = nil
         ownerSession = nil
         ownerSessionError = nil
@@ -1517,11 +1553,21 @@ public final class MonitorModel {
     }
 
     /// Send a message now (the composer decides whether it is sent or queued: `submitChat`).
+    /// With no connection it is queued all the same.
     public func sendOwnerMessage(_ text: String, answers: UInt64? = nil) {
-        guard let id = ownerSessionDialog, !text.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty else { return }
-        ownerSession?.working = true
+        let trimmed = text.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard let id = ownerSessionDialog, !trimmed.isEmpty else { return }
+        if chatLinkDown || chatOutbox.stale {
+            chatComposer.queue(trimmed, answers: answers)
+            return
+        }
+        chatOutbox.count += 1
         var c = Mason_V1_Command()
-        c.id = "osession-send:\(id)"
+        c.id = "osession-send:\(id):\(chatOutbox.count)"
+        chatOutbox.sent.append(ChatSent(
+            command: c.id, session: id, text: trimmed,
+            after: ownerSession.flatMap { $0.id == id ? $0.newestId : nil }, wasWorking: ownerSession?.working ?? false))
+        ownerSession?.working = true
         let extra = answers.map { ",\"answers\":\($0)" } ?? ""
         c.raw = .with { $0.method = "POST"; $0.path = "/sessions/\(id)/messages"; $0.json = "{\"text\":\(Self.jsonString(text))\(extra)}" }
         send(c)
@@ -1533,13 +1579,18 @@ public final class MonitorModel {
         guard let s = ownerSession, ChatControls.openCard(s)?.id == card,
               !chatComposer.queued.contains(where: { $0.answers == card })
         else { return }
-        if let t = chatComposer.submitAnswer(text, to: card, working: s.working) { sendOwnerMessage(t, answers: card) }
+        if let t = chatComposer.submitAnswer(text, to: card, working: chatWaits(s)) { sendOwnerMessage(t, answers: card) }
+        flushChatQueue()
     }
 
-    /// Return in the composer: send the draft, or queue it while a turn is in flight.
+    /// Return in the composer: send the draft, or queue it while a turn is in flight or there is
+    /// no connection.
     public func submitChat() {
         guard let s = ownerSession, ChatControls.canWrite(s) else { return }
-        if let text = chatComposer.submit(working: s.working) { sendOwnerMessage(text) }
+        if let text = chatComposer.submit(working: chatWaits(s)) { sendOwnerMessage(text) }
+        // The fetch after a reconnect failed: ask again.
+        if chatOutbox.stale, !chatLinkDown { refreshOwnerSession() }
+        flushChatQueue()
     }
 
     /// Stop the turn in flight; the session stays open.
@@ -1592,8 +1643,8 @@ public final class MonitorModel {
     /// A session changed in the transcript: send the next queued message when the turn ended.
     func chatChanged(wasWorking: Bool) {
         guard let s = ownerSession else { return }
-        if s.ended { chatComposer.clearQueue(); return }
-        if wasWorking, !s.working, let next = chatComposer.turnEndedMessage() { sendOwnerMessage(next.text, answers: next.answers) }
+        if s.ended { chatComposer.giveBack(chatComposer.takeQueued()); return }
+        if wasWorking, !s.working { flushChatQueue() }
     }
 
     // MARK: the pipeline review popup (#2082)
@@ -1653,10 +1704,16 @@ public final class MonitorModel {
             if t.id == ownerSessionDialog {
                 let was = ownerSession?.working ?? false
                 ownerSession = t
+                chatOutbox.stale = false
+                reconcileChat(t, fetched: true)
                 chatChanged(wasWorking: was)
+                flushChatQueue()
             }
         }
-        if r.id.hasPrefix("osession:") || r.id.hasPrefix("osession-send:") || r.id.hasPrefix("osession-stop:")
+        // "osession-send:<session>:<n>".
+        let sendSession = r.id.hasPrefix("osession-send:") ? UInt64(r.id.split(separator: ":").dropFirst().first ?? "") : nil
+        if r.id.hasPrefix("osession-send:") { chatAnswered(command: r.id, ok: r.ok) }
+        if r.id.hasPrefix("osession:") || sendSession != nil && sendSession == ownerSessionDialog || r.id.hasPrefix("osession-stop:")
             || r.id.hasPrefix("osession-settings:") || r.id.hasPrefix("osession-reopen:"), !r.ok { ownerSessionError = r.error }
         if r.id.hasPrefix("osession-send:") {
             // The daemon accepted it (or refused); the truth is one fetch away.
@@ -1703,6 +1760,7 @@ public final class MonitorModel {
     }
 
     public func loadSettings() {
+        testGroupsSaving = false
         let p = editorProject
         if !p.isEmpty { raw("GET", SettingsPayload.settingsPath(project: p), id: "settings") }
         raw("GET", "/notify/settings", id: "notify-settings")
@@ -1734,6 +1792,64 @@ public final class MonitorModel {
         settingsNotice = nil
         raw("POST", SettingsPayload.settingsPath(project: editorProject), json: body, id: "settings-save")
     }
+    // MARK: test groups (docs/test-groups.md)
+
+    /// May this client change the groups of the loaded project?
+    public var canEditTestGroups: Bool { canAct && settings?.testGroups?.owner != false }
+
+    /// The draft of the loaded project, or nil while it shows what is saved.
+    public var activeTestGroupsDraft: TestGroupsDraft? {
+        testGroupsProject == settings?.project ? testGroupsDraft : nil
+    }
+
+    /// Change the draft, starting it from what is saved.
+    public func editTestGroups(_ edit: (inout TestGroupsDraft) -> Void) {
+        guard canEditTestGroups, !testGroupsSaving, let s = settings, let saved = s.testGroups else { return }
+        var d = activeTestGroupsDraft ?? TestGroupsDraft(saved)
+        edit(&d)
+        testGroupsProject = s.project
+        testGroupsDraft = d
+        testGroupsError = nil
+        testGroupsAsk = nil
+    }
+
+    public func presetTestGroups() {
+        editTestGroups { $0 = .preset(warnSlow: settings?.testGroups?.paired != true) }
+    }
+
+    public func cancelTestGroups() {
+        testGroupsDraft = nil
+        testGroupsError = nil
+        testGroupsAsk = nil
+    }
+
+    /// Send the draft as one change; asks first when it must be confirmed.
+    public func saveTestGroups(confirmed: Bool = false) {
+        guard canEditTestGroups, !testGroupsSaving, let s = settings, let saved = s.testGroups,
+              let d = activeTestGroupsDraft, d.isValid, d.isDirty(from: saved) else { return }
+        if !confirmed, let ask = d.confirmation(from: saved) { testGroupsAsk = ask; return }
+        testGroupsAsk = nil
+        testGroupsError = nil
+        testGroupsSaving = true
+        settingsNotice = nil
+        raw("POST", SettingsPayload.settingsPath(project: s.project),
+            json: d.payload(from: saved, confirm: confirmed), id: "test-groups-save")
+    }
+
+    private func testGroupsAnswered(_ r: Mason_V1_CommandResult) {
+        testGroupsSaving = false
+        if r.ok {
+            cancelTestGroups()
+            settingsNotice = Self.settingsDone(r.id)
+            loadSettings()
+        } else if r.status == 409 && r.error.contains("confirm: true") {
+            // The daemon wants a yes this client did not foresee.
+            testGroupsAsk = TestGroupsDraft.onRedText
+        } else {
+            testGroupsError = r.error
+        }
+    }
+
     public func changeNotifySetting(_ body: String) {
         settingsNotice = nil
         raw("POST", "/notify/settings", json: body, id: "notify-save")
@@ -2019,10 +2135,17 @@ public final class MonitorModel {
     var liveSidebar: SidebarView? { heldSidebar ?? sidebar }
 
     private func publishHeld() {
-        if let h = heldHeader { heldHeader = nil; if header != h { header = h } }
+        if let h = heldHeader {
+            heldHeader = nil
+            if header != h {
+                bannerEpoch &+= 1
+                header = h
+            }
+        }
         if let x = heldSidebar {
             heldSidebar = nil
             if sidebarEpoch != heldSidebarEpoch { sidebarEpoch = heldSidebarEpoch }
+            progress.note(ProgressStamp(welcome: heldSidebarEpoch, project: x.project))
             if sidebar != x {
                 sidebarListEpoch &+= 1
                 sidebar = x
@@ -2150,6 +2273,10 @@ public final class MonitorModel {
             if !monitorAsked { updating = nil }
             anchor(daemonNow: w.nowMs)
             if isOwner != w.owner { isOwner = w.owner }
+            chatReconnected()
+            // What is still missing is asked for again on this connection.
+            awaitedSince = [:]
+            noteAwaited()
             let why: String? = w.minProtocol > Self.protocolVersion
                 ? "This monitor speaks protocol \(Self.protocolVersion), but the daemon needs \(w.minProtocol) or newer. Update the monitor; until then it can only look."
                 : nil
@@ -2171,6 +2298,7 @@ public final class MonitorModel {
                 let contiguous = t.apply(update: u)
                 ownerSession = t
                 if !contiguous { refreshOwnerSession() }
+                reconcileChat(t, fetched: false)
                 chatChanged(wasWorking: was)
             }
         case .result(let r)?:
@@ -2219,9 +2347,15 @@ public final class MonitorModel {
         if let p = Self.scope(of: v), p != project { return }
         switch v.body {
         case .header(let x)?:
+            let firstHeader = header == nil || headerWelcome != welcomes || headerIsFresh
+            headerWelcome = welcomes
+            headerIsFresh = false
             if visible {
                 heldHeader = nil
-                if header != x { header = x }
+                if header != x {
+                    if firstHeader { bannerEpoch &+= 1 }
+                    header = x
+                }
             } else {
                 heldHeader = x
             }
@@ -2234,6 +2368,7 @@ public final class MonitorModel {
             if visible {
                 heldSidebar = nil
                 if sidebarEpoch != welcomes { sidebarEpoch = welcomes }
+                progress.note(ProgressStamp(welcome: welcomes, project: x.project))
                 if sidebar != x {
                     if firstList { sidebarListEpoch &+= 1 }
                     sidebar = x
@@ -2255,13 +2390,16 @@ public final class MonitorModel {
         case .taskDetail(let x)?:
             // A different task's page starts its log over; the same task's view carries the tail again.
             progress.resetDetail()
+            progress.detail.note(ProgressStamp(welcome: welcomes, project: project))
             if taskDetail != x { taskDetail = x }
             var lines = x.logTail.split(separator: "\n", omittingEmptySubsequences: false).map(String.init)
             if lines.last == "" { lines.removeLast() }
             lines = Array(lines.suffix(Self.logKeep))
             if liveLog != lines { liveLog = lines }
             settleAfterView()
-        case .landing(let x)?: if landing != x { landing = x }
+        case .landing(let x)?:
+            if landingEpoch != welcomes { landingEpoch = welcomes }
+            if landing != x { landing = x }
         case .landed(let x)?: if landed != x { landed = x }
         case .projects(let x)?:
             if projectCards != x { projectCards = x }
@@ -2291,6 +2429,7 @@ public final class MonitorModel {
         case .editor(let x)?: if editor != x { editor = x }
         default: break
         }
+        if !awaitedSince.isEmpty { noteArrived() }
     }
 
     static func settingsDone(_ id: String) -> String {
@@ -2403,6 +2542,7 @@ public final class MonitorModel {
             releaseTriggerNotice = r.ok ? "Saved. The schedule reloaded." : r.error
             if r.ok { loadSettings() }
         }
+        if r.id == "test-groups-save" { testGroupsAnswered(r) }
         if ["settings-save", "notify-save", "notify-test", "schedule-run"].contains(r.id) {
             settingsNotice = r.ok ? Self.settingsDone(r.id) : r.error
             settingsAnswers += 1
@@ -2421,6 +2561,7 @@ public final class MonitorModel {
         if reconnecting { reconnecting = false }
         if refusedStatus != status { refusedStatus = status }
         markPendingNotSent()
+        chatLinkLost()
         announcer.connectionRestored()
     }
 
@@ -2458,6 +2599,7 @@ public final class MonitorModel {
         if connected { connected = false }
         if !reconnecting { reconnecting = true }
         markPendingNotSent()
+        chatLinkLost()
         announcer.connectionLost(at: now)
     }
 }

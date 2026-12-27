@@ -418,6 +418,7 @@ pub struct Seen<'a> {
     pub log_tail: &'a str,
     /// Where a GitHub run found it ("ran on GitHub (...), run <url>"), when it ran there: the
     /// task names the run so the agent can fetch its logs with `fetch_ci` (decision 1450).
+    /// Or the base run on a node ("ran on node studio, 3 s"): the task names the node.
     pub run: Option<&'a str>,
     /// A fix task that landed with the test still red: the new task links it.
     pub follows: Option<u64>,
@@ -673,6 +674,18 @@ fn existing_group(d: &std::sync::Arc<crate::daemon::Daemon>, s: &Seen, class: &s
     open.first().map(|t| Fix::Task(t.id.0))
 }
 
+/// Which run of the base a fix task's failure was seen in, naming the node it ran on (s4200).
+fn found_at(task: u64, project: &str, run: Option<&str>) -> String {
+    let at = run
+        .and_then(crate::node_exec::node_in)
+        .map_or_else(String::new, |n| format!(" on node {n}"));
+    if task == 0 {
+        format!("a run over the base{at}")
+    } else {
+        format!("the merge base of task #{task} in {project}{at}")
+    }
+}
+
 /// The names once each, in order: a test seen twice is one test (#1615).
 fn distinct(tests: &[String]) -> Vec<String> {
     let mut out: Vec<String> = vec![];
@@ -756,11 +769,7 @@ fn file_group(
         return Some(f);
     }
     note_filed(d, &storm_key(s.project, "basecheck", s.base), tests);
-    let found = if s.task == 0 {
-        "a run over the base".to_string()
-    } else {
-        format!("the merge base of task #{} in {}", s.task, s.project_name)
-    };
+    let found = found_at(s.task, s.project_name, s.run);
     let (title, names, verb) = match tests {
         [one] => (
             format!("{one} fails on {}", short(s.base)),
@@ -793,7 +802,7 @@ fn file_group(
         format!("\n\n{}", class_marker(c, s.base))
     });
     let all = tests.join(" ");
-    let run = run_note(s.run);
+    let run = run_note(s.run.filter(|r| r.contains("GitHub")));
     let body = format!(
         "{names} {verb} on `{}` ({found}), so {} for every \
          task that runs `{}` there. Tasks that hit it are excused (it fails without their \

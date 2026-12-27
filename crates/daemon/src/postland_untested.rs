@@ -11,6 +11,7 @@
 //!
 //! The queue is a file in the landing directory, so a restart runs what was left.
 
+use crate::suites::LandingGroups;
 use crate::daemon::Daemon;
 use mason_core::{Effect, EventKind, Priority, ProjectId, TaskId, TrustSource};
 use mason_definition::Definition;
@@ -87,13 +88,14 @@ fn save(d: &Daemon, project: &str, items: &[Item]) {
     }
 }
 
-/// The open debts of `task` that the owner asked for (not MASON's own levels and brakes).
+/// The open debts of `task` that the owner asked for (not MASON's own levels and brakes, nor
+/// what landing left unrun when the base moved, though those carry the owner's name).
 fn owner_debts(d: &Daemon, task: u64) -> Vec<mason_store::DebtRow> {
     d.store
         .debts(Some(task), true)
         .unwrap_or_default()
         .into_iter()
-        .filter(|r| !r.owner.starts_with("mason"))
+        .filter(|r| !r.owner.starts_with("mason") && !crate::suites::is_moved_base_debt(&r.reason))
         .collect()
 }
 
@@ -244,6 +246,13 @@ fn work(d: &Arc<Daemon>, pid: ProjectId, project: &str, key: &(usize, String)) {
     }
 }
 
+/// Say on the batch what the test groups left out of its check.
+fn note(d: &Daemon, item: &Item, said: Option<String>) {
+    if let Some(said) = said {
+        let _ = d.store.append_batch_note(item.batch, &said);
+    }
+}
+
 fn capped(mut s: mason_testing::Suite) -> mason_testing::Suite {
     s.timeout = Some(s.timeout.map_or(CAP, |t| t.min(CAP)));
     s
@@ -297,6 +306,8 @@ fn targeted(
             continue;
         };
         let mut s = suite.clone();
+        // What the landing step's test groups filter: a whole suite's line, or the pick's.
+        let mut lines = vec!["--workspace".to_string()];
         if s.dev_command.is_some() {
             match crate::suites::narrow_for_batch_paths(
                 def,
@@ -308,10 +319,34 @@ fn targeted(
                 None,
                 &mut String::new(),
             ) {
-                Ok((narrowed, _, _)) => s = narrowed,
+                Ok((narrowed, _, groups)) => {
+                    s = narrowed;
+                    lines = groups;
+                }
                 Err(why) if why.starts_with(crate::suites::BATCH_NOT_RUN) => continue,
                 // Cannot be narrowed: the suite, as far as the cap lets it get.
                 Err(_) => {}
+            }
+        }
+        let tasks: Vec<u64> = item.tasks.clone();
+        let at = crate::suites::AtLanding {
+            d,
+            project: &d.project(pid)?.id,
+            wt,
+            base: &item.parent,
+            tasks: &tasks,
+            reds: &Default::default(),
+            passed: &Default::default(),
+        };
+        match crate::suites::landing_groups(&at, suite, &s, &lines, false) {
+            LandingGroups::Same(said) => note(d, item, said),
+            LandingGroups::Nothing(said) => {
+                note(d, item, Some(said));
+                continue;
+            }
+            LandingGroups::Run(left, said) => {
+                note(d, item, Some(said));
+                s = *left;
             }
         }
         put(&mut out, capped(s));
@@ -369,6 +404,7 @@ fn only(def: &Definition, tests: &BTreeMap<String, Vec<String>>) -> (Definition,
         s.command = crate::suites::rerun_command(suite, t, false);
         s.dev_command = None;
         s.min_tests = 1;
+        s.left_out.clear();
         put(&mut out, capped(s));
         run.push(name.clone());
     }

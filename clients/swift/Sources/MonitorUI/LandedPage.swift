@@ -82,6 +82,8 @@ struct LandedPage: View {
                         .padding(theme.spacingLarge)
                     }
                 }
+            } else {
+                ViewLoadingView(model: model, page: .landed).padding(.horizontal, theme.spacingLarge)
             }
         }
         .accessibilityIdentifier("landed:page")

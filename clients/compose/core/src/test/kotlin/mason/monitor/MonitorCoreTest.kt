@@ -1258,6 +1258,33 @@ class MonitorCoreTest {
         r.conn.stop()
     }
 
+    @Test fun nothingIsWrittenBeforeTheGreeting() {
+        val r = Rig(MonitorModel(MemoryPreferences()))
+        r.conn.start()
+        waitFor("a socket") { r.sockets.size == 1 }
+        val ticks = r.discovered.get()
+        waitFor("the socket is the connection's") { r.discovered.get() >= ticks + 2 }
+        r.conn.sendSubscription()
+        r.model.raw("GET", "/status", id = "early")
+        r.model.retry(4)
+        assertTrue(r.sockets[0].sent.isEmpty(), "written ahead of the greeting: ${r.sockets[0].sent}")
+        assertEquals(PendingStage.NOT_SENT, r.model.pendingCommand(4, "retry")?.stage)
+        r.sockets[0].events.onOpen()
+        r.model.raw("GET", "/status", id = "late")
+        assertTrue(r.sockets[0].sent[0].contains("hello"), r.sockets[0].sent[0])
+        assertTrue(r.sockets[0].sent.any { it.contains("\"late\"") })
+        r.conn.stop()
+    }
+
+    @Test fun anOlderViewOfAnotherKindIsStillApplied() {
+        val m = MonitorModel()
+        m.apply(ServerMessage(view = ViewUpdate(seq = 9, view = View(landing = LandingView(trackers = listOf("new"))))))
+        m.apply(ServerMessage(view = ViewUpdate(seq = 8, view = View(usage = UsageView()))))
+        assertNotNull(m.usage, "usage is its own kind")
+        m.apply(ServerMessage(view = ViewUpdate(seq = 7, view = View(landing = LandingView(trackers = listOf("old"))))))
+        assertEquals(listOf("new"), m.landing?.trackers, "an older view of the same kind is still dropped")
+    }
+
     @Test fun nothingIsSentBeforeTheSocketOpensAndTheHelloIsFirst() {
         // s220 failed one run in five: a ping went out on the new socket before the hello.
         val r = Rig(MonitorModel(MemoryPreferences()))

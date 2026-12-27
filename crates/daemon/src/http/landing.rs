@@ -58,7 +58,7 @@ pub(super) fn debt_json(d: &Daemon, x: &mason_store::DebtRow) -> Value {
 async fn landing_status(Shared(d): Shared<Arc<Daemon>>) -> Res {
     let d2 = d.clone();
     let v = d
-        .pool
+        .view_pool
         .run(move || {
             let world = d2.world().ok();
             let projects: Vec<Value> = d2

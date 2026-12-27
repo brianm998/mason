@@ -141,10 +141,19 @@ public final class MonitorConnection {
         socket = s
         s.open(info: info)
         defer { s.close() }
+        let box = WelcomeBox()
+        // Closing the socket ends whatever the attempt is waiting on, the hello included.
+        let delay = timing.attemptDelay
+        let limit = timing.attemptLimit.map { seconds in
+            Task {
+                do { try await delay(seconds) } catch { return }
+                if !box.value { s.close() }
+            }
+        }
+        defer { limit?.cancel() }
         try await hello(s)
         sendSubscription()
         liveness.record(timing.clock())
-        let box = WelcomeBox()
         let decode = self.decode
         let timing = self.timing
         let liveness = self.liveness
@@ -223,6 +232,7 @@ public final class MonitorConnection {
     public func sendSubscription() {
         var m = Mason_V1_ClientMessage()
         m.subscribe = Self.subscribe(for: model)
+        model.noteAwaited(m.subscribe.views)
         write(m)
     }
 
@@ -295,11 +305,16 @@ public final class MonitorConnection {
         if case .raw(let r)? = c.body, r.path == "/announce/claim" { c.id = "announce" }
         var m = Mason_V1_ClientMessage()
         m.command = c
-        write(m)
+        let id = c.id
+        write(m) { [weak self] in self?.model.chatNotSent(command: id) }
     }
 
-    private func write(_ m: Mason_V1_ClientMessage) {
-        guard let t = socket, let text = try? m.jsonString() else { return }
-        Task { try? await t.send(text) }
+    /// `notSent` is called when the message was not handed to the socket: at once without one,
+    /// later when the send fails.
+    private func write(_ m: Mason_V1_ClientMessage, notSent: (@MainActor () -> Void)? = nil) {
+        guard let t = socket, let text = try? m.jsonString() else { notSent?(); return }
+        Task {
+            do { try await t.send(text) } catch { notSent?() }
+        }
     }
 }

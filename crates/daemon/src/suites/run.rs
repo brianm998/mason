@@ -112,6 +112,14 @@ fn cut_rerun_suite(
     cut: &CutRun,
 ) -> (Suite, String) {
     let id = &c.project.id;
+    // What a filtered run did not finish is not planned from the whole suite, which would run
+    // what the test groups left out.
+    if !ran.left_out.is_empty() {
+        return (
+            ran.clone(),
+            "ran out of time; ran the same tests again once".into(),
+        );
+    }
     let rest = crate::resume::units_at(&c.wt)
         .and_then(|u| crate::cutrerun::task_rest(&u, &cut.log, groups, &cut.set_aside));
     if let Some(rest) = rest {
@@ -908,8 +916,14 @@ fn run_hosted_resuming_unchecked(
             crate::place::note(project, task, &suite.name, "suite", &p);
             Some(crate::remote::Executor::of_place(p))
         });
-    let exec = match (kept, batch, place) {
-        (Some(here), ..) => here,
+    let pinned = match &cover.pin {
+        Some(pin) => Some(super::unrun::pinned_exec(d, project, place, pin)?),
+        None => None,
+    };
+    let exec = match (pinned.or(kept), batch, place) {
+        // A rerun sent back to the first run's host (#3849) goes there or nowhere; a task's run
+        // that keeps its slot here stays.
+        (Some(exec), ..) => exec,
         // A landing batch's suite goes to the host that binds it (#3876).
         (None, Some(b), Some((_, suite))) => {
             let red = cover
@@ -1001,6 +1015,9 @@ fn run_hosted_resuming_unchecked(
         };
         if let Some(ran) = ran {
             return Ok(ran);
+        }
+        if let Some(pin) = &cover.pin {
+            return Err(format!("{} did not take the run", pin.name));
         }
         // Not on GitHub after all: a batch's runner units go back before a node or this machine
         // takes the run.
@@ -1504,6 +1521,7 @@ pub(super) fn run_remote(
     }
     // The tests already green on this tree go to `run.json` as `skip` (decision 2864).
     rm::take_skip(&mut spec, "github");
+    rm::take_leave(&mut spec);
     let stop = || match check() {
         Stop::No => None,
         Stop::Skipped => Some(rm::StopWhy::Skipped),
@@ -1705,6 +1723,7 @@ pub(super) fn run_on_node(
     );
     // A node's run is not split by this daemon: the skip list is not for it (decision 2864).
     rm::take_skip(&mut spec, "node");
+    rm::take_leave(&mut spec);
     let stop = || match check() {
         Stop::No => None,
         Stop::Skipped => Some(rm::StopWhy::Skipped),
@@ -2480,8 +2499,15 @@ pub(super) fn env_up(
 }
 
 /// What a run at the base found: each failure with its error, every name seen, tests run.
-/// The last is whether the run ended by itself with exit code 0 (not cut off, not signalled).
-pub(super) type BaseRun = (Vec<(String, String)>, Vec<String>, usize, bool);
+/// Then whether the run ended by itself with exit code 0 (not cut off, not signalled), and last
+/// where it ran, when not on this Mac (`ran on ...`).
+pub(super) type BaseRun = (
+    Vec<(String, String)>,
+    Vec<String>,
+    usize,
+    bool,
+    Option<String>,
+);
 
 /// Run `cmd` in a checkout of `base`: what failed, every name seen, and how many tests ran.
 /// `None` if the checkout, the run or its time limit did not give a result (a signal, a
@@ -2576,6 +2602,7 @@ pub(super) fn run_on_base(
             j.results.names(),
             j.results.executed(),
             ran_clean(&ran),
+            ran.ran_on.clone(),
         ))
     })();
     env_down(who, def, suite, &wt, dev);
@@ -2630,6 +2657,10 @@ pub(super) fn rerun_failing(
     };
     let id = match rec.attach {
         Some(id) => id,
+        // Its own id: the host of the rerun that could not run is not attached to.
+        None if who.cover.pin.is_some() => {
+            format!("{}-rb{}-{}", who.id_prefix, now_ms(), suite.name)
+        }
         None if attempt == 0 && !rec.had_any => format!("{}-r-{}", who.id_prefix, suite.name),
         None => format!("{}-r{}-{}", who.id_prefix, now_ms(), suite.name),
     };
@@ -2646,11 +2677,55 @@ pub(super) fn rerun_failing(
             failures
                 .iter()
                 .filter(|f| still_ids.contains(&exit_id(f)))
-                .cloned()
+                .map(|f| match first_result_counts(suite) {
+                    true => real_name(f, &still),
+                    false => f.clone(),
+                })
                 .collect(),
         );
     }
     Rerun::Ran(still)
+}
+
+/// Whether a script that first ran in the rerun is judged by that run's line ([`real_name`]). Not
+/// in a `~ledger` re-run: its caller goes on with the scripts that never started by themselves,
+/// after keeping the ones that passed, so there they stay named as not run (#2655).
+pub(super) fn first_result_counts(suite: &Suite) -> bool {
+    is_exit_runner(suite) && !suite.name.ends_with("~ledger")
+}
+
+/// `name`, or, for a script that had never run and ran and failed in `later`, its line there:
+/// that run is its first result (s901866).
+pub(super) fn real_name(name: &str, later: &[String]) -> String {
+    let found = (!crate::exhausted::ran(name))
+        .then(|| {
+            later
+                .iter()
+                .find(|l| crate::exhausted::ran(l) && exit_id(l) == exit_id(name))
+        })
+        .flatten();
+    found.map_or_else(|| name.to_string(), Clone::clone)
+}
+
+/// The scripts of `asked` that had never run and have no result of their own in `results`: no
+/// pass, and no line that failed (a `NOT RUN` line parses as no case at all). They are still
+/// unanswered, never passed (s901866).
+pub(super) fn unanswered_scripts(asked: &[String], results: &Results) -> Vec<String> {
+    asked
+        .iter()
+        .filter(|t| !crate::exhausted::ran(t))
+        .filter(|t| {
+            !results.cases.iter().any(|c| {
+                exit_id(&c.name) == exit_id(t)
+                    && !c.name.contains(DEFERRED_SUFFIX)
+                    && matches!(
+                        c.status,
+                        mason_testing::Status::Pass | mason_testing::Status::Fail(_)
+                    )
+            })
+        })
+        .cloned()
+        .collect()
 }
 
 /// The line a sharded cargo run prints for a failed test it ran again where it was built.
@@ -2923,7 +2998,11 @@ fn rerun_tests_inner(
             }
         }
     }
-    Rerun::Ran(j.results.failed_names())
+    let mut failed = j.results.failed_names();
+    if is_exit_runner(suite) {
+        failed.extend(unanswered_scripts(tests, &j.results));
+    }
+    Rerun::Ran(failed)
 }
 
 /// Whether a host of run `id` is already there: one a daemon that went down left behind, which
@@ -2969,6 +3048,28 @@ pub fn run_alone(
     serial: bool,
     cover: &BatchCover,
 ) -> OverRun {
+    run_alone_until(
+        d, p, def, failing, wt, log_dir, id_prefix, sink, build, serial, cover, None,
+    )
+}
+
+/// [`run_alone`], whose runs end once `stop` is raised: the fix session's check, at the end of
+/// its time.
+#[allow(clippy::too_many_arguments)]
+pub(crate) fn run_alone_until(
+    d: &Arc<Daemon>,
+    p: &crate::config::ProjectCfg,
+    def: &Definition,
+    failing: &std::collections::BTreeMap<String, Vec<String>>,
+    wt: &Path,
+    log_dir: &Path,
+    id_prefix: &str,
+    sink: Option<StepRunId>,
+    build: bool,
+    serial: bool,
+    cover: &BatchCover,
+    stop: Option<Arc<std::sync::atomic::AtomicBool>>,
+) -> OverRun {
     let who = Who {
         d: d.clone(),
         task: None,
@@ -2984,7 +3085,7 @@ pub fn run_alone(
         credit: false,
         members: Members::default(),
         reuse: None,
-        stop: None,
+        stop,
         own_files: vec![],
         rerun_on: Default::default(),
         cut: Default::default(),
@@ -3838,7 +3939,7 @@ pub(super) fn run_once(c: &Ctx, again: &std::cell::Cell<bool>, pass: u32) {
     // commands, so the step has nothing new to prove for them.
     let gate_greens = crate::greenreuse::load(&c.task_dir());
     // The effective testing level and why, on the step (#3303).
-    if let Some(line) = level_line(c) {
+    if let Some(line) = level_line(c, &chosen) {
         let _ = std::fs::write(c.task_dir().join(LEVEL_FILE), &line);
         details.push(line.clone());
         notes.push(line);
@@ -3919,6 +4020,14 @@ pub(super) fn run_once(c: &Ctx, again: &std::cell::Cell<bool>, pass: u32) {
                 .and(paths.paths.as_deref());
             narrow_step(c, &suite, since.as_ref(), red_names, ordinary)
         };
+        // Run whole or not, the project's test groups say what the testing step runs of it. Not
+        // for a suite a landing split blamed: it runs whole to find the red.
+        let pick = match pick {
+            StepNarrow::Whole if crate::blamed_whole::batch_of(&c.task_dir(), &name).is_none() => {
+                grouped_whole(c, &suite, red_names)
+            }
+            p => p,
+        };
         let (suite, groups) = match pick {
             StepNarrow::Run(narrowed, note, groups) => {
                 // Said in the closing note too: a narrowed green is not the whole suite's.
@@ -3931,9 +4040,14 @@ pub(super) fn run_once(c: &Ctx, again: &std::cell::Cell<bool>, pass: u32) {
             StepNarrow::NotRun(note) => {
                 // It runs whole at landing: the step has nothing to prove, and says so.
                 details.push(note.clone());
-                notes.push(note);
+                notes.push(note.clone());
                 d.progress_sub(c.run, &name, None, forget_whole_total);
-                outcomes.push((name, SuiteOutcome::NotSelected));
+                let outcome = if note.contains(ALL_CREDITED) {
+                    SuiteOutcome::Reused
+                } else {
+                    SuiteOutcome::NotSelected
+                };
+                outcomes.push((name, outcome));
                 continue;
             }
             StepNarrow::Whole => {
@@ -4442,7 +4556,20 @@ pub(super) fn run_once(c: &Ctx, again: &std::cell::Cell<bool>, pass: u32) {
                 };
                 // A narrowed run that executed no tests (the pick was a base class, say) says
                 // nothing about the change: run the suite whole once instead of going red.
+                // A filtered run that ran nothing says only that: it never widens to what the
+                // groups left out.
+                if !suite.left_out.is_empty() && narrow_vacuous(&ran) {
+                    let note = format!("{name}: nothing in this step's groups ran");
+                    details.push(note.clone());
+                    notes.push(note);
+                    ran = SuiteRun::Done {
+                        outcome: SuiteOutcome::NotSelected,
+                        results: None,
+                        notes: vec![],
+                    };
+                }
                 if suite.narrowed
+                    && suite.left_out.is_empty()
                     && follow_up.is_none()
                     && !whole_suite.narrowed
                     && narrow_vacuous(&ran)
@@ -5240,6 +5367,15 @@ pub(super) fn repeat_new(
             );
         }
         crate::autoquarantine::consider(&c.d, c.project_id, &suite.name, &names);
+        let project = c.d.task_project_name(c.task).unwrap_or_default();
+        // New tests of a `warn` group alone are a warning, whatever the mode.
+        let warned = crate::test_groups::all_warn(&c.d, &project, &suite.name, &names);
+        if warned {
+            let note = format!("{REPEAT_NEW}: {}", crate::warnred::note(&names));
+            details.push(note.clone());
+            notes.push(note);
+            continue;
+        }
         match mode {
             RepeatMode::Report => {
                 for t in &names {
@@ -5782,6 +5918,7 @@ pub(crate) fn run_over(
                     | SuiteOutcome::Reused
                     | SuiteOutcome::Flaky
                     | SuiteOutcome::Excused
+                    | SuiteOutcome::Warned
                     | SuiteOutcome::NotSelected),
                 notes,
                 results,

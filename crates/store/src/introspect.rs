@@ -398,6 +398,34 @@ impl Store {
         })
     }
 
+    /// The project's newest full test that reached a verdict, of any schedule.
+    pub fn last_full_test(&self, project: &str) -> Result<Option<FullTestRow>, StoreError> {
+        let p = project.to_string();
+        self.read(move |c| {
+            let mut st = c.prepare(
+                "SELECT id, project, schedule, commit_sha, trigger, started_ms, finished_ms, verdict, link, red, note
+                 FROM full_tests WHERE project = ?1 AND verdict IN ('green', 'red') AND finished_ms > 0
+                 ORDER BY finished_ms DESC, id DESC LIMIT 1",
+            )?;
+            let mut rows = st.query_map(params![p], |r| {
+                Ok(FullTestRow {
+                    id: r.get::<_, i64>(0)? as u64,
+                    project: r.get(1)?,
+                    schedule: r.get(2)?,
+                    commit: r.get(3)?,
+                    trigger: r.get(4)?,
+                    started_ms: r.get::<_, i64>(5)? as u64,
+                    finished_ms: r.get::<_, i64>(6)? as u64,
+                    verdict: r.get(7)?,
+                    link: r.get(8)?,
+                    red: r.get(9)?,
+                    note: r.get(10)?,
+                })
+            })?;
+            rows.next().transpose()
+        })
+    }
+
     /// A schedule's full tests, newest first.
     pub fn full_tests(
         &self,

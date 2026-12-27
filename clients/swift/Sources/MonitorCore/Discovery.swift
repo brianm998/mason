@@ -91,12 +91,16 @@ public final class BonjourBrowser: @unchecked Sendable {
 #if canImport(Network)
 /// The real `ServiceSource`: browses `_mason._tcp` and resolves each record to an address by
 /// opening a connection to the service and reading where it landed. Resolution is cached; a
-/// record that disappears is dropped. Results are read from other threads, so they sit behind a lock.
+/// record that disappears is dropped, and one that did not resolve (the connection failed or is
+/// waiting for a path) is tried again at the next `services()`. Results are read from other threads, so they sit behind a lock.
 public final class BonjourServiceSource: ServiceSource, @unchecked Sendable {
     private var browser: BonjourBrowser?
     private let lock = NSLock()
     private var resolved: [String: ResolvedService] = [:]
     private var pending: [String: NWConnection] = [:]
+    private var known: [(record: ServiceRecord, endpoint: NWEndpoint)] = []
+    /// Starts a resolving connection; tests hold it back and report its states themselves.
+    var startConnection: @Sendable (NWConnection) -> Void = { $0.start(queue: .global()) }
 
     public init() {}
 
@@ -116,26 +120,40 @@ public final class BonjourServiceSource: ServiceSource, @unchecked Sendable {
         for c in pending.values { c.cancel() }
         pending = [:]
         resolved = [:]
+        known = []
         lock.unlock()
     }
 
     public func services() -> [ResolvedService] {
-        lock.lock(); defer { lock.unlock() }
-        return Array(resolved.values)
+        lock.lock()
+        let out = Array(resolved.values)
+        lock.unlock()
+        resolveMissing()
+        return out
     }
 
-    private func update(_ found: [(record: ServiceRecord, endpoint: NWEndpoint)]) {
+    func update(_ found: [(record: ServiceRecord, endpoint: NWEndpoint)]) {
         lock.lock()
         let names = Set(found.map(\.record.instance))
         resolved = resolved.filter { names.contains($0.key) }
-        let todo = found.filter { resolved[$0.record.instance] == nil && pending[$0.record.instance] == nil }
+        known = found
         lock.unlock()
-        for f in todo { resolve(f.record, f.endpoint) }
+        resolveMissing()
     }
 
-    private func resolve(_ record: ServiceRecord, _ endpoint: NWEndpoint) {
-        let c = NWConnection(to: endpoint, using: .tcp)
-        lock.lock(); pending[record.instance] = c; lock.unlock()
+    private func resolveMissing() {
+        lock.lock()
+        var todo: [(ServiceRecord, NWConnection)] = []
+        for f in known where resolved[f.record.instance] == nil && pending[f.record.instance] == nil {
+            let c = NWConnection(to: f.endpoint, using: .tcp)
+            pending[f.record.instance] = c
+            todo.append((f.record, c))
+        }
+        lock.unlock()
+        for (record, c) in todo { resolve(record, c) }
+    }
+
+    private func resolve(_ record: ServiceRecord, _ c: NWConnection) {
         c.stateUpdateHandler = { [weak self, weak c] state in
             guard let self, let c else { return }
             switch state {
@@ -148,15 +166,15 @@ public final class BonjourServiceSource: ServiceSource, @unchecked Sendable {
                     self.lock.unlock()
                 }
                 self.finish(record.instance, c)
-            case .failed, .cancelled: self.finish(record.instance, c)
+            case .waiting, .failed, .cancelled: self.finish(record.instance, c)
             default: break
             }
         }
-        c.start(queue: .global())
+        startConnection(c)
     }
 
     private func finish(_ instance: String, _ c: NWConnection) {
-        lock.lock(); pending[instance] = nil; lock.unlock()
+        lock.lock(); if pending[instance] === c { pending[instance] = nil }; lock.unlock()
         c.cancel()
     }
 }

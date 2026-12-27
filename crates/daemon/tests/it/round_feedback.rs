@@ -243,7 +243,7 @@ fn a_test_step_red_to_the_last_round_keeps_its_output_for_the_diagnosis() {
             "develop": [develop(r, "dev1", "RED-ONE"), develop(r, "dev2", "RED-TWO")],
             "diagnose": [diagnosis(r, "RED-TWO")],
         }),
-        "",
+        "diagnose = true",
     );
     let t = file_task(&d, "Never green");
     wait_state(&d, t, State::Failed, 600);
@@ -278,7 +278,7 @@ fn a_retry_from_review_that_approves_removes_the_old_findings() {
             "review": [changes("FINDING-ONLY"), [approve(1)]],
             "diagnose": [diagnosis(r, "not yet")],
         }),
-        "",
+        "diagnose = true",
     );
     let t = file_task(&d, "Reviewed twice");
     wait_state(&d, t, State::Failed, 600);

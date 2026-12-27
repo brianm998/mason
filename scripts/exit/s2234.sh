@@ -5,6 +5,7 @@
 # as selected with the reason `path` (src/a.rs by the glob src/**), leaves `docs` and `late` out
 # with their reasons, and runs nothing.
 set -euo pipefail
+. "$(dirname "${BASH_SOURCE[0]}")/../lib/e2e.sh"
 trap 'rc=$?; [ "$rc" -eq 0 ] || echo "FAILED (exit $rc) at line $LINENO: $BASH_COMMAND" >&2' ERR
 cd "$(git rev-parse --show-toplevel)"
 root=$(mktemp -d /tmp/mason-s2234.XXXXXX); daemon=""

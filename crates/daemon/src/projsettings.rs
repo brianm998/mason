@@ -27,6 +27,8 @@ pub enum Ty {
     Str,
     Int(i64, i64),
     Frac,
+    /// A number above 0, whole or not.
+    Num,
     Bool,
     List,
     Choice(&'static [&'static str]),
@@ -758,6 +760,23 @@ pub static KEYS: &[K] = &[
         Plain,
         Live,
     ),
+    // `after_run = { workflow, run_name }` (decision 3988).
+    k(
+        "schedule.*.after_run.workflow",
+        "proposals",
+        Str,
+        "null",
+        Plain,
+        Live,
+    ),
+    k(
+        "schedule.*.after_run.run_name",
+        "proposals",
+        Str,
+        "null",
+        Plain,
+        Live,
+    ),
     k("schedule.*.settle", "proposals", Str, "null", Plain, Live),
     k("schedule.*.min_gap", "proposals", Str, "null", Plain, Live),
     k(
@@ -817,6 +836,17 @@ pub static KEYS: &[K] = &[
         "\"review\"",
         Fixed,
         Restart,
+    ),
+    // -- Test groups (docs/test-groups.md)
+    k("test_groups.*.up_to_s", "testing", Ty::Num, "null", Plain, Live),
+    k("test_groups.*.steps", "testing", List, "[]", Plain, Live),
+    k(
+        "test_groups.*.on_red",
+        "testing",
+        Choice(&["red", "warn"]),
+        "\"red\"",
+        Guard,
+        Live,
     ),
 ];
 
@@ -920,6 +950,7 @@ fn type_json(ty: Ty) -> Value {
             json!({"kind": "integer", "min": lo, "max": if hi == NOLIM { Value::Null } else { json!(hi) }})
         }
         Ty::Frac => json!({"kind": "number", "min": 0, "max": 1}),
+        Ty::Num => json!({"kind": "number", "min": 0.001, "max": null}),
         Ty::Bool => json!({"kind": "boolean"}),
         Ty::List => json!({"kind": "list"}),
         Ty::Choice(c) => json!({"kind": "choice", "choices": c}),
@@ -1287,6 +1318,17 @@ fn to_item(k: &K, path: &str, v: &Value) -> Result<Item, Refused> {
             }
             Ok(value(n))
         }
+        Ty::Num => {
+            let n = v.as_f64().ok_or_else(|| must("a number above 0"))?;
+            if !(n.is_finite() && n >= 0.001) {
+                return Err(must("a number above 0"));
+            }
+            // A whole number stays written as one: `up_to_s = 20`.
+            Ok(match v.as_i64() {
+                Some(i) => value(i),
+                None => value(n),
+            })
+        }
         Ty::Bool => Ok(value(v.as_bool().ok_or_else(|| must("true or false"))?)),
         Ty::List => {
             let a = v.as_array().ok_or_else(|| must("a list of strings"))?;
@@ -1445,6 +1487,12 @@ pub fn diff(old: &str, new: &str) -> String {
         out.push_str(&format!("+ {l}\n"));
     }
     out
+}
+
+/// Why `c` may not make a change that weakens the guard `test_groups.<name>.on_red` covers.
+pub(crate) fn why_not_weaken(d: &Daemon, c: &Caller) -> Option<String> {
+    let key = find("test_groups.any.on_red")?;
+    why_not(d, c, key)
 }
 
 /// What a `set` request does to the file text; the keys it touched are checked for who may

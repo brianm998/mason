@@ -715,7 +715,9 @@ fn runtime_and_per_task_overrides_change_a_running_pipeline_and_runtime_ones_exp
     // Tests that never pass: the layers decide how many rounds it gets.
     let script = json!({"steps": {"explore": [explore_turn()], "develop": [develop_turn(), develop_turn(), develop_turn(), develop_turn(), develop_turn()]}});
     let s = scratch_with(Some(DEF_SKIP), script);
-    s.write_project("scratch", "exit 1", "");
+    // No recovery sessions: the script has no turn for one, so it would end with no verdict
+    // and the fallback ladder would retry the failed task, adding rounds behind the test.
+    s.write_project("scratch", "exit 1", "diagnose = false");
     let d = s.start();
     let now = mason_daemon::daemon::now_ms();
 
@@ -1294,4 +1296,11 @@ fn the_cargo_suites_set_the_test_wait_floor_and_keep_a_given_one() {
         workflow_env.contains("  MASON_TEST_MIN_WAIT_S: \"540\"\n"),
         "{workflow_env}"
     );
+}
+
+#[test]
+fn masons_own_landing_file_turns_the_blame_step_on() {
+    let c = mason_landing::config::parse(include_str!("../../../../.mason/landing.toml")).unwrap();
+    assert!(c.llm_blame);
+    assert!(c.ignored.is_empty(), "{:?}", c.ignored);
 }

@@ -15,6 +15,7 @@
 # The order is decision 1323's: priority, then when the task first started (no aging).
 # Waits poll the state; no fixed sleeps decide a result.
 set -euo pipefail
+. "$(dirname "${BASH_SOURCE[0]}")/../lib/e2e.sh"
 cd "$(git rev-parse --show-toplevel)"
 command -v python3 >/dev/null || { echo "s236 needs python3" >&2; exit 1; }
 root=$(mktemp -d /tmp/mason-s236.XXXXXX); daemon=""
@@ -134,7 +135,7 @@ project beta "sleep 20"
 
 "$bin/masond" --port 0 --data-dir "$root/d" --config-dir "$root/c" --heartbeat-ms 100 --sweep-ms 3600000 --max-concurrent 6 --owner "$owner" 2>>"$root/masond.log" &
 daemon=$!
-until m status >/dev/null 2>&1; do kill -0 "$daemon" || { cat "$root/masond.log" >&2; exit 1; }; sleep 0.1; done
+daemon_wait "$daemon" "$root/masond.log" m status || exit 1
 
 echo "== beta's test steps hold test-suite in turn; alpha's task arrives after them"
 b1=$(m task add "beta one" --project beta --explored --priority high --body x | task_id)
