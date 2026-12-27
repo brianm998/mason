@@ -571,6 +571,15 @@ fn main() {
             .await;
             let d_save = d_stop.clone();
             let _ = tokio::task::spawn_blocking(move || {
+                // The next start reads this: a stop on purpose is not a crash (#3995). First,
+                // so a slow save cannot cost it.
+                let _ = d_save.store.add_health(
+                    "stopped",
+                    "",
+                    None,
+                    "",
+                    mason_daemon::daemon::now_ms(),
+                );
                 d_save.save_cpu_history();
                 d_save.save_disk_history();
             })

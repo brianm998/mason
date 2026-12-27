@@ -709,6 +709,7 @@ pub fn gather(d: &Arc<Daemon>, now: u64) -> Facts {
             &[
                 "start",
                 "planned",
+                "stopped",
                 "cancelled",
                 "late",
                 "update_failed",
@@ -1182,10 +1183,11 @@ fn note_update(d: &Daemon, now: u64) {
 
 /// Record a daemon start, and run the loop.
 pub fn on_start(d: &Arc<Daemon>) {
-    // The row before this start says how the last daemon ended: a takeover (`planned`) or not.
+    // The row before this start says how the last daemon ended: a takeover (`planned`), a
+    // stop it was told to make (`stopped`), or neither.
     let previous = d
         .store
-        .health_since(&["start", "planned"], 0)
+        .health_since(&["start", "planned", "stopped"], 0)
         .ok()
         .and_then(|v| v.last().map(|r| r.kind.clone()));
     crate::takeover_cost::served(d, previous.as_deref());
