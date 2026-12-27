@@ -38,12 +38,57 @@ const CUT_OFF: [&str; 4] = [
 /// matched in the error of a git call, never in a suite's log.
 const GIT_ONLY: [&str; 2] = ["connection reset", "timed out"];
 
+/// Why git or curl could not verify a certificate (#4117): the network answered for another
+/// host, or this machine's CA list does not know the issuer. Matched only where [`CERTIFICATE_BY`]
+/// begins the report, so a product's own TLS words are not these. A self-signed or expired
+/// certificate is not listed: a test's own server has those.
+const CERTIFICATE: [&str; 3] = [
+    "ssl certificate problem: unable to get local issuer certificate",
+    "ssl: no alternative certificate subject name matches target host name",
+    "server certificate verification failed",
+];
+
+/// How curl begins that report (git's begins with the URL it could not access).
+const CERTIFICATE_BY: [&str; 2] = ["curl: (60) ", "curl: (51) "];
+
 /// Lines at the end of a suite's log that are looked at.
 const LOG_TAIL: usize = 40;
 
 /// Whether an error is the credential (or the account's rights) being refused.
 pub fn refused(e: &str) -> bool {
     mason_landing::promote::refused(e)
+}
+
+/// Where git or curl begin to report, in the lower-cased `l`, that a certificate does not verify.
+fn certificate_at(l: &str) -> Option<usize> {
+    const GIT: &str = "fatal: unable to access '";
+    let why = |s: &str| CERTIFICATE.iter().any(|m| s.starts_with(m));
+    l.find(GIT)
+        .filter(|at| {
+            l[at + GIT.len()..]
+                .split_once("': ")
+                .is_some_and(|(_, s)| why(s))
+        })
+        .or_else(|| {
+            CERTIFICATE_BY
+                .iter()
+                .find_map(|p| l.find(p).filter(|at| why(&l[at + p.len()..])))
+        })
+}
+
+/// Is the lower-cased line of a log git's or curl's own certificate report? It must begin the
+/// line: an assertion that quotes one does not.
+fn certificate_line_of_a_tool(l: &str) -> bool {
+    certificate_at(l.trim_start()) == Some(0)
+}
+
+/// git's or curl's report of a certificate that does not verify, wherever in `text` it is.
+/// Waiting may not cure one (an old CA list stays old), so an alert shows it.
+pub fn certificate_failure(text: &str) -> Option<String> {
+    text.lines().find_map(|line| {
+        let at = certificate_at(&line.to_ascii_lowercase())?;
+        Some(line[at..].trim().chars().take(200).collect())
+    })
 }
 
 fn server_error(l: &str) -> bool {
@@ -53,7 +98,7 @@ fn server_error(l: &str) -> bool {
 }
 
 /// Whether the error of a git call is the network's: name resolution, no route, a lost or timed
-/// out connection, a 5xx. A rejection the remote decided on is not.
+/// out connection, a 5xx, a certificate that does not verify. A rejection the remote decided on is not.
 pub fn is_network(e: &str) -> bool {
     if refused(e) {
         return false;
@@ -65,6 +110,7 @@ pub fn is_network(e: &str) -> bool {
         .chain(&GIT_ONLY)
         .any(|m| l.contains(m))
         || server_error(&l)
+        || certificate_failure(&l).is_some()
 }
 
 /// [`is_network`], or the remote rejecting a push for a reason of its own ("remote rejected"):
@@ -126,19 +172,27 @@ pub fn log_failure(output: &str) -> Option<String> {
     if tail.iter().any(|l| refused(l)) {
         return None;
     }
+    // A certificate report that a failing test printed is the product's.
+    let kept = outside_captures(output);
     tail.iter()
         .rev()
-        .find_map(|l| cause(l))
+        .find_map(|l| {
+            cause(l).filter(|_| {
+                !certificate_line_of_a_tool(&l.to_ascii_lowercase()) || kept.contains(l)
+            })
+        })
         .or_else(|| tool_failure(output))
 }
 
 fn cause(line: &str) -> Option<String> {
     let l = line.to_ascii_lowercase();
-    (UNREACHABLE.iter().chain(&CUT_OFF).any(|m| l.contains(m)) || server_error(&l))
+    (UNREACHABLE.iter().chain(&CUT_OFF).any(|m| l.contains(m))
+        || server_error(&l)
+        || certificate_line_of_a_tool(&l))
         .then(|| line.trim().chars().take(200).collect())
 }
 
-/// The cause line of a failure that cargo, git or ssh themselves report, wherever it is in the
+/// The cause line of a failure that cargo, git, ssh or SwiftPM themselves report, wherever it is in the
 /// log: an exit-scripts run's DNS lines sit far above its last forty `FAIL sNNN (not run: ...)`
 /// lines. A test that merely mentions a host never says what the tools say, so this is safe to
 /// ask of a run that names failing tests.
@@ -158,6 +212,8 @@ pub fn tool_failure(output: &str) -> Option<String> {
         let l = line.to_ascii_lowercase();
         CARGO_FAILED.iter().any(|m| l.contains(m))
             || (!line.starts_with(char::is_whitespace) && GIT_FAILED.iter().any(|m| l.contains(m)))
+            // SwiftPM prints git's error indented under this line of its own (#4117).
+            || l.starts_with("error: failed to clone repository")
     });
     if !by_tool || kept.iter().any(|l| refused(l)) {
         return None;
@@ -373,6 +429,8 @@ mod tests {
             "fatal: not a git repository",
             // Refused wins over anything else in the same text.
             "Permission denied (publickey). Connection reset by peer",
+            "remote: Invalid username or password\ncurl: (60) SSL certificate problem: unable to get local issuer certificate",
+            "certificate verify failed",
         ] {
             assert!(!is_network(e), "{e}");
             assert!(!is_transient(e), "{e}");
@@ -391,12 +449,63 @@ mod tests {
             None
         );
         assert_eq!(log_failure("Connection reset by peer\n"), None);
+        for line in [
+            "fatal: unable to access 'https://github.com/groue/Semaphore.git/': SSL: no alternative certificate subject name matches target host name 'github.com'",
+            "curl: (60) SSL certificate problem: unable to get local issuer certificate",
+        ] {
+            assert_eq!(log_failure(&format!("{line}\n")).as_deref(), Some(line));
+            assert!(is_network(line), "{line}");
+            assert_eq!(certificate_failure(line).as_deref(), Some(line));
+            // Inside a failing test's captured output it is the product talking.
+            let captured = format!("---- t::a stdout ----\n{line}\n\nfailures:\n    t::a\n");
+            assert_eq!(log_failure(&captured), None, "{line}");
+            assert_eq!(tool_failure(&captured), None, "{line}");
+            // So is an assertion that quotes it.
+            let quoted = format!("assertion failed: stderr was \"{line}\"\n  left: \"{line}\"\n");
+            assert_eq!(log_failure(&quoted), None, "{line}");
+        }
+        for own in [
+            "certificate verify failed\n",
+            "SSL certificate problem: unable to get local issuer certificate\n",
+            "assertion failed: the client said certificate verify failed\n",
+            "curl: (60) SSL certificate problem: self signed certificate\n",
+        ] {
+            assert_eq!(log_failure(own), None, "{own}");
+        }
         let early = format!("Could not resolve host: x\n{}", "more\n".repeat(LOG_TAIL));
         assert_eq!(log_failure(&early), None);
         assert_eq!(
             log_failure("Could not resolve host: x\nPermission denied (publickey).\n"),
             None
         );
+    }
+
+    #[test]
+    fn a_package_that_cannot_be_cloned_over_a_bad_certificate_is_the_networks() {
+        let log = |why: &str| {
+            format!(
+                "Fetching https://github.com/groue/Semaphore.git\n\
+                 Fetching https://github.com/apple/swift-log.git\n\
+                 warning: 'semaphore': skipping cache due to an error\n\
+                 error: Failed to clone repository https://github.com/groue/Semaphore.git:\n    \
+                 Cloning into bare repository '/tmp/repositories/Semaphore'...\n    \
+                 {why}\n\
+                 error: Failed to clone repository https://github.com/apple/swift-log.git:\n    \
+                 Cloning into bare repository '/tmp/repositories/swift-log'...\n    \
+                 {why}\n"
+            )
+        };
+        let bad = "fatal: unable to access 'https://github.com/groue/Semaphore.git/': SSL: no alternative certificate subject name matches target host name 'github.com'";
+        assert_eq!(log(bad).lines().count(), 9);
+        assert_eq!(tool_failure(&log(bad)).as_deref(), Some(bad));
+        assert_eq!(log_failure(&log(bad)).as_deref(), Some(bad));
+        // Far above the end of a long log, SwiftPM's own line still finds it.
+        let early = format!("{}{}", log(bad), "more\n".repeat(LOG_TAIL));
+        assert_eq!(log_failure(&early).as_deref(), Some(bad));
+        // A repository that is not there is the change's own red.
+        let gone = log("remote: Repository not found.\n    fatal: repository 'https://github.com/groue/Semaphor.git/' not found");
+        assert_eq!(tool_failure(&gone), None);
+        assert_eq!(log_failure(&gone), None);
     }
 
     #[test]
