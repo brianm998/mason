@@ -182,6 +182,8 @@ public enum LandingPages {
 /// The pages' loaded data, kept on the model and fed by the daemon's answers.
 public struct LandingPagesState {
     public var detail: Mason_V1_BatchDetail?
+    /// Which connection `detail` came over (#3771).
+    public internal(set) var detailEpoch: UInt64 = 0
     public var detailError: String?
     public private(set) var historyProject = ""
     public private(set) var history: [Mason_V1_BatchHistoryLine] = []
@@ -273,6 +275,7 @@ extension MonitorModel {
     func handleLanding(result r: Mason_V1_CommandResult) {
         if r.id.hasPrefix("batch:") {
             if r.ok, let d = LandingPages.decode(Mason_V1_BatchDetail.self, r.json), d.found {
+                landingPages.detailEpoch = welcomes
                 landingPages.detail = d
                 landingPages.detailError = nil
             } else if !r.ok { landingPages.detailError = r.error }

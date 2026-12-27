@@ -312,6 +312,7 @@ fn a_rollback_files_one_proposal_for_the_owner_and_only_one() {
         "cafebabecafebabe",
         mason_daemon::daemon::now_ms(),
     );
+    rt.set_rollback_rule("long");
     selfguard::on_start(&w.d);
     selfguard::on_start(&w.d);
     let tasks: Vec<_> =
@@ -327,6 +328,16 @@ fn a_rollback_files_one_proposal_for_the_owner_and_only_one() {
     assert_eq!(t.state, State::Proposed, "it waits for the owner");
     assert!(
         t.body.contains("deadbeefdeadbeef") && t.body.contains("cafebabecafebabe"),
+        "{}",
+        t.body
+    );
+    assert!(
+        t.body.contains("exited uncleanly five times in an hour"),
+        "it names the rule that fired: {}",
+        t.body
+    );
+    assert!(
+        t.body.contains('\n') && !t.body.contains("\\n"),
         "{}",
         t.body
     );

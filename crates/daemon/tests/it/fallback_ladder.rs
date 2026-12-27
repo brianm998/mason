@@ -220,3 +220,85 @@ fn a_queued_diagnosis_whose_task_closed_stops_waiting() {
     assert!(!alive(), "the wait ends with the task");
     assert!(!fallback::task_open(&d, t));
 }
+
+// ---- a session that cannot reach its API (#3937) --------------------------------------------
+
+fn unreachable_turn() -> serde_json::Value {
+    json!([{"replay": format!(
+        "{}/../adapters/fixtures/claude/synthetic_api_unreachable.jsonl",
+        env!("CARGO_MANIFEST_DIR")
+    )}])
+}
+
+fn verdict_turn() -> serde_json::Value {
+    json!([{"call": {"tool": "submit_diagnosis", "args": {
+        "summary": "the step cannot pass as it stands",
+        "quote": "the step failed",
+        "cause": "code_defect",
+        "evidence_lines": ["the step failed"],
+        "options": [
+            {"label": "Cancel the task", "recommended": true, "action": "cancel"},
+            {"label": "Retry from develop", "recommended": false, "action": "retry",
+             "note": "try again"}]}}}])
+}
+
+/// A failed task and a world whose diagnosis sessions run `turns`, one each.
+fn offline(turns: Vec<serde_json::Value>, hold: Duration) -> (Scratch, Arc<Daemon>, TaskId) {
+    let s = Scratch::new("true", json!({"steps": {"diagnose": turns}}));
+    s.write_project("scratch", "true", "diagnose = false\n");
+    let d = s.start_with(|c| {
+        c.auto_retry_tick = Duration::from_secs(3600);
+        c.network_backoff = vec![Duration::from_millis(10); 2];
+        c.network_agent_hold = hold;
+    });
+    mason_daemon::attention::pause(&d, "", "claims", "test", 3600).unwrap();
+    let t = file(&d, "offline");
+    fail(&d, t, "the step failed");
+    (s, d, t)
+}
+
+fn diagnose(d: &Arc<Daemon>, t: TaskId) {
+    let run = mason_daemon::http::latest_run(&d.world().unwrap(), t);
+    mason_daemon::diagnose::start(d, t, StepRunId(run), true).unwrap();
+}
+
+fn noted_outage(d: &Arc<Daemon>, t: TaskId) -> bool {
+    d.net.all().iter().any(|(_, task)| *task == t.0)
+}
+
+#[test]
+fn a_diagnosis_that_cannot_reach_its_api_waits_and_spends_no_retry() {
+    let turns = vec![unreachable_turn(), unreachable_turn(), verdict_turn()];
+    let (_s, d, t) = offline(turns, Duration::from_secs(60));
+    diagnose(&d, t);
+    wait_for("a verdict", 120, || {
+        !d.store.diagnoses(Some(t.0)).unwrap().is_empty()
+    });
+    let rows = d.store.diagnoses(Some(t.0)).unwrap();
+    assert_eq!(rows.len(), 1, "{rows:?}");
+    assert_ne!(rows[0].verdict, "none", "{rows:?}");
+    assert_eq!(rows_of(&d, t, fallback::TIER_CAUSE), 0);
+    assert_eq!(rows_of(&d, t, fallback::DEVELOP_CAUSE), 0);
+    assert_eq!(retries(&d, t), 0);
+    assert!(noted_outage(&d, t));
+}
+
+#[test]
+fn a_network_that_stays_down_leaves_a_waiting_row_and_no_diagnosis() {
+    let turns = (0..10).map(|_| unreachable_turn()).collect();
+    let (_s, d, t) = offline(turns, Duration::from_millis(20));
+    diagnose(&d, t);
+    wait_for("the waiting row", 120, || {
+        d.store
+            .recoveries(Some(t.0))
+            .unwrap()
+            .iter()
+            .any(|r| r.decision == "waiting" && r.why.starts_with("no session started"))
+    });
+    assert!(d.store.diagnoses(Some(t.0)).unwrap().is_empty());
+    assert_eq!(rows_of(&d, t, fallback::TIER_CAUSE), 0);
+    assert_eq!(rows_of(&d, t, fallback::DEVELOP_CAUSE), 0);
+    assert_eq!(retries(&d, t), 0);
+    assert_eq!(state(&d, t), State::Failed);
+    assert!(noted_outage(&d, t));
+}

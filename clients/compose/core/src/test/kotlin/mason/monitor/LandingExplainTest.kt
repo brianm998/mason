@@ -27,6 +27,14 @@ class LandingExplainTest {
         assertEquals(listOf("split run 3"), LandingExplain.reproducers(t))
     }
 
+    @Test fun aWarnedTestIsYellowAndSaysSo() {
+        val t = RedTest(rerun = "reproduced", base = "red_different", outcome = "warned")
+        assertEquals(listOf("warn", "warn"), LandingExplain.chips(t).map { it.tone })
+        assertEquals("warning only", LandingExplain.outcome(t))
+        val r = mason.v1.BatchSuiteRun(suite = "cargo", result = "warned")
+        assertEquals("cargo (warning)", LandingExplain.suiteHead(r))
+    }
+
     @Test fun orderedPutsRealFirst() {
         val ts = listOf(RedTest(name = "c"), RedTest(name = "b", rerun = "passed"), RedTest(name = "a", rerun = "reproduced"))
         assertEquals(listOf("a", "b", "c"), LandingExplain.ordered(ts).map { it.name })

@@ -763,11 +763,7 @@ pub(super) fn suite_settled(
     landed: &str,
     tip: &str,
 ) -> Option<String> {
-    let moved = row
-        .reason
-        .strip_prefix(OWED_TO_FULL_TEST)
-        .unwrap_or(&row.reason)
-        .starts_with(MOVED_BASE_DEBT);
+    let moved = is_moved_base_debt(&row.reason);
     suite_proof(d, p, row, suite, landed, tip)
         .or_else(|| {
             (!moved)
@@ -2877,6 +2873,17 @@ fn pay_inner(
                 }
                 verdicts.push(notes.join("; "));
             }
+            SuiteRun::Done {
+                outcome: SuiteOutcome::Warned,
+                notes,
+                ..
+            } => {
+                // Not paid for the tests that failed, but nothing a code change is owed for.
+                all_green = false;
+                let why = notes.join("; ");
+                verdicts.push(why.clone());
+                flaky_only.get_or_insert(why);
+            }
             SuiteRun::Done { notes, .. } if repay.is_some() && only_unrun_excused(&notes) > 0 => {
                 // The same scripts never started at the base either: unfinished, not red.
                 all_green = false;
@@ -3340,6 +3347,11 @@ mod debt_settle_rules {
         assert_eq!(batch_ran_whole(WHOLE, &stopped, "checks"), None);
         let late = detail(&[], &["checks"]);
         assert_eq!(batch_ran_whole(WHOLE, &late, "checks"), None);
+        // Nor a run its test groups left tests out of.
+        let grouped = detail(&["checks: test groups: 1 of 3 picked tests left out (slow 1)"], &[]);
+        assert_eq!(batch_ran_whole(WHOLE, &grouped, "checks"), None);
+        let reused = detail(&["checks: 3 test(s) left out because a member already passed them"], &[]);
+        assert_eq!(batch_ran_whole(WHOLE, &reused, "checks"), None);
         // Another suite's stop note says nothing of this one.
         let other = detail(&["lint: skipped by the owner (debt #5)"], &[]);
         assert!(batch_ran_whole(WHOLE, &other, "checks").is_some());

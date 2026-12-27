@@ -326,6 +326,17 @@ exec sh checks.sh integration
 /// `world`, with `integration` given a `build` (`sh build.sh integration`) and a `rerun`
 /// (`sh rerun.sh {tests}`), the way `cargo-workspace` has one.
 pub fn world_rerun(landing_toml: &str, files: &[(&str, &str)]) -> W {
+    world_rerun_in(landing_toml, files, false)
+}
+
+/// `world_rerun`, waiting out the window the way `world` does: a batch forms only when it is
+/// full or the window ends, never because no other task happened to be moving at that moment
+/// (between two of a test's `task` calls).
+pub fn world_rerun_windowed(landing_toml: &str, files: &[(&str, &str)]) -> W {
+    world_rerun_in(landing_toml, files, true)
+}
+
+fn world_rerun_in(landing_toml: &str, files: &[(&str, &str)], window_always: bool) -> W {
     let s = Scratch::new("true", json!({"steps": {}}));
     s.write_project("scratch", "true", "");
     let header = "[suite.integration]\ncommand = \"sh checks.sh integration\"\n";
@@ -347,7 +358,10 @@ pub fn world_rerun(landing_toml: &str, files: &[(&str, &str)]) -> W {
     all.extend_from_slice(files);
     s.push_files(&all, "project setup");
     sh(&s.repo, &["fetch", "-q", "origin"]);
-    let d = s.start_with(|c| c.env_retry = Duration::from_millis(200));
+    let d = s.start_with(|c| {
+        c.env_retry = Duration::from_millis(200);
+        c.landing_window_always = window_always;
+    });
     mason_daemon::attention::pause(&d, "", "claims", "test", 3600).unwrap();
     W { s, d }
 }

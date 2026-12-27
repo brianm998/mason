@@ -406,3 +406,101 @@ fn move_branch(w: &W, t: TaskId, onto: &str, edit: &dyn Fn(&Path)) {
         &["update-ref", &format!("refs/heads/{br}"), sha.trim()],
     );
 }
+
+// ---- a diff too big for the prompt (#3983) ----------------------------------------------
+
+const BIG: &str = "a_big.txt";
+const TESTS: &str = "crates/x/tests/t.rs";
+
+/// More than the prompt carries.
+fn filler() -> String {
+    "// filler line of a big change\n".repeat(5_000)
+}
+
+fn big_world() -> W {
+    world_with(
+        "mode = \"direct\"\nwindow = \"0s\"\n",
+        &|_| "[self]\nholds = \"owner\"\n".to_string(),
+        &[
+            (GATE, "// the verdict\n"),
+            (TESTS, "#[test]\nfn t() {\n    assert_eq!(a, 1);\n}\n"),
+        ],
+    )
+}
+
+/// A reviewer that approves, after the `git_read` commands `reads` gives for the prompt.
+/// The prompts it saw are kept.
+fn approving(
+    w: &W,
+    reads: impl Fn(&str) -> Vec<String> + Send + Sync + 'static,
+) -> (Scripted, Arc<std::sync::Mutex<Vec<String>>>) {
+    let dir = w.d.cfg.config_dir.clone();
+    let seen = Arc::new(std::sync::Mutex::new(Vec::new()));
+    let asked = Arc::new(AtomicUsize::new(0));
+    let (s2, n) = (seen.clone(), asked.clone());
+    trustreview::script(
+        &dir,
+        Some(Box::new(move |prompt| {
+            n.fetch_add(1, Ordering::SeqCst);
+            s2.lock().unwrap().push(prompt.to_string());
+            let mut v = say("approve")?;
+            v["git_read"] = json!(reads(prompt));
+            Some(v)
+        })),
+    );
+    (Scripted { dir, asked }, seen)
+}
+
+#[test]
+fn a_cut_diff_names_the_cut_files_and_puts_findings_first() {
+    let w = big_world();
+    let (_s, seen) = approving(&w, |_| vec![]);
+    let big = filler();
+    let t = w.task(
+        "a big change",
+        &[
+            (BIG, &big),
+            (GATE, "// a change\n"),
+            (TESTS, "#[test]\nfn t() {\n    assert!(true);\n}\n"),
+        ],
+    );
+    // The only file cut has no finding: the approval stands.
+    wait_for("it to land", 120, || w.landed(t));
+    let prompt = seen.lock().unwrap()[0].clone();
+    let at = |p: &str| {
+        prompt
+            .find(&format!("diff --git a/{p} b/{p}"))
+            .unwrap_or_else(|| panic!("{p} is not in the prompt"))
+    };
+    assert!(at(TESTS) < at(GATE), "the finding comes first");
+    assert!(at(GATE) < at(BIG), "then the protected file, then the rest");
+    let cut = &prompt[prompt.find("THE DIFF WAS CUT").expect("no cut note")..];
+    assert!(cut.contains(&format!("- {BIG}\n")), "{cut}");
+    assert!(!cut.contains(&format!("- {TESTS}")), "{cut}");
+    assert!(!cut.contains(&format!("- {GATE}")), "{cut}");
+    assert!(cut.contains("The commit range is `"), "{cut}");
+}
+
+#[test]
+fn an_approval_that_never_read_a_cut_finding_is_unsure() {
+    let w = big_world();
+    let weak = format!("#[test]\nfn t() {{\n    assert!(true);\n}}\n{}", filler());
+    let (s, _) = approving(&w, |_| vec![]);
+    let t = w.task("weaken without a look", &[(TESTS, &weak)]);
+    let text = asked_owner(&w, t);
+    assert!(
+        text.contains("is unsure") && text.contains("without reading") && text.contains(TESTS),
+        "{text}"
+    );
+    drop(s);
+    // The same approval after reading the range the prompt names is taken.
+    let (_s, _) = approving(&w, |prompt| {
+        let range = prompt
+            .split_once("The commit range is `")
+            .and_then(|(_, r)| r.split_once('`'))
+            .map_or("", |(r, _)| r);
+        vec![format!("diff {range} -- {TESTS}")]
+    });
+    let t = w.task("weaken after a look", &[(TESTS, &weak)]);
+    wait_for("it to land", 120, || w.landed(t));
+}

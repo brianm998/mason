@@ -1,7 +1,12 @@
 // SPDX-License-Identifier: GPL-3.0-or-later
 package mason.android.ui
 
+import androidx.compose.animation.AnimatedVisibility
 import androidx.compose.animation.core.animateFloatAsState
+import androidx.compose.animation.expandHorizontally
+import androidx.compose.animation.fadeIn
+import androidx.compose.animation.fadeOut
+import androidx.compose.animation.shrinkHorizontally
 import androidx.compose.foundation.clickable
 import androidx.compose.foundation.layout.*
 import androidx.compose.ui.graphics.graphicsLayer
@@ -176,7 +181,8 @@ fun TaskRowItem(r: TaskRow, accounts: Int, onClick: () -> Unit) {
 /** The page a row pushed. Pages a phone does not have (the pipeline's graph, health, agent sessions) are not offered. */
 @Composable
 fun DetailScreen(model: MonitorModel, page: Page, onOpen: (Page) -> Unit, settings: @Composable () -> Unit) {
-    Column(Modifier.fillMaxSize().verticalScroll(rememberScrollState()).padding(bottom = 24.dp)) {
+    val scroll = rememberScrollState()
+    Column(Modifier.fillMaxSize().verticalScroll(scroll).padding(bottom = 24.dp)) {
         if (!model.connected && page != Page.Settings) {
             Text("Not connected: showing nothing until the daemon answers.", Modifier.padding(16.dp))
             return@Column
@@ -192,7 +198,7 @@ fun DetailScreen(model: MonitorModel, page: Page, onOpen: (Page) -> Unit, settin
             Page.Usage -> UsagePage(model, onOpen)
             Page.Settings -> settings()
             is Page.Section -> SectionPage(model, page.name, onOpen)
-            Page.Graph -> GraphPage(model, onOpen)
+            Page.Graph -> CompositionLocalProvider(LocalPageScroll provides scroll) { GraphPage(model, onOpen) }
             Page.Timeline -> TimelinePage(model, onOpen)
             Page.Hosts -> Text("The Hosts page opens on the Mac or desktop monitor.", Modifier.padding(16.dp))
             Page.Projects -> ProjectsPage(model, onOpen)
@@ -250,13 +256,14 @@ private fun HomeLanding(model: MonitorModel, open: (Page) -> Unit) {
     if (preview.isEmpty) {
         Text("Nothing is landing.", Modifier.padding(horizontal = 16.dp), style = MaterialTheme.typography.bodyMedium)
     }
-    for (p in preview.projects) {
+    val epoch = model.project to model.landingFrom
+    MovingList(distinctRows(preview.projects.map { "p:${it.name}" to it }), epoch) { p, _ ->
         Column(Modifier.padding(horizontal = 16.dp, vertical = 4.dp).testTag("home:landing-project:${p.name}")) {
             Text(p.name, style = MaterialTheme.typography.titleSmall)
             p.batchSummaries.forEach { Text(it, style = MaterialTheme.typography.bodySmall) }
             Text("${p.queuedCount} queued", style = MaterialTheme.typography.bodySmall, color = MaterialTheme.colorScheme.onSurfaceVariant)
             p.attentionLines.forEach { Text(it, style = MaterialTheme.typography.bodySmall, color = MaterialTheme.colorScheme.error) }
-            p.tasks.forEach { t ->
+            MovingList(distinctRows(p.tasks.map { "t:${it.task}" to it }), epoch) { t, _ ->
                 model.sectionRows("landing").firstOrNull { it.id == t.task }?.let { r -> TaskRowItem(r, model.accountCount) { open(Page.Task(r.id)) } }
                     ?: Text("${t.key} ${t.title}".trim(), Modifier.clickable { open(Page.Task(t.task)) }.padding(horizontal = 24.dp, vertical = 4.dp))
             }
@@ -345,11 +352,12 @@ private fun SectionPage(model: MonitorModel, name: String, open: (Page) -> Unit)
 
 /** Land now on the lists and the task page: owner devices only, a one-line confirm, then the pending-command label. */
 @Composable
-private fun LandNowButton(model: MonitorModel, target: LandNowTarget, shown: Boolean, modifier: Modifier = Modifier.padding(horizontal = 24.dp), busy: Boolean = false) {
+private fun LandNowButton(model: MonitorModel, target: LandNowTarget, shown: Boolean, modifier: Modifier = Modifier.padding(horizontal = 24.dp), busy: Boolean = false, asks: Boolean = true) {
     if (!shown) return
     val pending = model.landNowLabel(target)
     OutlinedButton(onClick = { model.askLandNow(target) }, modifier, enabled = pending == null && !busy) { Text(pending ?: "Land now") }
-    if (model.landNowAsk == target) {
+    // A row fading out does not hold the question open.
+    if (asks && model.landNowAsk == target) {
         AlertDialog(
             onDismissRequest = { model.cancelLandNow() },
             text = { Text(target.confirmText) },
@@ -365,26 +373,51 @@ private fun LandingPage(model: MonitorModel) {
     if (l == null) { Text("Loading…", Modifier.padding(16.dp)); return }
     if (l.frozen) Text("Landing is frozen. ${l.note}", Modifier.padding(16.dp), color = MaterialTheme.colorScheme.error)
     for (m in l.modes) Text(m, Modifier.padding(horizontal = 16.dp, vertical = 2.dp), style = MaterialTheme.typography.bodySmall)
-    Heading("Queue (${l.queue.size})")
-    if (l.queue.isEmpty()) Text("Nothing is waiting to land.", Modifier.padding(horizontal = 16.dp))
-    for (r in l.queue) {
-        TaskRowItem(r, model.accountCount) {}
-        if (model.canAct && "land_now" in r.allowed_actions) {
-            LandNowButton(model, LandNowTarget.Task(r.id), true)
+    MovingList(phoneLandingItems(l), model.project to model.landingFrom) { item, leaving ->
+        when (item) {
+            is PhoneLandingItem.Title -> Heading(item.text)
+            PhoneLandingItem.QueueEmpty -> Text("Nothing is waiting to land.", Modifier.padding(horizontal = 16.dp))
+            is PhoneLandingItem.Queued -> {
+                val r = item.row
+                TaskRowItem(r, model.accountCount) {}
+                LandNowButton(model, LandNowTarget.Task(r.id), model.canAct && "land_now" in r.allowed_actions, asks = !leaving)
+            }
+            is PhoneLandingItem.Batch -> {
+                val b = item.batch
+                Text("Batch #${b.id} · ${mason.monitor.LandingCards.batchSizeText(b)} ${b.phase}${if (b.running) " (running)" else ""}: ${b.tasks.joinToString(" ") { "#$it" }}", Modifier.padding(horizontal = 24.dp, vertical = 2.dp), style = MaterialTheme.typography.bodySmall)
+                LandNowButton(model, LandNowTarget.Batch(b.id), model.canLandNow(b), asks = !leaving)
+            }
+            is PhoneLandingItem.Debt -> {
+                val d = item.debt
+                Text("#${d.task}  ${d.scope}  ${d.status}: ${d.reason}", Modifier.padding(horizontal = 24.dp, vertical = 2.dp), style = MaterialTheme.typography.bodySmall)
+            }
         }
-    }
-    if (l.batches.isNotEmpty()) {
-        Heading("Batches")
-        for (b in l.batches) {
-            Text("Batch #${b.id} · ${mason.monitor.LandingCards.batchSizeText(b)} ${b.phase}${if (b.running) " (running)" else ""}: ${b.tasks.joinToString(" ") { "#$it" }}", Modifier.padding(horizontal = 24.dp, vertical = 2.dp), style = MaterialTheme.typography.bodySmall)
-            LandNowButton(model, LandNowTarget.Batch(b.id), model.canLandNow(b))
-        }
-    }
-    if (l.debts.isNotEmpty()) {
-        Heading("Debts")
-        for (d in l.debts) Text("#${d.task}  ${d.scope}  ${d.status}: ${d.reason}", Modifier.padding(horizontal = 24.dp, vertical = 2.dp), style = MaterialTheme.typography.bodySmall)
     }
 }
+
+/** One thing in the Landing page's lists, headings included, so that they move with what is under them. */
+internal sealed interface PhoneLandingItem {
+    data class Title(val text: String) : PhoneLandingItem
+    data object QueueEmpty : PhoneLandingItem
+    data class Queued(val row: TaskRow) : PhoneLandingItem
+    data class Batch(val batch: BatchLine) : PhoneLandingItem
+    data class Debt(val debt: DebtLine) : PhoneLandingItem
+}
+
+/** The Landing page's queue, batches and debts in reading order, each under a key that says what it is. */
+internal fun phoneLandingItems(l: LandingView): List<Pair<String, PhoneLandingItem>> = distinctRows(buildList {
+    add("h:queue" to PhoneLandingItem.Title("Queue (${l.queue.size})"))
+    if (l.queue.isEmpty()) add("q:none" to PhoneLandingItem.QueueEmpty)
+    for (r in l.queue) add("q:${r.id}" to PhoneLandingItem.Queued(r))
+    if (l.batches.isNotEmpty()) {
+        add("h:batches" to PhoneLandingItem.Title("Batches"))
+        for (b in l.batches) add("b:${b.id}" to PhoneLandingItem.Batch(b))
+    }
+    if (l.debts.isNotEmpty()) {
+        add("h:debts" to PhoneLandingItem.Title("Debts"))
+        for (d in l.debts) add("d:${d.id}" to PhoneLandingItem.Debt(d))
+    }
+})
 
 /** What the phone Releases page draws: the configured trains as cards, then the projects with no train (read-only, no buttons). */
 class PhoneReleases(val cards: List<Releases.Card>, val notSetUp: List<Releases.Card>, val problems: List<String>)
@@ -570,13 +603,29 @@ private fun TaskActions(model: MonitorModel, row: TaskRow, failedPage: mason.mon
     Row(Modifier.padding(horizontal = 16.dp, vertical = 8.dp), horizontalArrangement = Arrangement.spacedBy(8.dp)) {
         if ("diagnose" in row.allowed_actions) OutlinedButton(onClick = { model.diagnose(row.id) }, enabled = !model.isBusy(row.id)) { Text(model.pendingLabel(row.id, "diagnose") ?: "Diagnose") }
         if (folded && "cancel" in row.allowed_actions) {
-            TextButton(onClick = { otherOpen = !otherOpen }) { Text(if (otherOpen) "Other actions ▾" else "Other actions ▸") }
-            if (otherOpen) OutlinedButton(onClick = askCancel) { Text("Cancel") }
+            // Another task starts closed, with nothing to animate.
+            key(row.id) {
+                // One item of the row, so that the gap before Cancel opens and closes with it.
+                Row {
+                    TextButton(onClick = { otherOpen = !otherOpen }) { Text(if (otherOpen) "Other actions ▾" else "Other actions ▸") }
+                    val motion = LocalMotion.current
+                    AnimatedVisibility(
+                        otherOpen,
+                        enter = expandHorizontally(motion.normalSpec(), expandFrom = androidx.compose.ui.Alignment.Start) + fadeIn(motion.normalSpec()),
+                        exit = shrinkHorizontally(motion.normalSpec(), shrinkTowards = androidx.compose.ui.Alignment.Start) + fadeOut(motion.normalSpec()),
+                    ) { OutlinedButton(onClick = { tapWhileOpen(otherOpen, askCancel) }, Modifier.padding(start = 8.dp)) { Text("Cancel") } }
+                }
+            }
         } else if ("cancel" in row.allowed_actions) OutlinedButton(onClick = askCancel) { Text("Cancel") }
         model.actionError(row.id)?.let { Text(it, style = MaterialTheme.typography.bodySmall) }
         if ("skip_test" in row.allowed_actions) OutlinedButton(onClick = { model.skipTest(row.id, row.step) }, enabled = !model.isBusy(row.id)) { Text(model.pendingLabel(row.id, "skip_test") ?: "Skip testing") }
         LandNowButton(model, LandNowTarget.Task(row.id), "land_now" in row.allowed_actions, Modifier, model.isBusy(row.id))
     }
+}
+
+/** A folded button stays on screen while it leaves; a tap on it then does nothing. */
+internal fun tapWhileOpen(open: Boolean, action: () -> Unit) {
+    if (open) action()
 }
 
 /** A question: each option is a button (several can be checked on a multi-select card), and Other takes free text. */

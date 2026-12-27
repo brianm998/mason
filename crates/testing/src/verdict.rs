@@ -229,6 +229,8 @@ pub enum SuiteOutcome {
     Flaky,
     /// Failures excused as baseline or quarantined.
     Excused,
+    /// Every test that still failed is in a `warn` test group: it passes with a warning.
+    Warned,
     /// Force-skipped. A debt was recorded.
     Skipped,
     /// Ran but proved nothing.
@@ -282,9 +284,10 @@ impl SuiteOutcome {
         match self {
             SuiteOutcome::Proven | SuiteOutcome::Reused => Some(Closing::Verified),
             SuiteOutcome::NotSelected => None,
-            SuiteOutcome::Flaky | SuiteOutcome::Excused | SuiteOutcome::Skipped => {
-                Some(Closing::Unverified)
-            }
+            SuiteOutcome::Flaky
+            | SuiteOutcome::Excused
+            | SuiteOutcome::Warned
+            | SuiteOutcome::Skipped => Some(Closing::Unverified),
             SuiteOutcome::Vacuous | SuiteOutcome::Environmental | SuiteOutcome::Failed => {
                 Some(Closing::Unproven)
             }
@@ -298,6 +301,7 @@ impl SuiteOutcome {
             SuiteOutcome::NotSelected => "not selected for this change",
             SuiteOutcome::Flaky => "passed only on a rerun",
             SuiteOutcome::Excused => "failures excused (baseline or quarantine)",
+            SuiteOutcome::Warned => "warning: long tests failed",
             SuiteOutcome::Skipped => "skipped by force, a debt was recorded",
             SuiteOutcome::Vacuous => "ran but proved nothing",
             SuiteOutcome::Environmental => "could not run: the environment's fault",

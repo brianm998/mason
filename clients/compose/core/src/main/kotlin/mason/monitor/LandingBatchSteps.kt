@@ -18,7 +18,7 @@ data class LandingBatchStepRow(
     val duration: String,
     /** "passed", "red", "landed", "parked", "running", ... */
     val outcome: String,
-    /** "good", "bad" or "neutral". */
+    /** "good", "bad", "warn" or "neutral". */
     val tone: String,
     val open: Boolean,
 )
@@ -47,6 +47,7 @@ object LandingBatchSteps {
 
     internal fun outcomeText(s: BatchStep): Pair<String, String> {
         if (s.state == "current") return "running" to "neutral"
+        if (s.outcome == "warned" || s.outcome == "warn") return "passed with warnings" to "warn"
         if (s.outcome.isNotEmpty()) return s.outcome to when (s.outcome) {
             "landed" -> "good"
             "parked", "failed", "abandoned", "interrupted" -> "bad"

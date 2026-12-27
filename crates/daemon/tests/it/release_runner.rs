@@ -82,6 +82,7 @@ struct Stub {
     red: Mutex<bool>,
     ci: Mutex<Ci>,
     secret: Mutex<Option<String>>,
+    logs: Mutex<Option<PathBuf>>,
     on_ci: Mutex<Option<Box<dyn Fn() + Send>>>,
     /// Scripted readings (task 3060): each look takes the next; none left, `ci` answers.
     readings: Mutex<std::collections::VecDeque<CiReading>>,
@@ -89,6 +90,9 @@ struct Stub {
 }
 
 impl Judge for Stub {
+    fn log_dir(&self) -> Option<PathBuf> {
+        self.logs.lock().unwrap().clone()
+    }
     fn base_red(&self) -> Result<bool, String> {
         Ok(*self.red.lock().unwrap())
     }
@@ -136,11 +140,27 @@ impl Host for Spy {
         self.inner.ci_reading(sha)
     }
     fn ci_pause(&self, _cancelled: &dyn Fn() -> bool) {}
+    fn on_remote_base(&self, sha: &str) -> Result<bool, String> {
+        self.inner.on_remote_base(sha)
+    }
+    fn bump_pinned(
+        &self,
+        t: &Train,
+        v: &str,
+        b: u64,
+        tag: &str,
+        sha: &str,
+    ) -> Result<Option<String>, String> {
+        self.inner.bump_pinned(t, v, b, tag, sha)
+    }
     fn workflow_files(&self, sha: &str) -> Vec<(String, String)> {
         self.inner.workflow_files(sha)
     }
     fn registration_file(&self) -> String {
         "projects/scratch.toml".into()
+    }
+    fn log_path(&self, train: &str, build: u64) -> Option<String> {
+        self.inner.log_path(train, build)
     }
     fn now_ms(&self) -> u64 {
         self.clock.load(Ordering::SeqCst)
@@ -248,6 +268,7 @@ fn stub() -> Arc<Stub> {
         red: Mutex::new(false),
         ci: Mutex::new(Ci::Green),
         secret: Mutex::new(None),
+        logs: Mutex::default(),
         on_ci: Mutex::new(None),
         readings: Mutex::default(),
         reads: Mutex::new(0),
@@ -302,6 +323,7 @@ impl Rig {
         wait: Duration,
     ) -> Rig {
         let stub = stub();
+        *stub.logs.lock().unwrap() = Some(root.join("logs"));
         let fake = Arc::new(FakeRelease::new());
         let clock = Arc::new(AtomicU64::new(START));
         let (runner, spy_log) = build_runner(root, &store, &stub, &fake, hook, wait, &clock);
@@ -328,6 +350,7 @@ impl Rig {
             trigger: "test".into(),
             version: Some("3.0.4".into()),
             ci_override: None,
+            pinned: None,
         }
     }
 
@@ -599,15 +622,27 @@ fn create_draft_is_idempotent_and_never_latest() {
 fn a_failure_before_upload_removes_the_tag_the_draft_and_the_bump() {
     let rig = Rig::new();
     rig.fake.script(Scenario::FailedBeforeUpload);
+    rig.fake.set_failures(a_failed_compile());
+    let token = ["gh", "p_", &"a1".repeat(20)].concat();
+    rig.fake
+        .set_job_log(Ok(&format!("compiling\nerror: no such module\ntoken {token}")));
     let fin = rig.runner.start(&rig.job()).unwrap();
     assert_eq!(fin.outcome, ReleaseOutcome::FailedBeforeUpload, "{fin:?}");
+    assert_eq!(
+        build_reason(&rig),
+        "the build run ended Failed: iOS App: failed at step \"Compile\""
+    );
+    let r = rig.records().pop().unwrap();
+    let log = std::fs::read_to_string(&r.log_path).unwrap();
+    assert!(log.contains("error: no such module"), "{log}");
+    assert!(log.contains("[secret]") && !log.contains(&token), "{log}");
     assert!(
         fin.errors.iter().all(|e| !e.contains("not deleted")),
         "{fin:?}"
     );
     assert!(rig.tags().is_empty() && rig.local_tags().is_empty());
     assert_eq!(rig.fake.deleted(), ["v3.0.4-1"]);
-    assert_eq!(rig.on_origin("VERSION"), "0.1.0", "the bump is reverted");
+    assert_eq!(rig.on_origin("VERSION"), "0.1.0", "the bump is reverted: {fin:?}");
     assert_eq!(rig.on_origin("BUILD"), "0");
     assert_eq!(
         gi(&rig.repo, &["rev-parse", "main"]),
@@ -615,6 +650,30 @@ fn a_failure_before_upload_removes_the_tag_the_draft_and_the_bump() {
     );
     let r = rig.records().pop().unwrap();
     assert_eq!(Rig::step_state(&r, "build"), Some(ReleaseStepState::Failed));
+}
+
+fn a_failed_compile() -> RunFailures {
+    let mut f = failed_jobs(1, &[("iOS App", None)]);
+    f.runs[0].failed[0].step = Some("Compile".into());
+    f
+}
+
+#[test]
+fn a_failed_build_whose_log_cannot_be_read_still_names_the_job() {
+    let rig = Rig::new();
+    rig.fake.script(Scenario::FailedBeforeUpload);
+    rig.fake.set_failures(a_failed_compile());
+    rig.fake.set_job_log(Err("the forge is down"));
+    let fin = rig.runner.start(&rig.job()).unwrap();
+    assert_eq!(fin.outcome, ReleaseOutcome::FailedBeforeUpload, "{fin:?}");
+    assert_eq!(
+        build_reason(&rig),
+        "the build run ended Failed: iOS App: failed at step \"Compile\"; \
+         the log of iOS App could not be read"
+    );
+    let r = rig.records().pop().unwrap();
+    let log = std::fs::read_to_string(&r.log_path).unwrap();
+    assert!(log.contains("the forge is down"), "{log}");
 }
 
 #[test]
@@ -837,6 +896,7 @@ fn resume_job(t: &Train) -> impl Fn(&BuildRecord) -> Option<Job> + '_ {
             trigger: "resume".into(),
             version: None,
             ci_override: None,
+            pinned: None,
         })
     }
 }
@@ -1399,6 +1459,7 @@ fn failed_jobs(attempt: u32, jobs: &[(&str, Option<&str>)]) -> RunFailures {
                     name: (*name).into(),
                     infra: infra.map(String::from),
                     fills_draft: *name == "upload",
+                    ..FailedJob::default()
                 })
                 .collect(),
         }],
@@ -2248,4 +2309,51 @@ fn the_limit_is_three_times_the_trains_typical_build() {
         found[0].line,
         "scratch 3.0.4 build 1 has been running for 5 h, usually 1 h 30 min"
     );
+}
+
+#[test]
+fn a_pinned_build_resumed_after_a_restart_keeps_its_commit() {
+    let rig = Rig::new();
+    let a = gi(&rig.repo, &["rev-parse", "main"]).trim().to_string();
+    rig.land_elsewhere();
+    let b = gi(&rig.origin, &["rev-parse", "main"]).trim().to_string();
+    // The daemon died right after it recorded the build.
+    let mut first = created(1, "3.0.4");
+    if let EventKind::ReleaseBuildCreated {
+        base_sha, trigger, ..
+    } = &mut first
+    {
+        *base_sha = a.clone();
+        *trigger = "after-run".into();
+    }
+    StoreLedger(rig.store.clone()).emit(first).unwrap();
+    rig.fake.script(Scenario::Ready);
+    let t = rig.train.clone();
+    let out = rig.runner.resume(PROJECT, &resume_job(&t));
+    let fin = out.into_iter().next().unwrap().unwrap();
+    assert_eq!(fin.outcome, ReleaseOutcome::Ready, "{fin:?}");
+    let parent = gi(&rig.origin, &["rev-parse", "v3.0.4-1^"]);
+    assert_eq!(parent.trim(), a);
+    assert_eq!(gi(&rig.origin, &["rev-parse", "main"]).trim(), b);
+}
+
+#[test]
+fn a_pinned_build_that_fails_leaves_the_base_alone() {
+    let rig = Rig::new();
+    let a = gi(&rig.repo, &["rev-parse", "main"]).trim().to_string();
+    rig.land_elsewhere();
+    let b = gi(&rig.origin, &["rev-parse", "main"]).trim().to_string();
+    rig.fake.script(Scenario::FailedBeforeUpload);
+    let fin = rig
+        .runner
+        .start(&Job {
+            pinned: Some(a),
+            ..rig.job()
+        })
+        .unwrap();
+    assert_eq!(fin.outcome, ReleaseOutcome::FailedBeforeUpload, "{fin:?}");
+    assert!(!fin.errors.iter().any(|e| e.contains("revert")), "{fin:?}");
+    assert_eq!(gi(&rig.origin, &["rev-parse", "main"]).trim(), b);
+    assert!(rig.tags().is_empty());
+    assert_eq!(gi(&rig.origin, &["for-each-ref", "refs/mason"]).trim(), "");
 }
