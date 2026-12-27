@@ -1,7 +1,20 @@
 // SPDX-License-Identifier: GPL-3.0-or-later
 package mason.monitor.ui
 
+import androidx.compose.ui.test.ExperimentalTestApi
+import androidx.compose.ui.test.onAllNodesWithTag
+import androidx.compose.ui.test.onNodeWithTag
+import androidx.compose.ui.test.performClick
+import androidx.compose.ui.test.runComposeUiTest
 import mason.monitor.LandNowTarget
+import mason.monitor.MemoryPreferences
+import mason.monitor.Page
+import mason.monitor.askExpress
+import mason.monitor.askLandNowFromTask
+import mason.v1.HeaderView
+import mason.v1.LandingView
+import mason.v1.ProjectLanding
+import mason.v1.View
 import mason.monitor.MonitorModel
 import mason.monitor.askCloseWindow
 import mason.monitor.askLandNow
@@ -22,6 +35,7 @@ import kotlin.test.assertNotNull
 import kotlin.test.assertNull
 import kotlin.test.assertTrue
 
+@OptIn(ExperimentalTestApi::class)
 class LandingItemsTest {
     private fun item(task: Long, batch: Long = 0, position: Int = 0, why: String = "") =
         if (batch > 0) {
@@ -158,6 +172,24 @@ class LandingItemsTest {
         assertEquals(listOf("mason"), sent.map { it.close_window?.project })
         m.isOwner = false
         assertFalse(m.canCloseWindow(first), "not the owner's device")
+    }
+
+    @Test
+    fun theRootDrawsTheLandNowQuestionForATestingTask() = runComposeUiTest {
+        val m = MonitorModel(MemoryPreferences()).also { it.connected = true; it.isOwner = true; it.header = HeaderView() }
+        val sent = mutableListOf<Command>()
+        m.sender = { c -> sent += c }
+        setContent { RootView(m, dark = false) }
+        m.askLandNowFromTask(5)
+        waitForIdle()
+        onNodeWithTag("landnow-confirm").performClick()
+        assertEquals(listOf(5L), sent.mapNotNull { it.land_now?.task })
+        // The Landing page has its own testing pause host: the express list is still drawn once.
+        m.go(Page.Landing)
+        m.apply(View(landing = LandingView(cards = listOf(ProjectLanding(project = "mason", items = listOf(offered(item(3, position = 1))))))))
+        m.askExpress("mason")
+        waitForIdle()
+        assertEquals(1, onAllNodesWithTag("express:dialog").fetchSemanticsNodes().size)
     }
 
     @Test
