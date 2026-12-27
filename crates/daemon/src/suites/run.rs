@@ -5240,6 +5240,15 @@ pub(super) fn repeat_new(
             );
         }
         crate::autoquarantine::consider(&c.d, c.project_id, &suite.name, &names);
+        let project = c.d.task_project_name(c.task).unwrap_or_default();
+        // New tests of a `warn` group alone are a warning, whatever the mode.
+        let warned = crate::test_groups::all_warn(&c.d, &project, &suite.name, &names);
+        if warned {
+            let note = format!("{REPEAT_NEW}: {}", crate::warnred::note(&names));
+            details.push(note.clone());
+            notes.push(note);
+            continue;
+        }
         match mode {
             RepeatMode::Report => {
                 for t in &names {
@@ -5782,6 +5791,7 @@ pub(crate) fn run_over(
                     | SuiteOutcome::Reused
                     | SuiteOutcome::Flaky
                     | SuiteOutcome::Excused
+                    | SuiteOutcome::Warned
                     | SuiteOutcome::NotSelected),
                 notes,
                 results,

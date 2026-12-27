@@ -45,6 +45,8 @@ pub struct Facts {
     pub drain_hold: bool,
     /// A testing pause is on.
     pub testing_pause: bool,
+    /// The base branch's CI or full run ended with only `warn` test group tests failed.
+    pub ci_warn: bool,
     /// Tests known red (debt).
     pub known_red: u32,
     /// Tasks past their typical time (the `slow` flag).
@@ -418,6 +420,13 @@ pub fn health(f: &Facts) -> Health {
             Level::Warn,
             "A testing pause is on".into(),
             "mason://landing",
+        );
+    }
+    if f.ci_warn {
+        return h(
+            Level::Warn,
+            "Long tests failed (a warning)".into(),
+            "mason://home",
         );
     }
     if f.known_red > 0 {

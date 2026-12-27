@@ -20,6 +20,7 @@ use mason_core::full_test as full;
 use mason_core::*;
 use mason_store::{FullTestRow, ScheduleRow};
 use serde_json::{json, Value};
+use std::collections::BTreeMap;
 use std::sync::Arc;
 
 /// Lines of a failed job's log kept for its task.
@@ -400,6 +401,48 @@ fn record_red(d: &Daemon, pid: ProjectId, schedule: &str, commit: &str, red: &[f
     }
 }
 
+/// Keep on the running full test of `commit` that it ended with a warning.
+fn note_warning(d: &Daemon, pid: ProjectId, schedule: &str, commit: &str, what: &str) {
+    let project = project_name(d, pid);
+    let rows = d.store.full_tests(&project, schedule).unwrap_or_default();
+    if let Some(id) = open_row(&rows, commit) {
+        let _ = d.store.append_full_test_note(id, what);
+    }
+}
+
+/// The red jobs among `logs` that are only warnings, with the tests each named.
+fn warned_jobs(d: &Daemon, pid: ProjectId, logs: &[JobLog]) -> BTreeMap<String, Vec<String>> {
+    let project = project_name(d, pid);
+    if !crate::test_groups::any_warn(d, &project) {
+        return BTreeMap::new();
+    }
+    let def = d.current_def(pid);
+    logs.iter()
+        .filter_map(|l| {
+            let names = crate::warnred::ci_job_warned(d, &project, &def, &l.job, &l.log)?;
+            Some((l.job.clone(), names))
+        })
+        .collect()
+}
+
+/// Whether a red unit of a run is only a warning: it names tests, the whole log of each of its
+/// jobs accounts for every failure, and the tests are all in `warn` groups. A job may fail
+/// ordinary tests beside them: those are their own cause.
+fn unit_warned(d: &Daemon, pid: ProjectId, logs: &[JobLog], u: &Unit) -> bool {
+    let project = project_name(d, pid);
+    if u.group.is_some() || u.names.is_empty() || !crate::test_groups::any_warn(d, &project) {
+        return false;
+    }
+    let def = d.current_def(pid);
+    u.jobs.iter().all(|job| {
+        logs.iter().any(|l| {
+            l.job == *job
+                && crate::warnred::ci_log_names(&l.log).is_some()
+                && crate::warnred::ci_names_warned(d, &project, &def, job, &u.names)
+        })
+    })
+}
+
 /// The record says a test is running but nothing is followed (it was lost): it was cut off.
 fn cut_off_lost(d: &Daemon, pid: ProjectId, schedule: &str) {
     finish_full_of(
@@ -645,6 +688,15 @@ pub fn suites_as(
         let verdict = if whole.red() { full::RED } else { full::GREEN };
         // The range names the last green before this commit, so it is read before the row ends.
         let range = range_note(d, pid, asked.schedule, &whole.tip);
+        let warnings: Vec<&str> = whole
+            .suites
+            .iter()
+            .filter(|s| s.state == WholeState::Warned)
+            .map(|s| s.note.as_str())
+            .collect();
+        if !warnings.is_empty() {
+            note_warning(d, pid, asked.schedule, &whole.tip, &warnings.join("; "));
+        }
         finish_full(d, pid, asked.schedule, verdict, "");
         let base = d.project(pid).map(|p| p.base.clone()).unwrap_or_default();
         let mut filed = vec![];
@@ -680,7 +732,7 @@ pub fn suites_as(
         note_testing_pause(d, pid, asked.schedule, &filed.join(", "));
         let counts = |st: WholeState| whole.suites.iter().filter(|s| s.state == st).count();
         Ok(format!(
-            "ran {} suite(s) on {}: {verdict} ({} green, {} already green, {} flaky, {} excused, {} red){}",
+            "ran {} suite(s) on {}: {verdict} ({} green, {} already green, {} flaky, {} excused, {} red){}{}",
             whole.suites.len(),
             full::short(&whole.tip),
             counts(WholeState::Green),
@@ -688,6 +740,11 @@ pub fn suites_as(
             counts(WholeState::Flaky),
             counts(WholeState::Excused),
             counts(WholeState::Red),
+            if warnings.is_empty() {
+                String::new()
+            } else {
+                format!("; {}", warnings.join("; "))
+            },
             if filed.is_empty() {
                 String::new()
             } else {
@@ -1295,19 +1352,26 @@ pub fn follow(
                     // Not rerun, but the run did find these jobs red at its own commit: that
                     // is a finished red full test (#1719), and its reds get their tasks (named
                     // jobs are skipped like on every other path) so the hold has a fix to wait on.
+                    let warned = warned_jobs(d, pid, &logs);
+                    let all_warned = !red.is_empty()
+                        && red.iter().all(|j| warned.contains_key(&j.job));
+                    let red: Vec<full::RedJob> = red
+                        .into_iter()
+                        .filter(|j| !warned.contains_key(&j.job))
+                        .collect();
                     record_red(d, pid, name, &r.sha, &red);
                     let mut parts =
                         file_groups(d, pid, ci, name, r, &jobs, &grouped, &logs, &branch, false);
                     parts.extend(note_never_run(d, pid, never));
-                    finish_full_of(
-                        d,
-                        pid,
-                        name,
-                        &r.sha,
-                        full::RED,
-                        &r.url,
-                        "first attempt red; develop had moved on, so not rerun",
-                    );
+                    let (verdict, why) = if all_warned {
+                        (full::GREEN, "only warnings; develop had moved on, so not rerun")
+                    } else {
+                        (
+                            full::RED,
+                            "first attempt red; develop had moved on, so not rerun",
+                        )
+                    };
+                    finish_full_of(d, pid, name, &r.sha, verdict, &r.url, why);
                     format!("{say}; {}", parts.join("; "))
                 }
                 Ok(Checked::Cut { say, never }) => {
@@ -1668,7 +1732,18 @@ fn classify_and_file(
             grouped.infra + grouped.unfinished
         ));
     }
-    let verdict = if grouped.groups.iter().any(|g| g.kind == Kind::Red) {
+    // A job that only failed `warn` group tests is not red, and no hold waits on it.
+    let warned = warned_jobs(d, pid, &logs);
+    let red_jobs: Vec<full::RedJob> = red_jobs
+        .into_iter()
+        .filter(|r| !warned.contains_key(&r.job))
+        .collect();
+    let real_red = grouped
+        .groups
+        .iter()
+        .filter(|g| g.kind == Kind::Red)
+        .any(|g| g.legs.iter().any(|l| !warned.contains_key(&l.job)));
+    let verdict = if real_red {
         full::RED
     } else if grouped.groups.is_empty() && grouped.infra + grouped.unfinished > 0 {
         full::CUT_OFF
@@ -1768,7 +1843,20 @@ fn file_groups(
 
     let mut covered = vec![];
     let mut red = vec![];
-    for u in full_causes::units(logs) {
+    let (warned, units): (Vec<Unit>, Vec<Unit>) = full_causes::units(logs)
+        .into_iter()
+        .partition(|u| unit_warned(d, pid, logs, u));
+    let warning = (!warned.is_empty()).then(|| {
+        let names: Vec<&str> = warned
+            .iter()
+            .flat_map(|u| u.names.iter().map(String::as_str))
+            .collect();
+        crate::warnred::note(&names)
+    });
+    if let Some(w) = &warning {
+        note_warning(d, pid, name, &run.sha, w);
+    }
+    for u in units {
         let called = u
             .group
             .clone()
@@ -1997,6 +2085,7 @@ fn file_groups(
     if !failed.is_empty() {
         parts.push(format!("could not file: {}", failed.join(", ")));
     }
+    parts.extend(warning);
     parts
 }
 
