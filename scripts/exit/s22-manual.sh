@@ -14,6 +14,7 @@
 #   5. Both monitors show the same numbers.
 # Press Return to stop.
 set -euo pipefail
+. "$(dirname "${BASH_SOURCE[0]}")/../lib/e2e.sh"
 cd "$(git rev-parse --show-toplevel)"
 root=$(mktemp -d /tmp/mason-s22m.XXXXXX); daemon=""
 cleanup() { [ -n "$daemon" ] && kill -9 "$daemon" 2>/dev/null || true; rm -rf "$root"; }
@@ -31,7 +32,7 @@ git -C "$root/shop" add -A; git -C "$root/shop" -c user.name=t -c user.email=t@t
 printf 'path = "%s"\nbase = "main"\ntest = "true"\n' "$root/shop" > "$root/c/projects/shop.toml"
 "$bin/masond" --data-dir "$root/d" --config-dir "$root/c" --owner "${USER:-owner}" --introspect-ms 2000 --schedule-ms 500 2>>"$root/masond.log" &
 daemon=$!
-until m status >/dev/null 2>&1; do kill -0 "$daemon" || { cat "$root/masond.log" >&2; exit 1; }; sleep 0.2; done
+daemon_wait "$daemon" "$root/masond.log" m status || exit 1
 m pause --mode claims --for 2h >/dev/null
 target/debug/examples/plant attempts "$root/d/store.db" --project shop --task 1 --step develop --outcome fail \
   --reason "the agent failed: unknown model fable-9" --count 5 --retry-from 1

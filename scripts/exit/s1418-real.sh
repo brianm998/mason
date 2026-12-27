@@ -5,6 +5,7 @@
 # release and the suspect commit, and files no second one on later looks.
 # Nothing here needs the network or a real Sentry.
 set -euo pipefail
+. "$(dirname "${BASH_SOURCE[0]}")/../lib/e2e.sh"
 cd "$(git rev-parse --show-toplevel)"
 root=$(mktemp -d /tmp/mason-s1418.XXXXXX); daemon=""; sentry=""
 cleanup() {
@@ -102,7 +103,7 @@ TOML
 export FAKE_SENTRY_TOKEN=fake-sentry-token
 "$bin/masond" --port 0 --data-dir "$root/d" --config-dir "$root/c" --heartbeat-ms 100 --sweep-ms 3600000 --max-concurrent 0 --owner "$owner" 2>>"$root/masond.log" &
 daemon=$!
-until m status >/dev/null 2>&1; do kill -0 "$daemon" || { cat "$root/masond.log" >&2; exit 1; }; sleep 0.1; done
+daemon_wait "$daemon" "$root/masond.log" m status || exit 1
 
 echo "== 1. the new issue becomes one proposed task"
 end=$((SECONDS + 60))

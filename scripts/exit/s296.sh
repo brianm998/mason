@@ -9,6 +9,7 @@
 # The elapsed time is printed. It is not asserted on (no timing assertions).
 # Also checked: without --land nothing is merged or pushed, even with a remote.
 set -euo pipefail
+. "$(dirname "${BASH_SOURCE[0]}")/../lib/e2e.sh"
 cd "$(git rev-parse --show-toplevel)"
 root=$(mktemp -d /tmp/mason-s296.XXXXXX); daemon=""
 stop_daemon() {
@@ -59,7 +60,7 @@ chmod +x "$root/claude"
 mkdir -p "$root/c/projects" "$root/d"
 "$bin/masond" --port 0 --data-dir "$root/d" --config-dir "$root/c" --heartbeat-ms 100 --sweep-ms 3600000 --max-concurrent 2 2>>"$LOG" &
 daemon=$!
-until m first status >/dev/null 2>&1; do kill -0 "$daemon" 2>/dev/null || fail "masond did not start"; sleep 0.1; done
+daemon_wait "$daemon" "$root/masond.log" m first status || fail "masond did not start"
 
 echo "== 1. no --land: nothing is merged or pushed, even with a remote"
 main_before=$(git -C "$root/first" rev-parse main); origin_before=$(git -C "$root/first-origin.git" rev-parse main)
