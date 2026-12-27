@@ -71,6 +71,7 @@ pub fn sweep(d: &Arc<Daemon>) -> usize {
         moved += 1;
         let waited = now_ms().saturating_sub(since);
         let place = crate::place::moved_to_node(
+            &d.cfg.data_dir.to_string_lossy(),
             &t.project,
             t.task.map(|x| x.0),
             &t.suite.name,
