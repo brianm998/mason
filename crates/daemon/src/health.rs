@@ -392,17 +392,17 @@ pub fn gather(d: &Arc<Daemon>, now: u64) -> Facts {
             });
         let since_run = age_up(&downs, t.state_entered_at.0.max(last_start), now);
         // A wait beside the step's own lease (a base check's slot) is not in the broker's task
-        // snapshot: the task's open wait holds it.
+        // snapshot: the task's open wait holds it. Its age leaves out downtime, as every age does.
         let beside = (wait.is_none() && t.state.is_step())
             .then(|| w.waits.get(&t.id))
             .flatten()
             .filter(|x| health::is_capacity_wait(&x.on, x.class.as_deref()))
-            .map(|x| (x.on.clone(), now.saturating_sub(x.since.0)));
+            .map(|x| (x.on.clone(), age_up(&downs, x.since.0, now)));
         // Its agent's own `mason run` in the queue (decision 4019): the task's wait too.
         let run_wait = (wait.is_none() && t.state.is_step())
             .then(|| run_waits.get(&t.id))
             .flatten()
-            .map(|(on, since)| (on.clone(), now.saturating_sub(*since)));
+            .map(|(on, since)| (on.clone(), age_up(&downs, *since, now)));
         if run_wait.is_some() {
             x.run_waits.push(t.id.0);
         }
