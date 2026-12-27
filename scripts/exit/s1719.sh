@@ -11,6 +11,7 @@
 #     the suite (integration test: the check's run is told its scripts, the test step's is not).
 # Outcomes only, no timing assertions.
 set -euo pipefail
+. "$(dirname "${BASH_SOURCE[0]}")/../lib/e2e.sh"
 cd "$(git rev-parse --show-toplevel)"
 cargo build -q --features mason-daemon/test-config -p mason-daemon --bin masond
 masond=$PWD/target/debug/masond

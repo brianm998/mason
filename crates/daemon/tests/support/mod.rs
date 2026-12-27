@@ -664,7 +664,8 @@ pub mod orphans {
             empty = false;
             let name = e.file_name();
             let name = name.to_string_lossy();
-            if ["d", "c", "repo", "o.git"].contains(&name.as_ref())
+            // The mark alone is left when a sweep wrote it while the root was being removed.
+            if ["d", "c", "repo", "o.git", SWEPT].contains(&name.as_ref())
                 || name.starts_with("script.json")
             {
                 return true;
@@ -757,15 +758,17 @@ pub mod orphans {
         }
     }
 
-    /// Remove a dead root, its `owner.lock` last and only once the rest is gone: a removal
-    /// cut short (the test binary ended) or one that failed (something was written meanwhile)
-    /// leaves a free lock with a pid in it, so the next sweep still knows the root is dead.
+    /// Remove a dead root, its mark and `owner.lock` last and only once the rest is gone: a
+    /// removal cut short (the test binary ended) or one that failed (something was written
+    /// meanwhile) leaves a free lock with a pid in it, so the next sweep still knows the root
+    /// is dead.
     fn remove_root(root: &Path) {
         let lock = root.join("owner.lock");
+        let swept = root.join(SWEPT);
         let mut emptied = true;
         for e in std::fs::read_dir(root).into_iter().flatten().flatten() {
             let path = e.path();
-            if path == lock {
+            if path == lock || path == swept {
                 continue;
             }
             let removed = if e.file_type().is_ok_and(|t| t.is_dir()) {
@@ -779,6 +782,7 @@ pub mod orphans {
             };
         }
         if emptied {
+            let _ = std::fs::remove_file(&swept);
             let _ = std::fs::remove_file(&lock);
             let _ = std::fs::remove_dir(root);
         }
@@ -868,6 +872,42 @@ pub mod orphans {
         !fresh
     }
 
+    /// Left in a dead root by the sweep that stopped its processes. Such a root no longer asks
+    /// for an early sweep: a removal that did not finish waits for the next one that is due.
+    const SWEPT: &str = "swept";
+
+    /// Whether the owner of `root` took its lock and is gone, and no sweep has been there
+    /// since. An empty lock is an owner that is still taking it, and is not even probed: the
+    /// probe would take the lock from it.
+    fn owner_gone(root: &Path) -> bool {
+        !root.join(SWEPT).exists()
+            && std::fs::metadata(root.join("owner.lock")).is_ok_and(|m| m.len() > 0)
+            && lock_state(root) == Lock::Free
+    }
+
+    /// Whether to sweep now: a sweep is due ([`sweep_due`]), or one of `roots` has lost its
+    /// owner and not been swept. A test killed just after a sweep leaves hosts that the next
+    /// test's first world has to stop, however fresh the mark is.
+    pub fn sweep_wanted(stamp: &Path, every: std::time::Duration, roots: &[PathBuf]) -> bool {
+        sweep_due(stamp, every) || roots.iter().any(|r| owner_gone(r))
+    }
+
+    /// The directories in `/tmp` named as scratch roots are.
+    fn tmp_roots() -> Vec<PathBuf> {
+        std::fs::read_dir("/tmp")
+            .into_iter()
+            .flatten()
+            .flatten()
+            .filter(|e| {
+                let name = e.file_name();
+                let name = name.to_string_lossy();
+                name.starts_with("ms") && name.len() > 2
+            })
+            .filter(|e| e.file_type().is_ok_and(|t| t.is_dir()))
+            .map(|e| e.path())
+            .collect()
+    }
+
     /// The names of the `/tmp/ms*` entries any command line mentions, under either spelling
     /// of `/tmp`. Read once, so that looking a root up does not go through the table again.
     fn referenced(table: &[Proc]) -> std::collections::HashSet<&str> {
@@ -903,18 +943,7 @@ pub mod orphans {
                 .filter(|r| r.is_dir())
                 .map(|r| r.to_path_buf())
                 .collect(),
-            None => std::fs::read_dir("/tmp")
-                .into_iter()
-                .flatten()
-                .flatten()
-                .filter(|e| {
-                    let name = e.file_name();
-                    let name = name.to_string_lossy();
-                    name.starts_with("ms") && name.len() > 2
-                })
-                .filter(|e| e.file_type().is_ok_and(|t| t.is_dir()))
-                .map(|e| e.path())
-                .collect(),
+            None => tmp_roots(),
         };
         for root in roots {
             match fate(&root) {
@@ -958,12 +987,17 @@ pub mod orphans {
             }
             let _ = kill(Pid::from_raw(p.pid), Signal::SIGKILL);
         }
+        // Their processes are stopped: none of them asks for another early sweep.
+        for root in &seen {
+            let _ = std::fs::write(root.join(SWEPT), "");
+        }
         stale.extend(dead.into_iter().filter(|r| seen.contains(r)));
         stale
     }
 
     /// The sweep, once per test binary, before its first world, and not at all when another
-    /// binary is sweeping or did within [`SWEEP_EVERY`]. Processes are stopped before the
+    /// binary is sweeping, or did within [`SWEEP_EVERY`] and no root has lost its owner since
+    /// ([`sweep_wanted`]). Processes are stopped before the
     /// first world starts; the roots, which can be many and large, are removed on a thread of
     /// their own, so no test waits for the disk. One process at a time removes lock-less
     /// roots, so that a large backlog is not gone through by every binary at once.
@@ -973,7 +1007,8 @@ pub mod orphans {
             let Some(one_sweep) = SweepGuard::try_take() else {
                 return;
             };
-            if !sweep_due(Path::new("/tmp/.mason-test-sweep.stamp"), SWEEP_EVERY) {
+            let stamp = Path::new("/tmp/.mason-test-sweep.stamp");
+            if !sweep_wanted(stamp, SWEEP_EVERY, &tmp_roots()) {
                 return;
             }
             stop_leftovers(LEFTOVER_AGE);
@@ -1513,6 +1548,8 @@ pub fn try_wait(
     pause_ms: u64,
     mut poll: impl FnMut() -> Poll,
 ) -> Result<(), String> {
+    #[cfg(unix)]
+    let _waiting = slots::waiting(what);
     let end = Instant::now() + Duration::from_secs(secs);
     let mut polls = 0u32;
     let mut watched = |p: &mut dyn FnMut() -> Poll| -> Poll {
@@ -1752,6 +1789,18 @@ pub fn wait_state_settled(
         }
         s == want
     });
+}
+
+/// Nothing the daemon does by itself will run failed task `t` again, so what a test reads of
+/// it holds. With diagnoses on (the default) a recovery session starts as soon as a task
+/// fails; the scripted agent has no turn for it, and a session with no verdict retries the
+/// task from develop, so a test that looks late reads the retry's failure and counts
+/// (s1187). Such a test sets `diagnose = false` in the project.
+pub fn assert_stays_failed(d: &Arc<Daemon>, t: TaskId) {
+    assert_eq!(
+        mason_daemon::diagnose::start(d, t, StepRunId(0), false),
+        Err("the project has diagnoses off".to_string())
+    );
 }
 
 // ---- running the real binaries ----

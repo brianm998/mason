@@ -6,6 +6,7 @@
 #     gate; dropping the reading lets it run and the alert clears.
 #  2. A limit set to 0 and a request for it: `mason alerts` raises never_fits at once, with the fix.
 set -euo pipefail
+. "$(dirname "${BASH_SOURCE[0]}")/../lib/e2e.sh"
 cd "$(git rev-parse --show-toplevel)"
 root=$(mktemp -d /tmp/mason-s105.XXXXXX); daemon=""; cc=""; ww=""; first=""
 cleanup() {
@@ -37,7 +38,7 @@ printf '[stall]\nlong_wait = 1\n' > "$root/c/notify.toml"
 echo 100 > "$root/cpu"
 MASON_TEST_CONFIG="$(test_config cpu_file="$root/cpu")" "$bin/masond" --port 0 --data-dir "$root/d" --config-dir "$root/c" --heartbeat-ms 100 --sweep-ms 3600000 2>>"$root/masond.log" &
 daemon=$!
-until m status >/dev/null 2>&1; do kill -0 "$daemon" || { cat "$root/masond.log" >&2; exit 1; }; sleep 0.1; done
+daemon_wait "$daemon" "$root/masond.log" m status || exit 1
 
 echo "== 1. a compile held back by the CPU gate raises long_wait, and it clears when the CPU falls"
 # The first compile always starts, whatever the CPU reading; the gate holds further ones. Two

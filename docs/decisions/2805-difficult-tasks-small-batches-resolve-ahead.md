@@ -6,4 +6,4 @@ A task predicted to conflict with the base or with two or more waiting tasks, wi
 
 - The task's branch and pinned head are not moved: moving them would void the self-guard judgement and the tested-head pin (#2381). The cost is that a resolution at ahead time is not shown to the owner; this is a known gap.
 - An unresolvable conflict goes back to development before any batch.
-- Needs `agent_resolver`; without it nothing is resolved ahead and difficult tasks only batch small.
+- Superseded by decision 3695 (#3910): without `agent_resolver` the pass runs with the known resolvers only.

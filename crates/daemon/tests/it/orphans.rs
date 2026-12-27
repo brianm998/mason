@@ -8,7 +8,7 @@
 
 use crate::support::orphans::{
     blocking_loop, claim, is_leaked_fixture, parse_etime, scratch_root_of, sweep_due,
-    sweep_leftovers, sweep_these,
+    sweep_leftovers, sweep_these, sweep_wanted,
 };
 use crate::support::{file_task, happy_script, wait_for, GroupChild, Scratch};
 use std::path::{Path, PathBuf};
@@ -162,10 +162,19 @@ fn a_removal_that_fails_keeps_the_lock_for_the_next_sweep() {
     std::fs::write(stuck.join("file"), "").unwrap();
     let mode = |m| std::fs::set_permissions(&stuck, std::fs::Permissions::from_mode(m)).unwrap();
     mode(0o500);
+    // With a fresh mark, only the dead root can ask for a sweep: once, not until it is gone.
+    let stamp = dir.path().join("stamp");
+    let hour = Duration::from_secs(3600);
+    let roots = [root.clone()];
+    assert!(sweep_due(&stamp, hour), "never swept");
+    let before = sweep_wanted(&stamp, hour, &roots);
     sweep_these(&[&root]);
+    let again = sweep_wanted(&stamp, hour, &roots);
     let kept = root.join("owner.lock").exists();
     mode(0o700);
+    assert!(before, "a dead root was left");
     assert!(kept, "the lock went before the rest did");
+    assert!(!again, "a swept root asked for another early sweep");
     sweep_these(&[&root]);
     assert!(!root.exists(), "the dead root was not removed");
 }
@@ -184,6 +193,19 @@ fn a_sweep_is_due_once_in_each_interval() {
         .set_modified(std::time::SystemTime::now() - 2 * hour)
         .unwrap();
     assert!(sweep_due(&stamp, hour), "the last sweep is old");
+
+    // The mark is fresh again. A held root does not ask for a sweep, nor does one still
+    // taking its lock; one whose owner has gone since does (s675).
+    let root = dir.path().join("root");
+    let starting = dir.path().join("starting");
+    std::fs::create_dir(&root).unwrap();
+    std::fs::create_dir(&starting).unwrap();
+    std::fs::write(starting.join("owner.lock"), "").unwrap();
+    let roots = [root.clone(), starting];
+    let owner = claim(&root);
+    assert!(!sweep_wanted(&stamp, hour, &roots), "no owner has gone");
+    drop(owner);
+    assert!(sweep_wanted(&stamp, hour, &roots), "a dead root was left");
 }
 
 /// A world's end waits for its daemon's threads and then removes the root: a job still

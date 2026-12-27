@@ -5209,15 +5209,26 @@ impl Broker {
             .collect()
     }
 
-    /// Move a waiting pipeline lease to the holding rank: ahead of ordinary task work, behind
-    /// landings and persons (both keep their rank). Used by the coverage maps after a bounded
-    /// wait, so a stale map is not starved forever by the task work it slows down. `false`
-    /// when the lease is not waiting any more.
+    /// Move a waiting pipeline lease ahead of ordinary task work, behind landings and persons
+    /// (both keep their rank). Used by the coverage maps after a bounded wait, so a stale map is
+    /// not starved forever by the task work it slows down. Maintenance work cannot take the
+    /// holding rank: it takes the guaranteed one, and asks for one unit of each pool only.
+    /// `false` when the lease is not waiting any more.
     pub fn lease_promote(&self, id: u64) -> bool {
         let mut st = lock(&self.st);
         let moved = match st.ledger.rank_of(id) {
             Some(r) if st.ledger.is_waiting(id) => {
-                st.ledger.rerank(id, r.holding());
+                if r.is_maintenance() {
+                    let snap = st.ledger.snapshot();
+                    if let Some(w) = snap.waiting.iter().find(|w| w.id == id) {
+                        let mut needs = w.needs.clone();
+                        needs.amounts.values_mut().for_each(|n| *n = (*n).min(1));
+                        st.ledger.retarget(id, needs);
+                    }
+                    st.ledger.rerank(id, r.guaranteed());
+                } else {
+                    st.ledger.rerank(id, r.holding());
+                }
                 true
             }
             _ => false,
@@ -5966,10 +5977,22 @@ impl Broker {
             .iter()
             .map(|h| {
                 let (label, command) = mason_scheduler::label_parts(&h.label);
+                // What other requests of the holder's task wait for (#4145).
+                let waiting_for: BTreeSet<&String> = task_of
+                    .get(&h.id)
+                    .into_iter()
+                    .flat_map(|task| {
+                        snap.waiting
+                            .iter()
+                            .filter(|r| task_of.get(&r.id) == Some(task))
+                            .flat_map(|r| r.needs.amounts.keys())
+                    })
+                    .collect();
                 json!({
                     "label": label,
                     "command": command,
                     "pipeline": pipeline_of(&st, h.id),
+                    "waiting_for": waiting_for,
                     "class": h.class.name(),
                     "since_ms": h.since,
                     "uses": h.needs.amounts,

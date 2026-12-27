@@ -87,6 +87,20 @@ fn encode(all: &[Sighting]) -> String {
     Value::from(rows).to_string()
 }
 
+/// `project`'s sightings, for the views.
+pub(crate) fn sightings(store: &mason_store::Store, project: &str) -> Vec<Sighting> {
+    let key = key(project);
+    decode(
+        store
+            .read(|c| {
+                c.query_row("SELECT value FROM meta WHERE key = ?1", [key], |r| {
+                    r.get::<_, String>(0)
+                })
+            })
+            .ok(),
+    )
+}
+
 /// Change `project`'s sightings in one step.
 pub fn edit(
     d: &Daemon,

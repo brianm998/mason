@@ -9,6 +9,7 @@
 #  4. Running the schedule again does not dispatch (the tip was already tested) or file more.
 # Nothing here needs the network: the fake GitHub listens on loopback.
 set -euo pipefail
+. "$(dirname "${BASH_SOURCE[0]}")/../lib/e2e.sh"
 cd "$(git rev-parse --show-toplevel)"
 root=$(mktemp -d /tmp/mason-s175.XXXXXX); daemon=""; gh=""
 cleanup() {
@@ -104,12 +105,12 @@ printf 'step one\nFAILED alpha_scenario (rerun)\n' > "$root/gh/log-781.txt"
 # No task may start: the test is about what is filed.
 "$bin/masond" --port 0 --data-dir "$root/d" --config-dir "$root/c" --heartbeat-ms 100 --sweep-ms 3600000 --schedule-ms 2000 --max-concurrent 0 --owner "$owner" 2>>"$root/masond.log" &
 daemon=$!
-until m status >/dev/null 2>&1; do kill -0 "$daemon" || { cat "$root/masond.log" >&2; exit 1; }; sleep 0.1; done
+daemon_wait "$daemon" "$root/masond.log" m status || exit 1
 
 echo "== 1. mason schedule run dispatches (no green run yet)"
 said=$(m schedule run proj/nightly)
 echo "   $said"
-case "$said" in dispatched\ full.yml\ on\ main*) ;; *) fail "not dispatched: $said" ;; esac
+grep -q '^proj/nightly finished after [^:]*: dispatched full\.yml on main' <<<"$said" || fail "not dispatched: $said"
 grep -q '"ref":"main"' "$root/gh/dispatch.log" || fail "the dispatch had no ref: $(cat "$root/gh/dispatch.log")"
 grep -q '"features":""' "$root/gh/dispatch.log" || fail "the dispatch had no inputs"
 
@@ -141,7 +142,7 @@ if m status | grep -q 'scheduled CI run in flight'; then fail "the run is still 
 echo "== 4. a second run does not dispatch again: the tip was already tested"
 said=$(m schedule run proj/nightly)
 echo "   $said"
-case "$said" in not\ dispatched*) ;; *) fail "dispatched again: $said" ;; esac
+grep -q '^proj/nightly finished after [^:]*: not dispatched' <<<"$said" || fail "dispatched again: $said"
 [ "$(wc -l < "$root/gh/dispatch.log" | tr -d ' ')" = 1 ] || fail "dispatched twice"
 [ "$(m task list | grep -c '^#')" = 2 ] || fail "a task was filed again"
 echo "ok: dispatched, rerun once, one red task and one flaky task filed, no second dispatch"

@@ -9,6 +9,7 @@
 # The elapsed time is printed. It is not asserted on (no timing assertions).
 # Also checked: without --land nothing is merged or pushed, even with a remote.
 set -euo pipefail
+. "$(dirname "${BASH_SOURCE[0]}")/../lib/e2e.sh"
 cd "$(git rev-parse --show-toplevel)"
 root=$(mktemp -d /tmp/mason-s296.XXXXXX); daemon=""
 stop_daemon() {
@@ -51,14 +52,15 @@ git add -A; git -c user.name=t -c user.email=t@t commit -qm "prove MASON works"
 SH
 turn='[{"sh": "sh '"$root"'/agent.sh"}, {"call": {"tool": "submit_change", "args": {"summary": "added the file", "head": "$HEAD"}}}]'
 echo '{"steps": {"develop": ['"$turn,$turn,$turn"']}}' > "$root/script.json"
-printf '#!/bin/sh\nFAKE_CLAUDE_SCRIPT=%s exec %s "$@"\n' "$root/script.json" "$bin/fake-claude" > "$root/claude"
+# Both paths are quoted: the checkout's path may hold a space.
+printf '#!/bin/sh\nFAKE_CLAUDE_SCRIPT="%s" exec "%s" "$@"\n' "$root/script.json" "$bin/fake-claude" > "$root/claude"
 chmod +x "$root/claude"
 
 # masond is already running and has never heard of either project.
 mkdir -p "$root/c/projects" "$root/d"
 "$bin/masond" --port 0 --data-dir "$root/d" --config-dir "$root/c" --heartbeat-ms 100 --sweep-ms 3600000 --max-concurrent 2 2>>"$LOG" &
 daemon=$!
-until m first status >/dev/null 2>&1; do kill -0 "$daemon" 2>/dev/null || fail "masond did not start"; sleep 0.1; done
+daemon_wait "$daemon" "$root/masond.log" m first status || fail "masond did not start"
 
 echo "== 1. no --land: nothing is merged or pushed, even with a remote"
 main_before=$(git -C "$root/first" rev-parse main); origin_before=$(git -C "$root/first-origin.git" rev-parse main)
@@ -80,10 +82,17 @@ id=$(echo "$out" | sed -n 's/.*Filed task #\([0-9]*\).*/\1/p')
 [ -n "$id" ] || fail "no proof task was filed"
 echo "$out" | grep -q 'Monitor:' || fail "no word on the monitor"
 echo "$out" | grep -q 'Where to change what you chose' || fail "no summary of where choices live"
+# Why the develop step failed: its exit code and what its process wrote, from the step host.
+why() {
+  for f in "$root"/d/h/*/exit.kv "$root"/d/h/*/journal; do
+    [ -f "$f" ] || continue
+    echo "--- ${f#"$root"/}" >&2; tail -n 15 "$f" | cut -c1-600 >&2
+  done
+}
 end=$((SECONDS + 240)); state=""
 until [ "$state" = landed ]; do
   state=$(m second task show "$id" --json 2>/dev/null | sed -n 's/^  "state": "\(.*\)",$/\1/p')
-  [ "$state" != failed ] || { m second task show "$id" >&2; fail "the task failed"; }
+  [ "$state" != failed ] || { m second task show "$id" >&2; why; fail "the task failed"; }
   [ $SECONDS -lt $end ] || { m second task show "$id" >&2; fail "timed out; the task is $state"; }
   sleep 0.5
 done

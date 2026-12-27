@@ -115,7 +115,20 @@ struct Who {
     own_files: Vec<String>,
     /// For a landing batch: where each suite's last rerun ran, for the batch's report (#3825).
     rerun_on: RerunOn,
+    /// Per suite, its last run that was stopped at its time limit (decision 3834).
+    cut: CutRuns,
 }
+
+/// A run stopped at its time limit, as the test step's rerun of what is left reads it.
+#[derive(Clone)]
+struct CutRun {
+    log: String,
+    /// The failing tests that are not the task's: excused or passed on a rerun.
+    set_aside: Vec<String>,
+    ran_on: Option<String>,
+}
+
+type CutRuns = Arc<Mutex<std::collections::BTreeMap<String, CutRun>>>;
 
 /// Per suite, when its last rerun's command ended, its `ran on` text, and "same" or "other"
 /// against the run that showed the red (#3876).
@@ -1059,6 +1072,10 @@ fn run_suite_credited(
     );
     loop {
         let who = &own;
+        who.cut
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .remove(&suite.name);
         // A skip may arrive at any time, even before the suite starts.
         let check = who.check(&suite.name);
         match check() {
@@ -2258,8 +2275,10 @@ fn run_suite_credited(
                                 feedback: out(""),
                             };
                         }
-                        // A timeout whose named tests are all excused is not this task's red.
+                        // A timeout whose named tests are all excused is not this task's red. A
+                        // task's own step reruns what did not finish instead (decision 3834).
                         if why == RAN_OUT_OF_TIME
+                            && who.task.is_none()
                             && timeout_excused(&j.output, &tests, &excused)
                         {
                             let mut notes = vec![format!(
@@ -2279,6 +2298,14 @@ fn run_suite_credited(
                             let _ = std::fs::write(
                                 cut_log_path(&who.log_dir, &who.id_prefix, &suite.name),
                                 &j.output,
+                            );
+                            who.cut.lock().unwrap_or_else(|e| e.into_inner()).insert(
+                                suite.name.clone(),
+                                CutRun {
+                                    log: j.output.clone(),
+                                    set_aside: excused.iter().chain(&flaky).cloned().collect(),
+                                    ran_on: ran.ran_on.clone(),
+                                },
                             );
                         }
                         if why == RAN_OUT_OF_TIME && tests.is_empty() {
@@ -2471,12 +2498,14 @@ impl OverRun {
 }
 
 /// The change's own failing tests that passed the first rerun (in place or dispatched): each is
-/// run again `OWN_RERUNS` times with fresh dispatched reruns (#2390).
+/// run again `OWN_RERUNS` times with fresh dispatched reruns (#2390). An exit script the runner
+/// never started (`not run: out of time`) is left out: it did not fail, and that rerun was its
+/// first run, so there is no flake to prove.
 fn own_passed_rerun(own_failing: &[String], rerun: Option<&[String]>) -> Vec<String> {
     rerun.map_or(vec![], |again| {
         own_failing
             .iter()
-            .filter(|t| !again.contains(t))
+            .filter(|t| crate::exhausted::ran(t) && !again.contains(t))
             .cloned()
             .collect()
     })
@@ -2554,6 +2583,24 @@ mod in_place_tests {
         let Rerun::Ran(again) = r else { panic!("ran") };
         let own = names(&["own", "other"]);
         assert_eq!(own_passed_rerun(&own, Some(&again)), names(&["own"]));
+    }
+
+    /// A script the runner never started has its reason in its name, so the base never lists it
+    /// and it counts as the change's own. The rerun is its first run: a pass there is a pass,
+    /// not a flake to be run five more times (124 scripts of #3982, 30 minutes each time).
+    #[test]
+    fn a_script_that_never_started_is_not_repeated_after_it_passed() {
+        let failing = names(&[
+            "s1 (not run: out of time; run the check again to continue)",
+            "s2 (not run: out of time; cut at the run's time budget after 9 s; run again)",
+            "s3",
+            "s4",
+        ]);
+        let own = gates::own_failing(&failing, &names(&["docs/x.md"]), Some(&names(&["s0"])));
+        assert_eq!(own, failing, "the base lists none of them");
+        // `s4` failed again; `s3` failed, then passed, and is still repeated.
+        let again = names(&["s4"]);
+        assert_eq!(own_passed_rerun(&own, Some(&again)), names(&["s3"]));
     }
 }
 

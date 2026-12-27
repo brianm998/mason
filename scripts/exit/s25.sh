@@ -17,6 +17,7 @@
 #  5. Lifecycle order per lease is setup, health, suite, teardown, and teardown follows a red suite.
 # A real simulator, emulator and phone are s25-real.sh / s25-manual.sh (not run here).
 set -euo pipefail
+. "$(dirname "${BASH_SOURCE[0]}")/../lib/e2e.sh"
 cd "$(git rev-parse --show-toplevel)"
 root=$(mktemp -d /tmp/mason-s25.XXXXXX); daemon=""
 cleanup() {
@@ -168,7 +169,7 @@ plug emu-a1:android-emulator emu-a2:android-emulator sim-i1:ios-simulator
 printf '[targets]\nprovider = "fake"\nfake_file = "%s/devices.json"\nfake_log = "%s/calls.log"\npoll_ms = 500\n' "$root" "$root" > "$root/c/daemon.toml"
 "$bin/masond" --port 0 --data-dir "$root/d" --config-dir "$root/c" --heartbeat-ms 100 --sweep-ms 3600000 --max-concurrent 4 --env-retry-ms 300 2>>"$root/masond.log" &
 daemon=$!
-until m status >/dev/null 2>&1; do kill -0 "$daemon" 2>/dev/null || fail "masond did not start"; sleep 0.1; done
+daemon_wait "$daemon" "$root/masond.log" m status || fail "masond did not start"
 
 next=0
 add() {  # MODE TITLE   (the task's number is in $LAST)

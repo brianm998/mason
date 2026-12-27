@@ -11,6 +11,7 @@
 #  5. Revoking the phone clears its token: a further test has no device to send to.
 # A real push to a phone is the owner's check (docs/stages/s460.md), not run here.
 set -euo pipefail
+. "$(dirname "${BASH_SOURCE[0]}")/../lib/e2e.sh"
 cd "$(git rev-parse --show-toplevel)"
 command -v python3 >/dev/null || { echo "s460 needs python3 (its fake phone and APNs)" >&2; exit 1; }
 command -v openssl >/dev/null || { echo "s460 needs openssl (to make the key)" >&2; exit 1; }
@@ -102,7 +103,7 @@ TOML
 
 "$bin/masond" --data-dir "$root/d" --config-dir "$root/c" --port "$port" --owner "$owner" 2>>"$root/masond.log" &
 daemon=$!
-until m status >/dev/null 2>&1; do kill -0 "$daemon" 2>/dev/null || fail "masond did not start"; sleep 0.1; done
+daemon_wait "$daemon" "$root/masond.log" m status || fail "masond did not start"
 
 echo "== 1. the phone pairs and registers a push token for itself"
 code=$(m pair --json | python3 -c 'import json,sys;print(json.load(sys.stdin)["code"])')

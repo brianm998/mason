@@ -486,6 +486,15 @@ compose = "done"
 ios = "done"
 android = "done"
 
+[feature.landing-develop-red]
+description = "Each project's landing card says what is known red on its base (\"develop red at <commit>: N tests (fix #A)\"), and each red test of a batch says what is known of it on the base"
+swift = "done"
+compose = "done"
+ios = "done"
+android = "todo"
+platform_reason = "The Android phone app has no landing card or batch page yet; the Swift, iOS and Compose monitors show it"
+android_reason = "Not in the Android phone app yet: it has no landing batch screen for it"
+
 [feature.landing-conflict-plan]
 description = "Waiting tasks on the landing views show conflict badges (predicted, semantic, resolved ahead) with the evidence on hover or in the detail, a 'difficult' chip with its reason, and each batch line and batch page show the plan note and how many tasks it held out"
 swift = "done"

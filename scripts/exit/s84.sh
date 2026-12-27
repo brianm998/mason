@@ -6,6 +6,7 @@
 # SIGKILLed 3 s into the step and restarted; the step must end "the step ran out of
 # time" within the original budget plus a small margin (not 3 s + 6 s).
 set -euo pipefail
+. "$(dirname "${BASH_SOURCE[0]}")/../lib/e2e.sh"
 cd "$(git rev-parse --show-toplevel)"
 root=$(mktemp -d /tmp/mason-s84.XXXXXX); daemon=""
 stop_daemon() {
@@ -26,7 +27,7 @@ die() { echo "$1" >&2; tail -20 "$root/masond.log" >&2; exit 1; }
 start_daemon() {
   "$bin/masond" --data-dir "$root/d" --config-dir "$cdir" --port 0 --heartbeat-ms 100 --sweep-ms 3600000 --owner "${USER:-owner}" 2>>"$root/masond.log" &
   daemon=$!
-  until m status >/dev/null 2>&1; do kill -0 "$daemon" || die "masond died"; sleep 0.1; done
+  daemon_wait "$daemon" "$root/masond.log" m status || die "masond died"
 }
 now_ms() { python3 -I -c 'import time; print(int(time.time()*1000))'; }
 

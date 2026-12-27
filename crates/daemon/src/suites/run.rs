@@ -101,6 +101,59 @@ pub(super) struct StepFacts {
     pub(super) finished_output: String,
 }
 
+/// What runs after a cut-off run with no failure of the task's own, and what to say of it: the
+/// executables that did not finish (the plan landing uses), else the same pick again.
+fn cut_rerun_suite(
+    who: &Who,
+    c: &Ctx,
+    whole: &Suite,
+    ran: &Suite,
+    groups: Option<&[String]>,
+    cut: &CutRun,
+) -> (Suite, String) {
+    let id = &c.project.id;
+    let rest = crate::resume::units_at(&c.wt)
+        .and_then(|u| crate::cutrerun::task_rest(&u, &cut.log, groups, &cut.set_aside));
+    if let Some(rest) = rest {
+        let medians = who.d.store.test_medians(id, &ran.name, None).unwrap_or_default();
+        let hang = crate::cutrerun::hang_tests(&cut.log, &medians);
+        let targets = who.d.store.target_medians(id, &ran.name).ok();
+        if let Ok(s) = narrow_for_cut_rest(whole, ran, &rest.rest, &hang, targets.as_ref()) {
+            let said = format!("ran out of time; {}", rest.note());
+            return (s, said);
+        }
+    }
+    (
+        ran.clone(),
+        "ran out of time and its log does not say what is left; ran it again once".into(),
+    )
+}
+
+/// Why a step ends when its rerun was stopped at the time limit too.
+fn cut_twice_reason(suite: &str, first: &CutRun, second: &CutRun) -> String {
+    let on = |c: &CutRun| c.ran_on.clone().unwrap_or_else(|| "ran on this Mac".into());
+    let (a, b) = (still_running(&first.log), still_running(&second.log));
+    let both: Vec<String> = a.iter().filter(|t| b.contains(t)).cloned().collect();
+    let list = |v: &[String]| match v.is_empty() {
+        true => "none named".to_string(),
+        false => v.join(", "),
+    };
+    let running = if both.is_empty() {
+        format!(
+            "running at the first stop: {}; at the second: {}",
+            list(&a),
+            list(&b)
+        )
+    } else {
+        format!("running at both stops: {}", both.join(", "))
+    };
+    format!(
+        "suite `{suite}` was cut off at its time limit twice on this tree (first: {}; then: {}); {running}; no result, not a red round",
+        on(first),
+        on(second)
+    )
+}
+
 /// Runner counts of a sharded suite's run, `(granted, wanted)`: `None` for a suite of one shard.
 pub(super) fn runner_counts(who: &Who, suite: &Suite) -> Option<(u32, u32)> {
     counts_of(suite.shards, who.cover.runners)
@@ -1409,7 +1462,10 @@ pub(super) fn run_remote(
     // runs as a separate `sh -c` before the command: joined with `&&`, two leading `cd`s break.
     let mut spec = rm::with_site_env(
         rm::with_build(
-            rm::spec_for(project, id, watch, cmd, limit, env, runs_on, ""),
+            rm::named_for(
+                rm::spec_for(project, id, watch, cmd, limit, env, runs_on, ""),
+                placed,
+            ),
             build,
         ),
         &site,
@@ -1650,15 +1706,14 @@ pub(super) fn run_on_node(
         return Ok(None);
     };
     let mut spec = rm::with_build(
-        rm::spec_for(project, id, watch, cmd, limit, env, "node", ""),
+        rm::named_for(
+            rm::spec_for(project, id, watch, cmd, limit, env, "node", ""),
+            place.map(|(_, s)| s),
+        ),
         build,
     );
     // A node's run is not split by this daemon: the skip list is not for it (decision 2864).
     rm::take_skip(&mut spec, "node");
-    // A rerun watches no suite: it is still that suite's, for what a node needs to run it.
-    if spec.suite.is_empty() {
-        spec.suite = place.map(|(_, s)| s.name.clone()).unwrap_or_default();
-    }
     let stop = || match check() {
         Stop::No => None,
         Stop::Skipped => Some(rm::StopWhy::Skipped),
@@ -1982,6 +2037,8 @@ pub(super) fn run_hosted_once(
     let log = log_dir.join(format!("{id}.log"));
     // The step's generic progress: lines and bytes of this suite's output as it arrives.
     let exit = log_dir.join(format!("{id}.exit"));
+    // Before anything reads the log: one an earlier run left under this id is not this host's.
+    crate::jobs::drop_foreign_log(&dir, &log, &exit);
     // Silence, judged on the whole tree: continue what is stopped, kill what is stuck.
     let stall = crate::watch::Watch::start(d, id, log.clone(), th, {
         let d = d.clone();
@@ -2254,6 +2311,16 @@ pub(super) fn run_beside<A, B: Send>(
         let b = h.join().unwrap_or_else(|e| std::panic::resume_unwind(e));
         (a, b)
     })
+}
+
+/// Give the step's lease back while the step goes on. Unlike `release_lease` the suites stay on
+/// the live list, so the runs beside still count as this step's work.
+fn give_back_slot(c: &Ctx) {
+    let lease = c.lease.lock().unwrap_or_else(|e| e.into_inner()).take();
+    if lease.is_some() {
+        drop(lease);
+        c.d.admit();
+    }
 }
 
 /// A device for a gate that runs a suite outside its own attempt loop.
@@ -2915,6 +2982,28 @@ pub fn run_alone(
     serial: bool,
     cover: &BatchCover,
 ) -> OverRun {
+    run_alone_until(
+        d, p, def, failing, wt, log_dir, id_prefix, sink, build, serial, cover, None,
+    )
+}
+
+/// [`run_alone`], whose runs end once `stop` is raised: the fix session's check, at the end of
+/// its time.
+#[allow(clippy::too_many_arguments)]
+pub(crate) fn run_alone_until(
+    d: &Arc<Daemon>,
+    p: &crate::config::ProjectCfg,
+    def: &Definition,
+    failing: &std::collections::BTreeMap<String, Vec<String>>,
+    wt: &Path,
+    log_dir: &Path,
+    id_prefix: &str,
+    sink: Option<StepRunId>,
+    build: bool,
+    serial: bool,
+    cover: &BatchCover,
+    stop: Option<Arc<std::sync::atomic::AtomicBool>>,
+) -> OverRun {
     let who = Who {
         d: d.clone(),
         task: None,
@@ -2930,9 +3019,10 @@ pub fn run_alone(
         credit: false,
         members: Members::default(),
         reuse: None,
-        stop: None,
+        stop,
         own_files: vec![],
         rerun_on: Default::default(),
+        cut: Default::default(),
         cover: Cover::default(),
     };
     let _ = std::fs::create_dir_all(log_dir);
@@ -3605,6 +3695,7 @@ pub(super) fn run_once(c: &Ctx, again: &std::cell::Cell<bool>, pass: u32) {
         stop: None,
         own_files: vec![],
         rerun_on: Default::default(),
+        cut: Default::default(),
         cover: Cover::default(),
     };
     let head = |rev: &str| git::run(&c.wt, &["rev-parse", rev]).map(|s| s.trim().to_string());
@@ -4341,7 +4432,15 @@ pub(super) fn run_once(c: &Ctx, again: &std::cell::Cell<bool>, pass: u32) {
                     let (phased, others) = run_beside(
                         &stop,
                         run_cargo,
-                        |p| !matches!(p, SuiteRun::Done { .. }),
+                        |p| {
+                            let done = matches!(p, SuiteRun::Done { .. });
+                            // Nothing more runs in the cargo suite's slot: give it back before
+                            // the wait for the runs beside, which may be waiting for it (#4145).
+                            if done {
+                                give_back_slot(c);
+                            }
+                            !done
+                        },
                         || {
                             std::thread::scope(|sc| {
                                 let exit = beside.as_ref().map(|es| {
@@ -4432,6 +4531,74 @@ pub(super) fn run_once(c: &Ctx, again: &std::cell::Cell<bool>, pass: u32) {
                         &tree,
                         &mut on_wait,
                     );
+                }
+                // Stopped at its time limit with no failure of the task's own: what did not
+                // finish runs once, and a second stop is no result (decision 3834).
+                let cut = runner
+                    .cut
+                    .lock()
+                    .unwrap_or_else(|e| e.into_inner())
+                    .remove(&name);
+                if let (Some(cut), SuiteRun::Product { failing, .. }) = (cut, &ran) {
+                    if failing.is_empty() {
+                        let (rerun, said) = cut_rerun_suite(
+                            &who,
+                            c,
+                            &whole_suite,
+                            run_suite_def,
+                            groups.as_deref(),
+                            &cut,
+                        );
+                        let said = format!("{name}: {said}");
+                        details.push(said.clone());
+                        notes.push(said);
+                        let mut again = runner.clone();
+                        again.id_prefix.push_str("cut");
+                        again.reuse = None;
+                        ran = run_suite(
+                            &again,
+                            &c.project.path,
+                            &lock,
+                            &c.def,
+                            &rerun,
+                            &c.wt,
+                            &tree,
+                            &mut on_wait,
+                        );
+                        let second = again
+                            .cut
+                            .lock()
+                            .unwrap_or_else(|e| e.into_inner())
+                            .remove(&name);
+                        match (&mut ran, second) {
+                            (SuiteRun::Product { failing, .. }, Some(second))
+                                if failing.is_empty() =>
+                            {
+                                return c.fail_cause(
+                                    FailCause::CheckNoResult,
+                                    cut_twice_reason(&name, &cut, &second),
+                                );
+                            }
+                            (SuiteRun::Done { outcome, notes, .. }, _) => {
+                                if !cut.set_aside.is_empty() {
+                                    if matches!(
+                                        outcome,
+                                        SuiteOutcome::Proven | SuiteOutcome::Flaky
+                                    ) {
+                                        *outcome = SuiteOutcome::Excused;
+                                    }
+                                    notes.push(format!(
+                                        "{name}: excused, set aside in the cut-off run: {}",
+                                        cut.set_aside.join(", ")
+                                    ));
+                                }
+                                // Runs stopped beside the cut run have no answer: they run in
+                                // their turn.
+                                side.retain(|_, r| !matches!(r, SuiteRun::Gone));
+                            }
+                            _ => {}
+                        }
+                    }
                 }
                 ran
             }
@@ -5385,6 +5552,7 @@ pub(crate) fn run_over(
         stop: None,
         own_files: vec![],
         rerun_on: Default::default(),
+        cut: Default::default(),
         cover: Cover::default(),
     };
     let _ = std::fs::create_dir_all(log_dir);

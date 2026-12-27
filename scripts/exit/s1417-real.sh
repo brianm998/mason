@@ -4,6 +4,7 @@
 # exports one task's trace to it. The agent is the scripted stand-in (fake-claude) and the
 # repository is local; nothing leaves the machine. Skipped by the exit runner for its name.
 set -euo pipefail
+. "$(dirname "${BASH_SOURCE[0]}")/../lib/e2e.sh"
 cd "$(git rev-parse --show-toplevel)"
 root=$(mktemp -d /tmp/mason-s1417.XXXXXX); daemon=""; sink=""
 cleanup() {
@@ -78,7 +79,7 @@ TOML
 "$bin/masond" --data-dir "$root/d" --config-dir "$root/c" --heartbeat-ms 100 --sweep-ms 3600000 \
   --port 0 2>>"$root/masond.log" &
 daemon=$!
-until m status >/dev/null 2>&1; do kill -0 "$daemon" || { cat "$root/masond.log" >&2; exit 1; }; sleep 0.1; done
+daemon_wait "$daemon" "$root/masond.log" m status || exit 1
 m task add "say hello" --project scratch --explored --body "x" >/dev/null
 task=$(m task list | sed -n 's/^#\([0-9]*\) .*say hello.*/\1/p')
 [ -n "$task" ]
