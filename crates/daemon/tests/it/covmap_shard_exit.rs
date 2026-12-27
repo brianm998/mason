@@ -5,6 +5,9 @@
 //! (`masond covmap-job`) must exit with its `covmap-shard-1.kv` written, with the child gone, and
 //! with the hung test left pending. Needs the `llvm-tools` component (as `covmap_job`); without it
 //! the test says so and returns.
+//!
+//! The child's parent exits at once, so only the job's environment tag finds it: read from
+//! `/proc` on Linux and from `ps -E` on macOS.
 
 use mason_daemon::covmap::{llvm_tools, CoverageMap};
 use std::path::Path;

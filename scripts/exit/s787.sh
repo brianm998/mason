@@ -19,7 +19,8 @@ cleanup() {
   rm -rf "$root"
 }
 trap cleanup EXIT
-cargo build -q --features mason-daemon/test-config --workspace --bins
+. scripts/lib/e2e.sh
+e2e_build --features mason-daemon/test-config --workspace --bins
 bin=$PWD/target/debug
 owner=${USER:-owner}
 m() { "$bin/mason" --data-dir "$root/d" --config-dir "$root/c" "$@"; }
@@ -118,6 +119,8 @@ step='[{"sh": "sh '"$root"'/agent.sh"}, {"call": {"tool": "run_check", "args": {
 cat > "$root/script.json" <<JSON
 {"steps": {"develop": [$step, $step, $step, $step]}}
 JSON
+# The agent edits CI files and run.json, which a project without [self] holds for the owner
+# (decision 2343). Here the remote overlay keeps those edits off the runner, so the hold is off.
 cat > "$root/c/projects/alpha.toml" <<TOML
 path = "$root/repo"
 base = "main"
@@ -125,6 +128,10 @@ remote = "origin"
 test = "false"
 step_timeout_s = 10
 claude_bin = "$bin/fake-claude"
+protect_minimal = false
+# No recovery session: it would retry task 1 from develop, and the timeout note step 2 reads
+# would be gone with the failure.
+diagnose = false
 
 [agent_env]
 FAKE_CLAUDE_SCRIPT = "$root/script.json"
@@ -152,7 +159,7 @@ until grep -q 'head_sha=' "$root/gh/requests.log" 2>/dev/null; do
   [ $SECONDS -lt $end ] || fail "the check never reached GitHub"
   sleep 0.3
 done
-sleep 20
+sleep 20 # negative check: twice the 10 s budget must pass while the run is still queued
 [ "$(m task show 0 --json | jq_state)" = developing ] || fail "the step did not stay in develop while the run waited"
 m task show 0 | grep -qi 'waiting on GitHub' || fail "task show does not name the GitHub wait"
 m task show 0 | grep -qi 'ran out of time' && fail "the step was stopped for time while it waited on GitHub"
@@ -165,7 +172,7 @@ cat > "$root/script.json" <<JSON
 {"steps": {"develop": [$step2, $step2, $step2, $step2]}}
 JSON
 m task add "Times out" --project alpha --body "y" > /dev/null
-sleep 6
+sleep 6 # the step must have been running a while, so its elapsed time is over the budget
 kill -9 "$daemon"; daemon=""
 start_daemon
 end=$((SECONDS + 120))

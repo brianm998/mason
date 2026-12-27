@@ -868,6 +868,11 @@ pub fn where_ran(d: &Arc<Daemon>, spec: &CheckSpec) -> String {
     };
     match exec {
         rm::Executor::GitHub { .. } => "on GitHub Actions".to_string(),
+        rm::Executor::Node { nid, .. }
+            if crate::place::wait_for(&nid) == Some(crate::place::AWAITS_APPROVAL) =>
+        {
+            crate::place::waits_for_workflow_approval(spec.place.as_ref().and_then(|(t, _)| t.map(|t| t.0)))
+        }
         rm::Executor::Node { name, .. } if name.is_empty() => "on a node".to_string(),
         rm::Executor::Node { nid, name } => {
             // A `build` or `unit` check says whether its node already held the project (#1677).
@@ -1111,6 +1116,7 @@ fn remote_check(
     progress: Option<&CheckProgress>,
     grant: &crate::remote::Grant,
     pickup_left: Option<Duration>,
+    node_failed: &mut Option<String>,
 ) -> Option<Shared> {
     use crate::remote as rm;
     let runs_on = runs_on_github(d, spec)?;
@@ -1128,9 +1134,7 @@ fn remote_check(
         &spec.holds,
         false,
     )?;
-    if place.is_some_and(|(_, s)| s.github_only) {
-        site = site.never_here();
-    }
+    site = site.for_suite(place.map(|(_, s)| s));
     // A check no runner picks up moves to a node with room (#3155), as a test step's run does.
     site.node_move = crate::nodes::queued_check_move(
         d,
@@ -1255,7 +1259,14 @@ fn remote_check(
             grant,
             stays_off_this_mac(d, spec),
         ) {
-            Ok((None, _)) => return None,
+            Ok((None, _)) => {
+                // A queued run that moved to a node (#2523) runs there on the unit the move
+                // took (#3739).
+                let unit = site.node_move.as_ref().and_then(rm::NodeMove::take)?;
+                drop(_hold);
+                let held = rm::Grant::of(unit.lease);
+                return node_check(d, spec, id, progress, Some(unit.nid), &held, node_failed);
+            }
             Ok((Some(rm::Outcome::Stopped(_)), _)) => Ok(CheckOutcome {
                 passed: false,
                 timed_out: false,
@@ -1414,6 +1425,9 @@ fn node_check(
         Err(rm::Fail::Environmental(why)) => {
             // Jobs of it still out are cancelled: the check is run somewhere else.
             crate::node_exec::drop_jobs(d, &spec.log_dir, id);
+            if grant.give_node() {
+                tracing::info!(check = %id, node = %nid, "the node did not take the check: its unit goes back");
+            }
             if crate::place::coordinator_only(d) {
                 tracing::warn!(check = %id, "{why}; waiting for a node or GitHub: {}", crate::place::COORDINATES);
             } else {
@@ -1499,21 +1513,40 @@ pub(crate) fn execute_on_node(
 ) -> (Result<crate::remote::Outcome, crate::remote::Fail>, u32) {
     use crate::remote as rm;
     let id = rs.id.as_str();
+    // Before the split: its shards must reach neither a node nor GitHub (#3737).
+    if let Err(e) = crate::node_exec::allowed_on_a_node(d, Some(nid), rs) {
+        return (Err(e), 1);
+    }
     let split = node_split_plan(d, spec, project, rs, nid);
     // The check holds one unit of the node, and every shard it runs there is a job of the node:
     // it holds a unit for each shard that runs at once, as many as the broker has free (the
     // others wait their turn on the node).
     let res = crate::nodes::resource(nid);
-    // The grant owns a lease of this node's unit (`Grant::units` lists runner units only).
-    let holds_node = grant.is_some_and(|g| g.node().as_deref() == Some(nid));
+    let owner = spec
+        .place
+        .as_ref()
+        .and_then(|(t, _)| *t)
+        .or_else(|| check_owner(&rs.id).map(|(t, _)| mason_core::TaskId(t)));
+    // A run that reaches a node after its grant gave a unit back (a node refused it, GitHub gave
+    // it back) takes a new one (#3887).
+    if let Some(g) = grant.filter(|g| !g.holds_node_unit(&res)) {
+        if let Some(l) = crate::remote::take_node_units_up_to(
+            d,
+            project,
+            owner,
+            &res,
+            1,
+            &format!("{} (on the node)", spec.label),
+        ) {
+            g.add_node_unit(l);
+        }
+    }
+    // The grant holds this node's unit, itself or through the step's lease (`Grant::units`
+    // lists runner units only).
+    let holds_node = grant.is_some_and(|g| g.holds_node_unit(&res));
     let extra: std::cell::RefCell<Vec<crate::sched::Lease>> = Default::default();
     let split = match (split, holds_node) {
         (Some((jobs, width, sc)), true) => {
-            let owner = spec
-                .place
-                .as_ref()
-                .and_then(|(t, _)| *t)
-                .or_else(|| check_owner(&rs.id).map(|(t, _)| mason_core::TaskId(t)));
             if let Some(l) = crate::remote::take_node_units_up_to(
                 d,
                 project,
@@ -1559,19 +1592,16 @@ pub(crate) fn execute_on_node(
             let feed = std::cell::RefCell::new(live);
             let rounds = std::sync::atomic::AtomicU32::new(0);
             // The check's node unit lasts as long as its node shards run (#2596).
-            let manages = grant.is_some_and(|g| g.units().contains_key(&res));
             let one = std::collections::BTreeMap::from([(res.clone(), 1u32)]);
             let release = || {
                 // The units the shards held go back with the check's own.
                 extra.borrow_mut().clear();
-                if let (true, Some(g)) = (manages, grant) {
-                    g.give(&one);
+                if let (true, Some(g)) = (holds_node, grant) {
+                    g.give_node();
                 }
             };
-            let regain = |give_up: &dyn Fn() -> bool| match (manages, grant) {
-                (true, Some(g)) => {
-                    g.ask_again(one.clone(), &|| give_up().then_some(rm::StopWhy::Skipped))
-                }
+            let regain = |give_up: &dyn Fn() -> bool| match (holds_node, grant) {
+                (true, Some(g)) => g.take_node(one.clone(), give_up),
                 _ => true,
             };
             let room = || {
@@ -1639,7 +1669,8 @@ pub(crate) fn execute_on_node(
         }
         (Some((jobs, width, sc)), None) => {
             let feed = std::cell::RefCell::new(live);
-            crate::node_split::run_node_share(
+            crate::node_split::run_node_alone(
+                &format!("node {nid}"),
                 jobs,
                 *width,
                 jobs.len() as u32,
@@ -1678,6 +1709,16 @@ pub(crate) fn execute_on_node(
             live,
         ),
     };
+    // The node refused the run or gave it back: its unit goes back before the run waits for
+    // anything else (#3887). Not while a job of it may still be out there; a caller that drops
+    // the jobs gives the unit back after.
+    if matches!(outcome, Err(rm::Fail::Environmental(_)))
+        && crate::node_exec::in_flight_node(d, &spec.log_dir, id).is_none()
+    {
+        if let Some(g) = grant {
+            g.give_node();
+        }
+    }
     // How long the build took here, for the allowance of the next run.
     if let Some(took) = budget.build_elapsed().filter(|_| builds_once) {
         record_build(d, project, &rs.suite, nid, took);
@@ -1798,12 +1839,9 @@ fn github_shards(
         false,
     )
     .ok_or_else(|| env("no GitHub site for the project"))?;
-    let mut site = if ps.github_only {
-        site.never_here()
-    } else {
-        site
-    };
-    site.node_move = crate::nodes::queued_check_move(d, &project, task.map(|t| t.0), place.map(|(_, s)| s));
+    let site = site.for_suite(Some(ps));
+    // No node move for these: they are the shards the node had no room for, and the split
+    // itself takes them back when it has (#2031).
     let rs_id = format!("{id}-g{round}");
     let mut rs = rm::with_site_env(
         rm::with_build(check_run_spec(&project, &rs_id, spec, runs_on), build),
@@ -2158,14 +2196,17 @@ fn wait_after_pickup(
         if left.is_zero() {
             return None;
         }
-        remote_check(
+        let mut base_failure = None;
+        let result = remote_check(
             d,
             spec,
             id,
             progress,
             own.as_ref().unwrap_or(grant),
             Some(left),
-        )
+            &mut base_failure,
+        );
+        result.or_else(|| base_failure.map(|why| Err(format!("{OUTAGE_PREFIX}{why}"))))
     };
     let report = || {
         let message = placement_wait_line(d, spec);
@@ -2327,7 +2368,9 @@ fn collect_placed(
             {
                 return wait_after_pickup(d, spec, id, progress, active_grant, waiting);
             }
-            if let Some(r) = remote_check(d, spec, id, progress, active_grant, None) {
+            if let Some(r) =
+                remote_check(d, spec, id, progress, active_grant, None, node_failed)
+            {
                 return r;
             }
             // GitHub gave the check back (it waited too long for a runner): a node with room takes it
@@ -2436,32 +2479,52 @@ fn collect_placed(
     };
     let hosts = d.cfg.hosts_dir();
     let dir = host_dir_of(&hosts, id);
+    // The project's sandbox (s3934); its proxy is held until the command ends.
+    let project = crate::sandboxing::project_at(d, &spec.cwd);
+    let task = spec
+        .place
+        .as_ref()
+        .and_then(|(t, _)| t.map(|t| t.0))
+        .or_else(|| check_owner(id).map(|(t, _)| t));
+    let egress = project
+        .as_ref()
+        .map(|p| crate::sandboxing::command_egress(d, p, task, id, &spec.log_dir));
     if !dir.join("host.kv").exists() {
         let mut env = spec.env.clone();
         crate::exitcov::provide(&spec.cmd, &spec.cwd, id, &mut env);
+        let argv = vec![
+            "sh".into(),
+            "-c".into(),
+            // A build that was folded into this check and fell back to this Mac: run it
+            // first, in a subshell so that its `cd` does not leak into the command.
+            match &spec.build {
+                Some(b) => format!("({b}) && ({})", spec.cmd),
+                None => spec.cmd.clone(),
+            },
+        ];
+        // Built from an allow-list: the daemon's own secrets stay out of the command (s2923).
+        let mut env = crate::jobs::with_run_budget(
+            crate::runenv::from_process(
+                &env,
+                &crate::runenv::needs_of_suites(spec.place.iter().map(|(_, s)| &**s)),
+            ),
+            spec.limit,
+        );
+        let argv = crate::sandboxing::confine(
+            d,
+            project.as_ref(),
+            &spec.cwd,
+            argv,
+            &mut env,
+            egress.as_ref(),
+        )?;
         let o = SpawnOptions {
             host_bin: d.cfg.host_bin.clone(),
             root: hosts.clone(),
             id: id.to_string(),
-            cmd: vec![
-                "sh".into(),
-                "-c".into(),
-                // A build that was folded into this check and fell back to this Mac: run it
-                // first, in a subshell so that its `cd` does not leak into the command.
-                match &spec.build {
-                    Some(b) => format!("({b}) && ({})", spec.cmd),
-                    None => spec.cmd.clone(),
-                },
-            ],
+            cmd: argv,
             cwd: Some(spec.cwd.clone()),
-            // Built from an allow-list: the daemon's own secrets stay out of the command (s2923).
-            env: crate::jobs::with_run_budget(
-                crate::runenv::from_process(
-                    &env,
-                    &crate::runenv::needs_of_suites(spec.place.iter().map(|(_, s)| &**s)),
-                ),
-                spec.limit,
-            ),
+            env,
             clear_env: true,
             stdin: None,
             linger: Duration::from_secs(600),
@@ -2503,6 +2566,8 @@ fn collect_placed(
     }
     let log = spec.log_dir.join(format!("{id}.log"));
     let exit = spec.log_dir.join(format!("{id}.exit"));
+    // Before the progress feeder reads it.
+    crate::jobs::drop_foreign_log(&dir, &log, &exit);
     let rec = match progress {
         None => collect_to_file_until(
             &dir,
@@ -2530,6 +2595,7 @@ fn collect_placed(
     let rec = match rec {
         Ok(r) => r,
         Err(ClientError::HostLost { .. }) => {
+            crate::jobs::reap_lost(&dir);
             return Err("the check was lost (its host died); run it again".into());
         }
         Err(e) => return Err(format!("cannot collect the check's result: {e}")),

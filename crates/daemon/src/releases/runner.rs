@@ -6,7 +6,8 @@
 //! Steps, the same on every train: `releasable`, `gate`, `version`, `bump`, `push`, `build`,
 //! `destinations`, `draft`. The build number is recorded (`ReleaseBuildCreated`) before any
 //! step runs, so it is never handed out twice. Every step writes its events to the ledger,
-//! and the runner rebuilds where it was from them: [`Runner::resume`] after a restart.
+//! and the runner rebuilds where it was from them. After a restart the daemon follows every
+//! unfinished build (`commands::spawn_resume`).
 //!
 //! What a gate refuses, what cleanup does and which retry is allowed are decided by the pure
 //! functions of `mason_releases::release_run`; this file gathers the facts through [`Host`]
@@ -14,10 +15,11 @@
 //! the version; a pushed tag is never moved.
 
 use mason_adapter_api::release_provider::{
-    classify, DeleteBy, DestinationState, Outcome, ReleaseProvider, ReleaseRef, RunEnd,
-    RunEvidence, RunRef, Visibility,
+    classify, only_for_want_of_a_runner, DeleteBy, DestinationState, FailedJob, Outcome,
+    ReleaseProvider, ReleaseRef, RunEnd, RunEvidence, RunFailures, RunRef, RunState, Visibility,
+    NEVER_GOT_A_RUNNER,
 };
-use mason_adapter_api::service::ErrorKind;
+use mason_adapter_api::service::{ApiError, ErrorKind};
 use mason_core::*;
 use mason_engine::World;
 use mason_releases::release_run::*;
@@ -26,6 +28,7 @@ use mason_releases::{BranchModel, Plan, Train};
 use std::collections::HashSet;
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
+use super::alerts::RETRY_MARK;
 
 /// Where the events go and where the runner reads its state back from.
 pub trait Ledger: Send + Sync {
@@ -63,9 +66,18 @@ pub trait Host: Send + Sync {
     fn ci_reading(&self, sha: &str) -> Result<super::ci_read::CiReading, String> {
         self.ci(sha).map(super::ci_read::CiReading::plain)
     }
-    /// Between two looks at CI the gate is waiting for (a minute). Tests override it.
-    fn ci_pause(&self) {
-        std::thread::sleep(Duration::from_secs(60));
+    /// Between two looks of a wait (a minute), ended early once `cancelled` says so. Tests
+    /// override it.
+    fn ci_pause(&self, cancelled: &dyn Fn() -> bool) {
+        sliced_pause(Duration::from_secs(60), cancelled);
+    }
+    /// The wall clock the wait for a GitHub runner is measured on, in ms. Tests override it.
+    fn now_ms(&self) -> u64 {
+        crate::daemon::now_ms()
+    }
+    /// One tick of a pause between reruns of jobs that never got a runner. Tests override it.
+    fn rest(&self, tick: Duration) {
+        std::thread::sleep(tick);
     }
     /// The first secret the train lists that is missing (#1694's check), as text.
     fn secret_missing(&self, train: &Train) -> Result<Option<String>, String>;
@@ -73,6 +85,15 @@ pub trait Host: Send + Sync {
     /// The default reads nothing.
     fn file_missing(&self, _sha: &str, _path: &str) -> Result<bool, String> {
         Ok(false)
+    }
+    /// The workflow files of `sha` as `(file name, text)` (task 3857). The default reads none,
+    /// and then no name is checked against them.
+    fn workflow_files(&self, _sha: &str) -> Vec<(String, String)> {
+        vec![]
+    }
+    /// The file the owner corrects `[release.steps]` in.
+    fn registration_file(&self) -> String {
+        "the project's registration file".into()
     }
     /// The version and build rules' answer for the train, from the facts of the repository.
     fn plan(&self, train: &Train, world: &World) -> Result<Plan, String>;
@@ -99,8 +120,23 @@ pub trait Host: Send + Sync {
     fn revert_bump(&self, commit: &str) -> Result<(), String>;
     /// Tag `sha` and push the tag. A tag that exists at another sha is an error: tags do not move.
     fn push_tag(&self, tag: &str, sha: &str) -> Result<(), String>;
+    /// Whether the tag is already out (on the remote, when there is one). Asked only for a
+    /// cancelled build whose `push` a restart interrupted.
+    fn tag_out(&self, _tag: &str) -> Result<bool, String> {
+        Ok(false)
+    }
     /// Remove the tag locally and on the remote. A tag that is not there is success.
     fn delete_tag(&self, tag: &str) -> Result<(), String>;
+}
+
+/// Sleep for `total` in short slices, until `cancelled` says so.
+pub(super) fn sliced_pause(total: Duration, cancelled: &dyn Fn() -> bool) {
+    let mut left = total;
+    while !left.is_zero() && !cancelled() {
+        let slice = left.min(PAUSE_SLICE);
+        std::thread::sleep(slice);
+        left -= slice;
+    }
 }
 
 /// The locks of running builds: one per bump branch of a project (or per train with no bump).
@@ -205,6 +241,57 @@ pub struct Finished {
     pub errors: Vec<String>,
 }
 
+/// What asking for a retry led to.
+#[derive(Debug)]
+pub enum Asked {
+    /// The build is open again on its run: follow it with [`Runner::run_begun`].
+    Follow {
+        /// The provider accepted a rerun. False: no job had failed, so nothing runs again and
+        /// only the failed steps are looked at again.
+        accepted: bool,
+        /// The workflows refused after another was accepted.
+        not_rerun: Vec<String>,
+    },
+    /// A new build of the same version. `why`: the provider cannot rerun the old one.
+    NewBuild {
+        version: String,
+        why: Option<String>,
+    },
+}
+
+/// The trigger of a retry's new build: it keeps why the build exists.
+pub fn retry_trigger(why: Option<&str>) -> String {
+    why.map_or_else(|| "retry".into(), |why| format!("retry: {why}"))
+}
+
+fn quoted(names: &[String]) -> String {
+    let each: Vec<String> = names.iter().map(|n| format!("\"{n}\"")).collect();
+    each.join(", ")
+}
+
+/// One line of a provider's error, short enough for a record.
+fn short(detail: &str) -> String {
+    let line = detail.lines().next().unwrap_or_default();
+    line.chars().take(200).collect()
+}
+
+/// A provider's refusal of a rerun, in the owner's words.
+fn refusal_of(e: &ApiError) -> String {
+    match e.kind {
+        ErrorKind::RateLimited {
+            retry_after_s: Some(s),
+        } => format!("rate limited, try again in {} min", s.div_ceil(60).max(1)),
+        ErrorKind::RateLimited {
+            retry_after_s: None,
+        } => "rate limited, try again later".into(),
+        ErrorKind::Unavailable => {
+            format!("unavailable ({}), try again later", short(&e.detail))
+        }
+        ErrorKind::Auth => format!("not authorised ({})", short(&e.detail)),
+        ErrorKind::Invalid | ErrorKind::NotFound => short(&e.detail),
+    }
+}
+
 /// Where a run that may stop before the build step ended up.
 pub enum Drive {
     /// The run reached an end.
@@ -227,6 +314,14 @@ pub struct Begun {
 struct Stop {
     reason: String,
     ended: Ended,
+}
+
+/// The owner cancelled before the tag went out.
+fn cancelled(when: impl std::fmt::Display) -> Stop {
+    Stop {
+        reason: format!("the owner cancelled {when}"),
+        ended: Ended::Cancelled { uploaded: false },
+    }
 }
 
 fn before(reason: impl Into<String>) -> Stop {
@@ -253,8 +348,148 @@ pub struct Runner {
 
 /// Polls of "no CI runs on it" (a sha just landed) before the wait gives up on runs appearing.
 const NO_RUNS_POLLS: u32 = 5;
+/// The steps that record what each destination and each failed job did (task 3758, decision
+/// 3627): `destinations:<name>` and `job:<name>`, done when it succeeded.
+pub const DEST_STEP: &str = "destinations:";
+pub const JOB_STEP: &str = "job:";
+/// The reason of such a step that did not upload, and of one that could not be told.
+pub const NOT_UPLOADED: &str = "not uploaded";
+pub const NOT_KNOWN: &str = "not known";
 
-/// A reading worth asking again: runs still going or being rerun, or none yet.
+/// What the ended run says each destination and failed job did, and what becomes of the ones an
+/// earlier attempt recorded: `None` is done, `Some` is the reason it is not.
+fn shipped(
+    r: &BuildRecord,
+    e: &RunEvidence,
+    failures: Option<&RunFailures>,
+) -> Vec<(String, Option<String>)> {
+    let mut want: Vec<(String, Option<String>)> = e
+        .destinations
+        .iter()
+        .map(|d| {
+            let why = match d.state {
+                DestinationState::Confirmed => None,
+                DestinationState::NotAttempted | DestinationState::Failed => Some(NOT_UPLOADED),
+                DestinationState::Unconfirmed => Some(NOT_KNOWN),
+            };
+            (format!("{DEST_STEP}{}", d.name), why.map(String::from))
+        })
+        .collect();
+    if e.run != RunEnd::Succeeded {
+        for j in failures.iter().flat_map(|f| &f.runs).flat_map(|x| &x.failed) {
+            let name = format!("{JOB_STEP}{}", j.name);
+            if !want.iter().any(|w| w.0 == name) {
+                let why = j.infra.clone().unwrap_or_else(|| "failed".into());
+                want.push((name, Some(why)));
+            }
+        }
+    }
+    let finished = e.run == RunEnd::Succeeded || failures.is_some();
+    for s in &r.steps {
+        let ours = s.name.starts_with(DEST_STEP) || s.name.starts_with(JOB_STEP);
+        if ours && s.state != ReleaseStepState::Done && !want.iter().any(|w| w.0 == s.name) {
+            let done = finished && s.name.starts_with(JOB_STEP);
+            want.push((s.name.clone(), (!done).then(|| NOT_KNOWN.into())));
+        }
+    }
+    want
+}
+
+/// The slices the pause between two looks is waited in, so a cancel ends it promptly.
+const PAUSE_SLICE: Duration = Duration::from_secs(1);
+/// Minutes before each rerun of jobs that never got a runner (task 3822): the first is asked
+/// for at once, and every one past the end of the list waits as long as the last.
+const RERUN_PAUSES_MIN: [u64; 5] = [0, 5, 10, 20, 30];
+const MINUTE_MS: u64 = 60_000;
+// Entries of a build's run list that outlive a restart (its notes keep only the last line).
+/// An automatic rerun was asked for: `<run id> attempt <n>`.
+const RERUN_MARK: &str = "auto-rerun";
+/// The owner asked to cancel: the build is not rerun.
+const CANCEL_MARK: &str = "cancel-asked";
+/// When the window for a runner opened, in ms. An owner retry opens a new one.
+const WINDOW_MARK: &str = "runner-wait-since";
+/// When the rerun for an attempt is due: `<attempt> <ms>`.
+const DUE_MARK: &str = "runner-wait-next";
+/// What the build says while it waits for a runner; empty once it no longer does.
+const WAITING_MARK: &str = "runner-waiting";
+
+fn rerun_mark(run: &str, attempt: u32) -> RunRef {
+    RunRef(format!("{run} attempt {attempt}"))
+}
+
+/// The open window for a runner: its place in the run list and when it opened.
+fn window_of(r: &BuildRecord) -> Option<(usize, u64)> {
+    let last = |step| r.runs.iter().rposition(|x| x.step == step);
+    let at = last(WINDOW_MARK).filter(|at| Some(*at) > last(RETRY_MARK))?;
+    Some((at, r.runs[at].run_id.parse().ok()?))
+}
+
+/// The reruns asked for since the run list's entry `from`: the most of any one provider run.
+fn reruns_since(r: &BuildRecord, from: usize) -> usize {
+    let ids: Vec<&str> = r.runs[from..]
+        .iter()
+        .filter(|x| x.step == RERUN_MARK)
+        .filter_map(|x| x.run_id.split_once(" attempt ").map(|(id, _)| id))
+        .collect();
+    ids.iter()
+        .map(|id| ids.iter().filter(|x| *x == id).count())
+        .max()
+        .unwrap_or(0)
+}
+
+/// `Waiting for a GitHub runner: …`, while the build does.
+pub fn waiting_for_runner(r: &BuildRecord) -> Option<&str> {
+    if r.finished() {
+        return None;
+    }
+    let last = |step| r.runs.iter().rposition(|x| x.step == step);
+    let at = last(WAITING_MARK).filter(|at| Some(*at) > last(RETRY_MARK))?;
+    Some(r.runs[at].run_id.as_str()).filter(|s| !s.is_empty())
+}
+
+/// The reason a step shows: its own, or, for the running `build` step, what it waits for.
+pub(super) fn step_reason(r: &BuildRecord, s: &ReleaseStep) -> String {
+    match waiting_for_runner(r) {
+        Some(w) if s.name == "build" && s.state == ReleaseStepState::Started => w.to_string(),
+        _ => s.reason.clone(),
+    }
+}
+
+/// `12 h`, `90 min` as `1 h 30 min`, `45 min`.
+pub(super) fn span_of(minutes: u32) -> String {
+    match (minutes / 60, minutes % 60) {
+        (0, m) => format!("{m} min"),
+        (h, 0) => format!("{h} h"),
+        (h, m) => format!("{h} h {m} min"),
+    }
+}
+
+fn cancel_on_record(r: &BuildRecord) -> bool {
+    let last = |step| r.runs.iter().rposition(|x| x.step == step);
+    last(CANCEL_MARK) > last(RETRY_MARK)
+}
+
+/// What an ended, unsuccessful run calls for.
+enum AfterRed {
+    /// Nothing of the runner's: the run's end is the build's.
+    Stands,
+    /// The provider could not be asked: look again.
+    Unread,
+    /// Every failed job never got a runner: their names, and the runs with their attempts.
+    Runnerless(String, Vec<(String, u32)>),
+}
+
+/// What [`Runner::runner_wait`] calls for.
+enum Next {
+    GiveUp(String),
+    /// Pause until then, on the host's clock.
+    Rest(u64),
+    /// Ask now, then say this.
+    Rerun(String),
+}
+
+/// A reading worth asking again: runs still going or being rerun, none yet, or a question a
+/// rate limit or outage refused.
 fn ci_waits(r: &super::ci_read::CiReading) -> bool {
     r.ci == Ci::Unknown && (r.pending || r.why == "no CI runs on it")
 }
@@ -312,7 +547,7 @@ fn steps_of(r: &BuildRecord) -> Vec<(String, Done)> {
         .collect()
 }
 
-fn run_of<'a>(r: &'a BuildRecord, step: &str) -> Option<&'a ReleaseProviderRun> {
+pub(super) fn run_of<'a>(r: &'a BuildRecord, step: &str) -> Option<&'a ReleaseProviderRun> {
     r.runs.iter().rev().find(|x| x.step == step)
 }
 
@@ -405,6 +640,7 @@ impl Runner {
             )));
         }
         let key = build_key(job.project, &job.train.name, build);
+        self.attach(&r, CANCEL_MARK, &RunRef("owner".into()))?;
         self.locks.ask_cancel(&key);
         match self.lock(job) {
             // Nobody is driving it: do it here.
@@ -517,48 +753,81 @@ impl Runner {
 
     /// [`Runner::retry`] for a caller that holds the lock already.
     pub fn retry_locked(&self, job: &Job, build: u64) -> Result<Finished, RunError> {
+        match self.ask_retry(job, build)? {
+            Asked::Follow { .. } => self.drive(job, build, None),
+            Asked::NewBuild { version, why } => self.start_locked(&Job {
+                version: Some(version),
+                trigger: retry_trigger(why.as_deref()),
+                ..job.clone()
+            }),
+        }
+    }
+
+    /// The first half of a retry, for a caller that holds the lock: ask the provider for the
+    /// rerun and open the build again, without following it. A provider that cannot be asked
+    /// now (rate limit, outage, credential) is a refusal that changes nothing.
+    pub fn ask_retry(&self, job: &Job, build: u64) -> Result<Asked, RunError> {
         let (decision, r) = self.retry_plan(job, build)?;
         let run = run_of(&r, "build").map(|x| RunRef(x.run_id.clone()));
         match decision {
             Retry::Refused(why) => Err(RunError::Refused(why)),
+            Retry::NewBuild { version, .. } => Ok(Asked::NewBuild { version, why: None }),
             Retry::RerunSameTag => {
                 let run = run.expect("a rerun needs a run");
+                let who = match self.provider.name() {
+                    "github-actions" => "GitHub",
+                    other => other,
+                };
+                let done = match self.provider.rerun_reporting(&run) {
+                    Ok(done) => done,
+                    // It never will: a new build, the old tag and draft stay.
+                    Err(e) if matches!(e.kind, ErrorKind::Invalid | ErrorKind::NotFound) => {
+                        return Ok(Asked::NewBuild {
+                            version: r.version.clone(),
+                            why: Some(format!(
+                                "{who} cannot rerun build {build}: {}",
+                                refusal_of(&e)
+                            )),
+                        });
+                    }
+                    Err(e) => {
+                        return Err(RunError::Refused(format!(
+                            "{who} refused the rerun: {}",
+                            refusal_of(&e)
+                        )));
+                    }
+                };
                 self.locks
                     .forget_cancel(&build_key(job.project, &job.train.name, build));
-                match self.provider.rerun_failed(&run) {
-                    Ok(new) => {
-                        self.attach(&r, "build", &new)?;
-                        // The failed step starts again; the steps before it stay done.
-                        let now = self.record(job, build)?;
-                        for st in now
-                            .steps
-                            .iter()
-                            .filter(|s| s.state == ReleaseStepState::Failed)
-                        {
-                            self.step_event(&now, &st.name, |project, train, build, step| {
-                                EventKind::ReleaseStepStarted {
-                                    project,
-                                    train,
-                                    build,
-                                    step,
-                                }
-                            })?;
+                self.attach(&r, "build", &done.run)?;
+                self.attach(&r, RETRY_MARK, &done.run)?;
+                // The failed step starts again; the steps before it stay done.
+                let now = self.record(job, build)?;
+                for st in now
+                    .steps
+                    .iter()
+                    .filter(|s| s.state == ReleaseStepState::Failed)
+                {
+                    self.step_event(&now, &st.name, |project, train, build, step| {
+                        EventKind::ReleaseStepStarted {
+                            project,
+                            train,
+                            build,
+                            step,
                         }
-                        self.drive(job, build, None)
-                    }
-                    // The provider cannot: a new build, the old tag and draft stay.
-                    Err(_) => self.start_locked(&Job {
-                        version: Some(r.version.clone()),
-                        trigger: "retry".into(),
-                        ..job.clone()
-                    }),
+                    })?;
                 }
+                let not_rerun: Vec<String> = done
+                    .refused
+                    .iter()
+                    .map(|(wf, e)| format!("{wf} was not rerun: {}", refusal_of(e)))
+                    .collect();
+                self.note(&now, &not_rerun).map_err(|s| infra(s.reason))?;
+                Ok(Asked::Follow {
+                    accepted: done.accepted,
+                    not_rerun,
+                })
             }
-            Retry::NewBuild { version, .. } => self.start_locked(&Job {
-                version: Some(version),
-                trigger: "retry".into(),
-                ..job.clone()
-            }),
         }
     }
 
@@ -662,7 +931,7 @@ impl Runner {
         version_refusal: Option<GateRefusal>,
         pause: bool,
     ) -> Result<Drive, RunError> {
-        loop {
+        'drive: loop {
             let r = self.record(job, build)?;
             if r.finished() {
                 return Ok(Drive::Ended(finished(&r)));
@@ -699,12 +968,15 @@ impl Runner {
                         step,
                     }
                 })?;
-                continue;
+                continue 'drive;
             }
             let res = match at {
-                "releasable" | "gate" | "version" | "bump" | "push" => {
+                "releasable" | "gate" | "version" | "bump" | "push" => 'step: {
+                    if let Some(stop) = self.cancel_before(job, build, at)? {
+                        break 'step Err(stop);
+                    }
                     if !self.enter(job, build, at)? {
-                        continue;
+                        continue 'drive;
                     }
                     let res = match at {
                         "releasable" => self.releasable(job, &r),
@@ -718,7 +990,7 @@ impl Runner {
                     match res {
                         Ok(()) => {
                             self.done(job, build, at)?;
-                            continue;
+                            continue 'drive;
                         }
                         Err(stop) => Err(stop),
                     }
@@ -726,20 +998,21 @@ impl Runner {
                 _ => self.settle(job, build),
             };
             match res {
-                Ok(()) => continue,
+                Ok(()) => continue 'drive,
                 Err(stop) => {
                     // `settle` marks its own steps failed; the others are marked here.
                     let r = self.record(job, build)?;
-                    let marked = r
+                    // A cancel can stop a step before it was entered: nothing to mark then.
+                    let open = r
                         .steps
                         .iter()
-                        .any(|s| s.state == ReleaseStepState::Failed && s.name == at);
+                        .any(|s| s.state == ReleaseStepState::Started && s.name == at);
                     let step = if matches!(at, "build" | "destinations" | "draft") {
                         None
                     } else {
                         Some(at)
                     };
-                    if let (Some(step), false) = (step, marked) {
+                    if let (Some(step), true) = (step, open) {
                         self.fail(job, build, step, &stop.reason)?;
                     }
                     return self
@@ -765,6 +1038,61 @@ impl Runner {
         }
     }
 
+    /// The owner asked to cancel: the flag, or the mark that outlives a restart.
+    fn owner_cancelled(&self, job: &Job, build: u64) -> Result<bool, RunError> {
+        let key = build_key(job.project, &job.train.name, build);
+        Ok(self.locks.cancel_asked(&key) || cancel_on_record(&self.record(job, build)?))
+    }
+
+    /// The stop for a cancel seen before the step `at`, which is not the tag's to decide.
+    fn cancel_before(&self, job: &Job, build: u64, at: &str) -> Result<Option<Stop>, RunError> {
+        if !self.owner_cancelled(job, build)? {
+            return Ok(None);
+        }
+        // A restart inside `push` may have left the tag out: then the step is closed and
+        // `settle` decides.
+        if at == "push" {
+            let r = self.record(job, build)?;
+            let interrupted = r
+                .steps
+                .iter()
+                .any(|s| s.name == at && s.state == ReleaseStepState::Started);
+            let mut out = run_of(&r, "push").is_some();
+            if !out && interrupted {
+                out = match self.host.tag_out(&r.tag) {
+                    Ok(out) => out,
+                    Err(e) => {
+                        return Ok(Some(Stop {
+                            reason: format!("cannot tell whether {} was pushed: {e}", r.tag),
+                            ended: Ended::Unconfirmed,
+                        }))
+                    }
+                };
+                if out {
+                    self.attach_git(&r, "push", &Self::tag_sha(&r))?;
+                }
+            }
+            if out {
+                self.done(job, build, at)?;
+                return Ok(None);
+            }
+        }
+        Ok(Some(cancelled(format_args!("before `{at}`"))))
+    }
+
+    /// The minute between two looks, ended early by a cancel. `true`: the owner cancelled.
+    fn pause_or_cancel(&self, job: &Job, build: u64) -> Result<bool, Stop> {
+        let seen = || {
+            self.owner_cancelled(job, build)
+                .map_err(|e| before(e.to_string()))
+        };
+        if seen()? {
+            return Ok(true);
+        }
+        self.host.ci_pause(&|| seen().unwrap_or(false));
+        seen()
+    }
+
     fn releasable(&self, job: &Job, r: &BuildRecord) -> Result<(), Stop> {
         if let Some(path) = &job.train.notes_footer {
             let missing = self
@@ -782,7 +1110,39 @@ impl Runner {
             .secret_missing(&job.train)
             .map_err(|e| before(format!("cannot check the secrets: {e}")))?;
         releasable(&destination_kinds(&job.train), secret.as_deref())
-            .map_err(|g| before(g.to_string()))
+            .map_err(|g| before(g.to_string()))?;
+        self.check_step_names(r)
+    }
+
+    /// Refuse a build whose mapped names no workflow of its base commit has, before there is
+    /// anything to tag or draft (task 3857). A workflow that cannot be read refuses nothing.
+    fn check_step_names(&self, r: &BuildRecord) -> Result<(), Stop> {
+        let files = self.host.workflow_files(&r.base_sha);
+        let Some(found) = self.provider.check_step_names(&files) else {
+            return Ok(());
+        };
+        for why in &found.unread {
+            tracing::warn!(train = %r.train, build = r.build, "step names not checked: {why}");
+        }
+        let file = self.host.registration_file();
+        if !found.refused.is_empty() {
+            return Err(before(format!(
+                "no job or step of the workflow is named {}, mapped in `[release.steps]` of \
+                 {file}; the workflow's jobs: {}",
+                quoted(&found.refused),
+                found.jobs.join(", ")
+            )));
+        }
+        if found.missing.is_empty() {
+            return Ok(());
+        }
+        self.note(
+            r,
+            &[format!(
+                "no job or step of the workflows is named {} (`[release.steps]` of {file})",
+                quoted(&found.missing)
+            )],
+        )
     }
 
     fn note(&self, r: &BuildRecord, lines: &[String]) -> Result<(), Stop> {
@@ -846,7 +1206,9 @@ impl Runner {
                     )],
                 )?;
             }
-            self.host.ci_pause();
+            if self.pause_or_cancel(job, r.build)? {
+                return Err(cancelled("while the gate waited for CI"));
+            }
             polls += 1;
             reading = self.host.ci_reading(&local_sha).map_err(before)?;
             empty = if ci_waits(&reading) && !reading.pending {
@@ -933,18 +1295,223 @@ impl Runner {
             tag: r.tag.clone(),
         };
         // The draft first, so the workflows the tag fires have somewhere to upload.
-        self.provider
-            .create_draft(&rel)
-            .map_err(|e| before(format!("the draft could not be created: {e}")))?;
+        self.draft(job, r, &rel)?;
         if let Err(e) = self.host.push_tag(&r.tag, &sha) {
             return Err(before(format!("the tag {} was not pushed: {e}", r.tag)));
         }
-        let _ = job;
         self.attach_git(r, "push", &sha).map_err(|e| Stop {
             reason: e.to_string(),
             // The tag is out: whatever it started is not ours to call unstarted.
             ended: Ended::Unconfirmed,
         })
+    }
+
+    /// Make the draft, waiting out a rate limit for up to the train's `ci_wait` or until the
+    /// owner cancels. A rate-limited request did nothing, so asking again is safe; after an
+    /// outage the draft may exist, so that fails at once.
+    fn draft(&self, job: &Job, r: &BuildRecord, rel: &ReleaseRef) -> Result<(), Stop> {
+        let max_polls = job.train.ci_wait.max_minutes;
+        let mut polls = 0;
+        let stopped = || cancelled("while the draft was waited for");
+        loop {
+            let Err(e) = self.provider.create_draft(rel) else {
+                return Ok(());
+            };
+            if !matches!(e.kind, ErrorKind::RateLimited { .. }) || polls >= max_polls {
+                return Err(before(format!("the draft could not be created: {e}")));
+            }
+            if polls == 0 {
+                self.note(
+                    r,
+                    &[format!(
+                        "waiting to create the draft: rate limited (up to {max_polls} min)"
+                    )],
+                )?;
+            }
+            if self.pause_or_cancel(job, r.build)? {
+                return Err(stopped());
+            }
+            polls += 1;
+        }
+    }
+
+    fn after_red(&self, run: &RunRef) -> AfterRed {
+        let failures = match self.provider.failures(run) {
+            Ok(Some(f)) => f,
+            Ok(None) => return AfterRed::Stands,
+            Err(_) => return AfterRed::Unread,
+        };
+        let mut names: Vec<&str> = vec![];
+        let mut runs = vec![];
+        for x in failures.runs.iter().filter(|x| !x.failed.is_empty()) {
+            if !only_for_want_of_a_runner(&x.failed) {
+                return AfterRed::Stands;
+            }
+            let runnerless = |j: &&FailedJob| j.infra.as_deref() == Some(NEVER_GOT_A_RUNNER);
+            for j in x.failed.iter().filter(runnerless) {
+                if !names.contains(&j.name.as_str()) {
+                    names.push(&j.name);
+                }
+            }
+            runs.push((x.id.clone(), x.attempt));
+        }
+        if runs.is_empty() {
+            return AfterRed::Stands;
+        }
+        AfterRed::Runnerless(names.join(", "), runs)
+    }
+
+    /// What the window for a runner calls for now that attempt `attempt` of the jobs `names`
+    /// ended with none: a rerun, a pause (recorded, and said) or the end (task 3822).
+    fn runner_wait(
+        &self,
+        job: &Job,
+        build: u64,
+        r: &BuildRecord,
+        names: &str,
+        attempt: u32,
+    ) -> Result<Next, RunError> {
+        let max = job.train.runner_wait.max_minutes;
+        if max == 0 {
+            return Ok(Next::GiveUp(format!(
+                "{names} {NEVER_GOT_A_RUNNER}, on attempt {attempt}"
+            )));
+        }
+        let now = self.host.now_ms();
+        let (from, since) = match window_of(r) {
+            Some(w) => w,
+            None => {
+                self.attach(r, WINDOW_MARK, &RunRef(now.to_string()))?;
+                (r.runs.len(), now)
+            }
+        };
+        let asked_before = reruns_since(r, from);
+        let end = since + u64::from(max) * MINUTE_MS;
+        let next = attempt + 1;
+        // A pause begun before a restart ends when it would have.
+        let recorded = r.runs[from..]
+            .iter()
+            .filter(|x| x.step == DUE_MARK)
+            .filter_map(|x| x.run_id.split_once(' '))
+            .find(|(n, _)| n.parse() == Ok(next))
+            .and_then(|(_, ms)| ms.parse::<u64>().ok());
+        let pause = RERUN_PAUSES_MIN[asked_before.min(RERUN_PAUSES_MIN.len() - 1)];
+        let due = recorded.unwrap_or(now + pause * MINUTE_MS);
+        // No rerun is asked for after the window.
+        let closed = due.max(now) > end;
+        if closed && now >= end {
+            return Ok(Next::GiveUp(format!(
+                "{names} {NEVER_GOT_A_RUNNER} in {}, {} attempts",
+                span_of(max),
+                asked_before + 1
+            )));
+        }
+        let until = mason_core::local_time::hm(end, crate::localtime::offset_min_at(end));
+        let waiting =
+            format!("Waiting for a GitHub runner: {names} (attempt {next}, until {until})");
+        if !closed && due <= now {
+            return Ok(Next::Rerun(waiting));
+        }
+        if !closed && recorded.is_none() {
+            self.attach(r, DUE_MARK, &RunRef(format!("{next} {due}")))?;
+        }
+        self.say_waiting(job, build, &waiting)?;
+        Ok(Next::Rest(if closed { end } else { due }))
+    }
+
+    /// Record what the build says while it waits for a runner, when that changes; `""` ends it.
+    fn say_waiting(&self, job: &Job, build: u64, text: &str) -> Result<(), RunError> {
+        let r = self.record(job, build)?;
+        if waiting_for_runner(&r).unwrap_or("") == text {
+            return Ok(());
+        }
+        self.attach(&r, WAITING_MARK, &RunRef(text.into()))?;
+        if !text.is_empty() {
+            self.note(&r, &[text.to_string()])
+                .map_err(|s| infra(s.reason))?;
+        }
+        Ok(())
+    }
+
+    /// End the wait when every job it names is past `Pending`.
+    fn stop_waiting(&self, job: &Job, build: u64, run: &RunRef) -> Result<(), RunError> {
+        let r = self.record(job, build)?;
+        let Some(said) = waiting_for_runner(&r) else {
+            return Ok(());
+        };
+        let Ok(seen) = self.provider.poll(run) else {
+            return Ok(());
+        };
+        // A job is `<workflow> / <name>`.
+        let mut named = seen
+            .jobs
+            .iter()
+            .filter(|j| said.contains(j.name.split_once(" / ").map_or(&*j.name, |x| x.1)))
+            .peekable();
+        if named.peek().is_some() && named.all(|j| j.state != RunState::Pending) {
+            self.say_waiting(job, build, "")?;
+        }
+        Ok(())
+    }
+
+    /// The run's failed jobs and why, as far as the provider knows: `name: reason; ...`.
+    fn failed_jobs(&self, run: &RunRef) -> Option<String> {
+        let failures = self.provider.failures(run).ok()??;
+        let mut jobs: Vec<String> = vec![];
+        for j in failures.runs.iter().flat_map(|x| &x.failed) {
+            let job = format!("{}: {}", j.name, j.infra.as_deref().unwrap_or("failed"));
+            if !jobs.contains(&job) {
+                jobs.push(job);
+            }
+        }
+        (!jobs.is_empty()).then(|| jobs.join("; "))
+    }
+
+    /// Every run a rerun was asked for is on a higher attempt than it was.
+    fn rerun_seen(&self, run: &RunRef, awaiting: &[(String, u32)]) -> bool {
+        let Ok(Some(f)) = self.provider.failures(run) else {
+            return false;
+        };
+        awaiting
+            .iter()
+            .all(|(id, was)| f.runs.iter().any(|x| x.id == *id && x.attempt > *was))
+    }
+
+    /// Put [`shipped`] on record, before the outcome closes the record. Best effort: what is
+    /// not recorded is shown as not known.
+    fn record_shipped(&self, job: &Job, build: u64, e: &RunEvidence, run: &RunRef) {
+        let Ok(r) = self.record(job, build) else {
+            return;
+        };
+        let failures = (e.run != RunEnd::Succeeded)
+            .then(|| self.provider.failures(run).ok().flatten())
+            .flatten();
+        for (name, why) in shipped(&r, e, failures.as_ref()) {
+            let state = r.steps.iter().find(|s| s.name == name).map(|s| s.state);
+            let restart = match state {
+                None => true,
+                Some(ReleaseStepState::Started) => false,
+                Some(ReleaseStepState::Failed) if why.is_none() => true,
+                Some(_) => continue,
+            };
+            if restart {
+                let started = self.step_event(&r, &name, |project, train, build, step| {
+                    EventKind::ReleaseStepStarted {
+                        project,
+                        train,
+                        build,
+                        step,
+                    }
+                });
+                if started.is_err() {
+                    continue;
+                }
+            }
+            let _ = match why {
+                Some(why) => self.fail(job, build, &name, &why),
+                None => self.done(job, build, &name),
+            };
+        }
     }
 
     /// The `build`, `destinations` and `draft` steps: follow the provider's run to its end.
@@ -1017,25 +1584,135 @@ impl Runner {
                 }
             }
         };
-        let started = Instant::now();
+        let mut started = Instant::now();
         let key = build_key(r.project, &r.train, r.build);
+        let mut run = run;
         let mut cancel_sent = false;
+        // The runs a rerun was asked for, with the attempt each was on: until the provider
+        // shows a higher one, the ended state it reports is the old attempt's.
+        let mut awaiting: Vec<(String, u32)> = vec![];
+        // In a pause between reruns: when it ends, on the host's clock.
+        let mut rest_until: Option<u64> = None;
+        // The jobs that never got a runner and were not rerun, for the recorded reason.
+        let mut runnerless: Option<String> = None;
         let evidence = loop {
+            // Nothing is asked of the provider during a pause; a cancel ends it at once.
+            if let Some(until) = rest_until {
+                if !self.locks.cancel_asked(&key) && self.host.now_ms() < until {
+                    // A pause is not time the build had to end in.
+                    started = Instant::now();
+                    (self.hook)("resting");
+                    self.host.rest(self.poll);
+                    continue;
+                }
+                rest_until = None;
+            }
             (self.hook)("polling");
             if !cancel_sent && self.locks.cancel_asked(&key) {
-                cancel_sent = true;
-                let _ = self.provider.cancel(&run);
+                let sent = self.provider.cancel(&run);
+                // A rerun that has not shown up yet has nothing to stop: ask again then.
+                cancel_sent = awaiting.is_empty() || matches!(sent, Ok(true));
             }
-            match self.provider.outcome(&run) {
-                Ok(e) if e.run != RunEnd::Running => break e,
-                Ok(_) => {}
-                Err(e) if e.kind == ErrorKind::NotFound => {
-                    let why = format!("the provider no longer knows the run: {e}");
-                    fail("build", &why)?;
-                    return Err(unconfirmed(why));
+            if !awaiting.is_empty() && self.rerun_seen(&run, &awaiting) {
+                awaiting.clear();
+            }
+            if awaiting.is_empty() {
+                match self.provider.outcome(&run) {
+                    Ok(mut e) if e.run != RunEnd::Running => {
+                        if e.run == RunEnd::Succeeded {
+                            break e;
+                        }
+                        match self.after_red(&run) {
+                            AfterRed::Stands => break e,
+                            AfterRed::Unread => {}
+                            AfterRed::Runnerless(names, runs) => {
+                                let now = self
+                                    .record(job, build)
+                                    .map_err(|e| unconfirmed(e.to_string()))?;
+                                if self.locks.cancel_asked(&key) || cancel_on_record(&now) {
+                                    e.run = RunEnd::Cancelled;
+                                    break e;
+                                }
+                                let attempt = runs.iter().map(|x| x.1).max().unwrap_or(1);
+                                let asked = |(id, was): &(String, u32)| {
+                                    let mark = rerun_mark(id, was + 1).0;
+                                    now.runs
+                                        .iter()
+                                        .any(|x| x.step == RERUN_MARK && x.run_id == mark)
+                                };
+                                if runs.iter().all(asked) {
+                                    // Asked before a restart, and not yet shown.
+                                    awaiting = runs;
+                                } else {
+                                    let next = self
+                                        .runner_wait(job, build, &now, &names, attempt)
+                                        .map_err(|e| unconfirmed(e.to_string()))?;
+                                    let waiting = match next {
+                                        Next::GiveUp(why) => {
+                                            runnerless = Some(why);
+                                            e.run = RunEnd::Failed;
+                                            break e;
+                                        }
+                                        Next::Rest(until) => {
+                                            rest_until = Some(until);
+                                            continue;
+                                        }
+                                        Next::Rerun(waiting) => waiting,
+                                    };
+                                    match self.provider.rerun_failed(&run) {
+                                        Ok(new) => {
+                                            for (id, was) in &runs {
+                                                self.attach(
+                                                    &now,
+                                                    RERUN_MARK,
+                                                    &rerun_mark(id, was + 1),
+                                                )
+                                                .map_err(|e| unconfirmed(e.to_string()))?;
+                                            }
+                                            self.note(
+                                                &now,
+                                                &[format!(
+                                                    "{names} {NEVER_GOT_A_RUNNER}; rerunning, \
+                                                     attempt {}",
+                                                    attempt + 1
+                                                )],
+                                            )
+                                            .map_err(|s| unconfirmed(s.reason))?;
+                                            if new != run {
+                                                self.attach(&now, "build", &new)
+                                                    .map_err(|e| unconfirmed(e.to_string()))?;
+                                                run = new;
+                                            }
+                                            self.say_waiting(job, build, &waiting)
+                                                .map_err(|e| unconfirmed(e.to_string()))?;
+                                            awaiting = runs;
+                                            started = Instant::now();
+                                        }
+                                        Err(err) => {
+                                            runnerless = Some(format!(
+                                                "{names} {NEVER_GOT_A_RUNNER}; the rerun was \
+                                                 refused: {err}"
+                                            ));
+                                            e.run = RunEnd::Failed;
+                                            break e;
+                                        }
+                                    }
+                                }
+                            }
+                        }
+                    }
+                    // The attempt is going: once its jobs have a runner it no longer waits.
+                    Ok(_) => self
+                        .stop_waiting(job, build, &run)
+                        .map_err(|e| unconfirmed(e.to_string()))?,
+                    Err(e) if e.kind == ErrorKind::NotFound => {
+                        let why = format!("the provider no longer knows the run: {e}");
+                        fail("build", &why)?;
+                        return Err(unconfirmed(why));
+                    }
+                    // An outage: keep looking until the wait is up.
+                    Err(_) => {}
                 }
-                // An outage: keep looking until the wait is up.
-                Err(_) => {}
             }
             if started.elapsed() > self.wait {
                 let why = "the build was not seen to end in time".to_string();
@@ -1058,8 +1735,16 @@ impl Runner {
         let class = classify(&evidence).unwrap_or(Outcome::Unconfirmed);
         let ended = ended_of(class, &evidence);
         let stop = |why: String| Stop { reason: why, ended };
+        let judged = (|| {
         if evidence.run != RunEnd::Succeeded {
-            let why = format!("the build run ended {:?}", evidence.run);
+            let mut why = format!("the build run ended {:?}", evidence.run);
+            if let Some(jobs) = &runnerless {
+                why = format!("{why}: {jobs}");
+            } else if evidence.run == RunEnd::Failed {
+                if let Some(jobs) = self.failed_jobs(&run) {
+                    why = format!("{why}: {jobs}");
+                }
+            }
             fail("build", &why)?;
             return Err(stop(why));
         }
@@ -1092,7 +1777,7 @@ impl Runner {
                 let why = match seen {
                     Ok(Visibility::Missing) => "the draft is gone".to_string(),
                     Err(e) => format!("the draft could not be looked up: {e}"),
-                    _ => "the workflow did not complete the draft".to_string(),
+                    _ => self.incomplete_draft(&r, &run),
                 };
                 fail("draft", &why)?;
                 return Err(Stop {
@@ -1143,6 +1828,34 @@ impl Runner {
             ok("draft")?;
         }
         Ok(())
+        })();
+        // A build that ends well records nothing here, unless an earlier attempt did.
+        let earlier = self.record(job, build).is_ok_and(|r| {
+            r.steps
+                .iter()
+                .any(|s| s.name.starts_with(DEST_STEP) || s.name.starts_with(JOB_STEP))
+        });
+        if judged.is_err() || earlier {
+            self.record_shipped(job, build, &evidence, &run);
+        }
+        judged
+    }
+
+    /// Why a run that succeeded left the draft incomplete. A job mapped to `draft` that was
+    /// never seen is told apart from one that did not succeed.
+    fn incomplete_draft(&self, r: &BuildRecord, run: &RunRef) -> String {
+        match self.provider.draft_unseen(run) {
+            Ok(Some(u)) => format!(
+                "no job or step named {} (mapped to `draft` in `[release.steps]`) was seen; the \
+                 jobs that ran: {}. Correct the names in {}, then `mason release retry {}` \
+                 checks the draft again",
+                quoted(&u.mapped),
+                u.jobs.join(", "),
+                self.host.registration_file(),
+                r.id.0
+            ),
+            _ => "the workflow did not complete the draft".to_string(),
+        }
     }
 
     /// Clean up for how the run ended, and record the outcome. Cleanup errors are listed in

@@ -16,8 +16,9 @@ fn notes(w: &W) -> Vec<String> {
         .collect()
 }
 
+/// The test queues one task, so a batch of one is full and forms at once.
 fn infra_world() -> W {
-    let toml = "mode = \"direct-ci\"\nwindow = \"60s\"\nmax_size = 4\nmax_fold = 4\n[[tier]]\nname = \"batch\"\nsuites = [\"alpha\"]\n";
+    let toml = "mode = \"direct-ci\"\nwindow = \"60s\"\nmax_size = 1\nmax_fold = 4\n[[tier]]\nname = \"batch\"\nsuites = [\"alpha\"]\n";
     world_with(
         toml,
         &|s| {

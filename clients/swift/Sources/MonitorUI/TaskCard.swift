@@ -13,6 +13,7 @@ import SwiftUI
 /// bar for a view's own controls. A tap opens the task page; links inside open their own targets.
 struct TaskCard: View {
     @Environment(\.theme) var theme
+    @Environment(\.motion) private var motion
     let content: TaskCardContent
     var size: TaskCardSize = .s
     var width: CGFloat?
@@ -81,7 +82,8 @@ struct TaskCard: View {
         return VStack(alignment: .leading, spacing: 0) {
             inner(resting: resting)
                 .frame(width: boxWidth, height: width == nil ? size.box(zoom: theme.scale).height : nil, alignment: .topLeading)
-                .background(RoundedRectangle(cornerRadius: 6).fill(theme.graph(tone, waiting: content.isWaiting)))
+                .background(RoundedRectangle(cornerRadius: 6).fill(theme.graph(tone, waiting: content.isWaiting))
+                    .animation(motion.normal, value: CardFillKey(status: content.status, waiting: content.isWaiting)))
                 .overlay(alignment: .topTrailing) {
                     if style == nil {
                         Circle().fill(theme.background).frame(width: 6, height: 6).padding(.top, 6).padding(.trailing, 6)
@@ -195,6 +197,12 @@ struct TaskCard: View {
             }
         }
     }
+}
+
+/// What a card's fill colour follows: a change of it blends.
+private struct CardFillKey: Equatable {
+    var status: String
+    var waiting: Bool
 }
 
 /// The time in state and the usual time, on the shared one-second tick.
@@ -316,15 +324,23 @@ struct TaskCardSizeControls: View {
     var fallback: TaskCardSize = .s
     /// Whether the view offers Auto, and starts in it when no size was kept.
     var autoDefault = false
+    /// How a step is animated; nil changes the size at once.
+    var animation: Animation?
+
+    private func step(up: Bool) {
+        Motion().run(animation) {
+            model.stepTaskCardSize(view: view, up: up, legacyScaleKey: legacyScaleKey, fallback: fallback, autoDefault: autoDefault)
+        }
+    }
 
     var body: some View {
         let isAuto = autoDefault && model.taskCardIsAuto(view: view, legacyScaleKey: legacyScaleKey, autoDefault: true)
         HStack(spacing: 6) {
-            Button { model.stepTaskCardSize(view: view, up: false, legacyScaleKey: legacyScaleKey, fallback: fallback, autoDefault: autoDefault) } label: { Image(systemName: "minus") }
+            Button { step(up: false) } label: { Image(systemName: "minus") }
                 .disabled(!model.canStepTaskCardSize(view: view, up: false, legacyScaleKey: legacyScaleKey, fallback: fallback, autoDefault: autoDefault))
                 .help("Smaller cards").accessibilityLabel("Smaller cards")
                 .accessibilityIdentifier("\(idPrefix):smaller")
-            Button { model.stepTaskCardSize(view: view, up: true, legacyScaleKey: legacyScaleKey, fallback: fallback, autoDefault: autoDefault) } label: { Image(systemName: "plus") }
+            Button { step(up: true) } label: { Image(systemName: "plus") }
                 .disabled(!model.canStepTaskCardSize(view: view, up: true, legacyScaleKey: legacyScaleKey, fallback: fallback, autoDefault: autoDefault))
                 .help("Larger cards").accessibilityLabel("Larger cards")
                 .accessibilityIdentifier("\(idPrefix):bigger")
@@ -356,12 +372,18 @@ struct EquatableGraphCard: View, Equatable {
     let value: GraphCardValue
     let model: MonitorModel?
     let open: (UInt64) -> Void
+    #if DEBUG
+    @State private var identity = GraphCardIdentity()
+    #endif
 
     static func == (a: Self, b: Self) -> Bool { a.value == b.value }
 
     var body: some View {
         #if DEBUG
-        let _ = { GraphCardBuilds.n += 1 }()
+        let _ = {
+            GraphCardBuilds.n += 1
+            if !identity.counted { identity.counted = true; GraphCardBuilds.identities += 1 }
+        }()
         #endif
         TaskCard(node: value.node, size: value.size, model: model, open: open)
     }
@@ -369,5 +391,11 @@ struct EquatableGraphCard: View, Equatable {
 
 #if DEBUG
 /// Card bodies built, for the offscreen test that counts them.
-enum GraphCardBuilds { nonisolated(unsafe) static var n = 0 }
+enum GraphCardBuilds { nonisolated(unsafe) static var n = 0; nonisolated(unsafe) static var identities = 0 }
+
+/// Kept by `@State`, so a card that keeps its identity is counted once. `@State` makes a new one
+/// on every parent rebuild and drops it, so the count is taken from the body, not from `init`.
+private final class GraphCardIdentity {
+    var counted = false
+}
 #endif

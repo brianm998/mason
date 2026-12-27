@@ -35,7 +35,7 @@ if [ "$n" = integration ] && [ -n "$(find . -name stale.a -not -path "./.git/*")
 echo "ok 1 - $n"
 "#;
 
-fn def() -> String {
+pub fn def() -> String {
     let mut s = String::from(
         r#"schema = 1
 start = "develop"
@@ -426,6 +426,66 @@ pub fn world_new_tests(landing_toml: &str) -> W {
         ("checks.sh", CHECKS),
         ("build.sh", BUILDS),
         ("newtests.sh", NEWTESTS),
+        ("shared.txt", "base\n"),
+    ];
+    s.push_files(&all, "project setup");
+    sh(&s.repo, &["fetch", "-q", "origin"]);
+    let d = s.start_with(|c| {
+        c.env_retry = Duration::from_millis(200);
+        c.debt_interval = Duration::ZERO;
+    });
+    mason_daemon::attention::pause(&d, "", "claims", "test", 3600).unwrap();
+    W { s, d }
+}
+
+/// The world of the landing minimum (decision 3472), shaped like MASON's own: a batch tier
+/// (`alpha`), `alpha.rerun` running tests by name, and a `regression` suite no step lists.
+/// Every run appends a line to `log`: `alpha`, `regression`, or `newtests NAME...`. While the
+/// file `hold` exists, `alpha` waits (after logging) until it is stopped or the file is gone.
+pub fn world_minimum(landing_toml: &str, log: &Path, hold: &Path) -> W {
+    let s = Scratch::new("true", json!({"steps": {}}));
+    s.write_project("scratch", "true", "");
+    let mut definition = def().replacen(
+        "category = \"developing\"\nnext = \"land\"",
+        "category = \"developing\"\nnext = \"test\"",
+        1,
+    );
+    definition = definition.replacen(
+        "[suite.alpha]\ncommand = \"sh checks.sh alpha\"\n",
+        "[suite.alpha]\nbuild = \"sh build.sh alpha\"\ncommand = \"sh alpha.sh\"\nrerun = \"sh newtests.sh {tests}\"\n",
+        1,
+    );
+    definition.push_str(
+        "\n[suite.regression]\ncommand = \"sh regression.sh\"\nparser = \"tap\"\nmin_tests = 1\nlevel = \"unit\"\nkeep_on_skip = true\n\n[step.test]\ntype = \"test\"\ncategory = \"testing\"\nsuites = [\"alpha\", \"beta\"]\nuses = { compile = 1 }\nnext = \"land\"\non_red = \"develop\"\nmax_rounds = 3\n\n[resource.compile]\ncount = 1\n",
+    );
+    let (log, hold) = (
+        q(&log.display().to_string()),
+        q(&hold.display().to_string()),
+    );
+    let alpha = format!(
+        "#!/bin/sh\necho alpha >> {log}\necho \"alpha-in ${{PWD##*/}}\" >> {log}\nwhile [ -f {hold} ]; do sleep 0.1; done\nexec sh checks.sh alpha\n"
+    );
+    // While `<hold>.flaky` exists, the next run is red and removes it.
+    let regression = format!(
+        "#!/bin/sh\necho regression >> {log}\necho 1..1\nif [ -f {hold}.flaky ]; then rm {hold}.flaky; echo not ok 1 - regression; exit 1; fi\necho ok 1 - regression\n"
+    );
+    let newtests = NEWTESTS.replacen(
+        "bad=0\n",
+        &format!("echo \"newtests $*\" >> {log}\nbad=0\n"),
+        1,
+    );
+    let all: Vec<(&str, &str)> = vec![
+        (".mason/mason.toml", &definition),
+        (".mason/landing.toml", landing_toml),
+        ("checks.sh", CHECKS),
+        ("build.sh", BUILDS),
+        ("alpha.sh", &alpha),
+        ("regression.sh", &regression),
+        ("newtests.sh", &newtests),
+        (
+            "lib/old.rs",
+            "#[test]\nfn edited_one() {}\n#[test]\nfn untouched() {}\n",
+        ),
         ("shared.txt", "base\n"),
     ];
     s.push_files(&all, "project setup");

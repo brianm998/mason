@@ -126,5 +126,9 @@ fn with_the_key_off_nothing_is_reverted() {
     wait_for("the fix task", 300, || filed(&w, "Fix or revert") == 1);
     assert!(w.on_main("stale.a"));
     assert!(reopened(&w, bad).is_none());
+    // The daemon files the task before it writes the hold.
+    wait_for("the hold to be set", 60, || {
+        w.d.landing().post_land_hold(pid(&w)).is_some()
+    });
     assert!(w.d.landing().post_land_hold(pid(&w)).is_some());
 }

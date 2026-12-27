@@ -203,10 +203,7 @@ done
 grep -q '"refused_answers": 0' "$root/metrics.json"
 m metrics | grep -q ' per landed task'
 
-# The rest: the card rules, the fallback, the daemon's attention tests.
+# The card, fallback and daemon attention tests run in the cargo-workspace suite
+# (#3798, docs/exit-scripts/removed-cargo-lines.tsv).
 trap - EXIT; cleanup
-if [ -z "${MASON_TESTS_ALREADY_RAN:-}" ]; then
-  cargo test -p mason-adapter-api card
-  cargo test -p mason-daemon --test it attention::
-fi
 echo "s10 OK"

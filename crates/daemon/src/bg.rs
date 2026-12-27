@@ -30,6 +30,15 @@ pub fn report(d: &Daemon, what: &str, p: &(dyn std::any::Any + Send)) {
     d.record_bug("thread_panic", &format!("{what} panicked: {msg}"));
 }
 
+/// Run `body`, the work of a thread nobody joins. A panic in it is reported, and `after_panic`
+/// then clears what the body would have cleared had it ended.
+pub fn guarded(d: &Daemon, what: &str, after_panic: impl FnOnce(), body: impl FnOnce()) {
+    if let Err(p) = catch_unwind(AssertUnwindSafe(body)) {
+        report(d, what, p.as_ref());
+        after_panic();
+    }
+}
+
 /// Start the loop `name`. `pass` is called again and again with a handle on the daemon
 /// (it sleeps itself, so a pass never keeps the daemon alive while it waits) and returns
 /// `false` when the loop should end (the daemon is gone). Injected panic point:

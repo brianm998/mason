@@ -51,7 +51,7 @@ echo "== a Rust edit and one edited script: the test step takes the wider set, t
 sed -i.bak 's/^    1;/    9;/' crates/x/src/a.rs; rm -f crates/x/src/a.rs.bak
 printf '#!/usr/bin/env bash\necho changed\n' > scripts/exit/s2.sh
 g commit -qam change
-[ "$(step)" = "scripts/exit/s1.sh scripts/exit/s2.sh" ] || fail "test step selected: $(step)"
+[ "$(step)" = "scripts/exit/s2.sh scripts/exit/s1.sh" ] || fail "test step selected: $(step)"
 [ "$(chk)" = "scripts/exit/s2.sh" ] || fail "check selected: $(chk)"
 "$masond" exitcov-select --check --map "$tmp.map.kv" "$base" HEAD | head -1 | grep -qF 'exit-scripts: 1 script(s): your own (s2). The test step runs the same; the scripts your change may affect run in the landing batch.' \
   || fail "check words: $("$masond" exitcov-select --check --map "$tmp.map.kv" "$base" HEAD | head -1)"
@@ -68,6 +68,9 @@ echo "== no exit script of its own: the check runs none and says so"
   || fail "no-script words: $("$masond" exitcov-select --check --map "$tmp.map.kv" "$base" HEAD | head -1)"
 
 cd - >/dev/null
+if [ -z "${MASON_TESTS_ALREADY_RAN:-}" ]; then
+# A check tells this run which scripts to run; the tests' own daemons must not inherit that list.
+unset MASON_EXIT_ONLY
 for t in \
   a_check_runs_only_the_scripts_its_change_adds_or_edits \
   a_check_adds_the_scripts_that_were_red_for_the_task \
@@ -84,4 +87,5 @@ for t in \
 done
 out=$(cargo test -q -p mason-daemon --test it run_check_own_exits 2>&1) || { echo "$out" >&2; fail "run_check_own_exits"; }
 echo "$out" | grep -q '3 passed' || fail "run_check_own_exits did not run"
+fi
 echo "s1719 OK"

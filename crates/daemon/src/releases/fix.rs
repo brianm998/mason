@@ -13,7 +13,7 @@
 use super::alerts::{class_of, failure_text, key, stop_key, KIND};
 use super::runner::{Job, Runner};
 use crate::landing::Landing;
-use mason_adapter_api::release_provider::RunRef;
+use mason_adapter_api::release_provider::{RunRef, NEVER_GOT_A_RUNNER};
 use mason_core::*;
 use mason_engine::World;
 use mason_releases::failure::{fix_next, FixStep, FixTask};
@@ -129,6 +129,14 @@ pub fn pass(
     }
     for r in newest {
         let Some(class) = class_of(r) else { continue };
+        // No runner took the jobs: there is no code to fix (task 3734).
+        // A job that failed on its own (`name: failed`) is still code to fix.
+        let reason = failure_text(r).1;
+        if reason.contains(NEVER_GOT_A_RUNNER)
+            && !reason.split("; ").any(|j| j.ends_with(": failed"))
+        {
+            continue;
+        }
         let Some(train) = train_of(r.project, &r.train) else {
             continue;
         };

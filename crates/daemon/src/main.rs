@@ -346,6 +346,8 @@ fn main() {
             std::process::exit(1);
         }
     }
+    // `default_port` stands in for the built-in default in a test-config build only (s51).
+    let file_port = file_port.or_else(|| mason_daemon::testcfg::num("default_port"));
     cfg.port = mason_daemon::config::resolve_port(cli_port, file_port, demo);
     // LAN access: daemon.toml `[lan]`, or --lan. Off by default.
     cfg.lan = match mason_daemon::config::load_lan(&cfg.config_dir) {
@@ -531,6 +533,11 @@ fn main() {
             if demo {
                 Daemon::start_demo(cfg)
             } else {
+                // A reboot empties the SSH agent: load the Keychain's keys before anything
+                // fetches.
+                if cfg!(target_os = "macos") {
+                    mason_daemon::ssh_keys::load_keychain_at_start();
+                }
                 Daemon::start(cfg)
             }
         })
@@ -548,7 +555,8 @@ fn main() {
         }
         let (tx, rx) = tokio::sync::oneshot::channel::<()>();
         let d_stop = d.clone();
-        tokio::spawn(async move {
+        let d_label = d.clone();
+        let on_stop = async move {
             let what = mason_daemon::stopsig::wait().await;
             tracing::info!("masond stopping: {what}");
             mason_daemon::hostloss::note_daemon_stop(
@@ -571,7 +579,12 @@ fn main() {
             })
             .await;
             let _ = tx.send(());
-        });
+        };
+        tokio::spawn(mason_daemon::loop_label::labelled(
+            d_label,
+            "stop-signal",
+            on_stop,
+        ));
         let stopped = std::sync::Arc::new(tokio::sync::Notify::new());
         let stopped2 = stopped.clone();
         let serving = http::serve_until(d, async move {

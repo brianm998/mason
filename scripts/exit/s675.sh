@@ -1,47 +1,49 @@
 #!/usr/bin/env bash
 # SPDX-License-Identifier: GPL-3.0-or-later
+# mason: alone
 # s675 exit test: a daemon test killed with SIGKILL while its blocking world runs leaves no
 # step host, no test masond and no /tmp/ms* root once another test of the binary has started.
 set -uo pipefail
 cd "$(dirname "$0")/../.."
+# The cargo shim (decision 2751) answers a `cargo test` from the cargo-workspace log without running
+# it. This one watches and kills a running test, so this script's tests must really run.
+unset MASON_CARGO_SHIM_LOG
+. scripts/lib/test-config.sh
 before=$(mktemp /tmp/s675-before.XXXXXX)
 out=$(mktemp /tmp/s675-out.XXXXXX)
-trap 'rm -f "$before" "$out"' EXIT
+hold=$(test_config s675_hold=1) || { echo "s675: no test config"; exit 1; }
+trap 'rm -f "$before" "$out" "$hold"' EXIT
 ls -d /tmp/ms* 2>/dev/null | sort >"$before"
 
 # Build once, so the killed run starts at once.
 cargo test -q -p mason-daemon --test it --no-run >/dev/null 2>&1 || { echo "s675: build failed"; exit 1; }
 
 root=""; tpid=""
-# The window is a few seconds on a fast machine: a run that ends before it was seen is run again.
-for attempt in 1 2 3; do
-  cargo test -q -p mason-daemon --test it a_takeover_does_not_wait_for_a_batch_verifying_and_new_batches_go_on >"$out" 2>&1 &
-  cargo_pid=$!
-  # Partway: the test binary is the `it` binary (cargo may be wrapped, so not necessarily its
-  # child) that holds a new root's owner.lock, with a host under that root. Other runs on this
-  # machine make roots too; their lock pids name other binaries or are not `it` runs of ours.
-  # Wait on the run itself, not a clock: on a loaded machine the world first waits up to ten
-  # minutes for a shared world slot. A run that ends without one is reported below.
-  while kill -0 "$cargo_pid" 2>/dev/null; do
-    for r in $(ls -d /tmp/ms* 2>/dev/null | sort | comm -13 "$before" -); do
-      p=$(cat "$r/owner.lock" 2>/dev/null)
-      [ -n "$p" ] || continue
-      /bin/ps -o command= -p "$p" 2>/dev/null | grep -q '/deps/it-' || continue
-      # Ours: a descendant of the cargo job we started.
-      q=$p
-      ours=0
-      for _ in 1 2 3 4 5 6; do
-        q=$(/bin/ps -o ppid= -p "$q" 2>/dev/null | tr -d ' ')
-        [ -n "$q" ] || break
-        [ "$q" = "$cargo_pid" ] && { ours=1; break; }
-      done
-      [ "$ours" = 1 ] || continue
-      if /bin/ps -axo command= | grep -F -- "/tmp/$(basename "$r")/" | grep -q -e '--dir' -e '--data-dir'; then root=$r; tpid=$p; break 2; fi
+# The test holds its blocking world until it is killed, so there is no window to miss.
+MASON_TEST_CONFIG="$hold" cargo test -q -p mason-daemon --test it a_held_world_waits_to_be_killed >"$out" 2>&1 &
+cargo_pid=$!
+# Partway: the test binary is the `it` binary (cargo may be wrapped, so not necessarily its
+# child) that holds a new root's owner.lock, with a host under that root. Other runs on this
+# machine make roots too; their lock pids name other binaries or are not `it` runs of ours.
+# Wait on the run itself, not a clock: on a loaded machine the world first waits up to ten
+# minutes for a shared world slot. A run that ends without one is reported below.
+while kill -0 "$cargo_pid" 2>/dev/null; do
+  for r in $(ls -d /tmp/ms* 2>/dev/null | sort | comm -13 "$before" -); do
+    p=$(cat "$r/owner.lock" 2>/dev/null)
+    [ -n "$p" ] || continue
+    /bin/ps -o command= -p "$p" 2>/dev/null | grep -q '/deps/it-' || continue
+    # Ours: a descendant of the cargo job we started.
+    q=$p
+    ours=0
+    for _ in 1 2 3 4 5 6; do
+      q=$(/bin/ps -o ppid= -p "$q" 2>/dev/null | tr -d ' ')
+      [ -n "$q" ] || break
+      [ "$q" = "$cargo_pid" ] && { ours=1; break; }
     done
-    sleep 0.1
+    [ "$ours" = 1 ] || continue
+    if /bin/ps -axo command= | grep -F -- "/tmp/$(basename "$r")/" | grep -q -e '--dir' -e '--data-dir'; then root=$r; tpid=$p; break 2; fi
   done
-  [ -n "$root" ] && break
-  echo "s675: attempt $attempt ended before a blocking world appeared"; tail -5 "$out"
+  sleep 0.1
 done
 [ -n "$root" ] || { echo "s675: the run ended before a blocking world appeared"; tail -20 "$out"; exit 1; }
 echo "killing the run whose root is $root"

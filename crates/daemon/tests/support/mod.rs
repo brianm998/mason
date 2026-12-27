@@ -9,6 +9,8 @@ pub mod lw;
 pub mod release_fake;
 #[cfg(unix)]
 pub mod slots;
+#[cfg(unix)]
+pub mod template;
 
 /// Milliseconds of each network-retry wait, for in-process and subprocess daemons alike.
 pub const TEST_NETWORK_BACKOFF_MS: u64 = 20;
@@ -105,7 +107,9 @@ pub fn helper_path(target: &Path, name: &str, built: bool) -> Result<Option<Path
 /// The variables to drop from a nested `cargo`, given the names of the current environment.
 /// Cargo and `scripts/test-shard.py` set these for a test binary; `ring`'s build script declares
 /// `rerun-if-env-changed` for `CARGO_MANIFEST_DIR` and `CARGO_PKG_NAME`, so a nested build that
-/// kept them reruns it and rebuilds rustls and everything above it. `CARGO`, `CARGO_HOME`,
+/// kept them reruns it and rebuilds rustls and everything above it. It watches `OUT_DIR` too, which
+/// cargo sets for the tests of a package with a build script (`mason-daemon`): a nested build that
+/// kept it leaves the next cargo call, which has none, to rebuild again. `CARGO`, `CARGO_HOME`,
 /// `CARGO_TARGET_DIR`, `CARGO_BUILD_*` and the like are kept: the nested build needs them.
 /// A copy lives in `crates/adapters/tests/common/mod.rs`; keep the two in step.
 pub fn nested_cargo_env_removals<I, S>(names: I) -> Vec<String>
@@ -125,6 +129,7 @@ where
                     | "CARGO_PRIMARY_PACKAGE"
                     | "CARGO_TARGET_TMPDIR"
                     | "RUSTC_BOOTSTRAP"
+                    | "OUT_DIR"
             ) || n.starts_with("CARGO_PKG_")
                 || n.starts_with("CARGO_BIN_")
         })
@@ -200,7 +205,10 @@ pub struct Scratch {
     pub config_dir: PathBuf,
     pub data_dir: PathBuf,
     pub script: PathBuf,
-    daemons: std::sync::Mutex<Vec<std::sync::Weak<Daemon>>>,
+    /// The starting repositories this world's were copied from.
+    #[cfg(unix)]
+    seed: Arc<template::Snapshot>,
+    daemons: std::sync::Mutex<Vec<Started>>,
     /// Held for as long as this scratch world lives (declared last, so released last).
     _slot: Option<Slot>,
     /// The root's `owner.lock`, held while this world lives.
@@ -310,18 +318,98 @@ pub const TASK_SCRIPT_COMMIT: &str = "echo hello > hello.txt && echo task > uniq
 pub const UNIQUE_COMMIT: &str = TASK_SCRIPT_COMMIT;
 
 pub fn sh(cwd: &Path, args: &[&str]) -> String {
+    git::quiet_test_repos();
     git::run(cwd, args).unwrap_or_else(|e| panic!("{e}"))
+}
+
+/// The repositories a scratch world starts with, made by git under `root`: a bare `o.git`
+/// and its clone `repo`, one commit on `main`, fetched, the clone on another branch.
+fn make_starting_repos(root: &Path) {
+    let origin = root.join("o.git");
+    let repo = root.join("repo");
+    std::fs::create_dir_all(&origin).unwrap();
+    sh(&origin, &["init", "-q", "--bare", "-b", "main"]);
+    sh(root, &["clone", "-q", origin.to_str().unwrap(), "repo"]);
+    sh(&repo, &["checkout", "-q", "-b", "main"]);
+    std::fs::write(repo.join("README"), "scratch\n").unwrap();
+    sh(&repo, &["add", "-A"]);
+    sh(&repo, &["commit", "-q", "-m", "init"]);
+    sh(&repo, &["push", "-q", "origin", "main"]);
+    // As a daemon's first fetch leaves it (see [`Scratch::prefetch`]).
+    sh(&repo, &["fetch", "-q", "--prune", "origin"]);
+    // The owner's checkout sits on another branch, as it would while MASON works.
+    sh(&repo, &["checkout", "-q", "-b", "owner-work"]);
+}
+
+/// [`make_starting_repos`], run once for many worlds.
+#[cfg(unix)]
+fn starting_repos() -> Arc<template::Snapshot> {
+    static MADE: template::Cache = template::Cache::new();
+    static MAKING: std::sync::Mutex<()> = std::sync::Mutex::new(());
+    let _one = MAKING.lock().unwrap_or_else(|e| e.into_inner());
+    MADE.get("").unwrap_or_else(|| {
+        let dir = tempfile::Builder::new()
+            .prefix("mason-test-repos-")
+            .tempdir_in("/tmp")
+            .unwrap();
+        let root = std::fs::canonicalize(dir.path()).unwrap();
+        make_starting_repos(&root);
+        MADE.put("", template::Snapshot::read(&root, &["o.git", "repo"]))
+    })
+}
+
+/// A daemon this world started, and the probe of its threads, which outlives it.
+struct Started {
+    daemon: std::sync::Weak<Daemon>,
+    threads: Box<dyn Fn() -> Vec<String> + Send>,
+}
+
+/// How long a world's end waits for its daemons' threads. A thread that outlasts it leaves the
+/// root for a later sweep, at worst.
+const THREADS_PATIENCE: Duration = Duration::from_secs(20);
+
+/// Wait until no thread that can still write into a world is running. The request pools'
+/// threads are left out: they end only when the daemon itself is dropped, which a test that
+/// still holds it has not done.
+fn wait_for_threads(started: &[Started]) {
+    let end = Instant::now() + THREADS_PATIENCE;
+    loop {
+        let busy: Vec<String> = started
+            .iter()
+            .flat_map(|s| (s.threads)())
+            .filter(|n| !n.starts_with("blocking-") && !n.starts_with("views-"))
+            .collect();
+        if busy.is_empty() {
+            return;
+        }
+        if Instant::now() >= end {
+            eprintln!("mason-test: daemon threads still running at the world's end: {busy:?}");
+            return;
+        }
+        std::thread::sleep(Duration::from_millis(5));
+    }
 }
 
 impl Drop for Scratch {
     /// Step hosts outlive their daemon by design, so a test's temp dir going away
     /// would leave them (and their agents) running for ever. Runs on a panic too.
     fn drop(&mut self) {
-        let daemons = self.daemons.get_mut().unwrap_or_else(|e| e.into_inner());
-        for daemon in daemons.iter().filter_map(std::sync::Weak::upgrade) {
+        let started = self.daemons.get_mut().unwrap_or_else(|e| e.into_inner());
+        for daemon in started.iter().filter_map(|s| s.daemon.upgrade()) {
             daemon.shut_down();
         }
+        // The hosts first, so the jobs that follow them end; again once the threads are gone,
+        // for a host one of them was still launching.
         kill_hosts(&self.data_dir);
+        wait_for_threads(started);
+        kill_hosts(&self.data_dir);
+        // Removed here, not by `TempDir`: that gives up on the first thing that is written
+        // while it works, says nothing, and may already have taken `owner.lock`.
+        #[cfg(unix)]
+        {
+            orphans::remove_world(self.root.path());
+            self.root.disable_cleanup(true);
+        }
     }
 }
 
@@ -515,9 +603,13 @@ pub mod orphans {
     /// themselves are signalled, never a group: an orphan's group may still hold a live
     /// test's process. Returns how many it signalled.
     pub fn sweep_leftovers(min_age: std::time::Duration) -> usize {
+        let _one_sweep = SweepGuard::take();
+        stop_leftovers(min_age)
+    }
+
+    fn stop_leftovers(min_age: std::time::Duration) -> usize {
         use nix::sys::signal::{kill, Signal};
         use nix::unistd::Pid;
-        let _one_sweep = SweepGuard::take();
         let pids = leaked_fixtures(&process_table(), min_age);
         for pid in &pids {
             let _ = kill(Pid::from_raw(*pid), Signal::SIGKILL);
@@ -549,6 +641,38 @@ pub mod orphans {
     /// How old a root without `owner.lock` must be before it counts as left over: an older
     /// test binary (made before locks) may still be running in a younger one.
     const LOCKLESS_AGE: std::time::Duration = std::time::Duration::from_secs(24 * 3600);
+
+    /// The same for what is left of a world (see [`world_remains`]): longer than any test runs.
+    const REMAINS_AGE: std::time::Duration = std::time::Duration::from_secs(30 * 60);
+
+    /// Whether `root`, which has no `owner.lock`, is what a removed world left: it is named as
+    /// [`super::Scratch`] names its root (`ms` and six characters, so not a test's own
+    /// `msgate…` directory) and holds nothing, or something only a world holds. A world takes
+    /// its lock before it makes anything, so such a root has had its lock removed.
+    fn world_remains(root: &Path) -> bool {
+        let named = root.file_name().and_then(|n| n.to_str()).is_some_and(|n| {
+            n.len() == 8 && n.starts_with("ms") && n.bytes().all(|b| b.is_ascii_alphanumeric())
+        });
+        if !named {
+            return false;
+        }
+        let Ok(entries) = std::fs::read_dir(root) else {
+            return false;
+        };
+        let mut empty = true;
+        for e in entries.flatten() {
+            empty = false;
+            let name = e.file_name();
+            let name = name.to_string_lossy();
+            // The mark alone is left when a sweep wrote it while the root was being removed.
+            if ["d", "c", "repo", "o.git", SWEPT].contains(&name.as_ref())
+                || name.starts_with("script.json")
+            {
+                return true;
+            }
+        }
+        empty
+    }
 
     /// The scratch root's ownership: an exclusive `flock` on `<root>/owner.lock`, held for
     /// the scratch's life. The kernel drops it when the process dies, however it dies.
@@ -619,8 +743,8 @@ pub mod orphans {
         Alive,
         /// Its owner is gone: stop what runs under it, then remove it.
         Dead,
-        /// No lock and over a day old (an older test binary's): removed only if no process
-        /// references it, and nothing is stopped.
+        /// No lock, and either what a world left or over a day old (an older test binary's):
+        /// removed only if no process references it, and nothing is stopped.
         Stale,
     }
 
@@ -629,35 +753,60 @@ pub mod orphans {
             Lock::Held => Fate::Alive,
             Lock::Free => Fate::Dead,
             Lock::Starting | Lock::Missing if age(root) > LOCKLESS_AGE => Fate::Stale,
+            Lock::Missing if age(root) > REMAINS_AGE && world_remains(root) => Fate::Stale,
             Lock::Starting | Lock::Missing => Fate::Alive,
         }
     }
 
-    /// Remove a dead root, its `owner.lock` last: a removal cut short (the test binary ended)
-    /// leaves a free lock with a pid in it, so the next sweep still knows the root is dead.
+    /// Remove a dead root, its mark and `owner.lock` last and only once the rest is gone: a
+    /// removal cut short (the test binary ended) or one that failed (something was written
+    /// meanwhile) leaves a free lock with a pid in it, so the next sweep still knows the root
+    /// is dead.
     fn remove_root(root: &Path) {
         let lock = root.join("owner.lock");
+        let swept = root.join(SWEPT);
+        let mut emptied = true;
         for e in std::fs::read_dir(root).into_iter().flatten().flatten() {
             let path = e.path();
-            if path == lock {
+            if path == lock || path == swept {
                 continue;
             }
-            if e.file_type().is_ok_and(|t| t.is_dir()) {
-                let _ = std::fs::remove_dir_all(&path);
+            let removed = if e.file_type().is_ok_and(|t| t.is_dir()) {
+                std::fs::remove_dir_all(&path)
             } else {
-                let _ = std::fs::remove_file(&path);
-            }
+                std::fs::remove_file(&path)
+            };
+            emptied &= match removed {
+                Ok(()) => true,
+                Err(e) => e.kind() == std::io::ErrorKind::NotFound,
+            };
         }
-        let _ = std::fs::remove_file(&lock);
-        let _ = std::fs::remove_dir(root);
+        if emptied {
+            let _ = std::fs::remove_file(&swept);
+            let _ = std::fs::remove_file(&lock);
+            let _ = std::fs::remove_dir(root);
+        }
     }
 
-    /// Stop step hosts and test daemons whose scratch root is gone or whose owner is gone
-    /// (with their children and the groups those lead), then remove the dead roots, and
-    /// lock-less roots over a day old that no process references. A root whose lock is held
-    /// is never touched.
-    pub fn sweep_now() {
-        for root in sweep_processes() {
+    /// Remove a world's root, trying again while something is still being written into it (a
+    /// killed host's last beat, a git its daemon had started). One that stays keeps its lock,
+    /// for a sweep.
+    pub fn remove_world(root: &Path) {
+        for _ in 0..100 {
+            remove_root(root);
+            if !root.exists() {
+                return;
+            }
+            std::thread::sleep(std::time::Duration::from_millis(20));
+        }
+        eprintln!("mason-test: {} could not be removed", root.display());
+    }
+
+    /// The sweep of `roots` alone, done before it returns: what a test of the sweep calls, so
+    /// that it neither waits for nor depends on what else is in `/tmp`.
+    pub fn sweep_these(roots: &[&Path]) {
+        let _one_sweep = SweepGuard::take();
+        for root in sweep_processes(Some(roots), true) {
             remove_root(&root);
         }
     }
@@ -671,42 +820,132 @@ pub mod orphans {
     );
 
     impl SweepGuard {
-        fn take() -> SweepGuard {
+        fn mutex() -> &'static std::sync::Mutex<()> {
             static M: std::sync::Mutex<()> = std::sync::Mutex::new(());
-            let m = M.lock().unwrap_or_else(|e| e.into_inner());
-            let file = OpenOptions::new()
-                .create(true)
-                .truncate(false)
-                .read(true)
-                .write(true)
-                .open("/tmp/.mason-test-sweep.lock")
-                .ok()
+            &M
+        }
+
+        fn take() -> SweepGuard {
+            let m = Self::mutex().lock().unwrap_or_else(|e| e.into_inner());
+            let file = lock_file("/tmp/.mason-test-sweep.lock")
                 .and_then(|f| Flock::lock(f, FlockArg::LockExclusive).ok());
             SweepGuard(m, file)
         }
+
+        /// The guard if nobody is sweeping now.
+        fn try_take() -> Option<SweepGuard> {
+            let m = Self::mutex().try_lock().ok()?;
+            let file = try_lock("/tmp/.mason-test-sweep.lock")?;
+            Some(SweepGuard(m, Some(file)))
+        }
     }
 
-    /// Stop what runs under dead roots, as `sweep_now`, and return the roots to remove.
-    fn sweep_processes() -> Vec<PathBuf> {
+    fn lock_file(path: &str) -> Option<File> {
+        OpenOptions::new()
+            .create(true)
+            .truncate(false)
+            .read(true)
+            .write(true)
+            .open(path)
+            .ok()
+    }
+
+    fn try_lock(path: &str) -> Option<Flock<File>> {
+        Flock::lock(lock_file(path)?, FlockArg::LockExclusiveNonblock).ok()
+    }
+
+    /// How long after one test binary's sweep the next one starts without its own.
+    const SWEEP_EVERY: std::time::Duration = std::time::Duration::from_secs(60);
+
+    /// Whether the last sweep, marked by `stamp`'s time, is at least `every` ago; if so the
+    /// mark is renewed. One `stat` for a process that need not sweep, so a runner that starts
+    /// a process per test does not scan `/tmp` for each.
+    pub fn sweep_due(stamp: &Path, every: std::time::Duration) -> bool {
+        let fresh = std::fs::metadata(stamp)
+            .and_then(|m| m.modified())
+            .ok()
+            .and_then(|t| t.elapsed().ok())
+            .is_some_and(|a| a < every);
+        if !fresh {
+            let _ = std::fs::write(stamp, std::process::id().to_string());
+        }
+        !fresh
+    }
+
+    /// Left in a dead root by the sweep that stopped its processes. Such a root no longer asks
+    /// for an early sweep: a removal that did not finish waits for the next one that is due.
+    const SWEPT: &str = "swept";
+
+    /// Whether the owner of `root` took its lock and is gone, and no sweep has been there
+    /// since. An empty lock is an owner that is still taking it, and is not even probed: the
+    /// probe would take the lock from it.
+    fn owner_gone(root: &Path) -> bool {
+        !root.join(SWEPT).exists()
+            && std::fs::metadata(root.join("owner.lock")).is_ok_and(|m| m.len() > 0)
+            && lock_state(root) == Lock::Free
+    }
+
+    /// Whether to sweep now: a sweep is due ([`sweep_due`]), or one of `roots` has lost its
+    /// owner and not been swept. A test killed just after a sweep leaves hosts that the next
+    /// test's first world has to stop, however fresh the mark is.
+    pub fn sweep_wanted(stamp: &Path, every: std::time::Duration, roots: &[PathBuf]) -> bool {
+        sweep_due(stamp, every) || roots.iter().any(|r| owner_gone(r))
+    }
+
+    /// The directories in `/tmp` named as scratch roots are.
+    fn tmp_roots() -> Vec<PathBuf> {
+        std::fs::read_dir("/tmp")
+            .into_iter()
+            .flatten()
+            .flatten()
+            .filter(|e| {
+                let name = e.file_name();
+                let name = name.to_string_lossy();
+                name.starts_with("ms") && name.len() > 2
+            })
+            .filter(|e| e.file_type().is_ok_and(|t| t.is_dir()))
+            .map(|e| e.path())
+            .collect()
+    }
+
+    /// The names of the `/tmp/ms*` entries any command line mentions, under either spelling
+    /// of `/tmp`. Read once, so that looking a root up does not go through the table again.
+    fn referenced(table: &[Proc]) -> std::collections::HashSet<&str> {
+        let mut names = std::collections::HashSet::new();
+        for p in table {
+            for (at, _) in p.command.match_indices("/tmp/ms") {
+                let rest = &p.command[at + "/tmp/".len()..];
+                let end = rest
+                    .find(|c: char| !c.is_ascii_alphanumeric())
+                    .unwrap_or(rest.len());
+                names.insert(&rest[..end]);
+            }
+        }
+        names
+    }
+
+    /// Stop what runs under dead roots, and return the roots to remove: the dead ones and,
+    /// with `with_stale`, the lock-less ones nothing references. `only` limits the sweep to
+    /// those roots. The caller holds the [`SweepGuard`].
+    fn sweep_processes(only: Option<&[&Path]>, with_stale: bool) -> Vec<PathBuf> {
         use nix::sys::signal::{kill, killpg, Signal};
         use nix::unistd::{getpgrp, getpid, Pid};
-        let _one_sweep = SweepGuard::take();
         let table = process_table();
+        let used = referenced(&table);
+        let wanted = |root: &Path| only.is_none_or(|o| o.contains(&root));
         let (me, my_group) = (getpid().as_raw(), getpgrp().as_raw());
         let mut dead: std::collections::HashSet<PathBuf> = std::collections::HashSet::new();
         let mut seen: std::collections::HashSet<PathBuf> = std::collections::HashSet::new();
         let mut stale: Vec<PathBuf> = Vec::new();
-        let tmp = std::fs::read_dir("/tmp").into_iter().flatten().flatten();
-        for e in tmp {
-            let name = e.file_name();
-            let Some(name) = name.to_str() else { continue };
-            if !name.starts_with("ms") || name.len() <= 2 {
-                continue;
-            }
-            let root = e.path();
-            if !root.is_dir() {
-                continue;
-            }
+        let roots: Vec<PathBuf> = match only {
+            Some(o) => o
+                .iter()
+                .filter(|r| r.is_dir())
+                .map(|r| r.to_path_buf())
+                .collect(),
+            None => tmp_roots(),
+        };
+        for root in roots {
             match fate(&root) {
                 Fate::Alive => {}
                 Fate::Dead => {
@@ -714,13 +953,8 @@ pub mod orphans {
                     seen.insert(root);
                 }
                 Fate::Stale => {
-                    // Referenced by any process, under either spelling of /tmp: left alone.
-                    let a = format!("{}/", root.display());
-                    let b = format!("/private{a}");
-                    let used = table
-                        .iter()
-                        .any(|p| p.command.contains(&a) || p.command.contains(&b));
-                    if !used {
+                    let name = root.file_name().and_then(|n| n.to_str()).unwrap_or("");
+                    if with_stale && !used.contains(name) {
                         stale.push(root);
                     }
                 }
@@ -728,7 +962,7 @@ pub mod orphans {
         }
         for p in &table {
             if let Some(root) = scratch_root_of(&p.command) {
-                if !root.exists() {
+                if wanted(&root) && !root.exists() {
                     dead.insert(root);
                 }
             }
@@ -740,31 +974,52 @@ pub mod orphans {
             if !dead.contains(&root) || p.pid <= 1 || p.pid == me {
                 continue;
             }
+            // Only a group the process leads is killed whole. A test daemon runs in its job's
+            // group, led by the `sh` of another job's whole test run on the same machine.
             for c in table.iter().filter(|c| c.ppid == p.pid) {
-                if c.pgid > 1 && c.pgid != my_group {
+                if c.pgid == c.pid && c.pgid != my_group {
                     let _ = killpg(Pid::from_raw(c.pgid), Signal::SIGKILL);
                 }
                 let _ = kill(Pid::from_raw(c.pid), Signal::SIGKILL);
             }
-            if p.pgid > 1 && p.pgid != my_group {
+            if p.pgid == p.pid && p.pgid != my_group {
                 let _ = killpg(Pid::from_raw(p.pgid), Signal::SIGKILL);
             }
             let _ = kill(Pid::from_raw(p.pid), Signal::SIGKILL);
+        }
+        // Their processes are stopped: none of them asks for another early sweep.
+        for root in &seen {
+            let _ = std::fs::write(root.join(SWEPT), "");
         }
         stale.extend(dead.into_iter().filter(|r| seen.contains(r)));
         stale
     }
 
-    /// The sweep, once per test binary, before its first world. Processes are stopped before
-    /// the first world starts; the roots, which can be many and large, are removed on a
-    /// thread of their own, so no test waits for the disk.
+    /// The sweep, once per test binary, before its first world, and not at all when another
+    /// binary is sweeping, or did within [`SWEEP_EVERY`] and no root has lost its owner since
+    /// ([`sweep_wanted`]). Processes are stopped before the
+    /// first world starts; the roots, which can be many and large, are removed on a thread of
+    /// their own, so no test waits for the disk. One process at a time removes lock-less
+    /// roots, so that a large backlog is not gone through by every binary at once.
     pub fn sweep_orphans() {
         static ONCE: std::sync::Once = std::sync::Once::new();
         ONCE.call_once(|| {
-            sweep_leftovers(LEFTOVER_AGE);
-            let roots = sweep_processes();
+            let Some(one_sweep) = SweepGuard::try_take() else {
+                return;
+            };
+            let stamp = Path::new("/tmp/.mason-test-sweep.stamp");
+            if !sweep_wanted(stamp, SWEEP_EVERY, &tmp_roots()) {
+                return;
+            }
+            stop_leftovers(LEFTOVER_AGE);
+            let reaping = try_lock("/tmp/.mason-test-reap.lock");
+            let roots = sweep_processes(None, reaping.is_some());
+            drop(one_sweep);
             if !roots.is_empty() {
-                std::thread::spawn(move || roots.iter().for_each(|r| remove_root(r)));
+                std::thread::spawn(move || {
+                    let _one_reaper = reaping;
+                    roots.iter().for_each(|r| remove_root(r));
+                });
             }
         });
     }
@@ -813,16 +1068,14 @@ impl Scratch {
         let origin = r.join("o.git");
         let repo = r.join("repo");
         let git_started = Instant::now();
-        std::fs::create_dir_all(&origin).unwrap();
-        sh(&origin, &["init", "-q", "--bare", "-b", "main"]);
-        sh(&r, &["clone", "-q", origin.to_str().unwrap(), "repo"]);
-        sh(&repo, &["checkout", "-q", "-b", "main"]);
-        std::fs::write(repo.join("README"), "scratch\n").unwrap();
-        sh(&repo, &["add", "-A"]);
-        sh(&repo, &["commit", "-q", "-m", "init"]);
-        sh(&repo, &["push", "-q", "origin", "main"]);
-        // The owner's checkout sits on another branch, as it would while MASON works.
-        sh(&repo, &["checkout", "-q", "-b", "owner-work"]);
+        #[cfg(unix)]
+        let seed = {
+            let seed = starting_repos();
+            seed.write(&r);
+            seed
+        };
+        #[cfg(not(unix))]
+        make_starting_repos(&r);
         report_phase("git", git_started.elapsed().as_millis());
 
         let config_dir = r.join("c");
@@ -836,6 +1089,8 @@ impl Scratch {
             config_dir,
             data_dir: r.join("d"),
             script: script_path,
+            #[cfg(unix)]
+            seed,
             daemons: Default::default(),
             _slot: slot,
             _owner: owner,
@@ -881,6 +1136,9 @@ impl Scratch {
         // Tests file their tasks one after another and expect them in one batch: the window
         // stays whole unless a test is about the early formation (#731).
         c.landing_window_always = true;
+        // The world is deleted with the test, so its commits need not reach the disk: each
+        // synced one cost about 45 KB of writes, against 12 KB unsynced.
+        c.relaxed_store_sync = true;
         // A push the remote's hook rejects counts as transient ("remote rejected", #772), and
         // the landing tries it again after each wait of the production backoff (10 + 30 + 90 s).
         // That wait, once per failure, was the ~131 s the tests that reject pushes spent
@@ -890,12 +1148,18 @@ impl Scratch {
         // A batch held for want of a network looks again after this long (15 s in production);
         // tests that hold one would wait it out (#2890).
         c.network_probe = Duration::from_millis(200);
+        // A push that meets no network is tried again after this long (30 s in production).
+        c.outage_step = Duration::from_millis(200);
         c
     }
 
     /// What a daemon that ran before would already have fetched: startup reads the
     /// remote-tracking refs as they are and does no network (the watcher fetches).
     pub fn prefetch(&self) {
+        #[cfg(unix)]
+        if template::fetched_already(&self.repo, &self.origin) {
+            return;
+        }
         // Only a remote on this disk: a test that points origin at a network
         // address (a silent listener) means to leave it unanswered.
         let url = git::run(&self.repo, &["config", "remote.origin.url"])
@@ -921,10 +1185,14 @@ impl Scratch {
         self.prefetch();
         let mut c = self.config();
         f(&mut c);
+        git::keep_global_config();
         let d = timed("daemon_start", || Daemon::start(c).expect("daemon starts"));
         DAEMON_STARTED.with(|s| s.set(Some(Instant::now())));
         let weak = Arc::downgrade(&d);
-        self.daemons.lock().unwrap().push(weak.clone());
+        self.daemons.lock().unwrap().push(Started {
+            daemon: weak.clone(),
+            threads: Box::new(d.thread_probe()),
+        });
         sample_live_daemons(weak);
         // Admission waits for the first definitions pass; a test that files work and looks at
         // admission right away would otherwise be looking at that wait.
@@ -938,6 +1206,32 @@ impl Scratch {
     /// Commit files to the remote's `main`, as somebody else would (a landed
     /// change to `.mason/`, a new source file, ...), without touching our clone.
     pub fn push_files(&self, files: &[(&str, &str)], msg: &str) {
+        // The first push to an untouched origin does the same whoever makes it: one is
+        // made by git, and the others get its files. Anything a test has changed first (a
+        // hook, a branch, a running daemon) takes git's way.
+        #[cfg(unix)]
+        {
+            static MADE: template::Cache = template::Cache::new();
+            let root = self.repo.parent().unwrap();
+            let untouched = !root.join("pusher").exists()
+                && self.daemons.lock().unwrap().is_empty()
+                && self.seed.unchanged(root, "o.git");
+            if untouched {
+                let key = format!("{} {msg:?} {files:?}", self.seed.id);
+                match MADE.get(&key) {
+                    Some(made) => made.write(root),
+                    None => {
+                        self.push_files_with_git(files, msg);
+                        MADE.put(&key, template::Snapshot::read(root, &["o.git", "pusher"]));
+                    }
+                }
+                return;
+            }
+        }
+        self.push_files_with_git(files, msg);
+    }
+
+    fn push_files_with_git(&self, files: &[(&str, &str)], msg: &str) {
         let dir = self.repo.parent().unwrap().join("pusher");
         if !dir.exists() {
             sh(
@@ -967,6 +1261,23 @@ impl Scratch {
             .map(String::from)
             .collect()
     }
+}
+
+/// The commit a full or `origin/...` ref of the clone at `repo` points at: read from its
+/// ref files, and asked of git only when they do not plainly say.
+pub fn tip_of(repo: &Path, name: &str) -> String {
+    #[cfg(unix)]
+    {
+        let full = match name.strip_prefix("origin/") {
+            Some(branch) => format!("refs/remotes/origin/{branch}"),
+            None => name.to_string(),
+        };
+        let read = template::read_ref(&repo.join(".git"), &full);
+        if let Some(id) = read.filter(|id| !id.starts_with("ref: ")) {
+            return id;
+        }
+    }
+    sh(repo, &["rev-parse", name])
 }
 
 /// Lifetime guard for an in-process daemon fixture with its own temporary directory.
@@ -1037,6 +1348,8 @@ const STEP_ENV: &[&str] = &[
     "MASON_EXIT_PASSES",
     "MASON_EXIT_REPEAT",
     "MASON_EXIT_SHARD",
+    "MASON_EXIT_JOBS",
+    "MASON_EXIT_ONLY",
     "MASON_EXIT_SCRIPT_LIMIT_S",
     "MASON_RUN_BUDGET_S",
     "MASON_RUN_BUDGET_MARGIN_S",
@@ -1235,6 +1548,8 @@ pub fn try_wait(
     pause_ms: u64,
     mut poll: impl FnMut() -> Poll,
 ) -> Result<(), String> {
+    #[cfg(unix)]
+    let _waiting = slots::waiting(what);
     let end = Instant::now() + Duration::from_secs(secs);
     let mut polls = 0u32;
     let mut watched = |p: &mut dyn FnMut() -> Poll| -> Poll {
@@ -1476,6 +1791,18 @@ pub fn wait_state_settled(
     });
 }
 
+/// Nothing the daemon does by itself will run failed task `t` again, so what a test reads of
+/// it holds. With diagnoses on (the default) a recovery session starts as soon as a task
+/// fails; the scripted agent has no turn for it, and a session with no verdict retries the
+/// task from develop, so a test that looks late reads the retry's failure and counts
+/// (s1187). Such a test sets `diagnose = false` in the project.
+pub fn assert_stays_failed(d: &Arc<Daemon>, t: TaskId) {
+    assert_eq!(
+        mason_daemon::diagnose::start(d, t, StepRunId(0), false),
+        Err("the project has diagnoses off".to_string())
+    );
+}
+
 // ---- running the real binaries ----
 
 use std::process::{Child, Command, Output, Stdio};
@@ -1613,6 +1940,7 @@ impl Scratch {
         // The daemon's gate readings come from the test config, a file the `test-config` build
         // reads. A test overrides a key with an `env` entry named `TEST_CONFIG:<key>`.
         let mut lines = format!("cpu_file={}\ndisk_file={}\n", cpu.display(), disk.display());
+        lines.push_str("store_sync=off\n");
         for (k, v) in env {
             if let Some(key) = k.strip_prefix("TEST_CONFIG:") {
                 lines.push_str(&format!("{key}={v}\n"));

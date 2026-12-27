@@ -8,6 +8,8 @@
 #  5. A killed lock holder frees its resource and the next waiter starts at once.
 set -euo pipefail
 cd "$(git rev-parse --show-toplevel)"
+# A check or a test step runs this as a task's command; the `mason run` calls below are a person's.
+unset MASON_TASK MASON_HELD
 root=$(mktemp -d /tmp/mason-s08.XXXXXX); daemon=""; holder=""
 cleanup() {
   for p in $holder; do kill -9 "$p" 2>/dev/null || true; done
@@ -180,10 +182,17 @@ echo "$(grep -c start "$root/compile.log") test steps held it one at a time"
 echo "== 3 and 4 and 5. waits explain themselves; interactive goes first; a killed holder frees it"
 m resources limit llm:claude 2 | head -1
 : > "$root/compile.log"
+wait_resources() {  # TEXT: until `mason resources` shows it
+  local end=$((SECONDS + 60)) out=""
+  until out=$(m resources) && [[ $out == *"$1"* ]]; do
+    [ $SECONDS -lt $end ] || { echo "mason resources never showed: $1" >&2; echo "$out" >&2; cat "$root/holder.log" >&2; exit 1; }
+    sleep 0.2
+  done
+}
 # Started directly (not through the `m` function) so $! is the mason process itself.
-"$bin/mason" --data-dir "$root/d" --config-dir "$root/c" run --needs compile --label "interactive holder" -- sleep 300 > /dev/null 2>&1 &
+"$bin/mason" --data-dir "$root/d" --config-dir "$root/c" run --needs compile --label "interactive holder" -- sleep 300 > "$root/holder.log" 2>&1 &
 holder=$!
-until m resources | grep -q 'held by interactive holder'; do sleep 0.2; done
+wait_resources 'held by interactive holder'
 echo "a long interactive job holds compile"
 ta=$(m task add "Waits for compile (alpha)" --project alpha --body "x" | task_id)
 tb=$(m task add "Waits for compile (beta)" --project beta --body "x" | task_id)
@@ -196,7 +205,7 @@ echo "$second" | grep -q '^Waiting for compile slot: 2nd in line, held by intera
 # A second interactive caller arrives later but goes ahead of both tasks.
 "$bin/mason" --data-dir "$root/d" --config-dir "$root/c" run --needs compile --label "interactive latecomer" -- \
   sh -c "perl -MTime::HiRes=time -e 'printf \"%d\\n\", time*1000' > '$root/i.time'; echo ran > '$root/i.out'" > /dev/null 2>&1 &
-until m resources | grep -q 'interactive latecomer'; do sleep 0.2; done
+wait_resources 'interactive latecomer'
 m resources | sed -n '/^Waiting/,$p'
 m resources | sed -n '/^Waiting/,$p' | sed -n 2p | grep -q 'interactive latecomer' \
   || { echo "the interactive caller should be first in line" >&2; exit 1; }
@@ -219,11 +228,7 @@ awk '$2=="start"{ if (open) { print "overlap at " $0; bad=1 } open=1 } $2=="end"
 m resources | grep -E '^  compile ' | grep -q ' 0/1 in use' || { m resources >&2; echo "compile was not released" >&2; exit 1; }
 echo "everything landed, nothing is still held"
 
-# The rest: the scheduler's property tests (ordering, no deadlock, no lost lease),
-# the kernel-lock tests, and the daemon's scheduling tests.
+# The scheduler's, the resources' and the daemon's scheduling tests run in the
+# cargo-workspace suite (#3798, docs/exit-scripts/removed-cargo-lines.tsv).
 trap - EXIT; cleanup
-if [ -z "${MASON_TESTS_ALREADY_RAN:-}" ]; then
-  cargo test -p mason-scheduler -p mason-resources
-  cargo test -p mason-daemon --test scheduling
-fi
 echo "s08 OK"

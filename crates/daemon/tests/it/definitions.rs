@@ -1135,6 +1135,10 @@ fn favor_local_spills_to_github_only_while_this_machine_is_full() {
 /// #833: `favor-remote` goes to GitHub while it has room, and runs here (no run ref is pushed:
 /// only the placement is asked) when the `gha` pool is full with a waiter and this machine has a
 /// free slot. With this machine full too, it waits on GitHub. No duration is asserted.
+///
+/// `spill_after` is out of reach: the recent pickup times `remote` keeps are the whole process's,
+/// and a pickup another test's fake run recorded (130 s) read as GitHub being slow. That rule has
+/// its own table test in `place`.
 #[test]
 fn favor_remote_runs_here_only_while_github_is_full_and_this_machine_has_room() {
     use mason_daemon::remote::{executor_for, Executor, Kind};
@@ -1143,7 +1147,7 @@ fn favor_remote_runs_here_only_while_github_is_full_and_this_machine_has_room() 
     s.write_project(
         "scratch",
         "test -f hello.txt",
-        "[remote_runs]\nkind = \"github-actions\"\nrepo = \"o/r\"\ntoken = \"env:MASON_T833_TOKEN\"\nruns_on = \"macos-latest\"\nmode = \"favor-remote\"\nspill_after = 1\n",
+        "[remote_runs]\nkind = \"github-actions\"\nrepo = \"o/r\"\ntoken = \"env:MASON_T833_TOKEN\"\nruns_on = \"macos-latest\"\nmode = \"favor-remote\"\nspill_after = 1000000\n",
     );
     let d = s.start();
     let t = flagged(&d, "Favors GitHub");

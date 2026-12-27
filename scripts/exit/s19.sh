@@ -23,7 +23,8 @@ cleanup() {
   rm -rf "$root"
 }
 trap cleanup EXIT
-cargo build -q --features mason-daemon/test-config --workspace --bins
+. scripts/lib/e2e.sh
+e2e_build --features mason-daemon/test-config --workspace --bins
 bin=target/debug
 owner=${USER:-owner}
 m() { "$bin/mason" --data-dir "$root/d" --config-dir "$root/c" "$@"; }
@@ -208,8 +209,8 @@ git -C "$root/pusher" rm -q migrations/002.sql; publish "remove it again"
 echo "== 3. changing any file in the folder changes the hash and needs a new approval"
 printf '\n# a harmless comment\n' >> "$root/pusher/.mason/extensions/migration-check/check.py"
 publish "touch the plugin"
-sleep 1
-h2=$(m extension list --json | python3 -c 'import json,sys; print([e["hash"] for e in json.load(sys.stdin)["extensions"] if e["name"]=="migration-check"][0])')
+hash_now() { m extension list --json | python3 -c 'import json,sys; print([e["hash"] for e in json.load(sys.stdin)["extensions"] if e["name"]=="migration-check"][0])'; }
+end=$((SECONDS + 30)); until h2=$(hash_now); [ "$h1" != "$h2" ]; do [ $SECONDS -lt $end ] || break; sleep 0.2; done
 [ "$h1" != "$h2" ]
 echo "   old hash $h1"; echo "   new hash $h2"
 m extension list | grep -q '^migration-check  changed'

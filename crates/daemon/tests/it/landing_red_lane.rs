@@ -21,11 +21,15 @@ fn pid(w: &W) -> ProjectId {
 
 /// Gives the task a body with the red-fix marker, as the routes that file a fix write it.
 fn mark_red(w: &W, t: TaskId) {
+    mark_red_suite(w, t, "integration");
+}
+
+fn mark_red_suite(w: &W, t: TaskId, suite: &str) {
     let task = w.d.world().unwrap().tasks.get(&t).cloned().unwrap();
     w.d.emit(EventKind::TrackerEdited {
         task: t,
         title: task.title.clone(),
-        body: format!("red\n{}\n", redfix::mark_line("integration@0123456789")),
+        body: format!("red\n{}\n", redfix::mark_line(&format!("{suite}@0123456789"))),
         priority: task.priority,
     })
     .unwrap();
@@ -84,6 +88,73 @@ fn a_red_fix_lands_first_in_a_batch_of_its_own_and_the_other_task_waits() {
     std::fs::remove_file(&gate).unwrap();
     wait_for("both to land", 300, || w.landed(fix) && w.landed(other));
     assert!(w.on_main("x/fix.txt") && w.on_main("o/other.txt"));
+}
+
+/// The `[impact]` map and suites of `landing_client_lane.rs`.
+const LANES: &str = r#"schema = 1
+start = "develop"
+
+[step.develop]
+type = "agent"
+category = "developing"
+next = "land"
+
+[step.land]
+type = "landing"
+category = "landing"
+on_red = "develop"
+max_rounds = 3
+
+[impact]
+"crates/**" = ["cargo-workspace"]
+"clients/swift/**" = ["swift-clients"]
+
+[suite.cargo-workspace]
+command = "sh checks.sh cargo-workspace"
+parser = "tap"
+min_tests = 1
+level = "unit"
+
+[suite.swift-clients]
+command = "sh checks.sh swift-clients"
+parser = "tap"
+min_tests = 1
+level = "unit"
+"#;
+
+#[test]
+fn a_client_only_task_lands_while_a_rust_red_fix_batch_runs() {
+    let dir = tempfile::tempdir().unwrap().keep();
+    let gate = dir.join("gate");
+    std::fs::write(&gate, "").unwrap();
+    let checks = CHECKS.replacen(
+        "echo \"1..1\"\n",
+        &format!(
+            "[ \"$n\" = cargo-workspace ] && [ -n \"$(find . -name fix.rs -not -path './.git/*')\" ] && while [ -f '{}' ] && kill -0 {owner} 2>/dev/null; do sleep 0.2; done\necho \"1..1\"\n",
+            gate.display(), owner = std::process::id()
+        ),
+        1,
+    );
+    let toml = "mode = \"direct\"\nwindow = \"1s\"\nmax_size = 4\n\
+                [[tier]]\nname = \"batch\"\nsuites = [\"cargo-workspace\", \"swift-clients\"]\n";
+    let w = world(toml, &[("checks.sh", &checks), (".mason/mason.toml", LANES)]);
+    w.d.landing().set_draining(true);
+    let rust = w.task("rust", &[("crates/y/src/other.rs", "// y\n")]);
+    let swift = w.task("swift", &[("clients/swift/App.swift", "// app\n")]);
+    let fix = w.task_with("the fix", &[("crates/x/src/fix.rs", "// x\n")], |w, t| {
+        mark_red_suite(w, t, "cargo-workspace")
+    });
+    wait_for("all to queue", 120, || w.d.landing().queued(pid(&w)).len() == 3);
+    w.d.landing().set_draining(false);
+    w.d.poke();
+    wait_for("the swift task to land", 300, || w.landed(swift));
+    assert!(!w.landed(fix), "the fix is held at the gate");
+    wait_for("the rust task to say it waits", 120, || {
+        message_of(&w, rust).contains("waits: a red fix lands first")
+    });
+    assert!(!w.landed(rust));
+    std::fs::remove_file(&gate).unwrap();
+    wait_for("all to land", 300, || w.landed(fix) && w.landed(rust));
 }
 
 #[test]

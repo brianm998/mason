@@ -683,7 +683,8 @@ struct DecisionCardView: View {
                     .overlay(RoundedRectangle(cornerRadius: theme.radius).stroke(theme.text.opacity(0.6), lineWidth: 1))
                     .accessibilityIdentifier("card:\(task):option:\(i + 1):open-instructions")
                 if let p = OwnerStepsRules.preview(o) {
-                    Text(p).font(theme.mono()).lineLimit(1).opacity(0.85)
+                    Text(p).font(o.steps.first.map(OwnerStepsRules.byHand) == true ? theme.small() : theme.mono())
+                        .lineLimit(1).opacity(0.85)
                         .accessibilityIdentifier("card:\(task):option:\(i + 1):preview")
                 }
             }
@@ -1170,7 +1171,7 @@ struct ActionButtons: View {
         case "defer": model.deferTask(row.id)
         case "undefer": model.undefer(row.id)
         case "explore_anyway": model.exploreAnyway(row.id)
-        case "land_now": model.landNow(row.id)
+        case "land_now": model.perform(.landNow, task: row.id)
         case "force": model.force(row.id)
         case "skip_test": model.skipTest(row.id, step: row.step)
         case "skip_all_tests": model.makeTestImmune(row.id)

@@ -46,6 +46,8 @@ git init -q --bare -b main "$root/origin.git"
 git clone -q "$root/origin.git" "$root/repo" 2>/dev/null
 git -C "$root/repo" checkout -q -b main
 mkdir -p "$root/repo/.mason"
+# Landing runs a command step that comes before any agent as worktree setup (s312) in its own
+# worktree, where a commit would fail the tamper check: the step works only on a task's branch.
 cat > "$root/repo/.mason/mason.toml" <<'TOML'
 schema = 1
 start = "develop"
@@ -53,7 +55,7 @@ start = "develop"
 [step.develop]
 type = "command"
 category = "developing"
-command = "f=$(mktemp ./f-XXXXXX) && echo work > $f && git add -A && git -c user.name=t -c user.email=t@t commit -qm work"
+command = "case $(git rev-parse --abbrev-ref HEAD) in mason/self/t*) ;; *) exit 0;; esac; f=$(mktemp ./f-XXXXXX) && echo work > $f && git add -A && git -c user.name=t -c user.email=t@t commit -qm work"
 next = "test"
 
 [step.test]
@@ -91,6 +93,7 @@ token = "env:FAKE_GITHUB_TOKEN"
 interval_s = 300
 # Imports start proposed by default (since b14ad6a); this one is meant to run.
 import_as = "queued"
+owner_logins = ["$owner"]
 TOML
 export FAKE_GITHUB_TOKEN=recorded-test-token
 "$bin/masond" --port 0 --data-dir "$root/d" --config-dir "$root/c" --heartbeat-ms 100 --sweep-ms 3600000 --owner "$owner" 2>>"$root/masond.log" &

@@ -51,3 +51,12 @@ narrowed unless `override`. It is said on the step ("testing level: filed smoke,
 medium: C0 code in x.rs") and in `mason task show`. A batch runs the widest level of its members.
 A task below `medium` records a `tests:level` debt for the full test. An `override` below what the
 selector wanted is noted in the debt and listed in `mason digest` as `forced_narrowing`.
+
+## The landing minimum
+
+Every landing batch runs lint, the build floor, the regression set and, for a member whose tests
+it does not otherwise run (skipped, immune, a testing pause, Land now), the tests and exit scripts
+that member added or edited. A task at `none` keeps lint and build only. The own tests are fitted
+to 10 minutes by measured times, quickest first; the rest are owed. A red sends back only that
+task. The owner can pass the own tests and the regression set, never by default, with
+`mason task land-now <id> --skip-own-tests-and-regression --reason R` (decision 3472).

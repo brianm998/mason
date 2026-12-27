@@ -18,6 +18,9 @@ use serde_json::{json, Value};
 /// reads output only, not CPU, so a quiet job may be busy; it is a pointer to look at.
 pub const QUIET_S: u64 = 600;
 
+/// The kind of a job that is not this coordinator's.
+const OTHER: &str = "other coordinator";
+
 /// One job of a node.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct NodeJob {
@@ -70,7 +73,7 @@ pub fn classify_jobs(reported: &[Value], holders: &[ResourceHolder]) -> Vec<Node
                 kind: if mine {
                     kind_word(kind).into()
                 } else {
-                    "other coordinator".into()
+                    OTHER.into()
                 },
                 task: if mine { task } else { None },
                 project: j["project"].as_str().unwrap_or("").into(),
@@ -90,6 +93,34 @@ pub fn classify_jobs(reported: &[Value], holders: &[ResourceHolder]) -> Vec<Node
         .collect();
     jobs.sort_by_key(|j| (j.started_ms, j.id.clone()));
     jobs
+}
+
+/// The units of each holder, in `holders` order, that no job of `reported` accounts for, matched
+/// as [`classify_jobs`] matches them (#3887). A job of no task (a landing batch's, a debt's) that
+/// finds no holder of its own then covers any holder left, so a batch whose lease names a task
+/// keeps its unit. Pure.
+pub fn uncovered(reported: &[Value], holders: &[ResourceHolder]) -> Vec<u32> {
+    let jobs = classify_jobs(reported, holders);
+    let mut left: Vec<(Option<u64>, u32)> = holders
+        .iter()
+        .map(|h| (h.task.map(|t| t.0), h.units))
+        .collect();
+    let mine: Vec<&NodeJob> = jobs.iter().filter(|j| j.kind != OTHER).collect();
+    let mut loose = 0u32;
+    for n in mine.iter().filter(|j| j.task.is_some()) {
+        mine_held(n, true, &mut left);
+    }
+    for n in mine.iter().filter(|j| j.task.is_none()) {
+        if !mine_held(n, true, &mut left) {
+            loose += 1;
+        }
+    }
+    for h in &mut left {
+        let n = h.1.min(loose);
+        h.1 -= n;
+        loose -= n;
+    }
+    left.into_iter().map(|(_, u)| u).collect()
 }
 
 fn mine_held(n: &NodeJob, mine: bool, left: &mut [(Option<u64>, u32)]) -> bool {

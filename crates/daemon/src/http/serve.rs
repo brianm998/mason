@@ -144,6 +144,7 @@ pub async fn serve_until(
     }
     std::fs::write(&tmp, announce.to_string())?;
     std::fs::rename(&tmp, &info)?;
+    // Not labelled: it records the stalls, and must not name itself.
     tokio::spawn(crate::watchdog::run(d.clone()));
     tracing::info!(port, "masond listening on loopback");
     let again = d.clone();
@@ -154,17 +155,21 @@ pub async fn serve_until(
         path: crate::loopback::secret_path(&d.cfg.data_dir),
         daemon: d.clone(),
     });
-    let app = router(d).layer(axum::middleware::from_fn_with_state(
-        guard,
-        crate::loopback::guard,
-    ));
-    axum::serve(listener, app)
-        .with_graceful_shutdown(async move {
-            tokio::select! {
-                _ = shutdown => {}
-                _ = lifecycle.notified() => {}
-            }
-            again.shut_down();
-        })
-        .await
+    let app = router(d.clone())
+        .layer(axum::middleware::from_fn_with_state(
+            guard,
+            crate::loopback::guard,
+        ))
+        .layer(axum::middleware::from_fn_with_state(
+            d.clone(),
+            crate::loop_label::label_request,
+        ));
+    let server = axum::serve(listener, app).with_graceful_shutdown(async move {
+        tokio::select! {
+            _ = shutdown => {}
+            _ = lifecycle.notified() => {}
+        }
+        again.shut_down();
+    });
+    crate::loop_label::labelled(d, "http-accept", std::future::IntoFuture::into_future(server)).await
 }

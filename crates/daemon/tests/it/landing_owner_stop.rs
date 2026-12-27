@@ -23,6 +23,7 @@ fn owner() -> BatchOwner {
         runs: vec![],
         watch: true,
         project: "scratch".into(),
+        kept: Default::default(),
     }
 }
 

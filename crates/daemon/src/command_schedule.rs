@@ -136,7 +136,7 @@ pub fn run(
     ) {
         return format!("could not check out {}: {e}", short(&tip));
     }
-    if let Err(e) = crate::schedule_place::setup_checkout(d, &d.current_def(pid), &wt) {
+    if let Err(e) = crate::schedule_place::setup_own_checkout(d, &d.current_def(pid), &wt) {
         mason_landing::git::remove_worktree(&project.path, &wt);
         return format!("could not set up the checkout: {e}");
     }

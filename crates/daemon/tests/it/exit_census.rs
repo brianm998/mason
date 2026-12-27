@@ -105,6 +105,51 @@ fn the_plan_names_a_follow_up_for_each_class_with_a_row() {
     assert_eq!(unnamed_classes(&plan, &counts), Vec::<String>::new());
 }
 
+/// The scripts #3786 owns (its table is docs/exit-scripts/slowest-40.tsv).
+const OWNED_BY_3786: &[&str] = &[
+    "s11", "s99", "s1035", "s223", "s81", "s432", "s64", "s40", "s1719", "s1773", "s1153", "s787",
+    "s97", "s23", "s1752", "s3111", "s212", "s782", "s1044", "s42", "s1287", "s475", "s2295",
+    "s2288", "s777", "s748", "s665", "s1772", "s706", "s729", "s20", "s1677", "s721", "s1343",
+    "s1358", "s3002", "s2952", "s14", "s19", "s18", "s157",
+];
+
+/// The `e2e` rows that name a cargo test and are neither in `kept` with a reason nor owned by
+/// #3786. Pure.
+fn unexplained_cargo_rows(census: &str, kept: &str) -> Vec<String> {
+    let explained: Vec<&str> = kept
+        .lines()
+        .filter(|l| !l.starts_with('#'))
+        .filter_map(|l| l.split_once('\t'))
+        .filter(|(_, why)| !why.trim().is_empty())
+        .map(|(s, _)| s)
+        .collect();
+    census
+        .lines()
+        .skip(1)
+        .filter_map(|l| {
+            let mut f = l.split('\t');
+            let (script, class, cargo) = (f.next()?, f.next()?, f.next()?);
+            let id = script.strip_suffix(".sh")?;
+            let named = class == "e2e" && cargo != "-";
+            (named && !explained.contains(&id) && !OWNED_BY_3786.contains(&id))
+                .then(|| id.to_string())
+        })
+        .collect()
+}
+
+/// #3798: the cargo-workspace suite runs the tests, so an end-to-end script repeats one only when
+/// docs/exit-scripts/kept-cargo-lines.tsv says why.
+#[test]
+fn an_end_to_end_script_names_a_cargo_test_only_with_a_reason_to_keep_it() {
+    let r = root();
+    let read = |p: &str| std::fs::read_to_string(r.join("docs/exit-scripts").join(p)).unwrap();
+    assert_eq!(
+        unexplained_cargo_rows(&read("census.tsv"), &read("kept-cargo-lines.tsv")),
+        Vec::<String>::new(),
+        "remove the cargo lines, or list the script with a reason in kept-cargo-lines.tsv"
+    );
+}
+
 #[test]
 fn parse_refuses_a_short_row_and_an_empty_cell() {
     let head = "script\tclass\ta\tb\tc\td\te\tf\n";

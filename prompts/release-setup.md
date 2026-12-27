@@ -245,7 +245,7 @@ File with the `file_task` tool: `kind` `code` for a task an agent does in the re
   open task with the same title instead of filing a second one). A new task that needs its result waits on it
   (`after`).
 - **Body format**: MASON's task format (problem paragraph, **Cause** with file:line, **Change**, **Coordinate**,
-  **Trust**, **Tests** naming cargo tests, **Exit test**, then the project's footer, which for MASON is `.mason/task-footer.md`). For a project other than MASON, use the
+  **Trust**, **Tests** naming cargo tests (or `No new test: <reason>` for a change only to text, looks, images or docs), **Exit test**, then the project's footer, which for MASON is `.mason/task-footer.md`). For a project other than MASON, use the
   project's own task footer if it has one.
 
 As you file, report each step with `setup_progress` (inventory, decisions, plan, tasks_filed, owner_actions,

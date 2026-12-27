@@ -115,28 +115,23 @@ pub fn scan_commit(repo: &Path, commit: &str) -> Scan {
         commit: commit.to_string(),
         extensions: vec![],
     };
-    let Ok(out) = mason_landing::proc::output(
-        mason_landing::git::command_in(repo)
-            .args([
-                "ls-tree",
-                "-r",
-                "-z",
-                "--full-tree",
-                commit,
-                "--",
-                &format!("{DIR}/"),
-            ])
-            .current_dir(repo),
-        mason_landing::git::default_deadline(),
+    let Ok(listing) = mason_landing::git::run_bytes(
+        repo,
+        &[
+            "ls-tree",
+            "-r",
+            "-z",
+            "--full-tree",
+            commit,
+            "--",
+            &format!("{DIR}/"),
+        ],
     ) else {
         return scan;
     };
-    if !out.status.success() {
-        return scan;
-    }
     let mut folders: BTreeMap<String, Vec<(String, bool, String)>> = BTreeMap::new();
     let mut odd: BTreeMap<String, Vec<String>> = BTreeMap::new();
-    for rec in String::from_utf8_lossy(&out.stdout)
+    for rec in String::from_utf8_lossy(&listing)
         .split('\0')
         .filter(|r| !r.is_empty())
     {
@@ -593,6 +588,12 @@ pub fn approved_names(p: &ProjectCfg, prefix: &str) -> Vec<String> {
     out
 }
 
+/// The environment an extension starts with: the allow-list every command the daemon runs
+/// gets ([`crate::runenv`]), plus the `env:` needs of its approved manifest.
+pub fn launch_env(needs: &[String]) -> Vec<(String, String)> {
+    crate::runenv::from_process(&[], needs)
+}
+
 /// An approved extension on the project's base commit that provides `what`
 /// (`adapter:tracker:acme`, `parser:junit`, `environment:vm`), ready to start: its
 /// approved bytes are written out and its manifest read. `Err` says why not, and
@@ -638,6 +639,7 @@ pub fn approved_provider(p: &ProjectCfg, what: &str) -> Result<(Launch, Manifest
                     .join("plugin-logs")
                     .join(format!("{}-{}.log", p.id, ext.dir)),
             ),
+            env: launch_env(&m.needs),
         },
         m.clone(),
     ))
@@ -839,6 +841,7 @@ pub fn plugin_job(c: &crate::jobs::Ctx) {
             c.task_dir()
                 .join(format!("plugin-{}-r{}.log", c.step.name, c.run.0)),
         ),
+        env: launch_env(&m.needs),
     };
     let limit = c
         .res

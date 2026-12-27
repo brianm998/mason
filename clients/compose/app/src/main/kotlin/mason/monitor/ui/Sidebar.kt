@@ -1,21 +1,28 @@
 // SPDX-License-Identifier: GPL-3.0-or-later
 package mason.monitor.ui
 
+import androidx.compose.animation.core.animateFloatAsState
 import androidx.compose.foundation.background
 import androidx.compose.foundation.border
 import androidx.compose.foundation.clickable
 import androidx.compose.foundation.layout.*
 import androidx.compose.foundation.lazy.LazyColumn
+import androidx.compose.foundation.lazy.LazyListState
 import androidx.compose.foundation.lazy.items
 import androidx.compose.foundation.lazy.rememberLazyListState
 import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.material3.*
 import androidx.compose.runtime.*
+import androidx.compose.runtime.snapshots.Snapshot
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
+import androidx.compose.ui.graphics.graphicsLayer
 import androidx.compose.ui.platform.testTag
+import androidx.compose.ui.semantics.clearAndSetSemantics
 import androidx.compose.ui.semantics.contentDescription
 import androidx.compose.ui.semantics.semantics
+import androidx.compose.ui.semantics.text
+import androidx.compose.ui.text.AnnotatedString
 import androidx.compose.ui.layout.Layout
 import androidx.compose.ui.layout.layoutId
 import androidx.compose.ui.text.font.FontWeight
@@ -64,25 +71,59 @@ fun SidebarPane(model: MonitorModel, width: Dp) {
             SearchBox(model)
         }
         HorizontalDivider(color = theme.border)
-        LazyColumn(state = state, modifier = Modifier.fillMaxWidth().weight(1f)) {
-            if (model.searchMatchesNothing) item {
-                Column(Modifier.fillMaxWidth().padding(theme.spacing), horizontalAlignment = Alignment.CenterHorizontally,
-                    verticalArrangement = Arrangement.spacedBy(theme.spacing)) {
-                    MascotPicture("no_results", theme.mascotStatus)
-                    Text(SEARCH_NO_MATCH_TEXT, style = theme.body(color = theme.muted), modifier = Modifier.testTag("search:no-results"))
+        val keys = buildList {
+            if (model.searchMatchesNothing) add(NO_RESULTS_KEY)
+            entries.forEach { add(it.key) }
+        }
+        val motion = LocalMotion.current
+        val moves = sidebarListAnimates(motion, search)
+        // Another project, connection or search is another list: it starts with nothing to move or fade.
+        key(model.sidebarListEpoch()) {
+            HoldScroll(state, keys, search.isActive)
+            LazyColumn(state = state, modifier = Modifier.fillMaxWidth().weight(1f)) {
+                if (model.searchMatchesNothing) item(key = NO_RESULTS_KEY) {
+                    Column(Modifier.fillMaxWidth().padding(theme.spacing), horizontalAlignment = Alignment.CenterHorizontally,
+                        verticalArrangement = Arrangement.spacedBy(theme.spacing)) {
+                        MascotPicture("no_results", theme.mascotStatus)
+                        Text(SEARCH_NO_MATCH_TEXT, style = theme.body(color = theme.muted), modifier = Modifier.testTag("search:no-results"))
+                    }
                 }
-            }
-            items(entries, key = { it.key }) { e ->
-                when (e) {
-                    is SidebarEntry.Header -> SectionHeader(model, e.section)
-                    is SidebarEntry.Row -> RowView(model, e.row, width)
-                    SidebarEntry.Rule -> HorizontalDivider(Modifier.padding(vertical = theme.spacing), color = theme.border)
-                    is SidebarEntry.ReleasesRow -> ReleasesRowView(model, e.project, e.train, e.count)
-                    is SidebarEntry.PageLink -> NavRow(e.title, "sidebar:${e.title.lowercase().replace(' ', '-')}", model.page == e.page) { model.go(e.page) }
+                items(entries, key = { it.key }) { e ->
+                    val item = if (moves) {
+                        Modifier.animateItem(fadeInSpec = motion.normalSpec(), placementSpec = motion.moveSpec(), fadeOutSpec = motion.normalSpec())
+                    } else Modifier
+                    Box(item.fillMaxWidth().testTag("sidebar-item:${e.key}")) {
+                        when (e) {
+                            is SidebarEntry.Header -> SectionHeader(model, e.section)
+                            is SidebarEntry.Row -> RowView(model, e.row, width)
+                            SidebarEntry.Rule -> HorizontalDivider(Modifier.padding(vertical = theme.spacing), color = theme.border)
+                            is SidebarEntry.ReleasesRow -> ReleasesRowView(model, e.project, e.train, e.count)
+                            is SidebarEntry.PageLink -> NavRow(e.title, "sidebar:${e.title.lowercase().replace(' ', '-')}", model.page == e.page) { model.go(e.page) }
+                        }
+                    }
                 }
             }
         }
         ActiveSessionsPanel(model)
+    }
+}
+
+private const val NO_RESULTS_KEY = "no-results"
+
+/**
+ * Keeps the view where it is when the row at its top moves away, instead of following the row. To be composed
+ * before the list, so that it is in force when the new [keys] are first measured.
+ */
+@Composable
+private fun HoldScroll(state: LazyListState, keys: List<String>, searching: Boolean) {
+    val last = remember { arrayOf(keys) }
+    remember(keys) {
+        val before = last[0]
+        last[0] = keys
+        Snapshot.withoutReadObservation {
+            val i = state.firstVisibleItemIndex
+            if (!searching && rowMovedAway(before, keys, i)) state.requestScrollToItem(i, state.firstVisibleItemScrollOffset)
+        }
     }
 }
 
@@ -178,7 +219,7 @@ private fun SectionHeader(model: MonitorModel, s: SidebarSection) {
             .testTag("section:${s.state}")
             .semantics { contentDescription = "${s.title}, $count, ${if (open) "expanded" else "collapsed"}" },
     ) {
-        Text(if (open) "⌄" else "›", style = theme.body(), modifier = Modifier.width(theme.cell + theme.spacingSmall))
+        Chevron(open)
         StateIcon(s.state)
         Spacer(Modifier.width(theme.spacingSmall))
         Text(s.title, style = theme.body(FontWeight.SemiBold), modifier = Modifier.weight(1f))
@@ -192,6 +233,21 @@ private fun SectionHeader(model: MonitorModel, s: SidebarSection) {
                 modifier = Modifier.clickable { model.go(page) }.padding(start = theme.spacing)
                     .testTag("section-open:${s.state}").semantics { contentDescription = "Open ${s.title}" })
         }
+    }
+}
+
+/** One chevron, turned down when the section is open; to a reader it is the two characters it always was. */
+@Composable
+private fun Chevron(open: Boolean) {
+    val theme = LocalTheme.current
+    val motion = LocalMotion.current
+    val target = chevronDegrees(open)
+    val turning = if (motion.normal == 0) null else animateFloatAsState(target, motion.normalSpec(), label = "chevron")
+    Box(Modifier.width(theme.cell + theme.spacingSmall)) {
+        Text("›", style = theme.body(), modifier = Modifier
+            // Read in the draw phase: a turn does not recompose the row.
+            .graphicsLayer { rotationZ = turning?.value ?: target }
+            .clearAndSetSemantics { text = AnnotatedString(if (open) "⌄" else "›") })
     }
 }
 

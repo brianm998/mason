@@ -49,6 +49,10 @@ pub struct Daemon {
     pub(crate) known_red_max: Mutex<BTreeMap<String, usize>>,
     /// `ledger_rerun_grace` of each project as the last pass read it, in ms.
     pub(crate) known_red_grace: Mutex<BTreeMap<String, u64>>,
+    /// The `~ledger` re-runs this daemon started.
+    pub(crate) ledger_reruns: crate::suites::LedgerReruns,
+    /// What this daemon's debt settling need not look at again yet.
+    pub(crate) settle_seen: crate::suites::SettleSeen,
     /// The answers `mason report` and `mason digest` are served from (F2).
     pub report_rollup: Arc<crate::report::Rollup>,
     /// `[order] unblock_credit_s` in ms (0: off), read at start.
@@ -150,11 +154,15 @@ pub struct Daemon {
     stalls: AtomicU64,
     /// Agents that are silent past their alert limit: run -> (task, step, silent since, ms).
     pub(crate) silent: Mutex<HashMap<u64, SilentAgent>>,
+    /// The second develop attempt that runs beside a task's first (task 3795), by task.
+    pub(crate) second_attempts: Mutex<HashMap<u64, crate::attempts::Live>>,
     worst_stall_ms: AtomicU64,
     /// The last work marked on the loop, and the worst stall since the last health check with
     /// the label it saw.
     work_label: Mutex<WorkMark>,
     late_window: Mutex<(u64, &'static str)>,
+    /// Labelled polls long enough to be a stall, until one is recorded (`loop_label.rs`).
+    pub(crate) slow_polls: crate::loop_label::SlowPolls,
     /// When the last stall of alert size ended (ms since epoch; 0: none) and how long it was.
     last_big_stall_at: AtomicU64,
     last_big_stall_ms: AtomicU64,
@@ -317,6 +325,12 @@ impl Daemon {
             mason_store::StoreError::NewerSchema { .. } => format!("{NEWER_SCHEMA}{e}"),
             e => format!("cannot open the store: {e}"),
         })?;
+        // A test world's store is thrown away with it; no production build reads either setting.
+        if crate::testcfg::ENABLED
+            && (cfg.relaxed_store_sync || crate::testcfg::get("store_sync").as_deref() == Some("off"))
+        {
+            store.relax_durability().map_err(|e| e.to_string())?;
+        }
         crate::update::reached(crate::update::Milestone::StoreOpen);
 
         // Give each configured project a stable numeric id, registering new ones.
@@ -458,6 +472,8 @@ impl Daemon {
             store,
             known_red_max: Mutex::default(),
             known_red_grace: Mutex::default(),
+            ledger_reruns: Mutex::default(),
+            settle_seen: Mutex::default(),
             registry: std::sync::RwLock::new(registry),
             pool: Pool::with_workers("blocking", 4, 64, |t| shutdown.track(t)),
             view_pool: Pool::with_workers("views", 4, 64, |t| shutdown.track(t)),
@@ -496,6 +512,7 @@ impl Daemon {
             defs_ready: AtomicBool::new(false),
             stalls: AtomicU64::new(0),
             silent: Mutex::default(),
+            second_attempts: Mutex::default(),
             unblock_credit_ms: rcfg.unblock_credit_s.saturating_mul(1000),
             owner_close_grace_ms: rcfg.owner_close_grace_s.saturating_mul(1000),
             owner_tick_at: Mutex::default(),
@@ -510,6 +527,7 @@ impl Daemon {
                 at: Instant::now(),
             }),
             late_window: Mutex::new((0, "none")),
+            slow_polls: Default::default(),
             last_big_stall_at: AtomicU64::new(0),
             last_big_stall_ms: AtomicU64::new(0),
             sweep: Mutex::default(),
@@ -582,6 +600,7 @@ impl Daemon {
             crate::demo::seed_usage(&d);
         } else {
             d.load_definitions();
+            crate::baselift::drop_github_only_reds(&d);
             crate::targets::spawn(&d);
             if !d.cfg.no_update_checker {
                 crate::update::spawn_checker(&d);
@@ -613,6 +632,7 @@ impl Daemon {
             crate::landing::abandon_left_behind(&d);
             // The post-land hold and the post-land runs a restart cut off (#3012).
             crate::landing::resume_post_land(&d);
+            crate::postland_untested::resume(&d);
             d.spawn_progress_ticker();
             d.spawn_sweeper();
             crate::https_credentials::spawn_refresh(&d);
@@ -638,6 +658,8 @@ impl Daemon {
                 crate::diskhistory::spawn(&d, history_disk);
             }
             crate::usage::spawn_probe(&d);
+            // Before the watcher: its first pass over the alert table must see these.
+            crate::releases::alerts::spawn(&d);
             d.spawn_watcher();
             crate::tracker::spawn(&d);
             crate::ci_watch::spawn(&d);
@@ -651,8 +673,9 @@ impl Daemon {
             crate::remote::spawn_other_workflows(&d);
             crate::release_downloads::spawn(&d);
             crate::releases::visibility::spawn(&d);
-            crate::releases::alerts::spawn(&d);
             crate::releases::plans::spawn(&d);
+            // Builds a restart cut off are followed to their end (task 3733).
+            crate::releases::commands::spawn_resume(&d);
             // Work out the release state now, not at the first event that matters: until a
             // project has a snapshot its release state is unknown to the monitor.
             crate::releases::accounting::schedule(&d);
@@ -1123,10 +1146,15 @@ impl Daemon {
             .fetch_max(late.as_millis() as u64, Ordering::SeqCst);
         tracing::warn!(late_ms = late.as_millis() as u64, "the event loop stalled");
         let ms = late.as_millis() as u64;
-        let label = {
-            let m = self.work_label.lock().unwrap_or_else(|e| e.into_inner());
-            window_label(&m, std::thread::current().id(), late, Instant::now())
-        };
+        let me = std::thread::current().id();
+        let now = Instant::now();
+        let label = self
+            .slow_polls
+            .take_worst(me, late, now)
+            .unwrap_or_else(|| {
+                let m = self.work_label.lock().unwrap_or_else(|e| e.into_inner());
+                window_label(&m, me, late, now)
+            });
         let mut w = self.late_window.lock().unwrap_or_else(|e| e.into_inner());
         if ms > w.0 {
             *w = (ms, label);
@@ -1146,6 +1174,24 @@ impl Daemon {
             thread: std::thread::current().id(),
             at: Instant::now(),
         };
+    }
+
+    /// `mark_work` for the length of one poll: returns the mark it replaced.
+    pub(crate) fn swap_work(&self, label: &'static str) -> WorkMark {
+        let mut m = self.work_label.lock().unwrap_or_else(|e| e.into_inner());
+        std::mem::replace(
+            &mut *m,
+            WorkMark {
+                label,
+                thread: std::thread::current().id(),
+                at: Instant::now(),
+            },
+        )
+    }
+
+    /// Put back the mark a finished poll replaced, so a quick poll takes no blame.
+    pub(crate) fn restore_work(&self, mark: WorkMark) {
+        *self.work_label.lock().unwrap_or_else(|e| e.into_inner()) = mark;
     }
 
     /// The worst stall (ms, last marked work) since the previous call; resets the window.
@@ -1174,6 +1220,14 @@ impl Daemon {
     }
 
     /// Is any step run of `task` being worked on?
+    /// Does this daemon still have a thread for the step run?
+    pub(crate) fn has_job_for_run(&self, run: StepRunId) -> bool {
+        self.jobs
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .contains_key(&run)
+    }
+
     pub fn has_job_for_task(&self, task: TaskId) -> bool {
         self.jobs
             .lock()
@@ -1939,6 +1993,7 @@ impl Daemon {
             // A task that already has an account keeps it: provider sessions do not move.
             resume_on,
             adapters,
+            prefer: agent.preferred,
             pin: agent.account,
             allowed: agent.accounts,
             policy: self.llm_policy_for(t.project),
@@ -2203,8 +2258,6 @@ impl Daemon {
             // A project whose last post-land run was red admits nothing new but the fix (an
             // urgent task); tasks already started go on (#1673).
             .filter(|t| self.post_land_admission_hold(t).is_none())
-            // MASON's own tasks wait while its nightly full test is red; urgent fixes go (#2425).
-            .filter(|t| crate::selfguard::nightly_hold_of(self, t, now_ms()).is_none())
             // A project whose agent cannot be started claims nothing (s1287).
             .filter(|t| !crate::agentbin::holds_claims(self, t.project))
             // A project whose check queue is long starts nothing new (s256).
@@ -2708,7 +2761,10 @@ pub(crate) fn window_label(
     late: Duration,
     now: Instant,
 ) -> &'static str {
-    if mark.thread == me && now.saturating_duration_since(mark.at) <= late + Duration::from_millis(50)
+    // `none` is the mark a daemon starts with: it names no work.
+    if mark.label != "none"
+        && mark.thread == me
+        && now.saturating_duration_since(mark.at) <= late + Duration::from_millis(50)
     {
         mark.label
     } else {

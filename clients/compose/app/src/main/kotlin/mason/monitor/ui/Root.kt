@@ -1,6 +1,9 @@
 // SPDX-License-Identifier: GPL-3.0-or-later
 package mason.monitor.ui
 
+import androidx.compose.animation.AnimatedVisibility
+import androidx.compose.animation.expandHorizontally
+import androidx.compose.animation.shrinkHorizontally
 import androidx.compose.foundation.Image
 import androidx.compose.foundation.background
 import androidx.compose.ui.layout.ContentScale
@@ -47,7 +50,7 @@ fun RootView(model: MonitorModel, dark: Boolean = isSystemInDarkTheme()) {
                 val factor = MonitorModel.sidebarFactor(model.textScale)
                 val width = MonitorModel.fit(model.panelWidth(model.textScale), maxWidth.value.toDouble(), model.textScale)
                 Row(Modifier.fillMaxSize()) {
-                    if (!model.sidebarHidden) {
+                    SlidingSidebar(!model.sidebarHidden) {
                         SidebarPane(model, width.dp)
                         SidebarHandle(model, factor)
                     }
@@ -56,7 +59,28 @@ fun RootView(model: MonitorModel, dark: Boolean = isSystemInDarkTheme()) {
             }
         }
         model.addProject?.let { AddProjectDialog(model, it) }
+        // Once for the window: a task's Land now is pressed on pages that have no host of their own.
+        LandNowHost(model)
+        ExpressHost(model)
     }
+}
+
+/**
+ * The sidebar and its handle, sliding in and out from the leading edge. The content keeps its
+ * width while it slides, so its text does not rewrap; a hidden one is not composed at all.
+ */
+@Composable
+private fun SlidingSidebar(shown: Boolean, content: @Composable RowScope.() -> Unit) {
+    val motion = LocalMotion.current
+    if (motion.normal == 0) {
+        if (shown) Row(Modifier.fillMaxHeight(), content = content)
+        return
+    }
+    AnimatedVisibility(
+        shown,
+        enter = expandHorizontally(motion.normalSpec(), expandFrom = Alignment.End),
+        exit = shrinkHorizontally(motion.normalSpec(), shrinkTowards = Alignment.End),
+    ) { Row(Modifier.fillMaxHeight(), content = content) }
 }
 
 /** What the start view says, from the connection alone (never an estimate of progress). */

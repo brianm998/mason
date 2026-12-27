@@ -5,6 +5,7 @@
 //! #2089: a daemon killed in the middle of the split of a red batch goes on with the same batch
 //! when it is started again: the batch is not abandoned, no subset that had a verdict runs
 //! again, and the culprit goes back while the other task lands, as without the restart.
+//! #3898: the same when the green task had already landed early: it is not waited for.
 
 use crate::support;
 use mason_store::Store;
@@ -53,8 +54,9 @@ fn state_of(s: &Scratch, id: u64) -> Value {
         .unwrap_or(Value::Null)
 }
 
-#[test]
-fn a_red_batch_killed_mid_split_is_reopened_and_no_subset_with_a_verdict_runs_again() {
+/// A scratch project whose red batch of two is running in a daemon killed at `crash` and then
+/// started again. The returned values keep the world and the second daemon alive.
+fn killed_and_restarted(crash: &str) -> (tempfile::TempDir, Scratch, Masond) {
     let marker = tempfile::Builder::new()
         .prefix("mason-2089-")
         .tempdir()
@@ -83,7 +85,7 @@ fn a_red_batch_killed_mid_split_is_reopened_and_no_subset_with_a_verdict_runs_ag
         "setup",
     );
     sh(&s.repo, &["fetch", "-q", "origin"]);
-    let mut first = s.masond(&[], &[("MASON_CRASH_AT", "batch_split_verdict@1")]);
+    let mut first = s.masond(&[], &[("MASON_CRASH_AT", crash)]);
     let started = Instant::now();
     while started.elapsed() < Duration::from_secs(60)
         && first.child.try_wait().ok().flatten().is_none()
@@ -107,8 +109,6 @@ fn a_red_batch_killed_mid_split_is_reopened_and_no_subset_with_a_verdict_runs_ag
         assert!(Instant::now() < end, "the injected crash never happened");
         std::thread::sleep(Duration::from_millis(50));
     }
-    let _marker = &marker;
-    let _first = first;
     let mut second = s.masond(&[], &[]);
     let started = Instant::now();
     while !s.mason(&["status", "--json"]).status.success() {
@@ -126,6 +126,12 @@ fn a_red_batch_killed_mid_split_is_reopened_and_no_subset_with_a_verdict_runs_ag
     for t in ["one", "two"].iter().skip(have) {
         s.mason_ok(&["task", "add", t, "--body", "Do it.", "--explored"]);
     }
+    (marker, s, second)
+}
+
+#[test]
+fn a_red_batch_killed_mid_split_is_reopened_and_no_subset_with_a_verdict_runs_again() {
+    let (_marker, s, second) = killed_and_restarted("batch_split_verdict@1");
     // The red task goes back to development; the other lands.
     let end = Instant::now() + Duration::from_secs(450);
     loop {
@@ -190,4 +196,49 @@ fn a_red_batch_killed_mid_split_is_reopened_and_no_subset_with_a_verdict_runs_ag
         assert!(!seen.contains(&k), "a subset ran twice: {rows:?}");
         seen.push(k);
     }
+}
+
+#[test]
+fn a_red_batch_that_landed_a_half_early_is_reopened_for_the_rest() {
+    let (_marker, s, second) = killed_and_restarted("batch_landed_early@1");
+    let open = || Store::open(s.data_dir.join("store.db")).unwrap();
+    // The batch that was killed, and what it had landed by then.
+    let first = |store: &Store| {
+        let all = store.batches(None, 50).unwrap();
+        all.into_iter().min_by_key(|b| b.id).unwrap()
+    };
+    let end = Instant::now() + Duration::from_secs(450);
+    let b = loop {
+        let b = first(&open());
+        if b.finished_at.is_some() {
+            break b;
+        }
+        assert!(Instant::now() < end, "the batch never ended: {b:?}");
+        std::thread::sleep(Duration::from_millis(100));
+    };
+    drop(second);
+    kill_hosts(&s.data_dir);
+    assert_eq!(b.phase, "landed", "{b:?}");
+    assert!(b.note.contains("reopened after a restart"), "{b:?}");
+    assert!(b.note.contains("landed early"), "{b:?}");
+    assert!(!b.note.contains("did not rejoin"), "{b:?}");
+    let landed: Vec<&str> = b.landed.split(',').filter(|x| !x.is_empty()).collect();
+    let parked: Vec<&str> = b.parked.split(',').filter(|x| !x.is_empty()).collect();
+    assert_eq!((landed.len(), parked.len()), (1, 1), "{b:?}");
+    assert_ne!(landed, parked, "{b:?}");
+    // The landed task is on the base exactly once.
+    sh(&s.repo, &["fetch", "-q", "origin"]);
+    let added = sh(
+        &s.repo,
+        &[
+            "log",
+            "--no-merges",
+            "--full-history",
+            "--format=%H",
+            "origin/main",
+            "--",
+            "file-*.txt",
+        ],
+    );
+    assert_eq!(added.lines().count(), 1, "{added}");
 }

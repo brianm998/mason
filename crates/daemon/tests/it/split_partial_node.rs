@@ -5,9 +5,13 @@
 //! The node and GitHub are fakes; `execute_split` itself is covered by the `hand_over` unit test.
 //! No duration is asserted.
 
-use mason_daemon::node_split::{plan, run_planned, Open, SplitRun};
-use mason_daemon::remote::{Fail, Finished, Outcome, Part};
+use mason_daemon::node_split::{
+    merge_hosts, only_time_ran_out, plan, run_node_alone, run_planned, split, Budget, HostRun,
+    Open, SplitRun,
+};
+use mason_daemon::remote::{spec_for, Fail, Finished, Outcome, Part, RunSpec};
 use std::sync::Mutex;
+use std::time::Duration;
 
 fn finished(shards: &[u32], red: &[u32]) -> Finished {
     Finished {
@@ -102,4 +106,90 @@ fn an_environmental_node_failure_with_nothing_finished_is_still_the_checks() {
         None,
     );
     assert!(matches!(r, Err(Fail::Environmental(_))));
+}
+
+/// With no GitHub, a one-slot share cut after shard 5 of 8 runs shards 6 to 8 as a new node job.
+/// The cut is the fake node's answer, not elapsed time.
+#[test]
+fn a_cut_one_slot_share_without_github_takes_a_new_node_job() {
+    const SC: &str = "python3 -I scripts/test-shard.py -- cargo test";
+    let rs = spec_for(
+        "p",
+        "t1-check",
+        None,
+        "cargo test",
+        Duration::from_secs(600),
+        &[],
+        "node",
+        "tree",
+    );
+    let all = split(&rs, 8, SC, vec![], false);
+    let calls = Mutex::new(vec![]);
+    let budget = Budget::new(Duration::from_secs(600));
+    let r = run_node_alone(
+        "node n1",
+        &all,
+        1,
+        8,
+        SC,
+        &budget,
+        &|js: &[RunSpec], _w: usize| {
+            let shards = js[0].only.clone();
+            calls.lock().unwrap().push(shards.clone());
+            let cut = shards.len() == 8;
+            let mut o = String::from("mason-share: tests start\n");
+            for n in shards.iter().filter(|n| !cut || **n <= 5) {
+                let c = i32::from(*n == 2);
+                if c == 1 {
+                    o.push_str("mason-share: shard 2 begin\ntest in_two ... FAILED\n");
+                } else {
+                    o.push_str(&format!("mason-share: shard {n} begin\n"));
+                }
+                o.push_str(&format!("mason-share: shard {n} end {c}\n"));
+            }
+            let mut f = finished(&[], &[]);
+            f.parts = vec![];
+            f.output = o;
+            f.code = 1;
+            f.timed_out = cut;
+            Ok(SplitRun {
+                outcome: Outcome::Done(f),
+                unstarted: vec![],
+            })
+        },
+    )
+    .unwrap();
+    assert_eq!(
+        calls.into_inner().unwrap(),
+        vec![(1..=8).collect::<Vec<u32>>(), vec![6, 7, 8]]
+    );
+    let Outcome::Done(f) = r.outcome else {
+        panic!("a result")
+    };
+    let order: Vec<u32> = f.parts.iter().map(|p| p.shard).collect();
+    assert_eq!(order, (1..=8).collect::<Vec<u32>>());
+    assert!(!f.timed_out);
+    assert!(f.missing.is_empty());
+    assert_ne!(f.code, 0, "the red in shard 2 stays red");
+    assert!(f.output.contains("in_two"), "{}", f.output);
+}
+
+#[test]
+fn shards_that_never_ran_are_no_result_only_when_nothing_failed() {
+    let merged = |red: &[u32]| {
+        merge_hosts(
+            vec![HostRun {
+                host: "node n1".into(),
+                shards: vec![1, 2],
+                f: finished(&[1, 2], red),
+            }],
+            &[3, 4],
+        )
+    };
+    let green = merged(&[]);
+    assert!(green.timed_out);
+    assert_eq!(green.missing, vec![3, 4]);
+    assert!(only_time_ran_out(&green.output), "{}", green.output);
+    let red = merged(&[2]);
+    assert!(!only_time_ran_out(&red.output), "{}", red.output);
 }

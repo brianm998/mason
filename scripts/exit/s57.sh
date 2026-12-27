@@ -21,6 +21,10 @@ stop_daemon() {
 }
 cleanup() { stop_daemon; rm -rf "$root"; }
 trap cleanup EXIT
+# The daemon reads the account's model catalogue from CODEX_HOME (else ~/.codex) and picks a
+# model from it, which adds the -m these lines must not carry. An empty one: no catalogue, as on CI.
+export CODEX_HOME="$root/codex-home"
+mkdir -p "$CODEX_HOME"
 cargo build -q --features mason-daemon/test-config --workspace --bins
 bin=target/debug
 owner=${USER:-owner}
@@ -94,7 +98,10 @@ mkproj() {  # ID PROVIDER EXPLORE-TIER [EXTRA project-file text]
 JSON
   local bins script
   if [ "$provider" = codex ]; then
-    bins="codex_bin = \"$PWD/$bin/fake-codex\""; script=FAKE_CODEX_SCRIPT
+    # `provider` only names the default (decision 2955): the accounts' order would still send the
+    # task to claude, so a codex project denies it.
+    bins="codex_bin = \"$PWD/$bin/fake-codex\"
+agents_deny = [\"claude\"]"; script=FAKE_CODEX_SCRIPT
   else
     bins="claude_bin = \"$PWD/$bin/fake-claude\""; script=FAKE_CLAUDE_SCRIPT
   fi
@@ -112,7 +119,7 @@ TOML
 }
 
 launch_daemon() {
-  "$bin/masond" --data-dir "$root/d" --config-dir "$cdir" --heartbeat-ms 100 --sweep-ms 3600000 --owner "$owner" 2>>"$root/masond.log" &
+  "$bin/masond" --port 0 --data-dir "$root/d" --config-dir "$cdir" --heartbeat-ms 100 --sweep-ms 3600000 --owner "$owner" 2>>"$root/masond.log" &
   daemon=$!
   until m status >/dev/null 2>&1; do kill -0 "$daemon" || { cat "$root/masond.log" >&2; exit 1; }; sleep 0.1; done
 }
@@ -160,9 +167,9 @@ has "$(develop_line cl)" "--model sonnet --effort high"
 echo "   claude: light at low is haiku with no effort flag; deep at high is sonnet at high"
 run_task cx
 show codex cx
-lacks "$(explore_line cx)" " -m "; has "$(explore_line cx)" 'model_reasoning_effort="minimal"'
+lacks "$(explore_line cx)" " -m "; has "$(explore_line cx)" 'model_reasoning_effort="low"'
 lacks "$(develop_line cx)" " -m "; has "$(develop_line cx)" 'model_reasoning_effort="high"'
-echo "   codex: no -m flag (its CLI's default model); light at low is minimal, deep at high is high"
+echo "   codex: no -m flag (its CLI's default model); light at low is low, deep at high is high"
 run_task fa
 show "agent=fast" fa
 has "$(explore_line fa)" "--model haiku"

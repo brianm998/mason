@@ -31,6 +31,11 @@ pub(crate) fn fixture(actions: Value, lint: bool, suite_times_out: bool) -> W {
 
 /// `fixture`, with `extra` landing.toml keys added at the top level.
 pub(crate) fn fixture_with(actions: Value, lint: bool, suite_times_out: bool, extra: &str) -> W {
+    fixture_of(actions, lint, suite_times_out, extra, false)
+}
+
+/// `rerun`: the integration suite can run named tests.
+fn fixture_of(actions: Value, lint: bool, suite_times_out: bool, extra: &str, rerun: bool) -> W {
     let scratch = Scratch::new("true", json!({"turns": [actions]}));
     scratch.write_project("scratch", "true", "");
     let mut definition = String::from(
@@ -71,6 +76,13 @@ level = "landing"
     );
     if !suite_times_out {
         definition = definition.replace("timeout = \"4s\"\n", "");
+    }
+    if rerun {
+        definition = definition.replacen(
+            "[suite.integration]\n",
+            "[suite.integration]\nrerun = \"sh checks.sh {tests}\"\n",
+            1,
+        );
     }
     let mut landing = String::from(
         r#"
@@ -161,24 +173,72 @@ pub(crate) fn both_landed(w: &W, a: TaskId, b: TaskId) {
 }
 
 #[test]
+fn a_fix_session_can_run_the_failing_test() {
+    let call = json!({"call": {"tool": "run_check",
+        "args": {"name": "tests", "suite": "integration", "tests": ["batch"]}}});
+    // The session commits its repair only when its context named the failing test and its error.
+    let repair = "printf '%s' \"$FAKE_PROMPT\" | grep -qF 'integration::batch failed with:' \
+                  && echo repaired > repair";
+    let mut turn = vec![call.clone(), json!({"sh": repair}), call];
+    turn.extend(
+        agent("test -f repair")
+            .as_array()
+            .unwrap()
+            .iter()
+            .cloned(),
+    );
+    let w = fixture_of(Value::Array(turn), false, false, "", true);
+    let (a, b) = pair(&w, "left");
+    both_landed(&w, a, b);
+    let logs = w.s.data_dir.join("t").join("batches").join("1");
+    let mut answers: Vec<_> = std::fs::read_dir(&logs)
+        .unwrap()
+        .map(|e| e.unwrap().path())
+        .filter(|p| p.extension().is_some_and(|e| e == "answer"))
+        .collect();
+    answers.sort();
+    let answers: Vec<String> = answers
+        .iter()
+        .map(|p| std::fs::read_to_string(p).unwrap())
+        .collect();
+    assert_eq!(answers.len(), 2, "{answers:?}");
+    // Before the repair the test is red, after it (not yet committed) green, each with the
+    // run's own output.
+    assert!(
+        answers[0].starts_with("FAILED") && answers[0].contains("not ok 1 - batch"),
+        "{answers:?}"
+    );
+    assert!(
+        answers[1].starts_with("PASSED") && answers[1].contains("ok 1 - batch"),
+        "{answers:?}"
+    );
+}
+
+#[test]
 fn union_lands_with_one_fix_commit_and_no_split() {
     let w = fixture(agent("echo repaired > repair"), false, false);
     let (a, b) = pair(&w, "left");
     both_landed(&w, a, b);
 }
 
-#[test]
-fn weakening_the_test_in_a_red_union_is_refused_and_splits() {
-    let w = fixture(agent("git rm tests/batch.rs"), false, false);
-    pair(&w, "left");
+/// A repair the gate refuses ends the hunt (#3555): nothing is split, both members go back.
+fn refused_ends_the_hunt(edit: &str, why: &str) {
+    let w = fixture(agent(edit), false, false);
+    let (a, b) = pair(&w, "left");
     wait_for("the refused batch to finish", 180, || {
-        !outcomes(&w).is_empty() && batch(&w).finished_at.is_some()
+        w.sent_back(a).is_some() && w.sent_back(b).is_some() && batch(&w).finished_at.is_some()
     });
     let row = batch(&w);
+    assert_eq!(outcomes(&w).len(), 1);
     assert_eq!(outcomes(&w)[0]["outcome"], "refused by gate");
-    assert!(row.note.contains("removed"), "{}", row.note);
-    assert!(!w.d.store.batch_splits(row.id).unwrap().is_empty());
-    assert!(w.on_main("tests/batch.rs"));
+    assert!(row.note.contains(why), "{}", row.note);
+    assert!(w.d.store.batch_splits(row.id).unwrap().is_empty());
+    assert!(w.on_main("tests/batch.rs") && !w.on_main("repair"));
+}
+
+#[test]
+fn weakening_the_test_in_a_red_union_is_refused_and_ends_the_hunt() {
+    refused_ends_the_hunt("git rm tests/batch.rs", "removed");
 }
 
 fn check_fallback(edit: &str, outcome: &str, why: &str) {
@@ -199,9 +259,8 @@ fn check_fallback(edit: &str, outcome: &str, why: &str) {
 
 #[test]
 fn even_a_green_fix_cannot_touch_protected_paths() {
-    check_fallback(
+    refused_ends_the_hunt(
         "echo repaired > repair && echo '# comment' >> .mason/mason.toml",
-        "refused by gate",
         "protected path .mason/mason.toml",
     );
 }

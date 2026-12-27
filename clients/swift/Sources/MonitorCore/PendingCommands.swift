@@ -96,6 +96,8 @@ public struct PendingCommand: Equatable, Sendable {
         case "set_routing", "set_policy", "set_limit", "set_gate", "save_settings", "save_remote", "save_review", "save_notify":
             return ("Saving…", "Saved")
         case "revoke_device": return ("Revoking…", "Revoked")
+        case "set_tier_model": return ("Saving model…", "Model saved")
+        case "set_provider_label": return ("Saving name…", "Name saved")
         case "add_task": return ("Filing…", "Filed")
         case "answer": return ("Sending answer…", "Answer sent")
         case "pair_code": return ("Making code…", "Code made")
@@ -122,6 +124,9 @@ public struct PendingCommand: Equatable, Sendable {
         case .pause(let x)?: return NamedTarget(action: "pause", kind: "work", name: x.project)
         case .resume(let x)?: return NamedTarget(action: "resume", kind: "work", name: x.project)
         case .setLimit(let x)?: return NamedTarget(action: "set_limit", kind: "limit", name: x.resource)
+        case .setTierModel(let x)?:
+            return NamedTarget(action: "set_tier_model", kind: "tier-model", name: MonitorModel.tierCellName(adapter: x.adapter, tier: x.tier, level: x.level))
+        case .setProviderLabel(let x)?: return NamedTarget(action: "set_provider_label", kind: "provider-label", name: x.name)
         case .setGate(let x)?: return NamedTarget(action: "set_gate", kind: "gate", name: x.name)
         case .payDebt(let x)?: return NamedTarget(action: "pay_debt", kind: "debt", name: String(x.debt))
         case .waiveDebt(let x)?: return NamedTarget(action: "waive_debt", kind: "debt", name: String(x.debt))

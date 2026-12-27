@@ -53,7 +53,8 @@
 //!
 //! - `runs-floor-fault`: `drop:N` (or `drop:*`) closes the connection without an answer for the
 //!   next N reads of a ref's runs (`GET .../actions/runs?branch=B`), so curl says "Empty reply
-//!   from server"; `status:CODE` answers them with that HTTP status.
+//!   from server"; `status:CODE` answers them with that HTTP status; `ratelimit:N` (or
+//!   `ratelimit:*`) answers the next N with GitHub's rate limit (403, `retry-after: 1`).
 //!
 //! A comment is appended to `comments.log`; closing an issue (`PATCH`) marks it
 //! closed in `issues.json`. Every request is appended to `requests.log`.
@@ -205,6 +206,7 @@ fn reply(out: &mut impl Write, status: &str, headers: &[(&str, String)], body: &
 enum Fault {
     Drop,
     Status(u16),
+    RateLimit,
 }
 
 /// What `runs-floor-fault` makes of this read; a counted drop uses itself up.
@@ -215,17 +217,20 @@ fn fault(dir: &Path) -> Option<Fault> {
     if let Some(c) = text.strip_prefix("status:") {
         return c.parse().ok().map(Fault::Status);
     }
-    match text.strip_prefix("drop:")? {
-        "*" => Some(Fault::Drop),
-        n => {
-            let n: u32 = n.parse().ok()?;
-            if n == 0 {
-                return None;
-            }
-            let _ = std::fs::write(&file, format!("drop:{}", n - 1));
-            Some(Fault::Drop)
+    let (kind, count) = text.split_once(':')?;
+    let met = match kind {
+        "drop" => Fault::Drop,
+        "ratelimit" => Fault::RateLimit,
+        _ => return None,
+    };
+    if count != "*" {
+        let n: u32 = count.parse().ok()?;
+        if n == 0 {
+            return None;
         }
+        let _ = std::fs::write(&file, format!("{kind}:{}", n - 1));
     }
+    Some(met)
 }
 
 fn serve(dir: &Path, stream: std::net::TcpStream) {
@@ -354,7 +359,8 @@ fn serve(dir: &Path, stream: std::net::TcpStream) {
             reply(&mut out, "200 OK", &[], "{}");
         }
         // `runs-floor-fault`: `drop:N` closes the connection without an answer for the next N
-        // reads of a ref's runs (`drop:*`: every one), `status:CODE` answers them with CODE.
+        // reads of a ref's runs (`drop:*`: every one), `status:CODE` answers them with CODE,
+        // `ratelimit:N` answers the next N as a used-up API quota.
         ("GET", ["repos", _, _, "actions", "runs"])
             if target.contains("branch=") && dir.join("runs-floor-fault").exists() =>
         {
@@ -365,6 +371,15 @@ fn serve(dir: &Path, stream: std::net::TcpStream) {
                     &format!("{c} Error"),
                     &[],
                     "{\"message\":\"recorded error\"}",
+                ),
+                Some(Fault::RateLimit) => reply(
+                    &mut out,
+                    "403 Forbidden",
+                    &[
+                        ("retry-after", "1".to_string()),
+                        ("x-ratelimit-remaining", "0".to_string()),
+                    ],
+                    "{\"message\":\"API rate limit exceeded\"}",
                 ),
                 None => reply(&mut out, "200 OK", &[], "{\"workflow_runs\":[]}"),
             }

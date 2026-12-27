@@ -21,10 +21,11 @@ cleanup() {
 }
 trap cleanup EXIT
 echo "== 1. the tests of the rules, the record and the decision"
-cargo test -q -p mason-core --lib -- full_test::
-cargo test -q -p mason-store --test store -- full_test_rows
-cargo test -q -p mason-daemon --test it -- ci_schedule::the_record ci_schedule::a_red_full ci_schedule::a_project_with_only
-cargo build -q --features mason-daemon/test-config --workspace --bins
+[ -n "${MASON_TESTS_ALREADY_RAN:-}" ] || cargo test -q -p mason-core --lib -- full_test::
+[ -n "${MASON_TESTS_ALREADY_RAN:-}" ] || cargo test -q -p mason-store --test store -- full_test_rows
+[ -n "${MASON_TESTS_ALREADY_RAN:-}" ] || cargo test -q -p mason-daemon --test it -- ci_schedule::the_record ci_schedule::a_red_full ci_schedule::a_project_with_only
+. scripts/lib/e2e.sh
+e2e_build --features mason-daemon/test-config --workspace --bins
 bin=target/debug
 owner=${USER:-owner}
 m() { "$bin/mason" --data-dir "$root/d" --config-dir "$root/c" "$@"; }
@@ -113,13 +114,13 @@ m schedule list | grep -qE 'next: (when )?quiet for' || fail "no next trigger"
 echo "== 3. a manual run starts one (same rule), and the list shows it running"
 said=$(m schedule run proj/full)
 echo "   $said"
-case "$said" in dispatched\ full.yml\ on\ main*"(manual)"*) ;; *) fail "not dispatched: $said" ;; esac
+grep -q '^proj/full finished after [^:]*: dispatched full\.yml on main (manual)' <<<"$said" || fail "not dispatched: $said"
 m schedule list | grep -q 'running now: ' || fail "the list does not show the full test running"
 m schedule list | grep 'last full test' | sed 's/^/   /'
 
 echo "== 4. a second manual run does not start another: the running one is followed"
 said=$(m schedule run proj/full)
 echo "   $said"
-case "$said" in dispatched*) fail "started a second: $said" ;; esac
+grep -q '^proj/full finished after [^:]*: following run 77' <<<"$said" || fail "started a second: $said"
 [ "$(wc -l < "$root/gh/dispatch.log" | tr -d ' ')" = 1 ] || fail "dispatched twice"
 echo "ok: the record shows, one rule decides, a running full test is not started twice"

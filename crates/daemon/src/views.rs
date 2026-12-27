@@ -153,8 +153,6 @@ struct Bulk {
     tracker: std::sync::Mutex<
         std::collections::HashMap<String, std::sync::Arc<crate::blockers::TrackerRead>>,
     >,
-    /// The nightly hold's reads, by project.
-    nightly: crate::selfguard::NightlyCache,
 }
 
 type LogCache = std::collections::HashMap<u64, (Vec<crate::http::LogStamp>, String)>;
@@ -352,11 +350,6 @@ impl<'a> Ctx<'a> {
     pub fn per_row(mut self) -> Self {
         self.bulk.off = true;
         self
-    }
-
-    /// The nightly hold's store reads, when this build shares them.
-    fn nightly(&self) -> Option<&crate::selfguard::NightlyCache> {
-        (!self.bulk.off).then_some(&self.bulk.nightly)
     }
 
     /// `store.diagnoses(Some(task))`.
@@ -857,7 +850,7 @@ impl<'a> Ctx<'a> {
             );
         }
         if matches!(t.activity, Activity::Waiting(WaitReason::Slot)) {
-            return match self.d.queued_wait_in(self.w, t, self.nightly()) {
+            return match self.d.queued_wait(self.w, t) {
                 Some((s, Some(other))) => (s, Some(other), "landing"),
                 // Admitted past the freeze is not a wait (#2978).
                 Some((s, None)) if s == crate::inflight::FREEZE_ADMIT => (s, None, ""),
@@ -987,7 +980,7 @@ impl<'a> Ctx<'a> {
         let active_github = self.active_github(t);
         let mut activity = self
             .d
-            .queued_wait_text_in(self.w, t, self.nightly())
+            .queued_wait_text(self.w, t)
             .unwrap_or_else(|| crate::http::activity_text(&t.activity));
         if t.state == State::Landing {
             if let Some((mark, state, left)) = crate::landing::force_status(self.d, t.id, self.now)
@@ -1266,6 +1259,16 @@ impl<'a> Ctx<'a> {
             if agent_bin.is_some() {
                 b.level = "action".into();
             }
+            if a.kind == crate::releases::alerts::KIND {
+                // The banner opens the build; its line is the text and the rest the detail.
+                if let Some(t) = crate::releases::alerts::target_of_key(&a.key) {
+                    b.target = t;
+                }
+                if let Some((line, rest)) = a.text.split_once('\n') {
+                    b.text = line.into();
+                    b.detail = format!("{line}. {rest}");
+                }
+            }
             if let Some((np, nn)) = notice {
                 let ans = crate::notices::answer(self.d, np, nn).unwrap_or_default();
                 b.level = "action".into();
@@ -1498,6 +1501,7 @@ impl<'a> Ctx<'a> {
             }
             one_line(b);
         }
+        sink_routine(&mut banners);
         HeaderView {
             project: project.to_string(),
             known_red,
@@ -2465,6 +2469,9 @@ impl<'a> Ctx<'a> {
                 max_size: cfg.as_ref().map_or(0, |c| c.max_size as u32),
                 window_s: cfg.as_ref().map_or(0, |c| c.window.as_secs()),
                 parallel: cfg.as_ref().map_or(0, |c| c.parallel as u32),
+                develop_red: crate::known_red_view::develop_red(self.d, self.w, *pid)
+                    .map(|r| r.line())
+                    .unwrap_or_default(),
                 ..Default::default()
             });
             modes.push(match cfg {
@@ -3013,6 +3020,9 @@ impl<'a> Ctx<'a> {
                 }
             }
             let mut position = 0;
+            // A red batch left the line: no queued task is behind it.
+            let red = self.d.landing().red_batches(*pid);
+            let holding: Vec<_> = live.iter().filter(|b| !red.contains(&b.id)).collect();
             let waits = crate::landing::queue_waits(self.d, *pid);
             let graph = crate::landing::conflict_graph(self.d, *pid, cfg.as_ref(), true);
             for id in self.d.landing().queued(*pid) {
@@ -3039,10 +3049,10 @@ impl<'a> Ctx<'a> {
                                 queued_why(
                                     frozen,
                                     false,
-                                    live.len(),
+                                    holding.len(),
                                     cfg.as_ref().map(|c| (c.parallel, c.window.as_secs())),
                                 ),
-                                live.last().and_then(|b| self.ahead_why(b)),
+                                holding.last().and_then(|b| self.ahead_why(b)),
                             ),
                             frozen.is_some(),
                             position,
@@ -3418,7 +3428,14 @@ impl<'a> Ctx<'a> {
                 duration_ms: phases.get(i + 1).map_or(end, |n| n.at).saturating_sub(p.at),
             })
             .collect();
-        let red_tests = crate::batch_red_tests::read(&self.d.store, id);
+        let mut red_tests = crate::batch_red_tests::read(&self.d.store, id);
+        crate::known_red_view::annotate(
+            self.d,
+            &b.project,
+            id,
+            b.finished_at.is_none(),
+            &mut red_tests,
+        );
         let rows = self.d.store.batch_splits(id).unwrap_or_default();
         let frozen = self
             .d
@@ -3788,7 +3805,7 @@ impl<'a> Ctx<'a> {
                     Some(project)
                 };
                 let snaps = self.d.release_accounts();
-                Body::Releases(match one {
+                let mut view = match one {
                     Some(p) => {
                         crate::releases::view::project_releases(self.w, p, snaps.get(p), || {
                             crate::release_setup::open_progress(self.d, self.w, p).map(|o| o.1)
@@ -3810,7 +3827,10 @@ impl<'a> Ctx<'a> {
                             |n| crate::release_setup::open_progress(self.d, self.w, n).map(|o| o.1),
                         )
                     }
-                })
+                };
+                let warnings = self.d.release_cmds.lost.warnings(self.w);
+                crate::releases::view::add_warnings(&mut view, self.w, &warnings);
+                Body::Releases(view)
             }
             ViewKind::Release => {
                 let snap = self
@@ -3916,7 +3936,9 @@ fn one_line(b: &mut Banner) {
 pub fn banner_level(kind: &str) -> &'static str {
     match kind {
         "push_auth" | "git_credentials" | "pair_request" | "health" | "definition"
-        | "credentials" | "provider_budget" | "provider_hold" | "recovery_handoff" => "action",
+        | "credentials" | "provider_budget" | "provider_hold" | "recovery_handoff" | "release" => {
+            "action"
+        }
         "provider_limit"
         | "provider_outage"
         | "provider_overage"
@@ -3926,6 +3948,12 @@ pub fn banner_level(kind: &str) -> &'static str {
         | "review" => "info",
         _ => "warning",
     }
+}
+
+/// The bar shows few rows: routine ones (long waits, debts, a ready project) go after the rest,
+/// so a release failure is never under them. The order is otherwise kept.
+fn sink_routine(banners: &mut [Banner]) {
+    banners.sort_by_key(|b| matches!(b.kind.as_str(), "long_wait" | "debt" | "project_ready"));
 }
 
 /// The last 40 log lines of a task, kept with the logs' signature (each
@@ -5943,6 +5971,7 @@ mod banner_level_tests {
             ("credentials", "action"),
             ("provider_budget", "action"),
             ("provider_hold", "action"),
+            ("release", "action"),
             ("landing_frozen", "warning"),
             ("paused", "warning"),
             ("ci_watch", "warning"),
@@ -5959,6 +5988,20 @@ mod banner_level_tests {
         for (kind, level) in table {
             assert_eq!(banner_level(kind), level, "{kind}");
         }
+    }
+
+    #[test]
+    fn a_release_banner_is_above_the_routine_rows() {
+        let mut b: Vec<Banner> = ["long_wait", "paused", "debt", "project_ready", "release"]
+            .iter()
+            .map(|k| Banner {
+                kind: (*k).into(),
+                ..Default::default()
+            })
+            .collect();
+        sink_routine(&mut b);
+        let got: Vec<&str> = b.iter().map(|b| b.kind.as_str()).collect();
+        assert_eq!(got, ["paused", "release", "long_wait", "debt", "project_ready"]);
     }
 
     #[test]

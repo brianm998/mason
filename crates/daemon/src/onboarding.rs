@@ -220,6 +220,12 @@ pub fn apply(d: &std::sync::Arc<Daemon>, body: &Value) -> Result<Applied, Refusa
         Ok((_, new)) => (new, None),
         Err(e) => (false, Some(e)),
     };
+    let mut warnings = applied.warnings.clone();
+    warnings.extend(
+        d.project_id_by_name(&applied.id)
+            .and_then(|pid| d.project(pid))
+            .and_then(|p| p.sandbox_off_notice()),
+    );
     let mut out = json!({
         "id": applied.id,
         "registered": registered,
@@ -229,7 +235,7 @@ pub fn apply(d: &std::sync::Arc<Daemon>, body: &Value) -> Result<Applied, Refusa
         "kind": applied.kind,
         "report": applied.report,
         "notes": applied.notes,
-        "warnings": applied.warnings,
+        "warnings": warnings,
         "progress": progress,
     });
     if let Some(e) = error {

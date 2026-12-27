@@ -180,12 +180,14 @@ fn on_path(name: &str) -> Option<PathBuf> {
 const SHORT_HOST_ID: &str = "t999999r999999-99";
 
 /// A long step host id: a check's build, run again on a fresh host. Suite names are the
-/// project's own, so longer ids are possible.
+/// project's own, so longer ids are possible; their socket is no longer than this one's.
 const LONG_HOST_ID: &str = "t999999r999999-check-cargo-workspace-build99-host1";
 
 /// The socket path of the step host `id` under `data_dir`.
 fn host_socket_len(data_dir: &Path, id: &str) -> usize {
-    data_dir.join("h").join(id).join("sock").as_os_str().len()
+    mason_step_host::host::sock_path(&data_dir.join("h").join(id))
+        .as_os_str()
+        .len()
 }
 
 /// Which volume `store.db` is on, and a note when it shares the data directory's external disk.
@@ -211,17 +213,14 @@ fn check_store_volume(data_dir: &Path, config_dir: &Path, out: &mut Vec<Finding>
     }
 }
 
-/// Whether step host sockets fit under `data_dir`: a failure when not even a short id
-/// does, a warning when a long one does not.
+/// Whether step host sockets fit under `data_dir`. A long id's socket has a short fixed name
+/// ([`mason_step_host::host::sock_path`]), so where a short id fits a long one does too.
 fn check_sockets(data_dir: &Path, out: &mut Vec<Finding>) {
     use mason_step_host::host::MAX_SOCK_PATH as MAX;
     let short = host_socket_len(data_dir, SHORT_HOST_ID);
     let long = host_socket_len(data_dir, LONG_HOST_ID);
-    if short > MAX {
-        out.push(fail(format!("the data directory path is too long: step host sockets would need {short} characters, and the limit is {MAX}. Use a shorter --data-dir")));
-    } else if long > MAX {
-        let room = MAX.saturating_sub(long - LONG_HOST_ID.len());
-        out.push(warn(format!("the data directory path is long: a step host whose id is over {room} characters cannot start (its socket path would be over {MAX}), and a check with a long suite name needs {}. Use a shorter --data-dir", LONG_HOST_ID.len())));
+    if short > MAX || long > MAX {
+        out.push(fail(format!("the data directory path is too long: step host sockets would need {} characters, and the limit is {MAX}. Use a shorter --data-dir", short.max(long))));
     } else {
         out.push(ok(format!("socket paths fit ({long} of {MAX} characters)")));
     }
@@ -346,6 +345,11 @@ fn check_tracker(p: &ProjectCfg, status: Option<&serde_json::Value>, out: &mut V
         }
         return;
     };
+    if t.owner_logins.is_empty() {
+        out.push(note(format!(
+            "project {name}: no `owner_logins` under [tracker], so only issues by the tracker token's own account count as yours and every other author is an outsider; if you file issues under another login, add `owner_logins = [\"your-login\"]` to the project file and run `mason project reload --project {name}`"
+        )));
+    }
     let Some(s) = status else {
         out.push(ok(format!(
             "project {name}: tracker {} configured, {}; the poll state is unknown while masond is not running",
@@ -903,6 +907,9 @@ fn check_providers(p: &ProjectCfg, config_dir: &Path, out: &mut Vec<Finding>) {
     for line in p.agents_report() {
         out.push(ok(format!("project {}: agent {line}", p.id)));
     }
+    let (bad, line) = p.sandbox_report(std::env::var_os("PATH").as_deref());
+    let line = format!("project {}: {line}", p.id);
+    out.push(if bad { warn(line) } else { note(line) });
     if !p.skipped_adapters.is_empty() {
         let names: Vec<&str> = p.skipped_adapters.iter().map(|a| a.name()).collect();
         out.push(ok(format!(
@@ -1752,7 +1759,7 @@ mod tests {
             "project p: issues on me/thing are not imported; see docs/self-hosting.md"
         );
         // With a tracker the note is gone and the counts come from the daemon.
-        let tr = "[tracker]\nkind = \"github\"\nrepo = \"me/thing\"\ntoken = \"env:T\"\n";
+        let tr = "[tracker]\nkind = \"github\"\nrepo = \"me/thing\"\ntoken = \"env:T\"\nowner_logins = [\"me\"]\n";
         let st = serde_json::json!({"trackers": [{"project": "p", "state": "polling",
             "last_poll_ms": 1, "imported": 3, "ignored": 2, "unchanged": 1, "waiting_slot": 4}]});
         let mut out = vec![];
@@ -1776,7 +1783,7 @@ mod tests {
         let st = serde_json::json!({"trackers": [{"project": "p", "state": "polling",
             "last_poll_ms": 1, "imported": 0, "ignored": 0, "unchanged": 0, "waiting_slot": 0,
             "candidates": 4, "filtered": 7, "dismissed": 2}]});
-        let head = "[tracker]\nkind = \"github\"\nrepo = \"me/thing\"\ntoken = \"env:T\"\n";
+        let head = "[tracker]\nkind = \"github\"\nrepo = \"me/thing\"\ntoken = \"env:T\"\nowner_logins = [\"me\"]\n";
         let run = |extra: &str| {
             let mut out = vec![];
             check_tracker(
@@ -1809,7 +1816,7 @@ mod tests {
         let d = repo_with(&[("README", "x")]);
         let st = serde_json::json!({"trackers": [{"project": "p", "state": "polling",
             "last_poll_ms": 1, "imported": 0, "ignored": 0, "unchanged": 0, "waiting_slot": 0}]});
-        let head = "[tracker]\nkind = \"github\"\nrepo = \"me/thing\"\ntoken = \"env:T\"\nlabel = \"mason\"\n";
+        let head = "[tracker]\nkind = \"github\"\nrepo = \"me/thing\"\ntoken = \"env:T\"\nlabel = \"mason\"\nowner_logins = [\"me\"]\n";
         let text = |extra: &str| {
             let mut out = vec![];
             check_tracker(
@@ -1855,10 +1862,10 @@ mod tests {
             out.remove(0)
         };
         assert!(matches!(judged("/tmp/x").level, Level::Ok));
-        // Room for a short id, not for a long one.
+        // No room for a long id in its own directory: its socket gets the short name.
         let f = judged(&format!("/tmp/{}", "a".repeat(50)));
-        assert!(matches!(f.level, Level::Warn), "{}", f.text);
-        assert!(f.text.contains("over 37 characters"), "{}", f.text);
+        assert!(matches!(f.level, Level::Ok), "{}", f.text);
+        assert!(f.text.contains("(76 of 100 characters)"), "{}", f.text);
         let f = judged(&format!("/tmp/{}", "a".repeat(90)));
         assert!(matches!(f.level, Level::Fail), "{}", f.text);
     }

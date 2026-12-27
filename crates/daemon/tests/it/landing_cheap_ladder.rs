@@ -184,3 +184,69 @@ fn a_ci_that_never_answers_blames_nobody_and_splits_nothing() {
         .iter()
         .any(|n| n.contains("reproduces it alone")));
 }
+
+/// A CI of two jobs read from the tree: `unit-a` is red over `broke.first`, `unit-b` over
+/// `broke.second`. When `unit-a` is red the run also says `beside_a` of `unit-b` (#3919).
+fn two_job_ci(beside_a: &str) -> W {
+    let toml = ci_toml(4);
+    world_with(
+        &toml,
+        &|s| {
+            let (trigger, _, _) = ci_scripts(s.root.path(), &s.origin);
+            let status = format!(
+                "t='{}/ci-state/'$MASON_RUN/t; \
+                 if [ -n \"$(find $t -name broke.first)\" ]; then echo red; echo unit-a; echo '{beside_a}'; \
+                 elif [ -n \"$(find $t -name broke.second)\" ]; then echo red; echo unit-b; echo 'passed: unit-a'; \
+                 else echo green; fi",
+                s.root.path().display()
+            );
+            format!(
+                "[ci]\nkind = \"command\"\ntrigger = \"{}\"\nstatus = \"{}\"\npoll_s = 1\ntimeout_s = 120\n",
+                q(&trigger),
+                q(&status)
+            )
+        },
+        &[],
+    )
+}
+
+#[test]
+fn a_half_does_not_land_early_while_a_ci_job_of_the_red_round_was_cancelled() {
+    let w = two_job_ci("unproven: unit-b");
+    // The half that is green on `unit-a` holds the task that breaks `unit-b`.
+    let second = w.task("one", &[("x/broke.second", "1")]);
+    let two = w.task("two", &[("x/two.txt", "2")]);
+    let first = w.task("three", &[("x/broke.first", "3")]);
+    let four = w.task("four", &[("x/four.txt", "4")]);
+    wait_for("the innocent two to land", 240, || {
+        w.landed(two) && w.landed(four)
+    });
+    wait_for("both culprits to go back", 120, || {
+        w.sent_back(first).is_some() && w.sent_back(second).is_some()
+    });
+    assert!(!w.on_main("x/broke.first") && !w.on_main("x/broke.second"));
+    let notes = batch_notes(&w).join("\n");
+    assert!(
+        notes.contains("CI of the red round did not prove unit-b"),
+        "{notes}"
+    );
+}
+
+#[test]
+fn a_half_lands_early_when_every_other_ci_job_of_the_red_round_was_green() {
+    let w = two_job_ci("passed: unit-b");
+    let ok: Vec<TaskId> = (0..3)
+        .map(|i| w.task(&format!("fine {i}"), &[(&format!("x/ok{i}.txt"), "1")]))
+        .collect();
+    let bad = w.task("breaks CI", &[("x/broke.first", "x")]);
+    wait_for("the good ones to land", 240, || {
+        ok.iter().all(|t| w.landed(*t))
+    });
+    wait_for("the culprit to go back", 120, || w.sent_back(bad).is_some());
+    let notes = batch_notes(&w).join("\n");
+    assert!(
+        notes.contains("green on the red test(s), nothing else left to run"),
+        "{notes}"
+    );
+    assert!(!notes.contains("did not prove"), "{notes}");
+}

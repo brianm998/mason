@@ -23,6 +23,7 @@
 //! is added and `deny.toml` stays as it is. Only three named members are extracted, and only
 //! if they are regular files, because the zip is the runner's output and so untrusted.
 
+use crate::submit::BranchWorkflows;
 use crate::config::{ProjectCfg, RemoteCfg};
 use crate::daemon::{now_ms, Daemon};
 use mason_adapter_api::github_budget::{self, Priority};
@@ -146,6 +147,64 @@ pub fn executor_batch(d: &Daemon, project: &str, batch: u64) -> Executor {
     Executor::of_place(crate::place::batch_place(d, project, batch))
 }
 
+/// Where a suite run of landing batch `batch` goes (#3876): the host that binds it
+/// ([`crate::place::batch_suite_place_at`]), waiting while that is full, else as
+/// [`executor_observed`] places it, saying why it left. `red`: the host of the run that failed,
+/// for a rerun. `stopped` ends the wait; the run then sees the stop for itself.
+pub(crate) fn executor_batch_suite(
+    d: &Daemon,
+    project: &str,
+    batch: u64,
+    suite: &mason_testing::Suite,
+    red: Option<&crate::batch_suite::RedHost>,
+    stopped: &dyn Fn() -> bool,
+    observe: impl FnOnce(&crate::place::Place),
+) -> Executor {
+    use crate::place::BatchSuite;
+    let mut why = None;
+    if !forced_for_tests() {
+        crate::nodes::await_first_poll(d);
+        let mut full_since = None;
+        loop {
+            let at = crate::place::batch_suite_place_at(
+                d,
+                project,
+                batch,
+                suite,
+                red,
+                &mut full_since,
+                now_ms(),
+            );
+            let place = match at {
+                BatchSuite::AsNow { why: w } => {
+                    why = w;
+                    break;
+                }
+                BatchSuite::Full(p) if !stopped() && !d.is_shutting_down() => {
+                    tracing::debug!(batch, suite = %suite.name, "{}", p.text());
+                    std::thread::sleep(crate::node_exec::poll_interval());
+                    continue;
+                }
+                BatchSuite::Full(p) | BatchSuite::Go(p) => p,
+            };
+            crate::place::note(project, None, &suite.name, "suite", &place);
+            observe(&place);
+            return Executor::of_place(place);
+        }
+    }
+    let mut observed = None;
+    let exec = executor_observed(d, project, Kind::Suite, Some((None, suite)), |p| {
+        observed = Some(p.clone());
+    });
+    if let Some(mut place) = observed {
+        if let Some(why) = &why {
+            crate::place::prefix_why(&mut place, why);
+        }
+        observe(&place);
+    }
+    exec
+}
+
 /// Where a whole step of `task` goes (`pool_needs`): the task's mode, else the project's, else
 /// the global one, with no suite's rules.
 pub fn executor_task(d: &Daemon, project: &str, task: Option<u64>) -> Executor {
@@ -186,25 +245,10 @@ pub fn remote_cfg(d: &Daemon, project: &str) -> Option<RemoteCfg> {
 /// The project whose repository `cwd` belongs to (a worktree of it), for a seam that is not
 /// told the project.
 pub fn project_of(d: &Daemon, cwd: &Path) -> Option<String> {
-    let key = |p: &Path| -> Option<PathBuf> {
-        let o = git::command_in(p)
-            .args(["rev-parse", "--git-common-dir"])
-            .current_dir(p)
-            .output()
-            .ok()
-            .filter(|o| o.status.success())?;
-        let t = String::from_utf8_lossy(&o.stdout).trim().to_string();
-        let full = if Path::new(&t).is_absolute() {
-            PathBuf::from(t)
-        } else {
-            p.join(t)
-        };
-        std::fs::canonicalize(&full).ok().or(Some(full))
-    };
-    let mine = key(cwd)?;
+    let mine = git::common_dir(cwd)?;
     d.projects()
         .values()
-        .find(|p| key(&p.path).as_ref() == Some(&mine))
+        .find(|p| git::common_dir(&p.path).as_ref() == Some(&mine))
         .map(|p| p.id.clone())
 }
 
@@ -329,6 +373,10 @@ pub struct RunSpec {
     /// The lists name tests of the whole suite, not only of this narrowed run (#873): a shard
     /// that ran none of them is then no defect, so no shard is counted as listing any.
     pub partial_lists: bool,
+    /// Whatever shards delivered are the answer: a shard with no result is left out and not run
+    /// again, and the run fails only when none delivered. Only the coverage map's run sets it (its
+    /// lost tests stay pending); a suite with a missing shard must never pass.
+    pub keep_delivered: bool,
     /// How many shards the suite asked for, when this run was split for a grant of fewer
     /// runner units ([`split_for_grant`]); 0 when it was not sized by a grant.
     pub shards_wanted: u32,
@@ -422,6 +470,24 @@ impl Site {
         self.node_move = None;
         self
     }
+
+    /// The site of a run of `suite` (`None`: no suite describes it). A `github_only` suite, and
+    /// one whose own `runs_on` is a Windows or Linux runner this machine cannot stand in for,
+    /// never comes back here ([`Site::never_here`]). A runner the suite names is what it needs,
+    /// so [`Site::default_label_free`] does not hold for it.
+    pub fn for_suite(mut self, suite: Option<&mason_testing::Suite>) -> Site {
+        let Some(suite) = suite else { return self };
+        if let Some(r) = &suite.runs_on {
+            self.default_label_free = false;
+            if foreign_os(r, self.host_os) {
+                return self.never_here();
+            }
+        }
+        if suite.github_only {
+            return self.never_here();
+        }
+        self
+    }
 }
 
 /// Where and how a run is made.
@@ -436,11 +502,12 @@ pub struct Site {
     pub workflow: String,
     /// The branch's own changes to workflow files run, not the base's (a submitted branch whose
     /// protected changes the owner approved, decision 2019; see [`snapshot_with`]).
-    pub branch_workflows: bool,
+    pub branch_workflows: crate::submit::BranchWorkflows,
     pub pickup_timeout: Duration,
     pub fallback_local: bool,
-    /// `favor-remote` (#833): a run still unpicked after this long comes back here when
-    /// `local_room` says this machine has room. `None`: it waits out `pickup_timeout`.
+    /// `favor-local` and `favor-remote` (#833): a run still unpicked after this long comes back
+    /// here when `local_room` says this machine has room. `None`: it waits out
+    /// `pickup_timeout`.
     pub spill_after: Option<Duration>,
     /// With `fallback_local`: a run that would come back here (at `spill_after` or when
     /// `pickup_timeout` has passed) does so only when this says there is room. Without one the
@@ -465,6 +532,10 @@ pub struct Site {
     /// The OS of this machine ([`crate::nodes::host_os`] in the daemon): a Windows or Linux run
     /// never falls back here when it differs. A field, so tests give the same answer anywhere.
     pub host_os: crate::nodes::Os,
+    /// `favor-local`: the project's default runner label says where a run goes once this
+    /// machine is full, not what it needs (as [`crate::place`] reads it), so a run on it comes
+    /// back whatever the label's OS. Off for a suite that names its own ([`Site::for_suite`]).
+    pub default_label_free: bool,
     pub gh: GitHub,
     pub clock: Arc<dyn Clock>,
     /// Seconds between looks at a run.
@@ -493,40 +564,109 @@ pub struct Site {
 /// unit), or `None` when it has room. Polled by the wait loop: it must be cheap.
 pub type RoomFn = Arc<dyn Fn() -> Option<String> + Send + Sync>;
 
-/// [`Site::node_move`]: the bound and the room test.
+/// A node's unit held for a run that is about to move to that node (#3739). Dropping it gives
+/// the unit back.
+pub struct Reserved {
+    pub nid: String,
+    pub name: String,
+    pub lease: crate::sched::Lease,
+    /// What else the move changes (a check's home host): run only when the run is moved.
+    pub on_move: Option<Box<dyn FnOnce() + Send>>,
+}
+
+/// Takes the unit of a node that has room for the run, or `None` when there is none to take.
+/// Polled by the wait loop: it must be cheap and never wait.
+pub type ReserveFn = Arc<dyn Fn() -> Option<Reserved> + Send + Sync>;
+
+/// What a landing batch's queued run asks of the nodes besides [`NodeMove::reserve`] (#3885): it
+/// waits in a node's line at the batch's rank while the GitHub run stays queued.
+pub struct LandingAsk {
+    /// The node with a free unit for the run now, if any.
+    pub free: Box<dyn Fn() -> Option<String> + Send>,
+    /// Queues one request for a node's unit, or says why no node can take the run.
+    pub queue: Box<dyn Fn() -> Result<crate::nodes::NodeLine, String> + Send>,
+}
+
+/// The [`LandingAsk`] of the run with this id; `None` when it is not a landing batch's run.
+pub type LandingFn = Arc<dyn Fn(&str) -> Option<LandingAsk> + Send + Sync>;
+
+/// [`Site::node_move`]: the bound, the unit to take and where the moves are counted.
 #[derive(Clone)]
 pub struct NodeMove {
-    /// Names the step (project, task, suite) for the count of its moves ([`moves_of`]).
+    /// Names the step (project, task, suite).
     pub key: String,
     pub after: Duration,
-    pub room: RoomFn,
+    pub reserve: ReserveFn,
+    /// A landing batch's runs queue for a node's unit instead of only trying for one (#3885).
+    pub landing: Option<LandingFn>,
+    /// Why no unit can be had now, for the log.
+    pub why: Option<Arc<dyn Fn() -> String + Send + Sync>>,
+    /// The record of the step's moves, kept so a restart does not reset [`MAX_MOVES`].
+    pub record: PathBuf,
+    /// The unit of the move made, until the caller that places the run takes it.
+    held: Arc<Mutex<Option<Reserved>>>,
+}
+
+impl NodeMove {
+    pub fn new(key: String, after: Duration, record: PathBuf, reserve: ReserveFn) -> NodeMove {
+        NodeMove {
+            key,
+            after,
+            reserve,
+            landing: None,
+            why: None,
+            record,
+            held: Default::default(),
+        }
+    }
+
+    /// The unit held for a run that was moved, once. `None`: the run was not moved.
+    pub fn take(&self) -> Option<Reserved> {
+        self.held.lock().unwrap_or_else(|e| e.into_inner()).take()
+    }
+
+    /// The run is moved: count it, and keep its unit for the caller.
+    fn moved(&self, tree: &str, mut unit: Reserved) {
+        note_move(self, tree);
+        if let Some(f) = unit.on_move.take() {
+            f();
+        }
+        *self.held.lock().unwrap_or_else(|e| e.into_inner()) = Some(unit);
+    }
 }
 
 /// A step is moved to a node at most this many times; after that its run stays where it is.
 pub const MAX_MOVES: u32 = 2;
 
-static MOVES: Mutex<Vec<(String, u32)>> = Mutex::new(Vec::new());
-
-/// How often the step `key` has been moved to a node by this daemon (reset by a restart).
-pub fn moves_of(key: &str) -> u32 {
-    let v = MOVES.lock().unwrap_or_else(|e| e.into_inner());
-    v.iter().find(|(k, _)| k == key).map_or(0, |(_, n)| *n)
-}
-
-/// Counts one more move of the step `key`.
-pub fn note_move(key: &str) {
-    let mut v = MOVES.lock().unwrap_or_else(|e| e.into_inner());
-    match v.iter_mut().find(|(k, _)| k == key) {
-        Some((_, n)) => *n += 1,
-        None => v.push((key.to_string(), 1)),
+/// How often the run of the tree and command `tree` has been moved to a node.
+pub fn moves_of(m: &NodeMove, tree: &str) -> u32 {
+    match read_kv(&m.record) {
+        Ok(kv) if kv.get("tree_key").map(String::as_str) == Some(tree) => {
+            kv.get("moves").and_then(|v| v.parse().ok()).unwrap_or(0)
+        }
+        _ => 0,
     }
 }
 
-/// The site's node move, unless its step has been moved [`MAX_MOVES`] times already.
-fn live_move(site: &Site) -> Option<&NodeMove> {
+/// Counts one more move.
+pub fn note_move(m: &NodeMove, tree: &str) {
+    let n = moves_of(m, tree) + 1;
+    if let Some(dir) = m.record.parent() {
+        let _ = std::fs::create_dir_all(dir);
+    }
+    if let Err(e) = write_kv(
+        &m.record,
+        &[("tree_key", tree.to_string()), ("moves", n.to_string())],
+    ) {
+        tracing::warn!(key = %m.key, "cannot record a move to a node: {e}");
+    }
+}
+
+/// The site's node move, unless its run has been moved [`MAX_MOVES`] times already.
+fn live_move<'a>(site: &'a Site, tree: &str) -> Option<&'a NodeMove> {
     site.node_move
         .as_ref()
-        .filter(|m| moves_of(&m.key) < MAX_MOVES)
+        .filter(|m| moves_of(m, tree) < MAX_MOVES)
 }
 
 /// Is a job of this name the sharded run's `build` job (the `run` jobs need it)?
@@ -540,6 +680,14 @@ pub fn build_running(jobs: &[mason_adapters::github::ActionJob]) -> bool {
         .any(|j| is_build_job(&j.name) && j.status == "in_progress")
 }
 
+/// A runner has, or had, the run's `build` job or one of its `run` jobs. Pure.
+fn work_started(jobs: &[mason_adapters::github::ActionJob]) -> bool {
+    build_started(jobs)
+        || jobs.iter().any(|j| {
+            is_run_job(&j.name) && matches!(j.status.as_str(), "in_progress" | "completed")
+        })
+}
+
 /// The `build` job has run or is running: its work is not thrown away by a move. Pure.
 pub fn build_started(jobs: &[mason_adapters::github::ActionJob]) -> bool {
     jobs.iter()
@@ -550,6 +698,8 @@ pub fn build_started(jobs: &[mason_adapters::github::ActionJob]) -> bool {
 pub const MOVED_TO_NODE: &str = "moved to a node: ";
 
 const NO_RUNNER_PICKED_UP: &str = "no runner picked up ";
+/// How the reason of a run that came back after `spill_after` ends (#833).
+const SPILLED_HERE: &str = "(this machine has room, so it runs here)";
 /// An end with no place to run: not red, no round charged, and never a fallback to this machine.
 pub const NO_RESULT_INFRA: &str = "no result (infrastructure): ";
 
@@ -624,17 +774,17 @@ pub fn site_for_task(d: &Daemon, project: &str, cwd: &Path, task: Option<u64>) -
     Some(Site {
         cwd: cwd.to_path_buf(),
         remote,
-        base_ref,
+        base_ref: base_ref.clone(),
         workflow: r.workflow,
-        branch_workflows: task.is_some_and(|t| crate::submit::workflows_from_branch(d, t)),
+        branch_workflows: task.map_or_else(Default::default, |t| {
+            crate::submit::branch_workflows(d, t, cwd, &base_ref)
+        }),
         pickup_timeout: Duration::from_secs(r.pickup_timeout_s),
-        // `favor-remote` spills over to this machine after the pickup timeout (s812), whether the
-        // task or project sets it or follows the global mode. Plain `remote` does not (#833).
+        // `favor-local` and `favor-remote` spill over to this machine after the pickup timeout
+        // (s812), whether the task or project sets it or follows the global mode. Plain
+        // `remote` does not (#833).
         // Never under `[nodes] coordinator_only`: this Mac takes no run back.
-        fallback_local: !crate::place::coordinator_only(d)
-            && crate::place::task_choice(d, task)
-                .unwrap_or_else(|| crate::place::project_effective(d, project).0)
-                == crate::place::Mode::FavorRemote,
+        fallback_local: falls_back_here(d, project, task),
         spill_after: None,
         node_move: None,
         local_room: None,
@@ -643,6 +793,7 @@ pub fn site_for_task(d: &Daemon, project: &str, cwd: &Path, task: Option<u64>) -
         resplit: None,
         test_env: r.test_env,
         host_os: crate::nodes::host_os(),
+        default_label_free: mode_of(d, project, task) == crate::place::Mode::FavorLocal,
         gh: GitHub::new(http, &r.api, &r.repo, token),
         clock: Arc::new(SystemClock),
         poll_s: 10,
@@ -655,10 +806,49 @@ pub fn site_for_task(d: &Daemon, project: &str, cwd: &Path, task: Option<u64>) -
     })
 }
 
+/// May a run of `project` GitHub cannot take come back to this machine ([`Site::fallback_local`])?
+pub fn falls_back_here(d: &Daemon, project: &str, task: Option<u64>) -> bool {
+    use crate::place::Mode;
+    !crate::place::coordinator_only(d)
+        && matches!(
+            mode_of(d, project, task),
+            Mode::FavorLocal | Mode::FavorRemote
+        )
+}
+
+/// The placement mode of a run of `project`: the task's own `run_on`, else the project's.
+fn mode_of(d: &Daemon, project: &str, task: Option<u64>) -> crate::place::Mode {
+    crate::place::task_choice(d, task)
+        .unwrap_or_else(|| crate::place::project_effective(d, project).0)
+}
+
+/// A flexible request for the runners of a sharded run. Where the run cannot come back to this
+/// machine, a grant under [`min_shards`] of them is of no use (the run would only give it back
+/// and wait), so the request is not granted fewer (#3714). Where it can, one unit is still
+/// taken: the run then goes on this machine.
+pub fn flexible_runners(
+    d: &Daemon,
+    project: &str,
+    task: Option<mason_core::TaskId>,
+    needs: mason_scheduler::Needs,
+) -> mason_scheduler::Needs {
+    let shards = needs
+        .amounts
+        .get(mason_scheduler::GHA)
+        .copied()
+        .unwrap_or(0);
+    let needs = needs.flexible();
+    if falls_back_here(d, project, task.map(|t| t.0)) {
+        needs
+    } else {
+        needs.at_least(min_shards(shards))
+    }
+}
+
 /// [`site_for_task`] with this machine's room wired in: a run that falls back to this machine
 /// (`fallback_local`) does so only when [`crate::place::no_room_for`] finds none of `uses`
 /// blocked here, so a run GitHub has not picked up is not sent to a machine that would hold it in
-/// its own queue (2026-11-22: 16 runs fell back at once behind a heat hold). A `favor-remote` run
+/// its own queue (2026-11-22: 16 runs fell back at once behind a heat hold). Such a run
 /// also comes back after `spill_after` instead of at the timeout, on the same condition.
 /// `covered`: the caller already holds those slots for this run (a landing batch, s911), so
 /// their use is not counted against it.
@@ -727,23 +917,82 @@ pub fn site_for_run(
     Some(site)
 }
 
-/// [`RoomCache`] for [`NodeMove::room`].
+/// When [`NodeMove::reserve`] last gave no unit: it is asked again only after
+/// [`ROOM_EVERY_MS`], as it reads the broker's state.
 #[derive(Default)]
 struct MoveRoomCache {
-    at: Option<u64>,
-    why: Option<String>,
+    refused: Option<u64>,
 }
 
 impl MoveRoomCache {
-    fn no_room(&mut self, m: &NodeMove, now: u64) -> Option<String> {
+    fn reserve(&mut self, m: &NodeMove, now: u64) -> Option<Reserved> {
         if self
-            .at
-            .is_none_or(|a| now.saturating_sub(a) >= ROOM_EVERY_MS)
+            .refused
+            .is_some_and(|a| now.saturating_sub(a) < ROOM_EVERY_MS)
         {
-            self.why = (m.room)();
-            self.at = Some(now);
+            return None;
         }
-        self.why.clone()
+        let unit = (m.reserve)();
+        self.refused = unit.is_none().then_some(now);
+        unit
+    }
+}
+
+/// A landing run's place in a node's line, kept across looks at the run (#3885).
+struct LandingWait {
+    ask: LandingAsk,
+    line: Option<crate::nodes::NodeLine>,
+    looked: Option<u64>,
+    /// A refused request has been logged: once per run.
+    said: bool,
+}
+
+impl LandingWait {
+    fn new(ask: LandingAsk) -> LandingWait {
+        LandingWait {
+            ask,
+            line: None,
+            looked: None,
+            said: false,
+        }
+    }
+
+    /// The unit the line was granted, if it was. Else makes sure a request is in a line: a node
+    /// that has a unit free is asked rather than the one waited for.
+    fn unit(&mut self, run: &str, now: u64) -> Option<Reserved> {
+        if let Some(unit) = self.line.as_ref().and_then(|l| l.take()) {
+            self.withdraw(now);
+            return Some(unit);
+        }
+        if self
+            .looked
+            .is_some_and(|a| now.saturating_sub(a) < ROOM_EVERY_MS)
+        {
+            return None;
+        }
+        self.looked = Some(now);
+        if let Some(l) = &self.line {
+            if l.ended() || (self.ask.free)().is_some_and(|nid| nid != l.nid) {
+                self.line = None;
+            }
+        }
+        if self.line.is_none() {
+            match (self.ask.queue)() {
+                Ok(l) => self.line = Some(l),
+                Err(why) if !self.said => {
+                    self.said = true;
+                    tracing::info!(%run, "no node unit to wait for: {why}");
+                }
+                Err(_) => {}
+            }
+        }
+        None
+    }
+
+    /// Takes the request out of the line, or gives its unit back; asked again after a while.
+    fn withdraw(&mut self, now: u64) {
+        self.line = None;
+        self.looked = Some(now);
     }
 }
 
@@ -1976,11 +2225,92 @@ pub fn snapshot(
     snapshot_with(wt, base_ref, workflow, false, run_json, message)
 }
 
+/// The `diff-tree --raw` lines of `.github/workflows` between `from` and `to`.
+const WORKFLOW_DIFF: [&str; 4] = ["diff-tree", "-r", "--no-renames", "--raw"];
+
+/// What a `diff-tree --raw` listing of the workflows holds, one line per file: `mode blob path`,
+/// or `D path`. The old side is left out, so a base that moved under the same files reads the same.
+fn workflow_lines(raw: &str) -> String {
+    let mut out = String::new();
+    for line in raw.lines() {
+        // ":100644 100644 <old> <new> M\t<path>"
+        let Some((meta, name)) = line.split_once('\t') else {
+            continue;
+        };
+        let f: Vec<&str> = meta.trim_start_matches(':').split_whitespace().collect();
+        let (Some(mode), Some(sha), Some(kind)) = (f.get(1), f.get(3), f.get(4)) else {
+            continue;
+        };
+        if kind.starts_with('D') {
+            out.push_str(&format!("D {name}\n"));
+        } else {
+            out.push_str(&format!("{mode} {sha} {name}\n"));
+        }
+    }
+    out
+}
+
+/// The workflow files the commit `rev` changes since its merge base with `base_ref`, as
+/// [`workflow_lines`]. Empty: none.
+pub(crate) fn workflow_content_at(repo: &Path, base_ref: &str, rev: &str) -> Result<String, String> {
+    let mb = git::run(repo, &["merge-base", base_ref, rev]).map_err(|e| e.to_string())?;
+    let mut args = WORKFLOW_DIFF.to_vec();
+    args.extend([mb.trim(), rev, "--", ".github/workflows"]);
+    let raw = git::run(repo, &args).map_err(|e| e.to_string())?;
+    Ok(workflow_lines(&raw))
+}
+
+/// [`workflow_content_at`] of what a snapshot of the worktree `wt` would hold, its uncommitted
+/// and untracked files included. The worktree and its index are not touched.
+pub(crate) fn workflow_content(wt: &Path, base_ref: &str) -> Result<String, String> {
+    with_temp_index(|index| {
+        let g = |args: &[&str]| git_in(wt, index, args, None);
+        g(&["read-tree", "HEAD"])?;
+        // `add` refuses a path that is neither on disk nor in the index.
+        if wt.join(".github/workflows").exists() {
+            g(&["add", "-A", "--", ".github/workflows"])?;
+        } else {
+            g(&[
+                "rm",
+                "-r",
+                "--cached",
+                "-q",
+                "--ignore-unmatch",
+                "--",
+                ".github/workflows",
+            ])?;
+        }
+        let tree = g(&["write-tree"])?;
+        let mb = g(&["merge-base", base_ref, "HEAD"])?;
+        let mut args = WORKFLOW_DIFF.to_vec();
+        args.extend([mb.as_str(), tree.as_str(), "--", ".github/workflows"]);
+        Ok(workflow_lines(&g(&args)?))
+    })
+}
+
+/// `f` with the path of an index file of its own, removed afterwards.
+fn with_temp_index<T>(f: impl FnOnce(&Path) -> Result<T, String>) -> Result<T, String> {
+    static N: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+    let tmp = std::env::temp_dir().join(format!(
+        "mason-snapshot-{}-{}-{}",
+        std::process::id(),
+        now_ms(),
+        N.fetch_add(1, std::sync::atomic::Ordering::SeqCst)
+    ));
+    std::fs::create_dir_all(&tmp).map_err(|e| e.to_string())?;
+    let r = f(&tmp.join("index"));
+    let _ = std::fs::remove_dir_all(&tmp);
+    r
+}
+
+/// Starts the refusal of a snapshot whose workflow files are not the ones approved.
+const WORKFLOWS_MOVED: &str = "the branch's workflow files changed since they were approved";
+
 /// [`snapshot`], and with `branch_workflows` the workflow files the branch itself changed
 /// (added, edited or deleted since its merge base with `base_ref`) are kept as the branch has
 /// them, so a workflow fix is proven by its own run. Every other workflow file is still the base
 /// branch's, and a kept one that runs on `mason/run/**` is refused like a base one. Only for a
-/// submitted branch whose protected changes the owner approved (decision 2019).
+/// task whose protected changes a person approved (decision 2019).
 pub fn snapshot_with(
     wt: &Path,
     base_ref: &str,
@@ -1993,7 +2323,11 @@ pub fn snapshot_with(
         wt,
         base_ref,
         workflow,
-        branch_workflows,
+        &if branch_workflows {
+            BranchWorkflows::Branch
+        } else {
+            BranchWorkflows::Base
+        },
         &[],
         run_json,
         message,
@@ -2008,28 +2342,19 @@ pub fn snapshot_gated(
     wt: &Path,
     base_ref: &str,
     workflow: Option<&str>,
-    branch_workflows: bool,
+    branch_workflows: &BranchWorkflows,
     gates: &[String],
     run_json: &str,
     message: &str,
 ) -> Result<String, String> {
-    static N: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
-    let tmp = std::env::temp_dir().join(format!(
-        "mason-snapshot-{}-{}-{}",
-        std::process::id(),
-        now_ms(),
-        N.fetch_add(1, std::sync::atomic::Ordering::SeqCst)
-    ));
-    std::fs::create_dir_all(&tmp).map_err(|e| e.to_string())?;
-    let index = tmp.join("index");
-    let r = (|| {
-        let g = |args: &[&str], stdin: Option<&[u8]>| git_in(wt, &index, args, stdin);
+    with_temp_index(|index| {
+        let g = |args: &[&str], stdin: Option<&[u8]>| git_in(wt, index, args, stdin);
         g(&["read-tree", "HEAD"], None)?;
         // Everything a local run would see: modified, deleted, new and untracked files (not the
         // ignored ones, which a local run's checkout does not carry either).
         g(&["add", "-A"], None)?;
         // What the branch has of workflows, before the base's replace them.
-        let branch_tree = if branch_workflows && workflow.is_some() {
+        let branch_tree = if *branch_workflows != BranchWorkflows::Base && workflow.is_some() {
             Some(g(&["write-tree"], None)?)
         } else {
             None
@@ -2158,6 +2483,13 @@ pub fn snapshot_gated(
                 ],
                 None,
             )?;
+            // The very listing that is kept below is the one checked against the approval.
+            if let BranchWorkflows::Approved(approved) = branch_workflows {
+                let now = workflow_lines(&changes);
+                if !now.is_empty() && now != *approved {
+                    return Err(format!("{WORKFLOWS_MOVED}; the run is placed again"));
+                }
+            }
             for line in changes.lines() {
                 // ":100644 100644 <old> <new> M\t<path>"
                 let Some((meta, name)) = line.split_once('\t') else {
@@ -2280,9 +2612,7 @@ pub fn snapshot_gated(
         }
         let tree = g(&["write-tree"], None)?;
         g(&["commit-tree", &tree, "-p", "HEAD", "-m", message], None)
-    })();
-    let _ = std::fs::remove_dir_all(&tmp);
-    r
+    })
 }
 
 // ---- the record -------------------------------------------------------------------------------
@@ -2966,6 +3296,7 @@ pub(crate) fn collect_finished_map(site: &Site, dir: &Path, tip: &str) -> bool {
     } else {
         &st.shards
     };
+    let mut kept = 0;
     for &k in shards {
         let name = artifact_name(!st.shards.is_empty(), k);
         match site.gh.download_artifact(run, &name, &zip) {
@@ -2991,15 +3322,18 @@ pub(crate) fn collect_finished_map(site: &Site, dir: &Path, tip: &str) -> bool {
             });
         let _ = std::fs::remove_file(&zip);
         match part {
-            Ok(part) => match &mut map {
-                Some(m) => m.absorb(&part),
-                None => map = Some(part),
-            },
+            Ok(part) => {
+                kept += 1;
+                match &mut map {
+                    Some(m) => m.absorb(&part),
+                    None => map = Some(part),
+                }
+            }
             Err(e) => error = Some(e),
         }
     }
     if let Some(m) = map {
-        if let Err(e) = covmap::save_adopted(dir, &m) {
+        if let Err(e) = covmap::save_adopted(dir, &site.cwd, m, kept < shards.len()) {
             tracing::warn!("coverage map: cannot save adopted map: {e}");
             return true;
         }
@@ -3526,13 +3860,13 @@ pub fn execute(
                 &site.cwd,
                 &site.base_ref,
                 Some(&site.workflow),
-                site.branch_workflows,
+                &site.branch_workflows,
                 &crate::gates::globs_of(&spec.env),
                 &run_json(spec),
                 &format!("mason run {} ({})", spec.id, spec.suite),
             )
             .map_err(|e| {
-                if e.contains("the base branch") {
+                if e.contains("the base branch") || e.starts_with(WORKFLOWS_MOVED) {
                     Fail::Environmental(e)
                 } else {
                     Fail::Error(format!("cannot snapshot the worktree: {e}"))
@@ -3642,6 +3976,9 @@ pub fn execute(
     }
     let mut poller = Poller::new(site.poll_s);
     let mut outage_since: Option<u64> = None;
+    // MASON's limit is judged only on a fresh view of the run: not before this process has read
+    // it, nor after a poll the quota refused, when it may have ended unseen.
+    let mut blind = true;
     let mut artifact_misses = 0u32;
     let mut live = Live::default();
     // The jobs whose runner unit has been given back (#820).
@@ -3649,6 +3986,11 @@ pub fn execute(
     let per_job = units_for(&spec.runs_on, 1);
     let mut room = RoomCache::default();
     let mut room_node = MoveRoomCache::default();
+    let mut landing = live_move(site, &st.tree_key)
+        .and_then(|m| m.landing.as_ref())
+        .and_then(|f| f(&spec.id))
+        .map(LandingWait::new);
+    let mut refused_said = false;
     let mut held_back = false;
     let scratch = dir.join(format!("{}.remote-artifact", spec.id));
     loop {
@@ -3657,9 +3999,19 @@ pub fn execute(
             return Ok(Outcome::Stopped(why));
         }
         let now = site.clock.now_ms();
+        // A run that a runner has, or that cannot be seen, waits in no node's line: a unit is
+        // never held while waiting for GitHub (#3885).
+        if st.picked_ms.is_some() || work_started(&live.jobs) || github_budget::wait_s().is_some() {
+            if let Some(l) = landing.as_mut() {
+                l.withdraw(now);
+            }
+        }
         // The limit counts from when a runner took the job, not from the push.
         if let Some(p) = st.picked_ms {
-            if now >= p.saturating_add(spec.limit.as_millis() as u64) {
+            // (A run seen to have ended is only being collected. While the quota is used up the
+            // run can be neither seen nor cancelled.)
+            let past = now >= p.saturating_add(spec.limit.as_millis() as u64);
+            if past && !blind && !st.completed && github_budget::wait_s().is_none() {
                 st.cancelled_by = "limit".into();
                 st.save(&rec);
                 cancel(site, &st);
@@ -3695,29 +4047,42 @@ pub fn execute(
             ));
             let timed_out = waited >= site.pickup_timeout.as_millis() as u64;
             // #2523: unpicked for the move bound and a node has room: the run did no work, so
-            // it is cancelled and the caller places it on the node.
-            if let Some(m) = live_move(site) {
-                if waited >= m.after.as_millis() as u64
-                    && !timed_out
-                    && !build_started(&live.jobs)
-                    && room_node.no_room(m, now).is_none()
-                {
-                    // The jobs may be up to a minute old: read them as they are before a
-                    // build that just started is cancelled.
-                    let fresh = match st.run_id {
-                        Some(id) if live.stale(now, 10_000) => {
-                            live.refresh(site, id, now).is_ok() && !build_started(&live.jobs)
+            // it is cancelled and the caller places it on the node. The node's unit is taken
+            // first (#3739): without one the run keeps its place in GitHub's queue.
+            if let Some(m) = live_move(site, &st.tree_key) {
+                if waited >= m.after.as_millis() as u64 && !work_started(&live.jobs) {
+                    let unit = match landing.as_mut() {
+                        Some(l) => l.unit(&spec.id, now),
+                        None if timed_out => None,
+                        None => {
+                            let unit = room_node.reserve(m, now);
+                            if unit.is_none() && !refused_said {
+                                refused_said = true;
+                                let why = m.why.as_ref().map(|f| f()).unwrap_or_default();
+                                tracing::info!(run = %spec.id, "no node unit to move the queued run to: {why}");
+                            }
+                            unit
                         }
-                        _ => true,
                     };
-                    if fresh {
-                        note_move(&m.key);
-                        retire(site, &mut st, &rec);
-                        return Err(Fail::Environmental(format!(
-                            "{MOVED_TO_NODE}no runner picked up {} within {} s and a node has room for it",
-                            st.ref_name,
-                            waited / 1000
-                        )));
+                    if let Some(unit) = unit {
+                        // The jobs may be old: read them as they are now, so a run that has
+                        // started is not cancelled. Dropping `unit` gives it back.
+                        let fresh = match st.run_id {
+                            Some(id) => {
+                                live.refresh(site, id, now).is_ok() && !work_started(&live.jobs)
+                            }
+                            None => true,
+                        };
+                        if fresh {
+                            m.moved(&st.tree_key, unit);
+                            retire(site, &mut st, &rec);
+                            return Err(Fail::Environmental(format!(
+                                "{MOVED_TO_NODE}no runner picked up {} within {} s and a node has room for it",
+                                st.ref_name,
+                                waited / 1000
+                            )));
+                        }
+                        room_node.refused = Some(now);
                     }
                 }
             }
@@ -3753,13 +4118,13 @@ pub fn execute(
                         }
                     }
                     None if !timed_out => {
-                        // Favor-remote (#833): GitHub has not picked it up and this machine has
+                        // Favor-local and favor-remote (#833): GitHub has not picked it up and this machine has
                         // room, so it comes back now instead of waiting out the pickup timeout.
                         // The run is cancelled, its ref deleted and its units freed, as for a
                         // timeout.
                         retire(site, &mut st, &rec);
                         return Err(Fail::Environmental(format!(
-                            "no runner picked up {} within {} s (favor-remote: this machine has room, so it runs here)",
+                            "no runner picked up {} within {} s {SPILLED_HERE}",
                             st.ref_name,
                             waited / 1000
                         )));
@@ -3831,7 +4196,10 @@ pub fn execute(
             );
         }
         match step {
-            Ok(Step::Wait) => outage_since = None,
+            Ok(Step::Wait) => {
+                outage_since = None;
+                blind = false;
+            }
             Ok(Step::Fail(why)) => {
                 retire(site, &mut st, &rec);
                 let _ = std::fs::remove_dir_all(&scratch);
@@ -3964,6 +4332,7 @@ pub fn execute(
                 // poller waits for the reset.
                 if matches!(e.kind, ErrorKind::RateLimited { .. }) {
                     outage_since = None;
+                    blind = true;
                     continue;
                 }
                 match ev {
@@ -4198,7 +4567,10 @@ fn poll(
         // The run is still going: the health check does not call its step silent.
         crate::remote_runs::polled(rec, st.picked_ms, now);
         if let Some(f) = &site.on_phase {
-            let moved = site.node_move.as_ref().map_or(0, |m| moves_of(&m.key));
+            let moved = site
+                .node_move
+                .as_ref()
+                .map_or(0, |m| moves_of(m, &st.tree_key));
             let text = phase_text_moved(jobs, st.shards.len(), now, st.pushed_ms, moved);
             if live.said.as_deref() != Some(text.as_str()) {
                 f(&text);
@@ -4208,7 +4580,8 @@ fn poll(
     }
     if run.status != "completed" {
         // A shard that never got a runner while the others are done would hold the run until its
-        // limit: end the run, and its missing artifact has that shard alone run again (#701).
+        // limit: end the run, and its missing artifact has that shard alone run again (#701; not
+        // a `keep_delivered` run, which goes without it).
         if let (false, Some(p)) = (st.shards.is_empty(), st.picked_ms) {
             if now >= p.saturating_add(site.pickup_timeout.as_millis() as u64) {
                 let of = |s: &str| {
@@ -4625,8 +4998,10 @@ fn with_kept(kept: &[Part], mut f: Finished) -> Finished {
 }
 
 /// [`execute`] for a run split into shards (#701). The shards that got a result are kept; a
-/// shard that never got a runner or was cancelled before it ran is made again by itself, up to
-/// twice, and the merged result is returned. A run that is not sharded is just [`execute`].
+/// shard that got none is made again by itself, up to twice, and the merged result is returned.
+/// A [`RunSpec::keep_delivered`] run returns what was delivered and makes no shard again: why a
+/// shard sent nothing (no runner, or a runner lost part way) is not told apart here. A run that
+/// is not sharded is just [`execute`].
 pub fn execute_sharded(
     site: &Site,
     spec: &RunSpec,
@@ -4690,9 +5065,16 @@ pub fn execute_sharded(
                     return Ok(Outcome::Stopped(stop().unwrap_or(StopWhy::Gone)));
                 }
             }
-            let f = match execute(site, &ws, dir, stop, grant)? {
-                Outcome::Done(f) => f,
-                stopped => return Ok(stopped),
+            let f = match execute(site, &ws, dir, stop, grant) {
+                Ok(Outcome::Done(f)) => f,
+                Ok(stopped) => return Ok(stopped),
+                // A later wave that lost every shard leaves what the earlier ones delivered.
+                Err(Fail::Environmental(e)) if spec.keep_delivered && !kept.is_empty() => {
+                    tracing::warn!(run = %ws.id, "a wave delivered nothing: {e}");
+                    missing.extend(wave.iter().copied());
+                    continue;
+                }
+                Err(e) => return Err(e),
             };
             if f.timed_out {
                 return Ok(Outcome::Done(with_kept(&kept, f)));
@@ -4704,16 +5086,8 @@ pub fn execute_sharded(
         }
         let f = last.expect("a bounded split has waves");
         kept.sort_by_key(|p| p.shard);
-        if missing.is_empty() {
-            let (code, signal, output) = crate::shards::merge(&kept);
-            return Ok(Outcome::Done(Finished {
-                code,
-                signal,
-                output,
-                parts: kept,
-                missing: vec![],
-                ..f
-            }));
+        if missing.is_empty() || spec.keep_delivered {
+            return Ok(delivered(spec, f, kept, &missing));
         }
         tracing::warn!(run = %spec.id, ?missing, "shards without a result: running only those again");
         attempt_spec.only = missing;
@@ -4745,16 +5119,9 @@ pub fn execute_sharded(
         }
         kept.retain(|k| !f.parts.iter().any(|p| p.shard == k.shard));
         kept.extend(f.parts.iter().cloned());
-        if missing.is_empty() {
-            let (code, signal, output) = crate::shards::merge(&kept);
-            return Ok(Outcome::Done(Finished {
-                code,
-                signal,
-                output,
-                parts: kept,
-                missing: vec![],
-                ..f
-            }));
+        // `execute` fails a run that delivered no shard at all, so `kept` is not empty here.
+        if missing.is_empty() || spec.keep_delivered {
+            return Ok(delivered(spec, f, kept, &missing));
         }
         tracing::warn!(run = %spec.id, ?missing, "shards without a result: running only those again");
         attempt_spec.only = missing;
@@ -4763,6 +5130,24 @@ pub fn execute_sharded(
         "shards {:?} of {} got no result after {SHARD_RERUNS} reruns",
         attempt_spec.only, spec.id
     )))
+}
+
+/// The answer of a sharded run made of `kept`, the shards that delivered. `lost` is empty except
+/// for a [`RunSpec::keep_delivered`] run.
+fn delivered(spec: &RunSpec, f: Finished, mut kept: Vec<Part>, lost: &[u32]) -> Outcome {
+    if !lost.is_empty() {
+        tracing::warn!(run = %spec.id, ?lost, "shards without a result: left out, not run again");
+    }
+    kept.sort_by_key(|p| p.shard);
+    let (code, signal, output) = crate::shards::merge(&kept);
+    Outcome::Done(Finished {
+        code,
+        signal,
+        output,
+        parts: kept,
+        missing: vec![],
+        ..f
+    })
 }
 
 /// The shards the suite asked for: what it was split for, or its shards when it was not sized
@@ -4848,7 +5233,7 @@ pub fn jobs_of(suite: Option<&mason_testing::Suite>, cmd: &str) -> u32 {
 /// executor, not for a slot here).
 pub fn node_units_of(nid: &str) -> std::collections::BTreeMap<String, u32> {
     let real = crate::place::wait_for(nid).unwrap_or(nid);
-    if real.is_empty() {
+    if real.is_empty() || real == crate::place::AWAITS_APPROVAL {
         Default::default()
     } else {
         std::collections::BTreeMap::from([(crate::nodes::resource(real), 1)])
@@ -4946,7 +5331,11 @@ pub fn suite_pool_needs(
     match run_place(d, project, task, Some(suite), &suite.command, Kind::Suite) {
         RunPlace::GitHub { units, .. } => {
             let n = with_units(needs, units);
-            Some(if flexible { n.flexible() } else { n })
+            Some(if flexible {
+                flexible_runners(d, project, task, n)
+            } else {
+                n
+            })
         }
         RunPlace::Node { units, .. } => Some(with_units(needs, units)),
         RunPlace::Local => None,
@@ -5014,7 +5403,7 @@ pub fn with_units(
             .filter(|(k, _)| survives_placement(k))
             .map(|(k, v)| (k.clone(), *v))
             .collect(),
-        flex: false,
+        ..Default::default()
     };
     for (k, v) in units {
         let have = out.amounts.entry(k).or_insert(0);
@@ -5049,6 +5438,8 @@ struct GrantInner {
     given_up: bool,
     /// Units were given back as jobs finished: the grant held some for this run once.
     shrunk: bool,
+    /// A node unit taken for a later move to a node, after the lease gave its own back (#3887).
+    node_unit: Option<crate::sched::Lease>,
     /// Which constructor (or caller, for [`Grant::unplumbed`]) made the grant, for the log.
     origin: &'static str,
 }
@@ -5073,6 +5464,7 @@ impl Grant {
                 hold: None,
                 given_up: false,
                 shrunk: false,
+                node_unit: None,
                 origin: "lease",
             })),
         }
@@ -5170,9 +5562,61 @@ impl Grant {
     pub fn giver(&self) -> Option<crate::sched::Giver> {
         self.lock().giver.clone()
     }
-    /// The node whose unit the lease behind this grant holds, if any: the run goes there.
+    /// The node whose unit the grant holds in its own right, if any: the run goes there. A unit
+    /// given back ([`Grant::give_node`], or the stale-hold release) no longer counts.
     pub fn node(&self) -> Option<String> {
-        self.lock().owned.as_ref().and_then(|l| l.node())
+        let g = self.lock();
+        let held = |l: &crate::sched::Lease| {
+            l.node()
+                .filter(|n| l.giver().holds_node_unit(&crate::nodes::resource(n)))
+        };
+        g.node_unit
+            .as_ref()
+            .and_then(held)
+            .or_else(|| g.owned.as_ref().and_then(held))
+    }
+    /// Does the grant, or the lease behind it, hold a unit of node resource `res`?
+    pub fn holds_node_unit(&self, res: &str) -> bool {
+        let g = self.lock();
+        g.node_unit
+            .as_ref()
+            .is_some_and(|l| l.giver().holds_node_unit(res))
+            || g.giver.as_ref().is_some_and(|gv| gv.holds_node_unit(res))
+    }
+    /// Keep a node unit taken for this run until the grant is dropped or gives it back.
+    pub fn add_node_unit(&self, lease: crate::sched::Lease) {
+        self.lock().node_unit = Some(lease);
+    }
+    /// Give back the node unit the grant holds: the run has no job there and is not waiting on
+    /// the node (#3887). The lease keeps its place in line for what it asks next. Returns
+    /// whether it held one.
+    pub fn give_node(&self) -> bool {
+        let mut g = self.lock();
+        let taken = g.node_unit.take().is_some();
+        let lent = g
+            .giver
+            .as_ref()
+            .is_some_and(|gv| !gv.give_back_node_units().is_empty());
+        taken || lent
+    }
+    /// Wait in line, at the grant's rank, for the node units `units` (#3887): for a split check
+    /// that gave its own back while only GitHub shards were out. `false`: told to stop first, or
+    /// the grant has no lease to ask with.
+    pub fn take_node(
+        &self,
+        units: std::collections::BTreeMap<String, u32>,
+        stop: &dyn Fn() -> bool,
+    ) -> bool {
+        let Some(giver) = self.giver() else {
+            return false;
+        };
+        match giver.ask_again(units, &|| !stop(), &mut |_| {}) {
+            Ok(lease) => {
+                self.add_node_unit(lease);
+                true
+            }
+            Err(_) => false,
+        }
     }
     /// The runner units this grant holds.
     pub fn units(&self) -> std::collections::BTreeMap<String, u32> {
@@ -5417,6 +5861,21 @@ pub struct BatchOwner {
     pub watch: bool,
     /// The project's name, to read its freeze for Land now.
     pub project: String,
+    /// Whether this wait is for part of the landing minimum, which Land now does not end.
+    pub kept: Kept,
+}
+
+/// Which waits of a batch Land now leaves alone (decision 3472). Force, a split and a dropped
+/// batch end every wait.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub enum Kept {
+    /// Not part of the minimum: Land now ends the wait.
+    #[default]
+    No,
+    /// Lint and the build floor: Land now never ends the wait.
+    Always,
+    /// The regression set and the own tests: only the owner passing the minimum ends the wait.
+    UntilBypass,
 }
 
 /// The error a batch's broker wait returns when the owner pressed Land now or Force on a
@@ -5435,7 +5894,12 @@ impl BatchOwner {
             project: self.project.clone(),
             ..Default::default()
         };
-        m.land_now(d).is_some() || m.forced(d).is_some()
+        let ends_on_land_now = match self.kept {
+            Kept::No => true,
+            Kept::Always => false,
+            Kept::UntilBypass => m.minimum_bypassed(d),
+        };
+        (ends_on_land_now && m.land_now(d).is_some()) || m.forced(d).is_some()
     }
 
     /// Is anything still waiting for this batch's request?
@@ -7594,9 +8058,19 @@ pub fn spec_for(
         skip: vec![],
         shard_command: None,
         partial_lists: false,
+        keep_delivered: false,
         shards_wanted: 0,
         width: 0,
     }
+}
+
+/// A rerun watches no suite: its spec is still that suite's, for what the runner is told by name
+/// (the exit-scripts skips, the toolchains, the test executable limit). A named spec keeps its own.
+pub fn named_for(mut spec: RunSpec, suite: Option<&mason_testing::Suite>) -> RunSpec {
+    if spec.suite.is_empty() {
+        spec.suite = suite.map(|s| s.name.clone()).unwrap_or_default();
+    }
+    spec
 }
 
 /// The project's `[remote_runs] test_env` added to the run's environment; a name the run
@@ -7678,7 +8152,9 @@ fn run_or_fallback_inner(
         }
         Err(Fail::Environmental(why))
             if why.starts_with(NO_RESULT_INFRA)
-                || (site.fallback_local && foreign_os(&spec.runs_on, site.host_os)) =>
+                || (site.fallback_local
+                    && !site.default_label_free
+                    && foreign_os(&spec.runs_on, site.host_os)) =>
         {
             // This Mac never takes a Windows or Linux suite, and a run that found no place ends
             // here: its units go back and the caller records "no result (infrastructure)".
@@ -7800,11 +8276,11 @@ pub fn wait_for_grant(
     if !granted {
         if over.get() && stop().is_none() {
             let waited = site.clock.now_ms().saturating_sub(began) / 1000;
-            let can_move = live_move(site).is_some_and(|m| (m.room)().is_none());
-            if can_move {
-                if let Some(m) = &site.node_move {
-                    note_move(&m.key);
-                }
+            let unit = live_move(site, &spec.tree_key)
+                .and_then(|m| (m.reserve)().map(|unit| (m, unit)));
+            let can_move = unit.is_some();
+            if let Some((m, unit)) = unit {
+                m.moved(&spec.tree_key, unit);
             }
             let why = if can_move {
                 format!(
@@ -8004,15 +8480,21 @@ pub(crate) fn run_retrying_check(
                 Err(Fail::Error(e)) => Err(e),
             };
         };
+        // A run moved to a node (#2523) is the caller's to place, not GitHub's to run again.
+        if why.starts_with(MOVED_TO_NODE) {
+            said(&why);
+            grant.give_runners();
+            return Ok((None, notes));
+        }
         if hand_back_pickup && why.starts_with(NO_RUNNER_PICKED_UP) {
             said(&why);
             grant.give_runners();
             return Ok((None, notes));
         }
         let cut_off = matches!(&r, Ok(Outcome::Done(f)) if f.timed_out);
-        // A favor-remote run that came back here on purpose (#833) is the placement mode's
-        // answer, not a miss to retry on GitHub.
-        if n == 0 && site.fallback_local && why.contains("(favor-remote:") {
+        // A run that came back here on purpose (#833) is the placement mode's answer, not a
+        // miss to retry on GitHub.
+        if n == 0 && site.fallback_local && why.contains(SPILLED_HERE) {
             said(&format!("{why}; running it on this Mac"));
             grant.give_back();
             return Ok((None, notes));
@@ -8457,6 +8939,7 @@ mod tests {
             skip: vec![],
             shard_command: None,
             partial_lists: false,
+            keep_delivered: false,
             shards_wanted: 0,
             width: 0,
         }
@@ -8527,6 +9010,17 @@ mod tests {
         download_names: Mutex<Vec<String>>,
         /// A `build` job listed before the run jobs, with this status (a sharded run's build).
         build_status: Mutex<Option<&'static str>>,
+        /// The quota used up for a while: see [`Blackout`].
+        blackout: Mutex<Option<Blackout>>,
+    }
+
+    /// Every request is refused for the quota for `len_ms`, from the first read of the run after
+    /// `looks` of them.
+    struct Blackout {
+        clock: Arc<FakeClock>,
+        looks: u32,
+        len_ms: u64,
+        until: Option<u64>,
     }
 
     impl FakeGh {
@@ -8556,7 +9050,22 @@ mod tests {
                 download_fails: Mutex::new(0),
                 download_names: Mutex::new(vec![]),
                 build_status: Mutex::new(None),
+                blackout: Mutex::new(None),
             })
+        }
+        fn refused(&self, url: &str) -> bool {
+            let mut b = self.blackout.lock().unwrap();
+            let Some(b) = b.as_mut() else {
+                return false;
+            };
+            let now = b.clock.now_ms();
+            if b.until.is_none()
+                && url.ends_with("/actions/runs/4242")
+                && *self.looks.lock().unwrap() >= b.looks
+            {
+                b.until = Some(now + b.len_ms);
+            }
+            b.until.is_some_and(|u| now < u)
         }
         fn requests(&self) -> Vec<String> {
             self.log.lock().unwrap().clone()
@@ -8612,6 +9121,13 @@ mod tests {
                 .lock()
                 .unwrap()
                 .push(format!("{} {}", r.method, r.url));
+            if self.refused(&r.url) {
+                return Ok(Response {
+                    status: 429,
+                    headers: vec![("retry-after".into(), "60".into())],
+                    body: "{\"message\":\"API rate limit exceeded\"}".into(),
+                });
+            }
             if let Mode::Status(code) = self.mode {
                 return Ok(Response {
                     status: code,
@@ -8923,7 +9439,7 @@ mod tests {
             remote: "origin".into(),
             base_ref: "origin/main".into(),
             workflow: "mason-run.yml".into(),
-            branch_workflows: false,
+            branch_workflows: Default::default(),
             pickup_timeout: Duration::from_secs(1200),
             fallback_local: fallback,
             spill_after: None,
@@ -8936,6 +9452,7 @@ mod tests {
             // Linux, the OS of the tests' `ubuntu-latest` runs, so a fallback here is allowed on any
             // machine that runs the test; the OS rule has its own test.
             host_os: crate::nodes::Os::Linux,
+            default_label_free: false,
             gh: GitHub::new(
                 gh,
                 "https://api.github.com",
@@ -9120,7 +9637,7 @@ mod tests {
             &r.wt,
             "origin/main",
             Some("mason-run.yml"),
-            false,
+            &BranchWorkflows::Base,
             &["scripts/*.sh".to_string()],
             "{}",
             "m",
@@ -9412,6 +9929,21 @@ mod tests {
                 let got = v["env"].get(k).and_then(|x| x.as_str());
                 assert_eq!(got, skip.then_some("1"), "{suite} {k}");
             }
+        }
+    }
+
+    #[test]
+    fn a_rerun_that_watches_no_suite_keeps_the_suites_skips() {
+        let cmd = "bash scripts/run-changed-exit-scripts.sh";
+        let suite = mason_testing::Suite::new("exit-scripts", cmd, mason_testing::ParserKind::Regex);
+        let limit = Duration::from_secs(60);
+        let sp = named_for(
+            spec_for("p", "r", None, "true", limit, &[], "ubuntu-latest", ""),
+            Some(&suite),
+        );
+        let v: serde_json::Value = serde_json::from_str(&run_json(&sp)).unwrap();
+        for k in ["MASON_SKIP_SWIFT", "MASON_SKIP_COMPOSE"] {
+            assert_eq!(v["env"][k], "1", "{k}");
         }
     }
 
@@ -10841,6 +11373,106 @@ mod tests {
         assert_eq!(gh.cancels.lock().unwrap().len(), 1);
     }
 
+    /// A run of `mode` picked up, after which every request is refused for the quota until past
+    /// its limit of 600 s.
+    fn blacked_out(mode: Mode, id: &str) -> (Finished, Arc<FakeGh>) {
+        token();
+        let r = repo();
+        let t = tempfile::tempdir().unwrap();
+        let zip = artifact(t.path(), HUNG_OUT, 0, None);
+        let gh = FakeGh::new(&r, &zip, mode);
+        let clk = clock();
+        *gh.blackout.lock().unwrap() = Some(Blackout {
+            clock: clk.clone(),
+            looks: 2,
+            len_ms: 900_000,
+            until: None,
+        });
+        let s = site(&r, gh.clone(), clk, false);
+        let logs = tempfile::tempdir().unwrap();
+        let Outcome::Done(f) =
+            execute(&s, &spec(id), logs.path(), &|| None, &Grant::test()).unwrap()
+        else {
+            panic!("not done");
+        };
+        assert!(gh.blackout.lock().unwrap().as_ref().unwrap().until.is_some());
+        (f, gh)
+    }
+
+    fn cancels_sent(gh: &FakeGh) -> usize {
+        let sent = gh.requests();
+        sent.iter().filter(|q| q.ends_with("/cancel")).count()
+    }
+
+    #[test]
+    fn a_run_that_ended_while_the_quota_refused_requests_is_collected_not_timed_out() {
+        let (f, gh) = blacked_out(Mode::Normal, "q1");
+        assert!(!f.timed_out && f.code == 0, "{}", f.output);
+        assert_eq!(f.output, HUNG_OUT);
+        assert_eq!(cancels_sent(&gh), 0);
+    }
+
+    #[test]
+    fn a_run_still_going_when_the_quota_is_back_past_its_limit_is_cut_off() {
+        let (f, gh) = blacked_out(Mode::Hung, "q2");
+        assert!(f.timed_out);
+        assert!(f
+            .output
+            .contains("the run was cancelled after its limit of 600 s"));
+        assert_eq!(cancels_sent(&gh), 1);
+    }
+
+    /// A run left (a detached stop) once picked up and attached to again past its limit, when
+    /// `then` has set what GitHub answers from there on.
+    fn taken_over_past_its_limit(
+        id: &str,
+        then: impl FnOnce(&Repo, &Path, Arc<FakeGh>) -> Arc<FakeGh>,
+    ) -> (Result<Outcome, Fail>, Arc<FakeGh>) {
+        token();
+        let r = repo();
+        let t = tempfile::tempdir().unwrap();
+        let zip = artifact(t.path(), HUNG_OUT, 0, None);
+        let gh = FakeGh::new(&r, &zip, Mode::Normal);
+        let clk = clock();
+        let s = site(&r, gh.clone(), clk.clone(), false);
+        let logs = tempfile::tempdir().unwrap();
+        let picked = || (*gh.looks.lock().unwrap() >= 2).then_some(StopWhy::Detached);
+        let left = execute(&s, &spec(id), logs.path(), &picked, &Grant::test()).unwrap();
+        assert!(matches!(left, Outcome::Stopped(StopWhy::Detached)));
+        clk.sleep(900_000);
+        let gh = then(&r, &zip, gh.clone());
+        let s = site(&r, gh.clone(), clk, false);
+        let got = execute(&s, &spec(id), logs.path(), &|| None, &Grant::test());
+        (got, gh)
+    }
+
+    #[test]
+    fn a_run_taken_over_past_its_limit_that_ended_green_is_collected() {
+        // The second time its artifact answers late: a run seen to have ended is not cut off.
+        for (id, late) in [("q3", 0), ("q4", 1)] {
+            let (got, gh) = taken_over_past_its_limit(id, |_, _, gh| {
+                *gh.download_fails.lock().unwrap() = late;
+                gh
+            });
+            let Ok(Outcome::Done(f)) = got else {
+                panic!("not done");
+            };
+            assert!(!f.timed_out && f.code == 0, "{id}: {}", f.output);
+            assert_eq!(f.output, HUNG_OUT, "{id}");
+            assert_eq!(cancels_sent(&gh), 0, "{id}");
+        }
+    }
+
+    #[test]
+    fn a_run_taken_over_past_its_limit_that_github_never_answers_for_ends_as_an_outage() {
+        let (got, _) =
+            taken_over_past_its_limit("q5", |r, zip, _| FakeGh::new(r, zip, Mode::Status(502)));
+        let Err(Fail::Environmental(why)) = got else {
+            panic!("not an outage");
+        };
+        assert!(why.contains("GitHub did not answer"), "{why}");
+    }
+
     #[test]
     fn a_run_cancelled_at_its_limit_writes_the_result_files_its_artifact_holds() {
         token();
@@ -11178,41 +11810,58 @@ mod tests {
     /// #833: a favor-remote run unpicked past `spill_after` comes back at once when this machine
     /// has room (cancelled on GitHub, ref deleted), not after the pickup timeout; without room it
     /// keeps waiting on GitHub and comes back when room appears (it is no longer sent back at the
-    /// timeout into a held queue); under plain `remote` it is not spilled. The fake clock drives
-    /// time; only outcomes are asserted.
+    /// timeout into a held queue); under plain `remote` it is not spilled. `favor-local` does the
+    /// same with the project's default Linux label on a Mac, and a suite that names Windows
+    /// stays on GitHub. The fake clock drives time; only outcomes are asserted.
     #[test]
     fn an_unpicked_favor_remote_run_comes_back_early_when_this_machine_has_room() {
         token();
         let t = tempfile::tempdir().unwrap();
         let zip = artifact(t.path(), GREEN, 0, None);
-        // (fallback, asks answered "no room" before room appears, comes back before the timeout?)
-        for (fallback, no_for, early, local) in [
-            (true, 0, true, true),
-            (true, 1000, false, true),
-            (false, 0, false, false),
+        use crate::nodes::Os;
+        let mut windows = mason_testing::Suite::new("w", "c", mason_testing::ParserKind::Tap);
+        windows.runs_on = Some("windows-2022".into());
+        // (fallback, favor-local on a Mac, the suite, asks answered "no room" before room
+        // appears, comes back before the timeout?, comes back?)
+        for (fallback, favor_local, suite, no_for, early, local) in [
+            (true, false, None, 0, true, true),
+            (true, false, None, 1000, false, true),
+            (false, false, None, 0, false, false),
+            (true, true, None, 0, true, true),
+            (true, true, Some(&windows), 0, false, false),
         ] {
+            let case = format!("{fallback} {favor_local} {} {no_for}", suite.is_some());
             let r = repo();
             let gh = FakeGh::new(&r, &zip, Mode::NeverPicked);
             let clk = clock();
             let mut s = site(&r, gh.clone(), clk.clone(), fallback);
             s.spill_after = Some(Duration::from_secs(30));
             s.local_room = Some(room_after(no_for).0);
+            if favor_local {
+                s.host_os = Os::Macos;
+                s.default_label_free = true;
+            }
+            let s = s.for_suite(suite);
             let logs = tempfile::tempdir().unwrap();
             let start = clk.now_ms();
             // Plain `remote` is not spilled and, with no fallback, ends at the timeout.
+            let mut run = spec("x9");
+            if let Some(r) = suite.and_then(|w| w.runs_on.clone()) {
+                run.runs_on = r;
+            }
             let out = run_or_fallback(
                 &s,
-                &spec("x9"),
+                &run,
                 logs.path(),
                 &give_up_after_many_looks(),
                 &Grant::test(),
             );
-            assert_eq!(matches!(out, Ok(None)), local, "{fallback} {no_for}");
+            assert_eq!(matches!(out, Ok(None)), local, "{case}");
             let waited = clk.now_ms() - start;
             assert_eq!(
                 waited < s.pickup_timeout.as_millis() as u64,
                 early,
-                "{fallback} {no_for}: {waited}"
+                "{case}: {waited}"
             );
             assert_eq!(gh.cancels.lock().unwrap().len(), 1);
             assert_eq!(refs(&r.bare), "");
@@ -11380,6 +12029,48 @@ mod tests {
         assert!(!foreign_os("self-hosted", Os::Macos));
     }
 
+    /// The tree key of [`spec`]: moves are counted per run of a tree.
+    const TREE: &str = "treekey+abc";
+
+    /// A node move that takes a real unit of a node with plenty when `room`, and none otherwise;
+    /// its record is in the directory returned, which keeps it.
+    fn test_move(after_s: u64, room: bool) -> (NodeMove, tempfile::TempDir) {
+        let dir = tempfile::tempdir().unwrap();
+        let cfg = crate::sched::ResourceCfg {
+            pools: std::collections::BTreeMap::from([("node:n1".to_string(), 8)]),
+            ..Default::default()
+        };
+        let broker = crate::sched::Broker::new(
+            dir.path().join("locks"),
+            dir.path().join("limits.kv"),
+            &cfg,
+            2,
+            crate::cpu::FakeCpu::new(0),
+            &[],
+        )
+        .unwrap();
+        let reserve: ReserveFn = Arc::new(move || {
+            room.then(|| Reserved {
+                nid: "n1".into(),
+                name: "marmot".into(),
+                lease: broker
+                    .acquire(
+                        mason_core::TaskId(1),
+                        "move",
+                        mason_scheduler::Rank::new(false, 3, 0, 1, 1, false),
+                        mason_scheduler::Needs::of(&[("node:n1", 1)]),
+                        &|| true,
+                        &mut |_| {},
+                    )
+                    .unwrap(),
+                on_move: None,
+            })
+        });
+        let record = dir.path().join("moves");
+        let m = NodeMove::new("test-step".into(), Duration::from_secs(after_s), record, reserve);
+        (m, dir)
+    }
+
     /// #2523: a run no runner has picked up for the move bound is cancelled when a node has room
     /// for it, and the caller places it there. The run did no work; its ref is deleted.
     #[test]
@@ -11392,10 +12083,8 @@ mod tests {
         let clk = clock();
         let mut s = site(&r, gh.clone(), clk.clone(), false);
         // Well under the pickup timeout: it is the node's room that ends the wait.
-        s.node_move = Some(NodeMove {
-            key: "test-step-1".into(),            after: Duration::from_secs(30),
-            room: Arc::new(|| None),
-        });
+        let (mv, _kept) = test_move(30, true);
+        s.node_move = Some(mv);
         let logs = tempfile::tempdir().unwrap();
         let start = clk.now_ms();
         let out = run_or_fallback(
@@ -11425,13 +12114,12 @@ mod tests {
         let mut s = site(&r, gh.clone(), clk.clone(), false);
         let asked = Arc::new(std::sync::atomic::AtomicU32::new(0));
         let a = asked.clone();
-        s.node_move = Some(NodeMove {
-            key: "test-step-2".into(),            after: Duration::from_secs(30),
-            room: Arc::new(move || {
-                a.fetch_add(1, Ordering::SeqCst);
-                Some("no node has room".into())
-            }),
+        let (mut mv, _kept) = test_move(30, false);
+        mv.reserve = Arc::new(move || {
+            a.fetch_add(1, Ordering::SeqCst);
+            None
         });
+        s.node_move = Some(mv);
         let logs = tempfile::tempdir().unwrap();
         let out = run_or_fallback(
             &s,
@@ -11456,10 +12144,8 @@ mod tests {
         let gh = FakeGh::picked_after(&r, &zip, Mode::Normal, 1);
         let clk = clock();
         let mut s = site(&r, gh.clone(), clk.clone(), false);
-        s.node_move = Some(NodeMove {
-            key: "test-step-3".into(),            after: Duration::from_secs(3600),
-            room: Arc::new(|| None),
-        });
+        let (mv, _kept) = test_move(3600, true);
+        s.node_move = Some(mv);
         let logs = tempfile::tempdir().unwrap();
         let out = run_or_fallback(
             &s,
@@ -11476,7 +12162,7 @@ mod tests {
     /// returns the outcome, the cancels made and how often the step was moved.
     fn run_unpicked_with_build(
         id: &str,
-        key: &str,
+        mv: &NodeMove,
         build: Option<&'static str>,
     ) -> (Result<Option<Outcome>, String>, usize) {
         token();
@@ -11487,11 +12173,7 @@ mod tests {
         *gh.build_status.lock().unwrap() = build;
         let clk = clock();
         let mut s = site(&r, gh.clone(), clk.clone(), false);
-        s.node_move = Some(NodeMove {
-            key: key.into(),
-            after: Duration::from_secs(120),
-            room: Arc::new(|| None),
-        });
+        s.node_move = Some(mv.clone());
         let logs = tempfile::tempdir().unwrap();
         let end = clk.now_ms() + 20 * 60_000;
         let c = clk.clone();
@@ -11504,47 +12186,45 @@ mod tests {
     /// A sharded run whose `build` job compiles is being worked: it is not moved to a node.
     #[test]
     fn a_run_with_its_build_job_running_is_not_moved_to_a_node_as_unpicked() {
-        let key = "test-build-running";
-        let (out, _) = run_unpicked_with_build("x30", key, Some("in_progress"));
+        let (mv, _kept) = test_move(120, true);
+        let (out, _) = run_unpicked_with_build("x30", &mv, Some("in_progress"));
         assert!(!matches!(out, Ok(None)), "not handed back for a node");
         if let Err(e) = &out {
             assert!(!e.contains(MOVED_TO_NODE), "{e}");
         }
-        assert_eq!(moves_of(key), 0);
+        assert_eq!(moves_of(&mv, TREE), 0);
     }
 
     /// With no job started (the build still queued) the run is moved after the bound as before.
     #[test]
     fn a_run_with_nothing_started_is_still_moved_after_the_bound() {
-        let key = "test-nothing-started";
-        let (out, cancels) = run_unpicked_with_build("x31", key, Some("queued"));
+        let (mv, _kept) = test_move(120, true);
+        let (out, cancels) = run_unpicked_with_build("x31", &mv, Some("queued"));
         assert!(matches!(out, Ok(None)), "handed back for a node");
         assert_eq!(cancels, 1);
-        assert_eq!(moves_of(key), 1);
+        assert_eq!(moves_of(&mv, TREE), 1);
+        assert!(mv.take().is_some(), "the unit is held for the caller");
     }
 
     /// A step moved twice already is not moved a third time: it runs where it is.
     #[test]
     fn a_step_moved_twice_runs_where_it_is() {
-        let key = "test-moved-twice";
-        note_move(key);
-        note_move(key);
-        assert_eq!(moves_of(key), 2);
+        let (mv, _kept) = test_move(1, true);
+        note_move(&mv, TREE);
+        note_move(&mv, TREE);
+        assert_eq!(moves_of(&mv, TREE), 2);
         let r = repo();
         let t = tempfile::tempdir().unwrap();
         let zip = artifact(t.path(), GREEN, 0, None);
         let gh = FakeGh::new(&r, &zip, Mode::NeverPicked);
         let mut s = site(&r, gh, clock(), false);
-        s.node_move = Some(NodeMove {
-            key: key.into(),
-            after: Duration::from_secs(1),
-            room: Arc::new(|| None),
-        });
-        assert!(live_move(&s).is_none());
-        s.node_move.as_mut().unwrap().key = "test-moved-once".into();
-        note_move("test-moved-once");
-        assert!(live_move(&s).is_some());
-        let (out, _) = run_unpicked_with_build("x32", key, None);
+        s.node_move = Some(mv.clone());
+        assert!(live_move(&s, TREE).is_none());
+        let (once, _kept_once) = test_move(1, true);
+        note_move(&once, TREE);
+        s.node_move = Some(once);
+        assert!(live_move(&s, TREE).is_some());
+        let (out, _) = run_unpicked_with_build("x32", &mv, None);
         assert!(!matches!(out, Ok(None)), "stays on GitHub");
     }
 
@@ -13210,7 +13890,7 @@ mod tests {
             remote: "origin".into(),
             base_ref: "origin/main".into(),
             workflow: "mason-run.yml".into(),
-            branch_workflows: false,
+            branch_workflows: Default::default(),
             pickup_timeout: Duration::from_secs(1200),
             fallback_local: false,
             spill_after: None,
@@ -13223,6 +13903,7 @@ mod tests {
             // Linux, the OS of the tests' `ubuntu-latest` runs, so a fallback here is allowed on any
             // machine that runs the test; the OS rule has its own test.
             host_os: crate::nodes::Os::Linux,
+            default_label_free: false,
             gh: GitHub::new(
                 gh.clone(),
                 "https://api.github.com",
@@ -13492,6 +14173,71 @@ mod tests {
         .unwrap();
         assert_eq!(second["matrix"], serde_json::json!([2]));
         assert_eq!(second["shards"], 3);
+    }
+
+    /// A 3-way map run against `lost`: each shard's artifact carries its result file, and a lost
+    /// shard sends nothing in the first run. Returns the answer, the fake and the checkout.
+    fn run_map_shards(lost: Vec<u32>) -> (Result<Outcome, Fail>, Arc<ShardGh>, Repo) {
+        let r = repo();
+        token();
+        let mut zips = std::collections::BTreeMap::new();
+        for k in 1..=3u32 {
+            let d = r._t.path().join(format!("shard{k}"));
+            std::fs::create_dir_all(&d).unwrap();
+            let file = format!("covmap-shard-{k}.kv");
+            zips.insert(k, artifact(&d, "measured\n", 0, Some((&file, "map\n"))));
+        }
+        let gh = Arc::new(ShardGh {
+            bare: r.bare.clone(),
+            zips,
+            lost,
+            shas: Mutex::new(vec![]),
+            hang_wave: None,
+            cancels: Mutex::new(0),
+            cut_zips: Default::default(),
+            at_limit: false,
+        });
+        let mut s = site(
+            &r,
+            FakeGh::new(&r, &artifact(r._t.path(), GREEN, 0, None), Mode::Normal),
+            clock(),
+            false,
+        );
+        s.gh = GitHub::new(
+            gh.clone(),
+            "https://api.github.com",
+            "o/r",
+            TokenRef::Env("MASON_TEST_REMOTE_TOKEN".into()),
+        );
+        let mut sp = sharded_spec("cm1", &[&[], &[], &[]]);
+        sp.partial_lists = true;
+        sp.keep_delivered = true;
+        sp.results_file = Some("covmap-shard-*.kv".into());
+        let dir = r._t.path().join("runs");
+        let out = execute_sharded(&s, &sp, &dir, &|| None, &Grant::test());
+        (out, gh, r)
+    }
+
+    #[test]
+    fn a_map_run_with_a_dead_shard_keeps_the_others_and_dispatches_once() {
+        let (out, gh, r) = run_map_shards(vec![2]);
+        let Ok(Outcome::Done(f)) = out else {
+            panic!("the delivered shards are the answer: {out:?}");
+        };
+        assert_eq!((f.code, f.missing.len()), (0, 0));
+        assert_eq!(f.parts.iter().map(|p| p.shard).collect::<Vec<_>>(), [1, 3]);
+        assert_eq!(gh.shas.lock().unwrap().len(), 1, "no shard is run again");
+        for (k, there) in [(1, true), (2, false), (3, true)] {
+            let file = r.wt.join(format!("covmap-shard-{k}.kv"));
+            assert_eq!(file.exists(), there, "shard {k}");
+        }
+    }
+
+    #[test]
+    fn a_map_run_where_every_shard_died_is_an_error() {
+        let (out, gh, _r) = run_map_shards(vec![1, 2, 3]);
+        assert!(matches!(out, Err(Fail::Environmental(_))), "{out:?}");
+        assert_eq!(gh.shas.lock().unwrap().len(), 1);
     }
 
     #[test]

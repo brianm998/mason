@@ -98,8 +98,11 @@ took=$((ended - started))
 echo "== the host ended $took ms after it started (budget 6000 ms)"
 [ "$took" -ge 5900 ] || die "stopped before its budget ran out ($took ms)"
 [ "$took" -le 8500 ] || die "the restart gave the step a fresh budget ($took ms; killed at 3000)"
+# The task's reason is only the latest failure's: a retry can replace the timeout's text
+# before this looks. The daemon's own warning in its log stays.
 end=$((SECONDS + 30))
-until m task show 0 2>/dev/null | grep -q "the step ran out of time"; do
+until grep -q "the step ran out of time" "$root/masond.log" ||
+  m task show 0 2>/dev/null | grep -q "the step ran out of time"; do
   [ $SECONDS -lt $end ] || { m task show 0 >&2; die "task show never said the step ran out of time"; }
   sleep 0.3
 done

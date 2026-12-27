@@ -88,6 +88,9 @@ pub struct Suite {
     pub level: String,
     /// Resources it holds while it runs, like `compile = 1`.
     pub uses: BTreeMap<String, u32>,
+    /// The definition wrote `uses` for this suite, also as `uses = {}`. A `run_check` then asks
+    /// for what the suite says rather than the test step's `test-suite`.
+    pub uses_declared: bool,
     /// The environment it runs against; empty means the local machine.
     pub env: String,
     /// Read results from this file (relative to the worktree) instead of the
@@ -139,6 +142,10 @@ pub struct Suite {
     /// in which no executed test matches one of them proved nothing about the change (#2374).
     /// Never read from a definition file.
     pub selected_tests: Vec<String>,
+    /// Set by the test step's base check for its run at the base commit (#3737): the base holds
+    /// no workflow edit of the task, so placement does not restrict it for one. Never read from a
+    /// definition file.
+    pub base_run: bool,
     /// Set by the landing rerun of a cut-off run: tests that were running far past their recorded
     /// time at the kill. A split run gives them a shard of their own (decision 2463). Never read
     /// from a definition file.
@@ -294,6 +301,14 @@ impl WholeLater {
 }
 
 impl Suite {
+    /// This suite as run at the base commit: see [`Suite::base_run`].
+    pub fn at_base(&self) -> Suite {
+        Suite {
+            base_run: true,
+            ..self.clone()
+        }
+    }
+
     pub fn new(name: &str, command: &str, parser: ParserKind) -> Suite {
         Suite {
             name: name.into(),
@@ -304,6 +319,7 @@ impl Suite {
             min_tests: 1,
             level: String::new(),
             uses: BTreeMap::new(),
+            uses_declared: false,
             env: String::new(),
             results_file: None,
             rerun: None,
@@ -322,6 +338,7 @@ impl Suite {
             narrow: None,
             narrowed: false,
             selected_tests: vec![],
+            base_run: false,
             isolate: vec![],
             narrow_packages: false,
             keep_on_skip: false,

@@ -201,6 +201,103 @@ fn a_thread_holding_a_world_takes_its_next_one_without_waiting() {
     assert_eq!(seen, ((true, false), (true, false), true));
 }
 
+/// Wait until `n` `take`s of this process are queued in `dir`.
+fn await_queued(dir: &std::path::Path, n: usize) {
+    let end = std::time::Instant::now() + LONG;
+    while slots::queued(dir) != n {
+        assert!(std::time::Instant::now() < end, "never {n} queued");
+        std::thread::sleep(std::time::Duration::from_millis(5));
+    }
+}
+
+const LONG: std::time::Duration = std::time::Duration::from_secs(120);
+
+#[test]
+fn waits_of_one_process_are_served_in_the_order_they_came() {
+    let dir = tempfile::tempdir().unwrap();
+    let first = slots::try_take(dir.path(), 1).unwrap();
+    let (tx, rx) = std::sync::mpsc::channel();
+    for i in 0..4 {
+        let (path, tx) = (dir.path().to_path_buf(), tx.clone());
+        std::thread::spawn(move || {
+            let held = slots::take(&path, 1, LONG);
+            let _ = tx.send((i, held.is_some()));
+        });
+        await_queued(dir.path(), i + 1);
+    }
+    drop(first);
+    // Each sends and then lets its slot go, which wakes the next one.
+    let order: Vec<_> = (0..4).map(|_| rx.recv_timeout(LONG).unwrap()).collect();
+    assert_eq!(order, [(0, true), (1, true), (2, true), (3, true)]);
+    assert_eq!(slots::held_count(dir.path(), 1), 0);
+}
+
+#[test]
+fn only_the_head_of_the_queue_looks_at_the_lock_files() {
+    let dir = tempfile::tempdir().unwrap();
+    let first = slots::try_take(dir.path(), 1).unwrap();
+    let path = dir.path().to_path_buf();
+    let head = std::thread::spawn(move || slots::take(&path, 1, LONG).is_some());
+    await_queued(dir.path(), 1);
+    let path = dir.path().to_path_buf();
+    let behind = std::thread::spawn(move || {
+        let held = slots::take(&path, 1, std::time::Duration::from_millis(200));
+        (held.is_some(), slots::looks_on_this_thread())
+    });
+    assert_eq!(behind.join().unwrap(), (false, 0));
+    drop(first);
+    assert!(head.join().unwrap());
+}
+
+#[test]
+fn a_head_that_gives_up_hands_its_turn_on() {
+    let dir = tempfile::tempdir().unwrap();
+    let first = slots::try_take(dir.path(), 1).unwrap();
+    let path = dir.path().to_path_buf();
+    let impatient = std::thread::spawn(move || {
+        slots::take(&path, 1, std::time::Duration::from_millis(100)).is_some()
+    });
+    let path = dir.path().to_path_buf();
+    let patient = std::thread::spawn(move || slots::take(&path, 1, LONG).is_some());
+    assert!(!impatient.join().unwrap());
+    drop(first);
+    assert!(patient.join().unwrap());
+    assert_eq!(slots::queued(dir.path()), 0);
+}
+
+#[test]
+fn a_waiter_gets_a_slot_another_process_lets_go() {
+    let dir = tempfile::tempdir().unwrap();
+    let mut holder = Command::new(std::env::current_exe().unwrap())
+        .args(["--exact", "holder_child", "--test-threads=1", "--nocapture"])
+        .env("MASON_HOLD_DIR", dir.path())
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .spawn()
+        .unwrap();
+    await_line(&mut holder, "HELD 2");
+    let path = dir.path().to_path_buf();
+    let waiter = std::thread::spawn(move || slots::take(&path, 2, LONG).is_some());
+    await_queued(dir.path(), 1);
+    drop(holder.stdin.take());
+    assert!(holder.wait().unwrap().success());
+    assert!(waiter.join().unwrap());
+}
+
+#[test]
+fn a_released_slot_is_left_to_others_only_at_an_even_split() {
+    // Alone, always taken again at once.
+    assert!(!slots::yields(7, 8, 1));
+    // Two processes, one below half: taken again. At half: nothing to give.
+    assert!(!slots::yields(3, 8, 2));
+    assert!(slots::yields(4, 8, 2));
+    // Eight slots among three: a process back at two leaves the odd one to the others.
+    assert!(!slots::yields(1, 8, 3));
+    assert!(slots::yields(2, 8, 3));
+    // More processes than slots: everybody takes turns.
+    assert!(slots::yields(0, 2, 5));
+}
+
 #[test]
 fn shares_round_up_so_no_slot_is_left_idle() {
     assert_eq!(slots::share(8, 1), 8);
@@ -389,6 +486,41 @@ fn the_hung_line_has_a_stable_format() {
         slots::hung_line(1500, "it::a::b", 1),
         "mason-world-hung 1500 it::a::b killed after 1 s"
     );
+}
+
+/// A test that has held its world for long is named with what it waits for, once. The limit
+/// is a parameter and the lines are asked for by name, so nothing is printed and no other
+/// test's world is marked.
+#[test]
+fn a_slow_holder_is_named_with_what_it_waits_for_once() {
+    use std::time::Duration;
+    std::thread::Builder::new()
+        .name("slow::holder".into())
+        .spawn(|| {
+            let dir = tempfile::tempdir().unwrap();
+            let _held = slots::try_take(dir.path(), 1).unwrap();
+            let lines = |after| slots::slow_lines(after, Some("slow::holder"));
+            let mut said = vec![];
+            support::wait_for("both to land", 1, || {
+                assert!(lines(Duration::from_secs(24 * 3600)).is_empty());
+                said = lines(Duration::ZERO);
+                true
+            });
+            assert_eq!(said.len(), 1, "{said:?}");
+            assert!(said[0].starts_with("mason-world-slow "), "{said:?}");
+            assert!(
+                said[0].ends_with(" slow::holder waiting for: both to land"),
+                "{said:?}"
+            );
+            assert!(lines(Duration::ZERO).is_empty(), "said twice");
+            drop(_held);
+            let _next = slots::try_take(dir.path(), 1).unwrap();
+            let said = lines(Duration::ZERO);
+            assert!(said[0].ends_with(" slow::holder not in a wait"), "{said:?}");
+        })
+        .unwrap()
+        .join()
+        .unwrap();
 }
 
 /// A holder that exceeds the hold limit has its recorded child killed; one under it is left

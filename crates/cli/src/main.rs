@@ -20,12 +20,12 @@
 //! mason task land-now <id> | force <id> [--reason R]
 //! mason landing abandon <batch> --reason R
 //! mason landing --conflicts
+//! mason landing --verbose
 //! mason landing lift-post-land --project P --reason R
 //! mason task open <id> [--anyway]
 //! mason approve-protected-always [--project P] --for 4h | --until-off | --off | --status
 //! mason express on [--project P] [--hours H] --reason R | off | status
 //! mason testing-pause start [--project P] [--scope landing|all] [--set waiting|waiting-and-testing|until-empty|list --tasks N,M] [--hours H] --reason R | status | end
-//! mason nightly-lift [--project P] --hours N --reason R | --off | status
 //! mason pause [--project P] [--mode all|claims|landing] --for 2h | mason resume [--project P] [--mode M] | mason pause list
 //! mason ssh-key list | use <path> [--project P]
 //! mason alerts [--all] | mason metrics [--days N]
@@ -78,6 +78,7 @@ mod release;
 mod remote;
 mod remove;
 mod resources;
+mod schedule_run;
 mod service;
 mod submit;
 mod testing;
@@ -147,10 +148,6 @@ mason: command-line client for the MASON pipeline
                               [--tasks N,M] [--hours H] --reason R | status | end
                                       owner only: fast-track a set of the project's tasks through landing
                                       (an open tests:all debt each) for up to 24 h; `end` stops it now
-  mason nightly-lift [--project P] --hours N --reason R | --off | status
-                                      owner only: lift the hold a red full test puts on the project's
-                                      queued non-urgent tasks, for 1 to 24 h; `--off` ends it now;
-                                      the project defaults to mason
   mason approve-protected-always [--project P] --for 4h | --until-off | --off | --status
                                       owner only: standing approval of protected file changes in the
                                       project for 1h to 168h (or until turned off); never covers a
@@ -190,7 +187,7 @@ mason: command-line client for the MASON pipeline
   mason task refresh <id>             ask the tracker now (what opening a task does)
   mason landing lift-post-land --project P --reason R   owner only: end the post-land hold on admissions, in memory and in the store
   mason landing close-window --project P   owner only: stop waiting for the batch window; the next group forms now and lands with its tests
-  mason task land-now <id> [--off] [--batch] | force <id> [--reason R]   marks the task and records an override and a debt
+  mason task land-now <id> [--off] [--batch] [--skip-own-tests-and-regression --reason R] | force <id> [--reason R]   marks the task and records an override and a debt
   mason task open <id> [--anyway]     open an interactive agent in the task's worktree, resuming its session
   mason diagnosis show <id> [--follow]  one diagnosis: subject, state, model, the agent's transcript (--follow: keep printing as it grows); <id> is its number or the live-.. key of a running one
   mason diagnosis chat <id> [--access read_only|write]   open (or return) the owner session about it (owner only)
@@ -217,7 +214,7 @@ mason: command-line client for the MASON pipeline
                                       send-back rate per step by how full the agent's context got
   mason report [--days N] [--project P]   throughput, send-backs, waits, interventions, diagnosis causes, host losses, flakes, debts
   mason digest [--days N] [--project P]   landed, interventions, time by state, skips, forced landings (recorded data only)
-  mason schedule list | run <name> [--force]    recurring jobs (introspect, review, <project>/<schedule>); run one now (a full test follows the record unless --force)
+  mason schedule list | run <name> [--force]    recurring jobs (introspect, review, <project>/<schedule>); run one now and follow it (a full test follows the record unless --force)
   mason review [status | run]         the nightly pipeline review: its settings, last and next run; run one now
   mason review set [--enabled true|false] [--at HH:MM] [--every-days N] [--model M] [--effort E] [--max-proposals N]
   mason triage list | review <id> (--agree | --disagree)   triage's audited answers and the command's suggestions
@@ -317,6 +314,7 @@ mason: command-line client for the MASON pipeline
   mason node pair-code | accept on|off | status | doctor | jobs | stop-jobs | coordinators [remove NAME]
                                       this Mac as a node, taking compile and test runs from a coordinator
   mason node list | add [NAME | --host H:PORT --fp F] [--code C] | remove NAME | use on|off
+  mason node load [NAME] [--hours N]  each node's load by hour (24 h; 30 days are kept), --json too
   mason node update NAME | --all      send a node the runtime this coordinator runs, now (`mason update` does it for every node)
   mason node export-runtime --arch arm64|x86_64 --out DIR   the signed runtime and MASON Daemon.app for a node
                                       the coordinator's nodes: found, paired, whether each takes work
@@ -329,6 +327,7 @@ mason: command-line client for the MASON pipeline
   mason provider test <account> [--keep] [--record DIR]   one real explore session on an account, to prove login, MCP and a submission
   mason provider bench <account>      measure a model account: speed, first-token time, a fixed set of tasks
   mason provider stats [--days N] [--json]   per account, measured on MASON's own steps: steps, landed, first try, rejections, red checks, time, tokens, cost
+  mason provider stats --by model [--project P]   per project, account, model and effort of a task's first develop session; not a controlled comparison: Opus gets the last rounds and the harder tasks
   mason llm routing [preferred-always|preferred-normally|preferred|balanced]   show or set how new tasks are spread over accounts
   mason llm policy [speed|fiscal-restraint]   show or set the spend policy: fiscal-restraint never starts a session that costs
                                       extra money, tasks wait for a free account; speed uses every account when work waits,
@@ -336,9 +335,15 @@ mason: command-line client for the MASON pipeline
   mason release list [--project P] [--train T] [--json]   builds of release trains, grouped by version, the public one marked
   mason release show <id | project/train --last> [--json]   one build: steps, timings, runs, artifacts, notes, outcome
   mason release version <project> [--train T] [--check X.Y.Z] [--json]   last public release, newest build, default version, next build number, and whether a typed version is allowed
+  mason release start <project> [--train T] [--version X.Y.Z] [--allow-empty] [--ci-override REASON] [--dry-run]   build a release into a draft
+  mason release cancel <id|tag>       stop a running build
+  mason release retry <id|tag> [--ci-override REASON]   rerun the failed jobs into the kept draft, or build the version again
+  mason release watch <id|tag> [--json]   follow a build
+  mason release clear-failed <project> [--train T]   discard a failed build (after upload: its draft is deleted); tags stay
   mason release cleanup <project> [--train T] [--yes]   list the superseded drafts and, after you confirm, delete them from GitHub (owner only; never runs on its own)
   mason usage [--account A] [--json]  each provider account: limit windows, overage, tokens and cost
   mason landing                       batches, phases, freezes, and the landing queue (with each waiting task's conflicts and each batch's plan)
+  mason landing --verbose             also each test known red on the base, with its first base and fix
   mason landing --conflicts           the whole conflict graph of the waiting tasks: pairs, files, kind
   mason landing abandon <batch> --reason R   stop a running batch and queue its tasks again (owner only; no strike, debt or send-back)
   mason self                          MASON on its own repository: limits, and changes held for you
@@ -518,6 +523,25 @@ fn answer_text(words: &[String]) -> String {
     words.join(" ")
 }
 
+/// What `land-now` and `force` print: the debts recorded, if any, then what happens now.
+fn land_override_reply(r: &Value) -> String {
+    let debts: Vec<u64> = match r["debts"].as_array() {
+        Some(v) => v.iter().filter_map(Value::as_u64).collect(),
+        None => r["debt"].as_u64().into_iter().collect(),
+    };
+    let note = r["note"].as_str().unwrap_or("");
+    if debts.is_empty() {
+        return note.to_string();
+    }
+    let ids = debts
+        .iter()
+        .map(|d| format!("#{d}"))
+        .collect::<Vec<_>>()
+        .join(", ");
+    let word = if debts.len() == 1 { "Debt" } else { "Debts" };
+    format!("{word} {ids} recorded. {note}")
+}
+
 fn task_id(a: &mut Args) -> u64 {
     let s = a
         .pos()
@@ -644,7 +668,6 @@ fn take_globals(a: &mut Args) {
                 | "answer"
                 | "testing-pause"
                 | "express"
-                | "nightly-lift"
                 | "abandon"
         )
     });
@@ -969,12 +992,13 @@ fn main() {
         let p =
             mason_daemon::config::load_project(&config_dir, &project).unwrap_or_else(|e| die(&e));
         let ag = p.agent();
+        let (_, sandbox) = p.sandbox_report(std::env::var_os("PATH").as_deref());
         if json_out {
             let names: Vec<&str> = ag.adapters().iter().map(|x| x.name()).collect();
             let denied: Vec<&str> = ag.agents_deny.iter().map(|x| x.name()).collect();
             println!(
                 "{:#}",
-                json!({"project": p.id, "agents": names, "default": ag.provider.name(), "denied": denied, "protections": p.agents_report()})
+                json!({"project": p.id, "agents": names, "default": ag.provider.name(), "denied": denied, "protections": p.agents_report(), "sandbox": sandbox})
             );
             exit(0);
         }
@@ -984,6 +1008,7 @@ fn main() {
         if let Some(w) = p.lock_warning() {
             println!("warning: {w}");
         }
+        println!("{sandbox}");
         println!("agents:");
         for line in p.agents_report() {
             println!("  {line}");
@@ -2320,52 +2345,6 @@ fn main() {
                 _ => println!("{}", testing_pause_text(&project, &r)),
             }
         }
-        "nightly-lift" => {
-            // Owner only: let queued tasks start while the full test is red (#2425).
-            let project = a.opt("--project").unwrap_or_else(|| "mason".to_string());
-            let off = a.flag("--off");
-            let hours = a.opt("--hours");
-            let reason = a.opt("--reason");
-            let sub = a.pos();
-            finish(&a);
-            let path = format!("/projects/{project}/nightly-lift");
-            let status = sub.as_deref() == Some("status");
-            if let Some(other) = sub.as_deref().filter(|s| *s != "status") {
-                die(&format!("unknown nightly-lift command {other:?}\n\n{HELP}"));
-            }
-            if [off, status, hours.is_some()]
-                .iter()
-                .filter(|m| **m)
-                .count()
-                != 1
-            {
-                die("nightly-lift takes one of --hours N --reason R, --off or status");
-            }
-            let r = if status {
-                or_die(d.call("GET", &path, None))
-            } else if off {
-                act_as_owner();
-                or_die(d.call("DELETE", &path, None))
-            } else {
-                let hours: u64 = hours
-                    .and_then(|v| v.parse().ok())
-                    .unwrap_or_else(|| die("--hours is a number 1 to 24"));
-                let reason = reason.unwrap_or_default();
-                if reason.trim().is_empty() {
-                    die("say why the hold is lifted: --reason R");
-                }
-                act_as_owner();
-                or_die(d.call(
-                    "POST",
-                    &path,
-                    Some(&json!({"hours": hours, "reason": reason})),
-                ))
-            };
-            if json_out {
-                return println!("{r:#}");
-            }
-            println!("{}", nightly_lift_text(&project, &r, now_ms()));
-        }
         "approve-protected-always" => {
             // Owner only: allow protected-file changes in a project for a while (#2496).
             let project = project_of(&mut a);
@@ -2470,12 +2449,22 @@ fn main() {
                 Ok(n) if n > 0 => n,
                 _ => die("--days wants a positive number"),
             });
+            let by_model = match a.opt("--by").as_deref() {
+                None => false,
+                Some("model") => true,
+                Some(_) => die("--by takes model"),
+            };
+            let project = if by_model { a.opt("--project") } else { None };
             finish(&a);
             let r = or_die(d.call("GET", &format!("/provider/stats?days={days}"), None));
             if json_out {
                 return println!("{r:#}");
             }
-            print!("{}", provider_stats_text(&r));
+            if by_model {
+                print!("{}", provider_groups_text(&r, project.as_deref()));
+            } else {
+                print!("{}", provider_stats_text(&r));
+            }
         }
         "provider"
             if matches!(
@@ -3288,7 +3277,7 @@ fn main() {
                     }
                     for s in r["schedules"].as_array().cloned().unwrap_or_default() {
                         println!(
-                            "{:<28} {:<12} every {:<10} runs {:<4} {}{}",
+                            "{:<28} {:<12} every {:<10} runs {:<4} {}{}{}",
                             s["name"].as_str().unwrap_or("?"),
                             s["kind"].as_str().unwrap_or("?"),
                             every_text(s["every_ms"].as_u64().unwrap_or(0)),
@@ -3302,7 +3291,10 @@ fn main() {
                                     })
                             } else {
                                 String::new()
-                            }
+                            },
+                            s["running_for_ms"]
+                                .as_u64()
+                                .map_or(String::new(), |ms| format!(" [running {}]", ms_text(ms)))
                         );
                         if let Some(line) = s["full"]["line"].as_str() {
                             println!("    {line}");
@@ -3319,12 +3311,17 @@ fn main() {
                         .pos()
                         .unwrap_or_else(|| die("usage: mason schedule run <name> [--force]"));
                     finish(&a);
-                    let r = or_die(d.call(
-                        "POST",
-                        "/schedules/run",
-                        Some(&json!({"name": name, "force": force})),
-                    ));
-                    println!("{}", r["said"].as_str().unwrap_or(""));
+                    let code = schedule_run::run(
+                        &name,
+                        force,
+                        |method, path, body| d.call(method, path, body),
+                        std::thread::sleep,
+                        |line| println!("{line}"),
+                    )
+                    .unwrap_or_else(|e| die(&e.to_string()));
+                    if code != 0 {
+                        exit(code);
+                    }
                 }
                 _ => die("usage: mason schedule list | run <name> [--force]"),
             }
@@ -4192,6 +4189,7 @@ fn main() {
         "landing" => {
             let close = a.rest.iter().any(|x| x == "close-window");
             let conflicts = a.flag("--conflicts");
+            let verbose = a.flag("--verbose");
             if close {
                 // Owner only: stop waiting for the batch window; the next group forms now and
                 // lands the normal way (suites, no override, no debt).
@@ -4256,6 +4254,9 @@ fn main() {
                     println!("  warning: {}", w.as_str().unwrap_or("?"));
                 }
                 if let Some(l) = p["express"].as_str() {
+                    println!("  {l}");
+                }
+                for l in develop_red_lines(p, verbose) {
                     println!("  {l}");
                 }
 
@@ -5322,6 +5323,21 @@ fn main() {
                     for l in t["send_backs"].as_array().into_iter().flatten() {
                         println!("  send-backs {}", l.as_str().unwrap_or(""));
                     }
+                    let second = &t["second_attempt"];
+                    if second.is_object() {
+                        let secs = |k: &str| second[k].as_u64().unwrap_or(0) / 1000;
+                        let silent = match second["silent_ms"].as_u64() {
+                            Some(_) => format!(", silent for {} s", secs("silent_ms")),
+                            None => String::new(),
+                        };
+                        println!(
+                            "  second attempt (run {}): {}, {} s, {} tokens{silent}",
+                            second["run"],
+                            second["state"].as_str().unwrap_or("?"),
+                            secs("elapsed_ms"),
+                            second["tokens"].as_u64().unwrap_or(0),
+                        );
+                    }
                     for n in t["owner_notes"].as_array().into_iter().flatten() {
                         println!(
                             "  owner note ({}) {}",
@@ -5789,6 +5805,8 @@ fn main() {
                     let reason = a.opt("--reason").unwrap_or_default();
                     let off = sub == "land-now" && a.flag("--off");
                     let whole = sub == "land-now" && a.flag("--batch");
+                    // Passes the landing minimum; the daemon wants a reason with it.
+                    let bare = sub == "land-now" && a.flag("--skip-own-tests-and-regression");
                     std::env::set_var("MASON_REASON", &reason);
                     finish(&a);
                     if off {
@@ -5802,13 +5820,9 @@ fn main() {
                         let r = or_die(d.call(
                             "POST",
                             &format!("/tasks/{id}/{sub}"),
-                            Some(&json!({"reason": reason, "batch": whole})),
+                            Some(&json!({"reason": reason, "batch": whole, "skip_minimum": bare})),
                         ));
-                        println!(
-                            "Debt #{} recorded. {}",
-                            r["debt"],
-                            r["note"].as_str().unwrap_or("")
-                        );
+                        println!("{}", land_override_reply(&r));
                     }
                 }
                 "refresh" => {
@@ -6033,6 +6047,22 @@ fn main() {
                         if off { "off" } else { "on" },
                         r["effect"].as_str().unwrap_or("")
                     );
+                    let covered: Vec<&str> = r["workflows"]
+                        .as_array()
+                        .into_iter()
+                        .flatten()
+                        .filter_map(|w| w.as_str())
+                        .collect();
+                    if !covered.is_empty() {
+                        println!(
+                            "Workflow files approved as committed: {}",
+                            covered.join(", ")
+                        );
+                    } else if !off {
+                        println!(
+                            "No committed workflow change on its branch, so no workflow edit is approved"
+                        );
+                    }
                 }
                 "waive-weakening" => {
                     let id = task_id(&mut a);
@@ -6467,6 +6497,87 @@ fn print_context_report(r: &serde_json::Value) {
     }
 }
 
+/// The `landing` section of `mason report` (s3759): one block per project.
+fn print_landing(landing: &serde_json::Value) {
+    let min = |v: &serde_json::Value| {
+        v.as_u64()
+            .map_or("-".to_string(), |m| format!("{:.1}m", m as f64 / 60_000.0))
+    };
+    for (project, v) in landing.as_object().into_iter().flatten() {
+        let l = &v["land_steps"];
+        println!(
+            "landing {project}: {} land step(s), mean {}, median {}",
+            l["count"],
+            min(&l["mean_ms"]),
+            min(&l["median_ms"])
+        );
+        if l["count"].as_u64().is_some_and(|n| n > 0) {
+            println!(
+                "  {:<16} {:>10} {:>10} {:>10}  (mean per land step)",
+                "batch step", "own batch", "behind", "total"
+            );
+            for row in l["rows"].as_array().into_iter().flatten() {
+                println!(
+                    "  {:<16} {:>10} {:>10} {:>10}",
+                    row["step"].as_str().unwrap_or(""),
+                    min(&row["mean_own_ms"]),
+                    min(&row["mean_behind_ms"]),
+                    min(&row["mean_total_ms"])
+                );
+            }
+            println!(
+                "  in batches that did not land: {}% of land time (in batches still open: {})",
+                l["not_landed_percent"],
+                min(&l["open_batch_ms"])
+            );
+        }
+        let r = &v["post_land"];
+        println!(
+            "  post-land runs {}: green {}, red {}, unfinished {}, no result {} (still open: {})",
+            r["runs"], r["green"], r["red"], r["unfinished"], r["no_result"], r["open"]
+        );
+        let b = &v["batches"];
+        println!(
+            "  batches {}  steps not recorded {}  suite segments not recorded {}",
+            b["total"], b["steps_not_recorded"], b["segments_not_recorded"]
+        );
+        for s in v["suites"].as_array().into_iter().flatten() {
+            println!(
+                "  suite {} on {}: {} segment(s)",
+                s["suite"].as_str().unwrap_or("?"),
+                s["host"].as_str().unwrap_or("(no host recorded)"),
+                s["segments"]
+            );
+            for (phase, p) in s["phases"].as_object().into_iter().flatten() {
+                println!(
+                    "    {phase:<10} {:>4}  total {:>9}  median {:>8}",
+                    p["segments"],
+                    min(&p["total_ms"]),
+                    min(&p["median_ms"])
+                );
+            }
+        }
+        let reds = &v["red_tests"];
+        println!("  red tests (in {} batch(es)):", reds["batches_with_reds"]);
+        for (key, label) in [
+            ("flaky", "flaky"),
+            ("base_red", "red at the base"),
+            ("parked", "parked on a task"),
+            ("excused", "excused otherwise"),
+            ("unresolved", "unresolved"),
+        ] {
+            println!(
+                "    {label:<18} {} in {} batch(es)",
+                reds[key]["tests"], reds[key]["batches"]
+            );
+        }
+        println!(
+            "    {:<18} {}",
+            "passed on another system", reds["passed_on_another_system"]
+        );
+    }
+}
+
 /// `mason report` as text: one block per section, from the daemon's `/report`.
 fn print_report(r: &serde_json::Value) {
     let ms = |v: &serde_json::Value| {
@@ -6597,6 +6708,7 @@ fn print_report(r: &serde_json::Value) {
             c["count"].as_u64().unwrap_or(0)
         );
     }
+    print_landing(&r["landing"]);
     let b = &r["batches"];
     if b["total"].as_u64().is_some_and(|n| n > 0) {
         println!(
@@ -7162,6 +7274,53 @@ fn provider_stats_text(r: &Value) -> String {
     out
 }
 
+/// `mason provider stats --by model`: one line per (project, account, model, effort), most tasks
+/// first as the daemon sends them.
+fn provider_groups_text(r: &Value, project: Option<&str>) -> String {
+    let mut out = String::new();
+    for g in r["groups"].as_array().into_iter().flatten() {
+        let s = |k: &str| g[k].as_str().unwrap_or("?");
+        if project.is_some_and(|p| p != s("project")) {
+            continue;
+        }
+        let n = |k: &str| mason_pipeline::uint(&g[k]).unwrap_or(0);
+        let on = |k: &str| g[k].as_bool() == Some(true);
+        let mean = if on("hasMeanDevelop") {
+            format!("{:.1}", n("meanDevelopMs") as f64 / 60_000.0)
+        } else {
+            "n/a".into()
+        };
+        let tokens = if on("hasTokensPerLanded") {
+            n("tokensPerLanded").to_string()
+        } else {
+            "n/a".into()
+        };
+        let cost = if on("hasCostPerLanded") {
+            format!("${:.2}", g["costPerLandedUsd"].as_f64().unwrap_or(0.0))
+        } else {
+            "n/a".into()
+        };
+        let few = if n("tasks") < 20 { " (few tasks)" } else { "" };
+        out.push_str(&format!(
+            "{} {} {} effort {}: {} tasks, {} landed, {} first test green, {} first try, {} red checks, {} review rejections, {mean} develop min per task, {tokens} tokens and {cost} per landed task{few}\n",
+            s("project"),
+            s("account"),
+            s("model"),
+            s("effort"),
+            n("tasks"),
+            n("landed"),
+            n("firstTestGreen"),
+            n("firstTry"),
+            n("redChecks"),
+            n("reviewRejections"),
+        ));
+    }
+    if out.is_empty() {
+        out.push_str("No developed task in the window.\n");
+    }
+    out
+}
+
 /// The challenger's line of the report (task 2272): how often it agreed with a cause card or a
 /// health verdict, and how often the owner chose otherwise when it refuted one.
 fn challenge_line(c: &Value) -> String {
@@ -7244,6 +7403,35 @@ fn conflict_graph_lines(p: &Value) -> Vec<String> {
                 files.join(", ")
             },
             e["evidence"].as_str().unwrap_or("")
+        ));
+    }
+    out
+}
+
+/// The project's known red set on its base (#3572): one line, and with `--verbose` each test
+/// with the base it was first seen red at and its fix.
+fn develop_red_lines(p: &Value, verbose: bool) -> Vec<String> {
+    let red = &p["develop_red"];
+    let Some(line) = red["line"].as_str() else {
+        return vec![];
+    };
+    let mut out = vec![line.to_string()];
+    for t in red["tests"]
+        .as_array()
+        .into_iter()
+        .flatten()
+        .filter(|_| verbose)
+    {
+        let first = t["first_base"].as_str().unwrap_or("");
+        let first = match first.get(..10).unwrap_or(first) {
+            "" => "not recorded",
+            f => f,
+        };
+        out.push(format!(
+            "  {} [{}]: first base {first}, fix: {}",
+            t["test"].as_str().unwrap_or("?"),
+            t["suite"].as_str().unwrap_or("?"),
+            t["fix"].as_str().unwrap_or("not tracked")
         ));
     }
     out
@@ -7707,19 +7895,6 @@ fn standing_text(project: &str, r: &Value, now: u64) -> String {
     }
 }
 
-/// One line for a project's nightly-hold lift as the daemon returns it.
-fn nightly_lift_text(project: &str, r: &Value, now: u64) -> String {
-    if r["on"].as_bool() != Some(true) {
-        return format!("{project}: the nightly hold is not lifted");
-    }
-    format!(
-        "{project}: the nightly hold is lifted by {} ({}), ends {}",
-        r["by"].as_str().unwrap_or("?"),
-        r["reason"].as_str().unwrap_or("?"),
-        ago_until(r["expires_at"].as_u64().unwrap_or(0), now)
-    )
-}
-
 /// One line for a project's testing pause as the daemon reports it (#2811).
 fn testing_pause_text(project: &str, r: &Value) -> String {
     match r["state"].as_str() {
@@ -8112,21 +8287,14 @@ mod challenge_tests {
 }
 
 #[cfg(test)]
-mod nightly_lift_text_tests {
+mod nightly_lift_gone_tests {
     use super::*;
 
+    /// #3744: there is no nightly hold, so there is no command to lift it.
     #[test]
-    fn off_and_on_read_plainly() {
-        let off = json!({"on": false});
-        assert_eq!(
-            nightly_lift_text("mason", &off, 0),
-            "mason: the nightly hold is not lifted"
-        );
-        let on = json!({"on": true, "by": "o", "reason": "fix", "expires_at": 7_200_000});
-        assert_eq!(
-            nightly_lift_text("mason", &on, 0),
-            "mason: the nightly hold is lifted by o (fix), ends in 2h"
-        );
+    fn the_help_offers_no_nightly_lift() {
+        assert!(!HELP.contains("nightly-lift"));
+        assert!(!HELP.contains("nightly hold"));
     }
 }
 
@@ -8172,6 +8340,21 @@ mod landing_progress_tests {
         assert!(line.ends_with(" min (usually 4 min)"), "{line}");
         let none = json!({"step_line": "step 2 of 9: merging", "step": {"entered_ms": 1}});
         assert!(!landing_step_line(&none).unwrap().contains("usually"));
+    }
+
+    #[test]
+    fn the_known_red_set_lists_its_tests_under_verbose() {
+        let p = serde_json::json!({"develop_red": {"line": "develop red at abc: 1 test (fix #3)",
+            "tests": [{"suite": "u", "test": "a::b", "first_base": "0123456789abcdef", "fix": "task #3"}]}});
+        assert_eq!(
+            develop_red_lines(&p, false),
+            vec!["develop red at abc: 1 test (fix #3)"]
+        );
+        assert_eq!(
+            develop_red_lines(&p, true)[1],
+            "  a::b [u]: first base 0123456789, fix: task #3"
+        );
+        assert!(develop_red_lines(&serde_json::json!({"develop_red": null}), true).is_empty());
     }
 
     #[test]

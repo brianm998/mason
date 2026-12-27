@@ -57,10 +57,15 @@ struct P {
 }
 
 fn provider(script: &str, dispatch: bool) -> P {
+    provider_of(&fixture(script), dispatch)
+}
+
+/// [`provider`] over a script given as text.
+fn provider_of(script: &str, dispatch: bool) -> P {
     let d = tempfile::tempdir().unwrap();
     let tok = d.path().join("token");
     std::fs::write(&tok, "ghp_recorded_test_token\n").unwrap();
-    let http = Arc::new(Recorded::from_json(&fixture(script)).unwrap());
+    let http = Arc::new(Recorded::from_json(script).unwrap());
     let gh = GitHub::new(
         http.clone(),
         "https://api.github.com",
@@ -382,4 +387,383 @@ fn an_untagged_draft_is_found_by_its_name_and_repaired() {
         t.p.visibility("v1.0-8").unwrap_or(Visibility::Missing),
         Visibility::Missing
     );
+}
+
+/// Every `POST .../cancel` sent, by run id.
+fn cancelled_runs(t: &P) -> Vec<String> {
+    t.http
+        .requests()
+        .iter()
+        .filter_map(|r| r.url.strip_suffix("/cancel"))
+        .map(|u| u.rsplit('/').next().unwrap().to_string())
+        .collect()
+}
+
+#[test]
+fn a_dispatch_train_follows_its_dispatched_run_whichever_id_is_higher() {
+    for script in [
+        "both_triggers_push_newer.json",
+        "both_triggers_dispatch_newer.json",
+    ] {
+        let t = provider(script, true);
+        let e = t.p.outcome(&run_at(0)).unwrap();
+        assert_eq!(e.run, RunEnd::Running, "{script}");
+        assert_eq!(classify(&e), None, "{script}");
+        assert_eq!(dest(&e, "testflight"), DestinationState::Unconfirmed);
+        assert_eq!(
+            t.p.poll(&run_at(0)).unwrap().state,
+            RunState::Running,
+            "{script}"
+        );
+        let e =
+            t.p.delete_draft("v1.0-1", DeleteBy::RunnerFailedBeforeUpload)
+                .unwrap_err();
+        assert_eq!(e.kind, ErrorKind::Invalid, "{script}");
+        assert!(t.http.requests().iter().all(|r| r.method == "GET"));
+    }
+}
+
+#[test]
+fn a_dispatch_train_with_only_the_push_run_listed_is_pending_and_not_located() {
+    let t = provider("push_run_only.json", true);
+    let s = t.p.poll(&run_at(0)).unwrap();
+    assert_eq!(s.state, RunState::Pending);
+    assert!(s.jobs.is_empty() && s.steps.is_empty(), "{:?}", s.jobs);
+    assert_eq!(t.p.outcome(&run_at(0)).unwrap().run, RunEnd::Running);
+    // A restart between the tag push and the dispatch must dispatch, not adopt the push run.
+    assert_eq!(t.p.locate("v1.0-1", SHA).unwrap(), None);
+    assert_eq!(t.p.resume("v1.0-1").unwrap(), None);
+    // A run of the tag exists all the same: the draft is not deleted as never started.
+    for by in [
+        DeleteBy::RunnerNeverStarted,
+        DeleteBy::RunnerFailedBeforeUpload,
+    ] {
+        let e = t.p.delete_draft("v1.0-1", by).unwrap_err();
+        assert_eq!(e.kind, ErrorKind::Invalid, "{by:?}");
+    }
+    assert!(t.http.requests().iter().all(|r| r.method == "GET"));
+}
+
+#[test]
+fn a_tag_push_train_follows_the_push_run() {
+    // The same listing, read by a tag-fired train: the dispatched run is not its build.
+    let t = provider("both_triggers_push_newer.json", false);
+    assert_eq!(t.p.outcome(&run_at(0)).unwrap().run, RunEnd::Succeeded);
+    assert!(t.p.locate("v1.0-1", SHA).unwrap().is_some());
+    let t = provider("push_run_only.json", false);
+    assert_eq!(t.p.outcome(&run_at(0)).unwrap().run, RunEnd::Succeeded);
+    assert!(t.p.resume("v1.0-1").unwrap().is_some());
+}
+
+#[test]
+fn build_5_ends_by_the_dispatched_runs_result() {
+    let t = provider("build_5.json", true);
+    // Only the stand-down push run is listed.
+    let e = t.p.outcome(&run_at(0)).unwrap();
+    assert_eq!(classify(&e), None);
+    // The dispatched run shows up, still going.
+    let e = t.p.outcome(&run_at(0)).unwrap();
+    assert_eq!(classify(&e), None);
+    let e = t.p.outcome(&run_at(0)).unwrap();
+    assert_eq!(classify(&e), Some(Outcome::Ready));
+    assert!(e.upload_started && e.draft_complete);
+    assert!(t.http.requests().iter().all(|r| r.method == "GET"));
+}
+
+#[test]
+fn cancel_stops_the_push_run_of_the_tag_too() {
+    let t = provider("cancel_both.json", true);
+    assert!(t.p.cancel(&run_at(0)).unwrap());
+    assert_eq!(cancelled_runs(&t), ["202", "201"]);
+    // One run that ended meanwhile does not leave the other going.
+    let t = provider("cancel_one_gone.json", true);
+    assert!(t.p.cancel(&run_at(0)).is_err());
+    assert_eq!(cancelled_runs(&t), ["202", "201"]);
+}
+
+/// The djukebox run (task 3734): one job uploaded, three were never taken by a runner, and the
+/// job that needed them was skipped.
+#[test]
+fn a_run_cancelled_only_for_want_of_a_runner_failed_and_says_which_jobs() {
+    let t = provider("runnerless.json", false);
+    let e = t.p.outcome(&run_at(0)).unwrap();
+    assert_eq!(e.run, RunEnd::Failed);
+    assert!(e.upload_started);
+    let f = t.p.failures(&run_at(0)).unwrap().unwrap();
+    assert_eq!(f.runs.len(), 1);
+    assert_eq!((f.runs[0].id.as_str(), f.runs[0].attempt), ("101", 1));
+    let got: Vec<(&str, Option<&str>)> = f.runs[0]
+        .failed
+        .iter()
+        .map(|j| (j.name.as_str(), j.infra.as_deref()))
+        .collect();
+    assert_eq!(
+        got,
+        [
+            ("iOS App", Some(NEVER_GOT_A_RUNNER)),
+            ("macOS App", Some(NEVER_GOT_A_RUNNER)),
+            ("Server", Some(NEVER_GOT_A_RUNNER)),
+        ]
+    );
+    t.p.rerun_failed(&run_at(0)).unwrap();
+    let posts: Vec<_> = t
+        .http
+        .requests()
+        .into_iter()
+        .filter(|q| q.method == "POST")
+        .collect();
+    assert_eq!(posts.len(), 1);
+    assert!(posts[0].url.ends_with("/runs/101/rerun-failed-jobs"));
+}
+
+/// Task 3806: the job mapped to `draft` ran and failed beside jobs no runner took. It is marked
+/// as filling the draft, unless a destination upload ran in the same run.
+#[test]
+fn a_failed_draft_job_is_marked_unless_a_destination_upload_ran() {
+    let mut script: serde_json::Value = serde_json::from_str(&fixture("runnerless.json")).unwrap();
+    for r in script.as_array_mut().unwrap() {
+        let Some(jobs) = r
+            .pointer_mut("/response/body/jobs")
+            .and_then(|j| j.as_array_mut())
+        else {
+            continue;
+        };
+        for j in jobs.iter_mut().filter(|j| j["id"] == 599) {
+            j["name"] = "Create draft".into();
+            j["conclusion"] = "failure".into();
+            j["steps"] = serde_json::json!(
+                [{"name": "Collect", "status": "completed", "conclusion": "failure"}]
+            );
+        }
+    }
+    let marked = |script: &serde_json::Value| {
+        let t = provider_of(&script.to_string(), false);
+        let f = t.p.failures(&run_at(0)).unwrap().unwrap();
+        let failed = &f.runs[0].failed;
+        let draft = failed.iter().find(|j| j.name == "Create draft").unwrap();
+        (draft.fills_draft, only_for_want_of_a_runner(failed))
+    };
+    // The fixture's first job uploaded to TestFlight.
+    assert_eq!(marked(&script), (false, false));
+    for r in script.as_array_mut().unwrap() {
+        if let Some(jobs) = r
+            .pointer_mut("/response/body/jobs")
+            .and_then(|j| j.as_array_mut())
+        {
+            jobs.retain(|j| j["id"] != 501);
+        }
+    }
+    assert_eq!(marked(&script), (true, true));
+    let t = provider_of(&script.to_string(), false);
+    assert_eq!(t.p.outcome(&run_at(0)).unwrap().run, RunEnd::Failed);
+}
+
+/// A job cancelled while still queued has no steps either: without GitHub saying no runner took
+/// it, the run stays cancelled and nothing is rerun.
+#[test]
+fn a_cancel_of_queued_jobs_is_not_taken_for_a_missing_runner() {
+    let t = provider("cancelled_queued.json", false);
+    let e = t.p.outcome(&run_at(0)).unwrap();
+    assert_eq!(e.run, RunEnd::Cancelled);
+    let f = t.p.failures(&run_at(0)).unwrap().unwrap();
+    assert_eq!(f.runs[0].failed[0].infra.as_deref(), Some("cancelled"));
+    t.p.rerun_failed(&run_at(0)).unwrap();
+    assert!(t.http.requests().iter().all(|q| q.method == "GET"));
+}
+
+/// Two red workflows: a refusal before anything is accepted is an error, one after is told.
+#[test]
+fn a_rerun_refused_after_another_was_accepted_is_reported_not_failed() {
+    let red = |id: u64, file: &str, post: u16| {
+        serde_json::json!([
+            {"method": "GET", "url": format!("/actions/workflows/{file}/runs"), "repeat": true,
+             "response": {"status": 200, "body": {"workflow_runs": [{
+                "id": id, "name": file, "head_sha": SHA, "head_branch": "v1.0-1",
+                "event": "push", "created_at": "2026-12-22T10:00:00Z",
+                "status": "completed", "conclusion": "failure",
+                "html_url": "https://example.test/run", "run_attempt": 1}]}}},
+            {"method": "GET", "url": format!("/actions/runs/{id}/jobs"), "repeat": true,
+             "response": {"status": 200, "body": {"jobs": []}}},
+            {"method": "POST", "url": format!("/actions/runs/{id}/rerun-failed-jobs"),
+             "repeat": true, "response": {"status": post, "body": {}}},
+        ])
+    };
+    let script = |first: u16, second: u16| {
+        let mut all = red(101, "ios.yml", first).as_array().unwrap().clone();
+        all.extend(red(202, "store.yml", second).as_array().unwrap().clone());
+        serde_json::Value::Array(all).to_string()
+    };
+    let t = provider_of(&script(201, 503), false);
+    let done = t.p.rerun_reporting(&run_at(0)).unwrap();
+    assert!(done.accepted && done.run == run_at(0), "{done:?}");
+    assert_eq!(done.refused.len(), 1);
+    assert_eq!(done.refused[0].0, "store.yml");
+    assert_eq!(done.refused[0].1.kind, ErrorKind::Unavailable);
+    // The automatic rerun still takes a partial one for a refusal.
+    assert!(t.p.rerun_failed(&run_at(0)).is_err());
+
+    let t = provider_of(&script(503, 201), false);
+    assert!(t.p.rerun_reporting(&run_at(0)).is_err());
+    assert!(t
+        .http
+        .requests()
+        .iter()
+        .all(|q| !q.url.contains("/runs/202/rerun")));
+}
+
+/// One required and one best-effort workflow, as `(file, text)`.
+fn workflows(ios: &str, store: &str) -> Vec<(String, String)> {
+    vec![
+        ("ios.yml".to_string(), ios.to_string()),
+        ("store.yml".to_string(), store.to_string()),
+    ]
+}
+
+fn checked(steps: &[(&str, &str)], files: &[(String, String)]) -> NameCheck {
+    let mut t = provider("green.json", false);
+    t.p.train.steps = steps
+        .iter()
+        .map(|(a, b)| (a.to_string(), b.to_string()))
+        .collect();
+    t.p.check_step_names(files).unwrap()
+}
+
+const STORE: &str = "jobs:\n  store:\n    steps:\n      - name: Upload to store\n";
+
+#[test]
+fn a_step_name_no_workflow_has_is_named() {
+    let ios = "name: ios\non:\n  push:\n    tags: ['v*']\njobs:\n  assemble:\n    name: Upload installers to MASON's draft\n    runs-on: macos\n    steps:\n      - name: Build\n        run: make\n";
+    let n = checked(
+        &[
+            ("Publish Release (draft)", "draft"),
+            ("Build", "build"),
+            ("Notarize", "build"),
+            ("Upload to TestFlight", "destinations:testflight"),
+            ("Upload to store", "destinations:store"),
+        ],
+        &workflows(ios, STORE),
+    );
+    assert_eq!(
+        n.refused,
+        ["Publish Release (draft)", "Upload to TestFlight"]
+    );
+    assert_eq!(n.missing, ["Notarize"]);
+    assert_eq!(n.jobs, ["Upload installers to MASON's draft"]);
+    assert!(n.unread.is_empty(), "{:?}", n.unread);
+    // A second alias of a destination or of the draft that is there is only told.
+    let n = checked(
+        &[
+            ("Old draft", "draft"),
+            ("Build", "draft"),
+            ("Old upload", "destinations:store"),
+            ("Upload to store", "destinations:store"),
+        ],
+        &workflows(ios, STORE),
+    );
+    assert!(n.refused.is_empty(), "{n:?}");
+    assert_eq!(n.missing, ["Old draft", "Old upload"]);
+    // The draft is filled by a required workflow only.
+    let n = checked(&[("Upload to store", "draft")], &workflows(ios, STORE));
+    assert_eq!(n.refused, ["Upload to store"]);
+    // A workflow that is not understood or not there refuses nothing.
+    for bad in [
+        "jobs: {a: {steps: []}}\n",
+        "jobs:\n  a: *base\n",
+        "on: push\n",
+    ] {
+        let n = checked(&[("Gone", "draft")], &workflows(bad, STORE));
+        assert!(n.refused.is_empty() && !n.unread.is_empty(), "{bad}: {n:?}");
+    }
+    let n = checked(&[("Gone", "draft")], &[]);
+    assert!(n.refused.is_empty() && n.unread.len() == 2, "{n:?}");
+}
+
+#[test]
+fn job_ids_job_names_and_step_names_all_count() {
+    let ios = r#"# SPDX-License-Identifier: GPL-3.0-or-later
+jobs:
+  by-id:
+    name: "By \"job\" name" # a comment
+    needs:
+      - other
+    strategy:
+      matrix:
+        os: [a, b]
+    steps:
+    - uses: actions/checkout@v4
+    - run: |
+        jobs:
+          - name: not a step
+    - name: 'It''s a step'
+      with:
+        paths:
+          - name: nested
+    -
+      name: After a bare dash
+  plain:
+    steps:
+      - name: Plain step
+"#;
+    let found = [
+        "by-id",
+        "By \"job\" name",
+        "By \"job\" name (a)",
+        "plain",
+        "It's a step",
+        "Post It's a step",
+        "After a bare dash",
+        "Plain step",
+        "Run actions/checkout@v4",
+        "Set up job",
+    ];
+    for name in found {
+        let n = checked(&[(name, "draft")], &workflows(ios, STORE));
+        assert!(n.refused.is_empty() && n.unread.is_empty(), "{name}: {n:?}");
+    }
+    for name in ["not a step", "nested", "other", "plain (a)", "matrix"] {
+        let n = checked(&[(name, "draft")], &workflows(ios, STORE));
+        assert_eq!(n.refused, [name], "{n:?}");
+    }
+}
+
+#[test]
+fn a_name_with_an_expression_or_a_reusable_caller_is_not_reported() {
+    let ios = "jobs:\n  build:\n    name: Build ${{ matrix.os }} (${{ matrix.arch }})\n    steps:\n      - name: ${{ inputs.verb }} the draft\n  sign:\n    name: Sign all\n    uses: ./.github/workflows/sign.yml\n";
+    let mut files = workflows(ios, STORE);
+    files.push((
+        "sign.yml".into(),
+        "on: workflow_call\njobs:\n  inner:\n    steps:\n      - name: Notarize\n".into(),
+    ));
+    let names = [
+        "Build mac (arm64)",
+        "Attach the draft",
+        "Sign all / inner",
+        "sign / anything",
+        "Notarize",
+    ];
+    for name in names {
+        let n = checked(&[(name, "draft")], &files);
+        assert!(n.refused.is_empty() && n.unread.is_empty(), "{name}: {n:?}");
+    }
+    for name in ["Build mac", "Publish", "Other / inner"] {
+        let n = checked(&[(name, "draft")], &files);
+        assert_eq!(n.refused, [name], "{n:?}");
+    }
+    // A workflow of another repository may hold the name: nothing is refused.
+    let remote = "jobs:\n  sign:\n    uses: o/shared/.github/workflows/sign.yml@v1\n";
+    let n = checked(&[("Publish", "draft")], &workflows(remote, STORE));
+    assert!(n.refused.is_empty() && n.unread.len() == 1, "{n:?}");
+}
+
+#[test]
+fn a_green_run_without_the_draft_job_is_told_apart_from_a_failed_one() {
+    // The job mapped to the draft ran and failed: it was seen.
+    let t = provider("red_before_upload.json", false);
+    assert_eq!(t.p.draft_unseen(&run_at(0)).unwrap(), None);
+    let mut t = provider("green.json", false);
+    assert_eq!(t.p.draft_unseen(&run_at(0)).unwrap(), None);
+    t.p.train.steps = vec![("Publish Release (draft)".into(), "draft".into())];
+    let u = t.p.draft_unseen(&run_at(0)).unwrap().unwrap();
+    assert_eq!(u.mapped, ["Publish Release (draft)"]);
+    assert_eq!(u.jobs, ["ios.yml / build", "store.yml / store"]);
 }

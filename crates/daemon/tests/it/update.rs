@@ -197,7 +197,11 @@ pub(crate) fn wait_status(s: &Scratch, what: &str, secs: u64, f: impl Fn(&Value)
 }
 
 pub(crate) fn start(s: &Scratch) -> Masond {
-    let mut m = s.masond(&["--managed", "--healthy-after-ms", "1500"], &[]);
+    // The planner looks every 30 s in production; a test that waits for it to act need not.
+    let mut m = s.masond(
+        &["--managed", "--healthy-after-ms", "1500"],
+        &[("TEST_CONFIG:update_plan_tick_ms", "200")],
+    );
     s.wait_daemon(&mut m);
     m
 }
@@ -546,6 +550,53 @@ fn advance(s: &Scratch, file: &str) -> String {
         ],
     );
     sh(&repo, &["rev-parse", "HEAD"])
+}
+
+/// The source of a self-update build is a `git archive`, so its build is told the commit (#4010).
+#[test]
+fn a_self_update_build_is_given_its_commit() {
+    let root = tempfile::tempdir().unwrap();
+    let repo = root.path().join("source");
+    std::fs::create_dir_all(&repo).unwrap();
+    sh(&repo, &["init", "-q"]);
+    std::fs::write(repo.join("a"), "1").unwrap();
+    sh(&repo, &["add", "-A"]);
+    sh(
+        &repo,
+        &[
+            "-c",
+            "user.name=t",
+            "-c",
+            "user.email=t@t",
+            "commit",
+            "-qm",
+            "one",
+        ],
+    );
+    let sha = sh(&repo, &["rev-parse", "HEAD"]);
+    let rt = mason_daemon::update::Runtimes::new(&root.path().join("data"));
+    std::fs::create_dir_all(&rt.root).unwrap();
+    sh(
+        &rt.root,
+        &[
+            "clone",
+            "-q",
+            "--mirror",
+            repo.to_str().unwrap(),
+            rt.mirror().to_str().unwrap(),
+        ],
+    );
+    let seen = root.path().join("seen");
+    let build = format!(
+        "printf %s \"$MASON_BUILD_SHA\" > '{}' && mkdir -p target/release && \
+         for b in masond step-host mason-mcp; do \
+         printf '#!/bin/sh\\n' > target/release/$b; chmod +x target/release/$b; done",
+        seen.display()
+    );
+    let text = format!("repo = \"unused\"\nbuild = '''\n{build}\n'''\n");
+    let cfg = mason_daemon::update::UpdateCfg::parse(&text).unwrap();
+    mason_daemon::update::build(&cfg, &rt, &sha).unwrap();
+    assert_eq!(std::fs::read_to_string(&seen).unwrap(), sha);
 }
 
 fn append_config(s: &Scratch, more: &str) {

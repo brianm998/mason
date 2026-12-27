@@ -9,7 +9,7 @@ for t in 'home:needs-you' 'home:open-landing' 'hosts:card:'; do
   grep -q "$t" "$f" || { echo "FAIL s3029: $t missing"; exit 1; }
 done
 if grep -q 'Active models' "$f"; then echo "FAIL s3029: Active models still there"; exit 1; fi
-sed -n '/private fun UsagePage/,/^}/p' "$f" | grep -q 'SessionStepper(' || { echo "FAIL s3029: UsagePage lacks the stepper"; exit 1; }
+sed -n '/private fun UsagePage/,/^}/p' "$f" | grep -q 'SessionTotalLine(' || { echo "FAIL s3029: UsagePage lacks the session total"; exit 1; }
 for t in home-needs-you-button home-landing-preview home-hosts; do
   sed -n "/^\[feature.$t\]/,/^\$/p" clients/features.toml | grep -q '^android = "done"' || { echo "FAIL s3029: $t not done"; exit 1; }
 done

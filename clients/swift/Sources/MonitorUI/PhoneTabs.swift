@@ -174,6 +174,8 @@ struct PhoneTabRoot: View {
 /// The Tasks tab: the state sections as collapsible lists with counts, searched by title, key and
 /// project, with the project filter and Add task in the bar.
 struct PhoneTasksScreen: View {
+    @Environment(\.motion) private var motion
+    @State private var memory = SidebarMotionMemory()
     @Bindable var model: MonitorModel
     let add: () -> Void
     @State private var query = ""
@@ -182,7 +184,9 @@ struct PhoneTasksScreen: View {
     @State private var cancelAsk: UInt64?
 
     var body: some View {
-        List {
+        let shape = SidebarMotionInput(model: model, query: query, collapsed: collapsed)
+        let animation = memory.step(shape, motion: motion)
+        return List {
             ForEach(model.sidebar?.sections ?? [], id: \.state) { sec in
                 let rows = sec.rows.filter { PhoneSearch.matches($0, query: query) }
                 if query.isEmpty || !rows.isEmpty {
@@ -196,6 +200,7 @@ struct PhoneTasksScreen: View {
                                     go: { model.phoneTabs.show($0) }, approve: { [model] id in model.approve(id) }
                                 )
                                 .equatable()
+                                .transition(.opacity)
                                 .listRowSeparator(.hidden)
                                 .listRowInsets(EdgeInsets())
                                 .swipeActions(edge: .trailing, allowsFullSwipe: false) {
@@ -218,6 +223,7 @@ struct PhoneTasksScreen: View {
                 }
             }
         }
+        .animation(animation, value: shape.ids)
         .searchable(text: $query, prompt: "Title, #id or project")
         .confirmationDialog("Cancel this task?", isPresented: Binding(
             get: { cancelAsk != nil }, set: { if !$0 { cancelAsk = nil } }
@@ -227,12 +233,6 @@ struct PhoneTasksScreen: View {
                 cancelAsk = nil
             }
             Button("Keep", role: .cancel) { cancelAsk = nil }
-        }
-        .alert(model.landNowAsk?.confirmText ?? "", isPresented: Binding(
-            get: { model.landNowAsk != nil }, set: { if !$0 { model.cancelLandNow() } }
-        )) {
-            Button("Land now") { model.confirmLandNow() }
-            Button("Cancel", role: .cancel) { model.cancelLandNow() }
         }
         .toolbar {
             ToolbarItem(placement: .primaryAction) {
@@ -247,10 +247,13 @@ struct PhoneTasksScreen: View {
         let open = !collapsed.contains(sec.state)
         return HStack(spacing: 4) {
             Button {
-                if open { collapsed.insert(sec.state) } else { collapsed.remove(sec.state) }
+                motion.run(motion.normal) {
+                    if open { collapsed.insert(sec.state) } else { collapsed.remove(sec.state) }
+                }
             } label: {
                 HStack(spacing: 4) {
-                    Image(systemName: open ? "chevron.down" : "chevron.right").font(.footnote).accessibilityHidden(true)
+                    Image(systemName: "chevron.right").rotationEffect(.degrees(open ? 90 : 0))
+                        .font(.footnote).accessibilityHidden(true)
                     PhoneStateIcon(state: sec.state)
                     Text("\(sec.title) (\(query.isEmpty ? model.countText(sec) : String(shown)))")
                         .fixedSize(horizontal: false, vertical: true)

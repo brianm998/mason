@@ -104,12 +104,15 @@ echo $! > leftover.pid"#;
     assert!(st["leftovers_stopped"].as_u64().unwrap_or(0) >= 1, "{st}");
 
     // Swap over the limit with nothing running and normal pressure is stale: the
-    // node accepts and says why. (The loaded wording is pinned by the unit test
+    // node accepts and says why. Normal pressure is pinned, or a machine under
+    // real memory pressure gives no note. (The loaded wording is pinned by the unit test
     // swap_over_limit_with_jobs_running_refuses_with_the_limit_wording.)
     mason_daemon::node_serve::set_switch(&d, true, "test").unwrap();
+    std::env::set_var("MASON_TEST_MEM_PRESSURE", "1");
     std::env::set_var("MASON_TEST_SWAP_USED_MB", "5000");
     let st = mason_daemon::node_serve::status_value(&d, &NodeSettings::default(), None);
     std::env::remove_var("MASON_TEST_SWAP_USED_MB");
+    std::env::remove_var("MASON_TEST_MEM_PRESSURE");
     // `accepting` is not asserted: it also depends on real CPU, heat and disk
     // readings of the shared machine. Only swap must not be the refusal reason.
     assert!(

@@ -176,7 +176,7 @@ fn retry(d: &Arc<mason_daemon::Daemon>, t: TaskId, to: &str, message: Option<&st
 /// Task #1112's shape: two send-backs with different findings, and the second uses up the rounds.
 /// The task now waits on the review-cap card (task 1381) instead of failing; a retry from there
 /// still carries the findings. Nothing failed, so no diagnosis runs here: the test below shows a
-/// review's findings reaching one. The name is the one scripts/exit/s1114.sh runs.
+/// review's findings reaching one.
 #[test]
 fn the_last_reviews_findings_reach_the_history_the_diagnosis_and_the_retried_develop_round() {
     let rec = tempfile::tempdir().unwrap();

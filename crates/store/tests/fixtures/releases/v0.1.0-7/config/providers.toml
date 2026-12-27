@@ -1,0 +1,9 @@
+# SPDX-License-Identifier: GPL-3.0-or-later
+[provider.claude]
+label = "Claude"
+adapter = "claude"
+billing = "subscription"
+sessions = 3
+warn_at = 0.75
+critical_at = 0.9
+priority = 1

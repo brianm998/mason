@@ -85,33 +85,60 @@ struct TaskBadgeView: View {
     }
 }
 
-/// The edges of a graph, all in one layer.
+/// The edges of a graph, one view each, so each can follow its cards (task #3762).
 struct TaskGraphEdges: View {
     @Environment(\.theme) var theme
     let graph: TaskGraphView
     let geometry: TaskGraphGeometry
+    /// The part of the canvas in view; nil until measured (all edges build).
+    var visible: CGRect?
+
+    struct Item: Identifiable {
+        let id: GraphItemID
+        let shape: TaskGraphEdgeShape
+        let kind: String
+    }
+
+    /// The edges with both ends among the nodes whose box meets the visible rect plus the cards'
+    /// margin. Pure.
+    static func edgesToBuild(_ graph: TaskGraphView, geometry g: TaskGraphGeometry, visible: CGRect?) -> [Item] {
+        var origins: [UInt64: CGPoint] = [:]
+        for n in graph.nodes { origins[n.id] = g.cardRect(n).origin }
+        let area = visible?.insetBy(dx: -TaskGraphCanvas.cullMargin, dy: -TaskGraphCanvas.cullMargin)
+        return graph.identifiedEdges.compactMap { id, e in
+            guard let a = origins[e.from], let b = origins[e.to] else { return nil }
+            let shape = TaskGraphEdgeShape(part: .line, geometry: g, from: a, to: b, arc: e.arc)
+            if let area, !shape.bounds.intersects(area) { return nil }
+            return Item(id: id, shape: shape, kind: e.kind)
+        }
+    }
 
     var body: some View {
-        Canvas { ctx, _ in
-            let color = edgeColor(theme)
-            for e in geometry.edges(of: graph) {
-                var line = Path()
-                line.move(to: e.start)
-                if let c = e.control { line.addQuadCurve(to: e.end, control: c) } else { line.addLine(to: e.end) }
-                // A file hold is dashed: same colour, width and arrowhead as a blocker, but it is
-                // a wait that lapses by itself, not a dependency.
-                let style = e.isHold
-                    ? StrokeStyle(lineWidth: 1.5, dash: holdDash)
-                    : e.isWait
-                        ? StrokeStyle(lineWidth: 1.5, lineCap: .round, dash: waitDash)
-                        : StrokeStyle(lineWidth: 1.5)
-                ctx.stroke(line, with: .color(color), style: style)
-                var head = Path()
-                head.move(to: e.end); head.addLine(to: e.wingA); head.addLine(to: e.wingB); head.closeSubpath()
-                ctx.fill(head, with: .color(color))
+        let color = edgeColor(theme)
+        let size = geometry.canvasSize
+        ZStack(alignment: .topLeading) {
+            ForEach(Self.edgesToBuild(graph, geometry: geometry, visible: visible)) { item in
+                var head = item.shape
+                head.part = .head
+                return ZStack(alignment: .topLeading) {
+                    item.shape.stroke(color, style: Self.style(item.kind))
+                    head.fill(color)
+                }
+                .transition(.opacity)
             }
         }
+        .frame(width: size.width, height: size.height, alignment: .topLeading)
         .allowsHitTesting(false)
+    }
+
+    /// A file hold is dashed: same colour, width and arrowhead as a blocker, but it is a wait that
+    /// lapses by itself, not a dependency. A diagnosis wait is dotted.
+    static func style(_ kind: String) -> StrokeStyle {
+        switch kind {
+        case GraphEdgeKind.hold: return StrokeStyle(lineWidth: 1.5, dash: holdDash)
+        case GraphEdgeKind.wait: return StrokeStyle(lineWidth: 1.5, lineCap: .round, dash: waitDash)
+        default: return StrokeStyle(lineWidth: 1.5)
+        }
     }
 }
 
@@ -154,7 +181,7 @@ struct TaskGraphHeadingCells: View {
     var body: some View {
         let g = geometry
         ZStack(alignment: .topLeading) {
-            ForEach(Array(graph.zones.enumerated()), id: \.offset) { _, z in
+            ForEach(graph.identifiedZones, id: \.id) { _, _, z in
                 let r = g.zoneRect(first: Int(z.firstSlot), last: Int(z.lastSlot))
                 ZoneHeading(state: z.state, text: zoneHeadingLabel(z.title, z.count))
                     .frame(width: r.width, height: r.height, alignment: .topLeading)
@@ -173,6 +200,7 @@ struct TaskGraphHeadingCells: View {
             }
         }
         .frame(width: g.canvasSize.width, height: g.canvasSize.height, alignment: .topLeading)
+        .graphLayoutMotion(graph, epoch: model?.taskGraphEpoch ?? 0)
     }
 }
 
@@ -181,11 +209,12 @@ struct TaskGraphBandCells: View {
     @Environment(\.theme) var theme
     let graph: TaskGraphView
     let geometry: TaskGraphGeometry
+    var epoch: UInt64 = 0
 
     var body: some View {
         let g = geometry
         ZStack(alignment: .topLeading) {
-            ForEach(Array(graph.bands.enumerated()), id: \.offset) { _, b in
+            ForEach(graph.identifiedBands, id: \.id) { _, _, b in
                 let r = g.bandLabelRect(firstLane: Int(b.firstLane), lastLane: graph.groups.isEmpty ? nil : Int(b.lastLane))
                 Text(bandTitle(b.priority)).font(theme.small()).foregroundStyle(theme.muted).lineLimit(1)
                     .frame(width: r.width, height: r.height, alignment: .leading)
@@ -193,7 +222,7 @@ struct TaskGraphBandCells: View {
                     .accessibilityIdentifier("graph:band:\(b.priority)")
             }
             // The board layout's group labels sit after the band labels' column.
-            ForEach(Array(graph.groups.enumerated()), id: \.offset) { i, grp in
+            ForEach(graph.identifiedGroups, id: \.id) { _, i, grp in
                 let r = g.groupLabelRect(firstLane: Int(grp.firstLane), lastLane: Int(grp.lastLane))
                 Text(groupTitle(grp)).font(theme.small()).foregroundStyle(theme.muted)
                     .lineLimit(g.vertical ? 3 : 6)
@@ -203,6 +232,7 @@ struct TaskGraphBandCells: View {
             }
         }
         .frame(width: g.canvasSize.width, height: g.canvasSize.height, alignment: .topLeading)
+        .graphLayoutMotion(graph, epoch: epoch)
     }
 }
 
@@ -252,13 +282,14 @@ struct TaskGraphBandLabels: View {
     var size: TaskCardSize = .s
     var vertical = false
     var scroll: CGPoint = .zero
+    var epoch: UInt64 = 0
     @Environment(\.theme) var theme
 
     var body: some View {
         let g = TaskGraphGeometry(graph, vertical: vertical, textZoom: theme.scale, size: size)
         if g.bandStripExtent > 0 {
             PinnedStrip(leading: !vertical, extent: g.bandStripExtent, shift: g.pinnedShift(scroll: scroll, headings: false)) {
-                TaskGraphBandCells(graph: graph, geometry: g)
+                TaskGraphBandCells(graph: graph, geometry: g, epoch: epoch)
             }
         }
     }
@@ -275,7 +306,8 @@ struct TaskGraphPinnedLayers: View {
 
     var body: some View {
         ZStack(alignment: .topLeading) {
-            TaskGraphBandLabels(graph: graph, size: size, vertical: vertical, scroll: scroll)
+            TaskGraphBandLabels(graph: graph, size: size, vertical: vertical, scroll: scroll,
+                                epoch: model?.taskGraphEpoch ?? 0)
             TaskGraphHeadings(model: model, graph: graph, size: size, vertical: vertical, scroll: scroll, openLanded: openLanded)
         }
     }
@@ -312,9 +344,9 @@ struct TaskGraphCanvas: View {
         ZStack(alignment: .topLeading) {
             if labels {
                 TaskGraphHeadingCells(model: model, graph: graph, geometry: g, openLanded: openLanded)
-                TaskGraphBandCells(graph: graph, geometry: g)
+                TaskGraphBandCells(graph: graph, geometry: g, epoch: model?.taskGraphEpoch ?? 0)
             }
-            ForEach(Array(graph.zones.enumerated()), id: \.offset) { i, z in
+            ForEach(graph.identifiedZones, id: \.id) { _, i, z in
                 if i > 0 {
                     separator(vertical ? CGRect(x: m, y: g.separatorY(beforeSlot: Int(z.firstSlot)), width: size.width - m, height: 1)
                                        : CGRect(x: g.separatorX(beforeSlot: Int(z.firstSlot)), y: m, width: 1, height: size.height - m))
@@ -325,12 +357,12 @@ struct TaskGraphCanvas: View {
                                    : CGRect(x: g.separatorX(beforeSlot: g.slotCount), y: m, width: 1, height: size.height - m))
             }
             // A group rule at a band's first lane is left to the band's own, darker rule.
-            ForEach(Array(graph.groups.enumerated()), id: \.offset) { i, grp in
+            ForEach(graph.identifiedGroups, id: \.id) { _, i, grp in
                 if i > 0 && !graph.bands.contains(where: { $0.firstLane == grp.firstLane }) {
                     separator(g.groupRuleRect(firstLane: Int(grp.firstLane)))
                 }
             }
-            ForEach(Array(graph.bands.enumerated()), id: \.offset) { i, b in
+            ForEach(graph.identifiedBands, id: \.id) { _, i, b in
                 if i > 0 {
                     if graph.groups.isEmpty {
                         separator(vertical ? CGRect(x: g.bandSeparatorX(firstLane: Int(b.firstLane)), y: m, width: 1, height: size.height - 2 * m)
@@ -340,16 +372,22 @@ struct TaskGraphCanvas: View {
                     }
                 }
             }
-            TaskGraphEdges(graph: graph, geometry: g).frame(width: size.width, height: size.height)
+            TaskGraphEdges(graph: graph, geometry: g, visible: visible)
             ForEach(Self.cardsToBuild(graph.nodes, geometry: g, visible: visible), id: \.id) { n in
                 let r = g.cardRect(n)
                 EquatableGraphCard(value: GraphCardValue(node: n, cells: model?.restingCells(task: n.id) ?? [], size: self.size),
                                    model: model, open: open)
                     .equatable()
+                    // The card's own animations (its colour) must not retime its move.
+                    .geometryGroup()
                     .offset(x: r.minX, y: r.minY)
+                    .transition(.opacity)
+                    // A card fading out stays above the edges.
+                    .zIndex(1)
             }
         }
         .frame(width: size.width, height: size.height, alignment: .topLeading)
+        .graphLayoutMotion(graph, epoch: model?.taskGraphEpoch ?? 0)
     }
 
     /// A band rule: longer and darker than a group rule.
@@ -364,11 +402,15 @@ struct TaskGraphCanvas: View {
 
 /// Task #2145: "-" and "+" (card size, `TaskCardSizeControls`) and rotate (orientation), small bordered icon buttons in a row.
 struct TaskGraphControls: View {
+    @Environment(\.motion) private var motion
     let model: MonitorModel
 
     var body: some View {
+        // A rotate or a new size moves every card (task #3765).
+        let animation = motion.move(count: model.taskGraph?.nodes.count ?? 0)
         HStack(spacing: 6) {
-            TaskCardSizeControls(model: model, view: "graph", legacyScaleKey: MonitorModel.GraphKeys.scale, idPrefix: "graph")
+            TaskCardSizeControls(model: model, view: "graph", legacyScaleKey: MonitorModel.GraphKeys.scale, idPrefix: "graph",
+                                 animation: animation)
             Picker("Layout", selection: Binding(get: { model.taskGraphLayout }, set: { model.setTaskGraphLayout($0) })) {
                 ForEach(TaskGraphLayoutChoice.allCases, id: \.self) { Text($0.title).tag($0) }
             }
@@ -377,7 +419,7 @@ struct TaskGraphControls: View {
             .accessibilityLabel("Graph layout")
             .accessibilityIdentifier("graph:layout")
             let vertical = model.taskGraphVertical
-            Button { model.toggleTaskGraphVertical() } label: {
+            Button { motion.run(animation) { model.toggleTaskGraphVertical() } } label: {
                 Image(systemName: vertical ? "rectangle.landscape.rotate" : "rectangle.portrait.rotate")
             }
             .help(vertical ? "Show the graph horizontally" : "Show the graph vertically")
@@ -412,28 +454,25 @@ struct TaskGraphPage: View {
             .padding([.horizontal, .top], pad)
             .padding(.bottom, shown || !compact ? theme.spacing : 0)
             .frame(maxWidth: .infinity)
-            if let g = graph, shown, model.taskGraphVertical {
-                // Vertical: the graph scrolls down and sideways inside the page, never widening it.
-                GraphScroller(model: model, graph: g, size: model.taskGraphSize, vertical: true,
-                              fresh: model.history.restore <= 0, pinch: compact, open: { model.go(.task($0)) },
-                              openLanded: { model.go(.landed) })
-                    .padding(.horizontal, pad)
-                hidden(g)
-            } else {
-                RestoringScroll(model: model, ready: graph != nil) {
-                    VStack(alignment: .leading, spacing: theme.spacing) {
-                        if let g = graph, shown {
-                            GraphScroller(model: model, graph: g, size: model.taskGraphSize, vertical: false,
-                                          fresh: model.history.restore <= 0, pinch: compact, open: { model.go(.task($0)) },
-                                          openLanded: { model.go(.landed) })
-                            hidden(g)
-                        } else {
-                            Text("Nothing to show").font(theme.body()).foregroundStyle(theme.muted)
-                                .accessibilityIdentifier("graph:empty")
-                        }
+            // One tree for both orientations, so a rotate keeps every card's identity (task #3765).
+            // Vertical: the graph scrolls down and sideways inside the page, never widening it, and
+            // the page itself holds still. Horizontal: the page scrolls, and its position is kept.
+            let upright = shown && model.taskGraphVertical
+            RestoringScroll(model: model, ready: graph != nil, scrolls: !upright) {
+                VStack(alignment: .leading, spacing: upright ? 0 : theme.spacing) {
+                    if let g = graph, shown {
+                        GraphScroller(model: model, graph: g, size: model.taskGraphSize, vertical: upright,
+                                      fresh: model.history.restore <= 0, pinch: compact, open: { model.go(.task($0)) },
+                                      openLanded: { model.go(.landed) })
+                            .padding(.horizontal, upright ? pad : 0)
+                        hidden(g)
+                    } else {
+                        Text("Nothing to show").font(theme.body()).foregroundStyle(theme.muted)
+                            .accessibilityIdentifier("graph:empty")
                     }
-                    .padding([.horizontal, .bottom], pad)
                 }
+                .padding(.horizontal, upright ? 0 : pad)
+                .padding(.bottom, upright ? 0 : pad)
             }
         }
         .frame(maxWidth: .infinity, maxHeight: .infinity, alignment: .topLeading)
@@ -469,46 +508,57 @@ struct GraphScroller: View {
     let open: (UInt64) -> Void
     var openLanded: () -> Void = {}
     @Environment(\.theme) var theme
+    @Environment(\.motion) private var motion
     private static let space = "graph-scroll"
     @State private var placed = false
-    @State private var nearOrigin: String?
+    /// The slot nearest the scroll origin, and the layout it was read in.
+    @State private var origin: (slot: Int, shape: Shape)?
     /// The loaded window of the canvas: moves only when the viewport leaves it, so a scroll does
     /// not rebuild the canvas on every frame.
-    @State private var loaded: CGRect?
+    @State private var loaded: LoadedWindow?
     /// How far the graph is scrolled; the pinned labels follow it along their own length.
     @State private var scroll: CGPoint = .zero
 
+    /// What a loaded window was measured in: after a rotate or a new size it says nothing.
+    private struct Shape: Equatable { var vertical: Bool; var size: TaskCardSize }
+    private struct Viewport: Equatable { var rect: CGRect; var shape: Shape }
+    private struct LoadedWindow { var rect: CGRect; var shape: Shape }
+
     var body: some View {
         let g = TaskGraphGeometry(graph, vertical: vertical, textZoom: theme.scale, size: size)
+        let shape = Shape(vertical: vertical, size: size)
+        // Until the new layout is measured every card is built, so none is dropped and made again.
+        let visible = loaded.flatMap { $0.shape == shape ? $0.rect : nil }
         ScrollViewReader { proxy in
             ScrollView([.horizontal, .vertical]) {
                 TaskGraphCanvas(model: model, graph: graph, size: size, vertical: vertical, labels: false,
-                                open: open, openLanded: openLanded, visible: loaded)
+                                open: open, openLanded: openLanded, visible: visible)
                     .background(GeometryReader { p in
                         Color.clear.preference(key: GraphScrollOffsetKey.self, value: p.frame(in: .named(Self.space)).origin)
                     })
-                    .onGeometryChange(for: CGRect.self) { proxy in
-                        // The viewport in canvas coordinates.
-                        let content = proxy.frame(in: .scrollView)
-                        let view = proxy.bounds(of: .scrollView) ?? .zero
-                        return CGRect(x: view.minX - content.minX, y: view.minY - content.minY,
-                                      width: view.width, height: view.height)
+                    .onGeometryChange(for: Viewport.self) { proxy in
+                        // The viewport in canvas coordinates: `bounds(of:)` already answers in them.
+                        Viewport(rect: proxy.bounds(of: .scrollView) ?? .zero, shape: shape)
                     } action: { view in
-                        guard view.width > 0, view.height > 0 else { return }
-                        if let l = loaded, l.contains(view) { return }
-                        loaded = view.insetBy(dx: -TaskGraphCanvas.cullMargin, dy: -TaskGraphCanvas.cullMargin)
+                        guard view.rect.width > 0, view.rect.height > 0 else { return }
+                        // A new layout's first offsets say nothing until `keep` has put the slot back.
+                        if origin == nil || origin?.shape == view.shape {
+                            let along = view.shape.vertical ? view.rect.minY : view.rect.minX
+                            origin = (g.slot(atOrigin: along), view.shape)
+                        }
+                        if let l = loaded, l.shape == view.shape, l.rect.contains(view.rect) { return }
+                        loaded = LoadedWindow(rect: view.rect.insetBy(dx: -TaskGraphCanvas.cullMargin, dy: -TaskGraphCanvas.cullMargin),
+                                              shape: view.shape)
                     }
                     .background(alignment: .topLeading) {
                         // One anchor per slot, since cards are placed by offset.
-                        if vertical {
-                            VStack(spacing: 0) {
-                                anchors(g, length: g.slotStep, vertical: true)
-                            }.scrollTargetLayout().padding(.top, TaskGraphGeometry.margin + g.gutter)
-                        } else {
-                            HStack(spacing: 0) {
-                                anchors(g, length: g.slotStep, vertical: false)
-                            }.scrollTargetLayout().padding(.leading, TaskGraphGeometry.margin + g.gutter)
+                        // `AnyLayout` keeps the anchors themselves through a rotate.
+                        let row = vertical ? AnyLayout(VStackLayout(spacing: 0)) : AnyLayout(HStackLayout(spacing: 0))
+                        row {
+                            anchors(g, length: g.slotStep, vertical: vertical)
                         }
+                        .scrollTargetLayout()
+                        .padding(vertical ? .top : .leading, TaskGraphGeometry.margin + g.gutter)
                     }
             }
             .coordinateSpace(name: Self.space)
@@ -517,19 +567,20 @@ struct GraphScroller: View {
                 TaskGraphPinnedLayers(model: model, graph: graph, size: size, vertical: vertical, scroll: scroll,
                                       openLanded: openLanded)
             }
-            .scrollPosition(id: $nearOrigin, anchor: vertical ? .top : .leading)
             .simultaneousGesture(MagnifyGesture().onEnded { v in
                 guard pinch, let model else { return }
                 let n = TaskGraphPinch.steps(scale: Double(v.magnification))
-                if n != 0 { model.stepTaskCardSize(view: "graph", up: n > 0, legacyScaleKey: MonitorModel.GraphKeys.scale) }
+                if n == 0 { return }
+                motion.run(motion.move(count: graph.nodes.count)) {
+                    model.stepTaskCardSize(view: "graph", up: n > 0, legacyScaleKey: MonitorModel.GraphKeys.scale)
+                }
             })
             .task(id: graph.nodes.count) {
                 guard fresh, !placed, let s = graph.openingSlot else { return }
                 placed = true
                 proxy.scrollTo("graph-slot-\(s)", anchor: vertical ? .top : .leading)
             }
-            .onChange(of: size) { _, _ in keep(proxy) }
-            .onChange(of: vertical) { _, _ in keep(proxy) }
+            .onChange(of: shape) { _, new in keep(proxy, shape: new) }
         }
     }
 
@@ -540,10 +591,17 @@ struct GraphScroller: View {
         }
     }
 
-    /// Brings the remembered slot back to the origin once the new layout is in place.
-    private func keep(_ proxy: ScrollViewProxy) {
-        guard let id = nearOrigin else { return }
-        DispatchQueue.main.async { proxy.scrollTo(id, anchor: vertical ? .top : .leading) }
+    /// Brings the remembered slot back to the origin, moving with the cards.
+    private func keep(_ proxy: ScrollViewProxy, shape: Shape) {
+        guard let slot = origin?.slot else { return }
+        let animation = motion.move(count: graph.nodes.count)
+        // On the next turn, once the new layout is in place.
+        DispatchQueue.main.async {
+            origin = (slot, shape)
+            motion.run(animation) {
+                proxy.scrollTo("graph-slot-\(slot)", anchor: shape.vertical ? .top : .leading)
+            }
+        }
     }
 }
 

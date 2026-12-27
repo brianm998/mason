@@ -24,7 +24,15 @@ class MonitorModel(private val prefs: Preferences = MemoryPreferences()) {
             headerState = v
             prunePauseCollapse()
         }
+    /** The connection and project of the header last received: banners do not animate across a change of either. */
+    var headerStamp by mutableStateOf<Pair<Int, String>?>(null)
+        private set
     var sidebar by mutableStateOf<SidebarView?>(null)
+    /** Which connection [sidebar] and [releases] came over: the sidebar animates nothing across a reconnect. */
+    var sidebarFrom by mutableStateOf(0)
+        private set
+    var releasesFrom by mutableStateOf(0)
+        private set
     var home by mutableStateOf<HomeView?>(null)
     /** The Project view's cards, one per registered project (decision 2889); sent only while that page shows. */
     var projectCards by mutableStateOf<mason.v1.ProjectsView?>(null)
@@ -40,6 +48,15 @@ class MonitorModel(private val prefs: Preferences = MemoryPreferences()) {
     var diskHistory by mutableStateOf<mason.v1.DiskHistory?>(null)
     /** The latest task graph (#2093); null until it arrives and after the project selection changes. */
     var taskGraph by mutableStateOf<mason.v1.TaskGraphView?>(null)
+    /** Which connection [taskGraph] came over, and the latest view of any kind: nothing animates across a reconnect. */
+    var taskGraphFrom by mutableStateOf(0)
+        private set
+    /** Which connection [home] came over, for the same reason. */
+    var homeFrom by mutableStateOf(0)
+        private set
+    var viewsFrom by mutableStateOf(0)
+        private set
+    private var connections = 0
 
     /** The latest landed tasks, one column per project; null until it arrives and after the project selection changes. */
     var landed by mutableStateOf<mason.v1.LandedView?>(null)
@@ -76,6 +93,8 @@ class MonitorModel(private val prefs: Preferences = MemoryPreferences()) {
     var releaseCleanupList by mutableStateOf<List<String>?>(null)
     /** What the last cleanup said. */
     var releaseCleanupResult by mutableStateOf<String?>(null)
+    /** The daemon's answer to the last retry of a release build, by build id. */
+    var releaseRetryReplies by mutableStateOf(mapOf<Long, String>())
     var usage by mutableStateOf<UsageView?>(null)
     /** How many LLM accounts exist; task rows name their account only when this is above one. */
     val accountCount: Int get() = ProviderServing.accounts(usage?.providers.orEmpty())
@@ -1960,6 +1979,7 @@ class MonitorModel(private val prefs: Preferences = MemoryPreferences()) {
             // Serving again: a restart announced before is over.
             clearRestarting()
             connected = true; refusedStatus = null
+            connections++
             reconnecting = false
             announcer.connectionRestored()
             pending = emptyMap()
@@ -2073,6 +2093,7 @@ class MonitorModel(private val prefs: Preferences = MemoryPreferences()) {
                 if (r.ok && r.id == "remote-save") raw("GET", "/remote", id = "remote")
             }
             handleReleaseCleanup(r)
+            handleReleaseRetry(r)
             if (r.id.startsWith("publish:") && r.ok) publishPreview = PublishPreview.parse(r.json)
             if (r.id.startsWith("onboard-")) onboardingResult(r)
             if (r.id.startsWith("np-")) newProjectResult(r)
@@ -2114,12 +2135,15 @@ class MonitorModel(private val prefs: Preferences = MemoryPreferences()) {
         // A view computed for another filter (a rebuild in flight when the picker changed, or
         // one resumed after a reconnect) is dropped.
         scopeOf(v)?.let { if (it != projectState) return }
+        viewsFrom = connections
         v.header_?.let {
             header = it
+            headerStamp = connections to projectState
             noteMonitorBuild()
         }
-        v.sidebar?.let { moveRefusals.clear(); sidebar = it; noteAttention(it); settleAfterView() }
+        v.sidebar?.let { moveRefusals.clear(); sidebarFrom = connections; sidebar = it; noteAttention(it); settleAfterView() }
         v.home?.let {
+            homeFrom = connections
             home = it
             if (it.cpu != cpu) {
                 cpu = it.cpu
@@ -2136,12 +2160,15 @@ class MonitorModel(private val prefs: Preferences = MemoryPreferences()) {
         v.disk_history?.let { noteDisk(it) }
         v.landing?.let { landing = it }
         v.testing_pause_options?.let { noteTestingPauseOptions(it) }
-        v.task_graph?.let { if (taskGraph != it) taskGraph = it }
+        v.task_graph?.let {
+            taskGraphFrom = connections
+            if (taskGraph != it) taskGraph = it
+        }
         v.landed?.let { if (landed != it) landed = it }
         v.projects?.let { if (projectCards != it) projectCards = it; settleProblems(it) }
         v.diagnosis?.let(::noteDiagnosis)
         v.timeline?.let { if (timeline != it) timeline = it }
-        v.releases?.let { if (releases != it) releases = it }
+        v.releases?.let { releasesFrom = connections; if (releases != it) releases = it }
         // Only the width and switch the page asked for; a view for another pair is dropped.
         v.downloads?.let { if (it.by_ == downloadsBy && it.other == downloadsOther && downloads != it) downloads = it }
         // Only the build the page shows; a view for another id is dropped.

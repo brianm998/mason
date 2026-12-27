@@ -206,6 +206,28 @@ final class InstructionsTests: XCTestCase {
         XCTAssertEqual(OwnerStepsRules.oneLine(step("marmot", "ls", dir: "/Users/me/my dir's")), "cd '/Users/me/my dir'\\''s' && ls")
     }
 
+    func testAStepByHandIsTextItsPreviewIsWhyAndItsChatIsProminent() {
+        var hand = step("any", "")
+        hand.why = "Install a JDK 21"
+        let c = card(steps: [hand])
+        XCTAssertTrue(OwnerStepsRules.byHand(hand))
+        XCTAssertFalse(OwnerStepsRules.byHand(step("any", "ls")))
+        XCTAssertEqual(OwnerStepsRules.preview(c.options[0]), "Install a JDK 21")
+        XCTAssertEqual(OwnerStepsRules.oneLine(hand), "Install a JDK 21")
+        XCTAssertTrue(OwnerStepsRules.chatIsProminent(c.options[0].steps))
+        XCTAssertFalse(OwnerStepsRules.chatIsProminent(card().options[0].steps))
+        XCTAssertEqual(OwnerStepsRules.chatMessage(0, hand), "Help me with step 1: Install a JDK 21")
+        XCTAssertTrue(OwnerStepsRules.chatAboutStep.contains("agent about this step"))
+        // Another step by hand does not take the first one's tick.
+        var s = InstructionsState(task: 3, card: c, option: 0)!
+        s.set(0, .done)
+        XCTAssertTrue(s.canSend)
+        var other = hand
+        other.why = "Install the signing key"
+        XCTAssertTrue(s.update(version: 1, steps: [other, hand]))
+        XCTAssertEqual(s.progress.map(\.status), [.pending, .done])
+    }
+
     // MARK: owner work badge (#2512)
 
     private func ownerCard() -> Mason_V1_DecisionCard {

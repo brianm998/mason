@@ -1,7 +1,7 @@
 // SPDX-License-Identifier: GPL-3.0-or-later
 
 //! The cap on a train's drafts (task 2524, decision 2372) over a real event store and the
-//! fake provider. `exit_flow` is run by scripts/exit/s2597.sh.
+//! fake provider. `exit_flow` is run by the cargo-workspace suite.
 
 use crate::support::release_fake::{FakeRelease, Scenario};
 use mason_adapter_api::release_provider::{ReleaseProvider, Visibility};

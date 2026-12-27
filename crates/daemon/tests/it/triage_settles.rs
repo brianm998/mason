@@ -93,9 +93,11 @@ fn world(triage: Vec<Value>) -> World {
 }
 
 impl World {
+    /// The prompts written whole: what follows the last END line is one still being written.
     fn prompts(&self) -> Vec<String> {
-        std::fs::read_to_string(self.rec.path().join("dev.txt"))
-            .unwrap_or_default()
+        let text = std::fs::read_to_string(self.rec.path().join("dev.txt")).unwrap_or_default();
+        let whole = text.rsplit_once(END).map_or("", |(whole, _)| whole);
+        whole
             .split(END)
             .map(str::to_string)
             .filter(|p| !p.trim().is_empty())

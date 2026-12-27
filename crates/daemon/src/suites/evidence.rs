@@ -644,9 +644,11 @@ fn record_ci_red(
         .put_test_reds(&p.id, &key, &tree, &names, now_ms());
 }
 
-/// The `~ledger` re-runs this process started: the fix task and when (ms). A re-run that is
-/// still running is not started twice, and one that settled nothing waits an hour.
-pub(super) static LEDGER_RERUNS: Mutex<Vec<(usize, u64, u64, bool)>> = Mutex::new(Vec::new());
+/// The `~ledger` re-runs a daemon started: `(fix task, when (ms), still running)`. A re-run that
+/// is still running is not started twice, and one that settled nothing waits an hour. Kept in the
+/// [`Daemon`], not by its address in a process-wide list: a later daemon can get the address of a
+/// dropped one (several run in one process in tests) and would take its record for its own.
+pub(crate) type LedgerReruns = Mutex<Vec<(u64, u64, bool)>>;
 
 pub(super) const LEDGER_RETRY_MS: u64 = 3_600_000;
 
@@ -687,18 +689,19 @@ pub fn owed_reruns(d: &Daemon) -> Vec<(u64, String, String)> {
 /// Start the re-run of `task`'s ledger entries on its own thread, unless one is running or (when
 /// not `fresh`) one was tried within the last hour. Whether a thread was started.
 pub(super) fn start_ledger_rerun(d: &Arc<Daemon>, task: TaskId, fresh: bool) -> bool {
-    // One daemon's record: several run in one process in tests.
+    // Tells the daemons of one process apart in `LEDGER_GROUPS`, whose open groups live only
+    // while a thread holding the daemon runs.
     let me = Arc::as_ptr(d) as usize;
     {
-        let mut l = LEDGER_RERUNS.lock().unwrap_or_else(|e| e.into_inner());
+        let mut l = d.ledger_reruns.lock().unwrap_or_else(|e| e.into_inner());
         let now = now_ms();
-        if let Some(r) = l.iter().find(|r| r.0 == me && r.1 == task.0) {
-            if r.3 || (!fresh && now.saturating_sub(r.2) < LEDGER_RETRY_MS) {
+        if let Some(r) = l.iter().find(|r| r.0 == task.0) {
+            if r.2 || (!fresh && now.saturating_sub(r.1) < LEDGER_RETRY_MS) {
                 return false;
             }
         }
-        l.retain(|r| !(r.0 == me && r.1 == task.0));
-        l.push((me, task.0, now, true));
+        l.retain(|r| r.0 != task.0);
+        l.push((task.0, now, true));
     }
     // A re-run of the same project already waiting for its lease takes this one along.
     let project = d
@@ -733,23 +736,23 @@ pub(super) fn start_ledger_rerun(d: &Arc<Daemon>, task: TaskId, fresh: bool) -> 
                 Err(e) => tracing::warn!(task = task.0, "ledger run: {e}"),
             }
             let tasks = ran.lock().unwrap_or_else(|e| e.into_inner()).clone();
-            let mut l = LEDGER_RERUNS.lock().unwrap_or_else(|e| e.into_inner());
+            let mut l = d2.ledger_reruns.lock().unwrap_or_else(|e| e.into_inner());
             for t in &tasks {
-                if let Some(r) = l.iter_mut().find(|r| r.0 == me && r.1 == *t) {
-                    r.2 = now_ms();
-                    r.3 = false;
+                if let Some(r) = l.iter_mut().find(|r| r.0 == *t) {
+                    r.1 = now_ms();
+                    r.2 = false;
                 }
             }
             // Joined too late to be run: owed again on the next sweep.
-            l.retain(|r| !(r.0 == me && late.contains(&r.1) && !tasks.contains(&r.1)));
+            l.retain(|r| !late.contains(&r.0) || tasks.contains(&r.0));
         })
         .is_ok();
     if !started {
         LEDGER_GROUPS.close(me, &project);
-        LEDGER_RERUNS
+        d.ledger_reruns
             .lock()
             .unwrap_or_else(|e| e.into_inner())
-            .retain(|r| !(r.0 == me && r.1 == task.0));
+            .retain(|r| r.0 != task.0);
     }
     started
 }
@@ -791,6 +794,8 @@ pub fn resume_owed_reruns(d: &Arc<Daemon>) -> Vec<u64> {
 
 /// After a task lands, run what it skipped and asked to have run later.
 pub fn after_landing(d: &Arc<Daemon>, task: TaskId) {
+    // A landing may have deleted exit scripts that are on the known-red list.
+    lift_deleted_scripts(d);
     // The ledger's tests this task was filed for run once at the new base. The re-run is owed
     // until it settles, so a restart that kills it is made up for by `resume_owed_reruns`.
     if d.store.ledger().is_ok_and(|l| {
@@ -991,9 +996,9 @@ pub(super) fn ledger_red_tests(
     quarantined: &[String],
     now_ms: u64,
 ) -> Vec<String> {
-    let Ok(held) = d.store.ledger_base_reds(suite, now_ms) else {
-        return vec![];
-    };
+    let held = crate::knownred::base_entries(&crate::knownred::known_at_time(
+        &d.store, suite, now_ms,
+    ));
     ledger_matches(&held, persistent, errors, quarantined)
 }
 
@@ -1033,13 +1038,15 @@ pub(super) fn ledger_excused_note(d: &Daemon, suite: &str, tests: &[String]) -> 
     if tests.is_empty() {
         return String::new();
     }
+    let rerun = format!("{suite}~ledger");
     let rows = d.store.ledger().unwrap_or_default();
     ledger_note_text(
         tests,
         &|t| {
             rows.iter()
-                .find(|r| r.suite == suite && r.test == t && r.source == "base")
-                .and_then(|r| r.fix_task)
+                .filter(|r| r.suite == suite || r.suite == rerun)
+                .filter(|r| r.test == t && r.source == "base")
+                .find_map(|r| r.fix_task)
         },
     )
 }
@@ -1147,6 +1154,17 @@ pub(super) fn reopened(tests: &[String], run: &SuiteRun) -> Vec<String> {
         .collect()
 }
 
+/// The tests of `asked` this run executed itself and passed: not one credited from another run.
+fn ran_and_passed(asked: &[String], results: &Results) -> Vec<String> {
+    results
+        .cases
+        .iter()
+        .filter(|c| c.status == mason_testing::Status::Pass && !c.credited)
+        .filter(|c| asked.contains(&c.name))
+        .map(|c| c.name.clone())
+        .collect()
+}
+
 /// The test-wait floor, in seconds, of a `~ledger` re-run (#1380): its tests are expected to
 /// fail, and one that waits for something that never comes would sit out the whole floor of an
 /// ordinary run. `MASON_LEDGER_MIN_WAIT_S` in the daemon's environment overrides it.
@@ -1185,6 +1203,8 @@ fn ledger_run_tasks(
     group: &dyn Fn() -> Vec<u64>,
 ) -> Result<String, String> {
     let task = leader;
+    // A script deleted from the base names no failing test when re-run: lift it instead.
+    lift_deleted_scripts(d);
     let rows: Vec<_> = d
         .store
         .ledger()
@@ -1259,12 +1279,6 @@ fn ledger_run_tasks(
     if rows.is_empty() {
         return Ok("nothing in the ledger for these tasks".into());
     }
-    let fix_of = |test: &str| {
-        rows.iter()
-            .find(|r| r.test == test)
-            .and_then(|r| r.fix_task)
-            .unwrap_or(task.0)
-    };
     // Dispatched now: a takeover waits for it (queued ones are resumed after the restart).
     let _running = crate::update_plan::ledger_rerun_started(d);
     if p.remote.is_some() {
@@ -1274,6 +1288,22 @@ fn ledger_run_tasks(
         .map_err(|e| e.to_string())?
         .trim()
         .to_string();
+    // Again on the fetched tip, then what is left of the ledger.
+    lift_deleted_scripts(d);
+    let left = d.store.ledger().map_err(|e| e.to_string())?;
+    let rows: Vec<_> = rows
+        .into_iter()
+        .filter(|r| left.iter().any(|l| l.suite == r.suite && l.test == r.test))
+        .collect();
+    if rows.is_empty() {
+        return Ok("nothing left in the ledger for these tasks".into());
+    }
+    let fix_of = |test: &str| {
+        rows.iter()
+            .find(|r| r.test == test)
+            .and_then(|r| r.fix_task)
+            .unwrap_or(task.0)
+    };
     let dir = d.cfg.task_dir(task.0).join("ledger");
     let wt = dir.join("wt");
     let lock = d.repo_lock(pid);
@@ -1286,7 +1316,7 @@ fn ledger_run_tasks(
         )
         .map_err(|e| e.to_string())?;
     }
-    if let Err(e) = crate::jobs::setup_checkout(&def, &wt) {
+    if let Err(e) = crate::jobs::setup_own_checkout(&def, &wt) {
         let _g = lock.lock().unwrap_or_else(|e| e.into_inner());
         git::remove_worktree(&p.path, &wt);
         return Err(e);
@@ -1310,6 +1340,8 @@ fn ledger_run_tasks(
         reuse: None,
         stop: Some(yield_flag.clone()),
         own_files: vec![],
+        rerun_on: Default::default(),
+        cut: Default::default(),
         cover: Cover {
             giver: lease.as_ref().map(|l| l.giver()),
             runners: lease.as_ref().and_then(|l| l.granted_runners()),
@@ -1393,6 +1425,16 @@ fn ledger_run_tasks(
                 }
             }
             rounds += 1;
+            // For the card of a red full run only, and before any entry is lifted: a run on
+            // this Mac writes no green.
+            if let (true, SuiteRun::Done { results: Some(res), .. }) = (ran, &r) {
+                crate::full_settled::note_ledger_passes(
+                    &d.store,
+                    &p.id,
+                    &tip,
+                    &ran_and_passed(&remaining, res),
+                );
+            }
             if let (true, SuiteRun::Product { failing, .. }) =
                 (is_exit_runner(suite) && rounds < LEDGER_CONTINUE_ROUNDS, &r)
             {
@@ -1409,6 +1451,15 @@ fn ledger_run_tasks(
                             .into_iter()
                             .partition(|t| ran_red.iter().any(|f| exit_id(f) == exit_id(t)));
                         if !passed.is_empty() {
+                            // A script the checkout does not hold did not run.
+                            let held: Vec<String> = passed
+                                .iter()
+                                .filter(|t| {
+                                    wt.join(format!("scripts/exit/{}.sh", exit_id(t))).is_file()
+                                })
+                                .cloned()
+                                .collect();
+                            crate::full_settled::note_ledger_passes(&d.store, &p.id, &tip, &held);
                             let _ = d.store.ledger_lift(&name, &passed);
                         }
                         early_red.extend(red);
@@ -1653,10 +1704,19 @@ pub(super) fn evidence_of(
     reds.sort();
     reds.dedup();
     let finished = run_finished(ran);
-    let mut greens: Vec<String> = if finished {
+    // Of a cut split run, only what passed in a shard that finished by itself (#3848).
+    let shard_passes: std::collections::BTreeSet<String> = ran
+        .step
+        .as_ref()
+        .filter(|s| !finished && ran.stalled.is_none() && !s.finished_output.is_empty())
+        .and_then(|s| parse(suite.parser, &s.finished_output, suite).ok())
+        .map(|r| passed_names(&r).into_iter().collect())
+        .unwrap_or_default();
+    let mut greens: Vec<String> = if finished || !shard_passes.is_empty() {
         j.results
             .cases
             .iter()
+            .filter(|c| finished || shard_passes.contains(&c.name))
             .filter(|c| c.status == mason_testing::Status::Pass && !c.credited)
             .map(|c| c.name.clone())
             .filter(|n| !known.contains(n) && reds.binary_search(n).is_err())
@@ -3146,6 +3206,21 @@ mod credit_tests {
         let cr = credit_of(&st, "t");
         assert_eq!(cr.names.iter().cloned().collect::<Vec<_>>(), names(&["a"]));
         assert_eq!(all_credited(&cr, &names(&["a", "b"])), None);
+    }
+
+    #[test]
+    fn a_cut_split_run_keeps_the_passes_of_finished_shards_only() {
+        let mut cut = ran("node-1", true);
+        cut.timed_out = true;
+        cut.step = Some(crate::suites::run::StepFacts {
+            finished_output: "test a ... ok\n".into(),
+            ..Default::default()
+        });
+        let j = judged(vec![Case::pass("a"), Case::pass("in_cut_shard")], "");
+        let s = regex_suite("cargo-workspace");
+        let ev = evidence_of(&s, &[], &cut, &j, &[], true).expect("recorded");
+        assert_eq!(ev.greens, names(&["a"]));
+        assert_eq!(ev.listing, None);
     }
 
     #[test]

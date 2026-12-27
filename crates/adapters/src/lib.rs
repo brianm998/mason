@@ -28,3 +28,4 @@ pub mod sentry;
 pub mod skills;
 pub mod smoke;
 pub mod tool_error;
+mod workflow_names;

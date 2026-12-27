@@ -1591,6 +1591,85 @@ const STEPS: &[&str] = &[
     // so run time can be fitted against concurrency. Rows from before this say 0. Additive.
     "ALTER TABLE placement_times ADD COLUMN load_gha INTEGER NOT NULL DEFAULT 0;
      ALTER TABLE placement_times ADD COLUMN load_jobs INTEGER NOT NULL DEFAULT 0;",
+    // (#3800) The reruns of jobs that never got a runner that a batch's CI wait has made, and
+    // the run attempts it asked to rerun (`run:attempt,...`). Additive.
+    "ALTER TABLE batch_ci ADD COLUMN reruns INTEGER NOT NULL DEFAULT 0;
+     ALTER TABLE batch_ci ADD COLUMN asked TEXT NOT NULL DEFAULT '';",
+    // (#3878) How each post-land run ended: its batches (ids, comma separated; empty for an
+    // outside push), the tip, the kind of run and the outcome with its reason. Additive.
+    "CREATE TABLE postland_runs (
+         project TEXT NOT NULL,
+         batches TEXT NOT NULL,
+         tip     TEXT NOT NULL,
+         kind    TEXT NOT NULL,
+         outcome TEXT NOT NULL,
+         detail  TEXT NOT NULL,
+         at_ms   INTEGER NOT NULL
+     );
+     CREATE INDEX postland_runs_at ON postland_runs(at_ms);",
+    // (#3877) How runs of a suite ended on each host, so placement can leave out a host whose
+    // first runs are red: `outcome` 0 green, 1 red then passed on rerun, 2 red; `first` 0 for a
+    // rerun, bisect half or base run (only their greens are kept). Additive.
+    "CREATE TABLE first_runs (
+         project TEXT NOT NULL,
+         suite   TEXT NOT NULL,
+         host    TEXT NOT NULL,
+         outcome INTEGER NOT NULL,
+         first   INTEGER NOT NULL,
+         at_ms   INTEGER NOT NULL
+     );
+     CREATE INDEX first_runs_key ON first_runs(project, suite, host, at_ms);",
+    // (#3977) What a post-land hold saw red, one `suite<TAB>test` line each (an empty test: the
+    // suite did not build). Empty on a hold from before this step. Additive.
+    "ALTER TABLE postland_holds ADD COLUMN red TEXT NOT NULL DEFAULT '';",
+    // The workflow files a person approved for a task (decision 2019, amended 2026-12-25): one
+    // `mode blob path` line each (`D path` for a deletion), as the branch changed them then.
+    "CREATE TABLE workflow_approvals (
+         task    INTEGER PRIMARY KEY,
+         content TEXT NOT NULL,
+         by      TEXT NOT NULL,
+         at      INTEGER NOT NULL
+     );",
+    // (#3976) `test_greens` stored compactly: each key (project, definition hash, tree, host
+    // kind) and each test name once, with integer ids, and the greens as ids in a WITHOUT ROWID
+    // table. `last_ms` is the newest `at_ms` of the greens that name an id, so an id older than
+    // the retention has no green left. The live rows are copied over (`NOT INDEXED`: one
+    // sequential read of the old table instead of a lookup per row); the old table is dropped.
+    "ALTER TABLE test_greens RENAME TO test_greens_old;
+     DROP INDEX test_greens_at;
+     CREATE TABLE test_green_keys (
+         id        INTEGER PRIMARY KEY,
+         project   TEXT NOT NULL,
+         def_hash  TEXT NOT NULL,
+         tree      TEXT NOT NULL,
+         host_kind TEXT NOT NULL,
+         last_ms   INTEGER NOT NULL,
+         UNIQUE (project, def_hash, tree, host_kind)
+     );
+     CREATE TABLE test_green_names (
+         id      INTEGER PRIMARY KEY,
+         name    TEXT NOT NULL UNIQUE,
+         last_ms INTEGER NOT NULL
+     );
+     CREATE TABLE test_greens (
+         key_id  INTEGER NOT NULL,
+         name_id INTEGER NOT NULL,
+         task    INTEGER NOT NULL DEFAULT 0,
+         at_ms   INTEGER NOT NULL,
+         PRIMARY KEY (key_id, name_id)
+     ) WITHOUT ROWID;
+     INSERT INTO test_green_keys (project, def_hash, tree, host_kind, last_ms)
+         SELECT project, def_hash, tree, host_kind, MAX(at_ms) FROM test_greens_old NOT INDEXED
+         GROUP BY project, def_hash, tree, host_kind;
+     INSERT INTO test_green_names (name, last_ms)
+         SELECT test, MAX(at_ms) FROM test_greens_old NOT INDEXED GROUP BY test;
+     INSERT INTO test_greens (key_id, name_id, task, at_ms)
+         SELECT k.id, n.id, o.task, o.at_ms FROM test_greens_old o NOT INDEXED
+         CROSS JOIN test_green_keys k ON k.project = o.project AND k.def_hash = o.def_hash
+             AND k.tree = o.tree AND k.host_kind = o.host_kind
+         CROSS JOIN test_green_names n ON n.name = o.test;
+     CREATE INDEX test_greens_at ON test_greens(at_ms);
+     DROP TABLE test_greens_old;",
 ];
 
 pub const SCHEMA_VERSION: u32 = STEPS.len() as u32;

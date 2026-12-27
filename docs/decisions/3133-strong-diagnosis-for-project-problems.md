@@ -18,3 +18,6 @@ in-flight cap and the develop queue do not apply to it.
 
 `builtin_diagnose` is the `strong` tier for every provider that maps it, so no code names a
 model family. The review kept its own pair because its cost was not part of this decision.
+
+Amended 2026-12-22 by decision 3510: for a red base, the recommended option is applied without
+asking when it is a rerun or a code fix. "The owner picks" still holds for every other card.

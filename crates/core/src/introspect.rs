@@ -182,6 +182,10 @@ pub const TIMING_SERIES: [(&str, &str, bool, &str); 10] = [
     ),
 ];
 
+/// The series of a node's load history (task 3826) start with this. They say how busy a node
+/// was, so more is not slower: [`slowdowns`] skips them.
+pub const NODE_SERIES_PREFIX: &str = "node_";
+
 /// The unit of a timing series (`ms` for one not listed).
 pub fn series_unit(series: &str) -> &'static str {
     TIMING_SERIES
@@ -1585,7 +1589,10 @@ pub fn slowdowns(samples: &[TimingSample], now: u64, th: &Thresholds) -> Vec<Slo
     let base = now.saturating_sub((BASELINE_DAYS + 1) * SLOW_DAY_MS);
     type Points = Vec<(u64, u64)>;
     let mut groups: BTreeMap<(&str, &str), BTreeMap<&str, Points>> = BTreeMap::new();
-    for s in samples.iter().filter(|s| s.at >= base && s.at <= now) {
+    let timed = |s: &&TimingSample| {
+        s.at >= base && s.at <= now && !s.series.starts_with(NODE_SERIES_PREFIX)
+    };
+    for s in samples.iter().filter(timed) {
         groups
             .entry((&s.project, &s.series))
             .or_default()

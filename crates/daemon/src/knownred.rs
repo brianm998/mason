@@ -1,55 +1,93 @@
 // SPDX-License-Identifier: GPL-3.0-or-later
 
 //! Known-red tests: the tests that are red for reasons that are not the task's, and what
-//! every path that runs tests does with them (s281). Pure logic over a small interface.
+//! every path that runs tests does with them (s281).
 //!
-//! The interface is [`KnownRed`]: "which tests are known red for this suite or step". Today
-//! it is backed by the `quarantine` table ([`QuarantineLedger`]; its `reason` stands for the
-//! fix). The known-red ledger of #280 adds a `fix_task` and automatic entries to that same
-//! table; it only has to implement [`KnownRed`] (or fill `Known::fix`) to be picked up here.
+//! Every landing, debt and step judgment asks [`known_at`]: the unexpired quarantines of the
+//! suite (owner and flaky, including those on probation) and its base-red ledger entries, under
+//! the suite's own name and under `<suite>~ledger`, where a ledger re-run records them (#3566).
+//! [`known_for`] is the quarantines alone: what may be left out of a run.
 
 use mason_store::Store;
 
 /// One test known to be red, and where its fix is tracked (free text such as `task #12`).
-#[derive(Clone, Debug, PartialEq, Eq)]
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
 pub struct Known {
     pub test: String,
     pub fix: Option<String>,
+    /// `None`: a quarantine, which excuses by name. `Some`: a base-red ledger entry, with the
+    /// error it was recorded with; it excuses only a failure that reads the same (#2387), or
+    /// any failure when no error was recorded.
+    pub base_error: Option<String>,
 }
 
-/// Which tests are known red for `scope` (a suite name, or a test step's name).
-pub trait KnownRed {
-    fn known(&self, scope: &str) -> Vec<Known>;
+/// What is known red for `suite` now. `_base` is the commit being judged: no entry is tied to
+/// one today, so it filters nothing.
+pub fn known_at(store: &Store, suite: &str, _base: &str) -> Vec<Known> {
+    known_at_time(store, suite, crate::daemon::now_ms())
 }
 
-/// The quarantine table, unexpired entries only.
-pub struct QuarantineLedger<'a> {
-    pub store: &'a Store,
-    pub now_ms: u64,
-}
-
-impl KnownRed for QuarantineLedger<'_> {
-    fn known(&self, scope: &str) -> Vec<Known> {
-        self.store
-            .quarantined(self.now_ms)
-            .unwrap_or_default()
-            .into_iter()
-            .filter(|q| q.0 == scope)
-            .map(|q| Known {
-                test: q.1,
-                fix: Some(q.4).filter(|r| !r.trim().is_empty()),
-            })
-            .collect()
+/// [`known_at`] as of `now_ms`.
+pub fn known_at_time(store: &Store, suite: &str, now_ms: u64) -> Vec<Known> {
+    let rerun = format!("{suite}~ledger");
+    let mut rows = store.ledger().unwrap_or_default();
+    rows.retain(|r| (r.suite == suite || r.suite == rerun) && r.expires_at > now_ms);
+    // A quarantine first: where both hold a test it excuses by name.
+    rows.sort_by_key(|r| (r.source == "base", r.suite != suite));
+    let mut known: Vec<Known> = vec![];
+    for r in rows {
+        let (base_error, fix) = match r.source.as_str() {
+            "owner" | "flaky" => (None, Some(r.reason).filter(|x| !x.trim().is_empty())),
+            "base" => (Some(r.first_error), r.fix_task.map(|n| format!("task #{n}"))),
+            _ => continue,
+        };
+        match known.iter_mut().find(|k| k.test == r.test) {
+            Some(k) => {
+                if k.fix.is_none() {
+                    k.fix = fix;
+                }
+            }
+            None => known.push(Known {
+                test: r.test,
+                fix,
+                base_error,
+            }),
+        }
     }
+    known.sort_by(|a, b| a.test.cmp(&b.test));
+    known
 }
 
-/// The ledger of this daemon's store, for `scope`.
-pub fn known_for(store: &Store, scope: &str) -> Vec<Known> {
-    QuarantineLedger {
-        store,
-        now_ms: crate::daemon::now_ms(),
-    }
-    .known(scope)
+/// The quarantines of `suite`: what a run may leave out, and what is excused by name whatever it
+/// says.
+pub fn known_for(store: &Store, suite: &str) -> Vec<Known> {
+    let mut k = known_at(store, suite, "");
+    k.retain(|k| k.base_error.is_none());
+    k
+}
+
+/// The base-red ledger entries of `known`, as `(test, recorded error)`.
+pub fn base_entries(known: &[Known]) -> Vec<(String, String)> {
+    known
+        .iter()
+        .filter_map(|k| Some((k.test.clone(), k.base_error.clone()?)))
+        .collect()
+}
+
+/// The entries of `known` that excuse a failure reading as `errors` (`(test, first error)`)
+/// says: every quarantine, and each base-red entry whose recorded error matches.
+pub fn excusing(known: Vec<Known>, errors: &[(String, String)]) -> Vec<Known> {
+    known
+        .into_iter()
+        .filter(|k| match &k.base_error {
+            None => true,
+            Some(was) => base_red_as_recorded(
+                &[(k.test.clone(), was.clone())],
+                std::slice::from_ref(&k.test),
+                errors,
+            ),
+        })
+        .collect()
 }
 
 /// How long an entry added by MASON itself stays without being proven green or renewed. The
@@ -221,6 +259,7 @@ mod tests {
         Known {
             test: t.into(),
             fix: fix.map(String::from),
+            base_error: None,
         }
     }
     fn s(v: &[&str]) -> Vec<String> {
@@ -274,6 +313,37 @@ mod tests {
         assert!(!base_red_as_recorded(&held, &[], &same));
         let bare = vec![("t".to_string(), String::new())];
         assert!(base_red_as_recorded(&bare, &tests, &other));
+    }
+
+    #[test]
+    fn known_at_joins_quarantines_and_base_entries_under_both_names() {
+        let dir = tempfile::tempdir().unwrap();
+        let store = Store::open(dir.path().join("s.db")).unwrap();
+        store
+            .put_flaky_quarantine("u", "a", "mason", 100, "task #1", "", 1)
+            .unwrap();
+        store
+            .ledger_seen_red_with("u~ledger", "a", "base", "abc", 1, "boom", "", 100)
+            .unwrap();
+        store
+            .ledger_seen_red_with("u~ledger", "b", "base", "abc", 1, "bang", "", 100)
+            .unwrap();
+        store.ledger_set_fix("u~ledger", "b", 9).unwrap();
+        let known = known_at_time(&store, "u", 2);
+        assert_eq!(known.len(), 2);
+        assert_eq!(known[0].base_error, None, "the quarantine wins");
+        assert_eq!(known[0].fix.as_deref(), Some("task #1"));
+        assert_eq!(known[1].fix.as_deref(), Some("task #9"));
+        assert_eq!(base_entries(&known), vec![("b".into(), "bang".into())]);
+        let names = |e: &str| -> Vec<String> {
+            excusing(known.clone(), &[("b".into(), e.into())])
+                .into_iter()
+                .map(|k| k.test)
+                .collect()
+        };
+        assert_eq!(names("bang"), s(&["a", "b"]));
+        assert_eq!(names("other"), s(&["a"]));
+        assert!(known_at_time(&store, "u", 100).is_empty(), "expired");
     }
 
     #[test]

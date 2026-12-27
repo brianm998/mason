@@ -13,13 +13,22 @@
 //! fixes and says they did not hold. A quarantine expires by itself otherwise. A quarantined test
 //! still runs and is reported; it only stops deciding the step (`RedClass::Quarantined`).
 //!
+//! A test on probation that fails again on a rerun and on a base that holds the fix's merge is
+//! not flaky: the fix broke it (s3748, decision 3501). It is entered in the ledger as red at the
+//! base, under `<suite>~ledger` beside the quarantine, and one urgent task names the fix.
+//!
+//! The quarantine never excuses a test in the run that judges the task filed to fix it.
+//!
 //! "Seen passing" is the guard against a parser that takes a log line for a test name: such a
 //! name is never seen passing in a green run or at a base, so it is never quarantined.
 
 use crate::daemon::{now_ms, Daemon};
 use mason_core::*;
+use mason_landing::git;
+use mason_store::Store;
 use mason_testing::gates::{check_quarantine, Quarantine};
 use std::collections::BTreeSet;
+use std::path::Path;
 use std::sync::{Arc, Mutex};
 
 /// Distinct tasks that must have seen the flake.
@@ -83,7 +92,8 @@ pub fn landed_fixes(
     let mut v: Vec<(u64, u64)> = w
         .tasks
         .values()
-        .filter(|t| t.project == project && t.state == State::Landed && t.title == title)
+        .filter(|t| t.project == project && t.state == State::Landed)
+        .filter(|t| t.title == title || is_regression_title(&t.title, test))
         .map(|t| (t.id.0, t.state_entered_at.0))
         .collect();
     v.sort_by_key(|x| (x.1, x.0));
@@ -137,6 +147,213 @@ pub fn reason(tasks: usize, since_ms: u64) -> String {
 /// The title of the task filed for a flake.
 pub fn title(suite: &str, test: &str) -> String {
     format!("flaky: {suite} {test}")
+}
+
+/// The title of the task filed when the fix `fix` of `test` left it red at `base`.
+pub fn regression_title(test: &str, base: &str, fix: u64) -> String {
+    let short = base.get(..10).unwrap_or(base);
+    format!("{test} fails on {short}{REGRESSION_MARK}{fix}")
+}
+
+const REGRESSION_MARK: &str = " after the fix in #";
+
+/// Whether `title` is a [`regression_title`] of `test`, after any fix and at any base.
+fn is_regression_title(title: &str, test: &str) -> bool {
+    title
+        .strip_prefix(test)
+        .and_then(|rest| rest.strip_prefix(" fails on "))
+        .is_some_and(|rest| rest.contains(REGRESSION_MARK))
+}
+
+/// `(task, test)` of `suite`: the task an automatic quarantine names, and the fix task of each
+/// ledger entry (its `~ledger` re-run's too).
+fn filed_to_fix(store: &Store, suite: &str, now: u64) -> Vec<(u64, String)> {
+    let rerun = format!("{suite}~ledger");
+    let mut v: Vec<(u64, String)> = store
+        .quarantined(now)
+        .unwrap_or_default()
+        .into_iter()
+        .filter(|q| q.0 == suite && q.2 == OWNER)
+        .filter_map(|q| Some((task_in(&q.4)?, q.1)))
+        .collect();
+    v.extend(
+        store
+            .ledger()
+            .unwrap_or_default()
+            .into_iter()
+            .filter(|r| r.suite == suite || r.suite == rerun)
+            .filter_map(|r| Some((r.fix_task?, r.test))),
+    );
+    v
+}
+
+/// The tests of `suite` that one of `tasks` was filed to fix: nothing excuses them in a run that
+/// judges that task's change.
+pub fn fixed_by(store: &Store, suite: &str, tasks: &[u64], now: u64) -> Vec<String> {
+    filed_to_fix(store, suite, now)
+        .into_iter()
+        .filter(|f| tasks.contains(&f.0))
+        .map(|f| f.1)
+        .collect()
+}
+
+/// [`fixed_by`] for the run over the checkout `tree`: the step's own `task`, and every task in
+/// landing whose branch the checked-out commit holds. A run of the base alone holds none.
+pub fn under_judgement(
+    d: &Daemon,
+    project: &str,
+    suite: &str,
+    task: Option<u64>,
+    repo: &Path,
+    tree: &Path,
+) -> Vec<String> {
+    let filed = filed_to_fix(&d.store, suite, now_ms());
+    if filed.is_empty() {
+        return vec![];
+    }
+    let p = d.project_id_by_name(project).and_then(|id| d.project(id));
+    let world = d.world().ok();
+    let head = git::run(tree, &["rev-parse", "HEAD"])
+        .map(|h| h.trim().to_string())
+        .ok();
+    let mut tasks: Vec<u64> = task.into_iter().collect();
+    if let (Some(p), Some(world), Some(head)) = (p, world, head) {
+        tasks.extend(filed.iter().map(|f| f.0).filter(|n| {
+            world
+                .tasks
+                .get(&TaskId(*n))
+                .is_some_and(|t| t.state == State::Landing)
+                && git::run(
+                    repo,
+                    &["rev-parse", &format!("{}^{{commit}}", p.branch(*n))],
+                )
+                .is_ok_and(|tip| crate::anc::is_ancestor(repo, tip.trim(), &head))
+        }));
+    }
+    filed
+        .into_iter()
+        .filter(|f| tasks.contains(&f.0))
+        .map(|f| f.1)
+        .collect()
+}
+
+/// The fix task of `(suite, test)` when its automatic quarantine is on probation.
+pub fn fix_on_probation(store: &Store, suite: &str, test: &str, now: u64) -> Option<u64> {
+    store
+        .quarantined(now)
+        .unwrap_or_default()
+        .into_iter()
+        .find(|q| q.0 == suite && q.1 == test && q.2 == OWNER && probation_of(&q.4).is_some())
+        .and_then(|q| task_in(&q.4))
+}
+
+/// A test on probation that failed again at a base holding its fix.
+pub struct Regression<'a> {
+    pub suite: &'a str,
+    pub test: &'a str,
+    /// The base it failed at.
+    pub base: &'a str,
+    /// The fix task, and the commit that merged it.
+    pub fix: u64,
+    pub merge: &'a str,
+    /// How it failed at the base.
+    pub error: &'a str,
+}
+
+/// Enter the test in the ledger as red at the base, file one task that names the fix, and keep
+/// the quarantine, pointing at that task, off probation until it lands. Does nothing once the
+/// quarantine no longer is on probation for that fix: the first sighting did it all.
+pub fn regressed(d: &Arc<Daemon>, project: ProjectId, r: &Regression) {
+    let _g = GATE.lock().unwrap_or_else(|e| e.into_inner());
+    let now = now_ms();
+    if fix_on_probation(&d.store, r.suite, r.test, now) != Some(r.fix) {
+        return;
+    }
+    let Some(name) = d.project(project).map(|p| p.id.clone()) else {
+        return;
+    };
+    let Some(row) = d
+        .store
+        .quarantined(now)
+        .unwrap_or_default()
+        .into_iter()
+        .find(|q| q.0 == r.suite && q.1 == r.test)
+    else {
+        return;
+    };
+    // The quarantine holds the suite's own name, so the base entry goes beside it.
+    let ledger = format!("{}~ledger", r.suite);
+    // An older entry would keep its own `first_base`.
+    let _ = d.store.ledger_lift(&ledger, &[r.test.to_string()]);
+    let _ = d.store.ledger_seen_red_with(
+        &ledger,
+        r.test,
+        "base",
+        r.base,
+        now,
+        r.error,
+        &name,
+        now.saturating_add(crate::knownred::AUTO_ENTRY_DAYS * DAY_MS),
+    );
+    let tail = format!("{REGRESSION_MARK}{}", r.fix);
+    let open = d.world().ok().and_then(|w| {
+        w.tasks
+            .values()
+            .filter(|t| t.project == project && !t.state.is_terminal())
+            .find(|t| is_regression_title(&t.title, r.test) && t.title.ends_with(&tail))
+            .map(|t| t.id)
+    });
+    let task = open.or_else(|| {
+        let body = format!(
+            "`{test}` of suite `{suite}` fails on the base {base}, on a rerun too. It was \
+             quarantined as flaky and on probation after its fix #{fix} landed (merge {merge}). \
+             The fix did not hold: the test now fails at a base that contains it.\n\nRead what \
+             the merge changed (`git show -m --first-parent {merge}`) and fix the test or the code \
+             under it. Until this task lands the test stays quarantined and in the known-red \
+             ledger; this task's own runs are not excused for it.\n\nError at the base: \
+             {error}\n\nFiled by the automatic quarantine.",
+            test = r.test,
+            suite = r.suite,
+            base = r.base,
+            fix = r.fix,
+            merge = r.merge,
+            error = r.error,
+        );
+        let applied = d
+            .emit(EventKind::TaskFiled {
+                project,
+                title: regression_title(r.test, r.base, r.fix),
+                body,
+                priority: Priority::Urgent,
+                trust: TrustSource::Owner,
+                explored: false,
+                proposed: false,
+                blockers: vec![],
+                not_before: None,
+            })
+            .ok()?;
+        applied.effects.iter().find_map(|e| match e {
+            Effect::TaskCreated { task } => Some(*task),
+            _ => None,
+        })
+    });
+    let Some(task) = task else { return };
+    let _ = d.store.ledger_set_fix(&ledger, r.test, task.0);
+    let reason = format!(
+        "{}; task #{}",
+        strip_task(without_probation(&row.4)),
+        task.0
+    );
+    let _ = d.store.put_flaky_quarantine(
+        r.suite,
+        r.test,
+        OWNER,
+        now + QUARANTINE_DAYS * DAY_MS,
+        &reason,
+        &format!("the fix did not hold: #{} left it red at the base", r.fix),
+        now,
+    );
+    tracing::info!(suite = %r.suite, test = %r.test, "red at the base after its fix: {reason}");
 }
 
 /// The task number at the end of an automatic quarantine's reason (`; task #12`).

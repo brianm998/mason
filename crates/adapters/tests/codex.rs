@@ -48,10 +48,15 @@ impl Harness for CodexHarness {
             env!("CARGO_BIN_EXE_mason-mcp"),
             self.dir.path().join("state"),
         );
-        a.parent_env = Some(vec![(
-            "PATH".into(),
-            std::env::var("PATH").unwrap_or_default(),
-        )]);
+        // Its own CODEX_HOME: the adapter reads the model catalogue there, and the real one of
+        // whoever runs the tests would change what it asks for.
+        a.parent_env = Some(vec![
+            ("PATH".into(), std::env::var("PATH").unwrap_or_default()),
+            (
+                "CODEX_HOME".into(),
+                self.dir.path().join("codex-home").display().to_string(),
+            ),
+        ]);
         if self.hosted {
             a = a.with_host(HostLaunch {
                 host_bin: common::step_host_bin(),
@@ -221,6 +226,40 @@ fn effort_run(effort: &str, supported: &[&str]) -> (mason_adapters::runner::Step
     let r = StepRunner::new(adapter.as_ref(), RunnerConfig::default()).run(spec, &c);
     let argv = std::fs::read_to_string(format!("{}.argv", script.display())).unwrap_or_default();
     (r, argv)
+}
+
+#[test]
+fn a_session_with_no_named_model_reports_the_one_it_ran() {
+    use mason_adapters::runner::{RunnerConfig, StepRunner};
+    let h = CodexHarness::new(false);
+    let home = h.dir.path().join("codex-home");
+    std::fs::create_dir_all(&home).unwrap();
+    // The adapter finds the CLI's home, and so the catalogue, in its parent environment.
+    let run = |sock: &str| {
+        let mut a = CodexAdapter::new(
+            env!("CARGO_BIN_EXE_fake-codex"),
+            env!("CARGO_BIN_EXE_mason-mcp"),
+            h.dir.path().join("state"),
+        );
+        a.parent_env = Some(vec![
+            ("PATH".into(), std::env::var("PATH").unwrap_or_default()),
+            ("CODEX_HOME".into(), home.display().to_string()),
+        ]);
+        let c = ContractHandle::new(StepKind::Explore, Box::new(NoChecks));
+        c.serve(&h.dir.path().join(sock)).unwrap();
+        let spec = h.spec(Scenario::Accepted);
+        assert_eq!(spec.model, None);
+        StepRunner::new(&a, RunnerConfig::default()).run(spec, &c)
+    };
+    // Nothing to tell it from: the model stays unknown.
+    assert_eq!(run("u.sock").model, None);
+    std::fs::write(
+        home.join("models_cache.json"),
+        r#"{"models":[{"slug":"gpt-6.3-astra","display_name":"GPT-6.3-Astra","priority":1,"visibility":"list","supported_reasoning_levels":[{"effort":"low"}]}]}"#,
+    )
+    .unwrap();
+    let r = run("m.sock");
+    assert_eq!(r.model.as_deref(), Some("gpt-6.3-astra"), "{:?}", r.end);
 }
 
 const CURRENT: [&str; 5] = ["low", "medium", "high", "xhigh", "max"];

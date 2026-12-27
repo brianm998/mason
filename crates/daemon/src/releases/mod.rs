@@ -12,6 +12,7 @@ pub mod downloads;
 pub mod drafts;
 pub mod fix;
 pub mod githost;
+pub mod lost;
 pub mod notes;
 pub mod plans;
 pub mod runner;
@@ -54,7 +55,7 @@ pub fn record_json(w: &World, r: &BuildRecord) -> Value {
                 "started_at": s.started_at.0,
                 "ended_at": s.ended_at.map(|t| t.0),
                 "duration_ms": s.ended_at.map(|e| e.0.saturating_sub(s.started_at.0)),
-                "reason": s.reason,
+                "reason": runner::step_reason(r, s),
             })
         })
         .collect();

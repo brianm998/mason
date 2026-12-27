@@ -1037,8 +1037,10 @@ fn a_debt_is_paid_by_a_green_that_skipped_a_quarantined_test_and_the_test_is_nam
     wait_state(&d, t, State::Landed, 120);
     // Landing runs the debt once on its own thread (s426); let that finish, then put the debt
     // back as it was when nothing could pay it.
+    // The queued payment must be over too: taken after the reset, it would run the suite whole.
     wait_for("the landing's own run of the debt", 60, || {
-        d.store.debts(Some(t.0), false).unwrap()[0].status == "paid"
+        let debt = &d.store.debts(Some(t.0), false).unwrap()[0];
+        debt.status == "paid" && d.debt_pay_queue.position(debt.id).is_none()
     });
     d.store
         .write(|c| {
@@ -1051,7 +1053,12 @@ fn a_debt_is_paid_by_a_green_that_skipped_a_quarantined_test_and_the_test_is_nam
         })
         .unwrap();
     record_skip_green_at_tip(&d, &["net::flaky_dns"]);
-    assert_eq!(mason_daemon::suites::settle_debts(&d), 1);
+    // One settling pass runs at a time: a call made while the landing's is still running
+    // returns at once having closed nothing.
+    wait_for("the skip-green to pay the debt", 60, || {
+        mason_daemon::suites::settle_debts(&d);
+        d.store.debts(Some(t.0), false).unwrap()[0].status == "paid"
+    });
     let how = d.store.debts(Some(t.0), false).unwrap()[0].how.clone();
     assert!(how.contains("net::flaky_dns"), "{how}");
 }
@@ -1372,10 +1379,7 @@ fn runs_of(log: &std::path::Path) -> usize {
 fn base_tip(d: &Arc<mason_daemon::Daemon>) -> String {
     let pid = d.project_id_by_name("scratch").unwrap();
     let p = d.project(pid).unwrap().clone();
-    mason_landing::git::run(&p.path, &["rev-parse", &p.base_ref()])
-        .unwrap()
-        .trim()
-        .to_string()
+    crate::support::tip_of(&p.path, &p.base_ref())
 }
 
 /// The task landed; its debts are put back as owed with no green on record.
@@ -1964,4 +1968,38 @@ fn a_red_round_runs_the_suite_once_and_records_no_first_phase() {
     assert!(rows[0].saved_ms.is_none(), "{rows:?}");
     assert!(rows[0].task == t.0 && rows[0].round > 0, "{rows:?}");
     assert!(!runs.is_empty(), "the suite never ran");
+}
+
+#[test]
+fn a_suite_run_is_not_collected_into_a_log_an_earlier_run_left_under_its_id() {
+    // A run on a node or GitHub, or a host since gone, wrote `<id>.log`; the same id then gets a
+    // new host here.
+    let s = world(vec![commit(HELLO, "add hello")], &[], &def("", "", ""));
+    let d = start(&s);
+    let t = file_it(&d, "Stale log");
+    // The test step's run number is not known yet: every one it may get has such a log.
+    let logs: Vec<std::path::PathBuf> = (1..40)
+        .map(|r| {
+            let dir = s.data_dir.join(format!("t/{}/suites-r{r}", t.0));
+            std::fs::create_dir_all(&dir).unwrap();
+            let log = dir.join(format!("t{}r{r}-u-checks.log", t.0));
+            std::fs::write(&log, "an earlier run\n".repeat(100)).unwrap();
+            log
+        })
+        .collect();
+    wait_state(&d, t, State::Landed, 90);
+    let ran: Vec<_> = logs
+        .iter()
+        .filter(|l| l.with_extension("attempts").exists())
+        .collect();
+    assert!(!ran.is_empty(), "the suite ran under one of those ids");
+    for log in ran {
+        let text = std::fs::read_to_string(log).unwrap();
+        assert!(
+            text.starts_with("1..4\n") && !text.contains("an earlier run"),
+            "{}: {}",
+            log.display(),
+            &text[..text.len().min(200)]
+        );
+    }
 }

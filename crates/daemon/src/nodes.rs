@@ -13,6 +13,7 @@ use crate::config::{load_nodes, NodesCfg};
 use crate::daemon::{now_ms, Daemon};
 use crate::node_client::{ClientError, NodeClient};
 use crate::node_serve::NODE_PROTO;
+use crate::sched::ResourceHolder;
 use serde_json::{json, Value};
 use std::collections::BTreeMap;
 use std::sync::{Arc, Mutex};
@@ -127,6 +128,9 @@ pub struct View {
     pub failures: u32,
     pub fault: Option<Fault>,
     pub polled_ms: u64,
+    /// The interval (s) of the poller that keeps this view, 0 when none runs: what
+    /// [`state_of`] judges a stale poll by.
+    pub every_s: u64,
     pub last_error: Option<String>,
     /// `host:port` the last poll went to.
     pub addr: Option<String>,
@@ -259,22 +263,13 @@ pub enum Fault {
     LocalNetworkUnapplied,
 }
 
-/// `[nodes] status_every_s` as the poller last read it (0 until it has): what [`state_of`] judges
-/// a stale poll by.
-static STATUS_EVERY_S: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
-
 /// A view whose last poll is older than this many poll intervals is as good as lost: the poller
 /// that would have refreshed it is gone or stuck.
 pub const STALE_POLLS: u64 = 3;
 
-/// The state a view amounts to, by the clock and the poll interval the poller last used.
+/// The state a view amounts to, by the clock and the interval of the poller that keeps it.
 pub fn state_of(v: &View, lost_after: u32) -> NodeState {
-    state_at(
-        v,
-        lost_after,
-        now_ms(),
-        STATUS_EVERY_S.load(std::sync::atomic::Ordering::Relaxed),
-    )
+    state_at(v, lost_after, now_ms(), v.every_s)
 }
 
 /// [`state_of`] at the time `now` with polls expected every `every_s` seconds (0: not known, so
@@ -330,6 +325,12 @@ pub struct Nodes {
     io: Mutex<Option<Arc<dyn crate::node_fleet::FleetIo>>>,
     /// The first poll of the paired nodes since the start has finished (#2520).
     polled: std::sync::atomic::AtomicBool,
+    /// Each node's open load bucket (task 3826).
+    load: Mutex<crate::node_load::LoadHistory>,
+    /// `[nodes] status_every_s` as this daemon's poller last read it, 0 while none runs. It is
+    /// this daemon's own: a process may hold several (the tests do), and one's poller says
+    /// nothing of when another's views are refreshed.
+    every_s: std::sync::atomic::AtomicU64,
 }
 
 /// How long after a start a suite waits for the first node poll before it is placed without
@@ -399,7 +400,7 @@ struct Inner {
     refused: BTreeMap<(String, String, String), Refusal>,
     /// Since when a node has run fewer jobs than the broker holds units for it, by node id
     /// (#2523); gone when the two agree.
-    surplus_since: BTreeMap<String, u64>,
+    surplus_since: BTreeMap<(String, u64), u64>,
     /// For how many polls in a row a node has run more jobs than the broker holds units for, by
     /// node id (#2771); gone when the two agree.
     gap_polls: BTreeMap<String, u32>,
@@ -421,7 +422,21 @@ impl Nodes {
             inner: Mutex::new(Inner::default()),
             io: Mutex::new(None),
             polled: std::sync::atomic::AtomicBool::new(false),
+            load: Mutex::default(),
+            every_s: std::sync::atomic::AtomicU64::new(0),
         }
+    }
+
+    /// Fold one poll into the node's load history; the samples of a bucket it ends.
+    pub(crate) fn load_add(
+        &self,
+        nid: &str,
+        at: u64,
+        v: &View,
+        here: crate::node_load::Here<'_>,
+    ) -> Vec<(String, mason_core::introspect::TimingSample)> {
+        let mut g = self.load.lock().unwrap_or_else(|e| e.into_inner());
+        g.add(nid, at, v, here)
     }
 
     /// Run `run` found that node `nid` cannot run `key` of `project`: the node is not sent it
@@ -593,7 +608,8 @@ impl Nodes {
         self.lock().views.get(nid).cloned()
     }
 
-    fn set_view(&self, nid: &str, v: View) {
+    fn set_view(&self, nid: &str, mut v: View) {
+        v.every_s = self.every_s.load(std::sync::atomic::Ordering::Relaxed);
         self.lock().views.insert(nid.to_string(), v);
     }
 
@@ -601,14 +617,20 @@ impl Nodes {
     /// it. Tests stand in for the poll with it (and for what it does to the broker's pool of the
     /// node: [`crate::sched::Broker::set_pool_units`]).
     pub fn seed(&self, nid: &str, name: &str, status: Value) {
+        self.seed_at(nid, name, 1, "fp", status);
+    }
+
+    /// [`Nodes::seed`] for a node a test serves itself on `127.0.0.1:port`, with the
+    /// certificate fingerprint it answers with.
+    pub fn seed_at(&self, nid: &str, name: &str, port: u16, fingerprint: &str, status: Value) {
         let mut g = self.lock();
         g.paired.retain(|r| r.nid != nid);
         g.paired.push(mason_store::NodeRow {
             nid: nid.to_string(),
             name: name.to_string(),
             host: "127.0.0.1".into(),
-            port: 1,
-            fingerprint: "fp".into(),
+            port,
+            fingerprint: fingerprint.into(),
             paired_at: 0,
         });
         g.views.insert(
@@ -682,9 +704,10 @@ pub async fn node_inventories(
     let mut tasks = vec![];
     for row in rows {
         let d = d.clone();
+        let (labelled_d, name) = (d.clone(), row.name.clone());
         tasks.push((
-            row.name.clone(),
-            tokio::spawn(async move {
+            name,
+            tokio::spawn(crate::loop_label::labelled(labelled_d, "node-inventory", async move {
                 let Some((_, client, _)) = d.nodes.client_for(&d, &row.nid) else {
                     return Err("this Mac cannot reach the node".to_string());
                 };
@@ -693,7 +716,7 @@ pub async fn node_inventories(
                     Ok(r) => crate::inventory::from_reply(r.status, &r.json()),
                     Err(e) => Err(format!("did not answer: {e}")),
                 }
-            }),
+            })),
         ));
     }
     let mut out = vec![];
@@ -850,6 +873,7 @@ pub async fn poll_once(d: &Arc<Daemon>) {
             continue;
         };
         set_capacity(d, &nid, &v, cfg.lost_after_polls);
+        crate::node_load::record(d, &nid, &v);
         d.nodes.set_view(&nid, v);
         if let Some(r) = rows_again.iter().find(|r| r.nid == nid) {
             maybe_reconnect(d, &cfg, r, now_ms());
@@ -863,7 +887,26 @@ pub async fn poll_once(d: &Arc<Daemon>) {
     push_runtimes(d, &cfg);
 }
 
-/// Does a node need the runtime `mine`? It is not running it, does not hold it (installed, and
+/// Ask the paired node `nid` for its status now, between the poller's passes, for a run that
+/// finds its view unusable (#4105). Only an answer replaces the view: a request that fails
+/// counts nothing towards losing the node, which stays the poller's to judge.
+pub(crate) fn poll_now(d: &Arc<Daemon>, nid: &str) {
+    let cfg = load_nodes(&d.cfg.config_dir).unwrap_or_default();
+    let Some(row) = paired(d).into_iter().find(|r| r.nid == nid) else {
+        return;
+    };
+    let Ok(identity) = d.nodes.identity(d) else {
+        return;
+    };
+    let needs = wanted_needs(d, &cfg);
+    let v = crate::node_client::block_on(poll_one(d, &cfg, &row, identity, &needs));
+    if v.failures == 0 {
+        set_capacity(d, nid, &v, cfg.lost_after_polls);
+        d.nodes.set_view(nid, v);
+    }
+}
+
+/// Does a node need the runtime `mine`? It is not running it,does not hold it (installed, and
 /// waiting to take over) and is of an architecture there is a build for. Its protocol does not
 /// matter: `PUT /node/runtime` is how a node on another protocol is brought up to date, so a
 /// protocol bump must not strand it (s1122). Pure.
@@ -1149,6 +1192,12 @@ pub fn needs_of(d: &Daemon, project: &str, suite_name: &str) -> Vec<String> {
         .unwrap_or_default()
 }
 
+/// The `runs_on` the project's definition gives the suite `suite_name`, if any.
+pub fn runs_on_of(d: &Daemon, project: &str, suite_name: &str) -> Option<String> {
+    let def = d.current_def(d.project_id_by_name(project)?);
+    def.testing.suite(suite_name)?.runs_on.clone()
+}
+
 /// Every need that a suite of a project that may use nodes names, in order: what each node is
 /// asked whether it has.
 pub fn wanted_needs(d: &Daemon, cfg: &NodesCfg) -> Vec<String> {
@@ -1386,11 +1435,13 @@ pub fn surplus_due(since: &mut Option<u64>, surplus: u32, now: u64, grace_ms: u6
     }
 }
 
-/// Release the broker units of each usable node that no job of the node accounts for, once the
-/// surplus has lasted the grace bound (`[nodes] stale_hold_grace`, #2523). The node reports how
-/// many jobs run, not whose they are, so the holders given up first are those whose task has a
-/// run on GitHub (their step runs there), then the longest-held. Each is logged with its holder
-/// and why, and kept for `mason resources`. Returns what was released.
+/// Release the broker units of each usable node that no job of the node accounts for. Each holder
+/// is judged by itself (#3887): one with no job on the node, matched as
+/// [`crate::node_jobs::classify_jobs`] matches them (a job being sent counts), is released once it
+/// has had none for the grace bound (`[nodes] stale_hold_grace`, #2523), whatever other jobs run
+/// there. Jobs a node counts but does not list cover holders, those whose task has a run on
+/// GitHub and the longest-held last. Each release is logged with its holder and why, and kept for
+/// `mason resources`. Returns what was released.
 pub fn release_stale_holds(d: &Daemon, now: u64) -> Vec<ReleasedHold> {
     let cfg = d.nodes.cfg(&d.cfg.config_dir);
     let (rows, views) = {
@@ -1401,73 +1452,87 @@ pub fn release_stale_holds(d: &Daemon, now: u64) -> Vec<ReleasedHold> {
     let mut out = vec![];
     for r in rows {
         let Some(v) = views.get(&r.nid) else { continue };
-        let Some((running, _)) = v
+        let Some(status) = v
             .status
             .as_ref()
             .filter(|_| state_of(v, cfg.lost_after_polls).usable())
-            .and_then(node_jobs)
         else {
+            continue;
+        };
+        let Some((running, _)) = node_jobs(status) else {
             continue;
         };
         let name = resource(&r.nid);
         let holders = d.broker.resource_holders(&name);
         let held: u32 = holders.iter().map(|h| h.units).sum();
         note_gap(d, &r.nid, &r.name, running, held);
-        let mut since = d.nodes.lock().surplus_since.get(&r.nid).copied();
-        let due = surplus_due(
-            &mut since,
-            surplus_units(held, running),
-            now,
-            cfg.stale_hold_grace_s * 1000,
-        );
-        {
-            let mut g = d.nodes.lock();
-            match since {
-                Some(s) => g.surplus_since.insert(r.nid.clone(), s),
-                None => g.surplus_since.remove(&r.nid),
-            };
-        }
-        if due == 0 {
-            continue;
-        }
-        let gh = github.get_or_insert_with(|| crate::remote::github_run_tasks(d));
-        let mut order = holders;
-        order.sort_by_key(|h| (!h.task.is_some_and(|t| gh.contains(&t.0)), h.since_ms, h.id));
-        let mut left = due;
-        for h in order {
-            if left == 0 {
-                break;
+        let mut reported = status["jobs"]["list"]
+            .as_array()
+            .cloned()
+            .unwrap_or_default();
+        // Jobs the node counts and does not name (all of them, on one that lists none).
+        let mut unnamed = surplus_units(running, reported.len() as u32);
+        for job in crate::node_exec::sending_to(d, &r.nid) {
+            if !reported.iter().any(|j| j["id"] == job.as_str()) {
+                reported.push(serde_json::json!({"id": job, "mine": true}));
             }
-            let n = h.units.min(left);
-            let on_github = h.task.is_some_and(|t| gh.contains(&t.0));
+        }
+        let mut loose = crate::node_jobs::uncovered(&reported, &holders);
+        let gh = github.get_or_insert_with(|| crate::remote::github_run_tasks(d));
+        let on_github = |h: &ResourceHolder| h.task.is_some_and(|t| gh.contains(&t.0));
+        // The order they are given up in; unnamed jobs cover from the other end.
+        let mut order: Vec<usize> = (0..holders.len()).collect();
+        order.sort_by_key(|&i| (!on_github(&holders[i]), holders[i].since_ms, holders[i].id));
+        for &i in order.iter().rev() {
+            let n = loose[i].min(unnamed);
+            loose[i] -= n;
+            unnamed -= n;
+        }
+        // The clocks of holders that are gone go with them.
+        d.nodes
+            .lock()
+            .surplus_since
+            .retain(|(nid, id), _| *nid != r.nid || holders.iter().any(|h| h.id == *id));
+        for i in order {
+            let h = &holders[i];
+            let key = (r.nid.clone(), h.id);
+            let mut since = d.nodes.lock().surplus_since.get(&key).copied();
+            let due = surplus_due(&mut since, loose[i], now, cfg.stale_hold_grace_s * 1000);
+            {
+                let mut g = d.nodes.lock();
+                match since {
+                    Some(s) => g.surplus_since.insert(key.clone(), s),
+                    None => g.surplus_since.remove(&key),
+                };
+            }
+            if due == 0 {
+                continue;
+            }
             let why = format!(
-                "the broker held {held} unit(s) of {} but the node runs {running} job(s) and {}; \
+                "the broker held {held} unit(s) of {} and the node runs {running} job(s); {}; \
                  no job on the node for it for over {} s",
                 r.name,
-                if on_github {
+                if on_github(h) {
                     "this holder's task has its run on GitHub"
                 } else {
                     "this holder has no job there"
                 },
                 cfg.stale_hold_grace_s
             );
-            let give = BTreeMap::from([(name.clone(), n)]);
+            let give = BTreeMap::from([(name.clone(), due)]);
             if d.broker.shrink(h.id, &give) {
-                tracing::warn!(holder = %h.label, node = %r.name, units = n, "released a node unit: {why}");
+                tracing::warn!(holder = %h.label, node = %r.name, units = due, "released a node unit: {why}");
                 out.push(ReleasedHold {
                     nid: r.nid.clone(),
                     holder: h.label.clone(),
                     task: h.task.map(|t| t.0),
-                    units: n,
+                    units: due,
                     why,
                     at_ms: now,
                 });
-                left -= n;
+                // What it still holds starts its own grace.
+                d.nodes.lock().surplus_since.remove(&key);
             }
-        }
-        if left < due {
-            // What was freed is not a surplus any more; a new one starts its own grace.
-            d.nodes.lock().surplus_since.remove(&r.nid);
         }
     }
     if !out.is_empty() {
@@ -1567,6 +1632,40 @@ pub fn count_views(d: &Daemon) -> Vec<Value> {
         .collect()
 }
 
+/// Takes one unit of the node with room for `suite` without waiting (#3739), so two runs are
+/// never told of the same free unit. `None`: no node has room, or its unit was taken first.
+fn reserve_node(
+    d: &Arc<Daemon>,
+    project: &str,
+    task: Option<u64>,
+    suite: &mason_testing::Suite,
+) -> Option<crate::remote::Reserved> {
+    let room = crate::place::node_room_for(d, project, task, suite)?;
+    let lease = crate::remote::take_node_unit(
+        d,
+        project,
+        task.map(mason_core::TaskId),
+        &crate::remote::node_units_of(&room.nid),
+        &format!("{} (moving from the GitHub line)", suite.name),
+    )
+    .ok()?;
+    Some(crate::remote::Reserved {
+        nid: room.nid,
+        name: room.name,
+        lease,
+        on_move: None,
+    })
+}
+
+/// Where the moves of the step `key` are counted.
+fn move_record(d: &Daemon, key: &str) -> std::path::PathBuf {
+    let name: String = key
+        .chars()
+        .map(|c| if c.is_ascii_alphanumeric() { c } else { '-' })
+        .collect();
+    d.cfg.data_dir.join("node-moves").join(name)
+}
+
 /// A queued GitHub run's move to a node (#2523): after `[nodes] queued_move_after` s unpicked, a
 /// node with room for `suite` takes it. `None` when moving is off, nodes are off for the project
 /// or there is no suite to place.
@@ -1581,16 +1680,176 @@ pub fn queued_move(
     if !cfg.enabled || !cfg.allows(project) || cfg.queued_move_after_s == 0 {
         return None;
     }
+    let key = format!("{project} task {task:?} suite {}", suite.name);
+    let record = move_record(d, &key);
     let (d, project) = (d.clone(), project.to_string());
-    Some(crate::remote::NodeMove {
-        key: format!("{project} task {task:?} suite {}", suite.name),
-        after: Duration::from_secs(cfg.queued_move_after_s),
-        room: Arc::new(move || {
-            crate::place::node_room_for(&d, &project, task, &suite)
-                .is_none()
-                .then(|| "no node has room".to_string())
-        }),
+    let (why, ask) = (
+        why_no_unit(&d, &project, task, &suite),
+        landing_ask(&d, &project, &suite),
+    );
+    let mut m = crate::remote::NodeMove::new(
+        key,
+        Duration::from_secs(cfg.queued_move_after_s),
+        record,
+        Arc::new(move || reserve_node(&d, &project, task, &suite)),
+    );
+    m.why = Some(why);
+    // A task's run keeps the rank of its task.
+    m.landing = task.is_none().then_some(ask);
+    Some(m)
+}
+
+/// Why [`reserve_node`] gives no unit now.
+fn why_no_unit(
+    d: &Arc<Daemon>,
+    project: &str,
+    task: Option<u64>,
+    suite: &mason_testing::Suite,
+) -> Arc<dyn Fn() -> String + Send + Sync> {
+    let (d, project, suite) = (d.clone(), project.to_string(), suite.clone());
+    Arc::new(
+        move || match crate::place::node_room_or_why(&d, &project, task, &suite) {
+            Ok(n) => format!("the unit of node {} was taken first", n.name),
+            Err(why) => why,
+        },
+    )
+}
+
+/// The task and rank a landing batch's run `id` asks as: its first task's, in the landing band
+/// (#3885). `None`: not a batch's run, or its post-land run, which keeps the rank it has.
+fn landing_rank(d: &Daemon, id: &str) -> Option<(mason_core::TaskId, mason_scheduler::Rank)> {
+    let batch = crate::sweep::parse_batch_host_id(id)?;
+    if id.split_once('-')?.1.starts_with("post") {
+        return None;
+    }
+    let first = d.store.batch(batch).ok().flatten().and_then(|b| {
+        let t = b.tasks.split(',').next()?.trim().parse().ok()?;
+        Some(mason_core::TaskId(t))
+    });
+    let ranked = first.and_then(|first| {
+        let t = d.world().ok()?.tasks.get(&first).cloned()?;
+        let def = d.current_def(t.project);
+        let step = def
+            .steps
+            .iter()
+            .find(|s| s.kind == mason_definition::StepType::Landing)
+            .map_or_else(String::new, |s| s.name.clone());
+        Some((first, d.rank_for(&t, &def, &step).landing()))
+    });
+    Some(ranked.unwrap_or_else(|| {
+        let now = crate::daemon::now_ms();
+        (
+            mason_core::TaskId(0),
+            mason_scheduler::Rank::new(false, 0, 0, now, 0, false).landing(),
+        )
+    }))
+}
+
+fn landing_ask(
+    d: &Arc<Daemon>,
+    project: &str,
+    suite: &mason_testing::Suite,
+) -> crate::remote::LandingFn {
+    let (d, project, suite) = (d.clone(), project.to_string(), suite.clone());
+    Arc::new(move |run: &str| {
+        let (task, rank) = landing_rank(&d, run)?;
+        let run = run.to_string();
+        let free = {
+            let (d, project, suite) = (d.clone(), project.clone(), suite.clone());
+            Box::new(move || {
+                crate::place::node_room_for(&d, &project, None, &suite).map(|n| n.nid)
+            })
+        };
+        let queue = {
+            let (d, project, suite) = (d.clone(), project.clone(), suite.clone());
+            Box::new(move || {
+                let room = crate::place::node_line_room(&d, &project, &suite)?;
+                crate::batch_suite::also_waits(&d.store, &run, &suite.name, &room.name);
+                tracing::info!(%run, node = %room.name, "queued on GitHub: also waiting for a unit of the node");
+                Ok(NodeLine::join(&d, &run, &suite.name, task, rank, room))
+            })
+        };
+        Some(crate::remote::LandingAsk { free, queue })
     })
+}
+
+/// One request waiting for a node's unit on its own thread, so that the wait for GitHub goes on
+/// beside it (#3885). Dropping it takes the request out of the line, or gives the unit back.
+pub struct NodeLine {
+    pub nid: String,
+    name: String,
+    gone: Arc<std::sync::atomic::AtomicBool>,
+    got: Arc<std::sync::Mutex<Option<crate::sched::Lease>>>,
+    thread: Option<std::thread::JoinHandle<()>>,
+}
+
+impl NodeLine {
+    fn join(
+        d: &Arc<Daemon>,
+        run: &str,
+        suite: &str,
+        task: mason_core::TaskId,
+        rank: mason_scheduler::Rank,
+        room: crate::place::NodeRoom,
+    ) -> NodeLine {
+        let gone: Arc<std::sync::atomic::AtomicBool> = Default::default();
+        let got: Arc<std::sync::Mutex<Option<crate::sched::Lease>>> = Default::default();
+        let needs = crate::sched::needs_of(&crate::remote::node_units_of(&room.nid), None);
+        // "batch": the broker counts the unit as a landing's work.
+        let batch = run.split('-').next().unwrap_or(run);
+        let label = format!("batch {batch}: {suite} (queued on GitHub, waiting for a node)");
+        let thread = {
+            let (d, gone, got) = (d.clone(), gone.clone(), got.clone());
+            std::thread::spawn(move || {
+                if let Err(p) = guarded(|| {
+                    let alive = || {
+                        !gone.load(std::sync::atomic::Ordering::SeqCst) && !d.is_shutting_down()
+                    };
+                    if let Ok(lease) =
+                        d.broker
+                            .acquire_beside(task, &label, rank, needs, &alive, &mut |_| {})
+                    {
+                        *got.lock().unwrap_or_else(|e| e.into_inner()) = Some(lease);
+                    }
+                }) {
+                    crate::bg::report(&d, "nodes-line", p.as_ref());
+                }
+            })
+        };
+        NodeLine {
+            nid: room.nid,
+            name: room.name,
+            gone,
+            got,
+            thread: Some(thread),
+        }
+    }
+
+    /// The unit, once granted.
+    pub fn take(&self) -> Option<crate::remote::Reserved> {
+        let lease = self.got.lock().unwrap_or_else(|e| e.into_inner()).take()?;
+        Some(crate::remote::Reserved {
+            nid: self.nid.clone(),
+            name: self.name.clone(),
+            lease,
+            on_move: None,
+        })
+    }
+
+    /// The wait is over and there is no unit to take.
+    pub fn ended(&self) -> bool {
+        self.thread.as_ref().is_none_or(|t| t.is_finished())
+            && self.got.lock().unwrap_or_else(|e| e.into_inner()).is_none()
+    }
+}
+
+impl Drop for NodeLine {
+    fn drop(&mut self) {
+        self.gone.store(true, std::sync::atomic::Ordering::SeqCst);
+        if let Some(t) = self.thread.take() {
+            let _ = t.join();
+        }
+    }
 }
 
 /// The nodes that are up (paired, polled, not lost or incompatible), whatever a suite needs.
@@ -1625,40 +1884,44 @@ pub fn queued_check_move(
     if !cfg.enabled || !cfg.allows(project) || cfg.queued_move_after_s == 0 {
         return None;
     }
+    let key = format!("{project} task {task:?} suite {}", suite.name);
+    let record = move_record(d, &key);
     let (d, project) = (d.clone(), project.to_string());
     let after = Duration::from_secs(cfg.queued_move_after_s);
-    Some(crate::remote::NodeMove {
-        key: format!("{project} task {task:?} suite {}", suite.name),
+    Some(crate::remote::NodeMove::new(
+        key,
         after,
-        room: Arc::new(move || {
+        record,
+        Arc::new(move || {
             let data = d.cfg.data_dir.to_string_lossy().to_string();
-            let Some(room) = crate::place::node_room_for(&d, &project, task, &suite) else {
-                return Some("no node has room".to_string());
-            };
+            let mut unit = reserve_node(&d, &project, task, &suite)?;
             if let Some(t) = task {
                 if let Some(h) = crate::step_home::get(&data, &project, t) {
                     if let crate::step_home::Host::Node { nid, .. } = &h.host {
-                        if *nid != room.nid {
-                            return Some("the step's home node has no room".to_string());
+                        // The step's home node has no room: the unit goes back.
+                        if *nid != unit.nid {
+                            return None;
                         }
                     }
                 }
-                crate::step_home::move_to_node(
-                    &data,
-                    &project,
-                    t,
-                    &room.nid,
-                    &room.name,
-                    &format!(
-                        "a check queued on GitHub for {} s and node {} had room",
-                        after.as_secs(),
-                        room.name
-                    ),
-                );
+                let (project, nid, name) = (project.clone(), unit.nid.clone(), unit.name.clone());
+                unit.on_move = Some(Box::new(move || {
+                    crate::step_home::move_to_node(
+                        &data,
+                        &project,
+                        t,
+                        &nid,
+                        &name,
+                        &format!(
+                            "a check queued on GitHub for {} s and node {name} had room",
+                            after.as_secs()
+                        ),
+                    );
+                }));
             }
-            None
+            Some(unit)
         }),
-    })
+    ))
 }
 
 /// The node with the most room for a run of `project`, if any: where a run that waited too long
@@ -1697,6 +1960,7 @@ pub fn alerts(d: &Daemon) -> Vec<(String, String, String)> {
         alerts_for(&g.paired, &g.views, cfg.lost_after_polls)
     };
     out.extend(crate::node_fleet::alerts(d));
+    out.extend(red_alerts(d, &cfg));
     out
 }
 
@@ -1946,6 +2210,33 @@ fn rooms_inner(
             })
         })
         .collect();
+    let rooms = match key.as_deref() {
+        Some(k) if cfg.red_window > 0 => {
+            let github = remote.is_some() && suite.is_some_and(|x| x.github);
+            // Every usable node that covers the suite counts as another host, room or not.
+            let usable: Vec<(String, String)> = rows
+                .iter()
+                .filter(|r| {
+                    views.get(&r.nid).is_some_and(|v| {
+                        state_of(v, cfg.lost_after_polls).usable()
+                            && v.status.as_ref().is_some_and(|s| covers(s, suite))
+                    }) && !d.nodes.refused(&r.nid, project, k, now_ms())
+                })
+                .map(|r| (r.nid.clone(), r.name.clone()))
+                .collect();
+            rooms
+                .into_iter()
+                .filter(|r| match red_out(d, &cfg, project, k, &r.nid, &usable, github) {
+                    Some(out) if !red_tried(d, &cfg, project, k, &r.nid, &r.name) => {
+                        notes.push(crate::placetimes::red_text(k, &r.name, &out));
+                        false
+                    }
+                    _ => true,
+                })
+                .collect()
+        }
+        _ => rooms,
+    };
     let rooms = match (key.as_deref(), github_runs.as_ref()) {
         (Some(k), Some(gh)) => {
             // A busy GitHub pool queues a request for its units: that wait is GitHub's too.
@@ -1983,6 +2274,133 @@ fn rooms_inner(
     }
 }
 
+/// [`crate::placetimes::red_verdict`] for `nid` from the store: `usable` are the usable nodes
+/// covering the suite as `(nid, name)`, `github` whether it may run there.
+fn red_out(
+    d: &Daemon,
+    cfg: &crate::config::NodesCfg,
+    project: &str,
+    key: &str,
+    nid: &str,
+    usable: &[(String, String)],
+    github: bool,
+) -> Option<crate::placetimes::RedOut> {
+    let others: Vec<(String, Vec<crate::placetimes::FirstRun>)> = usable
+        .iter()
+        .filter(|(n, _)| n != nid)
+        .map(|(n, name)| (n.as_str(), name.as_str()))
+        .chain(github.then_some((crate::placetimes::GITHUB, "GitHub")))
+        .map(|(host, name)| {
+            (
+                name.to_string(),
+                crate::placetimes::first_runs(d, project, key, host),
+            )
+        })
+        .collect();
+    crate::placetimes::red_verdict(
+        &crate::placetimes::first_runs(d, project, key, nid),
+        &others,
+        red_rule(cfg),
+    )
+}
+
+pub(crate) fn red_rule(cfg: &crate::config::NodesCfg) -> crate::placetimes::RedRule {
+    crate::placetimes::RedRule {
+        window: cfg.red_window,
+        share_pct: cfg.red_share_pct,
+        retry_ms: cfg.red_retry_s.saturating_mul(1000),
+    }
+}
+
+/// May a node left out for red first runs take its one run now: the retry is due and no run of
+/// the suite is already on it.
+fn red_tried(
+    d: &Daemon,
+    cfg: &crate::config::NodesCfg,
+    project: &str,
+    key: &str,
+    nid: &str,
+    name: &str,
+) -> bool {
+    let runs = crate::placetimes::first_runs(d, project, key, nid);
+    crate::placetimes::red_retry_due(&runs, now_ms(), red_rule(cfg))
+        && !crate::running::registered(&d.cfg.hosts_dir())
+            .iter()
+            .any(|r| {
+                r.project == project
+                    && r.name == key
+                    && matches!(&r.host, crate::running::Host::Node(n) if n == name)
+            })
+}
+
+/// One alert per node and suite whose red first runs keep it off the suite, as
+/// `(key, kind, text)`.
+fn red_alerts(d: &Daemon, cfg: &crate::config::NodesCfg) -> Vec<(String, String, String)> {
+    let (rows, views) = {
+        let g = d.nodes.lock();
+        (g.paired.clone(), g.views.clone())
+    };
+    let mut out = Vec::new();
+    for (project, key, host) in d.store.first_run_keys().unwrap_or_default() {
+        let Some(row) = rows.iter().find(|r| r.nid == host) else {
+            continue;
+        };
+        let Some(pid) = d.project_id_by_name(&project) else {
+            continue;
+        };
+        let def = d.current_def(pid);
+        let suite = def
+            .testing
+            .suites
+            .iter()
+            .find(|s| refusal_key(&s.name, &s.command) == key);
+        let Some(suite) = suite.filter(|_| cfg.allows(&project)) else {
+            continue;
+        };
+        let github = suite.github
+            && d.project(pid)
+                .is_some_and(|p| p.services.remote.is_some());
+        let usable: Vec<(String, String)> = rows
+            .iter()
+            .filter(|r| {
+                views.get(&r.nid).is_some_and(|v| {
+                    state_of(v, cfg.lost_after_polls).usable()
+                        && v.status.as_ref().is_some_and(|s| covers(s, Some(suite)))
+                })
+            })
+            .map(|r| (r.nid.clone(), r.name.clone()))
+            .collect();
+        if let Some(o) = red_out(d, cfg, &project, &key, &host, &usable, github) {
+            out.push((
+                format!("node:{host}:red:{project}:{key}"),
+                "node".to_string(),
+                format!(
+                    "{project}: {}",
+                    crate::placetimes::red_text(&key, &row.name, &o)
+                ),
+            ));
+        }
+    }
+    out
+}
+
+/// The stable id of the paired node the owner calls `name`.
+pub fn nid_of_name(d: &Daemon, name: &str) -> Option<String> {
+    let g = d.nodes.lock();
+    g.paired
+        .iter()
+        .find(|r| r.name == name)
+        .map(|r| r.nid.clone())
+}
+
+/// The OS the node the owner calls `name` reports ("Macos", "Linux" or "Windows").
+pub fn os_of_name(d: &Daemon, name: &str) -> Option<String> {
+    let nid = nid_of_name(d, name)?;
+    let g = d.nodes.lock();
+    let status = g.views.get(&nid)?.status.as_ref()?;
+    Some(format!("{:?}", os_of_status(status)))
+}
+
 /// Every paired node as a [`crate::nodewait::Cand`] for a run of `suite_name` / `command`, with
 /// whether `[nodes]` is on and the project may use nodes: what [`crate::nodewait::diagnose`] and
 /// [`crate::nodewait::pick`] decide from. A node's `free` is what it says it has free (its `max`
@@ -1999,6 +2417,7 @@ pub fn candidates_for(
         (g.paired.clone(), g.views.clone())
     };
     let needs = needs_of(d, project, suite_name);
+    let runs_on = runs_on_of(d, project, suite_name);
     let key = refusal_key(suite_name, command);
     let cands = rows
         .iter()
@@ -2009,8 +2428,9 @@ pub fn candidates_for(
                 crate::nodewait::takes_work(&state_of(v, cfg.lost_after_polls))
             });
             let status = v.and_then(|v| v.status.as_ref());
-            let covers = status.is_some_and(|s| covers_run(s, suite_name, command, &needs))
-                && !d.nodes.refused(&r.nid, project, key, now_ms());
+            let covers = status.is_some_and(|s| {
+                os_matches(s, runs_on.as_deref()) && covers_run(s, suite_name, command, &needs)
+            }) && !d.nodes.refused(&r.nid, project, key, now_ms());
             let free = status.map_or(0, |s| {
                 let max = s["jobs"]["max"].as_u64().unwrap_or(0);
                 let running = s["jobs"]["running"].as_u64().unwrap_or(0);
@@ -2026,6 +2446,27 @@ pub fn candidates_for(
         })
         .collect();
     (cfg.enabled, cfg.allows(project), cands)
+}
+
+/// What the view of each paired node (of `only`, when the run is bound to one) says at this
+/// moment, for the answer and the log of a run no node is asked to take. Empty with none paired.
+pub fn view_states(d: &Daemon, only: Option<&str>) -> String {
+    let lost_after = d.nodes.cfg(&d.cfg.config_dir).lost_after_polls;
+    let now = now_ms();
+    let g = d.nodes.lock();
+    g.paired
+        .iter()
+        .filter(|r| only.is_none_or(|o| o == r.nid))
+        .map(|r| {
+            let v = g.views.get(&r.nid).cloned().unwrap_or_default();
+            let age = match v.polled_ms {
+                0 => String::new(),
+                at => format!(", polled {} s ago", now.saturating_sub(at) / 1000),
+            };
+            format!("{}: {}{age}", r.name, state_of(&v, lost_after).text())
+        })
+        .collect::<Vec<_>>()
+        .join("; ")
 }
 
 /// May a node take a run of `project` once it is back (or has room)? `[nodes] enabled`, the
@@ -2066,11 +2507,13 @@ pub fn start(d: &Arc<Daemon>) {
                 let Some(d) = weak.upgrade() else {
                     return;
                 };
-                poll_pass(&d, &rt);
                 let every = load_nodes(&d.cfg.config_dir)
                     .map_or(5, |c| c.status_every_s)
                     .max(1);
-                STATUS_EVERY_S.store(every, std::sync::atomic::Ordering::Relaxed);
+                d.nodes
+                    .every_s
+                    .store(every, std::sync::atomic::Ordering::Relaxed);
+                poll_pass(&d, &rt);
                 drop(d);
                 std::thread::sleep(Duration::from_secs(every));
             }
@@ -2763,6 +3206,25 @@ mod tests {
             state_at(&View::default(), 6, 9_000_000, 5),
             NodeState::NotPolled
         );
+    }
+
+    #[test]
+    fn a_view_goes_stale_by_its_own_daemons_poller_only() {
+        let polled = Nodes::new();
+        let unpolled = Nodes::new();
+        polled
+            .every_s
+            .store(5, std::sync::atomic::Ordering::Relaxed);
+        let v = View {
+            status: Some(serde_json::json!({"accepting": true})),
+            polled_ms: 1,
+            ..View::default()
+        };
+        polled.set_view("n1", v.clone());
+        unpolled.set_view("n1", v);
+        let state = |n: &Nodes| state_of(&n.view("n1").unwrap(), 6);
+        assert_eq!(state(&polled), NodeState::Lost(6));
+        assert_eq!(state(&unpolled), NodeState::Accepting);
     }
 
     fn rec(nid: &str, name: &str, fp: &str) -> Discovered {

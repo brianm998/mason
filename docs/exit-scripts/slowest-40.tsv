@@ -1,0 +1,45 @@
+# SPDX-License-Identifier: GPL-3.0-or-later
+# The 40 slowest exit scripts of CI run 50953414719 and what #3786 did with each.
+# "trimmed": cargo lines run only when MASON_TESTS_ALREADY_RAN is unset (the script alone).
+script	seconds	proves	outcome	replacement or reason
+s11	1498	client resume, both latency targets, CLI over the socket, parity tooling	kept	real daemon and timing medians; cargo test cannot (no timing assertions). Its cargo part is already guarded
+s99	724	the self-update tests stay green repeatedly	kept	the repetition is the check; one cargo run does not make it
+s1035	607	s22 is weighted and has no timing assertion; s22 passes	trimmed	no longer runs s22 a second time; s22 is its own shard entry
+s223	462	release tarball, checksums, install.sh, .deb	kept, fixed	nothing else installs a built tarball. Was red; the base's fix (from develop, while this task was open) is kept
+s81	360	git and shell deadlines	kept	cargo-only mark: answered from the cargo run's log at no cost; the only sample s1336 and s696 use
+s432	328	healthy daemon has no findings; stuck-task flow	trimmed	cargo lines skipped beside the cargo suite; the health CLI check stays
+s64	327	usage recorded and shown; monitors match the demo	trimmed	cargo lines skipped beside the cargo suite
+s40	312	answers and approvals; owner sees buttons, stranger none	trimmed	cargo lines skipped beside the cargo suite
+s1719	296	masond exitcov-select, step and check selections	trimmed	cargo lines skipped beside the cargo suite; the CLI checks stay
+s1773	295	masond exitcov-merge keeps measured entries	trimmed	cargo lines skipped beside the cargo suite; the CLI checks stay
+s1153	274	agent skills come from the base commit	deleted	it::skills::, mason-daemon --lib skills:: and user_skills_load_unless_the_agent_table_turns_them_off, mason-adapters --lib skill, mason-pipeline --bin mason the_skill_hook
+s787	264	GitHub wait credited; timeout counts from launch	kept, fixed	real daemon and restart. Was red; the base's fix (from develop, while this task was open) is kept
+s97	259	history section capped with the true count	deleted	it::history_cap::a_history_section_is_capped_with_the_true_count_and_the_newest_kept and mason-daemon --lib views::
+s23	254	notifications, sound and speech	kept	real daemon with fake receivers and monitors; its sleeps are negative checks and the 30 s takeover
+s1752	252	extension notices	deleted	it::extension_notices:: ; decision file check now it::test_targets
+s3111	234	per-test evidence; test-shard.py skip	trimmed	cargo lines skipped beside the cargo suite; the Python test stays
+s212	228	hostloss rules; launchd detach on macOS	trimmed	cargo line skipped beside the cargo suite
+s782	227	full-test record and schedule CLI	trimmed	cargo lines skipped beside the cargo suite
+s1044	227	remote.rs unix import is cfg-gated; all targets build	deleted	CI job windows: cargo build --workspace --all-targets fails on an ungated unix import
+s42	222	issue dependencies against a fake GitHub	kept	real daemon; two fixed sleeps now wait for the alert
+s1287	208	an agent CLI that cannot start holds the project	deleted	it::agent_bin:: ; decision file check now it::test_targets
+s475	197	daemon tests are merged and none lost	cargo test	it::test_targets::the_daemon_has_few_test_executables_and_has_kept_its_tests
+s2295	197	speed regression detector on a real daemon	trimmed	cargo lines skipped beside the cargo suite
+s2288	192	owner-action help chat prompt	trimmed	cargo lines skipped beside the cargo suite
+s777	188	one GitHub run builds and tests	kept, fixed	real daemon and fake GitHub. Was red; the base's fix (from develop, while this task was open) is kept
+s748	188	a remote check takes no local slot	kept, fixed	same setup as s777 but other slots and holds, so not merged. Was red; the base's fix (from develop, while this task was open) is kept
+s665	188	a file outside src/ runs its binaries whole	cargo test	mason-daemon --lib scope::tests::a_file_outside_src_runs_the_binaries_it_can_reach_whole
+s1772	188	a test step runs only the task's own exit scripts	trimmed	cargo lines skipped beside the cargo suite; the real runner checks stay
+s706	187	a suite runs on GitHub end to end	kept	already fixed on the base by #3724
+s729	182	a suite split across runners	trimmed	cargo line skipped beside the cargo suite; test-shard.py over a scratch crate stays
+s20	182	second adapters; Codex task over ssh	trimmed	cargo lines skipped beside the cargo suite
+s1677	180	the impact budget	deleted	mason-daemon --lib affected::tests::budget_ (four tests)
+s721	178	every daemon test is in one CI shard; ci.yml parses	kept	not a cargo test
+s1343	177	triage answers questions first	deleted	it::triage:: and its manifest rows (retired); file checks now it::test_targets
+s1358	175	the exit selector and green record	trimmed	cargo line skipped beside the cargo suite
+s3002	163	in-place retry, Python and daemon	trimmed	cargo lines skipped beside the cargo suite
+s2952	163	mason express is in --help; express tests	trimmed	cargo lines skipped beside the cargo suite
+s14	163	the landing engine	deleted	it::landing::, it::landing_crash::, it::crash::, mason-landing; conformance features runs in CI lint and the landing lint tier
+s19	159	project extensions on a real daemon	kept	real daemon; its one fixed sleep now waits for the new hash
+s18	157	the editor API through the real CLI	kept	real daemon; no fixed sleeps; cargo part already guarded
+s157	157	SIGTERM and project reload	kept	real daemon; waits on conditions
