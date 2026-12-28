@@ -190,6 +190,17 @@ pub struct TaskFact {
     /// The task waits on a base that is red with a fix task: the wait text
     /// (`` `<suite>` is red on <sha> too: ... (fix: task #N) ``). Nothing is silent or stuck.
     pub base_red: Option<String>,
+    /// The step is parked until the owner approves a workflow edit: the wait text. Nothing is
+    /// silent or stuck; the owner runs `mason task approve-protected`.
+    pub workflow_approval: Option<String>,
+}
+
+/// What a run waits for when its task's workflow edit is not approved and no node can take it.
+pub const WORKFLOW_APPROVAL_MARK: &str = "waits for the owner's approval of the workflow edit";
+
+/// The wait text when `on` waits for the owner's approval of a workflow edit, else `None`.
+pub fn workflow_approval_wait(on: &str) -> Option<String> {
+    on.contains(WORKFLOW_APPROVAL_MARK).then(|| on.to_string())
 }
 
 /// The wait text when `on` is a base-red wait, else `None`.
@@ -638,6 +649,23 @@ pub fn judge(x: &Facts, l: &Limits) -> Vec<Finding> {
             ));
             continue;
         }
+        if t.workflow_approval.is_some() {
+            out.push(f(
+                format!("wait-approval:{}", t.id),
+                "wait",
+                Severity::Note,
+                format!(
+                    "#{id} is {} and waits on your approval of its workflow edit: commit it, then run `mason task approve-protected {id}` (again if it was approved before the files changed)",
+                    t.state,
+                    id = t.id
+                ),
+                vec![format!(
+                    "no progress for {} min, not counted as silent or stuck",
+                    mins(t.silent_ms)
+                )],
+            ));
+            continue;
+        }
         if let Some(text) = &t.hold_on {
             out.push(f(
                 format!("wait-owner:{}", t.id),
@@ -993,6 +1021,7 @@ pub fn judge(x: &Facts, l: &Limits) -> Vec<Finding> {
                 || k.grant_wait
                 || k.provider_pause.is_some()
                 || k.base_red.is_some()
+                || k.workflow_approval.is_some()
         });
         let limit = if task.is_some_and(|k| k.suites_running) {
             l.suites_silent_ms
@@ -1509,6 +1538,7 @@ mod tests {
             hold_on: None,
             never_starts: None,
             base_red: None,
+            workflow_approval: None,
         };
         let x = |t: TaskFact, rounds: u32| Facts {
             tasks: vec![t],
@@ -1572,6 +1602,7 @@ mod tests {
                 hold_on: None,
                 never_starts: None,
                 base_red: None,
+                workflow_approval: None,
             }],
             rounds: vec![RoundFact {
                 task: 5,
@@ -1786,6 +1817,7 @@ mod tests {
                 hold_on: None,
                 never_starts: None,
                 base_red: None,
+                workflow_approval: None,
             }],
             rounds: vec![RoundFact {
                 task: 5,
@@ -1845,6 +1877,7 @@ mod tests {
                 hold_on: None,
                 never_starts: None,
                 base_red: None,
+                workflow_approval: None,
             }],
             load_pct: Some(40),
             ..Default::default()
@@ -1876,6 +1909,7 @@ mod tests {
             hold_on: None,
             never_starts: None,
             base_red: None,
+            workflow_approval: None,
         };
         let x = Facts {
             tasks: vec![t.clone()],
@@ -1987,6 +2021,56 @@ mod tests {
         assert!(never
             .iter()
             .any(|f| f.category == "wait" && f.summary.contains("can never start here")));
+    }
+
+    #[test]
+    fn a_task_waiting_for_the_workflow_approval_is_a_note_not_stuck() {
+        let text = format!(
+            "environment problem, not the task's fault: no node can run `t`, and it {WORKFLOW_APPROVAL_MARK}; retrying"
+        );
+        let run = |approval: Option<String>| {
+            judge(
+                &Facts {
+                    tasks: vec![TaskFact {
+                        id: 9,
+                        state: "testing".into(),
+                        is_step: true,
+                        in_state_ms: 10 * H,
+                        silent_ms: 10 * H,
+                        waiting: Some((text.clone(), 10 * H)),
+                        workflow_approval: approval,
+                        ..Default::default()
+                    }],
+                    silent_hosts: vec![(9, 10 * H)],
+                    ..Default::default()
+                },
+                &l(),
+            )
+        };
+        assert!(keys(&run(None)).contains(&"stuck:wait:9".to_string()));
+        let out = run(workflow_approval_wait(&text));
+        assert_eq!(keys(&out), vec!["wait-approval:9".to_string()]);
+        assert_eq!(out[0].category, "wait");
+        assert_eq!(out[0].severity, Severity::Note);
+        assert!(
+            out[0].summary.contains("`mason task approve-protected 9`"),
+            "{}",
+            out[0].summary
+        );
+    }
+
+    #[test]
+    fn workflow_approval_wait_matches_only_the_approval_text() {
+        let text = format!("it {WORKFLOW_APPROVAL_MARK} as it is now");
+        assert_eq!(workflow_approval_wait(&text), Some(text.clone()));
+        for other in [
+            "Waiting for a node",
+            "compile",
+            "environment problem, not the task's fault: disk full; retrying",
+            "waiting for claude: paused by owner",
+        ] {
+            assert_eq!(workflow_approval_wait(other), None, "{other}");
+        }
     }
 
     #[test]
@@ -2199,6 +2283,7 @@ mod tests {
             hold_on: None,
             never_starts: None,
             base_red: None,
+            workflow_approval: None,
         };
         let x = Facts {
             tasks: vec![t.clone()],
@@ -2245,6 +2330,7 @@ mod tests {
             hold_on: None,
             never_starts: None,
             base_red: None,
+            workflow_approval: None,
         };
         let x = |t: &TaskFact| Facts {
             tasks: vec![t.clone()],
@@ -2540,6 +2626,7 @@ mod tests {
             hold_on: None,
             never_starts: None,
             base_red: None,
+            workflow_approval: None,
         }
     }
 
