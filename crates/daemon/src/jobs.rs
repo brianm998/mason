@@ -4755,6 +4755,28 @@ impl TestChecks {
                         }
                     }
                 }
+                // A check on this Mac that is cut, or lost, keeps what passed ([`Keep`]).
+                let mut keep = tree_before.as_ref().and_then(|tree| {
+                    let known: Vec<String> =
+                        crate::knownred::known_for(&self.slots.d.store, &name)
+                            .into_iter()
+                            .map(|k| k.test)
+                            .collect();
+                    crate::suites::keep_passes(
+                        &self.slots.d,
+                        &self.project,
+                        &def,
+                        &suite,
+                        &[],
+                        self.task,
+                        tree,
+                        None,
+                        &self.wt,
+                        &known,
+                        &format!("{}-{name}", self.id_prefix),
+                        true,
+                    )
+                });
                 let began = Instant::now();
                 let (res, rspec) = if let Some(r) = bundled {
                     self.phase(mason_core::checks::CheckPhase::Running);
@@ -4828,6 +4850,12 @@ impl TestChecks {
                 };
                 self.calls
                     .add_used(&name, began.elapsed().as_millis() as u64);
+                if let (Some(keep), Ok(o)) = (keep.as_mut(), &res) {
+                    if o.stopped.is_none() && !o.timed_out {
+                        keep.done();
+                    }
+                }
+                drop(keep);
                 // Ended early by the agent: unfinished, so no green, no red sighting, no proof.
                 if let Some(r) = self.ended_early(gen) {
                     return PartOut {

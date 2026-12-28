@@ -695,6 +695,11 @@ impl Daemon {
             crate::suites::spawn_debts(&d);
             crate::suites::spawn_debt_settle(&d);
             crate::suites::spawn_debt_pay(&d);
+            // The passes of runs a restart or a reboot ended are read from their journals.
+            {
+                let d = d.clone();
+                std::thread::spawn(move || crate::suites::sweep_kept_passes(&d));
+            }
             crate::remote::spawn_other_workflows(&d);
             crate::release_downloads::spawn(&d);
             crate::releases::visibility::spawn(&d);

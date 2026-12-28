@@ -14130,6 +14130,21 @@ impl Runner {
         for w in &self.waits {
             let failed = self.d.store.task_step_reds(w.task.0).unwrap_or_default();
             reds.extend(failed.into_iter().flat_map(|(_, names)| names));
+            // What the member's runs passed on trees it may have no green step on: the
+            // selection says what has changed since each.
+            for (tree, passed) in
+                crate::suites::earlier_passes(&self.d, &project, def, suite, w.task.0, &known)
+            {
+                recorded = true;
+                if tree == whole {
+                    same_tree.extend(passed);
+                    continue;
+                }
+                let picked = crate::suites::picked_since(def, suite, wt, &tree, &pkgs, &known)
+                    .map_err(|why| run_whole.push(why))
+                    .ok();
+                members.push(crate::cross_member::Member { passed, picked });
+            }
             let green = self.d.store.last_task_step_green(w.task.0).ok().flatten();
             let (Some((gt, _)), Some(head_tree)) = (green, tree_of(&w.head)) else {
                 continue;
@@ -14159,7 +14174,7 @@ impl Runner {
                 .ok();
             members.push(crate::cross_member::Member { passed, picked });
         }
-        if !on_head {
+        if !on_head && !recorded {
             return Err("no member has a green test step on its current head".into());
         }
         if !recorded {

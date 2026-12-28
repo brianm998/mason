@@ -710,6 +710,8 @@ pub(super) fn recover_attempts(
             &who.log_dir.join(format!("{id}.remote")),
             "superseded",
         );
+        // Its journal goes with it: what passed there is kept first.
+        super::keeppass::settle(&who.d, id, true);
         discard_host(&who.d.cfg.hosts_dir(), id, &who.log_dir);
         let _ = std::fs::remove_file(info_path(who, id));
     }

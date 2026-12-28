@@ -45,6 +45,7 @@ mod evidence;
 mod full;
 mod green;
 mod judge;
+mod keeppass;
 mod kept;
 mod ledger_group;
 mod narrow;
@@ -63,6 +64,8 @@ pub use self::full::*;
 pub use self::green::*;
 pub use self::judge::*;
 use self::judge::{base_ask, base_red, reason_names};
+pub(crate) use self::keeppass::{earlier_passes, open as keep_passes, Keep};
+pub use self::keeppass::sweep_kept_passes;
 pub use self::kept::*;
 pub use self::ledger_group::*;
 pub use self::narrow::*;
@@ -1341,6 +1344,17 @@ fn run_suite_credited(
             }
         }
         note_attempt(who, "u", &suite.name, &id, &want);
+        // A testing step's run that does not end keeps what passed in it ([`keeppass`]).
+        let known_names: Vec<String> = known.iter().map(|k| k.test.clone()).collect();
+        let step_head = committed_at_start
+            .as_ref()
+            .filter(|start| start.1 == tree.tree);
+        let mut keep = step_head.zip(who.task).and_then(|((head, t), (task, _))| {
+            keep_passes(
+                d, &who.project, def, suite, &who.env, task.0 .0, t, Some(head), cwd, &known_names,
+                &id, false,
+            )
+        });
         // A whole-suite run with no skips can go on after a lost host from what finished (#621).
         let resume = if skipped_cmd.is_none() && suite.results_file.is_none() && !suite.pty {
             crate::resume::template(suite)
@@ -1549,7 +1563,6 @@ fn run_suite_credited(
         // Every test of a run the daemon ran itself from a snapshot is evidence for the tree,
         // whatever the run covered (decision 2864).
         {
-            let known_names: Vec<String> = known.iter().map(|k| k.test.clone()).collect();
             let whole_run =
                 !suite.narrowed && suite.selected_tests.is_empty() && skipped_cmd.is_none();
             record_evidence(
@@ -1584,6 +1597,26 @@ fn run_suite_credited(
                 );
             }
         }
+        if let (true, Some((task, _))) = (who.local_passes, who.task) {
+            if run_finished(&ran) {
+                if let Some(keep) = keep.as_mut() {
+                    keep.done();
+                }
+                let fails = j.results.failed_names();
+                keeppass::note_tree(&d.cfg.task_dir(task.0 .0), &tree.tree, &fails);
+            } else if ran.ran_on.is_some() {
+                // A snapshot elsewhere: no journal here, and no worktree to check.
+                if let Some(keep) = keep.as_mut() {
+                    keep.done();
+                }
+                keeppass::record_cut_output(
+                    &d.store, &who.project, def, suite, &who.env, task.0 .0, &tree.tree,
+                    &j.output, &known_names,
+                );
+                keeppass::note_tree(&d.cfg.task_dir(task.0 .0), &tree.tree, &[]);
+            }
+        }
+        drop(keep);
         record_target_times(who, &suite.name, &j.output);
         record_target_counts(who, &suite.name, &j.output);
         let out = |extra: &str| {
