@@ -7,8 +7,9 @@
 //! `scripts/test-shard.py --emit-manifest` runs here against a fake `cargo`; no real build runs
 //! and nothing is timed.
 
+use std::io::Write;
 use std::path::{Path, PathBuf};
-use std::process::{Command, Output};
+use std::process::{Command, Output, Stdio};
 
 fn root() -> PathBuf {
     Path::new(env!("CARGO_MANIFEST_DIR"))
@@ -46,6 +47,39 @@ struct Run {
     _tmp: tempfile::TempDir,
 }
 
+/// The variables `scripts/test-shard.py` reads. The suite that runs this test sets some of them
+/// (`MASON_TEST_ENGINE=nextest` hands the script to `nextest-run.py`, which takes the fake `cargo`
+/// for one with nextest and writes no manifest), so none is inherited.
+const SCRIPT_ENV: [&str; 9] = [
+    "MASON_EMIT_MANIFEST",
+    "MASON_GATES",
+    "MASON_PREBUILT",
+    "MASON_SHARD",
+    "MASON_SHARDS",
+    "MASON_TEST_ENGINE",
+    "MASON_TEST_EXE_LIMIT_S",
+    "MASON_TEST_HELPERS_BUILT",
+    "RUSTDOC",
+];
+
+/// Writes `text` to `path` as an executable from a child process, so this process never holds a
+/// write handle on a file that is about to be executed (ETXTBSY).
+fn write_executable(path: &Path, text: &str) {
+    let mut child = Command::new("sh")
+        .args(["-ec", r#"cat > "$1"; chmod 755 "$1""#, "sh"])
+        .arg(path)
+        .stdin(Stdio::piped())
+        .spawn()
+        .expect("sh runs");
+    child
+        .stdin
+        .take()
+        .unwrap()
+        .write_all(text.as_bytes())
+        .unwrap();
+    assert!(child.wait().unwrap().success(), "{}", path.display());
+}
+
 fn emit(pick: &[&str], skip: &str) -> Run {
     let tmp = tempfile::tempdir().unwrap();
     let t = tmp.path();
@@ -54,11 +88,7 @@ fn emit(pick: &[&str], skip: &str) -> Run {
     std::fs::create_dir_all(&bindir).unwrap();
     std::fs::create_dir_all(&pkg).unwrap();
     let cargo = bindir.join("cargo");
-    std::fs::write(&cargo, FAKE_CARGO).unwrap();
-    {
-        use std::os::unix::fs::PermissionsExt;
-        std::fs::set_permissions(&cargo, std::fs::Permissions::from_mode(0o755)).unwrap();
-    }
+    write_executable(&cargo, FAKE_CARGO);
     let run_json = t.join("run.json");
     std::fs::write(&run_json, r#"{"shards":2,"shard_lists":[["a"],["b"]]}"#).unwrap();
     let pack = t.join("pack");
@@ -67,7 +97,11 @@ fn emit(pick: &[&str], skip: &str) -> Run {
         bindir.display(),
         std::env::var("PATH").unwrap_or_default()
     );
-    let out = Command::new("python3")
+    let mut script = Command::new("python3");
+    for name in SCRIPT_ENV {
+        script.env_remove(name);
+    }
+    let out = script
         .arg("-I")
         .arg(root().join("scripts/test-shard.py"))
         .arg("--run-json")
@@ -84,9 +118,6 @@ fn emit(pick: &[&str], skip: &str) -> Run {
         .env("FAKE_PKG", &pkg)
         .env("FAKE_SKIP", skip)
         .env("CARGO_TARGET_DIR", t.join("target"))
-        .env_remove("MASON_GATES")
-        .env_remove("MASON_PREBUILT")
-        .env_remove("MASON_EMIT_MANIFEST")
         .output()
         .unwrap();
     Run {
