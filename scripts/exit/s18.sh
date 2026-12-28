@@ -164,6 +164,15 @@ swift_ok=0; kt_ok=0
 if [ "$(uname)" = Darwin ] && command -v swift >/dev/null && [ -z "${MASON_SKIP_SWIFT:-}" ]; then swift_ok=1; fi
 if command -v java >/dev/null && command -v gradle >/dev/null && [ -z "${MASON_SKIP_COMPOSE:-}" ]; then kt_ok=1; fi
 port=$(sed -n 's/.*"port": *\([0-9]*\).*/\1/p' "$root/d/daemon.json")
+# The edits above start git far over its per-minute budget, and that alarm clears on its own, so
+# it could be up for one monitor's picture and gone for the next: wait until the daemon drops it.
+quiet=0
+for _ in $(seq 1 180); do
+  "$bin/conformance" editor-expected --data-dir "$root/d" --port "$port" --project web --step "" --out "$root/exp" >/dev/null
+  grep -q 'times a minute (budget' "$root"/exp/*.json || { quiet=1; break; }
+  sleep 1
+done
+[ $quiet = 1 ] || { echo "the call-rate alarm never cleared" >&2; exit 1; }
 for step in "" test; do
   rm -rf "$root/exp" "$root/sw" "$root/kt"
   "$bin/conformance" editor-expected --data-dir "$root/d" --port "$port" --project web --step "$step" --out "$root/exp"
