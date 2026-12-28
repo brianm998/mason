@@ -2500,7 +2500,10 @@ fn collect_placed(
         .as_ref()
         .map(|p| crate::sandboxing::command_egress(d, p, task, id, &spec.log_dir));
     if !dir.join("host.kv").exists() {
-        let mut env = spec.env.clone();
+        let mut env = crate::suites::with_memory_limit(
+            spec.env.clone(),
+            spec.place.as_ref().map(|(_, s)| &**s),
+        );
         crate::exitcov::provide(&spec.cmd, &spec.cwd, id, &mut env);
         let argv = vec![
             "sh".into(),
@@ -2539,6 +2542,7 @@ fn collect_placed(
             stdin: None,
             linger: Duration::from_secs(600),
             heartbeat: d.cfg.heartbeat,
+            agent: false,
         };
         spawn_host(&o).map_err(|e| format!("cannot start the command: {e}"))?;
         write_holds(&dir, spec);
@@ -2610,6 +2614,9 @@ fn collect_placed(
         }
         Err(e) => return Err(format!("cannot collect the check's result: {e}")),
     };
+    if let Some(stop) = mason_step_host::memory::Stop::of_step(&dir) {
+        return Err(format!("the check was {}", stop.text()));
+    }
     let stopped = stopped.lock().unwrap_or_else(|e| e.into_inner()).clone();
     let deadline = deadline + mason_step_host::registry::paused_ms(&dir);
     let timed_out = stopped.is_none()

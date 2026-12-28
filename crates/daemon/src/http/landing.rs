@@ -70,6 +70,9 @@ async fn landing_status(Shared(d): Shared<Arc<Daemon>>) -> Res {
                             .as_ref()
                             .and_then(|w| crate::known_red_view::develop_red(&d2, w, *pid))
                             .map(|r| r.json()),
+                        "goes_on": world
+                            .as_ref()
+                            .and_then(|w| crate::redlane::goes_on(&d2, w, *pid, crate::daemon::now_ms())),
                         "project": p.id,
                         "config": match crate::landing::load_config(&d2, *pid) {
                             Ok(c) => json!({

@@ -710,6 +710,8 @@ pub(super) fn recover_attempts(
             &who.log_dir.join(format!("{id}.remote")),
             "superseded",
         );
+        // Its journal goes with it: what passed there is kept first.
+        super::keeppass::settle(&who.d, id, true);
         discard_host(&who.d.cfg.hosts_dir(), id, &who.log_dir);
         let _ = std::fs::remove_file(info_path(who, id));
     }
@@ -883,6 +885,7 @@ pub(super) fn run_hosted_resuming(
     cover: &Cover,
     batch_round: Option<&str>,
 ) -> Result<Ran, String> {
+    let env = with_memory_limit(env, place.map(|(_, s)| s).or(watch));
     let ran = run_hosted_resuming_unchecked(
         d,
         project,
@@ -910,6 +913,20 @@ pub(super) fn run_hosted_resuming(
         }
     }
     Ok(ran)
+}
+
+/// `env` with the memory limit of `suite`, if it sets one, for the host that runs it, here or on
+/// a node.
+pub(crate) fn with_memory_limit(
+    mut env: Vec<(String, String)>,
+    suite: Option<&Suite>,
+) -> Vec<(String, String)> {
+    use mason_step_host::memory::LIMIT_ENV;
+    if let Some(mb) = suite.and_then(|s| s.memory_limit_mb) {
+        env.retain(|(k, _)| k != LIMIT_ENV);
+        env.push((LIMIT_ENV.to_string(), mb.to_string()));
+    }
+    env
 }
 
 /// The OS family a runner label names: `windows-*`, `ubuntu-*` (and `linux`), `macos-*`.
@@ -1221,9 +1238,25 @@ fn run_hosted_resuming_unchecked(
                 }
                 // `covered`: a landing batch holds this machine's slots for this very run, so
                 // it does not ask again (s911, decision 0904).
-                _ => crate::remote::fallback_lease_unless_covered(
-                    d, project, task, &uses, &label, covered,
+                (_, true) => crate::remote::fallback_lease_unless_covered(
+                    d, project, task, &uses, &label, true,
                 )?,
+                // The wait ends with the run: a step restarted or skipped while it queued here
+                // asks for nothing any more.
+                _ => match crate::remote::fallback_lease_until(
+                    d,
+                    project,
+                    task,
+                    &uses,
+                    &label,
+                    &|| check() != Stop::No,
+                ) {
+                    Ok(lease) => lease,
+                    Err(e) => match check() {
+                        Stop::No => return Err(e),
+                        stop => return Ok(stopped_here(stop)),
+                    },
+                },
             };
         }
     } else if let (Some((owner, needs)), false) = (&cover.batch, covered) {
@@ -1253,6 +1286,7 @@ fn run_hosted_resuming_unchecked(
         let from = now_ms();
         let held = Cover {
             covered: true,
+            holds: cover.holds.clone(),
             ..Default::default()
         };
         let built = run_hosted(
@@ -1328,6 +1362,7 @@ fn run_hosted_resuming_unchecked(
             th,
             env.clone(),
             &key,
+            &cover.holds,
         ) {
             Ok(mut r) => {
                 if let Some(p) = plan.take() {
@@ -1506,28 +1541,31 @@ pub(super) fn off_machine_until_placed(
         while began.elapsed() < rest {
             match check() {
                 Stop::No => {}
-                stop => {
-                    return Ok(Ran {
-                        code: -1,
-                        signal: 9,
-                        output: String::new(),
-                        stop,
-                        timed_out: false,
-                        stalled: None,
-                        ran_ms: None,
-                        narrowed: false,
-                        resumed: None,
-                        step: None,
-                        ran_on: None,
-                        host: "local".into(),
-                    })
-                }
+                stop => return Ok(stopped_here(stop)),
             }
             if d.is_shutting_down() {
                 return Err(rm::env_err("the daemon is stopping; run the suite again"));
             }
             std::thread::sleep(Duration::from_millis(200).min(rest));
         }
+    }
+}
+
+/// A run ended by `stop` before anything of it ran.
+fn stopped_here(stop: Stop) -> Ran {
+    Ran {
+        code: -1,
+        signal: 9,
+        output: String::new(),
+        stop,
+        timed_out: false,
+        stalled: None,
+        ran_ms: None,
+        narrowed: false,
+        resumed: None,
+        step: None,
+        ran_on: None,
+        host: "local".into(),
     }
 }
 
@@ -2105,6 +2143,7 @@ pub(super) fn run_hosted_once(
     th: Thresholds,
     env: Vec<(String, String)>,
     key: &str,
+    holds: &std::collections::BTreeMap<String, u32>,
 ) -> Result<Ran, HostedErr> {
     let hosts = d.cfg.hosts_dir();
     let dir = hosts.join(id);
@@ -2163,16 +2202,21 @@ pub(super) fn run_hosted_once(
             stdin: None,
             linger: Duration::from_secs(600),
             heartbeat: d.cfg.heartbeat,
+            agent: false,
         };
         spawn_host(&o).map_err(|e| HostedErr::Other(format!("cannot start `{cmd}`: {e}")))?;
         if !key.is_empty() {
             let _ = std::fs::write(host_key_file(&dir), key);
         }
-        // The device the command is on stays locked for it across a restart (#2399). The units
-        // are the attempt's lease's, which this function is not given: they are not recorded.
+        // The device the command is on stays locked for it across a restart (#2399). A batch's
+        // run in a verification round records its slots too, so that a daemon which starts
+        // while it runs counts them and the reopened batch takes them over. Other attempts'
+        // units are their lease's, which this function is not given: they are not recorded.
+        let batch = crate::hostholds::round_batch(id).filter(|_| !holds.is_empty());
         crate::hostholds::write(&crate::hostholds::HostHold {
             dir: dir.clone(),
-            label: id.to_string(),
+            label: batch.map_or_else(|| id.to_string(), |b| format!("batch #{b}")),
+            uses: batch.map_or_else(Default::default, |_| holds.clone()),
             devices: crate::hostholds::device_in_command(cmd)
                 .into_iter()
                 .collect(),
@@ -2322,6 +2366,13 @@ pub(super) fn run_hosted_once(
             )))
         }
     };
+    // Its own exit status says nothing: it was stopped for its memory. A stop by the owner or
+    // for another reason, noted at the same time, stands.
+    if why.load(Ordering::SeqCst) < 2 {
+        if let Some(stop) = mason_step_host::memory::Stop::of_step(&dir) {
+            return Err(HostedErr::Other(stop.text()));
+        }
+    }
     Ok(Ran {
         code: rec.code,
         signal: rec.signal,
@@ -4016,7 +4067,7 @@ pub(super) fn run_build_once(
         who.run(),
         None,
         who.thresholds(),
-        who.env.clone(),
+        with_memory_limit(who.env.clone(), Some(suite)),
         None,
         &who.cover,
     ) {
@@ -5131,6 +5182,10 @@ pub(super) fn run_once(c: &Ctx, again: &std::cell::Cell<bool>, pass: u32) {
             // Not a red round: the step fails outside the code, and is retried (#1185).
             SuiteRun::Network { line, feedback } => {
                 let _ = std::fs::write(c.task_dir().join("network-failure.txt"), feedback);
+                // It would pass its memory limit again: not retried, and the reason says where.
+                if mason_step_host::memory::is_limit_stop(&line) {
+                    return c.fail_cause(FailCause::MemoryLimit, network_reason(&name, &line));
+                }
                 // develop's answer never came: a check without a result, outside the code.
                 if line.starts_with(BASE_UNKNOWN_MARK) || line.starts_with(INFRA_MARK) {
                     return c.fail_cause(FailCause::CheckNoResult, network_reason(&name, &line));

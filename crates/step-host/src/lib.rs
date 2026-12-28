@@ -6,5 +6,6 @@
 pub mod client;
 pub mod host;
 pub mod launcher;
+pub mod memory;
 pub mod protocol;
 pub mod registry;

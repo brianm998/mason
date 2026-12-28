@@ -1,9 +1,10 @@
 crates/daemon/src/announce.rs	1	existing before #2926; not audited: wrap in catch_unwind or justify
 crates/daemon/src/base_red_lift.rs	3	a panic leaves at most a retry-once entry (FIX_GONE, PROBED), so the freeze stays and a new base asks again; the next run removes the probe worktree first
+crates/daemon/src/base_verdict.rs	1	the body runs under bg::guarded; Guard frees the one-at-a-time claim and Going settles the `checking` row on unwind
 crates/daemon/src/bg.rs	1	spawn_loop runs every body under catch_unwind and keeps looping
 crates/daemon/src/checkcmd.rs	1	existing before #2926; not audited: wrap in catch_unwind or justify
 crates/daemon/src/conflictpredict.rs	1	bg::guarded clears `running` after a panic
-crates/daemon/src/covmap.rs	3	CloseLease closes the map run's lease however the run ends; the older: existing before #2926, not audited
+crates/daemon/src/covmap.rs	1	spawn_guarded runs each body under bg::guarded; OnePass, CloseLease and RunOut (ends the recorded run) release on unwind
 crates/daemon/src/cpu.rs	1	existing before #2926; not audited: wrap in catch_unwind or justify
 crates/daemon/src/daemon.rs	3	the host-stopping threads set nothing and are tracked to shutdown; the older: existing before #2926, not audited
 crates/daemon/src/demo.rs	1	existing before #2926; not audited: wrap in catch_unwind or justify

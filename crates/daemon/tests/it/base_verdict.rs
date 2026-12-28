@@ -4,11 +4,13 @@
 //! the pass run by hand on a clock the test gives it. Nothing is timed.
 
 use crate::support::lw::*;
-use crate::support::{sh, wait_for};
+use crate::support::{file_task, outside_path, sh, wait_for};
 use mason_adapter_api::service::{CommitRun, JobFailure};
 use mason_adapters::github::{ActionsJob, ActionsRun};
 use mason_core::ci_watch::Rules;
 use mason_core::rolling::Id;
+use mason_core::{Effect, EventKind, Priority, TaskId, TrustSource};
+use mason_daemon::basefold::{self, BaseFold};
 use mason_daemon::base_verdict::{self, pass_at, State, Verdict};
 use mason_daemon::ci_watch::Source;
 use mason_daemon::rolling::{self, Coverage};
@@ -269,6 +271,131 @@ fn the_verdict_and_a_cut_check_survive_a_restart() {
         .map(|v| (v.sha, v.state))
         .collect();
     assert_eq!(got, [(cut, State::Green), (newest, State::Green)]);
+}
+
+/// A world with a first, green verdict, whose agents record the commit they start on. Each writes
+/// a file of its own: the fix task's agent runs beside the new task's.
+fn started_world() -> (W, String, std::path::PathBuf) {
+    let w = world(LANDING, &[]);
+    let green = one(&w, T0).sha;
+    let out = outside_path("base-verdict-heads");
+    std::fs::create_dir_all(&out).unwrap();
+    let record = format!(
+        "f={o}/$(git rev-parse --abbrev-ref HEAD | tr / _); git rev-parse HEAD > $f.tmp && mv $f.tmp $f",
+        o = out.display()
+    );
+    std::fs::write(
+        &w.s.script,
+        serde_json::json!({"steps": {"develop": [[{"sh": record}]]}}).to_string(),
+    )
+    .unwrap();
+    (w, green, out)
+}
+
+/// The commit task `t`'s develop agent started on.
+fn head_at_start(w: &W, out: &std::path::Path, t: TaskId) -> String {
+    let pid = w.d.project_id_by_name("scratch").unwrap();
+    let branch = w.d.project(pid).unwrap().branch(t.0).replace('/', "_");
+    let file = out.join(branch);
+    wait_for("the agent to start", 300, || file.exists());
+    std::fs::read_to_string(file).unwrap().trim().to_string()
+}
+
+/// File urgent work, which a build red does not hold back, and let the scheduler claim.
+fn urgent(w: &W) -> TaskId {
+    let project = w.d.project_id_by_name("scratch").unwrap();
+    let filed = w
+        .d
+        .emit(EventKind::TaskFiled {
+            project,
+            title: "new work".into(),
+            body: "Please do: new work".into(),
+            priority: Priority::Urgent,
+            trust: TrustSource::Owner,
+            explored: false,
+            proposed: false,
+            blockers: vec![],
+            not_before: None,
+        })
+        .unwrap();
+    let t = filed
+        .effects
+        .iter()
+        .find_map(|e| match e {
+            Effect::TaskCreated { task } => Some(*task),
+            _ => None,
+        })
+        .unwrap();
+    mason_daemon::attention::resume(&w.d, "", "claims").unwrap();
+    t
+}
+
+fn route_of(w: &W, t: TaskId) -> String {
+    let world = w.d.world().unwrap();
+    Ctx::new(&w.d, &world).task_detail(t.0).unwrap().route
+}
+
+#[test]
+fn a_new_task_starts_at_the_last_green_commit_when_the_tip_does_not_build() {
+    let (w, green, out) = started_world();
+    let tip = push(&w, &[("z/red.lint", "x\n")], "break lint");
+    let v = one(&w, T0 + 1);
+    assert_eq!(v.lint.state, State::Red, "{v:?}");
+    let t = urgent(&w);
+    assert_eq!(head_at_start(&w, &out, t), green);
+    let line = format!(
+        "started at {}, the last green commit, because main does not build at {}",
+        &green[..7],
+        &tip[..7]
+    );
+    assert!(route_of(&w, t).contains(&line), "{}", route_of(&w, t));
+}
+
+#[test]
+fn a_new_task_starts_at_the_tip_when_only_a_named_test_is_red() {
+    let (w, _, out) = started_world();
+    let tip = push(&w, &[("z/red.integration", "x\n")], "break a test");
+    assert_eq!(one(&w, T0 + 1).state, State::Red);
+    let t = urgent(&w);
+    assert_eq!(head_at_start(&w, &out, t), tip);
+    assert!(!route_of(&w, t).contains("started at"));
+}
+
+#[test]
+fn a_red_fix_starts_at_the_tip_that_does_not_build() {
+    let (w, _, out) = started_world();
+    let tip = push(&w, &[("z/red.lint", "x\n")], "break lint");
+    let v = one(&w, T0 + 1);
+    // The fix task the check itself filed.
+    let fix = TaskId(v.reds[0].fix.expect("a fix task"));
+    mason_daemon::attention::resume(&w.d, "", "claims").unwrap();
+    assert_eq!(head_at_start(&w, &out, fix), tip);
+}
+
+#[test]
+fn a_started_task_does_not_fold_in_a_tip_that_does_not_build() {
+    let w = world(LANDING, &[]);
+    one(&w, T0);
+    let t = file_task(&w.d, "under way");
+    let pid = w.d.project_id_by_name("scratch").unwrap();
+    let p = w.d.project(pid).unwrap().clone();
+    let (wt, branch) = (p.worktree(&w.d.cfg, t.0), p.branch(t.0));
+    base_verdict::ensure_task_worktree(&w.d, &p, t, &wt, &branch).unwrap();
+    let head = || sh(&wt, &["rev-parse", "HEAD"]).trim().to_string();
+    let start = head();
+    let fold = || {
+        let broken = base_verdict::held_back(&w.d, &p, t);
+        basefold::before_check(&wt, &p.base_ref(), broken, true, 0)
+    };
+    let tip = push(&w, &[("z/red.lint", "x\n")], "break lint");
+    one(&w, T0 + 1);
+    assert_eq!(fold(), BaseFold::Broken(1, tip));
+    assert_eq!(head(), start);
+    // Once a tip builds again, it is folded in.
+    sh(&w.s.root.path().join("pusher"), &["rm", "-q", "z/red.lint"]);
+    push(&w, &[("z/mended.txt", "x\n")], "mend it");
+    one(&w, T0 + 2);
+    assert!(matches!(fold(), BaseFold::Merged(2)), "{:?}", head());
 }
 
 #[derive(Default)]

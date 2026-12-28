@@ -322,6 +322,7 @@ fn start_left_behind(
         stdin: None,
         linger: Duration::from_secs(5),
         heartbeat: d.cfg.heartbeat,
+        agent: false,
     })
     .unwrap();
     wait_for("the left-behind host to run", 60, || host_running(d, id));

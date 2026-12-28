@@ -338,6 +338,43 @@ pub fn settled_by(
         })
 }
 
+/// The green full test that ran the tests a `tests:list` debt of the commit `landed` owes. A full
+/// CI schedule whose `inputs` turn macOS off did not run the Mac's tests, so then each `suites`
+/// schedule (where they run instead) needs a green holding the commit too.
+pub fn full_proof(
+    d: &crate::daemon::Daemon,
+    p: &crate::config::ProjectCfg,
+    landed: &str,
+    is_anc: &dyn Fn(&str, &str) -> bool,
+) -> Option<String> {
+    let schedule = crate::whole_every::schedule_of(p)?;
+    let green = |name: &str| {
+        let rows: Vec<(String, String)> = d
+            .store
+            .full_tests(&p.id, name)
+            .unwrap_or_default()
+            .into_iter()
+            .map(|r| (r.commit, r.verdict))
+            .collect();
+        settled_by(&rows, landed, is_anc)
+    };
+    let proof = green(&schedule)?;
+    let specs = p.schedules();
+    let macos_off = specs
+        .iter()
+        .filter(|s| s.name == schedule)
+        .filter_map(|s| s.ci.as_ref())
+        .any(|c| c.inputs.iter().any(|(k, v)| k == "macos" && v == "false"));
+    if macos_off {
+        let mut here = specs.iter().filter(|s| s.kind == "suites").peekable();
+        here.peek()?;
+        if !here.all(|s| green(&s.name).is_some()) {
+            return None;
+        }
+    }
+    Some(proof)
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;

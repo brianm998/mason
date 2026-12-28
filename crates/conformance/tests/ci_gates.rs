@@ -253,6 +253,81 @@ fn push_runs_only_the_fast_jobs_and_the_full_matrix_is_dispatched() {
     }
 }
 
+/// With `macos = false` no job of a dispatched full run waits for a macOS runner: MASON runs
+/// those checks on its own Mac. A pull request still runs `monitor-swift` and the iOS sample.
+#[test]
+fn a_dispatch_without_macos_needs_no_macos_runner() {
+    let t = ci();
+    // As below: a remote run's snapshot holds the base branch's `ci.yml`.
+    let gate = "(github.event_name != 'workflow_dispatch' || inputs.macos)";
+    if root().join(".mason/run.json").exists() && !t.contains(gate) {
+        eprintln!("ci.yml is the base branch's copy (trust overlay): real file not checked");
+        return;
+    }
+    let jobs = &t[t.find("\njobs:").expect("jobs:")..];
+    let mut macos = vec![];
+    for l in jobs.lines() {
+        let Some(name) = l.strip_prefix("  ").and_then(|l| l.strip_suffix(':')) else {
+            continue;
+        };
+        if name.starts_with([' ', '#']) {
+            continue;
+        }
+        let body = job(&t, name);
+        if !body.contains("macos-latest") {
+            continue;
+        }
+        let cond = body
+            .lines()
+            .find(|l| l.starts_with("    if:"))
+            .unwrap_or_default();
+        // `exit-plan` names macOS shards but runs on Linux.
+        if body.contains("runs-on: ubuntu-latest") {
+            continue;
+        }
+        macos.push(name.to_string());
+        assert!(
+            cond.contains(gate)
+                || cond.contains("github.event_name == 'workflow_dispatch' && inputs.macos"),
+            "{name} needs a macOS runner even with macos=false: {cond}"
+        );
+    }
+    for name in [
+        "test-macos",
+        "monitor-swift",
+        "exit-scripts-macos",
+        "monitor-compose-macos",
+        "device-sample-ios",
+    ] {
+        assert!(macos.iter().any(|m| m == name), "{name}: {macos:?}");
+    }
+}
+
+/// The macOS suites run on this Mac only, and nothing but a run that names them starts them.
+#[test]
+fn the_macos_suites_stay_on_this_mac_and_are_bound_to_no_step() {
+    let text = std::fs::read_to_string(root().join(".mason/mason.toml")).unwrap();
+    // As above: the trust overlay gives a remote run the base branch's definition.
+    if root().join(".mason/run.json").exists() && !text.contains("[suite.monitors-macos]") {
+        eprintln!("mason.toml is the base branch's copy (trust overlay): not checked");
+        return;
+    }
+    let step = text.split("[step.test]").nth(1).unwrap();
+    let step = step.split("\n[suite.").next().unwrap();
+    for name in ["exit-scripts-macos", "monitors-macos"] {
+        let suite = text
+            .split(&format!("[suite.{name}]"))
+            .nth(1)
+            .unwrap_or_else(|| panic!("no suite {name}"));
+        let suite = suite.split("\n[").next().unwrap();
+        assert!(suite.contains("remote = false"), "{name}");
+        assert!(suite.contains("level = \"nightly\""), "{name}");
+        assert!(suite.contains("MASON_NO_GUI=1"), "{name}");
+        assert!(!step.contains(&format!("\"{name}\"")), "{name}");
+    }
+    assert!(!text.contains("[binding.nightly]"));
+}
+
 /// #1655: what keeps a workflow text from capping every macOS matrix job by
 /// `max_macos_runners`; empty when every such job is capped.
 fn macos_cap_problems(t: &str) -> Vec<String> {
@@ -379,7 +454,8 @@ fn features_toml_selects_only_client_conformance() {
     let text = std::fs::read_to_string(root().join(".mason/mason.toml")).unwrap();
     let line = impact_line(&text, "clients/features.toml");
     let rhs = line.split_once('=').unwrap().1.trim();
-    assert_eq!(rhs, "[\"client-conformance\"]", "{line}");
+    // `repo-scan` is on every line (decision 4051) and builds nothing.
+    assert_eq!(rhs, "[\"client-conformance\", \"repo-scan\"]", "{line}");
 }
 
 #[test]

@@ -45,6 +45,7 @@ mod evidence;
 mod full;
 mod green;
 mod judge;
+mod keeppass;
 mod kept;
 mod ledger_group;
 mod narrow;
@@ -63,6 +64,8 @@ pub use self::full::*;
 pub use self::green::*;
 pub use self::judge::*;
 use self::judge::{base_ask, base_red, reason_names};
+pub use self::keeppass::sweep_kept_passes;
+pub(crate) use self::keeppass::{earlier_passes, open as keep_passes};
 pub use self::kept::*;
 pub use self::ledger_group::*;
 pub use self::narrow::*;
@@ -206,6 +209,9 @@ pub struct Cover {
     /// A landing batch's own run that its lease does not hold: the batch, and what the suite
     /// needs here. Such a run takes its slots, as the batch, when it comes to run here.
     batch: Option<(Arc<crate::remote::BatchOwner>, Needs)>,
+    /// The slots of this machine a landing batch's lease holds while this run runs here,
+    /// recorded beside its host for a daemon that starts while it still runs.
+    holds: std::collections::BTreeMap<String, u32>,
     /// The lease the suite's run holds its runner units in: a run on GitHub gives back the unit
     /// of each job as it finishes, and asks again for the shards it runs again (#820).
     giver: Option<crate::sched::Giver>,
@@ -349,6 +355,10 @@ impl BatchCover {
         let covered = self.holds(&needs);
         Cover {
             covered,
+            holds: match &self.held {
+                Some(h) if covered => h.amounts.clone(),
+                _ => needs.amounts.clone(),
+            },
             batch: self.owner.clone().map(|o| (o, needs)),
             giver: self.pool.as_ref().map(|p| p.giver.clone()),
             runners: None,
@@ -1341,6 +1351,27 @@ fn run_suite_credited(
             }
         }
         note_attempt(who, "u", &suite.name, &id, &want);
+        // A testing step's run that does not end keeps what passed in it ([`keeppass`]).
+        let known_names: Vec<String> = known.iter().map(|k| k.test.clone()).collect();
+        let step_head = committed_at_start
+            .as_ref()
+            .filter(|start| start.1 == tree.tree);
+        let mut keep = step_head.zip(who.task).and_then(|((head, t), (task, _))| {
+            keep_passes(
+                d,
+                &who.project,
+                def,
+                suite,
+                &who.env,
+                task.0,
+                t,
+                Some(head),
+                cwd,
+                &known_names,
+                &id,
+                false,
+            )
+        });
         // A whole-suite run with no skips can go on after a lost host from what finished (#621).
         let resume = if skipped_cmd.is_none() && suite.results_file.is_none() && !suite.pty {
             crate::resume::template(suite)
@@ -1549,7 +1580,6 @@ fn run_suite_credited(
         // Every test of a run the daemon ran itself from a snapshot is evidence for the tree,
         // whatever the run covered (decision 2864).
         {
-            let known_names: Vec<String> = known.iter().map(|k| k.test.clone()).collect();
             let whole_run =
                 !suite.narrowed && suite.selected_tests.is_empty() && skipped_cmd.is_none();
             record_evidence(
@@ -1584,6 +1614,33 @@ fn run_suite_credited(
                 );
             }
         }
+        if let (true, Some((task, _))) = (who.local_passes, who.task) {
+            if run_finished(&ran) {
+                if let Some(keep) = keep.as_mut() {
+                    keep.done();
+                }
+                let fails = j.results.failed_names();
+                keeppass::note_tree(&d.cfg.task_dir(task.0), &tree.tree, &fails);
+            } else if ran.ran_on.is_some() {
+                // A snapshot elsewhere: no journal here, and no worktree to check.
+                if let Some(keep) = keep.as_mut() {
+                    keep.done();
+                }
+                keeppass::record_cut_output(
+                    &d.store,
+                    &who.project,
+                    def,
+                    suite,
+                    &who.env,
+                    task.0,
+                    &tree.tree,
+                    &j.output,
+                    &known_names,
+                );
+                keeppass::note_tree(&d.cfg.task_dir(task.0), &tree.tree, &[]);
+            }
+        }
+        drop(keep);
         record_target_times(who, &suite.name, &j.output);
         record_target_counts(who, &suite.name, &j.output);
         let out = |extra: &str| {
@@ -2141,7 +2198,8 @@ fn run_suite_credited(
                 }
                 // A hang takes the verdict of its test: here, after the change's own tests
                 // were repeated.
-                let rerun = rerun.map(|v| run::without_cleared_hangs(v, &hangs_passed, &own_selected));
+                let rerun =
+                    rerun.map(|v| run::without_cleared_hangs(v, &hangs_passed, &own_selected));
                 // Every failing name is one no runner can select: running the suite again would
                 // end the same way. End it red with a note (not a base red, not flaky, not the
                 // machine's), after asking develop once for a name the rerun found nothing for.
@@ -2261,8 +2319,7 @@ fn run_suite_credited(
                         // A ledger entry with no recorded error excuses by name. While the base
                         // is run anyway, run its test too, so the entry learns how it fails.
                         let unrecorded = unrecorded_red(d, &suite.name, &ledger_red, now_ms());
-                        let run: Vec<String> =
-                            ask.iter().chain(&unrecorded).cloned().collect();
+                        let run: Vec<String> = ask.iter().chain(&unrecorded).cloned().collect();
                         match failing_at_base(
                             who,
                             c_repo,
@@ -3222,6 +3279,37 @@ mod infra_no_result_tests {
         ] {
             assert_eq!(host_error(false, e), HostErr::Infra(e.to_string()), "{e}");
         }
+    }
+
+    #[test]
+    fn a_memory_stop_is_infrastructure_whatever_test_it_quotes() {
+        let e = "stopped at the memory limit: java (pid 7) used 33.0 GB and one process may use \
+                 32.0 GB; last test in its output: DetachedWindowTest > opens";
+        assert_eq!(host_error(false, e), HostErr::Infra(e.to_string()));
+        assert_eq!(host_error(true, e), HostErr::Gone);
+        let reason = network_reason("unit", &format!("{INFRA_MARK}{e}"));
+        assert_eq!(
+            FailCause::detect(mason_core::State::Testing, &reason),
+            Some(FailCause::MemoryLimit)
+        );
+        // The machine's own trouble is tried again, as often as any other missing result.
+        let all = "stopped because the machine ran out of memory: java (pid 7) used 9.0 GB";
+        assert_eq!(host_error(false, all), HostErr::Infra(all.to_string()));
+        assert_eq!(
+            FailCause::detect(mason_core::State::Testing, all).map(|c| c.class()),
+            Some(mason_core::FailClass::Outside)
+        );
+    }
+
+    #[test]
+    fn a_suites_memory_limit_travels_in_the_environment_of_its_run() {
+        use mason_step_host::memory::LIMIT_ENV;
+        let mut s = Suite::new("unit", "x", mason_testing::ParserKind::Regex);
+        let old = vec![(LIMIT_ENV.to_string(), "1".to_string())];
+        assert_eq!(with_memory_limit(old.clone(), Some(&s)), old);
+        s.memory_limit_mb = Some(40_000);
+        let want = vec![(LIMIT_ENV.to_string(), "40000".to_string())];
+        assert_eq!(with_memory_limit(old, Some(&s)), want);
     }
 
     #[test]

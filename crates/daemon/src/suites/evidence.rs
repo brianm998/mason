@@ -3,6 +3,7 @@
 //! records.
 
 use super::*;
+use crate::baselift::base_suite;
 
 /// Record how long a suite's build or run took, when it finished on its own (s385): the
 /// scheduler's estimates come from these.
@@ -1246,7 +1247,7 @@ fn ledger_run_tasks(
         crate::remote::remote_cfg(d, &p.id).map_or(DEFAULT_DEBT_UNITS, |r| r.debt_units);
     let first = rows
         .first()
-        .and_then(|r| def.testing.suite(&r.suite))
+        .and_then(|r| def.testing.suite(base_suite(&r.suite)))
         .cloned()
         .map(|mut s| {
             s.shards = shared_units(s.shards, debt_units);
@@ -1279,7 +1280,7 @@ fn ledger_run_tasks(
             None,
         )
     };
-    let mut held_for = rows.first().map(|r| r.suite.clone());
+    let mut held_for = rows.first().map(|r| base_suite(&r.suite).to_string());
     let lease = hold_for(first.as_ref());
     // Whoever waited with this re-run is in the run; the ones after it start another.
     let tasks = group();
@@ -1324,6 +1325,10 @@ fn ledger_run_tasks(
     let lock = d.repo_lock(pid);
     {
         let _g = lock.lock().unwrap_or_else(|e| e.into_inner());
+        // A `worktree add` that was killed leaves its entry locked, which neither a remove nor
+        // a prune clears: every later re-run of this task would fail on it. This checkout is
+        // this run's own, so nobody else locked it.
+        let _ = git::run(&p.path, &["worktree", "unlock", &wt.to_string_lossy()]);
         git::remove_worktree(&p.path, &wt);
         git::run(
             &p.path,
@@ -1371,15 +1376,23 @@ fn ledger_run_tasks(
         base: tip.clone(),
     };
     let mut report = vec![];
-    let mut suites: Vec<String> = rows.iter().map(|r| r.suite.clone()).collect();
+    // An entry may be stored under `<suite>~ledger`: it is a test of `<suite>` like any other.
+    let mut suites: Vec<String> = rows
+        .iter()
+        .map(|r| base_suite(&r.suite).to_string())
+        .collect();
     suites.sort();
     suites.dedup();
     for name in suites {
-        let tests: Vec<String> = rows
+        let mut tests: Vec<String> = rows
             .iter()
-            .filter(|r| r.suite == name)
+            .filter(|r| base_suite(&r.suite) == name)
             .map(|r| r.test.clone())
             .collect();
+        tests.sort();
+        tests.dedup();
+        // A pass lifts the test under both names an entry may be stored by.
+        let stored = [name.clone(), format!("{name}~ledger")];
         let Some(suite) = def.testing.suite(&name) else {
             report.push(format!(
                 "{name}: not a suite of the definition; left in place"
@@ -1482,7 +1495,9 @@ fn ledger_run_tasks(
                                 .cloned()
                                 .collect();
                             crate::full_settled::note_ledger_passes(&d.store, &p.id, &tip, &held);
-                            let _ = d.store.ledger_lift(&name, &passed);
+                            for s in &stored {
+                                let _ = d.store.ledger_lift(s, &passed);
+                            }
                         }
                         early_red.extend(red);
                         report.push(format!(
@@ -1505,15 +1520,15 @@ fn ledger_run_tasks(
                 results: Some(res),
                 ..
             } => {
-                let n = lift_proven(d, &name, &res).len();
+                let n: usize = stored.iter().map(|s| lift_proven(d, s, &res).len()).sum();
                 report.push(format!("{name}: green, lifted {n} entries"));
                 continue;
             }
             SuiteRun::Done { notes, results, .. } => {
                 // A red run still answers for the tests that passed in it (#2655).
-                let n = results
-                    .as_ref()
-                    .map_or(0, |res| lift_proven(d, &name, res).len());
+                let n: usize = results.as_ref().map_or(0, |res| {
+                    stored.iter().map(|s| lift_proven(d, s, res).len()).sum()
+                });
                 report.push(format!("{name}: not green, lifted {n} entries"));
                 tracing::info!(suite = %name, lifted = n, "ledger re-run lifted entries");
                 notes.join("; ")
@@ -1547,10 +1562,15 @@ fn ledger_run_tasks(
             ));
             continue;
         }
-        for t in tests.iter().filter(|t| reopen.contains(t)) {
+        for row in rows
+            .iter()
+            .filter(|r| base_suite(&r.suite) == name && tests.contains(&r.test))
+            .filter(|r| reopen.contains(&r.test))
+        {
+            let t = &row.test;
             let fix = fix_of(t);
             let note = format!("{} at {}", reopened_note_of(fix), &tip[..tip.len().min(10)]);
-            let _ = d.store.ledger_reopen(&name, t, &note, now_ms());
+            let _ = d.store.ledger_reopen(&row.suite, t, &note, now_ms());
             let _ = std::fs::write(
                 d.cfg.task_dir(fix).join(format!(
                     "ledger-reopened-{}.txt",
@@ -1569,7 +1589,7 @@ fn ledger_run_tasks(
                 run: None,
                 follows: Some(fix),
             };
-            crate::basecheck::follow_up(d, &name, &seen, t);
+            crate::basecheck::follow_up(d, &row.suite, &seen, t);
         }
         report.push(format!("{name}: red"));
     }
@@ -1694,7 +1714,7 @@ fn failed_verdict(rest: &str) -> Option<&str> {
 
 /// Names libtest printed as `FAILED` at any point of the output: a test that failed and passed
 /// on an in-place repeat is flaky, so red on the tree.
-fn failed_lines(output: &str) -> Vec<String> {
+pub(super) fn failed_lines(output: &str) -> Vec<String> {
     output
         .lines()
         .filter_map(|l| {
@@ -1721,6 +1741,16 @@ pub(super) fn evidence_of(
     passes_of(suite, env, ran, j, known, whole)
 }
 
+/// An `exit-scripts` run whose passes are not the test step's: it left out the cargo parts of
+/// the scripts because the cargo suite ran beside them.
+pub(super) fn exit_run_leaves_none(suite: &Suite, env: &[(String, String)]) -> bool {
+    suite.name == "exit-scripts"
+        && (env.iter().any(|(k, _)| {
+            k == TESTS_ALREADY_RAN_ENV || k == CARGO_ONLY_DEFER_ENV || k == CARGO_ONLY_PASSED_ENV
+        }) || suite.command.contains("MASON_TESTS_ALREADY_RAN=")
+            || suite.command.contains("MASON_CARGO_ONLY_DEFER="))
+}
+
 /// [`evidence_of`] wherever the run was: what it saw pass and fail, by the same rules.
 fn passes_of(
     suite: &Suite,
@@ -1733,12 +1763,7 @@ fn passes_of(
     // A develop-side exit-scripts run leaves evidence (#3127): its cache is keyed on the tree, so
     // a cached pass is a pass on this tree. Not when the scripts left out their cargo parts
     // because the cargo suite ran beside them: those passes are not the test step's.
-    if suite.name == "exit-scripts"
-        && (env.iter().any(|(k, _)| {
-            k == TESTS_ALREADY_RAN_ENV || k == CARGO_ONLY_DEFER_ENV || k == CARGO_ONLY_PASSED_ENV
-        }) || suite.command.contains("MASON_TESTS_ALREADY_RAN=")
-            || suite.command.contains("MASON_CARGO_ONLY_DEFER="))
-    {
+    if exit_run_leaves_none(suite, env) {
         return None;
     }
     let mut reds: Vec<String> = j.results.failed_names();

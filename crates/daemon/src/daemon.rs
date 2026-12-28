@@ -184,6 +184,8 @@ pub struct Daemon {
     pub stall_conts: AtomicU64,
     /// The heat shed: what it holds stopped, and why (`shed.rs`).
     pub shed: crate::shed::Shed,
+    /// The memory guard: what it holds, and what was stopped lately (`memguard.rs`).
+    pub memguard: crate::memguard::Memguard,
     pub stall_kills: AtomicU64,
     /// What each `mason run` request asked for, by lease id, while it is open: under
     /// `[nodes] coordinator_only` a waiting one that needs a class with limit 0 is refused on
@@ -382,6 +384,10 @@ impl Daemon {
         }
 
         let rcfg = crate::sched::load_resource_cfg(&cfg.config_dir)?;
+        // Only a file that says so: a test's daemon must not undo another's in its process.
+        if rcfg.step_limit_mb.is_some() {
+            mason_step_host::memory::set_machine_limit(rcfg.step_limit_mb);
+        }
         // the test config key `cpu_file` names a file holding the percentage: how tests and the
         // exit scripts drive the compile gate without load.
         let cpu: Arc<dyn crate::cpu::CpuSource> = match (&cfg.cpu, crate::testcfg::path("cpu_file"))
@@ -557,6 +563,7 @@ impl Daemon {
             watched: Mutex::default(),
             stall_conts: AtomicU64::new(0),
             shed: Default::default(),
+            memguard: Default::default(),
             stall_kills: AtomicU64::new(0),
             lease_uses: Mutex::default(),
             stall_spared: AtomicU64::new(0),
@@ -642,6 +649,7 @@ impl Daemon {
                 crate::downtime::spawn(&d);
                 // Continue what an earlier daemon left stopped for heat, then watch the heat.
                 crate::shed::spawn(&d);
+                crate::memguard::spawn(&d);
             }
             d.recover();
             crate::update::reached(crate::update::Milestone::Recovered);
@@ -695,6 +703,13 @@ impl Daemon {
             crate::suites::spawn_debts(&d);
             crate::suites::spawn_debt_settle(&d);
             crate::suites::spawn_debt_pay(&d);
+            // The passes of runs a restart or a reboot ended are read from their journals.
+            crate::bg::spawn_loop(&d, "kept-passes", |weak| {
+                if let Some(d) = weak.upgrade() {
+                    crate::suites::sweep_kept_passes(&d);
+                }
+                false
+            });
             crate::remote::spawn_other_workflows(&d);
             crate::release_downloads::spawn(&d);
             crate::releases::visibility::spawn(&d);
@@ -2252,12 +2267,24 @@ impl Daemon {
 
     /// Is this task held back from admission because the project's last post-land run was red
     /// (`verify = "after"`, #1673)? Says why. An urgent task (the fix) is never held; tasks
-    /// already started are not asked.
+    /// already started are not asked. A red of known reds with a fix going holds nothing
+    /// ([`crate::redlane::known_reds_fixes`], #4343).
     pub fn post_land_admission_hold(&self, t: &Task) -> Option<String> {
         if t.priority == Priority::Urgent || crate::redfix::is_red_fix(t) {
             return None;
         }
-        self.landing.post_land_hold(t.project).map(|h| h.reason)
+        match self.world() {
+            Ok(w) => self.post_land_hold_reason(&w, t.project),
+            Err(_) => self.landing.post_land_hold(t.project).map(|h| h.reason),
+        }
+    }
+
+    /// Why the project's post-land hold holds it, if it does.
+    fn post_land_hold_reason(&self, w: &mason_engine::World, pid: ProjectId) -> Option<String> {
+        let h = self.landing.post_land_hold(pid)?;
+        crate::redlane::known_reds_fixes(self, w, pid, &h.red)
+            .is_none()
+            .then_some(h.reason)
     }
 
     /// The queued task that goes next, if an LLM session is free for it.
@@ -2281,6 +2308,17 @@ impl Daemon {
         // The provider proxy picks the account; a task it finds none for waits (task 1641).
         let chosen: std::cell::RefCell<std::collections::HashMap<TaskId, String>> =
             Default::default();
+        // The red pause and the post-land hold are the same for every task of a project.
+        let red_held: std::cell::RefCell<std::collections::HashMap<ProjectId, (bool, bool)>> =
+            Default::default();
+        let red_held = |p: ProjectId| {
+            *red_held.borrow_mut().entry(p).or_insert_with(|| {
+                (
+                    crate::redlane::project_pause(self, w, p, now_ms()).is_some(),
+                    self.post_land_hold_reason(w, p).is_some(),
+                )
+            })
+        };
         let picked = w
             .tasks
             .values()
@@ -2320,10 +2358,18 @@ impl Daemon {
             // A project with a live red fix admits nothing else until it is on the base, or
             // the pause's cap passes (`red_pause_max_s`). The fix itself passes every hold
             // below, whatever its priority.
-            .filter(|t| crate::redlane::hold_for(self, w, t, now_ms()).is_none())
+            .filter(|t| {
+                crate::redfix::is_red_fix(t)
+                    || w.owner_actions.contains_key(&t.id)
+                    || !red_held(t.project).0
+            })
             // A project whose last post-land run was red admits nothing new but the fix (an
             // urgent task); tasks already started go on (#1673).
-            .filter(|t| self.post_land_admission_hold(t).is_none())
+            .filter(|t| {
+                t.priority == Priority::Urgent
+                    || crate::redfix::is_red_fix(t)
+                    || !red_held(t.project).1
+            })
             // A project whose agent cannot be started claims nothing (s1287).
             .filter(|t| !crate::agentbin::holds_claims(self, t.project))
             // A project whose check queue is long starts nothing new (s256).
@@ -2673,12 +2719,18 @@ impl Daemon {
 
     fn spawn_sweeper(self: &Arc<Self>) {
         let every = self.cfg.sweep_interval;
+        // Test daemons left behind are looked for now and then, and not by a young daemon.
+        let mut looked = std::time::Instant::now();
         crate::bg::spawn_loop(self, "sweeper", move |weak| {
             crate::bg::sleep(every);
             let Some(d) = weak.upgrade() else {
                 return false;
             };
             crate::sweep::sweep_once(&d);
+            if looked.elapsed() >= crate::test_orphans::EVERY {
+                crate::test_orphans::sweep();
+                looked = std::time::Instant::now();
+            }
             true
         });
     }
