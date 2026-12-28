@@ -89,7 +89,11 @@ exit 0
     for f in [&stub, &d.join("exe.sh")] {
         std::fs::set_permissions(f, std::fs::Permissions::from_mode(0o755)).unwrap();
     }
-    let path = format!("{}:{}", bin.display(), std::env::var("PATH").unwrap_or_default());
+    let path = format!(
+        "{}:{}",
+        bin.display(),
+        std::env::var("PATH").unwrap_or_default()
+    );
     let mut c = Command::new("bash");
     c.arg(script())
         .args(["cargo", "test"])
@@ -133,7 +137,11 @@ fn the_prebuild_is_the_only_cargo_build_and_each_group_runs_the_built_binary() {
     assert_eq!(r.calls.len(), 1, "{:?}", r.calls);
     assert!(r.calls[0].contains("--no-run") && r.calls[0].contains("--message-format=json"));
     assert_eq!(r.exes.len(), 3, "each group runs once: {:?}", r.exes);
-    let it = r.exes.iter().find(|c| c.starts_with("mason-daemon_test_it")).unwrap();
+    let it = r
+        .exes
+        .iter()
+        .find(|c| c.starts_with("mason-daemon_test_it"))
+        .unwrap();
     for t in ["a::x", "b::y", "c::z", "d::w", "--exact"] {
         assert!(it.contains(t), "{it}");
     }
@@ -141,13 +149,21 @@ fn the_prebuild_is_the_only_cargo_build_and_each_group_runs_the_built_binary() {
         assert!(r.out.contains(&format!("test {t} ... ok")), "{}", r.out);
     }
     // A line with no names runs its whole target: no arguments.
-    assert!(r.exes.iter().any(|c| c.trim_end() == "third_bin_bin"), "{:?}", r.exes);
+    assert!(
+        r.exes.iter().any(|c| c.trim_end() == "third_bin_bin"),
+        "{:?}",
+        r.exes
+    );
 }
 
 #[test]
 fn each_group_prints_its_results_as_they_come() {
     let (tmp, mut c) = setup("-p a --lib -- first::one\n", "stream");
-    let mut child = c.stdout(Stdio::piped()).stderr(Stdio::null()).spawn().unwrap();
+    let mut child = c
+        .stdout(Stdio::piped())
+        .stderr(Stdio::null())
+        .spawn()
+        .unwrap();
     let mut rd = BufReader::new(child.stdout.take().unwrap());
     let mut seen = String::new();
     loop {
@@ -162,7 +178,10 @@ fn each_group_prints_its_results_as_they_come() {
         }
     }
     child.wait().unwrap();
-    assert!(!tmp.path().join("gave-up").exists(), "the line was held until the group ended: {seen}");
+    assert!(
+        !tmp.path().join("gave-up").exists(),
+        "the line was held until the group ended: {seen}"
+    );
     assert!(seen.contains("test result: ok"), "{seen}");
 }
 
@@ -190,10 +209,21 @@ fn a_line_with_no_names_runs_its_whole_target() {
 
 #[test]
 fn a_failed_group_is_still_named_with_its_line() {
-    let r = run("-p a --lib -- x\n-p b --lib -- y\n-p b --lib -- z\n", "silent_fail");
+    let r = run(
+        "-p a --lib -- x\n-p b --lib -- y\n-p b --lib -- z\n",
+        "silent_fail",
+    );
     assert_eq!(r.code, 1, "{}", r.out);
-    assert!(r.out.contains("test regression_line_1 ... FAILED"), "{}", r.out);
-    assert!(r.out.contains("test regression_line_2 ... FAILED"), "{}", r.out);
+    assert!(
+        r.out.contains("test regression_line_1 ... FAILED"),
+        "{}",
+        r.out
+    );
+    assert!(
+        r.out.contains("test regression_line_2 ... FAILED"),
+        "{}",
+        r.out
+    );
     assert!(!r.out.contains("regression_line_3"), "{}", r.out);
 }
 

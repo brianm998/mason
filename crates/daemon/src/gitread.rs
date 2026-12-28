@@ -59,7 +59,16 @@ const MAX_PATHS: usize = 10;
 
 /// The `--format=` values `log` accepts.
 const LOG_FORMATS: &[&str] = &[
-    "oneline", "short", "medium", "%h", "%H", "%s", "%h %s", "%H %s", "%h %an %s", "%h %ad %s",
+    "oneline",
+    "short",
+    "medium",
+    "%h",
+    "%H",
+    "%s",
+    "%h %s",
+    "%H %s",
+    "%h %an %s",
+    "%h %ad %s",
 ];
 
 /// Split like a shell would, with quotes and backslashes but no expansion of any kind.
@@ -154,7 +163,9 @@ pub fn parse(command: &str) -> Result<Vec<String>, String> {
         "blame" => BLAME_FORM,
         "grep" => GREP_FORM,
         other => {
-            return Err(format!("`{other}` is refused: git_read only reads. {FORMS}"));
+            return Err(format!(
+                "`{other}` is refused: git_read only reads. {FORMS}"
+            ));
         }
     };
     let bad = |why: &str| -> String { format!("{sub}: {why}. Accepted form: `{form}`") };
@@ -360,7 +371,15 @@ mod tests {
         assert_eq!(
             a,
             [
-                "grep", "-n", "-I", "-i", "-e", "fn foo", "origin/develop", "--", "crates/a.rs",
+                "grep",
+                "-n",
+                "-I",
+                "-i",
+                "-e",
+                "fn foo",
+                "origin/develop",
+                "--",
+                "crates/a.rs",
                 "crates/b.rs"
             ]
         );
@@ -378,7 +397,16 @@ mod tests {
         let a = parse("log --oneline -5 origin/develop -- a.rs b.rs").unwrap();
         assert_eq!(
             a,
-            ["log", "--no-color", "-n5", "--oneline", "origin/develop", "--", "a.rs", "b.rs"]
+            [
+                "log",
+                "--no-color",
+                "-n5",
+                "--oneline",
+                "origin/develop",
+                "--",
+                "a.rs",
+                "b.rs"
+            ]
         );
         assert!(parse("log origin/develop --format=%h").is_ok());
         assert!(parse("log --format=%x00").is_err());

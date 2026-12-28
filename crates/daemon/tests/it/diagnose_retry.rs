@@ -194,7 +194,11 @@ fn an_outside_failure_with_an_automatic_retry_coming_is_not_diagnosed() {
     let mut script = happy_script();
     script["steps"]["diagnose"] = json!([card_turn()]);
     let s = Scratch::new("test -f hello.txt", script);
-    s.write_project("scratch", "test -f hello.txt", "auto_retry = true\ndiagnose = true");
+    s.write_project(
+        "scratch",
+        "test -f hello.txt",
+        "auto_retry = true\ndiagnose = true",
+    );
     reject_pushes(&s);
     let d = s.start_with(|c| {
         c.auto_retry_delays = vec![std::time::Duration::ZERO];
@@ -229,7 +233,11 @@ fn an_outside_failure_with_no_retry_coming_is_diagnosed_by_itself() {
     let mut script = happy_script();
     script["steps"]["diagnose"] = json!([card_turn()]);
     let s = Scratch::new("test -f hello.txt", script);
-    s.write_project("scratch", "test -f hello.txt", "auto_retry = false\ndiagnose = true");
+    s.write_project(
+        "scratch",
+        "test -f hello.txt",
+        "auto_retry = false\ndiagnose = true",
+    );
     reject_pushes(&s);
     let d = s.start();
     let t = file_task(&d, "Push is rejected");

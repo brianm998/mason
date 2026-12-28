@@ -1178,11 +1178,11 @@ pub fn assemble(i: &BatchProgressInputs) -> Live {
         }
         // The scheduler's own words for a run still waiting in its queue: units wanted and
         // free, holders, reservation and place in line (#2770).
-        if let Some((_, text)) = i
-            .broker_waits
-            .iter()
-            .find(|(label, _)| label.split_whitespace().any(|w| w.trim_matches('`') == run.id))
-        {
+        if let Some((_, text)) = i.broker_waits.iter().find(|(label, _)| {
+            label
+                .split_whitespace()
+                .any(|w| w.trim_matches('`') == run.id)
+        }) {
             s.waiting = text.clone();
             s.activity = format!("waiting: {text}");
         }
@@ -2102,7 +2102,10 @@ mod tests {
             lint_progress(&log),
             Some((7, 7, "conformance".to_string(), None))
         );
-        assert_eq!(lint_progress("   Compiling b v0.1.0\nBuilding [=] 3/9: x\r"), None);
+        assert_eq!(
+            lint_progress("   Compiling b v0.1.0\nBuilding [=] 3/9: x\r"),
+            None
+        );
         // Cut mid-line, mid-marker, mid-count: no panic, and the last whole line wins.
         let log = clippy_log();
         for n in 0..log.len() {
@@ -2170,7 +2173,10 @@ mod tests {
         }
         assert_eq!(
             lints_with_prefix("b990004-"),
-            vec![(id.to_string(), "step 6 of 7 (clippy), 120 of 253 crates".to_string())]
+            vec![(
+                id.to_string(),
+                "step 6 of 7 (clippy), 120 of 253 crates".to_string()
+            )]
         );
     }
 

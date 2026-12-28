@@ -695,7 +695,9 @@ pub(super) fn whole_later_holds(c: &Ctx, suite: &Suite) -> Option<mason_testing:
 
 /// A task's testing request, read from its overrides.
 pub(crate) fn testing_of(d: &Daemon, task: u64) -> mason_core::testing_level::Testing {
-    mason_core::testing_level::Testing::from_overrides(&d.store.task_overrides(task).unwrap_or_default())
+    mason_core::testing_level::Testing::from_overrides(
+        &d.store.task_overrides(task).unwrap_or_default(),
+    )
 }
 
 /// The effective testing level of the task's change (#3303): what it filed, widened by what the
@@ -705,7 +707,10 @@ pub(super) fn effective_for(c: &Ctx, paths: Option<&[String]>) -> crate::scope::
         Some(p) => p.to_vec(),
         None => worktree_paths(&c.wt, &c.project.base_ref()).unwrap_or_default(),
     };
-    crate::scope::effective_level(testing_of(&c.d, c.task.0), &crate::scope::wants_for(&c.wt, &all))
+    crate::scope::effective_level(
+        testing_of(&c.d, c.task.0),
+        &crate::scope::wants_for(&c.wt, &all),
+    )
 }
 
 /// A suite with no build and no `uses` of its own or of its environment (a shell guard, the
@@ -806,11 +811,10 @@ pub(super) fn narrow_step(
     // A base-fix task that changes only docs has nothing for a cargo suite to prove (task 3117):
     // the red check runs (lint), the cargo tests do not, and the landing batch runs them whole.
     if suite.narrow_packages {
-        let title = c
-            .d
-            .world()
-            .ok()
-            .and_then(|w| w.tasks.get(&c.task).map(|t| t.title.clone()));
+        let title =
+            c.d.world()
+                .ok()
+                .and_then(|w| w.tasks.get(&c.task).map(|t| t.title.clone()));
         if let Some(title) = title.filter(|t| crate::base_fix_once::is_fix_title(t)) {
             let all = match (paths, since) {
                 (Some(p), _) => Some(p.to_vec()),
@@ -1115,11 +1119,8 @@ pub(super) fn narrow_packages_for_step(
         crate::daemon::now_ms(),
     );
     // Overloaded: direct tests only, the rest owed (#3139).
-    let (eff, overloaded) = crate::impact_brake::under_load(
-        eff,
-        &c.d.cfg.flow,
-        &crate::impact_brake::load_of(&c.d),
-    );
+    let (eff, overloaded) =
+        crate::impact_brake::under_load(eff, &c.d.cfg.flow, &crate::impact_brake::load_of(&c.d));
     let budget = eff.limit.map(|d| crate::affected::Budget {
         limit_ms: d.as_millis() as u64,
         times: c
@@ -1314,8 +1315,7 @@ fn testing_plan<'a>(
     let forced: std::collections::BTreeSet<String> = reds.into_iter().flatten().cloned().collect();
     let tree = git::run(&c.wt, &["rev-parse", "HEAD^{tree}"]).ok()?;
     // Passed on this very tree already, here or elsewhere: not run again, unless it must.
-    let mut credited =
-        step_credit(&c.d, &c.project.id, &c.def, suite, &c.wt, tree.trim()).0;
+    let mut credited = step_credit(&c.d, &c.project.id, &c.def, suite, &c.wt, tree.trim()).0;
     credited.extend(develop_passes(
         &c.d,
         &c.project.id,
@@ -1410,15 +1410,18 @@ pub(crate) fn member_passes(
     let (mut names, own) = step_credit(d, project, def, suite, wt, tree);
     // The step folded before its run gave the tree greens of its own.
     if own {
-        if let Some((_, folded, _)) =
-            super::folded_credit(&d.store, wt, project, def, suite, tree)
+        if let Some((_, folded, _)) = super::folded_credit(&d.store, wt, project, def, suite, tree)
         {
             names.extend(folded);
         }
     }
     names.extend(develop_passes(d, project, def, suite, wt, tree));
     let family = super::family_hash(def, suite);
-    for red in d.store.red_names(project, &family, tree).unwrap_or_default() {
+    for red in d
+        .store
+        .red_names(project, &family, tree)
+        .unwrap_or_default()
+    {
         names.remove(&red);
     }
     names
@@ -1524,8 +1527,8 @@ pub(crate) fn landing_groups(
 ) -> LandingGroups {
     use mason_core::test_groups::Step;
     let same = || LandingGroups::Same(None);
-    let grouped = crate::test_groups::groups_of(at.d, at.project)
-        .is_some_and(|g| g.filters(Step::Landing));
+    let grouped =
+        crate::test_groups::groups_of(at.d, at.project).is_some_and(|g| g.filters(Step::Landing));
     if lines.is_empty()
         || suite.name == super::REGRESSION_SUITE
         || (!grouped && at.passed.is_empty())
@@ -1585,7 +1588,11 @@ pub(crate) fn landing_groups(
     let build = |f: &crate::group_run::Filtered| -> Suite {
         let mut s = picked.clone();
         if binaries {
-            let dashes = if s.command.contains(" -- ") { "" } else { " --" };
+            let dashes = if s.command.contains(" -- ") {
+                ""
+            } else {
+                " --"
+            };
             let skips: String = f.left.iter().map(|n| format!(" --skip {n}")).collect();
             s.command = format!("{}{dashes}{skips}", s.command);
             return s;
@@ -1620,11 +1627,10 @@ pub(crate) fn landing_groups(
         let order = slowest.get_or_insert_with(|| {
             let mut times = std::collections::BTreeMap::<String, f64>::new();
             for name in &plan.suites {
-                for r in at
-                    .d
-                    .store
-                    .test_group_rows(at.project, Some(name))
-                    .unwrap_or_default()
+                for r in
+                    at.d.store
+                        .test_group_rows(at.project, Some(name))
+                        .unwrap_or_default()
                 {
                     times.entry(r.test).or_insert(r.mean_ms.unwrap_or(0.0));
                 }
@@ -1674,9 +1680,15 @@ pub(crate) fn landing_groups(
     let said = parts.join("; ");
     if f.nothing() {
         return LandingGroups::Nothing(if f.by_group.is_empty() {
-            format!("{}: not run, every picked test passed for a member; {said}", suite.name)
+            format!(
+                "{}: not run, every picked test passed for a member; {said}",
+                suite.name
+            )
         } else {
-            format!("{}: not run, nothing in this step's groups; {said}", suite.name)
+            format!(
+                "{}: not run, nothing in this step's groups; {said}",
+                suite.name
+            )
         });
     }
     s.narrowed = true;
@@ -2039,7 +2051,7 @@ pub fn narrow_for_split_delta(
 /// in the tree `tested`, on which a batch member passed: what the selection landing narrows with
 /// ([`narrow_for_split_delta`]) picks over every file that differs between the two, by name or
 /// by a whole target. `Err` says why it cannot say: nothing passed there vouches for `wt`.
-pub(crate) fn picked_since(
+pub fn picked_since(
     def: &Definition,
     suite: &Suite,
     wt: &Path,
@@ -2052,35 +2064,61 @@ pub(crate) fn picked_since(
     // Without rename detection, so that the old name of a moved file is seen too.
     let diff = git::run(
         wt,
-        &["diff", "--name-only", "--no-renames", "-z", tested, "HEAD"],
+        &[
+            "diff",
+            "--name-status",
+            "--no-renames",
+            "-z",
+            tested,
+            "HEAD",
+        ],
     )
     .map_err(|_| "its tested tree could not be compared".to_string())?;
-    let all: Vec<String> = diff
-        .split('\0')
-        .filter(|p| !p.trim().is_empty())
-        .map(String::from)
-        .collect();
+    let mut entries = diff.split('\0').filter(|p| !p.trim().is_empty());
+    let (mut all, mut added, mut changed) = (vec![], vec![], vec![]);
+    while let (Some(status), Some(path)) = (entries.next(), entries.next()) {
+        match status.trim() {
+            "A" => added.push(path.to_string()),
+            "M" => changed.push(path.to_string()),
+            _ => {}
+        }
+        all.push(path.to_string());
+    }
+    // `git show` trims what it prints; a file of the worktree is compared the same way.
+    let read = |p: &str| std::fs::read_to_string(wt.join(p)).ok();
+    let old = |p: &str| git::run(wt, &["show", &format!("{tested}:{p}")]).ok();
+    let existed = |p: &str| git::run(wt, &["cat-file", "-e", &format!("{tested}:{p}")]).is_ok();
+    let inert = super::since::inert(pkgs, &added, &changed, &read, &old, &existed);
+    // A lock file that only took the workspace's new version builds the same dependencies.
+    let lock = changed.iter().any(|p| p == "Cargo.lock")
+        && old("Cargo.lock")
+            .zip(read("Cargo.lock"))
+            .is_some_and(|(a, b)| super::since::lock_differs_only_in_own_versions(&a, &b));
+    if lock {
+        all.retain(|p| p != "Cargo.lock");
+    }
+    // What was passed over is still under the tests that read the source tree.
+    let readers = if lock || !inert.new_files.is_empty() {
+        super::since::tree_readers(wt, known)
+    } else {
+        Default::default()
+    };
     let (paths, _) = split_for_suite(def, suite, &all);
     if paths.is_empty() {
-        return Ok(Default::default());
+        return Ok(readers);
     }
-    let (narrowed, _) = match crate::scope::narrow_against(
-        wt,
-        &paths,
-        true,
-        false,
-        &named_in(suite),
-        tested,
-    ) {
+    let narrowed = match crate::scope::narrow_since(wt, &paths, &named_in(suite), tested, &inert) {
         Ok(n) => n,
-        Err(why) if picks_nothing(&why) => return Ok(Default::default()),
+        Err(why) if picks_nothing(&why) => return Ok(readers),
         Err(why) => return Err(why),
     };
     let lines = match narrowed {
         crate::scope::Narrow::Packages(p) => p,
         crate::scope::Narrow::Targets(t) => t,
     };
-    Ok(crate::group_run::names_of(pkgs, known, &lines))
+    let mut picked = crate::group_run::names_of(pkgs, known, &lines);
+    picked.extend(readers);
+    Ok(picked)
 }
 
 /// The tests of the worktree that the smoke set and the regression set name. Some of them read
@@ -2622,11 +2660,17 @@ mod narrowed_shard_tests {
     fn a_pick_of_several_groups_is_split_whether_or_not_one_of_them_is_filtered() {
         // Decision 2924: the group that is not filtered is the one that costs an hour, and the
         // filtered one keeps its own filter in the same call.
-        let n = Narrow::Targets(vec!["-p a --lib -- some::module".into(), "-p b --lib".into()]);
+        let n = Narrow::Targets(vec![
+            "-p a --lib -- some::module".into(),
+            "-p b --lib".into(),
+        ]);
         let cmd = dev_shard_for(&suite(), &n).expect("split");
         assert_eq!(cmd.matches("test-shard.py").count(), 1, "{cmd}");
         let (a, b) = cmd.split_once(" +++ ").expect("two groups");
-        assert!(a.ends_with("some::module") && b.ends_with("-p b --lib"), "{cmd}");
+        assert!(
+            a.ends_with("some::module") && b.ends_with("-p b --lib"),
+            "{cmd}"
+        );
         // Filtered groups only stay on one runner, as a single filtered group does.
         let small = Narrow::Targets(vec!["-p a --lib -- x::".into(), "-p b --lib -- y::".into()]);
         assert_eq!(dev_shard_for(&suite(), &small), None);
@@ -2643,7 +2687,10 @@ mod narrowed_shard_tests {
 
     #[test]
     fn a_step_pick_with_a_lib_filter_splits_and_says_so_only_when_long() {
-        let n = Narrow::Targets(vec!["-p a --lib -- a:: b::".into(), "-p b --lib -- c::".into()]);
+        let n = Narrow::Targets(vec![
+            "-p a --lib -- a:: b::".into(),
+            "-p b --lib -- c::".into(),
+        ]);
         let m = |a: u64, b: u64| {
             std::collections::BTreeMap::from([("a".to_string(), a), ("b".to_string(), b)])
         };
@@ -2930,7 +2977,10 @@ mod landing_exit_tests {
         base.shard_command = Some("bash scripts/run-changed-exit-scripts.sh".into());
         for (n, want) in [(1usize, 1u32), (3, 3), (9, 4)] {
             let list: Vec<String> = (0..n).map(|i| format!("scripts/exit/s{i}.sh")).collect();
-            assert_eq!(narrow_exit_for_landing(&base, &list).unwrap().0.shards, want);
+            assert_eq!(
+                narrow_exit_for_landing(&base, &list).unwrap().0.shards,
+                want
+            );
             assert_eq!(narrowed_exit_step(&base, &list).shards, want);
         }
         assert!(narrow_exit_for_landing(&base, &[]).is_err());
@@ -3000,7 +3050,10 @@ timeout = "5s"
             std::fs::write(wt.join(p), text).unwrap();
         };
         let run = |args: &[&str]| git::run(wt, args).unwrap().trim().to_string();
-        write("Cargo.toml", "[workspace]\nresolver = \"2\"\nmembers = [\"b\"]\n");
+        write(
+            "Cargo.toml",
+            "[workspace]\nresolver = \"2\"\nmembers = [\"b\"]\n",
+        );
         write(
             "b/Cargo.toml",
             "[package]\nname = \"b\"\nversion = \"0.1.0\"\nedition = \"2021\"\n",

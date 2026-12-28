@@ -947,8 +947,7 @@ pub fn start(
                 "{FULL}: every job slot is in use"
             )));
         }
-        let states =
-            crate::nodes::view_states(d, want.and_then(crate::place::only_for));
+        let states = crate::nodes::view_states(d, want.and_then(crate::place::only_for));
         return Err(Fail::Environmental(match states.as_str() {
             "" => NOT_TAKING.into(),
             s => format!("{NOT_TAKING} ({s})"),
@@ -976,7 +975,9 @@ pub fn start(
     // id goes first, before any record a restart could follow it by.
     match std::fs::remove_file(dir.join(format!("{}.log", spec.id))) {
         Err(e) if e.kind() != std::io::ErrorKind::NotFound => {
-            return Err(Fail::Error(format!("cannot remove an earlier run's log: {e}")))
+            return Err(Fail::Error(format!(
+                "cannot remove an earlier run's log: {e}"
+            )))
         }
         _ => {}
     }
@@ -1050,11 +1051,7 @@ pub fn start(
 /// The last guard for a `github_only` suite (#3737): no node is sent it, whatever placed it.
 /// The refusal is an outage, never a verdict and never a fallback to this machine: the caller
 /// places the run again later, when the owner may have approved the workflow edit.
-pub fn allowed_on_a_node(
-    d: &Daemon,
-    want: Option<&str>,
-    spec: &RunSpec,
-) -> Result<(), Fail> {
+pub fn allowed_on_a_node(d: &Daemon, want: Option<&str>, spec: &RunSpec) -> Result<(), Fail> {
     let github_only = d.project_id_by_name(&spec.project).is_some_and(|p| {
         d.current_def(p)
             .testing
@@ -1065,8 +1062,7 @@ pub fn allowed_on_a_node(
     if !github_only && !approval {
         return Ok(());
     }
-    let waits =
-        crate::place::waits_for_workflow_approval(crate::nodewait::task_of_run(&spec.id));
+    let waits = crate::place::waits_for_workflow_approval(crate::nodewait::task_of_run(&spec.id));
     let why = if !github_only {
         format!("no node can run `{}`, and it {waits}", spec.suite)
     } else {
@@ -1493,8 +1489,7 @@ pub fn follow(
                 if let Some(why) = base_failure(&name, &spec.project, base_ref, &rec.base, base) {
                     // Cancelled while it runs; a job that has ended is collected away.
                     let _ = block_on(client.request("DELETE", &jid.path(""), None));
-                    let _ =
-                        block_on(client.request("POST", &jid.path("/ack"), None));
+                    let _ = block_on(client.request("POST", &jid.path("/ack"), None));
                     let _ = std::fs::remove_file(&rec_path);
                     let _ = std::fs::write(dir.join(format!("{id}.where")), format!("{why}\n"));
                     return Err(Fail::Environmental(why));
@@ -1750,8 +1745,8 @@ pub fn follow(
         );
     // A share job that finished a shard before its cut is not thrown away: its shards are kept
     // and the rest given back (#3848).
-    let cut_share = finished.timed_out
-        && !crate::node_split::finished_shards(&finished.output).is_empty();
+    let cut_share =
+        finished.timed_out && !crate::node_split::finished_shards(&finished.output).is_empty();
     let cut_off =
         !bound && !cut_share && (killed || is_no_result(finished.timed_out, &finished.output));
     // The end of a red run, kept beside the placement note: the node forgets the job once acked.
@@ -2119,7 +2114,13 @@ mod tests {
     fn a_node_job_killed_before_its_limit_with_no_failing_test_is_no_result() {
         assert!(is_killed_no_result(-1, 9, false, None, RUNNING));
         assert!(is_killed_no_result(-1, 15, false, None, RUNNING));
-        assert!(is_killed_no_result(-1, 0, false, Some("lease expired"), "x\n"));
+        assert!(is_killed_no_result(
+            -1,
+            0,
+            false,
+            Some("lease expired"),
+            "x\n"
+        ));
     }
 
     #[test]
@@ -2401,7 +2402,16 @@ mod tests {
         // As a node build sends it: the snapshot is its own base ref.
         let node = FakeNode::having(&[sha]);
         assert_eq!(
-            send_snapshot_to(&node, t.path(), "p", &NodeJobId::for_run("s2230-a"), sha, sha, None, false),
+            send_snapshot_to(
+                &node,
+                t.path(),
+                "p",
+                &NodeJobId::for_run("s2230-a"),
+                sha,
+                sha,
+                None,
+                false
+            ),
             Ok(())
         );
         assert!(
@@ -2511,7 +2521,17 @@ mod tests {
         let t = tempfile::tempdir().unwrap();
         let c = repo(t.path(), 2);
         let node = FakeNode::having(&[&c[0]]);
-        send_snapshot_to(&node, t.path(), "p", &NodeJobId::for_run("s2230-d"), &c[1], &c[0], None, false).unwrap();
+        send_snapshot_to(
+            &node,
+            t.path(),
+            "p",
+            &NodeJobId::for_run("s2230-d"),
+            &c[1],
+            &c[0],
+            None,
+            false,
+        )
+        .unwrap();
         let bundles = node.bundles.borrow();
         assert_eq!(bundles.len(), 1);
         let (needs, refs) = bundle_header(&bundles[0]);

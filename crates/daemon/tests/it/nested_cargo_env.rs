@@ -29,15 +29,16 @@ fn stripping_marks_each_variable_removed() {
     // environment, so check the names the command records for what is present.
     let mut cmd = std::process::Command::new("cargo");
     strip_nested_cargo_env(&mut cmd);
-    let expected = nested_cargo_env_removals(
-        std::env::vars_os().filter_map(|(k, _)| k.into_string().ok()),
-    );
+    let expected =
+        nested_cargo_env_removals(std::env::vars_os().filter_map(|(k, _)| k.into_string().ok()));
     assert!(
         !expected.is_empty(),
         "cargo sets CARGO_MANIFEST_DIR for a test binary"
     );
     for name in expected {
-        let found = cmd.get_envs().find(|(k, _)| *k == std::ffi::OsStr::new(&name));
+        let found = cmd
+            .get_envs()
+            .find(|(k, _)| *k == std::ffi::OsStr::new(&name));
         assert_eq!(found, Some((std::ffi::OsStr::new(&name), None)), "{name}");
     }
 }

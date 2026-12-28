@@ -95,7 +95,10 @@ fn owner_requests_are_queued_and_answered_at_once_then_paid_in_order() {
         flag_file.display(), owner = std::process::id()
     );
     let s = Scratch::new("false", json!({"steps": {}}));
-    s.push_files(&[(".mason/mason.toml", DEF), ("checks.sh", &checks)], "setup");
+    s.push_files(
+        &[(".mason/mason.toml", DEF), ("checks.sh", &checks)],
+        "setup",
+    );
     // No hourly debt pass: it would settle these debts mid-test.
     let d = s.start_with(|c| c.debt_interval = std::time::Duration::ZERO);
     let ids: Vec<u64> = (1..=4)
@@ -140,7 +143,11 @@ fn owner_requests_are_queued_and_answered_at_once_then_paid_in_order() {
     };
     assert_eq!(state_of(ids[1]), Some(json!("queued to pay")), "{list}");
     assert_eq!(state_of(ids[0]), Some(json!("running")), "{list}");
-    assert_eq!(state_of(ids[3]).map(|v| v == json!("queued to pay")), Some(false), "{list}");
+    assert_eq!(
+        state_of(ids[3]).map(|v| v == json!("queued to pay")),
+        Some(false),
+        "{list}"
+    );
     // Let the payments go: every debt is paid.
     std::fs::write(&flag_file, "go").unwrap();
     wait_for("every debt to be paid", 120, || {
@@ -149,7 +156,9 @@ fn owner_requests_are_queued_and_answered_at_once_then_paid_in_order() {
             .all(|id| d.store.debt(*id).unwrap().unwrap().status == "paid")
     });
     // A debt is marked paid before the thread takes it off its queue: wait for the queue to empty.
-    wait_for("the payment queue to empty", 120, || d.debt_pay_queue.is_empty());
+    wait_for("the payment queue to empty", 120, || {
+        d.debt_pay_queue.is_empty()
+    });
     let again = http(&d, "POST", &format!("/debts/{}/run", ids[1]));
     assert_eq!(again["paid"], json!(true), "{again}");
     let gone = http(&d, "POST", "/debts/99999/run");

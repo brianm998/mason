@@ -36,7 +36,11 @@ fn a_stacked_batch_whose_task_conflicts_with_the_tree_ahead_shows_waiting_for_th
     });
     let second = w.task("second", &[("x/shared.txt", "two\n")]);
     let waiting = |b: u64| {
-        w.d.store.batch_steps(b).unwrap().iter().any(|s| s.step == "waiting_ahead" && s.left_at.is_none())
+        w.d.store
+            .batch_steps(b)
+            .unwrap()
+            .iter()
+            .any(|s| s.step == "waiting_ahead" && s.left_at.is_none())
     };
     let mut batch = 0;
     wait_for("the second batch to wait for the batch ahead", 90, || {
@@ -47,13 +51,18 @@ fn a_stacked_batch_whose_task_conflicts_with_the_tree_ahead_shows_waiting_for_th
             .map_or(0, |b| b.id);
         batch != 0
             && waiting(batch)
-            && bp::note_of(batch)
-                .is_some_and(|n| n.step == "waiting_ahead" && n.detail.starts_with("waiting for batch #"))
+            && bp::note_of(batch).is_some_and(|n| {
+                n.step == "waiting_ahead" && n.detail.starts_with("waiting for batch #")
+            })
     });
     // Its progress line names the batch ahead.
     let note = bp::note_of(batch).expect("landing wrote a note");
     assert_eq!(note.step, "waiting_ahead");
-    assert!(note.detail.starts_with("waiting for batch #"), "{}", note.detail);
+    assert!(
+        note.detail.starts_with("waiting for batch #"),
+        "{}",
+        note.detail
+    );
     // Far past any limit, the view has no stuck line for it.
     let world = w.d.world().unwrap();
     let at = std::time::SystemTime::now()

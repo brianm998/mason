@@ -14,10 +14,10 @@ use crate::support::*;
 use mason_core::{Activity, EventKind, State, TaskId};
 use mason_daemon::health;
 use mason_daemon::Daemon;
-use support::lw::{world_full, W};
 use serde_json::json;
 use std::sync::Arc;
 use std::time::Duration;
+use support::lw::{world_full, W};
 
 const DAY: u64 = 86_400_000;
 
@@ -114,7 +114,10 @@ fn a_needs_owner_question_about_a_carded_diagnosis_is_refused() {
         .store
         .add_owner_session(None, "health", "default", "health", 1)
         .unwrap();
-    let q = format!("Diagnosis #{id} waits for task #{}. What should happen?", t.0);
+    let q = format!(
+        "Diagnosis #{id} waits for task #{}. What should happen?",
+        t.0
+    );
     let asked = health::apply(
         &d,
         sid,

@@ -34,7 +34,15 @@ fn store() -> (tempfile::TempDir, Store) {
     (d, s)
 }
 
-fn record(st: &Store, def: &Definition, name: &str, tree: &str, host: &str, names: &[&str], whole: bool) {
+fn record(
+    st: &Store,
+    def: &Definition,
+    name: &str,
+    tree: &str,
+    host: &str,
+    names: &[&str],
+    whole: bool,
+) {
     let log: String = names.iter().map(|n| format!("test {n} ... ok\n")).collect();
     assert!(record_check_evidence(
         st,
@@ -56,18 +64,40 @@ fn record(st: &Store, def: &Definition, name: &str, tree: &str, host: &str, name
 
 fn credited(st: &Store, def: &Definition, name: &str, tree: &str) -> Vec<String> {
     let h = family_hash(def, def.testing.suite(name).unwrap());
-    st.credited_all("p", &h, tree, GREEN_KIND).unwrap().into_iter().collect()
+    st.credited_all("p", &h, tree, GREEN_KIND)
+        .unwrap()
+        .into_iter()
+        .collect()
 }
 
 #[test]
 fn a_node_green_is_credited_on_github_for_the_same_tree() {
     let (_d, st) = store();
     let def = def();
-    record(&st, &def, "cargo-workspace", "T", "node-1", &["a::one", "a::two"], false);
+    record(
+        &st,
+        &def,
+        "cargo-workspace",
+        "T",
+        "node-1",
+        &["a::one", "a::two"],
+        false,
+    );
     // A GitHub run of the same suite and tree reads the node's passes.
-    assert_eq!(credited(&st, &def, "cargo-workspace", "T"), vec!["a::one", "a::two"]);
+    assert_eq!(
+        credited(&st, &def, "cargo-workspace", "T"),
+        vec!["a::one", "a::two"]
+    );
     // A GitHub green is read the same way by a run on a node.
-    record(&st, &def, "cargo-workspace", "T", "github", &["b::three"], false);
+    record(
+        &st,
+        &def,
+        "cargo-workspace",
+        "T",
+        "github",
+        &["b::three"],
+        false,
+    );
     assert_eq!(credited(&st, &def, "cargo-workspace", "T").len(), 3);
     // Another tree has nothing.
     assert!(credited(&st, &def, "cargo-workspace", "U").is_empty());
@@ -77,7 +107,10 @@ fn a_node_green_is_credited_on_github_for_the_same_tree() {
 fn a_cargo_unit_green_is_credited_to_cargo_workspace() {
     let (_d, st) = store();
     let def = def();
-    let (unit, ws) = (def.testing.suite("cargo-unit").unwrap(), def.testing.suite("cargo-workspace").unwrap());
+    let (unit, ws) = (
+        def.testing.suite("cargo-unit").unwrap(),
+        def.testing.suite("cargo-workspace").unwrap(),
+    );
     assert_ne!(evidence_hash_of(&def, unit), evidence_hash_of(&def, ws));
     assert_eq!(family_hash(&def, unit), family_hash(&def, ws));
     record(&st, &def, "cargo-unit", "T", "node-1", &["a::one"], true);
@@ -93,10 +126,29 @@ fn the_build_floor_skips_a_tree_the_test_step_built() {
     let ws = def.testing.suite("cargo-workspace").unwrap();
     assert_eq!(built_on_tree(&st, "p", &def, ws, "T"), None);
     // A scoped run built only what it ran.
-    record(&st, &def, "cargo-workspace", "T", "node-1", &["a::one"], false);
+    record(
+        &st,
+        &def,
+        "cargo-workspace",
+        "T",
+        "node-1",
+        &["a::one"],
+        false,
+    );
     assert_eq!(built_on_tree(&st, "p", &def, ws, "T"), None);
-    record(&st, &def, "cargo-workspace", "T", "node-1", &["a::one", "a::two"], true);
-    assert_eq!(built_on_tree(&st, "p", &def, ws, "T").as_deref(), Some("run-1"));
+    record(
+        &st,
+        &def,
+        "cargo-workspace",
+        "T",
+        "node-1",
+        &["a::one", "a::two"],
+        true,
+    );
+    assert_eq!(
+        built_on_tree(&st, "p", &def, ws, "T").as_deref(),
+        Some("run-1")
+    );
     assert_eq!(built_on_tree(&st, "p", &def, ws, "other"), None);
 }
 
@@ -107,8 +159,19 @@ fn the_nightly_skips_a_tip_post_land_proved_whole() {
     let names = vec!["cargo-workspace".to_string()];
     assert_eq!(proved_whole(&st, "p", &def, &names, "TIP"), None);
     // A whole run on this Mac's snapshot counts as well as GitHub's.
-    record(&st, &def, "cargo-workspace", "TIP", "github", &["a::one", "a::two"], true);
-    assert_eq!(proved_whole(&st, "p", &def, &names, "TIP").as_deref(), Some("run-1"));
+    record(
+        &st,
+        &def,
+        "cargo-workspace",
+        "TIP",
+        "github",
+        &["a::one", "a::two"],
+        true,
+    );
+    assert_eq!(
+        proved_whole(&st, "p", &def, &names, "TIP").as_deref(),
+        Some("run-1")
+    );
     // Every listed suite must be proved: a second suite with no listing is not.
     let two = vec!["cargo-workspace".to_string(), "cargo-unit".to_string()];
     assert_eq!(proved_whole(&st, "p", &def, &two, "TIP"), None);

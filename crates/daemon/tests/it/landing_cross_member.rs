@@ -42,10 +42,7 @@ fn a_batch_reruns_a_members_test_another_member_touches() {
     let members = [member(&["one", "two", "three"], &["two", "three"])];
     assert_eq!(names(&members), set(&["one"]));
     // One member's word is enough: another passed `two` on a tree nothing since reaches it.
-    let members = [
-        member(&["two"], &["two"]),
-        member(&["two"], &["something"]),
-    ];
+    let members = [member(&["two"], &["two"]), member(&["two"], &["something"])];
     assert_eq!(names(&members), set(&["two"]));
 }
 

@@ -61,7 +61,10 @@ fn a_ledger_run_starts_on_a_real_node_and_its_status_and_ack_find_it() {
             let r = app.oneshot(req).await.unwrap();
             let status = r.status();
             let bytes = axum::body::to_bytes(r.into_body(), 1 << 20).await.unwrap();
-            (status, serde_json::from_slice(&bytes).unwrap_or(Value::Null))
+            (
+                status,
+                serde_json::from_slice(&bytes).unwrap_or(Value::Null),
+            )
         })
     };
     let (st, v) = call(

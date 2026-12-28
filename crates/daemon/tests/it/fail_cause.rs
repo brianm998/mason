@@ -105,7 +105,12 @@ fn a_cause_about_the_code_is_not_retried() {
 #[test]
 fn a_base_red_failure_is_retried_when_its_project_is_not_frozen() {
     let (_s, d) = world();
-    let t = failed(&d, "the step host was lost 3 times", Some(FailCause::BaseRed), false);
+    let t = failed(
+        &d,
+        "the step host was lost 3 times",
+        Some(FailCause::BaseRed),
+        false,
+    );
     assert_eq!(pass_retries(&d, t), 1);
 }
 

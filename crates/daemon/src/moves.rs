@@ -426,8 +426,7 @@ pub fn auto(d: &Daemon, task: u64, now_ms: u64) -> bool {
     let Some(wait) = d.provider_waits.get(task) else {
         return false;
     };
-    if d.provider_waits.moving(task).is_some()
-        || !auto_due_for(&wait, d.cfg.move_after_ms, now_ms)
+    if d.provider_waits.moving(task).is_some() || !auto_due_for(&wait, d.cfg.move_after_ms, now_ms)
     {
         return false;
     }
@@ -528,7 +527,10 @@ mod tests {
         let st = states(&[("a", 1, None), ("b", 1, None), ("c", 1, None)]);
         // `a` is where it waits: never the answer, even if it shows free.
         assert_eq!(pick(&accts, &st, &req(), "a", None, false), Ok("b".into()));
-        assert_eq!(pick(&accts, &st, &req(), "a", Some("c"), false), Ok("c".into()));
+        assert_eq!(
+            pick(&accts, &st, &req(), "a", Some("c"), false),
+            Ok("c".into())
+        );
         assert!(pick(&accts, &st, &req(), "a", Some("a"), false).is_err());
         assert!(pick(&accts, &st, &req(), "a", Some("zz"), false).is_err());
     }
@@ -582,10 +584,22 @@ mod tests {
     fn auto_due_for_uses_the_shorter_span_when_the_reset_is_unknown() {
         let hour = 3_600_000;
         let w = wait(None);
-        assert!(!auto_due_for(&w, Some(hour), 1000 + UNKNOWN_RESET_MOVE_AFTER_MS - 1));
-        assert!(auto_due_for(&w, Some(hour), 1000 + UNKNOWN_RESET_MOVE_AFTER_MS));
+        assert!(!auto_due_for(
+            &w,
+            Some(hour),
+            1000 + UNKNOWN_RESET_MOVE_AFTER_MS - 1
+        ));
+        assert!(auto_due_for(
+            &w,
+            Some(hour),
+            1000 + UNKNOWN_RESET_MOVE_AFTER_MS
+        ));
         let known = wait(Some(5_000_000));
-        assert!(!auto_due_for(&known, Some(hour), 1000 + UNKNOWN_RESET_MOVE_AFTER_MS));
+        assert!(!auto_due_for(
+            &known,
+            Some(hour),
+            1000 + UNKNOWN_RESET_MOVE_AFTER_MS
+        ));
         assert!(auto_due_for(&known, Some(hour), 1000 + hour));
     }
 
@@ -666,7 +680,10 @@ mod tests {
             messages: &[],
             left: Some(&left),
         });
-        assert!(n.contains("pinned to a") && n.contains("agent list is codex"), "{n}");
+        assert!(
+            n.contains("pinned to a") && n.contains("agent list is codex"),
+            "{n}"
+        );
         assert!(n.contains("later steps go back"), "{n}");
         // The model of the pinned project's provider is dropped on the other provider's account.
         use mason_definition::layers::{Attr, Resolved, Source};
