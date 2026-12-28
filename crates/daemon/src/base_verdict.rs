@@ -551,7 +551,7 @@ fn run(
     let Ok(cfg) = crate::landing::read_config(d, pid) else {
         return Some(no_answer(sha, "no landing config"));
     };
-    let mut def = d.current_def(pid);
+    let mut def = (*d.current_def(pid)).clone();
     let (lint, others) = tier_suites(&cfg, &def);
     let green = last_green(&p.path, all, sha);
     let base = green.clone().or_else(|| {
