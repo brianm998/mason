@@ -23423,7 +23423,8 @@ fn path_names(printed: &str, known: &str) -> bool {
 /// and clippy's `--> file:line:col`, plus the repository's own guards' `<path>: <message>` and
 /// `<path>:<line>: <message>`, the last only for a path in `known` (the batch's union diff), so
 /// a prose line with a colon never names a file. A path that ends in one of `known` (an absolute
-/// path from a runner or node) is returned as that repo-relative `known` path.
+/// path from a runner or node) is returned as that repo-relative `known` path. Output that names
+/// no file by these rules is read for `known` paths anywhere in a line (`known_tokens`).
 fn lint_files(output: &str, known: &[String]) -> Vec<String> {
     let norm = |f: &str| f.trim_start_matches("./").to_string();
     let output = strip_ansi(output);
@@ -23458,6 +23459,32 @@ fn lint_files(output: &str, known: &[String]) -> Vec<String> {
         if let Some(f) = f {
             if !f.is_empty() && !v.contains(&f) {
                 v.push(f);
+            }
+        }
+    }
+    if v.is_empty() {
+        return known_tokens(&output, known);
+    }
+    v
+}
+
+/// The `known` paths that stand as whole words in `output`, quotes and trailing punctuation
+/// removed: a guard that prints `<path> has no line ...` or `... in <path>` (#4256). A line
+/// ending in `... ok` reports a passed check and names nobody.
+fn known_tokens(output: &str, known: &[String]) -> Vec<String> {
+    const QUOTES: [char; 3] = ['\'', '"', '`'];
+    let mut v: Vec<String> = vec![];
+    for l in output.lines().filter(|l| !l.trim_end().ends_with("... ok")) {
+        for word in l.split_whitespace() {
+            let word = word
+                .trim_start_matches(|c| QUOTES.contains(&c) || c == '(' || c == '[')
+                .trim_end_matches(|c| QUOTES.contains(&c) || ".,:;!?)]".contains(c));
+            let Some(k) = known.iter().find(|k| path_names(word, k)) else {
+                continue;
+            };
+            let k = k.trim_start_matches("./").to_string();
+            if !v.contains(&k) {
+                v.push(k);
             }
         }
     }
@@ -24766,6 +24793,43 @@ mod tests {
         );
         assert!(lint_files("scripts/other.sh: x\nnote: y\n", &known).is_empty());
         assert!(lint_files(out, &[]).is_empty());
+    }
+
+    #[test]
+    fn lint_files_reads_the_red_line_of_every_repository_guard() {
+        let known: Vec<String> = [
+            "docs/stages/s4123.md",
+            "crates/x/src/a.rs",
+            ".github/workflows/ci.yml",
+            "docs/stages/s1.md",
+        ]
+        .map(String::from)
+        .to_vec();
+        for (line, file) in [
+            (
+                "  docs/stages/s4123.md has no line starting 'Summary: '",
+                "docs/stages/s4123.md",
+            ),
+            (
+                "missing SPDX-License-Identifier: GPL-3.0-or-later in crates/x/src/a.rs",
+                "crates/x/src/a.rs",
+            ),
+            (
+                "FAILED: .github/workflows/ci.yml: (<unknown>): did not find expected key",
+                ".github/workflows/ci.yml",
+            ),
+            (
+                "cannot read '/w/mason/docs/stages/s1.md'.",
+                "docs/stages/s1.md",
+            ),
+        ] {
+            assert_eq!(lint_files(line, &known), vec![file], "{line}");
+        }
+        // A path that is not in the diff, and a passed check that names one, blame nobody.
+        let out = "  docs/stages/s9.md has no line starting 'Summary: '\n\
+                   test guard docs/stages/s4123.md ... ok\n\
+                   see xcrates/x/src/a.rs\n";
+        assert!(lint_files(out, &known).is_empty());
     }
 
     fn blame_tasks(files: &[&str], diffs: &[(u64, &str)]) -> Vec<u64> {
