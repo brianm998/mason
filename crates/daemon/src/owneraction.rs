@@ -685,7 +685,7 @@ fn judge_trains(d: &Daemon, w: &World, pid: ProjectId, trains: &[Train]) -> Vec<
             .collect()
     };
     let needs: Vec<Vec<Need>> = trains.iter().map(listed).collect();
-    let scopes: Vec<SecretScope> = needs.iter().flat_map(|n| scopes_of(n)).collect();
+    let scopes: Vec<SecretScope> = needs.iter().flat_map(|n: &Vec<Need>| scopes_of(n)).collect();
     let seen = presence(d, pid, &scopes);
     needs.iter().map(|n| secrets::evaluate(n, &seen)).collect()
 }
@@ -700,12 +700,11 @@ fn asking_task(w: &World, pid: ProjectId, name: &str) -> Option<TaskId> {
         .iter()
         .filter(|(_, l)| l.iter().any(|i| i.name == name))
         .map(|(id, _)| *id)
-        .filter(|id| {
+        .rfind(|id| {
             w.tasks
                 .get(id)
                 .is_some_and(|t| t.project == pid && t.state != State::Landed)
         })
-        .next_back()
 }
 
 /// What the `releasable` step refuses `train` for (#4332): every listed secret that the token
