@@ -51,7 +51,13 @@ pub fn pool_now(d: &Daemon, runs_on: &str) -> (u32, u32) {
     let pool = d.broker.limit(mason_scheduler::GHA).unwrap_or(0);
     let free = crate::remote::units_for(runs_on, 1)
         .keys()
-        .filter_map(|k| Some(d.broker.limit(k)?.saturating_sub(d.broker.units_held_below_landing(k))))
+        .filter_map(|k| {
+            Some(
+                d.broker
+                    .limit(k)?
+                    .saturating_sub(d.broker.units_held_below_landing(k)),
+            )
+        })
         .min()
         .unwrap_or(u32::MAX);
     (pool, free)

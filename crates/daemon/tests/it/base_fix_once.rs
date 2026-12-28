@@ -34,8 +34,26 @@ fn two_batches_with_the_same_lint_red_file_one_fix_task() {
     let (_s, d) = start();
     let pid = d.project_id_by_name("scratch").unwrap();
     let error = "docs/stages/s3139.md has no line starting 'Summary: '";
-    let a = file_or_join(&d, pid, "lint", error, "aaaaaaaaaaaaaa", 1807, "batch #1807", "body a");
-    let b = file_or_join(&d, pid, "lint", error, "bbbbbbbbbbbbbb", 1808, "batch #1808", "body b");
+    let a = file_or_join(
+        &d,
+        pid,
+        "lint",
+        error,
+        "aaaaaaaaaaaaaa",
+        1807,
+        "batch #1807",
+        "body a",
+    );
+    let b = file_or_join(
+        &d,
+        pid,
+        "lint",
+        error,
+        "bbbbbbbbbbbbbb",
+        1808,
+        "batch #1808",
+        "body b",
+    );
     assert!(a.is_some());
     assert_eq!(a, b, "the second batch joined the first one's task");
     let tasks: Vec<Task> = d
@@ -49,7 +67,16 @@ fn two_batches_with_the_same_lint_red_file_one_fix_task() {
     assert_eq!(tasks.len(), 1);
     assert!(tasks[0].body.contains("batch #1808"), "{}", tasks[0].body);
     // Another error of the same check is its own task.
-    let c = file_or_join(&d, pid, "lint", "other.md has no title", "cccccccccccccc", 1809, "x", "c");
+    let c = file_or_join(
+        &d,
+        pid,
+        "lint",
+        "other.md has no title",
+        "cccccccccccccc",
+        1809,
+        "x",
+        "c",
+    );
     assert_ne!(c, a);
 }
 
@@ -101,24 +128,41 @@ fn a_red_ci_run_with_several_failing_jobs_files_one_task() {
         assert_eq!(attach_to_run(&d, pid, &a), Some(first));
     }
     let w = d.world().unwrap();
-    assert_eq!(w.tasks.len(), before, "no task was filed for the other jobs");
+    assert_eq!(
+        w.tasks.len(),
+        before,
+        "no task was filed for the other jobs"
+    );
     let body = &w.tasks[&TaskId(first)].body;
     for job in ["test (2)", "test (3)", "test (4)"] {
         assert!(body.contains(job), "{job} listed: {body}");
     }
     // A run with no ticket yet is not matched.
-    assert_eq!(task_of_run(&d, pid, "https://github.com/o/r/actions/runs/78"), None);
+    assert_eq!(
+        task_of_run(&d, pid, "https://github.com/o/r/actions/runs/78"),
+        None
+    );
 }
 
 #[test]
 fn a_docs_only_fix_task_runs_the_red_lint_and_no_cargo_tests() {
     let p = |v: &[&str]| v.iter().map(|s| s.to_string()).collect::<Vec<_>>();
-    let title = "`lint` is red on 64e09f97c6: docs/stages/s3139.md has no line starting 'Summary: '";
+    let title =
+        "`lint` is red on 64e09f97c6: docs/stages/s3139.md has no line starting 'Summary: '";
     // The fix changes only docs: the cargo suite is not run, the lint (the red check) is.
-    assert!(docs_only_fix(title, &p(&["docs/stages/s3139.md", "docs/decisions/1-x.md"])));
+    assert!(docs_only_fix(
+        title,
+        &p(&["docs/stages/s3139.md", "docs/decisions/1-x.md"])
+    ));
     // Code in the change, or no change read: the cargo suite keeps its pick.
-    assert!(!docs_only_fix(title, &p(&["docs/a.md", "crates/daemon/src/x.rs"])));
+    assert!(!docs_only_fix(
+        title,
+        &p(&["docs/a.md", "crates/daemon/src/x.rs"])
+    ));
     assert!(!docs_only_fix(title, &[]));
     // An ordinary task that changes docs is not a fix task.
-    assert!(!docs_only_fix("Add a page about retries", &p(&["docs/a.md"])));
+    assert!(!docs_only_fix(
+        "Add a page about retries",
+        &p(&["docs/a.md"])
+    ));
 }

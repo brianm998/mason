@@ -10,7 +10,8 @@
 use crate::support::*;
 use mason_core::*;
 
-const PROVIDERS: &str = "[provider.claude]\nadapter = \"claude\"\nbilling = \"subscription\"\npriority = 9\n\n\
+const PROVIDERS: &str =
+    "[provider.claude]\nadapter = \"claude\"\nbilling = \"subscription\"\npriority = 9\n\n\
      [provider.codex]\nadapter = \"codex\"\nbilling = \"subscription\"\npriority = 1\n";
 
 fn project(s: &Scratch, extra: &str, claude_missing: bool) {

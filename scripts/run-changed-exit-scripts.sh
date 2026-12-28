@@ -277,9 +277,10 @@ run_one() {
   local i=$1 s=$2 rc=0 t0=$SECONDS out="$jobdir/$1.log"
   run_limited "$s" "$3" "$out" || rc=$?
   # The cargo test lines moved to docs/exit-scripts/cargo-manifest.txt (#2882) are part of the script's
-  # verdict: each row must match a passing test of the cargo run (or runs once, with no log).
+  # verdict: each row must match a passing test of the cargo run, or of its own `cargo test` when that run lacks it
+  # (it may be narrowed to the change, #4309).
   if [ "$rc" -eq 0 ]; then
-    MASON_CARGO_ONLY_RUN_LOG=$run_log bash "$here/cargo-only.sh" manifest "$s" >> "$out" 2>&1 || rc=1
+    MASON_CARGO_ONLY_RUN_LOG=$run_log bash "$here/cargo-only.sh" manifest --narrowed "$s" >> "$out" 2>&1 || rc=1
   fi
   printf '%s %s %s\n' "$rc" "$killed" "$((SECONDS - t0))" > "$jobdir/$i.rc"
 }

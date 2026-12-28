@@ -121,8 +121,9 @@ fn waiting(d: &Daemon, t: &Task) -> Option<String> {
         {
             Some(format!("on a paused provider ({on})"))
         }
-        Activity::Waiting(WaitReason::On(on)) if crate::landing_hold::of(d, t.id).is_some()
-            && on.starts_with("held from landing") =>
+        Activity::Waiting(WaitReason::On(on))
+            if crate::landing_hold::of(d, t.id).is_some()
+                && on.starts_with("held from landing") =>
         {
             Some(format!("on the owner ({on})"))
         }
@@ -144,12 +145,9 @@ pub(crate) fn pool_wait(hosts_dir: &std::path::Path, task: u64) -> Option<String
 /// has shown progress within `[health] host_silent` (a run's progress, or its host's output).
 fn live(d: &Daemon, w: &World, task: TaskId, now: u64) -> Option<String> {
     let hosts_dir = d.cfg.hosts_dir();
-    if let Some(r) = crate::remote_runs::running_of(
-        &hosts_dir,
-        task.0,
-        now,
-        d.cfg.health.limits.stuck_min_ms,
-    ) {
+    if let Some(r) =
+        crate::remote_runs::running_of(&hosts_dir, task.0, now, d.cfg.health.limits.stuck_min_ms)
+    {
         return Some(r);
     }
     let hosts: Vec<_> = Registry::new(hosts_dir)

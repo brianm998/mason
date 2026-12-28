@@ -374,6 +374,25 @@ fn file_as(d: &Arc<Daemon>, f: &Filing, filer: Filer) -> Result<Filed, String> {
     let (tid, tproj) = target;
     let now = now_ms();
 
+    // An agent that quotes a compiler error an open task already quotes has found that task's
+    // defect, however differently the two are titled, and also when it blocks the agent.
+    if filer == Filer::Agent {
+        let quoted = compile_errors(&format!("{}\n\n{}", f.body, f.evidence));
+        let same = w
+            .tasks
+            .values()
+            .filter(|t| t.project == tid && Some(t.id) != f.from_task)
+            .filter(|t| !matches!(t.state, State::Landed | State::Canceled | State::Failed))
+            .filter(|t| !quoted.is_disjoint(&compile_errors(&t.body)))
+            .min_by_key(|t| t.id.0);
+        if let Some(t) = same {
+            return Err(format!(
+                "{DUPLICATE_OF}{}: {:?}; add to that task instead of filing again",
+                t.id.0, t.title
+            ));
+        }
+    }
+
     let all = f.lookback == Some(Lookback::All);
     if all {
         let mut tasks: Vec<&Task> = w.tasks.values().filter(|t| t.project == tid).collect();
@@ -722,8 +741,7 @@ fn hold(
     let same = held
         .iter()
         .find(|h| {
-            normalise(&h.title) == normalise(&title)
-                || similar(&title, &f.body, &h.title, &h.body)
+            normalise(&h.title) == normalise(&title) || similar(&title, &f.body, &h.title, &h.body)
         })
         .or_else(|| {
             held.iter()
@@ -836,10 +854,9 @@ fn file_repeated(
         })
         .ok_or("the task was not created")?;
     let rule = format!("repeated report: {} tasks, past the cap", tasks.len());
-    let level = mason_definition::filing::testing_claim(&mason_definition::filing::parse(
-        &item.body,
-    ))
-    .unwrap_or_default();
+    let level =
+        mason_definition::filing::testing_claim(&mason_definition::filing::parse(&item.body))
+            .unwrap_or_default();
     let _ = crate::http::record_testing(d, task.0, level, false, "agent");
     d.store
         .set_held_filed(

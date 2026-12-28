@@ -191,7 +191,10 @@ pub fn report_lines(report: &Value) -> Vec<String> {
         report["project"].as_str().unwrap_or("?"),
         report["assumes"].as_str().unwrap_or("")
     )];
-    let github: Vec<&Value> = rows.iter().filter(|r| r["stays_on_github"] == true).collect();
+    let github: Vec<&Value> = rows
+        .iter()
+        .filter(|r| r["stays_on_github"] == true)
+        .collect();
     out.push(format!(
         "{} of {} suites still go to GitHub with a node free:",
         github.len(),

@@ -11,6 +11,7 @@ use mason_core::ci_watch::{key, mentions};
 use mason_core::full_causes::{Unit, HARNESS_PATHS, HARNESS_SCRIPTS};
 use mason_core::full_test as full;
 use mason_core::{ProjectId, Task};
+use mason_testing::Suite;
 use std::collections::BTreeMap;
 
 /// What every cause task's body carries, so that a later run finds it.
@@ -68,13 +69,7 @@ pub(crate) fn task_of_name(d: &Daemon, project: &str, open: &[Task], name: &str)
 }
 
 /// Who has `u`. A job that names no test is matched by its job names, as the CI watch does.
-pub fn owner(
-    d: &Daemon,
-    pid: ProjectId,
-    project: &str,
-    workflow: &str,
-    u: Unit,
-) -> Owner {
+pub fn owner(d: &Daemon, pid: ProjectId, project: &str, workflow: &str, u: Unit) -> Owner {
     let open = open_tasks(d, pid);
     let mark = marker(&u);
     if let Some(t) = open.iter().find(|t| t.body.contains(&mark)) {
@@ -105,23 +100,45 @@ pub fn owner(
 }
 
 /// The ledger suite of a failing name: the exit-script suite for a script, else the suite whose
-/// `ci_jobs` names the job it failed in, else the cargo suite.
-pub(crate) fn suite_of(d: &Daemon, pid: ProjectId, script: bool, jobs: &[String]) -> Option<String> {
+/// `ci_jobs` names the job it failed in, else the cargo suite. A name that is no script never
+/// gets an exit-script runner, which cannot select it: a script's job runs cargo tests too.
+pub(crate) fn suite_of(
+    d: &Daemon,
+    pid: ProjectId,
+    script: bool,
+    jobs: &[String],
+) -> Option<String> {
     let def = d.current_def(pid);
-    let exit = crate::suites::exit_suite(&def).map(|s| s.name.clone());
-    if script && exit.is_some() {
-        return exit;
+    let exit = crate::suites::exit_suite(&def).map(|s| s.name.as_str());
+    pick_suite(&def.testing.suites, exit, script, jobs)
+}
+
+/// [`suite_of`] on the suites of a definition, `exit` being its exit-script suite.
+fn pick_suite(
+    suites: &[Suite],
+    exit: Option<&str>,
+    script: bool,
+    jobs: &[String],
+) -> Option<String> {
+    if let (true, Some(exit)) = (script, exit) {
+        return Some(exit.to_string());
     }
-    let suites = &def.testing.suites;
+    let can_run = |s: &&Suite| script || !crate::suites::is_exit_runner(s);
     suites
         .iter()
+        .filter(can_run)
         .find(|s| {
             s.ci_jobs
                 .iter()
                 .any(|g| jobs.iter().any(|j| crate::protect::glob(g, j)))
         })
-        .or_else(|| suites.iter().find(|s| s.name == "cargo-workspace"))
-        .or_else(|| suites.first())
+        .or_else(|| {
+            suites
+                .iter()
+                .filter(can_run)
+                .find(|s| s.name == "cargo-workspace")
+        })
+        .or_else(|| suites.iter().find(can_run))
         .map(|s| s.name.clone())
 }
 
@@ -202,7 +219,10 @@ pub fn harness_line(d: &Daemon, pid: ProjectId, units: &[Unit], sha: &str, green
         _ if green.is_empty() => {
             "no green full test is on record, so which of them changed is not known".to_string()
         }
-        None => format!("what changed since {} could not be read", full::short(green)),
+        None => format!(
+            "what changed since {} could not be read",
+            full::short(green)
+        ),
         Some(files) => {
             let files: Vec<String> = files.lines().map(|f| format!("`{f}`")).collect();
             let what = if files.is_empty() {
@@ -326,5 +346,57 @@ impl Run<'_> {
             self.footer(range, units)
         );
         (title, body)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn suite(name: &str, command: &str, ci_jobs: &[&str]) -> Suite {
+        let mut s = Suite::new(name, command, mason_testing::ParserKind::Regex);
+        s.ci_jobs = ci_jobs.iter().map(|j| j.to_string()).collect();
+        s
+    }
+
+    #[test]
+    fn a_name_that_is_no_script_never_gets_an_exit_runner() {
+        let exit = suite(
+            "exit-scripts",
+            "bash scripts/run-changed-exit-scripts.sh",
+            &["exit-scripts (*)"],
+        );
+        let landing = suite(
+            "exit-scripts-landing",
+            "bash scripts/run-changed-exit-scripts.sh",
+            &["exit-scripts (*)"],
+        );
+        let lint = suite("lint", "sh lint.sh", &["lint"]);
+        let cargo = suite("cargo-workspace", "cargo test", &["test (*)"]);
+        let jobs = |j: &str| vec![j.to_string()];
+        let pick = |suites: &[Suite], script: bool, job: &str| {
+            pick_suite(suites, Some("exit-scripts"), script, &jobs(job))
+        };
+
+        let all = [exit.clone(), landing.clone(), lint.clone(), cargo.clone()];
+        let in_exit_job = "exit-scripts (ubuntu-latest, 4)";
+        assert_eq!(
+            pick(&all, true, in_exit_job).as_deref(),
+            Some("exit-scripts")
+        );
+        assert_eq!(
+            pick(&all, false, in_exit_job).as_deref(),
+            Some("cargo-workspace")
+        );
+        assert_eq!(pick(&all, false, "lint").as_deref(), Some("lint"));
+        // A job no suite names.
+        assert_eq!(
+            pick(&all, false, "docs").as_deref(),
+            Some("cargo-workspace")
+        );
+        // With no cargo suite, the first suite that can run a test.
+        let no_cargo = [exit.clone(), landing, lint];
+        assert_eq!(pick(&no_cargo, false, in_exit_job).as_deref(), Some("lint"));
+        assert_eq!(pick(&[exit], false, in_exit_job), None);
     }
 }

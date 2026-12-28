@@ -14,11 +14,7 @@ const TIERS: &str =
 
 fn world_compile() -> W {
     world_built_tweaked(TIERS, "", &[], false, &|d| {
-        let d = d.replacen(
-            "[suite.beta]\n",
-            "[suite.beta]\ncompile_only = true\n",
-            1,
-        );
+        let d = d.replacen("[suite.beta]\n", "[suite.beta]\ncompile_only = true\n", 1);
         d.replacen(
             "\"a/**\" = [\"alpha\"]",
             "\"a/**\" = [\"alpha\", \"beta\"]",
@@ -71,11 +67,7 @@ fn a_tests_all_debt_skips_a_test_suite_and_keeps_a_compile_only_one() {
 fn a_fast_tracked_batch_runs_the_compile_only_suite_and_skips_the_test_suite() {
     let w = world_compile();
     // `alpha` would be red, but it is a test suite and is skipped; `beta` is clean.
-    let t = w.task_with(
-        "fast",
-        &[("a/red.alpha", "x")],
-        fast_track,
-    );
+    let t = w.task_with("fast", &[("a/red.alpha", "x")], fast_track);
     wait_for("it to land", 240, || w.landed(t));
     assert!(w.on_main("a/red.alpha"));
     assert!(

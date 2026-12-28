@@ -22,7 +22,10 @@ pub fn decode(v: &Value) -> Option<RedCause> {
         id: text(&v["id"]),
         full: v["full"].as_bool().unwrap_or(false),
         sha: text(&v["sha"]),
-        jobs: list(&v["jobs"]).iter().map(|j| (text(&j[0]), text(&j[1]))).collect(),
+        jobs: list(&v["jobs"])
+            .iter()
+            .map(|j| (text(&j[0]), text(&j[1])))
+            .collect(),
         runs: list(&v["runs"]).iter().map(text).collect(),
     })
 }
@@ -35,13 +38,16 @@ pub(crate) fn after_poll(saved: &Saved, rules: &mason_core::ci_watch::Rules) -> 
         .iter()
         .filter(|(w, _)| rules.workflows.is_empty() || rules.workflows.contains(w))
         .flat_map(|(w, ws)| {
-            ws.jobs.iter().filter(|(_, j)| j.red).map(move |(name, j)| RedUnit {
-                name: format!("{w}/{name}"),
-                since_sha: j.first_red_sha.clone(),
-                since_ms: j.red_since,
-                at_sha: j.last_red.sha.clone(),
-                full: j.full,
-            })
+            ws.jobs
+                .iter()
+                .filter(|(_, j)| j.red)
+                .map(move |(name, j)| RedUnit {
+                    name: format!("{w}/{name}"),
+                    since_sha: j.first_red_sha.clone(),
+                    since_ms: j.red_since,
+                    at_sha: j.last_red.sha.clone(),
+                    full: j.full,
+                })
         })
         .collect();
     let (state, tip) = saved
@@ -87,13 +93,26 @@ pub fn unhelped(d: &Daemon, row: &DiagnosisRow) -> bool {
     let (Some(project), Some(key)) = (a["project"].as_str(), a["key"].as_str()) else {
         return false;
     };
-    let fixed: Vec<u64> = a["fixed"].as_array().into_iter().flatten().filter_map(Value::as_u64).collect();
+    let fixed: Vec<u64> = a["fixed"]
+        .as_array()
+        .into_iter()
+        .flatten()
+        .filter_map(Value::as_u64)
+        .collect();
     let id = crate::diagproblem::id_of(key);
-    let (Some(cause), Some(p), Ok(w)) = (of_id(d, project, &id), repo(d, project), d.world()) else {
+    let (Some(cause), Some(p), Ok(w)) = (of_id(d, project, &id), repo(d, project), d.world())
+    else {
         return false;
     };
-    let tasks: Vec<_> = fixed.iter().filter_map(|t| w.tasks.get(&TaskId(*t))).collect();
-    if tasks.is_empty() || tasks.iter().any(|t| !t.state.is_terminal() && t.state != State::Failed) {
+    let tasks: Vec<_> = fixed
+        .iter()
+        .filter_map(|t| w.tasks.get(&TaskId(*t)))
+        .collect();
+    if tasks.is_empty()
+        || tasks
+            .iter()
+            .any(|t| !t.state.is_terminal() && t.state != State::Failed)
+    {
         return false;
     }
     // The landing's merge of each fix that changed something.
@@ -101,7 +120,15 @@ pub fn unhelped(d: &Daemon, row: &DiagnosisRow) -> bool {
         .iter()
         .filter_map(|t| {
             let subject = format!("{}'", p.branch(TaskId(*t).0));
-            let args = ["log", "-n", "1", "--fixed-strings", "--grep", &subject, "--format=%H"];
+            let args = [
+                "log",
+                "-n",
+                "1",
+                "--fixed-strings",
+                "--grep",
+                &subject,
+                "--format=%H",
+            ];
             mason_landing::git::run(&p.path, &[&args[..], &[&p.base_ref()]].concat())
                 .ok()
                 .map(|s| s.trim().to_string())
@@ -114,10 +141,11 @@ pub fn unhelped(d: &Daemon, row: &DiagnosisRow) -> bool {
             .iter()
             .any(|t| t.landed == Some(LandedOutcome::ClosedNoChange));
     }
-    cause
-        .runs
-        .iter()
-        .any(|run| merges.iter().all(|m| crate::anc::is_ancestor(&p.path, m, run)))
+    cause.runs.iter().any(|run| {
+        merges
+            .iter()
+            .all(|m| crate::anc::is_ancestor(&p.path, m, run))
+    })
 }
 
 /// Rows stored under the old `base:<project>:<newest commit>` keys: a waiting or applied one whose
@@ -141,7 +169,9 @@ pub fn rekey_old_rows(d: &Daemon) {
         let (Some(cause), Some(p)) = (present(d, &project), repo(d, &project)) else {
             continue;
         };
-        let tip = crate::ci_watch::load(d, &project).card.map_or_else(String::new, |c| c.sha);
+        let tip = crate::ci_watch::load(d, &project)
+            .card
+            .map_or_else(String::new, |c| c.sha);
         if !crate::anc::is_ancestor(&p.path, &cause.sha, &old)
             || !crate::anc::is_ancestor(&p.path, &old, &tip)
         {
@@ -162,15 +192,26 @@ pub fn facts(d: &Daemon, project: &str, id: &str) -> String {
     let mut s = "\n# What is red\n".to_string();
     if c.full {
         let url = card.full.as_ref().map_or("", |f| f.url.as_str());
-        s.push_str(&format!("a full run of `{}` at {} {url}\n", c.jobs[0].0, c.sha));
+        s.push_str(&format!(
+            "a full run of `{}` at {} {url}\n",
+            c.jobs[0].0, c.sha
+        ));
     } else {
         let jobs: Vec<&str> = c.jobs.iter().map(|j| j.0.as_str()).collect();
-        s.push_str(&format!("push runs, jobs {}, red since {}\n", jobs.join(", "), c.sha));
+        s.push_str(&format!(
+            "push runs, jobs {}, red since {}\n",
+            jobs.join(", "),
+            c.sha
+        ));
     }
     s.push_str(&format!(
         "the newest push run ({}) is {}\n",
         card.sha,
-        if card.push_state.is_empty() { "unknown" } else { &card.push_state }
+        if card.push_state.is_empty() {
+            "unknown"
+        } else {
+            &card.push_state
+        }
     ));
     s
 }
@@ -188,11 +229,21 @@ pub fn earlier(d: &Daemon, key: &str) -> String {
             s.push_str(&format!("- #{}: ended with no verdict\n", r.id));
             continue;
         }
-        s.push_str(&format!("- #{} ({}): {}\n", r.id, r.status, a["summary"].as_str().unwrap_or("")));
+        s.push_str(&format!(
+            "- #{} ({}): {}\n",
+            r.id,
+            r.status,
+            a["summary"].as_str().unwrap_or("")
+        ));
         if let Some(o) = a["answered"]["option"].as_str() {
             s.push_str(&format!("  answered: {o}\n"));
         }
-        for t in a["fixed"].as_array().into_iter().flatten().filter_map(Value::as_u64) {
+        for t in a["fixed"]
+            .as_array()
+            .into_iter()
+            .flatten()
+            .filter_map(Value::as_u64)
+        {
             if let Some(t) = w.as_ref().and_then(|w| w.tasks.get(&TaskId(t))) {
                 s.push_str(&format!(
                     "  fix #{} ({}): {}\n",

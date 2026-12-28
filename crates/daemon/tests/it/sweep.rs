@@ -189,3 +189,134 @@ fn an_expired_override_is_deleted_and_files_no_bug() {
     assert_eq!(d.store.expired_switches(10).unwrap().len(), 0);
     assert_eq!(d.store.bugs().unwrap().len(), 0);
 }
+
+/// The hosts running now whose id starts with `prefix`.
+fn running_hosts(d: &mason_daemon::Daemon, prefix: &str) -> Vec<String> {
+    mason_step_host::registry::Registry::new(d.cfg.hosts_dir())
+        .scan()
+        .unwrap()
+        .into_iter()
+        .filter(|h| h.state == mason_step_host::registry::HostState::Running)
+        .map(|h| h.info.id)
+        .filter(|id| id.starts_with(prefix))
+        .collect()
+}
+
+/// `lw::CHECKS`, with every suite in a checkout named `checkout` waiting for `gate`.
+fn gated_checks(checkout: &str, gate: &std::path::Path) -> String {
+    lw::CHECKS.replacen(
+        "echo \"1..1\"\n",
+        &format!(
+            "case \"$(basename \"$PWD\")\" in {checkout}) {} ;; esac\necho \"1..1\"\n",
+            gate_loop(gate, "0.05")
+        ),
+        1,
+    )
+}
+
+/// Three passes, one more than the sweep needs to act, leave the one running host of `prefix`
+/// alone and file nothing about it. `prefix` names the gated suite's host (`...-u-`), not the
+/// build before it, which ends by itself.
+fn left_alone(d: &std::sync::Arc<mason_daemon::Daemon>, prefix: &str) {
+    wait_for("the run after the landing to start", 300, || {
+        !running_hosts(d, prefix).is_empty()
+    });
+    let before = running_hosts(d, prefix);
+    for pass in 1..=3 {
+        let filed = sweep_once(d);
+        assert!(
+            !filed.contains(&"orphan_host".to_string()),
+            "pass {pass}: {filed:?} {:?}",
+            d.store.bugs().unwrap()
+        );
+    }
+    assert_eq!(running_hosts(d, prefix), before);
+}
+
+#[test]
+fn a_post_land_run_of_a_landed_batch_is_left_alone() {
+    let gate = tempfile::tempdir().unwrap();
+    let go = gate.path().join("go");
+    let checks = gated_checks("scratch-post*", &go);
+    let w = lw::world_built(
+        "mode = \"direct\"\nwindow = \"1s\"\nmax_size = 4\nverify = \"after\"\n\
+         [[tier]]\nname = \"batch\"\nsuites = [\"integration\"]\n\
+         [[tier]]\nname = \"lint\"\nsuites = [\"lint\"]\n",
+        &[("checks.sh", checks.as_str())],
+    );
+    let _open = OpenOnDrop(go.clone());
+    let t = w.task("one", &[("x/one.txt", "1")]);
+    wait_for("it to land", 300, || w.landed(t));
+    let batch = w.d.store.batches(Some("scratch"), 50).unwrap()[0].id;
+    left_alone(&w.d, &format!("b{batch}-post-u-"));
+    std::fs::write(&go, "").unwrap();
+    wait_for("the run to be recorded", 300, || {
+        !w.d.store
+            .postland_runs(Some("scratch"), 0, u64::MAX)
+            .unwrap()
+            .is_empty()
+    });
+    let runs =
+        w.d.store
+            .postland_runs(Some("scratch"), 0, u64::MAX)
+            .unwrap();
+    assert_eq!(runs[0].outcome, "green", "{runs:?}");
+}
+
+#[test]
+fn an_untested_landings_check_is_left_alone() {
+    use mason_daemon::suites::{skip, OWED_TO_FULL_TEST};
+    let gate = tempfile::tempdir().unwrap();
+    let go = gate.path().join("go");
+    let checks = gated_checks("scratch-untested*", &go);
+    let w = lw::world_built(
+        "window = \"1s\"\nmax_size = 5\n[[tier]]\nname = \"batch\"\nsuites = [\"alpha\"]\n",
+        &[("checks.sh", checks.as_str())],
+    );
+    let _open = OpenOnDrop(go.clone());
+    let t = w.task_with("untested", &[("a/x.txt", "1")], |w, t| {
+        let why = format!("{OWED_TO_FULL_TEST}in a hurry");
+        skip(&w.d, t, "step:test", &why, "owner", false).unwrap();
+    });
+    wait_for("it to land", 300, || w.landed(t));
+    let batch = w.d.store.batches(Some("scratch"), 50).unwrap()[0].id;
+    left_alone(&w.d, &format!("b{batch}-untested-u-"));
+    std::fs::write(&go, "").unwrap();
+    wait_for("the check to be over", 300, || {
+        let note = w.d.store.batch(batch).unwrap().unwrap().note;
+        note.contains(mason_daemon::postland_untested::DONE)
+    });
+}
+
+#[test]
+fn a_host_of_a_finished_batch_with_no_run_in_progress_is_stopped() {
+    use mason_step_host::launcher::{spawn_host, SpawnOptions};
+    let s = Scratch::new("true", happy_script());
+    let d = s.start();
+    let batch = d.store.add_batch("scratch", "", 1).unwrap();
+    d.store
+        .set_batch(batch, "landed", "", "", "", "", true, 2)
+        .unwrap();
+    let id = format!("b{batch}-post-u-tests");
+    spawn_host(&SpawnOptions {
+        host_bin: d.cfg.host_bin.clone(),
+        root: d.cfg.hosts_dir(),
+        id: id.clone(),
+        cmd: vec!["sh".into(), "-c".into(), "sleep 300".into()],
+        cwd: None,
+        env: vec![],
+        clear_env: false,
+        stdin: None,
+        linger: std::time::Duration::from_secs(5),
+        heartbeat: d.cfg.heartbeat,
+    })
+    .unwrap();
+    wait_for("the host to run", 60, || !running_hosts(&d, &id).is_empty());
+    // A run of another batch is in progress; it covers only its own hosts.
+    let _other = d.after_landing.enter(&format!("b{batch}5-post"));
+    sweep_once(&d);
+    assert_eq!(sweep_once(&d), vec!["orphan_host"]);
+    wait_for("the host to be stopped", 60, || {
+        running_hosts(&d, &id).is_empty()
+    });
+}

@@ -134,7 +134,9 @@ fn the_flow_gate_reason_is_shown_in_resources() {
     assert_eq!(f["project"], "scratch");
     assert_eq!(f["waiting"], 1);
     assert!(
-        f["held"].as_str().is_some_and(|s| s.contains("flow limit 1")),
+        f["held"]
+            .as_str()
+            .is_some_and(|s| s.contains("flow limit 1")),
         "{f}"
     );
 }

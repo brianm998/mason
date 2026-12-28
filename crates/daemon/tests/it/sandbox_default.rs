@@ -77,13 +77,12 @@ fn a_sandboxed_agent_policy_fills_the_read_lists() {
     };
     assert_eq!(agent_policy(&cfg, &load("off"), &wt, &step), None);
     let p = agent_policy(&cfg, &load("on"), &wt, &step).expect("on");
-    for denied in [
-        &home.join(".ssh"),
-        &cfg.data_dir,
-        &cfg.config_dir,
-        &other,
-    ] {
-        assert!(p.deny_read.contains(denied), "{denied:?}: {:?}", p.deny_read);
+    for denied in [&home.join(".ssh"), &cfg.data_dir, &cfg.config_dir, &other] {
+        assert!(
+            p.deny_read.contains(denied),
+            "{denied:?}: {:?}",
+            p.deny_read
+        );
     }
     assert!(
         !p.deny_read.contains(&load("on").path),

@@ -42,16 +42,10 @@ fn a_base_check_slot_wait_is_not_a_silent_host() {
     let since = d.world().unwrap().waits[&t].since.0;
     let found = keys(since + 58 * MIN);
     assert!(!found.contains(&host), "{found:?}");
-    assert!(
-        !found.contains(&format!("stuck:task:{}", t.0)),
-        "{found:?}"
-    );
+    assert!(!found.contains(&format!("stuck:task:{}", t.0)), "{found:?}");
     let found = keys(since + 121 * MIN);
     assert!(!found.contains(&host), "{found:?}");
-    assert!(
-        found.contains(&format!("stuck:wait:{}", t.0)),
-        "{found:?}"
-    );
+    assert!(found.contains(&format!("stuck:wait:{}", t.0)), "{found:?}");
 }
 
 /// Queue a `mason run` of `t` for a test-suite slot, every one of them held. Returns the holder

@@ -206,8 +206,7 @@ pub(super) fn rehearse(f: &Fixture) -> Outcome {
     // An open task stays open: its explore step holds until the rehearsal ends.
     let gate = tempfile::tempdir().unwrap();
     let gate_file = gate.path().join("go");
-    let hold =
-        json!([{"sh": crate::support::gate_loop(&gate_file, "0.05")}]);
+    let hold = json!([{"sh": crate::support::gate_loop(&gate_file, "0.05")}]);
     let s = Scratch::new(
         "true",
         json!({"steps": {"release-setup": f.turns.clone(), "explore": [hold]}}),

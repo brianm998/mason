@@ -21,7 +21,8 @@ use std::sync::Mutex;
 use support::lw::*;
 use support::*;
 
-const CFG: &str = "window = \"1s\"\nmax_size = 1\n[[tier]]\nname = \"batch\"\nsuites = [\"alpha\"]\n";
+const CFG: &str =
+    "window = \"1s\"\nmax_size = 1\n[[tier]]\nname = \"batch\"\nsuites = [\"alpha\"]\n";
 const URL: &str = "https://github.com/o/r/actions/runs/";
 const TWO_TESTS: &str = r#"[{"workflow":"CI","job":"test (1)","group":"test",
     "signatures":["a::b","a::c","-p x --test it"]}]"#;
@@ -42,7 +43,13 @@ impl Source for Host {
         Ok(self.runs.lock().unwrap().clone())
     }
     fn jobs(&self, run: u64) -> Result<Vec<ActionsJob>, String> {
-        Ok(self.jobs.lock().unwrap().get(&run).cloned().unwrap_or_default())
+        Ok(self
+            .jobs
+            .lock()
+            .unwrap()
+            .get(&run)
+            .cloned()
+            .unwrap_or_default())
     }
     fn log_tail(&self, _job: u64) -> Option<String> {
         None
@@ -114,22 +121,23 @@ fn world_red(red: &str) -> T {
 fn world_red_files(red: &str, files: &[(&str, &str)]) -> T {
     let w = world_with(
         CFG,
-        &|_| "[ci]\nkind = \"command\"\ntrigger = \"true\"\nstatus = \"true\"\ncancel = \"true\"\npoll_s = 100000\ntimeout_s = 120\n".to_string(),
+        &|_| {
+            "[ci]\nkind = \"command\"\ntrigger = \"true\"\nstatus = \"true\"\ncancel = \"true\"\npoll_s = 100000\ntimeout_s = 120\n".to_string()
+        },
         files,
     );
     let (sha, _) = head(&w);
-    let id = w
-        .d
-        .store
-        .add_full_test(&FullTestRow {
-            project: "scratch".into(),
-            schedule: "full".into(),
-            commit: sha.clone(),
-            trigger: "nightly".into(),
-            started_ms: 1,
-            ..Default::default()
-        })
-        .unwrap();
+    let id =
+        w.d.store
+            .add_full_test(&FullTestRow {
+                project: "scratch".into(),
+                schedule: "full".into(),
+                commit: sha.clone(),
+                trigger: "nightly".into(),
+                started_ms: 1,
+                ..Default::default()
+            })
+            .unwrap();
     w.d.store
         .finish_full_test(id, 2, "red", &format!("{URL}1"))
         .unwrap();
@@ -220,7 +228,10 @@ fn the_card_counts_the_failures_that_are_left() {
     let c = t.card();
     let line = format!("Full run on {}: 1 of 2 failures left", T::short(&t.red));
     assert_eq!((c.state.as_str(), c.line.as_str()), ("red", line.as_str()));
-    assert_eq!((c.full_state.as_str(), c.url.as_str()), ("red", c.full_url.as_str()));
+    assert_eq!(
+        (c.full_state.as_str(), c.url.as_str()),
+        ("red", c.full_url.as_str())
+    );
     assert_eq!(c.full_line, "");
 }
 
@@ -230,7 +241,10 @@ fn the_card_is_not_red_when_every_failure_passed_later() {
     let (tip, tree) = t.land("one.txt");
     t.passes(&tree, &["a::b", "a::c"]);
     let c = t.card();
-    assert_eq!((c.state.as_str(), c.full_state.as_str()), ("green", "settled"));
+    assert_eq!(
+        (c.state.as_str(), c.full_state.as_str()),
+        ("green", "settled")
+    );
     assert_eq!(c.sha, tip);
     assert_eq!(
         c.full_line,
@@ -276,7 +290,8 @@ fn an_unchanged_store_is_not_asked_for_greens_again() {
 
 #[test]
 fn a_pass_on_a_commit_without_the_fix_settles_nothing() {
-    let t = world_red(r#"[{"workflow":"CI","job":"test (1)","group":"test","signatures":["a::b"]}]"#);
+    let t =
+        world_red(r#"[{"workflow":"CI","job":"test (1)","group":"test","signatures":["a::b"]}]"#);
     let (before_sha, before) = t.land("one.txt");
     t.passes(&before, &["a::b"]);
     // The fix is filed from the run, and lands after that commit.
@@ -297,16 +312,15 @@ fn a_pass_on_a_commit_without_the_fix_settles_nothing() {
     assert_eq!(c.state, "red", "{}", c.line);
     assert!(c.line.ends_with("1 of 1 failures left"), "{}", c.line);
     // No result on a commit with the fix: the test is given to the known-red rerun.
-    let held: Vec<Option<TaskId>> = t
-        .w
-        .d
-        .store
-        .ledger()
-        .unwrap()
-        .iter()
-        .filter(|r| r.test == "a::b")
-        .map(|r| r.fix_task.map(TaskId))
-        .collect();
+    let held: Vec<Option<TaskId>> =
+        t.w.d
+            .store
+            .ledger()
+            .unwrap()
+            .iter()
+            .filter(|r| r.test == "a::b")
+            .map(|r| r.fix_task.map(TaskId))
+            .collect();
     assert_eq!(held, [Some(fix)]);
     t.passes(&tree, &["a::b"]);
     let c = t.card();
@@ -339,11 +353,10 @@ fn a_job_that_names_no_test_is_settled_by_its_own_later_green() {
     let t = world_red(LINT);
     let (one, _) = t.land("one.txt");
     let other = t.push_run(&one);
-    t.host
-        .jobs
-        .lock()
-        .unwrap()
-        .insert(other, vec![job(20, "test (1)", "success"), job(21, "lint", "failure")]);
+    t.host.jobs.lock().unwrap().insert(
+        other,
+        vec![job(20, "test (1)", "success"), job(21, "lint", "failure")],
+    );
     let c = t.card();
     assert!(c.line.ends_with("1 of 1 failures left"), "{}", c.line);
     let (two, _) = t.land("two.txt");
@@ -354,7 +367,10 @@ fn a_job_that_names_no_test_is_settled_by_its_own_later_green() {
         .unwrap()
         .insert(green, vec![job(30, "lint", "success")]);
     let c = t.card();
-    assert_eq!((c.state.as_str(), c.full_state.as_str()), ("green", "settled"));
+    assert_eq!(
+        (c.state.as_str(), c.full_state.as_str()),
+        ("green", "settled")
+    );
 }
 
 #[test]
@@ -437,10 +453,8 @@ fn a_failure_with_no_fix_task_is_rerun_once_and_settles_the_run() {
     // No later commit: nothing to rerun on.
     assert_eq!(t.card().state, "red");
     let runs = t.w.s.root.path().join("runs");
-    t.w.s.push_files(
-        &[("runs.path", runs.to_str().unwrap())],
-        "count the runs",
-    );
+    t.w.s
+        .push_files(&[("runs.path", runs.to_str().unwrap())], "count the runs");
     let (tip, _) = head(&t.w);
     t.push_run(&tip);
     wait_for("the rerun to settle the run", 240, || {
@@ -475,6 +489,85 @@ fn a_failure_with_no_fix_task_that_fails_again_stays_red_with_a_fix_filed() {
     assert!(c.line.ends_with("1 of 1 failures left"), "{}", c.line);
 }
 
+/// A cargo test that failed in the job of the exit scripts, as one a failed script ran does.
+const IN_EXIT_JOB: &str = r#"[{"workflow":"CI","job":"exit-scripts (ubuntu-latest, 4)",
+    "group":"exit-scripts","signatures":["a::b"]}]"#;
+const CARGO: &str =
+    "#!/bin/sh\necho cargo >> \"$(cat runs.path)\"\necho \"1..1\"\necho \"ok 1 - a::b\"\n";
+const EXIT_RUNNER: &str =
+    "#!/bin/sh\necho exit >> \"$(cat runs.path)\"\necho \"1..1\"\necho \"ok 1 - s1\"\n";
+
+#[test]
+fn a_cargo_test_that_failed_in_an_exit_script_job_is_rerun_by_the_cargo_suite() {
+    let definition = format!(
+        "{}\n[suite.cargo-workspace]\ncommand = \"sh cargo.sh\"\nparser = \"tap\"\nmin_tests = 1\n\
+         level = \"unit\"\n\n[suite.exit-scripts]\nci_jobs = [\"exit-scripts (ubuntu-latest, *)\"]\n\
+         command = \"sh run-changed-exit-scripts.sh\"\nparser = \"tap\"\nmin_tests = 1\nlevel = \"unit\"\n",
+        def()
+    );
+    let dir = tempfile::tempdir().unwrap();
+    let runs = dir.path().join("runs");
+    let t = world_red_files(
+        IN_EXIT_JOB,
+        &[
+            (".mason/mason.toml", &definition),
+            ("cargo.sh", CARGO),
+            ("run-changed-exit-scripts.sh", EXIT_RUNNER),
+            ("runs.path", runs.to_str().unwrap()),
+        ],
+    );
+    t.land("one.txt");
+    wait_for("the rerun to settle the run", 240, || {
+        let c = t.card();
+        let ran = std::fs::read_to_string(&runs).unwrap_or_default();
+        assert!(!ran.contains("exit"), "the exit runner ran: {ran:?}");
+        c.full_state == "settled"
+    });
+    assert_eq!(std::fs::read_to_string(&runs).unwrap(), "cargo\n");
+}
+
+/// `alpha` for a rerun that is green and names `a::b` only where the tree holds `name.ab`; each
+/// run adds a line to the file `runs.path` names.
+const NAMES_LATER: &str = r#"#!/bin/sh
+echo run >> "$(cat runs.path)"
+echo "1..1"
+if [ -f name.ab ]; then echo "ok 1 - a::b"; else echo "ok 1 - a::z"; fi
+"#;
+
+#[test]
+fn a_green_rerun_that_does_not_name_the_test_is_made_again() {
+    let dir = tempfile::tempdir().unwrap();
+    let runs = dir.path().join("runs");
+    let t = world_red_files(
+        ONE_TEST,
+        &[
+            ("checks.sh", NAMES_LATER),
+            ("runs.path", runs.to_str().unwrap()),
+        ],
+    );
+    t.land("one.txt");
+    assert_eq!(t.card().state, "red");
+    let ran = || std::fs::read_to_string(&runs).unwrap_or_default();
+    wait_for("the first rerun", 240, || !ran().is_empty());
+    t.land("name.ab");
+    // Each look is minutes after the last, so the try after an unanswered one comes due.
+    wait_for("a second rerun to settle the run", 240, || {
+        if t.card().full_state == "settled" {
+            return true;
+        }
+        let text = t.w.d.store.ci_watch_state("scratch").unwrap().unwrap();
+        let state: serde_json::Value = serde_json::from_str(&text).unwrap();
+        let asked = &state["settled"]["asked"];
+        assert_eq!(
+            *asked,
+            serde_json::json!([]),
+            "answered by a run without it"
+        );
+        false
+    });
+    assert_eq!(ran(), "run\nrun\n");
+}
+
 /// File the fix of `a::b` from the full run and wait for it to land.
 fn land_fix(t: &T) -> TaskId {
     let fix = t.w.task_with("a::b fails", &[("x/fix.txt", "1")], |w, id| {
@@ -506,7 +599,10 @@ fn no_greens(t: &T) -> bool {
         .map(String::from)
         .collect();
     let store = &t.w.d.store;
-    store.green_rows_of("scratch", &names, &trees).unwrap().is_empty()
+    store
+        .green_rows_of("scratch", &names, &trees)
+        .unwrap()
+        .is_empty()
 }
 
 #[test]
@@ -535,7 +631,8 @@ fn a_rerun_that_passed_before_a_restart_still_clears_the_card() {
 }
 
 /// `alpha` for a rerun that answers nothing of `a::b`: skipped, so not run.
-const SKIPPED: &str = "#!/bin/sh\necho \"1..2\"\necho \"ok 1 - a::b # SKIP\"\necho \"ok 2 - a::z\"\n";
+const SKIPPED: &str =
+    "#!/bin/sh\necho \"1..2\"\necho \"ok 1 - a::b # SKIP\"\necho \"ok 2 - a::z\"\n";
 
 #[test]
 fn an_entry_that_leaves_the_ledger_without_a_pass_clears_nothing() {
@@ -547,7 +644,10 @@ fn an_entry_that_leaves_the_ledger_without_a_pass_clears_nothing() {
     });
     // Removed by hand, as an owner or an expiry would.
     let row = entry(&t).expect("a test that did not run stays in the ledger");
-    t.w.d.store.remove_quarantine(&row.suite, &row.test).unwrap();
+    t.w.d
+        .store
+        .remove_quarantine(&row.suite, &row.test)
+        .unwrap();
     let c = t.card();
     assert_eq!(c.state, "red", "{}", c.line);
     assert!(c.line.ends_with("1 of 1 failures left"), "{}", c.line);
@@ -694,7 +794,10 @@ fn a_rerun_that_passed_on_a_commit_without_the_fix_clears_nothing() {
             now + mason_store::KNOWN_RED_TTL_MS,
         )
         .unwrap();
-    t.w.d.store.ledger_set_fix("alpha", "a::b", other.0).unwrap();
+    t.w.d
+        .store
+        .ledger_set_fix("alpha", "a::b", other.0)
+        .unwrap();
     mason_daemon::suites::resume_owed_reruns(&t.w.d);
     wait_for("the rerun to lift the entry", 240, || entry(&t).is_none());
     let kept = t.w.d.store.meta("ledger_passes:scratch").unwrap().unwrap();
@@ -762,7 +865,13 @@ fn a_script_passed_before_an_exit_rerun_ran_out_of_time_is_kept() {
         t.w.d.store.ledger_set_fix("alpha", test, fix.0).unwrap();
     }
     let report = mason_daemon::suites::ledger_run(&t.w.d, fix).unwrap();
-    assert!(report.contains("not run (out of time), continuing"), "{report}");
+    assert!(
+        report.contains("not run (out of time), continuing"),
+        "{report}"
+    );
     let kept = t.w.d.store.meta("ledger_passes:scratch").unwrap().unwrap();
-    assert!(kept.contains("\"s1\"") && !kept.contains("\"s2\""), "{kept}");
+    assert!(
+        kept.contains("\"s1\"") && !kept.contains("\"s2\""),
+        "{kept}"
+    );
 }
