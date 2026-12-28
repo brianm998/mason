@@ -2058,6 +2058,14 @@ fn rank_of(p: Priority, task: TaskId) -> u64 {
     p * 1_000_000_000 + task.0
 }
 
+/// A waiting task's rank by its priority in `world`: the lower, the nearer the front.
+fn rank_in(world: Option<&mason_engine::World>, task: TaskId) -> u64 {
+    let priority = world
+        .and_then(|x| x.tasks.get(&task).map(|t| t.priority))
+        .unwrap_or(Priority::Normal);
+    rank_of(priority, task)
+}
+
 /// A waiting task as the planner sees it. Its rank comes from the task's priority as it is now,
 /// not as it was when the task joined the queue, so a change applies to the next plan.
 fn candidate(
@@ -2068,9 +2076,6 @@ fn candidate(
     w: &Wait,
 ) -> Candidate {
     let (d, pid) = (reads.d, reads.pid);
-    let priority = world
-        .and_then(|x| x.tasks.get(&w.task).map(|t| t.priority))
-        .unwrap_or(Priority::Normal);
     // Read before the literal: its guard would live to the end of the statement, and
     // `difficult_of` takes the same lock (a self-deadlock).
     let passed_over = d
@@ -2082,7 +2087,7 @@ fn candidate(
         .unwrap_or(0);
     Candidate {
         id: w.task.0,
-        rank: rank_of(priority, w.task),
+        rank: rank_in(world, w.task),
         ready_at: w.ready_at,
         footprint: w.footprint.clone(),
         apart_from: apart_of(d, pid, w.task.0),
@@ -6782,7 +6787,8 @@ fn start_solo_group(
     let mut members: Vec<Wait> = vec![];
     let mut left_out = false;
     let mut over: Vec<TaskId> = vec![];
-    solos.sort_by_key(|w| (w.rank, w.task.0));
+    let world = d.world().ok();
+    solos.sort_by_key(|w| rank_in(world.as_deref(), w.task));
     for w in solos {
         if cfg.solo_max_size > 0 && members.len() >= cfg.solo_max_size {
             over.push(w.task);
