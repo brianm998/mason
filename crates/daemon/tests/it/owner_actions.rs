@@ -15,7 +15,7 @@ use std::sync::{Arc, Mutex};
 pub(crate) struct Fake {
     pub(crate) secrets: Vec<String>,
     /// The status every list answers with (200 lists the names).
-    status: u16,
+    pub(crate) status: u16,
     pub(crate) seen: Vec<String>,
 }
 
