@@ -13,7 +13,9 @@ use mason_testing::{ParserKind, Suite, When};
 use std::path::Path;
 
 fn root(rel: &str) -> String {
-    let p = Path::new(env!("CARGO_MANIFEST_DIR")).join("../..").join(rel);
+    let p = Path::new(env!("CARGO_MANIFEST_DIR"))
+        .join("../..")
+        .join(rel);
     std::fs::read_to_string(p).unwrap()
 }
 
@@ -73,7 +75,10 @@ fn the_test_step_does_not_run_windows_check() {
     assert!(d.testing.suite("windows-check").is_some());
     // Landing's clients tier still runs it, once per batch.
     let l = root(".mason/landing.toml");
-    let clients = l.split("[[tier]]").find(|t| t.contains("name   = \"clients\"")).unwrap();
+    let clients = l
+        .split("[[tier]]")
+        .find(|t| t.contains("name   = \"clients\""))
+        .unwrap();
     assert!(clients.contains("\"windows-check\""));
     // The lint command honours the skip variables the daemon sets.
     let lint = d.testing.suite("lint").unwrap();
@@ -106,12 +111,21 @@ fn a_batch_with_no_rust_runs_no_cargo_lint() {
     let dir = tempfile::tempdir().unwrap();
     let st = Store::open(dir.path().join("mason.db")).unwrap();
     let def = def();
-    let docs = vec!["docs/stages/s1.md".to_string(), "scripts/exit/s1.sh".to_string()];
+    let docs = vec![
+        "docs/stages/s1.md".to_string(),
+        "scripts/exit/s1.sh".to_string(),
+    ];
     let c = lint_credit(&st, "p", &def, "T", &docs);
-    assert_eq!(names(&c), [LINT_SKIP_FMT, LINT_SKIP_CLIPPY, LINT_SKIP_CONFORMANCE]);
+    assert_eq!(
+        names(&c),
+        [LINT_SKIP_FMT, LINT_SKIP_CLIPPY, LINT_SKIP_CONFORMANCE]
+    );
     // A client file keeps the conformance run, a manifest keeps all of them.
     let clients = vec!["clients/features.toml".to_string()];
-    assert_eq!(names(&lint_credit(&st, "p", &def, "T", &clients)), [LINT_SKIP_FMT, LINT_SKIP_CLIPPY]);
+    assert_eq!(
+        names(&lint_credit(&st, "p", &def, "T", &clients)),
+        [LINT_SKIP_FMT, LINT_SKIP_CLIPPY]
+    );
     let manifest = vec!["Cargo.lock".to_string()];
     assert!(lint_credit(&st, "p", &def, "T", &manifest).env.is_empty());
     // No known files: nothing is assumed.

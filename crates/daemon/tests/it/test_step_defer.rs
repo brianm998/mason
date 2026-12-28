@@ -42,24 +42,59 @@ fn an_overloaded_test_step_runs_only_direct_tests() {
         b.split(extras())
     };
     // Quiet: every pick runs.
-    let (e, why) = under_load(eff.clone(), &flow(), &Load { runners_waiting: 3, tasks_waiting: 9 });
+    let (e, why) = under_load(
+        eff.clone(),
+        &flow(),
+        &Load {
+            runners_waiting: 3,
+            tasks_waiting: 9,
+        },
+    );
     assert!(why.is_none());
     assert_eq!(split(&e).0.len(), 3);
     // Over the runner level: none of the indirect picks runs, whatever they cost.
-    let (e, why) = under_load(eff.clone(), &flow(), &Load { runners_waiting: 4, tasks_waiting: 0 });
+    let (e, why) = under_load(
+        eff.clone(),
+        &flow(),
+        &Load {
+            runners_waiting: 4,
+            tasks_waiting: 0,
+        },
+    );
     assert!(why.unwrap().contains("wait for runners"));
     assert!(e.owed);
     let (run, wait) = split(&e);
     assert!(run.is_empty() && wait.len() == 3);
     // Over the task level does the same; level 0 is off.
-    assert!(overload(&flow(), &Load { runners_waiting: 0, tasks_waiting: 10 }).is_some());
-    assert!(overload(&FlowCfg::default(), &Load { runners_waiting: 99, tasks_waiting: 99 }).is_none());
+    assert!(overload(
+        &flow(),
+        &Load {
+            runners_waiting: 0,
+            tasks_waiting: 10
+        }
+    )
+    .is_some());
+    assert!(overload(
+        &FlowCfg::default(),
+        &Load {
+            runners_waiting: 99,
+            tasks_waiting: 99
+        }
+    )
+    .is_none());
     // The brake that runs every pick is not overridden.
     let braked = Effective {
         braked: Some("no backstop".into()),
         ..Default::default()
     };
-    let (e, why) = under_load(braked, &flow(), &Load { runners_waiting: 9, tasks_waiting: 99 });
+    let (e, why) = under_load(
+        braked,
+        &flow(),
+        &Load {
+            runners_waiting: 9,
+            tasks_waiting: 99,
+        },
+    );
     assert!(why.is_none() && e.limit.is_none());
 }
 
@@ -69,12 +104,25 @@ fn the_deferred_tests_are_recorded_as_an_owed_list() {
     s.write_project("scratch", "true", "");
     let d = s.start_with(|_| {});
     let names = vec!["it::a".to_string(), "it::b".to_string()];
-    let id = owe_deferred_why(&d, "scratch", 7, &names, None, Some("5 requests wait for runners, level 4"), 5).unwrap();
+    let id = owe_deferred_why(
+        &d,
+        "scratch",
+        7,
+        &names,
+        None,
+        Some("5 requests wait for runners, level 4"),
+        5,
+    )
+    .unwrap();
     let open = d.store.debts(Some(7), true).unwrap();
     assert_eq!(open.len(), 1);
     assert_eq!(open[0].id, id);
     assert!(open[0].scope.starts_with(LIST_SCOPE) && open[0].deferred);
-    assert!(open[0].reason.contains("pipeline load"), "{}", open[0].reason);
+    assert!(
+        open[0].reason.contains("pipeline load"),
+        "{}",
+        open[0].reason
+    );
     assert_eq!(names_of(&d, 7), names);
 }
 
@@ -101,14 +149,13 @@ fn a_deferred_task_batches_with_other_untested_tasks() {
     for t in [a, b, c] {
         wait_state(&w.d, t, State::Landed, 300);
     }
-    let sets: Vec<Vec<String>> = w
-        .d
-        .store
-        .batches(Some("scratch"), 50)
-        .unwrap()
-        .into_iter()
-        .map(|b| b.tasks.split(',').map(str::to_string).collect())
-        .collect();
+    let sets: Vec<Vec<String>> =
+        w.d.store
+            .batches(Some("scratch"), 50)
+            .unwrap()
+            .into_iter()
+            .map(|b| b.tasks.split(',').map(str::to_string).collect())
+            .collect();
     let together = |x: TaskId, y: TaskId| {
         let (x, y) = (x.0.to_string(), y.0.to_string());
         sets.iter().any(|s| s.contains(&x) && s.contains(&y))

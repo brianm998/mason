@@ -128,7 +128,8 @@ pub(crate) fn run_session(
     };
     let _slot = side.2.and_then(|t| {
         let needs = crate::sched::needs_of(&std::collections::BTreeMap::new(), Some(&p.account));
-        let rank = mason_scheduler::Rank::new(false, 0, 3, crate::daemon::now_ms(), t, false).debt();
+        let rank =
+            mason_scheduler::Rank::new(false, 0, 3, crate::daemon::now_ms(), t, false).debt();
         d.broker
             .acquire(
                 TaskId(t),
@@ -169,8 +170,8 @@ pub(crate) fn run_session(
     };
     spec.deadline = Some(deadline);
     spec.run_key = Some(key.clone());
-    let mut tracker = live
-        .map(|(k, kind)| crate::fixvisible::Tracker::start(&d.cfg.data_dir, &k, &kind, &key));
+    let mut tracker =
+        live.map(|(k, kind)| crate::fixvisible::Tracker::start(&d.cfg.data_dir, &k, &kind, &key));
     let mut h = match adapter.start(spec) {
         Ok(h) => h,
         Err(e) => {
@@ -186,7 +187,17 @@ pub(crate) fn run_session(
     let mut text = Vec::new();
     let cancel = h.canceller();
     let end = supervise(stop, cancel, STOP_POLL, || {
-        drive(d, p, &mut *h, &mut tracker, &mut text, &mut tokens, &sess, &key, started)
+        drive(
+            d,
+            p,
+            &mut *h,
+            &mut tracker,
+            &mut text,
+            &mut tokens,
+            &sess,
+            &key,
+            started,
+        )
     });
     if let Some(t) = tracker {
         t.finish();
@@ -260,7 +271,8 @@ fn drive(
             AgentEvent::Tokens(t) => {
                 tokens.input = Some(tokens.input.unwrap_or(0) + t.input.unwrap_or(0));
                 tokens.output = Some(tokens.output.unwrap_or(0) + t.output.unwrap_or(0));
-                tokens.cache_read = Some(tokens.cache_read.unwrap_or(0) + t.cache_read.unwrap_or(0));
+                tokens.cache_read =
+                    Some(tokens.cache_read.unwrap_or(0) + t.cache_read.unwrap_or(0));
                 tokens.cache_create =
                     Some(tokens.cache_create.unwrap_or(0) + t.cache_create.unwrap_or(0));
                 tokens.cost_usd = t.cost_usd.map(|c| tokens.cost_usd.unwrap_or(0.0) + c);
@@ -397,7 +409,9 @@ mod stop_tests {
         assert_eq!(end, End::Done);
         // A stop function that never answers leaves the end alone too.
         let never = || None;
-        let end = supervise(Some(&never), cancel, Duration::from_millis(1), || End::TimedOut);
+        let end = supervise(Some(&never), cancel, Duration::from_millis(1), || {
+            End::TimedOut
+        });
         assert_eq!(end, End::TimedOut);
         assert!(!cancelled.load(Ordering::SeqCst));
     }

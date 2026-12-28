@@ -2299,7 +2299,11 @@ mod tests {
         }
         // Jobs already on a node are still found after an update.
         for id in id_table() {
-            assert_eq!(NodeJobId::for_run(&id).as_str(), old_node_job_id(&id), "{id:?}");
+            assert_eq!(
+                NodeJobId::for_run(&id).as_str(),
+                old_node_job_id(&id),
+                "{id:?}"
+            );
         }
     }
     use super::*;

@@ -304,11 +304,7 @@ impl CoverageMap {
 
     /// The tests of `bin` that started a binary of any package in `pkgs` (`exec:<pkg>/<bin>`
     /// reads).
-    pub fn tests_executing<'a>(
-        &'a self,
-        bin: &'a str,
-        pkgs: &BTreeSet<&str>,
-    ) -> BTreeSet<&'a str> {
+    pub fn tests_executing<'a>(&'a self, bin: &'a str, pkgs: &BTreeSet<&str>) -> BTreeSet<&'a str> {
         let ids: BTreeSet<u32> = self
             .syms
             .iter()
@@ -983,8 +979,8 @@ pub fn covered_functions(
 ) -> Result<(BTreeSet<String>, BTreeSet<String>), String> {
     let mut fns = BTreeSet::new();
     let mut files = BTreeSet::new();
-    let v: serde_json::Value = serde_json::from_str(json)
-        .map_err(|e| format!("cannot read the llvm-cov export: {e}"))?;
+    let v: serde_json::Value =
+        serde_json::from_str(json).map_err(|e| format!("cannot read the llvm-cov export: {e}"))?;
     let data = v["data"].as_array().ok_or("llvm-cov export: no `data`")?;
     for d in data {
         let functions = d["functions"]
@@ -1486,9 +1482,7 @@ fn watch_room(
             ));
         }
         // Ends at once when the last worker does.
-        if done.recv_timeout(std::time::Duration::from_secs(1))
-            != Err(RecvTimeoutError::Timeout)
-        {
+        if done.recv_timeout(std::time::Duration::from_secs(1)) != Err(RecvTimeoutError::Timeout) {
             return;
         }
     }
@@ -2132,7 +2126,8 @@ pub fn run_job(j: &Job) -> Result<CoverageMap, JobError> {
         let reads = if strace {
             std::fs::read_to_string(dir.join("strace.txt"))
                 .map(|t| {
-                    let mut r = reads_from_strace(&t, &root, cwd, &tracked, &dirs, &ignored_pids(&t));
+                    let mut r =
+                        reads_from_strace(&t, &root, cwd, &tracked, &dirs, &ignored_pids(&t));
                     r.extend(execs_from_strace(&t, &exec_names));
                     r
                 })
@@ -2655,13 +2650,7 @@ pub fn make_remote(
         return Ok(None);
     }
     clear_results(&site.cwd);
-    let out = match rm::execute_sharded(
-        site,
-        &spec,
-        log_dir,
-        stop,
-        grant,
-    ) {
+    let out = match rm::execute_sharded(site, &spec, log_dir, stop, grant) {
         Ok(o) => o,
         Err(rm::Fail::Environmental(e)) | Err(rm::Fail::Error(e)) => return Err(e),
     };
@@ -3074,7 +3063,9 @@ pub fn forget_lost_run(dir: &Path, left: u64) -> bool {
     }
     st.out_since = 0;
     save_state(dir, &st);
-    tracing::info!("coverage map: the run an earlier daemon was making ended with it; a new one may start");
+    tracing::info!(
+        "coverage map: the run an earlier daemon was making ended with it; a new one may start"
+    );
     true
 }
 
@@ -3577,7 +3568,8 @@ pub fn pass_in(d: &std::sync::Arc<crate::daemon::Daemon>, dir: PathBuf) {
         let lease = CloseLease { d, id };
         // Maintenance class (#3121): behind test and develop work until it has waited
         // [`MAP_PROMOTE_AFTER_S`]. One `gha` unit is also guaranteed to it at once.
-        d.broker.lease_set_class(id, mason_scheduler::Class::Maintenance);
+        d.broker
+            .lease_set_class(id, mason_scheduler::Class::Maintenance);
         let granted = await_runners(d, id, &dir, "coverage map", units);
         // The base may have moved, and the map changed, while this waited.
         let (mut old, mut changed_src, mut shards) = (old, changed_src, shards);
@@ -3724,14 +3716,19 @@ pub fn remote_dir() -> Option<PathBuf> {
 /// not collected and not cancelled. The id names the commit by its first 12 characters, which
 /// `repo` expands. `None` when no run is out, or its commit is not known here.
 pub fn adoptable_tip(repo: &Path, records: &Path) -> Option<String> {
-    let id = crate::remote::live_run_ids(records, "covmap-").into_iter().next()?;
+    let id = crate::remote::live_run_ids(records, "covmap-")
+        .into_iter()
+        .next()?;
     let short = id.strip_prefix("covmap-")?;
     if short.is_empty() || !short.chars().all(|c| c.is_ascii_hexdigit()) {
         return None;
     }
-    mason_landing::git::run(repo, &["rev-parse", "--verify", &format!("{short}^{{commit}}")])
-        .ok()
-        .map(|t| t.trim().to_string())
+    mason_landing::git::run(
+        repo,
+        &["rev-parse", "--verify", &format!("{short}^{{commit}}")],
+    )
+    .ok()
+    .map(|t| t.trim().to_string())
 }
 
 /// How many of the older map's tests no longer hold at `tip` (their functions or files changed):
@@ -3807,10 +3804,7 @@ fn keep_prior_on_disk(dir: &Path, repo: &Path, new: &mut CoverageMap) {
         return;
     };
     let tip = new.commit.clone();
-    let files: BTreeSet<String> = prior
-        .fn_keys()
-        .map(|k| key_file(k).to_string())
-        .collect();
+    let files: BTreeSet<String> = prior.fn_keys().map(|k| key_file(k).to_string()).collect();
     let batch = git::texts_at(repo, &tip, &files.into_iter().collect::<Vec<_>>());
     let changed = diff.lines().map(String::from).collect();
     keep_prior(new, &prior, &changed, &|p| match batch.get(p) {
@@ -3961,7 +3955,10 @@ fn make_away(
                     project,
                     &dir.join("remote"),
                     REMOTE_LIMIT,
-                    &|| d.is_shutting_down().then_some(crate::remote::StopWhy::Detached),
+                    &|| {
+                        d.is_shutting_down()
+                            .then_some(crate::remote::StopWhy::Detached)
+                    },
                     &map_grant(want.shards),
                 )
             }
@@ -4215,12 +4212,7 @@ mod tests {
                     }),
                 )
             };
-            let granted = |id| {
-                matches!(
-                    b.lease_poll(id),
-                    crate::sched::LeaseState::Granted { .. }
-                )
-            };
+            let granted = |id| matches!(b.lease_poll(id), crate::sched::LeaseState::Granted { .. });
             let holders: Vec<u64> = (0..units).map(task).collect();
             assert!(holders.iter().all(|h| granted(*h)));
             let map = b.lease_open_as(
@@ -4237,7 +4229,15 @@ mod tests {
             let early = task(10);
             let mut promoted = false;
             let mut poll = |now| {
-                poll_runners(&b, map, dir.path(), "coverage map", units, now, &mut promoted)
+                poll_runners(
+                    &b,
+                    map,
+                    dir.path(),
+                    "coverage map",
+                    units,
+                    now,
+                    &mut promoted,
+                )
             };
             assert_eq!(poll(1000), RunnerWait::Waiting);
             assert_eq!(poll(1000 + MAP_PROMOTE_AFTER_S - 1), RunnerWait::Waiting);
@@ -4254,7 +4254,11 @@ mod tests {
             // Nothing held is taken away; the next unit that frees is the map's.
             assert!(granted(early));
             b.lease_close(early);
-            assert_eq!(poll(1000 + MAP_PROMOTE_AFTER_S), RunnerWait::Granted, "{pool}");
+            assert_eq!(
+                poll(1000 + MAP_PROMOTE_AFTER_S),
+                RunnerWait::Granted,
+                "{pool}"
+            );
             assert!(!granted(late), "{pool}");
         }
     }
@@ -4627,7 +4631,8 @@ mod tests {
             execs_from_strace(out, &exes),
             set(&["exec:mason-cli/mason"])
         );
-        let failed = "124 execve(\"/w/target/covmap/debug/mason\", [], 0x1) = -1 ENOENT (No such file)\n";
+        let failed =
+            "124 execve(\"/w/target/covmap/debug/mason\", [], 0x1) = -1 ENOENT (No such file)\n";
         assert_eq!(
             execs_from_strace(failed, &exes),
             set(&["exec:mason-cli/mason"])
@@ -5592,7 +5597,10 @@ mod tests {
         );
         assert_eq!(spec.results_file.as_deref(), Some(RESULTS_GLOB));
         assert_eq!((spec.shards, spec.shard_lists.len()), (4, 4));
-        assert!(spec.keep_delivered, "a lost shard does not lose the delivered ones");
+        assert!(
+            spec.keep_delivered,
+            "a lost shard does not lose the delivered ones"
+        );
         assert_eq!(results_name(3), "covmap-shard-3.kv");
         // A node runs the whole of it.
         let node = covmap_spec(&want, "p", std::time::Duration::from_secs(60), "node");

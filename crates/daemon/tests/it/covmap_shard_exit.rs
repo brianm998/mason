@@ -176,7 +176,10 @@ fn the_job_ends_by_itself_and_leaves_no_child_a_test_moved_to_its_own_session() 
     let text = std::fs::read_to_string(wt.join("covmap-shard-1.kv")).unwrap();
     let map = CoverageMap::decode(&text).unwrap();
     assert!(map.test_count() >= 2, "{}", map.test_count());
-    assert!(wait_gone(child_pid(&wt)), "the test's child is still running");
+    assert!(
+        wait_gone(child_pid(&wt)),
+        "the test's child is still running"
+    );
 }
 
 #[test]

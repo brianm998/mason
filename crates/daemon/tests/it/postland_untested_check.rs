@@ -12,7 +12,8 @@ use mason_daemon::suites::{skip, OWED_TO_FULL_TEST};
 use support::lw::*;
 use support::*;
 
-const TOML: &str = "window = \"1s\"\nmax_size = 5\n[[tier]]\nname = \"batch\"\nsuites = [\"alpha\"]\n";
+const TOML: &str =
+    "window = \"1s\"\nmax_size = 5\n[[tier]]\nname = \"batch\"\nsuites = [\"alpha\"]\n";
 
 /// Each run notes `<suite> <head> <checkout>` in the file `log.path` names, when the tree has
 /// one. `alpha` also reports the tests of the marker files in the tree; `old.red` is red in the
@@ -80,7 +81,10 @@ fn a_skipped_landing_runs_its_own_tests_on_the_new_tip() {
         &[("a/x.txt", "1"), ("a/log.path", &log.to_string_lossy())],
     );
     let (head, note) = checked(&w, t);
-    assert!(note.contains(mason_daemon::postland_untested::QUEUED), "{note}");
+    assert!(
+        note.contains(mason_daemon::postland_untested::QUEUED),
+        "{note}"
+    );
     let runs = std::fs::read_to_string(&log).unwrap_or_default();
     let want = format!("alpha {head} scratch-untested");
     assert!(runs.lines().any(|l| l == want), "{want} not in {runs}");

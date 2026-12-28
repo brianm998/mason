@@ -27,7 +27,9 @@ fn held(phase: &str) -> (W, u64, std::path::PathBuf) {
     w.s.push_files(&[("checks.sh", &script)], "blocking suite");
     w.task("one", &[("x/one.txt", "1")]);
     let p = w.d.project_id_by_name("scratch").unwrap();
-    wait_for("a batch to run", 90, || w.d.landing().running_batches(p) == 1);
+    wait_for("a batch to run", 90, || {
+        w.d.landing().running_batches(p) == 1
+    });
     // The batch counts as running before its row is written, and the coordinator rewrites the
     // row's round and phase as it starts: wait until it sits in its first verification, where
     // the blocking suite holds it and nothing writes the row again.

@@ -261,9 +261,12 @@ fn a_branch_that_adds_conflict_markers_goes_back_before_it_joins_a_batch() {
     let bad = w.task("a merge left its markers", &[("x/m.txt", &conflicted())]);
     let fine = w.task("clean", &[("y/c.txt", "1")]);
     // One bound for both outcomes: the order they finish in under load does not matter.
-    if let Err(e) = try_wait_for_exact("the clean task to land and the other to go back", 900, 50, || {
-        w.landed(fine) && w.sent_back(bad).is_some()
-    }) {
+    if let Err(e) = try_wait_for_exact(
+        "the clean task to land and the other to go back",
+        900,
+        50,
+        || w.landed(fine) && w.sent_back(bad).is_some(),
+    ) {
         panic!(
             "{e}\nmarker task: {}\nclean task: {}\nmarker sent back: {:?}\nclean sent back: {:?}\nbatches: {:?}\nfast-tier logs:\n{}",
             describe_task(&w.d, bad),
@@ -406,8 +409,7 @@ fn a_floor_set_to_github_goes_there() {
     // Other calls (the task's own run, a poll of the queued runs) may reach the stub first, so
     // wait only for a recorded request that names the floor's run, not for any connection.
     let floor_seen = || reqs.lock().unwrap().iter().any(|r| r.contains("-floor-"));
-    if support::try_wait_for_exact("a request naming the floor's run", 120, 50, floor_seen)
-        .is_err()
+    if support::try_wait_for_exact("a request naming the floor's run", 120, 50, floor_seen).is_err()
     {
         let all = reqs.lock().unwrap().clone();
         panic!(

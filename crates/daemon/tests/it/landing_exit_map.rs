@@ -68,7 +68,11 @@ fn select_for(m: &ExitMap) -> Selection {
 
 /// What the tier's list is for a batch with own script `s20` and a map made at `made_at`, read at
 /// `NOW` as the daemon reads it.
-fn list(map: Option<ExitMap>, cargo_only: &[&str], budget: u64) -> (Vec<String>, exitcov::LandingPicks) {
+fn list(
+    map: Option<ExitMap>,
+    cargo_only: &[&str],
+    budget: u64,
+) -> (Vec<String>, exitcov::LandingPicks) {
     let own = vec![p("s20")];
     let w: BTreeMap<String, u64> = ["s10", "s11", "s12", "s13", "s20"]
         .iter()
@@ -131,6 +135,8 @@ fn cargo_credited_script_is_not_added() {
     let (l, picks) = list(Some(m), &["s11"], exitcov::LANDING_BUDGET_S);
     assert_eq!(l, vec![p("s10"), p("s20")]);
     assert!(picks.left.is_empty());
-    assert!(exitcov::is_cargo_only("#!/bin/bash\n# mason: cargo-only\ncargo test -q\n"));
+    assert!(exitcov::is_cargo_only(
+        "#!/bin/bash\n# mason: cargo-only\ncargo test -q\n"
+    ));
     assert!(!exitcov::is_cargo_only("#!/bin/bash\ncargo test -q\n"));
 }

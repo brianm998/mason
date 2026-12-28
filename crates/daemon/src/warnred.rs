@@ -190,7 +190,9 @@ pub(crate) fn ci_job_warned_once(
 pub(crate) fn warned_in(r: &crate::suites::OverRun) -> BTreeMap<String, Vec<String>> {
     let mut out: BTreeMap<String, Vec<String>> = BTreeMap::new();
     for red in r.test_report.reds.iter().filter(|t| t.outcome == "warned") {
-        out.entry(red.suite.clone()).or_default().push(red.name.clone());
+        out.entry(red.suite.clone())
+            .or_default()
+            .push(red.name.clone());
     }
     out
 }
@@ -217,7 +219,9 @@ mod tests {
         }
         let timed_out = RED.replace("--lib`", "--lib` (exit status 124)");
         assert!(!only_named_failures(&timed_out));
-        assert!(only_named_failures(&RED.replace("--lib`", "--lib` (exit status 101)")));
+        assert!(only_named_failures(
+            &RED.replace("--lib`", "--lib` (exit status 101)")
+        ));
     }
 
     #[test]

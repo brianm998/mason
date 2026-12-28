@@ -1454,10 +1454,13 @@ fn batch_waits_of(
 ) -> Vec<(String, String)> {
     let mut out = vec![];
     for r in &snap.waiting {
-        let is_batch = r.label.split(|c: char| c.is_whitespace() || c == '`').any(|w| {
-            w.strip_prefix('b')
-                .is_some_and(|x| x.starts_with(|c: char| c.is_ascii_digit()) && x.contains('-'))
-        });
+        let is_batch = r
+            .label
+            .split(|c: char| c.is_whitespace() || c == '`')
+            .any(|w| {
+                w.strip_prefix('b')
+                    .is_some_and(|x| x.starts_with(|c: char| c.is_ascii_digit()) && x.contains('-'))
+            });
         let Some(w) = waits.get(&r.id).filter(|_| is_batch) else {
             continue;
         };
@@ -1466,11 +1469,7 @@ fn batch_waits_of(
         let mut head = vec![];
         for (res, n) in &r.needs.amounts {
             if let Some(node) = res.strip_prefix("node:") {
-                head.push(format!(
-                    "node {node}: {} of {} held",
-                    used(res),
-                    limit(res)
-                ));
+                head.push(format!("node {node}: {} of {} held", used(res), limit(res)));
             } else {
                 head.push(format!(
                     "{n} {res}, {} free",
@@ -1832,8 +1831,7 @@ impl Broker {
     /// Set the queue-order limits of the ledger: `age_step_s` and `interactive_share` (0: off).
     fn apply_order_limit(st: &mut State, name: &str, n: u32) {
         if name == AGE_STEP_S {
-            st.ledger
-                .set_age_step((n > 0).then(|| u64::from(n) * 1000));
+            st.ledger.set_age_step((n > 0).then(|| u64::from(n) * 1000));
         } else {
             st.ledger.set_interactive_share((n > 0).then_some(n));
         }
@@ -4746,7 +4744,11 @@ impl Broker {
             task_waiting: 0,
             owed_waiting: 0,
         };
-        for r in snap.waiting.iter().filter(|r| r.needs.amounts.contains_key(COMPILE)) {
+        for r in snap
+            .waiting
+            .iter()
+            .filter(|r| r.needs.amounts.contains_key(COMPILE))
+        {
             if r.rank.is_owed() {
                 q.owed_waiting += 1;
             } else {
@@ -4787,6 +4789,15 @@ impl Broker {
 
     pub fn limit(&self, name: &str) -> Option<u32> {
         lock(&self.st).ledger.capacity(name).map(|c| c.units)
+    }
+
+    /// [`Self::limit`] of each of `names` under one lock; a name with no limit has no entry.
+    pub fn limits<'n>(&self, names: impl IntoIterator<Item = &'n str>) -> BTreeMap<String, u32> {
+        let st = lock(&self.st);
+        names
+            .into_iter()
+            .filter_map(|n| Some((n.to_string(), st.ledger.capacity(n)?.units)))
+            .collect()
     }
 
     /// Why a task's step is waiting, from the last published pass (never
@@ -4875,28 +4886,36 @@ impl Broker {
         };
         // A task's exclusive is dropped, not turned into a drain of `compile`.
         let drains = converted.is_some() && origin != Some(TASK_ORIGIN);
-        let (id, replaced) = self.open_lease(&shown, &uses, None, expected_ms, drains, arrival, |st, now| {
-            if person {
-                return Rank::new(true, 0, 0, now, st.rank_seq, false);
-            }
-            let (steps, priority, started) = standing.map_or((0, 0, now), |s| {
-                (s.steps_remaining, s.priority, s.started_at)
-            });
-            let rank = Rank::new(false, steps, priority, started, st.rank_seq, false);
-            let red = standing.is_some_and(|s| s.red_fix);
-            // A develop step's ad-hoc run ranks after test steps and landings that want the
-            // same units, whatever its task's age (#1955); a red fix's runs go ahead of all.
-            if red && origin == Some(TASK_ORIGIN) {
-                rank.red_fix().check()
-            } else if red {
-                rank.red_fix()
-            } else if standing.is_some() && origin == Some(TASK_ORIGIN) {
-                // Task work after test steps, not a debt payment (#3390).
-                rank.after_tests().check()
-            } else {
-                rank
-            }
-        });
+        let (id, replaced) = self.open_lease(
+            &shown,
+            &uses,
+            None,
+            expected_ms,
+            drains,
+            arrival,
+            |st, now| {
+                if person {
+                    return Rank::new(true, 0, 0, now, st.rank_seq, false);
+                }
+                let (steps, priority, started) = standing.map_or((0, 0, now), |s| {
+                    (s.steps_remaining, s.priority, s.started_at)
+                });
+                let rank = Rank::new(false, steps, priority, started, st.rank_seq, false);
+                let red = standing.is_some_and(|s| s.red_fix);
+                // A develop step's ad-hoc run ranks after test steps and landings that want the
+                // same units, whatever its task's age (#1955); a red fix's runs go ahead of all.
+                if red && origin == Some(TASK_ORIGIN) {
+                    rank.red_fix().check()
+                } else if red {
+                    rank.red_fix()
+                } else if standing.is_some() && origin == Some(TASK_ORIGIN) {
+                    // Task work after test steps, not a debt payment (#3390).
+                    rank.after_tests().check()
+                } else {
+                    rank
+                }
+            },
+        );
         Opened {
             id,
             rank: if person { "person" } else { "pipeline" },
@@ -5817,7 +5836,11 @@ impl Broker {
                 let units = h.needs.amounts.get(resource).copied().filter(|n| *n > 0)?;
                 Some(ResourceHolder {
                     id: h.id,
-                    task: st.lease_tasks.get(&h.id).or_else(|| own.get(&h.id)).copied(),
+                    task: st
+                        .lease_tasks
+                        .get(&h.id)
+                        .or_else(|| own.get(&h.id))
+                        .copied(),
                     label: h.label.clone(),
                     units,
                     since_ms: h.since,
@@ -8506,7 +8529,10 @@ pub(crate) mod tests {
             });
         }
         wait_for_waiting(&b, 1);
-        assert!(rx.try_recv().is_err(), "the maintenance run waits on the cap");
+        assert!(
+            rx.try_recv().is_err(),
+            "the maintenance run waits on the cap"
+        );
         // The repay task's 4-unit request, at a task's rank, is granted at once.
         let repay = b
             .acquire(
@@ -8641,7 +8667,12 @@ pub(crate) mod tests {
         assert_eq!(used.get("gha"), Some(&8));
         assert_eq!(used.get(mason_scheduler::GHA_DEBT), None);
         let giver = lease.giver();
-        assert_eq!(giver.with_debt_cap(&BTreeMap::from([("gha".to_string(), 8)])).get("gha-debt"), None);
+        assert_eq!(
+            giver
+                .with_debt_cap(&BTreeMap::from([("gha".to_string(), 8)]))
+                .get("gha-debt"),
+            None
+        );
         drop(lease);
         let lease = b
             .try_acquire_beside(TaskId(2), "t2 ad hoc", ad_hoc, Needs::of(&[("gha", 8)]))

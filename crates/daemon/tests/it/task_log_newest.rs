@@ -68,7 +68,11 @@ fn a_long_log_keeps_its_newest_part_and_says_what_was_cut() {
     let (text, next) = logs_from(&d, t.0, 0);
     let (omitted, rest) = split_note(&text);
     assert_eq!(omitted + rest.len(), next);
-    assert!(rest.len() <= LIMIT && rest.len() > LIMIT - 100, "{}", rest.len());
+    assert!(
+        rest.len() <= LIMIT && rest.len() > LIMIT - 100,
+        "{}",
+        rest.len()
+    );
     assert!(rest.ends_with(&new), "the newest output is shown, in order");
     // It starts on a whole line, so no character and no redacted value is cut.
     assert!(rest.starts_with("old "), "{}", &rest[..60]);
