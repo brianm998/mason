@@ -80,27 +80,25 @@ fn post_land_runs_the_owed_tests_of_debts_in_the_range() {
     let mut debt = 0;
     let t = w.task_with("code", &[("a/x.txt", "1")], |w, t| {
         let head = git::run(&p.path, &["rev-parse", &p.branch(t.0)]).unwrap();
-        debt = w
-            .d
-            .store
-            .add_debt(
-                t.0,
-                "scratch",
-                "suite:beta",
-                &format!("{OWED_TO_FULL_TEST}beta"),
-                "o",
-                false,
-                0,
-            )
-            .unwrap();
+        debt =
+            w.d.store
+                .add_debt(
+                    t.0,
+                    "scratch",
+                    "suite:beta",
+                    &format!("{OWED_TO_FULL_TEST}beta"),
+                    "o",
+                    false,
+                    0,
+                )
+                .unwrap();
         w.d.store.set_debt_landed(debt, head.trim()).unwrap();
     });
     // Another task's debt, whose commit the range does not hold, is not paid by this run.
-    let other = w
-        .d
-        .store
-        .add_debt(9999, "scratch", "suite:alpha", "x", "o", false, 0)
-        .unwrap();
+    let other =
+        w.d.store
+            .add_debt(9999, "scratch", "suite:alpha", "x", "o", false, 0)
+            .unwrap();
     wait_for("it to land", 300, || w.landed(t));
     let (picked, owed) = pick(&w, &[(1, tip(&w))]);
     assert!(picked.contains(&"beta".to_string()), "{picked:?}");
@@ -115,19 +113,18 @@ fn a_green_post_land_run_pays_those_debts() {
     let t = w.task_with("code", &[("a/x.txt", "1")], |w, t| {
         let head = git::run(&p.path, &["rev-parse", &p.branch(t.0)]).unwrap();
         // Owed to the full test: no other payment is queued, only the post-land run pays it.
-        debt = w
-            .d
-            .store
-            .add_debt(
-                t.0,
-                "scratch",
-                "suite:beta",
-                &format!("{OWED_TO_FULL_TEST}beta"),
-                "o",
-                false,
-                0,
-            )
-            .unwrap();
+        debt =
+            w.d.store
+                .add_debt(
+                    t.0,
+                    "scratch",
+                    "suite:beta",
+                    &format!("{OWED_TO_FULL_TEST}beta"),
+                    "o",
+                    false,
+                    0,
+                )
+                .unwrap();
         w.d.store.set_debt_landed(debt, head.trim()).unwrap();
     });
     wait_for("it to land", 300, || w.landed(t));

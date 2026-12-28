@@ -1,21 +1,22 @@
 # Exit scripts: census and migration plan (#2419, s2545)
 
-Nothing here is migrated. The census (`census.tsv`, built by `exit-census.py`) classifies every
-`scripts/exit/s*.sh` of `origin/develop` at b086a43f4 (1,335 scripts) plus this task's own
-`s2545.sh` (1,336 rows). It is a regex classifier; 23 undecided rows were read by hand and the
-rest were not checked one by one (see `docs/stages/s2545.md`). Counts below are from that file.
+This is the plan written by #2419, when nothing had been migrated. Since then it has been done in
+part:
 
-| class | rows | meaning |
-|---|---|---|
-| `cargo-manifest` | 403 | only cargo test lines (also through a local `run`/`need` helper); 221 carry `# mason: cargo-only` |
-| `cargo+text` | 296 | cargo test lines plus greps, formatting or gate calls: to be split |
-| `e2e` | 512 | starts a daemon, binary, git repository, python, network or tool. The regex is broad: an upper bound |
-| `text-lint` | 86 | only greps and file tests (32 of them read a stage note) |
-| `wrapper` | 34 | runs other scripts or repo gates (`check-spdx.sh`, `check-workflows.sh`, `bash -n`) |
-| `dead` | 5 | checks nothing |
+- #2881 deleted some wrapper and dead scripts (`crates/daemon/tests/it/exit_no_wrappers.rs`).
+- #2882 moved the cargo lines of mixed scripts to `cargo-manifest.txt`.
+- #2883 started the lint table, `lint.toml`.
+- #2885 applied the rule change in section e.
+- Scripts that only ran cargo tests have been deleted (see "Step 2" and "Loops and wrappers"
+  below).
+- A shared shell library, `scripts/lib/e2e.sh`, exists, and part of the `e2e` scripts use it.
 
-Other figures: 177 scripts use `sleep`; 49 have a measured weight in `weights.txt` (the other
-1,287 weigh 60 s each when scheduled).
+The classes are `cargo-manifest` (only cargo test lines), `cargo+text` (cargo test lines plus
+greps, formatting or gate calls), `e2e` (starts a daemon, binary, git repository, python, network
+or tool; an upper bound, as the regex is broad), `text-lint` (only greps and file tests),
+`wrapper` (runs other scripts or repo gates) and `dead` (checks nothing). The figures are in
+`census.tsv` (built by `exit-census.py`, a regex classifier), one row per script on the tree;
+count them there. The row counts in the sections below are those of #2419's census.
 
 ## a. One table-driven lint
 

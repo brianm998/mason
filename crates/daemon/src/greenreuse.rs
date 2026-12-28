@@ -121,6 +121,14 @@ pub fn worktree_tree(wt: &Path) -> Option<String> {
     tree.filter(|t| !t.is_empty())
 }
 
+/// The commit and tree of the worktree's `HEAD` when its tracked and untracked files (not the
+/// ignored ones) are exactly that tree; `None` otherwise.
+pub fn committed(wt: &Path) -> Option<(String, String)> {
+    let rev = |r: &str| Some(git::run(wt, &["rev-parse", r]).ok()?.trim().to_string());
+    let (head, tree) = (rev("HEAD")?, rev("HEAD^{tree}")?);
+    (worktree_tree(wt)? == tree).then_some((head, tree))
+}
+
 /// The files that differ between the tree `green` and the tree `now`, kept to those the branch
 /// itself changes (`branch`, its files against the base). A base commit merged in since the
 /// green counts only where it touches the branch's files (N2). `None` if the green tree is gone.

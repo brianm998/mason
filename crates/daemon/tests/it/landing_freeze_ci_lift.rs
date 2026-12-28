@@ -61,7 +61,14 @@ fn moved(s: &Scratch) -> (String, String) {
     let old = tip_of(&s.repo, "origin/main").trim().to_string();
     let new = sh(
         &s.repo,
-        &["commit-tree", "origin/main^{tree}", "-p", &old, "-m", "moved"],
+        &[
+            "commit-tree",
+            "origin/main^{tree}",
+            "-p",
+            &old,
+            "-m",
+            "moved",
+        ],
     );
     (old, new.trim().to_string())
 }
@@ -80,7 +87,10 @@ fn a_base_red_freeze_lifts_when_ci_is_green_on_a_later_base_commit() {
     assert!(lift_base_red(&d, pid, &ci("success", &old), &old).is_none());
     assert_eq!(d.store.freezes().unwrap().len(), 1);
     let note = lift_base_red(&d, pid, &ci("success", &new), &new).expect("lifted");
-    assert!(note.contains(&new) && note.contains("actions/runs/9"), "{note}");
+    assert!(
+        note.contains(&new) && note.contains("actions/runs/9"),
+        "{note}"
+    );
     assert!(d.store.freezes().unwrap().is_empty());
 }
 

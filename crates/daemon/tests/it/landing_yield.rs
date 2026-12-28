@@ -25,7 +25,8 @@ if [ -n "$(find . -name "red.$n" -not -path "./.git/*")" ]; then
   echo "not ok 1 - $n"; exit 1
 fi
 echo "ok 1 - $n"
-"#, owner = std::process::id()
+"#,
+        owner = std::process::id()
     )
 }
 
@@ -42,8 +43,13 @@ fn a_draining_update_stops_a_red_batch_between_runs_and_the_next_batch_reuses_it
     // with no history the next one would be shrunk to a single task, which has nothing of the
     // first batch's runs to reuse. Four earlier batches that landed clean keep it at four.
     for i in 0..4u64 {
-        let id = w.d.store.add_batch("scratch", &format!("{}", 100 + i), 1).unwrap();
-        w.d.store.set_batch(id, "landed", "", "", "", "", true, 2).unwrap();
+        let id =
+            w.d.store
+                .add_batch("scratch", &format!("{}", 100 + i), 1)
+                .unwrap();
+        w.d.store
+            .set_batch(id, "landed", "", "", "", "", true, 2)
+            .unwrap();
     }
     let t1 = w.task("one", &[("x/one.txt", "1")]);
     let t2 = w.task("two", &[("x/red.integration", "boom")]);

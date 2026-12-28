@@ -98,7 +98,11 @@ pub fn text(now_ms: u64, red: bool, green_ms: Option<u64>, red_round_ms: Option<
     let mut t = format!(
         "lands ~{} if {}",
         clock(now_ms.saturating_add(g)),
-        if red { "the next round is green" } else { "green" }
+        if red {
+            "the next round is green"
+        } else {
+            "green"
+        }
     );
     if let Some(r) = red_round_ms {
         t.push_str(&format!(", +~{} per red round", eta::span_text(r)));
@@ -142,11 +146,7 @@ pub fn for_batch(
     let past_suites = cur.is_some_and(|c| {
         matches!(
             c.step,
-            StepId::Fast
-                | StepId::Ci
-                | StepId::WaitingAhead
-                | StepId::Promoting
-                | StepId::PostLand
+            StepId::Fast | StepId::Ci | StepId::WaitingAhead | StepId::Promoting | StepId::PostLand
         )
     });
     // Every configured suite as a round not yet started sees it.
@@ -235,7 +235,8 @@ pub fn samples_of(d: &Daemon, project: &str) -> Vec<eta::Sample> {
         .filter(|b| b.phase == "landed")
         .filter_map(|b| {
             let len_ms = b.finished_at?.saturating_sub(b.at);
-            let entries = crate::landing::step_entries(&d.store.batch_steps(b.id).unwrap_or_default());
+            let entries =
+                crate::landing::step_entries(&d.store.batch_steps(b.id).unwrap_or_default());
             let tasks = b.tasks.split(',').filter(|t| !t.is_empty()).count();
             Some(eta::Sample {
                 kind: eta::BatchKind::of_batch(tasks, &entries),
@@ -251,9 +252,16 @@ pub fn samples_of(d: &Daemon, project: &str) -> Vec<eta::Sample> {
 const MOVING_LOOKBACK: usize = 3;
 
 /// The forecast length of each planned group of the given kinds (`None` without a landed batch).
-pub fn forecasts(d: &Daemon, project: &str, kinds: &[eta::BatchKind]) -> Vec<Option<eta::Forecast>> {
+pub fn forecasts(
+    d: &Daemon,
+    project: &str,
+    kinds: &[eta::BatchKind],
+) -> Vec<Option<eta::Forecast>> {
     let samples = samples_of(d, project);
-    let moving = samples.iter().take(MOVING_LOOKBACK).any(|s| s.recheck_ms > 0);
+    let moving = samples
+        .iter()
+        .take(MOVING_LOOKBACK)
+        .any(|s| s.recheck_ms > 0);
     kinds
         .iter()
         .map(|k| eta::forecast(&samples, *k, moving))
@@ -288,11 +296,7 @@ pub fn queue_texts(
 /// had one.
 pub fn accuracy_text(d: &Daemon, project: &str) -> Option<String> {
     let rows = d.store.batch_eta_errors(project, 20).ok()?;
-    let pairs: Vec<(u64, u64)> = rows
-        .iter()
-        .filter(|r| r.3)
-        .map(|r| (r.1, r.2))
-        .collect();
+    let pairs: Vec<(u64, u64)> = rows.iter().filter(|r| r.3).map(|r| (r.1, r.2)).collect();
     let e = eta::median_error_ms(&pairs)?;
     let how = match e {
         0 => "on time".to_string(),

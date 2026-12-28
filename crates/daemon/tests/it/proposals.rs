@@ -91,11 +91,15 @@ fn setup(self_extra: &str, client_extra: &str, host: bool) -> P {
 }
 
 fn emit_task(d: &Arc<Daemon>, project: &str, title: &str) -> TaskId {
+    emit_task_with(d, project, title, "x")
+}
+
+fn emit_task_with(d: &Arc<Daemon>, project: &str, title: &str, body: &str) -> TaskId {
     let a = d
         .emit(EventKind::TaskFiled {
             project: pid(d, project),
             title: title.into(),
-            body: "x".into(),
+            body: body.into(),
             priority: Priority::Normal,
             trust: TrustSource::Owner,
             explored: true,
@@ -175,6 +179,35 @@ fn duplicates_and_evidence_free_proposals_are_refused_and_file_nothing() {
         assert!(e.contains("evidence"), "{bad:?}: {e}");
     }
     assert_eq!(task_count(d), n, "nothing was filed by a refusal");
+}
+
+#[test]
+fn a_filing_that_quotes_an_open_tasks_compile_error_is_its_duplicate() {
+    let p = setup("", "", false);
+    let (d, c) = (&p.w.d, pid(&p.w.d, CLIENT));
+    // The CI watch's ticket: no proposal row, and a title that shares few words.
+    let open = emit_task_with(
+        d,
+        CLIENT,
+        "CLI Build/Linux red on develop: compile error in Pay.swift",
+        "Failing: `error: app/Pay.swift: 'weak' must not be applied to non-class-bound \
+         'any DispatchSourceTimer'; consider adding a class bound`",
+    );
+    let n = task_count(d);
+    let ev = "Pay.swift:995:35: error: 'weak' must not be applied to non-class-bound \
+              'any DispatchSourceTimer'";
+    for blocks in [false, true] {
+        let e = proposals::file(
+            d,
+            &filing(p.client, c, "develop does not build on a runner", ev, blocks),
+        )
+        .unwrap_err();
+        assert!(e.contains(&format!("duplicate of #{}", open.0)), "{e}");
+    }
+    assert_eq!(task_count(d), n, "nothing was filed by a refusal");
+    // Another error in the same file is another defect.
+    let ev = "Pay.swift:12:1: error: cannot find type 'Card' in scope";
+    proposals::file(d, &filing(p.client, c, "card type is missing", ev, false)).unwrap();
 }
 
 #[test]
@@ -769,11 +802,7 @@ fn spent_week() -> P {
     );
     let ev = format!("{MASON_FILE}:900 the one self-task of the week");
     let c = pid(&p.w.d, CLIENT);
-    proposals::file(
-        &p.w.d,
-        &filing(p.client, c, "Spends the week", &ev, false),
-    )
-    .unwrap();
+    proposals::file(&p.w.d, &filing(p.client, c, "Spends the week", &ev, false)).unwrap();
     p
 }
 
@@ -784,8 +813,11 @@ fn held_reports_join_by_the_file_they_name() {
     let c = pid(d, CLIENT);
     let other = emit_task(d, CLIENT, "another");
     let ev = format!("{MASON_FILE}:100 a filter that matches nothing passes");
-    let e = proposals::file(d, &filing(p.client, c, "exact filter runs nothing", &ev, false))
-        .unwrap_err();
+    let e = proposals::file(
+        d,
+        &filing(p.client, c, "exact filter runs nothing", &ev, false),
+    )
+    .unwrap_err();
     assert!(e.contains("#H") && e.contains("seen 1 time"), "{e}");
     // Another title, a nearby line, and the file named only in the body.
     let mut second = filing(
@@ -838,6 +870,9 @@ fn a_defect_three_tasks_report_is_filed_once_as_proposed() {
     // A fourth task is told where it went; nothing more is filed.
     let fourth = emit_task(d, CLIENT, "fourth");
     let e = proposals::file(d, &filing(fourth, c, "sixth telling", &ev, false)).unwrap_err();
-    assert!(e.contains(&format!("duplicate of #{}", filed.task.0)), "{e}");
+    assert!(
+        e.contains(&format!("duplicate of #{}", filed.task.0)),
+        "{e}"
+    );
     assert_eq!(task_count(d), n + 4);
 }

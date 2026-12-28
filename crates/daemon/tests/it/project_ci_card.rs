@@ -14,12 +14,13 @@ use mason_core::ci_watch::Rules;
 use mason_daemon::ci_watch::{pass, Source};
 use mason_daemon::releases::ci_read::{judge_runs, Which};
 use mason_daemon::views::Ctx;
-use mason_releases::release_run::Ci;
 use mason_protocol::{CiStatus, ProjectsView, ViewKind};
+use mason_releases::release_run::Ci;
 use std::sync::Mutex;
 use support::lw::*;
 
-const CFG: &str = "window = \"600s\"\nmax_size = 10\n[[tier]]\nname = \"batch\"\nsuites = [\"alpha\"]\n";
+const CFG: &str =
+    "window = \"600s\"\nmax_size = 10\n[[tier]]\nname = \"batch\"\nsuites = [\"alpha\"]\n";
 const URL: &str = "https://github.com/o/r/actions/runs/";
 
 fn view_of(w: &W) -> ProjectsView {
@@ -36,7 +37,9 @@ fn view_of(w: &W) -> ProjectsView {
 fn with_ci() -> W {
     world_with(
         CFG,
-        &|_| "[ci]\nkind = \"command\"\ntrigger = \"true\"\nstatus = \"true\"\ncancel = \"true\"\npoll_s = 100000\ntimeout_s = 120\n".to_string(),
+        &|_| {
+            "[ci]\nkind = \"command\"\ntrigger = \"true\"\nstatus = \"true\"\ncancel = \"true\"\npoll_s = 100000\ntimeout_s = 120\n".to_string()
+        },
         &[],
     )
 }
@@ -144,7 +147,12 @@ fn each_state_reaches_the_card_with_the_runs_url() {
     let h = Host::default();
     // Nothing has been read yet.
     assert_eq!(card(&w).state, "unknown");
-    let c = read(&w, &h, vec![cr("CI", "completed", Some("success"), "1", 1)], false);
+    let c = read(
+        &w,
+        &h,
+        vec![cr("CI", "completed", Some("success"), "1", 1)],
+        false,
+    );
     assert_eq!(c.state, "green");
     assert_eq!(c.line, "CI green on 0374173");
     assert_eq!(c.url, format!("{URL}1"));
@@ -158,13 +166,19 @@ fn each_state_reaches_the_card_with_the_runs_url() {
         ],
         false,
     );
-    assert_eq!((c.state.as_str(), c.line.as_str()), ("running", "CI running: 1 of 2 workflows"));
+    assert_eq!(
+        (c.state.as_str(), c.line.as_str()),
+        ("running", "CI running: 1 of 2 workflows")
+    );
     let reds = vec![
         cr("CI", "completed", Some("success"), "1", 1),
         cr("Swift", "completed", Some("failure"), "2", 1),
     ];
     let c = read(&w, &h, reds.clone(), false);
-    assert_eq!((c.state.as_str(), c.url.as_str()), ("red", format!("{URL}2").as_str()));
+    assert_eq!(
+        (c.state.as_str(), c.url.as_str()),
+        ("red", format!("{URL}2").as_str())
+    );
     let h1 = view_of(&w).cards[0].health.clone().unwrap();
     assert_eq!(h1.level, "error");
     // Only runner-less jobs: a rerun is due, the card is not red and health is not raised.
@@ -182,7 +196,12 @@ fn a_project_with_no_ci_says_none_and_an_unchanged_reading_is_the_same_view() {
     assert_eq!((c.state.as_str(), c.url.as_str()), ("none", ""));
     let w = with_ci();
     let h = Host::default();
-    read(&w, &h, vec![cr("CI", "completed", Some("success"), "1", 1)], false);
+    read(
+        &w,
+        &h,
+        vec![cr("CI", "completed", Some("success"), "1", 1)],
+        false,
+    );
     assert_eq!(view_of(&w), view_of(&w));
 }
 
@@ -209,7 +228,14 @@ fn listed(id: u64, wf: &str, sha: &str, at: u64, conc: &str) -> ActionsRun {
 
 fn look(w: &W, h: &Host) -> CiStatus {
     let pid = w.d.project_id_by_name("scratch").unwrap();
-    pass(&w.d, pid, &without_cache(), h, mason_daemon::daemon::now_ms()).unwrap();
+    pass(
+        &w.d,
+        pid,
+        &without_cache(),
+        h,
+        mason_daemon::daemon::now_ms(),
+    )
+    .unwrap();
     card(w)
 }
 
@@ -226,7 +252,10 @@ fn an_excluded_workflow_does_not_turn_the_card_red() {
     let h = Host::default();
     *h.runs.lock().unwrap() = cache_red();
     let c = look(&w, &h);
-    assert_eq!((c.state.as_str(), c.line.as_str()), ("green", "CI green on 0374173"));
+    assert_eq!(
+        (c.state.as_str(), c.line.as_str()),
+        ("green", "CI green on 0374173")
+    );
     // The full run leaves it out as well.
     let mut full = listed(2, CACHE, "0374173abc", 2000, "failure");
     full.event = "workflow_dispatch".into();
@@ -258,7 +287,10 @@ fn a_commit_with_only_excluded_runs_is_passed_over() {
         .1
         .push(cr("CI", "in_progress", None, "5", 1));
     let c = look(&w, &h);
-    assert_eq!((c.state.as_str(), c.sha.as_str()), ("running", "readme0000"));
+    assert_eq!(
+        (c.state.as_str(), c.sha.as_str()),
+        ("running", "readme0000")
+    );
 }
 
 #[test]
@@ -267,7 +299,11 @@ fn an_excluded_workflow_red_five_times_in_a_row_is_named_in_the_watch_status() {
         "{}\n[watch.ci]\nenabled = true\nexclude = [\"{CACHE}\"]\n",
         support::lw::def()
     );
-    let w = world_with(CFG, &|_| String::new(), &[(".mason/mason.toml", &definition)]);
+    let w = world_with(
+        CFG,
+        &|_| String::new(),
+        &[(".mason/mason.toml", &definition)],
+    );
     let pid = w.d.project_id_by_name("scratch").unwrap();
     let h = Host::default();
     let status = |conclusions: &[&str]| {
@@ -276,15 +312,32 @@ fn an_excluded_workflow_red_five_times_in_a_row_is_named_in_the_watch_status() {
             .enumerate()
             .map(|(i, c)| listed(i as u64 + 1, CACHE, "code000000", i as u64 + 1, c))
             .collect();
-        pass(&w.d, pid, &without_cache(), &h, mason_daemon::daemon::now_ms()).unwrap();
+        pass(
+            &w.d,
+            pid,
+            &without_cache(),
+            &h,
+            mason_daemon::daemon::now_ms(),
+        )
+        .unwrap();
         mason_daemon::ci_watch::view(&w.d, pid)["excluded_failing"].clone()
     };
     let none = serde_json::json!([]);
     // Oldest first. Four reds after a green are not enough.
-    assert_eq!(status(&["success", "failure", "failure", "failure", "failure"]), none);
+    assert_eq!(
+        status(&["success", "failure", "failure", "failure", "failure"]),
+        none
+    );
     // A cancelled run neither counts nor breaks the row.
     assert_eq!(
-        status(&["failure", "failure", "failure", "cancelled", "failure", "failure"]),
+        status(&[
+            "failure",
+            "failure",
+            "failure",
+            "cancelled",
+            "failure",
+            "failure"
+        ]),
         serde_json::json!(["excluded workflow mason-cache failed on its last 5 finished runs"])
     );
     assert_eq!(

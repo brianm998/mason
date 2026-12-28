@@ -914,6 +914,27 @@ impl Shared {
 /// How many read connections every thread shares.
 const READERS: usize = 3;
 
+/// `ids` as the inside of an SQL `IN (...)`; `NULL`, which matches nothing, when there are none.
+fn id_list(ids: &[u64]) -> String {
+    if ids.is_empty() {
+        return "NULL".into();
+    }
+    ids.iter()
+        .map(|i| (*i as i64).to_string())
+        .collect::<Vec<_>>()
+        .join(",")
+}
+
+thread_local! {
+    static READS: std::cell::Cell<u64> = const { std::cell::Cell::new(0) };
+}
+
+/// How many times the calling thread has taken a read connection (a test's count: a view built
+/// on this thread reads no more for many rows than for few).
+pub fn reads_on_this_thread() -> u64 {
+    READS.with(std::cell::Cell::get)
+}
+
 /// How many more are kept for interactive threads ([`mark_thread_interactive`]): one for each of
 /// the daemon's view threads, so a view never waits for a background read.
 const RESERVED_READERS: usize = 4;
@@ -1040,6 +1061,7 @@ impl ReaderPool {
 
     /// Take a connection for `call`, the store method or closure that reads.
     fn get(&self, call: &'static str) -> ReaderGuard<'_> {
+        READS.with(|n| n.set(n.get() + 1));
         let asked = std::time::Instant::now();
         let interactive = INTERACTIVE.get();
         let mut g = self.free.lock().unwrap_or_else(|e| e.into_inner());
@@ -2263,6 +2285,30 @@ impl Store {
                 c.prepare("SELECT key, value FROM task_overrides WHERE task = ?1 ORDER BY key")?;
             let rows = st.query_map(params![task as i64], |r| Ok((r.get(0)?, r.get(1)?)))?;
             rows.collect()
+        })
+    }
+
+    /// [`Self::task_overrides`] of each of `tasks` in one read, by task; a task with none has
+    /// no entry.
+    #[allow(clippy::type_complexity)]
+    pub fn task_overrides_of(
+        &self,
+        tasks: &[u64],
+    ) -> Result<std::collections::HashMap<u64, Vec<(String, String)>>, StoreError> {
+        let ids = id_list(tasks);
+        self.read(move |c| {
+            let mut st = c.prepare(&format!(
+                "SELECT task, key, value FROM task_overrides WHERE task IN ({ids}) \
+                 ORDER BY task, key"
+            ))?;
+            let mut rows = st.query([])?;
+            let mut out: std::collections::HashMap<u64, Vec<(String, String)>> = Default::default();
+            while let Some(r) = rows.next()? {
+                out.entry(r.get::<_, i64>(0)? as u64)
+                    .or_default()
+                    .push((r.get(1)?, r.get(2)?));
+            }
+            Ok(out)
         })
     }
 
@@ -3684,7 +3730,8 @@ impl Store {
                          SELECT DISTINCT k.tree, n.name FROM test_green_keys k \
                          CROSS JOIN test_green_names n \
                          CROSS JOIN test_greens g ON g.key_id = k.id AND g.name_id = n.id \
-                         WHERE k.project = ? AND k.host_kind <> 'develop' AND k.tree IN ({t_marks}) \
+                         WHERE k.project = ? AND k.host_kind NOT IN ('develop', 'local-step') \
+                         AND k.tree IN ({t_marks}) \
                          AND n.name IN ({n_marks}) \
                          AND NOT EXISTS (SELECT 1 FROM reds r WHERE r.tree = k.tree \
                            AND (r.test = n.name \
@@ -3715,8 +3762,8 @@ impl Store {
 
     /// A cheap marker of the green and red rows of `trees`: while it is the same,
     /// [`Store::green_rows_of`] answers the same for the same names and trees. It is the number
-    /// and the sum of the newest times of the green keys (`develop` ones left out, which are no
-    /// green rows), then of the red rows. A green added
+    /// and the sum of the newest times of the green keys (`develop` and `local-step` ones left
+    /// out, which are no green rows), then of the red rows. A green added
     /// to a key always moves its `last_ms` on, and a red added or recorded again moves the
     /// second pair.
     pub fn green_marker(&self, project: &str, trees: &[String]) -> Result<[i64; 4], StoreError> {
@@ -3730,7 +3777,7 @@ impl Store {
                     (
                         0,
                         "COALESCE(SUM(last_ms), 0) FROM test_green_keys \
-                         WHERE host_kind <> 'develop' AND",
+                         WHERE host_kind NOT IN ('develop', 'local-step') AND",
                     ),
                     (2, "COALESCE(SUM(at_ms), 0) FROM test_reds WHERE"),
                 ] {
@@ -8557,7 +8604,18 @@ impl Store {
         self.launch_query("WHERE at_ms >= ?1 ORDER BY at_ms, run, seq", since_ms)
     }
 
-    fn launch_query(&self, tail: &'static str, key: u64) -> Result<Vec<LaunchRow>, StoreError> {
+    /// [`Self::launches`] of each of `runs` in one read, by run then order.
+    pub fn launches_of_runs(&self, runs: &[u64]) -> Result<Vec<LaunchRow>, StoreError> {
+        // The ids are numbers, so they can be part of the text; `?1` is bound and unused.
+        let ids = id_list(runs);
+        self.launch_query(
+            &format!("WHERE ?1 = 0 AND run IN ({ids}) AND kind <> 'internal' ORDER BY run, seq"),
+            0,
+        )
+    }
+
+    fn launch_query(&self, tail: &str, key: u64) -> Result<Vec<LaunchRow>, StoreError> {
+        let tail = tail.to_string();
         self.read(move |c| {
             let mut st = c.prepare(&format!(
                 "SELECT run, seq, task, step, kind, tier, level, req_model, req_effort, model, \
@@ -9395,6 +9453,15 @@ impl Store {
                 params![task as i64, head, now.map(|ms| ms as i64)],
             )
             .map(|_| ())
+        })
+    }
+
+    /// Every task's landing flag, by task: [`Self::landing_flag`] for all of them in one read.
+    pub fn landing_flags(&self) -> Result<std::collections::HashMap<u64, String>, StoreError> {
+        self.read(|c| {
+            let mut st = c.prepare("SELECT task, kind FROM landing_flags")?;
+            let rows = st.query_map([], |r| Ok((r.get::<_, i64>(0)? as u64, r.get(1)?)))?;
+            rows.collect()
         })
     }
 

@@ -81,9 +81,24 @@ fn the_readme_and_install_guide_do_not_say_nothing_is_released() {
 
 #[test]
 fn no_comment_says_the_landing_batch_runs_the_whole_workspace() {
-    for f in ["crates/daemon/src/affected.rs", ".mason/mason.toml"] {
-        let text = read(f);
+    for f in [
+        "crates/daemon/src/affected.rs",
+        ".mason/mason.toml",
+        ".mason/landing.toml",
+        ".mason/smoke-tests.txt",
+    ] {
+        // Comment markers dropped and lines joined: a claim may wrap.
+        let text = read(f)
+            .lines()
+            .flat_map(|l| {
+                l.trim_start()
+                    .trim_start_matches(['#', '/', '!'])
+                    .split_whitespace()
+            })
+            .collect::<Vec<_>>()
+            .join(" ");
         for phrase in [
+            "suite runs here, once per batch",
             "landing batch runs the whole workspace",
             "runs once per landing batch",
             "the landing batch runs it whole",

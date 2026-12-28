@@ -104,14 +104,18 @@ fn git_launches_stay_within_budget() {
     std::fs::create_dir(&dir).unwrap();
     let log = traces.path().join("child.log");
     let mut cmd = std::process::Command::new(std::env::current_exe().unwrap());
-    cmd.args(["git_launch_budget::scenarios_child", "--exact", "--nocapture"])
-        .env(CHILD, traces.path())
-        .env("GIT_TRACE2_EVENT", &dir)
-        .env_remove("GIT_TRACE2_PARENT_SID")
-        // A stand-in git is asked everything: the counts would be another program's.
-        .env_remove("MASON_GIT")
-        .stdout(std::fs::File::create(&log).unwrap())
-        .stderr(std::fs::File::options().append(true).open(&log).unwrap());
+    cmd.args([
+        "git_launch_budget::scenarios_child",
+        "--exact",
+        "--nocapture",
+    ])
+    .env(CHILD, traces.path())
+    .env("GIT_TRACE2_EVENT", &dir)
+    .env_remove("GIT_TRACE2_PARENT_SID")
+    // A stand-in git is asked everything: the counts would be another program's.
+    .env_remove("MASON_GIT")
+    .stdout(std::fs::File::create(&log).unwrap())
+    .stderr(std::fs::File::options().append(true).open(&log).unwrap());
     let mut child = GroupChild::spawn(&mut cmd).unwrap();
     let mut status = None;
     wait_for("the scenarios to end", 900, || {
@@ -127,7 +131,11 @@ fn git_launches_stay_within_budget() {
     }
     // Without traces nothing would be over budget, whatever was started.
     for (b, c) in [&LANDING, &IDLE].iter().zip(&counts) {
-        assert!(c.contains_key("fetch"), "{}: no git was traced: {c:?}", b.name);
+        assert!(
+            c.contains_key("fetch"),
+            "{}: no git was traced: {c:?}",
+            b.name
+        );
     }
     // Shown with `--nocapture`: what to copy into the budgets.
     for (b, c) in [&LANDING, &IDLE].iter().zip(&counts) {
@@ -157,12 +165,7 @@ fn over_budget(b: &Budget, got: &Counts) -> Option<String> {
     let grew: Vec<String> = got
         .iter()
         .filter(|(k, n)| **n > allowed.get(*k).copied().unwrap_or(0))
-        .map(|(k, n)| {
-            format!(
-                "  {k}: {} -> {n}",
-                allowed.get(k).copied().unwrap_or(0)
-            )
-        })
+        .map(|(k, n)| format!("  {k}: {} -> {n}", allowed.get(k).copied().unwrap_or(0)))
         .collect();
     let one_over = got
         .iter()
@@ -194,7 +197,10 @@ fn a_grown_subcommand_is_named_and_growth_within_the_headroom_passes() {
     let c = |v: &[(&str, u32)]| -> Counts { v.iter().map(|(k, n)| (k.to_string(), *n)).collect() };
     assert_eq!(over_budget(&B, &c(&[("fetch", 3), ("rev-parse", 6)])), None);
     let e = over_budget(&B, &c(&[("fetch", 2), ("rev-parse", 7)])).unwrap();
-    assert!(e.contains("rev-parse: 5 -> 7") && !e.contains("fetch:"), "{e}");
+    assert!(
+        e.contains("rev-parse: 5 -> 7") && !e.contains("fetch:"),
+        "{e}"
+    );
     let e = over_budget(&B, &c(&[("fetch", 3), ("rev-parse", 6), ("log", 1)])).unwrap();
     assert!(e.contains("log: 0 -> 1"), "{e}");
 }
@@ -301,7 +307,10 @@ fn count(dir: &Path, before: &BTreeSet<PathBuf>) -> Counts {
             .unwrap_or("(none)");
         if show {
             let argv = events.iter().find(|e| e["event"] == "start");
-            println!("git launch: {name} {}", argv.map_or(&Value::Null, |e| &e["argv"]));
+            println!(
+                "git launch: {name} {}",
+                argv.map_or(&Value::Null, |e| &e["argv"])
+            );
         }
         *out.entry(name.to_string()).or_default() += 1;
     }

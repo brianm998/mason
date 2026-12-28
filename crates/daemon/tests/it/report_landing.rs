@@ -231,9 +231,7 @@ fn suite_phases_are_summed_by_host_and_an_unknown_phase_is_shown() {
     }
     batch_suite::segment(&s, &format!("b{a}-r1"), "cargo", "teleport", 3 * MIN, None);
     let v = landing(&s, &[]);
-    let phase = |n: u64, total: u64, median: u64| {
-        json!({"segments": n, "total_ms": total * MIN, "median_ms": median * MIN})
-    };
+    let phase = |n: u64, total: u64, median: u64| json!({"segments": n, "total_ms": total * MIN, "median_ms": median * MIN});
     assert_eq!(
         v["suites"],
         json!([
@@ -264,7 +262,11 @@ fn red_tests_are_tallied_by_outcome() {
                     outcome: (*outcome).into(),
                     base: (*base).into(),
                     // "one" passed somewhere else than it failed, in both batches (#3876).
-                    rerun_system: if *name == "one" { "other".into() } else { String::new() },
+                    rerun_system: if *name == "one" {
+                        "other".into()
+                    } else {
+                        String::new()
+                    },
                     ..Default::default()
                 };
                 let detail = serde_json::to_string(&red).unwrap();
