@@ -6320,7 +6320,7 @@ fn main() {
                 "hold" => {
                     let id = task_id(&mut a);
                     let off = a.flag("--off");
-                    let reason = a.opt("--reason").unwrap_or_default();
+                    let reason = own_reason(&mut a);
                     finish(&a);
                     // Owner only, as `priority` is.
                     act_as_owner();
@@ -8077,6 +8077,7 @@ mod tests {
     fn a_reason_before_the_command_reaches_every_command_that_records_one() {
         for command in [
             "task skip 1",
+            "task hold 1",
             "task land-now 1",
             "task force 1",
             "task reject 1",
