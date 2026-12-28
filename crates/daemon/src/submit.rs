@@ -128,6 +128,15 @@ pub fn record_workflow_approval(
     let content = rev
         .and_then(|rev| crate::remote::workflow_content_at(repo, base_ref, rev).ok())
         .filter(|c| !c.is_empty());
+    // What `run_workflow` asks of a branch (task 4303): the approved state of its workflow
+    // and `.mason/` files, for a person's approval only.
+    let protected = rev
+        .filter(|_| !is_reviewed_by(who))
+        .and_then(|rev| crate::agentrun::protected_content_at(repo, base_ref, rev).ok())
+        .unwrap_or_default();
+    d.store
+        .set_task_override(task, crate::agentrun::APPROVED, &protected, who, now_ms())
+        .map_err(|e| e.to_string())?;
     d.store
         .set_workflow_approval(task, content.as_deref(), who, now_ms())
         .map_err(|e| e.to_string())
