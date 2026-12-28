@@ -113,7 +113,7 @@ A session or a person that has to push to the base uses `mason push [--project P
 
 `mason push --override "REASON"` skips the tests, never lint or the build. It is recorded as a `push-override` intervention and the new tip is tested at once.
 
-`mason push --install-hook` writes a `pre-push` hook (`scripts/hooks/pre-push`) into the registered clone, prints it, and never replaces a hook that is already there. It refuses a plain push to the base; MASON's own git runs no hooks, so landing is not stopped. The hook is local and `git push --no-verify` passes it: the outside-push watch still tests whatever arrives.
+`mason push --install-hook` writes a `pre-push` hook (`crates/daemon/hooks/pre-push`) into the registered clone, prints it, and never replaces a hook that is already there. It refuses a plain push to the base; MASON's own git runs no hooks, so landing is not stopped. The hook is local and `git push --no-verify` passes it: the outside-push watch still tests whatever arrives.
 
 ## Gate scripts run from the base
 

@@ -31,7 +31,7 @@ const MAX_FOLDS: u32 = 5;
 const KEPT: usize = 20;
 
 /// The `pre-push` hook, with `@BASE@` for the base branch.
-pub const HOOK: &str = include_str!("../../../scripts/hooks/pre-push");
+pub const HOOK: &str = include_str!("../hooks/pre-push");
 
 /// The intervention kind of an overridden push.
 pub const OVERRIDE_KIND: &str = "push-override";
@@ -332,7 +332,14 @@ fn note_override(
     let (d, before, commit) = (d.clone(), before.to_string(), commit.to_string());
     let spawned = std::thread::Builder::new()
         .name("push-tested".into())
-        .spawn(move || crate::outside_push::test_now(&d, pid, &before, &commit));
+        .spawn(move || {
+            crate::bg::guarded(
+                &d,
+                "push-tested",
+                || {},
+                || crate::outside_push::test_now(&d, pid, &before, &commit),
+            )
+        });
     if let Err(e) = spawned {
         tracing::warn!("the pushed tip waits for the outside-push watch: {e}");
     }
@@ -454,12 +461,20 @@ pub fn start(d: &Arc<Daemon>, pid: ProjectId, req: Request) -> Result<u64, Strin
                     }
                 });
             };
-            let report = push(&d2, pid, &req, &say);
-            d2.pushes.with(|j| {
-                if let Some(job) = j.get_mut(&id) {
-                    job.report = Some(report);
-                }
-            });
+            let end = |report: Report| {
+                d2.pushes.with(|j| {
+                    if let Some(job) = j.get_mut(&id) {
+                        job.report = Some(report);
+                    }
+                });
+            };
+            // A panic still ends the job, or the CLI would wait for a report for good.
+            crate::bg::guarded(
+                &d2,
+                "push",
+                || end(stopped("the push failed inside the daemon; see its log")),
+                || end(push(&d2, pid, &req, &say)),
+            );
         })
         .map_err(|e| format!("the push could not be started: {e}"))?;
     Ok(id)
