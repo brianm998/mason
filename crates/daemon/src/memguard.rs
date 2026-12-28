@@ -96,6 +96,7 @@ pub fn victim<'a>(
 }
 
 /// End `pid` of the step `s`: recorded first, so the step's result is not read as a failure.
+/// [`tick`] then has the host of a step that is no agent's session end the rest of it.
 pub fn end(s: &Running, pid: u32, used_mb: u64, m: &Machine) -> Stop {
     let _ = mason_platform::process::signal_process(pid, Signal::Stop);
     let why = Why::Machine {
@@ -108,13 +109,6 @@ pub fn end(s: &Running, pid: u32, used_mb: u64, m: &Machine) -> Stop {
         let _ = stop.write(&s.dir);
     }
     memory::kill_tree(pid);
-    if !s.agent {
-        let dir = s.dir.clone();
-        // Asks the host, which may be slow to answer on a machine in this state.
-        std::thread::spawn(move || {
-            mason_step_host::client::stop_or_reap(&dir, 2000, "memory guard")
-        });
-    }
     stop
 }
 
@@ -215,7 +209,7 @@ pub fn running(roots: &[PathBuf]) -> Vec<Running> {
 }
 
 /// One reading of the machine: hold or free the new steps, and end a process if it must be.
-pub fn tick(d: &Daemon, decider: &mut Decider, m: &Machine, reader: &Reader) {
+pub fn tick(d: &Arc<Daemon>, decider: &mut Decider, m: &Machine, reader: &Reader) {
     let action = decider.next(m);
     d.broker.set_memory_hold(action.hold);
     let was = {
@@ -238,6 +232,14 @@ pub fn tick(d: &Daemon, decider: &mut Decider, m: &Machine, reader: &Reader) {
     match victim(reader, &steps, m.total_mb) {
         Some((s, pid, used_mb)) => {
             let stop = end(s, pid, used_mb, m);
+            if !s.agent {
+                let dir = s.dir.clone();
+                // Asks the host, which may be slow to answer on a machine in this state.
+                crate::bg::spawn_loop(d, "memory-stop", move |_| {
+                    mason_step_host::client::stop_or_reap(&dir, 2000, "memory guard");
+                    false
+                });
+            }
             tracing::warn!(host = %s.dir.display(), "{}", stop.text());
         }
         None => tracing::warn!(
