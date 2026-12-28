@@ -225,7 +225,9 @@ fn each_suite_keeps_its_own_verdict_and_log() {
         .filter_map(|e| std::fs::read_to_string(e.path()).ok())
         .filter(|t| t.contains("own-output-lint-a") || t.contains("boom-b"))
         .collect();
-    assert!(own.iter().all(|t| !(t.contains("own-output-lint-a") && t.contains("boom-b"))));
+    assert!(own
+        .iter()
+        .all(|t| !(t.contains("own-output-lint-a") && t.contains("boom-b"))));
 }
 
 #[test]
@@ -239,7 +241,15 @@ fn two_lanes_that_end_together_still_answer_the_agent() {
         fx.d.pace_resume(TaskId(900_000 + other), &|| true);
     }
     fx.d.store
-        .add_debt(fx.t.0, "scratch", "step:test", "owner skipped", "brian", false, 0)
+        .add_debt(
+            fx.t.0,
+            "scratch",
+            "step:test",
+            "owner skipped",
+            "brian",
+            false,
+            0,
+        )
         .unwrap();
     fx.logs_with("The skip arrived while the check ran");
 }

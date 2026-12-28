@@ -59,7 +59,11 @@ fn answers_after_the_first_build_start_no_git() {
     }
     assert_eq!(st.merge_base(&a, &b).as_deref(), Some(a.as_str()));
     assert_eq!(st.first_parent_walk(&b, 10), vec![b.clone(), a.clone()]);
-    assert_eq!(st.spawns(), built, "no git process after the graph was built");
+    assert_eq!(
+        st.spawns(),
+        built,
+        "no git process after the graph was built"
+    );
 }
 
 #[test]
@@ -117,7 +121,10 @@ fn a_missing_commit_is_answered_without_git_until_the_refs_change() {
     assert_eq!(st.spawns(), asked);
     commit(d, "c");
     assert!(!st.commit_exists(&ghost));
-    assert!(st.spawns() > asked, "a ref moved: the answer is checked again");
+    assert!(
+        st.spawns() > asked,
+        "a ref moved: the answer is checked again"
+    );
 }
 
 #[test]
@@ -134,6 +141,10 @@ fn a_spawn_rate_over_the_budget_raises_one_alert_naming_the_call_site() {
         }
     }
     assert_eq!(raised.len(), 1, "{raised:?}");
-    assert!(raised[0].contains("crates/daemon/src/hot.rs:10"), "{}", raised[0]);
+    assert!(
+        raised[0].contains("crates/daemon/src/hot.rs:10"),
+        "{}",
+        raised[0]
+    );
     assert!(!raised[0].contains("cool.rs"));
 }

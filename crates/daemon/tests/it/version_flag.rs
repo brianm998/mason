@@ -4,11 +4,11 @@
 //! daemon and the CLI read that commit from git (#4010).
 
 #[allow(dead_code)]
-#[path = "../../build.rs"]
-mod daemon_build;
-#[allow(dead_code)]
 #[path = "../../../cli/build.rs"]
 mod cli_build;
+#[allow(dead_code)]
+#[path = "../../build.rs"]
+mod daemon_build;
 
 #[test]
 fn masond_version_has_the_agreed_shape() {
@@ -35,7 +35,10 @@ fn masond_version_has_the_agreed_shape() {
 fn the_build_scripts_watch_git_only_for_a_release_build() {
     for stamp in [daemon_build::stamp, cli_build::stamp] {
         assert_eq!(stamp("debug", None), ("dev".to_string(), vec![]));
-        assert_eq!(stamp("debug", Some("  ".into())), ("dev".to_string(), vec![]));
+        assert_eq!(
+            stamp("debug", Some("  ".into())),
+            ("dev".to_string(), vec![])
+        );
         for profile in ["debug", "release"] {
             let given = stamp(profile, Some("abc123\n".into()));
             assert_eq!(given, ("abc123".to_string(), vec![]), "{profile}");
@@ -49,9 +52,8 @@ fn the_build_scripts_watch_git_only_for_a_release_build() {
         let said = include_str!(concat!(env!("OUT_DIR"), "/../output"));
         assert!(said.contains("cargo:rustc-env=MASON_COMMIT=dev"), "{said}");
         for line in said.lines().filter(|l| l.contains("rerun-if-changed=")) {
-            let watched_git = line.ends_with("HEAD")
-                || line.ends_with("packed-refs")
-                || line.contains("/refs/");
+            let watched_git =
+                line.ends_with("HEAD") || line.ends_with("packed-refs") || line.contains("/refs/");
             assert!(!watched_git, "{line}");
         }
     }

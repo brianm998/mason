@@ -177,7 +177,10 @@ fn a_request_made_again_after_a_restart_keeps_its_place() {
         d.broker.snapshot()
     );
     for id in refused.into_iter().chain([newer_id]) {
-        assert!(matches!(d.broker.lease_poll(id), LeaseState::Waiting { .. }));
+        assert!(matches!(
+            d.broker.lease_poll(id),
+            LeaseState::Waiting { .. }
+        ));
     }
 }
 
@@ -187,20 +190,18 @@ fn a_repeated_request_after_a_restart_leaves_one_lease() {
     s.write_project("scratch", "true", "");
     // Two processes that are alive.
     let (me, other) = (std::process::id(), mason_platform::process::parent_pid());
-    let ask = |d: &std::sync::Arc<mason_daemon::Daemon>,
-               pid: u32,
-               pipeline: Value,
-               resume: Value| {
-        let (code, v) = call(
-            d,
-            "POST",
-            "/leases",
-            json!({"uses": {"widget": 1}, "label": "x", "pid": pid,
+    let ask =
+        |d: &std::sync::Arc<mason_daemon::Daemon>, pid: u32, pipeline: Value, resume: Value| {
+            let (code, v) = call(
+                d,
+                "POST",
+                "/leases",
+                json!({"uses": {"widget": 1}, "label": "x", "pid": pid,
                    "pipeline": pipeline, "resume": resume}),
-        );
-        assert_eq!(code, 200, "{v}");
-        (v["id"].as_u64().unwrap(), v)
-    };
+            );
+            assert_eq!(code, 200, "{v}");
+            (v["id"].as_u64().unwrap(), v)
+        };
     for pipeline in [Value::Null, json!("starpipe")] {
         let d = s.start();
         let (old, first) = ask(&d, me, pipeline.clone(), Value::Null);
@@ -217,7 +218,11 @@ fn a_repeated_request_after_a_restart_leaves_one_lease() {
         assert!(waits(lost), "another process's request closes nothing");
         let (again, v) = ask(&d, me, pipeline.clone(), resume.clone());
         assert_eq!(v["resumed"], true, "{v}");
-        assert!(gone(lost), "the first copy is closed: {}", d.broker.snapshot());
+        assert!(
+            gone(lost),
+            "the first copy is closed: {}",
+            d.broker.snapshot()
+        );
         assert!(waits(again) && waits(theirs));
         // A time out of bound keeps no place, but is still the same request.
         let late = json!({"lease": old, "since_ms": since + 60 * 60 * 1000});

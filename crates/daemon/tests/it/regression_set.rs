@@ -135,7 +135,10 @@ fn parse(line: &str) -> Result<(String, String, Vec<String>), String> {
         match w {
             "-p" => pkg = it.next().map(String::from),
             "--lib" | "--bins" => sel.push(w.to_string()),
-            "--test" => sel.push(format!("--test {}", it.next().ok_or("--test without a name")?)),
+            "--test" => sel.push(format!(
+                "--test {}",
+                it.next().ok_or("--test without a name")?
+            )),
             "--" => {
                 filters = it.by_ref().map(String::from).collect();
                 if filters.is_empty() {

@@ -676,10 +676,7 @@ pub fn migrations_resolution_approved(
     found: &protect::Inspection,
     cfg: &mason_landing::config::LandingConfig,
 ) -> Option<String> {
-    if !cfg.auto_approve_migrations
-        || !found.weakening.is_empty()
-        || found.protected.is_empty()
-    {
+    if !cfg.auto_approve_migrations || !found.weakening.is_empty() || found.protected.is_empty() {
         return None;
     }
     let show = |rev: &str, path: &str| {
@@ -1125,15 +1122,8 @@ pub fn approve(d: &Arc<Daemon>, task: TaskId, who: &str) -> Result<bool, (u16, S
         } else {
             hold.head.clone()
         };
-        crate::submit::record_workflow_approval(
-            d,
-            task.0,
-            &p.path,
-            &p.base_ref(),
-            Some(&rev),
-            who,
-        )
-        .map_err(|e| (500, e))?;
+        crate::submit::record_workflow_approval(d, task.0, &p.path, &p.base_ref(), Some(&rev), who)
+            .map_err(|e| (500, e))?;
     }
     d.store
         .approve_hold(task.0, who, now_ms())

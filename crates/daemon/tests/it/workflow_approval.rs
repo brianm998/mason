@@ -147,12 +147,7 @@ impl T {
     fn place(&self, suite: &str, runs_on: &str) -> Place {
         let mut s = Suite::new(suite, &format!("sh {suite}.sh"), ParserKind::Tap);
         s.runs_on = Some(runs_on.into());
-        place::decide(&place::facts_for(
-            &self.w.d,
-            "scratch",
-            Some(self.t.0),
-            &s,
-        ))
+        place::decide(&place::facts_for(&self.w.d, "scratch", Some(self.t.0), &s))
     }
 
     /// Placement and snapshot agree that the branch's workflows are approved, or not.

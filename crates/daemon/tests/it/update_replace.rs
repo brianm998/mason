@@ -40,8 +40,8 @@ fn waiting(
     let w = world(LANDING, &[]);
     let src = crate::update::source(&w.s, files);
     let sha = update::run(&w.d, &sha_req(&src.shas[built])).expect("the first update builds");
-    w.d.live.enter_check(1291, 7, "exit-scripts", 0);
-    w.d.live.begin_check(1291, 7, "", 0);
+    w.d.live.enter_check(1, 1291, 7, "exit-scripts", 0);
+    w.d.live.begin_check(1, "", 0);
     let d = w.d.clone();
     let h = std::thread::spawn(move || update::drain_for(&d, &sha, Duration::from_secs(3600)));
     wait_for("the update to wait", 60, || {
@@ -59,13 +59,19 @@ fn a_newer_update_replaces_one_waiting_for_landing_and_one_takeover_runs_it() {
         "{said}"
     );
     // The replacement is built and tested while landing stays drained and the wait goes on.
-    wait_for("the replacement to be held in place of the first", 120, || {
-        w.d.update_status.lock().unwrap().holding.as_deref() == Some(src.shas[1].as_str())
-    });
+    wait_for(
+        "the replacement to be held in place of the first",
+        120,
+        || w.d.update_status.lock().unwrap().holding.as_deref() == Some(src.shas[1].as_str()),
+    );
     assert!(w.d.landing().draining());
     assert!(!h.is_finished());
-    assert!(log(&w).contains("takes the place of the waiting update"), "{}", log(&w));
-    w.d.live.leave(mason_daemon::livework::Kind::Check, 1291, 7);
+    assert!(
+        log(&w).contains("takes the place of the waiting update"),
+        "{}",
+        log(&w)
+    );
+    w.d.live.leave_check(1);
     assert_eq!(h.join().unwrap(), src.shas[1]);
     assert!(w.d.update_status.lock().unwrap().holding.is_none());
     w.d.landing().set_draining(false);
@@ -96,7 +102,7 @@ fn a_replacement_that_fails_to_build_leaves_the_waiting_update_to_take_over() {
     wait_for("the wait to be shown again", 60, || {
         phase(&w) == "waiting for landing"
     });
-    w.d.live.leave(mason_daemon::livework::Kind::Check, 1291, 7);
+    w.d.live.leave_check(1);
     assert_eq!(h.join().unwrap(), src.shas[0]);
     w.d.landing().set_draining(false);
 }
@@ -105,10 +111,13 @@ fn a_replacement_that_fails_to_build_leaves_the_waiting_update_to_take_over() {
 fn an_older_commit_does_not_replace_a_waiting_update() {
     let (w, src, h) = waiting(&[&[], &[]], 1);
     let why = update::accept_replacement(&w.d, sha_req(&src.shas[0])).unwrap_err();
-    assert!(why.contains("ancestor") && why.contains("--rollback"), "{why}");
+    assert!(
+        why.contains("ancestor") && why.contains("--rollback"),
+        "{why}"
+    );
     assert!(w.d.update_replace.lock().unwrap().is_none());
     assert_eq!(phase(&w), "waiting for landing");
-    w.d.live.leave(mason_daemon::livework::Kind::Check, 1291, 7);
+    w.d.live.leave_check(1);
     assert_eq!(h.join().unwrap(), src.shas[1]);
     w.d.landing().set_draining(false);
 }

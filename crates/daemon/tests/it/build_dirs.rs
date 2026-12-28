@@ -139,7 +139,9 @@ fn disk_counts_build_directories_and_the_sweep_takes_only_those_of_runs_that_are
 
     sweep_once(&d);
     wait_for("the sweep to remove it", 30, || {
-        !names(&cache).iter().any(|n| n.ends_with(&over) || n.starts_with(".removing-"))
+        !names(&cache)
+            .iter()
+            .any(|n| n.ends_with(&over) || n.starts_with(".removing-"))
     });
     for n in planted.iter().filter(|n| **n != over) {
         assert!(cache.join(n).join("debug/artifact").exists(), "{n}");

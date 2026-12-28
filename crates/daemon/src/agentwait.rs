@@ -392,7 +392,11 @@ mod tests {
         let mut i = base();
         i.nothing_running = Some(0);
         let w = assemble(&i, &name).unwrap();
-        assert!(w.summary.contains("nothing is running this step"), "{}", w.summary);
+        assert!(
+            w.summary.contains("nothing is running this step"),
+            "{}",
+            w.summary
+        );
         assert!(!w.summary.contains("queued"));
         i.nothing_running = None;
         assert!(assemble(&i, &name).is_none());

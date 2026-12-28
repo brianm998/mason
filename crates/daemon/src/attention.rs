@@ -233,7 +233,12 @@ pub fn is_weakening_waive_pick(label: &str) -> bool {
         .split(|c: char| !(c.is_alphanumeric() || c == '\''))
         .filter(|w| !w.is_empty())
         .collect();
-    let negated = |w: &str| matches!(w, "no" | "not" | "never" | "dont" | "don't" | "cannot" | "won't");
+    let negated = |w: &str| {
+        matches!(
+            w,
+            "no" | "not" | "never" | "dont" | "don't" | "cannot" | "won't"
+        )
+    };
     if words.first().is_some_and(|w| negated(w)) {
         return false;
     }
@@ -1261,7 +1266,8 @@ pub fn known_red_tally_in(
             continue;
         }
         if let Some(n) = entry_project_name(d, w, r) {
-            if owed_landed_at(w, r).is_some_and(|at| now.saturating_sub(at) > rerun_grace_ms(d, &n)) {
+            if owed_landed_at(w, r).is_some_and(|at| now.saturating_sub(at) > rerun_grace_ms(d, &n))
+            {
                 continue;
             }
             causes.entry(n.clone()).or_default().insert(cause_key(r));
@@ -1875,8 +1881,14 @@ pub fn frozen_page_alerts(
         if !spent {
             continue;
         }
-        let fix = match f.fix_task.and_then(|n| w.tasks.get(&TaskId(n)).map(|t| (n, t))) {
-            Some((n, t)) => format!("fix task #{n} is {}", format!("{:?}", t.state).to_lowercase()),
+        let fix = match f
+            .fix_task
+            .and_then(|n| w.tasks.get(&TaskId(n)).map(|t| (n, t)))
+        {
+            Some((n, t)) => format!(
+                "fix task #{n} is {}",
+                format!("{:?}", t.state).to_lowercase()
+            ),
             None => "there is no fix task".to_string(),
         };
         out.push((
@@ -2070,10 +2082,10 @@ pub fn alerts_now(d: &Daemon) -> Vec<(String, String, String)> {
     out.extend(d.landing().attention());
     out.extend(freeze_alerts(d, &w));
     if d.store.freezes().is_ok_and(|f| !f.is_empty()) {
-        let delay = crate::notify::load(d).map_or(
-            crate::notify::DEFAULT_FROZEN_PAGE_MIN * 60_000,
-            |s| s.frozen_page_ms,
-        );
+        let delay = crate::notify::load(d)
+            .map_or(crate::notify::DEFAULT_FROZEN_PAGE_MIN * 60_000, |s| {
+                s.frozen_page_ms
+            });
         out.extend(frozen_page_alerts(d, &w, now_ms(), delay));
     }
     out.extend(ceiling_alerts(d, &w));
@@ -2655,7 +2667,10 @@ mod tests {
     #[test]
     fn a_weakening_answer_that_waives_nothing_says_so() {
         let t = not_a_waiver_text(TaskId(2902), Some("No, do not waive"));
-        assert!(t.contains("your answer on #2902 was not taken as a waiver"), "{t}");
+        assert!(
+            t.contains("your answer on #2902 was not taken as a waiver"),
+            "{t}"
+        );
         assert!(t.contains("Nothing was waived"), "{t}");
         let t = not_a_waiver_text(TaskId(7), None);
         assert!(t.contains("#7 was not taken as a waiver"), "{t}");

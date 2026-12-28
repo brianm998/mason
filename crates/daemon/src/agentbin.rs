@@ -311,7 +311,8 @@ impl Holds {
             .collect();
         let mut held = self.lock();
         let mut borrowed = self.borrowed.lock().unwrap_or_else(|e| e.into_inner());
-        let listed = |k: &(ProjectId, &'static str)| k.0 != pid || adapters.iter().any(|a| a.name() == k.1);
+        let listed =
+            |k: &(ProjectId, &'static str)| k.0 != pid || adapters.iter().any(|a| a.name() == k.1);
         if forget {
             held.retain(|k, _| k.0 != pid);
         }
@@ -365,7 +366,10 @@ impl Holds {
         let held = self.lock();
         let parts: Vec<(&str, &str)> = adapters
             .iter()
-            .map(|a| held.get(&(pid, a.name())).map(|h| (a.name(), h.why.as_str())))
+            .map(|a| {
+                held.get(&(pid, a.name()))
+                    .map(|h| (a.name(), h.why.as_str()))
+            })
             .collect::<Option<_>>()?;
         match parts.as_slice() {
             [] => None,
@@ -432,11 +436,7 @@ impl Holds {
                             id = p.id,
                             cli = w.cli,
                             key = w.key,
-                            others = ok
-                                .iter()
-                                .map(|o| o.name())
-                                .collect::<Vec<_>>()
-                                .join(", "),
+                            others = ok.iter().map(|o| o.name()).collect::<Vec<_>>().join(", "),
                             file = file.display(),
                         ),
                     ));
@@ -714,11 +714,15 @@ pub fn pair_readiness(
     let d = crate::adapter_registry::desc(adapter);
     let mut bad = vec![];
     if let Err(e) = resolve_adapter(p, adapter, peers) {
-        bad.push(format!("`{}` cannot be run ({e}); set `{}`", d.name, d.bin_key));
+        bad.push(format!(
+            "`{}` cannot be run ({e}); set `{}`",
+            d.name, d.bin_key
+        ));
     }
-    if !accounts.iter().any(|a| {
-        a.adapter == adapter && (ag.accounts.is_empty() || ag.accounts.contains(&a.name))
-    }) {
+    if !accounts
+        .iter()
+        .any(|a| a.adapter == adapter && (ag.accounts.is_empty() || ag.accounts.contains(&a.name)))
+    {
         bad.push(format!("no account in providers.toml serves `{}`", d.name));
     }
     if let Some(list) = &ag.network_allow {
@@ -907,7 +911,8 @@ mod tests {
         }
     }
 
-    const BOTH: &str = "agents = [\"claude\", \"codex\"]\nagents_ack = [\"codex-without-guard-hook\"]\n";
+    const BOTH: &str =
+        "agents = [\"claude\", \"codex\"]\nagents_ack = [\"codex-without-guard-hook\"]\n";
 
     fn both(id: &str, bins: &str, path: &Path) -> ProjectCfg {
         proj(
@@ -959,7 +964,10 @@ mod tests {
         std::fs::create_dir(&empty).unwrap();
         let mine = proj(
             "mine",
-            &format!("provider = \"claude\"\n[agent_env]\nPATH = \"{}\"\n", empty.display()),
+            &format!(
+                "provider = \"claude\"\n[agent_env]\nPATH = \"{}\"\n",
+                empty.display()
+            ),
         );
         let other = proj("other", &format!("claude_bin = \"{}\"", claude.display()));
         let (f, over) = resolve_adapter(&mine, Provider::Claude, &[&mine, &other]).unwrap();
@@ -972,7 +980,11 @@ mod tests {
         let holds = Holds::default();
         assert!(!holds.look(ProjectId(1), &mine, false, &[&mine, &other]));
         assert_eq!(
-            holds.borrowed.lock().unwrap().get(&(ProjectId(1), "claude")),
+            holds
+                .borrowed
+                .lock()
+                .unwrap()
+                .get(&(ProjectId(1), "claude")),
             Some(&claude)
         );
     }
@@ -986,7 +998,10 @@ mod tests {
         assert!(holds.look(pid, &p, false, &[&p]));
         file(t.path(), "codex", "#!/bin/sh\n", 0o755);
         assert!(!holds.look(pid, &p, false, &[&p]), "codex is there now");
-        assert_eq!(holds.startable(pid, p.agent().adapters()), vec![Provider::Codex]);
+        assert_eq!(
+            holds.startable(pid, p.agent().adapters()),
+            vec![Provider::Codex]
+        );
         file(t.path(), "claude", "#!/bin/sh\n", 0o755);
         assert!(!holds.look(pid, &p, false, &[&p]));
         assert_eq!(holds.startable(pid, p.agent().adapters()).len(), 2);
@@ -998,11 +1013,7 @@ mod tests {
             .iter()
             .map(|n| {
                 let a = Provider::from_registered(n);
-                crate::providers::Account::plain(
-                    n,
-                    a,
-                    crate::adapter_registry::desc(a).billing[0],
-                )
+                crate::providers::Account::plain(n, a, crate::adapter_registry::desc(a).billing[0])
             })
             .collect()
     }
@@ -1022,7 +1033,9 @@ mod tests {
         let m = matrix(&p, &[&p], &accts, cfg.path());
         let get = |n: &str| m.iter().find(|(a, _)| a.name() == n).unwrap().1.clone();
         assert_eq!(get("claude"), Pair::Ready);
-        let Pair::Failing(v) = get("codex") else { panic!("codex should fail") };
+        let Pair::Failing(v) = get("codex") else {
+            panic!("codex should fail")
+        };
         assert!(v.iter().any(|x| x.contains("cannot be run")), "{v:?}");
         assert!(v.iter().any(|x| x.contains("no account")), "{v:?}");
         assert!(v.iter().any(|x| x.contains("allowlist")), "{v:?}");

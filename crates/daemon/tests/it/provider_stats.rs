@@ -130,8 +130,7 @@ fn two_accounts_show_their_own_measured_figures() {
         "{text}"
     );
     assert!(text.contains("measured: 2 steps"), "{text}");
-    let out: Value =
-        serde_json::from_str(&s.mason_ok(&["provider", "stats", "--json"])).unwrap();
+    let out: Value = serde_json::from_str(&s.mason_ok(&["provider", "stats", "--json"])).unwrap();
     let group = |account: &str| {
         out["groups"]
             .as_array()
@@ -194,8 +193,7 @@ fn two_accounts_show_their_own_measured_figures() {
             at: now_s() * 1000,
         })
         .unwrap();
-    let out: Value =
-        serde_json::from_str(&s.mason_ok(&["provider", "stats", "--json"])).unwrap();
+    let out: Value = serde_json::from_str(&s.mason_ok(&["provider", "stats", "--json"])).unwrap();
     let other = out["providers"]
         .as_array()
         .unwrap()
