@@ -1935,7 +1935,10 @@ pub fn task_of_run(d: &Daemon, pid: ProjectId, run_url: &str) -> Option<u64> {
 
 /// The line an unmarked (non-gate) CI ticket carries so a later red job of the same workflow at
 /// the same commit finds it. A gate job's ticket carries the red-fix marker instead.
-const CI_RED: &str = "ci-red:";
+pub(crate) const CI_RED: &str = "ci-red:";
+
+/// The line that says the CI watch filed a ticket.
+pub(crate) const FOUND_BY: &str = "Found by the base-branch CI watch.";
 
 /// The open ticket for this CI red signature (`workflow@sha`): for a gate job (`gate`) the
 /// marked red-fix ticket, for any other job the unmarked one. The two stay apart, so a non-gate

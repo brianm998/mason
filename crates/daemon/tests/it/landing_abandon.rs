@@ -42,11 +42,11 @@ fn post_as(
         })
 }
 
-fn owner(w: &W) -> String {
+pub(crate) fn owner(w: &W) -> String {
     w.d.cfg.owner_names[0].clone()
 }
 
-fn abandon(w: &W, batch: u64, reason: &str) -> (u16, serde_json::Value) {
+pub(crate) fn abandon(w: &W, batch: u64, reason: &str) -> (u16, serde_json::Value) {
     post_as(
         &w.d,
         &owner(w),

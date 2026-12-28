@@ -890,6 +890,11 @@ fun HealthPage(
             }
         }
         model.introspection?.let { i ->
+            if (i.slowViews.isNotEmpty()) {
+                Column(Modifier.testTag("health:slow-views")) {
+                    Section("Slow views") { i.slowViews.forEach { Text(it, style = theme.small()) } }
+                }
+            }
             Section("Findings") {
                 if (i.findings.isEmpty()) {
                     MascotPicture("all_clear", theme.mascotStatus)
