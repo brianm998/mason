@@ -141,6 +141,8 @@ pub fn orphaned(
 /// drain or an offline network, or a batch record that is not finished.
 fn held(d: &Daemon, t: &Task) -> bool {
     d.landing.in_batch(t.id)
+        // The owner wants it waiting (task 4179).
+        || crate::landing_hold::of(d, t.id).is_some()
         || d.landing.queued(t.project).contains(&t.id)
         || d.landing.draining()
         || d.landing.offline(t.project)
