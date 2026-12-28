@@ -98,7 +98,11 @@ fn world() -> World {
     s.push_files(&[("a.txt", "1")], "Merge branch 'mason/scratch/t1000'");
     let hook = s.origin.join("hooks/pre-receive");
     std::fs::create_dir_all(hook.parent().unwrap()).unwrap();
-    std::fs::write(&hook, "#!/bin/sh\necho 'rejected by the hook' >&2\nexit 1\n").unwrap();
+    std::fs::write(
+        &hook,
+        "#!/bin/sh\necho 'rejected by the hook' >&2\nexit 1\n",
+    )
+    .unwrap();
     std::fs::set_permissions(&hook, std::fs::Permissions::from_mode(0o755)).unwrap();
     let d = s.start_with(|c| {
         c.owner_names = vec!["brian".to_string()];
@@ -182,7 +186,8 @@ fn view_streams_a_running_diagnosis() {
     let t = texts(&done);
     assert!(t.contains(&("agent".to_string(), SAYS.to_string())));
     assert!(
-        t.last().is_some_and(|(k, x)| k == "status" && x.contains("ended")),
+        t.last()
+            .is_some_and(|(k, x)| k == "status" && x.contains("ended")),
         "{t:?}"
     );
     assert!(w
@@ -222,7 +227,10 @@ fn chat_opens_one_owner_session_seeded_with_the_facts() {
     let (s, created) = chat(&w, &n.to_string());
     assert!(created);
     assert_eq!(s.task, Some(w.task.0));
-    assert_eq!(s.access, "read_only", "read-only unless the owner picks write");
+    assert_eq!(
+        s.access, "read_only",
+        "read-only unless the owner picks write"
+    );
     let msgs = w.d.store.owner_messages(s.id, 0).unwrap();
     let seed = msgs
         .iter()
@@ -230,17 +238,20 @@ fn chat_opens_one_owner_session_seeded_with_the_facts() {
         .expect("the seed message");
     assert_eq!(seed.kind, "tool");
     // The facts the diagnosis was given, its transcript and its verdict.
-    let row = w
-        .d
-        .store
-        .diagnoses(None)
-        .unwrap()
-        .into_iter()
-        .find(|r| r.id == n)
-        .unwrap();
+    let row =
+        w.d.store
+            .diagnoses(None)
+            .unwrap()
+            .into_iter()
+            .find(|r| r.id == n)
+            .unwrap();
     let args: Value = serde_json::from_str(&row.args).unwrap();
     let facts = args["facts"].as_str().unwrap();
-    assert!(seed.text.contains(&facts[..40.min(facts.len())]), "{}", seed.text);
+    assert!(
+        seed.text.contains(&facts[..40.min(facts.len())]),
+        "{}",
+        seed.text
+    );
     assert!(seed.text.contains(&format!("[agent] {SAYS}")));
     assert!(seed.text.contains(&format!("Its verdict: {}", row.verdict)));
 }
@@ -269,13 +280,12 @@ fn chat_twice_returns_the_same_session() {
     let (c, third) = chat(&w, &n.to_string());
     assert!(!third);
     assert_eq!(c.id, a.id);
-    let seeds = w
-        .d
-        .store
-        .owner_messages(a.id, 0)
-        .unwrap()
-        .iter()
-        .filter(|m| m.text.starts_with("[diagnosis-chat"))
-        .count();
+    let seeds =
+        w.d.store
+            .owner_messages(a.id, 0)
+            .unwrap()
+            .iter()
+            .filter(|m| m.text.starts_with("[diagnosis-chat"))
+            .count();
     assert_eq!(seeds, 1, "one seed, not one per call");
 }

@@ -45,7 +45,8 @@ fn each_bundled_check_keeps_its_own_result() {
     assert!(r[0].passed && !r[1].passed && r[2].passed);
     assert_eq!(r[1].exit, 3);
     // The same through the script's output.
-    let out = "noise\nMASON_BUNDLE_EXIT fmt 0\nMASON_BUNDLE_EXIT guards 3\nMASON_BUNDLE_EXIT clippy 0\n";
+    let out =
+        "noise\nMASON_BUNDLE_EXIT fmt 0\nMASON_BUNDLE_EXIT guards 3\nMASON_BUNDLE_EXIT clippy 0\n";
     assert_eq!(parse_results(out), r);
     assert!(script(&b).contains("MASON_BUNDLE_EXIT guards"));
 }

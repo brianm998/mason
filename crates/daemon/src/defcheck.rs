@@ -89,7 +89,13 @@ pub fn check_batch(
 fn try_touches(repo: &Path, base: &str, head: &str) -> Result<bool, git::GitError> {
     git::run(
         repo,
-        &["diff", "--name-only", &format!("{base}...{head}"), "--", PATH],
+        &[
+            "diff",
+            "--name-only",
+            &format!("{base}...{head}"),
+            "--",
+            PATH,
+        ],
     )
     .map(|o| !o.trim().is_empty())
 }

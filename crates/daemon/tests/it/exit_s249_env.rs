@@ -13,7 +13,10 @@ fn the_runner_self_test_passes_when_exit_only_is_inherited() {
     let out = Command::new("bash")
         .arg(root.join("scripts/exit/s249.sh"))
         .current_dir(&root)
-        .env("MASON_EXIT_ONLY", "scripts/exit/s02.sh scripts/exit/s1039.sh")
+        .env(
+            "MASON_EXIT_ONLY",
+            "scripts/exit/s02.sh scripts/exit/s1039.sh",
+        )
         .output()
         .unwrap();
     assert!(

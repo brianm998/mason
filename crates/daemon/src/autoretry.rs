@@ -132,7 +132,9 @@ fn eligible(d: &Daemon, t: &Task, frozen: &[String]) -> bool {
         return false;
     }
     if t.failure_cause == Some(FailCause::BaseRed) {
-        return d.project(t.project).is_some_and(|p| !frozen.contains(&p.id));
+        return d
+            .project(t.project)
+            .is_some_and(|p| !frozen.contains(&p.id));
     }
     class_of(t) == Some(FailClass::Outside)
 }
@@ -466,11 +468,15 @@ mod tests {
     #[test]
     fn the_outage_alert_shows_the_certificate_line() {
         let line = "curl: (60) SSL certificate problem: unable to get local issuer certificate";
-        let note = format!("waiting for the network: suite `x`: could not reach the network: {line}");
+        let note =
+            format!("waiting for the network: suite `x`: could not reach the network: {line}");
         let found = crate::net::certificate_failure(&note);
         assert_eq!(found.as_deref(), Some(line));
         let text = outage_text(10, &[7], found.as_deref());
-        assert!(text.contains("tasks touched: #7") && text.ends_with(line), "{text}");
+        assert!(
+            text.contains("tasks touched: #7") && text.ends_with(line),
+            "{text}"
+        );
         assert!(!outage_text(10, &[], None).contains("certificate"));
     }
 

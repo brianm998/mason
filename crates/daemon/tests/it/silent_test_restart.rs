@@ -14,7 +14,8 @@ fn testing() -> (Scratch, Arc<Daemon>, TaskId, tempfile::TempDir) {
     let gate = tempfile::tempdir().unwrap();
     let cmd = format!(
         "while [ ! -f {} ] && kill -0 {owner} 2>/dev/null; do sleep 0.05; done; test -f hello.txt",
-        gate.path().join("go").display(), owner = std::process::id()
+        gate.path().join("go").display(),
+        owner = std::process::id()
     );
     let s = Scratch::new(&cmd, happy_script());
     let d = s.start();
@@ -152,7 +153,9 @@ fn the_cap_leaves_the_task_to_stuck_host() {
     assert_eq!(said(&d, t, now).len(), 4);
     // The step host's job may still be starting.
     wait_for("the silent step in the health facts", 60, || {
-        !mason_daemon::health::gather(&d, now).silent_restarts.is_empty()
+        !mason_daemon::health::gather(&d, now)
+            .silent_restarts
+            .is_empty()
     });
     let gathered = mason_daemon::health::gather(&d, now);
     let x = mason_core::health::Facts {
@@ -165,7 +168,11 @@ fn the_cap_leaves_the_task_to_stuck_host() {
         .iter()
         .find(|f| f.key == format!("stuck:host:{}", t.0))
         .unwrap();
-    assert!(stuck.summary.contains("restarted 4 times"), "{}", stuck.summary);
+    assert!(
+        stuck.summary.contains("restarted 4 times"),
+        "{}",
+        stuck.summary
+    );
 }
 
 /// The automatic restart is not the owner's: `Retried { auto: true }`, no owner note kept and no
@@ -181,7 +188,10 @@ fn assert_automatic_only(d: &Arc<Daemon>, t: TaskId) {
             _ => None,
         })
         .collect();
-    assert!(!retried.is_empty() && retried.iter().all(|a| *a), "{retried:?}");
+    assert!(
+        !retried.is_empty() && retried.iter().all(|a| *a),
+        "{retried:?}"
+    );
     assert!(!d.task_dir(t).join("owner-notes").exists());
     assert!(d
         .store

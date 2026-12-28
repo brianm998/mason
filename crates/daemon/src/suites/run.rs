@@ -123,7 +123,11 @@ fn cut_rerun_suite(
     let rest = crate::resume::units_at(&c.wt)
         .and_then(|u| crate::cutrerun::task_rest(&u, &cut.log, groups, &cut.set_aside));
     if let Some(rest) = rest {
-        let medians = who.d.store.test_medians(id, &ran.name, None).unwrap_or_default();
+        let medians = who
+            .d
+            .store
+            .test_medians(id, &ran.name, None)
+            .unwrap_or_default();
         let hang = crate::cutrerun::hang_tests(&cut.log, &medians);
         let targets = who.d.store.target_medians(id, &ran.name).ok();
         if let Ok(s) = narrow_for_cut_rest(whole, ran, &rest.rest, &hang, targets.as_ref()) {
@@ -617,7 +621,11 @@ pub(super) fn recover_attempts(
                 salvage(a);
             }
         }
-        let why = if all.iter().find(|a| &a.id == id).is_some_and(|a| a.key == want.key) {
+        let why = if all
+            .iter()
+            .find(|a| &a.id == id)
+            .is_some_and(|a| a.key == want.key)
+        {
             "a newer attempt replaced it".to_string()
         } else if same_tree {
             format!(
@@ -737,7 +745,12 @@ pub fn restart_decision(
             .is_some_and(|(_, i)| i.covers(&want))
     };
     let plan = plan_recovery(&attempts, &key(now), now.tree, &compat);
-    (plan.attach, plan.cancel, plan.tree_changed, plan.command_changed)
+    (
+        plan.attach,
+        plan.cancel,
+        plan.tree_changed,
+        plan.command_changed,
+    )
 }
 
 /// Record attempt `id` for the wanted run before it starts.
@@ -882,7 +895,11 @@ pub(super) fn platform_mismatch(suite: &Suite, ran: &Ran) -> Option<String> {
     Some(format!(
         "run of {} ran on {}, not {}: not used",
         suite.name,
-        reported.unwrap_or_default().split('/').next().unwrap_or_default(),
+        reported
+            .unwrap_or_default()
+            .split('/')
+            .next()
+            .unwrap_or_default(),
         want_os
     ))
 }
@@ -949,14 +966,10 @@ fn run_hosted_resuming_unchecked(
     };
     // A task's run keeps to the slot of this machine its lease holds for it.
     let kept = place
-        .filter(|(t, _)| {
-            t.is_some() && cover.giver.as_ref().is_some_and(|g| g.holds_local_slot())
-        })
+        .filter(|(t, _)| t.is_some() && cover.giver.as_ref().is_some_and(|g| g.holds_local_slot()))
         .and_then(|(t, suite)| {
             let task = t.map(|t| t.0);
-            let p = crate::place::in_held_slot(&crate::place::facts_for(
-                d, project, task, suite,
-            ))?;
+            let p = crate::place::in_held_slot(&crate::place::facts_for(d, project, task, suite))?;
             crate::place::note(project, task, &suite.name, "suite", &p);
             Some(crate::remote::Executor::of_place(p))
         });
@@ -984,13 +997,9 @@ fn run_hosted_resuming_unchecked(
                 observe,
             )
         }
-        _ => crate::remote::executor_observed(
-            d,
-            project,
-            crate::remote::Kind::Suite,
-            place,
-            observe,
-        ),
+        _ => {
+            crate::remote::executor_observed(d, project, crate::remote::Kind::Suite, place, observe)
+        }
     };
     // Why a node cannot be sent the run at all (not a loss that a wait mends).
     let mut refused: Option<String> = None;
@@ -1131,7 +1140,8 @@ fn run_hosted_resuming_unchecked(
         {
             let mut uses = test_step_uses(d, project);
             if unbuilt.as_deref().is_some_and(|b| !built_here(cwd, b)) {
-                uses.entry(mason_scheduler::COMPILE.to_string()).or_insert(1);
+                uses.entry(mason_scheduler::COMPILE.to_string())
+                    .or_insert(1);
             }
             let task = place.and_then(|(t, _)| t);
             let label = format!(
@@ -1171,7 +1181,9 @@ fn run_hosted_resuming_unchecked(
     }
     let _fallback = fallback;
     let hosts = d.cfg.hosts_dir();
-    if let Some(build) = unbuilt.filter(|b| !hosts.join(id).join("host.kv").exists() && !built_here(cwd, b)) {
+    if let Some(build) =
+        unbuilt.filter(|b| !hosts.join(id).join("host.kv").exists() && !built_here(cwd, b))
+    {
         forget_other_builds(cwd);
         let from = now_ms();
         let held = Cover {
@@ -1390,8 +1402,8 @@ pub(super) fn off_machine_until_placed(
         if ran.is_none() && refused.is_none() {
             if let Some((nid, unit)) = node_after_github(d, project, moved.take(), suite) {
                 ran = run_on_node(
-                    d, project, id, build, cmd, cwd, limit, log_dir, check, run, watch,
-                    &node_env, &nid, refused, place, unit,
+                    d, project, id, build, cmd, cwd, limit, log_dir, check, run, watch, &node_env,
+                    &nid, refused, place, unit,
                 )?;
             }
         }
@@ -1404,10 +1416,8 @@ pub(super) fn off_machine_until_placed(
         let coordinator = crate::place::coordinator_only(d);
         // The step is waiting, and the restart guard must see it (#3189): a wait keyed by the
         // task, held for as long as this round lasts.
-        let _given_back = (coordinator
-            .then(|| place.and_then(|(t, _)| t))
-            .flatten())
-        .map(|t| give_back_wait(d, t.0, suite.or(watch).map_or("", |s| s.name.as_str())));
+        let _given_back = (coordinator.then(|| place.and_then(|(t, _)| t)).flatten())
+            .map(|t| give_back_wait(d, t.0, suite.or(watch).map_or("", |s| s.name.as_str())));
         if coordinator {
             // Nothing here is run on this Mac: it waits for a node or GitHub, and says so.
             if let Some(r) = run {
@@ -2963,7 +2973,11 @@ pub(super) fn rerun_with_marks(
 ) -> (Rerun, Vec<String>) {
     let (passed, failed) = in_place_marks(output);
     let pick = |set: &[String]| -> Vec<String> {
-        selectable.iter().filter(|t| set.contains(t)).cloned().collect()
+        selectable
+            .iter()
+            .filter(|t| set.contains(t))
+            .cloned()
+            .collect()
     };
     let (passed, failed) = (pick(&passed), pick(&failed));
     let unmarked: Vec<String> = selectable
@@ -3325,12 +3339,9 @@ pub(crate) fn run_alone_until(
         // not hold them, and what an earlier suite left goes back before the next one asks again.
         let after_one = std::mem::replace(&mut ran_before, true);
         if after_one
-            || def
-                .testing
-                .suite(name)
-                .is_none_or(|su| {
-                    !bound_for_github(d, &p.id, crate::batch_home::batch_of(id_prefix), su)
-                })
+            || def.testing.suite(name).is_none_or(|su| {
+                !bound_for_github(d, &p.id, crate::batch_home::batch_of(id_prefix), su)
+            })
         {
             who.cover.release_units();
         }
@@ -4410,19 +4421,16 @@ pub(super) fn run_once(c: &Ctx, again: &std::cell::Cell<bool>, pass: u32) {
         if per_suite && ran_beside.is_none() {
             c.release_lease();
             if !sel.candidate {
-                let kind = match crate::place::place_of(
-                    d,
-                    &c.project.id,
-                    Some(c.task.0),
-                    &suite,
-                    "suite",
-                ) {
-                    crate::place::Place::GitHub { .. } => Some("github"),
-                    crate::place::Place::Node { .. } => Some("node"),
-                    crate::place::Place::Local { .. } => None,
-                };
+                let kind =
+                    match crate::place::place_of(d, &c.project.id, Some(c.task.0), &suite, "suite")
+                    {
+                        crate::place::Place::GitHub { .. } => Some("github"),
+                        crate::place::Place::Node { .. } => Some("node"),
+                        crate::place::Place::Local { .. } => None,
+                    };
                 let credit = kind.and_then(|k| {
-                    credit_for(d, &c.project.id, &c.def, &suite, &tree.tree, k, Some(&c.wt)).map(|cr| (k, cr))
+                    credit_for(d, &c.project.id, &c.def, &suite, &tree.tree, k, Some(&c.wt))
+                        .map(|cr| (k, cr))
                 });
                 if let Some((kind, cr)) = credit {
                     let planned: Vec<String> = if suite.selected_tests.is_empty() {
@@ -4459,8 +4467,7 @@ pub(super) fn run_once(c: &Ctx, again: &std::cell::Cell<bool>, pass: u32) {
                     }
                 }
             }
-            let reused =
-                (!sel.whole && proven(d, &tree, &suite.name)) || reused_whole.is_some();
+            let reused = (!sel.whole && proven(d, &tree, &suite.name)) || reused_whole.is_some();
             if let Some(b) = suite
                 .build
                 .as_ref()
@@ -4699,8 +4706,10 @@ pub(super) fn run_once(c: &Ctx, again: &std::cell::Cell<bool>, pass: u32) {
             runner
         } else {
             let mut w = runner.clone();
-            w.env
-                .push((crate::remote::FIRST_TESTS_ENV.into(), first_names.join("\n")));
+            w.env.push((
+                crate::remote::FIRST_TESTS_ENV.into(),
+                first_names.join("\n"),
+            ));
             let note = format!(
                 "{name}: fail-first: {} own red(s) run first in each shard",
                 first_names.len()
@@ -4714,7 +4723,8 @@ pub(super) fn run_once(c: &Ctx, again: &std::cell::Cell<bool>, pass: u32) {
         let main_runner = match credit_env.as_ref().filter(|_| runs_here) {
             Some(v) => {
                 let mut w = main_runner.clone();
-                w.env.push((crate::remote::SKIP_TESTS_ENV.into(), v.clone()));
+                w.env
+                    .push((crate::remote::SKIP_TESTS_ENV.into(), v.clone()));
                 skip_runner = w;
                 &skip_runner
             }
@@ -4959,10 +4969,8 @@ pub(super) fn run_once(c: &Ctx, again: &std::cell::Cell<bool>, pass: u32) {
                             }
                             (SuiteRun::Done { outcome, notes, .. }, _) => {
                                 if !cut.set_aside.is_empty() {
-                                    if matches!(
-                                        outcome,
-                                        SuiteOutcome::Proven | SuiteOutcome::Flaky
-                                    ) {
+                                    if matches!(outcome, SuiteOutcome::Proven | SuiteOutcome::Flaky)
+                                    {
                                         *outcome = SuiteOutcome::Excused;
                                     }
                                     notes.push(format!(
@@ -6067,7 +6075,9 @@ pub(crate) fn run_over(
         if here && name == CARGO_SUITE {
             let file = log_dir.join(format!("{id_prefix}-cargo-run-names.log"));
             let text = cargo_run_log(&res);
-            let written = text.as_deref().is_some_and(|t| std::fs::write(&file, t).is_ok());
+            let written = text
+                .as_deref()
+                .is_some_and(|t| std::fs::write(&file, t).is_ok());
             *cargo_log.lock().unwrap_or_else(|e| e.into_inner()) = written.then_some(file);
         }
         // Whatever the run did not give back as its jobs ended goes now: the next suite takes
@@ -6177,7 +6187,11 @@ pub(crate) fn run_over(
                 out.test_report.passes.extend(report.passes);
                 out.test_report.rerun_system.extend(report.rerun_system);
                 for (suite, errors) in report.errors {
-                    out.test_report.errors.entry(suite).or_default().extend(errors);
+                    out.test_report
+                        .errors
+                        .entry(suite)
+                        .or_default()
+                        .extend(errors);
                 }
                 (res, full)
             }
@@ -6913,7 +6927,10 @@ mod attempts_tests {
         let p = plan_recovery(&all, "T+cmd-2", "T", &no);
         assert_eq!(p.attach, None);
         assert_eq!(p.cancel, vec!["old".to_string()]);
-        assert!(!p.tree_changed, "the tree is the same: only the command differs");
+        assert!(
+            !p.tree_changed,
+            "the tree is the same: only the command differs"
+        );
         // The exact key still wins over a compatible one.
         let two = vec![full("old", "T", "cmd-1"), full("same", "T", "cmd-2")];
         let p = plan_recovery(&two, "T+cmd-2", "T", &yes);
@@ -6959,10 +6976,7 @@ mod attempts_tests {
         );
         assert_eq!(RunInfo::what_changed(None, &info("t", &[])), "other");
         // A rerun names its selection: the scripts that came and went.
-        assert_eq!(
-            selection_change("s1 s2", "s2 s3"),
-            "added s3; left out s1"
-        );
+        assert_eq!(selection_change("s1 s2", "s2 s3"), "added s3; left out s1");
         assert_eq!(selection_change("s1", "s1"), "");
         let ran = |cmd: &str| RunInfo {
             cmd: cmd.into(),
@@ -6983,7 +6997,10 @@ mod attempts_tests {
             tree_changed: false,
         };
         let t = progress_text(&p, "cargo", "skip list").unwrap();
-        assert_eq!(t, "reattached to cargo (same tree; command changed: skip list)");
+        assert_eq!(
+            t,
+            "reattached to cargo (same tree; command changed: skip list)"
+        );
         assert!(!t.contains("tree changed"));
         p.command_changed = false;
         assert_eq!(
@@ -7196,7 +7213,10 @@ mod cargo_run_log_tests {
 
     #[test]
     fn a_red_reused_or_empty_run_gives_no_log() {
-        let red = done(SuiteOutcome::Proven, vec![("x::a", Status::Fail("no".into()))]);
+        let red = done(
+            SuiteOutcome::Proven,
+            vec![("x::a", Status::Fail("no".into()))],
+        );
         assert!(cargo_run_log(&red).is_none());
         let reused = SuiteRun::Done {
             outcome: SuiteOutcome::Reused,

@@ -390,7 +390,10 @@ fn restart_round_is_automatic() {
             _ => None,
         })
         .collect();
-    assert!(!retried.is_empty() && retried.iter().all(|a| *a), "{retried:?}");
+    assert!(
+        !retried.is_empty() && retried.iter().all(|a| *a),
+        "{retried:?}"
+    );
     assert!(!d.task_dir(t).join("owner-notes").exists());
     assert!(d
         .store

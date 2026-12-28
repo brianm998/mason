@@ -313,7 +313,10 @@ fn a_build_that_crashes_is_rolled_back_by_itself_with_an_alert() {
     });
     // c2 builds and passes its self-test, then dies the moment it starts.
     // (The command line gives up waiting for a daemon that does not come back, and says so.)
-    let o = s.mason_with_env(&["update", "--sha", &src.shas[1]], &[("MASON_UPDATE_WAIT_S", "2")]);
+    let o = s.mason_with_env(
+        &["update", "--sha", &src.shas[1]],
+        &[("MASON_UPDATE_WAIT_S", "2")],
+    );
     assert!(
         String::from_utf8_lossy(&o.stderr).contains("has not come back"),
         "{}",

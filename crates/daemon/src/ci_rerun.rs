@@ -195,7 +195,10 @@ pub fn settle(
         r.at_ms = now;
         r.refused = false;
         if let Err(e) = src.rerun_failed(run.id) {
-            tracing::warn!(run = run.id, "the rerun of a runner-less run was refused: {e}");
+            tracing::warn!(
+                run = run.id,
+                "the rerun of a runner-less run was refused: {e}"
+            );
             r.refused = true;
         }
     }

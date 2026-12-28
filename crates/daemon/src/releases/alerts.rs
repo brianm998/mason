@@ -133,7 +133,12 @@ pub fn card_line(w: &World, landing: &Landing, r: &BuildRecord, now: u64) -> Str
         .iter()
         .find(|s| s.state == ReleaseStepState::Failed)
         .and_then(|s| s.ended_at)
-        .or_else(|| r.steps.iter().filter_map(|s| s.ended_at).max_by_key(|t| t.0))
+        .or_else(|| {
+            r.steps
+                .iter()
+                .filter_map(|s| s.ended_at)
+                .max_by_key(|t| t.0)
+        })
         .unwrap_or(r.created_at);
     format!(
         "{} ({})",

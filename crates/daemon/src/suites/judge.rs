@@ -784,12 +784,8 @@ pub(super) fn probation_at_base(
     let fixed: Vec<(String, u64, String)> = held
         .iter()
         .filter_map(|t| {
-            let fix = crate::autoquarantine::fix_on_probation(
-                &who.d.store,
-                &suite.name,
-                t,
-                now_ms(),
-            )?;
+            let fix =
+                crate::autoquarantine::fix_on_probation(&who.d.store, &suite.name, t, now_ms())?;
             let merge = super::branch_merge(c_repo, &p.branch(fix), base)?;
             Some((t.clone(), fix, merge))
         })
@@ -798,9 +794,9 @@ pub(super) fn probation_at_base(
         return;
     }
     let names: Vec<String> = fixed.iter().map(|f| f.0.clone()).collect();
-    let AtBase::Failing(failing, _) = failing_at_base(
-        who, c_repo, def, suite, base, lock, dev, template, &names,
-    ) else {
+    let AtBase::Failing(failing, _) =
+        failing_at_base(who, c_repo, def, suite, base, lock, dev, template, &names)
+    else {
         return;
     };
     for (test, fix, merge) in &fixed {
@@ -1080,7 +1076,11 @@ pub(super) fn lift_proven(d: &Daemon, suite: &str, results: &Results) -> Vec<Str
 }
 
 /// [`lift_proven`] on a store: the entries of `suite` whose test is among the run's passes.
-pub(super) fn lift_passed(store: &mason_store::Store, suite: &str, results: &Results) -> Vec<String> {
+pub(super) fn lift_passed(
+    store: &mason_store::Store,
+    suite: &str,
+    results: &Results,
+) -> Vec<String> {
     let passed = passed_names(results);
     if passed.is_empty() {
         return vec![];
@@ -1730,8 +1730,7 @@ pub fn still_running(output: &str) -> Vec<String> {
 /// names nothing stays red, because an unnamed hang could hide a real failure.
 pub fn timeout_excused(output: &str, failing: &[String], excused: &[String]) -> bool {
     let still = still_running(output);
-    !still.is_empty()
-        && still.iter().chain(failing).all(|n| excused.contains(n))
+    !still.is_empty() && still.iter().chain(failing).all(|n| excused.contains(n))
 }
 
 /// How many more times a landing round runs a suite whose only red entries did not run.
@@ -2046,10 +2045,23 @@ mod executed_proof_tests {
         assert_eq!(j.verdict, Verdict::Green, "{:?}", j.verdict);
         // Without the credits it is a run that proved too little.
         let j = judge_ran_with(&s, &ran(tests), Path::new("."), None);
-        assert!(matches!(j.verdict, Verdict::Vacuous { .. }), "{:?}", j.verdict);
+        assert!(
+            matches!(j.verdict, Verdict::Vacuous { .. }),
+            "{:?}",
+            j.verdict
+        );
         // Credits alone are no proof: nothing ran.
-        let j = judge_ran_with(&s, &ran("test-shard: 1024 credited test(s) not run\n"), Path::new("."), None);
-        assert!(matches!(j.verdict, Verdict::Vacuous { .. }), "{:?}", j.verdict);
+        let j = judge_ran_with(
+            &s,
+            &ran("test-shard: 1024 credited test(s) not run\n"),
+            Path::new("."),
+            None,
+        );
+        assert!(
+            matches!(j.verdict, Verdict::Vacuous { .. }),
+            "{:?}",
+            j.verdict
+        );
     }
 
     #[test]
@@ -2132,7 +2144,10 @@ mod crash_base_tests {
             &["a::b".to_string(), "c::d".to_string()],
         );
         assert!(cmd.contains("MASON_CRASH_ALL=1"), "{cmd}");
-        assert!(cmd.ends_with("cargo test -- --exact 'a::b' 'c::d'"), "{cmd}");
+        assert!(
+            cmd.ends_with("cargo test -- --exact 'a::b' 'c::d'"),
+            "{cmd}"
+        );
     }
 
     #[test]
@@ -2195,7 +2210,8 @@ mod tests {
     }
 
     fn seed(s: &mason_store::Store, suite: &str, test: &str) {
-        s.ledger_seen_red(suite, test, "base", "abc", 1_000).unwrap();
+        s.ledger_seen_red(suite, test, "base", "abc", 1_000)
+            .unwrap();
     }
 
     #[test]
