@@ -1,7 +1,6 @@
 // SPDX-License-Identifier: GPL-3.0-or-later
 package mason.monitor.ui
 
-import androidx.compose.animation.core.animateFloatAsState
 import androidx.compose.foundation.background
 import androidx.compose.foundation.border
 import androidx.compose.foundation.clickable
@@ -16,13 +15,9 @@ import androidx.compose.runtime.*
 import androidx.compose.runtime.snapshots.Snapshot
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
-import androidx.compose.ui.graphics.graphicsLayer
 import androidx.compose.ui.platform.testTag
-import androidx.compose.ui.semantics.clearAndSetSemantics
 import androidx.compose.ui.semantics.contentDescription
 import androidx.compose.ui.semantics.semantics
-import androidx.compose.ui.semantics.text
-import androidx.compose.ui.text.AnnotatedString
 import androidx.compose.ui.layout.Layout
 import androidx.compose.ui.layout.layoutId
 import androidx.compose.ui.text.font.FontWeight
@@ -236,19 +231,10 @@ private fun SectionHeader(model: MonitorModel, s: SidebarSection) {
     }
 }
 
-/** One chevron, turned down when the section is open; to a reader it is the two characters it always was. */
 @Composable
 private fun Chevron(open: Boolean) {
     val theme = LocalTheme.current
-    val motion = LocalMotion.current
-    val target = chevronDegrees(open)
-    val turning = if (motion.normal == 0) null else animateFloatAsState(target, motion.normalSpec(), label = "chevron")
-    Box(Modifier.width(theme.cell + theme.spacingSmall)) {
-        Text("›", style = theme.body(), modifier = Modifier
-            // Read in the draw phase: a turn does not recompose the row.
-            .graphicsLayer { rotationZ = turning?.value ?: target }
-            .clearAndSetSemantics { text = AnnotatedString(if (open) "⌄" else "›") })
-    }
+    Box(Modifier.width(theme.cell + theme.spacingSmall)) { TurningChevron(open, theme.body()) }
 }
 
 /**
