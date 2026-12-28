@@ -87,6 +87,11 @@ fn emit(pick: &[&str], skip: &str) -> Run {
         .env_remove("MASON_GATES")
         .env_remove("MASON_PREBUILT")
         .env_remove("MASON_EMIT_MANIFEST")
+        // The suite's command sets these, and MASON_TEST_ENGINE=nextest would hand the child to
+        // nextest-run.py and its `helpers/` layout; these tests check the libtest pack.
+        .env_remove("MASON_TEST_ENGINE")
+        .env_remove("MASON_SHARD")
+        .env_remove("MASON_SHARDS")
         .output()
         .unwrap();
     Run {
