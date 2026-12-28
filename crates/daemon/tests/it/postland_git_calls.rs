@@ -121,12 +121,7 @@ fn git_calls_do_not_grow_with_the_number_of_open_debts() {
         .position(|l| l.starts_with("pub fn post_land_selection("))
         .unwrap()
         + 1;
-    let end = start
-        + src
-            .lines()
-            .skip(start)
-            .position(|l| l == "}")
-            .unwrap();
+    let end = start + src.lines().skip(start).position(|l| l == "}").unwrap();
     let here = || -> usize {
         git::spawns_per_minute()
             .into_iter()

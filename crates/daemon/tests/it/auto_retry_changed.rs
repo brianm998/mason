@@ -137,7 +137,11 @@ fn a_branch_the_retry_itself_made_at_the_base_is_not_a_change() {
     );
     fail_again(&d, t, "something went sideways", FailCause::LandingService);
     pass(&d);
-    assert_eq!(retries(&d, t), 1, "the branch is at the base: nothing changed");
+    assert_eq!(
+        retries(&d, t),
+        1,
+        "the branch is at the base: nothing changed"
+    );
 }
 
 #[test]

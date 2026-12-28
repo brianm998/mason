@@ -67,14 +67,20 @@ fn task_add_records_level_and_override() {
     assert!(ov.contains(&(KEY_LEVEL.into(), "smoke".into())), "{ov:?}");
     assert!(!ov.iter().any(|(k, _)| k == KEY_OVERRIDE), "{ov:?}");
 
-    let (c, a) = add(&d, json!({"title": "U", "testing": "full", "testing_override": true}));
+    let (c, a) = add(
+        &d,
+        json!({"title": "U", "testing": "full", "testing_override": true}),
+    );
     assert_eq!(c, 200, "{a}");
     let ov = d.store.task_overrides(a["task"].as_u64().unwrap()).unwrap();
     assert!(ov.contains(&(KEY_LEVEL.into(), "full".into())), "{ov:?}");
     assert!(ov.contains(&(KEY_OVERRIDE.into(), "true".into())), "{ov:?}");
 
     // Front matter names the level too.
-    let (c, a) = add(&d, json!({"title": "V", "body": "---\ntesting: none\n---\nx"}));
+    let (c, a) = add(
+        &d,
+        json!({"title": "V", "body": "---\ntesting: none\n---\nx"}),
+    );
     assert_eq!(c, 200, "{a}");
     let ov = d.store.task_overrides(a["task"].as_u64().unwrap()).unwrap();
     assert!(ov.contains(&(KEY_LEVEL.into(), "none".into())), "{ov:?}");
@@ -91,7 +97,10 @@ fn task_add_records_level_and_override() {
 fn task_show_and_tasks_api_report_the_level() {
     let (_s, d) = started();
     let (_, a) = add(&d, json!({"testing": "smoke"}));
-    let (_, b) = add(&d, json!({"title": "U", "testing": "full", "testing_override": true}));
+    let (_, b) = add(
+        &d,
+        json!({"title": "U", "testing": "full", "testing_override": true}),
+    );
     let (_, c) = add(&d, json!({"title": "V"}));
     let show = |v: &Value| call(&d, "GET", "", format!("/tasks/{}", v["task"]), json!(null)).1;
     assert_eq!(show(&a)["testing"]["line"], "smoke (filed)");

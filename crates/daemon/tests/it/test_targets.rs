@@ -42,7 +42,10 @@ fn the_daemon_has_few_test_executables_and_has_kept_its_tests() {
             "src/jobs.rs",
             "fn with_pty_the_command_runs_under_script_with_its_own_exit_code",
         ),
-        ("src/jobs.rs", "fn a_stopped_pty_run_leaves_no_command_behind"),
+        (
+            "src/jobs.rs",
+            "fn a_stopped_pty_run_leaves_no_command_behind",
+        ),
         (
             "src/update.rs",
             "fn installed_binaries_are_adhoc_signed_with_a_mason_identifier",

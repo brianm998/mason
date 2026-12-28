@@ -147,7 +147,10 @@ fn an_update_still_needs_a_green_commit() {
         .unwrap();
     let (commit, passed) = update::resolve_green(&d, &s.origin, "main", false).unwrap();
     assert_eq!(commit, older, "{passed:?}");
-    assert!(passed.iter().any(|p| p.contains("is newer but")), "{passed:?}");
+    assert!(
+        passed.iter().any(|p| p.contains("is newer but")),
+        "{passed:?}"
+    );
 }
 
 #[test]

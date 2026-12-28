@@ -31,8 +31,14 @@ fn ledger_reruns_on_one_tip_share_one_run() {
     assert!(g.join_or_lead(1, "mason", 10));
     assert!(!g.join_or_lead(1, "mason", 11));
     assert!(!g.join_or_lead(1, "mason", 12));
-    assert!(g.join_or_lead(1, "star", 20), "another project leads its own");
-    assert!(g.join_or_lead(2, "mason", 30), "another daemon leads its own");
+    assert!(
+        g.join_or_lead(1, "star", 20),
+        "another project leads its own"
+    );
+    assert!(
+        g.join_or_lead(2, "mason", 30),
+        "another daemon leads its own"
+    );
     assert_eq!(g.close(1, "mason"), vec![10, 11, 12]);
     // Once its lease is held the group is closed: the next arrival starts another.
     assert!(g.join_or_lead(1, "mason", 13));
@@ -43,22 +49,30 @@ fn ledger_reruns_on_one_tip_share_one_run() {
 #[test]
 fn each_ledger_entry_is_credited_from_the_shared_run() {
     let entries = [e(1, "t_green"), e(2, "t_red"), e(3, "t_unrun")];
-    let c = credit_entries(
-        &entries,
-        &["t_green".to_string()],
-        &["t_red".to_string()],
-    );
+    let c = credit_entries(&entries, &["t_green".to_string()], &["t_red".to_string()]);
     assert_eq!(c.lifted, vec![e(1, "t_green")]);
-    assert_eq!(c.reopened, vec![e(2, "t_red")], "reopened under its own fix task");
+    assert_eq!(
+        c.reopened,
+        vec![e(2, "t_red")],
+        "reopened under its own fix task"
+    );
     assert_eq!(c.open, vec![e(3, "t_unrun")]);
 }
 
 #[test]
 fn a_shared_ledger_run_asks_for_at_most_two_units() {
     assert_eq!(LEDGER_MAX_UNITS, 2);
-    assert_eq!(shared_units(4, 4), 2, "the suite's four shards are cut to two");
+    assert_eq!(
+        shared_units(4, 4),
+        2,
+        "the suite's four shards are cut to two"
+    );
     assert_eq!(shared_units(8, 3), 2);
     assert_eq!(shared_units(1, 4), 1);
-    assert_eq!(shared_units(4, 1), 1, "the project's debt cap still applies");
+    assert_eq!(
+        shared_units(4, 1),
+        1,
+        "the project's debt cap still applies"
+    );
     assert_eq!(shared_units(0, 0), 1, "never none");
 }

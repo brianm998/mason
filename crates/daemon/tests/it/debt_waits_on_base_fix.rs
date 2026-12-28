@@ -114,7 +114,15 @@ fn world_with(green: bool, held: bool, script: Value, nameless: bool) -> World {
 
 fn debt(w: &World, task: u64) -> u64 {
     w.d.store
-        .add_debt(task, "scratch", "suite:checks", "owed", "brian", false, task)
+        .add_debt(
+            task,
+            "scratch",
+            "suite:checks",
+            "owed",
+            "brian",
+            false,
+            task,
+        )
         .unwrap()
 }
 
@@ -190,7 +198,16 @@ fn hold_in_ledger(d: &Arc<Daemon>, fix: TaskId) {
         .unwrap()
         .as_millis() as u64;
     d.store
-        .ledger_seen_red_with("checks", "hello", "base", "abc", now, "boom", "scratch", now + 86_400_000)
+        .ledger_seen_red_with(
+            "checks",
+            "hello",
+            "base",
+            "abc",
+            now,
+            "boom",
+            "scratch",
+            now + 86_400_000,
+        )
         .unwrap();
     d.store.ledger_set_fix("checks", "hello", fix.0).unwrap();
 }
@@ -205,7 +222,11 @@ fn a_repay_run_red_only_on_ledger_tests_waits_for_their_fix_task() {
     let t = TaskId(a["repay_task"].as_u64().unwrap());
     wait_state(&w.d, t, State::Failed, 120);
     let waits = w.d.store.diagnosis_waits().unwrap();
-    assert_eq!(waits.iter().filter(|x| x.0 == t.0 && x.1 == fix.0).count(), 1, "{waits:?}");
+    assert_eq!(
+        waits.iter().filter(|x| x.0 == t.0 && x.1 == fix.0).count(),
+        1,
+        "{waits:?}"
+    );
     // It did not go to develop, and the debt is still owed.
     assert_eq!(steps_run(&w.d, t), vec!["test"]);
     assert_eq!(status(&w.d, debt), "open");

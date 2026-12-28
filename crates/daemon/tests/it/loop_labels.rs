@@ -40,7 +40,7 @@ fn a_blocking_poll_is_named_in_the_late_row() {
     assert_eq!(work, "inner-work");
     // Each slow poll belongs to one stall.
     d.record_stall(STALL);
-    assert_eq!(d.take_late_window().1, "unknown");
+    assert_eq!(d.take_late_window().work, "unknown");
 }
 
 #[test]
@@ -48,7 +48,7 @@ fn a_quick_poll_does_not_take_the_blame() {
     let (_s, d) = started(STALL);
     on_this_thread(labelled(d.clone(), "quick-work", async {}));
     d.record_stall(STALL);
-    assert_eq!(d.take_late_window().1, "unknown");
+    assert_eq!(d.take_late_window().work, "unknown");
 }
 
 #[test]
@@ -66,5 +66,5 @@ fn a_route_label_holds_no_ids() {
             .unwrap();
     });
     d.record_stall(STALL);
-    assert_eq!(d.take_late_window().1, "GET /tasks/{id}");
+    assert_eq!(d.take_late_window().work, "GET /tasks/{id}");
 }

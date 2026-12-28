@@ -104,8 +104,14 @@ fn a_reused_pid_is_not_signalled() {
     let dead = gone.id();
     gone.wait().unwrap();
 
-    let mut keep = std::process::Command::new("sleep").arg("300").spawn().unwrap();
-    let mut victim = std::process::Command::new("sleep").arg("300").spawn().unwrap();
+    let mut keep = std::process::Command::new("sleep")
+        .arg("300")
+        .spawn()
+        .unwrap();
+    let mut victim = std::process::Command::new("sleep")
+        .arg("300")
+        .spawn()
+        .unwrap();
     let table = read_table();
     let entry = |pid: u32, start: Option<&str>| {
         let e = table.iter().find(|e| e.pid == pid).expect("in the table");

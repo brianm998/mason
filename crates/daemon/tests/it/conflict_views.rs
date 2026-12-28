@@ -17,7 +17,9 @@ const LITERAL: &str = "pub fn make() -> Task {\n    Task {\n        id: 2,\n    
 
 fn items(w: &W) -> Vec<mason_protocol::TaskLanding> {
     let world = w.d.world().unwrap();
-    mason_daemon::views::Ctx::new(&w.d, &world).landing("").items
+    mason_daemon::views::Ctx::new(&w.d, &world)
+        .landing("")
+        .items
 }
 
 fn conflicts_of(w: &W, t: mason_core::TaskId) -> Vec<mason_protocol::ConflictInfo> {
@@ -54,17 +56,17 @@ fn a_fixed_set_of_findings_lands_on_the_right_tasks_and_in_the_plan_note() {
         note.starts_with("3 tasks with no conflict between them; 4 waiting: "),
         "{note}"
     );
-    assert!(note.contains("#2611 conflicts with #2751 in landing.rs"), "{note}");
+    assert!(
+        note.contains("#2611 conflicts with #2751 in landing.rs"),
+        "{note}"
+    );
     assert!(note.contains("#8 conflicts with #7"), "{note}");
     assert_eq!(held, 2, "{note}");
 }
 
 #[test]
 fn waiting_tasks_list_their_predicted_and_semantic_conflicts_and_the_cli_data_has_the_pairs() {
-    let w = world(
-        "window = \"600s\"\n",
-        &[("src/task.rs", BASE_STRUCT)],
-    );
+    let w = world("window = \"600s\"\n", &[("src/task.rs", BASE_STRUCT)]);
     let a = w.task("a edits shared", &[("shared.txt", "from a\n")]);
     let b = w.task("b edits shared", &[("shared.txt", "from b\n")]);
     let s1 = w.task("adds a field", &[("src/task.rs", FIELD)]);
@@ -77,7 +79,10 @@ fn waiting_tasks_list_their_predicted_and_semantic_conflicts_and_the_cli_data_ha
         })
     });
     let on_b = conflicts_of(&w, b);
-    assert!(on_b.iter().any(|c| c.with == format!("#{}", a.0)), "{on_b:?}");
+    assert!(
+        on_b.iter().any(|c| c.with == format!("#{}", a.0)),
+        "{on_b:?}"
+    );
     wait_for("the semantic overlap to show on both tasks", 300, || {
         [s1, s2]
             .iter()
@@ -85,7 +90,9 @@ fn waiting_tasks_list_their_predicted_and_semantic_conflicts_and_the_cli_data_ha
     });
     let on_s2 = conflicts_of(&w, s2);
     assert!(
-        on_s2.iter().any(|c| c.with == format!("#{}", s1.0) && c.evidence.contains("approved_text")),
+        on_s2
+            .iter()
+            .any(|c| c.with == format!("#{}", s1.0) && c.evidence.contains("approved_text")),
         "{on_s2:?}"
     );
     // What `mason landing --conflicts` prints comes from `GET /landing`.
@@ -106,13 +113,19 @@ fn waiting_tasks_list_their_predicted_and_semantic_conflicts_and_the_cli_data_ha
     let edges = p["conflicts"].as_array().unwrap();
     assert!(
         edges.iter().any(|e| e["kind"] == "predicted"
-            && e["files"].as_array().unwrap().iter().any(|f| f == "shared.txt")),
+            && e["files"]
+                .as_array()
+                .unwrap()
+                .iter()
+                .any(|f| f == "shared.txt")),
         "{edges:?}"
     );
     assert!(edges.iter().any(|e| e["kind"] == "semantic"), "{edges:?}");
     let lines = p["conflict_lines"].as_array().unwrap();
     assert!(
-        lines.iter().any(|l| l["task"] == b.0 && l["line"].as_str().unwrap().contains("shared.txt")),
+        lines
+            .iter()
+            .any(|l| l["task"] == b.0 && l["line"].as_str().unwrap().contains("shared.txt")),
         "{lines:?}"
     );
 }
@@ -138,11 +151,19 @@ fn an_open_batch_carries_its_plan_note_and_what_it_holds_out() {
         .iter()
         .find(|bl| bl.tasks.contains(&held.0))
         .expect("the batch of the gated task");
-    assert!(batch.plan_note.contains("no conflict between them"), "{}", batch.plan_note);
+    assert!(
+        batch.plan_note.contains("no conflict between them"),
+        "{}",
+        batch.plan_note
+    );
     let left = if batch.tasks.contains(&a.0) { b } else { a };
     assert!(!batch.tasks.contains(&left.0), "{:?}", batch.tasks);
     assert!(batch.plan_note.contains("waiting"), "{}", batch.plan_note);
-    assert!(batch.plan_note.contains("shared.txt"), "{}", batch.plan_note);
+    assert!(
+        batch.plan_note.contains("shared.txt"),
+        "{}",
+        batch.plan_note
+    );
     assert!(batch.held_out >= 1);
     std::fs::remove_file(gate).unwrap();
 }

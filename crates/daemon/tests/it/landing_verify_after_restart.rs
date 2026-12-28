@@ -59,14 +59,13 @@ fn a_post_land_hold_survives_a_restart() {
 fn a_post_land_run_cut_by_a_restart_runs_again_at_startup() {
     let w = world_built(&toml(), &[]);
     let bad = land_a_red(&w);
-    let row = w
-        .d
-        .store
-        .batches(Some("scratch"), 50)
-        .unwrap()
-        .into_iter()
-        .find(|b| b.tasks.split(',').any(|t| t.trim() == bad.0.to_string()))
-        .expect("the batch of the landed task");
+    let row =
+        w.d.store
+            .batches(Some("scratch"), 50)
+            .unwrap()
+            .into_iter()
+            .find(|b| b.tasks.split(',').any(|t| t.trim() == bad.0.to_string()))
+            .expect("the batch of the landed task");
     assert!(!row.head.is_empty());
     // As if the daemon had gone down inside the post-land run: the landing is still owed one and
     // the hold is not there to say what the run found.
@@ -79,7 +78,8 @@ fn a_post_land_run_cut_by_a_restart_runs_again_at_startup() {
     w.d.shut_down();
     let d2 = w.s.start();
     wait_for("the run to be done again", 300, || {
-        d2.store.postland_pending().unwrap().is_empty() && !d2.store.postland_holds().unwrap().is_empty()
+        d2.store.postland_pending().unwrap().is_empty()
+            && !d2.store.postland_holds().unwrap().is_empty()
     });
     assert!(
         d2.landing().post_land_hold(pid(&d2)).is_some(),
