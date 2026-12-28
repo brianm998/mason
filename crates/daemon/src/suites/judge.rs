@@ -718,7 +718,7 @@ pub(super) fn exit_at_base(
     let cmd = with_crash_all(&exit_only_command(&suite.command, &ids));
     for _ in 0..2 {
         let tag = format!("t{}", now_ms());
-        let Some((failed, names, _, _, ran_on)) =
+        let Some((failed, names, _, _, ran_on, _)) =
             run_on_base(&there, c_repo, def, suite, base, lock, dev, &cmd, &tag)
         else {
             continue;
