@@ -1468,10 +1468,6 @@ const STEPS: &[&str] = &[
     // The owner's reason for starting a release build though CI was not green (#2548), kept so a
     // retry can reuse it. Additive.
     "ALTER TABLE releases ADD COLUMN ci_override TEXT NOT NULL DEFAULT '';",
-    // (#4448) A flake at the base: a red test that passed when run alone. `base_commit` is set
-    // and `task` is 0; `base_output` is what the failing run printed. Additive.
-    "ALTER TABLE flaky ADD COLUMN base_commit TEXT;
-     ALTER TABLE flaky ADD COLUMN base_output TEXT;",
     "CREATE TABLE batch_red_tests (
         batch INTEGER NOT NULL,
         suite TEXT NOT NULL,
@@ -1730,6 +1726,10 @@ const STEPS: &[&str] = &[
         at_ms    INTEGER NOT NULL,
         PRIMARY KEY (project, sha)
      );",
+    // (#4448) A flake at the base: a red test that passed when run alone. `base_commit` is set
+    // and `task` is 0; `base_output` is what the failing run printed. Additive.
+    "ALTER TABLE flaky ADD COLUMN base_commit TEXT;
+     ALTER TABLE flaky ADD COLUMN base_output TEXT;",
 ];
 
 pub const SCHEMA_VERSION: u32 = STEPS.len() as u32;
