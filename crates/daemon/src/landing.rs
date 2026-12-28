@@ -588,6 +588,17 @@ pub struct PostLandHold {
     /// What was red and is not yet proved green (#3977): `(suite, test)`, the test empty for a
     /// suite that did not build. Empty on a hold that names nothing (from before this).
     pub red: Vec<(String, String)>,
+    /// When the hold began, in ms (#4344). Kept by a renewal while an earlier red name is not
+    /// proved green.
+    pub since: u64,
+}
+
+impl PostLandHold {
+    /// Is the hold past `max_s` seconds at `now` (ms)? Then it holds admissions no longer,
+    /// though it stays (`post_land_hold_max_s`; 0: no limit).
+    pub fn past_limit(&self, max_s: u64, now: u64) -> bool {
+        max_s != 0 && now >= self.since.saturating_add(max_s.saturating_mul(1000))
+    }
 }
 
 /// The tests that passed, by suite. A suite with no name here still built and ran.
@@ -809,7 +820,7 @@ pub(crate) fn narrow_hold(
         }
         let _ = d
             .store
-            .put_postland_hold_red(project, &now.reason, now.fix, &left);
+            .put_postland_hold_red(project, &now.reason, now.fix, &left, now.since);
         now.red = left;
     }
     d.landing.wake();
@@ -820,7 +831,7 @@ pub(crate) fn narrow_hold(
 fn put_hold(d: &Daemon, pid: ProjectId, project: &str, hold: PostLandHold) {
     let _ = d
         .store
-        .put_postland_hold_red(project, &hold.reason, hold.fix, &hold.red);
+        .put_postland_hold_red(project, &hold.reason, hold.fix, &hold.red, hold.since);
     d.landing.lock().postland_holds.insert(pid, hold);
     d.landing.wake();
     d.poke();
@@ -1044,10 +1055,16 @@ pub fn resume_post_land(d: &Arc<Daemon>) {
     for (name, reason, fix) in d.store.postland_holds().unwrap_or_default() {
         if let Some(pid) = d.project_id_by_name(&name) {
             let red = d.store.postland_hold_red(&name).unwrap_or_default();
-            d.landing
-                .lock()
-                .postland_holds
-                .insert(pid, PostLandHold { reason, fix, red });
+            // A hold kept from before its start time was (#4344) counts from now.
+            let now = now_ms();
+            let since = d.store.stamp_postland_hold(&name, now).unwrap_or(now);
+            let hold = PostLandHold {
+                reason,
+                fix,
+                red,
+                since,
+            };
+            d.landing.lock().postland_holds.insert(pid, hold);
         }
     }
     let pending = d.store.postland_pending().unwrap_or_default();
@@ -23060,7 +23077,18 @@ impl Runner {
         // Another error of a known red is a new red: the nameless entry keeps the hold holding
         // while the ledger still excuses the name.
         red.extend(other.iter().map(|(s, _)| (s.clone(), String::new())));
+        // A renewed hold keeps its start while an earlier name is still red; one of only new
+        // names starts afresh (#4344). A hold that names nothing cannot say, so it keeps it.
+        let since = prior
+            .as_ref()
+            .filter(|h| {
+                h.red.is_empty()
+                    || h.red.iter().any(|n| red_now.contains(n))
+                    || !unproved_red(d, &p, &d.current_def(self.pid), &tip, &h.red).is_empty()
+            })
+            .map_or_else(now_ms, |h| h.since);
         let early = PostLandHold {
+            since,
             reason: reason_for(last_batch),
             fix: prior.as_ref().and_then(|h| h.fix),
             red: red.into_iter().collect(),

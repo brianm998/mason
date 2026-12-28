@@ -2419,6 +2419,9 @@ pub struct ProjectCfg {
     /// default 10800; 0 turns the pause off): the cap on the red pause, counted from the first
     /// live fix's admission.
     pub red_pause_max_s: u64,
+    /// Seconds a red post-land run holds new work back (`post_land_hold_max_s`, default 10800;
+    /// 0: no limit), counted from when the hold began. Past it, every batch is still tested first.
+    pub post_land_hold_max_s: u64,
     /// `[flow] max_waiting_downstream`: new explore/develop work is admitted only while fewer
     /// tasks than this wait for a test runner or for landing (absent or 0: off) (#3129).
     pub flow_max_waiting_downstream: Option<u32>,
@@ -4606,6 +4609,10 @@ pub fn parse_project(id: &str, text: &str) -> Result<ProjectCfg, String> {
             .map(|n| n.clamp(0, u32::MAX as i64) as u32),
         red_pause_max_s: doc
             .get("red_pause_max_s")
+            .and_then(|v| v.as_integer())
+            .map_or(crate::redlane::DEFAULT_MAX_S, |n| n.max(0) as u64),
+        post_land_hold_max_s: doc
+            .get("post_land_hold_max_s")
             .and_then(|v| v.as_integer())
             .map_or(crate::redlane::DEFAULT_MAX_S, |n| n.max(0) as u64),
         flow_max_waiting_downstream: doc

@@ -2255,18 +2255,39 @@ impl Daemon {
     /// already started are not asked. A red of known reds with a fix going holds nothing
     /// ([`crate::redlane::known_reds_fixes`], #4343).
     pub fn post_land_admission_hold(&self, t: &Task) -> Option<String> {
+        self.post_land_admission_hold_at(t, now_ms())
+    }
+
+    /// [`Daemon::post_land_admission_hold`] as it is at `now` (ms).
+    pub fn post_land_admission_hold_at(&self, t: &Task, now: u64) -> Option<String> {
         if t.priority == Priority::Urgent || crate::redfix::is_red_fix(t) {
             return None;
         }
         match self.world() {
-            Ok(w) => self.post_land_hold_reason(&w, t.project),
-            Err(_) => self.landing.post_land_hold(t.project).map(|h| h.reason),
+            Ok(w) => self.post_land_hold_reason(&w, t.project, now),
+            Err(_) => self
+                .holding_post_land(t.project, now)
+                .map(|h| h.reason),
         }
     }
 
+    /// The project's post-land hold, while it is inside `post_land_hold_max_s` (#4344). Past
+    /// it new work starts again; the hold stays and still bars landing alone.
+    fn holding_post_land(&self, pid: ProjectId, now: u64) -> Option<crate::landing::PostLandHold> {
+        let max_s = self.project(pid).map_or(0, |p| p.post_land_hold_max_s);
+        self.landing
+            .post_land_hold(pid)
+            .filter(|h| !h.past_limit(max_s, now))
+    }
+
     /// Why the project's post-land hold holds it, if it does.
-    fn post_land_hold_reason(&self, w: &mason_engine::World, pid: ProjectId) -> Option<String> {
-        let h = self.landing.post_land_hold(pid)?;
+    fn post_land_hold_reason(
+        &self,
+        w: &mason_engine::World,
+        pid: ProjectId,
+        now: u64,
+    ) -> Option<String> {
+        let h = self.holding_post_land(pid, now)?;
         crate::redlane::known_reds_fixes(self, w, pid, &h.red)
             .is_none()
             .then_some(h.reason)
@@ -2300,7 +2321,7 @@ impl Daemon {
             *red_held.borrow_mut().entry(p).or_insert_with(|| {
                 (
                     crate::redlane::project_pause(self, w, p, now_ms()).is_some(),
-                    self.post_land_hold_reason(w, p).is_some(),
+                    self.post_land_hold_reason(w, p, now_ms()).is_some(),
                 )
             })
         };
