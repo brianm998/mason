@@ -27,6 +27,7 @@ fn cover() -> BatchCover {
         })),
         held: None,
         pool: None,
+        ..Default::default()
     }
 }
 

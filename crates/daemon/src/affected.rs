@@ -1181,6 +1181,27 @@ pub(crate) fn select_inner(
     fine: bool,
     by_item: bool,
 ) -> Pick {
+    select_since(
+        pkgs, changed, files, read, old, named, cov, budget, fine, by_item, None,
+    )
+}
+
+/// [`select_inner`], passing over the part of the difference that `inert` names: only the pick of
+/// what differs from a batch member's tested tree gives one ([`crate::suites::picked_since`]).
+#[allow(clippy::too_many_arguments)]
+pub(crate) fn select_since(
+    pkgs: &[Pkg],
+    changed: &[String],
+    files: &[String],
+    read: &dyn Fn(&str) -> Option<String>,
+    old: &dyn Fn(&str) -> Old,
+    named: &str,
+    cov: Option<&CoverageMap>,
+    budget: Option<&Budget>,
+    fine: bool,
+    by_item: bool,
+    inert: Option<&crate::suites::since::Inert>,
+) -> Pick {
     let mut mention_cache = BTreeMap::new();
     let all_bins: Vec<(&Pkg, String, String)> = pkgs
         .iter()
@@ -1229,6 +1250,10 @@ pub(crate) fn select_inner(
         let is_rs = path.ends_with(".rs");
         let before = old(path);
         let after = read(path);
+        // Without the lines that only declare a new module nothing can reach into.
+        let stripped = inert.and_then(|i| i.stripped.get(path.as_str()));
+        let after = stripped.cloned().or(after);
+        let new_inert = inert.is_some_and(|i| i.new_files.contains(path.as_str()));
         let change = match (&before, is_rs) {
             (_, false) | (Old::Unknown, _) => None,
             (Old::Absent, true) => Some(crate::covtext::compare(None, after.as_deref())),
@@ -1279,7 +1304,7 @@ pub(crate) fn select_inner(
         if let (Some(ch), true) = (&change, is_rs) {
             let in_src = rel.as_deref().is_some_and(|r| r.starts_with("src/"));
             let decl = ch.decls && !ch.uses_only && !(owning.is_some() && ch.mods_added_only);
-            let new_src = ch.is_new && owning.is_none() && in_src;
+            let new_src = ch.is_new && owning.is_none() && in_src && !new_inert;
             let why = if decl {
                 Some(format!(
                     "`{path}`: a `mod`, `use` or `extern crate` line changed; the coverage map cannot follow imports"

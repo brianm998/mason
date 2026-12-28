@@ -1693,6 +1693,28 @@ const STEPS: &[&str] = &[
      );",
     // (#3993) How many post-land runs of a landing gave no result. Additive.
     "ALTER TABLE postland_pending ADD COLUMN tries INTEGER NOT NULL DEFAULT 0;",
+    // (#3750) The rolling full test: per test and exit script and system the last develop commit
+    // it passed on, the last red, when a slice last asked for it and its measured time (times
+    // of 0: never); and the commits found fully tested. Additive.
+    "CREATE TABLE test_history (
+        project  TEXT NOT NULL,
+        grp      TEXT NOT NULL,
+        test     TEXT NOT NULL,
+        system   TEXT NOT NULL,
+        pass_sha TEXT NOT NULL DEFAULT '',
+        pass_ms  INTEGER NOT NULL DEFAULT 0,
+        red_sha  TEXT NOT NULL DEFAULT '',
+        red_ms   INTEGER NOT NULL DEFAULT 0,
+        tried_ms INTEGER NOT NULL DEFAULT 0,
+        took_ms  INTEGER NOT NULL DEFAULT 0,
+        PRIMARY KEY (project, grp, test, system)
+     );
+     CREATE TABLE rolling_tested (
+        project TEXT NOT NULL,
+        sha     TEXT NOT NULL,
+        at_ms   INTEGER NOT NULL,
+        PRIMARY KEY (project, sha)
+     );",
 ];
 
 pub const SCHEMA_VERSION: u32 = STEPS.len() as u32;
