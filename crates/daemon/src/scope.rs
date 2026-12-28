@@ -454,6 +454,7 @@ pub fn narrow_with_selected(
 
 /// [`narrow_with_selected`] under a step's test groups: the third part is `Some` when `filter`
 /// left something out, and the lines then are the filtered ones, the smoke set after them.
+/// `always_regression` adds the regression set whatever the change touches (decision 4060).
 #[allow(clippy::too_many_arguments)]
 pub fn narrow_grouped(
     wt: &Path,
@@ -464,8 +465,9 @@ pub fn narrow_grouped(
     budget: Option<&crate::affected::Budget>,
     fine: bool,
     filter: GroupFilter<'_>,
+    always_regression: bool,
 ) -> Result<(NarrowSelected, Option<Grouped>), String> {
-    let regression = regression_on(wt, paths, smoke);
+    let regression = always_regression || regression_on(wt, paths, smoke);
     narrow_with_old(
         wt,
         paths,
@@ -986,9 +988,22 @@ pub fn widest_level(members: &[mason_core::testing_level::Testing], w: &Wants) -
         .reduce(|a, b| if b.level > a.level { b } else { a })
 }
 
+/// Is this a task filed `full` whose test step makes the `medium` pick plus the regression set,
+/// leaving everything else to landing (decision 4060)? Not when the selector wants the whole run
+/// (there is no measured pick for such a change) nor with `override`, which means exactly `full`.
+pub fn full_narrows(t: mason_core::testing_level::Testing, w: &Wants) -> bool {
+    t.filed
+        && !t.exact
+        && t.level == mason_core::testing_level::TestingLevel::Full
+        && w.whole.is_none()
+}
+
 /// The line a test step says about the task's level; `None` for a task that filed none (the
 /// default changes nothing).
 pub fn step_line(t: mason_core::testing_level::Testing, w: &Wants) -> Option<String> {
+    if full_narrows(t, w) {
+        return Some("testing level: full: selected tests now, everything at landing".into());
+    }
     (t.filed || t.exact).then(|| effective_level(t, w).line())
 }
 
