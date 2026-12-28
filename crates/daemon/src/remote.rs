@@ -5953,11 +5953,21 @@ impl Grant {
             g.held.clear();
             return true;
         }
-        let lent = g.giver.take().map(|giver| (giver.held(), giver));
-        g.held.clear();
-        let Some((units, giver)) = lent.filter(|(units, _)| !units.is_empty()) else {
+        // Only what was lent to this run: the suites of a landing batch share one lease, and the
+        // rest of it may be another suite's run that is out on GitHub.
+        let lent = std::mem::take(&mut g.held);
+        let Some(giver) = g.giver.take() else {
             return false;
         };
+        let units: std::collections::BTreeMap<String, u32> = giver
+            .held()
+            .into_iter()
+            .filter_map(|(k, n)| Some((k.clone(), n.min(*lent.get(&k)?))))
+            .filter(|(_, n)| *n > 0)
+            .collect();
+        if units.is_empty() {
+            return false;
+        }
         giver.shrink(&units);
         g.shrunk = true;
         if let Some((dir, id)) = &g.hold {
@@ -13763,6 +13773,36 @@ mod tests {
         assert_eq!(b.used("gha"), 0, "the units go with the run");
         assert_eq!(b.used("compile"), 1, "the lease keeps its slot");
         drop(lease);
+    }
+
+    /// The suites of a landing batch share the batch's lease: one that falls back to this machine
+    /// gives back what it was lent, never the units another suite's run is out with.
+    #[test]
+    fn a_borrowed_grant_gives_back_only_what_it_was_lent() {
+        let bdir = tempfile::tempdir().unwrap();
+        let b = crate::sched::tests::runner_broker(bdir.path(), 3, 1, 0);
+        let lease = b
+            .acquire(
+                mason_core::TaskId(1),
+                "batch #1",
+                mason_scheduler::Rank::new(false, 3, 0, 1, 1, false),
+                mason_scheduler::Needs::of(&[("compile", 1), ("gha", 3)]),
+                &|| true,
+                &mut |_| {},
+            )
+            .unwrap();
+        let out = Grant::borrowed(Some(lease.giver()), units_of(2));
+        // A run that was lent nothing gives nothing back.
+        assert!(!Grant::borrowed_given_up(Some(lease.giver())).give_back());
+        assert_eq!(b.used("gha"), 3);
+        // One lent a unit gives back that unit.
+        assert!(Grant::borrowed(Some(lease.giver()), units_of(1)).give_back());
+        assert_eq!(b.used("gha"), 2);
+        assert_eq!(out.units(), units_of(2));
+        assert_eq!(b.used("compile"), 1, "the lease keeps its slot");
+        // The other run, granted fewer than it asked for, gives back what the lease has left.
+        assert!(Grant::borrowed(Some(lease.giver()), units_of(4)).give_back());
+        assert_eq!(b.used("gha"), 0);
     }
 
     #[test]
