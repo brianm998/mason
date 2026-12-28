@@ -3297,6 +3297,7 @@ pub(crate) fn run_alone_until(
         rerun_on: Default::default(),
         cut: Default::default(),
         cover: Cover::default(),
+        local_passes: false,
     };
     let _ = std::fs::create_dir_all(log_dir);
     let project_test = d
@@ -4019,6 +4020,7 @@ pub(super) fn run_once(c: &Ctx, again: &std::cell::Cell<bool>, pass: u32) {
         rerun_on: Default::default(),
         cut: Default::default(),
         cover: Cover::default(),
+        local_passes: true,
     };
     let head = |rev: &str| git::run(&c.wt, &["rev-parse", rev]).map(|s| s.trim().to_string());
     let (Ok(tree_hash), Ok(head_sha)) = (head("HEAD^{tree}"), head("HEAD")) else {

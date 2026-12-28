@@ -110,6 +110,7 @@ fn batch_who(
         rerun_on: Default::default(),
         cut: Default::default(),
         cover: Cover::default(),
+        local_passes: false,
     }
 }
 
@@ -174,6 +175,9 @@ struct Who {
     rerun_on: RerunOn,
     /// Per suite, its last run that was stopped at its time limit (decision 3834).
     cut: CutRuns,
+    /// A task's testing step: the passes of its runs on this Mac are kept for its landing
+    /// ([`record_local_passes`]).
+    local_passes: bool,
 }
 
 /// A run stopped at its time limit, as the test step's rerun of what is left reads it.
@@ -1039,6 +1043,11 @@ fn run_suite_credited(
     credited_note: &mut Option<String>,
 ) -> SuiteRun {
     let d = &who.d;
+    // The tree the worktree holds as the run starts, when it holds nothing but what is committed.
+    let committed_at_start = who
+        .local_passes
+        .then(|| crate::greenreuse::committed(cwd))
+        .flatten();
     // The test step writes the project's `test` command into its suites before it calls here;
     // a debt run, a ledger rerun and a landing batch did not, and ran `{project_test}` as a
     // command (s271). Writing it in again changes nothing for a suite that has it already.
@@ -1559,6 +1568,26 @@ fn run_suite_credited(
                 &id,
                 whole_run,
             );
+            // A run on this Mac used the worktree itself: its passes are this tree's only if it
+            // held exactly the committed files when the run started and when it ended.
+            if let Some(start) = committed_at_start.as_ref().filter(|start| {
+                ran.ran_on.is_none()
+                    && start.1 == tree.tree
+                    && crate::greenreuse::committed(cwd).as_ref() == Some(start)
+            }) {
+                record_local_passes(
+                    &who.d.store,
+                    &who.project,
+                    def,
+                    suite,
+                    &who.env,
+                    who.task.map_or(0, |t| t.0 .0),
+                    &start.1,
+                    &ran,
+                    &j,
+                    &known_names,
+                );
+            }
         }
         record_target_times(who, &suite.name, &j.output);
         record_target_counts(who, &suite.name, &j.output);

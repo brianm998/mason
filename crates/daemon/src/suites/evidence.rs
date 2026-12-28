@@ -1353,6 +1353,7 @@ fn ledger_run_tasks(
             runners: lease.as_ref().and_then(|l| l.granted_runners()),
             ..Cover::default()
         },
+        local_passes: false,
     };
     let tree = Tree {
         tree: git::run(&wt, &["rev-parse", "HEAD^{tree}"])
@@ -1704,6 +1705,18 @@ pub(super) fn evidence_of(
     whole: bool,
 ) -> Option<TestEvidence> {
     ran.ran_on.as_ref()?;
+    passes_of(suite, env, ran, j, known, whole)
+}
+
+/// [`evidence_of`] wherever the run was: what it saw pass and fail, by the same rules.
+fn passes_of(
+    suite: &Suite,
+    env: &[(String, String)],
+    ran: &Ran,
+    j: &Judged,
+    known: &[String],
+    whole: bool,
+) -> Option<TestEvidence> {
     // A develop-side exit-scripts run leaves evidence (#3127): its cache is keyed on the tree, so
     // a cached pass is a pass on this tree. Not when the scripts left out their cargo parts
     // because the cargo suite ran beside them: those passes are not the test step's.
@@ -1756,6 +1769,41 @@ pub(super) fn evidence_of(
         reds,
         listing,
     })
+}
+
+/// What a testing step's own run on this Mac saw pass, kept under [`LOCAL_STEP_KIND`] for the
+/// landing of its task. The caller has checked that the worktree held exactly `tree` when the run
+/// started and when it ended. A run that was cut leaves no pass; a red only takes back an earlier
+/// pass of the name.
+#[allow(clippy::too_many_arguments)]
+pub(super) fn record_local_passes(
+    store: &mason_store::Store,
+    project: &str,
+    def: &Definition,
+    suite: &Suite,
+    env: &[(String, String)],
+    task: u64,
+    tree: &str,
+    ran: &Ran,
+    j: &Judged,
+    known: &[String],
+) {
+    let Some(ev) = passes_of(suite, env, ran, j, known, false) else {
+        return;
+    };
+    let family = family_hash(def, suite);
+    let _ = store.drop_test_greens(project, &family, tree, LOCAL_STEP_KIND, &ev.reds);
+    if run_finished(ran) {
+        let _ = store.put_test_greens(
+            project,
+            &family,
+            tree,
+            LOCAL_STEP_KIND,
+            &ev.greens,
+            task,
+            now_ms(),
+        );
+    }
 }
 
 /// Write `ev` to the store under the key (`def_hash`, `tree`).
@@ -3340,6 +3388,86 @@ mod credit_tests {
         write_evidence(&st, "p", "h", "t", 2, "r2", &ev2, 200);
         let got = st.credited_all("p", "h", "t", crate::suites::GREEN_KIND).unwrap();
         assert_eq!(got.into_iter().collect::<Vec<_>>(), names(&["ok"]));
+    }
+
+    /// A cut run still says what its finished shards passed, as a split run's does.
+    fn local_run(st: &mason_store::Store, known: &[String], output: &str, cut: bool) {
+        let s = regex_suite("cargo-workspace");
+        let mut r = ran("local", false);
+        r.timed_out = cut;
+        r.step = cut.then(|| crate::suites::run::StepFacts {
+            finished_output: output.into(),
+            ..Default::default()
+        });
+        r.output = output.to_string();
+        let j = judge_ran(&s, &r, Path::new("."));
+        record_local_passes(st, "p", &Definition::empty(), &s, &[], 1, "t", &r, &j, known);
+    }
+
+    fn local_greens(st: &mason_store::Store) -> Vec<String> {
+        let h = family_hash(&Definition::empty(), &regex_suite("cargo-workspace"));
+        let got = st.credited_all("p", &h, "t", LOCAL_STEP_KIND).unwrap();
+        got.into_iter().collect()
+    }
+
+    #[test]
+    fn a_local_step_run_keeps_its_passes_by_the_rules_of_every_run() {
+        let (_d, st) = store();
+        let output = "test ok ... ok\ntest known ... ok\ntest flaky ... FAILED\ntest flaky ... ok\n\
+                      test bad ... FAILED\n";
+        local_run(&st, &names(&["known"]), output, false);
+        assert_eq!(local_greens(&st), names(&["ok"]));
+        // A later red takes the pass back, cut or not.
+        local_run(&st, &[], "test ok ... FAILED\n", true);
+        assert!(local_greens(&st).is_empty());
+    }
+
+    #[test]
+    fn a_cut_local_run_leaves_no_pass() {
+        let (_d, st) = store();
+        local_run(&st, &[], "test a ... ok\n", true);
+        assert!(local_greens(&st).is_empty());
+    }
+
+    #[test]
+    fn a_credited_name_of_a_local_run_is_no_pass() {
+        let (_d, st) = store();
+        let s = regex_suite("cargo-workspace");
+        let r = ran("local", false);
+        let j = judged(
+            vec![Case::pass("a"), Case::pass("s3 (cached)").credited()],
+            "",
+        );
+        record_local_passes(&st, "p", &Definition::empty(), &s, &[], 1, "t", &r, &j, &[]);
+        assert_eq!(local_greens(&st), names(&["a"]));
+    }
+
+    /// Nothing that asks the store whether a test is green sees a local step's passes.
+    #[test]
+    fn no_reader_of_green_rows_counts_a_local_pass() {
+        let (_d, st) = store();
+        let trees = names(&["t"]);
+        let before = st.green_marker("p", &trees).unwrap();
+        local_run(&st, &[], "test a ... ok\n", false);
+        assert_eq!(local_greens(&st), names(&["a"]));
+        let h = family_hash(&Definition::empty(), &regex_suite("cargo-workspace"));
+        // The nightly's reuse and CI ask these two.
+        assert!(st
+            .green_rows_of("p", &names(&["a"]), &trees)
+            .unwrap()
+            .is_empty());
+        assert_eq!(st.green_marker("p", &trees).unwrap(), before);
+        // Debts, the testing step's credit and folding ask by kind.
+        for kind in [GREEN_KIND, DEVELOP_KIND] {
+            assert!(st.credited_all("p", &h, "t", kind).unwrap().is_empty());
+            assert!(st.green_trees("p", &h, kind, 9).unwrap().is_empty());
+        }
+        // No whole run is recorded.
+        assert_eq!(st.test_green_run("p", &h, "t", GREEN_KIND).unwrap(), None);
+        assert_eq!(
+            st.test_green_run("p", &h, "t", LOCAL_STEP_KIND).unwrap(),
+            None
+        );
     }
 
     #[test]
