@@ -384,6 +384,16 @@ impl Daemon {
     /// is the one shown (#2253): the task graph draws the edge from the same answer, so the
     /// arrow and the words never disagree, and `file_hold` is asked once.
     pub fn queued_wait(&self, w: &World, t: &Task) -> Option<(String, Option<TaskId>)> {
+        self.queued_wait_with(w, t, self)
+    }
+
+    /// [`Self::queued_wait`], asking `reads` for what a build of many rows reads once.
+    pub(crate) fn queued_wait_with(
+        &self,
+        w: &World,
+        t: &Task,
+        reads: &dyn crate::rowreads::RowReads,
+    ) -> Option<(String, Option<TaskId>)> {
         use mason_core::{Activity, WaitReason};
         if t.state != State::Queued || !matches!(t.activity, Activity::Waiting(WaitReason::Slot)) {
             return None;
@@ -396,10 +406,10 @@ impl Daemon {
         if let Some(p) = crate::redlane::hold_for(self, w, t, crate::daemon::now_ms()) {
             return Some((crate::redlane::sentence(&p), None));
         }
-        if let Some((n, limit)) = self.check_hold(w, t) {
+        if let Some((n, limit)) = self.check_hold_with(w, t, reads) {
             return Some((check_hold_sentence(n, limit), None));
         }
-        if let Some(cap) = self.in_flight_hold_for(w, t) {
+        if let Some(cap) = self.in_flight_hold_with(w, t, reads) {
             return Some((crate::inflight::sentence(cap), None));
         }
         // No account the provider proxy may use is free, held or unpaced (task 1641).
@@ -412,7 +422,7 @@ impl Daemon {
         let Some((other, file)) = self.file_hold(w, t) else {
             // Nothing holds it: say why it is not held by the cap (#2978).
             return self
-                .admitted_past_cap(w, t)
+                .admitted_past_cap_with(w, t, reads)
                 .then(|| (crate::inflight::FREEZE_ADMIT.to_string(), None));
         };
         let limit = self.project(t.project).map_or(0, |p| p.hold_back_secs);
