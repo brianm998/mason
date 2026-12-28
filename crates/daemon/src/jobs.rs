@@ -1237,12 +1237,7 @@ fn wait_while_paused(c: &Ctx) -> Result<(), ()> {
     while let Some(p) = paused(&c.d, &c.project.id, what) {
         if !announced {
             announced = true;
-            let scope = if p.project.is_empty() {
-                "everything"
-            } else {
-                &p.project
-            };
-            let on = format!("paused by {} ({} for {scope})", p.owner, p.mode);
+            let on = crate::attention::pause_words(&p);
             if !c.emit(EventKind::WaitStarted {
                 task: c.task,
                 on,
