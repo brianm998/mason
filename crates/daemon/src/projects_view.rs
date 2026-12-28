@@ -369,7 +369,22 @@ fn ci_card(d: &Daemon, p: &crate::config::ProjectCfg) -> CiStatus {
         }
     }
     follow_verdict(d, p, &push_state, &mut out);
+    say_goes_on(d, p, &mut out);
     out
+}
+
+/// A red project whose known reds have their fix says so, and that it goes on (#4343).
+fn say_goes_on(d: &Daemon, p: &crate::config::ProjectCfg, card: &mut CiStatus) {
+    let said = d.project_id_by_name(&p.id).and_then(|pid| {
+        let w = d.world().ok()?;
+        crate::redlane::goes_on(d, &w, pid, crate::daemon::now_ms())
+    });
+    if let Some(said) = said {
+        if !card.line.is_empty() {
+            card.line.push_str(" \u{b7} ");
+        }
+        card.line.push_str(&said);
+    }
 }
 
 /// The card follows the base commit's verdict (#4318) once there is one: red when it is red,

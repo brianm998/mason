@@ -4316,6 +4316,9 @@ fn main() {
                 for l in develop_red_lines(p, verbose) {
                     println!("  {l}");
                 }
+                if let Some(l) = p["goes_on"].as_str() {
+                    println!("  {l}");
+                }
 
                 for l in landing_queue_eta_lines(p) {
                     println!("  {l}");
