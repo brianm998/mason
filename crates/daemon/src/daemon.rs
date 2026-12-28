@@ -177,6 +177,8 @@ pub struct Daemon {
     /// Step hosts whose process tree the stall watcher owns (so the compile-slot idle
     /// stop leaves them alone), and what it has done so far.
     pub watched: Mutex<std::collections::HashSet<String>>,
+    /// Which command hosts' processes used CPU lately, for the restart guard (`hung.rs`).
+    pub host_cpu: crate::hung::HostCpu,
     pub stall_conts: AtomicU64,
     /// The heat shed: what it holds stopped, and why (`shed.rs`).
     pub shed: crate::shed::Shed,
@@ -546,6 +548,7 @@ impl Daemon {
             stop_log: Mutex::default(),
             after_landing: Default::default(),
             watched: Mutex::default(),
+            host_cpu: Default::default(),
             stall_conts: AtomicU64::new(0),
             shed: Default::default(),
             stall_kills: AtomicU64::new(0),
@@ -2549,6 +2552,7 @@ impl Daemon {
             if read_at.is_none_or(|t| t.elapsed() >= crate::hung::EVERY) {
                 read_at = Some(std::time::Instant::now());
                 crate::hung::check(&d, &mut tracker, now_ms());
+                crate::hung::sample_hosts(&d, now_ms());
                 crate::jobs::stop_overlong_runs(&d, now_ms());
                 crate::hostedcheck::stop_unwanted(&d);
                 crate::node_exec::keep_alive(&d);

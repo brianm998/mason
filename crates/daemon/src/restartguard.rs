@@ -138,7 +138,8 @@ pub(crate) fn pool_wait(hosts_dir: &std::path::Path, task: u64) -> Option<String
 }
 
 /// The run of `task` that is alive: one open on a node or GitHub, or an agent or command that
-/// has shown progress within `[health] host_silent` (a run's progress, or its host's output).
+/// has shown progress within `[health] host_silent` (a run's progress, or its host's output), or
+/// a command host whose processes used CPU within it.
 fn live(d: &Daemon, w: &World, task: TaskId, now: u64) -> Option<String> {
     let hosts_dir = d.cfg.hosts_dir();
     if let Some(r) = crate::remote_runs::running_of(
@@ -179,7 +180,18 @@ fn live(d: &Daemon, w: &World, task: TaskId, now: u64) -> Option<String> {
     let last = started.max(progress).max(output)?;
     let quiet = now.saturating_sub(last);
     if quiet >= d.cfg.health.limits.host_silent_ms {
-        return None;
+        // Silent, but working: a test program may write nothing until it ends.
+        let worked = hosts
+            .iter()
+            .filter_map(|h| d.host_cpu.worked_at(&h.info.id))
+            .max()?;
+        let idle = now.saturating_sub(worked);
+        return (idle < d.cfg.health.limits.host_silent_ms).then(|| {
+            format!(
+                "a command host whose processes used CPU {} min ago",
+                idle / 60_000
+            )
+        });
     }
     let what = if hosts.iter().any(|h| crate::hung::is_agent_host(&h.info.id)) {
         "an agent step"

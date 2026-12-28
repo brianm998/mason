@@ -373,12 +373,16 @@ def _group_members(pgid):
 DRAIN_S = 2.0
 
 
-def run(cmd, cwd, env, limit=None, drain=DRAIN_S):
+def run(cmd, cwd, env, limit=None, drain=DRAIN_S, echo=None):
     """(status, output). The executable runs in its own session. With `limit` seconds, a run that
     outlasts it is killed (with its process group) and ends `(124, output so far + a timeout
     line)`. Once the executable itself has exited, what it left running (a child that inherited
     the output pipe) is read for `drain` seconds at most, then killed and named in the output,
-    so it cannot hold the shard open."""
+    so it cannot hold the shard open.
+
+    With `echo`, the output is also passed on while the executable runs: each call gets whole
+    lines, and the last one what remains of the returned text. A run whose output is held until
+    it ends looks silent to MASON and is restarted."""
     import select
     import time
     p = subprocess.Popen(cmd, cwd=cwd, env=env, stdin=subprocess.DEVNULL, start_new_session=True,
@@ -386,6 +390,28 @@ def run(cmd, cwd, env, limit=None, drain=DRAIN_S):
     fd = p.stdout.fileno()
     os.set_blocking(fd, False)
     chunks = []
+    partial = []  # read since the last newline, not yet passed on
+    passed = 0  # characters of the output given to `echo`
+
+    def keep(data):
+        nonlocal passed
+        chunks.append(data)
+        if echo is None:
+            return
+        head, newline, tail = data.rpartition(b"\n")
+        if not newline:
+            partial.append(data)
+            return
+        lines = (b"".join(partial) + head + newline).decode("utf-8", "replace")
+        partial[:] = [tail]
+        passed += len(lines)
+        echo(lines)
+
+    def done(status, text):
+        if echo is not None and text[passed:]:
+            echo(text[passed:])
+        return status, text
+
     start = time.monotonic()
     exited_at = None
     eof = False
@@ -413,7 +439,7 @@ def run(cmd, cwd, env, limit=None, drain=DRAIN_S):
             if not data:
                 eof = True
             else:
-                chunks.append(data)
+                keep(data)
     left = [(pid, c) for pid, c in _group_members(p.pid) if pid != p.pid]
     try:
         os.killpg(p.pid, signal.SIGKILL)
@@ -427,7 +453,7 @@ def run(cmd, cwd, env, limit=None, drain=DRAIN_S):
             data = os.read(fd, 65536)
             if not data:
                 break
-            chunks.append(data)
+            keep(data)
     except OSError:
         pass
     p.stdout.close()
@@ -437,12 +463,12 @@ def run(cmd, cwd, env, limit=None, drain=DRAIN_S):
         return text + ("" if text.endswith("\n") or not text else "\n") + line
 
     if timed_out:
-        return 124, add(f"(timed out after {limit:g} s)")
+        return done(124, add(f"(timed out after {limit:g} s)"))
     if left:
         exe = os.path.basename(cmd[0])
         for pid, c in left:
             text = add(f"test-shard: left running after {exe}: pid {pid} `{c}` (killed)")
-    return p.returncode, text
+    return done(p.returncode, text)
 
 
 def exe_limit():
@@ -702,8 +728,7 @@ def run_doc_tests(g, root, shard, shards, lists, skip, doc_done):
         kept_total += len(mine)
     failed = []
     if doc_cmd:
-        rc, out = run(doc_cmd, root, env, exe_limit())
-        emit(out)
+        rc, _ = run(doc_cmd, root, env, exe_limit(), echo=emit)
         if rc != 0:
             failed.append("doc tests")
     return kept_total, credited_total, failed
@@ -828,9 +853,8 @@ def main():
             if head:
                 # The task's own reds run first, in one invocation; a red stops the shard.
                 mine = [n for n in mine if n not in first]
-                rc, out = run([item["exe"], "--exact"] + head + lt, item["dir"], e, exe_limit())
                 emit(f"     Running {item['src']} ({item['exe']})")
-                emit(out)
+                rc, _ = run([item["exe"], "--exact"] + head + lt, item["dir"], e, exe_limit(), echo=emit)
                 ran_exes += 1
                 kept_total += len(head)
                 if rc != 0:
@@ -846,9 +870,8 @@ def main():
                     continue
                 kept = len(mine)
             cmd = [item["exe"], "--exact"] + mine + lt
-        rc, out = run(cmd, item["dir"], e, exe_limit())
         emit(f"     Running {item['src']} ({item['exe']})")
-        emit(out)
+        rc, out = run(cmd, item["dir"], e, exe_limit(), echo=emit)
         ran_exes += 1
         kept_total += kept or 0
         if rc != 0:
