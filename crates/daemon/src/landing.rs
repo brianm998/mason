@@ -15930,13 +15930,37 @@ impl Runner {
                 )
             })
         });
-        let lease = self.hold(def, needs.clone(), watch)?;
+        // A reopened batch whose suite still runs under the host it started takes that host's
+        // slots; asking again would queue it behind its own command.
+        let lease = match self.take_over_host_slots(def, &needs, watch)? {
+            Some(l) => Some(l),
+            None => self.hold(def, needs.clone(), watch)?,
+        };
         let cover = crate::suites::BatchCover {
             owner: self.owner(def, watch)?.map(Arc::new),
             held: (lease.is_some() || bound).then_some(needs),
             ..Default::default()
         };
         Ok((lease, cover))
+    }
+
+    /// The lease on `needs` that a host of this batch, still running since before a restart,
+    /// holds for it (`None`: there is no such host, or the batch has landed).
+    fn take_over_host_slots(
+        &self,
+        def: &mason_definition::Definition,
+        needs: &mason_scheduler::Needs,
+        watch: bool,
+    ) -> Result<Option<crate::sched::Lease>, String> {
+        if self.landed.load(std::sync::atomic::Ordering::SeqCst) {
+            return Ok(None);
+        }
+        let batch = self.batch_id.load(std::sync::atomic::Ordering::SeqCst);
+        Ok(self.owner(def, watch)?.and_then(|o| {
+            self.d
+                .broker
+                .take_over_batch_host(batch, o.task, needs, o.rank)
+        }))
     }
 
     /// How many tests the ledger has excused of the red round's red so far, reading it again

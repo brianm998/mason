@@ -121,6 +121,16 @@ pub fn running_holds(hosts: &Path) -> Vec<HostHold> {
         .collect()
 }
 
+/// The batch whose verification round started the host `id` (`b<batch>-r<round>...`): a run
+/// before the batch lands. A post-land run, a revert's and a check of the base after it are
+/// named otherwise.
+pub fn round_batch(id: &str) -> Option<u64> {
+    let (batch, rest) = id.strip_prefix('b')?.split_once('-')?;
+    let round = rest.strip_prefix('r')?;
+    round.starts_with(|c: char| c.is_ascii_digit()).then_some(())?;
+    batch.parse().ok()
+}
+
 /// The device a command's `MASON_DEVICE` prefix names (`lifecycle::with_device`), if any.
 pub fn device_in_command(cmd: &str) -> Option<String> {
     let rest = cmd.strip_prefix("export MASON_DEVICE='")?;
@@ -158,6 +168,20 @@ mod tests {
             ..Default::default()
         });
         assert!(read(dir.path()).is_none());
+    }
+
+    #[test]
+    fn only_a_host_of_a_verification_round_names_its_batch() {
+        assert_eq!(round_batch("b2555-r2-1-u-cargo-workspace"), Some(2555));
+        assert_eq!(round_batch("b7-r1x-floor-cargo-workspace0"), Some(7));
+        for other in [
+            "b7-post-u-cargo-workspace",
+            "b7-revert-lint-fmt",
+            "b7-untested-u-cargo-workspace",
+            "t7r2-check0",
+        ] {
+            assert_eq!(round_batch(other), None, "{other}");
+        }
     }
 
     #[test]
