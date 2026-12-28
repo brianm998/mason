@@ -2012,6 +2012,19 @@ pub(super) enum HostedErr {
     Other(String),
 }
 
+/// Before a fresh host starts for `id` (its directory `dir` holds none), take away what an
+/// earlier run under this id left in `log_dir`, such as one on GitHub: the new host is collected
+/// from the log's length, which its shorter journal refuses. A host that exists keeps all of it.
+fn clear_for_fresh_host(dir: &Path, id: &str, log_dir: &Path) -> Result<(), String> {
+    if dir.join("host.kv").exists() {
+        return Ok(());
+    }
+    for ext in ["log", "exit"] {
+        crate::remote::remove_old(&log_dir.join(format!("{id}.{ext}")))?;
+    }
+    crate::remote::discard_collected(log_dir, id)
+}
+
 #[allow(clippy::too_many_arguments)]
 pub(super) fn run_hosted_once(
     d: &Arc<Daemon>,
@@ -2072,6 +2085,7 @@ pub(super) fn run_hosted_once(
             egress.as_ref(),
         )
         .map_err(HostedErr::Other)?;
+        clear_for_fresh_host(&dir, id, log_dir).map_err(HostedErr::Other)?;
         let o = SpawnOptions {
             host_bin: d.cfg.host_bin.clone(),
             root: hosts.clone(),
@@ -3311,6 +3325,7 @@ pub(crate) fn run_alone_until(
         rerun_on: Default::default(),
         cut: Default::default(),
         cover: Cover::default(),
+        local_passes: false,
     };
     let _ = std::fs::create_dir_all(log_dir);
     let project_test = d
@@ -4030,6 +4045,7 @@ pub(super) fn run_once(c: &Ctx, again: &std::cell::Cell<bool>, pass: u32) {
         rerun_on: Default::default(),
         cut: Default::default(),
         cover: Cover::default(),
+        local_passes: true,
     };
     let head = |rev: &str| git::run(&c.wt, &["rev-parse", rev]).map(|s| s.trim().to_string());
     let (Ok(tree_hash), Ok(head_sha)) = (head("HEAD^{tree}"), head("HEAD")) else {
@@ -4565,11 +4581,18 @@ pub(super) fn run_once(c: &Ctx, again: &std::cell::Cell<bool>, pass: u32) {
                         // tests still run is not known, so the selection check does not apply.
                         suite.selected_tests.clear();
                         if let Some(dc) = suite.dev_command.as_deref() {
-                            suite.command = crate::scope::expand(
-                                dc,
-                                &crate::scope::Narrow::Targets(plan.groups.clone()),
-                                false,
-                            );
+                            let mut left = crate::scope::Narrow::Targets(plan.groups.clone());
+                            // A part of a pick that fits also fits; the command stays as it is
+                            // should it not.
+                            if let Ok(widened) =
+                                fit_narrow(&mut left, |n| crate::scope::expand(dc, n, false).len())
+                            {
+                                if let Some(note) = widened_note(&name, &widened) {
+                                    details.push(note.clone());
+                                    notes.push(note);
+                                }
+                                suite.command = crate::scope::expand(dc, &left, false);
+                            }
                         }
                     }
                     who.reuse = Some(Arc::new(plan));
@@ -6743,9 +6766,9 @@ mod raise_total_tests {
 #[cfg(test)]
 mod attempts_tests {
     use super::{
-        discard_host, host_is_stale, host_key_file, plan_recovery, progress_text, read_attempts,
-        restart_decision, run_key_for, selection_change, write_attempts, Attempt, Plan, RestartRun,
-        RunInfo,
+        clear_for_fresh_host, discard_host, host_is_stale, host_key_file, plan_recovery,
+        progress_text, read_attempts, restart_decision, run_key_for, selection_change,
+        write_attempts, Attempt, Plan, RestartRun, RunInfo,
     };
 
     fn at(list: &[(&str, &str)]) -> Vec<Attempt> {
@@ -6811,6 +6834,47 @@ mod attempts_tests {
             "its directory is gone, so a fresh host starts"
         );
         assert!(!logs.join("t1r1-u-unit.log").exists());
+    }
+
+    #[test]
+    fn a_fresh_host_clears_the_old_log_and_a_live_one_keeps_it() {
+        let t = tempfile::tempdir().unwrap();
+        let (dir, logs) = (t.path().join("host"), t.path().join("logs"));
+        std::fs::create_dir_all(&dir).unwrap();
+        std::fs::create_dir_all(&logs).unwrap();
+        let id = "t1r1-u-unit";
+        let file = |ext: &str| logs.join(format!("{id}.{ext}"));
+        let left = ["log", "exit", "where", "shard-1.log", "remote"];
+        let seed = |collected: u8| {
+            for ext in left {
+                std::fs::write(file(ext), "old").unwrap();
+            }
+            let record = format!("sha=abc\ncollected={collected}\nparts=1:1:0:0:1:1\n");
+            std::fs::write(file("remote"), record).unwrap();
+        };
+        let there = || left.map(|ext| file(ext).exists());
+
+        seed(1);
+        std::fs::write(dir.join("host.kv"), "x=1\n").unwrap();
+        clear_for_fresh_host(&dir, id, &logs).unwrap();
+        assert_eq!(there(), [true; 5], "a host that exists keeps everything");
+
+        std::fs::remove_file(dir.join("host.kv")).unwrap();
+        clear_for_fresh_host(&dir, id, &logs).unwrap();
+        assert_eq!(there(), [false; 5]);
+
+        seed(0);
+        clear_for_fresh_host(&dir, id, &logs).unwrap();
+        assert_eq!(
+            there(),
+            [false, false, true, true, true],
+            "a run that was not collected may be live: its record stays"
+        );
+
+        // A log that cannot be removed (here a directory) is named.
+        std::fs::create_dir(file("log")).unwrap();
+        let why = clear_for_fresh_host(&dir, id, &logs).unwrap_err();
+        assert!(why.contains(&file("log").display().to_string()), "{why}");
     }
 
     #[test]

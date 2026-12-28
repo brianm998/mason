@@ -3709,7 +3709,8 @@ impl Store {
                          SELECT DISTINCT k.tree, n.name FROM test_green_keys k \
                          CROSS JOIN test_green_names n \
                          CROSS JOIN test_greens g ON g.key_id = k.id AND g.name_id = n.id \
-                         WHERE k.project = ? AND k.host_kind <> 'develop' AND k.tree IN ({t_marks}) \
+                         WHERE k.project = ? AND k.host_kind NOT IN ('develop', 'local-step') \
+                         AND k.tree IN ({t_marks}) \
                          AND n.name IN ({n_marks}) \
                          AND NOT EXISTS (SELECT 1 FROM reds r WHERE r.tree = k.tree \
                            AND (r.test = n.name \
@@ -3740,8 +3741,8 @@ impl Store {
 
     /// A cheap marker of the green and red rows of `trees`: while it is the same,
     /// [`Store::green_rows_of`] answers the same for the same names and trees. It is the number
-    /// and the sum of the newest times of the green keys (`develop` ones left out, which are no
-    /// green rows), then of the red rows. A green added
+    /// and the sum of the newest times of the green keys (`develop` and `local-step` ones left
+    /// out, which are no green rows), then of the red rows. A green added
     /// to a key always moves its `last_ms` on, and a red added or recorded again moves the
     /// second pair.
     pub fn green_marker(&self, project: &str, trees: &[String]) -> Result<[i64; 4], StoreError> {
@@ -3755,7 +3756,7 @@ impl Store {
                     (
                         0,
                         "COALESCE(SUM(last_ms), 0) FROM test_green_keys \
-                         WHERE host_kind <> 'develop' AND",
+                         WHERE host_kind NOT IN ('develop', 'local-step') AND",
                     ),
                     (2, "COALESCE(SUM(at_ms), 0) FROM test_reds WHERE"),
                 ] {
