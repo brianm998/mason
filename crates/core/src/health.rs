@@ -409,6 +409,10 @@ pub struct Facts {
     /// marked on the loop during that stall (`unknown` or `none`: no work was marked then).
     pub late_worst_ms: u64,
     pub late_work: String,
+    /// At that stall: the 1-minute load average (percent of the CPUs, `None`: unknown) and the
+    /// work marked on the loop during it. High load with no long work means starvation.
+    pub late_load: Option<u32>,
+    pub late_marks: Vec<String>,
     /// Tasks whose landing failed lately and tasks that landed lately (MASON's own project).
     pub landing_failed: u32,
     pub landed: u32,
@@ -1319,25 +1323,42 @@ pub fn judge(x: &Facts, l: &Limits) -> Vec<Finding> {
             "daemon",
             Severity::Warn,
             format!("the event loop woke late {} times lately", x.late_loops),
-            if x.late_worst_ms > 0 {
-                if matches!(x.late_work.as_str(), "" | "none" | "unknown") {
-                    vec![format!(
-                        "worst stall {} ms, no work marked on the loop during it",
-                        x.late_worst_ms
-                    )]
-                } else {
-                    vec![format!(
-                        "worst stall {} ms, work on the loop: {}",
-                        x.late_worst_ms, x.late_work
-                    )]
-                }
-            } else {
-                vec![]
-            },
+            late_evidence(x),
         ));
     }
     out.sort_by(|a, b| a.key.cmp(&b.key));
     out
+}
+
+/// What the worst late wake saw; nothing when no stall length is known.
+fn late_evidence(x: &Facts) -> Vec<String> {
+    if x.late_worst_ms == 0 {
+        return vec![];
+    }
+    let stall = if matches!(x.late_work.as_str(), "" | "none" | "unknown") {
+        format!(
+            "worst stall {} ms, no work marked on the loop during it",
+            x.late_worst_ms
+        )
+    } else {
+        format!(
+            "worst stall {} ms, work on the loop: {}",
+            x.late_worst_ms, x.late_work
+        )
+    };
+    let load = x.late_load.map_or_else(
+        || "unknown".to_string(),
+        |p| format!("{p}% (1-minute average)"),
+    );
+    let marks = if x.late_marks.is_empty() {
+        "none".to_string()
+    } else {
+        x.late_marks.join(", ")
+    };
+    vec![
+        stall,
+        format!("load at that stall: {load}; marked during it: {marks}"),
+    ]
 }
 
 /// The findings not handled within the cooldown. `handled` is (key, when it was handled).
@@ -2936,6 +2957,35 @@ mod tests {
             .unwrap()
             .evidence
             .is_empty());
+    }
+
+    #[test]
+    fn the_late_loop_finding_names_the_load_and_marks() {
+        let mut x = Facts {
+            late_loops: 3,
+            late_worst_ms: 900,
+            late_load: Some(100),
+            late_marks: vec!["disk-probe".into(), "GET_/api/tasks".into()],
+            ..Default::default()
+        };
+        let line = |x: &Facts| {
+            judge(x, &l())
+                .into_iter()
+                .find(|f| f.key == "daemon:late-loop")
+                .unwrap()
+                .evidence
+                .join("\n")
+        };
+        let ev = line(&x);
+        assert!(ev.contains("load at that stall: 100%"), "{ev}");
+        assert!(ev.contains("disk-probe, GET_/api/tasks"), "{ev}");
+        x.late_load = None;
+        x.late_marks.clear();
+        let ev = line(&x);
+        assert!(
+            ev.contains("load at that stall: unknown; marked during it: none"),
+            "{ev}"
+        );
     }
 
     #[test]
