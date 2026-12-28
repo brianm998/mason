@@ -156,9 +156,9 @@ fn a_red_batch_does_not_hold_the_next_batch() {
     assert!(!h.w.on_main("x/bad.red"));
 }
 
-/// A batch whose own run is red at once and whose rerun hangs, so the hunt ends at its cap with
-/// every member a suspect. `release` lets the later runs over the bad task be red; while the
-/// file `hold` exists a green run waits for `release` too.
+/// A batch that is red at once, while every run over only some of its members hangs until
+/// `release`: its bisect stands still, the hunt ends at its cap with every member a suspect, and
+/// the halves wait too until they are released.
 struct Stuck {
     w: W,
     dir: PathBuf,
@@ -170,22 +170,30 @@ impl Stuck {
     /// One task per name, in that order; the one named `bad` makes `alpha` red.
     fn new(names: &[&str]) -> Stuck {
         let dir = tempfile::tempdir().unwrap().keep();
+        let files: Vec<String> = names
+            .iter()
+            .map(|n| match *n {
+                "bad" => "x/bad.red".to_string(),
+                n => format!("x/{n}.txt"),
+            })
+            .collect();
         let alpha = format!(
-            "wait_release() {{ while [ ! -e '{d}/release' ] && kill -0 {owner} 2>/dev/null; \
-             do sleep 0.2; done; }}\n\
-             if [ -e x/bad.red ]; then\n\
-             if [ -e '{d}/seen' ]; then wait_release; fi\n\
-             touch '{d}/seen'\n\
-             echo '1..1'; echo 'not ok 1 - alpha'; exit 1\n\
+            "n=0\n\
+             for f in {all}; do if [ -e $f ]; then n=$((n+1)); fi; done\n\
+             if [ $n -gt 0 ] && [ $n -lt {total} ]; then\n\
+             while [ ! -e '{d}/release' ] && kill -0 {owner} 2>/dev/null; do sleep 0.2; done\n\
              fi\n\
-             if [ -e '{d}/hold' ]; then touch '{d}/held'; wait_release; fi\n\
-             echo '1..1'\necho 'ok 1 - alpha'\n",
+             echo '1..1'\n\
+             if [ -e x/bad.red ]; then echo 'not ok 1 - alpha'; exit 1; fi\n\
+             echo 'ok 1 - alpha'\n",
+            all = files.join(" "),
+            total = files.len(),
             d = dir.display(),
             owner = std::process::id()
         );
         let toml = TOML
             .replace("max_size = 2", &format!("max_size = {}", names.len()))
-            .replace(r#""blame-by-impact", "bisect""#, "");
+            .replace(r#""blame-by-impact", "#, "");
         let w = world(
             &toml,
             &[
@@ -196,17 +204,20 @@ impl Stuck {
         );
         let ids: Vec<TaskId> = names
             .iter()
-            .map(|n| {
-                let file = match *n {
-                    "bad" => "x/bad.red".to_string(),
-                    n => format!("x/{n}.txt"),
-                };
-                w.task(n, &[(&file, "1")])
-            })
+            .zip(&files)
+            .map(|(n, f)| w.task(n, &[(f, "1")]))
             .collect();
         let bad = ids[names.iter().position(|n| *n == "bad").unwrap()];
-        let seen = dir.join("seen");
-        wait_for("the batch to go red", 240, || seen.exists());
+        // The batch's own run is red and its search has started.
+        wait_for_reporting(
+            "the batch to be searched",
+            240,
+            || {
+                let rows = w.d.store.batches(Some("scratch"), 20).unwrap();
+                rows.iter().any(|b| b.phase == "red")
+            },
+            || report(&w, &ids),
+        );
         Stuck { w, dir, ids, bad }
     }
 
@@ -307,14 +318,12 @@ fn a_task_red_alone_goes_back_and_the_others_land() {
 #[test]
 fn a_division_survives_a_restart() {
     let h = Stuck::new(&["one", "bad"]);
-    h.touch("hold");
     h.cap();
     // The first half is held in its verification, so the second still waits.
-    let held = h.dir.join("held");
     wait_for_reporting(
-        "the first half to be tested",
+        "the first half to form",
         240,
-        || held.exists(),
+        || h.w.d.store.batches(Some("scratch"), 20).unwrap().len() > 1,
         || report(&h.w, &h.ids),
     );
     let first = h.first().id;
