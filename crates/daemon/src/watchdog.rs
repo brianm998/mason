@@ -11,6 +11,7 @@ use std::time::{Duration, Instant};
 pub async fn run(d: Arc<Daemon>) {
     let tick = Duration::from_millis(50);
     loop {
+        d.take_marked();
         let t = Instant::now();
         tokio::select! {
             _ = tokio::time::sleep(tick) => {}
