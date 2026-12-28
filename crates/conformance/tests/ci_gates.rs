@@ -335,7 +335,8 @@ fn features_toml_selects_only_client_conformance() {
     let text = std::fs::read_to_string(root().join(".mason/mason.toml")).unwrap();
     let line = impact_line(&text, "clients/features.toml");
     let rhs = line.split_once('=').unwrap().1.trim();
-    assert_eq!(rhs, "[\"client-conformance\"]", "{line}");
+    // `repo-scan` is on every line (decision 4051) and builds nothing.
+    assert_eq!(rhs, "[\"client-conformance\", \"repo-scan\"]", "{line}");
 }
 
 #[test]

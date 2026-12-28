@@ -4,12 +4,14 @@
 //!
 //! The waits cut in #2887-#2889 came from production values leaking into test worlds (a 30 s
 //! landing window, a 60 s agent sleep). Three checks keep the next one out, none of which starts
-//! a daemon: every timer field of `DaemonConfig` is classified, a world made by `Scratch::config`
-//! keeps no timer of 5 s or more at its production value unless the field is listed with a
-//! reason, and a landing window over 5 s in a test file is listed with a reason.
+//! a daemon: every timer field of `DaemonConfig` is classified in `TIMERS`, a world made by
+//! `Scratch::config` keeps no timer of 5 s or more at its production value unless the field is
+//! listed with a reason, and a landing window over 5 s in a test file is listed with a reason.
+//! The first and the third only read text, so they are the `daemon-timers` and `long-windows`
+//! checks of scripts/check-repo-scan.py (#4317); the lists are here and in ../long-windows.tsv.
 
 use std::collections::BTreeSet;
-use std::path::{Path, PathBuf};
+use std::path::PathBuf;
 use std::time::Duration;
 
 use crate::support::Scratch;
@@ -93,210 +95,7 @@ const PRODUCTION_ON_PURPOSE: &[(&str, &str)] = &[
     ("schedule_tick", "A 30 s tick of the recurring jobs; tests of schedules set their own, and other tests do not wait for a job."),
 ];
 
-const LAND_NOW: &str = "The window stays open on purpose so that only land-now (or a testing pause or a close) lands the tasks; waiting it out would change the test.";
-const BATCHING: &str = "The test files several tasks that must form one batch; the window is what holds them together and the test does not wait for it to run out.";
-const OTHER_SETTINGS: &str = "Fallback and resolver tests read the landing file for other settings (the window is long so that nothing lands by itself while they look at the queue).";
-const NOT_LANDING: &str = "Not a landing-timing test: the landing file only has to parse, no task is filed to land, so the window is never run.";
-
-/// Test files with a landing window over 5 s, and why each stays.
-const LONG_WINDOWS: &[(&str, &str)] = &[
-    ("ahead_without_resolver.rs", OTHER_SETTINGS),
-    ("card_rows.rs", LAND_NOW),
-    ("ci_held.rs", BATCHING),
-    ("ci_infra.rs", BATCHING),
-    ("ci_stuck.rs", BATCHING),
-    ("conflict_prediction.rs", BATCHING),
-    ("conflict_views.rs", OTHER_SETTINGS),
-    ("daemon_teardown.rs", NOT_LANDING),
-    ("deadlock_break.rs", NOT_LANDING),
-    ("diagnose_cause.rs", BATCHING),
-    ("downloads_suspect.rs", NOT_LANDING),
-    ("downloads_view.rs", NOT_LANDING),
-    ("early_land_immune.rs", BATCHING),
-    ("editor.rs", LAND_NOW),
-    ("editor_apply_clean.rs", NOT_LANDING),
-    ("express_mode.rs", BATCHING),
-    ("fallback_lease.rs", OTHER_SETTINGS),
-    ("force_binding.rs", LAND_NOW),
-    ("ladder_base_first.rs", BATCHING),
-    ("land_now_member_alone.rs", LAND_NOW),
-    ("land_now_once.rs", LAND_NOW),
-    ("land_now_one_member.rs", LAND_NOW),
-    ("land_now_outcomes.rs", LAND_NOW),
-    ("landing.rs", LAND_NOW),
-    ("landing_abandon.rs", LAND_NOW),
-    ("landing_adaptive_size.rs", LAND_NOW),
-    ("landing_badges.rs", BATCHING),
-    ("landing_base_red_lands.rs", BATCHING),
-    ("landing_base_red_verdict.rs", BATCHING),
-    ("landing_cards.rs", LAND_NOW),
-    ("landing_cheap_ladder.rs", BATCHING),
-    ("landing_client_tier.rs", OTHER_SETTINGS),
-    ("landing_close_window.rs", LAND_NOW),
-    ("landing_collect.rs", LAND_NOW),
-    ("landing_cutoff_rerun.rs", BATCHING),
-    ("landing_definition_check.rs", BATCHING),
-    ("landing_drain_line.rs", LAND_NOW),
-    ("landing_env_wait.rs", BATCHING),
-    ("landing_fast_tier.rs", BATCHING),
-    ("landing_fix_budget.rs", BATCHING),
-    ("landing_fix_lint_signature.rs", BATCHING),
-    ("landing_fix_race.rs", BATCHING),
-    ("landing_fix_rung.rs", BATCHING),
-    ("landing_rejudge_on_ledger.rs", BATCHING),
-    ("landing_floor.rs", LAND_NOW),
-    ("landing_forget_red.rs", LAND_NOW),
-    ("landing_infra_red_reuse.rs", BATCHING),
-    ("landing_hold.rs", BATCHING),
-    ("landing_lint_blame_first.rs", BATCHING),
-    ("landing_lint_split.rs", BATCHING),
-    ("landing_modes.rs", BATCHING),
-    ("landing_moved_base.rs", BATCHING),
-    ("landing_queue_waits.rs", BATCHING),
-    ("landing_minimum.rs", BATCHING),
-    ("landing_new_tests.rs", LAND_NOW),
-    ("landing_red_leaves_line.rs", BATCHING),
-    ("landing_red_tests.rs", BATCHING),
-    ("landing_red_unblock.rs", BATCHING),
-    ("landing_risk_classes.rs", BATCHING),
-    ("landing_size_rate.rs", NOT_LANDING),
-    ("landing_skip.rs", BATCHING),
-    ("landing_solo_batch.rs", BATCHING),
-    ("landing_split.rs", BATCHING),
-    ("landing_split_recheck.rs", BATCHING),
-    ("landing_subbatches.rs", BATCHING),
-    ("landing_untested_alone.rs", BATCHING),
-    ("landing_untested_batch.rs", BATCHING),
-    ("lint_blame_by_cause.rs", BATCHING),
-    ("project_ci_card.rs", NOT_LANDING),
-    ("project_ci_card_full.rs", NOT_LANDING),
-    ("project_problems.rs", NOT_LANDING),
-    ("projects_view.rs", LAND_NOW),
-    ("queued_in_base.rs", LAND_NOW),
-    ("red_full_test_admits.rs", "The test reads the queue text of a task waiting for the batch window; a short window could close before it is read, and nothing waits it out."),
-    ("regression_set.rs", BATCHING),
-    ("release_accounting.rs", NOT_LANDING),
-    ("release_accounting_draft_tag.rs", NOT_LANDING),
-    ("release_auto.rs", NOT_LANDING),
-    ("release_ci_gate.rs", NOT_LANDING),
-    ("release_ci_rerun.rs", NOT_LANDING),
-    ("release_commands.rs", NOT_LANDING),
-    ("release_config.rs", NOT_LANDING),
-    ("release_downloads_route.rs", NOT_LANDING),
-    ("release_notes.rs", NOT_LANDING),
-    ("release_notes_footer.rs", NOT_LANDING),
-    ("release_plans.rs", NOT_LANDING),
-    ("release_repo_schedule.rs", NOT_LANDING),
-    ("release_settings.rs", NOT_LANDING),
-    ("release_version.rs", NOT_LANDING),
-    ("resolver_scope.rs", OTHER_SETTINGS),
-    ("restart_rule.rs", LAND_NOW),
-    ("split_delta_after_early_land.rs", BATCHING),
-    ("suite_builds.rs", BATCHING),
-    ("test_step_defer.rs", BATCHING),
-    ("testing_pause_batching.rs", LAND_NOW),
-    ("testing_pause_end.rs", BATCHING),
-    ("testing_pause_start.rs", LAND_NOW),
-    ("testing_pause_suggest.rs", LAND_NOW),
-    ("testing_pause_view.rs", LAND_NOW),
-    ("trust_review_landing.rs", BATCHING),
-    ("trust_review_paths.rs", BATCHING),
-    ("untested_hotspot_batch.rs", BATCHING),
-    ("update_finished_build.rs", NOT_LANDING),
-    ("whole_once_per_split.rs", BATCHING),
-];
-
 const LIMIT: Duration = Duration::from_secs(5);
-
-fn root() -> PathBuf {
-    Path::new(env!("CARGO_MANIFEST_DIR")).to_path_buf()
-}
-
-/// The names of the timer fields in the text of config.rs: `pub name: Duration` and
-/// `pub name: Vec<Duration>` inside `DaemonConfig`. Pure.
-fn timer_fields(src: &str) -> BTreeSet<String> {
-    let mut out = BTreeSet::new();
-    let mut inside = false;
-    for line in src.lines() {
-        let t = line.trim();
-        if t.starts_with("pub struct DaemonConfig") {
-            inside = true;
-            continue;
-        }
-        if inside && line.starts_with('}') {
-            break;
-        }
-        if !inside {
-            continue;
-        }
-        if let Some(rest) = t.strip_prefix("pub ") {
-            if let Some((name, ty)) = rest.split_once(": ") {
-                if matches!(ty.trim_end_matches(','), "Duration" | "Vec<Duration>") {
-                    out.insert(name.to_string());
-                }
-            }
-        }
-    }
-    out
-}
-
-/// The windows, in seconds, written as `window = "<n>s|m|h"` (the quotes may be escaped).
-/// Pure.
-fn windows(text: &str) -> Vec<u64> {
-    let key = concat!("win", "dow = ");
-    let mut out = vec![];
-    for part in text.split(key).skip(1) {
-        let p = part.trim_start_matches('\\');
-        let Some(p) = p.strip_prefix('"') else {
-            continue;
-        };
-        let digits: String = p.chars().take_while(char::is_ascii_digit).collect();
-        let Ok(n) = digits.parse::<u64>() else {
-            continue;
-        };
-        let unit = p[digits.len()..].chars().next();
-        let secs = match unit {
-            Some('s') => n,
-            Some('m') => n * 60,
-            Some('h') => n * 3600,
-            _ => continue,
-        };
-        out.push(secs);
-    }
-    out
-}
-
-fn it_files() -> Vec<(String, String)> {
-    let dir = root().join("tests/it");
-    let mut v: Vec<(String, String)> = std::fs::read_dir(&dir)
-        .expect("tests/it")
-        .filter_map(Result::ok)
-        .map(|e| e.path())
-        .filter(|p| p.extension().is_some_and(|x| x == "rs"))
-        .map(|p| {
-            let name = p.file_name().unwrap().to_string_lossy().into_owned();
-            (name, std::fs::read_to_string(&p).unwrap())
-        })
-        .filter(|(name, _)| name != "test_timers.rs")
-        .collect();
-    v.sort();
-    v
-}
-
-#[test]
-fn every_daemon_timer_field_is_classified() {
-    let src = std::fs::read_to_string(root().join("src/config.rs")).unwrap();
-    let found = timer_fields(&src);
-    let listed: BTreeSet<String> = TIMERS.iter().map(|(n, _)| n.to_string()).collect();
-    let missing: Vec<_> = found.difference(&listed).collect();
-    let stale: Vec<_> = listed.difference(&found).collect();
-    assert!(
-        missing.is_empty(),
-        "timer fields of DaemonConfig not in TIMERS (add them, and to PRODUCTION_ON_PURPOSE with a reason or lower them in Scratch::config): {missing:?}"
-    );
-    assert!(stale.is_empty(), "TIMERS names fields that are gone: {stale:?}");
-    assert_eq!(listed.len(), TIMERS.len(), "a field is listed twice in TIMERS");
-}
 
 #[test]
 fn a_test_world_keeps_no_production_timer_without_a_reason() {
@@ -325,29 +124,4 @@ fn a_test_world_keeps_no_production_timer_without_a_reason() {
         bad.is_empty(),
         "a test world keeps these timers at the production value: lower them in Scratch::config, or list them in PRODUCTION_ON_PURPOSE with a reason: {bad:?}"
     );
-}
-
-#[test]
-fn landing_windows_over_five_seconds_are_listed_with_a_reason() {
-    let files = it_files();
-    let listed: BTreeSet<&str> = LONG_WINDOWS.iter().map(|(f, _)| *f).collect();
-    assert_eq!(listed.len(), LONG_WINDOWS.len(), "a file is listed twice");
-    let mut unlisted = vec![];
-    let mut has_long = BTreeSet::new();
-    for (name, text) in &files {
-        if windows(text).iter().any(|s| *s > LIMIT.as_secs()) {
-            has_long.insert(name.as_str());
-            if !listed.contains(name.as_str()) {
-                unlisted.push(name.as_str());
-            }
-        }
-    }
-    assert!(
-        unlisted.is_empty(),
-        "these files have a landing window over 5 s: lower it, or list the file in LONG_WINDOWS with a reason: {unlisted:?}"
-    );
-    for (f, reason) in LONG_WINDOWS {
-        assert!(!reason.trim().is_empty(), "{f} has no reason");
-        assert!(has_long.contains(f), "{f} is listed but has no window over 5 s any more (or is gone)");
-    }
 }
