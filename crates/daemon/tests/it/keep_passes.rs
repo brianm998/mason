@@ -20,32 +20,41 @@ use std::sync::Arc;
 use std::time::Duration;
 use support::*;
 
-/// `hang`: after the tests of `a` and `b` but the last, print half a line and block, until the
-/// file `<log>.go` exists. `red-b`: `b_two` fails while `crates/b/src/lib.rs` has no `fixed`.
+/// Logs the names of the tests it runs, one line a run. `crates/b/hang`: before `b_two`, print
+/// half a line and block, until the file `<log>.go` exists. `crates/b/red-b`: `b_two` fails while
+/// `crates/b/src/lib.rs` has no `fixed`.
 const RUN: &str = r##"#!/bin/sh
 log="$1"; shift
-echo "$*" >> "$log"
-all=" $* "
 pkgs=""; prev=""
 for w in "$@"; do
   [ "$prev" = "-p" ] && pkgs="$pkgs $w"
   prev="$w"
 done
 [ -z "$pkgs" ] && pkgs="a b"
-rc=0
-for c in $pkgs; do
-  for t in "${c}_one" "${c}_two"; do
-    case "$all" in *" --skip $t "*) continue ;; esac
-    if [ $t = b_two ] && [ -e hang ] && [ ! -e "$log.go" ]; then
-      printf 'test b_two ... o'
-      exec sleep 600
-    fi
-    if [ $t = b_two ] && [ -e red-b ] && ! grep -q fixed crates/b/src/lib.rs; then
-      echo "test $t ... FAILED"; rc=1
-    else
-      echo "test $t ... ok"
-    fi
+todo=""
+if [ "$1" = rerun ]; then
+  shift; todo="$*"
+else
+  all=" $* "
+  for c in $pkgs; do
+    for t in "${c}_one" "${c}_two"; do
+      case "$all" in *" --skip $t "*) continue ;; esac
+      todo="$todo $t"
+    done
   done
+fi
+echo $todo >> "$log"
+rc=0
+for t in $todo; do
+  if [ $t = b_two ] && [ -e crates/b/hang ] && [ ! -e "$log.go" ]; then
+    printf 'test b_two ... o'
+    exec sleep 600
+  fi
+  if [ $t = b_two ] && [ -e crates/b/red-b ] && ! grep -q fixed crates/b/src/lib.rs; then
+    echo "test $t ... FAILED"; rc=1
+  else
+    echo "test $t ... ok"
+  fi
 done
 exit $rc
 "##;
@@ -209,7 +218,7 @@ fn both(marker: &str) -> Value {
 
 #[test]
 fn a_cut_off_run_keeps_the_tests_that_had_passed_and_a_retry_runs_only_the_rest() {
-    let fx = start(json!([[both("hang"), submit()]]));
+    let fx = start(json!([[both("crates/b/hang"), submit()]]));
     let reason = fx.step_failed();
     assert!(reason.contains("no result"), "{reason}");
     // The half line of `b_two` is no pass.
@@ -231,25 +240,22 @@ fn a_cut_off_run_keeps_the_tests_that_had_passed_and_a_retry_runs_only_the_rest(
     )
     .unwrap();
     wait_state(&fx.d, fx.t, State::Landed, 240);
-    let again = fx.runs()[before].clone();
-    // `a` passed whole and is not asked for; of `b` only `b_two` is left.
-    assert!(!again.contains("-p a"), "{:?}", fx.runs());
-    assert!(again.contains("--skip b_one"), "{:?}", fx.runs());
-    assert!(!again.contains("--skip b_two"), "{:?}", fx.runs());
+    // Only the test that had not finished runs again.
+    assert_eq!(fx.runs()[before], "b_two", "{:?}", fx.runs());
 }
 
 #[test]
 fn the_next_round_after_a_change_runs_only_what_the_change_can_affect() {
     let fx = start(json!([
-        [both("red-b"), submit()],
+        [both("crates/b/red-b"), submit()],
         [commit("echo '// fixed' >> crates/b/src/lib.rs"), submit()]
     ]));
     wait_state(&fx.d, fx.t, State::Landed, 240);
     let runs = fx.runs();
-    let step: Vec<&String> = runs.iter().filter(|r| r.starts_with("-p ")).collect();
-    assert!(step[0].contains("-p a"), "{runs:?}");
-    let last = step.last().unwrap();
+    assert_eq!(runs[0], "a_one a_two b_one b_two", "{runs:?}");
     // `a` passed in the red round and the fix in `b` cannot reach it.
-    assert!(!last.contains("-p a"), "{runs:?}");
-    assert!(last.contains("-p b"), "{runs:?}");
+    let later = &runs[1..];
+    assert!(!later.is_empty(), "{runs:?}");
+    assert!(!later.iter().any(|r| r.contains("a_")), "{runs:?}");
+    assert!(later.iter().any(|r| r.contains("b_two")), "{runs:?}");
 }
