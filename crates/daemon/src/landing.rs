@@ -21227,6 +21227,8 @@ impl Runner {
         pick: &dyn Fn(&Path) -> Picked,
     ) -> Option<Option<crate::suites::OverRun>> {
         let d = &self.d;
+        // The batch has finished: without this the sweep stops these hosts as left over (#4301).
+        let _in_use = d.after_landing.enter(label);
         let p = self.project().clone();
         let claim = d
             .landing
@@ -22344,6 +22346,7 @@ impl Runner {
             return no(&format!("the revert's checkout could not be set up: {e}"));
         }
         let prefix = format!("b{cb}-revert");
+        let _in_use = d.after_landing.enter(&prefix);
         let lint = self.lint_checks(def, &wt, log_dir, &prefix);
         if !lint.green {
             drop_wt();
@@ -22454,6 +22457,8 @@ impl Runner {
         let not_run = |why: String| Some(PostLandEnd::NoResult(why));
         self.step(StepId::PostLand);
         self.plan_step_suites(StepId::PostLand, &tier.suites, |_| "post-land".into());
+        // The batch may have finished: keep the sweep off this run's hosts (#4301).
+        let _in_use = d.after_landing.enter(&format!("b{batch_id}-post"));
         let wt = self
             .int_wt()
             .with_file_name(format!("{}-post{}", p.id, self.slot));
