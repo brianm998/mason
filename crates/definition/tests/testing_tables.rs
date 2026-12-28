@@ -79,6 +79,30 @@ fn problems(text: &str) -> Vec<String> {
 }
 
 #[test]
+fn a_suite_may_set_its_own_memory_limit() {
+    let at = "[suite.unit]\n";
+    assert!(BASE.contains(at));
+    let with = |v: &str| BASE.replacen(at, &format!("{at}memory_limit_mb = {v}\n"), 1);
+    let limit = |text: &str| {
+        parse(text)
+            .unwrap()
+            .testing
+            .suite("unit")
+            .unwrap()
+            .memory_limit_mb
+    };
+    assert_eq!(limit(BASE), None);
+    assert_eq!(limit(&with("40000")), Some(40_000));
+    assert_eq!(limit(&with("0")), Some(0), "no limit");
+    let bad = problems(&with("\"40 GB\""));
+    assert!(
+        bad.iter()
+            .any(|m| m.contains("must be a whole number of MB")),
+        "{bad:?}"
+    );
+}
+
+#[test]
 fn the_testing_tables_parse_into_the_model() {
     let d = parse(BASE).unwrap();
     assert!(validate(&d, &Capabilities::now()).is_empty());

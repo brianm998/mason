@@ -11236,6 +11236,7 @@ fn run_command_on(
             stdin: None,
             linger: Duration::from_secs(600),
             heartbeat: c.d.cfg.heartbeat,
+            agent: false,
         };
         let started = crate::hostloss::spawn_retrying(
             || spawn_host(&o),
@@ -11333,6 +11334,9 @@ fn run_command_on(
         }
         Err(e) => return Err(format!("cannot collect the command's result: {e}").into()),
     };
+    if let Some(stop) = mason_step_host::memory::Stop::of_step(&dir) {
+        return Err(format!("{what} was {}", stop.text()).into());
+    }
     if let Some(why) = stall.as_ref().and_then(|w| w.stalled()) {
         let output = tail(&read_tail_lossy(&log).unwrap_or_default(), 60);
         return Ok(CommandRun {

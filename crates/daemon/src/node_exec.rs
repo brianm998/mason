@@ -1579,9 +1579,7 @@ pub fn follow(
             .to_string();
         let _ = block_on(client.request("POST", &jid.path("/ack"), None));
         let _ = std::fs::remove_file(&rec_path);
-        return Err(Fail::Environmental(format!(
-            "node {name} {state} the job: {why}"
-        )));
+        return Err(job_not_done(&name, &state, &why));
     }
     // The result, and the results files where a local run would have left them.
     let art = answered(block_on(client.request(
@@ -1806,6 +1804,17 @@ pub fn follow(
     let _ = block_on(client.request("POST", &jid.path("/ack"), None));
     let _ = std::fs::remove_file(&rec_path);
     Ok(Outcome::Done(finished))
+}
+
+/// The failure of a job the node `state` (cancelled or failed), from the reason it gave. A job
+/// that passed its memory limit is not sent elsewhere: it would do the same there.
+fn job_not_done(name: &str, state: &str, why: &str) -> Fail {
+    let text = format!("node {name} {state} the job: {why}");
+    if mason_step_host::memory::is_limit_stop(why) {
+        Fail::Error(text)
+    } else {
+        Fail::Environmental(text)
+    }
 }
 
 /// Is a finished node job no result (#2028)? It reached its limit, no failing test is named
@@ -2147,6 +2156,21 @@ mod tests {
         let long = Duration::from_secs(2 * 60 * 60);
         assert!(retries_over(1, Some(long - Duration::from_secs(1))).is_none());
         assert!(retries_over(1, Some(long)).is_some());
+    }
+
+    #[test]
+    fn a_job_that_passed_its_memory_limit_is_not_sent_to_another_machine() {
+        let own = "the command was stopped at the memory limit: java (pid 7) used 33.0 GB";
+        assert!(matches!(job_not_done("n", "failed", own), Fail::Error(e) if e.contains(own)));
+        for why in [
+            "the command was stopped because the machine ran out of memory: java (pid 7)",
+            "the command was lost (its host died)",
+        ] {
+            assert!(matches!(
+                job_not_done("n", "failed", why),
+                Fail::Environmental(_)
+            ));
+        }
     }
 
     #[test]

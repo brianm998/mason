@@ -885,6 +885,7 @@ pub(super) fn run_hosted_resuming(
     cover: &Cover,
     batch_round: Option<&str>,
 ) -> Result<Ran, String> {
+    let env = with_memory_limit(env, place.map(|(_, s)| s).or(watch));
     let ran = run_hosted_resuming_unchecked(
         d,
         project,
@@ -912,6 +913,20 @@ pub(super) fn run_hosted_resuming(
         }
     }
     Ok(ran)
+}
+
+/// `env` with the memory limit of `suite`, if it sets one, for the host that runs it, here or on
+/// a node.
+pub(crate) fn with_memory_limit(
+    mut env: Vec<(String, String)>,
+    suite: Option<&Suite>,
+) -> Vec<(String, String)> {
+    use mason_step_host::memory::LIMIT_ENV;
+    if let Some(mb) = suite.and_then(|s| s.memory_limit_mb) {
+        env.retain(|(k, _)| k != LIMIT_ENV);
+        env.push((LIMIT_ENV.to_string(), mb.to_string()));
+    }
+    env
 }
 
 /// The OS family a runner label names: `windows-*`, `ubuntu-*` (and `linux`), `macos-*`.
@@ -2186,6 +2201,7 @@ pub(super) fn run_hosted_once(
             stdin: None,
             linger: Duration::from_secs(600),
             heartbeat: d.cfg.heartbeat,
+            agent: false,
         };
         spawn_host(&o).map_err(|e| HostedErr::Other(format!("cannot start `{cmd}`: {e}")))?;
         if !key.is_empty() {
@@ -2346,6 +2362,13 @@ pub(super) fn run_hosted_once(
             )))
         }
     };
+    // Its own exit status says nothing: it was stopped for its memory. A stop by the owner or
+    // for another reason, noted at the same time, stands.
+    if why.load(Ordering::SeqCst) < 2 {
+        if let Some(stop) = mason_step_host::memory::Stop::of_step(&dir) {
+            return Err(HostedErr::Other(stop.text()));
+        }
+    }
     Ok(Ran {
         code: rec.code,
         signal: rec.signal,
@@ -4040,7 +4063,7 @@ pub(super) fn run_build_once(
         who.run(),
         None,
         who.thresholds(),
-        who.env.clone(),
+        with_memory_limit(who.env.clone(), Some(suite)),
         None,
         &who.cover,
     ) {
@@ -5155,6 +5178,10 @@ pub(super) fn run_once(c: &Ctx, again: &std::cell::Cell<bool>, pass: u32) {
             // Not a red round: the step fails outside the code, and is retried (#1185).
             SuiteRun::Network { line, feedback } => {
                 let _ = std::fs::write(c.task_dir().join("network-failure.txt"), feedback);
+                // It would pass its memory limit again: not retried, and the reason says where.
+                if mason_step_host::memory::is_limit_stop(&line) {
+                    return c.fail_cause(FailCause::MemoryLimit, network_reason(&name, &line));
+                }
                 // develop's answer never came: a check without a result, outside the code.
                 if line.starts_with(BASE_UNKNOWN_MARK) || line.starts_with(INFRA_MARK) {
                     return c.fail_cause(FailCause::CheckNoResult, network_reason(&name, &line));
