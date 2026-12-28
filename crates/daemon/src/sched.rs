@@ -4789,6 +4789,15 @@ impl Broker {
         lock(&self.st).ledger.capacity(name).map(|c| c.units)
     }
 
+    /// [`Self::limit`] of each of `names` under one lock; a name with no limit has no entry.
+    pub fn limits<'n>(&self, names: impl IntoIterator<Item = &'n str>) -> BTreeMap<String, u32> {
+        let st = lock(&self.st);
+        names
+            .into_iter()
+            .filter_map(|n| Some((n.to_string(), st.ledger.capacity(n)?.units)))
+            .collect()
+    }
+
     /// Why a task's step is waiting, from the last published pass (never
     /// takes the broker lock), or `None` if it is not waiting.
     pub fn explain_task(&self, task: TaskId) -> Option<String> {

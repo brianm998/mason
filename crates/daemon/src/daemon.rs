@@ -172,6 +172,8 @@ pub struct Daemon {
     pub(crate) sweep: Mutex<crate::sweep::SweepState>,
     /// Step hosts this daemon has asked to stop, so the sweep does not call a stop in flight an orphan.
     pub stop_log: Mutex<crate::sweep::StopLog>,
+    /// The runs in progress after their batch landed, so the sweep does not stop their hosts.
+    pub after_landing: crate::sweep::AfterLanding,
     /// Step hosts whose process tree the stall watcher owns (so the compile-slot idle
     /// stop leaves them alone), and what it has done so far.
     pub watched: Mutex<std::collections::HashSet<String>>,
@@ -542,6 +544,7 @@ impl Daemon {
             last_big_stall_ms: AtomicU64::new(0),
             sweep: Mutex::default(),
             stop_log: Mutex::default(),
+            after_landing: Default::default(),
             watched: Mutex::default(),
             stall_conts: AtomicU64::new(0),
             shed: Default::default(),
@@ -2178,12 +2181,21 @@ impl Daemon {
     /// count of the project's `run_check` and test-suite requests that wait, and the limit.
     /// Tasks already admitted are not asked; an urgent one is never held.
     pub fn check_hold(&self, w: &mason_engine::World, t: &Task) -> Option<(usize, u32)> {
+        self.check_hold_with(w, t, self)
+    }
+
+    /// [`Self::check_hold`], asking `reads` for the class limit.
+    pub(crate) fn check_hold_with(
+        &self,
+        w: &mason_engine::World,
+        t: &Task,
+        reads: &dyn crate::rowreads::RowReads,
+    ) -> Option<(usize, u32)> {
         if t.priority == Priority::Urgent || crate::redfix::is_red_fix(t) {
             return None;
         }
         let def = self.current_def(t.project);
-        let suite_slots = self
-            .broker
+        let suite_slots = reads
             .limit("test-suite")
             .or_else(|| def.resources.get("test-suite").copied())
             .unwrap_or(1);

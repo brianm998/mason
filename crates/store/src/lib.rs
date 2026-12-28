@@ -912,6 +912,27 @@ impl Shared {
 /// How many read connections every thread shares.
 const READERS: usize = 3;
 
+/// `ids` as the inside of an SQL `IN (...)`; `NULL`, which matches nothing, when there are none.
+fn id_list(ids: &[u64]) -> String {
+    if ids.is_empty() {
+        return "NULL".into();
+    }
+    ids.iter()
+        .map(|i| (*i as i64).to_string())
+        .collect::<Vec<_>>()
+        .join(",")
+}
+
+thread_local! {
+    static READS: std::cell::Cell<u64> = const { std::cell::Cell::new(0) };
+}
+
+/// How many times the calling thread has taken a read connection (a test's count: a view built
+/// on this thread reads no more for many rows than for few).
+pub fn reads_on_this_thread() -> u64 {
+    READS.with(std::cell::Cell::get)
+}
+
 /// How many more are kept for interactive threads ([`mark_thread_interactive`]): one for each of
 /// the daemon's view threads, so a view never waits for a background read.
 const RESERVED_READERS: usize = 4;
@@ -1031,6 +1052,7 @@ impl ReaderPool {
     }
 
     fn get(&self) -> ReaderGuard<'_> {
+        READS.with(|n| n.set(n.get() + 1));
         let interactive = INTERACTIVE.get();
         let mut g = self.free.lock().unwrap_or_else(|e| e.into_inner());
         loop {
@@ -2228,6 +2250,30 @@ impl Store {
                 c.prepare("SELECT key, value FROM task_overrides WHERE task = ?1 ORDER BY key")?;
             let rows = st.query_map(params![task as i64], |r| Ok((r.get(0)?, r.get(1)?)))?;
             rows.collect()
+        })
+    }
+
+    /// [`Self::task_overrides`] of each of `tasks` in one read, by task; a task with none has
+    /// no entry.
+    #[allow(clippy::type_complexity)]
+    pub fn task_overrides_of(
+        &self,
+        tasks: &[u64],
+    ) -> Result<std::collections::HashMap<u64, Vec<(String, String)>>, StoreError> {
+        let ids = id_list(tasks);
+        self.read(move |c| {
+            let mut st = c.prepare(&format!(
+                "SELECT task, key, value FROM task_overrides WHERE task IN ({ids}) \
+                 ORDER BY task, key"
+            ))?;
+            let mut rows = st.query([])?;
+            let mut out: std::collections::HashMap<u64, Vec<(String, String)>> = Default::default();
+            while let Some(r) = rows.next()? {
+                out.entry(r.get::<_, i64>(0)? as u64)
+                    .or_default()
+                    .push((r.get(1)?, r.get(2)?));
+            }
+            Ok(out)
         })
     }
 
@@ -8522,7 +8568,18 @@ impl Store {
         self.launch_query("WHERE at_ms >= ?1 ORDER BY at_ms, run, seq", since_ms)
     }
 
-    fn launch_query(&self, tail: &'static str, key: u64) -> Result<Vec<LaunchRow>, StoreError> {
+    /// [`Self::launches`] of each of `runs` in one read, by run then order.
+    pub fn launches_of_runs(&self, runs: &[u64]) -> Result<Vec<LaunchRow>, StoreError> {
+        // The ids are numbers, so they can be part of the text; `?1` is bound and unused.
+        let ids = id_list(runs);
+        self.launch_query(
+            &format!("WHERE ?1 = 0 AND run IN ({ids}) AND kind <> 'internal' ORDER BY run, seq"),
+            0,
+        )
+    }
+
+    fn launch_query(&self, tail: &str, key: u64) -> Result<Vec<LaunchRow>, StoreError> {
+        let tail = tail.to_string();
         self.read(move |c| {
             let mut st = c.prepare(&format!(
                 "SELECT run, seq, task, step, kind, tier, level, req_model, req_effort, model, \
@@ -9360,6 +9417,15 @@ impl Store {
                 params![task as i64, head, now.map(|ms| ms as i64)],
             )
             .map(|_| ())
+        })
+    }
+
+    /// Every task's landing flag, by task: [`Self::landing_flag`] for all of them in one read.
+    pub fn landing_flags(&self) -> Result<std::collections::HashMap<u64, String>, StoreError> {
+        self.read(|c| {
+            let mut st = c.prepare("SELECT task, kind FROM landing_flags")?;
+            let rows = st.query_map([], |r| Ok((r.get::<_, i64>(0)? as u64, r.get(1)?)))?;
+            rows.collect()
         })
     }
 
