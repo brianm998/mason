@@ -127,7 +127,10 @@ fn a_branch_with_an_invalid_definition_goes_back_at_submit() {
         || report(&w, &[t]),
     );
     let why = w.sent_back(t).unwrap();
-    assert!(why.contains(".mason/mason.toml") && why.contains("line"), "{why}");
+    assert!(
+        why.contains(".mason/mason.toml") && why.contains("line"),
+        "{why}"
+    );
     assert!(!w.landed(t));
 }
 

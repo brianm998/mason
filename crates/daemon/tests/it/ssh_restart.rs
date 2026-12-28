@@ -87,7 +87,11 @@ fn a_key_refused_for_five_minutes_raises_one_alert_with_the_advice() {
     let (key, category, text) = &a[0];
     assert_eq!(key, "ssh-refused:scratch");
     assert_eq!(category, "needs_you");
-    for advice in ["scratch:", "mason ssh-key use", "ssh-add --apple-use-keychain"] {
+    for advice in [
+        "scratch:",
+        "mason ssh-key use",
+        "ssh-add --apple-use-keychain",
+    ] {
         assert!(text.contains(advice), "{text}");
     }
 }

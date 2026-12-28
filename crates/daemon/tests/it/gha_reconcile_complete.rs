@@ -57,7 +57,10 @@ impl ReconcileEnv for Env {
         None
     }
     fn completed(&self, runs: &[u64]) -> BTreeSet<u64> {
-        runs.iter().copied().filter(|r| self.completed.contains(r)).collect()
+        runs.iter()
+            .copied()
+            .filter(|r| self.completed.contains(r))
+            .collect()
     }
 }
 
@@ -85,7 +88,15 @@ fn a_completed_run_is_cut_to_zero_units() {
             ..Default::default()
         },
     )]);
-    let plan = reconcile_plan(&holds, &own, &BTreeSet::new(), &mut BTreeMap::new(), true, 1000, 0);
+    let plan = reconcile_plan(
+        &holds,
+        &own,
+        &BTreeSet::new(),
+        &mut BTreeMap::new(),
+        true,
+        1000,
+        0,
+    );
     assert_eq!(plan.shrink.len(), 1);
     assert_eq!(plan.shrink[0].want["gha"], 0);
     assert_eq!(plan.held, 0);

@@ -103,6 +103,12 @@ fn express_status_reports_the_set_the_start_and_the_count() {
     let line = status["line"].as_str().unwrap();
     assert!(line.starts_with("express on since "), "{line}");
     assert!(line.contains("0 tasks fast-tracked"), "{line}");
-    assert!(line.contains("ends when the queue is empty or at "), "{line}");
-    assert_eq!(testing_pause::express_text(&w.d, pid(&w)).as_deref(), Some(line));
+    assert!(
+        line.contains("ends when the queue is empty or at "),
+        "{line}"
+    );
+    assert_eq!(
+        testing_pause::express_text(&w.d, pid(&w)).as_deref(),
+        Some(line)
+    );
 }

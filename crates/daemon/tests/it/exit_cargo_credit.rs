@@ -162,12 +162,18 @@ fn a_filter_missing_from_the_log_runs_the_script() {
 
 #[test]
 fn a_failed_match_runs_the_script() {
-    runs_whole(LINE, Some("test x::alpha ... ok\ntest x::beta ... ok\ntest x::beta_two ... FAILED\n"));
+    runs_whole(
+        LINE,
+        Some("test x::alpha ... ok\ntest x::beta ... ok\ntest x::beta_two ... FAILED\n"),
+    );
 }
 
 #[test]
 fn an_ignored_match_runs_the_script() {
-    runs_whole(LINE, Some("test x::alpha ... ok\ntest x::beta ... ok\ntest x::beta_slow ... ignored\n"));
+    runs_whole(
+        LINE,
+        Some("test x::alpha ... ok\ntest x::beta ... ok\ntest x::beta_slow ... ignored\n"),
+    );
 }
 
 #[test]

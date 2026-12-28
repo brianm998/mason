@@ -580,7 +580,9 @@ fn run_repair(d: &Arc<Daemon>, r: Repair) {
     spec.model = diag.model.clone();
     spec.effort = diag.effort.clone();
     if let Some(t) = r.tier {
-        let e = eff.mapping.entry(t, mason_definition::tiers::Level::default());
+        let e = eff
+            .mapping
+            .entry(t, mason_definition::tiers::Level::default());
         spec.model = e.model;
         spec.effort = e.effort;
     }

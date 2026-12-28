@@ -10,14 +10,14 @@
 //!
 //! Tests script the reply with [`script`]: while a script is set no session is started.
 
-use crate::contract_token::ServeSession;
 use crate::config::ProjectCfg;
+use crate::contract_token::ServeSession;
 use crate::jobs::Ctx;
-use crate::Daemon;
 use crate::protect::{Changed, Inspection};
+use crate::Daemon;
 use mason_adapter_api::{SessionSpec, StepKind};
-use mason_core::{TaskId, TrustSource};
 use mason_adapters::runner::{RunnerConfig, StepEnd, StepRunner};
+use mason_core::{TaskId, TrustSource};
 use serde_json::Value;
 use std::collections::{BTreeSet, HashMap};
 use std::path::{Path, PathBuf};
@@ -716,7 +716,10 @@ pub fn self_json(d: &Daemon, since_ms: u64) -> Value {
             .is_some_and(|h| h.approved_by.is_none() && h.diff_hash == r.hash);
         if waiting {
             open.push(j);
-        } else if r.verdict == "approve" && r.at >= since_ms && j["status"] == "approved by the reviewer" {
+        } else if r.verdict == "approve"
+            && r.at >= since_ms
+            && j["status"] == "approved by the reviewer"
+        {
             approved.push(j);
         }
     }
@@ -764,7 +767,11 @@ fn review_as(
         .unwrap_or_else(|| "strong".to_string());
     if let Some(reply) = scripted(dir, &text) {
         // A script's `git_read` commands are the reads its session made.
-        for cmd in reply.iter().flat_map(|v| v["git_read"].as_array()).flatten() {
+        for cmd in reply
+            .iter()
+            .flat_map(|v| v["git_read"].as_array())
+            .flatten()
+        {
             let _ = unread.read(&c.wt, cmd.as_str().unwrap_or(""));
         }
         let r = reply
@@ -950,7 +957,10 @@ mod tests {
             Subject::repair_key(1963),
         ] {
             assert!(
-                !key.is_empty() && key.bytes().all(|b| b.is_ascii_lowercase() || b.is_ascii_digit()),
+                !key.is_empty()
+                    && key
+                        .bytes()
+                        .all(|b| b.is_ascii_lowercase() || b.is_ascii_digit()),
                 "{key}"
             );
             let sock = Path::new(&dir).join("s").join(format!("{key}.sock"));

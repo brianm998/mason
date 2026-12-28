@@ -53,18 +53,34 @@ pub const INTERNAL_USES: &[TierUse] = &[
         "resolves a merge conflict",
         Tier::Light,
     ),
-    u("refine", "refines a task's text before it starts", Tier::Light),
-    u("blame-judge", "judges which change broke a red run", Tier::Light),
+    u(
+        "refine",
+        "refines a task's text before it starts",
+        Tier::Light,
+    ),
+    u(
+        "blame-judge",
+        "judges which change broke a red run",
+        Tier::Light,
+    ),
     u("challenger", "tries to refute a verdict", Tier::Light),
     u("release-notes", "writes release notes", Tier::Light),
     u("critic", "critiques a developed change", Tier::Deep),
-    u("triage", "answers a question the pipeline cannot", Tier::Deep),
+    u(
+        "triage",
+        "answers a question the pipeline cannot",
+        Tier::Deep,
+    ),
     u(
         "health-severe",
         "health session for a severe finding",
         Tier::Deep,
     ),
-    u("health", "health session for an ordinary finding", Tier::Light),
+    u(
+        "health",
+        "health session for an ordinary finding",
+        Tier::Light,
+    ),
 ];
 
 /// The entry named `name`. Panics on an unknown name: a call site names its own entry.
@@ -192,11 +208,7 @@ pub fn summarize(
 }
 
 /// The stats of one cell; a cell with no launch row at all is idle.
-pub fn cell(
-    all: &BTreeMap<(String, String), CellStats>,
-    tier: &str,
-    level: &str,
-) -> CellStats {
+pub fn cell(all: &BTreeMap<(String, String), CellStats>, tier: &str, level: &str) -> CellStats {
     all.get(&(tier.to_string(), level.to_string()))
         .cloned()
         .unwrap_or(CellStats {
