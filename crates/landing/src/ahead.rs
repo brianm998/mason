@@ -137,7 +137,8 @@ fn repair(
     agent: &dyn ConflictAgent,
 ) -> Result<Option<String>, GitError> {
     let tip = git::rev_parse(dir, &format!("{merged}^2"))?;
-    let mut files = crate::predict::trial_merge(dir, head, &tip)?;
+    // Without the list only the session's files are allowed: the gate then errs to refusing.
+    let mut files = crate::predict::trial_merge(dir, head, &tip).unwrap_or_default();
     files.extend(session_files.iter().cloned());
     files.sort();
     files.dedup();
