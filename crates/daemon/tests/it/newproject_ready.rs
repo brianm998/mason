@@ -40,10 +40,11 @@ fn land(d: &std::sync::Arc<Daemon>, id: u64) {
 #[test]
 fn the_first_milestone_raises_one_alert_once_and_a_restart_does_not_raise_it_again() {
     let t = world(vec![json!([file_plan(plan_args()), {"say": "Filed."}])]);
+    // Nothing runs by itself: the tasks are landed by hand. Paused before any task is filed, or
+    // one can be claimed and failed by the throwaway agent before it is landed.
+    attention::pause(&t.d, "", "claims", "test", 3600).unwrap();
     let design = design_and_create(&t);
     wait_idle(&t.d, plan_session(&t, design), 1);
-    // Nothing runs by itself: the tasks are landed by hand.
-    attention::pause(&t.d, "", "claims", "test", 3600).unwrap();
     let v = get(&t, &format!("/newproject/{design}"));
     let ids: Vec<u64> = v["plan"]["tasks"]
         .as_array()
