@@ -269,7 +269,10 @@ impl Agg {
             self.cost = Some(self.cost.unwrap_or(0.0) + c);
         }
         self.attempts += 1;
-        if r.input.is_some() || r.output.is_some() || r.cache_read.is_some() || r.cache_create.is_some()
+        if r.input.is_some()
+            || r.output.is_some()
+            || r.cache_read.is_some()
+            || r.cache_create.is_some()
         {
             self.with_tokens += 1;
         }
@@ -1235,7 +1238,11 @@ mod tests {
         assert_eq!(w.state, "blocked");
         assert_eq!(w.resets_at, 5000);
         assert!(w.has_reset);
-        assert!(w.age.starts_with("last reading ") && w.age.ends_with(" ago"), "{}", w.age);
+        assert!(
+            w.age.starts_with("last reading ") && w.age.ends_with(" ago"),
+            "{}",
+            w.age
+        );
         assert!(last_known_window(&spec5(), "other", &rs, true, 3000, 0.8).is_none());
     }
 

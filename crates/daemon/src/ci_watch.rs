@@ -572,17 +572,37 @@ pub fn decode(text: &str) -> Saved {
             sha: v["card"]["sha"].as_str().unwrap_or_default().to_string(),
             since_ms: u(&v["card"]["since_ms"]),
             read_ms: u(&v["card"]["read_ms"]),
-            full: v["card"]["full"].as_object().map(|_| crate::ci_card::FullRun {
-                state: v["card"]["full"]["state"].as_str().unwrap_or_default().to_string(),
-                sha: v["card"]["full"]["sha"].as_str().unwrap_or_default().to_string(),
-                url: v["card"]["full"]["url"].as_str().unwrap_or_default().to_string(),
-                since_ms: u(&v["card"]["full"]["since_ms"]),
-                behind: u(&v["card"]["full"]["behind"]) as u32,
-                running: v["card"]["full"]["running"].as_bool().unwrap_or(false),
-                workflow: v["card"]["full"]["workflow"].as_str().unwrap_or_default().to_string(),
-                line: v["card"]["full"]["line"].as_str().unwrap_or_default().to_string(),
-            }),
-            push_state: v["card"]["push_state"].as_str().unwrap_or_default().to_string(),
+            full: v["card"]["full"]
+                .as_object()
+                .map(|_| crate::ci_card::FullRun {
+                    state: v["card"]["full"]["state"]
+                        .as_str()
+                        .unwrap_or_default()
+                        .to_string(),
+                    sha: v["card"]["full"]["sha"]
+                        .as_str()
+                        .unwrap_or_default()
+                        .to_string(),
+                    url: v["card"]["full"]["url"]
+                        .as_str()
+                        .unwrap_or_default()
+                        .to_string(),
+                    since_ms: u(&v["card"]["full"]["since_ms"]),
+                    behind: u(&v["card"]["full"]["behind"]) as u32,
+                    running: v["card"]["full"]["running"].as_bool().unwrap_or(false),
+                    workflow: v["card"]["full"]["workflow"]
+                        .as_str()
+                        .unwrap_or_default()
+                        .to_string(),
+                    line: v["card"]["full"]["line"]
+                        .as_str()
+                        .unwrap_or_default()
+                        .to_string(),
+                }),
+            push_state: v["card"]["push_state"]
+                .as_str()
+                .unwrap_or_default()
+                .to_string(),
         }),
         reruns: crate::ci_rerun::decode(&v["reruns"]),
         excluded_failing: v["excluded_failing"]
@@ -1013,7 +1033,9 @@ fn read_card(
             read_ms: now,
             ..Default::default()
         };
-        return Some(with_full_run(src, release, runs, reruns, judge, card, false, now));
+        return Some(with_full_run(
+            src, release, runs, reruns, judge, card, false, now,
+        ));
     };
     let set = src.commit_runs(&newest).ok()?;
     let (mut sha, mut since, mut set) = (newest.clone(), newest_ms, set);
@@ -1066,7 +1088,8 @@ fn read_card(
         never: vec![],
     };
     let releases = workflow_names(set.iter().filter(|r| {
-        crate::releases::ci_read::counts(r, &any_file) && !crate::releases::ci_read::counts(r, &which)
+        crate::releases::ci_read::counts(r, &any_file)
+            && !crate::releases::ci_read::counts(r, &which)
     }));
     if !releases.is_empty() {
         left_out.push(format!("release workflows: {}", releases.join(", ")));
@@ -1109,7 +1132,11 @@ fn read_card(
 /// something else of the commit is red. Returns whether the card now says it gave up.
 fn runnerless_push(
     src: &dyn Source,
-    (set, excused, infra): (&[CommitRun], &[CommitRun], &BTreeMap<String, Vec<JobFailure>>),
+    (set, excused, infra): (
+        &[CommitRun],
+        &[CommitRun],
+        &BTreeMap<String, Vec<JobFailure>>,
+    ),
     which: &crate::releases::ci_read::Which,
     (sha, created_ms): (&str, u64),
     reruns: &mut Vec<crate::ci_rerun::Record>,
@@ -1120,7 +1147,10 @@ fn runnerless_push(
     use mason_adapters::ci_infra::all_never_got_a_runner;
     let red = crate::releases::ci_read::red_runs(set, which);
     let (mut waits, mut failed, mut unread) = (vec![], vec![], false);
-    for c in set.iter().filter(|c| crate::releases::ci_read::counts(c, which)) {
+    for c in set
+        .iter()
+        .filter(|c| crate::releases::ci_read::counts(c, which))
+    {
         let Ok(id) = c.id.parse::<u64>() else {
             unread |= red.contains(&c);
             continue;
@@ -1342,7 +1372,9 @@ fn read_card_full(src: &dyn Source, runs: &[ActionsRun]) -> Option<crate::ci_car
         };
         src.jobs(*id).unwrap_or_default().iter().any(|j| {
             j.conclusion.as_deref() == Some("cancelled")
-                && src.annotations(j.id).is_some_and(|a| stopped_by_the_host(&a))
+                && src
+                    .annotations(j.id)
+                    .is_some_and(|a| stopped_by_the_host(&a))
         })
     })
 }
@@ -1369,7 +1401,9 @@ fn excused_runs(
         // A run that says "cancelled" with a job at its time limit is a timeout.
         let failed = jobs.iter().any(|j| match j.conclusion.as_deref() {
             Some("failure" | "timed_out") => true,
-            Some("cancelled") => src.annotations(j.id).is_some_and(|a| stopped_by_the_host(&a)),
+            Some("cancelled") => src
+                .annotations(j.id)
+                .is_some_and(|a| stopped_by_the_host(&a)),
             _ => false,
         });
         if !failed {
@@ -1892,7 +1926,9 @@ pub fn task_of_run(d: &Daemon, pid: ProjectId, run_url: &str) -> Option<u64> {
     w.tasks
         .values()
         .filter(|t| t.project == pid && !t.state.is_terminal())
-        .filter(|t| t.body.contains("Found by the base-branch CI watch.") && t.body.contains(&marker))
+        .filter(|t| {
+            t.body.contains("Found by the base-branch CI watch.") && t.body.contains(&marker)
+        })
         .map(|t| t.id.0)
         .min()
 }
@@ -2806,7 +2842,16 @@ mod tests {
             dry_run: true,
             max_reverts_per_day: 0,
         };
-        read_card(&src, &r, &[], &runs, &mut vec![], (&mut |_| {}, &|_| None), 500).unwrap()
+        read_card(
+            &src,
+            &r,
+            &[],
+            &runs,
+            &mut vec![],
+            (&mut |_| {}, &|_| None),
+            500,
+        )
+        .unwrap()
     }
 
     #[test]

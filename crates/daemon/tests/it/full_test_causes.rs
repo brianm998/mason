@@ -317,11 +317,7 @@ fn every_red_script_of_a_full_test_is_in_the_ledger() {
             "failure",
             shard(&with(&ids(200, 2), "error: no token")),
         ),
-        (
-            "test (ubuntu-latest, rest, 1)",
-            "failure",
-            test.to_string(),
-        ),
+        ("test (ubuntu-latest, rest, 1)", "failure", test.to_string()),
     ];
     let said = judge(&w, 2, "tipsha", &jobs);
     let entries = ledger(&w.d);
@@ -352,18 +348,17 @@ fn every_red_script_of_a_full_test_is_in_the_ledger() {
 fn a_cause_with_twenty_scripts_names_the_harness() {
     let w = start();
     let green = commit(&w.s, "scripts/cargo-only.sh", "# one\n");
-    let id = w
-        .d
-        .store
-        .add_full_test(&mason_store::FullTestRow {
-            project: "scratch".into(),
-            schedule: "nightly".into(),
-            commit: green,
-            trigger: "nightly".into(),
-            started_ms: 1,
-            ..Default::default()
-        })
-        .unwrap();
+    let id =
+        w.d.store
+            .add_full_test(&mason_store::FullTestRow {
+                project: "scratch".into(),
+                schedule: "nightly".into(),
+                commit: green,
+                trigger: "nightly".into(),
+                started_ms: 1,
+                ..Default::default()
+            })
+            .unwrap();
     w.d.store.finish_full_test(id, 2, "green", "").unwrap();
     let sha = commit(&w.s, "scripts/cargo-only.sh", "# two\n");
     let mut failed = with(&ids(100, 20), "error: the row is not covered");
@@ -404,7 +399,10 @@ fn scripts_of_a_cut_off_job_are_listed_and_not_red() {
     ];
     let said = judge(&w, 6, "tipsha", &jobs);
     assert_eq!(said.matches("never ran").count(), 1, "{said}");
-    assert!(said.contains("2 exit script(s) never ran: s8, s9"), "{said}");
+    assert!(
+        said.contains("2 exit script(s) never ran: s8, s9"),
+        "{said}"
+    );
     let t = tasks(&w.d);
     assert_eq!(t.len(), 1, "{said}");
     assert!(!t[0].body.contains("`s8`"), "{}", t[0].body);

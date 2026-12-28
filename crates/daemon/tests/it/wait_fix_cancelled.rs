@@ -90,7 +90,16 @@ fn hold(d: &Arc<Daemon>, fix: Option<TaskId>) {
         .unwrap()
         .as_millis() as u64;
     d.store
-        .ledger_seen_red_with("checks", "hello", "base", "abc", now, "boom", "scratch", now + 86_400_000)
+        .ledger_seen_red_with(
+            "checks",
+            "hello",
+            "base",
+            "abc",
+            now,
+            "boom",
+            "scratch",
+            now + 86_400_000,
+        )
         .unwrap();
     if let Some(f) = fix {
         d.store.ledger_set_fix("checks", "hello", f.0).unwrap();

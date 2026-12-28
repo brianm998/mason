@@ -223,8 +223,14 @@ fn the_bulk_views_are_the_per_row_views_under_pauses_freezes_caps_and_overrides(
         assert_eq!(row(t).activity, mason_daemon::inflight::FREEZE_ADMIT);
     }
     let model = |t: TaskId| row(t).model_use.clone().unwrap();
-    assert_eq!((model(launched).model.as_str(), model(launched).expected), ("sonnet", false));
-    assert_eq!((model(expected).model.as_str(), model(expected).expected), ("opus", true));
+    assert_eq!(
+        (model(launched).model.as_str(), model(launched).expected),
+        ("sonnet", false)
+    );
+    assert_eq!(
+        (model(expected).model.as_str(), model(expected).expected),
+        ("opus", true)
+    );
     let badge = row(launched).badge.clone().unwrap();
     assert!(badge.text.contains("paused"), "{badge:?}");
 }
@@ -254,7 +260,10 @@ fn reads_of_a_sidebar(queued: usize) -> u64 {
         file_now(&d, &format!("queued {i}"));
     }
     let w = d.world().unwrap();
-    assert!(d.in_flight_hold(&w, pid).is_some(), "the project is at its cap");
+    assert!(
+        d.in_flight_hold(&w, pid).is_some(),
+        "the project is at its cap"
+    );
     let before = mason_store::reads_on_this_thread();
     let view = Ctx::new(&d, &w).sidebar("");
     let reads = mason_store::reads_on_this_thread() - before;

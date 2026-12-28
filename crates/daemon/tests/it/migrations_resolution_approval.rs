@@ -18,7 +18,11 @@ fn git(cwd: &Path, args: &[&str]) {
         .current_dir(cwd)
         .output()
         .unwrap();
-    assert!(o.status.success(), "git {args:?}: {}", String::from_utf8_lossy(&o.stderr));
+    assert!(
+        o.status.success(),
+        "git {args:?}: {}",
+        String::from_utf8_lossy(&o.stderr)
+    );
 }
 
 fn write(cwd: &Path, file: &str, body: &str) {
@@ -76,7 +80,11 @@ fn an_append_only_migrations_resolution_is_approved_without_the_owner() {
 
 #[test]
 fn a_resolution_that_also_touches_another_protected_file_waits() {
-    let d = merge(A, &format!("{A}0000000000000003\n"), Some(".mason/landing.toml"));
+    let d = merge(
+        A,
+        &format!("{A}0000000000000003\n"),
+        Some(".mason/landing.toml"),
+    );
     let found = inspection(&[LOCK, ".mason/landing.toml"]);
     assert!(found.protected.len() >= 2);
     assert!(migrations_resolution_approved(d.path(), &found, &cfg("")).is_none());
@@ -84,7 +92,11 @@ fn a_resolution_that_also_touches_another_protected_file_waits() {
 
 #[test]
 fn a_migrations_resolution_that_rewrites_a_base_line_waits() {
-    let d = merge(A, "# h\n0000000000000009\n0000000000000002\n0000000000000003\n", None);
+    let d = merge(
+        A,
+        "# h\n0000000000000009\n0000000000000002\n0000000000000003\n",
+        None,
+    );
     let found = inspection(&[LOCK]);
     assert!(migrations_resolution_approved(d.path(), &found, &cfg("")).is_none());
 }

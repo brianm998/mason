@@ -119,7 +119,11 @@ fn a_wider_node_split_builds_once_and_shares_the_executables() {
     assert!(build[0].command.contains("MASON_EMIT_MANIFEST="));
     let (shards, w) = &calls[1];
     assert_eq!((shards.len(), *w), (4, 3));
-    let dir_of = |c: &str| c.split("MASON_PREBUILT=\"").nth(1).map(|r| r.split('"').next().unwrap().to_string());
+    let dir_of = |c: &str| {
+        c.split("MASON_PREBUILT=\"")
+            .nth(1)
+            .map(|r| r.split('"').next().unwrap().to_string())
+    };
     let emit_dir = build[0]
         .command
         .split("MASON_EMIT_MANIFEST=\"")
@@ -202,7 +206,10 @@ fn shards_the_node_cannot_run_now_go_to_github_at_the_start() {
         "node n1",
         &|shards: &[u32]| {
             node_calls.lock().unwrap().push(shards.to_vec());
-            let mine: Vec<RunSpec> = shards.iter().map(|n| all[*n as usize - 1].clone()).collect();
+            let mine: Vec<RunSpec> = shards
+                .iter()
+                .map(|n| all[*n as usize - 1].clone())
+                .collect();
             let budget = Budget::new(Duration::from_secs(600));
             let jobs_seen = Mutex::new(0);
             let out = run_node_share(&mine, 1, 8, SC, &budget, &|js: &[RunSpec], _w: usize| {
@@ -271,8 +278,10 @@ fn shards_left_when_a_one_slot_share_is_cut_run_elsewhere() {
             &p,
             "node n1",
             &|shards: &[u32]| {
-                let mine: Vec<RunSpec> =
-                    shards.iter().map(|n| all[*n as usize - 1].clone()).collect();
+                let mine: Vec<RunSpec> = shards
+                    .iter()
+                    .map(|n| all[*n as usize - 1].clone())
+                    .collect();
                 let budget = Budget::new(Duration::from_secs(600));
                 run_node_share(&mine, 1, 8, SC, &budget, &|_js: &[RunSpec], _w: usize| {
                     Ok(SplitRun {

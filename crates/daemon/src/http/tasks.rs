@@ -11,11 +11,11 @@ use axum::http::StatusCode;
 use axum::response::IntoResponse;
 use axum::routing::{get, post};
 use axum::{Json, Router};
+use mason_core::testing_level::TestingLevel;
 use mason_core::{
     Activity, Effect, EventKind, LandedOutcome, Priority, ProjectId, Route, State, StepRunId, Task,
     TaskId, TrustSource, WaitReason,
 };
-use mason_core::testing_level::TestingLevel;
 use mason_definition::Definition;
 use mason_engine::World;
 use mason_store::{state_name, StoreError};
@@ -170,14 +170,12 @@ fn task_json(d: &Daemon, w: &World, t: &Task, detail: bool) -> Value {
             v["next_auto_retry_ms"] = json!(next);
         }
         // A diagnosis session is running: when it started and on what model and effort.
-        v["diagnosis_running"] = crate::diagnose::running(d, t.id.0).map_or(
-            Value::Null,
-            |(at, on)| {
+        v["diagnosis_running"] =
+            crate::diagnose::running(d, t.id.0).map_or(Value::Null, |(at, on)| {
                 // `diagnosis` is the id the DIAGNOSIS view opens as `mason://diagnosis/<id>`.
                 json!({"started_ms": at, "ran_on": on,
                        "diagnosis": crate::diagview::running_key(d, t.id.0)})
-            },
-        );
+            });
     }
     // What the recovery entry point decided for this failure or stall (task 1111).
     if let Some(r) = crate::recovery::view(d, t) {
@@ -307,7 +305,8 @@ fn task_json(d: &Daemon, w: &World, t: &Task, detail: bool) -> Value {
         }
         v["places"] = json!(crate::place::seen(Some(t.id.0)));
         if let Some(p) = d.project(t.project) {
-            v["step_home"] = crate::step_home::view(&d.cfg.data_dir.to_string_lossy(), &p.id, t.id.0);
+            v["step_home"] =
+                crate::step_home::view(&d.cfg.data_dir.to_string_lossy(), &p.id, t.id.0);
         }
         let now = crate::daemon::now_ms();
         // Every host is read once for both uses below.
@@ -1440,7 +1439,8 @@ pub fn retry_task_at(
     } else {
         mason_core::restart::Actor::Automated
     };
-    crate::restartguard::check_at(d, &w, t, actor, now).map_err(|why| fail(StatusCode::CONFLICT, why))?;
+    crate::restartguard::check_at(d, &w, t, actor, now)
+        .map_err(|why| fail(StatusCode::CONFLICT, why))?;
     if ask.seen.is_none() && t.state.is_step() && !ask.restart {
         return Err(fail(
             StatusCode::CONFLICT,
@@ -2727,7 +2727,12 @@ pub fn land_now_outcome(d: &Daemon, id: u64, in_batch: bool) -> String {
         .and_then(|w| w.tasks.get(&TaskId(id)).map(|t| t.project))
         .and_then(|p| d.project(p).map(|p| p.id.clone()))
         .unwrap_or_default();
-    let tail = if d.store.latest_intervention(crate::suites::MINIMUM_BYPASS, id).ok().flatten().is_some()
+    let tail = if d
+        .store
+        .latest_intervention(crate::suites::MINIMUM_BYPASS, id)
+        .ok()
+        .flatten()
+        .is_some()
         && crate::suites::minimum_bypassed(d, TaskId(id))
     {
         "lint and the build floor still run; the task's own tests and the regression set are NOT run (your choice); they and the stopped suites run after the merge, as debts"
@@ -2901,8 +2906,7 @@ async fn land_override(
                             format!("task #{id} is in no running batch"),
                         )
                     })?;
-                let mark =
-                    super::landing::land_now_whole_batch(&d2, batch.id, &who2, &reason2)?;
+                let mark = super::landing::land_now_whole_batch(&d2, batch.id, &who2, &reason2)?;
                 if skip_minimum {
                     for t in &mark.tasks {
                         record_minimum_bypass(&d2, *t, &who2, &reason2)
@@ -3226,11 +3230,7 @@ fn file_stamp(path: &std::path::Path) -> FileStamp {
 
 /// The rendered length of a host's block, kept while its files do not change: a finished
 /// host that is no longer shown is not read again.
-fn block_len(
-    d: &Daemon,
-    task: u64,
-    b: &LogBlock,
-) -> (usize, Option<String>) {
+fn block_len(d: &Daemon, task: u64, b: &LogBlock) -> (usize, Option<String>) {
     type Key = (std::path::PathBuf, String);
     type Seen = (FileStamp, FileStamp, usize);
     static LENS: std::sync::LazyLock<std::sync::Mutex<HashMap<Key, Seen>>> =
@@ -3457,7 +3457,10 @@ mod retry_ask_tests {
             }
         }
         let mut files = vec![];
-        walk(&std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("src"), &mut files);
+        walk(
+            &std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("src"),
+            &mut files,
+        );
         let (mut seen, mut bad) = (0, vec![]);
         for f in files {
             let src = std::fs::read_to_string(&f).unwrap();
@@ -3497,6 +3500,9 @@ mod retry_ask_tests {
             }
         }
         assert!(seen >= 10, "the walk found only {seen} literals");
-        assert!(bad.is_empty(), "RetryAsk literals that do not say who asks: {bad:?}");
+        assert!(
+            bad.is_empty(),
+            "RetryAsk literals that do not say who asks: {bad:?}"
+        );
     }
 }

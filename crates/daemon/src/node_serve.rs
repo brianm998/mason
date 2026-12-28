@@ -1295,7 +1295,11 @@ pub async fn start(d: Arc<Daemon>) -> std::io::Result<u16> {
     tracing::info!(port, bind = ?d.cfg.node.bind, "masond serving as a node (TLS, paired coordinators only)");
     for listener in listeners {
         let server = serve(listener, acceptor.clone(), app.clone());
-        tokio::spawn(crate::loop_label::labelled(d.clone(), "node-accept", server));
+        tokio::spawn(crate::loop_label::labelled(
+            d.clone(),
+            "node-accept",
+            server,
+        ));
     }
     Ok(port)
 }
