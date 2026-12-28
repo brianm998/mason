@@ -108,7 +108,8 @@ pub fn parse_results(output: &str) -> Vec<MemberResult> {
     output
         .lines()
         .filter_map(|l| {
-            // The output marker carries each suite’s exit status through a shared shell.
+            // The marker line `script` prints after each check with its exit code: output, not a
+            // setting. It carries each suite’s exit status through a shared shell.
             let rest = l.strip_prefix("MASON_BUNDLE_EXIT ")?;
             let (suite, code) = rest.rsplit_once(' ')?;
             let exit: i32 = code.trim().parse().ok()?;

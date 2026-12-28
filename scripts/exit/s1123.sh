@@ -95,13 +95,17 @@ printf '[node]\nserve = true\nport = 0\nbind = ["127.0.0.1"]\n' > "$root/nc/daem
 # are (#1246). No assertion is changed.
 printf '[nodes.default]\nmin_disk_free_gb = 0\nmin_other_disk_free_gb = 0\n' > "$root/c/daemon.toml"
 
-# The node is a development build, says it has Rust, and reads its CPU use from a file.
+# The node is a development build, says it has Rust, and reads its CPU use from a file. Nothing
+# else about this host decides whether the node takes the job: its memory pressure, swap and free
+# disk are given too, because a busy machine refused the job and the task never landed (#4339).
 echo 0 > "$root/cpu"
-E2E_DAEMON_LOG=$root/node.log MASON_NODE_ALLOW_UNSIGNED=1 MASON_TEST_CONFIG="$(test_config cpu_file="$root/cpu")" \
+printf '1000\n' > "$root/disk"
+E2E_DAEMON_LOG=$root/node.log MASON_NODE_ALLOW_UNSIGNED=1 MASON_TEST_CONFIG="$(test_config cpu_file="$root/cpu" disk_file="$root/disk")" \
+  MASON_TEST_MEM_PRESSURE=1 MASON_TEST_SWAP_USED_MB=0 \
   MASON_NODE_TOOLCHAINS='{"rust":["1.96.0"],"xcode":[],"java":[]}' \
   e2e_daemon "$root/nd" "$root/nc" node
 node=$E2E_DAEMON_PID
-MASON_NODE_POLL_MS=50 MASON_TEST_CONFIG="$(test_config cpu_file="$root/cpu")" \
+MASON_NODE_POLL_MS=50 MASON_TEST_CONFIG="$(test_config cpu_file="$root/cpu" disk_file="$root/disk")" \
   e2e_daemon "$root/d" "$root/c" scratch
 daemon=$E2E_DAEMON_PID
 node_up() { kill -0 "$node" || { cat "$root/node.log" >&2; exit 1; }; mn node status; }

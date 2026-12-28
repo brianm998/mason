@@ -164,6 +164,16 @@ fn an_entry_of_a_script_deleted_from_develop_is_lifted_with_the_reason() {
     let (s, d, t, log) = crate::debt_moot::exit_world();
     exit_entry(&d, "s1");
     exit_entry(&d, "s2");
+    // Stored under the name a `~ledger` re-run runs by.
+    d.store
+        .ledger_seen_red(
+            "exit-scripts~ledger",
+            "s3",
+            "base",
+            "0123456789abcdef",
+            now(),
+        )
+        .unwrap();
     // Added by hand, with no project recorded.
     d.store
         .put_quarantine(
@@ -186,7 +196,7 @@ fn an_entry_of_a_script_deleted_from_develop_is_lifted_with_the_reason() {
         .into_iter()
         .filter(|i| i.kind == "known_red_lifted")
         .collect();
-    assert_eq!(why.len(), 2, "{why:?}");
+    assert_eq!(why.len(), 3, "{why:?}");
     assert!(
         why.iter()
             .all(|i| i.reason.starts_with("script deleted from main in ")),
