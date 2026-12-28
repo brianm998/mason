@@ -75,7 +75,7 @@ fn build_check(
         return Checked::Unchecked("no compile slot in time, or the task left landing".into());
     };
     // The task's own build directory is warm; its step is over while it waits to land.
-    crate::taskcache::point_cargo_at_task_cache(d, &p, task, wt);
+    crate::taskcache::point_cargo_at_task_cache(d, p, task, wt);
     let (daemon, head) = (d.clone(), head.to_string());
     let spec = crate::hostedcheck::CheckSpec {
         id_prefix: format!("t{task}-ahead"),
