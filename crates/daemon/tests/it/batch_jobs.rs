@@ -143,7 +143,7 @@ fn start(file: &str) -> (Scratch, std::sync::Arc<mason_daemon::Daemon>, PathBuf)
 fn start_ci(
     file: &str,
     ci: &dyn Fn(&Scratch) -> String,
-    tune: impl FnOnce(&mut mason_daemon::config::Config),
+    tune: impl FnOnce(&mut mason_daemon::config::DaemonConfig),
 ) -> (Scratch, std::sync::Arc<mason_daemon::Daemon>) {
     let s = Scratch::new(
         "true",
