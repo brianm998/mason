@@ -1765,6 +1765,20 @@ fn persist(
 }
 
 /// One row of the known-red ledger (the `quarantine` table).
+/// One base commit's verdict as stored (#4318).
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct BaseVerdictRow {
+    pub project: String,
+    pub sha: String,
+    /// `green`, `red` or `untested`.
+    pub state: String,
+    /// The parts, reds and tries, as JSON.
+    pub body: String,
+    /// A check of the commit is going (or was cut off).
+    pub checking: bool,
+    pub at_ms: u64,
+}
+
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct LedgerRow {
     pub suite: String,
@@ -4358,6 +4372,48 @@ impl Store {
             )
             .optional()
             .map(|r| r.is_some())
+        })
+    }
+
+    /// Keep the verdict row of a base commit (#4318). `checking`: a check of it is going.
+    pub fn put_base_verdict(&self, row: &BaseVerdictRow) -> Result<(), StoreError> {
+        let r = row.clone();
+        self.write(move |c| {
+            c.execute(
+                "INSERT OR REPLACE INTO base_verdict(project, sha, state, body, checking, at_ms) \
+                 VALUES (?1,?2,?3,?4,?5,?6)",
+                params![
+                    r.project,
+                    r.sha,
+                    r.state,
+                    r.body,
+                    r.checking,
+                    r.at_ms as i64
+                ],
+            )
+            .map(|_| ())
+        })
+    }
+
+    /// The verdict rows of `project`, newest first (at most 200).
+    pub fn base_verdicts(&self, project: &str) -> Result<Vec<BaseVerdictRow>, StoreError> {
+        let p = project.to_string();
+        self.read(move |c| {
+            let mut q = c.prepare(
+                "SELECT project, sha, state, body, checking, at_ms FROM base_verdict \
+                 WHERE project = ?1 ORDER BY at_ms DESC, rowid DESC LIMIT 200",
+            )?;
+            let rows = q.query_map(params![p], |r| {
+                Ok(BaseVerdictRow {
+                    project: r.get(0)?,
+                    sha: r.get(1)?,
+                    state: r.get(2)?,
+                    body: r.get(3)?,
+                    checking: r.get::<_, i64>(4)? != 0,
+                    at_ms: r.get::<_, i64>(5)? as u64,
+                })
+            })?;
+            rows.collect()
         })
     }
 

@@ -659,6 +659,7 @@ impl Daemon {
             // A test's daemon runs the pass by hand, on its own clock.
             if measures_machine {
                 d.spawn_outside_push_watch();
+                d.spawn_base_verdict_check();
             }
             crate::notices::spawn(&d);
             crate::usersession::on_start(&d);
@@ -2642,6 +2643,24 @@ impl Daemon {
                 return false;
             };
             crate::outside_push::pass(&d);
+            true
+        });
+    }
+
+    /// Check the base tip that has no verdict (#4318).
+    fn spawn_base_verdict_check(self: &Arc<Self>) {
+        let every = self
+            .cfg
+            .sweep_interval
+            .max(std::time::Duration::from_secs(60));
+        crate::bg::spawn_loop(self, "base-verdict", move |weak| {
+            crate::bg::sleep(every);
+            let Some(d) = weak.upgrade() else {
+                return false;
+            };
+            if d.ready_to_admit() {
+                crate::base_verdict::pass(&d);
+            }
             true
         });
     }

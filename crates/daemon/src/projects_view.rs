@@ -329,6 +329,7 @@ fn ci_card(d: &Daemon, p: &crate::config::ProjectCfg) -> CiStatus {
         crate::daemon::now_ms(),
         interval,
     );
+    let push_state = r.push_state;
     let f = r.full.unwrap_or_default();
     let full_line = if f.state == "settled" || f.state == "warn" {
         f.line
@@ -367,5 +368,33 @@ fn ci_card(d: &Daemon, p: &crate::config::ProjectCfg) -> CiStatus {
             }
         }
     }
+    follow_verdict(d, p, &push_state, &mut out);
     out
+}
+
+/// The card follows the base commit's verdict (#4318) once there is one: red when it is red,
+/// else what the push runs alone say. A red full run stays on its own row and makes nothing red.
+fn follow_verdict(
+    d: &Daemon,
+    p: &crate::config::ProjectCfg,
+    push_state: &str,
+    card: &mut CiStatus,
+) {
+    let Some((v, line)) = crate::base_verdict::summary(d, p, crate::daemon::now_ms()) else {
+        return;
+    };
+    if v.state == crate::base_verdict::State::Red {
+        card.state = "red".into();
+        card.line = line;
+        card.sha = v.sha;
+        return;
+    }
+    if card.state == "red" && !push_state.is_empty() && push_state != "red" {
+        card.state = push_state.to_string();
+        card.line = line;
+    } else if card.line.is_empty() {
+        card.line = line;
+    } else {
+        card.line = format!("{} \u{b7} {line}", card.line);
+    }
 }
