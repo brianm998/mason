@@ -224,14 +224,17 @@ echo "ok 1 - integration"
     // Past the default cap of 30 minutes, while that probe hangs.
     w.d.landing()
         .advance_cause_clock(Duration::from_secs(3600));
+    // Nobody goes back at the cap: the two are tested apart, and each then hangs alone.
     wait_for("both to go back", 240, || {
         w.sent_back(t1).is_some() && w.sent_back(t2).is_some()
     });
-    for t in [t1, t2] {
-        let why = w.sent_back(t).unwrap();
-        assert!(why.contains("on_red.cause_cap"), "{why}");
-    }
     let notes = batch_notes(&w);
+    assert!(
+        notes
+            .iter()
+            .any(|n| n.contains("on_red.cause_cap") && n.contains("nobody is sent back")),
+        "{notes:?}"
+    );
     assert!(
         !notes.iter().any(|n| n.contains("reproduces it alone")),
         "{notes:?}"
