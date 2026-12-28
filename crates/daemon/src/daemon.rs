@@ -2707,12 +2707,18 @@ impl Daemon {
 
     fn spawn_sweeper(self: &Arc<Self>) {
         let every = self.cfg.sweep_interval;
+        // Test daemons left behind are looked for now and then, and not by a young daemon.
+        let mut looked = std::time::Instant::now();
         crate::bg::spawn_loop(self, "sweeper", move |weak| {
             crate::bg::sleep(every);
             let Some(d) = weak.upgrade() else {
                 return false;
             };
             crate::sweep::sweep_once(&d);
+            if looked.elapsed() >= crate::test_orphans::EVERY {
+                crate::test_orphans::sweep();
+                looked = std::time::Instant::now();
+            }
             true
         });
     }
