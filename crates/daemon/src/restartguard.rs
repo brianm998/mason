@@ -56,6 +56,8 @@ pub fn facts_at(d: &Daemon, w: &World, t: &Task, now: u64) -> Facts {
         batch,
         queued_to_land,
         waiting,
+        approval: t.state == State::Testing
+            && t.activity == Activity::Waiting(WaitReason::On(APPROVAL_WAIT.into())),
         live,
         silent_ms,
         silent_limit_ms: d.cfg.health.limits.stuck_min_ms,
