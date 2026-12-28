@@ -614,7 +614,7 @@ fn beside_a_failure(uploaded: bool) -> String {
     script.to_string()
 }
 
-fn posts(t: &P) -> Vec<String> {
+fn posted_urls(t: &P) -> Vec<String> {
     t.http
         .requests()
         .into_iter()
@@ -630,7 +630,7 @@ fn a_job_rerun_asks_for_that_job_only() {
     let names = ["Lint", "iOS App", "Server"].map(String::from);
     let asked = t.p.rerun_jobs(&run_at(0), &names).unwrap();
     assert_eq!(asked, [("101".to_string(), "iOS App".to_string())]);
-    let got = posts(&t);
+    let got = posted_urls(&t);
     assert_eq!(got.len(), 1, "{got:?}");
     assert!(got[0].ends_with("/actions/jobs/502/rerun"), "{got:?}");
 }
@@ -642,7 +642,7 @@ fn a_job_rerun_is_refused_when_a_dependant_could_upload_again() {
         t.p.rerun_jobs(&run_at(0), &["iOS App".to_string()])
             .unwrap_err();
     assert_eq!(e.kind, ErrorKind::Invalid);
-    assert!(posts(&t).is_empty());
+    assert!(posted_urls(&t).is_empty());
 }
 
 /// Two red workflows: a refusal before anything is accepted is an error, one after is told.
