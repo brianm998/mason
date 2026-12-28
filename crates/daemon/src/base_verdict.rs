@@ -383,7 +383,15 @@ pub fn pass(d: &Arc<Daemon>) {
         let spawned = std::thread::Builder::new()
             .name("base-verdict".into())
             .spawn(move || {
-                check(&d2, pid, now_ms());
+                // The claim and the `checking` row are settled by the guards in `check`.
+                crate::bg::guarded(
+                    &d2,
+                    "base verdict check",
+                    || {},
+                    || {
+                        check(&d2, pid, now_ms());
+                    },
+                );
             });
         if let Ok(t) = spawned {
             d.shutdown.track(t);
@@ -416,6 +424,32 @@ impl Drop for Guard {
             .lock()
             .unwrap_or_else(|e| e.into_inner())
             .remove(&self.0);
+    }
+}
+
+/// Settles the `checking` row of a check that panicked: untested, with the try counted, so the
+/// commit is retried no more than [`MAX_TRIES`] times and a newer tip is not held behind it.
+struct Going<'a> {
+    d: &'a Daemon,
+    project: &'a str,
+    sha: &'a str,
+    at_ms: u64,
+    tries: u64,
+}
+
+impl Drop for Going<'_> {
+    fn drop(&mut self) {
+        if !std::thread::panicking() {
+            return;
+        }
+        let v = Verdict {
+            at_ms: self.at_ms,
+            tries: self.tries,
+            ..no_answer(self.sha, "the check panicked")
+        };
+        if let Err(e) = self.d.store.put_base_verdict(&v.row(self.project)) {
+            tracing::warn!(project = %self.project, "cannot settle the panicked base check: {e}");
+        }
     }
 }
 
@@ -491,6 +525,14 @@ fn check(d: &Arc<Daemon>, pid: ProjectId, now: u64) -> Vec<Verdict> {
             tracing::warn!(project = %p.id, "cannot keep the base check: {e}");
             break;
         }
+        let settle = Going {
+            d,
+            project: &p.id,
+            sha: &sha,
+            at_ms: now,
+            tries,
+        };
+        d.crash.panic_point("base-verdict");
         // `None`: the daemon is ending; the row stays `checking` and the next one finishes it.
         let Some(mut v) = run(d, pid, &p, &sha, &all) else {
             break;
@@ -501,6 +543,8 @@ fn check(d: &Arc<Daemon>, pid: ProjectId, now: u64) -> Vec<Verdict> {
             tracing::warn!(project = %p.id, "cannot keep the base verdict: {e}");
             break;
         }
+        // The verdict is kept: a later panic must not replace it.
+        drop(settle);
         tracing::info!(project = %p.id, sha = %sha, "base verdict: {}", v.state.name());
         // A green tip proves every name the post-land hold waits for.
         if v.state == State::Green && tip_of(&p).as_deref() == Some(sha.as_str()) {

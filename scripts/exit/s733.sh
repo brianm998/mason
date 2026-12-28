@@ -24,7 +24,20 @@ bin=$PWD/target/debug
 owner=${USER:-owner}
 m() { "$bin/mason" --data-dir "$root/d" --config-dir "$root/c" "$@"; }
 jq_state() { sed -n 's/^  "state": "\(.*\)",$/\1/p'; }
-fail() { echo "FAILED: $*" >&2; set +e; m landing >&2 2>&1; tail -30 "$root/masond.log" >&2; cat "$root/pushes.log" >&2 2>/dev/null; exit 1; }
+# Which tree held what: the task branches, then the commit of each run the fake GitHub was asked
+# about. The fake answers red only for a commit holding red.marker (#4429).
+trees() {
+  local ref f sha
+  git -C "$root/repo" for-each-ref --format='%(refname)' refs/heads/mason | while read -r ref; do
+    echo "branch $ref: $(git -C "$root/repo" ls-tree --name-only "$ref" | tr '\n' ' ')"
+  done
+  for f in "$root"/gh/run-*.sha; do
+    [ -f "$f" ] || continue
+    sha=$(cat "$f")
+    echo "${f##*/} $sha: $(git -C "$root/origin.git" ls-tree --name-only "$sha" | tr '\n' ' ')"
+  done
+}
+fail() { echo "FAILED: $*" >&2; set +e; m landing >&2 2>&1; tail -30 "$root/masond.log" >&2; cat "$root/pushes.log" >&2 2>/dev/null; trees >&2; exit 1; }
 wait_until() { # what seconds command...
   local what=$1 secs=$2; shift 2; local end=$((SECONDS + secs))
   until "$@"; do [ $SECONDS -lt $end ] || fail "$what"; sleep 0.2; done

@@ -867,3 +867,42 @@ fn the_switch_leaves_every_card_to_the_owner() {
         "the limits still read beside the switch"
     );
 }
+
+#[test]
+fn open_session_on_a_problem_with_no_tasks_opens_a_writable_session_of_the_project() {
+    let r = rig(|_| json!([{"sh": "true"}]), false);
+    let answer = |option: Value| {
+        call(
+            &r.d,
+            "POST",
+            &format!("/projects/scratch/problems/{}/answer", r.key),
+            json!({"option": option}),
+        )
+    };
+    waiting(&r, &r.key, json!({"action": "land_now"}));
+    let (status, body) = answer(json!("1"));
+    assert_eq!(status, 409, "{body}");
+    assert!(body.to_string().contains("land_now needs a task"), "{body}");
+
+    let n = waiting(
+        &r,
+        &r.key,
+        json!({"action": "open_session", "where": "base", "brief": "Look at the signing step"}),
+    );
+    // The monitors send the option's number.
+    let (status, body) = answer(json!(1));
+    assert_eq!(status, 200, "{body}");
+    let id = body["session"].as_u64().expect("the session's id");
+    let s = r.d.store.owner_session(id).unwrap().unwrap();
+    assert_eq!((s.task, s.kind.as_str()), (None, "problem"));
+    assert_eq!(s.access, "write");
+    assert_eq!(s.project, r.d.project_id_by_name("scratch").map(|p| p.0));
+    let msgs = r.d.store.owner_messages(id, 0).unwrap();
+    assert!(
+        msgs.iter()
+            .any(|m| m.text.contains("Look at the signing step")),
+        "{msgs:?}"
+    );
+    assert!(diagcause::diag_worktree(&r.d, n).join(".git").exists());
+    assert_eq!(row_of(&r, n).0, "applied");
+}
