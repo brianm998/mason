@@ -71,5 +71,8 @@
 -p mason-daemon --test it -- exit_e2e_lib::e2e_root_stays_short_under_a_long_tmpdir
 -p mason-daemon --test it -- git_hygiene::planted_hooks_and_config_commands_do_not_run_and_the_registered_ssh_does
 -p mason-daemon --test it -- config_census::a_census_row_is_missing_for_no_name_in_the_tree landing_red_tests::mixed_batch_cli_after_restart
+-p mason-daemon --test it -- exit_cargo_manifest::the_changed_runner_runs_a_row_its_log_lacks_and_judges_that_run
 -p mason-daemon --lib -- remote::tests::a_304_changes_nothing_and_asks_for_nothing_more
 -p mason-daemon --test it -- standalone_targets::the_standalone_daemon_test_targets_are_the_documented_ones
+-p mason-daemon --test it -- prebuilt_helpers::a_narrowed_pick_without_adapters_still_packs_fake_claude
+-p mason-pipeline --bins -- tests::a_reason_before_the_command_reaches_every_command_that_records_one
