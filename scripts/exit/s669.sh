@@ -19,6 +19,9 @@ printf '# SPDX-License-Identifier: MIT\non: push\n' > templates/github/a.yml
 cp "$root"/scripts/check-spdx.sh "$root"/scripts/check-workflows.sh "$root"/scripts/check-exit-guards.sh "$root"/scripts/check-exit-portability.sh \
    "$root"/scripts/check-stage-notes.sh "$root"/scripts/select-exit-scripts.sh "$root"/scripts/run-changed-exit-scripts.sh scripts/
 cp "$root"/.mason/mason.toml .mason/
+# The lint's census step needs the census script and a census of the tree it checks.
+mkdir -p docs/config && cp "$root"/docs/config/config-census.py docs/config/
+python3 -I docs/config/config-census.py >/dev/null
 # The lint command, as defined (a multi-line TOML string). Its cargo checks (fmt, clippy,
 # conformance) need a workspace, so the skip variables the landing daemon sets turn them off.
 cat > "$tmp.py" <<'PY'
