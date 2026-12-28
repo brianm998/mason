@@ -15,6 +15,10 @@ The running daemon updates itself from **GitHub** `develop`, not the local branc
 live only after it is pushed. `mason update --check` builds and self-tests only; `mason update`
 is what takes over.
 
+A session that has to push to `develop` uses `mason push` from its worktree, never `git push`: it
+lints, builds and tests the commit first (`docs/self-hosting.md`). `--override "REASON"` skips only
+the tests and is recorded.
+
 ## Config edits
 
 Apply an edit to a registration file (`~/.config/mason/projects/<P>.toml`) with

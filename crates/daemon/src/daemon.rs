@@ -204,6 +204,8 @@ pub struct Daemon {
     pub demo: bool,
     pub(crate) demo_pos: Mutex<usize>,
     pub landing: Arc<crate::landing::Landing>,
+    /// `mason push` requests (#4316).
+    pub pushes: crate::push::Jobs,
     pub(crate) tracker: Arc<crate::tracker::Hub>,
     pub update_status: Mutex<crate::update::Status>,
     /// The tasks a current health `stuck` finding names, with its summary: kept by the health
@@ -564,6 +566,7 @@ impl Daemon {
             demo,
             demo_pos: Mutex::new(0),
             landing: Default::default(),
+            pushes: Default::default(),
             release_cmds: Default::default(),
             reruns: Default::default(),
             tracker: Default::default(),

@@ -1230,6 +1230,120 @@ pub fn run_outside_post_land(
     ran
 }
 
+/// The runner kind of `mason push` (#4316): no batch, no member tasks, slots as a person.
+const PUSH_KIND: &str = "push";
+
+/// Landing's checks, over a commit that `mason push` (#4316) is about to push: the lint tier,
+/// the build floor and the tests the change selects with the regression set.
+pub(crate) struct PushChecker {
+    r: Runner,
+    def: Arc<mason_definition::Definition>,
+}
+
+impl PushChecker {
+    pub(crate) fn new(d: &Arc<Daemon>, pid: ProjectId) -> Result<PushChecker, String> {
+        let p = d.project(pid).ok_or("no such project")?;
+        let cfg = read_config(d, pid).map_err(|e| e.to_string())?;
+        let (ci, host) = (crate::services::ci(p)?, crate::services::host(p)?);
+        let link = Arc::new(Link::default());
+        let r = Runner::new(d.clone(), pid, 0, vec![], cfg, PUSH_KIND.into(), link, ci, host);
+        Ok(PushChecker {
+            r,
+            def: d.current_def(pid),
+        })
+    }
+
+    pub(crate) fn config(&self) -> &LandingConfig {
+        &self.r.cfg
+    }
+
+    /// Prepare `wt`, a checkout of this project, for the checks.
+    pub(crate) fn set_up(&self, wt: &Path) -> Result<(), String> {
+        crate::jobs::setup_own_checkout(&self.def, wt)
+    }
+
+    /// Check the commit checked out in `wt`, the change on `base`. With `tests` false
+    /// (`--override`, and the recheck after the base moved) only the lint tier and the build
+    /// floor run. `Err`: no verdict (a check could not be run).
+    pub(crate) fn check(
+        &mut self,
+        wt: &Path,
+        base: &str,
+        log_dir: &Path,
+        prefix: &str,
+        tests: bool,
+        say: &dyn Fn(&str),
+    ) -> Result<crate::suites::OverRun, String> {
+        let head = git::rev_parse(wt, "HEAD").map_err(|e| e.to_string())?;
+        let files = definition_selection::paths_between(wt, base, &head).unwrap_or_default();
+        self.r.fps.insert(
+            0,
+            Footprint {
+                files: files.into_iter().collect(),
+                ..Default::default()
+            },
+        );
+        say("running the lint tier and the build of what changed");
+        let mut out = self.r.moved_checks(&self.def, wt, base, log_dir, prefix);
+        if out.green && tests {
+            let lint = self.r.cfg.tier("lint").map(|t| t.suites.clone());
+            let mut suites = self.r.suites_between(&self.def, wt, base, &head);
+            suites.retain(|s| !lint.as_ref().is_some_and(|l| l.contains(s)));
+            say(&format!("running the selected tests: {}", suites.join(", ")));
+            let mut r = self
+                .r
+                .run_local(&self.def, &suites, wt, base, log_dir, prefix);
+            self.r
+                .run_regression(&mut r, &self.def, wt, base, log_dir, prefix);
+            r.notes.splice(0..0, out.notes);
+            out = r;
+        }
+        if let Some(why) = self.r.take_service_error().or_else(|| out.network.clone()) {
+            return Err(why);
+        }
+        Ok(out)
+    }
+
+    /// Whether the base moving by `moved`, under the change `files`, asks for a new look, by
+    /// landing's rule ([`plan::needs_reverify`]).
+    pub(crate) fn move_can_change(
+        &self,
+        wt: &Path,
+        old_base: &str,
+        new_base: &str,
+        files: &[String],
+        moved: &[String],
+    ) -> bool {
+        if self.r.cfg.mode.uses_candidate_ref() {
+            return true;
+        }
+        let head = git::rev_parse(wt, "HEAD").unwrap_or_default();
+        let suites = self.r.suites_between(&self.def, wt, old_base, &head);
+        let union = Footprint {
+            files: files.iter().cloned().collect(),
+            suites: suites.iter().cloned().collect(),
+            ..Default::default()
+        };
+        let p = self.r.project();
+        let impacts = |path: &str| -> Vec<String> {
+            let paths = Some(vec![path.to_string()]);
+            let impact = if path == mason_definition::definition_change::PATH {
+                Impact::between(&p.path, paths, old_base, new_base, &self.r.d.caps_for(p))
+            } else {
+                Impact::paths(paths)
+            };
+            impact.names(&self.def.testing.impact, suites.clone())
+        };
+        plan::needs_reverify(moved, &union, &impacts)
+    }
+
+    /// Where pushes of this project check out.
+    pub(crate) fn checkout_path(&self) -> PathBuf {
+        let p = self.r.project();
+        self.r.int_wt().with_file_name(format!("{}-push", p.id))
+    }
+}
+
 /// The definition and suites chosen over a checkout; `None`: they could not be worked out.
 pub(crate) type Picked = Option<(mason_definition::Definition, Vec<String>)>;
 
@@ -12189,14 +12303,25 @@ impl Runner {
         batch: &Batch,
         a: &Assembled,
     ) -> Vec<String> {
+        self.suites_between(def, batch.int_wt, &a.base_tip, &a.head)
+    }
+
+    /// [`Self::suites_for`] for any checkout: the change `base_tip..head` of `wt`.
+    fn suites_between(
+        &self,
+        def: &mason_definition::Definition,
+        wt: &Path,
+        base_tip: &str,
+        head: &str,
+    ) -> Vec<String> {
         let mut tier: Vec<String> = self.cfg.batch_suites().unwrap_or_default().to_vec();
         for s in self.cfg.clients_suites().unwrap_or_default() {
             if !tier.contains(s) {
                 tier.push(s.clone());
             }
         }
-        let paths = definition_selection::paths_between(batch.int_wt, &a.base_tip, &a.head);
-        let impact = self.definition_impact(batch.int_wt, paths.clone(), &a.base_tip, &a.head);
+        let paths = definition_selection::paths_between(wt, base_tip, head);
+        let impact = self.definition_impact(wt, paths.clone(), base_tip, head);
         if let Some(change) = impact.change() {
             for name in change.suites.keys() {
                 if !tier.contains(name)
@@ -15644,6 +15769,26 @@ impl Runner {
         self.hold_hopping(def, needs, watch, None)
     }
 
+    /// [`Self::hold`] for `mason push`: ranked as an interactive request (#4316).
+    fn hold_as_person(
+        &self,
+        needs: mason_scheduler::Needs,
+    ) -> Result<Option<crate::sched::Lease>, String> {
+        let d = &self.d;
+        let rank = mason_scheduler::Rank::new(true, 0, 0, now_ms(), 0, false);
+        d.broker
+            .acquire(
+                TaskId(0),
+                "interactive `mason push`",
+                rank,
+                needs,
+                &|| !d.is_shutting_down(),
+                &mut |why| tracing::info!("mason push waits: {why}"),
+            )
+            .map(Some)
+            .map_err(|_| "the daemon stopped while the check waited".to_string())
+    }
+
     /// [`Self::hold`] for a request for runner units that may move to a node's unit while it
     /// waits (`hop`, see [`crate::gha_hop`]): the next node poll that finds room for the suite
     /// re-opens it for that node, keeping its place in line. The lease then holds the node's
@@ -15673,6 +15818,9 @@ impl Runner {
         }
         let owner = match self.owner(def, watch) {
             Ok(Some(o)) => o,
+            // `mason push` is a person waiting at a terminal: it takes its slots as `mason run`
+            // does, ahead of pipeline work (#4316).
+            Ok(None) if self.kind == PUSH_KIND => return self.hold_as_person(needs),
             Ok(None) => return Ok(None),
             Err(e) => return Err(e),
         };

@@ -107,6 +107,14 @@ For Xcode projects, `xcode_cache = "$HOME/.cache/mason/xcode-cas"` in the projec
 
 To keep dependencies warm across tasks, add a shared compiler cache: install `sccache` and set `RUSTC_WRAPPER=sccache` in the same commands. Compiled dependencies are then reused from sccache's own store, while workspace crates still build per task. This is optional, and the daemon does not depend on sccache. The project file is yours to change; MASON only provides the directory and its cleanup.
 
+## Pushing outside landing: `mason push`
+
+A session or a person that has to push to the base uses `mason push [--project P]` from its worktree, never `git push`. The daemon fetches, puts the worktree's commits onto the tip (a conflict is refused), and checks that commit with landing's own functions: the `lint` tier, the build of each product the changed files touch, and the selected tests with the regression set, holding slots as `mason run` does. Green, that commit is pushed as a fast-forward. If the base moved meanwhile it is folded in, and lint and the build run again only when the move can change the result. Red prints the failing check and its output and pushes nothing. Uncommitted changes are not pushed.
+
+`mason push --override "REASON"` skips the tests, never lint or the build. It is recorded as a `push-override` intervention and the new tip is tested at once.
+
+`mason push --install-hook` writes a `pre-push` hook (`scripts/hooks/pre-push`) into the registered clone, prints it, and never replaces a hook that is already there. It refuses a plain push to the base; MASON's own git runs no hooks, so landing is not stopped. The hook is local and `git push --no-verify` passes it: the outside-push watch still tests whatever arrives.
+
 ## Gate scripts run from the base
 
 `[testing] gates = ["scripts/*.sh", ...]` in `.mason/mason.toml` lists the files the suite commands run (the build and clippy runners, the exit-script runner, the test sharder). MASON writes those files from the base commit, read-only, to `<data dir>/gates/<project>/<sha>/` and gives every suite run `MASON_GATES` pointing there; the commands say `${MASON_GATES:-.}/scripts/...`. A run on GitHub or a node gets the same files under `.mason-gates/` in its snapshot. So a change to a gate script is tested by the base's copy and takes effect only after it has landed. To test a new runner, land it first or run it by hand. Exit scripts (`scripts/exit/**`) and `scripts/tests/**` are the tests under test and still come from the task's tree. The protection starts when the daemon with this code runs (`mason update`) and the definition declares `gates`: until then `MASON_GATES` is unset and `${MASON_GATES:-.}` is the worktree, as before.
