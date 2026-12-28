@@ -760,7 +760,7 @@ fun ApprovalView(model: MonitorModel, task: Long, approval: Approval, project: S
             if (review.recommendation.isNotEmpty()) LinkedText(model, "Recommends: ${review.recommendation}", theme.body(FontWeight.SemiBold))
             Pill(if (showDetails) "Hide details" else "Details", modifier = Modifier.testTag("approval:$task:details")) { showDetails = !showDetails }
         }
-        if (showDetails) {
+        Disclosure(showDetails, theme.spacing) {
             approval.lines.forEach { LinkedText(model, "• $it", theme.body()) }
             if (approval.diff_hash.isNotEmpty()) Text("Diff ${approval.diff_hash}", style = theme.mono(color = theme.muted))
             if (approval.branch.isNotEmpty()) Text("Branch ${approval.branch}", style = theme.mono(color = theme.muted))
@@ -841,8 +841,12 @@ fun ActionButtons(model: MonitorModel, row: TaskRow, hasApprovalView: Boolean = 
                     if (otherOpen) "Other actions ▾" else "Other actions ▸", style = theme.body(color = theme.muted),
                     modifier = Modifier.clickable { otherOpen = !otherOpen }.testTag("action:${row.id}:other-actions"),
                 )
-                if (otherOpen) hidden.forEach { a ->
-                    PendingPill(model, row.id, a, label(a, row.state), modifier = Modifier.testTag("action:${row.id}:$a")) { run(model, row, a) }
+                hidden.forEach { a ->
+                    key(row.id, a) {
+                        RowDisclosure(otherOpen) {
+                            PendingPill(model, row.id, a, label(a, row.state), modifier = Modifier.testTag("action:${row.id}:$a")) { run(model, row, a) }
+                        }
+                    }
                 }
             }
         }
