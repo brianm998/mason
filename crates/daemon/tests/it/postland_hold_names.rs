@@ -268,3 +268,124 @@ fn the_red_names_survive_a_restart() {
     land_two_more(&w);
     assert_eq!(red_of(&w.d), named(&["s1336"]), "still held");
 }
+
+/// A held world whose red has its fix filed, and that fix.
+fn held_with_fix(says: &Says) -> (W, TaskId) {
+    let w = held_world(says);
+    let fix = w.d.landing().post_land_hold(pid(&w.d)).unwrap().fix;
+    (w, TaskId(fix.expect("a fix task")))
+}
+
+fn queued(w: &W) -> Task {
+    let t = file_task_as(&w.d, "later", "x", true, TrustSource::Owner, false);
+    w.d.world().unwrap().tasks[&t].clone()
+}
+
+fn filed(w: &W) -> usize {
+    w.d.world()
+        .unwrap()
+        .tasks
+        .values()
+        .filter(|t| t.title.starts_with("Fix or revert"))
+        .count()
+}
+
+/// Make the post-land run of a commit pushed now, and wait for it to be over.
+fn run_again(w: W, file: &str, batch: u64) -> W {
+    w.s.push_files(&[(file, "1")], file);
+    sh(&w.s.repo, &["fetch", "-q", "origin"]);
+    let tip = sh(&w.s.repo, &["rev-parse", "origin/main"]);
+    let W { s, d } = w;
+    d.store
+        .add_postland_pending("scratch", batch, tip.trim())
+        .unwrap();
+    d.shut_down();
+    let d = s.start();
+    run_over(&d);
+    W { s, d }
+}
+
+/// Replace the ledger entry of the red script with one that records `error`.
+fn record_error(w: &W, error: &str, fix: TaskId) {
+    let now = mason_daemon::daemon::now_ms();
+    let name = ["s1336".to_string()];
+    w.d.store.ledger_lift("integration", &name).unwrap();
+    w.d.store
+        .ledger_seen_red_with(
+            "integration",
+            "s1336",
+            "base",
+            "abc",
+            now,
+            error,
+            "scratch",
+            now + 3_600_000,
+        )
+        .unwrap();
+    w.d.store
+        .ledger_set_fix("integration", "s1336", fix.0)
+        .unwrap();
+}
+
+#[test]
+fn a_known_red_with_a_live_fix_admits_other_tasks() {
+    let says = Says::new(OTHER, RED);
+    let (w, fix) = held_with_fix(&says);
+    let t = queued(&w);
+    assert_eq!(w.d.post_land_admission_hold(&t), None);
+    assert_eq!(red_of(&w.d), named(&["s1336"]), "the row stays");
+    let world = w.d.world().unwrap();
+    let said = mason_daemon::redlane::goes_on(&w.d, &world, pid(&w.d), 10);
+    assert_eq!(
+        said,
+        Some(format!(
+            "known red: s1336 (fix #{}); other work goes on",
+            fix.0
+        ))
+    );
+
+    // A later run red the same way raises nothing new.
+    let reason = w.d.landing().post_land_hold(pid(&w.d)).unwrap().reason;
+    let w = run_again(w, "third", 9001);
+    let hold = w.d.landing().post_land_hold(pid(&w.d)).unwrap();
+    assert_eq!((hold.reason, hold.red), (reason, named(&["s1336"])));
+    assert_eq!(filed(&w), 1);
+    let runs =
+        w.d.store
+            .postland_runs(Some("scratch"), 0, u64::MAX >> 1)
+            .unwrap();
+    assert!(
+        runs.iter().any(|r| r.detail.contains("known red")),
+        "{runs:?}"
+    );
+
+    // One that fails another way than recorded is a new red: it holds.
+    record_error(&w, "assertion failed: another thing entirely", fix);
+    let t = queued(&w);
+    assert_eq!(w.d.post_land_admission_hold(&t), None);
+    let w = run_again(w, "fourth", 9002);
+    assert!(w.d.post_land_admission_hold(&t).is_some());
+}
+
+#[test]
+fn the_hold_applies_again_when_the_fix_fails() {
+    let says = Says::new(OTHER, RED);
+    let (w, fix) = held_with_fix(&says);
+    let t = queued(&w);
+    assert_eq!(w.d.post_land_admission_hold(&t), None);
+    w.d.emit(EventKind::Canceled {
+        task: fix,
+        delete_branch: false,
+    })
+    .unwrap();
+    assert!(w.d.post_land_admission_hold(&t).is_some());
+}
+
+#[test]
+fn an_entry_without_an_error_keeps_the_hold() {
+    let says = Says::new(OTHER, RED);
+    let (w, fix) = held_with_fix(&says);
+    let t = queued(&w);
+    record_error(&w, "", fix);
+    assert!(w.d.post_land_admission_hold(&t).is_some());
+}

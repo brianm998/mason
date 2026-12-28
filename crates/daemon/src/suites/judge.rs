@@ -1030,7 +1030,7 @@ pub(super) struct SeenAtBase {
 /// ran one of the `tests`, the task's text, command and first errors are the base run's instead:
 /// the change under test can fail a base-red test in its own way. An entry already on the ledger
 /// takes an error from the base run only, never from the judged one; where it recorded none, the
-/// base run's is stored in it (in a `~ledger` re-run, in the suite's own entry too).
+/// base run's is stored in it. A `~ledger` re-run records under the suite's own name.
 #[allow(clippy::too_many_arguments)]
 pub(super) fn record_known_red(
     who: &Who,
@@ -1045,19 +1045,21 @@ pub(super) fn record_known_red(
 ) -> String {
     let at_base = at_base.filter(|b| b.reds.iter().any(|(n, _)| tests.contains(n)));
     let mut errors = errors.to_vec();
+    // A `~ledger` re-run's name is its own, not a suite's: the entries go under the suite's.
+    let ledger_suite = crate::baselift::base_suite(&suite.name);
+    let rerun = format!("{ledger_suite}~ledger");
     let ledger = who.d.store.ledger().unwrap_or_default();
     errors.retain(|(n, _)| {
         !ledger
             .iter()
-            .any(|r| r.suite == suite.name && &r.test == n)
+            .any(|r| (r.suite == ledger_suite || r.suite == rerun) && &r.test == n)
     });
     let (output, cmd, ran_on) = match at_base {
         Some(b) => {
             errors.retain(|(n, _)| !b.reds.iter().any(|(m, _)| m == n));
             errors.extend(b.reds.iter().cloned());
-            let own = suite.name.strip_suffix("~ledger");
             for (test, error) in &b.reds {
-                for name in std::iter::once(suite.name.as_str()).chain(own) {
+                for name in [ledger_suite, rerun.as_str()] {
                     if let Err(e) = who.d.store.ledger_fill_error(name, test, error) {
                         tracing::warn!(test, "known-red entry's error not stored: {e}");
                     }
@@ -1079,7 +1081,7 @@ pub(super) fn record_known_red(
         project: pid,
         project_name: &who.project,
         task: who.task.map_or(0, |(t, _)| t.0),
-        step: &suite.name,
+        step: ledger_suite,
         base,
         cmd,
         log_tail: &tail,
@@ -1089,7 +1091,7 @@ pub(super) fn record_known_red(
             .or(base_ran_on.filter(|r| crate::node_exec::node_in(r).is_some())),
         follows: None,
     };
-    let fixes = crate::basecheck::record_red_in(&who.d, &suite.name, &seen, tests, &errors, output);
+    let fixes = crate::basecheck::record_red_in(&who.d, ledger_suite, &seen, tests, &errors, output);
     let named: Vec<String> = fixes
         .iter()
         .filter_map(|(t, f)| f.as_ref().map(|f| format!("{t}: {}", f.text())))

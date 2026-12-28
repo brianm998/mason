@@ -101,10 +101,11 @@ fn agent(edit: &str) -> Value {
 
 /// The batch of two is red in lint only when both halves are there. The first fix attempt is
 /// refused by the gate (it deletes a test), which ends the hunt (#3555): no member alone is named
-/// by the lint files, so both go back, and no second attempt is made (the signature itself, a
-/// different error being a different red, is pinned by the `fixagent` unit tests).
+/// by the lint files, so the two are tested apart (#4325) with no second attempt: the left half
+/// lands and the right one is red on top of it and goes back (the signature itself, a different
+/// error being a different red, is pinned by the `fixagent` unit tests).
 #[test]
-fn a_refused_fix_of_a_lint_red_sends_both_suspects_back_without_a_second_attempt() {
+fn a_refused_fix_of_a_lint_red_tests_the_suspects_apart_without_a_second_attempt() {
     let marker = std::env::temp_dir().join(format!("lint-sig-{}", std::process::id()));
     let _ = std::fs::remove_file(&marker);
     let turns = vec![
@@ -132,8 +133,8 @@ fn a_refused_fix_of_a_lint_red_sends_both_suspects_back_without_a_second_attempt
             .any(|e| matches!(&e.event.kind, EventKind::SentBack { task, .. } if *task == t))
     };
     wait_for("the first fix attempt", 120, || !runs().is_empty());
-    wait_for("both suspects to be sent back", 240, || {
-        sent_back(a) && sent_back(b)
+    wait_for("one half to land and the other to go back", 240, || {
+        w.landed(a) && sent_back(b)
     });
     let runs = runs();
     assert_eq!(
@@ -142,7 +143,7 @@ fn a_refused_fix_of_a_lint_red_sends_both_suspects_back_without_a_second_attempt
         "one attempt, none after the refusal: {runs:?}"
     );
     assert_eq!(runs[0]["outcome"], "refused by gate", "{runs:?}");
-    assert!(!w.landed(a), "a suspect stays out");
-    assert!(!w.landed(b), "a suspect stays out");
+    assert!(!sent_back(a), "the green half is not sent back");
+    assert!(!w.landed(b), "the red half stays out");
     let _ = std::fs::remove_file(&marker);
 }

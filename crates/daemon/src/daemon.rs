@@ -117,6 +117,8 @@ pub struct Daemon {
     /// What the last owner-action re-check listed per project and scope (names only), so a
     /// task view never calls GitHub (#2249).
     pub(crate) secret_presence: crate::owneraction::PresenceCache,
+    /// Held while the release secrets checklist is judged and filed, so it is filed once.
+    pub(crate) secret_filing: Mutex<()>,
     /// Step runs this process resumed after a restart, with when `recover` started them. An
     /// agent step among them serves its contract socket before it waits for an LLM session
     /// (#2086); the entry ends with the run's job.
@@ -191,6 +193,8 @@ pub struct Daemon {
     pub stall_spared: AtomicU64,
     /// Monitor sessions closed because the client stopped reading its socket.
     pub ws_slow_closed: AtomicU64,
+    /// Views that took long to reach a monitor, and the hour's view times (s4251).
+    pub slow_views: crate::slow_views::SlowViews,
     pub(crate) defs: crate::defs::Defs,
     pub broker: Arc<crate::sched::Broker>,
     /// Appended event sequence numbers, for the clients' sockets.
@@ -510,6 +514,7 @@ impl Daemon {
             parked: Mutex::default(),
             parked_at: Mutex::default(),
             secret_presence: Default::default(),
+            secret_filing: Mutex::default(),
             recovered: Mutex::default(),
             task_accts: Mutex::default(),
             llm_policy: Mutex::new(crate::llmpolicy::initial(&cfg)),
@@ -556,6 +561,7 @@ impl Daemon {
             lease_uses: Mutex::default(),
             stall_spared: AtomicU64::new(0),
             ws_slow_closed: AtomicU64::new(0),
+            slow_views: Default::default(),
             defs: crate::defs::Defs::default(),
             broker,
             accounts: crate::providers::Accounts::new(accounts),
@@ -659,6 +665,7 @@ impl Daemon {
             // A test's daemon runs the pass by hand, on its own clock.
             if measures_machine {
                 d.spawn_outside_push_watch();
+                d.spawn_base_verdict_check();
             }
             crate::notices::spawn(&d);
             crate::usersession::on_start(&d);
@@ -2245,12 +2252,24 @@ impl Daemon {
 
     /// Is this task held back from admission because the project's last post-land run was red
     /// (`verify = "after"`, #1673)? Says why. An urgent task (the fix) is never held; tasks
-    /// already started are not asked.
+    /// already started are not asked. A red of known reds with a fix going holds nothing
+    /// ([`crate::redlane::known_reds_fixes`], #4343).
     pub fn post_land_admission_hold(&self, t: &Task) -> Option<String> {
         if t.priority == Priority::Urgent || crate::redfix::is_red_fix(t) {
             return None;
         }
-        self.landing.post_land_hold(t.project).map(|h| h.reason)
+        match self.world() {
+            Ok(w) => self.post_land_hold_reason(&w, t.project),
+            Err(_) => self.landing.post_land_hold(t.project).map(|h| h.reason),
+        }
+    }
+
+    /// Why the project's post-land hold holds it, if it does.
+    fn post_land_hold_reason(&self, w: &mason_engine::World, pid: ProjectId) -> Option<String> {
+        let h = self.landing.post_land_hold(pid)?;
+        crate::redlane::known_reds_fixes(self, w, pid, &h.red)
+            .is_none()
+            .then_some(h.reason)
     }
 
     /// The queued task that goes next, if an LLM session is free for it.
@@ -2274,6 +2293,17 @@ impl Daemon {
         // The provider proxy picks the account; a task it finds none for waits (task 1641).
         let chosen: std::cell::RefCell<std::collections::HashMap<TaskId, String>> =
             Default::default();
+        // The red pause and the post-land hold are the same for every task of a project.
+        let red_held: std::cell::RefCell<std::collections::HashMap<ProjectId, (bool, bool)>> =
+            Default::default();
+        let red_held = |p: ProjectId| {
+            *red_held.borrow_mut().entry(p).or_insert_with(|| {
+                (
+                    crate::redlane::project_pause(self, w, p, now_ms()).is_some(),
+                    self.post_land_hold_reason(w, p).is_some(),
+                )
+            })
+        };
         let picked = w
             .tasks
             .values()
@@ -2313,10 +2343,18 @@ impl Daemon {
             // A project with a live red fix admits nothing else until it is on the base, or
             // the pause's cap passes (`red_pause_max_s`). The fix itself passes every hold
             // below, whatever its priority.
-            .filter(|t| crate::redlane::hold_for(self, w, t, now_ms()).is_none())
+            .filter(|t| {
+                crate::redfix::is_red_fix(t)
+                    || w.owner_actions.contains_key(&t.id)
+                    || !red_held(t.project).0
+            })
             // A project whose last post-land run was red admits nothing new but the fix (an
             // urgent task); tasks already started go on (#1673).
-            .filter(|t| self.post_land_admission_hold(t).is_none())
+            .filter(|t| {
+                t.priority == Priority::Urgent
+                    || crate::redfix::is_red_fix(t)
+                    || !red_held(t.project).1
+            })
             // A project whose agent cannot be started claims nothing (s1287).
             .filter(|t| !crate::agentbin::holds_claims(self, t.project))
             // A project whose check queue is long starts nothing new (s256).
@@ -2642,6 +2680,24 @@ impl Daemon {
                 return false;
             };
             crate::outside_push::pass(&d);
+            true
+        });
+    }
+
+    /// Check the base tip that has no verdict (#4318).
+    fn spawn_base_verdict_check(self: &Arc<Self>) {
+        let every = self
+            .cfg
+            .sweep_interval
+            .max(std::time::Duration::from_secs(60));
+        crate::bg::spawn_loop(self, "base-verdict", move |weak| {
+            crate::bg::sleep(every);
+            let Some(d) = weak.upgrade() else {
+                return false;
+            };
+            if d.ready_to_admit() {
+                crate::base_verdict::pass(&d);
+            }
             true
         });
     }

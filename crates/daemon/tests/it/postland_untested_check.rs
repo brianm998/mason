@@ -8,6 +8,7 @@
 
 use crate::support;
 use mason_core::*;
+use mason_daemon::postland_untested::DONE;
 use mason_daemon::suites::{skip, OWED_TO_FULL_TEST};
 use support::lw::*;
 use support::*;
@@ -42,14 +43,20 @@ fn world(extra: &[(&str, &str)]) -> W {
     world_built(TOML, &files)
 }
 
-/// A task with `files` whose test step the owner skips before it is admitted. The debt is marked
-/// for the full test, so the immediate whole-suite payment of a landed debt stays out of the way
-/// and what the check did is all there is to see.
 fn skipped(w: &W, title: &str, files: &[(&str, &str)]) -> TaskId {
-    w.task_with(title, files, |w, t| {
+    skipped_with_debt(w, title, files).0
+}
+
+/// Capture the owner's debt before admission. Deferring repayment to the full test
+/// still allows settlement from a recorded suite green.
+fn skipped_with_debt(w: &W, title: &str, files: &[(&str, &str)]) -> (TaskId, mason_store::DebtRow) {
+    let mut debt = None;
+    let task = w.task_with(title, files, |w, t| {
         let why = format!("{OWED_TO_FULL_TEST}in a hurry");
-        skip(&w.d, t, "step:test", &why, "owner", false).unwrap();
-    })
+        let id = skip(&w.d, t, "step:test", &why, "owner", false).unwrap();
+        debt = w.d.store.debt(id).unwrap();
+    });
+    (task, debt.unwrap())
 }
 
 /// The batch that landed `t`: `(head, note)`.
@@ -66,7 +73,7 @@ fn batch_of(w: &W, t: TaskId) -> Option<(String, String)> {
 fn checked(w: &W, t: TaskId) -> (String, String) {
     wait_for("the task to land", 300, || w.landed(t));
     wait_for("the check of the new tip", 300, || {
-        batch_of(w, t).is_some_and(|(_, n)| n.contains(mason_daemon::postland_untested::DONE))
+        batch_of(w, t).is_some_and(|(_, n)| n.contains(DONE))
     });
     batch_of(w, t).unwrap()
 }
@@ -119,10 +126,37 @@ fn a_red_there_enters_the_ledger_with_a_fix_task_naming_the_landed_task() {
     assert!(w.d.landing().post_land_hold(pid).is_none(), "no hold");
 }
 
+/// Without a by-name runner the landing minimum adds a separate suite debt,
+/// which starts an immediate payment alongside the postland check. Let beta
+/// handle the minimum so alpha's postland TAP remains independent.
+fn debt_world() -> W {
+    let files = [
+        ("checks.sh", CHECKS),
+        (
+            "named.sh",
+            r#"for name in "$@"; do echo "test $name ... ok"; done"#,
+        ),
+    ];
+    world_built_tweaked(TOML, "", &files, false, &|def| {
+        def.replace(
+            "[suite.beta]",
+            "[suite.beta]\nrerun = \"sh named.sh {tests}\"",
+        )
+    })
+}
+
+fn owed_tests(row: &mason_store::DebtRow) -> Vec<&str> {
+    row.owed
+        .lines()
+        .filter_map(|l| l.strip_prefix("test:"))
+        .collect()
+}
+
 #[test]
 fn a_test_green_on_the_new_tip_pays_its_part_of_the_debt() {
-    let w = world(&[]);
-    let part = skipped(
+    // Only alpha runs on the new tip. The skipped step also includes beta.
+    let w = debt_world();
+    let (part, initial) = skipped_with_debt(
         &w,
         "one of two",
         &[(
@@ -130,20 +164,33 @@ fn a_test_green_on_the_new_tip_pays_its_part_of_the_debt() {
             "#[test]\nfn owed_one() {}\n#[test]\nfn owed_two() {}\n",
         )],
     );
-    checked(&w, part);
-    let debt = |t: TaskId| w.d.store.debts(Some(t.0), false).unwrap().remove(0);
-    let left = debt(part);
-    assert_eq!(left.status, "open", "{left:?}");
-    assert!(!left.owed.contains("test:owed::owed_one"), "{}", left.owed);
-    assert!(left.owed.contains("test:owed::owed_two"), "{}", left.owed);
+    assert_eq!(initial.status, "open", "{initial:?}");
+    assert_eq!(owed_tests(&initial), ["owed::owed_one", "owed::owed_two"]);
+    let (_, note) = checked(&w, part);
+    let rows = w.d.store.debts(Some(part.0), false).unwrap();
+    assert_eq!(rows.len(), 1, "{rows:?}");
+    assert!(note.contains(&format!("{DONE}: green")), "{note}");
+    mason_daemon::suites::settle_debts(&w.d);
+    let left = w.d.store.debt(initial.id).unwrap().unwrap();
+    assert_eq!(left.status, "open", "{note} {left:?}");
+    assert_eq!(owed_tests(&left), ["owed::owed_two"], "{left:?}");
+    drop(w);
 
-    let whole = skipped(
+    let w = debt_world();
+    let (whole, initial) = skipped_with_debt(
         &w,
         "its only test",
         &[("a/tests/other.rs", "#[test]\nfn other_one() {}\n")],
     );
-    checked(&w, whole);
-    wait_for("the debt to be paid", 120, || debt(whole).status == "paid");
+    assert_eq!(initial.status, "open", "{initial:?}");
+    assert_eq!(owed_tests(&initial), ["other::other_one"]);
+    let (_, note) = checked(&w, whole);
+    let rows = w.d.store.debts(Some(whole.0), false).unwrap();
+    assert_eq!(rows.len(), 1, "{rows:?}");
+    assert!(note.contains(&format!("{DONE}: green")), "{note}");
+    let paid = w.d.store.debt(initial.id).unwrap().unwrap();
+    assert_eq!(paid.status, "paid", "{note} {paid:?}");
+    assert!(paid.how.contains("passed every test it owed"), "{paid:?}");
 }
 
 #[test]
