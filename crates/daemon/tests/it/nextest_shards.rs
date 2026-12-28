@@ -52,19 +52,35 @@ fn an_archive_shard_runs_its_hash_partition_and_finds_helper_binaries() {
         .output()
         .unwrap();
     let text = String::from_utf8_lossy(&out.stdout).to_string();
-    assert!(out.status.success(), "{text}{}", String::from_utf8_lossy(&out.stderr));
+    assert!(
+        out.status.success(),
+        "{text}{}",
+        String::from_utf8_lossy(&out.stderr)
+    );
     let ran = std::fs::read_to_string(&log).unwrap();
     assert_eq!(ran.lines().count(), 1, "one nextest run, no build: {ran}");
-    assert!(ran.starts_with("1 nextest run "), "helpers flagged as built: {ran}");
+    assert!(
+        ran.starts_with("1 nextest run "),
+        "helpers flagged as built: {ran}"
+    );
     assert!(ran.contains("--no-fail-fast"), "{ran}");
     assert!(ran.contains("--partition hash:2/4"), "{ran}");
     assert!(
-        ran.contains(&format!("--archive-file {}", prebuilt.join("tests.tar.zst").display())),
+        ran.contains(&format!(
+            "--archive-file {}",
+            prebuilt.join("tests.tar.zst").display()
+        )),
         "{ran}"
     );
-    assert!(ran.contains("package(=mason-daemon)") && ran.contains("binary(=it)"), "{ran}");
+    assert!(
+        ran.contains("package(=mason-daemon)") && ran.contains("binary(=it)"),
+        "{ran}"
+    );
     // nextest takes none of cargo's flags with an archive, and each of its own once.
-    assert!(!ran.contains("--target-dir") && !ran.contains("--config"), "{ran}");
+    assert!(
+        !ran.contains("--target-dir") && !ran.contains("--config"),
+        "{ran}"
+    );
     assert_eq!(ran.matches("--no-fail-fast").count(), 1, "{ran}");
     // A shard that draws no test is green, as under libtest.
     assert!(ran.contains("--no-tests=pass"), "{ran}");
@@ -72,9 +88,15 @@ fn an_archive_shard_runs_its_hash_partition_and_finds_helper_binaries() {
     let bins = std::fs::read_to_string(d.path().join("cargo.log.bins")).unwrap();
     assert_eq!(Path::new(bins.trim()), prebuilt.join("helpers"));
     // The helper the archive's tests start is where they look for it.
-    assert_eq!(std::fs::read(target.join("debug/fake-claude")).unwrap(), b"helper");
+    assert_eq!(
+        std::fs::read(target.join("debug/fake-claude")).unwrap(),
+        b"helper"
+    );
     assert!(text.contains("test a::b ... ok <0.250s>"), "{text}");
-    assert!(text.contains("test-shard: shard 2 of 4: 1 executables, 1 listed tests"), "{text}");
+    assert!(
+        text.contains("test-shard: shard 2 of 4: 1 executables, 1 listed tests"),
+        "{text}"
+    );
 }
 
 #[test]
@@ -106,7 +128,11 @@ fn doc_tests_run_by_one_well_formed_cargo_command() {
         .current_dir(d.path())
         .output()
         .unwrap();
-    assert!(out.status.success(), "{}", String::from_utf8_lossy(&out.stderr));
+    assert!(
+        out.status.success(),
+        "{}",
+        String::from_utf8_lossy(&out.stderr)
+    );
     let ran = std::fs::read_to_string(&log).unwrap();
     let docs: Vec<&str> = ran.lines().filter(|l| l.contains("--doc")).collect();
     assert_eq!(
@@ -174,7 +200,11 @@ impl Fake {
     /// The suite's shard command as `crates/daemon/src/node_split.rs` runs it, plus `env`.
     fn run(&self, env: &[(&str, &str)]) -> std::process::Output {
         let root = Path::new(env!("CARGO_MANIFEST_DIR")).join("../..");
-        let path = format!("{}:{}", self.at("bin").display(), std::env::var("PATH").unwrap());
+        let path = format!(
+            "{}:{}",
+            self.at("bin").display(),
+            std::env::var("PATH").unwrap()
+        );
         let mut c = Command::new("python3");
         c.arg("-I")
             .arg(root.join("scripts/test-shard.py"))
@@ -207,12 +237,24 @@ fn a_node_without_nextest_builds_and_runs_a_split_with_the_libtest_engine() {
     std::fs::write(pack.join("tests.tar.zst"), b"of an earlier run").unwrap();
     let pack = pack.to_str().unwrap();
     let built = f.run(&[("MASON_EMIT_MANIFEST", pack)]);
-    assert!(built.status.success(), "{}", String::from_utf8_lossy(&built.stderr));
+    assert!(
+        built.status.success(),
+        "{}",
+        String::from_utf8_lossy(&built.stderr)
+    );
     let mut ran: Vec<String> = vec![];
     for k in ["1", "2"] {
-        let out = f.run(&[("MASON_PREBUILT", pack), ("MASON_SHARD", k), ("MASON_SHARDS", "2")]);
+        let out = f.run(&[
+            ("MASON_PREBUILT", pack),
+            ("MASON_SHARD", k),
+            ("MASON_SHARDS", "2"),
+        ]);
         let text = String::from_utf8_lossy(&out.stdout).to_string();
-        assert!(out.status.success(), "{text}{}", String::from_utf8_lossy(&out.stderr));
+        assert!(
+            out.status.success(),
+            "{text}{}",
+            String::from_utf8_lossy(&out.stderr)
+        );
         ran.extend(
             text.lines()
                 .filter(|l| l.starts_with("test a::"))
@@ -243,16 +285,33 @@ fn the_archive_ships_every_helper_and_a_missing_one_fails_the_build() {
     std::fs::write(pack.join("manifest.json"), b"{}").unwrap();
     let emit = [("MASON_EMIT_MANIFEST", pack.to_str().unwrap())];
     let out = f.run(&emit);
-    assert!(out.status.success(), "{}", String::from_utf8_lossy(&out.stderr));
+    assert!(
+        out.status.success(),
+        "{}",
+        String::from_utf8_lossy(&out.stderr)
+    );
     assert!(pack.join("tests.tar.zst").is_file());
-    assert!(!pack.join("manifest.json").exists(), "the libtest engine's old pack is gone");
+    assert!(
+        !pack.join("manifest.json").exists(),
+        "the libtest engine's old pack is gone"
+    );
     let calls = std::fs::read_to_string(f.at("cargo.log")).unwrap();
-    let archive = calls.lines().find(|l| l.starts_with("nextest archive")).expect(&calls);
+    let archive = calls
+        .lines()
+        .find(|l| l.starts_with("nextest archive"))
+        .expect(&calls);
     let target = format!("--target-dir {}", f.at("target").display());
     assert!(archive.contains(&target), "{archive}");
     let helper = |n: &str| std::fs::read_to_string(pack.join("helpers").join(n)).unwrap();
     assert_eq!(helper("masond"), "hooks");
-    for n in ["mason", "step-host", "mason-mcp", "fake-claude", "fake-agy", "fake-copilot"] {
+    for n in [
+        "mason",
+        "step-host",
+        "mason-mcp",
+        "fake-claude",
+        "fake-agy",
+        "fake-copilot",
+    ] {
         assert!(!helper(n).is_empty(), "{n}");
     }
 
@@ -264,14 +323,18 @@ fn the_archive_ships_every_helper_and_a_missing_one_fails_the_build() {
     ]);
     let err = String::from_utf8_lossy(&out.stderr);
     assert!(!out.status.success());
-    assert!(err.contains("lacks the helper binaries fake-claude"), "{err}");
+    assert!(
+        err.contains("lacks the helper binaries fake-claude"),
+        "{err}"
+    );
 }
 
 /// Linux refuses one argument over 128 KiB, so long lists of names are split or left out.
 #[test]
 fn thousands_of_names_fit_the_argument_limit() {
     let d = tempfile::tempdir().unwrap();
-    let name = |i: usize| format!("some_module::with_a_long_name::a_test_that_says_what_it_checks_{i}");
+    let name =
+        |i: usize| format!("some_module::with_a_long_name::a_test_that_says_what_it_checks_{i}");
     let skip: Vec<String> = (0..5000).map(name).collect();
     let run_json = d.path().join("run.json");
     std::fs::write(&run_json, serde_json::json!({ "skip": skip }).to_string()).unwrap();
@@ -288,7 +351,11 @@ fn thousands_of_names_fit_the_argument_limit() {
             .env_remove("MASON_EMIT_MANIFEST")
             .output()
             .unwrap();
-        assert!(out.status.success(), "{}", String::from_utf8_lossy(&out.stderr));
+        assert!(
+            out.status.success(),
+            "{}",
+            String::from_utf8_lossy(&out.stderr)
+        );
         String::from_utf8(out.stdout).unwrap()
     };
     // Picked by name: split over several `-E`, less the ones already green.
@@ -300,7 +367,10 @@ fn thousands_of_names_fit_the_argument_limit() {
     assert_eq!(line.matches("a_test_that_says").count(), 3000);
     // Not picked by name: a list of green tests too long to pass is dropped, not the run.
     let line = plan(&[]);
-    assert!(line.starts_with("cargo nextest run ") && line.len() < 1024, "{line}");
+    assert!(
+        line.starts_with("cargo nextest run ") && line.len() < 1024,
+        "{line}"
+    );
 }
 
 /// The installer unpacks only an archive whose SHA-256 is the pinned one. A stand-in `curl`
@@ -353,7 +423,10 @@ fn a_nextest_archive_with_a_wrong_digest_installs_nothing() {
     let out = install(&script);
     let err = String::from_utf8_lossy(&out.stderr).to_string();
     assert!(!out.status.success(), "{err}");
-    assert!(err.contains("SHA-256 mismatch") && err.contains("nothing installed"), "{err}");
+    assert!(
+        err.contains("SHA-256 mismatch") && err.contains("nothing installed"),
+        "{err}"
+    );
     assert!(!home.join("bin/cargo-nextest").exists(), "{err}");
 
     let digest = Command::new("python3")
@@ -374,6 +447,10 @@ fn a_nextest_archive_with_a_wrong_digest_installs_nothing() {
     let repinned = d.path().join("install-nextest.sh");
     std::fs::write(&repinned, pinned).unwrap();
     let out = install(&repinned);
-    assert!(out.status.success(), "{}", String::from_utf8_lossy(&out.stderr));
+    assert!(
+        out.status.success(),
+        "{}",
+        String::from_utf8_lossy(&out.stderr)
+    );
     assert!(home.join("bin/cargo-nextest").exists());
 }

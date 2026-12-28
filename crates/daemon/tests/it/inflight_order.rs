@@ -74,14 +74,24 @@ fn a_freed_slot_goes_by_priority_then_dependents_then_age() {
     let mut w = (*d.world().unwrap()).clone();
     set_state(&mut w, running, State::Exploring);
     // The newest filings come first in time where the order must not follow it.
-    for (t, min) in [(oldest, 0), (younger, 5), (one, 20), (two, 40), (urgent, 60)] {
+    for (t, min) in [
+        (oldest, 0),
+        (younger, 5),
+        (one, 20),
+        (two, 40),
+        (urgent, 60),
+    ] {
         queue(&mut w, t, min);
     }
     for t in deps {
         queue(&mut w, t, 70);
     }
     assert_eq!(d.in_flight_hold(&w, pid), Some(1));
-    assert_eq!(d.next_admission(&w), None, "the cap holds every queued task");
+    assert_eq!(
+        d.next_admission(&w),
+        None,
+        "the cap holds every queued task"
+    );
 
     // The slot opens; each winner then takes it and lands in turn. The tasks that wait on
     // others keep waiting (their activity is left as it was), so they are never picked.

@@ -61,7 +61,9 @@ fn an_audit_that_ends_without_a_result_leaves_the_task_waiting_with_a_condition(
         Some("auditing the task's merges with the base: the step was superseded while waiting"),
     );
     let t = w.task("audited", &[("x/a.txt", "1")]);
-    wait_for("the condition", 120, || alert(&w, "environment-wait").is_some());
+    wait_for("the condition", 120, || {
+        alert(&w, "environment-wait").is_some()
+    });
     assert!(
         alert(&w, "environment-wait").unwrap().contains("auditing"),
         "{:?}",
@@ -90,7 +92,9 @@ fn a_lint_with_no_result_holds_the_batch_and_its_tasks_wait() {
         Some("no result (infrastructure): no GitHub runner could take the check"),
     );
     let t = w.task("linted", &[("x/l.txt", "1")]);
-    wait_for("the condition", 120, || alert(&w, "environment-hold").is_some());
+    wait_for("the condition", 120, || {
+        alert(&w, "environment-hold").is_some()
+    });
     let text = alert(&w, "environment-hold").unwrap();
     assert!(text.contains("no GitHub runner could take"), "{text}");
     assert_ne!(state_of(&w.d, t), State::Failed);
@@ -116,13 +120,19 @@ fn a_refused_base_config_uses_the_last_accepted_one_and_names_the_key() {
     let w = world(GOOD, &[]);
     let first = w.task("before", &[("x/one.txt", "1")]);
     wait_for("the first task to land", 120, || w.landed(first));
-    w.s.push_files(&[(".mason/landing.toml", BAD)], "a config this build refuses");
+    w.s.push_files(
+        &[(".mason/landing.toml", BAD)],
+        "a config this build refuses",
+    );
     sh(&w.s.repo, &["fetch", "-q", "origin"]);
     let second = w.task("after", &[("x/two.txt", "2")]);
     wait_for("the second task to land", 180, || w.landed(second));
     assert!(w.d.world().unwrap().tasks[&second].failure.is_none());
     let text = alert(&w, "config-refused").expect("a condition names the refusal");
-    assert!(text.contains("unknown rung") && text.contains("pray"), "{text}");
+    assert!(
+        text.contains("unknown rung") && text.contains("pray"),
+        "{text}"
+    );
     assert!(text.contains("last configuration"), "{text}");
 }
 
@@ -130,9 +140,14 @@ fn a_refused_base_config_uses_the_last_accepted_one_and_names_the_key() {
 fn a_refused_base_config_with_none_accepted_before_holds_the_tasks_until_it_reads() {
     let w = world(BAD, &[]);
     let t = w.task("waits", &[("x/w.txt", "1")]);
-    wait_for("the condition", 120, || alert(&w, "config-refused").is_some());
+    wait_for("the condition", 120, || {
+        alert(&w, "config-refused").is_some()
+    });
     let text = alert(&w, "config-refused").unwrap();
-    assert!(text.contains("unknown rung") && text.contains("pray"), "{text}");
+    assert!(
+        text.contains("unknown rung") && text.contains("pray"),
+        "{text}"
+    );
     assert_eq!(state_of(&w.d, t), State::Landing);
     assert!(w.d.world().unwrap().tasks[&t].failure.is_none());
     assert!(!w.landed(t));
@@ -164,10 +179,10 @@ fn a_semantic_finding_whose_batch_builds_green_lands_with_a_note() {
     assert!(field_on_main(&w));
     let notes = batch_notes(&w);
     assert!(
-        notes
-            .iter()
-            .any(|n| n.contains("semantic finding not confirmed by the build")
-                && n.contains("approved_text")),
+        notes.iter().any(
+            |n| n.contains("semantic finding not confirmed by the build")
+                && n.contains("approved_text")
+        ),
         "{notes:?}"
     );
 }
@@ -183,6 +198,9 @@ fn a_semantic_finding_whose_batch_does_not_build_sends_that_task_back_with_it() 
     let why = w.sent_back(t).unwrap();
     assert!(why.contains("breaks code on the base"), "{why}");
     assert!(why.contains("approved_text"), "{why}");
-    assert!(!field_on_main(&w), "a batch that does not build must not land");
+    assert!(
+        !field_on_main(&w),
+        "a batch that does not build must not land"
+    );
     assert_ne!(state_of(&w.d, t), State::Failed);
 }

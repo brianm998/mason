@@ -29,7 +29,8 @@ fn a_step_agents_filing_waits_for_approval() {
     ] {
         let (_, file) = agent_of(&s, from);
         for proposed in [json!(null), json!(false)] {
-            let (code, out) = file(json!({"title": "Filed", "body": "do it", "proposed": proposed}));
+            let (code, out) =
+                file(json!({"title": "Filed", "body": "do it", "proposed": proposed}));
             assert_eq!(code, 200, "{out}");
             let t = task_of(&s.d, TaskId(out["task"].as_u64().unwrap()));
             assert_eq!(t.state, State::Proposed);

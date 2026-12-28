@@ -60,7 +60,12 @@ pub fn refusal(task: TaskId, h: &Hold) -> String {
 /// leaves it the way a retried member does, and the rest verify again. Refused, with an HTTP
 /// status and a reason, when the task has ended or its push has begun: a "held" answer is never
 /// given for a change that then lands.
-pub fn set(d: &Arc<Daemon>, task: TaskId, who: &str, reason: &str) -> Result<String, (u16, String)> {
+pub fn set(
+    d: &Arc<Daemon>,
+    task: TaskId,
+    who: &str,
+    reason: &str,
+) -> Result<String, (u16, String)> {
     let internal = |e: String| (500, e);
     let w = d.world().map_err(|e| internal(e.to_string()))?;
     let t = w
@@ -85,10 +90,7 @@ pub fn set(d: &Arc<Daemon>, task: TaskId, who: &str, reason: &str) -> Result<Str
         if head.is_some_and(|h| mason_landing::git::is_ancestor(&p.path, &h, &p.base_ref())) {
             return Err((
                 409,
-                format!(
-                    "task #{id} is already on {}: it cannot be held",
-                    p.base
-                ),
+                format!("task #{id} is already on {}: it cannot be held", p.base),
             ));
         }
     }

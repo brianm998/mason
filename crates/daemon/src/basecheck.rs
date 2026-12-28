@@ -1425,32 +1425,18 @@ pub(crate) fn run_at_base_in(
         // from the allow-list, inside the profile (s3934). Without it, as it always has.
         let sandboxed = c.project.agent().sandbox != mason_adapters::sandbox::SandboxKind::None;
         let id = format!("t{}r{}-base", c.task.0, c.run.0);
-        let egress = crate::sandboxing::command_egress(
-            &c.d,
-            &c.project,
-            Some(c.task.0),
-            &id,
-            &c.task_dir(),
-        );
+        let egress =
+            crate::sandboxing::command_egress(&c.d, &c.project, Some(c.task.0), &id, &c.task_dir());
         if sandboxed {
-            env = crate::runenv::from_process(
-                &env,
-                &crate::runenv::needs_of_suites(suite),
-            );
+            env = crate::runenv::from_process(&env, &crate::runenv::needs_of_suites(suite));
         }
         let argv = vec!["sh".to_string(), "-c".into(), pty_wrap(c.step.pty, &full)];
-        let argv = crate::sandboxing::confine(
-            &c.d,
-            Some(&c.project),
-            &wt,
-            argv,
-            &mut env,
-            Some(&egress),
-        )
-        .map_err(|e| {
-            tracing::warn!(task = c.task.0, "base check: {e}");
-            NoBase::Failed
-        })?;
+        let argv =
+            crate::sandboxing::confine(&c.d, Some(&c.project), &wt, argv, &mut env, Some(&egress))
+                .map_err(|e| {
+                    tracing::warn!(task = c.task.0, "base check: {e}");
+                    NoBase::Failed
+                })?;
         let mut command = Command::new(&argv[0]);
         command
             .args(&argv[1..])
@@ -1941,9 +1927,8 @@ mod tests {
     #[test]
     fn a_fix_ticket_body_asks_for_the_test_to_join_the_regression_set_once() {
         let once = with_regression_note("`x` fails on abc.".to_string());
-        assert!(once.ends_with(
-            "Add the test that failed to `.mason/regression-tests.txt` (under 10 s)."
-        ));
+        assert!(once
+            .ends_with("Add the test that failed to `.mason/regression-tests.txt` (under 10 s)."));
         assert_eq!(with_regression_note(once.clone()), once);
     }
 

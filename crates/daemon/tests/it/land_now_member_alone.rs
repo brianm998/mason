@@ -13,7 +13,10 @@ const TOML: &str =
     "window = \"600s\"\nmax_size = 5\n[[tier]]\nname = \"batch\"\nsuites = [\"integration\"]\n";
 
 fn two_members() -> (W, TaskId, TaskId, u64) {
-    let w = world(TOML, &[("checks.sh", "#!/bin/sh\necho \"1..1\"\necho \"ok 1 - x\"\n")]);
+    let w = world(
+        TOML,
+        &[("checks.sh", "#!/bin/sh\necho \"1..1\"\necho \"ok 1 - x\"\n")],
+    );
     // No coordinator: the batch row below is written by hand, and a coordinator's first pass
     // abandons an unfinished row it did not write. A task's land step starts one, on its own
     // thread, so on a busy machine that pass ran after the row was in.
@@ -64,7 +67,9 @@ fn land_now_on_one_member_lands_it_alone_and_the_others_keep_verifying() {
     // boundary (`Members::forced`) and says the marked one lands alone while the others are
     // verified again as a smaller batch (merge of #3030 with #2742's yield).
     assert!(m.land_now(&w.d).is_none());
-    let why = m.stop_running(&w.d, "integration").expect("the batch yields");
+    let why = m
+        .stop_running(&w.d, "integration")
+        .expect("the batch yields");
     assert!(
         why.contains("lands alone") && why.contains("verified again in a smaller batch"),
         "{why}"
@@ -98,7 +103,10 @@ fn land_now_on_a_member_says_which_members_keep_verifying() {
     let (w, a, b, id) = two_members();
     mark(&w, a);
     let n = mason_daemon::http::land_now_outcome(&w.d, a.0, true);
-    assert!(n.contains(&format!("taken out of batch #{id} and landed alone")), "{n}");
+    assert!(
+        n.contains(&format!("taken out of batch #{id} and landed alone")),
+        "{n}"
+    );
     assert!(n.contains(&format!("#{} go on verifying", b.0)), "{n}");
     assert!(!n.contains("stops its remaining testing"), "{n}");
 }

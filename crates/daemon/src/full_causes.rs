@@ -69,13 +69,7 @@ pub(crate) fn task_of_name(d: &Daemon, project: &str, open: &[Task], name: &str)
 }
 
 /// Who has `u`. A job that names no test is matched by its job names, as the CI watch does.
-pub fn owner(
-    d: &Daemon,
-    pid: ProjectId,
-    project: &str,
-    workflow: &str,
-    u: Unit,
-) -> Owner {
+pub fn owner(d: &Daemon, pid: ProjectId, project: &str, workflow: &str, u: Unit) -> Owner {
     let open = open_tasks(d, pid);
     let mark = marker(&u);
     if let Some(t) = open.iter().find(|t| t.body.contains(&mark)) {
@@ -108,7 +102,12 @@ pub fn owner(
 /// The ledger suite of a failing name: the exit-script suite for a script, else the suite whose
 /// `ci_jobs` names the job it failed in, else the cargo suite. A name that is no script never
 /// gets an exit-script runner, which cannot select it: a script's job runs cargo tests too.
-pub(crate) fn suite_of(d: &Daemon, pid: ProjectId, script: bool, jobs: &[String]) -> Option<String> {
+pub(crate) fn suite_of(
+    d: &Daemon,
+    pid: ProjectId,
+    script: bool,
+    jobs: &[String],
+) -> Option<String> {
     let def = d.current_def(pid);
     let exit = crate::suites::exit_suite(&def).map(|s| s.name.as_str());
     pick_suite(&def.testing.suites, exit, script, jobs)
@@ -220,7 +219,10 @@ pub fn harness_line(d: &Daemon, pid: ProjectId, units: &[Unit], sha: &str, green
         _ if green.is_empty() => {
             "no green full test is on record, so which of them changed is not known".to_string()
         }
-        None => format!("what changed since {} could not be read", full::short(green)),
+        None => format!(
+            "what changed since {} could not be read",
+            full::short(green)
+        ),
         Some(files) => {
             let files: Vec<String> = files.lines().map(|f| format!("`{f}`")).collect();
             let what = if files.is_empty() {
@@ -378,11 +380,20 @@ mod tests {
 
         let all = [exit.clone(), landing.clone(), lint.clone(), cargo.clone()];
         let in_exit_job = "exit-scripts (ubuntu-latest, 4)";
-        assert_eq!(pick(&all, true, in_exit_job).as_deref(), Some("exit-scripts"));
-        assert_eq!(pick(&all, false, in_exit_job).as_deref(), Some("cargo-workspace"));
+        assert_eq!(
+            pick(&all, true, in_exit_job).as_deref(),
+            Some("exit-scripts")
+        );
+        assert_eq!(
+            pick(&all, false, in_exit_job).as_deref(),
+            Some("cargo-workspace")
+        );
         assert_eq!(pick(&all, false, "lint").as_deref(), Some("lint"));
         // A job no suite names.
-        assert_eq!(pick(&all, false, "docs").as_deref(), Some("cargo-workspace"));
+        assert_eq!(
+            pick(&all, false, "docs").as_deref(),
+            Some("cargo-workspace")
+        );
         // With no cargo suite, the first suite that can run a test.
         let no_cargo = [exit.clone(), landing, lint];
         assert_eq!(pick(&no_cargo, false, in_exit_job).as_deref(), Some("lint"));
