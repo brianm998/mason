@@ -2183,6 +2183,7 @@ pub fn alerts_now(d: &Daemon) -> Vec<(String, String, String)> {
         ));
     }
     out.extend(crate::shed::alerts(d));
+    out.extend(crate::memguard::alerts(d));
     out.extend(crate::policyd::alerts());
     // A provider event is one item, whatever number of tasks wait on it.
     out.extend(crate::holds::alerts(d));

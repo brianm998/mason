@@ -3282,6 +3282,37 @@ mod infra_no_result_tests {
     }
 
     #[test]
+    fn a_memory_stop_is_infrastructure_whatever_test_it_quotes() {
+        let e = "stopped at the memory limit: java (pid 7) used 33.0 GB and one process may use \
+                 32.0 GB; last test in its output: DetachedWindowTest > opens";
+        assert_eq!(host_error(false, e), HostErr::Infra(e.to_string()));
+        assert_eq!(host_error(true, e), HostErr::Gone);
+        let reason = network_reason("unit", &format!("{INFRA_MARK}{e}"));
+        assert_eq!(
+            FailCause::detect(mason_core::State::Testing, &reason),
+            Some(FailCause::MemoryLimit)
+        );
+        // The machine's own trouble is tried again, as often as any other missing result.
+        let all = "stopped because the machine ran out of memory: java (pid 7) used 9.0 GB";
+        assert_eq!(host_error(false, all), HostErr::Infra(all.to_string()));
+        assert_eq!(
+            FailCause::detect(mason_core::State::Testing, all).map(|c| c.class()),
+            Some(mason_core::FailClass::Outside)
+        );
+    }
+
+    #[test]
+    fn a_suites_memory_limit_travels_in_the_environment_of_its_run() {
+        use mason_step_host::memory::LIMIT_ENV;
+        let mut s = Suite::new("unit", "x", mason_testing::ParserKind::Regex);
+        let old = vec![(LIMIT_ENV.to_string(), "1".to_string())];
+        assert_eq!(with_memory_limit(old.clone(), Some(&s)), old);
+        s.memory_limit_mb = Some(40_000);
+        let want = vec![(LIMIT_ENV.to_string(), "40000".to_string())];
+        assert_eq!(with_memory_limit(old, Some(&s)), want);
+    }
+
+    #[test]
     fn an_infrastructure_run_is_no_result_and_names_itself() {
         let SuiteRun::Network { line, .. } = infra_run("host lost", "fb".into()) else {
             panic!("an infrastructure outcome is never a red");

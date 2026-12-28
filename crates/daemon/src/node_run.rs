@@ -425,6 +425,11 @@ pub fn host_key(coord: &str, id: &str, phase: &str) -> String {
     k
 }
 
+/// Where the step hosts of a node's jobs are, under the daemon's `data_dir`.
+pub(crate) fn hosts_root(data_dir: &Path) -> PathBuf {
+    Jobs::new(data_dir).hosts_dir()
+}
+
 /// The socket of a step host of the node whose data directory is `data_dir`. Every one has the
 /// same length, so this also stands for the longest.
 pub fn host_socket(data_dir: &Path, key: &str) -> PathBuf {
@@ -527,7 +532,7 @@ impl Jobs {
             .join(format!("{project}-slot-{k}"))
     }
 
-    fn hosts_dir(&self) -> PathBuf {
+    pub(crate) fn hosts_dir(&self) -> PathBuf {
         self.root.join("hosts")
     }
 
@@ -1888,6 +1893,7 @@ fn run_phase(
             stdin: None,
             linger: Duration::from_secs(600),
             heartbeat: d.cfg.heartbeat,
+            agent: false,
         };
         spawn_host(&o).map_err(|e| format!("cannot start the {name}: {e}"))?;
     }
@@ -1936,6 +1942,10 @@ fn run_phase(
         }
         Err(e) => return Err(format!("cannot collect the {name}: {e}")),
     };
+    // Not a result: the coordinator is told why instead (`node_exec`).
+    if let Some(stop) = mason_step_host::memory::Stop::of_step(&dir) {
+        return Err(format!("the {name} was {}", stop.text()));
+    }
     let secs = match (
         mason_step_host::registry::HostInfo::read(&dir),
         mason_step_host::registry::ExitRecord::read(&dir),

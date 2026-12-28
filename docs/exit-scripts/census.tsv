@@ -485,7 +485,7 @@ s2399.sh	e2e	-	-	n	n	-	-
 s24-manual.sh	e2e	-	-	n	n	-	mentions docs/stages
 s24-real.sh	e2e	-	-	n	n	-	-
 s24.sh	e2e	-	$root/d/daemon.json ;; daemon.toml: lan.enabled	n	n	-	-
-s240.sh	e2e	-	$t ;; no such file	n	n	-	calls repo gate: bash -n scripts/package/notarize.sh
+s240.sh	e2e	-	$t	n	n	-	calls repo gate: bash -n scripts/package/notarize.sh
 s2402.sh	dead	-	-	n	n	-	-
 s2405.sh	cargo+text	-p mason-store --test newer_schema --test migration_lock	NewerSchema ;; "incompatible"	n	n	-	-
 s2407.sh	text-lint	-	mason_it_modules::it_modules!(); ;; decision 1656	n	n	-	-

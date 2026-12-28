@@ -107,6 +107,16 @@ pub(crate) fn command_text_within(prog: &str, args: &[&str], limit: std::time::D
         .map(|_| String::from_utf8_lossy(&buf).into_owned())
 }
 
+/// The pressure level to go by: the kernel's, or a higher one that the memory itself shows.
+pub fn raised(kernel: Option<u32>, level: mason_step_host::memory::Level) -> Option<u32> {
+    use mason_step_host::memory::Level;
+    kernel.max(match level {
+        Level::Fine => None,
+        Level::Low => Some(2),
+        Level::Critical => Some(4),
+    })
+}
+
 /// Read the machine. `MASON_TEST_MEM_PRESSURE` and `MASON_TEST_SWAP_USED_MB` replace a reading
 /// (a test's way to give a node memory trouble).
 pub fn read() -> Memory {
@@ -125,6 +135,11 @@ pub fn read() -> Memory {
             .map(|t| parse_meminfo(&t))
             .unwrap_or((None, None))
     };
+    // The level above stays at normal while a runaway process is compressed away (#2030 saw it
+    // work; on 2026-12-28 a Mac crashed twice at "normal"), so the memory itself decides too.
+    if let Some(m) = mason_platform::memory::machine() {
+        pressure = raised(pressure, mason_step_host::memory::level(&m));
+    }
     let over = |k: &str| std::env::var(k).ok().and_then(|v| v.trim().parse().ok());
     if let Some(v) = over("MASON_TEST_MEM_PRESSURE") {
         pressure = Some(v as u32);
@@ -380,6 +395,16 @@ mod tests {
         );
         assert_eq!(parse_swapusage("nonsense"), None);
         assert_eq!(parse_swapusage("used = x"), None);
+    }
+
+    #[test]
+    fn memory_running_out_is_pressure_even_when_the_kernel_says_normal() {
+        use mason_step_host::memory::Level;
+        assert_eq!(raised(Some(1), Level::Fine), Some(1));
+        assert_eq!(raised(Some(1), Level::Low), Some(2));
+        assert_eq!(raised(None, Level::Critical), Some(4));
+        assert_eq!(raised(Some(4), Level::Low), Some(4), "never lowered");
+        assert_eq!(raised(None, Level::Fine), None);
     }
 
     #[test]

@@ -16,8 +16,9 @@ on:
   # The full matrix runs only from here (decision 0793): MASON's full-test schedule
   # (`[schedule.full-ci]`, kind "ci") dispatches it at 01:00 and after quiet minutes, and only
   # when develop changed. A push to develop runs the fast jobs (lint, windows) and nothing
-  # else. There is no GitHub cron. The macOS legs of exit-scripts and monitor-compose run
-  # only when `macos` is true (decision 0204: GitHub caps an account's concurrent macOS jobs).
+  # else. There is no GitHub cron. On a dispatch every job that needs a macOS runner runs only
+  # when `macos` is true (decision 0204: GitHub caps an account's concurrent macOS jobs). With it
+  # false, MASON runs those checks on its own Mac (the macOS suites of .mason/mason.toml).
   workflow_dispatch:
     inputs:
       macos:
@@ -421,7 +422,7 @@ jobs:
   # The macOS monitor: builds, its tests, and the conformance run against
   # `masond --demo` (no window is opened on the runner).
   monitor-swift:
-    if: (github.event_name != 'push') && github.event.pull_request.user.login != 'dependabot[bot]'
+    if: (github.event_name != 'push') && (github.event_name != 'workflow_dispatch' || inputs.macos) && github.event.pull_request.user.login != 'dependabot[bot]'
     runs-on: macos-latest
     timeout-minutes: 25
     steps:
@@ -497,7 +498,7 @@ jobs:
   # version number gone stale; running it needs a simulator, an emulator or a phone, which are
   # in docs/real-checks.md.
   device-sample-ios:
-    if: (github.event_name != 'push') && github.event.pull_request.user.login != 'dependabot[bot]'
+    if: (github.event_name != 'push') && (github.event_name != 'workflow_dispatch' || inputs.macos) && github.event.pull_request.user.login != 'dependabot[bot]'
     runs-on: macos-latest
     timeout-minutes: 20
     steps:
