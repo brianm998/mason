@@ -157,6 +157,16 @@ async fn landing_status(Shared(d): Shared<Arc<Daemon>>) -> Res {
                         },
                         "queued": d2.landing().queued(*pid).iter().map(|t| t.0).collect::<Vec<_>>(),
                         "in_base_marked": d2.landing().in_base_marked(*pid),
+                        "pause": crate::attention::paused(&d2, &p.id, crate::attention::What::Landing)
+                            .map(|x| json!({
+                                "by": x.owner,
+                                "until_ms": x.expires_at,
+                                "text": format!(
+                                    "landing is {} until {}",
+                                    crate::attention::pause_words(&x),
+                                    crate::update::clock_at(x.expires_at)
+                                ),
+                            })),
                         "running_batches": d2.landing().running_batches(*pid),
                         "queue_idle_ms": d2.landing().idle_ms(*pid),
                         "collecting_for": d2.landing().collecting(*pid),
