@@ -272,8 +272,7 @@ pub(crate) fn attribute(
                 for m in diffs {
                     let file = m.hunks.iter().find(|h| {
                         in_base.contains(&h.old)
-                            && old_source(m.id, &h.old)
-                                .is_some_and(|s| edits(&s, name, &h.lines))
+                            && old_source(m.id, &h.old).is_some_and(|s| edits(&s, name, &h.lines))
                     });
                     editors.extend(file.map(|h| (m.id, h.old.as_str())));
                 }
@@ -520,10 +519,19 @@ diff --git a/c.rs b/c.rs\n--- a/c.rs\n+++ /dev/null\n@@ -1 +0,0 @@\n-gone\n",
             "s2802",
             "",
         ] {
-            assert!(attribute(&red(&[t]), &diffs, &none, &unread).is_none(), "{t:?}");
+            assert!(
+                attribute(&red(&[t]), &diffs, &none, &unread).is_none(),
+                "{t:?}"
+            );
         }
         assert!(attribute(&BTreeMap::new(), &diffs, &none, &unread).is_none());
-        assert!(attribute(&BTreeMap::from([("s".to_string(), vec![])]), &diffs, &none, &unread).is_none());
+        assert!(attribute(
+            &BTreeMap::from([("s".to_string(), vec![])]),
+            &diffs,
+            &none,
+            &unread
+        )
+        .is_none());
     }
 
     fn adds_script(id: u64, script: &str) -> MemberDiff {

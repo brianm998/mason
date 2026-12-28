@@ -38,7 +38,11 @@ fn a_linux_label_from_the_project_default_goes_to_a_macos_node_with_room() {
 
 #[test]
 fn a_suite_that_names_ubuntu_goes_to_a_linux_node_and_not_to_a_macos_one() {
-    let mac = facts(Some("ubuntu-latest"), "macos-14", vec![node("marmot", Os::Macos, 2)]);
+    let mac = facts(
+        Some("ubuntu-latest"),
+        "macos-14",
+        vec![node("marmot", Os::Macos, 2)],
+    );
     assert!(decide(&mac).is_github(), "{:?}", decide(&mac));
     let both = facts(
         Some("ubuntu-latest"),

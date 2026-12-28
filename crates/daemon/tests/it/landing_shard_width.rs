@@ -75,7 +75,11 @@ fn the_1508_shape_is_split_four_ways_on_github_as_one_call_of_the_shard_script()
     assert!(shard_command(&s, &cmd).is_some());
     assert_eq!(jobs_of(Some(&s), &cmd), 4);
     assert_eq!(
-        s.dev_shard_command.as_deref().unwrap().matches("test-shard.py").count(),
+        s.dev_shard_command
+            .as_deref()
+            .unwrap()
+            .matches("test-shard.py")
+            .count(),
         1
     );
 }

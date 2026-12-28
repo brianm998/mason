@@ -17,7 +17,8 @@ use mason_protocol::{ProjectsView, ViewKind};
 use support::lw::*;
 use support::*;
 
-const CFG: &str = "window = \"600s\"\nmax_size = 10\n[[tier]]\nname = \"batch\"\nsuites = [\"alpha\"]\n";
+const CFG: &str =
+    "window = \"600s\"\nmax_size = 10\n[[tier]]\nname = \"batch\"\nsuites = [\"alpha\"]\n";
 
 fn view_for(w: &W, project: &str, filter: &[&str]) -> ProjectsView {
     let world = w.d.world().unwrap();
@@ -72,7 +73,11 @@ fn a_paused_project_is_not_active() {
         .unwrap();
     let c = view_for(&w, "", &[]).cards.remove(0);
     assert!(c.paused && !c.active);
-    assert!(c.pause_modes.iter().any(|m| m == "landing"), "{:?}", c.pause_modes);
+    assert!(
+        c.pause_modes.iter().any(|m| m == "landing"),
+        "{:?}",
+        c.pause_modes
+    );
 }
 
 #[test]
@@ -87,7 +92,12 @@ fn a_failed_task_makes_the_project_an_error() {
     })
     .unwrap();
     wait_for("failed", 60, || {
-        view_for(&w, "", &[]).cards[0].health.as_ref().unwrap().level == "error"
+        view_for(&w, "", &[]).cards[0]
+            .health
+            .as_ref()
+            .unwrap()
+            .level
+            == "error"
     });
     let c = view_for(&w, "", &[]).cards.remove(0);
     let h = c.health.unwrap();
@@ -150,7 +160,8 @@ fn a_release_failure_stands_on_an_idle_card_until_ready_or_discarded() {
     let h = c.health.unwrap();
     assert_eq!(h.level, "error");
     assert!(
-        h.line.starts_with("scratch app 1.0.0 build 1 failed: signing broke ("),
+        h.line
+            .starts_with("scratch app 1.0.0 build 1 failed: signing broke ("),
         "{}",
         h.line
     );
@@ -306,6 +317,10 @@ fn a_lost_release_build_warns_in_all_three_places_until_it_has_an_outcome() {
     assert_eq!(banner(), Vec::<String>::new());
     let h = view_for(&w, "", &[]).cards.remove(0).health.unwrap();
     assert_eq!(h.level, "error");
-    assert!(h.line.contains("build 1 failed: signing broke"), "{}", h.line);
+    assert!(
+        h.line.contains("build 1 failed: signing broke"),
+        "{}",
+        h.line
+    );
     assert_eq!(releases().failure.unwrap().outcome, "failed-before-upload");
 }

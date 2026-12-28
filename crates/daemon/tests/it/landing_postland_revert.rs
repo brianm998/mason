@@ -83,26 +83,20 @@ fn a_red_that_does_not_reproduce_files_fix_or_revert() {
          echo 'ok 1 - integration'\n",
         counter.display()
     );
-    let w = world_built_tweaked(
-        &toml(true),
-        "",
-        &[("flaky.sh", &flaky)],
-        false,
-        &|d| {
-            // The post-land run runs what the landed range's impact picks (#3132): `a/**` also
-            // picks `integration`, so the flaky suite is the one that runs for this landing.
-            d.replacen(
-                "\"a/**\" = [\"alpha\"]",
-                "\"a/**\" = [\"alpha\", \"integration\"]",
-                1,
-            )
-            .replacen(
-                "command = \"sh checks.sh integration\"",
-                "command = \"sh flaky.sh\"",
-                1,
-            )
-        },
-    );
+    let w = world_built_tweaked(&toml(true), "", &[("flaky.sh", &flaky)], false, &|d| {
+        // The post-land run runs what the landed range's impact picks (#3132): `a/**` also
+        // picks `integration`, so the flaky suite is the one that runs for this landing.
+        d.replacen(
+            "\"a/**\" = [\"alpha\"]",
+            "\"a/**\" = [\"alpha\", \"integration\"]",
+            1,
+        )
+        .replacen(
+            "command = \"sh checks.sh integration\"",
+            "command = \"sh flaky.sh\"",
+            1,
+        )
+    });
     let t = w.task("lands", &[("a/x.txt", "1")]);
     wait_for("it to land", 300, || w.landed(t));
     wait_for("the fix task", 300, || filed(&w, "Fix or revert") == 1);
@@ -184,19 +178,18 @@ fn a_run_that_only_ran_out_of_time_moves_no_blame() {
     let hold = w.d.landing().post_land_hold(pid(&w)).unwrap();
     assert!(hold.reason.contains("after batch #9002"), "{}", hold.reason);
     // The fix task names the command that fits a landing that is no merge.
-    let body = w
-        .d
-        .store
-        .read_since(0, 100_000)
-        .unwrap()
-        .into_iter()
-        .find_map(|e| match e.event.kind {
-            EventKind::TaskFiled { body, title, .. } if title.contains("Fix or revert") => {
-                Some(body)
-            }
-            _ => None,
-        })
-        .unwrap();
+    let body =
+        w.d.store
+            .read_since(0, 100_000)
+            .unwrap()
+            .into_iter()
+            .find_map(|e| match e.event.kind {
+                EventKind::TaskFiled { body, title, .. } if title.contains("Fix or revert") => {
+                    Some(body)
+                }
+                _ => None,
+            })
+            .unwrap();
     assert!(
         body.contains(&format!("`git revert {}`", second.trim())),
         "{body}"

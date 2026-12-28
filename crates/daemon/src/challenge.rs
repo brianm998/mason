@@ -376,11 +376,11 @@ pub fn run(
 ) -> Challenge {
     // The one gate for side sessions (task 2930): a held or paused account defers the
     // challenge (no verdict, nothing charged), and its tokens count against the task's budget.
-    let sess = match crate::holds::side_session(d, &p.account, task.map(|t| t.0), SideKind::Challenge)
-    {
-        Ok(s) => s,
-        Err(why) => return Challenge::failed(&format!("deferred, not run ({why})")),
-    };
+    let sess =
+        match crate::holds::side_session(d, &p.account, task.map(|t| t.0), SideKind::Challenge) {
+            Ok(s) => s,
+            Err(why) => return Challenge::failed(&format!("deferred, not run ({why})")),
+        };
     let (agent, eff) = crate::jobs::session_agent_for(d, p);
     let mapped = crate::tier_uses::entry(&eff, "challenger");
     let contract = crate::statetools::read_only_contract(StepKind::Challenge, d);

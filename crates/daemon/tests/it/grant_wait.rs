@@ -9,8 +9,8 @@ use mason_core::TaskId;
 use mason_daemon::cpu::FakeCpu;
 use mason_daemon::nodes::Os;
 use mason_daemon::remote::{
-    wait_for_grant, Clock, Grant, NodeMove, RunSpec, Site, StopWhy, Waited, MOVED_TO_NODE,
-    NO_RESULT_INFRA, Reserved,
+    wait_for_grant, Clock, Grant, NodeMove, Reserved, RunSpec, Site, StopWhy, Waited,
+    MOVED_TO_NODE, NO_RESULT_INFRA,
 };
 use mason_daemon::sched::{Broker, Lease, ResourceCfg};
 use mason_scheduler::{Needs, Rank};
@@ -120,10 +120,7 @@ fn site(clock: Arc<Fake>, log: &Log, node_room: bool) -> Site {
         node_move: node_room.then(node_move),
         local_barred: None,
         no_place_wait: None,
-        resplit: Some(Arc::new(|s, n| RunSpec {
-            shards: n,
-            ..s
-        })),
+        resplit: Some(Arc::new(|s, n| RunSpec { shards: n, ..s })),
         test_env: vec![],
         host_os: Os::Linux,
         default_label_free: false,
@@ -191,12 +188,16 @@ fn until(what: &str, f: impl Fn() -> bool) {
     panic!("{what}");
 }
 
-fn run_wait(
-    site: Site,
-    grant: Grant,
-) -> std::thread::JoinHandle<Waited> {
+fn run_wait(site: Site, grant: Grant) -> std::thread::JoinHandle<Waited> {
     std::thread::spawn(move || {
-        wait_for_grant(&site, &spec(), 4, "granted 1 of 8", &|| None::<StopWhy>, &grant)
+        wait_for_grant(
+            &site,
+            &spec(),
+            4,
+            "granted 1 of 8",
+            &|| None::<StopWhy>,
+            &grant,
+        )
     })
 }
 
@@ -213,7 +214,11 @@ fn a_regrant_wait_is_recorded_as_a_capacity_wait_for_the_task() {
     let w = h.join().unwrap();
     assert!(matches!(&w, Waited::Ready(..)), "the grant came");
     let log = log.lock().unwrap();
-    assert!(log.first().unwrap().as_deref().is_some_and(|t| !t.is_empty()));
+    assert!(log
+        .first()
+        .unwrap()
+        .as_deref()
+        .is_some_and(|t| !t.is_empty()));
     assert_eq!(log.last().unwrap(), &None, "the wait was ended");
 }
 

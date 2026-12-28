@@ -30,7 +30,9 @@ fn batch_sets(w: &W) -> Vec<Vec<String>> {
 
 fn shares_a_batch(w: &W, a: TaskId, b: TaskId) -> bool {
     let (a, b) = (a.0.to_string(), b.0.to_string());
-    batch_sets(w).iter().any(|s| s.contains(&a) && s.contains(&b))
+    batch_sets(w)
+        .iter()
+        .any(|s| s.contains(&a) && s.contains(&b))
 }
 
 /// Queue the tasks behind a task still moving, then cancel it: they form together.

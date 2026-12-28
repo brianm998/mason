@@ -7,9 +7,9 @@
 
 use crate::landing_fix_rung::{batch, fixture, pair};
 use crate::landing_red_unblock::Held;
+use crate::support;
 use mason_core::TaskId;
 use serde_json::{json, Value};
-use crate::support;
 use support::lw::*;
 use support::*;
 
@@ -22,7 +22,11 @@ fn post(w: &W, path: &str, body: Value) -> Value {
 
 /// `mason task land-now <id> --batch`.
 fn land_now_batch(w: &W, task: TaskId) -> Value {
-    post(w, &format!("/tasks/{}/land-now", task.0), json!({"batch": true}))
+    post(
+        w,
+        &format!("/tasks/{}/land-now", task.0),
+        json!({"batch": true}),
+    )
 }
 
 fn land_both(h: &Held) {
@@ -70,7 +74,10 @@ fn land_now_on_a_fixing_batch_stops_the_fix_session_and_lands() {
     assert_eq!(batch(&w).phase, "fixing");
     let reply = land_now_batch(&w, a);
     assert!(
-        reply["note"].as_str().unwrap().contains("stopped finding the cause"),
+        reply["note"]
+            .as_str()
+            .unwrap()
+            .contains("stopped finding the cause"),
         "{reply}"
     );
     wait_for("both members to land", 240, || {
@@ -96,15 +103,14 @@ fn the_batch_mark_records_one_debt_per_member() {
     assert_eq!(ids.len(), 2, "{reply}");
     land_both(&h);
     for t in [h.good, h.bad] {
-        let owed: Vec<_> = h
-            .w
-            .d
-            .store
-            .debts(Some(t.0), false)
-            .unwrap()
-            .into_iter()
-            .filter(|x| x.scope.starts_with("landing:") || x.scope.starts_with("suite:"))
-            .collect();
+        let owed: Vec<_> =
+            h.w.d
+                .store
+                .debts(Some(t.0), false)
+                .unwrap()
+                .into_iter()
+                .filter(|x| x.scope.starts_with("landing:") || x.scope.starts_with("suite:"))
+                .collect();
         assert_eq!(owed.len(), 1, "{owed:?}");
         assert_eq!(owed[0].scope, "landing:land_now", "{owed:?}");
         assert!(ids.contains(&owed[0].id), "{owed:?} {ids:?}");

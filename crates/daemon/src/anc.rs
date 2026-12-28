@@ -471,7 +471,10 @@ mod tests {
         assert_eq!(git_calls() - before, first, "second question started git");
         git::bump_ref_generation(t.path());
         assert!(!is_ancestor(t.path(), &a, &missing));
-        assert!(git_calls() - before > first, "no new question after refs changed");
+        assert!(
+            git_calls() - before > first,
+            "no new question after refs changed"
+        );
     }
 
     #[test]
@@ -493,10 +496,16 @@ mod tests {
         let a = commit(src.path(), "a");
         let dst = tempfile::tempdir().unwrap();
         g(dst.path(), &["init", "-q", "-b", "main"]);
-        g(dst.path(), &["fetch", "-q", src.path().to_str().unwrap(), "main"]);
+        g(
+            dst.path(),
+            &["fetch", "-q", src.path().to_str().unwrap(), "main"],
+        );
         let b = commit(src.path(), "b");
         assert!(!is_ancestor(dst.path(), &a, &b), "b is not in dst yet");
-        g(dst.path(), &["fetch", "-q", src.path().to_str().unwrap(), "main"]);
+        g(
+            dst.path(),
+            &["fetch", "-q", src.path().to_str().unwrap(), "main"],
+        );
         git::bump_ref_generation(dst.path());
         assert!(is_ancestor(dst.path(), &a, &b));
     }
@@ -695,7 +704,10 @@ mod tests {
             }
         }
         // A missing `a` is under nothing.
-        assert_eq!(first_descendant(t.path(), &none, tips.iter().copied()), None);
+        assert_eq!(
+            first_descendant(t.path(), &none, tips.iter().copied()),
+            None
+        );
         // No tips.
         assert_eq!(first_descendant(t.path(), &a, std::iter::empty()), None);
     }
@@ -716,13 +728,23 @@ mod tests {
         let before = git_calls();
         assert_eq!(first_descendant(t.path(), &x, tips.iter().copied()), None);
         let asked = git_calls() - before;
-        assert!(asked <= 3, "git started {asked} times for {} tips", tips.len());
+        assert!(
+            asked <= 3,
+            "git started {asked} times for {} tips",
+            tips.len()
+        );
         // The answer for the whole line is the same as git's.
         assert!(tips.iter().all(|y| !git::is_ancestor(t.path(), &x, y)));
         // Contained tips are skipped, yet a later tip that holds `a` is still found.
         let tips2 = [line[40].as_str(), line[20].as_str()];
-        assert_eq!(first_descendant(t.path(), &line[30], tips2.iter().copied()), Some(0));
-        assert_eq!(first_descendant(t.path(), &line[30], tips2[1..].iter().copied()), None);
+        assert_eq!(
+            first_descendant(t.path(), &line[30], tips2.iter().copied()),
+            Some(0)
+        );
+        assert_eq!(
+            first_descendant(t.path(), &line[30], tips2[1..].iter().copied()),
+            None
+        );
     }
 
     #[test]

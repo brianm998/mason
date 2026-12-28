@@ -88,11 +88,19 @@ fn scratch(root: &Path) {
             &format!("[package]\nname = \"{n}\"\nversion = \"0.1.0\"\nedition = \"2021\"\n{extra}"),
         );
     }
-    put(root, "crates/scratch/src/lib.rs", "pub fn f() -> u32 { 1 }\n");
+    put(
+        root,
+        "crates/scratch/src/lib.rs",
+        "pub fn f() -> u32 { 1 }\n",
+    );
     put(root, "crates/scratch/tests/it.rs", TESTS);
     put(root, "crates/helper/src/main.rs", HELPER);
     // A binary is built for the job's `cargo test --no-run` when a test of its package exists.
-    put(root, "crates/helper/tests/smoke.rs", "#[test]\nfn smoke() {}\n");
+    put(
+        root,
+        "crates/helper/tests/smoke.rs",
+        "#[test]\nfn smoke() {}\n",
+    );
     put(root, ".gitignore", "target/\ncovmap-shard-*.kv\n");
     for args in [
         vec!["init", "-q"],

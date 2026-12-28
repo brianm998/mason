@@ -76,7 +76,10 @@ fn the_stage_note_check_fails_exactly_the_note_without_a_summary() {
     let (ok, out) = run_check(&dir);
     assert!(!ok);
     assert!(out.contains("test stage_note_summary::s1 ... ok"), "{out}");
-    assert!(out.contains("test stage_note_summary::s2 ... FAILED"), "{out}");
+    assert!(
+        out.contains("test stage_note_summary::s2 ... FAILED"),
+        "{out}"
+    );
     assert!(out.contains("test stage_note_summary::s3 ... ok"), "{out}");
     let _ = std::fs::remove_dir_all(&dir);
 }
@@ -87,15 +90,28 @@ fn an_empty_exempt_list_fails_every_note_without_a_summary() {
     let (ok, out) = run_check(&dir);
     assert!(!ok);
     assert!(out.contains("test stage_note_summary::s1 ... ok"), "{out}");
-    assert!(out.contains("test stage_note_summary::s2 ... FAILED"), "{out}");
-    assert!(out.contains("test stage_note_summary::s3 ... FAILED"), "{out}");
+    assert!(
+        out.contains("test stage_note_summary::s2 ... FAILED"),
+        "{out}"
+    );
+    assert!(
+        out.contains("test stage_note_summary::s3 ... FAILED"),
+        "{out}"
+    );
     let _ = std::fs::remove_dir_all(&dir);
 }
 
 #[test]
 fn the_real_stage_notes_pass_the_check() {
     let (ok, out) = run_check(&root());
-    assert!(ok, "{}", out.lines().filter(|l| l.ends_with("FAILED")).collect::<Vec<_>>().join("\n"));
+    assert!(
+        ok,
+        "{}",
+        out.lines()
+            .filter(|l| l.ends_with("FAILED"))
+            .collect::<Vec<_>>()
+            .join("\n")
+    );
 }
 
 #[test]
@@ -110,10 +126,16 @@ fn marked_scripts_are_cargo_only_and_no_unmarked_one_could_be() {
         } else {
             let text = std::fs::read_to_string(&s).unwrap();
             let mut lines: Vec<&str> = text.lines().collect();
-            if let Some(i) = lines.iter().position(|l| l.contains("SPDX-License-Identifier")) {
+            if let Some(i) = lines
+                .iter()
+                .position(|l| l.contains("SPDX-License-Identifier"))
+            {
                 lines.insert(i + 1, "# mason: cargo-only");
-                let tmp = std::env::temp_dir()
-                    .join(format!("marked-{}-{}.sh", std::process::id(), s.file_name().unwrap().to_string_lossy()));
+                let tmp = std::env::temp_dir().join(format!(
+                    "marked-{}-{}.sh",
+                    std::process::id(),
+                    s.file_name().unwrap().to_string_lossy()
+                ));
                 std::fs::write(&tmp, lines.join("\n") + "\n").unwrap();
                 let q = problems(&tmp);
                 let _ = std::fs::remove_file(&tmp);

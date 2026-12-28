@@ -168,7 +168,9 @@ pub fn light_batch(
             return Err(format!("`{p}` is protected ({why})"));
         }
         if p.starts_with(".mason/") {
-            return Err(format!("`{p}` is part of the testing or landing definition"));
+            return Err(format!(
+                "`{p}` is part of the testing or landing definition"
+            ));
         }
     }
     Ok(())
@@ -180,7 +182,10 @@ mod tests {
 
     #[test]
     fn a_signature_names_its_check() {
-        assert_eq!(check_of("cargo-workspace@0123456789"), Some("cargo-workspace"));
+        assert_eq!(
+            check_of("cargo-workspace@0123456789"),
+            Some("cargo-workspace")
+        );
         assert_eq!(check_of("release:mason@7"), None);
         assert_eq!(check_of("nosha"), None);
         let a = format!("x\n{}\n", mark_line("lint@0123456789"));
@@ -209,7 +214,10 @@ mod tests {
 
     #[test]
     fn a_marked_body_is_a_red_fix_and_names_its_signature() {
-        let body = format!("Something is red.\n\n{}\n", mark_line("cargo-workspace@0123456789"));
+        let body = format!(
+            "Something is red.\n\n{}\n",
+            mark_line("cargo-workspace@0123456789")
+        );
         assert!(is_red_fix_text("anything at all", &body));
         assert_eq!(signature_of(&body), Some("cargo-workspace@0123456789"));
     }
@@ -228,7 +236,9 @@ mod tests {
         let b = with_lines("body\n", &["- `a`".into(), "- `a`".into()]).unwrap();
         assert_eq!(b, "body\n\n- `a`\n");
         assert_eq!(with_lines(&b, &["- `a`".into()]), None);
-        assert!(with_lines(&b, &["- `b`".into()]).unwrap().contains("\n- `a`\n\n- `b`\n"));
+        assert!(with_lines(&b, &["- `b`".into()])
+            .unwrap()
+            .contains("\n- `a`\n\n- `b`\n"));
     }
 
     #[test]

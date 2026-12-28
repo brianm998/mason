@@ -343,7 +343,12 @@ pub fn file_due(d: &Arc<Daemon>) -> Vec<u64> {
             .as_u64()
             .filter(|_| open_task_for(d, row.id).is_some())
         {
-            tracing::info!(debt = row.id, task = t, retry = to_cancel.is_some(), "filed a repay task for an old open debt");
+            tracing::info!(
+                debt = row.id,
+                task = t,
+                retry = to_cancel.is_some(),
+                "filed a repay task for an old open debt"
+            );
             filed.push(t);
             open += 1;
         }
@@ -371,13 +376,20 @@ pub fn body_for(row: &mason_store::DebtRow, suites: &[String], base: &str) -> St
     let listed = crate::suites::owed_bullets(&row.owed);
     let list: String = listed.iter().map(|b| format!("- {b}.\n")).collect();
     let owed_line = if listed.is_empty() {
-        format!("- {owed} are green on a commit of {base} that contains task #{task}'s landing.\n", task = row.task)
+        format!(
+            "- {owed} are green on a commit of {base} that contains task #{task}'s landing.\n",
+            task = row.task
+        )
     } else {
         format!(
             "- Each of these holds on a commit of {base} that contains task #{task}'s landing \
              (task #{task}'s head when skipped: {head}):\n{list}",
             task = row.task,
-            head = if row.head.is_empty() { "unknown" } else { &row.head },
+            head = if row.head.is_empty() {
+                "unknown"
+            } else {
+                &row.head
+            },
         )
     };
     format!(
@@ -458,14 +470,13 @@ fn file(
         "explored": true,
         "priority": "normal",
     });
-    let (task, _) = crate::http::file_request(d, pid, &filing, TrustSource::Owner).map_err(
-        |(_, j)| {
+    let (task, _) =
+        crate::http::file_request(d, pid, &filing, TrustSource::Owner).map_err(|(_, j)| {
             j.0["error"]
                 .as_str()
                 .unwrap_or("the filing was refused")
                 .to_string()
-        },
-    )?;
+        })?;
     let task = task.ok_or_else(|| "the task was not created".to_string())?;
     let own = p.branch(task);
     if let Err(e) = git::run(&p.path, &["branch", &own, &tip]) {
@@ -489,10 +500,13 @@ pub(crate) fn repay_job(c: &Ctx, debt: u64) {
     let base = c.project.base_ref();
     let head = git::rev_parse(&c.project.path, &c.branch).unwrap_or_default();
     // Commits an agent added after a red run: the fixed branch is what runs, and it lands.
-    let fixed = !head.is_empty() && git::commits_ahead(&c.project.path, &base, &head).unwrap_or(0) > 0;
+    let fixed =
+        !head.is_empty() && git::commits_ahead(&c.project.path, &base, &head).unwrap_or(0) > 0;
     match d.store.debt(debt) {
         Ok(Some(r)) if r.status == "open" => {}
-        Ok(Some(r)) => return closed_or_green(c, fixed, &format!("debt #{debt} is already {}", r.status)),
+        Ok(Some(r)) => {
+            return closed_or_green(c, fixed, &format!("debt #{debt} is already {}", r.status))
+        }
         Ok(None) => return c.fail(format!("debt #{debt} does not exist")),
         Err(e) => return c.fail(e.to_string()),
     }
@@ -685,16 +699,25 @@ mod tests {
         assert_eq!(at(200, false), 0.10);
         assert!((at(500, false) - 0.15).abs() < 1e-9);
         assert!((at(800, false) - 0.20).abs() < 1e-9);
-        assert!((at(5000, false) - 0.20).abs() < 1e-9, "twice the base at most");
+        assert!(
+            (at(5000, false) - 0.20).abs() < 1e-9,
+            "twice the base at most"
+        );
         // Night: 0.40 doubles to 0.80 but max_share caps it.
         assert!((at(300, true) - 0.4 * (1.0 + 100.0 / 600.0)).abs() < 1e-9);
         assert_eq!(at(500, true), 0.60);
         assert_eq!(at(1050, true), 0.60);
-        assert_eq!(share_at(&b, NOON + 12 * H, 0, 1050, false).line(), "night, 1,050 open: 0.60 of slots for debt");
+        assert_eq!(
+            share_at(&b, NOON + 12 * H, 0, 1050, false).line(),
+            "night, 1,050 open: 0.60 of slots for debt"
+        );
         // Busy: a fraction of the grown share, never below the base share.
         let busy = share_at(&b, NOON + 12 * H, 0, 1050, true);
         assert!((busy.share - 0.40).abs() < 1e-9, "{busy:?}");
-        let floor0 = DebtBudget { busy_floor: 0.0, ..b.clone() };
+        let floor0 = DebtBudget {
+            busy_floor: 0.0,
+            ..b.clone()
+        };
         assert_eq!(share_at(&floor0, NOON, 0, 5000, true).share, 0.10);
         // The reserved share sets how many repay tasks may be open, never fewer than configured.
         assert_eq!(task_limit(3, 0.6, 10), 6);
@@ -713,17 +736,29 @@ mod tests {
         assert_eq!(backoff_ms(4, 6), 48 * H);
         assert_eq!(backoff_ms(9, 6), 48 * H, "capped at 48 h");
         // A retry the daemon began (it canceled the failed task) goes on at once.
-        assert_eq!(retry_decision(State::Canceled, t0, 2, true, t0, 6), Retry::Now);
+        assert_eq!(
+            retry_decision(State::Canceled, t0, 2, true, t0, 6),
+            Retry::Now
+        );
     }
 
     #[test]
     fn an_owner_canceled_repay_is_not_refiled() {
         for now in [NOON, NOON + 100 * H, NOON + 10_000 * H] {
-            assert_eq!(retry_decision(State::Canceled, NOON, 1, false, now, 6), Retry::Never);
+            assert_eq!(
+                retry_decision(State::Canceled, NOON, 1, false, now, 6),
+                Retry::Never
+            );
         }
         // Nor is one that is still going or already landed.
-        assert_eq!(retry_decision(State::Testing, NOON, 1, false, NOON + 99 * H, 6), Retry::Never);
-        assert_eq!(retry_decision(State::Landed, NOON, 1, false, NOON + 99 * H, 6), Retry::Never);
+        assert_eq!(
+            retry_decision(State::Testing, NOON, 1, false, NOON + 99 * H, 6),
+            Retry::Never
+        );
+        assert_eq!(
+            retry_decision(State::Landed, NOON, 1, false, NOON + 99 * H, 6),
+            Retry::Never
+        );
     }
 
     #[test]
@@ -734,7 +769,10 @@ mod tests {
     #[test]
     fn the_body_lists_the_owed_suites_as_acceptance_criteria() {
         let b = body_for(&row(), &["unit".to_string()], "origin/develop");
-        assert!(b.contains("Acceptance criteria") && b.contains("suite `unit`"), "{b}");
+        assert!(
+            b.contains("Acceptance criteria") && b.contains("suite `unit`"),
+            "{b}"
+        );
         assert!(b.contains("contains task #12's landing"), "{b}");
         let none = body_for(&row(), &[], "origin/develop");
         assert!(none.contains("`suite:unit`"), "{none}");

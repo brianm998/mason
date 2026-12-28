@@ -216,15 +216,15 @@ fn masons_own_list_command_prints_lines_the_schedule_accepts() {
         &format!("{lib}/1.0.3/lib-1.0.3.pom"),
         "Fri, 02 Jan 2026 03:04:05 GMT",
     );
-    let plugin = "repo1.maven.org/maven2/org/jetbrains/kotlin/jvm/org.jetbrains.kotlin.jvm.gradle.plugin";
+    let plugin =
+        "repo1.maven.org/maven2/org/jetbrains/kotlin/jvm/org.jetbrains.kotlin.jvm.gradle.plugin";
     put(
         &recorded,
         &format!("{plugin}/maven-metadata.xml"),
         "<version>2.1.0</version>",
     );
 
-    let script =
-        std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("../../scripts/outdated.py");
+    let script = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("../../scripts/outdated.py");
     let list = || {
         std::process::Command::new("python3")
             .arg("-I")
