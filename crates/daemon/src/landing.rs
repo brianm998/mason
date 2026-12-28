@@ -252,7 +252,6 @@ struct Wait {
     branch: String,
     /// The branch's head when the task joined the queue: the commit the batch merges.
     head: String,
-    rank: u64,
     ready_at: u64,
     footprint: Footprint,
 }
@@ -2056,6 +2055,44 @@ fn rank_of(p: Priority, task: TaskId) -> u64 {
     p * 1_000_000_000 + task.0
 }
 
+/// A waiting task as the planner sees it. Its rank comes from the task's priority as it is now,
+/// not as it was when the task joined the queue, so a change applies to the next plan.
+fn candidate(
+    reads: &QueueReads,
+    world: Option<&mason_engine::World>,
+    cfg: &LandingConfig,
+    red_tasks: &BTreeSet<u64>,
+    w: &Wait,
+) -> Candidate {
+    let (d, pid) = (reads.d, reads.pid);
+    let priority = world
+        .and_then(|x| x.tasks.get(&w.task).map(|t| t.priority))
+        .unwrap_or(Priority::Normal);
+    // Read before the literal: its guard would live to the end of the statement, and
+    // `difficult_of` takes the same lock (a self-deadlock).
+    let passed_over = d
+        .landing
+        .lock()
+        .passed_over
+        .get(&w.task.0)
+        .copied()
+        .unwrap_or(0);
+    Candidate {
+        id: w.task.0,
+        rank: rank_of(priority, w.task),
+        ready_at: w.ready_at,
+        footprint: w.footprint.clone(),
+        apart_from: apart_of(d, pid, w.task.0),
+        predicted_apart: predicted_of(d, pid, w.task.0),
+        lane: w.footprint.lane,
+        untested: untested_debt(d, pid, w.task).is_some(),
+        passed_over,
+        difficult: difficult_of(d, pid, w.task.0, &w.footprint.files, cfg).is_some(),
+        risk: risk_in(reads, w.task, &w.footprint.files),
+        red: red_tasks.contains(&w.task.0),
+    }
+}
+
 // ---- configuration ------------------------------------------------------------
 
 /// Why the landing configuration gave no answer.
@@ -2406,17 +2443,11 @@ pub fn submit_and_wait(c: &Ctx, head: &str) -> Option<Verdict> {
     }
     d.landing.clear(pid, ENV_WAIT_KEY);
     let footprint = task_footprint(d, &c.project, c.task, head);
-    let priority = d
-        .world()
-        .ok()
-        .and_then(|w| w.tasks.get(&c.task).map(|t| t.priority))
-        .unwrap_or(Priority::Normal);
     let wait = Wait {
         task: c.task,
         run: c.run,
         branch: c.branch.clone(),
         head: head.to_string(),
-        rank: rank_of(priority, c.task),
         ready_at: landing_clock(d).saturating_sub(first_submit_age_s(d, c)),
         footprint,
     };
@@ -5408,6 +5439,7 @@ fn planned_candidates(d: &Daemon, pid: ProjectId) -> Option<(Vec<Candidate>, Lan
     let mut normal: Vec<Candidate> = vec![];
     let red_tasks = red_fix_ids(d);
     let reads = QueueReads::new(d, pid);
+    let world = d.world().ok();
     let flags = d.store.landing_flags().unwrap_or_default();
     // What `form_and_start` does: while a red fix waits or a batch of them runs, the plan leaves
     // out the tasks that wait for it.
@@ -5429,29 +5461,7 @@ fn planned_candidates(d: &Daemon, pid: ProjectId) -> Option<(Vec<Candidate>, Lan
         {
             continue;
         }
-        // Read before the literal: its guard would live to the end of the statement, and
-        // `difficult_of` takes the same lock.
-        let passed_over = d
-            .landing
-            .lock()
-            .passed_over
-            .get(&w.task.0)
-            .copied()
-            .unwrap_or(0);
-        normal.push(Candidate {
-            id: w.task.0,
-            rank: w.rank,
-            ready_at: w.ready_at,
-            footprint: w.footprint.clone(),
-            apart_from: apart_of(d, pid, w.task.0),
-            predicted_apart: predicted_of(d, pid, w.task.0),
-            lane: w.footprint.lane,
-            untested: untested_debt(d, pid, w.task).is_some(),
-            passed_over,
-            difficult: difficult_of(d, pid, w.task.0, &w.footprint.files, &cfg).is_some(),
-            risk: risk_in(&reads, w.task, &w.footprint.files),
-            red: red_tasks.contains(&w.task.0),
-        });
+        normal.push(candidate(&reads, world.as_deref(), &cfg, &red_tasks, w));
     }
     Some((normal, cfg))
 }
@@ -6209,6 +6219,7 @@ fn form_and_start(
     // verifying is left to finish; the owner's force and land-now marks still stand.
     let red_tasks = red_fix_ids(d);
     let reads = QueueReads::new(d, pid);
+    let world = d.world().ok();
     let (red_lane, held) = red_lane_holds(&reads, &waiting, &red_tasks, freeze.as_ref());
     let mut singles: Vec<(Wait, String)> = vec![];
     // Tasks that qualify to land alone under `verify = "after"`: they land together (#3131).
@@ -6289,29 +6300,7 @@ fn form_and_start(
                         }
                     }
                 }
-                // Read in its own statement: a guard taken inside the literal below lives to the
-                // end of the `push`, and `difficult_of` takes the same lock (a self-deadlock).
-                let passed_over = d
-                    .landing
-                    .lock()
-                    .passed_over
-                    .get(&w.task.0)
-                    .copied()
-                    .unwrap_or(0);
-                normal.push(Candidate {
-                    id: w.task.0,
-                    rank: w.rank,
-                    ready_at: w.ready_at,
-                    footprint: w.footprint.clone(),
-                    apart_from: apart_of(d, pid, w.task.0),
-                    predicted_apart: predicted_of(d, pid, w.task.0),
-                    lane: w.footprint.lane,
-                    untested: untested_debt(d, pid, w.task).is_some(),
-                    passed_over,
-                    difficult: difficult_of(d, pid, w.task.0, &w.footprint.files, &cfg).is_some(),
-                    risk: risk_in(&reads, w.task, &w.footprint.files),
-                    red: red_tasks.contains(&w.task.0),
-                });
+                normal.push(candidate(&reads, world.as_deref(), &cfg, &red_tasks, w));
             }
         }
     }
@@ -26595,7 +26584,6 @@ mod red_lane_plan_tests {
             run: StepRunId(task),
             branch: String::new(),
             head: String::new(),
-            rank: task,
             ready_at: 0,
             footprint,
         };
@@ -26801,7 +26789,6 @@ mod queue_reads_tests {
             run: StepRunId(task.0),
             branch: String::new(),
             head: String::new(),
-            rank: task.0,
             ready_at: 0,
             footprint,
         }
@@ -26817,6 +26804,45 @@ mod queue_reads_tests {
         let (normal, _) = planned_candidates(d, pid).unwrap();
         let reads = mason_store::reads_on_this_thread() - before;
         (normal.iter().map(|c| (c.id, c.risk)).collect(), reads)
+    }
+
+    #[test]
+    fn a_priority_change_moves_a_task_that_already_waits_to_land() {
+        let dir = tempfile::tempdir().unwrap();
+        let (d, pid) = daemon(dir.path());
+        let file = |title: &str, path: &str| wait(&d, pid, title, plan::Lane::Rust, path, "cargo");
+        let mut waiting = [
+            file("one", "crates/a/src/a.rs"),
+            file("two", "crates/b/src/b.rs"),
+            file("three", "crates/c/src/c.rs"),
+        ];
+        waiting[2].ready_at = 7;
+        let [one, two, three] = [waiting[0].task, waiting[1].task, waiting[2].task];
+        d.landing.lock().waiting.insert(pid, waiting.to_vec());
+        d.landing.lock().passed_over.insert(three.0, 1);
+        let set = |task: TaskId, priority: Priority| {
+            d.emit(EventKind::TrackerEdited {
+                task,
+                title: "t".into(),
+                body: String::new(),
+                priority,
+            })
+            .unwrap();
+        };
+        let order = || planned_groups(&d, pid)[0].tasks.clone();
+        assert_eq!(order(), [one.0, two.0, three.0]);
+
+        set(three, Priority::Urgent);
+        assert_eq!(order(), [three.0, one.0, two.0]);
+        let (normal, _) = planned_candidates(&d, pid).unwrap();
+        let moved = normal.iter().find(|c| c.id == three.0).unwrap();
+        assert_eq!(priority_of_rank(moved.rank), "urgent");
+        // It keeps what it had earned in the queue.
+        assert_eq!((moved.ready_at, moved.passed_over), (7, 1));
+
+        set(three, Priority::Normal);
+        set(one, Priority::Low);
+        assert_eq!(order(), [two.0, three.0, one.0]);
     }
 
     #[test]
