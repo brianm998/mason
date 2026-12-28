@@ -1788,6 +1788,11 @@ pub struct LedgerRow {
 /// How long a base-red ledger entry excuses anything before the owner must renew or fix it.
 pub const KNOWN_RED_TTL_MS: u64 = 14 * 86_400_000;
 
+/// What a `fail_regex` parser gives as the message of every failure: it says nothing of how the
+/// test failed. Read as an error it made any two reds of one test the same, so a run that broke a
+/// base-red test another way was excused. Ledger entries written with it record no error.
+pub const NO_MESSAGE: &str = "matched fail_regex";
+
 impl Store {
     /// Open or create the database, migrate it, and bring projections up to
     /// date with the log.
@@ -3695,7 +3700,8 @@ impl Store {
                          SELECT DISTINCT k.tree, n.name FROM test_green_keys k \
                          CROSS JOIN test_green_names n \
                          CROSS JOIN test_greens g ON g.key_id = k.id AND g.name_id = n.id \
-                         WHERE k.project = ? AND k.host_kind <> 'develop' AND k.tree IN ({t_marks}) \
+                         WHERE k.project = ? AND k.host_kind NOT IN ('develop', 'local-step') \
+                         AND k.tree IN ({t_marks}) \
                          AND n.name IN ({n_marks}) \
                          AND NOT EXISTS (SELECT 1 FROM reds r WHERE r.tree = k.tree \
                            AND (r.test = n.name \
@@ -3726,8 +3732,8 @@ impl Store {
 
     /// A cheap marker of the green and red rows of `trees`: while it is the same,
     /// [`Store::green_rows_of`] answers the same for the same names and trees. It is the number
-    /// and the sum of the newest times of the green keys (`develop` ones left out, which are no
-    /// green rows), then of the red rows. A green added
+    /// and the sum of the newest times of the green keys (`develop` and `local-step` ones left
+    /// out, which are no green rows), then of the red rows. A green added
     /// to a key always moves its `last_ms` on, and a red added or recorded again moves the
     /// second pair.
     pub fn green_marker(&self, project: &str, trees: &[String]) -> Result<[i64; 4], StoreError> {
@@ -3741,7 +3747,7 @@ impl Store {
                     (
                         0,
                         "COALESCE(SUM(last_ms), 0) FROM test_green_keys \
-                         WHERE host_kind <> 'develop' AND",
+                         WHERE host_kind NOT IN ('develop', 'local-step') AND",
                     ),
                     (2, "COALESCE(SUM(at_ms), 0) FROM test_reds WHERE"),
                 ] {
@@ -9940,10 +9946,10 @@ impl Store {
             )?;
             let n = c.execute(
                 "UPDATE quarantine SET last_seen_ms = ?3, \
-                 first_error = CASE WHEN first_error = '' THEN ?4 ELSE first_error END, \
+                 first_error = CASE WHEN first_error IN ('', ?6) THEN ?4 ELSE first_error END, \
                  project = CASE WHEN project = '' THEN ?5 ELSE project END \
                  WHERE suite = ?1 AND test = ?2",
-                params![s, t, now_ms as i64, e, p],
+                params![s, t, now_ms as i64, e, p, NO_MESSAGE],
             )?;
             if n > 0 {
                 return Ok(false);
@@ -9957,6 +9963,28 @@ impl Store {
         });
         self.shared.ledger_epoch.fetch_add(1, Ordering::SeqCst);
         written
+    }
+
+    /// Store `first_error`, as a run at the base gave it, in the base-red entry of `test` if it
+    /// records none. Never adds an entry.
+    pub fn ledger_fill_error(
+        &self,
+        suite: &str,
+        test: &str,
+        first_error: &str,
+    ) -> Result<(), StoreError> {
+        let (s, t, e) = (suite.to_string(), test.to_string(), first_error.to_string());
+        if e.is_empty() {
+            return Ok(());
+        }
+        self.write(move |c| {
+            c.execute(
+                "UPDATE quarantine SET first_error = ?3 \
+                 WHERE suite = ?1 AND test = ?2 AND source = 'base' AND first_error IN ('', ?4)",
+                params![s, t, e, NO_MESSAGE],
+            )
+            .map(|_| ())
+        })
     }
 
     /// The unexpired base-red entries for `suite`: `(test, first_error)`. What may excuse a red.
