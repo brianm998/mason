@@ -14,6 +14,11 @@ use super::*;
 /// step of a project with test groups, for the tests of a `develop` group.
 pub const DEVELOP_KIND: &str = "develop";
 
+/// The host kind of the rows a testing step's own run on this Mac leaves: its passes, on a
+/// worktree that held exactly the committed tree, read only by landing for what a batch member
+/// already passed. The store's readers of green rows leave it out, as they do [`DEVELOP_KIND`].
+pub const LOCAL_STEP_KIND: &str = "local-step";
+
 /// The host kind of every row of `test_greens` and `test_green_runs` the daemon writes.
 pub const GREEN_KIND: &str = "tree";
 
