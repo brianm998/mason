@@ -27,6 +27,7 @@ cleanup() { [ -n "$daemon" ] && kill -9 "$daemon" 2>/dev/null || true; rm -rf "$
 trap cleanup EXIT
 
 . scripts/lib/e2e.sh
+e2e_env "$root"
 e2e_build --features mason-daemon/test-config -p mason-daemon -p mason-conformance
 bin=target/debug
 
