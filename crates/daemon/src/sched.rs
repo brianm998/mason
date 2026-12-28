@@ -9118,8 +9118,8 @@ pub(crate) mod tests {
     fn a_test_suite_slot_is_kept_for_landing_while_runners_are_kept_for_it() {
         let dir = tempfile::tempdir().unwrap();
         let b = broker_with_waiting(dir.path(), 0);
-        b.declare("test-suite", 2);
-        b.set_limit("test-suite", 2).unwrap();
+        b.declare("test-suite", 3);
+        b.set_limit("test-suite", 3).unwrap();
         b.set_landing_units(1);
         let needs = mason_scheduler::Needs::of(&[("test-suite", 1)]);
         let rank = Rank::new(false, 3, 0, 1, 1, false);
@@ -9127,8 +9127,9 @@ pub(crate) mod tests {
             b.try_acquire_beside(TaskId(task), "run", rank, needs.clone())
                 .ok()
         };
-        let _first = take(1, rank).expect("the first of two");
-        assert!(take(2, rank).is_none(), "the second is kept");
+        let _first = take(1, rank).expect("the first of three");
+        let _second = take(6, rank).expect("the second of three");
+        assert!(take(2, rank).is_none(), "the third is kept");
         assert!(take(3, rank.landing()).is_none(), "a run after a landing");
         let batch = take(4, rank.landing().unlanded_batch()).expect("a batch before it lands");
         drop(batch);

@@ -3089,8 +3089,6 @@ fn a_check_bound_for_a_node_takes_no_slot_here_and_no_heat_hold_applies_to_it() 
     // some machine work runs, is then the only thing that can stop a second.
     b.declare("test-suite", 2);
     b.set_limit("test-suite", 2).unwrap();
-    // Both are for this test's requests: none is kept for landing.
-    b.set_landing_units(0);
     let hot = mason_daemon::thermal::FakeThermal::new(100);
     hot.set_die(70.0);
     b.set_thermal(hot.clone(), 35);

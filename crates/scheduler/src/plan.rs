@@ -192,8 +192,9 @@ pub struct World<'a> {
     /// is held back, so an idle queue lets debts use every unit. `None`: no budget.
     pub debt_share_pct: Option<u32>,
     /// Units of a machine resource that only a landing batch may hold before it lands, by
-    /// resource. Other work holds at most the rest, and never less than one unit, so a limit of
-    /// 1 keeps nothing. An exclusive request is not held by it.
+    /// resource. Other work holds at most the rest. Below [`LANDING_KEEP_MIN_UNITS`] nothing is
+    /// kept: a task's check runs two suites side by side, and at a limit of 2 the second could
+    /// never have a unit of its own. An exclusive request is not held by it.
     pub landing_keep: &'a BTreeMap<String, u32>,
 }
 
@@ -622,6 +623,19 @@ impl Share {
     }
 }
 
+/// The smallest limit of a resource at which units of it are kept for landing.
+pub const LANDING_KEEP_MIN_UNITS: u32 = 3;
+
+/// The units of `res` kept for landing at its limit now.
+fn kept_units(world: &World, res: &str) -> u32 {
+    match world.capacity.get(res) {
+        Some(c) if c.units >= LANDING_KEEP_MIN_UNITS => {
+            world.landing_keep.get(res).copied().unwrap_or(0)
+        }
+        _ => 0,
+    }
+}
+
 /// The wait of work that is not an unlanded batch's, when only the units kept for landing are
 /// left for it on some resource. A resource that is full anyway is left to the ordinary wait.
 fn kept_for_landing(
@@ -630,10 +644,14 @@ fn kept_for_landing(
     usage: &Usage,
     needs: &Needs,
 ) -> Option<WaitCause> {
-    world.landing_keep.iter().find_map(|(res, keep)| {
+    world.landing_keep.keys().find_map(|res| {
         let want = *needs.amounts.get(res)?;
         let cap = world.capacity.get(res)?.units;
-        let limit = cap.saturating_sub(*keep).max(1);
+        let keep = kept_units(world, res);
+        if keep == 0 {
+            return None;
+        }
+        let limit = cap.saturating_sub(keep).max(1);
         let held: u32 = holders
             .iter()
             .filter(|h| !h.landing)
@@ -679,7 +697,7 @@ fn debt_budget(
         // The unit kept for landing is not debt work's either: a batch that holds none of the
         // resource takes it whatever debt work waits, or nobody could.
         let claims_kept = unlanded
-            && world.landing_keep.contains_key(&res)
+            && kept_units(world, &res) > 0
             && !holders
                 .iter()
                 .any(|h| h.landing && h.needs.amounts.contains_key(&res));

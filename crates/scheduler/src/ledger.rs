@@ -1219,35 +1219,46 @@ mod tests {
     }
 
     #[test]
-    fn a_limit_of_one_keeps_nothing_and_a_live_change_of_the_limit_is_followed() {
+    fn nothing_is_kept_below_a_limit_of_three_and_a_live_change_of_the_limit_is_followed() {
         let mut l = suite_ledger(1);
         let a = suite(&mut l, 1, work(1));
         assert_eq!(l.schedule(10, None, None).grants, vec![a]);
+        // At 2, other work takes both.
         let b = suite(&mut l, 2, work(2));
         l.set_capacity("test-suite", 2, Kind::Machine);
-        assert_eq!(l.schedule(11, None, None).grants, Vec::<u64>::new());
+        assert_eq!(l.schedule(11, None, None).grants, vec![b]);
+        // At 3, the third is the batch's.
+        let c = suite(&mut l, 3, work(3));
         l.set_capacity("test-suite", 3, Kind::Machine);
-        assert_eq!(l.schedule(12, None, None).grants, vec![b]);
+        assert_eq!(l.schedule(12, None, None).grants, Vec::<u64>::new());
+        assert!(!l.holds(c));
+        let d = suite(&mut l, 4, batch(4));
+        assert_eq!(l.schedule(13, None, None).grants, vec![d]);
+        // Back at 2, nothing is kept: the next unit freed is the waiting work's.
+        l.set_capacity("test-suite", 2, Kind::Machine);
+        l.release(d);
+        l.release(a);
+        assert_eq!(l.schedule(14, None, None).grants, vec![c]);
     }
 
     #[test]
     fn exclusive_and_oversized_requests_and_adopted_holds_work_with_a_kept_slot() {
-        let mut l = suite_ledger(2);
+        let mut l = suite_ledger(3);
         let whole = l.submit(work(1), Needs::exclusive(), "#1", 1);
         assert_eq!(l.schedule(10, None, None).grants, vec![whole]);
         l.release(whole);
         // More than other work may hold together: granted when it is the only one.
-        let two = l.submit(work(2), Needs::of(&[("test-suite", 2)]), "#2", 2);
+        let two = l.submit(work(2), Needs::of(&[("test-suite", 3)]), "#2", 2);
         assert_eq!(l.schedule(11, None, None).grants, vec![two]);
         l.release(two);
         // Adopted holds beyond the share stay; new work waits, a batch's adopted one not counted.
         let one = Needs::of(&[("test-suite", 1)]);
         let theirs = l.adopt(one.clone(), "batch #9", 12);
         l.set_landing_holder(theirs);
+        l.adopt(one.clone(), "#4 check", 12);
         let w = suite(&mut l, 3, work(3));
         assert_eq!(l.schedule(13, None, None).grants, vec![w]);
         l.release(w);
-        l.adopt(one.clone(), "#4 check", 14);
         l.adopt(one, "#5 check", 14);
         let x = suite(&mut l, 6, work(6));
         assert_eq!(l.schedule(15, None, None).grants, Vec::<u64>::new());
@@ -1256,12 +1267,13 @@ mod tests {
 
     #[test]
     fn debt_work_waiting_does_not_hold_a_batch_back_from_the_kept_slot() {
-        let mut l = suite_ledger(2);
+        let mut l = suite_ledger(3);
         l.set_debt_share_pct(Some(50));
         let a = suite(&mut l, 1, work(1));
-        assert_eq!(l.schedule(10, None, None).grants, vec![a]);
-        suite(&mut l, 2, work(2).debt());
-        let b = suite(&mut l, 3, batch(3));
+        let c = suite(&mut l, 2, work(2));
+        assert_eq!(l.schedule(10, None, None).grants, vec![a, c]);
+        suite(&mut l, 3, work(3).debt());
+        let b = suite(&mut l, 4, batch(4));
         assert_eq!(l.schedule(11, None, None).grants, vec![b]);
     }
 }

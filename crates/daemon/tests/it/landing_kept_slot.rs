@@ -16,7 +16,7 @@ const DEF: &str = r#"schema = 1
 start = "develop"
 
 [resource.test-suite]
-count = 2
+count = 3
 
 [step.develop]
 type = "agent"
@@ -67,9 +67,9 @@ fn a_batch_lands_while_other_work_holds_every_test_suite_slot_it_may() {
     wait_for("the daemon answers", 240, || {
         s.mason(&["status", "--json"]).status.success()
     });
-    s.mason_ok(&["resources", "limit", "test-suite", "2"]);
-    // Two people's runs, one after the other, ask for a slot each and keep it for as long as the
-    // test lasts: without a slot kept for landing they would hold both.
+    s.mason_ok(&["resources", "limit", "test-suite", "3"]);
+    // Three people's runs, one after the other, ask for a slot each and keep it for as long as
+    // the test lasts: without a slot kept for landing they would hold all three.
     let release = s.root.path().join("release");
     let run = |n: u8| {
         let held = s.root.path().join(format!("held{n}"));
@@ -93,10 +93,14 @@ fn a_batch_lands_while_other_work_holds_every_test_suite_slot_it_may() {
         s.root.path().join("held1").exists()
     });
     let mut second = run(2);
-    wait_for("the second run holds or waits", 240, || {
+    wait_for("the second run holds its slot", 240, || {
+        s.root.path().join("held2").exists()
+    });
+    let mut third = run(3);
+    wait_for("the third run holds or waits", 240, || {
         let v: Value = serde_json::from_str(&s.mason_ok(&["resources", "--json"])).unwrap();
         let of = |k: &str| v[k].as_array().map_or(0, Vec::len);
-        of("holders") + of("waiting") >= 2
+        of("holders") + of("waiting") >= 3
     });
     s.mason_ok(&["task", "add", "one", "--body", "Do it.", "--explored"]);
     let end = Instant::now() + Duration::from_secs(450);
@@ -112,6 +116,7 @@ fn a_batch_lands_while_other_work_holds_every_test_suite_slot_it_may() {
     std::fs::write(&release, "").unwrap();
     let _ = first.wait();
     let _ = second.wait();
+    let _ = third.wait();
     drop(daemon);
     kill_hosts(&s.data_dir);
 }

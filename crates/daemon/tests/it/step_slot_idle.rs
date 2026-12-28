@@ -113,8 +113,6 @@ impl Fx {
             "project setup",
         );
         let d = s.start_with(|c| c.env_retry = Duration::from_millis(200));
-        // The slots are all for the steps of this test: none is kept for landing.
-        d.broker.set_landing_units(0);
         Fx { _s: s, d, g }
     }
 
