@@ -614,3 +614,42 @@ fn a_list_too_long_for_a_command_leaves_out_what_fits_and_says_so() {
         "{n}"
     );
 }
+
+/// A testing step that ended red or cut leaves its passes and no green tree of the member's.
+#[test]
+fn what_a_red_or_cut_testing_step_passed_is_not_run_again() {
+    let (skip, n) = alone(|w, t| {
+        passed_without_green(w, t, ALL);
+    });
+    assert_eq!(skip, ["a_one", "a_two", "a_new"], "{n}");
+}
+
+#[test]
+fn a_name_that_failed_in_that_step_runs_again() {
+    let (skip, n) = alone(|w, t| {
+        let tree = passed_without_green(w, t, ALL);
+        std::fs::write(seen_file(w, t), format!("{tree}\ta_two\n")).unwrap();
+    });
+    assert_eq!(skip, ["a_one", "a_new"], "{n}");
+}
+
+fn seen_file(w: &W, t: TaskId) -> PathBuf {
+    w.d.cfg.task_dir(t.0).join("passes-seen")
+}
+
+/// Rows of the testing step's own run on the tree of `t`'s branch, and the note of that tree,
+/// with no green test step. Gives the tree.
+fn passed_without_green(w: &W, t: TaskId, names: &[&str]) -> String {
+    let pid = w.d.project_id_by_name("scratch").unwrap();
+    let def = w.d.current_def(pid);
+    let hash = mason_daemon::suites::family_hash(&def, def.testing.suite("cargo").unwrap());
+    let tree = rev(&w.s.repo, &format!("mason/scratch/t{}^{{tree}}", t.0));
+    let names: Vec<String> = names.iter().map(|n| n.to_string()).collect();
+    let now = mason_daemon::daemon::now_ms();
+    w.d.store
+        .put_test_greens("scratch", &hash, &tree, "local-step", &names, t.0, now)
+        .unwrap();
+    std::fs::create_dir_all(w.d.cfg.task_dir(t.0)).unwrap();
+    std::fs::write(seen_file(w, t), format!("{tree}\t\n")).unwrap();
+    tree
+}

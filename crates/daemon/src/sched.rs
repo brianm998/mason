@@ -150,6 +150,15 @@ pub const DEFAULT_DEBT_CAP_UNITS: u32 = 4;
 /// work other than a landing's never holds the last of them.
 pub const DEFAULT_LANDING_UNITS: u32 = 1;
 
+/// This machine's class for test runs; a landing batch has one slot of it to itself.
+const TEST_SUITE: &str = "test-suite";
+
+/// The batch whose verification round started the host in `dir`, if one did.
+fn batch_of_host(dir: &Path) -> Option<u64> {
+    let name = dir.file_name().and_then(|n| n.to_str());
+    name.and_then(crate::hostholds::round_batch)
+}
+
 /// The dynamic landing/release reserve of the `gha` pool. A `cap` of 0 keeps the static
 /// `landing_units`.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
@@ -2009,6 +2018,10 @@ impl Broker {
     /// Make the `gha-work` pool the size of the `gha` pool less the units kept for landing, never
     /// below 1. With none kept it is the whole pool, so work that was granted under a larger
     /// reserve is never over it.
+    ///
+    /// While any are kept, one `test-suite` slot of this machine is kept for a landing batch
+    /// that has not landed, under the same rule as the runners: `[remote_runs] landing_units`,
+    /// or the dynamic reserve when it is on.
     fn sync_work_pool(st: &mut State) {
         let gha = st.ledger.capacity(GHA).map_or(0, |c| c.units);
         let kept = Self::kept_for_landing(st);
@@ -2021,6 +2034,7 @@ impl Broker {
             st.ledger.set_capacity(GHA_WORK, units, Kind::Pool);
         }
         st.pools.insert(GHA_WORK.to_string());
+        st.ledger.set_landing_keep(TEST_SUITE, kept.min(1));
     }
 
     /// A request that is not a landing's, and asks for `gha` units, asks for as many from the
@@ -3354,6 +3368,11 @@ impl Broker {
                 &format!("{} (from before the restart)", h.label),
                 now,
             );
+            // A batch's own run from before it landed is not other work's slot.
+            let name = h.dir.file_name().and_then(|n| n.to_str());
+            if name.and_then(crate::hostholds::round_batch).is_some() {
+                st.ledger.set_landing_holder(id);
+            }
             st.meta.insert(
                 id,
                 Meta::Host {
@@ -3369,7 +3388,8 @@ impl Broker {
     /// still holds: hand it that adopted entry, with the same ledger id and the same units, as
     /// its lease, instead of queueing a second request beside its own surviving command
     /// (#2399). `None` when no running host of that run holds all of `needs` (or `needs` asks for
-    /// the whole machine): the step then asks as any other.
+    /// nothing, or for the whole machine): the step then asks as any other. A landing batch's
+    /// host is recorded under the landing step's run, and is the batch's to take.
     pub fn take_over_host(
         self: &Arc<Self>,
         task: TaskId,
@@ -3377,30 +3397,56 @@ impl Broker {
         needs: &Needs,
         rank: Rank,
     ) -> Option<Lease> {
+        self.take_over(task, needs, rank, |dir, r| {
+            r == Some(run) && batch_of_host(dir).is_none()
+        })
+    }
+
+    /// [`Broker::take_over_host`] for a reopened landing batch, ranked as its first task
+    /// `task`: a batch's runs belong to no step run of their own, so its host is known by its
+    /// id, that of one of the batch's verification rounds.
+    pub fn take_over_batch_host(
+        self: &Arc<Self>,
+        batch: u64,
+        task: TaskId,
+        needs: &Needs,
+        rank: Rank,
+    ) -> Option<Lease> {
+        self.take_over(task, needs, rank, |dir, _| {
+            batch_of_host(dir) == Some(batch)
+        })
+    }
+
+    /// Make the adopted entry of a running host that `is` accepts, and that holds all of
+    /// `needs`, the lease of `task`. An entry is handed out once, so its units count once.
+    fn take_over(
+        self: &Arc<Self>,
+        task: TaskId,
+        needs: &Needs,
+        rank: Rank,
+        is: impl Fn(&Path, Option<u64>) -> bool,
+    ) -> Option<Lease> {
         use mason_step_host::registry::{status_of, HostState};
-        if needs.exclusive {
+        // A request for nothing would take any host, and keep its units as long as it lasts.
+        if needs.exclusive || needs.amounts.is_empty() {
             return None;
         }
         let mut st = lock(&self.st);
-        let id = st.meta.iter().find_map(|(id, m)| match m {
-            Meta::Host { dir, run: Some(r) }
-                if *r == run
-                    && !st.host_owned.contains(id)
-                    && matches!(status_of(dir), Ok(s) if s.state == HostState::Running) =>
-            {
-                Some(*id)
+        let (id, amounts, label) = st.meta.iter().find_map(|(id, m)| {
+            let Meta::Host { dir, run } = m else {
+                return None;
+            };
+            if !is(dir, *run) || st.host_owned.contains(id) {
+                return None;
             }
-            _ => None,
+            let held = st.ledger.holder(*id)?;
+            let covered = needs
+                .amounts
+                .iter()
+                .all(|(k, n)| held.needs.amounts.get(k).is_some_and(|h| h >= n));
+            (covered && matches!(status_of(dir), Ok(s) if s.state == HostState::Running))
+                .then(|| (*id, held.needs.amounts.clone(), held.label.clone()))
         })?;
-        let held = st.ledger.holder(id)?;
-        let covered = needs
-            .amounts
-            .iter()
-            .all(|(k, n)| held.needs.amounts.get(k).is_some_and(|h| h >= n));
-        if !covered {
-            return None;
-        }
-        let (amounts, label) = (held.needs.amounts.clone(), held.label.clone());
         st.host_owned.insert(id);
         st.by_task.insert(task, id);
         Some(Lease {
@@ -6458,6 +6504,7 @@ fn compile_reason(w: &mason_scheduler::Wait, now: u64, limit: u32) -> (&'static 
         ),
         WaitCause::InteractiveShare { .. } => ("interactive-share", explain(w, now)),
         WaitCause::DebtShare { .. } => ("debt-share", explain(w, now)),
+        WaitCause::KeptForLanding { .. } => ("kept-for-landing", explain(w, now)),
         WaitCause::TooBig { .. } => ("too-big", explain(w, now)),
         WaitCause::Unknown { .. } => ("unknown", explain(w, now)),
     }
@@ -9154,6 +9201,84 @@ pub(crate) mod tests {
 
     /// 2026-11-23: a waiting exclusive request shows in the placement reading, with its label,
     /// so `favor-remote`/`favor-local` do not place work into the convoy behind it.
+    #[test]
+    fn a_test_suite_slot_is_kept_for_landing_while_runners_are_kept_for_it() {
+        let dir = tempfile::tempdir().unwrap();
+        let b = broker_with_waiting(dir.path(), 0);
+        b.declare("test-suite", 3);
+        b.set_limit("test-suite", 3).unwrap();
+        b.set_landing_units(1);
+        let needs = mason_scheduler::Needs::of(&[("test-suite", 1)]);
+        let rank = Rank::new(false, 3, 0, 1, 1, false);
+        let take = |task: u64, rank: Rank| {
+            b.try_acquire_beside(TaskId(task), "run", rank, needs.clone())
+                .ok()
+        };
+        let _first = take(1, rank).expect("the first of three");
+        let _second = take(6, rank).expect("the second of three");
+        assert!(take(2, rank).is_none(), "the third is kept");
+        assert!(take(3, rank.landing()).is_none(), "a run after a landing");
+        let batch = take(4, rank.landing().unlanded_batch()).expect("a batch before it lands");
+        drop(batch);
+        // With no runner units kept for landing, no slot is either.
+        b.set_landing_units(0);
+        assert!(take(5, rank).is_some());
+    }
+
+    #[test]
+    fn a_reopened_batch_takes_over_the_slot_its_own_host_holds_once() {
+        let dir = tempfile::tempdir().unwrap();
+        let hosts = dir.path().join("h");
+        let b = broker_with_waiting(dir.path(), 0);
+        b.declare("test-suite", 2);
+        b.set_limit("test-suite", 2).unwrap();
+        b.set_landing_units(1);
+        fake_host(&hosts, "b9-r2-1-u-cargo", "batch #9", "test-suite=1");
+        fake_host(&hosts, "b8-post-u-cargo", "batch #8", "test-suite=1");
+        b.adopt_hosts(&crate::hostedcheck::running_holds(&hosts));
+        assert_eq!(b.used("test-suite"), 2);
+        let needs = mason_scheduler::Needs::of(&[("test-suite", 1)]);
+        let rank = Rank::new(false, 3, 0, 1, 1, false)
+            .landing()
+            .unlanded_batch();
+        // The landing step's own run is recorded on the batch's host: the step, which asks for
+        // nothing (or, with `uses`, for a slot of its own), does not take the batch's.
+        let nothing = mason_scheduler::Needs::of(&[]);
+        {
+            let mut st = lock(&b.st);
+            for m in st.meta.values_mut() {
+                if let Meta::Host { dir, run } = m {
+                    if batch_of_host(dir) == Some(9) {
+                        *run = Some(1);
+                    }
+                }
+            }
+        }
+        assert!(b.take_over_host(TaskId(1), 1, &nothing, rank).is_none());
+        assert!(b.take_over_host(TaskId(1), 1, &needs, rank).is_none());
+        let take = |batch: u64| b.take_over_batch_host(batch, TaskId(1), &needs, rank);
+        assert!(take(7).is_none(), "no host of that batch");
+        assert!(take(8).is_none(), "a run after the landing is not taken");
+        let more = mason_scheduler::Needs::of(&[("compile", 1), ("test-suite", 1)]);
+        assert!(b.take_over_batch_host(9, TaskId(1), &more, rank).is_none());
+        let lease = take(9).expect("its own host's slot");
+        assert!(take(9).is_none(), "handed out once");
+        assert_eq!(b.used("test-suite"), 2, "counted once");
+        // The batch's adopted slot is not one of those other work may hold: at a limit of 3
+        // other work holds two, the post-land host's and one more.
+        b.set_limit("test-suite", 3).unwrap();
+        let other = Rank::new(false, 3, 0, 2, 2, false);
+        let _other = b
+            .try_acquire_beside(TaskId(2), "run", other, needs.clone())
+            .expect("the batch's host does not count against other work");
+        drop(lease);
+        assert_eq!(
+            b.used("test-suite"),
+            2,
+            "the batch's is released with its lease"
+        );
+    }
+
     #[test]
     fn the_load_reading_names_a_waiting_exclusive_request() {
         let dir = tempfile::tempdir().unwrap();
