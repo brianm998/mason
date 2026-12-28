@@ -1080,7 +1080,7 @@ fn run_suite_credited(
     {
         if let Some(run) = who.run() {
             d.progress_sub(run, &suite.name, None, |s| {
-                s.unit = "tests".into();
+                s.unit.clone_from(&suite.unit);
                 s.done = Figure::counted(executed as u64);
                 s.total = Figure::expected(executed as u64);
             });
@@ -1090,8 +1090,8 @@ fn run_suite_credited(
             results: None,
             notes: vec![adopted.unwrap_or_else(|| {
                 format!(
-                    "{}: green for this exact tree already ({executed} tests, from task #{task})",
-                    suite.name
+                    "{}: green for this exact tree already ({executed} {}, from task #{task})",
+                    suite.name, suite.unit
                 )
             })],
         };

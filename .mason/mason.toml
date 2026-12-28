@@ -315,6 +315,7 @@ uses = {}
 # over the union. `guards` reads the whole tree (SPDX headers, workflow YAML); `exit-guards` reads
 # every script under scripts/exit/ and nothing else, so only an exit-script change selects it.
 [suite.guards]
+unit = "files"
 command = '''if { bash "${MASON_GATES:-.}/scripts/check-spdx.sh" && bash "${MASON_GATES:-.}/scripts/check-workflows.sh" && bash "${MASON_GATES:-.}/scripts/check-stage-notes.sh" && python3 -I docs/config/config-census.py --check; } 2>&1; then echo "test guards_clean ... ok"; else echo "test guards_clean ... FAILED"; exit 1; fi'''
 parser = "regex"
 pass_regex = '^test (.+) \.\.\. ok$'
@@ -335,6 +336,7 @@ uses = {}
 # #2729: one `exit_census_row::<script>` test per exit script, so a task that adds a script without a
 # census row fails on its own name (the base-red excusal is by name). A file scan: always runs whole.
 [suite.exit-census]
+unit = "files"
 command = '''if out=$(bash "${MASON_GATES:-.}/scripts/check-exit-census.sh" 2>&1); then printf '%s\n' "$out"; else printf '%s\n' "$out" | grep -v ' \.\.\. ok$'; echo "fix: regenerate the census with the generator command named above"; exit 1; fi'''
 parser = "regex"
 pass_regex = '^test (.+) \.\.\. ok$'

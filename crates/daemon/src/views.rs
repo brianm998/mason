@@ -2119,6 +2119,7 @@ impl<'a> Ctx<'a> {
             } else {
                 "running"
             };
+            i.suite_units.insert(name.clone(), s.unit.clone());
             push(name, state, "");
         }
         i.suites = suites;

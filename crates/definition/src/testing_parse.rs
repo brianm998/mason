@@ -20,6 +20,7 @@ pub const SUITE_KEYS: &[&str] = &[
     "build",
     "parser",
     "min_tests",
+    "unit",
     "level",
     "uses",
     "env",
@@ -296,6 +297,11 @@ pub fn parse(doc: &DocumentMut, out: &mut Vec<Problem>) -> Testing {
                     None => {}
                 },
                 "build" => s.build = string(v, &path, out),
+                "unit" => {
+                    if let Some(unit) = string(v, &path, out) {
+                        s.unit = unit;
+                    }
+                }
                 "level" => s.level = string(v, &path, out).unwrap_or_default(),
                 "uses" => {
                     s.uses = uses(v, &path, out);
