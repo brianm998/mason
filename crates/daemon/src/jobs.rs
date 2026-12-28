@@ -9,7 +9,7 @@
 //! the same function the dry run walks.
 //!
 //! Crash-injection points used here (see `crate::crash`):
-//! `job_started:<State>`, `before_event:<State>`, `accepted_persisted`,
+//! `job_started:<State>`, `before_event:<State>`, `accepted_persisted`, `asked_persisted`,
 //! `land_after_fetch`, `land_after_fold`, `land_after_ff`, `land_after_push`,
 //! `land_before_event`, `land_after_event`.
 
@@ -2756,10 +2756,11 @@ impl Drop for CallGuard {
 impl Calls {
     /// A new call: it becomes the latest. Returns its guard and the older calls it supersedes.
     fn begin(self: &Arc<Self>, scope: String) -> (CallGuard, Vec<String>) {
-        let n = self
-            .latest
-            .fetch_add(1, std::sync::atomic::Ordering::SeqCst)
-            + 1;
+        // Numbered across all runs: the live list knows a check by it (#3994).
+        static NEXT: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+        let n = NEXT.fetch_add(1, std::sync::atomic::Ordering::SeqCst) + 1;
+        self.latest
+            .fetch_max(n, std::sync::atomic::Ordering::SeqCst);
         let mut active = self.active.lock().unwrap_or_else(|e| e.into_inner());
         let older = active.values().cloned().collect();
         active.insert(n, scope);
@@ -2792,6 +2793,11 @@ impl Calls {
             .values()
             .sum()
     }
+}
+
+/// The number of the call this thread is answering (0: none).
+fn call_now() -> u64 {
+    MY_CALL.with(|c| c.borrow().as_ref().map_or(0, |(_, n)| *n))
 }
 
 /// Has a newer call than this thread's replaced it? Always `None` off a call's own thread.
@@ -2889,9 +2895,9 @@ struct TestChecks {
     check_failing: std::sync::Mutex<Vec<String>>,
     /// The call in hand is the replay of one a restart cut off (#1051).
     replay: std::sync::atomic::AtomicBool,
-    /// The cargo suite and `exit-scripts` of a check are running side by side (#1609): the base is
+    /// How many checks now run the cargo suite and `exit-scripts` side by side (#1609): the base is
     /// not merged in under them.
-    splitting: std::sync::atomic::AtomicBool,
+    splitting: std::sync::atomic::AtomicUsize,
     /// The calls in flight and the runner time of this round's checks (#1284).
     calls: Arc<Calls>,
     /// The suites the submit gate is running now (#1670); `None` outside a gate run.
@@ -2957,7 +2963,7 @@ impl TestChecks {
 
     /// Merge the base into the worktree if a test the last check failed has left the ledger.
     fn sync_fixed(&self) {
-        if self.splitting.load(std::sync::atomic::Ordering::SeqCst) {
+        if self.splitting.load(std::sync::atomic::Ordering::SeqCst) > 0 {
             return;
         }
         let Some((pid, base)) = &self.base_fold else {
@@ -3016,6 +3022,10 @@ impl TestChecks {
     }
 
     fn edit_check(&self, f: impl FnOnce(&mut mason_core::checks::CheckEntry, u64)) {
+        // A newer check's entry is not this call's to change (#3994).
+        if superseded_now().is_some() {
+            return;
+        }
         let open = *self.slots.check.lock().unwrap_or_else(|e| e.into_inner());
         if let Some(i) = open {
             self.slots.d.check_edit(StepRunId(self.run), i, f);
@@ -3050,6 +3060,9 @@ impl TestChecks {
         gen: u64,
         build: Option<String>,
     ) -> Option<crate::hostedcheck::CheckProgress> {
+        if superseded_now().is_some() {
+            return None;
+        }
         let check = (*self.slots.check.lock().unwrap_or_else(|e| e.into_inner()))?;
         Some(crate::hostedcheck::CheckProgress {
             run: StepRunId(self.run),
@@ -3979,11 +3992,16 @@ impl TestChecks {
                             .push((crate::suites::CARGO_ONLY_EXTRAS_ENV.into(), "1".into()));
                     }
                     s.place = Some((Some(TaskId(self.task)), Box::new(suite.clone())));
-                    // A skip while it waits or runs ends it (#873).
+                    // A skip while it waits or runs ends it (#873), and so does the end of the
+                    // check itself (#1610): its run elsewhere must not go on.
                     // Not for a call made under a skip: that one runs the build and the new tests
                     // by design (#812) and must not be ended by the skip it started under.
                     if !light {
-                        s.stop = Some(self.skip_stop(&suite.name));
+                        let skipped = self.skip_stop(&suite.name);
+                        s.stop = Some(match s.stop.take() {
+                            Some(over) => Arc::new(move || skipped().or_else(|| over())),
+                            None => skipped,
+                        });
                     }
                     s
                 };
@@ -5205,7 +5223,7 @@ impl TestChecks {
             let call = MY_CALL.with(|c| c.borrow().clone());
             // No merge of the base while one part waits and the other runs.
             self.splitting
-                .store(true, std::sync::atomic::Ordering::SeqCst);
+                .fetch_add(1, std::sync::atomic::Ordering::SeqCst);
             let partr = &part;
             let (c, e, lints) = std::thread::scope(|sc| {
                 let lint_hs: Vec<_> = (0..if lint_n > 0 { lint_lanes } else { 0 })
@@ -5248,7 +5266,7 @@ impl TestChecks {
                 (c, e, lints)
             });
             self.splitting
-                .store(false, std::sync::atomic::Ordering::SeqCst);
+                .fetch_sub(1, std::sync::atomic::Ordering::SeqCst);
             let (mut c, mut e, mut lints) = (c, e, lints);
             if let Some(r) = c
                 .early
@@ -5896,29 +5914,34 @@ impl TestChecks {
             .check_begin(StepRunId(self.run), &scope_text(scope));
         *self.slots.check.lock().unwrap_or_else(|e| e.into_inner()) = Some(entry);
         // Counts for a takeover once it has begun to run (`swap_for`), until it ends (#1329).
+        let number = call_now();
         self.slots.d.live.enter_check(
+            number,
             self.task,
             self.run,
             &scope_text(scope),
             crate::daemon::now_ms(),
         );
-        struct Leave<'a>(&'a Daemon, u64, u64);
+        struct Leave<'a>(&'a Daemon, u64);
         impl Drop for Leave<'_> {
             fn drop(&mut self) {
-                self.0
-                    .live
-                    .leave(crate::livework::Kind::Check, self.1, self.2);
+                self.0.live.leave_check(self.1);
             }
         }
-        let _live = Leave(&self.slots.d, self.task, self.run);
+        let live = Leave(&self.slots.d, number);
         self.check_failing
             .lock()
             .unwrap_or_else(|e| e.into_inner())
             .clear();
         let out = self.check_replaced(name, scope, light);
-        self.slots
-            .light
-            .store(false, std::sync::atomic::Ordering::SeqCst);
+        // The fast-track flag, the entry and the failing list are shared: once a newer check
+        // has replaced this one they are its own (#3994).
+        let replaced = superseded_now().is_some();
+        if !replaced {
+            self.slots
+                .light
+                .store(false, std::sync::atomic::Ordering::SeqCst);
+        }
         let out = match (light, out) {
             (Some(debt), CheckRun::Done { passed, summary }) if summary != STEP_OVER => {
                 CheckRun::Done {
@@ -5928,9 +5951,18 @@ impl TestChecks {
             }
             (_, out) => out,
         };
-        *self.slots.check.lock().unwrap_or_else(|e| e.into_inner()) = None;
-        let failing =
-            std::mem::take(&mut *self.check_failing.lock().unwrap_or_else(|e| e.into_inner()));
+        let mut open = self.slots.check.lock().unwrap_or_else(|e| e.into_inner());
+        if *open == Some(entry) {
+            *open = None;
+        }
+        drop(open);
+        let failing = if replaced {
+            vec![]
+        } else {
+            std::mem::take(&mut *self.check_failing.lock().unwrap_or_else(|e| e.into_inner()))
+        };
+        // Off the live list before its entry says it is over.
+        drop(live);
         let result = match &out {
             CheckRun::Done { passed: true, .. } => "green",
             CheckRun::Done { summary, .. } if summary == STEP_OVER => "ended",
@@ -6656,12 +6688,8 @@ impl CheckSlots {
         }
         // The door of a takeover (#1329): a check that has not begun waits while one drains,
         // before it queues; a later phase of one that has begun goes on.
-        let (task, run) = (self.task.0, self.run.0);
-        if !self
-            .d
-            .live
-            .has_begun(crate::livework::Kind::Check, task, run)
-        {
+        let number = call_now();
+        if !self.d.live.check_has_begun(number) {
             let d = &self.d;
             // One expected to end inside the drain's own wait starts all the same.
             let expected = d
@@ -6688,8 +6716,7 @@ impl CheckSlots {
                 Some(p) => p.clone(),
                 None => "here".to_string(),
             };
-            d.live
-                .begin_check(task, run, &place, crate::daemon::now_ms());
+            d.live.begin_check(number, &place, crate::daemon::now_ms());
         }
         if !queue || (pool.is_none() && uses.is_empty()) {
             return Ok(None);
@@ -6817,7 +6844,8 @@ impl CheckSlots {
 
     /// Queue for the agent's slot again, before the agent is told the result.
     fn take_agent_slot_back(&self) {
-        if self.no_agent {
+        // A replaced check queues for no slot: the newer one takes it back at its end (#3994).
+        if self.no_agent || superseded_now().is_some() {
             return;
         }
         // Already holds one (an interim turn took it while the check went on).
@@ -8529,6 +8557,29 @@ fn run_session(c: &Ctx, input: &SessionInput, dir: &Path) -> Option<Session> {
     {
         contract.restore_accepted(v["tool"].as_str().unwrap_or_default(), v["args"].clone());
     }
+    // A question is made durable in the same way (task 4257): the agent ends its turn after
+    // asking, so a daemon that restarts before recording it must still find it.
+    let asked_file = dir.join(format!("asked-r{}.json", c.run.0));
+    if let Some(card) = std::fs::read_to_string(&asked_file)
+        .ok()
+        .and_then(|t| serde_json::from_str::<Value>(&t).ok())
+    {
+        contract.restore_asked(card);
+    }
+    {
+        let (path, d) = (asked_file, c.d.clone());
+        contract.set_on_ask(Box::new(move |card| {
+            let Some(card) = card else {
+                let _ = std::fs::remove_file(&path);
+                return;
+            };
+            let tmp = path.with_extension("tmp");
+            if std::fs::write(&tmp, card.to_string()).is_ok() {
+                let _ = std::fs::rename(&tmp, &path);
+            }
+            d.crash.point("asked_persisted");
+        }));
+    }
     // The answer given to each call id of this run, so a call the agent's bridge sends again
     // after a takeover is answered the same and not applied twice (#2087).
     contract.set_replay_file(&dir.join(format!("replies-r{}.jsonl", c.run.0)));
@@ -10027,7 +10078,10 @@ fn finish_agent_inner(c: &Ctx, report: StepReport, dir: &Path) {
                     earlier = None;
                 }
             }
-            if !c.emit(EventKind::QuestionAsked { task, question: card.to_text() }) {
+            let recorded = c.emit(EventKind::QuestionAsked { task, question: card.to_text() });
+            // Recorded, or refused for good: a stored question must not return.
+            let _ = std::fs::remove_file(dir.join(format!("asked-r{}.json", c.run.0)));
+            if !recorded {
                 // Refused (a review step may not ask): the step must not stay open with no job.
                 return c.fail(format!(
                     "the agent asked the owner a question from a step that cannot ask ({:?}): {}",
