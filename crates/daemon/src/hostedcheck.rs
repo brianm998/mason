@@ -871,7 +871,9 @@ pub fn where_ran(d: &Arc<Daemon>, spec: &CheckSpec) -> String {
         rm::Executor::Node { nid, .. }
             if crate::place::wait_for(&nid) == Some(crate::place::AWAITS_APPROVAL) =>
         {
-            crate::place::waits_for_workflow_approval(spec.place.as_ref().and_then(|(t, _)| t.map(|t| t.0)))
+            crate::place::waits_for_workflow_approval(
+                spec.place.as_ref().and_then(|(t, _)| t.map(|t| t.0)),
+            )
         }
         rm::Executor::Node { name, .. } if name.is_empty() => "on a node".to_string(),
         rm::Executor::Node { nid, name } => {
@@ -1379,7 +1381,8 @@ fn node_check(
     // A landing batch's checks ask the node for the slot that built the batch (#3169).
     if spec.global {
         if let Some(b) = crate::batch_home::batch_of(&spec.id_prefix) {
-            rs.env.push(("MASON_SLOT_KEY".into(), crate::batch_home::slot_key(b)));
+            rs.env
+                .push(("MASON_SLOT_KEY".into(), crate::batch_home::slot_key(b)));
         }
     }
     // The passes the coordinator kept of this tree go with the job (#1252).
@@ -1492,7 +1495,11 @@ fn node_check(
 
 /// The units of node resource `res` held for shards beyond the check's own first one.
 fn extra_held(extra: &std::cell::RefCell<Vec<crate::sched::Lease>>, res: &str) -> usize {
-    extra.borrow().iter().map(|l| l.count_of(res) as usize).sum()
+    extra
+        .borrow()
+        .iter()
+        .map(|l| l.count_of(res) as usize)
+        .sum()
 }
 
 /// A run on node `nid`, split into one job per shard when it is the suite's own sharded command
@@ -2368,9 +2375,7 @@ fn collect_placed(
             {
                 return wait_after_pickup(d, spec, id, progress, active_grant, waiting);
             }
-            if let Some(r) =
-                remote_check(d, spec, id, progress, active_grant, None, node_failed)
-            {
+            if let Some(r) = remote_check(d, spec, id, progress, active_grant, None, node_failed) {
                 return r;
             }
             // GitHub gave the check back (it waited too long for a runner): a node with room takes it

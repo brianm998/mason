@@ -24,7 +24,8 @@ fn read(rel: &str) -> String {
 
 #[test]
 fn the_suite_runs_for_a_change_that_touches_none_of_its_files() {
-    let def = mason_definition::parse(&read(".mason/mason.toml")).unwrap_or_else(|p| panic!("{p:?}"));
+    let def =
+        mason_definition::parse(&read(".mason/mason.toml")).unwrap_or_else(|p| panic!("{p:?}"));
     let suite = def.testing.suite(SUITE).expect("the suite");
     // No build and no slot: it runs at every testing level, and a skip of all tests keeps it.
     assert!(suite.build.is_none() && suite.uses.is_empty() && suite.keep_on_skip);
@@ -45,7 +46,12 @@ fn the_suite_runs_for_a_change_that_touches_none_of_its_files() {
             "[impact] \"{glob}\" does not name {SUITE}"
         );
     }
-    for path in ["site/index.html", "LICENSE", "docs/x.md", "clients/swift/a.swift"] {
+    for path in [
+        "site/index.html",
+        "LICENSE",
+        "docs/x.md",
+        "clients/swift/a.swift",
+    ] {
         match impact.select(&[path.to_string()], &step.suites) {
             mason_testing::Selection::All => {}
             mason_testing::Selection::Some(v) => {
@@ -153,12 +159,22 @@ fn a_tree_reading_test_that_is_not_listed_is_refused_by_name() {
     let (ok, out) = scan(d);
     assert!(!ok, "{out}");
     for name in [test, script] {
-        assert!(out.contains(&format!("{name} reads the tree and is not listed")), "{out}");
+        assert!(
+            out.contains(&format!("{name} reads the tree and is not listed")),
+            "{out}"
+        );
     }
-    assert!(out.contains(&format!("| bash {script} | <what it reads> | {script}")), "{out}");
+    assert!(
+        out.contains(&format!("| bash {script} | <what it reads> | {script}")),
+        "{out}"
+    );
 
     // A row that runs the script covers it, and one that names the test covers that.
-    write(d, LIST, &format!("s9 | true {script} | crates\nwalker | true | src | {test}\n"));
+    write(
+        d,
+        LIST,
+        &format!("s9 | true {script} | crates\nwalker | true | src | {test}\n"),
+    );
     let (ok, out) = scan(d);
     assert!(ok, "{out}");
 
@@ -189,7 +205,10 @@ fn the_checks_moved_out_of_cargo_are_green_on_this_tree() {
             .expect("python3 runs");
         let text = String::from_utf8_lossy(&out.stdout);
         assert!(out.status.success(), "{text}");
-        assert!(text.contains(&format!("test repo-scan::{name} ... ok")), "{text}");
+        assert!(
+            text.contains(&format!("test repo-scan::{name} ... ok")),
+            "{text}"
+        );
     }
 }
 
@@ -209,7 +228,11 @@ fn each_moved_check_goes_red_on_the_break_it_replaces() {
     write(d, &format!("{tests}/kept.rs"), "");
     write(d, &format!("{tests}/long-windows.tsv"), "# none\n");
     write(d, "crates/daemon/src/a.rs", "fn a() {}\n");
-    write(d, "crates/landing/src/git.rs", "fn g() { Command::new(\"git\"); }\n");
+    write(
+        d,
+        "crates/landing/src/git.rs",
+        "fn g() { Command::new(\"git\"); }\n",
+    );
     let config = "pub struct DaemonConfig {\n    pub tick: Duration,\n}\n";
     write(d, "crates/daemon/src/config.rs", config);
     write(
@@ -221,7 +244,11 @@ fn each_moved_check_goes_red_on_the_break_it_replaces() {
     assert!(ok, "{out}");
 
     write(d, &format!("{tests}/extra.rs"), "");
-    write(d, "crates/daemon/src/a.rs", "fn a() { Command::new(\"git\"); }\n");
+    write(
+        d,
+        "crates/daemon/src/a.rs",
+        "fn a() { Command::new(\"git\"); }\n",
+    );
     write(
         d,
         "crates/daemon/src/config.rs",

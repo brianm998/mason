@@ -991,9 +991,7 @@ pub fn start_with(d: &Arc<Daemon>, task: TaskId, run: StepRunId, opts: Opts) -> 
     // The streak of sessions without a verdict is a pipeline fault: nothing new starts until it
     // has stood down, and the tasks wait (a "no session started" row) instead of being handed
     // off one by one (#2922).
-    if !manual
-        && crate::fallback::paused(&d.store.diagnoses(None).unwrap_or_default(), now_ms())
-    {
+    if !manual && crate::fallback::paused(&d.store.diagnoses(None).unwrap_or_default(), now_ms()) {
         return Err(
             "recovery is paused: the last sessions all ended without a verdict (see the alert)"
                 .into(),
@@ -1165,7 +1163,9 @@ fn diagnose(
     };
     // One session: its contract, the quote check, the slot, the run. Called again for the tier
     // retry of a crash, a lost host or the deadline (#2922).
-    let attempt = |spec: SessionSpec, tag: &str| -> Result<mason_adapters::runner::StepReport, Early> {
+    let attempt = |spec: SessionSpec,
+                   tag: &str|
+     -> Result<mason_adapters::runner::StepReport, Early> {
         let materials = materials.clone();
         let validator: mason_adapter_api::contract::Validator = Box::new(move |tool, args| {
             if tool != "submit_diagnosis" {
@@ -1298,8 +1298,7 @@ fn diagnose(
         let rows = d.store.recoveries(Some(task.0)).unwrap_or_default();
         if crate::fallback::next_rung(&end, &rows, failed_at) == crate::fallback::Rung::Tier {
             crate::fallback::note_tier_attempt(d, task.0, failed_at, &end);
-            let (spec2, ran2) =
-                repeat_session_spec(&text, wt, &c.project, &eff, agent.provider);
+            let (spec2, ran2) = repeat_session_spec(&text, wt, &c.project, &eff, agent.provider);
             mark.ran_on(&ran2);
             rec.ran_on(&ran2);
             match reaching(spec2, "alt") {

@@ -101,7 +101,10 @@ const LIMIT: Duration = Duration::from_secs(5);
 fn a_test_world_keeps_no_production_timer_without_a_reason() {
     let names: BTreeSet<&str> = TIMERS.iter().map(|(n, _)| *n).collect();
     for (name, reason) in PRODUCTION_ON_PURPOSE {
-        assert!(names.contains(name), "{name} is allowlisted but is not in TIMERS");
+        assert!(
+            names.contains(name),
+            "{name} is allowlisted but is not in TIMERS"
+        );
         assert!(!reason.trim().is_empty(), "{name} has no reason");
     }
     let allowed: BTreeSet<&str> = PRODUCTION_ON_PURPOSE.iter().map(|(n, _)| *n).collect();

@@ -52,7 +52,11 @@ fn run_artifacts_have_a_short_retention() {
         .skip(1)
         .map(|s| s.split("\n      - ").next().unwrap())
         .collect();
-    assert_eq!(uploads.len(), 2, "the built tests, and the results and logs");
+    assert_eq!(
+        uploads.len(),
+        2,
+        "the built tests, and the results and logs"
+    );
     for step in uploads {
         let days = if step.contains("name: mason-prebuilt") {
             "retention-days: 1"

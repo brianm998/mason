@@ -38,8 +38,16 @@ fn a_test_step_outranks_a_develop_check_of_higher_priority() {
         "check #1",
         0,
     );
-    let step = l.submit(Rank::new(false, 1, 3, 9, 2, false), gha(1), "test step #2", 1);
-    assert_eq!(Rank::new(false, 1, 0, 1, 1, false).check().class(), Class::Develop);
+    let step = l.submit(
+        Rank::new(false, 1, 3, 9, 2, false),
+        gha(1),
+        "test step #2",
+        1,
+    );
+    assert_eq!(
+        Rank::new(false, 1, 0, 1, 1, false).check().class(),
+        Class::Develop
+    );
     assert_eq!(Rank::new(false, 1, 3, 9, 2, false).class(), Class::Test);
     // The snapshot lists the waiters in the order they are granted.
     let order: Vec<u64> = l.snapshot().waiting.iter().map(|r| r.id).collect();
@@ -59,7 +67,12 @@ fn a_test_step_outranks_a_develop_check_of_higher_priority() {
 #[test]
 fn a_landing_batch_outranks_an_urgent_test_step() {
     let (mut l, others) = full_pool(1);
-    let urgent_step = l.submit(Rank::new(false, 1, 0, 1, 1, false), gha(1), "urgent step", 0);
+    let urgent_step = l.submit(
+        Rank::new(false, 1, 0, 1, 1, false),
+        gha(1),
+        "urgent step",
+        0,
+    );
     let landing = l.submit(
         Rank::new(false, 1, 3, 99, 2, false).landing(),
         gha(1),
@@ -110,7 +123,9 @@ fn maintenance_work_keeps_its_minimum_unit_and_is_never_promoted() {
         MIN,
     );
     // Promotion to the holding rank does not move maintenance work.
-    let promoted = Rank::new(false, 100, 3, 1, 50, false).maintenance().holding();
+    let promoted = Rank::new(false, 100, 3, 1, 50, false)
+        .maintenance()
+        .holding();
     assert_eq!(promoted.class(), Class::Maintenance);
     assert!(!promoted.is_debt());
     assert!(
@@ -120,7 +135,12 @@ fn maintenance_work_keeps_its_minimum_unit_and_is_never_promoted() {
     l.rerank(map, promoted);
     // With no maintenance holder, the one free unit goes to the map even though
     // a test step queued before it: the minimum is guaranteed.
-    let step_late = l.submit(Rank::new(false, 1, 0, 2, 60, false), gha(1), "late step", MIN);
+    let step_late = l.submit(
+        Rank::new(false, 1, 0, 2, 60, false),
+        gha(1),
+        "late step",
+        MIN,
+    );
     l.schedule(2 * MIN, None, None);
     assert!(l.holds(map), "maintenance keeps its minimum unit");
     assert!(!l.holds(step_late));
@@ -138,7 +158,12 @@ fn maintenance_work_keeps_its_minimum_unit_and_is_never_promoted() {
     // The minimum is configurable: with 0, maintenance has no guarantee.
     let (mut z, others) = full_pool(1);
     z.set_maintenance_min(0);
-    let m = z.submit(Rank::new(false, 1, 3, 1, 1, false).maintenance(), gha(1), "map", 0);
+    let m = z.submit(
+        Rank::new(false, 1, 3, 1, 1, false).maintenance(),
+        gha(1),
+        "map",
+        0,
+    );
     let s = z.submit(Rank::new(false, 1, 3, 2, 2, false), gha(1), "step", 0);
     z.release(others);
     z.schedule(MIN, None, None);

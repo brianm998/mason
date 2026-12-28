@@ -29,9 +29,7 @@ pub(super) fn rerun_or_back(
     let mut back = who.clone();
     back.cover.pin = Some(first.clone());
     match rerun_failing(&back, suite, cwd, failures, attempt, dev) {
-        Rerun::Infra(again) => {
-            Rerun::Infra(format!("{why}; again on {}: {again}", first.name))
-        }
+        Rerun::Infra(again) => Rerun::Infra(format!("{why}; again on {}: {again}", first.name)),
         other => other,
     }
 }
@@ -69,7 +67,11 @@ pub(super) fn take(who: &Who, suite: &str) -> Vec<String> {
     }
     v["names"]
         .as_array()
-        .map(|a| a.iter().filter_map(|n| n.as_str().map(String::from)).collect())
+        .map(|a| {
+            a.iter()
+                .filter_map(|n| n.as_str().map(String::from))
+                .collect()
+        })
         .unwrap_or_default()
 }
 
@@ -103,10 +105,7 @@ pub(super) fn no_result(
     );
     infra_run(
         &line,
-        format!(
-            "{line}\nLast output of `{suite}`:\n{}",
-            tail(output, 40)
-        ),
+        format!("{line}\nLast output of `{suite}`:\n{}", tail(output, 40)),
     )
 }
 

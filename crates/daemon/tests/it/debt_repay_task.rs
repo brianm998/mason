@@ -112,7 +112,15 @@ fn world_with(green: bool, held: bool, script: Value, nameless: bool) -> World {
 
 fn debt(w: &World, task: u64) -> u64 {
     w.d.store
-        .add_debt(task, "scratch", "suite:checks", "owed", "brian", false, task)
+        .add_debt(
+            task,
+            "scratch",
+            "suite:checks",
+            "owed",
+            "brian",
+            false,
+            task,
+        )
         .unwrap()
 }
 
@@ -162,7 +170,10 @@ fn paying_a_debt_files_one_repay_task_that_starts_at_the_test_step() {
     let t = TaskId(a["repay_task"].as_u64().expect("the repay task's id"));
     // The task names the debt, its scope and its task, and lists what must be green.
     let task = task_of(&w.d, t);
-    assert_eq!(task.title, format!("Repay debt #{debt}: suite:checks of #1"));
+    assert_eq!(
+        task.title,
+        format!("Repay debt #{debt}: suite:checks of #1")
+    );
     assert!(task.body.contains("Acceptance criteria"), "{}", task.body);
     assert!(task.body.contains("suite `checks`"), "{}", task.body);
     // The queue the debt-pay thread drains is not used.
@@ -182,7 +193,11 @@ fn a_green_repay_run_pays_the_debt_and_closes_with_no_change() {
     assert_eq!(task_of(&w.d, t).landed, Some(LandedOutcome::ClosedNoChange));
     let row = w.d.store.debt(debt).unwrap().unwrap();
     assert_eq!(row.status, "paid");
-    assert!(row.how.contains(&format!("repay task #{}", t.0)), "{}", row.how);
+    assert!(
+        row.how.contains(&format!("repay task #{}", t.0)),
+        "{}",
+        row.how
+    );
     // Nothing was merged: the base still has no commit from the task.
     let log = sh(&w.s.origin, &["log", "--format=%s", "main"]);
     assert!(!log.contains("repay"), "{log}");
@@ -250,7 +265,12 @@ fn a_second_pay_request_names_the_open_repay_task() {
     assert_ne!(b["repay_task"], json!(t), "{b}");
     std::fs::write(&w.hold, "go").unwrap();
     wait_state(&w.d, TaskId(t), State::Landed, 120);
-    wait_state(&w.d, TaskId(b["repay_task"].as_u64().unwrap()), State::Landed, 120);
+    wait_state(
+        &w.d,
+        TaskId(b["repay_task"].as_u64().unwrap()),
+        State::Landed,
+        120,
+    );
     // Paid: a further request says so and files nothing.
     let done = pay(&w.d, one);
     assert_eq!(done["paid"], json!(true), "{done}");

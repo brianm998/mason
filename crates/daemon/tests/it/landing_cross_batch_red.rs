@@ -21,7 +21,11 @@ fn first_batch() -> (Fx, Sighting) {
         let _ = out.send(all.clone());
     });
     let all = seen.recv().unwrap();
-    assert_eq!(all.len(), 1, "the first batch keeps its reproduced red: {all:?}");
+    assert_eq!(
+        all.len(),
+        1,
+        "the first batch keeps its reproduced red: {all:?}"
+    );
     let left = all[0].clone();
     assert!(f.w.d.store.ledger().unwrap().is_empty());
     (f, left)
@@ -37,9 +41,11 @@ fn second_tasks(f: &Fx) -> (TaskId, TaskId) {
 /// The second batch must search for its own cause: `three` goes back and nothing is ledgered.
 fn does_not_count(f: &Fx) {
     let (three, four) = second_tasks(f);
-    wait_for("the good one to land and the bad one to go back", 240, || {
-        f.w.landed(four) && f.w.sent_back(three).is_some()
-    });
+    wait_for(
+        "the good one to land and the bad one to go back",
+        240,
+        || f.w.landed(four) && f.w.sent_back(three).is_some(),
+    );
     assert!(f.w.d.store.ledger().unwrap().is_empty());
     assert_eq!(f.fix_tasks(), 0);
 }
@@ -51,15 +57,14 @@ fn the_same_red_in_two_disjoint_batches_is_ledgered_as_base_red() {
     wait_for("the second batch to land", 240, || {
         f.w.landed(three) && f.w.landed(four)
     });
-    let row = f
-        .w
-        .d
-        .store
-        .ledger()
-        .unwrap()
-        .into_iter()
-        .find(|r| r.suite == "integration" && r.test == "known_red")
-        .expect("a ledger entry");
+    let row =
+        f.w.d
+            .store
+            .ledger()
+            .unwrap()
+            .into_iter()
+            .find(|r| r.suite == "integration" && r.test == "known_red")
+            .expect("a ledger entry");
     assert_eq!(row.source, "base");
     assert_eq!(row.first_base, first.base, "the older base: {row:?}");
     assert!(row.fix_task.is_some(), "{row:?}");
@@ -70,7 +75,9 @@ fn the_same_red_in_two_disjoint_batches_is_ledgered_as_base_red() {
     let reported = f.reported();
     assert_eq!(reported.len(), 2, "{reported:?}");
     assert!(
-        reported.iter().all(|r| r == &("red".into(), "excused".into())),
+        reported
+            .iter()
+            .all(|r| r == &("red".into(), "excused".into())),
         "{reported:?}"
     );
 }
@@ -96,7 +103,8 @@ fn a_different_first_error_does_not_count() {
         first.batch
     );
     wait_for("the batch note to say so", 240, || {
-        f.w.d.store
+        f.w.d
+            .store
             .batches(Some("scratch"), 10)
             .unwrap()
             .iter()

@@ -24,7 +24,9 @@ pub enum Origin {
     },
     /// The base branch's file was refused (or not read yet) at startup: the last good project
     /// definition the store pinned, which is not the built-in one.
-    LastGood { hash: String },
+    LastGood {
+        hash: String,
+    },
 }
 
 impl Origin {
@@ -35,7 +37,10 @@ impl Origin {
                 format!("base branch at {}", &commit[..commit.len().min(10)])
             }
             Origin::LastGood { hash } => {
-                format!("last good project definition {}", &hash[..hash.len().min(12)])
+                format!(
+                    "last good project definition {}",
+                    &hash[..hash.len().min(12)]
+                )
             }
         }
     }
@@ -121,8 +126,8 @@ pub(crate) fn check_text(
     caps: &mason_definition::Capabilities,
     what: &str,
 ) -> Result<Definition, Vec<String>> {
-    let def = parse_with(text, Plugins::Named(&caps.plugin_names()))
-        .map_err(|e| describe(what, &e))?;
+    let def =
+        parse_with(text, Plugins::Named(&caps.plugin_names())).map_err(|e| describe(what, &e))?;
     let problems = validate(&def, caps);
     if !problems.is_empty() {
         return Err(describe(what, &problems));
@@ -654,7 +659,10 @@ mod tests {
 
         // Nothing pinned, or the built-in itself pinned: the built-in, labelled as such.
         let (def, origin) = startup_fallback(None);
-        assert_eq!((def.hash.clone(), origin.label()), (builtin().hash.clone(), "built-in".into()));
+        assert_eq!(
+            (def.hash.clone(), origin.label()),
+            (builtin().hash.clone(), "built-in".into())
+        );
         let (_, origin) = startup_fallback(Some(builtin()));
         assert_eq!(origin, Origin::Builtin);
     }

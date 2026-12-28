@@ -159,9 +159,12 @@ fn new_base(w: &W, msg: &str, change: &dyn Fn(&Path)) -> String {
 
 /// A base commit with the files of `tree`, on top of the base branch as it is now.
 fn base_of_tree(w: &W, tree: &str) -> String {
-    sh(&w.s.repo, &["commit-tree", tree, "-p", "origin/main", "-m", "side"])
-        .trim()
-        .to_string()
+    sh(
+        &w.s.repo,
+        &["commit-tree", tree, "-p", "origin/main", "-m", "side"],
+    )
+    .trim()
+    .to_string()
 }
 
 /// Record that a run of `scripts` listed the whole of it green on `commit`'s tree, as a run of
@@ -337,7 +340,9 @@ echo "1..1"
     let lift = || {
         let base = base_of_tree(&w, tree.trim());
         spawn_lift(&w.d, pid(&w.d), &base);
-        wait_for("the lift run to be over", 300, || !retesting(&w.d, pid(&w.d)));
+        wait_for("the lift run to be over", 300, || {
+            !retesting(&w.d, pid(&w.d))
+        });
     };
     says.set("post", "1..1\nok 1 - s1336\n");
     lift();
@@ -366,7 +371,9 @@ fn held_again_on_a_tree_already_run(earlier_green: bool) {
     let lift = || {
         let base = base_of_tree(&w, tree.trim());
         spawn_lift(&w.d, pid(&w.d), &base);
-        wait_for("the lift run to be over", 300, || !retesting(&w.d, pid(&w.d)));
+        wait_for("the lift run to be over", 300, || {
+            !retesting(&w.d, pid(&w.d))
+        });
     };
     says.unset("red.s183");
     says.unset("red.s2");

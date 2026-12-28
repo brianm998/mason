@@ -134,13 +134,21 @@ fn route_label(method: &Method, route: Option<&MatchedPath>) -> &'static str {
 }
 
 /// Route middleware: label a handler by its route pattern. For `route_layer`.
-pub(crate) async fn label_route(State(d): State<Arc<Daemon>>, req: Request, next: Next) -> Response {
+pub(crate) async fn label_route(
+    State(d): State<Arc<Daemon>>,
+    req: Request,
+    next: Next,
+) -> Response {
     let label = route_label(req.method(), req.extensions().get::<MatchedPath>());
     labelled(d, label, next.run(req)).await
 }
 
 /// Outermost middleware of a listener: names a stall in its guards and other layers. A slow
 /// handler is named by its route instead.
-pub(crate) async fn label_request(State(d): State<Arc<Daemon>>, req: Request, next: Next) -> Response {
+pub(crate) async fn label_request(
+    State(d): State<Arc<Daemon>>,
+    req: Request,
+    next: Next,
+) -> Response {
     labelled(d, "http-layers", next.run(req)).await
 }

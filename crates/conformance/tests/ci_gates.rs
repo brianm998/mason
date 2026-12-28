@@ -4,11 +4,23 @@
 //! unformatted code landed on develop until this test existed), and `ci.yml` keeps the
 //! rules that stop it using up the account's macOS runners (decision 0204).
 
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 use std::process::Command;
 
 fn root() -> PathBuf {
     PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("../..")
+}
+
+/// `scripts/check-fmt.sh` run on the repository at `dir`.
+#[cfg(unix)]
+fn check_fmt(dir: &Path) -> std::process::Output {
+    Command::new("bash")
+        .arg(root().join("scripts/check-fmt.sh"))
+        .current_dir(dir)
+        .env_remove("GIT_DIR")
+        .env_remove("GIT_WORK_TREE")
+        .output()
+        .expect("check-fmt.sh runs")
 }
 
 #[test]
@@ -23,6 +35,36 @@ fn workspace_is_fmt_clean() {
         "run `cargo fmt --all`:\n{}",
         String::from_utf8_lossy(&out.stdout)
     );
+}
+
+#[cfg(unix)]
+#[test]
+fn a_file_only_a_macro_names_is_checked() {
+    let tmp = tempfile::tempdir().unwrap();
+    let dir: &Path = tmp.path();
+    let write = |name: &str, text: &str| std::fs::write(dir.join(name), text).unwrap();
+    write("Cargo.toml", "[workspace.package]\nedition = \"2021\"\n");
+    // As in the daemon: the `mod` line is inside a macro, so rustfmt does not follow it.
+    write(
+        "lib.rs",
+        "macro_rules! mods {\n    () => {\n        mod hidden;\n    };\n}\nmods!();\n",
+    );
+    write("hidden.rs", "pub fn  f( ) {}\n");
+    for args in [["init", "-q"], ["add", "."]] {
+        let out = Command::new("git")
+            .args(args)
+            .current_dir(dir)
+            .env_remove("GIT_DIR")
+            .env_remove("GIT_WORK_TREE")
+            .output()
+            .expect("git runs");
+        assert!(out.status.success(), "{out:?}");
+    }
+    let out = check_fmt(dir);
+    let text = String::from_utf8_lossy(&out.stdout);
+    assert_eq!(out.status.code(), Some(1), "{out:?}");
+    assert!(text.contains("hidden.rs"), "{out:?}");
+    assert!(!text.contains("lib.rs"), "{out:?}");
 }
 
 fn ci() -> String {

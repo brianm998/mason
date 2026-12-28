@@ -68,7 +68,10 @@ pub struct BranchRun {
 /// only because a newer dispatch started (`timed_out` says whether a cancelled run was cut off
 /// at its time limit, which is a failure). Push runs are never read here.
 pub fn read_full(runs: &[BranchRun], timed_out: &dyn Fn(&BranchRun) -> bool) -> Option<FullRun> {
-    let mut full: Vec<&BranchRun> = runs.iter().filter(|r| r.event == "workflow_dispatch").collect();
+    let mut full: Vec<&BranchRun> = runs
+        .iter()
+        .filter(|r| r.event == "workflow_dispatch")
+        .collect();
     full.sort_by_key(|r| std::cmp::Reverse(r.created_ms));
     let mut running = false;
     for (i, r) in full.iter().enumerate() {
@@ -304,7 +307,10 @@ mod tests {
             b("workflow_dispatch", "d1", 10, Some("failure")),
         ];
         let full = read_full(&runs, &|_| false).unwrap();
-        assert_eq!((full.state.as_str(), full.sha.as_str(), full.behind), ("red", "d1", 2));
+        assert_eq!(
+            (full.state.as_str(), full.sha.as_str(), full.behind),
+            ("red", "d1", 2)
+        );
         assert_eq!(with_full(r, Some(full)).state, "red");
     }
 
@@ -366,7 +372,10 @@ mod tests {
     fn no_runs_is_unknown_and_no_ci_is_none() {
         assert_eq!(f(&[], &BTreeMap::new()).state, "unknown");
         let n = present(false, None, 1000, 20);
-        assert_eq!((n.state.as_str(), n.line.as_str()), ("none", "No CI configured"));
+        assert_eq!(
+            (n.state.as_str(), n.line.as_str()),
+            ("none", "No CI configured")
+        );
         assert_eq!(present(true, None, 1000, 20).state, "unknown");
     }
 

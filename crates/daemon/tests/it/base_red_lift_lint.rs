@@ -8,9 +8,8 @@ use crate::support::*;
 use mason_adapters::github::{ActionsJob, ActionsRun};
 use mason_core::*;
 use mason_daemon::base_red_lift::{
-    lift_base_red, lift_base_red_with, parse_trailer_suites, retesting, spawn_fix_gone,
-    spawn_lift, spawn_lift_probed, spawn_suite_lift, with_trailer, with_trailer_suites, Asked,
-    SuiteProbe,
+    lift_base_red, lift_base_red_with, parse_trailer_suites, retesting, spawn_fix_gone, spawn_lift,
+    spawn_lift_probed, spawn_suite_lift, with_trailer, with_trailer_suites, Asked, SuiteProbe,
 };
 use mason_daemon::ci_watch::Source;
 use mason_daemon::Daemon;
@@ -101,7 +100,14 @@ fn moved(s: &Scratch) -> (String, String) {
     let old = tip_of(&s.repo, "origin/main").trim().to_string();
     let new = sh(
         &s.repo,
-        &["commit-tree", "origin/main^{tree}", "-p", &old, "-m", "moved"],
+        &[
+            "commit-tree",
+            "origin/main^{tree}",
+            "-p",
+            &old,
+            "-m",
+            "moved",
+        ],
     );
     (old, new.trim().to_string())
 }
@@ -114,9 +120,17 @@ fn freeze(d: &Arc<Daemon>, reason: &str) {
 fn a_lint_only_freeze_lifts_when_lint_is_green_on_a_newer_base() {
     let (s, d, pid) = start();
     let (old, new) = moved(&s);
-    let reason = with_trailer_suites("after batch #1 found the base red", &old, &[], &["lint".into()]);
+    let reason = with_trailer_suites(
+        "after batch #1 found the base red",
+        &old,
+        &[],
+        &["lint".into()],
+    );
     let (sha, globs, suites) = parse_trailer_suites(&reason).unwrap();
-    assert_eq!((sha.as_str(), globs.len(), suites), (old.as_str(), 0, vec!["lint".to_string()]));
+    assert_eq!(
+        (sha.as_str(), globs.len(), suites),
+        (old.as_str(), 0, vec!["lint".to_string()])
+    );
     freeze(&d, &reason);
     let probe = Probe::new(true);
     // The base has not moved: nothing runs, nothing lifts.
@@ -124,8 +138,14 @@ fn a_lint_only_freeze_lifts_when_lint_is_green_on_a_newer_base() {
     assert!(probe.asked.borrow().is_empty());
     assert_eq!(d.store.freezes().unwrap().len(), 1);
     let note = lift_base_red_with(&d, pid, &NoCi, &new, &probe).expect("lifted");
-    assert!(note.contains(&new) && note.contains(&old) && note.contains("lint"), "{note}");
-    assert_eq!(probe.asked.borrow().as_slice(), [(vec!["lint".to_string()], new.clone())]);
+    assert!(
+        note.contains(&new) && note.contains(&old) && note.contains("lint"),
+        "{note}"
+    );
+    assert_eq!(
+        probe.asked.borrow().as_slice(),
+        [(vec!["lint".to_string()], new.clone())]
+    );
     assert!(d.store.freezes().unwrap().is_empty());
 }
 
@@ -133,7 +153,12 @@ fn a_lint_only_freeze_lifts_when_lint_is_green_on_a_newer_base() {
 fn a_lint_freeze_stays_while_lint_is_red_on_the_new_base() {
     let (s, d, pid) = start();
     let (old, new) = moved(&s);
-    let reason = with_trailer_suites("after batch #1 found the base red", &old, &[], &["lint".into()]);
+    let reason = with_trailer_suites(
+        "after batch #1 found the base red",
+        &old,
+        &[],
+        &["lint".into()],
+    );
     freeze(&d, &reason);
     let probe = Probe::new(false);
     assert!(lift_base_red_with(&d, pid, &NoCi, &new, &probe).is_none());
@@ -145,7 +170,11 @@ fn a_lint_freeze_stays_while_lint_is_red_on_the_new_base() {
 fn a_freeze_with_ci_jobs_still_lifts_by_ci() {
     let (s, d, pid) = start();
     let (old, new) = moved(&s);
-    let reason = with_trailer("after batch #1 found the base red", &old, &["windows".into()]);
+    let reason = with_trailer(
+        "after batch #1 found the base red",
+        &old,
+        &["windows".into()],
+    );
     freeze(&d, &reason);
     // No probe is consulted for a freeze with no suites.
     let probe = Probe::new(false);
@@ -234,7 +263,9 @@ fn frozen_and_moved(s: &Scratch, d: &Arc<Daemon>, fix: Option<u64>) -> Moved {
     let push = |name: &str| {
         s.push_files(&[(name, "1")], "move the base");
         sh(&s.repo, &["fetch", "-q", "origin"]);
-        sh(&s.repo, &["rev-parse", "origin/main"]).trim().to_string()
+        sh(&s.repo, &["rev-parse", "origin/main"])
+            .trim()
+            .to_string()
     };
     Moved {
         past: push("moved.txt"),
@@ -393,10 +424,14 @@ impl Noted {
             ],
         );
         let pid = w.d.project_id_by_name("scratch").unwrap();
-        let tip = sh(&w.s.repo, &["rev-parse", "origin/main"]).trim().to_string();
+        let tip = sh(&w.s.repo, &["rev-parse", "origin/main"])
+            .trim()
+            .to_string();
         sh(&w.s.repo, &["checkout", "-q", "--detach"]);
         sh(&w.s.repo, &["branch", "-q", "-D", "main"]);
-        let red = sh(&w.s.repo, &["rev-parse", "origin/main^"]).trim().to_string();
+        let red = sh(&w.s.repo, &["rev-parse", "origin/main^"])
+            .trim()
+            .to_string();
         let n = Noted {
             w,
             dir,
@@ -451,7 +486,14 @@ fn a_freeze_renewed_during_a_retest_is_retested_after_it() {
     // How often one retest runs the command (a red is run again), on a commit of the same tree.
     let side = sh(
         &n.w.s.repo,
-        &["commit-tree", "origin/main^{tree}", "-p", &n.tip, "-m", "side"],
+        &[
+            "commit-tree",
+            "origin/main^{tree}",
+            "-p",
+            &n.tip,
+            "-m",
+            "side",
+        ],
     );
     spawn_lift(&n.w.d, n.pid, side.trim());
     idle(&n.w.d, n.pid);
