@@ -682,20 +682,22 @@ fn a_failed_build_whose_log_cannot_be_read_still_names_the_job() {
 }
 
 /// Task 4334, the shape of djukebox build 0.1.0-19: GitHub lists the runnerless job first.
-fn a_compile_behind_a_missing_runner(error: &str) -> RunFailures {
+/// The rig waits for no runner: these tests are about the reason, not about reruns.
+fn a_compile_behind_a_missing_runner(rig: &mut Rig, error: &str) {
+    rig.train.runner_wait.max_minutes = 0;
+    rig.fake.script(Scenario::FailedBeforeUpload);
     let jobs = [("macOS App", Some(NEVER_GOT_A_RUNNER)), ("Store", None)];
     let mut f = failed_jobs(1, &jobs);
     f.runs[0].failed[1].step = Some("Archive".into());
     f.runs[0].failed[1].error = Some(error.into());
-    f
+    rig.fake.set_failures(f);
 }
 
 #[test]
 fn the_reason_gives_the_real_failure_and_its_error_before_a_missing_runner() {
-    let rig = Rig::new();
-    rig.fake.script(Scenario::FailedBeforeUpload);
+    let mut rig = Rig::new();
     let error = "Missing secrets: MAC_APP_PROFILE_BASE64\nand; more";
-    rig.fake.set_failures(a_compile_behind_a_missing_runner(error));
+    a_compile_behind_a_missing_runner(&mut rig, error);
     rig.runner.start(&rig.job()).unwrap();
     assert_eq!(
         build_reason(&rig),
@@ -712,11 +714,10 @@ fn the_reason_gives_the_real_failure_and_its_error_before_a_missing_runner() {
 
 #[test]
 fn a_secret_in_a_job_error_is_redacted() {
-    let rig = Rig::new();
-    rig.fake.script(Scenario::FailedBeforeUpload);
+    let mut rig = Rig::new();
     let token = ["gh", "p_", &"a1".repeat(20)].concat();
     let error = format!("bad token {token} {}", "x ".repeat(300));
-    rig.fake.set_failures(a_compile_behind_a_missing_runner(&error));
+    a_compile_behind_a_missing_runner(&mut rig, &error);
     rig.runner.start(&rig.job()).unwrap();
     let reason = build_reason(&rig);
     assert!(
