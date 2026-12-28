@@ -91,11 +91,15 @@ fn setup(self_extra: &str, client_extra: &str, host: bool) -> P {
 }
 
 fn emit_task(d: &Arc<Daemon>, project: &str, title: &str) -> TaskId {
+    emit_task_with(d, project, title, "x")
+}
+
+fn emit_task_with(d: &Arc<Daemon>, project: &str, title: &str, body: &str) -> TaskId {
     let a = d
         .emit(EventKind::TaskFiled {
             project: pid(d, project),
             title: title.into(),
-            body: "x".into(),
+            body: body.into(),
             priority: Priority::Normal,
             trust: TrustSource::Owner,
             explored: true,
@@ -175,6 +179,35 @@ fn duplicates_and_evidence_free_proposals_are_refused_and_file_nothing() {
         assert!(e.contains("evidence"), "{bad:?}: {e}");
     }
     assert_eq!(task_count(d), n, "nothing was filed by a refusal");
+}
+
+#[test]
+fn a_filing_that_quotes_an_open_tasks_compile_error_is_its_duplicate() {
+    let p = setup("", "", false);
+    let (d, c) = (&p.w.d, pid(&p.w.d, CLIENT));
+    // The CI watch's ticket: no proposal row, and a title that shares few words.
+    let open = emit_task_with(
+        d,
+        CLIENT,
+        "CLI Build/Linux red on develop: compile error in Pay.swift",
+        "Failing: `error: app/Pay.swift: 'weak' must not be applied to non-class-bound \
+         'any DispatchSourceTimer'; consider adding a class bound`",
+    );
+    let n = task_count(d);
+    let ev = "Pay.swift:995:35: error: 'weak' must not be applied to non-class-bound \
+              'any DispatchSourceTimer'";
+    for blocks in [false, true] {
+        let e = proposals::file(
+            d,
+            &filing(p.client, c, "develop does not build on a runner", ev, blocks),
+        )
+        .unwrap_err();
+        assert!(e.contains(&format!("duplicate of #{}", open.0)), "{e}");
+    }
+    assert_eq!(task_count(d), n, "nothing was filed by a refusal");
+    // Another error in the same file is another defect.
+    let ev = "Pay.swift:12:1: error: cannot find type 'Card' in scope";
+    proposals::file(d, &filing(p.client, c, "card type is missing", ev, false)).unwrap();
 }
 
 #[test]

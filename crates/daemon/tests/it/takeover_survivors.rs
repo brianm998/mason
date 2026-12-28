@@ -10,8 +10,8 @@ use mason_daemon::update::run_survives;
 #[test]
 fn a_github_check_and_a_node_suite_are_not_waited_for() {
     let live = Live::default();
-    live.enter_check(1, 1, "unit", 0);
-    live.begin_check(1, 1, "GitHub", 10);
+    live.enter_check(1, 1, 1, "unit", 0);
+    live.begin_check(1, "GitHub", 10);
     live.begin_suite(2, 1, "unit", "marmot", 10);
     let running = live.running();
     assert_eq!(running.len(), 2);
