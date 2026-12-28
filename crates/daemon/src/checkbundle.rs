@@ -108,8 +108,7 @@ pub fn parse_results(output: &str) -> Vec<MemberResult> {
     output
         .lines()
         .filter_map(|l| {
-            // MASON_BUNDLE_EXIT is the marker line `script` writes and this reads back, not a
-            // setting: both sides are this file, so there is nothing to configure.
+            // The marker line `script` prints after each check with its exit code: output, not a setting.
             let rest = l.strip_prefix("MASON_BUNDLE_EXIT ")?;
             let (suite, code) = rest.rsplit_once(' ')?;
             let exit: i32 = code.trim().parse().ok()?;
