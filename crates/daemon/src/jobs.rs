@@ -1237,12 +1237,7 @@ fn wait_while_paused(c: &Ctx) -> Result<(), ()> {
     while let Some(p) = paused(&c.d, &c.project.id, what) {
         if !announced {
             announced = true;
-            let scope = if p.project.is_empty() {
-                "everything"
-            } else {
-                &p.project
-            };
-            let on = format!("paused by {} ({} for {scope})", p.owner, p.mode);
+            let on = crate::attention::pause_words(&p);
             if !c.emit(EventKind::WaitStarted {
                 task: c.task,
                 on,
@@ -8117,6 +8112,10 @@ fn agent_job(c: &Ctx) {
     } else {
         prompt
     };
+    let prompt = match crate::agentrun::prompt_block(&c.def.agent_runs) {
+        Some(b) if kind == StepKind::Develop => format!("{prompt}\n\n{b}"),
+        _ => prompt,
+    };
 
     // The numbers MASON reserved for this task (a task claimed before numbers existed gets
     // them now), stated as facts in every explore and develop prompt. A review is told the
@@ -8617,6 +8616,21 @@ fn run_session(c: &Ctx, input: &SessionInput, dir: &Path) -> Option<Session> {
     }
     // CI logs and artifacts, fetched by MASON into the task's folder (task 1466).
     crate::cifiles::attach(&contract, &c.project, c.task_dir());
+    // The listed workflows a develop agent may start on its branch (task 4303).
+    if kind == StepKind::Develop && !review_task && !c.alt {
+        crate::agentrun::attach(
+            &contract,
+            crate::agentrun::Request {
+                d: c.d.clone(),
+                project: c.project.clone(),
+                listed: c.def.agent_runs.clone(),
+                task: c.task.0,
+                run: c.run.0,
+                trust: c.trust,
+                wt: c.wt.clone(),
+            },
+        );
+    }
     // MASON's own state, for the read-only kinds that have no Bash (task 1495).
     crate::statetools::attach_in(&contract, &c.d, &c.wt);
     // After `attach_in`, which sets the same steps hook without a task and would replace this one:
@@ -9040,6 +9054,10 @@ fn run_session(c: &Ctx, input: &SessionInput, dir: &Path) -> Option<Session> {
             }
             if !c.alt {
                 crate::takeover_cost::recovered(&c.d, c.task.0, c.run.0, socket_up_ms);
+            }
+            // The turn that ended to wait for a workflow run is found again as that wait.
+            if !c.alt && crate::agentrun::waiting(&c.d, c.task.0, c.run.0) {
+                contract.restore_suspended(mason_adapter_api::contract::WORKFLOW_WAIT);
             }
             runner.adopt(h, spec.clone(), &contract)
         }
@@ -9614,6 +9632,8 @@ fn settle_all(
     let mut brief: Option<String> = None;
     // What a lost session's commands were waiting on, for the note that continues it.
     let mut queued_note: Option<String> = None;
+    // What a workflow run the session ended its turn on came to (task 4303).
+    let mut workflow_note: Option<String> = None;
     loop {
         // Stopped at the task's budget (task 2416): the loss is the stop's, not a failure to
         // restart from.
@@ -9648,6 +9668,40 @@ fn settle_all(
                     + &git::run(&c.wt, &["status", "--short"]).unwrap_or_default();
                 brief = Some(crate::longwait::brief(&spec.prompt, &changed, &done));
                 true
+            }
+            // The agent started a listed workflow and ended its turn (task 4303): wait for
+            // the run without a session or a slot, then resume with what it came to.
+            StepEnd::Suspended { check_id }
+                if check_id == mason_adapter_api::contract::WORKFLOW_WAIT =>
+            {
+                c.release_lease();
+                c.emit(EventKind::WaitStarted {
+                    task: c.task,
+                    on: "a workflow run the agent started".into(),
+                    class: Some("ci".into()),
+                });
+                let began = Instant::now();
+                let note = crate::agentrun::await_result(
+                    &c.d,
+                    &c.project,
+                    c.task.0,
+                    &c.task_dir(),
+                    &c.wt,
+                    &|| still_open(c),
+                )?;
+                spec.deadline_extra.add_remote(began.elapsed());
+                c.emit(EventKind::WaitEnded { task: c.task });
+                if get_lease(c).is_err() {
+                    return None;
+                }
+                crate::agentrun::delivered(&c.d, c.task.0);
+                if report.session_id.is_none() {
+                    brief = Some(format!("{}\n\n{note}", spec.prompt));
+                    true
+                } else {
+                    workflow_note = Some(note);
+                    false
+                }
             }
             StepEnd::Failed(FailReason::HostLost { detail }) => {
                 let lost = mason_adapters::hosted::lost_invocations(&root, &base);
@@ -9811,7 +9865,9 @@ fn settle_all(
             resumed = false;
         } else {
             rec.write(c, "resume", spec);
-            let note = if std::mem::take(&mut api_lost) {
+            let note = if let Some(n) = workflow_note.take() {
+                n
+            } else if std::mem::take(&mut api_lost) {
                 "The network was down and your last request could not reach the API. Nothing you \
                  committed is gone. Continue the step where you were, and finish it."
                     .to_string()

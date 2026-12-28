@@ -258,13 +258,22 @@ fn world_starvation(mut cases: Vec<Case>, text: &str) -> (Vec<Case>, Vec<Starved
         *c = Case::skip(c.name.clone());
     }
     cases.extend(culprits.into_iter().map(|n| {
-        Case::fail(
-            format!("world_slot_hung::{n}"),
-            format!(
-                "`{n}` held a test world past every other test's patience (it hung), so \
-                 other tests starved waiting for a world"
-            ),
-        )
+        let mut why = format!(
+            "`{n}` held a test world past every other test's patience (it hung), so \
+             other tests starved waiting for a world"
+        );
+        // What the watchdog saw as it killed it: after the first line, which is compared.
+        for l in text
+            .lines()
+            .filter_map(|l| l.trim().strip_prefix("mason-world-hung-detail "))
+            .filter_map(|r| r.split_once(' '))
+            .filter(|(test, _)| *test == n)
+            .take(12)
+        {
+            why.push('\n');
+            why.push_str(l.1);
+        }
+        Case::fail(format!("world_slot_hung::{n}"), why)
     }));
     (cases, starved)
 }
@@ -1013,6 +1022,16 @@ mod report_time {
 
     #[test]
     fn a_world_hung_line_is_one_failed_test_however_many_starved() {
+        // What the watchdog saw goes into the hang's failure, under its first line.
+        let seen = "mason-world-hung 600000 a::b killed after 600 s\n\
+                    mason-world-hung-detail a::b waiting for: the host to be stopped\n\
+                    mason-world-hung-detail other::t not in a wait\n";
+        let r = parse(ParserKind::Regex, seen, &suite()).unwrap();
+        let Status::Fail(why) = &r.cases[0].status else {
+            panic!("{:?}", r.cases)
+        };
+        let lines: Vec<&str> = why.lines().collect();
+        assert_eq!(lines[1..], ["waiting for: the host to be stopped"]);
         let mut log = String::from("mason-world-hung 600000 a::b killed after 600 s\n");
         for i in 0..50 {
             log += &format!(

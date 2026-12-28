@@ -567,6 +567,30 @@ fn stage_for(k: StepType) -> &'static str {
     }
 }
 
+/// `[ci.agent_runs]` (task 4303): each entry is a workflow file name, never a path or a ref,
+/// that MASON can put in the dispatch address. The list is read from the base branch's
+/// definition only; no override or overlay key can name it.
+fn agent_runs_rules(def: &Definition, p: &mut Vec<Problem>) {
+    for (file, run) in &def.agent_runs {
+        let at = format!("ci.agent_runs.{file}");
+        let plain = file
+            .bytes()
+            .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'.' | b'_' | b'-'));
+        if !plain || file.starts_with('.') || !(file.ends_with(".yml") || file.ends_with(".yaml")) {
+            p.push(Problem::new(
+                &at,
+                "name a workflow file in .github/workflows/, like `release.yml`",
+            ));
+        }
+        if run.max_per_task == 0 {
+            p.push(Problem::new(
+                format!("{at}.max_per_task"),
+                "1 or more; remove the entry to allow none",
+            ));
+        }
+    }
+}
+
 pub fn validate(def: &Definition, caps: &Capabilities) -> Vec<Problem> {
     let mut p: Vec<Problem> = vec![];
     if def.schema != 1 {
@@ -617,6 +641,7 @@ pub fn validate(def: &Definition, caps: &Capabilities) -> Vec<Problem> {
     }
 
     validate_testing(def, &mut p);
+    agent_runs_rules(def, &mut p);
 
     let names: BTreeSet<&str> = def.steps.iter().map(|s| s.name.as_str()).collect();
     let max_rounds_ok = |s: &Step| s.max_rounds.is_some();
