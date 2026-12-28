@@ -305,6 +305,8 @@ pub fn telling(error: &str) -> Option<String> {
         "build failed",
         "test result:",
         "exit status",
+        "process completed with exit code",
+        "operation was canceled",
         "thread 'main' panicked",
         "thread '<unnamed>' panicked",
     ];
@@ -710,6 +712,7 @@ mod tests {
         for e in [
             "",
             "cargo-workspace failed",
+            "##[error]Process completed with exit code 101.",
             "test a::b fails",
             "assertion `left == right` failed",
             "error: could not compile `x` (lib) due to 1 previous error",

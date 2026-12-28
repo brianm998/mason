@@ -2046,7 +2046,8 @@ fn file_task(
         return Ok(Some(t));
     }
     let (heading, tail) = failure_text(src, f.at.job);
-    let first = if f.signatures.is_empty() {
+    // A raw log tail's first line is too often the runner's own: only an error excerpt tells.
+    let first = if f.signatures.is_empty() && heading.starts_with("Error lines") {
         crate::base_fix_once::first_error(std::slice::from_ref(&tail))
     } else {
         compile.to_string()
