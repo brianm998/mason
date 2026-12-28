@@ -44,7 +44,12 @@ fn marked(d: &Arc<mason_daemon::Daemon>) -> Vec<Task> {
     v
 }
 
-fn red(d: &Arc<mason_daemon::Daemon>, step: &str, base: &str, tests: &[&str]) -> Vec<(String, Option<Fix>)> {
+fn red(
+    d: &Arc<mason_daemon::Daemon>,
+    step: &str,
+    base: &str,
+    tests: &[&str],
+) -> Vec<(String, Option<Fix>)> {
     let pid = d.project_id_by_name("scratch").unwrap();
     let seen = Seen {
         project: pid,
@@ -67,10 +72,18 @@ fn a_base_check_red_files_one_marked_task_that_names_its_test() {
     let base = "d2223816aeffff";
     let out = red(&d, "exit-scripts", base, &["s02"]);
     let tasks = marked(&d);
-    assert_eq!(tasks.len(), 1, "{:?}", tasks.iter().map(|t| &t.title).collect::<Vec<_>>());
+    assert_eq!(
+        tasks.len(),
+        1,
+        "{:?}",
+        tasks.iter().map(|t| &t.title).collect::<Vec<_>>()
+    );
     let t = &tasks[0];
     assert!(redfix::is_red_fix(t));
-    assert_eq!(redfix::signature_of(&t.body), Some("exit-scripts@d2223816ae"));
+    assert_eq!(
+        redfix::signature_of(&t.body),
+        Some("exit-scripts@d2223816ae")
+    );
     assert!(t.body.contains("\n- `s02`\n"), "s02 listed: {}", t.body);
     assert!(out.iter().all(|(_, f)| *f == Some(Fix::Task(t.id.0))));
     // The same test red again at the base is named by that task: nothing new is filed.
@@ -85,9 +98,27 @@ fn a_base_check_red_files_one_marked_task_that_names_its_test() {
 fn the_base_fix_filer_marks_its_task_and_joins_the_same_red() {
     let (_s, d) = start();
     let pid = d.project_id_by_name("scratch").unwrap();
-    let a = file_or_join(&d, pid, "lint", "first error", "aaaaaaaaaaaaaa", 1, "batch #1", "body");
+    let a = file_or_join(
+        &d,
+        pid,
+        "lint",
+        "first error",
+        "aaaaaaaaaaaaaa",
+        1,
+        "batch #1",
+        "body",
+    );
     // The same check and first error, met by another batch, is the same red.
-    let b = file_or_join(&d, pid, "lint", "first error", "aaaaaaaaaaaaaa", 2, "batch #2", "body");
+    let b = file_or_join(
+        &d,
+        pid,
+        "lint",
+        "first error",
+        "aaaaaaaaaaaaaa",
+        2,
+        "batch #2",
+        "body",
+    );
     assert!(a.is_some());
     assert_eq!(a, b);
     let t = marked(&d);
@@ -97,7 +128,16 @@ fn the_base_fix_filer_marks_its_task_and_joins_the_same_red() {
     assert_eq!(t[0].priority, Priority::Urgent);
     // Another first error of the check is another cause (the known-red ceiling counts causes):
     // its own task, marked too.
-    let c = file_or_join(&d, pid, "lint", "second error", "aaaaaaaaaaaaaa", 3, "batch #3", "body");
+    let c = file_or_join(
+        &d,
+        pid,
+        "lint",
+        "second error",
+        "aaaaaaaaaaaaaa",
+        3,
+        "batch #3",
+        "body",
+    );
     assert_ne!(c, a);
     assert_eq!(marked(&d).len(), 2);
 }
@@ -129,10 +169,14 @@ fn a_ci_ticket_is_found_by_workflow_and_commit() {
     let (_s, d) = start();
     let pid = d.project_id_by_name("scratch").unwrap();
     let id = ci_ticket(&d, "x\n\nci-red: ci@0123456789\n");
-    let find = |sig: &str, gate: bool| mason_daemon::ci_watch::task_of_signature(&d, pid, sig, gate);
+    let find =
+        |sig: &str, gate: bool| mason_daemon::ci_watch::task_of_signature(&d, pid, sig, gate);
     assert_eq!(find("ci@0123456789", false), Some(id));
     assert_eq!(find("ci@9999999999", false), None);
-    let marked_id = ci_ticket(&d, &format!("x\n\n{}\n", redfix::mark_line("gate@0123456789")));
+    let marked_id = ci_ticket(
+        &d,
+        &format!("x\n\n{}\n", redfix::mark_line("gate@0123456789")),
+    );
     assert_eq!(find("gate@0123456789", true), Some(marked_id));
     // A gate job and a non-gate job of one workflow at one commit keep separate tickets.
     assert_eq!(find("ci@0123456789", true), None);
@@ -154,7 +198,13 @@ fn a_gate_job_joining_a_plain_ci_ticket_makes_it_a_red_fix() {
         workflow: "ci".into(),
         job: "gate".into(),
         urgent: true,
-        at: RunRef { run: 5, job: 9, sha: "0123456789abc".into(), url: url.into(), at_ms: 0 },
+        at: RunRef {
+            run: 5,
+            job: 9,
+            sha: "0123456789abc".into(),
+            url: url.into(),
+            at_ms: 0,
+        },
         signatures: vec![],
     };
     assert_eq!(mason_daemon::ci_watch::attach_to_run(&d, pid, &a), Some(id));

@@ -36,11 +36,18 @@ pub(crate) fn applies(cfg: &LandingConfig) -> bool {
 
 /// Start a pass over `todo` (task, pinned head) unless one runs for the project. `tip` is the
 /// base tip the prediction used.
-pub fn start(d: &Arc<Daemon>, pid: ProjectId, cfg: &LandingConfig, tip: &str, todo: Vec<(u64, String)>) {
+pub fn start(
+    d: &Arc<Daemon>,
+    pid: ProjectId,
+    cfg: &LandingConfig,
+    tip: &str,
+    todo: Vec<(u64, String)>,
+) {
     if !applies(cfg) || todo.is_empty() {
         return;
     }
-    let first = crate::landing::with_predict(d, pid, |st| !std::mem::replace(&mut st.ahead_running, true));
+    let first =
+        crate::landing::with_predict(d, pid, |st| !std::mem::replace(&mut st.ahead_running, true));
     if !first {
         return;
     }
@@ -79,7 +86,16 @@ fn pass(d: &Arc<Daemon>, pid: ProjectId, cfg: &LandingConfig, tip: &str, todo: &
             .data_dir
             .join("ahead")
             .join(format!("{}-t{task}", p.id));
-        match ahead::resolve(&p.path, &dir, *task, head, tip, &cfg.json_union, &cfg.resolve, agent) {
+        match ahead::resolve(
+            &p.path,
+            &dir,
+            *task,
+            head,
+            tip,
+            &cfg.json_union,
+            &cfg.resolve,
+            agent,
+        ) {
             Ok(Ahead::Resolved(c)) => {
                 if !cfg.agent_resolver && !passes_gates(p, cfg, *task, head, tip, &c) {
                     let kept = mason_landing::batch::ahead_ref(*task, head);
@@ -122,7 +138,11 @@ fn passes_gates(
     let (Ok(diff), Ok(mb)) = (git(&args), git(&["merge-base", head, tip])) else {
         return false;
     };
-    let extra: Vec<String> = p.self_cfg.as_ref().map(|c| c.protect.clone()).unwrap_or_default();
+    let extra: Vec<String> = p
+        .self_cfg
+        .as_ref()
+        .map(|c| c.protect.clone())
+        .unwrap_or_default();
     let found = crate::protect::inspect(&files, &diff, &extra);
     let kept = mason_landing::audit::audit(&p.path, mb.trim(), tip, head, None, merged, &[])
         .is_ok_and(|lines| lines.iter().all(|l| cfg.resolve.is_generated_file(&l.file)));

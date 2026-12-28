@@ -98,7 +98,10 @@ fn only_a_test_shard_split_is_built_once_and_other_split_suites_run_their_own_co
     let w = workflow();
     let build = job(&w, "build");
     let arm = test_shard_arm(&build);
-    assert!(arm.contains("MASON_EMIT_MANIFEST="), "the build job emits outside the test-shard.py arm");
+    assert!(
+        arm.contains("MASON_EMIT_MANIFEST="),
+        "the build job emits outside the test-shard.py arm"
+    );
     assert_eq!(build.matches("MASON_EMIT_MANIFEST=").count(), 1);
     assert!(build.contains("nothing to build"));
     let run = job(&w, "run");

@@ -32,7 +32,14 @@ fn def() -> Definition {
 
 fn git(dir: &Path, args: &[&str]) -> String {
     let out = mason_landing::git::command()
-        .args(["-c", "user.name=t", "-c", "user.email=t@t", "-c", "commit.gpgsign=false"])
+        .args([
+            "-c",
+            "user.name=t",
+            "-c",
+            "user.email=t@t",
+            "-c",
+            "commit.gpgsign=false",
+        ])
         .args(args)
         .current_dir(dir)
         .output()
@@ -88,26 +95,49 @@ fn a_green_survives_a_base_fold_that_does_not_reach_it() {
     let (d, st, def, t0) = world();
     // The fold brings in a file the impact map sends to another suite.
     let t1 = commit(d.path(), "clients/app.swift");
-    let (from, names, _) =
-        folded_credit(&st, d.path(), "p", &def, def.testing.suite("cargo").unwrap(), &t1)
-            .expect("the green stands across the fold");
+    let (from, names, _) = folded_credit(
+        &st,
+        d.path(),
+        "p",
+        &def,
+        def.testing.suite("cargo").unwrap(),
+        &t1,
+    )
+    .expect("the green stands across the fold");
     assert_eq!(from, t0);
-    assert_eq!(names.into_iter().collect::<Vec<_>>(), vec!["a::one", "a::two"]);
+    assert_eq!(
+        names.into_iter().collect::<Vec<_>>(),
+        vec!["a::one", "a::two"]
+    );
 }
 
 #[test]
 fn a_green_is_dropped_when_the_fold_reaches_it() {
     let (d, st, def, _t0) = world();
     let t1 = commit(d.path(), "crates/b/lib.rs");
-    assert!(
-        folded_credit(&st, d.path(), "p", &def, def.testing.suite("cargo").unwrap(), &t1).is_none()
-    );
+    assert!(folded_credit(
+        &st,
+        d.path(),
+        "p",
+        &def,
+        def.testing.suite("cargo").unwrap(),
+        &t1
+    )
+    .is_none());
     // A fold that does not reach it still loses a name seen red on the new tree.
     let (d, st, def, _) = world();
     let t1 = commit(d.path(), "clients/app.swift");
     let h = mason_daemon::suites::family_hash(&def, def.testing.suite("cargo").unwrap());
-    st.put_test_reds("p", &h, &t1, &["a::two".to_string()], 2).unwrap();
-    let (_, names, _) =
-        folded_credit(&st, d.path(), "p", &def, def.testing.suite("cargo").unwrap(), &t1).unwrap();
+    st.put_test_reds("p", &h, &t1, &["a::two".to_string()], 2)
+        .unwrap();
+    let (_, names, _) = folded_credit(
+        &st,
+        d.path(),
+        "p",
+        &def,
+        def.testing.suite("cargo").unwrap(),
+        &t1,
+    )
+    .unwrap();
     assert_eq!(names.into_iter().collect::<Vec<_>>(), vec!["a::one"]);
 }

@@ -27,7 +27,9 @@ fn a_task_that_changes_the_scanner_is_not_sent_back_by_the_old_scanner() {
     let (w, t) = world_with(&[("crates/landing/src/semantic.rs", "// the fix\n")]);
     let note = w.d.task_dir(t).join("semantic-note.txt");
     wait_for("the finding to be kept as a note", 120, || note.exists());
-    assert!(std::fs::read_to_string(&note).unwrap().contains("approved_text"));
+    assert!(std::fs::read_to_string(&note)
+        .unwrap()
+        .contains("approved_text"));
     assert!(w.sent_back(t).is_none(), "{:?}", w.sent_back(t));
 }
 

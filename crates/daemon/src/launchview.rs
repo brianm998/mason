@@ -7,6 +7,7 @@
 //! to use, marked as such.
 
 use crate::daemon::{now_ms, Daemon};
+use crate::rowreads::RowReads;
 use mason_core::{ProjectId, Task};
 use mason_definition::layers::{resolve, Resolved, RuntimeOverride};
 use mason_definition::tiers::{self, Note, Tier};
@@ -180,17 +181,23 @@ pub fn current(
     t: &Task,
     latest_run: Option<u64>,
 ) -> Option<ModelUse> {
+    current_with(d, def, t, latest_run, d)
+}
+
+/// [`current`], asking `reads` for the run's launch and the task's overrides.
+fn current_with(
+    d: &Daemon,
+    def: &mason_definition::Definition,
+    t: &Task,
+    latest_run: Option<u64>,
+    reads: &dyn RowReads,
+) -> Option<ModelUse> {
     if let Some(run) = latest_run {
-        if let Some(l) = d
-            .store
-            .launches(run)
-            .ok()
-            .and_then(|v| v.into_iter().last())
-        {
+        if let Some(l) = reads.last_launch(run) {
             return Some(use_of(&l, false));
         }
     }
-    let overrides = d.store.task_overrides(t.id.0).unwrap_or_default();
+    let overrides = reads.task_overrides(t.id.0);
     would_launch(d, def, t.project, t.id.0, &t.step, &overrides).map(|(r, _)| use_of(&r, true))
 }
 
@@ -207,6 +214,16 @@ pub fn history(d: &Daemon, run: u64) -> Vec<ModelUse> {
 /// The use to show for a task in a step state; `None` for any other state, and
 /// for steps that are not agents.
 pub fn task_use(d: &Daemon, w: &mason_engine::World, t: &Task) -> Option<ModelUse> {
+    task_use_with(d, w, t, d)
+}
+
+/// [`task_use`], asking `reads` for what a build of many rows reads once.
+pub(crate) fn task_use_with(
+    d: &Daemon,
+    w: &mason_engine::World,
+    t: &Task,
+    reads: &dyn RowReads,
+) -> Option<ModelUse> {
     if !t.state.is_step() {
         return None;
     }
@@ -214,13 +231,16 @@ pub fn task_use(d: &Daemon, w: &mason_engine::World, t: &Task) -> Option<ModelUs
         .pinned_def(&t.def)
         .filter(|_| !t.def.is_empty())
         .unwrap_or_else(|| d.current_def(t.project));
-    let run = w
-        .step_runs
+    current_with(d, &def, t, step_run(w, t), reads)
+}
+
+/// The latest run of the step the task sits in.
+pub(crate) fn step_run(w: &mason_engine::World, t: &Task) -> Option<u64> {
+    w.step_runs
         .values()
         .filter(|r| r.task == t.id && r.name == t.step)
         .map(|r| r.id.0)
-        .max();
-    current(d, &def, t, run)
+        .max()
 }
 
 /// A [`ModelUse`] as JSON, for `mason task show --json` and `mason status --json`.

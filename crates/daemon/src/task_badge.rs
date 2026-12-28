@@ -5,6 +5,7 @@
 //! the progress record, the wait, the circling record, the budget and the holds.
 
 use crate::daemon::Daemon;
+use crate::rowreads::RowReads;
 use mason_core::task_badge::{self as b, HeldIn, Inputs, Quiet, WaitIn};
 use mason_core::*;
 use mason_engine::World;
@@ -29,8 +30,11 @@ fn gate_words(class: &str) -> &'static str {
     }
 }
 
-/// The badge of `t` at `now`, as the protocol carries it. `slow` and `typical` are the row's.
-pub fn of(
+/// The badge of `t` at `now`, as the protocol carries it. `slow` and `typical` are the row's,
+/// and `reads` answers what a build of many rows reads once.
+#[allow(clippy::too_many_arguments)]
+pub(crate) fn of(
+    reads: &dyn RowReads,
     d: &Daemon,
     w: &World,
     t: &Task,
@@ -44,7 +48,7 @@ pub fn of(
     if !t.state.is_step() && !owner_wait {
         return None;
     }
-    let i = inputs(d, w, t, now, state_since, slow, typical);
+    let i = inputs(reads, d, w, t, now, state_since, slow, typical);
     b::badge(&i, now).map(|x| mason_protocol::TaskBadge {
         kind: x.kind,
         level: x.level,
@@ -55,7 +59,9 @@ pub fn of(
     })
 }
 
+#[allow(clippy::too_many_arguments)]
 fn inputs(
+    reads: &dyn RowReads,
     d: &Daemon,
     w: &World,
     t: &Task,
@@ -102,7 +108,7 @@ fn inputs(
             reason: gate_words(&class).into(),
             since_ms: wait.map_or(0, |x| x.since.0),
         });
-    } else if step_wait && d.broker.limit(&class) == Some(0) {
+    } else if step_wait && reads.limit(&class) == Some(0) {
         i.held = Some(HeldIn {
             reason: format!("no {class} slots on this Mac (limit 0)"),
             since_ms: wait.map_or(0, |x| x.since.0),
@@ -113,7 +119,7 @@ fn inputs(
         } else {
             crate::attention::What::Step
         };
-        if let Some(p) = crate::attention::paused(d, pid, what) {
+        if let Some(p) = reads.paused(pid, what) {
             i.held = Some(HeldIn {
                 reason: format!("project paused ({})", p.mode),
                 since_ms: state_since,

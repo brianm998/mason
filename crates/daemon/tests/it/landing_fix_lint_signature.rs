@@ -132,9 +132,15 @@ fn a_refused_fix_of_a_lint_red_sends_both_suspects_back_without_a_second_attempt
             .any(|e| matches!(&e.event.kind, EventKind::SentBack { task, .. } if *task == t))
     };
     wait_for("the first fix attempt", 120, || !runs().is_empty());
-    wait_for("both suspects to be sent back", 240, || sent_back(a) && sent_back(b));
+    wait_for("both suspects to be sent back", 240, || {
+        sent_back(a) && sent_back(b)
+    });
     let runs = runs();
-    assert_eq!(runs.len(), 1, "one attempt, none after the refusal: {runs:?}");
+    assert_eq!(
+        runs.len(),
+        1,
+        "one attempt, none after the refusal: {runs:?}"
+    );
     assert_eq!(runs[0]["outcome"], "refused by gate", "{runs:?}");
     assert!(!w.landed(a), "a suspect stays out");
     assert!(!w.landed(b), "a suspect stays out");

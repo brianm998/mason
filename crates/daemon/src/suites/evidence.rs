@@ -469,8 +469,7 @@ pub(super) fn reuse_plan(
     groups: &[String],
 ) -> Option<crate::reuse::Plan> {
     let dc = suite.dev_command.as_deref()?;
-    if !crate::scope::wants_tests(dc)
-    {
+    if !crate::scope::wants_tests(dc) {
         return None;
     }
     let env: Vec<(String, String)> = std::env::vars().collect();
@@ -645,9 +644,7 @@ fn record_ci_red(
             names.extend(ran);
         }
     }
-    let _ = d
-        .store
-        .put_test_reds(&p.id, &key, &tree, &names, now_ms());
+    let _ = d.store.put_test_reds(&p.id, &key, &tree, &names, now_ms());
 }
 
 /// The `~ledger` re-runs a daemon started: `(fix task, when (ms), still running)`. A re-run that
@@ -1002,9 +999,8 @@ pub(super) fn ledger_red_tests(
     quarantined: &[String],
     now_ms: u64,
 ) -> Vec<String> {
-    let held = crate::knownred::base_entries(&crate::knownred::known_at_time(
-        &d.store, suite, now_ms,
-    ));
+    let held =
+        crate::knownred::base_entries(&crate::knownred::known_at_time(&d.store, suite, now_ms));
     ledger_matches(&held, persistent, errors, quarantined)
 }
 
@@ -1046,15 +1042,12 @@ pub(super) fn ledger_excused_note(d: &Daemon, suite: &str, tests: &[String]) -> 
     }
     let rerun = format!("{suite}~ledger");
     let rows = d.store.ledger().unwrap_or_default();
-    ledger_note_text(
-        tests,
-        &|t| {
-            rows.iter()
-                .filter(|r| r.suite == suite || r.suite == rerun)
-                .filter(|r| r.test == t && r.source == "base")
-                .find_map(|r| r.fix_task)
-        },
-    )
+    ledger_note_text(tests, &|t| {
+        rows.iter()
+            .filter(|r| r.suite == suite || r.suite == rerun)
+            .filter(|r| r.test == t && r.source == "base")
+            .find_map(|r| r.fix_task)
+    })
 }
 
 /// The pure part of [`ledger_excused_note`].
@@ -1353,6 +1346,7 @@ fn ledger_run_tasks(
             runners: lease.as_ref().and_then(|l| l.granted_runners()),
             ..Cover::default()
         },
+        local_passes: false,
     };
     let tree = Tree {
         tree: git::run(&wt, &["rev-parse", "HEAD^{tree}"])
@@ -1433,7 +1427,13 @@ fn ledger_run_tasks(
             rounds += 1;
             // For the card of a red full run only, and before any entry is lifted: a run on
             // this Mac writes no green.
-            if let (true, SuiteRun::Done { results: Some(res), .. }) = (ran, &r) {
+            if let (
+                true,
+                SuiteRun::Done {
+                    results: Some(res), ..
+                },
+            ) = (ran, &r)
+            {
                 crate::full_settled::note_ledger_passes(
                     &d.store,
                     &p.id,
@@ -1533,11 +1533,7 @@ fn ledger_run_tasks(
         }
         for t in tests.iter().filter(|t| reopen.contains(t)) {
             let fix = fix_of(t);
-            let note = format!(
-                "{} at {}",
-                reopened_note_of(fix),
-                &tip[..tip.len().min(10)]
-            );
+            let note = format!("{} at {}", reopened_note_of(fix), &tip[..tip.len().min(10)]);
             let _ = d.store.ledger_reopen(&name, t, &note, now_ms());
             let _ = std::fs::write(
                 d.cfg.task_dir(fix).join(format!(
@@ -1663,7 +1659,9 @@ pub(super) fn credited_not_run(output: &str) -> usize {
         .lines()
         .filter_map(|l| {
             let rest = l.trim().strip_prefix("test-shard: ")?;
-            rest.strip_suffix(" credited test(s) not run")?.parse::<usize>().ok()
+            rest.strip_suffix(" credited test(s) not run")?
+                .parse::<usize>()
+                .ok()
         })
         .sum()
 }
@@ -1704,6 +1702,18 @@ pub(super) fn evidence_of(
     whole: bool,
 ) -> Option<TestEvidence> {
     ran.ran_on.as_ref()?;
+    passes_of(suite, env, ran, j, known, whole)
+}
+
+/// [`evidence_of`] wherever the run was: what it saw pass and fail, by the same rules.
+fn passes_of(
+    suite: &Suite,
+    env: &[(String, String)],
+    ran: &Ran,
+    j: &Judged,
+    known: &[String],
+    whole: bool,
+) -> Option<TestEvidence> {
     // A develop-side exit-scripts run leaves evidence (#3127): its cache is keyed on the tree, so
     // a cached pass is a pass on this tree. Not when the scripts left out their cargo parts
     // because the cargo suite ran beside them: those passes are not the test step's.
@@ -1756,6 +1766,41 @@ pub(super) fn evidence_of(
         reds,
         listing,
     })
+}
+
+/// What a testing step's own run on this Mac saw pass, kept under [`LOCAL_STEP_KIND`] for the
+/// landing of its task. The caller has checked that the worktree held exactly `tree` when the run
+/// started and when it ended. A run that was cut leaves no pass; a red only takes back an earlier
+/// pass of the name.
+#[allow(clippy::too_many_arguments)]
+pub(super) fn record_local_passes(
+    store: &mason_store::Store,
+    project: &str,
+    def: &Definition,
+    suite: &Suite,
+    env: &[(String, String)],
+    task: u64,
+    tree: &str,
+    ran: &Ran,
+    j: &Judged,
+    known: &[String],
+) {
+    let Some(ev) = passes_of(suite, env, ran, j, known, false) else {
+        return;
+    };
+    let family = family_hash(def, suite);
+    let _ = store.drop_test_greens(project, &family, tree, LOCAL_STEP_KIND, &ev.reds);
+    if run_finished(ran) {
+        let _ = store.put_test_greens(
+            project,
+            &family,
+            tree,
+            LOCAL_STEP_KIND,
+            &ev.greens,
+            task,
+            now_ms(),
+        );
+    }
 }
 
 /// Write `ev` to the store under the key (`def_hash`, `tree`).
@@ -2171,13 +2216,15 @@ mod reuse_tests {
     fn a_base_result_from_another_os_is_not_used_as_the_base() {
         let mut suite = Suite::new("windows-check", "x", ParserKind::Regex);
         suite.runs_on = Some("windows-2022".into());
-        let why = crate::suites::run::platform_mismatch(&suite, &ran_on_platform(Some("Linux/X64")))
-            .expect("a Linux run is not a Windows suite's base");
+        let why =
+            crate::suites::run::platform_mismatch(&suite, &ran_on_platform(Some("Linux/X64")))
+                .expect("a Linux run is not a Windows suite's base");
         assert!(why.contains("Linux") && why.contains("Windows"), "{why}");
-        assert!(
-            crate::suites::run::platform_mismatch(&suite, &ran_on_platform(Some("Windows/X64")))
-                .is_none()
-        );
+        assert!(crate::suites::run::platform_mismatch(
+            &suite,
+            &ran_on_platform(Some("Windows/X64"))
+        )
+        .is_none());
     }
 
     #[test]
@@ -2196,8 +2243,14 @@ mod reuse_tests {
         assert!(!m(Some("ubuntu-24.04"), Some("macOS/ARM64")));
         assert!(m(Some("macos-14"), Some("macOS/ARM64")));
         assert!(!m(Some("macos-14"), Some("Windows")));
-        assert!(m(Some("[\"windows-2022\",\"ubuntu-latest\"]"), Some("Linux/X64")));
-        assert!(!m(Some("[\"windows-2022\",\"ubuntu-latest\"]"), Some("macOS")));
+        assert!(m(
+            Some("[\"windows-2022\",\"ubuntu-latest\"]"),
+            Some("Linux/X64")
+        ));
+        assert!(!m(
+            Some("[\"windows-2022\",\"ubuntu-latest\"]"),
+            Some("macOS")
+        ));
         assert!(m(None, Some("Linux/X64")));
         assert!(m(Some("windows-2022"), None));
     }
@@ -2734,9 +2787,19 @@ mod reuse_tests {
 
     #[test]
     fn the_first_list_goes_to_run_json_and_not_to_the_runners_environment() {
-        let mut spec = crate::remote::spec_for("p", "r1", None, "cargo test", Duration::from_secs(1), &[], "x", "");
+        let mut spec = crate::remote::spec_for(
+            "p",
+            "r1",
+            None,
+            "cargo test",
+            Duration::from_secs(1),
+            &[],
+            "x",
+            "",
+        );
         assert_eq!(
-            serde_json::from_str::<serde_json::Value>(&crate::remote::run_json(&spec)).unwrap()["first"],
+            serde_json::from_str::<serde_json::Value>(&crate::remote::run_json(&spec)).unwrap()
+                ["first"],
             serde_json::json!([])
         );
         spec.first = strs(&["a::b", "c"]);
@@ -2760,15 +2823,24 @@ mod reuse_tests {
         // Reds outside the pick, a pick that names no tests, or reds with no names: whole.
         let other = strs(&["z::y"]);
         let unnamed = || Some((cargo_suite(), "narrowed".to_string(), None));
-        assert!(matches!(package_step(Some(&other), named), StepNarrow::Whole));
-        assert!(matches!(package_step(Some(&reds), unnamed), StepNarrow::Whole));
+        assert!(matches!(
+            package_step(Some(&other), named),
+            StepNarrow::Whole
+        ));
+        assert!(matches!(
+            package_step(Some(&reds), unnamed),
+            StepNarrow::Whole
+        ));
         assert!(matches!(
             package_step(Some(&Vec::new()), named),
             StepNarrow::Whole
         ));
         // No reds: narrowed as before; a change that cannot be read runs whole.
         assert!(matches!(package_step(None, unnamed), StepNarrow::Run(..)));
-        assert!(matches!(package_step(Some(&reds), || None), StepNarrow::Whole));
+        assert!(matches!(
+            package_step(Some(&reds), || None),
+            StepNarrow::Whole
+        ));
     }
 
     #[test]
@@ -2776,7 +2848,10 @@ mod reuse_tests {
         let reds = strs(&["z", "a", "m"]);
         assert_eq!(first_list(&reds, &[]), reds);
         assert_eq!(first_list(&reds, &strs(&["a"])), strs(&["z", "m"]));
-        assert_eq!(first_list(&reds, &strs(&["z", "a", "m"])), Vec::<String>::new());
+        assert_eq!(
+            first_list(&reds, &strs(&["z", "a", "m"])),
+            Vec::<String>::new()
+        );
         assert_eq!(first_list(&reds, &strs(&["other"])), reds);
         let at_cap: Vec<String> = (0..FAIL_FIRST_CAP).map(|i| i.to_string()).collect();
         assert_eq!(first_list(&at_cap, &[]).len(), FAIL_FIRST_CAP);
@@ -2932,7 +3007,10 @@ mod ledger_reopen_tests {
             ],
             None,
         );
-        assert_eq!(reopened(&t(&["build", "s7", "s100"]), &r), t(&["build", "s7"]));
+        assert_eq!(
+            reopened(&t(&["build", "s7", "s100"]), &r),
+            t(&["build", "s7"])
+        );
     }
 
     #[test]
@@ -3210,8 +3288,12 @@ mod credit_tests {
     fn credit_of(st: &mason_store::Store, tree: &str) -> Credit {
         let h = evidence_hash(&Definition::empty(), &regex_suite("cargo-workspace"));
         Credit {
-            names: st.credited_all("p", &h, tree, crate::suites::GREEN_KIND).unwrap(),
-            listing: st.test_green_run("p", &h, tree, crate::suites::GREEN_KIND).unwrap(),
+            names: st
+                .credited_all("p", &h, tree, crate::suites::GREEN_KIND)
+                .unwrap(),
+            listing: st
+                .test_green_run("p", &h, tree, crate::suites::GREEN_KIND)
+                .unwrap(),
         }
     }
 
@@ -3229,21 +3311,60 @@ mod credit_tests {
         let (_d, st) = store();
         assert!(check_record(&st, "t", "github", false, LOG, &[], true));
         let cr = credit_of(&st, "t");
-        assert_eq!(cr.names.iter().cloned().collect::<Vec<_>>(), names(&["a", "b"]));
+        assert_eq!(
+            cr.names.iter().cloned().collect::<Vec<_>>(),
+            names(&["a", "b"])
+        );
         assert_eq!(cr.listing, None, "a red run gives no complete listing");
-        assert!(check_record(&st, "t2", "github", true, "test a ... ok\ntest b ... ok\n", &[], true));
+        assert!(check_record(
+            &st,
+            "t2",
+            "github",
+            true,
+            "test a ... ok\ntest b ... ok\n",
+            &[],
+            true
+        ));
         assert_eq!(credit_of(&st, "t2").listing.map(|l| l.0), Some(2));
         // A scoped run records its passes and no total.
-        assert!(check_record(&st, "t3", "node-1", true, "test a ... ok\n", &[], false));
+        assert!(check_record(
+            &st,
+            "t3",
+            "node-1",
+            true,
+            "test a ... ok\n",
+            &[],
+            false
+        ));
         let h = evidence_hash(&Definition::empty(), &regex_suite("cargo-workspace"));
-        assert_eq!(st.test_green_run("p", &h, "t3", crate::suites::GREEN_KIND).unwrap(), None);
+        assert_eq!(
+            st.test_green_run("p", &h, "t3", crate::suites::GREEN_KIND)
+                .unwrap(),
+            None
+        );
     }
 
     #[test]
     fn a_check_run_here_or_with_a_known_red_name_records_nothing_for_it() {
         let (_d, st) = store();
-        assert!(!check_record(&st, "t", "local", true, "test a ... ok\n", &[], true));
-        assert!(check_record(&st, "t", "github", true, "test a ... ok\ntest k ... ok\n", &["k"], true));
+        assert!(!check_record(
+            &st,
+            "t",
+            "local",
+            true,
+            "test a ... ok\n",
+            &[],
+            true
+        ));
+        assert!(check_record(
+            &st,
+            "t",
+            "github",
+            true,
+            "test a ... ok\ntest k ... ok\n",
+            &["k"],
+            true
+        ));
         let got = credit_of(&st, "t").names;
         assert_eq!(got.into_iter().collect::<Vec<_>>(), names(&["a"]));
     }
@@ -3273,8 +3394,24 @@ mod credit_tests {
     #[test]
     fn a_name_red_on_the_tree_in_any_run_is_never_credited() {
         let (_d, st) = store();
-        check_record(&st, "t", "github", false, "test a ... ok\ntest b ... FAILED\n", &[], true);
-        check_record(&st, "t", "github", true, "test a ... ok\ntest b ... ok\n", &[], true);
+        check_record(
+            &st,
+            "t",
+            "github",
+            false,
+            "test a ... ok\ntest b ... FAILED\n",
+            &[],
+            true,
+        );
+        check_record(
+            &st,
+            "t",
+            "github",
+            true,
+            "test a ... ok\ntest b ... ok\n",
+            &[],
+            true,
+        );
         let cr = credit_of(&st, "t");
         assert_eq!(cr.names.iter().cloned().collect::<Vec<_>>(), names(&["a"]));
         assert_eq!(all_credited(&cr, &names(&["a", "b"])), None);
@@ -3305,12 +3442,17 @@ mod credit_tests {
             "",
         );
         let ev = evidence_of(&s, &[], &ran("github", true), &j, &[], false).expect("recorded");
-        assert_eq!((ev.kind, ev.greens.clone()), (GREEN_KIND, names(&["a", "b"])));
+        assert_eq!(
+            (ev.kind, ev.greens.clone()),
+            (GREEN_KIND, names(&["a", "b"]))
+        );
         assert_eq!(ev.reds, names(&["c"]));
         // A narrowed run gives no complete listing.
         assert_eq!(ev.listing, None);
         write_evidence(&st, "p", "h", "t", 1, "r1", &ev, 100);
-        let got = st.credited_all("p", "h", "t", crate::suites::GREEN_KIND).unwrap();
+        let got = st
+            .credited_all("p", "h", "t", crate::suites::GREEN_KIND)
+            .unwrap();
         assert_eq!(got.into_iter().collect::<Vec<_>>(), names(&["a", "b"]));
     }
 
@@ -3338,8 +3480,102 @@ mod credit_tests {
         let later = judged(vec![Case::pass("flaky"), Case::pass("ok")], "");
         let ev2 = evidence_of(&s, &[], &ran("node-1", true), &later, &[], true).unwrap();
         write_evidence(&st, "p", "h", "t", 2, "r2", &ev2, 200);
-        let got = st.credited_all("p", "h", "t", crate::suites::GREEN_KIND).unwrap();
+        let got = st
+            .credited_all("p", "h", "t", crate::suites::GREEN_KIND)
+            .unwrap();
         assert_eq!(got.into_iter().collect::<Vec<_>>(), names(&["ok"]));
+    }
+
+    /// A cut run still says what its finished shards passed, as a split run's does.
+    fn local_run(st: &mason_store::Store, known: &[String], output: &str, cut: bool) {
+        let s = regex_suite("cargo-workspace");
+        let mut r = ran("local", false);
+        r.timed_out = cut;
+        r.step = cut.then(|| crate::suites::run::StepFacts {
+            finished_output: output.into(),
+            ..Default::default()
+        });
+        r.output = output.to_string();
+        let j = judge_ran(&s, &r, Path::new("."));
+        record_local_passes(
+            st,
+            "p",
+            &Definition::empty(),
+            &s,
+            &[],
+            1,
+            "t",
+            &r,
+            &j,
+            known,
+        );
+    }
+
+    fn local_greens(st: &mason_store::Store) -> Vec<String> {
+        let h = family_hash(&Definition::empty(), &regex_suite("cargo-workspace"));
+        let got = st.credited_all("p", &h, "t", LOCAL_STEP_KIND).unwrap();
+        got.into_iter().collect()
+    }
+
+    #[test]
+    fn a_local_step_run_keeps_its_passes_by_the_rules_of_every_run() {
+        let (_d, st) = store();
+        let output =
+            "test ok ... ok\ntest known ... ok\ntest flaky ... FAILED\ntest flaky ... ok\n\
+                      test bad ... FAILED\n";
+        local_run(&st, &names(&["known"]), output, false);
+        assert_eq!(local_greens(&st), names(&["ok"]));
+        // A later red takes the pass back, cut or not.
+        local_run(&st, &[], "test ok ... FAILED\n", true);
+        assert!(local_greens(&st).is_empty());
+    }
+
+    #[test]
+    fn a_cut_local_run_leaves_no_pass() {
+        let (_d, st) = store();
+        local_run(&st, &[], "test a ... ok\n", true);
+        assert!(local_greens(&st).is_empty());
+    }
+
+    #[test]
+    fn a_credited_name_of_a_local_run_is_no_pass() {
+        let (_d, st) = store();
+        let s = regex_suite("cargo-workspace");
+        let r = ran("local", false);
+        let j = judged(
+            vec![Case::pass("a"), Case::pass("s3 (cached)").credited()],
+            "",
+        );
+        record_local_passes(&st, "p", &Definition::empty(), &s, &[], 1, "t", &r, &j, &[]);
+        assert_eq!(local_greens(&st), names(&["a"]));
+    }
+
+    /// Nothing that asks the store whether a test is green sees a local step's passes.
+    #[test]
+    fn no_reader_of_green_rows_counts_a_local_pass() {
+        let (_d, st) = store();
+        let trees = names(&["t"]);
+        let before = st.green_marker("p", &trees).unwrap();
+        local_run(&st, &[], "test a ... ok\n", false);
+        assert_eq!(local_greens(&st), names(&["a"]));
+        let h = family_hash(&Definition::empty(), &regex_suite("cargo-workspace"));
+        // The nightly's reuse and CI ask these two.
+        assert!(st
+            .green_rows_of("p", &names(&["a"]), &trees)
+            .unwrap()
+            .is_empty());
+        assert_eq!(st.green_marker("p", &trees).unwrap(), before);
+        // Debts, the testing step's credit and folding ask by kind.
+        for kind in [GREEN_KIND, DEVELOP_KIND] {
+            assert!(st.credited_all("p", &h, "t", kind).unwrap().is_empty());
+            assert!(st.green_trees("p", &h, kind, 9).unwrap().is_empty());
+        }
+        // No whole run is recorded.
+        assert_eq!(st.test_green_run("p", &h, "t", GREEN_KIND).unwrap(), None);
+        assert_eq!(
+            st.test_green_run("p", &h, "t", LOCAL_STEP_KIND).unwrap(),
+            None
+        );
     }
 
     #[test]
@@ -3354,7 +3590,8 @@ mod credit_tests {
     }
 
     #[test]
-    fn an_exit_scripts_run_that_read_a_cache_leaves_evidence_unless_its_cargo_parts_were_left_out() {
+    fn an_exit_scripts_run_that_read_a_cache_leaves_evidence_unless_its_cargo_parts_were_left_out()
+    {
         let s = suite("exit-scripts");
         let j = judged(vec![Case::pass("s1")], "");
         let r = ran("github", true);
@@ -3384,17 +3621,31 @@ mod credit_tests {
         red.verdict = Verdict::Green;
         let ev = evidence_of(&s, &[], &ran("github", true), &red, &[], true).unwrap();
         assert_eq!(ev.listing, None);
-        assert_eq!(credited_not_run("test-shard: x credited test(s) not run"), 0);
+        assert_eq!(
+            credited_not_run("test-shard: x credited test(s) not run"),
+            0
+        );
     }
 
     #[test]
     fn a_retry_on_the_same_tree_skips_exactly_the_credited_names_and_a_new_tree_none() {
         let (_d, st) = store();
-        st.put_test_greens("p", "h", "t1", crate::suites::GREEN_KIND, &names(&["a", "b"]), 1, 10)
+        st.put_test_greens(
+            "p",
+            "h",
+            "t1",
+            crate::suites::GREEN_KIND,
+            &names(&["a", "b"]),
+            1,
+            10,
+        )
+        .unwrap();
+        st.put_test_reds("p", "h", "t1", &names(&["b"]), 10)
             .unwrap();
-        st.put_test_reds("p", "h", "t1", &names(&["b"]), 10).unwrap();
         let skip_for = |tree: &str| {
-            let got = st.credited_all("p", "h", tree, crate::suites::GREEN_KIND).unwrap();
+            let got = st
+                .credited_all("p", "h", tree, crate::suites::GREEN_KIND)
+                .unwrap();
             let all: Vec<String> = got.into_iter().collect();
             let mut spec = crate::remote::spec_for(
                 "p",
@@ -3411,7 +3662,10 @@ mod credit_tests {
             );
             spec.shard_command = Some("sh".into());
             crate::remote::take_skip(&mut spec, "github");
-            assert!(spec.env.iter().all(|(k, _)| k != crate::remote::SKIP_TESTS_ENV));
+            assert!(spec
+                .env
+                .iter()
+                .all(|(k, _)| k != crate::remote::SKIP_TESTS_ENV));
             let v: serde_json::Value =
                 serde_json::from_str(&crate::remote::run_json(&spec)).unwrap();
             v["skip"].clone()
@@ -3420,9 +3674,17 @@ mod credit_tests {
         assert_eq!(skip_for("t2"), serde_json::json!([]));
         // A list made for another host kind, or a run with no shard command, takes nothing.
         let mut spec = crate::remote::spec_for(
-            "p", "r", None, "c", Duration::from_secs(1),
-            &[(crate::remote::SKIP_TESTS_ENV.to_string(), crate::remote::skip_env_value("node", &names(&["a"])))],
-            "x", "",
+            "p",
+            "r",
+            None,
+            "c",
+            Duration::from_secs(1),
+            &[(
+                crate::remote::SKIP_TESTS_ENV.to_string(),
+                crate::remote::skip_env_value("node", &names(&["a"])),
+            )],
+            "x",
+            "",
         );
         spec.shard_command = Some("sh".into());
         crate::remote::take_skip(&mut spec, "github");
@@ -3436,7 +3698,10 @@ mod credit_tests {
             listing: listing.map(|n| (n, "run-9".to_string())),
         };
         let plan = names(&["a", "b"]);
-        assert_eq!(all_credited(&credit(Some(2), &["a", "b"]), &plan), Some("run-9".into()));
+        assert_eq!(
+            all_credited(&credit(Some(2), &["a", "b"]), &plan),
+            Some("run-9".into())
+        );
         // One planned name is not credited: the suite runs.
         assert_eq!(all_credited(&credit(Some(2), &["a", "c"]), &plan), None);
         // No recorded listing: a plan may omit new tests.
@@ -3477,8 +3742,12 @@ mod landing_credit_tests {
 
     fn credit(st: &mason_store::Store, tree: &str) -> Credit {
         Credit {
-            names: st.credited_all("p", "h", tree, crate::suites::GREEN_KIND).unwrap(),
-            listing: st.test_green_run("p", "h", tree, crate::suites::GREEN_KIND).unwrap(),
+            names: st
+                .credited_all("p", "h", tree, crate::suites::GREEN_KIND)
+                .unwrap(),
+            listing: st
+                .test_green_run("p", "h", tree, crate::suites::GREEN_KIND)
+                .unwrap(),
         }
     }
 
@@ -3486,15 +3755,33 @@ mod landing_credit_tests {
     fn a_rerun_on_the_same_tree_leaves_out_the_passes_and_runs_the_one_that_failed() {
         let (_d, st) = store();
         // The batch's first verification of tree T: three passes, one red.
-        st.put_test_greens("p", "h", "T", crate::suites::GREEN_KIND, &names(&["a", "b", "c"]), 1, 1).unwrap();
+        st.put_test_greens(
+            "p",
+            "h",
+            "T",
+            crate::suites::GREEN_KIND,
+            &names(&["a", "b", "c"]),
+            1,
+            1,
+        )
+        .unwrap();
         st.put_test_reds("p", "h", "T", &names(&["c"]), 2).unwrap();
         let planned = names(&["a", "b", "c", "d"]);
         let plan = plan_from(&credit(&st, "T"), "github", &planned, &[]).unwrap();
-        assert_eq!(plan.names, names(&["a", "b"]), "the red one and the unrun one are not credited");
+        assert_eq!(
+            plan.names,
+            names(&["a", "b"]),
+            "the red one and the unrun one are not credited"
+        );
         assert_eq!(plan.whole_run, None);
-        assert!(plan.note("cargo-workspace").contains("2 test(s) already green on this tree, not run again"));
+        assert!(plan
+            .note("cargo-workspace")
+            .contains("2 test(s) already green on this tree, not run again"));
         let env = plan.skip_env().unwrap();
-        assert_eq!(env, crate::remote::skip_env_value("github", &names(&["a", "b"])));
+        assert_eq!(
+            env,
+            crate::remote::skip_env_value("github", &names(&["a", "b"]))
+        );
         // A rung on another tree (a bisect subset, a fix) credits nothing.
         assert_eq!(plan_from(&credit(&st, "T2"), "github", &planned, &[]), None);
     }
@@ -3502,27 +3789,72 @@ mod landing_credit_tests {
     #[test]
     fn a_known_red_name_is_run_whatever_a_row_says() {
         let (_d, st) = store();
-        st.put_test_greens("p", "h", "T", crate::suites::GREEN_KIND, &names(&["a", "k"]), 1, 1).unwrap();
-        st.put_test_green_run("p", "h", "T", crate::suites::GREEN_KIND, 2, "run-1", 1).unwrap();
+        st.put_test_greens(
+            "p",
+            "h",
+            "T",
+            crate::suites::GREEN_KIND,
+            &names(&["a", "k"]),
+            1,
+            1,
+        )
+        .unwrap();
+        st.put_test_green_run("p", "h", "T", crate::suites::GREEN_KIND, 2, "run-1", 1)
+            .unwrap();
         let known = names(&["k"]);
         let plan = plan_from(&credit(&st, "T"), "github", &names(&["a", "k"]), &known).unwrap();
         assert_eq!(plan.names, names(&["a"]));
-        assert_eq!(plan.whole_run, None, "a known-red name keeps the suite from counting as covered");
-        assert_eq!(plan_from(&credit(&st, "T"), "github", &names(&["k"]), &names(&["a", "k"])), None);
+        assert_eq!(
+            plan.whole_run, None,
+            "a known-red name keeps the suite from counting as covered"
+        );
+        assert_eq!(
+            plan_from(
+                &credit(&st, "T"),
+                "github",
+                &names(&["k"]),
+                &names(&["a", "k"])
+            ),
+            None
+        );
     }
 
     #[test]
     fn a_suite_whose_every_test_is_credited_is_not_run_and_says_so() {
         let (_d, st) = store();
-        st.put_test_greens("p", "h", "T", crate::suites::GREEN_KIND, &names(&["a", "b"]), 1, 1).unwrap();
-        st.put_test_green_run("p", "h", "T", crate::suites::GREEN_KIND, 2, "run-9", 1).unwrap();
+        st.put_test_greens(
+            "p",
+            "h",
+            "T",
+            crate::suites::GREEN_KIND,
+            &names(&["a", "b"]),
+            1,
+            1,
+        )
+        .unwrap();
+        st.put_test_green_run("p", "h", "T", crate::suites::GREEN_KIND, 2, "run-9", 1)
+            .unwrap();
         let plan = plan_from(&credit(&st, "T"), "github", &names(&["a", "b"]), &[]).unwrap();
         assert_eq!(plan.whole_run.as_deref(), Some("run-9"));
         assert_eq!(plan.skip_env(), None);
-        assert!(plan.note("s").contains("2 test(s) already green on this tree, not run again"));
+        assert!(plan
+            .note("s")
+            .contains("2 test(s) already green on this tree, not run again"));
         // A node run uses a credit only when nothing is left to run.
-        st.put_test_greens("p", "h", "T3", crate::suites::GREEN_KIND, &names(&["a"]), 1, 1).unwrap();
-        assert_eq!(plan_from(&credit(&st, "T3"), "node", &names(&["a", "b"]), &[]), None);
+        st.put_test_greens(
+            "p",
+            "h",
+            "T3",
+            crate::suites::GREEN_KIND,
+            &names(&["a"]),
+            1,
+            1,
+        )
+        .unwrap();
+        assert_eq!(
+            plan_from(&credit(&st, "T3"), "node", &names(&["a", "b"]), &[]),
+            None
+        );
     }
 }
 

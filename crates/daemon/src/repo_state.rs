@@ -105,7 +105,11 @@ fn read_dirs(root: &Path) -> Option<(PathBuf, PathBuf)> {
         let t = std::fs::read_to_string(&dot).ok()?;
         let p = t.trim().strip_prefix("gitdir:")?.trim();
         let p = PathBuf::from(p);
-        if p.is_absolute() { p } else { root.join(p) }
+        if p.is_absolute() {
+            p
+        } else {
+            root.join(p)
+        }
     } else if root.join("HEAD").is_file() && root.join("refs").is_dir() {
         root.to_path_buf()
     } else {
@@ -114,7 +118,11 @@ fn read_dirs(root: &Path) -> Option<(PathBuf, PathBuf)> {
     let common = match std::fs::read_to_string(git_dir.join("commondir")) {
         Ok(t) => {
             let p = PathBuf::from(t.trim());
-            if p.is_absolute() { p } else { git_dir.join(p) }
+            if p.is_absolute() {
+                p
+            } else {
+                git_dir.join(p)
+            }
         }
         Err(_) => git_dir.clone(),
     };
@@ -311,10 +319,15 @@ impl RepoState {
             Some(None) => None,
             None => {
                 drop(g);
-                self.spawn(&["rev-parse", "--verify", "--quiet", &format!("{rev}^{{commit}}")])
-                    .ok()
-                    .map(|s| s.trim().to_string())
-                    .filter(|s| key_of(s).is_some())
+                self.spawn(&[
+                    "rev-parse",
+                    "--verify",
+                    "--quiet",
+                    &format!("{rev}^{{commit}}"),
+                ])
+                .ok()
+                .map(|s| s.trim().to_string())
+                .filter(|s| key_of(s).is_some())
             }
         }
     }
@@ -380,7 +393,10 @@ impl RepoState {
             return false;
         }
         let id = hex(c);
-        if self.spawn(&["cat-file", "-e", &format!("{id}^{{commit}}")]).is_err() {
+        if self
+            .spawn(&["cat-file", "-e", &format!("{id}^{{commit}}")])
+            .is_err()
+        {
             g.missing.insert(*c);
             return false;
         }
@@ -461,11 +477,7 @@ impl RepoState {
         }
         let best: Vec<Key> = found
             .iter()
-            .filter(|c| {
-                !found
-                    .iter()
-                    .any(|o| o != *c && reaches(&g.graph, o, c))
-            })
+            .filter(|c| !found.iter().any(|o| o != *c && reaches(&g.graph, o, c)))
             .copied()
             .collect();
         if best.len() == 1 {
@@ -513,7 +525,13 @@ fn absorb(g: &mut Inner, out: &str) {
         };
         let parents: Vec<Key> = it.filter_map(key_of).collect();
         if g.graph
-            .insert(id, Node { parents, depth: UNSET })
+            .insert(
+                id,
+                Node {
+                    parents,
+                    depth: UNSET,
+                },
+            )
             .is_none()
         {
             fresh.push(id);

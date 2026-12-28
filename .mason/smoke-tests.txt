@@ -1,13 +1,13 @@
 # SPDX-License-Identifier: GPL-3.0-or-later
 # Fast end-to-end test targets that every task's test step runs besides the tests its change
 # affects (decision 0539). One `-p PACKAGE --test TARGET` group per line (`--lib`, `--bins`
-# and `--doc` also work); `#` starts a comment. Edit freely: the whole suite still runs once
-# per landing batch.
+# and `--doc` also work); `#` starts a comment. Edit freely: a landing batch adds this set to the
+# tests its changes affect, and the scheduled full test runs every test.
 -p mason-store --test store
 -p mason-definition --test validate
 -p mason-landing --test batch
 -p mason-testing --test parsers
 -p mason-pipeline --test init
-# The daemon's tests are one 543-test executable (about 9 minutes), so only a module of it:
+# The daemon's tests are one large executable that takes minutes, so only a module of it:
 # a filter after `--` runs just the tests whose names match (#617).
 -p mason-daemon --test it -- landing_floor::
