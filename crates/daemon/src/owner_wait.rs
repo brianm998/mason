@@ -24,6 +24,7 @@
 use crate::daemon::{now_ms, Daemon};
 use mason_adapter_api::card::Card;
 use mason_core::{State, Task, TaskId};
+use mason_store::health_log::HealthRow;
 use serde_json::Value;
 use std::sync::Arc;
 
@@ -33,7 +34,7 @@ pub const LOW_RISK_PREFIX: &str = "low-risk:";
 const REMINDED: &str = "owner_wait_reminded";
 /// The health-log kind of a landing requeue.
 const REQUEUED: &str = "land_requeue";
-/// Requeues of one task in a day, at most: a task that needs more is a finding.
+/// Accepted requeues of one task in a day, at most: a task that needs more is a finding.
 const MAX_REQUEUES_PER_DAY: usize = 3;
 const DAY_MS: u64 = 24 * 3_600_000;
 
@@ -138,7 +139,8 @@ pub fn orphaned(
 }
 
 /// Does anything hold the landing task `t`: a running batch, the project's landing queue, a
-/// drain or an offline network, or a batch record that is not finished.
+/// drain or an offline network, a batch record that is not finished, or a wait the restart guard
+/// would refuse the requeue for.
 fn held(d: &Daemon, t: &Task) -> bool {
     d.landing.in_batch(t.id)
         // The owner wants it waiting (task 4179).
@@ -147,6 +149,23 @@ fn held(d: &Daemon, t: &Task) -> bool {
         || d.landing.draining()
         || d.landing.offline(t.project)
         || crate::restartguard::batch_of(d, t).id.is_some()
+        // The guard's own test, so the two cannot disagree (task 4305).
+        || crate::restartguard::waiting(d, t).is_some()
+}
+
+/// The accepted requeues of the task `key` among the day's rows: a refused try uses up none.
+fn requeues_made(day: &[HealthRow], key: &str) -> usize {
+    day.iter()
+        .filter(|r| r.key == key && r.detail.contains(": Ok("))
+        .count()
+}
+
+/// Is `detail` a refusal of the task `key` not yet among the day's rows? Numbers (minutes, ids)
+/// are ignored, so one reason is recorded once however its figures move.
+fn new_refusal(day: &[HealthRow], key: &str, detail: &str) -> bool {
+    let reason = |s: &str| s.replace(|c: char| c.is_ascii_digit(), "");
+    let new = reason(detail);
+    !day.iter().any(|r| r.key == key && reason(&r.detail) == new)
 }
 
 /// The batch that holds `t`'s landing, in words, for a health session reading `task_state`.
@@ -202,7 +221,7 @@ pub fn requeue_orphans(d: &Arc<Daemon>, now: u64) -> Vec<u64> {
             .store
             .health_since(&[REQUEUED], now.saturating_sub(DAY_MS))
             .unwrap_or_default();
-        let n = day.iter().filter(|r| r.key == key).count();
+        let n = requeues_made(&day, &key);
         if !orphaned(t.state, now.saturating_sub(entered), held(d, t), m, n) {
             continue;
         }
@@ -220,17 +239,14 @@ pub fn requeue_orphans(d: &Arc<Daemon>, now: u64) -> Vec<u64> {
                 ..Default::default()
             },
         );
-        // Written whether or not it was accepted: a refusal that repeats must not loop.
-        let _ = d.store.add_health(
-            REQUEUED,
-            &key,
-            None,
-            &format!(
-                "{} min in landing: {r:?}",
-                now.saturating_sub(entered) / 60_000
-            ),
-            now,
+        let detail = format!(
+            "{} min in landing: {r:?}",
+            now.saturating_sub(entered) / 60_000
         );
+        // Every accepted requeue is a row; a refusal that repeats is written once a day.
+        if r.is_ok() || new_refusal(&day, &key, &detail) {
+            let _ = d.store.add_health(REQUEUED, &key, None, &detail, now);
+        }
         if r.is_ok() {
             tracing::info!(task = t.id.0, "landing with no batch or run: queued again");
             done.push(t.id.0);
@@ -414,6 +430,38 @@ mod tests {
         assert!(cause_holds(0, 5 * H, 6));
         assert!(!cause_holds(0, 6 * H, 6));
         assert!(cause_holds(0, 99 * H, 0));
+    }
+
+    #[test]
+    fn refused_requeues_do_not_use_up_the_days_limit() {
+        let row = |key: &str, detail: &str| HealthRow {
+            id: 0,
+            at_ms: 0,
+            kind: REQUEUED.into(),
+            key: key.into(),
+            session: None,
+            detail: detail.into(),
+        };
+        let refused = "40 min in landing: Err(\"#7 has a live run: 2 min ago\")";
+        let mut day = vec![row("7", refused); MAX_REQUEUES_PER_DAY];
+        let made = requeues_made(&day, "7");
+        assert_eq!(made, 0);
+        assert!(orphaned(State::Landing, DAY_MS, false, 30, made));
+        // The same reason is not written again, whatever its figures; another one is.
+        let later = "95 min in landing: Err(\"#7 has a live run: 11 min ago\")";
+        assert!(!new_refusal(&day, "7", later));
+        assert!(new_refusal(&day, "8", later));
+        assert!(new_refusal(
+            &day,
+            "7",
+            "95 min in landing: Err(\"already retried\")"
+        ));
+        day.extend(vec![
+            row("7", "40 min in landing: Ok((Landing, \"land\"))");
+            MAX_REQUEUES_PER_DAY
+        ]);
+        let made = requeues_made(&day, "7");
+        assert!(!orphaned(State::Landing, DAY_MS, false, 30, made));
     }
 
     #[test]
