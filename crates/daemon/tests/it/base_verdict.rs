@@ -53,7 +53,7 @@ fn a_moved_tip_is_checked_and_becomes_green() {
     let kept = base_verdict::verdict_of(&w.d, "scratch", &tip).unwrap();
     assert_eq!(kept, v);
     assert_eq!(
-        base_verdict::newest_green(&w.d, "scratch", &[tip.clone()]),
+        base_verdict::newest_green(&w.d, "scratch", std::slice::from_ref(&tip)),
         Some(tip)
     );
 }
