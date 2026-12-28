@@ -10,10 +10,15 @@ use support::lw::*;
 use support::*;
 
 fn toml() -> String {
-    "mode = \"direct\"\nwindow = \"1s\"\nmax_size = 5\nparallel = 4\nverify = \"after\"\n\
+    toml_with("")
+}
+
+fn toml_with(extra: &str) -> String {
+    format!(
+        "mode = \"direct\"\nwindow = \"1s\"\nmax_size = 5\nparallel = 4\nverify = \"after\"\n{extra}\
      [[tier]]\nname = \"batch\"\nsuites = [\"integration\"]\n\
      [[tier]]\nname = \"lint\"\nsuites = [\"lint\"]\n"
-        .to_string()
+    )
 }
 
 fn pid(w: &W) -> ProjectId {
@@ -48,6 +53,53 @@ fn tasks_that_qualify_alone_form_one_batch() {
     assert_eq!(solo.len(), 1, "{:?}", batches(&w));
     let ids: Vec<&str> = solo[0].tasks.split(',').collect();
     assert_eq!(ids.len(), 2, "{:?}", solo[0].tasks);
+}
+
+/// Queue `n` tasks while the daemon drains, then let it form groups of at most two.
+fn queued_and_landed(n: usize) -> (W, Vec<TaskId>) {
+    let w = world_built(&toml_with("solo_max_size = 2\n"), &[]);
+    w.d.landing().set_draining(true);
+    let tasks: Vec<TaskId> = (0..n)
+        .map(|i| {
+            let file = format!("d{i}/f.txt");
+            let t = w.task(&format!("t{i}"), &[(file.as_str(), "1")]);
+            // One at a time, so the queue order is the order of the ids.
+            wait_for("the task to queue", 120, || {
+                w.d.landing().queued(pid(&w)).contains(&t)
+            });
+            t
+        })
+        .collect();
+    w.d.landing().set_draining(false);
+    w.d.poke();
+    wait_for("all to land", 600, || tasks.iter().all(|t| w.landed(*t)));
+    (w, tasks)
+}
+
+/// The members of each group that landed alone, oldest group first.
+fn groups(w: &W) -> Vec<Vec<u64>> {
+    let mut rows = alone(w);
+    rows.sort_by_key(|b| b.id);
+    rows.iter()
+        .map(|b| {
+            let mut ids: Vec<u64> = b.tasks.split(',').map(|i| i.parse().unwrap()).collect();
+            ids.sort_unstable();
+            ids
+        })
+        .collect()
+}
+
+#[test]
+fn a_solo_group_takes_at_most_its_limit_in_queue_order() {
+    let (w, t) = queued_and_landed(3);
+    assert_eq!(groups(&w)[0], [t[0].0, t[1].0], "{:?}", batches(&w));
+}
+
+#[test]
+fn the_tasks_over_the_limit_form_the_next_group() {
+    let (w, t) = queued_and_landed(5);
+    let want = [vec![t[0].0, t[1].0], vec![t[2].0, t[3].0], vec![t[4].0]];
+    assert_eq!(groups(&w), want, "{:?}", batches(&w));
 }
 
 #[test]

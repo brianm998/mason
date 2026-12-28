@@ -450,6 +450,9 @@ struct State {
     semantic_pending: HashMap<TaskId, Vec<String>>,
     /// The `landing` wait recorded for each queued task: its run and the text it shows.
     queue_waits: HashMap<TaskId, (StepRunId, String)>,
+    /// Queued tasks that qualify to land alone and were over `solo_max_size` at the last look:
+    /// they wait for the next group (#4327).
+    next_group: HashSet<TaskId>,
     /// The last landing configuration of each project that this daemon read and accepted: used
     /// while the base's file is refused (a key or value this build does not know).
     last_good_config: HashMap<ProjectId, LandingConfig>,
@@ -4107,6 +4110,9 @@ fn queue_wait_text(d: &Daemon, pid: ProjectId, w: &Wait) -> String {
             None => format!("held after a red post-land run: {}", h.reason),
         };
     }
+    if d.landing.lock().next_group.contains(&w.task) {
+        return "waiting for the next group".into();
+    }
     let open: Vec<(u64, String)> = d
         .store
         .batches(Some(&pname), 50)
@@ -6262,6 +6268,12 @@ fn form_and_start(
     let (red_solos, other_solos): (Vec<Wait>, Vec<Wait>) = solos
         .into_iter()
         .partition(|w| red_tasks.contains(&w.task.0));
+    {
+        let mut g = d.landing.lock();
+        for w in &waiting {
+            g.next_group.remove(&w.task);
+        }
+    }
     let red_wait = start_solo_group(d, pid, &cfg, red_solos);
     let solo_wait = start_solo_group(d, pid, &cfg, other_solos).or(red_wait);
     note_overlaps(d, pid, &normal, &waiting);
@@ -6409,7 +6421,8 @@ fn form_and_start(
     (left, next_wait.or(solo_wait))
 }
 
-/// One batch for every task that qualifies alone and is not kept apart from another in it: one
+/// One batch for the tasks that qualify alone and are not kept apart from another in it, at most
+/// `solo_max_size` of them, the front of the queue first (#4327): one
 /// lint, one build, one push, one post-land run (#3131). Like any batch it runs alongside the
 /// running ones only when their footprints allow; otherwise the tasks stay queued and are looked
 /// at again soon. Returns how long to wait before looking again.
@@ -6417,14 +6430,21 @@ fn start_solo_group(
     d: &Arc<Daemon>,
     pid: ProjectId,
     cfg: &LandingConfig,
-    solos: Vec<Wait>,
+    mut solos: Vec<Wait>,
 ) -> Option<Duration> {
     if solos.is_empty() {
         return None;
     }
     let mut members: Vec<Wait> = vec![];
     let mut left_out = false;
+    let mut over: Vec<TaskId> = vec![];
+    solos.sort_by_key(|w| (w.rank, w.task.0));
     for w in solos {
+        if cfg.solo_max_size > 0 && members.len() >= cfg.solo_max_size {
+            over.push(w.task);
+            left_out = true;
+            continue;
+        }
         let apart = apart_of(d, pid, w.task.0);
         if members.iter().any(|m| apart.contains(&m.task.0)) {
             left_out = true;
@@ -6432,6 +6452,7 @@ fn start_solo_group(
         }
         members.push(w);
     }
+    d.landing.lock().next_group.extend(over);
     let fp = batch_footprint(&members);
     let running: Vec<Footprint> = {
         let g = d.landing.lock();
@@ -6459,7 +6480,7 @@ fn start_solo_group(
         take(d, pid, w.task);
     }
     start(d, pid, members, cfg.clone(), "solo", None);
-    // Tasks kept apart stay queued for the next group.
+    // Tasks kept apart, or over the limit, stay queued for the next group.
     left_out.then(|| Duration::from_secs(1))
 }
 

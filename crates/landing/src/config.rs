@@ -8,6 +8,7 @@
 //! base     = "develop"
 //! window   = "20m"        # collect from the oldest ready task
 //! max_size = 0            # 0 means no cap
+//! solo_max_size = 8       # the most tasks in a group that lands alone (0: no cap)
 //! parallel = 2            # extra batches only if files and suites don't overlap
 //! speculate = 4           # stack batches on running ones, window of up to 4 (0: off)
 //!
@@ -195,6 +196,9 @@ pub struct LandingConfig {
     pub window: Duration,
     /// 0 means no cap.
     pub max_size: usize,
+    /// The most tasks in one group that lands alone under `verify = "after"` (#4327). 0 means
+    /// no cap.
+    pub solo_max_size: usize,
     /// Batches running at once (they must not overlap in files or suites).
     pub parallel: usize,
     /// The cap of the speculative window (task 1385): the most batches in verification at once
@@ -326,6 +330,7 @@ impl Default for LandingConfig {
             base: None,
             window: Duration::ZERO,
             max_size: 0,
+            solo_max_size: DEFAULT_SOLO_MAX_SIZE,
             parallel: 1,
             speculate: 0,
             tiers: vec![],
@@ -470,6 +475,9 @@ impl Default for TestingPauseHint {
 /// The default of `fix_task_rounds`.
 pub const DEFAULT_FIX_TASK_ROUNDS: u32 = 3;
 
+/// The default of `solo_max_size`.
+pub const DEFAULT_SOLO_MAX_SIZE: usize = 8;
+
 /// The default of `[plan] predict_jobs`.
 pub const DEFAULT_PREDICT_JOBS: usize = 4;
 
@@ -481,6 +489,7 @@ pub const TOP: &[&str] = &[
     "base",
     "window",
     "max_size",
+    "solo_max_size",
     "parallel",
     "speculate",
     "tier",
@@ -550,6 +559,10 @@ fn parse_with(text: &str, lenient: bool) -> Result<LandingConfig, Vec<String>> {
             "max_size" => match v.as_integer() {
                 Some(n) if n >= 0 => c.max_size = n as usize,
                 _ => p.push("max_size: must be a whole number (0 means no cap)".into()),
+            },
+            "solo_max_size" => match v.as_integer() {
+                Some(n) if n >= 0 => c.solo_max_size = n as usize,
+                _ => p.push("solo_max_size: must be a whole number (0 means no cap)".into()),
             },
             "parallel" => match v.as_integer() {
                 Some(n) if (1..=16).contains(&n) => c.parallel = n as usize,
@@ -1582,6 +1595,9 @@ ladder = ["rerun-failed", "blame-by-impact", "bisect", "ask"]
         assert_eq!(c.batch_suites().unwrap(), ["integration"]);
         assert_eq!(c.post_land().unwrap().on_red.as_deref(), Some("freeze"));
         assert_eq!(c.ladder.len(), 4);
+        assert_eq!(c.solo_max_size, 8, "the default");
+        assert_eq!(parse("solo_max_size = 3").unwrap().solo_max_size, 3);
+        assert_eq!(parse("solo_max_size = 0").unwrap().solo_max_size, 0);
     }
 
     #[test]
@@ -1646,6 +1662,7 @@ ladder = ["rerun-failed", "blame-by-impact", "bisect", "ask"]
             ("mode = 3", "mode: must be a string"),
             ("window = \"soon\"", "window:"),
             ("max_size = -1", "max_size:"),
+            ("solo_max_size = -1", "solo_max_size:"),
             ("parallel = 0", "parallel:"),
             ("speculate = 17", "speculate:"),
             ("speculate = -1", "speculate:"),
