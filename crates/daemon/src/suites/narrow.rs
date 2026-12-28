@@ -1192,6 +1192,19 @@ pub(super) fn narrow_packages_for_step(
             return Err(Some(nothing_in_groups(&suite.name, f)));
         }
     }
+    let (mut n, mut selected) = (n, selected);
+    let widened = fit_narrow(&mut n, |n| narrowed_len(suite, n)).map_err(|len| {
+        eprintln!(
+            "suite {}: runs whole because {}",
+            suite.name,
+            too_long_why(len)
+        );
+        None
+    })?;
+    if !widened.is_empty() {
+        // Which of a widened target's tests run is not named, so the selection check is off.
+        selected.clear();
+    }
     let mut s = suite.clone();
     s.command = crate::scope::expand(dc, &n, false);
     let medians = c.d.store.target_medians(&c.project.id, &suite.name).ok();
@@ -1201,13 +1214,6 @@ pub(super) fn narrow_packages_for_step(
     s.dev_shard_command = shard;
     if let Some(db) = &suite.dev_build {
         s.build = Some(crate::scope::expand(db, &n, true));
-    }
-    if let Some(len) = oversized_command(&s) {
-        eprintln!(
-            "suite {}: runs whole because the narrowed command is {len} bytes (limit {NARROWED_COMMAND_MAX_BYTES})",
-            suite.name
-        );
-        return Err(None);
     }
     s.min_tests = 1;
     s.narrowed = true;
@@ -1227,6 +1233,10 @@ pub(super) fn narrow_packages_for_step(
         Some(x) => format!("{note}; {x}"),
         None => note,
     };
+    if let Some(w) = widened_note(&suite.name, &widened) {
+        eprintln!("suite {w}");
+        note = format!("{note}; {w}");
+    }
     // What made the pick the size it is (the first of the narrowing's notes).
     if let Some(w) = what_drove {
         eprintln!("suite {}: {w}", suite.name);
@@ -1853,6 +1863,7 @@ pub(crate) fn narrow_for_batch_paths(
             }
         }
     }
+    let widened = fit_narrow(&mut n, |n| narrowed_len(suite, n)).map_err(too_long_why)?;
     // A pick whose whole-package groups cover every workspace member is the whole suite: its
     // own `command` runs the same tests in one build (decision 2086). Running whole never runs
     // fewer tests than the pick.
@@ -1884,6 +1895,10 @@ pub(crate) fn narrow_for_batch_paths(
         }
     );
     let note = match split_note {
+        Some(x) => format!("{note}; {x}"),
+        None => note,
+    };
+    let note = match widened_note(&suite.name, &widened) {
         Some(x) => format!("{note}; {x}"),
         None => note,
     };
@@ -2012,7 +2027,7 @@ pub fn narrow_for_split_delta(
         ));
     }
     let named = named_in(suite);
-    let n = match crate::scope::narrow_against(
+    let mut n = match crate::scope::narrow_against(
         wt,
         &paths,
         crate::scope::wants_tests(dc),
@@ -2024,6 +2039,7 @@ pub fn narrow_for_split_delta(
         Err(why) if picks_nothing(&why) => return Ok(DeltaPick::Nothing(why)),
         Err(why) => return Err(why),
     };
+    let widened = fit_narrow(&mut n, |n| narrowed_len(suite, n)).map_err(too_long_why)?;
     let mut s = suite.clone();
     s.command = crate::scope::expand(dc, &n, false);
     let (shard, _) = dev_shard_noted(suite, &n, medians, true);
@@ -2040,6 +2056,10 @@ pub fn narrow_for_split_delta(
         n.describe(),
         all.len()
     );
+    let note = match widened_note(&suite.name, &widened) {
+        Some(x) => format!("{note}; {x}"),
+        None => note,
+    };
     let lines = match n {
         crate::scope::Narrow::Packages(p) => p,
         crate::scope::Narrow::Targets(t) => t,
@@ -2274,8 +2294,74 @@ pub(super) fn landing_tier(d: &Daemon, pid: ProjectId) -> Vec<String> {
         .unwrap_or_default()
 }
 
-/// One `sh -c` argument is capped at 128 KiB on Linux; a narrowed command over this runs whole.
+/// One `sh -c` argument is capped at 128 KiB on Linux; a narrowed command over this is widened
+/// ([`fit_narrow`]), and one that still is over it runs whole.
 pub(crate) const NARROWED_COMMAND_MAX_BYTES: usize = 96 * 1024;
+
+/// The longest command that `suite`'s templates make of the pick `n`: its `dev_command`,
+/// `dev_build` and `dev_shard_command`.
+pub(crate) fn narrowed_len(suite: &Suite, n: &crate::scope::Narrow) -> usize {
+    [
+        (&suite.dev_command, false),
+        (&suite.dev_build, true),
+        (&suite.dev_shard_command, false),
+    ]
+    .into_iter()
+    .filter_map(|(t, build)| Some(crate::scope::expand(t.as_deref()?, n, build).len()))
+    .max()
+    .unwrap_or(0)
+}
+
+/// Fits the pick `n` to [`NARROWED_COMMAND_MAX_BYTES`], `len` giving the longest command made of
+/// it: while that is over the limit, the group with the longest list of test names becomes its
+/// whole test target, which runs more tests and never fewer. Gives the targets widened, or as
+/// `Err` the length of a pick that cannot fit, which runs whole.
+pub(crate) fn fit_narrow(
+    n: &mut crate::scope::Narrow,
+    len: impl Fn(&crate::scope::Narrow) -> usize,
+) -> Result<Vec<String>, usize> {
+    let mut widened = vec![];
+    loop {
+        let now = len(n);
+        if now <= NARROWED_COMMAND_MAX_BYTES {
+            return Ok(widened);
+        }
+        let crate::scope::Narrow::Targets(groups) = n else {
+            return Err(now);
+        };
+        let target = groups
+            .iter()
+            .filter_map(|g| g.split_once(" -- "))
+            .max_by_key(|(_, names)| names.len())
+            .map(|(target, _)| target.to_string())
+            .ok_or(now)?;
+        // The whole target stands where its first group did and covers its other groups.
+        let mut placed = false;
+        groups.retain_mut(|g| {
+            if g.split(" -- ").next() != Some(target.as_str()) {
+                return true;
+            }
+            g.clone_from(&target);
+            !std::mem::replace(&mut placed, true)
+        });
+        widened.push(target);
+    }
+}
+
+/// What a suite's note says of the targets [`fit_narrow`] widened.
+pub(crate) fn widened_note(suite: &str, widened: &[String]) -> Option<String> {
+    (!widened.is_empty()).then(|| {
+        format!(
+            "{suite}: the list of test names was too long for one command, so these run whole: {}",
+            widened.join(", ")
+        )
+    })
+}
+
+/// Why a pick that [`fit_narrow`] cannot fit runs whole.
+pub(crate) fn too_long_why(len: usize) -> String {
+    format!("the narrowed command is {len} bytes (limit {NARROWED_COMMAND_MAX_BYTES})")
+}
 
 /// The longest of a suite's command, build and shard command, when it is over the bound.
 fn oversized_command(s: &Suite) -> Option<usize> {
@@ -2593,6 +2679,55 @@ mod narrow_batch_tests {
         let mut s = suite();
         s.dev_shard_command = Some("z".repeat(NARROWED_COMMAND_MAX_BYTES + 9));
         assert_eq!(oversized_command(&s), Some(NARROWED_COMMAND_MAX_BYTES + 9));
+    }
+
+    /// `count` filters of 100 bytes each.
+    fn names(prefix: &str, count: usize) -> String {
+        (0..count)
+            .map(|i| format!("{prefix}{i:0>99}"))
+            .collect::<Vec<_>>()
+            .join(" ")
+    }
+
+    #[test]
+    fn the_longest_name_list_is_widened_to_its_target_until_the_command_fits() {
+        use crate::scope::Narrow;
+        let mut s = suite();
+        s.dev_build = Some("cargo test {tests_for_change} --no-run".into());
+        let short = "-p b --lib -- one two".to_string();
+        let mut n = Narrow::Targets(vec![
+            short.clone(),
+            format!("-p a --test it -- {}", names("a", 1200)),
+            format!("-p c --lib -- {}", names("c", 300)),
+        ]);
+        let widened = fit_narrow(&mut n, |n| narrowed_len(&s, n)).unwrap();
+        assert_eq!(widened, ["-p a --test it"]);
+        let Narrow::Targets(groups) = &n else {
+            panic!("{n:?}")
+        };
+        assert_eq!(groups[..2], [short, "-p a --test it".to_string()]);
+        assert!(groups[2].starts_with("-p c --lib -- c"), "kept its names");
+        assert!(narrowed_len(&s, &n) <= NARROWED_COMMAND_MAX_BYTES);
+        // Another group of a widened target is covered by it.
+        let mut n = Narrow::Targets(vec![
+            format!("-p a --lib -- {}", names("a", 1200)),
+            "-p a --lib -- one".into(),
+        ]);
+        fit_narrow(&mut n, |n| narrowed_len(&s, n)).unwrap();
+        assert_eq!(n, Narrow::Targets(vec!["-p a --lib".into()]));
+    }
+
+    #[test]
+    fn a_pick_that_cannot_fit_runs_whole() {
+        use crate::scope::Narrow;
+        let s = suite();
+        // No list of names to widen: the targets alone are over the limit.
+        let mut n = Narrow::Targets((0..6000).map(|i| format!("-p a --test t{i}")).collect());
+        let len = narrowed_len(&s, &n);
+        assert!(len > NARROWED_COMMAND_MAX_BYTES);
+        assert_eq!(fit_narrow(&mut n, |n| narrowed_len(&s, n)), Err(len));
+        let mut n = Narrow::Packages((0..20000).map(|i| format!("p{i}")).collect());
+        assert!(fit_narrow(&mut n, |n| narrowed_len(&s, n)).is_err());
     }
 
     #[test]

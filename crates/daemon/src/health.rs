@@ -485,6 +485,15 @@ pub fn gather(d: &Arc<Daemon>, now: u64) -> Facts {
             let batch_quiet = (t.state == State::Landing)
                 .then(|| batch_quiet_ms(d, t, &downs, now))
                 .flatten();
+            // Parked for the owner's approval of a workflow edit: in the broker's line or in
+            // the task's activity.
+            let workflow_approval = wait
+                .as_deref()
+                .and_then(health::workflow_approval_wait)
+                .or_else(|| match &t.activity {
+                    Activity::Waiting(WaitReason::On(on)) => health::workflow_approval_wait(on),
+                    _ => None,
+                });
             if running
                 && silent > 0
                 && wait.is_none()
@@ -611,6 +620,7 @@ pub fn gather(d: &Arc<Daemon>, now: u64) -> Facts {
                     .as_deref()
                     .filter(|w| w.contains("can never start here"))
                     .map(|w| w[w.find("can never start here").unwrap_or(0)..].to_string()),
+                workflow_approval,
             });
         } else if t.state == State::Queued {
             if let Some(r) = wait.clone() {
@@ -636,6 +646,7 @@ pub fn gather(d: &Arc<Daemon>, now: u64) -> Facts {
                     hold_on: None,
                     base_red: None,
                     never_starts: None,
+                    workflow_approval: None,
                 });
             }
         }
@@ -764,6 +775,7 @@ pub fn gather(d: &Arc<Daemon>, now: u64) -> Facts {
         if worst > x.late_worst_ms {
             x.late_worst_ms = worst;
             x.late_work = work;
+            (x.late_load, x.late_marks) = parse_late_context(&r.detail);
         }
     }
     let mut fails = 0;
@@ -1137,12 +1149,40 @@ pub fn tick(d: &Arc<Daemon>, now: u64) -> Tick {
     out
 }
 
-/// A `late` row's detail: `<count> worst_ms=<ms> work=<label>`.
-pub fn late_detail(count: u64, worst_ms: u64, work: &str) -> String {
+/// A `late` row's detail: `<count> worst_ms=<ms> work=<label> load=<pct|none>
+/// marks=<label,label|none>`.
+pub fn late_detail(
+    count: u64,
+    worst_ms: u64,
+    work: &str,
+    load_pct: Option<u32>,
+    marks: &[&str],
+) -> String {
+    let load = load_pct.map_or_else(|| "none".to_string(), |p| p.to_string());
+    let marks = if marks.is_empty() {
+        "none".to_string()
+    } else {
+        marks.join(",").replace(' ', "_")
+    };
     format!(
-        "{count} worst_ms={worst_ms} work={}",
+        "{count} worst_ms={worst_ms} work={} load={load} marks={marks}",
         work.replace(' ', "_")
     )
+}
+
+/// The load and marked labels of a `late` row. A row without them is load unknown, no marks.
+pub fn parse_late_context(s: &str) -> (Option<u32>, Vec<String>) {
+    let (mut load, mut marks) = (None, Vec::new());
+    for t in s.split_whitespace() {
+        if let Some(v) = t.strip_prefix("load=") {
+            load = v.parse().ok();
+        } else if let Some(v) = t.strip_prefix("marks=") {
+            if v != "none" {
+                marks = v.split(',').map(str::to_string).collect();
+            }
+        }
+    }
+    (load, marks)
 }
 
 /// Read a `late` row's detail as (count, worst ms, label). A bare count is worst 0, label `none`.
@@ -1170,11 +1210,15 @@ pub fn note_late_loop(d: &Daemon, now: u64) {
         .last()
         .and_then(|r| r.detail.parse().ok())
         .unwrap_or(0);
-    let (worst, work) = d.take_late_window();
+    let w = d.take_late_window();
     if n > last {
-        let _ = d
-            .store
-            .add_health("late", "", None, &late_detail(n - last, worst, work), now);
+        let _ = d.store.add_health(
+            "late",
+            "",
+            None,
+            &late_detail(n - last, w.worst_ms, w.work, w.load_pct, &w.marks),
+            now,
+        );
     }
     if n != last {
         let _ = d.store.add_health("stalls", "", None, &n.to_string(), now);
