@@ -22713,6 +22713,10 @@ impl Runner {
             ran.unfinished = true;
             return Ok(ran);
         }
+        crate::suites::red_alone::sift_run(d, self.pid, &tip, &mut r);
+        if r.green {
+            return Ok(ran);
+        }
         ran.green = false;
         ran.fixes = crate::outside_push::record_red(d, self.pid, &p.id, &tip, &r);
         Ok(ran)
@@ -22971,6 +22975,13 @@ impl Runner {
         // Only what ran and failed is red (#3388, #3552): otherwise the run is unfinished, with
         // no hold, no task and no bisect. Its scripts continue on the next post-land run, or
         // stay owed as debts.
+        let alone = crate::suites::red_alone::sift_run(d, self.pid, &tip, &mut r);
+        if !alone.is_empty() {
+            let _ = d.store.append_batch_note(last_batch, &alone);
+            if r.green {
+                return PostLandEnd::Green(alone);
+            }
+        }
         let real_red = post_land_red(&r);
         if real_red.is_empty() {
             let left = r.failed.iter().cloned().collect::<Vec<_>>().join(", ");
@@ -23150,6 +23161,11 @@ impl Runner {
         } else {
             r
         };
+        let mut r = r;
+        let alone = crate::suites::red_alone::sift_run(d, self.pid, &tip, &mut r);
+        if !alone.is_empty() {
+            let _ = d.store.append_batch_note(last_batch, &alone);
+        }
         let real_red = post_land_red(&r);
         if r.green {
             lift_red_entries(d, &r);

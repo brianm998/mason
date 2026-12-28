@@ -1398,15 +1398,31 @@ pub fn follow(
                     let warned = warned_jobs(d, pid, &logs);
                     let all_warned =
                         !red.is_empty() && red.iter().all(|j| warned.contains_key(&j.job));
+                    // A test that passes alone is nobody's red (#4448).
+                    let alone = crate::suites::red_alone::sift_logs(d, pid, &r.sha, &logs);
+                    let all_passed = !red.is_empty()
+                        && red
+                            .iter()
+                            .all(|j| alone.cleared.contains(&j.job) || warned.contains_key(&j.job));
                     let red: Vec<full::RedJob> = red
                         .into_iter()
-                        .filter(|j| !warned.contains_key(&j.job))
+                        .filter(|j| {
+                            !warned.contains_key(&j.job) && !alone.cleared.contains(&j.job)
+                        })
                         .collect();
                     record_red(d, pid, name, &r.sha, &red);
                     let mut parts =
                         file_groups(d, pid, ci, name, r, &jobs, &grouped, &logs, &branch, false);
                     parts.extend(note_never_run(d, pid, never));
-                    let (verdict, why) = if all_warned {
+                    if !alone.note.is_empty() {
+                        parts.push(alone.note.clone());
+                    }
+                    let (verdict, why) = if all_passed && !all_warned {
+                        (
+                            full::GREEN,
+                            "tests failed under load and passed alone; develop had moved on",
+                        )
+                    } else if all_warned {
                         (
                             full::GREEN,
                             "only warnings; develop had moved on, so not rerun",
@@ -1791,7 +1807,12 @@ fn classify_and_file(
             }
         })
         .collect();
+    // A test that passes alone is nobody's red (#4448).
+    let alone = crate::suites::red_alone::sift_logs(d, pid, &run.sha, &logs);
     let mut parts = file_groups(d, pid, ci, name, run, &jobs, &grouped, &logs, base, true);
+    if !alone.note.is_empty() {
+        parts.push(alone.note.clone());
+    }
     if grouped.infra + grouped.unfinished > 0 {
         parts.push(format!(
             "{} job(s) cancelled, infrastructure or unfinished, not filed",
@@ -1802,13 +1823,17 @@ fn classify_and_file(
     let warned = warned_jobs(d, pid, &logs);
     let red_jobs: Vec<full::RedJob> = red_jobs
         .into_iter()
-        .filter(|r| !warned.contains_key(&r.job))
+        .filter(|r| !warned.contains_key(&r.job) && !alone.cleared.contains(&r.job))
         .collect();
     let real_red = grouped
         .groups
         .iter()
         .filter(|g| g.kind == Kind::Red)
-        .any(|g| g.legs.iter().any(|l| !warned.contains_key(&l.job)));
+        .any(|g| {
+            g.legs
+                .iter()
+                .any(|l| !warned.contains_key(&l.job) && !alone.cleared.contains(&l.job))
+        });
     let verdict = if real_red {
         full::RED
     } else if grouped.groups.is_empty() && grouped.infra + grouped.unfinished > 0 {
@@ -1922,7 +1947,14 @@ fn file_groups(
     if let Some(w) = &warning {
         note_warning(d, pid, name, &run.sha, w);
     }
-    for u in units {
+    let alone = crate::suites::red_alone::sift_logs(d, pid, &run.sha, logs);
+    for mut u in units {
+        // The tests that passed alone are nobody's (#4448).
+        let named = !u.names.is_empty();
+        u.names.retain(|n| !alone.passed.contains(n));
+        if named && u.names.is_empty() {
+            continue;
+        }
         let called = u
             .group
             .clone()

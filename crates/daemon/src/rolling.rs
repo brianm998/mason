@@ -515,6 +515,47 @@ pub fn pass(
             (i.clone(), log)
         })
         .collect();
+    // A test that passes alone is nobody's red (#4448).
+    let mut alone_notes = vec![];
+    let mut passed_alone: Vec<Id> = vec![];
+    for suite in &suites {
+        let ids: Vec<&Id> = reds
+            .iter()
+            .map(|r| &r.0)
+            .filter(|i| i.group != EXIT && group_of(suite) == i.group)
+            .collect();
+        if ids.is_empty() {
+            continue;
+        }
+        let names: Vec<String> = ids.iter().map(|i| i.name.clone()).collect();
+        let printed: Vec<&str> = reds.iter().map(|r| r.1.as_str()).collect();
+        let alone = crate::suites::red_alone::sift(
+            d,
+            &crate::suites::red_alone::Red {
+                project: pid,
+                commit: &tip,
+                suite: &suite.name,
+                tests: &names,
+                printed: &printed.join("\n"),
+                held: false,
+                command: None,
+                build: None,
+            },
+        );
+        passed_alone.extend(
+            ids.into_iter()
+                .filter(|i| alone.passed(&i.name))
+                .cloned(),
+        );
+        if !alone.note.is_empty() {
+            alone_notes.push(alone.note);
+        }
+    }
+    passed_on_rerun(d, &project.id, &passed_alone, &tip);
+    let reds: Vec<(Id, String)> = reds
+        .into_iter()
+        .filter(|r| !passed_alone.contains(&r.0))
+        .collect();
     let filed = file_reds(d, pid, schedule, cfg, &suites, &tip, &reds, &before);
     note_tested(d, &project.id, &all, &tip, &mut changes, now);
     let mut said = format!(
@@ -526,6 +567,9 @@ pub fn pass(
     );
     if !filed.is_empty() {
         said += &format!("; filed {}", filed.join(", "));
+    }
+    if !alone_notes.is_empty() {
+        said += &format!("; {}", alone_notes.join("; "));
     }
     if !lost.is_empty() {
         said += &format!("; {} slice(s) not run: {}", lost.len(), lost.join("; "));

@@ -10575,6 +10575,15 @@ fn command_job(c: &Ctx) {
                                         builds_first(c).as_deref(),
                                         &base_cmd,
                                         &tests,
+                                        &|t| {
+                                            let one = crate::basecheck::base_command(
+                                                &cmd,
+                                                filter,
+                                                filter_off,
+                                                &[t.to_string()],
+                                            );
+                                            (one != cmd).then_some(one)
+                                        },
                                         &mut notes,
                                     ) {
                                         rest.retain(|t| !e.tests.contains(t));
