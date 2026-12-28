@@ -31,7 +31,7 @@ pub mod tiers;
 pub mod validate;
 mod watch;
 
-pub use model::{AgentProfile, Definition, Join, Problem, RepeatMode, Step, StepType};
+pub use model::{AgentProfile, AgentRun, Definition, Join, Problem, RepeatMode, Step, StepType};
 pub use parse::{parse, parse_with, Plugins};
 /// Every key a `[suite.*]` table accepts (the unused-keys test reads it).
 pub use testing_parse::SUITE_KEYS;

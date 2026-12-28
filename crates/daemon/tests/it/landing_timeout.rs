@@ -223,14 +223,22 @@ echo "ok 1 - integration"
     wait_for("the split to run one task alone", 240, || held.exists());
     // Past the default cap of 30 minutes, while that probe hangs.
     w.d.landing().advance_cause_clock(Duration::from_secs(3600));
+    // Nobody goes back at the cap: the two are tested apart, and each then hangs alone.
     wait_for("both to go back", 240, || {
         w.sent_back(t1).is_some() && w.sent_back(t2).is_some()
     });
+    let notes = batch_notes(&w);
+    assert!(
+        notes
+            .iter()
+            .any(|n| n.contains("on_red.cause_cap") && n.contains("nobody is sent back")),
+        "{notes:?}"
+    );
     for t in [t1, t2] {
         let why = w.sent_back(t).unwrap();
-        assert!(why.contains("on_red.cause_cap"), "{why}");
+        assert!(why.contains("integration"), "{why}");
     }
-    let notes = batch_notes(&w);
+    assert!(!w.landed(t1) && !w.landed(t2));
     assert!(
         !notes.iter().any(|n| n.contains("reproduces it alone")),
         "{notes:?}"

@@ -38,7 +38,7 @@ use mason_core::landing_step::{place, steps_view, PostLandEnd, StepId};
 use mason_core::progress::{Change, Figure};
 use mason_core::*;
 use mason_landing::audit::{self, Removal};
-use mason_landing::batch::{Assembled, Batch, BatchTask, Finish};
+use mason_landing::batch::{Assembled, Batch, BatchTask, Finish, PushHold};
 use mason_landing::config::{self, LandingConfig, Rung};
 use mason_landing::git;
 use mason_landing::plan::{self, Candidate, Footprint, Formation};
@@ -264,6 +264,8 @@ struct Running {
     link: Arc<Link>,
     /// Every member fixes a red on the base: no other batch starts while it runs.
     red: bool,
+    /// Its members: a half of a red batch waits while one of its family is in a batch (#4325).
+    tasks: Vec<u64>,
 }
 
 /// Where a running batch stands, for the batch stacked on it.
@@ -1810,6 +1812,7 @@ impl Landing {
                 footprint: Footprint::default(),
                 link: Arc::new(Link::default()),
                 red: false,
+                tasks: vec![],
             });
         }
     }
@@ -3990,6 +3993,9 @@ pub(crate) fn deliver(d: &Arc<Daemon>, task: TaskId, v: Verdict) {
     if matches!(v, Verdict::Landed | Verdict::FixedForward(_)) {
         let _ = crate::proposals::file_follow_up(d, task);
     }
+    if !matches!(v, Verdict::Held | Verdict::Waiting(_) | Verdict::OwnerHold) {
+        crate::landing_division::settled(d, task);
+    }
     // A task that leaves landing without landing keeps no force mark (#2391).
     if !matches!(v, Verdict::Landed | Verdict::Held) {
         let _ = d.store.clear_force(task.0, None);
@@ -4116,6 +4122,11 @@ fn coordinate(
 /// Why a queued task is not in a batch, in words for the `landing` wait. Reads only.
 fn queue_wait_text(d: &Daemon, pid: ProjectId, w: &Wait) -> String {
     let pname = d.project(pid).map(|p| p.id.clone()).unwrap_or_default();
+    if let Some(p) = landing_pause(d, pid) {
+        if !ordered(flag_of(d, w).as_deref()) {
+            return crate::attention::pause_words(&p);
+        }
+    }
     if let Some(f) = d
         .store
         .freezes()
@@ -4143,7 +4154,14 @@ fn queue_wait_text(d: &Daemon, pid: ProjectId, w: &Wait) -> String {
         .filter(|b| b.finished_at.is_none())
         .map(|b| (b.id, b.phase))
         .collect();
-    wait_text(&open, &d.landing.red_batches(pid))
+    let wait = wait_text(&open, &d.landing.red_batches(pid));
+    match crate::landing_division::read(&d.store, &pname)
+        .into_iter()
+        .find(|m| m.task == w.task.0 && m.head == w.head)
+    {
+        Some(m) => format!("{} ({}): {wait}", m.label(), m.why),
+        None => wait,
+    }
 }
 
 /// The wait of a queued task, given the unfinished batches and those of them that are red.
@@ -4227,7 +4245,11 @@ fn record_queue_waits(d: &Arc<Daemon>, pid: ProjectId) {
             EventKind::WaitStarted {
                 task: w.task,
                 on: text.clone(),
-                class: Some("landing".into()),
+                class: Some(if text.starts_with("paused by ") {
+                    "pause".into()
+                } else {
+                    "landing".into()
+                }),
             },
         ) {
             d.landing.lock().queue_waits.insert(w.task, (w.run, text));
@@ -6107,6 +6129,16 @@ fn form_and_start(
     };
     // Trial merges of the waiting tasks run in the background; forming uses what is cached (#2822).
     crate::conflictpredict::refresh(d, pid, &cfg, &queued);
+    if landing_pause(d, pid).is_some() {
+        start_ordered_only(d, pid, &waiting, &cfg);
+        // A deliberate hold is not idleness. A lift wakes this; an expiry is seen at the next
+        // look.
+        let mut g = d.landing.lock();
+        g.idle_ms.remove(&pid);
+        g.collecting.remove(&pid);
+        let left = g.waiting.get(&pid).map_or(0, Vec::len);
+        return (left, Some(Duration::from_secs(1)));
+    }
     // Batches of the dead daemon that can be reopened start again as they were, before anything
     // new is formed: their tasks may not go into another batch meanwhile.
     let mut hold_for_offer = false;
@@ -6181,6 +6213,11 @@ fn form_and_start(
     let mut singles: Vec<(Wait, String)> = vec![];
     // Tasks that qualify to land alone under `verify = "after"`: they land together (#3131).
     let mut solos: Vec<Wait> = vec![];
+    // The halves of red batches, each formed as a batch of its own (#4325).
+    let queued_heads: Vec<(u64, String)> =
+        waiting.iter().map(|w| (w.task.0, w.head.clone())).collect();
+    let division = crate::landing_division::current(d, &pname, &queued_heads);
+    let mut halves: BTreeMap<(u64, u8), Vec<Wait>> = BTreeMap::new();
     // The base tip for this pass, read (after the fetch if due) by the first task that needs it.
     let mut pass_tip: Option<Result<String, String>> = None;
     for w in &waiting {
@@ -6232,6 +6269,10 @@ fn form_and_start(
                 {
                     continue;
                 }
+                if let Some(m) = division.iter().find(|m| m.task == w.task.0) {
+                    halves.entry((m.batch, m.half)).or_default().push(w.clone());
+                    continue;
+                }
                 // `verify = "after"`: a task tested on the base as it is lands alone, now.
                 // A task the freeze does not hold (the check above) may land alone under it too
                 // (#3373).
@@ -6278,7 +6319,7 @@ fn form_and_start(
         // Nothing for a closed window to form.
         d.landing.lock().close_window.remove(&pid);
     }
-    if normal.is_empty() && singles.is_empty() && solos.is_empty() {
+    if normal.is_empty() && singles.is_empty() && solos.is_empty() && halves.is_empty() {
         // Every waiting task is held behind a freeze: a deliberate hold, not idleness.
         d.landing.lock().idle_ms.remove(&pid);
     }
@@ -6292,6 +6333,8 @@ fn form_and_start(
         .partition(|w| red_tasks.contains(&w.task.0));
     let red_wait = start_solo_group(d, pid, &cfg, red_solos);
     let solo_wait = start_solo_group(d, pid, &cfg, other_solos).or(red_wait);
+    let half_wait = start_halves(d, pid, &cfg, &division, halves);
+    let solo_wait = solo_wait.or(half_wait);
     note_overlaps(d, pid, &normal, &waiting);
     note_difficult(d, pid, &cfg, &normal, &waiting);
     let now = landing_clock(d);
@@ -6435,6 +6478,97 @@ fn form_and_start(
     }
     let left = d.landing.lock().waiting.get(&pid).map_or(0, Vec::len);
     (left, next_wait.or(solo_wait))
+}
+
+/// A batch for each half of a red batch (#4325), one of a family at a time: two that break the
+/// build only together must not both land on trees that did not hold the other. Returns how long
+/// to wait before looking again when one has to wait.
+fn start_halves(
+    d: &Arc<Daemon>,
+    pid: ProjectId,
+    cfg: &LandingConfig,
+    division: &[crate::landing_division::Member],
+    halves: BTreeMap<(u64, u8), Vec<Wait>>,
+) -> Option<Duration> {
+    let mut wait = None;
+    for group in halves.into_values() {
+        let mut members: Vec<Wait> = vec![];
+        for w in group {
+            let apart = apart_of(d, pid, w.task.0);
+            if !members.iter().any(|m| apart.contains(&m.task.0)) {
+                members.push(w);
+            }
+        }
+        let fp = batch_footprint(&members);
+        let family: BTreeSet<u64> = division
+            .iter()
+            .filter(|m| members.iter().any(|w| w.task.0 == m.task))
+            .flat_map(|m| m.family.iter().copied())
+            .collect();
+        let (busy, running): (bool, Vec<Footprint>) = {
+            let g = d.landing.lock();
+            let searching = &g.searching;
+            let v = g.running.get(&pid).map_or(&[][..], Vec::as_slice);
+            let all: Vec<(Footprint, bool)> = v
+                .iter()
+                .map(|r| {
+                    (
+                        r.footprint.clone(),
+                        searching.contains(&(Arc::as_ptr(&r.link) as usize)),
+                    )
+                })
+                .collect();
+            (
+                v.iter().any(|r| r.tasks.iter().any(|t| family.contains(t))),
+                plan::holding_lane(&all),
+            )
+        };
+        if busy || !plan::may_run_alongside(&running, &fp, cfg.parallel) {
+            wait = Some(Duration::from_secs(1));
+            continue;
+        }
+        for w in &members {
+            take(d, pid, w.task);
+        }
+        start(d, pid, members, cfg.clone(), "batch", None);
+    }
+    wait
+}
+
+/// The pause that holds the project's landing, if one is in force (#4266).
+fn landing_pause(d: &Daemon, pid: ProjectId) -> Option<mason_store::PauseRow> {
+    let p = d.project(pid)?;
+    crate::attention::paused(d, &p.id, crate::attention::What::Landing)
+}
+
+/// Is the task marked by the owner to land now, or to be forced? Both pass a pause.
+fn ordered(flag: Option<&str>) -> bool {
+    matches!(
+        flag,
+        Some("force" | "now" | crate::suites::LAND_NOW_RUNNING)
+    )
+}
+
+/// What forms while landing is paused: only the owner's explicit orders, each in a batch of its
+/// own. Land now does not pass a freeze, as ever.
+fn start_ordered_only(d: &Arc<Daemon>, pid: ProjectId, waiting: &[Wait], cfg: &LandingConfig) {
+    let pname = d.project(pid).map(|p| p.id.clone()).unwrap_or_default();
+    let freeze = d
+        .store
+        .freezes()
+        .ok()
+        .and_then(|v| v.into_iter().find(|f| f.project == pname));
+    for w in waiting {
+        let kind = match flag_of(d, w).as_deref() {
+            Some("force") => "force",
+            f if ordered(f) && freeze.as_ref().is_none_or(|x| x.fix_task == Some(w.task.0)) => {
+                "now"
+            }
+            _ => continue,
+        };
+        take(d, pid, w.task);
+        start(d, pid, vec![w.clone()], cfg.clone(), kind, None);
+    }
 }
 
 /// One batch for every task that qualifies alone and is not kept apart from another in it: one
@@ -6718,6 +6852,7 @@ fn start(
             footprint: fp,
             link: link.clone(),
             red,
+            tasks: members.iter().map(|w| w.task.0).collect(),
         });
         g.owed.extend(members.iter().map(|w| w.task));
         slot
@@ -6916,6 +7051,8 @@ enum PrEnd {
     Closed(String),
     Conflict,
     BaseKeptMoving,
+    /// The batch stopped while a pause held its merge: it queues its tasks again.
+    Stopped,
 }
 
 /// Cancel the CI runs of a ref MASON stops waiting on, before it is deleted (task 1108).
@@ -9286,7 +9423,18 @@ impl Runner {
                     // The same red in a batch with no task in common is neither batch's: the
                     // base is not asked again (#3569).
                     if !unexplained.is_empty() {
-                        let formed: Vec<u64> = ids.iter().chain(&members).copied().collect();
+                        // The halves of a divided batch are related too (#4325).
+                        let formed: Vec<u64> = ids
+                            .iter()
+                            .chain(&members)
+                            .copied()
+                            .chain(
+                                crate::landing_division::read(&d.store, &self.project().id)
+                                    .into_iter()
+                                    .filter(|m| members.contains(&m.task))
+                                    .flat_map(|m| m.family),
+                            )
+                            .collect();
                         let found = crate::cross_batch_red::settle(
                             d,
                             &crate::cross_batch_red::Batch {
@@ -9534,8 +9682,10 @@ impl Runner {
                     );
                     // What the ladder's blame has narrowed the red to, while it is not proven.
                     let mut suspects: Option<Vec<u64>> = None;
-                    // The hunt is over with no proven culprit (#3555): the suspects go back with
-                    // the evidence, the batch ends, and the others land in the next one.
+                    // The hunt is over with no proven culprit: nobody is sent back. The suspects stay
+                    // queued, divided into two halves that are tested apart, and the others land in
+                    // the next batch (#4325, decision 4052). A suspect that is all that is left of
+                    // the batch is red alone: it goes back with the evidence.
                     macro_rules! end_hunt {
                     ($l:lifetime, $why:expr) => {{
                         let why: String = $why;
@@ -9550,34 +9700,109 @@ impl Runner {
                         if mine.is_empty() {
                             mine = active.iter().map(|t| t.id).collect();
                         }
-                        let failing = vr
-                            .failing
-                            .iter()
-                            .flat_map(|(s, t)| t.iter().map(move |t| format!("{s}: {t}")))
-                            .collect::<Vec<_>>()
-                            .join("\n");
-                        let before = parked.len();
-                        self.park(&mut parked, &mut active, &mine, batch_id, &vr);
-                        for p in &mut parked[before..] {
-                            p.reason.push_str(&format!("; {why}"));
-                            p.feedback.push_str(&format!(
-                                "\n\nWhy you were sent back: {why}. You were among the suspects.\n{failing}"
-                            ));
-                        }
                         let named = |ids: &[u64]| {
                             ids.iter()
                                 .map(|t| format!("#{t}"))
                                 .collect::<Vec<_>>()
                                 .join(", ")
                         };
-                        note = format!("{why}: {} sent back", named(&mine));
-                        let rest: Vec<u64> = active.iter().map(|t| t.id).collect();
-                        if !rest.is_empty() {
-                            note = format!("{note}; {} land in the next batch", named(&rest));
-                        }
-                        for id in rest {
-                            deferred.push(id);
-                            deferred_why.insert(id, why.clone());
+                        if active.len() == 1 {
+                            // The triage, or the floor's build of the base, has read the base
+                            // for some reds. For any other, read it now: nobody goes back for
+                            // what the base does by itself (#4325).
+                            if !triaged && !self.ev.floor_red.load(std::sync::atomic::Ordering::SeqCst) {
+                                let failed: Vec<String> = vr.failed.iter().cloned().collect();
+                                let list = failed.join(", ");
+                                self.say(&format!(
+                                    "batch #{batch_id}: checking the base for the same red before sending a task back"
+                                ));
+                                let at_base = self.red_at_base_alone(
+                                    &def, &batch, &lock, &failed, &log_dir, batch_id, rounds,
+                                );
+                                if let Some(e) = self.take_service_error() {
+                                    break $l Err(e);
+                                }
+                                match at_base {
+                                    Some(false) => {}
+                                    Some(true) => {
+                                        let held = format!(
+                                            "batch #{batch_id}: {list} is red on the base alone too: nobody is blamed and nothing lands until it is fixed"
+                                        );
+                                        self.d.landing.raise(
+                                            self.pid,
+                                            "redbase",
+                                            "landing",
+                                            &format!("{}: {held}", self.project().id),
+                                        );
+                                        self.d.poke();
+                                        typed_fail = Some(true);
+                                        break $l Err(held);
+                                    }
+                                    None => {
+                                        break $l Err(format!(
+                                            "batch #{batch_id}: the run of {list} on the base gave no result, so nobody is blamed"
+                                        ));
+                                    }
+                                }
+                            }
+                            let before = parked.len();
+                            self.park(&mut parked, &mut active, &mine, batch_id, &vr);
+                            let failing = vr
+                                .failing
+                                .iter()
+                                .flat_map(|(s, t)| t.iter().map(move |t| format!("{s}: {t}")))
+                                .collect::<Vec<_>>()
+                                .join("\n");
+                            for p in &mut parked[before..] {
+                                p.reason.push_str(&format!("; red alone; {why}"));
+                                p.feedback.push_str(&format!(
+                                    "\n\nWhy you were sent back: your change was red on its own ({why}).\n{failing}"
+                                ));
+                            }
+                            note = format!("{why}: {} was red alone and was sent back", named(&mine));
+                        } else {
+                            // An abandoned batch blames and divides nobody.
+                            let queued: Vec<(u64, String)> = active
+                                .iter()
+                                .filter(|t| mine.contains(&t.id) && self.link.abandoned().is_none())
+                                .map(|t| (t.id, t.head.clone()))
+                                .collect();
+                            let members: Vec<u64> = active.iter().map(|t| t.id).collect();
+                            let (first, second) = crate::landing_division::divide(
+                                d,
+                                &self.project().id,
+                                batch_id,
+                                &members,
+                                &queued,
+                                &why,
+                            );
+                            note = format!(
+                                "{why}: nobody is sent back; half 1 ({})",
+                                named(&first)
+                            );
+                            if !second.is_empty() {
+                                note = format!("{note} and half 2 ({})", named(&second));
+                            }
+                            note = format!("{note} are tested apart");
+                            for id in members.iter().filter(|t| !mine.contains(t)) {
+                                deferred.push(*id);
+                                deferred_why.insert(*id, why.clone());
+                            }
+                            let rest: Vec<u64> =
+                                members.iter().copied().filter(|t| !mine.contains(t)).collect();
+                            if !rest.is_empty() {
+                                note = format!("{note}; {} land in the next batch", named(&rest));
+                            }
+                            for (half, tasks) in [(1, &first), (2, &second)] {
+                                for id in tasks {
+                                    deferred.push(*id);
+                                    deferred_why.insert(
+                                        *id,
+                                        format!("half {half} of red batch #{batch_id}: {why}"),
+                                    );
+                                }
+                            }
+                            active.clear();
                         }
                         self.say(&format!("batch #{batch_id}: {note}"));
                         break $l Ok(());
@@ -9838,14 +10063,34 @@ impl Runner {
                             }
                         };
                     }
-                    let mut ladder: std::collections::VecDeque<Option<Rung>> =
-                        self.cfg.ladder.iter().copied().map(Some).collect();
-                    // Keep the cheap CI and lint blame paths, but give an opted-in repair priority.
-                    let shortcut = ladder
+                    // A half of a divided batch is not searched: its red is only rerun, then it
+                    // divides again, or goes back when it is one task (#4325). Its last rung is
+                    // there for what holds a batch before anyone is blamed, and searches nothing.
+                    let half = crate::landing_division::is_half(
+                        &crate::landing_division::read(&d.store, &self.project().id),
+                        &active
+                            .iter()
+                            .map(|t| (t.id, t.head.as_str()))
+                            .collect::<Vec<_>>(),
+                    );
+                    let mut ladder: std::collections::VecDeque<Option<Rung>> = self
+                        .cfg
+                        .ladder
                         .iter()
-                        .position(|r| *r == Some(Rung::Fix))
-                        .map_or(0, |i| i + 1);
-                    ladder.insert(shortcut, None);
+                        .copied()
+                        .filter(|r| !half || *r == Rung::RerunFailed)
+                        .map(Some)
+                        .collect();
+                    // Keep the cheap CI and lint blame paths, but give an opted-in repair priority.
+                    if half {
+                        ladder.push_back(Some(Rung::Bisect));
+                    } else {
+                        let shortcut = ladder
+                            .iter()
+                            .position(|r| *r == Some(Rung::Fix))
+                            .map_or(0, |i| i + 1);
+                        ladder.insert(shortcut, None);
+                    }
                     'ladder: {
                         while let Some(step) = ladder.pop_front() {
                             // A later batch has shown the whole red is not this one's (#3569): verify
@@ -10115,7 +10360,7 @@ impl Runner {
                                 continue;
                             };
                             // Which rung of the ladder this is (#2658): reporting only.
-                            {
+                            if !half {
                                 let all = self.cfg.ladder.len() as u64;
                                 let at = self
                                     .cfg
@@ -10152,7 +10397,7 @@ impl Runner {
                                 Rung::BlameByAuthor | Rung::BlameByImpact | Rung::Bisect
                             ) && !env_checked
                                 && !floor
-                                && active.len() > 1
+                                && (active.len() > 1 || half)
                                 && env_build_red(&vr)
                             {
                                 env_checked = true;
@@ -10164,6 +10409,9 @@ impl Runner {
                                     .lock()
                                     .unwrap_or_else(|e| e.into_inner())
                                     .clone();
+                                self.say(&format!(
+                                    "batch #{batch_id} is red with a build failure that names no test: checking the base for the same before blaming anyone"
+                                ));
                                 let at_base = self.red_at_base_alone(
                                     &def, &batch, &lock, &failed, &log_dir, batch_id, rounds,
                                 );
@@ -10254,6 +10502,8 @@ impl Runner {
                                 }
                             }
                             match rung {
+                                // A half that no guard held is not searched further.
+                                Rung::Bisect if half => break,
                                 // The triage made this very rerun before the batch was called red.
                                 Rung::RerunFailed if triaged => continue,
                                 Rung::RerunFailed if timeout_only => {
@@ -10399,6 +10649,10 @@ impl Runner {
                                         let id = active[0].id;
                                         self.park(&mut parked, &mut active, &[id], batch_id, &vr);
                                         continue 'outer;
+                                    }
+                                    // A half divides again instead of being searched (#4325).
+                                    if half {
+                                        continue;
                                     }
                                     let n: usize = same.values().map(Vec::len).sum();
                                     self.say(&format!(
@@ -11446,6 +11700,12 @@ impl Runner {
                             }
                         }
                     }
+                    if !resolved && half {
+                        end_hunt!(
+                            'outer,
+                            format!("batch #{batch_id}, a half of a red batch, was red")
+                        );
+                    }
                     if !resolved {
                         // Before every task goes back, a light session reads the failing tests, each
                         // task's diff and what the ladder found, and may name one task (or an
@@ -11989,6 +12249,9 @@ impl Runner {
                     }
                     // Red after it was green, or a conflict with the moved base: assemble again.
                     Ok(PrEnd::Red) | Ok(PrEnd::Conflict) => continue 'outer,
+                    Ok(PrEnd::Stopped) => {
+                        yield_batch!('outer);
+                    }
                     Ok(PrEnd::BaseKeptMoving) => {
                         // Contention, not the change's fault: queue the tasks again.
                         for t in &active {
@@ -12020,9 +12283,10 @@ impl Runner {
             // the re-verification between them runs with it released.
             let ids: Vec<TaskId> = active.iter().map(|t| TaskId(t.id)).collect();
             let fin = self.over_network(|| {
-                batch.finish_gated(
+                batch.finish_held(
                     &asm,
                     &|| Box::new(lock.lock().unwrap_or_else(|e| e.into_inner())),
+                    &self.push_hold(),
                     &mut reverify,
                     &point,
                     &|| d.landing.claim_push(d, &ids),
@@ -12039,6 +12303,9 @@ impl Runner {
                 }
                 Ok(Err(_red)) => continue 'outer, // red after folding: assemble on the new base, blame properly
                 Ok(Ok(Finish::Conflict(_))) => continue 'outer, // the conflict shows up as an ejection
+                Ok(Ok(Finish::Stopped)) => {
+                    yield_batch!('outer);
+                }
                 // The owner holds a member: its step was restarted, so the next round drops
                 // it and verifies the rest again.
                 Ok(Ok(Finish::Withheld)) => {
@@ -14377,6 +14644,60 @@ impl Runner {
             .find(|s| s.kind == mason_definition::StepType::Test)
             .map(|s| s.suites.clone())
             .unwrap_or_default()
+    }
+
+    /// The pause that holds this batch's push to the base, if one does (#4266). The owner's
+    /// force and Land now pass it. Checks already running are not touched.
+    fn push_held(&self) -> Option<mason_store::PauseRow> {
+        if self.kind == "force" || self.kind == "now" || self.land_now() {
+            return None;
+        }
+        landing_pause(&self.d, self.pid)
+    }
+
+    /// How [`Batch::finish_held`] asks about a pause and waits it out.
+    fn push_hold(&self) -> PushHold<'_> {
+        PushHold {
+            held: Box::new(|| self.push_held().is_some()),
+            wait: Box::new(|| self.wait_before_push()),
+        }
+    }
+
+    /// Wait, before a push, until no pause holds it. `false`: the batch must stop instead
+    /// (abandoned, a member left or was forced, an update or the daemon is stopping); it is
+    /// marked as yielded.
+    fn wait_before_push(&self) -> bool {
+        let batch = self.batch_id.load(std::sync::atomic::Ordering::SeqCst);
+        let mut said = String::new();
+        let go = loop {
+            let Some(p) = self.push_held() else {
+                break true;
+            };
+            if self.forced() || self.d.landing.draining() || self.d.is_shutting_down() {
+                self.yielded
+                    .store(true, std::sync::atomic::Ordering::SeqCst);
+                break false;
+            }
+            let text = format!(
+                "waits to push until the pause ends: landing is {}",
+                crate::attention::pause_words(&p)
+            );
+            if text != said {
+                crate::landing_stuck::hold(&self.d, batch);
+                // It is not merging while it waits.
+                crate::batch_progress::clear_promote(batch);
+                self.note(StepId::Promoting, &text, None);
+                said = text;
+            }
+            // Every time round: a ticker that was already writing may land on top of it.
+            self.say(&format!("batch #{batch} {said}"));
+            self.alive(1);
+            self.d.wait_for_shutdown(Duration::from_millis(200));
+        };
+        if !said.is_empty() {
+            crate::landing_stuck::release(&self.d, batch, now_ms());
+        }
+        go
     }
 
     /// The members that are forced at the head they joined with. Read live, as the owner may
@@ -18373,6 +18694,14 @@ impl Runner {
                 continue;
             }
             self.d.landing.clear(self.pid, &waiting);
+            // Not merged and not queued for merging while a pause lasts. A pull request the
+            // host already queued merges by itself.
+            if !queued && self.push_held().is_some() {
+                if !self.wait_before_push() {
+                    return Ok(PrEnd::Stopped);
+                }
+                continue;
+            }
             if queue {
                 self.note(StepId::Promoting, "in the host's merge queue", None);
                 if !queued {
@@ -19747,9 +20076,6 @@ impl Runner {
             batch.assemble(&[], &|_| {})
         }
         .ok()?;
-        self.say(&format!(
-            "batch #{batch_id} is red with a build failure that names no test: checking the base for the same before blaming anyone"
-        ));
         let r = self.verify(
             def,
             failed,
@@ -21526,9 +21852,10 @@ impl Runner {
         };
         let ids: Vec<TaskId> = subset.iter().map(|t| TaskId(*t)).collect();
         let fin = self.over_network(|| {
-            batch.finish_gated(
+            batch.finish_held(
                 a,
                 &|| Box::new(lock.lock().unwrap_or_else(|e| e.into_inner())),
+                &self.push_hold(),
                 &mut reverify,
                 &point,
                 &|| self.d.landing.claim_push(&self.d, &ids),
@@ -26295,6 +26622,7 @@ mod red_lane_plan_tests {
             footprint: Default::default(),
             link,
             red: false,
+            tasks: vec![],
         }
     }
 
