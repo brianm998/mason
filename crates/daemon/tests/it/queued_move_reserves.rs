@@ -69,7 +69,10 @@ impl Http for Queued {
             return answer(204, serde_json::json!({}));
         }
         if u.contains("/actions/caches?ref=") {
-            return answer(200, serde_json::json!({"total_count": 0, "actions_caches": []}));
+            return answer(
+                200,
+                serde_json::json!({"total_count": 0, "actions_caches": []}),
+            );
         }
         let run = serde_json::json!({
             "id": 4242, "status": "queued", "conclusion": null,
@@ -328,7 +331,9 @@ fn task_waits(d: &Arc<mason_daemon::Daemon>) -> std::sync::mpsc::Receiver<Lease>
         );
         let _ = tx.send(lease.unwrap());
     });
-    wait_for("the task's request in the node's line", 60, || in_line(d) == 1);
+    wait_for("the task's request in the node's line", 60, || {
+        in_line(d) == 1
+    });
     rx
 }
 
@@ -399,7 +404,10 @@ fn an_outside_recheck_keeps_its_rank_behind_task_work() {
     let other = node_full(&d);
     let task = task_waits(&d);
     let mv = of_a_batch(&d);
-    let ask = mv.landing.clone().expect("a run of no task may be a batch's");
+    let ask = mv
+        .landing
+        .clone()
+        .expect("a run of no task may be a batch's");
     for id in [
         "outside-a8ee9b3926-u-cargo-workspace",
         "b7-post-n-cargo-workspace",

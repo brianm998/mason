@@ -244,7 +244,11 @@ pub fn list_scope(names: &[String]) -> String {
 pub const LIST_SCOPE: &str = "tests:list:";
 
 /// The note a test step records for deferred picks.
-pub fn deferred_note(n: usize, debt: Option<u64>, tier: Option<mason_definition::code_tiers::Tier>) -> String {
+pub fn deferred_note(
+    n: usize,
+    debt: Option<u64>,
+    tier: Option<mason_definition::code_tiers::Tier>,
+) -> String {
     let t = tier.map_or(String::new(), |t| format!(" ({} change)", t.name()));
     match debt {
         Some(id) => format!("{n} tests deferred as debt #{id}{t}"),
@@ -368,17 +372,23 @@ mod tests {
             map_age_secs: Some(25 * H),
             ..ok()
         };
-        assert!(reason(&c, &old_map).unwrap().contains("coverage map is 25 h"));
+        assert!(reason(&c, &old_map)
+            .unwrap()
+            .contains("coverage map is 25 h"));
         let stale = Inputs {
             stale_pct: Some(21),
             ..ok()
         };
-        assert!(reason(&c, &stale).unwrap().contains("21% of the map's entries"));
+        assert!(reason(&c, &stale)
+            .unwrap()
+            .contains("21% of the map's entries"));
         let no_green = Inputs {
             since_green_secs: Some(37 * H),
             ..ok()
         };
-        assert!(reason(&c, &no_green).unwrap().contains("no green full test"));
+        assert!(reason(&c, &no_green)
+            .unwrap()
+            .contains("no green full test"));
         let debts = Inputs {
             open_debts: 61,
             ..ok()

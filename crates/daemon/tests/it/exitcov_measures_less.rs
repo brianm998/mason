@@ -95,10 +95,8 @@ fn repo() -> (tempfile::TempDir, String, ExitMap) {
         traced: true,
         ..ExitMap::default()
     };
-    m.scripts.insert(
-        path(1),
-        entry(1, &[(A, "start"), (A, "own")], &c1, 100),
-    );
+    m.scripts
+        .insert(path(1), entry(1, &[(A, "start"), (A, "own")], &c1, 100));
     for n in 2..=5 {
         m.scripts
             .insert(path(n), entry(n, &[(A, "start")], &c1, 100));

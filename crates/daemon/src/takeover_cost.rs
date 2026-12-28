@@ -730,30 +730,41 @@ mod tests {
     fn expected_downtime_is_the_median_of_recent_takeovers() {
         // Twelve takeovers: the two oldest (huge) fall outside the last ten.
         let mut rows = vec![served_row(1, 1, 200_000), served_row(2, 2, 200_000)];
-        for (i, t) in [12_000u64, 14_000, 16_000, 18_000, 20_000, 22_000, 24_000, 26_000, 28_000, 31_000]
-            .iter()
-            .enumerate()
+        for (i, t) in [
+            12_000u64, 14_000, 16_000, 18_000, 20_000, 22_000, 24_000, 26_000, 28_000, 31_000,
+        ]
+        .iter()
+        .enumerate()
         {
             rows.push(served_row(10 + i as u64, 1_000 + i as u64, *t));
         }
         // Sorted: 12..31 s; the sixth (index 5) is 22 s, rounded up to 25 s.
         assert_eq!(expected_downtime_ms(&rows), 25_000);
         // A takeover not served yet does not count.
-        rows.push(TakeoverRow { served_ms: 0, ..served_row(99, 99_999, 0) });
+        rows.push(TakeoverRow {
+            served_ms: 0,
+            ..served_row(99, 99_999, 0)
+        });
         assert_eq!(expected_downtime_ms(&rows), 25_000);
     }
 
     #[test]
     fn expected_downtime_defaults_with_no_history() {
         assert_eq!(expected_downtime_ms(&[]), 30_000);
-        let unserved = TakeoverRow { served_ms: 0, ..served_row(1, 5, 0) };
+        let unserved = TakeoverRow {
+            served_ms: 0,
+            ..served_row(1, 5, 0)
+        };
         assert_eq!(expected_downtime_ms(&[unserved]), 30_000);
     }
 
     #[test]
     fn expected_downtime_is_clamped() {
         assert_eq!(expected_downtime_ms(&[served_row(1, 0, 1_000)]), 10_000);
-        assert_eq!(expected_downtime_ms(&[served_row(1, 0, 3_600_000)]), 300_000);
+        assert_eq!(
+            expected_downtime_ms(&[served_row(1, 0, 3_600_000)]),
+            300_000
+        );
     }
 
     #[test]

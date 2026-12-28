@@ -385,9 +385,15 @@ fn etime_parses_every_ps_shape() {
 fn an_orphaned_gate_loop_is_swept_and_a_live_one_is_not() {
     let dir = fresh_root();
     let marker = dir.join("go");
-    let looper = format!("while [ ! -f {} ]; do sleep 0.05; done; test -f hello.txt", marker.display());
+    let looper = format!(
+        "while [ ! -f {} ]; do sleep 0.05; done; test -f hello.txt",
+        marker.display()
+    );
     let probe = |needle: &str| -> Vec<(i32, i32)> {
-        let out = Command::new("/bin/ps").args(["-axo", "pid=,ppid=,command="]).output().unwrap();
+        let out = Command::new("/bin/ps")
+            .args(["-axo", "pid=,ppid=,command="])
+            .output()
+            .unwrap();
         String::from_utf8_lossy(&out.stdout)
             .lines()
             .filter(|l| l.contains(needle) && l.contains("sleep 0.05") && !l.contains("ps -axo"))
@@ -403,16 +409,33 @@ fn an_orphaned_gate_loop_is_swept_and_a_live_one_is_not() {
         .args(["-c", &format!("/bin/sh -c '{looper}' >/dev/null 2>&1 &")])
         .status()
         .unwrap();
-    wait_until("the orphaned loop to be re-parented", || probe(&needle).iter().any(|(_, ppid)| *ppid == 1));
+    wait_until("the orphaned loop to be re-parented", || {
+        probe(&needle).iter().any(|(_, ppid)| *ppid == 1)
+    });
     // A live one, whose parent is this test: never touched, however old the bar.
-    let mut live = Command::new("/bin/sh").args(["-c", &looper]).spawn().unwrap();
-    wait_until("the live loop to start", || probe(&needle).iter().any(|(pid, _)| *pid as u32 == live.id()));
+    let mut live = Command::new("/bin/sh")
+        .args(["-c", &looper])
+        .spawn()
+        .unwrap();
+    wait_until("the live loop to start", || {
+        probe(&needle)
+            .iter()
+            .any(|(pid, _)| *pid as u32 == live.id())
+    });
     // Younger than the bar: left alone.
     sweep_leftovers(Duration::from_secs(3600));
-    assert!(probe(&needle).iter().any(|(_, ppid)| *ppid == 1), "a young orphan was stopped");
+    assert!(
+        probe(&needle).iter().any(|(_, ppid)| *ppid == 1),
+        "a young orphan was stopped"
+    );
     sweep_leftovers(Duration::ZERO);
-    wait_until("the orphan to be gone", || !probe(&needle).iter().any(|(_, ppid)| *ppid == 1));
-    assert!(live.try_wait().unwrap().is_none(), "a loop with a live parent was stopped");
+    wait_until("the orphan to be gone", || {
+        !probe(&needle).iter().any(|(_, ppid)| *ppid == 1)
+    });
+    assert!(
+        live.try_wait().unwrap().is_none(),
+        "a loop with a live parent was stopped"
+    );
     live.kill().unwrap();
     live.wait().unwrap();
     let _ = std::fs::remove_dir_all(&dir);

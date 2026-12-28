@@ -1067,9 +1067,9 @@ pub fn resolve_account(
 }
 
 fn adapter_has_account(accounts: &[Account], agent: &crate::config::AgentCfg, p: Provider) -> bool {
-    accounts.iter().any(|a| {
-        a.adapter == p && (agent.accounts.is_empty() || agent.accounts.contains(&a.name))
-    })
+    accounts
+        .iter()
+        .any(|a| a.adapter == p && (agent.accounts.is_empty() || agent.accounts.contains(&a.name)))
 }
 
 /// The adapters of the project's default set that no account serves, so the project skips them
@@ -1161,7 +1161,10 @@ pub fn resolve_project_account(
 /// The `attempt_b_*` keys of a project file (task 3796) against the accounts: an account that
 /// exists and that the project allows, and a model and an effort its adapter takes. With no
 /// account they are checked against the project's preferred adapter.
-fn check_second_attempt(accounts: &[Account], agent: &crate::config::AgentCfg) -> Result<(), String> {
+fn check_second_attempt(
+    accounts: &[Account],
+    agent: &crate::config::AgentCfg,
+) -> Result<(), String> {
     let mut adapter = agent.provider;
     if let Some(name) = &agent.attempt_b_account {
         let Some(account) = accounts.iter().find(|a| &a.name == name) else {
@@ -1184,9 +1187,7 @@ fn check_second_attempt(accounts: &[Account], agent: &crate::config::AgentCfg) -
             ));
         }
         if !agent.accounts.is_empty() && !agent.accounts.contains(name) {
-            return Err(format!(
-                "`attempt_b_account` {name:?} is not in `accounts`"
-            ));
+            return Err(format!("`attempt_b_account` {name:?} is not in `accounts`"));
         }
         let key = format!("{on}-without-guard-hook");
         let guarded = (crate::adapter_registry::desc(adapter).bare)()
@@ -1717,14 +1718,19 @@ mod tests {
     fn label_text_sets_and_clears_label() {
         let t = label_text(TWO, "a", "Work").unwrap();
         let v = parse_providers(&t).unwrap();
-        assert_eq!(v.iter().find(|x| x.name == "a").unwrap().shown_label(), "Work");
+        assert_eq!(
+            v.iter().find(|x| x.name == "a").unwrap().shown_label(),
+            "Work"
+        );
         assert_eq!(v.iter().find(|x| x.name == "b").unwrap().shown_label(), "b");
         let t2 = label_text(&t, "a", "Home").unwrap();
         assert_eq!(t2.matches("label").count(), 1, "{t2}");
         let t3 = label_text(&t2, "a", "").unwrap();
         assert!(!t3.contains("label"), "{t3}");
         assert_eq!(parse_providers(&t3).unwrap()[0].shown_label(), "a");
-        assert!(label_text(TWO, "zz", "x").unwrap_err().contains("no account"));
+        assert!(label_text(TWO, "zz", "x")
+            .unwrap_err()
+            .contains("no account"));
     }
 
     #[test]

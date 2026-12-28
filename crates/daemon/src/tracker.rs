@@ -577,8 +577,11 @@ pub fn poll_once(
         let native = adapter.capabilities().dependencies.then(|| {
             let mut m = NativeDeps::new();
             for it in items.iter().filter(|i| !i.is_pr && i.open) {
-                if !admitted(by_owner(d, pid, it), carries(it, &cfg.label), cfg.require_label)
-                    && !took.contains_key(&it.number)
+                if !admitted(
+                    by_owner(d, pid, it),
+                    carries(it, &cfg.label),
+                    cfg.require_label,
+                ) && !took.contains_key(&it.number)
                 {
                     continue;
                 }
