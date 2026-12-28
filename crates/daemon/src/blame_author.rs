@@ -1,13 +1,16 @@
 // SPDX-License-Identifier: GPL-3.0-or-later
 
 //! The `blame-by-author` rung: a red whose every failing test was added by exactly one member of
-//! the batch is that member's, and no run is needed to say so.
+//! the batch is that member's, and no run is needed to say so. A test the base has whose lines
+//! exactly one member changes makes that member a *suspect*, which one run without the suspects
+//! has to prove (`landing`), for another member may have broken what the test checks.
 //!
 //! A test name from a run (`contract_token::tests::every_production_contract_server_sets_a_token`)
 //! is matched to a `fn` of that last name that a member's diff adds to a Rust file whose module
 //! path begins the test's, and that the base does not define in any such file. Anything less
-//! exact (a test the base already has, a file two members touch, a name two members add, a test
-//! whose definition no diff adds) gives no answer, and the ladder goes on to its other rungs.
+//! exact (a file two members touch, a name two members add, a test two members edit, a test
+//! whose definition no diff adds or edits) gives no answer, and the ladder goes on to its other
+//! rungs.
 
 use std::collections::BTreeMap;
 
@@ -19,6 +22,25 @@ pub(crate) struct MemberDiff {
     pub files: BTreeMap<String, Vec<String>>,
     /// Every file (of any kind) the diff creates: absent from the batch base.
     pub added: Vec<String>,
+    /// Where the diff changes each Rust file it does not create.
+    pub hunks: Vec<FileHunks>,
+}
+
+/// The hunks of one file of a `git diff -U0`, by the lines of the old side.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub(crate) struct FileHunks {
+    /// The file's path on the old side.
+    pub old: String,
+    /// (first old line, old line count); a count of 0 inserts after that line.
+    pub lines: Vec<(u32, u32)>,
+}
+
+/// Whose a red is: the members that added failing tests, which needs no run, and those that
+/// edited failing tests the base has, which one run has to prove.
+#[derive(Clone, Debug, Default)]
+pub(crate) struct Attribution {
+    pub authored: BTreeMap<u64, Vec<Authored>>,
+    pub suspected: BTreeMap<u64, Vec<Authored>>,
 }
 
 /// A failing test and the file of the member's diff that defines it.
@@ -68,6 +90,61 @@ pub(crate) fn added_files(diff: &str) -> Vec<String> {
         }
     }
     out
+}
+
+/// The changed old-side lines of each Rust file of a `git diff -U0` that existed before it.
+pub(crate) fn parse_hunks(diff: &str) -> Vec<FileHunks> {
+    let mut out: Vec<FileHunks> = vec![];
+    // Between a file's `diff --git` and its first hunk, `--- ` names the old side; after it,
+    // such a line is a removed `-- `.
+    let mut in_header = false;
+    let mut current = false;
+    for line in diff.lines() {
+        if line.starts_with("diff --git") {
+            in_header = true;
+            current = false;
+        } else if let (true, Some(old)) = (in_header, line.strip_prefix("--- ")) {
+            if let Some(old) = old.strip_prefix("a/").filter(|p| p.ends_with(".rs")) {
+                out.push(FileHunks {
+                    old: old.to_string(),
+                    lines: vec![],
+                });
+                current = true;
+            }
+        } else if let Some(range) = line.strip_prefix("@@ -") {
+            in_header = false;
+            let old = range.split(' ').next().unwrap_or_default();
+            let (start, count) = old.split_once(',').unwrap_or((old, "1"));
+            if let (true, Some(file), Ok(start), Ok(count)) =
+                (current, out.last_mut(), start.parse(), count.parse())
+            {
+                file.lines.push((start, count));
+            }
+        }
+    }
+    out
+}
+
+/// Do `hunks` change or remove lines of a function `name` of `source`, its attributes included,
+/// or insert lines inside it?
+pub(crate) fn edits(source: &str, name: &str, hunks: &[(u32, u32)]) -> bool {
+    let lines: Vec<&str> = source.lines().collect();
+    crate::affected::fn_spans(source)
+        .into_iter()
+        .filter(|(n, _, _)| n == name)
+        .any(|(_, mut first, last)| {
+            while first > 1
+                && lines
+                    .get(first as usize - 2)
+                    .is_some_and(|l| l.trim_start().starts_with("#["))
+            {
+                first -= 1;
+            }
+            hunks.iter().any(|&(at, count)| match count {
+                0 => first <= at && at < last,
+                _ => at <= last && at + count > first,
+            })
+        })
 }
 
 /// Does `line` define a function called `name` (`fn name(`, `async fn name<T>(`)?
@@ -137,14 +214,16 @@ fn lives_in(file: &str, path: &[&str]) -> bool {
 }
 
 /// The members that a red whose failing tests are `failing` (suite, test names) belongs to, with
-/// the tests of each; `None` unless every test has exactly one author. `base_defs(name)` lists
-/// the Rust files that define a function `name` at the batch base.
+/// the tests of each; `None` unless every test has exactly one author or one suspect.
+/// `base_defs(name)` lists the Rust files that define a function `name` at the batch base, and
+/// `old_source(member, path)` is a file as it was where that member's diff starts.
 pub(crate) fn attribute(
     failing: &BTreeMap<String, Vec<String>>,
     diffs: &[MemberDiff],
     base_defs: &dyn Fn(&str) -> Vec<String>,
-) -> Option<BTreeMap<u64, Vec<Authored>>> {
-    let mut out: BTreeMap<u64, Vec<Authored>> = BTreeMap::new();
+    old_source: &dyn Fn(u64, &str) -> Option<String>,
+) -> Option<Attribution> {
+    let mut out = Attribution::default();
     let mut any = false;
     for (suite, tests) in failing {
         if tests.is_empty() {
@@ -166,7 +245,7 @@ pub(crate) fn attribute(
                 let [author] = authors.as_slice() else {
                     return None;
                 };
-                out.entry(*author).or_default().push(Authored {
+                out.authored.entry(*author).or_default().push(Authored {
                     suite: suite.clone(),
                     test: test.clone(),
                     file: path,
@@ -183,8 +262,30 @@ pub(crate) fn attribute(
             {
                 return None;
             }
-            if base_defs(name).iter().any(|f| lives_in(f, path)) {
-                return None;
+            let in_base: Vec<String> = base_defs(name)
+                .into_iter()
+                .filter(|f| lives_in(f, path))
+                .collect();
+            if !in_base.is_empty() {
+                // The members whose hunks fall on the test, with the file.
+                let mut editors: Vec<(u64, &str)> = vec![];
+                for m in diffs {
+                    let file = m.hunks.iter().find(|h| {
+                        in_base.contains(&h.old)
+                            && old_source(m.id, &h.old)
+                                .is_some_and(|s| edits(&s, name, &h.lines))
+                    });
+                    editors.extend(file.map(|h| (m.id, h.old.as_str())));
+                }
+                let [(id, file)] = editors.as_slice() else {
+                    return None;
+                };
+                out.suspected.entry(*id).or_default().push(Authored {
+                    suite: suite.clone(),
+                    test: test.clone(),
+                    file: (*file).to_string(),
+                });
+                continue;
             }
             // The members whose diff adds the function to a file the test lives in.
             let mut authors: Vec<(u64, &str)> = vec![];
@@ -205,7 +306,7 @@ pub(crate) fn attribute(
             {
                 return None;
             }
-            out.entry(*id).or_default().push(Authored {
+            out.authored.entry(*id).or_default().push(Authored {
                 suite: suite.clone(),
                 test: test.clone(),
                 file: (*file).to_string(),
@@ -248,6 +349,73 @@ mod tests {
 
     fn none(_: &str) -> Vec<String> {
         vec![]
+    }
+
+    fn unread(_: u64, _: &str) -> Option<String> {
+        None
+    }
+
+    const OLD: &str = "a::tests::old_one";
+    const OLD_FILE: &str = "crates/daemon/src/a.rs";
+    /// `old_one` is lines 3 to 6, its attribute included.
+    const OLD_SOURCE: &str =
+        "mod tests {\n\n    #[test]\n    fn old_one() {\n        assert!(true);\n    }\n\n    fn other() {}\n}\n";
+
+    fn editor(id: u64, hunk: &str) -> MemberDiff {
+        let text = format!(
+            "diff --git a/{OLD_FILE} b/{OLD_FILE}\n--- a/{OLD_FILE}\n+++ b/{OLD_FILE}\n{hunk}\n"
+        );
+        MemberDiff {
+            id,
+            files: parse_diff(&text),
+            hunks: parse_hunks(&text),
+            ..Default::default()
+        }
+    }
+
+    fn on_old(diffs: &[MemberDiff]) -> Option<Attribution> {
+        attribute(
+            &red(&[OLD]),
+            diffs,
+            &|_| vec![OLD_FILE.to_string()],
+            &|_, _| Some(OLD_SOURCE.to_string()),
+        )
+    }
+
+    #[test]
+    fn a_member_that_edits_an_existing_test_is_its_suspect() {
+        // A changed line, a removed one, an insertion inside, and a changed attribute.
+        for hunk in [
+            "@@ -5 +5 @@\n-        assert!(true);\n+        assert!(false);",
+            "@@ -5 +4,0 @@\n-        assert!(true);",
+            "@@ -4,0 +5 @@\n+        let x = 1;",
+            "@@ -3 +3 @@\n-    #[test]\n+    #[ignore]",
+        ] {
+            let got = on_old(&[editor(7, hunk), editor(8, "@@ -8 +8 @@\n+fn other() {}")])
+                .unwrap_or_else(|| panic!("{hunk}"));
+            assert!(got.authored.is_empty(), "{hunk}");
+            assert_eq!(got.suspected.keys().copied().collect::<Vec<_>>(), [7]);
+            assert_eq!(got.suspected[&7][0].file, OLD_FILE);
+        }
+    }
+
+    #[test]
+    fn an_edit_elsewhere_in_the_file_names_nobody() {
+        for hunk in [
+            "@@ -1 +1 @@\n-mod tests {\n+mod tests { // x",
+            "@@ -2,0 +3 @@\n+    // before",
+            "@@ -6,0 +7,2 @@\n+    #[test]\n+    fn new_one() {}",
+            "@@ -8 +8 @@\n-    fn other() {}\n+    fn other() { }",
+        ] {
+            assert!(on_old(&[editor(7, hunk)]).is_none(), "{hunk}");
+        }
+    }
+
+    #[test]
+    fn two_members_editing_one_test_name_nobody() {
+        let hunk = "@@ -5 +5 @@\n+        assert!(false);";
+        assert!(on_old(&[editor(7, hunk)]).is_some());
+        assert!(on_old(&[editor(7, hunk), editor(8, hunk)]).is_none());
     }
 
     const NEW: &str = "contract_token::tests::every_production_contract_server_sets_a_token";
@@ -299,10 +467,10 @@ diff --git a/c.rs b/c.rs\n--- a/c.rs\n+++ /dev/null\n@@ -1 +0,0 @@\n-gone\n",
             member(2379, FILE, &[NEW_FN]),
             member(2380, "crates/daemon/src/other.rs", &["fn unrelated() {}"]),
         ];
-        let got = attribute(&red(&[NEW]), &diffs, &none).unwrap();
-        assert_eq!(got.len(), 1);
-        assert_eq!(got[&2379][0].file, FILE);
-        assert_eq!(got[&2379][0].test, NEW);
+        let got = attribute(&red(&[NEW]), &diffs, &none, &unread).unwrap();
+        assert_eq!(got.authored.len(), 1);
+        assert_eq!(got.authored[&2379][0].file, FILE);
+        assert_eq!(got.authored[&2379][0].test, NEW);
     }
 
     #[test]
@@ -315,10 +483,10 @@ diff --git a/c.rs b/c.rs\n--- a/c.rs\n+++ /dev/null\n@@ -1 +0,0 @@\n-gone\n",
                 vec![]
             }
         };
-        assert!(attribute(&red(&[NEW]), &diffs, &base).is_none());
+        assert!(attribute(&red(&[NEW]), &diffs, &base, &unread).is_none());
         // The same name in an unrelated module of the base says nothing about this one.
         let elsewhere = |_: &str| vec!["crates/daemon/src/other.rs".to_string()];
-        assert!(attribute(&red(&[NEW]), &diffs, &elsewhere).is_some());
+        assert!(attribute(&red(&[NEW]), &diffs, &elsewhere, &unread).is_some());
     }
 
     #[test]
@@ -328,13 +496,13 @@ diff --git a/c.rs b/c.rs\n--- a/c.rs\n+++ /dev/null\n@@ -1 +0,0 @@\n-gone\n",
             member(1, FILE, &[NEW_FN]),
             member(2, "crates/daemon/src/contract_token/mod.rs", &[NEW_FN]),
         ];
-        assert!(attribute(&red(&[NEW]), &both, &none).is_none());
+        assert!(attribute(&red(&[NEW]), &both, &none, &unread).is_none());
         // One adds it, the other changes the same file.
         let touch = [
             member(1, FILE, &[NEW_FN]),
             member(2, FILE, &["const X: u8 = 1;"]),
         ];
-        assert!(attribute(&red(&[NEW]), &touch, &none).is_none());
+        assert!(attribute(&red(&[NEW]), &touch, &none, &unread).is_none());
     }
 
     #[test]
@@ -344,7 +512,7 @@ diff --git a/c.rs b/c.rs\n--- a/c.rs\n+++ /dev/null\n@@ -1 +0,0 @@\n-gone\n",
             "contract_token::tests::a_new_one",
             "contract_token::tests::an_old_one",
         ]);
-        assert!(attribute(&both, &diffs, &none).is_none());
+        assert!(attribute(&both, &diffs, &none, &unread).is_none());
         // A module the file does not give, a doc test, a script id and nothing at all.
         for t in [
             "other::tests::a_new_one",
@@ -352,10 +520,10 @@ diff --git a/c.rs b/c.rs\n--- a/c.rs\n+++ /dev/null\n@@ -1 +0,0 @@\n-gone\n",
             "s2802",
             "",
         ] {
-            assert!(attribute(&red(&[t]), &diffs, &none).is_none(), "{t:?}");
+            assert!(attribute(&red(&[t]), &diffs, &none, &unread).is_none(), "{t:?}");
         }
-        assert!(attribute(&BTreeMap::new(), &diffs, &none).is_none());
-        assert!(attribute(&BTreeMap::from([("s".to_string(), vec![])]), &diffs, &none).is_none());
+        assert!(attribute(&BTreeMap::new(), &diffs, &none, &unread).is_none());
+        assert!(attribute(&BTreeMap::from([("s".to_string(), vec![])]), &diffs, &none, &unread).is_none());
     }
 
     fn adds_script(id: u64, script: &str) -> MemberDiff {
@@ -382,19 +550,19 @@ diff --git a/c.rs b/c.rs\n--- a/c.rs\n+++ /dev/null\n@@ -1 +0,0 @@\n-gone\n",
             adds_script(2420, "s2817"),
             member(2881, FILE, &["fn x() {"]),
         ];
-        let got = attribute(&script_red(&["s2817"]), &diffs, &none).unwrap();
-        assert_eq!(got.keys().copied().collect::<Vec<_>>(), [2420]);
-        assert_eq!(got[&2420][0].file, "scripts/exit/s2817.sh");
+        let got = attribute(&script_red(&["s2817"]), &diffs, &none, &unread).unwrap();
+        assert_eq!(got.authored.keys().copied().collect::<Vec<_>>(), [2420]);
+        assert_eq!(got.authored[&2420][0].file, "scripts/exit/s2817.sh");
         // The runner's longer name for the same script.
-        assert!(attribute(&script_red(&["s2817 (over 900 s)"]), &diffs, &none).is_some());
+        assert!(attribute(&script_red(&["s2817 (over 900 s)"]), &diffs, &none, &unread).is_some());
     }
 
     #[test]
     fn an_exit_script_nobody_or_two_members_create_is_nobodys() {
         let diffs = [adds_script(1, "s2817")];
-        assert!(attribute(&script_red(&["s2818"]), &diffs, &none).is_none());
+        assert!(attribute(&script_red(&["s2818"]), &diffs, &none, &unread).is_none());
         let two = [adds_script(1, "s2817"), adds_script(2, "s2817")];
-        assert!(attribute(&script_red(&["s2817"]), &two, &none).is_none());
+        assert!(attribute(&script_red(&["s2817"]), &two, &none, &unread).is_none());
     }
 
     #[test]
@@ -411,7 +579,7 @@ diff --git a/c.sh b/c.sh\n--- a/c.sh\n+++ /dev/null\n@@ -1 +0,0 @@\n-z\n";
             member(1, "crates/daemon/src/a.rs", &["fn one() {"]),
             member(2, "crates/daemon/src/b.rs", &["fn two() {"]),
         ];
-        let got = attribute(&red(&["a::tests::one", "b::two"]), &diffs, &none).unwrap();
-        assert_eq!(got.keys().copied().collect::<Vec<_>>(), [1, 2]);
+        let got = attribute(&red(&["a::tests::one", "b::two"]), &diffs, &none, &unread).unwrap();
+        assert_eq!(got.authored.keys().copied().collect::<Vec<_>>(), [1, 2]);
     }
 }
