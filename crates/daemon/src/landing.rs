@@ -289,6 +289,11 @@ struct Link {
     tip: Mutex<Tip>,
     /// It went red once: nothing stacks on it again, whatever its reruns find.
     failed: std::sync::atomic::AtomicBool,
+    /// A quick group: tasks landing on lint and a build alone (`verify = "after"`). It takes no
+    /// lane place from a full batch.
+    quick: std::sync::atomic::AtomicBool,
+    /// It holds a repair commit: a base that moves before it lands has all of it verified again.
+    reverifies: std::sync::atomic::AtomicBool,
     /// The tree now in `tip` was red when verified, whatever came of it after.
     went_red: std::sync::atomic::AtomicBool,
     /// The batch this one is (or was last) stacked on.
@@ -324,6 +329,10 @@ impl Link {
 
     fn set_tip(&self, t: Tip) {
         *self.tip.lock().unwrap_or_else(|e| e.into_inner()) = t;
+    }
+
+    fn quick(&self) -> bool {
+        self.quick.load(std::sync::atomic::Ordering::SeqCst)
     }
 
     fn failed(&self) -> bool {
@@ -873,6 +882,19 @@ fn lift_proved(
     }
 }
 
+/// The base as batch `batch` found it when it pushed `commit`: what its landing is measured
+/// against. `commit^1` is not it for a batch of several tasks, or one that folded in a moved
+/// base (its first parent is then the batch's own tree). Without a record, `commit^1`.
+fn landed_onto(d: &Daemon, project: &str, batch: u64, commit: &str) -> String {
+    d.store
+        .batches(Some(project), 500)
+        .ok()
+        .and_then(|rows| rows.into_iter().find(|b| b.id == batch))
+        .map(|b| b.base_tip)
+        .filter(|tip| !tip.is_empty())
+        .unwrap_or_else(|| format!("{commit}^1"))
+}
+
 /// The suites the post-land run of `range` runs (#3132): the tiers' suites that the impact of
 /// the folded range's diff picks, plus the suites that open debts of tasks in the range owe,
 /// minus the suites already proved whole on the tip's tree. The second value lists the debts the
@@ -897,8 +919,9 @@ pub fn post_land_selection(
         }
     }
     let tip = range.last().map(|(_, c)| c.clone()).unwrap_or_default();
-    let first = range.first().map(|(_, c)| c.clone()).unwrap_or_default();
-    let Ok(parent) = git::run(&p.path, &["rev-parse", &format!("{first}^1")]) else {
+    let (batch, first) = range.first().cloned().unwrap_or_default();
+    let before = landed_onto(d, &p.id, batch, &first);
+    let Ok(parent) = git::run(&p.path, &["rev-parse", &before]) else {
         return (all, vec![]);
     };
     let parent = parent.trim().to_string();
@@ -2032,8 +2055,11 @@ impl Landing {
         // (`searching`) has left the line, as `holding_lane` already says (decision 3278).
         // A batch of the other lane that shares no file takes no slot and is not stacked on
         // (#3803): a red fix never waits for, or builds on, a client batch beside it.
-        let related =
-            |r: &&Running| r.footprint.lane == fp.lane || !r.footprint.files.is_disjoint(&fp.files);
+        // Nor does a quick group, which runs beside the lane.
+        let related = |r: &&Running| {
+            !r.footprint.files.is_disjoint(&fp.files)
+                || (!r.link.quick() && r.footprint.lane == fp.lane)
+        };
         let holding = running
             .iter()
             .filter(related)
@@ -5183,13 +5209,29 @@ pub fn running_footprints(d: &Daemon, pid: ProjectId) -> Vec<(u64, Footprint)> {
         .unwrap_or_default()
 }
 
+/// [`running_footprints`] without the quick groups that share no file with `fp`.
+fn lane_places(d: &Daemon, pid: ProjectId, fp: &Footprint) -> Vec<(u64, Footprint)> {
+    let quick: Vec<u64> = d
+        .landing
+        .lock()
+        .running
+        .get(&pid)
+        .into_iter()
+        .flatten()
+        .filter(|r| r.link.quick())
+        .map(|r| r.link.batch.load(std::sync::atomic::Ordering::SeqCst))
+        .collect();
+    let mut running = running_footprints(d, pid);
+    running.retain(|(id, r)| !quick.contains(id) || !r.files.is_disjoint(&fp.files));
+    running
+}
+
 /// Rank, land-now marks, what running batches keep out and what blocks the first group (read
 /// only). `groups` is [`planned_groups`].
 pub fn plan_extras(d: &Daemon, pid: ProjectId, groups: &[plan::PlannedGroup]) -> PlanExtras {
     let Some((normal, cfg)) = planned_candidates(d, pid) else {
         return PlanExtras::default();
     };
-    let running = running_footprints(d, pid);
     let mut out = PlanExtras {
         ranks: normal.iter().map(|c| (c.id, c.rank)).collect(),
         parallel: cfg.parallel,
@@ -5247,7 +5289,7 @@ pub fn plan_extras(d: &Daemon, pid: ProjectId, groups: &[plan::PlannedGroup]) ->
             .map(|w| w.footprint.clone())
             .reduce(|a, b| a.union(&b))
             .unwrap_or_default();
-        out.first_blocker = plan::alongside_blocker(&running, &fp, cfg.parallel);
+        out.first_blocker = plan::alongside_blocker(&lane_places(d, pid, &fp), &fp, cfg.parallel);
     }
     out
 }
@@ -5763,13 +5805,16 @@ pub fn not_alone_first(d: &Daemon, task: u64, head: &str) -> bool {
 
 /// May this task land alone, with only the cheap tiers, under `verify = "after"`? `Ok` when its
 /// head sits on the base's current tip, or the base moved only in files the task does not touch
-/// (and none that shifts every build), or its test step was skipped (nothing to go stale). `Err` says why not, and the task goes through the batch
-/// path as it would under `verify = "before"`.
+/// or in other functions of files it does ([`mason_landing::funcs::apart`], not with a `semantic`
+/// finding), and in none that shifts every build, or its test step was skipped (nothing to go
+/// stale). `Err` says why not, and the task goes through the batch path as it would under
+/// `verify = "before"`.
 fn qualifies_alone(
     d: &Daemon,
     pid: ProjectId,
     cfg: &LandingConfig,
     w: &Wait,
+    semantic: bool,
     pass_tip: &mut Option<Result<String, String>>,
 ) -> Result<(), String> {
     if cfg.verify != config::Verify::After {
@@ -5841,6 +5886,7 @@ fn qualifies_alone(
                 .trim()
                 .to_string(),
             moved: None,
+            apart: None,
         },
     };
     if git_said.mb == tip || skipped {
@@ -5859,7 +5905,8 @@ fn qualifies_alone(
     let moved = match git_said.moved.clone() {
         Some(m) => m,
         None => {
-            let m = git::run(&p.path, &["diff", "--name-only", &format!("{mb}..{tip}")])
+            let range = format!("{mb}..{tip}");
+            let m = git::run(&p.path, &["diff", "--name-only", "--no-renames", &range])
                 .map_err(|e| e.to_string());
             if let Ok(m) = &m {
                 git_said.moved = Some(m.clone());
@@ -5869,19 +5916,38 @@ fn qualifies_alone(
                 .solo_git_memo
                 .entry(pid)
                 .or_default()
-                .put(&tip, &w.head, git_said);
+                .put(&tip, &w.head, git_said.clone());
             m?
         }
     };
-    for f in moved.lines() {
-        if w.footprint.files.contains(f) {
-            return Err(format!("the base moved in {f}, which the task changes"));
-        }
-        if shifts_everything(f) {
-            return Err(format!("the base moved in {f}"));
-        }
+    if let Some(f) = moved.lines().find(|f| shifts_everything(f)) {
+        return Err(format!("the base moved in {f}"));
     }
-    Ok(())
+    let shared: Vec<&str> = moved
+        .lines()
+        .filter(|f| w.footprint.files.contains(*f))
+        .collect();
+    let Some(first) = shared.first() else {
+        return Ok(());
+    };
+    let changes = format!("the base moved in {first}, which the task changes");
+    if semantic {
+        return Err(format!("{changes}, and the pre-check found a break"));
+    }
+    // Asked once per head and tip: it reads each shared file three times.
+    let apart = git_said.apart.clone().unwrap_or_else(|| {
+        let answer = mason_landing::funcs::apart(&p.path, &mb, &tip, &w.head, &shared);
+        git_said.moved = Some(moved.clone());
+        git_said.apart = Some(answer.clone());
+        d.landing
+            .lock()
+            .solo_git_memo
+            .entry(pid)
+            .or_default()
+            .put(&tip, &w.head, git_said);
+        answer
+    });
+    apart.map_err(|why| format!("{changes} ({why})"))
 }
 
 /// Why `w` may run one of the held red names, or `None` when its pick is known to leave them
@@ -6104,6 +6170,8 @@ impl InBaseMemo {
 struct SoloGit {
     mb: String,
     moved: Option<String>,
+    /// Whether the files both changed were changed in different functions, once asked.
+    apart: Option<Result<(), String>>,
 }
 
 /// The `SoloGit` answers for the queued heads at one base tip. A new tip empties it.
@@ -6498,7 +6566,7 @@ fn form_and_start(
                 // A task the freeze does not hold (the check above) may land alone under it too
                 // (#3373).
                 if cfg.verify == config::Verify::After {
-                    match qualifies_alone(d, pid, &cfg, w, &mut pass_tip) {
+                    match qualifies_alone(d, pid, &cfg, w, semantic, &mut pass_tip) {
                         Ok(()) => {
                             solos.push(w.clone());
                             continue;
@@ -6574,24 +6642,10 @@ fn form_and_start(
                     .filter_map(|i| waiting.iter().find(|w| w.task.0 == *i).cloned())
                     .collect();
                 let fp = batch_footprint(&members);
-                let running: Vec<Footprint> = {
+                let running = {
                     let g = d.landing.lock();
-                    let searching = &g.searching;
-                    g.running
-                        .get(&pid)
-                        .map(|v| {
-                            let all: Vec<(Footprint, bool)> = v
-                                .iter()
-                                .map(|r| {
-                                    (
-                                        r.footprint.clone(),
-                                        searching.contains(&(Arc::as_ptr(&r.link) as usize)),
-                                    )
-                                })
-                                .collect();
-                            plan::holding_lane(&all)
-                        })
-                        .unwrap_or_default()
+                    let v = g.running.get(&pid).map_or(&[][..], Vec::as_slice);
+                    lane_holders(v, &g.searching, &fp)
                 };
                 let ahead = if plan::may_run_alongside(&running, &fp, cfg.parallel) {
                     None
@@ -6706,20 +6760,10 @@ fn start_halves(
             .collect();
         let (busy, running): (bool, Vec<Footprint>) = {
             let g = d.landing.lock();
-            let searching = &g.searching;
             let v = g.running.get(&pid).map_or(&[][..], Vec::as_slice);
-            let all: Vec<(Footprint, bool)> = v
-                .iter()
-                .map(|r| {
-                    (
-                        r.footprint.clone(),
-                        searching.contains(&(Arc::as_ptr(&r.link) as usize)),
-                    )
-                })
-                .collect();
             (
                 v.iter().any(|r| r.tasks.iter().any(|t| family.contains(t))),
-                plan::holding_lane(&all),
+                lane_holders(v, &g.searching, &fp),
             )
         };
         if busy || !plan::may_run_alongside(&running, &fp, cfg.parallel) {
@@ -6770,10 +6814,44 @@ fn start_ordered_only(d: &Arc<Daemon>, pid: ProjectId, waiting: &[Wait], cfg: &L
     }
 }
 
+/// The running footprints a batch of `fp` must be able to run beside: of the batches that still
+/// hold their lane, and of a quick group only when it shares a file, as it takes no lane place.
+fn lane_holders(running: &[Running], searching: &HashSet<usize>, fp: &Footprint) -> Vec<Footprint> {
+    let all: Vec<(Footprint, bool)> = running
+        .iter()
+        .filter(|r| !r.link.quick() || !r.footprint.files.is_disjoint(&fp.files))
+        .map(|r| {
+            (
+                r.footprint.clone(),
+                searching.contains(&(Arc::as_ptr(&r.link) as usize)),
+            )
+        })
+        .collect();
+    plan::holding_lane(&all)
+}
+
+/// What a quick group must keep clear of to start beside `running`: everything the batches that
+/// hold their lane change. `None`: none starts now, as one quick group runs already, or a batch
+/// holds a repair commit and would verify all of it again if the base moved.
+fn quick_group_room(running: &[Running], searching: &HashSet<usize>) -> Option<Footprint> {
+    let waits = running
+        .iter()
+        .any(|r| r.link.quick() || r.link.reverifies.load(std::sync::atomic::Ordering::SeqCst));
+    if waits {
+        return None;
+    }
+    Some(
+        running
+            .iter()
+            .filter(|r| !searching.contains(&(Arc::as_ptr(&r.link) as usize)))
+            .fold(Footprint::default(), |a, r| a.union(&r.footprint)),
+    )
+}
+
 /// One batch for every task that qualifies alone and is not kept apart from another in it: one
-/// lint, one build, one push, one post-land run (#3131). Like any batch it runs alongside the
-/// running ones only when their footprints allow; otherwise the tasks stay queued and are looked
-/// at again soon. Returns how long to wait before looking again.
+/// lint, one build, one push, one post-land run (#3131). It runs beside the full batches, one
+/// quick group at a time; a task that changes what one of them changes stays queued without
+/// holding back the rest. Returns how long to wait before looking again.
 fn start_solo_group(
     d: &Arc<Daemon>,
     pid: ProjectId,
@@ -6783,44 +6861,34 @@ fn start_solo_group(
     if solos.is_empty() {
         return None;
     }
+    let taken = {
+        let g = d.landing.lock();
+        let v = g.running.get(&pid).map_or(&[][..], Vec::as_slice);
+        quick_group_room(v, &g.searching)
+    };
+    let Some(taken) = taken else {
+        return Some(Duration::from_secs(1));
+    };
     let mut members: Vec<Wait> = vec![];
     let mut left_out = false;
     for w in solos {
         let apart = apart_of(d, pid, w.task.0);
-        if members.iter().any(|m| apart.contains(&m.task.0)) {
+        if !w.footprint.files.is_disjoint(&taken.files)
+            || w.footprint.same_behaviour(&taken)
+            || members.iter().any(|m| apart.contains(&m.task.0))
+        {
             left_out = true;
             continue;
         }
         members.push(w);
     }
-    let fp = batch_footprint(&members);
-    let running: Vec<Footprint> = {
-        let g = d.landing.lock();
-        let searching = &g.searching;
-        g.running
-            .get(&pid)
-            .map(|v| {
-                let all: Vec<(Footprint, bool)> = v
-                    .iter()
-                    .map(|r| {
-                        (
-                            r.footprint.clone(),
-                            searching.contains(&(Arc::as_ptr(&r.link) as usize)),
-                        )
-                    })
-                    .collect();
-                plan::holding_lane(&all)
-            })
-            .unwrap_or_default()
-    };
-    if !plan::may_run_alongside(&running, &fp, cfg.parallel) {
-        return Some(Duration::from_secs(1));
+    if !members.is_empty() {
+        for w in &members {
+            take(d, pid, w.task);
+        }
+        start(d, pid, members, cfg.clone(), "solo", None);
     }
-    for w in &members {
-        take(d, pid, w.task);
-    }
-    start(d, pid, members, cfg.clone(), "solo", None);
-    // Tasks kept apart stay queued for the next group.
+    // Tasks left out stay queued for the next group.
     left_out.then(|| Duration::from_secs(1))
 }
 
@@ -7023,6 +7091,8 @@ fn start(
         members.iter().all(|w| reds.contains(&w.task.0))
     };
     let link = Arc::new(Link::default());
+    link.quick
+        .store(kind == "solo", std::sync::atomic::Ordering::SeqCst);
     link.set_ahead(ahead);
     // A reopened batch goes back to the worktree it was verified in.
     let want = d
@@ -10289,6 +10359,9 @@ impl Runner {
                         );
                         fix_attempts += 1;
                         asm.head = head.clone();
+                        self.link
+                            .reverifies
+                            .store(true, std::sync::atomic::Ordering::SeqCst);
                         round_fix = Some(head);
                         resolved = true;
                     }};
@@ -11551,6 +11624,9 @@ impl Runner {
                                         ));
                                         if let Ok(head) = repair {
                                             asm.head = head.clone();
+                                            self.link
+                                                .reverifies
+                                                .store(true, std::sync::atomic::Ordering::SeqCst);
                                             round_fix = Some(head);
                                             resolved = true;
                                             break 'attempt;
@@ -22477,7 +22553,8 @@ impl Runner {
         log_dir: &Path,
         label: &str,
     ) -> Option<(crate::suites::OverRun, Grouped)> {
-        let (first, tip) = (range.first()?.1.clone(), range.last()?.1.clone());
+        let ((batch, first), tip) = (range.first()?.clone(), range.last()?.1.clone());
+        let base = landed_onto(&self.d, &self.project().id, batch, &first);
         let batches: BTreeSet<u64> = range.iter().map(|l| l.0).collect();
         let tasks: Vec<u64> = self
             .d
@@ -22508,7 +22585,6 @@ impl Runner {
             if whole_suite_red {
                 return Some((def.clone(), suites.to_vec()));
             }
-            let base = format!("{first}^1");
             let (def, left, said) = self.grouped_suites(def, suites, wt, &base, &tasks, &reds);
             *grouped.borrow_mut() = said;
             Some((def, left))
@@ -23283,7 +23359,9 @@ impl Runner {
                 "The landing was verified only by lint and a build before the push \
                  (`verify = \"after\"`)."
             };
-            let mainline = if is_merge(&p.path, &cc) { "-m 1 " } else { "" };
+            let mainline = mainline_of(&p.path, &cc, &landed_onto(d, &p.id, cb, &cc))
+                .and_then(|(_, m)| m)
+                .map_or_else(String::new, |m| format!("-m {m} "));
             let body =
                 format!(
                 "{reason}.\n\n{verified} Fix the base, or revert the landing:\n\
@@ -23422,15 +23500,12 @@ impl Runner {
             _ => return no("the red did not reproduce on the landing's commit"),
         }
         let lock = d.repo_lock(self.pid);
-        let (parent, merge) = {
+        let found = {
             let _g = lock.lock().unwrap_or_else(|e| e.into_inner());
-            (
-                git::rev_parse(&p.path, &format!("{cc}^1")).ok(),
-                is_merge(&p.path, cc),
-            )
+            mainline_of(&p.path, cc, &landed_onto(d, &p.id, cb, cc))
         };
-        let Some(parent) = parent else {
-            return no("the landing has no parent");
+        let Some((parent, mainline)) = found else {
+            return no("the landing is not one commit on the base it was pushed onto");
         };
         match self.run_at(def, suites, &parent, log_dir, &format!("b{cb}-postparent")) {
             Some(at) if range_red_in(&at, red) == SameRed::Green => {}
@@ -23472,8 +23547,8 @@ impl Runner {
                 )
                 .map_err(|e| e.to_string())?;
                 let mut args = vec!["revert", "--no-commit"];
-                if merge {
-                    args.extend(["-m", "1"]);
+                if let Some(m) = &mainline {
+                    args.extend(["-m", m]);
                 }
                 args.push(cc);
                 if let Err(e) = git::run(&wt, &args) {
@@ -23549,8 +23624,8 @@ impl Runner {
                 })
                 .and_then(|_| {
                     let mut args = vec!["cherry-pick"];
-                    if merge {
-                        args.extend(["-m", "1"]);
+                    if let Some(m) = &mainline {
+                        args.extend(["-m", m]);
                     }
                     args.push(cc);
                     let picked = git::run(&wt, &args);
@@ -23761,11 +23836,6 @@ impl Runner {
     }
 }
 
-/// Is `commit` a merge, so that reverting or picking it needs `-m 1`?
-fn is_merge(repo: &Path, commit: &str) -> bool {
-    git::rev_parse(repo, &format!("{commit}^2")).is_ok()
-}
-
 /// How long after a revert check that proved nothing (no network, a run cut off, a base that
 /// moved) the batch is looked at again.
 const REVERT_RETRY: Duration = Duration::from_secs(600);
@@ -23837,6 +23907,17 @@ fn same_red(run: &crate::suites::OverRun, signatures: &[String]) -> bool {
                     .iter()
                     .any(|f| f.ends_with(s) || s.ends_with(f.as_str()))
             }))
+}
+
+/// The parent of `commit` that is `onto`, and for a merge its number, to revert or pick the
+/// commit against. `None` when `onto` is not a parent: reverting one commit would not take the
+/// landing back.
+fn mainline_of(repo: &Path, commit: &str, onto: &str) -> Option<(String, Option<String>)> {
+    let onto = git::rev_parse(repo, onto).ok()?;
+    let line = git::run(repo, &["rev-list", "--parents", "-n", "1", commit]).ok()?;
+    let parents: Vec<&str> = line.split_whitespace().skip(1).collect();
+    let at = parents.iter().position(|p| *p == onto)?;
+    Some((onto, (parents.len() > 1).then(|| (at + 1).to_string())))
 }
 
 /// Run `suites` over `commit` in a checkout of its own. An error proves nothing either way.
@@ -25229,6 +25310,7 @@ mod tests {
         SoloGit {
             mb: mb.into(),
             moved: None,
+            apart: None,
         }
     }
 
@@ -25248,6 +25330,7 @@ mod tests {
             SoloGit {
                 mb: "mb1".into(),
                 moved: Some("a.rs\n".into()),
+                apart: None,
             },
         );
         assert_eq!(m.get("t1", "h1").unwrap().moved.as_deref(), Some("a.rs\n"));
@@ -26911,6 +26994,53 @@ mod red_lane_plan_tests {
         let rust = Footprint::new(["crates/a/src/lib.rs"], ["cargo-workspace"]);
         assert!(l.stackable(p, 2, &rust).is_none());
         assert!(l.stackable(p, 2, &client).is_some());
+    }
+
+    /// A running batch changing `file`.
+    fn changing(file: &str, quick: bool) -> super::Running {
+        let mut r = running_link(super::Tip::Assembling);
+        r.footprint = Footprint::new([file], ["cargo-workspace"]);
+        r.link
+            .quick
+            .store(quick, std::sync::atomic::Ordering::SeqCst);
+        r
+    }
+
+    #[test]
+    fn a_quick_group_waits_for_another_and_for_a_batch_that_would_verify_again() {
+        let searching = Default::default();
+        let room = |v: &[super::Running]| super::quick_group_room(v, &searching);
+        let full = [changing("a.rs", false)];
+        assert_eq!(room(&full).unwrap().files, full[0].footprint.files);
+        assert!(room(&[changing("a.rs", true)]).is_none());
+        full[0]
+            .link
+            .reverifies
+            .store(true, std::sync::atomic::Ordering::SeqCst);
+        assert!(room(&full).is_none());
+    }
+
+    #[test]
+    fn a_quick_group_takes_no_lane_place_or_window_slot_from_a_batch_it_shares_nothing_with() {
+        let p = ProjectId(1);
+        let apart = Footprint::new(["b.rs"], ["cargo-workspace"]);
+        let shares = Footprint::new(["a.rs"], ["cargo-workspace"]);
+        let quick = [changing("a.rs", true)];
+        let none = Default::default();
+        assert!(super::lane_holders(&quick, &none, &apart).is_empty());
+        assert_eq!(super::lane_holders(&quick, &none, &shares).len(), 1);
+        let full = [changing("a.rs", false)];
+        assert_eq!(super::lane_holders(&full, &none, &apart).len(), 1);
+        // Two places in the window, one taken by a full batch: the quick group takes none.
+        let running = vec![
+            running_link(super::Tip::Verifying("m1".into())),
+            changing("a.rs", true),
+        ];
+        let want = running[0].link.clone();
+        let l = landing_with(running, &[]);
+        l.seed_speculation(p, 2, &[]);
+        let got = l.stackable(p, 2, &apart).expect("one slot is free");
+        assert!(std::sync::Arc::ptr_eq(&got, &want));
     }
 
     fn running_link(tip: super::Tip) -> super::Running {
