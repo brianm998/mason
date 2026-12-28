@@ -20,15 +20,16 @@ pub(super) fn rerun_or_back(
     failures: &[String],
     attempt: u32,
     dev: Option<&Dev>,
+    passed: &mut Vec<String>,
 ) -> Rerun {
-    let why = match rerun_failing(who, suite, cwd, failures, attempt, dev) {
+    let why = match rerun_failing(who, suite, cwd, failures, attempt, dev, passed) {
         Rerun::Infra(why) => why,
         other => return other,
     };
     tracing::warn!(suite = %suite.name, %why, host = %first.name, "rerun could not run: trying the first run's host");
     let mut back = who.clone();
     back.cover.pin = Some(first.clone());
-    match rerun_failing(&back, suite, cwd, failures, attempt, dev) {
+    match rerun_failing(&back, suite, cwd, failures, attempt, dev, passed) {
         Rerun::Infra(again) => Rerun::Infra(format!("{why}; again on {}: {again}", first.name)),
         other => other,
     }
