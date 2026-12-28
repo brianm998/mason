@@ -794,7 +794,11 @@ fn scope(d: &Daemon) -> String {
     d.cfg.data_dir.display().to_string()
 }
 
-pub(crate) fn with_source<R>(d: &Daemon, pid: ProjectId, f: impl FnOnce(Option<&dyn Source>) -> R) -> R {
+pub(crate) fn with_source<R>(
+    d: &Daemon,
+    pid: ProjectId,
+    f: impl FnOnce(Option<&dyn Source>) -> R,
+) -> R {
     let over = SOURCES
         .lock()
         .unwrap_or_else(|e| e.into_inner())
@@ -1390,7 +1394,11 @@ fn run_slowdown(
         .map(|l| l.findings.clone())
         .unwrap_or_default();
     if let Some(s) = a["slowdown"].as_object_mut() {
-        let also: Vec<Value> = joined.iter().filter(|i| **i != f.id).map(|i| json!(i)).collect();
+        let also: Vec<Value> = joined
+            .iter()
+            .filter(|i| **i != f.id)
+            .map(|i| json!(i))
+            .collect();
         s.insert("also".into(), Value::Array(also));
     }
     record_slowdown(d, f, a, &facts_json);
@@ -1424,19 +1432,12 @@ pub fn record_slowdown(
     }
     let id = d
         .store
-        .add_diagnosis_with_card(
-            task,
-            &verdict,
-            &args,
-            "pending",
-            (now, f.at),
-            move |id| {
-                let dir = diagnoses.join(id.to_string());
-                save_json(&dir, "facts.json", &facts);
-                save_json(&dir, "answer.json", &a);
-                crate::diagnose::build_card(id, task, &card_args).map(|c| c.to_string())
-            },
-        )
+        .add_diagnosis_with_card(task, &verdict, &args, "pending", (now, f.at), move |id| {
+            let dir = diagnoses.join(id.to_string());
+            save_json(&dir, "facts.json", &facts);
+            save_json(&dir, "answer.json", &a);
+            crate::diagnose::build_card(id, task, &card_args).map(|c| c.to_string())
+        })
         .ok()?;
     d.poke();
     Some(id)
@@ -1609,7 +1610,9 @@ pub fn pass_waits(d: &Arc<Daemon>) {
                 retry_after_wait(d, &w, task, blocker, then.as_deref(), None);
             }
             // The task it waits for will not land by itself: the wait ends, and recovery decides.
-            Some(State::Canceled | State::Failed) if cancelled_fix_outcome(d, &w, task, blocker) != WaitEnd::Recover => {
+            Some(State::Canceled | State::Failed)
+                if cancelled_fix_outcome(d, &w, task, blocker) != WaitEnd::Recover =>
+            {
                 let _ = d.store.clear_diagnosis_wait(task);
                 match cancelled_fix_outcome(d, &w, task, blocker) {
                     WaitEnd::MoveTo(fix) => {
@@ -1661,7 +1664,12 @@ enum WaitEnd {
     Recover,
 }
 
-fn cancelled_fix_outcome(d: &Arc<Daemon>, w: &mason_engine::World, task: u64, blocker: u64) -> WaitEnd {
+fn cancelled_fix_outcome(
+    d: &Arc<Daemon>,
+    w: &mason_engine::World,
+    task: u64,
+    blocker: u64,
+) -> WaitEnd {
     let Some(t) = w.tasks.get(&TaskId(task)) else {
         return WaitEnd::Recover;
     };
@@ -1874,7 +1882,10 @@ fn run_cause(
         spec.run_key = Some(sock);
         spec.on_agent_event = Some(rec.hook());
         if n > 0 {
-            rec.push("status", "a second answer was asked for after the challenge");
+            rec.push(
+                "status",
+                "a second answer was asked for after the challenge",
+            );
         }
         let Ok(slot) = crate::jobs::acquire_llm(&c) else {
             contract.shutdown();
@@ -3065,7 +3076,9 @@ mod tests {
         for (round, said) in [(0, "the CI hung"), (1, "the retry hung too")] {
             let w = std::sync::Arc::new(Mutex::new(Writer::new(dir.path())));
             let hook = sink(w.clone(), std::sync::Arc::new(|_| {}));
-            w.lock().unwrap().push("status", &format!("session {round}"));
+            w.lock()
+                .unwrap()
+                .push("status", &format!("session {round}"));
             hook(&AgentEvent::Text(said.into()));
             hook(&AgentEvent::ToolCall {
                 name: "submit_diagnosis".into(),

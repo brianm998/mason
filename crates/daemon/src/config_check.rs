@@ -49,8 +49,7 @@ pub fn check(config_dir: &Path) -> Result<(), String> {
     })()
     .map_err(|e| named("daemon.toml", e))?;
     let accounts = crate::providers::load(d).map_err(|e| named("providers.toml", e))?;
-    let resources =
-        crate::sched::load_resource_cfg(d).map_err(|e| named("resources.toml", e))?;
+    let resources = crate::sched::load_resource_cfg(d).map_err(|e| named("resources.toml", e))?;
     crate::providers::check_llm_conflict(&accounts, &resources.llm)
         .map_err(|e| named("providers.toml", e))?;
     let mut ids: Vec<String> = std::fs::read_dir(d.join("projects"))

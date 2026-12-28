@@ -70,7 +70,15 @@ fn tip(d: &Arc<Daemon>) -> String {
 fn landed_debt(d: &Arc<Daemon>, task: u64) -> u64 {
     let id = d
         .store
-        .add_debt(task, "scratch", "suite:checks", "skipped", "brian", false, 0)
+        .add_debt(
+            task,
+            "scratch",
+            "suite:checks",
+            "skipped",
+            "brian",
+            false,
+            0,
+        )
         .unwrap();
     d.store.set_debt_landed(id, &tip(d)).unwrap();
     id

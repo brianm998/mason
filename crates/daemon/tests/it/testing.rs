@@ -1954,7 +1954,10 @@ fn a_red_round_runs_the_suite_once_and_records_no_first_phase() {
     // Only the red round has a row, and it has no first phase.
     assert_eq!(rows.len(), 1, "{rows:?}");
     assert!(rows[0].first_red_ms.is_some(), "{rows:?}");
-    assert!(!rows[0].red_first && rows[0].phase1_ms.is_none(), "{rows:?}");
+    assert!(
+        !rows[0].red_first && rows[0].phase1_ms.is_none(),
+        "{rows:?}"
+    );
     let runs = std::fs::read_to_string(&log).unwrap();
     // Each round ran the whole suite itself, never a pick of history names first.
     let whole = runs.lines().filter(|r| *r == "run:").count();

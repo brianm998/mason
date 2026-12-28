@@ -15,9 +15,7 @@
 
 use super::ci_read::{self, CiReading, Which};
 use super::githost::{GitHost, Judge};
-use super::runner::{
-    retry_trigger, Asked, Drive, Job, Ledger, LockGuard, Locks, RunError, Runner,
-};
+use super::runner::{retry_trigger, Asked, Drive, Job, Ledger, LockGuard, Locks, RunError, Runner};
 use super::version::{config_in, Repo};
 use crate::Daemon;
 use mason_adapter_api::release_provider::{DeleteBy, ReleaseProvider, ReleaseRef};

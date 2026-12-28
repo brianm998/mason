@@ -22,7 +22,9 @@ fn free_node(d: &Arc<mason_daemon::Daemon>) {
 }
 
 /// Every job slot of the node is in use: two held units, and the node reports two jobs.
-fn fill_node(d: &Arc<mason_daemon::Daemon>) -> (mason_daemon::sched::Lease, mason_daemon::sched::Lease) {
+fn fill_node(
+    d: &Arc<mason_daemon::Daemon>,
+) -> (mason_daemon::sched::Lease, mason_daemon::sched::Lease) {
     d.nodes.seed(NID, "marmot", status(2, false));
     d.broker.set_pool_units(&nodes::resource(NID), 2);
     (
@@ -177,6 +179,9 @@ fn the_progress_names_the_host_a_check_runs_on() {
     let mut stays = named("stays");
     stays.remote = false;
     let said = mason_daemon::hostedcheck::where_ran(&d, &spec(&stays));
-    assert!(!said.contains("this Mac)") || said.contains("only coordinates"), "{said}");
+    assert!(
+        !said.contains("this Mac)") || said.contains("only coordinates"),
+        "{said}"
+    );
     assert!(!said.starts_with("on this Mac"), "{said}");
 }

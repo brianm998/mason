@@ -55,7 +55,11 @@ impl Home {
             last_ms: v["last_ms"].as_u64().unwrap_or(0),
             left: v["left"]
                 .as_array()
-                .map(|a| a.iter().filter_map(|x| x.as_str().map(String::from)).collect())
+                .map(|a| {
+                    a.iter()
+                        .filter_map(|x| x.as_str().map(String::from))
+                        .collect()
+                })
                 .unwrap_or_default(),
         })
     }
@@ -84,7 +88,10 @@ impl Home {
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum Step {
     /// Go to the home node; the text is the step's reason.
-    Stay { full_since: Option<u64>, why: String },
+    Stay {
+        full_since: Option<u64>,
+        why: String,
+    },
     /// The batch leaves its home; the text says why. Placement is then as for any check.
     Leave { why: String },
 }
@@ -185,7 +192,10 @@ fn read(data: &Path) -> BTreeMap<Key, Home> {
 fn write(data: &Path, mut m: BTreeMap<Key, Home>, now: u64) {
     m.retain(|_, h| now.saturating_sub(h.last_ms) <= KEEP_MS);
     while m.len() > KEEP_N {
-        let oldest = m.iter().min_by_key(|(_, h)| h.last_ms).map(|(k, _)| k.clone());
+        let oldest = m
+            .iter()
+            .min_by_key(|(_, h)| h.last_ms)
+            .map(|(k, _)| k.clone());
         match oldest {
             Some(k) => m.remove(&k),
             None => break,
@@ -216,7 +226,15 @@ pub fn put(data: &Path, project: &str, batch: u64, h: Home) {
 
 /// A job of the batch ran on `nid`'s slot `slot`: that is the home's slot when the home is that
 /// node and has no slot yet, or the batch's first build when it has no home.
-pub fn record_slot(data: &Path, project: &str, batch: u64, nid: &str, name: &str, slot: u32, now: u64) {
+pub fn record_slot(
+    data: &Path,
+    project: &str,
+    batch: u64,
+    nid: &str,
+    name: &str,
+    slot: u32,
+    now: u64,
+) {
     let _g = LOCK.lock().unwrap_or_else(|e| e.into_inner());
     let mut m = read(data);
     let h = m
@@ -248,14 +266,7 @@ pub fn forget(data: &Path, project: &str, batch: u64) {
 }
 
 /// Record the decision of [`decide`] for a batch's home and return it.
-pub fn apply(
-    data: &Path,
-    project: &str,
-    batch: u64,
-    h: &Home,
-    step: &Step,
-    now: u64,
-) -> Step {
+pub fn apply(data: &Path, project: &str, batch: u64, h: &Home, step: &Step, now: u64) -> Step {
     let mut n = h.clone();
     n.last_ms = now;
     match step {
@@ -299,12 +310,21 @@ mod tests {
         h.slot = Some(6);
         assert!(matches!(
             decide(&h, &[room("n1")], &[], &[], 5, 300_000),
-            Step::Stay { full_since: None, .. }
+            Step::Stay {
+                full_since: None,
+                ..
+            }
         ));
         assert!(matches!(
             decide(&h, &[], &[room("n1")], &[], 5, 300_000),
-            Step::Stay { full_since: Some(5), .. }
+            Step::Stay {
+                full_since: Some(5),
+                ..
+            }
         ));
-        assert!(matches!(decide(&h, &[], &[], &[], 5, 300_000), Step::Leave { .. }));
+        assert!(matches!(
+            decide(&h, &[], &[], &[], 5, 300_000),
+            Step::Leave { .. }
+        ));
     }
 }

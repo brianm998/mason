@@ -115,8 +115,10 @@ fn the_board_sends_priority_bands_over_its_groups() {
     let lane = |v: &Value, k: &str| v[k].as_u64().unwrap_or(0);
     for g in groups {
         assert!(
-            bands.iter().any(|x| lane(x, "first_lane") <= lane(g, "first_lane")
-                && lane(g, "last_lane") <= lane(x, "last_lane")),
+            bands
+                .iter()
+                .any(|x| lane(x, "first_lane") <= lane(g, "first_lane")
+                    && lane(g, "last_lane") <= lane(x, "last_lane")),
             "{g} is in no band"
         );
     }

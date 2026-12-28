@@ -367,9 +367,9 @@ fn finish_one(d: &Arc<Daemon>, b: &BatchRow, now: u64) {
         now,
     );
     let _ = d.store.end_batch_step(b.id, phase, now);
-    let _ = d.store.set_batch(
-        b.id, phase, &b.landed, &b.parked, &note, &b.head, true, now,
-    );
+    let _ = d
+        .store
+        .set_batch(b.id, phase, &b.landed, &b.parked, &note, &b.head, true, now);
     d.stop_hosts(&format!("b{}-", b.id));
 }
 
@@ -501,7 +501,10 @@ mod tests {
         let o = classify(&b, Some(&r), 1_000).unwrap();
         assert!(!o.has_work());
         assert_eq!(o.landed, vec![1, 2]);
-        assert!(survives_restart(&b, Some(&r)), "it is finished, not abandoned");
+        assert!(
+            survives_restart(&b, Some(&r)),
+            "it is finished, not abandoned"
+        );
     }
 
     fn row(phase: &str, round: u64) -> BatchRow {
@@ -541,7 +544,11 @@ mod tests {
         assert_eq!(o.slot, 1);
         assert!(classify(&row("red", 2), Some(&r), 5).is_ok());
         assert!(classify(&row("waiting", 2), Some(&r), 5).is_ok());
-        assert!(classify(&row("promoting", 1), Some(&r), 5).unwrap().promoting);
+        assert!(
+            classify(&row("promoting", 1), Some(&r), 5)
+                .unwrap()
+                .promoting
+        );
         // A red batch in a later round is reopened in that round (#2089).
         assert_eq!(
             classify(&row("verifying", 2), Some(&r), 5).unwrap().round,

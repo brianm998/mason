@@ -119,7 +119,12 @@ fn a_launch_that_fails_to_start_is_not_retried_or_counted() {
     // task fails, which is then reported with its cause.
     let held = |what: &str, done: &dyn Fn() -> bool| {
         let report = || format!("{}\nnotice: {:?}", describe_task(&d, t), notice(&d));
-        wait_for_reporting(what, 180, || state_of(&d, t) == State::Failed || done(), report);
+        wait_for_reporting(
+            what,
+            180,
+            || state_of(&d, t) == State::Failed || done(),
+            report,
+        );
         let k = task_of(&d, t);
         assert_ne!(k.state, State::Failed, "{:?}\n{}", k.failure, report());
     };

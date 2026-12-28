@@ -150,9 +150,7 @@ pub fn refusal_alerts(d: &Daemon, now: u64) -> Vec<(String, String, String)> {
     let mut out: Vec<_> = d
         .fetch_failing()
         .into_iter()
-        .filter(|(_, since, _)| {
-            now.saturating_sub(*since) >= SSH_REFUSAL_AFTER.as_millis() as u64
-        })
+        .filter(|(_, since, _)| now.saturating_sub(*since) >= SSH_REFUSAL_AFTER.as_millis() as u64)
         .filter_map(|(pid, _, err)| {
             let refusal = ssh_refusal(&err)?;
             let p = d.project(pid)?;

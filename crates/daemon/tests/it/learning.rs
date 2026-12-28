@@ -48,15 +48,17 @@ fn permanent_retry(task: u64, n: u64) -> Attempt {
 /// never has to agree with the daemon's.
 fn landed_at(d: &Arc<Daemon>, t: TaskId) -> u64 {
     let mut at = 0;
-    wait_for("the Landed event in the log", 60, || {
-        match introspect::replay(d, 0, now_ms() + DAY).lands.get(&t.0) {
+    wait_for(
+        "the Landed event in the log",
+        60,
+        || match introspect::replay(d, 0, now_ms() + DAY).lands.get(&t.0) {
             Some((a, _)) => {
                 at = *a;
                 true
             }
             None => false,
-        }
-    });
+        },
+    );
     at
 }
 
@@ -123,7 +125,9 @@ fn a_fix_that_did_not_help_files_one_revert_proposal_with_both_numbers() {
     assert!(out[0]["revert_proposal"].as_u64().is_some(), "{out:?}");
     let prefix = format!("Revert or replace the fix from #{}", t.0);
     wait_for("the revert proposal's task", 30, || {
-        bodies(d).iter().any(|(title, _)| title.starts_with(&prefix))
+        bodies(d)
+            .iter()
+            .any(|(title, _)| title.starts_with(&prefix))
     });
     let revert: Vec<_> = bodies(d)
         .into_iter()
@@ -200,7 +204,11 @@ fn the_fix_tasks_own_late_landing_attempt_is_not_after_evidence() {
         .into_iter()
         .find(|f| f.id == id)
         .unwrap();
-    assert_eq!((row.after_num, row.after_den), (6.0, 6.0), "{row:?} attempts {seen}");
+    assert_eq!(
+        (row.after_num, row.after_den),
+        (6.0, 6.0),
+        "{row:?} attempts {seen}"
+    );
 }
 
 #[test]
