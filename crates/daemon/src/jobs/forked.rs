@@ -148,7 +148,7 @@ pub(super) fn open(c: &Ctx) -> Option<Ctx> {
     let made = wait_out_environment(c, "preparing the second worktree", || {
         let lock = c.d.repo_lock(c.project_id);
         let _g = lock.lock().unwrap_or_else(|e| e.into_inner());
-        git::ensure_worktree(&c.project.path, &wt, &branch, &c.project.base_ref())
+        crate::base_verdict::ensure_task_worktree(&c.d, &c.project, c.task, &wt, &branch)
     })
     .and_then(|()| {
         if fresh {

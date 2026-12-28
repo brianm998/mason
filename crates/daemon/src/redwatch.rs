@@ -95,7 +95,10 @@ pub fn refused_note(tests: &[String], fold: &BaseFold) -> String {
         BaseFold::Failed(e) => {
             format!("{what} merging it failed ({e}): merge develop before anything else.")
         }
-        BaseFold::Merged(_) | BaseFold::Current | BaseFold::Skipped(_) => {
+        BaseFold::Merged(_)
+        | BaseFold::Current
+        | BaseFold::Skipped(_)
+        | BaseFold::Broken(..) => {
             format!("{what} merge develop before anything else.")
         }
     }
@@ -314,7 +317,9 @@ fn deliver(
             continue;
         }
         let wt = p.worktree(&d.cfg, task.0);
-        if !wt.exists() {
+        // A tip that does not build is not merged in (#4346): the sightings stay, and the
+        // task's next check after a tip builds takes the fix.
+        if !wt.exists() || crate::base_verdict::held_back(d, p, task).is_some() {
             continue;
         }
         let fold = {

@@ -3316,11 +3316,41 @@ pub fn alerts(d: &crate::daemon::Daemon) -> Vec<(String, String, String)> {
     out
 }
 
+/// The one way this module starts a thread: a panic in `body` is filed as a bug. What the body
+/// holds is released by its own guards ([`OnePass`], `CloseLease`, [`RunOut`]).
+fn spawn_guarded(
+    d: &std::sync::Arc<crate::daemon::Daemon>,
+    what: &'static str,
+    body: impl FnOnce(&std::sync::Arc<crate::daemon::Daemon>) + Send + 'static,
+) {
+    let d = d.clone();
+    std::thread::spawn(move || crate::bg::guarded(&d, what, || {}, || body(&d)));
+}
+
+/// Ends, on unwind, the run recorded in a state directory: a panic would otherwise leave
+/// `out_since` set, and no run would start again until it is taken as lost, restarts included.
+/// It counts as a failure, so a pass that always panics backs off.
+struct RunOut(PathBuf);
+
+impl Drop for RunOut {
+    fn drop(&mut self) {
+        if !std::thread::panicking() {
+            return;
+        }
+        let mut st = load_state(&self.0);
+        if st.out_since > 0 {
+            st.ended(now_secs(), Err("the run's thread panicked".into()));
+            save_state(&self.0, &st);
+        } else {
+            clear_wait(&self.0);
+        }
+    }
+}
+
 /// A batch landed on the base: if the map has gone stale past the threshold, ask for a new one
 /// (the incremental run measures only the stale tests). Works in a thread: git calls.
 pub fn after_landing(d: &std::sync::Arc<crate::daemon::Daemon>, pid: mason_core::ProjectId) {
-    let d = d.clone();
-    std::thread::spawn(move || {
+    spawn_guarded(d, "coverage map after a landing", move |d| {
         use mason_landing::git;
         let Some(dir) = DIR.get().cloned() else {
             return;
@@ -3348,7 +3378,7 @@ pub fn after_landing(d: &std::sync::Arc<crate::daemon::Daemon>, pid: mason_core:
         }
         let _ = std::fs::create_dir_all(&dir);
         if std::fs::write(request_file(&dir), b"requested\n").is_ok() {
-            pass(&d);
+            pass(d);
         }
     });
 }
@@ -3416,8 +3446,7 @@ pub fn request(d: &std::sync::Arc<crate::daemon::Daemon>) -> Result<String, Stri
     std::fs::create_dir_all(&dir).map_err(|e| e.to_string())?;
     std::fs::write(request_file(&dir), b"requested\n").map_err(|e| e.to_string())?;
     let status = status_text(d, &dir);
-    let d = d.clone();
-    std::thread::spawn(move || pass(&d));
+    spawn_guarded(d, "coverage map request", pass);
     Ok(format!(
         "a coverage map build was requested; progress is in the daemon log and `covmap/state.kv`\n\
          {status}"
@@ -3443,17 +3472,17 @@ pub fn request_reads(d: &std::sync::Arc<crate::daemon::Daemon>) -> Result<String
 }
 
 fn spawn_reads_pass(d: &std::sync::Arc<crate::daemon::Daemon>, dir: PathBuf) {
-    let d = d.clone();
-    std::thread::spawn(move || reads_pass(&d, &dir));
+    spawn_guarded(d, "coverage map reads", move |d| reads_pass(d, &dir));
 }
 
 /// Measure the reads when they are due: one Linux run a week on GitHub (`strace` is there), of
 /// which only the reads are taken. `dir` is the map's; the run keeps its state in `dir/reads`.
-fn reads_pass(d: &std::sync::Arc<crate::daemon::Daemon>, dir: &Path) {
+pub fn reads_pass(d: &std::sync::Arc<crate::daemon::Daemon>, dir: &Path) {
     let rdir = dir.join("reads");
     let Some(_one) = OnePass::take(&rdir) else {
         return;
     };
+    let _out = RunOut(rdir.clone());
     for (pid, p) in d.projects() {
         if d.is_shutting_down() || !maps_project(p) {
             continue;
@@ -3515,6 +3544,7 @@ fn reads_pass(d: &std::sync::Arc<crate::daemon::Daemon>, dir: &Path) {
         let mut st = load_state(&rdir);
         st.started(now_secs());
         save_state(&rdir, &st);
+        d.crash.panic_point("covmap-reads");
         let ran = reads_run(d, pid, &p.id, &p.path, &rdir, &tip, &old, shards);
         match ran {
             Ok(Some(m)) => {
@@ -3765,6 +3795,8 @@ pub fn pass_in(d: &std::sync::Arc<crate::daemon::Daemon>, dir: PathBuf) {
         tracing::debug!("coverage map: not started: another pass is at work");
         return;
     };
+    // Dropped before `one`: the state is settled while the pass is still held.
+    let _out = RunOut(dir.clone());
     let (mut again, mut ran) = (false, false);
     clear_foreign_failures(&dir);
     for (pid, p) in d.projects() {
@@ -3897,6 +3929,7 @@ pub fn pass_in(d: &std::sync::Arc<crate::daemon::Daemon>, dir: PathBuf) {
             let mut st = load_state(&dir);
             st.started(now_secs());
             save_state(&dir, &st);
+            d.crash.panic_point("covmap-run");
         }
         if granted && remote {
             let want = Want {
@@ -3940,8 +3973,7 @@ pub fn pass_in(d: &std::sync::Arc<crate::daemon::Daemon>, dir: PathBuf) {
     // nothing may have turned away one that has something to run.
     let turned_away = one.end();
     if again || (turned_away && !ran) {
-        let d = d.clone();
-        std::thread::spawn(move || pass_in(&d, dir));
+        spawn_guarded(d, "coverage map", move |d| pass_in(d, dir));
     }
 }
 
