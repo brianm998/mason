@@ -3799,6 +3799,33 @@ pub fn collected(dir: &Path, id: &str, tree_key: &str) -> Option<Finished> {
     }
 }
 
+/// Remove the record `<id>.remote` in `dir` when its run was collected, with its `<id>.where`
+/// and shard logs: a run starting afresh under `id` writes its own `<id>.log`, which the record
+/// must not be read with. A record that is not collected stays: its run may be live. The record
+/// goes last, so a removal that failed is tried again.
+pub(crate) fn discard_collected(dir: &Path, id: &str) -> Result<(), String> {
+    let rec = record_path(dir, id);
+    let Some(st) = State::load(&rec).filter(|st| st.collected) else {
+        return Ok(());
+    };
+    let log = dir.join(format!("{id}.log"));
+    remove_old(&dir.join(format!("{id}.where")))?;
+    for p in &st.parts {
+        remove_old(&part_log(&log, p.0))?;
+    }
+    remove_old(&rec)
+}
+
+/// Remove a file an earlier run left; one that is not there is removed already.
+pub(crate) fn remove_old(path: &Path) -> Result<(), String> {
+    match std::fs::remove_file(path) {
+        Err(e) if e.kind() != std::io::ErrorKind::NotFound => {
+            Err(format!("cannot remove {}: {e}", path.display()))
+        }
+        _ => Ok(()),
+    }
+}
+
 /// The file a collected shard's output is kept in, beside the run's log.
 fn part_log(log: &Path, shard: u32) -> PathBuf {
     log.with_extension(format!("shard-{shard}.log"))
