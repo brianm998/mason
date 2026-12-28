@@ -97,6 +97,9 @@ class LandingTaskCardsUiTest {
                 }
             }
         }
+        // The long label is cut at three lines (#4279); a click shows all of its wraps.
+        onNodeWithTag("landing:conflict:2").performClick()
+        waitForIdle()
         val one = pixels("landing:conflict:1")
         val many = pixels("landing:conflict:2")
         assertTrue(many.height > 3 * one.height, "the long label wraps: ${many.height} against ${one.height}")
