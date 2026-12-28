@@ -4,7 +4,9 @@
 //! unformatted code landed on develop until this test existed), and `ci.yml` keeps the
 //! rules that stop it using up the account's macOS runners (decision 0204).
 
-use std::path::{Path, PathBuf};
+#[cfg(unix)]
+use std::path::Path;
+use std::path::PathBuf;
 use std::process::Command;
 
 fn root() -> PathBuf {

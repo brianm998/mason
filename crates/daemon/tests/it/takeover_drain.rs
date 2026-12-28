@@ -115,7 +115,7 @@ fn a_failed_takeover_lets_landing_resume() {
 // The checks are fakes registered the way `run_check` and the test step register theirs
 // (`Daemon::live`); each wait ends by hand (the check leaving), never by time.
 
-use mason_daemon::livework::{Kind, Live};
+use mason_daemon::livework::Live;
 
 fn plain_world() -> W {
     world(LANDING, &[])
@@ -128,8 +128,8 @@ fn waits(w: &W) {
 }
 
 fn fake_check(w: &W, place: &str) {
-    w.d.live.enter_check(1291, 7, "exit-scripts", 0);
-    w.d.live.begin_check(1291, 7, place, 0);
+    w.d.live.enter_check(1, 1291, 7, "exit-scripts", 0);
+    w.d.live.begin_check(1, place, 0);
 }
 
 #[test]
@@ -148,7 +148,7 @@ fn a_takeover_waits_for_a_running_check_and_status_names_it() {
     let s = w.d.update_status.lock().unwrap().clone();
     assert_eq!(s.wait.unwrap().checks.len(), 1);
     // The check finishes and reports; only then does the takeover go.
-    w.d.live.leave(Kind::Check, 1291, 7);
+    w.d.live.leave_check(1);
     waiter.join().unwrap();
     assert!(w.d.update_status.lock().unwrap().wait.is_none());
     w.d.landing().set_draining(false);
@@ -157,7 +157,7 @@ fn a_takeover_waits_for_a_running_check_and_status_names_it() {
 #[test]
 fn a_check_that_has_not_begun_does_not_hold_the_takeover() {
     let w = plain_world();
-    w.d.live.enter_check(1291, 7, "full", 0);
+    w.d.live.enter_check(1, 1291, 7, "full", 0);
     update::drain_within(&w.d, Duration::ZERO);
     assert!(!log(&w).contains("abandons"), "{}", log(&w));
     w.d.landing().set_draining(false);
