@@ -1096,13 +1096,18 @@ async fn problem_answer(
                 .ok_or_else(|| fail(StatusCode::BAD_REQUEST, "route is tasks, deep or strong"))?,
         ),
     };
-    let option = b["option"].as_str().unwrap_or_default().to_string();
+    // The monitors send the option's number, the CLI a number or a label as a string.
+    let option = b["option"]
+        .as_u64()
+        .map(|n| n.to_string())
+        .or_else(|| b["option"].as_str().map(String::from))
+        .unwrap_or_default();
     let context = b["context"].as_str().unwrap_or_default().to_string();
     if option.is_empty() {
         return Err(fail(StatusCode::BAD_REQUEST, "option is required"));
     }
     let d2 = d.clone();
-    let said = d
+    let answered = d
         .pool
         .run(move || {
             if !key.starts_with("task:")
@@ -1118,5 +1123,9 @@ async fn problem_answer(
         })
         .await
         .map_err(pool_err)??;
-    Ok(Json(json!({"ok": true, "said": said})))
+    let mut v = json!({"ok": true, "said": answered.said});
+    if let Some(s) = answered.session {
+        v["session"] = json!(s);
+    }
+    Ok(Json(v))
 }

@@ -1179,13 +1179,17 @@ pub fn answer(
     option: &str,
     route: Option<Route>,
     context: &str,
-) -> Result<String, (u16, String)> {
+) -> Result<Answered, (u16, String)> {
     if let Some(task) = key
         .strip_prefix("task:")
         .and_then(|r| r.split(':').next())
         .and_then(|n| n.parse::<u64>().ok())
     {
-        return answer_task(d, task, key, option, route, context);
+        let said = answer_task(d, task, key, option, route, context)?;
+        return Ok(Answered {
+            said,
+            session: None,
+        });
     }
     let project = project_of(key).ok_or((400, "not a problem key".to_string()))?;
     let _apply = lock(&APPLY);
@@ -1231,7 +1235,17 @@ pub fn answer(
         ),
     );
     d.poke();
-    Ok(done.said.join(" | "))
+    Ok(Answered {
+        said: done.said.join(" | "),
+        session: done.session,
+    })
+}
+
+/// What an answer did: the words, and the owner session it opened for the monitor to show.
+#[derive(Debug)]
+pub struct Answered {
+    pub said: String,
+    pub session: Option<u64>,
 }
 
 /// How the tasks of an answer are filed.
@@ -1279,6 +1293,8 @@ struct Done {
     pub dismissed: bool,
     /// The CI run that was run again.
     pub reran: Option<u64>,
+    /// The owner session `open_session` opened for a problem with no tasks.
+    pub session: Option<u64>,
 }
 
 /// Store an answered card: what was done, and `applied` or `dismissed`.
@@ -1361,6 +1377,15 @@ fn carry_out(
                     }
                     done.fixed.push(t);
                     format!("#{t} covers it")
+                } else if name == "open_session" {
+                    let brief = act["brief"]
+                        .as_str()
+                        .or_else(|| o["brief"].as_str())
+                        .unwrap_or("");
+                    let who = d.cfg.owner_names.first().cloned().unwrap_or_default();
+                    let s = crate::diagview::open_problem_session(d, row.id, brief, &who)?;
+                    done.session = Some(s.id);
+                    format!("opened owner session #{}", s.id)
                 } else {
                     return Err((
                         409,

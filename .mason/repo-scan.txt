@@ -1,0 +1,44 @@
+# SPDX-License-Identifier: GPL-3.0-or-later
+# Checks that read the whole tree (#4317, decision 4051): a change breaks them without touching
+# any code they cover, so the suite `repo-scan` runs every row for every change, in the test step
+# and on every landing batch. `name | command | what it reads [| files the row covers]`.
+# `builtin:X` is a check in scripts/check-repo-scan.py; any other command runs under bash from the
+# repository root, with MASON_SKIP_SWIFT and MASON_SKIP_COMPOSE set. A row must need no build.
+# An exit script a row runs counts as covered. A row whose script is gone is skipped with a note.
+standalone-targets | builtin:standalone-targets | crates/daemon/tests/*.rs
+git-spawn | builtin:git-spawn | crates/daemon/src, crates/landing/src
+daemon-timers | builtin:daemon-timers | DaemonConfig's fields, TIMERS in it/test_timers.rs
+long-windows | builtin:long-windows | crates/daemon/tests/it
+lint-rows | builtin:lint-rows | every file a row of docs/exit-scripts/lint.toml names | crates/daemon/tests/it/exit_lint.rs
+bare-spawns | python3 -I scripts/exit/s2880-spawns.py | crates/daemon/src
+s1052 | bash scripts/exit/s1052.sh | clients/swift/Sources
+s1225 | bash scripts/exit/s1225.sh | crates/daemon/src/suites
+s1249 | bash scripts/exit/s1249.sh | crates/cli/tests
+s1350 | bash scripts/exit/s1350.sh | scripts/exit/*.sh
+s1484 | bash scripts/exit/s1484.sh | docs/real-checks.md, scripts/exit/*-real.sh, ci.yml | scripts/exit/s299.sh, scripts/exit/s1484.sh
+s1556 | bash scripts/exit/s1556.sh | crates/daemon/src/suites
+s1711 | bash scripts/exit/s1711.sh | clients/compose/app/src/main
+s1734 | bash scripts/exit/s1734.sh | crates/daemon/src/suites
+s2053 | bash scripts/exit/s2053.sh | crates/daemon/tests/it/provider_api.rs
+s2203 | bash scripts/exit/s2203.sh | crates/daemon/src/suites
+s2248 | bash scripts/exit/s2248.sh | clients/swift/Sources/MonitorCore
+s2312 | bash scripts/exit/s2312.sh | crates/daemon/src/suites
+s2313 | bash scripts/exit/s2313.sh | clients/swift/Sources
+s2358 | bash scripts/exit/s2358.sh | clients/swift/Sources
+s2407 | bash scripts/exit/s2407.sh | crates/daemon/tests, scripts, .github, .mason
+s2416 | bash scripts/exit/s2416.sh | crates/daemon/src/suites
+s2532 | bash scripts/exit/s2532.sh | crates/daemon/src, ci.yml
+s2535 | bash scripts/exit/s2535.sh | clients/compose/core/src/main
+s2752 | bash scripts/exit/s2752.sh | schemas/golden/timeline
+s2763 | bash scripts/exit/s2763.sh | clients/*/src
+s2842 | bash scripts/exit/s2842.sh | clients
+s298 | bash scripts/exit/s298.sh | every tracked file name
+s489 | bash scripts/exit/s489.sh | crates/daemon/src/suites
+s560 | bash scripts/exit/s560.sh | clients/swift/Sources
+s599 | bash scripts/exit/s599.sh | crates/*/tests
+s605 | bash scripts/exit/s605.sh | scripts/exit/*.sh
+s626 | bash scripts/exit/s626.sh | scripts/exit
+s641 | bash scripts/exit/s641.sh | scripts/exit
+s745 | bash scripts/exit/s745.sh | crates/daemon/src/suites
+s762 | bash scripts/exit/s762.sh | docs/decisions
+s934 | bash scripts/exit/s934.sh | crates/daemon/src/suites
