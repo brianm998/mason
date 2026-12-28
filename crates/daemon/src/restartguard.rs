@@ -118,6 +118,11 @@ fn waiting(d: &Daemon, t: &Task) -> Option<String> {
         {
             Some(format!("on a paused provider ({on})"))
         }
+        Activity::Waiting(WaitReason::On(on)) if crate::landing_hold::of(d, t.id).is_some()
+            && on.starts_with("held from landing") =>
+        {
+            Some(format!("on the owner ({on})"))
+        }
         Activity::Waiting(WaitReason::On(on)) if on != APPROVAL_WAIT => {
             Some(format!("for capacity ({on})"))
         }

@@ -213,6 +213,7 @@ pub fn all_specs(p: &ProjectCfg) -> Vec<Spec> {
                     min_gap_ms: sc.min_gap_ms.unwrap_or(d.min_gap_ms),
                 },
             }),
+            rolling: None,
             runs_here: false,
         });
     }

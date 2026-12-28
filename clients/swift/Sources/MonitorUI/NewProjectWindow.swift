@@ -502,6 +502,8 @@ struct StarterTasksSection: View {
     let state: NewProjectState
     let edit: (Int, StarterTask) -> Void
 
+    @Environment(\.motion) private var motion
+
     var body: some View {
         SectionBox(title: NewProjectWords.starterTasks) {
             ForEach(Array(state.tasks.tasks.enumerated()), id: \.element.key) { i, t in
@@ -532,9 +534,9 @@ struct StarterTasksSection: View {
                     Image(systemName: state.selectedTasks.contains(t.key) ? "checkmark.square.fill" : "square")
                 }
                 .buttonStyle(.plain).disabled(t.filed != nil)
-                Button { model.newProject?.toggleExpanded(t.key) } label: {
+                Button { motion.run(motion.normal) { model.newProject?.toggleExpanded(t.key) } } label: {
                     HStack(spacing: 4) {
-                        Image(systemName: open ? "chevron.down" : "chevron.right").font(theme.small())
+                        DisclosureChevron(open: open).font(theme.small())
                         Text("\(n). \(t.title)").font(theme.body(.semibold)).multilineTextAlignment(.leading)
                     }
                 }
@@ -550,8 +552,10 @@ struct StarterTasksSection: View {
             if open {
                 Text(t.body).font(theme.small()).foregroundStyle(theme.muted).textSelection(.enabled)
                     .frame(maxWidth: .infinity, alignment: .leading)
+                    .transition(.opacity)
             }
         }
+        .clipped()
         .padding(.leading, CGFloat(state.tasks.depth(of: t)) * theme.spacingLarge)
         .accessibilityIdentifier("new-project-task:\(n)")
     }

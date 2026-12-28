@@ -12,8 +12,8 @@ use crate::daemon::Daemon;
 use mason_core::*;
 use mason_landing::git;
 use mason_step_host::registry::{HostState, Registry};
-use std::collections::{HashMap, HashSet};
-use std::sync::Arc;
+use std::collections::{BTreeMap, HashMap, HashSet};
+use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
 /// How long a host the daemon asked to stop may stay Running before the sweep doubts it.
@@ -38,6 +38,54 @@ impl StopLog {
     pub fn forget_expired(&mut self, now: Instant) {
         self.0
             .retain(|_, at| now.saturating_duration_since(*at) < STOP_WINDOW);
+    }
+}
+
+/// The host id prefixes of batch runs in progress after their batch has finished: a post-land
+/// run, its rerun and bisect, a revert's checks and the check of an untested landing. The sweep
+/// leaves their hosts alone. In memory only, so what an earlier process left behind is still
+/// stopped.
+#[derive(Default)]
+pub struct AfterLanding(Mutex<BTreeMap<String, usize>>);
+
+impl AfterLanding {
+    /// Name the run whose hosts are `<prefix>-...` as in progress until the guard is dropped.
+    pub fn enter(&self, prefix: &str) -> AfterLandingGuard<'_> {
+        *self.lock().entry(prefix.to_string()).or_default() += 1;
+        AfterLandingGuard {
+            runs: self,
+            prefix: prefix.to_string(),
+        }
+    }
+
+    /// Does `host` belong to a run in progress? Whole prefixes: `b24-post` is not `b24-post2`.
+    pub fn covers(&self, host: &str) -> bool {
+        self.lock().keys().any(|p| {
+            host.strip_prefix(p.as_str())
+                .is_some_and(|rest| rest.starts_with('-'))
+        })
+    }
+
+    fn lock(&self) -> std::sync::MutexGuard<'_, BTreeMap<String, usize>> {
+        self.0.lock().unwrap_or_else(|e| e.into_inner())
+    }
+}
+
+/// One entry of [`AfterLanding`], taken back when dropped, on a panic too.
+pub struct AfterLandingGuard<'a> {
+    runs: &'a AfterLanding,
+    prefix: String,
+}
+
+impl Drop for AfterLandingGuard<'_> {
+    fn drop(&mut self) {
+        let mut runs = self.runs.lock();
+        if let Some(n) = runs.get_mut(&self.prefix) {
+            *n -= 1;
+            if *n == 0 {
+                runs.remove(&self.prefix);
+            }
+        }
     }
 }
 
@@ -207,8 +255,10 @@ pub fn sweep_once(d: &Arc<Daemon>) -> Vec<String> {
         }
         let batch = parse_batch_host_id(&h.info.id);
         let open = if let Some(b) = batch {
-            // A batch host is wanted only while its batch is unfinished in this daemon.
-            d.store
+            // A batch host is wanted while its batch is unfinished in this daemon, and while a
+            // run this process started after the landing uses it.
+            d.after_landing.covers(&h.info.id)
+                || d.store
                 .batches(None, 200)
                 .unwrap_or_default()
                 .iter()
@@ -353,6 +403,22 @@ mod tests {
         assert!(!log.in_flight("t1r2-test", late));
         log.forget_expired(late);
         assert!(log.0.is_empty());
+    }
+
+    #[test]
+    fn a_run_after_landing_covers_its_own_hosts_until_every_guard_is_gone() {
+        let runs = super::AfterLanding::default();
+        assert!(!runs.covers("b24-post-u-tests"));
+        let first = runs.enter("b24-post");
+        let second = runs.enter("b24-post");
+        assert!(runs.covers("b24-post-u-tests"));
+        assert!(!runs.covers("b245-post-u-tests"));
+        assert!(!runs.covers("b24-postland-u-tests"));
+        assert!(!runs.covers("b24-r1-u-tests"));
+        drop(first);
+        assert!(runs.covers("b24-post-u-tests"));
+        drop(second);
+        assert!(!runs.covers("b24-post-u-tests"));
     }
 
     #[test]

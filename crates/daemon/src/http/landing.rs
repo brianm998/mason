@@ -871,7 +871,7 @@ pub fn land_now_whole_batch(
         let Some(task) = w.tasks.get(&TaskId(t)) else {
             continue;
         };
-        if task.state != State::Landing {
+        if task.state != State::Landing || crate::landing_hold::of(d, task.id).is_some() {
             continue;
         }
         if stops.is_some() {
