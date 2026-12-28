@@ -7735,6 +7735,18 @@ impl Runner {
         }
     }
 
+    /// Say that the batch waits for a model session of `account` to ask which task broke it;
+    /// `None`: it has one.
+    fn model_wait(&self, batch: u64, account: &str, why: Option<&str>) {
+        let text = match why {
+            Some(why) => format!("waiting for a model session for account {account}: {why}"),
+            None => format!("asking a model of account {account} which task broke it"),
+        };
+        self.step(StepId::FindingCause);
+        self.note(StepId::FindingCause, &text, None);
+        self.say(&format!("batch #{batch}: {text}"));
+    }
+
     /// The host's checks, finished out of listed, as a sub-count of each member.
     fn checks(&self, c: &CheckCounts) {
         let msg = c.running.as_ref().map(|r| format!("check running: {r}"));
@@ -11478,6 +11490,12 @@ impl Runner {
                                 &per_task,
                                 &notes,
                             );
+                            // The wait for a session slot ends with the hunt (#4267).
+                            let wanted = || {
+                                !d.is_shutting_down()
+                                    && !d.landing.holds_batch_work(self.pid)
+                                    && !self.forced()
+                            };
                             let reply = crate::blamejudge::ask(
                                 d,
                                 TaskId(ids[0]),
@@ -11485,6 +11503,8 @@ impl Runner {
                                 &int_wt,
                                 &format!("batch #{batch_id} blame"),
                                 &prompt,
+                                &wanted,
+                                &mut |why| self.model_wait(batch_id, &p.account, why),
                             );
                             let _ = std::fs::write(
                                 log_dir.join(format!("b{batch_id}-r{rounds}-blame-judge.txt")),
@@ -11493,7 +11513,29 @@ impl Runner {
                                     reply.as_ref().map_or("none".to_string(), |r| r.to_string())
                                 ),
                             );
+                            // No answer, and the batch stops for a reason other than the
+                            // hunt's own end: its tasks queue again and nobody is blamed.
+                            if reply.is_none() {
+                                if d.is_shutting_down() {
+                                    return;
+                                }
+                                if self.link.abandoned().is_some()
+                                    || self.departed()
+                                    || (self.kind != "force"
+                                        && (!self.forced_members().is_empty()
+                                            || !self.land_now_split().is_empty()))
+                                {
+                                    self.yielded
+                                        .store(true, std::sync::atomic::Ordering::SeqCst);
+                                    yield_batch!('outer);
+                                }
+                            }
                             capped!('outer);
+                            if reply.is_none() && d.landing.holds_batch_work(self.pid) {
+                                self.yielded
+                                    .store(true, std::sync::atomic::Ordering::SeqCst);
+                                yield_batch!('outer);
+                            }
                             if let Some(sb) = reply
                                 .as_ref()
                                 .and_then(|r| mason_landing::judge::send_back_of(r, &ids))
