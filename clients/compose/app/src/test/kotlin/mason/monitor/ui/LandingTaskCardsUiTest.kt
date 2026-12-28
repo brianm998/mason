@@ -14,6 +14,8 @@ import androidx.compose.ui.graphics.PixelMap
 import androidx.compose.ui.graphics.toPixelMap
 import androidx.compose.ui.test.ComposeUiTest
 import androidx.compose.ui.test.ExperimentalTestApi
+import androidx.compose.ui.test.assertContentDescriptionContains
+import androidx.compose.ui.test.assertHasNoClickAction
 import androidx.compose.ui.test.captureToImage
 import androidx.compose.ui.test.onNodeWithTag
 import androidx.compose.ui.test.performClick
@@ -121,6 +123,32 @@ class LandingTaskCardsUiTest {
             assertTrue(inside, "text on the border at $px,$py of ${many.width}x${many.height}")
         }
         assertTrue(text > 0, "the text is drawn")
+    }
+
+    @Test fun aLongConflictLabelIsCutAndAClickShowsItAll() = runComposeUiTest {
+        val model = MonitorModel(MemoryPreferences())
+        val long = "crates/daemon/src/landing/a_rather_long_module_name_that_wraps.rs:91 ".repeat(13).trim()
+        // In a batch, so a click that the label let through would open the batch page.
+        fun semantic(t: Long, evidence: String) =
+            item(t, 3).copy(conflicts = listOf(ConflictInfo(with = "#9", kind = "semantic", evidence = evidence)))
+        val shown = card().copy(items = listOf(semantic(1, "a\nb\nc"), semantic(2, long)), planned = emptyList())
+        setContent {
+            CompositionLocalProvider(LocalTheme provides theme) { LandingCardRow(model, listOf(shown)) }
+        }
+        fun label(t: Long) = onNodeWithTag("landing:conflict:$t", useUnmergedTree = true)
+        fun height(t: Long) = label(t).fetchSemanticsNode().size.height
+        val before = model.page
+        val three = height(1)
+        assertEquals(three, height(2), "cut at three lines")
+        label(1).assertHasNoClickAction()
+        label(2).assertContentDescriptionContains(long, substring = true)
+        label(2).performClick()
+        waitForIdle()
+        assertTrue(height(2) > three, "the click shows it all: ${height(2)} against $three")
+        label(2).performClick()
+        waitForIdle()
+        assertEquals(three, height(2), "a second click cuts it again")
+        assertEquals(before, model.page, "the page does not change")
     }
 
     @Test fun aTaskCardTakesTheInnerWidth() = runComposeUiTest {
