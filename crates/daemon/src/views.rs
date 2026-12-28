@@ -2703,7 +2703,7 @@ impl<'a> Ctx<'a> {
                     if let Some(n) = crate::landing::batch_size_note(self.d, *pid, c) {
                         s.push_str(&format!(", {n}"));
                     }
-                    if let Some(n) = crate::landing::unproven_note(self.d, *pid, &c) {
+                    if let Some(n) = crate::landing::unproven_note(self.d, *pid, c) {
                         s.push_str(&format!(", {n}"));
                     }
                     s
