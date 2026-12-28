@@ -15,11 +15,16 @@ const TOML: &str =
 /// Record `n` finished batches, the first `red` of them red in round 1, the rest landed clean.
 fn record(d: &Arc<Daemon>, red: usize, n: usize) {
     for i in 0..n {
-        let id = d.store.add_batch("scratch", &format!("{}", i + 1), 1).unwrap();
+        let id = d
+            .store
+            .add_batch("scratch", &format!("{}", i + 1), 1)
+            .unwrap();
         if i < red {
             d.store.set_batch_went_red(id).unwrap();
         }
-        d.store.set_batch(id, "landed", "", "", "", "", true, 2).unwrap();
+        d.store
+            .set_batch(id, "landed", "", "", "", "", true, 2)
+            .unwrap();
     }
 }
 
@@ -33,7 +38,10 @@ fn red_batches_shrink_the_next_batch_with_speculation_off() {
     let w = world(TOML, &[]);
     let line = mode_line(&w.d);
     assert!(line.contains("up to 4 per batch"), "{line}");
-    assert!(!line.contains("batch size"), "no history, no shrink: {line}");
+    assert!(
+        !line.contains("batch size"),
+        "no history, no shrink: {line}"
+    );
     record(&w.d, 10, 20);
     let line = mode_line(&w.d);
     assert!(

@@ -48,7 +48,10 @@ fn a_sandboxed_projects_check_cannot_read_masons_data() {
         )
     });
     assert!(passed, "{out}");
-    assert!(out.contains("ok") && !out.contains("sr02-secret-text"), "{out}");
+    assert!(
+        out.contains("ok") && !out.contains("sr02-secret-text"),
+        "{out}"
+    );
 }
 
 #[test]

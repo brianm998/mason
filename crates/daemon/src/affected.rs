@@ -1181,6 +1181,27 @@ pub(crate) fn select_inner(
     fine: bool,
     by_item: bool,
 ) -> Pick {
+    select_since(
+        pkgs, changed, files, read, old, named, cov, budget, fine, by_item, None,
+    )
+}
+
+/// [`select_inner`], passing over the part of the difference that `inert` names: only the pick of
+/// what differs from a batch member's tested tree gives one ([`crate::suites::picked_since`]).
+#[allow(clippy::too_many_arguments)]
+pub(crate) fn select_since(
+    pkgs: &[Pkg],
+    changed: &[String],
+    files: &[String],
+    read: &dyn Fn(&str) -> Option<String>,
+    old: &dyn Fn(&str) -> Old,
+    named: &str,
+    cov: Option<&CoverageMap>,
+    budget: Option<&Budget>,
+    fine: bool,
+    by_item: bool,
+    inert: Option<&crate::suites::since::Inert>,
+) -> Pick {
     let mut mention_cache = BTreeMap::new();
     let all_bins: Vec<(&Pkg, String, String)> = pkgs
         .iter()
@@ -1229,6 +1250,10 @@ pub(crate) fn select_inner(
         let is_rs = path.ends_with(".rs");
         let before = old(path);
         let after = read(path);
+        // Without the lines that only declare a new module nothing can reach into.
+        let stripped = inert.and_then(|i| i.stripped.get(path.as_str()));
+        let after = stripped.cloned().or(after);
+        let new_inert = inert.is_some_and(|i| i.new_files.contains(path.as_str()));
         let change = match (&before, is_rs) {
             (_, false) | (Old::Unknown, _) => None,
             (Old::Absent, true) => Some(crate::covtext::compare(None, after.as_deref())),
@@ -1279,7 +1304,7 @@ pub(crate) fn select_inner(
         if let (Some(ch), true) = (&change, is_rs) {
             let in_src = rel.as_deref().is_some_and(|r| r.starts_with("src/"));
             let decl = ch.decls && !ch.uses_only && !(owning.is_some() && ch.mods_added_only);
-            let new_src = ch.is_new && owning.is_none() && in_src;
+            let new_src = ch.is_new && owning.is_none() && in_src && !new_inert;
             let why = if decl {
                 Some(format!(
                     "`{path}`: a `mod`, `use` or `extern crate` line changed; the coverage map cannot follow imports"
@@ -1618,7 +1643,11 @@ pub(crate) fn select_inner(
         let a = acc.entry(id.clone()).or_default();
         let users = d.users_of(mods);
         // What a module filter below already runs is not listed again.
-        let prefixes: Vec<String> = mods.iter().chain(&users).map(|m| format!("{m}::")).collect();
+        let prefixes: Vec<String> = mods
+            .iter()
+            .chain(&users)
+            .map(|m| format!("{m}::"))
+            .collect();
         let held = |n: &String| {
             own_tests.get(id).is_some_and(|t| t.contains(n))
                 || prefixes.iter().any(|p| n.starts_with(p))
@@ -1772,10 +1801,7 @@ pub(crate) fn select_inner(
         let g = out.entry(p.name.clone()).or_default();
         let all_tests: BTreeSet<&str> =
             cov.map_or_else(BTreeSet::new, |c| c.tests_of_bin(id).collect());
-        let n_picked = all_tests
-            .iter()
-            .filter(|t| picked_by(&a.names, t))
-            .count();
+        let n_picked = all_tests.iter().filter(|t| picked_by(&a.names, t)).count();
         let mut causes: Vec<(String, usize)> = a
             .why
             .iter()
@@ -1784,10 +1810,7 @@ pub(crate) fn select_inner(
                 let n = if cause == NEVER_MEASURED {
                     filters.len()
                 } else {
-                    all_tests
-                        .iter()
-                        .filter(|t| picked_by(filters, t))
-                        .count()
+                    all_tests.iter().filter(|t| picked_by(filters, t)).count()
                 };
                 (cause.clone(), n)
             })
@@ -2691,7 +2714,9 @@ mod tests {
         // The task also changes `later`, whose coverage nobody measured: the checks are strict too.
         fx.edit(
             SHAPES,
-            &shapes.replace("    1\n", "    5\n").replace("    1;", "    11;"),
+            &shapes
+                .replace("    1\n", "    5\n")
+                .replace("    1;", "    11;"),
         );
         assert_eq!(lib(&fx, true), strict);
         // The task changes `zzz` itself: its stale test runs by the coverage last measured.
@@ -3387,17 +3412,14 @@ mod tests {
         (fx, map)
     }
 
-    const A_EDITED: &str =
-        "#[test]\nfn one() {\n    leaf::shapes::area();\n    let _x = 1;\n}\n";
+    const A_EDITED: &str = "#[test]\nfn one() {\n    leaf::shapes::area();\n    let _x = 1;\n}\n";
 
     fn it_line(fx: &Fx, changed: &[&str], map: &CoverageMap) -> String {
         let Pick::Some(g) = select_opts(fx, changed, map, None, false) else {
             panic!("expected a selection");
         };
         let r = render(&g);
-        r.into_iter()
-            .find(|l| l.contains("--test it"))
-            .expect("it")
+        r.into_iter().find(|l| l.contains("--test it")).expect("it")
     }
 
     #[test]
@@ -3409,7 +3431,9 @@ mod tests {
             "-p top --test it -- a::"
         );
         // The landing pick keeps the pending and never-measured tests.
-        let landing = fx.lines(&["crates/top/tests/it/a.rs"], Some(&map)).join("\n");
+        let landing = fx
+            .lines(&["crates/top/tests/it/a.rs"], Some(&map))
+            .join("\n");
         assert!(landing.contains("b::pending c::"), "{landing}");
     }
 
@@ -4216,9 +4240,18 @@ mod tests {
         let t = tier_manifest();
         let p = |v: &[&str]| v.iter().map(|s| s.to_string()).collect::<Vec<_>>();
         assert_eq!(change_tier(&t, &p(&["leaf/a.rs"])), Some(Tier::C3));
-        assert_eq!(change_tier(&t, &p(&["leaf/a.rs", "other/b.rs"])), Some(Tier::C2));
-        assert_eq!(change_tier(&t, &p(&["leaf/a.rs", "mid/b.rs"])), Some(Tier::C1));
-        assert_eq!(change_tier(&t, &p(&["leaf/a.rs", "core/x.rs"])), Some(Tier::C0));
+        assert_eq!(
+            change_tier(&t, &p(&["leaf/a.rs", "other/b.rs"])),
+            Some(Tier::C2)
+        );
+        assert_eq!(
+            change_tier(&t, &p(&["leaf/a.rs", "mid/b.rs"])),
+            Some(Tier::C1)
+        );
+        assert_eq!(
+            change_tier(&t, &p(&["leaf/a.rs", "core/x.rs"])),
+            Some(Tier::C0)
+        );
         assert_eq!(change_tier(&Default::default(), &p(&["leaf/a.rs"])), None);
         assert_eq!(change_tier(&t, &[]), None);
     }
@@ -4236,7 +4269,10 @@ mod tests {
         assert_eq!(budget_limit(None, &tiers, None), None);
         // The scalar form keeps its meaning: every tier, placed or not.
         let none = BTreeMap::new();
-        assert_eq!(budget_limit(Some(m(60)), &none, Some(Tier::C0)), Some(m(60)));
+        assert_eq!(
+            budget_limit(Some(m(60)), &none, Some(Tier::C0)),
+            Some(m(60))
+        );
         assert_eq!(budget_limit(Some(m(60)), &none, None), Some(m(60)));
         assert_eq!(budget_limit(None, &none, Some(Tier::C3)), None);
     }
@@ -4378,7 +4414,9 @@ mod tests {
         // 600 modules of three tests each, every one picked: the module prefixes are exact but
         // together longer than one run.
         let tests: Vec<String> = (0..600)
-            .flat_map(|m| (0..3).map(move |t| format!("a_module_with_a_long_name_{m:04}::test_{t}")))
+            .flat_map(|m| {
+                (0..3).map(move |t| format!("a_module_with_a_long_name_{m:04}::test_{t}"))
+            })
             .collect();
         let all: BTreeSet<&str> = tests.iter().map(String::as_str).collect();
         let picked: BTreeSet<String> = tests.iter().cloned().collect();
@@ -4423,7 +4461,9 @@ mod tests {
             assert!(f.iter().any(|x| picks(x, t)), "{t} lost");
         }
         // The cheapest prefixes are the submodules, one unpicked test each: none is a module.
-        assert!(f.iter().all(|x| x.matches("::").count() >= 2 || !x.ends_with("::")));
+        assert!(f
+            .iter()
+            .all(|x| x.matches("::").count() >= 2 || !x.ends_with("::")));
         let bp = BinPick {
             id: "x".into(),
             total: all.len(),
@@ -4431,10 +4471,9 @@ mod tests {
             folded: Some((n, extra)),
             ..Default::default()
         };
-        assert!(
-            bp.line("c")
-                .contains(&format!("folded to {n} prefixes, +{extra} tests not picked"))
-        );
+        assert!(bp.line("c").contains(&format!(
+            "folded to {n} prefixes, +{extra} tests not picked"
+        )));
     }
 
     #[test]
@@ -4444,18 +4483,27 @@ mod tests {
         let squeezed = compress(&picked, &all);
         let spare = all.len() - picked.len();
         for cap in [1, 5, 50, spare] {
-            if let Some((f, _, extra)) =
-                fold_inexact(&squeezed, &picked, &all, MAX_FILTER_CHARS * MAX_FILTER_RUNS, cap)
-            {
+            if let Some((f, _, extra)) = fold_inexact(
+                &squeezed,
+                &picked,
+                &all,
+                MAX_FILTER_CHARS * MAX_FILTER_RUNS,
+                cap,
+            ) {
                 assert!(extra <= cap);
                 assert_eq!(extra, extra_run(&f, &all, &picked));
                 assert!(extra <= spare);
             }
         }
         // A cap of one test cannot fold 160 submodules: the list does not fit.
-        assert!(
-            fold_inexact(&squeezed, &picked, &all, MAX_FILTER_CHARS * MAX_FILTER_RUNS, 1).is_none()
-        );
+        assert!(fold_inexact(
+            &squeezed,
+            &picked,
+            &all,
+            MAX_FILTER_CHARS * MAX_FILTER_RUNS,
+            1
+        )
+        .is_none());
     }
 
     /// [`fold_inexact`] written the plain way, as it was before it was made fast: every name

@@ -20,7 +20,11 @@ fn guard(head: &str, tail: &str) -> Output {
     )
     .unwrap();
     let filler = ": filler line that the guard has no rule for\n".repeat(8000);
-    std::fs::write(d.join("scripts/exit/s1.sh"), format!("{head}{filler}{tail}")).unwrap();
+    std::fs::write(
+        d.join("scripts/exit/s1.sh"),
+        format!("{head}{filler}{tail}"),
+    )
+    .unwrap();
     let git = Command::new("git")
         .args(["init", "-q"])
         .current_dir(d)

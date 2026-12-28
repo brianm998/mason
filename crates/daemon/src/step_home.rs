@@ -149,12 +149,7 @@ fn applies(f: &Facts) -> bool {
 
 /// The placement from the task's home and the updated home. `None` for the place: decide as for
 /// any run (the rule does not apply, or no host can take it); the home is then unchanged.
-pub fn decide(
-    f: &Facts,
-    v: &View,
-    home: Option<&Home>,
-    now: u64,
-) -> (Option<Place>, Option<Home>) {
+pub fn decide(f: &Facts, v: &View, home: Option<&Home>, now: u64) -> (Option<Place>, Option<Home>) {
     if !applies(f) {
         return (None, home.cloned());
     }
@@ -197,7 +192,8 @@ pub fn decide(
                                 waited / 1000,
                                 n.name
                             );
-                            h.switches.push(format!("GitHub -> {}: {reason}", host.text()));
+                            h.switches
+                                .push(format!("GitHub -> {}: {reason}", host.text()));
                             h.host = host.clone();
                             h.full_since = None;
                             let why = format!("step home moved to {}: {reason}", host.text());
@@ -435,7 +431,8 @@ mod tests {
 
     #[test]
     fn a_github_home_says_why_a_slow_node_was_left_out() {
-        let note = "plain takes 28 min on marmot (median of 10) and 3 min on GitHub: waiting for GitHub";
+        let note =
+            "plain takes 28 min on marmot (median of 10) and 3 min on GitHub: waiting for GitHub";
         let mut f = facts(false);
         f.slow_notes = vec![note.into()];
         // The home's first pick and every later use of it.
@@ -452,7 +449,12 @@ mod tests {
 
     #[test]
     fn a_github_home_stays_when_no_node_has_room() {
-        let (p, h) = decide(&facts(false), &view(true), Some(&github_home(Some(0))), 5 * WAIT);
+        let (p, h) = decide(
+            &facts(false),
+            &view(true),
+            Some(&github_home(Some(0))),
+            5 * WAIT,
+        );
         assert!(matches!(p, Some(Place::GitHub { .. })), "{p:?}");
         let h = h.unwrap();
         assert_eq!(h.host, Host::GitHub);
@@ -471,7 +473,12 @@ mod tests {
     #[test]
     fn a_dispatched_github_run_is_never_moved() {
         // The task has no request waiting for a runner: a runner was granted or the run started.
-        let (p, h) = decide(&facts(true), &view(false), Some(&github_home(Some(0))), 5 * WAIT);
+        let (p, h) = decide(
+            &facts(true),
+            &view(false),
+            Some(&github_home(Some(0))),
+            5 * WAIT,
+        );
         assert!(matches!(p, Some(Place::GitHub { .. })), "{p:?}");
         let h = h.unwrap();
         assert_eq!(h.host, Host::GitHub);

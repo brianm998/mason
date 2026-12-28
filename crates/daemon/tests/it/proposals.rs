@@ -769,11 +769,7 @@ fn spent_week() -> P {
     );
     let ev = format!("{MASON_FILE}:900 the one self-task of the week");
     let c = pid(&p.w.d, CLIENT);
-    proposals::file(
-        &p.w.d,
-        &filing(p.client, c, "Spends the week", &ev, false),
-    )
-    .unwrap();
+    proposals::file(&p.w.d, &filing(p.client, c, "Spends the week", &ev, false)).unwrap();
     p
 }
 
@@ -784,8 +780,11 @@ fn held_reports_join_by_the_file_they_name() {
     let c = pid(d, CLIENT);
     let other = emit_task(d, CLIENT, "another");
     let ev = format!("{MASON_FILE}:100 a filter that matches nothing passes");
-    let e = proposals::file(d, &filing(p.client, c, "exact filter runs nothing", &ev, false))
-        .unwrap_err();
+    let e = proposals::file(
+        d,
+        &filing(p.client, c, "exact filter runs nothing", &ev, false),
+    )
+    .unwrap_err();
     assert!(e.contains("#H") && e.contains("seen 1 time"), "{e}");
     // Another title, a nearby line, and the file named only in the body.
     let mut second = filing(
@@ -838,6 +837,9 @@ fn a_defect_three_tasks_report_is_filed_once_as_proposed() {
     // A fourth task is told where it went; nothing more is filed.
     let fourth = emit_task(d, CLIENT, "fourth");
     let e = proposals::file(d, &filing(fourth, c, "sixth telling", &ev, false)).unwrap_err();
-    assert!(e.contains(&format!("duplicate of #{}", filed.task.0)), "{e}");
+    assert!(
+        e.contains(&format!("duplicate of #{}", filed.task.0)),
+        "{e}"
+    );
     assert_eq!(task_count(d), n + 4);
 }

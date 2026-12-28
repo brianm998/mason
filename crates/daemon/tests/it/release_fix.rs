@@ -421,7 +421,10 @@ fn a_ready_build_has_no_alert_and_a_later_ready_one_clears_it() {
 #[test]
 fn nine_failed_builds_leave_one_alert_and_only_a_ready_one_or_a_discard_clears_it() {
     let rig = Rig::new();
-    let red = Some(("build", "the build run ended Failed: iOS App: never got a runner"));
+    let red = Some((
+        "build",
+        "the build run ended Failed: iOS App: never got a runner",
+    ));
     let mut last = None;
     for build in 1..=9 {
         last = Some(rig.inject(build, red, Some(ReleaseOutcome::FailedBeforeUpload), None));
@@ -594,9 +597,7 @@ fn the_card_says_what_a_failed_build_shipped_until_a_retry_is_ready() {
 
     // The failed jobs run again and succeed: nothing is left unfinished on record.
     rig.fake.script_attempt(Scenario::Ready, failed(2, vec![]));
-    rig.runner
-        .retry(&rig.job(FixConfig::default()), 1)
-        .unwrap();
+    rig.runner.retry(&rig.job(FixConfig::default()), 1).unwrap();
     let r = rig.records().remove(0);
     assert_eq!(r.outcome, Some(ReleaseOutcome::Ready), "{r:?}");
     for s in r.steps.iter().filter(|s| s.name.starts_with("job:")) {

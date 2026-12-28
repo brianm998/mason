@@ -70,7 +70,8 @@ fn world(
         serde_json::json!({"steps": {"develop": [commit.clone(), commit]}}),
     );
     let log = s.root.path().join("calls");
-    let red = format!("echo '1..2'\necho 'ok 1 - other::stable'\necho 'not ok 2 - {RED}'\nexit 1\n");
+    let red =
+        format!("echo '1..2'\necho 'ok 1 - other::stable'\necho 'not ok 2 - {RED}'\nexit 1\n");
     let first = format!("#!/bin/sh\necho first >> '{}'\n{red}", log.display());
     let rerun = format!(
         "#!/bin/sh\nif [ ! -f u.txt ]; then echo '1..1'; echo 'ok 1 - {RED}'; exit 0; fi\n\
@@ -90,7 +91,14 @@ fn world(
         c.env_retry = Duration::from_millis(200);
         c.auto_retry_delays = retries;
     });
-    let t = file_task_as(&d, "Add u", "Create u.txt.", true, TrustSource::Owner, false);
+    let t = file_task_as(
+        &d,
+        "Add u",
+        "Create u.txt.",
+        true,
+        TrustSource::Owner,
+        false,
+    );
     (s, d, t, log)
 }
 

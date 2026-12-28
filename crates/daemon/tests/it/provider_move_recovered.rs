@@ -105,13 +105,14 @@ fn a_recovered_session_waiting_at_a_limit_can_be_moved() {
     s.wait_daemon(&mut m2);
     // The recovered session waits at `a`'s limit; once that is recorded, the move is accepted.
     wait_for("the move to be accepted", 90, || {
-        s.mason(&["task", "move", "0", "--to", "b"]).status.success()
+        s.mason(&["task", "move", "0", "--to", "b"])
+            .status
+            .success()
     });
     s.wait_task(0, "landed", 120);
     let note = moved_note(prompts.path());
     assert!(
-        note.contains("moved from account a to b")
-            && note.contains("hello.txt"),
+        note.contains("moved from account a to b") && note.contains("hello.txt"),
         "{note}"
     );
     drop(gate);
@@ -147,8 +148,7 @@ fn a_task_that_cannot_be_moved_says_why() {
     // Its session is running, not waiting at a limit.
     let o = s.mason(&["task", "move", "0"]);
     assert!(!o.status.success());
-    let err = String::from_utf8_lossy(&o.stderr).to_string()
-        + &String::from_utf8_lossy(&o.stdout);
+    let err = String::from_utf8_lossy(&o.stderr).to_string() + &String::from_utf8_lossy(&o.stdout);
     assert!(
         err.contains("still running and cannot be handed off"),
         "{err}"

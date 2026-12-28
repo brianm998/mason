@@ -144,9 +144,7 @@ fn ledger_suite(d: &Daemon, pid: ProjectId) -> Option<String> {
 fn covered(d: &Daemon, pid: ProjectId, project: &str, suite: &str, id: &str) -> bool {
     let entry = d.store.ledger().unwrap_or_default().iter().any(|r| {
         // The landing tier's and a `~ledger` re-run's entries name the script too.
-        r.suite.starts_with(suite)
-            && r.test == id
-            && (r.project.is_empty() || r.project == project)
+        r.suite.starts_with(suite) && r.test == id && (r.project.is_empty() || r.project == project)
     });
     let title = format!("{id} fails on ");
     let listed = format!("\n- `{id}`\n");
@@ -185,8 +183,9 @@ fn code_changed(
             skipped: BTreeMap::new(),
         };
         let every = BTreeSet::from([script.to_string()]);
-        return decide(&run, Some(&sub), &was.commit, tip, None)
-            .map_or(true, |(sel, _)| sel.scripts(&every).contains(&script.to_string()));
+        return decide(&run, Some(&sub), &was.commit, tip, None).map_or(true, |(sel, _)| {
+            sel.scripts(&every).contains(&script.to_string())
+        });
     }
     now.saturating_sub(was.at) >= MAX_AGE_SECS
         && run(

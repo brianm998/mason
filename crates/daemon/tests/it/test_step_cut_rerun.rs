@@ -243,7 +243,10 @@ fn a_second_cut_off_on_the_same_tree_stops_and_says_so() {
     let (reason, _) = fx.step_failure();
     assert!(reason.contains("twice on this tree"), "{reason}");
     assert!(reason.contains("ran on this Mac"), "{reason}");
-    assert!(reason.contains("running at both stops: b::slow"), "{reason}");
+    assert!(
+        reason.contains("running at both stops: b::slow"),
+        "{reason}"
+    );
     // The first run, and one rerun of what was left.
     let runs = fx.runs();
     assert_eq!(runs.iter().filter(|r| *r == "whole").count(), 1, "{runs:?}");
