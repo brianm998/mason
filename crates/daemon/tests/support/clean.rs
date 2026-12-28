@@ -31,15 +31,23 @@ pub(super) fn prepare(root: &Path) {
         "cargo-clippy",
         "clippy-driver",
     ] {
-        let path = env::var_os("PATH").unwrap_or_default();
-        if let Some(src) = env::split_paths(&path)
-            .filter(|p| p.is_absolute())
-            .map(|p| p.join(tool))
-            .find(|p| p.is_file())
-        {
-            std::os::unix::fs::symlink(src, root.join("tools").join(tool)).unwrap();
-        }
+        expose_host_tool(root, tool);
     }
+}
+
+/// Make only the requested executable visible in this world's PATH.
+#[cfg(unix)]
+pub fn expose_host_tool(root: &Path, tool: &str) -> bool {
+    let path = env::var_os("PATH").unwrap_or_default();
+    let Some(src) = env::split_paths(&path)
+        .filter(|p| p.is_absolute())
+        .map(|p| p.join(tool))
+        .find(|p| p.is_file())
+    else {
+        return false;
+    };
+    std::os::unix::fs::symlink(src, root.join("tools").join(tool)).unwrap();
+    true
 }
 
 pub fn command(root: &Path, program: impl AsRef<std::ffi::OsStr>) -> Command {

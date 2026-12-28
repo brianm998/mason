@@ -6,6 +6,7 @@ use crate::support::*;
 use std::process::Command;
 
 fn probe(check: &str) {
+    // Identify the re-executed test so only the child runs under the simulated host.
     const CHILD: &str = "MASON_CLEAN_ENV_PROBE";
     let thread = std::thread::current();
     let name = thread.name().unwrap();
