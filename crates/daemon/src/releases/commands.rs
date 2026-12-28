@@ -241,10 +241,11 @@ impl Judge for DaemonJudge {
     }
 
     fn secret_missing(&self, train: &Train) -> Result<Option<String>, String> {
-        let names: Vec<String> = train.secrets.iter().map(|s| s.name.clone()).collect();
-        Ok(crate::owneraction::gate(&self.d, self.pid, &names)
-            .err()
-            .map(|m| format!("missing secret {} (task #{})", m.name, m.task)))
+        Ok(crate::owneraction::release_gate(&self.d, self.pid, train))
+    }
+
+    fn ask_for_secrets(&self, train: &Train) {
+        crate::owneraction::ask_for_secrets(&self.d, self.pid, std::slice::from_ref(train));
     }
 }
 

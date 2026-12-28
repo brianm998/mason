@@ -1715,6 +1715,17 @@ const STEPS: &[&str] = &[
         at_ms   INTEGER NOT NULL,
         PRIMARY KEY (project, sha)
      );",
+    // (#4318) One verdict per project and base commit (green, red, untested) with its parts, and
+    // whether a check of the commit is going, so a restart finishes it. Additive.
+    "CREATE TABLE base_verdict (
+        project  TEXT NOT NULL,
+        sha      TEXT NOT NULL,
+        state    TEXT NOT NULL,
+        body     TEXT NOT NULL,
+        checking INTEGER NOT NULL DEFAULT 0,
+        at_ms    INTEGER NOT NULL,
+        PRIMARY KEY (project, sha)
+     );",
 ];
 
 pub const SCHEMA_VERSION: u32 = STEPS.len() as u32;

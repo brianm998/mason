@@ -88,6 +88,8 @@ data class IntrospectionSnapshot(
     val triageWaiting: Int = 0,
     /** Lines of the digest, each a figure computed from recorded data. */
     val digest: List<String> = emptyList(),
+    /** The daemon's lines about views that were slow to arrive; empty while there are none. */
+    val slowViews: List<String> = emptyList(),
 ) {
     data class Finding(val id: Int, val title: String, val metric: String, val task: Int, val verdict: String, val text: String)
     data class Job(val name: String, val kind: String, val runs: Int, val status: String)
@@ -120,6 +122,7 @@ data class IntrospectionSnapshot(
                 triageOn = t["enabled"] as? Boolean ?: false,
                 triageWaiting = (t["queue"] as? List<*>)?.size ?: 0,
                 digest = lines,
+                slowViews = ((v["slow_views"] as? Map<String, Any?>)?.get("lines") as? List<*>)?.filterIsInstance<String>() ?: emptyList(),
             )
         }
     }
