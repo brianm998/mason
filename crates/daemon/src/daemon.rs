@@ -163,7 +163,9 @@ pub struct Daemon {
     /// The last work marked on the loop, and the worst stall since the last health check with
     /// the label it saw.
     work_label: Mutex<WorkMark>,
-    late_window: Mutex<(u64, &'static str)>,
+    late_window: Mutex<LateWindow>,
+    /// The labels marked since the watchdog last went to sleep, with the marking thread.
+    marked: Mutex<Vec<(&'static str, std::thread::ThreadId)>>,
     /// Labelled polls long enough to be a stall, until one is recorded (`loop_label.rs`).
     pub(crate) slow_polls: crate::loop_label::SlowPolls,
     /// When the last stall of alert size ended (ms since epoch; 0: none) and how long it was.
@@ -541,7 +543,8 @@ impl Daemon {
                 thread: std::thread::current().id(),
                 at: Instant::now(),
             }),
-            late_window: Mutex::new((0, "none")),
+            late_window: Mutex::default(),
+            marked: Mutex::default(),
             slow_polls: Default::default(),
             last_big_stall_at: AtomicU64::new(0),
             last_big_stall_ms: AtomicU64::new(0),
@@ -1176,9 +1179,21 @@ impl Daemon {
                 let m = self.work_label.lock().unwrap_or_else(|e| e.into_inner());
                 window_label(&m, me, late, now)
             });
+        let marks: Vec<&'static str> = self
+            .take_marked()
+            .into_iter()
+            .filter(|(_, t)| *t == me)
+            .map(|(l, _)| l)
+            .take(LATE_MARKS)
+            .collect();
         let mut w = self.late_window.lock().unwrap_or_else(|e| e.into_inner());
-        if ms > w.0 {
-            *w = (ms, label);
+        if ms > w.worst_ms {
+            *w = LateWindow {
+                worst_ms: ms,
+                work: label,
+                load_pct: crate::cpu::read_loadavg(),
+                marks,
+            };
         }
         drop(w);
         if late.as_millis() as u64 >= crate::attention::STALL_ALERT_MS {
@@ -1190,6 +1205,7 @@ impl Daemon {
 
     /// Note the work now running on the loop, so a stall recorded next names it.
     pub fn mark_work(&self, label: &'static str) {
+        self.note_marked(label);
         *self.work_label.lock().unwrap_or_else(|e| e.into_inner()) = WorkMark {
             label,
             thread: std::thread::current().id(),
@@ -1199,6 +1215,7 @@ impl Daemon {
 
     /// `mark_work` for the length of one poll: returns the mark it replaced.
     pub(crate) fn swap_work(&self, label: &'static str) -> WorkMark {
+        self.note_marked(label);
         let mut m = self.work_label.lock().unwrap_or_else(|e| e.into_inner());
         std::mem::replace(
             &mut *m,
@@ -1215,12 +1232,27 @@ impl Daemon {
         *self.work_label.lock().unwrap_or_else(|e| e.into_inner()) = mark;
     }
 
-    /// The worst stall (ms, last marked work) since the previous call; resets the window.
-    pub fn take_late_window(&self) -> (u64, &'static str) {
-        std::mem::replace(
-            &mut *self.late_window.lock().unwrap_or_else(|e| e.into_inner()),
-            (0, "none"),
-        )
+    fn note_marked(&self, label: &'static str) {
+        if label == "none" {
+            return;
+        }
+        let entry = (label, std::thread::current().id());
+        let mut v = self.marked.lock().unwrap_or_else(|e| e.into_inner());
+        // Room for other threads' marks, which a stall record drops.
+        if v.len() < 4 * LATE_MARKS && !v.contains(&entry) {
+            v.push(entry);
+        }
+    }
+
+    /// Forget the labels marked so far and return them. The watchdog calls this before it
+    /// sleeps, so a late wake sees only what ran during it.
+    pub(crate) fn take_marked(&self) -> Vec<(&'static str, std::thread::ThreadId)> {
+        std::mem::take(&mut *self.marked.lock().unwrap_or_else(|e| e.into_inner()))
+    }
+
+    /// The worst stall since the previous call; resets the window.
+    pub fn take_late_window(&self) -> LateWindow {
+        std::mem::take(&mut *self.late_window.lock().unwrap_or_else(|e| e.into_inner()))
     }
 
     /// `(when, how long in ms)` of the latest stall long enough to alert on, if any.
@@ -2772,6 +2804,32 @@ mod admission_tests {
         assert_eq!(check_hold_decision(500, Some(0), 2), None);
         // No test-suite slots at all is not a reason to hold everything.
         assert_eq!(check_hold_decision(500, None, 0), None);
+    }
+}
+
+/// The most labels a late wake keeps.
+const LATE_MARKS: usize = 8;
+
+/// The worst stall since the last health check.
+pub struct LateWindow {
+    /// How late the wake was (ms; 0: no stall).
+    pub worst_ms: u64,
+    /// The work the stall is put down to.
+    pub work: &'static str,
+    /// The 1-minute load average when it was recorded, percent of the CPUs (capped at 100).
+    pub load_pct: Option<u32>,
+    /// The labels marked on the loop thread during it.
+    pub marks: Vec<&'static str>,
+}
+
+impl Default for LateWindow {
+    fn default() -> Self {
+        Self {
+            worst_ms: 0,
+            work: "none",
+            load_pct: None,
+            marks: Vec::new(),
+        }
     }
 }
 
