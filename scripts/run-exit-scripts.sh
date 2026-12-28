@@ -17,6 +17,7 @@
 #                                 (sum of the weights, divided, rounded up, then raised until the
 #                                 heaviest-first plan fits; at least 10, at most 40) and exit.
 #                                 ci.yml's `exit-plan` job uses it to size the matrix (#2898).
+#                                 MASON_EXIT_SHARDS_MIN changes the floor of 10 (#3750).
 #                                 Output: `MASON-EXIT-TIME sNNN <s>` per script run, and one
 #                                 `MASON-EXIT-PLAN sNNN ...` line first (the shard's scripts), so a
 #                                 cut-off job's log says which scripts never ran.
@@ -39,20 +40,23 @@ weights=${MASON_EXIT_WEIGHTS:-$dir/weights.txt}
 measured=${MASON_EXIT_MEASURED:-$dir/weights.measured.txt}
 limit=${MASON_EXIT_SCRIPT_LIMIT_S:-0}
 shard=${MASON_EXIT_SHARD:-1/1}; si=${shard%/*}; sn=${shard#*/}
+# Kept here and not passed on: a script that runs this runner plans its own list.
+have_selected=${MASON_EXIT_SELECTED+x}; selected=${MASON_EXIT_SELECTED-}
+unset MASON_EXIT_SELECTED
 
 # The scripts of this shard, one path per line, in name order.
 plan() {
   local list=()
   local s
-  if [ "${MASON_EXIT_SELECTED+x}" = x ]; then
-    for s in $(printf '%s\n' $MASON_EXIT_SELECTED | sort -u); do list+=("$s"); done
+  if [ "$have_selected" = x ]; then
+    for s in $(printf '%s\n' $selected | sort -u); do list+=("$s"); done
   else
     for s in "$dir"/s[0-9][0-9].sh "$dir"/s[0-9][0-9][0-9].sh "$dir"/s[0-9][0-9][0-9][0-9].sh; do
       [ -e "$s" ] && list+=("$s")
     done
   fi
   [ ${#list[@]} -gt 0 ] || return 0
-  printf '%s\n' "${list[@]}" | awk -v target="${MASON_EXIT_SHARDS_FOR:-0}" -v si="$si" -v sn="$sn" -v wf="$weights" -v mf="$measured" -v dw="${MASON_EXIT_DEFAULT_WEIGHT:-60}" '
+  printf '%s\n' "${list[@]}" | awk -v target="${MASON_EXIT_SHARDS_FOR:-0}" -v si="$si" -v sn="$sn" -v least="${MASON_EXIT_SHARDS_MIN:-10}" -v wf="$weights" -v mf="$measured" -v dw="${MASON_EXIT_DEFAULT_WEIGHT:-60}" '
     BEGIN { while ((getline line < wf) > 0) { split(line, f, " "); if (f[1] ~ /^s[0-9]+$/ && f[2] ~ /^[0-9]+$/) w[f[1]] = f[2] + 0 }
       while ((getline line < mf) > 0) { split(line, f, " "); if (f[1] ~ /^s[0-9]+$/ && f[2] ~ /^[0-9]+$/) w[f[1]] = f[2] + 0 } }
     { n++; path[n] = $0; name = $0; sub(/.*\//, "", name); sub(/\.sh$/, "", name)
@@ -66,7 +70,7 @@ plan() {
       if (target + 0 > 0) {
         sum = 0; for (a = 1; a <= n; a++) sum += wt[a]
         c = int(sum / target); if (c * target < sum) c++
-        if (c < 10) c = 10
+        if (c < least + 0) c = least + 0
         if (c > 40) c = 40
         for (;;) {
           for (k = 1; k <= c; k++) tot[k] = 0
