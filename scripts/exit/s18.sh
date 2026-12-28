@@ -165,14 +165,19 @@ if [ "$(uname)" = Darwin ] && command -v swift >/dev/null && [ -z "${MASON_SKIP_
 if command -v java >/dev/null && command -v gradle >/dev/null && [ -z "${MASON_SKIP_COMPOSE:-}" ]; then kt_ok=1; fi
 port=$(sed -n 's/.*"port": *\([0-9]*\).*/\1/p' "$root/d/daemon.json")
 # The edits above start git far over its per-minute budget, and that alarm clears on its own, so
-# it could be up for one monitor's picture and gone for the next: wait until the daemon drops it.
+# it could be up for one monitor's picture and gone for the next. A missing banner is not enough:
+# the daemon raises it only after a few looks over budget. Wait for the rate itself to fall, with
+# room for the calls below, and for the banner to be gone.
 quiet=0
-for _ in $(seq 1 180); do
-  "$bin/conformance" editor-expected --data-dir "$root/d" --port "$port" --project web --step "" --out "$root/exp" >/dev/null
-  grep -q 'times a minute (budget' "$root"/exp/*.json || { quiet=1; break; }
-  sleep 1
+for _ in $(seq 1 48); do
+  rate=$(m status --json | python3 -c 'import json,sys; print(sum(g["per_minute"] for g in json.load(sys.stdin)["git_spawns"]))')
+  if [ "$rate" -le 20 ]; then
+    "$bin/conformance" editor-expected --data-dir "$root/d" --port "$port" --project web --step "" --out "$root/exp" >/dev/null
+    grep -q 'times a minute (budget' "$root"/exp/*.json || { quiet=1; break; }
+  fi
+  sleep 5
 done
-[ $quiet = 1 ] || { echo "the call-rate alarm never cleared" >&2; exit 1; }
+[ $quiet = 1 ] || { echo "the call-rate alarm never cleared (git spawns/min: $rate)" >&2; exit 1; }
 for step in "" test; do
   rm -rf "$root/exp" "$root/sw" "$root/kt"
   "$bin/conformance" editor-expected --data-dir "$root/d" --port "$port" --project web --step "$step" --out "$root/exp"
