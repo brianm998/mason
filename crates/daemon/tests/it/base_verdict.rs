@@ -273,14 +273,15 @@ fn the_verdict_and_a_cut_check_survive_a_restart() {
     assert_eq!(got, [(cut, State::Green), (newest, State::Green)]);
 }
 
-/// A world with a first, green verdict, whose agents record the commit they start on.
+/// A world with a first, green verdict, whose agents record the commit they start on. Each writes
+/// a file of its own: the fix task's agent runs beside the new task's.
 fn started_world() -> (W, String, std::path::PathBuf) {
     let w = world(LANDING, &[]);
     let green = one(&w, T0).sha;
     let out = outside_path("base-verdict-heads");
     std::fs::create_dir_all(&out).unwrap();
     let record = format!(
-        "git rev-parse HEAD > {o}/tmp && mv {o}/tmp {o}/$(git rev-parse --abbrev-ref HEAD | tr / _)",
+        "f={o}/$(git rev-parse --abbrev-ref HEAD | tr / _); git rev-parse HEAD > $f.tmp && mv $f.tmp $f",
         o = out.display()
     );
     std::fs::write(
