@@ -78,11 +78,7 @@ fn a_takeover_abandons_no_batch() {
     let (v, vr) = unfinished(&s, "verifying", 2, HEADS);
     let (f, fr) = unfinished(&s, "fixing", 2, HEADS);
     let (p, pr) = unfinished(&s, "promoting", 1, HEADS);
-    let lines = reopen::resumed_lines([
-        (&v, vr.as_ref()),
-        (&f, fr.as_ref()),
-        (&p, pr.as_ref()),
-    ]);
+    let lines = reopen::resumed_lines([(&v, vr.as_ref()), (&f, fr.as_ref()), (&p, pr.as_ref())]);
     assert_eq!(lines.len(), 3, "{lines:?}");
     assert!(lines[0].contains("(verifying)") && lines[1].contains("(fixing)"));
     // Only one whose record says it was forced, or that has none, is still lost.

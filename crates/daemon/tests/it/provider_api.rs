@@ -20,13 +20,7 @@ fn call(d: &Arc<Daemon>, method: &str, path: &str, body: Value) -> (u16, Value) 
     call_as(d, Principal::OwnerLocal, method, path, body)
 }
 
-fn call_as(
-    d: &Arc<Daemon>,
-    who: Principal,
-    method: &str,
-    path: &str,
-    body: Value,
-) -> (u16, Value) {
+fn call_as(d: &Arc<Daemon>, who: Principal, method: &str, path: &str, body: Value) -> (u16, Value) {
     let d = d.clone();
     let method = method.to_string();
     let path = path.to_string();

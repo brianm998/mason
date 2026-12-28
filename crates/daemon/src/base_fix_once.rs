@@ -37,9 +37,8 @@ fn is_noise(l: &str) -> bool {
 /// Whether `low` has a count of zero before `failed` or `errors` (`0 failed`).
 fn has_zero_count(low: &str) -> bool {
     ["failed", "errors", "error"].iter().any(|w| {
-        low.match_indices(&format!("0 {w}")).any(|(i, _)| {
-            !low[..i].ends_with(|c: char| c.is_ascii_digit() || c == '.')
-        })
+        low.match_indices(&format!("0 {w}"))
+            .any(|(i, _)| !low[..i].ends_with(|c: char| c.is_ascii_digit() || c == '.'))
     })
 }
 
@@ -56,9 +55,11 @@ pub fn first_error(notes: &[String]) -> String {
     let key = |l: &&&str| {
         let low = l.to_lowercase();
         !is_noise(l)
-            && ["error", "panicked", "assert", "has no ", "failed", "missing"]
-                .iter()
-                .any(|k| low.contains(k))
+            && [
+                "error", "panicked", "assert", "has no ", "failed", "missing",
+            ]
+            .iter()
+            .any(|k| low.contains(k))
     };
     lines
         .iter()
@@ -174,7 +175,11 @@ pub fn file_or_join(
     d.emit(EventKind::TaskFiled {
         project: pid,
         title: mason_testing::basered::title(check, short(tip), error),
-        body: format!("{}\n\n{}\n", body.trim_end(), crate::redfix::mark_line(&sig)),
+        body: format!(
+            "{}\n\n{}\n",
+            body.trim_end(),
+            crate::redfix::mark_line(&sig)
+        ),
         priority: Priority::Urgent,
         trust: TrustSource::Owner,
         explored: false,

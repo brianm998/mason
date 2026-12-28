@@ -11,8 +11,8 @@
 //!
 //! The queue is a file in the landing directory, so a restart runs what was left.
 
-use crate::suites::LandingGroups;
 use crate::daemon::Daemon;
+use crate::suites::LandingGroups;
 use mason_core::{Effect, EventKind, Priority, ProjectId, TaskId, TrustSource};
 use mason_definition::Definition;
 use mason_landing::config::LandingConfig;
@@ -57,7 +57,11 @@ impl Item {
             batch: v["batch"].as_u64()?,
             parent: v["parent"].as_str()?.to_string(),
             tip: v["tip"].as_str()?.to_string(),
-            tasks: v["tasks"].as_array()?.iter().filter_map(Value::as_u64).collect(),
+            tasks: v["tasks"]
+                .as_array()?
+                .iter()
+                .filter_map(Value::as_u64)
+                .collect(),
             tries: v["tries"].as_u64().unwrap_or(0),
         })
     }
@@ -179,7 +183,10 @@ fn start(d: &Arc<Daemon>, pid: ProjectId, project: String) {
                 work(&d2, pid, &project, &key2)
             }));
             if let Err(p) = r {
-                QUEUE.lock().unwrap_or_else(|e| e.into_inner()).remove(&key2);
+                QUEUE
+                    .lock()
+                    .unwrap_or_else(|e| e.into_inner())
+                    .remove(&key2);
                 crate::bg::report(&d2, "the check of an untested landing", p.as_ref());
             }
         });
@@ -274,7 +281,10 @@ fn targeted(
     def: &Definition,
 ) -> crate::landing::Picked {
     let paths = crate::definition_selection::paths_between(wt, &item.parent, &item.tip)?;
-    let tier: Vec<String> = cfg.batch_suites().map(<[String]>::to_vec).unwrap_or_default();
+    let tier: Vec<String> = cfg
+        .batch_suites()
+        .map(<[String]>::to_vec)
+        .unwrap_or_default();
     let cur = d.current_def(pid);
     let mut skipped: Vec<String> = vec![];
     for row in item.tasks.iter().flat_map(|t| owner_debts(d, *t)) {
@@ -617,7 +627,9 @@ fn pay(d: &Arc<Daemon>, item: &Item, passed: &BTreeMap<String, Vec<String>>) {
             let tail = format!("::{t}");
             green.iter().any(|g| *g == t || g.ends_with(&tail))
         } else if let Some(id) = line.strip_prefix("exit:") {
-            green.iter().any(|g| g.split_whitespace().next() == Some(id))
+            green
+                .iter()
+                .any(|g| g.split_whitespace().next() == Some(id))
         } else {
             false
         }

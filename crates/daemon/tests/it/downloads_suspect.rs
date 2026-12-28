@@ -156,9 +156,10 @@ fn the_downloads_route_reports_a_sweep_as_suspect() {
     assert_eq!(u(&rel["total"]), 88);
     let notes = route["notes"].as_array().unwrap();
     assert!(
-        notes
-            .iter()
-            .any(|n| n.as_str().unwrap().contains("8 downloads looked like a scan")),
+        notes.iter().any(|n| n
+            .as_str()
+            .unwrap()
+            .contains("8 downloads looked like a scan")),
         "{notes:?}"
     );
 }

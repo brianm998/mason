@@ -62,10 +62,7 @@ impl Judge for Green {
 struct NoCi;
 
 impl mason_daemon::ci_watch::Source for NoCi {
-    fn runs(
-        &self,
-        _branch: &str,
-    ) -> Result<Vec<mason_adapters::github::ActionsRun>, String> {
+    fn runs(&self, _branch: &str) -> Result<Vec<mason_adapters::github::ActionsRun>, String> {
         Ok(vec![])
     }
     fn jobs(&self, _run: u64) -> Result<Vec<mason_adapters::github::ActionsJob>, String> {
@@ -110,7 +107,11 @@ fn card(parts: Vec<Value>) -> Value {
 fn reject_pushes(s: &Scratch) {
     let hook = s.origin.join("hooks/pre-receive");
     std::fs::create_dir_all(hook.parent().unwrap()).unwrap();
-    std::fs::write(&hook, "#!/bin/sh\necho 'rejected by the hook' >&2\nexit 1\n").unwrap();
+    std::fs::write(
+        &hook,
+        "#!/bin/sh\necho 'rejected by the hook' >&2\nexit 1\n",
+    )
+    .unwrap();
     std::fs::set_permissions(&hook, std::fs::Permissions::from_mode(0o755)).unwrap();
 }
 
@@ -289,12 +290,16 @@ fn fix_route_starts_and_then_answers_409_while_running() {
     assert_eq!(row.id, id);
     assert_eq!(row.task, 0);
     let a: Value = serde_json::from_str(&row.args).unwrap();
-    assert_eq!((a["kind"].as_str(), a["key"].as_str()), (Some("problem"), Some(r.key.as_str())));
+    assert_eq!(
+        (a["kind"].as_str(), a["key"].as_str()),
+        (Some("problem"), Some(r.key.as_str()))
+    );
     assert_eq!(r.fix_state(), "ready");
     // Starting and answering are logged with the key.
     let log = r.d.store.interventions(0).unwrap();
     assert!(
-        log.iter().any(|i| i.kind == "problem_diagnosis_started" && i.detail.contains(&r.key)),
+        log.iter()
+            .any(|i| i.kind == "problem_diagnosis_started" && i.detail.contains(&r.key)),
         "{log:?}"
     );
 }
@@ -325,7 +330,13 @@ fn rebuild_release_option_starts_one_build() {
     let before = builds(&r.d);
     let (st, body) = r.answer("2", "");
     assert_eq!(st, 200, "{body}");
-    assert!(body["said"].as_str().unwrap().contains("a new build was started"), "{body}");
+    assert!(
+        body["said"]
+            .as_str()
+            .unwrap()
+            .contains("a new build was started"),
+        "{body}"
+    );
     assert_eq!(builds(&r.d), before + 1, "one build, not more");
     // The card is answered: nothing waits for it any more.
     assert!(diagproblem::pending_row(&r.d, &r.key).is_none());
@@ -346,7 +357,9 @@ fn file_task_option_files_an_explored_task_and_the_problem_reads_fixing() {
     assert_eq!(filed[0].priority, Priority::Normal);
     assert_eq!(r.fix_state(), "fixing");
     let log = r.d.store.interventions(0).unwrap();
-    assert!(log.iter().any(|i| i.kind == "problem_answered" && i.detail.contains(&r.key)));
+    assert!(log
+        .iter()
+        .any(|i| i.kind == "problem_answered" && i.detail.contains(&r.key)));
 }
 
 #[test]
@@ -370,12 +383,22 @@ fn route_tasks_files_queued_explored_tasks() {
     for t in &filed {
         assert!(t.explored, "{t:?}");
         assert_eq!(t.priority, Priority::Normal);
-        assert_eq!(t.state, State::Queued, "claims are paused: it waits in the queue");
-        assert!(model_of(&r.overrides(t)).is_none(), "no tier override on the queue route");
+        assert_eq!(
+            t.state,
+            State::Queued,
+            "claims are paused: it waits in the queue"
+        );
+        assert!(
+            model_of(&r.overrides(t)).is_none(),
+            "no tier override on the queue route"
+        );
         assert!(t.body.contains("mind the tests"), "{}", t.body);
     }
     assert!(filed[0].body.contains("change x.rs"));
-    assert!(filed[1].blockers.contains(&filed[0].id), "the second part waits for the first");
+    assert!(
+        filed[1].blockers.contains(&filed[0].id),
+        "the second part waits for the first"
+    );
     assert_eq!(r.fix_state(), "fixing");
 }
 
@@ -394,9 +417,14 @@ fn route_deep_starts_develop_at_once_at_the_deep_tier_and_then_tests() {
     let want = diagproblem::route_models(&r.d, "scratch");
     assert!(want["deep"].as_str().is_some(), "{want}");
     let model = model_of(&r.overrides(&filed[0])).expect("a model for the develop step");
-    assert!(want["deep"].as_str().unwrap().starts_with(&model), "{want} {model}");
+    assert!(
+        want["deep"].as_str().unwrap().starts_with(&model),
+        "{want} {model}"
+    );
     // Claims are paused, yet develop starts at once, and the task goes on after it.
-    wait_for("develop ran", 180, || steps_run(&r.d, t).contains(&"develop".to_string()));
+    wait_for("develop ran", 180, || {
+        steps_run(&r.d, t).contains(&"develop".to_string())
+    });
     wait_for("landing, as for any task", 240, || {
         matches!(task_of(&r.d, t).state, State::Landing | State::Landed)
     });
@@ -413,7 +441,10 @@ fn route_strong_uses_the_strong_tier() {
     let filed = r.filed_since(top);
     let model = model_of(&r.overrides(&filed[0])).expect("a model for the develop step");
     let want = diagproblem::route_models(&r.d, "scratch");
-    assert!(want["strong"].as_str().unwrap().starts_with(&model), "{want} {model}");
+    assert!(
+        want["strong"].as_str().unwrap().starts_with(&model),
+        "{want} {model}"
+    );
     assert_ne!(want["strong"], want["deep"], "two tiers, two entries");
 }
 
@@ -434,15 +465,23 @@ fn route_deep_runs_at_most_fix_parallel_parts() {
     assert!(filed[0].blockers.is_empty() && filed[1].blockers.is_empty());
     assert!(filed[2].blockers.contains(&filed[0].id) && filed[2].blockers.contains(&filed[1].id));
     wait_for("two started", 180, || {
-        filed[..2].iter().all(|t| task_of(&r.d, t.id).state != State::Queued)
+        filed[..2]
+            .iter()
+            .all(|t| task_of(&r.d, t.id).state != State::Queued)
     });
-    assert_eq!(task_of(&r.d, filed[2].id).state, State::Queued, "claims are paused");
+    assert_eq!(
+        task_of(&r.d, filed[2].id).state,
+        State::Queued,
+        "claims are paused"
+    );
 }
 
 /// A task that failed, with six diagnoses already.
 fn failed(r: &R) -> TaskId {
     let t = file_task(&r.d, "Rejected");
-    wait_for("the failure", 180, || task_of(&r.d, t).state == State::Failed);
+    wait_for("the failure", 180, || {
+        task_of(&r.d, t).state == State::Failed
+    });
     t
 }
 
@@ -452,9 +491,14 @@ fn owner_fix_on_a_failed_task_past_its_budget_starts_once() {
     let t = failed(&r);
     let at = task_of(&r.d, t).state_entered_at.0;
     for _ in 0..mason_daemon::diagnose::MAX_PER_TASK {
-        r.d.store.add_diagnosis(t.0, "none", "{}", "none", 1, 1).unwrap();
+        r.d.store
+            .add_diagnosis(t.0, "none", "{}", "none", 1, 1)
+            .unwrap();
     }
-    assert!(mason_daemon::diagnose::start(&r.d, t, StepRunId(0), true).is_err(), "the budget is spent");
+    assert!(
+        mason_daemon::diagnose::start(&r.d, t, StepRunId(0), true).is_err(),
+        "the budget is spent"
+    );
     let path = format!("/projects/scratch/problems/task:{}:{at}/diagnose", t.0);
     let (st, body) = call(&r.d, "POST", &path, json!({}));
     assert_eq!(st, 200, "{body}");
@@ -497,7 +541,10 @@ fn failed_task_route_strong_is_a_repair_at_that_tier() {
         json!({"option": "1", "route": "strong"}),
     );
     assert_eq!(st, 200, "{body}");
-    assert!(body["said"].as_str().unwrap().contains("strong tier"), "{body}");
+    assert!(
+        body["said"].as_str().unwrap().contains("strong tier"),
+        "{body}"
+    );
     let log = r.d.store.interventions(0).unwrap();
     assert!(
         log.iter().any(|i| i.kind == "problem_answered" && i.detail.contains("repair at the strong tier")),
@@ -534,7 +581,9 @@ impl mason_daemon::ci_watch::Source for Runs {
 
 /// Freeze the base for its own CI and give the problem's key.
 fn red_base(r: &R, reason: &str) -> String {
-    r.d.store.set_ci_freeze("scratch", reason, None, 1000).unwrap();
+    r.d.store
+        .set_ci_freeze("scratch", reason, None, 1000)
+        .unwrap();
     diagproblem::current(&r.d, "scratch")
         .into_iter()
         .find(|p| p.kind == "red_base")
@@ -570,19 +619,37 @@ fn waiting(r: &R, key: &str, first: Value) -> u64 {
     a["project"] = json!("scratch");
     a["tasks"] = json!([]);
     r.d.store
-        .add_diagnosis(0, "problem", &a.to_string(), "pending", mason_daemon::daemon::now_ms(), 0)
+        .add_diagnosis(
+            0,
+            "problem",
+            &a.to_string(),
+            "pending",
+            mason_daemon::daemon::now_ms(),
+            0,
+        )
         .unwrap()
 }
 
 fn row_of(r: &R, id: u64) -> (String, Value) {
-    let row = r.d.store.diagnoses(Some(0)).unwrap().into_iter().find(|x| x.id == id).unwrap();
+    let row =
+        r.d.store
+            .diagnoses(Some(0))
+            .unwrap()
+            .into_iter()
+            .find(|x| x.id == id)
+            .unwrap();
     (row.status, serde_json::from_str(&row.args).unwrap())
 }
 
 #[test]
 fn a_recommended_fix_of_a_red_base_is_filed_urgent_without_the_owner() {
     let r = rig(
-        |rec| gated(rec, answer_with(fix_of("change x.rs so the build passes", "x.rs"))),
+        |rec| {
+            gated(
+                rec,
+                answer_with(fix_of("change x.rs so the build passes", "x.rs")),
+            )
+        },
         false,
     );
     let key = red_base(&r, RED);
@@ -595,15 +662,23 @@ fn a_recommended_fix_of_a_red_base_is_filed_urgent_without_the_owner() {
     assert!(filed[0].explored);
     assert_eq!(filed[0].priority, Priority::Urgent);
     assert_eq!(filed[0].trust, TrustSource::OwnerAgent);
-    assert!(filed[0].body.contains("mason-red-fix:"), "the gate is red: {}", filed[0].body);
-    assert!(model_of(&r.overrides(&filed[0])).is_none(), "the tasks route, never a tier");
+    assert!(
+        filed[0].body.contains("mason-red-fix:"),
+        "the gate is red: {}",
+        filed[0].body
+    );
+    assert!(
+        model_of(&r.overrides(&filed[0])).is_none(),
+        "the tasks route, never a tier"
+    );
     let a = row_of(&r, id).1;
     assert_eq!(a["answered"]["by"], "mason", "{a}");
     assert_eq!(a["answered"]["option"], "Do it", "{a}");
     assert!(a["answered"]["at"].as_u64().is_some(), "{a}");
     let log = r.d.store.interventions(0).unwrap();
     assert!(
-        log.iter().any(|i| i.kind == "problem_answered" && i.who == "daemon" && i.detail.contains(&key)),
+        log.iter()
+            .any(|i| i.kind == "problem_answered" && i.who == "daemon" && i.detail.contains(&key)),
         "{log:?}"
     );
 }
@@ -625,7 +700,11 @@ fn a_recommended_rerun_reruns_the_run_the_problem_names_once() {
         &r.d,
         Arc::new(Runs {
             // Run 9 is newer but of a workflow the problem does not name; run 5 was replaced.
-            runs: vec![run(9, "lint", 30), run(7, "cargo-workspace", 20), run(5, "cargo-workspace", 10)],
+            runs: vec![
+                run(9, "lint", 30),
+                run(7, "cargo-workspace", 20),
+                run(5, "cargo-workspace", 10),
+            ],
             reran: reran.clone(),
         }),
     );
@@ -648,7 +727,10 @@ fn a_recommended_rerun_reruns_the_run_the_problem_names_once() {
     diagproblem::pass(&r.d);
     assert_eq!(*reran.lock().unwrap(), vec![7]);
     let log = r.d.store.interventions(0).unwrap();
-    assert!(log.iter().any(|i| i.detail.contains("rerun or replaced")), "{log:?}");
+    assert!(
+        log.iter().any(|i| i.detail.contains("rerun or replaced")),
+        "{log:?}"
+    );
 }
 
 #[test]
@@ -657,12 +739,24 @@ fn a_fix_naming_a_protected_path_waits_for_the_owner() {
     let key = red_base(&r, RED);
     let top = r.top();
     let ids = [
-        waiting(&r, &key, fix_of("change it", "crates/daemon/src/protect.rs")),
-        waiting(&r, &key, fix_of("edit .mason/landing.toml so it passes", "x.rs")),
+        waiting(
+            &r,
+            &key,
+            fix_of("change it", "crates/daemon/src/protect.rs"),
+        ),
+        waiting(
+            &r,
+            &key,
+            fix_of("edit .mason/landing.toml so it passes", "x.rs"),
+        ),
         waiting(&r, &key, fix_of("Raise the step timeout.", "x.rs")),
         waiting(&r, &key, json!({"action": "land_now"})),
-        waiting(&r, &key, json!({"action": "file_task", "project": "elsewhere",
-                                  "title": "Fix it", "body": "Make it green."})),
+        waiting(
+            &r,
+            &key,
+            json!({"action": "file_task", "project": "elsewhere",
+                                  "title": "Fix it", "body": "Make it green."}),
+        ),
     ];
     diagproblem::pass(&r.d);
     for id in ids {
@@ -695,7 +789,10 @@ fn wait_for_an_open_task_reads_fixing() {
     let (status, a) = row_of(&r, id);
     assert_eq!(status, "applied", "{a}");
     assert_eq!(a["fixed"], json!([t.0]), "{a}");
-    let p = diagproblem::current(&r.d, "scratch").into_iter().find(|p| p.key == key).unwrap();
+    let p = diagproblem::current(&r.d, "scratch")
+        .into_iter()
+        .find(|p| p.key == key)
+        .unwrap();
     assert_eq!((p.fix_state.as_str(), p.fix_task), ("fixing", t.0));
 }
 
@@ -724,18 +821,18 @@ fn a_waiting_card_whose_problem_is_gone_is_dismissed() {
     red_base(&r, RED);
     let id = waiting(&r, "base:scratch:gone", fix_of("change x.rs", "x.rs"));
     // And a session that a restart lost.
-    let lost = r
-        .d
-        .store
-        .add_diagnosis(
-            0,
-            "problem",
-            &json!({"kind": "problem", "key": "base:scratch:lost", "project": "scratch"}).to_string(),
-            "running",
-            1,
-            0,
-        )
-        .unwrap();
+    let lost =
+        r.d.store
+            .add_diagnosis(
+                0,
+                "problem",
+                &json!({"kind": "problem", "key": "base:scratch:lost", "project": "scratch"})
+                    .to_string(),
+                "running",
+                1,
+                0,
+            )
+            .unwrap();
     let top = r.top();
     diagproblem::pass(&r.d);
     let (status, a) = row_of(&r, id);
@@ -764,5 +861,9 @@ fn the_switch_leaves_every_card_to_the_owner() {
         assert_eq!(row_of(&r, id).0, "pending");
     }
     assert!(r.filed_since(top).is_empty());
-    assert_eq!(diagproblem::limits(&r.d), (6, 2), "the limits still read beside the switch");
+    assert_eq!(
+        diagproblem::limits(&r.d),
+        (6, 2),
+        "the limits still read beside the switch"
+    );
 }

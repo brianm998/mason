@@ -92,11 +92,7 @@ pub fn poll(d: &Daemon, pid: ProjectId, adapter: &dyn TrackerAdapter, now_ms: u6
     let Ok(w) = d.world() else { return vec![] };
     let can = adapter.capabilities().comments;
     let own = adapter.own_login();
-    let logins: &[String] = p
-        .services
-        .tracker
-        .as_ref()
-        .map_or(&[], |t| &t.owner_logins);
+    let logins: &[String] = p.services.tracker.as_ref().map_or(&[], |t| &t.owner_logins);
     let mut got = vec![];
     for row in d.store.tracker_items(&p.id).unwrap_or_default() {
         let key = format!("reply-{}", row.number);

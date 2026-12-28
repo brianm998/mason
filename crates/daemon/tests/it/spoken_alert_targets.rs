@@ -38,7 +38,10 @@ fn announce_claim_returns_target_title_and_parts() {
     let rows = got["announcements"].as_array().unwrap();
     assert_eq!(rows.len(), 1, "{got}");
     let parts = rows[0]["parts"].as_array().unwrap();
-    let targets: Vec<&str> = parts.iter().map(|p| p["target"].as_str().unwrap()).collect();
+    let targets: Vec<&str> = parts
+        .iter()
+        .map(|p| p["target"].as_str().unwrap())
+        .collect();
     assert_eq!(
         targets,
         ["mason://task/11", "mason://task/12", "mason://task/13"]

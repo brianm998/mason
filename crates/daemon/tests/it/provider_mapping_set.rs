@@ -24,7 +24,10 @@ fn call(d: &Arc<Daemon>, path: &str, body: Value) -> (u16, Value) {
                 .header("content-type", "application/json")
                 .body(axum::body::Body::from(body.to_string()))
                 .unwrap();
-            let resp = mason_daemon::http::api_router(d).oneshot(req).await.unwrap();
+            let resp = mason_daemon::http::api_router(d)
+                .oneshot(req)
+                .await
+                .unwrap();
             let status = resp.status().as_u16();
             let bytes = axum::body::to_bytes(resp.into_body(), 1 << 20)
                 .await
@@ -156,8 +159,9 @@ fn set_tier_model_drops_effort_the_new_model_does_not_take() {
     };
     let catalogue = [cat("plain", &["low"]), cat("big", &["low", "high"])];
     let body = json!({"tier": "deep", "level": "low", "model": "plain"});
-    let r = mason_daemon::provider_api::set_tier_model_with(&d, "brian", "claude", &body, &catalogue)
-        .unwrap();
+    let r =
+        mason_daemon::provider_api::set_tier_model_with(&d, "brian", "claude", &body, &catalogue)
+            .unwrap();
     assert!(r["note"].as_str().unwrap().contains("high"), "{r}");
     let text = std::fs::read_to_string(file(&s)).unwrap();
     assert!(text.contains("plain") && !text.contains("effort"), "{text}");
@@ -168,8 +172,11 @@ fn set_tier_model_drops_effort_the_new_model_does_not_take() {
     )
     .unwrap();
     let body = json!({"tier": "deep", "level": "low", "model": "big"});
-    let r = mason_daemon::provider_api::set_tier_model_with(&d, "brian", "claude", &body, &catalogue)
-        .unwrap();
+    let r =
+        mason_daemon::provider_api::set_tier_model_with(&d, "brian", "claude", &body, &catalogue)
+            .unwrap();
     assert_eq!(r["note"], "");
-    assert!(std::fs::read_to_string(file(&s)).unwrap().contains("effort = \"high\""));
+    assert!(std::fs::read_to_string(file(&s))
+        .unwrap()
+        .contains("effort = \"high\""));
 }

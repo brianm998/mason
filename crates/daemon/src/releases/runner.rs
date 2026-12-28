@@ -14,6 +14,7 @@
 //! and [`Ledger`] and does what they say. The provider only ever sees the tag, the sha and
 //! the version; a pushed tag is never moved.
 
+use super::alerts::RETRY_MARK;
 use mason_adapter_api::release_provider::{
     classify, only_for_want_of_a_runner, runnerless_beside_a_failure, DeleteBy, DestinationState, FailedJob, Outcome,
     ReleaseProvider, ReleaseRef, RunEnd, RunEvidence, RunFailures, RunRef, RunState, Visibility,
@@ -29,7 +30,6 @@ use mason_releases::{BranchModel, Plan, Train};
 use std::collections::HashSet;
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
-use super::alerts::RETRY_MARK;
 
 /// Where the events go and where the runner reads its state back from.
 pub trait Ledger: Send + Sync {
@@ -408,7 +408,11 @@ fn shipped(
         })
         .collect();
     if e.run != RunEnd::Succeeded {
-        for j in failures.iter().flat_map(|f| &f.runs).flat_map(|x| &x.failed) {
+        for j in failures
+            .iter()
+            .flat_map(|f| &f.runs)
+            .flat_map(|x| &x.failed)
+        {
             let name = format!("{JOB_STEP}{}", j.name);
             if !want.iter().any(|w| w.0 == name) {
                 let why = j.infra.clone().unwrap_or_else(|| "failed".into());
@@ -1316,7 +1320,10 @@ impl Runner {
             } else {
                 format!("{:?}", reading.ci)
             };
-            self.note(r, &[format!("stopped waiting for CI after {polls} min: {how}")])?;
+            self.note(
+                r,
+                &[format!("stopped waiting for CI after {polls} min: {how}")],
+            )?;
         }
         let waited_for = timed_out.then_some(polls);
         let facts = GateFacts {
@@ -1366,8 +1373,7 @@ impl Runner {
         } else {
             self.host.bump(t, v, b, &r.tag, &r.base_sha)
         };
-        let commit = commit
-            .map_err(|e| before(format!("the version bump did not land: {e}")))?;
+        let commit = commit.map_err(|e| before(format!("the version bump did not land: {e}")))?;
         // No commit: the files already hold the values, so no `bump` run is attached and the
         // tag goes on the base (`tag_sha`).
         match commit {
@@ -1975,101 +1981,101 @@ impl Runner {
         let ended = ended_of(class, &evidence);
         let stop = |why: String| Stop { reason: why, ended };
         let judged = (|| {
-        if evidence.run != RunEnd::Succeeded {
-            let mut why = format!("the build run ended {:?}", evidence.run);
-            if let Some(jobs) = &runnerless {
-                why = format!("{why}: {jobs}");
-            } else if evidence.run == RunEnd::Failed {
-                if let Some((jobs, tell)) = self.failed_jobs(&run) {
+            if evidence.run != RunEnd::Succeeded {
+                let mut why = format!("the build run ended {:?}", evidence.run);
+                if let Some(jobs) = &runnerless {
                     why = format!("{why}: {jobs}");
-                    if let Some(lost) = tell.and_then(|j| self.keep_log(&r, &run, &j)) {
-                        why = format!("{why}; {lost}");
+                } else if evidence.run == RunEnd::Failed {
+                    if let Some((jobs, tell)) = self.failed_jobs(&run) {
+                        why = format!("{why}: {jobs}");
+                        if let Some(lost) = tell.and_then(|j| self.keep_log(&r, &run, &j)) {
+                            why = format!("{why}; {lost}");
+                        }
                     }
                 }
-            }
-            fail("build", &why)?;
-            return Err(stop(why));
-        }
-        ok("build")?;
-        if enter("destinations")? {
-            let bad: Vec<String> = evidence
-                .destinations
-                .iter()
-                .filter(|d| {
-                    matches!(
-                        d.state,
-                        DestinationState::Failed | DestinationState::Unconfirmed
-                    )
-                })
-                .map(|d| format!("{} is {:?}", d.name, d.state))
-                .collect();
-            if bad.is_empty() {
-                ok("destinations")?;
-            } else {
-                let why = bad.join(", ");
-                fail("destinations", &why)?;
+                fail("build", &why)?;
                 return Err(stop(why));
             }
-        }
-        if enter("draft")? {
-            // The draft is there, complete, and carries every asset the train expects.
-            let seen = self.provider.visibility(&rel.tag);
-            let present = matches!(seen, Ok(Visibility::Draft | Visibility::Published));
-            if !present || !evidence.draft_complete {
-                let why = match seen {
-                    Ok(Visibility::Missing) => "the draft is gone".to_string(),
-                    Err(e) => format!("the draft could not be looked up: {e}"),
-                    _ => self.incomplete_draft(&r, &run),
-                };
-                fail("draft", &why)?;
-                return Err(Stop {
-                    reason: why,
-                    ended: if ended == Ended::Ready {
-                        Ended::FailedAfterUpload
-                    } else {
-                        ended
-                    },
-                });
+            ok("build")?;
+            if enter("destinations")? {
+                let bad: Vec<String> = evidence
+                    .destinations
+                    .iter()
+                    .filter(|d| {
+                        matches!(
+                            d.state,
+                            DestinationState::Failed | DestinationState::Unconfirmed
+                        )
+                    })
+                    .map(|d| format!("{} is {:?}", d.name, d.state))
+                    .collect();
+                if bad.is_empty() {
+                    ok("destinations")?;
+                } else {
+                    let why = bad.join(", ");
+                    fail("destinations", &why)?;
+                    return Err(stop(why));
+                }
             }
-            let ended = if ended == Ended::Ready {
-                Ended::FailedAfterUpload
-            } else {
-                ended
-            };
-            let want = mason_releases::assets::expected(&job.train, &rel.version, r.build);
-            let assets = match self.provider.draft_assets(&rel.tag) {
-                Ok(a) => a,
-                // A provider that cannot list assets passes a train that expects none.
-                Err(e) if want.is_empty() && e.kind == ErrorKind::Invalid => vec![],
-                Err(e) => {
-                    let why = format!("the assets of the draft could not be listed: {e}");
+            if enter("draft")? {
+                // The draft is there, complete, and carries every asset the train expects.
+                let seen = self.provider.visibility(&rel.tag);
+                let present = matches!(seen, Ok(Visibility::Draft | Visibility::Published));
+                if !present || !evidence.draft_complete {
+                    let why = match seen {
+                        Ok(Visibility::Missing) => "the draft is gone".to_string(),
+                        Err(e) => format!("the draft could not be looked up: {e}"),
+                        _ => self.incomplete_draft(&r, &run),
+                    };
+                    fail("draft", &why)?;
+                    return Err(Stop {
+                        reason: why,
+                        ended: if ended == Ended::Ready {
+                            Ended::FailedAfterUpload
+                        } else {
+                            ended
+                        },
+                    });
+                }
+                let ended = if ended == Ended::Ready {
+                    Ended::FailedAfterUpload
+                } else {
+                    ended
+                };
+                let want = mason_releases::assets::expected(&job.train, &rel.version, r.build);
+                let assets = match self.provider.draft_assets(&rel.tag) {
+                    Ok(a) => a,
+                    // A provider that cannot list assets passes a train that expects none.
+                    Err(e) if want.is_empty() && e.kind == ErrorKind::Invalid => vec![],
+                    Err(e) => {
+                        let why = format!("the assets of the draft could not be listed: {e}");
+                        fail("draft", &why)?;
+                        return Err(Stop { reason: why, ended });
+                    }
+                };
+                for a in &assets {
+                    self.emit(EventKind::ReleaseAssetRecorded {
+                        project: r.project,
+                        train: r.train.clone(),
+                        build: r.build,
+                        name: a.name.clone(),
+                        location: a.url.clone(),
+                        size: a.size,
+                        sha256: a.sha256.clone().unwrap_or_default(),
+                    })
+                    .map_err(|e| unconfirmed(e.to_string()))?;
+                }
+                let have: Vec<String> = assets.iter().map(|a| a.name.clone()).collect();
+                let found =
+                    mason_releases::assets::check(&want, &have, job.train.assets.require_signed);
+                if !found.ok() {
+                    let why = found.reason();
                     fail("draft", &why)?;
                     return Err(Stop { reason: why, ended });
                 }
-            };
-            for a in &assets {
-                self.emit(EventKind::ReleaseAssetRecorded {
-                    project: r.project,
-                    train: r.train.clone(),
-                    build: r.build,
-                    name: a.name.clone(),
-                    location: a.url.clone(),
-                    size: a.size,
-                    sha256: a.sha256.clone().unwrap_or_default(),
-                })
-                .map_err(|e| unconfirmed(e.to_string()))?;
+                ok("draft")?;
             }
-            let have: Vec<String> = assets.iter().map(|a| a.name.clone()).collect();
-            let found =
-                mason_releases::assets::check(&want, &have, job.train.assets.require_signed);
-            if !found.ok() {
-                let why = found.reason();
-                fail("draft", &why)?;
-                return Err(Stop { reason: why, ended });
-            }
-            ok("draft")?;
-        }
-        Ok(())
+            Ok(())
         })();
         // A build that ends well records nothing here, unless an earlier attempt did.
         let earlier = self.record(job, build).is_ok_and(|r| {

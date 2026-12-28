@@ -156,12 +156,7 @@ impl Daemon {
     }
 
     /// [`Self::admitted_past_cap`], asking `reads` about the freeze.
-    pub(crate) fn admitted_past_cap_with(
-        &self,
-        w: &World,
-        t: &Task,
-        reads: &dyn RowReads,
-    ) -> bool {
+    pub(crate) fn admitted_past_cap_with(&self, w: &World, t: &Task, reads: &dyn RowReads) -> bool {
         self.in_flight_hold(w, t.project).is_some()
             && self.in_flight_hold_with(w, t, reads).is_none()
     }

@@ -49,7 +49,10 @@ fn stuck(w: &W, tasks: &[TaskId]) -> String {
         out.push_str(&describe_task(&w.d, *t));
         out.push('\n');
     }
-    out.push_str(&format!("debts: {:?}\n", w.d.store.debts(None, true).unwrap()));
+    out.push_str(&format!(
+        "debts: {:?}\n",
+        w.d.store.debts(None, true).unwrap()
+    ));
     out
 }
 
@@ -80,12 +83,16 @@ fn a_skipped_task_lands_alone_though_the_base_moved_in_its_file_and_its_debt_is_
     let w = world_built(&toml(), &[]);
     long_file(&w);
     let mut debt = 0;
-    let t = w.task_with("skipped", &[("a/x.txt", &base_text(Some((1, "task"))))], |w, t| {
-        debt = skip_test_step(w, t);
-        // The base moves in the file the task changes (a far line: it merges) before the task
-        // is queued.
-        w.s.push_files(&[("a/x.txt", &base_text(Some((20, "base"))))], "base moves");
-    });
+    let t = w.task_with(
+        "skipped",
+        &[("a/x.txt", &base_text(Some((1, "task"))))],
+        |w, t| {
+            debt = skip_test_step(w, t);
+            // The base moves in the file the task changes (a far line: it merges) before the task
+            // is queued.
+            w.s.push_files(&[("a/x.txt", &base_text(Some((20, "base"))))], "base moves");
+        },
+    );
     wait_for_reporting("it to land", 120, || w.landed(t), || stuck(&w, &[t]));
     assert_eq!(alone(&w), 1, "{:?}", batch_notes(&w));
     // The post-land run owes the skipped test step's suites and pays the debt when green.
@@ -101,9 +108,13 @@ fn a_skipped_task_lands_alone_though_the_base_moved_in_its_file_and_its_debt_is_
 fn a_tested_task_whose_file_the_base_moved_still_goes_the_batch_path() {
     let w = world_built(&toml(), &[]);
     long_file(&w);
-    let t = w.task_with("tested", &[("a/x.txt", &base_text(Some((1, "task"))))], |w, _| {
-        w.s.push_files(&[("a/x.txt", &base_text(Some((20, "base"))))], "base moves");
-    });
+    let t = w.task_with(
+        "tested",
+        &[("a/x.txt", &base_text(Some((1, "task"))))],
+        |w, _| {
+            w.s.push_files(&[("a/x.txt", &base_text(Some((20, "base"))))], "base moves");
+        },
+    );
     wait_for_reporting(
         "it to be sent back or to land",
         120,
@@ -165,7 +176,13 @@ fn frozen_world() -> W {
     );
     let now = now_ms();
     w.d.store
-        .put_partial_baseline("tip", "first", &["red_test".into()], &["red_test".into()], now)
+        .put_partial_baseline(
+            "tip",
+            "first",
+            &["red_test".into()],
+            &["red_test".into()],
+            now,
+        )
         .unwrap();
     w.d.store
         .set_base_red_freeze("scratch", "red_test fails on the base", Some(999_999), now)

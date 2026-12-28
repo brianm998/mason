@@ -117,16 +117,21 @@ fn hold_whole(
         }
     }
     let rank = match rank {
-        WholeRank::Landing => {
-            mason_scheduler::Rank::new(false, 0, 2, now_ms(), 0, false).landing()
-        }
+        WholeRank::Landing => mason_scheduler::Rank::new(false, 0, 2, now_ms(), 0, false).landing(),
         WholeRank::Normal => mason_scheduler::Rank::new(false, 0, 2, now_ms(), 0, false),
         WholeRank::Below => {
             mason_scheduler::Rank::new(false, u32::MAX, u8::MAX, now_ms(), 0, false).maintenance()
         }
     };
     d.broker
-        .acquire_beside(TaskId(0), "scheduled full test", rank, needs, alive, &mut |_| {})
+        .acquire_beside(
+            TaskId(0),
+            "scheduled full test",
+            rank,
+            needs,
+            alive,
+            &mut |_| {},
+        )
         .map(Some)
         .map_err(|_| PAY_CANCELLED.to_string())
 }
@@ -258,6 +263,7 @@ pub fn run_whole_ranked(
         rerun_on: Default::default(),
         cut: Default::default(),
         cover: Cover::default(),
+        local_passes: false,
     };
     let tree_hash = git::run(&wt, &["rev-parse", "HEAD^{tree}"])
         .map(|s| s.trim().to_string())

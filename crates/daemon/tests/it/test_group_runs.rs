@@ -11,7 +11,9 @@ use mason_core::testing_level::{KEY_LEVEL, KEY_OVERRIDE};
 use mason_core::*;
 use mason_daemon::ci_schedule::run_suites;
 use mason_daemon::http::render_logs;
-use mason_daemon::suites::{family_hash, record_check_evidence, DEVELOP_KIND, GREEN_KIND};
+use mason_daemon::suites::{
+    family_hash, record_check_evidence, DEVELOP_KIND, GREEN_KIND, LOCAL_STEP_KIND,
+};
 use mason_daemon::Daemon;
 use serde_json::{json, Value};
 use std::path::{Path, PathBuf};
@@ -39,6 +41,11 @@ const RUN: &str = r##"log="$1"; who="$2"; shift 2
 echo "$who $*" >> "$log"
 if [ "$who" = step ] && [ -e "$log.red-once" ] && [ ! -e "$log.red" ]; then
   touch "$log.red"; echo "test tests::quick ... FAILED"; exit 1
+fi
+if [ "$who" = step ]; then
+  if [ -e "$log.stray" ]; then echo x >> stray.txt; fi
+  if [ -e "$log.tidy" ]; then git show HEAD:.mason/smoke-tests.txt > .mason/smoke-tests.txt; fi
+  if [ -e "$log.move" ]; then git -c user.name=t -c user.email=t@t commit -q --allow-empty -m moved; fi
 fi
 if [ "$who" = unit ]; then
   if [ -e "$log.mutate" ]; then echo x >> during.txt; fi
@@ -135,6 +142,8 @@ struct Setup<'a> {
     lib: Option<&'a str>,
     /// The agent commits after its checks, with this shell edit first.
     commit_after: Option<&'a str>,
+    /// A shell edit after the commit, hidden from the submit's `git status`.
+    leftover: Option<&'a str>,
     /// A test the ledger holds as known red before the task runs.
     known_red: Option<&'a str>,
     /// An open `tests:level` debt of the task.
@@ -178,6 +187,9 @@ fn start(setup: Setup<'_>) -> Fx {
     );
     if let Some(after) = setup.commit_after {
         turns.push(json!({"sh": format!("{after} && {commit}")}));
+    }
+    if let Some(left) = setup.leftover {
+        turns.push(json!({"sh": left}));
     }
     turns.push(
         json!({"call": {"tool": "submit_change", "args": {"summary": "change", "head": "$HEAD"}}}),
@@ -336,6 +348,24 @@ impl Fx {
             .credited_all("scratch", &self.family(), tree.trim(), DEVELOP_KIND)
             .unwrap()
             .into_iter()
+            .collect()
+    }
+
+    /// The names the testing step's run on this Mac left for landing, on any tree.
+    fn local_passes(&self) -> Vec<String> {
+        let trees = self
+            .d
+            .store
+            .green_trees("scratch", &self.family(), LOCAL_STEP_KIND, 10)
+            .unwrap();
+        trees
+            .iter()
+            .flat_map(|tree| {
+                self.d
+                    .store
+                    .credited_all("scratch", &self.family(), tree, LOCAL_STEP_KIND)
+                    .unwrap()
+            })
             .collect()
     }
 
@@ -946,4 +976,49 @@ fn a_nightly_an_earlier_daemon_left_open_starts_again_once() {
     assert_eq!(fx.runs("whole").len(), 1, "{:?}", fx.runs("whole"));
     mason_daemon::introspect::tick(d);
     assert_eq!(rows().len(), 2, "it is over, so nothing is due");
+}
+
+#[test]
+fn a_local_test_step_keeps_its_passes_for_landing() {
+    let fx = start(Setup::default());
+    fx.landed();
+    assert_eq!(fx.local_passes(), ["tests::quick"], "{}", fx.logs());
+}
+
+#[test]
+fn a_local_step_that_left_a_file_behind_keeps_no_pass() {
+    let fx = start(Setup {
+        mark: Some("stray"),
+        ..Default::default()
+    });
+    fx.landed();
+    assert!(!fx.runs("step").is_empty(), "{}", fx.logs());
+    assert!(fx.local_passes().is_empty(), "{:?}", fx.local_passes());
+}
+
+/// The run itself puts the file back, so that only the check at its start can see the edit.
+#[test]
+fn a_local_step_that_began_with_an_uncommitted_edit_keeps_no_pass() {
+    let fx = start(Setup {
+        mark: Some("tidy"),
+        leftover: Some(
+            "git update-index --assume-unchanged .mason/smoke-tests.txt && echo '# z' >> .mason/smoke-tests.txt",
+        ),
+        ..Default::default()
+    });
+    fx.landed();
+    assert!(!fx.runs("step").is_empty(), "{}", fx.logs());
+    assert!(fx.local_passes().is_empty(), "{:?}", fx.local_passes());
+}
+
+/// The commit holds the same tree, so only `HEAD` shows that it moved.
+#[test]
+fn a_local_step_during_which_head_moved_keeps_no_pass() {
+    let fx = start(Setup {
+        mark: Some("move"),
+        ..Default::default()
+    });
+    fx.landed();
+    assert!(!fx.runs("step").is_empty(), "{}", fx.logs());
+    assert!(fx.local_passes().is_empty(), "{:?}", fx.local_passes());
 }
