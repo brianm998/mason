@@ -66,4 +66,62 @@ final class LandingTaskCardsRenderTests: XCTestCase {
         }
         XCTAssertTrue(ink, "the grip line is drawn")
     }
+
+    /// Task #4277: a bordered label of `lines` lines. `text` and `border` pick what is drawn; the
+    /// layout is the same whichever is clear.
+    private func label(lines: Int, scale: Double, text: Color, border: Color) throws -> NSBitmapImageRep {
+        let t = Theme(dark: false, scale: scale)
+        // Tall and deep glyphs at both ends of each line, where the corners are.
+        let words = Array(repeating: "(jÉ| conflicts with #3593 |Égj)", count: lines).joined(separator: "\n")
+        let view = Text(words).font(t.small(.semibold)).foregroundStyle(text).borderedLabel(border)
+            .fixedSize().environment(\.theme, t)
+        let r = ImageRenderer(content: view)
+        r.scale = 1
+        return NSBitmapImageRep(cgImage: try XCTUnwrap(r.cgImage))
+    }
+
+    private func alpha(_ rep: NSBitmapImageRep, _ x: Int, _ y: Int) -> Double {
+        Double(rep.colorAt(x: x, y: y)?.alphaComponent ?? 0)
+    }
+
+    func testAWrappedLabelKeepsTheOneLineCornerRadius() throws {
+        for scale in [1.0, 3.0] {
+            let one = try label(lines: 1, scale: scale, text: .clear, border: .red)
+            // A block that holds a whole corner: half the one-line label's height.
+            let n = one.pixelsHigh / 2
+            for lines in [3, 13] {
+                let many = try label(lines: lines, scale: scale, text: .clear, border: .red)
+                XCTAssertGreaterThan(many.pixelsHigh, one.pixelsHigh * 2)
+                XCTAssertEqual(many.pixelsWide, one.pixelsWide)
+                var differing = 0
+                for x in 0..<n {
+                    for y in 0..<n {
+                        if abs(alpha(one, x, y) - alpha(many, x, y)) > 0.1 { differing += 1 }
+                        let top = alpha(one, x, one.pixelsHigh - 1 - y)
+                        if abs(top - alpha(many, x, many.pixelsHigh - 1 - y)) > 0.1 { differing += 1 }
+                    }
+                }
+                XCTAssertEqual(differing, 0, "corners at scale \(scale), \(lines) lines")
+            }
+        }
+    }
+
+    func testALabelsBorderNeverTouchesItsText() throws {
+        for scale in [1.0, 3.0] {
+            for lines in [1, 3, 13] {
+                let ink = try label(lines: lines, scale: scale, text: .green, border: .clear)
+                let edge = try label(lines: lines, scale: scale, text: .clear, border: .red)
+                XCTAssertEqual(ink.pixelsHigh, edge.pixelsHigh)
+                var inked = 0, touching = 0
+                for x in 0..<ink.pixelsWide {
+                    for y in 0..<ink.pixelsHigh where alpha(ink, x, y) > 0.25 {
+                        inked += 1
+                        if alpha(edge, x, y) > 0.25 { touching += 1 }
+                    }
+                }
+                XCTAssertGreaterThan(inked, 0)
+                XCTAssertEqual(touching, 0, "scale \(scale), \(lines) lines")
+            }
+        }
+    }
 }
