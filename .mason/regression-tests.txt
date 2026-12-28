@@ -74,3 +74,4 @@
 -p mason-daemon --test it -- exit_cargo_manifest::the_changed_runner_runs_a_row_its_log_lacks_and_judges_that_run
 -p mason-daemon --lib -- remote::tests::a_304_changes_nothing_and_asks_for_nothing_more
 -p mason-daemon --test it -- standalone_targets::the_standalone_daemon_test_targets_are_the_documented_ones
+-p mason-pipeline --bins -- tests::a_reason_before_the_command_reaches_every_command_that_records_one
