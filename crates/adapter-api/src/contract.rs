@@ -665,6 +665,7 @@ pub fn tool_spec(tool: &str) -> Option<(String, Value)> {
                 "kind": {"type": "string", "enum": ["already_done", "duplicate", "not_a_problem"]},
                 "duplicate_of": {"type": "integer", "description": "duplicate: the other task's number"},
                 "evidence": {"type": "string", "description": "What shows it: a commit, a file and line, a test, the other task. Up to 2000 characters"},
+                "fixed_by": {"type": "string", "description": "already_done: the hash of the commit on the base that fixed it (7 to 40 hex characters)"},
                 "tried": tried_schema(TRIED_DESCRIPTION)
             }),
             &["kind", "evidence"],
@@ -2657,6 +2658,16 @@ pub fn validate_with(tool: &str, a: &Value, task_less: bool) -> Result<(), Vec<S
         "submit_close" => {
             text(a, "evidence", 2000, &mut p);
             tried(a, &mut p);
+            match a.get("fixed_by") {
+                None | Some(Value::Null) => {}
+                Some(v)
+                    if v.as_str().is_some_and(|h| {
+                        (7..=40).contains(&h.len()) && h.chars().all(|c| c.is_ascii_hexdigit())
+                    }) => {}
+                Some(v) => p.push(format!(
+                    "fixed_by: {v} is not a commit hash (7 to 40 hex characters)"
+                )),
+            }
             match a.get("kind").and_then(Value::as_str) {
                 Some("already_done" | "not_a_problem") => {}
                 Some("duplicate") => {
@@ -3315,6 +3326,11 @@ pub type Validator = Box<dyn Fn(&str, &Value) -> Result<(), Vec<String>> + Send 
 /// was accepted, so a controller can make it durable first.
 pub type OnAccept = Box<dyn Fn(&str, &Value) + Send + Sync>;
 
+/// Called with the decision card of an `ask` *before* the agent is told it was recorded, so a
+/// controller can make it durable first; with `None` when the pending question is forgotten
+/// because the session is resumed.
+pub type OnAsk = Box<dyn Fn(Option<&Value>) + Send + Sync>;
+
 /// Called with the `tried` list of an accepted call that carries a non-empty one, before the
 /// agent is told it was accepted.
 pub type OnTried = Box<dyn Fn(&Value) + Send + Sync>;
@@ -3366,6 +3382,7 @@ struct Inner {
     steps_hook: Mutex<Option<StepsHook>>,
     shell_check: Mutex<Option<ShellCheck>>,
     on_accept: Mutex<Option<OnAccept>>,
+    on_ask: Mutex<Option<OnAsk>>,
     on_progress: Mutex<Option<OnProgress>>,
     on_edit: Mutex<Option<OnEdit>>,
     on_fetch_ci: Mutex<Option<OnFetchCi>>,
@@ -3443,6 +3460,7 @@ impl ContractHandle {
             steps_hook: Mutex::new(None),
             shell_check: Mutex::new(None),
             on_accept: Mutex::new(None),
+            on_ask: Mutex::new(None),
             on_progress: Mutex::new(None),
             on_edit: Mutex::new(None),
             on_fetch_ci: Mutex::new(None),
@@ -3598,6 +3616,12 @@ impl ContractHandle {
         *self.0.on_accept.lock().unwrap_or_else(|e| e.into_inner()) = Some(f);
     }
 
+    /// Run `f` for each recorded question, before replying to the agent, and with `None` when
+    /// it is forgotten.
+    pub fn set_on_ask(&self, f: OnAsk) {
+        *self.0.on_ask.lock().unwrap_or_else(|e| e.into_inner()) = Some(f);
+    }
+
     /// Run `f` for each accepted `report_progress`, as it is made (after the
     /// contract's lock is released, so `f` may take its own locks).
     pub fn set_on_progress(&self, f: OnProgress) {
@@ -3662,6 +3686,28 @@ impl ContractHandle {
         self.0.flag.set();
     }
 
+    /// Re-establish a question asked before the controller restarted. An accepted submission
+    /// wins over it.
+    pub fn restore_asked(&self, card: Value) {
+        let mut st = self.0.state.lock().unwrap_or_else(|e| e.into_inner());
+        if st.accepted.is_none() {
+            st.asked = Some(card);
+        }
+    }
+
+    /// Hand the pending question, or its end, to the callback.
+    fn keep_asked(&self, card: Option<&Value>) {
+        if let Some(f) = self
+            .0
+            .on_ask
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .as_ref()
+        {
+            f(card);
+        }
+    }
+
     pub fn flag(&self) -> SubmissionFlag {
         self.0.flag.clone()
     }
@@ -3687,6 +3733,8 @@ impl ContractHandle {
         let mut s = self.0.state.lock().unwrap_or_else(|e| e.into_inner());
         s.asked = None;
         s.suspended_check = None;
+        drop(s);
+        self.keep_asked(None);
     }
 
     /// Is a tool call being answered right now (a `run_check` that is running, say)?
@@ -3882,7 +3930,10 @@ impl ContractHandle {
                     )
                 }
             };
-            st.asked = Some(card.to_json());
+            let card = card.to_json();
+            // Durable before the agent is told, like an accepted submission.
+            self.keep_asked(Some(&card));
+            st.asked = Some(card);
             return ToolReply {
                 ok: true,
                 text: format!(
@@ -4430,6 +4481,12 @@ mod tests {
         assert!(!ok(json!({"kind": "duplicate", "evidence": "same change"})));
         assert!(!ok(json!({"kind": "already_done"})));
         assert!(!ok(json!({"kind": "later", "evidence": "x"})));
+        assert!(ok(
+            json!({"kind": "already_done", "evidence": "x", "fixed_by": "abc1234"})
+        ));
+        assert!(!ok(
+            json!({"kind": "already_done", "evidence": "x", "fixed_by": "HEAD"})
+        ));
         assert!(StepKind::Explore.terminal_tools().contains(&"submit_close"));
         assert!(StepKind::Explore.tools().contains(&"submit_close"));
         assert!(!StepKind::Develop.tools().contains(&"submit_close"));
@@ -5685,6 +5742,39 @@ mod tests {
             c.call("submit_change", &json!({"summary": "s", "head": "0123abc"}))
                 .ok
         );
+    }
+
+    #[test]
+    fn a_question_can_be_persisted_first_and_restored_later() {
+        let kept = Arc::new(Mutex::new(Vec::<Option<Value>>::new()));
+        let c = ContractHandle::new(StepKind::Develop, Box::new(NoChecks));
+        let k = kept.clone();
+        c.set_on_ask(Box::new(move |card| k.lock().unwrap().push(card.cloned())));
+        let r = c.call(
+            "ask",
+            &json!({"ask": "Keep the old name?", "why": "Only the owner knows.", "options": [
+                {"label": "Keep it", "recommended": true}, {"label": "Rename it"}]}),
+        );
+        assert!(r.ok, "{}", r.text);
+        let card = c.state().asked.expect("a card");
+        assert_eq!(*kept.lock().unwrap(), vec![Some(card.clone())]);
+
+        // A new controller starts from what was persisted.
+        let fresh = ContractHandle::new(StepKind::Develop, Box::new(NoChecks));
+        fresh.restore_asked(card.clone());
+        assert_eq!(fresh.state().asked, Some(card.clone()));
+        assert!(!fresh.flag().is_set(), "a question is not a submission");
+
+        // An accepted submission wins over a stored question.
+        let done = ContractHandle::new(StepKind::Develop, Box::new(NoChecks));
+        done.restore_accepted("submit_change", json!({}));
+        done.restore_asked(card);
+        assert_eq!(done.state().asked, None);
+
+        // Resuming the session forgets the question, here and where it was kept.
+        c.clear_pending();
+        assert_eq!(c.state().asked, None);
+        assert_eq!(kept.lock().unwrap().last(), Some(&None));
     }
 
     #[test]

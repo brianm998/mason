@@ -780,6 +780,15 @@ ios = "done"
 android = "todo"
 android_reason = "Not in the first Android phone app (stage 469): the Android module has no screen for it yet"
 
+[feature.health-slow-views]
+description = "A Slow views section on the Health page: the views that took over 2 s to reach a monitor, split into queue, store and build time, with the longest store read, and the last hour's median, 95th percentile and slowest per view kind; hidden while there are none"
+swift = "done"
+compose = "done"
+ios = "done"
+android = "todo"
+android_reason = "Not in the first Android phone app (stage 469): the Android module has no screen for it yet"
+platform_reason = "The Android module has no Health page yet; the desktop monitors and iOS have it"
+
 [feature.health-limits]
 description = "Health shows the CPU reading and the compile limit next to the waits (a compile waits while CPU use is at or above it); the LLM session limit is a resource line"
 swift = "done"
