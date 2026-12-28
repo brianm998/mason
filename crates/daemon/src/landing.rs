@@ -9054,6 +9054,12 @@ impl Runner {
                         )
                     };
                     self.say(&format!("batch #{batch_id}: {note}"));
+                    if red_on_moved {
+                        self.sub_notes
+                            .lock()
+                            .unwrap_or_else(|e| e.into_inner())
+                            .push(note.clone());
+                    }
                     if s.ahead.failed() || matches!(s.ahead.tip(), Tip::Done(None)) {
                         self.link.set_ahead(s.ahead.ahead());
                     }
@@ -9070,8 +9076,10 @@ impl Runner {
                          the base's new commits folded in"
                     );
                     self.say(&format!("batch #{batch_id}: {kept}"));
-                    note.push_str(if note.is_empty() { "" } else { "; " });
-                    note.push_str(&kept);
+                    self.sub_notes
+                        .lock()
+                        .unwrap_or_else(|e| e.into_inner())
+                        .push(kept);
                 }
                 self.set_stack(None);
                 self.link.set_ahead(None);
