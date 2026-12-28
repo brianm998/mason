@@ -15,7 +15,8 @@ use mason_protocol::{CiStatus, ProjectsView, ViewKind};
 use std::sync::Mutex;
 use support::lw::*;
 
-const CFG: &str = "window = \"600s\"\nmax_size = 10\n[[tier]]\nname = \"batch\"\nsuites = [\"alpha\"]\n";
+const CFG: &str =
+    "window = \"600s\"\nmax_size = 10\n[[tier]]\nname = \"batch\"\nsuites = [\"alpha\"]\n";
 const URL: &str = "https://github.com/o/r/actions/runs/";
 const PUSH: &str = "99e4313abcdef0374173abcdef0374173abcdef0";
 const FULL: &str = "a1ad6d7ace0374173abcdef0374173abcdef0374";
@@ -23,7 +24,9 @@ const FULL: &str = "a1ad6d7ace0374173abcdef0374173abcdef0374";
 fn with_ci() -> W {
     world_with(
         CFG,
-        &|_| "[ci]\nkind = \"command\"\ntrigger = \"true\"\nstatus = \"true\"\ncancel = \"true\"\npoll_s = 100000\ntimeout_s = 120\n".to_string(),
+        &|_| {
+            "[ci]\nkind = \"command\"\ntrigger = \"true\"\nstatus = \"true\"\ncancel = \"true\"\npoll_s = 100000\ntimeout_s = 120\n".to_string()
+        },
         &[],
     )
 }
@@ -49,7 +52,11 @@ struct Host {
 fn arun(id: u64, sha: &str, at: u64, conc: Option<&str>, event: &str) -> ActionsRun {
     ActionsRun {
         id,
-        workflow: if event == "push" { "Lint".into() } else { "CI".into() },
+        workflow: if event == "push" {
+            "Lint".into()
+        } else {
+            "CI".into()
+        },
         sha: sha.into(),
         url: format!("{URL}{id}"),
         created_ms: at,
@@ -79,7 +86,12 @@ impl Source for Host {
                 workflow: a.workflow.clone(),
                 path: String::new(),
                 event: a.event.clone(),
-                status: if a.conclusion.is_some() { "completed" } else { "in_progress" }.into(),
+                status: if a.conclusion.is_some() {
+                    "completed"
+                } else {
+                    "in_progress"
+                }
+                .into(),
                 conclusion: a.conclusion.clone(),
                 url: a.url.clone(),
                 id: a.id.to_string(),
@@ -152,7 +164,10 @@ fn a_green_full_run_and_a_green_push_read_green_with_both_commits() {
     );
     assert_eq!(c.state, "green");
     assert_eq!(c.sha, PUSH);
-    assert_eq!((c.full_state.as_str(), c.full_sha.as_str()), ("green", FULL));
+    assert_eq!(
+        (c.full_state.as_str(), c.full_sha.as_str()),
+        ("green", FULL)
+    );
     assert_eq!(c.full_since_ms, 1000);
 }
 
@@ -164,7 +179,13 @@ fn a_running_full_run_shows_the_last_finished_one_beside_it() {
         vec![
             arun(3, FULL, 4000, None, "workflow_dispatch"),
             arun(2, PUSH, 3000, Some("success"), "push"),
-            arun(1, "0000000abcdef0374173abcdef0374173abcdef0", 1000, Some("failure"), "workflow_dispatch"),
+            arun(
+                1,
+                "0000000abcdef0374173abcdef0374173abcdef0",
+                1000,
+                Some("failure"),
+                "workflow_dispatch",
+            ),
         ],
     );
     assert!(c.full_running);
@@ -181,10 +202,19 @@ fn a_full_run_cancelled_by_a_newer_dispatch_is_passed_over() {
         vec![
             arun(3, FULL, 4000, Some("success"), "workflow_dispatch"),
             arun(2, PUSH, 3000, Some("success"), "push"),
-            arun(1, "0000000abcdef0374173abcdef0374173abcdef0", 1000, Some("cancelled"), "workflow_dispatch"),
+            arun(
+                1,
+                "0000000abcdef0374173abcdef0374173abcdef0",
+                1000,
+                Some("cancelled"),
+                "workflow_dispatch",
+            ),
         ],
     );
-    assert_eq!((c.full_state.as_str(), c.full_sha.as_str()), ("green", FULL));
+    assert_eq!(
+        (c.full_state.as_str(), c.full_sha.as_str()),
+        ("green", FULL)
+    );
     assert_eq!(c.state, "green");
     // Only a cancelled run: nothing to show.
     let c = read(

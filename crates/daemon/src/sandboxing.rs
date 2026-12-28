@@ -66,7 +66,10 @@ fn base_policy(
 
     // Without a home directory there are no credential stores to name under it; MASON's own
     // directories and the other checkouts are denied all the same.
-    let home = step.home.clone().unwrap_or_else(|| PathBuf::from("/nonexistent"));
+    let home = step
+        .home
+        .clone()
+        .unwrap_or_else(|| PathBuf::from("/nonexistent"));
     let own = canon(&project.path);
     let others: Vec<PathBuf> = step
         .other_checkouts
@@ -251,7 +254,11 @@ pub fn command_policy(
         .collect();
     // bubblewrap binds only what exists, and these are made by the command: its task folder.
     if p.kind == SandboxKind::Bubblewrap {
-        write.extend(files.iter().filter_map(|f| f.parent().map(Path::to_path_buf)));
+        write.extend(
+            files
+                .iter()
+                .filter_map(|f| f.parent().map(Path::to_path_buf)),
+        );
     } else {
         write.extend(files.iter().cloned());
     }

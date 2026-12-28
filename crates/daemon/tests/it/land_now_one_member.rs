@@ -26,7 +26,8 @@ echo "1..1"
 if [ ! -f {g}/go ]; then echo x > {g}/first; while [ ! -f {g}/go ] && kill -0 {owner} 2>/dev/null; do sleep 0.1; done; fi
 echo "$n" >> {g}/done
 echo "ok 1 - $n"
-"#, owner = std::process::id()
+"#,
+        owner = std::process::id()
     )
 }
 
@@ -65,7 +66,10 @@ fn land_now_on_one_member_lands_it_alone_and_the_rest_keep_verifying() {
         .as_str()
         .unwrap_or_default()
         .to_string();
-    assert!(note.contains("lands alone") && note.contains("--batch"), "{note}");
+    assert!(
+        note.contains("lands alone") && note.contains("--batch"),
+        "{note}"
+    );
     std::fs::write(gate.path().join("go"), "").unwrap();
     wait_for("the marked task to land", 180, || w.landed(one));
     // The rest wait for the window as a smaller group: close it, as the owner would.
@@ -94,22 +98,24 @@ fn land_now_on_one_member_lands_it_alone_and_the_rest_keep_verifying() {
             .contains("integration"),
         "the rest ran the suite"
     );
-    assert!(!owed(&w, two), "the member that kept verifying owes nothing");
+    assert!(
+        !owed(&w, two),
+        "the member that kept verifying owes nothing"
+    );
 }
 
 #[test]
 fn land_now_batch_still_skips_the_suites_for_every_member() {
     let gate = tempfile::tempdir().unwrap();
     let (w, one, two) = two_in_a_batch(gate.path());
-    let id = w
-        .d
-        .store
-        .batches(Some("scratch"), 20)
-        .unwrap()
-        .into_iter()
-        .find(|b| b.finished_at.is_none())
-        .expect("a running batch")
-        .id;
+    let id =
+        w.d.store
+            .batches(Some("scratch"), 20)
+            .unwrap()
+            .into_iter()
+            .find(|b| b.finished_at.is_none())
+            .expect("a running batch")
+            .id;
     press(&w, &format!("/batches/{id}/land-now"));
     // The suite must be stopped, not finished: release it only once the stop has reached it.
     wait_for("Land now to stop the held suite", 180, || {
@@ -117,17 +123,16 @@ fn land_now_batch_still_skips_the_suites_for_every_member() {
     });
     std::fs::write(gate.path().join("go"), "").unwrap();
     wait_for("both to land", 180, || w.landed(one) && w.landed(two));
-    let landed_together = w
-        .d
-        .store
-        .batches(Some("scratch"), 20)
-        .unwrap()
-        .iter()
-        .any(|b| {
-            b.phase == "landed"
-                && b.tasks.split(',').any(|x| x == one.0.to_string())
-                && b.tasks.split(',').any(|x| x == two.0.to_string())
-        });
+    let landed_together =
+        w.d.store
+            .batches(Some("scratch"), 20)
+            .unwrap()
+            .iter()
+            .any(|b| {
+                b.phase == "landed"
+                    && b.tasks.split(',').any(|x| x == one.0.to_string())
+                    && b.tasks.split(',').any(|x| x == two.0.to_string())
+            });
     assert!(landed_together, "one batch landed both");
     assert!(
         owed(&w, one) && owed(&w, two),

@@ -22,10 +22,16 @@ fn number_finds_the_live_key_before_the_folder_moves() {
         json!({"key": "live-9-9", "task": 77, "started_ms": 1}).to_string(),
     )
     .unwrap();
-    let n = d.store.add_diagnosis(77, "none", "{}", "none", 5, 0).unwrap();
+    let n = d
+        .store
+        .add_diagnosis(77, "none", "{}", "none", 5, 0)
+        .unwrap();
     let at = diagview::locate(&d, &n.to_string()).unwrap();
     assert_eq!(at.key.as_deref(), Some("live-9-9"));
     // Another task's diagnosis does not borrow it.
-    let m = d.store.add_diagnosis(78, "none", "{}", "none", 6, 0).unwrap();
+    let m = d
+        .store
+        .add_diagnosis(78, "none", "{}", "none", 6, 0)
+        .unwrap();
     assert_eq!(diagview::locate(&d, &m.to_string()).unwrap().key, None);
 }

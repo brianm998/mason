@@ -7,7 +7,8 @@
 //! The old daemon keeps what it sees while it drains in a [`Pending`] (the checks and suites it
 //! waited for, those held at the door and for how long, what it abandoned) and writes the row
 //! just before the exec ([`exec`]). The new daemon marks the row served ([`served`], or adds a
-//! `crash` row for a restart nobody planned), and for [`WINDOW_MS`] after that adds what it
+//! `stopped` row after a stop on purpose and a `crash` row for a restart nobody asked for), and
+//! for [`WINDOW_MS`] after that adds what it
 //! sees to the latest row ([`record`]): agent runs recovered and how long their contract socket
 //! was down, `run_check` calls answered as replays or as new calls that folded the base, agent
 //! tool calls that found the controller away, landing batches reopened or abandoned, and step
@@ -70,7 +71,7 @@ pub struct Cost {
     pub hit_cap: bool,
     /// The owner chose "Update now" while it waited.
     pub owner_now: bool,
-    /// When the old daemon exec'd (0 for a crash).
+    /// When the old daemon exec'd (0 for a crash or a stop).
     pub exec_ms: u64,
     /// Checks, suites and batches the drain waited for (by name, once each).
     pub waited: Vec<String>,
@@ -550,8 +551,9 @@ pub fn exec_at(store: &Store, p: Pending, from: &str, to: &str, now: u64) -> Opt
 // ---- the new daemon: what it sees after it serves --------------------------------------
 
 /// The new daemon starts serving. `previous` is the kind of the health row before this
-/// start: a `planned` one means a takeover wrote the row to complete; anything else but no
-/// row at all is a crash restart, which has no drain to show.
+/// start: a `planned` one means a takeover wrote the row to complete; a `stopped` one means the
+/// last daemon was told to stop; anything else but no row at all is a crash restart. Neither of
+/// the last two has a drain to show.
 pub fn served(d: &Daemon, previous: Option<&str>) {
     let to = d.cfg.runtime_sha.clone().unwrap_or_default();
     served_at(&d.store, &to, previous, now_ms());
@@ -570,12 +572,17 @@ pub fn served_at(store: &Store, to: &str, previous: Option<&str>, now: u64) {
                 let _ = store.update_takeover(r.id, now, &r.body);
             }
         }
-        Some(_) => {
+        Some(before) => {
+            let kind = if before == "stopped" {
+                "stopped"
+            } else {
+                "crash"
+            };
             let _ = store.add_takeover(
                 now,
                 "",
                 to,
-                "crash",
+                kind,
                 now,
                 &Cost::default().to_json().to_string(),
             );
@@ -723,30 +730,41 @@ mod tests {
     fn expected_downtime_is_the_median_of_recent_takeovers() {
         // Twelve takeovers: the two oldest (huge) fall outside the last ten.
         let mut rows = vec![served_row(1, 1, 200_000), served_row(2, 2, 200_000)];
-        for (i, t) in [12_000u64, 14_000, 16_000, 18_000, 20_000, 22_000, 24_000, 26_000, 28_000, 31_000]
-            .iter()
-            .enumerate()
+        for (i, t) in [
+            12_000u64, 14_000, 16_000, 18_000, 20_000, 22_000, 24_000, 26_000, 28_000, 31_000,
+        ]
+        .iter()
+        .enumerate()
         {
             rows.push(served_row(10 + i as u64, 1_000 + i as u64, *t));
         }
         // Sorted: 12..31 s; the sixth (index 5) is 22 s, rounded up to 25 s.
         assert_eq!(expected_downtime_ms(&rows), 25_000);
         // A takeover not served yet does not count.
-        rows.push(TakeoverRow { served_ms: 0, ..served_row(99, 99_999, 0) });
+        rows.push(TakeoverRow {
+            served_ms: 0,
+            ..served_row(99, 99_999, 0)
+        });
         assert_eq!(expected_downtime_ms(&rows), 25_000);
     }
 
     #[test]
     fn expected_downtime_defaults_with_no_history() {
         assert_eq!(expected_downtime_ms(&[]), 30_000);
-        let unserved = TakeoverRow { served_ms: 0, ..served_row(1, 5, 0) };
+        let unserved = TakeoverRow {
+            served_ms: 0,
+            ..served_row(1, 5, 0)
+        };
         assert_eq!(expected_downtime_ms(&[unserved]), 30_000);
     }
 
     #[test]
     fn expected_downtime_is_clamped() {
         assert_eq!(expected_downtime_ms(&[served_row(1, 0, 1_000)]), 10_000);
-        assert_eq!(expected_downtime_ms(&[served_row(1, 0, 3_600_000)]), 300_000);
+        assert_eq!(
+            expected_downtime_ms(&[served_row(1, 0, 3_600_000)]),
+            300_000
+        );
     }
 
     #[test]
@@ -841,6 +859,14 @@ mod tests {
         served_at(&s, "c", Some("start"), 2);
         let r = s.takeovers(5).unwrap().remove(0);
         assert_eq!((r.kind.as_str(), r.served_ms), ("crash", 2));
+    }
+
+    #[test]
+    fn a_start_after_a_clean_stop_is_not_a_crash_row() {
+        let (_d, s) = store();
+        served_at(&s, "c", Some("stopped"), 2);
+        let r = s.takeovers(5).unwrap().remove(0);
+        assert_eq!((r.kind.as_str(), r.served_ms), ("stopped", 2));
     }
 
     #[test]

@@ -144,7 +144,10 @@ fn an_own_test_that_passes_every_further_rerun_is_flaky_and_recorded_as_own() {
 /// in it counts the runs, this one included, and each run logs what it was asked for. The change
 /// adds `u.txt` and `scripts/exit/<id>.sh` for each of `added`; `s90` is older. Only `s91` is the
 /// task's reserved number, so a world that is to land adds no other.
-fn exit_world(added: &[&str], runner: &str) -> (Scratch, Arc<mason_daemon::Daemon>, TaskId, PathBuf) {
+fn exit_world(
+    added: &[&str],
+    runner: &str,
+) -> (Scratch, Arc<mason_daemon::Daemon>, TaskId, PathBuf) {
     let scripts: String = added
         .iter()
         .map(|id| format!("echo x > scripts/exit/{id}.sh && "))
@@ -160,10 +163,9 @@ fn exit_world(added: &[&str], runner: &str) -> (Scratch, Arc<mason_daemon::Daemo
         "#!/bin/sh\necho \"asked $MASON_EXIT_ONLY\" >> '{0}'\nn=$(wc -l < '{0}' | tr -d ' ')\n{runner}",
         runs.display(),
     );
-    let def = def("unused").replace("[suite.checks]", "[suite.exit]").replace(
-        "suites = [\"checks\"]",
-        "suites = [\"exit\"]",
-    );
+    let def = def("unused")
+        .replace("[suite.checks]", "[suite.exit]")
+        .replace("suites = [\"checks\"]", "suites = [\"exit\"]");
     let def = def
         .replace(
             "command = \"sh checks.sh\"\nrerun = \"unused\"\nparser = \"tap\"",
@@ -200,9 +202,10 @@ const UNRUN: &str = "echo 'FAIL s90 (not run: out of time; run the check again t
 
 #[test]
 fn a_script_that_first_runs_in_the_rerun_and_passes_is_not_run_again() {
-    let (_s, d, t, runs) = exit_world(&["s91"], &format!(
-        "echo 'PASS s91'\nif [ $n = 1 ]; then {UNRUN}; exit 1; fi\necho 'PASS s90'\n"
-    ));
+    let (_s, d, t, runs) = exit_world(
+        &["s91"],
+        &format!("echo 'PASS s91'\nif [ $n = 1 ]; then {UNRUN}; exit 1; fi\necho 'PASS s90'\n"),
+    );
     wait_state(&d, t, State::Landed, 120);
     assert_eq!(count(&runs), 2);
     assert!(d.store.flaky_since(0).unwrap().is_empty());
@@ -212,10 +215,13 @@ fn a_script_that_first_runs_in_the_rerun_and_passes_is_not_run_again() {
 #[test]
 fn a_script_that_first_runs_in_the_rerun_and_fails_is_red() {
     // At the base, where `u.txt` is absent, it passes.
-    let (_s, d, t, _runs) = exit_world(&["s91"], &format!(
-        "echo 'PASS s91'\nif [ ! -f u.txt ]; then echo 'PASS s90'; exit 0; fi\n\
+    let (_s, d, t, _runs) = exit_world(
+        &["s91"],
+        &format!(
+            "echo 'PASS s91'\nif [ ! -f u.txt ]; then echo 'PASS s90'; exit 0; fi\n\
          case \"$MASON_EXIT_ONLY\" in *s90*) echo 'FAIL s90';; *) {UNRUN};; esac\nexit 1\n"
-    ));
+        ),
+    );
     wait_for("the red to go back to development", 120, || {
         sent_back(&d, t)
     });
@@ -274,7 +280,10 @@ fn a_base_rerun_that_never_finishes_fails_the_step_outside_the_code() {
         !recoveries().is_empty()
     });
     let decided = recoveries();
-    assert!(decided.iter().all(|r| r.decision == "waiting"), "{decided:?}");
+    assert!(
+        decided.iter().all(|r| r.decision == "waiting"),
+        "{decided:?}"
+    );
     let task = task_of(&d, t);
     assert_eq!(task.failure_class, Some(FailClass::Outside), "{task:?}");
     let why = task.failure.clone().unwrap_or_default();

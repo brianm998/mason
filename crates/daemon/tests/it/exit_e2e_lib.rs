@@ -67,7 +67,11 @@ fn e2e_build_runs_cargo_once_for_the_same_tree() {
         .status()
         .unwrap();
     let out = bash(&repo, Some(&bin), "e2e_build\ne2e_build\n");
-    assert!(out.status.success(), "{}", String::from_utf8_lossy(&out.stderr));
+    assert!(
+        out.status.success(),
+        "{}",
+        String::from_utf8_lossy(&out.stderr)
+    );
     let calls = std::fs::read_to_string(&count).unwrap();
     assert_eq!(calls.lines().count(), 1, "{calls}");
     assert!(calls.contains("--workspace --bins"), "{calls}");
@@ -124,7 +128,10 @@ fn daemon_wait_gives_up_with_the_last_error_and_the_log() {
     let ask = "ask() { echo 'from the command' >&2; return 1; }";
     // A live process and a limit already passed, then a process that is gone.
     for (body, why) in [
-        ("E2E_DAEMON_WAIT_S=0; daemon_wait $$ log ask", "gave up after 0s"),
+        (
+            "E2E_DAEMON_WAIT_S=0; daemon_wait $$ log ask",
+            "gave up after 0s",
+        ),
         ("true & p=$!; wait $p; daemon_wait $p log ask", "exited"),
     ] {
         let out = bash(dir.path(), None, &format!("{ask}\n{body}\n"));
@@ -145,7 +152,11 @@ fn wait_for_returns_when_the_file_appears() {
         f = file.display()
     );
     let out = bash(dir.path(), None, &body);
-    assert!(out.status.success(), "{}", String::from_utf8_lossy(&out.stderr));
+    assert!(
+        out.status.success(),
+        "{}",
+        String::from_utf8_lossy(&out.stderr)
+    );
     assert!(file.exists());
 }
 
@@ -177,7 +188,11 @@ fn e2e_root_stays_short_under_a_long_tmpdir() {
     let long = format!("/x/{}", "y".repeat(147));
     let body = format!("TMPDIR={long}\ne2e_root t\nprintf '%s' \"$E2E_ROOT\"\n");
     let out = bash(dir.path(), None, &body);
-    assert!(out.status.success(), "{}", String::from_utf8_lossy(&out.stderr));
+    assert!(
+        out.status.success(),
+        "{}",
+        String::from_utf8_lossy(&out.stderr)
+    );
     let root = String::from_utf8(out.stdout).unwrap();
     assert!(root.starts_with("/tmp/mason-t."), "{root}");
     assert!(root.len() <= 60, "{root}");

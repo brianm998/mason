@@ -105,7 +105,10 @@ fn history(d: &Daemon) {
 
 /// A live batch in its suites step since `entered`, with lint and the build floor behind it.
 fn live_batch(d: &Daemon, entered: u64) -> mason_store::BatchRow {
-    let id = d.store.add_batch("scratch", "2", entered - 20 * MIN).unwrap();
+    let id = d
+        .store
+        .add_batch("scratch", "2", entered - 20 * MIN)
+        .unwrap();
     for step in ["forming", "lint", "build"] {
         d.store
             .add_batch_step(id, step, 1, entered - 20 * MIN)
@@ -181,13 +184,20 @@ fn the_landing_view_gives_a_green_finish_and_a_red_round_cost() {
     };
     let est = landing_eta::for_batch(&d, &red, &entries, &running, now).expect("estimate");
     assert_eq!(est.green_ms, Some((20 + 10 + 54) * MIN));
-    assert!(est.text.contains("if the next round is green"), "{}", est.text);
+    assert!(
+        est.text.contains("if the next round is green"),
+        "{}",
+        est.text
+    );
     // A finished batch has none.
     let done = mason_store::BatchRow {
         finished_at: Some(now),
         ..b.clone()
     };
-    assert_eq!(landing_eta::for_batch(&d, &done, &entries, &running, now), None);
+    assert_eq!(
+        landing_eta::for_batch(&d, &done, &entries, &running, now),
+        None
+    );
 
     // The same fields on /landing, the line `mason landing` prints from.
     let port = serve(&d);

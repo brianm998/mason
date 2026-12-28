@@ -32,13 +32,22 @@ fn the_spdx_and_dco_checks_reject_bad_samples_and_accept_good() {
         std::fs::write(&p, s).unwrap();
         p
     };
-    let good = w("good.rs", "// SPDX-License-Identifier: GPL-3.0-or-later\nfn main() {}\n");
+    let good = w(
+        "good.rs",
+        "// SPDX-License-Identifier: GPL-3.0-or-later\nfn main() {}\n",
+    );
     let bad = w("bad.rs", "fn main() {}\n");
     assert!(passes("scripts/check-spdx.sh", &[&good]));
     assert!(!passes("scripts/check-spdx.sh", &[&bad]));
 
     let good = w("good.msg", "x\n\nSigned-off-by: A B <a@example.com>\n");
     let bad = w("bad.msg", "x\n\nno sign off here\n");
-    assert!(passes("scripts/check-dco.sh", &[Path::new("--message"), &good]));
-    assert!(!passes("scripts/check-dco.sh", &[Path::new("--message"), &bad]));
+    assert!(passes(
+        "scripts/check-dco.sh",
+        &[Path::new("--message"), &good]
+    ));
+    assert!(!passes(
+        "scripts/check-dco.sh",
+        &[Path::new("--message"), &bad]
+    ));
 }

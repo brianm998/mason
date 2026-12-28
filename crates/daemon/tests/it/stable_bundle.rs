@@ -10,9 +10,9 @@
 
 use mason_daemon::config::DaemonConfig;
 use mason_daemon::stable_app;
-use mason_daemon::update::Runtimes;
 #[cfg(target_os = "macos")]
 use mason_daemon::update::sign_installed;
+use mason_daemon::update::Runtimes;
 #[cfg(target_os = "macos")]
 use std::path::{Path, PathBuf};
 #[cfg(target_os = "macos")]
@@ -158,12 +158,19 @@ fn two_takeovers_run_masond_from_the_same_stable_bundle_path() {
         let staged = stable_app::stage(&cfg, &rt, sha);
         assert!(staged.is_none(), "a bundle was staged for {sha} off macOS");
         let exe = stable_app::executable(staged.as_ref(), &rt, sha);
-        assert_eq!(exe, rt.masond(sha), "off macOS {sha} runs from its runtime directory");
+        assert_eq!(
+            exe,
+            rt.masond(sha),
+            "off macOS {sha} runs from its runtime directory"
+        );
         assert_eq!(
             stable_app::executable(None, &rt, sha),
             exe,
             "the path for {sha} changes between takeovers"
         );
     }
-    assert!(!apps.exists(), "something was written under app_dir off macOS");
+    assert!(
+        !apps.exists(),
+        "something was written under app_dir off macOS"
+    );
 }

@@ -332,7 +332,6 @@ impl Tracker {
         }
         (s.changed_ms, s.wait_since_ms)
     }
-
 }
 
 /// A hash of what shows progress: the figure, the detail and the run lines. Nothing that
@@ -525,14 +524,19 @@ pub fn sweep(d: &crate::daemon::Daemon, judged: &[(String, u64, Option<Verdict>)
         };
         let key = format!("{ALERT}:b{batch}");
         let covered = d.landing.alert_raised(*pid, &format!("ci-stuck:b{batch}"))
-            || d.landing.alert_raised(*pid, &format!("ci-stuck-outside:b{batch}"));
+            || d.landing
+                .alert_raised(*pid, &format!("ci-stuck-outside:b{batch}"));
         let stuck = verdict
             .as_ref()
             .filter(|v| v.severity == "stuck" && !v.stuck_step.is_empty());
         let mut w = RAISED.lock().unwrap_or_else(|e| e.into_inner());
         let at = w.iter().position(|(k, _)| *k == (key_of(d, *batch), pid.0));
         let raised = at.map(|i| w[i].1.clone());
-        match act(stuck.map(|v| v.stuck_step.as_str()), raised.as_deref(), covered) {
+        match act(
+            stuck.map(|v| v.stuck_step.as_str()),
+            raised.as_deref(),
+            covered,
+        ) {
             Act::Raise => {
                 let v = stuck.expect("raise needs a stuck verdict");
                 let text = alert_text(project, *batch, v);
@@ -751,7 +755,9 @@ mod tests {
         assert!(judge(&at(Some(4 * MIN), 9 * MIN)).is_none());
         let v = judge(&at(Some(4 * MIN), 52 * MIN)).expect("stuck");
         assert!(
-            v.reason.starts_with("stuck in merging: resolving conflicts in #123 for 52 min (usually 4 min)"),
+            v.reason.starts_with(
+                "stuck in merging: resolving conflicts in #123 for 52 min (usually 4 min)"
+            ),
             "{}",
             v.reason
         );
@@ -779,7 +785,11 @@ mod tests {
         let v = judge(&f(31 * MIN)).expect("warn");
         assert_eq!(v.severity, "warn");
         assert!(v.stuck_step.is_empty());
-        assert!(v.reason.contains("waiting for a node (marmot busy)"), "{}", v.reason);
+        assert!(
+            v.reason.contains("waiting for a node (marmot busy)"),
+            "{}",
+            v.reason
+        );
         assert!(v.reason.contains("since"), "{}", v.reason);
         // However long, it is never stuck.
         assert_eq!(judge(&f(24 * 60 * MIN)).unwrap().severity, "warn");
@@ -816,7 +826,10 @@ mod tests {
         let v = judge(&f(Some((41, Some("suites".into()))))).expect("stuck");
         assert_eq!(v.severity, "stuck");
         assert_eq!(v.stuck_step, "waiting_ahead");
-        assert_eq!(v.reason, "waiting behind batch #41, which is stuck in suites");
+        assert_eq!(
+            v.reason,
+            "waiting behind batch #41, which is stuck in suites"
+        );
         // Behind a batch that is fine, however long: nothing to say.
         assert!(judge(&f(Some((41, None)))).is_none());
         let mut g = f(Some((41, Some("ci".into()))));
@@ -862,10 +875,7 @@ mod tests {
             with_batch_ahead("behind 1 batch".into(), Some(ahead.clone())),
             ahead
         );
-        assert_eq!(
-            with_batch_ahead("frozen".into(), Some(ahead)),
-            "frozen"
-        );
+        assert_eq!(with_batch_ahead("frozen".into(), Some(ahead)), "frozen");
         assert_eq!(
             with_batch_ahead("behind 2 batches".into(), None),
             "behind 2 batches"
@@ -875,8 +885,14 @@ mod tests {
     #[test]
     fn a_new_step_starts_the_clock_again() {
         let mut t = Tracker::default();
-        assert_eq!(t.observe((0, 3), "merging", 1, 1, false, 5 * MIN).0, 5 * MIN);
-        assert_eq!(t.observe((0, 3), "merging", 1, 1, false, 9 * MIN).0, 5 * MIN);
+        assert_eq!(
+            t.observe((0, 3), "merging", 1, 1, false, 5 * MIN).0,
+            5 * MIN
+        );
+        assert_eq!(
+            t.observe((0, 3), "merging", 1, 1, false, 9 * MIN).0,
+            5 * MIN
+        );
         assert_eq!(t.observe((0, 3), "lint", 1, 1, false, 9 * MIN).0, 9 * MIN);
         // The same step in another round is a new entry too.
         assert_eq!(t.observe((0, 3), "lint", 2, 1, false, 21 * MIN).0, 21 * MIN);

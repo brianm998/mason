@@ -86,7 +86,10 @@ pub fn sweep(d: &Arc<Daemon>) -> usize {
                 task.0,
                 &room.nid,
                 &room.name,
-                &format!("a request waited {} s for GitHub units and the node had room", waited / 1000),
+                &format!(
+                    "a request waited {} s for GitHub units and the node had room",
+                    waited / 1000
+                ),
             );
         }
         tracing::info!(task = ?t.task, suite = %t.suite.name, node = %room.name, "{}", place.text());

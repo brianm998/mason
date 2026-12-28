@@ -30,7 +30,10 @@ fn every_file_in_tests_it_is_a_module_of_the_it_binary() {
         .map(|s| s.to_string())
         .collect();
     assert_eq!(generated.len(), mason_it_modules::MODULES.len());
-    assert_eq!(generated, files, "the generated list and the directory differ");
+    assert_eq!(
+        generated, files,
+        "the generated list and the directory differ"
+    );
     let out = std::process::Command::new(std::env::current_exe().unwrap())
         .args(["--list", "--format", "terse"])
         .output()
@@ -50,7 +53,10 @@ fn every_file_in_tests_it_is_a_module_of_the_it_binary() {
         .map(String::from)
         .collect();
     let unexpected: Vec<_> = listed.difference(&files).collect();
-    assert!(unexpected.is_empty(), "unexpected test modules: {unexpected:?}");
+    assert!(
+        unexpected.is_empty(),
+        "unexpected test modules: {unexpected:?}"
+    );
     for name in MACOS_ONLY {
         let text = std::fs::read_to_string(dir.join(format!("{name}.rs"))).unwrap();
         assert!(
@@ -65,7 +71,10 @@ fn every_file_in_tests_it_is_a_module_of_the_it_binary() {
         if !cfg!(target_os = "macos") {
             missing.retain(|m| !MACOS_ONLY.contains(&m.as_str()));
         }
-        assert!(missing.is_empty(), "missing compiled test modules: {missing:?}");
+        assert!(
+            missing.is_empty(),
+            "missing compiled test modules: {missing:?}"
+        );
     }
 }
 

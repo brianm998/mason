@@ -334,7 +334,8 @@ impl Daemon {
         })?;
         // A test world's store is thrown away with it; no production build reads either setting.
         if crate::testcfg::ENABLED
-            && (cfg.relaxed_store_sync || crate::testcfg::get("store_sync").as_deref() == Some("off"))
+            && (cfg.relaxed_store_sync
+                || crate::testcfg::get("store_sync").as_deref() == Some("off"))
         {
             store.relax_durability().map_err(|e| e.to_string())?;
         }
@@ -2184,12 +2185,21 @@ impl Daemon {
     /// count of the project's `run_check` and test-suite requests that wait, and the limit.
     /// Tasks already admitted are not asked; an urgent one is never held.
     pub fn check_hold(&self, w: &mason_engine::World, t: &Task) -> Option<(usize, u32)> {
+        self.check_hold_with(w, t, self)
+    }
+
+    /// [`Self::check_hold`], asking `reads` for the class limit.
+    pub(crate) fn check_hold_with(
+        &self,
+        w: &mason_engine::World,
+        t: &Task,
+        reads: &dyn crate::rowreads::RowReads,
+    ) -> Option<(usize, u32)> {
         if t.priority == Priority::Urgent || crate::redfix::is_red_fix(t) {
             return None;
         }
         let def = self.current_def(t.project);
-        let suite_slots = self
-            .broker
+        let suite_slots = reads
             .limit("test-suite")
             .or_else(|| def.resources.get("test-suite").copied())
             .unwrap_or(1);

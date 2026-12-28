@@ -43,16 +43,29 @@ fn abandon_fixing(w: &support::lw::W, pidfile: &std::path::Path) -> (u64, TaskId
                 .uri(format!("/batches/{id}/abandon"))
                 .header("content-type", "application/json")
                 .header("x-mason-as", d.cfg.owner_names[0].clone())
-                .body(axum::body::Body::from(json!({"reason": "stop the repair"}).to_string()))
+                .body(axum::body::Body::from(
+                    json!({"reason": "stop the repair"}).to_string(),
+                ))
                 .unwrap();
-            let resp = mason_daemon::http::api_router(d).oneshot(req).await.unwrap();
+            let resp = mason_daemon::http::api_router(d)
+                .oneshot(req)
+                .await
+                .unwrap();
             let status = resp.status().as_u16();
-            let bytes = axum::body::to_bytes(resp.into_body(), 1 << 20).await.unwrap();
-            (status, serde_json::from_slice::<Value>(&bytes).unwrap_or_default())
+            let bytes = axum::body::to_bytes(resp.into_body(), 1 << 20)
+                .await
+                .unwrap();
+            (
+                status,
+                serde_json::from_slice::<Value>(&bytes).unwrap_or_default(),
+            )
         });
     assert_eq!(code, 200, "{body}");
     assert_eq!(body["phase"], "fixing", "{body}");
-    assert!(body["note"].as_str().unwrap().contains("repair session"), "{body}");
+    assert!(
+        body["note"].as_str().unwrap().contains("repair session"),
+        "{body}"
+    );
     (id, a, b, pid)
 }
 
@@ -114,7 +127,10 @@ fn a_stopped_repair_is_recorded_as_stopped_not_still_red() {
     assert_eq!(rows.len(), 1, "{rows:?}");
     assert_eq!(rows[0]["outcome"], "stopped");
     assert!(
-        rows[0]["detail"].as_str().unwrap().contains("abandoned by the owner: stop the repair"),
+        rows[0]["detail"]
+            .as_str()
+            .unwrap()
+            .contains("abandoned by the owner: stop the repair"),
         "{rows:?}"
     );
 }

@@ -6,6 +6,7 @@
 //! its `allowed_actions`, its "why waiting" text and its progress.
 
 use crate::daemon::{now_ms, Daemon};
+use crate::rowreads::RowReads;
 use mason_adapter_api::card;
 use mason_core::landing_step::{self, place, steps_view, StepId};
 use mason_core::owner_action::OWNER_ACTION_WAIT;
@@ -13,6 +14,7 @@ use mason_core::*;
 use mason_engine::World;
 use mason_protocol::*;
 use mason_store::state_name;
+use std::borrow::Cow;
 
 /// The sections of the sidebar, in order. Needs-you comes first and is not a
 /// state of its own: it is `needs_attention`.
@@ -126,8 +128,6 @@ pub struct Ctx<'a> {
     run_on: std::collections::HashMap<u64, String>,
     /// Developing tasks whose last check failed only tests that are red on develop (#1023).
     red_held: std::collections::BTreeMap<u64, crate::redwatch::Held>,
-    /// The unfinished landing batches, read once when a landing task's row first needs them.
-    live_batches: std::sync::OnceLock<Vec<mason_store::BatchRow>>,
     /// Per-build bulk reads that stand in for one store query per row. Each is read once, on the
     /// first row that needs it; `per_row` turns them off and every row asks the store itself.
     bulk: Bulk,
@@ -147,6 +147,20 @@ struct Bulk {
     proposals: std::sync::OnceLock<std::collections::HashMap<u64, mason_store::ProposalRow>>,
     /// Every self-hold by task.
     holds: std::sync::OnceLock<std::collections::HashMap<u64, mason_store::HoldRow>>,
+    /// The pauses in force.
+    pauses: std::sync::OnceLock<Vec<mason_store::PauseRow>>,
+    /// The known-red ledger.
+    ledger: std::sync::OnceLock<Vec<mason_store::LedgerRow>>,
+    /// Every project's freeze.
+    freezes: std::sync::OnceLock<Vec<mason_store::FreezeRow>>,
+    /// The newest 200 batches of all projects.
+    batches: std::sync::OnceLock<Vec<mason_store::BatchRow>>,
+    /// The limits of the classes a row can ask for, taken under one broker lock.
+    limits: std::sync::OnceLock<std::collections::BTreeMap<String, u32>>,
+    /// The newest launch of the current run of each task in a step, by run.
+    launches: std::sync::OnceLock<std::collections::HashMap<u64, mason_store::LaunchRow>>,
+    /// The overrides of each task in a step.
+    task_overrides: std::sync::OnceLock<std::collections::HashMap<u64, Vec<(String, String)>>>,
     /// The newest step run of each task.
     latest_run: std::sync::OnceLock<std::collections::HashMap<TaskId, u64>>,
     /// Each project's tracker rows and deps, by project id.
@@ -351,6 +365,72 @@ pub(crate) fn owner_action_open(d: &Daemon, w: &World, t: &Task) -> Option<Owner
     (done < total).then_some((done, total, rows))
 }
 
+impl RowReads for Ctx<'_> {
+    fn limit(&self, class: &str) -> Option<u32> {
+        if self.bulk.off {
+            return self.d.broker.limit(class);
+        }
+        self.bulk
+            .limits
+            .get_or_init(|| {
+                // What a row asks for: the check queue's class and the classes waited for.
+                let mut names: std::collections::BTreeSet<String> =
+                    self.w.waits.values().map(|x| x.class_name()).collect();
+                names.insert("test-suite".into());
+                self.d.broker.limits(names.iter().map(String::as_str))
+            })
+            .get(class)
+            .copied()
+    }
+
+    fn freeze_fix(&self, w: &World, t: &Task) -> bool {
+        crate::attention::is_freeze_fix_in(self.d, w, t, now_ms(), &self.ledger(), &self.freezes())
+    }
+
+    fn paused(&self, project: &str, what: crate::attention::What) -> Option<mason_store::PauseRow> {
+        crate::attention::paused_in(&self.pauses(), project, what).cloned()
+    }
+
+    fn last_launch(&self, run: u64) -> Option<mason_store::LaunchRow> {
+        if self.bulk.off {
+            return self.d.last_launch(run);
+        }
+        self.bulk
+            .launches
+            .get_or_init(|| {
+                let runs: Vec<u64> = self
+                    .step_tasks()
+                    .filter_map(|t| crate::launchview::step_run(self.w, t))
+                    .collect();
+                // In run then launch order, so the last write of a run is its newest launch.
+                self.d
+                    .store
+                    .launches_of_runs(&runs)
+                    .unwrap_or_default()
+                    .into_iter()
+                    .map(|l| (l.run, l))
+                    .collect()
+            })
+            .get(&run)
+            .cloned()
+    }
+
+    fn task_overrides(&self, task: u64) -> Vec<(String, String)> {
+        if self.bulk.off {
+            return RowReads::task_overrides(self.d, task);
+        }
+        self.bulk
+            .task_overrides
+            .get_or_init(|| {
+                let tasks: Vec<u64> = self.step_tasks().map(|t| t.id.0).collect();
+                self.d.store.task_overrides_of(&tasks).unwrap_or_default()
+            })
+            .get(&task)
+            .cloned()
+            .unwrap_or_default()
+    }
+}
+
 impl<'a> Ctx<'a> {
     /// The same views as of `now` (a test drives the clock through this).
     pub fn at(mut self, now: u64) -> Ctx<'a> {
@@ -377,7 +457,6 @@ impl<'a> Ctx<'a> {
             w,
             now,
             red_held: crate::redwatch::held(d, w, now),
-            live_batches: std::sync::OnceLock::new(),
             bulk: Bulk::default(),
             issues,
             owner_sessions: d.store.open_owner_sessions().unwrap_or_default(),
@@ -419,6 +498,53 @@ impl<'a> Ctx<'a> {
     pub fn per_row(mut self) -> Self {
         self.bulk.off = true;
         self
+    }
+
+    /// The pauses in force, `store.pauses`.
+    fn pauses(&self) -> Cow<'_, [mason_store::PauseRow]> {
+        self.once(&self.bulk.pauses, || {
+            self.d.store.pauses(now_ms()).unwrap_or_default()
+        })
+    }
+
+    /// `store.ledger()`.
+    fn ledger(&self) -> Cow<'_, [mason_store::LedgerRow]> {
+        self.once(&self.bulk.ledger, || {
+            self.d.store.ledger().unwrap_or_default()
+        })
+    }
+
+    /// `store.freezes()`.
+    fn freezes(&self) -> Cow<'_, [mason_store::FreezeRow]> {
+        self.once(&self.bulk.freezes, || {
+            self.d.store.freezes().unwrap_or_default()
+        })
+    }
+
+    /// The newest 200 batches, newest first.
+    fn batches(&self) -> Cow<'_, [mason_store::BatchRow]> {
+        self.once(&self.bulk.batches, || {
+            self.d.store.batches(None, 200).unwrap_or_default()
+        })
+    }
+
+    /// The rows `read` gives, kept in `cell` for the rest of the build; read every time when
+    /// the bulk reads are off.
+    fn once<'s, T: Clone>(
+        &'s self,
+        cell: &'s std::sync::OnceLock<Vec<T>>,
+        read: impl FnOnce() -> Vec<T>,
+    ) -> Cow<'s, [T]> {
+        if self.bulk.off {
+            Cow::Owned(read())
+        } else {
+            Cow::Borrowed(cell.get_or_init(read))
+        }
+    }
+
+    /// The tasks in a step: the ones whose rows show a launch.
+    fn step_tasks(&self) -> impl Iterator<Item = &Task> {
+        self.w.tasks.values().filter(|t| t.state.is_step())
     }
 
     /// `store.diagnoses(Some(task))`.
@@ -775,9 +901,18 @@ impl<'a> Ctx<'a> {
         if let Some(h) = self.pending_hold(t) {
             let review = self.review_view(t, &h);
             let (kind, ask) = match review.as_ref().map(|r| r.verdict.as_str()) {
-                Some("object") => ("review-objection", "The reviewer objects to a change to MASON's own rules"),
-                Some("failed") => ("review-failed", "The reviewer could not judge a change to MASON's own rules"),
-                Some(_) => ("review-unsure", "The reviewer wants you to decide a change to MASON's own rules"),
+                Some("object") => (
+                    "review-objection",
+                    "The reviewer objects to a change to MASON's own rules",
+                ),
+                Some("failed") => (
+                    "review-failed",
+                    "The reviewer could not judge a change to MASON's own rules",
+                ),
+                Some(_) => (
+                    "review-unsure",
+                    "The reviewer wants you to decide a change to MASON's own rules",
+                ),
                 None => ("hold", "Your approval of a change to MASON's own rules"),
             };
             let waiting_for = if review.is_some() {
@@ -903,7 +1038,7 @@ impl<'a> Ctx<'a> {
             );
         }
         if matches!(t.activity, Activity::Waiting(WaitReason::Slot)) {
-            return match self.d.queued_wait(self.w, t) {
+            return match self.d.queued_wait_with(self.w, t, self) {
                 Some((s, Some(other))) => (s, Some(other), "landing"),
                 // Admitted past the freeze is not a wait (#2978).
                 Some((s, None)) if s == crate::inflight::FREEZE_ADMIT => (s, None, ""),
@@ -1028,12 +1163,13 @@ impl<'a> Ctx<'a> {
         };
         // What the step really launched (or, before it starts, what it is expected
         // to use). The old `model` above stays as it was for older clients.
-        let model_use = crate::launchview::task_use(self.d, self.w, t);
+        let model_use = crate::launchview::task_use_with(self.d, self.w, t, self);
         let live = self.develop_record(t);
         let active_github = self.active_github(t);
         let mut activity = self
             .d
-            .queued_wait_text(self.w, t)
+            .queued_wait_with(self.w, t, self)
+            .map(|(text, _)| text)
             .unwrap_or_else(|| crate::http::activity_text(&t.activity));
         if t.state == State::Landing {
             if let Some((mark, state, left)) = crate::landing::force_status(self.d, t.id, self.now)
@@ -1125,6 +1261,7 @@ impl<'a> Ctx<'a> {
                 format!("usually {} to {} min", lo / 60_000, hi.div_ceil(60_000))
             }),
             badge: crate::task_badge::of(
+                self,
                 self.d,
                 self.w,
                 t,
@@ -1162,17 +1299,10 @@ impl<'a> Ctx<'a> {
         if t.state == State::Landing {
             let ids =
                 |s: &str| -> Vec<u64> { s.split(',').filter_map(|x| x.parse().ok()).collect() };
-            let batches = self.live_batches.get_or_init(|| {
-                self.d
-                    .store
-                    .batches(None, 200)
-                    .unwrap_or_default()
-                    .into_iter()
-                    .filter(|b| b.finished_at.is_none())
-                    .collect()
-            });
+            let batches = self.batches();
             for b in batches.iter().filter(|b| {
-                ids(&b.tasks).contains(&t.id.0)
+                b.finished_at.is_none()
+                    && ids(&b.tasks).contains(&t.id.0)
                     && !ids(&b.landed).contains(&t.id.0)
                     && !ids(&b.parked).contains(&t.id.0)
             }) {
@@ -2492,10 +2622,7 @@ impl<'a> Ctx<'a> {
                 && (projects.is_empty() || projects.iter().any(|x| x == p))
         };
         let freezes: Vec<FreezeLine> = self
-            .d
-            .store
             .freezes()
-            .unwrap_or_default()
             .iter()
             .filter(|f| in_scope(&f.project))
             .map(|f| self.freeze_line(f))
@@ -2559,10 +2686,7 @@ impl<'a> Ctx<'a> {
         // A batch in its post-land tier has a finished row but still holds its slot: live.
         let open_step: Vec<u64> = self.d.store.batches_with_open_step().unwrap_or_default();
         let live: std::collections::BTreeSet<u64> = self
-            .d
-            .store
-            .batches(None, 200)
-            .unwrap_or_default()
+            .batches()
             .iter()
             .filter(|b| b.finished_at.is_none() || open_step.contains(&b.id))
             .map(|b| b.id)
@@ -2606,11 +2730,9 @@ impl<'a> Ctx<'a> {
             modes,
             trackers,
             batches: self
-                .d
-                .store
-                .batches(None, 40)
-                .unwrap_or_default()
+                .batches()
                 .iter()
+                .take(40)
                 .filter(|b| in_scope(&b.project))
                 .take(12)
                 .map(|b| self.batch_line(b, &live, &mut histories, &in_flight))
@@ -2631,14 +2753,7 @@ impl<'a> Ctx<'a> {
 
     /// What the current step of a batch waits on: the freeze, or CI that is queued or running.
     fn step_waiting(&self, b: &mason_store::BatchRow) -> String {
-        if self
-            .d
-            .store
-            .freezes()
-            .unwrap_or_default()
-            .iter()
-            .any(|f| f.project == b.project)
-        {
+        if self.freezes().iter().any(|f| f.project == b.project) {
             "the freeze on landing".to_string()
         } else {
             self.d
@@ -2676,11 +2791,19 @@ impl<'a> Ctx<'a> {
         cur: &mut BatchCurrentStep,
         stuck_step: &mut String,
     ) -> Option<crate::landing_stuck::Verdict> {
-        let runs: Vec<String> = info.suites.iter().map(crate::batch_progress::line).collect();
+        let runs: Vec<String> = info
+            .suites
+            .iter()
+            .map(crate::batch_progress::line)
+            .collect();
         let a = crate::landing_stuck::assess(self.d, b, cur, &runs, info.limit_ms, self.now);
         cur.typical_ms = a.typical_ms.unwrap_or(0);
         let v = a.verdict?;
-        info.state.severity = if v.severity == "stuck" { "stuck" } else { "warn" };
+        info.state.severity = if v.severity == "stuck" {
+            "stuck"
+        } else {
+            "warn"
+        };
         info.state.reason = if info.state.reason.is_empty() {
             v.reason.clone()
         } else {
@@ -2694,12 +2817,10 @@ impl<'a> Ctx<'a> {
     /// log and clear the `landing-stuck` alerts (#2659).
     pub fn sweep_stuck(&self) {
         let mut open: Vec<_> = self
-            .d
-            .store
-            .batches(None, 200)
-            .unwrap_or_default()
-            .into_iter()
+            .batches()
+            .iter()
             .filter(|b| b.finished_at.is_none())
+            .cloned()
             .collect();
         open.sort_by_key(|b| b.id);
         let mut histories = std::collections::HashMap::new();
@@ -2952,13 +3073,7 @@ impl<'a> Ctx<'a> {
                 .collect();
             PhaseHistory { rows, finished }
         });
-        let frozen = self
-            .d
-            .store
-            .freezes()
-            .unwrap_or_default()
-            .iter()
-            .any(|f| f.project == b.project);
+        let frozen = self.freezes().iter().any(|f| f.project == b.project);
         let held = self.d.store.batch_held_back(b.id).unwrap_or_default();
         let live = (b.finished_at.is_none() && has_run_to_watch(&b.phase)).then(|| {
             let ids =
@@ -3008,8 +3123,8 @@ impl<'a> Ctx<'a> {
     /// Each landing task's status: in a running batch (phase, CI, time) or queued (position and
     /// why). Read through existing accessors; nothing is changed.
     pub(crate) fn landing_items(&self, project: &str) -> Vec<TaskLanding> {
-        let batches = self.d.store.batches(None, 200).unwrap_or_default();
-        let freezes = self.d.store.freezes().unwrap_or_default();
+        let batches = self.batches();
+        let freezes = self.freezes();
         let ids = |s: &str| -> Vec<u64> { s.split(',').filter_map(|x| x.parse().ok()).collect() };
         let mut out = vec![];
         for (pid, p) in &self.d.projects() {
@@ -3333,8 +3448,7 @@ impl<'a> Ctx<'a> {
             );
             out.push(format!("held for the takeover ({why})"));
         }
-        if let Some(p) = crate::attention::paused(self.d, project, crate::attention::What::Landing)
-        {
+        if let Some(p) = RowReads::paused(self, project, crate::attention::What::Landing) {
             out.push(format!("paused ({} pause by {})", p.mode, p.owner));
         }
         let running = self
@@ -3490,13 +3604,7 @@ impl<'a> Ctx<'a> {
             &mut red_tests,
         );
         let rows = self.d.store.batch_splits(id).unwrap_or_default();
-        let frozen = self
-            .d
-            .store
-            .freezes()
-            .unwrap_or_default()
-            .iter()
-            .any(|f| f.project == b.project);
+        let frozen = self.freezes().iter().any(|f| f.project == b.project);
         let (waiting_on, waiting_ms) = if b.finished_at.is_some() {
             (String::new(), 0)
         } else if frozen {
@@ -3628,7 +3736,7 @@ impl<'a> Ctx<'a> {
                         project: self.project_name(t),
                         title: t.title.clone(),
                         step: t.step.clone(),
-                        model: crate::launchview::task_use(self.d, self.w, t)
+                        model: crate::launchview::task_use_with(self.d, self.w, t, self)
                             .map_or_else(String::new, |m| m.display),
                         since_ms: *since,
                         waiting: *waiting,
@@ -3937,7 +4045,12 @@ fn diagnosis_view(d: &Daemon, id: &str) -> mason_protocol::DiagnosisView {
             .flatten()
             .map(|l| mason_protocol::OwnerMessage {
                 id: l["id"].as_u64().unwrap_or(0),
-                role: if l["kind"] == "agent" { "agent" } else { "tool" }.into(),
+                role: if l["kind"] == "agent" {
+                    "agent"
+                } else {
+                    "tool"
+                }
+                .into(),
                 text: l["text"].as_str().unwrap_or_default().into(),
                 at_ms: l["at_ms"].as_u64().unwrap_or(0),
                 kind: l["kind"].as_str().unwrap_or("status").into(),
@@ -4233,12 +4346,7 @@ fn badge_planned(
     let g = &groups[i];
     line.lane = g.lane.name().into();
     line.lane_text = g.lane.badge().into();
-    let best = g
-        .tasks
-        .iter()
-        .filter_map(|t| x.ranks.get(t))
-        .min()
-        .copied();
+    let best = g.tasks.iter().filter_map(|t| x.ranks.get(t)).min().copied();
     let prio = best.map_or("", crate::landing::priority_of_rank);
     line.priority = prio.into();
     let mut rank = String::new();
@@ -5631,8 +5739,16 @@ mod batch_state_tests {
             moving.state.text
         );
         // A resolver that never returns: nothing for 31 minutes.
-        let quiet =
-            describe_batch_with(&b, &h, None, false, &[], now, Some((words, now - 31 * MIN)), false);
+        let quiet = describe_batch_with(
+            &b,
+            &h,
+            None,
+            false,
+            &[],
+            now,
+            Some((words, now - 31 * MIN)),
+            false,
+        );
         assert_eq!(quiet.state.severity, "stuck");
         assert!(
             quiet.state.reason.contains("no progress for 31 min"),
@@ -6052,7 +6168,10 @@ mod banner_level_tests {
             .collect();
         sink_routine(&mut b);
         let got: Vec<&str> = b.iter().map(|b| b.kind.as_str()).collect();
-        assert_eq!(got, ["paused", "release", "long_wait", "debt", "project_ready"]);
+        assert_eq!(
+            got,
+            ["paused", "release", "long_wait", "debt", "project_ready"]
+        );
     }
 
     #[test]
@@ -6098,7 +6217,10 @@ mod banner_level_tests {
         };
         let info = describe_batch(&b, &h, None, false, &held, 0);
         assert_eq!(info.held_back, vec![1]);
-        assert_eq!(info.members[0].standing, "sent back: crates/daemon/src/lib.rs");
+        assert_eq!(
+            info.members[0].standing,
+            "sent back: crates/daemon/src/lib.rs"
+        );
         assert_ne!(info.members[1].standing, info.members[0].standing);
     }
 
@@ -6236,9 +6358,18 @@ mod landing_card_tests {
         let (a, b, c) = (line(0), line(1), line(2));
         assert_eq!((a.lane.as_str(), a.lane_text.as_str()), ("rust", ""));
         assert_eq!(a.rank_text, "lands 1st · normal priority");
-        assert_eq!(a.waits_on.as_ref().unwrap().text, "1 of 1 Rust batch running");
-        assert_eq!((b.lane.as_str(), b.lane_text.as_str()), ("clients", "client-only"));
-        assert_eq!(b.kept_apart[0].text, "#2900: client-only, lands in its own batch");
+        assert_eq!(
+            a.waits_on.as_ref().unwrap().text,
+            "1 of 1 Rust batch running"
+        );
+        assert_eq!(
+            (b.lane.as_str(), b.lane_text.as_str()),
+            ("clients", "client-only")
+        );
+        assert_eq!(
+            b.kept_apart[0].text,
+            "#2900: client-only, lands in its own batch"
+        );
         assert_eq!(b.kept_apart[0].from_group, 1);
         assert_eq!(c.rank_text, "lands 3rd · high priority");
         let texts: Vec<&str> = c.kept_apart.iter().map(|k| k.text.as_str()).collect();
@@ -6265,7 +6396,10 @@ mod landing_card_tests {
         let out = keeps_out(&[k(2420, 1616), k(2421, 1616), k(5, 99)], 1616);
         let tasks: Vec<u64> = out.iter().map(|o| o.task).collect();
         assert_eq!(tasks, [2420, 2421]);
-        assert_eq!(out[0].text, "#2420: predicted conflict with #2769 (batch #1616)");
+        assert_eq!(
+            out[0].text,
+            "#2420: predicted conflict with #2769 (batch #1616)"
+        );
         assert!(keeps_out(&[k(1, 7)], 8).is_empty());
     }
 
@@ -6658,7 +6792,11 @@ mod tests {
         assert_eq!(stuck.severity, "stuck", "{}", stuck.reason);
         let waiting = state(true);
         assert_eq!(waiting.severity, "ok", "{}", waiting.reason);
-        assert!(!waiting.reason.contains("no progress"), "{}", waiting.reason);
+        assert!(
+            !waiting.reason.contains("no progress"),
+            "{}",
+            waiting.reason
+        );
     }
 
     use super::{batch_state, BatchFacts};
@@ -6709,10 +6847,7 @@ mod tests {
         let o = MoveOffer::from_target(pick(&accounts(), &states(), &req, "codex", None, true));
         assert_eq!(o.offered, "claude", "{o:?}");
         // Not pinned: the same accounts offer the move either way.
-        let free = Request {
-            pin: None,
-            ..req
-        };
+        let free = Request { pin: None, ..req };
         let o = MoveOffer::from_target(pick(&accounts(), &states(), &free, "codex", None, false));
         assert_eq!(o.offered, "claude");
     }
