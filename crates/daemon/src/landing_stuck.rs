@@ -368,6 +368,35 @@ fn remember(batch: Key, stuck: Option<String>) {
     w.drain(..over);
 }
 
+/// Batches whose push a pause holds or held: when the hold ended, `u64::MAX` while it lasts.
+static HELD: Mutex<Vec<(Key, u64)>> = Mutex::new(Vec::new());
+
+fn set_held(key: Key, until: u64) {
+    let mut w = HELD.lock().unwrap_or_else(|e| e.into_inner());
+    w.retain(|(k, _)| *k != key);
+    w.push((key, until));
+    let over = w.len().saturating_sub(64);
+    w.drain(..over);
+}
+
+/// The owner's pause holds the batch's push: a wait, not a stuck step (#4266).
+pub fn hold(d: &crate::daemon::Daemon, batch: u64) {
+    set_held(key_of(d, batch), u64::MAX);
+}
+
+/// The hold ended at `now`: the step's time counts from here.
+pub fn release(d: &crate::daemon::Daemon, batch: u64, now: u64) {
+    set_held(key_of(d, batch), now);
+}
+
+fn held_until(key: Key) -> u64 {
+    HELD.lock()
+        .unwrap_or_else(|e| e.into_inner())
+        .iter()
+        .find(|(k, _)| *k == key)
+        .map_or(0, |(_, t)| *t)
+}
+
 /// What the views show of a batch's current step.
 #[derive(Clone, Debug, Default)]
 pub struct Assessment {
@@ -436,21 +465,27 @@ pub fn assess(
         .then(|| ahead_of(&step.detail))
         .flatten()
         .map(|n| (n, stuck_state(key_of(d, n))));
-    let verdict = judge(&Facts {
+    let held = held_until(key_of(d, b.id));
+    let facts = Facts {
         step: step.id.clone(),
         name: step.name.clone(),
         round: step.round,
-        entered_ms: step.entered_ms,
+        entered_ms: step.entered_ms.max(held),
         detail: step.detail.clone(),
         figure,
         waiting: step.waiting.clone(),
         wait_since_ms,
-        progress_ms,
+        progress_ms: progress_ms.max(held),
         run_stale_ms,
         typical_ms,
         ahead,
         now,
-    });
+    };
+    let verdict = if held == u64::MAX {
+        None
+    } else {
+        judge(&facts)
+    };
     remember(
         key_of(d, b.id),
         verdict
