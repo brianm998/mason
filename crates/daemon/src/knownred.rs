@@ -39,7 +39,11 @@ pub fn known_at_time(store: &Store, suite: &str, now_ms: u64) -> Vec<Known> {
         let (base_error, fix) = match r.source.as_str() {
             "owner" | "flaky" => (None, Some(r.reason).filter(|x| !x.trim().is_empty())),
             "base" => (
-                Some(r.first_error),
+                // An entry from before the parser's placeholder stopped counting as an error.
+                Some(r.first_error).map(|e| match e.as_str() {
+                    crate::suites::NO_MESSAGE => String::new(),
+                    _ => e,
+                }),
                 r.fix_task.map(|n| format!("task #{n}")),
             ),
             _ => continue,
@@ -270,6 +274,23 @@ mod tests {
     }
     fn s(v: &[&str]) -> Vec<String> {
         v.iter().map(|x| x.to_string()).collect()
+    }
+
+    #[test]
+    fn a_stored_parser_placeholder_is_read_as_no_recorded_error() {
+        let dir = tempfile::tempdir().unwrap();
+        let store = Store::open(dir.path().join("s.db")).unwrap();
+        let now = crate::daemon::now_ms();
+        let seen = |test: &str, error: &str| {
+            store
+                .ledger_seen_red_with("s", test, "base", "abc", now, error, "p", now + 60_000)
+                .unwrap();
+        };
+        seen("old", crate::suites::NO_MESSAGE);
+        seen("new", "panicked at x");
+        let held = base_entries(&known_at_time(&store, "s", now));
+        let want = |t: &str, e: &str| (t.to_string(), e.to_string());
+        assert_eq!(held, [want("new", "panicked at x"), want("old", "")]);
     }
 
     #[test]
