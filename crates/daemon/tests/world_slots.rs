@@ -646,8 +646,11 @@ impl Waiter {
             .stdout(Stdio::piped());
         let mut child = support::GroupChild::spawn(&mut cmd).unwrap();
         let role = if hold { "hold" } else { "wait" };
-        std::io::Write::write_all(child.stdin.as_mut().unwrap(), format!("{role}\n").as_bytes())
-            .unwrap();
+        std::io::Write::write_all(
+            child.stdin.as_mut().unwrap(),
+            format!("{role}\n").as_bytes(),
+        )
+        .unwrap();
         let out = child.stdout.take().unwrap();
         let (tx, lines) = std::sync::mpsc::channel();
         std::thread::spawn(move || {
