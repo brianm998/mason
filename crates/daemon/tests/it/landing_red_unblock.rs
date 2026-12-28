@@ -156,24 +156,193 @@ fn a_red_batch_does_not_hold_the_next_batch() {
     assert!(!h.w.on_main("x/bad.red"));
 }
 
+/// A batch that is red at once, while every run over only some of its members hangs until
+/// `release`: its bisect stands still, the hunt ends at its cap with every member a suspect, and
+/// the halves wait too until they are released.
+struct Stuck {
+    w: W,
+    dir: PathBuf,
+    ids: Vec<TaskId>,
+    bad: TaskId,
+}
+
+impl Stuck {
+    /// One task per name, in that order; the one named `bad` makes `alpha` red.
+    fn new(names: &[&str]) -> Stuck {
+        let dir = tempfile::tempdir().unwrap().keep();
+        let files: Vec<String> = names
+            .iter()
+            .map(|n| match *n {
+                "bad" => "x/bad.red".to_string(),
+                n => format!("x/{n}.txt"),
+            })
+            .collect();
+        let alpha = format!(
+            "n=0\n\
+             for f in {all}; do if [ -e $f ]; then n=$((n+1)); fi; done\n\
+             if [ $n -gt 0 ] && [ $n -lt {total} ]; then\n\
+             while [ ! -e '{d}/release' ] && kill -0 {owner} 2>/dev/null; do sleep 0.2; done\n\
+             fi\n\
+             if [ -e '{d}/broken' ]; then echo 'BUILD FAILED'; exit 1; fi\n\
+             echo '1..1'\n\
+             if [ -e '{d}/basered' ]; then echo 'not ok 1 - alpha'; exit 1; fi\n\
+             if [ -e x/bad.red ]; then echo 'not ok 1 - alpha'; exit 1; fi\n\
+             echo 'ok 1 - alpha'\n",
+            all = files.join(" "),
+            total = files.len(),
+            d = dir.display(),
+            owner = std::process::id()
+        );
+        let toml = TOML
+            .replace("max_size = 2", &format!("max_size = {}", names.len()))
+            .replace(r#""blame-by-impact", "#, "");
+        let w = world(
+            &toml,
+            &[
+                (".mason/mason.toml", DEFINITION),
+                ("alpha.sh", &alpha),
+                ("beta.sh", "echo '1..1'\necho 'ok 1 - beta'\n"),
+            ],
+        );
+        let ids: Vec<TaskId> = names
+            .iter()
+            .zip(&files)
+            .map(|(n, f)| w.task(n, &[(f, "1")]))
+            .collect();
+        let bad = ids[names.iter().position(|n| *n == "bad").unwrap()];
+        // The batch's own run is red and its search has started.
+        wait_for_reporting(
+            "the batch to be searched",
+            240,
+            || {
+                let rows = w.d.store.batches(Some("scratch"), 20).unwrap();
+                rows.iter().any(|b| b.phase == "red")
+            },
+            || report(&w, &ids),
+        );
+        Stuck { w, dir, ids, bad }
+    }
+
+    fn touch(&self, name: &str) {
+        std::fs::write(self.dir.join(name), "").unwrap();
+    }
+
+    fn first(&self) -> mason_store::BatchRow {
+        let rows = self.w.d.store.batches(Some("scratch"), 20).unwrap();
+        rows.into_iter().min_by_key(|b| b.id).unwrap()
+    }
+
+    /// Past the default cap of 30 minutes, and on until the red batch has ended.
+    fn cap(&self) {
+        self.w
+            .d
+            .landing()
+            .advance_cause_clock(Duration::from_secs(3600));
+        wait_for_reporting(
+            "the red batch to end at its cap",
+            240,
+            || self.first().finished_at.is_some(),
+            || report(&self.w, &self.ids),
+        );
+    }
+
+    fn good(&self) -> Vec<TaskId> {
+        self.ids
+            .iter()
+            .copied()
+            .filter(|t| *t != self.bad)
+            .collect()
+    }
+}
+
+/// Every batch row and each of `tasks`, for a failure message.
+fn report(w: &W, tasks: &[TaskId]) -> String {
+    let mut out = String::new();
+    for b in w.d.store.batches(Some("scratch"), 20).unwrap() {
+        out.push_str(&format!(
+            "batch {} {:?} {:?}: {}\n",
+            b.id, b.phase, b.tasks, b.note
+        ));
+    }
+    for t in tasks {
+        out.push_str(&describe_task(&w.d, *t));
+        out.push('\n');
+    }
+    out
+}
+
+fn settled(w: &W, bad: TaskId, good: &[TaskId]) {
+    wait_for_reporting(
+        "the culprit back and the others landed",
+        240,
+        || w.sent_back(bad).is_some() && good.iter().all(|t| w.landed(*t)),
+        || report(w, good),
+    );
+    assert!(good.iter().all(|t| w.sent_back(*t).is_none()));
+    // Red alone, on its own half's run.
+    let why = w.sent_back(bad).unwrap();
+    assert!(
+        why.contains("alpha") && why.contains("red alone"),
+        "{why}\n{}\n{}",
+        report(w, &[bad]),
+        w.d.store
+            .meta("landing_division:scratch")
+            .unwrap()
+            .unwrap_or_default()
+    );
+    assert!(!w.on_main("x/bad.red"), "{}", report(w, &[bad]));
+}
+
 #[test]
-fn the_cause_cap_parks_suspects_and_lands_the_rest() {
+fn the_cause_cap_divides_the_suspects_and_sends_nobody_back() {
+    let h = Stuck::new(&["one", "bad"]);
+    h.cap();
+    let row = h.first();
+    assert!(row.finished_at.is_some(), "{row:?}");
+    assert!(row.parked.is_empty(), "{row:?}");
+    assert!(row.landed.is_empty(), "{row:?}");
+    for want in [
+        "on_red.cause_cap",
+        "nobody is sent back",
+        "half 1",
+        "half 2",
+    ] {
+        assert!(row.note.contains(want), "{want}: {}", row.note);
+    }
+    assert!(h.w.sent_back(h.bad).is_none());
+    assert!(h.good().iter().all(|t| h.w.sent_back(*t).is_none()));
+    assert!(!h.w.on_main("x/one.txt"), "nothing lands unproven");
+    h.touch("release");
+    settled(&h.w, h.bad, &h.good());
+    assert!(h.w.on_main("x/one.txt"));
+}
+
+#[test]
+fn a_lone_suspect_is_tested_alone_and_the_rest_lands() {
+    // The blame by impact narrows the red to the one task that reaches `alpha`.
     let h = Held::new();
     let first = h.red().id;
-    // Past the default cap of 30 minutes. The hunt is never released.
     h.w.d
         .landing()
         .advance_cause_clock(Duration::from_secs(3600));
-    wait_for("the suspect back and the rest landed", 240, || {
-        h.w.sent_back(h.bad).is_some() && h.w.landed(h.good)
-    });
-    let why = h.w.sent_back(h.bad).unwrap();
-    assert!(why.contains("on_red.cause_cap"), "{why}");
+    wait_for_reporting(
+        "the red batch to end at its cap",
+        240,
+        || h.red().finished_at.is_some(),
+        || h.report(&[h.good, h.bad]),
+    );
+    let row = h.red();
+    assert!(row.parked.is_empty(), "{row:?}");
+    assert!(row.note.contains("on_red.cause_cap"), "{}", row.note);
+    assert!(row.note.contains("land in the next batch"), "{}", row.note);
+    h.release();
+    wait_for_reporting(
+        "the suspect back and the rest landed",
+        240,
+        || h.w.sent_back(h.bad).is_some() && h.w.landed(h.good),
+        || h.report(&[h.good, h.bad]),
+    );
     assert!(h.w.sent_back(h.good).is_none());
-    let row = h.w.d.store.batch(first).unwrap().unwrap();
-    assert!(row.finished_at.is_some(), "{row:?}");
-    assert_eq!(row.parked, h.bad.0.to_string(), "{row:?}");
-    assert!(row.landed.is_empty(), "{row:?}");
     let rows = h.w.d.store.batches(Some("scratch"), 20).unwrap();
     assert!(
         rows.iter()
@@ -183,23 +352,111 @@ fn the_cause_cap_parks_suspects_and_lands_the_rest() {
     assert!(h.w.on_main("y/good.txt") && !h.w.on_main("x/bad.red"));
 }
 
+/// Divide a pair, let every later run fail the way `flag` says, the base's too, and wait for an
+/// alert that says `alert`: neither task goes back.
+fn halves_held_when_the_base_fails(flag: &str, alert: &str) {
+    let h = Stuck::new(&["one", "bad"]);
+    h.cap();
+    h.touch(flag);
+    h.touch("release");
+    wait_for_reporting(
+        "the halves to be held",
+        240,
+        || {
+            let said = h.w.d.landing().attention();
+            said.iter().any(|(_, _, text)| text.contains(alert))
+        },
+        || report(&h.w, &h.ids),
+    );
+    for t in &h.ids {
+        assert!(h.w.sent_back(*t).is_none(), "{}", report(&h.w, &h.ids));
+        assert!(!h.w.landed(*t), "{}", report(&h.w, &h.ids));
+    }
+}
+
 #[test]
-fn a_refused_fix_forward_parks_suspects_at_once() {
+fn a_lone_half_is_not_sent_back_for_a_red_base() {
+    halves_held_when_the_base_fails("basered", "red on the base alone too");
+}
+
+#[test]
+fn a_half_with_a_build_failure_of_the_machines_is_held() {
+    halves_held_when_the_base_fails("broken", "build failure that names no test");
+}
+
+#[test]
+fn a_task_red_alone_goes_back_and_the_others_land() {
+    // The half that holds the bad task divides again.
+    let h = Stuck::new(&["one", "two", "bad", "three"]);
+    h.cap();
+    h.touch("release");
+    let good = h.good();
+    settled(&h.w, h.bad, &good);
+    let rows = h.w.d.store.batches(Some("scratch"), 20).unwrap();
+    assert!(
+        rows.iter()
+            .filter(|b| b.note.contains("nobody is sent back"))
+            .count()
+            >= 2,
+        "{rows:?}"
+    );
+}
+
+#[test]
+fn a_division_survives_a_restart() {
+    let h = Stuck::new(&["one", "bad"]);
+    // Frozen, so that no half forms before the daemon stops and nothing runs when it does.
+    h.w.d.store.set_freeze("scratch", "held", None, 1).unwrap();
+    h.cap();
+    let first = h.first().id;
+    let (good, bad, dir) = (h.good(), h.bad, h.dir.clone());
+    let W { s, d } = h.w;
+    // Stopped for good before the next one starts: two would share the store and worktrees.
+    let threads = d.thread_probe();
+    d.shut_down();
+    drop(d);
+    wait_for("the first daemon to stop", 60, || threads().is_empty());
+    let d = s.start_with(|c| c.env_retry = Duration::from_millis(200));
+    mason_daemon::attention::pause(&d, "", "claims", "test", 3600).unwrap();
+    let w = W { s, d };
+    std::fs::write(dir.join("release"), "").unwrap();
+    w.d.store.clear_freeze("scratch").unwrap();
+    settled(&w, bad, &good);
+    let both = |tasks: &str| {
+        let ids: Vec<u64> = tasks.split(',').filter_map(|t| t.parse().ok()).collect();
+        ids.contains(&bad.0) && ids.contains(&good[0].0)
+    };
+    let rows = w.d.store.batches(Some("scratch"), 20).unwrap();
+    assert!(
+        rows.iter().all(|b| b.id == first || !both(&b.tasks)),
+        "the halves were put back together: {rows:?}"
+    );
+}
+
+#[test]
+fn a_refused_fix_forward_divides_the_suspects() {
     // The repair deletes a test, which the gate refuses; no blame is pinned yet, so both are
-    // suspects, and the bisect after the fix never runs.
+    // suspects, and the bisect after the fix never runs. `left` and `right` are red together:
+    // the first half lands, the second is red alone on top of it.
     let w = fixture(agent("git rm tests/batch.rs"), false, false);
     let (a, b) = pair(&w, "left");
-    wait_for("both suspects to go back", 180, || {
-        w.sent_back(a).is_some() && w.sent_back(b).is_some() && batch(&w).finished_at.is_some()
+    wait_for("one to land and the other to go back", 180, || {
+        w.landed(a) && w.sent_back(b).is_some() && batch(&w).finished_at.is_some()
     });
-    for t in [a, b] {
-        let why = w.sent_back(t).unwrap();
-        assert!(why.contains("refused by a gate"), "{why}");
-    }
-    let row = batch(&w);
+    assert!(w.sent_back(a).is_none());
+    let rows = w.d.store.batches(Some("scratch"), 20).unwrap();
+    let row = rows.iter().min_by_key(|r| r.id).unwrap();
     assert!(row.note.contains("refused by a gate"), "{}", row.note);
+    assert!(row.note.contains("nobody is sent back"), "{}", row.note);
+    assert!(row.parked.is_empty(), "{row:?}");
+    assert!(row.finished_at.is_some(), "{row:?}");
+    assert!(row.landed.is_empty(), "{row:?}");
     assert!(w.d.store.batch_splits(row.id).unwrap().is_empty());
-    assert!(w.on_main("tests/batch.rs") && !w.on_main("left"));
+    assert!(w.on_main("tests/batch.rs"));
+    assert!(w.on_main("left"));
+    assert!(!w.on_main("right"));
+    let why = w.sent_back(b).unwrap();
+    assert!(why.contains("red alone"), "{why}");
 }
 
 #[test]

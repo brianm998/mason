@@ -209,7 +209,8 @@ pub struct LandingConfig {
     pub fix_max_lines: usize,
     pub fix_timeout: Duration,
     /// `[on_red] cause_cap` (#3555, decision 3594): how long a red batch may look for its cause,
-    /// fix rounds included, from its first red. Then the suspects go back and the batch ends.
+    /// fix rounds included, from its first red. Then the batch ends and its suspects are tested in
+    /// two halves; nobody is sent back (decision 4052).
     pub cause_cap: Duration,
     /// Successful repairs a batch may take (1 to 5): commits that passed the gate and were
     /// verified green. A failed attempt does not use this budget (see `fix_failures`).

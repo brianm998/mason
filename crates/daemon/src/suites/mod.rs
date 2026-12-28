@@ -1902,6 +1902,8 @@ fn run_suite_credited(
                     .collect();
                 let mut none_selected = false;
                 let mut in_place_passed: Vec<String> = vec![];
+                // The hangs whose test passed the rerun (#4144).
+                let mut hangs_passed: Vec<String> = vec![];
                 // The rerun's host and OS against the run that showed the red (#3876).
                 let mut rerun_system = None;
                 // The host of the run that failed, and what the last round could not confirm.
@@ -1950,6 +1952,7 @@ fn run_suite_credited(
                     let from = now_ms();
                     // A sharded cargo run already ran its failed tests again where it was built:
                     // only the names it did not mark go to a new job (decision 2754).
+                    let mut passes = vec![];
                     let (r, passed_here) = rerun_with_marks(&j.output, &rerun_names, |names| {
                         unrun::rerun_or_back(
                             who,
@@ -1959,13 +1962,16 @@ fn run_suite_credited(
                             names,
                             attempt,
                             dev.as_ref(),
+                            &mut passes,
                         )
                     });
+                    passes.extend(passed_here.iter().cloned());
                     in_place_passed = passed_here;
                     rerun_system = run::rerun_system(who, &suite.name, from);
                     note_phase(who, &suite.name, "rerun", from, now_ms(), None);
                     match r {
                         Rerun::Ran(mut v) => {
+                            hangs_passed = run::hangs_cleared(failures, &rerun_names, &passes, &v);
                             v.extend(failures.iter().filter(|f| is_synthetic_case(f)).cloned());
                             // The ledger's reds were not rerun: they still fail.
                             v.extend(ledger_early.iter().cloned());
@@ -2079,6 +2085,7 @@ fn run_suite_credited(
                                 &owed,
                                 attempt + 1 + k as u32,
                                 dev.as_ref(),
+                                &mut vec![],
                             );
                             note_phase(who, &suite.name, "rerun", from, now_ms(), None);
                             let still = match r {
@@ -2132,6 +2139,9 @@ fn run_suite_credited(
                         }
                     }
                 }
+                // A hang takes the verdict of its test: here, after the change's own tests
+                // were repeated.
+                let rerun = rerun.map(|v| run::without_cleared_hangs(v, &hangs_passed, &own_selected));
                 // Every failing name is one no runner can select: running the suite again would
                 // end the same way. End it red with a note (not a base red, not flaky, not the
                 // machine's), after asking develop once for a name the rerun found nothing for.
@@ -2229,6 +2239,7 @@ fn run_suite_credited(
                                 }))
                         });
                 let mut base_ran_on: Option<String> = None;
+                let mut seen_at_base: Option<SeenAtBase> = None;
                 let base = if persistent.is_empty() || !unexcused || !who.trust_base {
                     None
                 } else if let (Some(tpl), false) = (suite.rerun.as_deref(), cached) {
@@ -2247,6 +2258,11 @@ fn run_suite_credited(
                     if ask.is_empty() {
                         None
                     } else {
+                        // A ledger entry with no recorded error excuses by name. While the base
+                        // is run anyway, run its test too, so the entry learns how it fails.
+                        let unrecorded = unrecorded_red(d, &suite.name, &ledger_red, now_ms());
+                        let run: Vec<String> =
+                            ask.iter().chain(&unrecorded).cloned().collect();
                         match failing_at_base(
                             who,
                             c_repo,
@@ -2256,22 +2272,36 @@ fn run_suite_credited(
                             repo_lock,
                             dev.as_ref(),
                             tpl,
-                            &ask,
+                            &run,
                         ) {
-                            AtBase::Failing(f, on) => {
+                            AtBase::Failing(f, on, output) => {
                                 base_ran_on = on;
-                                Some(
-                                    f.into_iter()
-                                        .filter(|(t, _)| !own_fixes.contains(t))
-                                        .collect::<Vec<_>>(),
-                                )
+                                let mut reds: Vec<(String, String)> = f
+                                    .into_iter()
+                                    .filter(|(t, _)| !own_fixes.contains(t))
+                                    .collect();
+                                seen_at_base = Some(SeenAtBase {
+                                    reds: reds.clone(),
+                                    output,
+                                    cmd: base_check_command(tpl, &run),
+                                });
+                                // The ledger's tests stay excused as their entries say.
+                                reds.retain(|(t, _)| !unrecorded.contains(t));
+                                Some(reds)
                             }
-                            AtBase::Unbuilt(error) => Some(
-                                ask.into_iter()
+                            AtBase::Unbuilt(error, output) => {
+                                let reds: Vec<(String, String)> = ask
+                                    .into_iter()
                                     .filter(|t| !own_fixes.contains(t))
                                     .map(|t| (t, error.clone()))
-                                    .collect::<Vec<_>>(),
-                            ),
+                                    .collect();
+                                seen_at_base = Some(SeenAtBase {
+                                    reds: reds.clone(),
+                                    output,
+                                    cmd: base_check_command(tpl, &run),
+                                });
+                                Some(reds)
+                            }
                             AtBase::Unknown => {
                                 unknown_at_base = ask;
                                 None
@@ -2453,6 +2483,7 @@ fn run_suite_credited(
                     ran.ran_on.as_deref(),
                     base_ran_on.as_deref(),
                     &errors,
+                    seen_at_base.as_ref(),
                 );
                 let fixes = format!("{fixes}{absent_note}{ledger_note}");
                 // The quarantined tests that failed, and where each one's fix is tracked.
@@ -2495,6 +2526,8 @@ fn run_suite_credited(
                         // it ran once, in the rerun. Keep it out of the flake log and the
                         // auto-quarantine inputs (#1499).
                         let (not_run, tests) = split_not_run(tests);
+                        // A hang that passed with its test is a flake of that test (#4144).
+                        let (tests, hung) = run::flake_names(tests);
                         // A shard or binary that died and passed on rerun is one event, not N
                         // flakes: it feeds neither the flake log nor auto-quarantine (#3433).
                         let (tests, shard_flakes) = crate::massflake::split(tests);
@@ -2536,6 +2569,13 @@ fn run_suite_credited(
                                 "{}: flaky, passed on an in-place rerun: {}",
                                 suite.name,
                                 join(&here)
+                            ));
+                        }
+                        if !hung.is_empty() {
+                            notes.push(format!(
+                                "{}: hung, then passed on the rerun: {}",
+                                suite.name,
+                                hung.join(", ")
                             ));
                         }
                         if !not_run.is_empty() {
@@ -3333,6 +3373,101 @@ mod not_selectable_tests {
         assert!(is_synthetic_case("world_slot_leak::a::b"));
         assert!(!is_synthetic_case("a::world_slot_hung"));
         assert!(!is_synthetic_case("hung::holder"));
+    }
+
+    fn names(v: &[&str]) -> Vec<String> {
+        v.iter().map(|s| s.to_string()).collect()
+    }
+
+    /// The class of a red of `failing`: its selectable names were rerun, `passed` passed and
+    /// `still` failed, as the suite's run puts the two together.
+    fn after_rerun(failing: &[&str], passed: &[&str], still: &[&str], own: &[&str]) -> RedClass {
+        let (failing, own) = (names(failing), names(own));
+        let asked: Vec<String> = failing
+            .iter()
+            .filter(|f| !is_synthetic_case(f))
+            .cloned()
+            .collect();
+        let mut again = names(still);
+        let cleared = run::hangs_cleared(&failing, &asked, &names(passed), &again);
+        again.extend(failing.iter().filter(|f| is_synthetic_case(f)).cloned());
+        let again = run::without_cleared_hangs(again, &cleared, &own);
+        classify(&Inputs {
+            failing: &failing,
+            output: "",
+            signatures: &[],
+            rerun_failing: Some(&again),
+            baseline_failing: None,
+            failing_errors: &[],
+            quarantined: &[],
+            own_selected: &own,
+            finished: true,
+        })
+    }
+
+    fn red(class: RedClass) -> Vec<String> {
+        match class {
+            RedClass::Product { tests, .. } => tests,
+            c => panic!("not a red: {c:?}"),
+        }
+    }
+
+    #[test]
+    fn hang_whose_test_passes_its_rerun_is_flaky() {
+        let failing = ["a::b", "world_slot_hung::a::b"];
+        assert_eq!(
+            after_rerun(&failing, &["a::b"], &[], &[]),
+            RedClass::Flaky {
+                tests: names(&failing)
+            }
+        );
+        // A leak is judged from the first run alone, as before.
+        let leak = ["a::b", "world_slot_leak::a::b"];
+        assert_eq!(
+            red(after_rerun(&leak, &["a::b"], &[], &[])),
+            ["world_slot_leak::a::b"]
+        );
+    }
+
+    #[test]
+    fn hang_whose_test_fails_its_rerun_is_red() {
+        let failing = ["a::b", "world_slot_hung::a::b"];
+        assert_eq!(red(after_rerun(&failing, &[], &["a::b"], &[])), failing);
+        // It hung again in the rerun.
+        assert_eq!(
+            red(after_rerun(&failing, &["a::b"], &[failing[1]], &[])),
+            ["world_slot_hung::a::b"]
+        );
+        // The change's own test, which passed once and then failed a repetition.
+        assert_eq!(
+            red(after_rerun(&failing, &["a::b"], &[], &["a::b"])),
+            failing
+        );
+    }
+
+    #[test]
+    fn hang_without_rerun_is_red() {
+        // Its test did not fail, so it was not rerun.
+        let alone = ["world_slot_hung::a::b"];
+        assert_eq!(red(after_rerun(&alone, &[], &[], &[])), alone);
+        // Its test was asked for, and the rerun never got to it.
+        let failing = ["a::b", "world_slot_hung::a::b"];
+        assert_eq!(
+            red(after_rerun(&failing, &[], &[], &[])),
+            ["world_slot_hung::a::b"]
+        );
+    }
+
+    #[test]
+    fn hang_flake_is_recorded_under_its_test() {
+        let (tests, hung) = run::flake_names(names(&[
+            "a::b",
+            "c::d",
+            "world_slot_hung::a::b",
+            "world_slot_hung::e::f",
+        ]));
+        assert_eq!(tests, ["a::b", "c::d", "e::f"]);
+        assert_eq!(hung, ["a::b", "e::f"]);
     }
 
     #[test]

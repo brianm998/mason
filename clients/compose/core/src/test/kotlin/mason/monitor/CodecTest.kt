@@ -4,7 +4,10 @@ package mason.monitor
 import kotlin.test.Test
 import kotlin.test.assertEquals
 import kotlin.test.assertNotNull
+import kotlin.test.assertNull
 import kotlin.test.assertTrue
+import mason.v1.CommandResult
+import mason.v1.ServerMessage
 
 /** Task 3294: the Projects view's per-problem rows and the DIAGNOSIS view decode. */
 class CodecTest {
@@ -40,5 +43,15 @@ class CodecTest {
         assertEquals("Opus high", d.ran_on)
         assertEquals(1, d.transcript.size)
         assertTrue(ProblemCardContent.parse(d.card)!!.ask == "Fix it?")
+    }
+
+    @Test fun aProblemAnswerWithASessionOpensIt() {
+        val m = MonitorModel()
+        val r = CommandResult(id = "problem-answer:p/base:p:x", ok = true, json = """{"said":"fix by deep: #9"}""")
+        m.apply(ServerMessage(result = r))
+        assertEquals("fix by deep: #9", m.problemNotice)
+        assertNull(m.ownerSessionDialog)
+        m.apply(ServerMessage(result = r.copy(json = """{"said":"opened owner session #55","session":55}""")))
+        assertEquals(55L, m.ownerSessionDialog)
     }
 }

@@ -131,7 +131,7 @@ pub const CHOICE_QUESTION_MAX: usize = 1000;
 pub const CHOICE_DETAIL_MAX: usize = 300;
 pub const SUGGESTION_MAX: usize = 500;
 
-pub const ALL_TOOLS: [&str; 41] = [
+pub const ALL_TOOLS: [&str; 42] = [
     "submit_blame",
     "submit_trust_review",
     "submit_challenge",
@@ -151,6 +151,7 @@ pub const ALL_TOOLS: [&str; 41] = [
     "file_proposal",
     "request_exploration",
     "fetch_ci",
+    "run_workflow",
     "task_state",
     "batch_state",
     "node_state",
@@ -254,6 +255,7 @@ impl StepKind {
                 "report_progress",
                 "request_exploration",
                 "fetch_ci",
+                "run_workflow",
             ],
             StepKind::Review => &[
                 "submit_review",
@@ -665,6 +667,7 @@ pub fn tool_spec(tool: &str) -> Option<(String, Value)> {
                 "kind": {"type": "string", "enum": ["already_done", "duplicate", "not_a_problem"]},
                 "duplicate_of": {"type": "integer", "description": "duplicate: the other task's number"},
                 "evidence": {"type": "string", "description": "What shows it: a commit, a file and line, a test, the other task. Up to 2000 characters"},
+                "fixed_by": {"type": "string", "description": "already_done: the hash of the commit on the base that fixed it (7 to 40 hex characters)"},
                 "tried": tried_schema(TRIED_DESCRIPTION)
             }),
             &["kind", "evidence"],
@@ -1026,6 +1029,18 @@ pub fn tool_spec(tool: &str) -> Option<(String, Value)> {
                 "blocks_task": {"type": "boolean", "description": "True if this task cannot finish without it"}
             }),
             &["title", "body", "evidence"],
+        ),
+        "run_workflow" => s(
+            "Start a CI workflow the project lists for agents on your committed head, when only \
+             that workflow can prove your change. MASON pushes your head to a run ref, passes the \
+             project's fixed inputs (you choose no ref and no input), and waits for the run: end \
+             your turn and you are resumed with each job's conclusion and the failed jobs' logs. \
+             Use it before asking the owner to start a run. It is a diagnostic: it never counts as \
+             a green for the test step or landing.",
+            json!({
+                "workflow": {"type": "string", "description": "The workflow's file name, such as release.yml"}
+            }),
+            &["workflow"],
         ),
         "fetch_ci" => s(
             "Ask MASON for files of a CI run in this task's own repository: a named artifact, or \
@@ -2657,6 +2672,16 @@ pub fn validate_with(tool: &str, a: &Value, task_less: bool) -> Result<(), Vec<S
         "submit_close" => {
             text(a, "evidence", 2000, &mut p);
             tried(a, &mut p);
+            match a.get("fixed_by") {
+                None | Some(Value::Null) => {}
+                Some(v)
+                    if v.as_str().is_some_and(|h| {
+                        (7..=40).contains(&h.len()) && h.chars().all(|c| c.is_ascii_hexdigit())
+                    }) => {}
+                Some(v) => p.push(format!(
+                    "fixed_by: {v} is not a commit hash (7 to 40 hex characters)"
+                )),
+            }
             match a.get("kind").and_then(Value::as_str) {
                 Some("already_done" | "not_a_problem") => {}
                 Some("duplicate") => {
@@ -3072,6 +3097,9 @@ pub fn validate_with(tool: &str, a: &Value, task_less: bool) -> Result<(), Vec<S
                 text(a, "name", 200, &mut p);
             }
         }
+        "run_workflow" => {
+            text(a, "workflow", 200, &mut p);
+        }
         "fetch_ci" => {
             match a.get("run") {
                 Some(Value::Number(n)) if n.as_u64().is_some() => {}
@@ -3286,6 +3314,15 @@ pub type OnEdit = Arc<dyn Fn(&str) -> String + Send + Sync>;
 /// Answers a `fetch_ci` call: where the files are, or why there are none.
 pub type OnFetchCi = Arc<dyn Fn(&Value) -> Result<String, String> + Send + Sync>;
 
+/// Answers a `run_workflow` call: what was started, to end the turn on, or why nothing was.
+pub type OnRunWorkflow = Arc<dyn Fn(&Value) -> Result<String, String> + Send + Sync>;
+
+/// Why a decision card must not be recorded at all; `None`: it may.
+pub type AskRefusal = Arc<dyn Fn(&Value) -> Option<String> + Send + Sync>;
+
+/// The `suspended_check` of a turn that ends to wait for a workflow run (task 4303).
+pub const WORKFLOW_WAIT: &str = "workflow";
+
 /// Answers a `task_state`, `batch_state` or `node_state` call (tool name, arguments) from the
 /// daemon's own state.
 pub type OnState = Arc<dyn Fn(&str, &Value) -> Result<String, String> + Send + Sync>;
@@ -3375,6 +3412,8 @@ struct Inner {
     on_progress: Mutex<Option<OnProgress>>,
     on_edit: Mutex<Option<OnEdit>>,
     on_fetch_ci: Mutex<Option<OnFetchCi>>,
+    on_run_workflow: Mutex<Option<OnRunWorkflow>>,
+    ask_refusal: Mutex<Option<AskRefusal>>,
     on_state: Mutex<Option<OnState>>,
     on_tried: Mutex<Option<OnTried>>,
     on_unavailable: Mutex<Option<OnUnavailable>>,
@@ -3453,6 +3492,8 @@ impl ContractHandle {
             on_progress: Mutex::new(None),
             on_edit: Mutex::new(None),
             on_fetch_ci: Mutex::new(None),
+            on_run_workflow: Mutex::new(None),
+            ask_refusal: Mutex::new(None),
             on_state: Mutex::new(None),
             on_tried: Mutex::new(None),
             on_unavailable: Mutex::new(None),
@@ -3626,6 +3667,26 @@ impl ContractHandle {
     /// Answer `fetch_ci` with `f`; without one the call says MASON cannot fetch here.
     pub fn set_on_fetch_ci(&self, f: OnFetchCi) {
         *self.0.on_fetch_ci.lock().unwrap_or_else(|e| e.into_inner()) = Some(f);
+    }
+
+    /// Answer `run_workflow` with `f`; without one the call says MASON cannot start runs here.
+    pub fn set_on_run_workflow(&self, f: OnRunWorkflow) {
+        *self
+            .0
+            .on_run_workflow
+            .lock()
+            .unwrap_or_else(|e| e.into_inner()) = Some(f);
+    }
+
+    /// Refuse an `ask` that `f` names a better way for, instead of recording it.
+    pub fn set_ask_refusal(&self, f: AskRefusal) {
+        *self.0.ask_refusal.lock().unwrap_or_else(|e| e.into_inner()) = Some(f);
+    }
+
+    /// Re-establish a wait the session ended its turn on before the controller restarted.
+    pub fn restore_suspended(&self, check: &str) {
+        let mut st = self.0.state.lock().unwrap_or_else(|e| e.into_inner());
+        st.suspended_check = Some(check.to_string());
     }
 
     /// Answer `task_state`, `batch_state` and `node_state` with `f`; without one the calls say
@@ -3875,6 +3936,15 @@ impl ContractHandle {
             );
         }
         if tool == "ask" {
+            let refusal = self
+                .0
+                .ask_refusal
+                .lock()
+                .unwrap_or_else(|e| e.into_inner())
+                .clone();
+            if let Some(why) = refusal.and_then(|f| f(args)) {
+                return reject(&mut st, vec![why]);
+            }
             // A card that does not fit is never refused: refusing would only
             // make the agent loop. It is rewritten, and if that fails, rebuilt
             // deterministically, so no question is ever lost.
@@ -4053,6 +4123,30 @@ impl ContractHandle {
                     |h| h(args),
                 ) {
                     Ok(text) => ToolReply { ok: true, text },
+                    Err(text) => ToolReply { ok: false, text },
+                }
+            }
+            "run_workflow" => {
+                // The push and the dispatch take a while; nothing else waits for them.
+                drop(st);
+                let hook = self
+                    .0
+                    .on_run_workflow
+                    .lock()
+                    .unwrap_or_else(|e| e.into_inner())
+                    .clone();
+                match hook.map_or_else(
+                    || Err("MASON cannot start workflow runs in this session".to_string()),
+                    |h| h(args),
+                ) {
+                    Ok(text) => {
+                        self.0
+                            .state
+                            .lock()
+                            .unwrap_or_else(|e| e.into_inner())
+                            .suspended_check = Some(WORKFLOW_WAIT.into());
+                        ToolReply { ok: true, text }
+                    }
                     Err(text) => ToolReply { ok: false, text },
                 }
             }
@@ -4470,6 +4564,12 @@ mod tests {
         assert!(!ok(json!({"kind": "duplicate", "evidence": "same change"})));
         assert!(!ok(json!({"kind": "already_done"})));
         assert!(!ok(json!({"kind": "later", "evidence": "x"})));
+        assert!(ok(
+            json!({"kind": "already_done", "evidence": "x", "fixed_by": "abc1234"})
+        ));
+        assert!(!ok(
+            json!({"kind": "already_done", "evidence": "x", "fixed_by": "HEAD"})
+        ));
         assert!(StepKind::Explore.terminal_tools().contains(&"submit_close"));
         assert!(StepKind::Explore.tools().contains(&"submit_close"));
         assert!(!StepKind::Develop.tools().contains(&"submit_close"));

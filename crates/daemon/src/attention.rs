@@ -832,6 +832,16 @@ pub fn paused_in<'a>(rows: &'a [PauseRow], project: &str, what: What) -> Option<
         .find(|p| (p.project.is_empty() || p.project == project) && applies(&p.mode, what))
 }
 
+/// A pause in the words a waiting task shows: "paused by brian (landing for mason)".
+pub fn pause_words(p: &PauseRow) -> String {
+    let scope = if p.project.is_empty() {
+        "everything"
+    } else {
+        &p.project
+    };
+    format!("paused by {} ({} for {scope})", p.owner, p.mode)
+}
+
 pub const MODES: &[&str] = &["all", "claims", "landing"];
 
 /// Pause for a time: all work (it stops at the next step boundary), new
@@ -866,8 +876,9 @@ pub fn resume(d: &Arc<Daemon>, project: &str, mode: &str) -> Result<usize, Strin
         .store
         .remove_pauses(project, mode)
         .map_err(|e| e.to_string())?;
-    // Claims that were held back can go now.
+    // Claims that were held back can go now, and so can the landing queue.
     d.admit();
+    d.landing.wake();
     d.poke();
     Ok(n)
 }
