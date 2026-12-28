@@ -101,6 +101,16 @@ fn mentions(reason: &str, words: &[&str]) -> bool {
     words.iter().any(|w| r.contains(w))
 }
 
+/// `Missing ... secrets: NAME ...`, as a workflow says which of its secrets are not set. The
+/// names may be redacted, so they are not looked at.
+fn names_a_missing_secret(reason: &str) -> bool {
+    let r = reason.to_lowercase();
+    r.find("missing ").is_some_and(|i| {
+        let rest = &r[i..];
+        rest.contains(" secrets:") || rest.contains(" secret:")
+    })
+}
+
 /// The class of an ended build, or `None` for a ready one. `failing_step` is the step that
 /// failed (when one did) and `reason` the text it failed with.
 ///
@@ -116,7 +126,7 @@ pub fn classify(ended: Ended, failing_step: Option<&str>, reason: &str) -> Optio
             "provisioning",
             "keystore",
         ],
-    );
+    ) || names_a_missing_secret(reason);
     Some(match ended {
         Ended::Ready => return None,
         Ended::Cancelled { .. } => FailureClass::Cancelled,
@@ -254,6 +264,28 @@ mod tests {
             ),
             Some(FailureClass::Signing)
         );
+    }
+
+    #[test]
+    fn a_missing_signing_secret_is_signing_and_a_compile_error_is_not() {
+        let class = |error: &str| {
+            let reason = format!(
+                "the build run ended Failed: macOS App Store: failed at step \"Archive\": {error}"
+            );
+            classify(Ended::FailedBeforeUpload, Some("build"), &reason)
+        };
+        for error in [
+            "Missing macOS App Store secrets: [secret] MAC_INSTALLER_DIST_CERTIFICATE_PASSWORD",
+            "Missing macOS App Store secrets: [secret]",
+        ] {
+            assert_eq!(class(error), Some(FailureClass::Signing), "{error}");
+        }
+        for error in [
+            "cannot find 'secretStore' in scope",
+            "missing argument label 'secrets:' in call",
+        ] {
+            assert_eq!(class(error), Some(FailureClass::BuildRed), "{error}");
+        }
     }
 
     #[test]

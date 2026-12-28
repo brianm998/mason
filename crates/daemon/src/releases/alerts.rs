@@ -153,10 +153,13 @@ pub fn reason_of(r: &BuildRecord) -> String {
         .unwrap_or("");
     let reason = match reason.strip_prefix(RUN_FAILED) {
         // "iOS App: never got a runner; Server: failed" reads as a phrase.
+        // Only the colon after a job's name goes: a job's error keeps its own.
         Some(jobs) => jobs
             .trim_start_matches(": ")
-            .replace(": ", " ")
-            .replace("; ", ", "),
+            .split("; ")
+            .map(|job| job.replacen(": ", " ", 1))
+            .collect::<Vec<_>>()
+            .join(", "),
         None => reason.to_string(),
     };
     reason.split_whitespace().collect::<Vec<_>>().join(" ")
