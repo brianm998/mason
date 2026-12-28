@@ -69,14 +69,25 @@ fn a_c3_change_over_budget_owes_one_tests_list_debt_with_the_deferred_names() {
     s.write_project("scratch", "true", "");
     let d = s.start_with(|_| {});
     let t = tree();
-    let eff = effective(&d, "scratch", None, &suite(), t.path(), &paths(&["leaf/a.rs"]), 0);
+    let eff = effective(
+        &d,
+        "scratch",
+        None,
+        &suite(),
+        t.path(),
+        &paths(&["leaf/a.rs"]),
+        0,
+    );
     assert_eq!(eff.limit, Some(Duration::from_secs(120)));
     assert!(eff.owed && eff.braked.is_none());
 
     let names = vec!["it::a".to_string(), "it::b".to_string()];
     let one = owe_deferred(&d, "scratch", 7, &names, eff.tier, 5).unwrap();
     // The same deferral again is the same debt.
-    assert_eq!(owe_deferred(&d, "scratch", 7, &names, eff.tier, 6), Some(one));
+    assert_eq!(
+        owe_deferred(&d, "scratch", 7, &names, eff.tier, 6),
+        Some(one)
+    );
     let open = d.store.debts(Some(7), true).unwrap();
     assert_eq!(open.len(), 1);
     assert_eq!(open[0].scope, list_scope(&names));
@@ -109,11 +120,27 @@ fn a_c0_change_defers_nothing_and_a_brake_on_open_debts_runs_every_pick() {
     s.write_project("scratch", "true", "");
     let d = s.start_with(|_| {});
     let t = tree();
-    let eff = effective(&d, "scratch", None, &suite(), t.path(), &paths(&["core/x.rs", "leaf/a.rs"]), 0);
+    let eff = effective(
+        &d,
+        "scratch",
+        None,
+        &suite(),
+        t.path(),
+        &paths(&["core/x.rs", "leaf/a.rs"]),
+        0,
+    );
     assert!(eff.limit.is_none() && !eff.owed);
     // No manifest: nothing can be placed, so nothing is budgeted.
     let bare = tempfile::tempdir().unwrap();
-    let eff = effective(&d, "scratch", None, &suite(), bare.path(), &paths(&["leaf/a.rs"]), 0);
+    let eff = effective(
+        &d,
+        "scratch",
+        None,
+        &suite(),
+        bare.path(),
+        &paths(&["leaf/a.rs"]),
+        0,
+    );
     assert!(eff.limit.is_none());
     // 61 open debts is over the ceiling of 60: the budget is off and the note says why.
     for i in 0..61 {
@@ -121,7 +148,15 @@ fn a_c0_change_defers_nothing_and_a_brake_on_open_debts_runs_every_pick() {
             .add_debt(i, "scratch", "tests:all", "x", "brian", false, 0)
             .unwrap();
     }
-    let eff = effective(&d, "scratch", None, &suite(), t.path(), &paths(&["leaf/a.rs"]), 0);
+    let eff = effective(
+        &d,
+        "scratch",
+        None,
+        &suite(),
+        t.path(),
+        &paths(&["leaf/a.rs"]),
+        0,
+    );
     assert!(eff.limit.is_none());
     assert!(eff.braked.unwrap().contains("61 open debts"));
 }

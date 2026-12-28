@@ -5,10 +5,10 @@
 //! lift can read, and the owner can lift the hold by hand. No timing is asserted; every wait is
 //! for a state.
 
-use serde_json::json;
 use crate::support::lw::*;
 use crate::support::*;
 use mason_core::*;
+use serde_json::json;
 
 fn toml() -> String {
     "mode = \"direct\"\nwindow = \"1s\"\nmax_size = 4\nverify = \"after\"\n\
@@ -97,7 +97,10 @@ fn a_real_red_holds_files_one_urgent_task_and_carries_the_base_red_trailer() {
     let hold = w.d.landing().post_land_hold(pid(&w.d)).unwrap();
     let at = hold.reason.rfind("[base-red ").expect("a base-red trailer");
     let trailer = &hold.reason[at..];
-    assert!(trailer.ends_with(']') && trailer.contains(" ci="), "{trailer}");
+    assert!(
+        trailer.ends_with(']') && trailer.contains(" ci="),
+        "{trailer}"
+    );
     assert!(trailer.contains("suites=integration"), "{trailer}");
 }
 
@@ -108,10 +111,17 @@ fn the_owner_lift_clears_the_hold_and_admits_the_next_task() {
     land_a_red(&w);
     assert_eq!(lift(&w, json!({})), 400, "a reason is required");
     assert!(w.d.landing().post_land_hold(pid(&w.d)).is_some());
-    assert_eq!(lift(&w, json!({"reason": "the exit scripts ran out of time"})), 200);
+    assert_eq!(
+        lift(&w, json!({"reason": "the exit scripts ran out of time"})),
+        200
+    );
     assert!(w.d.landing().post_land_hold(pid(&w.d)).is_none());
     assert!(w.d.store.postland_holds().unwrap().is_empty());
-    assert_eq!(lift(&w, json!({"reason": "again"})), 409, "nothing left to lift");
+    assert_eq!(
+        lift(&w, json!({"reason": "again"})),
+        409,
+        "nothing left to lift"
+    );
     let next = w.task("next", &[("x/next.txt", "1")]);
     wait_for("the next task to land", 300, || w.landed(next));
     let task = w.d.world().unwrap().tasks.get(&next).cloned().unwrap();

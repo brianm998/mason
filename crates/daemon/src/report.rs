@@ -447,7 +447,10 @@ fn runner_times(
     project: Option<&str>,
 ) -> (Value, Value) {
     let mut by_stage: BTreeMap<(&str, &str), Vec<u64>> = BTreeMap::new();
-    for ((p, c, s), v) in runs.iter().filter(|((p, _, _), _)| project.is_none_or(|x| x == p)) {
+    for ((p, c, s), v) in runs
+        .iter()
+        .filter(|((p, _, _), _)| project.is_none_or(|x| x == p))
+    {
         let _ = p;
         by_stage.entry((c, s)).or_default().extend(v);
     }
@@ -459,9 +462,11 @@ fn runner_times(
         let e = by_class.entry(c).or_default();
         e.0 += v.len() as u64;
         e.1 += total;
-        stages.push(json!({"class": c, "stage": s, "runs": v.len(), "total_ms": total,
+        stages.push(
+            json!({"class": c, "stage": s, "runs": v.len(), "total_ms": total,
                            "hours": hours(total), "median_ms": median(v.clone()),
-                           "p90_ms": p90(v.clone())}));
+                           "p90_ms": p90(v.clone())}),
+        );
     }
     stages.sort_by_key(|v| std::cmp::Reverse(v["total_ms"].as_u64()));
     let classes: Vec<Value> = by_class
@@ -652,7 +657,9 @@ impl Rollup {
         let now = now_ms();
         let mut g = self.inner.lock().unwrap_or_else(|e| e.into_inner());
         let kept = g.done.get(key).cloned();
-        let stale = kept.as_ref().is_none_or(|(at, _)| now.saturating_sub(*at) >= ROLLUP_TTL_MS);
+        let stale = kept
+            .as_ref()
+            .is_none_or(|(at, _)| now.saturating_sub(*at) >= ROLLUP_TTL_MS);
         if stale && g.running.insert(key.to_string()) {
             let key = key.to_string();
             let spawned = std::thread::Builder::new()
@@ -721,10 +728,7 @@ pub fn report(d: &Daemon, project: Option<&str>, days: u64) -> Value {
     let all_debts = d.store.debts(None, false).unwrap_or_default();
     let rows = Rows {
         landing: crate::report_landing::read(&d.store, project, from, to),
-        postland_runs: d
-            .store
-            .postland_runs(project, from, to)
-            .unwrap_or_default(),
+        postland_runs: d.store.postland_runs(project, from, to).unwrap_or_default(),
         diagnoses,
         interventions: d
             .store

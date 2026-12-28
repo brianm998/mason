@@ -9,12 +9,12 @@
 use crate::ci_watch::{emit_task, named_keys, save_logs};
 use crate::config::ProjectCfg;
 use crate::daemon::Daemon;
+use crate::full_causes::Owner;
 use crate::schedule::{CiSpec, Spec};
 use mason_adapters::github::{ActionsJob, GitHub, WorkflowRun};
 use mason_core::ci_schedule::{
     self as rules, Failed, Follow, Group, Kind, Phase, Second, Seen, Step,
 };
-use crate::full_causes::Owner;
 use mason_core::full_causes::{self, JobLog, Unit};
 use mason_core::full_test as full;
 use mason_core::*;
@@ -701,10 +701,9 @@ pub fn suites_as(
         } else {
             crate::suites::WholeRank::Below
         };
-        let res =
-            crate::suites::run_whole_ranked(d, pid, &ci.suites, &tip, force, rank, &|| {
-                !d.is_shutting_down()
-            });
+        let res = crate::suites::run_whole_ranked(d, pid, &ci.suites, &tip, force, rank, &|| {
+            !d.is_shutting_down()
+        });
         // A stopping daemon took the run down with it: a red here is no verdict. The row stays
         // open, which is what starts the nightly again in the next daemon ([`lost_nightly`]).
         let green = res.as_ref().is_ok_and(|w| !w.red());
@@ -1397,8 +1396,8 @@ pub fn follow(
                     // is a finished red full test (#1719), and its reds get their tasks (named
                     // jobs are skipped like on every other path) so the hold has a fix to wait on.
                     let warned = warned_jobs(d, pid, &logs);
-                    let all_warned = !red.is_empty()
-                        && red.iter().all(|j| warned.contains_key(&j.job));
+                    let all_warned =
+                        !red.is_empty() && red.iter().all(|j| warned.contains_key(&j.job));
                     let red: Vec<full::RedJob> = red
                         .into_iter()
                         .filter(|j| !warned.contains_key(&j.job))
@@ -1408,7 +1407,10 @@ pub fn follow(
                         file_groups(d, pid, ci, name, r, &jobs, &grouped, &logs, &branch, false);
                     parts.extend(note_never_run(d, pid, never));
                     let (verdict, why) = if all_warned {
-                        (full::GREEN, "only warnings; develop had moved on, so not rerun")
+                        (
+                            full::GREEN,
+                            "only warnings; develop had moved on, so not rerun",
+                        )
                     } else {
                         (
                             full::RED,
@@ -1631,7 +1633,10 @@ enum Checked {
         never: Vec<String>,
     },
     /// Nothing failed: every non-green job was cancelled or timed out.
-    Cut { say: String, never: Vec<String> },
+    Cut {
+        say: String,
+        never: Vec<String>,
+    },
 }
 
 fn fence(s: &str) -> String {
@@ -1983,13 +1988,8 @@ fn file_groups(
             }
             None => cause_run.cause(&u, &range),
         };
-        let line = crate::full_causes::harness_line(
-            d,
-            pid,
-            std::slice::from_ref(&u),
-            &run.sha,
-            &green,
-        );
+        let line =
+            crate::full_causes::harness_line(d, pid, std::slice::from_ref(&u), &run.sha, &green);
         let says = match &u.group {
             Some(g) => format!("red {g}: 1 cause, no test named"),
             None => format!("red: 1 cause, {}", counted(u.names.len(), "test")),

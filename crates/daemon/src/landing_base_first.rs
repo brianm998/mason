@@ -101,7 +101,11 @@ pub(crate) fn unexplained(real: &Named, still_red: &Named) -> Named {
     real.iter()
         .filter_map(|(suite, tests)| {
             let again = still_red.get(suite)?;
-            let both: Vec<String> = tests.iter().filter(|t| again.contains(t)).cloned().collect();
+            let both: Vec<String> = tests
+                .iter()
+                .filter(|t| again.contains(t))
+                .cloned()
+                .collect();
             (!both.is_empty()).then(|| (suite.clone(), both))
         })
         .collect()
@@ -121,13 +125,7 @@ pub(crate) struct Outcome {
 impl Outcome {
     /// The line for the batch note.
     pub fn note(&self) -> String {
-        let list = |n: &Named| {
-            n.values()
-                .flatten()
-                .cloned()
-                .collect::<Vec<_>>()
-                .join(", ")
-        };
+        let list = |n: &Named| n.values().flatten().cloned().collect::<Vec<_>>().join(", ");
         let mut parts = vec![];
         for (test, fix) in self.excused.values().flatten() {
             parts.push(match fix {
@@ -186,8 +184,10 @@ pub(crate) fn settle(
             normal(mine) == normal(error)
         });
         if !other.is_empty() {
-            out.different
-                .insert(suite.clone(), other.iter().map(|(t, _)| t.clone()).collect());
+            out.different.insert(
+                suite.clone(),
+                other.iter().map(|(t, _)| t.clone()).collect(),
+            );
         }
         if same.is_empty() {
             continue;
@@ -215,7 +215,10 @@ pub(crate) fn settle(
                 task: 0,
                 step: suite,
                 base: c.base,
-                cmd: &format!("the suite `{suite}` on these tests alone: {}", tests.join(" ")),
+                cmd: &format!(
+                    "the suite `{suite}` on these tests alone: {}",
+                    tests.join(" ")
+                ),
                 log_tail: &tail,
                 run: None,
                 follows: None,

@@ -85,54 +85,55 @@ fn a_predicted_conflict_shows_on_both_batches() {
     // The checks run in a closure so the cleanup below always runs: a daemon that is still
     // draining with a queue does not shut down.
     let checked = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
-    let world = w.d.world().unwrap();
-    let view = mason_daemon::views::Ctx::new(&w.d, &world).landing("");
-    let card = view
-        .cards
-        .iter()
-        .find(|c| c.project == "scratch")
-        .expect("a card");
-    let rust = card
-        .planned
-        .iter()
-        .find(|g| g.tasks.contains(&one.0))
-        .expect("the Rust group");
-    assert_eq!(rust.lane, "rust");
-    let named: Vec<u64> = rust
-        .kept_apart
-        .iter()
-        .filter(|k| k.from_batch == batch && k.kind == "predicted")
-        .map(|k| k.task)
-        .collect();
-    assert!(
-        named.contains(&one.0) && named.contains(&two.0),
-        "{:?}",
-        rust.kept_apart
-    );
-    let text = &rust.kept_apart[0].text;
-    assert!(
-        text.contains("predicted conflict with #9999") && text.contains(&format!("batch #{batch}")),
-        "{text}"
-    );
+        let world = w.d.world().unwrap();
+        let view = mason_daemon::views::Ctx::new(&w.d, &world).landing("");
+        let card = view
+            .cards
+            .iter()
+            .find(|c| c.project == "scratch")
+            .expect("a card");
+        let rust = card
+            .planned
+            .iter()
+            .find(|g| g.tasks.contains(&one.0))
+            .expect("the Rust group");
+        assert_eq!(rust.lane, "rust");
+        let named: Vec<u64> = rust
+            .kept_apart
+            .iter()
+            .filter(|k| k.from_batch == batch && k.kind == "predicted")
+            .map(|k| k.task)
+            .collect();
+        assert!(
+            named.contains(&one.0) && named.contains(&two.0),
+            "{:?}",
+            rust.kept_apart
+        );
+        let text = &rust.kept_apart[0].text;
+        assert!(
+            text.contains("predicted conflict with #9999")
+                && text.contains(&format!("batch #{batch}")),
+            "{text}"
+        );
 
-    let line = card
-        .batches
-        .iter()
-        .find(|b| b.id == batch)
-        .expect("the batch line");
-    let mut kept: Vec<u64> = line.kept_apart.iter().map(|k| k.task).collect();
-    kept.sort_unstable();
-    let mut want = vec![one.0, two.0];
-    want.sort_unstable();
-    assert_eq!(kept, want);
+        let line = card
+            .batches
+            .iter()
+            .find(|b| b.id == batch)
+            .expect("the batch line");
+        let mut kept: Vec<u64> = line.kept_apart.iter().map(|k| k.task).collect();
+        kept.sort_unstable();
+        let mut want = vec![one.0, two.0];
+        want.sort_unstable();
+        assert_eq!(kept, want);
 
-    let client = card
-        .planned
-        .iter()
-        .find(|g| g.tasks.contains(&swift.0))
-        .expect("the client-only group");
-    assert_eq!(client.lane, "clients");
-    assert_eq!(client.lane_text, "client-only");
+        let client = card
+            .planned
+            .iter()
+            .find(|g| g.tasks.contains(&swift.0))
+            .expect("the client-only group");
+        assert_eq!(client.lane, "clients");
+        assert_eq!(client.lane_text, "client-only");
     }));
     // Leave nothing open for the daemon's shutdown to wait on: end the recorded batch, let the
     // queue land. The window is ten minutes, so it is closed by hand for each group that

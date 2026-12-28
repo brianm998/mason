@@ -109,6 +109,26 @@ selection places in no cargo test starts no test here either. A passed test also
 
 One member's pass is enough.
 
+Two parts of that difference are passed over, in this comparison only. The pick of a task's
+checks, of its testing step, of landing itself and of the re-check after a split treats them as it
+always did, and so does the strict rule on stale coverage.
+
+- **A new Rust file**, with the added `mod` line that declares it (visibility and plain attributes
+  such as `cfg`, `doc` or `path`). Every other change of the same files is judged as before. The
+  file is not passed over when it holds `macro_rules!`, an attribute that is not on a short list of
+  harmless ones (`macro_use`, `macro_export`, `no_mangle`, `export_name`, `link_section`,
+  registrations such as `ctor`, `global_allocator`, `panic_handler`, any other derive), a call of
+  an unknown macro, an `impl` for a type the file does not declare (also one inside a body),
+  `extern`, or a crate-level `#![..]` other than a lint or `cfg`; when it is a build script, a
+  crate root or part of a proc-macro crate, takes the place of a module (`x.rs` for `x/mod.rs`),
+  is named like a dependency, or does not parse. Its own tests are new, so they run.
+- **A `Cargo.lock`** whose only difference is the version of the packages that have no `source`
+  (the workspace's own), and that version inside their `dependencies` lines.
+
+Both change what the source tree holds, so a test whose own file reads it
+(`CARGO_MANIFEST_DIR`, a module list, `git ls-files`) still runs. A test that reads the tree only
+through a helper in another file is not seen.
+
 A test that a smoke or regression set line names is never left out: some of them read the whole
 source tree (the config census), which the selection cannot see.
 

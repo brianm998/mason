@@ -78,11 +78,7 @@ impl AfterState {
 }
 
 /// The newest commit of the base a green run of the name tested.
-fn passed_commit(
-    d: &Daemon,
-    project: &ProjectCfg,
-    a: &AfterRun,
-) -> Result<Option<String>, String> {
+fn passed_commit(d: &Daemon, project: &ProjectCfg, a: &AfterRun) -> Result<Option<String>, String> {
     let state = &d.release_cmds.after_run;
     let injected = held(&state.source).clone();
     let runs = match injected {
@@ -277,7 +273,11 @@ pub fn facts(
         t.since
     };
     let name = row_name(&project.id, &spec.name);
-    let tested = rel.settings.after_run.as_ref().filter(|_| rel.settings.enabled);
+    let tested = rel
+        .settings
+        .after_run
+        .as_ref()
+        .filter(|_| rel.settings.enabled);
     let tested = tested.map(|a| {
         let newest = newest.as_ref().map(|n| n.base_sha.as_str());
         self::tested(d, project, &name, a, newest, now)

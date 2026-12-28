@@ -18,7 +18,10 @@ fn a_late_row_carries_the_worst_stall() {
     let (count, worst, work) = health::parse_late_detail(&rows.last().unwrap().detail);
     assert_eq!((count, worst, work.as_str()), (3, 900, "disk-probe"));
     health::note_late_loop(&d, 2_000);
-    assert_eq!(d.store.health_since(&["late"], 0).unwrap().len(), rows.len());
+    assert_eq!(
+        d.store.health_since(&["late"], 0).unwrap().len(),
+        rows.len()
+    );
 }
 
 #[test]

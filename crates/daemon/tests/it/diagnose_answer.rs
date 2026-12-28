@@ -465,7 +465,10 @@ fn context_on_an_open_question_reaches_the_next_round() {
     let head = "2 CTX-ASK\n";
     let tail = "\nCTX-ASK-END";
     let frames = "0 Star main.swift 12\n".repeat(1000);
-    let context = format!("{head}{}{tail}", &frames[..20_000 - head.len() - tail.len()]);
+    let context = format!(
+        "{head}{}{tail}",
+        &frames[..20_000 - head.len() - tail.len()]
+    );
     let (code, body) = answer(&d, t, "1", &hash, Some(&context));
     assert_eq!(code, 200, "{body}");
     let stored = format!("One hour, with refresh tokens\nOwner's context: {context}");

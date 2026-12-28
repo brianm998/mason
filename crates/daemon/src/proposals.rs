@@ -722,8 +722,7 @@ fn hold(
     let same = held
         .iter()
         .find(|h| {
-            normalise(&h.title) == normalise(&title)
-                || similar(&title, &f.body, &h.title, &h.body)
+            normalise(&h.title) == normalise(&title) || similar(&title, &f.body, &h.title, &h.body)
         })
         .or_else(|| {
             held.iter()
@@ -836,10 +835,9 @@ fn file_repeated(
         })
         .ok_or("the task was not created")?;
     let rule = format!("repeated report: {} tasks, past the cap", tasks.len());
-    let level = mason_definition::filing::testing_claim(&mason_definition::filing::parse(
-        &item.body,
-    ))
-    .unwrap_or_default();
+    let level =
+        mason_definition::filing::testing_claim(&mason_definition::filing::parse(&item.body))
+            .unwrap_or_default();
     let _ = crate::http::record_testing(d, task.0, level, false, "agent");
     d.store
         .set_held_filed(

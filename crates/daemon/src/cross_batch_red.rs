@@ -102,11 +102,7 @@ pub(crate) fn sightings(store: &mason_store::Store, project: &str) -> Vec<Sighti
 }
 
 /// Change `project`'s sightings in one step.
-pub fn edit(
-    d: &Daemon,
-    project: &str,
-    change: impl FnOnce(&mut Vec<Sighting>) + Send + 'static,
-) {
+pub fn edit(d: &Daemon, project: &str, change: impl FnOnce(&mut Vec<Sighting>) + Send + 'static) {
     let done = d.store.edit_meta(&key(project), move |old| {
         let mut all = decode(old);
         change(&mut all);
@@ -224,10 +220,7 @@ pub(crate) fn settle(
     edit(d, b.project_name, move |all| {
         all.retain(|s| now.saturating_sub(s.at_ms) <= WINDOW_MS);
         all.retain(|s| {
-            s.batch != id
-                || !new
-                    .iter()
-                    .any(|n| n.suite == s.suite && n.test == s.test)
+            s.batch != id || !new.iter().any(|n| n.suite == s.suite && n.test == s.test)
         });
         *out.lock().unwrap_or_else(|e| e.into_inner()) = all.clone();
         all.extend(new);
@@ -328,7 +321,9 @@ fn ledger(
         .unwrap_or_default()
         .into_iter()
         .find(|r| r.suite == m.suite && r.test == m.test)?;
-    let fix = fixes.into_iter().find_map(|(t, f)| f.filter(|_| t == m.test));
+    let fix = fixes
+        .into_iter()
+        .find_map(|(t, f)| f.filter(|_| t == m.test));
     if matches!(&fix, Some(basecheck::Fix::Task(n)) if members.contains(n)) {
         return None;
     }
