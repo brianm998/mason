@@ -380,6 +380,9 @@ pub struct Facts {
     /// Urgent tasks holding a GitHub runner pool unit: (task, ms since the run went out). A full
     /// pool behind them that still moves is saturation, not a fault (s2310).
     pub pool_urgent: Vec<(u64, u64)>,
+    /// Holders of `compile` or `test-suite` units that are no task's, such as a person's
+    /// `mason run`, named on `overloaded:slots`.
+    pub slot_holders: Vec<SlotHolder>,
     pub load_pct: Option<u32>,
     /// `load_pct` is the sampler's assumed-busy fallback, not a measurement.
     pub load_assumed: bool,
@@ -416,6 +419,17 @@ pub struct Facts {
     pub off_bundle: Option<String>,
     /// Processes in uninterruptible wait (see [`parse_ps`]), for the stalled-compile finding.
     pub procs: Vec<ProcFact>,
+}
+
+/// A holder of local slots that is no task's ([`Facts::slot_holders`]).
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct SlotHolder {
+    pub label: String,
+    /// 0 when it gave none.
+    pub pid: u32,
+    pub held_ms: u64,
+    /// Resource and units held.
+    pub units: Vec<(String, u32)>,
 }
 
 /// One process from `ps -axo pid=,stat=,etime=,time=,command=`.
@@ -897,8 +911,15 @@ pub fn judge(x: &Facts, l: &Limits) -> Vec<Finding> {
                     )],
                 ));
             }
-            if t.in_state_ms > limit
+            // Slot and runner waits are not the step's own silence: those past do not count
+            // toward the limit, and the one open now is stuck:wait's to judge.
+            let waits_for_capacity = t
+                .waiting
+                .as_ref()
+                .is_some_and(|(on, _)| is_capacity_wait(on, None));
+            if t.in_state_ms.saturating_sub(t.capacity_wait_ms) > limit
                 && t.silent_ms >= l.stuck_min_ms
+                && !waits_for_capacity
                 && !t.pool_wait
                 && !t.grant_wait
                 && !frozen
@@ -1025,6 +1046,19 @@ pub fn judge(x: &Facts, l: &Limits) -> Vec<Finding> {
                 )
             }));
         }
+        evidence.extend(x.slot_holders.iter().map(|h| {
+            let units: Vec<String> = h.units.iter().map(|(r, n)| format!("{r}={n}")).collect();
+            let pid = match h.pid {
+                0 => "unknown".to_string(),
+                p => p.to_string(),
+            };
+            format!(
+                "not a task's: {} (pid {pid}) holds {} for {} min",
+                h.label,
+                units.join(", "),
+                mins(h.held_ms)
+            )
+        }));
         let saturated = saturated_pool(x, l, &slow);
         let (severity, summary) = if saturated {
             (
@@ -1539,6 +1573,39 @@ mod tests {
             out[0].evidence
         );
         assert!(out[0].evidence[0].ends_with("working 850 min, limit 815 min"));
+    }
+
+    #[test]
+    fn a_slot_wait_is_neither_a_silent_host_nor_a_stuck_task() {
+        let judged = |waiting: Option<u64>, capacity_min: u64| {
+            let x = Facts {
+                tasks: vec![TaskFact {
+                    id: 3767,
+                    state: "testing".into(),
+                    is_step: true,
+                    in_state_ms: 192 * MIN,
+                    typical_hi_ms: Some(52 * MIN),
+                    silent_ms: 58 * MIN,
+                    waiting: waiting.map(|m| {
+                        let on = "base check: Waiting for test-suite slot: 4th in line";
+                        (on.into(), m * MIN)
+                    }),
+                    capacity_wait_ms: capacity_min * MIN,
+                    ..Default::default()
+                }],
+                silent_hosts: vec![(3767, 58 * MIN)],
+                ..Default::default()
+            };
+            judge(&x, &l())
+        };
+        assert!(judged(Some(58), 58).is_empty());
+        assert_eq!(keys(&judged(Some(121), 121)), ["stuck:wait:3767"]);
+        // A past wait does not count toward the task's limit.
+        assert_eq!(keys(&judged(None, 58)), ["stuck:host:3767"]);
+        assert_eq!(
+            keys(&judged(None, 0)),
+            ["stuck:host:3767", "stuck:task:3767"]
+        );
     }
 
     #[test]
@@ -2206,6 +2273,21 @@ mod tests {
             .find(|fd| fd.key == "overloaded:slots")
             .cloned()
             .expect("overloaded:slots")
+    }
+
+    #[test]
+    fn overloaded_slots_names_the_holders_that_are_no_task_s() {
+        let mut x = pool_facts(36 * MIN, 60 * MIN, MIN, &[]);
+        x.slot_holders = vec![SlotHolder {
+            label: "interactive `cargo test`".into(),
+            pid: 4321,
+            held_ms: 100 * MIN,
+            units: vec![("compile".into(), 2), ("test-suite".into(), 1)],
+        }];
+        let s = slots(&judge(&x, &l()));
+        assert!(s.evidence.iter().any(|e| e
+            == "not a task's: interactive `cargo test` (pid 4321) holds compile=2, test-suite=1 \
+                for 100 min"));
     }
 
     #[test]

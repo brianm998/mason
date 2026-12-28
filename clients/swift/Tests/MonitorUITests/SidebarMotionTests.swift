@@ -86,6 +86,28 @@ final class SidebarMotionTests: XCTestCase {
         XCTAssertNotNil(on.normal)
     }
 
+    func testATileScrollIsSmoothOnlyForAClickWithMotion() {
+        let click = SidebarScroll(motion: on, appeared: false, unfolds: false)
+        XCTAssertEqual(click.animation, on.normal)
+        XCTAssertNotNil(click.animation)
+        XCTAssertEqual(click.delayMs, 0)
+        XCTAssertGreaterThan(SidebarScroll(motion: on, appeared: false, unfolds: true).delayMs, 0, "after the unfold")
+        for motion in [Motion(), Motion(enabled: true, reduced: true), on] {
+            for unfolds in [false, true] {
+                // The panel was hidden, or motion is off or reduced: at once.
+                let now = SidebarScroll(motion: motion, appeared: motion == on, unfolds: unfolds)
+                XCTAssertNil(now.animation)
+                XCTAssertEqual(now.delayMs, 0)
+            }
+        }
+        let m = model()
+        m.reveal(state: "developing")
+        XCTAssertFalse(m.scrollTargetUnfolds, "already open")
+        m.toggle(m.sidebar!.sections[0])
+        m.reveal(state: "developing")
+        XCTAssertTrue(m.scrollTargetUnfolds)
+    }
+
     func testSearchDoesNotAnimate() {
         let m = model()
         let memory = SidebarMotionMemory()

@@ -34,6 +34,7 @@ struct CpuSectionBody: View {
     var open: (() -> Void)? = nil
     @Binding var expanded: Bool
     @Binding var tip: String?
+    @Environment(\.motion) private var motion
 
     var body: some View {
         section("CPU (all projects)", theme: theme, open: open) {
@@ -47,13 +48,14 @@ struct CpuSectionBody: View {
                 history
                 ForEach(layout.rows, id: \.label) { legend($0) }
                 if !layout.more.isEmpty {
-                    Button((expanded ? "Hide: " : "") + layout.moreText) { expanded.toggle() }
+                    Button((expanded ? "Hide: " : "") + layout.moreText) { motion.toggle($expanded) }
                         .buttonStyle(.plain).foregroundStyle(theme.accent).font(theme.body())
                         .accessibilityIdentifier("cpu-more")
-                    if expanded { ForEach(layout.more, id: \.label) { legend($0) } }
+                    if expanded { ForEach(layout.more, id: \.label) { legend($0).transition(.opacity) } }
                 }
             }
         }
+        .clipped()
     }
 
     private var history: some View {
