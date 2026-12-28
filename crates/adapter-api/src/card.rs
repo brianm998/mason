@@ -960,7 +960,7 @@ fn lenient_wait_for(v: Option<&Value>) -> Vec<u64> {
     let mut out: Vec<u64> = vec![];
     for n in v.and_then(Value::as_array).into_iter().flatten() {
         match n.as_u64() {
-            Some(n) if n > 0 && !out.contains(&n) && out.len() < WAIT_FOR_MAX => out.push(n),
+            Some(n) if !out.contains(&n) && out.len() < WAIT_FOR_MAX => out.push(n),
             _ => {}
         }
     }
@@ -1009,9 +1009,9 @@ pub fn wait_problems(a: &Value) -> Vec<String> {
     for (i, o) in options.into_iter().flatten().enumerate() {
         let given = o.get("wait_for").filter(|v| !v.is_null());
         if let Some(v) = given {
-            let ok = v.as_array().is_some_and(|l| {
-                l.len() <= WAIT_FOR_MAX && l.iter().all(|n| n.as_u64().is_some_and(|n| n > 0))
-            });
+            let ok = v
+                .as_array()
+                .is_some_and(|l| l.len() <= WAIT_FOR_MAX && l.iter().all(Value::is_u64));
             if !ok {
                 p.push(format!(
                     "options[{i}].wait_for: a list of at most {WAIT_FOR_MAX} task numbers"
