@@ -252,7 +252,6 @@ struct Wait {
     branch: String,
     /// The branch's head when the task joined the queue: the commit the batch merges.
     head: String,
-    rank: u64,
     ready_at: u64,
     footprint: Footprint,
 }
@@ -2056,6 +2055,44 @@ fn rank_of(p: Priority, task: TaskId) -> u64 {
     p * 1_000_000_000 + task.0
 }
 
+/// A waiting task as the planner sees it. Its rank comes from the task's priority as it is now,
+/// not as it was when the task joined the queue, so a change applies to the next plan.
+fn candidate(
+    reads: &QueueReads,
+    world: Option<&mason_engine::World>,
+    cfg: &LandingConfig,
+    red_tasks: &BTreeSet<u64>,
+    w: &Wait,
+) -> Candidate {
+    let (d, pid) = (reads.d, reads.pid);
+    let priority = world
+        .and_then(|x| x.tasks.get(&w.task).map(|t| t.priority))
+        .unwrap_or(Priority::Normal);
+    // Read before the literal: its guard would live to the end of the statement, and
+    // `difficult_of` takes the same lock (a self-deadlock).
+    let passed_over = d
+        .landing
+        .lock()
+        .passed_over
+        .get(&w.task.0)
+        .copied()
+        .unwrap_or(0);
+    Candidate {
+        id: w.task.0,
+        rank: rank_of(priority, w.task),
+        ready_at: w.ready_at,
+        footprint: w.footprint.clone(),
+        apart_from: apart_of(d, pid, w.task.0),
+        predicted_apart: predicted_of(d, pid, w.task.0),
+        lane: w.footprint.lane,
+        untested: untested_debt(d, pid, w.task).is_some(),
+        passed_over,
+        difficult: difficult_of(d, pid, w.task.0, &w.footprint.files, cfg).is_some(),
+        risk: risk_in(reads, w.task, &w.footprint.files),
+        red: red_tasks.contains(&w.task.0),
+    }
+}
+
 // ---- configuration ------------------------------------------------------------
 
 /// Why the landing configuration gave no answer.
@@ -2088,11 +2125,11 @@ fn read_config_text(p: &crate::config::ProjectCfg) -> Result<String, String> {
         return read_config_text_uncached(p);
     };
     let key = (p.path.clone(), tip, CONFIG_PATH.to_string());
-    if let Some(t) = config_text_cache_get(&key) {
+    if let Some(t) = CONFIG_TEXTS.get(&key) {
         return Ok(t);
     }
     let text = read_config_text_uncached(p)?;
-    config_text_cache_put(key, text.clone());
+    CONFIG_TEXTS.put(key, text.clone());
     Ok(text)
 }
 
@@ -2105,25 +2142,37 @@ const CONFIG_TEXT_KEPT: usize = 64;
 
 type ConfigKey = (std::path::PathBuf, String, String);
 
-static CONFIG_TEXTS: std::sync::Mutex<Vec<(ConfigKey, String)>> = std::sync::Mutex::new(Vec::new());
+static CONFIG_TEXTS: ConfigTexts = ConfigTexts::new();
 
-fn config_text_cache_get(key: &ConfigKey) -> Option<String> {
-    CONFIG_TEXTS
-        .lock()
-        .unwrap_or_else(|e| e.into_inner())
-        .iter()
-        .find(|(k, _)| k == key)
-        .map(|(_, t)| t.clone())
-}
+/// The texts [`read_config_text`] has read, newest last. The daemon has one ([`CONFIG_TEXTS`]);
+/// each test makes its own, so one filling it cannot evict another's entries.
+struct ConfigTexts(std::sync::Mutex<Vec<(ConfigKey, String)>>);
 
-fn config_text_cache_put(key: ConfigKey, text: String) {
-    let mut g = CONFIG_TEXTS.lock().unwrap_or_else(|e| e.into_inner());
-    // Newest last; the oldest goes first. One repo keeps only its newest tip.
-    g.retain(|(k, _)| !(k.0 == key.0 && k.2 == key.2));
-    if g.len() >= CONFIG_TEXT_KEPT {
-        g.remove(0);
+impl ConfigTexts {
+    const fn new() -> ConfigTexts {
+        ConfigTexts(std::sync::Mutex::new(Vec::new()))
     }
-    g.push((key, text));
+
+    fn entries(&self) -> std::sync::MutexGuard<'_, Vec<(ConfigKey, String)>> {
+        self.0.lock().unwrap_or_else(|e| e.into_inner())
+    }
+
+    fn get(&self, key: &ConfigKey) -> Option<String> {
+        self.entries()
+            .iter()
+            .find(|(k, _)| k == key)
+            .map(|(_, t)| t.clone())
+    }
+
+    fn put(&self, key: ConfigKey, text: String) {
+        let mut g = self.entries();
+        // Newest last; the oldest goes first. One repo keeps only its newest tip.
+        g.retain(|(k, _)| !(k.0 == key.0 && k.2 == key.2));
+        if g.len() >= CONFIG_TEXT_KEPT {
+            g.remove(0);
+        }
+        g.push((key, text));
+    }
 }
 
 fn read_config_text_uncached(p: &crate::config::ProjectCfg) -> Result<String, String> {
@@ -2406,17 +2455,11 @@ pub fn submit_and_wait(c: &Ctx, head: &str) -> Option<Verdict> {
     }
     d.landing.clear(pid, ENV_WAIT_KEY);
     let footprint = task_footprint(d, &c.project, c.task, head);
-    let priority = d
-        .world()
-        .ok()
-        .and_then(|w| w.tasks.get(&c.task).map(|t| t.priority))
-        .unwrap_or(Priority::Normal);
     let wait = Wait {
         task: c.task,
         run: c.run,
         branch: c.branch.clone(),
         head: head.to_string(),
-        rank: rank_of(priority, c.task),
         ready_at: landing_clock(d).saturating_sub(first_submit_age_s(d, c)),
         footprint,
     };
@@ -5408,6 +5451,7 @@ fn planned_candidates(d: &Daemon, pid: ProjectId) -> Option<(Vec<Candidate>, Lan
     let mut normal: Vec<Candidate> = vec![];
     let red_tasks = red_fix_ids(d);
     let reads = QueueReads::new(d, pid);
+    let world = d.world().ok();
     let flags = d.store.landing_flags().unwrap_or_default();
     // What `form_and_start` does: while a red fix waits or a batch of them runs, the plan leaves
     // out the tasks that wait for it.
@@ -5429,29 +5473,7 @@ fn planned_candidates(d: &Daemon, pid: ProjectId) -> Option<(Vec<Candidate>, Lan
         {
             continue;
         }
-        // Read before the literal: its guard would live to the end of the statement, and
-        // `difficult_of` takes the same lock.
-        let passed_over = d
-            .landing
-            .lock()
-            .passed_over
-            .get(&w.task.0)
-            .copied()
-            .unwrap_or(0);
-        normal.push(Candidate {
-            id: w.task.0,
-            rank: w.rank,
-            ready_at: w.ready_at,
-            footprint: w.footprint.clone(),
-            apart_from: apart_of(d, pid, w.task.0),
-            predicted_apart: predicted_of(d, pid, w.task.0),
-            lane: w.footprint.lane,
-            untested: untested_debt(d, pid, w.task).is_some(),
-            passed_over,
-            difficult: difficult_of(d, pid, w.task.0, &w.footprint.files, &cfg).is_some(),
-            risk: risk_in(&reads, w.task, &w.footprint.files),
-            red: red_tasks.contains(&w.task.0),
-        });
+        normal.push(candidate(&reads, world.as_deref(), &cfg, &red_tasks, w));
     }
     Some((normal, cfg))
 }
@@ -6209,6 +6231,7 @@ fn form_and_start(
     // verifying is left to finish; the owner's force and land-now marks still stand.
     let red_tasks = red_fix_ids(d);
     let reads = QueueReads::new(d, pid);
+    let world = d.world().ok();
     let (red_lane, held) = red_lane_holds(&reads, &waiting, &red_tasks, freeze.as_ref());
     let mut singles: Vec<(Wait, String)> = vec![];
     // Tasks that qualify to land alone under `verify = "after"`: they land together (#3131).
@@ -6289,29 +6312,7 @@ fn form_and_start(
                         }
                     }
                 }
-                // Read in its own statement: a guard taken inside the literal below lives to the
-                // end of the `push`, and `difficult_of` takes the same lock (a self-deadlock).
-                let passed_over = d
-                    .landing
-                    .lock()
-                    .passed_over
-                    .get(&w.task.0)
-                    .copied()
-                    .unwrap_or(0);
-                normal.push(Candidate {
-                    id: w.task.0,
-                    rank: w.rank,
-                    ready_at: w.ready_at,
-                    footprint: w.footprint.clone(),
-                    apart_from: apart_of(d, pid, w.task.0),
-                    predicted_apart: predicted_of(d, pid, w.task.0),
-                    lane: w.footprint.lane,
-                    untested: untested_debt(d, pid, w.task).is_some(),
-                    passed_over,
-                    difficult: difficult_of(d, pid, w.task.0, &w.footprint.files, &cfg).is_some(),
-                    risk: risk_in(&reads, w.task, &w.footprint.files),
-                    red: red_tasks.contains(&w.task.0),
-                });
+                normal.push(candidate(&reads, world.as_deref(), &cfg, &red_tasks, w));
             }
         }
     }
@@ -25323,40 +25324,40 @@ mod tests {
 
     #[test]
     fn the_config_text_is_kept_by_repo_and_tip_and_only_a_few_are_kept() {
-        use super::{config_text_cache_get as get, config_text_cache_put as put};
-        put(key("/cfgtest/a", "t1"), "one".into());
-        assert_eq!(get(&key("/cfgtest/a", "t1")).as_deref(), Some("one"));
-        assert_eq!(get(&key("/cfgtest/a", "t2")), None, "another tip is a miss");
+        let texts = super::ConfigTexts::new();
+        texts.put(key("/cfgtest/a", "t1"), "one".into());
+        assert_eq!(texts.get(&key("/cfgtest/a", "t1")).as_deref(), Some("one"));
+        assert_eq!(texts.get(&key("/cfgtest/a", "t2")), None, "another tip is a miss");
         assert_eq!(
-            get(&key("/cfgtest/b", "t1")),
+            texts.get(&key("/cfgtest/b", "t1")),
             None,
             "another repo is a miss"
         );
         // The base moved: the new tip replaces the old one for that repo.
-        put(key("/cfgtest/a", "t2"), "two".into());
-        assert_eq!(get(&key("/cfgtest/a", "t1")), None);
-        assert_eq!(get(&key("/cfgtest/a", "t2")).as_deref(), Some("two"));
+        texts.put(key("/cfgtest/a", "t2"), "two".into());
+        assert_eq!(texts.get(&key("/cfgtest/a", "t1")), None);
+        assert_eq!(texts.get(&key("/cfgtest/a", "t2")).as_deref(), Some("two"));
         // Never more than the cap, however many repos come.
         for i in 0..(2 * super::CONFIG_TEXT_KEPT) {
-            put(key(&format!("/cfgtest/many{i}"), "t"), "x".into());
+            texts.put(key(&format!("/cfgtest/many{i}"), "t"), "x".into());
         }
-        let kept = super::CONFIG_TEXTS.lock().unwrap().len();
+        let kept = texts.entries().len();
         assert!(kept <= super::CONFIG_TEXT_KEPT, "kept {kept}");
     }
 
     #[test]
     fn landing_config_text_is_cached_by_base_sha() {
-        use super::{config_text_cache_get as get, config_text_cache_put as put};
+        let texts = super::ConfigTexts::new();
         // More projects than the cache once held (8): each stays at its tip, none is evicted by
         // the others' reads, so a pass over all of them starts no git after the first.
         let n = 20;
         for i in 0..n {
-            put(key(&format!("/cfgsha/{i}"), "tip"), format!("text{i}"));
+            texts.put(key(&format!("/cfgsha/{i}"), "tip"), format!("text{i}"));
         }
         for _round in 0..3 {
             for i in 0..n {
                 assert_eq!(
-                    get(&key(&format!("/cfgsha/{i}"), "tip")).as_deref(),
+                    texts.get(&key(&format!("/cfgsha/{i}"), "tip")).as_deref(),
                     Some(format!("text{i}").as_str()),
                     "project {i} missed"
                 );
@@ -26595,7 +26596,6 @@ mod red_lane_plan_tests {
             run: StepRunId(task),
             branch: String::new(),
             head: String::new(),
-            rank: task,
             ready_at: 0,
             footprint,
         };
@@ -26801,7 +26801,6 @@ mod queue_reads_tests {
             run: StepRunId(task.0),
             branch: String::new(),
             head: String::new(),
-            rank: task.0,
             ready_at: 0,
             footprint,
         }
@@ -26817,6 +26816,45 @@ mod queue_reads_tests {
         let (normal, _) = planned_candidates(d, pid).unwrap();
         let reads = mason_store::reads_on_this_thread() - before;
         (normal.iter().map(|c| (c.id, c.risk)).collect(), reads)
+    }
+
+    #[test]
+    fn a_priority_change_moves_a_task_that_already_waits_to_land() {
+        let dir = tempfile::tempdir().unwrap();
+        let (d, pid) = daemon(dir.path());
+        let file = |title: &str, path: &str| wait(&d, pid, title, plan::Lane::Rust, path, "cargo");
+        let mut waiting = [
+            file("one", "crates/a/src/a.rs"),
+            file("two", "crates/b/src/b.rs"),
+            file("three", "crates/c/src/c.rs"),
+        ];
+        waiting[2].ready_at = 7;
+        let [one, two, three] = [waiting[0].task, waiting[1].task, waiting[2].task];
+        d.landing.lock().waiting.insert(pid, waiting.to_vec());
+        d.landing.lock().passed_over.insert(three.0, 1);
+        let set = |task: TaskId, priority: Priority| {
+            d.emit(EventKind::TrackerEdited {
+                task,
+                title: "t".into(),
+                body: String::new(),
+                priority,
+            })
+            .unwrap();
+        };
+        let order = || planned_groups(&d, pid)[0].tasks.clone();
+        assert_eq!(order(), [one.0, two.0, three.0]);
+
+        set(three, Priority::Urgent);
+        assert_eq!(order(), [three.0, one.0, two.0]);
+        let (normal, _) = planned_candidates(&d, pid).unwrap();
+        let moved = normal.iter().find(|c| c.id == three.0).unwrap();
+        assert_eq!(priority_of_rank(moved.rank), "urgent");
+        // It keeps what it had earned in the queue.
+        assert_eq!((moved.ready_at, moved.passed_over), (7, 1));
+
+        set(three, Priority::Normal);
+        set(one, Priority::Low);
+        assert_eq!(order(), [two.0, three.0, one.0]);
     }
 
     #[test]
