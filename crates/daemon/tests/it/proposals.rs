@@ -875,4 +875,17 @@ fn a_defect_three_tasks_report_is_filed_once_as_proposed() {
         "{e}"
     );
     assert_eq!(task_count(d), n + 4);
+
+    // Three tasks that share a file and a test name, with no line, are one defect too.
+    let test = "census::a_name_added_states_a_reason";
+    let say = |from, title: &str, what: &str| {
+        let ev = format!("{MASON_FILE} {what}: {test}");
+        proposals::file(d, &filing(from, c, title, &ev, false))
+    };
+    let e = say(p.client, "reason goes missing", "regeneration drops it").unwrap_err();
+    assert!(e.contains("seen 1 time"), "{e}");
+    let e = say(second, "regenerating reds develop", "batch failed there").unwrap_err();
+    assert!(e.contains("seen 2 times"), "{e}");
+    let filed = say(third, "stale row blames others", "a branch was sent back").unwrap();
+    assert!(filed.proposed);
 }
