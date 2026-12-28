@@ -7129,10 +7129,14 @@ struct CauseHunt {
     since_ms: Mutex<Option<u64>>,
     /// The batch is in its red ladder: past the cap, what it runs stops.
     hunting: std::sync::atomic::AtomicBool,
+    /// Since when the cap's time stands still, on the cause clock: a run cut off at its limit is
+    /// run again, which is not yet a search for a cause (decision 4168).
+    held_ms: Mutex<Option<u64>>,
 }
 
 impl CauseHunt {
     fn start(&self, d: &Daemon) {
+        self.resume(d);
         self.since_ms
             .lock()
             .unwrap_or_else(|e| e.into_inner())
@@ -7146,12 +7150,37 @@ impl CauseHunt {
             .store(false, std::sync::atomic::Ordering::SeqCst);
     }
 
+    /// In the red ladder, so Land now stops its runs, but with no cap time passing.
+    fn hold(&self, d: &Daemon) {
+        *self.held_ms.lock().unwrap_or_else(|e| e.into_inner()) = Some(d.landing.cause_now_ms(d));
+        self.hunting
+            .store(true, std::sync::atomic::Ordering::SeqCst);
+    }
+
+    /// The cap's time runs again; what passed while it stood still does not count.
+    fn resume(&self, d: &Daemon) {
+        let held = self
+            .held_ms
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .take();
+        let mut since = self.since_ms.lock().unwrap_or_else(|e| e.into_inner());
+        if let (Some(at), Some(since)) = (held, since.as_mut()) {
+            *since += d.landing.cause_now_ms(d).saturating_sub(at);
+        }
+    }
+
     fn hunting(&self) -> bool {
         self.hunting.load(std::sync::atomic::Ordering::SeqCst)
     }
 
     fn over(&self, d: &Daemon, cap: Duration) -> bool {
         self.hunting()
+            && self
+                .held_ms
+                .lock()
+                .unwrap_or_else(|e| e.into_inner())
+                .is_none()
             && self
                 .since_ms
                 .lock()
@@ -7441,6 +7470,7 @@ impl Runner {
             dropped: Default::default(),
             runs: Default::default(),
             batch_id: Default::default(),
+            landed: Default::default(),
             steps: Default::default(),
             step_round: Default::default(),
             ci,
@@ -7559,6 +7589,8 @@ struct Runner {
     /// Makes each suite run's host id its own: a host id names one run.
     runs: std::sync::atomic::AtomicU64,
     batch_id: std::sync::atomic::AtomicU64,
+    /// The batch has landed: what it runs from now on is a run after a landing.
+    landed: std::sync::atomic::AtomicBool,
     /// The landing step the batch is in (#2657): reporting only.
     steps: Mutex<StepTrack>,
     /// The verification round the batch is in, as its steps are recorded.
@@ -9838,7 +9870,14 @@ impl Runner {
             let mut reds_named = String::new();
             'red: {
                 if !vr.green {
-                    self.hunt.start(d);
+                    // A run that was only cut off is not yet a red to search: the cap waits.
+                    if vr.only_unfinished()
+                        && !self.ev.floor_red.load(std::sync::atomic::Ordering::SeqCst)
+                    {
+                        self.hunt.hold(d);
+                    } else {
+                        self.hunt.start(d);
+                    }
                     reds_at_red = vr.failed.clone();
                     reds_named = still_red_names(&vr.failed, &vr.failing);
                     self.link.set_red(Some(RedHunt {
@@ -10290,6 +10329,11 @@ impl Runner {
                             .map_or(0, |i| i + 1);
                         ladder.insert(shortcut, None);
                     }
+                    // A cut-off run is run again before anything else, whatever the ladder names.
+                    if timeout_only {
+                        ladder.retain(|r| *r != Some(Rung::RerunFailed));
+                        ladder.push_front(Some(Rung::RerunFailed));
+                    }
                     'ladder: {
                         while let Some(step) = ladder.pop_front() {
                             // A later batch has shown the whole red is not this one's (#3569): verify
@@ -10739,6 +10783,7 @@ impl Runner {
                                         &log_dir,
                                         &format!("b{batch_id}-r{rounds}x"),
                                     );
+                                    self.hunt.resume(d);
                                     capped!('outer);
                                     red_tests::record(
                                         &d.store,
@@ -10769,6 +10814,7 @@ impl Runner {
                                         vr.unfinished = r2.unfinished;
                                         vr.notes = r2.notes;
                                         timeout_only = false;
+                                        self.hunt.start(d);
                                         self.rejudge_start(
                                             &def,
                                             &vr,
@@ -10785,7 +10831,8 @@ impl Runner {
                                             .get(suite)
                                             .into_iter()
                                             .flatten()
-                                            .filter(|t| now.contains(t))
+                                            // A script that never started was not running.
+                                            .filter(|t| now.contains(t) && crate::exhausted::ran(t))
                                             .cloned()
                                             .collect();
                                         if both.is_empty()
@@ -10812,29 +10859,28 @@ impl Runner {
                                             })
                                             .collect::<Vec<_>>()
                                             .join("; ");
-                                        // One member and nobody to split: the member is parked with
-                                        // the note and lands as a round of its own later, instead of
-                                        // the batch freezing the project's landing on the owner.
-                                        if active.len() == 1 {
-                                            let id = active[0].id;
-                                            self.park(
-                                                &mut parked,
-                                                &mut active,
-                                                &[id],
-                                                batch_id,
-                                                &vr,
-                                            );
-                                            let n = parked.len();
-                                            parked[n - 1].reason.push_str(&format!(
-                                        "; {TIMED_OUT_TWICE} in {} with no test running at both kills ({running})",
-                                        again.join(", ")
-                                    ));
-                                            continue 'outer;
-                                        }
+                                        // Nothing is proven about any member: none goes back,
+                                        // lands or is run a third time. Each waits in landing,
+                                        // held, until the owner lifts the hold (decision 4168).
                                         let why = format!(
-                                    "batch #{batch_id} {TIMED_OUT_TWICE} in {}; no test was still running at both kills, so nobody is blamed and the batch is held. Still running at the second kill: {running}",
+                                    "batch #{batch_id} {TIMED_OUT_TWICE} in {}; no test was still running at both kills, so nobody is blamed and nothing lands: its tasks wait in landing, held, until `mason task hold <id> --off`. Still running at the second kill: {running}",
                                     again.join(", ")
                                 );
+                                        let reason = format!(
+                                    "batch #{batch_id} {TIMED_OUT_TWICE} in {} and no test failed",
+                                    again.join(", ")
+                                );
+                                        if self.link.abandoned().is_none() {
+                                            for t in active.iter().filter(|t| !self.left(t.id)) {
+                                                crate::landing_hold::after_timeouts(
+                                                    d,
+                                                    TaskId(t.id),
+                                                    &reason,
+                                                );
+                                                deferred.push(t.id);
+                                                deferred_why.insert(t.id, why.clone());
+                                            }
+                                        }
                                         self.d.landing.raise(
                                             self.pid,
                                             "timeout",
@@ -10844,10 +10890,20 @@ impl Runner {
                                         self.d.poke();
                                         break 'outer Err(why);
                                     }
+                                    // The same test hung twice: from here it is a search for a
+                                    // cause, and the cap's time runs.
+                                    self.hunt.start(d);
+                                    // Alone, it goes back only after the base was read (#4325).
                                     if active.len() == 1 {
-                                        let id = active[0].id;
-                                        self.park(&mut parked, &mut active, &[id], batch_id, &vr);
-                                        continue 'outer;
+                                        let names: Vec<&str> =
+                                            same.values().flatten().map(String::as_str).collect();
+                                        end_hunt!(
+                                            'outer,
+                                            format!(
+                                                "batch #{batch_id} {TIMED_OUT_TWICE} with the same test(s) running: {}",
+                                                names.join(", ")
+                                            )
+                                        );
                                     }
                                     // A half divides again instead of being searched (#4325).
                                     if half {
@@ -12954,7 +13010,10 @@ impl Runner {
                     if let Some(w) = self.waits.iter().find(|w| w.task.0 == *id) {
                         let q = g.waiting.entry(self.pid).or_default();
                         q.retain(|x| x.task != w.task);
-                        q.push(w.clone());
+                        // A held task joins no batch: its step sees the hold and waits it out.
+                        if crate::landing_hold::of(d, w.task).is_none() {
+                            q.push(w.clone());
+                        }
                     }
                 }
             }
@@ -14328,6 +14387,21 @@ impl Runner {
         for w in &self.waits {
             let failed = self.d.store.task_step_reds(w.task.0).unwrap_or_default();
             reds.extend(failed.into_iter().flat_map(|(_, names)| names));
+            // What the member's runs passed on trees it may have no green step on: the
+            // selection says what has changed since each.
+            for (tree, passed) in
+                crate::suites::earlier_passes(&self.d, &project, def, suite, w.task.0, &known)
+            {
+                recorded = true;
+                if tree == whole {
+                    same_tree.extend(passed);
+                    continue;
+                }
+                let picked = crate::suites::picked_since(def, suite, wt, &tree, &pkgs, &known)
+                    .map_err(|why| run_whole.push(why))
+                    .ok();
+                members.push(crate::cross_member::Member { passed, picked });
+            }
             let green = self.d.store.last_task_step_green(w.task.0).ok().flatten();
             let (Some((gt, _)), Some(head_tree)) = (green, tree_of(&w.head)) else {
                 continue;
@@ -14357,7 +14431,7 @@ impl Runner {
                 .ok();
             members.push(crate::cross_member::Member { passed, picked });
         }
-        if !on_head {
+        if !on_head && !recorded {
             return Err("no member has a green test step on its current head".into());
         }
         if !recorded {
@@ -16860,6 +16934,12 @@ impl Runner {
             Some(t) => self.d.rank_for(&t, def, &step).landing(),
             None => return Err("the batch's first task is gone".into()),
         };
+        // Only before it lands may the batch take the slot kept for landing.
+        let rank = if self.landed.load(std::sync::atomic::Ordering::SeqCst) {
+            rank
+        } else {
+            rank.unlanded_batch()
+        };
         Ok(Some(crate::remote::BatchOwner {
             task: first,
             rank,
@@ -16925,13 +17005,37 @@ impl Runner {
                 )
             })
         });
-        let lease = self.hold(def, needs.clone(), watch)?;
+        // A reopened batch whose suite still runs under the host it started takes that host's
+        // slots; asking again would queue it behind its own command.
+        let lease = match self.take_over_host_slots(def, &needs, watch)? {
+            Some(l) => Some(l),
+            None => self.hold(def, needs.clone(), watch)?,
+        };
         let cover = crate::suites::BatchCover {
             owner: self.owner(def, watch)?.map(Arc::new),
             held: (lease.is_some() || bound).then_some(needs),
             ..Default::default()
         };
         Ok((lease, cover))
+    }
+
+    /// The lease on `needs` that a host of this batch, still running since before a restart,
+    /// holds for it (`None`: there is no such host, or the batch has landed).
+    fn take_over_host_slots(
+        &self,
+        def: &mason_definition::Definition,
+        needs: &mason_scheduler::Needs,
+        watch: bool,
+    ) -> Result<Option<crate::sched::Lease>, String> {
+        if self.landed.load(std::sync::atomic::Ordering::SeqCst) {
+            return Ok(None);
+        }
+        let batch = self.batch_id.load(std::sync::atomic::Ordering::SeqCst);
+        Ok(self.owner(def, watch)?.and_then(|o| {
+            self.d
+                .broker
+                .take_over_batch_host(batch, o.task, needs, o.rank)
+        }))
     }
 
     /// How many tests the ledger has excused of the red round's red so far, reading it again
@@ -22555,6 +22659,7 @@ impl Runner {
         def: &mason_definition::Definition,
         log_dir: &Path,
     ) {
+        self.landed.store(true, std::sync::atomic::Ordering::SeqCst);
         // Kept until its run has finished, so a restart in between runs it again (#3012).
         let name = self.project().id.clone();
         let _ = self.d.store.add_postland_pending(&name, batch_id, commit);
@@ -23500,6 +23605,7 @@ impl Runner {
         def: &mason_definition::Definition,
         log_dir: &Path,
     ) -> Option<PostLandEnd> {
+        self.landed.store(true, std::sync::atomic::Ordering::SeqCst);
         let d = &self.d;
         let p = self.project().clone();
         let tier = self.cfg.post_land().cloned()?;
