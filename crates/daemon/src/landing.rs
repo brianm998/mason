@@ -5298,10 +5298,8 @@ impl<'a> QueueReads<'a> {
     }
 }
 
-/// The footprints of the red fixes waiting that can land now, so the rest of the queue waits for
-/// them. Only a fix the red pause counts as live (it fails nothing, asks the owner nothing, waits for no approval),
-/// that a freeze does not hold back, and while the pause is inside `red_pause_max_s` (0 turns
-/// the lane off with the pause). A red fix that cannot move never holds the queue.
+/// Footprints of live red fixes that can land before `red_lane_max_s` expires.
+/// A fix held by a freeze cannot move and never holds the queue.
 fn live_red_fixes(
     reads: &QueueReads,
     waiting: &[Wait],
@@ -5310,7 +5308,7 @@ fn live_red_fixes(
 ) -> Vec<Footprint> {
     let (d, pid) = (reads.d, reads.pid);
     let Ok(w) = d.world() else { return vec![] };
-    let cap = d.project(pid).map_or(0, |p| p.red_pause_max_s);
+    let cap = d.project(pid).map_or(0, |p| p.red_lane_max_s);
     waiting
         .iter()
         .filter(|x| red_tasks.contains(&x.task.0))
@@ -5323,10 +5321,9 @@ fn live_red_fixes(
         .collect()
 }
 
-/// Does a running batch of `pid` consist of red fixes? Always no when the project turned the
-/// red pause off (`red_pause_max_s = 0`): the lane and the pause are one switch.
+/// Is the lane enabled and a batch of red fixes already running?
 fn red_batch_running(d: &Daemon, pid: ProjectId) -> bool {
-    if d.project(pid).is_none_or(|p| p.red_pause_max_s == 0) {
+    if d.project(pid).is_none_or(|p| p.red_lane_max_s == 0) {
         return false;
     }
     d.landing

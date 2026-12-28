@@ -316,6 +316,14 @@ pub static KEYS: &[K] = &[
         Plain,
         Live,
     ),
+    k(
+        "red_lane_max_s",
+        "limits",
+        Int(0, NOLIM),
+        "10800",
+        Plain,
+        Live,
+    ),
     k("stuck_after_h", "limits", Int(0, NOLIM), "6", Plain, Live),
     k("small_run_s", "limits", Int(0, NOLIM), "180", Plain, Live),
     // -- Testing and builds
@@ -1092,7 +1100,11 @@ fn entry(
         "writable": why.is_none(), "why_not": why,
         "can_unset": why.is_none() && item.is_some(),
         "sensitivity": k.sens.name(), "needs_confirmation": k.sens.local_only(),
-        "effect": k.eff.name(), "effect_text": k.eff.text(),
+        "effect": k.eff.name(), "effect_text": match path {
+            "red_pause_max_s" | "red_lane_max_s" =>
+                "the next time the daemon reads it. red_pause_max_s pauses admission and red_lane_max_s gives red fixes priority in landing. Both count seconds from the first live fix's admission. Zero disables only that setting.",
+            _ => k.eff.text(),
+        },
     })
 }
 
