@@ -257,6 +257,7 @@ fn run_on_tip(
                 runners: lease.as_ref().and_then(|l| l.granted_runners()),
                 ..Cover::default()
             },
+            local_passes: false,
         };
         let tree = Tree {
             tree: git::run(&wt, &["rev-parse", "HEAD^{tree}"])
