@@ -9,6 +9,7 @@
 //! gather the facts.
 
 use crate::daemon::Daemon;
+use crate::rowreads::RowReads;
 use mason_core::{ProjectId, State, Task};
 use mason_engine::World;
 
@@ -132,10 +133,18 @@ impl Daemon {
     /// The cap's hold on task `t`: [`Self::in_flight_hold`], unless the project is frozen and `t`
     /// is a fix task of the freeze (#2978).
     pub fn in_flight_hold_for(&self, w: &World, t: &Task) -> Option<u32> {
+        self.in_flight_hold_with(w, t, self)
+    }
+
+    /// [`Self::in_flight_hold_for`], asking `reads` about the freeze.
+    pub(crate) fn in_flight_hold_with(
+        &self,
+        w: &World,
+        t: &Task,
+        reads: &dyn RowReads,
+    ) -> Option<u32> {
         let cap = self.in_flight_hold(w, t.project)?;
-        if crate::redfix::is_red_fix(t)
-            || crate::attention::is_freeze_fix(self, w, t, crate::daemon::now_ms())
-        {
+        if crate::redfix::is_red_fix(t) || reads.freeze_fix(w, t) {
             return None;
         }
         Some(cap)
@@ -143,7 +152,18 @@ impl Daemon {
 
     /// Does the cap hold `t` back only for want of the freeze exception it has?
     pub fn admitted_past_cap(&self, w: &World, t: &Task) -> bool {
-        self.in_flight_hold(w, t.project).is_some() && self.in_flight_hold_for(w, t).is_none()
+        self.admitted_past_cap_with(w, t, self)
+    }
+
+    /// [`Self::admitted_past_cap`], asking `reads` about the freeze.
+    pub(crate) fn admitted_past_cap_with(
+        &self,
+        w: &World,
+        t: &Task,
+        reads: &dyn RowReads,
+    ) -> bool {
+        self.in_flight_hold(w, t.project).is_some()
+            && self.in_flight_hold_with(w, t, reads).is_none()
     }
 
     /// What a client shows beside the cap (#2839): the project's cap (`None` when unset or 0),
