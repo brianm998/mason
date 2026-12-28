@@ -569,6 +569,19 @@ fn hung_child() {
     cmd.arg("600");
     let mut child = support::GroupChild::spawn(&mut cmd).unwrap();
     slots::note_child(child.id());
+    // A step host of the test's daemon, which was asked to stop and has not.
+    let data = tempfile::tempdir().unwrap();
+    let host = data.path().join("h").join("t1r2-test");
+    std::fs::create_dir_all(&host).unwrap();
+    std::fs::write(
+        host.join("host.kv"),
+        "id=t1r2-test\nhost_pid=999999999\nchild_pid=999999999\nsock=/none\n\
+         started_ms=1\nheartbeat_ms=1\n",
+    )
+    .unwrap();
+    mason_step_host::registry::note_stop(&host, "daemon", "sent to the host");
+    slots::note_dir(data.path());
+    let _waiting = slots::waiting("the host to be stopped");
     std::thread::sleep(std::time::Duration::from_millis(20));
     assert_eq!(slots::kill_hung(std::time::Duration::from_millis(1)), 1);
     let _ = child.wait();
@@ -593,4 +606,17 @@ fn the_hung_line_reaches_the_log() {
     assert_eq!(f[2], "hung_child", "{line}");
     assert_eq!(&f[3..5], ["killed", "after"], "{line}");
     assert!(f[5].parse::<u64>().is_ok() && f[6] == "s", "{line}");
+    let details: Vec<&str> = err
+        .lines()
+        .filter_map(|l| l.strip_prefix("mason-world-hung-detail hung_child "))
+        .collect();
+    assert_eq!(details.len(), 3, "{err}");
+    assert_eq!(details[0], "waiting for: the host to be stopped");
+    assert!(
+        details[1].starts_with("host t1r2-test (child 999999999): lost")
+            && details[1].ends_with("daemon: sent to the host"),
+        "{}",
+        details[1]
+    );
+    assert!(details[2].ends_with(": SIGKILL sent"), "{}", details[2]);
 }
