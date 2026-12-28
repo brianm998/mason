@@ -110,10 +110,6 @@ fn land_now_passes_a_pause() {
 
 #[test]
 fn a_running_batch_does_not_push_until_the_pause_is_lifted() {
-    running_body()
-}
-
-fn running_body() {
     let dir = tempfile::tempdir().unwrap();
     let (assembled, go) = (dir.path().join("assembled"), dir.path().join("go"));
     // The batch is held after its assembly until the pause is on.
@@ -129,27 +125,21 @@ fn running_body() {
     w.s.push_files(&[("other.txt", "o")], "the base moves");
     let tip = sh(&w.s.origin, &["rev-parse", "main"]);
     std::fs::write(&go, "").unwrap();
-    wait_for_reporting(
-        "the batch to wait before its push",
-        180,
-        || {
-            w.d.progress_of_task(t).iter().any(|p| {
-                p.message.contains(
-                    "waits to push until the pause ends: landing is paused by brian \
-                     (landing for scratch)",
-                )
-            })
-        },
-        || {
-            format!(
-                "{}\nprogress: {:?}\nmain moved: {}\n{}",
-                describe_batches(&w.d),
-                w.d.progress_of_task(t),
-                sh(&w.s.origin, &["rev-parse", "main"]) != tip,
-                describe_task(&w.d, t)
+    let waiting = || {
+        w.d.progress_of_task(t).into_iter().find(|p| {
+            p.message.contains(
+                "waits to push until the pause ends: landing is paused by brian \
+                 (landing for scratch)",
             )
-        },
-    );
+        })
+    };
+    wait_for("the batch to wait before its push", 180, || {
+        waiting().is_some()
+    });
+    // Another writer of the record, as the progress ticker is, does not take the reason away.
+    let run = StepRunId(waiting().unwrap().run);
+    w.d.progress_message(run, "batch: merging onto develop");
+    wait_for("the reason to show again", 180, || waiting().is_some());
     assert_eq!(sh(&w.s.origin, &["rev-parse", "main"]), tip);
     assert!(!w.landed(t));
     lift(&w);
@@ -167,99 +157,4 @@ fn the_queue_moves_when_a_pause_expires() {
     wait_for("the task to land", 300, || w.landed(ids[0]));
     let rows = batches(&w);
     assert!(rows.iter().all(|b| b.at >= until), "{until}: {rows:?}");
-}
-
-#[test]
-fn a_running_batch_does_not_push_until_the_pause_is_lifted_0() {
-    running_body()
-}
-
-#[test]
-fn a_running_batch_does_not_push_until_the_pause_is_lifted_1() {
-    running_body()
-}
-
-#[test]
-fn a_running_batch_does_not_push_until_the_pause_is_lifted_2() {
-    running_body()
-}
-
-#[test]
-fn a_running_batch_does_not_push_until_the_pause_is_lifted_3() {
-    running_body()
-}
-
-#[test]
-fn a_running_batch_does_not_push_until_the_pause_is_lifted_4() {
-    running_body()
-}
-
-#[test]
-fn a_running_batch_does_not_push_until_the_pause_is_lifted_5() {
-    running_body()
-}
-
-#[test]
-fn a_running_batch_does_not_push_until_the_pause_is_lifted_6() {
-    running_body()
-}
-
-#[test]
-fn a_running_batch_does_not_push_until_the_pause_is_lifted_7() {
-    running_body()
-}
-
-#[test]
-fn a_running_batch_does_not_push_until_the_pause_is_lifted_8() {
-    running_body()
-}
-
-#[test]
-fn a_running_batch_does_not_push_until_the_pause_is_lifted_9() {
-    running_body()
-}
-
-#[test]
-fn a_running_batch_does_not_push_until_the_pause_is_lifted_10() {
-    running_body()
-}
-
-#[test]
-fn a_running_batch_does_not_push_until_the_pause_is_lifted_11() {
-    running_body()
-}
-
-#[test]
-fn a_running_batch_does_not_push_until_the_pause_is_lifted_12() {
-    running_body()
-}
-
-#[test]
-fn a_running_batch_does_not_push_until_the_pause_is_lifted_13() {
-    running_body()
-}
-
-#[test]
-fn a_running_batch_does_not_push_until_the_pause_is_lifted_14() {
-    running_body()
-}
-
-#[test]
-fn a_running_batch_does_not_push_until_the_pause_is_lifted_15() {
-    running_body()
-}
-
-#[test]
-fn a_running_batch_does_not_push_until_the_pause_is_lifted_16() {
-    running_body()
-}
-
-#[test]
-fn a_running_batch_does_not_push_until_the_pause_is_lifted_17() {
-    running_body()
-}
-
-#[test]
-fn a_running_batch_does_not_push_until_the_pause_is_lifted_18() {
-    running_body()
 }

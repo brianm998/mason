@@ -14372,10 +14372,13 @@ impl Runner {
             );
             if text != said {
                 crate::landing_stuck::hold(&self.d, batch);
-                self.say(&format!("batch #{batch} {text}"));
+                // It is not merging while it waits.
+                crate::batch_progress::clear_promote(batch);
                 self.note(StepId::Promoting, &text, None);
                 said = text;
             }
+            // Every time round: a ticker that was already writing may land on top of it.
+            self.say(&format!("batch #{batch} {said}"));
             self.alive(1);
             self.d.wait_for_shutdown(Duration::from_millis(200));
         };
