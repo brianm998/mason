@@ -19,14 +19,14 @@ use std::sync::Mutex;
 #[derive(Default)]
 pub struct Crash {
     target: Option<(String, u32)>,
-    panic: Option<(String, u32)>,
+    panic: Mutex<Option<(String, u32)>>,
     hits: Mutex<HashMap<String, u32>>,
 }
 
 impl Crash {
     pub fn from_env() -> Crash {
-        let mut c = Crash::parse(std::env::var("MASON_CRASH_AT").ok().as_deref());
-        c.panic = Self::spec(std::env::var("MASON_PANIC_AT").ok().as_deref());
+        let c = Crash::parse(std::env::var("MASON_CRASH_AT").ok().as_deref());
+        c.arm_panic(std::env::var("MASON_PANIC_AT").ok().as_deref());
         c
     }
 
@@ -41,7 +41,7 @@ impl Crash {
     pub fn parse(spec: Option<&str>) -> Crash {
         Crash {
             target: Self::spec(spec),
-            panic: None,
+            panic: Mutex::default(),
             hits: Mutex::default(),
         }
     }
@@ -50,14 +50,20 @@ impl Crash {
     pub fn parse_panic(spec: Option<&str>) -> Crash {
         Crash {
             target: None,
-            panic: Self::spec(spec),
+            panic: Mutex::new(Self::spec(spec)),
             hits: Mutex::default(),
         }
     }
 
+    /// Arm (or with `None` clear) the panic point of a daemon that is already running.
+    pub fn arm_panic(&self, spec: Option<&str>) {
+        *self.panic.lock().unwrap_or_else(|e| e.into_inner()) = Self::spec(spec);
+    }
+
     /// Would the panic point fire now? Counts hits of the targeted name only.
     pub fn should_panic(&self, point: &str) -> bool {
-        let Some((name, n)) = &self.panic else {
+        let panic = self.panic.lock().unwrap_or_else(|e| e.into_inner());
+        let Some((name, n)) = &*panic else {
             return false;
         };
         if name != point {
