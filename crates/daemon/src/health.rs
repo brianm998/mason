@@ -356,6 +356,17 @@ pub fn gather(d: &Arc<Daemon>, now: u64) -> Facts {
     let ix = crate::views::RunIndex::of_world(&w);
     let waits = d.broker.waits_snapshot();
     let holders = d.broker.waits_holders();
+    x.slot_holders = d
+        .broker
+        .non_task_holds(now)
+        .into_iter()
+        .map(|h| health::SlotHolder {
+            label: h.label,
+            pid: h.pid,
+            held_ms: h.held_ms,
+            units: h.units.into_iter().collect(),
+        })
+        .collect();
     let diagnoses = d.store.diagnoses(None).unwrap_or_default();
     let self_pid = crate::proposals::self_project(d).map(|(p, _)| p);
     // Every age below that a stuck rule judges leaves out the time masond was down.
@@ -377,6 +388,13 @@ pub fn gather(d: &Arc<Daemon>, now: u64) -> Facts {
         // Waiting for the project's agent CLI: its own notice says so (s1287), and no session
         // could look into it.
         if crate::agentbin::is_waiting(d, t) {
+            continue;
+        }
+        // Held from landing by the owner (task 4179): neither stuck nor slow.
+        if w.waits
+            .get(&t.id)
+            .is_some_and(|x| x.class_name() == crate::landing_hold::CLASS)
+        {
             continue;
         }
         let in_state = age_up(&downs, t.state_entered_at.0, now);

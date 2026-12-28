@@ -351,6 +351,24 @@ extension View {
     func pill(prominent: Bool = false) -> some View { modifier(Pill(prominent: prominent)) }
 }
 
+/// A small label in a coloured border. The corner is the one of a one-line label (half its
+/// height, scaled with the text zoom), so a label that wraps keeps it and its text stays inside.
+struct BorderedLabel: ViewModifier {
+    @Environment(\.theme) private var theme
+    let color: Color
+
+    func body(content: Content) -> some View {
+        content
+            .padding(.horizontal, CGFloat(6 * theme.scale))
+            .padding(.vertical, CGFloat(theme.scale))
+            .background(RoundedRectangle(cornerRadius: CGFloat(8 * theme.scale), style: .circular).strokeBorder(color))
+    }
+}
+
+extension View {
+    func borderedLabel(_ color: Color) -> some View { modifier(BorderedLabel(color: color)) }
+}
+
 public func copyToPasteboard(_ s: String) {
     CommandPasteboard.copy(s)
 }
@@ -892,7 +910,8 @@ struct ApprovalView: View {
     var project = ""
     @State private var standingDuration = StandingDuration.default
     @State private var reason = ""
-    @State private var rejecting = false
+    @State var rejecting = false
+    @Environment(\.motion) private var motion
     @State private var priority = MonitorModel.defaultApprovalPriority
 
     /// The raw path list, hash, branch and diff command: what a person who reads the diff needs.
@@ -955,7 +974,7 @@ struct ApprovalView: View {
                             .disabled(model.isBusy(task: task))
                             .accessibilityIdentifier("approval:\(task):send-back")
                     }
-                    Button { rejecting.toggle() } label: { PendingLabel(text: "Reject", pending: model.pendingCommand(task: task, action: "reject")) }
+                    Button { motion.toggle($rejecting) } label: { PendingLabel(text: "Reject", pending: model.pendingCommand(task: task, action: "reject")) }
                         .buttonStyle(.plain)
                         .disabled(model.isBusy(task: task))
                         .accessibilityIdentifier("approval:\(task):reject")
@@ -968,11 +987,12 @@ struct ApprovalView: View {
                     HStack(alignment: .top) {
                         TextField("Why? (optional)", text: $reason, axis: .vertical)
                             .textFieldStyle(.roundedBorder).font(theme.body())
-                            .onSubmit { model.reject(task, reason: reason); reason = ""; rejecting = false }
+                            .onSubmit { sendRejection() }
                             .accessibilityIdentifier("approval:\(task):reason")
-                        Button("Send rejection") { model.reject(task, reason: reason); reason = ""; rejecting = false }
+                        Button("Send rejection") { sendRejection() }
                             .accessibilityIdentifier("approval:\(task):send-reject")
                     }
+                    .transition(.opacity)
                 }
             } else if model.connected {
                 Text("Only the owner can approve or reject. You are connected as \(model.identity).")
@@ -985,10 +1005,17 @@ struct ApprovalView: View {
             }
         }
         .padding(theme.spacingLarge)
+        .clipped()
         .background(RoundedRectangle(cornerRadius: theme.radius).fill(theme.attentionTint))
         .overlay(RoundedRectangle(cornerRadius: theme.radius).stroke(theme.attention, lineWidth: 1))
         .accessibilityElement(children: .contain)
         .accessibilityIdentifier("approval:\(task)")
+    }
+
+    private func sendRejection() {
+        model.reject(task, reason: reason)
+        reason = ""
+        motion.run(motion.normal) { rejecting = false }
     }
 }
 
@@ -1005,7 +1032,8 @@ struct ActionButtons: View {
     var skipAllTesting = true
     /// The phone task page's bottom bar: Chat, up to three actions as buttons, or one Actions menu.
     var asBottomBar = false
-    @State private var otherOpen = false
+    @State var otherOpen = false
+    @Environment(\.motion) private var motion
     @State private var confirm: String?
 
     /// The daemon's actions this platform may show: with agent sessions off there is no Open session.
@@ -1023,6 +1051,7 @@ struct ActionButtons: View {
                     HStack(spacing: theme.spacing) { buttons }
                     VStack(alignment: .leading, spacing: theme.spacing) { buttons }
                 }
+                .clipped()
             }
         }
         .alert(OpenSession.confirmQuestion, isPresented: Binding(
@@ -1067,12 +1096,12 @@ struct ActionButtons: View {
         }
         ForEach(all.filter { !hidden.contains($0) }, id: \.self) { a in button(a) }
         if !hidden.isEmpty {
-            Button { otherOpen.toggle() } label: {
+            Button { motion.toggle($otherOpen) } label: {
                 Text(otherOpen ? "Other actions ▾" : "Other actions ▸").font(theme.body()).foregroundStyle(theme.muted)
             }
             .buttonStyle(.plain).touchTarget()
             .accessibilityIdentifier("action:\(row.id):other-actions")
-            if otherOpen { ForEach(hidden, id: \.self) { a in button(a) } }
+            if otherOpen { ForEach(hidden, id: \.self) { a in button(a).transition(.opacity) } }
         }
         errorLines
     }

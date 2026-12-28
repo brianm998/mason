@@ -1724,6 +1724,8 @@ exec "$real" "$@"
 /// steps, so a node's cores can carry more worlds than a quarter of them; the iMac Pro that sets
 /// 12 of 18 cores by hand has run that for days. The cap keeps a very large node from running
 /// more daemons than the disk and the pipeline's other work want.
+/// The daemon tests' own default (`tests/support`) is this too, so the coordinator's limit follows
+/// its cores as a node's does.
 pub fn node_test_worlds(cores: usize) -> usize {
     (cores * 2 / 3).clamp(2, 16)
 }
@@ -1785,7 +1787,7 @@ pub fn job_env(
     }
     // How many scratch worlds the daemon tests may run at once on this node. The test slots are
     // counted across every process on the machine, so this is a limit for the whole node, not
-    // for one job; the default (a quarter of the cores) is 4 on an 18-core node that runs up to
+    // for one job; a quarter of the cores (the first default) was 4 on an 18-core node that ran up to
     // 12 jobs, and the tests of those jobs queued for a slot until their patience ran out. The
     // coordinator's value, if it sent one, was kept above; otherwise the node daemon's own
     // environment, so the owner can set it per node; otherwise a share of this node's cores.
@@ -2908,6 +2910,7 @@ mod tests {
             12,
             "marmot: the owner's 12 of 18 cores"
         );
+        assert_eq!(node_test_worlds(36), 16, "the coordinator's 36 cores");
         assert_eq!(node_test_worlds(128), 16, "capped");
     }
 

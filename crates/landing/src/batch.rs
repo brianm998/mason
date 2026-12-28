@@ -279,6 +279,8 @@ pub const UNRELATED_FOLDS_EXTRA: u32 = 4;
 
 #[derive(Debug)]
 pub enum Finish {
+    /// The caller refused the push: nothing was moved.
+    Withheld,
     /// The base now points at `commit` (or the batch was already in it).
     Promoted { commit: String, folds: u32 },
     /// Folding in a moved base conflicts.
@@ -1045,6 +1047,19 @@ impl Batch<'_> {
         reverify: &mut dyn FnMut(&[String]) -> bool,
         point: &dyn Fn(&str),
     ) -> Result<Result<Finish, RedAfterFold>, GitError> {
+        self.finish_gated(a, lock, reverify, point, &|| true)
+    }
+
+    /// [`Batch::finish_with`], asking `may_push` right before each push of the base: a no ends
+    /// with [`Finish::Withheld`] and nothing moved.
+    pub fn finish_gated<'l>(
+        &self,
+        a: &Assembled,
+        lock: &dyn Fn() -> Guard<'l>,
+        reverify: &mut dyn FnMut(&[String]) -> bool,
+        point: &dyn Fn(&str),
+        may_push: &dyn Fn() -> bool,
+    ) -> Result<Result<Finish, RedAfterFold>, GitError> {
         let base_ref = self.base_ref();
         let wt = self.int_wt;
         // The base tip the tree in the worktree has been verified on (or built on).
@@ -1123,6 +1138,9 @@ impl Batch<'_> {
                 continue;
             }
             point("batch_before_promote");
+            if !may_push() {
+                return Ok(Ok(Finish::Withheld));
+            }
             match promote(
                 self.repo,
                 wt,

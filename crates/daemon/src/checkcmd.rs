@@ -476,7 +476,7 @@ pub fn judge_output(suite: &Suite, output: &str, results: Option<&str>, passed: 
             format!("vacuous: {executed} tests ran, at least {needed} needed"),
             vec![],
         ),
-        V::Red { failures, why } => mk(
+        V::Red { failures, why, .. } => mk(
             "red",
             format!("{why}; {} of {} tests passed", r.passed(), r.executed()),
             failures,
