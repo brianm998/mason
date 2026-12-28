@@ -823,14 +823,31 @@ fn a_red_that_also_fails_at_the_merge_base_is_excused_and_one_fix_is_filed() {
     // broke it. Both are green, the excuse is noted, and one "a fails on <base>" task is
     // filed, not two.
     let s = Scratch::new("true", happy_script());
+    // A task that gets to the known-red ledger after the other has filed is excused by it, in
+    // other words. So the run at the base (in `base-r<run>`) waits for `go`, for at most 40 s.
+    let go = s.root.path().join("go");
     let (_, _, cmd) = libtest_script(
         &s,
-        "if [ -f README ]; then echo 'test a ... FAILED'; echo 'test b ... ok'; exit 1; fi",
+        &format!(
+            "case \"${{PWD##*/}}\" in base-*) i=0; \
+             while [ ! -f '{}' ] && [ $i -lt 400 ]; do sleep 0.1; i=$((i+1)); done;; esac\n\
+             if [ -f README ]; then echo 'test a ... FAILED'; echo 'test b ... ok'; exit 1; fi",
+            go.display()
+        ),
     );
     s.write_project("scratch", &cmd, "test_reruns = 1");
     let d = s.start();
     let t1 = file_task(&d, "First unrelated change");
     let t2 = file_task(&d, "Second unrelated change");
+    // Both are past the ledger once one waits for the other's base run: then let that run end.
+    wait_for("one task to wait for the other's base check", 90, || {
+        let w = d.world().unwrap();
+        [t1, t2].iter().any(|t| {
+            matches!(&w.tasks[t].activity, Activity::Waiting(WaitReason::On(on))
+                if on.starts_with("Waiting for the base check"))
+        })
+    });
+    std::fs::write(&go, "").unwrap();
     wait_state(&d, t1, State::Landed, 120);
     wait_state(&d, t2, State::Landed, 120);
     for t in [t1, t2] {
