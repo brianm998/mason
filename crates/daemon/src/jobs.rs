@@ -4757,11 +4757,10 @@ impl TestChecks {
                 }
                 // A check on this Mac that is cut, or lost, keeps what passed ([`Keep`]).
                 let mut keep = tree_before.as_ref().and_then(|tree| {
-                    let known: Vec<String> =
-                        crate::knownred::known_for(&self.slots.d.store, &name)
-                            .into_iter()
-                            .map(|k| k.test)
-                            .collect();
+                    let known: Vec<String> = crate::knownred::known_for(&self.slots.d.store, &name)
+                        .into_iter()
+                        .map(|k| k.test)
+                        .collect();
                     crate::suites::keep_passes(
                         &self.slots.d,
                         &self.project,

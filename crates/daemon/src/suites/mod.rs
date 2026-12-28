@@ -64,8 +64,8 @@ pub use self::full::*;
 pub use self::green::*;
 pub use self::judge::*;
 use self::judge::{base_ask, base_red, reason_names};
-pub(crate) use self::keeppass::{earlier_passes, open as keep_passes};
 pub use self::keeppass::sweep_kept_passes;
+pub(crate) use self::keeppass::{earlier_passes, open as keep_passes};
 pub use self::kept::*;
 pub use self::ledger_group::*;
 pub use self::narrow::*;
@@ -1351,8 +1351,18 @@ fn run_suite_credited(
             .filter(|start| start.1 == tree.tree);
         let mut keep = step_head.zip(who.task).and_then(|((head, t), (task, _))| {
             keep_passes(
-                d, &who.project, def, suite, &who.env, task.0, t, Some(head), cwd, &known_names,
-                &id, false,
+                d,
+                &who.project,
+                def,
+                suite,
+                &who.env,
+                task.0,
+                t,
+                Some(head),
+                cwd,
+                &known_names,
+                &id,
+                false,
             )
         });
         // A whole-suite run with no skips can go on after a lost host from what finished (#621).
@@ -1610,8 +1620,15 @@ fn run_suite_credited(
                     keep.done();
                 }
                 keeppass::record_cut_output(
-                    &d.store, &who.project, def, suite, &who.env, task.0, &tree.tree,
-                    &j.output, &known_names,
+                    &d.store,
+                    &who.project,
+                    def,
+                    suite,
+                    &who.env,
+                    task.0,
+                    &tree.tree,
+                    &j.output,
+                    &known_names,
                 );
                 keeppass::note_tree(&d.cfg.task_dir(task.0), &tree.tree, &[]);
             }
@@ -2174,7 +2191,8 @@ fn run_suite_credited(
                 }
                 // A hang takes the verdict of its test: here, after the change's own tests
                 // were repeated.
-                let rerun = rerun.map(|v| run::without_cleared_hangs(v, &hangs_passed, &own_selected));
+                let rerun =
+                    rerun.map(|v| run::without_cleared_hangs(v, &hangs_passed, &own_selected));
                 // Every failing name is one no runner can select: running the suite again would
                 // end the same way. End it red with a note (not a base red, not flaky, not the
                 // machine's), after asking develop once for a name the rerun found nothing for.
@@ -2294,8 +2312,7 @@ fn run_suite_credited(
                         // A ledger entry with no recorded error excuses by name. While the base
                         // is run anyway, run its test too, so the entry learns how it fails.
                         let unrecorded = unrecorded_red(d, &suite.name, &ledger_red, now_ms());
-                        let run: Vec<String> =
-                            ask.iter().chain(&unrecorded).cloned().collect();
+                        let run: Vec<String> = ask.iter().chain(&unrecorded).cloned().collect();
                         match failing_at_base(
                             who,
                             c_repo,

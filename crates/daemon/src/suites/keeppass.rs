@@ -195,8 +195,7 @@ fn host_dirs(data: &Path, note: &Note) -> Vec<PathBuf> {
     ids.iter()
         .map(|id| root.join(id))
         .filter(|dir| {
-            mason_step_host::registry::HostInfo::read(dir)
-                .is_ok_and(|i| i.started_ms >= note.at_ms)
+            mason_step_host::registry::HostInfo::read(dir).is_ok_and(|i| i.started_ms >= note.at_ms)
         })
         .collect()
 }
@@ -281,7 +280,16 @@ pub(super) fn settle_note(
     let kind = if step { LOCAL_STEP_KIND } else { DEVELOP_KIND };
     let passes: Vec<String> = passes.into_iter().collect();
     let fails: Vec<String> = fails.into_iter().collect();
-    record(store, &note.project, &note.family, &note.tree, kind, note.task, &passes, &fails);
+    record(
+        store,
+        &note.project,
+        &note.family,
+        &note.tree,
+        kind,
+        note.task,
+        &passes,
+        &fails,
+    );
     Some(Settled {
         task: note.task,
         suite: note.suite,
@@ -531,7 +539,16 @@ pub(super) fn record_cut_output(
     }
     let (passes, fails) = passes_in(suite, known, output);
     let family = family_hash(def, suite);
-    record(store, project, &family, tree, LOCAL_STEP_KIND, task, &passes, &fails);
+    record(
+        store,
+        project,
+        &family,
+        tree,
+        LOCAL_STEP_KIND,
+        task,
+        &passes,
+        &fails,
+    );
 }
 
 /// [`settle_note`], and for a testing step what it then says of the task: the tree it recorded on,
@@ -559,7 +576,12 @@ fn add_task_reds(d: &Daemon, task: u64, suite: &str, fails: &[String]) {
     }
     let mut all: BTreeSet<String> = fails.iter().cloned().collect();
     let before = d.store.task_step_reds(task).unwrap_or_default();
-    all.extend(before.into_iter().filter(|(s, _)| s == suite).flat_map(|(_, n)| n));
+    all.extend(
+        before
+            .into_iter()
+            .filter(|(s, _)| s == suite)
+            .flat_map(|(_, n)| n),
+    );
     let all: Vec<String> = all.into_iter().collect();
     let _ = d.store.put_task_step_red(task, suite, &all);
 }
@@ -674,13 +696,7 @@ mod tests {
 
     impl Lost {
         fn settle(&self, daemon: u32) -> Vec<String> {
-            settle_note(
-                &self.store,
-                self.dir.path(),
-                daemon,
-                &self.note.key,
-                false,
-            );
+            settle_note(&self.store, self.dir.path(), daemon, &self.note.key, false);
             let got = self
                 .store
                 .credited_all("p", "h", &self.note.tree, LOCAL_STEP_KIND)
@@ -728,6 +744,9 @@ mod tests {
         note_tree(dir.path(), "t2", &strs(&["a"]));
         let got = seen(dir.path());
         assert_eq!(got.len(), 2);
-        assert!(got.iter().all(|(_, failed)| failed.contains("a")), "{got:?}");
+        assert!(
+            got.iter().all(|(_, failed)| failed.contains("a")),
+            "{got:?}"
+        );
     }
 }
