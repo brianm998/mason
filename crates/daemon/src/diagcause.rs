@@ -2898,7 +2898,12 @@ pub(crate) fn make_diag_worktree(
         // A branch left by an earlier worktree keeps its commits: check it out again.
         let there = mason_landing::git::ok(
             &p.path,
-            &["rev-parse", "--verify", "-q", &format!("refs/heads/{branch}")],
+            &[
+                "rev-parse",
+                "--verify",
+                "-q",
+                &format!("refs/heads/{branch}"),
+            ],
         );
         let args: &[&str] = if there {
             &["worktree", "add", &dir, &branch]

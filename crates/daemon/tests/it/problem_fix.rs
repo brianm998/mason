@@ -899,7 +899,8 @@ fn open_session_on_a_problem_with_no_tasks_opens_a_writable_session_of_the_proje
     assert_eq!(s.project, r.d.project_id_by_name("scratch").map(|p| p.0));
     let msgs = r.d.store.owner_messages(id, 0).unwrap();
     assert!(
-        msgs.iter().any(|m| m.text.contains("Look at the signing step")),
+        msgs.iter()
+            .any(|m| m.text.contains("Look at the signing step")),
         "{msgs:?}"
     );
     assert!(diagcause::diag_worktree(&r.d, n).join(".git").exists());

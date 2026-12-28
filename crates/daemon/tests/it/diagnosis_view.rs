@@ -300,23 +300,37 @@ fn a_chat_about_a_project_problem_is_a_session_of_the_project() {
     let w = world();
     let args = json!({"kind": "problem", "key": "base:scratch:x", "project": "scratch",
         "problem_line": "main is red", "facts": "FACT: the build fails on main", "tasks": []});
-    let n = w
-        .d
-        .store
-        .add_diagnosis(0, "problem", &args.to_string(), "pending", mason_daemon::daemon::now_ms(), 0)
-        .unwrap();
+    let n =
+        w.d.store
+            .add_diagnosis(
+                0,
+                "problem",
+                &args.to_string(),
+                "pending",
+                mason_daemon::daemon::now_ms(),
+                0,
+            )
+            .unwrap();
     let (s, created) = chat(&w, &n.to_string());
     assert!(created);
     assert_eq!((s.task, s.kind.as_str()), (None, "problem"));
     assert_eq!(s.project, w.d.project_id_by_name("scratch").map(|p| p.0));
     assert_eq!(s.access, "read_only");
-    let seed = w.d.store.owner_messages(s.id, 0).unwrap().pop().unwrap().text;
+    let seed =
+        w.d.store
+            .owner_messages(s.id, 0)
+            .unwrap()
+            .pop()
+            .unwrap()
+            .text;
     assert!(seed.starts_with(&format!("[diagnosis-chat {n}]")), "{seed}");
     assert!(seed.contains("main is red"), "{seed}");
     assert!(seed.contains("FACT: the build fails on main"), "{seed}");
     let wt = diagcause::diag_worktree(&w.d, n);
     assert_eq!(
-        mason_landing::git::run(&wt, &["branch", "--show-current"]).unwrap().trim(),
+        mason_landing::git::run(&wt, &["branch", "--show-current"])
+            .unwrap()
+            .trim(),
         format!("claude/diag-{n}")
     );
     // Asking again, and the view, find the same session.

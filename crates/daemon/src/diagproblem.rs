@@ -1186,7 +1186,10 @@ pub fn answer(
         .and_then(|n| n.parse::<u64>().ok())
     {
         let said = answer_task(d, task, key, option, route, context)?;
-        return Ok(Answered { said, session: None });
+        return Ok(Answered {
+            said,
+            session: None,
+        });
     }
     let project = project_of(key).ok_or((400, "not a problem key".to_string()))?;
     let _apply = lock(&APPLY);
@@ -1375,7 +1378,10 @@ fn carry_out(
                     done.fixed.push(t);
                     format!("#{t} covers it")
                 } else if name == "open_session" {
-                    let brief = act["brief"].as_str().or_else(|| o["brief"].as_str()).unwrap_or("");
+                    let brief = act["brief"]
+                        .as_str()
+                        .or_else(|| o["brief"].as_str())
+                        .unwrap_or("");
                     let who = d.cfg.owner_names.first().cloned().unwrap_or_default();
                     let s = crate::diagview::open_problem_session(d, row.id, brief, &who)?;
                     done.session = Some(s.id);
