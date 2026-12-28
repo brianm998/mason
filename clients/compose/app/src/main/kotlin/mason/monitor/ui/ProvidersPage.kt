@@ -456,7 +456,7 @@ private fun ProviderCardView(
             if (status != null) ServingList(model, card.name, status)
             if (status != null) {
                 Pill(if (expanded) "Hide usage details" else "Usage details", modifier = Modifier.testTag("providers:details:${card.name}")) { expanded = !expanded }
-                if (expanded) UsageAccount(status)
+                Disclosure(expanded) { UsageAccount(status) }
             }
         }
     }

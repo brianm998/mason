@@ -101,7 +101,10 @@ fn a_holder_with_no_job_is_released_though_jobs_without_a_unit_fill_the_node() {
     );
     assert_eq!(d.broker.used(&res), 1);
     assert_eq!(
-        nodes::count_views(&d)[0]["released"].as_array().unwrap().len(),
+        nodes::count_views(&d)[0]["released"]
+            .as_array()
+            .unwrap()
+            .len(),
         1
     );
 }

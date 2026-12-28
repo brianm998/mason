@@ -128,10 +128,10 @@ pub fn lift_ready(latest: &[(String, Vec<String>)], tip: &str) -> bool {
 
 /// [`lift_ready`] then the lift. True when the freeze was lifted.
 pub fn lifted(store: &Store, project: &str, tip: &str, suites: &[String]) -> bool {
-    let held = store
-        .freezes()
-        .ok()
-        .is_some_and(|v| v.iter().any(|f| f.project == project && f.source == "base-red"));
+    let held = store.freezes().ok().is_some_and(|v| {
+        v.iter()
+            .any(|f| f.project == project && f.source == "base-red")
+    });
     if !held {
         return false;
     }
@@ -148,21 +148,27 @@ mod tests {
 
     #[test]
     fn not_run_out_of_time_entries_do_not_keep_a_freeze() {
-        let latest = [("tip".into(), vec![
-            "s08 (not run: out of time; run the check again to continue)".into(),
-            "s09 (not run: interrupted)".into(),
-            "NOT RUN s10".into(),
-        ])];
+        let latest = [(
+            "tip".into(),
+            vec![
+                "s08 (not run: out of time; run the check again to continue)".into(),
+                "s09 (not run: interrupted)".into(),
+                "NOT RUN s10".into(),
+            ],
+        )];
         assert!(lift_ready(&latest, "tip"));
         assert!(!lift_ready(&latest, "another-tip"));
     }
 
     #[test]
     fn a_named_failure_still_keeps_the_freeze() {
-        let latest = [("tip".into(), vec![
-            "s08 (not run: out of time)".into(),
-            "FAIL s07 (over 900 s)".into(),
-        ])];
+        let latest = [(
+            "tip".into(),
+            vec![
+                "s08 (not run: out of time)".into(),
+                "FAIL s07 (over 900 s)".into(),
+            ],
+        )];
         assert!(!lift_ready(&latest, "tip"));
     }
 }

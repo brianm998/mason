@@ -75,6 +75,8 @@ fn a_solo_batch_waits_for_a_running_batch_it_overlaps() {
     assert!(w.d.landing().queued(pid(&w)).contains(&b));
     // Free the hung build so the world shuts down cleanly.
     if let Ok(p) = std::fs::read_to_string(&pidfile) {
-        let _ = std::process::Command::new("/bin/kill").arg(p.trim()).status();
+        let _ = std::process::Command::new("/bin/kill")
+            .arg(p.trim())
+            .status();
     }
 }

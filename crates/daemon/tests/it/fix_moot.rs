@@ -15,7 +15,12 @@ use support::*;
 const T: &str = "access::tests::every_route_has_one_row";
 
 fn start() -> (Scratch, Arc<mason_daemon::Daemon>) {
-    let slow = json!([{"sh": "sleep 120"}]);
+    start_with("sleep 120")
+}
+
+/// A world whose develop round runs `develop` in its shell.
+fn start_with(develop: &str) -> (Scratch, Arc<mason_daemon::Daemon>) {
+    let slow = json!([{"sh": develop}]);
     let s = Scratch::new(
         "true",
         json!({"steps": {"explore": [explore_turn()], "develop": [slow]}}),
@@ -28,7 +33,16 @@ fn start() -> (Scratch, Arc<mason_daemon::Daemon>) {
 fn commit(s: &Scratch, msg: &str) -> String {
     sh(
         &s.repo,
-        &["-c", "user.name=t", "-c", "user.email=t@t", "commit", "--allow-empty", "-qm", msg],
+        &[
+            "-c",
+            "user.name=t",
+            "-c",
+            "user.email=t@t",
+            "commit",
+            "--allow-empty",
+            "-qm",
+            msg,
+        ],
     );
     sh(&s.repo, &["rev-parse", "HEAD"]).trim().to_string()
 }
@@ -39,7 +53,9 @@ fn green_at(d: &Arc<mason_daemon::Daemon>, base: &str) {
         executed: 1,
         ..Default::default()
     };
-    d.store.put_baseline_profile(base, "unit", &p, 1_000).unwrap();
+    d.store
+        .put_baseline_profile(base, "unit", &p, 1_000)
+        .unwrap();
 }
 
 fn red_at(d: &Arc<mason_daemon::Daemon>, base: &str) -> Vec<(String, Option<Fix>)> {
@@ -165,16 +181,25 @@ fn a_lift_of_every_named_test_cancels_a_queued_fix_task_with_the_commit() {
 
 #[test]
 fn a_lift_while_the_fix_is_developing_adds_the_note_and_cancels_nothing() {
-    let (s, d) = start();
+    let marks = tempfile::tempdir().unwrap();
+    let marker = marks.path().join("developing");
+    let (s, d) = start_with(&format!("touch '{}' && sleep 120", marker.display()));
     let a = commit(&s, "a");
     let b = commit(&s, "b");
     let t = file_fix(&d, &a, false);
     wait_state(&d, t, State::Developing, 30);
+    // A round takes the waiting note once, as it builds its prompt, which is after the task is
+    // Developing: lift only once its turn runs, so this round cannot take the lift's note.
+    wait_for("the develop round to start", 60, || marker.exists());
     green_at(&d, &b);
     assert_eq!(fix_moot::sweep(&d), vec![t.0]);
     let task = task_of(&d, t);
     assert_eq!(task.state, State::Developing);
-    assert!(task.body.contains(&fix_moot::moot_line(&b)), "{}", task.body);
+    assert!(
+        task.body.contains(&fix_moot::moot_line(&b)),
+        "{}",
+        task.body
+    );
     let note = std::fs::read_to_string(d.task_dir(t).join("retry-note.txt")).unwrap();
     assert!(note.contains(&b), "{note}");
     // A second pass adds nothing.
@@ -246,7 +271,10 @@ fn a_fix_task_whose_script_develop_deleted_is_cancelled_while_landing() {
     assert_eq!(fix_moot::sweep(&d), vec![t.0]);
     assert_eq!(state_of(&d, t), State::Canceled);
     let body = task_of(&d, t).body;
-    assert!(body.contains(&fix_moot::deleted_line("s1", &gone)), "{body}");
+    assert!(
+        body.contains(&fix_moot::deleted_line("s1", &gone)),
+        "{body}"
+    );
     let rows = d.store.interventions(0).unwrap();
     assert!(
         rows.iter()

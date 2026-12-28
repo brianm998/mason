@@ -13,7 +13,8 @@ use mason_daemon::views::Ctx;
 use mason_protocol::{CiStatus, ViewKind};
 use std::sync::Mutex;
 
-const CFG: &str = "window = \"5s\"\nmax_size = 10\n[[tier]]\nname = \"batch\"\nsuites = [\"alpha\"]\n";
+const CFG: &str =
+    "window = \"5s\"\nmax_size = 10\n[[tier]]\nname = \"batch\"\nsuites = [\"alpha\"]\n";
 const CI_TOML: &str = "[ci]\nkind = \"command\"\ntrigger = \"true\"\nstatus = \"true\"\ncancel = \"true\"\npoll_s = 100000\ntimeout_s = 120\n";
 const URL: &str = "https://github.com/o/r/actions/runs/";
 const SHA: &str = "e3fd9b79aa0000000000000000000000000000ab";
@@ -258,13 +259,19 @@ fn a_full_run_whose_jobs_never_got_a_runner_is_rerun_and_not_red() {
     h.runs.lock().unwrap()[0].conclusion = None;
     h.runs.lock().unwrap()[0].attempt = 2;
     let c = poll(&w, &h, start, 1);
-    assert_eq!((c.state.as_str(), c.full_state.as_str()), ("rerunning", "rerunning"));
+    assert_eq!(
+        (c.state.as_str(), c.full_state.as_str()),
+        ("rerunning", "rerunning")
+    );
     assert_eq!(h.asked(), 1);
     // A passing rerun, and only that, makes it green.
     h.runs.lock().unwrap()[0].conclusion = Some("success");
     h.runs.lock().unwrap()[0].jobs = vec![("macOS App", "success", "")];
     let c = poll(&w, &h, start, 40);
-    assert_eq!((c.state.as_str(), c.full_state.as_str()), ("green", "green"));
+    assert_eq!(
+        (c.state.as_str(), c.full_state.as_str()),
+        ("green", "green")
+    );
 }
 
 #[test]
@@ -278,7 +285,10 @@ fn after_three_reruns_the_card_is_unknown_with_one_alert() {
         h.attempt(attempt, Some("failure"));
         // Not before 15 minutes have passed since the last one.
         let c = poll(&w, &h, start, at - 10);
-        assert_eq!((c.state.as_str(), c.line.clone()), ("rerunning", line(attempt - 1)));
+        assert_eq!(
+            (c.state.as_str(), c.line.clone()),
+            ("rerunning", line(attempt - 1))
+        );
         assert_eq!(h.asked(), attempt as usize - 1);
         let c = poll(&w, &h, start, at);
         assert_eq!(c.line, line(attempt));
@@ -312,7 +322,10 @@ fn a_real_failure_beside_a_missing_runner_is_red_and_not_rerun() {
             ],
         )]);
         let c = poll(&w, &h, now(), 0);
-        assert_eq!((c.state.as_str(), c.line.as_str()), ("red", "CI red: CI failed"));
+        assert_eq!(
+            (c.state.as_str(), c.line.as_str()),
+            ("red", "CI red: CI failed")
+        );
         assert_eq!(h.asked(), 0);
     }
 }

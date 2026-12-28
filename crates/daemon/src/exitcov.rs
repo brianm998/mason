@@ -525,7 +525,8 @@ impl Selection {
                 }
                 let mut order: Vec<(&String, &String)> = self.picked.iter().collect();
                 // A stable sort: name order within the own scripts and within the rest.
-                order.sort_by_key(|(_, why)| !matches!(why.as_str(), "new" | "edited" | "your own"));
+                order
+                    .sort_by_key(|(_, why)| !matches!(why.as_str(), "new" | "edited" | "your own"));
                 for (p, _) in order {
                     s.push_str(p);
                     s.push('\n');
@@ -961,7 +962,8 @@ fn tokens(text: &str) -> Vec<(String, u32)> {
                 continue;
             }
             j += 1;
-            while j < b.len() && !(b[j] == '"' && (1..=hashes).all(|k| b.get(j + k) == Some(&'#'))) {
+            while j < b.len() && !(b[j] == '"' && (1..=hashes).all(|k| b.get(j + k) == Some(&'#')))
+            {
                 line += u32::from(b[j] == '\n');
                 j += 1;
             }
@@ -1082,14 +1084,20 @@ impl Calls {
                     .iter()
                     .filter(|(x, y, _, _)| *x <= a && a <= *y)
                     .max_by_key(|(x, _, _, _)| *x);
-                c.by_name.entry(name.clone()).or_default().insert(key.clone());
+                c.by_name
+                    .entry(name.clone())
+                    .or_default()
+                    .insert(key.clone());
                 if let Some((_, _, ty, of_trait)) = of {
                     c.by_type
                         .entry((ty.clone(), name.clone()))
                         .or_default()
                         .insert(key.clone());
                     if *of_trait {
-                        c.trait_fns.entry(ty.clone()).or_default().insert(key.clone());
+                        c.trait_fns
+                            .entry(ty.clone())
+                            .or_default()
+                            .insert(key.clone());
                     }
                 }
                 defs.push((key, n, a, z, of.map(|(_, _, t, _)| t.clone())));
@@ -1822,7 +1830,10 @@ pub fn is_cargo_only(text: &str) -> bool {
 /// project keeps that file (none: every count is 0 and the order falls to the weights).
 pub fn failure_counts(read: &dyn Fn(&str) -> Option<String>) -> BTreeMap<String, u64> {
     let mut m = BTreeMap::new();
-    for l in read("scripts/exit/failures.txt").unwrap_or_default().lines() {
+    for l in read("scripts/exit/failures.txt")
+        .unwrap_or_default()
+        .lines()
+    {
         let mut it = l.split_whitespace();
         if let (Some(n), Some(c)) = (it.next(), it.next().and_then(|c| c.parse().ok())) {
             m.insert(n.to_string(), c);

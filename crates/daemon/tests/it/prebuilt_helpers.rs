@@ -11,7 +11,10 @@ use std::path::{Path, PathBuf};
 use std::process::{Command, Output};
 
 fn root() -> PathBuf {
-    Path::new(env!("CARGO_MANIFEST_DIR")).join("../..").canonicalize().unwrap()
+    Path::new(env!("CARGO_MANIFEST_DIR"))
+        .join("../..")
+        .canonicalize()
+        .unwrap()
 }
 
 /// A `cargo` that answers `test --no-run` with one `mason-daemon` `it` executable (and no helper
@@ -59,7 +62,11 @@ fn emit(pick: &[&str], skip: &str) -> Run {
     let run_json = t.join("run.json");
     std::fs::write(&run_json, r#"{"shards":2,"shard_lists":[["a"],["b"]]}"#).unwrap();
     let pack = t.join("pack");
-    let path = format!("{}:{}", bindir.display(), std::env::var("PATH").unwrap_or_default());
+    let path = format!(
+        "{}:{}",
+        bindir.display(),
+        std::env::var("PATH").unwrap_or_default()
+    );
     let out = Command::new("python3")
         .arg("-I")
         .arg(root().join("scripts/test-shard.py"))
@@ -80,9 +87,18 @@ fn emit(pick: &[&str], skip: &str) -> Run {
         .env_remove("MASON_GATES")
         .env_remove("MASON_PREBUILT")
         .env_remove("MASON_EMIT_MANIFEST")
+        // The suite's command sets these, and MASON_TEST_ENGINE=nextest would hand the child to
+        // nextest-run.py and its `helpers/` layout; these tests check the libtest pack.
+        .env_remove("MASON_TEST_ENGINE")
+        .env_remove("MASON_SHARD")
+        .env_remove("MASON_SHARDS")
         .output()
         .unwrap();
-    Run { out, pack, _tmp: tmp }
+    Run {
+        out,
+        pack,
+        _tmp: tmp,
+    }
 }
 
 fn helper_names() -> Vec<String> {
@@ -97,13 +113,21 @@ fn helper_names() -> Vec<String> {
 #[test]
 fn a_narrowed_pick_without_adapters_still_packs_fake_claude() {
     let r = emit(&["-p", "mason-daemon", "--test", "it"], "");
-    assert!(r.out.status.success(), "{}", String::from_utf8_lossy(&r.out.stderr));
+    assert!(
+        r.out.status.success(),
+        "{}",
+        String::from_utf8_lossy(&r.out.stderr)
+    );
     for n in helper_names() {
-        assert!(r.pack.join("debug").join(&n).is_file(), "{n} is not in the pack");
+        assert!(
+            r.pack.join("debug").join(&n).is_file(),
+            "{n} is not in the pack"
+        );
     }
     assert!(r.pack.join("debug/fake-claude").is_file());
     let man: serde_json::Value =
-        serde_json::from_str(&std::fs::read_to_string(r.pack.join("manifest.json")).unwrap()).unwrap();
+        serde_json::from_str(&std::fs::read_to_string(r.pack.join("manifest.json")).unwrap())
+            .unwrap();
     assert!(man["helpers"]
         .as_array()
         .unwrap()

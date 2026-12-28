@@ -44,13 +44,19 @@ fn a_json_union_conflict_is_still_resolved_ahead_without_a_resolver() {
     let w = world(TOML, &[("keys.json", "{\"a\": 1}\n")]);
     let t = w.task("adds b", &[("keys.json", "{\"a\": 1, \"b\": 2}\n")]);
     w.s.push_files(&[("keys.json", "{\"a\": 1, \"c\": 3}\n")], "develop adds c");
-    let head = sh(&w.s.repo, &["rev-parse", &format!("mason/scratch/t{}", t.0)]);
+    let head = sh(
+        &w.s.repo,
+        &["rev-parse", &format!("mason/scratch/t{}", t.0)],
+    );
     wait_for("the merge to be kept", 300, || {
         mason_landing::ahead::exists(&w.s.repo, t.0, head.trim())
     });
     let kept = mason_landing::batch::ahead_ref(t.0, head.trim());
     let merged = sh(&w.s.repo, &["show", &format!("{kept}:keys.json")]);
-    assert!(merged.contains("\"b\"") && merged.contains("\"c\""), "{merged}");
+    assert!(
+        merged.contains("\"b\"") && merged.contains("\"c\""),
+        "{merged}"
+    );
     assert_eq!(w.d.world().unwrap().tasks[&t].step, "land");
 }
 
@@ -59,6 +65,9 @@ fn no_session_starts_without_a_resolver() {
     let w = world(TOML, &[]);
     let t = conflicting(&w);
     sent_back(&w, t);
-    let runs = w.d.cfg.data_dir.join(mason_daemon::conflictagent::RUNS_FILE);
+    let runs =
+        w.d.cfg
+            .data_dir
+            .join(mason_daemon::conflictagent::RUNS_FILE);
     assert!(!runs.exists(), "a resolver session was recorded");
 }

@@ -1396,9 +1396,7 @@ pub fn close_loops(d: &Arc<Daemon>) -> Vec<Value> {
                 let own = |a: &mason_core::introspect::Attempt| {
                     a.task == f.task && (a.step == "land" || !a.failed())
                 };
-                after_stats
-                    .attempts
-                    .retain(|a| a.at > landed_at && !own(a));
+                after_stats.attempts.retain(|a| a.at > landed_at && !own(a));
                 if f.metric == "duration_median_ms" {
                     after_stats.durations =
                         crate::timings::durations(d, &f, landed_at.saturating_add(1), now);

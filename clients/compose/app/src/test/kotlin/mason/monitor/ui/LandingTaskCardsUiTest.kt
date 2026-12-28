@@ -1,22 +1,34 @@
 // SPDX-License-Identifier: GPL-3.0-or-later
 package mason.monitor.ui
 
+import androidx.compose.foundation.background
+import androidx.compose.foundation.layout.Column
+import androidx.compose.foundation.layout.width
 import androidx.compose.runtime.CompositionLocalProvider
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.setValue
+import androidx.compose.ui.Modifier
+import androidx.compose.ui.graphics.Color
+import androidx.compose.ui.graphics.PixelMap
+import androidx.compose.ui.graphics.toPixelMap
+import androidx.compose.ui.test.ComposeUiTest
 import androidx.compose.ui.test.ExperimentalTestApi
+import androidx.compose.ui.test.captureToImage
 import androidx.compose.ui.test.onNodeWithTag
 import androidx.compose.ui.test.performClick
 import androidx.compose.ui.test.runComposeUiTest
+import androidx.compose.ui.unit.dp
 import mason.monitor.*
 import mason.v1.BatchLine
 import mason.v1.BatchMember
 import mason.v1.PlannedGroup
 import mason.v1.ProjectLanding
+import mason.v1.ConflictInfo
 import mason.v1.TaskLanding
 import kotlin.test.Test
 import kotlin.test.assertEquals
+import kotlin.test.assertNotNull
 import kotlin.test.assertTrue
 
 /** Task #2223: the Landing page's task cards and the project card's grip line, rendered offscreen. */
@@ -38,6 +50,78 @@ class LandingTaskCardsUiTest {
         // Task 8 is planned but the items lack it: it still gets a card.
         planned = listOf(PlannedGroup(ordinal = 1, tasks = listOf(4, 8))),
     )
+
+    private fun labelled(t: Long, difficult: String, file: String) = item(t).copy(
+        difficult = difficult, conflicts = listOf(ConflictInfo(with = "#9", kind = "textual", files = listOf(file))))
+
+    private fun close(a: Color, b: Color) =
+        listOf(a.red - b.red, a.green - b.green, a.blue - b.blue).all { kotlin.math.abs(it) < 0.02f }
+
+    /** The label's image has a line of [color] at the middle of each side, and none in its rounded corner. */
+    private fun assertBordered(img: PixelMap, color: Color, what: String) {
+        val w = img.width
+        val h = img.height
+        for ((x, y) in listOf(w / 2 to 0, w / 2 to h - 1, 0 to h / 2, w - 1 to h / 2)) {
+            assertTrue(close(img[x, y], color), "$what: no border at $x,$y of ${w}x$h: ${img[x, y]}")
+        }
+        assertTrue(!close(img[0, 0], color), "$what: the corner is square")
+    }
+
+    private fun ComposeUiTest.pixels(tag: String) = onNodeWithTag(tag).captureToImage().toPixelMap()
+
+    @Test fun conflictLabelsAndChipsHaveABorder() = runComposeUiTest {
+        val model = MonitorModel(MemoryPreferences())
+        setContent {
+            CompositionLocalProvider(LocalTheme provides theme) {
+                Column(Modifier.width(460.dp).background(theme.surface)) {
+                    LandingTaskCard(model, labelled(1, "many files", "a.rs"))
+                    BadgeRows(model, LandingCards.Badges(listOf("client-only"), emptyList()), "badges")
+                }
+            }
+        }
+        assertBordered(pixels("landing:difficult:1"), theme.attention, "the difficult label")
+        assertBordered(pixels("landing:conflict:1"), theme.muted, "the conflict label")
+        assertBordered(pixels("badges:chip"), theme.muted, "a chip")
+    }
+
+    @Test fun aWrappedLabelKeepsTheOneLineCornerRadius() = runComposeUiTest {
+        val model = MonitorModel(MemoryPreferences())
+        val long = "crates/daemon/src/landing/a_rather_long_module_name_that_wraps.rs ".repeat(3).trim()
+        setContent {
+            CompositionLocalProvider(LocalTheme provides theme, LocalLandingInnerWidth provides 200.0) {
+                Column(Modifier.background(theme.surface)) {
+                    LandingTaskCard(model, labelled(1, "", "a.rs"))
+                    LandingTaskCard(model, labelled(2, "", long))
+                }
+            }
+        }
+        val one = pixels("landing:conflict:1")
+        val many = pixels("landing:conflict:2")
+        assertTrue(many.height > 3 * one.height, "the long label wraps: ${many.height} against ${one.height}")
+        // Where the straight part of the left and top sides begins: the size of the corner.
+        fun corner(img: PixelMap): Pair<Int, Int> {
+            val x = (0 until img.width).firstOrNull { close(img[it, 0], theme.muted) }
+            val y = (0 until img.height).firstOrNull { close(img[0, it], theme.muted) }
+            assertNotNull(x, "a top border")
+            assertNotNull(y, "a left border")
+            return x to y
+        }
+        val (x, y) = corner(one)
+        assertEquals(x to y, corner(many))
+        assertTrue(x in 1..9 && y in 1..9, "a small corner: $x, $y")
+        // Every pixel of the text is inside the line, the arcs included.
+        val r = 8f
+        var text = 0
+        for (px in 0 until many.width) for (py in 0 until many.height) {
+            if (!close(many[px, py], theme.attention)) continue
+            text++
+            val dx = maxOf(r - (px + 0.5f), (px + 0.5f) - (many.width - r), 0f)
+            val dy = maxOf(r - (py + 0.5f), (py + 0.5f) - (many.height - r), 0f)
+            val inside = px in 1 until many.width - 1 && py in 1 until many.height - 1 && kotlin.math.hypot(dx, dy) < r - 1
+            assertTrue(inside, "text on the border at $px,$py of ${many.width}x${many.height}")
+        }
+        assertTrue(text > 0, "the text is drawn")
+    }
 
     @Test fun aTaskCardTakesTheInnerWidth() = runComposeUiTest {
         var inner by mutableStateOf(200.0)

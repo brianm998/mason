@@ -13,7 +13,8 @@ fn testing() -> (Scratch, Arc<Daemon>, TaskId, tempfile::TempDir) {
     let gate = tempfile::tempdir().unwrap();
     let cmd = format!(
         "while [ ! -f {} ] && kill -0 {owner} 2>/dev/null; do sleep 0.05; done; test -f hello.txt",
-        gate.path().join("go").display(), owner = std::process::id()
+        gate.path().join("go").display(),
+        owner = std::process::id()
     );
     let s = Scratch::new(&cmd, happy_script());
     let d = s.start();
@@ -49,7 +50,10 @@ fn step_after_restart_with_cancelled_run_is_redispatched() {
     let now = after(&d, 2);
     assert_eq!(pass(&d, now), vec![t.0]);
     wait_for("the step to run again", 60, || test_runs(&d, t) > before);
-    assert!(!mason_daemon::remote_runs::pool_waiting(&d.cfg.hosts_dir(), t.0));
+    assert!(!mason_daemon::remote_runs::pool_waiting(
+        &d.cfg.hosts_dir(),
+        t.0
+    ));
 }
 
 #[test]
@@ -82,8 +86,10 @@ fn retry_from_test_without_restart_for_a_silent_step() {
     };
     let seen = mason_daemon::http::latest_run(&d.world().unwrap(), t);
     // Fresh: refused without --restart.
-    assert!(mason_daemon::http::retry_task_at(&d, t.0, ask(seen), mason_daemon::daemon::now_ms())
-        .is_err());
+    assert!(
+        mason_daemon::http::retry_task_at(&d, t.0, ask(seen), mason_daemon::daemon::now_ms())
+            .is_err()
+    );
     // Silent past the limit: allowed.
     let now = after(&d, 1);
     assert!(mason_daemon::http::retry_task_at(&d, t.0, ask(seen), now).is_ok());

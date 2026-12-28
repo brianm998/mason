@@ -747,10 +747,7 @@ pub fn run_on_node(d: &Arc<Daemon>, nid: &str, job: &BuildJob) -> Result<Vec<Bui
     let give_up = Instant::now() + Duration::from_secs(job.limit_s + 120);
     let mut misses = 0u32;
     let cancel = |why: &str| {
-        let _ = block_on(
-            c.client
-                .request("DELETE", &id.path(""), None),
-        );
+        let _ = block_on(c.client.request("DELETE", &id.path(""), None));
         why.to_string()
     };
     loop {
@@ -769,11 +766,7 @@ pub fn run_on_node(d: &Arc<Daemon>, nid: &str, job: &BuildJob) -> Result<Vec<Bui
                     "done" => break,
                     s => {
                         let why = j["why"].as_str().unwrap_or_default();
-                        let _ = block_on(c.client.request(
-                            "POST",
-                            &id.path("/ack"),
-                            None,
-                        ));
+                        let _ = block_on(c.client.request("POST", &id.path("/ack"), None));
                         return Err(format!("node {} {s} the build: {why}", c.name));
                     }
                 }
@@ -787,15 +780,9 @@ pub fn run_on_node(d: &Arc<Daemon>, nid: &str, job: &BuildJob) -> Result<Vec<Bui
         }
         std::thread::sleep(poll);
     }
-    let art = block_on(
-        c.client
-            .request("GET", &id.path("/artifact"), None),
-    )
-    .map_err(|e| e.to_string())?;
-    let _ = block_on(
-        c.client
-            .request("POST", &id.path("/ack"), None),
-    );
+    let art = block_on(c.client.request("GET", &id.path("/artifact"), None))
+        .map_err(|e| e.to_string())?;
+    let _ = block_on(c.client.request("POST", &id.path("/ack"), None));
     if art.status != 200 {
         return Err(format!(
             "node {} gave no result: {}",
@@ -1162,7 +1149,14 @@ mod tests {
         let node = FakeNode::having(&[&c[1]]);
         let body = json!({"id": "b"});
         assert_eq!(
-            deliver(&node, t.path(), "mason", &crate::node_run::NodeJobId::for_run("s2230-f"), &c[1], &body),
+            deliver(
+                &node,
+                t.path(),
+                "mason",
+                &crate::node_run::NodeJobId::for_run("s2230-f"),
+                &c[1],
+                &body
+            ),
             Ok(())
         );
         assert!(node.bundles.borrow().is_empty());
@@ -1179,7 +1173,14 @@ mod tests {
         node.starts.borrow_mut().push_back(Started::Lacks);
         let body = json!({"id": "b"});
         assert_eq!(
-            deliver(&node, t.path(), "mason", &crate::node_run::NodeJobId::for_run("s2230-g"), &c[1], &body),
+            deliver(
+                &node,
+                t.path(),
+                "mason",
+                &crate::node_run::NodeJobId::for_run("s2230-g"),
+                &c[1],
+                &body
+            ),
             Ok(())
         );
         let bundles = node.bundles.borrow();
@@ -1194,7 +1195,15 @@ mod tests {
         node.starts
             .borrow_mut()
             .extend([Started::Lacks, Started::Lacks]);
-        let e = deliver(&node, t.path(), "mason", &crate::node_run::NodeJobId::for_run("s2230-h"), &c[1], &body).unwrap_err();
+        let e = deliver(
+            &node,
+            t.path(),
+            "mason",
+            &crate::node_run::NodeJobId::for_run("s2230-h"),
+            &c[1],
+            &body,
+        )
+        .unwrap_err();
         assert!(e.contains("still lacks the commit"), "{e}");
     }
 

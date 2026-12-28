@@ -164,12 +164,9 @@ pub(crate) fn session(
     let before = git::rev_parse(wt, "HEAD").ok();
     let key = format!("fix{batch}x{}", crate::daemon::now_ms());
     let (asks, asked) = mpsc::channel();
-    let contract =
-        ContractHandle::new(StepKind::LandingFix, Box::new(Checks(Mutex::new(asks))));
+    let contract = ContractHandle::new(StepKind::LandingFix, Box::new(Checks(Mutex::new(asks))));
     // Without its socket the session still runs, with no check to call.
-    if let Err(e) =
-        contract.serve_session(d, &d.cfg.sockets_dir().join(format!("{key}.sock")))
-    {
+    if let Err(e) = contract.serve_session(d, &d.cfg.sockets_dir().join(format!("{key}.sock"))) {
         tracing::warn!(batch, "the fix session has no check tool: {e}");
     }
     let began = Instant::now();
@@ -663,11 +660,22 @@ mod tests {
     fn git(dir: &Path, args: &[&str]) -> String {
         let out = std::process::Command::new("git")
             .current_dir(dir)
-            .args(["-c", "user.name=t", "-c", "user.email=t@t", "-c", "commit.gpgsign=false"])
+            .args([
+                "-c",
+                "user.name=t",
+                "-c",
+                "user.email=t@t",
+                "-c",
+                "commit.gpgsign=false",
+            ])
             .args(args)
             .output()
             .unwrap();
-        assert!(out.status.success(), "git {args:?}: {}", String::from_utf8_lossy(&out.stderr));
+        assert!(
+            out.status.success(),
+            "git {args:?}: {}",
+            String::from_utf8_lossy(&out.stderr)
+        );
         String::from_utf8_lossy(&out.stdout).trim().to_string()
     }
 
@@ -692,7 +700,11 @@ mod tests {
         git(wt, &["commit", "-qm", "member"]);
         let member = git(wt, &["rev-parse", "HEAD"]);
         // The repair edits that very file.
-        write(wt, "crates/daemon/src/landing.rs", "// member\n// repaired\n");
+        write(
+            wt,
+            "crates/daemon/src/landing.rs",
+            "// member\n// repaired\n",
+        );
         git(wt, &["add", "-A"]);
         git(wt, &["commit", "-qm", "repair"]);
         let asked = std::cell::Cell::new(0);
@@ -704,12 +716,32 @@ mod tests {
             Ok(())
         };
         // Serial: the member-added file is repairable and nothing protected is left to judge.
-        let ok = gate_in(Mode::Serial, &[], wt, "int", &base, &[&member], &member, 100, &review);
+        let ok = gate_in(
+            Mode::Serial,
+            &[],
+            wt,
+            "int",
+            &base,
+            &[&member],
+            &member,
+            100,
+            &review,
+        );
         assert!(ok.is_ok(), "{ok:?}");
         assert_eq!(asked.get(), 0);
         // Race: refused outright, the reviewer is not even asked.
-        let err = gate_in(Mode::Race, &[], wt, "int", &base, &[&member], &member, 100, &review)
-            .unwrap_err();
+        let err = gate_in(
+            Mode::Race,
+            &[],
+            wt,
+            "int",
+            &base,
+            &[&member],
+            &member,
+            100,
+            &review,
+        )
+        .unwrap_err();
         match err {
             Failure::Refused(why) => assert!(why.contains("needs the owner"), "{why}"),
             other => panic!("{other:?}"),
@@ -741,8 +773,18 @@ mod tests {
             asked.set(asked.get() + 1);
             Err("no".into())
         };
-        let err = gate_in(Mode::Race, &[], wt, "int", &base, &[&member], &member, 100, &refuse)
-            .unwrap_err();
+        let err = gate_in(
+            Mode::Race,
+            &[],
+            wt,
+            "int",
+            &base,
+            &[&member],
+            &member,
+            100,
+            &refuse,
+        )
+        .unwrap_err();
         assert!(matches!(err, Failure::Refused(_)));
         assert_eq!(asked.get(), 1);
     }
