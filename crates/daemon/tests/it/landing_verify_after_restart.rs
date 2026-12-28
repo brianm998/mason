@@ -79,12 +79,12 @@ fn a_post_land_run_cut_by_a_restart_runs_again_at_startup() {
     let d2 = w.s.start();
     wait_for("the run to be done again", 300, || {
         d2.store.postland_pending().unwrap().is_empty()
-            && !d2.store.postland_holds().unwrap().is_empty()
     });
-    assert!(
-        d2.landing().post_land_hold(pid(&d2)).is_some(),
-        "the red it finds again holds admissions"
-    );
+    // It found the red again. The first run recorded it and filed its fix, so it is a known red
+    // and sets no new hold (#4343); the note is written only by a run that saw it.
+    let note = d2.store.batch(row.id).unwrap().unwrap().note;
+    assert!(note.contains("integration"), "{note}");
+    assert!(note.contains("(known)"), "{note}");
 }
 
 #[test]

@@ -19,8 +19,8 @@ use support::*;
 const TOKEN: &str = "ghp_fetch_test_token_0123456789";
 
 /// A `fake-github` serving the files of its folder.
-struct Fake {
-    dir: tempfile::TempDir,
+pub(crate) struct Fake {
+    pub(crate) dir: tempfile::TempDir,
     child: Child,
     port: u16,
 }
@@ -33,7 +33,7 @@ impl Drop for Fake {
 }
 
 impl Fake {
-    fn start() -> Fake {
+    pub(crate) fn start() -> Fake {
         let dir = tempfile::tempdir().unwrap();
         let port_file = dir.path().join("port");
         let mut child = Command::new(bin("mason-adapters", "fake-github"))
@@ -53,7 +53,7 @@ impl Fake {
         Fake { dir, child, port }
     }
 
-    fn put(&self, name: &str, bytes: impl AsRef<[u8]>) {
+    pub(crate) fn put(&self, name: &str, bytes: impl AsRef<[u8]>) {
         std::fs::write(self.dir.path().join(name), bytes).unwrap();
     }
 
@@ -79,7 +79,7 @@ impl Fake {
     }
 
     /// The project file's `[ci]` for this fake.
-    fn ci_section(&self) -> String {
+    pub(crate) fn ci_section(&self) -> String {
         format!(
             "[ci]\nkind = \"github-actions\"\napi = \"{}\"\nrepo = \"o/r\"\ntoken = \"file:{}\"\npoll_s = 1\ntimeout_s = 120\n",
             self.api(),

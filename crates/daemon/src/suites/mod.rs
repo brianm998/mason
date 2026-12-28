@@ -45,6 +45,7 @@ mod evidence;
 mod full;
 mod green;
 mod judge;
+mod keeppass;
 mod kept;
 mod ledger_group;
 mod narrow;
@@ -63,6 +64,8 @@ pub use self::full::*;
 pub use self::green::*;
 pub use self::judge::*;
 use self::judge::{base_ask, base_red, reason_names};
+pub use self::keeppass::sweep_kept_passes;
+pub(crate) use self::keeppass::{earlier_passes, open as keep_passes};
 pub use self::kept::*;
 pub use self::ledger_group::*;
 pub use self::narrow::*;
@@ -206,6 +209,9 @@ pub struct Cover {
     /// A landing batch's own run that its lease does not hold: the batch, and what the suite
     /// needs here. Such a run takes its slots, as the batch, when it comes to run here.
     batch: Option<(Arc<crate::remote::BatchOwner>, Needs)>,
+    /// The slots of this machine a landing batch's lease holds while this run runs here,
+    /// recorded beside its host for a daemon that starts while it still runs.
+    holds: std::collections::BTreeMap<String, u32>,
     /// The lease the suite's run holds its runner units in: a run on GitHub gives back the unit
     /// of each job as it finishes, and asks again for the shards it runs again (#820).
     giver: Option<crate::sched::Giver>,
@@ -349,6 +355,10 @@ impl BatchCover {
         let covered = self.holds(&needs);
         Cover {
             covered,
+            holds: match &self.held {
+                Some(h) if covered => h.amounts.clone(),
+                _ => needs.amounts.clone(),
+            },
             batch: self.owner.clone().map(|o| (o, needs)),
             giver: self.pool.as_ref().map(|p| p.giver.clone()),
             runners: None,
@@ -1341,6 +1351,27 @@ fn run_suite_credited(
             }
         }
         note_attempt(who, "u", &suite.name, &id, &want);
+        // A testing step's run that does not end keeps what passed in it ([`keeppass`]).
+        let known_names: Vec<String> = known.iter().map(|k| k.test.clone()).collect();
+        let step_head = committed_at_start
+            .as_ref()
+            .filter(|start| start.1 == tree.tree);
+        let mut keep = step_head.zip(who.task).and_then(|((head, t), (task, _))| {
+            keep_passes(
+                d,
+                &who.project,
+                def,
+                suite,
+                &who.env,
+                task.0,
+                t,
+                Some(head),
+                cwd,
+                &known_names,
+                &id,
+                false,
+            )
+        });
         // A whole-suite run with no skips can go on after a lost host from what finished (#621).
         let resume = if skipped_cmd.is_none() && suite.results_file.is_none() && !suite.pty {
             crate::resume::template(suite)
@@ -1549,7 +1580,6 @@ fn run_suite_credited(
         // Every test of a run the daemon ran itself from a snapshot is evidence for the tree,
         // whatever the run covered (decision 2864).
         {
-            let known_names: Vec<String> = known.iter().map(|k| k.test.clone()).collect();
             let whole_run =
                 !suite.narrowed && suite.selected_tests.is_empty() && skipped_cmd.is_none();
             record_evidence(
@@ -1584,6 +1614,33 @@ fn run_suite_credited(
                 );
             }
         }
+        if let (true, Some((task, _))) = (who.local_passes, who.task) {
+            if run_finished(&ran) {
+                if let Some(keep) = keep.as_mut() {
+                    keep.done();
+                }
+                let fails = j.results.failed_names();
+                keeppass::note_tree(&d.cfg.task_dir(task.0), &tree.tree, &fails);
+            } else if ran.ran_on.is_some() {
+                // A snapshot elsewhere: no journal here, and no worktree to check.
+                if let Some(keep) = keep.as_mut() {
+                    keep.done();
+                }
+                keeppass::record_cut_output(
+                    &d.store,
+                    &who.project,
+                    def,
+                    suite,
+                    &who.env,
+                    task.0,
+                    &tree.tree,
+                    &j.output,
+                    &known_names,
+                );
+                keeppass::note_tree(&d.cfg.task_dir(task.0), &tree.tree, &[]);
+            }
+        }
+        drop(keep);
         record_target_times(who, &suite.name, &j.output);
         record_target_counts(who, &suite.name, &j.output);
         let out = |extra: &str| {
@@ -1902,6 +1959,8 @@ fn run_suite_credited(
                     .collect();
                 let mut none_selected = false;
                 let mut in_place_passed: Vec<String> = vec![];
+                // The hangs whose test passed the rerun (#4144).
+                let mut hangs_passed: Vec<String> = vec![];
                 // The rerun's host and OS against the run that showed the red (#3876).
                 let mut rerun_system = None;
                 // The host of the run that failed, and what the last round could not confirm.
@@ -1950,6 +2009,7 @@ fn run_suite_credited(
                     let from = now_ms();
                     // A sharded cargo run already ran its failed tests again where it was built:
                     // only the names it did not mark go to a new job (decision 2754).
+                    let mut passes = vec![];
                     let (r, passed_here) = rerun_with_marks(&j.output, &rerun_names, |names| {
                         unrun::rerun_or_back(
                             who,
@@ -1959,13 +2019,16 @@ fn run_suite_credited(
                             names,
                             attempt,
                             dev.as_ref(),
+                            &mut passes,
                         )
                     });
+                    passes.extend(passed_here.iter().cloned());
                     in_place_passed = passed_here;
                     rerun_system = run::rerun_system(who, &suite.name, from);
                     note_phase(who, &suite.name, "rerun", from, now_ms(), None);
                     match r {
                         Rerun::Ran(mut v) => {
+                            hangs_passed = run::hangs_cleared(failures, &rerun_names, &passes, &v);
                             v.extend(failures.iter().filter(|f| is_synthetic_case(f)).cloned());
                             // The ledger's reds were not rerun: they still fail.
                             v.extend(ledger_early.iter().cloned());
@@ -2079,6 +2142,7 @@ fn run_suite_credited(
                                 &owed,
                                 attempt + 1 + k as u32,
                                 dev.as_ref(),
+                                &mut vec![],
                             );
                             note_phase(who, &suite.name, "rerun", from, now_ms(), None);
                             let still = match r {
@@ -2132,6 +2196,10 @@ fn run_suite_credited(
                         }
                     }
                 }
+                // A hang takes the verdict of its test: here, after the change's own tests
+                // were repeated.
+                let rerun =
+                    rerun.map(|v| run::without_cleared_hangs(v, &hangs_passed, &own_selected));
                 // Every failing name is one no runner can select: running the suite again would
                 // end the same way. End it red with a note (not a base red, not flaky, not the
                 // machine's), after asking develop once for a name the rerun found nothing for.
@@ -2251,8 +2319,7 @@ fn run_suite_credited(
                         // A ledger entry with no recorded error excuses by name. While the base
                         // is run anyway, run its test too, so the entry learns how it fails.
                         let unrecorded = unrecorded_red(d, &suite.name, &ledger_red, now_ms());
-                        let run: Vec<String> =
-                            ask.iter().chain(&unrecorded).cloned().collect();
+                        let run: Vec<String> = ask.iter().chain(&unrecorded).cloned().collect();
                         match failing_at_base(
                             who,
                             c_repo,
@@ -2516,6 +2583,8 @@ fn run_suite_credited(
                         // it ran once, in the rerun. Keep it out of the flake log and the
                         // auto-quarantine inputs (#1499).
                         let (not_run, tests) = split_not_run(tests);
+                        // A hang that passed with its test is a flake of that test (#4144).
+                        let (tests, hung) = run::flake_names(tests);
                         // A shard or binary that died and passed on rerun is one event, not N
                         // flakes: it feeds neither the flake log nor auto-quarantine (#3433).
                         let (tests, shard_flakes) = crate::massflake::split(tests);
@@ -2557,6 +2626,13 @@ fn run_suite_credited(
                                 "{}: flaky, passed on an in-place rerun: {}",
                                 suite.name,
                                 join(&here)
+                            ));
+                        }
+                        if !hung.is_empty() {
+                            notes.push(format!(
+                                "{}: hung, then passed on the rerun: {}",
+                                suite.name,
+                                hung.join(", ")
                             ));
                         }
                         if !not_run.is_empty() {
@@ -3354,6 +3430,101 @@ mod not_selectable_tests {
         assert!(is_synthetic_case("world_slot_leak::a::b"));
         assert!(!is_synthetic_case("a::world_slot_hung"));
         assert!(!is_synthetic_case("hung::holder"));
+    }
+
+    fn names(v: &[&str]) -> Vec<String> {
+        v.iter().map(|s| s.to_string()).collect()
+    }
+
+    /// The class of a red of `failing`: its selectable names were rerun, `passed` passed and
+    /// `still` failed, as the suite's run puts the two together.
+    fn after_rerun(failing: &[&str], passed: &[&str], still: &[&str], own: &[&str]) -> RedClass {
+        let (failing, own) = (names(failing), names(own));
+        let asked: Vec<String> = failing
+            .iter()
+            .filter(|f| !is_synthetic_case(f))
+            .cloned()
+            .collect();
+        let mut again = names(still);
+        let cleared = run::hangs_cleared(&failing, &asked, &names(passed), &again);
+        again.extend(failing.iter().filter(|f| is_synthetic_case(f)).cloned());
+        let again = run::without_cleared_hangs(again, &cleared, &own);
+        classify(&Inputs {
+            failing: &failing,
+            output: "",
+            signatures: &[],
+            rerun_failing: Some(&again),
+            baseline_failing: None,
+            failing_errors: &[],
+            quarantined: &[],
+            own_selected: &own,
+            finished: true,
+        })
+    }
+
+    fn red(class: RedClass) -> Vec<String> {
+        match class {
+            RedClass::Product { tests, .. } => tests,
+            c => panic!("not a red: {c:?}"),
+        }
+    }
+
+    #[test]
+    fn hang_whose_test_passes_its_rerun_is_flaky() {
+        let failing = ["a::b", "world_slot_hung::a::b"];
+        assert_eq!(
+            after_rerun(&failing, &["a::b"], &[], &[]),
+            RedClass::Flaky {
+                tests: names(&failing)
+            }
+        );
+        // A leak is judged from the first run alone, as before.
+        let leak = ["a::b", "world_slot_leak::a::b"];
+        assert_eq!(
+            red(after_rerun(&leak, &["a::b"], &[], &[])),
+            ["world_slot_leak::a::b"]
+        );
+    }
+
+    #[test]
+    fn hang_whose_test_fails_its_rerun_is_red() {
+        let failing = ["a::b", "world_slot_hung::a::b"];
+        assert_eq!(red(after_rerun(&failing, &[], &["a::b"], &[])), failing);
+        // It hung again in the rerun.
+        assert_eq!(
+            red(after_rerun(&failing, &["a::b"], &[failing[1]], &[])),
+            ["world_slot_hung::a::b"]
+        );
+        // The change's own test, which passed once and then failed a repetition.
+        assert_eq!(
+            red(after_rerun(&failing, &["a::b"], &[], &["a::b"])),
+            failing
+        );
+    }
+
+    #[test]
+    fn hang_without_rerun_is_red() {
+        // Its test did not fail, so it was not rerun.
+        let alone = ["world_slot_hung::a::b"];
+        assert_eq!(red(after_rerun(&alone, &[], &[], &[])), alone);
+        // Its test was asked for, and the rerun never got to it.
+        let failing = ["a::b", "world_slot_hung::a::b"];
+        assert_eq!(
+            red(after_rerun(&failing, &[], &[], &[])),
+            ["world_slot_hung::a::b"]
+        );
+    }
+
+    #[test]
+    fn hang_flake_is_recorded_under_its_test() {
+        let (tests, hung) = run::flake_names(names(&[
+            "a::b",
+            "c::d",
+            "world_slot_hung::a::b",
+            "world_slot_hung::e::f",
+        ]));
+        assert_eq!(tests, ["a::b", "c::d", "e::f"]);
+        assert_eq!(hung, ["a::b", "e::f"]);
     }
 
     #[test]

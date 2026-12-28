@@ -220,6 +220,18 @@ pub struct AgentProfile {
     pub effort: Option<String>,
 }
 
+/// One workflow a develop agent may start (task 4303).
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct AgentRun {
+    /// The fixed inputs of the dispatch; the agent chooses none.
+    pub inputs: Vec<(String, String)>,
+    /// How many times one task may start it.
+    pub max_per_task: u32,
+}
+
+/// `max_per_task` when a listed workflow names none.
+pub const AGENT_RUNS_PER_TASK: u32 = 3;
+
 #[derive(Clone, Debug, PartialEq)]
 pub struct Definition {
     pub schema: u32,
@@ -241,6 +253,9 @@ pub struct Definition {
     /// `[edit_check.<language>]` (s1427): the parse-only check run on a file after an
     /// agent edits it. In file order; empty: no check.
     pub edit_check: Vec<EditCheck>,
+    /// `[ci.agent_runs."<file>"]` (task 4303): the workflows a develop agent may start on
+    /// its own branch, by file name, with the inputs MASON passes. Empty: none.
+    pub agent_runs: BTreeMap<String, AgentRun>,
     /// Identity of the definition text it was parsed from.
     pub hash: String,
 }
@@ -259,6 +274,7 @@ impl Definition {
             testing: mason_testing::Testing::default(),
             watch_ci: None,
             edit_check: vec![],
+            agent_runs: BTreeMap::new(),
             hash: String::new(),
         }
     }

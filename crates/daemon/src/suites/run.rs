@@ -46,9 +46,74 @@ pub(super) fn ran_clean(ran: &Ran) -> bool {
 
 /// A failed case the result parser adds itself (a world held, a world slot leaked): it is no
 /// test of the suite, so no `rerun` filter or base run can select it. It is judged from the run
-/// that produced it.
+/// that produced it, except that a hang follows its test ([`hangs_cleared`]).
 pub(super) fn is_synthetic_case(name: &str) -> bool {
     name.starts_with("world_slot_hung::") || name.starts_with("world_slot_leak::")
+}
+
+/// The test a `world_slot_hung::<test>` case names.
+pub(super) fn hang_of(case: &str) -> Option<&str> {
+    case.strip_prefix("world_slot_hung::")
+}
+
+/// The hang cases of `failures` whose test takes them off the red (#4144): the test was one of
+/// the `rerun_names`, it is among the `passed` of that rerun (it really ran to a pass, so a
+/// rerun cut short clears nothing), and neither it nor its hang is in `again`, what the rerun
+/// still found failing. A leak is never cleared.
+pub(super) fn hangs_cleared(
+    failures: &[String],
+    rerun_names: &[String],
+    passed: &[String],
+    again: &[String],
+) -> Vec<String> {
+    failures
+        .iter()
+        .filter(|f| {
+            hang_of(f).is_some_and(|t| {
+                let is = |n: &String| n == t;
+                rerun_names.iter().any(is)
+                    && passed.iter().any(is)
+                    && !again.iter().any(is)
+                    && !again.contains(f)
+            })
+        })
+        .cloned()
+        .collect()
+}
+
+/// `again` without the `cleared` hangs. A hang whose test is in `own_selected` (the change's
+/// own test, which then failed a further rerun) stays.
+pub(super) fn without_cleared_hangs(
+    mut again: Vec<String>,
+    cleared: &[String],
+    own_selected: &[String],
+) -> Vec<String> {
+    again.retain(|n| {
+        !cleared.contains(n)
+            || hang_of(n).is_some_and(|t| own_selected.iter().any(|o| o == t))
+    });
+    again
+}
+
+/// The flaky names as the flake log and auto-quarantine count them, each once: a hang counts
+/// against the test that hung. With them, the tests that had hung.
+pub(super) fn flake_names(flaky: Vec<String>) -> (Vec<String>, Vec<String>) {
+    let (mut names, mut hung) = (Vec::<String>::new(), Vec::<String>::new());
+    for f in flaky {
+        let name = match hang_of(&f) {
+            Some(t) => {
+                if !hung.iter().any(|h| h == t) {
+                    hung.push(t.to_string());
+                }
+                t.to_string()
+            }
+            None => f,
+        };
+        if !names.contains(&name) {
+            names.push(name);
+        }
+    }
+    (names, hung)
 }
 
 /// The note for a red whose failing names no rerun can select, with the first lines of the
@@ -645,6 +710,8 @@ pub(super) fn recover_attempts(
             &who.log_dir.join(format!("{id}.remote")),
             "superseded",
         );
+        // Its journal goes with it: what passed there is kept first.
+        super::keeppass::settle(&who.d, id, true);
         discard_host(&who.d.cfg.hosts_dir(), id, &who.log_dir);
         let _ = std::fs::remove_file(info_path(who, id));
     }
@@ -1156,9 +1223,25 @@ fn run_hosted_resuming_unchecked(
                 }
                 // `covered`: a landing batch holds this machine's slots for this very run, so
                 // it does not ask again (s911, decision 0904).
-                _ => crate::remote::fallback_lease_unless_covered(
-                    d, project, task, &uses, &label, covered,
+                (_, true) => crate::remote::fallback_lease_unless_covered(
+                    d, project, task, &uses, &label, true,
                 )?,
+                // The wait ends with the run: a step restarted or skipped while it queued here
+                // asks for nothing any more.
+                _ => match crate::remote::fallback_lease_until(
+                    d,
+                    project,
+                    task,
+                    &uses,
+                    &label,
+                    &|| check() != Stop::No,
+                ) {
+                    Ok(lease) => lease,
+                    Err(e) => match check() {
+                        Stop::No => return Err(e),
+                        stop => return Ok(stopped_here(stop)),
+                    },
+                },
             };
         }
     } else if let (Some((owner, needs)), false) = (&cover.batch, covered) {
@@ -1188,6 +1271,7 @@ fn run_hosted_resuming_unchecked(
         let from = now_ms();
         let held = Cover {
             covered: true,
+            holds: cover.holds.clone(),
             ..Default::default()
         };
         let built = run_hosted(
@@ -1263,6 +1347,7 @@ fn run_hosted_resuming_unchecked(
             th,
             env.clone(),
             &key,
+            &cover.holds,
         ) {
             Ok(mut r) => {
                 if let Some(p) = plan.take() {
@@ -1441,28 +1526,31 @@ pub(super) fn off_machine_until_placed(
         while began.elapsed() < rest {
             match check() {
                 Stop::No => {}
-                stop => {
-                    return Ok(Ran {
-                        code: -1,
-                        signal: 9,
-                        output: String::new(),
-                        stop,
-                        timed_out: false,
-                        stalled: None,
-                        ran_ms: None,
-                        narrowed: false,
-                        resumed: None,
-                        step: None,
-                        ran_on: None,
-                        host: "local".into(),
-                    })
-                }
+                stop => return Ok(stopped_here(stop)),
             }
             if d.is_shutting_down() {
                 return Err(rm::env_err("the daemon is stopping; run the suite again"));
             }
             std::thread::sleep(Duration::from_millis(200).min(rest));
         }
+    }
+}
+
+/// A run ended by `stop` before anything of it ran.
+fn stopped_here(stop: Stop) -> Ran {
+    Ran {
+        code: -1,
+        signal: 9,
+        output: String::new(),
+        stop,
+        timed_out: false,
+        stalled: None,
+        ran_ms: None,
+        narrowed: false,
+        resumed: None,
+        step: None,
+        ran_on: None,
+        host: "local".into(),
     }
 }
 
@@ -2039,6 +2127,7 @@ pub(super) fn run_hosted_once(
     th: Thresholds,
     env: Vec<(String, String)>,
     key: &str,
+    holds: &std::collections::BTreeMap<String, u32>,
 ) -> Result<Ran, HostedErr> {
     let hosts = d.cfg.hosts_dir();
     let dir = hosts.join(id);
@@ -2102,11 +2191,15 @@ pub(super) fn run_hosted_once(
         if !key.is_empty() {
             let _ = std::fs::write(host_key_file(&dir), key);
         }
-        // The device the command is on stays locked for it across a restart (#2399). The units
-        // are the attempt's lease's, which this function is not given: they are not recorded.
+        // The device the command is on stays locked for it across a restart (#2399). A batch's
+        // run in a verification round records its slots too, so that a daemon which starts
+        // while it runs counts them and the reopened batch takes them over. Other attempts'
+        // units are their lease's, which this function is not given: they are not recorded.
+        let batch = crate::hostholds::round_batch(id).filter(|_| !holds.is_empty());
         crate::hostholds::write(&crate::hostholds::HostHold {
             dir: dir.clone(),
-            label: id.to_string(),
+            label: batch.map_or_else(|| id.to_string(), |b| format!("batch #{b}")),
+            uses: batch.map_or_else(Default::default, |_| holds.clone()),
             devices: crate::hostholds::device_in_command(cmd)
                 .into_iter()
                 .collect(),
@@ -2778,6 +2871,7 @@ pub(super) fn rerun_failing(
     failures: &[String],
     attempt: u32,
     dev: Option<&Dev>,
+    passed: &mut Vec<String>,
 ) -> Rerun {
     let by_script = is_exit_runner(suite) && exit_rerun_command(suite, failures).is_some();
     // A task step's script verdicts outlive a restart (#4146).
@@ -2904,7 +2998,19 @@ pub(super) fn rerun_failing(
         None => format!("{}-r{}-{}", who.id_prefix, now_ms(), suite.name),
     };
     note_attempt(who, "r", &suite.name, &id, &want);
-    let mut still = match run_tests_alone_in(who, suite, cwd, &left, &id, false, dev, None) {
+    let mut report = crate::batch_red_tests::Report::default();
+    let ran = run_tests_alone_in(
+        who,
+        suite,
+        cwd,
+        &left,
+        &id,
+        false,
+        dev,
+        Some(&mut report),
+    );
+    passed.extend(report.passes.remove(&suite.name).unwrap_or_default());
+    let mut still = match ran {
         Rerun::Ran(v) => v,
         other => return other,
     };

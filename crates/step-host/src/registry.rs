@@ -12,6 +12,7 @@
 //! <root>/<id>/sock        unix socket while the host is running
 //! <root>/<id>/host.err    the host's own standard error, written by the launcher
 //! <root>/<id>/paused      ms the daemon has held the command stopped for heat, in total
+//! <root>/<id>/stops       one line for each request to stop the command: when, who, how it went
 //! ```
 
 use std::collections::HashMap;
@@ -94,6 +95,19 @@ pub fn remaining_limit(limit: std::time::Duration, dir: &Path) -> std::time::Dur
     match HostInfo::read(dir) {
         Ok(i) => remaining_at(limit, i.started_ms, now_ms()),
         Err(_) => limit,
+    }
+}
+
+/// Record that `who` asked the host in `dir` to stop, and `how` that went: what a command
+/// that did not end is explained by. Best effort.
+pub fn note_stop(dir: &Path, who: &str, how: &str) {
+    use std::io::Write;
+    if let Ok(mut f) = fs::OpenOptions::new()
+        .create(true)
+        .append(true)
+        .open(dir.join("stops"))
+    {
+        let _ = writeln!(f, "{} {who}: {how}", now_ms());
     }
 }
 

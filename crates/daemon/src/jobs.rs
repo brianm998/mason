@@ -1237,12 +1237,7 @@ fn wait_while_paused(c: &Ctx) -> Result<(), ()> {
     while let Some(p) = paused(&c.d, &c.project.id, what) {
         if !announced {
             announced = true;
-            let scope = if p.project.is_empty() {
-                "everything"
-            } else {
-                &p.project
-            };
-            let on = format!("paused by {} ({} for {scope})", p.owner, p.mode);
+            let on = crate::attention::pause_words(&p);
             if !c.emit(EventKind::WaitStarted {
                 task: c.task,
                 on,
@@ -1327,7 +1322,7 @@ pub(crate) fn step_open(c: &Ctx) -> bool {
     still_open(c)
 }
 
-fn still_open(c: &Ctx) -> bool {
+pub(crate) fn still_open(c: &Ctx) -> bool {
     !c.d.is_shutting_down()
         && c.d
             .world()
@@ -1948,7 +1943,9 @@ pub(crate) fn prepare_for(c: &Ctx, resumable: bool) -> Result<Option<String>, St
                 wait_out_environment(c, "preparing the worktree", || {
                     let lock = c.d.repo_lock(c.project_id);
                     let _g = lock.lock().unwrap_or_else(|e| e.into_inner());
-                    git::ensure_worktree(&c.project.path, &c.wt, &c.branch, &c.project.base_ref())
+                    crate::base_verdict::ensure_task_worktree(
+                        &c.d, &c.project, c.task, &c.wt, &c.branch,
+                    )
                 })?;
                 crate::worktrees::run_due_setup(c)?;
                 return Ok(None);
@@ -2046,9 +2043,8 @@ fn try_agent_catch_up(c: &Ctx, files: String) -> Result<Option<String>, String> 
 fn prepare_locked(c: &Ctx) -> Result<Option<String>, git::GitError> {
     let lock = c.d.repo_lock(c.project_id);
     let _g = lock.lock().unwrap_or_else(|e| e.into_inner());
-    let repo = &c.project.path;
     let base = c.project.base_ref();
-    git::ensure_worktree(repo, &c.wt, &c.branch, &base)?;
+    crate::base_verdict::ensure_task_worktree(&c.d, &c.project, c.task, &c.wt, &c.branch)?;
     // The agent's own cargo builds into the task's directory too, not into `<worktree>/target`.
     // Written before the status check below: `info/exclude` keeps it out of `git status`.
     crate::taskcache::point_cargo_at_task_cache(&c.d, &c.project, c.task.0, &c.wt);
@@ -2068,6 +2064,23 @@ fn prepare_locked(c: &Ctx) -> Result<Option<String>, git::GitError> {
         );
         write_prepared(c);
         return Ok(None);
+    }
+    // A base tip that does not build is not merged into the branch (#4346). A test step tests
+    // what would land, so it takes the real base.
+    if c.step.kind != StepType::Test {
+        if let Some(tip) = crate::base_verdict::held_back(&c.d, &c.project, c.task) {
+            if !git::is_ancestor(&c.wt, &base, "HEAD") {
+                say_resumed(
+                    c,
+                    &format!(
+                        "base not merged: {base} does not build at {}",
+                        tip.get(..7).unwrap_or(&tip)
+                    ),
+                );
+                write_prepared(c);
+                return Ok(None);
+            }
+        }
     }
     // Known resolvers (#1674) merge the files every task appends to; a project without a
     // `[resolve]` section, or with a landing file that does not load, folds as before.
@@ -2333,7 +2346,7 @@ pub(crate) fn prepare_worktree_only(c: &Ctx) -> Result<(), String> {
     wait_out_environment(c, "preparing the worktree", || {
         let lock = c.d.repo_lock(c.project_id);
         let _g = lock.lock().unwrap_or_else(|e| e.into_inner());
-        git::ensure_worktree(&c.project.path, &c.wt, &c.branch, &c.project.base_ref())
+        crate::base_verdict::ensure_task_worktree(&c.d, &c.project, c.task, &c.wt, &c.branch)
     })?;
     // The agent's own cargo builds into the task's directory too, not into `<worktree>/target`.
     crate::taskcache::point_cargo_at_task_cache(&c.d, &c.project, c.task.0, &c.wt);
@@ -2968,7 +2981,7 @@ impl TestChecks {
         let Some((pid, base)) = &self.base_fold else {
             return;
         };
-        if !self.reds.any() {
+        if !self.reds.any() || self.held_back(*pid).is_some() {
             return;
         }
         let lock = self.slots.d.repo_lock(*pid);
@@ -2987,6 +3000,13 @@ impl TestChecks {
                 "run_check: base merged for a fixed test"
             );
         }
+    }
+
+    /// The base tip this task's branch must not take in because it does not build (#4346).
+    fn held_back(&self, pid: ProjectId) -> Option<String> {
+        let d = &self.slots.d;
+        let p = d.project(pid)?;
+        crate::base_verdict::held_back(d, p, TaskId(self.task))
     }
 
     /// How many times develop was merged into this worktree while checks ran: by the session's
@@ -4760,6 +4780,27 @@ impl TestChecks {
                         }
                     }
                 }
+                // A check on this Mac that is cut, or lost, keeps what passed ([`Keep`]).
+                let mut keep = tree_before.as_ref().and_then(|tree| {
+                    let known: Vec<String> = crate::knownred::known_for(&self.slots.d.store, &name)
+                        .into_iter()
+                        .map(|k| k.test)
+                        .collect();
+                    crate::suites::keep_passes(
+                        &self.slots.d,
+                        &self.project,
+                        &def,
+                        &suite,
+                        &[],
+                        self.task,
+                        tree,
+                        None,
+                        &self.wt,
+                        &known,
+                        &format!("{}-{name}", self.id_prefix),
+                        true,
+                    )
+                });
                 let began = Instant::now();
                 let (res, rspec) = if let Some(r) = bundled {
                     self.phase(mason_core::checks::CheckPhase::Running);
@@ -4833,6 +4874,12 @@ impl TestChecks {
                 };
                 self.calls
                     .add_used(&name, began.elapsed().as_millis() as u64);
+                if let (Some(keep), Ok(o)) = (keep.as_mut(), &res) {
+                    if o.stopped.is_none() && !o.timed_out {
+                        keep.done();
+                    }
+                }
+                drop(keep);
                 // Ended early by the agent: unfinished, so no green, no red sighting, no proof.
                 if let Some(r) = self.ended_early(gen) {
                     return PartOut {
@@ -5660,17 +5707,16 @@ impl CheckHandler for TestChecks {
             }
             (Some((pid, base)), true, None) => {
                 let fold = {
+                    let broken = self.held_back(*pid);
                     let lock = self.slots.d.repo_lock(*pid);
                     let _g = lock.lock().unwrap_or_else(|e| e.into_inner());
-                    match crate::basefold::needs_fold(
+                    crate::basefold::before_check(
                         &self.wt,
                         base,
+                        broken,
                         scope.merge_base,
                         crate::basefold::FOLD_AFTER_COMMITS,
-                    ) {
-                        Ok(()) => crate::basefold::fold(&self.wt, base),
-                        Err(n) => crate::basefold::BaseFold::Skipped(n),
-                    }
+                    )
                 };
                 if matches!(fold, crate::basefold::BaseFold::Merged(_)) {
                     crate::takeover_cost::check_fold(&self.slots.d);
@@ -8117,6 +8163,10 @@ fn agent_job(c: &Ctx) {
     } else {
         prompt
     };
+    let prompt = match crate::agentrun::prompt_block(&c.def.agent_runs) {
+        Some(b) if kind == StepKind::Develop => format!("{prompt}\n\n{b}"),
+        _ => prompt,
+    };
 
     // The numbers MASON reserved for this task (a task claimed before numbers existed gets
     // them now), stated as facts in every explore and develop prompt. A review is told the
@@ -8617,6 +8667,21 @@ fn run_session(c: &Ctx, input: &SessionInput, dir: &Path) -> Option<Session> {
     }
     // CI logs and artifacts, fetched by MASON into the task's folder (task 1466).
     crate::cifiles::attach(&contract, &c.project, c.task_dir());
+    // The listed workflows a develop agent may start on its branch (task 4303).
+    if kind == StepKind::Develop && !review_task && !c.alt {
+        crate::agentrun::attach(
+            &contract,
+            crate::agentrun::Request {
+                d: c.d.clone(),
+                project: c.project.clone(),
+                listed: c.def.agent_runs.clone(),
+                task: c.task.0,
+                run: c.run.0,
+                trust: c.trust,
+                wt: c.wt.clone(),
+            },
+        );
+    }
     // MASON's own state, for the read-only kinds that have no Bash (task 1495).
     crate::statetools::attach_in(&contract, &c.d, &c.wt);
     // After `attach_in`, which sets the same steps hook without a task and would replace this one:
@@ -9040,6 +9105,10 @@ fn run_session(c: &Ctx, input: &SessionInput, dir: &Path) -> Option<Session> {
             }
             if !c.alt {
                 crate::takeover_cost::recovered(&c.d, c.task.0, c.run.0, socket_up_ms);
+            }
+            // The turn that ended to wait for a workflow run is found again as that wait.
+            if !c.alt && crate::agentrun::waiting(&c.d, c.task.0, c.run.0) {
+                contract.restore_suspended(mason_adapter_api::contract::WORKFLOW_WAIT);
             }
             runner.adopt(h, spec.clone(), &contract)
         }
@@ -9614,6 +9683,8 @@ fn settle_all(
     let mut brief: Option<String> = None;
     // What a lost session's commands were waiting on, for the note that continues it.
     let mut queued_note: Option<String> = None;
+    // What a workflow run the session ended its turn on came to (task 4303).
+    let mut workflow_note: Option<String> = None;
     loop {
         // Stopped at the task's budget (task 2416): the loss is the stop's, not a failure to
         // restart from.
@@ -9648,6 +9719,40 @@ fn settle_all(
                     + &git::run(&c.wt, &["status", "--short"]).unwrap_or_default();
                 brief = Some(crate::longwait::brief(&spec.prompt, &changed, &done));
                 true
+            }
+            // The agent started a listed workflow and ended its turn (task 4303): wait for
+            // the run without a session or a slot, then resume with what it came to.
+            StepEnd::Suspended { check_id }
+                if check_id == mason_adapter_api::contract::WORKFLOW_WAIT =>
+            {
+                c.release_lease();
+                c.emit(EventKind::WaitStarted {
+                    task: c.task,
+                    on: "a workflow run the agent started".into(),
+                    class: Some("ci".into()),
+                });
+                let began = Instant::now();
+                let note = crate::agentrun::await_result(
+                    &c.d,
+                    &c.project,
+                    c.task.0,
+                    &c.task_dir(),
+                    &c.wt,
+                    &|| still_open(c),
+                )?;
+                spec.deadline_extra.add_remote(began.elapsed());
+                c.emit(EventKind::WaitEnded { task: c.task });
+                if get_lease(c).is_err() {
+                    return None;
+                }
+                crate::agentrun::delivered(&c.d, c.task.0);
+                if report.session_id.is_none() {
+                    brief = Some(format!("{}\n\n{note}", spec.prompt));
+                    true
+                } else {
+                    workflow_note = Some(note);
+                    false
+                }
             }
             StepEnd::Failed(FailReason::HostLost { detail }) => {
                 let lost = mason_adapters::hosted::lost_invocations(&root, &base);
@@ -9811,7 +9916,9 @@ fn settle_all(
             resumed = false;
         } else {
             rec.write(c, "resume", spec);
-            let note = if std::mem::take(&mut api_lost) {
+            let note = if let Some(n) = workflow_note.take() {
+                n
+            } else if std::mem::take(&mut api_lost) {
                 "The network was down and your last request could not reach the API. Nothing you \
                  committed is gone. Continue the step where you were, and finish it."
                     .to_string()

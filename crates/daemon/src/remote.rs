@@ -5937,7 +5937,9 @@ impl Grant {
     }
     /// Give the units back: the run is not going to GitHub after all (`fallback = "local"`).
     /// Returns whether it held any. A lease with no runner units, this machine's own slots, is
-    /// kept: the run goes on under it (#1149).
+    /// kept: the run goes on under it (#1149). A lease someone else keeps (the test step's,
+    /// [`Grant::borrowed`]) is theirs still, but its runner units go back through it, or the
+    /// step would hold them for as long as the run waits for and runs on this machine.
     pub fn give_back(&self) -> bool {
         let mut g = self.lock();
         if g.owned
@@ -5946,10 +5948,32 @@ impl Grant {
         {
             return false;
         }
-        let held = g.owned.take();
-        g.giver = None;
-        g.held.clear();
-        held.is_some()
+        if g.owned.take().is_some() {
+            g.giver = None;
+            g.held.clear();
+            return true;
+        }
+        // Only what was lent to this run: the suites of a landing batch share one lease, and the
+        // rest of it may be another suite's run that is out on GitHub.
+        let lent = std::mem::take(&mut g.held);
+        let Some(giver) = g.giver.take() else {
+            return false;
+        };
+        let units: std::collections::BTreeMap<String, u32> = giver
+            .held()
+            .into_iter()
+            .filter_map(|(k, n)| Some((k.clone(), n.min(*lent.get(&k)?))))
+            .filter(|(_, n)| *n > 0)
+            .collect();
+        if units.is_empty() {
+            return false;
+        }
+        giver.shrink(&units);
+        g.shrunk = true;
+        if let Some((dir, id)) = &g.hold {
+            set_hold_units(dir, id, &g.held);
+        }
+        true
     }
     /// What of `uses` the grant's own lease does not hold: all of it when it owns none.
     pub fn shortfall(
@@ -7589,6 +7613,7 @@ fn refused_cancel() -> std::sync::MutexGuard<'static, std::collections::BTreeSet
 pub fn map_record_dirs(data_dir: &Path) -> Vec<PathBuf> {
     vec![
         data_dir.join("covmap").join("remote"),
+        data_dir.join("covmap").join("reads").join("remote"),
         data_dir.join("exitcov").join("remote"),
     ]
 }
@@ -13748,6 +13773,36 @@ mod tests {
         assert_eq!(b.used("gha"), 0, "the units go with the run");
         assert_eq!(b.used("compile"), 1, "the lease keeps its slot");
         drop(lease);
+    }
+
+    /// The suites of a landing batch share the batch's lease: one that falls back to this machine
+    /// gives back what it was lent, never the units another suite's run is out with.
+    #[test]
+    fn a_borrowed_grant_gives_back_only_what_it_was_lent() {
+        let bdir = tempfile::tempdir().unwrap();
+        let b = crate::sched::tests::runner_broker(bdir.path(), 3, 1, 0);
+        let lease = b
+            .acquire(
+                mason_core::TaskId(1),
+                "batch #1",
+                mason_scheduler::Rank::new(false, 3, 0, 1, 1, false),
+                mason_scheduler::Needs::of(&[("compile", 1), ("gha", 3)]),
+                &|| true,
+                &mut |_| {},
+            )
+            .unwrap();
+        let out = Grant::borrowed(Some(lease.giver()), units_of(2));
+        // A run that was lent nothing gives nothing back.
+        assert!(!Grant::borrowed_given_up(Some(lease.giver())).give_back());
+        assert_eq!(b.used("gha"), 3);
+        // One lent a unit gives back that unit.
+        assert!(Grant::borrowed(Some(lease.giver()), units_of(1)).give_back());
+        assert_eq!(b.used("gha"), 2);
+        assert_eq!(out.units(), units_of(2));
+        assert_eq!(b.used("compile"), 1, "the lease keeps its slot");
+        // The other run, granted fewer than it asked for, gives back what the lease has left.
+        assert!(Grant::borrowed(Some(lease.giver()), units_of(4)).give_back());
+        assert_eq!(b.used("gha"), 0);
     }
 
     #[test]

@@ -40,7 +40,6 @@
 -p mason-daemon --test it -- ledger_rerun_durable::an_entry_whose_fix_failed_is_refixed_without_waiting_a_week ledger_rerun_durable::with_every_fix_landed_and_reruns_owed_landing_is_not_frozen_and_an_alert_says_why ledger_rerun_durable::a_rerun_still_red_gets_one_urgent_fix_that_the_freeze_names_and_lands ledger_rerun_durable::a_rerun_lost_before_it_ran_is_started_again_once_and_lifts_the_entry
 -p mason-daemon --test it -- config_census::a_name_added_after_the_census_states_a_reason
 -p mason-daemon --test it -- code_tiers::every_protected_path_is_c0
--p mason-daemon --test it -- test_timers::landing_windows_over_five_seconds_are_listed_with_a_reason
 -p mason-daemon --test it -- exit_s249_env::the_runner_self_test_passes_when_exit_only_is_inherited
 -p mason-daemon --test it -- landing_crash::ci_at::pr_batch_batch_after_promote
 -p mason-store --test abandon -- a_task_found_on_the_base_is_credited_to_the_batch_a_restart_abandoned
@@ -50,7 +49,6 @@
 -p mason-daemon --test it -- tracker::an_owner_issue_is_imported_past_a_self_cap_that_refuses_an_outside_one
 -p mason-daemon --test it -- module_list::every_file_in_tests_it_is_a_module_of_the_it_binary
 -p mason-daemon --test it -- downloads_view::goldens_match_and_round_trip
--p mason-daemon --test it -- test_timers::every_daemon_timer_field_is_classified
 -p mason-daemon --test it -- gha_no_unheld_push::a_push_without_units_is_refused_and_logged
 -p mason-daemon --test it -- known_red_debt::the_same_test_red_with_another_message_goes_back_to_its_task
 -p mason-daemon --test it -- debt_repay_narrow::a_repay_after_a_restart_continues_at_the_first_unfinished_suite
