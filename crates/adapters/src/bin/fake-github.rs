@@ -24,6 +24,8 @@
 //!   `GET .../actions/workflows/F/runs`.
 //! - `POST .../actions/workflows/F/dispatches` appends its body to `dispatch.log` and, if
 //!   `dispatch-run.json` exists, moves that run (an object) to the front of `wf-runs.json`.
+//!   With `origin-path`, the commit the dispatched ref points at is appended to
+//!   `dispatch-refs.log`, and a `"$REF"` head_sha in that run is replaced by it.
 //! - `POST .../actions/runs/N/rerun-failed-jobs` appends `N` to `rerun.log`, makes
 //!   `jobs-N-2.json` (if present) the jobs of run N and sets its `run_attempt` to 2.
 //!
@@ -587,9 +589,27 @@ fn serve(dir: &Path, stream: std::net::TcpStream) {
         }
         ("POST", ["repos", _, _, "actions", "workflows", _, "dispatches"]) => {
             append(&dir.join("dispatch.log"), &body);
+            let at = serde_json::from_str::<Value>(&body)
+                .ok()
+                .and_then(|b| b["ref"].as_str().map(String::from))
+                .zip(std::fs::read_to_string(dir.join("origin-path")).ok())
+                .and_then(|(r, bare)| {
+                    let o = std::process::Command::new("git")
+                        .args(["rev-parse", &format!("refs/heads/{r}")])
+                        .current_dir(bare.trim())
+                        .output()
+                        .ok()?;
+                    o.status
+                        .success()
+                        .then(|| String::from_utf8_lossy(&o.stdout).trim().to_string())
+                });
+            if let Some(sha) = &at {
+                append(&dir.join("dispatch-refs.log"), sha);
+            }
             let new = dir.join("dispatch-run.json");
             if let Some(run) = std::fs::read_to_string(&new)
                 .ok()
+                .map(|t| t.replace("$REF", at.as_deref().unwrap_or_default()))
                 .and_then(|t| serde_json::from_str::<Value>(&t).ok())
             {
                 let mut runs = read_json(&dir.join("wf-runs.json"), json!([]));
