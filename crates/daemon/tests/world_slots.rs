@@ -595,18 +595,20 @@ fn the_hung_line_reaches_the_log() {
     assert!(f[5].parse::<u64>().is_ok() && f[6] == "s", "{line}");
 }
 
-/// Run as a child of the looker tests: with `MASON_QUEUE_HOLD`, take one slot first; then wait in
+/// Run as a child of the looker tests, in the directory `MASON_SLOTS_CHILD_DIR` names: when the
+/// first line on stdin is `hold`, take one slot first; then wait in
 /// `take` for another on a thread of its own. Says `READY` once that wait has looked or sleeps
 /// waiting for the looker's role, `GOT` when it gets its slot, and `LOOKS <n>` (its looks since
 /// the wait began) for each line on stdin, until stdin closes.
 #[test]
 fn waiter_child() {
-    let Some(dir) = std::env::var_os("MASON_QUEUE_DIR") else {
+    let Some(dir) = std::env::var_os("MASON_SLOTS_CHILD_DIR") else {
         return;
     };
     let dir = std::path::PathBuf::from(dir);
-    let _held = std::env::var_os("MASON_QUEUE_HOLD")
-        .map(|_| slots::try_take(&dir, 2).expect("a slot to hold"));
+    let mut s = String::new();
+    std::io::stdin().read_line(&mut s).unwrap();
+    let _held = (s.trim() == "hold").then(|| slots::try_take(&dir, 2).expect("a slot to hold"));
     let before = slots::looks_in_process();
     let path = dir.clone();
     std::thread::spawn(move || {
@@ -623,7 +625,6 @@ fn waiter_child() {
         std::thread::sleep(std::time::Duration::from_millis(5));
     }
     println!("\nREADY");
-    let mut s = String::new();
     while std::io::stdin().read_line(&mut s).is_ok_and(|n| n > 0) {
         println!("\nLOOKS {}", slots::looks_in_process() - before);
     }
@@ -640,13 +641,13 @@ impl Waiter {
     fn start(dir: &std::path::Path, hold: bool) -> Waiter {
         let mut cmd = Command::new(std::env::current_exe().unwrap());
         cmd.args(["--exact", "waiter_child", "--test-threads=1", "--nocapture"])
-            .env("MASON_QUEUE_DIR", dir)
+            .env("MASON_SLOTS_CHILD_DIR", dir)
             .stdin(Stdio::piped())
             .stdout(Stdio::piped());
-        if hold {
-            cmd.env("MASON_QUEUE_HOLD", "1");
-        }
         let mut child = support::GroupChild::spawn(&mut cmd).unwrap();
+        let role = if hold { "hold" } else { "wait" };
+        std::io::Write::write_all(child.stdin.as_mut().unwrap(), format!("{role}\n").as_bytes())
+            .unwrap();
         let out = child.stdout.take().unwrap();
         let (tx, lines) = std::sync::mpsc::channel();
         std::thread::spawn(move || {
