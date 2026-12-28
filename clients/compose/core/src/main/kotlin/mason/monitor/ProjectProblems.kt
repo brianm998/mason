@@ -255,8 +255,11 @@ internal fun MonitorModel.handleProblems(r: CommandResult) {
     if (r.id.startsWith("problem-answer:")) {
         if (r.ok) {
             problemSheet = null
-            problemNotice = (Codec.json(r.json)?.get("said") as? String).orEmpty()
+            val body = Codec.json(r.json)
+            problemNotice = (body?.get("said") as? String).orEmpty()
             subscribe?.invoke()
+            // "Open a session": the daemon opened one, so show it.
+            (body?.get("session") as? Number)?.let { openOwnerSession(it.toLong()) }
         } else {
             problemSheet = problemSheet?.copy(sending = false, error = r.error)
         }
