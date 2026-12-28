@@ -184,6 +184,8 @@ pub struct Daemon {
     pub stall_conts: AtomicU64,
     /// The heat shed: what it holds stopped, and why (`shed.rs`).
     pub shed: crate::shed::Shed,
+    /// The memory guard: what it holds, and what was stopped lately (`memguard.rs`).
+    pub memguard: crate::memguard::Memguard,
     pub stall_kills: AtomicU64,
     /// What each `mason run` request asked for, by lease id, while it is open: under
     /// `[nodes] coordinator_only` a waiting one that needs a class with limit 0 is refused on
@@ -384,6 +386,10 @@ impl Daemon {
         }
 
         let rcfg = crate::sched::load_resource_cfg(&cfg.config_dir)?;
+        // Only a file that says so: a test's daemon must not undo another's in its process.
+        if rcfg.step_limit_mb.is_some() {
+            mason_step_host::memory::set_machine_limit(rcfg.step_limit_mb);
+        }
         // the test config key `cpu_file` names a file holding the percentage: how tests and the
         // exit scripts drive the compile gate without load.
         let cpu: Arc<dyn crate::cpu::CpuSource> = match (&cfg.cpu, crate::testcfg::path("cpu_file"))
@@ -559,6 +565,7 @@ impl Daemon {
             watched: Mutex::default(),
             stall_conts: AtomicU64::new(0),
             shed: Default::default(),
+            memguard: Default::default(),
             stall_kills: AtomicU64::new(0),
             lease_uses: Mutex::default(),
             stall_spared: AtomicU64::new(0),
@@ -645,6 +652,7 @@ impl Daemon {
                 crate::downtime::spawn(&d);
                 // Continue what an earlier daemon left stopped for heat, then watch the heat.
                 crate::shed::spawn(&d);
+                crate::memguard::spawn(&d);
             }
             d.recover();
             crate::update::reached(crate::update::Milestone::Recovered);

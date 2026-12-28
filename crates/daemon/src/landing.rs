@@ -2771,6 +2771,11 @@ pub fn environment_failure(why: &str) -> bool {
     if git::auth_failure(why).is_some() {
         return false;
     }
+    // A wait here has no end: a suite that takes too much memory would be run again for ever.
+    // Its tasks fail with the reason instead, which is retried only a few times.
+    if mason_step_host::memory::is_stop(why) {
+        return false;
+    }
     crate::remote::environmental(why).is_some()
         || why.contains("remote-environmental")
         || why.contains(crate::hostedcheck::OUTAGE_PREFIX)
@@ -17994,6 +17999,12 @@ impl Runner {
     /// A run whose suite could not reach the network proves nothing: the batch is held.
     fn heed_network(&self, r: &crate::suites::OverRun) {
         if let Some(why) = &r.network {
+            // Nothing outside is down, and waiting does not help: the batch ends with the
+            // reason, and its tasks are tried again no more often than after any such failure.
+            if mason_step_host::memory::is_stop(why) {
+                self.fail_service(why.clone());
+                return;
+            }
             self.go_offline(why.clone(), self.d.cfg.network_suite_hold);
             self.fail_service(why.clone());
         }
@@ -25318,6 +25329,9 @@ mod environment_failure_tests {
             "could not push mason/ci/t12: Permission denied (publickey)",
             "alpha: the batch does not build",
             "the banned-word list cannot be applied: x",
+            // Waited out, these would be run again without end.
+            "suite `x`: no result (infrastructure): stopped at the memory limit: java",
+            "suite `x`: no result (infrastructure): stopped because the machine ran out of memory: java",
         ] {
             assert!(!environment_failure(code), "{code}");
         }

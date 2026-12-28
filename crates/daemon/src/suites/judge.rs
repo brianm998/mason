@@ -1130,6 +1130,10 @@ pub(super) enum HostErr {
 }
 
 pub(super) fn host_error(shutting_down: bool, e: &str) -> HostErr {
+    // Before the texts below: a memory stop quotes the output's last test, whatever its name.
+    if !shutting_down && mason_step_host::memory::is_stop(e) {
+        return HostErr::Infra(e.to_string());
+    }
     if shutting_down || e.contains("Detached") || e.contains("the daemon is stopping") {
         return HostErr::Gone;
     }

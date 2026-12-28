@@ -43,6 +43,9 @@ pub const EXCLUSIVE: &str = "exclusive";
 /// simulator = 2
 /// [memory]
 /// floor_mb = 2048
+/// step_limit_mb = 32768  # the most real memory one process of a step may use before the step
+///                        # is stopped (0: no limit; default: an eighth of the machine, at
+///                        # least 16 GB and at most half). A suite's `memory_limit_mb` wins
 /// [cpu]      # a compile starts only while CPU use is below this percent
 /// compile_cpu_max = 50
 /// compile_settle_s = 30  # and this long after the last compile started
@@ -67,6 +70,8 @@ pub struct ResourceCfg {
     pub machine: BTreeMap<String, u32>,
     pub pools: BTreeMap<String, u32>,
     pub memory_floor_mb: Option<u64>,
+    /// The most real memory one process of a step may use (0: no limit). Read at the start.
+    pub step_limit_mb: Option<u64>,
     /// A compile starts only while overall CPU use is below this percent.
     pub compile_cpu_max: u32,
     /// Seconds between compile starts, so each shows in the CPU reading before
@@ -313,6 +318,7 @@ impl Default for ResourceCfg {
             machine: BTreeMap::new(),
             pools: BTreeMap::new(),
             memory_floor_mb: None,
+            step_limit_mb: None,
             compile_cpu_max: DEFAULT_COMPILE_CPU_MAX,
             compile_settle_s: DEFAULT_COMPILE_SETTLE_S,
             compile_jobs: DEFAULT_COMPILE_JOBS,
@@ -443,6 +449,7 @@ pub fn parse_resource_cfg(text: &str) -> Result<ResourceCfg, String> {
                 "machine" => drop(c.machine.insert(name.to_string(), n as u32)),
                 "pools" => drop(c.pools.insert(name.to_string(), n as u32)),
                 "memory" if name == "floor_mb" => c.memory_floor_mb = Some(n as u64),
+                "memory" if name == "step_limit_mb" => c.step_limit_mb = Some(n as u64),
                 "cpu" if name == "compile_cpu_max" => {
                     if !(1..=100).contains(&n) {
                         return Err(
@@ -875,6 +882,8 @@ struct State {
     full_runs: Vec<(String, u32, u64)>,
     other: OtherJobs,
     floor_mb: Option<u64>,
+    /// The memory guard's hold ([`Broker::set_memory_hold`]).
+    mem_hold: Option<(u64, u64)>,
     /// resources.toml as read, and the gates changed since (`gates.kv`).
     base: ResourceCfg,
     overrides: BTreeMap<String, i64>,
@@ -1707,6 +1716,7 @@ impl Broker {
                 full_runs: Vec::new(),
                 other: OtherJobs::default(),
                 floor_mb: cfg.memory_floor_mb,
+                mem_hold: None,
                 base: cfg.clone(),
                 overrides: BTreeMap::new(),
                 compile_by_cpu,
@@ -2546,7 +2556,7 @@ impl Broker {
         if self.refresh_disk(&mut st).is_none() {
             return 0;
         }
-        let (floor, free) = (st.floor_mb, self.free_memory(&mut st));
+        let (floor, free) = self.memory_gate(&mut st);
         let gate = self.cpu_gate(&mut st);
         st.ledger
             .waits_gated(crate::daemon::now_ms(), free, floor, gate)
@@ -2753,6 +2763,27 @@ impl Broker {
             .primary_missing_ms()
             .filter(|ms| *ms > crate::cpu::MISSING_ALERT_MS)
             .map(|ms| (ms, st.cpu.source()))
+    }
+
+    /// Hold every request that uses this machine while anything runs on it, or stop doing so:
+    /// the memory free and the floor it is under, in MB, as the memory guard read them.
+    pub fn set_memory_hold(&self, hold: Option<(u64, u64)>) {
+        let mut st = lock(&self.st);
+        let ended = st.mem_hold.is_some() && hold.is_none();
+        st.mem_hold = hold;
+        drop(st);
+        if ended {
+            self.cv.notify_all();
+        }
+    }
+
+    /// The memory floor and what is free, `(floor, free)`: the guard's while it holds, else the
+    /// owner's `floor_mb`.
+    fn memory_gate(&self, st: &mut State) -> (Option<u64>, Option<u64>) {
+        match st.mem_hold {
+            Some((free, floor)) => (Some(floor), Some(free)),
+            None => (st.floor_mb, self.free_memory(st)),
+        }
     }
 
     fn free_memory(&self, st: &mut State) -> Option<u64> {
@@ -2964,7 +2995,7 @@ impl Broker {
         if let Some(probes) = probes {
             changed |= self.count_outside_holders(st, now, probes);
         }
-        let (floor, free) = (st.floor_mb, self.free_memory(st));
+        let (floor, free) = self.memory_gate(st);
         let gate = self.cpu_gate(st);
         let p = st.ledger.schedule_gated(now, free, floor, gate);
         // An agent waiting for its own `mason run` is not working: its deadline grows by the
@@ -4408,7 +4439,7 @@ impl Broker {
                 }
             }
             if !announced {
-                let (floor, free) = (st.floor_mb, self.free_memory(&mut st));
+                let (floor, free) = self.memory_gate(&mut st);
                 let now = crate::daemon::now_ms();
                 let gate = self.cpu_gate(&mut st);
                 let waits = st.ledger.waits_gated(now, free, floor, gate);
@@ -4583,7 +4614,7 @@ impl Broker {
     pub fn wait_alerts(&self, long_after_ms: u64) -> Vec<WaitAlert> {
         let mut st = lock(&self.st);
         self.refresh_disk(&mut st);
-        let (floor, free) = (st.floor_mb, self.free_memory(&mut st));
+        let (floor, free) = self.memory_gate(&mut st);
         let now = crate::daemon::now_ms();
         let gate = self.cpu_gate(&mut st);
         let mut out: Vec<WaitAlert> = st
@@ -5517,7 +5548,7 @@ impl Broker {
         if !st.ledger.is_waiting(id) {
             return LeaseState::Gone;
         }
-        let (floor, free) = (st.floor_mb, self.free_memory(&mut st));
+        let (floor, free) = self.memory_gate(&mut st);
         let now = crate::daemon::now_ms();
         let gate = self.cpu_gate(&mut st);
         let waits = st.ledger.waits_gated(now, free, floor, gate);
@@ -6063,7 +6094,7 @@ impl Broker {
         use mason_protocol::{Compilation, CompileHolder, CompileWaiter};
         let mut st = lock(&self.st);
         st = self.pass(st);
-        let (floor, free) = (st.floor_mb, self.free_memory(&mut st));
+        let (floor, free) = self.memory_gate(&mut st);
         let now = crate::daemon::now_ms();
         let gate = self.cpu_gate(&mut st);
         let waits = st.ledger.waits_gated(now, free, floor, gate);
@@ -6214,7 +6245,7 @@ impl Broker {
         drop(st);
         abandoned_resolve(&mut abandoned, pids);
         let mut st = lock(&self.st);
-        let (floor, free) = (st.floor_mb, self.free_memory(&mut st));
+        let (floor, free) = self.memory_gate(&mut st);
         let now = crate::daemon::now_ms();
         let gate = self.cpu_gate(&mut st);
         let waits = st.ledger.waits_gated(now, free, floor, gate);
@@ -7007,13 +7038,15 @@ pub(crate) mod tests {
     #[test]
     fn resource_config_parses_and_refuses_nonsense() {
         let c = parse_resource_cfg(
-            "[llm]\nclaude = 2\n[machine]\ncompile = 4\n[pools]\nsimulator = 1\n[memory]\nfloor_mb = 512\n",
+            "[llm]\nclaude = 2\n[machine]\ncompile = 4\n[pools]\nsimulator = 1\n[memory]\nfloor_mb = 512\nstep_limit_mb = 9000\n",
         )
         .unwrap();
         assert_eq!(c.llm["claude"], 2);
         assert_eq!(c.machine["compile"], 4);
         assert_eq!(c.pools["simulator"], 1);
         assert_eq!(c.memory_floor_mb, Some(512));
+        assert_eq!(c.step_limit_mb, Some(9000));
+        assert_eq!(ResourceCfg::default().step_limit_mb, None);
         assert_eq!(c.compile_cpu_max, 50);
         assert_eq!(
             parse_resource_cfg("[cpu]\ncompile_cpu_max = 80\n")
@@ -7049,6 +7082,37 @@ pub(crate) mod tests {
         let second = b.lease_open("second", &one);
         assert!(matches!(b.lease_poll(second), LeaseState::Waiting { .. }));
         (b, first, second)
+    }
+
+    #[test]
+    fn the_memory_guards_hold_stops_new_work_until_it_is_lifted() {
+        let dir = tempfile::tempdir().unwrap();
+        let cfg = ResourceCfg {
+            machine: BTreeMap::from([("compile".to_string(), 2)]),
+            ..Default::default()
+        };
+        let b = Broker::new(
+            dir.path().join("locks"),
+            dir.path().join("limits.kv"),
+            &cfg,
+            2,
+            crate::cpu::FakeCpu::new(0),
+            &[],
+        )
+        .unwrap();
+        let one = BTreeMap::from([("compile".to_string(), 1)]);
+        let first = b.lease_open("first", &one);
+        assert!(matches!(b.lease_poll(first), LeaseState::Granted { .. }));
+        // No `[memory] floor_mb` is set: the hold needs none.
+        b.set_memory_hold(Some((900, 16_000)));
+        let second = b.lease_open("second", &one);
+        assert!(matches!(b.lease_poll(second), LeaseState::Waiting { .. }));
+        assert!(
+            matches!(b.lease_poll(first), LeaseState::Granted { .. }),
+            "what runs goes on"
+        );
+        b.set_memory_hold(None);
+        assert!(matches!(b.lease_poll(second), LeaseState::Granted { .. }));
     }
 
     fn age_poll(b: &Broker, id: u64, by: Duration) {

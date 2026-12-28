@@ -91,6 +91,7 @@ fn a_cause_about_the_code_is_not_retried() {
         FailCause::AgentError,
         FailCause::CodeOther,
         FailCause::Tampered,
+        FailCause::MemoryLimit,
         FailCause::Timeout { queue_pct: 20 },
     ] {
         let (_s, d) = world();
@@ -169,6 +170,7 @@ fn a_timeout_that_mostly_waited_is_outside_and_one_that_worked_is_code() {
     for c in [
         FailCause::Timeout { queue_pct: 73 },
         FailCause::HostLost,
+        FailCause::MemoryLimit,
         FailCause::CodeOther,
     ] {
         assert_eq!(FailCause::parse(&c.name()), Some(c));
