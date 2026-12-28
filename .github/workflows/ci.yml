@@ -97,6 +97,8 @@ jobs:
         run: cargo clippy --workspace --all-targets -- -D warnings
       - if: steps.landed.outputs.landed_lint != 'true'
         run: bash scripts/check-spdx.sh
+      # Every `MASON_*` name has a census row (#4262). Always run: it takes seconds.
+      - run: python3 -I docs/config/config-census.py --check
       # Every action is pinned to a commit SHA.
       - run: bash scripts/check-action-pins.sh
       # The two monitors stay in parity by machine check (Part 17).
