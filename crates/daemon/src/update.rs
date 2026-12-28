@@ -667,7 +667,9 @@ pub fn resolve(channel: &Channel, mirror: &Path) -> Result<String, String> {
         Channel::Branch(b) => format!("refs/heads/{b}"),
         Channel::Release => return Err("the release channel has no source to resolve".into()),
         Channel::Green(_) => {
-            return Err("the green channel needs the test record: resolve it with resolve_for".into())
+            return Err(
+                "the green channel needs the test record: resolve it with resolve_for".into(),
+            )
         }
     };
     git::rev_parse(mirror, &rev).map_err(|_| {
@@ -763,6 +765,12 @@ fn proof_in(d: &Daemon, names: &[&str], sha: &str) -> Proof {
     best
 }
 
+/// Whether every test of the daemon's own project has a standing pass on `sha`.
+fn fully_tested(d: &Daemon, sha: &str) -> bool {
+    crate::proposals::self_project(d)
+        .is_some_and(|(_, p)| d.store.rolling_tested(&p.id, sha).unwrap_or(false))
+}
+
 /// The commit a `green:<branch>` channel points at, with why newer commits are not it.
 pub fn resolve_green(
     d: &Daemon,
@@ -775,12 +783,12 @@ pub fn resolve_green(
         format!("the green:{branch} channel points at {rev}, which does not exist in the source")
     })?;
     let commits: Vec<String> = log.lines().map(String::from).collect();
-    pick_green(
-        &commits,
-        &|c| proof_in(d, GREEN_SUITES, c),
-        &|c| proof_in(d, URGENT_SUITES, c),
-        urgent,
-    )
+    // Beside the present green: a commit the rolling full test found fully tested (#3750).
+    let whole = |c: &str| match proof_in(d, GREEN_SUITES, c) {
+        Proof::Untested if fully_tested(d, c) => Proof::Green,
+        p => p,
+    };
+    pick_green(&commits, &whole, &|c| proof_in(d, URGENT_SUITES, c), urgent)
 }
 
 /// `resolve`, for a daemon that has the test record a green channel reads.
@@ -2689,7 +2697,8 @@ pub fn check_once(d: &Arc<Daemon>) -> std::time::Duration {
                 let running = d.cfg.runtime_sha.as_deref();
                 let (mut latest, mut why) = resolve_green(d, &rt.mirror(), b, false)?;
                 // An urgent range may go on its own suites before the whole run.
-                if let (Some(r), Ok((u, uwhy))) = (running, resolve_green(d, &rt.mirror(), b, true)) {
+                if let (Some(r), Ok((u, uwhy))) = (running, resolve_green(d, &rt.mirror(), b, true))
+                {
                     if u != latest
                         && git::is_ancestor(&rt.mirror(), &latest, &u)
                         && crate::update_plan::assess_range(d, &cfg, &rt.mirror(), r, &u)
@@ -3288,7 +3297,10 @@ fn resumed_text(resumed: &[String]) -> String {
     if resumed.is_empty() {
         String::new()
     } else {
-        format!("; resumed by the new daemon from their records: {}", resumed.join(", "))
+        format!(
+            "; resumed by the new daemon from their records: {}",
+            resumed.join(", ")
+        )
     }
 }
 
@@ -3528,9 +3540,10 @@ fn drain_loop(d: &Arc<Daemon>, cap: Duration, held: Option<&str>) -> Option<Stri
     loop {
         if let Some(holding) = cur.clone() {
             if building.as_ref().is_some_and(|h| h.is_finished()) {
-                let result = building
-                    .take()
-                    .map(|h| h.join().unwrap_or_else(|_| Err("the build panicked".into())));
+                let result = building.take().map(|h| {
+                    h.join()
+                        .unwrap_or_else(|_| Err("the build panicked".into()))
+                });
                 let newer = d
                     .update_replace
                     .lock()
@@ -3764,7 +3777,8 @@ pub fn offer_replacement(
     let holding = match &s.holding {
         Some(h)
             if s.phase == "waiting for landing"
-                || (s.replacing && matches!(s.phase.as_str(), "fetching" | "building" | "testing")) =>
+                || (s.replacing
+                    && matches!(s.phase.as_str(), "fetching" | "building" | "testing")) =>
         {
             h.clone()
         }
@@ -3816,7 +3830,13 @@ pub fn accept_replacement(d: &Daemon, req: Request) -> Result<String, String> {
         if target == holding {
             return Err(format!("the waiting update already goes to {target}"));
         }
-        check_move(&rt.mirror(), Some(&holding), &target, req.rollback, &rt.bad())?;
+        check_move(
+            &rt.mirror(),
+            Some(&holding),
+            &target,
+            req.rollback,
+            &rt.bad(),
+        )?;
     }
     let mut slot = d.update_replace.lock().unwrap_or_else(|e| e.into_inner());
     let s = d.update_status.lock().unwrap_or_else(|e| e.into_inner());
@@ -4048,12 +4068,15 @@ impl TakeoverRecord {
 /// are other processes and do not notice; the new daemon finds them as it
 /// would after any restart. Only returns if the exec fails.
 pub fn take_over(d: &Arc<Daemon>, sha: &str) -> String {
-    if let Some(why) =
-        syspolicyd_refusal(mason_platform::process::spawn_held(), d.broker.policy_hold())
-    {
+    if let Some(why) = syspolicyd_refusal(
+        mason_platform::process::spawn_held(),
+        d.broker.policy_hold(),
+    ) {
         return fail(
             d,
-            format!("takeover waits: {why}, so the new runtime could hang at start; trying again later"),
+            format!(
+                "takeover waits: {why}, so the new runtime could hang at start; trying again later"
+            ),
         );
     }
     let rt = Runtimes::new(&d.cfg.data_dir);
@@ -4117,7 +4140,9 @@ pub fn take_over(d: &Arc<Daemon>, sha: &str) -> String {
     let _ = d.store.add_health("cancelled", "", None, sha, now_ms());
     let mut why = format!("could not start the new runtime: {err}");
     if let Err(e) = record.undo(now_ms()) {
-        why.push_str(&format!("; the record of the runtime could not be put back: {e}"));
+        why.push_str(&format!(
+            "; the record of the runtime could not be put back: {e}"
+        ));
     }
     fail(d, why)
 }

@@ -6,6 +6,7 @@
 
 use super::*;
 use std::collections::BTreeMap;
+use std::time::Duration;
 
 /// What a confirmation run said of the scripts asked for. A script in none of the lists was not
 /// answered (not run, or the run could not tell) and is asked for again.
@@ -44,6 +45,65 @@ pub(crate) fn confirm_scripts(
     s.name = format!("{}~confirm", suite.name);
     s.min_tests = 1;
     s.shards = shared_units(s.shards, debt_units);
+    let at = AtTip {
+        tip,
+        dir,
+        prefix: format!("confirm-{}-{}", &tip[..tip.len().min(12)], now_ms()),
+        what: "debt confirming exit scripts that failed under coverage",
+        units: shared_units(u32::MAX, debt_units),
+    };
+    at_tip(d, pid, &s.clone(), &at, |who, lock, wt, tree, logs| {
+        let mut out = Confirmed::default();
+        let mut remaining = ids.to_vec();
+        for round in 1..=LEDGER_CONTINUE_ROUNDS {
+            s.command = rerun_command(suite, &remaining, false);
+            let r = run_suite(who, &p.path, lock, &def, &s, wt, tree, &mut |_| {});
+            let not_run = match r {
+                SuiteRun::Done {
+                    outcome: SuiteOutcome::Proven,
+                    ..
+                } => {
+                    out.passed.append(&mut remaining);
+                    break;
+                }
+                SuiteRun::Product {
+                    failing, feedback, ..
+                } => answer(&mut out, &mut remaining, &failing, logs, &feedback),
+                SuiteRun::Done { notes, .. } => return Err(notes.join("; ")),
+                SuiteRun::Network { line, .. } => return Err(line),
+                SuiteRun::Gone => return Err("stopped".into()),
+            };
+            // Only scripts that never started are run again, and only while a round answers some.
+            if !not_run || remaining.is_empty() || round == LEDGER_CONTINUE_ROUNDS {
+                break;
+            }
+        }
+        Ok(out)
+    })
+}
+
+/// Where and as what [`at_tip`] runs.
+struct AtTip<'a> {
+    tip: &'a str,
+    /// The run's own folder: its checkout and its logs.
+    dir: &'a Path,
+    prefix: String,
+    what: &'a str,
+    /// The most runner units it holds of the debts' share.
+    units: u32,
+}
+
+/// Hold runners at debt priority (behind all task work), check `tip` out clean and run `body`
+/// there.
+fn at_tip<T>(
+    d: &Arc<Daemon>,
+    pid: ProjectId,
+    s: &Suite,
+    at: &AtTip,
+    body: impl FnOnce(&Who, &crate::daemon::RepoLock, &Path, &Tree, &Path) -> Result<T, String>,
+) -> Result<T, String> {
+    let p = d.project(pid).ok_or("the project is gone")?.clone();
+    let def = d.current_def(pid);
     let lease = hold_for_debt(
         d,
         &def,
@@ -51,15 +111,15 @@ pub(crate) fn confirm_scripts(
         TaskId(0),
         0,
         now_ms(),
-        Some(&s),
-        shared_units(u32::MAX, debt_units),
-        "debt confirming exit scripts that failed under coverage",
+        Some(s),
+        at.units,
+        at.what,
         false,
         &|| !d.is_shutting_down(),
         None,
     )?;
-    let wt = dir.join("wt");
-    let logs = dir.join("logs");
+    let wt = at.dir.join("wt");
+    let logs = at.dir.join("logs");
     let _ = std::fs::remove_dir_all(&logs);
     std::fs::create_dir_all(&logs).map_err(|e| e.to_string())?;
     let lock = d.repo_lock(pid);
@@ -68,7 +128,7 @@ pub(crate) fn confirm_scripts(
         git::remove_worktree(&p.path, &wt);
         git::run(
             &p.path,
-            &["worktree", "add", "--detach", &wt.to_string_lossy(), tip],
+            &["worktree", "add", "--detach", &wt.to_string_lossy(), at.tip],
         )
         .map_err(|e| e.to_string())?;
     }
@@ -80,7 +140,7 @@ pub(crate) fn confirm_scripts(
             step: String::new(),
             project: p.id.clone(),
             log_dir: logs.clone(),
-            id_prefix: format!("confirm-{}-{}", &tip[..tip.len().min(12)], now_ms()),
+            id_prefix: at.prefix.clone(),
             sink: None,
             env: vec![],
             trust_base: false,
@@ -104,34 +164,9 @@ pub(crate) fn confirm_scripts(
                 .map_err(|e| e.to_string())?
                 .trim()
                 .to_string(),
-            base: tip.to_string(),
+            base: at.tip.to_string(),
         };
-        let mut out = Confirmed::default();
-        let mut remaining = ids.to_vec();
-        for round in 1..=LEDGER_CONTINUE_ROUNDS {
-            s.command = rerun_command(suite, &remaining, false);
-            let r = run_suite(&who, &p.path, &lock, &def, &s, &wt, &tree, &mut |_| {});
-            let not_run = match r {
-                SuiteRun::Done {
-                    outcome: SuiteOutcome::Proven,
-                    ..
-                } => {
-                    out.passed.append(&mut remaining);
-                    break;
-                }
-                SuiteRun::Product {
-                    failing, feedback, ..
-                } => answer(&mut out, &mut remaining, &failing, &logs, &feedback),
-                SuiteRun::Done { notes, .. } => return Err(notes.join("; ")),
-                SuiteRun::Network { line, .. } => return Err(line),
-                SuiteRun::Gone => return Err("stopped".into()),
-            };
-            // Only scripts that never started are run again, and only while a round answers some.
-            if !not_run || remaining.is_empty() || round == LEDGER_CONTINUE_ROUNDS {
-                break;
-            }
-        }
-        Ok(out)
+        body(&who, &lock, &wt, &tree, &logs)
     })();
     {
         let _g = lock.lock().unwrap_or_else(|e| e.into_inner());
@@ -139,6 +174,108 @@ pub(crate) fn confirm_scripts(
     }
     drop(lease);
     result
+}
+
+/// What one slice of the rolling full test said.
+#[derive(Debug, Default)]
+pub(crate) struct SliceRun {
+    /// The end of the output of each failed test.
+    pub reds: BTreeMap<String, String>,
+    /// Every failure passed on the immediate rerun.
+    pub flaky: bool,
+}
+
+/// One slice of the rolling full test (#3750): the tests `names` of the suite `suite` at `tip`,
+/// on macOS when `macos`, else the suite's own system, on one runner for at most `limit`. What
+/// passed and failed is kept by the run itself (`rolling::record_run`).
+#[allow(clippy::too_many_arguments)]
+pub(crate) fn run_slice(
+    d: &Arc<Daemon>,
+    pid: ProjectId,
+    tip: &str,
+    suite: &str,
+    macos: bool,
+    names: &[String],
+    limit: Duration,
+    dir: &Path,
+) -> Result<SliceRun, String> {
+    let p = d.project(pid).ok_or("the project is gone")?.clone();
+    let def = d.current_def(pid);
+    let whole = def
+        .testing
+        .suite(suite)
+        .ok_or_else(|| format!("the definition has no suite `{suite}`"))?;
+    let s = slice_suite(whole, names, macos, limit);
+    // The pool the debts share keeps the size a debt payment gives it; a slice takes one unit.
+    let units = crate::remote::remote_cfg(d, &p.id).map_or(DEFAULT_DEBT_UNITS, |r| r.debt_units);
+    let at = AtTip {
+        tip,
+        dir,
+        prefix: format!("rolling-{}-{}", &tip[..tip.len().min(12)], now_ms()),
+        what: "debt running a slice of the rolling full test",
+        units,
+    };
+    at_tip(
+        d,
+        pid,
+        &s.clone(),
+        &at,
+        |who, lock, wt, tree, logs| match run_suite(
+            who,
+            &p.path,
+            lock,
+            &def,
+            &s,
+            wt,
+            tree,
+            &mut |_| {},
+        ) {
+            SuiteRun::Product {
+                failing, feedback, ..
+            } => {
+                let blocks = script_blocks(logs);
+                let reds = failing
+                    .iter()
+                    .map(|n| {
+                        let id = exit_id(n).to_string();
+                        let log = blocks
+                            .get(&id)
+                            .cloned()
+                            .unwrap_or_else(|| tail(&feedback, 30));
+                        (id, log)
+                    })
+                    .collect();
+                Ok(SliceRun { reds, flaky: false })
+            }
+            SuiteRun::Done { outcome, .. } => Ok(SliceRun {
+                reds: BTreeMap::new(),
+                flaky: matches!(outcome, SuiteOutcome::Flaky),
+            }),
+            SuiteRun::Network { line, .. } => Err(line),
+            SuiteRun::Gone => Err("stopped".into()),
+        },
+    )
+}
+
+/// `whole` cut down to the tests `names`: one GitHub runner of the system their rows name, whatever
+/// the project's placement mode is. On this machine the result would count for its own system, and
+/// a Linux row would never get a pass.
+fn slice_suite(whole: &Suite, names: &[String], macos: bool, limit: Duration) -> Suite {
+    let mut s = whole.clone();
+    s.name = format!("{}~rolling", whole.name);
+    s.min_tests = 0;
+    s.shards = 1;
+    s.shard_command = None;
+    s.timeout = Some(limit);
+    s.github_only = true;
+    let named_macos = s.runs_on.as_deref().is_some_and(|r| r.contains("macos"));
+    if macos && !named_macos {
+        s.runs_on = Some("macos-latest".into());
+    } else if s.runs_on.is_none() {
+        s.runs_on = Some("ubuntu-latest".into());
+    }
+    s.command = rerun_command(whole, names, false);
+    s
 }
 
 /// Take what one red run answered out of `remaining` into `out`. Returns whether it left scripts
@@ -218,4 +355,30 @@ fn script_blocks(dir: &Path) -> BTreeMap<String, String> {
         }
     }
     out
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// #3750: a slice runs on GitHub on its row's system under every placement mode, also where
+    /// `favor-local` keeps ordinary runs here with `overflow = false`.
+    #[test]
+    fn a_slice_goes_to_github_on_the_system_of_its_row() {
+        let mut whole = Suite::new("cw", "cargo test", mason_testing::ParserKind::Tap);
+        whole.shards = 4;
+        for (macos, runner) in [(false, "ubuntu-latest"), (true, "macos-latest")] {
+            let s = slice_suite(&whole, &["a".into()], macos, Duration::from_secs(60));
+            let mut f = crate::place::Facts::plain(crate::place::Mode::FavorLocal);
+            f.project_runs_on = Some("macos-15".into());
+            f.overflow = false;
+            f.suite_github_only = s.github_only;
+            f.suite_runs_on = s.runs_on.clone();
+            match crate::place::decide(&f) {
+                crate::place::Place::GitHub { runs_on, .. } => assert_eq!(runs_on, runner),
+                other => panic!("{other:?}"),
+            }
+            assert_eq!(s.shards, 1);
+        }
+    }
 }

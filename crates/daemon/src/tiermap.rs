@@ -97,9 +97,8 @@ pub fn parse_provider_text(text: &str, efforts: &[String]) -> Result<FileEntries
         match t.as_table_like().map(|t| parse_diagnose(t, efforts)) {
             Some(Ok(e)) => diagnose = Some(e),
             Some(Err(b)) => bad.extend(b),
-            None => bad.push(
-                "diagnose must be a table like { model = \"...\", effort = \"...\" }".into(),
-            ),
+            None => bad
+                .push("diagnose must be a table like { model = \"...\", effort = \"...\" }".into()),
         }
     }
     if bad.is_empty() {
@@ -129,7 +128,9 @@ pub fn set_cell(
     if !diagnose {
         Tier::parse(tier)
             .filter(|_| tier != "fast")
-            .ok_or_else(|| format!("`{tier}` is not a tier; tiers are deep, light, strong, diagnose"))?;
+            .ok_or_else(|| {
+                format!("`{tier}` is not a tier; tiers are deep, light, strong, diagnose")
+            })?;
         Level::parse(level)
             .ok_or_else(|| format!("`{level}` is not a level; levels are low, medium, high"))?;
     }
@@ -579,7 +580,10 @@ mod tests {
         let new = set_cell(&new, &efforts, "light", "low", "haiku", Some("low")).unwrap();
         assert!(new.contains("[light]"), "{new}");
         let back = set_cell(&new, &efforts, "light", "low", "", None).unwrap();
-        assert!(!back.contains("[light]") && back.contains("# keep"), "{back}");
+        assert!(
+            !back.contains("[light]") && back.contains("# keep"),
+            "{back}"
+        );
         assert!(set_cell(text, &efforts, "deep", "low", "x", Some("ultra")).is_err());
     }
 }

@@ -147,6 +147,7 @@ const LONG_WINDOWS: &[(&str, &str)] = &[
     ("landing_floor.rs", LAND_NOW),
     ("landing_forget_red.rs", LAND_NOW),
     ("landing_infra_red_reuse.rs", BATCHING),
+    ("landing_hold.rs", BATCHING),
     ("landing_lint_blame_first.rs", BATCHING),
     ("landing_lint_split.rs", BATCHING),
     ("landing_modes.rs", BATCHING),
@@ -191,6 +192,7 @@ const LONG_WINDOWS: &[(&str, &str)] = &[
     ("resolver_scope.rs", OTHER_SETTINGS),
     ("restart_rule.rs", LAND_NOW),
     ("split_delta_after_early_land.rs", BATCHING),
+    ("suite_builds.rs", BATCHING),
     ("test_step_defer.rs", BATCHING),
     ("testing_pause_batching.rs", LAND_NOW),
     ("testing_pause_end.rs", BATCHING),
@@ -292,15 +294,25 @@ fn every_daemon_timer_field_is_classified() {
         missing.is_empty(),
         "timer fields of DaemonConfig not in TIMERS (add them, and to PRODUCTION_ON_PURPOSE with a reason or lower them in Scratch::config): {missing:?}"
     );
-    assert!(stale.is_empty(), "TIMERS names fields that are gone: {stale:?}");
-    assert_eq!(listed.len(), TIMERS.len(), "a field is listed twice in TIMERS");
+    assert!(
+        stale.is_empty(),
+        "TIMERS names fields that are gone: {stale:?}"
+    );
+    assert_eq!(
+        listed.len(),
+        TIMERS.len(),
+        "a field is listed twice in TIMERS"
+    );
 }
 
 #[test]
 fn a_test_world_keeps_no_production_timer_without_a_reason() {
     let names: BTreeSet<&str> = TIMERS.iter().map(|(n, _)| *n).collect();
     for (name, reason) in PRODUCTION_ON_PURPOSE {
-        assert!(names.contains(name), "{name} is allowlisted but is not in TIMERS");
+        assert!(
+            names.contains(name),
+            "{name} is allowlisted but is not in TIMERS"
+        );
         assert!(!reason.trim().is_empty(), "{name} has no reason");
     }
     let allowed: BTreeSet<&str> = PRODUCTION_ON_PURPOSE.iter().map(|(n, _)| *n).collect();
@@ -346,6 +358,9 @@ fn landing_windows_over_five_seconds_are_listed_with_a_reason() {
     );
     for (f, reason) in LONG_WINDOWS {
         assert!(!reason.trim().is_empty(), "{f} has no reason");
-        assert!(has_long.contains(f), "{f} is listed but has no window over 5 s any more (or is gone)");
+        assert!(
+            has_long.contains(f),
+            "{f} is listed but has no window over 5 s any more (or is gone)"
+        );
     }
 }

@@ -337,7 +337,9 @@ pub fn report(samples: &[TimingSample], nid: &str, now: u64, hours: u64) -> Valu
     }
     let out: Vec<Value> = (first..=now / HOUR_MS)
         .map(|h| {
-            let mut v = by_hour.get(&h).map_or_else(|| Sum::default().json(), Sum::json);
+            let mut v = by_hour
+                .get(&h)
+                .map_or_else(|| Sum::default().json(), Sum::json);
             v["at"] = json!(h * HOUR_MS);
             v
         })
@@ -364,7 +366,8 @@ pub async fn load(
     axum::extract::State(d): axum::extract::State<Arc<Daemon>>,
     axum::extract::Query(q): axum::extract::Query<std::collections::HashMap<String, String>>,
 ) -> Res {
-    let fail = |code: axum::http::StatusCode, msg: String| (code, axum::Json(json!({"error": msg})));
+    let fail =
+        |code: axum::http::StatusCode, msg: String| (code, axum::Json(json!({"error": msg})));
     let internal = axum::http::StatusCode::INTERNAL_SERVER_ERROR;
     let mut rows = d
         .store

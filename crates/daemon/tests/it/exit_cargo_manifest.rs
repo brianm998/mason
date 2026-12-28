@@ -258,9 +258,15 @@ fn both_runners_fail_a_script_whose_row_matches_nothing_and_pass_one_that_matche
     };
     let miss = f.log("test a::something_else ... ok\n");
     let (a_ok, a_err, c_ok, c_out) = run(&miss);
-    assert!(!a_ok && a_err.contains("FAILED: scripts/exit/s55.sh"), "{a_err}");
+    assert!(
+        !a_ok && a_err.contains("FAILED: scripts/exit/s55.sh"),
+        "{a_err}"
+    );
     assert!(!c_ok && c_out.contains("FAIL s55"), "{c_out}");
-    assert!(c_out.contains("manifest row s55 mason-daemon --lib needed_test matched no passing test"), "{c_out}");
+    assert!(
+        c_out.contains("manifest row s55 mason-daemon --lib needed_test matched no passing test"),
+        "{c_out}"
+    );
     let hit = f.log("test a::needed_test ... ok\n");
     let (a_ok, a_err, c_ok, c_out) = run(&hit);
     assert!(a_ok, "{a_err}");
@@ -270,7 +276,8 @@ fn both_runners_fail_a_script_whose_row_matches_nothing_and_pass_one_that_matche
 #[test]
 fn a_marked_script_with_manifest_rows_is_not_answered_from_the_cargo_run_alone() {
     let f = fx("s6 mason-daemon --lib needed_test\n");
-    let body = "# mason: cargo-only\nset -euo pipefail\ncargo test -p mason-daemon --lib other_test\n";
+    let body =
+        "# mason: cargo-only\nset -euo pipefail\ncargo test -p mason-daemon --lib other_test\n";
     fs::write(f.root.join("scripts/exit/s6.sh"), body).unwrap();
     fs::write(f.root.join("scripts/exit/s7.sh"), body).unwrap();
     let log = f.log("test a::needed_test ... ok\ntest a::other_test ... ok\n");
@@ -365,7 +372,10 @@ fn every_row_names_a_script_or_a_retired_one_a_package_and_no_script_still_holds
             .collect();
     let pkgs = packages();
     let mut rows = vec![];
-    for l in manifest.lines().filter(|l| !l.is_empty() && !l.starts_with('#')) {
+    for l in manifest
+        .lines()
+        .filter(|l| !l.is_empty() && !l.starts_with('#'))
+    {
         let w: Vec<&str> = l.split_whitespace().collect();
         assert!(w.len() >= 4, "a row needs id, package, target, filter: {l}");
         let exists = repo().join(format!("scripts/exit/{}.sh", w[0])).exists();
@@ -429,7 +439,9 @@ fn s117_and_s244_are_deleted_and_retired() {
         fs::read_to_string(repo().join("docs/exit-scripts/cargo-manifest-retired.txt")).unwrap();
     assert!(retired.lines().any(|l| l == "s117") && retired.lines().any(|l| l == "s244"));
     let m = fs::read_to_string(repo().join("docs/exit-scripts/cargo-manifest.txt")).unwrap();
-    assert!(m.contains("s244 mason-daemon --lib a_slot_held_outside_the_broker_is_not_granted_again"));
+    assert!(
+        m.contains("s244 mason-daemon --lib a_slot_held_outside_the_broker_is_not_granted_again")
+    );
 }
 
 /// #4254: a narrowed cargo run that lacks a row's tests makes its script red, so the tests the

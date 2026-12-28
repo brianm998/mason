@@ -234,9 +234,7 @@ fn an_entry_whose_fix_failed_is_refixed_without_waiting_a_week() {
                 t + mason_store::KNOWN_RED_TTL_MS,
             )
             .unwrap();
-        w.d.store
-            .ledger_set_fix("integration", test, fix)
-            .unwrap();
+        w.d.store.ledger_set_fix("integration", test, fix).unwrap();
     }
     mason_daemon::attention::known_red_ceiling_pass(&w.d, now());
     assert!(!open_fixes(&w).is_empty(), "a fix was filed at once");

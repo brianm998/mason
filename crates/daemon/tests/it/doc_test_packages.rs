@@ -28,9 +28,16 @@ fn rs_files(dir: &Path, out: &mut Vec<PathBuf>) {
 fn is_rust_info(info: &str) -> bool {
     let first = info.split([',', ' ', '\t']).next().unwrap_or("");
     first.is_empty()
-        || ["rust", "no_run", "should_panic", "compile_fail", "ignore", "edition"]
-            .iter()
-            .any(|k| first.starts_with(k))
+        || [
+            "rust",
+            "no_run",
+            "should_panic",
+            "compile_fail",
+            "ignore",
+            "edition",
+        ]
+        .iter()
+        .any(|k| first.starts_with(k))
 }
 
 /// Whether the file holds a `///` or `//!` fence that is a Rust doc test. A fence opens and the
@@ -93,19 +100,28 @@ fn doc_test_package_list_matches_the_sources() {
         }
         let mut files = Vec::new();
         rs_files(&dir.join("src"), &mut files);
-        if files.iter().any(|f| has_doc_test(&fs::read_to_string(f).unwrap())) {
+        if files
+            .iter()
+            .any(|f| has_doc_test(&fs::read_to_string(f).unwrap()))
+        {
             found.insert(name);
         }
     }
     let list = fs::read_to_string(root.join(".mason/doc-test-packages.txt")).unwrap();
-    let lines: Vec<&str> =
-        list.lines().map(str::trim).filter(|l| !l.is_empty() && !l.starts_with('#')).collect();
+    let lines: Vec<&str> = list
+        .lines()
+        .map(str::trim)
+        .filter(|l| !l.is_empty() && !l.starts_with('#'))
+        .collect();
     let mut sorted = lines.clone();
     sorted.sort();
     sorted.dedup();
     assert_eq!(lines, sorted, "the list must be sorted, without duplicates");
     let listed: BTreeSet<String> = lines.iter().map(|s| s.to_string()).collect();
-    assert_eq!(listed, found, "packages with a Rust doc test and the lines of the list differ");
+    assert_eq!(
+        listed, found,
+        "packages with a Rust doc test and the lines of the list differ"
+    );
     for n in &listed {
         assert!(members.contains(n), "{n} is not a workspace member");
     }

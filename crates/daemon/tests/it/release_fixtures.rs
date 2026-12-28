@@ -45,7 +45,10 @@ fn start_on(fx: &Path) {
         &[
             (".mason/mason.toml", mason.as_str()),
             (".mason/landing.toml", landing.as_str()),
-            ("run-tests.sh", read(&fx.join("project/run-tests.sh")).as_str()),
+            (
+                "run-tests.sh",
+                read(&fx.join("project/run-tests.sh")).as_str(),
+            ),
         ],
         "the release's project files",
     );
@@ -79,10 +82,7 @@ fn start_on(fx: &Path) {
             "/tmp/mason-fixture/bin/fake-claude",
             bin("mason-adapters", "fake-claude").to_str().unwrap(),
         )
-        .replace(
-            "/tmp/mason-fixture/script.json",
-            s.script.to_str().unwrap(),
-        );
+        .replace("/tmp/mason-fixture/script.json", s.script.to_str().unwrap());
     std::fs::write(s.config_dir.join("projects/fixture.toml"), registration).unwrap();
 
     // The loaders that only warn when the daemon reads them.
@@ -121,7 +121,15 @@ fn start_on(fx: &Path) {
     }
 
     let said = read(&log);
-    for bad in ["was refused", "using the default", "unknown setting", "unknown key"] {
-        assert!(!said.contains(bad), "{fx:?}: the daemon said {bad:?}:\n{said}");
+    for bad in [
+        "was refused",
+        "using the default",
+        "unknown setting",
+        "unknown key",
+    ] {
+        assert!(
+            !said.contains(bad),
+            "{fx:?}: the daemon said {bad:?}:\n{said}"
+        );
     }
 }

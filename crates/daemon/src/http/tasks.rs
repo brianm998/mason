@@ -11,11 +11,11 @@ use axum::http::StatusCode;
 use axum::response::IntoResponse;
 use axum::routing::{get, post};
 use axum::{Json, Router};
+use mason_core::testing_level::TestingLevel;
 use mason_core::{
     Activity, Effect, EventKind, LandedOutcome, Priority, ProjectId, Route, State, StepRunId, Task,
     TaskId, TrustSource, WaitReason,
 };
-use mason_core::testing_level::TestingLevel;
 use mason_definition::Definition;
 use mason_engine::World;
 use mason_store::{state_name, StoreError};
@@ -55,6 +55,7 @@ pub(super) fn routes() -> Router<Arc<Daemon>> {
         .route("/tasks/{id}/explore-anyway", post(explore_anyway))
         .route("/tasks/{id}/overrides", post(task_override))
         .route("/tasks/{id}/priority", post(task_priority))
+        .route("/tasks/{id}/hold", post(task_hold))
         .route(
             "/tasks/{id}/budget",
             get(task_budget_get).post(task_budget_raise),
@@ -122,6 +123,13 @@ fn task_json(d: &Daemon, w: &World, t: &Task, detail: bool) -> Value {
         "explore_returns": t.explore_returns,
     });
     v["can_set_priority"] = json!(t.state.priority_changeable());
+    if !t.state.is_terminal() {
+        if let Some(h) = crate::landing_hold::of(d, t.id) {
+            v["landing_hold"] = json!({
+                "by": h.by, "reason": h.reason, "since_ms": h.since_ms, "text": h.text(),
+            });
+        }
+    }
     if let Some((m, state, left)) = crate::landing::force_status(d, t.id, now_ms()) {
         v["force"] = json!({
             "state": state, "head": m.head, "at": m.at, "owner": m.owner,
@@ -162,14 +170,12 @@ fn task_json(d: &Daemon, w: &World, t: &Task, detail: bool) -> Value {
             v["next_auto_retry_ms"] = json!(next);
         }
         // A diagnosis session is running: when it started and on what model and effort.
-        v["diagnosis_running"] = crate::diagnose::running(d, t.id.0).map_or(
-            Value::Null,
-            |(at, on)| {
+        v["diagnosis_running"] =
+            crate::diagnose::running(d, t.id.0).map_or(Value::Null, |(at, on)| {
                 // `diagnosis` is the id the DIAGNOSIS view opens as `mason://diagnosis/<id>`.
                 json!({"started_ms": at, "ran_on": on,
                        "diagnosis": crate::diagview::running_key(d, t.id.0)})
-            },
-        );
+            });
     }
     // What the recovery entry point decided for this failure or stall (task 1111).
     if let Some(r) = crate::recovery::view(d, t) {
@@ -295,7 +301,8 @@ fn task_json(d: &Daemon, w: &World, t: &Task, detail: bool) -> Value {
         }
         v["places"] = json!(crate::place::seen(Some(t.id.0)));
         if let Some(p) = d.project(t.project) {
-            v["step_home"] = crate::step_home::view(&d.cfg.data_dir.to_string_lossy(), &p.id, t.id.0);
+            v["step_home"] =
+                crate::step_home::view(&d.cfg.data_dir.to_string_lossy(), &p.id, t.id.0);
         }
         let now = crate::daemon::now_ms();
         // Every host is read once for both uses below.
@@ -1362,6 +1369,26 @@ pub fn forget_red_runs(d: &Daemon, task: TaskId) {
     }
 }
 
+/// Start a landing step again, so its run leaves the batch it is in: what a hold does to a
+/// member (task 4179). The restart rule is not asked: the owner's hold is the one caller.
+pub(crate) fn restart_landing_step(d: &Arc<Daemon>, task: TaskId) -> Result<(), String> {
+    let _gate = RETRY_GATE.lock().unwrap_or_else(|e| e.into_inner());
+    let w = d.world().map_err(|e| e.to_string())?;
+    let Some(t) = w.tasks.get(&task).filter(|t| t.state == State::Landing) else {
+        return Ok(());
+    };
+    let step = t.step.clone();
+    drop(w);
+    d.emit(EventKind::Retried {
+        task,
+        to: State::Landing,
+        step,
+        auto: false,
+    })
+    .map_err(|e| e.to_string())
+    .map(|_| ())
+}
+
 /// Re-enter a step of a task. The one place a `Retried` event is made: the HTTP endpoint and the
 /// automatic retry both come here, so both have the same guard against a retry that was already
 /// done (`seen`) and the same check-and-emit under one lock.
@@ -1408,7 +1435,8 @@ pub fn retry_task_at(
     } else {
         mason_core::restart::Actor::Automated
     };
-    crate::restartguard::check_at(d, &w, t, actor, now).map_err(|why| fail(StatusCode::CONFLICT, why))?;
+    crate::restartguard::check_at(d, &w, t, actor, now)
+        .map_err(|why| fail(StatusCode::CONFLICT, why))?;
     if ask.seen.is_none() && t.state.is_step() && !ask.restart {
         return Err(fail(
             StatusCode::CONFLICT,
@@ -2061,6 +2089,35 @@ async fn task_priority(
     Ok(Json(json!({"ok": true, "reranked": reranked})))
 }
 
+/// `mason task hold <id> [--reason R]` / `--off` (owner only): hold the task from landing, or
+/// lift the hold (task 4179).
+async fn task_hold(
+    Shared(d): Shared<Arc<Daemon>>,
+    headers: axum::http::HeaderMap,
+    Path(id): Path<u64>,
+    body: Option<Json<Value>>,
+) -> Res {
+    let who = who_of(&headers);
+    let b = body.map_or(Value::Null, |j| j.0);
+    let off = b["off"] == true;
+    let reason = b["reason"].as_str().unwrap_or_default().trim().to_string();
+    let d2 = d.clone();
+    let note = d
+        .pool
+        .run(move || {
+            owner_only(&d2, &who, "hold a task from landing")?;
+            let done = if off {
+                crate::landing_hold::lift(&d2, TaskId(id), &who)
+            } else {
+                crate::landing_hold::set(&d2, TaskId(id), &who, &reason)
+            };
+            done.map_err(|(c, m)| fail(code(c), m))
+        })
+        .await
+        .map_err(pool_err)??;
+    Ok(Json(json!({"ok": true, "note": note})))
+}
+
 /// `GET /tasks/{id}/budget`: what the task's sessions used and its limits (task 2171).
 async fn task_budget_get(Shared(d): Shared<Arc<Daemon>>, Path(id): Path<u64>) -> Res {
     let d2 = d.clone();
@@ -2546,6 +2603,12 @@ pub fn mark_land_override(
         .tasks
         .get(&TaskId(id))
         .ok_or_else(|| (StatusCode::NOT_FOUND, format!("no task #{id}")))?;
+    if let Some(h) = crate::landing_hold::of(d, TaskId(id)) {
+        return Err((
+            StatusCode::CONFLICT,
+            crate::landing_hold::refusal(TaskId(id), &h),
+        ));
+    }
     let project = d.project(t.project).map_or(String::new(), |p| p.id.clone());
     let in_batch = d.landing.in_batch(TaskId(id));
     // Land now on a task in a running batch stops that batch's remaining verification;
@@ -2660,7 +2723,12 @@ pub fn land_now_outcome(d: &Daemon, id: u64, in_batch: bool) -> String {
         .and_then(|w| w.tasks.get(&TaskId(id)).map(|t| t.project))
         .and_then(|p| d.project(p).map(|p| p.id.clone()))
         .unwrap_or_default();
-    let tail = if d.store.latest_intervention(crate::suites::MINIMUM_BYPASS, id).ok().flatten().is_some()
+    let tail = if d
+        .store
+        .latest_intervention(crate::suites::MINIMUM_BYPASS, id)
+        .ok()
+        .flatten()
+        .is_some()
         && crate::suites::minimum_bypassed(d, TaskId(id))
     {
         "lint and the build floor still run; the task's own tests and the regression set are NOT run (your choice); they and the stopped suites run after the merge, as debts"
@@ -2827,14 +2895,14 @@ async fn land_override(
                                 .split(',')
                                 .any(|x| x.trim().parse::<u64>().ok() == Some(id))
                     })
+                    .filter(|_| crate::landing_hold::of(&d2, TaskId(id)).is_none())
                     .ok_or_else(|| {
                         fail(
                             StatusCode::CONFLICT,
                             format!("task #{id} is in no running batch"),
                         )
                     })?;
-                let mark =
-                    super::landing::land_now_whole_batch(&d2, batch.id, &who2, &reason2)?;
+                let mark = super::landing::land_now_whole_batch(&d2, batch.id, &who2, &reason2)?;
                 if skip_minimum {
                     for t in &mark.tasks {
                         record_minimum_bypass(&d2, *t, &who2, &reason2)
@@ -3158,11 +3226,7 @@ fn file_stamp(path: &std::path::Path) -> FileStamp {
 
 /// The rendered length of a host's block, kept while its files do not change: a finished
 /// host that is no longer shown is not read again.
-fn block_len(
-    d: &Daemon,
-    task: u64,
-    b: &LogBlock,
-) -> (usize, Option<String>) {
+fn block_len(d: &Daemon, task: u64, b: &LogBlock) -> (usize, Option<String>) {
     type Key = (std::path::PathBuf, String);
     type Seen = (FileStamp, FileStamp, usize);
     static LENS: std::sync::LazyLock<std::sync::Mutex<HashMap<Key, Seen>>> =
@@ -3389,7 +3453,10 @@ mod retry_ask_tests {
             }
         }
         let mut files = vec![];
-        walk(&std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("src"), &mut files);
+        walk(
+            &std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("src"),
+            &mut files,
+        );
         let (mut seen, mut bad) = (0, vec![]);
         for f in files {
             let src = std::fs::read_to_string(&f).unwrap();
@@ -3429,6 +3496,9 @@ mod retry_ask_tests {
             }
         }
         assert!(seen >= 10, "the walk found only {seen} literals");
-        assert!(bad.is_empty(), "RetryAsk literals that do not say who asks: {bad:?}");
+        assert!(
+            bad.is_empty(),
+            "RetryAsk literals that do not say who asks: {bad:?}"
+        );
     }
 }

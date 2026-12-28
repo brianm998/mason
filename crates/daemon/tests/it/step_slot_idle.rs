@@ -193,18 +193,17 @@ fn two_steps_sharing_two_slots_do_not_block_each_other() {
     // are in line and are granted before either run beside asks. The daemon's own kind of lease,
     // held until dropped: a `mason run` request with no process behind it is swept away (#4145).
     fx.d.broker.set_limit("test-suite", 2).unwrap();
-    let blocker = fx
-        .d
-        .broker
-        .acquire_beside(
-            TaskId(0),
-            "blocker",
-            mason_scheduler::Rank::new(true, 0, 0, 0, 0, false),
-            mason_scheduler::Needs::of(&[("test-suite", 2)]),
-            &|| true,
-            &mut |_| {},
-        )
-        .unwrap();
+    let blocker =
+        fx.d.broker
+            .acquire_beside(
+                TaskId(0),
+                "blocker",
+                mason_scheduler::Rank::new(true, 0, 0, 0, 0, false),
+                mason_scheduler::Needs::of(&[("test-suite", 2)]),
+                &|| true,
+                &mut |_| {},
+            )
+            .unwrap();
     let tasks = [fx.file("One"), fx.file("Two")];
     wait_for_reporting(
         "both cargo suites in line",

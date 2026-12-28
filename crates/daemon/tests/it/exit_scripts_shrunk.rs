@@ -37,16 +37,15 @@ fn no_exit_script_only_searches_repository_text() {
         .current_dir(root())
         .output()
         .unwrap();
-    assert!(out.status.success(), "{}", String::from_utf8_lossy(&out.stderr));
+    assert!(
+        out.status.success(),
+        "{}",
+        String::from_utf8_lossy(&out.stderr)
+    );
     let census = String::from_utf8(out.stdout).unwrap();
     let left: Vec<&str> = census
         .lines()
-        .filter(|l| {
-            matches!(
-                l.split('\t').nth(1),
-                Some("text-lint" | "wrapper" | "dead")
-            )
-        })
+        .filter(|l| matches!(l.split('\t').nth(1), Some("text-lint" | "wrapper" | "dead")))
         .collect();
     assert!(
         left.is_empty(),
@@ -91,7 +90,10 @@ fn every_removed_script_names_its_replacement_or_reason() {
             removed += 1;
         }
     }
-    assert_eq!(removed, 155, "a removed script has lost its lines in the table");
+    assert_eq!(
+        removed, 155,
+        "a removed script has lost its lines in the table"
+    );
 }
 
 #[test]
@@ -166,8 +168,14 @@ fn the_daemon_has_few_top_level_test_targets() {
         "landing_skip",
     ] {
         let dir = root().join("crates/daemon/tests");
-        assert!(!dir.join(format!("{m}.rs")).exists(), "{m} is a target again");
-        assert!(dir.join(format!("it/{m}.rs")).exists(), "it/{m}.rs is missing");
+        assert!(
+            !dir.join(format!("{m}.rs")).exists(),
+            "{m} is a target again"
+        );
+        assert!(
+            dir.join(format!("it/{m}.rs")).exists(),
+            "it/{m}.rs is missing"
+        );
         // Nothing may still run it as a target of its own.
         for top in ["scripts", ".github", ".mason"] {
             let runs = naming_the_target(&root().join(top), m);
@@ -184,9 +192,9 @@ fn naming_the_target(dir: &Path, module: &str) -> Vec<PathBuf> {
         if p.is_dir() {
             found.extend(naming_the_target(&p, module));
         } else if std::fs::read_to_string(&p).is_ok_and(|t| {
-            t.split(&format!("--test {module}")).skip(1).any(|rest| {
-                !rest.starts_with(|c: char| c.is_ascii_alphanumeric() || c == '_')
-            })
+            t.split(&format!("--test {module}"))
+                .skip(1)
+                .any(|rest| !rest.starts_with(|c: char| c.is_ascii_alphanumeric() || c == '_'))
         }) {
             found.push(p);
         }
@@ -208,13 +216,10 @@ fn every_smoke_test_target_exists() {
         else {
             continue;
         };
-        let found = std::fs::read_dir(root().join("crates"))
-            .unwrap()
-            .any(|c| {
-                let tests = c.unwrap().path().join("tests");
-                tests.join(format!("{name}.rs")).is_file()
-                    || tests.join(name).join("main.rs").is_file()
-            });
+        let found = std::fs::read_dir(root().join("crates")).unwrap().any(|c| {
+            let tests = c.unwrap().path().join("tests");
+            tests.join(format!("{name}.rs")).is_file() || tests.join(name).join("main.rs").is_file()
+        });
         assert!(found, "no test target {name} for line: {line}");
     }
 }
@@ -274,12 +279,17 @@ fn s22_reads_the_review_only_after_it_completed() {
         let at = section
             .rfind(later)
             .unwrap_or_else(|| panic!("section 3 no longer has: {later}"));
-        assert!(wait < at, "section 3 has `{later}` before the review completed");
+        assert!(
+            wait < at,
+            "section 3 has `{later}` before the review completed"
+        );
     }
     assert_eq!(section.matches("wait_for ").count(), 1, "one wait");
     assert!(!section.contains("|| true"), "section 3 hides a failure");
     assert!(
-        !section.lines().any(|l| l.trim_start().starts_with("sleep ")),
+        !section
+            .lines()
+            .any(|l| l.trim_start().starts_with("sleep ")),
         "section 3 sleeps"
     );
 
@@ -290,15 +300,24 @@ fn s22_reads_the_review_only_after_it_completed() {
     let holds = |reply: &str| {
         Command::new("bash")
             .arg("-c")
-            .arg(format!("m() {{ printf '%s\\n' \"$REPLY_TEXT\"; }}\n{done}\nreview_done"))
+            .arg(format!(
+                "m() {{ printf '%s\\n' \"$REPLY_TEXT\"; }}\n{done}\nreview_done"
+            ))
             .env("REPLY_TEXT", reply)
             .output()
             .unwrap()
             .status
             .success()
     };
-    for reply in ["{}", "{\"last\": null}", "{\"last\": {\"task\": 1}}", "not json"] {
+    for reply in [
+        "{}",
+        "{\"last\": null}",
+        "{\"last\": {\"task\": 1}}",
+        "not json",
+    ] {
         assert!(!holds(reply), "review_done holds for: {reply}");
     }
-    assert!(holds("{\"last\": {\"task\": 1, \"completed\": 1700000000000}}"));
+    assert!(holds(
+        "{\"last\": {\"task\": 1, \"completed\": 1700000000000}}"
+    ));
 }

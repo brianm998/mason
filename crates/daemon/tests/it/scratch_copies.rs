@@ -22,7 +22,10 @@ fn a_copied_world_names_its_own_directories_and_is_whole() {
     let (a, b) = (world(), world());
     for s in [&a, &b] {
         assert_eq!(url(&s.repo), s.origin.display().to_string());
-        assert_eq!(sh(&s.repo, &["rev-parse", "--abbrev-ref", "HEAD"]), "owner-work");
+        assert_eq!(
+            sh(&s.repo, &["rev-parse", "--abbrev-ref", "HEAD"]),
+            "owner-work"
+        );
         assert_eq!(sh(&s.repo, &["status", "--porcelain"]), "");
         sh(&s.repo, &["fsck", "--strict"]);
         sh(&s.origin, &["fsck", "--strict"]);

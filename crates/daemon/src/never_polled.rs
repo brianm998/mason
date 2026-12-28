@@ -96,11 +96,20 @@ pub fn is_idle_note(message: &str) -> bool {
 
 /// Latest step activity, excluding the daemon's own observations. Health counts answered
 /// polls while a job runs. The restart guard always requires a change.
-pub(crate) fn life_ms(progress: &[mason_core::progress::Progress], count_polls: bool) -> Option<u64> {
+pub(crate) fn life_ms(
+    progress: &[mason_core::progress::Progress],
+    count_polls: bool,
+) -> Option<u64> {
     progress
         .iter()
         .filter(|p| !is_idle_note(&p.message))
-        .map(|p| if count_polls { p.alive_ms() } else { p.last_change_ms() })
+        .map(|p| {
+            if count_polls {
+                p.alive_ms()
+            } else {
+                p.last_change_ms()
+            }
+        })
         .max()
 }
 
@@ -226,12 +235,18 @@ pub fn silent_pass(d: &Arc<Daemon>, w: &World, now: u64) -> Vec<u64> {
             Err((_, e)) => {
                 let reason = e.0["error"].as_str().unwrap_or("unknown restart error");
                 crate::attention::intervene(
-                    d, "silent_restart_refused", Some(t.id), "daemon", &run.name, reason,
+                    d,
+                    "silent_restart_refused",
+                    Some(t.id),
+                    "daemon",
+                    &run.name,
+                    reason,
                 );
                 // Only annotate the original run. A change that raced the guard must stay visible.
                 d.progress_report(run.id, |p, at| {
                     if !is_idle_note(&p.message)
-                        && now.saturating_sub(p.last_change_ms()) < d.cfg.health.limits.host_silent_ms
+                        && now.saturating_sub(p.last_change_ms())
+                            < d.cfg.health.limits.host_silent_ms
                     {
                         return mason_core::progress::Change::None;
                     }
@@ -257,7 +272,10 @@ mod give_back_tests {
     #[test]
     fn silent_pass_leaves_a_step_waiting_for_a_place() {
         let dir = tempfile::tempdir().unwrap();
-        assert!(super::is_silent(&None, &crate::restartguard::pool_wait(dir.path(), 9)));
+        assert!(super::is_silent(
+            &None,
+            &crate::restartguard::pool_wait(dir.path(), 9)
+        ));
         let _g = crate::remote_runs::waiting_at(dir.path(), 9, "test_step", "place:cargo");
         let waiting = crate::restartguard::pool_wait(dir.path(), 9);
         assert!(!super::is_silent(&None, &waiting));

@@ -912,6 +912,27 @@ impl Shared {
 /// How many read connections every thread shares.
 const READERS: usize = 3;
 
+/// `ids` as the inside of an SQL `IN (...)`; `NULL`, which matches nothing, when there are none.
+fn id_list(ids: &[u64]) -> String {
+    if ids.is_empty() {
+        return "NULL".into();
+    }
+    ids.iter()
+        .map(|i| (*i as i64).to_string())
+        .collect::<Vec<_>>()
+        .join(",")
+}
+
+thread_local! {
+    static READS: std::cell::Cell<u64> = const { std::cell::Cell::new(0) };
+}
+
+/// How many times the calling thread has taken a read connection (a test's count: a view built
+/// on this thread reads no more for many rows than for few).
+pub fn reads_on_this_thread() -> u64 {
+    READS.with(std::cell::Cell::get)
+}
+
 /// How many more are kept for interactive threads ([`mark_thread_interactive`]): one for each of
 /// the daemon's view threads, so a view never waits for a background read.
 const RESERVED_READERS: usize = 4;
@@ -1031,6 +1052,7 @@ impl ReaderPool {
     }
 
     fn get(&self) -> ReaderGuard<'_> {
+        READS.with(|n| n.set(n.get() + 1));
         let interactive = INTERACTIVE.get();
         let mut g = self.free.lock().unwrap_or_else(|e| e.into_inner());
         loop {
@@ -2204,12 +2226,54 @@ impl Store {
         })
     }
 
+    /// One override of a task: its value, who set it and when.
+    pub fn task_override_row(
+        &self,
+        task: u64,
+        key: &str,
+    ) -> Result<Option<(String, String, u64)>, StoreError> {
+        let k = key.to_string();
+        self.read(move |c| {
+            let mut st = c.prepare(
+                "SELECT value, owner, created_at FROM task_overrides WHERE task = ?1 AND key = ?2",
+            )?;
+            let mut rows = st.query_map(params![task as i64, k], |r| {
+                Ok((r.get(0)?, r.get(1)?, r.get::<_, i64>(2)? as u64))
+            })?;
+            rows.next().transpose()
+        })
+    }
+
     pub fn task_overrides(&self, task: u64) -> Result<Vec<(String, String)>, StoreError> {
         self.read(move |c| {
             let mut st =
                 c.prepare("SELECT key, value FROM task_overrides WHERE task = ?1 ORDER BY key")?;
             let rows = st.query_map(params![task as i64], |r| Ok((r.get(0)?, r.get(1)?)))?;
             rows.collect()
+        })
+    }
+
+    /// [`Self::task_overrides`] of each of `tasks` in one read, by task; a task with none has
+    /// no entry.
+    #[allow(clippy::type_complexity)]
+    pub fn task_overrides_of(
+        &self,
+        tasks: &[u64],
+    ) -> Result<std::collections::HashMap<u64, Vec<(String, String)>>, StoreError> {
+        let ids = id_list(tasks);
+        self.read(move |c| {
+            let mut st = c.prepare(&format!(
+                "SELECT task, key, value FROM task_overrides WHERE task IN ({ids}) \
+                 ORDER BY task, key"
+            ))?;
+            let mut rows = st.query([])?;
+            let mut out: std::collections::HashMap<u64, Vec<(String, String)>> = Default::default();
+            while let Some(r) = rows.next()? {
+                out.entry(r.get::<_, i64>(0)? as u64)
+                    .or_default()
+                    .push((r.get(1)?, r.get(2)?));
+            }
+            Ok(out)
         })
     }
 
@@ -4142,6 +4206,152 @@ impl Store {
                 },
             )
             .optional()
+        })
+    }
+
+    /// Keep what a run on the develop commit `sha` did (#3750): `passes` are `(test, ms)` (0: not
+    /// timed), `reds` the failed tests.
+    #[allow(clippy::too_many_arguments)]
+    pub fn record_test_history(
+        &self,
+        project: &str,
+        group: &str,
+        system: &str,
+        sha: &str,
+        passes: &[(String, u64)],
+        reds: &[String],
+        now_ms: u64,
+    ) -> Result<(), StoreError> {
+        let (p, g, s, c_) = (
+            project.to_string(),
+            group.to_string(),
+            system.to_string(),
+            sha.to_string(),
+        );
+        let (passes, reds) = (passes.to_vec(), reds.to_vec());
+        self.write(move |c| {
+            let mut pass = c.prepare(
+                "INSERT INTO test_history(project, grp, test, system, pass_sha, pass_ms, took_ms) \
+                 VALUES (?1,?2,?3,?4,?5,?6,?7) ON CONFLICT(project, grp, test, system) DO UPDATE \
+                 SET pass_sha = excluded.pass_sha, pass_ms = excluded.pass_ms, \
+                 took_ms = CASE WHEN excluded.took_ms > 0 THEN excluded.took_ms ELSE took_ms END",
+            )?;
+            for (name, ms) in &passes {
+                pass.execute(params![p, g, name, s, c_, now_ms as i64, *ms as i64])?;
+            }
+            let mut red = c.prepare(
+                "INSERT INTO test_history(project, grp, test, system, red_sha, red_ms) \
+                 VALUES (?1,?2,?3,?4,?5,?6) ON CONFLICT(project, grp, test, system) DO UPDATE \
+                 SET red_sha = excluded.red_sha, red_ms = excluded.red_ms",
+            )?;
+            for name in &reds {
+                // A millisecond later than a pass of the same moment, so the red wins.
+                red.execute(params![p, g, name, s, c_, now_ms as i64 + 1])?;
+            }
+            Ok(())
+        })
+    }
+
+    /// A slice asked for these tests (`(group, test, system)`).
+    pub fn note_tests_tried(
+        &self,
+        project: &str,
+        tests: &[(String, String, String)],
+        now_ms: u64,
+    ) -> Result<(), StoreError> {
+        let (p, t) = (project.to_string(), tests.to_vec());
+        self.write(move |c| {
+            let mut ins = c.prepare(
+                "INSERT INTO test_history(project, grp, test, system, tried_ms) \
+                 VALUES (?1,?2,?3,?4,?5) ON CONFLICT(project, grp, test, system) DO UPDATE \
+                 SET tried_ms = excluded.tried_ms",
+            )?;
+            for (group, test, system) in &t {
+                ins.execute(params![p, group, test, system, now_ms as i64])?;
+            }
+            Ok(())
+        })
+    }
+
+    /// Everything [`Store::record_test_history`] keeps of a project.
+    pub fn test_history(
+        &self,
+        project: &str,
+    ) -> Result<
+        std::collections::BTreeMap<mason_core::rolling::Id, mason_core::rolling::Record>,
+        StoreError,
+    > {
+        let p = project.to_string();
+        self.read(move |c| {
+            let mut q = c.prepare(
+                "SELECT grp, test, system, pass_sha, pass_ms, red_sha, red_ms, tried_ms, took_ms \
+                 FROM test_history WHERE project = ?1",
+            )?;
+            let rows = q.query_map(params![p], |r| {
+                Ok((
+                    mason_core::rolling::Id {
+                        group: r.get(0)?,
+                        name: r.get(1)?,
+                        system: r.get(2)?,
+                    },
+                    mason_core::rolling::Record {
+                        pass_sha: r.get(3)?,
+                        pass_ms: r.get::<_, i64>(4)? as u64,
+                        red_sha: r.get(5)?,
+                        red_ms: r.get::<_, i64>(6)? as u64,
+                        tried_ms: r.get::<_, i64>(7)? as u64,
+                        took_ms: r.get::<_, i64>(8)? as u64,
+                    },
+                ))
+            })?;
+            rows.collect()
+        })
+    }
+
+    /// The tests of `suite` that have had a time recorded since `since_ms`.
+    pub fn tests_timed_since(
+        &self,
+        project: &str,
+        suite: &str,
+        since_ms: u64,
+    ) -> Result<Vec<String>, StoreError> {
+        let (p, s) = (project.to_string(), suite.to_string());
+        self.read(move |c| {
+            let mut q = c.prepare(
+                "SELECT DISTINCT test FROM test_times WHERE project = ?1 AND suite = ?2 AND at_ms >= ?3",
+            )?;
+            let rows = q.query_map(params![p, s, since_ms as i64], |r| r.get(0))?;
+            rows.collect()
+        })
+    }
+
+    /// Every test has a standing pass on `sha` (#3750).
+    pub fn put_rolling_tested(
+        &self,
+        project: &str,
+        sha: &str,
+        now_ms: u64,
+    ) -> Result<(), StoreError> {
+        let (p, s) = (project.to_string(), sha.to_string());
+        self.write(move |c| {
+            c.execute(
+                "INSERT OR REPLACE INTO rolling_tested(project, sha, at_ms) VALUES (?1,?2,?3)",
+                params![p, s, now_ms as i64],
+            )
+            .map(|_| ())
+        })
+    }
+
+    pub fn rolling_tested(&self, project: &str, sha: &str) -> Result<bool, StoreError> {
+        let (p, s) = (project.to_string(), sha.to_string());
+        self.read(move |c| {
+            c.query_row(
+                "SELECT 1 FROM rolling_tested WHERE project = ?1 AND sha = ?2",
+                params![p, s],
+                |_| Ok(()),
+            )
+            .optional()
+            .map(|r| r.is_some())
         })
     }
 
@@ -8358,7 +8568,18 @@ impl Store {
         self.launch_query("WHERE at_ms >= ?1 ORDER BY at_ms, run, seq", since_ms)
     }
 
-    fn launch_query(&self, tail: &'static str, key: u64) -> Result<Vec<LaunchRow>, StoreError> {
+    /// [`Self::launches`] of each of `runs` in one read, by run then order.
+    pub fn launches_of_runs(&self, runs: &[u64]) -> Result<Vec<LaunchRow>, StoreError> {
+        // The ids are numbers, so they can be part of the text; `?1` is bound and unused.
+        let ids = id_list(runs);
+        self.launch_query(
+            &format!("WHERE ?1 = 0 AND run IN ({ids}) AND kind <> 'internal' ORDER BY run, seq"),
+            0,
+        )
+    }
+
+    fn launch_query(&self, tail: &str, key: u64) -> Result<Vec<LaunchRow>, StoreError> {
+        let tail = tail.to_string();
         self.read(move |c| {
             let mut st = c.prepare(&format!(
                 "SELECT run, seq, task, step, kind, tier, level, req_model, req_effort, model, \
@@ -9196,6 +9417,15 @@ impl Store {
                 params![task as i64, head, now.map(|ms| ms as i64)],
             )
             .map(|_| ())
+        })
+    }
+
+    /// Every task's landing flag, by task: [`Self::landing_flag`] for all of them in one read.
+    pub fn landing_flags(&self) -> Result<std::collections::HashMap<u64, String>, StoreError> {
+        self.read(|c| {
+            let mut st = c.prepare("SELECT task, kind FROM landing_flags")?;
+            let rows = st.query_map([], |r| Ok((r.get::<_, i64>(0)? as u64, r.get(1)?)))?;
+            rows.collect()
         })
     }
 

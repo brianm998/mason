@@ -322,7 +322,10 @@ impl Recorder {
             .diagnoses(Some(self.task))
             .ok()
             .and_then(|rows| rows.into_iter().find(|r| r.id > self.before));
-        let end = row.as_ref().map_or("no row", |r| r.verdict.as_str()).to_string();
+        let end = row
+            .as_ref()
+            .map_or("no row", |r| r.verdict.as_str())
+            .to_string();
         self.push("status", &format!("diagnosis ended: {end}"));
         self.write_meta(Some(now_ms()), &end);
         if let Some(row) = row {
@@ -377,7 +380,13 @@ pub struct Located {
 /// number has no key. A chat opened under the key would then not be found by the number: find the
 /// key from the live folder of the same task that still stands.
 fn key_before_move(d: &Daemon, n: u64) -> Option<String> {
-    let task = d.store.diagnoses(None).ok()?.into_iter().find(|r| r.id == n)?.task;
+    let task = d
+        .store
+        .diagnoses(None)
+        .ok()?
+        .into_iter()
+        .find(|r| r.id == n)?
+        .task;
     let mut found: Vec<(u64, String)> = std::fs::read_dir(root(d))
         .ok()?
         .flatten()
@@ -501,7 +510,10 @@ pub fn view(d: &Daemon, id: &str, after: u64, limit: usize) -> Option<Value> {
     // A project problem's card also says which model each fix-now route would run on, so a
     // client shows it beside the route without knowing any model names (task 3293).
     if card.is_object() && args["kind"] == "problem" {
-        if let Some(p) = args["key"].as_str().and_then(crate::diagproblem::project_of) {
+        if let Some(p) = args["key"]
+            .as_str()
+            .and_then(crate::diagproblem::project_of)
+        {
             card["route_models"] = crate::diagproblem::route_models(d, &p);
         }
     }
@@ -654,7 +666,9 @@ pub fn chat(
         .or_else(|| v["subject"].as_str())
         .unwrap_or("")
         .to_string();
-    let token = at.id.map_or_else(|| at.key.clone().unwrap_or_default(), |n| n.to_string());
+    let token = at
+        .id
+        .map_or_else(|| at.key.clone().unwrap_or_default(), |n| n.to_string());
     let seed = seed_text(
         &token,
         &brief,

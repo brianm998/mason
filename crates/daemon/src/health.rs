@@ -182,8 +182,7 @@ pub(crate) fn silence_ms(
     downs: &[Entry],
     now: u64,
 ) -> u64 {
-    crate::never_polled::life_ms(progress, running)
-        .map_or(in_state_ms, |at| age_up(downs, at, now))
+    crate::never_polled::life_ms(progress, running).map_or(in_state_ms, |at| age_up(downs, at, now))
 }
 
 #[cfg(test)]
@@ -201,7 +200,11 @@ mod silence_tests {
 
     #[test]
     fn silence_ignores_the_idle_note() {
-        let p = [rec("no job running for test; step open 5 min", 999_000, 999_000)];
+        let p = [rec(
+            "no job running for test; step open 5 min",
+            999_000,
+            999_000,
+        )];
         assert_eq!(silence_ms(&p, false, 50_000, &[], 1_000_000), 50_000);
     }
 
@@ -356,6 +359,17 @@ pub fn gather(d: &Arc<Daemon>, now: u64) -> Facts {
     let ix = crate::views::RunIndex::of_world(&w);
     let waits = d.broker.waits_snapshot();
     let holders = d.broker.waits_holders();
+    x.slot_holders = d
+        .broker
+        .non_task_holds(now)
+        .into_iter()
+        .map(|h| health::SlotHolder {
+            label: h.label,
+            pid: h.pid,
+            held_ms: h.held_ms,
+            units: h.units.into_iter().collect(),
+        })
+        .collect();
     let diagnoses = d.store.diagnoses(None).unwrap_or_default();
     let self_pid = crate::proposals::self_project(d).map(|(p, _)| p);
     // Every age below that a stuck rule judges leaves out the time masond was down.
@@ -377,6 +391,13 @@ pub fn gather(d: &Arc<Daemon>, now: u64) -> Facts {
         // Waiting for the project's agent CLI: its own notice says so (s1287), and no session
         // could look into it.
         if crate::agentbin::is_waiting(d, t) {
+            continue;
+        }
+        // Held from landing by the owner (task 4179): neither stuck nor slow.
+        if w.waits
+            .get(&t.id)
+            .is_some_and(|x| x.class_name() == crate::landing_hold::CLASS)
+        {
             continue;
         }
         let in_state = age_up(&downs, t.state_entered_at.0, now);
@@ -435,8 +456,12 @@ pub fn gather(d: &Arc<Daemon>, now: u64) -> Facts {
                             .iter()
                             .any(|r| r.task == t.id.0 && r.failed_at == t.state_entered_at.0)
                         && !crate::recovery::explained(d, t.id.0, t.state_entered_at.0),
-                    handed_off_ms: crate::fallback::handed_off_since(d, t.id.0, t.state_entered_at.0)
-                        .map_or(0, |at| now.saturating_sub(at)),
+                    handed_off_ms: crate::fallback::handed_off_since(
+                        d,
+                        t.id.0,
+                        t.state_entered_at.0,
+                    )
+                    .map_or(0, |at| now.saturating_sub(at)),
                 });
             }
             _ => {}
@@ -721,6 +746,7 @@ pub fn gather(d: &Arc<Daemon>, now: u64) -> Facts {
             &[
                 "start",
                 "planned",
+                "stopped",
                 "cancelled",
                 "late",
                 "update_failed",
@@ -875,11 +901,30 @@ const PENDING_DIAGNOSIS: &str = "failures:pending-diagnosis";
 /// Whether a finding already has its own owner card or alert, so a health session has nothing to
 /// ask the owner about it.
 fn with_owner(d: &Daemon, f: &Finding) -> bool {
-    f.key == PENDING_DIAGNOSIS || f.key.starts_with("proposed:") || has_open_card(d, &f.key)
+    f.key == PENDING_DIAGNOSIS
+        || f.key.starts_with("proposed:")
+        || f.key.starts_with("wait-owner:")
+        || has_open_card(d, &f.key)
 }
 
-/// The numbers of the open owner cards: the failed tasks whose diagnosis card is pending, and
-/// those diagnoses' ids.
+/// Whether the step task `t` waits for an approval only the owner gives: of a held change (the
+/// same test as views.rs `pending_hold`), or of the workflow edit a suite waits for (task 4260).
+fn waits_for_approval(d: &Daemon, t: &Task) -> bool {
+    if !t.state.is_step() {
+        return false;
+    }
+    let held = d
+        .store
+        .hold(t.id.0)
+        .ok()
+        .flatten()
+        .is_some_and(|h| h.approved_by.is_none());
+    held || matches!(&t.activity, Activity::Waiting(WaitReason::On(on))
+        if on.contains(crate::place::WAITS_FOR_WORKFLOW_APPROVAL))
+}
+
+/// The numbers of what already waits for the owner: the failed tasks whose diagnosis card is
+/// pending and those diagnoses' ids, and the tasks that wait for an approval.
 fn carded_numbers(d: &Daemon) -> std::collections::BTreeSet<u64> {
     let mut out = std::collections::BTreeSet::new();
     let Ok(w) = d.world() else { return out };
@@ -898,6 +943,12 @@ fn carded_numbers(d: &Daemon) -> std::collections::BTreeSet<u64> {
             out.insert(r.task);
         }
     }
+    out.extend(
+        w.tasks
+            .values()
+            .filter(|t| waits_for_approval(d, t))
+            .map(|t| t.id.0),
+    );
     out
 }
 
@@ -912,7 +963,7 @@ fn hash_numbers(text: &str) -> Vec<u64> {
         .collect()
 }
 
-/// Whether a question names only diagnoses or tasks that already have an open owner card.
+/// Whether a question names only diagnoses or tasks that already wait for the owner.
 fn only_carded(d: &Daemon, question: &str) -> bool {
     let nums = hash_numbers(question);
     if nums.is_empty() {
@@ -1088,7 +1139,10 @@ pub fn tick(d: &Arc<Daemon>, now: u64) -> Tick {
 
 /// A `late` row's detail: `<count> worst_ms=<ms> work=<label>`.
 pub fn late_detail(count: u64, worst_ms: u64, work: &str) -> String {
-    format!("{count} worst_ms={worst_ms} work={}", work.replace(' ', "_"))
+    format!(
+        "{count} worst_ms={worst_ms} work={}",
+        work.replace(' ', "_")
+    )
 }
 
 /// Read a `late` row's detail as (count, worst ms, label). A bare count is worst 0, label `none`.
@@ -1118,13 +1172,9 @@ pub fn note_late_loop(d: &Daemon, now: u64) {
         .unwrap_or(0);
     let (worst, work) = d.take_late_window();
     if n > last {
-        let _ = d.store.add_health(
-            "late",
-            "",
-            None,
-            &late_detail(n - last, worst, work),
-            now,
-        );
+        let _ = d
+            .store
+            .add_health("late", "", None, &late_detail(n - last, worst, work), now);
     }
     if n != last {
         let _ = d.store.add_health("stalls", "", None, &n.to_string(), now);
@@ -1194,10 +1244,11 @@ fn note_update(d: &Daemon, now: u64) {
 
 /// Record a daemon start, and run the loop.
 pub fn on_start(d: &Arc<Daemon>) {
-    // The row before this start says how the last daemon ended: a takeover (`planned`) or not.
+    // The row before this start says how the last daemon ended: a takeover (`planned`), a
+    // stop it was told to make (`stopped`), or neither.
     let previous = d
         .store
-        .health_since(&["start", "planned"], 0)
+        .health_since(&["start", "planned", "stopped"], 0)
         .ok()
         .and_then(|v| v.last().map(|r| r.kind.clone()));
     crate::takeover_cost::served(d, previous.as_deref());
@@ -1268,8 +1319,7 @@ pub fn prompt(d: &Arc<Daemon>, all: &[Finding], fresh: &[Finding], now: u64) -> 
          decide; the recommendation first) or `direct_fix` (only when nothing can land for \
          MASON's own project; the daemon decides that, not you).\n\n# The report\n",
     );
-    let (carded, own): (Vec<&Finding>, Vec<&Finding>) =
-        all.iter().partition(|f| with_owner(d, f));
+    let (carded, own): (Vec<&Finding>, Vec<&Finding>) = all.iter().partition(|f| with_owner(d, f));
     for f in own {
         s.push_str(&format!(
             "- [{}] `{}` ({}): {}\n",
@@ -1676,19 +1726,22 @@ pub fn apply(d: &Arc<Daemon>, sid: u64, self_pid: ProjectId, a: &Value, now: u64
         if only_carded(d, question) {
             lines.push(format!(
                 "needs_owner refused: the question names only diagnoses or tasks that already \
-                 have an open owner card; record them as known and end with your own findings: \
+                 wait for the owner (an open card or a pending approval); record them as known and end with your own findings: \
                  {question}"
             ));
         } else {
-        // Steps the owner is to carry out on a machine, as data (task 1622); shown with the
-        // recommendation, never run by MASON.
-        let steps =
-            mason_adapter_api::card::parse_steps(n.get("owner_steps"), "owner_steps", &mut vec![]);
-        let mut rec = n["recommendation"].as_str().unwrap_or("").to_string();
-        for (i, st) in steps.iter().enumerate() {
-            rec.push_str(&format!("\n{}", crate::ownersteps::step_text(i, st)));
-        }
-        needs = Some((question.to_string(), rec));
+            // Steps the owner is to carry out on a machine, as data (task 1622); shown with the
+            // recommendation, never run by MASON.
+            let steps = mason_adapter_api::card::parse_steps(
+                n.get("owner_steps"),
+                "owner_steps",
+                &mut vec![],
+            );
+            let mut rec = n["recommendation"].as_str().unwrap_or("").to_string();
+            for (i, st) in steps.iter().enumerate() {
+                rec.push_str(&format!("\n{}", crate::ownersteps::step_text(i, st)));
+            }
+            needs = Some((question.to_string(), rec));
         }
     }
     if let Some(f) = a.get("direct_fix").filter(|v| v.is_object()) {

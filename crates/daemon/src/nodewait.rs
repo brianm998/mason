@@ -560,7 +560,6 @@ mod tests {
         assert_eq!(diagnose(true, true, &[cand]), Some(Why::NoToolchain));
     }
 
-
     #[test]
     fn a_holder_that_waits_for_a_node_reads_as_running_nothing() {
         let idle = std::collections::BTreeSet::from([2542u64]);

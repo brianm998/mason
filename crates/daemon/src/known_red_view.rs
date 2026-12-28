@@ -78,13 +78,7 @@ impl DevelopRed {
 
 /// True when the ledger entry counts for this project: by the project it was seen in, else by its
 /// fix task's, else by the project's definition holding its suite (a quarantine names neither).
-fn belongs(
-    d: &Daemon,
-    w: &mason_engine::World,
-    pid: ProjectId,
-    name: &str,
-    r: &LedgerRow,
-) -> bool {
+fn belongs(d: &Daemon, w: &mason_engine::World, pid: ProjectId, name: &str, r: &LedgerRow) -> bool {
     if !r.project.is_empty() {
         return r.project == name;
     }
@@ -101,7 +95,11 @@ fn belongs(
 
 /// The known red set of the project's base ([`knownred::known_at`] over its suites), or `None`
 /// when nothing is known red.
-pub(crate) fn develop_red(d: &Daemon, w: &mason_engine::World, pid: ProjectId) -> Option<DevelopRed> {
+pub(crate) fn develop_red(
+    d: &Daemon,
+    w: &mason_engine::World,
+    pid: ProjectId,
+) -> Option<DevelopRed> {
     let projects = d.projects();
     let p = projects.get(&pid)?;
     let now = now_ms();
@@ -171,13 +169,7 @@ fn ledger_words(k: &Known) -> String {
 /// Fill in `base_verdict` of each red of batch `batch`. What the batch itself saw at the base
 /// comes first. The ledger and the other batches' reds are asked only for a `live` batch (and the
 /// ledger for one it excused): what they hold now says nothing of a batch that ended before.
-pub(crate) fn annotate(
-    d: &Daemon,
-    project: &str,
-    batch: u64,
-    live: bool,
-    tests: &mut [RedTest],
-) {
+pub(crate) fn annotate(d: &Daemon, project: &str, batch: u64, live: bool, tests: &mut [RedTest]) {
     if tests.is_empty() {
         return;
     }
@@ -237,7 +229,10 @@ mod tests {
                 test(Some("task #9")),
             ],
         };
-        assert_eq!(red.line(), "develop red at 0123456789: 3 tests (fix #7, #9)");
+        assert_eq!(
+            red.line(),
+            "develop red at 0123456789: 3 tests (fix #7, #9)"
+        );
         red.tests = vec![test(Some("mine"))];
         assert_eq!(
             red.line(),

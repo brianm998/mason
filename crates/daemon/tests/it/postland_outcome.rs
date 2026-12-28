@@ -40,9 +40,9 @@ fn land(w: &W, files: &[(&str, &str)]) -> PostlandRun {
     wait_for("it to land", 300, || w.landed(t));
     wait_for("the post-land run to be recorded", 300, || {
         // A run with no result leaves its landing owed one.
-        runs(w)
-            .first()
-            .is_some_and(|r| r.outcome == "no_result" || w.d.store.postland_pending().unwrap().is_empty())
+        runs(w).first().is_some_and(|r| {
+            r.outcome == "no_result" || w.d.store.postland_pending().unwrap().is_empty()
+        })
     });
     let mut all = runs(w);
     assert_eq!(all.len(), 1, "{all:?}");
@@ -60,15 +60,14 @@ fn runs(w: &W) -> Vec<PostlandRun> {
 fn batch_of(w: &W, run: &PostlandRun) -> (u64, String, Vec<Option<String>>) {
     let id: u64 = run.batches.parse().expect("one batch");
     let note = w.d.store.batch(id).unwrap().unwrap().note;
-    let steps = w
-        .d
-        .store
-        .batch_steps(id)
-        .unwrap()
-        .into_iter()
-        .filter(|s| s.step == "post_land")
-        .map(|s| s.left_at.map(|_| s.outcome))
-        .collect();
+    let steps =
+        w.d.store
+            .batch_steps(id)
+            .unwrap()
+            .into_iter()
+            .filter(|s| s.step == "post_land")
+            .map(|s| s.left_at.map(|_| s.outcome))
+            .collect();
     (id, note, steps)
 }
 

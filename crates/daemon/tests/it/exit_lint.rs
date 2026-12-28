@@ -142,7 +142,12 @@ fn matched(root: &Path, pat: &str) -> Vec<String> {
             out.push(pat.to_string());
         }
     } else {
-        walk(&root.join(prefix.join("/")), &prefix.join("/"), pat, &mut out);
+        walk(
+            &root.join(prefix.join("/")),
+            &prefix.join("/"),
+            pat,
+            &mut out,
+        );
     }
     out.sort();
     out
@@ -592,7 +597,10 @@ fn listed_rows_are_the_tables_rows() {
     let mut have = ids.clone();
     listed.sort();
     have.sort();
-    assert_eq!(listed, have, "add a row's id to the rows! list (and the reverse)");
+    assert_eq!(
+        listed, have,
+        "add a row's id to the rows! list (and the reverse)"
+    );
 }
 
 fn mutate_file(row: &Row, path: &Path) {
@@ -604,7 +612,10 @@ fn mutate_file(row: &Row, path: &Path) {
                 return;
             };
             let t = if row.regex {
-                regex::Regex::new(n).unwrap().replace_all(&t, "").into_owned()
+                regex::Regex::new(n)
+                    .unwrap()
+                    .replace_all(&t, "")
+                    .into_owned()
             } else {
                 t.replace(n.as_str(), "")
             };
@@ -669,7 +680,11 @@ fn every_lint_row_fails_when_its_text_is_removed() {
             std::fs::write(p, bytes).unwrap();
         }
         let restored = check(row, copy.path());
-        assert!(restored.is_ok(), "restoring {} left it red: {restored:?}", row.id);
+        assert!(
+            restored.is_ok(),
+            "restoring {} left it red: {restored:?}",
+            row.id
+        );
     }
 }
 
@@ -677,7 +692,11 @@ fn every_lint_row_fails_when_its_text_is_removed() {
 fn a_row_whose_glob_matches_no_file_fails() {
     let empty = tempfile::tempdir().unwrap();
     for r in table() {
-        assert!(check(&r, empty.path()).is_err(), "{} passed on no files", r.id);
+        assert!(
+            check(&r, empty.path()).is_err(),
+            "{} passed on no files",
+            r.id
+        );
     }
     let moved = parse(
         "[[row]]\nid = \"x\"\nglob = \"no/such/**\"\nmust_not_contain = \"a\"\nreason = \"r\"\n",

@@ -122,9 +122,18 @@ fn groups_are_set_as_one_change_by_the_owner_and_on_red_needs_confirmation() {
     // Removing the group below the `warn` one widens the warning: confirmed like `on_red`.
     let (code, v) = call(&d, "POST", "brian", false, json!({"set": drop.clone()}));
     assert_eq!(code, 409, "{v}");
-    let (code, v) = call(&d, "POST", "brian", false, json!({"set": drop, "confirm": true}));
+    let (code, v) = call(
+        &d,
+        "POST",
+        "brian",
+        false,
+        json!({"set": drop, "confirm": true}),
+    );
     assert_eq!(code, 200, "{v}");
-    assert_eq!(test_groups::groups_of(&d, "scratch").unwrap().all().len(), 2);
+    assert_eq!(
+        test_groups::groups_of(&d, "scratch").unwrap().all().len(),
+        2
+    );
 }
 
 #[test]
@@ -212,6 +221,9 @@ fn what_is_left_out_and_what_only_warns_follow_the_recorded_times() {
     assert_eq!(group(), "fast");
     // A moved border sorts every test afresh, so the same mean is now past it.
     let moved = json!({"test_groups.medium.up_to_s": 30});
-    assert_eq!(call(&d, "POST", "brian", false, json!({"set": moved})).0, 200);
+    assert_eq!(
+        call(&d, "POST", "brian", false, json!({"set": moved})).0,
+        200
+    );
     assert_eq!(group(), "medium");
 }
