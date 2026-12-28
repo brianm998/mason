@@ -234,6 +234,11 @@ echo "ok 1 - integration"
             .any(|n| n.contains("on_red.cause_cap") && n.contains("nobody is sent back")),
         "{notes:?}"
     );
+    for t in [t1, t2] {
+        let why = w.sent_back(t).unwrap();
+        assert!(why.contains("integration"), "{why}");
+    }
+    assert!(!w.landed(t1) && !w.landed(t2));
     assert!(
         !notes.iter().any(|n| n.contains("reproduces it alone")),
         "{notes:?}"

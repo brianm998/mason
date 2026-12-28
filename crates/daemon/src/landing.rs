@@ -9571,6 +9571,44 @@ impl Runner {
                                 .join(", ")
                         };
                         if active.len() == 1 {
+                            // The triage, or the floor's build of the base, has read the base
+                            // for some reds. For any other, read it now: nobody goes back for
+                            // what the base does by itself (#4325).
+                            if !triaged && !self.ev.floor_red.load(std::sync::atomic::Ordering::SeqCst) {
+                                let failed: Vec<String> = vr.failed.iter().cloned().collect();
+                                let list = failed.join(", ");
+                                self.say(&format!(
+                                    "batch #{batch_id}: checking the base for the same red before sending a task back"
+                                ));
+                                let at_base = self.red_at_base_alone(
+                                    &def, &batch, &lock, &failed, &log_dir, batch_id, rounds,
+                                );
+                                if let Some(e) = self.take_service_error() {
+                                    break $l Err(e);
+                                }
+                                match at_base {
+                                    Some(false) => {}
+                                    Some(true) => {
+                                        let held = format!(
+                                            "batch #{batch_id}: {list} is red on the base alone too: nobody is blamed and nothing lands until it is fixed"
+                                        );
+                                        self.d.landing.raise(
+                                            self.pid,
+                                            "redbase",
+                                            "landing",
+                                            &format!("{}: {held}", self.project().id),
+                                        );
+                                        self.d.poke();
+                                        typed_fail = Some(true);
+                                        break $l Err(held);
+                                    }
+                                    None => {
+                                        break $l Err(format!(
+                                            "batch #{batch_id}: the run of {list} on the base gave no result, so nobody is blamed"
+                                        ));
+                                    }
+                                }
+                            }
                             let before = parked.len();
                             self.park(&mut parked, &mut active, &mine, batch_id, &vr);
                             let failing = vr
@@ -9890,7 +9928,8 @@ impl Runner {
                         };
                     }
                     // A half of a divided batch is not searched: its red is only rerun, then it
-                    // divides again, or goes back when it is one task (#4325).
+                    // divides again, or goes back when it is one task (#4325). Its last rung is
+                    // there for what holds a batch before anyone is blamed, and searches nothing.
                     let half = crate::landing_division::is_half(
                         &crate::landing_division::read(&d.store, &self.project().id),
                         &active
@@ -9907,7 +9946,9 @@ impl Runner {
                         .map(Some)
                         .collect();
                     // Keep the cheap CI and lint blame paths, but give an opted-in repair priority.
-                    if !half {
+                    if half {
+                        ladder.push_back(Some(Rung::Bisect));
+                    } else {
                         let shortcut = ladder
                             .iter()
                             .position(|r| *r == Some(Rung::Fix))
@@ -10183,7 +10224,7 @@ impl Runner {
                                 continue;
                             };
                             // Which rung of the ladder this is (#2658): reporting only.
-                            {
+                            if !half {
                                 let all = self.cfg.ladder.len() as u64;
                                 let at = self
                                     .cfg
@@ -10220,7 +10261,7 @@ impl Runner {
                                 Rung::BlameByAuthor | Rung::BlameByImpact | Rung::Bisect
                             ) && !env_checked
                                 && !floor
-                                && active.len() > 1
+                                && (active.len() > 1 || half)
                                 && env_build_red(&vr)
                             {
                                 env_checked = true;
@@ -10232,6 +10273,9 @@ impl Runner {
                                     .lock()
                                     .unwrap_or_else(|e| e.into_inner())
                                     .clone();
+                                self.say(&format!(
+                                    "batch #{batch_id} is red with a build failure that names no test: checking the base for the same before blaming anyone"
+                                ));
                                 let at_base = self.red_at_base_alone(
                                     &def, &batch, &lock, &failed, &log_dir, batch_id, rounds,
                                 );
@@ -10322,6 +10366,8 @@ impl Runner {
                                 }
                             }
                             match rung {
+                                // A half that no guard held is not searched further.
+                                Rung::Bisect if half => break,
                                 // The triage made this very rerun before the batch was called red.
                                 Rung::RerunFailed if triaged => continue,
                                 Rung::RerunFailed if timeout_only => {
@@ -19795,9 +19841,6 @@ impl Runner {
             batch.assemble(&[], &|_| {})
         }
         .ok()?;
-        self.say(&format!(
-            "batch #{batch_id} is red with a build failure that names no test: checking the base for the same before blaming anyone"
-        ));
         let r = self.verify(
             def,
             failed,

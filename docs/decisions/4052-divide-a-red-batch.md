@@ -9,8 +9,11 @@ fix-forward, nobody is sent back on suspicion. This replaces that part of decisi
   is rerun (`rerun-failed`), then it divides again. N suspects need about log2(N) levels.
 - A task goes back when it is red alone, with that run's evidence. A lone suspect of a larger
   batch is tested alone first.
-- "The base is not red for the same tests" is the triage's run at the base (#3568). A lone task
-  gets no further base run.
+- Before a lone task is sent back the base has been read: by the triage (#3568), by the floor's
+  build, or else by a run of the red suites on the base alone. Red there, or no result: nobody is
+  blamed.
+- A half skips the search, not what holds a batch before anyone is blamed: CI that could not
+  verify, and a build failure of the machine's.
 - Halves of one first batch run one at a time. Side by side, two changes that break the build only
   together could each pass on a tree without the other and both land.
 - A test red in two halves is not read as the base's own (#3569): halves of one batch are related.
