@@ -125,7 +125,10 @@ fn tests_that_start_together_share_no_directory_outside_the_tree() {
                 })
             })
             .collect();
-        threads.into_iter().flat_map(|t| t.join().unwrap()).collect()
+        threads
+            .into_iter()
+            .flat_map(|t| t.join().unwrap())
+            .collect()
     });
     let names: std::collections::BTreeSet<_> = made.iter().collect();
     assert_eq!(names.len(), made.len());
@@ -137,14 +140,13 @@ fn a_verified_batch_that_did_not_run_the_red_script_keeps_the_hold() {
     let w = held_world(&says);
     assert_eq!(red_of(&w.d), named(&["s1336"]));
     // The ledger keeps how it failed and whose it is.
-    let entry = w
-        .d
-        .store
-        .ledger()
-        .unwrap()
-        .into_iter()
-        .find(|e| e.suite == "integration" && e.test == "s1336")
-        .expect("the red is in the known-red record");
+    let entry =
+        w.d.store
+            .ledger()
+            .unwrap()
+            .into_iter()
+            .find(|e| e.suite == "integration" && e.test == "s1336")
+            .expect("the red is in the known-red record");
     assert_eq!(entry.project, "scratch");
     assert!(!entry.first_error.is_empty());
 
@@ -165,7 +167,9 @@ fn a_run_that_passes_the_red_script_lifts_the_hold() {
     // One of the two proved: the other is still held.
     says.set("batch", "1..1\nok 1 - s1336\n");
     land(&w, "fixes one", &[("fix.one", "1")]);
-    wait_for("one name to be left", 300, || red_of(&w.d) == named(&["s2"]));
+    wait_for("one name to be left", 300, || {
+        red_of(&w.d) == named(&["s2"])
+    });
 
     says.set("batch", "1..1\nok 1 - s2\n");
     land(&w, "fixes the other", &[("fix.two", "1")]);

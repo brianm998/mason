@@ -112,8 +112,7 @@ fn diagnoses_are_on_by_default_and_off_in_a_test_project_that_does_not_ask() {
     let s = Scratch::new("true", json!({"steps": {}}));
     let on = |extra: &str, drop_line: bool| {
         s.write_project("scratch", "true", extra);
-        let mut text =
-            std::fs::read_to_string(s.config_dir.join("projects/scratch.toml")).unwrap();
+        let mut text = std::fs::read_to_string(s.config_dir.join("projects/scratch.toml")).unwrap();
         if drop_line {
             text = text.replace("diagnose = false\n", "");
             assert!(!text.contains("diagnose ="), "{text}");
@@ -124,7 +123,10 @@ fn diagnoses_are_on_by_default_and_off_in_a_test_project_that_does_not_ask() {
     };
     assert!(on("", true), "the product's default");
     assert!(!on("", false));
-    assert!(!on("diagnose_model = \"opus\"\n[proposals]\nagent_normal = \"proposed\"", false));
+    assert!(!on(
+        "diagnose_model = \"opus\"\n[proposals]\nagent_normal = \"proposed\"",
+        false
+    ));
     assert!(on("auto_retry = false\ndiagnose = true", false));
 }
 
@@ -327,7 +329,11 @@ fn an_owner_rejection_is_a_card_and_nothing_is_applied() {
 fn a_task_with_an_auto_retry_pending_has_a_waiting_row_and_is_not_undiagnosed() {
     use std::os::unix::fs::PermissionsExt;
     let s = Scratch::new("test -f hello.txt", happy_script());
-    s.write_project("scratch", "test -f hello.txt", "auto_retry = true\ndiagnose = true");
+    s.write_project(
+        "scratch",
+        "test -f hello.txt",
+        "auto_retry = true\ndiagnose = true",
+    );
     let hook = s.origin.join("hooks/pre-receive");
     std::fs::create_dir_all(hook.parent().unwrap()).unwrap();
     std::fs::write(
@@ -530,12 +536,10 @@ fn a_session_that_ends_with_no_verdict_leaves_a_brief_that_mason_task_brief_prin
         log_tail(&s)
     );
     assert_eq!(s.task_json(0)["recovery"]["state"], "waiting");
-    let r = try_wait("the pause alert", 60, 50, || {
-        match look(&s, &["alerts"]) {
-            Ok(a) if a.contains("needs_you") && a.contains("ended without a verdict") => Poll::Done,
-            Ok(_) => Poll::Pending,
-            Err(e) => Poll::Never(e),
-        }
+    let r = try_wait("the pause alert", 60, 50, || match look(&s, &["alerts"]) {
+        Ok(a) if a.contains("needs_you") && a.contains("ended without a verdict") => Poll::Done,
+        Ok(_) => Poll::Pending,
+        Err(e) => Poll::Never(e),
     });
     assert!(r.is_ok(), "{}\n{}", r.unwrap_err(), log_tail(&s));
 }

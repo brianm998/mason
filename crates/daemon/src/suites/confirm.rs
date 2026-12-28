@@ -208,8 +208,7 @@ pub(crate) fn run_slice(
         .ok_or_else(|| format!("the definition has no suite `{suite}`"))?;
     let s = slice_suite(whole, names, macos, limit);
     // The pool the debts share keeps the size a debt payment gives it; a slice takes one unit.
-    let units =
-        crate::remote::remote_cfg(d, &p.id).map_or(DEFAULT_DEBT_UNITS, |r| r.debt_units);
+    let units = crate::remote::remote_cfg(d, &p.id).map_or(DEFAULT_DEBT_UNITS, |r| r.debt_units);
     let at = AtTip {
         tip,
         dir,
@@ -217,8 +216,21 @@ pub(crate) fn run_slice(
         what: "debt running a slice of the rolling full test",
         units,
     };
-    at_tip(d, pid, &s.clone(), &at, |who, lock, wt, tree, logs| {
-        match run_suite(who, &p.path, lock, &def, &s, wt, tree, &mut |_| {}) {
+    at_tip(
+        d,
+        pid,
+        &s.clone(),
+        &at,
+        |who, lock, wt, tree, logs| match run_suite(
+            who,
+            &p.path,
+            lock,
+            &def,
+            &s,
+            wt,
+            tree,
+            &mut |_| {},
+        ) {
             SuiteRun::Product {
                 failing, feedback, ..
             } => {
@@ -242,8 +254,8 @@ pub(crate) fn run_slice(
             }),
             SuiteRun::Network { line, .. } => Err(line),
             SuiteRun::Gone => Err("stopped".into()),
-        }
-    })
+        },
+    )
 }
 
 /// `whole` cut down to the tests `names`: one GitHub runner of the system their rows name, whatever

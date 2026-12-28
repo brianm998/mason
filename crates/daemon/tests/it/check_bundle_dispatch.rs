@@ -97,7 +97,12 @@ fn each_bundle_member_gets_its_own_result_and_evidence() {
     let w = work.path();
     let b = the_bundle(&[
         qc(w, "fmt", "echo fmt-out", 5),
-        qc(w, "guards", "echo guards-out; echo no-newline-at-end | tr -d '\\n'", 5),
+        qc(
+            w,
+            "guards",
+            "echo guards-out; echo no-newline-at-end | tr -d '\\n'",
+            5,
+        ),
     ]);
     let out = run_hosted(&d, base(w, "tree-b", false), &b, None, &grant());
     for (n, r) in &out {
@@ -105,7 +110,10 @@ fn each_bundle_member_gets_its_own_result_and_evidence() {
         assert!(o.passed, "{n}");
         // The member's log, by its id, holds its own output and not the neighbour's.
         let log = std::fs::read_to_string(w.join("logs").join(format!("{}.log", o.id))).unwrap();
-        assert!(log.contains(&format!("{n}-out")) || n == "guards", "{n}: {log}");
+        assert!(
+            log.contains(&format!("{n}-out")) || n == "guards",
+            "{n}: {log}"
+        );
         let other = if n == "fmt" { "guards-out" } else { "fmt-out" };
         assert!(!log.contains(other), "{n}: {log}");
         assert_eq!(o.full, log);
@@ -195,6 +203,8 @@ fn a_takeover_reattaches_to_a_bundled_check() {
     assert_eq!(lines(&w.join("ran-guards")), 1);
     // Another tree runs afresh.
     let third = run_hosted(&d, base(w, "tree-f", true), &b, None, &grant());
-    assert!(third.iter().all(|(_, r)| r.as_ref().unwrap().reused.is_none()));
+    assert!(third
+        .iter()
+        .all(|(_, r)| r.as_ref().unwrap().reused.is_none()));
     assert_eq!(lines(&w.join("ran-fmt")), 2);
 }

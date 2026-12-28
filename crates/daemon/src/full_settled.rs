@@ -678,9 +678,7 @@ fn rerun_unowed(
     let wanted: Vec<(String, String)> = unowed
         .iter()
         .filter(|x| !look.held(&x.name))
-        .filter(|x| {
-            crate::full_causes::task_of_name(d, &look.project, &open, &x.name).is_none()
-        })
+        .filter(|x| crate::full_causes::task_of_name(d, &look.project, &open, &x.name).is_none())
         .filter_map(|x| {
             let jobs = std::slice::from_ref(&x.job);
             let suite = crate::full_causes::suite_of(d, pid, x.script, jobs)?;
@@ -695,14 +693,7 @@ fn rerun_unowed(
 
 /// Enter a test of a landed fix into the known-red ledger when it holds none, so the ledger's
 /// rerun runs it once on the tip. Returns whether it did.
-fn enter(
-    look: &Look<'_>,
-    pid: ProjectId,
-    x: &Failure,
-    task: u64,
-    commit: &str,
-    now: u64,
-) -> bool {
+fn enter(look: &Look<'_>, pid: ProjectId, x: &Failure, task: u64, commit: &str, now: u64) -> bool {
     // Read again: one may have been entered since the look began.
     let Ok(ledger) = look.d.store.ledger() else {
         return false;

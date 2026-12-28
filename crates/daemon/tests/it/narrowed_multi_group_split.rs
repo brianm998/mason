@@ -5,7 +5,9 @@
 //! hour on one GitHub runner: `.mason/mason.toml` kept several groups on one runner. Built on the
 //! repository's own definition and the same calls the test step makes; no duration is asserted.
 
-use mason_daemon::remote::{jobs_of, run_json, shard_command, spec_for, split_for_grant, units_for};
+use mason_daemon::remote::{
+    jobs_of, run_json, shard_command, spec_for, split_for_grant, units_for,
+};
 use mason_daemon::scope::Narrow;
 use mason_daemon::suites::dev_shard_for;
 use std::time::Duration;
@@ -30,7 +32,9 @@ fn fill(c: String) -> String {
 fn pick_17928() -> Narrow {
     let mut g = vec!["-p mason-daemon".to_string()];
     for i in 0..16 {
-        g.push(format!("-p mason-scheduler --test t{i} -- sched{i}:: other{i}::"));
+        g.push(format!(
+            "-p mason-scheduler --test t{i} -- sched{i}:: other{i}::"
+        ));
     }
     Narrow::Targets(g)
 }
@@ -68,9 +72,7 @@ fn a_pick_of_several_groups_writes_run_json_with_the_suites_shards_and_one_call_
         "ubuntu-latest",
         "",
     );
-    let spec = split_for_grant(spec, s.shards, sc, None, true, |k| {
-        vec![vec![]; k as usize]
-    });
+    let spec = split_for_grant(spec, s.shards, sc, None, true, |k| vec![vec![]; k as usize]);
     let json: serde_json::Value = serde_json::from_str(&run_json(&spec)).unwrap();
     assert_eq!(json["shards"].as_u64(), Some(u64::from(s.shards)));
     assert!(json["shards"].as_u64().unwrap() > 1);
@@ -111,5 +113,8 @@ fn a_pick_of_filtered_groups_only_or_one_filtered_group_stays_on_one_runner() {
         "-p mason-core --lib -- b::".into(),
     ]);
     assert!(dev_shard_for(&base, &mixed).is_some());
-    assert_eq!(jobs_of(Some(&narrowed(&mixed)), &narrowed(&mixed).command), base.shards);
+    assert_eq!(
+        jobs_of(Some(&narrowed(&mixed)), &narrowed(&mixed).command),
+        base.shards
+    );
 }

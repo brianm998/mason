@@ -70,7 +70,10 @@ fn provider_models_view_names_provider_file_and_project_override_sources() {
     assert_eq!(light.source, "built-in");
     assert_eq!(light.overrides.len(), 1);
     assert_eq!(
-        (light.overrides[0].project.as_str(), light.overrides[0].model.as_str()),
+        (
+            light.overrides[0].project.as_str(),
+            light.overrides[0].model.as_str()
+        ),
         ("star", "sonnet")
     );
 }

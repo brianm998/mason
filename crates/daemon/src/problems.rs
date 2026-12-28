@@ -226,7 +226,12 @@ fn mason_filed(a: &Value) -> bool {
             .into_iter()
             .flatten()
             .filter(|o| o["label"].as_str() == chosen)
-            .flat_map(|o| o["actions"].as_array().cloned().unwrap_or_else(|| vec![o.clone()]))
+            .flat_map(|o| {
+                o["actions"]
+                    .as_array()
+                    .cloned()
+                    .unwrap_or_else(|| vec![o.clone()])
+            })
             .any(|x| x["action"] == "fix" || x["action"] == "file_task")
 }
 
@@ -248,7 +253,13 @@ pub fn base_work(d: &Daemon, w: &World, project: &str, key: &str) -> BaseWork {
     }
     let saved = crate::ci_watch::load(d, project);
     // The watch's list outlives a red: only what has not ended is this one's.
-    for t in saved.state.filed.iter().filter_map(|f| f.task).filter(unlanded) {
+    for t in saved
+        .state
+        .filed
+        .iter()
+        .filter_map(|f| f.task)
+        .filter(unlanded)
+    {
         found.insert(t, true);
     }
     for t in crate::ci_schedule::red_run_fixes(d, project) {
@@ -265,7 +276,12 @@ pub fn base_work(d: &Daemon, w: &World, project: &str, key: &str) -> BaseWork {
             continue;
         }
         let by_mason = mason_filed(&a);
-        for t in a["fixed"].as_array().into_iter().flatten().filter_map(Value::as_u64) {
+        for t in a["fixed"]
+            .as_array()
+            .into_iter()
+            .flatten()
+            .filter_map(Value::as_u64)
+        {
             if k == key || unlanded(&t) {
                 found.entry(t).or_insert(by_mason);
             }

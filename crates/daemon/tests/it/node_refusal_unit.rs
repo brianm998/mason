@@ -123,7 +123,9 @@ fn a_check_the_node_refused_keeps_its_place_in_the_github_line() {
         r.d.broker.waiting_for("gha") == 2
     });
     drop(r.gha.take());
-    wait_for("the unit granted", 60, || r.d.broker.waiting_for("gha") == 1);
+    wait_for("the unit granted", 60, || {
+        r.d.broker.waiting_for("gha") == 1
+    });
     assert!(rx.try_recv().is_err(), "the check was ahead of it");
     assert_eq!(r.d.broker.used("gha"), 1);
     r.stop.store(true, Ordering::SeqCst);

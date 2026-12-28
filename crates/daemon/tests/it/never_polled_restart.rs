@@ -14,7 +14,8 @@ fn testing() -> (Scratch, Arc<Daemon>, TaskId, tempfile::TempDir) {
     let gate = tempfile::tempdir().unwrap();
     let cmd = format!(
         "while [ ! -f {} ] && kill -0 {owner} 2>/dev/null; do sleep 0.05; done; test -f hello.txt",
-        gate.path().join("go").display(), owner = std::process::id()
+        gate.path().join("go").display(),
+        owner = std::process::id()
     );
     let s = Scratch::new(&cmd, happy_script());
     let d = s.start();
@@ -103,9 +104,11 @@ fn a_second_never_polled_run_in_one_attempt_raises_stuck_host() {
         silent_hosts: vec![(t.0, 3 * 3_600_000)],
         ..Default::default()
     };
-    assert!(mason_core::health::judge(&x, &mason_core::health::Limits::default())
-        .iter()
-        .any(|f| f.key == format!("stuck:host:{}", t.0)));
+    assert!(
+        mason_core::health::judge(&x, &mason_core::health::Limits::default())
+            .iter()
+            .any(|f| f.key == format!("stuck:host:{}", t.0))
+    );
 }
 
 #[test]
@@ -125,7 +128,10 @@ fn a_never_polled_restart_is_automatic() {
             _ => None,
         })
         .collect();
-    assert!(!retried.is_empty() && retried.iter().all(|a| *a), "{retried:?}");
+    assert!(
+        !retried.is_empty() && retried.iter().all(|a| *a),
+        "{retried:?}"
+    );
     assert!(!d.task_dir(t).join("owner-notes").exists());
     assert!(d
         .store

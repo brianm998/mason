@@ -26,7 +26,10 @@ fn attempt(store: &Store, tree: &str, id: &str) -> (Vec<String>, Vec<String>) {
         None,
         "cargo test",
         Duration::from_secs(60),
-        &[(SKIP_TESTS_ENV.to_string(), skip_env_value("github", &credited))],
+        &[(
+            SKIP_TESTS_ENV.to_string(),
+            skip_env_value("github", &credited),
+        )],
         "ubuntu-latest",
         "",
     );
@@ -63,7 +66,10 @@ fn the_second_run_on_a_tree_receives_the_first_runs_passed_names_as_its_skip_lis
     let (skip2, ran2) = attempt(&store, "tree-1", "r2");
     let first: BTreeSet<_> = ran1.iter().collect();
     let second: BTreeSet<_> = skip2.iter().collect();
-    assert_eq!(second, first, "the skip list is exactly what the first run passed");
+    assert_eq!(
+        second, first,
+        "the skip list is exactly what the first run passed"
+    );
     assert!(ran2.is_empty(), "nothing is left to run");
     // A new commit is a new tree: nothing is credited to it.
     let (skip3, ran3) = attempt(&store, "tree-2", "r3");

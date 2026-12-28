@@ -81,7 +81,9 @@ fn row_priority_follows_a_priority_change() {
                 .uri(format!("/tasks/{}/priority", t.0))
                 .header("content-type", "application/json")
                 .header("x-mason-as", owner)
-                .body(axum::body::Body::from(json!({"priority": "urgent"}).to_string()))
+                .body(axum::body::Body::from(
+                    json!({"priority": "urgent"}).to_string(),
+                ))
                 .unwrap();
             mason_daemon::http::api_router(d2)
                 .oneshot(req)

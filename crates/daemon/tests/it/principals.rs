@@ -383,7 +383,10 @@ fn a_device_revoked_before_its_first_message_is_disconnected() {
     let (port, first, second) = lan_served(&d);
     let mut told = Client::connect_as_device(port, Encoding::Json, "first-token").unwrap();
     revoke(port, first);
-    assert!(told.hello(0, true).is_err(), "a revoked device was welcomed");
+    assert!(
+        told.hello(0, true).is_err(),
+        "a revoked device was welcomed"
+    );
     // The row alone decides too, with nothing announced.
     let mut silent = Client::connect_as_device(port, Encoding::Json, "second-token").unwrap();
     assert!(d.store.revoke_device(second, 2).unwrap());

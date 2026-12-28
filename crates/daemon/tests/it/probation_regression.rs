@@ -88,10 +88,7 @@ fn fix_merged(w: &W, file: &str) -> String {
     sh(&tree, &["commit", "-q", "-m", "the fix"]);
     sh(&tree, &["checkout", "-q", "--detach", "origin/main"]);
     let subject = format!("Merge branch '{branch}'");
-    sh(
-        &tree,
-        &["merge", "-q", "--no-ff", "-m", &subject, &branch],
-    );
+    sh(&tree, &["merge", "-q", "--no-ff", "-m", &subject, &branch]);
     sh(&tree, &["push", "-q", "origin", "HEAD:main"]);
     let merge = git::rev_parse(&tree, "HEAD").unwrap();
     sh(repo, &["worktree", "remove", "--force", at]);
@@ -186,7 +183,10 @@ fn it_files_one_task_naming_the_fix_that_did_not_hold() {
     let task = &tasks[0];
     assert_eq!(
         task.title,
-        format!("known_red fails on {} after the fix in #{FIX}", &merge[..10])
+        format!(
+            "known_red fails on {} after the fix in #{FIX}",
+            &merge[..10]
+        )
     );
     assert!(
         task.body.contains(&merge) && task.body.contains("did not hold"),

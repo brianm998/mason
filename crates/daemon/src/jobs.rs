@@ -1269,9 +1269,10 @@ fn wait_while_held(c: &Ctx) -> Result<(), ()> {
         // Out of the queue, and its queue wait ended, before the hold is shown.
         crate::landing::take(&c.d, c.project_id, c.task);
         let on = h.text();
-        let shown = c.d.world().ok().is_some_and(|w| {
-            w.waits.get(&c.task).is_some_and(|x| x.on == on)
-        });
+        let shown =
+            c.d.world()
+                .ok()
+                .is_some_and(|w| w.waits.get(&c.task).is_some_and(|x| x.on == on));
         if !shown
             && !c.emit(EventKind::WaitStarted {
                 task: c.task,
@@ -2197,7 +2198,8 @@ pub(crate) fn wait_out_environment<T>(
 /// Whether an error of [`wait_out_environment`] says the wait was cut short or ran out (the
 /// environment never answered), not that the step itself failed.
 pub(crate) fn environment_wait_ended(why: &str) -> bool {
-    why.ends_with(": the step was superseded while waiting") || why.contains(": still failing after ")
+    why.ends_with(": the step was superseded while waiting")
+        || why.contains(": still failing after ")
 }
 
 /// How often a queued check looks for a fix that reached the base.
@@ -2415,7 +2417,12 @@ fn put_back(def: &Definition, wt: &Path, head: &str, branch: Option<&str>) {
         steps.join("`, `"),
         wt.display(),
         commits.trim().replace('\n', "; "),
-        files.iter().take(10).copied().collect::<Vec<_>>().join("; "),
+        files
+            .iter()
+            .take(10)
+            .copied()
+            .collect::<Vec<_>>()
+            .join("; "),
     );
     // A setup that switched branches is switched back first, so the reset moves no other one.
     let back = if git::run(wt, &["symbolic-ref", "-q", "HEAD"])
@@ -3095,10 +3102,7 @@ struct BundleState {
     tried: bool,
     got: std::collections::BTreeMap<
         String,
-        (
-            String,
-            Result<crate::hostedcheck::CheckOutcome, String>,
-        ),
+        (String, Result<crate::hostedcheck::CheckOutcome, String>),
     >,
 }
 
@@ -3725,7 +3729,8 @@ impl TestChecks {
                 .collect()
         };
         let lint_n = lint_pos.iter().flatten().count();
-        let bundle_state: std::sync::Mutex<BundleState> = std::sync::Mutex::new(BundleState::default());
+        let bundle_state: std::sync::Mutex<BundleState> =
+            std::sync::Mutex::new(BundleState::default());
         // One pass over the suites a part owns: all of them, or the cargo side or the exit side
         // when `run_check` runs the two at the same time (#1609).
         let part = |which: Which,
@@ -4093,7 +4098,7 @@ impl TestChecks {
                                 .map(|n| shell_word(n))
                                 .collect::<Vec<_>>()
                                 .join(" ");
-                            let (pk, f) = grouped(pk, &suite, &dc);
+                            let (mut pk, f) = grouped(pk, &suite, &dc);
                             if let Some(f) = &f {
                                 left_some = true;
                                 narrowed.push(format!("{name}: {}", f.note()));
@@ -4101,16 +4106,35 @@ impl TestChecks {
                             // Nothing of the change's pick is left: the reds run by name.
                             if f.is_some_and(|f| f.nothing()) {
                                 suite.command = t.replace("{tests}", &tests);
+                                auto_narrowed = true;
                             } else {
-                                suite.command = both_commands(
-                                    &t.replace("{tests}", &tests),
-                                    &crate::scope::expand(&dc, &pk, false),
-                                );
-                                if let Some(db) = &suite.dev_build {
-                                    suite.build = Some(crate::scope::expand(db, &pk, true));
+                                let by_name = t.replace("{tests}", &tests);
+                                // The two runs are one command, and one argument.
+                                let fit = crate::suites::fit_narrow(&mut pk, |n| {
+                                    let dev = crate::scope::expand(&dc, n, false);
+                                    both_commands(&by_name, &dev)
+                                        .len()
+                                        .max(crate::suites::narrowed_len(&suite, n))
+                                });
+                                match fit {
+                                    Ok(widened) => {
+                                        narrowed
+                                            .extend(crate::suites::widened_note(&name, &widened));
+                                        suite.command = both_commands(
+                                            &by_name,
+                                            &crate::scope::expand(&dc, &pk, false),
+                                        );
+                                        if let Some(db) = &suite.dev_build {
+                                            suite.build = Some(crate::scope::expand(db, &pk, true));
+                                        }
+                                        auto_narrowed = true;
+                                    }
+                                    Err(len) => lines.push(format!(
+                                        "{name}: runs whole because {}",
+                                        crate::suites::too_long_why(len)
+                                    )),
                                 }
                             }
-                            auto_narrowed = true;
                         } else if from_green.is_some()
                             && kept.as_deref().is_some_and(|k| k.is_empty())
                         {
@@ -4131,6 +4155,7 @@ impl TestChecks {
                     }
                 } else if !scope.is_empty() {
                     let mut groups_said: Option<crate::group_run::Filtered> = None;
+                    let mut widened: Vec<String> = vec![];
                     let mut narrow = |scope: &CheckScope,
                                       tests_mode: bool|
                      -> Result<crate::scope::Narrow, String> {
@@ -4217,8 +4242,17 @@ impl TestChecks {
                         scope.changed || !scope.packages.is_empty(),
                         suite.dev_command.clone(),
                     ) {
-                        match narrow(scope, crate::scope::wants_tests(&dc)) {
+                        let picked =
+                            narrow(scope, crate::scope::wants_tests(&dc)).and_then(|mut n| {
+                                widened = crate::suites::fit_narrow(&mut n, |n| {
+                                    crate::suites::narrowed_len(&suite, n)
+                                })
+                                .map_err(crate::suites::too_long_why)?;
+                                Ok(n)
+                            });
+                        match picked {
                             Ok(n) => {
+                                narrowed.extend(crate::suites::widened_note(&name, &widened));
                                 if let Some(f) = &groups_said {
                                     left_some = true;
                                     narrowed.push(format!("{name}: {}", f.note()));
@@ -4572,8 +4606,10 @@ impl TestChecks {
                     let mut st = bundle_state.lock().unwrap_or_else(|e| e.into_inner());
                     if !st.tried {
                         st.tried = true;
-                        let mut members: Vec<(crate::checkbundle::QuickCheck, mason_testing::Suite)> =
-                            vec![];
+                        let mut members: Vec<(
+                            crate::checkbundle::QuickCheck,
+                            mason_testing::Suite,
+                        )> = vec![];
                         for (j, s2) in sels.iter().enumerate() {
                             if lint_pos.get(j).copied().flatten().is_none() {
                                 continue;
@@ -4628,7 +4664,11 @@ impl TestChecks {
                             };
                             let bspec = make();
                             {
-                                let live = if self.slots.beside { "alt-bundle" } else { "bundle" };
+                                let live = if self.slots.beside {
+                                    "alt-bundle"
+                                } else {
+                                    "bundle"
+                                };
                                 let ids = crate::hostedcheck::cancel_superseded(
                                     &self.slots.d,
                                     self.task,
@@ -4656,7 +4696,11 @@ impl TestChecks {
                                     ..PartOut::default()
                                 };
                             };
-                            let bspec = if self.merges() == merges { bspec } else { make() };
+                            let bspec = if self.merges() == merges {
+                                bspec
+                            } else {
+                                make()
+                            };
                             self.phase(mason_core::checks::CheckPhase::Running);
                             let pr = self.check_progress(
                                 &format!(
@@ -4683,7 +4727,9 @@ impl TestChecks {
                             drop(grant);
                             self.calls
                                 .add_used("bundle", began.elapsed().as_millis() as u64);
-                            for (member, r) in crate::checkbundle::member_outcomes(&b, &self.log_dir, &res) {
+                            for (member, r) in
+                                crate::checkbundle::member_outcomes(&b, &self.log_dir, &res)
+                            {
                                 if let Some(c) = b.checks.iter().find(|c| c.suite == member) {
                                     st.got.insert(member, (c.cmd.clone(), r));
                                 }
@@ -4727,8 +4773,12 @@ impl TestChecks {
                     self.phase(mason_core::checks::CheckPhase::Waiting);
                     let merges = self.merges();
                     let swapped = self.queued(|| {
-                        self.slots
-                            .swap_for(want, &rspec.id_prefix, &uses, self.estimate(&name, "run"))
+                        self.slots.swap_for(
+                            want,
+                            &rspec.id_prefix,
+                            &uses,
+                            self.estimate(&name, "run"),
+                        )
                     });
                     let Ok(lease) = swapped else {
                         return PartOut {
@@ -4754,7 +4804,8 @@ impl TestChecks {
                     self.phase(mason_core::checks::CheckPhase::Running);
                     let usual = self.estimate(&name, "run").unwrap_or(0);
                     self.edit_check(|c, _| c.usual_ms = usual);
-                    let pr = self.check_progress(&format!("check {name}"), Some(suite.clone()), gen);
+                    let pr =
+                        self.check_progress(&format!("check {name}"), Some(suite.clone()), gen);
                     let grant = grant_of(lease);
                     let res = self.remote_credited(&rspec, || {
                         crate::hostedcheck::run_with(&self.slots.d, &rspec, pr.as_ref(), &grant)
@@ -4897,9 +4948,12 @@ impl TestChecks {
                 // tree (decision 2890). A local run, a diagnostic one and one that did not finish
                 // record nothing.
                 if let (false, Ok(o)) = (diag, &res) {
-                    if o.stopped.is_none() && o.reused.is_none() && o.phase.as_deref() != Some("build")
+                    if o.stopped.is_none()
+                        && o.reused.is_none()
+                        && o.phase.as_deref() != Some("build")
                     {
-                        let host = if crate::hostedcheck::pool_units(&self.slots.d, &rspec).is_some()
+                        let host = if crate::hostedcheck::pool_units(&self.slots.d, &rspec)
+                            .is_some()
                         {
                             crate::placetimes::GITHUB
                         } else if crate::hostedcheck::node_units(&self.slots.d, &rspec).is_some() {
@@ -7125,7 +7179,8 @@ fn change_validator(
                                     );
                                 }
                                 crate::trustreview::Judged::Refused(text) => {
-                                    let _ = std::fs::write(w.note_file.with_extension("review"), &text);
+                                    let _ =
+                                        std::fs::write(w.note_file.with_extension("review"), &text);
                                     objection = Some(text);
                                 }
                                 crate::trustreview::Judged::Unavailable(_) => {}
@@ -7312,7 +7367,11 @@ struct WeakeningCheck {
 /// Asked with the submitted change, its findings and the head: the reviewer's verdict. On an
 /// approval it has already recorded the waiver.
 type WeakReview = Arc<
-    dyn Fn(&crate::selfguard::Change, &[crate::protect::Finding], &str) -> crate::trustreview::Judged
+    dyn Fn(
+            &crate::selfguard::Change,
+            &[crate::protect::Finding],
+            &str,
+        ) -> crate::trustreview::Judged
         + Send
         + Sync,
 >;
@@ -10972,7 +11031,8 @@ fn run_command_on(
         .as_ref()
         .map_or(c.live().test_timeout, |a| a.value);
     // Held until the command ends; opened again when a restarted daemon collects it.
-    let egress = crate::sandboxing::command_egress(&c.d, &c.project, Some(c.task.0), &id, &c.task_dir());
+    let egress =
+        crate::sandboxing::command_egress(&c.d, &c.project, Some(c.task.0), &id, &c.task_dir());
     if !dir.join("host.kv").exists() {
         let _ = std::fs::remove_file(result_file(c));
         let _ = std::fs::remove_file(progress_file(c));
@@ -12569,7 +12629,10 @@ mod tests {
                 false
             )));
         }
-        assert!(!environmental(&e("fatal: failed to read .git/config", false)));
+        assert!(!environmental(&e(
+            "fatal: failed to read .git/config",
+            false
+        )));
         assert!(!environmental(&e("fatal: not a git repository", false)));
         assert!(!environmental(&e(
             "error: pathspec 'x' did not match",

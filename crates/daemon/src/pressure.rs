@@ -107,12 +107,7 @@ pub fn spend_window(
 /// this cycle, the seconds to the next cycle, and, at the cycle's average rate so far, the
 /// seconds until the amount is gone. A credits account reports spend, not utilization, so this
 /// gives `balanced` and the threshold modes the same pressure figures a plan's windows give.
-pub fn credit_window(
-    now: u64,
-    cycle_day: u8,
-    amount: f64,
-    spent: f64,
-) -> crate::proxy::WindowLoad {
+pub fn credit_window(now: u64, cycle_day: u8, amount: f64, spent: f64) -> crate::proxy::WindowLoad {
     let start = crate::usage::cycle_start(now, cycle_day);
     let next = crate::usage::next_cycle(now, cycle_day);
     let used = if amount > 0.0 {
@@ -254,7 +249,10 @@ mod tests {
         assert!((w.used - 0.2).abs() < 1e-9);
         assert_eq!(w.runs_out_in, Some(40 * DAY));
         assert_eq!(w.resets_in, Some(crate::usage::next_cycle(now, 1) - now));
-        assert_eq!(w.length_secs, Some(crate::usage::next_cycle(now, 1) - start));
+        assert_eq!(
+            w.length_secs,
+            Some(crate::usage::next_cycle(now, 1) - start)
+        );
         // The amount outlasts the cycle: no pressure.
         assert!(!w.pressures());
         // $80 in 10 days: gone in 2.5 days, before the cycle ends.
