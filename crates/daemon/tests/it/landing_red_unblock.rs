@@ -71,10 +71,6 @@ impl Held {
              fi\n\
              echo 'not ok 1 - alpha'; exit 1\n\
              fi\n\
-             if [ -e '{d}/holdgood' ] && [ -e y/good.txt ]; then\n\
-             touch '{d}/goodheld'\n\
-             while [ ! -e '{d}/go' ] && kill -0 {owner} 2>/dev/null; do sleep 0.2; done\n\
-             fi\n\
              echo 'ok 1 - alpha'\n",
             d = dir.display(),
             owner = std::process::id()
@@ -160,130 +156,185 @@ fn a_red_batch_does_not_hold_the_next_batch() {
     assert!(!h.w.on_main("x/bad.red"));
 }
 
+/// A batch whose own run is red at once and whose rerun hangs, so the hunt ends at its cap with
+/// every member a suspect. `release` lets the later runs over the bad task be red; while the
+/// file `hold` exists a green run waits for `release` too.
+struct Stuck {
+    w: W,
+    dir: PathBuf,
+    ids: Vec<TaskId>,
+    bad: TaskId,
+}
+
+impl Stuck {
+    /// One task per name, in that order; the one named `bad` makes `alpha` red.
+    fn new(names: &[&str]) -> Stuck {
+        let dir = tempfile::tempdir().unwrap().keep();
+        let alpha = format!(
+            "wait_release() {{ while [ ! -e '{d}/release' ] && kill -0 {owner} 2>/dev/null; \
+             do sleep 0.2; done; }}\n\
+             if [ -e x/bad.red ]; then\n\
+             if [ -e '{d}/seen' ]; then wait_release; fi\n\
+             touch '{d}/seen'\n\
+             echo '1..1'; echo 'not ok 1 - alpha'; exit 1\n\
+             fi\n\
+             if [ -e '{d}/hold' ]; then touch '{d}/held'; wait_release; fi\n\
+             echo '1..1'\necho 'ok 1 - alpha'\n",
+            d = dir.display(),
+            owner = std::process::id()
+        );
+        let toml = TOML
+            .replace("max_size = 2", &format!("max_size = {}", names.len()))
+            .replace(r#""blame-by-impact", "bisect""#, "");
+        let w = world(
+            &toml,
+            &[
+                (".mason/mason.toml", DEFINITION),
+                ("alpha.sh", &alpha),
+                ("beta.sh", "echo '1..1'\necho 'ok 1 - beta'\n"),
+            ],
+        );
+        let ids: Vec<TaskId> = names
+            .iter()
+            .map(|n| {
+                let file = match *n {
+                    "bad" => "x/bad.red".to_string(),
+                    n => format!("x/{n}.txt"),
+                };
+                w.task(n, &[(&file, "1")])
+            })
+            .collect();
+        let bad = ids[names.iter().position(|n| *n == "bad").unwrap()];
+        let seen = dir.join("seen");
+        wait_for("the batch to go red", 240, || seen.exists());
+        Stuck { w, dir, ids, bad }
+    }
+
+    fn touch(&self, name: &str) {
+        std::fs::write(self.dir.join(name), "").unwrap();
+    }
+
+    fn first(&self) -> mason_store::BatchRow {
+        let rows = self.w.d.store.batches(Some("scratch"), 20).unwrap();
+        rows.into_iter().min_by_key(|b| b.id).unwrap()
+    }
+
+    /// Past the default cap of 30 minutes, and on until the red batch has ended.
+    fn cap(&self) {
+        self.w
+            .d
+            .landing()
+            .advance_cause_clock(Duration::from_secs(3600));
+        wait_for_reporting(
+            "the red batch to end at its cap",
+            240,
+            || self.first().finished_at.is_some(),
+            || report(&self.w, &self.ids),
+        );
+    }
+
+    fn good(&self) -> Vec<TaskId> {
+        self.ids
+            .iter()
+            .copied()
+            .filter(|t| *t != self.bad)
+            .collect()
+    }
+}
+
+/// Every batch row and each of `tasks`, for a failure message.
+fn report(w: &W, tasks: &[TaskId]) -> String {
+    let mut out = String::new();
+    for b in w.d.store.batches(Some("scratch"), 20).unwrap() {
+        out.push_str(&format!(
+            "batch {} {:?} {:?}: {}\n",
+            b.id, b.phase, b.tasks, b.note
+        ));
+    }
+    for t in tasks {
+        out.push_str(&describe_task(&w.d, *t));
+        out.push('\n');
+    }
+    out
+}
+
+fn settled(w: &W, bad: TaskId, good: &[TaskId]) {
+    wait_for_reporting(
+        "the culprit back and the others landed",
+        240,
+        || w.sent_back(bad).is_some() && good.iter().all(|t| w.landed(*t)),
+        || report(w, good),
+    );
+    assert!(good.iter().all(|t| w.sent_back(*t).is_none()));
+    // Red alone, on its own half's run.
+    let why = w.sent_back(bad).unwrap();
+    assert!(why.contains("alpha") && why.contains("red alone"), "{why}");
+    assert!(!w.on_main("x/bad.red"));
+}
+
 #[test]
 fn the_cause_cap_divides_the_suspects_and_sends_nobody_back() {
-    let h = Held::new();
-    let first = h.red().id;
-    // Past the default cap of 30 minutes. The hunt is never released.
-    h.w.d
-        .landing()
-        .advance_cause_clock(Duration::from_secs(3600));
-    wait_for_reporting(
-        "the halves to settle",
-        240,
-        || h.w.sent_back(h.bad).is_some() && h.w.landed(h.good),
-        || h.report(&[h.good, h.bad]),
-    );
-    let row = h.w.d.store.batch(first).unwrap().unwrap();
-    assert!(row.finished_at.is_some(), "{row:?}");
+    let h = Stuck::new(&["one", "bad"]);
+    h.cap();
+    let row = h.first();
     assert!(row.parked.is_empty() && row.landed.is_empty(), "{row:?}");
     for want in ["on_red.cause_cap", "nobody is sent back", "half 1", "half 2"] {
         assert!(row.note.contains(want), "{want}: {}", row.note);
     }
-    // Red alone, on that half's own run.
-    let why = h.w.sent_back(h.bad).unwrap();
-    assert!(why.contains("alpha") && why.contains("red alone"), "{why}");
-    assert!(h.w.sent_back(h.good).is_none());
-    assert!(h.w.on_main("y/good.txt") && !h.w.on_main("x/bad.red"));
+    assert!(h.w.sent_back(h.bad).is_none());
+    h.touch("release");
+    settled(&h.w, h.bad, &h.good());
+}
+
+#[test]
+fn a_task_red_alone_goes_back_and_the_others_land() {
+    // The half that holds the bad task divides again.
+    let h = Stuck::new(&["one", "two", "bad", "three"]);
+    h.cap();
+    h.touch("release");
+    let good = h.good();
+    settled(&h.w, h.bad, &good);
+    let rows = h.w.d.store.batches(Some("scratch"), 20).unwrap();
+    assert!(
+        rows.iter()
+            .filter(|b| b.note.contains("nobody is sent back"))
+            .count()
+            >= 2,
+        "{rows:?}"
+    );
 }
 
 #[test]
 fn a_division_survives_a_restart() {
-    let h = Held::new();
-    let first = h.red().id;
-    std::fs::write(h.dir.join("holdgood"), "").unwrap();
-    h.w.d
-        .landing()
-        .advance_cause_clock(Duration::from_secs(3600));
+    let h = Stuck::new(&["one", "bad"]);
+    h.touch("hold");
+    h.cap();
     // The first half is held in its verification, so the second still waits.
-    let held = h.dir.join("goodheld");
+    let held = h.dir.join("held");
     wait_for_reporting(
         "the first half to be tested",
         240,
         || held.exists(),
-        || h.report(&[h.good, h.bad]),
+        || report(&h.w, &h.ids),
     );
-    let (good, bad, dir) = (h.good, h.bad, h.dir.clone());
+    let first = h.first().id;
+    let (good, bad, dir) = (h.good(), h.bad, h.dir.clone());
     let W { s, d } = h.w;
     drop(d);
     let d = s.start_with(|c| c.env_retry = Duration::from_millis(200));
+    mason_daemon::attention::pause(&d, "", "claims", "test", 3600).unwrap();
     let w = W { s, d };
-    std::fs::write(dir.join("go"), "").unwrap();
-    wait_for_reporting(
-        "the halves to settle after the restart",
-        240,
-        || w.sent_back(bad).is_some() && w.landed(good),
-        || format!("{}{}", describe_task(&w.d, good), describe_task(&w.d, bad)),
-    );
-    let rows = w.d.store.batches(Some("scratch"), 20).unwrap();
+    std::fs::write(dir.join("release"), "").unwrap();
+    settled(&w, bad, &good);
     let both = |tasks: &str| {
-        let ids: Vec<&str> = tasks.split(',').collect();
-        ids.contains(&good.0.to_string().as_str()) && ids.contains(&bad.0.to_string().as_str())
+        let ids: Vec<u64> = tasks.split(',').filter_map(|t| t.parse().ok()).collect();
+        ids.contains(&bad.0) && ids.contains(&good[0].0)
     };
+    let rows = w.d.store.batches(Some("scratch"), 20).unwrap();
     assert!(
         rows.iter().all(|b| b.id == first || !both(&b.tasks)),
         "the halves were put back together: {rows:?}"
     );
-}
-
-/// Four tasks, one bad. The batch's own run is red at once; every later run over the bad task
-/// hangs until the first batch has ended at its cap, so the hunt ends with nobody proven.
-#[test]
-fn a_task_red_alone_goes_back_and_the_others_land() {
-    let dir = tempfile::tempdir().unwrap();
-    let d = dir.path().display();
-    let alpha = format!(
-        "if [ -e x/bad.red ]; then\n\
-         if [ -e '{d}/seen' ]; then\n\
-         touch '{d}/held'\n\
-         while [ ! -e '{d}/go' ] && kill -0 {owner} 2>/dev/null; do sleep 0.2; done\n\
-         fi\n\
-         touch '{d}/seen'\n\
-         echo '1..1'; echo 'not ok 1 - alpha'; exit 1\n\
-         fi\n\
-         echo '1..1'\necho 'ok 1 - alpha'\n",
-        owner = std::process::id()
-    );
-    let w = world(
-        &TOML.replace("max_size = 2", "max_size = 4"),
-        &[
-            (".mason/mason.toml", DEFINITION),
-            ("alpha.sh", &alpha),
-            ("beta.sh", "echo '1..1'\necho 'ok 1 - beta'\n"),
-        ],
-    );
-    let one = w.task("one", &[("y/one.txt", "1")]);
-    let two = w.task("two", &[("y/two.txt", "2")]);
-    let bad = w.task("bad", &[("x/bad.red", "1")]);
-    let three = w.task("three", &[("y/three.txt", "3")]);
-    let held = dir.path().join("held");
-    let report = || {
-        [one, two, bad, three]
-            .iter()
-            .map(|t| describe_task(&w.d, *t))
-            .collect::<String>()
-    };
-    wait_for_reporting("the hunt to stand still", 240, || held.exists(), report);
-    let first = w.d.store.batches(Some("scratch"), 20).unwrap()[0].id;
-    w.d.landing()
-        .advance_cause_clock(Duration::from_secs(3600));
-    wait_for_reporting(
-        "the first batch to end",
-        240,
-        || w.d.store.batch(first).unwrap().unwrap().finished_at.is_some(),
-        report,
-    );
-    std::fs::write(dir.path().join("go"), "").unwrap();
-    wait_for_reporting(
-        "the culprit back and the others landed",
-        240,
-        || w.sent_back(bad).is_some() && w.landed(one) && w.landed(two) && w.landed(three),
-        report,
-    );
-    for t in [one, two, three] {
-        assert!(w.sent_back(t).is_none());
-    }
-    assert!(!w.on_main("x/bad.red"));
 }
 
 #[test]
