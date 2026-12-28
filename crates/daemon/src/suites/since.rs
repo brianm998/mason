@@ -157,11 +157,7 @@ pub fn reaches_out(text: &str) -> Option<String> {
 }
 
 /// Attributes and macro calls anywhere in the file, and the `impl`s standing where an item can.
-fn scan_tokens(
-    tokens: proc_macro2::TokenStream,
-    block: bool,
-    impls: &mut usize,
-) -> Option<String> {
+fn scan_tokens(tokens: proc_macro2::TokenStream, block: bool, impls: &mut usize) -> Option<String> {
     use proc_macro2::{Delimiter, TokenTree as T};
     let t: Vec<T> = tokens.into_iter().collect();
     for (i, tree) in t.iter().enumerate() {
@@ -652,27 +648,54 @@ mod tests {
             ("#[no_mangle]\npub fn f() {}", "`#[no_mangle]`"),
             ("#[unsafe(no_mangle)]\npub fn f() {}", "`#[unsafe]`"),
             ("#[export_name = \"f\"]\npub fn g() {}", "`#[export_name]`"),
-            ("#[link_section = \".x\"]\nstatic S: u8 = 0;", "`#[link_section]`"),
+            (
+                "#[link_section = \".x\"]\nstatic S: u8 = 0;",
+                "`#[link_section]`",
+            ),
             ("#[ctor::ctor]\nfn f() {}", "`#[ctor::ctor]`"),
-            ("#[linkme::distributed_slice(ALL)]\nstatic S: u8 = 0;", "`#[linkme::distributed_slice]`"),
-            ("#[global_allocator]\nstatic A: u8 = 0;", "`#[global_allocator]`"),
+            (
+                "#[linkme::distributed_slice(ALL)]\nstatic S: u8 = 0;",
+                "`#[linkme::distributed_slice]`",
+            ),
+            (
+                "#[global_allocator]\nstatic A: u8 = 0;",
+                "`#[global_allocator]`",
+            ),
             ("#[panic_handler]\nfn p() {}", "`#[panic_handler]`"),
             ("#![no_std]\n", "`#![no_std]`"),
             ("#![must_use]\n", "`#![must_use]`"),
             ("#![recursion_limit = \"9\"]\n", "`#![recursion_limit]`"),
             ("#[cfg_attr(unix, no_mangle)]\nfn f() {}", "`#[cfg_attr]`"),
-            ("#[derive(Registered)]\nstruct S;", "`#[derive(Registered)]`"),
+            (
+                "#[derive(Registered)]\nstruct S;",
+                "`#[derive(Registered)]`",
+            ),
             ("inventory::submit! { 1 }", "a call of `submit!`"),
             ("fn f() { include!(\"x.rs\"); }", "a call of `include!`"),
-            ("impl Drop for super::old::Thing { fn drop(&mut self) {} }", foreign),
-            ("use crate::Thing;\nimpl Default for Thing { fn default() -> Self { Thing } }", foreign),
-            ("use crate::Thing;\nimpl Thing { pub fn hello(&self) {} }", foreign),
+            (
+                "impl Drop for super::old::Thing { fn drop(&mut self) {} }",
+                foreign,
+            ),
+            (
+                "use crate::Thing;\nimpl Default for Thing { fn default() -> Self { Thing } }",
+                foreign,
+            ),
+            (
+                "use crate::Thing;\nimpl Thing { pub fn hello(&self) {} }",
+                foreign,
+            ),
             ("type A = crate::Thing;\nimpl A {}", foreign),
             ("trait T {}\nimpl<X> T for X {}", foreign),
             ("struct X;\ntrait T {}\nimpl<X> T for X {}", foreign),
             ("mod m { struct S; }\nimpl S {}", foreign),
-            ("fn f() { impl Drop for crate::Thing { fn drop(&mut self) {} } }", "an `impl` inside a body"),
-            ("const _: () = { impl crate::T for u8 {} };", "an `impl` inside a body"),
+            (
+                "fn f() { impl Drop for crate::Thing { fn drop(&mut self) {} } }",
+                "an `impl` inside a body",
+            ),
+            (
+                "const _: () = { impl crate::T for u8 {} };",
+                "an `impl` inside a body",
+            ),
             ("extern crate a;", "`extern crate`"),
             ("extern \"C\" { fn f(); }", "an `extern` block"),
             ("fn f( {", "it does not parse"),
@@ -704,7 +727,7 @@ mod tests {
     ) -> Inert {
         let (from, before, now) = from;
         let read = |p: &str| match p {
-            "a/Cargo.toml" => Some(manifest.to_string()),
+            "a/Cargo.toml" => (manifest != UNREADABLE).then(|| manifest.to_string()),
             p if p == path => Some(text.to_string()),
             p if p == from => Some(now.to_string()),
             _ => None,
@@ -712,9 +735,17 @@ mod tests {
         let old = |p: &str| (p == from).then(|| before.to_string());
         let existed = |p: &str| had.contains(&p);
         let changed = [from.to_string()];
-        inert(&pkgs(), &[path.to_string()], &changed, &read, &old, &existed)
+        inert(
+            &pkgs(),
+            &[path.to_string()],
+            &changed,
+            &read,
+            &old,
+            &existed,
+        )
     }
 
+    const UNREADABLE: &str = "unreadable";
     const PLAIN: &str = "[package]\nname = \"a\"\n";
     const LIB: (&str, &str, &str) = (
         "a/src/lib.rs",
@@ -740,10 +771,7 @@ mod tests {
         // Lines that are not the declaration stay, so they are judged as they always were.
         let more = (LIB.0, LIB.1, "use x::y;\nmod fresh;\nfn g() {}\n");
         let i = passed_over(PLAIN, "a/src/fresh.rs", "fn f() {}", more, &[]);
-        assert_eq!(
-            i.stripped["a/src/lib.rs"],
-            "use x::y;\n\nfn g() {}"
-        );
+        assert_eq!(i.stripped["a/src/lib.rs"], "use x::y;\n\nfn g() {}");
         // A line of a string is not a declaration.
         let text = (
             LIB.0,
@@ -776,6 +804,7 @@ mod tests {
         let proc = "[package]\nname = \"a\"\n[lib]\nproc-macro = true\n";
         whole(proc, "a/src/fresh.rs", &[]);
         whole("[package", "a/src/fresh.rs", &[]);
+        whole(UNREADABLE, "a/src/fresh.rs", &[]);
         whole(PLAIN, "a/src/fresh.rs", &["a/src/fresh/mod.rs"]);
         whole(PLAIN, "a/src/fresh/mod.rs", &["a/src/fresh.rs"]);
         let dep = "[package]\nname = \"a\"\n[dependencies]\nfresh = \"1\"\n";
@@ -791,7 +820,10 @@ mod tests {
             "#[cfg_attr(unix, macro_use)]\nmod fresh;\n",
         ] {
             let i = passed_over(PLAIN, "a/src/fresh.rs", "fn f() {}", (LIB.0, "", line), &[]);
-            assert!(i.new_files.is_empty() && i.stripped.is_empty(), "{line}: {i:?}");
+            assert!(
+                i.new_files.is_empty() && i.stripped.is_empty(),
+                "{line}: {i:?}"
+            );
         }
         // A module the file already declared is not a new one.
         let moved = (LIB.0, "mod fresh;\n", "#[cfg(unix)]\nmod fresh;\n");
@@ -825,7 +857,10 @@ mod tests {
         assert!(!same(base.clone(), base.replace("c1.0.0", "other")));
         assert!(!same(base.clone(), base.replace("registry+x", "git+y")));
         assert!(!same(base.clone(), base.replace(" \"dep\",\n", "")));
-        assert!(!same(base.clone(), base.replace("version = 4", "version = 3")));
+        assert!(!same(
+            base.clone(),
+            base.replace("version = 4", "version = 3")
+        ));
         assert!(!same(base.clone(), "[[package".into()));
         assert!(!same("[[package".into(), "[[package".into()));
     }
