@@ -795,8 +795,7 @@ pub fn resolve_green(
         })
     };
     let own = |c: &str| {
-        crate::base_verdict::update_proof(d, c)
-            .unwrap_or_else(|| proof_in(d, URGENT_SUITES, c))
+        crate::base_verdict::update_proof(d, c).unwrap_or_else(|| proof_in(d, URGENT_SUITES, c))
     };
     pick_green(&commits, &whole, &own, urgent)
 }

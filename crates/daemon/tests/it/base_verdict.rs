@@ -46,7 +46,11 @@ fn a_moved_tip_is_checked_and_becomes_green() {
     assert!(pass_at(&w.d, T0 + 1).is_empty());
     let tip = push(&w, &[("z/one.txt", "1\n")], "more work");
     let v = one(&w, T0 + 2);
-    assert_eq!((v.sha.as_str(), v.state), (tip.as_str(), State::Green), "{v:?}");
+    assert_eq!(
+        (v.sha.as_str(), v.state),
+        (tip.as_str(), State::Green),
+        "{v:?}"
+    );
     for part in [&v.compiled, &v.lint, &v.tests] {
         assert_eq!(part.state, State::Green, "{v:?}");
     }
@@ -100,7 +104,8 @@ fn a_blocking_red_confirmed_by_a_rerun_makes_the_commit_red_by_name() {
     assert_eq!(next.reds[0].fix, v.reds[0].fix);
 }
 
-const GROUPS: &str = "\n[test_groups.fast]\nup_to_s = 1\nsteps = [\"develop\", \"testing\", \"nightly\"]\n\n\
+const GROUPS: &str =
+    "\n[test_groups.fast]\nup_to_s = 1\nsteps = [\"develop\", \"testing\", \"nightly\"]\n\n\
     [test_groups.slow]\nsteps = [\"develop\", \"testing\", \"nightly\"]\non_red = \"warn\"\n";
 
 #[test]
@@ -109,7 +114,13 @@ fn a_warn_test_a_cut_run_and_a_missing_runner_never_make_it_red() {
     let w = world_with(LANDING, &|_| GROUPS.to_string(), &[]);
     let slow = [("integration".to_string(), 60_000)];
     w.d.store
-        .record_test_times("scratch", "integration", "local", &slow, mason_daemon::daemon::now_ms())
+        .record_test_times(
+            "scratch",
+            "integration",
+            "local",
+            &slow,
+            mason_daemon::daemon::now_ms(),
+        )
         .unwrap();
     push(&w, &[("z/red.integration", "x\n")], "break a slow test");
     let v = one(&w, T0);
@@ -130,7 +141,8 @@ fn a_warn_test_a_cut_run_and_a_missing_runner_never_make_it_red() {
     assert_eq!(pass_at(&w.d, T0 + base_verdict::RETRY_MS).len(), 1);
 }
 
-const EXIT_SUITE: &str = "\n[suite.exit-scripts]\ncommand = \"bash scripts/run-changed-exit-scripts.sh\"\n\
+const EXIT_SUITE: &str =
+    "\n[suite.exit-scripts]\ncommand = \"bash scripts/run-changed-exit-scripts.sh\"\n\
     parser = \"tap\"\nmin_tests = 1\nlevel = \"unit\"\n";
 
 /// Runs the scripts asked for, or all of them.
@@ -176,13 +188,24 @@ fn an_exit_script_no_landed_change_picked_files_a_fix_and_leaves_it_green() {
         suites: vec!["exit-scripts".into()],
         ..Default::default()
     };
-    let said = rolling::pass(&w.d, pid, "roll", &spec, &All, mason_daemon::daemon::now_ms());
+    let said = rolling::pass(
+        &w.d,
+        pid,
+        "roll",
+        &spec,
+        &All,
+        mason_daemon::daemon::now_ms(),
+    );
     assert!(said.contains("1 red; filed #"), "{said}");
     push(&w, &[("z/more.txt", "x\n")], "more work");
     let v = one(&w, T0 + 1);
     assert_eq!(v.state, State::Green, "{v:?}");
     // A script a landed change adds is picked, and its red is the commit's.
-    push(&w, &[("scripts/exit/s2.sh", "exit 1\n")], "a red script of its own");
+    push(
+        &w,
+        &[("scripts/exit/s2.sh", "exit 1\n")],
+        "a red script of its own",
+    );
     let v = one(&w, T0 + 2);
     assert_eq!(v.state, State::Red, "{v:?}");
     assert!(v.reds.iter().all(|r| r.test == "s2"), "{v:?}");
@@ -205,7 +228,10 @@ fn a_direct_push_merged_in_by_a_batch_is_tested() {
     std::fs::write(dir.join("z/batch.txt"), "x\n").unwrap();
     sh(&dir, &["add", "-A"]);
     sh(&dir, &["commit", "-q", "-m", "batch work"]);
-    sh(&dir, &["merge", "-q", "--no-ff", "-m", "batch merges it", "hand"]);
+    sh(
+        &dir,
+        &["merge", "-q", "--no-ff", "-m", "batch merges it", "hand"],
+    );
     sh(&dir, &["push", "-q", "origin", "main"]);
     sh(&w.s.repo, &["fetch", "-q", "origin"]);
     let v = one(&w, T0 + 1);
@@ -307,19 +333,27 @@ fn card(w: &W) -> CiStatus {
 fn the_card_follows_the_verdict_and_not_the_nightly() {
     let w = world_with(
         LANDING,
-        &|_| "[ci]\nkind = \"command\"\ntrigger = \"true\"\nstatus = \"true\"\ncancel = \"true\"\npoll_s = 100000\ntimeout_s = 120\n".to_string(),
+        &|_| {
+            "[ci]\nkind = \"command\"\ntrigger = \"true\"\nstatus = \"true\"\ncancel = \"true\"\npoll_s = 100000\ntimeout_s = 120\n".to_string()
+        },
         &[],
     );
     let run = |id: u64, sha: &str, at: u64, conc: &str, event: &str| ActionsRun {
         id,
-        workflow: if event == "push" { "Lint".into() } else { "CI".into() },
+        workflow: if event == "push" {
+            "Lint".into()
+        } else {
+            "CI".into()
+        },
         sha: sha.into(),
         url: format!("https://github.com/o/r/actions/runs/{id}"),
         created_ms: at,
         conclusion: Some(conc.into()),
         event: event.into(),
     };
-    let tip = sh(&w.s.repo, &["rev-parse", "origin/main"]).trim().to_string();
+    let tip = sh(&w.s.repo, &["rev-parse", "origin/main"])
+        .trim()
+        .to_string();
     let host = Host::default();
     *host.runs.lock().unwrap() = vec![
         run(2, &tip, 2000, "success", "push"),
@@ -345,12 +379,20 @@ fn the_card_follows_the_verdict_and_not_the_nightly() {
     assert_eq!(card(&w).state, "red");
     assert_eq!(one(&w, mason_daemon::daemon::now_ms()).state, State::Green);
     let c = card(&w);
-    assert_eq!((c.state.as_str(), c.full_state.as_str()), ("green", "red"), "{c:?}");
+    assert_eq!(
+        (c.state.as_str(), c.full_state.as_str()),
+        ("green", "red"),
+        "{c:?}"
+    );
     assert!(c.line.contains("main green at"), "{}", c.line);
     push(&w, &[("z/red.integration", "x\n")], "break it");
     one(&w, mason_daemon::daemon::now_ms());
     let c = card(&w);
     assert_eq!(c.state, "red", "{c:?}");
-    assert!(c.line.contains("main red at") && c.line.contains("integration"), "{}", c.line);
+    assert!(
+        c.line.contains("main red at") && c.line.contains("integration"),
+        "{}",
+        c.line
+    );
     assert!(c.line.contains("last green"), "{}", c.line);
 }

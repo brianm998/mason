@@ -300,9 +300,7 @@ pub fn pass(d: &Arc<Daemon>) {
 /// [`pass`] on a given clock and in this thread; the verdicts it reached.
 pub fn pass_at(d: &Arc<Daemon>, now: u64) -> Vec<Verdict> {
     let ids: Vec<ProjectId> = d.projects().keys().copied().collect();
-    ids.into_iter()
-        .flat_map(|pid| check(d, pid, now))
-        .collect()
+    ids.into_iter().flat_map(|pid| check(d, pid, now)).collect()
 }
 
 fn key(d: &Arc<Daemon>, project: &str) -> (usize, String) {
@@ -581,7 +579,12 @@ fn run(
     let proved = |n: &String| {
         crate::suites::proved_whole(&d.store, &p.id, &def, std::slice::from_ref(n), &tree).is_some()
     };
-    let proven: BTreeSet<String> = others.iter().chain(&lint).filter(|n| proved(n)).cloned().collect();
+    let proven: BTreeSet<String> = others
+        .iter()
+        .chain(&lint)
+        .filter(|n| proved(n))
+        .cloned()
+        .collect();
     names.retain(|n| !proven.contains(n));
 
     let label = format!("tip-{}", sha.get(..10).unwrap_or(sha));
@@ -615,7 +618,11 @@ fn run(
         .exit_suites()
         .unwrap_or_default()
         .iter()
-        .find(|n| def.testing.suite(n).is_some_and(crate::suites::is_exit_runner))
+        .find(|n| {
+            def.testing
+                .suite(n)
+                .is_some_and(crate::suites::is_exit_runner)
+        })
         .cloned();
     if let (Some(name), Some(base), Some(paths)) = (exit, &base, &paths) {
         let own = crate::greenreuse::own_exit_scripts(wt, paths);
@@ -641,7 +648,10 @@ fn run(
     if d.is_shutting_down() {
         return None;
     }
-    let mut judged = first.as_ref().map(|r| judge(r, &names, &lint)).unwrap_or_default();
+    let mut judged = first
+        .as_ref()
+        .map(|r| judge(r, &names, &lint))
+        .unwrap_or_default();
     // A red counts after one confirming rerun.
     if !judged.red.is_empty() {
         let mut again = def.clone();
@@ -668,7 +678,9 @@ fn run(
         let second = second.map(|r| judge(&r, &rerun, &lint));
         confirm(&mut judged, second);
     }
-    Some(settle(d, pid, p, sha, first, judged, &lint, &others, &proven))
+    Some(settle(
+        d, pid, p, sha, first, judged, &lint, &others, &proven,
+    ))
 }
 
 fn put(def: &mut Definition, suite: mason_testing::Suite) {
@@ -777,7 +789,14 @@ fn known_reds(
         let mut passed: Vec<String> = vec![];
         if let Some(r) = run {
             passed.extend(r.passed.get(suite).into_iter().flatten().cloned());
-            passed.extend(r.test_report.passes.get(suite).into_iter().flatten().cloned());
+            passed.extend(
+                r.test_report
+                    .passes
+                    .get(suite)
+                    .into_iter()
+                    .flatten()
+                    .cloned(),
+            );
         }
         if !passed.is_empty() {
             let _ = d.store.ledger_lift(suite, &passed);

@@ -180,10 +180,7 @@ pub fn record_red(
     tip: &str,
     r: &crate::suites::OverRun,
 ) -> Vec<u64> {
-    let how = (
-        "outside push",
-        "a push that no landing batch made",
-    );
+    let how = ("outside push", "a push that no landing batch made");
     record_red_as(d, pid, project, tip, r, how)
 }
 
