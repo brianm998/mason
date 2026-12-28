@@ -1948,7 +1948,9 @@ pub(crate) fn prepare_for(c: &Ctx, resumable: bool) -> Result<Option<String>, St
                 wait_out_environment(c, "preparing the worktree", || {
                     let lock = c.d.repo_lock(c.project_id);
                     let _g = lock.lock().unwrap_or_else(|e| e.into_inner());
-                    git::ensure_worktree(&c.project.path, &c.wt, &c.branch, &c.project.base_ref())
+                    crate::base_verdict::ensure_task_worktree(
+                        &c.d, &c.project, c.task, &c.wt, &c.branch,
+                    )
                 })?;
                 crate::worktrees::run_due_setup(c)?;
                 return Ok(None);
@@ -2046,9 +2048,8 @@ fn try_agent_catch_up(c: &Ctx, files: String) -> Result<Option<String>, String> 
 fn prepare_locked(c: &Ctx) -> Result<Option<String>, git::GitError> {
     let lock = c.d.repo_lock(c.project_id);
     let _g = lock.lock().unwrap_or_else(|e| e.into_inner());
-    let repo = &c.project.path;
     let base = c.project.base_ref();
-    git::ensure_worktree(repo, &c.wt, &c.branch, &base)?;
+    crate::base_verdict::ensure_task_worktree(&c.d, &c.project, c.task, &c.wt, &c.branch)?;
     // The agent's own cargo builds into the task's directory too, not into `<worktree>/target`.
     // Written before the status check below: `info/exclude` keeps it out of `git status`.
     crate::taskcache::point_cargo_at_task_cache(&c.d, &c.project, c.task.0, &c.wt);
@@ -2068,6 +2069,23 @@ fn prepare_locked(c: &Ctx) -> Result<Option<String>, git::GitError> {
         );
         write_prepared(c);
         return Ok(None);
+    }
+    // A base tip that does not build is not merged into the branch (#4346). A test step tests
+    // what would land, so it takes the real base.
+    if c.step.kind != StepType::Test {
+        if let Some(tip) = crate::base_verdict::held_back(&c.d, &c.project, c.task) {
+            if !git::is_ancestor(&c.wt, &base, "HEAD") {
+                say_resumed(
+                    c,
+                    &format!(
+                        "base not merged: {base} does not build at {}",
+                        tip.get(..7).unwrap_or(&tip)
+                    ),
+                );
+                write_prepared(c);
+                return Ok(None);
+            }
+        }
     }
     // Known resolvers (#1674) merge the files every task appends to; a project without a
     // `[resolve]` section, or with a landing file that does not load, folds as before.
@@ -2333,7 +2351,7 @@ pub(crate) fn prepare_worktree_only(c: &Ctx) -> Result<(), String> {
     wait_out_environment(c, "preparing the worktree", || {
         let lock = c.d.repo_lock(c.project_id);
         let _g = lock.lock().unwrap_or_else(|e| e.into_inner());
-        git::ensure_worktree(&c.project.path, &c.wt, &c.branch, &c.project.base_ref())
+        crate::base_verdict::ensure_task_worktree(&c.d, &c.project, c.task, &c.wt, &c.branch)
     })?;
     // The agent's own cargo builds into the task's directory too, not into `<worktree>/target`.
     crate::taskcache::point_cargo_at_task_cache(&c.d, &c.project, c.task.0, &c.wt);
@@ -2968,7 +2986,7 @@ impl TestChecks {
         let Some((pid, base)) = &self.base_fold else {
             return;
         };
-        if !self.reds.any() {
+        if !self.reds.any() || self.held_back(*pid).is_some() {
             return;
         }
         let lock = self.slots.d.repo_lock(*pid);
@@ -2987,6 +3005,13 @@ impl TestChecks {
                 "run_check: base merged for a fixed test"
             );
         }
+    }
+
+    /// The base tip this task's branch must not take in because it does not build (#4346).
+    fn held_back(&self, pid: ProjectId) -> Option<String> {
+        let d = &self.slots.d;
+        let p = d.project(pid)?;
+        crate::base_verdict::held_back(d, p, TaskId(self.task))
     }
 
     /// How many times develop was merged into this worktree while checks ran: by the session's
@@ -5660,17 +5685,16 @@ impl CheckHandler for TestChecks {
             }
             (Some((pid, base)), true, None) => {
                 let fold = {
+                    let broken = self.held_back(*pid);
                     let lock = self.slots.d.repo_lock(*pid);
                     let _g = lock.lock().unwrap_or_else(|e| e.into_inner());
-                    match crate::basefold::needs_fold(
+                    crate::basefold::before_check(
                         &self.wt,
                         base,
+                        broken,
                         scope.merge_base,
                         crate::basefold::FOLD_AFTER_COMMITS,
-                    ) {
-                        Ok(()) => crate::basefold::fold(&self.wt, base),
-                        Err(n) => crate::basefold::BaseFold::Skipped(n),
-                    }
+                    )
                 };
                 if matches!(fold, crate::basefold::BaseFold::Merged(_)) {
                     crate::takeover_cost::check_fold(&self.slots.d);
