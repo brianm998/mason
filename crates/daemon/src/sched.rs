@@ -1109,6 +1109,9 @@ pub struct Broker {
     /// Wait explanation per waiting task, republished by every `pass`. Readers
     /// clone the `Arc` and never take `st`.
     waits_snap: std::sync::RwLock<Arc<BTreeMap<TaskId, String>>>,
+    /// Per task, its queued `mason run`: `(words, asked_ms)`. Apart from `waits_snap`, so queue
+    /// depth and ranking read step waits only. Written with it (decision 4019).
+    waits_runs: std::sync::RwLock<Arc<RunWaits>>,
     /// The wait of every waiting request that names a landing batch's run (`b<N>-...` in its
     /// label): `(label, words)`, written with `waits_snap` (#2770).
     waits_batch: std::sync::RwLock<Arc<Vec<(String, String)>>>,
@@ -1444,6 +1447,45 @@ fn batch_token<'a>(label: &'a str, prefix: &str) -> Option<&'a str> {
         .find(|w| w.starts_with(prefix))
 }
 
+/// Per task, a queued `mason run`: `(words, asked_ms)`.
+pub type RunWaits = BTreeMap<TaskId, (String, u64)>;
+
+/// The oldest queued `mason run` of each task. A task with a run that holds its slot is left
+/// out: that run is working, and is judged by what it says.
+fn run_waits_of(st: &State, waits: &BTreeMap<u64, mason_scheduler::Wait>, now: u64) -> RunWaits {
+    let is_run = |id: &u64| {
+        matches!(
+            st.meta.get(id),
+            Some(Meta::External { pipeline: None, .. })
+        )
+    };
+    let mut out = RunWaits::new();
+    if st.lease_tasks.is_empty() {
+        return out;
+    }
+    let running: HashSet<TaskId> = st
+        .lease_tasks
+        .iter()
+        .filter(|(id, _)| is_run(id) && st.ledger.holds(**id))
+        .map(|(_, t)| *t)
+        .collect();
+    for r in st.ledger.snapshot().waiting {
+        let Some(task) = st.lease_tasks.get(&r.id).filter(|_| is_run(&r.id)) else {
+            continue;
+        };
+        if running.contains(task) {
+            continue;
+        }
+        if let Some(w) = waits.get(&r.id) {
+            let asked = out.get(task).map_or(u64::MAX, |(_, since)| *since);
+            if r.since < asked {
+                out.insert(*task, (explain(w, now), r.since));
+            }
+        }
+    }
+    out
+}
+
 /// The words a landing batch's waiting line uses for one request (#2770): the units it wants and
 /// how many are free (`8 gha, 2 free`), or for a node `node marmot: 6 of 6 held`, then the
 /// scheduler's own explanation (holders, reservation, place in line, what is ahead).
@@ -1713,6 +1755,7 @@ impl Broker {
             locks,
             limits_file,
             waits_snap: Default::default(),
+            waits_runs: Default::default(),
             waits_batch: Default::default(),
             waits_view: Default::default(),
             waits_holders: Default::default(),
@@ -3028,6 +3071,8 @@ impl Broker {
             .filter_map(|(id, w)| by_id.get(id).map(|t| (*t, explain(w, now))))
             .collect();
         *self.waits_snap.write().unwrap_or_else(|e| e.into_inner()) = Arc::new(snap);
+        let runs = run_waits_of(st, &waits.waits, now);
+        *self.waits_runs.write().unwrap_or_else(|e| e.into_inner()) = Arc::new(runs);
         let batch_waits = batch_waits_of(&st.ledger.snapshot_at(now), &waits.waits, now);
         *self.waits_batch.write().unwrap_or_else(|e| e.into_inner()) = Arc::new(batch_waits);
         let view = Self::wait_view_of(st, &waits.waits, now);
@@ -4804,6 +4849,15 @@ impl Broker {
     /// takes the broker lock), or `None` if it is not waiting.
     pub fn explain_task(&self, task: TaskId) -> Option<String> {
         self.waits_snapshot().get(&task).cloned()
+    }
+
+    /// The tasks whose own `mason run` waits for a slot and has none running (at most one pass
+    /// old).
+    pub fn run_waits_snapshot(&self) -> Arc<RunWaits> {
+        self.waits_runs
+            .read()
+            .unwrap_or_else(|e| e.into_inner())
+            .clone()
     }
 
     // ---- interactive callers: `mason run --needs` ----

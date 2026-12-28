@@ -359,6 +359,7 @@ pub fn gather(d: &Arc<Daemon>, now: u64) -> Facts {
     let ix = crate::views::RunIndex::of_world(&w);
     let waits = d.broker.waits_snapshot();
     let holders = d.broker.waits_holders();
+    let run_waits = d.broker.run_waits_snapshot();
     x.slot_holders = d
         .broker
         .non_task_holds(now)
@@ -418,6 +419,15 @@ pub fn gather(d: &Arc<Daemon>, now: u64) -> Facts {
             .flatten()
             .filter(|x| health::is_capacity_wait(&x.on, x.class.as_deref()))
             .map(|x| (x.on.clone(), age_up(&downs, x.since.0, now)));
+        // Its agent's own `mason run` in the queue (decision 4019): the task's wait too.
+        let run_wait = (wait.is_none() && t.state.is_step())
+            .then(|| run_waits.get(&t.id))
+            .flatten()
+            .map(|(on, since)| (on.clone(), age_up(&downs, *since, now)));
+        if run_wait.is_some() {
+            x.run_waits.push(t.id.0);
+        }
+        let beside = run_wait.or(beside);
         match t.state {
             State::Queued => {
                 // An owner-action task waits on the owner, not on a slot: it is never "queued, nothing started".
@@ -794,6 +804,7 @@ pub fn gather(d: &Arc<Daemon>, now: u64) -> Facts {
         == "failed";
     x.update_failures = if failing_now { fails.max(1) } else { 0 };
     x.update_blocked = failing_now && x.update_failures >= limits.update_failures;
+    x.slow_pages = d.slow_views.slow_pages(now);
     x
 }
 
@@ -2366,6 +2377,7 @@ pub fn report_json(d: &Arc<Daemon>, now: u64) -> Value {
         "interval_m": d.cfg.health.interval_m,
         "cooldown_h": l.cooldown_ms / 3_600_000,
         "session": open_session(d).map(|s| s.id),
+        "slow_views": d.slow_views.json(now),
     })
 }
 

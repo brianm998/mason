@@ -79,8 +79,6 @@ pub fn split_key(key: &str) -> Option<(&str, &str)> {
 struct Entry {
     /// The functions it executed, sorted.
     fns: Vec<u32>,
-    /// The tracked paths it opened (a directory ends in `/`), sorted.
-    reads: Vec<u32>,
 }
 
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
@@ -93,9 +91,14 @@ pub struct CoverageMap {
     pub version: u32,
     /// The binaries the map covers (see [`bin_id`]) and each one's root source file.
     pub bins: BTreeMap<String, String>,
-    /// Whether the job could record which files the tests opened (`strace` was there). Without
-    /// it a changed file that is not Rust says nothing about the tests that read it.
+    /// Whether the read records are of this map's own commit: the job could record which files
+    /// the tests opened (`strace` was there). Without it the landing batch takes no answer about
+    /// a changed file that is not Rust.
     pub reads_measured: bool,
+    /// The commit and time (unix seconds) the read records were last measured at, when that was
+    /// not this map's own run; empty and 0 otherwise (see [`CoverageMap::reads_base`]).
+    pub reads_commit: String,
+    pub reads_at: u64,
     /// Per binary, the non-Rust files its compilation read (`include_str!` and the like), from
     /// the compiler's dependency file. A change to one reaches the whole binary.
     pub inputs: BTreeMap<String, BTreeSet<String>>,
@@ -120,6 +123,10 @@ pub struct CoverageMap {
     syms: Vec<String>,
     sym_ix: BTreeMap<String, u32>,
     tests: BTreeMap<String, Entry>,
+    /// The read records, kept apart from the function records (#4259): per test key, the tracked
+    /// paths it opened (a directory ends in `/`), sorted. A test without one was never measured
+    /// for reads; an empty one opened nothing.
+    read_sets: BTreeMap<String, Vec<u32>>,
 }
 
 fn enc_ids(ids: &[u32]) -> String {
@@ -185,11 +192,66 @@ impl CoverageMap {
         reads: &BTreeSet<String>,
     ) {
         let mut f: Vec<u32> = fns.iter().map(|k| self.intern(k)).collect();
-        let mut r: Vec<u32> = reads.iter().map(|k| self.intern(k)).collect();
         f.sort_unstable();
+        let key = test_key(bin, name);
+        // Without `strace` nothing was measured: no record, not an empty one.
+        if self.reads_measured || !reads.is_empty() {
+            self.set_reads(&key, reads.iter().map(String::as_str));
+        }
+        self.tests.insert(key, Entry { fns: f });
+    }
+
+    fn set_reads<'a>(&mut self, key: &str, reads: impl Iterator<Item = &'a str>) {
+        let mut r: Vec<u32> = reads.map(|k| self.intern(k)).collect();
         r.sort_unstable();
-        self.tests
-            .insert(test_key(bin, name), Entry { fns: f, reads: r });
+        self.read_sets.insert(key.to_string(), r);
+    }
+
+    /// Does test `key` have a read record?
+    pub fn has_reads(&self, key: &str) -> bool {
+        self.read_sets.contains_key(key)
+    }
+
+    /// The commit and time the read records were measured at; `None` when none ever were.
+    pub fn reads_base(&self) -> Option<(&str, u64)> {
+        if self.reads_at > 0 {
+            Some((&self.reads_commit, self.reads_at))
+        } else {
+            self.reads_measured
+                .then_some((self.commit.as_str(), self.made_at))
+        }
+    }
+
+    /// A map made without `strace` keeps the last measured reads of `prior`, with their commit
+    /// and time. Nothing to do for a map that measured its own.
+    pub fn keep_reads(&mut self, prior: &CoverageMap) {
+        if self.reads_measured {
+            return;
+        }
+        let Some((commit, at)) = prior.reads_base() else {
+            return;
+        };
+        self.reads_commit = commit.to_string();
+        self.reads_at = at;
+        for key in prior.read_sets.keys() {
+            self.set_reads(key, prior.reads_of(key));
+        }
+    }
+
+    /// Take the reads, and nothing else, of a run made to measure them (`from`): each test it
+    /// measured gets its new record, the others keep theirs. `false`: the run had no `strace`.
+    pub fn take_reads(&mut self, from: &CoverageMap) -> bool {
+        if !from.reads_measured {
+            return false;
+        }
+        for key in from.read_sets.keys() {
+            self.set_reads(key, from.reads_of(key));
+        }
+        // Records of another commit than the map's are no answer for the landing batch.
+        self.reads_measured &= self.commit == from.commit;
+        self.reads_commit = from.commit.clone();
+        self.reads_at = from.made_at;
+        true
     }
 
     /// Carry a test over from `from` as it stands there.
@@ -198,14 +260,16 @@ impl CoverageMap {
             return;
         }
         let fns: BTreeSet<String> = from.fns_of(key).map(String::from).collect();
-        let reads: BTreeSet<String> = from.reads_of(key).map(String::from).collect();
         let (bin, name) = split_key(key).unwrap_or((key, ""));
         for k in &fns {
             if let Some(h) = from.fn_hashes.get(k) {
                 self.fn_hashes.insert(k.clone(), *h);
             }
         }
-        self.insert_test(bin, name, &fns, &reads);
+        self.insert_test(bin, name, &fns, &BTreeSet::new());
+        if from.has_reads(key) {
+            self.set_reads(key, from.reads_of(key));
+        }
         if let Some(t) = from.took.get(key) {
             self.took.insert(key.to_string(), *t);
         }
@@ -256,10 +320,10 @@ impl CoverageMap {
 
     /// The paths test `key` opened.
     pub fn reads_of<'a>(&'a self, key: &str) -> impl Iterator<Item = &'a str> + 'a {
-        self.tests
+        self.read_sets
             .get(key)
             .into_iter()
-            .flat_map(|e| e.reads.iter())
+            .flatten()
             .map(|i| self.sym(*i))
     }
 
@@ -299,7 +363,7 @@ impl CoverageMap {
         let Some(id) = self.sym_ix.get(path).copied() else {
             return BTreeSet::new();
         };
-        self.tests_where(bin, |e| e.reads.binary_search(&id).is_ok())
+        self.tests_that_read(bin, |r| r.binary_search(&id).is_ok())
     }
 
     /// The tests of `bin` that started a binary of any package in `pkgs` (`exec:<pkg>/<bin>`
@@ -319,7 +383,7 @@ impl CoverageMap {
         if ids.is_empty() {
             return BTreeSet::new();
         }
-        self.tests_where(bin, |e| e.reads.iter().any(|r| ids.contains(r)))
+        self.tests_that_read(bin, |e| e.iter().any(|r| ids.contains(r)))
     }
 
     /// Rust source files that most of `bin`'s tests open: shared setup (a harness, a spawned
@@ -330,9 +394,9 @@ impl CoverageMap {
         let prefix = format!("{bin}/");
         let mut n = 0usize;
         let mut count: BTreeMap<u32, usize> = BTreeMap::new();
-        for (_, e) in self.tests.iter().filter(|(k, _)| k.starts_with(&prefix)) {
+        for (_, e) in self.read_sets.iter().filter(|(k, _)| k.starts_with(&prefix)) {
             n += 1;
-            for r in &e.reads {
+            for r in e {
                 *count.entry(*r).or_default() += 1;
             }
         }
@@ -352,6 +416,19 @@ impl CoverageMap {
         self.tests
             .iter()
             .filter(|(k, e)| k.starts_with(&prefix) && f(e))
+            .map(|(k, _)| &k[prefix.len()..])
+            .collect()
+    }
+
+    fn tests_that_read<'a>(
+        &'a self,
+        bin: &'a str,
+        f: impl Fn(&[u32]) -> bool,
+    ) -> BTreeSet<&'a str> {
+        let prefix = format!("{bin}/");
+        self.read_sets
+            .iter()
+            .filter(|(k, r)| k.starts_with(&prefix) && f(r))
             .map(|(k, _)| &k[prefix.len()..])
             .collect()
     }
@@ -415,6 +492,12 @@ impl CoverageMap {
             self.made_at,
             u8::from(self.reads_measured)
         );
+        if self.reads_at > 0 {
+            s.push_str(&format!(
+                "reads_commit={}\nreads_at={}\n",
+                self.reads_commit, self.reads_at
+            ));
+        }
         for (b, root) in &self.bins {
             s.push_str(&format!("bin {b} {root}\n"));
         }
@@ -434,11 +517,10 @@ impl CoverageMap {
             }
         }
         for (k, e) in &self.tests {
-            s.push_str(&format!(
-                "test {k} {} | {}\n",
-                enc_ids(&e.fns),
-                enc_ids(&e.reads)
-            ));
+            s.push_str(&format!("test {k} {}\n", enc_ids(&e.fns)));
+        }
+        for (k, r) in &self.read_sets {
+            s.push_str(&format!("read {k} {}\n", enc_ids(r)));
         }
         for k in &self.pending {
             s.push_str(&format!("pending {k}\n"));
@@ -493,12 +575,23 @@ impl CoverageMap {
                 let (k, ids) = r.split_once(' ')?;
                 let (f, rd) = ids.split_once('|').unwrap_or((ids, ""));
                 let fns = dec_ids(f.split_whitespace())?;
+                // Reads on the test line: the format before #4259.
                 let reads = dec_ids(rd.split_whitespace())?;
                 let max = m.syms.len() as u32;
                 if fns.iter().chain(&reads).any(|i| *i >= max) {
                     return None;
                 }
-                m.tests.insert(k.to_string(), Entry { fns, reads });
+                if !reads.is_empty() || (m.reads_measured && ids.contains('|')) {
+                    m.read_sets.insert(k.to_string(), reads);
+                }
+                m.tests.insert(k.to_string(), Entry { fns });
+            } else if let Some(r) = line.strip_prefix("read ") {
+                let (k, ids) = r.split_once(' ').unwrap_or((r, ""));
+                let reads = dec_ids(ids.split_whitespace())?;
+                if reads.iter().any(|i| *i >= m.syms.len() as u32) {
+                    return None;
+                }
+                m.read_sets.insert(k.to_string(), reads);
             } else if let Some(r) = line.strip_prefix("pending ") {
                 m.pending.insert(r.trim().to_string());
             } else if let Some(r) = line.strip_prefix("never ") {
@@ -520,6 +613,8 @@ impl CoverageMap {
                     "commit" => m.commit = v.into(),
                     "made_at" => m.made_at = v.parse().ok()?,
                     "reads" => m.reads_measured = v == "1",
+                    "reads_commit" => m.reads_commit = v.into(),
+                    "reads_at" => m.reads_at = v.parse().ok()?,
                     _ => continue,
                 }
                 seen += 1;
@@ -572,6 +667,10 @@ impl CoverageMap {
     /// Put in `other`'s tests, hashes and the rest (shards of one map, or an older map's entries).
     pub fn absorb(&mut self, other: &CoverageMap) {
         self.reads_measured |= other.reads_measured;
+        if other.reads_at > self.reads_at {
+            self.reads_at = other.reads_at;
+            self.reads_commit = other.reads_commit.clone();
+        }
         for (b, r) in &other.bins {
             self.bins.entry(b.clone()).or_insert_with(|| r.clone());
         }
@@ -600,6 +699,11 @@ impl CoverageMap {
         for k in keys {
             if !self.tests.contains_key(&k) {
                 self.copy_test(other, &k);
+            }
+        }
+        for k in other.read_sets.keys() {
+            if !self.read_sets.contains_key(k) {
+                self.set_reads(k, other.reads_of(k));
             }
         }
         // A test one shard measured is not pending in another.
@@ -1627,9 +1731,10 @@ pub fn entry_holds(map: &CoverageMap, key: &str, cur: &Current) -> bool {
 }
 
 /// Does what test `key` read hold: none of the paths it opened changed, and no file came or went
-/// in a directory it listed (`changed` is every path that differs from the map's commit)?
+/// in a directory it listed (`changed` is every path that differs from the map's commit)? Records
+/// that are not of the map's commit say nothing about what changed since it.
 pub fn reads_hold(map: &CoverageMap, key: &str, changed: &BTreeSet<String>) -> bool {
-    map.reads_of(key).all(|p| match p.strip_suffix('/') {
+    !map.reads_measured || map.reads_of(key).all(|p| match p.strip_suffix('/') {
         Some(dir) => !changed
             .iter()
             .any(|c| c.rsplit_once('/').map_or("", |(d, _)| d) == dir),
@@ -1661,7 +1766,9 @@ pub fn carry(
             .is_none_or(|i| !i.iter().any(|f| changed.contains(f)));
         if prior.has_test(key)
             && inputs_same
-            && (!prior.reads_measured || reads_hold(prior, key, changed))
+            // A run that measures reads carries only what has them.
+            && (!map.reads_measured || prior.reads_measured)
+            && reads_hold(prior, key, changed)
             && entry_holds(prior, key, cur)
         {
             map.copy_test(prior, key);
@@ -1763,7 +1870,10 @@ pub fn measure(
     let carried = match r.prior {
         Some(p) if r.shard.0 <= 1 => carry(&mut map, p, r.listed, r.changed, r.cur),
         Some(p) => {
-            let mut scratch = CoverageMap::default();
+            let mut scratch = CoverageMap {
+                reads_measured: map.reads_measured,
+                ..Default::default()
+            };
             carry(&mut scratch, p, r.listed, r.changed, r.cur)
         }
         None => BTreeSet::new(),
@@ -2250,6 +2360,46 @@ fn thousands(n: usize) -> String {
         out.push(c);
     }
     out
+}
+
+/// How often the reads are measured by a Linux run of their own.
+pub const READS_EVERY_SECS: u64 = 7 * 24 * 3600;
+
+/// Is a run to measure the reads due: none ever measured, a week old, or asked for. Pure.
+pub fn reads_due(m: &CoverageMap, now_secs: u64, forced: bool) -> bool {
+    forced
+        || m.reads_base()
+            .is_none_or(|(_, at)| now_secs.saturating_sub(at) >= READS_EVERY_SECS)
+}
+
+/// The age of the read data, for the test-step note: "file reads of 1a2b3c4 3 d old". Pure.
+pub fn reads_note(m: &CoverageMap, now_secs: u64) -> String {
+    let Some((commit, at)) = m.reads_base() else {
+        return "no file reads measured".to_string();
+    };
+    let age = now_secs.saturating_sub(at);
+    let how = if age < 48 * 3600 {
+        format!("{} h", age / 3600)
+    } else {
+        format!("{} d", age / 86_400)
+    };
+    format!(
+        "file reads of {} {how} old",
+        commit.get(..7).unwrap_or(commit)
+    )
+}
+
+/// What the run that measures the reads is given in place of the map: nothing to carry, and the
+/// tests without a read record first in line.
+pub fn reads_prior(m: &CoverageMap) -> CoverageMap {
+    let mut p = CoverageMap::new(&m.commit, m.made_at);
+    for k in m.test_keys().chain(m.pending.iter().map(String::as_str)) {
+        if !m.has_reads(k) {
+            p.pending.insert(k.to_string());
+        }
+    }
+    p.never = m.never.intersection(&p.pending).cloned().collect();
+    p
 }
 
 /// How old the map is and how many of its entries no longer hold, for the test-step note and
@@ -3274,6 +3424,203 @@ pub fn request(d: &std::sync::Arc<crate::daemon::Daemon>) -> Result<String, Stri
     ))
 }
 
+/// The name `mason schedule run` takes to measure the reads now (#4259).
+pub const READS_ROW: &str = "covmap-reads";
+
+/// Ask for the reads to be measured now, on a GitHub Linux runner.
+pub fn request_reads(d: &std::sync::Arc<crate::daemon::Daemon>) -> Result<String, String> {
+    let dir = DIR
+        .get()
+        .cloned()
+        .ok_or("the coverage map job is off (debt_interval is zero)")?;
+    let rdir = dir.join("reads");
+    std::fs::create_dir_all(&rdir).map_err(|e| e.to_string())?;
+    std::fs::write(request_file(&rdir), b"requested\n").map_err(|e| e.to_string())?;
+    spawn_reads_pass(d, dir);
+    Ok("a run to measure the files the tests open was requested; progress is in the daemon \
+        log and `covmap/reads/state.kv`"
+        .to_string())
+}
+
+fn spawn_reads_pass(d: &std::sync::Arc<crate::daemon::Daemon>, dir: PathBuf) {
+    let d = d.clone();
+    std::thread::spawn(move || reads_pass(&d, &dir));
+}
+
+/// Measure the reads when they are due: one Linux run a week on GitHub (`strace` is there), of
+/// which only the reads are taken. `dir` is the map's; the run keeps its state in `dir/reads`.
+fn reads_pass(d: &std::sync::Arc<crate::daemon::Daemon>, dir: &Path) {
+    let rdir = dir.join("reads");
+    let Some(_one) = OnePass::take(&rdir) else {
+        return;
+    };
+    for (pid, p) in d.projects() {
+        if d.is_shutting_down() || !maps_project(p) {
+            continue;
+        }
+        let Some(old) = read_disk(dir) else {
+            continue;
+        };
+        let records = rdir.join("remote");
+        // A run an earlier daemon left going is collected, not made again.
+        let adopted = crate::remote::live_run_ids(&records, READS_ID)
+            .into_iter()
+            .next()
+            .and_then(|id| {
+                let short = id.strip_prefix(READS_ID)?.to_string();
+                mason_landing::git::run(&p.path, &["rev-parse", "--verify", &short])
+                    .ok()
+                    .map(|t| t.trim().to_string())
+            });
+        let forced = request_file(&rdir).exists();
+        if adopted.is_none() {
+            if !reads_due(&old, now_secs(), forced) {
+                continue;
+            }
+            if let Err(why) = load_state(&rdir).may_start(now_secs()) {
+                tracing::debug!("coverage map reads: not started: {why}");
+                continue;
+            }
+        }
+        if crate::remote::site_for(d, &p.id, &p.path).is_none() {
+            tracing::debug!("coverage map reads: not started: no [remote_runs] section");
+            continue;
+        }
+        let uses = BTreeMap::from([("gha".to_string(), MAX_SHARDS)]);
+        let id = d.broker.lease_open_as(
+            "coverage map reads",
+            &uses,
+            Some(crate::sched::Standing {
+                steps_remaining: 100,
+                priority: 3,
+                started_at: 1,
+                ..Default::default()
+            }),
+        );
+        let lease = CloseLease { d, id };
+        d.broker
+            .lease_set_class(id, mason_scheduler::Class::Maintenance);
+        if !await_runners(d, id, &rdir, "coverage map reads", MAX_SHARDS) {
+            continue;
+        }
+        let shards = d
+            .broker
+            .lease_units(id)
+            .get(mason_scheduler::GHA)
+            .copied()
+            .unwrap_or(MAX_SHARDS);
+        let tip = granted_tip(String::new(), adopted.as_deref(), || {
+            tip_of(&p.path, &p.base_ref())
+        });
+        let mut st = load_state(&rdir);
+        st.started(now_secs());
+        save_state(&rdir, &st);
+        let ran = reads_run(d, pid, &p.id, &p.path, &rdir, &tip, &old, shards);
+        match ran {
+            Ok(Some(m)) => {
+                let kept = store_reads(dir, &m);
+                if let Err(e) = &kept {
+                    tracing::warn!("coverage map reads: {e}");
+                } else {
+                    tracing::info!(commit = %tip, "coverage map reads measured");
+                }
+                note(
+                    &rdir,
+                    &kept.map_or_else(Made::Failed, |()| Made::Whole),
+                );
+                let _ = std::fs::remove_file(request_file(&rdir));
+            }
+            // Left running for the next daemon.
+            Ok(None) => note(&rdir, &Made::NotRun),
+            Err(e) => {
+                tracing::warn!("coverage map reads: {e}");
+                note(&rdir, &Made::Failed(e));
+                let _ = std::fs::remove_file(request_file(&rdir));
+            }
+        }
+        drop(lease);
+    }
+}
+
+/// The start of the id of a run that measures reads; the commit follows.
+const READS_ID: &str = "covreads-";
+
+/// The GitHub run that measures the reads of `tip`, from a checkout of it. `Ok(None)`: the
+/// daemon stopped and the run goes on.
+#[allow(clippy::too_many_arguments)]
+fn reads_run(
+    d: &std::sync::Arc<crate::daemon::Daemon>,
+    pid: mason_core::ProjectId,
+    project: &str,
+    repo: &Path,
+    rdir: &Path,
+    tip: &str,
+    old: &CoverageMap,
+    shards: u32,
+) -> Result<Option<CoverageMap>, String> {
+    use crate::remote as rm;
+    use mason_landing::git;
+    let _ = std::fs::create_dir_all(rdir);
+    let wt = rdir.join("wt");
+    let lock = d.repo_lock(pid);
+    {
+        let _g = lock.lock().unwrap_or_else(|e| e.into_inner());
+        git::remove_worktree(repo, &wt);
+        git::run(
+            repo,
+            &["worktree", "add", "--detach", &wt.to_string_lossy(), tip],
+        )
+        .map_err(|e| format!("cannot make a checkout: {e}"))?;
+    }
+    let _ = std::fs::write(wt.join(PRIOR), reads_prior(old).encode());
+    let records = rdir.join("remote");
+    let r = rm::site_for(d, project, &wt)
+        .ok_or_else(|| "the project has no [remote_runs] section".to_string())
+        .and_then(|site| {
+            let want = Want {
+                old: Some(old),
+                tip,
+                changed_src: false,
+                now_secs: now_secs(),
+                forced: true,
+                shards,
+            };
+            let mut spec = covmap_spec(&want, project, REMOTE_LIMIT, "ubuntu-latest");
+            spec.id = format!("{READS_ID}{}", &tip[..tip.len().min(12)]);
+            let spec = rm::with_site_env(spec, &site);
+            let _hold = rm::HoldGuard::new(
+                &d.cfg.hosts_dir(),
+                &spec,
+                "coverage map reads",
+                "coverage map reads",
+                hold_units(shards),
+                &records,
+                MAP_HOLD_KIND,
+                0,
+            );
+            clear_results(&site.cwd);
+            let out = rm::execute_sharded(
+                &site,
+                &spec,
+                &records,
+                &|| d.is_shutting_down().then_some(rm::StopWhy::Detached),
+                &map_grant(shards),
+            )
+            .map_err(|e| match e {
+                rm::Fail::Environmental(e) | rm::Fail::Error(e) => e,
+            })?;
+            if matches!(out, rm::Outcome::Stopped(rm::StopWhy::Detached)) {
+                return Ok(None);
+            }
+            read_map(out, &site.cwd, tip, shards.max(1)).map(Some)
+        });
+    {
+        let _g = lock.lock().unwrap_or_else(|e| e.into_inner());
+        git::remove_worktree(repo, &wt);
+    }
+    r
+}
+
 /// The map on disk in one line: its age, its stale entries at the base tip, and its counts.
 fn status_text(d: &crate::daemon::Daemon, dir: &Path) -> String {
     let wait = load_state(dir)
@@ -3327,6 +3674,7 @@ pub fn spawn(d: &std::sync::Arc<crate::daemon::Daemon>) {
         }
         first = false;
         pass(&d);
+        spawn_reads_pass(&d, dir.clone());
         true
     });
 }
@@ -3966,13 +4314,39 @@ pub fn store(dir: &Path, m: &CoverageMap, tip: &str) {
     }
 }
 
-fn write_map(dir: &Path, m: &CoverageMap) -> std::io::Result<()> {
-    let before = std::fs::read_to_string(file_in(dir))
-        .ok()
-        .and_then(|t| CoverageMap::decode(&t));
+/// Held while the map file is read and replaced: the map run and the reads run both write it.
+static MAP_WRITE: std::sync::Mutex<()> = std::sync::Mutex::new(());
+
+fn replace_map(dir: &Path, m: &CoverageMap) -> std::io::Result<()> {
     let tmp = dir.join("covmap.kv.tmp");
     std::fs::write(&tmp, m.encode())?;
-    std::fs::rename(tmp, file_in(dir))?;
+    std::fs::rename(tmp, file_in(dir))
+}
+
+fn read_disk(dir: &Path) -> Option<CoverageMap> {
+    std::fs::read_to_string(file_in(dir))
+        .ok()
+        .and_then(|t| CoverageMap::decode(&t))
+}
+
+/// Put the reads of `run` into the map on disk. `Err` says why nothing was taken.
+fn store_reads(dir: &Path, run: &CoverageMap) -> Result<(), String> {
+    let _g = MAP_WRITE.lock().unwrap_or_else(|e| e.into_inner());
+    let mut m = read_disk(dir).ok_or("there is no coverage map to put the reads in")?;
+    if !m.take_reads(run) {
+        return Err("the run had no `strace`: it measured no reads".into());
+    }
+    replace_map(dir, &m).map_err(|e| format!("cannot write the map: {e}"))
+}
+
+fn write_map(dir: &Path, m: &CoverageMap) -> std::io::Result<()> {
+    let _g = MAP_WRITE.lock().unwrap_or_else(|e| e.into_inner());
+    let before = read_disk(dir);
+    let mut m = m.clone();
+    if let Some(b) = &before {
+        m.keep_reads(b);
+    }
+    replace_map(dir, &m)?;
     // The first map there ever was has nothing to have shrunk from.
     if let Some(b) = before {
         let mut st = load_state(dir);
@@ -4064,6 +4438,49 @@ pub const AMBIENT_MIN_TESTS: usize = 10;
 
 #[cfg(test)]
 mod tests {
+
+    #[test]
+    fn a_map_made_without_strace_keeps_the_last_measured_reads() {
+        let dir = tempfile::tempdir().unwrap();
+        let set = |s: &str| BTreeSet::from([s.to_string()]);
+        let mut linux = CoverageMap::new("aaa", 100);
+        linux.reads_measured = true;
+        linux.insert_test("p/lib", "reads", &BTreeSet::new(), &set("data.json"));
+        linux.insert_test("p/lib", "none", &BTreeSet::new(), &BTreeSet::new());
+        store(dir.path(), &linux, "aaa");
+        // Two maps without `strace` in a row: the records stay, with where they came from.
+        for (commit, at) in [("bbb", 200), ("ccc", 300)] {
+            let mut mac = CoverageMap::new(commit, at);
+            for name in ["reads", "none", "new"] {
+                mac.insert_test("p/lib", name, &BTreeSet::new(), &BTreeSet::new());
+            }
+            store(dir.path(), &mac, commit);
+        }
+        let m = read_disk(dir.path()).unwrap();
+        assert!(!m.reads_measured, "not of this commit: no answer at landing");
+        assert_eq!(m.reads_base(), Some(("aaa", 100)));
+        assert_eq!(
+            m.tests_reading("p/lib", "data.json"),
+            BTreeSet::from(["reads"])
+        );
+        assert!(m.has_reads("p/lib/none") && !m.has_reads("p/lib/new"));
+        assert_eq!(reads_note(&m, 100 + 3 * 86_400), "file reads of aaa 3 d old");
+        assert!(!reads_due(&m, 100, false) && reads_due(&m, 100 + READS_EVERY_SECS, false));
+        // A run for the reads alone: only its records and their date are taken.
+        let mut run = CoverageMap::new("ddd", 400);
+        run.reads_measured = true;
+        run.insert_test("p/lib", "new", &set("f.rs::g"), &set("data.json"));
+        store_reads(dir.path(), &run).unwrap();
+        let m = read_disk(dir.path()).unwrap();
+        assert_eq!((m.commit.as_str(), m.reads_base()), ("ccc", Some(("ddd", 400))));
+        assert_eq!(m.fns_of("p/lib/new").count(), 0);
+        assert_eq!(
+            m.tests_reading("p/lib", "data.json"),
+            BTreeSet::from(["new", "reads"])
+        );
+        run.reads_measured = false;
+        assert!(store_reads(dir.path(), &run).is_err(), "no strace: nothing taken");
+    }
 
     #[test]
     fn a_failed_build_says_its_first_error() {
