@@ -37,6 +37,7 @@ pub mod red_base;
 pub mod redact;
 pub mod release;
 pub mod release_auto;
+pub mod release_night;
 pub mod reset_text;
 pub mod restart;
 pub mod rolling;

@@ -47,21 +47,6 @@ struct Run {
     _tmp: tempfile::TempDir,
 }
 
-/// The variables `scripts/test-shard.py` reads. The suite that runs this test sets some of them
-/// (`MASON_TEST_ENGINE=nextest` hands the script to `nextest-run.py`, which takes the fake `cargo`
-/// for one with nextest and writes no manifest), so none is inherited.
-const SCRIPT_ENV: [&str; 9] = [
-    "MASON_EMIT_MANIFEST",
-    "MASON_GATES",
-    "MASON_PREBUILT",
-    "MASON_SHARD",
-    "MASON_SHARDS",
-    "MASON_TEST_ENGINE",
-    "MASON_TEST_EXE_LIMIT_S",
-    "MASON_TEST_HELPERS_BUILT",
-    "RUSTDOC",
-];
-
 /// Writes `text` to `path` as an executable from a child process, so this process never holds a
 /// write handle on a file that is about to be executed (ETXTBSY).
 fn write_executable(path: &Path, text: &str) {
@@ -97,11 +82,7 @@ fn emit(pick: &[&str], skip: &str) -> Run {
         bindir.display(),
         std::env::var("PATH").unwrap_or_default()
     );
-    let mut script = Command::new("python3");
-    for name in SCRIPT_ENV {
-        script.env_remove(name);
-    }
-    let out = script
+    let out = Command::new("python3")
         .arg("-I")
         .arg(root().join("scripts/test-shard.py"))
         .arg("--run-json")
@@ -118,6 +99,19 @@ fn emit(pick: &[&str], skip: &str) -> Run {
         .env("FAKE_PKG", &pkg)
         .env("FAKE_SKIP", skip)
         .env("CARGO_TARGET_DIR", t.join("target"))
+        .env_remove("MASON_GATES")
+        .env_remove("MASON_PREBUILT")
+        .env_remove("MASON_EMIT_MANIFEST")
+        // The suite's command sets these, and MASON_TEST_ENGINE=nextest would hand the child to
+        // nextest-run.py and its `helpers/` layout; these tests check the libtest pack.
+        .env_remove("MASON_TEST_ENGINE")
+        .env_remove("MASON_SHARD")
+        .env_remove("MASON_SHARDS")
+        // The script reads these too, so the outcome does not depend on the suite's environment.
+        .env_remove("MASON_TEST_EXE_LIMIT_S")
+        .env_remove("MASON_TEST_MIN_WAIT_S")
+        .env_remove("MASON_TEST_HELPERS_BUILT")
+        .env_remove("RUSTDOC")
         .output()
         .unwrap();
     Run {

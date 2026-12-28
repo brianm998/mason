@@ -90,6 +90,13 @@ was left out. Such a run is never taken for a whole one: it pays no suite debt.
 This applies to every project, with test groups or without (#3133, decision 2965). Landing does
 not run a test again that a batch member's testing step passed on the member's current tree: the
 step's own runs, what it credited from an earlier tree, and the `run_check` passes it credited.
+
+A testing step's run **on this Mac** uses the task's worktree, so its passes are kept only when the
+tracked and untracked (not ignored) files were exactly `HEAD`'s tree both when the run started and
+when it ended, and `HEAD` did not move. They are kept apart, under their own kind, and only this
+rule of landing reads them: the nightly's reuse, debts, the known-red ledger, CI and whole-run
+evidence do not count them. As everywhere, a known red, a name that failed anywhere in the run, a
+credited pass and a cut run leave no pass, and a red takes back an earlier pass of the name.
 The names are left out of whole targets and packages as well as filtered lines, in the same pass
 as the groups. It covers the batch's pick, a batch suite run whole because it could not be
 narrowed or its definition changed, the re-check after a split and the rerun of a cut-off run.
