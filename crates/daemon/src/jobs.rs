@@ -6054,6 +6054,7 @@ impl TestChecks {
                 &self.wt,
                 TaskId(self.task),
                 &[name.to_string()],
+                "check",
                 &|t| d.progress_message(StepRunId(self.run), t),
             )
         });
