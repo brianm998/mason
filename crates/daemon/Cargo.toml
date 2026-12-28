@@ -52,6 +52,9 @@ regex = "1"
 serde_json = "1.0.154"
 tokio = { version = "1.54.1", features = ["rt-multi-thread", "macros", "sync", "time", "net"] }
 toml_edit = "0.25.18"
+# The inert part of a difference between two trees is told from the syntax (suites/since.rs).
+proc-macro2 = "1.0.107"
+syn = { version = "2.0.119", features = ["full", "parsing"] }
 tower = { version = "0.5", features = ["util"] }
 tracing = "0.1.44"
 tracing-subscriber = { version = "0.3.23", features = ["fmt", "env-filter"] }

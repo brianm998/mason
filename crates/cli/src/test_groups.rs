@@ -11,6 +11,7 @@ use serde_json::{json, Map, Value};
 pub const USAGE: &str = "\
 usage: mason project test-groups <P>                         the groups, their tests and time
        mason project test-groups <P> set <name> [--up-to S|none] [--steps a,b] [--on-red red|warn]
+                                   (steps: develop, testing, landing, nightly)
        mason project test-groups <P> remove <name>
        mason project test-groups <P> --preset time           fast (<1s), medium (<20s), slow
 a change that sets or unsets on_red also needs --yes (it weakens a guard)";
@@ -115,8 +116,12 @@ pub fn changes(ask: &Ask, settings: &Value) -> Result<Map<String, Value>, String
                 .map(|k| (k, Value::Null))
                 .collect();
             for (name, up_to, steps) in [
-                ("fast", Some(1), &["develop", "testing", "nightly"][..]),
-                ("medium", Some(20), &["testing", "nightly"][..]),
+                (
+                    "fast",
+                    Some(1),
+                    &["develop", "testing", "landing", "nightly"][..],
+                ),
+                ("medium", Some(20), &["testing", "landing", "nightly"][..]),
                 ("slow", None, &["nightly"][..]),
             ] {
                 if let Some(s) = up_to {
@@ -184,7 +189,7 @@ pub fn table(project: &str, test_groups: &Value) -> String {
     rows.push([
         "unmeasured".into(),
         "-".into(),
-        "testing,nightly".into(),
+        "testing,landing,nightly".into(),
         "red".into(),
         test_groups["summary"]["unmeasured"]
             .as_u64()
@@ -312,6 +317,7 @@ mod tests {
             "{t}"
         );
         assert!(lines[2].starts_with("unmeasured"), "{t}");
+        assert!(lines[2].contains(" testing,landing,nightly "), "{t}");
         assert!(table("p", &Value::Null).contains("no test groups"));
     }
 }

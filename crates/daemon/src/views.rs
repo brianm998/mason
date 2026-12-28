@@ -1003,6 +1003,13 @@ impl<'a> Ctx<'a> {
         let since = self.state_since(t);
         let in_state = self.now.saturating_sub(since);
         let typical = self.typical(t);
+        // Past the typical time, unless the owner holds it from landing (task 4179).
+        let slow = typical.is_some_and(|(_, hi)| t.state.is_step() && in_state > hi)
+            && self
+                .w
+                .waits
+                .get(&t.id)
+                .is_none_or(|x| x.class_name() != crate::landing_hold::CLASS);
         let model = if t.state.is_step() {
             let def = self.def_of(t);
             def.step(&t.step)
@@ -1123,13 +1130,13 @@ impl<'a> Ctx<'a> {
                 t,
                 self.now,
                 since,
-                typical.is_some_and(|(_, hi)| t.state.is_step() && in_state > hi),
+                slow,
                 &typical.map_or_else(String::new, |(lo, hi)| {
                     format!("usually {} to {} min", lo / 60_000, hi.div_ceil(60_000))
                 }),
             ),
             // Past the typical time is amber, never red: slow is not broken.
-            slow: typical.is_some_and(|(_, hi)| t.state.is_step() && in_state > hi),
+            slow,
             step: t.step.clone(),
             body: t.body.chars().take(2000).collect(),
             proposal: self
