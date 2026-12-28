@@ -818,10 +818,12 @@ fn applies(mode: &str, what: What) -> bool {
 
 /// The pause that stops `what` for `project`, if one is in force.
 pub fn paused(d: &Daemon, project: &str, what: What) -> Option<PauseRow> {
-    d.store
-        .pauses(now_ms())
-        .ok()?
-        .into_iter()
+    paused_in(&d.store.pauses(now_ms()).ok()?, project, what).cloned()
+}
+
+/// [`paused`] from the pauses in force, already read.
+pub fn paused_in<'a>(rows: &'a [PauseRow], project: &str, what: What) -> Option<&'a PauseRow> {
+    rows.iter()
         .find(|p| (p.project.is_empty() || p.project == project) && applies(&p.mode, what))
 }
 
@@ -1241,18 +1243,28 @@ pub fn known_red_tally(
     w: &mason_engine::World,
     now: u64,
 ) -> std::collections::BTreeMap<String, (usize, usize)> {
+    known_red_tally_in(d, w, now, &d.store.ledger().unwrap_or_default())
+}
+
+/// [`known_red_tally`] from the ledger, already read.
+pub fn known_red_tally_in(
+    d: &Daemon,
+    w: &mason_engine::World,
+    now: u64,
+    ledger: &[mason_store::LedgerRow],
+) -> std::collections::BTreeMap<String, (usize, usize)> {
     let mut causes: std::collections::BTreeMap<String, std::collections::BTreeSet<String>> =
         Default::default();
     let mut tests: std::collections::BTreeMap<String, usize> = Default::default();
-    for r in d.store.ledger().unwrap_or_default() {
-        if !counts_toward_ceiling(&r, now) {
+    for r in ledger {
+        if !counts_toward_ceiling(r, now) {
             continue;
         }
-        if let Some(n) = entry_project_name(d, w, &r) {
-            if owed_landed_at(w, &r).is_some_and(|at| now.saturating_sub(at) > rerun_grace_ms(d, &n)) {
+        if let Some(n) = entry_project_name(d, w, r) {
+            if owed_landed_at(w, r).is_some_and(|at| now.saturating_sub(at) > rerun_grace_ms(d, &n)) {
                 continue;
             }
-            causes.entry(n.clone()).or_default().insert(cause_key(&r));
+            causes.entry(n.clone()).or_default().insert(cause_key(r));
             *tests.entry(n).or_insert(0) += 1;
         }
     }
@@ -1321,35 +1333,64 @@ pub fn rerun_owed(d: &Arc<Daemon>, who: &str, project: &str) -> Result<Vec<u64>,
 /// entries than its ceiling (#2978)? Used to let its fixes past the in-flight cap and to rank
 /// the re-runs that would lift the freeze ahead of task checks.
 pub fn project_frozen(d: &Daemon, w: &mason_engine::World, project: &str, now: u64) -> bool {
-    if d.store
-        .freezes()
-        .unwrap_or_default()
-        .iter()
-        .any(|f| f.project == project)
-    {
-        return true;
-    }
-    known_red_counts(d, w, now)
-        .get(project)
-        .is_some_and(|n| *n > known_red_max_of(d, project))
+    project_frozen_in(
+        d,
+        w,
+        project,
+        now,
+        &d.store.ledger().unwrap_or_default(),
+        &d.store.freezes().unwrap_or_default(),
+    )
+}
+
+/// [`project_frozen`] from the ledger and the freezes, already read.
+pub fn project_frozen_in(
+    d: &Daemon,
+    w: &mason_engine::World,
+    project: &str,
+    now: u64,
+    ledger: &[mason_store::LedgerRow],
+    freezes: &[mason_store::FreezeRow],
+) -> bool {
+    freezes.iter().any(|f| f.project == project)
+        || known_red_tally_in(d, w, now, ledger)
+            .get(project)
+            .is_some_and(|(n, _)| *n > known_red_max_of(d, project))
 }
 
 /// Does a frozen `project` let task `t` past `max_in_flight`: it is the fix task of one of the
 /// project's unexpired base-red entries, or of its freeze?
 pub fn is_freeze_fix(d: &Daemon, w: &mason_engine::World, t: &Task, now: u64) -> bool {
+    is_freeze_fix_in(
+        d,
+        w,
+        t,
+        now,
+        &d.store.ledger().unwrap_or_default(),
+        &d.store.freezes().unwrap_or_default(),
+    )
+}
+
+/// [`is_freeze_fix`] from the ledger and the freezes, already read.
+pub fn is_freeze_fix_in(
+    d: &Daemon,
+    w: &mason_engine::World,
+    t: &Task,
+    now: u64,
+    ledger: &[mason_store::LedgerRow],
+    freezes: &[mason_store::FreezeRow],
+) -> bool {
     let Some(name) = d.project(t.project).map(|p| p.id.clone()) else {
         return false;
     };
-    let fix_of_entry = d.store.ledger().unwrap_or_default().iter().any(|r| {
+    let fix_of_entry = ledger.iter().any(|r| {
         r.source == "base" && r.expires_at > now && r.project == name && r.fix_task == Some(t.id.0)
     });
     (fix_of_entry
-        || d.store
-            .freezes()
-            .unwrap_or_default()
+        || freezes
             .iter()
             .any(|f| f.project == name && f.fix_task == Some(t.id.0)))
-        && project_frozen(d, w, &name, now)
+        && project_frozen_in(d, w, &name, now, ledger, freezes)
 }
 
 /// Freeze landing for a project whose unexpired known-red entries exceed its `known_red_max`
