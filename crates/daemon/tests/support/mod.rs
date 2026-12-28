@@ -1994,6 +1994,8 @@ impl Scratch {
         DAEMON_STARTED.with(|s| s.set(Some(Instant::now())));
         DAEMONS.with(|d| d.borrow_mut().push(child.id()));
         note_daemon(child.id());
+        #[cfg(unix)]
+        slots::note_dir(&self.data_dir);
         Masond {
             child,
             data_dir: self.data_dir.clone(),
