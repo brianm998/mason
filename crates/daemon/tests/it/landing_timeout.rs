@@ -222,8 +222,7 @@ echo "ok 1 - integration"
     let t2 = w.task("two", &[("x/two.txt", "2")]);
     wait_for("the split to run one task alone", 240, || held.exists());
     // Past the default cap of 30 minutes, while that probe hangs.
-    w.d.landing()
-        .advance_cause_clock(Duration::from_secs(3600));
+    w.d.landing().advance_cause_clock(Duration::from_secs(3600));
     // Nobody goes back at the cap: the two are tested apart, and each then hangs alone.
     wait_for("both to go back", 240, || {
         w.sent_back(t1).is_some() && w.sent_back(t2).is_some()

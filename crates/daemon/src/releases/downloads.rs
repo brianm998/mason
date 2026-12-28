@@ -417,7 +417,7 @@ pub fn numbers(d: &Daemon, project: &str) -> Option<Numbers> {
                 total: one.report.releases.iter().map(|r| r.total).sum(),
                 last_7d: one.report.releases.iter().map(|r| r.last_7d).sum(),
                 last_30d: one.report.releases.iter().map(|r| r.last_30d).sum(),
-            suspect: one.report.suspect,
+                suspect: one.report.suspect,
                 daily_30: daily_30(&one.report.buckets, as_of, tz),
                 as_of,
                 tracking_since: tracking,

@@ -47,7 +47,10 @@ fn a_batch_run_waiting_for_units_reports_units_free_and_holders() {
     assert!(text.starts_with("8 gha, 2 free"), "{text}");
     assert!(text.contains("6 of 8 in use"), "{text}");
     assert!(text.contains("check #1624"), "{text}");
-    assert!(b.batch_waits(15).is_empty(), "another batch's id is not a prefix match");
+    assert!(
+        b.batch_waits(15).is_empty(),
+        "another batch's id is not a prefix match"
+    );
     b.lease_close(run);
     b.lease_close(others);
 }

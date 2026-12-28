@@ -9,7 +9,14 @@ use mason_daemon::never_polled::{silent_pass, IDLE_NOTE, SILENT_REASON};
 use mason_daemon::Daemon;
 use std::sync::Arc;
 
-fn testing() -> (Scratch, Arc<Daemon>, TaskId, StepRunId, u64, tempfile::TempDir) {
+fn testing() -> (
+    Scratch,
+    Arc<Daemon>,
+    TaskId,
+    StepRunId,
+    u64,
+    tempfile::TempDir,
+) {
     let gate = tempfile::tempdir().unwrap();
     let ready = gate.path().join("ready");
     let cmd = format!(
@@ -20,10 +27,13 @@ fn testing() -> (Scratch, Arc<Daemon>, TaskId, StepRunId, u64, tempfile::TempDir
     let s = Scratch::new(&cmd, happy_script());
     let d = s.start();
     let t = file_task(&d, "silent test");
-    wait_for("test job", 60, || ready.exists() && state_of(&d, t) == State::Testing);
+    wait_for("test job", 60, || {
+        ready.exists() && state_of(&d, t) == State::Testing
+    });
     let run = d.world().unwrap().open_run(t).unwrap();
     let limits = &d.cfg.health.limits;
-    let now = mason_daemon::daemon::now_ms() + limits.stuck_min_ms.max(limits.host_silent_ms) + 60_000;
+    let now =
+        mason_daemon::daemon::now_ms() + limits.stuck_min_ms.max(limits.host_silent_ms) + 60_000;
     (s, d, t, run, now, gate)
 }
 
@@ -35,7 +45,10 @@ fn a_silent_test_step_whose_only_progress_is_the_idle_note_is_restarted() {
     assert_eq!(d.progress_of_task(t).len(), 1);
     assert_eq!(d.progress_of(run.0).unwrap().message, note);
     assert_eq!(silent_pass(&d, &d.world().unwrap(), now), vec![t.0]);
-    assert_eq!(d.store.auto_retry_reasons_since(t.0, 0).unwrap(), vec![SILENT_REASON]);
+    assert_eq!(
+        d.store.auto_retry_reasons_since(t.0, 0).unwrap(),
+        vec![SILENT_REASON]
+    );
 }
 
 #[test]
@@ -65,7 +78,13 @@ fn a_refused_silent_restart_is_recorded_with_its_reason() {
     let latest = d.world().unwrap().open_run(t).unwrap();
     assert!(silent_pass(&d, &snapshot, now).is_empty());
     let rows = d.store.interventions(0).unwrap();
-    let refusal = rows.iter().find(|i| i.task == Some(t.0) && i.kind == "silent_restart_refused").unwrap();
-    assert_eq!(refusal.reason, format!("already retried (run {} is running)", latest.0));
+    let refusal = rows
+        .iter()
+        .find(|i| i.task == Some(t.0) && i.kind == "silent_restart_refused")
+        .unwrap();
+    assert_eq!(
+        refusal.reason,
+        format!("already retried (run {} is running)", latest.0)
+    );
     assert!(d.store.auto_retry_reasons_since(t.0, 0).unwrap().is_empty());
 }

@@ -289,7 +289,12 @@ fn the_cause_cap_divides_the_suspects_and_sends_nobody_back() {
     h.cap();
     let row = h.first();
     assert!(row.parked.is_empty() && row.landed.is_empty(), "{row:?}");
-    for want in ["on_red.cause_cap", "nobody is sent back", "half 1", "half 2"] {
+    for want in [
+        "on_red.cause_cap",
+        "nobody is sent back",
+        "half 1",
+        "half 2",
+    ] {
         assert!(row.note.contains(want), "{want}: {}", row.note);
     }
     assert!(h.w.sent_back(h.bad).is_none());

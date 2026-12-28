@@ -180,13 +180,7 @@ fn a_fix_session_can_run_the_failing_test() {
     let repair = "printf '%s' \"$FAKE_PROMPT\" | grep -qF 'integration::batch failed with:' \
                   && echo repaired > repair";
     let mut turn = vec![call.clone(), json!({"sh": repair}), call];
-    turn.extend(
-        agent("test -f repair")
-            .as_array()
-            .unwrap()
-            .iter()
-            .cloned(),
-    );
+    turn.extend(agent("test -f repair").as_array().unwrap().iter().cloned());
     let w = fixture_of(Value::Array(turn), false, false, "", true);
     let (a, b) = pair(&w, "left");
     both_landed(&w, a, b);

@@ -126,7 +126,10 @@ pub(crate) fn record(store: &Store, batch: u64, report: &Report, run: Run) {
             if let Some(seen) = seen.filter(|t| !t.rerun_system.is_empty()) {
                 test.rerun_system.clone_from(&seen.rerun_system);
             }
-            if let Some(system) = systems.get(&test.suite).filter(|_| seen.is_some() || passed) {
+            if let Some(system) = systems
+                .get(&test.suite)
+                .filter(|_| seen.is_some() || passed)
+            {
                 test.rerun_system.clone_from(system);
             }
             match run {
