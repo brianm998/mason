@@ -665,6 +665,7 @@ pub fn tool_spec(tool: &str) -> Option<(String, Value)> {
                 "kind": {"type": "string", "enum": ["already_done", "duplicate", "not_a_problem"]},
                 "duplicate_of": {"type": "integer", "description": "duplicate: the other task's number"},
                 "evidence": {"type": "string", "description": "What shows it: a commit, a file and line, a test, the other task. Up to 2000 characters"},
+                "fixed_by": {"type": "string", "description": "already_done: the hash of the commit on the base that fixed it (7 to 40 hex characters)"},
                 "tried": tried_schema(TRIED_DESCRIPTION)
             }),
             &["kind", "evidence"],
@@ -2657,6 +2658,16 @@ pub fn validate_with(tool: &str, a: &Value, task_less: bool) -> Result<(), Vec<S
         "submit_close" => {
             text(a, "evidence", 2000, &mut p);
             tried(a, &mut p);
+            match a.get("fixed_by") {
+                None | Some(Value::Null) => {}
+                Some(v)
+                    if v.as_str().is_some_and(|h| {
+                        (7..=40).contains(&h.len()) && h.chars().all(|c| c.is_ascii_hexdigit())
+                    }) => {}
+                Some(v) => p.push(format!(
+                    "fixed_by: {v} is not a commit hash (7 to 40 hex characters)"
+                )),
+            }
             match a.get("kind").and_then(Value::as_str) {
                 Some("already_done" | "not_a_problem") => {}
                 Some("duplicate") => {
@@ -4430,6 +4441,12 @@ mod tests {
         assert!(!ok(json!({"kind": "duplicate", "evidence": "same change"})));
         assert!(!ok(json!({"kind": "already_done"})));
         assert!(!ok(json!({"kind": "later", "evidence": "x"})));
+        assert!(ok(
+            json!({"kind": "already_done", "evidence": "x", "fixed_by": "abc1234"})
+        ));
+        assert!(!ok(
+            json!({"kind": "already_done", "evidence": "x", "fixed_by": "HEAD"})
+        ));
         assert!(StepKind::Explore.terminal_tools().contains(&"submit_close"));
         assert!(StepKind::Explore.tools().contains(&"submit_close"));
         assert!(!StepKind::Develop.tools().contains(&"submit_close"));
