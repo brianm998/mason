@@ -24,6 +24,9 @@ pub enum Verdict {
     Red {
         failures: Vec<String>,
         why: String,
+        /// What the named failures do not explain ([`Results::unexplained`]). A red with any
+        /// is never closed as flaky, base-red or quarantined (#3979).
+        unexplained: Vec<String>,
     },
 }
 
@@ -40,7 +43,11 @@ pub fn judge(results: &Results, min_tests: u32, exit: Option<i32>) -> Verdict {
     let failures = results.failed_names();
     if !failures.is_empty() {
         let why = format!("{} failing", failures.len());
-        return Verdict::Red { failures, why };
+        return Verdict::Red {
+            failures,
+            why,
+            unexplained: results.unexplained(),
+        };
     }
     // Tests that starved for a test world did not run: the run proved less than it was asked to,
     // and its exit status is explained by them. Never a red by itself (the hung holder is its
@@ -60,6 +67,7 @@ pub fn judge(results: &Results, min_tests: u32, exit: Option<i32>) -> Verdict {
         return Verdict::Red {
             failures: vec![],
             why,
+            unexplained: results.unexplained(),
         };
     }
     if results.executed() < needed {
@@ -221,6 +229,8 @@ pub enum SuiteOutcome {
     Flaky,
     /// Failures excused as baseline or quarantined.
     Excused,
+    /// Every test that still failed is in a `warn` test group: it passes with a warning.
+    Warned,
     /// Force-skipped. A debt was recorded.
     Skipped,
     /// Ran but proved nothing.
@@ -274,9 +284,10 @@ impl SuiteOutcome {
         match self {
             SuiteOutcome::Proven | SuiteOutcome::Reused => Some(Closing::Verified),
             SuiteOutcome::NotSelected => None,
-            SuiteOutcome::Flaky | SuiteOutcome::Excused | SuiteOutcome::Skipped => {
-                Some(Closing::Unverified)
-            }
+            SuiteOutcome::Flaky
+            | SuiteOutcome::Excused
+            | SuiteOutcome::Warned
+            | SuiteOutcome::Skipped => Some(Closing::Unverified),
             SuiteOutcome::Vacuous | SuiteOutcome::Environmental | SuiteOutcome::Failed => {
                 Some(Closing::Unproven)
             }
@@ -290,6 +301,7 @@ impl SuiteOutcome {
             SuiteOutcome::NotSelected => "not selected for this change",
             SuiteOutcome::Flaky => "passed only on a rerun",
             SuiteOutcome::Excused => "failures excused (baseline or quarantine)",
+            SuiteOutcome::Warned => "warning: long tests failed",
             SuiteOutcome::Skipped => "skipped by force, a debt was recorded",
             SuiteOutcome::Vacuous => "ran but proved nothing",
             SuiteOutcome::Environmental => "could not run: the environment's fault",
@@ -365,6 +377,56 @@ mod tests {
             }
         );
         assert!(judge(&r, 1, Some(0)).is_green());
+    }
+
+    #[test]
+    fn a_killed_executable_beside_a_named_failure_is_kept_with_the_red() {
+        let mut suite = crate::Suite::new("cargo", "x", crate::ParserKind::Regex);
+        suite.pass_regex = Some(r"^test (.+) \.\.\. ok$".into());
+        suite.fail_regex = Some(r"^test (.+) \.\.\. FAILED$".into());
+        let parsed = |out: &str| crate::parse::parse(suite.parser, out, &suite).unwrap();
+        let other = "     Running unittests src/lib.rs (target/debug/deps/a-1)\n\n\
+                     running 1 test\ntest racy ... FAILED\n\n\
+                     test result: FAILED. 0 passed; 1 failed\n\
+                     error: test failed, to rerun pass `-p a --lib` (exit status 101)\n";
+        let killed = "     Running tests/it/main.rs (target/debug/deps/it-2)\n\n\
+                      running 2 tests\ntest quick ... ok\n\
+                      test hung has been running for over 60 seconds\n\
+                      (timed out after 1500 s)\n\
+                      error: test failed, to rerun pass `-p a --test it` (exit status 124)\n";
+        let r = parsed(&format!("{killed}{other}"));
+        match judge(&r, 1, Some(1)) {
+            Verdict::Red {
+                failures,
+                unexplained,
+                ..
+            } => {
+                assert_eq!(failures, names(&["racy"]));
+                assert_eq!(
+                    unexplained,
+                    names(&[
+                        "`-p a --test it` ended with exit status 124",
+                        "`it-2` printed no `test result:` line",
+                    ])
+                );
+            }
+            v => panic!("{v:?}"),
+        }
+        assert_eq!(r.not_finished(), names(&["hung"]));
+        // A failed test alone explains itself, also with what it printed quoting a header.
+        let quoted = other.replace(
+            "test result",
+            "---- racy stdout ----\n     Running tests/q.rs (q-3)\nrunning 1 test\n\n\
+             failures:\n    racy\n\ntest result",
+        );
+        assert!(parsed(&quoted).unexplained().is_empty());
+        // A signal is read from cargo's own `Caused by` line.
+        let signalled =
+            "  process didn't exit successfully: `/t/deps/it-2 -q` (signal: 9, SIGKILL: kill)\n";
+        assert_eq!(
+            parsed(signalled).unexplained(),
+            names(&["`it-2` ended with signal 9"])
+        );
     }
 
     #[test]

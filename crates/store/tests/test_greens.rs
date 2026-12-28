@@ -154,7 +154,9 @@ fn greens_written_before_the_compact_table_are_still_credited() {
         s.green_trees("p", "h", "github", 5).unwrap(),
         names(&["t1", "t2"])
     );
-    let mut rows = s.green_rows_of("p", &names(&["a", "b", "d"])).unwrap();
+    let mut rows = s
+        .green_rows_of("p", &names(&["a", "b", "d"]), &names(&["t1", "t2", "t3"]))
+        .unwrap();
     rows.sort();
     let a = |t: &str| (t.to_string(), "a".to_string());
     assert_eq!(rows, vec![a("t1"), a("t2")]);
@@ -213,4 +215,86 @@ fn an_id_no_green_refers_to_is_pruned() {
     );
     assert_eq!(count("test_greens"), 1);
     assert_eq!(s.credited_all("p", "h", "new", "github").unwrap().len(), 1);
+}
+
+/// A local develop pass (test groups) can be taken back by name, and the red full-run card, which
+/// reads any host kind, does not see it.
+#[test]
+fn develop_passes_are_dropped_by_name_and_are_no_green_rows() {
+    let (_d, st) = open();
+    let ab = names(&["a", "b"]);
+    st.put_test_greens("p", "h", "T", "develop", &ab, 1, 10)
+        .unwrap();
+    assert!(st
+        .green_rows_of("p", &ab, &names(&["T"]))
+        .unwrap()
+        .is_empty());
+
+    st.put_test_greens("p", "h", "T", "tree", &ab, 1, 10)
+        .unwrap();
+    st.drop_test_greens("p", "h", "T", "develop", &names(&["a", "unknown"]))
+        .unwrap();
+    let left = |kind: &str| -> Vec<String> {
+        let set = st.credited_all("p", "h", "T", kind).unwrap();
+        set.into_iter().collect()
+    };
+    assert_eq!(left("develop"), names(&["b"]));
+    assert_eq!(left("tree"), ab, "another host kind keeps its rows");
+    assert_eq!(st.green_rows_of("p", &ab, &names(&["T"])).unwrap().len(), 2);
+}
+
+#[test]
+fn green_rows_are_only_of_the_trees_asked_for() {
+    let (_d, s) = open();
+    let green = |tree: &str, test: &str, at: u64| {
+        s.put_test_greens("p", "h", tree, "github", &names(&[test]), 1, at)
+            .unwrap();
+    };
+    green("t1", "a", 10);
+    green("t1", "b", 10);
+    green("t2", "a", 20);
+    green("t3", "a", 30);
+    // A red as new as the green, under another definition and with a run note.
+    s.put_test_reds("p", "other", "t1", &names(&["b (over 900 s)"]), 10)
+        .unwrap();
+    let rows = |trees: &[&str]| {
+        let mut r = s
+            .green_rows_of("p", &names(&["a", "b"]), &names(trees))
+            .unwrap();
+        r.sort();
+        r
+    };
+    let a = |t: &str| (t.to_string(), "a".to_string());
+    assert_eq!(rows(&["t1", "t2"]), vec![a("t1"), a("t2")]);
+    assert_eq!(rows(&["t3", "none"]), vec![a("t3")]);
+    assert!(rows(&[]).is_empty());
+    assert!(s
+        .green_rows_of("p", &[], &names(&["t1"]))
+        .unwrap()
+        .is_empty());
+    // Lists longer than one statement takes are split.
+    let mut many: Vec<String> = (0..1_200).map(|i| format!("x{i}")).collect();
+    many.extend(names(&["t2", "a"]));
+    assert_eq!(s.green_rows_of("p", &many, &many).unwrap(), vec![a("t2")]);
+
+    // The marker moves with a green added at the same or an earlier time, and with a red.
+    let trees = names(&["t1", "t2"]);
+    let marker = || s.green_marker("p", &trees).unwrap();
+    let first = marker();
+    green("t3", "b", 40);
+    green("t1", "a", 50);
+    assert_eq!(marker(), first, "nothing new on these trees");
+    green("t2", "b", 20);
+    let second = marker();
+    assert_ne!(second, first);
+    green("t2", "c", 5);
+    let third = marker();
+    assert_ne!(third, second);
+    s.put_test_reds("p", "h", "t2", &names(&["a"]), 5).unwrap();
+    let fourth = marker();
+    assert_ne!(fourth, third);
+    // A local develop pass is no green row, so it moves nothing.
+    s.put_test_greens("p", "h", "t2", "develop", &names(&["b"]), 1, 60)
+        .unwrap();
+    assert_eq!(marker(), fourth);
 }

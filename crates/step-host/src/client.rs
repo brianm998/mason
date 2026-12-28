@@ -217,7 +217,7 @@ pub fn stop_or_reap(dir: &Path, grace_ms: u32, who: &str) -> bool {
             }
         }
         // No socket: the host is gone (or never came up), and waiting will not bring it back.
-        if !sock.exists() || k + 1 == STOP_TRIES {
+        if sock.symlink_metadata().is_err() || k + 1 == STOP_TRIES {
             break;
         }
         std::thread::sleep(STOP_PAUSE);
@@ -407,7 +407,7 @@ pub fn collect_to_file_until(
     }
 }
 
-#[cfg(all(test, unix))]
+#[cfg(test)]
 mod handshake_tests {
     use super::*;
 

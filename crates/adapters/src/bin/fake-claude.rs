@@ -77,6 +77,11 @@ fn message(partial: bool, sid: &str, id: u32, content: Value) {
     }
 }
 
+/// `sh`, or Git Bash on Windows, where `sh` need not be on the step's PATH (decision 0261).
+fn shell() -> std::path::PathBuf {
+    mason_platform::shell::shell_program().unwrap_or_else(|_| "sh".into())
+}
+
 fn head() -> String {
     let o = std::process::Command::new("git")
         .args(["rev-parse", "HEAD"])
@@ -95,21 +100,22 @@ fn subst(v: &Value) -> Value {
 }
 
 /// Like the MCP bridge: ride out a controller that is briefly away.
-fn connect() -> Option<UnixStream> {
-    let sock = std::env::var("MASON_CONTRACT_SOCK").ok()?;
+fn connect() -> Result<UnixStream, String> {
+    let sock = std::env::var("MASON_CONTRACT_SOCK").map_err(|e| e.to_string())?;
     let end = std::time::Instant::now() + std::time::Duration::from_secs(30);
     loop {
         match UnixStream::connect(&sock) {
-            Ok(s) => return Some(s),
-            Err(_) if std::time::Instant::now() >= end => return None,
+            Ok(s) => return Ok(s),
+            Err(e) if std::time::Instant::now() >= end => return Err(format!("{sock}: {e}")),
             Err(_) => std::thread::sleep(std::time::Duration::from_millis(100)),
         }
     }
 }
 
 fn call(tool: &str, args: &Value) -> (bool, String) {
-    let Some(mut s) = connect() else {
-        return (false, "contract unavailable".into());
+    let mut s = match connect() {
+        Ok(s) => s,
+        Err(why) => return (false, format!("contract unavailable: {why}")),
     };
     let _ = writeln!(
         s,
@@ -150,7 +156,7 @@ fn hooks(args: &[String], input: &Value) -> Vec<Value> {
         }
         for hook in entry["hooks"].as_array().into_iter().flatten() {
             let command = hook["command"].as_str().unwrap_or_default();
-            let child = std::process::Command::new("sh")
+            let child = std::process::Command::new(shell())
                 .args(["-c", command])
                 .stdin(std::process::Stdio::piped())
                 .stdout(std::process::Stdio::piped())
@@ -415,7 +421,7 @@ fn main() {
         } else if let Some(cmd) = a.get("sh").and_then(Value::as_str) {
             // The prompt is handed to the command, so a scripted "agent" can read what
             // it was told (its reserved numbers, say) the way a real one would.
-            let st = std::process::Command::new("sh")
+            let st = std::process::Command::new(shell())
                 .args(["-c", cmd])
                 .env("FAKE_PROMPT", &prompt)
                 .status();

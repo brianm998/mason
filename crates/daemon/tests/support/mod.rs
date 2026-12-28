@@ -221,6 +221,11 @@ pub struct Scratch {
 /// waits for a slot before its world exists, so the wait never counts against its
 /// deadlines. A test that already holds a world does not wait for its next one
 /// ([`slots::claim`]). `MASON_TEST_WORLDS` overrides the number.
+///
+/// The number is a node's ([`mason_daemon::node_run::node_test_worlds`]): two thirds of the
+/// cores, from 2 to 16. It was a quarter of the cores, at most 8, set on an 18-core Mac: on the
+/// 36-core coordinator the suites queued for those 8 while three quarters of the CPU was idle
+/// (2026-12-27).
 pub fn world_limit() -> usize {
     std::env::var("MASON_TEST_WORLDS")
         .ok()
@@ -228,7 +233,7 @@ pub fn world_limit() -> usize {
         .filter(|n| *n > 0)
         .unwrap_or_else(|| {
             let cpus = std::thread::available_parallelism().map_or(4, |n| n.get());
-            (cpus / 4).clamp(2, 8)
+            mason_daemon::node_run::node_test_worlds(cpus)
         })
 }
 
@@ -1099,10 +1104,23 @@ impl Scratch {
         s
     }
 
+    /// Diagnoses are off unless `extra` says `diagnose = true`, the opposite of the product's
+    /// default. With them on, a task that fails gets a recovery session; the scripted agent has
+    /// no turn for it, and a session with no verdict retries the task from develop, so a test
+    /// that looks late reads the retry instead of the failure (s1187, s69).
     pub fn write_project(&self, id: &str, test_cmd: &str, extra: &str) {
+        let says = |l: &str| {
+            l.trim_start()
+                .strip_prefix("diagnose")
+                .is_some_and(|r| r.trim_start().starts_with('='))
+        };
+        let diagnose = match extra.lines().any(says) {
+            true => "",
+            false => "diagnose = false\n",
+        };
         let toml = format!(
             "path = \"{repo}\"\nbase = \"main\"\nremote = \"origin\"\ntest = \"{test}\"\nclaude_bin = \"{fake}\"\n\
-             step_timeout_s = 120\ntest_timeout_s = 60\n{extra}\n[agent_env]\nFAKE_CLAUDE_SCRIPT = \"{script}\"\n",
+             step_timeout_s = 120\ntest_timeout_s = 60\n{diagnose}{extra}\n[agent_env]\nFAKE_CLAUDE_SCRIPT = \"{script}\"\n",
             repo = self.repo.display(),
             test = test_cmd,
             fake = bin("mason-adapters", "fake-claude").display(),
@@ -1385,6 +1403,18 @@ pub fn happy_script() -> Value {
     json!({"steps": {"explore": [explore_turn()], "develop": [develop_turn()]}})
 }
 
+/// A path in the temporary directory that no other test has. The clock is no part of it: macOS
+/// counts whole microseconds, so two tests that started together shared one directory.
+pub fn outside_path(name: &str) -> PathBuf {
+    static NEXT: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+    let n = NEXT.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+    let path = std::env::temp_dir().join(format!("{name}-{}-{n}", std::process::id()));
+    // A process that had this id before may have left one.
+    let _ = std::fs::remove_dir_all(&path);
+    let _ = std::fs::remove_file(&path);
+    path
+}
+
 /// Like `happy_script`, but every task commits a file of its own (see `UNIQUE_COMMIT`),
 /// for tests where tasks run one after another.
 pub fn unique_script() -> Value {
@@ -1427,6 +1457,12 @@ pub fn file_task(d: &Arc<Daemon>, title: &str) -> TaskId {
 /// hand-off, the brief and the alert say; the ladder's own steps are tested in `fallback_ladder`.
 pub fn file_task_ladder_spent(d: &Arc<Daemon>, title: &str) -> TaskId {
     let t = file_task(d, title);
+    spend_ladder(d, t);
+    t
+}
+
+/// Use up the retries from develop of `t`'s recovery ladder (see `file_task_ladder_spent`).
+pub fn spend_ladder(d: &Arc<Daemon>, t: TaskId) {
     for _ in 0..mason_daemon::fallback::MAX_DEVELOP_RETRIES {
         d.store
             .add_recovery(
@@ -1439,7 +1475,6 @@ pub fn file_task_ladder_spent(d: &Arc<Daemon>, title: &str) -> TaskId {
             )
             .unwrap();
     }
-    t
 }
 
 /// File a task with a body and an explicit explored claim and trust.
@@ -1792,10 +1827,7 @@ pub fn wait_state_settled(
 }
 
 /// Nothing the daemon does by itself will run failed task `t` again, so what a test reads of
-/// it holds. With diagnoses on (the default) a recovery session starts as soon as a task
-/// fails; the scripted agent has no turn for it, and a session with no verdict retries the
-/// task from develop, so a test that looks late reads the retry's failure and counts
-/// (s1187). Such a test sets `diagnose = false` in the project.
+/// it holds: its project has diagnoses off, as `Scratch::write_project` leaves them.
 pub fn assert_stays_failed(d: &Arc<Daemon>, t: TaskId) {
     assert_eq!(
         mason_daemon::diagnose::start(d, t, StepRunId(0), false),

@@ -1,0 +1,22 @@
+# SPDX-License-Identifier: GPL-3.0-or-later
+# cargo-nextest settings for the cargo-workspace suite (#3347, decision 3137). scripts/nextest-run.py
+# runs `cargo nextest run` with this file; the version is pinned in scripts/install-nextest.sh.
+
+[profile.default]
+# A red test does not stop the others: the suite wants every result.
+fail-fast = false
+# One retry. A test that fails and then passes is reported by nextest as FLAKY, and
+# scripts/nextest-run.py prints it as a flaky pass (`test-shard: rerun in place: <name>: ok`).
+retries = 1
+# A test running past a minute is reported SLOW (the daemon lists it if the run is killed); after
+# five of those periods nextest kills that one test, so a hang costs five minutes of one slot, not
+# the suite's whole 60 minutes.
+slow-timeout = { period = "60s", terminate-after = 5 }
+
+# The daemon's integration binary starts real daemons and waits for scratch-world slots, so its
+# tests are slower and queue on a busy machine: ten minutes before the kill. The per-test times in
+# MASON's store (the `--report-time` numbers) have not been read to pick tighter values per test;
+# add an override here, with the measured time, for any other test that needs more than 5 minutes.
+[[profile.default.overrides]]
+filter = "package(mason-daemon) & binary(it)"
+slow-timeout = { period = "120s", terminate-after = 5 }

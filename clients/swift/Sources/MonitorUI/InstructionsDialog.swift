@@ -116,6 +116,7 @@ struct InstructionsSteps: View {
     let model: MonitorModel
     let state: InstructionsState
     @Binding var showPrevious: Bool
+    @Environment(\.motion) private var motion
 
     var body: some View {
         VStack(alignment: .leading, spacing: theme.spacing) {
@@ -123,7 +124,7 @@ struct InstructionsSteps: View {
                 InstructionStepView(model: model, index: i, step: step, progress: state.progress[i])
             }
             if let p = state.previous {
-                Button(showPrevious ? "Hide the previous version" : "Show the previous version (\(p.version))") { showPrevious.toggle() }
+                Button(showPrevious ? "Hide the previous version" : "Show the previous version (\(p.version))") { motion.toggle($showPrevious) }
                     .buttonStyle(.plain)
                     .font(theme.small(.semibold)).underline()
                     .accessibilityIdentifier("instructions-previous")
@@ -135,9 +136,11 @@ struct InstructionsSteps: View {
                                 .textSelection(.enabled)
                         }
                     }
+                    .transition(.opacity)
                 }
             }
         }
+        .clipped()
     }
 }
 

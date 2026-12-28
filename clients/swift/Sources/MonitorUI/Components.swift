@@ -21,13 +21,16 @@ struct ProgressCells: View {
     let clock: LiveState
     let cells: [Mason_V1_ProgressCell]
     var slow: Bool = false
+    /// Whose cells these are, for their motion.
+    var context = ProgressMotionContext()
 
     var body: some View {
         HStack(spacing: theme.spacingSmall) {
             ForEach(Array(cells.enumerated()), id: \.offset) { _, c in
                 let quiet = c.state == .part && c.isStale(now: clock.daemonNow())
                 Cell(state: c.state, fill: c.state == .part ? c.fill : .outline,
-                     tint: (slow || quiet) && c.state == .part ? theme.slow : theme.accent)
+                     tint: (slow || quiet) && c.state == .part ? theme.slow : theme.accent,
+                     context: ProgressMotionContext(task: context.task, step: c.step, stamp: context.stamp))
                     .frame(width: theme.cell, height: theme.cell)
                     .hint(helpText(c))
                     .accessibilityLabel(c.spokenLabel)
@@ -199,34 +202,46 @@ struct Cell: View {
     let state: Mason_V1_CellState
     var fill: CellFill = .outline
     let tint: Color
+    var context = ProgressMotionContext()
+
+    /// How much of the cell is filled: all of a finished one, none of a waiting or unstarted one.
+    var fraction: Double {
+        switch (state, fill) {
+        case (.filled, _): return 1
+        case (.part, .proportional(let f)), (.part, .typical(let f)): return f
+        default: return 0
+        }
+    }
+
+    /// The typical figure is lighter than a real count: it is not a measured one.
+    var fillOpacity: Double {
+        if state == .part, case .typical = fill { return 0.4 }
+        return 1
+    }
 
     var body: some View {
         let shape = RoundedRectangle(cornerRadius: 2)
-        ZStack {
-            switch state {
-            case .filled:
-                shape.fill(tint)
-            case .part:
-                shape.stroke(tint, lineWidth: 1)
-                switch fill {
-                case .proportional(let f):
-                    GeometryReader { g in
-                        Rectangle().fill(tint).frame(width: g.size.width * f).clipShape(shape)
-                    }
-                case .typical(let f):
-                    // Lighter than a real count: this is the typical figure, not a measured one.
-                    GeometryReader { g in
-                        Rectangle().fill(tint.opacity(0.4)).frame(width: g.size.width * f).clipShape(shape)
-                    }
-                case .outline:
+        ProgressMotion(fraction: fraction, context: context, tint: tint) { step in
+            ZStack {
+                switch state {
+                case .filled:
                     EmptyView()
+                case .part, .hatched:
+                    shape.stroke(tint, lineWidth: 1)
+                default:
+                    shape.stroke(theme.border, lineWidth: 1)
                 }
-            case .hatched:
-                shape.stroke(tint, lineWidth: 1)
-                Hatch().stroke(tint, lineWidth: 1).clipShape(shape)
-            default:
-                shape.stroke(theme.border, lineWidth: 1)
+                // One fill for every state and kind, always drawn, so its width can grow.
+                GeometryReader { g in
+                    Rectangle().fill(tint.opacity(fillOpacity)).frame(width: g.size.width * fraction)
+                        .animation(step.grow, value: fraction)
+                }
+                .clipShape(shape)
+                if state == .hatched {
+                    Hatch().stroke(tint, lineWidth: 1).clipShape(shape)
+                }
             }
+            .animation(step.fade, value: tint)
         }
     }
 }
@@ -334,6 +349,24 @@ struct Pill: ViewModifier {
 
 extension View {
     func pill(prominent: Bool = false) -> some View { modifier(Pill(prominent: prominent)) }
+}
+
+/// A small label in a coloured border. The corner is the one of a one-line label (half its
+/// height, scaled with the text zoom), so a label that wraps keeps it and its text stays inside.
+struct BorderedLabel: ViewModifier {
+    @Environment(\.theme) private var theme
+    let color: Color
+
+    func body(content: Content) -> some View {
+        content
+            .padding(.horizontal, CGFloat(6 * theme.scale))
+            .padding(.vertical, CGFloat(theme.scale))
+            .background(RoundedRectangle(cornerRadius: CGFloat(8 * theme.scale), style: .circular).strokeBorder(color))
+    }
+}
+
+extension View {
+    func borderedLabel(_ color: Color) -> some View { modifier(BorderedLabel(color: color)) }
 }
 
 public func copyToPasteboard(_ s: String) {
@@ -877,7 +910,8 @@ struct ApprovalView: View {
     var project = ""
     @State private var standingDuration = StandingDuration.default
     @State private var reason = ""
-    @State private var rejecting = false
+    @State var rejecting = false
+    @Environment(\.motion) private var motion
     @State private var priority = MonitorModel.defaultApprovalPriority
 
     /// The raw path list, hash, branch and diff command: what a person who reads the diff needs.
@@ -940,7 +974,7 @@ struct ApprovalView: View {
                             .disabled(model.isBusy(task: task))
                             .accessibilityIdentifier("approval:\(task):send-back")
                     }
-                    Button { rejecting.toggle() } label: { PendingLabel(text: "Reject", pending: model.pendingCommand(task: task, action: "reject")) }
+                    Button { motion.toggle($rejecting) } label: { PendingLabel(text: "Reject", pending: model.pendingCommand(task: task, action: "reject")) }
                         .buttonStyle(.plain)
                         .disabled(model.isBusy(task: task))
                         .accessibilityIdentifier("approval:\(task):reject")
@@ -953,11 +987,12 @@ struct ApprovalView: View {
                     HStack(alignment: .top) {
                         TextField("Why? (optional)", text: $reason, axis: .vertical)
                             .textFieldStyle(.roundedBorder).font(theme.body())
-                            .onSubmit { model.reject(task, reason: reason); reason = ""; rejecting = false }
+                            .onSubmit { sendRejection() }
                             .accessibilityIdentifier("approval:\(task):reason")
-                        Button("Send rejection") { model.reject(task, reason: reason); reason = ""; rejecting = false }
+                        Button("Send rejection") { sendRejection() }
                             .accessibilityIdentifier("approval:\(task):send-reject")
                     }
+                    .transition(.opacity)
                 }
             } else if model.connected {
                 Text("Only the owner can approve or reject. You are connected as \(model.identity).")
@@ -970,10 +1005,17 @@ struct ApprovalView: View {
             }
         }
         .padding(theme.spacingLarge)
+        .clipped()
         .background(RoundedRectangle(cornerRadius: theme.radius).fill(theme.attentionTint))
         .overlay(RoundedRectangle(cornerRadius: theme.radius).stroke(theme.attention, lineWidth: 1))
         .accessibilityElement(children: .contain)
         .accessibilityIdentifier("approval:\(task)")
+    }
+
+    private func sendRejection() {
+        model.reject(task, reason: reason)
+        reason = ""
+        motion.run(motion.normal) { rejecting = false }
     }
 }
 
@@ -990,7 +1032,8 @@ struct ActionButtons: View {
     var skipAllTesting = true
     /// The phone task page's bottom bar: Chat, up to three actions as buttons, or one Actions menu.
     var asBottomBar = false
-    @State private var otherOpen = false
+    @State var otherOpen = false
+    @Environment(\.motion) private var motion
     @State private var confirm: String?
 
     /// The daemon's actions this platform may show: with agent sessions off there is no Open session.
@@ -1008,6 +1051,7 @@ struct ActionButtons: View {
                     HStack(spacing: theme.spacing) { buttons }
                     VStack(alignment: .leading, spacing: theme.spacing) { buttons }
                 }
+                .clipped()
             }
         }
         .alert(OpenSession.confirmQuestion, isPresented: Binding(
@@ -1052,12 +1096,12 @@ struct ActionButtons: View {
         }
         ForEach(all.filter { !hidden.contains($0) }, id: \.self) { a in button(a) }
         if !hidden.isEmpty {
-            Button { otherOpen.toggle() } label: {
+            Button { motion.toggle($otherOpen) } label: {
                 Text(otherOpen ? "Other actions ▾" : "Other actions ▸").font(theme.body()).foregroundStyle(theme.muted)
             }
             .buttonStyle(.plain).touchTarget()
             .accessibilityIdentifier("action:\(row.id):other-actions")
-            if otherOpen { ForEach(hidden, id: \.self) { a in button(a) } }
+            if otherOpen { ForEach(hidden, id: \.self) { a in button(a).transition(.opacity) } }
         }
         errorLines
     }

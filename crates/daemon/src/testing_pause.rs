@@ -376,13 +376,18 @@ pub fn full_finished(d: &Daemon, pid: ProjectId, row: &mason_store::FullTestRow,
             paid += 1;
         }
     }
+    // A run with only warnings is recorded green: say what it is.
+    let said = row.note.find(crate::warnred::WARNING).map_or_else(
+        || "is green".to_string(),
+        |at| format!("passed with a warning ({})", &row.note[at..]),
+    );
     crate::attention::intervene(
         d,
         "testing_pause_green",
         None,
         "mason",
         &format!(
-            "testing pause #{}: the full test of {} is green; {paid} debt(s) paid",
+            "testing pause #{}: the full test of {} {said}; {paid} debt(s) paid",
             p.id,
             full_test::short(&row.commit)
         ),

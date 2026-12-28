@@ -39,9 +39,11 @@ pub mod release;
 pub mod release_auto;
 pub mod reset_text;
 pub mod restart;
+pub mod rolling;
 mod task;
 pub mod task_badge;
 pub mod task_graph;
+pub mod test_groups;
 pub mod testing_level;
 pub mod usage_text;
 

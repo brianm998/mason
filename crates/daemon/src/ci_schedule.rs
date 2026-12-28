@@ -20,6 +20,7 @@ use mason_core::full_test as full;
 use mason_core::*;
 use mason_store::{FullTestRow, ScheduleRow};
 use serde_json::{json, Value};
+use std::collections::BTreeMap;
 use std::sync::Arc;
 
 /// Lines of a failed job's log kept for its task.
@@ -40,6 +41,10 @@ pub trait Host {
     /// A longer end of the job's log, for finding which tests failed.
     fn log_long(&self, job: u64) -> Option<String> {
         self.log_tail(job)
+    }
+    /// The whole log as far as it is kept, for the test history (#3750).
+    fn log_full(&self, job: u64) -> Option<String> {
+        self.log_long(job)
     }
     fn rerun_failed(&self, run: u64) -> Result<(), String>;
     /// Cancel a run that is still going.
@@ -68,6 +73,9 @@ impl Host for GitHub {
     }
     fn log_long(&self, job: u64) -> Option<String> {
         self.job_log_tail(job, 4000)
+    }
+    fn log_full(&self, job: u64) -> Option<String> {
+        self.job_log_tail(job, 200_000)
     }
     fn rerun_failed(&self, run: u64) -> Result<(), String> {
         GitHub::rerun_failed(self, run).map_err(|e| e.to_string())
@@ -400,6 +408,48 @@ fn record_red(d: &Daemon, pid: ProjectId, schedule: &str, commit: &str, red: &[f
     }
 }
 
+/// Keep on the running full test of `commit` that it ended with a warning.
+fn note_warning(d: &Daemon, pid: ProjectId, schedule: &str, commit: &str, what: &str) {
+    let project = project_name(d, pid);
+    let rows = d.store.full_tests(&project, schedule).unwrap_or_default();
+    if let Some(id) = open_row(&rows, commit) {
+        let _ = d.store.append_full_test_note(id, what);
+    }
+}
+
+/// The red jobs among `logs` that are only warnings, with the tests each named.
+fn warned_jobs(d: &Daemon, pid: ProjectId, logs: &[JobLog]) -> BTreeMap<String, Vec<String>> {
+    let project = project_name(d, pid);
+    if !crate::test_groups::any_warn(d, &project) {
+        return BTreeMap::new();
+    }
+    let def = d.current_def(pid);
+    logs.iter()
+        .filter_map(|l| {
+            let names = crate::warnred::ci_job_warned(d, &project, &def, &l.job, &l.log)?;
+            Some((l.job.clone(), names))
+        })
+        .collect()
+}
+
+/// Whether a red unit of a run is only a warning: it names tests, the whole log of each of its
+/// jobs accounts for every failure, and the tests are all in `warn` groups. A job may fail
+/// ordinary tests beside them: those are their own cause.
+fn unit_warned(d: &Daemon, pid: ProjectId, logs: &[JobLog], u: &Unit) -> bool {
+    let project = project_name(d, pid);
+    if u.group.is_some() || u.names.is_empty() || !crate::test_groups::any_warn(d, &project) {
+        return false;
+    }
+    let def = d.current_def(pid);
+    u.jobs.iter().all(|job| {
+        logs.iter().any(|l| {
+            l.job == *job
+                && crate::warnred::ci_log_names(&l.log).is_some()
+                && crate::warnred::ci_names_warned(d, &project, &def, job, &u.names)
+        })
+    })
+}
+
 /// The record says a test is running but nothing is followed (it was lost): it was cut off.
 fn cut_off_lost(d: &Daemon, pid: ProjectId, schedule: &str) {
     finish_full_of(
@@ -411,6 +461,14 @@ fn cut_off_lost(d: &Daemon, pid: ProjectId, schedule: &str) {
         "",
         "lost: nothing followed it",
     );
+}
+
+/// Whether the newest full test of a `suites` schedule is a nightly with no end on record. When
+/// no job of the schedule runs in this daemon, an earlier one took it down: the nightly is due
+/// again now, not at its next time of day.
+pub fn lost_nightly(rows: &[FullTestRow]) -> bool {
+    rows.first()
+        .is_some_and(|r| r.finished_ms == 0 && r.trigger == full::NIGHTLY)
 }
 
 /// The tip is fully tested, or a full test of it is running, or the changes since the last one
@@ -633,9 +691,27 @@ pub fn suites_as(
             started_ms: now,
             ..Default::default()
         });
-        let whole = match crate::suites::run_whole(d, pid, &ci.suites, &tip, asked.force, &|| {
-            !d.is_shutting_down()
-        }) {
+        // Under test groups the nightly is what times every test and sorts the groups again, so
+        // a suite some other run (a CI job) proved green at this commit still runs.
+        let timing = asked.trigger == full::NIGHTLY
+            && crate::test_groups::groups_of(d, &project_name(d, pid)).is_some();
+        let force = asked.force || timing;
+        let rank = if timing {
+            crate::suites::WholeRank::Landing
+        } else {
+            crate::suites::WholeRank::Below
+        };
+        let res =
+            crate::suites::run_whole_ranked(d, pid, &ci.suites, &tip, force, rank, &|| {
+                !d.is_shutting_down()
+            });
+        // A stopping daemon took the run down with it: a red here is no verdict. The row stays
+        // open, which is what starts the nightly again in the next daemon ([`lost_nightly`]).
+        let green = res.as_ref().is_ok_and(|w| !w.red());
+        if asked.trigger == full::NIGHTLY && !green && d.is_shutting_down() {
+            return Ok("cut off by a restart; it starts again with the next daemon".into());
+        }
+        let whole = match res {
             Ok(w) => w,
             Err(e) => {
                 finish_full(d, pid, asked.schedule, full::CUT_OFF, "");
@@ -645,6 +721,15 @@ pub fn suites_as(
         let verdict = if whole.red() { full::RED } else { full::GREEN };
         // The range names the last green before this commit, so it is read before the row ends.
         let range = range_note(d, pid, asked.schedule, &whole.tip);
+        let warnings: Vec<&str> = whole
+            .suites
+            .iter()
+            .filter(|s| s.state == WholeState::Warned)
+            .map(|s| s.note.as_str())
+            .collect();
+        if !warnings.is_empty() {
+            note_warning(d, pid, asked.schedule, &whole.tip, &warnings.join("; "));
+        }
         finish_full(d, pid, asked.schedule, verdict, "");
         let base = d.project(pid).map(|p| p.base.clone()).unwrap_or_default();
         let mut filed = vec![];
@@ -680,7 +765,7 @@ pub fn suites_as(
         note_testing_pause(d, pid, asked.schedule, &filed.join(", "));
         let counts = |st: WholeState| whole.suites.iter().filter(|s| s.state == st).count();
         Ok(format!(
-            "ran {} suite(s) on {}: {verdict} ({} green, {} already green, {} flaky, {} excused, {} red){}",
+            "ran {} suite(s) on {}: {verdict} ({} green, {} already green, {} flaky, {} excused, {} red){}{}",
             whole.suites.len(),
             full::short(&whole.tip),
             counts(WholeState::Green),
@@ -688,6 +773,11 @@ pub fn suites_as(
             counts(WholeState::Flaky),
             counts(WholeState::Excused),
             counts(WholeState::Red),
+            if warnings.is_empty() {
+                String::new()
+            } else {
+                format!("; {}", warnings.join("; "))
+            },
             if filed.is_empty() {
                 String::new()
             } else {
@@ -973,6 +1063,16 @@ pub fn dispatch_as(
         let mut inputs = dispatch_inputs(ci, m_ceiling, left_out.is_some());
         let (_, limit, share) = d.broker.gha_use();
         let cap = cap_max_runners(&mut inputs, full_runner_cap(limit, share));
+        // Size the shards by the measured times, when the workflow takes them (#3750).
+        let takes = repo
+            .file_at_tip(&format!(".github/workflows/{}", ci.workflow))
+            .is_ok_and(|w| w.contains("exit_weights:"));
+        if takes {
+            let weights = crate::rolling::weights_input(d, &project_name(d, pid));
+            if !weights.is_empty() {
+                inputs.push(("exit_weights".to_string(), weights));
+            }
+        }
         host.dispatch(&ci.workflow, &branch, &inputs)?;
         d.broker.note_full_run(&row.name, cap, now);
         let _ = d.store.add_full_test(&FullTestRow {
@@ -1124,7 +1224,7 @@ fn is_cut(c: &str) -> bool {
 /// The priority of a task filed for a red the schedule found. MASON's own project files them
 /// urgent: a red full test holds nothing, so priority is what gets the fix done first (and a
 /// `green:` update channel waits for it). Tasks of other projects keep `Normal`.
-fn red_priority(d: &Daemon, pid: ProjectId) -> Priority {
+pub(crate) fn red_priority(d: &Daemon, pid: ProjectId) -> Priority {
     if d.project(pid).is_some_and(crate::selfguard::is_self) {
         Priority::Urgent
     } else {
@@ -1278,6 +1378,7 @@ pub fn follow(
             format!("run {} was cancelled; not rerun, nothing filed", f.run_id)
         }
         (Step::Check, Some(r)) => {
+            record_jobs(d, pid, host, f.run_id, &r.sha);
             let outdated = repo.fetch().is_ok() && repo.tip().is_ok_and(|t| t != r.sha);
             match check(host, &mut f, outdated, &r.workflow, &ci.group_by) {
                 Ok(Checked::Rerunning(say)) => {
@@ -1295,19 +1396,26 @@ pub fn follow(
                     // Not rerun, but the run did find these jobs red at its own commit: that
                     // is a finished red full test (#1719), and its reds get their tasks (named
                     // jobs are skipped like on every other path) so the hold has a fix to wait on.
+                    let warned = warned_jobs(d, pid, &logs);
+                    let all_warned = !red.is_empty()
+                        && red.iter().all(|j| warned.contains_key(&j.job));
+                    let red: Vec<full::RedJob> = red
+                        .into_iter()
+                        .filter(|j| !warned.contains_key(&j.job))
+                        .collect();
                     record_red(d, pid, name, &r.sha, &red);
                     let mut parts =
                         file_groups(d, pid, ci, name, r, &jobs, &grouped, &logs, &branch, false);
                     parts.extend(note_never_run(d, pid, never));
-                    finish_full_of(
-                        d,
-                        pid,
-                        name,
-                        &r.sha,
-                        full::RED,
-                        &r.url,
-                        "first attempt red; develop had moved on, so not rerun",
-                    );
+                    let (verdict, why) = if all_warned {
+                        (full::GREEN, "only warnings; develop had moved on, so not rerun")
+                    } else {
+                        (
+                            full::RED,
+                            "first attempt red; develop had moved on, so not rerun",
+                        )
+                    };
+                    finish_full_of(d, pid, name, &r.sha, verdict, &r.url, why);
                     format!("{say}; {}", parts.join("; "))
                 }
                 Ok(Checked::Cut { say, never }) => {
@@ -1350,6 +1458,7 @@ pub fn follow(
             }
         }
         (Step::Classify, Some(r)) => {
+            record_jobs(d, pid, host, f.run_id, &r.sha);
             match classify_and_file(d, pid, ci, name, host, &f, r, &branch) {
                 Ok((say, verdict, red)) => {
                     // Before the row ends, so a finished red is never seen without its jobs.
@@ -1381,6 +1490,22 @@ pub fn follow(
     };
     row.follow.clear();
     say
+}
+
+/// Keep what the test jobs of a finished full run did, for the rolling full test (#3750).
+/// Only for a project that has one: it reads whole logs.
+fn record_jobs(d: &Daemon, pid: ProjectId, host: &dyn Host, run: u64, sha: &str) {
+    let Some(p) = d.project(pid) else { return };
+    if !p.schedules().iter().any(|s| s.rolling.is_some()) {
+        return;
+    }
+    for j in host.jobs(run).unwrap_or_default() {
+        if j.name.starts_with("test") || j.name.starts_with("exit-scripts") {
+            if let Some(log) = host.log_full(j.id) {
+                crate::rolling::record_log(d, &p.id, sha, &j.name, &log);
+            }
+        }
+    }
 }
 
 /// The first attempt finished. `Ok(None)` when it was green; otherwise the failures are taken
@@ -1668,7 +1793,18 @@ fn classify_and_file(
             grouped.infra + grouped.unfinished
         ));
     }
-    let verdict = if grouped.groups.iter().any(|g| g.kind == Kind::Red) {
+    // A job that only failed `warn` group tests is not red, and no hold waits on it.
+    let warned = warned_jobs(d, pid, &logs);
+    let red_jobs: Vec<full::RedJob> = red_jobs
+        .into_iter()
+        .filter(|r| !warned.contains_key(&r.job))
+        .collect();
+    let real_red = grouped
+        .groups
+        .iter()
+        .filter(|g| g.kind == Kind::Red)
+        .any(|g| g.legs.iter().any(|l| !warned.contains_key(&l.job)));
+    let verdict = if real_red {
         full::RED
     } else if grouped.groups.is_empty() && grouped.infra + grouped.unfinished > 0 {
         full::CUT_OFF
@@ -1768,7 +1904,20 @@ fn file_groups(
 
     let mut covered = vec![];
     let mut red = vec![];
-    for u in full_causes::units(logs) {
+    let (warned, units): (Vec<Unit>, Vec<Unit>) = full_causes::units(logs)
+        .into_iter()
+        .partition(|u| unit_warned(d, pid, logs, u));
+    let warning = (!warned.is_empty()).then(|| {
+        let names: Vec<&str> = warned
+            .iter()
+            .flat_map(|u| u.names.iter().map(String::as_str))
+            .collect();
+        crate::warnred::note(&names)
+    });
+    if let Some(w) = &warning {
+        note_warning(d, pid, name, &run.sha, w);
+    }
+    for u in units {
         let called = u
             .group
             .clone()
@@ -1997,6 +2146,7 @@ fn file_groups(
     if !failed.is_empty() {
         parts.push(format!("could not file: {}", failed.join(", ")));
     }
+    parts.extend(warning);
     parts
 }
 
@@ -2150,10 +2300,7 @@ fn open_fixes(d: &Daemon, project: &str, schedule: &str) -> Vec<u64> {
     let Ok(w) = d.world() else {
         return vec![];
     };
-    let marks = [
-        format!("Filed by the schedule `{schedule}`."),
-        format!("Filed by the scheduled CI run `{schedule}`."),
-    ];
+    let marks = fix_marks(schedule);
     let mut ids: Vec<u64> = w
         .tasks
         .values()
@@ -2163,6 +2310,70 @@ fn open_fixes(d: &Daemon, project: &str, schedule: &str) -> Vec<u64> {
         .collect();
     ids.sort_unstable();
     ids
+}
+
+/// The fix tasks of the red full tests of `project`, in any state: for each schedule whose last
+/// finished full test is red, what it filed since its last green one. Flaky tasks are no fix of
+/// the red. The record is the one the filing leaves: the task's body names its schedule.
+pub(crate) fn red_run_fixes(d: &Daemon, project: &str) -> Vec<u64> {
+    let Some(pid) = d.project_id_by_name(project) else {
+        return vec![];
+    };
+    let (Some(p), Ok(w)) = (d.project(pid), d.world()) else {
+        return vec![];
+    };
+    let mut ids = vec![];
+    for spec in p.schedules() {
+        if spec.kind != "ci" && spec.kind != "suites" {
+            continue;
+        }
+        let rows = d.store.full_tests(&p.id, &spec.name).unwrap_or_default();
+        let mut done = rows
+            .iter()
+            .filter(|r| r.finished_ms != 0 && (r.verdict == full::GREEN || r.verdict == full::RED));
+        if done.next().is_none_or(|r| r.verdict != full::RED) {
+            continue;
+        }
+        let since = done
+            .find(|r| r.verdict == full::GREEN)
+            .map_or(0, |r| r.started_ms);
+        let marks = fix_marks(&spec.name);
+        ids.extend(
+            w.tasks
+                .values()
+                .filter(|t| t.project == pid && t.enqueued_at.0 >= since)
+                .filter(|t| !t.title.contains(" flaky on "))
+                .filter(|t| marks.iter().any(|m| t.body.contains(m.as_str())))
+                .map(|t| t.id.0),
+        );
+    }
+    ids.sort_unstable();
+    ids.dedup();
+    ids
+}
+
+/// The jobs whose failed first attempt a followed run of `project` is running again.
+pub(crate) fn rerunning_jobs(d: &Daemon, project: &str) -> Vec<String> {
+    let Some(p) = d.project_id_by_name(project).and_then(|i| d.project(i)) else {
+        return vec![];
+    };
+    p.schedules()
+        .iter()
+        .filter_map(|spec| {
+            let name = crate::schedule::row_name(&p.id, &spec.name);
+            decode(&d.store.schedule(&name).ok()??.follow)
+        })
+        .filter(|f| f.phase == Phase::Await2)
+        .flat_map(|f| f.failures.into_iter().map(|x| x.job))
+        .collect()
+}
+
+/// The last line of a body a schedule's red files.
+fn fix_marks(schedule: &str) -> [String; 2] {
+    [
+        format!("Filed by the schedule `{schedule}`."),
+        format!("Filed by the scheduled CI run `{schedule}`."),
+    ]
 }
 
 /// What `mason status`, `mason schedule list` and the monitor show for one full-test schedule.
@@ -2254,7 +2465,7 @@ pub fn full_view(d: &Daemon, project: &ProjectCfg, spec: &Spec) -> Value {
 
 /// [`full_view`] for a schedule row (`project/name`); null for anything else.
 pub fn full_view_of_row(d: &Daemon, row: &ScheduleRow) -> Value {
-    if row.kind != "ci" && row.kind != "suites" {
+    if !["ci", "suites", "rolling"].contains(&row.kind.as_str()) {
         return Value::Null;
     }
     let Some((p, s)) = row.name.split_once('/') else {
@@ -2266,7 +2477,10 @@ pub fn full_view_of_row(d: &Daemon, row: &ScheduleRow) -> Value {
             pc.schedules()
                 .into_iter()
                 .find(|x| x.name == s)
-                .map(|spec| full_view(d, pc, &spec))
+                .map(|spec| match spec.kind.as_str() {
+                    "rolling" => crate::rolling::view(d, pc, &spec),
+                    _ => full_view(d, pc, &spec),
+                })
         })
         .unwrap_or(Value::Null)
 }
@@ -2278,6 +2492,8 @@ pub fn full_views(d: &Daemon) -> Vec<Value> {
         for spec in p.schedules() {
             if spec.kind == "ci" || spec.kind == "suites" {
                 out.push(full_view(d, p, &spec));
+            } else if spec.kind == "rolling" {
+                out.push(crate::rolling::view(d, p, &spec));
             }
         }
     }

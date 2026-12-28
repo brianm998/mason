@@ -486,6 +486,16 @@ fn stop_child(s: &Shared, grace_ms: u32) {
     tree.signal(Signal::Kill);
 }
 
+/// The handle a controller's commands are read from, without the handshake's read timeout.
+///
+/// Clearing the timeout is best effort: a controller that sends `Stop` closes at once, and macOS
+/// then answers `setsockopt` with `EINVAL` while the frame is still unread. Giving up there lost
+/// the stop, and the command ran on past its time limit. Nothing can block on a closed peer.
+fn command_reader(stream: &UnixStream) -> io::Result<UnixStream> {
+    let _ = stream.set_read_timeout(None);
+    stream.try_clone()
+}
+
 fn serve(mut stream: UnixStream, s: &Arc<Shared>) -> Result<(), ProtoError> {
     stream.set_read_timeout(Some(Duration::from_secs(5)))?;
     let version = match protocol::read_frame(&mut stream)? {
@@ -513,8 +523,7 @@ fn serve(mut stream: UnixStream, s: &Arc<Shared>) -> Result<(), ProtoError> {
     )?;
 
     // Reader thread: Attach / Stop / Release arrive here, in any order.
-    stream.set_read_timeout(None)?;
-    let mut rd = stream.try_clone()?;
+    let mut rd = command_reader(&stream)?;
     let (tx, rx) = channel::<u64>();
     let closed = Arc::new(AtomicBool::new(false));
     {
@@ -569,7 +578,9 @@ fn serve(mut stream: UnixStream, s: &Arc<Shared>) -> Result<(), ProtoError> {
             if closed.load(Ordering::SeqCst) {
                 return Ok(());
             }
-            if g.size > off {
+            // Once the exit is recorded, its length is all there is to send: whatever a
+            // grandchild prints later stays in the journal only.
+            if g.exit.as_ref().map_or(g.size, |r| r.output_len) > off {
                 break Some(Frame::Data {
                     offset: off,
                     bytes: vec![],
@@ -595,7 +606,7 @@ fn serve(mut stream: UnixStream, s: &Arc<Shared>) -> Result<(), ProtoError> {
                     .unwrap_or_else(|e| e.into_inner())
                     .0;
         };
-        let size = g.size;
+        let size = g.exit.as_ref().map_or(g.size, |r| r.output_len);
         drop(g);
         match next {
             Some(Frame::Data { .. }) => {
@@ -627,5 +638,23 @@ fn serve(mut stream: UnixStream, s: &Arc<Shared>) -> Result<(), ProtoError> {
                 last_hb = Instant::now();
             }
         }
+    }
+}
+
+#[cfg(all(test, unix))]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn a_stop_from_a_controller_that_already_closed_is_still_read() {
+        let (host, mut controller) = std::os::unix::net::UnixStream::pair().unwrap();
+        host.set_read_timeout(Some(Duration::from_secs(5))).unwrap();
+        protocol::write_frame(&mut controller, &Frame::Stop { grace_ms: 7 }).unwrap();
+        drop(controller);
+        let mut rd = command_reader(&host).unwrap();
+        assert!(matches!(
+            protocol::read_frame(&mut rd),
+            Ok(Frame::Stop { grace_ms: 7 })
+        ));
     }
 }

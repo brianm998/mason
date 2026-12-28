@@ -67,6 +67,7 @@ struct PhoneCollapsibleSection<Content: View>: View {
     @Environment(\.theme) var theme
     let title: String
     @State private var open: Bool
+    @Environment(\.motion) private var motion
     @ViewBuilder let content: () -> Content
 
     init(_ title: String, open: Bool = true, @ViewBuilder content: @escaping () -> Content) {
@@ -77,10 +78,10 @@ struct PhoneCollapsibleSection<Content: View>: View {
 
     var body: some View {
         VStack(alignment: .leading, spacing: theme.spacing) {
-            Button { open.toggle() } label: {
+            Button { motion.toggle($open) } label: {
                 HStack(spacing: theme.spacingSmall) {
                     Text(title).font(theme.title()).foregroundStyle(theme.text)
-                    Image(systemName: open ? "chevron.down" : "chevron.right").font(theme.body(.semibold))
+                    DisclosureChevron(open: open).font(theme.body(.semibold))
                         .foregroundStyle(theme.muted).accessibilityHidden(true)
                     Spacer(minLength: 0)
                 }
@@ -89,8 +90,9 @@ struct PhoneCollapsibleSection<Content: View>: View {
             .buttonStyle(.plain).touchTarget()
             .accessibilityLabel("\(title), \(open ? "expanded" : "collapsed")")
             .accessibilityIdentifier("phone-section:\(title)")
-            if open { content() }
+            if open { content().transition(.opacity) }
         }
+        .clipped()
     }
 }
 

@@ -30,6 +30,17 @@ final class LandingExplainTests: XCTestCase {
         XCTAssertEqual(LandingExplain.outcome(t), "flaky")
     }
 
+    func testAWarnedTestIsYellowAndSaysSo() {
+        var t = test(rerun: "reproduced", base: "red_different")
+        t.outcome = "warned"
+        XCTAssertEqual(LandingExplain.chips(t).map(\.tone), ["warn", "warn"])
+        XCTAssertEqual(LandingExplain.outcome(t), "warning only")
+        var r = Mason_V1_BatchSuiteRun()
+        r.suite = "cargo"; r.result = "warned"
+        XCTAssertTrue(LandingExplain.isWarning(r))
+        XCTAssertEqual(LandingExplain.suiteHead(r), "cargo (warning)")
+    }
+
     func testReproducersAndOrder() {
         var t = test(rerun: "reproduced")
         t.reproducedBy = [.with { $0.split = 2; $0.reproduced = true }, .with { $0.split = 3; $0.reproduced = false }]

@@ -150,6 +150,9 @@ struct HomePage: View {
                     }
                 }
                 versionLine
+                if model.home == nil {
+                    ViewLoadingView(model: model, page: .home)
+                }
 
                 let questions = model.home?.attention.count ?? 0
                 if questions > 0 {
@@ -557,7 +560,8 @@ struct TaskDetailPage: View {
             if ctl.stepSquares {
                 progressRow {
                     LiveProgress(live: model.progress.detail, fallback: r.progress) {
-                        ProgressCells(clock: model.live, cells: $0, slow: r.slow)
+                        ProgressCells(clock: model.live, cells: $0, slow: r.slow,
+                                      context: ProgressMotionContext(task: r.id, stamp: model.progress.detail.stamp))
                     }
                     if !r.typical.isEmpty { Text(r.typical).font(theme.small()).foregroundStyle(theme.muted) }
                 }
@@ -804,6 +808,8 @@ struct LandingPage: View {
                         .scrollToLandingFocus(model: model, proxy: proxy, anchor: .leading)
                     }
                 }
+            } else {
+                ViewLoadingView(model: model, page: .landing).padding(.horizontal, theme.spacingLarge)
             }
         }
     }
@@ -959,14 +965,13 @@ struct ConflictBadges: View {
             VStack(alignment: .leading, spacing: 2) {
                 if let chip {
                     Text(chip).font(theme.small(.semibold)).foregroundStyle(theme.attention)
-                        .padding(.horizontal, 6).padding(.vertical, 1)
-                        .background(Capsule().strokeBorder(theme.attention))
+                        .borderedLabel(theme.attention)
+                        .fixedSize(horizontal: false, vertical: true)
                         .accessibilityIdentifier("landing-difficult:\(item.task)")
                 }
                 ForEach(badges, id: \.detail) { b in
                     Text(b.text).font(theme.small(.semibold)).foregroundStyle(theme.attention)
-                        .padding(.horizontal, 6).padding(.vertical, 1)
-                        .background(Capsule().strokeBorder(theme.muted))
+                        .borderedLabel(theme.muted)
                         .fixedSize(horizontal: false, vertical: true)
                         .help(b.detail)
                         .accessibilityLabel(b.detail)
@@ -1000,6 +1005,8 @@ struct ProjectLandingCard: View {
     /// The phone: the batch's suites and CI sit behind a disclosure.
     var compact = false
     @Environment(\.theme) private var theme
+    @Environment(\.motion) private var motion
+    @State private var cardMotion = LandingMotionMemory<LandingCardKey>()
 
     /// The card's item for a task, or one made from the id alone (a member the items lack).
     private func item(_ task: UInt64) -> Mason_V1_TaskLanding {
@@ -1009,7 +1016,9 @@ struct ProjectLandingCard: View {
     }
 
     var body: some View {
-        VStack(alignment: .leading, spacing: theme.spacing) {
+        let key = LandingCardKey(card)
+        let animation = cardMotion.step(key, batch: 0, epoch: model.landingEpoch) { motion.move(count: key.moved(from: $0)) }
+        return VStack(alignment: .leading, spacing: theme.spacing) {
             HStack(alignment: .firstTextBaseline, spacing: theme.spacing) {
                 Text(card.project).font(theme.title())
                 Spacer(minLength: 0)
@@ -1061,6 +1070,7 @@ struct ProjectLandingCard: View {
                     .accessibilityIdentifier("landing-debts:\(card.project)")
             }
         }
+        .animation(animation, value: key)
     }
 
     @ViewBuilder private func batch(_ b: Mason_V1_BatchLine) -> some View {
@@ -1076,7 +1086,7 @@ struct ProjectLandingCard: View {
             if b.steps.isEmpty {
                 Text(LandingCardText.timing(b)).font(theme.small()).foregroundStyle(theme.muted)
             } else {
-                LandingStepStripView(batch: b, compact: compact)
+                LandingStepStripView(batch: b, compact: compact, epoch: model.landingEpoch)
             }
             ForEach(ConflictPlan.batchLines(b), id: \.self) { l in
                 LinkedText(model: model, text: l, font: theme.small(), color: theme.muted)
@@ -1191,8 +1201,7 @@ struct BadgeRow: View {
                 if !chips.isEmpty || !rankText.isEmpty {
                     HStack(spacing: theme.spacingSmall) {
                         ForEach(chips, id: \.self) { c in
-                            Text(c).font(theme.small(.semibold)).padding(.horizontal, 6).padding(.vertical, 1)
-                                .background(Capsule().strokeBorder(theme.muted))
+                            Text(c).font(theme.small(.semibold)).borderedLabel(theme.muted)
                         }
                         if !rankText.isEmpty { Text(rankText).font(theme.small()).foregroundStyle(theme.muted) }
                     }
@@ -1698,6 +1707,10 @@ struct SectionPage: View {
                 case "compilation":
                     if let h = model.home, h.hasCompilation {
                         CompilationSection(model: model, c: h.compilation)
+                    } else if model.home == nil {
+                        section(MonitorModel.sectionTitle(name), theme: theme) {
+                            ViewLoadingView(model: model, page: .home, name: MonitorModel.sectionTitle(name))
+                        }
                     } else {
                         section(MonitorModel.sectionTitle(name), theme: theme) {
                             Text("Nothing is compiling.").font(theme.body()).foregroundStyle(theme.muted)
@@ -1783,7 +1796,11 @@ struct NeedsYouList: View {
                 Text(c).font(theme.body()).foregroundStyle(theme.muted)
                     .accessibilityIdentifier("section-count:needs_attention")
             }
-            if attention.isEmpty { Text("Nothing here.").font(theme.body()).foregroundStyle(theme.muted) }
+            if model.home == nil {
+                ViewLoadingView(model: model, page: .home, name: MonitorModel.sectionTitle("needs_attention"))
+            } else if attention.isEmpty {
+                Text("Nothing here.").font(theme.body()).foregroundStyle(theme.muted)
+            }
             VStack(alignment: .leading, spacing: theme.spacingLarge) {
                 NeedsYouQuestions(model: model, items: attention)
             }
@@ -1930,7 +1947,11 @@ struct StageRows: View {
                 Text(c).font(theme.body()).foregroundStyle(theme.muted)
                     .accessibilityIdentifier("section-count:\(name)")
             }
-            if rows.isEmpty { Text("Nothing here.").font(theme.body()).foregroundStyle(theme.muted) }
+            if model.sidebar == nil {
+                ViewLoadingView(model: model, page: .sidebar, name: MonitorModel.sectionTitle(name))
+            } else if rows.isEmpty {
+                Text("Nothing here.").font(theme.body()).foregroundStyle(theme.muted)
+            }
             cards(rows, view: view)
         }
     }

@@ -45,6 +45,9 @@ pub struct Daemon {
     /// The release runner's owner commands: shared locks, the last attempt per train.
     pub release_cmds: crate::releases::commands::Service,
     pub store: Store,
+    /// Per step run and suite (`<id prefix>-<suite>`): how many reruns this process made, and
+    /// whether it looked for those of an earlier process.
+    pub(crate) reruns: Mutex<std::collections::HashMap<String, (u32, bool)>>,
     /// `known_red_max` of each project as the last pass read it (per daemon, not per process).
     pub(crate) known_red_max: Mutex<BTreeMap<String, usize>>,
     /// `ledger_rerun_grace` of each project as the last pass read it, in ms.
@@ -476,7 +479,14 @@ impl Daemon {
             settle_seen: Mutex::default(),
             registry: std::sync::RwLock::new(registry),
             pool: Pool::with_workers("blocking", 4, 64, |t| shutdown.track(t)),
-            view_pool: Pool::with_workers("views", 4, 64, |t| shutdown.track(t)),
+            // The view threads read through connections kept for them (s4226).
+            view_pool: Pool::with_start(
+                "views",
+                4,
+                64,
+                mason_store::mark_thread_interactive,
+                |t| shutdown.track(t),
+            ),
             crash: Crash::from_env(),
             started: Instant::now(),
             started_ms: now_ms(),
@@ -552,6 +562,7 @@ impl Daemon {
             demo_pos: Mutex::new(0),
             landing: Default::default(),
             release_cmds: Default::default(),
+            reruns: Default::default(),
             tracker: Default::default(),
             drafts: Default::default(),
             probes: Default::default(),
@@ -941,6 +952,9 @@ impl Daemon {
                 }
             }
             tracing::info!(project = name, changed = ?changed, "registration reloaded");
+        }
+        if changed.iter().any(|k| k == "test_groups") {
+            crate::test_groups::sync(self, name);
         }
         // The repository's own remote is not part of the registration, so the credential look
         // is repeated for every reload, changed file or not.

@@ -503,7 +503,7 @@ pub fn step_env_gaps(steps: &[OwnerStep], env: &StepEnv, at: &str) -> Vec<String
         let created_before = |d: &str| steps[..i].iter().any(|e| run_creates_dir(&e.run, d));
         if !dir.is_empty() && run_creates_dir(&s.run, dir) {
             out.push(format!(
-                "{at}[{i}].dir: {dir:?} is created by this step's own `run`, so it does not exist                  when the step starts; run it from the project's checkout or a directory an                  earlier step created{checkout}, and `cd`/`git -C` there for repository commands"
+                "{at}[{i}].dir: {dir:?} is created by this step's own `run`, so it does not exist when the step starts; run it from the project's checkout or a directory an earlier step created{checkout}, and `cd`/`git -C` there for repository commands"
             ));
         } else if (s.host == "coordinator" || s.host == "any")
             && dir.starts_with('/')
@@ -511,7 +511,7 @@ pub fn step_env_gaps(steps: &[OwnerStep], env: &StepEnv, at: &str) -> Vec<String
             && !(env.dir_exists)(dir)
         {
             out.push(format!(
-                "{at}[{i}].dir: {dir:?} does not exist on the coordinator; use the project's                  checkout or a directory an earlier step created{checkout}"
+                "{at}[{i}].dir: {dir:?} does not exist on the coordinator; use the project's checkout or a directory an earlier step created{checkout}"
             ));
         }
         if env.coordinator_only
@@ -519,7 +519,7 @@ pub fn step_env_gaps(steps: &[OwnerStep], env: &StepEnv, at: &str) -> Vec<String
             && run_builds(&s.run)
         {
             out.push(format!(
-                "{at}[{i}].run: this Mac only coordinates and refuses `mason run` and builds;                  name a node as the step's host"
+                "{at}[{i}].run: this Mac only coordinates and refuses `mason run` and builds; name a node as the step's host"
             ));
         }
     }

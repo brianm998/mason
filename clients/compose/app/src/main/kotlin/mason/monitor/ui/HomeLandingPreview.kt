@@ -7,6 +7,7 @@ import androidx.compose.foundation.layout.*
 import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.material3.Text
 import androidx.compose.runtime.Composable
+import androidx.compose.runtime.key
 import androidx.compose.runtime.remember
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.platform.testTag
@@ -69,7 +70,7 @@ private fun HomeLandingProject(model: MonitorModel, project: LandingPreview.Proj
             Text(line, style = theme.small(), modifier = Modifier.clickable(role = Role.Button) { model.go(LandingCards.batchRoute(id)) }
                 .testTag("home:landing-batch:$id"))
         }
-        project.batchesWithSteps.forEach { LandingStepStrip(it, model.daemonNow()) }
+        project.batchesWithSteps.forEach { key(model.project, model.homeFrom) { LandingStepStrip(it, model.daemonNow()) } }
         TestingPausedPill(model, project.name)
         Text("${project.queuedCount} queued", style = theme.small(color = theme.muted))
         project.attentionLines.forEach { Text(it, style = theme.small(color = theme.attention)) }
