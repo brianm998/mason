@@ -15,7 +15,7 @@
 //! the version; a pushed tag is never moved.
 
 use mason_adapter_api::release_provider::{
-    classify, only_for_want_of_a_runner, DeleteBy, DestinationState, FailedJob, Outcome,
+    classify, only_for_want_of_a_runner, runnerless_beside_a_failure, DeleteBy, DestinationState, FailedJob, Outcome,
     ReleaseProvider, ReleaseRef, RunEnd, RunEvidence, RunFailures, RunRef, RunState, Visibility,
     NEVER_GOT_A_RUNNER,
 };
@@ -434,7 +434,8 @@ const PAUSE_SLICE: Duration = Duration::from_secs(1);
 const RERUN_PAUSES_MIN: [u64; 5] = [0, 5, 10, 20, 30];
 const MINUTE_MS: u64 = 60_000;
 // Entries of a build's run list that outlive a restart (its notes keep only the last line).
-/// An automatic rerun was asked for: `<run id> attempt <n>`.
+/// An automatic rerun was asked for: `<run id> attempt <n>`, and ` job <name>` when only that
+/// job was.
 const RERUN_MARK: &str = "auto-rerun";
 /// The owner asked to cancel: the build is not rerun.
 const CANCEL_MARK: &str = "cancel-asked";
@@ -449,6 +450,42 @@ fn rerun_mark(run: &str, attempt: u32) -> RunRef {
     RunRef(format!("{run} attempt {attempt}"))
 }
 
+/// Most reruns of one dropped job beside a failure of the build's own (task 4333): such a build
+/// cannot become ready, and it holds the train's lock.
+const JOB_RERUNS: usize = 2;
+
+fn job_mark(run: &str, attempt: u32, job: &str) -> RunRef {
+    RunRef(format!("{} job {job}", rerun_mark(run, attempt).0))
+}
+
+/// The reruns of `job` alone asked for in the provider run `run` since the last owner retry.
+fn job_reruns(r: &BuildRecord, run: &str, job: &str) -> usize {
+    let from = r
+        .runs
+        .iter()
+        .rposition(|x| x.step == RETRY_MARK)
+        .unwrap_or(0);
+    r.runs[from..]
+        .iter()
+        .filter(|x| x.step == RERUN_MARK)
+        .filter_map(|x| x.run_id.split_once(" job "))
+        .filter(|(at, name)| {
+            *name == job && at.split_once(" attempt ").is_some_and(|x| x.0 == run)
+        })
+        .count()
+}
+
+/// A single job of attempt `attempt` of `run` was asked to be run again.
+fn job_asked(r: &BuildRecord, run: &str, attempt: u32) -> bool {
+    let mark = rerun_mark(run, attempt + 1).0;
+    r.runs.iter().any(|x| {
+        x.step == RERUN_MARK
+            && x.run_id
+                .split_once(" job ")
+                .is_some_and(|(at, _)| at == mark)
+    })
+}
+
 /// The open window for a runner: its place in the run list and when it opened.
 fn window_of(r: &BuildRecord) -> Option<(usize, u64)> {
     let last = |step| r.runs.iter().rposition(|x| x.step == step);
@@ -460,7 +497,7 @@ fn window_of(r: &BuildRecord) -> Option<(usize, u64)> {
 fn reruns_since(r: &BuildRecord, from: usize) -> usize {
     let ids: Vec<&str> = r.runs[from..]
         .iter()
-        .filter(|x| x.step == RERUN_MARK)
+        .filter(|x| x.step == RERUN_MARK && !x.run_id.contains(" job "))
         .filter_map(|x| x.run_id.split_once(" attempt ").map(|(id, _)| id))
         .collect();
     ids.iter()
@@ -509,6 +546,15 @@ enum AfterRed {
     Unread,
     /// Every failed job never got a runner: their names, and the runs with their attempts.
     Runnerless(String, Vec<(String, u32)>),
+    /// Jobs no runner took beside a failure of the build's own.
+    Beside(Vec<Dropped>),
+}
+
+/// The jobs one provider run lost for want of a runner.
+struct Dropped {
+    run: String,
+    attempt: u32,
+    jobs: Vec<String>,
 }
 
 /// What [`Runner::runner_wait`] calls for.
@@ -1392,24 +1438,109 @@ impl Runner {
             Ok(None) => return AfterRed::Stands,
             Err(_) => return AfterRed::Unread,
         };
-        let mut names: Vec<&str> = vec![];
-        let mut runs = vec![];
-        for x in failures.runs.iter().filter(|x| !x.failed.is_empty()) {
-            if !only_for_want_of_a_runner(&x.failed) {
-                return AfterRed::Stands;
-            }
-            let runnerless = |j: &&FailedJob| j.infra.as_deref() == Some(NEVER_GOT_A_RUNNER);
-            for j in x.failed.iter().filter(runnerless) {
+        let failed: Vec<_> = failures
+            .runs
+            .iter()
+            .filter(|x| !x.failed.is_empty())
+            .collect();
+        let runnerless = |j: &&FailedJob| j.infra.as_deref() == Some(NEVER_GOT_A_RUNNER);
+        if failed.is_empty() {
+            return AfterRed::Stands;
+        }
+        if failed.iter().all(|x| only_for_want_of_a_runner(&x.failed)) {
+            let mut names: Vec<&str> = vec![];
+            for j in failed.iter().flat_map(|x| &x.failed).filter(runnerless) {
                 if !names.contains(&j.name.as_str()) {
                     names.push(&j.name);
                 }
             }
-            runs.push((x.id.clone(), x.attempt));
+            let runs = failed.iter().map(|x| (x.id.clone(), x.attempt)).collect();
+            return AfterRed::Runnerless(names.join(", "), runs);
         }
-        if runs.is_empty() {
+        let all: Vec<FailedJob> = failed.iter().flat_map(|x| x.failed.clone()).collect();
+        if !runnerless_beside_a_failure(&all) {
             return AfterRed::Stands;
         }
-        AfterRed::Runnerless(names.join(", "), runs)
+        let dropped = failed
+            .iter()
+            .map(|x| Dropped {
+                run: x.id.clone(),
+                attempt: x.attempt,
+                jobs: x
+                    .failed
+                    .iter()
+                    .filter(runnerless)
+                    .map(|j| j.name.clone())
+                    .collect(),
+            })
+            .filter(|d| !d.jobs.is_empty())
+            .collect();
+        AfterRed::Beside(dropped)
+    }
+
+    /// Ask for the dropped jobs alone, beside a failure that stands (task 4333). The runs now to
+    /// be waited for, with the attempt each was on; none: the run's end is the build's.
+    fn rerun_dropped(
+        &self,
+        job: &Job,
+        build: u64,
+        run: &RunRef,
+        dropped: &[Dropped],
+    ) -> Result<Vec<(String, u32)>, RunError> {
+        if job.train.runner_wait.max_minutes == 0 {
+            return Ok(vec![]);
+        }
+        let r = self.record(job, build)?;
+        // Asked before a restart, and not yet shown.
+        let shown: Vec<(String, u32)> = dropped
+            .iter()
+            .filter(|d| job_asked(&r, &d.run, d.attempt))
+            .map(|d| (d.run.clone(), d.attempt))
+            .collect();
+        if !shown.is_empty() {
+            return Ok(shown);
+        }
+        let mut wanted: Vec<(usize, &String)> = dropped
+            .iter()
+            .flat_map(|d| d.jobs.iter().map(|j| (job_reruns(&r, &d.run, j), j)))
+            .filter(|(n, _)| *n < JOB_RERUNS)
+            .collect();
+        // The one asked for least goes first, so each has its turn.
+        wanted.sort_by_key(|x| x.0);
+        if wanted.is_empty() {
+            return Ok(vec![]);
+        }
+        let names: Vec<String> = wanted.into_iter().map(|x| x.1.clone()).collect();
+        let asked = match self.provider.rerun_jobs(run, &names) {
+            Ok(asked) => asked,
+            Err(e) => {
+                let line = format!(
+                    "{} {NEVER_GOT_A_RUNNER} and not rerun: {}",
+                    names.join(", "),
+                    refusal_of(&e)
+                );
+                self.note(&r, &[line]).map_err(|s| infra(s.reason))?;
+                return Ok(vec![]);
+            }
+        };
+        let mut awaiting = vec![];
+        for (id, name) in &asked {
+            let Some(d) = dropped.iter().find(|d| d.run == *id) else {
+                continue;
+            };
+            self.attach(&r, RERUN_MARK, &job_mark(id, d.attempt + 1, name))?;
+            awaiting.push((id.clone(), d.attempt));
+        }
+        if let Some(attempt) = awaiting.iter().map(|x| x.1 + 1).max() {
+            let names: Vec<&str> = asked.iter().map(|x| x.1.as_str()).collect();
+            let names = names.join(", ");
+            let line =
+                format!("{names} {NEVER_GOT_A_RUNNER}; rerunning alone, attempt {attempt}");
+            self.note(&r, &[line]).map_err(|s| infra(s.reason))?;
+            let waiting = format!("Waiting for a GitHub runner: {names} (attempt {attempt})");
+            self.say_waiting(job, build, &waiting)?;
+        }
+        Ok(awaiting)
     }
 
     /// What the window for a runner calls for now that attempt `attempt` of the jobs `names`
@@ -1717,6 +1848,22 @@ impl Runner {
                         match self.after_red(&run) {
                             AfterRed::Stands => break e,
                             AfterRed::Unread => {}
+                            AfterRed::Beside(dropped) => {
+                                let now = self
+                                    .record(job, build)
+                                    .map_err(|e| unconfirmed(e.to_string()))?;
+                                if self.locks.cancel_asked(&key) || cancel_on_record(&now) {
+                                    e.run = RunEnd::Cancelled;
+                                    break e;
+                                }
+                                awaiting = self
+                                    .rerun_dropped(job, build, &run, &dropped)
+                                    .map_err(|e| unconfirmed(e.to_string()))?;
+                                if awaiting.is_empty() {
+                                    break e;
+                                }
+                                started = Instant::now();
+                            }
                             AfterRed::Runnerless(names, runs) => {
                                 let now = self
                                     .record(job, build)

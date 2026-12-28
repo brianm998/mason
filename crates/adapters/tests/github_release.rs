@@ -584,6 +584,67 @@ fn a_cancel_of_queued_jobs_is_not_taken_for_a_missing_runner() {
     assert!(t.http.requests().iter().all(|q| q.method == "GET"));
 }
 
+/// The djukebox shape (task 4333): the uploading job removed unless `uploaded`, one job failing
+/// on its own, the others never taken by a runner.
+fn beside_a_failure(uploaded: bool) -> String {
+    let mut script: serde_json::Value = serde_json::from_str(&fixture("runnerless.json")).unwrap();
+    for r in script.as_array_mut().unwrap() {
+        if let Some(c) = r.pointer_mut("/response/body/workflow_runs/0/conclusion") {
+            *c = "failure".into();
+        }
+        let Some(jobs) = r
+            .pointer_mut("/response/body/jobs")
+            .and_then(|j| j.as_array_mut())
+        else {
+            continue;
+        };
+        jobs.retain(|j| uploaded || j["id"] != 501);
+        for j in jobs.iter_mut().filter(|j| j["id"] == 599) {
+            j["name"] = "Lint".into();
+            j["conclusion"] = "failure".into();
+            j["steps"] = serde_json::json!(
+                [{"name": "Run", "status": "completed", "conclusion": "failure"}]
+            );
+        }
+    }
+    script.as_array_mut().unwrap().push(serde_json::json!({
+        "method": "POST", "url": "/rerun", "repeat": true,
+        "response": {"status": 201, "body": {}}
+    }));
+    script.to_string()
+}
+
+fn posts(t: &P) -> Vec<String> {
+    t.http
+        .requests()
+        .into_iter()
+        .filter(|q| q.method == "POST")
+        .map(|q| q.url)
+        .collect()
+}
+
+#[test]
+fn a_job_rerun_asks_for_that_job_only() {
+    let t = provider_of(&beside_a_failure(false), false);
+    // The job that ran is named first and is passed over; one job is asked for per run.
+    let names = ["Lint", "iOS App", "Server"].map(String::from);
+    let asked = t.p.rerun_jobs(&run_at(0), &names).unwrap();
+    assert_eq!(asked, [("101".to_string(), "iOS App".to_string())]);
+    let got = posts(&t);
+    assert_eq!(got.len(), 1, "{got:?}");
+    assert!(got[0].ends_with("/actions/jobs/502/rerun"), "{got:?}");
+}
+
+#[test]
+fn a_job_rerun_is_refused_when_a_dependant_could_upload_again() {
+    let t = provider_of(&beside_a_failure(true), false);
+    let e =
+        t.p.rerun_jobs(&run_at(0), &["iOS App".to_string()])
+            .unwrap_err();
+    assert_eq!(e.kind, ErrorKind::Invalid);
+    assert!(posts(&t).is_empty());
+}
+
 /// Two red workflows: a refusal before anything is accepted is an error, one after is told.
 #[test]
 fn a_rerun_refused_after_another_was_accepted_is_reported_not_failed() {

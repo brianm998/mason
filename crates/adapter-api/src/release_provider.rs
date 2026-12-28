@@ -203,6 +203,17 @@ pub fn only_for_want_of_a_runner(failed: &[FailedJob]) -> bool {
     failed.iter().any(runnerless) && failed.iter().all(|j| runnerless(j) || j.fills_draft)
 }
 
+/// Whether dropped jobs beside a failure of the build's own may be run again by themselves: at
+/// least one never got a runner, and no job was `cancelled` for any other reason (task 4333).
+pub fn runnerless_beside_a_failure(failed: &[FailedJob]) -> bool {
+    failed
+        .iter()
+        .any(|j| j.infra.as_deref() == Some(NEVER_GOT_A_RUNNER))
+        && failed
+            .iter()
+            .all(|j| j.infra.as_deref() != Some("cancelled"))
+}
+
 /// One of a build's runs, at its latest attempt.
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
 pub struct AttemptedRun {
@@ -309,6 +320,21 @@ pub trait ReleaseProvider: Send + Sync {
             accepted: true,
             refused: vec![],
         })
+    }
+    /// Run these jobs, which no runner took, again and no other failed one (task 4333). A forge
+    /// takes a rerun only once the run has ended, so at most one job of each provider run is
+    /// asked for: the first of `jobs`, in their order, that the run lost. The rest are asked for
+    /// when that attempt ends. `(provider run id, job)` of each accepted; an error means none
+    /// was. A provider that cannot says so.
+    fn rerun_jobs(
+        &self,
+        _run: &RunRef,
+        _jobs: &[String],
+    ) -> Result<Vec<(String, String)>, ApiError> {
+        Err(ApiError::new(
+            crate::service::ErrorKind::Invalid,
+            "this provider cannot run single jobs again",
+        ))
     }
     /// Stop the run. False when it was already over.
     fn cancel(&self, run: &RunRef) -> Result<bool, ApiError>;
