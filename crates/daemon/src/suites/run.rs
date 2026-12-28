@@ -2635,14 +2635,16 @@ pub(super) fn run_on_base(
         return None;
     }
     // Off this Mac the build is the first part of the run itself.
-    let build = suite.build.as_deref().filter(|_| {
-        !crate::remote::executor_for(
+    // A pinned run goes to its host, wherever placement would send it (#4311).
+    let build = suite.build.as_deref().filter(|_| match &who.cover.pin {
+        Some(pin) => pin.kind == crate::batch_suite::RedKind::Mac,
+        None => !crate::remote::executor_for(
             &who.d,
             &who.project,
             crate::remote::Kind::Suite,
             base_run_place(who, suite),
         )
-        .is_off_machine()
+        .is_off_machine(),
     });
     let outcome = (|| {
         if let Some(build) = build {
