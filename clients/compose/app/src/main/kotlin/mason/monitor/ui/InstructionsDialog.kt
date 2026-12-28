@@ -51,9 +51,11 @@ fun InstructionsDialog(model: MonitorModel) {
                         style = theme.small(FontWeight.SemiBold, theme.link),
                         modifier = Modifier.clickable { showPrevious = !showPrevious }.testTag("instructions-previous"),
                     )
-                    if (showPrevious) SelectionContainer {
-                        Column(verticalArrangement = Arrangement.spacedBy(theme.spacingSmall)) {
-                            p.steps.forEachIndexed { i, st -> Text("${i + 1}. ${OwnerStepsRules.hostName(st.host)}: ${OwnerStepsRules.oneLine(st)}", style = if (OwnerStepsRules.byHand(st)) theme.small() else theme.mono()) }
+                    Disclosure(showPrevious) {
+                        SelectionContainer {
+                            Column(verticalArrangement = Arrangement.spacedBy(theme.spacingSmall)) {
+                                p.steps.forEachIndexed { i, st -> Text("${i + 1}. ${OwnerStepsRules.hostName(st.host)}: ${OwnerStepsRules.oneLine(st)}", style = if (OwnerStepsRules.byHand(st)) theme.small() else theme.mono()) }
+                            }
                         }
                     }
                 }
