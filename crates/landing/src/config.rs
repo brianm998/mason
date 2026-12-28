@@ -241,6 +241,9 @@ pub struct LandingConfig {
     /// `[resolve] parallel = n` (task 2818): resolver sessions of independent conflicts that
     /// run at once while a batch forms. 1: one after another.
     pub resolve_parallel: usize,
+    /// `[resolve] check` (#4422): a command that builds a merge a session resolved ahead in a
+    /// `.rs` file, before it is kept.
+    pub resolve_check: Option<String>,
     /// `[resolve] auto_approve_migrations` (#3351): a conflict resolution whose only protected
     /// change is an append-only merge by the `migrations` resolver needs no owner approval.
     pub auto_approve_migrations: bool,
@@ -349,6 +352,7 @@ impl Default for LandingConfig {
             json_union: vec![],
             resolve: Default::default(),
             resolve_parallel: 1,
+            resolve_check: None,
             auto_approve_migrations: true,
             max_fold: 3,
             fix_task_rounds: DEFAULT_FIX_TASK_ROUNDS,
@@ -672,6 +676,13 @@ fn parse_with(text: &str, lenient: bool) -> Result<LandingConfig, Vec<String>> {
                             }
                             continue;
                         }
+                        if rk == "check" {
+                            match rv.as_str() {
+                                Some(s) if !s.trim().is_empty() => c.resolve_check = Some(s.into()),
+                                _ => p.push("resolve.check: must be a command".into()),
+                            }
+                            continue;
+                        }
                         if rk == "auto_approve_migrations" {
                             match rv.as_bool() {
                                 Some(b) => c.auto_approve_migrations = b,
@@ -735,7 +746,7 @@ fn parse_with(text: &str, lenient: bool) -> Result<LandingConfig, Vec<String>> {
                                 "resolve: unknown key `{other}`; the kinds are migrations, \
                                  generated_lists (a list built from the directory), \
                                  sorted_lines, append_lines, sorted_rows, token_lines, generated, json_union, max_deferrals, \
-                                 parallel, auto_approve_migrations"
+                                 parallel, check, auto_approve_migrations"
                             )),
                         }
                     }
@@ -1176,6 +1187,9 @@ mod tests {
 
     #[test]
     fn resolve_generated_entries_parse() {
+        let c = super::parse("[resolve]\ncheck = \"cargo check\"\n").unwrap();
+        assert_eq!(c.resolve_check.as_deref(), Some("cargo check"));
+        assert!(super::parse("[resolve]\ncheck = \"\"\n").is_err());
         let text =
             "[resolve]\ngenerated = [{ file = \"docs/c.tsv\", command = \"python3 -I g.py\" }]\n";
         let c = super::parse(text).unwrap();

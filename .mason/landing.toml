@@ -154,6 +154,10 @@ generated_lists = ["crates/daemon/src/lib.rs", "crates/daemon/tests/it/main.rs"]
 # forms (task 2818); each resolution is merged in queue order and redone in series if it no
 # longer applies.
 parallel     = 4
+# A merge a session resolved ahead in a `.rs` file is built before it is kept (#4422): a red one
+# gets one more session with the errors, then goes back to development. A check that could not
+# run decides nothing.
+check        = "cargo check --workspace --all-targets"
 # 2026-12-19, owner (#3351): a conflict resolution whose only protected change is an append-only
 # merge of crates/store/migrations.lock by the `migrations` resolver above (the base's lines first
 # and unchanged, new hashes after, well-formed and distinct) is approved without the owner, as
