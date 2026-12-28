@@ -4011,7 +4011,11 @@ impl TestChecks {
                         .as_deref()
                         .is_some_and(crate::scope::wants_tests)
                     && crate::test_groups::groups_of(&self.slots.d, &self.project).is_some();
-                let group_filter = |n: crate::scope::Narrow, suite: &mason_testing::Suite| {
+                // `len` is the longest command made of a pick: the list left out is shortened to
+                // fit it, and one that cannot be leaves nothing out; the pick itself still stands.
+                let grouped = |n: crate::scope::Narrow,
+                               suite: &mason_testing::Suite,
+                               len: &dyn Fn(&crate::scope::Narrow) -> usize| {
                     let crate::scope::Narrow::Targets(picked) = &n else {
                         return (n, None);
                     };
@@ -4044,7 +4048,7 @@ impl TestChecks {
                     if suite.check.is_some() {
                         suites.push(crate::suites::CARGO_SUITE.to_string());
                     }
-                    let plan = crate::group_run::Plan {
+                    let mut plan = crate::group_run::Plan {
                         d: &self.slots.d,
                         project: &self.project,
                         suites,
@@ -4052,22 +4056,18 @@ impl TestChecks {
                         forced,
                         credited: Default::default(),
                     };
-                    let f = crate::group_run::apply(&plan, &pkgs, &known, picked);
-                    if f.left.is_empty() {
-                        return (n, None);
+                    let built = crate::group_run::fit_left_out(
+                        &mut plan,
+                        |p| {
+                            let f = crate::group_run::apply(p, &pkgs, &known, picked);
+                            (crate::scope::Narrow::Targets(f.lines.clone()), f)
+                        },
+                        |n| len(n) <= crate::suites::NARROWED_COMMAND_MAX_BYTES,
+                    );
+                    match built {
+                        Some((filtered, f)) if !f.left.is_empty() => (filtered, Some(f)),
+                        _ => (n, None),
                     }
-                    (crate::scope::Narrow::Targets(f.lines.clone()), Some(f))
-                };
-                // A list too long to pass leaves nothing out; the pick itself still stands.
-                let grouped = |n: crate::scope::Narrow, suite: &mason_testing::Suite, dc: &str| {
-                    let (filtered, f) = group_filter(n.clone(), suite);
-                    if f.is_some()
-                        && crate::scope::expand(dc, &filtered, false).len()
-                            > crate::suites::NARROWED_COMMAND_MAX_BYTES
-                    {
-                        return (n, None);
-                    }
-                    (filtered, f)
                 };
                 // What a changed path can be named in: the commands that run and build the suite.
                 let named = [
@@ -4111,24 +4111,25 @@ impl TestChecks {
                                 .map(|n| shell_word(n))
                                 .collect::<Vec<_>>()
                                 .join(" ");
-                            let (mut pk, f) = grouped(pk, &suite, &dc);
+                            let by_name = t.replace("{tests}", &tests);
+                            // The two runs are one command, and one argument.
+                            let len = |n: &crate::scope::Narrow| {
+                                let dev = crate::scope::expand(&dc, n, false);
+                                both_commands(&by_name, &dev)
+                                    .len()
+                                    .max(crate::suites::narrowed_len(&suite, n))
+                            };
+                            let (mut pk, f) = grouped(pk, &suite, &len);
                             if let Some(f) = &f {
                                 left_some = true;
                                 narrowed.push(format!("{name}: {}", f.note()));
                             }
                             // Nothing of the change's pick is left: the reds run by name.
                             if f.is_some_and(|f| f.nothing()) {
-                                suite.command = t.replace("{tests}", &tests);
+                                suite.command = by_name;
                                 auto_narrowed = true;
                             } else {
-                                let by_name = t.replace("{tests}", &tests);
-                                // The two runs are one command, and one argument.
-                                let fit = crate::suites::fit_narrow(&mut pk, |n| {
-                                    let dev = crate::scope::expand(&dc, n, false);
-                                    both_commands(&by_name, &dev)
-                                        .len()
-                                        .max(crate::suites::narrowed_len(&suite, n))
-                                });
+                                let fit = crate::suites::fit_narrow(&mut pk, len);
                                 match fit {
                                     Ok(widened) => {
                                         narrowed
@@ -4193,8 +4194,10 @@ impl TestChecks {
                         };
                         // Only the change's own pick is filtered: named packages run whole.
                         let changed = changed.map(|n| match suite.dev_command.as_deref() {
-                            Some(dc) if tests_mode => {
-                                let (n, f) = grouped(n, &suite, dc);
+                            Some(_) if tests_mode => {
+                                let len =
+                                    |n: &crate::scope::Narrow| crate::suites::narrowed_len(&suite, n);
+                                let (n, f) = grouped(n, &suite, &len);
                                 if let Some(f) = f {
                                     groups_said = Some(f);
                                 }
