@@ -39,6 +39,31 @@ fn file(
         .unwrap()
 }
 
+/// A task that could be admitted now.
+fn file_now(d: &std::sync::Arc<mason_daemon::Daemon>, title: &str) -> TaskId {
+    let pid = d.project_id_by_name("scratch").unwrap();
+    let a = d
+        .emit(EventKind::TaskFiled {
+            project: pid,
+            title: title.into(),
+            body: format!("{title} body"),
+            priority: Priority::Normal,
+            trust: TrustSource::Owner,
+            explored: false,
+            proposed: false,
+            blockers: vec![],
+            not_before: None,
+        })
+        .unwrap();
+    a.effects
+        .iter()
+        .find_map(|e| match e {
+            Effect::TaskCreated { task } => Some(*task),
+            _ => None,
+        })
+        .unwrap()
+}
+
 #[test]
 fn the_bulk_sidebar_is_the_per_row_sidebar() {
     let s = Scratch::new("true", happy_script());
@@ -105,4 +130,140 @@ fn the_bulk_sidebar_is_the_per_row_sidebar() {
         "blocker links are read"
     );
     assert_eq!(bulk, per, "same rows through either path");
+}
+
+/// The entry that puts an admitted task into `step`.
+fn entry(step: &str, state: State) -> Entry {
+    Entry {
+        def: mason_definition::builtin::builtin().hash.clone(),
+        step: step.into(),
+        state,
+        route: Route::Explore,
+    }
+}
+
+fn admit(d: &std::sync::Arc<mason_daemon::Daemon>, task: TaskId, step: &str, state: State) {
+    d.emit(EventKind::Admitted {
+        task,
+        entry: Some(entry(step, state)),
+    })
+    .unwrap();
+}
+
+#[test]
+fn the_bulk_views_are_the_per_row_views_under_pauses_freezes_caps_and_overrides() {
+    let s = Scratch::new("true", happy_script());
+    s.write_project("scratch", "true", "max_in_flight = 1\n");
+    let d = s.start();
+    let forever = u64::MAX / 4;
+    // Nothing is claimed or run, so every task stays where the test puts it.
+    d.store
+        .add_pause("scratch", "all", "owner", 1, forever)
+        .unwrap();
+    let launched = file_now(&d, "launched");
+    admit(&d, launched, "develop", State::Developing);
+    let expected = file_now(&d, "not launched yet");
+    admit(&d, expected, "develop", State::Developing);
+    let landing = file_now(&d, "landing");
+    admit(&d, landing, "land", State::Landing);
+    let fix = file_now(&d, "fix of the freeze");
+    let entry_fix = file_now(&d, "fix of the entry");
+    let held = file_now(&d, "held by the cap");
+    for t in [launched, expected] {
+        d.store
+            .set_task_override(t.0, "step.develop.model", "opus", "owner", 1)
+            .unwrap();
+    }
+    let w = d.world().unwrap();
+    let run = w
+        .step_runs
+        .iter()
+        .find(|(_, r)| r.task == launched)
+        .map(|(id, _)| id.0)
+        .unwrap();
+    d.store
+        .record_launch(mason_store::LaunchRow {
+            run,
+            task: launched.0,
+            step: "develop".into(),
+            kind: "launch".into(),
+            model: "sonnet".into(),
+            provider: "claude".into(),
+            ..Default::default()
+        })
+        .unwrap();
+    d.store
+        .set_base_red_freeze("scratch", "the base is red", Some(fix.0), 1)
+        .unwrap();
+    d.store
+        .ledger_seen_red_with("only", "a::b", "base", "abc", 1, "boom", "scratch", forever)
+        .unwrap();
+    d.store.ledger_set_fix("only", "a::b", entry_fix.0).unwrap();
+    d.store
+        .add_batch("scratch", &landing.0.to_string(), 1)
+        .unwrap();
+
+    let w = d.world().unwrap();
+    let bulk = Ctx::new(&d, &w);
+    let mut per = Ctx::new(&d, &w).per_row();
+    per.now = bulk.now;
+    let sidebar = bulk.sidebar("");
+    assert_eq!(sidebar, per.sidebar(""), "same sidebar through either path");
+    assert_eq!(bulk.home(""), per.home(""), "same home through either path");
+    assert_eq!(
+        bulk.landing(""),
+        per.landing(""),
+        "same landing through either path"
+    );
+
+    let rows: Vec<_> = sidebar.sections.iter().flat_map(|s| &s.rows).collect();
+    let row = |t: TaskId| rows.iter().find(|r| r.id == t.0).unwrap();
+    assert_eq!(row(held).activity, mason_daemon::inflight::sentence(1));
+    for t in [fix, entry_fix] {
+        assert_eq!(row(t).activity, mason_daemon::inflight::FREEZE_ADMIT);
+    }
+    let model = |t: TaskId| row(t).model_use.clone().unwrap();
+    assert_eq!((model(launched).model.as_str(), model(launched).expected), ("sonnet", false));
+    assert_eq!((model(expected).model.as_str(), model(expected).expected), ("opus", true));
+    let badge = row(launched).badge.clone().unwrap();
+    assert!(badge.text.contains("paused"), "{badge:?}");
+}
+
+/// A project at its in-flight cap with `queued` tasks behind it, and the reads of one sidebar.
+fn reads_of_a_sidebar(queued: usize) -> u64 {
+    let s = Scratch::new("true", happy_script());
+    s.write_project("scratch", "true", "max_in_flight = 1\n");
+    let d = s.start();
+    let pid = d.project_id_by_name("scratch").unwrap();
+    // Nothing is claimed or run, so every task stays where the test puts it.
+    d.store
+        .add_pause("scratch", "all", "owner", 1, u64::MAX / 4)
+        .unwrap();
+    let running = file_now(&d, "running");
+    d.emit(EventKind::Admitted {
+        task: running,
+        entry: Some(Entry {
+            def: mason_definition::builtin::builtin().hash.clone(),
+            step: "develop".into(),
+            state: State::Developing,
+            route: Route::Explore,
+        }),
+    })
+    .unwrap();
+    for i in 0..queued {
+        file_now(&d, &format!("queued {i}"));
+    }
+    let w = d.world().unwrap();
+    assert!(d.in_flight_hold(&w, pid).is_some(), "the project is at its cap");
+    let before = mason_store::reads_on_this_thread();
+    let view = Ctx::new(&d, &w).sidebar("");
+    let reads = mason_store::reads_on_this_thread() - before;
+    let rows = view.sections.iter().flat_map(|s| s.rows.iter()).count();
+    assert!(rows > queued, "every task is in the sidebar: {rows}");
+    reads
+}
+
+#[test]
+fn store_reads_do_not_grow_with_the_number_of_rows() {
+    assert_eq!(reads_of_a_sidebar(5), reads_of_a_sidebar(50));
 }
