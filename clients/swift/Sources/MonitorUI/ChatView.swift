@@ -238,6 +238,25 @@ struct ChatScrollGate {
     }
 }
 
+/// Called before a row grows or shrinks at the owner's click, so the change is not followed and
+/// the chat stays where it is (#3777). Every value is equal: the action reaches the transcript's
+/// state, and a new closure on each render must not redraw the rows.
+struct ChatScrollHold: Equatable {
+    var action: () -> Void = {}
+    static func == (_: ChatScrollHold, _: ChatScrollHold) -> Bool { true }
+}
+
+private struct ChatScrollHoldKey: EnvironmentKey {
+    static let defaultValue = ChatScrollHold()
+}
+
+extension EnvironmentValues {
+    var chatScrollHold: ChatScrollHold {
+        get { self[ChatScrollHoldKey.self] }
+        set { self[ChatScrollHoldKey.self] = newValue }
+    }
+}
+
 /// Follow measured growth while pinned. Logical changes still offer Jump to
 /// latest when scrolled up, even if wrapping left the height unchanged.
 struct ChatTranscriptView: View {
@@ -273,6 +292,7 @@ struct ChatTranscriptView: View {
                 })
             }
             .coordinateSpace(name: Self.space)
+            .environment(\.chatScrollHold, ChatScrollHold { scroll.begin(at: metrics.content) })
             .background(GeometryReader { g in Color.clear.preference(key: ChatViewportKey.self, value: g.size.height) })
             .frame(minHeight: 280)
             .overlay(alignment: .bottom) {
@@ -493,13 +513,18 @@ struct ChatCodeBlock: View {
 struct ChatToolLine: View {
     @Environment(\.theme) var theme
     let message: ChatMessage
-    @State private var open = false
+    @State var open = false
+    @Environment(\.motion) private var motion
+    @Environment(\.chatScrollHold) private var hold
 
     var body: some View {
         VStack(alignment: .leading, spacing: theme.spacing / 2) {
-            Button { open.toggle() } label: {
+            Button {
+                hold.action()
+                motion.toggle($open)
+            } label: {
                 HStack(spacing: theme.spacing / 2) {
-                    Image(systemName: open ? "chevron.down" : "chevron.right").font(theme.small())
+                    DisclosureChevron(open: open).font(theme.small())
                     Text(ChatRows.toolLine(message)).font(theme.small()).lineLimit(1)
                     Spacer(minLength: 0)
                 }
@@ -509,8 +534,10 @@ struct ChatToolLine: View {
             if open {
                 Text(message.tool?.input ?? message.text).font(theme.mono()).foregroundStyle(theme.muted)
                     .textSelection(.enabled).padding(.leading, theme.spacingLarge)
+                    .transition(.opacity)
             }
         }
+        .clipped()
         .accessibilityIdentifier("chat-tool:\(message.id)")
     }
 }

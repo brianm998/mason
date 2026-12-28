@@ -45,6 +45,7 @@ mod evidence;
 mod full;
 mod green;
 mod judge;
+mod kept;
 mod ledger_group;
 mod narrow;
 #[cfg(test)]
@@ -61,6 +62,7 @@ pub use self::full::*;
 pub use self::green::*;
 use self::judge::{base_ask, base_red, reason_names};
 pub use self::judge::*;
+pub use self::kept::*;
 pub use self::ledger_group::*;
 pub use self::narrow::*;
 use self::prebuild::{built_here, compile_slot, Unbuilt};
@@ -1316,7 +1318,7 @@ fn run_suite_credited(
         );
         // The first time round after a restart: find what the earlier job started (#1074).
         let recovered =
-            recovered.get_or_insert_with(|| recover_attempts(who, "u", &suite.name, &want));
+            recovered.get_or_insert_with(|| recover_attempts(who, "u", &suite.name, &want, &|_| {}));
         let reattaching = recovered.attach.is_some();
         // Same tree, other command: the attempt is attached to under the command it ran.
         let run_cmd = recovered.old_cmd.take().unwrap_or(run_cmd);

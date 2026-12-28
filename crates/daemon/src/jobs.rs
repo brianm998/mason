@@ -12781,7 +12781,8 @@ pub fn end_run_leases(d: &Arc<Daemon>, task: TaskId) {
     }
 }
 
-/// Stop the task `mason run` commands that have held `compile` or `test-suite` units too long
+/// Stop the task `mason run` commands (and, when `[order] person_run_hold_max_s` is set, a
+/// person's) that have held `compile` or `test-suite` units too long
 /// while others wait (#1955). TERM, then KILL after the grace period, as [`end_run_leases`]
 /// does; the units are released and the client prints why. Returns what was stopped.
 pub fn stop_overlong_runs(d: &Arc<Daemon>, now_ms: u64) -> Vec<crate::sched::RunStop> {
@@ -12790,7 +12791,7 @@ pub fn stop_overlong_runs(d: &Arc<Daemon>, now_ms: u64) -> Vec<crate::sched::Run
         let who = s.waiting.join(", ");
         let cmd = s.label.split('`').nth(1).unwrap_or(&s.label).to_string();
         tracing::warn!(
-            task = s.task.0, lease = s.id, label = %s.label, held_min = s.held_min,
+            task = ?s.task, lease = s.id, label = %s.label, held_min = s.held_min,
             waiting = %who,
             "stopped `{cmd}` after {} min: {who} were waiting", s.held_min
         );
