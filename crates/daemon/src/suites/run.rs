@@ -3585,6 +3585,22 @@ pub(super) fn lease(c: &Ctx, needs: Needs) -> bool {
     }
 }
 
+/// Whether the suite names nothing to hold, of its own or of its environment (`fmt`).
+fn needs_nothing(def: &Definition, suite: &Suite) -> bool {
+    suite_uses(def, suite).is_empty()
+}
+
+/// What a suite run side by side asks for. One that needs nothing asks for no slot, not the
+/// step's `uses` as in [`run_needs`]: a file scan would take a test slot from a task that needs
+/// one (#4271). Placed on a node or on GitHub it still asks for that place's units.
+fn side_needs(def: &Definition, step: &Step, suite: &Suite) -> Needs {
+    if needs_nothing(def, suite) {
+        Needs::default()
+    } else {
+        run_needs(def, step, suite)
+    }
+}
+
 /// The suites that go beside the cargo suite as it starts (#2893): selected, not whole-only, no
 /// `build`, no `rerun`, not proven for this tree, and either holding nothing (`fmt`) or only
 /// `compile` (`clippy`). None of them needs a result of the cargo suite. Empty when the cargo
@@ -3619,7 +3635,7 @@ pub(super) fn light_beside(
             s.build.is_none()
                 && s.rerun.is_none()
                 && !is_proven(&s.name)
-                && (suite_uses(def, s).is_empty() || compile_only(def, step, s))
+                && (needs_nothing(def, s) || compile_only(def, step, s))
         })
         .collect()
 }
@@ -3655,7 +3671,7 @@ pub(super) fn side_first(
             }
             let needs_nothing = suite.build.is_none()
                 && suite.rerun.is_none()
-                && suite_uses(def, &suite).is_empty()
+                && needs_nothing(def, &suite)
                 && !sel.candidate
                 && !runs_changed_exit_scripts(&suite)
                 && !is_proven(&suite.name);
@@ -3791,7 +3807,7 @@ pub(super) fn run_side_by_side(
             .iter()
             .map(|suite| {
                 sc.spawn(move || {
-                    let needs = run_needs(&c.def, &c.step, suite);
+                    let needs = side_needs(&c.def, &c.step, suite);
                     let mut who = who.clone();
                     who.env = held_env(c, &needs);
                     if let Some(stop) = stop {
@@ -3804,6 +3820,22 @@ pub(super) fn run_side_by_side(
                         Stop::Gone => return (suite.name.clone(), SuiteRun::Gone),
                         Stop::Skipped => None,
                         Stop::No if proven(&c.d, tree, &suite.name) => None,
+                        // Nothing to hold on this machine and no units of another: the
+                        // broker is not asked, so no gate of its own holds the run either.
+                        Stop::No
+                            if needs.is_empty()
+                                && crate::remote::suite_pool_needs(
+                                    &c.d,
+                                    &c.project.id,
+                                    Some(c.task),
+                                    &needs,
+                                    suite,
+                                    true,
+                                )
+                                .is_none() =>
+                        {
+                            None
+                        }
                         Stop::No => {
                             let wanted = || check() == Stop::No;
                             let expected = estimate(&who, &suite.name, "run");
@@ -7180,6 +7212,19 @@ mod light_beside_tests {
             pick(&sels(), &["proven"]),
             ["fmt", "clippy", "client-conformance"]
         );
+    }
+
+    #[test]
+    fn a_suite_that_needs_nothing_asks_for_no_slot_beside_the_cargo_run() {
+        let def = Definition::empty();
+        let mut step = step();
+        step.uses = [("compile".to_string(), 1), ("test-suite".to_string(), 1)].into();
+        let fmt = side_needs(&def, &step, &suite("fmt", &[]));
+        assert!(fmt.is_empty(), "{fmt:?}");
+        let clippy = suite("clippy", &[("compile", 1)]);
+        let got = side_needs(&def, &step, &clippy);
+        assert_eq!(got, run_needs(&def, &step, &clippy));
+        assert_eq!(got, Needs::of(&[("compile", 1), ("test-suite", 1)]));
     }
 
     #[test]
