@@ -7,11 +7,18 @@
 //! owner answer path, with the same refusals. If the card changed, the option is refused, or the
 //! blocker will not land, the wait ends with an owner alert and the card stays for the owner:
 //! nothing retries by itself and recovery is not asked.
+//!
+//! An agent's question waits the same way (task 4302): an option of its card names the tasks in
+//! `wait_for`, and the owner picking it stores a row instead of answering. The task stays in
+//! `needs_attention`; `diagnosis` holds the question's decision id, and the tasks are read from
+//! the card. When all have landed the answer is delivered; if one will not land the card is the
+//! owner's again.
 
 use crate::attention::{self, Refusal};
 use crate::daemon::now_ms;
 use crate::Daemon;
-use mason_core::{State, TaskId};
+use mason_core::{State, Task, TaskId};
+use mason_engine::World;
 use mason_store::DeferredRow;
 use serde_json::{json, Value};
 use std::sync::Arc;
@@ -31,6 +38,115 @@ fn row_of(d: &Daemon, task: u64) -> Option<DeferredRow> {
 /// Is there a deferred answer still waiting for `task`?
 pub fn waiting(d: &Daemon, task: u64) -> bool {
     row_of(d, task).is_some_and(|r| r.status == WAITING)
+}
+
+/// Why `blocker` cannot be waited for by `me`, if it cannot.
+pub fn blocker_problem(w: &World, me: Option<u64>, blocker: u64) -> Option<String> {
+    let Some(other) = w.tasks.get(&TaskId(blocker)) else {
+        return Some(format!("no task #{blocker}"));
+    };
+    if me == Some(blocker)
+        || matches!(other.state, State::Landed | State::Canceled | State::Failed)
+    {
+        return Some(format!("#{blocker} is not an open task to wait for"));
+    }
+    // Nothing moves a proposed or deferred task by itself: waiting for it never ends.
+    matches!(other.state, State::Proposed | State::Deferred).then(|| {
+        format!(
+            "#{blocker} is {:?}: it waits for the owner, so waiting for it would never end",
+            other.state
+        )
+    })
+}
+
+/// The tasks of `waits` that have not landed.
+fn not_landed(w: &World, waits: &[u64]) -> Vec<u64> {
+    waits
+        .iter()
+        .copied()
+        .filter(|b| w.tasks.get(&TaskId(*b)).map(|t| t.state) != Some(State::Landed))
+        .collect()
+}
+
+fn names(tasks: &[u64]) -> String {
+    let l: Vec<String> = tasks.iter().map(|t| format!("#{t}")).collect();
+    l.join(", ")
+}
+
+/// The owner picked an option of an agent's card that names tasks to wait for. `None` when they
+/// have all landed, so the answer goes through now.
+#[allow(clippy::too_many_arguments)]
+pub(crate) fn hold(
+    d: &Daemon,
+    w: &World,
+    task: TaskId,
+    decision: u64,
+    option: usize,
+    hash: &str,
+    who: &str,
+    context: Option<&str>,
+    waits: &[u64],
+) -> Result<Option<String>, Refusal> {
+    let open = not_landed(w, waits);
+    let Some(&first) = open.first() else {
+        return Ok(None);
+    };
+    if let Some(why) = open
+        .iter()
+        .find_map(|b| blocker_problem(w, Some(task.0), *b))
+    {
+        return Err((409, why));
+    }
+    d.store
+        .set_deferred_answer(&DeferredRow {
+            task: task.0,
+            blocker: first,
+            option,
+            hash: hash.to_string(),
+            diagnosis: decision,
+            who: who.to_string(),
+            // With the note about owner steps it must still be a context an answer may carry.
+            context: context
+                .unwrap_or_default()
+                .chars()
+                .take(attention::CONTEXT_MAX)
+                .collect(),
+            status: WAITING.into(),
+            why: String::new(),
+            at_ms: now_ms(),
+        })
+        .map_err(|e| (500, e.to_string()))?;
+    attention::intervene(
+        d,
+        "answer_deferred",
+        Some(task),
+        who,
+        &format!("option {} after {}", option + 1, names(&open)),
+        "",
+    );
+    d.poke();
+    Ok(Some(format!(
+        "waits for {} to land; then option {} is delivered",
+        names(&open),
+        option + 1
+    )))
+}
+
+/// The tasks a task's answered question still waits for, and the words that say so.
+pub fn card_wait(d: &Daemon, t: &Task) -> Option<(Vec<u64>, String)> {
+    if t.state != State::NeedsAttention {
+        return None;
+    }
+    let row = row_of(d, t.id.0).filter(|r| r.status == WAITING)?;
+    let (card, hash) = attention::card_of(d, t)?;
+    if hash != row.hash {
+        return None;
+    }
+    let w = d.world().ok()?;
+    let open = not_landed(&w, &card.options.get(row.option)?.wait_for);
+    // All landed: the pass is about to deliver the answer.
+    let text = format!("waits for {} to land", names(&open));
+    (!open.is_empty()).then_some((open, text))
 }
 
 /// The automatic retry of `task` is held while its deferred answer waits.
@@ -113,21 +229,8 @@ pub fn answer_later(
             ),
         ));
     }
-    let other = w
-        .tasks
-        .get(&TaskId(blocker))
-        .ok_or((400, format!("no task #{blocker}")))?;
-    if blocker == task.0 || matches!(other.state, State::Landed | State::Canceled | State::Failed) {
-        return Err((400, format!("#{blocker} is not an open task to wait for")));
-    }
-    if matches!(other.state, State::Proposed | State::Deferred) {
-        return Err((
-            400,
-            format!(
-                "#{blocker} is {:?}: it waits for the owner, so waiting for it would never end",
-                other.state
-            ),
-        ));
+    if let Some(why) = blocker_problem(&w, Some(task.0), blocker) {
+        return Err((400, why));
     }
     let diagnosis = row.as_ref().map_or(0, |r| r.id);
     drop(w);
@@ -190,56 +293,67 @@ pub fn pass(d: &Arc<Daemon>) {
             let _ = d.store.clear_deferred_answer(row.task);
             continue;
         };
-        if t.state != State::Failed {
-            let _ = d.store.clear_deferred_answer(row.task);
-            continue;
-        }
+        // A failed task's diagnosis card, or an agent's question still the one that was answered.
+        let card = match t.state {
+            State::Failed => crate::diagnose::pending_card(d, t)
+                .as_ref()
+                .and_then(crate::diagnose::row_card),
+            State::NeedsAttention if t.decision.is_some_and(|x| x.0 == row.diagnosis) => {
+                attention::card_of(d, t)
+            }
+            _ => {
+                let _ = d.store.clear_deferred_answer(row.task);
+                continue;
+            }
+        };
         if row.status != WAITING {
             continue;
         }
-        let same_card = crate::diagnose::pending_card(d, t)
-            .as_ref()
-            .and_then(crate::diagnose::row_card)
-            .is_some_and(|(_, h)| h == row.hash);
-        if !same_card {
+        let Some((card, _)) = card.filter(|(_, h)| *h == row.hash) else {
             end(
                 d,
                 &row,
                 "the card was replaced or settled since you picked an option, so nothing was applied",
             );
             continue;
+        };
+        let waits = match card.options.get(row.option) {
+            Some(o) if t.state == State::NeedsAttention => o.wait_for.clone(),
+            _ => vec![row.blocker],
+        };
+        let lost = waits.iter().find(|b| {
+            matches!(
+                w.tasks.get(&TaskId(**b)).map(|t| t.state),
+                Some(State::Canceled | State::Deferred | State::Failed) | None
+            )
+        });
+        if let Some(b) = lost {
+            end(
+                d,
+                &row,
+                &format!("#{b} will not land (it is canceled, deferred, failed or gone)"),
+            );
+            continue;
         }
-        match w.tasks.get(&TaskId(row.blocker)).map(|b| b.state) {
-            Some(State::Landed) => {
-                let context = (!row.context.is_empty()).then_some(row.context.as_str());
-                if let Err((_, msg)) = attention::answer_with(
-                    d,
-                    TaskId(row.task),
-                    &(row.option + 1).to_string(),
-                    &row.hash,
-                    &row.who,
-                    context,
-                ) {
-                    end(
-                        d,
-                        &row,
-                        &format!("option {} was refused: {msg}", row.option + 1),
-                    );
-                }
-                // On success the answer clears the row.
-            }
-            Some(State::Canceled | State::Deferred | State::Failed) | None => {
-                end(
-                    d,
-                    &row,
-                    &format!(
-                        "#{} will not land (it is canceled, deferred, failed or gone)",
-                        row.blocker
-                    ),
-                );
-            }
-            _ => {}
+        if !not_landed(&w, &waits).is_empty() {
+            continue;
         }
+        let context = (!row.context.is_empty()).then_some(row.context.as_str());
+        if let Err((_, msg)) = attention::answer_with(
+            d,
+            TaskId(row.task),
+            &(row.option + 1).to_string(),
+            &row.hash,
+            &row.who,
+            context,
+        ) {
+            end(
+                d,
+                &row,
+                &format!("option {} was refused: {msg}", row.option + 1),
+            );
+        }
+        // On success the answer clears the row.
     }
 }
 
@@ -272,5 +386,10 @@ pub fn alerts(d: &Daemon) -> Vec<(String, String, String)> {
 pub fn overlay(d: &Daemon, task: TaskId, hash: &str, v: &mut Value) {
     if let Some(r) = row_of(d, task.0).filter(|r| r.status == WAITING && r.hash == hash) {
         v["waiting"] = json!({"task": r.blocker, "option": r.option + 1});
+        // An agent's option may name more than one.
+        let all = v["options"][r.option]["wait_for"].clone();
+        if all.is_array() {
+            v["waiting"]["tasks"] = all;
+        }
     }
 }

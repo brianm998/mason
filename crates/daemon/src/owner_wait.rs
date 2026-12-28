@@ -60,6 +60,10 @@ pub fn takeable(card: &Card, diagnosis: Option<&Value>) -> Option<usize> {
         return None;
     }
     let i = card.options.iter().position(|o| o.recommended)?;
+    // Only the owner's answer starts a wait for another task (task 4302).
+    if !card.options[i].wait_for.is_empty() {
+        return None;
+    }
     match diagnosis {
         None => {
             if !low_risk_key(&card.key)
@@ -264,6 +268,10 @@ pub fn expire(d: &Arc<Daemon>, now: u64) -> (Vec<u64>, Vec<u64>) {
     for t in tasks {
         // An explorer's close has its own window and its own owner (`closer.rs`).
         if matches!(d.store.explore_close(t.id.0), Ok(Some(_))) {
+            continue;
+        }
+        // The owner answered and the answer waits for another task: no reminder, no expiry.
+        if crate::deferred::waiting(d, t.id.0) {
             continue;
         }
         let (card, hash, asked, stored) = if t.state == State::NeedsAttention {

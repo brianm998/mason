@@ -967,7 +967,10 @@ pub fn tool_spec(tool: &str) -> Option<(String, Value)> {
                 "options": {"type": "array", "items": {"type": "object", "properties": {
                     "label": {"type": "string", "description": "A complete answer, saying what would happen"},
                     "recommended": {"type": "boolean"},
-                    "owner_steps": owner_steps_schema()}, "required": ["label"]},
+                    "owner_steps": owner_steps_schema(),
+                    "wait_for": {"type": "array", "items": {"type": "integer"},
+                        "description": "Task numbers that must land before the owner's pick of this option is delivered to you. Set it on any option that says to wait or hold until a task lands: MASON then holds this task, and without it the pick restarts you at once"}},
+                    "required": ["label"]},
                     "description": "2 to 4 complete answers, exactly one with recommended: true"},
                 "evidence": {"type": "array", "items": {"type": "string"}, "description": "At most 10 short lines. Quote the decisive ones; never paste a log."},
                 "links": {"type": "array", "items": {"type": "string"}, "description": "Links to stored logs or files"},
@@ -3333,6 +3336,8 @@ pub type HostLister = Arc<dyn Fn() -> Vec<String> + Send + Sync>;
 /// See [`ContractHandle::set_shell_check`].
 pub type ShellCheck = Arc<dyn Fn(&str) -> Option<String> + Send + Sync>;
 
+/// See [`ContractHandle::set_wait_check`].
+pub type WaitCheck = Arc<dyn Fn(&[u64]) -> Vec<String> + Send + Sync>;
 /// See [`ContractHandle::set_steps_hook`].
 pub type StepsHook = Arc<dyn Fn(&[crate::card::OwnerStep]) -> Vec<String> + Send + Sync>;
 
@@ -3364,6 +3369,7 @@ struct Inner {
     ask_rewriter: Mutex<Option<AskRewriter>>,
     host_lister: Mutex<Option<HostLister>>,
     steps_hook: Mutex<Option<StepsHook>>,
+    wait_check: Mutex<Option<WaitCheck>>,
     shell_check: Mutex<Option<ShellCheck>>,
     on_accept: Mutex<Option<OnAccept>>,
     on_progress: Mutex<Option<OnProgress>>,
@@ -3441,6 +3447,7 @@ impl ContractHandle {
             ask_rewriter: Mutex::new(None),
             host_lister: Mutex::new(None),
             steps_hook: Mutex::new(None),
+            wait_check: Mutex::new(None),
             shell_check: Mutex::new(None),
             on_accept: Mutex::new(None),
             on_progress: Mutex::new(None),
@@ -3591,6 +3598,12 @@ impl ContractHandle {
     /// pass): it may act (push the task branch) and returns the problems it finds.
     pub fn set_steps_hook(&self, f: StepsHook) {
         *self.0.steps_hook.lock().unwrap_or_else(|e| e.into_inner()) = Some(f);
+    }
+
+    /// Says why the tasks an `ask` option names in `wait_for` cannot be waited for (task 4302).
+    /// Without it any number is taken.
+    pub fn set_wait_check(&self, f: WaitCheck) {
+        *self.0.wait_check.lock().unwrap_or_else(|e| e.into_inner()) = Some(f);
     }
 
     /// Run `f` for each accepted terminal submission, before replying to the agent.
@@ -3838,6 +3851,23 @@ impl ContractHandle {
             );
         }
         if tool == "ask" {
+            // A wait that cannot be kept is refused: a rewritten card would lose the hold.
+            let mut refused = crate::card::wait_problems(args);
+            let named = crate::card::named_waits(args);
+            if !named.is_empty() {
+                let check = self
+                    .0
+                    .wait_check
+                    .lock()
+                    .unwrap_or_else(|e| e.into_inner())
+                    .clone();
+                if let Some(check) = check {
+                    refused.extend(check(&named));
+                }
+            }
+            if !refused.is_empty() {
+                return reject(&mut st, refused);
+            }
             // A card that does not fit is never refused: refusing would only
             // make the agent loop. It is rewritten, and if that fails, rebuilt
             // deterministically, so no question is ever lost.
@@ -3860,7 +3890,11 @@ impl ContractHandle {
                         .unwrap_or_else(|e| e.into_inner())
                         .as_ref()
                         .and_then(|f| f(args, &problems))
-                        .and_then(|v| crate::card::accept_rewrite(&v, &problems));
+                        .and_then(|v| crate::card::accept_rewrite(&v, &problems))
+                        .filter(|c| {
+                            let built = crate::card::fallback(args, &problems);
+                            crate::card::waits_of(c) == crate::card::waits_of(&built)
+                        });
                     let how = if rewritten.is_some() {
                         "rewritten"
                     } else {
@@ -5419,6 +5453,46 @@ mod tests {
             (got[1].counts, got[1].unit.as_str()),
             (Some((2, 5)), "steps")
         );
+    }
+
+    #[test]
+    fn ask_refuses_a_wait_in_a_label_without_wait_for_and_keeps_one_that_has_it() {
+        let c = ContractHandle::new(StepKind::Develop, Box::new(NoChecks));
+        let card = |label: &str, wait: Value| {
+            json!({"ask": "Hold this task?", "why": "the red is another task's", "options": [
+                {"label": label, "recommended": true, "wait_for": wait},
+                {"label": "Change the code here"}]})
+        };
+        for label in [
+            "Hold this task until #12 lands, then resubmit unchanged",
+            "Hold until task #12 and #13 have landed",
+        ] {
+            for none in [Value::Null, json!([])] {
+                let r = c.call("ask", &card(label, none));
+                assert!(!r.ok && r.text.contains("set `wait_for`"), "{}", r.text);
+            }
+        }
+        let r = c.call("ask", &card("Hold it", json!(["12"])));
+        assert!(!r.ok && r.text.contains("task numbers"), "{}", r.text);
+        assert!(c.state().asked.is_none());
+        // The check of the named tasks refuses the card too.
+        c.set_wait_check(Arc::new(|n| vec![format!("no task #{}", n[0])]));
+        let r = c.call("ask", &card("Hold it until #12 lands", json!([12])));
+        assert!(!r.ok && r.text.contains("no task #12"), "{}", r.text);
+        c.set_wait_check(Arc::new(|_| vec![]));
+        assert!(
+            c.call("ask", &card("Hold it until #12 lands", json!([12])))
+                .ok
+        );
+        let asked = c.state().asked.unwrap();
+        assert_eq!(asked["options"][0]["wait_for"], json!([12]));
+        // A label that only mentions a task, or lands something else, is no wait.
+        for label in [
+            "Keep going until the batch lands",
+            "Do what #12 did until it works",
+        ] {
+            assert!(c.call("ask", &card(label, Value::Null)).ok, "{label}");
+        }
     }
 
     #[test]

@@ -959,6 +959,9 @@ impl<'a> Ctx<'a> {
         if let Some(i) = self.own_command(t) {
             return plain(i.sentence, "other");
         }
+        if let Some((_, text)) = crate::deferred::card_wait(self.d, t) {
+            return plain(text, "other");
+        }
         // The sentence comes with the structured wait, from the same plan.
         if let Some(i) = self.wait_view.tasks.get(&t.id.0) {
             return plain(
