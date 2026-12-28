@@ -66,7 +66,12 @@ fn world() -> (Scratch, Arc<Daemon>, [String; 3], String) {
     let d = s.start_with(|c| c.debt_interval = std::time::Duration::ZERO);
     mason_daemon::attention::pause(&d, "", "claims", "test", 3600).unwrap();
     let p = d.project(d.project_id_by_name("scratch").unwrap()).unwrap();
-    let rev = |r: &str| git::run(&p.path, &["rev-parse", r]).unwrap().trim().to_string();
+    let rev = |r: &str| {
+        git::run(&p.path, &["rev-parse", r])
+            .unwrap()
+            .trim()
+            .to_string()
+    };
     let base = p.base_ref();
     let trees = [
         rev(&format!("{base}~2^{{tree}}")),
@@ -93,12 +98,25 @@ fn green(d: &Arc<Daemon>, tree: &str, names: &[&str]) {
     let h = family_hash(&def, def.testing.suite("checks").unwrap());
     let names: Vec<String> = names.iter().map(|n| n.to_string()).collect();
     d.store
-        .put_test_greens("scratch", &h, tree, GREEN_KIND, &names, 0, mason_daemon::daemon::now_ms())
+        .put_test_greens(
+            "scratch",
+            &h,
+            tree,
+            GREEN_KIND,
+            &names,
+            0,
+            mason_daemon::daemon::now_ms(),
+        )
         .unwrap();
 }
 
 fn row(d: &Arc<Daemon>, id: u64) -> mason_store::DebtRow {
-    d.store.debts(None, false).unwrap().into_iter().find(|r| r.id == id).unwrap()
+    d.store
+        .debts(None, false)
+        .unwrap()
+        .into_iter()
+        .find(|r| r.id == id)
+        .unwrap()
 }
 
 #[test]
@@ -149,6 +167,14 @@ fn the_backlog_triage_marks_debts_whose_tests_are_gone_moot() {
     assert!(r.how.starts_with("moot:"), "{}", r.how);
     // The rest is reported grouped by what it owes (an older debt by its scope).
     assert_eq!(row(&d, kept).status, "open");
-    assert!(t.open.contains(&(OWED.to_string(), vec![kept])), "{:?}", t.open);
-    assert!(t.open.contains(&("suite:checks".to_string(), vec![old])), "{:?}", t.open);
+    assert!(
+        t.open.contains(&(OWED.to_string(), vec![kept])),
+        "{:?}",
+        t.open
+    );
+    assert!(
+        t.open.contains(&("suite:checks".to_string(), vec![old])),
+        "{:?}",
+        t.open
+    );
 }

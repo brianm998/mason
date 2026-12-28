@@ -563,14 +563,15 @@ fn list(ids: &[u64]) -> String {
 }
 
 /// Facts to findings, sorted by key. Healthy facts give none.
-/// Starts that were not a planned takeover. `events` are the `start`, `planned` and `cancelled`
-/// health rows in order; a `start` right after `planned` is the successor of a takeover.
+/// Starts that nobody asked for. `events` are the `start`, `planned`, `stopped` and `cancelled`
+/// health rows in order; a `start` right after `planned` is the successor of a takeover, and one
+/// right after `stopped` follows a daemon that was told to stop.
 pub fn unplanned_starts(events: &[&str]) -> u32 {
     let mut planned = false;
     let mut n = 0;
     for e in events {
         match *e {
-            "planned" => planned = true,
+            "planned" | "stopped" => planned = true,
             "cancelled" => planned = false,
             "start" => {
                 if planned {
@@ -3106,6 +3107,13 @@ mod tests {
             keys(&judge(&x, &l())),
             ["daemon:late-loop", "daemon:restarts"]
         );
+    }
+
+    #[test]
+    fn a_start_after_a_clean_stop_is_not_unplanned() {
+        assert_eq!(unplanned_starts(&["stopped", "start"]), 0);
+        // One stop excuses one start: a crash after it still counts.
+        assert_eq!(unplanned_starts(&["stopped", "start", "start"]), 1);
     }
 
     #[test]

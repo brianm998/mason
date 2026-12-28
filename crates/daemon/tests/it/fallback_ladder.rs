@@ -138,11 +138,19 @@ fn two_no_verdict_ends_lead_to_a_retry_from_develop_with_the_batch_log_tail() {
     std::fs::write(batch.join("lint.log"), "lint\nFAILED marker_zq_9\n").unwrap();
     // End one: tried at another tier. End two: the ladder goes on to develop.
     fallback::note_tier_attempt(&d, t.0, at, "crash: boom");
-    fallback::after_no_verdict(&d, t, "crash: boom", "the recovery session ended without a verdict");
+    fallback::after_no_verdict(
+        &d,
+        t,
+        "crash: boom",
+        "the recovery session ended without a verdict",
+    );
     assert_eq!(retries(&d, t), 1);
     assert_ne!(state(&d, t), State::Failed);
     let n = note(&d, t);
-    assert!(n.contains("marker_zq_9"), "the log tail is in the note: {n}");
+    assert!(
+        n.contains("marker_zq_9"),
+        "the log tail is in the note: {n}"
+    );
     assert!(n.contains("batch #7"), "{n}");
     assert_eq!(rows_of(&d, t, fallback::DEVELOP_CAUSE), 1);
 }

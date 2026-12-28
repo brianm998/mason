@@ -32,7 +32,10 @@ fn a_finished_run_survives_a_restart_whose_known_red_list_changed() {
     // A ledger that lost its entries: the old run left out nothing the new one runs either way.
     let now = run("", "TREE", "cargo test", &[]);
     let old = [run("t1-u-cargo", "TREE", "cargo test", &[])];
-    assert_eq!(restart_decision(&old, &now).0.as_deref(), Some("t1-u-cargo"));
+    assert_eq!(
+        restart_decision(&old, &now).0.as_deref(),
+        Some("t1-u-cargo")
+    );
 }
 
 #[test]
@@ -45,7 +48,10 @@ fn a_newly_selected_test_runs_alone_after_a_restart() {
     let (attach, cancel, tree_changed, _) = restart_decision(&old, &now);
     assert_eq!(attach, None);
     assert_eq!(cancel, vec!["t1-u-cargo".to_string()]);
-    assert!(!tree_changed, "the tree is the same, only the command changed");
+    assert!(
+        !tree_changed,
+        "the tree is the same, only the command changed"
+    );
 }
 
 #[test]
@@ -54,7 +60,10 @@ fn a_run_for_another_tree_is_still_cancelled() {
     // Same command, another tree.
     let now = run("", "TREE-2", "cargo test", &[]);
     let (attach, cancel, tree_changed, _) = restart_decision(&old, &now);
-    assert_eq!(attach, None, "a result for another tree is never carried over");
+    assert_eq!(
+        attach, None,
+        "a result for another tree is never carried over"
+    );
     assert_eq!(cancel, vec!["t1-u-cargo".to_string()]);
     assert!(tree_changed);
     // Another tree and a command that would otherwise be covered: still cancelled.

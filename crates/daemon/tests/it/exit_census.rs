@@ -194,7 +194,10 @@ fn a_new_script_that_is_not_end_to_end_fails_on_its_own_line() {
             out,
             "test exit_census_row::s1.sh ... ok\ntest exit_census_row::s2.sh ... FAILED\n"
         );
-        assert!(err.contains(&format!("s2.sh has class \"{class}\"")), "{err}");
+        assert!(
+            err.contains(&format!("s2.sh has class \"{class}\"")),
+            "{err}"
+        );
         assert!(err.contains("docs/exit-scripts/lint.toml"), "{err}");
     }
 }
@@ -223,5 +226,8 @@ fn a_stale_entry_in_the_allowed_list_fails() {
         out,
         "test exit_census_row::s1.sh ... FAILED\ntest exit_census_row::s9.sh ... FAILED\n"
     );
-    assert!(err.contains("s1.sh is listed") && err.contains("s9.sh is listed"), "{err}");
+    assert!(
+        err.contains("s1.sh is listed") && err.contains("s9.sh is listed"),
+        "{err}"
+    );
 }

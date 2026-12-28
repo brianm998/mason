@@ -281,7 +281,9 @@ fn shard_split(template: &str) -> Option<(&str, &str)> {
     let at = template.find("test-shard.py")?;
     let dash = at + template[at..].find(" -- ")? + 4;
     let (head, tail) = template.split_at(dash);
-    let chained = ["&&", "||", ";", "|", "\n"].iter().any(|c| tail.contains(c));
+    let chained = ["&&", "||", ";", "|", "\n"]
+        .iter()
+        .any(|c| tail.contains(c));
     (!chained && tail.contains(TESTS_FOR_CHANGE)).then_some((head, tail))
 }
 
@@ -367,7 +369,7 @@ pub fn narrow_for(
     narrow_with_old(
         wt, paths, tests, smoke, regression, named, None, false, None, None, None,
     )
-        .map(|(n, _, _, _, _, _)| n)
+    .map(|(n, _, _, _, _, _)| n)
 }
 
 /// [`narrow_for`] for a task's own checks and test step: the finer selection of
@@ -429,8 +431,20 @@ pub fn narrow_with(
     budget: Option<&crate::affected::Budget>,
     fine: bool,
 ) -> Result<(Narrow, Vec<String>, Vec<String>), String> {
-    narrow_with_old(wt, paths, tests, smoke, regression_on(wt, paths, smoke), named, budget, fine, None, None, None)
-        .map(|(n, notes, deferred, _, _, _)| (n, notes, deferred))
+    narrow_with_old(
+        wt,
+        paths,
+        tests,
+        smoke,
+        regression_on(wt, paths, smoke),
+        named,
+        budget,
+        fine,
+        None,
+        None,
+        None,
+    )
+    .map(|(n, notes, deferred, _, _, _)| (n, notes, deferred))
 }
 
 /// A narrowing, its notes, its deferred groups and the selected libtest filters.
@@ -448,8 +462,20 @@ pub fn narrow_with_selected(
     budget: Option<&crate::affected::Budget>,
     fine: bool,
 ) -> Result<NarrowSelected, String> {
-    narrow_with_old(wt, paths, tests, smoke, regression_on(wt, paths, smoke), named, budget, fine, None, None, None)
-        .map(|(n, notes, deferred, _, selected, _)| (n, notes, deferred, selected))
+    narrow_with_old(
+        wt,
+        paths,
+        tests,
+        smoke,
+        regression_on(wt, paths, smoke),
+        named,
+        budget,
+        fine,
+        None,
+        None,
+        None,
+    )
+    .map(|(n, notes, deferred, _, selected, _)| (n, notes, deferred, selected))
 }
 
 /// [`narrow_with_selected`] under a step's test groups: the third part is `Some` when `filter`
@@ -496,8 +522,20 @@ pub fn narrow_explained(
     fine: bool,
     old_rev: Option<&str>,
 ) -> Result<(Narrow, Vec<crate::affected::BinPick>), String> {
-    narrow_with_old(wt, paths, tests, smoke, regression_on(wt, paths, smoke), named, budget, fine, old_rev, None, None)
-        .map(|(n, _, _, bins, _, _)| (n, bins))
+    narrow_with_old(
+        wt,
+        paths,
+        tests,
+        smoke,
+        regression_on(wt, paths, smoke),
+        named,
+        budget,
+        fine,
+        old_rev,
+        None,
+        None,
+    )
+    .map(|(n, _, _, bins, _, _)| (n, bins))
 }
 
 /// [`narrow_noted`] with the text each path is compared with taken from `old_rev`, not from the
@@ -512,8 +550,20 @@ pub fn narrow_against(
     named: &str,
     old_rev: &str,
 ) -> Result<(Narrow, Vec<String>), String> {
-    narrow_with_old(wt, paths, tests, smoke, regression_on(wt, paths, smoke), named, None, false, Some(old_rev), None, None)
-        .map(|(n, notes, _, _, _, _)| (n, notes))
+    narrow_with_old(
+        wt,
+        paths,
+        tests,
+        smoke,
+        regression_on(wt, paths, smoke),
+        named,
+        None,
+        false,
+        Some(old_rev),
+        None,
+        None,
+    )
+    .map(|(n, notes, _, _, _, _)| (n, notes))
 }
 
 /// [`narrow_against`], passing over the part of the difference that `inert` names
@@ -688,7 +738,10 @@ fn narrow_with_old(
             });
         }
     }
-    let deferred: Vec<String> = described.values().flat_map(|g| g.deferred.clone()).collect();
+    let deferred: Vec<String> = described
+        .values()
+        .flat_map(|g| g.deferred.clone())
+        .collect();
     let mut runs = crate::affected::render(&groups);
     runs.extend(raw);
     let grouped = filtered.map(|f| {
@@ -703,7 +756,14 @@ fn narrow_with_old(
     if smoke_only {
         notes.insert(0, "nothing reached its tests (smoke only)".into());
     }
-    Ok((Narrow::Targets(runs), notes, deferred, bins, selected, grouped))
+    Ok((
+        Narrow::Targets(runs),
+        notes,
+        deferred,
+        bins,
+        selected,
+        grouped,
+    ))
 }
 
 /// What `run_check unit` runs (a suite whose `check` is `unit`): the library unit tests of the
@@ -850,15 +910,15 @@ pub struct Wants {
 ///
 /// A path that a non-catch-all pattern of the project's `[impact]` map names is placed (it selects
 /// the suites that pattern lists), so "outside every package" does not apply to it (#3535).
-pub fn whole_run_why(paths: &[String], impact: Option<&mason_testing::model::ImpactMap>) -> Option<String> {
+pub fn whole_run_why(
+    paths: &[String],
+    impact: Option<&mason_testing::model::ImpactMap>,
+) -> Option<String> {
     paths.iter().find_map(|p| {
         let file = p.rsplit('/').next().unwrap_or(p);
         let why = if crate::affected::reaches_all(p, "") {
             "reaches every test target"
-        } else if p.starts_with(".mason/")
-            && p != SMOKE_FILE
-            && p != REGRESSION_FILE
-        {
+        } else if p.starts_with(".mason/") && p != SMOKE_FILE && p != REGRESSION_FILE {
             "is the pipeline's own configuration"
         } else if file == "Cargo.toml" || file == "build.rs" {
             "is a manifest or build script"
@@ -881,10 +941,9 @@ pub fn whole_run_why(paths: &[String], impact: Option<&mason_testing::model::Imp
 /// Does a non-catch-all pattern of `map` name `path`? Empty lists count: they place the path with
 /// no suite.
 fn impact_names(map: &mason_testing::model::ImpactMap, path: &str) -> bool {
-    map.entries
-        .iter()
-        .chain(&map.overrides)
-        .any(|(g, _)| !matches!(g.as_str(), "**" | "*" | "**/*") && mason_testing::glob::matches(g, path))
+    map.entries.iter().chain(&map.overrides).any(|(g, _)| {
+        !matches!(g.as_str(), "**" | "*" | "**/*") && mason_testing::glob::matches(g, path)
+    })
 }
 
 /// The `[impact]` map of the definition in `wt`, when it has one that parses.
@@ -927,7 +986,9 @@ impl Effective {
             None => format!("testing level: {l}"),
         };
         if let Some(why) = &self.forced {
-            s.push_str(&format!("; forced narrowing, the selector wanted more: {why}"));
+            s.push_str(&format!(
+                "; forced narrowing, the selector wanted more: {why}"
+            ));
         }
         s
     }
@@ -977,7 +1038,10 @@ pub fn member_levels(members: &[mason_core::testing_level::Testing], w: &Wants) 
 }
 
 /// The widest of the members' levels: what the batch runs. `None` when no member filed a level.
-pub fn widest_level(members: &[mason_core::testing_level::Testing], w: &Wants) -> Option<Effective> {
+pub fn widest_level(
+    members: &[mason_core::testing_level::Testing],
+    w: &Wants,
+) -> Option<Effective> {
     if !members.iter().any(|t| t.filed || t.exact) {
         return None;
     }
@@ -1109,7 +1173,10 @@ mod tests {
         }
         for (file, body) in [
             ("crates/a/tests/support/mod.rs", ""),
-            ("crates/a/tests/uses_support.rs", "mod support;\n#[test]\nfn t() {}\n"),
+            (
+                "crates/a/tests/uses_support.rs",
+                "mod support;\n#[test]\nfn t() {}\n",
+            ),
             ("crates/a/tests/plain.rs", "#[test]\nfn t() {}\n"),
             (
                 "crates/b/tests/reads_data.rs",
@@ -1192,14 +1259,27 @@ mod tests {
         let smoke = Ok(Narrow::Targets(vec!["-p mason-core --lib".to_string()]));
         // Client files are dropped before this, so docs and exit scripts are all that is left.
         let docs = v(&["docs/stages/s1.md", "scripts/exit/s1.sh"]);
-        assert_eq!(narrow_for(d.path(), &docs, true, true, false, "cargo test"), smoke);
+        assert_eq!(
+            narrow_for(d.path(), &docs, true, true, false, "cargo test"),
+            smoke
+        );
         assert_eq!(
             narrow_for(d.path(), &v(&[SMOKE_FILE]), true, true, false, "cargo test"),
             smoke
         );
-        assert_eq!(narrow_for(d.path(), &[], true, true, false, "cargo test"), smoke);
+        assert_eq!(
+            narrow_for(d.path(), &[], true, true, false, "cargo test"),
+            smoke
+        );
         assert!(narrow_for(d.path(), &[], true, false, false, "cargo test").is_err());
-        let why = narrow_for(d.path(), &v(&["Cargo.lock"]), true, true, false, "cargo test");
+        let why = narrow_for(
+            d.path(),
+            &v(&["Cargo.lock"]),
+            true,
+            true,
+            false,
+            "cargo test",
+        );
         assert_eq!(why, Err("`Cargo.lock` changed".to_string()));
         // With no coverage map a file outside every package can only be taken to reach every
         // test binary: each package runs (no word scan guesses otherwise, decision 1656).
@@ -1213,7 +1293,10 @@ mod tests {
         }
     }
 
-    fn testing(level: mason_core::testing_level::TestingLevel, exact: bool) -> mason_core::testing_level::Testing {
+    fn testing(
+        level: mason_core::testing_level::TestingLevel,
+        exact: bool,
+    ) -> mason_core::testing_level::Testing {
         mason_core::testing_level::Testing {
             level,
             exact,
@@ -1236,7 +1319,12 @@ mod tests {
     fn level_none_selects_lint_and_build_only() {
         let d = level_fixture();
         let p = vec!["crates/mason-core/src/lib.rs".to_string()];
-        let r = level_run(d.path(), &p, mason_core::testing_level::TestingLevel::None, "cargo test");
+        let r = level_run(
+            d.path(),
+            &p,
+            mason_core::testing_level::TestingLevel::None,
+            "cargo test",
+        );
         assert_eq!(r, Ok(LevelRun::LintBuildOnly));
     }
 
@@ -1244,10 +1332,17 @@ mod tests {
     fn level_smoke_selects_the_smoke_set() {
         let d = level_fixture();
         let p = vec!["crates/mason-engine/src/lib.rs".to_string()];
-        let r = level_run(d.path(), &p, mason_core::testing_level::TestingLevel::Smoke, "cargo test");
+        let r = level_run(
+            d.path(),
+            &p,
+            mason_core::testing_level::TestingLevel::Smoke,
+            "cargo test",
+        );
         assert_eq!(
             r,
-            Ok(LevelRun::Pick(Narrow::Targets(vec!["-p mason-core --lib".to_string()])))
+            Ok(LevelRun::Pick(Narrow::Targets(vec![
+                "-p mason-core --lib".to_string()
+            ])))
         );
     }
 
@@ -1255,8 +1350,20 @@ mod tests {
     fn level_medium_matches_todays_selection() {
         let d = level_fixture();
         let p = vec!["crates/mason-engine/src/lib.rs".to_string()];
-        let today = narrow_for(d.path(), &p, true, true, regression_on(d.path(), &p, true), "cargo test");
-        let r = level_run(d.path(), &p, mason_core::testing_level::TestingLevel::Medium, "cargo test");
+        let today = narrow_for(
+            d.path(),
+            &p,
+            true,
+            true,
+            regression_on(d.path(), &p, true),
+            "cargo test",
+        );
+        let r = level_run(
+            d.path(),
+            &p,
+            mason_core::testing_level::TestingLevel::Medium,
+            "cargo test",
+        );
         assert_eq!(r, today.map(LevelRun::Pick));
         // A C0 change keeps the regression lines, as today.
         write(
@@ -1264,8 +1371,20 @@ mod tests {
             "[[rule]]\ntier = \"C0\"\npaths = [\"crates/mason-core/src/**\"]\nreason = \"the log\"\n",
         );
         let c0 = vec!["crates/mason-core/src/lib.rs".to_string()];
-        let today = narrow_for(d.path(), &c0, true, true, regression_on(d.path(), &c0, true), "cargo test");
-        let r = level_run(d.path(), &c0, mason_core::testing_level::TestingLevel::Medium, "cargo test");
+        let today = narrow_for(
+            d.path(),
+            &c0,
+            true,
+            true,
+            regression_on(d.path(), &c0, true),
+            "cargo test",
+        );
+        let r = level_run(
+            d.path(),
+            &c0,
+            mason_core::testing_level::TestingLevel::Medium,
+            "cargo test",
+        );
         assert_eq!(r, today.clone().map(LevelRun::Pick));
         assert!(targets(today).iter().any(|l| l.contains("went_red")));
     }
@@ -1273,7 +1392,12 @@ mod tests {
     #[test]
     fn level_full_selects_the_whole_workspace_and_regression_set() {
         let d = level_fixture();
-        let r = level_run(d.path(), &[], mason_core::testing_level::TestingLevel::Full, "cargo test");
+        let r = level_run(
+            d.path(),
+            &[],
+            mason_core::testing_level::TestingLevel::Full,
+            "cargo test",
+        );
         assert_eq!(
             r,
             Ok(LevelRun::Whole {
@@ -1299,20 +1423,36 @@ mod tests {
         );
         // Not C0, not whole-run: the filed level stands.
         let w = wants_for(d.path(), &["crates/mason-engine/src/lib.rs".to_string()]);
-        assert_eq!(effective_level(testing(L::Smoke, false), &w).level, L::Smoke);
+        assert_eq!(
+            effective_level(testing(L::Smoke, false), &w).level,
+            L::Smoke
+        );
     }
 
     #[test]
     fn unplaced_path_widens_to_full() {
         use mason_core::testing_level::TestingLevel as L;
         let d = level_fixture();
-        for p in ["Cargo.toml", "Makefile", ".mason/suites.toml", "crates/a/build.rs", "crates/store/src/migrations.rs"] {
+        for p in [
+            "Cargo.toml",
+            "Makefile",
+            ".mason/suites.toml",
+            "crates/a/build.rs",
+            "crates/store/src/migrations.rs",
+        ] {
             let w = wants_for(d.path(), &[p.to_string()]);
             assert!(w.whole.is_some(), "{p}");
-            assert_eq!(effective_level(testing(L::None, false), &w).level, L::Full, "{p}");
+            assert_eq!(
+                effective_level(testing(L::None, false), &w).level,
+                L::Full,
+                "{p}"
+            );
         }
         // Docs and text keep the filed level.
-        let w = wants_for(d.path(), &["docs/a.md".to_string(), "README.md".to_string()]);
+        let w = wants_for(
+            d.path(),
+            &["docs/a.md".to_string(), "README.md".to_string()],
+        );
         assert_eq!(w, Wants::default());
         assert_eq!(effective_level(testing(L::None, false), &w).level, L::None);
     }
@@ -1325,7 +1465,8 @@ mod tests {
     fn with_map(map: &str) -> tempfile::TempDir {
         let d = level_fixture();
         // A definition needs a schema and a first step to parse at all.
-        let head = "schema = 1\nstart = \"s\"\n[step.s]\ntype = \"landing\"\ncategory = \"landing\"\n";
+        let head =
+            "schema = 1\nstart = \"s\"\n[step.s]\ntype = \"landing\"\ncategory = \"landing\"\n";
         write(&d.path().join(".mason/mason.toml"), &format!("{head}{map}"));
         d
     }
@@ -1336,7 +1477,11 @@ mod tests {
     fn a_path_the_impact_map_names_does_not_widen_to_full() {
         use mason_core::testing_level::TestingLevel as L;
         let d = with_map(MAP);
-        for p in [".github/workflows/ci.yml", "schemas/mason.proto", ".gitignore"] {
+        for p in [
+            ".github/workflows/ci.yml",
+            "schemas/mason.proto",
+            ".gitignore",
+        ] {
             assert_eq!(level_of(d.path(), p), L::Medium, "{p}");
         }
         // MASON's own definition is read and places the paths the ticket named.
@@ -1351,7 +1496,10 @@ mod tests {
     fn a_project_without_a_crates_layout_keeps_the_filed_level_for_mapped_sources() {
         use mason_core::testing_level::TestingLevel as L;
         let d = with_map(MAP);
-        assert_eq!(level_of(d.path(), "DJukeboxClient/Sources/App.swift"), L::Medium);
+        assert_eq!(
+            level_of(d.path(), "DJukeboxClient/Sources/App.swift"),
+            L::Medium
+        );
     }
 
     #[test]
@@ -1368,14 +1516,22 @@ mod tests {
     #[test]
     fn override_keeps_the_filed_level() {
         use mason_core::testing_level::TestingLevel as L;
-        let w = Wants { c0: None, whole: Some("`Cargo.toml` is a manifest or build script".into()) };
+        let w = Wants {
+            c0: None,
+            whole: Some("`Cargo.toml` is a manifest or build script".into()),
+        };
         let e = effective_level(testing(L::Smoke, true), &w);
         assert_eq!(e.level, L::Smoke);
         assert!(e.widened_by.is_none());
         let line = e.line();
-        assert!(line.contains("forced narrowing") && line.contains("full wanted"), "{line}");
+        assert!(
+            line.contains("forced narrowing") && line.contains("full wanted"),
+            "{line}"
+        );
         // Nothing wanted more: no forced note.
-        assert!(effective_level(testing(L::Smoke, true), &Wants::default()).forced.is_none());
+        assert!(effective_level(testing(L::Smoke, true), &Wants::default())
+            .forced
+            .is_none());
     }
 
     #[test]
@@ -1384,8 +1540,14 @@ mod tests {
         for filed in [L::None, L::Smoke, L::Medium, L::Full] {
             for w in [
                 Wants::default(),
-                Wants { c0: Some("a.rs".into()), whole: None },
-                Wants { c0: None, whole: Some("x".into()) },
+                Wants {
+                    c0: Some("a.rs".into()),
+                    whole: None,
+                },
+                Wants {
+                    c0: None,
+                    whole: Some("x".into()),
+                },
             ] {
                 assert!(effective_level(testing(filed, false), &w).level >= filed);
             }
@@ -1435,9 +1597,15 @@ mod tests {
             with.contains(&"-p mason-engine --lib -- once::tests::went_red".to_string()),
             "{with:?}"
         );
-        assert!(with.contains(&"-p mason-core --lib".to_string()), "{with:?}");
+        assert!(
+            with.contains(&"-p mason-core --lib".to_string()),
+            "{with:?}"
+        );
         let without = targets(narrow_for(d.path(), &docs, true, true, false, "cargo test"));
-        assert!(!without.iter().any(|l| l.contains("went_red")), "{without:?}");
+        assert!(
+            !without.iter().any(|l| l.contains("went_red")),
+            "{without:?}"
+        );
     }
 
     #[test]
@@ -1457,12 +1625,27 @@ mod tests {
         assert!(!touches_c0(d.path(), &v(&["crates/lonely/src/a.rs"])));
         // A path the manifest does not know is C2.
         assert!(!touches_c0(d.path(), &v(&["crates/mason-engine/src/a.rs"])));
-        assert!(regression_on(d.path(), &v(&["crates/mason-core/src/a.rs"]), true));
-        assert!(!regression_on(d.path(), &v(&["crates/mason-core/src/a.rs"]), false));
-        assert!(!regression_on(d.path(), &v(&["crates/lonely/src/a.rs"]), true));
+        assert!(regression_on(
+            d.path(),
+            &v(&["crates/mason-core/src/a.rs"]),
+            true
+        ));
+        assert!(!regression_on(
+            d.path(),
+            &v(&["crates/mason-core/src/a.rs"]),
+            false
+        ));
+        assert!(!regression_on(
+            d.path(),
+            &v(&["crates/lonely/src/a.rs"]),
+            true
+        ));
         // No manifest: no path is C0.
         let none = fixture();
-        assert!(!touches_c0(none.path(), &v(&["crates/mason-core/src/a.rs"])));
+        assert!(!touches_c0(
+            none.path(),
+            &v(&["crates/mason-core/src/a.rs"])
+        ));
     }
 
     /// For `scripts/exit/s703.sh`: a coverage map of the fixture workspace at `origin/develop`
@@ -1610,14 +1793,26 @@ mod tests {
         assert_eq!(out.matches("test-shard.py").count(), 1, "{out}");
         assert_eq!(out.matches(" +++ ").count(), 2, "{out}");
         assert!(!out.contains("mason_narrow_rc"), "{out}");
-        assert!(out.starts_with("MASON_TEST_HELPERS_BUILT=1 python3 -I "), "{out}");
+        assert!(
+            out.starts_with("MASON_TEST_HELPERS_BUILT=1 python3 -I "),
+            "{out}"
+        );
         let groups: Vec<&str> = out.split(" +++ ").collect();
         assert!(groups[0].contains("--test it --config"), "{out}");
         // A group's own filter ends its own group, after the template's libtest flags.
-        assert!(groups[0].ends_with("--report-time limits:: remote::"), "{out}");
-        assert!(groups[1].starts_with("{project_test} -p mason-core --lib --config"), "{out}");
+        assert!(
+            groups[0].ends_with("--report-time limits:: remote::"),
+            "{out}"
+        );
+        assert!(
+            groups[1].starts_with("{project_test} -p mason-core --lib --config"),
+            "{out}"
+        );
         assert!(groups[1].ends_with("--report-time"), "{out}");
-        assert!(groups[2].contains("-p mason-store --test store --config"), "{out}");
+        assert!(
+            groups[2].contains("-p mason-store --test store --config"),
+            "{out}"
+        );
     }
 
     #[test]

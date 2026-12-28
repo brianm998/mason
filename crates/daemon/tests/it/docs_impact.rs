@@ -36,7 +36,10 @@ fn the_smoke_set_is_skipped_when_no_rust_path_changed() {
     // The smoke set runs inside `cargo-workspace`; a change without a Rust or Cargo path never
     // selects it, so the `it` binary is not built.
     for paths in [&["docs/x.md"][..], &["clients/swift/Sources/A.swift"]] {
-        assert!(!pick(paths).contains(&"cargo-workspace".to_string()), "{paths:?}");
+        assert!(
+            !pick(paths).contains(&"cargo-workspace".to_string()),
+            "{paths:?}"
+        );
     }
     assert!(pick(&["crates/daemon/src/lib.rs"]).contains(&"cargo-workspace".to_string()));
     assert!(pick(&["Cargo.toml"]).contains(&"cargo-workspace".to_string()));

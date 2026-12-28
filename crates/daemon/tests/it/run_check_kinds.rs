@@ -226,7 +226,10 @@ fn an_unknown_name_runs_nothing_and_a_project_with_no_mapping_is_as_before() {
 #[test]
 fn a_check_suite_holds_only_what_it_declares() {
     let def = mapped()
-        .replace("RAN-BUILD {packages}", "RAN-BUILD {packages} HELD=$MASON_HELD")
+        .replace(
+            "RAN-BUILD {packages}",
+            "RAN-BUILD {packages} HELD=$MASON_HELD",
+        )
         .replace(
             "RAN-UNIT {tests_for_change}",
             "RAN-UNIT {tests_for_change} HELD=$MASON_HELD",
@@ -284,5 +287,8 @@ fn a_check_that_picks_too_many_names_sends_a_command_under_the_limit() {
         .unwrap_or_else(|| panic!("no LEN line in {logs}"));
     assert!(len <= 96 * 1024, "{len}");
     assert!(logs.contains("PICKED -p pk --test it"), "{logs}");
-    assert!(logs.contains("so these run whole: -p pk --test it"), "{logs}");
+    assert!(
+        logs.contains("so these run whole: -p pk --test it"),
+        "{logs}"
+    );
 }

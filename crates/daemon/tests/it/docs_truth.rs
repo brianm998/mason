@@ -90,7 +90,11 @@ fn no_comment_says_the_landing_batch_runs_the_whole_workspace() {
         // Comment markers dropped and lines joined: a claim may wrap.
         let text = read(f)
             .lines()
-            .flat_map(|l| l.trim_start().trim_start_matches(['#', '/', '!']).split_whitespace())
+            .flat_map(|l| {
+                l.trim_start()
+                    .trim_start_matches(['#', '/', '!'])
+                    .split_whitespace()
+            })
             .collect::<Vec<_>>()
             .join(" ");
         for phrase in [

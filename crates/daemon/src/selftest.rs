@@ -399,16 +399,17 @@ pub fn wait_landed(d: &Arc<Daemon>, task: TaskId, limit: Duration) -> Result<(),
 /// the broker says it waits for, and the newest progress note.
 fn timeout_report(d: &Arc<Daemon>, task: TaskId) -> String {
     let (state, step, activity) = match d.world() {
-        Ok(w) => w.tasks.get(&task).map_or(
-            ("missing".to_string(), String::new(), String::new()),
-            |t| {
-                (
-                    format!("{:?}", t.state),
-                    format!("{:?}", t.step),
-                    format!("{:?}", t.activity),
-                )
-            },
-        ),
+        Ok(w) => {
+            w.tasks
+                .get(&task)
+                .map_or(("missing".to_string(), String::new(), String::new()), |t| {
+                    (
+                        format!("{:?}", t.state),
+                        format!("{:?}", t.step),
+                        format!("{:?}", t.activity),
+                    )
+                })
+        }
         Err(e) => (format!("unreadable: {e}"), String::new(), String::new()),
     };
     let batch = d
@@ -416,7 +417,9 @@ fn timeout_report(d: &Arc<Daemon>, task: TaskId) -> String {
         .batches(None, 50)
         .unwrap_or_default()
         .into_iter()
-        .find(|b| b.finished_at.is_none() && b.tasks.split(',').any(|t| t.trim() == task.0.to_string()));
+        .find(|b| {
+            b.finished_at.is_none() && b.tasks.split(',').any(|t| t.trim() == task.0.to_string())
+        });
     let note = batch
         .as_ref()
         .and_then(|b| crate::batch_progress::note_of(b.id))
@@ -425,7 +428,9 @@ fn timeout_report(d: &Arc<Daemon>, task: TaskId) -> String {
         &state,
         &step,
         &activity,
-        batch.as_ref().map(|b| (b.id, b.phase.as_str(), b.round, b.note.as_str())),
+        batch
+            .as_ref()
+            .map(|b| (b.id, b.phase.as_str(), b.round, b.note.as_str())),
         d.broker.explain_task(task).as_deref(),
         note.as_deref(),
     )

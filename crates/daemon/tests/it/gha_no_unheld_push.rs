@@ -53,7 +53,10 @@ fn git(dir: &Path, args: &[&str]) -> String {
 fn repo(root: &Path) -> (std::path::PathBuf, std::path::PathBuf) {
     let (wt, bare) = (root.join("wt"), root.join("origin.git"));
     std::fs::create_dir_all(&wt).unwrap();
-    git(root, &["init", "-q", "--bare", "-b", "main", bare.to_str().unwrap()]);
+    git(
+        root,
+        &["init", "-q", "--bare", "-b", "main", bare.to_str().unwrap()],
+    );
     git(&wt, &["init", "-q", "-b", "main"]);
     std::fs::create_dir_all(wt.join(".github/workflows")).unwrap();
     std::fs::write(
@@ -191,7 +194,13 @@ fn a_push_without_units_is_refused_and_logged() {
     let (wt, bare) = repo(root.path());
     let logs = root.path().join("logs");
     let grant = Grant::unplumbed("the-test-caller");
-    let r = execute(&site(&wt), &spec("t7r1-check-ios-unit0"), &logs, &|| None, &grant);
+    let r = execute(
+        &site(&wt),
+        &spec("t7r1-check-ios-unit0"),
+        &logs,
+        &|| None,
+        &grant,
+    );
     match r {
         // The refusal is a wait charged to no task (51c1264f42), not a hard error.
         Err(Fail::Environmental(m)) => {

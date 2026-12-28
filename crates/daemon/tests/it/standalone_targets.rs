@@ -10,23 +10,56 @@ use std::path::Path;
 /// (file stem, why it stays apart)
 const KEEP_APART: &[(&str, &str)] = &[
     ("daemon_threads", "counts the threads of its own process"),
-    ("early_exit_demo", "its own target since s545; folding it into `it` would rename the test"),
+    (
+        "early_exit_demo",
+        "its own target since s545; folding it into `it` would rename the test",
+    ),
     ("exit_runner_budget", "std only, does not link the daemon"),
-    ("fold_recheck_beats", "batch promote/beat state is process-wide, keyed by batch id"),
-    ("git_blips", "stub git on PATH, sets MASON_GIT, process-wide SERIAL and STUB"),
+    (
+        "fold_recheck_beats",
+        "batch promote/beat state is process-wide, keyed by batch id",
+    ),
+    (
+        "git_blips",
+        "stub git on PATH, sets MASON_GIT, process-wide SERIAL and STUB",
+    ),
     ("git_spawn", "std only, does not link the daemon"),
     ("holds", "in .mason/serial-tests.txt; SIGKILLs a child"),
-    ("landing_member_passes", "sets the coverage map (covmap::set_dir), which a process has one of"),
-    ("landing_node", "sets MASON_NO_MDNS and MASON_NODE*; own WORLDS mutex"),
-    ("leaks", "counts every step host, agent and daemon process with ps"),
-    ("nodes", "sets MASON_NO_MDNS and MASON_NODE*; own WORLDS mutex"),
+    (
+        "landing_member_passes",
+        "sets the coverage map (covmap::set_dir), which a process has one of",
+    ),
+    (
+        "landing_node",
+        "sets MASON_NO_MDNS and MASON_NODE*; own WORLDS mutex",
+    ),
+    (
+        "leaks",
+        "counts every step host, agent and daemon process with ps",
+    ),
+    (
+        "nodes",
+        "sets MASON_NO_MDNS and MASON_NODE*; own WORLDS mutex",
+    ),
     ("scheduling", "in .mason/serial-tests.txt"),
-    ("since_picks", "sets the coverage map, which a process has one of"),
-    ("ssh_keys", "sets MASON_GITHUB_URL, MASON_GITHUB_SSH, MASON_SSH_ADD"),
-    ("stallwatch", "in .mason/serial-tests.txt; kills and stops processes"),
+    (
+        "since_picks",
+        "sets the coverage map, which a process has one of",
+    ),
+    (
+        "ssh_keys",
+        "sets MASON_GITHUB_URL, MASON_GITHUB_SSH, MASON_SSH_ADD",
+    ),
+    (
+        "stallwatch",
+        "in .mason/serial-tests.txt; kills and stops processes",
+    ),
     ("taskcache_own", "in .mason/serial-tests.txt"),
     ("wait_classes", "in .mason/serial-tests.txt"),
-    ("world_slots", "tests the slot lock `it` holds; sets MASON_SLOTS_CHILD_DIR and friends"),
+    (
+        "world_slots",
+        "tests the slot lock `it` holds; sets MASON_SLOTS_CHILD_DIR and friends",
+    ),
 ];
 
 #[test]

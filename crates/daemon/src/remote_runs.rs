@@ -370,14 +370,16 @@ pub fn pool_waiting(scope: &Path, task: u64) -> bool {
 /// Drop each waiting entry under `scope` that began at or before `cutoff_ms` and whose task has no
 /// request left anywhere (`has_request` says): its guard's thread is gone or stuck, so the step
 /// is not queued for a runner, nothing is running it (#3297). Returns the tasks dropped.
-pub fn drop_orphan_waits(scope: &Path, cutoff_ms: u64, has_request: &dyn Fn(u64) -> bool) -> Vec<u64> {
+pub fn drop_orphan_waits(
+    scope: &Path,
+    cutoff_ms: u64,
+    has_request: &dyn Fn(u64) -> bool,
+) -> Vec<u64> {
     let scope = scope.display().to_string();
     let mut gone = vec![];
     reg().retain(|e| {
-        let orphan = e.scope == scope
-            && e.waiting
-            && e.since_ms <= cutoff_ms
-            && !has_request(e.task);
+        let orphan =
+            e.scope == scope && e.waiting && e.since_ms <= cutoff_ms && !has_request(e.task);
         if orphan {
             gone.push(e.task);
         }
@@ -455,11 +457,7 @@ fn poll_is_stale(e: &Entry, now: u64) -> bool {
 
 /// The open GitHub runs of `task` under `scope` whose last poll is [`POLL_STALE_MS`] or more old:
 /// `(id, record, poll age in ms)`.
-pub fn polled_stale_of(
-    scope: &Path,
-    task: u64,
-    now: u64,
-) -> Vec<(String, Option<PathBuf>, u64)> {
+pub fn polled_stale_of(scope: &Path, task: u64, now: u64) -> Vec<(String, Option<PathBuf>, u64)> {
     let scope = scope.display().to_string();
     reg()
         .iter()
@@ -925,7 +923,17 @@ mod tests {
         let scope = PathBuf::from("/nowhere/quiet_node/hosts");
         let old = PathBuf::from("/nowhere/quiet_node/t7r1-u.remote");
         let new = PathBuf::from("/nowhere/quiet_node/t7r2-check-n.remote");
-        started(&scope, "t7r1-u", "task 7", "check", "u", "ubuntu-latest", 1, &old, LIMIT);
+        started(
+            &scope,
+            "t7r1-u",
+            "task 7",
+            "check",
+            "u",
+            "ubuntu-latest",
+            1,
+            &old,
+            LIMIT,
+        );
         polled(&old, Some(PICKED), now_ms());
         std::thread::sleep(std::time::Duration::from_millis(2));
         node_started(&scope, "t7r2-check-n", "task 7", "marmot", &new);

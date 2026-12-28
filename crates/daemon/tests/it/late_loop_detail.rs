@@ -22,7 +22,10 @@ fn a_late_row_carries_the_worst_stall() {
     assert_eq!(load.is_some(), cfg!(unix));
     assert!(marks.is_empty(), "{marks:?}");
     health::note_late_loop(&d, 2_000);
-    assert_eq!(d.store.health_since(&["late"], 0).unwrap().len(), rows.len());
+    assert_eq!(
+        d.store.health_since(&["late"], 0).unwrap().len(),
+        rows.len()
+    );
 }
 
 #[test]

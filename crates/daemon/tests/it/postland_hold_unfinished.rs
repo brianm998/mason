@@ -192,7 +192,14 @@ fn a_hold_whose_ci_jobs_are_skipped_on_the_base_lifts_by_a_suite_run() {
     // A base commit made on the one that was red.
     let new = sh(
         &w.s.repo,
-        &["commit-tree", "origin/main^{tree}", "-p", "origin/main", "-m", "moved"],
+        &[
+            "commit-tree",
+            "origin/main^{tree}",
+            "-p",
+            "origin/main",
+            "-m",
+            "moved",
+        ],
     );
     let new = new.trim();
     let ci = |test| Ci {
@@ -210,7 +217,10 @@ fn a_hold_whose_ci_jobs_are_skipped_on_the_base_lifts_by_a_suite_run() {
     assert!(p.asked.borrow().is_empty());
     let p = probe(false);
     assert!(lift_base_red_with(&w.d, pid(&w), &ci("skipped"), new, &p).is_none());
-    assert_eq!(p.asked.borrow().as_slice(), [vec!["integration".to_string()]]);
+    assert_eq!(
+        p.asked.borrow().as_slice(),
+        [vec!["integration".to_string()]]
+    );
     assert!(held(&w), "red in the run: still held");
     let p = probe(true);
     let note = lift_base_red_with(&w.d, pid(&w), &ci("skipped"), new, &p).expect("lifted");

@@ -1060,7 +1060,10 @@ fn decide_github_only(f: &Facts) -> Place {
         };
     };
     Place::GitHub {
-        runs_on: f.suite_runs_on.clone().unwrap_or_else(|| project_runs_on.clone()),
+        runs_on: f
+            .suite_runs_on
+            .clone()
+            .unwrap_or_else(|| project_runs_on.clone()),
         from: Source::Suite,
         why: "the suite runs only on GitHub (github_only)".into(),
     }
@@ -2351,7 +2354,11 @@ pub fn place_of_at(
         let view = crate::step_home::View {
             usable: crate::nodes::usable_nids(d),
             full: crate::nodes::rooms_with_full(d, project, Some(suite)),
-            wait_ms: d.nodes.cfg(&d.cfg.config_dir).home_wait_s.saturating_mul(1000),
+            wait_ms: d
+                .nodes
+                .cfg(&d.cfg.config_dir)
+                .home_wait_s
+                .saturating_mul(1000),
             github_queued: d.broker.task_waits_for_runner(project, t),
         };
         let home = crate::step_home::get(&data, project, t);
@@ -2390,9 +2397,8 @@ pub fn place_of_at(
     }
     // A base run is not held to, and does not set, the place of the task's own run of the suite:
     // the two are restricted differently.
-    let balanced = !suite.base_run
-        && !f.coordinator_only
-        && (f.spill.is_some() || f.remote_spill.is_some());
+    let balanced =
+        !suite.base_run && !f.coordinator_only && (f.spill.is_some() || f.remote_spill.is_some());
     let moved = MOVED
         .lock()
         .unwrap_or_else(|e| e.into_inner())
@@ -2919,8 +2925,14 @@ mod tests {
             ..load(None, 2, 0, 0)
         };
         let rows = [
-            (load(Some("held for heat (die 99 °C)"), 2, 0, 0), "the hold to end"),
-            (load(Some("held for CPU (100% busy, limit 85%)"), 2, 0, 0), "the hold to end"),
+            (
+                load(Some("held for heat (die 99 °C)"), 2, 0, 0),
+                "the hold to end",
+            ),
+            (
+                load(Some("held for CPU (100% busy, limit 85%)"), 2, 0, 0),
+                "the hold to end",
+            ),
             (load(None, 0, 3, 5), "a compile slot"),
             (load(None, 1, 1, 121), "a compile slot"),
             (exclusive, "the exclusive request (gate) to finish"),
@@ -2939,7 +2951,10 @@ mod tests {
                 t.contains("overflow to GitHub is off") && t.contains(waits),
                 "{t}"
             );
-            for p in [in_held_slot(&off), landing_here(&off)].into_iter().flatten() {
+            for p in [in_held_slot(&off), landing_here(&off)]
+                .into_iter()
+                .flatten()
+            {
                 assert!(!p.is_off_machine(), "{p:?}");
             }
         }
@@ -3656,7 +3671,11 @@ mod tests {
             suite_remote: false,
             ..test_plain(Mode::Remote)
         };
-        assert!(matches!(decide(&f), Place::Local { .. }), "{:?}", decide(&f));
+        assert!(
+            matches!(decide(&f), Place::Local { .. }),
+            "{:?}",
+            decide(&f)
+        );
     }
 
     #[test]

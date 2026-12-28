@@ -116,7 +116,9 @@ fn repay_tasks_run_while_the_queue_is_full() {
     // Four task runs fill every slot.
     let mut running: Vec<_> = (10..14).map(|i| acquire(i, false)).collect();
     for (placed, _) in &running {
-        placed.recv_timeout(std::time::Duration::from_secs(60)).unwrap();
+        placed
+            .recv_timeout(std::time::Duration::from_secs(60))
+            .unwrap();
     }
     // Two more tasks queue, then a repay run: all wait for a slot.
     let queued: Vec<_> = (14..16).map(|i| acquire(i, false)).collect();

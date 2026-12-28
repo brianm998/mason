@@ -182,8 +182,7 @@ pub(crate) fn silence_ms(
     downs: &[Entry],
     now: u64,
 ) -> u64 {
-    crate::never_polled::life_ms(progress, running)
-        .map_or(in_state_ms, |at| age_up(downs, at, now))
+    crate::never_polled::life_ms(progress, running).map_or(in_state_ms, |at| age_up(downs, at, now))
 }
 
 #[cfg(test)]
@@ -201,7 +200,11 @@ mod silence_tests {
 
     #[test]
     fn silence_ignores_the_idle_note() {
-        let p = [rec("no job running for test; step open 5 min", 999_000, 999_000)];
+        let p = [rec(
+            "no job running for test; step open 5 min",
+            999_000,
+            999_000,
+        )];
         assert_eq!(silence_ms(&p, false, 50_000, &[], 1_000_000), 50_000);
     }
 
@@ -453,8 +456,12 @@ pub fn gather(d: &Arc<Daemon>, now: u64) -> Facts {
                             .iter()
                             .any(|r| r.task == t.id.0 && r.failed_at == t.state_entered_at.0)
                         && !crate::recovery::explained(d, t.id.0, t.state_entered_at.0),
-                    handed_off_ms: crate::fallback::handed_off_since(d, t.id.0, t.state_entered_at.0)
-                        .map_or(0, |at| now.saturating_sub(at)),
+                    handed_off_ms: crate::fallback::handed_off_since(
+                        d,
+                        t.id.0,
+                        t.state_entered_at.0,
+                    )
+                    .map_or(0, |at| now.saturating_sub(at)),
                 });
             }
             _ => {}
@@ -750,6 +757,7 @@ pub fn gather(d: &Arc<Daemon>, now: u64) -> Facts {
             &[
                 "start",
                 "planned",
+                "stopped",
                 "cancelled",
                 "late",
                 "update_failed",
@@ -1280,10 +1288,11 @@ fn note_update(d: &Daemon, now: u64) {
 
 /// Record a daemon start, and run the loop.
 pub fn on_start(d: &Arc<Daemon>) {
-    // The row before this start says how the last daemon ended: a takeover (`planned`) or not.
+    // The row before this start says how the last daemon ended: a takeover (`planned`), a
+    // stop it was told to make (`stopped`), or neither.
     let previous = d
         .store
-        .health_since(&["start", "planned"], 0)
+        .health_since(&["start", "planned", "stopped"], 0)
         .ok()
         .and_then(|v| v.last().map(|r| r.kind.clone()));
     crate::takeover_cost::served(d, previous.as_deref());
@@ -1354,8 +1363,7 @@ pub fn prompt(d: &Arc<Daemon>, all: &[Finding], fresh: &[Finding], now: u64) -> 
          decide; the recommendation first) or `direct_fix` (only when nothing can land for \
          MASON's own project; the daemon decides that, not you).\n\n# The report\n",
     );
-    let (carded, own): (Vec<&Finding>, Vec<&Finding>) =
-        all.iter().partition(|f| with_owner(d, f));
+    let (carded, own): (Vec<&Finding>, Vec<&Finding>) = all.iter().partition(|f| with_owner(d, f));
     for f in own {
         s.push_str(&format!(
             "- [{}] `{}` ({}): {}\n",
@@ -1766,15 +1774,18 @@ pub fn apply(d: &Arc<Daemon>, sid: u64, self_pid: ProjectId, a: &Value, now: u64
                  {question}"
             ));
         } else {
-        // Steps the owner is to carry out on a machine, as data (task 1622); shown with the
-        // recommendation, never run by MASON.
-        let steps =
-            mason_adapter_api::card::parse_steps(n.get("owner_steps"), "owner_steps", &mut vec![]);
-        let mut rec = n["recommendation"].as_str().unwrap_or("").to_string();
-        for (i, st) in steps.iter().enumerate() {
-            rec.push_str(&format!("\n{}", crate::ownersteps::step_text(i, st)));
-        }
-        needs = Some((question.to_string(), rec));
+            // Steps the owner is to carry out on a machine, as data (task 1622); shown with the
+            // recommendation, never run by MASON.
+            let steps = mason_adapter_api::card::parse_steps(
+                n.get("owner_steps"),
+                "owner_steps",
+                &mut vec![],
+            );
+            let mut rec = n["recommendation"].as_str().unwrap_or("").to_string();
+            for (i, st) in steps.iter().enumerate() {
+                rec.push_str(&format!("\n{}", crate::ownersteps::step_text(i, st)));
+            }
+            needs = Some((question.to_string(), rec));
         }
     }
     if let Some(f) = a.get("direct_fix").filter(|v| v.is_object()) {
