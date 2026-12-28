@@ -4330,7 +4330,14 @@ impl Store {
             c.execute(
                 "INSERT OR REPLACE INTO base_verdict(project, sha, state, body, checking, at_ms) \
                  VALUES (?1,?2,?3,?4,?5,?6)",
-                params![r.project, r.sha, r.state, r.body, r.checking, r.at_ms as i64],
+                params![
+                    r.project,
+                    r.sha,
+                    r.state,
+                    r.body,
+                    r.checking,
+                    r.at_ms as i64
+                ],
             )
             .map(|_| ())
         })
