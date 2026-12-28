@@ -97,7 +97,11 @@ fn a_canceled_member_stops_its_batch_runs_and_the_rest_reform() {
     });
     assert!(!r.gate.exists());
     let row = r.w.d.store.batch(r.batch).unwrap().unwrap();
-    assert!(row.finished_at.is_none(), "the batch went on: {}", row.phase);
+    assert!(
+        row.finished_at.is_none(),
+        "the batch went on: {}",
+        row.phase
+    );
     // The rest verify again in the same batch and land once the suite can pass.
     std::fs::write(&r.gate, "").unwrap();
     wait_for("the remaining member to land", 120, || r.w.landed(r.t2));
@@ -120,7 +124,11 @@ fn a_stacked_batch_is_not_restarted_by_a_member_leaving_ahead() {
     // A departure is not a red or a park: no batch ended red, none was formed in its place
     // while it re-formed, and nobody was sent back.
     let rows = r.w.d.store.batches(Some("scratch"), 20).unwrap();
-    assert_eq!(rows.iter().filter(|b| b.id > r.batch).count(), 0, "{rows:?}");
+    assert_eq!(
+        rows.iter().filter(|b| b.id > r.batch).count(),
+        0,
+        "{rows:?}"
+    );
     assert!(r
         .w
         .d

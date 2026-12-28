@@ -34,7 +34,10 @@ fn where_of(rows: &[(Suite, bool)], name: &str) -> Place {
 fn a_node_with_room_takes_every_suite_that_may_leave_github() {
     let rows = suites();
     for name in ["plain", "no-github"] {
-        assert!(matches!(where_of(&rows, name), Place::Node { .. }), "{name}");
+        assert!(
+            matches!(where_of(&rows, name), Place::Node { .. }),
+            "{name}"
+        );
     }
     assert!(matches!(where_of(&rows, "stays-here"), Place::Local { .. }));
     for name in ["linux", "windows", "only-github"] {

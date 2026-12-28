@@ -25,12 +25,7 @@ pub struct Notice {
 }
 
 /// The notice for a restart at `now`, given the recorded takeovers.
-pub fn notice_at(
-    reason: &str,
-    to: &str,
-    rows: &[mason_store::TakeoverRow],
-    now: u64,
-) -> Notice {
+pub fn notice_at(reason: &str, to: &str, rows: &[mason_store::TakeoverRow], now: u64) -> Notice {
     let down = crate::takeover_cost::expected_downtime_ms(rows);
     Notice {
         reason: reason.into(),

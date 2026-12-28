@@ -148,7 +148,11 @@ pub fn take_session(data: &Path, batch: u64) -> Option<Session> {
         commit: v["commit"].as_str().unwrap_or("").to_string(),
         files: v["files"]
             .as_array()
-            .map(|a| a.iter().filter_map(|x| x.as_str().map(String::from)).collect())
+            .map(|a| {
+                a.iter()
+                    .filter_map(|x| x.as_str().map(String::from))
+                    .collect()
+            })
             .unwrap_or_default(),
         summary: v["summary"].as_str().unwrap_or("").to_string(),
     })
@@ -201,7 +205,11 @@ pub fn results(data: &Path, batch: u64) -> Vec<FixResult> {
                 commit: s("commit"),
                 files: v["files"]
                     .as_array()
-                    .map(|a| a.iter().filter_map(|x| x.as_str().map(String::from)).collect())
+                    .map(|a| {
+                        a.iter()
+                            .filter_map(|x| x.as_str().map(String::from))
+                            .collect()
+                    })
                     .unwrap_or_default(),
                 summary: s("summary"),
                 detail: s("detail"),
@@ -260,7 +268,10 @@ fn verdict_of(runs: &[BatchSuiteRun]) -> &'static str {
         "red"
     } else if !runs.is_empty() && runs.iter().all(|r| r.result == "green") {
         "green"
-    } else if !runs.is_empty() && runs.iter().all(|r| matches!(r.result.as_str(), "green" | "warn"))
+    } else if !runs.is_empty()
+        && runs
+            .iter()
+            .all(|r| matches!(r.result.as_str(), "green" | "warn"))
     {
         "warn"
     } else {
@@ -420,7 +431,11 @@ pub fn rung_line(rungs: &[RungDetail], fixes: &[FixResult]) -> String {
             }
             "bisect" => {
                 bisects += 1;
-                last_bisect = if r.verdict.is_empty() { "running" } else { &r.verdict };
+                last_bisect = if r.verdict.is_empty() {
+                    "running"
+                } else {
+                    &r.verdict
+                };
             }
             name => parts.push(format!("{name} {}", r.verdict)),
         }
@@ -515,13 +530,19 @@ mod tests {
         }];
         let r = rungs(7, &runs, &fixes, &[(1, vec![3, 4]), (1, vec![3])]);
         let names: Vec<_> = r.iter().map(|r| r.name.as_str()).collect();
-        assert_eq!(names, ["suites", "fix-base", "fix-forward", "bisect", "bisect"]);
+        assert_eq!(
+            names,
+            ["suites", "fix-base", "fix-forward", "bisect", "bisect"]
+        );
         assert_eq!(r[1].verdict, "green at base");
         assert_eq!(r[2].verdict, "still red");
         assert_eq!(r[3].members, vec![3, 4]);
         assert_eq!(r[4].verdict, "red");
         let line = rung_line(&r, &fixes);
-        assert!(line.contains("fix-base windows-check green at base, on ubuntu-latest"), "{line}");
+        assert!(
+            line.contains("fix-base windows-check green at base, on ubuntu-latest"),
+            "{line}"
+        );
         assert!(line.contains("fix-forward still red 2 files"), "{line}");
         assert!(line.contains("bisect 2 subsets (last red)"), "{line}");
     }

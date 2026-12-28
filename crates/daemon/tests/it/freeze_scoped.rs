@@ -59,7 +59,13 @@ fn frozen_world() -> W {
     );
     let now = now_ms();
     w.d.store
-        .put_partial_baseline("tip", "first", &["red_test".into()], &["red_test".into()], now)
+        .put_partial_baseline(
+            "tip",
+            "first",
+            &["red_test".into()],
+            &["red_test".into()],
+            now,
+        )
         .unwrap();
     w.d.store
         .set_base_red_freeze("scratch", "red_test fails on the base", Some(999_999), now)
@@ -71,7 +77,9 @@ fn frozen_world() -> W {
 fn a_task_not_reaching_the_red_tests_lands_during_a_freeze() {
     let w = frozen_world();
     let t = w.task("clear of the red", &[("x/c.txt", "1")]);
-    wait_for("the clear task to land under the freeze", 240, || w.landed(t));
+    wait_for("the clear task to land under the freeze", 240, || {
+        w.landed(t)
+    });
     assert_eq!(w.d.store.freezes().unwrap().len(), 1, "the freeze stays");
 }
 

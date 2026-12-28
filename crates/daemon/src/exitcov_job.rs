@@ -1128,7 +1128,10 @@ pub fn alerts(d: &crate::daemon::Daemon) -> Vec<(String, String, String)> {
             "The exit-script coverage map could not be made {} times in a row ({}); {age}, so \
              every task runs {} exit scripts the map has no answer for. The next try is in {} s.",
             st.failures,
-            error_text(&st, !crate::remote::live_run_ids(&dir.join("remote"), "exitcov-").is_empty()),
+            error_text(
+                &st,
+                !crate::remote::live_run_ids(&dir.join("remote"), "exitcov-").is_empty()
+            ),
             if made.is_some() { "the" } else { "all" },
             (st.last_fail + st.backoff_secs()).saturating_sub(now_secs())
         ),
@@ -1321,16 +1324,12 @@ pub fn pass(d: &std::sync::Arc<crate::daemon::Daemon>, asked: bool) {
                 ..Default::default()
             }),
         );
-        d.broker.lease_set_class(id, mason_scheduler::Class::Maintenance);
+        d.broker
+            .lease_set_class(id, mason_scheduler::Class::Maintenance);
         // Full pool: the lease (WAVE units, not flexible) waits in the broker's queue and keeps
         // its place; after a bounded wait it asks for one unit, ahead of task steps.
-        let mut granted = crate::covmap::await_runners(
-            d,
-            id,
-            &dir,
-            "exit-script coverage map",
-            WAVE as u32,
-        );
+        let mut granted =
+            crate::covmap::await_runners(d, id, &dir, "exit-script coverage map", WAVE as u32);
         // The base may have moved while this waited: map the tip current now.
         let mut tip = tip;
         if granted {
@@ -1552,15 +1551,15 @@ fn plan_and_run(
             .collect()
     };
     let cost = |i: usize| -> u64 {
-        let secs: f64 = of_shard(i)
-            .iter()
-            .map(|p| script_secs(p, &w, &known))
-            .sum();
+        let secs: f64 = of_shard(i).iter().map(|p| script_secs(p, &w, &known)).sum();
         secs as u64 + SHARD_OVERHEAD_SECS
     };
     std::fs::write(wt.join(TODO), &text).map_err(|e| e.to_string())?;
     // A stop leaves the shard runs going: a later start attaches to them (#3091).
-    let stop = || d.is_shutting_down().then_some(crate::remote::StopWhy::Detached);
+    let stop = || {
+        d.is_shutting_down()
+            .then_some(crate::remote::StopWhy::Detached)
+    };
     let mut maps: Vec<ExitMap> = vec![];
     let mut errors = vec![];
     let finished = finished_shards(dir, tip, n);
@@ -1592,7 +1591,8 @@ fn plan_and_run(
         let wave = &shards[at..at + size];
         // Runs already going are waited on; a new wave starts only within the day's hours.
         let planned: u64 = wave.iter().map(|&i| cost(i)).sum();
-        if !wave.iter().any(|i| after.attach.contains(i)) && spent(dir, now_secs()) + planned > limit
+        if !wave.iter().any(|i| after.attach.contains(i))
+            && spent(dir, now_secs()) + planned > limit
         {
             let rest: BTreeMap<String, Why> = shards[at..]
                 .iter()
@@ -2082,7 +2082,10 @@ mod tests {
         st.waiting_units = WAVE as u32;
         save_state(dir.path(), &st);
         let back = load_state(dir.path());
-        assert_eq!((back.waiting_since, back.waiting_units), (1000, WAVE as u32));
+        assert_eq!(
+            (back.waiting_since, back.waiting_units),
+            (1000, WAVE as u32)
+        );
         let text = back.waiting_text(1000 + 3600).unwrap();
         assert!(
             text.contains(&format!("waiting for {WAVE} runner units since")),
@@ -2093,7 +2096,10 @@ mod tests {
         assert_eq!(back.waiting_text(1010), None);
         // The covmap's own alert names the wait too, and not the stale error.
         let a = back.alert("mason", Some(0), 1000 + 3600).unwrap();
-        assert!(a.contains("waiting for") && !a.contains("push failed"), "{a}");
+        assert!(
+            a.contains("waiting for") && !a.contains("push failed"),
+            "{a}"
+        );
     }
 
     #[test]

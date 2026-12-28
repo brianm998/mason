@@ -145,9 +145,11 @@ pub(crate) fn red_batch(f: &Fx, red_at_base: bool) {
         wait_for("both to land", 240, || f.w.landed(bad) && f.w.landed(two));
         assert!(f.w.sent_back(bad).is_none() && f.w.sent_back(two).is_none());
     } else {
-        wait_for("the good one to land and the bad one to go back", 240, || {
-            f.w.landed(two) && f.w.sent_back(bad).is_some()
-        });
+        wait_for(
+            "the good one to land and the bad one to go back",
+            240,
+            || f.w.landed(two) && f.w.sent_back(bad).is_some(),
+        );
     }
 }
 
@@ -170,17 +172,19 @@ fn an_unexplained_red_is_run_at_the_base_before_the_cause_hunt() {
 fn red_at_the_base_is_ledgered_and_excused_with_one_fix_task() {
     let f = fx(true);
     red_batch(&f, true);
-    let row = f
-        .w
-        .d
-        .store
-        .ledger()
-        .unwrap()
-        .into_iter()
-        .find(|r| r.suite == "integration" && r.test == "known_red")
-        .expect("a ledger entry");
+    let row =
+        f.w.d
+            .store
+            .ledger()
+            .unwrap()
+            .into_iter()
+            .find(|r| r.suite == "integration" && r.test == "known_red")
+            .expect("a ledger entry");
     assert_eq!(row.source, "base");
-    assert!(!row.first_base.is_empty() && row.fix_task.is_some(), "{row:?}");
+    assert!(
+        !row.first_base.is_empty() && row.fix_task.is_some(),
+        "{row:?}"
+    );
     assert_eq!(f.fix_tasks(), 1);
     assert!(
         f.reported()
@@ -203,7 +207,8 @@ fn green_at_the_base_starts_the_cause_hunt() {
     );
     // The member is told before the batch writes its closing note.
     wait_for("the batch note to say the base was green", 240, || {
-        f.w.d.store
+        f.w.d
+            .store
             .batches(Some("scratch"), 10)
             .unwrap()
             .iter()

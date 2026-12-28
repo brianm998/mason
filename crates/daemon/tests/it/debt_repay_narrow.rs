@@ -91,11 +91,7 @@ impl World {
 }
 
 /// `files` are pushed with the project; `before_start` may add more to the origin first.
-fn world(
-    files: &[(&str, &str)],
-    script: Value,
-    before_start: impl FnOnce(&Scratch),
-) -> World {
+fn world(files: &[(&str, &str)], script: Value, before_start: impl FnOnce(&Scratch)) -> World {
     let dir = tempfile::tempdir().unwrap();
     let log = dir.path().join("runs.log");
     let alpha = format!(
@@ -128,11 +124,10 @@ fn ok(w: &World) {
 }
 
 fn debt(w: &World, owed: &str) -> u64 {
-    let id = w
-        .d
-        .store
-        .add_debt(1, "scratch", "step:test", "owed", "brian", false, 1)
-        .unwrap();
+    let id =
+        w.d.store
+            .add_debt(1, "scratch", "step:test", "owed", "brian", false, 1)
+            .unwrap();
     if !owed.is_empty() {
         w.d.store.set_debt_owed(id, owed, "head").unwrap();
     }
@@ -209,7 +204,14 @@ fn a_repay_of_an_old_debt_narrows_from_the_landing_diff() {
         git(&["add", "-A"]);
         git(&["commit", "-q", "-m", "task change"]);
         git(&["checkout", "-q", "main"]);
-        git(&["merge", "-q", "--no-ff", branch, "-m", &format!("Merge branch '{branch}'")]);
+        git(&[
+            "merge",
+            "-q",
+            "--no-ff",
+            branch,
+            "-m",
+            &format!("Merge branch '{branch}'"),
+        ]);
         git(&["push", "-q", "origin", "HEAD:main"]);
     });
     let id = debt(&w, "");
