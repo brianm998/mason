@@ -314,6 +314,10 @@ uses = {}
 # sends it back to its own developer. No build, no slot, like `fmt`. The landing tier still runs them
 # over the union. `guards` reads the whole tree (SPDX headers, workflow YAML); `exit-guards` reads
 # every script under scripts/exit/ and nothing else, so only an exit-script change selects it.
+# `keep_on_skip` (#4419), on these two and on `exit-census`: a skip of the test step or of all tests
+# leaves them running, since they need no build and no slot and take seconds, and what they would
+# have caught otherwise turns the landing batch's `lint` red for every task in it (batch #2597).
+# A debt that names one of them still skips it.
 [suite.guards]
 command = '''if { bash "${MASON_GATES:-.}/scripts/check-spdx.sh" && bash "${MASON_GATES:-.}/scripts/check-workflows.sh" && bash "${MASON_GATES:-.}/scripts/check-stage-notes.sh" && python3 -I docs/config/config-census.py --check; } 2>&1; then echo "test guards_clean ... ok"; else echo "test guards_clean ... FAILED"; exit 1; fi'''
 parser = "regex"
@@ -321,6 +325,7 @@ pass_regex = '^test (.+) \.\.\. ok$'
 fail_regex = '^test (.+) \.\.\. FAILED$'
 min_tests = 1
 level = "unit"
+keep_on_skip = true
 uses = {}
 
 [suite.exit-guards]
@@ -330,6 +335,7 @@ pass_regex = '^test (.+) \.\.\. ok$'
 fail_regex = '^test (.+) \.\.\. FAILED$'
 min_tests = 1
 level = "unit"
+keep_on_skip = true
 uses = {}
 
 # #2729: one `exit_census_row::<script>` test per exit script, so a task that adds a script without a
@@ -341,6 +347,7 @@ pass_regex = '^test (.+) \.\.\. ok$'
 fail_regex = '^test (.+) \.\.\. FAILED$'
 min_tests = 1
 level = "unit"
+keep_on_skip = true
 uses = {}
 
 # Clippy in the test step (s778, #773): 12 lint send-backs in a week were clippy lints in a task's own

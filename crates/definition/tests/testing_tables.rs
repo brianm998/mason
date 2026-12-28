@@ -745,6 +745,22 @@ fn keep_on_skip_parses_and_defaults_to_false() {
     assert!(off.testing.suite("e2e").is_some_and(|s| !s.keep_on_skip));
 }
 
+// #4419: a skip of a task's tests leaves MASON's own buildless guards running.
+#[test]
+fn masons_own_slotless_guards_are_kept_on_a_skip() {
+    let text = std::fs::read_to_string(concat!(
+        env!("CARGO_MANIFEST_DIR"),
+        "/../../.mason/mason.toml"
+    ))
+    .unwrap();
+    let d = parse(&text).unwrap();
+    for name in ["guards", "exit-guards", "exit-census"] {
+        let s = d.testing.suite(name).expect(name);
+        assert!(s.keep_on_skip, "{name} is not kept on a skip");
+        assert!(s.uses.is_empty(), "{name} takes a slot");
+    }
+}
+
 #[test]
 fn compile_only_parses_and_is_refused_on_a_suite_that_reads_test_results() {
     let on = with(
