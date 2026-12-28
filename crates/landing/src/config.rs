@@ -290,6 +290,9 @@ pub struct LandingConfig {
     /// push. `After` lands a task whose own test step ran on the current base alone, with only
     /// the lint tier and a build, and runs the other tiers on the new tip.
     pub verify: Verify,
+    /// `max_unproven` (#4319): under `verify = "after"`, how many landed-alone batches may have no
+    /// green or red verdict before the next task is tested before it lands (0: no limit).
+    pub max_unproven: usize,
     /// `[plan] predict_jobs` (#2822): the most git processes the background conflict prediction
     /// runs at once. 0: prediction is off.
     pub predict_jobs: usize,
@@ -363,6 +366,7 @@ impl Default for LandingConfig {
             ledger_rerun_grace: Duration::from_secs(2 * 3600),
             testing_pause_hint: TestingPauseHint::default(),
             verify: Verify::Before,
+            max_unproven: DEFAULT_MAX_UNPROVEN,
             predict_jobs: DEFAULT_PREDICT_JOBS,
             difficult_max: DEFAULT_DIFFICULT_MAX,
             hotspots: vec![],
@@ -444,6 +448,9 @@ pub fn parse_duration(s: &str) -> Option<Duration> {
 }
 
 /// Every top-level key of a `landing.toml` this build parses.
+/// The default of `max_unproven`.
+pub const DEFAULT_MAX_UNPROVEN: usize = 2;
+
 /// The default of `known_red_max`.
 pub const DEFAULT_KNOWN_RED_MAX: usize = 20;
 
@@ -502,6 +509,7 @@ pub const TOP: &[&str] = &[
     "ledger_rerun_grace",
     "testing_pause_hint",
     "verify",
+    "max_unproven",
     "plan",
 ];
 
@@ -571,6 +579,10 @@ fn parse_with(text: &str, lenient: bool) -> Result<LandingConfig, Vec<String>> {
                 Some("before") => c.verify = Verify::Before,
                 Some("after") => c.verify = Verify::After,
                 _ => p.push("verify: must be \"before\" or \"after\"".into()),
+            },
+            "max_unproven" => match v.as_integer() {
+                Some(n) if n >= 0 => c.max_unproven = n as usize,
+                _ => p.push("max_unproven: must be a whole number (0 means no limit)".into()),
             },
             "floor_where" => match v.as_str() {
                 Some(w @ ("local" | "remote" | "github")) => c.floor_where = Some(w.into()),
@@ -1291,6 +1303,16 @@ mod tests {
             "{e:?}"
         );
         assert!(parse("floor_where = 1\n").is_err());
+    }
+
+    #[test]
+    fn max_unproven_is_read_and_a_negative_number_is_refused() {
+        assert_eq!(parse("").unwrap().max_unproven, 2);
+        assert_eq!(parse("max_unproven = 0\n").unwrap().max_unproven, 0);
+        assert_eq!(parse("max_unproven = 5\n").unwrap().max_unproven, 5);
+        let err = parse("max_unproven = -1\n").unwrap_err();
+        assert!(err.iter().any(|e| e.contains("max_unproven")), "{err:?}");
+        assert!(parse("max_unproven = \"two\"\n").is_err());
     }
 
     #[test]
