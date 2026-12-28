@@ -93,7 +93,7 @@ pub(crate) fn sift(d: &Arc<Daemon>, red: &Red) -> Sifted {
     }
     let mut wanted: Vec<String> = vec![];
     for t in red.tests {
-        if !wanted.contains(t) && can_run_one(t) && !already_filed(d, &p.id, &suite_name, t) {
+        if !wanted.contains(t) && can_run_one(t) && !already_known(d, &p.id, &suite_name, t) {
             wanted.push(t.clone());
         }
     }
@@ -318,18 +318,20 @@ fn is_lint(d: &Daemon, project: ProjectId, suite: &str) -> bool {
             })
 }
 
-/// Whether the ledger already holds the test with a fix that still counts: the break was
-/// decided, and nothing more is filed for it.
-fn already_filed(d: &Daemon, project: &str, suite: &str, test: &str) -> bool {
+/// Whether the known-red ledger already holds the test: that break was decided, and nothing
+/// new is entered for it. An entry whose fix was cancelled is decided again (task 3430).
+fn already_known(d: &Daemon, project: &str, suite: &str, test: &str) -> bool {
     let Ok(w) = d.world() else { return false };
+    let now = now_ms();
     d.store.ledger().unwrap_or_default().iter().any(|r| {
         crate::baselift::base_suite(&r.suite) == suite
             && r.test == test
             && (r.project.is_empty() || r.project == project)
-            && r.fix_task.is_some_and(|n| {
+            && r.expires_at > now
+            && r.fix_task.is_none_or(|n| {
                 w.tasks
                     .get(&TaskId(n))
-                    .is_some_and(|t| !t.state.is_terminal())
+                    .is_none_or(|t| t.state != State::Canceled)
             })
     })
 }
