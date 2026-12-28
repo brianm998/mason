@@ -16,9 +16,9 @@
 
 use super::alerts::RETRY_MARK;
 use mason_adapter_api::release_provider::{
-    classify, only_for_want_of_a_runner, runnerless_beside_a_failure, DeleteBy, DestinationState, FailedJob, Outcome,
-    ReleaseProvider, ReleaseRef, RunEnd, RunEvidence, RunFailures, RunRef, RunState, Visibility,
-    NEVER_GOT_A_RUNNER,
+    classify, only_for_want_of_a_runner, runnerless_beside_a_failure, DeleteBy, DestinationState,
+    FailedJob, Outcome, ReleaseProvider, ReleaseRef, RunEnd, RunEvidence, RunFailures, RunRef,
+    RunState, Visibility, NEVER_GOT_A_RUNNER,
 };
 use mason_adapter_api::service::{ApiError, ErrorKind};
 use mason_core::release_auto::AFTER_RUN;
@@ -473,9 +473,7 @@ fn job_reruns(r: &BuildRecord, run: &str, job: &str) -> usize {
         .iter()
         .filter(|x| x.step == RERUN_MARK)
         .filter_map(|x| x.run_id.split_once(" job "))
-        .filter(|(at, name)| {
-            *name == job && at.split_once(" attempt ").is_some_and(|x| x.0 == run)
-        })
+        .filter(|(at, name)| *name == job && at.split_once(" attempt ").is_some_and(|x| x.0 == run))
         .count()
 }
 
@@ -1540,8 +1538,7 @@ impl Runner {
         if let Some(attempt) = awaiting.iter().map(|x| x.1 + 1).max() {
             let names: Vec<&str> = asked.iter().map(|x| x.1.as_str()).collect();
             let names = names.join(", ");
-            let line =
-                format!("{names} {NEVER_GOT_A_RUNNER}; rerunning alone, attempt {attempt}");
+            let line = format!("{names} {NEVER_GOT_A_RUNNER}; rerunning alone, attempt {attempt}");
             self.note(&r, &[line]).map_err(|s| infra(s.reason))?;
             let waiting = format!("Waiting for a GitHub runner: {names} (attempt {attempt})");
             self.say_waiting(job, build, &waiting)?;

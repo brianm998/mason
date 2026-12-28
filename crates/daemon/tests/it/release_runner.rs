@@ -1519,8 +1519,10 @@ fn a_real_failure_or_a_job_that_ran_is_not_rerun() {
             1,
             &[("iOS App", Some(NEVER_GOT_A_RUNNER)), ("Server", other)],
         ));
-        rig.fake
-            .script_attempt(Scenario::FailedAfterUpload, failed_jobs(2, &[("Server", other)]));
+        rig.fake.script_attempt(
+            Scenario::FailedAfterUpload,
+            failed_jobs(2, &[("Server", other)]),
+        );
         let fin = rig.runner.start(&rig.job()).unwrap();
         assert_eq!(fin.outcome, ReleaseOutcome::FailedAfterUpload, "{fin:?}");
         assert_eq!(rig.fake.reruns(), 0, "{other:?}");
@@ -1532,8 +1534,7 @@ fn a_real_failure_or_a_job_that_ran_is_not_rerun() {
 
 // ---- task 4333: dropped jobs beside a real failure are rerun alone ----
 
-const BESIDE: [(&str, Option<&str>); 2] =
-    [("iOS App", Some(NEVER_GOT_A_RUNNER)), ("Server", None)];
+const BESIDE: [(&str, Option<&str>); 2] = [("iOS App", Some(NEVER_GOT_A_RUNNER)), ("Server", None)];
 
 #[test]
 fn a_runnerless_job_beside_a_real_failure_is_rerun_alone() {
@@ -1555,14 +1556,18 @@ fn a_runnerless_job_beside_a_real_failure_is_rerun_alone() {
     assert_eq!(fin.outcome, ReleaseOutcome::FailedAfterUpload, "{fin:?}");
     assert_eq!(rig.fake.job_reruns(), ["iOS App", "macOS App"]);
     assert_eq!(rig.fake.reruns(), 0);
-    assert_eq!(build_reason(&rig), "the build run ended Failed: Server: failed");
+    assert_eq!(
+        build_reason(&rig),
+        "the build run ended Failed: Server: failed"
+    );
     let r = rig.records().pop().unwrap();
     assert_eq!(
         rerun_marks(&r),
         ["900 attempt 2 job iOS App", "900 attempt 3 job macOS App"]
     );
     // The owner's retry reruns what is left failed: the real failure.
-    rig.fake.script_attempt(Scenario::Ready, failed_jobs(4, &[]));
+    rig.fake
+        .script_attempt(Scenario::Ready, failed_jobs(4, &[]));
     let fin = rig.runner.retry(&rig.job(), 1).unwrap();
     assert_eq!(fin.outcome, ReleaseOutcome::Ready, "{fin:?}");
     assert_eq!(rig.fake.reruns(), 1);
