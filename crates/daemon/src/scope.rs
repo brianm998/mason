@@ -364,7 +364,9 @@ pub fn narrow_for(
     regression: bool,
     named: &str,
 ) -> Result<Narrow, String> {
-    narrow_with_old(wt, paths, tests, smoke, regression, named, None, false, None, None)
+    narrow_with_old(
+        wt, paths, tests, smoke, regression, named, None, false, None, None, None,
+    )
         .map(|(n, _, _, _, _, _)| n)
 }
 
@@ -427,7 +429,7 @@ pub fn narrow_with(
     budget: Option<&crate::affected::Budget>,
     fine: bool,
 ) -> Result<(Narrow, Vec<String>, Vec<String>), String> {
-    narrow_with_old(wt, paths, tests, smoke, regression_on(wt, paths, smoke), named, budget, fine, None, None)
+    narrow_with_old(wt, paths, tests, smoke, regression_on(wt, paths, smoke), named, budget, fine, None, None, None)
         .map(|(n, notes, deferred, _, _, _)| (n, notes, deferred))
 }
 
@@ -446,7 +448,7 @@ pub fn narrow_with_selected(
     budget: Option<&crate::affected::Budget>,
     fine: bool,
 ) -> Result<NarrowSelected, String> {
-    narrow_with_old(wt, paths, tests, smoke, regression_on(wt, paths, smoke), named, budget, fine, None, None)
+    narrow_with_old(wt, paths, tests, smoke, regression_on(wt, paths, smoke), named, budget, fine, None, None, None)
         .map(|(n, notes, deferred, _, selected, _)| (n, notes, deferred, selected))
 }
 
@@ -475,6 +477,7 @@ pub fn narrow_grouped(
         fine,
         None,
         Some(filter),
+        None,
     )
     .map(|(n, notes, deferred, _, selected, grouped)| ((n, notes, deferred, selected), grouped))
 }
@@ -493,7 +496,7 @@ pub fn narrow_explained(
     fine: bool,
     old_rev: Option<&str>,
 ) -> Result<(Narrow, Vec<crate::affected::BinPick>), String> {
-    narrow_with_old(wt, paths, tests, smoke, regression_on(wt, paths, smoke), named, budget, fine, old_rev, None)
+    narrow_with_old(wt, paths, tests, smoke, regression_on(wt, paths, smoke), named, budget, fine, old_rev, None, None)
         .map(|(n, _, _, bins, _, _)| (n, bins))
 }
 
@@ -509,8 +512,33 @@ pub fn narrow_against(
     named: &str,
     old_rev: &str,
 ) -> Result<(Narrow, Vec<String>), String> {
-    narrow_with_old(wt, paths, tests, smoke, regression_on(wt, paths, smoke), named, None, false, Some(old_rev), None)
+    narrow_with_old(wt, paths, tests, smoke, regression_on(wt, paths, smoke), named, None, false, Some(old_rev), None, None)
         .map(|(n, notes, _, _, _, _)| (n, notes))
+}
+
+/// [`narrow_against`], passing over the part of the difference that `inert` names
+/// ([`crate::suites::picked_since`]).
+pub(crate) fn narrow_since(
+    wt: &Path,
+    paths: &[String],
+    named: &str,
+    old_rev: &str,
+    inert: &crate::suites::since::Inert,
+) -> Result<Narrow, String> {
+    narrow_with_old(
+        wt,
+        paths,
+        true,
+        false,
+        false,
+        named,
+        None,
+        false,
+        Some(old_rev),
+        None,
+        Some(inert),
+    )
+    .map(|(n, ..)| n)
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -525,6 +553,7 @@ fn narrow_with_old(
     fine: bool,
     old_rev: Option<&str>,
     filter: Option<GroupFilter<'_>>,
+    inert: Option<&crate::suites::since::Inert>,
 ) -> Result<Narrowed5, String> {
     if !tests {
         return changed_packages(wt, paths)
@@ -570,17 +599,32 @@ fn narrow_with_old(
             .map(|b| b.trim().to_string()),
     };
     let old = |p: &str| old_text(wt, base.as_deref(), p);
-    let picked = crate::affected::select_with(
-        &pkgs,
-        paths,
-        &files,
-        &read,
-        &old,
-        named,
-        cov.as_ref(),
-        budget,
-        fine,
-    );
+    let picked = match inert {
+        Some(_) => crate::affected::select_since(
+            &pkgs,
+            paths,
+            &files,
+            &read,
+            &old,
+            named,
+            cov.as_ref(),
+            budget,
+            fine,
+            false,
+            inert,
+        ),
+        None => crate::affected::select_with(
+            &pkgs,
+            paths,
+            &files,
+            &read,
+            &old,
+            named,
+            cov.as_ref(),
+            budget,
+            fine,
+        ),
+    };
     let mut groups = match picked {
         crate::affected::Pick::Some(g) => g,
         crate::affected::Pick::All { because } => return Err(because),
