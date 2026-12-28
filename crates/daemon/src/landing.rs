@@ -51,6 +51,8 @@ use std::time::{Duration, Instant};
 /// How a task's landing ended, as its landing job sees it.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum Verdict {
+    /// The owner holds the task from landing (task 4179): it left the queue and waits.
+    OwnerHold,
     /// In the base (or was already).
     Landed,
     /// In the base with a verified fix-forward commit.
@@ -424,6 +426,9 @@ struct State {
     /// Tasks in a running batch that have not been given a verdict yet: what a batch that
     /// panics owes an answer to.
     owed: HashSet<TaskId>,
+    /// Members whose push to the base has begun or happened: they can no longer be held
+    /// (task 4179). A task leaves it when it joins the queue again.
+    pushing: BTreeSet<TaskId>,
     /// The head each task joined the queue with, kept until its verdict (what a force binds to
     /// once the task is in a running batch and no longer in `waiting`).
     heads: HashMap<TaskId, String>,
@@ -1801,6 +1806,44 @@ impl Landing {
         idle(&g)
     }
 
+    /// Run `store` unless the push of `task` has begun (task 4179). `Some` holds whether the
+    /// task is in a running batch, and `store`'s answer; the task has left the queue. The
+    /// landing lock is held around it, so no push or batch can take the task in between.
+    pub(crate) fn unless_pushing<T>(
+        &self,
+        task: TaskId,
+        store: impl FnOnce() -> T,
+    ) -> Option<(bool, T)> {
+        let mut g = self.lock();
+        if g.pushing.contains(&task) {
+            return None;
+        }
+        let out = store();
+        for q in g.waiting.values_mut() {
+            q.retain(|w| w.task != task);
+        }
+        Some((g.owed.contains(&task), out))
+    }
+
+    /// May these members be pushed to the base? Not while the owner holds one of them. A yes
+    /// marks them, and a hold is refused from then on.
+    fn claim_push(&self, d: &Daemon, tasks: &[TaskId]) -> bool {
+        let mut g = self.lock();
+        if tasks.iter().any(|t| crate::landing_hold::of(d, *t).is_some()) {
+            return false;
+        }
+        g.pushing.extend(tasks.iter().copied());
+        true
+    }
+
+    /// The push claimed for `tasks` did not happen.
+    fn release_push(&self, tasks: &[TaskId]) {
+        let mut g = self.lock();
+        for t in tasks {
+            g.pushing.remove(t);
+        }
+    }
+
     /// The head a task waits to land with, in the queue or in a running batch.
     pub fn head_of(&self, t: TaskId) -> Option<String> {
         let g = self.lock();
@@ -2310,6 +2353,10 @@ pub fn submit_and_wait(c: &Ctx, head: &str) -> Option<Verdict> {
     crate::testing_pause::on_enter(d, pid, c.task);
     {
         let mut g = d.landing.lock();
+        if crate::landing_hold::of(d, c.task).is_some() {
+            return Some(Verdict::OwnerHold);
+        }
+        g.pushing.remove(&c.task);
         g.verdicts.remove(&c.task);
         g.heads.insert(c.task, head.to_string());
         let q = g.waiting.entry(pid).or_default();
@@ -2334,6 +2381,15 @@ pub fn submit_and_wait(c: &Ctx, head: &str) -> Option<Verdict> {
             }
             g.heads.remove(&c.task);
             return None;
+        }
+        // Held while it waits in the queue. A member of a running batch is taken out by the
+        // restart of its step instead.
+        if !g.owed.contains(&c.task) && crate::landing_hold::of(d, c.task).is_some() {
+            if let Some(q) = g.waiting.get_mut(&pid) {
+                q.retain(|w| w.task != c.task);
+            }
+            g.heads.remove(&c.task);
+            return Some(Verdict::OwnerHold);
         }
         let _ = d
             .landing
@@ -6376,6 +6432,8 @@ fn moving_tasks(d: &Daemon, pid: ProjectId) -> Vec<u64> {
         .values()
         .filter(|t| t.project == pid && !t.paused)
         .filter(|t| !queued.contains(&t.id) && !g.owed.contains(&t.id))
+        // Held by the owner (task 4179): it joins no batch, so nothing waits for it.
+        .filter(|t| crate::landing_hold::of(d, t.id).is_none())
         .filter(|t| match t.state {
             mason_core::State::Exploring
             | mason_core::State::Developing
@@ -10207,7 +10265,13 @@ impl Runner {
                         Rung::RerunFailed => {
                             // A red floor is rerun as the floor, a build, not as the whole
                             // runs of the suites it names: no names, no suites, the floor.
-                            let rerun: Vec<String> = if floor {
+                            // With a batch tier the floor may not run in this batch: a red that
+                            // is a suite's own build (#4153) is then rerun as its suites, or
+                            // nothing would run and the red would read as green.
+                            let floor_runs = self.cfg.batch_suites().is_none()
+                                || self.land_now()
+                                || !self.tests_taken(&def, false).is_empty();
+                            let rerun: Vec<String> = if floor && floor_runs {
                                 vec![]
                             } else {
                                 vr.failed.iter().cloned().collect()
@@ -11524,7 +11588,11 @@ impl Runner {
                 yield_batch!('outer);
             }
             if self.cfg.mode.uses_pr() && !force {
-                let end = self.finish_pr(&batch, &int_wt);
+                let ids: Vec<TaskId> = active.iter().map(|t| TaskId(t.id)).collect();
+                let end = self.finish_pr(&batch, &int_wt, &ids);
+                if !matches!(end, Ok(PrEnd::Merged(_))) {
+                    d.landing.release_push(&ids);
+                }
                 match end {
                     Err(e) => break Err(e),
                     Ok(PrEnd::Merged(c)) => {
@@ -11568,14 +11636,19 @@ impl Runner {
             }
             // The repository lock is held only around git (the fold and the promote);
             // the re-verification between them runs with it released.
+            let ids: Vec<TaskId> = active.iter().map(|t| TaskId(t.id)).collect();
             let fin = self.over_network(|| {
-                batch.finish_with(
+                batch.finish_gated(
                     &asm,
                     &|| Box::new(lock.lock().unwrap_or_else(|e| e.into_inner())),
                     &mut reverify,
                     &point,
+                    &|| d.landing.claim_push(d, &ids),
                 )
             });
+            if !matches!(fin, Ok(Ok(Finish::Promoted { .. }))) {
+                d.landing.release_push(&ids);
+            }
             crate::batch_progress::clear_promote(batch_id);
             match fin {
                 Err(e) => break Err(format!("landing failed: {e}")),
@@ -11584,6 +11657,12 @@ impl Runner {
                 }
                 Ok(Err(_red)) => continue 'outer, // red after folding: assemble on the new base, blame properly
                 Ok(Ok(Finish::Conflict(_))) => continue 'outer, // the conflict shows up as an ejection
+                // The owner holds a member: its step was restarted, so the next round drops
+                // it and verifies the rest again.
+                Ok(Ok(Finish::Withheld)) => {
+                    limit += 1;
+                    continue 'outer;
+                }
                 Ok(Ok(Finish::BaseKeptMoving)) => {
                     // Contention, not the change's fault: queue the tasks again.
                     for t in &active {
@@ -12426,9 +12505,26 @@ impl Runner {
             g.notes = notes;
             g
         } else {
+            let n = self.runs.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+            let round = format!("{prefix}-{n}");
+            // Built before the slots are taken, so none is held while a build waits (#4153).
+            let builds = crate::suites::build_first(
+                &self.d,
+                self.project(),
+                def,
+                &local,
+                wt,
+                base,
+                log_dir,
+                &round,
+                &self.members(def),
+                self.owner(def, true).ok().flatten().map(Arc::new),
+                reuse,
+                Some(&impact),
+            );
             // Only the suites that run on this machine take its slots; one bound for GitHub takes
             // them if it comes back here (s943).
-            let (_lease, cover) = match self.hold_suites(def, &local, true) {
+            let (_lease, mut cover) = match self.hold_suites(def, &local, true) {
                 Ok(l) => l,
                 Err(e) if e == crate::remote::OWNER_STOPPED => {
                     return self.stopped_over(&local, notes);
@@ -12444,7 +12540,7 @@ impl Runner {
                     };
                 }
             };
-            let n = self.runs.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+            cover.builds = builds;
             // For the batch header's expected totals only (s1444, #2258): a suite landing did not
             // narrow runs whole.
             let plans: Vec<crate::batch_progress::SuitePlan> = local
@@ -12459,7 +12555,6 @@ impl Runner {
                     )
                 })
                 .collect();
-            let round = format!("{prefix}-{n}");
             crate::batch_progress::note_run(&self.d.store, &round, &plans);
             for plan in &plans {
                 let name = &plan.suite;
@@ -12532,7 +12627,7 @@ impl Runner {
                     wt,
                     base,
                     log_dir,
-                    &format!("{prefix}-{n}"),
+                    &round,
                     self.sink(),
                     base_excuses,
                     &self.members(def),
@@ -12551,6 +12646,7 @@ impl Runner {
                 .unwrap_or_else(|e| e.into_inner())
                 .extend(r.failing.values().flatten().cloned());
             r.notes.splice(0..0, notes);
+            self.note_unbuilt(&r, &cover.builds);
             if let Some(fit) = &fitted {
                 self.owe_cut_at_landing(&mut r, fit);
             }
@@ -12578,6 +12674,22 @@ impl Runner {
             }
             r
         }
+    }
+
+    /// A red that is only builds is judged as the build floor's is: the base is asked whether it
+    /// builds, and the files the errors name say whose it is (#4153).
+    fn note_unbuilt(&self, r: &crate::suites::OverRun, builds: &crate::suites::Prebuilt) {
+        let failures = builds.failures();
+        if failures.is_empty() || !r.failed.iter().all(|n| failures.contains_key(n)) {
+            return;
+        }
+        let text = failures.into_values().collect::<Vec<_>>().join("\n");
+        *self.ev.lint_files.lock().unwrap_or_else(|e| e.into_inner()) =
+            lint_files(&text, &self.union_files());
+        *self.ev.lint_text.lock().unwrap_or_else(|e| e.into_inner()) = text;
+        self.ev
+            .floor_red
+            .store(true, std::sync::atomic::Ordering::SeqCst);
     }
 
     /// The definition with the `exit` tier's suites narrowed to the scripts of `wt` against `base`
@@ -15303,6 +15415,9 @@ impl Runner {
                 }
             };
             let mut ran_on = ran_on;
+            if here {
+                crate::suites::forget_other_builds(wt);
+            }
             let result = self.retry_check(&spec, || {
                 let result = self.run_held(def, d, &spec, floor_needs.clone());
                 // #962: preserve the build floor's fallback for a GitHub outage when this Mac
@@ -15327,9 +15442,13 @@ impl Runner {
                     "{name}: {what} not built to the end: {}",
                     o.stopped.unwrap_or_default()
                 )),
-                Ok(o) if o.passed => out
-                    .notes
-                    .push(format!("{name}: {what} builds ({ran_on}, {})", took())),
+                Ok(o) if o.passed => {
+                    if ran_on == "on this Mac" {
+                        crate::suites::note_built(wt, &build);
+                    }
+                    out.notes
+                        .push(format!("{name}: {what} builds ({ran_on}, {})", took()))
+                }
                 Ok(o) => {
                     out.green = false;
                     out.failed.insert(name.clone());
@@ -15848,7 +15967,7 @@ impl Runner {
         let cover = crate::suites::BatchCover {
             owner: self.owner(def, watch)?.map(Arc::new),
             held: (lease.is_some() || bound).then_some(needs),
-            pool: None,
+            ..Default::default()
         };
         Ok((lease, cover))
     }
@@ -17706,7 +17825,12 @@ impl Runner {
     /// review it needs. If the base moved so the host refuses, fold the new tip
     /// in and push (a plain push: the PR's own branch only grows), and the
     /// checks run again.
-    fn finish_pr(&self, batch: &Batch, int_wt: &Path) -> Result<PrEnd, String> {
+    fn finish_pr(
+        &self,
+        batch: &Batch,
+        int_wt: &Path,
+        ids: &[TaskId],
+    ) -> Result<PrEnd, String> {
         let host = self
             .host
             .clone()
@@ -17758,6 +17882,14 @@ impl Runner {
                 }
                 PrState::Open => {}
             }
+            // A member the owner holds (task 4179): assemble again without it.
+            if ids
+                .iter()
+                .any(|t| crate::landing_hold::of(&self.d, *t).is_some())
+            {
+                self.d.landing.clear(self.pid, &waiting);
+                return Ok(PrEnd::Red);
+            }
             if st.checks == Checks::Red {
                 self.d.landing.clear(self.pid, &waiting);
                 return Ok(PrEnd::Red);
@@ -17795,6 +17927,9 @@ impl Runner {
             if queue {
                 self.note(StepId::Promoting, "in the host's merge queue", None);
                 if !queued {
+                    if !self.d.landing.claim_push(&self.d, ids) {
+                        return Ok(PrEnd::Red);
+                    }
                     self.ask("the merge queue", started, timeout, poll, || {
                         host.enqueue(open.number).map(Some)
                     })?;
@@ -17822,7 +17957,14 @@ impl Runner {
                 continue;
             }
             self.note(StepId::Promoting, "merging the pull request", None);
-            match host.merge_pr(open.number, &last_head) {
+            if !self.d.landing.claim_push(&self.d, ids) {
+                return Ok(PrEnd::Red);
+            }
+            let merged = host.merge_pr(open.number, &last_head);
+            if merged.is_err() {
+                self.d.landing.release_push(ids);
+            }
+            match merged {
                 Ok(()) => continue, // read Merged on the next look
                 Err(e) if e.permanent() => {
                     // Refused. Did the base move under us? Then fold it in and let checks run again.
@@ -20850,14 +20992,19 @@ impl Runner {
             }
             self.point(s)
         };
+        let ids: Vec<TaskId> = subset.iter().map(|t| TaskId(*t)).collect();
         let fin = self.over_network(|| {
-            batch.finish_with(
+            batch.finish_gated(
                 a,
                 &|| Box::new(lock.lock().unwrap_or_else(|e| e.into_inner())),
                 &mut reverify,
                 &point,
+                &|| self.d.landing.claim_push(&self.d, &ids),
             )
         });
+        if !matches!(fin, Ok(Ok(Finish::Promoted { .. }))) {
+            self.d.landing.release_push(&ids);
+        }
         crate::batch_progress::clear_promote(batch_id);
         match fin {
             Ok(Ok(Finish::Promoted { commit, .. })) => {
@@ -21113,10 +21260,25 @@ impl Runner {
             cleanup();
             return Some(None);
         }
-        let Ok((_lease, cover)) = self.hold_suites(def, suites, false) else {
+        let builds = crate::suites::build_first(
+            d,
+            &p,
+            def,
+            suites,
+            &wt,
+            commit,
+            log_dir,
+            label,
+            &crate::suites::Members::default(),
+            self.owner(def, false).ok().flatten().map(Arc::new),
+            false,
+            None,
+        );
+        let Ok((_lease, mut cover)) = self.hold_suites(def, suites, false) else {
             cleanup();
             return None;
         };
+        cover.builds = builds;
         let mut r = crate::suites::run_over(
             d,
             &p,
@@ -22213,6 +22375,7 @@ impl Runner {
                 .set_batch(id, "landed", "", "", &note, &commit, true, now_ms());
         }
         tracing::warn!(project = %p.id, batch = cb, revert = %commit, "post-land red reverted: {names}");
+        d.landing.release_push(&[TaskId(task)]);
         // The task goes back to development, its branch restarted at the revert with its change
         // applied again.
         let applied = {
@@ -22329,7 +22492,21 @@ impl Runner {
         let def = &grouped_def;
         // Held like any suite run; the batch's tasks have left landing by now, so
         // there is nothing to stop waiting for.
-        let (_lease, cover) = match self.hold_suites(def, &suites, false) {
+        let builds = crate::suites::build_first(
+            d,
+            &p,
+            def,
+            &suites,
+            &wt,
+            commit,
+            log_dir,
+            &format!("b{batch_id}-post"),
+            &crate::suites::Members::default(),
+            self.owner(def, false).ok().flatten().map(Arc::new),
+            false,
+            None,
+        );
+        let (_lease, mut cover) = match self.hold_suites(def, &suites, false) {
             Ok(l) => l,
             Err(_) => {
                 let _g = lock.lock().unwrap_or_else(|e| e.into_inner());
@@ -22337,6 +22514,7 @@ impl Runner {
                 return not_run("the suites were stopped before they had a slot".into());
             }
         };
+        cover.builds = builds;
         let mut r = crate::suites::run_over(
             d,
             &p,
@@ -22540,6 +22718,29 @@ fn run_for_revert(
             .cloned()
             .collect();
         let needs = suites_needs(def, &here);
+        let builds = crate::suites::build_first(
+            d,
+            p,
+            def,
+            suites,
+            &wt,
+            commit,
+            &log_dir,
+            &format!("b{batch}-{what}"),
+            &crate::suites::Members::default(),
+            // No members to wait for: ranked as a landing, as the suites' own slots are below.
+            Some(Arc::new(crate::remote::BatchOwner {
+                task: TaskId(0),
+                rank: mason_scheduler::Rank::new(false, 0, 0, now_ms(), 0, false).landing(),
+                tasks: vec![],
+                runs: vec![],
+                watch: false,
+                project: p.id.clone(),
+                kept: Default::default(),
+            })),
+            false,
+            None,
+        );
         let lease = if !needs.exclusive && needs.amounts.is_empty() {
             None
         } else {
@@ -22563,6 +22764,7 @@ fn run_for_revert(
         };
         let cover = crate::suites::BatchCover {
             held: lease.as_ref().map(|_| needs),
+            builds,
             ..Default::default()
         };
         let r = crate::suites::run_over(
@@ -22806,6 +23008,8 @@ fn revert_batch(
         .map_err(|e| e.to_string())?;
     tracing::warn!(project = %p.id, batch = c.batch, revert = %commit, "reverted: {red}");
     for task in &c.tasks {
+        // It is off the base again, so it can be held again (task 4179).
+        d.landing.release_push(&[TaskId(*task)]);
         let applied = {
             let _g = lock.lock().unwrap_or_else(|e| e.into_inner());
             reapply_branch(d, p, *task, c, &commit, &wt)

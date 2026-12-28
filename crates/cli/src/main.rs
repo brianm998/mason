@@ -122,6 +122,7 @@ mason: command-line client for the MASON pipeline
   mason task relink <id> --issue N    tie a live task to issue N whose task was canceled (owner only)
   mason task unblock <id> [--from ID[,ID...] | --all]   release a queued task from some or all of its blockers (owner only)
   mason task block <id> --after ID[,ID...]   add blockers to a task that has not started (owner only)
+  mason task hold <id> [--reason R] | --off   owner only: keep one task from landing (the other steps go on) until lifted with --off
   mason task revive <id>              put a canceled task whose branch was kept back in the queue (owner only)
   mason task show <id> [--json] [--watch]   with --watch, follow the live step progress
   mason task show <id> --edits [--run N]    the agent's file edits as compact diffs, and per file how often and whether undone
@@ -725,6 +726,7 @@ fn take_globals(a: &mut Args) {
                 | ("quarantine", "add")
                 | ("task", "cancel")
                 | ("task", "edit")
+                | ("task", "hold")
         );
     // Written before the command (`mason --reason R task skip ...`), they are still global.
     while matches!(
@@ -5080,6 +5082,9 @@ fn main() {
                         );
                     }
                     println!("  activity  {}", t["activity"].as_str().unwrap_or("?"));
+                    if let Some(h) = t["landing_hold"]["text"].as_str() {
+                        println!("  hold      {h}");
+                    }
                     for l in review_lines(&t) {
                         println!("{l}");
                     }
@@ -6300,6 +6305,20 @@ fn main() {
                         "Task #{id} edited ({}). A step already running keeps the prompt it started with; the next step reads the new text.",
                         r["state"].as_str().unwrap_or("?")
                     );
+                }
+                "hold" => {
+                    let id = task_id(&mut a);
+                    let off = a.flag("--off");
+                    let reason = a.opt("--reason").unwrap_or_default();
+                    finish(&a);
+                    // Owner only, as `priority` is.
+                    act_as_owner();
+                    let r = or_die(d.call(
+                        "POST",
+                        &format!("/tasks/{id}/hold"),
+                        Some(&json!({"off": off, "reason": reason})),
+                    ));
+                    println!("{}", r["note"].as_str().unwrap_or(""));
                 }
                 "priority" => {
                     let id = task_id(&mut a);
