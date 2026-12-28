@@ -40,7 +40,7 @@ pub fn code_lines(text: &str) -> Vec<String> {
 
 /// [`code_lines`] with the inside of every string and character literal blanked to `_` (the
 /// quotes stay), so that counting brackets sees only code.
-fn masked_lines(text: &str) -> Vec<String> {
+pub(crate) fn masked_lines(text: &str) -> Vec<String> {
     scan_lines(text, true)
 }
 

@@ -2039,7 +2039,7 @@ pub fn narrow_for_split_delta(
 /// in the tree `tested`, on which a batch member passed: what the selection landing narrows with
 /// ([`narrow_for_split_delta`]) picks over every file that differs between the two, by name or
 /// by a whole target. `Err` says why it cannot say: nothing passed there vouches for `wt`.
-pub(crate) fn picked_since(
+pub fn picked_since(
     def: &Definition,
     suite: &Suite,
     wt: &Path,
@@ -2052,35 +2052,54 @@ pub(crate) fn picked_since(
     // Without rename detection, so that the old name of a moved file is seen too.
     let diff = git::run(
         wt,
-        &["diff", "--name-only", "--no-renames", "-z", tested, "HEAD"],
+        &["diff", "--name-status", "--no-renames", "-z", tested, "HEAD"],
     )
     .map_err(|_| "its tested tree could not be compared".to_string())?;
-    let all: Vec<String> = diff
-        .split('\0')
-        .filter(|p| !p.trim().is_empty())
-        .map(String::from)
-        .collect();
+    let mut entries = diff.split('\0').filter(|p| !p.trim().is_empty());
+    let (mut all, mut added, mut changed) = (vec![], vec![], vec![]);
+    while let (Some(status), Some(path)) = (entries.next(), entries.next()) {
+        match status.trim() {
+            "A" => added.push(path.to_string()),
+            "M" => changed.push(path.to_string()),
+            _ => {}
+        }
+        all.push(path.to_string());
+    }
+    // `git show` trims what it prints; a file of the worktree is compared the same way.
+    let read = |p: &str| std::fs::read_to_string(wt.join(p)).ok();
+    let old = |p: &str| git::run(wt, &["show", &format!("{tested}:{p}")]).ok();
+    let existed = |p: &str| git::run(wt, &["cat-file", "-e", &format!("{tested}:{p}")]).is_ok();
+    let inert = super::since::inert(pkgs, &added, &changed, &read, &old, &existed);
+    // A lock file that only took the workspace's new version builds the same dependencies.
+    let lock = changed.iter().any(|p| p == "Cargo.lock")
+        && old("Cargo.lock")
+            .zip(read("Cargo.lock"))
+            .is_some_and(|(a, b)| super::since::lock_differs_only_in_own_versions(&a, &b));
+    if lock {
+        all.retain(|p| p != "Cargo.lock");
+    }
+    // What was passed over is still under the tests that read the source tree.
+    let readers = if lock || !inert.new_files.is_empty() {
+        super::since::tree_readers(wt, known)
+    } else {
+        Default::default()
+    };
     let (paths, _) = split_for_suite(def, suite, &all);
     if paths.is_empty() {
-        return Ok(Default::default());
+        return Ok(readers);
     }
-    let (narrowed, _) = match crate::scope::narrow_against(
-        wt,
-        &paths,
-        true,
-        false,
-        &named_in(suite),
-        tested,
-    ) {
+    let narrowed = match crate::scope::narrow_since(wt, &paths, &named_in(suite), tested, &inert) {
         Ok(n) => n,
-        Err(why) if picks_nothing(&why) => return Ok(Default::default()),
+        Err(why) if picks_nothing(&why) => return Ok(readers),
         Err(why) => return Err(why),
     };
     let lines = match narrowed {
         crate::scope::Narrow::Packages(p) => p,
         crate::scope::Narrow::Targets(t) => t,
     };
-    Ok(crate::group_run::names_of(pkgs, known, &lines))
+    let mut picked = crate::group_run::names_of(pkgs, known, &lines);
+    picked.extend(readers);
+    Ok(picked)
 }
 
 /// The tests of the worktree that the smoke set and the regression set name. Some of them read

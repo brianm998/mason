@@ -20,6 +20,7 @@ const KEEP_APART: &[(&str, &str)] = &[
     ("leaks", "counts every step host, agent and daemon process with ps"),
     ("nodes", "sets MASON_NO_MDNS and MASON_NODE*; own WORLDS mutex"),
     ("scheduling", "in .mason/serial-tests.txt"),
+    ("since_picks", "sets the coverage map, which a process has one of"),
     ("ssh_keys", "sets MASON_GITHUB_URL, MASON_GITHUB_SSH, MASON_SSH_ADD"),
     ("stallwatch", "in .mason/serial-tests.txt; kills and stops processes"),
     ("taskcache_own", "in .mason/serial-tests.txt"),
