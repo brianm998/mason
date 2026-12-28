@@ -17,3 +17,6 @@ The cost: a refused repair now sends back tasks a bisection might have cleared.
 
 A red batch already left the line (decision 2740); the queued tasks' wait text and views now say
 so too.
+
+Superseded in part by decision 4052 (#4325): the suspects are no longer sent back; they are divided
+into halves. The cap itself stands.

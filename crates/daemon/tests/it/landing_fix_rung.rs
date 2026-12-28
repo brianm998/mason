@@ -219,15 +219,20 @@ fn union_lands_with_one_fix_commit_and_no_split() {
 fn refused_ends_the_hunt(edit: &str, why: &str) {
     let w = fixture(agent(edit), false, false);
     let (a, b) = pair(&w, "left");
-    wait_for("the refused batch to finish", 180, || {
-        w.sent_back(a).is_some() && w.sent_back(b).is_some() && batch(&w).finished_at.is_some()
+    // Nobody goes back at the refusal: the two are tested apart, and the second is red alone
+    // on top of the first (#4325).
+    wait_for("one to land and the other to go back", 180, || {
+        w.landed(a) && w.sent_back(b).is_some() && batch(&w).finished_at.is_some()
     });
-    let row = batch(&w);
+    assert!(w.sent_back(a).is_none());
+    let rows = w.d.store.batches(Some("scratch"), 20).unwrap();
+    let row = rows.iter().min_by_key(|r| r.id).unwrap();
     assert_eq!(outcomes(&w).len(), 1);
     assert_eq!(outcomes(&w)[0]["outcome"], "refused by gate");
     assert!(row.note.contains(why), "{}", row.note);
+    assert!(row.parked.is_empty(), "{row:?}");
     assert!(w.d.store.batch_splits(row.id).unwrap().is_empty());
-    assert!(w.on_main("tests/batch.rs") && !w.on_main("repair"));
+    assert!(w.on_main("tests/batch.rs") && !w.on_main("repair") && !w.on_main("right"));
 }
 
 #[test]
