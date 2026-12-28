@@ -12,6 +12,7 @@ import androidx.compose.ui.Modifier
 import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.graphics.PixelMap
 import androidx.compose.ui.graphics.toPixelMap
+import androidx.compose.ui.semantics.SemanticsActions
 import androidx.compose.ui.test.ComposeUiTest
 import androidx.compose.ui.test.ExperimentalTestApi
 import androidx.compose.ui.test.assertContentDescriptionContains
@@ -19,6 +20,7 @@ import androidx.compose.ui.test.assertHasNoClickAction
 import androidx.compose.ui.test.captureToImage
 import androidx.compose.ui.test.onNodeWithTag
 import androidx.compose.ui.test.performClick
+import androidx.compose.ui.test.performSemanticsAction
 import androidx.compose.ui.test.runComposeUiTest
 import androidx.compose.ui.unit.dp
 import mason.monitor.*
@@ -97,8 +99,9 @@ class LandingTaskCardsUiTest {
                 }
             }
         }
-        // The long label is cut at three lines (#4279); a click shows all of its wraps.
-        onNodeWithTag("landing:conflict:2").performClick()
+        // The long label is cut at three lines (#4279); expanding it shows all of its wraps.
+        // Through the click action, not a pointer, so no hover or press tint is in the pixels.
+        onNodeWithTag("landing:conflict:2").performSemanticsAction(SemanticsActions.OnClick)
         waitForIdle()
         val one = pixels("landing:conflict:1")
         val many = pixels("landing:conflict:2")
