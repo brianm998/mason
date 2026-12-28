@@ -34,12 +34,16 @@
 #                              `test NAME ... ok` line and no failed or ignored one (covered_by_run); a
 #                              row with no such line is `MASON-CARGO-ONLY sNNNN FAILED (manifest row
 #                              ... matched no passing test)`, never a pass. With no log each row runs
-#                              once through `cargo test` (the shim on PATH in the runners). A script
+#                              once through `cargo test` (the shim on PATH in the runners). With
+#                              --narrowed (the log is of a run that may be narrowed to the change) a row
+#                              the log lacks runs through `cargo test` too, and each of its filters must
+#                              match a passing test there and no failed or ignored one. A script
 #                              whose rows all pass prints `test cargo-manifest/sNNNN ... ok`. With
 #                              --retired the rows of ids in cargo-manifest-retired.txt whose script no
-#                              longer exists are checked too, when there is a log; one the log lacks (a narrowed run) runs through cargo. The file is read
+#                              longer exists are checked too, when there is a
+#                              log; one the log lacks (a narrowed run) runs through cargo. The file is read
 #                              from this script's own tree (the base commit's, under MASON_GATES).
-#                              `run` checks the rows of the scripts it selected and the retired ones.
+#                              `run` and run-changed-exit-scripts.sh pass --narrowed.
 #   cargo-only.sh shim DIR     writes an executable `cargo` into DIR (decision 2657). It runs the real
 #                              cargo (`real-cargo` below; never another shim) and, for
 #                              `cargo [+toolchain] test` without --no-run/--list/--help/--version, adds up
@@ -335,13 +339,19 @@ manifest() {
         # A selected script's row the cargo run did not pass is red, never a pass (#2882).
         echo "manifest row $row matched no passing test" >> "$work/bad.$id"
       else
-        # No log, a retired row (its script is deleted) or, with --narrowed (the cargo suite's own
-        # hook, whose run may be narrowed to the change), a row the log lacks: run it. A row that
+        # No log, a retired row (its script is deleted) or, with --narrowed (the cargo suite's hook and
+        # the changed-scripts runner, whose log may be narrowed to the change), a row the log lacks: run it. A row that
         # runs no test is red there too (run_line).
         l="cargo test"
         for f in ${pk//,/ }; do l="$l -p $f"; done
         l="$l${tg:+ $tg} -- $filt"
-        run_line "$l" "$work/bad.$id"
+        run_line "$l" "$work/bad.$id" | tee "$work/out"
+        # A selected script's row run here is judged as a logged one: each filter matches a passing
+        # test and no failed or ignored one (#4309).
+        if [ $narrowed -eq 1 ] && [ -n "$log" ] && [ -e "scripts/exit/$id.sh" ] \
+          && [ ! -s "$work/bad.$id" ] && ! covered_by_run "$filt" "$work/out"; then
+          echo "manifest row $row matched no passing test" >> "$work/bad.$id"
+        fi
       fi
     done <<EOT
 $rows

@@ -203,8 +203,21 @@ pub struct JobFact {
     pub name: String,
     pub state: String,
     pub log: String,
+    /// `log` holds the error lines of the failed step, not the end of the log.
+    pub error_lines: bool,
     pub annotations: String,
     pub url: String,
+}
+
+impl JobFact {
+    /// What `log` holds, as the facts name it.
+    pub fn log_label(&self) -> &'static str {
+        if self.error_lines {
+            "error lines from the failed step"
+        } else {
+            "log tail"
+        }
+    }
 }
 
 /// A job in one of the base branch's runs.
@@ -249,8 +262,18 @@ pub struct CiFacts {
     pub notes: Vec<String>,
 }
 
-fn tail(text: &str, lines: usize) -> String {
-    crate::jobs::tail(text, lines)
+/// The part of a job's log for the facts: the excerpt up to the first `##[error]` line, since a
+/// job that goes on after a failed step ends in passing lines; the tail when it has no such line.
+/// The flag says the excerpt was taken.
+fn job_log(log: &str) -> (String, bool) {
+    if log.contains("##[error]") {
+        (
+            mason_core::ci_watch::error_excerpt(log, JOB_LOG_LINES),
+            true,
+        )
+    } else {
+        (crate::jobs::tail(log, JOB_LOG_LINES), false)
+    }
 }
 
 /// Read the batch's CI runs on `ci_ref` and the base branch's runs of the same workflows.
@@ -288,13 +311,11 @@ pub fn gather_ci(src: &dyn Source, ci_ref: &str, base: &str) -> CiFacts {
                 ann,
             );
             let state = job_state(&j.status, concluded.as_deref());
-            let (log, annotations) = if state == "green" {
-                (String::new(), String::new())
+            let ((log, error_lines), annotations) = if state == "green" {
+                Default::default()
             } else {
                 (
-                    src.log_long(j.id)
-                        .map(|l| tail(&l, JOB_LOG_LINES))
-                        .unwrap_or_default(),
+                    src.log_long(j.id).map(|l| job_log(&l)).unwrap_or_default(),
                     src.annotations(j.id).unwrap_or_default(),
                 )
             };
@@ -303,6 +324,7 @@ pub fn gather_ci(src: &dyn Source, ci_ref: &str, base: &str) -> CiFacts {
                 name: j.name.clone(),
                 state,
                 log,
+                error_lines,
                 annotations,
                 url: r.url.clone(),
             });
@@ -447,7 +469,7 @@ pub fn render(g: &Gathered) -> String {
                     s.push_str(&format!("  annotations: {}\n", j.annotations.trim()));
                 }
                 if !j.log.trim().is_empty() {
-                    s.push_str(&format!("  log tail of {}:\n{}\n", j.name, j.log));
+                    s.push_str(&format!("  {} of {}:\n{}\n", j.log_label(), j.name, j.log));
                 }
             }
             s.push_str("\n# The base branch's runs of the same workflows (newest first)\n");
@@ -3460,6 +3482,7 @@ mod tests {
                     name: "trd (windows-2022)".into(),
                     state: "running".into(),
                     log: "test scan_works ... running".into(),
+                    error_lines: false,
                     annotations: String::new(),
                     url: String::new(),
                 }],
@@ -3477,5 +3500,55 @@ mod tests {
         assert!(text.contains("[same on the base]"));
         assert!(text.contains("test scan_works ... running"));
         assert!(text.contains("(task #1000)"));
+    }
+
+    /// One red job of one run, with this log.
+    struct OneRedJob(String);
+
+    impl Source for OneRedJob {
+        fn runs(&self, _: &str) -> Result<Vec<ActionsRun>, String> {
+            Ok(vec![ActionsRun {
+                id: 1,
+                workflow: "CI".into(),
+                sha: "abc".into(),
+                url: String::new(),
+                created_ms: 0,
+                conclusion: Some("failure".into()),
+                event: "push".into(),
+            }])
+        }
+        fn jobs(&self, _: u64) -> Result<Vec<ActionsJob>, String> {
+            Ok(vec![ActionsJob {
+                id: 2,
+                name: "lint".into(),
+                conclusion: Some("failure".into()),
+                status: "completed".into(),
+            }])
+        }
+        fn log_tail(&self, _: u64) -> Option<String> {
+            Some(self.0.clone())
+        }
+    }
+
+    #[test]
+    fn a_job_that_runs_on_after_a_failure_shows_the_failing_step() {
+        let later: String = (0..200).map(|i| format!("later step {i} ok\n")).collect();
+        let log = format!(
+            "##[group]Run scripts/check-spdx.sh\nmissing SPDX line: a.rs\n\
+             ##[error]Process completed with exit code 1.\n{later}"
+        );
+        let ci = gather_ci(&OneRedJob(log), "develop", "develop");
+        let job = &ci.jobs[0];
+        assert!(job.log.contains("missing SPDX line: a.rs"), "{}", job.log);
+        assert!(job.log.contains("##[error]"), "{}", job.log);
+        assert!(!job.log.contains("later step"), "{}", job.log);
+        assert_eq!(job.log_label(), "error lines from the failed step");
+
+        // With no error line, the end of the log.
+        let ci = gather_ci(&OneRedJob(later), "develop", "develop");
+        let job = &ci.jobs[0];
+        assert!(job.log.ends_with("later step 199 ok"), "{}", job.log);
+        assert_eq!(job.log.lines().count(), JOB_LOG_LINES);
+        assert_eq!(job.log_label(), "log tail");
     }
 }

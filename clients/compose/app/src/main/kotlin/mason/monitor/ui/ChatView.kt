@@ -131,7 +131,8 @@ internal fun ChoiceMenu(
 /**
  * The rows, the live text and the working indicator. It follows new content while the owner is at
  * the bottom (s2314, `ChatFollow`): any growth (a message, live text, the working indicator, a row
- * opening, the queue taking room) scrolls to the real end, so a tall last row shows its bottom. Only
+ * the queue taking room) scrolls to the real end, so a tall last row shows its bottom. A tool line
+ * the owner opens does not: the view stays put until something new arrives. Only
  * the owner scrolling up stops it; Jump to latest and sending go back down.
  */
 @Composable
@@ -151,9 +152,14 @@ internal fun ChatTranscript(model: MonitorModel, session: OwnerSessionTranscript
             .filter { it.second != Int.MAX_VALUE }
             .collect { (offset, max, viewport) -> follow = follow.scrolled(px(offset), px(max + viewport), px(viewport)) }
     }
+    // What the transcript held when the owner last opened or shut a tool line. Growth while it
+    // still holds that is the line's own, and must not move the reader.
+    val content by rememberUpdatedState(Triple(session.messages, session.partial, working))
+    var toggledAt by remember { mutableStateOf<Any?>(null) }
     LaunchedEffect(scroll) {
-        // The content grew or shrank (whatever the cause): follow it while pinned.
+        // The content grew or shrank: follow it while pinned, unless a tool line did it.
         snapshotFlow { scroll.maxValue }.filter { it != Int.MAX_VALUE }.distinctUntilChanged().drop(1).collect { max ->
+            if (toggledAt == content) return@collect
             val c = follow.contentChanged()
             follow = c.follow
             if (c.scroll) scroll.scrollTo(max)
@@ -166,11 +172,11 @@ internal fun ChatTranscript(model: MonitorModel, session: OwnerSessionTranscript
     val submitted = model.chatComposer.submitted
     LaunchedEffect(submitted) {
         // Sending (or queuing) always goes to the bottom and follows.
-        if (submitted > 0) { follow = follow.sent(); scroll.scrollTo(scroll.maxValue) }
+        if (submitted > 0) { follow = follow.sent(); toggledAt = null; scroll.scrollTo(scroll.maxValue) }
     }
     Box(modifier.testTag("chat-transcript")) {
         Column(Modifier.fillMaxSize().verticalScroll(scroll), verticalArrangement = Arrangement.spacedBy(theme.spacing)) {
-            rows.forEach { row -> key(row.id) { ChatRowView(model, row) } }
+            rows.forEach { row -> key(row.id) { ChatRowView(model, row) { toggledAt = content } } }
             if (partial) ChatBubble(model, session.partial, owner = false, Modifier.testTag("chat-partial"))
             if (working) {
                 Row(horizontalArrangement = Arrangement.spacedBy(theme.spacingSmall), verticalAlignment = Alignment.CenterVertically, modifier = Modifier.testTag("chat-working")) {
@@ -182,6 +188,7 @@ internal fun ChatTranscript(model: MonitorModel, session: OwnerSessionTranscript
         if (follow.showsJump) {
             Pill("Jump to latest ↓", prominent = true, modifier = Modifier.align(Alignment.BottomCenter).padding(bottom = theme.spacing).testTag("chat-jump-latest")) {
                 follow = follow.jumped()
+                toggledAt = null
                 scope.launch { scroll.animateScrollTo(scroll.maxValue) }
             }
         }
@@ -189,12 +196,12 @@ internal fun ChatTranscript(model: MonitorModel, session: OwnerSessionTranscript
 }
 
 @Composable
-private fun ChatRowView(model: MonitorModel, row: ChatRows.Row) {
+private fun ChatRowView(model: MonitorModel, row: ChatRows.Row, toggling: () -> Unit) {
     val theme = LocalTheme.current
     when (row) {
         is ChatRows.Row.Owner -> ChatBubble(model, row.m.text, owner = true)
         is ChatRows.Row.Agent -> ChatBubble(model, row.m.text, owner = false)
-        is ChatRows.Row.Tool -> row.edit?.edit?.let { ChatEditCard(ChatRows.toolLine(row.m), it) } ?: ChatToolLine(row.m)
+        is ChatRows.Row.Tool -> row.edit?.edit?.let { ChatEditCard(ChatRows.toolLine(row.m), it) } ?: ChatToolLine(row.m, toggling)
         is ChatRows.Row.Edit -> row.m.edit?.let { ChatEditCard(it.tool.ifEmpty { "Edit" }, it) }
         is ChatRows.Row.Plan -> ChatPlanCard(row.m.plan)
         is ChatRows.Row.Choices -> ChatChoicesCard(model, row)
@@ -278,16 +285,18 @@ private fun ChatCodeBlock(model: MonitorModel, language: String, text: String) {
 
 /** A tool call: one line, opened to the adapter's summary of its input. */
 @Composable
-private fun ChatToolLine(m: ChatMessage) {
+private fun ChatToolLine(m: ChatMessage, toggling: () -> Unit) {
     val theme = LocalTheme.current
     var open by remember { mutableStateOf(false) }
     Column(Modifier.testTag("chat-tool:${m.id}")) {
-        Row(Modifier.fillMaxWidth().clickable { open = !open }, horizontalArrangement = Arrangement.spacedBy(theme.spacingSmall)) {
-            Text(if (open) "⌄" else "›", style = theme.small())
+        Row(Modifier.fillMaxWidth().clickable { toggling(); open = !open }, horizontalArrangement = Arrangement.spacedBy(theme.spacingSmall)) {
+            TurningChevron(open, theme.small())
             Text(ChatRows.toolLine(m), style = theme.small(), maxLines = 1, overflow = TextOverflow.Ellipsis, modifier = Modifier.weight(1f))
         }
-        if (open) SelectionContainer {
-            Text(m.tool?.input ?: m.text, style = theme.mono(), modifier = Modifier.padding(start = theme.spacingLarge))
+        Disclosure(open) {
+            SelectionContainer {
+                Text(m.tool?.input ?: m.text, style = theme.mono(), modifier = Modifier.padding(start = theme.spacingLarge))
+            }
         }
     }
 }
