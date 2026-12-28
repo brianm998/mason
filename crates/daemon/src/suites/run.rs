@@ -2617,17 +2617,19 @@ pub(super) fn env_up(
 pub(super) const BUILD_CASE: &str = "<build>";
 
 /// What a run at the base found: each failure with its error, every name seen, tests run.
-/// Then whether the run ended by itself with exit code 0 (not cut off, not signalled), and last
-/// where it ran, when not on this Mac (`ran on ...`).
+/// Then whether the run ended by itself with exit code 0 (not cut off, not signalled), where it
+/// ran, when not on this Mac (`ran on ...`), and last its output.
 pub(super) type BaseRun = (
     Vec<(String, String)>,
     Vec<String>,
     usize,
     bool,
     Option<String>,
+    String,
 );
 
-/// Run `cmd` in a checkout of `base`: what failed, every name seen, and how many tests ran.
+/// Run `cmd` in a checkout of `base`: what failed, every name seen, how many tests ran, whether
+/// it ended with exit code 0, and its output.
 /// `None` if the checkout, the run or its time limit did not give a result (a signal, a
 /// timeout). `tag` names the run's job id: `b` for the whole suite, `t` for a targeted one.
 #[allow(clippy::too_many_arguments)]
@@ -2690,13 +2692,16 @@ pub(super) fn run_on_base(
                 // Stopped, or no network: nothing is said of the base.
                 Built::Gone | Built::Network { .. } => return None,
                 Built::Red(output) => {
-                    let error = basered::first_error(base_red::output_of(&output));
+                    let text = base_red::output_of(&output);
+                    let error = basered::first_error(text);
+                    let text = text.to_string();
                     return Some((
                         vec![(BUILD_CASE.to_string(), error)],
                         vec![BUILD_CASE.to_string()],
                         1,
                         false,
                         None,
+                        text,
                     ));
                 }
             }
@@ -2759,6 +2764,7 @@ pub(super) fn run_on_base(
             j.results.executed(),
             ran_clean(&ran),
             ran.ran_on.clone(),
+            j.output,
         ))
     })();
     env_down(who, def, suite, &wt, dev);
@@ -3329,6 +3335,7 @@ pub(crate) fn run_alone_until(
         rerun_on: Default::default(),
         cut: Default::default(),
         cover: Cover::default(),
+        local_passes: false,
     };
     let _ = std::fs::create_dir_all(log_dir);
     let project_test = d
@@ -4048,6 +4055,7 @@ pub(super) fn run_once(c: &Ctx, again: &std::cell::Cell<bool>, pass: u32) {
         rerun_on: Default::default(),
         cut: Default::default(),
         cover: Cover::default(),
+        local_passes: true,
     };
     let head = |rev: &str| git::run(&c.wt, &["rev-parse", rev]).map(|s| s.trim().to_string());
     let (Ok(tree_hash), Ok(head_sha)) = (head("HEAD^{tree}"), head("HEAD")) else {
