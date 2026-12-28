@@ -158,6 +158,21 @@ fn settle(
     }
 }
 
+/// Whether the test `mine` picks passed, by a run's results. `None` when they do not show that
+/// it ran here: not named, or only as skipped, not run or credited from another run.
+fn said(results: &Results, mine: impl Fn(&str) -> bool) -> Option<bool> {
+    let mut passed = None;
+    let ran = |c: &&mason_testing::Case| !c.credited && crate::exhausted::ran(&c.name);
+    for c in results.cases.iter().filter(ran).filter(|c| mine(&c.name)) {
+        match c.status {
+            mason_testing::Status::Pass => passed = Some(true),
+            mason_testing::Status::Fail(_) => return Some(false),
+            mason_testing::Status::Skip => {}
+        }
+    }
+    passed
+}
+
 /// Run each suite's names on the tip. Returns each name the run answered, and whether it passed.
 fn run_on_tip(
     d: &Arc<Daemon>,
@@ -271,9 +286,9 @@ fn run_on_tip(
         let same = |a: &str, b: &str| a == b || (is_exit_runner(suite) && exit_id(a) == exit_id(b));
         let log = match &r {
             SuiteRun::Done { notes, results, .. } => {
-                let passed = results.as_ref().map(passed_names).unwrap_or_default();
                 for t in &tests {
-                    done.insert(t.clone(), passed.iter().any(|n| same(n, t)));
+                    let said = results.as_ref().and_then(|r| said(r, |n| same(n, t)));
+                    done.extend(said.map(|passed| (t.clone(), passed)));
                 }
                 notes.join("; ")
             }
@@ -308,6 +323,27 @@ fn run_on_tip(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn only_a_test_the_run_executed_is_answered() {
+        use mason_testing::Case;
+        let results = Results::new(vec![
+            Case::pass("passed"),
+            Case::fail("failed", "x"),
+            Case::skip("skipped"),
+            Case::pass("credited").credited(),
+            Case::fail("s2 (not run: out of time)", "x"),
+            Case::pass("s3"),
+            Case::fail("s3", "x"),
+        ]);
+        let of = |name: &str| said(&results, |n| exit_id(n) == name);
+        assert_eq!(of("passed"), Some(true));
+        assert_eq!(of("failed"), Some(false));
+        assert_eq!(of("s3"), Some(false));
+        for name in ["skipped", "credited", "s2", "absent"] {
+            assert_eq!(of(name), None, "{name}");
+        }
+    }
 
     #[test]
     fn a_settled_run_leaves_no_name_running() {

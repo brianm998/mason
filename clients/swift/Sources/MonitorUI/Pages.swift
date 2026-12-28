@@ -965,14 +965,13 @@ struct ConflictBadges: View {
             VStack(alignment: .leading, spacing: 2) {
                 if let chip {
                     Text(chip).font(theme.small(.semibold)).foregroundStyle(theme.attention)
-                        .padding(.horizontal, 6).padding(.vertical, 1)
-                        .background(Capsule().strokeBorder(theme.attention))
+                        .borderedLabel(theme.attention)
+                        .fixedSize(horizontal: false, vertical: true)
                         .accessibilityIdentifier("landing-difficult:\(item.task)")
                 }
                 ForEach(badges, id: \.detail) { b in
                     Text(b.text).font(theme.small(.semibold)).foregroundStyle(theme.attention)
-                        .padding(.horizontal, 6).padding(.vertical, 1)
-                        .background(Capsule().strokeBorder(theme.muted))
+                        .borderedLabel(theme.muted)
                         .fixedSize(horizontal: false, vertical: true)
                         .help(b.detail)
                         .accessibilityLabel(b.detail)
@@ -1202,8 +1201,7 @@ struct BadgeRow: View {
                 if !chips.isEmpty || !rankText.isEmpty {
                     HStack(spacing: theme.spacingSmall) {
                         ForEach(chips, id: \.self) { c in
-                            Text(c).font(theme.small(.semibold)).padding(.horizontal, 6).padding(.vertical, 1)
-                                .background(Capsule().strokeBorder(theme.muted))
+                            Text(c).font(theme.small(.semibold)).borderedLabel(theme.muted)
                         }
                         if !rankText.isEmpty { Text(rankText).font(theme.small()).foregroundStyle(theme.muted) }
                     }

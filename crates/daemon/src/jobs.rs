@@ -1261,6 +1261,37 @@ fn wait_while_paused(c: &Ctx) -> Result<(), ()> {
     Ok(())
 }
 
+/// Hold a landing step while the owner holds its task from landing (task 4179). The task holds
+/// no slot or lease and is not in the queue. `Err` means the task went away meanwhile.
+fn wait_while_held(c: &Ctx) -> Result<(), ()> {
+    let mut waited = false;
+    while let Some(h) = crate::landing_hold::of(&c.d, c.task) {
+        // Out of the queue, and its queue wait ended, before the hold is shown.
+        crate::landing::take(&c.d, c.project_id, c.task);
+        let on = h.text();
+        let shown = c.d.world().ok().is_some_and(|w| {
+            w.waits.get(&c.task).is_some_and(|x| x.on == on)
+        });
+        if !shown
+            && !c.emit(EventKind::WaitStarted {
+                task: c.task,
+                on,
+                class: Some(crate::landing_hold::CLASS.into()),
+            })
+        {
+            return Err(());
+        }
+        waited = true;
+        if c.d.wait_for_shutdown(Duration::from_millis(200)) || !still_open(c) {
+            return Err(());
+        }
+    }
+    if waited {
+        c.emit(EventKind::WaitEnded { task: c.task });
+    }
+    Ok(())
+}
+
 /// Hold an agent step back while an owner session about the task has a turn in flight (s364).
 /// The wait is shown on the task; an open session that is idle holds nothing. `Err` means the
 /// task went away meanwhile.
@@ -11203,68 +11234,80 @@ fn land_job(c: &Ctx) {
     if let Err(why) = prepare_worktree_only(c) {
         return c.fail(why);
     }
-    // MASON's own repository: a change that weakens a check goes back to development, and
-    // one that touches its gates is recorded (`[self] holds = "owner"` makes either wait for
-    // the owner), by the running version's rules, before it may join the queue.
-    // One commit from the gate to the pin: the branch is resolved once, here (#2381).
-    let head = match mason_landing::git::rev_parse(&c.project.path, &c.branch) {
-        Ok(h) => h,
-        Err(e) => return c.fail(format!("cannot resolve branch {}: {e}", c.branch)),
-    };
-    match crate::selfguard::gate(c, &head) {
-        crate::selfguard::Gate::Gone => return,
-        crate::selfguard::Gate::SentBack { reason, feedback } => {
-            return c.conclude(Outcome::Red, reason, Some(feedback))
+    let verdict = 'held: loop {
+        // Before the branch head is read, so the self-guard judges it as it is on release.
+        if wait_while_held(c).is_err() {
+            return;
         }
-        crate::selfguard::Gate::Go => {}
-    }
-    // An improvement of MASON's own code without write access: the branch goes to the owner's
-    // fork, not to the repository (Part 13).
-    if let Ok(Some(row)) = c.d.store.proposal(c.task.0) {
-        if row.access == "fork" {
-            return crate::improve::land_on_fork(c, &row);
-        }
-    }
-    // Landing is batched per project: join the queue and wait for the verdict.
-    let verdict = loop {
-        let Some(v) = crate::landing::submit_and_wait(c, &head) else {
-            return; // approved, rejected, cancelled or retried while waiting
+        // MASON's own repository: a change that weakens a check goes back to development, and
+        // one that touches its gates is recorded (`[self] holds = "owner"` makes either wait for
+        // the owner), by the running version's rules, before it may join the queue.
+        // One commit from the gate to the pin: the branch is resolved once, here (#2381).
+        let head = match mason_landing::git::rev_parse(&c.project.path, &c.branch) {
+            Ok(h) => h,
+            Err(e) => return c.fail(format!("cannot resolve branch {}: {e}", c.branch)),
         };
-        if matches!(v, crate::landing::Verdict::Held) {
-            // The host refused the push's credentials: landing is held for the project. The task
-            // stays here, and joins the queue again once the owner has chosen a key.
-            if wait_while_paused(c).is_err() {
-                return;
+        match crate::selfguard::gate(c, &head) {
+            crate::selfguard::Gate::Gone => return,
+            crate::selfguard::Gate::SentBack { reason, feedback } => {
+                return c.conclude(Outcome::Red, reason, Some(feedback))
             }
-            // Or the batch held its conflict resolution for the owner (task 2393).
-            if matches!(
-                crate::selfguard::wait_for_resolution_hold(c, &head),
-                crate::selfguard::Gate::Gone
-            ) {
-                return;
-            }
-            continue;
+            crate::selfguard::Gate::Go => {}
         }
-        if let crate::landing::Verdict::Waiting(why) = &v {
-            // The environment gave no answer: the task stays in landing, shows why, and submits
-            // again after a pause. Nothing is charged to it.
-            if !c.emit(EventKind::WaitStarted {
-                task: c.task,
-                on: format!("waiting for the environment: {why}"),
-                class: Some("environment".into()),
-            }) {
-                return;
+        // An improvement of MASON's own code without write access: the branch goes to the owner's
+        // fork, not to the repository (Part 13).
+        if let Ok(Some(row)) = c.d.store.proposal(c.task.0) {
+            if row.access == "fork" {
+                if crate::landing_hold::of(&c.d, c.task).is_some() {
+                    continue 'held;
+                }
+                return crate::improve::land_on_fork(c, &row);
             }
-            let until = Instant::now() + c.d.cfg.env_retry.max(Duration::from_secs(1));
-            while Instant::now() < until {
-                if c.d.wait_for_shutdown(Duration::from_millis(200)) || !still_open(c) {
+        }
+        // Landing is batched per project: join the queue and wait for the verdict.
+        loop {
+            let Some(v) = crate::landing::submit_and_wait(c, &head) else {
+                return; // approved, rejected, cancelled or retried while waiting
+            };
+            if matches!(v, crate::landing::Verdict::OwnerHold) {
+                continue 'held;
+            }
+            if matches!(v, crate::landing::Verdict::Held) {
+                // The host refused the push's credentials: landing is held for the project. The
+                // task stays here, and joins the queue again once the owner has chosen a key.
+                if wait_while_paused(c).is_err() {
                     return;
                 }
+                // Or the batch held its conflict resolution for the owner (task 2393).
+                if matches!(
+                    crate::selfguard::wait_for_resolution_hold(c, &head),
+                    crate::selfguard::Gate::Gone
+                ) {
+                    return;
+                }
+                continue;
             }
-            c.emit(EventKind::WaitEnded { task: c.task });
-            continue;
+            if let crate::landing::Verdict::Waiting(why) = &v {
+                // The environment gave no answer: the task stays in landing, shows why, and
+                // submits again after a pause. Nothing is charged to it.
+                if !c.emit(EventKind::WaitStarted {
+                    task: c.task,
+                    on: format!("waiting for the environment: {why}"),
+                    class: Some("environment".into()),
+                }) {
+                    return;
+                }
+                let until = Instant::now() + c.d.cfg.env_retry.max(Duration::from_secs(1));
+                while Instant::now() < until {
+                    if c.d.wait_for_shutdown(Duration::from_millis(200)) || !still_open(c) {
+                        return;
+                    }
+                }
+                c.emit(EventKind::WaitEnded { task: c.task });
+                continue;
+            }
+            break 'held v;
         }
-        break v;
     };
     match verdict {
         crate::landing::Verdict::Landed | crate::landing::Verdict::FixedForward(_) => {
@@ -11308,7 +11351,9 @@ fn land_job(c: &Ctx) {
         crate::landing::Verdict::Tampered(why) => {
             c.fail_cause(FailCause::Tampered, format!("landing failed: {why}"))
         }
-        crate::landing::Verdict::Held | crate::landing::Verdict::Waiting(_) => {}
+        crate::landing::Verdict::Held
+        | crate::landing::Verdict::Waiting(_)
+        | crate::landing::Verdict::OwnerHold => {}
     }
 }
 
@@ -12762,7 +12807,8 @@ pub fn end_run_leases(d: &Arc<Daemon>, task: TaskId) {
     }
 }
 
-/// Stop the task `mason run` commands that have held `compile` or `test-suite` units too long
+/// Stop the task `mason run` commands (and, when `[order] person_run_hold_max_s` is set, a
+/// person's) that have held `compile` or `test-suite` units too long
 /// while others wait (#1955). TERM, then KILL after the grace period, as [`end_run_leases`]
 /// does; the units are released and the client prints why. Returns what was stopped.
 pub fn stop_overlong_runs(d: &Arc<Daemon>, now_ms: u64) -> Vec<crate::sched::RunStop> {
@@ -12771,7 +12817,7 @@ pub fn stop_overlong_runs(d: &Arc<Daemon>, now_ms: u64) -> Vec<crate::sched::Run
         let who = s.waiting.join(", ");
         let cmd = s.label.split('`').nth(1).unwrap_or(&s.label).to_string();
         tracing::warn!(
-            task = s.task.0, lease = s.id, label = %s.label, held_min = s.held_min,
+            task = ?s.task, lease = s.id, label = %s.label, held_min = s.held_min,
             waiting = %who,
             "stopped `{cmd}` after {} min: {who} were waiting", s.held_min
         );
