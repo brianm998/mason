@@ -1325,6 +1325,10 @@ fn ledger_run_tasks(
     let lock = d.repo_lock(pid);
     {
         let _g = lock.lock().unwrap_or_else(|e| e.into_inner());
+        // A `worktree add` that was killed leaves its entry locked, which neither a remove nor
+        // a prune clears: every later re-run of this task would fail on it. This checkout is
+        // this run's own, so nobody else locked it.
+        let _ = git::run(&p.path, &["worktree", "unlock", &wt.to_string_lossy()]);
         git::remove_worktree(&p.path, &wt);
         git::run(
             &p.path,

@@ -90,6 +90,15 @@ fn an_entry_stored_under_the_reruns_name_is_rerun_and_lifted() {
             .ledger_set_fix("integration~ledger", test, fix.0)
             .unwrap();
     }
+    // What a `worktree add` killed part way leaves of the re-run's checkout: a locked entry
+    // with no directory.
+    let wt = w.d.cfg.task_dir(fix.0).join("ledger").join("wt");
+    let repo = w.s.repo.clone();
+    let arg = wt.to_string_lossy().into_owned();
+    std::fs::create_dir_all(wt.parent().unwrap()).unwrap();
+    mason_landing::git::run(&repo, &["worktree", "add", "--detach", &arg]).unwrap();
+    mason_landing::git::run(&repo, &["worktree", "lock", &arg]).unwrap();
+    std::fs::remove_dir_all(&wt).unwrap();
     let report = mason_daemon::suites::ledger_run(&w.d, fix).unwrap();
     assert!(report.contains("lifted 1 entries"), "{report}");
     let rows = w.d.store.ledger().unwrap();
