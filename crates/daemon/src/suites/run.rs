@@ -1269,6 +1269,7 @@ fn run_hosted_resuming_unchecked(
         let from = now_ms();
         let held = Cover {
             covered: true,
+            holds: cover.holds.clone(),
             ..Default::default()
         };
         let built = run_hosted(
@@ -1344,6 +1345,7 @@ fn run_hosted_resuming_unchecked(
             th,
             env.clone(),
             &key,
+            &cover.holds,
         ) {
             Ok(mut r) => {
                 if let Some(p) = plan.take() {
@@ -2123,6 +2125,7 @@ pub(super) fn run_hosted_once(
     th: Thresholds,
     env: Vec<(String, String)>,
     key: &str,
+    holds: &std::collections::BTreeMap<String, u32>,
 ) -> Result<Ran, HostedErr> {
     let hosts = d.cfg.hosts_dir();
     let dir = hosts.join(id);
@@ -2186,11 +2189,15 @@ pub(super) fn run_hosted_once(
         if !key.is_empty() {
             let _ = std::fs::write(host_key_file(&dir), key);
         }
-        // The device the command is on stays locked for it across a restart (#2399). The units
-        // are the attempt's lease's, which this function is not given: they are not recorded.
+        // The device the command is on stays locked for it across a restart (#2399). A batch's
+        // run in a verification round records its slots too, so that a daemon which starts
+        // while it runs counts them and the reopened batch takes them over. Other attempts'
+        // units are their lease's, which this function is not given: they are not recorded.
+        let batch = crate::hostholds::round_batch(id).filter(|_| !holds.is_empty());
         crate::hostholds::write(&crate::hostholds::HostHold {
             dir: dir.clone(),
-            label: id.to_string(),
+            label: batch.map_or_else(|| id.to_string(), |b| format!("batch #{b}")),
+            uses: batch.map_or_else(Default::default, |_| holds.clone()),
             devices: crate::hostholds::device_in_command(cmd)
                 .into_iter()
                 .collect(),

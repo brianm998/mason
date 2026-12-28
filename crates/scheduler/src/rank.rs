@@ -174,6 +174,9 @@ pub struct Rank {
     after_tests: bool,
     /// The request belongs to a task that fixes a red on the base.
     red: bool,
+    /// A landing batch's own request, made before the batch lands: it may take the machine
+    /// units kept for landing. It does not order anything.
+    unlanded: bool,
 }
 
 impl Rank {
@@ -209,6 +212,7 @@ impl Rank {
             repay: false,
             after_tests: false,
             red: false,
+            unlanded: false,
         }
         .recompute()
     }
@@ -395,6 +399,20 @@ impl Rank {
             self.holding = true;
         }
         self.recompute()
+    }
+
+    /// The same rank for a landing batch that has not landed yet. A run after a landing, a
+    /// debt run and a full run may rank as a landing, but are not this.
+    pub fn unlanded_batch(mut self) -> Rank {
+        if !self.interactive() {
+            self.unlanded = true;
+        }
+        self
+    }
+
+    /// Is this a landing batch's work from before it lands?
+    pub fn is_unlanded_batch(&self) -> bool {
+        !self.interactive() && self.unlanded
     }
 
     /// Is this a landing's work?

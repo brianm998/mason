@@ -206,6 +206,9 @@ pub struct Cover {
     /// A landing batch's own run that its lease does not hold: the batch, and what the suite
     /// needs here. Such a run takes its slots, as the batch, when it comes to run here.
     batch: Option<(Arc<crate::remote::BatchOwner>, Needs)>,
+    /// The slots of this machine a landing batch's lease holds while this run runs here,
+    /// recorded beside its host for a daemon that starts while it still runs.
+    holds: std::collections::BTreeMap<String, u32>,
     /// The lease the suite's run holds its runner units in: a run on GitHub gives back the unit
     /// of each job as it finishes, and asks again for the shards it runs again (#820).
     giver: Option<crate::sched::Giver>,
@@ -349,6 +352,10 @@ impl BatchCover {
         let covered = self.holds(&needs);
         Cover {
             covered,
+            holds: match &self.held {
+                Some(h) if covered => h.amounts.clone(),
+                _ => needs.amounts.clone(),
+            },
             batch: self.owner.clone().map(|o| (o, needs)),
             giver: self.pool.as_ref().map(|p| p.giver.clone()),
             runners: None,
