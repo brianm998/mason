@@ -190,6 +190,17 @@ pub struct TaskFact {
     /// The task waits on a base that is red with a fix task: the wait text
     /// (`` `<suite>` is red on <sha> too: ... (fix: task #N) ``). Nothing is silent or stuck.
     pub base_red: Option<String>,
+    /// The step is parked until the owner approves a workflow edit: the wait text. Nothing is
+    /// silent or stuck; the owner runs `mason task approve-protected`.
+    pub workflow_approval: Option<String>,
+}
+
+/// What a run waits for when its task's workflow edit is not approved and no node can take it.
+pub const WORKFLOW_APPROVAL_MARK: &str = "waits for the owner's approval of the workflow edit";
+
+/// The wait text when `on` waits for the owner's approval of a workflow edit, else `None`.
+pub fn workflow_approval_wait(on: &str) -> Option<String> {
+    on.contains(WORKFLOW_APPROVAL_MARK).then(|| on.to_string())
 }
 
 /// The wait text when `on` is a base-red wait, else `None`.
@@ -409,6 +420,10 @@ pub struct Facts {
     /// marked on the loop during that stall (`unknown` or `none`: no work was marked then).
     pub late_worst_ms: u64,
     pub late_work: String,
+    /// At that stall: the 1-minute load average (percent of the CPUs, `None`: unknown) and the
+    /// work marked on the loop during it. High load with no long work means starvation.
+    pub late_load: Option<u32>,
+    pub late_marks: Vec<String>,
     /// Tasks whose landing failed lately and tasks that landed lately (MASON's own project).
     pub landing_failed: u32,
     pub landed: u32,
@@ -628,6 +643,23 @@ pub fn judge(x: &Facts, l: &Limits) -> Vec<Finding> {
                 "wait",
                 Severity::Note,
                 format!("#{} is {} and waits on a red base: {text}", t.id, t.state),
+                vec![format!(
+                    "no progress for {} min, not counted as silent or stuck",
+                    mins(t.silent_ms)
+                )],
+            ));
+            continue;
+        }
+        if t.workflow_approval.is_some() {
+            out.push(f(
+                format!("wait-approval:{}", t.id),
+                "wait",
+                Severity::Note,
+                format!(
+                    "#{id} is {} and waits on your approval of its workflow edit: commit it, then run `mason task approve-protected {id}` (again if it was approved before the files changed)",
+                    t.state,
+                    id = t.id
+                ),
                 vec![format!(
                     "no progress for {} min, not counted as silent or stuck",
                     mins(t.silent_ms)
@@ -990,6 +1022,7 @@ pub fn judge(x: &Facts, l: &Limits) -> Vec<Finding> {
                 || k.grant_wait
                 || k.provider_pause.is_some()
                 || k.base_red.is_some()
+                || k.workflow_approval.is_some()
         });
         let limit = if task.is_some_and(|k| k.suites_running) {
             l.suites_silent_ms
@@ -1320,25 +1353,42 @@ pub fn judge(x: &Facts, l: &Limits) -> Vec<Finding> {
             "daemon",
             Severity::Warn,
             format!("the event loop woke late {} times lately", x.late_loops),
-            if x.late_worst_ms > 0 {
-                if matches!(x.late_work.as_str(), "" | "none" | "unknown") {
-                    vec![format!(
-                        "worst stall {} ms, no work marked on the loop during it",
-                        x.late_worst_ms
-                    )]
-                } else {
-                    vec![format!(
-                        "worst stall {} ms, work on the loop: {}",
-                        x.late_worst_ms, x.late_work
-                    )]
-                }
-            } else {
-                vec![]
-            },
+            late_evidence(x),
         ));
     }
     out.sort_by(|a, b| a.key.cmp(&b.key));
     out
+}
+
+/// What the worst late wake saw; nothing when no stall length is known.
+fn late_evidence(x: &Facts) -> Vec<String> {
+    if x.late_worst_ms == 0 {
+        return vec![];
+    }
+    let stall = if matches!(x.late_work.as_str(), "" | "none" | "unknown") {
+        format!(
+            "worst stall {} ms, no work marked on the loop during it",
+            x.late_worst_ms
+        )
+    } else {
+        format!(
+            "worst stall {} ms, work on the loop: {}",
+            x.late_worst_ms, x.late_work
+        )
+    };
+    let load = x.late_load.map_or_else(
+        || "unknown".to_string(),
+        |p| format!("{p}% (1-minute average)"),
+    );
+    let marks = if x.late_marks.is_empty() {
+        "none".to_string()
+    } else {
+        x.late_marks.join(", ")
+    };
+    vec![
+        stall,
+        format!("load at that stall: {load}; marked during it: {marks}"),
+    ]
 }
 
 /// The findings not handled within the cooldown. `handled` is (key, when it was handled).
@@ -1489,6 +1539,7 @@ mod tests {
             hold_on: None,
             never_starts: None,
             base_red: None,
+            workflow_approval: None,
         };
         let x = |t: TaskFact, rounds: u32| Facts {
             tasks: vec![t],
@@ -1552,6 +1603,7 @@ mod tests {
                 hold_on: None,
                 never_starts: None,
                 base_red: None,
+                workflow_approval: None,
             }],
             rounds: vec![RoundFact {
                 task: 5,
@@ -1766,6 +1818,7 @@ mod tests {
                 hold_on: None,
                 never_starts: None,
                 base_red: None,
+                workflow_approval: None,
             }],
             rounds: vec![RoundFact {
                 task: 5,
@@ -1825,6 +1878,7 @@ mod tests {
                 hold_on: None,
                 never_starts: None,
                 base_red: None,
+                workflow_approval: None,
             }],
             load_pct: Some(40),
             ..Default::default()
@@ -1856,6 +1910,7 @@ mod tests {
             hold_on: None,
             never_starts: None,
             base_red: None,
+            workflow_approval: None,
         };
         let x = Facts {
             tasks: vec![t.clone()],
@@ -1967,6 +2022,56 @@ mod tests {
         assert!(never
             .iter()
             .any(|f| f.category == "wait" && f.summary.contains("can never start here")));
+    }
+
+    #[test]
+    fn a_task_waiting_for_the_workflow_approval_is_a_note_not_stuck() {
+        let text = format!(
+            "environment problem, not the task's fault: no node can run `t`, and it {WORKFLOW_APPROVAL_MARK}; retrying"
+        );
+        let run = |approval: Option<String>| {
+            judge(
+                &Facts {
+                    tasks: vec![TaskFact {
+                        id: 9,
+                        state: "testing".into(),
+                        is_step: true,
+                        in_state_ms: 10 * H,
+                        silent_ms: 10 * H,
+                        waiting: Some((text.clone(), 10 * H)),
+                        workflow_approval: approval,
+                        ..Default::default()
+                    }],
+                    silent_hosts: vec![(9, 10 * H)],
+                    ..Default::default()
+                },
+                &l(),
+            )
+        };
+        assert!(keys(&run(None)).contains(&"stuck:wait:9".to_string()));
+        let out = run(workflow_approval_wait(&text));
+        assert_eq!(keys(&out), vec!["wait-approval:9".to_string()]);
+        assert_eq!(out[0].category, "wait");
+        assert_eq!(out[0].severity, Severity::Note);
+        assert!(
+            out[0].summary.contains("`mason task approve-protected 9`"),
+            "{}",
+            out[0].summary
+        );
+    }
+
+    #[test]
+    fn workflow_approval_wait_matches_only_the_approval_text() {
+        let text = format!("it {WORKFLOW_APPROVAL_MARK} as it is now");
+        assert_eq!(workflow_approval_wait(&text), Some(text.clone()));
+        for other in [
+            "Waiting for a node",
+            "compile",
+            "environment problem, not the task's fault: disk full; retrying",
+            "waiting for claude: paused by owner",
+        ] {
+            assert_eq!(workflow_approval_wait(other), None, "{other}");
+        }
     }
 
     #[test]
@@ -2179,6 +2284,7 @@ mod tests {
             hold_on: None,
             never_starts: None,
             base_red: None,
+            workflow_approval: None,
         };
         let x = Facts {
             tasks: vec![t.clone()],
@@ -2225,6 +2331,7 @@ mod tests {
             hold_on: None,
             never_starts: None,
             base_red: None,
+            workflow_approval: None,
         };
         let x = |t: &TaskFact| Facts {
             tasks: vec![t.clone()],
@@ -2520,6 +2627,7 @@ mod tests {
             hold_on: None,
             never_starts: None,
             base_red: None,
+            workflow_approval: None,
         }
     }
 
@@ -2937,6 +3045,35 @@ mod tests {
             .unwrap()
             .evidence
             .is_empty());
+    }
+
+    #[test]
+    fn the_late_loop_finding_names_the_load_and_marks() {
+        let mut x = Facts {
+            late_loops: 3,
+            late_worst_ms: 900,
+            late_load: Some(100),
+            late_marks: vec!["disk-probe".into(), "GET_/api/tasks".into()],
+            ..Default::default()
+        };
+        let line = |x: &Facts| {
+            judge(x, &l())
+                .into_iter()
+                .find(|f| f.key == "daemon:late-loop")
+                .unwrap()
+                .evidence
+                .join("\n")
+        };
+        let ev = line(&x);
+        assert!(ev.contains("load at that stall: 100%"), "{ev}");
+        assert!(ev.contains("disk-probe, GET_/api/tasks"), "{ev}");
+        x.late_load = None;
+        x.late_marks.clear();
+        let ev = line(&x);
+        assert!(
+            ev.contains("load at that stall: unknown; marked during it: none"),
+            "{ev}"
+        );
     }
 
     #[test]
