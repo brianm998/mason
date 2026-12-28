@@ -31,10 +31,7 @@ async fn schedules_list(Shared(d): Shared<Arc<Daemon>>) -> Res {
         .run(move || {
             // The runs first: a run that is over there has its row written already.
             let runs = crate::introspect::manual_runs(&d2);
-            (
-                crate::introspect::health(&d2)["schedules"].clone(),
-                runs,
-            )
+            (crate::introspect::health(&d2)["schedules"].clone(), runs)
         })
         .await
         .map_err(pool_err)?;

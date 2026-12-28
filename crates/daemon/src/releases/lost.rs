@@ -128,7 +128,12 @@ fn usual_ms(w: &World, r: &BuildRecord) -> Option<u64> {
         .filter(|x| x.project == r.project && x.train == r.train)
         .filter(|x| x.outcome == Some(ReleaseOutcome::Ready) && !retried(x))
         .filter_map(|x| {
-            let end = x.steps.iter().filter_map(|s| s.ended_at).map(|t| t.0).max()?;
+            let end = x
+                .steps
+                .iter()
+                .filter_map(|s| s.ended_at)
+                .map(|t| t.0)
+                .max()?;
             Some(ran_ms(x, end))
         })
         .collect();

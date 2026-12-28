@@ -15,6 +15,7 @@ import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.material3.Text
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.getValue
+import androidx.compose.runtime.key
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
 import androidx.compose.runtime.setValue
@@ -49,8 +50,11 @@ internal fun OwnerActionChecklist(model: MonitorModel, task: Long, detail: TaskD
             Text(it, style = theme.small(color = theme.attention), modifier = Modifier.testTag("owner-action:help:error"))
         }
         OwnerAction.rows(detail).forEach { r ->
-            OwnerActionCard(model, task, r, r.name in expanded) {
-                expanded = if (r.name in expanded) expanded - r.name else expanded + r.name
+            // A new one for another project's view or a new connection: its first state does not animate.
+            key(model.headerStamp, task, r.name) {
+                OwnerActionCard(model, task, r, r.name in expanded) {
+                    expanded = if (r.name in expanded) expanded - r.name else expanded + r.name
+                }
             }
         }
     }
@@ -85,7 +89,7 @@ private fun OwnerActionCard(model: MonitorModel, task: Long, r: OwnerAction.Row,
                 else if (r.canUndo) Pill("Undo", modifier = Modifier.testTag("owner-action:undo:${r.name}")) { model.untickOwnerItem(task, r.name) }
             }
         }
-        if (!collapsed) {
+        Disclosure(!collapsed, theme.spacing) {
             r.blocks.forEachIndexed { n, b -> BlockView(model, r, n, b) }
             if (r.verify.isNotEmpty()) Column(verticalArrangement = Arrangement.spacedBy(theme.spacingSmall)) {
                 Text("How to tell it worked", style = theme.small(FontWeight.SemiBold))

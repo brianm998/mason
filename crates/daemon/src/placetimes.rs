@@ -470,7 +470,8 @@ pub fn without_later_finish(
                 node_ms: n,
                 node_n: runs.len(),
                 github_ms: median(github.iter().map(|s| s.ms).collect()).unwrap_or(g),
-                github_wait_ms: g.saturating_sub(median(github.iter().map(|s| s.ms).collect()).unwrap_or(g)),
+                github_wait_ms: g
+                    .saturating_sub(median(github.iter().map(|s| s.ms).collect()).unwrap_or(g)),
             };
             said.push(slow_text(key, &r.name, &slow));
             false
@@ -535,18 +536,17 @@ pub fn fit_ms(host: &str, runs: &[LoadedSample], band: Band, load: u64) -> Optio
 /// The expected run time for the load now, as samples [`without_later_finish`] can take: the
 /// recorded ones when too few runs are like it, else the fitted time in place of each run's own.
 /// Pure.
-pub fn at_load(
-    host: &str,
-    loaded: &[LoadedSample],
-    plain: Vec<Sample>,
-    now: Load,
-) -> Vec<Sample> {
+pub fn at_load(host: &str, loaded: &[LoadedSample], plain: Vec<Sample>, now: Load) -> Vec<Sample> {
     let Some(ms) = fit_ms(host, loaded, Band::Whole, load_of(host, now)) else {
         return plain;
     };
     plain
         .into_iter()
-        .map(|s| Sample { ms, hit: false, ..s })
+        .map(|s| Sample {
+            ms,
+            hit: false,
+            ..s
+        })
         .collect()
 }
 
@@ -718,7 +718,17 @@ pub fn record(
     wait_ms: u64,
     hit: bool,
 ) {
-    record_loaded(d, project, key, host, node_name, ms, wait_ms, hit, load_now(d, host));
+    record_loaded(
+        d,
+        project,
+        key,
+        host,
+        node_name,
+        ms,
+        wait_ms,
+        hit,
+        load_now(d, host),
+    );
 }
 
 /// [`record`] with the load the run started under (#3144).
@@ -956,7 +966,14 @@ mod tests {
         for id in ["t12r3", "b7-r1-4"] {
             assert!(is_first_run(id), "{id}");
         }
-        for id in ["t12r3p1", "t12r3c1", "b7-r1tr-4", "b7-r1-bis2-4", "b7-r1-base-4", "ledger3"] {
+        for id in [
+            "t12r3p1",
+            "t12r3c1",
+            "b7-r1tr-4",
+            "b7-r1-bis2-4",
+            "b7-r1-base-4",
+            "ledger3",
+        ] {
             assert!(!is_first_run(id), "{id}");
         }
     }
@@ -1179,7 +1196,10 @@ mod tests {
         );
         assert_eq!(estimate_text(&runs, Band::Smoke, "GitHub"), None);
         assert_eq!(picked_from_scope("whole: all"), Some(0));
-        assert_eq!(picked_from_scope("narrowed (172 of ~6000 tests): x"), Some(172));
+        assert_eq!(
+            picked_from_scope("narrowed (172 of ~6000 tests): x"),
+            Some(172)
+        );
         assert_eq!(picked_from_scope("narrowed (? of ~6000 tests): x"), None);
     }
 }

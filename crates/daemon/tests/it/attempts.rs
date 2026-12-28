@@ -401,7 +401,10 @@ fn the_sweep_removes_a_second_worktree_nobody_uses() {
     let (wt, branch) = second_of(&d, t);
     let add = |wt: &Path| {
         let wt = wt.display().to_string();
-        sh(&s.repo, &["worktree", "add", "-q", "-b", &branch, &wt, "main"]);
+        sh(
+            &s.repo,
+            &["worktree", "add", "-q", "-b", &branch, &wt, "main"],
+        );
     };
     let now = 1_000 * 3_600_000u64;
 
@@ -468,7 +471,10 @@ fn the_task_shows_its_second_attempt_while_it_runs() {
     assert!(shown["elapsed_ms"].is_u64(), "{shown}");
     let text = s.mason_ok(&["task", "show", "0"]);
     assert!(text.contains("second attempt (run "), "{text}");
-    assert!(text.contains("working") && text.contains("silent for"), "{text}");
+    assert!(
+        text.contains("working") && text.contains("silent for"),
+        "{text}"
+    );
 
     g.open("go-B");
     wait_for("B to be testing", 300, || second_state(&s) == "testing");
@@ -602,7 +608,8 @@ fn a_paused_second_account_runs_one_attempt() {
 #[test]
 fn the_round_after_a_kept_second_attempt_starts_a_fresh_session_on_another_provider() {
     let commit = "git add -A && git -c user.name=t -c user.email=t@t commit -qm round";
-    let submit = json!({"call": {"tool": "submit_change", "args": {"summary": "a round", "head": "$HEAD"}}});
+    let submit =
+        json!({"call": {"tool": "submit_change", "args": {"summary": "a round", "head": "$HEAD"}}});
     let red = json!([{"sh": format!("uuidgen > round.txt; {commit}")}, submit]);
     let green = json!([{"sh": format!("echo ok > fixed.txt; {commit}")}, submit]);
     // Claude: two red rounds, then attempt A stops on a question, then the fix.
@@ -611,7 +618,8 @@ fn the_round_after_a_kept_second_attempt_starts_a_fresh_session_on_another_provi
         "why": "Only the owner can say.",
         "options": [{"label": "This way", "recommended": true}, {"label": "That way"}]
     }}}]);
-    let claude = json!({"steps": {"explore": [explore_turn()], "develop": [red, red, asks, green]}});
+    let claude =
+        json!({"steps": {"explore": [explore_turn()], "develop": [red, red, asks, green]}});
     let s = two_providers("test -f fixed.txt", claude);
     // Codex, attempt B, changes something without fixing it: the only attempt to submit.
     let codex = s.script.with_file_name("codex.json");

@@ -77,9 +77,14 @@ fn a_panic_in_a_guarded_thread_body_runs_its_cleanup_and_is_filed() {
     let mut cleared = 0;
     mason_daemon::bg::guarded(&d, "quiet body", || cleared += 1, || {});
     assert_eq!(cleared, 0, "no cleanup after a body that ended");
-    mason_daemon::bg::guarded(&d, "panicking body", || cleared += 1, || {
-        panic!("injected thread panic");
-    });
+    mason_daemon::bg::guarded(
+        &d,
+        "panicking body",
+        || cleared += 1,
+        || {
+            panic!("injected thread panic");
+        },
+    );
     assert_eq!(cleared, 1);
 }
 

@@ -7,12 +7,18 @@ use mason_core::TaskId;
 use serde_json::{json, Value};
 use std::time::Duration;
 
-/// Fails when `bad`, `shared` or `a.rs` exists, naming it; `a.rs` is named as a rustc error.
+/// Fails when `bad`, `shared`, `a.rs` or `note.md` exists, naming it; `a.rs` is named as a rustc
+/// error, `note.md` as a guard does, with no colon after the path.
 const LINT: &str = r#"
 echo '1..1'
 if [ -e a.rs ] && [ ! -e fixed ]; then
     echo 'error[E0063]: missing field `x`'
     echo ' --> a.rs:1:1'
+    echo 'not ok 1 - lint'
+    exit 1
+fi
+if [ -e note.md ]; then
+    echo "  note.md has no line starting 'Summary: '"
     echo 'not ok 1 - lint'
     exit 1
 fi
@@ -137,6 +143,19 @@ fn a_lint_error_in_a_file_one_member_added_parks_it_before_any_fix() {
     );
     assert!(outcomes(&w).is_empty(), "{:?}", outcomes(&w));
     assert!(!w.on_main("bad"));
+}
+
+#[test]
+fn a_guard_line_without_a_colon_parks_only_its_author() {
+    let w = fixture(agent("git rm -q note.md"));
+    let (bad, good) = pair(&w, ("note.md", "1"), ("right", "2"));
+    wait_for(
+        "the author to be sent back and the other to land",
+        180,
+        || w.sent_back(bad).is_some() && w.landed(good) && batch(&w).finished_at.is_some(),
+    );
+    assert!(outcomes(&w).is_empty(), "{:?}", outcomes(&w));
+    assert!(!w.on_main("note.md"));
 }
 
 #[test]

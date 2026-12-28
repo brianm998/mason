@@ -88,7 +88,11 @@ fn finding_edge(task: u64, other: Option<u64>, fs: &[Finding]) -> Edge {
         other,
         files: files.into_iter().collect(),
         kind: SEMANTIC,
-        evidence: fs.iter().map(Finding::message).collect::<Vec<_>>().join(" | "),
+        evidence: fs
+            .iter()
+            .map(Finding::message)
+            .collect::<Vec<_>>()
+            .join(" | "),
     }
 }
 
@@ -105,7 +109,11 @@ impl Graph {
             });
         }
         for (t, files) in &i.base {
-            let kind = if i.ahead.contains_key(t) { RESOLVED } else { PREDICTED };
+            let kind = if i.ahead.contains_key(t) {
+                RESOLVED
+            } else {
+                PREDICTED
+            };
             edges.push(Edge {
                 task: *t,
                 other: None,
@@ -113,7 +121,10 @@ impl Graph {
                 kind,
                 evidence: match i.ahead.get(t) {
                     Some(c) => format!("conflict with the base resolved ahead in {c}"),
-                    None => format!("a trial merge with the base conflicts in {}", files.join(", ")),
+                    None => format!(
+                        "a trial merge with the base conflicts in {}",
+                        files.join(", ")
+                    ),
                 },
             });
         }
@@ -197,7 +208,9 @@ impl Graph {
                 let at = Self::files_text(&s.files);
                 match s.kind {
                     SEMANTIC => format!("overlaps {with} in meaning{at}"),
-                    RESOLVED if s.with.is_none() => format!("conflict with the base resolved ahead{at}"),
+                    RESOLVED if s.with.is_none() => {
+                        format!("conflict with the base resolved ahead{at}")
+                    }
                     RESOLVED => format!("conflict with {with} already resolved, kept apart"),
                     _ => format!("conflicts with {with}{at}"),
                 }
@@ -311,7 +324,10 @@ mod tests {
     #[test]
     fn a_pair_is_seen_by_both_tasks_with_its_file() {
         let g = Graph::build(&inputs());
-        assert_eq!(g.line(2611), "conflicts with #2751 in landing.rs; difficult: conflicts with 2 waiting tasks");
+        assert_eq!(
+            g.line(2611),
+            "conflicts with #2751 in landing.rs; difficult: conflicts with 2 waiting tasks"
+        );
         assert_eq!(g.line(2751), "conflicts with #2611 in landing.rs");
     }
 
@@ -328,8 +344,14 @@ mod tests {
     fn the_plan_note_counts_the_batch_and_names_the_waiting() {
         let g = Graph::build(&inputs());
         let (note, held) = g.plan_note(&[1, 2, 3], &[2751, 2611]);
-        assert!(note.starts_with("3 tasks with no conflict between them; 2 waiting: "), "{note}");
-        assert!(note.contains("#2611 conflicts with #2751 in landing.rs"), "{note}");
+        assert!(
+            note.starts_with("3 tasks with no conflict between them; 2 waiting: "),
+            "{note}"
+        );
+        assert!(
+            note.contains("#2611 conflicts with #2751 in landing.rs"),
+            "{note}"
+        );
         assert_eq!(held, 1, "{note}");
     }
 
@@ -348,6 +370,8 @@ mod tests {
         let g = Graph::build(&i);
         assert_eq!(g.edges[0].files, vec!["src/new.rs".to_string()]);
         assert_eq!(g.edges[0].kind, SEMANTIC);
-        assert!(g.line(2).starts_with("overlaps #1 in meaning in src/new.rs"));
+        assert!(g
+            .line(2)
+            .starts_with("overlaps #1 in meaning in src/new.rs"));
     }
 }

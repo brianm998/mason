@@ -337,7 +337,15 @@ fn a_wrong_landed_commit_is_corrected_from_the_merge_and_a_proof_without_it_is_r
     let paid = |task: u64, landed: &str, green: &str| {
         let id = d
             .store
-            .add_debt(task, "scratch", "suite:checks", "skipped", "brian", false, 0)
+            .add_debt(
+                task,
+                "scratch",
+                "suite:checks",
+                "skipped",
+                "brian",
+                false,
+                0,
+            )
             .unwrap();
         d.store.set_debt_landed(id, landed).unwrap();
         let how = format!("checks green on main at {} since", &green[..10]);

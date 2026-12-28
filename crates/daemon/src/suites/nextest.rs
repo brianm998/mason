@@ -12,7 +12,8 @@ use std::io::Write;
 use std::process::{Command, Stdio};
 
 fn convert(input: &str) -> String {
-    let script = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("../../scripts/nextest-run.py");
+    let script =
+        std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("../../scripts/nextest-run.py");
     let mut child = Command::new("python3")
         .arg("-I")
         .arg(script)
@@ -49,13 +50,21 @@ fn nextest_json_lines_parse_to_pass_fail_and_time() {
          \x20       PASS [  12.250s] mason-core codec::slow_one\n",
     );
     let r = mason_testing::parse::parse(ParserKind::Regex, &out, &suite()).unwrap();
-    let case = |n: &str| r.cases.iter().find(|c| c.name == n).unwrap_or_else(|| panic!("{n}: {out}"));
+    let case = |n: &str| {
+        r.cases
+            .iter()
+            .find(|c| c.name == n)
+            .unwrap_or_else(|| panic!("{n}: {out}"))
+    };
     assert_eq!(case("suites::a::passes").status, Status::Pass);
     assert_eq!(case("suites::a::passes").ms, Some(12));
     assert!(matches!(case("landing::goes_red").status, Status::Fail(_)));
     assert_eq!(case("landing::goes_red").ms, Some(1500));
     assert_eq!(case("codec::slow_one").ms, Some(12250));
-    assert!(out.contains("stdout of the failing test"), "other lines pass through: {out}");
+    assert!(
+        out.contains("stdout of the failing test"),
+        "other lines pass through: {out}"
+    );
 }
 
 #[test]
@@ -68,10 +77,20 @@ fn a_test_killed_by_terminate_after_is_a_timeout_not_a_hang() {
     );
     // The test has a result, so the run is not one that was killed with it still running.
     assert!(still_running(&out).is_empty(), "{out}");
-    assert!(out.contains("test-shard: timed out: hang::forever"), "{out}");
+    assert!(
+        out.contains("test-shard: timed out: hang::forever"),
+        "{out}"
+    );
     let r = mason_testing::parse::parse(ParserKind::Regex, &out, &suite()).unwrap();
-    let hung = r.cases.iter().find(|c| c.name == "hang::forever").expect(&out);
-    assert!(matches!(hung.status, Status::Fail(_)), "a killed test is red: {out}");
+    let hung = r
+        .cases
+        .iter()
+        .find(|c| c.name == "hang::forever")
+        .expect(&out);
+    assert!(
+        matches!(hung.status, Status::Fail(_)),
+        "a killed test is red: {out}"
+    );
     assert_eq!(hung.ms, Some(300010));
     // The same test with no result line is what a killed *run* leaves behind.
     let cut = convert("        SLOW [>  60.000s] mason-daemon::it hang::forever\n");
@@ -92,12 +111,26 @@ fn pass_on_retry_is_recorded_flaky() {
     assert_eq!(passed, vec!["suites::x::flaky".to_string()], "{out}");
     assert!(failed.is_empty(), "{out}");
     let r = mason_testing::parse::parse(ParserKind::Regex, &out, &suite()).unwrap();
-    let status = |n: &str| r.cases.iter().find(|c| c.name == n).expect(&out).status.clone();
+    let status = |n: &str| {
+        r.cases
+            .iter()
+            .find(|c| c.name == n)
+            .expect(&out)
+            .status
+            .clone()
+    };
     assert!(matches!(status("suites::x::flaky"), Status::Fail(_)));
     assert_eq!(status("suites::x::steady"), Status::Pass);
     // Both attempts failing is red, and carries no mark.
-    assert!(matches!(status("suites::x::broken"), Status::Fail(_)), "{out}");
-    assert_eq!(out.matches("suites::x::broken ... FAILED").count(), 1, "{out}");
+    assert!(
+        matches!(status("suites::x::broken"), Status::Fail(_)),
+        "{out}"
+    );
+    assert_eq!(
+        out.matches("suites::x::broken ... FAILED").count(),
+        1,
+        "{out}"
+    );
 }
 
 /// The lines cargo-nextest 0.9.100 printed for a probe crate on a Mac: after `TRY n` a timeout is
@@ -123,7 +156,14 @@ TRY 2 TRMNTG [>  4.000s] nxprobe tests::hangs
 fn a_test_that_hangs_or_aborts_on_every_attempt_is_a_named_red() {
     let out = convert(REAL_RETRIES);
     let r = mason_testing::parse::parse(ParserKind::Regex, &out, &suite()).unwrap();
-    let status = |n: &str| r.cases.iter().find(|c| c.name == n).expect(&out).status.clone();
+    let status = |n: &str| {
+        r.cases
+            .iter()
+            .find(|c| c.name == n)
+            .expect(&out)
+            .status
+            .clone()
+    };
     assert!(matches!(status("tests::aborts"), Status::Fail(_)), "{out}");
     assert!(matches!(status("tests::hangs"), Status::Fail(_)), "{out}");
     assert_eq!(status("tests::leaks"), Status::Pass, "{out}");
@@ -132,7 +172,10 @@ fn a_test_that_hangs_or_aborts_on_every_attempt_is_a_named_red() {
     assert!(out.contains("test-shard: timed out: tests::hangs"), "{out}");
     assert!(still_running(&out).is_empty(), "{out}");
     // Reported as soon as the last attempt ends, so a run cut before its summary still names it.
-    assert!(out.find("tests::hangs ... FAILED") < out.find("Summary ["), "{out}");
+    assert!(
+        out.find("tests::hangs ... FAILED") < out.find("Summary ["),
+        "{out}"
+    );
 }
 
 #[test]
@@ -166,7 +209,10 @@ fn every_status_that_is_not_a_pass_is_red() {
         "TRY 2 NEWWORD",
     ] {
         let out = convert(&format!("{kind:>12} [   0.100s] mason-daemon::it a::b\n"));
-        assert!(out.contains("test a::b ... FAILED <0.100s>"), "{kind}: {out}");
+        assert!(
+            out.contains("test a::b ... FAILED <0.100s>"),
+            "{kind}: {out}"
+        );
     }
 }
 
@@ -176,6 +222,12 @@ fn a_red_keeps_its_name_when_another_binary_passed_a_test_of_that_name() {
         "        PASS [   0.010s] mason-core tests::round_trip\n\
          \x20       FAIL [   0.020s] mason-store tests::round_trip\n",
     );
-    assert!(out.contains("test tests::round_trip ... ok <0.010s>"), "{out}");
-    assert!(out.contains("test tests::round_trip ... FAILED <0.020s>"), "{out}");
+    assert!(
+        out.contains("test tests::round_trip ... ok <0.010s>"),
+        "{out}"
+    );
+    assert!(
+        out.contains("test tests::round_trip ... FAILED <0.020s>"),
+        "{out}"
+    );
 }

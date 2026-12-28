@@ -1004,8 +1004,9 @@ fn run_session(
         ));
     }
     // The one gate for side sessions (task 2930): a held or paused account defers the refine.
-    let sess = crate::holds::side_session(d, &p.account, Some(t.id.0), crate::holds::SideKind::Refine)
-        .map_err(|why| format!("{DEFERRED}{why}"))?;
+    let sess =
+        crate::holds::side_session(d, &p.account, Some(t.id.0), crate::holds::SideKind::Refine)
+            .map_err(|why| format!("{DEFERRED}{why}"))?;
     let (agent, eff) = crate::jobs::session_agent_for(d, p);
     let mapped = crate::tier_uses::entry(&eff, "refine");
     // The CLI does not read the worktree's instruction file here; the base commit's copy comes
@@ -1167,7 +1168,9 @@ mod tests {
 
     #[test]
     fn a_usage_limit_in_refine_is_a_deferral_not_a_failure() {
-        assert!(defers(&format!("{DEFERRED}the provider is holding the account")));
+        assert!(defers(&format!(
+            "{DEFERRED}the provider is holding the account"
+        )));
         assert!(defers("no slot"));
         assert!(!defers("the session failed: Crash"));
     }

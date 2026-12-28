@@ -63,10 +63,13 @@ fn world(task_text: &str) -> (Scratch, Arc<Daemon>, String) {
     });
     mason_daemon::attention::pause(&d, "", "claims", "test", 3600).unwrap();
     let p = d.project(d.project_id_by_name("scratch").unwrap()).unwrap();
-    let before = git::run(&p.path, &["rev-parse", &format!("{}~1^{{tree}}", p.base_ref())])
-        .unwrap()
-        .trim()
-        .to_string();
+    let before = git::run(
+        &p.path,
+        &["rev-parse", &format!("{}~1^{{tree}}", p.base_ref())],
+    )
+    .unwrap()
+    .trim()
+    .to_string();
     (s, d, before)
 }
 
@@ -120,14 +123,21 @@ fn a_test_red_on_a_tree_without_the_task_does_not_hold_its_debt() {
     let (_s, d, before) = world("hello\n");
     let id = landed_debt(&d, 301, "suite:checks");
     d.store
-        .put_test_reds("scratch", "fam", &before, &names(&["s1022", "s1039"]), now())
+        .put_test_reds(
+            "scratch",
+            "fam",
+            &before,
+            &names(&["s1022", "s1039"]),
+            now(),
+        )
         .unwrap();
     red_at_tip(&d, &["s1022", "s1039"]);
     assert_eq!(suites::settle_debts(&d), 1);
     let r = row(&d, id);
     assert_eq!(r.status, "paid");
     assert!(
-        r.how.starts_with("red before #301 landed: s1022 red at tree"),
+        r.how
+            .starts_with("red before #301 landed: s1022 red at tree"),
         "{}",
         r.how
     );
@@ -143,7 +153,13 @@ fn a_test_first_red_after_the_task_landed_keeps_the_debt_open() {
         .put_test_reds("scratch", "fam", &before, &names(&["s1022"]), now())
         .unwrap();
     d.store
-        .put_test_reds("scratch", "fam", &tree_of(&d, &tip(&d)), &names(&["s2000"]), now())
+        .put_test_reds(
+            "scratch",
+            "fam",
+            &tree_of(&d, &tip(&d)),
+            &names(&["s2000"]),
+            now(),
+        )
         .unwrap();
     red_at_tip(&d, &["s1022", "s2000"]);
     assert_eq!(suites::settle_debts(&d), 0);
@@ -168,13 +184,23 @@ fn a_timeout_suffix_names_the_same_test() {
     let id = landed_debt(&d, 304, "suite:checks");
     // Recorded with the note, failing without it, and the other way round.
     d.store
-        .put_test_reds("scratch", "fam", &before, &names(&["s14 (over 900 s)", "s15"]), now())
+        .put_test_reds(
+            "scratch",
+            "fam",
+            &before,
+            &names(&["s14 (over 900 s)", "s15"]),
+            now(),
+        )
         .unwrap();
     red_at_tip(&d, &["s14", "s15 (over 900 s)"]);
     assert_eq!(suites::settle_debts(&d), 1);
     let r = row(&d, id);
     assert_eq!(r.status, "paid");
-    assert!(r.how.contains("s14 red at tree") && r.how.contains("s15 red at tree"), "{}", r.how);
+    assert!(
+        r.how.contains("s14 red at tree") && r.how.contains("s15 red at tree"),
+        "{}",
+        r.how
+    );
 }
 
 struct Ci {
@@ -229,7 +255,11 @@ fn a_ci_run_red_only_on_scripts_red_before_the_task_settles_its_step_debt() {
     };
     // A red run is never recorded as a green.
     assert_eq!(suites::record_ci_greens(&d, pid, &ci), 0);
-    assert!(d.store.suite_green_bases("scratch", "checks").unwrap().is_empty());
+    assert!(d
+        .store
+        .suite_green_bases("scratch", "checks")
+        .unwrap()
+        .is_empty());
     assert_eq!(suites::settle_debts(&d), 1);
     let r = row(&d, id);
     assert_eq!(r.status, "paid");
@@ -279,7 +309,12 @@ fn the_red_streak_counts_repay_runs_that_fail_on_the_same_names() {
         &d,
         "scratch",
         "checks",
-        &names(&["s1022", "s14 (over 901 s)", "s1039", "s12 (not run: out of time; 5 s left)"]),
+        &names(&[
+            "s1022",
+            "s14 (over 901 s)",
+            "s1039",
+            "s12 (not run: out of time; 5 s left)",
+        ]),
     );
     assert_eq!(row(&d, id).red_streak, 2);
     assert_eq!(row(&d, id).red_tests, "s1022\ns1039\ns14");

@@ -1076,30 +1076,25 @@ pub fn parse_nodes(text: &str) -> Result<NodesCfg, String> {
             .as_table_like()
             .ok_or("daemon.toml: `order` must be a table: [order]")?;
         if let Some(v) = t.get("node_prefer_pct") {
-            cfg.node_prefer_pct = v
-                .as_integer()
-                .filter(|n| (0..=1000).contains(n))
-                .ok_or("daemon.toml: order.node_prefer_pct must be a whole number from 0 to 1000")?
-                as u32;
+            cfg.node_prefer_pct =
+                v.as_integer().filter(|n| (0..=1000).contains(n)).ok_or(
+                    "daemon.toml: order.node_prefer_pct must be a whole number from 0 to 1000",
+                )? as u32;
         }
         for (key, slot) in [
             ("landing_lookahead_s", &mut cfg.landing_lookahead_s),
             ("release_lookahead_s", &mut cfg.release_lookahead_s),
         ] {
             if let Some(v) = t.get(key) {
-                *slot = v
-                    .as_integer()
-                    .filter(|n| *n >= 0)
-                    .ok_or_else(|| format!("daemon.toml: order.{key} must be a whole number of seconds"))?
-                    as u64;
+                *slot = v.as_integer().filter(|n| *n >= 0).ok_or_else(|| {
+                    format!("daemon.toml: order.{key} must be a whole number of seconds")
+                })? as u64;
             }
         }
         if let Some(v) = t.get("reserve_max_units") {
-            cfg.reserve_max_units = v
-                .as_integer()
-                .filter(|n| (0..=1000).contains(n))
-                .ok_or("daemon.toml: order.reserve_max_units must be a whole number from 0 to 1000")?
-                as u32;
+            cfg.reserve_max_units = v.as_integer().filter(|n| (0..=1000).contains(n)).ok_or(
+                "daemon.toml: order.reserve_max_units must be a whole number from 0 to 1000",
+            )? as u32;
         }
     }
     let Some(item) = doc.get("nodes") else {
@@ -1384,7 +1379,9 @@ pub fn parse_debts(text: &str) -> Result<(Option<u64>, Option<usize>), String> {
         let n = v.as_integer().and_then(|n| u64::try_from(n).ok());
         match k {
             "repay_after_h" => {
-                after = Some(n.ok_or("daemon.toml: debts.repay_after_h must be a whole number of hours")?)
+                after = Some(
+                    n.ok_or("daemon.toml: debts.repay_after_h must be a whole number of hours")?,
+                )
             }
             "max_repay_tasks" => {
                 max = Some(
@@ -2299,7 +2296,9 @@ pub fn parse_test_groups(
                     for x in a.iter() {
                         g.steps
                             .push(x.as_str().and_then(Step::parse).ok_or_else(|| {
-                                format!("{at}.steps holds develop, testing, landing and nightly only")
+                                format!(
+                                    "{at}.steps holds develop, testing, landing and nightly only"
+                                )
                             })?);
                     }
                 }
@@ -2318,9 +2317,7 @@ pub fn parse_test_groups(
         }
         out.push(g);
     }
-    Groups::new(out)
-        .map(Some)
-        .map_err(|e| format!("{id}: {e}"))
+    Groups::new(out).map(Some).map_err(|e| format!("{id}: {e}"))
 }
 
 #[derive(Clone, Debug)]
@@ -2619,11 +2616,7 @@ fn agent_defaults() -> AgentDefaults {
         .unwrap_or_default()
 }
 
-fn provider_list(
-    ctx: &str,
-    key: &str,
-    v: &toml_edit::Item,
-) -> Result<Vec<Provider>, String> {
+fn provider_list(ctx: &str, key: &str, v: &toml_edit::Item) -> Result<Vec<Provider>, String> {
     let list = v.as_array().ok_or_else(|| {
         format!(
             "{ctx}`{key}` is a list of adapters: {}",
@@ -2788,7 +2781,10 @@ fn parse_agents(
             "{id}: `agents` is empty; list at least one adapter"
         ));
     }
-    if let Some(p) = own_deny.as_ref().and_then(|d| agents.iter().find(|a| d.contains(a))) {
+    if let Some(p) = own_deny
+        .as_ref()
+        .and_then(|d| agents.iter().find(|a| d.contains(a)))
+    {
         return Err(format!(
             "{id}: `agents` and `agents_deny` both list {}",
             p.name()
@@ -4782,8 +4778,7 @@ pub fn load_projects(config_dir: &Path) -> Result<Vec<ProjectCfg>, Vec<String>> 
                     match crate::providers::resolve_project_account(&accounts, &a) {
                         Ok(n) => {
                             c.account = n;
-                            c.skipped_adapters =
-                                crate::providers::skipped_adapters(&accounts, &a);
+                            c.skipped_adapters = crate::providers::skipped_adapters(&accounts, &a);
                             out.push(c);
                         }
                         Err(e) => errs.push(format!("{}: {e}", c.id)),
@@ -4825,8 +4820,14 @@ pub fn load_store_dir(config_dir: &std::path::Path) -> Result<Option<PathBuf>, S
 mod tests {
     #[test]
     fn parse_debts_reads_pay_settle_and_repay() {
-        assert_eq!(parse_debt_pay("[debts]\npay = \"settle\"\n"), Ok(DebtPay::Settle));
-        assert_eq!(parse_debt_pay("[debts]\npay = \"repay\"\n"), Ok(DebtPay::Repay));
+        assert_eq!(
+            parse_debt_pay("[debts]\npay = \"settle\"\n"),
+            Ok(DebtPay::Settle)
+        );
+        assert_eq!(
+            parse_debt_pay("[debts]\npay = \"repay\"\n"),
+            Ok(DebtPay::Repay)
+        );
         assert!(parse_debts("[debts]\npay = \"repay\"\n").is_ok());
     }
 
@@ -4840,7 +4841,10 @@ mod tests {
     #[test]
     fn parse_debts_defaults_pay_to_settle() {
         assert_eq!(parse_debt_pay(""), Ok(DebtPay::Settle));
-        assert_eq!(parse_debt_pay("[debts]\nscale_at = 5\n"), Ok(DebtPay::Settle));
+        assert_eq!(
+            parse_debt_pay("[debts]\nscale_at = 5\n"),
+            Ok(DebtPay::Settle)
+        );
     }
 
     #[test]
@@ -4850,8 +4854,14 @@ mod tests {
             "[debts]\nmin_share_day = 0.2\nmin_share_night = 1\nmax_share = 1.0\nnight = \"22:30-05:15\"\nscale_at = 50\nbusy_floor = 0.25\nretry_backoff_h = 2\nrepay_after_h = 1\n",
         )
         .unwrap();
-        assert_eq!((b.min_share_day, b.min_share_night, b.max_share), (0.2, 1.0, 1.0));
-        assert_eq!((b.night_start_min, b.night_end_min), (22 * 60 + 30, 5 * 60 + 15));
+        assert_eq!(
+            (b.min_share_day, b.min_share_night, b.max_share),
+            (0.2, 1.0, 1.0)
+        );
+        assert_eq!(
+            (b.night_start_min, b.night_end_min),
+            (22 * 60 + 30, 5 * 60 + 15)
+        );
         assert_eq!((b.scale_at, b.busy_floor, b.retry_backoff_h), (50, 0.25, 2));
         // The older keys still parse beside the new ones.
         assert!(parse_debts("[debts]\nscale_at = 5\nrepay_after_h = 2\n").is_ok());
@@ -5010,7 +5020,10 @@ mod tests {
         assert_eq!(g.all()[1].on_red, OnRed::Warn);
         for (tables, why) in [
             (fast.to_string(), "has no up_to_s"),
-            (format!("{slow}[test_groups.x]\nsteps = [\"merging\"]\n"), "steps holds"),
+            (
+                format!("{slow}[test_groups.x]\nsteps = [\"merging\"]\n"),
+                "steps holds",
+            ),
             (format!("{slow}speed = 1\n"), "unknown key `speed`"),
             (format!("{slow}up_to_s = \"1\"\n"), "number of seconds"),
             (slow.replace("\"warn\"", "\"yellow\""), "red or warn"),
@@ -5168,7 +5181,10 @@ mod tests {
         )
         .unwrap()
         .agents_report();
-        assert!(report.iter().any(|l| l.starts_with("codex: denied")), "{report:?}");
+        assert!(
+            report.iter().any(|l| l.starts_with("codex: denied")),
+            "{report:?}"
+        );
     }
 
     #[test]
@@ -5214,7 +5230,9 @@ mod tests {
         assert_ne!(a.provider, Provider::Codex);
         // Bad daemon files.
         assert!(parse_agents_defaults("[agents]\ndefault = \"nosuch\"\n").is_err());
-        assert!(parse_agents_defaults("[agents]\ndefault = \"codex\"\ndeny = [\"codex\"]\n").is_err());
+        assert!(
+            parse_agents_defaults("[agents]\ndefault = \"codex\"\ndeny = [\"codex\"]\n").is_err()
+        );
         assert!(parse_agents_defaults("[agents]\nfoo = 1\n").is_err());
         assert_eq!(parse_agents_defaults("").unwrap(), AgentDefaults::default());
     }
@@ -5386,14 +5404,17 @@ mod tests {
                 "attempt_b_account = \"nope\"".to_string(),
                 "not in providers.toml",
             ),
-            ("attempt_b_account = 3".to_string(), "providers.toml account"),
+            (
+                "attempt_b_account = 3".to_string(),
+                "providers.toml account",
+            ),
             (b.to_string(), "codex-without-guard-hook"),
             (format!("{b}agents_deny = [\"codex\"]"), "`agents_deny`"),
-            (format!("{b}agents = [\"claude\"]"), "`agents` does not list"),
             (
-                format!("{ack}{b}accounts = [\"cl\"]"),
-                "not in `accounts`",
+                format!("{b}agents = [\"claude\"]"),
+                "`agents` does not list",
             ),
+            (format!("{ack}{b}accounts = [\"cl\"]"), "not in `accounts`"),
             (
                 "attempt_b_effort = \"enormous\"".to_string(),
                 "`attempt_b_effort`",
@@ -5734,8 +5755,22 @@ mod tests {
         let f = "path=\"/r\"\nbase=\"m\"\ntest=\"t\"\nremote=\"origin\"\n[ci]\nkind=\"github-actions\"\nrepo=\"o/r\"\ntoken=\"env:T\"\n[remote_runs]\nkind=\"github-actions\"\n";
         let read = |extra: &str| parse_project("p", &format!("{f}{extra}"));
         assert!(read("").unwrap().services.remote.unwrap().overflow);
-        assert!(read("overflow=true\n").unwrap().services.remote.unwrap().overflow);
-        assert!(!read("overflow=false\n").unwrap().services.remote.unwrap().overflow);
+        assert!(
+            read("overflow=true\n")
+                .unwrap()
+                .services
+                .remote
+                .unwrap()
+                .overflow
+        );
+        assert!(
+            !read("overflow=false\n")
+                .unwrap()
+                .services
+                .remote
+                .unwrap()
+                .overflow
+        );
         for bad in ["overflow=\"false\"\n", "overflow=0\n"] {
             let e = read(bad).unwrap_err();
             assert!(e.contains("`[remote_runs] overflow`"), "{e}");

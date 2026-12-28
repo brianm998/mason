@@ -127,7 +127,9 @@ pub fn running_holds(hosts: &Path) -> Vec<HostHold> {
 pub fn round_batch(id: &str) -> Option<u64> {
     let (batch, rest) = id.strip_prefix('b')?.split_once('-')?;
     let round = rest.strip_prefix('r')?;
-    round.starts_with(|c: char| c.is_ascii_digit()).then_some(())?;
+    round
+        .starts_with(|c: char| c.is_ascii_digit())
+        .then_some(())?;
     batch.parse().ok()
 }
 

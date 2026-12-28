@@ -151,7 +151,12 @@ fn exit_entry(d: &mason_daemon::Daemon, test: &str) {
 }
 
 fn entries(d: &mason_daemon::Daemon) -> Vec<String> {
-    d.store.ledger().unwrap().into_iter().map(|r| r.test).collect()
+    d.store
+        .ledger()
+        .unwrap()
+        .into_iter()
+        .map(|r| r.test)
+        .collect()
 }
 
 #[test]
@@ -161,7 +166,14 @@ fn an_entry_of_a_script_deleted_from_develop_is_lifted_with_the_reason() {
     exit_entry(&d, "s2");
     // Added by hand, with no project recorded.
     d.store
-        .put_quarantine("exit-scripts", "s3", "brian", now() + 3_600_000, "why", now())
+        .put_quarantine(
+            "exit-scripts",
+            "s3",
+            "brian",
+            now() + 3_600_000,
+            "why",
+            now(),
+        )
         .unwrap();
     crate::debt_moot::delete_script(&s, "main", "s1");
     crate::debt_moot::delete_script(&s, "main", "s3");

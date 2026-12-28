@@ -24,7 +24,8 @@ use std::time::Duration;
 use support::lw::*;
 use support::*;
 
-const GROUPS: &str = "\n[test_groups.fast]\nup_to_s = 1\nsteps = [\"develop\", \"testing\", \"nightly\"]\n\n\
+const GROUPS: &str =
+    "\n[test_groups.fast]\nup_to_s = 1\nsteps = [\"develop\", \"testing\", \"nightly\"]\n\n\
     [test_groups.slow]\nsteps = [\"develop\", \"testing\", \"nightly\"]\non_red = \"warn\"\n";
 
 /// Red, naming each, for every `red.NAME` file in the tree. A `build.*` file adds a build error
@@ -256,7 +257,10 @@ fn a_scheduled_full_run_red_only_in_a_warn_group_files_nothing_and_the_card_says
     let debt = d.store.debts(Some(9), true).unwrap()[0].id;
     d.store.set_debt_landed(debt, &repo.tip().unwrap()).unwrap();
     let said = suites_as(&d, pid, &ci, &repo, 1_000, &go);
-    assert!(said.contains("warning: long tests failed: t_slow"), "{said}");
+    assert!(
+        said.contains("warning: long tests failed: t_slow"),
+        "{said}"
+    );
     // No task: a red-fix task of any priority would start the red pause.
     let tasks = d.world().unwrap().tasks.len();
     assert_eq!(tasks, 0, "{said}");
@@ -334,7 +338,10 @@ fn a_ci_full_run_red_only_in_a_warn_group_files_nothing() {
         assert_eq!(tasks == 0, warned, "{failed:?}");
         // The warned test is said on the run either way; only the ordinary one is filed.
         let note = &rows[0].note;
-        assert!(note.contains("warning: long tests failed: t_slow"), "{note}");
+        assert!(
+            note.contains("warning: long tests failed: t_slow"),
+            "{note}"
+        );
     }
 }
 
@@ -450,8 +457,11 @@ fn a_new_test_of_a_skipped_task_that_only_warns_lands_unless_the_task_was_to_fix
         let w = world_new_tests("window = \"5s\"\nmax_size = 1\n");
         let file = w.s.config_dir.join("projects/scratch.toml");
         let toml = std::fs::read_to_string(&file).unwrap();
-        std::fs::write(&file, toml.replace("\n[agent_env]", &format!("{GROUPS}\n[agent_env]")))
-            .unwrap();
+        std::fs::write(
+            &file,
+            toml.replace("\n[agent_env]", &format!("{GROUPS}\n[agent_env]")),
+        )
+        .unwrap();
         w.d.reload_registration("scratch").unwrap();
         let now = mason_daemon::daemon::now_ms();
         let slow = [("m::adds_bad".to_string(), 60_000)];
@@ -540,7 +550,11 @@ fn a_github_full_run_warns_for_every_operating_system_and_only_when_all_of_it_wa
         .to_string();
     for (what, last, warned) in [
         ("warn only", whole(&["t_slow"]), true),
-        ("one ordinary failure beside it", whole(&["t_slow", "t_fast"]), false),
+        (
+            "one ordinary failure beside it",
+            whole(&["t_slow", "t_fast"]),
+            false,
+        ),
         ("a cut log", cut, false),
     ] {
         let s = Scratch::new("true", happy_script());

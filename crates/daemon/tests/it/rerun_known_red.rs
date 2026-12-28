@@ -56,7 +56,10 @@ fn runner(log: &Path, err: &str) -> (String, String) {
     let body = format!(
         "echo '1..2'\necho 'ok 1 - other::stable'\necho 'not ok 2 - {KNOWN}'\necho '---- {KNOWN} stdout ----'\necho '{err}'\nexit 1\n"
     );
-    let first = format!("#!/bin/sh\necho \"first $PWD\" >> '{}'\n{body}", log.display());
+    let first = format!(
+        "#!/bin/sh\necho \"first $PWD\" >> '{}'\n{body}",
+        log.display()
+    );
     let rerun = format!(
         "#!/bin/sh\necho \"rerun $* in $PWD\" >> '{}'\n{body}",
         log.display()
@@ -77,7 +80,10 @@ fn now() -> u64 {
 
 /// A daemon with one task-step project whose runner fails `known::red` with `err`, and a ledger
 /// holding `held` for it as `(test, first error)`.
-fn task_world(err: &str, held: &[(&str, &str)]) -> (Scratch, Arc<mason_daemon::Daemon>, TaskId, PathBuf) {
+fn task_world(
+    err: &str,
+    held: &[(&str, &str)],
+) -> (Scratch, Arc<mason_daemon::Daemon>, TaskId, PathBuf) {
     task_world_with(err, held, &[])
 }
 
@@ -155,8 +161,14 @@ fn a_task_failure_the_ledger_holds_is_not_rerun_and_runs_nothing_at_the_base() {
     assert_eq!(calls(&log, "first"), 1, "the step ran once");
     assert_eq!(calls(&log, "rerun"), 0, "no rerun and no base run");
     let (_, note) = d.store.closing(t.0).unwrap().expect("a closing note");
-    assert!(note.contains("known-red ledger"), "the note says why: {note}");
-    assert!(note.contains("fix task #4242"), "the note names the fix: {note}");
+    assert!(
+        note.contains("known-red ledger"),
+        "the note says why: {note}"
+    );
+    assert!(
+        note.contains("fix task #4242"),
+        "the note names the fix: {note}"
+    );
 }
 
 #[test]
@@ -166,7 +178,10 @@ fn a_task_failure_with_a_different_first_error_than_the_ledger_is_rerun() {
     assert_eq!(calls(&log, "first"), 1);
     // The ledger did not excuse it: nothing says so.
     let notes = format!("{:?}", d.store.read_since(0, 100_000).unwrap());
-    assert!(!notes.contains("Excused by the known-red ledger"), "{notes}");
+    assert!(
+        !notes.contains("Excused by the known-red ledger"),
+        "{notes}"
+    );
     let _ = t;
 }
 
@@ -176,7 +191,10 @@ fn a_failure_not_in_the_ledger_is_rerun_as_before() {
     wait_for("the rerun", 180, || calls(&log, "rerun") > 0);
     assert_eq!(calls(&log, "first"), 1);
     let notes = format!("{:?}", d.store.read_since(0, 100_000).unwrap());
-    assert!(!notes.contains("Excused by the known-red ledger"), "{notes}");
+    assert!(
+        !notes.contains("Excused by the known-red ledger"),
+        "{notes}"
+    );
 }
 
 #[test]
@@ -194,7 +212,13 @@ fn a_fix_tasks_own_ledger_red_is_rerun_and_not_excused() {
                 .iter()
                 .any(|e| matches!(&e.event.kind, EventKind::SentBack { task, .. } if *task == t))
         },
-        || format!("{}\ncalls:\n{}", describe_task(&d, t), std::fs::read_to_string(&log).unwrap_or_default()),
+        || {
+            format!(
+                "{}\ncalls:\n{}",
+                describe_task(&d, t),
+                std::fs::read_to_string(&log).unwrap_or_default()
+            )
+        },
     );
     assert_ne!(state_of(&d, t), State::Landed);
     if let Some((_, note)) = d.store.closing(t.0).unwrap() {
@@ -205,7 +229,8 @@ fn a_fix_tasks_own_ledger_red_is_rerun_and_not_excused() {
 #[test]
 fn another_tasks_ledger_red_is_still_excused_in_a_fix_task() {
     // `mine::red` is this task's own fix; `known::red`, which fails, is another task's.
-    let (_s, d, t, log) = task_world_with(ERR, &[(KNOWN, ERR), ("mine::red", ERR)], &[("mine::red")]);
+    let (_s, d, t, log) =
+        task_world_with(ERR, &[(KNOWN, ERR), ("mine::red", ERR)], &[("mine::red")]);
     wait_state(&d, t, State::Landed, 180);
     assert_eq!(calls(&log, "rerun"), 0, "no rerun and no base run");
     let (_, note) = d.store.closing(t.0).unwrap().expect("a closing note");
@@ -224,7 +249,10 @@ fn a_landing_failure_the_ledger_holds_is_not_rerun() {
          bad=0; i=0\nfor n in $names; do\n  i=$((i + 1)); echo \"not ok $i - $n\"; echo \"---- $n stdout ----\"; echo '{ERR}'; bad=1\ndone\n\
          if [ $bad -eq 0 ]; then echo 'ok 1 - fine'; echo '1..1'; exit 0; fi\necho \"1..$i\"\nexit 1\n"
     );
-    let checks = format!("#!/bin/sh\nshift\necho \"first\" >> '{}'\n{body}", log.display());
+    let checks = format!(
+        "#!/bin/sh\nshift\necho \"first\" >> '{}'\n{body}",
+        log.display()
+    );
     let rerun = format!(
         "#!/bin/sh\necho \"rerun $*\" >> '{}'\nexec sh checks.sh integration\n",
         log.display()
