@@ -475,6 +475,42 @@ fn a_failure_with_no_fix_task_that_fails_again_stays_red_with_a_fix_filed() {
     assert!(c.line.ends_with("1 of 1 failures left"), "{}", c.line);
 }
 
+/// A cargo test that failed in the job of the exit scripts, as one a failed script ran does.
+const IN_EXIT_JOB: &str = r#"[{"workflow":"CI","job":"exit-scripts (ubuntu-latest, 4)",
+    "group":"exit-scripts","signatures":["a::b"]}]"#;
+const CARGO: &str = "#!/bin/sh\necho cargo >> \"$(cat runs.path)\"\necho \"1..1\"\necho \"ok 1 - a::b\"\n";
+const EXIT_RUNNER: &str =
+    "#!/bin/sh\necho exit >> \"$(cat runs.path)\"\necho \"1..1\"\necho \"ok 1 - s1\"\n";
+
+#[test]
+fn a_cargo_test_that_failed_in_an_exit_script_job_is_rerun_by_the_cargo_suite() {
+    let definition = format!(
+        "{}\n[suite.cargo-workspace]\ncommand = \"sh cargo.sh\"\nparser = \"tap\"\nmin_tests = 1\n\
+         level = \"unit\"\n\n[suite.exit-scripts]\nci_jobs = [\"exit-scripts (ubuntu-latest, *)\"]\n\
+         command = \"sh run-changed-exit-scripts.sh\"\nparser = \"tap\"\nmin_tests = 1\nlevel = \"unit\"\n",
+        def()
+    );
+    let dir = tempfile::tempdir().unwrap();
+    let runs = dir.path().join("runs");
+    let t = world_red_files(
+        IN_EXIT_JOB,
+        &[
+            (".mason/mason.toml", &definition),
+            ("cargo.sh", CARGO),
+            ("run-changed-exit-scripts.sh", EXIT_RUNNER),
+            ("runs.path", runs.to_str().unwrap()),
+        ],
+    );
+    t.land("one.txt");
+    wait_for("the rerun to settle the run", 240, || {
+        let c = t.card();
+        let ran = std::fs::read_to_string(&runs).unwrap_or_default();
+        assert!(!ran.contains("exit"), "the exit runner ran: {ran:?}");
+        c.full_state == "settled"
+    });
+    assert_eq!(std::fs::read_to_string(&runs).unwrap(), "cargo\n");
+}
+
 /// File the fix of `a::b` from the full run and wait for it to land.
 fn land_fix(t: &T) -> TaskId {
     let fix = t.w.task_with("a::b fails", &[("x/fix.txt", "1")], |w, id| {
