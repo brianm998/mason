@@ -1148,6 +1148,41 @@ pub fn is_ancestor(cwd: &Path, ancestor: &str, of: &str) -> bool {
     ok(cwd, &["merge-base", "--is-ancestor", ancestor, of])
 }
 
+/// Is `landed` the commit `verified` with nothing but the base folded into it, once or more
+/// (task 4328)? Every step of its first-parent line back to `verified` must be a merge whose
+/// other side does not hold `verified`, with the tree a plain merge of its two parents makes,
+/// so nothing was resolved or edited on the way. `false` when git cannot say.
+#[track_caller]
+pub fn only_base_folded_in(repo: &Path, verified: &str, landed: &str) -> bool {
+    let range = format!("{verified}..{landed}");
+    let Ok(line) = run(repo, &["rev-list", "--first-parent", "--parents", &range]) else {
+        return false;
+    };
+    let mut at = landed;
+    for step in line.lines() {
+        let mut ids = step.split_whitespace();
+        let (Some(commit), Some(first), Some(base), None) =
+            (ids.next(), ids.next(), ids.next(), ids.next())
+        else {
+            return false;
+        };
+        if commit != at || is_ancestor(repo, verified, base) {
+            return false;
+        }
+        let tree = run(
+            repo,
+            &["rev-parse", "--verify", &format!("{commit}^{{tree}}")],
+        );
+        let plain = run(repo, &["merge-tree", "--write-tree", first, base]);
+        match (tree, plain) {
+            (Ok(t), Ok(p)) if t.trim() == p.trim() => {}
+            _ => return false,
+        }
+        at = first;
+    }
+    at == verified && verified != landed
+}
+
 #[track_caller]
 pub fn branch_exists(cwd: &Path, branch: &str) -> bool {
     ok(

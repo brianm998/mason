@@ -479,6 +479,8 @@ struct Watched {
     test: String,
     since: Instant,
     pids: Vec<u32>,
+    /// The data directories of those daemons, whose step hosts a hang is explained by.
+    dirs: Vec<PathBuf>,
     killed: bool,
     /// What the test is waiting for right now (see [`waiting`]).
     waiting: Option<String>,
@@ -528,6 +530,7 @@ fn watch_new() -> u64 {
         test: thread_name(),
         since: Instant::now(),
         pids: vec![],
+        dirs: vec![],
         killed: false,
         waiting: None,
         said_slow: false,
@@ -542,6 +545,50 @@ pub fn note_child(pid: u32) {
     for w in watched().iter_mut().filter(|w| w.test == me) {
         w.pids.push(pid);
     }
+}
+
+/// Record that the current test thread's daemons keep their step hosts under `data_dir`.
+pub fn note_dir(data_dir: &Path) {
+    let me = thread_name();
+    for w in watched().iter_mut().filter(|w| w.test == me) {
+        if !w.dirs.iter().any(|d| d == data_dir) {
+            w.dirs.push(data_dir.to_path_buf());
+        }
+    }
+}
+
+/// One line for each step host under `data_dir`: whether its command still runs, how long ago
+/// it last beat, and the last request to stop it.
+pub fn host_lines(data_dir: &Path) -> Vec<String> {
+    use mason_step_host::registry::{now_ms, status_of, HostState};
+    let mut dirs: Vec<PathBuf> = std::fs::read_dir(data_dir.join("h"))
+        .into_iter()
+        .flatten()
+        .flatten()
+        .map(|e| e.path())
+        .collect();
+    dirs.sort();
+    dirs.iter()
+        .filter_map(|d| {
+            let s = status_of(d).ok()?;
+            let state = match &s.state {
+                HostState::Running => "running".to_string(),
+                HostState::Exited(e) => format!("exited code {} signal {}", e.code, e.signal),
+                HostState::Lost => "lost (no exit record)".to_string(),
+            };
+            let beat = s.last_heartbeat_ms.map_or("no heartbeat".to_string(), |b| {
+                format!("heartbeat {} s ago", now_ms().saturating_sub(b) / 1000)
+            });
+            let stop = std::fs::read_to_string(d.join("stops"))
+                .ok()
+                .and_then(|t| t.lines().last().map(str::to_string))
+                .map_or("no stop sent".to_string(), |l| format!("last stop: {l}"));
+            Some(format!(
+                "host {} (child {}): {state}, {beat}, {stop}",
+                s.info.id, s.info.child_pid
+            ))
+        })
+        .collect()
 }
 
 /// The daemon `pid` is gone (stopped or dropped): the watchdog must not signal it any more.
@@ -613,22 +660,39 @@ fn report_slow(after: Duration) {
 
 /// Kill the daemons (and their process groups) of every test that has held a world for longer
 /// than `max`, so its own waits fail quickly and its slot is released. Says so once per test
-/// on stderr: `mason-world-hung <held_ms> <test> killed after <s> s`. Returns how many tests
+/// on stderr: `mason-world-hung <held_ms> <test> killed after <s> s`, followed by
+/// `mason-world-hung-detail <test> <text>` lines ([`Hung::details`]). Returns how many tests
 /// it killed. A holder with no daemon recorded has nothing to kill and is left alone.
 pub fn kill_hung(max: Duration) -> usize {
     use std::io::Write;
     let hung = kill_hung_quietly(max);
     let mut err = std::io::stderr();
-    for (held, test) in &hung {
-        let _ = writeln!(err, "{}", hung_line(held.as_millis(), test, held.as_secs()));
+    for h in &hung {
+        let _ = writeln!(
+            err,
+            "{}",
+            hung_line(h.held.as_millis(), &h.test, h.held.as_secs())
+        );
+        for d in &h.details {
+            let _ = writeln!(err, "mason-world-hung-detail {} {d}", h.test);
+        }
     }
     hung.len()
 }
 
-/// [`kill_hung`] without the stderr line: each killed test with how long it held its world.
+/// A test the watchdog killed.
+pub struct Hung {
+    pub held: Duration,
+    pub test: String,
+    /// What it was waiting for, its step hosts as they were before the kill, and how the
+    /// kill of its daemons went.
+    pub details: Vec<String>,
+}
+
+/// [`kill_hung`] without the stderr lines: each killed test.
 /// For a test of the killing itself, run inside the suite: a real `mason-world-hung` line in
 /// the suite's output names a hung test and turns the whole run red.
-pub fn kill_hung_quietly(max: Duration) -> Vec<(Duration, String)> {
+pub fn kill_hung_quietly(max: Duration) -> Vec<Hung> {
     use nix::sys::signal::{kill, killpg, Signal};
     use nix::unistd::Pid;
     let mut hung = vec![];
@@ -638,12 +702,25 @@ pub fn kill_hung_quietly(max: Duration) -> Vec<(Duration, String)> {
             continue;
         }
         w.killed = true;
+        let mut details = vec![match &w.waiting {
+            Some(what) => format!("waiting for: {what}"),
+            None => "not in a wait".to_string(),
+        }];
+        details.extend(w.dirs.iter().flat_map(|d| host_lines(d)));
         for pid in &w.pids {
-            let pid = Pid::from_raw(*pid as i32);
-            let _ = killpg(pid, Signal::SIGKILL);
-            let _ = kill(pid, Signal::SIGKILL);
+            let id = Pid::from_raw(*pid as i32);
+            let group = killpg(id, Signal::SIGKILL);
+            let one = kill(id, Signal::SIGKILL);
+            details.push(match group.or(one) {
+                Ok(()) => format!("daemon {pid}: SIGKILL sent"),
+                Err(e) => format!("daemon {pid}: SIGKILL not delivered ({e})"),
+            });
         }
-        hung.push((held, w.test.clone()));
+        hung.push(Hung {
+            held,
+            test: w.test.clone(),
+            details,
+        });
     }
     hung
 }

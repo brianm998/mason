@@ -354,7 +354,7 @@ pub(super) fn baseline_noted(
             return Some((failing, names));
         }
     }
-    let (failing, names, executed, _, at) = run_on_base(
+    let (failing, names, executed, _, at, _) = run_on_base(
         who,
         c_repo,
         def,
@@ -1002,6 +1002,22 @@ pub(super) fn ledger_red_tests(
     let held =
         crate::knownred::base_entries(&crate::knownred::known_at_time(&d.store, suite, now_ms));
     ledger_matches(&held, persistent, errors, quarantined)
+}
+
+/// The tests of `ledger_red` whose entry records no error.
+pub(super) fn unrecorded_red(
+    d: &Daemon,
+    suite: &str,
+    ledger_red: &[String],
+    now_ms: u64,
+) -> Vec<String> {
+    let held =
+        crate::knownred::base_entries(&crate::knownred::known_at_time(&d.store, suite, now_ms));
+    ledger_red
+        .iter()
+        .filter(|t| held.iter().any(|(n, e)| n == *t && e.is_empty()))
+        .cloned()
+        .collect()
 }
 
 /// The pure part of [`ledger_red_tests`]: `held` is `(test, recorded error)`.

@@ -34,7 +34,9 @@ pub trait Judge: Send + Sync {
     fn ci_reading(&self, sha: &str) -> Result<CiReading, String> {
         self.ci(sha).map(CiReading::plain)
     }
-    /// The first secret the train lists that is missing, as text (`secrets::gate`).
+    /// Ask the owner for the train's missing secrets (#4332). The default does nothing.
+    fn ask_for_secrets(&self, _train: &Train) {}
+    /// The secrets the train lists that refuse a build, as text (#4332).
     fn secret_missing(&self, train: &Train) -> Result<Option<String>, String>;
     /// The project's registration file.
     fn registration_file(&self) -> Option<String> {
@@ -403,6 +405,10 @@ impl Host for GitHost {
 
     fn ci_reading(&self, sha: &str) -> Result<CiReading, String> {
         self.judge.ci_reading(sha)
+    }
+
+    fn ask_for_secrets(&self, train: &Train) {
+        self.judge.ask_for_secrets(train)
     }
 
     fn secret_missing(&self, train: &Train) -> Result<Option<String>, String> {
