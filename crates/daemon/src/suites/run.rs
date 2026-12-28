@@ -1221,9 +1221,25 @@ fn run_hosted_resuming_unchecked(
                 }
                 // `covered`: a landing batch holds this machine's slots for this very run, so
                 // it does not ask again (s911, decision 0904).
-                _ => crate::remote::fallback_lease_unless_covered(
-                    d, project, task, &uses, &label, covered,
+                (_, true) => crate::remote::fallback_lease_unless_covered(
+                    d, project, task, &uses, &label, true,
                 )?,
+                // The wait ends with the run: a step restarted or skipped while it queued here
+                // asks for nothing any more.
+                _ => match crate::remote::fallback_lease_until(
+                    d,
+                    project,
+                    task,
+                    &uses,
+                    &label,
+                    &|| check() != Stop::No,
+                ) {
+                    Ok(lease) => lease,
+                    Err(e) => match check() {
+                        Stop::No => return Err(e),
+                        stop => return Ok(stopped_here(stop)),
+                    },
+                },
             };
         }
     } else if let (Some((owner, needs)), false) = (&cover.batch, covered) {
@@ -1506,28 +1522,31 @@ pub(super) fn off_machine_until_placed(
         while began.elapsed() < rest {
             match check() {
                 Stop::No => {}
-                stop => {
-                    return Ok(Ran {
-                        code: -1,
-                        signal: 9,
-                        output: String::new(),
-                        stop,
-                        timed_out: false,
-                        stalled: None,
-                        ran_ms: None,
-                        narrowed: false,
-                        resumed: None,
-                        step: None,
-                        ran_on: None,
-                        host: "local".into(),
-                    })
-                }
+                stop => return Ok(stopped_here(stop)),
             }
             if d.is_shutting_down() {
                 return Err(rm::env_err("the daemon is stopping; run the suite again"));
             }
             std::thread::sleep(Duration::from_millis(200).min(rest));
         }
+    }
+}
+
+/// A run ended by `stop` before anything of it ran.
+fn stopped_here(stop: Stop) -> Ran {
+    Ran {
+        code: -1,
+        signal: 9,
+        output: String::new(),
+        stop,
+        timed_out: false,
+        stalled: None,
+        ran_ms: None,
+        narrowed: false,
+        resumed: None,
+        step: None,
+        ran_on: None,
+        host: "local".into(),
     }
 }
 

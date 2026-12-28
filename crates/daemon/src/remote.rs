@@ -5937,7 +5937,9 @@ impl Grant {
     }
     /// Give the units back: the run is not going to GitHub after all (`fallback = "local"`).
     /// Returns whether it held any. A lease with no runner units, this machine's own slots, is
-    /// kept: the run goes on under it (#1149).
+    /// kept: the run goes on under it (#1149). A lease someone else keeps (the test step's,
+    /// [`Grant::borrowed`]) is theirs still, but its runner units go back through it, or the
+    /// step would hold them for as long as the run waits for and runs on this machine.
     pub fn give_back(&self) -> bool {
         let mut g = self.lock();
         if g.owned
@@ -5946,10 +5948,22 @@ impl Grant {
         {
             return false;
         }
-        let held = g.owned.take();
-        g.giver = None;
+        if g.owned.take().is_some() {
+            g.giver = None;
+            g.held.clear();
+            return true;
+        }
+        let lent = g.giver.take().map(|giver| (giver.held(), giver));
         g.held.clear();
-        held.is_some()
+        let Some((units, giver)) = lent.filter(|(units, _)| !units.is_empty()) else {
+            return false;
+        };
+        giver.shrink(&units);
+        g.shrunk = true;
+        if let Some((dir, id)) = &g.hold {
+            set_hold_units(dir, id, &g.held);
+        }
+        true
     }
     /// What of `uses` the grant's own lease does not hold: all of it when it owns none.
     pub fn shortfall(
