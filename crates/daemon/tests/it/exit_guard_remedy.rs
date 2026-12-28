@@ -73,7 +73,10 @@ fn a_script_that_keeps_the_run_token_or_waits_without_a_limit_fails_the_guard() 
     let start = "\"$bin/masond\" --data-dir \"$root/d\" &\n";
     let (ok, err) = guard_on(start);
     assert!(!ok);
-    assert!(err.contains("s1-real.sh:3:") && err.contains("MASON_RUN_TOKEN"), "{err}");
+    assert!(
+        err.contains("s1-real.sh:3:") && err.contains("MASON_RUN_TOKEN"),
+        "{err}"
+    );
 
     for drop in [". scripts/lib/e2e.sh", "unset MASON_RUN_TOKEN"] {
         let (ok, err) = guard_on(&format!("{drop}\n{start}"));
@@ -86,10 +89,12 @@ fn a_script_that_keeps_the_run_token_or_waits_without_a_limit_fails_the_guard() 
     ] {
         let (ok, err) = guard_on(&format!("unset MASON_RUN_TOKEN\n{wait}"));
         assert!(!ok, "{wait}");
-        assert!(err.contains("s1-real.sh:4:") && err.contains("daemon_wait"), "{err}");
+        assert!(
+            err.contains("s1-real.sh:4:") && err.contains("daemon_wait"),
+            "{err}"
+        );
     }
-    let (ok, err) = guard_on(
-        "until m status >/dev/null 2>&1; do\n  [ $SECONDS -lt $end ] || exit 1\ndone\n",
-    );
+    let (ok, err) =
+        guard_on("until m status >/dev/null 2>&1; do\n  [ $SECONDS -lt $end ] || exit 1\ndone\n");
     assert!(ok, "{err}");
 }

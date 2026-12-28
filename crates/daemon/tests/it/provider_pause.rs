@@ -84,10 +84,9 @@ fn a_running_session_finishes_while_paused_and_a_timed_pause_ends_by_itself() {
     let s = Scratch::new("test -f hello.txt", happy_script());
     let go = s.script.parent().unwrap().join("go");
     let mut dev = develop_turn();
-    dev.as_array_mut().unwrap().insert(
-        0,
-        json!({"sh": crate::support::gate_loop(&go, "0.05")}),
-    );
+    dev.as_array_mut()
+        .unwrap()
+        .insert(0, json!({"sh": crate::support::gate_loop(&go, "0.05")}));
     std::fs::write(
         &s.script,
         json!({"steps": {"explore": [explore_turn()], "develop": [dev]}}).to_string(),

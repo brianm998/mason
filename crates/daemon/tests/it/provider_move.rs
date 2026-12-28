@@ -106,7 +106,10 @@ fn a_move_is_refused_while_no_other_account_accepts() {
     assert!(moves::request(&d, t.0, Some("a"), false).is_err());
     assert!(moves::request(&d, 9999, None, false).is_err());
     mason_daemon::holds::release(&d, "b", "test").unwrap();
-    assert_eq!(moves::request(&d, t.0, Some("b"), false).as_deref(), Ok("b"));
+    assert_eq!(
+        moves::request(&d, t.0, Some("b"), false).as_deref(),
+        Ok("b")
+    );
     wait_state(&d, t, State::Landed, 90);
 }
 

@@ -58,7 +58,11 @@ fn two_tests_that_flake_alone_are_still_recorded_one_by_one() {
     let tests = vec!["a::x".to_string(), "b::y".to_string()];
     run(&d, 1, tests);
     assert_eq!(d.store.flaky_since(0).unwrap().len(), 2);
-    assert!(d.store.health_since(&[massflake::KIND], 0).unwrap().is_empty());
+    assert!(d
+        .store
+        .health_since(&[massflake::KIND], 0)
+        .unwrap()
+        .is_empty());
 }
 
 #[test]

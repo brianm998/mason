@@ -243,7 +243,10 @@ fn a_test_that_is_red_every_time_is_still_red_with_reruns() {
 
 /// A fake test command: a script that prints libtest lines, counts its runs in `runs`, and
 /// appends the arguments it was given to `args` (one line per run).
-pub(crate) fn libtest_script(s: &Scratch, body: &str) -> (std::path::PathBuf, std::path::PathBuf, String) {
+pub(crate) fn libtest_script(
+    s: &Scratch,
+    body: &str,
+) -> (std::path::PathBuf, std::path::PathBuf, String) {
     let root = s.root.path();
     let (runs, args, script) = (root.join("runs"), root.join("args"), root.join("t.sh"));
     std::fs::write(
@@ -517,7 +520,11 @@ fn tests_that_never_pass_fail_the_task_after_the_round_limit() {
         "echo nope; exit 1",
         json!({"steps": {"explore": [explore_turn()], "develop": [develop_turn(), develop_turn()]}}),
     );
-    s.write_project("scratch", "echo nope; exit 1", "max_test_rounds = 2\ndiagnose = false\n");
+    s.write_project(
+        "scratch",
+        "echo nope; exit 1",
+        "max_test_rounds = 2\ndiagnose = false\n",
+    );
     let d = s.start();
     let t = file_task(&d, "Never green");
     wait_state(&d, t, State::Failed, 90);

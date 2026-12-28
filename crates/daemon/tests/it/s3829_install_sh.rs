@@ -58,7 +58,10 @@ fn run(dir: &Path, extra: &[&str]) -> Output {
         .arg(format!("file://{}", dir.join("rel").display()))
         .arg("--prefix")
         .arg(dir.join("prefix"))
-        .env("PATH", format!("{}:/usr/bin:/bin", dir.join("shim").display()))
+        .env(
+            "PATH",
+            format!("{}:/usr/bin:/bin", dir.join("shim").display()),
+        )
         .env_remove("MASON_MINISIGN_PUBKEY")
         .output()
         .expect("bash runs")

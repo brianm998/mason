@@ -167,8 +167,8 @@ fn run(point: &str, mode: &str) -> Result<(), String> {
         // clean task a crash left on the base before its batch could record it is marked landed
         // from the queue with no batch (#3176), and the line says so instead of `landed [0]`.
         let shown = s.mason_ok(&["landing"]);
-        let clean_landed = shown.contains("landed [0]")
-            || shown.contains("1 marked landed: already on the base");
+        let clean_landed =
+            shown.contains("landed [0]") || shown.contains("1 marked landed: already on the base");
         if shown.contains("batch #") && clean_landed && shown.contains("parked [1]") {
             break;
         }

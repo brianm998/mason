@@ -38,7 +38,10 @@ pub fn known_at_time(store: &Store, suite: &str, now_ms: u64) -> Vec<Known> {
     for r in rows {
         let (base_error, fix) = match r.source.as_str() {
             "owner" | "flaky" => (None, Some(r.reason).filter(|x| !x.trim().is_empty())),
-            "base" => (Some(r.first_error), r.fix_task.map(|n| format!("task #{n}"))),
+            "base" => (
+                Some(r.first_error),
+                r.fix_task.map(|n| format!("task #{n}")),
+            ),
             _ => continue,
         };
         match known.iter_mut().find(|k| k.test == r.test) {
@@ -107,7 +110,10 @@ pub fn add(store: &Store, scope: &str, test: &str, fix: &str) {
             if r.reason != fix {
                 let _ = store.put_quarantine(scope, test, &r.owner, r.expires_at, fix, now);
             }
-        } else if let Some(n) = fix.strip_prefix("task #").and_then(|n| n.parse::<u64>().ok()) {
+        } else if let Some(n) = fix
+            .strip_prefix("task #")
+            .and_then(|n| n.parse::<u64>().ok())
+        {
             let _ = store.ledger_set_fix(scope, test, n);
         }
         return;
@@ -297,15 +303,26 @@ mod tests {
             .unwrap();
         add(&store, "exit-scripts", "s3", "task #14");
         let k = known_for(&store, "exit-scripts");
-        assert!(k.iter().any(|k| k.test == "s3" && k.fix.as_deref() == Some("mine")));
+        assert!(k
+            .iter()
+            .any(|k| k.test == "s3" && k.fix.as_deref() == Some("mine")));
     }
 
     #[test]
     fn the_base_is_known_red_only_for_the_error_the_entry_records() {
-        let held = vec![("t".to_string(), "thread 't' panicked at x.rs:1:1: red".to_string())];
+        let held = vec![(
+            "t".to_string(),
+            "thread 't' panicked at x.rs:1:1: red".to_string(),
+        )];
         let tests = s(&["t"]);
-        let same = vec![("t".to_string(), "thread 't' panicked at x.rs:9:2: red".to_string())];
-        let other = vec![("t".to_string(), "thread 't' panicked at x.rs:1:1: other".to_string())];
+        let same = vec![(
+            "t".to_string(),
+            "thread 't' panicked at x.rs:9:2: red".to_string(),
+        )];
+        let other = vec![(
+            "t".to_string(),
+            "thread 't' panicked at x.rs:1:1: other".to_string(),
+        )];
         assert!(base_red_as_recorded(&held, &tests, &same));
         assert!(!base_red_as_recorded(&held, &tests, &other));
         assert!(!base_red_as_recorded(&held, &tests, &[]));
