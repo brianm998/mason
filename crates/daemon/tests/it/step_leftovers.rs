@@ -45,6 +45,7 @@ fn start_step(root: &Path, id: &str, work: &Path) -> (u32, u32) {
         stdin: None,
         linger: Duration::from_secs(60),
         heartbeat: Duration::from_millis(100),
+        agent: false,
     })
     .unwrap();
     wait_until("the gate loop to start", || pidf.exists());
