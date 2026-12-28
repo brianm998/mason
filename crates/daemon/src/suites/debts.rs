@@ -2798,6 +2798,7 @@ fn pay_inner(
             runners: lease.as_ref().and_then(|l| l.granted_runners()),
             ..Cover::default()
         },
+        local_passes: false,
     };
     let tree_hash = git::run(&wt, &["rev-parse", "HEAD^{tree}"])
         .map(|s| s.trim().to_string())

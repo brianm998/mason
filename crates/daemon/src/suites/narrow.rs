@@ -1407,6 +1407,31 @@ fn develop_passes(
         .collect()
 }
 
+/// The tests the testing step's own runs on this Mac saw pass on this very tree. A name two
+/// source files hold is left out: the pass may be the other one's.
+fn local_step_passes(
+    d: &Daemon,
+    project: &str,
+    def: &Definition,
+    suite: &Suite,
+    wt: &Path,
+    tree: &str,
+) -> Vec<String> {
+    let family = super::family_hash(def, suite);
+    let passed = d
+        .store
+        .credited_all(project, &family, tree, super::LOCAL_STEP_KIND)
+        .unwrap_or_default();
+    if passed.is_empty() {
+        return vec![];
+    }
+    let universe = crate::filtercheck::universe(wt).tests;
+    passed
+        .into_iter()
+        .filter(|n| universe.iter().filter(|k| &k.full == n).count() < 2)
+        .collect()
+}
+
 /// Every test a batch member's testing step passed, or credited, on its green tree `tree`.
 /// `wt` holds that tree. A name seen red on it is not one.
 pub(crate) fn member_passes(
@@ -1426,6 +1451,7 @@ pub(crate) fn member_passes(
         }
     }
     names.extend(develop_passes(d, project, def, suite, wt, tree));
+    names.extend(local_step_passes(d, project, def, suite, wt, tree));
     let family = super::family_hash(def, suite);
     for red in d
         .store
