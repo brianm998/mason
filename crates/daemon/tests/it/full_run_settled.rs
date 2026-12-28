@@ -475,6 +475,80 @@ fn a_failure_with_no_fix_task_that_fails_again_stays_red_with_a_fix_filed() {
     assert!(c.line.ends_with("1 of 1 failures left"), "{}", c.line);
 }
 
+/// A cargo test that failed in the job of the exit scripts, as one a failed script ran does.
+const IN_EXIT_JOB: &str = r#"[{"workflow":"CI","job":"exit-scripts (ubuntu-latest, 4)",
+    "group":"exit-scripts","signatures":["a::b"]}]"#;
+const CARGO: &str = "#!/bin/sh\necho cargo >> \"$(cat runs.path)\"\necho \"1..1\"\necho \"ok 1 - a::b\"\n";
+const EXIT_RUNNER: &str =
+    "#!/bin/sh\necho exit >> \"$(cat runs.path)\"\necho \"1..1\"\necho \"ok 1 - s1\"\n";
+
+#[test]
+fn a_cargo_test_that_failed_in_an_exit_script_job_is_rerun_by_the_cargo_suite() {
+    let definition = format!(
+        "{}\n[suite.cargo-workspace]\ncommand = \"sh cargo.sh\"\nparser = \"tap\"\nmin_tests = 1\n\
+         level = \"unit\"\n\n[suite.exit-scripts]\nci_jobs = [\"exit-scripts (ubuntu-latest, *)\"]\n\
+         command = \"sh run-changed-exit-scripts.sh\"\nparser = \"tap\"\nmin_tests = 1\nlevel = \"unit\"\n",
+        def()
+    );
+    let dir = tempfile::tempdir().unwrap();
+    let runs = dir.path().join("runs");
+    let t = world_red_files(
+        IN_EXIT_JOB,
+        &[
+            (".mason/mason.toml", &definition),
+            ("cargo.sh", CARGO),
+            ("run-changed-exit-scripts.sh", EXIT_RUNNER),
+            ("runs.path", runs.to_str().unwrap()),
+        ],
+    );
+    t.land("one.txt");
+    wait_for("the rerun to settle the run", 240, || {
+        let c = t.card();
+        let ran = std::fs::read_to_string(&runs).unwrap_or_default();
+        assert!(!ran.contains("exit"), "the exit runner ran: {ran:?}");
+        c.full_state == "settled"
+    });
+    assert_eq!(std::fs::read_to_string(&runs).unwrap(), "cargo\n");
+}
+
+/// `alpha` for a rerun that is green and names `a::b` only where the tree holds `name.ab`; each
+/// run adds a line to the file `runs.path` names.
+const NAMES_LATER: &str = r#"#!/bin/sh
+echo run >> "$(cat runs.path)"
+echo "1..1"
+if [ -f name.ab ]; then echo "ok 1 - a::b"; else echo "ok 1 - a::z"; fi
+"#;
+
+#[test]
+fn a_green_rerun_that_does_not_name_the_test_is_made_again() {
+    let dir = tempfile::tempdir().unwrap();
+    let runs = dir.path().join("runs");
+    let t = world_red_files(
+        ONE_TEST,
+        &[
+            ("checks.sh", NAMES_LATER),
+            ("runs.path", runs.to_str().unwrap()),
+        ],
+    );
+    t.land("one.txt");
+    assert_eq!(t.card().state, "red");
+    let ran = || std::fs::read_to_string(&runs).unwrap_or_default();
+    wait_for("the first rerun", 240, || !ran().is_empty());
+    t.land("name.ab");
+    // Each look is minutes after the last, so the try after an unanswered one comes due.
+    wait_for("a second rerun to settle the run", 240, || {
+        if t.card().full_state == "settled" {
+            return true;
+        }
+        let text = t.w.d.store.ci_watch_state("scratch").unwrap().unwrap();
+        let state: serde_json::Value = serde_json::from_str(&text).unwrap();
+        let asked = &state["settled"]["asked"];
+        assert_eq!(*asked, serde_json::json!([]), "answered by a run without it");
+        false
+    });
+    assert_eq!(ran(), "run\nrun\n");
+}
+
 /// File the fix of `a::b` from the full run and wait for it to land.
 fn land_fix(t: &T) -> TaskId {
     let fix = t.w.task_with("a::b fails", &[("x/fix.txt", "1")], |w, id| {
