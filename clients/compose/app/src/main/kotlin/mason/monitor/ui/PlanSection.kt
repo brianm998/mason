@@ -68,11 +68,7 @@ private fun PlanGroup(title: String, open: Boolean, tag: String, content: @Compo
             style = theme.body(FontWeight.SemiBold),
             modifier = Modifier.clickable { expanded = !expanded },
         )
-        if (expanded) Column(
-            verticalArrangement = Arrangement.spacedBy(theme.spacingSmall),
-            modifier = Modifier.padding(start = theme.spacingLarge),
-            content = content,
-        )
+        Disclosure(expanded, theme.spacingSmall, Modifier.padding(start = theme.spacingLarge), content)
     }
 }
 
