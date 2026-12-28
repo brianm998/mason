@@ -203,8 +203,21 @@ pub struct JobFact {
     pub name: String,
     pub state: String,
     pub log: String,
+    /// `log` holds the error lines of the failed step, not the end of the log.
+    pub error_lines: bool,
     pub annotations: String,
     pub url: String,
+}
+
+impl JobFact {
+    /// What `log` holds, as the facts name it.
+    pub fn log_label(&self) -> &'static str {
+        if self.error_lines {
+            "error lines from the failed step"
+        } else {
+            "log tail"
+        }
+    }
 }
 
 /// A job in one of the base branch's runs.
@@ -249,8 +262,18 @@ pub struct CiFacts {
     pub notes: Vec<String>,
 }
 
-fn tail(text: &str, lines: usize) -> String {
-    crate::jobs::tail(text, lines)
+/// The part of a job's log for the facts: the excerpt up to the first `##[error]` line, since a
+/// job that goes on after a failed step ends in passing lines; the tail when it has no such line.
+/// The flag says the excerpt was taken.
+fn job_log(log: &str) -> (String, bool) {
+    if log.contains("##[error]") {
+        (
+            mason_core::ci_watch::error_excerpt(log, JOB_LOG_LINES),
+            true,
+        )
+    } else {
+        (crate::jobs::tail(log, JOB_LOG_LINES), false)
+    }
 }
 
 /// Read the batch's CI runs on `ci_ref` and the base branch's runs of the same workflows.
@@ -288,13 +311,11 @@ pub fn gather_ci(src: &dyn Source, ci_ref: &str, base: &str) -> CiFacts {
                 ann,
             );
             let state = job_state(&j.status, concluded.as_deref());
-            let (log, annotations) = if state == "green" {
-                (String::new(), String::new())
+            let ((log, error_lines), annotations) = if state == "green" {
+                Default::default()
             } else {
                 (
-                    src.log_long(j.id)
-                        .map(|l| tail(&l, JOB_LOG_LINES))
-                        .unwrap_or_default(),
+                    src.log_long(j.id).map(|l| job_log(&l)).unwrap_or_default(),
                     src.annotations(j.id).unwrap_or_default(),
                 )
             };
@@ -303,6 +324,7 @@ pub fn gather_ci(src: &dyn Source, ci_ref: &str, base: &str) -> CiFacts {
                 name: j.name.clone(),
                 state,
                 log,
+                error_lines,
                 annotations,
                 url: r.url.clone(),
             });
@@ -447,7 +469,7 @@ pub fn render(g: &Gathered) -> String {
                     s.push_str(&format!("  annotations: {}\n", j.annotations.trim()));
                 }
                 if !j.log.trim().is_empty() {
-                    s.push_str(&format!("  log tail of {}:\n{}\n", j.name, j.log));
+                    s.push_str(&format!("  {} of {}:\n{}\n", j.log_label(), j.name, j.log));
                 }
             }
             s.push_str("\n# The base branch's runs of the same workflows (newest first)\n");
@@ -794,7 +816,11 @@ fn scope(d: &Daemon) -> String {
     d.cfg.data_dir.display().to_string()
 }
 
-pub(crate) fn with_source<R>(d: &Daemon, pid: ProjectId, f: impl FnOnce(Option<&dyn Source>) -> R) -> R {
+pub(crate) fn with_source<R>(
+    d: &Daemon,
+    pid: ProjectId,
+    f: impl FnOnce(Option<&dyn Source>) -> R,
+) -> R {
     let over = SOURCES
         .lock()
         .unwrap_or_else(|e| e.into_inner())
@@ -1390,7 +1416,11 @@ fn run_slowdown(
         .map(|l| l.findings.clone())
         .unwrap_or_default();
     if let Some(s) = a["slowdown"].as_object_mut() {
-        let also: Vec<Value> = joined.iter().filter(|i| **i != f.id).map(|i| json!(i)).collect();
+        let also: Vec<Value> = joined
+            .iter()
+            .filter(|i| **i != f.id)
+            .map(|i| json!(i))
+            .collect();
         s.insert("also".into(), Value::Array(also));
     }
     record_slowdown(d, f, a, &facts_json);
@@ -1424,19 +1454,12 @@ pub fn record_slowdown(
     }
     let id = d
         .store
-        .add_diagnosis_with_card(
-            task,
-            &verdict,
-            &args,
-            "pending",
-            (now, f.at),
-            move |id| {
-                let dir = diagnoses.join(id.to_string());
-                save_json(&dir, "facts.json", &facts);
-                save_json(&dir, "answer.json", &a);
-                crate::diagnose::build_card(id, task, &card_args).map(|c| c.to_string())
-            },
-        )
+        .add_diagnosis_with_card(task, &verdict, &args, "pending", (now, f.at), move |id| {
+            let dir = diagnoses.join(id.to_string());
+            save_json(&dir, "facts.json", &facts);
+            save_json(&dir, "answer.json", &a);
+            crate::diagnose::build_card(id, task, &card_args).map(|c| c.to_string())
+        })
         .ok()?;
     d.poke();
     Some(id)
@@ -1609,7 +1632,9 @@ pub fn pass_waits(d: &Arc<Daemon>) {
                 retry_after_wait(d, &w, task, blocker, then.as_deref(), None);
             }
             // The task it waits for will not land by itself: the wait ends, and recovery decides.
-            Some(State::Canceled | State::Failed) if cancelled_fix_outcome(d, &w, task, blocker) != WaitEnd::Recover => {
+            Some(State::Canceled | State::Failed)
+                if cancelled_fix_outcome(d, &w, task, blocker) != WaitEnd::Recover =>
+            {
                 let _ = d.store.clear_diagnosis_wait(task);
                 match cancelled_fix_outcome(d, &w, task, blocker) {
                     WaitEnd::MoveTo(fix) => {
@@ -1661,7 +1686,12 @@ enum WaitEnd {
     Recover,
 }
 
-fn cancelled_fix_outcome(d: &Arc<Daemon>, w: &mason_engine::World, task: u64, blocker: u64) -> WaitEnd {
+fn cancelled_fix_outcome(
+    d: &Arc<Daemon>,
+    w: &mason_engine::World,
+    task: u64,
+    blocker: u64,
+) -> WaitEnd {
     let Some(t) = w.tasks.get(&TaskId(task)) else {
         return WaitEnd::Recover;
     };
@@ -1874,7 +1904,10 @@ fn run_cause(
         spec.run_key = Some(sock);
         spec.on_agent_event = Some(rec.hook());
         if n > 0 {
-            rec.push("status", "a second answer was asked for after the challenge");
+            rec.push(
+                "status",
+                "a second answer was asked for after the challenge",
+            );
         }
         let Ok(slot) = crate::jobs::acquire_llm(&c) else {
             contract.shutdown();
@@ -3065,7 +3098,9 @@ mod tests {
         for (round, said) in [(0, "the CI hung"), (1, "the retry hung too")] {
             let w = std::sync::Arc::new(Mutex::new(Writer::new(dir.path())));
             let hook = sink(w.clone(), std::sync::Arc::new(|_| {}));
-            w.lock().unwrap().push("status", &format!("session {round}"));
+            w.lock()
+                .unwrap()
+                .push("status", &format!("session {round}"));
             hook(&AgentEvent::Text(said.into()));
             hook(&AgentEvent::ToolCall {
                 name: "submit_diagnosis".into(),
@@ -3447,6 +3482,7 @@ mod tests {
                     name: "trd (windows-2022)".into(),
                     state: "running".into(),
                     log: "test scan_works ... running".into(),
+                    error_lines: false,
                     annotations: String::new(),
                     url: String::new(),
                 }],
@@ -3464,5 +3500,55 @@ mod tests {
         assert!(text.contains("[same on the base]"));
         assert!(text.contains("test scan_works ... running"));
         assert!(text.contains("(task #1000)"));
+    }
+
+    /// One red job of one run, with this log.
+    struct OneRedJob(String);
+
+    impl Source for OneRedJob {
+        fn runs(&self, _: &str) -> Result<Vec<ActionsRun>, String> {
+            Ok(vec![ActionsRun {
+                id: 1,
+                workflow: "CI".into(),
+                sha: "abc".into(),
+                url: String::new(),
+                created_ms: 0,
+                conclusion: Some("failure".into()),
+                event: "push".into(),
+            }])
+        }
+        fn jobs(&self, _: u64) -> Result<Vec<ActionsJob>, String> {
+            Ok(vec![ActionsJob {
+                id: 2,
+                name: "lint".into(),
+                conclusion: Some("failure".into()),
+                status: "completed".into(),
+            }])
+        }
+        fn log_tail(&self, _: u64) -> Option<String> {
+            Some(self.0.clone())
+        }
+    }
+
+    #[test]
+    fn a_job_that_runs_on_after_a_failure_shows_the_failing_step() {
+        let later: String = (0..200).map(|i| format!("later step {i} ok\n")).collect();
+        let log = format!(
+            "##[group]Run scripts/check-spdx.sh\nmissing SPDX line: a.rs\n\
+             ##[error]Process completed with exit code 1.\n{later}"
+        );
+        let ci = gather_ci(&OneRedJob(log), "develop", "develop");
+        let job = &ci.jobs[0];
+        assert!(job.log.contains("missing SPDX line: a.rs"), "{}", job.log);
+        assert!(job.log.contains("##[error]"), "{}", job.log);
+        assert!(!job.log.contains("later step"), "{}", job.log);
+        assert_eq!(job.log_label(), "error lines from the failed step");
+
+        // With no error line, the end of the log.
+        let ci = gather_ci(&OneRedJob(later), "develop", "develop");
+        let job = &ci.jobs[0];
+        assert!(job.log.ends_with("later step 199 ok"), "{}", job.log);
+        assert_eq!(job.log.lines().count(), JOB_LOG_LINES);
+        assert_eq!(job.log_label(), "log tail");
     }
 }

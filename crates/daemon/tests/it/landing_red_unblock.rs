@@ -176,7 +176,8 @@ fn the_cause_cap_parks_suspects_and_lands_the_rest() {
     assert!(row.landed.is_empty(), "{row:?}");
     let rows = h.w.d.store.batches(Some("scratch"), 20).unwrap();
     assert!(
-        rows.iter().any(|b| b.id != first && b.landed == h.good.0.to_string()),
+        rows.iter()
+            .any(|b| b.id != first && b.landed == h.good.0.to_string()),
         "the rest lands in the next batch: {rows:?}"
     );
     assert!(h.w.on_main("y/good.txt") && !h.w.on_main("x/bad.red"));

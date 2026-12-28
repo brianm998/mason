@@ -23,6 +23,7 @@ import androidx.compose.ui.input.pointer.pointerInput
 import androidx.compose.ui.semantics.onClick
 import androidx.compose.ui.input.pointer.onPointerEvent
 import androidx.compose.ui.unit.IntOffset
+import androidx.compose.ui.unit.LayoutDirection
 import androidx.compose.ui.graphics.CompositingStrategy
 import androidx.compose.ui.graphics.graphicsLayer
 import androidx.compose.ui.semantics.clearAndSetSemantics
@@ -35,6 +36,7 @@ import androidx.compose.ui.Modifier
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.draw.clip
 import androidx.compose.ui.draw.clipToBounds
+import androidx.compose.ui.draw.drawBehind
 import kotlinx.coroutines.flow.first
 import androidx.compose.ui.geometry.CornerRadius
 import androidx.compose.ui.geometry.Offset
@@ -55,6 +57,7 @@ import mason.monitor.*
 import mason.v1.GraphNode
 import mason.v1.ProgressCell
 import mason.v1.TaskGraphView
+import kotlin.math.roundToInt
 
 /** A card's colour by status: running green, waiting amber, problem red, done the muted neutral. */
 internal fun Theme.graph(tone: GraphTone, waiting: Boolean = false): Color {
@@ -161,12 +164,20 @@ internal fun GraphProgressBar(segments: List<BarSegment>, color: Color, id: Long
     Row(Modifier.fillMaxWidth().padding(start = 6.dp, end = 6.dp, bottom = TaskGraphGeometry.CARD_BOTTOM_PAD.dp).height(TaskGraphGeometry.BAR_HEIGHT.dp * scale.toFloat() + TaskGraphGeometry.CARD_BOTTOM_PAD.dp).testTag("graph:card:$id:bar"),
         horizontalArrangement = Arrangement.spacedBy(2.dp)) {
         for ((i, s) in segments.withIndex()) {
-            BoxWithConstraints(Modifier.weight(1f).fillMaxHeight().background(color.copy(alpha = 0.25f)).testTag("graph:card:$id:bar:$i")) {
-                if (s.fraction > 0f) Box(Modifier.fillMaxHeight().fillMaxWidth(s.fraction).background(color.copy(alpha = if (s.typical) 0.5f else 1f)))
+            val fraction = rememberGrowing(s.fraction)
+            BoxWithConstraints(Modifier.weight(1f).fillMaxHeight().background(color.copy(alpha = 0.25f))
+                // The fill, read in the draw phase: a growing bar does not recompose the card.
+                .drawBehind {
+                    val w = (size.width * fraction()).roundToInt().toFloat()
+                    val left = if (layoutDirection == LayoutDirection.Rtl) size.width - w else 0f
+                    if (w > 0f) drawRect(color.copy(alpha = if (s.typical) 0.5f else 1f), Offset(left, 0f), Size(w, size.height))
+                }
+                .testTag("graph:card:$id:bar:$i")) {
                 for ((t, at) in s.ticks.withIndex()) {
                     Box(Modifier.offset(maxWidth * at).width(0.5.dp).fillMaxHeight().background(color.copy(alpha = 0.55f)).testTag("graph:card:$id:bar:$i:tick:$t"))
                 }
-                s.tip?.let { GraphTipView(it, maxWidth) }
+                // A tip at the edge of the fill moves with it; one for a step with no total stays at the start.
+                s.tip?.let { tip -> GraphTipView(tip, maxWidth, position = { if (tip.position == s.fraction) fraction() else tip.position }) }
             }
         }
     }

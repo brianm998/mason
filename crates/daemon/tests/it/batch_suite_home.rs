@@ -213,7 +213,10 @@ fn a_rerun_goes_to_the_host_that_showed_the_red() {
     // A red GitHub showed goes back to GitHub.
     let mut on_github = cargo();
     on_github.runs_on = Some("ubuntu-latest".into());
-    let p = w.place(&on_github, Some(&red_on(RedKind::Github, "GitHub", "Linux")));
+    let p = w.place(
+        &on_github,
+        Some(&red_on(RedKind::Github, "GitHub", "Linux")),
+    );
     assert!(
         matches!(&p, BatchSuite::Go(Place::GitHub { runs_on, .. }) if runs_on == "ubuntu-latest"),
         "{p:?}"

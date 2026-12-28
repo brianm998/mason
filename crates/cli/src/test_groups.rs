@@ -189,7 +189,7 @@ pub fn table(project: &str, test_groups: &Value) -> String {
     rows.push([
         "unmeasured".into(),
         "-".into(),
-        "testing,nightly".into(),
+        "testing,landing,nightly".into(),
         "red".into(),
         test_groups["summary"]["unmeasured"]
             .as_u64()
@@ -317,6 +317,7 @@ mod tests {
             "{t}"
         );
         assert!(lines[2].starts_with("unmeasured"), "{t}");
+        assert!(lines[2].contains(" testing,landing,nightly "), "{t}");
         assert!(table("p", &Value::Null).contains("no test groups"));
     }
 }

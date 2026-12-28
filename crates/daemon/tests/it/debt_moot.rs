@@ -215,7 +215,10 @@ fn a_canceled_task_whose_branch_never_left_the_base_is_moot() {
     assert_eq!(row(&d, a).landed, "");
     suites::settle_debts(&d);
     let r = row(&d, a);
-    assert_eq!((r.status.as_str(), r.last_result.as_str()), ("paid", "moot"));
+    assert_eq!(
+        (r.status.as_str(), r.last_result.as_str()),
+        ("paid", "moot")
+    );
     assert_eq!(row(&d, b).status, "open");
 }
 
@@ -313,7 +316,10 @@ fn a_debt_that_owes_only_deleted_scripts_closes_without_a_run() {
     suites::settle_debts(&d);
     for id in [paid, settled] {
         let r = row(&d, id);
-        assert_eq!((r.status.as_str(), r.last_result.as_str()), ("paid", "moot"));
+        assert_eq!(
+            (r.status.as_str(), r.last_result.as_str()),
+            ("paid", "moot")
+        );
         assert!(r.how.contains("s1 (deleted in "), "{}", r.how);
     }
     assert!(!log.exists(), "nothing ran");

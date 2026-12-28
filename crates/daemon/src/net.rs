@@ -189,7 +189,7 @@ fn cause(line: &str) -> Option<String> {
     (UNREACHABLE.iter().chain(&CUT_OFF).any(|m| l.contains(m))
         || server_error(&l)
         || certificate_line_of_a_tool(&l))
-        .then(|| line.trim().chars().take(200).collect())
+    .then(|| line.trim().chars().take(200).collect())
 }
 
 /// The cause line of a failure that cargo, git, ssh or SwiftPM themselves report, wherever it is in the
@@ -202,7 +202,8 @@ pub fn tool_failure(output: &str) -> Option<String> {
     // status code 429 from server: Too Many Requests") is a rate limit, never the product's.
     if let Some(l) = kept.iter().find(|l| {
         let l = l.to_ascii_lowercase();
-        l.contains("received status code 429") || (l.contains("could not get") && l.contains("status code 429"))
+        l.contains("received status code 429")
+            || (l.contains("could not get") && l.contains("status code 429"))
     }) {
         if !kept.iter().any(|l| refused(l)) {
             return Some(l.trim().chars().take(200).collect());

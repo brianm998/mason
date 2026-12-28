@@ -15,9 +15,7 @@ pub const LEDGER_MAX_UNITS: u32 = 2;
 /// The units a shared ledger re-run asks for: the suite's shards and the project's debt cap,
 /// never fewer than one and never more than [`LEDGER_MAX_UNITS`].
 pub fn shared_units(suite_shards: u32, debt_units: u32) -> u32 {
-    suite_shards
-        .min(debt_units)
-        .clamp(1, LEDGER_MAX_UNITS)
+    suite_shards.min(debt_units).clamp(1, LEDGER_MAX_UNITS)
 }
 
 /// The re-runs waiting for a lease, by daemon and project: the first fix task of a project is

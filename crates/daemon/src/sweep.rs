@@ -259,10 +259,10 @@ pub fn sweep_once(d: &Arc<Daemon>) -> Vec<String> {
             // run this process started after the landing uses it.
             d.after_landing.covers(&h.info.id)
                 || d.store
-                .batches(None, 200)
-                .unwrap_or_default()
-                .iter()
-                .any(|r| r.id == b && r.finished_at.is_none())
+                    .batches(None, 200)
+                    .unwrap_or_default()
+                    .iter()
+                    .any(|r| r.id == b && r.finished_at.is_none())
         } else if let Some((task, run)) = parse_host_id(&h.info.id) {
             w.open_run(TaskId(task)) == Some(StepRunId(run))
         } else {

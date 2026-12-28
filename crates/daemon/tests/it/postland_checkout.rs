@@ -78,7 +78,10 @@ echo "ok 1 - t::checkout"
     let first = first.join().unwrap().unwrap();
     let second = second.unwrap();
     // Said apart from the verdict: the rerun of a red is in a checkout of its own and is green.
-    assert!(!gate.join("lost").exists(), "the first run lost its checkout");
+    assert!(
+        !gate.join("lost").exists(),
+        "the first run lost its checkout"
+    );
     assert!(second.green, "{second:?}");
     assert!(first.green, "{first:?}");
     assert!(first.fixes.is_empty(), "{first:?}");

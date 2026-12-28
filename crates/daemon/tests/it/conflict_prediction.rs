@@ -51,7 +51,9 @@ fn a_stale_task_does_not_keep_clean_tasks_out_of_one_batch() {
     let clean: Vec<String> = (1..=3)
         .map(|i| {
             let file = format!("c/{i}.txt");
-            w.task(&format!("clean {i}"), &[(&file, "c\n")]).0.to_string()
+            w.task(&format!("clean {i}"), &[(&file, "c\n")])
+                .0
+                .to_string()
         })
         .collect();
     wait_for("the first batch to form", 300, || {
@@ -64,6 +66,9 @@ fn a_stale_task_does_not_keep_clean_tasks_out_of_one_batch() {
     // The base is what the stale task is held against, not another task.
     let pid = w.d.project_id_by_name("scratch").unwrap();
     mason_daemon::landing::with_predict(&w.d, pid, |p| {
-        assert!(p.pairs().iter().all(|(a, b, _)| *a != stale.0 && *b != stale.0));
+        assert!(p
+            .pairs()
+            .iter()
+            .all(|(a, b, _)| *a != stale.0 && *b != stale.0));
     });
 }

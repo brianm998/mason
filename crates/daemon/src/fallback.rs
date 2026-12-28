@@ -168,7 +168,10 @@ fn failed_at_of(d: &Daemon, task: TaskId) -> Option<(u64, String, u64)> {
 
 /// When the failure that began at `failed_at` was handed to the owner (for the health check).
 pub fn handed_off_since(d: &Daemon, task: u64, failed_at: u64) -> Option<u64> {
-    handoff_at(&d.store.recoveries(Some(task)).unwrap_or_default(), failed_at)
+    handoff_at(
+        &d.store.recoveries(Some(task)).unwrap_or_default(),
+        failed_at,
+    )
 }
 
 /// Record a tier retry of a session that ended with `end`. It is a recovery row, so it is not
@@ -255,7 +258,12 @@ pub fn after_no_verdict(d: &Arc<Daemon>, task: TaskId, end: &str, why: &str) {
         Rung::Owner => crate::recovery::handoff_without_verdict(d, task, why),
         Rung::Tier | Rung::Develop => {
             if let Err(e) = retry_from_develop(d, task, why) {
-                crate::recovery::handoff(d, task, &format!("{why} (no retry from develop: {e})"), None);
+                crate::recovery::handoff(
+                    d,
+                    task,
+                    &format!("{why} (no retry from develop: {e})"),
+                    None,
+                );
             }
         }
     }
@@ -295,7 +303,10 @@ pub fn ttl_pass(d: &Arc<Daemon>, now: u64) {
             continue;
         }
         if let Err(e) = retry_from_develop(d, task, &said) {
-            tracing::warn!(task = task.0, "the ladder could not retry from develop: {e}");
+            tracing::warn!(
+                task = task.0,
+                "the ladder could not retry from develop: {e}"
+            );
         }
     }
 }
@@ -306,7 +317,10 @@ fn clip_tail(s: &str, max: usize) -> String {
         return s.to_string();
     }
     let skip = n - max;
-    format!("(older text cut)\n{}", s.chars().skip(skip).collect::<String>())
+    format!(
+        "(older text cut)\n{}",
+        s.chars().skip(skip).collect::<String>()
+    )
 }
 
 /// The body of a fresh base-fix task: the old one's text, then what this attempt did. Pure.
@@ -431,7 +445,11 @@ pub fn fix_task_pass(d: &Arc<Daemon>, now: u64) {
             continue;
         };
         if let Err(e) = d.store.set_freeze(&p.id, &f.reason, Some(new), now) {
-            tracing::warn!(fix, new, "the freeze could not be pointed at the fresh fix: {e}");
+            tracing::warn!(
+                fix,
+                new,
+                "the freeze could not be pointed at the fresh fix: {e}"
+            );
             continue;
         }
         let _ = d.store.add_recovery(
@@ -515,10 +533,10 @@ pub fn freeze_ladder(
     };
     let rows = d.store.recoveries(Some(task.id.0)).unwrap_or_default();
     let max = if f.source == "post-land" {
-        crate::landing::load_config(d, task.project).map_or(
-            mason_landing::config::DEFAULT_FIX_TASK_ROUNDS,
-            |c| c.fix_task_rounds,
-        )
+        crate::landing::load_config(d, task.project)
+            .map_or(mason_landing::config::DEFAULT_FIX_TASK_ROUNDS, |c| {
+                c.fix_task_rounds
+            })
     } else {
         0
     };
@@ -648,14 +666,24 @@ mod tests {
 
     #[test]
     fn a_slot_wait_ends_when_the_task_closes_or_after_the_limit() {
-        assert!(wait_open(true, 0, SLOT_WAIT_LIMIT_MS - 1, SLOT_WAIT_LIMIT_MS));
+        assert!(wait_open(
+            true,
+            0,
+            SLOT_WAIT_LIMIT_MS - 1,
+            SLOT_WAIT_LIMIT_MS
+        ));
         assert!(!wait_open(true, 0, SLOT_WAIT_LIMIT_MS, SLOT_WAIT_LIMIT_MS));
         assert!(!wait_open(false, 0, 1, SLOT_WAIT_LIMIT_MS));
     }
 
     #[test]
     fn the_retry_note_carries_the_brief_and_the_log_tail() {
-        let n = retry_note("why", "landing failed: batch #3", "the brief", "FAILED t::x");
+        let n = retry_note(
+            "why",
+            "landing failed: batch #3",
+            "the brief",
+            "FAILED t::x",
+        );
         for part in ["why", "batch #3", "the brief", "FAILED t::x"] {
             assert!(n.contains(part), "{part}: {n}");
         }
@@ -664,11 +692,31 @@ mod tests {
 
     #[test]
     fn a_fresh_fix_task_keeps_the_old_body_and_the_attempt() {
-        let b = fresh_fix_body("old body", "red", 3, 42, "it failed", "logs", "diff --git a b");
-        for part in ["old body", "#42", "3 rounds", "it failed", "logs", "diff --git"] {
+        let b = fresh_fix_body(
+            "old body",
+            "red",
+            3,
+            42,
+            "it failed",
+            "logs",
+            "diff --git a b",
+        );
+        for part in [
+            "old body",
+            "#42",
+            "3 rounds",
+            "it failed",
+            "logs",
+            "diff --git",
+        ] {
             assert!(b.contains(part), "{part}: {b}");
         }
         let long = "x".repeat(200_000);
-        assert!(fresh_fix_body(&long, "r", 1, 1, "f", "l", "d").chars().count() < 100_100);
+        assert!(
+            fresh_fix_body(&long, "r", 1, 1, "f", "l", "d")
+                .chars()
+                .count()
+                < 100_100
+        );
     }
 }

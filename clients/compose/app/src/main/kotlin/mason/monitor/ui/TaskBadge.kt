@@ -31,6 +31,7 @@ import androidx.compose.foundation.layout.fillMaxHeight
 import androidx.compose.foundation.layout.offset
 import androidx.compose.foundation.layout.width
 import androidx.compose.ui.unit.Dp
+import androidx.compose.ui.unit.IntOffset
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
 import kotlinx.coroutines.delay
@@ -118,7 +119,7 @@ private fun BadgeIcon(icon: TaskBadgeStyle.Icon, size: Dp) {
  * the fade. Hidden from accessibility.
  */
 @Composable
-internal fun GraphTipView(tip: BarTip, segmentWidth: Dp, modifier: Modifier = Modifier) {
+internal fun GraphTipView(tip: BarTip, segmentWidth: Dp, modifier: Modifier = Modifier, position: () -> Float = { tip.position }) {
     val reduce = LocalReduceMotion.current
     var now by remember { mutableLongStateOf(System.currentTimeMillis()) }
     LaunchedEffect(tip) {
@@ -128,6 +129,7 @@ internal fun GraphTipView(tip: BarTip, segmentWidth: Dp, modifier: Modifier = Mo
     if (o <= 0f) return
     val flash = tip.flashing(now, reduce)
     val w = if (flash) 3.dp else 2.dp
-    val x = (segmentWidth * tip.position - 2.dp).coerceIn(0.dp, maxOf(0.dp, segmentWidth - 2.dp))
-    Box(modifier.offset(x).width(w).fillMaxHeight().background(Color.White.copy(alpha = if (flash) 1f else o)).testTag("graph:tip").clearAndSetSemantics { })
+    // Read in the layout phase: a tip that moves with its fill does not recompose.
+    val at = Modifier.offset { IntOffset((segmentWidth * position() - 2.dp).coerceIn(0.dp, maxOf(0.dp, segmentWidth - 2.dp)).roundToPx(), 0) }
+    Box(modifier.then(at).width(w).fillMaxHeight().background(Color.White.copy(alpha = if (flash) 1f else o)).testTag("graph:tip").clearAndSetSemantics { })
 }

@@ -4,9 +4,7 @@
 //! the project's `[ci]` adapter; [`judge_runs`] folds them into green, red or unknown and says
 //! why, so a refusal can name the run. Pure over the runs, so it is tested on fixtures.
 
-use mason_adapter_api::service::{
-    ApiError, BuildSystemAdapter, CommitRun, ErrorKind, JobFailure,
-};
+use mason_adapter_api::service::{ApiError, BuildSystemAdapter, CommitRun, ErrorKind, JobFailure};
 use mason_adapters::ci_infra::all_infra;
 use mason_releases::release_run::Ci;
 use std::collections::HashSet;
