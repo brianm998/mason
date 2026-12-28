@@ -25,6 +25,7 @@ const TOP_KEYS: &[&str] = &[
     "testing",
     "watch",
     "edit_check",
+    "ci",
 ];
 pub const STEP_KEYS: &[&str] = &[
     "type",
@@ -412,6 +413,71 @@ fn parse_edit_check(item: &Item, out: &mut Vec<Problem>) -> Vec<EditCheck> {
 /// A step that `extends` another takes every key the other has (and what that one
 /// extends) that it does not set itself. One level of inheritance at a time, followed
 /// to the end; a missing step or a loop is a problem on the `extends` key.
+/// `[ci.agent_runs."<file>"]` (task 4303).
+fn parse_ci(item: &Item, out: &mut Vec<Problem>) -> BTreeMap<String, AgentRun> {
+    let mut runs = BTreeMap::new();
+    let Some(t) = item.as_table_like() else {
+        out.push(Problem::new(
+            "ci",
+            "must be a table, [ci.agent_runs.\"<file>.yml\"]",
+        ));
+        return runs;
+    };
+    for (k, v) in t.iter() {
+        if k != "agent_runs" {
+            out.push(unknown_key("ci", k, &["agent_runs"]));
+            continue;
+        }
+        let Some(list) = v.as_table_like() else {
+            out.push(Problem::new(
+                "ci.agent_runs",
+                "must be a table of workflow files",
+            ));
+            continue;
+        };
+        for (file, item) in list.iter() {
+            let base = format!("ci.agent_runs.{file}");
+            let Some(w) = item.as_table_like() else {
+                out.push(Problem::new(&base, "must be a table"));
+                continue;
+            };
+            let mut run = AgentRun {
+                inputs: vec![],
+                max_per_task: AGENT_RUNS_PER_TASK,
+            };
+            for (wk, wv) in w.iter() {
+                match wk {
+                    "inputs" => match wv.as_table_like() {
+                        Some(i) => {
+                            for (name, value) in i.iter() {
+                                if let Some(s) =
+                                    string(value, &format!("{base}.inputs.{name}"), out)
+                                {
+                                    run.inputs.push((name.to_string(), s));
+                                }
+                            }
+                        }
+                        None => out.push(Problem::new(
+                            format!("{base}.inputs"),
+                            "must be a table of strings",
+                        )),
+                    },
+                    "max_per_task" => match wv.as_integer().and_then(|n| u32::try_from(n).ok()) {
+                        Some(n) => run.max_per_task = n,
+                        None => out.push(Problem::new(
+                            format!("{base}.max_per_task"),
+                            "must be a whole number",
+                        )),
+                    },
+                    other => out.push(unknown_key(&base, other, &["inputs", "max_per_task"])),
+                }
+            }
+            runs.insert(file.to_string(), run);
+        }
+    }
+    runs
+}
+
 fn resolve_extends(
     steps: &dyn toml_edit::TableLike,
     name: &str,
@@ -472,6 +538,7 @@ pub fn parse_with(text: &str, plugins: Plugins<'_>) -> Result<Definition, Vec<Pr
     let mut watch_ci = None;
     let mut max_check_queue = None;
     let mut edit_check = vec![];
+    let mut agent_runs = BTreeMap::new();
 
     for (k, v) in doc.iter() {
         match k {
@@ -582,6 +649,7 @@ pub fn parse_with(text: &str, plugins: Plugins<'_>) -> Result<Definition, Vec<Pr
             },
             "watch" => watch_ci = crate::watch::parse(v, &mut out),
             "edit_check" => edit_check = parse_edit_check(v, &mut out),
+            "ci" => agent_runs = parse_ci(v, &mut out),
             // Read together below.
             "suite" | "environment" | "binding" | "impact" | "signature" | "testing" => {}
             other => out.push(unknown_key("", other, TOP_KEYS)),
@@ -614,6 +682,7 @@ pub fn parse_with(text: &str, plugins: Plugins<'_>) -> Result<Definition, Vec<Pr
         testing,
         watch_ci,
         edit_check,
+        agent_runs,
         hash: hash(text),
     })
 }
@@ -622,6 +691,29 @@ pub fn parse_with(text: &str, plugins: Plugins<'_>) -> Result<Definition, Vec<Pr
 mod tests {
     use super::*;
     use mason_core::State;
+
+    #[test]
+    fn a_ci_table_lists_the_workflows_agents_may_start() {
+        let base =
+            "schema = 1\nstart = \"s\"\n[step.s]\ntype = \"landing\"\ncategory = \"landing\"\n";
+        assert!(parse(base).unwrap().agent_runs.is_empty());
+        let d = parse(&format!(
+            "{base}[ci.agent_runs.\"release.yml\"]\ninputs = {{ dry_run = \"true\" }}\n\
+             [ci.agent_runs.\"ci.yml\"]\nmax_per_task = 1\n"
+        ))
+        .unwrap();
+        let r = &d.agent_runs["release.yml"];
+        assert_eq!(r.inputs, vec![("dry_run".into(), "true".into())]);
+        assert_eq!(r.max_per_task, AGENT_RUNS_PER_TASK);
+        assert_eq!(d.agent_runs["ci.yml"].max_per_task, 1);
+        for bad in [
+            "[ci.agent_runs.\"a.yml\"]\nref = \"main\"\n",
+            "[ci]\nkind = \"x\"\n",
+            "[ci.agent_runs.\"a.yml\"]\ninputs = { n = 1 }\n",
+        ] {
+            assert!(parse(&format!("{base}{bad}")).is_err(), "{bad}");
+        }
+    }
 
     #[test]
     fn an_admission_table_sets_the_check_queue_limit() {
