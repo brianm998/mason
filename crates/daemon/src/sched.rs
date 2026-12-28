@@ -150,6 +150,9 @@ pub const DEFAULT_DEBT_CAP_UNITS: u32 = 4;
 /// work other than a landing's never holds the last of them.
 pub const DEFAULT_LANDING_UNITS: u32 = 1;
 
+/// This machine's class for test runs; a landing batch has one slot of it to itself.
+const TEST_SUITE: &str = "test-suite";
+
 /// The dynamic landing/release reserve of the `gha` pool. A `cap` of 0 keeps the static
 /// `landing_units`.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
@@ -1968,6 +1971,10 @@ impl Broker {
     /// Make the `gha-work` pool the size of the `gha` pool less the units kept for landing, never
     /// below 1. With none kept it is the whole pool, so work that was granted under a larger
     /// reserve is never over it.
+    ///
+    /// While any are kept, one `test-suite` slot of this machine is kept for a landing batch
+    /// that has not landed, under the same rule as the runners: `[remote_runs] landing_units`,
+    /// or the dynamic reserve when it is on.
     fn sync_work_pool(st: &mut State) {
         let gha = st.ledger.capacity(GHA).map_or(0, |c| c.units);
         let kept = Self::kept_for_landing(st);
@@ -1980,6 +1987,7 @@ impl Broker {
             st.ledger.set_capacity(GHA_WORK, units, Kind::Pool);
         }
         st.pools.insert(GHA_WORK.to_string());
+        st.ledger.set_landing_keep(TEST_SUITE, kept.min(1));
     }
 
     /// A request that is not a landing's, and asks for `gha` units, asks for as many from the
@@ -6381,6 +6389,7 @@ fn compile_reason(w: &mason_scheduler::Wait, now: u64, limit: u32) -> (&'static 
         ),
         WaitCause::InteractiveShare { .. } => ("interactive-share", explain(w, now)),
         WaitCause::DebtShare { .. } => ("debt-share", explain(w, now)),
+        WaitCause::KeptForLanding { .. } => ("kept-for-landing", explain(w, now)),
         WaitCause::TooBig { .. } => ("too-big", explain(w, now)),
         WaitCause::Unknown { .. } => ("unknown", explain(w, now)),
     }
@@ -9069,6 +9078,29 @@ pub(crate) mod tests {
 
     /// 2026-11-23: a waiting exclusive request shows in the placement reading, with its label,
     /// so `favor-remote`/`favor-local` do not place work into the convoy behind it.
+    #[test]
+    fn a_test_suite_slot_is_kept_for_landing_while_runners_are_kept_for_it() {
+        let dir = tempfile::tempdir().unwrap();
+        let b = broker_with_waiting(dir.path(), 0);
+        b.declare("test-suite", 2);
+        b.set_limit("test-suite", 2).unwrap();
+        b.set_landing_units(1);
+        let needs = mason_scheduler::Needs::of(&[("test-suite", 1)]);
+        let rank = Rank::new(false, 3, 0, 1, 1, false);
+        let take = |task: u64, rank: Rank| {
+            b.try_acquire_beside(TaskId(task), "run", rank, needs.clone())
+                .ok()
+        };
+        let _first = take(1, rank).expect("the first of two");
+        assert!(take(2, rank).is_none(), "the second is kept");
+        assert!(take(3, rank.landing()).is_none(), "a run after a landing");
+        let batch = take(4, rank.landing().unlanded_batch()).expect("a batch before it lands");
+        drop(batch);
+        // With no runner units kept for landing, no slot is either.
+        b.set_landing_units(0);
+        assert!(take(5, rank).is_some());
+    }
+
     #[test]
     fn the_load_reading_names_a_waiting_exclusive_request() {
         let dir = tempfile::tempdir().unwrap();

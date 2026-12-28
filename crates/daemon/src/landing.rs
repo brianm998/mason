@@ -6905,6 +6905,7 @@ impl Runner {
                     dropped: Default::default(),
                     runs: Default::default(),
                     batch_id: Default::default(),
+                    landed: Default::default(),
                     steps: Default::default(),
                     step_round: Default::default(),
                     ci,
@@ -7023,6 +7024,8 @@ struct Runner {
     /// Makes each suite run's host id its own: a host id names one run.
     runs: std::sync::atomic::AtomicU64,
     batch_id: std::sync::atomic::AtomicU64,
+    /// The batch has landed: what it runs from now on is a run after a landing.
+    landed: std::sync::atomic::AtomicBool,
     /// The landing step the batch is in (#2657): reporting only.
     steps: Mutex<StepTrack>,
     /// The verification round the batch is in, as its steps are recorded.
@@ -15856,6 +15859,12 @@ impl Runner {
             Some(t) => self.d.rank_for(&t, def, &step).landing(),
             None => return Err("the batch's first task is gone".into()),
         };
+        // Only before it lands may the batch take the slot kept for landing.
+        let rank = if self.landed.load(std::sync::atomic::Ordering::SeqCst) {
+            rank
+        } else {
+            rank.unlanded_batch()
+        };
         Ok(Some(crate::remote::BatchOwner {
             task: first,
             rank,
@@ -21451,6 +21460,7 @@ impl Runner {
         def: &mason_definition::Definition,
         log_dir: &Path,
     ) {
+        self.landed.store(true, std::sync::atomic::Ordering::SeqCst);
         // Kept until its run has finished, so a restart in between runs it again (#3012).
         let name = self.project().id.clone();
         let _ = self.d.store.add_postland_pending(&name, batch_id, commit);
@@ -22406,6 +22416,7 @@ impl Runner {
         def: &mason_definition::Definition,
         log_dir: &Path,
     ) -> Option<PostLandEnd> {
+        self.landed.store(true, std::sync::atomic::Ordering::SeqCst);
         let d = &self.d;
         let p = self.project().clone();
         let tier = self.cfg.post_land().cloned()?;

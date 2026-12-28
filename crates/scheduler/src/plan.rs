@@ -127,6 +127,9 @@ pub struct Holder {
     pub class: Class,
     /// Granted to debt work (a debt payment or a repay task's run): counted in the debt budget.
     pub owed: bool,
+    /// Held by a landing batch that has not landed: it does not count against what other work
+    /// may hold of a resource with units kept for landing.
+    pub landing: bool,
 }
 
 /// What the plan is made against.
@@ -188,6 +191,10 @@ pub struct World<'a> {
     /// Task work waits when it would take more than the rest; with no debt work waiting nothing
     /// is held back, so an idle queue lets debts use every unit. `None`: no budget.
     pub debt_share_pct: Option<u32>,
+    /// Units of a machine resource that only a landing batch may hold before it lands, by
+    /// resource. Other work holds at most the rest, and never less than one unit, so a limit of
+    /// 1 keeps nothing. An exclusive request is not held by it.
+    pub landing_keep: &'a BTreeMap<String, u32>,
 }
 
 /// The build disk has stopped answering promptly. A stall shows up as *less* CPU
@@ -615,10 +622,38 @@ impl Share {
     }
 }
 
+/// The wait of work that is not an unlanded batch's, when only the units kept for landing are
+/// left for it on some resource. A resource that is full anyway is left to the ordinary wait.
+fn kept_for_landing(
+    world: &World,
+    holders: &[Holder],
+    usage: &Usage,
+    needs: &Needs,
+) -> Option<WaitCause> {
+    world.landing_keep.iter().find_map(|(res, keep)| {
+        let want = *needs.amounts.get(res)?;
+        let cap = world.capacity.get(res)?.units;
+        let limit = cap.saturating_sub(*keep).max(1);
+        let held: u32 = holders
+            .iter()
+            .filter(|h| !h.landing)
+            .filter_map(|h| h.needs.amounts.get(res))
+            .sum();
+        let used = usage.used.get(res).copied().unwrap_or(0);
+        // A request for more than the rest is granted once no other such work holds any.
+        (held + want.min(limit) > limit && used + want <= cap).then(|| WaitCause::KeptForLanding {
+            resource: res.clone(),
+            held,
+            limit,
+        })
+    })
+}
+
 /// The debt budget for one request of task work: cut a flexible request to what task work may
 /// still take, or name the wait when it may take none of what it needs. `needs` is the request's
 /// needs as they would be granted. Only a shared resource of two units or more is shared out, and
 /// only while debt work waits for it; debt work holding its reserved units counts them off.
+#[allow(clippy::too_many_arguments)]
 fn debt_budget(
     world: &World,
     holders: &[Holder],
@@ -627,6 +662,7 @@ fn debt_budget(
     usage: &Usage,
     needs: &mut Needs,
     pct: u32,
+    unlanded: bool,
 ) -> Option<WaitCause> {
     if needs.exclusive {
         return None;
@@ -638,6 +674,16 @@ fn debt_budget(
         };
         let shared = cap.kind == Kind::Machine || is_gha_pool(&res) || res == GHA_WORK;
         if !shared || cap.units < 2 || res == GHA_DEBT {
+            continue;
+        }
+        // The unit kept for landing is not debt work's either: a batch that holds none of the
+        // resource takes it whatever debt work waits, or nobody could.
+        let claims_kept = unlanded
+            && world.landing_keep.contains_key(&res)
+            && !holders
+                .iter()
+                .any(|h| h.landing && h.needs.amounts.contains_key(&res));
+        if claims_kept {
             continue;
         }
         let owed_waits = waiting.iter().any(|o| {
@@ -860,6 +906,7 @@ pub fn plan(world: &World, waiting: &[Request]) -> Plan {
                 &usage,
                 &mut needs,
                 pct,
+                r.rank.is_unlanded_batch(),
             ),
             _ => None,
         };
@@ -961,7 +1008,12 @@ pub fn plan(world: &World, waiting: &[Request]) -> Plan {
                     })
                 })
             });
+        let kept = (!r.rank.is_unlanded_batch() && !needs.exclusive)
+            .then(|| kept_for_landing(world, &holders, &usage, &needs))
+            .flatten();
         let cause = match (&fitted, &touch, low_memory) {
+            // It sets nothing aside, so the units kept for landing are not reserved by it.
+            (Fit::Yes | Fit::Full(_), _, _) if kept.is_some() => kept.clone(),
             (Fit::Yes, _, _) if over_share.is_some() => over_share.clone(),
             (Fit::Yes, _, _) if debt_held.is_some() => debt_held.clone(),
             (Fit::Never(c), _, _) | (Fit::Full(c), _, _) => Some(c.clone()),
@@ -1044,6 +1096,7 @@ pub fn plan(world: &World, waiting: &[Request]) -> Plan {
                     interactive: r.rank.interactive(),
                     class: r.rank.class(),
                     owed: r.rank.is_owed(),
+                    landing: r.rank.is_unlanded_batch(),
                 });
                 out.grants.push(r.id);
                 for (id, amounts) in &lapsed {
@@ -1130,7 +1183,9 @@ pub fn plan(world: &World, waiting: &[Request]) -> Plan {
                 // A request that can never fit must not hold up the others.
                 let share_wait = matches!(
                     cause,
-                    WaitCause::InteractiveShare { .. } | WaitCause::DebtShare { .. }
+                    WaitCause::InteractiveShare { .. }
+                        | WaitCause::DebtShare { .. }
+                        | WaitCause::KeptForLanding { .. }
                 );
                 if !matches!(fitted, Fit::Never(_)) && !reserve_lapsed && !share_wait {
                     blocked.add(

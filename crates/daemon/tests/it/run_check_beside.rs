@@ -186,6 +186,8 @@ fn start(flags: &[&str]) -> Fx {
         "project setup",
     );
     let d = s.start_with(|c| c.env_retry = Duration::from_millis(200));
+    // Both slots are for the two suites this test puts side by side: none is kept for landing.
+    d.broker.set_landing_units(0);
     let t = file_task_as(&d, "Beside", "Do it.", true, TrustSource::Owner, false);
     Fx { _s: s, d, t, g }
 }
