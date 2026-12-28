@@ -193,6 +193,8 @@ pub struct Daemon {
     pub stall_spared: AtomicU64,
     /// Monitor sessions closed because the client stopped reading its socket.
     pub ws_slow_closed: AtomicU64,
+    /// Views that took long to reach a monitor, and the hour's view times (s4251).
+    pub slow_views: crate::slow_views::SlowViews,
     pub(crate) defs: crate::defs::Defs,
     pub broker: Arc<crate::sched::Broker>,
     /// Appended event sequence numbers, for the clients' sockets.
@@ -559,6 +561,7 @@ impl Daemon {
             lease_uses: Mutex::default(),
             stall_spared: AtomicU64::new(0),
             ws_slow_closed: AtomicU64::new(0),
+            slow_views: Default::default(),
             defs: crate::defs::Defs::default(),
             broker,
             accounts: crate::providers::Accounts::new(accounts),

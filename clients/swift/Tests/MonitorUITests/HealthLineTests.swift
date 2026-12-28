@@ -18,6 +18,19 @@ final class HealthLineTests: XCTestCase {
         XCTAssertGreaterThan(host.fittingSize.height, 0)
     }
 
+    func testSlowViewsSectionShowsWithEntriesAndIsHiddenWithout() {
+        let with = IntrospectionSnapshot(json: ##"{"slow_views":{"lines":["Landing (disk_free, project change): 4.0 s"]}}"##)
+        XCTAssertEqual(with.slowViews, ["Landing (disk_free, project change): 4.0 s"])
+        let without = IntrospectionSnapshot(json: ##"{"slow_views":{"lines":[]}}"##)
+        XCTAssertEqual(without.slowViews, [])
+        func height(_ lines: [String]) -> CGFloat {
+            let view = SlowViewsSection(lines: lines).environment(\.theme, Theme(dark: false, scale: 1))
+            return NSHostingView(rootView: view.frame(width: 600)).fittingSize.height
+        }
+        XCTAssertGreaterThan(height(with.slowViews), 0)
+        XCTAssertEqual(height(without.slowViews), 0)
+    }
+
     func testHealthRendersLastStallAndDesktopReportButton() throws {
         let date = Date(timeIntervalSince1970: 123456)
         let stall = MainThreadStall(ended: date, durationMs: 3500, report: URL(fileURLWithPath: "/tmp/report.txt"))

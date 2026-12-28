@@ -804,6 +804,7 @@ pub fn gather(d: &Arc<Daemon>, now: u64) -> Facts {
         == "failed";
     x.update_failures = if failing_now { fails.max(1) } else { 0 };
     x.update_blocked = failing_now && x.update_failures >= limits.update_failures;
+    x.slow_pages = d.slow_views.slow_pages(now);
     x
 }
 
@@ -2376,6 +2377,7 @@ pub fn report_json(d: &Arc<Daemon>, now: u64) -> Value {
         "interval_m": d.cfg.health.interval_m,
         "cooldown_h": l.cooldown_ms / 3_600_000,
         "session": open_session(d).map(|s| s.id),
+        "slow_views": d.slow_views.json(now),
     })
 }
 
