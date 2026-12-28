@@ -55,7 +55,8 @@ fn shutdown_detaches_a_running_agent_without_stopping_its_host() {
     let script = format!(
         "touch '{}'; while [ -e '{}' ] && kill -0 {owner} 2>/dev/null; do sleep 1; done",
         ready.display(),
-        ready.display(), owner = std::process::id()
+        ready.display(),
+        owner = std::process::id()
     );
     let scratch = Scratch::new(
         "true",

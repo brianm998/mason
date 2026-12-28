@@ -519,7 +519,9 @@ pub fn parse(src: &str) -> Result<Settings, String> {
                                 .and_then(|m| m.checked_mul(n::MINUTE_MS))
                                 .ok_or("notify.frozen_page_after_min: a whole number of minutes, 0 or more")?;
                         }
-                        other => return Err(format!("notify.toml: unknown setting notify.{other}")),
+                        other => {
+                            return Err(format!("notify.toml: unknown setting notify.{other}"))
+                        }
                     }
                 }
             }
@@ -1768,7 +1770,10 @@ mod tests {
 
     #[test]
     fn a_task_closed_with_no_change_is_not_announced() {
-        assert!(!is_merged(State::Landed, Some(LandedOutcome::ClosedNoChange)));
+        assert!(!is_merged(
+            State::Landed,
+            Some(LandedOutcome::ClosedNoChange)
+        ));
     }
 
     #[test]
@@ -1776,7 +1781,10 @@ mod tests {
         assert!(!is_merged(State::Canceled, None));
         // Landed, reopened, then canceled: `landed` is still set.
         assert!(!is_merged(State::Canceled, Some(LandedOutcome::Merged)));
-        assert!(!is_merged(State::Canceled, Some(LandedOutcome::ClosedNoChange)));
+        assert!(!is_merged(
+            State::Canceled,
+            Some(LandedOutcome::ClosedNoChange)
+        ));
     }
 
     #[test]
@@ -1858,12 +1866,28 @@ mod tests {
     #[test]
     fn every_announcement_carries_a_target() {
         for (key, kind, want) in [
-            ("alert:failed:12:100:initial:01", "failed", "mason://task/12"),
-            ("alert:question:7:100:initial:11", "needs_you", "mason://task/7"),
+            (
+                "alert:failed:12:100:initial:01",
+                "failed",
+                "mason://task/12",
+            ),
+            (
+                "alert:question:7:100:initial:11",
+                "needs_you",
+                "mason://task/7",
+            ),
             ("landed:44", "landed", "mason://task/44"),
-            ("alert:landing:2:frozen:100:initial:01", "landing", "mason://landing"),
+            (
+                "alert:landing:2:frozen:100:initial:01",
+                "landing",
+                "mason://landing",
+            ),
             ("testing-pause:3:warn", "notice", "mason://landing"),
-            ("alert:provider-x:100:initial:01", "provider_limit", "mason://usage"),
+            (
+                "alert:provider-x:100:initial:01",
+                "provider_limit",
+                "mason://usage",
+            ),
             ("alert:disk:100:initial:01", "disk", "mason://health"),
             (
                 "alert:landing:2:release:7:100:initial:11",

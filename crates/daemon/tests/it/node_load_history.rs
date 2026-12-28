@@ -3,10 +3,8 @@
 //! Task 3826: the polls of a node are folded into 5-minute buckets, kept in the timing history
 //! and read back by hour. Statuses are fed with fixed times; no timing is asserted.
 
-use mason_core::introspect::{slowdowns, TimingSample, Thresholds, NODE_SERIES_PREFIX};
-use mason_daemon::node_load::{
-    coordinator_cpu_pct, report, Here, LoadHistory, BUCKET_MS,
-};
+use mason_core::introspect::{slowdowns, Thresholds, TimingSample, NODE_SERIES_PREFIX};
+use mason_daemon::node_load::{coordinator_cpu_pct, report, Here, LoadHistory, BUCKET_MS};
 use mason_daemon::nodes::View;
 use mason_protocol::{CpuShare, CpuUsage};
 use mason_store::Store;
@@ -117,7 +115,10 @@ fn refused_time_is_kept_by_reason() {
         Here::default(),
     );
     let h = &r["hours"][0];
-    assert_eq!(h["refused_s"], json!({"other CPU": 15, "job slots full": 5}));
+    assert_eq!(
+        h["refused_s"],
+        json!({"other CPU": 15, "job slots full": 5})
+    );
     assert_eq!(r["summary"]["refused_share"], 1.0);
     assert_eq!(r["summary"]["top_reason"], "other CPU");
 }

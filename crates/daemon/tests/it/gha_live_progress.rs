@@ -74,13 +74,24 @@ fn a_count_from_finished_jobs_is_labelled_as_of() {
     );
     mason_daemon::shard_count::apply(&w.d, r, "unit", &u);
     let live = record(&w, t).live_lines(NOW);
-    assert_eq!(live[0], "tests as of 10:05 UTC, 1 of 2 jobs reported", "{live:?}");
-    assert!(live.contains(&"job 1/2 done, 3 tests".to_string()), "{live:?}");
+    assert_eq!(
+        live[0], "tests as of 10:05 UTC, 1 of 2 jobs reported",
+        "{live:?}"
+    );
+    assert!(
+        live.contains(&"job 1/2 done, 3 tests".to_string()),
+        "{live:?}"
+    );
     // The pushed cell (what both monitors and `task show` read) carries the same lines.
-    let cell = mason_daemon::progress::cell_of(&record(&w, t), mason_protocol::CellState::Part, "x");
+    let cell =
+        mason_daemon::progress::cell_of(&record(&w, t), mason_protocol::CellState::Part, "x");
     assert_eq!(cell.live, live);
     // Both monitors draw the cell's `doing` line on the card: it carries the same lines.
-    assert!(cell.doing.starts_with("tests as of 10:05 UTC"), "{}", cell.doing);
+    assert!(
+        cell.doing.starts_with("tests as of 10:05 UTC"),
+        "{}",
+        cell.doing
+    );
 }
 
 #[test]

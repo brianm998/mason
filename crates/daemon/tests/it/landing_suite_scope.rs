@@ -127,7 +127,8 @@ fn node_placement_snapshots_busy_pool_and_history_before_the_run() {
     assert!(r.placed.contains(&decision.text()), "{r:?}");
     assert!(r.placed.contains("GitHub runner pool full"), "{r:?}");
     assert!(
-        r.placed.contains("~13 min on marmot (p50-p90 13-13 min, 10 runs)"),
+        r.placed
+            .contains("~13 min on marmot (p50-p90 13-13 min, 10 runs)"),
         "{r:?}"
     );
     assert_eq!(
@@ -236,7 +237,11 @@ level = "unit"
 "#;
     let w = lw::world(
         "window = \"1s\"\n[[tier]]\nname = \"batch\"\nsuites = [\"cargo\"]\n",
-        &[(".mason/mason.toml", def), ("flaky.sh", FLAKY), ("src/a.txt", "")],
+        &[
+            (".mason/mason.toml", def),
+            ("flaky.sh", FLAKY),
+            ("src/a.txt", ""),
+        ],
     );
     let run = landed(&w, w.task("flaky", &[("src/a.txt", "changed\n")]));
     let hosts: Vec<(&str, &str)> = run
@@ -282,7 +287,10 @@ level = "unit"
     assert_eq!(hosts, [("build", "this Mac"), ("rerun", "this Mac")]);
 
     // Reruns on two hosts are a segment each, and leave the suite's own run as it was.
-    for on in ["ran on node studio (arm64), 5 s", "ran on GitHub (ubuntu-latest)"] {
+    for on in [
+        "ran on node studio (arm64), 5 s",
+        "ran on GitHub (ubuntu-latest)",
+    ] {
         batch_suite::hosted_segment(&w.d.store, "b99-r", "cargo", "rerun", 5_000, Some(on), None);
     }
     let two = batch_suite::read(&w.d.store, 99);

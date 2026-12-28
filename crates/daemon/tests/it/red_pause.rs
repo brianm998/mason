@@ -82,15 +82,24 @@ fn a_task_is_held_while_a_red_fix_is_live_and_the_reason_names_the_fix() {
     let (_s, d, pid) = started("");
     let f = fix(&d, pid, 1);
     let t = other(&d, pid, 1, Priority::Normal);
-    let w = world_of(&[(&f, State::Developing, Some(1_000)), (&t, State::Queued, None)]);
+    let w = world_of(&[
+        (&f, State::Developing, Some(1_000)),
+        (&t, State::Queued, None),
+    ]);
     let now = 1_000 + H;
     let p = redlane::hold_for(&d, &w, &w.tasks[&t.id], now).expect("held");
     assert_eq!(p.fix, f.id);
     assert_eq!(p.since, 1_000);
     assert_eq!(p.lifts, 1_000 + 3 * H);
     let text = redlane::sentence(&p);
-    assert!(text.contains(&format!("red pause for fix #{}", f.id.0)), "{text}");
-    assert!(text.contains("since") && text.contains("lifts by"), "{text}");
+    assert!(
+        text.contains(&format!("red pause for fix #{}", f.id.0)),
+        "{text}"
+    );
+    assert!(
+        text.contains("since") && text.contains("lifts by"),
+        "{text}"
+    );
     // The fix itself is not held.
     assert_eq!(redlane::hold_for(&d, &w, &w.tasks[&f.id], now), None);
 }
@@ -123,7 +132,10 @@ fn the_pause_lifts_when_the_fix_ends_fails_or_asks_the_owner() {
     assert!(!held(State::Failed, None));
     assert!(!held(State::Canceled, None));
     assert!(!held(State::NeedsAttention, None));
-    assert!(!held(State::Developing, Some(Activity::Waiting(WaitReason::Owner))));
+    assert!(!held(
+        State::Developing,
+        Some(Activity::Waiting(WaitReason::Owner))
+    ));
     assert!(!held(
         State::Review,
         Some(Activity::Waiting(WaitReason::On(APPROVAL_WAIT.to_string())))
@@ -141,10 +153,16 @@ fn the_pause_lifts_at_its_cap_and_the_owner_is_told_once() {
     let (_s, d, pid) = started("red_pause_max_s = 7200\n");
     let f = fix(&d, pid, 1);
     let t = other(&d, pid, 1, Priority::Normal);
-    let w = world_of(&[(&f, State::Developing, Some(1_000)), (&t, State::Queued, None)]);
+    let w = world_of(&[
+        (&f, State::Developing, Some(1_000)),
+        (&t, State::Queued, None),
+    ]);
     assert!(redlane::hold_for(&d, &w, &w.tasks[&t.id], 1_000 + 2 * H - 1).is_some());
     assert!(redlane::alerts(&d, &w, 1_000 + 2 * H - 1).is_empty());
-    assert_eq!(redlane::hold_for(&d, &w, &w.tasks[&t.id], 1_000 + 2 * H), None);
+    assert_eq!(
+        redlane::hold_for(&d, &w, &w.tasks[&t.id], 1_000 + 2 * H),
+        None
+    );
     let a = redlane::alerts(&d, &w, 1_000 + 2 * H + 5);
     assert_eq!(a.len(), 1, "{a:?}");
     assert_eq!(a[0].0, "red-pause-lifted:scratch");
@@ -189,7 +207,8 @@ fn another_project_is_not_paused() {
 
 #[test]
 fn a_red_fix_passes_the_in_flight_cap_the_flow_gate_and_the_check_hold() {
-    let (_s, d, pid) = started("max_in_flight = 1\nred_pause_max_s = 0\n[flow]\nmax_waiting_downstream = 1\n");
+    let (_s, d, pid) =
+        started("max_in_flight = 1\nred_pause_max_s = 0\n[flow]\nmax_waiting_downstream = 1\n");
     let busy = other(&d, pid, 1, Priority::Normal);
     let f = fix(&d, pid, 1);
     let urgent = other(&d, pid, 2, Priority::Normal);

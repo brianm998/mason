@@ -17,7 +17,8 @@ use mason_protocol::{
 /// The Project view for every registered project, the self project first.
 pub fn projects(ctx: &Ctx) -> ProjectsView {
     let landing = ctx.landing_scoped("", &[]);
-    let self_project = crate::proposals::self_project(ctx.d).map_or_else(String::new, |(_, p)| p.id.clone());
+    let self_project =
+        crate::proposals::self_project(ctx.d).map_or_else(String::new, |(_, p)| p.id.clone());
     let pauses = ctx.d.store.pauses(ctx.now).unwrap_or_default();
     let known_red = crate::attention::known_red_counts(ctx.d, ctx.w, crate::daemon::now_ms());
     let snaps = ctx.d.release_accounts();
@@ -131,8 +132,8 @@ pub fn projects(ctx: &Ctx) -> ProjectsView {
                 // Nobody on it and something to say: the clients show only the line then. A
                 // fix that says more than its first task's link goes on the line too, which
                 // wraps (task 3817).
-                let more = fix.line.starts_with("Fixing:")
-                    && fix.line != format!("Fixing: #{}", fix.task);
+                let more =
+                    fix.line.starts_with("Fixing:") && fix.line != format!("Fixing: #{}", fix.task);
                 let line = if fix.state == "none" && !fix.line.is_empty() {
                     format!("{}: {}", p.line, fix.line)
                 } else if fix.state == "fixing" && more {
@@ -197,7 +198,12 @@ fn release_card(
     if !configured {
         return (out, vec![]);
     }
-    let pid = ctx.w.projects.values().find(|p| p.name == project).map(|p| p.id);
+    let pid = ctx
+        .w
+        .projects
+        .values()
+        .find(|p| p.name == project)
+        .map(|p| p.id);
     let records: Vec<&mason_core::BuildRecord> = ctx
         .w
         .releases

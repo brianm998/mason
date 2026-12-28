@@ -205,9 +205,8 @@ const COMMAND_KEYS: [&str; 10] = [
 
 /// `after_run = { workflow = "gherkin.yml", run_name = "Gherkin: full" }`.
 fn parse_after_run(at: &str, v: &toml_edit::Item) -> Result<AfterRun, String> {
-    let bad = || {
-        format!("{at} `after_run` must be a table with the strings `workflow` and `run_name`")
-    };
+    let bad =
+        || format!("{at} `after_run` must be a table with the strings `workflow` and `run_name`");
     let table = v.as_table_like().ok_or_else(bad)?;
     if let Some((k, _)) = table
         .iter()
@@ -490,8 +489,9 @@ pub fn parse(id: &str, doc: &DocumentMut) -> Result<Vec<Spec>, String> {
                     ci.max_share = v
                         .as_integer()
                         .filter(|n| (1..=100).contains(n))
-                        .ok_or_else(|| format!("{at} `max_share` must be a percent from 1 to 100"))?
-                        as u32;
+                        .ok_or_else(|| {
+                            format!("{at} `max_share` must be a percent from 1 to 100")
+                        })? as u32;
                 }
                 "max_runners" => {
                     ci_keys.push(k);
@@ -1062,7 +1062,8 @@ fn local_lease(
                 .declare(name, def.resources.get(name).copied().unwrap_or(1));
         }
     }
-    let rank = mason_scheduler::Rank::new(false, u32::MAX, u8::MAX, now_ms(), 0, false).maintenance();
+    let rank =
+        mason_scheduler::Rank::new(false, u32::MAX, u8::MAX, now_ms(), 0, false).maintenance();
     let alive = || !d.is_shutting_down();
     d.broker
         .acquire_beside(
@@ -1240,13 +1241,23 @@ every = "7d"
                 run_name: "Gherkin: full".into()
             })
         );
-        parse("p", &doc(&format!("{line}\nevery_days = 2\nmin_gap = \"1h\""))).unwrap();
+        parse(
+            "p",
+            &doc(&format!("{line}\nevery_days = 2\nmin_gap = \"1h\"")),
+        )
+        .unwrap();
         for (bad, why) in [
             (r#"after_run = { run_name = "n" }"#, "`workflow`"),
             (r#"after_run = { workflow = "w.yml" }"#, "`run_name`"),
-            (r#"after_run = { workflow = "w.yml", run_name = "" }"#, "`run_name`"),
+            (
+                r#"after_run = { workflow = "w.yml", run_name = "" }"#,
+                "`run_name`",
+            ),
             (r#"after_run = "w.yml""#, "table"),
-            (r#"after_run = { workflow = "w", run_name = "n", x = 1 }"#, "`x`"),
+            (
+                r#"after_run = { workflow = "w", run_name = "n", x = 1 }"#,
+                "`x`",
+            ),
             (&format!("{line}\nat = \"04:00\""), "build the tip"),
             (&format!("{line}\nwhen_drained = true"), "build the tip"),
         ] {
@@ -1412,13 +1423,21 @@ env = { CORPUS = "/mnt/nas" }
     #[test]
     fn an_at_schedule_reads_the_default_max_defer() {
         let get = |body: &str| {
-            let doc: DocumentMut = format!("[schedule.a]\nkind = \"ci\"\nworkflow = \"a.yml\"\n{body}")
-                .parse()
-                .unwrap();
-            parse("p", &doc).unwrap()[0].ci.clone().unwrap().max_defer_ms
+            let doc: DocumentMut =
+                format!("[schedule.a]\nkind = \"ci\"\nworkflow = \"a.yml\"\n{body}")
+                    .parse()
+                    .unwrap();
+            parse("p", &doc).unwrap()[0]
+                .ci
+                .clone()
+                .unwrap()
+                .max_defer_ms
         };
         assert_eq!(get("at = \"01:00\"\n"), Some(3 * 3_600_000));
-        assert_eq!(get("at = \"01:00\"\nmax_defer = \"5h\"\n"), Some(5 * 3_600_000));
+        assert_eq!(
+            get("at = \"01:00\"\nmax_defer = \"5h\"\n"),
+            Some(5 * 3_600_000)
+        );
         assert_eq!(get("when_quiet = \"30m\"\n"), None);
     }
 

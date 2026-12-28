@@ -290,7 +290,8 @@ pub fn sweep(d: &Arc<Daemon>) -> Vec<u64> {
         }
         let line = new.join("\n");
         // A cancelled task is told too when a script went: nothing else in it names the commit.
-        let note = !new.is_empty() && (!cancel || found.lines.iter().any(|l| l.contains("deleted")));
+        let note =
+            !new.is_empty() && (!cancel || found.lines.iter().any(|l| l.contains("deleted")));
         if note {
             let _ = d.emit(EventKind::TrackerEdited {
                 task: t.id,

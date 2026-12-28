@@ -186,9 +186,7 @@ async fn status(Shared(d): Shared<Arc<Daemon>>) -> Res {
 
 /// The store's two sets of read connections, for `mason status`.
 fn readers_json(s: mason_store::ReaderStats) -> Value {
-    let set = |x: mason_store::ReaderSet| {
-        json!({"connections": x.connections, "in_use": x.in_use, "waiting": x.waiting})
-    };
+    let set = |x: mason_store::ReaderSet| json!({"connections": x.connections, "in_use": x.in_use, "waiting": x.waiting});
     json!({"shared": set(s.shared), "reserved": set(s.reserved)})
 }
 

@@ -309,7 +309,10 @@ fn a_red_run_files_its_tickets_by_the_one_function_every_trigger_uses() {
         // Only the tasks this red run filed count: other work in the shared daemon's world
         // is not this test's to judge.
         let all = titles(&d);
-        let mine: Vec<&String> = all.iter().filter(|t| t.contains("CI/alpha/linux")).collect();
+        let mine: Vec<&String> = all
+            .iter()
+            .filter(|t| t.contains("CI/alpha/linux"))
+            .collect();
         assert_eq!(mine.len(), 1, "{trigger}: {all:?}");
         let other_ci: Vec<&String> = all
             .iter()

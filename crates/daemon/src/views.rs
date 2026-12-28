@@ -315,21 +315,10 @@ impl RowReads for Ctx<'_> {
     }
 
     fn freeze_fix(&self, w: &World, t: &Task) -> bool {
-        crate::attention::is_freeze_fix_in(
-            self.d,
-            w,
-            t,
-            now_ms(),
-            &self.ledger(),
-            &self.freezes(),
-        )
+        crate::attention::is_freeze_fix_in(self.d, w, t, now_ms(), &self.ledger(), &self.freezes())
     }
 
-    fn paused(
-        &self,
-        project: &str,
-        what: crate::attention::What,
-    ) -> Option<mason_store::PauseRow> {
+    fn paused(&self, project: &str, what: crate::attention::What) -> Option<mason_store::PauseRow> {
         crate::attention::paused_in(&self.pauses(), project, what).cloned()
     }
 
@@ -843,9 +832,18 @@ impl<'a> Ctx<'a> {
         if let Some(h) = self.pending_hold(t) {
             let review = self.review_view(t, &h);
             let (kind, ask) = match review.as_ref().map(|r| r.verdict.as_str()) {
-                Some("object") => ("review-objection", "The reviewer objects to a change to MASON's own rules"),
-                Some("failed") => ("review-failed", "The reviewer could not judge a change to MASON's own rules"),
-                Some(_) => ("review-unsure", "The reviewer wants you to decide a change to MASON's own rules"),
+                Some("object") => (
+                    "review-objection",
+                    "The reviewer objects to a change to MASON's own rules",
+                ),
+                Some("failed") => (
+                    "review-failed",
+                    "The reviewer could not judge a change to MASON's own rules",
+                ),
+                Some(_) => (
+                    "review-unsure",
+                    "The reviewer wants you to decide a change to MASON's own rules",
+                ),
                 None => ("hold", "Your approval of a change to MASON's own rules"),
             };
             let waiting_for = if review.is_some() {
@@ -2747,11 +2745,19 @@ impl<'a> Ctx<'a> {
         cur: &mut BatchCurrentStep,
         stuck_step: &mut String,
     ) -> Option<crate::landing_stuck::Verdict> {
-        let runs: Vec<String> = info.suites.iter().map(crate::batch_progress::line).collect();
+        let runs: Vec<String> = info
+            .suites
+            .iter()
+            .map(crate::batch_progress::line)
+            .collect();
         let a = crate::landing_stuck::assess(self.d, b, cur, &runs, info.limit_ms, self.now);
         cur.typical_ms = a.typical_ms.unwrap_or(0);
         let v = a.verdict?;
-        info.state.severity = if v.severity == "stuck" { "stuck" } else { "warn" };
+        info.state.severity = if v.severity == "stuck" {
+            "stuck"
+        } else {
+            "warn"
+        };
         info.state.reason = if info.state.reason.is_empty() {
             v.reason.clone()
         } else {
@@ -3993,7 +3999,12 @@ fn diagnosis_view(d: &Daemon, id: &str) -> mason_protocol::DiagnosisView {
             .flatten()
             .map(|l| mason_protocol::OwnerMessage {
                 id: l["id"].as_u64().unwrap_or(0),
-                role: if l["kind"] == "agent" { "agent" } else { "tool" }.into(),
+                role: if l["kind"] == "agent" {
+                    "agent"
+                } else {
+                    "tool"
+                }
+                .into(),
                 text: l["text"].as_str().unwrap_or_default().into(),
                 at_ms: l["at_ms"].as_u64().unwrap_or(0),
                 kind: l["kind"].as_str().unwrap_or("status").into(),
@@ -4289,12 +4300,7 @@ fn badge_planned(
     let g = &groups[i];
     line.lane = g.lane.name().into();
     line.lane_text = g.lane.badge().into();
-    let best = g
-        .tasks
-        .iter()
-        .filter_map(|t| x.ranks.get(t))
-        .min()
-        .copied();
+    let best = g.tasks.iter().filter_map(|t| x.ranks.get(t)).min().copied();
     let prio = best.map_or("", crate::landing::priority_of_rank);
     line.priority = prio.into();
     let mut rank = String::new();
@@ -5687,8 +5693,16 @@ mod batch_state_tests {
             moving.state.text
         );
         // A resolver that never returns: nothing for 31 minutes.
-        let quiet =
-            describe_batch_with(&b, &h, None, false, &[], now, Some((words, now - 31 * MIN)), false);
+        let quiet = describe_batch_with(
+            &b,
+            &h,
+            None,
+            false,
+            &[],
+            now,
+            Some((words, now - 31 * MIN)),
+            false,
+        );
         assert_eq!(quiet.state.severity, "stuck");
         assert!(
             quiet.state.reason.contains("no progress for 31 min"),
@@ -6108,7 +6122,10 @@ mod banner_level_tests {
             .collect();
         sink_routine(&mut b);
         let got: Vec<&str> = b.iter().map(|b| b.kind.as_str()).collect();
-        assert_eq!(got, ["paused", "release", "long_wait", "debt", "project_ready"]);
+        assert_eq!(
+            got,
+            ["paused", "release", "long_wait", "debt", "project_ready"]
+        );
     }
 
     #[test]
@@ -6154,7 +6171,10 @@ mod banner_level_tests {
         };
         let info = describe_batch(&b, &h, None, false, &held, 0);
         assert_eq!(info.held_back, vec![1]);
-        assert_eq!(info.members[0].standing, "sent back: crates/daemon/src/lib.rs");
+        assert_eq!(
+            info.members[0].standing,
+            "sent back: crates/daemon/src/lib.rs"
+        );
         assert_ne!(info.members[1].standing, info.members[0].standing);
     }
 
@@ -6292,9 +6312,18 @@ mod landing_card_tests {
         let (a, b, c) = (line(0), line(1), line(2));
         assert_eq!((a.lane.as_str(), a.lane_text.as_str()), ("rust", ""));
         assert_eq!(a.rank_text, "lands 1st · normal priority");
-        assert_eq!(a.waits_on.as_ref().unwrap().text, "1 of 1 Rust batch running");
-        assert_eq!((b.lane.as_str(), b.lane_text.as_str()), ("clients", "client-only"));
-        assert_eq!(b.kept_apart[0].text, "#2900: client-only, lands in its own batch");
+        assert_eq!(
+            a.waits_on.as_ref().unwrap().text,
+            "1 of 1 Rust batch running"
+        );
+        assert_eq!(
+            (b.lane.as_str(), b.lane_text.as_str()),
+            ("clients", "client-only")
+        );
+        assert_eq!(
+            b.kept_apart[0].text,
+            "#2900: client-only, lands in its own batch"
+        );
         assert_eq!(b.kept_apart[0].from_group, 1);
         assert_eq!(c.rank_text, "lands 3rd · high priority");
         let texts: Vec<&str> = c.kept_apart.iter().map(|k| k.text.as_str()).collect();
@@ -6321,7 +6350,10 @@ mod landing_card_tests {
         let out = keeps_out(&[k(2420, 1616), k(2421, 1616), k(5, 99)], 1616);
         let tasks: Vec<u64> = out.iter().map(|o| o.task).collect();
         assert_eq!(tasks, [2420, 2421]);
-        assert_eq!(out[0].text, "#2420: predicted conflict with #2769 (batch #1616)");
+        assert_eq!(
+            out[0].text,
+            "#2420: predicted conflict with #2769 (batch #1616)"
+        );
         assert!(keeps_out(&[k(1, 7)], 8).is_empty());
     }
 
@@ -6714,7 +6746,11 @@ mod tests {
         assert_eq!(stuck.severity, "stuck", "{}", stuck.reason);
         let waiting = state(true);
         assert_eq!(waiting.severity, "ok", "{}", waiting.reason);
-        assert!(!waiting.reason.contains("no progress"), "{}", waiting.reason);
+        assert!(
+            !waiting.reason.contains("no progress"),
+            "{}",
+            waiting.reason
+        );
     }
 
     use super::{batch_state, BatchFacts};
@@ -6765,10 +6801,7 @@ mod tests {
         let o = MoveOffer::from_target(pick(&accounts(), &states(), &req, "codex", None, true));
         assert_eq!(o.offered, "claude", "{o:?}");
         // Not pinned: the same accounts offer the move either way.
-        let free = Request {
-            pin: None,
-            ..req
-        };
+        let free = Request { pin: None, ..req };
         let o = MoveOffer::from_target(pick(&accounts(), &states(), &free, "codex", None, false));
         assert_eq!(o.offered, "claude");
     }

@@ -156,7 +156,9 @@ fn own_tests_over_the_limit_are_owed_and_not_red() {
     wait_for("it to land", 180, || w.landed(t));
     assert_eq!(named(&p.log), vec!["adds_fine"]);
     assert!(w.sent_back(t).is_none(), "{:?}", w.sent_back(t));
-    wait_for("the slow test to be owed", 60, || owes(&w, t, "suite:alpha"));
+    wait_for("the slow test to be owed", 60, || {
+        owes(&w, t, "suite:alpha")
+    });
 }
 
 #[test]
@@ -208,13 +210,15 @@ fn an_explicit_owner_bypass_is_recorded() {
     wait_for("it to land", 180, || w.landed(t));
     assert!(named(&p.log).is_empty(), "{:?}", lines(&p.log));
     assert_eq!(count(&p.log, "regression"), 0, "{:?}", lines(&p.log));
-    let rec = w
-        .d
-        .store
-        .latest_intervention(mason_daemon::suites::MINIMUM_BYPASS, t.0)
-        .unwrap()
-        .expect("recorded");
-    assert_eq!((rec.who.as_str(), rec.reason.as_str()), (owner.as_str(), "outage"));
+    let rec =
+        w.d.store
+            .latest_intervention(mason_daemon::suites::MINIMUM_BYPASS, t.0)
+            .unwrap()
+            .expect("recorded");
+    assert_eq!(
+        (rec.who.as_str(), rec.reason.as_str()),
+        (owner.as_str(), "outage")
+    );
     wait_for("the tests to be owed", 60, || owes(&w, t, "suite:alpha"));
 }
 

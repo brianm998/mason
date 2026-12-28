@@ -119,13 +119,12 @@ fn a_batch_red_only_where_the_base_is_red_lands_and_files_the_base_fix() {
     assert!(w.sent_back(t1).is_none() && w.sent_back(t2).is_none());
     assert!(w.on_main("x/one.txt") && w.on_main("x/two.txt"));
     // The base fix is filed all the same.
-    let filed = w
-        .d
-        .world()
-        .unwrap()
-        .tasks
-        .values()
-        .any(|t| t.title.contains("base"));
+    let filed =
+        w.d.world()
+            .unwrap()
+            .tasks
+            .values()
+            .any(|t| t.title.contains("base"));
     assert!(filed, "{}", stuck(&w, &[t1, t2]));
     assert!(
         notes(&w)
@@ -149,7 +148,9 @@ fn a_second_red_the_base_does_not_show_still_goes_down_the_ladder() {
         || stuck(&w, &[one, two]),
     );
     assert!(!w.landed(one) && !w.landed(two));
-    assert!(!notes(&w).iter().any(|n| n.contains("excused as the base's own")));
+    assert!(!notes(&w)
+        .iter()
+        .any(|n| n.contains("excused as the base's own")));
 }
 
 #[test]

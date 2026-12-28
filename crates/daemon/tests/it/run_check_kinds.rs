@@ -222,7 +222,10 @@ fn an_unknown_name_runs_nothing_and_a_project_with_no_mapping_is_as_before() {
 #[test]
 fn a_check_suite_holds_only_what_it_declares() {
     let def = mapped()
-        .replace("RAN-BUILD {packages}", "RAN-BUILD {packages} HELD=$MASON_HELD")
+        .replace(
+            "RAN-BUILD {packages}",
+            "RAN-BUILD {packages} HELD=$MASON_HELD",
+        )
         .replace(
             "RAN-UNIT {tests_for_change}",
             "RAN-UNIT {tests_for_change} HELD=$MASON_HELD",

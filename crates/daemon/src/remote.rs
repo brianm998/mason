@@ -23,9 +23,9 @@
 //! is added and `deny.toml` stays as it is. Only three named members are extracted, and only
 //! if they are regular files, because the zip is the runner's output and so untrusted.
 
-use crate::submit::BranchWorkflows;
 use crate::config::{ProjectCfg, RemoteCfg};
 use crate::daemon::{now_ms, Daemon};
+use crate::submit::BranchWorkflows;
 use mason_adapter_api::github_budget::{self, Priority};
 use mason_adapter_api::http::{Curl, Http};
 use mason_adapter_api::service::{ErrorKind, Observed, PollEvent, Poller};
@@ -1332,8 +1332,7 @@ impl AccountJobs {
         if !changed {
             return Ok(());
         }
-        let mut live: std::collections::BTreeMap<u64, (String, usize, String)> =
-            Default::default();
+        let mut live: std::collections::BTreeMap<u64, (String, usize, String)> = Default::default();
         for (id, name, _, created) in st.lists.iter().flatten() {
             if own_live.iter().any(|(o, _, _)| o == id) {
                 continue;
@@ -1595,10 +1594,8 @@ pub fn reconcile_plan(
         let Some(j) = own.get(&rid) else {
             plan.held += held_gha;
             if complete && held_gha > 0 {
-                plan.mismatches.push(format!(
-                    "run {rid} ({}): held {held_gha}, jobs 0",
-                    h.label
-                ));
+                plan.mismatches
+                    .push(format!("run {rid} ({}): held {held_gha}, jobs 0", h.label));
             }
             continue;
         };
@@ -1760,7 +1757,12 @@ pub const RECONCILE_GRACE_MS: u64 = 30 * 60 * 1000;
 impl Reconciler {
     /// Release the holders that name no run once they have been seen for longer than the
     /// orphan window. `true`: one was released.
-    fn release_orphans(&mut self, b: &crate::sched::Broker, holds: &[HoldRef], now_ms: u64) -> bool {
+    fn release_orphans(
+        &mut self,
+        b: &crate::sched::Broker,
+        holds: &[HoldRef],
+        now_ms: u64,
+    ) -> bool {
         let window = if self.orphan_ms == 0 {
             ORPHAN_WINDOW_MS
         } else {
@@ -1872,7 +1874,9 @@ impl Reconciler {
         }
         let unowned_live: u32 = plan.unowned.iter().map(|u| u.queued + u.running).sum();
         let held_only = plan.held.saturating_sub(unowned_live);
-        let broker_own = b.used(mason_scheduler::GHA).saturating_sub(self.last_other_running);
+        let broker_own = b
+            .used(mason_scheduler::GHA)
+            .saturating_sub(self.last_other_running);
         // A cancel is made only after a full walk of the records still names nothing.
         if !plan.cancel.is_empty() {
             let fresh = env.records(true);
@@ -1905,7 +1909,11 @@ impl Reconciler {
             other.gha_queued += u.queued;
             other.macos_running += u.macos.min(u.running);
             other.macos_queued += u.macos.saturating_sub(u.running);
-            parts.push(format!("unowned run {} {} jobs", u.run_id, u.running + u.queued));
+            parts.push(format!(
+                "unowned run {} {} jobs",
+                u.run_id,
+                u.running + u.queued
+            ));
         }
         if !parts.is_empty() {
             if !other.label.is_empty() {
@@ -2125,18 +2133,15 @@ pub fn take_leave(spec: &mut RunSpec) {
 
 /// Move the skip list out of a spec's env into `spec.skip`, when it was made for `kind`.
 pub fn take_skip(spec: &mut RunSpec, kind: &str) {
-    let Some(at) = spec
-        .env
-        .iter()
-        .position(|(k, _)| k == SKIP_TESTS_ENV)
-    else {
+    let Some(at) = spec.env.iter().position(|(k, _)| k == SKIP_TESTS_ENV) else {
         return;
     };
     let (_, v) = spec.env.remove(at);
     let mut lines = v.lines();
     if lines.next() == Some(kind) && spec.shard_command.is_some() {
         let skip: Vec<String> = lines.map(str::to_string).collect();
-        let union: std::collections::BTreeSet<&String> = spec.shard_lists.iter().flatten().collect();
+        let union: std::collections::BTreeSet<&String> =
+            spec.shard_lists.iter().flatten().collect();
         spec.skip = skip
             .into_iter()
             .filter(|n| union.is_empty() || union.contains(n))
@@ -2271,7 +2276,11 @@ fn workflow_lines(raw: &str) -> String {
 
 /// The workflow files the commit `rev` changes since its merge base with `base_ref`, as
 /// [`workflow_lines`]. Empty: none.
-pub(crate) fn workflow_content_at(repo: &Path, base_ref: &str, rev: &str) -> Result<String, String> {
+pub(crate) fn workflow_content_at(
+    repo: &Path,
+    base_ref: &str,
+    rev: &str,
+) -> Result<String, String> {
     let mb = git::run(repo, &["merge-base", base_ref, rev]).map_err(|e| e.to_string())?;
     let mut args = WORKFLOW_DIFF.to_vec();
     args.extend([mb.trim(), rev, "--", ".github/workflows"]);
@@ -3352,7 +3361,10 @@ pub(crate) fn collect_finished_map(site: &Site, dir: &Path, tip: &str) -> bool {
                 if !o.status.success() {
                     return Err(format!("cannot unpack {name}: {}", o.status));
                 }
-                covmap::accept(std::str::from_utf8(&o.stdout).map_err(|e| e.to_string())?, tip)
+                covmap::accept(
+                    std::str::from_utf8(&o.stdout).map_err(|e| e.to_string())?,
+                    tip,
+                )
             });
         let _ = std::fs::remove_file(&zip);
         match part {
@@ -3679,7 +3691,10 @@ fn read_artifact(zip: &Path, into: &Path) -> Result<Artifact, String> {
             .as_str()
             .filter(|p| matches!(*p, "build" | "run"))
             .map(str::to_string),
-        os: v["os"].as_str().filter(|s| !s.is_empty()).map(str::to_string),
+        os: v["os"]
+            .as_str()
+            .filter(|s| !s.is_empty())
+            .map(str::to_string),
         arch: v["arch"]
             .as_str()
             .filter(|s| !s.is_empty())
@@ -4769,7 +4784,13 @@ fn poll(
         // Artifacts can lag the run's end by a moment.
         if *misses >= 3 {
             return Ok(Step::Fail(no_artifact_why(
-                site, live, st, run.id, &run.url, &conclusion, now,
+                site,
+                live,
+                st,
+                run.id,
+                &run.url,
+                &conclusion,
+                now,
             )));
         }
         poller.observe(secs, Observed::Changed { etag: None });
@@ -4840,8 +4861,7 @@ fn download(
                 *f
             };
             st.save(rec);
-            if fails >= DOWNLOAD_FAILS_MAX
-                || now.saturating_sub(first) >= DOWNLOAD_FAILS_WINDOW_MS
+            if fails >= DOWNLOAD_FAILS_MAX || now.saturating_sub(first) >= DOWNLOAD_FAILS_WINDOW_MS
             {
                 Ok(Dl::Fail(format!(
                     "the artifact {name} of run {run} could not be downloaded ({fails} failures since the run ended): {e}"
@@ -5053,7 +5073,10 @@ fn no_artifact_message(
             step.name
         )
     } else if jobs.iter().any(|j| is_run_job(&j.name))
-        && !jobs.iter().filter(|j| is_run_job(&j.name)).any(step_started)
+        && !jobs
+            .iter()
+            .filter(|j| is_run_job(&j.name))
+            .any(step_started)
     {
         format!(
             "run {url} ended ({conclusion}) without a result artifact (the job {}: no step of it started)",
@@ -5875,9 +5898,9 @@ impl Grant {
                 .iter()
                 .all(|(k, n)| g.held.get(k).copied().unwrap_or(0) >= *n);
             g.given_up
-                || g.giver.as_ref().is_some_and(|gv| {
-                    gv.short_of(&units) || (!holds && gv.never_granted(&units))
-                })
+                || g.giver
+                    .as_ref()
+                    .is_some_and(|gv| gv.short_of(&units) || (!holds && gv.never_granted(&units)))
         };
         !released || self.ask_again(units, stop)
     }
@@ -7495,7 +7518,12 @@ pub fn reap_unrecorded_in(
         if !old {
             continue;
         }
-        note_cancel(roots, Some(r.id), Some(&r.branch), REAP_UNRECORDED_CANCEL_BY);
+        note_cancel(
+            roots,
+            Some(r.id),
+            Some(&r.branch),
+            REAP_UNRECORDED_CANCEL_BY,
+        );
         match site.gh.cancel_own_run(&r) {
             Ok(()) => {
                 tracing::info!(
@@ -8440,8 +8468,8 @@ pub fn wait_for_grant(
     if !granted {
         if over.get() && stop().is_none() {
             let waited = site.clock.now_ms().saturating_sub(began) / 1000;
-            let unit = live_move(site, &spec.tree_key)
-                .and_then(|m| (m.reserve)().map(|unit| (m, unit)));
+            let unit =
+                live_move(site, &spec.tree_key).and_then(|m| (m.reserve)().map(|unit| (m, unit)));
             let can_move = unit.is_some();
             if let Some((m, unit)) = unit {
                 m.moved(&spec.tree_key, unit);
@@ -10106,7 +10134,8 @@ mod tests {
     #[test]
     fn a_rerun_that_watches_no_suite_keeps_the_suites_skips() {
         let cmd = "bash scripts/run-changed-exit-scripts.sh";
-        let suite = mason_testing::Suite::new("exit-scripts", cmd, mason_testing::ParserKind::Regex);
+        let suite =
+            mason_testing::Suite::new("exit-scripts", cmd, mason_testing::ParserKind::Regex);
         let limit = Duration::from_secs(60);
         let sp = named_for(
             spec_for("p", "r", None, "true", limit, &[], "ubuntu-latest", ""),
@@ -10688,7 +10717,10 @@ mod tests {
             &[roots.path().to_path_buf()],
         );
         assert_eq!(gone.len(), 1);
-        assert_eq!(State::load(&rec).unwrap().cancelled_by, REAP_UNRECORDED_CANCEL_BY);
+        assert_eq!(
+            State::load(&rec).unwrap().cancelled_by,
+            REAP_UNRECORDED_CANCEL_BY
+        );
     }
 
     #[test]
@@ -11567,7 +11599,14 @@ mod tests {
         else {
             panic!("not done");
         };
-        assert!(gh.blackout.lock().unwrap().as_ref().unwrap().until.is_some());
+        assert!(gh
+            .blackout
+            .lock()
+            .unwrap()
+            .as_ref()
+            .unwrap()
+            .until
+            .is_some());
         (f, gh)
     }
 
@@ -12303,7 +12342,12 @@ mod tests {
             })
         });
         let record = dir.path().join("moves");
-        let m = NodeMove::new("test-step".into(), Duration::from_secs(after_s), record, reserve);
+        let m = NodeMove::new(
+            "test-step".into(),
+            Duration::from_secs(after_s),
+            record,
+            reserve,
+        );
         (m, dir)
     }
 
@@ -12586,9 +12630,15 @@ mod tests {
             let clk = clock();
             let s = site(&r, gh, clk.clone(), false);
             let logs = tempfile::tempdir().unwrap();
-            let e = execute(&s, &spec("x8"), logs.path(), &|| None, &Grant::borrowed(None, units_for("ubuntu-latest", 1)))
-                .err()
-                .unwrap();
+            let e = execute(
+                &s,
+                &spec("x8"),
+                logs.path(),
+                &|| None,
+                &Grant::borrowed(None, units_for("ubuntu-latest", 1)),
+            )
+            .err()
+            .unwrap();
             assert!(matches!(e, Fail::Environmental(_)), "{code}: {e:?}");
             let rec = record_path(logs.path(), "x8");
             if kept {
@@ -13338,7 +13388,11 @@ mod tests {
         shrink_adopted(&b, &std::collections::BTreeMap::from([(99, 5)]));
         assert_eq!(b.used("gha"), 8);
         shrink_adopted(&b, &std::collections::BTreeMap::from([(4242, 7)]));
-        assert_eq!(b.used("gha"), 1, "7 of 8 jobs done: one runner still in use");
+        assert_eq!(
+            b.used("gha"),
+            1,
+            "7 of 8 jobs done: one runner still in use"
+        );
         assert_eq!(b.adopted_remote().len(), 1, "the run is still counted");
         // A smaller count read later does not grow it, and every job done gives the last unit back.
         shrink_adopted(&b, &std::collections::BTreeMap::from([(4242, 2)]));
@@ -14212,7 +14266,8 @@ mod tests {
         let mut spec = sharded_spec("sh1", &lists);
         spec.width = width;
         let stop = || (gh.downloads.lock().unwrap().len() > 100).then_some(StopWhy::Skipped);
-        let Ok(Outcome::Done(f)) = execute_sharded(&site, &spec, &dir, &stop, &Grant::test()) else {
+        let Ok(Outcome::Done(f)) = execute_sharded(&site, &spec, &dir, &stop, &Grant::test())
+        else {
             panic!("the sharded run did not finish");
         };
         (f, gh, r)
@@ -14232,8 +14287,7 @@ mod tests {
     #[test]
     fn a_shard_that_never_downloads_ends_as_missing_beside_shards_that_do() {
         let outputs = [(A, 0), (C, 0), (D, 0)];
-        let (f, gh, _) =
-            run_shards_full(&outputs, vec![], 0, None, &[], false, &[(2, u32::MAX)]);
+        let (f, gh, _) = run_shards_full(&outputs, vec![], 0, None, &[], false, &[(2, u32::MAX)]);
         assert_eq!(f.output, format!("{A}{C}{D}"));
         assert_eq!((f.code, f.missing.len(), f.parts.len()), (0, 0, 3));
         assert!(downloads_of(&gh, 2) >= DOWNLOAD_FAILS_MAX as usize);
@@ -14418,7 +14472,8 @@ mod tests {
 
     #[test]
     fn a_shard_cut_off_at_the_step_limit_keeps_the_finished_shards_output_under_its_heading() {
-        let (f, _, _) = run_shards_full(&[(A, 0), (C, 0), (D, 0)], vec![], 0, None, &[2], true, &[]);
+        let (f, _, _) =
+            run_shards_full(&[(A, 0), (C, 0), (D, 0)], vec![], 0, None, &[2], true, &[]);
         assert!(f.timed_out, "{f:?}");
         assert!(
             f.output
@@ -14442,7 +14497,8 @@ mod tests {
     fn a_shard_with_output_and_no_result_before_the_limit_is_made_again_alone() {
         // A runner shut down part way: its upload has output and no result. Not a cut-off, not a
         // red: that shard runs again by itself and the others are kept.
-        let (f, gh, _) = run_shards_full(&[(A, 0), (C, 0), (D, 0)], vec![], 0, None, &[2], false, &[]);
+        let (f, gh, _) =
+            run_shards_full(&[(A, 0), (C, 0), (D, 0)], vec![], 0, None, &[2], false, &[]);
         assert!(!f.timed_out);
         assert_eq!((f.code, f.missing.len(), f.parts.len()), (0, 0, 3));
         assert_eq!(f.output, format!("{A}{C}{D}"));
@@ -14804,8 +14860,14 @@ mod tests {
         let now = parse_iso("2026-12-16T18:00:00Z").unwrap() * 1000;
         assert!(is_ghost_run(1, "2026-12-07T10:00:00Z", true, now));
         assert!(!is_ghost_run(1, "2026-12-16T17:00:00Z", true, now), "young");
-        assert!(!is_ghost_run(1, "2026-12-07T10:00:00Z", false, now), "has jobs");
-        assert!(!is_ghost_run(0, "2026-12-07T10:00:00Z", true, now), "running list");
+        assert!(
+            !is_ghost_run(1, "2026-12-07T10:00:00Z", false, now),
+            "has jobs"
+        );
+        assert!(
+            !is_ghost_run(0, "2026-12-07T10:00:00Z", true, now),
+            "running list"
+        );
         assert!(!is_ghost_run(1, "", true, now), "age unknown");
 
         // Through the poll: the ghost counts nothing, and its jobs are read once, not again.
@@ -15764,8 +15826,14 @@ mod tests {
             let gh = FakeGh::new(&r, &zip, Mode::Hung);
             let s = site(&r, gh.clone(), clock(), false);
             let logs = tempfile::tempdir().unwrap();
-            let out = execute(&s, &spec(ID), logs.path(), &stop_after_dispatch(&gh), &Grant::test())
-                .unwrap();
+            let out = execute(
+                &s,
+                &spec(ID),
+                logs.path(),
+                &stop_after_dispatch(&gh),
+                &Grant::test(),
+            )
+            .unwrap();
             assert!(matches!(out, Outcome::Stopped(StopWhy::Detached)));
             assert!(gh.cancels.lock().unwrap().is_empty(), "no cancel was sent");
             assert!(!refs(&r.bare).is_empty(), "the ref stays for the run");
@@ -15790,7 +15858,14 @@ mod tests {
             let gh = FakeGh::new(&r, &zip, Mode::Normal);
             let s = site(&r, gh.clone(), clock(), false);
             let logs = tempfile::tempdir().unwrap();
-            execute(&s, &spec(ID), logs.path(), &stop_after_dispatch(&gh), &Grant::test()).unwrap();
+            execute(
+                &s,
+                &spec(ID),
+                logs.path(),
+                &stop_after_dispatch(&gh),
+                &Grant::test(),
+            )
+            .unwrap();
             let rec = record_path(logs.path(), ID);
             assert!(mark_cancelled(&rec, "yield to #7").is_some());
             assert_eq!(State::load(&rec).unwrap().cancelled_by, "yield to #7");
@@ -15808,8 +15883,14 @@ mod tests {
             let gh = FakeGh::new(&r, &zip, Mode::Normal);
             let s = site(&r, gh.clone(), clock(), false);
             let logs = tempfile::tempdir().unwrap();
-            let out = execute(&s, &spec(ID), logs.path(), &stop_after_dispatch(&gh), &Grant::test())
-                .unwrap();
+            let out = execute(
+                &s,
+                &spec(ID),
+                logs.path(),
+                &stop_after_dispatch(&gh),
+                &Grant::test(),
+            )
+            .unwrap();
             assert!(matches!(out, Outcome::Stopped(StopWhy::Detached)));
             let pushes = gh.dispatches.lock().unwrap().len();
             assert_eq!(live_run_ids(logs.path(), "covmap-"), vec![ID.to_string()]);
@@ -15828,16 +15909,25 @@ mod tests {
         fn a_run_cancelled_inside_its_run_step_is_not_reported_as_a_setup_failure() {
             let cancelled = vec![job(
                 "run (1)",
-                vec![("inputs match run.json", Some("success")), ("run", Some("cancelled"))],
+                vec![
+                    ("inputs match run.json", Some("success")),
+                    ("run", Some("cancelled")),
+                ],
             )];
             let m = no_artifact_message(&cancelled, "shutdown", "u", "cancelled");
-            assert!(m.contains("cancelled during the `run` step, by shutdown"), "{m}");
+            assert!(
+                m.contains("cancelled during the `run` step, by shutdown"),
+                "{m}"
+            );
             assert!(!m.contains("failed in setup"), "{m}");
             let m = no_artifact_message(&cancelled, "", "u", "cancelled");
             assert!(m.contains("not by MASON"), "{m}");
             let setup = vec![job(
                 "run",
-                vec![("inputs match run.json", Some("failure")), ("run", Some("skipped"))],
+                vec![
+                    ("inputs match run.json", Some("failure")),
+                    ("run", Some("skipped")),
+                ],
             )];
             let m = no_artifact_message(&setup, "", "u", "failure");
             assert!(m.contains("failed in setup"), "{m}");
@@ -15859,10 +15949,7 @@ mod tests {
         #[test]
         fn every_cancel_records_who_cancelled_the_run() {
             token();
-            for (why, by) in [
-                (StopWhy::Skipped, "owner"),
-                (StopWhy::Gone, "shutdown"),
-            ] {
+            for (why, by) in [(StopWhy::Skipped, "owner"), (StopWhy::Gone, "shutdown")] {
                 let r = repo();
                 let t = tempfile::tempdir().unwrap();
                 let zip = artifact(t.path(), GREEN, 0, None);
@@ -15990,7 +16077,10 @@ mod tests {
         let mut r = Reconciler::default();
         let (view, _) = reconcile_once(&mut r, &b, &own, &env, 1);
         assert_eq!(b.used("gha"), 3);
-        assert_eq!(view.mismatches, vec!["run 5 (#1 test step): held 3, jobs 8"]);
+        assert_eq!(
+            view.mismatches,
+            vec!["run 5 (#1 test step): held 3, jobs 8"]
+        );
     }
 
     #[test]

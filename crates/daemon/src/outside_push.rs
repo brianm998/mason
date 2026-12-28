@@ -262,10 +262,13 @@ pub(crate) fn record_red_as(
                 },
             ));
             let why = format!("`{suite}` red at {} ({found})", short(tip));
-            let fix = crate::base_fix_once::join_existing_fix(d, pid, project, &group, tip, 0, &why)
-                .or_else(|| {
-                    crate::base_fix_once::file_or_join(d, pid, suite, &error, tip, 0, &why, &body)
-                });
+            let fix =
+                crate::base_fix_once::join_existing_fix(d, pid, project, &group, tip, 0, &why)
+                    .or_else(|| {
+                        crate::base_fix_once::file_or_join(
+                            d, pid, suite, &error, tip, 0, &why, &body,
+                        )
+                    });
             if let Some(n) = fix {
                 for t in &group {
                     let _ = d.store.ledger_set_fix(suite, t, n);
@@ -380,11 +383,7 @@ fn watch(
     }
     let listed: Vec<String> = git::run(
         &p.path,
-        &[
-            "rev-list",
-            "--first-parent",
-            &format!("{}..{tip}", w.last),
-        ],
+        &["rev-list", "--first-parent", &format!("{}..{tip}", w.last)],
     )
     .ok()?
     .lines()

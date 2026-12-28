@@ -97,7 +97,9 @@ fn a_grant_below_the_minimum_gives_its_unit_back_while_it_waits() {
     let g = grant.clone();
     // The run needs at least 4: it asks again, which first gives the unit it holds back.
     let h = std::thread::spawn(move || {
-        let ok = g.ask_again(mason_daemon::remote::units_for("ubuntu-latest", 4), &|| None);
+        let ok = g.ask_again(mason_daemon::remote::units_for("ubuntu-latest", 4), &|| {
+            None
+        });
         tx.send(ok).unwrap();
     });
     waiting(&d, 1);

@@ -90,8 +90,11 @@ impl Triage {
             .iter()
             .filter_map(|(suite, tests)| {
                 let passed = passes.get(suite)?;
-                let seen: Vec<String> =
-                    tests.iter().filter(|t| passed.contains(t)).cloned().collect();
+                let seen: Vec<String> = tests
+                    .iter()
+                    .filter(|t| passed.contains(t))
+                    .cloned()
+                    .collect();
                 (!seen.is_empty()).then(|| (suite.clone(), seen))
             })
             .collect()
