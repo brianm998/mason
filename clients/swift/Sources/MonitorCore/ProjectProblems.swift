@@ -326,6 +326,8 @@ extension MonitorModel {
                 problemSheet = nil
                 problemNotice = Self.said(r.json)
                 subscribe?()
+                // "Open a session": the daemon opened one, so show it.
+                if let id = Self.session(r.json) { openOwnerSession(id) }
             } else {
                 problemSheet?.sending = false
                 problemSheet?.error = r.error
@@ -339,6 +341,11 @@ extension MonitorModel {
                 diagnosisChatError = r.error
             }
         }
+    }
+
+    static func session(_ json: String) -> UInt64? {
+        guard let d = json.data(using: .utf8), let o = (try? JSONSerialization.jsonObject(with: d)) as? [String: Any] else { return nil }
+        return (o["session"] as? NSNumber)?.uint64Value
     }
 
     static func said(_ json: String) -> String {
