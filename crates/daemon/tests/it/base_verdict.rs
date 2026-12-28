@@ -163,6 +163,8 @@ fn an_exit_script_no_landed_change_picked_files_a_fix_and_leaves_it_green() {
         &[
             ("scripts/run-changed-exit-scripts.sh", RUNNER),
             ("scripts/exit/s1.sh", "exit 1\n"),
+            // Both systems have a row, so the slice's record matches this machine's.
+            ("scripts/exit/macos-only.txt", "s1 test\n"),
         ],
         false,
         &|d| format!("{d}{EXIT_SUITE}"),
