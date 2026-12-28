@@ -1817,6 +1817,7 @@ impl Landing {
                 footprint: Footprint::default(),
                 link: Arc::new(Link::default()),
                 red: false,
+                solo: false,
             });
         }
     }
@@ -26437,6 +26438,7 @@ mod red_lane_plan_tests {
             footprint: Default::default(),
             link,
             red: false,
+            solo: false,
         }
     }
 
