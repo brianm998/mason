@@ -288,6 +288,8 @@ struct Link {
     tip: Mutex<Tip>,
     /// It went red once: nothing stacks on it again, whatever its reruns find.
     failed: std::sync::atomic::AtomicBool,
+    /// The tree now in `tip` was red when verified, whatever came of it after.
+    went_red: std::sync::atomic::AtomicBool,
     /// The batch this one is (or was last) stacked on.
     ahead: Mutex<Option<Arc<Link>>>,
     /// The owner abandoned the batch (`POST /batches/{id}/abandon`), with this reason: its runs
@@ -362,13 +364,39 @@ impl Link {
 struct Stack {
     ahead: Arc<Link>,
     sha: String,
+    /// The repository both commits are in.
+    repo: PathBuf,
     /// Latched: once the result stopped counting it never counts again.
     lost: std::sync::atomic::AtomicBool,
+    /// What git said of the commit the batch ahead landed, once asked (task 4328).
+    folded: std::sync::OnceLock<bool>,
 }
 
 impl Stack {
+    /// Did the batch ahead, never red, land the tree built on with nothing but the base's
+    /// own new commits folded into it (task 4328)?
+    fn base_folded(&self, landed: &str) -> bool {
+        !self.ahead.failed()
+            && !self.ahead.went_red.load(std::sync::atomic::Ordering::SeqCst)
+            && *self
+                .folded
+                .get_or_init(|| git::only_base_folded_in(&self.repo, &self.sha, landed))
+    }
+
+    /// Does what the batch ahead landed hold what this tree was built on?
+    fn holds_landed(&self, landed: &str) -> bool {
+        plan::usable_result(&self.sha, landed) || self.base_folded(landed)
+    }
+
+    /// Did the batch ahead land another commit than the one built on, which still counts?
+    fn landed_on_moved_base(&self) -> bool {
+        matches!(self.ahead.tip(), Tip::Done(Some(c))
+            if !plan::usable_result(&self.sha, &c) && self.base_folded(&c))
+    }
+
     /// Why nothing run on this tree counts any more, if so: the batch ahead went red, was
-    /// rebuilt, ended without landing, or landed another commit than the one built on.
+    /// rebuilt, ended without landing, or landed something other than the tree built on and
+    /// the base's own new commits.
     fn lost(&self) -> Option<String> {
         use std::sync::atomic::Ordering::SeqCst;
         let n = self.ahead.batch.load(SeqCst);
@@ -381,7 +409,7 @@ impl Stack {
             return Some(why());
         }
         let holds = match self.ahead.tip() {
-            Tip::Done(Some(c)) => plan::usable_result(&self.sha, &c),
+            Tip::Done(Some(c)) => self.holds_landed(&c),
             Tip::Verifying(h) => !self.ahead.failed() && plan::usable_result(&self.sha, &h),
             Tip::Assembling | Tip::Done(None) => false,
         };
@@ -392,9 +420,9 @@ impl Stack {
         Some(why())
     }
 
-    /// Has the base got the commit this tree was built on?
+    /// Has the base got the tree this one was built on?
     fn landed(&self) -> bool {
-        matches!(self.ahead.tip(), Tip::Done(Some(c)) if plan::usable_result(&self.sha, &c))
+        matches!(self.ahead.tip(), Tip::Done(Some(c)) if self.holds_landed(&c))
     }
 }
 
@@ -7866,7 +7894,9 @@ impl Runner {
                     break Some(Arc::new(Stack {
                         ahead: l,
                         sha,
+                        repo: self.project().path.clone(),
                         lost: Default::default(),
+                        folded: Default::default(),
                     }))
                 }
                 Tip::Assembling if !l.failed() => {
@@ -8984,6 +9014,9 @@ impl Runner {
             // The batches behind may build on this tree from here on; a forced one is never
             // verified, so nothing is built on it.
             if !force {
+                self.link
+                    .went_red
+                    .store(false, std::sync::atomic::Ordering::SeqCst);
                 self.link.set_tip(Tip::Verifying(asm.head.clone()));
                 d.landing.wake();
             }
@@ -9081,6 +9114,11 @@ impl Runner {
                     .unwrap_or_else(|e| e.into_inner())
                     .clone()
             };
+            if !vr.green {
+                self.link
+                    .went_red
+                    .store(true, std::sync::atomic::Ordering::SeqCst);
+            }
             if !vr.green
                 && d.landing
                     .lock()
@@ -9099,7 +9137,10 @@ impl Runner {
                         .store(true, std::sync::atomic::Ordering::SeqCst);
                 }
                 self.step(StepId::WaitingAhead);
-                if !self.wait_for_ahead(s) {
+                let landed = self.wait_for_ahead(s);
+                // A red is not reused across a moved base: it may have been the batch ahead's.
+                let red_on_moved = landed && !vr.green && s.landed_on_moved_base();
+                if !landed || red_on_moved {
                     // Thrown away, whatever it said: rebuild on the last good tree. That is
                     // not one of the batch's own rounds.
                     let _ = self.take_service_error();
@@ -9112,10 +9153,23 @@ impl Runner {
                         .failed
                         .store(false, std::sync::atomic::Ordering::SeqCst);
                     let n = s.ahead.batch.load(std::sync::atomic::Ordering::SeqCst);
-                    note = format!(
-                        "rebuilt: batch #{n} ahead did not land the tree this one was built on"
-                    );
+                    note = if red_on_moved {
+                        format!(
+                            "rebuilt: batch #{n} ahead landed on a moved base and this batch \
+                             was red on its tree; a red is not reused"
+                        )
+                    } else {
+                        format!(
+                            "rebuilt: batch #{n} ahead did not land the tree this one was built on"
+                        )
+                    };
                     self.say(&format!("batch #{batch_id}: {note}"));
+                    if red_on_moved {
+                        self.sub_notes
+                            .lock()
+                            .unwrap_or_else(|e| e.into_inner())
+                            .push(note.clone());
+                    }
                     if s.ahead.failed() || matches!(s.ahead.tip(), Tip::Done(None)) {
                         self.link.set_ahead(s.ahead.ahead());
                     }
@@ -9123,7 +9177,20 @@ impl Runner {
                     continue 'outer;
                 }
                 // The base holds what this tree was built on: its result counts, and the
-                // batch goes on as any other.
+                // batch goes on as any other. A base that moved under the batch ahead is one
+                // that moved under this batch too: promoting folds it in and checks it.
+                if s.landed_on_moved_base() {
+                    let n = s.ahead.batch.load(std::sync::atomic::Ordering::SeqCst);
+                    let kept = format!(
+                        "kept: batch #{n} ahead landed the tree this one was built on with only \
+                         the base's new commits folded in"
+                    );
+                    self.say(&format!("batch #{batch_id}: {kept}"));
+                    self.sub_notes
+                        .lock()
+                        .unwrap_or_else(|e| e.into_inner())
+                        .push(kept);
+                }
                 self.set_stack(None);
                 self.link.set_ahead(None);
             }
