@@ -1788,6 +1788,11 @@ pub struct LedgerRow {
 /// How long a base-red ledger entry excuses anything before the owner must renew or fix it.
 pub const KNOWN_RED_TTL_MS: u64 = 14 * 86_400_000;
 
+/// What a `fail_regex` parser gives as the message of every failure: it says nothing of how the
+/// test failed. Read as an error it made any two reds of one test the same, so a run that broke a
+/// base-red test another way was excused. Ledger entries written with it record no error.
+pub const NO_MESSAGE: &str = "matched fail_regex";
+
 impl Store {
     /// Open or create the database, migrate it, and bring projections up to
     /// date with the log.
@@ -9940,10 +9945,10 @@ impl Store {
             )?;
             let n = c.execute(
                 "UPDATE quarantine SET last_seen_ms = ?3, \
-                 first_error = CASE WHEN first_error = '' THEN ?4 ELSE first_error END, \
+                 first_error = CASE WHEN first_error IN ('', ?6) THEN ?4 ELSE first_error END, \
                  project = CASE WHEN project = '' THEN ?5 ELSE project END \
                  WHERE suite = ?1 AND test = ?2",
-                params![s, t, now_ms as i64, e, p],
+                params![s, t, now_ms as i64, e, p, NO_MESSAGE],
             )?;
             if n > 0 {
                 return Ok(false);
@@ -9957,6 +9962,28 @@ impl Store {
         });
         self.shared.ledger_epoch.fetch_add(1, Ordering::SeqCst);
         written
+    }
+
+    /// Store `first_error`, as a run at the base gave it, in the base-red entry of `test` if it
+    /// records none. Never adds an entry.
+    pub fn ledger_fill_error(
+        &self,
+        suite: &str,
+        test: &str,
+        first_error: &str,
+    ) -> Result<(), StoreError> {
+        let (s, t, e) = (suite.to_string(), test.to_string(), first_error.to_string());
+        if e.is_empty() {
+            return Ok(());
+        }
+        self.write(move |c| {
+            c.execute(
+                "UPDATE quarantine SET first_error = ?3 \
+                 WHERE suite = ?1 AND test = ?2 AND source = 'base' AND first_error IN ('', ?4)",
+                params![s, t, e, NO_MESSAGE],
+            )
+            .map(|_| ())
+        })
     }
 
     /// The unexpired base-red entries for `suite`: `(test, first_error)`. What may excuse a red.
