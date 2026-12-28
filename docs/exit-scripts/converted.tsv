@@ -15,7 +15,7 @@ s1026.sh	9	row	s1026_conformance_check_expected_root_expected_actual
 s1026.sh	11	row	s1026_settled_is_a_signal_not_a
 s1026.sh	12	row	s1026_applied_up_to
 s1026.sh	14	row	s1026_val_unmoved_model_demo
-s1026.sh	15	dropped	replaced by exit_scripts_shrunk::every_exit_script_parses (bash -n on each)
+s1026.sh	15	dropped	replaced by scripts/check-shrunk-scripts.py (bash -n on each)
 s1039.sh	7	row	s1039_unset_mason_exit_shard
 s1039.sh	8	dropped	a sharded run sets it for s249 and s782
 s1039.sh	9	dropped	only runs s249, which the runner runs anyway
@@ -35,7 +35,7 @@ s1068.sh	12	row	s1068_demo_views_3
 s1068.sh	13	row	s1026_applied_up_to
 s1068.sh	14	row	s1068_60_000
 s1068.sh	15	dropped	wording of a stage note or decision record
-s1068.sh	16	dropped	replaced by exit_scripts_shrunk::every_exit_script_parses (bash -n on each)
+s1068.sh	16	dropped	replaced by scripts/check-shrunk-scripts.py (bash -n on each)
 s1081.sh	7	row	s1081_fn_reached
 s1081.sh	8	row	s1068_demo_views_3
 s1081.sh	9	dropped	the test a_demo_wait_leaves_only_once_the_target_is_reached in crates/conformance/src/main.rs runs in its suite
@@ -50,7 +50,7 @@ s1100.sh	13	dropped	the script it checked is removed by this change
 s1100.sh	14	dropped	only runs s1026 and s1068 (converted here), which the runner runs anyway
 s1102.sh	6	row	s1102_counts_1_total_40
 s1102.sh	7	row	s1102_total_source_expected
-s1102.sh	8	dropped	replaced by exit_scripts_shrunk::every_exit_script_parses (bash -n on each)
+s1102.sh	8	dropped	replaced by scripts/check-shrunk-scripts.py (bash -n on each)
 s1102.sh	9	dropped	only runs s1068 and s1026 (converted here), which the runner runs anyway
 s1102.sh	10	dropped	only runs s1068 and s1026 (converted here), which the runner runs anyway
 s1104.sh	7	row	s1104_covered_model_lastviewseq_seq
@@ -122,7 +122,7 @@ s1482.sh	8	dropped	only runs s759 (sharded in CI), which the runner runs anyway
 s1483.sh	7	row	s1483_grep_v_mason_exit_time_grep
 s1483.sh	8	dropped	only runs s759, which the runner runs anyway
 s1484.sh	7	dropped	only runs s299, which the runner runs anyway
-s1484.sh	8	dropped	replaced by exit_scripts_shrunk::every_exit_script_parses (bash -n on each)
+s1484.sh	8	dropped	replaced by scripts/check-shrunk-scripts.py (bash -n on each)
 s1556.sh	6	row	s1556_fn_split_not_run
 s1556.sh	7	row	s1556_delete_from_flaky_where_test_like
 s1569.sh	5	row	s1569_stuck_host_guidance
@@ -308,8 +308,8 @@ s2394.sh	11	row	s2394_internal_fun_minitaskgraph_n_n_n
 s2394.sh	12	row	s2394_internal_fun_minitaskgraph_n_n_n_2
 s2402.sh	7	row	s2402_already_hold_these_values
 s2407.sh	7	row	s2278_mason_it_modules_it_modules
-s2407.sh	8	dropped	replaced by exit_scripts_shrunk::the_daemon_has_few_top_level_test_targets
-s2407.sh	13	dropped	replaced by exit_scripts_shrunk::the_daemon_has_few_top_level_test_targets
+s2407.sh	8	dropped	replaced by scripts/check-shrunk-scripts.py
+s2407.sh	13	dropped	replaced by scripts/check-shrunk-scripts.py
 s2407.sh	16	dropped	wording of a source comment
 s2408.sh	4	dropped	wording of a stage note or decision record
 s2408.sh	5	dropped	wording of a stage note or decision record
@@ -457,7 +457,7 @@ s2924.sh	9	row	s2924_hosts_cards
 s2924.sh	10	row	s2924_hosts_card
 s2924.sh	11	row	s2924_fun_cards
 s2924.sh	12	row	s2924_feature_home_hosts_n_n_n
-s298.sh	6	dropped	replaced by exit_scripts_shrunk::no_tracked_file_ends_in_dash_e
+s298.sh	6	dropped	replaced by scripts/check-shrunk-scripts.py
 s3029.sh	9	row	s3029_home_needs_you
 s3029.sh	9	row	s3029_home_open_landing
 s3029.sh	9	row	s3029_hosts_card
@@ -536,28 +536,28 @@ s597.sh	8	row	s597_test_it_apns
 s597.sh	9	dropped	the script it checked is removed by this change
 s597.sh	10	row	s597_test_apns_limits
 s597.sh	11	dropped	the crate or the module's users do not compile without it
-s599.sh	4	dropped	replaced by exit_scripts_shrunk::every_smoke_test_target_exists
-s599.sh	5	dropped	replaced by exit_scripts_shrunk::every_smoke_test_target_exists
-s599.sh	6	dropped	replaced by exit_scripts_shrunk::every_smoke_test_target_exists
-s599.sh	7	dropped	replaced by exit_scripts_shrunk::every_smoke_test_target_exists
-s599.sh	8	dropped	replaced by exit_scripts_shrunk::every_smoke_test_target_exists
-s599.sh	9	dropped	replaced by exit_scripts_shrunk::every_smoke_test_target_exists
-s599.sh	10	dropped	replaced by exit_scripts_shrunk::every_smoke_test_target_exists
-s599.sh	11	dropped	replaced by exit_scripts_shrunk::every_smoke_test_target_exists
-s599.sh	12	dropped	replaced by exit_scripts_shrunk::every_smoke_test_target_exists
-s599.sh	13	dropped	replaced by exit_scripts_shrunk::every_smoke_test_target_exists
-s599.sh	14	dropped	replaced by exit_scripts_shrunk::every_smoke_test_target_exists
-s599.sh	15	dropped	replaced by exit_scripts_shrunk::every_smoke_test_target_exists
-s599.sh	16	dropped	replaced by exit_scripts_shrunk::every_smoke_test_target_exists
-s599.sh	17	dropped	replaced by exit_scripts_shrunk::every_smoke_test_target_exists
-s599.sh	18	dropped	replaced by exit_scripts_shrunk::every_smoke_test_target_exists
-s599.sh	19	dropped	replaced by exit_scripts_shrunk::every_smoke_test_target_exists
-s599.sh	20	dropped	replaced by exit_scripts_shrunk::every_smoke_test_target_exists
-s599.sh	21	dropped	replaced by exit_scripts_shrunk::every_smoke_test_target_exists
+s599.sh	4	dropped	replaced by scripts/check-shrunk-scripts.py
+s599.sh	5	dropped	replaced by scripts/check-shrunk-scripts.py
+s599.sh	6	dropped	replaced by scripts/check-shrunk-scripts.py
+s599.sh	7	dropped	replaced by scripts/check-shrunk-scripts.py
+s599.sh	8	dropped	replaced by scripts/check-shrunk-scripts.py
+s599.sh	9	dropped	replaced by scripts/check-shrunk-scripts.py
+s599.sh	10	dropped	replaced by scripts/check-shrunk-scripts.py
+s599.sh	11	dropped	replaced by scripts/check-shrunk-scripts.py
+s599.sh	12	dropped	replaced by scripts/check-shrunk-scripts.py
+s599.sh	13	dropped	replaced by scripts/check-shrunk-scripts.py
+s599.sh	14	dropped	replaced by scripts/check-shrunk-scripts.py
+s599.sh	15	dropped	replaced by scripts/check-shrunk-scripts.py
+s599.sh	16	dropped	replaced by scripts/check-shrunk-scripts.py
+s599.sh	17	dropped	replaced by scripts/check-shrunk-scripts.py
+s599.sh	18	dropped	replaced by scripts/check-shrunk-scripts.py
+s599.sh	19	dropped	replaced by scripts/check-shrunk-scripts.py
+s599.sh	20	dropped	replaced by scripts/check-shrunk-scripts.py
+s599.sh	21	dropped	replaced by scripts/check-shrunk-scripts.py
 s599.sh	22	row	s2278_mason_it_modules_it_modules
-s599.sh	24	dropped	replaced by exit_scripts_shrunk::every_smoke_test_target_exists
-s599.sh	25	dropped	replaced by exit_scripts_shrunk::every_smoke_test_target_exists
-s604.sh	6	dropped	replaced by exit_scripts_shrunk::every_exit_script_parses (bash -n on each)
+s599.sh	24	dropped	replaced by scripts/check-shrunk-scripts.py
+s599.sh	25	dropped	replaced by scripts/check-shrunk-scripts.py
+s604.sh	6	dropped	replaced by scripts/check-shrunk-scripts.py (bash -n on each)
 s604.sh	7	row	s592_failed_scripts
 s604.sh	8	row	s604_exit_fail
 s611.sh	6	dropped	the lint suites run check-spdx.sh
@@ -572,12 +572,12 @@ s630.sh	10	dropped	only runs s602 (sharded in CI), which the runner runs anyway
 s637.sh	9	dropped	wording of a stage note or decision record
 s637.sh	10	dropped	wording of a stage note or decision record
 s637.sh	11	row	s637_mason_no_gui_1_bash_scripts
-s640.sh	7	dropped	replaced by exit_scripts_shrunk::every_exit_script_parses (bash -n on each)
+s640.sh	7	dropped	replaced by scripts/check-shrunk-scripts.py (bash -n on each)
 s640.sh	8	row	s640_median
 s640.sh	11	row	s640_sleep_3_n_3_13_n
 s641.sh	4	dropped	only runs s597 (converted here), which the runner runs anyway
 s641.sh	5	dropped	only runs s597 (converted here), which the runner runs anyway
-s641.sh	6	dropped	replaced by exit_scripts_shrunk::no_exit_script_names_a_folded_test_target
+s641.sh	6	dropped	replaced by scripts/check-shrunk-scripts.py
 s641.sh	7	dropped	the script it checked is removed by this change
 s641.sh	8	dropped	only runs s597 (converted here), which the runner runs anyway
 s641.sh	9	dropped	only runs s597 (converted here), which the runner runs anyway

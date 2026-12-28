@@ -17,6 +17,25 @@ fn checks(gate: &std::path::Path) -> String {
     format!("#!/bin/sh\necho \"$1\" >> {g}/ran\necho \"1..1\"\necho \"ok 1 - $1\"\n")
 }
 
+/// As `checks`, but `integration` says in `started` that it began and then holds until `go`
+/// exists: a run that completes appends to `done`, one that is stopped or still held does not.
+fn held_checks(gate: &std::path::Path) -> String {
+    let g = gate.display();
+    format!(
+        r#"#!/bin/sh
+if [ "$1" = integration ]; then
+  trap 'exit 143' TERM HUP INT
+  echo x > {g}/started
+  while [ ! -f {g}/go ] && [ -d {g} ] && kill -0 {owner} 2>/dev/null; do sleep 0.1; done
+fi
+echo "$1" >> {g}/done
+echo "1..1"
+echo "ok 1 - $1"
+"#,
+        owner = std::process::id()
+    )
+}
+
 fn land_now(w: &W, t: TaskId) -> serde_json::Value {
     let d = w.d.clone();
     let owner = d.cfg.owner_names[0].clone();
@@ -93,7 +112,10 @@ fn land_now_on_a_red_batch_says_the_batch_is_red() {
 
 #[test]
 fn land_now_on_a_queued_task_skips_the_suites_beside_another_batch() {
-    let (w, t, gate) = world_with_task();
+    let gate = tempfile::tempdir().unwrap();
+    let script = held_checks(gate.path());
+    let w = world(NOW_TOML, &[("checks.sh", &script)]);
+    let t = w.task("one", &[("x/one.integration", "1")]);
     // Another batch of the project is verifying, and stays so.
     w.d.store
         .add_batch("scratch", "99999", mason_daemon::daemon::now_ms())
@@ -102,14 +124,20 @@ fn land_now_on_a_queued_task_skips_the_suites_beside_another_batch() {
     assert!(n.contains("does not wait for batch"), "{n}");
     assert!(n.contains("lint and the build floor"), "{n}");
     wait_for("the task to land", 180, || w.landed(t));
+    // The owed suite is paid on the base as soon as the task has landed, possibly before this
+    // test looks: hold that run, so that only the landing itself could have completed one.
+    wait_for("the owed suite's run after the merge", 180, || {
+        gate.path().join("started").exists()
+    });
     assert!(
-        !std::fs::read_to_string(gate.path().join("ran"))
+        !std::fs::read_to_string(gate.path().join("done"))
             .unwrap_or_default()
             .contains("integration"),
         "the suite was skipped"
     );
     let debts = w.d.store.debts(Some(t.0), true).unwrap();
     assert!(!debts.is_empty(), "its skipped suites are owed");
+    std::fs::write(gate.path().join("go"), "").unwrap();
 }
 
 #[test]

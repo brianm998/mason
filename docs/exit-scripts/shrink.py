@@ -70,7 +70,7 @@ def gate(name):
 
 
 def parses():
-    return drop("replaced by exit_scripts_shrunk::every_exit_script_parses (bash -n on each)")
+    return drop("replaced by scripts/check-shrunk-scripts.py (bash -n on each)")
 
 
 def toml(table, key_line):
@@ -173,8 +173,8 @@ HAND = {
                                   "must_not_contain")]),
                  ("echo", []), ("exit 1", []), ("fi", [])],
     "s2407.sh": [("it_modules", [row("crates/daemon/tests/it/main.rs", "mason_it_modules::it_modules!();")]),
-                 ("for m in", [drop("replaced by exit_scripts_shrunk::the_daemon_has_few_top_level_test_targets")]),
-                 ("n=$(", [drop("replaced by exit_scripts_shrunk::the_daemon_has_few_top_level_test_targets")]),
+                 ("for m in", [drop("replaced by scripts/check-shrunk-scripts.py")]),
+                 ("n=$(", [drop("replaced by scripts/check-shrunk-scripts.py")]),
                  ("$((n + 3))", []), ("decision 1656", [drop(COMMENT)]), ("--test $m", SEEN), ("", [])],
     "s2408.sh": [("", [drop(NOTE)])],
     "s2490.sh": [("ids=", [row("deny.toml", 'id = "RUSTSEC-2026-0620"')]),
@@ -222,7 +222,7 @@ HAND = {
                  ("_line", SEEN),
                  ("check_once", [row("crates/daemon/src/update_plan.rs", "check_once")])],
     "s2909.sh": [("", [drop("order of calls in selfguard.rs: it::trust_review runs the review before the wait")])],
-    "s298.sh": [("git ls-files", [drop("replaced by exit_scripts_shrunk::no_tracked_file_ends_in_dash_e")]),
+    "s298.sh": [("git ls-files", [drop("replaced by scripts/check-shrunk-scripts.py")]),
                 ("", [])],
     "s317.sh": [("llm_holders' crates/daemon/src/views", [row("crates/daemon/src/views.rs", "llm_holders")]),
                 ("fn llm_holders", [row("crates/daemon/src/sched.rs", "fn llm_holders")]),
@@ -251,7 +251,7 @@ HAND = {
                 ("s476.sh", [drop(REMOVED)]), ("apns::", [row("scripts/exit/s484.sh", "--test it apns::")]),
                 ("limits::", [drop(REMOVED)])],
     "s599.sh": [("it_modules", [row("crates/daemon/tests/it/main.rs", "mason_it_modules::it_modules!();")]),
-                ("", [drop("replaced by exit_scripts_shrunk::every_smoke_test_target_exists")])],
+                ("", [drop("replaced by scripts/check-shrunk-scripts.py")])],
     "s604.sh": [("bash -n", [parses()]),
                 ("FAILED scripts", [row("scripts/run-exit-scripts.sh", "FAILED scripts:")]),
                 ("exit \\$fail", [row("scripts/run-exit-scripts.sh", r"(?m)^exit \$fail$", regex=True)])],
@@ -267,7 +267,7 @@ HAND = {
                                 r"(?m)^ *sleep (?:[^3\n]|3[^13\n]|3[13][^\n])[^#\n]*$",
                                 "must_not_contain", True, "sleep 5")]),
                 ('[ -z "$bad" ]', [])],
-    "s641.sh": [("grep -rnE", [drop("replaced by exit_scripts_shrunk::no_exit_script_names_a_folded_test_target")]),
+    "s641.sh": [("grep -rnE", [drop("replaced by scripts/check-shrunk-scripts.py")]),
                 ('lim""its', [drop(REMOVED)]), ("", [runs("s597 (converted here)")])],
     "s655.sh": [("check-spdx", [gate("check-spdx.sh")])],
     "s656.sh": CITES + S13,

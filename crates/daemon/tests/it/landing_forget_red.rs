@@ -67,6 +67,15 @@ fn post(
         })
 }
 
+/// The lines of `reds` a batch made itself, in its `<project>-b<N>` checkout. After a landing
+/// that Land now let past its suites, the untested check (#3567) and the debt settle run them
+/// again in checkouts of their own, at a time of their own.
+fn batch_reds(gate: &std::path::Path) -> usize {
+    std::fs::read_to_string(gate.join("reds")).map_or(0, |t| {
+        t.lines().filter(|l| l.contains("/scratch-b")).count()
+    })
+}
+
 /// How many finished batches say they reused an earlier run.
 pub(crate) fn reusing_batches(w: &W) -> usize {
     w.d.store
@@ -166,22 +175,43 @@ fn an_owner_retry_from_land_runs_the_suite_again() {
 #[test]
 fn land_now_on_a_task_with_a_cached_red_does_not_reuse_it_and_skips_the_suite() {
     let (w, t, gate, n) = sent_back_once(NOW_TOML, true);
-    let before = finished_batches(&w);
+    assert_eq!(batch_reds(gate.path()), n, "all the first batch's own runs");
     // The daemon puts it back by itself; the 10 minute window keeps it queued.
     retry_from_land(&w, t, true);
     wait_for("the task to be queued again", 60, || {
         state_of(&w.d, t) == State::Landing
     });
+    let batches = || w.d.store.batches(Some("scratch"), 100).unwrap();
+    let old: Vec<u64> = batches().iter().map(|b| b.id).collect();
     let (code, body) = post(
         &w.d,
         format!("/tasks/{}/land-now", t.0),
         serde_json::json!({}),
     );
     assert_eq!(code, 200, "{body}");
-    wait_for("the land-now batch to finish", 180, || {
-        finished_batches(&w) > before
-    });
+    let mut note = None;
+    wait_for_reporting(
+        "the land-now batch to finish",
+        180,
+        || {
+            note = batches()
+                .into_iter()
+                .find(|b| {
+                    !old.contains(&b.id)
+                        && b.tasks.split(',').any(|x| x == t.0.to_string())
+                        && b.finished_at.is_some()
+                })
+                .map(|b| b.note);
+            note.is_some()
+        },
+        || describe_batches(&w.d),
+    );
+    let note = note.unwrap();
     // Land now on a queued task skips the suites (#2819); the cached red is not reused.
-    assert_eq!(reds(gate.path()), n, "the suite was skipped");
-    assert_eq!(reusing_batches(&w), 0);
+    assert_eq!(
+        batch_reds(gate.path()),
+        n,
+        "the batch skipped the suite: {note}"
+    );
+    assert!(!note.contains("reused"), "{note}");
 }

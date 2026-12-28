@@ -4,7 +4,9 @@
 //! s3729 (#3751): the exit scripts that only searched the repository's text, only called another
 //! script or gate, or checked nothing are gone. Each is in `docs/exit-scripts/converted.tsv` with a
 //! `lint.toml` row or the reason it was dropped. The further tests here are the checks of those
-//! scripts that a table row cannot express. Reads files; runs the census, `bash -n` and one helper of s22.sh.
+//! scripts that a table row cannot express and that read named files only; the ones that walk the
+//! tree are `scripts/check-shrunk-scripts.py`, a row of `repo-scan`. Runs the census and one
+//! helper of s22.sh.
 
 use std::collections::{BTreeMap, BTreeSet};
 use std::path::{Path, PathBuf};
@@ -16,17 +18,6 @@ fn root() -> PathBuf {
 
 fn read(rel: &str) -> String {
     std::fs::read_to_string(root().join(rel)).unwrap_or_else(|e| panic!("{rel}: {e}"))
-}
-
-/// The files directly in `dir` with the extension `ext`, sorted.
-fn files(dir: &str, ext: &str) -> Vec<PathBuf> {
-    let mut out: Vec<PathBuf> = std::fs::read_dir(root().join(dir))
-        .unwrap()
-        .map(|e| e.unwrap().path())
-        .filter(|p| p.extension().is_some_and(|x| x == ext))
-        .collect();
-    out.sort();
-    out
 }
 
 #[test]
@@ -97,19 +88,6 @@ fn every_removed_script_names_its_replacement_or_reason() {
 }
 
 #[test]
-fn every_exit_script_parses() {
-    for p in files("scripts/exit", "sh") {
-        let out = Command::new("bash").arg("-n").arg(&p).output().unwrap();
-        assert!(
-            out.status.success(),
-            "{}: {}",
-            p.display(),
-            String::from_utf8_lossy(&out.stderr)
-        );
-    }
-}
-
-#[test]
 fn every_readme_link_target_exists() {
     let readme = read("README.md");
     for part in readme.split("](").skip(1) {
@@ -137,94 +115,6 @@ fn a_root_design_md_stays_a_pointer() {
 }
 
 #[test]
-fn no_tracked_file_ends_in_dash_e() {
-    // `sed -i -e` on macOS leaves `name-e` behind.
-    let out = Command::new("git")
-        .args(["ls-files", "-z"])
-        .current_dir(root())
-        .output()
-        .unwrap();
-    assert!(out.status.success(), "git ls-files");
-    let stray: Vec<String> = out
-        .stdout
-        .split(|b| *b == 0)
-        .filter(|p| p.ends_with(b"-e"))
-        .map(|p| String::from_utf8_lossy(p).into_owned())
-        .collect();
-    assert!(stray.is_empty(), "stray files: {stray:?}");
-}
-
-#[test]
-fn the_daemon_has_few_top_level_test_targets() {
-    // Each file is its own linked test binary; new integration tests go under tests/it/.
-    let n = files("crates/daemon/tests", "rs").len();
-    assert!(n <= 21, "{n} top-level daemon test files");
-    for m in [
-        "base_red_group",
-        "circling",
-        "disk_history",
-        "fetch_deadline",
-        "landing_new_tests",
-        "landing_skip",
-    ] {
-        let dir = root().join("crates/daemon/tests");
-        assert!(
-            !dir.join(format!("{m}.rs")).exists(),
-            "{m} is a target again"
-        );
-        assert!(
-            dir.join(format!("it/{m}.rs")).exists(),
-            "it/{m}.rs is missing"
-        );
-        // Nothing may still run it as a target of its own.
-        for top in ["scripts", ".github", ".mason"] {
-            let runs = naming_the_target(&root().join(top), m);
-            assert!(runs.is_empty(), "--test {m} in {runs:?}");
-        }
-    }
-}
-
-/// The files under `dir` that pass `--test <module>` to cargo.
-fn naming_the_target(dir: &Path, module: &str) -> Vec<PathBuf> {
-    let mut found = Vec::new();
-    for e in std::fs::read_dir(dir).unwrap() {
-        let p = e.unwrap().path();
-        if p.is_dir() {
-            found.extend(naming_the_target(&p, module));
-        } else if std::fs::read_to_string(&p).is_ok_and(|t| {
-            t.split(&format!("--test {module}"))
-                .skip(1)
-                .any(|rest| !rest.starts_with(|c: char| c.is_ascii_alphanumeric() || c == '_'))
-        }) {
-            found.push(p);
-        }
-    }
-    found
-}
-
-#[test]
-fn every_smoke_test_target_exists() {
-    for line in read(".mason/smoke-tests.txt")
-        .lines()
-        .filter(|l| !l.starts_with('#'))
-    {
-        let words: Vec<&str> = line.split_whitespace().collect();
-        let Some(name) = words
-            .iter()
-            .position(|w| *w == "--test")
-            .and_then(|i| words.get(i + 1))
-        else {
-            continue;
-        };
-        let found = std::fs::read_dir(root().join("crates")).unwrap().any(|c| {
-            let tests = c.unwrap().path().join("tests");
-            tests.join(format!("{name}.rs")).is_file() || tests.join(name).join("main.rs").is_file()
-        });
-        assert!(found, "no test target {name} for line: {line}");
-    }
-}
-
-#[test]
 fn the_pinned_keys_agree() {
     let pin = |text: &str, before: &str| {
         text.lines()
@@ -240,26 +130,6 @@ fn the_pinned_keys_agree() {
     );
     assert_eq!(sh, rs, "install.sh and release.rs pin different keys");
     assert_eq!(sh.len(), 56, "{sh}");
-}
-
-#[test]
-fn no_exit_script_names_a_folded_test_target() {
-    // `limits` and `stop` are modules of the `it` target now. s576 names them on purpose.
-    for p in files("scripts/exit", "sh") {
-        if p.ends_with("s576.sh") {
-            continue;
-        }
-        let text = std::fs::read_to_string(&p).unwrap();
-        for m in ["limits", "stop"] {
-            assert!(
-                !text.split(&format!("--test {m}")).skip(1).any(|rest| {
-                    !rest.starts_with(|c: char| c.is_ascii_alphanumeric() || c == '_')
-                }),
-                "{} runs --test {m}",
-                p.display()
-            );
-        }
-    }
 }
 
 /// Section 3 of s22.sh reads what the review filed. It must first wait, once, for the whole review:
