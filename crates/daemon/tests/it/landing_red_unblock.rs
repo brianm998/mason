@@ -281,8 +281,16 @@ fn settled(w: &W, bad: TaskId, good: &[TaskId]) {
     assert!(good.iter().all(|t| w.sent_back(*t).is_none()));
     // Red alone, on its own half's run.
     let why = w.sent_back(bad).unwrap();
-    assert!(why.contains("alpha") && why.contains("red alone"), "{why}");
-    assert!(!w.on_main("x/bad.red"));
+    assert!(
+        why.contains("alpha") && why.contains("red alone"),
+        "{why}\n{}\n{}",
+        report(w, &[bad]),
+        w.d.store
+            .meta("landing_division:scratch")
+            .unwrap()
+            .unwrap_or_default()
+    );
+    assert!(!w.on_main("x/bad.red"), "{}", report(w, &[bad]));
 }
 
 #[test]
@@ -403,7 +411,11 @@ fn a_division_survives_a_restart() {
     let first = h.first().id;
     let (good, bad, dir) = (h.good(), h.bad, h.dir.clone());
     let W { s, d } = h.w;
+    // Stopped for good before the next one starts: two would share the store and worktrees.
+    let threads = d.thread_probe();
+    d.shut_down();
     drop(d);
+    wait_for("the first daemon to stop", 60, || threads().is_empty());
     let d = s.start_with(|c| c.env_retry = Duration::from_millis(200));
     mason_daemon::attention::pause(&d, "", "claims", "test", 3600).unwrap();
     let w = W { s, d };
