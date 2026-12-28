@@ -4558,11 +4558,18 @@ pub(super) fn run_once(c: &Ctx, again: &std::cell::Cell<bool>, pass: u32) {
                         // tests still run is not known, so the selection check does not apply.
                         suite.selected_tests.clear();
                         if let Some(dc) = suite.dev_command.as_deref() {
-                            suite.command = crate::scope::expand(
-                                dc,
-                                &crate::scope::Narrow::Targets(plan.groups.clone()),
-                                false,
-                            );
+                            let mut left = crate::scope::Narrow::Targets(plan.groups.clone());
+                            // A part of a pick that fits also fits; the command stays as it is
+                            // should it not.
+                            if let Ok(widened) = fit_narrow(&mut left, |n| {
+                                crate::scope::expand(dc, n, false).len()
+                            }) {
+                                if let Some(note) = widened_note(&name, &widened) {
+                                    details.push(note.clone());
+                                    notes.push(note);
+                                }
+                                suite.command = crate::scope::expand(dc, &left, false);
+                            }
                         }
                     }
                     who.reuse = Some(Arc::new(plan));
