@@ -323,6 +323,47 @@ fn running_hosts(s: &Scratch) -> Vec<mason_step_host::registry::HostStatus> {
         .collect()
 }
 
+/// The daemon dies with a question on disk but not yet recorded, and the agent ends its turn
+/// as told. The restarted daemon must show that question, not remind the agent and fail it.
+#[test]
+fn a_question_asked_just_before_a_crash_reaches_the_owner_once() {
+    let ask = json!({"call": {"tool": "ask", "args": {
+        "ask": "Keep the old name?",
+        "why": "The ticket does not say which name stays.",
+        "options": [{"label": "Keep it", "recommended": true}, {"label": "Rename it"}]
+    }}});
+    // A reminded agent says nothing more, so a lost question would fail the step.
+    let script = json!({"steps": {"explore": [[ask], [], []]}});
+    let s = Scratch::new("test -f hello.txt", script);
+    let mut first = s.masond(&[], &[("MASON_CRASH_AT", "asked_persisted")]);
+    s.wait_daemon(&mut first);
+    s.mason_ok(&["task", "add", "Ask a question"]);
+    died_of_sigkill(&mut first, 600).unwrap();
+    // Kept until the end: dropping it would kill the step hosts that must survive.
+    let _first = first;
+
+    let mut second = s.masond(&[], &[]);
+    s.wait_daemon(&mut second);
+    wait_for("the question or a failure", 240, || {
+        let t = s.task_json(0);
+        t["state"] == "failed" || t["state"] == "needs_attention"
+    });
+    let t = s.task_json(0);
+    assert_eq!(t["state"], "needs_attention", "{t:#}");
+    drop(second);
+    kill_hosts(&s.data_dir);
+    let store = Store::open(s.data_dir.join("store.db")).unwrap();
+    store.verify().unwrap();
+    let asked = store
+        .read_since(0, 10_000)
+        .unwrap()
+        .into_iter()
+        .filter(|e| matches!(e.event.kind, EventKind::QuestionAsked { .. }))
+        .count();
+    assert_eq!(asked, 1, "{t:#}");
+    assert_eq!(store.world().unwrap().tasks[&TaskId(0)].failures, 0);
+}
+
 #[test]
 fn kill_9_in_the_middle_of_an_agent_session_loses_nothing() {
     let gate = gate_dir();

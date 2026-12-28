@@ -2006,3 +2006,152 @@ fn a_suite_run_is_not_collected_into_a_log_an_earlier_run_left_under_its_id() {
         );
     }
 }
+
+/// Prints as libtest does. While `legacy.broken` is there `legacy` fails, with the panic of
+/// `tree.msg` on the change under test (it has `hello.txt`) and of `base.msg` at the base.
+const LIBTEST_CHECKS: &str = r#"#!/bin/sh
+echo "test alpha ... ok"
+echo "test hello ... ok"
+if [ -f legacy.broken ]; then
+  echo "test legacy ... FAILED"
+  echo "---- legacy stdout ----"
+  if [ -f hello.txt ]; then cat tree.msg; else cat base.msg; fi
+  echo "failures:"
+  exit 1
+fi
+echo "test legacy ... ok"
+"#;
+
+/// A world whose suite is read by `fail_regex`, as a cargo suite is, and can rerun named tests.
+fn libtest_world(turns: Vec<Value>, base: &str, tree: &str) -> Scratch {
+    let definition = rerun_def().replacen(
+        "parser = \"tap\"",
+        "parser = \"regex\"\npass_regex = '^test (.+) \\.\\.\\. ok$'\nfail_regex = '^test (.+) \\.\\.\\. FAILED$'",
+        1,
+    );
+    let s = world(
+        turns,
+        &[
+            ("legacy.broken", "known\n"),
+            ("base.msg", base),
+            ("tree.msg", tree),
+        ],
+        &definition,
+    );
+    s.push_files(&[("checks.sh", LIBTEST_CHECKS)], "libtest output");
+    s
+}
+
+#[test]
+fn the_task_filed_for_a_base_red_quotes_the_base_run_not_the_changes() {
+    // The same failure both times, told apart by what it printed after the panic.
+    let s = libtest_world(
+        vec![commit(HELLO, "add hello")],
+        "thread 'legacy' panicked at src/a.rs:1:1:\nwaited 11s\nseen at the base\n",
+        "thread 'legacy' panicked at src/a.rs:1:1:\nwaited 22s\nseen on the change\n",
+    );
+    let d = start(&s);
+    let t = file_it(&d, "Base evidence");
+    wait_state(&d, t, State::Landed, 90);
+    let ledger = d.store.ledger().unwrap();
+    let entry = ledger.iter().find(|r| r.test == "legacy").expect("ledgered");
+    assert!(
+        entry.first_error.ends_with("waited 11s"),
+        "{}",
+        entry.first_error
+    );
+    let fix = TaskId(entry.fix_task.expect("a fix was filed"));
+    let body = d.world().unwrap().tasks[&fix].body.clone();
+    assert!(body.contains("seen at the base"), "{body}");
+    assert!(!body.contains("seen on the change"), "{body}");
+    assert!(body.contains("sh checks.sh 'legacy'"), "{body}");
+}
+
+#[test]
+fn a_base_red_test_that_the_change_breaks_another_way_is_not_excused_by_a_fail_regex_parser() {
+    let s = libtest_world(
+        vec![
+            commit(HELLO, "add hello"),
+            commit(
+                "rm legacy.broken && echo y > u2-$(basename \"$PWD\").txt",
+                "mend",
+            ),
+        ],
+        "thread 'legacy' panicked at src/a.rs:1:1:\ntimed out waiting\n",
+        "thread 'legacy' panicked at src/b.rs:2:2:\ncannot start a transaction\n",
+    );
+    let d = start(&s);
+    let t = file_it(&d, "Another way");
+    wait_state(&d, t, State::Landed, 90);
+    assert_eq!(
+        steps_run(&d, t),
+        vec!["develop", "test", "develop", "test", "land"],
+        "the change's own failure went back to it"
+    );
+}
+
+/// As [`LIBTEST_CHECKS`], with two tests red while `legacy.broken` is there. `legacy` panics with
+/// a message of its own at the base (no `hello.txt`).
+const TWO_RED_CHECKS: &str = r#"#!/bin/sh
+echo "test alpha ... ok"
+echo "test hello ... ok"
+if [ -f legacy.broken ]; then
+  at=base
+  [ -f hello.txt ] && at=change
+  echo "test legacy ... FAILED"
+  echo "test other ... FAILED"
+  echo "---- legacy stdout ----"
+  echo "thread 'legacy' panicked at src/a.rs:1:1:"
+  echo "legacy at the $at"
+  echo "---- other stdout ----"
+  echo "thread 'other' panicked at src/b.rs:1:1:"
+  echo "other is broken"
+  echo "failures:"
+  exit 1
+fi
+echo "test legacy ... ok"
+echo "test other ... ok"
+"#;
+
+#[test]
+fn a_base_run_fills_in_the_error_of_an_entry_that_has_none() {
+    // `legacy` is on the ledger as it was written before errors were kept. `other` is not, so the
+    // base is run, and that run shows how `legacy` fails there.
+    let definition = rerun_def().replacen(
+        "parser = \"tap\"",
+        "parser = \"regex\"\npass_regex = '^test (.+) \\.\\.\\. ok$'\nfail_regex = '^test (.+) \\.\\.\\. FAILED$'",
+        1,
+    );
+    let s = world(
+        vec![commit(HELLO, "add hello")],
+        &[("legacy.broken", "known\n")],
+        &definition,
+    );
+    s.push_files(&[("checks.sh", TWO_RED_CHECKS)], "two reds");
+    let d = start(&s);
+    let now = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .unwrap()
+        .as_millis() as u64;
+    d.store
+        .ledger_seen_red_with(
+            "checks",
+            "legacy",
+            "base",
+            "abc",
+            now,
+            "matched fail_regex",
+            "scratch",
+            now + 3_600_000,
+        )
+        .unwrap();
+    let t = file_it(&d, "Old entry");
+    wait_state(&d, t, State::Landed, 90);
+    let ledger = d.store.ledger().unwrap();
+    let entry = ledger.iter().find(|r| r.test == "legacy").expect("ledgered");
+    assert!(
+        entry.first_error.ends_with("legacy at the base"),
+        "{}",
+        entry.first_error
+    );
+}

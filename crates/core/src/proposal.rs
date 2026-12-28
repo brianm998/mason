@@ -285,6 +285,90 @@ pub fn similar(title_a: &str, body_a: &str, title_b: &str, body_b: &str) -> bool
     jaccard(&words(&cut(body_a)), &words(&cut(body_b))) >= 0.6
 }
 
+/// The fewest words a compiler message needs to say which error it is.
+const ERROR_WORDS: usize = 4;
+
+/// The compiler errors a text quotes, as `(file name, message)`: without folders, line, column,
+/// quotes or the advice after a `;`, so that two quotes of one error compare equal. Reads
+/// `file:line:col: error: message`, `error: file: message` and rustc's `error: message` with
+/// `--> file` on the next line. A message of fewer than [`ERROR_WORDS`] words is left out.
+pub fn compile_errors(text: &str) -> BTreeSet<(String, String)> {
+    let mut out = BTreeSet::new();
+    let mut lines = text.lines().peekable();
+    while let Some(line) = lines.next() {
+        for (at, word) in line.match_indices("error") {
+            let (before, after) = (&line[..at], &line[at + word.len()..]);
+            let after = after
+                .strip_prefix('[')
+                .and_then(|r| r.split_once(']'))
+                .map_or(after, |(_, r)| r);
+            let Some(mut message) = after.strip_prefix(':') else {
+                continue;
+            };
+            // Quoted in running text as inline code: the message ends where the quote does.
+            if before.matches('`').count() % 2 == 1 {
+                message = message.split('`').next().unwrap_or(message);
+            }
+            message = message.trim();
+            let head = before.trim_end();
+            let head = head.strip_suffix("fatal").unwrap_or(head).trim_end();
+            let mut file = head
+                .strip_suffix(':')
+                .and_then(|h| h.split_whitespace().last())
+                .and_then(source_name);
+            if file.is_none() {
+                if let Some((first, rest)) = message.split_once(": ") {
+                    if !first.contains(char::is_whitespace) {
+                        if let Some(name) = source_name(first) {
+                            (file, message) = (Some(name), rest);
+                        }
+                    }
+                }
+            }
+            let file = file.or_else(|| {
+                let at = lines.peek()?.trim_start().strip_prefix("--> ")?;
+                source_name(at.trim())
+            });
+            let (Some(file), Some(message)) = (file, plain_message(message)) else {
+                continue;
+            };
+            out.insert((file, message));
+        }
+    }
+    out
+}
+
+/// The file name of `path[:line[:col]]`, if it has an extension.
+fn source_name(token: &str) -> Option<String> {
+    let base = token.rsplit(['/', '\\']).next().unwrap_or(token);
+    let base = base.trim_start_matches(['`', '\'', '"', '(', '[']);
+    let name = base.split(':').next().unwrap_or(base);
+    let name = name.trim_end_matches(['`', '\'', '"', ')', ']']);
+    let (stem, ext) = name.rsplit_once('.')?;
+    let ok = !stem.is_empty()
+        && (1..=5).contains(&ext.len())
+        && ext.chars().all(|c| c.is_ascii_alphanumeric())
+        && ext.chars().any(|c| c.is_ascii_alphabetic());
+    ok.then(|| name.to_string())
+}
+
+/// A compiler message cut before the advice or the prose that follows it, without quotes.
+fn plain_message(message: &str) -> Option<String> {
+    let message = message.split("; ").next().unwrap_or(message);
+    // A new sentence on the same line is the report's own text.
+    let end = message
+        .match_indices(". ")
+        .find(|(i, _)| message[i + 2..].starts_with(char::is_uppercase))
+        .map_or(message.len(), |(i, _)| i);
+    let bare: String = message[..end]
+        .chars()
+        .filter(|c| !"`'\"‘’“”".contains(*c))
+        .collect();
+    let words: Vec<&str> = bare.split_whitespace().collect();
+    let joined = words.join(" ");
+    (words.len() >= ERROR_WORDS).then(|| joined.trim_end_matches(['.', ',']).to_string())
+}
+
 /// Evidence has to point at something: a path, a file with an extension, or a
 /// `:<line>` reference, and be long enough to say something.
 pub fn evidence_ok(text: &str) -> Result<(), String> {
@@ -610,6 +694,54 @@ mod tests {
             "Flaky landing queue slow test",
             "different words entirely here"
         ));
+    }
+
+    #[test]
+    fn the_same_compile_error_is_found_in_two_texts_with_and_without_line_numbers() {
+        // #3907, filed by the CI watch, and #3921, filed by an agent.
+        let watch = "Failing: `error: cli/Sources/star/StarCli.swift: 'weak' must not be applied \
+            to non-class-bound 'any DispatchSourceTimer'; consider adding a protocol conformance \
+            that has a class bound`";
+        let agent = "develop run 51509723226: `StarCli.swift:995:35: error: 'weak' must not be \
+            applied to non-class-bound 'any DispatchSourceTimer'`. Same error in batch #2257.";
+        let want: BTreeSet<_> = [(
+            "StarCli.swift".to_string(),
+            "weak must not be applied to non-class-bound any DispatchSourceTimer".to_string(),
+        )]
+        .into();
+        assert_eq!(compile_errors(watch), want);
+        assert_eq!(compile_errors(agent), want);
+        // #3920 quotes it in prose, with a sentence after it; a runner's log has the full path.
+        for text in [
+            "StarCli.swift:995:35: error: 'weak' must not be applied to non-class-bound \
+             'any DispatchSourceTimer'. CLI Build run 51509723292 Linux job also failed.",
+            "2026-12-24T08:00:01Z /home/runner/work/cli/StarCli.swift:995:35: error: 'weak' \
+             must not be applied to non-class-bound 'any DispatchSourceTimer'",
+        ] {
+            assert_eq!(compile_errors(text), want, "{text}");
+        }
+        let rustc = "error[E0425]: cannot find value `total` in this scope\n  \
+            --> crates/core/src/sum.rs:4:9";
+        assert_eq!(
+            compile_errors(rustc),
+            [(
+                "sum.rs".to_string(),
+                "cannot find value total in this scope".to_string()
+            )]
+            .into()
+        );
+    }
+
+    #[test]
+    fn a_short_generic_error_joins_nothing() {
+        for text in [
+            "StarCli.swift:3:1: error: expected expression",
+            "`error: cli/StarCli.swift: build failed`",
+            "error: could not compile `mason-core` (lib) due to 1 previous error",
+            "the step ended with error: it did not say which file",
+        ] {
+            assert!(compile_errors(text).is_empty(), "{text}");
+        }
     }
 
     #[test]

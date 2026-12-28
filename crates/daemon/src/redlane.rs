@@ -140,8 +140,11 @@ pub fn hold_for(d: &Daemon, w: &World, t: &Task, now: u64) -> Option<Pause> {
     if t.state != State::Queued || is_red_fix(t) || w.owner_actions.contains_key(&t.id) {
         return None;
     }
-    let cap = d.project(t.project)?.red_pause_max_s;
-    pause_in(w, t.project, cap, now)
+    let p = d.project(t.project)?;
+    let pause = pause_in(w, t.project, p.red_pause_max_s, now)?;
+    // A base tip proved green has nothing to pause for (#4318): the fix of an exit script no
+    // landed change picked does not hold the project's work.
+    (!crate::base_verdict::tip_is_green(d, p)).then_some(pause)
 }
 
 /// The pause per project for `mason resources` and the monitor: projects with one now.
@@ -150,6 +153,9 @@ pub fn view(d: &Daemon, w: &World, now: u64) -> Vec<Value> {
         .into_iter()
         .filter_map(|(pid, p)| {
             let pause = pause_in(w, pid, p.red_pause_max_s, now)?;
+            if crate::base_verdict::tip_is_green(d, p) {
+                return None;
+            }
             Some(json!({
                 "project": p.id,
                 "fix_task": pause.fix.0,
@@ -167,6 +173,9 @@ pub fn alerts(d: &Daemon, w: &World, now: u64) -> Vec<(String, String, String)> 
         .into_iter()
         .filter_map(|(pid, p)| {
             let pause = past_cap(w, pid, p.red_pause_max_s, now)?;
+            if crate::base_verdict::tip_is_green(d, p) {
+                return None;
+            }
             Some((
                 format!("red-pause-lifted:{}", p.id),
                 "long_wait".to_string(),

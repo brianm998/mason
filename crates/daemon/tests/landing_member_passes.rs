@@ -271,6 +271,34 @@ fn a_whole_target_pick_leaves_out_what_the_member_passed_on_the_same_tree() {
 }
 
 #[test]
+fn what_the_testing_step_passed_on_this_mac_is_not_run_again() {
+    let (skip, n) = alone(|w, t| passed(w, t, "local-step", ALL));
+    assert_eq!(skip, ["a_one", "a_two", "a_new"], "{n}");
+}
+
+#[test]
+fn a_local_pass_of_a_name_two_files_hold_is_not_taken() {
+    let t = world(1, "", "", json!([]));
+    t.w.s.push_files(
+        &[("crates/b/tests/twin.rs", "#[test]\nfn a_one() {}\n")],
+        "a second a_one",
+    );
+    let a = changed(A, "fa");
+    let task =
+        t.w.task_with("one", &[("crates/a/src/lib.rs", &a)], |w, id| {
+            passed(w, id, "local-step", ALL)
+        });
+    land(&t, task);
+    let ran = ran(&t.log);
+    assert_eq!(
+        skipped(&ran[0]),
+        ["a_two", "a_new"],
+        "{ran:?}\n{}",
+        notes(&t.w)
+    );
+}
+
+#[test]
 fn a_smoke_or_regression_set_line_runs_though_a_member_passed_it() {
     let t = world(1, "", "", json!([]));
     t.w.s.push_files(
