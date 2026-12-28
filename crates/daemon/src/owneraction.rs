@@ -8,6 +8,7 @@
 
 use crate::config::SecretsCfg;
 use crate::daemon::Daemon;
+use crate::releases::version::Repo;
 use mason_adapter_api::http::Curl;
 use mason_adapter_api::service::ErrorKind;
 use mason_adapters::github::{ActionNames, GitHub, TokenRef};
@@ -15,6 +16,7 @@ use mason_core::owner_action::{ActionBlock, ActionItem, ActionScope, EditAction}
 use mason_core::*;
 use mason_engine::World;
 use mason_releases::config::{Secret, SecretScope};
+use mason_releases::Train;
 use mason_releases::secrets::{self, Need, Presence, Status};
 use serde_json::{json, Value};
 use std::collections::HashMap;
@@ -668,6 +670,171 @@ fn status_json(s: &Status) -> (&'static str, String) {
     }
 }
 
+/// Each train's own `secrets` list, with its scopes, judged by one listing of them: the lookup
+/// of `mason release secrets`, the `releasable` gate and the filing below. A tick in an open
+/// checklist counts for a name that cannot be verified, never for one read as missing.
+fn judge_trains(d: &Daemon, w: &World, pid: ProjectId, trains: &[Train]) -> Vec<secrets::Verdict> {
+    let listed = |t: &'_ Train| -> Vec<Need> {
+        t.secrets
+            .iter()
+            .map(|s: &Secret| Need {
+                name: s.name.clone(),
+                scope: s.scope.clone(),
+                ticked: open_tasks(w, pid).any(|(id, _)| ticked(w, id, &s.name)),
+            })
+            .collect()
+    };
+    let needs: Vec<Vec<Need>> = trains.iter().map(listed).collect();
+    let scopes: Vec<SecretScope> = needs.iter().flat_map(|n| scopes_of(n)).collect();
+    let seen = presence(d, pid, &scopes);
+    needs.iter().map(|n| secrets::evaluate(n, &seen)).collect()
+}
+
+/// The owner-action task that asks, or asked, for `name`: an open one, else a canceled one. A
+/// closed (landed) checklist asks for nothing any more.
+fn asking_task(w: &World, pid: ProjectId, name: &str) -> Option<TaskId> {
+    if let Some((id, _)) = open_tasks(w, pid).find(|(_, l)| l.iter().any(|i| i.name == name)) {
+        return Some(id);
+    }
+    w.owner_actions
+        .iter()
+        .filter(|(_, l)| l.iter().any(|i| i.name == name))
+        .map(|(id, _)| *id)
+        .filter(|id| {
+            w.tasks
+                .get(id)
+                .is_some_and(|t| t.project == pid && t.state != State::Landed)
+        })
+        .next_back()
+}
+
+/// What the `releasable` step refuses `train` for (#4332): every listed secret that the token
+/// reads as missing, and every one that cannot be verified while an open checklist names it and
+/// it is not ticked. `None`: nothing refuses.
+pub fn release_gate(d: &Arc<Daemon>, pid: ProjectId, train: &Train) -> Option<String> {
+    let w = d.world().ok()?;
+    let verdict = judge_trains(d, &w, pid, std::slice::from_ref(train)).pop()?;
+    let mut names: Vec<String> = vec![];
+    for r in verdict.rows {
+        let refuses = match r.status {
+            Status::Present => false,
+            Status::Missing => true,
+            // An outage or a project without a token refuses no more than the checklists do.
+            Status::CantVerify(_) => gate(d, pid, std::slice::from_ref(&r.name)).is_err(),
+        };
+        if refuses && !names.contains(&r.name) {
+            names.push(r.name);
+        }
+    }
+    if names.is_empty() {
+        return None;
+    }
+    let mut tasks: Vec<u64> = names
+        .iter()
+        .filter_map(|n| asking_task(&w, pid, n).map(|t| t.0))
+        .collect();
+    tasks.sort_unstable();
+    tasks.dedup();
+    let asked = match tasks.as_slice() {
+        [] => "no owner-action task names them".to_string(),
+        [t] => format!("task #{t}"),
+        l => format!(
+            "tasks {}",
+            l.iter()
+                .map(|t| format!("#{t}"))
+                .collect::<Vec<_>>()
+                .join(", ")
+        ),
+    };
+    let what = if names.len() == 1 {
+        "secret"
+    } else {
+        "secrets"
+    };
+    Some(format!("missing {what} {} ({asked})", names.join(", ")))
+}
+
+/// Where the owner adds a secret of `scope`.
+fn where_to_add(name: &str, scope: &SecretScope, repo: &str) -> String {
+    match scope {
+        SecretScope::Repo => format!("Add `{name}` to the Actions secrets of the repository {repo}"),
+        SecretScope::Var => {
+            format!("Add `{name}` to the Actions variables of the repository {repo}")
+        }
+        SecretScope::Env(e) => {
+            format!("Add `{name}` to the secrets of the environment `{e}` of the repository {repo}")
+        }
+    }
+}
+
+/// File one owner-action task for every secret `trains` list that the token reads as missing
+/// and no checklist asks for (#4332). A name in an open checklist is already asked for; one in a
+/// canceled checklist is not asked for again. Returns the task it filed.
+pub fn ask_for_secrets(d: &Arc<Daemon>, pid: ProjectId, trains: &[Train]) -> Option<TaskId> {
+    // Only a token can read a name as missing.
+    let repo = d.project(pid)?.services.secrets.as_ref()?.repo.clone();
+    // The loop and a refused build may look at once: one of them files.
+    let _filing = d.secret_filing.lock().unwrap_or_else(|e| e.into_inner());
+    let w = d.world().ok()?;
+    let mut items: Vec<ActionItem> = vec![];
+    let mut needing: Vec<&str> = vec![];
+    for (t, v) in trains.iter().zip(judge_trains(d, &w, pid, trains)) {
+        for r in v.rows {
+            if r.status != Status::Missing || asking_task(&w, pid, &r.name).is_some() {
+                continue;
+            }
+            if !needing.contains(&t.name.as_str()) {
+                needing.push(&t.name);
+            }
+            let scope = match &r.scope {
+                SecretScope::Repo => ActionScope::Repo,
+                SecretScope::Var => ActionScope::Var,
+                SecretScope::Env(e) => ActionScope::Env(e.clone()),
+            };
+            if items.iter().any(|i| i.name == r.name && i.scope == scope) {
+                continue;
+            }
+            items.push(ActionItem {
+                how: where_to_add(&r.name, &r.scope, &repo),
+                encode: if r.name.ends_with("_BASE64") {
+                    "base64".into()
+                } else {
+                    String::new()
+                },
+                name: r.name,
+                scope,
+                verify: String::new(),
+                blocks: vec![],
+            });
+        }
+    }
+    if items.is_empty() {
+        return None;
+    }
+    let trains = needing.join(", ");
+    let summary = format!(
+        "`.mason/release.toml` lists these secrets for the release train(s) {trains}, and the \
+         repository does not have them. Builds of those trains are refused until they are there. \
+         Only you hold their values."
+    );
+    let title = format!("Add the missing release secrets for {trains}");
+    match file(d, pid, &title, &summary, items, vec![]) {
+        Ok(t) => Some(t),
+        Err(e) => {
+            tracing::warn!("cannot file the release secrets checklist: {e}");
+            None
+        }
+    }
+}
+
+/// [`ask_for_secrets`] for the trains of the base's `.mason/release.toml`, for the loop.
+pub fn ask_for_release_secrets(d: &Arc<Daemon>, pid: ProjectId) -> Option<TaskId> {
+    let p = d.project(pid)?;
+    p.services.secrets.as_ref()?;
+    let cfg = crate::releases::version::config_in(&Repo::from(p)).ok()?;
+    ask_for_secrets(d, pid, &cfg.trains)
+}
+
 /// `mason release secrets <project>`: per train, which of its secrets (`secrets` of
 /// `.mason/release.toml` at the base) are present, missing or cannot be told.
 pub fn survey(d: &Arc<Daemon>, pid: ProjectId) -> Result<Value, String> {
@@ -682,34 +849,10 @@ pub fn survey(d: &Arc<Daemon>, pid: ProjectId) -> Result<Value, String> {
             .join("; ")
     })?;
     let w = d.world().map_err(|e| e.to_string())?;
-    let ticked: Vec<(TaskId, String)> = open_tasks(&w, pid)
-        .flat_map(|(id, _)| {
-            w.owner_ticks
-                .get(&id)
-                .into_iter()
-                .flatten()
-                .map(move |n| (id, n.clone()))
-        })
-        .collect();
-    let scopes: Vec<SecretScope> = cfg
-        .trains
-        .iter()
-        .flat_map(|t| t.secrets.iter().map(|s: &Secret| s.scope.clone()))
-        .collect();
-    let seen = presence(d, pid, &scopes);
+    let verdicts = judge_trains(d, &w, pid, &cfg.trains);
     let tasks: Vec<Value> = open_tasks(&w, pid).map(|(id, _)| json!(id.0)).collect();
     let mut trains = vec![];
-    for t in &cfg.trains {
-        let needs: Vec<Need> = t
-            .secrets
-            .iter()
-            .map(|s| Need {
-                name: s.name.clone(),
-                scope: s.scope.clone(),
-                ticked: ticked.iter().any(|(_, n)| *n == s.name),
-            })
-            .collect();
-        let v = secrets::evaluate(&needs, &seen);
+    for (t, v) in cfg.trains.iter().zip(verdicts) {
         let rows: Vec<Value> = v
             .rows
             .iter()
@@ -750,6 +893,7 @@ pub fn spawn(d: &Arc<Daemon>) {
             let every = p.services.secrets.as_ref().map_or(60, |c| c.recheck_s);
             due.insert(*pid, now.saturating_add(every.saturating_mul(1000)));
             recheck_project(&d, *pid);
+            ask_for_release_secrets(&d, *pid);
         }
         drop(d);
         crate::bg::sleep(Duration::from_secs(1));

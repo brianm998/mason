@@ -84,7 +84,10 @@ pub trait Host: Send + Sync {
     fn rest(&self, tick: Duration) {
         std::thread::sleep(tick);
     }
-    /// The first secret the train lists that is missing (#1694's check), as text.
+    /// Ask the owner for the secrets the train lists and the repository lacks, before a real
+    /// build is refused for them (#4332). A dry run does not call it. The default does nothing.
+    fn ask_for_secrets(&self, _train: &Train) {}
+    /// The secrets the train lists that refuse a build (#4332), as text.
     fn secret_missing(&self, train: &Train) -> Result<Option<String>, String>;
     /// A path the train needs at `sha` that is missing there (task 2526: the notes footer).
     /// The default reads nothing.
@@ -1145,6 +1148,7 @@ impl Runner {
                 )));
             }
         }
+        self.host.ask_for_secrets(&job.train);
         let secret = self
             .host
             .secret_missing(&job.train)

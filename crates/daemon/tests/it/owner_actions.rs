@@ -12,14 +12,14 @@ use std::sync::{Arc, Mutex};
 
 /// A fake GitHub that lists secret names and records the request lines.
 #[derive(Default)]
-struct Fake {
-    secrets: Vec<String>,
+pub(crate) struct Fake {
+    pub(crate) secrets: Vec<String>,
     /// The status every list answers with (200 lists the names).
     status: u16,
-    seen: Vec<String>,
+    pub(crate) seen: Vec<String>,
 }
 
-fn fake_api() -> (String, Arc<Mutex<Fake>>, listener::Listener) {
+pub(crate) fn fake_api() -> (String, Arc<Mutex<Fake>>, listener::Listener) {
     let state = Arc::new(Mutex::new(Fake {
         status: 200,
         ..Default::default()
