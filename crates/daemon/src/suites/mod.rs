@@ -1377,7 +1377,7 @@ fn run_suite_credited(
                     on_wait(None);
                     waiting = false;
                 }
-                wait_since = None;
+                env_clock = EnvClock::default();
                 remote_env_fails = 0;
                 parked.give(&parked.units());
                 let why = crate::remote::awaits_approval(&e).unwrap_or_default();
