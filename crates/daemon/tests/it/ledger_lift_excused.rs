@@ -61,4 +61,42 @@ fn a_ledger_rerun_red_only_for_excused_tests_clears_the_owed_entries() {
     let report = mason_daemon::suites::ledger_run(&w.d, fix).unwrap();
     assert!(report.contains("lifted 2 entries"), "{report}");
     assert_eq!(tests_in_ledger(&w), vec!["t_bad".to_string()]);
+    // What the re-run saw red at the base goes under the suite's own name, not the run's.
+    let rows = w.d.store.ledger().unwrap();
+    assert!(rows.iter().all(|r| r.suite == "integration"), "{rows:?}");
+}
+
+/// An entry stored under `<suite>~ledger` (a re-run or a regressed quarantine wrote it there) is
+/// re-run as the suite it names: a pass lifts it, a red one is reopened where it is.
+#[test]
+fn an_entry_stored_under_the_reruns_name_is_rerun_and_lifted() {
+    let w = world_rerun(TOML, &[("checks.sh", CHECKS)]);
+    let fix = file_task_as(&w.d, "the fix", "x", true, TrustSource::Owner, false);
+    let t = now();
+    for test in ["t_one", "t_bad"] {
+        w.d.store
+            .ledger_seen_red_with(
+                "integration~ledger",
+                test,
+                "base",
+                "0123456789abcdef",
+                t,
+                "e",
+                "scratch",
+                t + mason_store::KNOWN_RED_TTL_MS,
+            )
+            .unwrap();
+        w.d.store
+            .ledger_set_fix("integration~ledger", test, fix.0)
+            .unwrap();
+    }
+    let report = mason_daemon::suites::ledger_run(&w.d, fix).unwrap();
+    assert!(report.contains("lifted 1 entries"), "{report}");
+    let rows = w.d.store.ledger().unwrap();
+    assert!(!rows.iter().any(|r| r.test == "t_one"), "{rows:?}");
+    let bad = rows
+        .iter()
+        .find(|r| r.suite == "integration~ledger" && r.test == "t_bad")
+        .expect("the red one stays");
+    assert!(bad.note.contains("still red"), "{}", bad.note);
 }
