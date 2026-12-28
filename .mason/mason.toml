@@ -300,7 +300,7 @@ uses = { test-suite = 1 }
 [suite.fmt]
 # CI job names of the nightly/develop run that prove this suite (#2153, decision 1973).
 ci_jobs = ["lint"]
-command = '''if cargo fmt --all -- --check; then echo "test fmt_clean ... ok"; else echo "test fmt_clean ... FAILED"; exit 1; fi'''
+command = '''if cargo fmt --all -- --check && bash "${MASON_GATES:-.}/scripts/check-fmt.sh"; then echo "test fmt_clean ... ok"; else echo "test fmt_clean ... FAILED"; exit 1; fi'''
 parser = "regex"
 pass_regex = '^test (.+) \.\.\. ok$'
 fail_regex = '^test (.+) \.\.\. FAILED$'
@@ -386,7 +386,7 @@ uses = { compile = 1 }
 # markers nor cargo's progress lines match pass_regex or fail_regex). Clippy writes its
 # `Building [=>] N/M: crate` lines without a terminal. The conformance run is not `-q`, so its
 # build shows in the log and the run does not look stalled.
-command = '''echo "lint step 1 of 7: spdx" && bash "${MASON_GATES:-.}/scripts/check-spdx.sh" && echo "lint step 2 of 7: workflows" && bash "${MASON_GATES:-.}/scripts/check-workflows.sh" && bash "${MASON_GATES:-.}/scripts/check-stage-notes.sh" >/dev/null && python3 -I docs/config/config-census.py --check &&echo "lint step 3 of 7: exit-guards" && bash "${MASON_GATES:-.}/scripts/check-exit-guards.sh" && echo "lint step 4 of 7: portability" && bash "${MASON_GATES:-.}/scripts/check-exit-portability.sh" && echo "lint step 5 of 7: fmt" && { [ -n "${MASON_LINT_SKIP_FMT:-}" ] || cargo fmt --all -- --check; } && echo "lint step 6 of 7: clippy" && { [ -n "${MASON_LINT_SKIP_CLIPPY:-}" ] || CARGO_TERM_PROGRESS_WHEN=always CARGO_TERM_PROGRESS_WIDTH=80 cargo clippy --workspace --all-targets -- -D warnings; } && echo "lint step 7 of 7: conformance" && { [ -n "${MASON_LINT_SKIP_CONFORMANCE:-}" ] || cargo run -p mason-conformance -- features clients/features.toml; } && echo "lint clean"'''
+command = '''echo "lint step 1 of 7: spdx" && bash "${MASON_GATES:-.}/scripts/check-spdx.sh" && echo "lint step 2 of 7: workflows" && bash "${MASON_GATES:-.}/scripts/check-workflows.sh" && bash "${MASON_GATES:-.}/scripts/check-stage-notes.sh" >/dev/null && python3 -I docs/config/config-census.py --check &&echo "lint step 3 of 7: exit-guards" && bash "${MASON_GATES:-.}/scripts/check-exit-guards.sh" && echo "lint step 4 of 7: portability" && bash "${MASON_GATES:-.}/scripts/check-exit-portability.sh" && echo "lint step 5 of 7: fmt" && { [ -n "${MASON_LINT_SKIP_FMT:-}" ] || { cargo fmt --all -- --check && bash "${MASON_GATES:-.}/scripts/check-fmt.sh"; }; } && echo "lint step 6 of 7: clippy" && { [ -n "${MASON_LINT_SKIP_CLIPPY:-}" ] || CARGO_TERM_PROGRESS_WHEN=always CARGO_TERM_PROGRESS_WIDTH=80 cargo clippy --workspace --all-targets -- -D warnings; } && echo "lint step 7 of 7: conformance" && { [ -n "${MASON_LINT_SKIP_CONFORMANCE:-}" ] || cargo run -p mason-conformance -- features clients/features.toml; } && echo "lint clean"'''
 parser = "regex"
 # The landing daemon sets MASON_LINT_SKIP_FMT, _CLIPPY and _CONFORMANCE for a check the batch needs
 # no run of: no Rust in it, or the test step already proved it on this tree (decision 2967).
@@ -418,7 +418,7 @@ uses = { test-suite = 1 }
 
 # Optional mechanical repair for the lint suite. Only the landing fix rung invokes it.
 [suite.lint-fix]
-command = "cargo fmt --all && cargo clippy --fix --allow-dirty --workspace --all-targets && echo 'lint fix complete'"
+command = '''cargo fmt --all && bash "${MASON_GATES:-.}/scripts/check-fmt.sh" --fix && cargo clippy --fix --allow-dirty --workspace --all-targets && echo "lint fix complete"'''
 parser = "regex"
 pass_regex = '^lint fix complete$'
 min_tests = 1
