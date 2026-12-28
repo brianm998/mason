@@ -1169,7 +1169,10 @@ pub fn only_base_folded_in(repo: &Path, verified: &str, landed: &str) -> bool {
         if commit != at || is_ancestor(repo, verified, base) {
             return false;
         }
-        let tree = rev_parse(repo, &format!("{commit}^{{tree}}"));
+        let tree = run(
+            repo,
+            &["rev-parse", "--verify", &format!("{commit}^{{tree}}")],
+        );
         let plain = run(repo, &["merge-tree", "--write-tree", first, base]);
         match (tree, plain) {
             (Ok(t), Ok(p)) if t.trim() == p.trim() => {}
