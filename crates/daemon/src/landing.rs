@@ -2125,11 +2125,11 @@ fn read_config_text(p: &crate::config::ProjectCfg) -> Result<String, String> {
         return read_config_text_uncached(p);
     };
     let key = (p.path.clone(), tip, CONFIG_PATH.to_string());
-    if let Some(t) = config_text_cache_get(&key) {
+    if let Some(t) = CONFIG_TEXTS.get(&key) {
         return Ok(t);
     }
     let text = read_config_text_uncached(p)?;
-    config_text_cache_put(key, text.clone());
+    CONFIG_TEXTS.put(key, text.clone());
     Ok(text)
 }
 
@@ -2142,25 +2142,37 @@ const CONFIG_TEXT_KEPT: usize = 64;
 
 type ConfigKey = (std::path::PathBuf, String, String);
 
-static CONFIG_TEXTS: std::sync::Mutex<Vec<(ConfigKey, String)>> = std::sync::Mutex::new(Vec::new());
+static CONFIG_TEXTS: ConfigTexts = ConfigTexts::new();
 
-fn config_text_cache_get(key: &ConfigKey) -> Option<String> {
-    CONFIG_TEXTS
-        .lock()
-        .unwrap_or_else(|e| e.into_inner())
-        .iter()
-        .find(|(k, _)| k == key)
-        .map(|(_, t)| t.clone())
-}
+/// The texts [`read_config_text`] has read, newest last. The daemon has one ([`CONFIG_TEXTS`]);
+/// each test makes its own, so one filling it cannot evict another's entries.
+struct ConfigTexts(std::sync::Mutex<Vec<(ConfigKey, String)>>);
 
-fn config_text_cache_put(key: ConfigKey, text: String) {
-    let mut g = CONFIG_TEXTS.lock().unwrap_or_else(|e| e.into_inner());
-    // Newest last; the oldest goes first. One repo keeps only its newest tip.
-    g.retain(|(k, _)| !(k.0 == key.0 && k.2 == key.2));
-    if g.len() >= CONFIG_TEXT_KEPT {
-        g.remove(0);
+impl ConfigTexts {
+    const fn new() -> ConfigTexts {
+        ConfigTexts(std::sync::Mutex::new(Vec::new()))
     }
-    g.push((key, text));
+
+    fn entries(&self) -> std::sync::MutexGuard<'_, Vec<(ConfigKey, String)>> {
+        self.0.lock().unwrap_or_else(|e| e.into_inner())
+    }
+
+    fn get(&self, key: &ConfigKey) -> Option<String> {
+        self.entries()
+            .iter()
+            .find(|(k, _)| k == key)
+            .map(|(_, t)| t.clone())
+    }
+
+    fn put(&self, key: ConfigKey, text: String) {
+        let mut g = self.entries();
+        // Newest last; the oldest goes first. One repo keeps only its newest tip.
+        g.retain(|(k, _)| !(k.0 == key.0 && k.2 == key.2));
+        if g.len() >= CONFIG_TEXT_KEPT {
+            g.remove(0);
+        }
+        g.push((key, text));
+    }
 }
 
 fn read_config_text_uncached(p: &crate::config::ProjectCfg) -> Result<String, String> {
@@ -25312,40 +25324,40 @@ mod tests {
 
     #[test]
     fn the_config_text_is_kept_by_repo_and_tip_and_only_a_few_are_kept() {
-        use super::{config_text_cache_get as get, config_text_cache_put as put};
-        put(key("/cfgtest/a", "t1"), "one".into());
-        assert_eq!(get(&key("/cfgtest/a", "t1")).as_deref(), Some("one"));
-        assert_eq!(get(&key("/cfgtest/a", "t2")), None, "another tip is a miss");
+        let texts = super::ConfigTexts::new();
+        texts.put(key("/cfgtest/a", "t1"), "one".into());
+        assert_eq!(texts.get(&key("/cfgtest/a", "t1")).as_deref(), Some("one"));
+        assert_eq!(texts.get(&key("/cfgtest/a", "t2")), None, "another tip is a miss");
         assert_eq!(
-            get(&key("/cfgtest/b", "t1")),
+            texts.get(&key("/cfgtest/b", "t1")),
             None,
             "another repo is a miss"
         );
         // The base moved: the new tip replaces the old one for that repo.
-        put(key("/cfgtest/a", "t2"), "two".into());
-        assert_eq!(get(&key("/cfgtest/a", "t1")), None);
-        assert_eq!(get(&key("/cfgtest/a", "t2")).as_deref(), Some("two"));
+        texts.put(key("/cfgtest/a", "t2"), "two".into());
+        assert_eq!(texts.get(&key("/cfgtest/a", "t1")), None);
+        assert_eq!(texts.get(&key("/cfgtest/a", "t2")).as_deref(), Some("two"));
         // Never more than the cap, however many repos come.
         for i in 0..(2 * super::CONFIG_TEXT_KEPT) {
-            put(key(&format!("/cfgtest/many{i}"), "t"), "x".into());
+            texts.put(key(&format!("/cfgtest/many{i}"), "t"), "x".into());
         }
-        let kept = super::CONFIG_TEXTS.lock().unwrap().len();
+        let kept = texts.entries().len();
         assert!(kept <= super::CONFIG_TEXT_KEPT, "kept {kept}");
     }
 
     #[test]
     fn landing_config_text_is_cached_by_base_sha() {
-        use super::{config_text_cache_get as get, config_text_cache_put as put};
+        let texts = super::ConfigTexts::new();
         // More projects than the cache once held (8): each stays at its tip, none is evicted by
         // the others' reads, so a pass over all of them starts no git after the first.
         let n = 20;
         for i in 0..n {
-            put(key(&format!("/cfgsha/{i}"), "tip"), format!("text{i}"));
+            texts.put(key(&format!("/cfgsha/{i}"), "tip"), format!("text{i}"));
         }
         for _round in 0..3 {
             for i in 0..n {
                 assert_eq!(
-                    get(&key(&format!("/cfgsha/{i}"), "tip")).as_deref(),
+                    texts.get(&key(&format!("/cfgsha/{i}"), "tip")).as_deref(),
                     Some(format!("text{i}").as_str()),
                     "project {i} missed"
                 );
