@@ -1,0 +1,52 @@
+# SPDX-License-Identifier: GPL-3.0-or-later
+# Tests and exit scripts that read the tree and are not in .mason/repo-scan.txt (#4317):
+# `path<TAB>reason`. This list may only shrink: the guard refuses a row the base does not have.
+crates/adapters/tests/antigravity.rs	walks a test world's own directory
+crates/adapters/tests/codex.rs	walks a test world's own directory
+crates/adapters/tests/conformance.rs	walks a test world's own directory
+crates/adapters/tests/copilot.rs	walks a test world's own directory
+crates/adapters/tests/opencode.rs	walks a test world's own directory
+crates/daemon/tests/exit_runner_budget.rs	walks only a scratch directory or its own fixtures; the checkout path it names is a file it reads or a script it copies
+crates/daemon/tests/it/client_caches.rs	needs a daemon test build: reads .github/workflows through the definition parser
+crates/daemon/tests/it/code_tiers.rs	needs a daemon test build: git ls-files against the tier manifest, parsed by mason-definition
+crates/daemon/tests/it/doc_test_packages.rs	needs a daemon test build: walks crates/*; text only, not yet moved
+crates/daemon/tests/it/e2e.rs	walks only a scratch directory or its own fixtures; the checkout path it names is a file it reads or a script it copies
+crates/daemon/tests/it/exit_cargo_credit.rs	walks only a scratch directory or its own fixtures; the checkout path it names is a file it reads or a script it copies
+crates/daemon/tests/it/exit_cargo_manifest.rs	needs a daemon test build: walks crates/* for the targets the manifest names
+crates/daemon/tests/it/exit_census.rs	needs a daemon test build: walks scripts/exit; the suite exit-census checks the census without a build
+crates/daemon/tests/it/exit_vacuous_filter.rs	walks only a scratch directory or its own fixtures; the checkout path it names is a file it reads or a script it copies
+crates/daemon/tests/it/module_list.rs	needs a daemon test build: lists the built test executable
+crates/daemon/tests/it/recovery.rs	needs a daemon test build: counts StepFailed constructions in src with the daemon function
+crates/daemon/tests/it/regression_set.rs	needs a daemon test build: checks .mason/regression-tests.txt against the targets in crates/*; text only, not yet moved
+crates/daemon/tests/it/sr05_runner_labels.rs	needs a daemon test build: reads .github/workflows, which the impact map gives to cargo-workspace; not yet moved
+crates/daemon/tests/it/stage_notes_check.rs	needs a daemon test build: walks scripts/exit; the suite guards runs check-stage-notes.sh without a build
+crates/daemon/tests/it/suites_protected.rs	needs a daemon test build: asks protect.rs about every file of src/suites
+crates/daemon/tests/it/test_targets.rs	needs a daemon test build: counts the tests of the built executable
+crates/daemon/tests/it/timeline.rs	needs a daemon test build: decodes every timeline golden with the daemon types
+crates/daemon/tests/it/unused_keys.rs	needs a daemon test build: parses .mason with mason-definition
+crates/daemon/tests/support/mod.rs	helpers for test worlds; walks /tmp and scratch directories
+scripts/exit/s00.sh	runs cargo, so it needs a build
+scripts/exit/s1113.sh	runs cargo, so it needs a build
+scripts/exit/s1239.sh	runs cargo, so it needs a build
+scripts/exit/s13.sh	builds or tests a client
+scripts/exit/s1362.sh	runs cargo, so it needs a build
+scripts/exit/s1578.sh	runs cargo, so it needs a build
+scripts/exit/s1656.sh	runs cargo, so it needs a build
+scripts/exit/s166.sh	runs cargo, so it needs a build
+scripts/exit/s1731.sh	runs cargo, so it needs a build
+scripts/exit/s191.sh	runs cargo, so it needs a build
+scripts/exit/s2216.sh	builds or tests a client
+scripts/exit/s2221.sh	builds or tests a client
+scripts/exit/s2270.sh	runs cargo, so it needs a build
+scripts/exit/s2354.sh	runs cargo, so it needs a build
+scripts/exit/s2747.sh	builds or tests a client
+scripts/exit/s2910.sh	runs cargo, so it needs a build
+scripts/exit/s3141.sh	builds or tests a client
+scripts/exit/s357.sh	runs cargo, so it needs a build
+scripts/exit/s469.sh	builds or tests a client
+scripts/exit/s536.sh	runs cargo, so it needs a build
+scripts/exit/s553.sh	runs cargo, so it needs a build
+scripts/exit/s576.sh	runs cargo, so it needs a build
+scripts/exit/s607.sh	runs cargo, so it needs a build
+scripts/exit/s840.sh	too slow: 73 s on its own
+scripts/exit/s863.sh	runs cargo, so it needs a build

@@ -6,6 +6,7 @@
 
 use crate::support::*;
 use mason_core::full_test as full;
+use mason_daemon::{base_verdict, covmap};
 use std::panic::{catch_unwind, AssertUnwindSafe};
 
 #[test]
@@ -107,4 +108,48 @@ fn a_panic_in_a_report_rollup_frees_its_key() {
     wait_for("the rollup to be made again", 30, || {
         made.load(std::sync::atomic::Ordering::SeqCst)
     });
+}
+
+#[test]
+fn a_panic_in_a_base_check_settles_its_row_and_frees_its_claim() {
+    let w = crate::support::lw::world(
+        "mode = \"direct\"\nwindow = \"1s\"\nmax_size = 5\nverify = \"before\"\n\
+         [[tier]]\nname = \"batch\"\nsuites = [\"integration\"]\n",
+        &[],
+    );
+    let tip = sh(&w.s.repo, &["rev-parse", "origin/main"])
+        .trim()
+        .to_string();
+    w.d.crash.arm_panic(Some("base-verdict"));
+    let r = catch_unwind(AssertUnwindSafe(|| base_verdict::pass_at(&w.d, 1_000_000)));
+    assert!(r.is_err());
+    // A row left `checking` is no verdict and is run again at every pass.
+    let v = base_verdict::verdict_of(&w.d, "scratch", &tip).expect("the row is settled");
+    assert_eq!(
+        (v.state, v.tries, v.checking),
+        (base_verdict::State::Untested, 1, false)
+    );
+    assert!(base_verdict::pass_at(&w.d, 1_000_001).is_empty());
+    let again = base_verdict::pass_at(&w.d, 1_000_000 + base_verdict::RETRY_MS);
+    assert_eq!(again.len(), 1, "the claim is free: {again:?}");
+}
+
+/// A MASON-like project, the one kind the coverage map is made of.
+fn self_world() -> (Scratch, std::sync::Arc<mason_daemon::daemon::Daemon>) {
+    let s = Scratch::new("true", happy_script());
+    s.write_project("scratch", "true", "[self]\nholds = \"owner\"\n");
+    let d = s.start();
+    (s, d)
+}
+
+#[test]
+fn a_panic_in_a_coverage_map_pass_ends_the_run_it_recorded() {
+    let (s, d) = self_world();
+    let dir = s.root.path().join("map");
+    d.crash.arm_panic(Some("covmap-run"));
+    let r = catch_unwind(AssertUnwindSafe(|| covmap::pass_in(&d, dir.clone())));
+    assert!(r.is_err());
+    let st = covmap::load_state(&dir);
+    assert_eq!((st.out_since, st.failures), (0, 1), "{st:?}");
+    assert!(covmap::OnePass::take(&dir).is_some(), "the pass is free");
 }

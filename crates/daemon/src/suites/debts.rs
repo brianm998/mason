@@ -933,7 +933,7 @@ pub(super) fn lift_deleted_scripts(d: &Arc<Daemon>) {
             if !d
                 .current_def(*pid)
                 .testing
-                .suite(&row.suite)
+                .suite(crate::baselift::base_suite(&row.suite))
                 .is_some_and(is_exit_runner)
             {
                 continue;

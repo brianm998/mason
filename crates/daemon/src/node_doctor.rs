@@ -700,7 +700,7 @@ pub fn read_signing(
 /// This process's effective uid.
 #[cfg(unix)]
 #[allow(unsafe_code)]
-fn effective_uid() -> u32 {
+pub(crate) fn effective_uid() -> u32 {
     extern "C" {
         fn geteuid() -> u32;
     }

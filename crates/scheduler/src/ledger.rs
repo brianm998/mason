@@ -38,6 +38,7 @@ pub struct Ledger {
     maintenance_min: Option<u32>,
     gha_task_share_pct: Option<u32>,
     debt_share_pct: Option<u32>,
+    landing_keep: BTreeMap<String, u32>,
 }
 
 /// A wait the owner should hear about.
@@ -260,8 +261,25 @@ impl Ledger {
             interactive: false,
             class: Class::Test,
             owed: false,
+            landing: false,
         });
         id
+    }
+
+    /// Say that adopted holder `id` is a landing batch's from before it landed.
+    pub fn set_landing_holder(&mut self, id: u64) {
+        if let Some(h) = self.holders.iter_mut().find(|h| h.id == id) {
+            h.landing = true;
+        }
+    }
+
+    /// Keep `units` of `resource` for landing batches that have not landed (0: keep none).
+    pub fn set_landing_keep(&mut self, resource: &str, units: u32) {
+        if units == 0 {
+            self.landing_keep.remove(resource);
+        } else {
+            self.landing_keep.insert(resource.to_string(), units);
+        }
     }
 
     /// Change a waiting request's rank (its task moved, or a priority changed).
@@ -328,6 +346,7 @@ impl Ledger {
                 maintenance_min: self.maintenance_min(),
                 gha_task_share_pct: self.gha_task_share_pct,
                 debt_share_pct: self.debt_share_pct,
+                landing_keep: &self.landing_keep,
             },
             &self.waiting,
         );
@@ -352,6 +371,7 @@ impl Ledger {
                     interactive: r.rank.interactive(),
                     class: r.rank.class(),
                     owed: r.rank.is_owed(),
+                    landing: r.rank.is_unlanded_batch(),
                 });
             }
         }
@@ -398,7 +418,8 @@ impl Ledger {
                 }
                 WaitCause::Exclusive => ("exclusive".into(), false, self.last_any_grant.as_ref()),
                 WaitCause::InteractiveShare { resource, .. }
-                | WaitCause::DebtShare { resource, .. } => {
+                | WaitCause::DebtShare { resource, .. }
+                | WaitCause::KeptForLanding { resource, .. } => {
                     (resource.clone(), false, self.last_grant.get(resource))
                 }
                 WaitCause::Memory { .. } | WaitCause::Thermal { .. } => {
@@ -509,6 +530,7 @@ impl Ledger {
                 maintenance_min: self.maintenance_min(),
                 gha_task_share_pct: self.gha_task_share_pct,
                 debt_share_pct: self.debt_share_pct,
+                landing_keep: &self.landing_keep,
             },
             &self.waiting,
         )
@@ -1143,5 +1165,115 @@ mod tests {
         let p = l.schedule(1, None, None);
         assert!(!p.grants.contains(&r));
         assert!(tasks.iter().all(|t| p.grants.contains(t)));
+    }
+
+    fn suite_ledger(slots: u32) -> Ledger {
+        let mut l = Ledger::new();
+        l.set_capacity("test-suite", slots, Kind::Machine);
+        l.set_landing_keep("test-suite", 1);
+        l
+    }
+
+    fn suite(l: &mut Ledger, id: u64, rank: Rank) -> u64 {
+        l.submit(rank, Needs::of(&[("test-suite", 1)]), &format!("#{id}"), id)
+    }
+
+    fn work(id: u64) -> Rank {
+        rank(3, id, id)
+    }
+
+    fn batch(id: u64) -> Rank {
+        rank(3, id, id).landing().unlanded_batch()
+    }
+
+    #[test]
+    fn one_test_suite_slot_is_kept_for_a_batch_that_has_not_landed() {
+        let mut l = suite_ledger(3);
+        let held: Vec<u64> = (1..=3).map(|i| suite(&mut l, i, work(i))).collect();
+        // A run after a landing ranks as a landing and is not a batch before it lands.
+        let post = suite(&mut l, 4, work(4).landing());
+        let mine = suite(&mut l, 5, work(5).debt());
+        let plan = l.schedule(10, None, None);
+        assert_eq!(plan.grants, vec![post, held[0]]);
+        assert!(matches!(
+            plan.waits.get(&held[1]).map(|w| &w.cause),
+            Some(WaitCause::KeptForLanding {
+                held: 2,
+                limit: 2,
+                ..
+            })
+        ));
+        assert!(!l.holds(mine));
+        // The kept slot is the batch's at once, past everything that waits.
+        let b = suite(&mut l, 6, batch(6));
+        assert_eq!(l.schedule(11, None, None).grants, vec![b]);
+    }
+
+    #[test]
+    fn a_batch_holding_more_than_the_kept_slot_leaves_other_work_its_share() {
+        let mut l = suite_ledger(3);
+        let b = suite(&mut l, 1, batch(1));
+        let a = suite(&mut l, 2, work(2));
+        let c = suite(&mut l, 3, work(3));
+        assert_eq!(l.schedule(10, None, None).grants, vec![b, a, c]);
+    }
+
+    #[test]
+    fn nothing_is_kept_below_a_limit_of_three_and_a_live_change_of_the_limit_is_followed() {
+        let mut l = suite_ledger(1);
+        let a = suite(&mut l, 1, work(1));
+        assert_eq!(l.schedule(10, None, None).grants, vec![a]);
+        // At 2, other work takes both.
+        let b = suite(&mut l, 2, work(2));
+        l.set_capacity("test-suite", 2, Kind::Machine);
+        assert_eq!(l.schedule(11, None, None).grants, vec![b]);
+        // At 3, the third is the batch's.
+        let c = suite(&mut l, 3, work(3));
+        l.set_capacity("test-suite", 3, Kind::Machine);
+        assert_eq!(l.schedule(12, None, None).grants, Vec::<u64>::new());
+        assert!(!l.holds(c));
+        let d = suite(&mut l, 4, batch(4));
+        assert_eq!(l.schedule(13, None, None).grants, vec![d]);
+        // Back at 2, nothing is kept: the next unit freed is the waiting work's.
+        l.set_capacity("test-suite", 2, Kind::Machine);
+        l.release(d);
+        l.release(a);
+        assert_eq!(l.schedule(14, None, None).grants, vec![c]);
+    }
+
+    #[test]
+    fn exclusive_and_oversized_requests_and_adopted_holds_work_with_a_kept_slot() {
+        let mut l = suite_ledger(3);
+        let whole = l.submit(work(1), Needs::exclusive(), "#1", 1);
+        assert_eq!(l.schedule(10, None, None).grants, vec![whole]);
+        l.release(whole);
+        // More than other work may hold together: granted when it is the only one.
+        let two = l.submit(work(2), Needs::of(&[("test-suite", 3)]), "#2", 2);
+        assert_eq!(l.schedule(11, None, None).grants, vec![two]);
+        l.release(two);
+        // Adopted holds beyond the share stay; new work waits, a batch's adopted one not counted.
+        let one = Needs::of(&[("test-suite", 1)]);
+        let theirs = l.adopt(one.clone(), "batch #9", 12);
+        l.set_landing_holder(theirs);
+        l.adopt(one.clone(), "#4 check", 12);
+        let w = suite(&mut l, 3, work(3));
+        assert_eq!(l.schedule(13, None, None).grants, vec![w]);
+        l.release(w);
+        l.adopt(one, "#5 check", 14);
+        let x = suite(&mut l, 6, work(6));
+        assert_eq!(l.schedule(15, None, None).grants, Vec::<u64>::new());
+        assert!(!l.holds(x));
+    }
+
+    #[test]
+    fn debt_work_waiting_does_not_hold_a_batch_back_from_the_kept_slot() {
+        let mut l = suite_ledger(3);
+        l.set_debt_share_pct(Some(50));
+        let a = suite(&mut l, 1, work(1));
+        let c = suite(&mut l, 2, work(2));
+        assert_eq!(l.schedule(10, None, None).grants, vec![a, c]);
+        suite(&mut l, 3, work(3).debt());
+        let b = suite(&mut l, 4, batch(4));
+        assert_eq!(l.schedule(11, None, None).grants, vec![b]);
     }
 }
