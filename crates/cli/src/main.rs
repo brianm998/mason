@@ -4817,6 +4817,9 @@ fn main() {
                     r["waiting_for"].as_str().unwrap_or("?")
                 );
             }
+            for (name, v) in s["verdicts"].as_object().into_iter().flatten() {
+                println!("{name}: {}", v["line"].as_str().unwrap_or("?"));
+            }
             for f in s["full_tests"].as_array().into_iter().flatten() {
                 println!(
                     "{}/{}: {}",

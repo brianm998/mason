@@ -152,6 +152,13 @@ async fn status(Shared(d): Shared<Arc<Daemon>>) -> Res {
                         v
                     })
                 }).collect::<Vec<_>>(),
+                // Each project's base verdict (#4318).
+                "verdicts": d2.projects().values().filter_map(|p| {
+                    let (v, line) = crate::base_verdict::summary(&d2, p, crate::daemon::now_ms())?;
+                    Some((p.id.clone(), json!({
+                        "sha": v.sha, "state": v.state.name(), "at_ms": v.at_ms, "line": line,
+                    })))
+                }).collect::<serde_json::Map<String, Value>>(),
                 // The last full test of each project with a full-test schedule.
                 "full_tests": crate::ci_schedule::full_views(&d2),
                 "definitions": d2.projects().iter().map(|(pid, p)| json!({

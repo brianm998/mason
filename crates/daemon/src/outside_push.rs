@@ -180,6 +180,22 @@ pub fn record_red(
     tip: &str,
     r: &crate::suites::OverRun,
 ) -> Vec<u64> {
+    let how = (
+        "outside push",
+        "a push that no landing batch made",
+    );
+    record_red_as(d, pid, project, tip, r, how)
+}
+
+/// [`record_red`] for a red found another way: `how` is its short name and what it was.
+pub(crate) fn record_red_as(
+    d: &Arc<Daemon>,
+    pid: mason_core::ProjectId,
+    project: &str,
+    tip: &str,
+    r: &crate::suites::OverRun,
+    (found, what): (&str, &str),
+) -> Vec<u64> {
     let now = now_ms();
     let mut fixes: Vec<u64> = vec![];
     for suite in &real_red(r) {
@@ -236,9 +252,8 @@ pub fn record_red(
             let more = group.len().saturating_sub(30);
             let tail: String = output.chars().take(3000).collect();
             let body = crate::basecheck::with_regression_note(format!(
-                "`{suite}` went red on {project}'s base at {tip} (outside push): a push that no \
-                 landing batch made. {} test(s) fail with the same error: {error}\n\n{names}{}\n\n\
-                 Output:\n```\n{tail}\n```\n\nFiled by the outside-push watch (#3172).",
+                "`{suite}` went red on {project}'s base at {tip} ({found}): {what}. {} test(s) fail with the same error: {error}\n\n{names}{}\n\n\
+                 Output:\n```\n{tail}\n```\n\nFiled by the {found} watch.",
                 group.len(),
                 if more > 0 {
                     format!("\n- and {more} more")
@@ -246,7 +261,7 @@ pub fn record_red(
                     String::new()
                 },
             ));
-            let why = format!("`{suite}` red at {} (outside push)", short(tip));
+            let why = format!("`{suite}` red at {} ({found})", short(tip));
             let fix = crate::base_fix_once::join_existing_fix(d, pid, project, &group, tip, 0, &why)
                 .or_else(|| {
                     crate::base_fix_once::file_or_join(d, pid, suite, &error, tip, 0, &why, &body)
