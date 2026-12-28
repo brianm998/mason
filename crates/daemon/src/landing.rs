@@ -597,7 +597,7 @@ type RanGreen = BTreeMap<String, BTreeSet<String>>;
 const RAN_GREEN_TREES: usize = 64;
 
 /// A test or script name without the note a run puts after it (`s14 (over 900 s)`).
-fn bare_name(name: &str) -> &str {
+pub(crate) fn bare_name(name: &str) -> &str {
     name.split(" (").next().unwrap_or(name).trim()
 }
 
@@ -4183,7 +4183,12 @@ fn queue_wait_text(d: &Daemon, pid: ProjectId, w: &Wait) -> String {
             };
         }
     }
-    if let Some(h) = d.landing.post_land_hold(pid) {
+    let holds = |h: &PostLandHold| {
+        d.world().map_or(true, |world| {
+            crate::redlane::known_reds_fixes(d, &world, pid, &h.red).is_none()
+        })
+    };
+    if let Some(h) = d.landing.post_land_hold(pid).filter(holds) {
         return match h.fix {
             Some(n) => format!("held after a red post-land run: {} (fix #{n})", h.reason),
             None => format!("held after a red post-land run: {}", h.reason),
@@ -5765,13 +5770,20 @@ fn qualifies_alone(
     if cfg.mode != config::Mode::Direct {
         return Err("only the direct mode lands alone".into());
     }
-    if let Some(h) = d.landing.post_land_hold(pid) {
-        return Err(format!(
-            "the base is held after a red post-land run: {}",
-            h.reason
-        ));
-    }
     let p = d.project(pid).ok_or("no such project")?;
+    if let Some(h) = d.landing.post_land_hold(pid) {
+        // Known reds with a fix going bar only the tasks that run one of them (#4343).
+        let world = d.world().map_err(|e| e.to_string())?;
+        if crate::redlane::known_reds_fixes(d, &world, pid, &h.red).is_none() {
+            return Err(format!(
+                "the base is held after a red post-land run: {}",
+                h.reason
+            ));
+        }
+        if let Some(why) = runs_held_red(d, pid, p, w, &h.red) {
+            return Err(why);
+        }
+    }
     // The fetch (when due) and the read of the base tip happen once per pass, for the first task
     // that gets this far; the later tasks of the pass reuse the result, a failed fetch included.
     let tip = pass_tip
@@ -5853,6 +5865,175 @@ fn qualifies_alone(
         }
     }
     Ok(())
+}
+
+/// Why `w` may run one of the held red names, or `None` when its pick is known to leave them
+/// all out: an exit script by the scripts the coverage map picks for its change, another test by
+/// the suites its change impacts and, for the cargo suite, by the tests covered by its files.
+fn runs_held_red(
+    d: &Daemon,
+    pid: ProjectId,
+    p: &crate::config::ProjectCfg,
+    w: &Wait,
+    red: &[(String, String)],
+) -> Option<String> {
+    let def = d.current_def(pid);
+    let unknown = |test: &str| format!("it is not known whether it runs the red {test}");
+    let runs = |test: &str| format!("it runs the red {test}");
+    let fp = &w.footprint;
+    let mut scripts: Option<Option<BTreeSet<String>>> = None;
+    for (suite, test) in red {
+        let exit = def
+            .testing
+            .suite(suite)
+            .is_some_and(crate::suites::is_exit_runner);
+        if exit {
+            let id = crate::exitcov::script_id(test);
+            match scripts.get_or_insert_with(|| picked_scripts(p, &w.head)) {
+                Some(picked) if !picked.contains(id) => {}
+                Some(_) => return Some(runs(test)),
+                None => return Some(unknown(test)),
+            }
+            continue;
+        }
+        if fp.files.is_empty() || fp.suites.is_empty() {
+            return Some(unknown(test));
+        }
+        if !fp.suites.contains(suite) {
+            continue;
+        }
+        let covered = match &fp.covered {
+            Some(c) if suite == plan::COVERED_SUITE => c,
+            _ => return Some(unknown(test)),
+        };
+        let leaf = test.rsplit("::").next().unwrap_or(test);
+        if fp.tests.contains(leaf)
+            || covered
+                .iter()
+                .any(|k| crate::covmap::split_key(k).is_some_and(|(_, n)| n == test))
+        {
+            return Some(runs(test));
+        }
+    }
+    None
+}
+
+/// The ids of the exit scripts the coverage map picks for the change of `head` on the base;
+/// `None` when that cannot be said.
+fn picked_scripts(p: &crate::config::ProjectCfg, head: &str) -> Option<BTreeSet<String>> {
+    let map = crate::exitcov::load_fresh(crate::exitcov::now_secs())?;
+    let git = |args: &[&str], stdin: Option<&[u8]>| crate::exitcov::git_in_dir(&p.path, args, stdin);
+    let base = git(&["merge-base", &p.base_ref(), head], None).ok()?;
+    let (sel, _) = crate::exitcov::decide(&git, Some(&map), base.trim(), head, None).ok()?;
+    sel.all.is_none().then(|| {
+        sel.picked
+            .keys()
+            .map(|s| crate::exitcov::script_id(s).to_string())
+            .collect()
+    })
+}
+
+/// How each red of a post-land run failed, as `(suite, test, first error)`: what the known-red
+/// ledger records. A suite cut at its time limit says nothing; a `warn` group test never enters
+/// the ledger.
+fn ledger_reds(
+    d: &Daemon,
+    project: &str,
+    r: &crate::suites::OverRun,
+    real_red: &BTreeSet<String>,
+) -> Vec<(String, String, String)> {
+    let mut out = vec![];
+    for s in real_red {
+        if r.timed_out.contains(s) {
+            continue;
+        }
+        let mut tests: Vec<String> = r.failing.get(s).cloned().unwrap_or_default();
+        // A script that was cut is no red test.
+        tests.retain(|t| crate::exhausted::ran(t));
+        let warn = crate::test_groups::warn_names(d, project, s, &tests);
+        if !warn.is_empty() {
+            tests.retain(|t| !warn.contains(t));
+            if tests.is_empty() {
+                continue;
+            }
+        }
+        let tests = if tests.is_empty() {
+            vec!["build".to_string()]
+        } else {
+            tests
+        };
+        let lead = format!("{s}:");
+        let notes: Vec<String> = r
+            .notes
+            .iter()
+            .filter(|n| n.starts_with(&lead))
+            .cloned()
+            .collect();
+        let fallback = crate::base_fix_once::first_error(&notes);
+        let seen: Vec<(String, String)> =
+            crate::outside_push::signatures(&tests, &notes.join("\n"), &fallback)
+                .into_iter()
+                .flat_map(|(e, group)| group.into_iter().map(move |t| (t, e.clone())))
+                .collect();
+        for (t, fallback) in seen {
+            let error = r
+                .test_report
+                .errors
+                .get(s)
+                .and_then(|v| v.iter().find(|(n, e)| *n == t && !e.is_empty()))
+                .map_or(fallback, |(_, e)| e.clone());
+            out.push((s.clone(), t, error));
+        }
+    }
+    out
+}
+
+/// Of the red names a post-land run saw, those whose known-red entry records an error: the ones
+/// that failed as recorded, and the ones that failed another way.
+type AsRecorded = (BTreeSet<(String, String)>, BTreeSet<(String, String)>);
+
+fn against_ledger(
+    d: &Daemon,
+    project: &str,
+    red: &BTreeSet<(String, String)>,
+    seen: &[(String, String, String)],
+) -> AsRecorded {
+    let now = now_ms();
+    let mut rows = d.store.ledger().unwrap_or_default();
+    rows.retain(|e| {
+        e.source == "base"
+            && e.expires_at > now
+            && (e.project.is_empty() || e.project == project)
+            && crate::redlane::real_error(&e.first_error)
+    });
+    let (mut same, mut other) = AsRecorded::default();
+    for (suite, test) in red {
+        let failed: Vec<(String, String)> = seen
+            .iter()
+            .filter(|(s, t, _)| s == suite && bare_name(t) == test)
+            .map(|(_, _, e)| (test.clone(), e.clone()))
+            .collect();
+        let was: Vec<&str> = crate::redlane::entries_of(&rows, suite, test)
+            .map(|e| e.first_error.as_str())
+            .collect();
+        if failed.is_empty() || was.is_empty() {
+            continue;
+        }
+        let matches = was.iter().any(|was| {
+            crate::knownred::base_red_as_recorded(
+                &[(test.clone(), was.to_string())],
+                std::slice::from_ref(test),
+                &failed,
+            )
+        });
+        let name = (suite.clone(), test.clone());
+        if matches {
+            same.insert(name);
+        } else {
+            other.insert(name);
+        }
+    }
+    (same, other)
 }
 
 /// How long the fetched base is trusted by the in-base look before it is fetched again.
@@ -22851,10 +23032,34 @@ impl Runner {
         if let Ok(tree) = git::run(&p.path, &["rev-parse", &format!("{tip}^{{tree}}")]) {
             d.landing.forget_ran(&p.id, tree.trim(), &red_now);
         }
+        // Only known reds with a fix going, failing as recorded: nothing new to hold, to file
+        // or to revert (#4343). A hold that names them stays stored, for when the fix is gone.
+        let seen = ledger_reds(d, &p.id, r, real_red);
+        let (same, other) = against_ledger(d, &p.id, &red_now, &seen);
+        let known: Vec<(String, String)> = red_now.iter().cloned().collect();
+        if same.len() == red_now.len() {
+            let fixes = d
+                .world()
+                .ok()
+                .and_then(|w| crate::redlane::known_reds_fixes(d, &w, self.pid, &known));
+            if let Some(fixes) = fixes {
+                let _ = d
+                    .store
+                    .append_batch_note(last_batch, &format!("{POST_LAND_RED}: {names} (known)"));
+                let fixes: Vec<String> = fixes.iter().map(|f| format!("#{}", f.0)).collect();
+                return PostLandEnd::Red(format!(
+                    "{names}: known red, no new hold (fix {})",
+                    fixes.join(", ")
+                ));
+            }
+        }
         let prior = d.landing.post_land_hold(self.pid);
         let mut red: BTreeSet<(String, String)> =
             prior.iter().flat_map(|h| h.red.iter().cloned()).collect();
         red.extend(red_now.iter().cloned());
+        // Another error of a known red is a new red: the nameless entry keeps the hold holding
+        // while the ledger still excuses the name.
+        red.extend(other.iter().map(|(s, _)| (s.clone(), String::new())));
         let early = PostLandHold {
             reason: reason_for(last_batch),
             fix: prior.as_ref().and_then(|h| h.fix),
@@ -22978,59 +23183,19 @@ impl Runner {
         // (the known-red record) instead of blaming their own members (#3012). It keeps how each
         // failed, so another failure of the same test is not excused.
         let now = now_ms();
-        for s in real_red {
-            if r.timed_out.contains(s) {
-                continue;
-            }
-            let mut tests: Vec<String> = r.failing.get(s).cloned().unwrap_or_default();
-            // A script that was cut is no red test.
-            tests.retain(|t| crate::exhausted::ran(t));
-            // A `warn` group test never enters the ledger.
-            let warn = crate::test_groups::warn_names(d, &p.id, s, &tests);
-            if !warn.is_empty() {
-                tests.retain(|t| !warn.contains(t));
-                if tests.is_empty() {
-                    continue;
-                }
-            }
-            let tests = if tests.is_empty() {
-                vec!["build".to_string()]
-            } else {
-                tests
-            };
-            let lead = format!("{s}:");
-            let notes: Vec<String> = r
-                .notes
-                .iter()
-                .filter(|n| n.starts_with(&lead))
-                .cloned()
-                .collect();
-            let fallback = crate::base_fix_once::first_error(&notes);
-            let seen: Vec<(String, String)> =
-                crate::outside_push::signatures(&tests, &notes.join("\n"), &fallback)
-                    .into_iter()
-                    .flat_map(|(e, group)| group.into_iter().map(move |t| (t, e.clone())))
-                    .collect();
-            for (t, fallback) in seen {
-                let error = r
-                    .test_report
-                    .errors
-                    .get(s)
-                    .and_then(|v| v.iter().find(|(n, e)| *n == t && !e.is_empty()))
-                    .map_or(fallback.as_str(), |(_, e)| e.as_str());
-                let _ = d.store.ledger_seen_red_with(
-                    s,
-                    &t,
-                    "base",
-                    &tip,
-                    now,
-                    error,
-                    &p.id,
-                    now.saturating_add(mason_store::KNOWN_RED_TTL_MS),
-                );
-                if let Some(f) = fix {
-                    let _ = d.store.ledger_set_fix(s, &t, f);
-                }
+        for (suite, test, error) in &seen {
+            let _ = d.store.ledger_seen_red_with(
+                suite,
+                test,
+                "base",
+                &tip,
+                now,
+                error,
+                &p.id,
+                now.saturating_add(mason_store::KNOWN_RED_TTL_MS),
+            );
+            if let Some(f) = fix {
+                let _ = d.store.ledger_set_fix(suite, test, f);
             }
         }
         // Lifted while the bisect ran (the owner, or a run that proved the red names): it stays

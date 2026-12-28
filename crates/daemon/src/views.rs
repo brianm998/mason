@@ -2423,6 +2423,15 @@ impl<'a> Ctx<'a> {
             .iter()
             .map(|l| format!("\n{l}"))
             .collect();
+        // Why the branch does not start at the base tip (#4346).
+        let started_at_green = std::fs::read_to_string(
+            self.d
+                .cfg
+                .task_dir(id)
+                .join(crate::base_verdict::STARTED_AT_FILE),
+        )
+        .map(|l| format!("\n{l}"))
+        .unwrap_or_default();
         Some(TaskDetailView {
             running_on: self.running_on(id),
             diagnosis_running: (t.state == State::Failed)
@@ -2528,7 +2537,8 @@ impl<'a> Ctx<'a> {
                 }
                 Some(Route::ExploreAnyway) => "explored, at the owner's request".into(),
             } + &removes
-                + &blocked,
+                + &blocked
+                + &started_at_green,
             started_at: self
                 .runs
                 .of_task(t.id)
