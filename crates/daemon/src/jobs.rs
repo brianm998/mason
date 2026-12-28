@@ -1327,7 +1327,7 @@ pub(crate) fn step_open(c: &Ctx) -> bool {
     still_open(c)
 }
 
-fn still_open(c: &Ctx) -> bool {
+pub(crate) fn still_open(c: &Ctx) -> bool {
     !c.d.is_shutting_down()
         && c.d
             .world()

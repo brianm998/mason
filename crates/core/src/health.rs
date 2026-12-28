@@ -383,6 +383,8 @@ pub struct Facts {
     pub free_slots: bool,
     pub paused: bool,
     /// Step hosts that are alive but silent: (task, silent ms).
+    /// Tasks whose agent's own `mason run` is queued for a slot: not stuck.
+    pub run_waits: Vec<u64>,
     pub silent_hosts: Vec<(u64, u64)>,
     /// Of those, the ones the sweep restarted as silent in the retry window: (task, restarts).
     pub silent_restarts: Vec<(u64, u64)>,
@@ -434,6 +436,9 @@ pub struct Facts {
     pub off_bundle: Option<String>,
     /// Processes in uninterruptible wait (see [`parse_ps`]), for the stalled-compile finding.
     pub procs: Vec<ProcFact>,
+    /// View kinds whose page has been slow to reach a monitor for ten minutes: (kind, 95th
+    /// percentile ms).
+    pub slow_pages: Vec<(String, u64)>,
 }
 
 /// A holder of local slots that is no task's ([`Facts::slot_holders`]).
@@ -953,6 +958,7 @@ pub fn judge(x: &Facts, l: &Limits) -> Vec<Finding> {
             if t.in_state_ms.saturating_sub(t.capacity_wait_ms) > limit
                 && t.silent_ms >= l.stuck_min_ms
                 && !waits_for_capacity
+                && !x.run_waits.contains(&t.id)
                 && !t.pool_wait
                 && !t.grant_wait
                 && !frozen
@@ -1354,6 +1360,19 @@ pub fn judge(x: &Facts, l: &Limits) -> Vec<Finding> {
             Severity::Warn,
             format!("the event loop woke late {} times lately", x.late_loops),
             late_evidence(x),
+        ));
+    }
+    for (kind, p95) in &x.slow_pages {
+        out.push(f(
+            format!("daemon:slow-view:{kind}"),
+            "daemon",
+            Severity::Warn,
+            format!(
+                "the {kind} page has taken over 5 s to reach the monitor for 10 minutes \
+                 (95th percentile {:.1} s)",
+                *p95 as f64 / 1000.0
+            ),
+            vec!["`mason health pipeline` lists the slow views and the read held longest".into()],
         ));
     }
     out.sort_by(|a, b| a.key.cmp(&b.key));

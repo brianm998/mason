@@ -117,6 +117,8 @@ pub struct Daemon {
     /// What the last owner-action re-check listed per project and scope (names only), so a
     /// task view never calls GitHub (#2249).
     pub(crate) secret_presence: crate::owneraction::PresenceCache,
+    /// Held while the release secrets checklist is judged and filed, so it is filed once.
+    pub(crate) secret_filing: Mutex<()>,
     /// Step runs this process resumed after a restart, with when `recover` started them. An
     /// agent step among them serves its contract socket before it waits for an LLM session
     /// (#2086); the entry ends with the run's job.
@@ -191,6 +193,8 @@ pub struct Daemon {
     pub stall_spared: AtomicU64,
     /// Monitor sessions closed because the client stopped reading its socket.
     pub ws_slow_closed: AtomicU64,
+    /// Views that took long to reach a monitor, and the hour's view times (s4251).
+    pub slow_views: crate::slow_views::SlowViews,
     pub(crate) defs: crate::defs::Defs,
     pub broker: Arc<crate::sched::Broker>,
     /// Appended event sequence numbers, for the clients' sockets.
@@ -512,6 +516,7 @@ impl Daemon {
             parked: Mutex::default(),
             parked_at: Mutex::default(),
             secret_presence: Default::default(),
+            secret_filing: Mutex::default(),
             recovered: Mutex::default(),
             task_accts: Mutex::default(),
             llm_policy: Mutex::new(crate::llmpolicy::initial(&cfg)),
@@ -558,6 +563,7 @@ impl Daemon {
             lease_uses: Mutex::default(),
             stall_spared: AtomicU64::new(0),
             ws_slow_closed: AtomicU64::new(0),
+            slow_views: Default::default(),
             defs: crate::defs::Defs::default(),
             broker,
             accounts: crate::providers::Accounts::new(accounts),
@@ -662,6 +668,7 @@ impl Daemon {
             // A test's daemon runs the pass by hand, on its own clock.
             if measures_machine {
                 d.spawn_outside_push_watch();
+                d.spawn_base_verdict_check();
             }
             crate::notices::spawn(&d);
             crate::usersession::on_start(&d);
@@ -2645,6 +2652,24 @@ impl Daemon {
                 return false;
             };
             crate::outside_push::pass(&d);
+            true
+        });
+    }
+
+    /// Check the base tip that has no verdict (#4318).
+    fn spawn_base_verdict_check(self: &Arc<Self>) {
+        let every = self
+            .cfg
+            .sweep_interval
+            .max(std::time::Duration::from_secs(60));
+        crate::bg::spawn_loop(self, "base-verdict", move |weak| {
+            crate::bg::sleep(every);
+            let Some(d) = weak.upgrade() else {
+                return false;
+            };
+            if d.ready_to_admit() {
+                crate::base_verdict::pass(&d);
+            }
             true
         });
     }

@@ -1166,24 +1166,29 @@ fn red_first_batch_cancels_and_rebuilds_the_second() {
 #[test]
 fn result_for_another_base_is_not_used() {
     let s = Stacked::new("window = \"0s\"\nmax_size = 1\n", HOLD_OWN);
-    let a = s.task("first", true, &[]);
+    // `stale.a` with `stale.b` is red only in a tree without `cure.txt`.
+    let a = s.task("first", true, &[("x/stale.a", "a")]);
     wait_for("the first batch's suite", 60, || {
         !s.runs("first").is_empty()
     });
-    let b = s.task("second", false, &[]);
+    let b = s.task("second", false, &[("y/stale.b", "b")]);
     wait_for("the second batch's suite to finish", 60, || {
         s.runs("second").first().is_some_and(|r| s.ended(&r.head))
     });
     // The base moves: the first batch folds it in and lands another commit than the one the
-    // second was built and tested on.
-    s.w.s.push_files(&[("elsewhere.txt", "x")], "someone else");
+    // second was built and tested on. The second was red there, and a red is not reused
+    // across a moved base (task 4328): it may have come from the batch ahead.
+    s.w.s.push_files(&[("cure.txt", "x")], "someone else");
     s.open("first");
     wait_for("both to land", 90, || s.w.landed(a) && s.w.landed(b));
-    let rb = s.runs("second");
+    let mut rb = s.runs("second");
+    // A red is run again on its own tree to see whether it is a flake: count the trees.
+    rb.dedup_by(|x, y| x.head == y.head);
     assert_eq!(rb.len(), 2, "tested again: {}", s.log());
     assert_ne!(rb[0].parent, rb[1].parent);
     assert_eq!(rb[1].parent, s.main("main^1"));
     assert_eq!(rb[1].head, s.main("main"));
+    assert!(s.w.sent_back(b).is_none());
 }
 
 #[test]
