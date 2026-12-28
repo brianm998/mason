@@ -31,11 +31,11 @@ fn limit_turn(resets_in: Option<u64>) -> Value {
 
 fn world(resets_in: Option<u64>) -> (Scratch, Arc<mason_daemon::daemon::Daemon>, TaskId, u64) {
     let script = json!({"steps": {
-        "explore": [explore_turn()],
-        "develop": [limit_turn(resets_in), [
-            {"sh": TASK_SCRIPT_COMMIT},
-            {"call": {"tool": "submit_change", "args": {"summary": "added hello.txt", "head": "$HEAD"}}}
-        ]]}});
+    "explore": [explore_turn()],
+    "develop": [limit_turn(resets_in), [
+        {"sh": TASK_SCRIPT_COMMIT},
+        {"call": {"tool": "submit_change", "args": {"summary": "added hello.txt", "head": "$HEAD"}}}
+    ]]}});
     let s = Scratch::new("test -f hello.txt", script);
     std::fs::write(s.config_dir.join("providers.toml"), PROVIDERS).unwrap();
     s.write_project("scratch", "test -f hello.txt", "");

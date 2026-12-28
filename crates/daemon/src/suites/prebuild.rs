@@ -192,9 +192,7 @@ pub(crate) fn build_first(
             continue;
         }
         who.fresh = impact.is_some_and(|i| i.whole(name));
-        if !who.fresh
-            && (proven(d, &tree, name) || credited_whole(&who, def, &suite, &tree))
-        {
+        if !who.fresh && (proven(d, &tree, name) || credited_whole(&who, def, &suite, &tree)) {
             continue;
         }
         if let Some(red) = failed.get(build) {
@@ -205,7 +203,11 @@ pub(crate) fn build_first(
             continue;
         }
         let from = now_ms();
-        let slot = compile_slot(&who, owner.as_deref(), &format!("{id_prefix} build of {name}"));
+        let slot = compile_slot(
+            &who,
+            owner.as_deref(),
+            &format!("{id_prefix} build of {name}"),
+        );
         let Ok(slot) = slot else {
             unbuilt.insert(name.clone(), Unbuilt::Stopped);
             continue;

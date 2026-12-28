@@ -171,5 +171,10 @@ pub async fn serve_until(
         }
         again.shut_down();
     });
-    crate::loop_label::labelled(d, "http-accept", std::future::IntoFuture::into_future(server)).await
+    crate::loop_label::labelled(
+        d,
+        "http-accept",
+        std::future::IntoFuture::into_future(server),
+    )
+    .await
 }

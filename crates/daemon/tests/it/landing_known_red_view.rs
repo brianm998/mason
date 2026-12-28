@@ -206,6 +206,9 @@ fn a_red_known_from_another_batch_names_it() {
     });
     assert_eq!(
         verdicts(&d, port, id),
-        vec![pair("shared", &format!("known in another batch (#{other})"))]
+        vec![pair(
+            "shared",
+            &format!("known in another batch (#{other})")
+        )]
     );
 }

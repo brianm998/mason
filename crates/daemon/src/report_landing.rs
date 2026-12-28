@@ -5,9 +5,9 @@
 //! It runs inside [`crate::report::report`], so on the rollup thread.
 
 use mason_core::introspect::median;
+use mason_core::landing_step::PostLandEnd;
 use mason_core::landing_step::StepId;
 use mason_protocol::{BatchSuiteRun, RedTest};
-use mason_core::landing_step::PostLandEnd;
 use mason_store::{BatchStepRow, PostlandRun, Store};
 use serde_json::{json, Value};
 use std::collections::{BTreeMap, BTreeSet};
@@ -291,11 +291,17 @@ fn outcome_of(t: &RedTest) -> &'static str {
 }
 
 fn reds_json(batches: &[&BatchObs]) -> Value {
-    let mut by: BTreeMap<&str, (u64, BTreeSet<u64>)> =
-        ["flaky", "base_red", "parked", "excused", "warned", "unresolved"]
-            .into_iter()
-            .map(|k| (k, Default::default()))
-            .collect();
+    let mut by: BTreeMap<&str, (u64, BTreeSet<u64>)> = [
+        "flaky",
+        "base_red",
+        "parked",
+        "excused",
+        "warned",
+        "unresolved",
+    ]
+    .into_iter()
+    .map(|k| (k, Default::default()))
+    .collect();
     for b in batches {
         for t in &b.reds {
             let e = by.entry(outcome_of(t)).or_default();

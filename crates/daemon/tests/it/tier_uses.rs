@@ -77,7 +77,12 @@ fn internal_session_records_a_launch_row_with_its_tier() {
             .find(|r| r.step == u.name)
             .unwrap_or_else(|| panic!("no row for {}", u.name));
         assert_eq!(
-            (r.tier.as_str(), r.level.as_str(), r.kind.as_str(), r.provider.as_str()),
+            (
+                r.tier.as_str(),
+                r.level.as_str(),
+                r.kind.as_str(),
+                r.provider.as_str()
+            ),
             (u.tier.name(), u.level.name(), "internal", "claude")
         );
         assert_eq!((r.model.as_str(), r.task), ("m", 7));
@@ -103,11 +108,22 @@ fn builtin_definition_uses_name_explore_and_develop() {
             .map(|u| (u.name.clone(), u.project.clone()))
             .collect()
     };
-    assert!(uses("light").iter().any(|(n, p)| n == "explore" && !p.is_empty()));
-    assert!(uses("deep").iter().any(|(n, p)| n == "develop" && !p.is_empty()));
+    assert!(uses("light")
+        .iter()
+        .any(|(n, p)| n == "explore" && !p.is_empty()));
+    assert!(uses("deep")
+        .iter()
+        .any(|(n, p)| n == "develop" && !p.is_empty()));
     // Internal uses sit in their own tier's row.
-    let strong = v.rows.iter().find(|r| r.tier == "strong" && r.level == "medium").unwrap();
-    assert!(strong.uses.iter().any(|u| u.kind == "internal" && u.name == "trust-review"));
+    let strong = v
+        .rows
+        .iter()
+        .find(|r| r.tier == "strong" && r.level == "medium")
+        .unwrap();
+    assert!(strong
+        .uses
+        .iter()
+        .any(|u| u.kind == "internal" && u.name == "trust-review"));
 }
 
 #[test]

@@ -50,7 +50,10 @@ fn a_fold_recheck_goes_to_the_slot_that_built_the_batch() {
         let p = batch_place_at(&d, "scratch", B, now);
         let (name, why) = node_of(&p);
         assert_eq!(name, "zeta", "round {k}: {p:?}");
-        assert!(why.contains("slot 6") && why.contains("on its home slot"), "{why}");
+        assert!(
+            why.contains("slot 6") && why.contains("on its home slot"),
+            "{why}"
+        );
     }
     // Another batch is not tied to it: it is placed as any landing check is.
     let other = batch_place_at(&d, "scratch", B + 1, 40_000);
@@ -121,7 +124,10 @@ fn a_restart_keeps_the_batch_home() {
     // The home is only in its file: a process that starts afresh reads the same.
     assert!(data(&d).join("batch_homes.json").is_file());
     let text = std::fs::read_to_string(data(&d).join("batch_homes.json")).unwrap();
-    assert!(text.contains("zeta") && text.contains("scratch:1825"), "{text}");
+    assert!(
+        text.contains("zeta") && text.contains("scratch:1825"),
+        "{text}"
+    );
     let p = batch_place_at(&d, "scratch", B, 5_000);
     assert_eq!(node_of(&p).0, "zeta", "{p:?}");
     batch_home::forget(&data(&d), "scratch", B);

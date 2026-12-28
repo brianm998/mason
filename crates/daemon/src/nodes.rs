@@ -707,16 +707,20 @@ pub async fn node_inventories(
         let (labelled_d, name) = (d.clone(), row.name.clone());
         tasks.push((
             name,
-            tokio::spawn(crate::loop_label::labelled(labelled_d, "node-inventory", async move {
-                let Some((_, client, _)) = d.nodes.client_for(&d, &row.nid) else {
-                    return Err("this Mac cannot reach the node".to_string());
-                };
-                let client = client.with_timeout(Duration::from_secs(60));
-                match client.request("GET", "/node/inventory", None).await {
-                    Ok(r) => crate::inventory::from_reply(r.status, &r.json()),
-                    Err(e) => Err(format!("did not answer: {e}")),
-                }
-            })),
+            tokio::spawn(crate::loop_label::labelled(
+                labelled_d,
+                "node-inventory",
+                async move {
+                    let Some((_, client, _)) = d.nodes.client_for(&d, &row.nid) else {
+                        return Err("this Mac cannot reach the node".to_string());
+                    };
+                    let client = client.with_timeout(Duration::from_secs(60));
+                    match client.request("GET", "/node/inventory", None).await {
+                        Ok(r) => crate::inventory::from_reply(r.status, &r.json()),
+                        Err(e) => Err(format!("did not answer: {e}")),
+                    }
+                },
+            )),
         ));
     }
     let mut out = vec![];
@@ -1756,9 +1760,7 @@ fn landing_ask(
         let run = run.to_string();
         let free = {
             let (d, project, suite) = (d.clone(), project.clone(), suite.clone());
-            Box::new(move || {
-                crate::place::node_room_for(&d, &project, None, &suite).map(|n| n.nid)
-            })
+            Box::new(move || crate::place::node_room_for(&d, &project, None, &suite).map(|n| n.nid))
         };
         let queue = {
             let (d, project, suite) = (d.clone(), project.clone(), suite.clone());
@@ -1802,9 +1804,8 @@ impl NodeLine {
             let (d, gone, got) = (d.clone(), gone.clone(), got.clone());
             std::thread::spawn(move || {
                 if let Err(p) = guarded(|| {
-                    let alive = || {
-                        !gone.load(std::sync::atomic::Ordering::SeqCst) && !d.is_shutting_down()
-                    };
+                    let alive =
+                        || !gone.load(std::sync::atomic::Ordering::SeqCst) && !d.is_shutting_down();
                     if let Ok(lease) =
                         d.broker
                             .acquire_beside(task, &label, rank, needs, &alive, &mut |_| {})
@@ -2226,13 +2227,15 @@ fn rooms_inner(
                 .collect();
             rooms
                 .into_iter()
-                .filter(|r| match red_out(d, &cfg, project, k, &r.nid, &usable, github) {
-                    Some(out) if !red_tried(d, &cfg, project, k, &r.nid, &r.name) => {
-                        notes.push(crate::placetimes::red_text(k, &r.name, &out));
-                        false
-                    }
-                    _ => true,
-                })
+                .filter(
+                    |r| match red_out(d, &cfg, project, k, &r.nid, &usable, github) {
+                        Some(out) if !red_tried(d, &cfg, project, k, &r.nid, &r.name) => {
+                            notes.push(crate::placetimes::red_text(k, &r.name, &out));
+                            false
+                        }
+                        _ => true,
+                    },
+                )
                 .collect()
         }
         _ => rooms,
@@ -2357,9 +2360,7 @@ fn red_alerts(d: &Daemon, cfg: &crate::config::NodesCfg) -> Vec<(String, String,
         let Some(suite) = suite.filter(|_| cfg.allows(&project)) else {
             continue;
         };
-        let github = suite.github
-            && d.project(pid)
-                .is_some_and(|p| p.services.remote.is_some());
+        let github = suite.github && d.project(pid).is_some_and(|p| p.services.remote.is_some());
         let usable: Vec<(String, String)> = rows
             .iter()
             .filter(|r| {
@@ -2424,9 +2425,8 @@ pub fn candidates_for(
         .map(|r| {
             let v = views.get(&r.nid);
             // A full node says it is not accepting; it still takes work when a slot frees.
-            let usable = v.is_some_and(|v| {
-                crate::nodewait::takes_work(&state_of(v, cfg.lost_after_polls))
-            });
+            let usable =
+                v.is_some_and(|v| crate::nodewait::takes_work(&state_of(v, cfg.lost_after_polls)));
             let status = v.and_then(|v| v.status.as_ref());
             let covers = status.is_some_and(|s| {
                 os_matches(s, runs_on.as_deref()) && covers_run(s, suite_name, command, &needs)

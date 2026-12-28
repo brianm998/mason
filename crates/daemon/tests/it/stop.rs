@@ -38,6 +38,9 @@ fn sigterm_is_logged_recorded_as_stopped_and_exits_zero() {
         last.ends_with(&format!("{SHA} stopped")),
         "boots.log: {boots}"
     );
+    // The health log says so too: the next start is not counted as unplanned.
+    let store = mason_store::Store::open(s.data_dir.join("store.db")).unwrap();
+    assert_eq!(store.health_since(&["stopped"], 0).unwrap().len(), 1);
 }
 
 #[test]

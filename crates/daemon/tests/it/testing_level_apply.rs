@@ -43,12 +43,18 @@ fn call(d: &Arc<Daemon>, method: &str, path: String, body: Value) -> (u16, Value
                 .header("content-type", "application/json")
                 .body(axum::body::Body::from(body.to_string()))
                 .unwrap();
-            let resp = mason_daemon::http::api_router(d).oneshot(req).await.unwrap();
+            let resp = mason_daemon::http::api_router(d)
+                .oneshot(req)
+                .await
+                .unwrap();
             let status = resp.status().as_u16();
             let bytes = axum::body::to_bytes(resp.into_body(), 1 << 20)
                 .await
                 .unwrap();
-            (status, serde_json::from_slice(&bytes).unwrap_or(Value::Null))
+            (
+                status,
+                serde_json::from_slice(&bytes).unwrap_or(Value::Null),
+            )
         })
 }
 
@@ -70,7 +76,10 @@ fn batch_runs_the_widest_member_level() {
     assert_eq!(level(&[Testing::default(), Testing::default()]), None);
     assert_eq!(level(&[filed(L::None), filed(L::Smoke)]), Some(L::Smoke));
     // A member that filed nothing counts as medium and holds the batch there.
-    assert_eq!(level(&[filed(L::Smoke), Testing::default()]), Some(L::Medium));
+    assert_eq!(
+        level(&[filed(L::Smoke), Testing::default()]),
+        Some(L::Medium)
+    );
     assert_eq!(level(&[filed(L::Smoke), filed(L::Full)]), Some(L::Full));
     // The union change widens every filed member, never narrows one.
     let wide = Wants {
@@ -104,7 +113,11 @@ fn a_smoke_task_records_a_debt_for_the_full_test() {
     assert_eq!(d.store.debts(Some(smoke), true).unwrap().len(), 1);
     assert!(d.store.debts(Some(medium), true).unwrap().is_empty());
     // An override below what the selector wanted is a forced narrowing, in the debt's reason.
-    let forced = add(&d, "F", json!({"testing": "none", "testing_override": true}));
+    let forced = add(
+        &d,
+        "F",
+        json!({"testing": "none", "testing_override": true}),
+    );
     mason_daemon::suites::ensure_level_debt(
         &d,
         mason_core::TaskId(forced),
