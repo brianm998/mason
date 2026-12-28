@@ -423,6 +423,9 @@ impl RunInfo {
             (true, true) => "skip list and selection",
             (true, false) => "skip list",
             (false, true) => "selection",
+            (false, false) if !old.sel.is_empty() && old.cmd != now.cmd => {
+                "the command around the selection"
+            }
             (false, false) => "other",
         }
     }
@@ -509,6 +512,24 @@ pub(super) fn plan_recovery(
     plan
 }
 
+/// The scripts or tests (space separated) that differ between two reruns' selections.
+fn selection_change(old: &str, now: &str) -> String {
+    let only = |a: &str, b: &str| -> Vec<String> {
+        let b: Vec<&str> = b.split(' ').collect();
+        a.split(' ')
+            .filter(|x| !x.is_empty() && !b.contains(x))
+            .map(str::to_string)
+            .collect()
+    };
+    let mut out = vec![];
+    for (word, list) in [("added", only(now, old)), ("left out", only(old, now))] {
+        if !list.is_empty() {
+            out.push(format!("{word} {}", list.join(" ")));
+        }
+    }
+    out.join("; ")
+}
+
 /// The progress line for what recovery did; none when there was nothing to say.
 pub(super) fn progress_text(plan: &Plan, suite: &str, changed: &str) -> Option<String> {
     if plan.attach.is_some() {
@@ -562,7 +583,14 @@ impl Wanted {
 /// the same tree whose command differs only in what the current one covers is kept: it is
 /// attached to, or its collected result is taken, and judged under the current command. The
 /// record keeps only that one.
-pub(super) fn recover_attempts(who: &Who, tag: &str, suite: &str, want: &Wanted) -> Recovered {
+pub(super) fn recover_attempts(
+    who: &Who,
+    tag: &str,
+    suite: &str,
+    want: &Wanted,
+    // Told each run of this tree before it is cancelled and its log removed.
+    salvage: &dyn Fn(&Attempt),
+) -> Recovered {
     let path = attempts_file(who, tag, suite);
     let all = read_attempts(&path);
     if all.is_empty() {
@@ -584,6 +612,11 @@ pub(super) fn recover_attempts(who: &Who, tag: &str, suite: &str, want: &Wanted)
             .iter()
             .find(|a| &a.id == id)
             .is_some_and(|a| !want.tree.is_empty() && a.tree == want.tree);
+        if same_tree {
+            if let Some(a) = all.iter().find(|a| &a.id == id) {
+                salvage(a);
+            }
+        }
         let why = if all.iter().find(|a| &a.id == id).is_some_and(|a| a.key == want.key) {
             "a newer attempt replaced it".to_string()
         } else if same_tree {
@@ -594,7 +627,11 @@ pub(super) fn recover_attempts(who: &Who, tag: &str, suite: &str, want: &Wanted)
         } else {
             "another tree".to_string()
         };
-        tracing::info!(%id, new = %want.key, %why, "not reusing an earlier run");
+        let selected = match read_info(who, id) {
+            Some(old) if tag == "r" => selection_change(&old.sel, &want.info.sel),
+            _ => String::new(),
+        };
+        tracing::info!(%id, new = %want.key, %why, %selected, "not reusing an earlier run");
         crate::remote::cancel_record(
             &who.d,
             &who.log_dir.join(format!("{id}.remote")),
@@ -650,6 +687,7 @@ pub(super) fn forget_attempts(who: &Who, suite: &str) {
         }
         let _ = std::fs::remove_file(path);
     }
+    super::kept::forget(who, suite);
 }
 
 /// One run as the restart decision sees it (see [`restart_decision`]).
@@ -891,6 +929,12 @@ fn run_hosted_resuming_unchecked(
     // as its own step here has none when it goes remote: the build comes first in the command.
     // Held until this function returns, so for the whole local run.
     let mut fallback: Option<crate::sched::Lease> = None;
+    // A batch's run that was to go elsewhere and ends up here has had no build (#4153).
+    let unbuilt: Option<String> = crate::batch_home::batch_of(id)
+        .and(place)
+        .filter(|(task, _)| task.is_none() && !cover.base)
+        .and_then(|(_, s)| s.build.clone())
+        .filter(|b| b != cmd);
     // A node returns the same `Ran` GitHub does (`run_on_node`, the multi-machine plan).
     let batch = batch_of_run(id, place, cover);
     let observe = |decision: &crate::place::Place| {
@@ -1085,7 +1129,10 @@ fn run_hosted_resuming_unchecked(
             .join("host.kv")
             .exists()
         {
-            let uses = test_step_uses(d, project);
+            let mut uses = test_step_uses(d, project);
+            if unbuilt.as_deref().is_some_and(|b| !built_here(cwd, b)) {
+                uses.entry(mason_scheduler::COMPILE.to_string()).or_insert(1);
+            }
             let task = place.and_then(|(t, _)| t);
             let label = format!(
                 "{} {id} (no GitHub runner, run here)",
@@ -1123,8 +1170,48 @@ fn run_hosted_resuming_unchecked(
         }
     }
     let _fallback = fallback;
-    let key = run_key_for(cwd, cmd);
     let hosts = d.cfg.hosts_dir();
+    if let Some(build) = unbuilt.filter(|b| !hosts.join(id).join("host.kv").exists() && !built_here(cwd, b)) {
+        forget_other_builds(cwd);
+        let from = now_ms();
+        let held = Cover {
+            covered: true,
+            ..Default::default()
+        };
+        let built = run_hosted(
+            d,
+            project,
+            &format!("{id}-build{from}"),
+            &build,
+            cwd,
+            limit,
+            log_dir,
+            check.clone(),
+            run,
+            None,
+            th,
+            env.clone(),
+            None,
+            &held,
+        )?;
+        if let Some((round, suite)) = batch_round.zip(watch) {
+            crate::batch_suite::hosted_segment(
+                &d.store,
+                round,
+                &suite.name,
+                "build",
+                now_ms().saturating_sub(from),
+                Some("ran on this Mac"),
+                None,
+            );
+        }
+        // The build's own result is the suite's: red with its output.
+        if built.code != 0 || built.signal != 0 || built.timed_out || built.stop != Stop::No {
+            return Ok(built);
+        }
+        note_built(cwd, &build);
+    }
+    let key = run_key_for(cwd, cmd);
     let again_id = hl::rerun_id(id);
     let mut first = None;
     let mut on = id.to_string();
@@ -2498,6 +2585,9 @@ pub(super) fn env_up(
     Ok(())
 }
 
+/// The one failure a run at the base reports when the base does not build.
+pub(super) const BUILD_CASE: &str = "<build>";
+
 /// What a run at the base found: each failure with its error, every name seen, tests run.
 /// Then whether the run ended by itself with exit code 0 (not cut off, not signalled), and last
 /// where it ran, when not on this Mac (`ran on ...`).
@@ -2544,14 +2634,52 @@ pub(super) fn run_on_base(
         git::remove_worktree(c_repo, &wt);
         return None;
     }
+    // Off this Mac the build is the first part of the run itself.
+    let build = suite.build.as_deref().filter(|_| {
+        !crate::remote::executor_for(
+            &who.d,
+            &who.project,
+            crate::remote::Kind::Suite,
+            base_run_place(who, suite),
+        )
+        .is_off_machine()
+    });
     let outcome = (|| {
+        if let Some(build) = build {
+            let label = format!("{} base build of {}", who.id_prefix, suite.name);
+            let slot = compile_slot(who, None, &label).ok()?;
+            let mut builder = who.clone();
+            builder.cover = Cover {
+                covered: true,
+                ..Default::default()
+            };
+            let from = now_ms();
+            let built = run_build(&builder, suite, build, from as usize, &wt);
+            note_phase(who, &suite.name, "build", from, now_ms(), None);
+            drop(slot);
+            match built {
+                Built::Ok => {}
+                // Stopped, or no network: nothing is said of the base.
+                Built::Gone | Built::Network { .. } => return None,
+                Built::Red(output) => {
+                    let error = basered::first_error(base_red::output_of(&output));
+                    return Some((
+                        vec![(BUILD_CASE.to_string(), error)],
+                        vec![BUILD_CASE.to_string()],
+                        1,
+                        false,
+                        None,
+                    ));
+                }
+            }
+        }
         env_up(who, def, suite, &wt, dev).ok()?;
         if let Some(f) = &suite.results_file {
             remove_results(&wt, f);
         }
         let id = format!("{}-{tag}-{}", who.id_prefix, suite.name);
         // The develop comparison's directory (`base-<suite>`) is never a task's: prepare it (#556).
-        if let Some(p) = who.project_cfg() {
+        if let Some(p) = who.project_cfg().filter(|_| build.is_none()) {
             crate::taskcache::prepare_for_build(&who.d, &p, &wt, now_ms());
         }
         let ran = run_hosted(
@@ -2621,40 +2749,121 @@ pub(super) fn rerun_failing(
     attempt: u32,
     dev: Option<&Dev>,
 ) -> Rerun {
-    let cmd = crate::jobs::pty_wrap(
-        suite.pty,
-        &lifecycle::with_device(&rerun_command(suite, failures, false), dev_id(dev)),
-    );
-    // A rerun's command is made of the named failures: a run of another command is not taken over.
-    let want = Wanted::new(
-        cwd,
-        RunInfo {
-            cmd: cmd.clone(),
-            ..Default::default()
-        },
-        false,
-    );
-    // Only the first rung of this suite in this process looks for what an earlier process
-    // started; a later one (after a retry) is a new run.
-    static LOOKED: Mutex<Vec<String>> = Mutex::new(Vec::new());
-    let first_here = {
-        let mut l = LOOKED.lock().unwrap_or_else(|e| e.into_inner());
-        let me = format!("{}-{}", who.id_prefix, suite.name);
-        let fresh = !l.contains(&me);
-        if fresh {
-            l.push(me);
-        }
-        fresh
+    let by_script = is_exit_runner(suite) && exit_rerun_command(suite, failures).is_some();
+    // A task step's script verdicts outlive a restart (#4146).
+    let keeps = by_script && who.task.is_some();
+    // Which of this step's reruns of the suite this is, and whether an earlier one of this
+    // process already looked for what an earlier process started: a later one (after a retry)
+    // is a new run.
+    let name = format!("{}-{}", who.id_prefix, suite.name);
+    let (pass, looked) = {
+        let mut m = who.d.reruns.lock().unwrap_or_else(|e| e.into_inner());
+        let e = m.entry(name.clone()).or_default();
+        let now = *e;
+        e.0 += 1;
+        now
     };
-    let rec = if first_here {
-        recover_attempts(who, "r", &suite.name, &want)
-    } else {
+    // A rerun's command is made of the named failures: a run of another command is not taken over.
+    let want_for = |names: &[String]| {
+        let cmd = crate::jobs::pty_wrap(
+            suite.pty,
+            &lifecycle::with_device(&rerun_command(suite, names, false), dev_id(dev)),
+        );
+        let mut ids: Vec<&str> = names
+            .iter()
+            .map(|n| if by_script { exit_id(n) } else { n.as_str() })
+            .collect();
+        ids.sort_unstable();
+        let mut want = Wanted::new(
+            cwd,
+            RunInfo {
+                cmd,
+                sel: ids.join(" "),
+                ..Default::default()
+            },
+            false,
+        );
+        // The same command in a later pass is a run of its own.
+        if keeps && pass > 0 && !want.key.is_empty() {
+            want.key = format!("{}#{pass}", want.key);
+        }
+        want
+    };
+    let mut want = want_for(failures);
+    let tree = want.tree.clone();
+    let left_now = || {
+        if keeps {
+            let kept = super::kept::read(who, &suite.name);
+            rerun_left(&kept, pass, &tree, cwd, failures)
+        } else {
+            (vec![], failures.to_vec())
+        }
+    };
+    let answer = |still: Vec<String>| {
+        if !by_script {
+            return Rerun::Ran(still);
+        }
+        // The rerun's lines may be worded differently (`over 900 s` against `over 412 s`): a
+        // script is still red when its id is.
+        let still_ids: Vec<&str> = still.iter().map(|t| exit_id(t)).collect();
+        Rerun::Ran(
+            failures
+                .iter()
+                .filter(|f| still_ids.contains(&exit_id(f)))
+                .map(|f| match first_result_counts(suite) {
+                    true => real_name(f, &still),
+                    false => f.clone(),
+                })
+                .collect(),
+        )
+    };
+    let (mut red, mut left) = left_now();
+    if left.is_empty() && !failures.is_empty() {
+        tracing::info!(run = %name, pass, "every script of this rerun already has a verdict");
+        return answer(red);
+    }
+    if left.len() < failures.len() {
+        want = want_for(&left);
+    }
+    let rec = if looked {
         Recovered {
             attach: None,
             had_any: false,
             old_cmd: None,
         }
+    } else {
+        if let Some(e) = who
+            .d
+            .reruns
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .get_mut(&name)
+        {
+            e.1 = true;
+        }
+        recover_attempts(who, "r", &suite.name, &want, &|a| {
+            if keeps {
+                super::kept::keep_from_log(who, suite, cwd, a);
+            }
+        })
     };
+    // A run cancelled just now may have answered some of what was left.
+    if rec.attach.is_none() && rec.had_any {
+        (red, left) = left_now();
+        if left.is_empty() && !failures.is_empty() {
+            return answer(red);
+        }
+        want = want_for(&left);
+    }
+    if left.len() < failures.len() {
+        tracing::info!(
+            run = %name,
+            pass,
+            kept = failures.len() - left.len(),
+            to_run = left.len(),
+            "scripts with a verdict are not run again"
+        );
+    }
     let id = match rec.attach {
         Some(id) => id,
         // Its own id: the host of the rerun that could not run is not attached to.
@@ -2665,26 +2874,12 @@ pub(super) fn rerun_failing(
         None => format!("{}-r{}-{}", who.id_prefix, now_ms(), suite.name),
     };
     note_attempt(who, "r", &suite.name, &id, &want);
-    let still = match run_tests_alone_in(who, suite, cwd, failures, &id, false, dev, None) {
+    let mut still = match run_tests_alone_in(who, suite, cwd, &left, &id, false, dev, None) {
         Rerun::Ran(v) => v,
         other => return other,
     };
-    if is_exit_runner(suite) && exit_rerun_command(suite, failures).is_some() {
-        // The rerun's lines may be worded differently (`over 900 s` against `over 412 s`): a
-        // script is still red when its id is.
-        let still_ids: Vec<&str> = still.iter().map(|t| exit_id(t)).collect();
-        return Rerun::Ran(
-            failures
-                .iter()
-                .filter(|f| still_ids.contains(&exit_id(f)))
-                .map(|f| match first_result_counts(suite) {
-                    true => real_name(f, &still),
-                    false => f.clone(),
-                })
-                .collect(),
-        );
-    }
-    Rerun::Ran(still)
+    still.extend(red);
+    answer(still)
 }
 
 /// Whether a script that first ran in the rerun is judged by that run's line ([`real_name`]). Not
@@ -2977,6 +3172,12 @@ fn rerun_tests_inner(
             Rerun::Unclear
         };
     }
+    if who.task.is_some() && is_exit_runner(suite) {
+        let on_record = read_attempts(&attempts_file(who, "r", &suite.name));
+        if let Some(a) = on_record.iter().find(|a| a.id == id) {
+            super::kept::keep(who, suite, cwd, a, &j.results);
+        }
+    }
     if let Some(report) = report {
         if let Some(system) = rerun_system(who, &suite.name, 0) {
             report
@@ -3001,6 +3202,12 @@ fn rerun_tests_inner(
     let mut failed = j.results.failed_names();
     if is_exit_runner(suite) {
         failed.extend(unanswered_scripts(tests, &j.results));
+    }
+    // A requested name with no result is not a pass: it stays on the list (#3979).
+    for t in unanswered(suite, tests, &j.results, ran_clean(&ran)) {
+        if !failed.contains(&t) {
+            failed.push(t);
+        }
     }
     Rerun::Ran(failed)
 }
@@ -3392,6 +3599,51 @@ pub(super) fn light_beside(
         .collect()
 }
 
+/// The suites a step that queues suite by suite starts side by side before its loop, when it has
+/// no cargo suite run to start them beside: those that only build (s345) and those that need
+/// nothing (no `uses`, no `build`, no `rerun`, not whole-only, not a candidate, not the exit
+/// scripts, not proven for this tree). `as_in_turn` gives a suite of the second kind as its turn
+/// would run it, or `None` to leave it to that turn. Empty when there are fewer than two.
+pub(super) fn side_first(
+    def: &Definition,
+    step: &Step,
+    sels: &[Sel],
+    project_test: Option<&str>,
+    is_proven: &dyn Fn(&str) -> bool,
+    as_in_turn: &dyn Fn(&Sel, Suite) -> Option<Suite>,
+) -> Vec<Suite> {
+    // With the cargo suite to run in the loop, they start beside it instead (#2893).
+    let beside_cargo = sels
+        .iter()
+        .any(|s| s.selected && !s.whole && s.suite.name == CARGO_SUITE)
+        && !is_proven(CARGO_SUITE);
+    if beside_cargo {
+        return vec![];
+    }
+    let first: Vec<Suite> = sels
+        .iter()
+        .filter(|s| s.selected && !s.whole)
+        .filter_map(|sel| {
+            let suite = with_project_test(&sel.suite, project_test).ok()?;
+            if compile_only(def, step, &suite) {
+                return Some(suite);
+            }
+            let needs_nothing = suite.build.is_none()
+                && suite.rerun.is_none()
+                && suite_uses(def, &suite).is_empty()
+                && !sel.candidate
+                && !runs_changed_exit_scripts(&suite)
+                && !is_proven(&suite.name);
+            needs_nothing.then(|| as_in_turn(sel, suite)).flatten()
+        })
+        .collect();
+    if first.len() > 1 {
+        first
+    } else {
+        vec![]
+    }
+}
+
 /// The exit-scripts suite to start beside the cargo suite, as it will run in this step (#1582), or
 /// `None` when it is left to its turn in the loop: not selected, already settled, carried from the
 /// last green step, not run in a step, narrowed to groups, built first, or already proven.
@@ -3636,6 +3888,7 @@ pub(super) fn run_build_once(
             crate::taskcache::prune_task_objects(&who.d, &p, task.0, now_ms());
         }
     }
+    forget_other_builds(cwd);
     let counting = crate::buildfeed::Building::of(&suite.name);
     let ran = match run_hosted(
         &who.d,
@@ -3694,6 +3947,9 @@ pub(super) fn run_build_once(
             Some(line) => Built::Network { line, feedback },
             None => Built::Red(feedback),
         };
+    }
+    if ran.host == "local" && ran.ran_on.is_none() {
+        note_built(cwd, build);
     }
     // Display only: keep how many units this build compiled, for the usual figure.
     if let Some(run) = who.run() {
@@ -3903,26 +4159,6 @@ pub(super) fn run_once(c: &Ctx, again: &std::cell::Cell<bool>, pass: u32) {
             }
         }
     }
-    // Suites whose run needs nothing but `compile` (star's `build-*`) run side by side first,
-    // each on its own lease (s345): as many at once as the broker grants `compile` slots. The
-    // loop below then takes their results in order, so reds, debts and notes are as before.
-    let mut side: std::collections::HashMap<String, SuiteRun> = Default::default();
-    if per_suite {
-        let builds_only: Vec<Suite> = sels
-            .iter()
-            .filter(|s| s.selected && !s.whole)
-            .filter_map(|s| with_project_test(&s.suite, project_test.as_deref()).ok())
-            .filter(|s| compile_only(&c.def, &c.step, s))
-            .collect();
-        // With the cargo suite to run in this loop, they start beside it instead (#2893).
-        let beside_cargo = sels
-            .iter()
-            .any(|s| s.selected && !s.whole && s.suite.name == CARGO_SUITE)
-            && !proven(d, &tree, CARGO_SUITE);
-        if builds_only.len() > 1 && !beside_cargo {
-            side = run_side_by_side(c, &who, &lock, &builds_only, &tree, None);
-        }
-    }
     // From the second test step on: what changed since the last green one, and the suites that
     // were red since (#1289). The first test step has neither and runs as before.
     let since = since_last_green(c, &tree.tree);
@@ -3950,6 +4186,61 @@ pub(super) fn run_once(c: &Ctx, again: &std::cell::Cell<bool>, pass: u32) {
         details.push(line.clone());
         notes.push(line);
     }
+    // Whether the loop below carries `sel` from the last green step instead of running it.
+    let carried = |sel: &Sel| {
+        since.as_ref().filter(|_| !sel.whole).is_some_and(|s| {
+            // An identical tree is left to the exact-tree reuse below (#677).
+            (!s.paths.is_empty() || s.base_only > 0)
+                && !reds.contains_key(&sel.suite.name)
+                && since_impact
+                    .as_ref()
+                    .is_some_and(|impact| impact_leaves_alone(&c.def, &sel.suite, impact))
+        })
+    };
+    // Suites whose run needs nothing but `compile` (star's `build-*`) run side by side first,
+    // each on its own lease (s345): as many at once as the broker grants `compile` slots. The
+    // suites that need nothing go with them (s4259). The loop below then takes their results in
+    // order, so reds, debts and notes are as before.
+    let mut side: std::collections::HashMap<String, SuiteRun> = Default::default();
+    if per_suite {
+        // A suite that needs nothing starts early only when its turn would run it as it is: one
+        // carried, reused or narrowed there waits for its turn.
+        let as_in_turn = |sel: &Sel, suite: Suite| {
+            let name = &sel.suite.name;
+            let gate = crate::greenreuse::gate_green(&gate_greens, name, &tree.tree);
+            if gate.is_some() || carried(sel) {
+                return None;
+            }
+            let paths = since_impact.as_ref().unwrap_or(&impact);
+            let ordinary = paths
+                .change()
+                .filter(|_| !paths.whole(name))
+                .and(paths.paths.as_deref());
+            let red = reds.get(name);
+            match narrow_step(c, &suite, since.as_ref(), red, ordinary) {
+                StepNarrow::Whole
+                    if crate::blamed_whole::batch_of(&c.task_dir(), name).is_some() =>
+                {
+                    Some(suite)
+                }
+                StepNarrow::Whole => {
+                    matches!(grouped_whole(c, &suite, red), StepNarrow::Whole).then_some(suite)
+                }
+                _ => None,
+            }
+        };
+        let first = side_first(
+            &c.def,
+            &c.step,
+            &sels,
+            project_test.as_deref(),
+            &|n| proven(d, &tree, n),
+            &as_in_turn,
+        );
+        if !first.is_empty() {
+            side = run_side_by_side(c, &who, &lock, &first, &tree, None);
+        }
+    }
     for sel in &sels {
         who.fresh = sel.whole;
         who.candidate = sel.candidate;
@@ -3975,26 +4266,18 @@ pub(super) fn run_once(c: &Ctx, again: &std::cell::Cell<bool>, pass: u32) {
             outcomes.push((name, SuiteOutcome::Reused));
             continue;
         }
-        if let Some(s) = since.as_ref().filter(|_| !sel.whole) {
-            // An identical tree is left to the exact-tree reuse below (#677).
-            if (!s.paths.is_empty() || s.base_only > 0)
-                && !reds.contains_key(&name)
-                && since_impact
-                    .as_ref()
-                    .is_some_and(|impact| impact_leaves_alone(&c.def, &sel.suite, impact))
-            {
-                let note = format!(
-                    "{name}: green, carried from the last green test step (step run #{}); nothing changed since touches it ({} paths changed by the task, {} base-only left to landing)",
-                    s.run,
-                    s.paths.len(),
-                    s.base_only
-                );
-                details.push(note.clone());
-                notes.push(note);
-                d.progress_sub(c.run, &name, None, forget_whole_total);
-                outcomes.push((name, SuiteOutcome::Reused));
-                continue;
-            }
+        if let Some(s) = since.as_ref().filter(|_| carried(sel)) {
+            let note = format!(
+                "{name}: green, carried from the last green test step (step run #{}); nothing changed since touches it ({} paths changed by the task, {} base-only left to landing)",
+                s.run,
+                s.paths.len(),
+                s.base_only
+            );
+            details.push(note.clone());
+            notes.push(note);
+            d.progress_sub(c.run, &name, None, forget_whole_total);
+            outcomes.push((name, SuiteOutcome::Reused));
+            continue;
         }
         if let Some(s) = since.as_ref().filter(|s| s.base_only > 0) {
             let note = format!(
@@ -4091,7 +4374,8 @@ pub(super) fn run_once(c: &Ctx, again: &std::cell::Cell<bool>, pass: u32) {
                     }
                     // Run after the cargo suite instead: it answers what it passed, and only
                     // what is left runs here (#1962); the first run's passes are kept.
-                    Err((first, unpassed)) => {
+                    Err(left_over) => {
+                        let (first, unpassed) = *left_over;
                         let note = format!(
                             "{name}: run again after {CARGO_SUITE}, which did not answer: {}",
                             unpassed.join(", ")
@@ -5560,6 +5844,8 @@ pub(super) enum End {
     Reused,
     /// The wait for its runner units was ended.
     Stopped,
+    /// Its build before the run left nothing to run.
+    Unbuilt(Unbuilt),
     Ran {
         res: SuiteRun,
         full: bool,
@@ -5641,27 +5927,7 @@ pub(crate) fn run_over(
         tree: tree_hash,
         base: base.to_string(),
     };
-    let who = Who {
-        d: d.clone(),
-        task: None,
-        step: String::new(),
-        project: p.id.clone(),
-        log_dir: log_dir.to_path_buf(),
-        id_prefix: id_prefix.to_string(),
-        sink,
-        env: vec![],
-        trust_base: base_excuses,
-        fresh: false,
-        candidate: false,
-        credit: true,
-        members: members.clone(),
-        reuse: None,
-        stop: None,
-        own_files: vec![],
-        rerun_on: Default::default(),
-        cut: Default::default(),
-        cover: Cover::default(),
-    };
+    let who = batch_who(d, &p.id, log_dir, id_prefix, sink, members, base_excuses);
     let _ = std::fs::create_dir_all(log_dir);
     let mut out = OverRun {
         green: true,
@@ -5716,11 +5982,23 @@ pub(crate) fn run_over(
         if !bound_for_github(d, &p.id, crate::batch_home::batch_of(id_prefix), suite) {
             who.cover.release_units();
         }
+        if let Some(u) = cover.builds.unbuilt(name) {
+            if members.stop_running(d, name).is_none() {
+                return Prepared {
+                    notes,
+                    end: End::Unbuilt(u.clone()),
+                };
+            }
+        }
         let mut left_out: Option<Suite> = None;
         let reuse = reuse && !who.fresh;
         let full = reuse && p.reuse_green && full_run_due(&p.id, p.reuse_full_hours);
         if reuse && p.reuse_green {
-            if let Some((s, plan)) = batch_reuse(&who, p, def, suite, wt, full) {
+            let made = cover
+                .builds
+                .take_plan(name)
+                .unwrap_or_else(|| batch_reuse(&who, p, def, suite, wt, full));
+            if let Some((s, plan)) = made {
                 if let Some(note) = plan.note() {
                     notes.push(note);
                 }
@@ -5877,7 +6155,21 @@ pub(crate) fn run_over(
                 continue;
             }
             End::Reused => continue,
-            End::Stopped => {
+            End::Unbuilt(Unbuilt::Red(output)) => {
+                out.green = false;
+                out.failed.insert(name.clone());
+                out.notes.push(format!("{name}: {}", tail(&output, 12)));
+                continue;
+            }
+            End::Unbuilt(Unbuilt::Network(line)) => {
+                out.green = false;
+                out.failed.insert(name.clone());
+                let why = network_reason(name, &line);
+                out.notes.push(why.clone());
+                out.network = Some(why);
+                break;
+            }
+            End::Stopped | End::Unbuilt(Unbuilt::Stopped) => {
                 out.green = false;
                 out.failed.insert(name.clone());
                 out.notes.push(format!("{name}: stopped"));
@@ -5971,7 +6263,7 @@ pub(crate) fn run_over(
                     }
                 }
                 // Scripts that never started are no failure: red only for those that ran.
-                let (ran, not_run) = split_unrun_names(&failing);
+                let (mut ran, not_run) = split_unrun_names(&failing);
                 if ran.is_empty() {
                     if !not_run.is_empty() {
                         out.notes.push(format!(
@@ -5989,7 +6281,14 @@ pub(crate) fn run_over(
                             not_run.len()
                         ));
                     }
-                    out.failing.insert(name.clone(), ran);
+                    // Part of the run never finished (#3979): no list of names says what is
+                    // left, so the suite is not rerun or excused by its names alone.
+                    if part_unfinished(&feedback) {
+                        ran.clear();
+                    }
+                    if !ran.is_empty() {
+                        out.failing.insert(name.clone(), ran);
+                    }
                 }
                 out.notes.push(format!("{name}: {}", tail(&feedback, 12)));
             }
@@ -6437,7 +6736,8 @@ mod raise_total_tests {
 mod attempts_tests {
     use super::{
         discard_host, host_is_stale, host_key_file, plan_recovery, progress_text, read_attempts,
-        restart_decision, run_key_for, write_attempts, Attempt, Plan, RestartRun, RunInfo,
+        restart_decision, run_key_for, selection_change, write_attempts, Attempt, Plan, RestartRun,
+        RunInfo,
     };
 
     fn at(list: &[(&str, &str)]) -> Vec<Attempt> {
@@ -6662,6 +6962,20 @@ mod attempts_tests {
             "selection"
         );
         assert_eq!(RunInfo::what_changed(None, &info("t", &[])), "other");
+        // A rerun names its selection: the scripts that came and went.
+        assert_eq!(
+            selection_change("s1 s2", "s2 s3"),
+            "added s3; left out s1"
+        );
+        assert_eq!(selection_change("s1", "s1"), "");
+        let ran = |cmd: &str| RunInfo {
+            cmd: cmd.into(),
+            ..info("s1", &[])
+        };
+        assert_eq!(
+            RunInfo::what_changed(Some(&ran("a")), &ran("b")),
+            "the command around the selection"
+        );
     }
 
     #[test]
@@ -6803,6 +7117,48 @@ mod light_beside_tests {
         // A cargo suite already proven for the tree is not run, so nothing goes beside it.
         assert!(pick(&sels(), &[CARGO_SUITE]).is_empty());
     }
+
+    fn first(sels: &[Sel], proven: &[&str]) -> Vec<String> {
+        let def = Definition::empty();
+        let p = |n: &str| proven.contains(&n);
+        let got = side_first(&def, &step(), sels, None, &p, &|_, s| Some(s));
+        names(&got).into_iter().map(String::from).collect()
+    }
+
+    #[test]
+    fn suites_that_need_nothing_go_side_by_side_without_a_cargo_suite() {
+        let mut s = sels();
+        s[0].selected = false;
+        s.push(sel(suite("t0", &[]), true));
+        let mut again = suite("again", &[]);
+        again.rerun = Some("t {tests}".into());
+        s.push(sel(again, true));
+        // The quick suites and the ones that only build are handed over together. `rerun` only
+        // builds, so it goes as before; `again` needs nothing but has a rerun.
+        assert_eq!(
+            first(&s, &["proven"]),
+            ["fmt", "clippy", "client-conformance", "rerun", "t0"]
+        );
+        // With the cargo suite to run, they start beside it instead.
+        s[0].selected = true;
+        assert!(first(&s, &["proven"]).is_empty());
+    }
+
+    #[test]
+    fn a_whole_only_or_proven_suite_is_not_started_early() {
+        let mut whole = sel(suite("whole", &[]), true);
+        whole.whole = true;
+        let mut s = vec![
+            sel(suite("a", &[]), true),
+            sel(suite("b", &[]), true),
+            whole,
+            sel(suite("proven", &[]), true),
+        ];
+        assert_eq!(first(&s, &["proven"]), ["a", "b"]);
+        // One suite alone has nothing to go beside.
+        s.remove(1);
+        assert!(first(&s, &["proven"]).is_empty());
+    }
 }
 
 #[cfg(test)]
@@ -6824,6 +7180,7 @@ mod cargo_run_log_tests {
                     })
                     .collect(),
                 starved: vec![],
+                broken: vec![],
             }),
             notes: vec![],
         }

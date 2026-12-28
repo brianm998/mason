@@ -55,6 +55,7 @@ pub(super) fn routes() -> Router<Arc<Daemon>> {
         .route("/tasks/{id}/explore-anyway", post(explore_anyway))
         .route("/tasks/{id}/overrides", post(task_override))
         .route("/tasks/{id}/priority", post(task_priority))
+        .route("/tasks/{id}/hold", post(task_hold))
         .route(
             "/tasks/{id}/budget",
             get(task_budget_get).post(task_budget_raise),
@@ -122,6 +123,13 @@ fn task_json(d: &Daemon, w: &World, t: &Task, detail: bool) -> Value {
         "explore_returns": t.explore_returns,
     });
     v["can_set_priority"] = json!(t.state.priority_changeable());
+    if !t.state.is_terminal() {
+        if let Some(h) = crate::landing_hold::of(d, t.id) {
+            v["landing_hold"] = json!({
+                "by": h.by, "reason": h.reason, "since_ms": h.since_ms, "text": h.text(),
+            });
+        }
+    }
     if let Some((m, state, left)) = crate::landing::force_status(d, t.id, now_ms()) {
         v["force"] = json!({
             "state": state, "head": m.head, "at": m.at, "owner": m.owner,
@@ -1362,6 +1370,26 @@ pub fn forget_red_runs(d: &Daemon, task: TaskId) {
     }
 }
 
+/// Start a landing step again, so its run leaves the batch it is in: what a hold does to a
+/// member (task 4179). The restart rule is not asked: the owner's hold is the one caller.
+pub(crate) fn restart_landing_step(d: &Arc<Daemon>, task: TaskId) -> Result<(), String> {
+    let _gate = RETRY_GATE.lock().unwrap_or_else(|e| e.into_inner());
+    let w = d.world().map_err(|e| e.to_string())?;
+    let Some(t) = w.tasks.get(&task).filter(|t| t.state == State::Landing) else {
+        return Ok(());
+    };
+    let step = t.step.clone();
+    drop(w);
+    d.emit(EventKind::Retried {
+        task,
+        to: State::Landing,
+        step,
+        auto: false,
+    })
+    .map_err(|e| e.to_string())
+    .map(|_| ())
+}
+
 /// Re-enter a step of a task. The one place a `Retried` event is made: the HTTP endpoint and the
 /// automatic retry both come here, so both have the same guard against a retry that was already
 /// done (`seen`) and the same check-and-emit under one lock.
@@ -2072,6 +2100,35 @@ async fn task_priority(
     Ok(Json(json!({"ok": true, "reranked": reranked})))
 }
 
+/// `mason task hold <id> [--reason R]` / `--off` (owner only): hold the task from landing, or
+/// lift the hold (task 4179).
+async fn task_hold(
+    Shared(d): Shared<Arc<Daemon>>,
+    headers: axum::http::HeaderMap,
+    Path(id): Path<u64>,
+    body: Option<Json<Value>>,
+) -> Res {
+    let who = who_of(&headers);
+    let b = body.map_or(Value::Null, |j| j.0);
+    let off = b["off"] == true;
+    let reason = b["reason"].as_str().unwrap_or_default().trim().to_string();
+    let d2 = d.clone();
+    let note = d
+        .pool
+        .run(move || {
+            owner_only(&d2, &who, "hold a task from landing")?;
+            let done = if off {
+                crate::landing_hold::lift(&d2, TaskId(id), &who)
+            } else {
+                crate::landing_hold::set(&d2, TaskId(id), &who, &reason)
+            };
+            done.map_err(|(c, m)| fail(code(c), m))
+        })
+        .await
+        .map_err(pool_err)??;
+    Ok(Json(json!({"ok": true, "note": note})))
+}
+
 /// `GET /tasks/{id}/budget`: what the task's sessions used and its limits (task 2171).
 async fn task_budget_get(Shared(d): Shared<Arc<Daemon>>, Path(id): Path<u64>) -> Res {
     let d2 = d.clone();
@@ -2557,6 +2614,12 @@ pub fn mark_land_override(
         .tasks
         .get(&TaskId(id))
         .ok_or_else(|| (StatusCode::NOT_FOUND, format!("no task #{id}")))?;
+    if let Some(h) = crate::landing_hold::of(d, TaskId(id)) {
+        return Err((
+            StatusCode::CONFLICT,
+            crate::landing_hold::refusal(TaskId(id), &h),
+        ));
+    }
     let project = d.project(t.project).map_or(String::new(), |p| p.id.clone());
     let in_batch = d.landing.in_batch(TaskId(id));
     // Land now on a task in a running batch stops that batch's remaining verification;
@@ -2838,6 +2901,7 @@ async fn land_override(
                                 .split(',')
                                 .any(|x| x.trim().parse::<u64>().ok() == Some(id))
                     })
+                    .filter(|_| crate::landing_hold::of(&d2, TaskId(id)).is_none())
                     .ok_or_else(|| {
                         fail(
                             StatusCode::CONFLICT,

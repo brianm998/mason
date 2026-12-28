@@ -45,11 +45,13 @@ mod evidence;
 mod full;
 mod green;
 mod judge;
+mod kept;
 mod ledger_group;
 mod narrow;
 #[cfg(test)]
 mod nextest;
 mod once;
+mod prebuild;
 mod run;
 mod unrun;
 
@@ -60,8 +62,12 @@ pub use self::full::*;
 pub use self::green::*;
 use self::judge::{base_ask, base_red, reason_names};
 pub use self::judge::*;
+pub use self::kept::*;
 pub use self::ledger_group::*;
 pub use self::narrow::*;
+use self::prebuild::{built_here, compile_slot, Unbuilt};
+pub use self::prebuild::Prebuilt;
+pub(crate) use self::prebuild::{build_first, forget_other_builds, note_built};
 pub(crate) use self::once::run_once;
 pub use self::run::*;
 
@@ -71,6 +77,54 @@ fn batch_project(who: &Who) -> Option<ProjectId> {
         .is_none()
         .then(|| who.d.project_id_by_name(&who.project))
         .flatten()
+}
+
+/// The [`Who`] of a run that belongs to no task: a landing batch's.
+fn batch_who(
+    d: &Arc<Daemon>,
+    project: &str,
+    log_dir: &Path,
+    id_prefix: &str,
+    sink: Option<StepRunId>,
+    members: &Members,
+    trust_base: bool,
+) -> Who {
+    Who {
+        d: d.clone(),
+        task: None,
+        step: String::new(),
+        project: project.to_string(),
+        log_dir: log_dir.to_path_buf(),
+        id_prefix: id_prefix.to_string(),
+        sink,
+        env: vec![],
+        trust_base,
+        fresh: false,
+        candidate: false,
+        credit: true,
+        members: members.clone(),
+        reuse: None,
+        stop: None,
+        own_files: vec![],
+        rerun_on: Default::default(),
+        cut: Default::default(),
+        cover: Cover::default(),
+    }
+}
+
+/// Is every test of `suite` credited for this tree, so that its run runs nothing (decision 2893)?
+fn credited_whole(who: &Who, def: &Definition, suite: &Suite, tree: &Tree) -> bool {
+    let known: Vec<String> = crate::knownred::known_at(&who.d.store, &suite.name, &tree.base)
+        .into_iter()
+        .filter(|k| k.base_error.is_none())
+        .map(|k| k.test)
+        .collect();
+    let skips = suite
+        .skip
+        .as_deref()
+        .is_some_and(|t| crate::knownred::skip_command(t, &known).is_some());
+    !skips
+        && credit_plan(who, def, suite, &tree.tree, &known).is_some_and(|p| p.whole_run.is_some())
 }
 
 /// Who is running, for skips and cancellation.
@@ -161,6 +215,8 @@ pub struct Cover {
     rerun: Option<String>,
     /// A run of the base: a batch's is placed as any other (#3876).
     base: bool,
+    /// The batch's lease holds a `compile` slot, or the whole machine (#4153).
+    compile_held: bool,
     /// A rerun that could not run is tried once more on this host, or not at all (#3849).
     pin: Option<crate::batch_suite::RedHost>,
 }
@@ -259,6 +315,8 @@ pub struct BatchCover {
     pub held: Option<Needs>,
     /// The lease's runner units, when it holds any.
     pub pool: Option<Arc<BatchPool>>,
+    /// What was built for the runs before the lease was taken (#4153).
+    pub builds: Prebuilt,
 }
 
 impl BatchCover {
@@ -293,6 +351,9 @@ impl BatchCover {
             pool: self.pool.clone(),
             rerun: None,
             base: false,
+            compile_held: self.held.as_ref().is_some_and(|h| {
+                h.exclusive || h.amounts.contains_key(mason_scheduler::COMPILE)
+            }),
             pin: None,
         }
     }
@@ -1257,7 +1318,7 @@ fn run_suite_credited(
         );
         // The first time round after a restart: find what the earlier job started (#1074).
         let recovered =
-            recovered.get_or_insert_with(|| recover_attempts(who, "u", &suite.name, &want));
+            recovered.get_or_insert_with(|| recover_attempts(who, "u", &suite.name, &want, &|_| {}));
         let reattaching = recovered.attach.is_some();
         // Same tree, other command: the attempt is attached to under the command it ran.
         let run_cmd = recovered.old_cmd.take().unwrap_or(run_cmd);
@@ -1497,6 +1558,19 @@ fn run_suite_credited(
             _ => Default::default(),
         };
         record_test_times(who, &suite.name, &ran.host, &j.results);
+        // A run of a develop commit's own tree counts for the rolling full test (#3750).
+        if who.task.is_none() && !who.candidate {
+            crate::rolling::record_run(
+                d,
+                &who.project,
+                suite,
+                c_repo,
+                (&tree.tree, &tree.base),
+                &ran.host,
+                &j.results,
+                &j.output,
+            );
+        }
         // Every test of a run the daemon ran itself from a snapshot is evidence for the tree,
         // whatever the run covered (decision 2864).
         {
@@ -1526,7 +1600,7 @@ fn run_suite_credited(
         };
         // Every failure is a warning: known before any rerun or base run is spent on it.
         let early = match &j.verdict {
-            Verdict::Red { failures, why }
+            Verdict::Red { failures, why, .. }
                 if network_failed_run(&ran, &j.output).is_none()
                     && !all_failures_missing_helper(&j.output, failures)
                     && in_place_marks(&j.output).0.is_empty() =>
@@ -1636,6 +1710,19 @@ fn run_suite_credited(
                     )],
                 }
             }
+            // A landing run its test groups left nothing to execute in: not red, and nothing
+            // wider is run for it. The test step says its own (`run.rs`).
+            Verdict::Vacuous { .. }
+                if who.task.is_none()
+                    && !suite.left_out.is_empty()
+                    && j.results.executed() == 0 =>
+            {
+                SuiteRun::Done {
+                    outcome: SuiteOutcome::NotSelected,
+                    results: None,
+                    notes: vec![format!("{}: nothing in this step's groups ran", suite.name)],
+                }
+            }
             Verdict::Vacuous { .. } if only_credited(&j.results) => {
                 // Every pass was answered from elsewhere: listed, not counted, and no new proof.
                 SuiteRun::Done {
@@ -1701,7 +1788,7 @@ fn run_suite_credited(
             }
             // A split run cut between shards with nothing failed is no result, never the
             // task's red (#3848).
-            Verdict::Red { failures, why }
+            Verdict::Red { failures, why, .. }
                 if why == RAN_OUT_OF_TIME
                     && failures.is_empty()
                     && crate::node_split::only_time_ran_out(&j.output) =>
@@ -1751,7 +1838,18 @@ fn run_suite_credited(
                 });
                 warned_run(suite, &j.results, &names, quarantine_note.into_iter().collect())
             }
-            Verdict::Red { failures, why } => {
+            Verdict::Red {
+                failures,
+                why,
+                unexplained,
+            } => {
+                // A run cut off whole is handled by its own rules; this is for one that ended
+                // by itself with a part of it lost (#3979).
+                let unexplained: &[String] = if run_finished(&ran) {
+                    unexplained
+                } else {
+                    &[]
+                };
                 // The network was not there: whatever "failed" says nothing about the change or
                 // the base, so nothing is rerun, excused, recorded as known red or filed. This
                 // holds when scripts are named failing (an exit-scripts run that could not
@@ -2174,6 +2272,12 @@ fn run_suite_credited(
                                         .collect::<Vec<_>>(),
                                 )
                             }
+                            AtBase::Unbuilt(error) => Some(
+                                ask.into_iter()
+                                    .filter(|t| !own_fixes.contains(t))
+                                    .map(|t| (t, error.clone()))
+                                    .collect::<Vec<_>>(),
+                            ),
                             AtBase::Unknown => {
                                 unknown_at_base = ask;
                                 None
@@ -2245,7 +2349,8 @@ fn run_suite_credited(
                     own_selected: &own_selected,
                     // A run cut off never reached most of its tests: what it named as red being
                     // base-red, quarantined or flaky does not make it pass (decision 2437).
-                    finished: run_finished(&ran),
+                    // Nor does one in which an executable was killed or tests never ran (#3979).
+                    finished: run_finished(&ran) && unexplained.is_empty(),
                 });
                 // What still fails after the rerun and the excuses may be only warnings.
                 let warned = match &class {
@@ -2644,6 +2749,13 @@ fn run_suite_credited(
                         if let Some(n) = &reuse_note {
                             extra.push_str(&format!(" {n}."));
                         }
+                        if !unexplained.is_empty() {
+                            extra.push('\n');
+                            extra.push_str(&unfinished_note(
+                                unexplained,
+                                &j.results.not_finished(),
+                            ));
+                        }
                         extra.push('\n');
                         if let Some(n) = set_aside_note(&tests, &excused, &flaky, &quarantined) {
                             extra.push_str(&n);
@@ -3008,6 +3120,7 @@ mod batch_cover_tests {
             owner: None,
             held: Some(needs(&[("test-suite", 2), ("compile", 1)])),
             pool: None,
+            ..Default::default()
         };
         assert!(lease.holds(&needs(&[("test-suite", 1)])));
         assert!(lease.holds(&needs(&[("test-suite", 2), ("compile", 1)])));
@@ -3048,6 +3161,7 @@ mod batch_pool_tests {
             owner: None,
             held: Some(Needs::of(&[("compile", 1)])),
             pool: Some(pool),
+            ..Default::default()
         };
         let run = cover.of(&Definition::empty(), "unit");
         assert!(run.units_held(), "a run just after the hold has its units");
