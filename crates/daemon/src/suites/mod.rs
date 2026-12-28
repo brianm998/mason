@@ -64,7 +64,7 @@ pub use self::full::*;
 pub use self::green::*;
 pub use self::judge::*;
 use self::judge::{base_ask, base_red, reason_names};
-pub(crate) use self::keeppass::{earlier_passes, open as keep_passes, Keep};
+pub(crate) use self::keeppass::{earlier_passes, open as keep_passes};
 pub use self::keeppass::sweep_kept_passes;
 pub use self::kept::*;
 pub use self::ledger_group::*;
@@ -1351,7 +1351,7 @@ fn run_suite_credited(
             .filter(|start| start.1 == tree.tree);
         let mut keep = step_head.zip(who.task).and_then(|((head, t), (task, _))| {
             keep_passes(
-                d, &who.project, def, suite, &who.env, task.0 .0, t, Some(head), cwd, &known_names,
+                d, &who.project, def, suite, &who.env, task.0, t, Some(head), cwd, &known_names,
                 &id, false,
             )
         });
@@ -1603,17 +1603,17 @@ fn run_suite_credited(
                     keep.done();
                 }
                 let fails = j.results.failed_names();
-                keeppass::note_tree(&d.cfg.task_dir(task.0 .0), &tree.tree, &fails);
+                keeppass::note_tree(&d.cfg.task_dir(task.0), &tree.tree, &fails);
             } else if ran.ran_on.is_some() {
                 // A snapshot elsewhere: no journal here, and no worktree to check.
                 if let Some(keep) = keep.as_mut() {
                     keep.done();
                 }
                 keeppass::record_cut_output(
-                    &d.store, &who.project, def, suite, &who.env, task.0 .0, &tree.tree,
+                    &d.store, &who.project, def, suite, &who.env, task.0, &tree.tree,
                     &j.output, &known_names,
                 );
-                keeppass::note_tree(&d.cfg.task_dir(task.0 .0), &tree.tree, &[]);
+                keeppass::note_tree(&d.cfg.task_dir(task.0), &tree.tree, &[]);
             }
         }
         drop(keep);

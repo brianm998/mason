@@ -233,7 +233,6 @@ fn unchanged(note: &Note, daemon: u32) -> bool {
 /// What one settled run was, and what failed in it.
 #[derive(Debug)]
 pub(super) struct Settled {
-    pub project: String,
     pub task: u64,
     pub suite: String,
     pub step: bool,
@@ -284,7 +283,6 @@ pub(super) fn settle_note(
     let fails: Vec<String> = fails.into_iter().collect();
     record(store, &note.project, &note.family, &note.tree, kind, note.task, &passes, &fails);
     Some(Settled {
-        project: note.project,
         task: note.task,
         suite: note.suite,
         step,
@@ -636,7 +634,7 @@ mod tests {
              git -c user.name=t -c user.email=t@t commit -qm c",
         );
         let (head, tree) = crate::greenreuse::committed(&wt).unwrap();
-        let store = mason_store::Store::open(&dir.path().join("store.db")).unwrap();
+        let store = mason_store::Store::open(dir.path().join("store.db")).unwrap();
         // After the file was written, as a real run's note is.
         let at_ms = now_ms() + 5;
         let note = Note {

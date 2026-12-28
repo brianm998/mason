@@ -1349,7 +1349,7 @@ fn testing_plan<'a>(
         &c.wt,
         tree.trim(),
     ));
-    let mut kept: BTreeSet<String> = same.union(&earlier).cloned().collect();
+    let mut kept: std::collections::BTreeSet<String> = same.union(&earlier).cloned().collect();
     for known in crate::knownred::known_for(&c.d.store, &suite.name) {
         credited.remove(&known.test);
         kept.remove(&known.test);
@@ -1370,9 +1370,9 @@ fn testing_plan<'a>(
 
 /// What a task's own earlier runs spare a testing step, beside what [`step_credit`] does.
 struct Carried {
-    kept: BTreeSet<String>,
+    kept: std::collections::BTreeSet<String>,
     /// Those of `kept` that passed on an earlier tree only.
-    earlier: BTreeSet<String>,
+    earlier: std::collections::BTreeSet<String>,
 }
 
 /// The longest command lines, and the most bytes of carried names, a pick may grow to by leaving
@@ -1395,7 +1395,7 @@ fn apply_carrying(
     if carried.kept.is_empty() {
         return without();
     }
-    let with = |names: &BTreeSet<String>| {
+    let with = |names: &std::collections::BTreeSet<String>| {
         let mut p = crate::group_run::Plan {
             d: plan.d,
             project: plan.project,
