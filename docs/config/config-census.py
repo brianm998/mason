@@ -70,6 +70,7 @@ HAND = {
     PREFIX + "T2663_TOKEN": ("test hook", "a test's own token name in the github_links test; not read in production; checked by hand", "keep"),
     PREFIX + "NO_UNHELD_PUSH_TOKEN": ("test hook", "a test's own token name in the gha_no_unheld_push test, handed to a fake GitHub client; not read in production; checked by hand", "keep"),
     PREFIX + "T2800_TOKEN": ("test hook", "a test's own token name in the landing_env_wait test; not read in production; checked by hand", "keep"),
+    PREFIX + "SHORT_GRANT_TOKEN": ("test hook", "names the token variable short_grant_fallback.rs gives its fake GitHub client, so the fallback test needs no real token; checked by hand", "keep"),
     PREFIX + "WORKFLOW_TOKEN": ("test hook", "names the token variable workflow_approval.rs gives its fake GitHub client, so the workflow approval test needs no real token; checked by hand", "keep"),
     PREFIX + "IOS_SIGN_STYLE": ("build", "iOS signing setting set per run by the TestFlight workflow; never read by the daemon; checked by hand", "keep"),
     PREFIX + "IOS_SIGN_IDENTITY": ("build", "iOS signing setting set per run by the TestFlight workflow; never read by the daemon; checked by hand", "keep"),
