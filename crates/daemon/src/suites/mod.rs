@@ -2259,6 +2259,7 @@ fn run_suite_credited(
                                 }))
                         });
                 let mut base_ran_on: Option<String> = None;
+                let mut seen_at_base: Option<SeenAtBase> = None;
                 let base = if persistent.is_empty() || !unexcused || !who.trust_base {
                     None
                 } else if let (Some(tpl), false) = (suite.rerun.as_deref(), cached) {
@@ -2277,6 +2278,11 @@ fn run_suite_credited(
                     if ask.is_empty() {
                         None
                     } else {
+                        // A ledger entry with no recorded error excuses by name. While the base
+                        // is run anyway, run its test too, so the entry learns how it fails.
+                        let unrecorded = unrecorded_red(d, &suite.name, &ledger_red, now_ms());
+                        let run: Vec<String> =
+                            ask.iter().chain(&unrecorded).cloned().collect();
                         match failing_at_base(
                             who,
                             c_repo,
@@ -2286,22 +2292,36 @@ fn run_suite_credited(
                             repo_lock,
                             dev.as_ref(),
                             tpl,
-                            &ask,
+                            &run,
                         ) {
-                            AtBase::Failing(f, on) => {
+                            AtBase::Failing(f, on, output) => {
                                 base_ran_on = on;
-                                Some(
-                                    f.into_iter()
-                                        .filter(|(t, _)| !own_fixes.contains(t))
-                                        .collect::<Vec<_>>(),
-                                )
+                                let mut reds: Vec<(String, String)> = f
+                                    .into_iter()
+                                    .filter(|(t, _)| !own_fixes.contains(t))
+                                    .collect();
+                                seen_at_base = Some(SeenAtBase {
+                                    reds: reds.clone(),
+                                    output,
+                                    cmd: base_check_command(tpl, &run),
+                                });
+                                // The ledger's tests stay excused as their entries say.
+                                reds.retain(|(t, _)| !unrecorded.contains(t));
+                                Some(reds)
                             }
-                            AtBase::Unbuilt(error) => Some(
-                                ask.into_iter()
+                            AtBase::Unbuilt(error, output) => {
+                                let reds: Vec<(String, String)> = ask
+                                    .into_iter()
                                     .filter(|t| !own_fixes.contains(t))
                                     .map(|t| (t, error.clone()))
-                                    .collect::<Vec<_>>(),
-                            ),
+                                    .collect();
+                                seen_at_base = Some(SeenAtBase {
+                                    reds: reds.clone(),
+                                    output,
+                                    cmd: base_check_command(tpl, &run),
+                                });
+                                Some(reds)
+                            }
                             AtBase::Unknown => {
                                 unknown_at_base = ask;
                                 None
@@ -2483,6 +2503,7 @@ fn run_suite_credited(
                     ran.ran_on.as_deref(),
                     base_ran_on.as_deref(),
                     &errors,
+                    seen_at_base.as_ref(),
                 );
                 let fixes = format!("{fixes}{absent_note}{ledger_note}");
                 // The quarantined tests that failed, and where each one's fix is tracked.
