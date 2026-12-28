@@ -5,7 +5,7 @@
 //! of `.mason/run.json`. Nothing is timed.
 
 use mason_daemon::remote::{run_json, skip_env_value, spec_for, take_skip, SKIP_TESTS_ENV};
-use mason_daemon::suites::{evidence_hash_of, GREEN_KIND, record_check_evidence};
+use mason_daemon::suites::{evidence_hash_of, record_check_evidence, GREEN_KIND};
 use mason_definition::Definition;
 use mason_store::Store;
 use mason_testing::{ParserKind, Suite};
@@ -61,7 +61,10 @@ fn step(store: &Store, tree: &str) -> Option<Vec<String>> {
         None,
         "cargo test",
         Duration::from_secs(60),
-        &[(SKIP_TESTS_ENV.to_string(), skip_env_value("github", &credited))],
+        &[(
+            SKIP_TESTS_ENV.to_string(),
+            skip_env_value("github", &credited),
+        )],
         "ubuntu-latest",
         "",
     );

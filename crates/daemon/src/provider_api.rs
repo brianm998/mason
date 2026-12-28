@@ -235,11 +235,20 @@ pub fn set_tier_model_with(
     let (now, _) = if diagnose {
         crate::tiermap::diagnose_entry(&eff, provider, (None, None))
     } else {
-        let t = mason_definition::tiers::Tier::parse(&tier)
-            .ok_or_else(|| bad(format!("`{tier}` is not a tier; tiers are deep, light, strong, diagnose")))?;
-        let l = mason_definition::tiers::Level::parse(&level)
-            .ok_or_else(|| bad(format!("`{level}` is not a level; levels are low, medium, high")))?;
-        (eff.mapping.entry(t, l), mason_definition::tiers::MapSource::Builtin)
+        let t = mason_definition::tiers::Tier::parse(&tier).ok_or_else(|| {
+            bad(format!(
+                "`{tier}` is not a tier; tiers are deep, light, strong, diagnose"
+            ))
+        })?;
+        let l = mason_definition::tiers::Level::parse(&level).ok_or_else(|| {
+            bad(format!(
+                "`{level}` is not a level; levels are low, medium, high"
+            ))
+        })?;
+        (
+            eff.mapping.entry(t, l),
+            mason_definition::tiers::MapSource::Builtin,
+        )
     };
     let mut effort = now.effort.clone();
     let mut note = String::new();
@@ -257,8 +266,7 @@ pub fn set_tier_model_with(
         .map_err(bad)?;
     if new != text {
         let dir = path.parent().unwrap_or(&d.cfg.config_dir);
-        std::fs::create_dir_all(dir)
-            .map_err(|e| bad(format!("{}: {e}", dir.display())))?;
+        std::fs::create_dir_all(dir).map_err(|e| bad(format!("{}: {e}", dir.display())))?;
         let tmp = path.with_extension("toml.tmp");
         std::fs::write(&tmp, &new)
             .and_then(|()| std::fs::rename(&tmp, &path))
@@ -269,7 +277,13 @@ pub fn set_tier_model_with(
     } else {
         format!("{tier}.{level}")
     };
-    let shown = |m: &str| if m.is_empty() { "built-in".to_string() } else { m.to_string() };
+    let shown = |m: &str| {
+        if m.is_empty() {
+            "built-in".to_string()
+        } else {
+            m.to_string()
+        }
+    };
     let from = now.model.clone().unwrap_or_default();
     crate::attention::intervene(
         d,

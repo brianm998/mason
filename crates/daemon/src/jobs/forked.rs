@@ -197,7 +197,11 @@ pub(super) fn open(c: &Ctx) -> Option<Ctx> {
     let effort = own.effort.filter(|e| {
         let takes = crate::tiermap::effort_levels(provider).contains(e);
         if !takes {
-            tracing::warn!(task = c.task.0, "{} does not take the effort {e}", provider.name());
+            tracing::warn!(
+                task = c.task.0,
+                "{} does not take the effort {e}",
+                provider.name()
+            );
         }
         takes
     });
@@ -285,12 +289,11 @@ pub(super) fn alt_lease(c: &Ctx, wanted: &dyn Fn() -> bool) -> bool {
     if gate != crate::holds::Gate::Open {
         // Never another account instead: the comparison would be wrong. A second account's
         // probe is not this attempt's to make; on the first's it is the first's claim.
-        let own = c
-            .d
-            .world()
-            .ok()
-            .and_then(|w| w.tasks.get(&c.task).map(|t| c.d.account_of_task(t)))
-            .is_some_and(|first| first != c.project.account);
+        let own =
+            c.d.world()
+                .ok()
+                .and_then(|w| w.tasks.get(&c.task).map(|t| c.d.account_of_task(t)))
+                .is_some_and(|first| first != c.project.account);
         if own && gate == crate::holds::Gate::Probe {
             crate::holds::session_ended(&c.d, &c.project.account, c.task.0, true);
         }
@@ -616,10 +619,8 @@ fn file_lost(c: &Ctx, proposals: &[serde_json::Value], dir: &Path) {
 pub(super) fn run(c: &Ctx, alt: Ctx, input: &SessionInput, prompt_b: &str, resumed: bool) {
     let dir = c.task_dir();
     if resumed {
-        let session = mason_adapters::hosted::adoptable_invocation(
-            &c.d.cfg.hosts_dir(),
-            &session_key(&alt),
-        );
+        let session =
+            mason_adapters::hosted::adoptable_invocation(&c.d.cfg.hosts_dir(), &session_key(&alt));
         alt.found_again.store(session.is_some(), Ordering::SeqCst);
     }
     let _shown = Shown::begin(c);
@@ -655,10 +656,7 @@ pub(super) fn run(c: &Ctx, alt: Ctx, input: &SessionInput, prompt_b: &str, resum
                 let ran = run_session(c, &input, &dir);
                 drop(guard);
                 let a = ran.map(|s| test(c, &dir, s));
-                if let Some(a) = a
-                    .as_ref()
-                    .filter(|a| a.candidate.is_some() && step_open(c))
-                {
+                if let Some(a) = a.as_ref().filter(|a| a.candidate.is_some() && step_open(c)) {
                     attempts::save_verdict(&dir, c.run.0, "a", &verdict_of(c, a));
                 }
                 a

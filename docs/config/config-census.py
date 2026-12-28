@@ -376,6 +376,8 @@ def main(argv):
         for p in problems:
             print(p)
         print("config census: %d problem(s)" % len(problems))
+        if problems:
+            print("rebuild it with: python3 -I docs/config/config-census.py")
         return 1 if problems else 0
     out = os.path.join(root, "docs/config/census.tsv")
     if "--out" in argv:

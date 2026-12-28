@@ -338,10 +338,16 @@ fn exit_a_retry_the_provider_can_never_rerun_replies_with_the_new_build_and_why(
     t.fake.script(Scenario::Ready);
     let (code, r) = t.owner("POST", &format!("/releases/{}/retry", rec.tag), Value::Null);
     assert_eq!(code, 200, "{r}");
-    assert_eq!((r["mode"].as_str(), r["build"].as_u64()), (Some("new-build"), Some(2)));
+    assert_eq!(
+        (r["mode"].as_str(), r["build"].as_u64()),
+        (Some("new-build"), Some(2))
+    );
     let why = "fake cannot rerun build 1: this provider cannot run failed jobs again";
     assert_eq!(r["note"], format!("a new build, build 2: {why}"));
-    assert_eq!(t.until(2, ReleaseOutcome::Ready).trigger, format!("retry: {why}"));
+    assert_eq!(
+        t.until(2, ReleaseOutcome::Ready).trigger,
+        format!("retry: {why}")
+    );
 }
 
 #[test]
@@ -409,7 +415,10 @@ fn exit_clear_failed_deletes_the_kept_draft_never_the_tag_and_a_retry_starts_a_n
 #[test]
 fn clear_failed_only_marks_a_failure_before_upload_or_an_unconfirmed_one() {
     for (scenario, outcome) in [
-        (Scenario::FailedBeforeUpload, ReleaseOutcome::FailedBeforeUpload),
+        (
+            Scenario::FailedBeforeUpload,
+            ReleaseOutcome::FailedBeforeUpload,
+        ),
         (Scenario::Unconfirmed, ReleaseOutcome::Unconfirmed),
     ] {
         let t = rig();

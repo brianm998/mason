@@ -99,7 +99,8 @@ parser = "tap"
 min_tests = 3
 level = "unit"
 uses = {{ test-suite = 1 }}
-"#, owner = std::process::id()
+"#,
+        owner = std::process::id()
     );
     let (_s, d) = start(
         vec![commit(

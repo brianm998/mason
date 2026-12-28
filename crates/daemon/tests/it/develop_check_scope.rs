@@ -77,6 +77,9 @@ fn a_run_check_green_is_credited_by_the_test_step_on_the_same_tree() {
         let got = st.credited_all("p", &h, "T", GREEN_KIND).unwrap();
         assert_eq!(got.len(), 1, "{name}");
         // Another tree has nothing.
-        assert!(st.credited_all("p", &h, "U", GREEN_KIND).unwrap().is_empty());
+        assert!(st
+            .credited_all("p", &h, "U", GREEN_KIND)
+            .unwrap()
+            .is_empty());
     }
 }

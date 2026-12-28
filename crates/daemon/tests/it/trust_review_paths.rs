@@ -271,7 +271,12 @@ fn an_objection_holds_the_resolution_with_the_reviewers_words() {
         })
     });
     let h = w.d.store.hold(two.0).unwrap().unwrap();
-    for want in ["objects", "it edits the verdict file", "it loosens the verdict", "reject it"] {
+    for want in [
+        "objects",
+        "it edits the verdict file",
+        "it loosens the verdict",
+        "reject it",
+    ] {
         assert!(h.reasons.contains(want), "{want}: {}", h.reasons);
     }
     assert!(!w.landed(two));
@@ -280,7 +285,8 @@ fn an_objection_holds_the_resolution_with_the_reviewers_words() {
 // ---- (c) and (d) submit_change -----------------------------------------------------------
 
 const ASSERTS: &str = "#[test]\nfn pairs() {\n    assert_eq!(a, 1);\n}\n";
-const WEAKEN: &str = "printf '#[test]\\nfn pairs() {\\n    assert!(true);\\n}\\n' > crates/engine/tests/a.rs \
+const WEAKEN: &str =
+    "printf '#[test]\\nfn pairs() {\\n    assert!(true);\\n}\\n' > crates/engine/tests/a.rs \
                       && git add -A && git -c user.name=t -c user.email=t@t commit -qm weaken";
 
 fn submitting() -> (Scratch, Arc<mason_daemon::Daemon>) {
@@ -290,7 +296,11 @@ fn submitting() -> (Scratch, Arc<mason_daemon::Daemon>) {
         {"call": {"tool": "submit_change", "args": {"summary": "weakens a test", "head": "$HEAD"}}}
     ]]}});
     let s = Scratch::new("test -f hello.txt", script);
-    s.write_project("scratch", "test -f hello.txt", "[self]\nholds = \"review\"\n");
+    s.write_project(
+        "scratch",
+        "test -f hello.txt",
+        "[self]\nholds = \"review\"\n",
+    );
     s.push_files(&[("crates/engine/tests/a.rs", ASSERTS)], "a test");
     retry_git(&s.repo, &["fetch", "-q", "origin"]);
     let d = s.start_with(|c| {
@@ -324,7 +334,14 @@ fn weakening_cards(d: &mason_daemon::Daemon, t: TaskId) -> usize {
 fn a_weakening_the_reviewer_approves_is_accepted_with_a_recorded_waiver() {
     let (_s, d) = submitting();
     let s = scripted(&d.cfg.config_dir, "weakening", "approve");
-    let t = file_task_as(&d, "Weakens", "Please do it.", true, TrustSource::Owner, false);
+    let t = file_task_as(
+        &d,
+        "Weakens",
+        "Please do it.",
+        true,
+        TrustSource::Owner,
+        false,
+    );
     wait_for("the reviewer's waiver", 120, || {
         d.store.hold(t.0).ok().flatten().is_some_and(|h| {
             h.approved_by
@@ -334,20 +351,35 @@ fn a_weakening_the_reviewer_approves_is_accepted_with_a_recorded_waiver() {
     });
     let h = d.store.hold(t.0).unwrap().unwrap();
     assert!(h.reasons.contains("waived-finding"), "{}", h.reasons);
-    assert!(h.reasons.contains("it edits the verdict file"), "{}", h.reasons);
+    assert!(
+        h.reasons.contains("it edits the verdict file"),
+        "{}",
+        h.reasons
+    );
     assert!(s.count() >= 1);
     // (d) Nothing is left for the owner to decide: no `weakening` card, and the task is not
     // waiting for an answer.
     assert_eq!(weakening_cards(&d, t), 0);
     assert!(mason_daemon::attention::card_of(&d, &task_of(&d, t)).is_none());
-    assert!(mason_daemon::selfguard::reviewer_approved(&d, t, &h.diff_hash));
+    assert!(mason_daemon::selfguard::reviewer_approved(
+        &d,
+        t,
+        &h.diff_hash
+    ));
 }
 
 #[test]
 fn a_weakening_the_reviewer_objects_to_is_refused_with_its_concerns() {
     let (_s, d) = submitting();
     let s = scripted(&d.cfg.config_dir, "weakening", "object");
-    let t = file_task_as(&d, "Weakens", "Please do it.", true, TrustSource::Owner, false);
+    let t = file_task_as(
+        &d,
+        "Weakens",
+        "Please do it.",
+        true,
+        TrustSource::Owner,
+        false,
+    );
     wait_for("the reviewer's objection", 120, || {
         review_notes(&d, t).contains("it loosens the verdict")
     });
@@ -367,7 +399,14 @@ fn a_weakening_the_reviewer_objects_to_is_refused_with_its_concerns() {
 fn a_review_at_submission_is_stored_with_its_reasons() {
     let (_s, d) = submitting();
     let _r = scripted(&d.cfg.config_dir, "weakening", "object");
-    let t = file_task_as(&d, "Weakens", "Please do it.", true, TrustSource::Owner, false);
+    let t = file_task_as(
+        &d,
+        "Weakens",
+        "Please do it.",
+        true,
+        TrustSource::Owner,
+        false,
+    );
     wait_for("the stored review", 120, || {
         trustreview::recorded(&d, t.0).is_some()
     });

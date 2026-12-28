@@ -28,16 +28,17 @@ fn a_field_added_under_a_literal_on_the_base_is_found_and_the_build_decides() {
     );
     wait_for("the task to land", 240, || w.landed(t));
     assert!(w.sent_back(t).is_none(), "{:?}", w.sent_back(t));
-    let notes: Vec<String> = w
-        .d
-        .store
-        .batches(Some("scratch"), 20)
-        .unwrap()
-        .iter()
-        .map(|b| b.note.clone())
-        .collect();
+    let notes: Vec<String> =
+        w.d.store
+            .batches(Some("scratch"), 20)
+            .unwrap()
+            .iter()
+            .map(|b| b.note.clone())
+            .collect();
     assert!(
-        notes.iter().any(|n| n.contains("approved_text") && n.contains("src/make.rs:2")),
+        notes
+            .iter()
+            .any(|n| n.contains("approved_text") && n.contains("src/make.rs:2")),
         "{notes:?}"
     );
 }

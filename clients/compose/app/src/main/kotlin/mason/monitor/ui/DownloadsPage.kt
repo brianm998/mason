@@ -11,6 +11,7 @@ import androidx.compose.material3.Text
 import androidx.compose.material3.TextButton
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.getValue
+import androidx.compose.runtime.key
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
 import androidx.compose.runtime.setValue
@@ -108,7 +109,7 @@ private fun DownloadsTable(d: Downloads, other: Boolean, readOnly: Boolean) {
         }
         DownloadsRules.groups(d, other).forEach { g ->
             g.heading?.let { Text(it, style = theme.body(FontWeight.SemiBold), modifier = Modifier.padding(top = 4.dp)) }
-            g.rows.forEach { r ->
+            g.rows.forEach { r -> key(r.tag) {
                 Row(
                     Modifier.fillMaxWidth().clickable(enabled = !readOnly) {
                         expanded = if (r.tag in expanded) expanded - r.tag else expanded + r.tag
@@ -116,7 +117,7 @@ private fun DownloadsTable(d: Downloads, other: Boolean, readOnly: Boolean) {
                 ) {
                     cols.forEach { i -> Text(r.cells[i], style = theme.body(), modifier = Modifier.weight(1f)) }
                 }
-                if (!readOnly && r.tag in expanded) {
+                Disclosure(!readOnly && r.tag in expanded, 4.dp) {
                     r.assets.forEach { a ->
                         Text(
                             DownloadsRules.assetLine(a), style = theme.small(color = theme.muted),
@@ -124,7 +125,7 @@ private fun DownloadsTable(d: Downloads, other: Boolean, readOnly: Boolean) {
                         )
                     }
                 }
-            }
+            } }
         }
     }
 }

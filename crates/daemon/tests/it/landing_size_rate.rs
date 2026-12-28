@@ -16,11 +16,16 @@ const TOML: &str =
 fn record(d: &Arc<Daemon>, red: usize, n: usize) -> Vec<u64> {
     (0..n)
         .map(|i| {
-            let id = d.store.add_batch("scratch", &format!("{}", i + 1), 1).unwrap();
+            let id = d
+                .store
+                .add_batch("scratch", &format!("{}", i + 1), 1)
+                .unwrap();
             if i < red {
                 d.store.set_batch_went_red(id).unwrap();
             }
-            d.store.set_batch(id, "landed", "", "", "", "", true, 2).unwrap();
+            d.store
+                .set_batch(id, "landed", "", "", "", "", true, 2)
+                .unwrap();
             id
         })
         .collect()
@@ -36,7 +41,10 @@ fn one_red_in_twenty_keeps_the_full_size() {
     let w = world(TOML, &[]);
     record(&w.d, 1, 20);
     let line = mode_line(&w.d);
-    assert!(!line.contains("batch size"), "no shrink for 1 of 20: {line}");
+    assert!(
+        !line.contains("batch size"),
+        "no shrink for 1 of 20: {line}"
+    );
     assert!(line.contains("up to 4 per batch"), "{line}");
 }
 

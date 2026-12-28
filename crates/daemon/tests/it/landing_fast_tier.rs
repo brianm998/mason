@@ -6,9 +6,9 @@
 //!
 //! Real git, real suites, the real coordinator. Nothing here asserts a duration.
 
-use mason_core::*;
 use crate::support::lw::*;
 use crate::support::*;
+use mason_core::*;
 
 fn skip_testing(w: &W, t: TaskId) {
     w.d.store

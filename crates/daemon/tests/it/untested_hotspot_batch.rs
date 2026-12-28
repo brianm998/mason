@@ -10,7 +10,8 @@ use mason_core::*;
 use support::lw::*;
 use support::*;
 
-const CFG: &str = "window = \"20m\"\nmax_size = 6\n[plan]\ndifficult_max = 3\nhotspots = [\"hot/**\"]\n";
+const CFG: &str =
+    "window = \"20m\"\nmax_size = 6\n[plan]\ndifficult_max = 3\nhotspots = [\"hot/**\"]\n";
 
 fn skip(w: &W, t: TaskId) {
     w.d.store
@@ -74,22 +75,14 @@ fn an_untested_batch_drops_a_member_whose_merge_conflicts_and_lands_the_rest() {
     let a = w.task_with("a", &[("hot/shared.txt", "a\n")], skip);
     let b = w.task_with("b", &[("hot/shared.txt", "b\n")], skip);
     let rest: Vec<TaskId> = (0..3)
-        .map(|i| {
-            w.task_with(
-                &format!("r{i}"),
-                &[(&format!("hot/r{i}.txt"), "x")],
-                skip,
-            )
-        })
+        .map(|i| w.task_with(&format!("r{i}"), &[(&format!("hot/r{i}.txt"), "x")], skip))
         .collect();
     release(&w, 5, other);
     for t in &rest {
         wait_state(&w.d, *t, State::Landed, 600);
     }
     wait_for("one of the conflicting pair to land", 600, || {
-        [a, b]
-            .iter()
-            .any(|t| state_of(&w.d, *t) == State::Landed)
+        [a, b].iter().any(|t| state_of(&w.d, *t) == State::Landed)
     });
 }
 

@@ -55,7 +55,10 @@ pub(super) fn routes() -> Router<Arc<Daemon>> {
             "/projects/{name}/problems/{key}/diagnose",
             post(problem_diagnose),
         )
-        .route("/projects/{name}/problems/{key}/answer", post(problem_answer))
+        .route(
+            "/projects/{name}/problems/{key}/answer",
+            post(problem_answer),
+        )
         .route("/projects/{name}/register", post(project_register))
         .route("/projects/{name}/rename", post(project_rename))
         .route("/onboarding/candidates", get(onboarding_candidates))
@@ -1041,11 +1044,21 @@ async fn problem_diagnose(
                     },
                 )
                 .map_err(|e| fail(StatusCode::CONFLICT, e))?;
-                crate::diagproblem::log(&d2, "problem_diagnosis_started", &name, "owner", &key, "the task's diagnosis");
+                crate::diagproblem::log(
+                    &d2,
+                    "problem_diagnosis_started",
+                    &name,
+                    "owner",
+                    &key,
+                    "the task's diagnosis",
+                );
                 return Ok(json!({"ok": true, "task": task}));
             }
             if crate::diagproblem::project_of(&key).as_deref() != Some(name.as_str()) {
-                return Err(fail(StatusCode::BAD_REQUEST, format!("{key} is not a problem of {name}")));
+                return Err(fail(
+                    StatusCode::BAD_REQUEST,
+                    format!("{key} is not a problem of {name}"),
+                ));
             }
             match crate::diagproblem::start(&d2, &key, true) {
                 Ok(id) => Ok(json!({"ok": true, "diagnosis": id})),
@@ -1078,9 +1091,10 @@ async fn problem_answer(
     owner_only(&d, &who, "answer a problem's card")?;
     let route = match b["route"].as_str() {
         None | Some("") => None,
-        Some(r) => Some(crate::diagproblem::Route::parse(r).ok_or_else(|| {
-            fail(StatusCode::BAD_REQUEST, "route is tasks, deep or strong")
-        })?),
+        Some(r) => Some(
+            crate::diagproblem::Route::parse(r)
+                .ok_or_else(|| fail(StatusCode::BAD_REQUEST, "route is tasks, deep or strong"))?,
+        ),
     };
     let option = b["option"].as_str().unwrap_or_default().to_string();
     let context = b["context"].as_str().unwrap_or_default().to_string();
@@ -1091,8 +1105,13 @@ async fn problem_answer(
     let said = d
         .pool
         .run(move || {
-            if !key.starts_with("task:") && crate::diagproblem::project_of(&key).as_deref() != Some(name.as_str()) {
-                return Err(fail(StatusCode::BAD_REQUEST, format!("{key} is not a problem of {name}")));
+            if !key.starts_with("task:")
+                && crate::diagproblem::project_of(&key).as_deref() != Some(name.as_str())
+            {
+                return Err(fail(
+                    StatusCode::BAD_REQUEST,
+                    format!("{key} is not a problem of {name}"),
+                ));
             }
             crate::diagproblem::answer(&d2, &key, &option, route, &context)
                 .map_err(|(s, e)| fail(StatusCode::from_u16(s).unwrap_or(StatusCode::CONFLICT), e))

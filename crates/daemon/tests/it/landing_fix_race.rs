@@ -213,7 +213,10 @@ fn fix_wins(first: &str) {
     assert_eq!(sh(&w.s.origin, &["rev-parse", "main"]).trim(), head);
     assert!(w.on_main("repair"));
     let message = sh(&w.s.origin, &["log", "-1", "--format=%B", "main"]);
-    assert!(message.contains(&format!("Landing-Batch: {}", batch(&w).id)), "{message}");
+    assert!(
+        message.contains(&format!("Landing-Batch: {}", batch(&w).id)),
+        "{message}"
+    );
     assert!(
         message.contains(&format!("Landing-Members: #{}, #{}", a.0, b.0)),
         "{message}"
@@ -246,7 +249,9 @@ fn search_first() -> W {
     );
     // The fixer is released only now, after the search has settled.
     touch(&w, "fixer-release");
-    wait_for("the fixer's attempt to end", 240, || !outcomes(&w).is_empty());
+    wait_for("the fixer's attempt to end", 240, || {
+        !outcomes(&w).is_empty()
+    });
     assert!(!w.on_main("repair"));
     w
 }
@@ -333,7 +338,10 @@ fn protected_repair_is_refused_in_race_and_the_search_result_stands() {
     let records = outcomes(&w);
     assert_eq!(records[0]["outcome"], "refused by gate");
     let detail = records[0]["detail"].as_str().unwrap();
-    assert!(detail.contains("protected path .mason/mason.toml"), "{detail}");
+    assert!(
+        detail.contains("protected path .mason/mason.toml"),
+        "{detail}"
+    );
     assert!(detail.contains("needs the owner"), "{detail}");
     // Not even a reviewer's approval could let it through: it was never asked.
     assert_eq!(r.asked.load(Ordering::SeqCst), 0);
@@ -357,14 +365,20 @@ fn unflagged_repair_is_still_reviewed_in_race() {
     let records = outcomes(&w);
     assert_eq!(records[0]["outcome"], "refused by gate");
     let detail = records[0]["detail"].as_str().unwrap();
-    assert!(detail.contains("the reviewer set the repair aside"), "{detail}");
+    assert!(
+        detail.contains("the reviewer set the repair aside"),
+        "{detail}"
+    );
     assert!(r.asked.load(Ordering::SeqCst) >= 1);
     assert!(!w.on_main("repair"));
 }
 
 #[test]
 fn no_llm_slot_runs_the_search_alone() {
-    let w = fixture(agent("echo repaired > repair"), "fix_race_slot_wait = \"0s\"");
+    let w = fixture(
+        agent("echo repaired > repair"),
+        "fix_race_slot_wait = \"0s\"",
+    );
     w.d.broker.set_limit("llm:claude", 0).unwrap();
     let (bad, good) = pair(&w, "bad");
     wait_for("the search to settle", 240, || {
@@ -374,7 +388,10 @@ fn no_llm_slot_runs_the_search_alone() {
     let records = outcomes(&w);
     assert_eq!(records[0]["outcome"], "stopped");
     assert!(
-        records[0]["detail"].as_str().unwrap().contains("no LLM slot free"),
+        records[0]["detail"]
+            .as_str()
+            .unwrap()
+            .contains("no LLM slot free"),
         "{records:?}"
     );
     assert!(!agent_ran(&w));
@@ -398,10 +415,19 @@ fn inconclusive_search_waits_for_live_leg() {
     touch(&w, "flaky2");
     touch(&w, "search-hold");
     let (a, b) = pair(&w, "bad");
-    wait_for("the fixer's verification to start or the batch to end", 240, || {
-        marker(&w, "fixer-verifying").exists()
-            || w.d.store.batches(Some("scratch"), 20).unwrap().iter().any(|b| b.finished_at.is_some())
-    });
+    wait_for(
+        "the fixer's verification to start or the batch to end",
+        240,
+        || {
+            marker(&w, "fixer-verifying").exists()
+                || w.d
+                    .store
+                    .batches(Some("scratch"), 20)
+                    .unwrap()
+                    .iter()
+                    .any(|b| b.finished_at.is_some())
+        },
+    );
     assert!(
         marker(&w, "fixer-verifying").exists(),
         "the batch ended before the fixer verified: {} / {:?}",

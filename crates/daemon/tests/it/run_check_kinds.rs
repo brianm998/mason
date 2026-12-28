@@ -107,6 +107,11 @@ fn files(def: &str) -> Vec<(String, String)> {
 /// The task's logs after its develop step made `edit`, called `run_check` once per name in
 /// `names`, and submitted.
 fn run(def: &str, edit: &str, names: &[&str]) -> String {
+    run_files(files(def), edit, names)
+}
+
+/// [`run`] over a project of the files `owned`.
+fn run_files(owned: Vec<(String, String)>, edit: &str, names: &[&str]) -> String {
     let mut turns = vec![json!({"sh": format!("{edit} && {COMMIT}")})];
     for n in names {
         turns.push(json!({"call": {"tool": "run_check", "args": {"name": n}}}));
@@ -118,7 +123,6 @@ fn run(def: &str, edit: &str, names: &[&str]) -> String {
         "false",
         json!({"steps": {"develop": vec![Value::Array(turns)]}}),
     );
-    let owned = files(def);
     let borrowed: Vec<(&str, &str)> = owned
         .iter()
         .map(|(a, b)| (a.as_str(), b.as_str()))
@@ -222,7 +226,10 @@ fn an_unknown_name_runs_nothing_and_a_project_with_no_mapping_is_as_before() {
 #[test]
 fn a_check_suite_holds_only_what_it_declares() {
     let def = mapped()
-        .replace("RAN-BUILD {packages}", "RAN-BUILD {packages} HELD=$MASON_HELD")
+        .replace(
+            "RAN-BUILD {packages}",
+            "RAN-BUILD {packages} HELD=$MASON_HELD",
+        )
         .replace(
             "RAN-UNIT {tests_for_change}",
             "RAN-UNIT {tests_for_change} HELD=$MASON_HELD",
@@ -244,4 +251,44 @@ fn a_check_suite_holds_only_what_it_declares() {
     };
     assert_eq!(held("RAN-BUILD -p pk HELD="), "compile", "{logs}");
     assert_eq!(held("RAN-UNIT -p pk --lib HELD="), "", "{logs}");
+}
+
+/// A pick of more names than one argument holds: the check sends the whole target instead.
+#[test]
+fn a_check_that_picks_too_many_names_sends_a_command_under_the_limit() {
+    // 560 modules of 200-byte names, all changed but `beta`, are over 96 KiB of filters.
+    let mods: Vec<String> = (0..560)
+        .map(|i| format!("m{i:03}_{}", "x".repeat(195)))
+        .collect();
+    let def = mapped().replace(
+        "echo RAN-UNIT {tests_for_change}; printf '1..1\\\\nok 1\\\\n'",
+        "f() { echo LEN=$(echo $* | wc -c); echo PICKED $* | cut -c1-80; \
+         printf '1..1\\\\nok 1\\\\n'; }; f {tests_for_change}",
+    );
+    let mut owned = files(&def);
+    let main: String = mods.iter().map(|m| format!("mod {m};\n")).collect();
+    for (path, text) in &mut owned {
+        if path == "crates/pk/tests/it/main.rs" {
+            text.push_str(&main);
+        }
+    }
+    owned.extend(
+        mods.iter()
+            .map(|m| (format!("crates/pk/tests/it/{m}.rs"), String::new())),
+    );
+    let logs = run_files(
+        owned,
+        "for f in crates/pk/tests/it/m[0-9]*.rs; do echo '// x' >> $f; done",
+        &["unit"],
+    );
+    let len: usize = logs
+        .lines()
+        .find_map(|l| l.split_once("LEN=")?.1.trim().parse().ok())
+        .unwrap_or_else(|| panic!("no LEN line in {logs}"));
+    assert!(len <= 96 * 1024, "{len}");
+    assert!(logs.contains("PICKED -p pk --test it"), "{logs}");
+    assert!(
+        logs.contains("so these run whole: -p pk --test it"),
+        "{logs}"
+    );
 }

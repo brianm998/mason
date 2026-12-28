@@ -173,15 +173,26 @@ fn test_repositories_start_no_git_maintenance_and_the_daemons_config_keeps_it() 
         let out = c.output().unwrap();
         assert!(out.status.success(), "git {args:?}: {out:?}");
     };
-    traced("repo", "quiet", &["commit", "-q", "--allow-empty", "-m", "1"]);
+    traced(
+        "repo",
+        "quiet",
+        &["commit", "-q", "--allow-empty", "-m", "1"],
+    );
     traced("repo", "quiet", &["push", "-q", "origin", "HEAD:main"]);
     traced("repo", "quiet", &["fetch", "-q", "origin"]);
     traced("repo", "quiet", &["merge", "-q", "origin/main"]);
-    traced("plain", "loud", &["commit", "-q", "--allow-empty", "-m", "1"]);
+    traced(
+        "plain",
+        "loud",
+        &["commit", "-q", "--allow-empty", "-m", "1"],
+    );
 
     let maintenance = "\"maintenance\",\"run\"";
     let quiet = std::fs::read_to_string(root.join("quiet")).unwrap();
-    assert!(quiet.contains("receive-pack"), "the push is traced: {quiet}");
+    assert!(
+        quiet.contains("receive-pack"),
+        "the push is traced: {quiet}"
+    );
     assert!(!quiet.contains(maintenance), "{quiet}");
     let loud = std::fs::read_to_string(root.join("loud")).unwrap();
     assert!(loud.contains(maintenance), "the trace shows it: {loud}");
