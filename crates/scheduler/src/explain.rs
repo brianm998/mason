@@ -53,6 +53,13 @@ pub enum WaitCause {
         held: u32,
         limit: u32,
     },
+    /// The units of the resource that are left are kept for a landing batch: other work may hold
+    /// `limit` of them and holds `held`.
+    KeptForLanding {
+        resource: String,
+        held: u32,
+        limit: u32,
+    },
 }
 
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -273,6 +280,7 @@ impl Wait {
             WaitCause::Unknown { .. } => "unknown",
             WaitCause::InteractiveShare { .. } => "interactive-share",
             WaitCause::DebtShare { .. } => "debt-share",
+            WaitCause::KeptForLanding { .. } => "kept-for-landing",
         }
     }
 
@@ -301,7 +309,8 @@ pub fn cause_class(cause: &WaitCause) -> String {
         | WaitCause::TooBig { resource, .. }
         | WaitCause::Unknown { resource }
         | WaitCause::InteractiveShare { resource, .. }
-        | WaitCause::DebtShare { resource, .. } => resource_class(resource),
+        | WaitCause::DebtShare { resource, .. }
+        | WaitCause::KeptForLanding { resource, .. } => resource_class(resource),
         WaitCause::Exclusive => "exclusive".into(),
         WaitCause::Memory { .. } => "memory".into(),
         WaitCause::Disk { .. } => "disk-floor".into(),
@@ -538,6 +547,13 @@ fn explain_cause(w: &Wait, now_ms: u64) -> String {
             limit,
         } => format!(
             "Waiting: interactive runs hold {held} of the {limit} {resource} units they may take while pipeline work waits"
+        ),
+        WaitCause::KeptForLanding {
+            resource,
+            held,
+            limit,
+        } => format!(
+            "Waiting: the other {resource} units are kept for landing; other work holds {held} of the {limit} it may take"
         ),
         WaitCause::DebtShare {
             resource,

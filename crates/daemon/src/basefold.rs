@@ -31,6 +31,8 @@ pub enum BaseFold {
     /// Not merged on purpose: the base moved this many commits, but none of them touch a file the
     /// branch changed, so a merge would not change the answer and would make a new tree (#1282).
     Skipped(u64),
+    /// Not merged: the base tip (the second value) does not build (#4346). This many wait.
+    Broken(u64, String),
     /// Not merged: git failed (a lock held, say). The branch is as it was.
     Failed(String),
 }
@@ -46,10 +48,7 @@ pub fn needs_fold(wt: &Path, base: &str, merge_base: bool, after: u64) -> Result
     if git::is_ancestor(wt, base, "HEAD") {
         return Ok(());
     }
-    let behind: u64 = git::run(wt, &["rev-list", "--count", &format!("HEAD..{base}")])
-        .ok()
-        .and_then(|s| s.trim().parse().ok())
-        .unwrap_or(0);
+    let behind = behind(wt, base);
     if merge_base || behind > after {
         return Ok(());
     }
@@ -81,16 +80,41 @@ pub fn needs_fold(wt: &Path, base: &str, merge_base: bool, after: u64) -> Result
     Err(behind)
 }
 
+/// The fold before a check. `broken` is a base tip that does not build and that this branch must
+/// not take in, whatever the agent asked. The caller holds the repository lock.
+pub fn before_check(
+    wt: &Path,
+    base: &str,
+    broken: Option<String>,
+    merge_base: bool,
+    after: u64,
+) -> BaseFold {
+    if let Some(tip) = broken {
+        if !git::is_ancestor(wt, base, "HEAD") {
+            return BaseFold::Broken(behind(wt, base), tip);
+        }
+    }
+    match needs_fold(wt, base, merge_base, after) {
+        Ok(()) => fold(wt, base),
+        Err(n) => BaseFold::Skipped(n),
+    }
+}
+
+/// How many base commits the branch in `wt` does not have.
+fn behind(wt: &Path, base: &str) -> u64 {
+    git::run(wt, &["rev-list", "--count", &format!("HEAD..{base}")])
+        .ok()
+        .and_then(|s| s.trim().parse().ok())
+        .unwrap_or(0)
+}
+
 /// Bring `base` into the branch checked out in `wt` if that is safe (see the module notes).
 /// The caller holds the repository lock.
 pub fn fold(wt: &Path, base: &str) -> BaseFold {
     if git::is_ancestor(wt, base, "HEAD") {
         return BaseFold::Current;
     }
-    let behind = git::run(wt, &["rev-list", "--count", &format!("HEAD..{base}")])
-        .ok()
-        .and_then(|s| s.trim().parse().ok())
-        .unwrap_or(0);
+    let behind = behind(wt, base);
     // `--no-optional-locks`: a plain `git status` takes `index.lock` to refresh the index, and
     // the agent's own `git commit` would then fail on it. Untracked files count: a base that adds
     // the same path would refuse to merge over them.
@@ -186,6 +210,13 @@ pub fn note(base: &str, f: &BaseFold) -> Option<String> {
              The test step merges `{base}` and tests what would land.",
             commits(*n)
         )),
+        BaseFold::Broken(n, tip) => Some(format!(
+            "`{base}` has {} your branch does not have. They were not merged because `{base}` \
+             does not build at {}; this check ran on your branch as it is. Do not merge it by \
+             hand: a later run_check merges it once a commit of `{base}` builds.",
+            commits(*n),
+            tip.get(..7).unwrap_or(tip)
+        )),
         BaseFold::Failed(why) => Some(format!(
             "Merging `{base}` before this check failed ({why}); the check ran on your branch as it is."
         )),
@@ -230,7 +261,10 @@ pub fn record_fold(dir: &Path, run: u64, fold: &BaseFold, base_tip: &str) -> u32
             }
             count(&path)
         }
-        BaseFold::Uncommitted(_) | BaseFold::Skipped(_) | BaseFold::Failed(_) => count(&path),
+        BaseFold::Uncommitted(_)
+        | BaseFold::Skipped(_)
+        | BaseFold::Broken(..)
+        | BaseFold::Failed(_) => count(&path),
     }
 }
 

@@ -4,7 +4,7 @@
 //!
 //! Each file is a module here, so the test names are `module::test_name`. The files that need a
 //! process of their own stay beside this directory as separate targets; the list, with a reason
-//! for each, is `standalone_targets::KEEP_APART`:
+//! for each, is `../standalone-targets.tsv`:
 //!
 //! - `nodes`, `landing_node`: set `MASON_NO_MDNS` and `MASON_NODE*`; their own `WORLDS` mutex.
 //! - `git_blips`: stub `git` on `PATH`, sets `MASON_GIT`; process-wide `SERIAL` and `STUB`.
@@ -16,7 +16,7 @@
 //! - `fold_recheck_beats`: batch promote/beat state is process-wide, keyed by batch id.
 //! - `world_slots`: tests the slot lock `it` holds; sets `MASON_*_CHILD_DIR` for children.
 //! - `early_exit_demo`: its own target since s545; folding it into `it` would rename the test.
-//! - `exit_runner_budget`, `git_spawn`: std only; they do not link the daemon.
+//! - `exit_runner_budget`: std only; it does not link the daemon.
 
 #[path = "../support/mod.rs"]
 mod support;
