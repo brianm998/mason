@@ -80,7 +80,7 @@ fun CpuSection(model: MonitorModel, open: (() -> Unit)? = null) {
                 style = theme.body(color = theme.accent),
                 modifier = Modifier.clickable { expanded = !expanded }.testTag("cpu-more"),
             )
-            if (expanded) layout.more.forEach { legend(it) }
+            Disclosure(expanded, theme.spacing) { layout.more.forEach { legend(it) } }
         }
     }
 }

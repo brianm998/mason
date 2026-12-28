@@ -274,6 +274,7 @@ fn discard(c: &Ctx) {
     let other = alt_dir(c);
     let _ = std::fs::remove_file(marker(c));
     let _ = std::fs::remove_file(other.join(format!("accepted-r{}.json", c.run.0)));
+    let _ = std::fs::remove_file(other.join(format!("asked-r{}.json", c.run.0)));
     let _ = std::fs::remove_file(other.join(format!("replies-r{}.jsonl", c.run.0)));
     attempts::drop_verdict(&c.task_dir(), c.run.0, "b");
     attempts::drop_ran(&c.task_dir(), c.run.0, "a");

@@ -33,6 +33,12 @@ class MonitorModel(private val prefs: Preferences = MemoryPreferences()) {
         private set
     var releasesFrom by mutableStateOf(0)
         private set
+    /** The project selection [sidebar] was computed for: its cards' bars animate nothing across a change of it. */
+    var sidebarProject by mutableStateOf("")
+        private set
+    /** Which connection [taskDetail] came over: the task page's cells animate nothing across a reconnect. */
+    var detailFrom by mutableStateOf(0)
+        private set
     var home by mutableStateOf<HomeView?>(null)
     /** The Project view's cards, one per registered project (decision 2889); sent only while that page shows. */
     var projectCards by mutableStateOf<mason.v1.ProjectsView?>(null)
@@ -2390,7 +2396,7 @@ class MonitorModel(private val prefs: Preferences = MemoryPreferences()) {
             headerStamp = connections to projectState
             noteMonitorBuild()
         }
-        v.sidebar?.let { moveRefusals.clear(); sidebarFrom = connections; sidebar = it; noteAttention(it); settleAfterView() }
+        v.sidebar?.let { moveRefusals.clear(); sidebarFrom = connections; sidebarProject = projectState; sidebar = it; noteAttention(it); settleAfterView() }
         v.home?.let {
             homeFrom = connections
             home = it
@@ -2401,6 +2407,7 @@ class MonitorModel(private val prefs: Preferences = MemoryPreferences()) {
         }
         v.task_detail?.let { d ->
             // A different task's page starts its log over; the same task's view carries the tail again.
+            detailFrom = connections
             taskDetail = d
             liveLog = d.log_tail.split("\n").dropLastWhile { it.isEmpty() }.takeLast(LOG_KEEP)
             settleAfterView()
