@@ -728,7 +728,7 @@ fn gather_base(
         for n in &ci.notes {
             s.push_str(&format!("note: {n}\n"));
         }
-        s.push_str("\n# Jobs that are not green, with their log tails\n");
+        s.push_str("\n# Jobs that are not green, with their logs\n");
         let mut any = false;
         for j in ci.jobs.iter().filter(|j| j.state != "green") {
             any = true;
@@ -740,7 +740,7 @@ fn gather_base(
                 s.push_str(&format!("  annotations: {}\n", j.annotations.trim()));
             }
             if !j.log.trim().is_empty() {
-                s.push_str(&format!("  log tail:\n{}\n", j.log));
+                s.push_str(&format!("  {}:\n{}\n", j.log_label(), j.log));
             }
         }
         if !any {

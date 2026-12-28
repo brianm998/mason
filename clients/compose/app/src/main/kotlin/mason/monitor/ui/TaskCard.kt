@@ -134,7 +134,8 @@ internal fun TaskCard(
                 }
                 if (resize == null || motion.normal == 0) { if (fit.showCount) count() }
                 else Fading(size, if (fit.showCount) listOf(0 to Unit) else emptyList(), resize.fade, fade = resize.fade !is SnapSpec<*>) { _, _ -> count() }
-                if (segments.isNotEmpty()) GraphProgressBar(segments, theme.background, id)
+                // Keyed like the list the cells come from: another task, project or connection shows its value at once.
+                if (segments.isNotEmpty()) key(id, model?.sidebarFrom, model?.sidebarProject) { GraphProgressBar(segments, theme.background, id) }
                 else Spacer(Modifier.height((TaskCardLayout.barBlock(false) * zoom).dp))
             }
             if (badge != null) {
