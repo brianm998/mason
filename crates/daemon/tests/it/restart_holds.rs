@@ -51,10 +51,7 @@ fn kill9(m: &mut Masond) {
 /// A world whose one compile slot is the only thing the test steps contend for, and whose test
 /// command waits for the file `gate` to exist.
 fn world(gate: &Path, extra_project: &str) -> Scratch {
-    let s = Scratch::new(
-        &crate::support::gate_loop(gate, "0.1"),
-        unique_script(),
-    );
+    let s = Scratch::new(&crate::support::gate_loop(gate, "0.1"), unique_script());
     std::fs::write(
         s.config_dir.join("resources.toml"),
         "[machine]\ncompile = 1\n",

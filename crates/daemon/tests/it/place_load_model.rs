@@ -38,22 +38,37 @@ fn a_busier_node_gets_a_longer_estimate() {
     // Too few runs: no fit. No spread in load: the median.
     assert_eq!(pt::fit_ms("n1", &runs[..2], pt::Band::Whole, 8), None);
     let flat = vec![run(2, 10 * MIN), run(2, 12 * MIN), run(2, 14 * MIN)];
-    assert_eq!(
-        pt::fit_ms("n1", &flat, pt::Band::Whole, 9),
-        Some(12 * MIN)
-    );
+    assert_eq!(pt::fit_ms("n1", &flat, pt::Band::Whole, 9), Some(12 * MIN));
     // Placement sees it: the samples are moved to the load now.
     let plain = vec![
-        pt::Sample { ms: 20 * MIN, wait_ms: 0, hit: false, at_ms: 0, picked: 0 };
+        pt::Sample {
+            ms: 20 * MIN,
+            wait_ms: 0,
+            hit: false,
+            at_ms: 0,
+            picked: 0
+        };
         3
     ];
     let at = |jobs| pt::at_load("n1", &runs, plain.clone(), pt::Load { gha: 0, jobs });
     assert!(at(8)[0].ms > at(0)[0].ms);
     // GitHub's load is its units, not jobs.
     let gh = vec![
-        pt::LoadedSample { load: pt::Load { gha: 0, jobs: 0 }, ..run(0, 4 * MIN) },
-        pt::LoadedSample { load: pt::Load { gha: 10, jobs: 0 }, ..run(0, 8 * MIN) },
-        pt::LoadedSample { load: pt::Load { gha: 20, jobs: 0 }, ..run(0, 12 * MIN) },
+        pt::LoadedSample {
+            load: pt::Load { gha: 0, jobs: 0 },
+            ..run(0, 4 * MIN)
+        },
+        pt::LoadedSample {
+            load: pt::Load { gha: 10, jobs: 0 },
+            ..run(0, 8 * MIN)
+        },
+        pt::LoadedSample {
+            load: pt::Load { gha: 20, jobs: 0 },
+            ..run(0, 12 * MIN)
+        },
     ];
-    assert_eq!(pt::fit_ms(pt::GITHUB, &gh, pt::Band::Whole, 20), Some(12 * MIN));
+    assert_eq!(
+        pt::fit_ms(pt::GITHUB, &gh, pt::Band::Whole, 20),
+        Some(12 * MIN)
+    );
 }

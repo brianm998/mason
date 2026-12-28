@@ -54,7 +54,13 @@ fn fit(
 #[test]
 fn the_landing_exit_list_fits_the_limit_by_weight() {
     let sel = selection(&["s1", "s2", "s3", "s4"]);
-    let w = [("s1", 100), ("s2", 100), ("s3", 100), ("s4", 100), ("s9", 100)];
+    let w = [
+        ("s1", 100),
+        ("s2", 100),
+        ("s3", 100),
+        ("s4", 100),
+        ("s9", 100),
+    ];
     let f = [("s3", 5), ("s4", 2)];
     let got = fit(&["s9"], &[], Some(&sel), &[], &w, &f, 300);
     assert_eq!(got.run, ps(&["s9", "s3", "s4"]));
@@ -99,7 +105,15 @@ fn no_map_runs_only_the_batchs_own_scripts_at_landing() {
     // A selection of "every script" is the same: nothing of it runs at landing.
     let mut every = selection(&["s1", "s2"]);
     every.all = Some("Cargo.lock changed".into());
-    let got = fit(&["s9"], &[], Some(&every), &["s1", "s2", "s9"], &[], &[], 1080);
+    let got = fit(
+        &["s9"],
+        &[],
+        Some(&every),
+        &["s1", "s2", "s9"],
+        &[],
+        &[],
+        1080,
+    );
     assert_eq!(got.run, ps(&["s9"]));
     assert_eq!(got.left, ps(&["s1", "s2"]));
 }
@@ -178,5 +192,9 @@ fn scripts_left_out_at_landing_are_run_post_land() {
     };
     assert_eq!(of(false), ["s9001"], "{:?}", lines());
     assert_eq!(of(true), ["s1", "s2"], "{:?}", lines());
-    assert!(w.d.landing().post_land_hold(w.d.project_id_by_name("scratch").unwrap()).is_none());
+    assert!(w
+        .d
+        .landing()
+        .post_land_hold(w.d.project_id_by_name("scratch").unwrap())
+        .is_none());
 }

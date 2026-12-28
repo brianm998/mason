@@ -357,7 +357,10 @@ fn after_run_builds_the_commit_that_passed_not_the_tip() {
     );
     t.until(1, ReleaseOutcome::Ready);
     let r = &t.records()[0];
-    assert_eq!((r.base_sha.as_str(), r.trigger.as_str()), (&*a, "after-run"));
+    assert_eq!(
+        (r.base_sha.as_str(), r.trigger.as_str()),
+        (&*a, "after-run")
+    );
     // The tag is on a bump commit whose only parent is A; only the tag reaches it.
     let parents = t.origin(&["rev-list", "--parents", "-n", "1", &r.tag]);
     let parents: Vec<&str> = parents.split_whitespace().collect();

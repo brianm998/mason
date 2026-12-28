@@ -60,11 +60,17 @@ fn a_reading_on_an_older_base_does_not_freeze_the_tip() {
     add_worktree(&w.s.repo, "fixed", &dir);
     std::fs::write(dir.join(SCRIPT), "exit 0\n").unwrap();
     sh(&dir, &["commit", "-qam", "fix s07"]);
-    retry_git(&dir, &["update-ref", "refs/remotes/origin/main", "HEAD", &old]);
+    retry_git(
+        &dir,
+        &["update-ref", "refs/remotes/origin/main", "HEAD", &old],
+    );
     let new = tip(&w);
     assert_ne!(old, new);
     let note = record(&w, &old);
-    assert!(note.contains(&old) && note.contains(&new) && note.contains("unverified"), "{note}");
+    assert!(
+        note.contains(&old) && note.contains(&new) && note.contains("unverified"),
+        "{note}"
+    );
     assert!(w.d.store.freezes().unwrap().is_empty());
     assert!(w.d.store.partial_baseline(&new, SUITE).unwrap().is_none());
     assert!(w.d.world().unwrap().tasks.is_empty());
@@ -82,15 +88,26 @@ fn a_reading_at_the_tip_still_freezes_and_names_that_commit() {
     assert!(freeze.reason.contains(&format!("[base-red {tested} ")));
     let fix = mason_core::TaskId(freeze.fix_task.unwrap());
     assert!(w.d.world().unwrap().tasks[&fix].body.contains(&tested));
-    assert_eq!(w.d.store.partial_baseline(&tested, SUITE).unwrap().unwrap().0, [FAILURE]);
+    assert_eq!(
+        w.d.store
+            .partial_baseline(&tested, SUITE)
+            .unwrap()
+            .unwrap()
+            .0,
+        [FAILURE]
+    );
 }
 
 #[test]
 fn an_exit_scripts_freeze_does_not_hold_tasks_on_not_run_entries() {
     let w = project();
     let skipped = ["s08 (not run: out of time)".into()];
-    w.d.store.put_baseline(&tip(&w), SUITE, &skipped, &skipped, 0, 1).unwrap();
-    w.d.store.set_base_red_freeze("scratch", FAILURE, Some(999_999), 2).unwrap();
+    w.d.store
+        .put_baseline(&tip(&w), SUITE, &skipped, &skipped, 0, 1)
+        .unwrap();
+    w.d.store
+        .set_base_red_freeze("scratch", FAILURE, Some(999_999), 2)
+        .unwrap();
     let task = w.task("reaches exit scripts", &[("a/change", "1")]);
     wait_for("task to land under the freeze", 240, || w.landed(task));
     assert_eq!(w.d.store.freezes().unwrap().len(), 1);

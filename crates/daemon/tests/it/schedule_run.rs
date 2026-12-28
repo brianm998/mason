@@ -36,7 +36,9 @@ impl World {
         s.write_project(
             "scratch",
             "true",
-            &format!("\n[schedule.cmd]\nkind = \"command\"\nevery = \"1h\"\ncommand = {command:?}\n"),
+            &format!(
+                "\n[schedule.cmd]\nkind = \"command\"\nevery = \"1h\"\ncommand = {command:?}\n"
+            ),
         );
         let mut m = s.masond(&[], env);
         s.wait_daemon(&mut m);

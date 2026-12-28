@@ -61,15 +61,15 @@ pub use self::debts::*;
 pub use self::evidence::*;
 pub use self::full::*;
 pub use self::green::*;
-use self::judge::{base_ask, base_red, reason_names};
 pub use self::judge::*;
+use self::judge::{base_ask, base_red, reason_names};
 pub use self::kept::*;
 pub use self::ledger_group::*;
 pub use self::narrow::*;
-use self::prebuild::{built_here, compile_slot, Unbuilt};
+pub(crate) use self::once::run_once;
 pub use self::prebuild::Prebuilt;
 pub(crate) use self::prebuild::{build_first, forget_other_builds, note_built};
-pub(crate) use self::once::run_once;
+use self::prebuild::{built_here, compile_slot, Unbuilt};
 pub use self::run::*;
 
 /// The project of a landing batch's own run (`task` is `None`), for the drain's door (#1601).
@@ -189,8 +189,7 @@ type CutRuns = Arc<Mutex<std::collections::BTreeMap<String, CutRun>>>;
 
 /// Per suite, when its last rerun's command ended, its `ran on` text, and "same" or "other"
 /// against the run that showed the red (#3876).
-type RerunOn =
-    Arc<Mutex<std::collections::BTreeMap<String, (u64, String, Option<&'static str>)>>>;
+type RerunOn = Arc<Mutex<std::collections::BTreeMap<String, (u64, String, Option<&'static str>)>>>;
 
 /// What the caller holds of this machine for a run, so that `run_hosted_resuming` takes only
 /// what is not held already (s911, decision 0904; s943, decision 0936).
@@ -352,9 +351,10 @@ impl BatchCover {
             pool: self.pool.clone(),
             rerun: None,
             base: false,
-            compile_held: self.held.as_ref().is_some_and(|h| {
-                h.exclusive || h.amounts.contains_key(mason_scheduler::COMPILE)
-            }),
+            compile_held: self
+                .held
+                .as_ref()
+                .is_some_and(|h| h.exclusive || h.amounts.contains_key(mason_scheduler::COMPILE)),
             pin: None,
         }
     }
@@ -960,12 +960,7 @@ fn warned_reds(
 
 /// A red of `warn` group tests only: it passes, with the names said. No rerun, base run, ledger
 /// entry or fix task, and no green is recorded.
-fn warned_run(
-    suite: &Suite,
-    results: &Results,
-    names: &[String],
-    more: Vec<String>,
-) -> SuiteRun {
+fn warned_run(suite: &Suite, results: &Results, names: &[String], more: Vec<String>) -> SuiteRun {
     SuiteRun::Done {
         outcome: SuiteOutcome::Warned,
         results: Some(results.clone()),
@@ -1318,8 +1313,8 @@ fn run_suite_credited(
             true,
         );
         // The first time round after a restart: find what the earlier job started (#1074).
-        let recovered =
-            recovered.get_or_insert_with(|| recover_attempts(who, "u", &suite.name, &want, &|_| {}));
+        let recovered = recovered
+            .get_or_insert_with(|| recover_attempts(who, "u", &suite.name, &want, &|_| {}));
         let reattaching = recovered.attach.is_some();
         // Same tree, other command: the attempt is attached to under the command it ran.
         let run_cmd = recovered.old_cmd.take().unwrap_or(run_cmd);
@@ -1807,7 +1802,12 @@ fn run_suite_credited(
                         set_aside.join(", ")
                     )
                 });
-                warned_run(suite, &j.results, &names, quarantine_note.into_iter().collect())
+                warned_run(
+                    suite,
+                    &j.results,
+                    &names,
+                    quarantine_note.into_iter().collect(),
+                )
             }
             Verdict::Red {
                 failures,
@@ -1816,11 +1816,7 @@ fn run_suite_credited(
             } => {
                 // A run cut off whole is handled by its own rules; this is for one that ended
                 // by itself with a part of it lost (#3979).
-                let unexplained: &[String] = if run_finished(&ran) {
-                    unexplained
-                } else {
-                    &[]
-                };
+                let unexplained: &[String] = if run_finished(&ran) { unexplained } else { &[] };
                 // The network was not there: whatever "failed" says nothing about the change or
                 // the base, so nothing is rerun, excused, recorded as known red or filed. This
                 // holds when scripts are named failing (an exit-scripts run that could not
@@ -1972,9 +1968,7 @@ fn run_suite_credited(
                                     first_log.display()
                                 );
                                 let mut v = names;
-                                v.extend(
-                                    failures.iter().filter(|f| is_synthetic_case(f)).cloned(),
-                                );
+                                v.extend(failures.iter().filter(|f| is_synthetic_case(f)).cloned());
                                 v.extend(ledger_early.iter().cloned());
                                 Some(v)
                             } else {
@@ -2722,10 +2716,8 @@ fn run_suite_credited(
                         }
                         if !unexplained.is_empty() {
                             extra.push('\n');
-                            extra.push_str(&unfinished_note(
-                                unexplained,
-                                &j.results.not_finished(),
-                            ));
+                            extra
+                                .push_str(&unfinished_note(unexplained, &j.results.not_finished()));
                         }
                         extra.push('\n');
                         if let Some(n) = set_aside_note(&tests, &excused, &flaky, &quarantined) {
@@ -2881,7 +2873,11 @@ impl OverRun {
     }
 
     pub(crate) fn only_unfinished(&self) -> bool {
-        !self.failed.is_empty() && self.failed.iter().all(|n| self.unfinished_without_failure(n))
+        !self.failed.is_empty()
+            && self
+                .failed
+                .iter()
+                .all(|n| self.unfinished_without_failure(n))
     }
 }
 
@@ -2965,7 +2961,8 @@ mod in_place_tests {
 
     #[test]
     fn an_own_test_that_passed_in_place_is_still_rerun_own_reruns_times() {
-        let out = "test-shard: rerun in place: own: ok\ntest-shard: rerun in place: other: FAILED\n";
+        let out =
+            "test-shard: rerun in place: own: ok\ntest-shard: rerun in place: other: FAILED\n";
         let (r, _, called) = run(out, &["own", "other"]);
         assert_eq!(called, None);
         let Rerun::Ran(again) = r else { panic!("ran") };

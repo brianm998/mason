@@ -624,8 +624,9 @@ fn a_failure_before_upload_removes_the_tag_the_draft_and_the_bump() {
     rig.fake.script(Scenario::FailedBeforeUpload);
     rig.fake.set_failures(a_failed_compile());
     let token = ["gh", "p_", &"a1".repeat(20)].concat();
-    rig.fake
-        .set_job_log(Ok(&format!("compiling\nerror: no such module\ntoken {token}")));
+    rig.fake.set_job_log(Ok(&format!(
+        "compiling\nerror: no such module\ntoken {token}"
+    )));
     let fin = rig.runner.start(&rig.job()).unwrap();
     assert_eq!(fin.outcome, ReleaseOutcome::FailedBeforeUpload, "{fin:?}");
     assert_eq!(
@@ -642,7 +643,11 @@ fn a_failure_before_upload_removes_the_tag_the_draft_and_the_bump() {
     );
     assert!(rig.tags().is_empty() && rig.local_tags().is_empty());
     assert_eq!(rig.fake.deleted(), ["v3.0.4-1"]);
-    assert_eq!(rig.on_origin("VERSION"), "0.1.0", "the bump is reverted: {fin:?}");
+    assert_eq!(
+        rig.on_origin("VERSION"),
+        "0.1.0",
+        "the bump is reverted: {fin:?}"
+    );
     assert_eq!(rig.on_origin("BUILD"), "0");
     assert_eq!(
         gi(&rig.repo, &["rev-parse", "main"]),
@@ -1299,7 +1304,9 @@ fn a_rate_limited_draft_is_waited_for_then_the_build_goes_on() {
     assert_eq!(fin.outcome, ReleaseOutcome::Ready, "{fin:?}");
     assert_eq!(rig.fake.create_calls(), 3);
     let t = texts.lock().unwrap().clone();
-    let waits = t.iter().filter(|l| l.starts_with("waiting to create the draft"));
+    let waits = t
+        .iter()
+        .filter(|l| l.starts_with("waiting to create the draft"));
     assert_eq!(waits.count(), 1, "{t:?}");
 }
 
@@ -1530,7 +1537,8 @@ fn runnerless_jobs_are_rerun_and_the_build_goes_on_to_ready() {
     let texts = recording(&mut rig);
     rig.fake.script(Scenario::FailedAfterUpload);
     rig.fake.set_failures(failed_jobs(1, &RUNNERLESS));
-    rig.fake.script_attempt(Scenario::Ready, failed_jobs(2, &[]));
+    rig.fake
+        .script_attempt(Scenario::Ready, failed_jobs(2, &[]));
     // The old attempt is still shown for a few looks: its end is not taken for the new one.
     rig.fake.lag_reruns(3);
     let fin = rig.runner.start(&rig.job()).unwrap();
@@ -1575,7 +1583,8 @@ fn a_draft_job_that_failed_for_a_runnerless_job_is_rerun_with_it() {
     let texts = recording(&mut rig);
     rig.fake.script(Scenario::FailedAfterUpload);
     rig.fake.set_failures(failed_jobs(1, &E2E_AND_UPLOAD));
-    rig.fake.script_attempt(Scenario::Ready, failed_jobs(2, &[]));
+    rig.fake
+        .script_attempt(Scenario::Ready, failed_jobs(2, &[]));
     let fin = rig.runner.start(&rig.job()).unwrap();
     assert_eq!(fin.outcome, ReleaseOutcome::Ready, "{fin:?}");
     assert_eq!(rig.fake.reruns(), 1);
@@ -1643,7 +1652,12 @@ fn fails_through(rig: &Rig, sc: Scenario, jobs: &[(&str, Option<&str>)], last: u
 
 fn build_reason(rig: &Rig) -> String {
     let r = rig.records().pop().unwrap();
-    r.steps.iter().find(|s| s.name == "build").unwrap().reason.clone()
+    r.steps
+        .iter()
+        .find(|s| s.name == "build")
+        .unwrap()
+        .reason
+        .clone()
 }
 
 fn entries<'a>(r: &'a BuildRecord, step: &str) -> Vec<&'a str> {
@@ -1673,11 +1687,16 @@ fn runnerless_on_four_attempts_then_a_success_is_ready() {
     let mut rig = Rig::new();
     let times = rerun_times(&mut rig);
     fails_through(&rig, Scenario::FailedAfterUpload, &RUNNERLESS, 4);
-    rig.fake.script_attempt(Scenario::Ready, failed_jobs(5, &[]));
+    rig.fake
+        .script_attempt(Scenario::Ready, failed_jobs(5, &[]));
     let fin = rig.runner.start(&rig.job()).unwrap();
     assert_eq!(fin.outcome, ReleaseOutcome::Ready, "{fin:?}");
     assert_eq!(rig.fake.reruns(), 4);
-    assert_eq!(rig.fake.runs_started(), 5, "one run and four reruns of its failed jobs");
+    assert_eq!(
+        rig.fake.runs_started(),
+        5,
+        "one run and four reruns of its failed jobs"
+    );
     assert_eq!(*times.lock().unwrap(), [0, 5, 15, 35]);
 }
 
@@ -1686,7 +1705,8 @@ fn the_pauses_between_reruns_are_5_10_20_30_30_minutes() {
     let mut rig = Rig::new();
     let times = rerun_times(&mut rig);
     fails_through(&rig, Scenario::FailedAfterUpload, &RUNNERLESS, 6);
-    rig.fake.script_attempt(Scenario::Ready, failed_jobs(7, &[]));
+    rig.fake
+        .script_attempt(Scenario::Ready, failed_jobs(7, &[]));
     let fin = rig.runner.start(&rig.job()).unwrap();
     assert_eq!(fin.outcome, ReleaseOutcome::Ready, "{fin:?}");
     assert_eq!(*times.lock().unwrap(), [0, 5, 15, 35, 65, 95]);
@@ -1731,7 +1751,8 @@ fn a_window_of_zero_minutes_reruns_nothing() {
 fn while_it_waits_the_build_says_for_what_and_until_when() {
     let mut rig = Rig::new();
     fails_through(&rig, Scenario::FailedAfterUpload, &RUNNERLESS, 2);
-    rig.fake.script_attempt(Scenario::Ready, failed_jobs(3, &[]));
+    rig.fake
+        .script_attempt(Scenario::Ready, failed_jobs(3, &[]));
     let seen = Arc::new(Mutex::new(vec![]));
     let (said, store) = (seen.clone(), rig.store.clone());
     rig.runner.hook = Arc::new(move |p: &str| {
@@ -1794,7 +1815,8 @@ fn an_owner_retry_opens_a_new_window() {
     // The owner's rerun is attempt 4; no runner again, then one.
     rig.fake
         .script_attempt(Scenario::FailedAfterUpload, failed_jobs(4, &RUNNERLESS));
-    rig.fake.script_attempt(Scenario::Ready, failed_jobs(5, &[]));
+    rig.fake
+        .script_attempt(Scenario::Ready, failed_jobs(5, &[]));
     let fin = rig.runner.retry(&rig.job(), 1).unwrap();
     assert_eq!(fin.outcome, ReleaseOutcome::Ready, "{fin:?}");
     assert_eq!(*times.lock().unwrap(), [0, 5, 10], "asked at once again");
@@ -1901,13 +1923,17 @@ fn a_restart_during_a_pause_keeps_the_window_and_the_pause() {
     // rerun, and comes back two minutes in.
     rig.runner
         .ledger
-        .emit(marker("runner-wait-next", &format!("3 {}", START + 6 * MINUTE)))
+        .emit(marker(
+            "runner-wait-next",
+            &format!("3 {}", START + 6 * MINUTE),
+        ))
         .unwrap();
     rig.clock.store(START + 2 * MINUTE, Ordering::SeqCst);
     let times = rerun_times(&mut rig);
     rig.fake.script(Scenario::FailedAfterUpload);
     rig.fake.set_failures(failed_jobs(2, &RUNNERLESS));
-    rig.fake.script_attempt(Scenario::Ready, failed_jobs(3, &[]));
+    rig.fake
+        .script_attempt(Scenario::Ready, failed_jobs(3, &[]));
     let t = rig.train.clone();
     let out = rig.runner.resume(PROJECT, &resume_job(&t));
     let fin = out.into_iter().next().unwrap().unwrap();
@@ -1947,7 +1973,13 @@ fn an_owner_cancel_is_never_followed_by_a_rerun() {
         .start(&ReleaseRef {
             version: r.version.clone(),
             build: 1,
-            sha: r.runs.iter().find(|x| x.step == "bump").unwrap().run_id.clone(),
+            sha: r
+                .runs
+                .iter()
+                .find(|x| x.step == "bump")
+                .unwrap()
+                .run_id
+                .clone(),
             tag: r.tag.clone(),
         })
         .unwrap();
@@ -1973,7 +2005,8 @@ fn mapped_rig(workflow: &str, mapped: &str) -> Rig {
     rig
 }
 
-const WORKFLOW: &str = "jobs:\n  upload:\n    name: Upload installers\n    steps:\n      - name: Attach\n";
+const WORKFLOW: &str =
+    "jobs:\n  upload:\n    name: Upload installers\n    steps:\n      - name: Attach\n";
 
 #[test]
 fn a_draft_name_no_workflow_has_refuses_before_the_tag() {
@@ -1982,7 +2015,11 @@ fn a_draft_name_no_workflow_has_refuses_before_the_tag() {
     let fin = rig.runner.start(&rig.job()).unwrap();
     expect_before_upload(&rig, &fin, "releasable", "Publish Release (draft)");
     let reason = &fin.errors[0];
-    for want in ["`[release.steps]`", "projects/scratch.toml", "Upload installers"] {
+    for want in [
+        "`[release.steps]`",
+        "projects/scratch.toml",
+        "Upload installers",
+    ] {
         assert!(reason.contains(want), "{reason}");
     }
     assert_eq!(gi(&rig.origin, &["rev-parse", "main"]), head, "no bump");
@@ -2293,7 +2330,10 @@ fn a_build_still_going_past_the_limit_is_flagged_slow() {
     let found = look(&rig, &watch, &probe, at + 360 * MIN);
     assert_eq!(found.len(), 1, "{found:?}");
     assert!(!found[0].lost);
-    assert_eq!(found[0].line, "scratch 3.0.4 build 1 has been running for 6 h");
+    assert_eq!(
+        found[0].line,
+        "scratch 3.0.4 build 1 has been running for 6 h"
+    );
     assert_eq!(probe.follows.get(), 0);
 }
 

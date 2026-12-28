@@ -8,6 +8,7 @@ import androidx.compose.animation.fadeOut
 import androidx.compose.animation.shrinkVertically
 import androidx.compose.foundation.ExperimentalFoundationApi
 import androidx.compose.foundation.background
+import androidx.compose.foundation.border
 import androidx.compose.foundation.clickable
 import androidx.compose.foundation.gestures.Orientation
 import androidx.compose.foundation.gestures.draggable
@@ -31,6 +32,7 @@ import androidx.compose.runtime.remember
 import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
+import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.input.pointer.PointerIcon
 import androidx.compose.ui.input.pointer.pointerHoverIcon
 import androidx.compose.ui.layout.onGloballyPositioned
@@ -291,14 +293,29 @@ internal fun LandingTaskCard(model: MonitorModel, item: TaskLanding, size: TaskC
             Column(Modifier.padding(top = theme.spacingSmall), verticalArrangement = Arrangement.spacedBy(theme.spacingSmall)) {
                 if (extra.isNotEmpty()) Text(extra, style = theme.small(color = theme.muted), modifier = Modifier.testTag("landing:extras:${item.task}"))
                 // #2827: conflict badges and the difficult chip; the evidence is the badge's description.
-                chip?.let { Text(it, style = theme.small(FontWeight.SemiBold, theme.attention), modifier = Modifier.testTag("landing:difficult:${item.task}")) }
+                chip?.let {
+                    Text(it, style = theme.small(FontWeight.SemiBold, theme.attention),
+                        modifier = Modifier.testTag("landing:difficult:${item.task}").borderedLabel(theme.attention))
+                }
                 badges.forEach { b ->
                     Text(b.text, style = theme.small(FontWeight.SemiBold, theme.attention),
-                        modifier = Modifier.testTag("landing:conflict:${item.task}").semantics { contentDescription = b.detail })
+                        modifier = Modifier.testTag("landing:conflict:${item.task}").semantics { contentDescription = b.detail }
+                            .borderedLabel(theme.muted))
                 }
             }
         }),
     )
+}
+
+/**
+ * The border of a label or chip, as the Swift monitor draws it (#4278). The corner is a fixed size, about half
+ * a one-line small label, so a wrapped label keeps it; the padding holds the text clear of the line and the arc.
+ */
+@Composable
+private fun Modifier.borderedLabel(color: Color): Modifier {
+    val scale = LocalTheme.current.scale
+    return border(1.dp, color, RoundedCornerShape((8 * scale).dp))
+        .padding(horizontal = (6 * scale).dp, vertical = (2 * scale).dp)
 }
 
 /**
@@ -330,7 +347,10 @@ internal fun BadgeRows(model: MonitorModel, b: LandingCards.Badges, tag: String)
     Column(Modifier.testTag(tag), verticalArrangement = Arrangement.spacedBy(theme.spacingSmall)) {
         if (b.chips.isNotEmpty()) {
             Row(horizontalArrangement = Arrangement.spacedBy(theme.spacingSmall)) {
-                b.chips.forEach { Text(it, style = theme.small(FontWeight.SemiBold, theme.muted)) }
+                b.chips.forEach {
+                    Text(it, style = theme.small(FontWeight.SemiBold, theme.muted),
+                        modifier = Modifier.testTag("$tag:chip").borderedLabel(theme.muted))
+                }
             }
         }
         b.lines.forEach { LinkedText(model, it, theme.small(color = theme.muted)) }

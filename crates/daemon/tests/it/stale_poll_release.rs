@@ -16,7 +16,8 @@ fn testing() -> (Scratch, Arc<Daemon>, TaskId, tempfile::TempDir) {
     let gate = tempfile::tempdir().unwrap();
     let cmd = format!(
         "while [ ! -f {} ] && kill -0 {owner} 2>/dev/null; do sleep 0.05; done; test -f hello.txt",
-        gate.path().join("go").display(), owner = std::process::id()
+        gate.path().join("go").display(),
+        owner = std::process::id()
     );
     let s = Scratch::new(&cmd, happy_script());
     let d = s.start();
@@ -75,7 +76,10 @@ fn a_stale_github_run_is_released_and_its_step_redispatched_once() {
     wait_for("the step to run again", 60, || test_runs(&d, t) > before);
     let since = now.saturating_sub(d.cfg.auto_retry_window.as_millis() as u64);
     let said = d.store.auto_retry_reasons_since(t.0, since).unwrap();
-    assert_eq!(said, vec![mason_daemon::never_polled::STALE_REASON.to_string()]);
+    assert_eq!(
+        said,
+        vec![mason_daemon::never_polled::STALE_REASON.to_string()]
+    );
     // A second stale run in the same window is left alone.
     go_out(&d, t, &format!("t{}r2-u", t.0), t0);
     assert!(pass(&d, now + 1).is_empty());

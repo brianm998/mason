@@ -20,7 +20,10 @@ fn a_bad_project_file_at_start_is_a_refusal_and_marks_no_build_bad() {
     let rt = Runtimes::new(&s.data_dir);
     for sha in ["bbbb", "aaaa"] {
         std::fs::create_dir_all(rt.dir(sha)).unwrap();
-        let script = format!("#!/bin/sh\nexec '{}' \"$@\"\n", env!("CARGO_BIN_EXE_masond"));
+        let script = format!(
+            "#!/bin/sh\nexec '{}' \"$@\"\n",
+            env!("CARGO_BIN_EXE_masond")
+        );
         std::fs::write(rt.masond(sha), script).unwrap();
         std::fs::set_permissions(rt.masond(sha), std::fs::Permissions::from_mode(0o755)).unwrap();
         std::fs::write(rt.dir(sha).join("READY"), "").unwrap();
@@ -44,10 +47,7 @@ fn a_bad_project_file_at_start_is_a_refusal_and_marks_no_build_bad() {
     assert_eq!(rt.current().as_deref(), Some("aaaa"));
     let named = file.display().to_string();
     let alert = rt.alert().expect("the owner is told");
-    assert!(
-        alert.contains(&named) && alert.contains("line "),
-        "{alert}"
-    );
+    assert!(alert.contains(&named) && alert.contains("line "), "{alert}");
     let o = s.mason(&["status"]);
     let said = String::from_utf8_lossy(&o.stderr);
     assert!(!o.status.success() && said.contains(&named), "{said}");
