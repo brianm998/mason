@@ -25,7 +25,10 @@ fn verify(store: &Store, tree: &str, id: &str, red: &[&str]) -> (Vec<String>, Ve
         None,
         "cargo test",
         Duration::from_secs(60),
-        &[(SKIP_TESTS_ENV.to_string(), skip_env_value("github", &credited))],
+        &[(
+            SKIP_TESTS_ENV.to_string(),
+            skip_env_value("github", &credited),
+        )],
         "ubuntu-latest",
         "",
     );
@@ -45,8 +48,12 @@ fn verify(store: &Store, tree: &str, id: &str, red: &[&str]) -> (Vec<String>, Ve
         .collect();
     let (failed, passed): (Vec<String>, Vec<String>) =
         ran.into_iter().partition(|n| red.contains(&n.as_str()));
-    store.put_test_greens("p", "def", tree, "github", &passed, 1, 1_000).unwrap();
-    store.put_test_reds("p", "def", tree, &failed, 1_000).unwrap();
+    store
+        .put_test_greens("p", "def", tree, "github", &passed, 1, 1_000)
+        .unwrap();
+    store
+        .put_test_reds("p", "def", tree, &failed, 1_000)
+        .unwrap();
     (skip, [passed, failed].concat())
 }
 
@@ -64,7 +71,11 @@ fn the_rerun_of_a_red_batch_skips_the_first_runs_passes_minus_its_failures() {
         .map(|n| n.to_string())
         .collect();
     assert_eq!(skip2.into_iter().collect::<BTreeSet<_>>(), expected);
-    assert_eq!(ran2, vec!["b::four".to_string()], "only the failed test runs again");
+    assert_eq!(
+        ran2,
+        vec!["b::four".to_string()],
+        "only the failed test runs again"
+    );
     // A rung on another tree credits nothing.
     let (skip3, ran3) = verify(&store, "fix-tree", "b1-fix", &[]);
     assert!(skip3.is_empty());

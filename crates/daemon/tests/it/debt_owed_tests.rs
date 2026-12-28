@@ -97,7 +97,14 @@ fn branch_with_change(d: &Arc<Daemon>, t: TaskId) -> String {
     let dir_s = dir.to_string_lossy().to_string();
     git::run(
         &p.path,
-        &["worktree", "add", "-b", &p.branch(t.0), &dir_s, &p.base_ref()],
+        &[
+            "worktree",
+            "add",
+            "-b",
+            &p.branch(t.0),
+            &dir_s,
+            &p.base_ref(),
+        ],
     )
     .unwrap();
     std::fs::create_dir_all(dir.join("tests")).unwrap();
@@ -111,10 +118,21 @@ fn branch_with_change(d: &Arc<Daemon>, t: TaskId) -> String {
     git::run(&dir, &["add", "-A"]).unwrap();
     git::run(
         &dir,
-        &["-c", "user.name=t", "-c", "user.email=t@t", "commit", "-qm", "change"],
+        &[
+            "-c",
+            "user.name=t",
+            "-c",
+            "user.email=t@t",
+            "commit",
+            "-qm",
+            "change",
+        ],
     )
     .unwrap();
-    let head = git::run(&dir, &["rev-parse", "HEAD"]).unwrap().trim().to_string();
+    let head = git::run(&dir, &["rev-parse", "HEAD"])
+        .unwrap()
+        .trim()
+        .to_string();
     git::run(&p.path, &["worktree", "remove", "--force", &dir_s]).unwrap();
     head
 }
@@ -159,7 +177,10 @@ fn a_repay_task_lists_the_owed_tests_as_its_acceptance_criteria() {
     assert!(body.contains("Acceptance criteria"), "{body}");
     assert!(body.contains("suite `checks` is green"), "{body}");
     assert!(body.contains("exit script `s9999` passes"), "{body}");
-    assert!(body.contains("test `owed_one::it_is_owed` passes"), "{body}");
+    assert!(
+        body.contains("test `owed_one::it_is_owed` passes"),
+        "{body}"
+    );
     assert!(body.contains(&row(&d, id).head), "{body}");
 }
 
@@ -173,6 +194,9 @@ fn an_old_debt_without_a_list_owes_its_scope() {
     let r = row(&d, id);
     assert_eq!((r.owed.as_str(), r.head.as_str()), ("", ""));
     let body = mason_daemon::repay::body_for(&r, &["checks".into()], "main");
-    assert!(body.contains("suite `checks` are green on a commit of main"), "{body}");
+    assert!(
+        body.contains("suite `checks` are green on a commit of main"),
+        "{body}"
+    );
     assert!(!body.contains("passes"), "{body}");
 }

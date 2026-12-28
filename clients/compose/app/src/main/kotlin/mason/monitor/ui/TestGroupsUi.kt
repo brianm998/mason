@@ -50,6 +50,7 @@ internal fun TestGroupsBody(model: MonitorModel, snapshot: SettingsSnapshot) {
     } else {
         draft.rows.forEach { row -> key(row.id) { GroupCard(model, row, draft, saved, canEdit) } }
         Note(TestGroups.NIGHTLY_REASON)
+        Note(draft.landingText)
         if (saved.groups.isNotEmpty()) {
             if (dirty) Note(TestGroups.COUNTS)
             Text(saved.unmeasuredText, style = theme.body(color = theme.muted), modifier = Modifier.testTag("settings:test-groups:unmeasured"))
@@ -128,6 +129,7 @@ private fun GroupCard(model: MonitorModel, row: TestGroupsDraft.Row, draft: Test
         FlowRow(horizontalArrangement = Arrangement.spacedBy(theme.spacing)) {
             Choice("Develop", row.develop, canEdit, "settings:test-groups:$id:develop") { v -> change { it.copy(develop = v) } }
             Choice("Testing", row.testing, canEdit, "settings:test-groups:$id:testing") { v -> change { it.copy(testing = v) } }
+            Choice("Landing", row.landing, canEdit, "settings:test-groups:$id:landing") { v -> change { it.copy(landing = v) } }
             Choice("Nightly", true, false, "settings:test-groups:$id:nightly") {}
         }
         Text("A failing test", style = theme.body())

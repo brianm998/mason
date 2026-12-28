@@ -380,6 +380,9 @@ pub struct Facts {
     /// Urgent tasks holding a GitHub runner pool unit: (task, ms since the run went out). A full
     /// pool behind them that still moves is saturation, not a fault (s2310).
     pub pool_urgent: Vec<(u64, u64)>,
+    /// Holders of `compile` or `test-suite` units that are no task's, such as a person's
+    /// `mason run`, named on `overloaded:slots`.
+    pub slot_holders: Vec<SlotHolder>,
     pub load_pct: Option<u32>,
     /// `load_pct` is the sampler's assumed-busy fallback, not a measurement.
     pub load_assumed: bool,
@@ -416,6 +419,17 @@ pub struct Facts {
     pub off_bundle: Option<String>,
     /// Processes in uninterruptible wait (see [`parse_ps`]), for the stalled-compile finding.
     pub procs: Vec<ProcFact>,
+}
+
+/// A holder of local slots that is no task's ([`Facts::slot_holders`]).
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct SlotHolder {
+    pub label: String,
+    /// 0 when it gave none.
+    pub pid: u32,
+    pub held_ms: u64,
+    /// Resource and units held.
+    pub units: Vec<(String, u32)>,
 }
 
 /// One process from `ps -axo pid=,stat=,etime=,time=,command=`.
@@ -534,14 +548,15 @@ fn list(ids: &[u64]) -> String {
 }
 
 /// Facts to findings, sorted by key. Healthy facts give none.
-/// Starts that were not a planned takeover. `events` are the `start`, `planned` and `cancelled`
-/// health rows in order; a `start` right after `planned` is the successor of a takeover.
+/// Starts that nobody asked for. `events` are the `start`, `planned`, `stopped` and `cancelled`
+/// health rows in order; a `start` right after `planned` is the successor of a takeover, and one
+/// right after `stopped` follows a daemon that was told to stop.
 pub fn unplanned_starts(events: &[&str]) -> u32 {
     let mut planned = false;
     let mut n = 0;
     for e in events {
         match *e {
-            "planned" => planned = true,
+            "planned" | "stopped" => planned = true,
             "cancelled" => planned = false,
             "start" => {
                 if planned {
@@ -1032,6 +1047,19 @@ pub fn judge(x: &Facts, l: &Limits) -> Vec<Finding> {
                 )
             }));
         }
+        evidence.extend(x.slot_holders.iter().map(|h| {
+            let units: Vec<String> = h.units.iter().map(|(r, n)| format!("{r}={n}")).collect();
+            let pid = match h.pid {
+                0 => "unknown".to_string(),
+                p => p.to_string(),
+            };
+            format!(
+                "not a task's: {} (pid {pid}) holds {} for {} min",
+                h.label,
+                units.join(", "),
+                mins(h.held_ms)
+            )
+        }));
         let saturated = saturated_pool(x, l, &slow);
         let (severity, summary) = if saturated {
             (
@@ -2249,6 +2277,21 @@ mod tests {
     }
 
     #[test]
+    fn overloaded_slots_names_the_holders_that_are_no_task_s() {
+        let mut x = pool_facts(36 * MIN, 60 * MIN, MIN, &[]);
+        x.slot_holders = vec![SlotHolder {
+            label: "interactive `cargo test`".into(),
+            pid: 4321,
+            held_ms: 100 * MIN,
+            units: vec![("compile".into(), 2), ("test-suite".into(), 1)],
+        }];
+        let s = slots(&judge(&x, &l()));
+        assert!(s.evidence.iter().any(|e| e
+            == "not a task's: interactive `cargo test` (pid 4321) holds compile=2, test-suite=1 \
+                for 100 min"));
+    }
+
+    #[test]
     fn a_full_pool_draining_behind_an_urgent_task_is_a_note() {
         let x = pool_facts(36 * MIN, 60 * MIN, MIN, &[(2282, 3 * MIN)]);
         let v = judge(&x, &l());
@@ -2927,6 +2970,13 @@ mod tests {
             keys(&judge(&x, &l())),
             ["daemon:late-loop", "daemon:restarts"]
         );
+    }
+
+    #[test]
+    fn a_start_after_a_clean_stop_is_not_unplanned() {
+        assert_eq!(unplanned_starts(&["stopped", "start"]), 0);
+        // One stop excuses one start: a crash after it still counts.
+        assert_eq!(unplanned_starts(&["stopped", "start", "start"]), 1);
     }
 
     #[test]

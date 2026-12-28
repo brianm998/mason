@@ -954,7 +954,10 @@ pub fn finished_shards(output: &str) -> Vec<u32> {
             let rest = l.trim_end().strip_prefix("mason-share: shard ")?;
             let mut w = rest.split_whitespace();
             let n = w.next()?.parse::<u32>().ok()?;
-            let code = (w.next()? == "end").then(|| w.next())??.parse::<i32>().ok()?;
+            let code = (w.next()? == "end")
+                .then(|| w.next())??
+                .parse::<i32>()
+                .ok()?;
             (code < 128).then_some(n)
         })
         .collect()
@@ -1007,7 +1010,10 @@ pub fn run_node_alone(
 ) -> Result<SplitRun, Fail> {
     let mut run = run_node_share(jobs, width, total, shard_command, budget, exec)?;
     let mut runs: Vec<HostRun> = vec![];
-    let mut shards: Vec<u32> = jobs.iter().filter_map(|j| j.only.first().copied()).collect();
+    let mut shards: Vec<u32> = jobs
+        .iter()
+        .filter_map(|j| j.only.first().copied())
+        .collect();
     loop {
         let back = std::mem::take(&mut run.unstarted);
         let f = match run.outcome {
@@ -1099,7 +1105,8 @@ pub fn parts_of(output: &str) -> Vec<Part> {
         let t = line.trim_end();
         if let Some(rest) = t.strip_prefix("mason-share: shard ") {
             let mut w = rest.split_whitespace();
-            if let (Some(n), Some(what)) = (w.next().and_then(|n| n.parse::<u32>().ok()), w.next()) {
+            if let (Some(n), Some(what)) = (w.next().and_then(|n| n.parse::<u32>().ok()), w.next())
+            {
                 match what {
                     "begin" => {
                         parts.push(Part {

@@ -87,7 +87,10 @@ fn an_outside_push_runs_the_post_land_suites_for_its_range() {
     let ran = pass_at(&w.d, T0 + 1 + GRACE_MS);
     assert_eq!(ran.len(), 1, "{ran:?}");
     assert_eq!(ran[0].project, "scratch");
-    assert!(ran[0].suites.contains(&"integration".to_string()), "{ran:?}");
+    assert!(
+        ran[0].suites.contains(&"integration".to_string()),
+        "{ran:?}"
+    );
     assert!(ran[0].green, "{ran:?}");
     assert!(ran[0].fixes.is_empty());
     // The tip was judged: another pass runs nothing.
@@ -108,14 +111,13 @@ fn its_reds_enter_the_ledger_with_one_fix_task_per_signature() {
     // Three tests, two error signatures: two tasks, not three.
     assert_eq!(ran[0].fixes.len(), 2, "{ran:?}");
     assert_eq!(fix_titles(&w).len(), 2, "{:?}", fix_titles(&w));
-    let rows: Vec<_> = w
-        .d
-        .store
-        .ledger()
-        .unwrap()
-        .into_iter()
-        .filter(|r| r.suite == "integration" && r.source == "base")
-        .collect();
+    let rows: Vec<_> =
+        w.d.store
+            .ledger()
+            .unwrap()
+            .into_iter()
+            .filter(|r| r.suite == "integration" && r.source == "base")
+            .collect();
     assert_eq!(rows.len(), 3, "{rows:?}");
     assert!(rows.iter().all(|r| r.fix_task.is_some()), "{rows:?}");
     let fix_of = |t: &str| rows.iter().find(|r| r.test == t).unwrap().fix_task;

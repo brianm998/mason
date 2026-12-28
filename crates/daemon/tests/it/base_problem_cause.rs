@@ -31,7 +31,13 @@ struct Host {
 
 impl Source for Host {
     fn runs(&self, _branch: &str) -> Result<Vec<ActionsRun>, String> {
-        Ok(self.runs.lock().unwrap().iter().map(|r| r.0.clone()).collect())
+        Ok(self
+            .runs
+            .lock()
+            .unwrap()
+            .iter()
+            .map(|r| r.0.clone())
+            .collect())
     }
     fn jobs(&self, run: u64) -> Result<Vec<ActionsJob>, String> {
         let runs = self.runs.lock().unwrap();
@@ -59,7 +65,12 @@ impl Source for Host {
                 workflow: a.workflow.clone(),
                 path: String::new(),
                 event: a.event.clone(),
-                status: if a.conclusion.is_some() { "completed" } else { "in_progress" }.into(),
+                status: if a.conclusion.is_some() {
+                    "completed"
+                } else {
+                    "in_progress"
+                }
+                .into(),
                 conclusion: a.conclusion.clone(),
                 url: a.url.clone(),
                 id: a.id.to_string(),
@@ -89,7 +100,11 @@ fn rig(turn: Value) -> R {
     let mut script = happy_script();
     script["steps"]["diagnose"] = json!([turn]);
     let s = Scratch::new("test -f hello.txt", script);
-    s.write_project("scratch", "test -f hello.txt", &format!("diagnose = false\n{CI}"));
+    s.write_project(
+        "scratch",
+        "test -f hello.txt",
+        &format!("diagnose = false\n{CI}"),
+    );
     let d = s.start_with(|c| c.owner_names = vec!["brian".into()]);
     let host = Arc::new(Host::default());
     diagcause::set_source(&d, host.clone());
@@ -118,7 +133,10 @@ fn fix_card() -> Value {
 impl R {
     /// A new commit on the base, pushed.
     fn commit(&self, message: &str) -> String {
-        sh(&self.s.repo, &["commit", "-q", "--allow-empty", "-m", message]);
+        sh(
+            &self.s.repo,
+            &["commit", "-q", "--allow-empty", "-m", message],
+        );
         sh(&self.s.repo, &["push", "-q", "origin", "HEAD:main"]);
         sh(&self.s.repo, &["rev-parse", "HEAD"]).trim().to_string()
     }
@@ -138,7 +156,10 @@ impl R {
                 conclusion: conclusion.map(String::from),
                 event: event.into(),
             };
-            let jobs = jobs.iter().map(|(n, c)| (n.to_string(), c.to_string())).collect();
+            let jobs = jobs
+                .iter()
+                .map(|(n, c)| (n.to_string(), c.to_string()))
+                .collect();
             runs.push((run, jobs));
         }
         let rules = Rules {
@@ -162,7 +183,12 @@ impl R {
     }
 
     fn green(&self, sha: &str) {
-        self.run(sha, "push", Some("success"), &[("test", "success"), ("lint", "success")]);
+        self.run(
+            sha,
+            "push",
+            Some("success"),
+            &[("test", "success"), ("lint", "success")],
+        );
     }
 
     fn red(&self, sha: &str, jobs: &[(&str, &str)]) {
@@ -185,7 +211,14 @@ impl R {
             "options": [{"label": "Land", "recommended": true, "action": "land_now"}]});
         self.d
             .store
-            .add_diagnosis(0, "problem", &a.to_string(), "pending", mason_daemon::daemon::now_ms(), 0)
+            .add_diagnosis(
+                0,
+                "problem",
+                &a.to_string(),
+                "pending",
+                mason_daemon::daemon::now_ms(),
+                0,
+            )
             .unwrap()
     }
 
@@ -233,7 +266,11 @@ fn a_landing_while_a_full_run_is_red_keeps_the_problem() {
     assert_eq!(r.key(), key);
     diagproblem::pass(&r.d);
     let (status, args) = r.row(old);
-    assert_eq!((status.as_str(), args["key"].as_str()), ("pending", Some(key.as_str())), "{args}");
+    assert_eq!(
+        (status.as_str(), args["key"].as_str()),
+        ("pending", Some(key.as_str())),
+        "{args}"
+    );
 }
 
 #[test]
@@ -254,8 +291,14 @@ fn a_landing_while_a_push_job_stays_red_keeps_the_problem() {
     r.red(&c, &[("test", "failure"), ("lint", "failure")]);
     assert_eq!(r.key(), key, "a job added to a known red");
     let facts = diagproblem::gather(&r.d, &key, Some(&*r.host));
-    assert!(facts.contains(&format!("jobs ci/test, red since {b}")), "{facts}");
-    assert!(facts.contains(&format!("newest push run ({c}) is red")), "{facts}");
+    assert!(
+        facts.contains(&format!("jobs ci/test, red since {b}")),
+        "{facts}"
+    );
+    assert!(
+        facts.contains(&format!("newest push run ({c}) is red")),
+        "{facts}"
+    );
     // The last job of the first red is green: what is left is another problem.
     let e = r.commit("e");
     r.red(&e, &[("test", "success"), ("lint", "failure")]);
@@ -310,7 +353,10 @@ fn a_fix_that_did_not_help_gets_another_diagnosis_up_to_three() {
     for n in 1..=diagproblem::PER_KEY {
         let id = r.diagnose(&key, "applied");
         let fix = r.row(id).1["fixed"][0].as_u64().expect("a fix task");
-        assert!(r.refused(&key).contains("diagnosed already"), "the fix is open");
+        assert!(
+            r.refused(&key).contains("diagnosed already"),
+            "the fix is open"
+        );
         r.d.emit(EventKind::Canceled {
             task: TaskId(fix),
             delete_branch: false,
@@ -323,7 +369,10 @@ fn a_fix_that_did_not_help_gets_another_diagnosis_up_to_three() {
         assert_eq!(r.key(), key);
         let facts = diagproblem::gather(&r.d, &key, Some(&*r.host));
         assert!(facts.contains("Earlier diagnoses"), "{facts}");
-        assert!(facts.contains(&format!("fix #{fix} (canceled)")), "{n}: {facts}");
+        assert!(
+            facts.contains(&format!("fix #{fix} (canceled)")),
+            "{n}: {facts}"
+        );
     }
     assert_eq!(r.refused(&key), diagproblem::SPENT);
     let line = r.problem().unwrap().line;

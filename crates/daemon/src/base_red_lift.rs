@@ -292,11 +292,7 @@ fn contains(repo: &std::path::Path, of: &str, c: &str) -> Result<bool, String> {
 /// `asked` if it contains `red`, else the base branch's tip as last fetched if that does.
 /// A `red` that is not in the repository, or that the branch went on without (its history was
 /// rewritten), is on no later base: the tip answers for it. `Err`: no commit to retest yet.
-fn retest_base(
-    p: &crate::config::ProjectCfg,
-    red: &str,
-    asked: &str,
-) -> Result<String, String> {
+fn retest_base(p: &crate::config::ProjectCfg, red: &str, asked: &str) -> Result<String, String> {
     use mason_landing::git;
     let repo = &p.path;
     let known = match git::rev_parse(repo, red) {
@@ -538,18 +534,16 @@ fn judge(
 /// A retest that was refused or could not run says nothing of the base.
 fn log_not_run(d: &Daemon, pid: ProjectId, base: &str, why: &str) {
     let project = d.project(pid).map_or("", |p| p.id.as_str());
-    tracing::info!(project, "base-red lift on {base}: not run, admissions stay held: {why}");
+    tracing::info!(
+        project,
+        "base-red lift on {base}: not run, admissions stay held: {why}"
+    );
 }
 
 /// The hold's or freeze's fix task will not land anything: run every frozen suite once on
 /// `base`, whatever CI says and even where the base branch has not moved, and lift when they are
 /// green. False: `base` was refused, so the fix task has not been answered.
-fn lift_without_fix(
-    d: &Arc<Daemon>,
-    pid: ProjectId,
-    base: &str,
-    probe: &dyn SuiteProbe,
-) -> bool {
+fn lift_without_fix(d: &Arc<Daemon>, pid: ProjectId, base: &str, probe: &dyn SuiteProbe) -> bool {
     let Some((reason, _, held)) = frozen_or_held(d, pid) else {
         return true;
     };
@@ -653,7 +647,14 @@ impl WorktreeProbe {
         let key = (base, self.reason.as_str());
         {
             let mut seen = probed();
-            if !take_base(&mut seen, &d.cfg.data_dir, self.pid, key, self.again, now_ms()) {
+            if !take_base(
+                &mut seen,
+                &d.cfg.data_dir,
+                self.pid,
+                key,
+                self.again,
+                now_ms(),
+            ) {
                 return Err("this base commit was run already for this hold".into());
             }
         }
@@ -737,7 +738,8 @@ impl WorktreeProbe {
         }
         // The named scripts' copy keeps its suffix, so its name is not this run's own: a green
         // another re-run of a few tests left under it, on this tree, would answer for them.
-        if let Ok(tree) = mason_landing::git::run(&p.path, &["rev-parse", &format!("{base}^{{tree}}")])
+        if let Ok(tree) =
+            mason_landing::git::run(&p.path, &["rev-parse", &format!("{base}^{{tree}}")])
         {
             for (ran_as, _, _) in asked.iter().filter(|a| a.0.ends_with("~ledger")) {
                 let _ = d.store.forget_suite_green(0, tree.trim(), ran_as);
@@ -747,28 +749,29 @@ impl WorktreeProbe {
             .cfg
             .task_dir(0)
             .parent()
-            .map_or_else(|| std::path::PathBuf::from("."), std::path::Path::to_path_buf)
+            .map_or_else(
+                || std::path::PathBuf::from("."),
+                std::path::Path::to_path_buf,
+            )
             .join("batches");
         // An id of its own: under one used before, a run takes the earlier one's answer instead
         // of running (the recovery of a run a restart cut off), so nothing would be run again.
         let id = format!("redbase-lift-p{}-{nonce}", self.pid.0);
         let r = match crate::jobs::setup_own_checkout(&def, &wt) {
-            Ok(()) => Some(crate::suites::run_over(
-                d,
-                &p,
-                &run_def,
-                &run,
-                &wt,
-                base,
-                &log_dir,
-                &id,
-                None,
-                false,
-                &crate::suites::Members::default(),
-                false,
-                &crate::suites::BatchCover::default(),
-                None,
-            )),
+            Ok(()) => {
+                let members = crate::suites::Members::default();
+                let cover = crate::suites::BatchCover {
+                    builds: crate::suites::build_first(
+                        d, &p, &run_def, &run, &wt, base, &log_dir, &id, &members, None, false,
+                        None,
+                    ),
+                    ..Default::default()
+                };
+                Some(crate::suites::run_over(
+                    d, &p, &run_def, &run, &wt, base, &log_dir, &id, None, false, &members, false,
+                    &cover, None,
+                ))
+            }
             Err(e) => {
                 tracing::warn!("base-red lift: checkout not set up: {e}");
                 None
@@ -1234,9 +1237,8 @@ mod tests {
     fn a_base_is_run_once_for_each_hold_and_not_again_after_a_newer_one() {
         let mut seen = vec![];
         let (d, p) = (Path::new("/d"), ProjectId(1));
-        let mut take = |d, base: &str, reason, again| {
-            take_base(&mut seen, d, p, (base, reason), again, 10)
-        };
+        let mut take =
+            |d, base: &str, reason, again| take_base(&mut seen, d, p, (base, reason), again, 10);
         assert!(take(d, "a", "hold", false));
         assert!(take(d, "b", "hold", false));
         assert!(!take(d, "a", "hold", false));

@@ -1261,6 +1261,38 @@ fn wait_while_paused(c: &Ctx) -> Result<(), ()> {
     Ok(())
 }
 
+/// Hold a landing step while the owner holds its task from landing (task 4179). The task holds
+/// no slot or lease and is not in the queue. `Err` means the task went away meanwhile.
+fn wait_while_held(c: &Ctx) -> Result<(), ()> {
+    let mut waited = false;
+    while let Some(h) = crate::landing_hold::of(&c.d, c.task) {
+        // Out of the queue, and its queue wait ended, before the hold is shown.
+        crate::landing::take(&c.d, c.project_id, c.task);
+        let on = h.text();
+        let shown =
+            c.d.world()
+                .ok()
+                .is_some_and(|w| w.waits.get(&c.task).is_some_and(|x| x.on == on));
+        if !shown
+            && !c.emit(EventKind::WaitStarted {
+                task: c.task,
+                on,
+                class: Some(crate::landing_hold::CLASS.into()),
+            })
+        {
+            return Err(());
+        }
+        waited = true;
+        if c.d.wait_for_shutdown(Duration::from_millis(200)) || !still_open(c) {
+            return Err(());
+        }
+    }
+    if waited {
+        c.emit(EventKind::WaitEnded { task: c.task });
+    }
+    Ok(())
+}
+
 /// Hold an agent step back while an owner session about the task has a turn in flight (s364).
 /// The wait is shown on the task; an open session that is idle holds nothing. `Err` means the
 /// task went away meanwhile.
@@ -2166,7 +2198,8 @@ pub(crate) fn wait_out_environment<T>(
 /// Whether an error of [`wait_out_environment`] says the wait was cut short or ran out (the
 /// environment never answered), not that the step itself failed.
 pub(crate) fn environment_wait_ended(why: &str) -> bool {
-    why.ends_with(": the step was superseded while waiting") || why.contains(": still failing after ")
+    why.ends_with(": the step was superseded while waiting")
+        || why.contains(": still failing after ")
 }
 
 /// How often a queued check looks for a fix that reached the base.
@@ -2384,7 +2417,12 @@ fn put_back(def: &Definition, wt: &Path, head: &str, branch: Option<&str>) {
         steps.join("`, `"),
         wt.display(),
         commits.trim().replace('\n', "; "),
-        files.iter().take(10).copied().collect::<Vec<_>>().join("; "),
+        files
+            .iter()
+            .take(10)
+            .copied()
+            .collect::<Vec<_>>()
+            .join("; "),
     );
     // A setup that switched branches is switched back first, so the reset moves no other one.
     let back = if git::run(wt, &["symbolic-ref", "-q", "HEAD"])
@@ -3064,10 +3102,7 @@ struct BundleState {
     tried: bool,
     got: std::collections::BTreeMap<
         String,
-        (
-            String,
-            Result<crate::hostedcheck::CheckOutcome, String>,
-        ),
+        (String, Result<crate::hostedcheck::CheckOutcome, String>),
     >,
 }
 
@@ -3694,7 +3729,8 @@ impl TestChecks {
                 .collect()
         };
         let lint_n = lint_pos.iter().flatten().count();
-        let bundle_state: std::sync::Mutex<BundleState> = std::sync::Mutex::new(BundleState::default());
+        let bundle_state: std::sync::Mutex<BundleState> =
+            std::sync::Mutex::new(BundleState::default());
         // One pass over the suites a part owns: all of them, or the cargo side or the exit side
         // when `run_check` runs the two at the same time (#1609).
         let part = |which: Which,
@@ -4541,8 +4577,10 @@ impl TestChecks {
                     let mut st = bundle_state.lock().unwrap_or_else(|e| e.into_inner());
                     if !st.tried {
                         st.tried = true;
-                        let mut members: Vec<(crate::checkbundle::QuickCheck, mason_testing::Suite)> =
-                            vec![];
+                        let mut members: Vec<(
+                            crate::checkbundle::QuickCheck,
+                            mason_testing::Suite,
+                        )> = vec![];
                         for (j, s2) in sels.iter().enumerate() {
                             if lint_pos.get(j).copied().flatten().is_none() {
                                 continue;
@@ -4597,7 +4635,11 @@ impl TestChecks {
                             };
                             let bspec = make();
                             {
-                                let live = if self.slots.beside { "alt-bundle" } else { "bundle" };
+                                let live = if self.slots.beside {
+                                    "alt-bundle"
+                                } else {
+                                    "bundle"
+                                };
                                 let ids = crate::hostedcheck::cancel_superseded(
                                     &self.slots.d,
                                     self.task,
@@ -4625,7 +4667,11 @@ impl TestChecks {
                                     ..PartOut::default()
                                 };
                             };
-                            let bspec = if self.merges() == merges { bspec } else { make() };
+                            let bspec = if self.merges() == merges {
+                                bspec
+                            } else {
+                                make()
+                            };
                             self.phase(mason_core::checks::CheckPhase::Running);
                             let pr = self.check_progress(
                                 &format!(
@@ -4652,7 +4698,9 @@ impl TestChecks {
                             drop(grant);
                             self.calls
                                 .add_used("bundle", began.elapsed().as_millis() as u64);
-                            for (member, r) in crate::checkbundle::member_outcomes(&b, &self.log_dir, &res) {
+                            for (member, r) in
+                                crate::checkbundle::member_outcomes(&b, &self.log_dir, &res)
+                            {
                                 if let Some(c) = b.checks.iter().find(|c| c.suite == member) {
                                     st.got.insert(member, (c.cmd.clone(), r));
                                 }
@@ -4696,8 +4744,12 @@ impl TestChecks {
                     self.phase(mason_core::checks::CheckPhase::Waiting);
                     let merges = self.merges();
                     let swapped = self.queued(|| {
-                        self.slots
-                            .swap_for(want, &rspec.id_prefix, &uses, self.estimate(&name, "run"))
+                        self.slots.swap_for(
+                            want,
+                            &rspec.id_prefix,
+                            &uses,
+                            self.estimate(&name, "run"),
+                        )
                     });
                     let Ok(lease) = swapped else {
                         return PartOut {
@@ -4723,7 +4775,8 @@ impl TestChecks {
                     self.phase(mason_core::checks::CheckPhase::Running);
                     let usual = self.estimate(&name, "run").unwrap_or(0);
                     self.edit_check(|c, _| c.usual_ms = usual);
-                    let pr = self.check_progress(&format!("check {name}"), Some(suite.clone()), gen);
+                    let pr =
+                        self.check_progress(&format!("check {name}"), Some(suite.clone()), gen);
                     let grant = grant_of(lease);
                     let res = self.remote_credited(&rspec, || {
                         crate::hostedcheck::run_with(&self.slots.d, &rspec, pr.as_ref(), &grant)
@@ -4866,9 +4919,12 @@ impl TestChecks {
                 // tree (decision 2890). A local run, a diagnostic one and one that did not finish
                 // record nothing.
                 if let (false, Ok(o)) = (diag, &res) {
-                    if o.stopped.is_none() && o.reused.is_none() && o.phase.as_deref() != Some("build")
+                    if o.stopped.is_none()
+                        && o.reused.is_none()
+                        && o.phase.as_deref() != Some("build")
                     {
-                        let host = if crate::hostedcheck::pool_units(&self.slots.d, &rspec).is_some()
+                        let host = if crate::hostedcheck::pool_units(&self.slots.d, &rspec)
+                            .is_some()
                         {
                             crate::placetimes::GITHUB
                         } else if crate::hostedcheck::node_units(&self.slots.d, &rspec).is_some() {
@@ -7094,7 +7150,8 @@ fn change_validator(
                                     );
                                 }
                                 crate::trustreview::Judged::Refused(text) => {
-                                    let _ = std::fs::write(w.note_file.with_extension("review"), &text);
+                                    let _ =
+                                        std::fs::write(w.note_file.with_extension("review"), &text);
                                     objection = Some(text);
                                 }
                                 crate::trustreview::Judged::Unavailable(_) => {}
@@ -7281,7 +7338,11 @@ struct WeakeningCheck {
 /// Asked with the submitted change, its findings and the head: the reviewer's verdict. On an
 /// approval it has already recorded the waiver.
 type WeakReview = Arc<
-    dyn Fn(&crate::selfguard::Change, &[crate::protect::Finding], &str) -> crate::trustreview::Judged
+    dyn Fn(
+            &crate::selfguard::Change,
+            &[crate::protect::Finding],
+            &str,
+        ) -> crate::trustreview::Judged
         + Send
         + Sync,
 >;
@@ -10941,7 +11002,8 @@ fn run_command_on(
         .as_ref()
         .map_or(c.live().test_timeout, |a| a.value);
     // Held until the command ends; opened again when a restarted daemon collects it.
-    let egress = crate::sandboxing::command_egress(&c.d, &c.project, Some(c.task.0), &id, &c.task_dir());
+    let egress =
+        crate::sandboxing::command_egress(&c.d, &c.project, Some(c.task.0), &id, &c.task_dir());
     if !dir.join("host.kv").exists() {
         let _ = std::fs::remove_file(result_file(c));
         let _ = std::fs::remove_file(progress_file(c));
@@ -11177,68 +11239,80 @@ fn land_job(c: &Ctx) {
     if let Err(why) = prepare_worktree_only(c) {
         return c.fail(why);
     }
-    // MASON's own repository: a change that weakens a check goes back to development, and
-    // one that touches its gates is recorded (`[self] holds = "owner"` makes either wait for
-    // the owner), by the running version's rules, before it may join the queue.
-    // One commit from the gate to the pin: the branch is resolved once, here (#2381).
-    let head = match mason_landing::git::rev_parse(&c.project.path, &c.branch) {
-        Ok(h) => h,
-        Err(e) => return c.fail(format!("cannot resolve branch {}: {e}", c.branch)),
-    };
-    match crate::selfguard::gate(c, &head) {
-        crate::selfguard::Gate::Gone => return,
-        crate::selfguard::Gate::SentBack { reason, feedback } => {
-            return c.conclude(Outcome::Red, reason, Some(feedback))
+    let verdict = 'held: loop {
+        // Before the branch head is read, so the self-guard judges it as it is on release.
+        if wait_while_held(c).is_err() {
+            return;
         }
-        crate::selfguard::Gate::Go => {}
-    }
-    // An improvement of MASON's own code without write access: the branch goes to the owner's
-    // fork, not to the repository (Part 13).
-    if let Ok(Some(row)) = c.d.store.proposal(c.task.0) {
-        if row.access == "fork" {
-            return crate::improve::land_on_fork(c, &row);
-        }
-    }
-    // Landing is batched per project: join the queue and wait for the verdict.
-    let verdict = loop {
-        let Some(v) = crate::landing::submit_and_wait(c, &head) else {
-            return; // approved, rejected, cancelled or retried while waiting
+        // MASON's own repository: a change that weakens a check goes back to development, and
+        // one that touches its gates is recorded (`[self] holds = "owner"` makes either wait for
+        // the owner), by the running version's rules, before it may join the queue.
+        // One commit from the gate to the pin: the branch is resolved once, here (#2381).
+        let head = match mason_landing::git::rev_parse(&c.project.path, &c.branch) {
+            Ok(h) => h,
+            Err(e) => return c.fail(format!("cannot resolve branch {}: {e}", c.branch)),
         };
-        if matches!(v, crate::landing::Verdict::Held) {
-            // The host refused the push's credentials: landing is held for the project. The task
-            // stays here, and joins the queue again once the owner has chosen a key.
-            if wait_while_paused(c).is_err() {
-                return;
+        match crate::selfguard::gate(c, &head) {
+            crate::selfguard::Gate::Gone => return,
+            crate::selfguard::Gate::SentBack { reason, feedback } => {
+                return c.conclude(Outcome::Red, reason, Some(feedback))
             }
-            // Or the batch held its conflict resolution for the owner (task 2393).
-            if matches!(
-                crate::selfguard::wait_for_resolution_hold(c, &head),
-                crate::selfguard::Gate::Gone
-            ) {
-                return;
-            }
-            continue;
+            crate::selfguard::Gate::Go => {}
         }
-        if let crate::landing::Verdict::Waiting(why) = &v {
-            // The environment gave no answer: the task stays in landing, shows why, and submits
-            // again after a pause. Nothing is charged to it.
-            if !c.emit(EventKind::WaitStarted {
-                task: c.task,
-                on: format!("waiting for the environment: {why}"),
-                class: Some("environment".into()),
-            }) {
-                return;
+        // An improvement of MASON's own code without write access: the branch goes to the owner's
+        // fork, not to the repository (Part 13).
+        if let Ok(Some(row)) = c.d.store.proposal(c.task.0) {
+            if row.access == "fork" {
+                if crate::landing_hold::of(&c.d, c.task).is_some() {
+                    continue 'held;
+                }
+                return crate::improve::land_on_fork(c, &row);
             }
-            let until = Instant::now() + c.d.cfg.env_retry.max(Duration::from_secs(1));
-            while Instant::now() < until {
-                if c.d.wait_for_shutdown(Duration::from_millis(200)) || !still_open(c) {
+        }
+        // Landing is batched per project: join the queue and wait for the verdict.
+        loop {
+            let Some(v) = crate::landing::submit_and_wait(c, &head) else {
+                return; // approved, rejected, cancelled or retried while waiting
+            };
+            if matches!(v, crate::landing::Verdict::OwnerHold) {
+                continue 'held;
+            }
+            if matches!(v, crate::landing::Verdict::Held) {
+                // The host refused the push's credentials: landing is held for the project. The
+                // task stays here, and joins the queue again once the owner has chosen a key.
+                if wait_while_paused(c).is_err() {
                     return;
                 }
+                // Or the batch held its conflict resolution for the owner (task 2393).
+                if matches!(
+                    crate::selfguard::wait_for_resolution_hold(c, &head),
+                    crate::selfguard::Gate::Gone
+                ) {
+                    return;
+                }
+                continue;
             }
-            c.emit(EventKind::WaitEnded { task: c.task });
-            continue;
+            if let crate::landing::Verdict::Waiting(why) = &v {
+                // The environment gave no answer: the task stays in landing, shows why, and
+                // submits again after a pause. Nothing is charged to it.
+                if !c.emit(EventKind::WaitStarted {
+                    task: c.task,
+                    on: format!("waiting for the environment: {why}"),
+                    class: Some("environment".into()),
+                }) {
+                    return;
+                }
+                let until = Instant::now() + c.d.cfg.env_retry.max(Duration::from_secs(1));
+                while Instant::now() < until {
+                    if c.d.wait_for_shutdown(Duration::from_millis(200)) || !still_open(c) {
+                        return;
+                    }
+                }
+                c.emit(EventKind::WaitEnded { task: c.task });
+                continue;
+            }
+            break 'held v;
         }
-        break v;
     };
     match verdict {
         crate::landing::Verdict::Landed | crate::landing::Verdict::FixedForward(_) => {
@@ -11282,7 +11356,9 @@ fn land_job(c: &Ctx) {
         crate::landing::Verdict::Tampered(why) => {
             c.fail_cause(FailCause::Tampered, format!("landing failed: {why}"))
         }
-        crate::landing::Verdict::Held | crate::landing::Verdict::Waiting(_) => {}
+        crate::landing::Verdict::Held
+        | crate::landing::Verdict::Waiting(_)
+        | crate::landing::Verdict::OwnerHold => {}
     }
 }
 
@@ -12524,7 +12600,10 @@ mod tests {
                 false
             )));
         }
-        assert!(!environmental(&e("fatal: failed to read .git/config", false)));
+        assert!(!environmental(&e(
+            "fatal: failed to read .git/config",
+            false
+        )));
         assert!(!environmental(&e("fatal: not a git repository", false)));
         assert!(!environmental(&e(
             "error: pathspec 'x' did not match",
@@ -12736,7 +12815,8 @@ pub fn end_run_leases(d: &Arc<Daemon>, task: TaskId) {
     }
 }
 
-/// Stop the task `mason run` commands that have held `compile` or `test-suite` units too long
+/// Stop the task `mason run` commands (and, when `[order] person_run_hold_max_s` is set, a
+/// person's) that have held `compile` or `test-suite` units too long
 /// while others wait (#1955). TERM, then KILL after the grace period, as [`end_run_leases`]
 /// does; the units are released and the client prints why. Returns what was stopped.
 pub fn stop_overlong_runs(d: &Arc<Daemon>, now_ms: u64) -> Vec<crate::sched::RunStop> {
@@ -12745,7 +12825,7 @@ pub fn stop_overlong_runs(d: &Arc<Daemon>, now_ms: u64) -> Vec<crate::sched::Run
         let who = s.waiting.join(", ");
         let cmd = s.label.split('`').nth(1).unwrap_or(&s.label).to_string();
         tracing::warn!(
-            task = s.task.0, lease = s.id, label = %s.label, held_min = s.held_min,
+            task = ?s.task, lease = s.id, label = %s.label, held_min = s.held_min,
             waiting = %who,
             "stopped `{cmd}` after {} min: {who} were waiting", s.held_min
         );

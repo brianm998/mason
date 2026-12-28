@@ -63,7 +63,12 @@ pub fn added_tests(diff: &str) -> Vec<String> {
 /// What a skip of `scope` owes for a task whose change touches `paths` and adds `tests`: one line
 /// per suite the scope names (a step's suites narrowed to those the impact map selects for the
 /// change, when that leaves any), per exit script the change adds or edits, and per test it adds.
-pub fn owed_list(def: &Definition, scope: &str, paths: Option<&[String]>, tests: &[String]) -> String {
+pub fn owed_list(
+    def: &Definition,
+    scope: &str,
+    paths: Option<&[String]>,
+    tests: &[String],
+) -> String {
     let mut suites: Vec<String> = debt_suites(def, &[], scope)
         .into_iter()
         .map(|s| s.name)
@@ -152,9 +157,7 @@ pub fn skip(
     let t = w.tasks.get(&task).ok_or("no such task")?;
     let project = d.project(t.project).ok_or("no such project")?.id.clone();
     if crate::repay::is_repay(d, task.0) {
-        return Err(
-            REPAY_SKIP_REFUSED.into(),
-        );
+        return Err(REPAY_SKIP_REFUSED.into());
     }
     if scope == ALL_TESTS {
         if matches!(t.state, State::Landed | State::Canceled) {
@@ -246,7 +249,9 @@ pub fn ensure_level_debt(
     );
     // An override below what the selector wanted is a forced narrowing, like a `land-now`.
     if let Some(f) = forced {
-        reason.push_str(&format!("; forced narrowing, the selector wanted more: {f}"));
+        reason.push_str(&format!(
+            "; forced narrowing, the selector wanted more: {f}"
+        ));
     }
     ensure_owed_debt(d, task, &reason)
 }
@@ -276,7 +281,15 @@ fn ensure_owed_debt(d: &Arc<Daemon>, task: TaskId, reason: &str) -> Option<u64> 
     let project = d.project(t.project)?.id.clone();
     let id = d
         .store
-        .add_debt(task.0, &project, LEVEL_TESTS, reason, "mason", true, now_ms())
+        .add_debt(
+            task.0,
+            &project,
+            LEVEL_TESTS,
+            reason,
+            "mason",
+            true,
+            now_ms(),
+        )
         .ok()?;
     record_owed(d, id, task, &d.current_def(t.project), LEVEL_TESTS);
     Some(id)
@@ -1361,23 +1374,25 @@ fn settle_pass(d: &Arc<Daemon>) -> (usize, usize) {
 
 /// The owed tests of a debt's list (`test:` lines), as recorded by the skip.
 pub(super) fn owed_tests(owed: &str) -> Vec<&str> {
-    owed.lines().filter_map(|l| l.strip_prefix("test:")).collect()
+    owed.lines()
+        .filter_map(|l| l.strip_prefix("test:"))
+        .collect()
 }
 
 /// The trees of the commits that hold `landed` (it and its descendants up to `tip`, newest
 /// first, at most 400): a green recorded on any of them ran with the task's code in it.
-pub(super) fn trees_holding(
-    p: &crate::config::ProjectCfg,
-    landed: &str,
-    tip: &str,
-) -> Vec<String> {
+pub(super) fn trees_holding(p: &crate::config::ProjectCfg, landed: &str, tip: &str) -> Vec<String> {
     let mut trees: Vec<String> = vec![];
     let range = format!("{landed}..{tip}");
     if let Ok(out) = git::run(
         &p.path,
         &["log", "--ancestry-path", "-n", "400", "--format=%T", &range],
     ) {
-        trees.extend(out.lines().map(|l| l.trim().to_string()).filter(|l| !l.is_empty()));
+        trees.extend(
+            out.lines()
+                .map(|l| l.trim().to_string())
+                .filter(|l| !l.is_empty()),
+        );
     }
     if let Ok(t) = git::run(&p.path, &["rev-parse", &format!("{landed}^{{tree}}")]) {
         trees.push(t.trim().to_string());
@@ -1455,7 +1470,10 @@ fn run_pays_suite(r: &RunSuite, known: &[crate::knownred::Known]) -> bool {
         return false;
     }
     let (new, excused) = crate::knownred::split(&r.failing, known);
-    new.is_empty() && excused.iter().all(|k| k.fix.as_deref().is_some_and(|f| !f.is_empty()))
+    new.is_empty()
+        && excused
+            .iter()
+            .all(|k| k.fix.as_deref().is_some_and(|f| !f.is_empty()))
 }
 
 /// The proof text when a run on `commit` pays every one of `owed` (the suites a debt owes), or
@@ -1516,9 +1534,7 @@ pub fn debts_paid_by_run(
             r.scope.starts_with("suite:") || r.scope == ALL_TESTS || r.scope.starts_with("step:")
         })
         .filter(|r| in_range(r))
-        .filter_map(|r| {
-            run_proof(&owed_by(r), run, commit, results, known).map(|how| (r.id, how))
-        })
+        .filter_map(|r| run_proof(&owed_by(r), run, commit, results, known).map(|how| (r.id, how)))
         .collect()
 }
 
@@ -1598,8 +1614,7 @@ pub fn triage_backlog(d: &Arc<Daemon>) -> Triage {
     for row in rows {
         let gone = (|| {
             let owed = owed_tests(&row.owed);
-            let only_tests = !owed.is_empty()
-                && row.owed.lines().all(|l| l.starts_with("test:"));
+            let only_tests = !owed.is_empty() && row.owed.lines().all(|l| l.starts_with("test:"));
             if !only_tests {
                 return None;
             }
@@ -1651,11 +1666,15 @@ pub fn settle_tests_list(
         .into_iter()
         .map(|r| (r.commit, r.verdict))
         .collect();
-    let Some(proof) = crate::impact_brake::settled_by(&rows, &landed, &|a, b| is_anc(&p.path, a, b))
+    let Some(proof) =
+        crate::impact_brake::settled_by(&rows, &landed, &|a, b| is_anc(&p.path, a, b))
     else {
         return false;
     };
-    let how = format!("{proof} (base holds the task's commit {})", &landed[..landed.len().min(10)]);
+    let how = format!(
+        "{proof} (base holds the task's commit {})",
+        &landed[..landed.len().min(10)]
+    );
     d.store.pay_debt(row.id, now_ms(), &how).unwrap_or(false)
 }
 
@@ -1725,11 +1744,7 @@ pub fn debt_wait_goes_on(d: &Daemon, debt: u64) -> bool {
 }
 
 /// The names of the suites a debt of `scope` owes under `def` and the landing `tier`.
-pub fn debt_suite_names_in(
-    def: &Definition,
-    tier: &[String],
-    scope: &str,
-) -> Vec<String> {
+pub fn debt_suite_names_in(def: &Definition, tier: &[String], scope: &str) -> Vec<String> {
     debt_suites(def, tier, scope)
         .into_iter()
         .map(|s| s.name)
@@ -2488,9 +2503,15 @@ pub(super) fn narrow_to_owed(suites: &mut Vec<Suite>, owed: &str) {
     if !names.is_empty() {
         suites.retain(|s| names.contains(&s.name));
     }
-    let exits: Vec<String> = lines("exit").into_iter().filter(|i| is_script_id(i)).collect();
+    let exits: Vec<String> = lines("exit")
+        .into_iter()
+        .filter(|i| is_script_id(i))
+        .collect();
     if !exits.is_empty() {
-        let paths: Vec<String> = exits.iter().map(|i| format!("scripts/exit/{i}.sh")).collect();
+        let paths: Vec<String> = exits
+            .iter()
+            .map(|i| format!("scripts/exit/{i}.sh"))
+            .collect();
         for s in suites.iter_mut().filter(|s| is_exit_runner(s)) {
             *s = narrowed_exit_step(s, &paths);
         }
@@ -2632,25 +2653,25 @@ fn pay_inner(
         None
     } else {
         Some(loop {
-        match d.paying.try_lock() {
-            Ok(g) => break g,
-            Err(std::sync::TryLockError::Poisoned(e)) => break e.into_inner(),
-            Err(std::sync::TryLockError::WouldBlock) => {
-                if d.is_shutting_down() {
-                    return Err(PAY_CANCELLED.into());
+            match d.paying.try_lock() {
+                Ok(g) => break g,
+                Err(std::sync::TryLockError::Poisoned(e)) => break e.into_inner(),
+                Err(std::sync::TryLockError::WouldBlock) => {
+                    if d.is_shutting_down() {
+                        return Err(PAY_CANCELLED.into());
+                    }
+                    // Another payment may have settled this one while it waited.
+                    if d.store
+                        .debt(debt)
+                        .map_err(|e| e.to_string())?
+                        .is_some_and(|x| x.status != "open")
+                    {
+                        return Err(PAY_CANCELLED.into());
+                    }
+                    std::thread::sleep(Duration::from_millis(100));
                 }
-                // Another payment may have settled this one while it waited.
-                if d.store
-                    .debt(debt)
-                    .map_err(|e| e.to_string())?
-                    .is_some_and(|x| x.status != "open")
-                {
-                    return Err(PAY_CANCELLED.into());
-                }
-                std::thread::sleep(Duration::from_millis(100));
             }
-        }
-    })
+        })
     };
     // Another payment may have settled this one while it waited.
     if d.store
@@ -2727,7 +2748,13 @@ fn pay_inner(
         git::remove_worktree(&p.path, &wt);
         git::run(
             &p.path,
-            &["worktree", "add", "--detach", &wt.to_string_lossy(), &run_rev],
+            &[
+                "worktree",
+                "add",
+                "--detach",
+                &wt.to_string_lossy(),
+                &run_rev,
+            ],
         )
         .map_err(|e| e.to_string())?;
     }
@@ -2798,7 +2825,10 @@ fn pay_inner(
         // the first suite not yet green.
         let credit_key = repay_credit_key(s);
         if repay.is_some()
-            && matches!(d.store.command_run(&tree.tree, &credit_key), Ok(Some((true, _, _))))
+            && matches!(
+                d.store.command_run(&tree.tree, &credit_key),
+                Ok(Some((true, _, _)))
+            )
         {
             verdicts.push(format!(
                 "{}: green on this exact tree in an earlier attempt",
@@ -3347,6 +3377,17 @@ mod debt_settle_rules {
         assert_eq!(batch_ran_whole(WHOLE, &stopped, "checks"), None);
         let late = detail(&[], &["checks"]);
         assert_eq!(batch_ran_whole(WHOLE, &late, "checks"), None);
+        // Nor a run its test groups left tests out of.
+        let grouped = detail(
+            &["checks: test groups: 1 of 3 picked tests left out (slow 1)"],
+            &[],
+        );
+        assert_eq!(batch_ran_whole(WHOLE, &grouped, "checks"), None);
+        let reused = detail(
+            &["checks: 3 test(s) left out because a member already passed them"],
+            &[],
+        );
+        assert_eq!(batch_ran_whole(WHOLE, &reused, "checks"), None);
         // Another suite's stop note says nothing of this one.
         let other = detail(&["lint: skipped by the owner (debt #5)"], &[]);
         assert!(batch_ran_whole(WHOLE, &other, "checks").is_some());
@@ -3466,9 +3507,21 @@ mod tests {
 
     #[test]
     fn a_green_full_run_pays_every_debt_whose_task_it_contains() {
-        let rows = vec![debt(1, 1, "suite:unit"), debt(2, 2, "tests:all"), debt(3, 3, "step:test")];
+        let rows = vec![
+            debt(1, 1, "suite:unit"),
+            debt(2, 2, "tests:all"),
+            debt(3, 3, "step:test"),
+        ];
         let results = vec![res("unit", &[], true), res("it", &[], true)];
-        let paid = debts_paid_by_run(&rows, "full test", "abcdef0123456789", &results, &owes, &|_| true, &ledger);
+        let paid = debts_paid_by_run(
+            &rows,
+            "full test",
+            "abcdef0123456789",
+            &results,
+            &owes,
+            &|_| true,
+            &ledger,
+        );
         let ids: Vec<u64> = paid.iter().map(|p| p.0).collect();
         assert_eq!(ids, [1, 2, 3]);
         assert!(paid[1].1.contains("full test") && paid[1].1.contains("abcdef0123"));
@@ -3482,18 +3535,41 @@ mod tests {
     fn a_red_run_whose_reds_are_all_ledger_entries_pays_debts() {
         let rows = vec![debt(1, 1, "suite:unit"), debt(2, 2, "tests:all")];
         let results = vec![res("unit", &["a::flaky"], false), res("it", &[], true)];
-        let paid = debts_paid_by_run(&rows, "post-land run b1", "abc", &results, &owes, &|_| true, &ledger);
+        let paid = debts_paid_by_run(
+            &rows,
+            "post-land run b1",
+            "abc",
+            &results,
+            &owes,
+            &|_| true,
+            &ledger,
+        );
         assert_eq!(paid.len(), 2);
         assert!(paid[0].1.contains("a::flaky") && paid[0].1.contains("post-land run b1"));
         // An entry with no fix task does not excuse the red.
-        let no_fix = |_: &str| vec![Known { test: "a::flaky".into(), fix: None, ..Default::default() }];
-        assert!(debts_paid_by_run(&rows, "r", "abc", &results, &owes, &|_| true, &no_fix).is_empty());
+        let no_fix = |_: &str| {
+            vec![Known {
+                test: "a::flaky".into(),
+                fix: None,
+                ..Default::default()
+            }]
+        };
+        assert!(
+            debts_paid_by_run(&rows, "r", "abc", &results, &owes, &|_| true, &no_fix).is_empty()
+        );
     }
 
     #[test]
     fn a_red_run_with_a_new_red_pays_nothing_for_that_suite() {
-        let rows = vec![debt(1, 1, "suite:unit"), debt(2, 2, "suite:it"), debt(3, 3, "tests:all")];
-        let results = vec![res("unit", &["a::flaky", "b::new"], false), res("it", &[], true)];
+        let rows = vec![
+            debt(1, 1, "suite:unit"),
+            debt(2, 2, "suite:it"),
+            debt(3, 3, "tests:all"),
+        ];
+        let results = vec![
+            res("unit", &["a::flaky", "b::new"], false),
+            res("it", &[], true),
+        ];
         let paid = debts_paid_by_run(&rows, "r", "abc", &results, &owes, &|_| true, &ledger);
         assert_eq!(paid.iter().map(|p| p.0).collect::<Vec<_>>(), [2]);
         // A red that names no test pays nothing either.
@@ -3511,7 +3587,10 @@ mod tests {
         assert_eq!(paid.iter().map(|p| p.0).collect::<Vec<_>>(), [1]);
         let mut closed = debt(3, 1, "suite:unit");
         closed.status = "paid".into();
-        assert!(debts_paid_by_run(&[closed], "r", "abc", &results, &owes, &|_| true, &ledger).is_empty());
+        assert!(
+            debts_paid_by_run(&[closed], "r", "abc", &results, &owes, &|_| true, &ledger)
+                .is_empty()
+        );
     }
 
     fn names(v: &[&str]) -> Vec<String> {
@@ -3551,8 +3630,14 @@ mod tests {
     #[test]
     fn a_repay_run_with_a_real_red_still_sends_the_task_to_develop() {
         // A named failure beside a flake, a test red at the base, and a red naming nothing.
-        assert_eq!(set_aside_only(&cut_red(&["e::f"], &[], &["a::b"], &[])), None);
-        assert_eq!(set_aside_only(&cut_red(&[], &["g::h"], &["a::b"], &[])), None);
+        assert_eq!(
+            set_aside_only(&cut_red(&["e::f"], &[], &["a::b"], &[])),
+            None
+        );
+        assert_eq!(
+            set_aside_only(&cut_red(&[], &["g::h"], &["a::b"], &[])),
+            None
+        );
         assert_eq!(set_aside_only(&cut_red(&[], &[], &[], &[])), None);
         // The line in a test's own output is not the pipeline's.
         let run = SuiteRun::Product {
@@ -3698,7 +3783,10 @@ mod paid_flake_tests {
         for place in places() {
             let notes = vec![unrun.clone(), reused.to_string(), place.clone()];
             assert_eq!(only_unrun_excused(&notes), 2, "{notes:?}");
-            assert_eq!(only_unrun_excused(&[QUARANTINED.to_string(), place.clone()]), 0);
+            assert_eq!(
+                only_unrun_excused(&[QUARANTINED.to_string(), place.clone()]),
+                0
+            );
             assert_eq!(only_unrun_excused(&[place]), 0);
         }
     }
@@ -3716,14 +3804,19 @@ mod paid_flake_tests {
     fn hosted(notes: &[String]) -> Vec<String> {
         let mut v = n("cw: 8151 test(s) already green on this tree, not run again");
         v.extend_from_slice(notes);
-        v.extend(n("cw: ran on GitHub (ubuntu-latest), run http://x/1, picked up after 6 s"));
+        v.extend(n(
+            "cw: ran on GitHub (ubuntu-latest), run http://x/1, picked up after 6 s",
+        ));
         v
     }
 
     #[test]
     fn where_a_suite_ran_does_not_change_what_its_excusals_pay() {
         let quarantined = hosted(&n("cw: excused, quarantined: x::y"));
-        assert!(paid_on_rerun_or_quarantine(&SuiteOutcome::Excused, &quarantined));
+        assert!(paid_on_rerun_or_quarantine(
+            &SuiteOutcome::Excused,
+            &quarantined
+        ));
         assert_eq!(quarantined_names(&quarantined), vec!["x::y"]);
 
         let base = format!("cw: {}abc): t::u", evidence::BASE_EXCUSED_MARK);
@@ -3752,7 +3845,10 @@ mod paid_flake_tests {
         // A script that ran and failed, a quarantine, or no excusal at all is not that.
         let failed = format!("cw: {}abc): s2", evidence::BASE_EXCUSED_MARK);
         assert_eq!(only_unrun_excused(&hosted(&n(&failed))), 0);
-        assert_eq!(only_unrun_excused(&hosted(&[unrun, "cw: excused, quarantined: x::y".into()])), 0);
+        assert_eq!(
+            only_unrun_excused(&hosted(&[unrun, "cw: excused, quarantined: x::y".into()])),
+            0
+        );
         assert_eq!(only_unrun_excused(&hosted(&[])), 0);
     }
 

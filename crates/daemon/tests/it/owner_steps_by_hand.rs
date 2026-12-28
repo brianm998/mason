@@ -71,7 +71,9 @@ fn prose_in_run_is_refused_and_never_executed() {
     let (t, c, _) = waiting_card(&d);
     assert_eq!(c.origin, card::Origin::Fallback);
     assert!(
-        c.problems.iter().any(|p| p.contains("is not a bash command")),
+        c.problems
+            .iter()
+            .any(|p| p.contains("is not a bash command")),
         "{:?}",
         c.problems
     );
@@ -84,14 +86,20 @@ fn prose_in_run_is_refused_and_never_executed() {
     let sid = ownersteps::open_session(&d, t, 1, "brian").unwrap()["session"]["id"]
         .as_u64()
         .unwrap();
-    for bad in [prose(&marker), format!("Install it; touch '{}'", marker.display())] {
+    for bad in [
+        prose(&marker),
+        format!("Install it; touch '{}'", marker.display()),
+    ] {
         let args = json!({"option": 1, "why": "w", "steps": [
             {"host": "any", "run": bad, "why": "w"}]});
         let e = ownersteps::revise(&d, sid, &args).unwrap_err();
         assert!(e.contains("steps[0].run: is not a bash command"), "{e}");
     }
     let (card, hash) = attention::card_of(&d, &task_of(&d, t)).unwrap();
-    assert_eq!(attention::card_json_for(&d, t, &card, &hash)["options"][0]["steps_version"], 0);
+    assert_eq!(
+        attention::card_json_for(&d, t, &card, &hash)["options"][0]["steps_version"],
+        0
+    );
     assert!(!marker.exists(), "the text was executed");
 }
 

@@ -14,7 +14,8 @@ use mason_daemon::views::Ctx;
 use mason_protocol::{ProjectsView, ViewKind};
 use support::lw::*;
 
-const CFG: &str = "window = \"600s\"\nmax_size = 10\n[[tier]]\nname = \"batch\"\nsuites = [\"alpha\"]\n";
+const CFG: &str =
+    "window = \"600s\"\nmax_size = 10\n[[tier]]\nname = \"batch\"\nsuites = [\"alpha\"]\n";
 
 fn view_of(w: &W) -> ProjectsView {
     let world = w.d.world().unwrap();
@@ -30,14 +31,13 @@ fn view_of(w: &W) -> ProjectsView {
 #[test]
 fn projects_view_lists_a_red_base_and_a_failed_release_together() {
     let w = world(CFG, &[]);
-    let pid = *w
-        .d
-        .world()
-        .unwrap()
-        .projects
-        .keys()
-        .next()
-        .expect("the project is registered");
+    let pid =
+        *w.d.world()
+            .unwrap()
+            .projects
+            .keys()
+            .next()
+            .expect("the project is registered");
 
     // A failed release build, and the numbers that make the card read as configured.
     for kind in [
@@ -80,10 +80,15 @@ fn projects_view_lists_a_red_base_and_a_failed_release_together() {
     assert_eq!(h.level, "error");
     let kinds: Vec<&str> = h.problems.iter().map(|p| p.kind.as_str()).collect();
     assert_eq!(kinds, ["red_base", "release_failed"], "{h:?}");
-    assert_eq!(h.line, "The base branch is red", "old clients read the worst");
+    assert_eq!(
+        h.line, "The base branch is red",
+        "old clients read the worst"
+    );
     assert_eq!(h.problems[0].line, h.line);
     assert!(
-        h.problems[1].line.starts_with("scratch app 1.0.0 build 1 failed: build failed ("),
+        h.problems[1]
+            .line
+            .starts_with("scratch app 1.0.0 build 1 failed: build failed ("),
         "{h:?}"
     );
     assert!(h.problems[1].open.starts_with("mason://release/"), "{h:?}");
@@ -120,21 +125,18 @@ fn red_problem(w: &W) -> mason_protocol::ProjectProblem {
 }
 
 fn full_run(w: &W, at: u64, verdict: &str) {
-    let id = w
-        .d
-        .store
-        .add_full_test(&mason_store::FullTestRow {
-            project: "scratch".into(),
-            schedule: "nightly".into(),
-            commit: format!("{verdict}sha{at}"),
-            trigger: "nightly".into(),
-            started_ms: at,
-            ..Default::default()
-        })
-        .unwrap();
-    w.d.store
-        .finish_full_test(id, at + 1, verdict, "")
-        .unwrap();
+    let id =
+        w.d.store
+            .add_full_test(&mason_store::FullTestRow {
+                project: "scratch".into(),
+                schedule: "nightly".into(),
+                commit: format!("{verdict}sha{at}"),
+                trigger: "nightly".into(),
+                started_ms: at,
+                ..Default::default()
+            })
+            .unwrap();
+    w.d.store.finish_full_test(id, at + 1, verdict, "").unwrap();
 }
 
 /// A task as the schedule files one for a red.
@@ -216,7 +218,9 @@ fn a_red_full_run_with_open_fix_tasks_reads_fixing_and_starts_no_diagnosis() {
 fn several_fix_tasks_are_named_with_how_many_landed() {
     let w = still(NIGHTLY);
     full_run(&w, 1_000, "red");
-    let ids: Vec<u64> = (0..7).map(|i| fix_task(&w, &format!("cause {i}")).0).collect();
+    let ids: Vec<u64> = (0..7)
+        .map(|i| fix_task(&w, &format!("cause {i}")).0)
+        .collect();
     for t in &ids[..3] {
         w.d.emit(EventKind::ClosedNoChange {
             task: TaskId(*t),
@@ -241,7 +245,12 @@ fn a_base_card_that_waits_for_the_owner_raises_one_alert() {
     let w = still("diagnose = false\n");
     red_freeze(&w);
     let key = red_problem(&w).key;
-    row(&w, &key, "pending", serde_json::json!({"action": "land_now"}));
+    row(
+        &w,
+        &key,
+        "pending",
+        serde_json::json!({"action": "land_now"}),
+    );
     // Not looked at yet: it may still be applied.
     assert!(alerts(&w).is_empty(), "{:?}", alerts(&w));
     diagproblem::pass(&w.d);
@@ -264,7 +273,12 @@ fn a_spent_daily_limit_with_nobody_on_the_red_base_raises_one_alert() {
         "[diagnose]\nproblems_per_day = 1\n",
     )
     .unwrap();
-    row(&w, "base:scratch:earlier", "dismissed", serde_json::json!({"action": "land_now"}));
+    row(
+        &w,
+        "base:scratch:earlier",
+        "dismissed",
+        serde_json::json!({"action": "land_now"}),
+    );
     assert!(alerts(&w).is_empty(), "no red base, no alert");
     red_freeze(&w);
     let p = red_problem(&w);
@@ -272,7 +286,10 @@ fn a_spent_daily_limit_with_nobody_on_the_red_base_raises_one_alert() {
     let a = alerts(&w);
     assert_eq!(a.len(), 1, "{a:?}");
     assert_eq!(a[0].0, format!("red-stuck:{}", p.key));
-    assert!(a[0].2.contains("1 diagnoses of the last day are used up"), "{a:?}");
+    assert!(
+        a[0].2.contains("1 diagnoses of the last day are used up"),
+        "{a:?}"
+    );
 }
 
 #[test]
@@ -293,7 +310,11 @@ fn an_automatic_fix_raises_no_alert_that_asks_the_owner() {
     assert_eq!(a.len(), 1, "{a:?}");
     assert_eq!(a[0].0, format!("diagnosis-applied:{id}"));
     assert_eq!(a[0].1, "environment", "it asks for nothing");
-    assert!(a[0].2.starts_with("Applied by itself: scratch: the red base, Do it"), "{a:?}");
+    assert!(
+        a[0].2
+            .starts_with("Applied by itself: scratch: the red base, Do it"),
+        "{a:?}"
+    );
     let p = red_problem(&w);
     assert!(p.line.contains("filed by MASON"), "{p:?}");
 }
@@ -303,7 +324,12 @@ fn the_alert_goes_when_the_base_is_green() {
     let w = still("diagnose = false\n");
     red_freeze(&w);
     let key = red_problem(&w).key;
-    row(&w, &key, "pending", serde_json::json!({"action": "land_now"}));
+    row(
+        &w,
+        &key,
+        "pending",
+        serde_json::json!({"action": "land_now"}),
+    );
     diagproblem::pass(&w.d);
     assert_eq!(alerts(&w).len(), 1);
     w.d.store.clear_ci_freeze("scratch").unwrap();

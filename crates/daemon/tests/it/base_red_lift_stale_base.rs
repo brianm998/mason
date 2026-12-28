@@ -56,20 +56,28 @@ impl World {
     fn push(&self, name: &str) -> String {
         self.s.push_files(&[(name, "1")], name);
         sh(&self.s.repo, &["fetch", "-q", "origin"]);
-        sh(&self.s.repo, &["rev-parse", "origin/main"]).trim().to_string()
+        sh(&self.s.repo, &["rev-parse", "origin/main"])
+            .trim()
+            .to_string()
     }
 
     /// A commit on `parent` that no branch has.
     fn side(&self, parent: &str) -> String {
         let tree = format!("{parent}^{{tree}}");
-        sh(&self.s.repo, &["commit-tree", &tree, "-p", parent, "-m", "side"])
-            .trim()
-            .to_string()
+        sh(
+            &self.s.repo,
+            &["commit-tree", &tree, "-p", parent, "-m", "side"],
+        )
+        .trim()
+        .to_string()
     }
 
     fn freeze(&self, red: &str, fix: Option<u64>) {
         let reason = with_trailer_suites("base red", red, &[], &["lint".into()]);
-        self.d.store.set_freeze("scratch", &reason, fix, 1000).unwrap();
+        self.d
+            .store
+            .set_freeze("scratch", &reason, fix, 1000)
+            .unwrap();
     }
 
     fn frozen(&self) -> bool {
@@ -83,7 +91,9 @@ impl World {
     }
 
     fn ran(&self) -> Vec<String> {
-        wait_for("the retest to be over", 300, || !retesting(&self.d, self.pid));
+        wait_for("the retest to be over", 300, || {
+            !retesting(&self.d, self.pid)
+        });
         self.probe.0.lock().unwrap().clone()
     }
 }

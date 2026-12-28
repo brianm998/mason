@@ -12,6 +12,7 @@
 //! The queue is a file in the landing directory, so a restart runs what was left.
 
 use crate::daemon::Daemon;
+use crate::suites::LandingGroups;
 use mason_core::{Effect, EventKind, Priority, ProjectId, TaskId, TrustSource};
 use mason_definition::Definition;
 use mason_landing::config::LandingConfig;
@@ -56,7 +57,11 @@ impl Item {
             batch: v["batch"].as_u64()?,
             parent: v["parent"].as_str()?.to_string(),
             tip: v["tip"].as_str()?.to_string(),
-            tasks: v["tasks"].as_array()?.iter().filter_map(Value::as_u64).collect(),
+            tasks: v["tasks"]
+                .as_array()?
+                .iter()
+                .filter_map(Value::as_u64)
+                .collect(),
             tries: v["tries"].as_u64().unwrap_or(0),
         })
     }
@@ -178,7 +183,10 @@ fn start(d: &Arc<Daemon>, pid: ProjectId, project: String) {
                 work(&d2, pid, &project, &key2)
             }));
             if let Err(p) = r {
-                QUEUE.lock().unwrap_or_else(|e| e.into_inner()).remove(&key2);
+                QUEUE
+                    .lock()
+                    .unwrap_or_else(|e| e.into_inner())
+                    .remove(&key2);
                 crate::bg::report(&d2, "the check of an untested landing", p.as_ref());
             }
         });
@@ -245,6 +253,13 @@ fn work(d: &Arc<Daemon>, pid: ProjectId, project: &str, key: &(usize, String)) {
     }
 }
 
+/// Say on the batch what the test groups left out of its check.
+fn note(d: &Daemon, item: &Item, said: Option<String>) {
+    if let Some(said) = said {
+        let _ = d.store.append_batch_note(item.batch, &said);
+    }
+}
+
 fn capped(mut s: mason_testing::Suite) -> mason_testing::Suite {
     s.timeout = Some(s.timeout.map_or(CAP, |t| t.min(CAP)));
     s
@@ -266,7 +281,10 @@ fn targeted(
     def: &Definition,
 ) -> crate::landing::Picked {
     let paths = crate::definition_selection::paths_between(wt, &item.parent, &item.tip)?;
-    let tier: Vec<String> = cfg.batch_suites().map(<[String]>::to_vec).unwrap_or_default();
+    let tier: Vec<String> = cfg
+        .batch_suites()
+        .map(<[String]>::to_vec)
+        .unwrap_or_default();
     let cur = d.current_def(pid);
     let mut skipped: Vec<String> = vec![];
     for row in item.tasks.iter().flat_map(|t| owner_debts(d, *t)) {
@@ -298,6 +316,8 @@ fn targeted(
             continue;
         };
         let mut s = suite.clone();
+        // What the landing step's test groups filter: a whole suite's line, or the pick's.
+        let mut lines = vec!["--workspace".to_string()];
         if s.dev_command.is_some() {
             match crate::suites::narrow_for_batch_paths(
                 def,
@@ -309,10 +329,34 @@ fn targeted(
                 None,
                 &mut String::new(),
             ) {
-                Ok((narrowed, _, _)) => s = narrowed,
+                Ok((narrowed, _, groups)) => {
+                    s = narrowed;
+                    lines = groups;
+                }
                 Err(why) if why.starts_with(crate::suites::BATCH_NOT_RUN) => continue,
                 // Cannot be narrowed: the suite, as far as the cap lets it get.
                 Err(_) => {}
+            }
+        }
+        let tasks: Vec<u64> = item.tasks.clone();
+        let at = crate::suites::AtLanding {
+            d,
+            project: &d.project(pid)?.id,
+            wt,
+            base: &item.parent,
+            tasks: &tasks,
+            reds: &Default::default(),
+            passed: &Default::default(),
+        };
+        match crate::suites::landing_groups(&at, suite, &s, &lines, false) {
+            LandingGroups::Same(said) => note(d, item, said),
+            LandingGroups::Nothing(said) => {
+                note(d, item, Some(said));
+                continue;
+            }
+            LandingGroups::Run(left, said) => {
+                note(d, item, Some(said));
+                s = *left;
             }
         }
         put(&mut out, capped(s));
@@ -370,6 +414,7 @@ fn only(def: &Definition, tests: &BTreeMap<String, Vec<String>>) -> (Definition,
         s.command = crate::suites::rerun_command(suite, t, false);
         s.dev_command = None;
         s.min_tests = 1;
+        s.left_out.clear();
         put(&mut out, capped(s));
         run.push(name.clone());
     }
@@ -582,7 +627,9 @@ fn pay(d: &Arc<Daemon>, item: &Item, passed: &BTreeMap<String, Vec<String>>) {
             let tail = format!("::{t}");
             green.iter().any(|g| *g == t || g.ends_with(&tail))
         } else if let Some(id) = line.strip_prefix("exit:") {
-            green.iter().any(|g| g.split_whitespace().next() == Some(id))
+            green
+                .iter()
+                .any(|g| g.split_whitespace().next() == Some(id))
         } else {
             false
         }

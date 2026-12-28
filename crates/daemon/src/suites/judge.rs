@@ -97,6 +97,7 @@ pub(super) fn judge_ran_with(
             verdict: Verdict::Red {
                 failures: vec![],
                 why: why.clone(),
+                unexplained: vec![],
             },
             output: ran.output.clone(),
         };
@@ -110,6 +111,7 @@ pub(super) fn judge_ran_with(
                     verdict: Verdict::Red {
                         failures: vec![],
                         why: missing_results_why(f, &e.to_string(), ran),
+                        unexplained: vec![],
                     },
                     output: ran.output.clone(),
                 }
@@ -122,7 +124,11 @@ pub(super) fn judge_ran_with(
         None => parse(suite.parser, &text, suite),
     };
     match parsed {
-        Ok(results) => {
+        Ok(mut results) => {
+            // An exit script's log may quote a cargo run: the script's own line is its result.
+            if is_exit_runner(suite) {
+                results.broken.clear();
+            }
             let exit = if ran.signal != 0 {
                 Some(128 + ran.signal)
             } else {
@@ -132,6 +138,8 @@ pub(super) fn judge_ran_with(
                 Verdict::Red {
                     failures: results.failed_names(),
                     why: RAN_OUT_OF_TIME.into(),
+                    // A run cut off whole has its own rules (s702): nothing more to keep.
+                    unexplained: vec![],
                 }
             } else {
                 // Tests the shards left out because this tree already proved them are not run
@@ -162,6 +170,7 @@ pub(super) fn judge_ran_with(
             verdict: Verdict::Red {
                 failures: vec![],
                 why: e,
+                unexplained: vec![],
             },
             output: ran.output.clone(),
         },
@@ -311,7 +320,7 @@ pub(super) fn has_deferred(results: &Results) -> bool {
 /// after it, so that they run. A run that failed on its own stays as it was.
 #[cfg(test)]
 pub(super) fn settle_beside(ran: SuiteRun, passed: &[String]) -> Result<SuiteRun, Vec<String>> {
-    settle_beside_keep(ran, passed).map_err(|(_, unpassed)| unpassed)
+    settle_beside_keep(ran, passed).map_err(|e| e.1)
 }
 
 /// [`settle_beside`] that hands the settled run back with the unanswered scripts, so the follow-up
@@ -319,14 +328,14 @@ pub(super) fn settle_beside(ran: SuiteRun, passed: &[String]) -> Result<SuiteRun
 pub(super) fn settle_beside_keep(
     mut ran: SuiteRun,
     passed: &[String],
-) -> Result<SuiteRun, (SuiteRun, Vec<String>)> {
+) -> Result<SuiteRun, Box<(SuiteRun, Vec<String>)>> {
     if let SuiteRun::Done {
         results: Some(r), ..
     } = &mut ran
     {
         let unpassed = settle_deferred(r, passed);
         if !unpassed.is_empty() {
-            return Err((ran, unpassed));
+            return Err(Box::new((ran, unpassed)));
         }
     }
     Ok(ran)
@@ -603,6 +612,8 @@ pub(super) enum AtBase {
     /// The tests that failed there, each with its first error (empty: they all passed).
     /// With them, where that run was, as its `ran on ...` text says.
     Failing(Vec<(String, String)>, Option<String>),
+    /// develop does not build: the build's first error.
+    Unbuilt(String),
     /// No run finished with the tests' names read.
     Unknown,
     /// A run finished (exit code 0, not cut off) and its filter selected no test: develop has no
@@ -630,6 +641,12 @@ pub(super) fn failing_at_base(
     for _ in 0..2 {
         let tag = format!("t{}", now_ms());
         let run = run_on_base(who, c_repo, def, suite, base, lock, dev, &cmd, &tag);
+        if let Some((_, error)) = run
+            .as_ref()
+            .and_then(|r| r.0.iter().find(|f| f.0 == BUILD_CASE))
+        {
+            return AtBase::Unbuilt(error.clone());
+        }
         if let Some(answer) = base_answer(run) {
             return answer;
         }
@@ -660,12 +677,8 @@ pub(super) fn probation_at_base(
     let fixed: Vec<(String, u64, String)> = held
         .iter()
         .filter_map(|t| {
-            let fix = crate::autoquarantine::fix_on_probation(
-                &who.d.store,
-                &suite.name,
-                t,
-                now_ms(),
-            )?;
+            let fix =
+                crate::autoquarantine::fix_on_probation(&who.d.store, &suite.name, t, now_ms())?;
             let merge = super::branch_merge(c_repo, &p.branch(fix), base)?;
             Some((t.clone(), fix, merge))
         })
@@ -674,9 +687,9 @@ pub(super) fn probation_at_base(
         return;
     }
     let names: Vec<String> = fixed.iter().map(|f| f.0.clone()).collect();
-    let AtBase::Failing(failing, _) = failing_at_base(
-        who, c_repo, def, suite, base, lock, dev, template, &names,
-    ) else {
+    let AtBase::Failing(failing, _) =
+        failing_at_base(who, c_repo, def, suite, base, lock, dev, template, &names)
+    else {
         return;
     };
     for (test, fix, merge) in &fixed {
@@ -956,7 +969,11 @@ pub(super) fn lift_proven(d: &Daemon, suite: &str, results: &Results) -> Vec<Str
 }
 
 /// [`lift_proven`] on a store: the entries of `suite` whose test is among the run's passes.
-pub(super) fn lift_passed(store: &mason_store::Store, suite: &str, results: &Results) -> Vec<String> {
+pub(super) fn lift_passed(
+    store: &mason_store::Store,
+    suite: &str,
+    results: &Results,
+) -> Vec<String> {
     let passed = passed_names(results);
     if passed.is_empty() {
         return vec![];
@@ -1380,10 +1397,14 @@ pub(super) fn batch_ran_whole(filter: &str, detail: &str, suite: &str) -> Option
         .into_iter()
         .filter(|n| n.starts_with(&prefix))
         .collect();
-    if notes
-        .iter()
-        .any(|n| n.contains("by the owner") || n.contains("stopped") || n.contains("not selected"))
-    {
+    // Tests a test group left out were not run.
+    if notes.iter().any(|n| {
+        n.contains("by the owner")
+            || n.contains("stopped")
+            || n.contains("not selected")
+            || n.contains("picked tests left out (")
+            || n.contains(super::MEMBER_PASSED)
+    }) {
         return None;
     }
     if parts.contains(&"narrow=narrow")
@@ -1520,6 +1541,56 @@ pub(super) fn red_excuse(
     ))
 }
 
+/// Starts the line of a red's feedback that says a test executable did not finish (#3979).
+pub(super) const UNFINISHED_MARK: &str = "Not a pass, part of the run never finished: ";
+
+/// Whether a red suite's feedback says part of its run never finished.
+pub(super) fn part_unfinished(feedback: &str) -> bool {
+    feedback.lines().any(|l| l.starts_with(UNFINISHED_MARK))
+}
+
+/// That line, with the tests known never to have reported.
+pub(super) fn unfinished_note(unexplained: &[String], tests: &[String]) -> String {
+    let named = if tests.is_empty() {
+        String::new()
+    } else {
+        format!(". Not finished: {}", tests.join(", "))
+    };
+    format!("{UNFINISHED_MARK}{}{named}.", unexplained.join("; "))
+}
+
+/// The requested `tests` a rerun gave no result for: not listed at all, or starved (#3979). A
+/// suite with no way to ask for names (the whole suite runs again) asks for none. A run that
+/// ended `clean` and named none of them reports no names for what passed (a summary line only),
+/// so its silence says nothing; one that named some of them, or did not end clean, owes them all.
+pub(super) fn unanswered(
+    suite: &Suite,
+    tests: &[String],
+    results: &Results,
+    clean: bool,
+) -> Vec<String> {
+    let by_id = is_exit_runner(suite) && exit_rerun_command(suite, tests).is_some();
+    if suite.rerun.is_none() && !by_id {
+        return vec![];
+    }
+    let key = |n: &str| reported_name(suite, n);
+    let answered: std::collections::BTreeSet<String> = results
+        .cases
+        .iter()
+        .filter(|c| !results.starved.iter().any(|s| s.name == c.name))
+        .map(|c| key(&c.name))
+        .collect();
+    let asked: Vec<&String> = tests.iter().filter(|t| !is_synthetic_case(t)).collect();
+    if clean && results.starved.is_empty() && !asked.iter().any(|t| answered.contains(&key(t))) {
+        return vec![];
+    }
+    asked
+        .into_iter()
+        .filter(|t| !answered.contains(&key(t)))
+        .cloned()
+        .collect()
+}
+
 /// The `why` of a run that was stopped at its time limit (s702).
 pub const RAN_OUT_OF_TIME: &str = "it ran out of time";
 
@@ -1552,8 +1623,7 @@ pub fn still_running(output: &str) -> Vec<String> {
 /// names nothing stays red, because an unnamed hang could hide a real failure.
 pub fn timeout_excused(output: &str, failing: &[String], excused: &[String]) -> bool {
     let still = still_running(output);
-    !still.is_empty()
-        && still.iter().chain(failing).all(|n| excused.contains(n))
+    !still.is_empty() && still.iter().chain(failing).all(|n| excused.contains(n))
 }
 
 /// How many more times a landing round runs a suite whose only red entries did not run.
@@ -1868,10 +1938,23 @@ mod executed_proof_tests {
         assert_eq!(j.verdict, Verdict::Green, "{:?}", j.verdict);
         // Without the credits it is a run that proved too little.
         let j = judge_ran_with(&s, &ran(tests), Path::new("."), None);
-        assert!(matches!(j.verdict, Verdict::Vacuous { .. }), "{:?}", j.verdict);
+        assert!(
+            matches!(j.verdict, Verdict::Vacuous { .. }),
+            "{:?}",
+            j.verdict
+        );
         // Credits alone are no proof: nothing ran.
-        let j = judge_ran_with(&s, &ran("test-shard: 1024 credited test(s) not run\n"), Path::new("."), None);
-        assert!(matches!(j.verdict, Verdict::Vacuous { .. }), "{:?}", j.verdict);
+        let j = judge_ran_with(
+            &s,
+            &ran("test-shard: 1024 credited test(s) not run\n"),
+            Path::new("."),
+            None,
+        );
+        assert!(
+            matches!(j.verdict, Verdict::Vacuous { .. }),
+            "{:?}",
+            j.verdict
+        );
     }
 
     #[test]
@@ -1954,7 +2037,10 @@ mod crash_base_tests {
             &["a::b".to_string(), "c::d".to_string()],
         );
         assert!(cmd.contains("MASON_CRASH_ALL=1"), "{cmd}");
-        assert!(cmd.ends_with("cargo test -- --exact 'a::b' 'c::d'"), "{cmd}");
+        assert!(
+            cmd.ends_with("cargo test -- --exact 'a::b' 'c::d'"),
+            "{cmd}"
+        );
     }
 
     #[test]
@@ -2017,7 +2103,8 @@ mod tests {
     }
 
     fn seed(s: &mason_store::Store, suite: &str, test: &str) {
-        s.ledger_seen_red(suite, test, "base", "abc", 1_000).unwrap();
+        s.ledger_seen_red(suite, test, "base", "abc", 1_000)
+            .unwrap();
     }
 
     #[test]
