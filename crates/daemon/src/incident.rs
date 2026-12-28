@@ -1,0 +1,725 @@
+// SPDX-License-Identifier: GPL-3.0-or-later
+
+//! One incident per break of the base branch (task 4320).
+//!
+//! Each place that notices a red reports it here ([`report`]). A red joins the open incident
+//! that shares a failing name or the same first error (run-specific parts removed), or one whose
+//! names its failing exit script ran into. Joining adds the names and evidence to the incident's
+//! fix task and files nothing; only a red no incident knows opens one. A commit alone never
+//! joins: distinct causes at one commit stay apart, as the known-red ceiling counts them.
+//!
+//! An incident is closed by the tip's verdict ([`on_verdict`]) or by a close that MASON proved
+//! for its fix task ([`closed_by`]). One whose fix landed and whose name is still red reopens
+//! the landed task instead of filing a second one.
+//!
+//! The incidents of a project are one JSON value in the store's `meta` table. Nothing here
+//! excuses a red: a red that joins is still red.
+
+use crate::daemon::{now_ms, Daemon};
+use mason_core::{Effect, EventKind, LandedOutcome, Priority, ProjectId, State, TaskId};
+use mason_core::{Task, TrustSource};
+use mason_landing::git;
+use serde_json::{json, Value};
+use std::sync::{Arc, Mutex};
+use std::time::{Duration, Instant};
+
+/// Serialises every read and rewrite of the incidents, and with them every filing.
+static LOCK: Mutex<()> = Mutex::new(());
+
+/// Closed incidents kept per project.
+const KEEP_CLOSED: usize = 50;
+
+/// How long the run at the tip may wait for a test slot before the red is filed without it.
+const PROBE_WAIT: Duration = Duration::from_secs(600);
+
+/// A red as one filer saw it.
+#[derive(Clone, Debug)]
+pub struct Red<'a> {
+    pub project: ProjectId,
+    /// The suite or CI workflow; empty when none is named.
+    pub suite: &'a str,
+    /// The failing tests and scripts, when the run named them.
+    pub names: Vec<String>,
+    /// The first error; empty when there is none.
+    pub error: &'a str,
+    /// The run's output, read for what a failing exit script ran into.
+    pub output: &'a str,
+    /// The base commit it was seen at.
+    pub at: &'a str,
+    /// The line a fix task that this red joins is given; may be empty.
+    pub evidence: String,
+    /// The red stops work: its fix is urgent.
+    pub urgent: bool,
+    /// Join an incident whose names `output` mentions, whatever failed (a diagnosis).
+    pub by_mention: bool,
+}
+
+impl<'a> Red<'a> {
+    pub fn new(project: ProjectId, suite: &'a str, at: &'a str) -> Red<'a> {
+        Red {
+            project,
+            suite,
+            names: vec![],
+            error: "",
+            output: "",
+            at,
+            evidence: String::new(),
+            urgent: true,
+            by_mention: false,
+        }
+    }
+}
+
+/// The fix task to file for a red that no incident knows.
+pub struct Filing {
+    pub title: String,
+    pub body: String,
+    pub priority: Priority,
+    pub trust: TrustSource,
+    pub proposed: bool,
+    pub explored: bool,
+    pub blockers: Vec<TaskId>,
+}
+
+impl Filing {
+    /// An urgent owner task, as the red filers file them.
+    pub fn urgent(title: String, body: String) -> Filing {
+        Filing {
+            title,
+            body,
+            priority: Priority::Urgent,
+            trust: TrustSource::Owner,
+            proposed: false,
+            explored: false,
+            blockers: vec![],
+        }
+    }
+}
+
+/// Where an incident stands.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub enum Status {
+    #[default]
+    Open,
+    /// Its fix task has landed; the tip has not proved its names green.
+    FixLanded,
+    Closed,
+}
+
+impl Status {
+    pub fn name(self) -> &'static str {
+        match self {
+            Status::Open => "open",
+            Status::FixLanded => "fix landed",
+            Status::Closed => "closed",
+        }
+    }
+
+    fn parse(s: &str) -> Status {
+        match s {
+            "fix landed" => Status::FixLanded,
+            "closed" => Status::Closed,
+            _ => Status::Open,
+        }
+    }
+}
+
+/// One break of the base branch.
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct Incident {
+    pub id: u64,
+    pub names: Vec<String>,
+    /// First errors, normalised.
+    pub errors: Vec<String>,
+    /// The first commit it was seen red at, when known.
+    pub first_bad: String,
+    /// The latest commit it was seen red at.
+    pub last_bad: String,
+    pub fix: Option<u64>,
+    pub state: Status,
+    pub opened_ms: u64,
+    /// The commit that closed it.
+    pub closed_by: String,
+}
+
+impl Incident {
+    fn json(&self) -> Value {
+        json!({
+            "id": self.id, "names": self.names, "errors": self.errors,
+            "first_bad": self.first_bad, "last_bad": self.last_bad, "fix": self.fix,
+            "state": self.state.name(), "opened_ms": self.opened_ms,
+            "closed_by": self.closed_by,
+        })
+    }
+
+    fn of(v: &Value) -> Incident {
+        let text = |k: &str| v[k].as_str().unwrap_or("").to_string();
+        let list = |k: &str| -> Vec<String> {
+            v[k].as_array()
+                .into_iter()
+                .flatten()
+                .filter_map(|x| x.as_str().map(String::from))
+                .collect()
+        };
+        Incident {
+            id: v["id"].as_u64().unwrap_or(0),
+            names: list("names"),
+            errors: list("errors"),
+            first_bad: text("first_bad"),
+            last_bad: text("last_bad"),
+            fix: v["fix"].as_u64(),
+            state: Status::parse(&text("state")),
+            opened_ms: v["opened_ms"].as_u64().unwrap_or(0),
+            closed_by: text("closed_by"),
+        }
+    }
+
+    /// The card's line: the names, the age, the fix and the state.
+    pub fn line(&self, base: &str, now: u64) -> String {
+        let mut what: Vec<String> = self.names.iter().take(3).map(|n| format!("`{n}`")).collect();
+        if self.names.len() > 3 {
+            what.push(format!("and {} more", self.names.len() - 3));
+        }
+        if what.is_empty() {
+            what.extend(self.errors.first().cloned());
+        }
+        let mins = now.saturating_sub(self.opened_ms) / 60_000;
+        let age = if mins < 60 {
+            format!("{mins} min")
+        } else {
+            format!("{} h", mins / 60)
+        };
+        let fix = self
+            .fix
+            .map_or_else(|| "no fix task".to_string(), |n| format!("fix #{n}"));
+        let what = if what.is_empty() {
+            String::new()
+        } else {
+            format!(" {}", what.join(", "))
+        };
+        format!(
+            "{base} red for {age}:{what} ({fix}, {})",
+            self.state.name()
+        )
+    }
+}
+
+fn key(project: &str) -> String {
+    format!("incidents:{project}")
+}
+
+fn load(d: &Daemon, project: &str) -> Vec<Incident> {
+    d.store
+        .meta(&key(project))
+        .ok()
+        .flatten()
+        .and_then(|s| serde_json::from_str::<Value>(&s).ok())
+        .and_then(|v| v.as_array().map(|a| a.iter().map(Incident::of).collect()))
+        .unwrap_or_default()
+}
+
+fn save(d: &Daemon, project: &str, list: &[Incident]) {
+    let closed = list.iter().filter(|i| i.state == Status::Closed).count();
+    let mut drop = closed.saturating_sub(KEEP_CLOSED);
+    let kept: Vec<Value> = list
+        .iter()
+        .filter(|i| {
+            let old = i.state == Status::Closed && drop > 0;
+            if old {
+                drop -= 1;
+            }
+            !old
+        })
+        .map(Incident::json)
+        .collect();
+    let text = Value::Array(kept).to_string();
+    if let Err(e) = d
+        .store
+        .edit_meta(&key(project), move |_| Some(text.clone()))
+    {
+        tracing::warn!(project, "cannot keep the incidents: {e}");
+    }
+}
+
+fn lock() -> std::sync::MutexGuard<'static, ()> {
+    LOCK.lock().unwrap_or_else(|e| e.into_inner())
+}
+
+fn task_of(d: &Daemon, n: u64) -> Option<Task> {
+    d.world().ok()?.tasks.get(&TaskId(n)).cloned()
+}
+
+fn landed(t: &Task) -> bool {
+    t.state == State::Landed && t.landed == Some(LandedOutcome::Merged)
+}
+
+/// Set each unclosed incident's state from its fix task.
+fn refresh(d: &Daemon, list: &mut [Incident]) {
+    for i in list.iter_mut().filter(|i| i.state != Status::Closed) {
+        let done = i.fix.and_then(|n| task_of(d, n)).is_some_and(|t| landed(&t));
+        i.state = if done {
+            Status::FixLanded
+        } else {
+            Status::Open
+        };
+    }
+}
+
+/// The unclosed incidents of `project`, oldest first.
+pub fn open_of(d: &Daemon, project: &str) -> Vec<Incident> {
+    let mut list = load(d, project);
+    refresh(d, &mut list);
+    list.retain(|i| i.state != Status::Closed);
+    list
+}
+
+/// Every incident of `project` that is kept, the closed ones too.
+pub fn all_of(d: &Daemon, project: &str) -> Vec<Incident> {
+    let mut list = load(d, project);
+    refresh(d, &mut list);
+    list
+}
+
+// ---- matching ---------------------------------------------------------------------------------
+
+/// A name that says which test or script failed (not `build` or a compiler line).
+fn real(n: &str) -> bool {
+    n != "build"
+        && mason_testing::gates::is_test_name(n)
+        && !crate::baselift::is_pseudo(n)
+        && crate::exhausted::ran(n)
+}
+
+/// `error` with its run-specific parts removed, when it says enough to tell one cause from
+/// another: a line every red of a kind shows (`assertion failed`, `cargo-workspace failed`)
+/// does not.
+pub fn telling(error: &str) -> Option<String> {
+    let n = mason_testing::basered::normalise(error);
+    let low = n.to_lowercase();
+    let generic = [
+        "assertion left",
+        "assertion failed",
+        "process exited",
+        "could not compile",
+        "test failed, to rerun",
+        "build failed",
+        "test result:",
+        "exit status",
+        "thread 'main' panicked",
+        "thread '<unnamed>' panicked",
+    ];
+    let words = low.split(' ').count();
+    let empty = n.len() < 10
+        || generic.iter().any(|g| low.contains(g))
+        || (words <= 2 && low.ends_with(" failed"))
+        || (low.starts_with("test ") && low.ends_with(" fails"));
+    (!empty).then_some(n)
+}
+
+/// The lines of `output` that report a failure.
+fn failing_lines(output: &str) -> String {
+    output
+        .lines()
+        .filter(|l| {
+            let low = l.to_lowercase();
+            !low.contains("0 failed")
+                && !l.trim_start().starts_with("PASS")
+                && ["fail", "panicked", "error"].iter().any(|w| low.contains(w))
+        })
+        .collect::<Vec<_>>()
+        .join("\n")
+}
+
+fn matches(i: &Incident, red: &Red) -> bool {
+    let names: Vec<&String> = red.names.iter().filter(|n| real(n)).collect();
+    if names.iter().any(|n| i.names.contains(n)) {
+        return true;
+    }
+    if telling(red.error).is_some_and(|e| i.errors.contains(&e)) {
+        return true;
+    }
+    let script = names
+        .iter()
+        .any(|n| crate::suites::is_script_id(crate::suites::exit_id(n)));
+    let text = if red.by_mention {
+        red.output.to_string()
+    } else if script {
+        failing_lines(red.output)
+    } else {
+        return false;
+    };
+    i.names
+        .iter()
+        .any(|n| mason_core::ci_watch::mentions(&text, n))
+}
+
+/// Keep what `red` says on the incident.
+fn absorb(i: &mut Incident, red: &Red) {
+    for n in red.names.iter().filter(|n| real(n)) {
+        if !i.names.contains(n) {
+            i.names.push(n.clone());
+        }
+    }
+    if let Some(e) = telling(red.error) {
+        if !i.errors.contains(&e) {
+            i.errors.push(e);
+        }
+    }
+    if i.first_bad.is_empty() {
+        i.first_bad = red.at.to_string();
+    }
+    if !red.at.is_empty() {
+        i.last_bad = red.at.to_string();
+    }
+}
+
+/// Add the red's names and evidence to the fix task. An urgent red raises it and marks its own
+/// check, so a light landing of the fix still runs that check.
+fn add_to_task(d: &Arc<Daemon>, task: u64, red: &Red) {
+    let Some(t) = task_of(d, task) else { return };
+    if t.state.is_terminal() {
+        return;
+    }
+    let mut lines: Vec<String> = red
+        .names
+        .iter()
+        .filter(|n| real(n) && !t.body.contains(&format!("`{n}`")))
+        .map(|n| format!("- `{n}`"))
+        .collect();
+    lines.push(red.evidence.clone());
+    if red.urgent && !red.suite.is_empty() && !red.at.is_empty() {
+        let checks = crate::redfix::checks_of([t.body.as_str()]);
+        if !checks.iter().any(|c| c == red.suite) {
+            lines.push(crate::redfix::mark_line(&crate::redfix::signature(
+                red.suite, red.at,
+            )));
+        }
+    }
+    let body = crate::redfix::with_lines(&t.body, &lines);
+    let priority = if red.urgent {
+        Priority::Urgent
+    } else {
+        t.priority
+    };
+    if body.is_none() && priority == t.priority {
+        return;
+    }
+    let _ = d.emit(EventKind::TrackerEdited {
+        task: t.id,
+        title: t.title.clone(),
+        body: body.unwrap_or(t.body),
+        priority,
+    });
+}
+
+/// Send the landed fix task back to developing with the red as its feedback.
+fn reopen_fix(d: &Arc<Daemon>, task: u64, red: &Red) -> bool {
+    let names = red.names.join(", ");
+    let reason = format!(
+        "still red on the base after the fix landed, at {}",
+        crate::basecheck::short(red.at)
+    );
+    let feedback = format!(
+        "Your fix landed and the base is {reason}.\nFailing: {names}\nFirst error: {}\n{}\n",
+        red.error, red.evidence
+    );
+    if !crate::jobs::reopen(d, TaskId(task), &reason, &feedback) {
+        return false;
+    }
+    add_to_task(d, task, red);
+    true
+}
+
+fn emit(d: &Arc<Daemon>, project: ProjectId, f: Filing) -> Option<u64> {
+    let a = d
+        .emit(EventKind::TaskFiled {
+            project,
+            title: f.title,
+            body: f.body,
+            priority: f.priority,
+            trust: f.trust,
+            explored: f.explored,
+            proposed: f.proposed,
+            blockers: f.blockers,
+            not_before: None,
+        })
+        .map_err(|e| tracing::warn!("fix task not filed: {e}"))
+        .ok()?;
+    a.effects.iter().find_map(|e| match e {
+        Effect::TaskCreated { task } => Some(task.0),
+        _ => None,
+    })
+}
+
+fn name_of(d: &Daemon, pid: ProjectId) -> Option<String> {
+    d.project(pid).map(|p| p.id.clone())
+}
+
+/// The incident that holds `task`, else the one `red` matches, else a new one. It gets `task`.
+fn hold(d: &Daemon, list: &mut Vec<Incident>, task: u64, red: &Red) {
+    let open = |i: &&mut Incident| i.state != Status::Closed;
+    let at = list
+        .iter_mut()
+        .filter(open)
+        .position(|i| i.fix == Some(task))
+        .or_else(|| list.iter_mut().filter(open).position(|i| matches(i, red)));
+    match at {
+        Some(at) => {
+            let Some(i) = list.iter_mut().filter(open).nth(at) else {
+                return;
+            };
+            absorb(i, red);
+            if i.fix.and_then(|n| task_of(d, n)).is_none_or(|t| {
+                t.state.is_terminal() && !landed(&t)
+            }) {
+                i.fix = Some(task);
+            }
+        }
+        None => open_new(list, Some(task), red),
+    }
+}
+
+fn open_new(list: &mut Vec<Incident>, fix: Option<u64>, red: &Red) {
+    let mut i = Incident {
+        id: list.iter().map(|i| i.id).max().unwrap_or(0) + 1,
+        fix,
+        opened_ms: now_ms(),
+        ..Incident::default()
+    };
+    absorb(&mut i, red);
+    list.push(i);
+}
+
+/// `red` is on the fix task `task`, which a filer found for itself: keep it on that task's
+/// incident and give the task the names and evidence.
+pub fn attach(d: &Arc<Daemon>, task: u64, red: &Red) {
+    let Some(project) = name_of(d, red.project) else {
+        return;
+    };
+    let _g = lock();
+    let mut list = load(d, &project);
+    refresh(d, &mut list);
+    hold(d, &mut list, task, red);
+    add_to_task(d, task, red);
+    save(d, &project, &list);
+}
+
+/// The one way a red of the base is filed. `known` is the filer's own look for a task that
+/// already covers it; `make` builds the task for a red nothing holds, or `None` to file nothing.
+/// Returns the task the red is on now; `None` when it is fixed on the tip or nothing was filed.
+///
+/// Must not be called with [`crate::basecheck::FILING`] held: it may run tests.
+pub fn report(
+    d: &Arc<Daemon>,
+    red: &Red,
+    known: impl FnOnce() -> Option<u64>,
+    make: impl FnOnce() -> Option<Filing>,
+) -> Option<u64> {
+    let project = name_of(d, red.project)?;
+    if fixed_on_tip(d, red) {
+        tracing::info!(
+            project = %project,
+            suite = red.suite,
+            at = red.at,
+            names = ?red.names,
+            "red already fixed on the tip: nothing filed"
+        );
+        return None;
+    }
+    let _g = lock();
+    let mut list = load(d, &project);
+    refresh(d, &mut list);
+    if let Some(task) = known() {
+        hold(d, &mut list, task, red);
+        add_to_task(d, task, red);
+        save(d, &project, &list);
+        return Some(task);
+    }
+    let found = list
+        .iter()
+        .position(|i| i.state != Status::Closed && matches(i, red));
+    if let Some(at) = found {
+        let fix = list[at].fix.and_then(|n| task_of(d, n));
+        let joined = match fix {
+            // A ticket still waiting for the owner's approval fixes nothing that stops work.
+            Some(t) if !(t.state.is_terminal() || red.urgent && t.state == State::Proposed) => {
+                add_to_task(d, t.id.0, red);
+                Some(t.id.0)
+            }
+            Some(t) if landed(&t) && reopen_fix(d, t.id.0, red) => {
+                list[at].state = Status::Open;
+                Some(t.id.0)
+            }
+            _ => None,
+        };
+        let joined = joined.or_else(|| {
+            let task = emit(d, red.project, make()?)?;
+            list[at].fix = Some(task);
+            list[at].state = Status::Open;
+            Some(task)
+        });
+        absorb(&mut list[at], red);
+        save(d, &project, &list);
+        return joined;
+    }
+    let task = emit(d, red.project, make()?)?;
+    open_new(&mut list, Some(task), red);
+    save(d, &project, &list);
+    Some(task)
+}
+
+// ---- the tip ----------------------------------------------------------------------------------
+
+/// Is the red of an older commit already gone on the tip? A green verdict of the tip says so for
+/// tests; otherwise the failing names are run there. Anything that cannot be told is `false`.
+fn fixed_on_tip(d: &Arc<Daemon>, red: &Red) -> bool {
+    let Some(p) = d.project(red.project).cloned() else {
+        return false;
+    };
+    if red.at.len() < 7 || !red.at.bytes().all(|b| b.is_ascii_hexdigit()) {
+        return false;
+    }
+    let commit = |rev: &str| {
+        git::rev_parse(&p.path, &format!("{rev}^{{commit}}"))
+            .ok()
+            .map(|s| s.trim().to_string())
+    };
+    let (Some(at), Some(tip)) = (commit(red.at), commit(&p.base_ref())) else {
+        return false;
+    };
+    if at == tip || !git::is_ancestor(&p.path, &at, &tip) {
+        return false;
+    }
+    let scripts = red
+        .names
+        .iter()
+        .any(|n| crate::suites::is_script_id(crate::suites::exit_id(n)));
+    let green = crate::base_verdict::verdict_of(d, &p.id, &tip)
+        .is_some_and(|v| v.state == crate::base_verdict::State::Green);
+    // Not every exit script is part of a verdict, so those are run.
+    if green && !scripts {
+        return true;
+    }
+    if red.names.is_empty() || !red.names.iter().all(|n| real(n)) {
+        return false;
+    }
+    let def = d.current_def(red.project);
+    let suite = def.testing.suite(red.suite).cloned().or_else(|| {
+        let name = crate::full_causes::suite_of(d, red.project, scripts, &[])?;
+        def.testing.suite(&name).cloned()
+    });
+    let Some(suite) = suite else { return false };
+    let started = Instant::now();
+    crate::redwatch::probe(d, red.project, &suite, &tip, &red.names, &|| {
+        started.elapsed() > PROBE_WAIT
+    })
+    .is_some_and(|failing| failing.is_empty())
+}
+
+/// The tip's verdict `v` is in. A green one closes every incident it covers: one seen no later
+/// than that commit with none of its names still in the known-red ledger. A red one that names a
+/// test of an incident whose fix has landed reopens that fix.
+pub fn on_verdict(d: &Arc<Daemon>, pid: ProjectId, v: &crate::base_verdict::Verdict) {
+    let Some(p) = d.project(pid).cloned() else {
+        return;
+    };
+    let _g = lock();
+    let mut list = load(d, &p.id);
+    if list.iter().all(|i| i.state == Status::Closed) {
+        return;
+    }
+    refresh(d, &mut list);
+    match v.state {
+        crate::base_verdict::State::Green => {
+            let now = now_ms();
+            let ledger = d.store.ledger().unwrap_or_default();
+            let known = |n: &String| {
+                ledger.iter().any(|r| {
+                    r.source == "base" && r.project == p.id && r.expires_at > now && &r.test == n
+                })
+            };
+            let real_commit = |rev: &str| git::rev_parse(&p.path, &format!("{rev}^{{commit}}")).ok();
+            for i in list.iter_mut().filter(|i| i.state != Status::Closed) {
+                let newer = real_commit(&i.last_bad)
+                    .is_some_and(|at| !git::is_ancestor(&p.path, at.trim(), &v.sha));
+                if newer || i.names.iter().any(known) {
+                    continue;
+                }
+                i.state = Status::Closed;
+                i.closed_by = v.sha.clone();
+                tracing::info!(project = %p.id, incident = i.id, "closed: green at {}", v.sha);
+            }
+        }
+        crate::base_verdict::State::Red => {
+            for i in list.iter_mut().filter(|i| i.state == Status::FixLanded) {
+                let still: Vec<String> = v
+                    .reds
+                    .iter()
+                    .filter(|r| i.names.contains(&r.test))
+                    .map(|r| r.test.clone())
+                    .collect();
+                let (Some(first), Some(task)) = (v.reds.iter().find(|r| still.contains(&r.test)), i.fix)
+                else {
+                    continue;
+                };
+                let mut red = Red::new(pid, &first.suite, &v.sha);
+                red.names = still;
+                red.evidence = format!(
+                    "Still red at {} after this fix landed.",
+                    crate::basecheck::short(&v.sha)
+                );
+                if reopen_fix(d, task, &red) {
+                    i.state = Status::Open;
+                    absorb(i, &red);
+                }
+            }
+        }
+        crate::base_verdict::State::Untested => return,
+    }
+    save(d, &p.id, &list);
+}
+
+/// MASON proved that `commit` fixed what `task` was filed for and closed the task: its incident
+/// closes with it.
+pub fn closed_by(d: &Daemon, pid: ProjectId, task: u64, commit: &str) {
+    let Some(project) = name_of(d, pid) else {
+        return;
+    };
+    let _g = lock();
+    let mut list = load(d, &project);
+    let mut any = false;
+    for i in list
+        .iter_mut()
+        .filter(|i| i.state != Status::Closed && i.fix == Some(task))
+    {
+        i.state = Status::Closed;
+        i.closed_by = commit.to_string();
+        any = true;
+    }
+    if any {
+        save(d, &project, &list);
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::telling;
+
+    #[test]
+    fn a_line_every_red_shows_tells_nothing() {
+        for e in [
+            "",
+            "cargo-workspace failed",
+            "test a::b fails",
+            "assertion `left == right` failed",
+            "error: could not compile `x` (lib) due to 1 previous error",
+        ] {
+            assert_eq!(telling(e), None, "{e}");
+        }
+        assert_eq!(
+            telling("no row for MASON_X in census.tsv at line 12"),
+            telling("no row for MASON_X in census.tsv at line 40")
+        );
+        assert!(telling("first error").is_some());
+    }
+}

@@ -504,7 +504,7 @@ pub fn running_of(d: &Daemon, key: &str) -> Option<(u64, u64, String)> {
 pub fn current(d: &Daemon, project: &str) -> Vec<mason_protocol::ProjectProblem> {
     let Ok(w) = d.world() else { return vec![] };
     let ctx = crate::views::Ctx::new(d, &w);
-    let mut v = crate::projects_view::projects(&ctx);
+    let mut v = crate::projects_view::cards(&ctx, false);
     v.cards
         .iter_mut()
         .find(|c| c.project == project)
@@ -1523,6 +1523,39 @@ fn file_explored(
     blockers: Vec<TaskId>,
     filing: &Filing,
 ) -> Result<TaskId, String> {
+    // A fix of the red base joins the incident of the break it names (task 4320).
+    if let Some(sig) = filing
+        .mark
+        .as_deref()
+        .and_then(crate::redfix::signature_of)
+        .filter(|_| blockers.is_empty())
+    {
+        let (suite, at) = sig.rsplit_once('@').unwrap_or((sig, ""));
+        let at = at.split('.').next().unwrap_or_default();
+        let mut red = crate::incident::Red::new(pid, suite, at);
+        red.output = &body;
+        red.by_mention = true;
+        red.urgent = filing.priority == Priority::Urgent;
+        red.evidence = format!("Also diagnosed: {title}");
+        return crate::incident::report(
+            d,
+            &red,
+            || None,
+            || {
+                Some(crate::incident::Filing {
+                    title: title.chars().take(120).collect(),
+                    body: filing.body(body.clone()),
+                    priority: filing.priority,
+                    trust: filing.trust,
+                    proposed: false,
+                    explored: true,
+                    blockers,
+                })
+            },
+        )
+        .map(TaskId)
+        .ok_or_else(|| "the task was not created: fixed on the tip, or refused".to_string());
+    }
     let appended = d
         .emit(EventKind::TaskFiled {
             project: pid,

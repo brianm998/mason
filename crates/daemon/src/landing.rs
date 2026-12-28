@@ -22595,15 +22595,30 @@ impl Runner {
                 .and_then(|w| w.tasks.get(&TaskId(id)).map(|t| task_is_open(t.state)))
                 .unwrap_or(false)
         });
-        let mut fix = held.and_then(|h| h.fix).filter(|_| open);
-        // One task per red: an open one for these suites at this tip is the fix.
+        let held_fix = held.and_then(|h| h.fix).filter(|_| open);
+        // One task per break: an open one for these suites at this tip, or the incident's.
         let sig = crate::redfix::signature(&names, &tip);
-        if fix.is_none() {
-            fix = d.world().ok().and_then(|w| {
-                crate::redfix::open_task(w.tasks.values(), self.pid, &sig).map(|t| t.id.0)
-            });
-        }
-        if fix.is_none() {
+        let failing: Vec<String> = real_red
+            .iter()
+            .filter_map(|s| r.failing.get(s))
+            .flatten()
+            .cloned()
+            .collect();
+        let first = crate::base_fix_once::first_error(&r.notes);
+        let output = r.notes.join("\n");
+        let mut red = crate::incident::Red::new(self.pid, &names, &tip);
+        red.names = failing;
+        red.error = &first;
+        red.output = &output;
+        red.evidence = format!("Also red: {reason}");
+        let known = || {
+            held_fix.or_else(|| {
+                d.world().ok().and_then(|w| {
+                    crate::redfix::open_task(w.tasks.values(), self.pid, &sig).map(|t| t.id.0)
+                })
+            })
+        };
+        let fix = crate::incident::report(d, &red, known, || {
             let landed = d
                 .store
                 .batches(Some(&p.id), 500)
@@ -22626,26 +22641,11 @@ impl Runner {
                 r.notes.join("\n"),
                 crate::redfix::mark_line(&sig)
             );
-            fix = d
-                .emit(EventKind::TaskFiled {
-                    project: self.pid,
-                    title: format!("Fix or revert: {names} red after batch #{cb} landed alone"),
-                    body,
-                    priority: Priority::Urgent,
-                    trust: TrustSource::Owner,
-                    explored: false,
-                    proposed: false,
-                    blockers: vec![],
-                    not_before: None,
-                })
-                .ok()
-                .and_then(|a| {
-                    a.effects.iter().find_map(|e| match e {
-                        Effect::TaskCreated { task } => Some(task.0),
-                        _ => None,
-                    })
-                });
-        }
+            Some(crate::incident::Filing::urgent(
+                format!("Fix or revert: {names} red after batch #{cb} landed alone"),
+                body,
+            ))
+        });
         // The red is on the base at this tip: later batches and checks see it as red on develop
         // (the known-red record) instead of blaming their own members (#3012). It keeps how each
         // failed, so another failure of the same test is not excused.
@@ -23091,32 +23091,27 @@ impl Runner {
         } else if tier.on_red.as_deref() == Some("freeze") && frozen.is_none() {
             let reason = format!("after batch #{batch_id} landed, {failed} went red on the base");
             let sig = crate::redfix::signature(&failed, commit);
-            let open_fix = d.world().ok().and_then(|w| {
-                crate::redfix::open_task(w.tasks.values(), self.pid, &sig).map(|t| t.id.0)
-            });
-            let fix = open_fix.or_else(|| {
-                d.emit(EventKind::TaskFiled {
-                    project: self.pid,
-                    title: format!("Fix the base: {failed} red after batch #{batch_id}"),
-                    body: format!(
-                        "{reason}.\n\n{}\n\n{}\n",
-                        r.notes.join("\n"),
+            let failing: Vec<String> = r.failing.values().flatten().cloned().collect();
+            let first = crate::base_fix_once::first_error(&r.notes);
+            let output = r.notes.join("\n");
+            let mut red = crate::incident::Red::new(self.pid, &failed, commit);
+            red.names = failing;
+            red.error = &first;
+            red.output = &output;
+            red.evidence = format!("Also red: {reason}");
+            let known = || {
+                d.world().ok().and_then(|w| {
+                    crate::redfix::open_task(w.tasks.values(), self.pid, &sig).map(|t| t.id.0)
+                })
+            };
+            let fix = crate::incident::report(d, &red, known, || {
+                Some(crate::incident::Filing::urgent(
+                    format!("Fix the base: {failed} red after batch #{batch_id}"),
+                    format!(
+                        "{reason}.\n\n{output}\n\n{}\n",
                         crate::redfix::mark_line(&sig)
                     ),
-                    priority: Priority::Urgent,
-                    trust: TrustSource::Owner,
-                    explored: false,
-                    proposed: false,
-                    blockers: vec![],
-                    not_before: None,
-                })
-                .ok()
-                .and_then(|a| {
-                    a.effects.iter().find_map(|e| match e {
-                        Effect::TaskCreated { task } => Some(task.0),
-                        _ => None,
-                    })
-                })
+                ))
             });
             let _ = d.store.set_freeze(&p.id, &reason, fix, now_ms());
             PostLandEnd::Red(match fix {

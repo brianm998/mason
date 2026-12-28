@@ -192,6 +192,12 @@ pub fn ask(c: &Ctx, a: &Value) {
         });
         // Not closed: ask, as for any other close.
         if closed.is_ok() {
+            // Its incident closes with it when a commit proves the fix (task 4320).
+            if let Some(sha) = a["fixed_by"].as_str().filter(|s| is_hash(s)) {
+                if fixes_the_red(c, &body, sha) {
+                    crate::incident::closed_by(d, c.project_id, c.task.0, sha);
+                }
+            }
             let _ = d.store.record_intervention(
                 "fix_moot",
                 Some(c.task.0),
