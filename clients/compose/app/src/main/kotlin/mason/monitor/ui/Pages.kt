@@ -561,7 +561,8 @@ private fun TaskDetail(model: MonitorModel, d: TaskDetailView, loading: Boolean 
     }
     if (ctl.stepSquares) {
         Row(horizontalArrangement = Arrangement.spacedBy(theme.spacing), verticalAlignment = Alignment.CenterVertically) {
-            ProgressCells(model, r.progress, r.slow)
+            // Another task, or the first page after a reconnect, shows its values at once.
+            key(r.id, model.detailFrom) { ProgressCells(model, r.progress, r.slow) }
             if (r.typical.isNotEmpty()) Text(r.typical, style = theme.small())
         }
         r.progress.running?.let { ProgressDetail(model, it) }

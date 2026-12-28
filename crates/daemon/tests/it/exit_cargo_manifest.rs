@@ -247,6 +247,15 @@ fn both_runners_fail_a_script_whose_row_matches_nothing_and_pass_one_that_matche
             .env("MASON_CARGO_RUN_LOG", log)
             .env("MASON_EXIT_ONLY", "scripts/exit/s55.sh")
             .env_remove("MASON_EXIT_SHARD")
+            .env(
+                "PATH",
+                format!(
+                    "{}:{}",
+                    f.root.join("fakebin").display(),
+                    std::env::var("PATH").unwrap_or_default()
+                ),
+            )
+            .env_remove("MASON_REAL_CARGO")
             .output()
             .unwrap();
         (
@@ -263,14 +272,68 @@ fn both_runners_fail_a_script_whose_row_matches_nothing_and_pass_one_that_matche
         "{a_err}"
     );
     assert!(!c_ok && c_out.contains("FAIL s55"), "{c_out}");
+    // The changed-scripts runner runs the row its log lacks; the fake cargo names no such test.
     assert!(
         c_out.contains("manifest row s55 mason-daemon --lib needed_test matched no passing test"),
         "{c_out}"
     );
+    assert!(f.cargo_calls() > 0, "{c_out}");
     let hit = f.log("test a::needed_test ... ok\n");
     let (a_ok, a_err, c_ok, c_out) = run(&hit);
     assert!(a_ok, "{a_err}");
     assert!(c_ok && c_out.contains("PASS s55"), "{c_out}");
+}
+
+/// #4309: the cargo run beside the exit scripts may be narrowed to the change, so a row its log
+/// lacks runs through cargo. It stays red when the run fails, names no test for a filter, or has a
+/// matching test ignored.
+#[test]
+fn the_changed_runner_runs_a_row_its_log_lacks_and_judges_that_run() {
+    let f = fx("s55 mason-daemon --lib needed_test other_test\n");
+    fs::write(f.root.join("scripts/exit/s55.sh"), OTHER_LINE).unwrap();
+    let log = f.log("test a::something_else ... ok\n");
+    let run = |lines: &str, rc: u8| {
+        fs::write(
+            f.root.join("fakebin/cargo"),
+            format!("#!/bin/sh\ncat <<'EOT'\n{lines}\nEOT\nexit {rc}\n"),
+        )
+        .unwrap();
+        let o = Command::new("bash")
+            .arg(f.root.join("scripts/run-changed-exit-scripts.sh"))
+            .current_dir(&f.root)
+            .env(
+                "PATH",
+                format!(
+                    "{}:{}",
+                    f.root.join("fakebin").display(),
+                    std::env::var("PATH").unwrap_or_default()
+                ),
+            )
+            .env("MASON_CARGO_RUN_LOG", &log)
+            .env("MASON_EXIT_ONLY", "scripts/exit/s55.sh")
+            .env_remove("MASON_REAL_CARGO")
+            .env_remove("MASON_EXIT_SHARD")
+            .output()
+            .unwrap();
+        (
+            o.status.success(),
+            String::from_utf8_lossy(&o.stdout).into_owned(),
+        )
+    };
+    let both = "test a::needed_test ... ok\ntest a::other_test ... ok\n\
+        test result: ok. 2 passed; 0 failed";
+    let (ok, out) = run(both, 0);
+    assert!(ok && out.contains("PASS s55"), "{out}");
+    let (ok, out) = run(both, 101);
+    assert!(!ok && out.contains("FAIL s55"), "{out}");
+    let (ok, out) = run(
+        "test a::needed_test ... ok\ntest result: ok. 1 passed; 0 failed",
+        0,
+    );
+    assert!(!ok && out.contains("FAIL s55"), "{out}");
+    let ignored = format!("test a::other_test_slow ... ignored\n{both}");
+    let (ok, out) = run(&ignored, 0);
+    assert!(!ok && out.contains("FAIL s55"), "{out}");
 }
 
 #[test]

@@ -4098,7 +4098,7 @@ impl TestChecks {
                                 .map(|n| shell_word(n))
                                 .collect::<Vec<_>>()
                                 .join(" ");
-                            let (pk, f) = grouped(pk, &suite, &dc);
+                            let (mut pk, f) = grouped(pk, &suite, &dc);
                             if let Some(f) = &f {
                                 left_some = true;
                                 narrowed.push(format!("{name}: {}", f.note()));
@@ -4106,16 +4106,35 @@ impl TestChecks {
                             // Nothing of the change's pick is left: the reds run by name.
                             if f.is_some_and(|f| f.nothing()) {
                                 suite.command = t.replace("{tests}", &tests);
+                                auto_narrowed = true;
                             } else {
-                                suite.command = both_commands(
-                                    &t.replace("{tests}", &tests),
-                                    &crate::scope::expand(&dc, &pk, false),
-                                );
-                                if let Some(db) = &suite.dev_build {
-                                    suite.build = Some(crate::scope::expand(db, &pk, true));
+                                let by_name = t.replace("{tests}", &tests);
+                                // The two runs are one command, and one argument.
+                                let fit = crate::suites::fit_narrow(&mut pk, |n| {
+                                    let dev = crate::scope::expand(&dc, n, false);
+                                    both_commands(&by_name, &dev)
+                                        .len()
+                                        .max(crate::suites::narrowed_len(&suite, n))
+                                });
+                                match fit {
+                                    Ok(widened) => {
+                                        narrowed
+                                            .extend(crate::suites::widened_note(&name, &widened));
+                                        suite.command = both_commands(
+                                            &by_name,
+                                            &crate::scope::expand(&dc, &pk, false),
+                                        );
+                                        if let Some(db) = &suite.dev_build {
+                                            suite.build = Some(crate::scope::expand(db, &pk, true));
+                                        }
+                                        auto_narrowed = true;
+                                    }
+                                    Err(len) => lines.push(format!(
+                                        "{name}: runs whole because {}",
+                                        crate::suites::too_long_why(len)
+                                    )),
                                 }
                             }
-                            auto_narrowed = true;
                         } else if from_green.is_some()
                             && kept.as_deref().is_some_and(|k| k.is_empty())
                         {
@@ -4136,6 +4155,7 @@ impl TestChecks {
                     }
                 } else if !scope.is_empty() {
                     let mut groups_said: Option<crate::group_run::Filtered> = None;
+                    let mut widened: Vec<String> = vec![];
                     let mut narrow = |scope: &CheckScope,
                                       tests_mode: bool|
                      -> Result<crate::scope::Narrow, String> {
@@ -4222,8 +4242,17 @@ impl TestChecks {
                         scope.changed || !scope.packages.is_empty(),
                         suite.dev_command.clone(),
                     ) {
-                        match narrow(scope, crate::scope::wants_tests(&dc)) {
+                        let picked =
+                            narrow(scope, crate::scope::wants_tests(&dc)).and_then(|mut n| {
+                                widened = crate::suites::fit_narrow(&mut n, |n| {
+                                    crate::suites::narrowed_len(&suite, n)
+                                })
+                                .map_err(crate::suites::too_long_why)?;
+                                Ok(n)
+                            });
+                        match picked {
                             Ok(n) => {
+                                narrowed.extend(crate::suites::widened_note(&name, &widened));
                                 if let Some(f) = &groups_said {
                                     left_some = true;
                                     narrowed.push(format!("{name}: {}", f.note()));
