@@ -12,9 +12,21 @@ use support::*;
 const TIERS: &str =
     "window = \"2s\"\nmax_size = 4\n[[tier]]\nname = \"batch\"\nsuites = [\"alpha\", \"beta\"]\n";
 
+/// A fast-tracked task runs its skipped suites in an entry check of its own first (#4454). Here
+/// that check finds the tree clean, so the red is left for the batch under test to find.
+const ENTRY_CLEAN: &str = r#"#!/bin/sh
+case "${PWD##*/}" in scratch-entry*) rm -f a/red.alpha a/red.beta ;; esac
+exec sh checks.sh "$1"
+"#;
+
 fn world_compile() -> W {
-    world_built_tweaked(TIERS, "", &[], false, &|d| {
-        let d = d.replacen("[suite.beta]\n", "[suite.beta]\ncompile_only = true\n", 1);
+    world_built_tweaked(TIERS, "", &[("entry.sh", ENTRY_CLEAN)], false, &|d| {
+        let mut d = d.replacen("[suite.beta]\n", "[suite.beta]\ncompile_only = true\n", 1);
+        for n in ["alpha", "beta"] {
+            let command = format!("command = \"sh checks.sh {n}\"");
+            assert!(d.contains(&command), "suite {n} in the definition");
+            d = d.replacen(&command, &format!("command = \"sh entry.sh {n}\""), 1);
+        }
         d.replacen(
             "\"a/**\" = [\"alpha\"]",
             "\"a/**\" = [\"alpha\", \"beta\"]",
@@ -33,23 +45,6 @@ fn fast_track(w: &W, t: TaskId) {
             "brian",
             false,
             0,
-        )
-        .unwrap();
-}
-
-/// A fast-tracked task the owner also lands now: these worlds are red in a skipped or
-/// compile-only suite on purpose, which the entry check (#4454) would send back before the
-/// landing under test saw it.
-fn fast_track_now(w: &W, t: TaskId) {
-    fast_track(w, t);
-    w.d.store
-        .set_landing_flag(
-            t.0,
-            mason_daemon::suites::LAND_NOW_RUNNING,
-            "brian",
-            0,
-            None,
-            None,
         )
         .unwrap();
 }
@@ -84,7 +79,7 @@ fn a_tests_all_debt_skips_a_test_suite_and_keeps_a_compile_only_one() {
 fn a_fast_tracked_batch_runs_the_compile_only_suite_and_skips_the_test_suite() {
     let w = world_compile();
     // `alpha` would be red, but it is a test suite and is skipped; `beta` is clean.
-    let t = w.task_with("fast", &[("a/red.alpha", "x")], fast_track_now);
+    let t = w.task_with("fast", &[("a/red.alpha", "x")], fast_track);
     wait_for("it to land", 240, || w.landed(t));
     assert!(w.on_main("a/red.alpha"));
     assert!(
@@ -99,7 +94,7 @@ fn a_fast_tracked_batch_runs_the_compile_only_suite_and_skips_the_test_suite() {
 #[test]
 fn a_compile_red_in_a_fast_tracked_batch_sends_back_the_member_that_caused_it() {
     let w = world_compile();
-    let bad = w.task_with("bad", &[("a/red.beta", "x")], fast_track_now);
+    let bad = w.task_with("bad", &[("a/red.beta", "x")], fast_track);
     wait_for("the culprit to go back", 240, || w.sent_back(bad).is_some());
     assert!(!w.landed(bad));
     assert!(!w.on_main("a/red.beta"));
