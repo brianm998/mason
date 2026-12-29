@@ -1756,7 +1756,13 @@ impl Daemon {
             .unwrap_or_else(|e| e.into_inner())
             .clone();
         let (mut unclaimed, mut parked) = (0u32, 0u32);
+        // A move asked for is a session taken here before the step has started.
+        let moving = self.provider_waits.moving_to(account);
         for t in w.tasks.values() {
+            if moving.contains(&t.id.0) && t.state.is_step() && !self.broker.has_lease(t.id) {
+                unclaimed += 1;
+                continue;
+            }
             if t.state.is_step()
                 && t.activity != approving
                 && !self.broker.has_lease(t.id)
@@ -2129,6 +2135,36 @@ impl Daemon {
                     ..Default::default()
                 };
                 (a.name.clone(), st)
+            })
+            .collect()
+    }
+
+    /// Every account's state for a side session (task 4593): held as the side gate reads it
+    /// (an account waiting for its check is not offered), paced, and one session to queue for
+    /// (a side session waits in the broker behind every step).
+    pub(crate) fn side_states(
+        &self,
+        routed: bool,
+    ) -> std::collections::BTreeMap<String, crate::proxy::AccountState> {
+        let now = now_ms();
+        let now_s = crate::usage::now_secs();
+        let world = self.world().ok();
+        self.hold_states()
+            .into_iter()
+            .map(|(name, mut st)| {
+                st.held = crate::holds::side_held_at(self, &name, now);
+                st.held_spent &= st.held.is_some();
+                st.paced = self
+                    .pace_hold(&name, now_s)
+                    .or_else(|| world.as_ref().and_then(|w| self.context_hold(w, &name)));
+                st.free = 1;
+                if let Some(a) = self.accounts.iter().find(|a| a.name == name) {
+                    if routed {
+                        st.windows = self.routing_windows_of(a, now_s);
+                    }
+                    st.no_usage = st.windows.is_empty() && crate::usage::reports_no_usage(a);
+                }
+                (name, st)
             })
             .collect()
     }
