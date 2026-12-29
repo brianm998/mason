@@ -101,9 +101,7 @@ pub fn project_for(d: &Daemon, name: Option<&str>, cwd: &Path) -> Result<Project
         .into_iter()
         .find(|(_, p)| git::common_dir(&p.path).map(real).as_ref() == Some(&here))
         .map(|(pid, _)| pid)
-        .ok_or_else(|| {
-            "this is not a worktree of a registered project: give --project".to_string()
-        })
+        .ok_or_else(|| "this is not a worktree of a registered project: give --project".to_string())
 }
 
 /// Check `req` and push it. `say` is told what is being done.
@@ -274,12 +272,19 @@ fn run(
             }
             let next = git::rev_parse(&p.path, &base_ref).map_err(|e| e.to_string())?;
             if git::is_ancestor(&p.path, &head, &next) {
-                return Ok(stopped(format!("nothing to push: {} already has it", p.base)));
+                return Ok(stopped(format!(
+                    "nothing to push: {} already has it",
+                    p.base
+                )));
             }
             let moved = files(&p.path, &base, &next)?;
             let ours = files(&p.path, &base, &commit)?;
             let again = checker.move_can_change(&wt, &base, &next, &ours, &moved);
-            say(&format!("{} moved to {}: folding it in", p.base, short(&next)));
+            say(&format!(
+                "{} moved to {}: folding it in",
+                p.base,
+                short(&next)
+            ));
             commit = fold(&wt, &p.base, &next, &head)?;
             base = next;
             if again {

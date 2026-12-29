@@ -387,7 +387,10 @@ impl Stack {
     /// own new commits folded into it (task 4328)?
     fn base_folded(&self, landed: &str) -> bool {
         !self.ahead.failed()
-            && !self.ahead.went_red.load(std::sync::atomic::Ordering::SeqCst)
+            && !self
+                .ahead
+                .went_red
+                .load(std::sync::atomic::Ordering::SeqCst)
             && *self
                 .folded
                 .get_or_init(|| git::only_base_folded_in(&self.repo, &self.sha, landed))
@@ -1325,7 +1328,17 @@ impl PushChecker {
         let cfg = read_config(d, pid).map_err(|e| e.to_string())?;
         let (ci, host) = (crate::services::ci(p)?, crate::services::host(p)?);
         let link = Arc::new(Link::default());
-        let r = Runner::new(d.clone(), pid, 0, vec![], cfg, PUSH_KIND.into(), link, ci, host);
+        let r = Runner::new(
+            d.clone(),
+            pid,
+            0,
+            vec![],
+            cfg,
+            PUSH_KIND.into(),
+            link,
+            ci,
+            host,
+        );
         Ok(PushChecker {
             r,
             def: d.current_def(pid),
@@ -1368,7 +1381,10 @@ impl PushChecker {
             let lint = self.r.cfg.tier("lint").map(|t| t.suites.clone());
             let mut suites = self.r.suites_between(&self.def, wt, base, &head);
             suites.retain(|s| !lint.as_ref().is_some_and(|l| l.contains(s)));
-            say(&format!("running the selected tests: {}", suites.join(", ")));
+            say(&format!(
+                "running the selected tests: {}",
+                suites.join(", ")
+            ));
             let mut r = self
                 .r
                 .run_local(&self.def, &suites, wt, base, log_dir, prefix);
@@ -6013,12 +6029,11 @@ fn qualifies_alone(
             if let Ok(m) = &m {
                 git_said.moved = Some(m.clone());
             }
-            d.landing
-                .lock()
-                .solo_git_memo
-                .entry(pid)
-                .or_default()
-                .put(&tip, &w.head, git_said.clone());
+            d.landing.lock().solo_git_memo.entry(pid).or_default().put(
+                &tip,
+                &w.head,
+                git_said.clone(),
+            );
             m?
         }
     };
@@ -6107,7 +6122,8 @@ fn runs_held_red(
 /// `None` when that cannot be said.
 fn picked_scripts(p: &crate::config::ProjectCfg, head: &str) -> Option<BTreeSet<String>> {
     let map = crate::exitcov::load_fresh(crate::exitcov::now_secs())?;
-    let git = |args: &[&str], stdin: Option<&[u8]>| crate::exitcov::git_in_dir(&p.path, args, stdin);
+    let git =
+        |args: &[&str], stdin: Option<&[u8]>| crate::exitcov::git_in_dir(&p.path, args, stdin);
     let base = git(&["merge-base", &p.base_ref(), head], None).ok()?;
     let (sel, _) = crate::exitcov::decide(&git, Some(&map), base.trim(), head, None).ok()?;
     sel.all.is_none().then(|| {
@@ -25843,7 +25859,11 @@ mod tests {
         let texts = super::ConfigTexts::new();
         texts.put(key("/cfgtest/a", "t1"), "one".into());
         assert_eq!(texts.get(&key("/cfgtest/a", "t1")).as_deref(), Some("one"));
-        assert_eq!(texts.get(&key("/cfgtest/a", "t2")), None, "another tip is a miss");
+        assert_eq!(
+            texts.get(&key("/cfgtest/a", "t2")),
+            None,
+            "another tip is a miss"
+        );
         assert_eq!(
             texts.get(&key("/cfgtest/b", "t1")),
             None,

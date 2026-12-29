@@ -78,7 +78,9 @@ async fn push_status(Shared(d): Shared<Arc<Daemon>>, Path(id): Path<u64>) -> Res
             "no such push: the daemon restarted, so it did not finish",
         ));
     };
-    Ok(Json(json!({"lines": lines, "report": report.map(|r| r.json())})))
+    Ok(Json(
+        json!({"lines": lines, "report": report.map(|r| r.json())}),
+    ))
 }
 
 /// The project a `mason push --install-hook` in `cwd` is for.
