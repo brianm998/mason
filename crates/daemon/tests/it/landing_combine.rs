@@ -56,7 +56,7 @@ if [ -n "$h" ]; then f="$(cat "$h")"; i=0
   while [ -f "$f" ] && [ "$i" -lt 1500 ]; do touch "$f.entered"; sleep 0.2; i=$((i + 1)); done
 fi"#;
 
-/// A combined batch of three plain tasks and one whose `z/hold.integration` keeps it running.
+/// A combined batch of two plain tasks and one whose `hold.SUITE` file keeps it running.
 struct Held {
     _dir: tempfile::TempDir,
     file: std::path::PathBuf,
@@ -69,13 +69,13 @@ impl Held {
     }
 }
 
-fn held(w: &W) -> Held {
+fn held(w: &W, hold: &str) -> Held {
     let dir = tempfile::tempdir().unwrap();
     let file = dir.path().join("held");
     std::fs::write(&file, "").unwrap();
     let tasks = queued(w, |w| {
         let mut t = plain(w, 2);
-        t.push(w.task("held", &[("z/hold.integration", file.to_str().unwrap())]));
+        t.push(w.task("held", &[(hold, file.to_str().unwrap())]));
         t
     });
     let entered = dir.path().join("held.entered");
@@ -232,6 +232,8 @@ fn a_running_batch_is_not_cut_and_the_combined_one_follows_it() {
         "{b:?}"
     );
     assert_eq!(members(&b[1]), ids(&rest));
+    // Formed after the running one had ended, not beside it.
+    assert!(b[1].at >= b[0].finished_at.unwrap(), "{b:?}");
     assert!(b[1].note.contains("combined: "), "{}", b[1].note);
 }
 
@@ -683,7 +685,7 @@ fn a_red_the_base_has_too_is_excused_and_the_batch_lands() {
 #[test]
 fn land_now_starts_while_a_combined_batch_runs() {
     let w = world(&combine(3), &[("checks.sh", &checks(HOLD))]);
-    let h = held(&w);
+    let h = held(&w, "z/hold.integration");
     let running = "combined batch #2: ";
     assert!(mode_line(&w).contains(running), "{}", mode_line(&w));
     let urgent = w.task_with("urgent", &[("a/urgent.txt", "1")], |w, t| {
@@ -705,13 +707,17 @@ fn land_now_starts_while_a_combined_batch_runs() {
 
 #[test]
 fn nothing_forms_beside_a_combined_batch() {
-    let toml = format!("parallel = 2\n{}", combine(3));
+    // `a/**` runs `alpha` and `b/**` runs `beta`, so the two share no file and no suite.
+    let toml = format!("parallel = 2\n{}", combine(3)).replace(
+        "suites = [\"integration\"]",
+        "suites = [\"alpha\", \"beta\", \"integration\"]",
+    );
     let w = world(&toml, &[("checks.sh", &checks(HOLD))]);
-    let h = held(&w);
+    let h = held(&w, "a/hold.alpha");
     let formed = batches(&w).len();
-    // Disjoint from every member: the normal plan would start them beside the batch.
+    // The normal plan would start these beside the batch.
     let later: Vec<TaskId> = (1..=2)
-        .map(|i| w.task(&format!("l{i}"), &[(&format!("c/{i}.txt"), "1")]))
+        .map(|i| w.task(&format!("l{i}"), &[(&format!("b/{i}.txt"), "1")]))
         .collect();
     let pid = w.d.project_id_by_name("scratch").unwrap();
     wait_for("the later tasks to be in the queue", 120, || {
