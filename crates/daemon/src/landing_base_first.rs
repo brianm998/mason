@@ -206,6 +206,30 @@ pub(crate) fn settle(
             .map(|(t, e)| format!("{t}: FAILED {e}"))
             .collect::<Vec<_>>()
             .join("\n");
+        let alone = crate::suites::red_alone::sift(
+            d,
+            &crate::suites::red_alone::Red {
+                project: c.project,
+                commit: c.base,
+                suite,
+                tests: &tests,
+                printed: &tail,
+                held: true,
+                command: None,
+                build: None,
+            },
+        );
+        // Flaky at the base: not the batch's, and nothing is filed for it (#4448).
+        for test in &alone.passed {
+            out.excused
+                .entry(suite.clone())
+                .or_default()
+                .push((test.clone(), None));
+        }
+        let tests = alone.standing(&tests);
+        if tests.is_empty() {
+            continue;
+        }
         let fixes = basecheck::record_red_with_errors(
             d,
             suite,

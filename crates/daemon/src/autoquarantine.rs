@@ -80,6 +80,28 @@ pub fn flaked_after(
     )
 }
 
+/// The base commits at which `(suite, test)` passed only alone, within the window and after
+/// `fixed_at`, with the time of the first. `rows` is `(suite, test, commit, at_ms)`.
+fn base_flaked_after(
+    rows: &[(String, String, String, u64)],
+    suite: &str,
+    test: &str,
+    now: u64,
+    fixed_at: u64,
+) -> (BTreeSet<String>, Option<u64>) {
+    let since = now.saturating_sub(WINDOW_DAYS * DAY_MS);
+    let mine: Vec<&(String, String, String, u64)> = rows
+        .iter()
+        .filter(|r| {
+            r.0 == suite && r.1 == test && r.3 >= since && (fixed_at == 0 || r.3 > fixed_at)
+        })
+        .collect();
+    (
+        mine.iter().map(|r| r.2.clone()).collect(),
+        mine.iter().map(|r| r.3).min(),
+    )
+}
+
 /// The fix tasks of `(suite, test)` that landed: `(task, landed_at_ms)`, oldest first.
 pub fn landed_fixes(
     d: &Arc<Daemon>,
@@ -393,6 +415,10 @@ pub fn consider_at(
     else {
         return;
     };
+    let base_rows = d
+        .store
+        .base_flaky_since(now.saturating_sub(WINDOW_DAYS * DAY_MS))
+        .unwrap_or_default();
     let own_rows = d
         .store
         .own_flaky_since(now.saturating_sub(WINDOW_DAYS * DAY_MS))
@@ -402,10 +428,15 @@ pub fn consider_at(
         let prior = fixes.get(i).map(Vec::as_slice).unwrap_or(&[]);
         let fixed_at = prior.iter().map(|f| f.1).max().unwrap_or(0);
         let (tasks, first) = flaked_after(&rows, scope, test, now, fixed_at);
+        // A flake at the base counts as one task for each commit it was seen at (#4448).
+        let at_base = base_flaked_after(&base_rows, scope, test, now, fixed_at);
+        let commits: Vec<&str> = at_base.0.iter().map(String::as_str).collect();
+        let count = tasks.len() + commits.len();
+        let first = first.into_iter().chain(at_base.1).min();
         if let Some(q) = active.iter().find(|q| q.0 == scope && &q.1 == test) {
             // A flake during probation: the fix did not hold. Keep the quarantine, send the
             // test back as a task that names the earlier fix.
-            if q.2 == OWNER && probation_of(&q.4).is_some() && !tasks.is_empty() {
+            if q.2 == OWNER && probation_of(&q.4).is_some() && count > 0 {
                 let base = without_probation(&q.4).to_string();
                 let task = file_once(d, project, scope, test, &base, prior, &tasks);
                 let reason = match task {
@@ -425,7 +456,7 @@ pub fn consider_at(
             }
             continue;
         }
-        let Some(first) = first.filter(|_| tasks.len() >= MIN_TASKS) else {
+        let Some(first) = first.filter(|_| count >= MIN_TASKS) else {
             continue;
         };
         // The first flake was on the change that made the test flaky: the test is that change's
@@ -437,7 +468,7 @@ pub fn consider_at(
         }
         // A name no run of the suite has ever passed is a parser's mistake, not a test.
         if !d.store.seen_passing(scope, test).unwrap_or(false) {
-            tracing::info!(%scope, %test, "flaky in {} tasks, but never seen passing: not quarantined", tasks.len());
+            tracing::info!(%scope, %test, "flaky in {count} tasks, but never seen passing: not quarantined");
             continue;
         }
         let q = Quarantine {
@@ -445,7 +476,7 @@ pub fn consider_at(
             test: test.clone(),
             owner: OWNER.into(),
             expires_at_ms: now + QUARANTINE_DAYS * DAY_MS,
-            reason: reason(tasks.len(), first),
+            reason: reason(count, first),
         };
         if let Err(e) = check_quarantine(&q, now, 30) {
             tracing::warn!(%scope, %test, "automatic quarantine refused: {e}");
@@ -456,13 +487,18 @@ pub fn consider_at(
             Some(t) => format!("{}; task #{}", q.reason, t.0),
             None => q.reason.clone(),
         };
+        let seen: Vec<String> = tasks
+            .iter()
+            .map(|t| format!("#{t}"))
+            .chain(
+                commits
+                    .iter()
+                    .map(|c| format!("base {}", crate::basecheck::short(c))),
+            )
+            .collect();
         let note = format!(
             "flaked in tasks {}; first on {}",
-            tasks
-                .iter()
-                .map(|t| format!("#{t}"))
-                .collect::<Vec<_>>()
-                .join(", "),
+            seen.join(", "),
             date_of(first)
         );
         let _ =

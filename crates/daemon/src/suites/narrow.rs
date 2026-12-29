@@ -1655,6 +1655,8 @@ pub(crate) struct AtLanding<'a> {
     pub reds: &'a std::collections::BTreeSet<String>,
     /// Tests a member passed with nothing since that reaches them: they need not run again.
     pub passed: &'a std::collections::BTreeSet<String>,
+    /// `passed` was found under `member_passes = "overlap"` (#4446), over this many files.
+    pub overlap: Option<usize>,
 }
 
 /// What the note of a run says of the tests left out because a member passed them. A batch with
@@ -1833,8 +1835,11 @@ pub(crate) fn landing_groups(
     }
     if f.credited > 0 {
         parts.push(format!(
-            "{} test(s) {MEMBER_PASSED} them{too_long}",
-            f.credited
+            "{} test(s) {MEMBER_PASSED} them{}{too_long}",
+            f.credited,
+            at.overlap
+                .map(|k| format!(" (overlap rule: {k} file(s) both sides changed)"))
+                .unwrap_or_default()
         ));
     } else if !too_long.is_empty() {
         parts.push(too_long.trim_start_matches("; ").to_string());
@@ -2231,21 +2236,48 @@ pub fn picked_since(
     pkgs: &[crate::affected::Pkg],
     known: &[crate::filtercheck::Known],
 ) -> Result<std::collections::BTreeSet<String>, String> {
+    picked_since_over(def, suite, wt, tested, pkgs, known, None).map(|(picked, _)| picked)
+}
+
+/// What `member_passes = "overlap"` picks a member's passes over (#4446).
+#[derive(Debug, Default)]
+pub(crate) struct Overlap {
+    /// The files the member changed itself ([`member_files`]) and those the batch wrote for
+    /// itself ([`batch_written`]).
+    pub own: std::collections::BTreeSet<String>,
+    /// The tests the batch adds or edits: one whose file differs runs whoever changed it.
+    pub edited: std::collections::BTreeSet<String>,
+}
+
+/// [`picked_since`], over only the files of the difference that `only` names when it is given.
+/// Gives with the pick the files of the difference it was made over.
+#[allow(clippy::too_many_arguments)]
+pub(crate) fn picked_since_over(
+    def: &Definition,
+    suite: &Suite,
+    wt: &Path,
+    tested: &str,
+    pkgs: &[crate::affected::Pkg],
+    known: &[crate::filtercheck::Known],
+    only: Option<&Overlap>,
+) -> Result<
+    (
+        std::collections::BTreeSet<String>,
+        std::collections::BTreeSet<String>,
+    ),
+    String,
+> {
     git::run(wt, &["cat-file", "-e", &format!("{tested}^{{tree}}")])
         .map_err(|_| "its tested tree is not here".to_string())?;
+    let compare = |renames: &str| {
+        git::run(
+            wt,
+            &["diff", "--name-status", renames, "-z", tested, "HEAD"],
+        )
+        .map_err(|_| "its tested tree could not be compared".to_string())
+    };
     // Without rename detection, so that the old name of a moved file is seen too.
-    let diff = git::run(
-        wt,
-        &[
-            "diff",
-            "--name-status",
-            "--no-renames",
-            "-z",
-            tested,
-            "HEAD",
-        ],
-    )
-    .map_err(|_| "its tested tree could not be compared".to_string())?;
+    let diff = compare("--no-renames")?;
     let mut entries = diff.split('\0').filter(|p| !p.trim().is_empty());
     let (mut all, mut added, mut changed) = (vec![], vec![], vec![]);
     while let (Some(status), Some(path)) = (entries.next(), entries.next()) {
@@ -2256,13 +2288,38 @@ pub fn picked_since(
         }
         all.push(path.to_string());
     }
+    // The tests the batch edited run though only another side changed their file.
+    let mut edited = std::collections::BTreeSet::new();
+    if let Some(only) = only {
+        edited.extend(
+            known
+                .iter()
+                .filter(|k| only.edited.contains(&k.full) && all.contains(&k.path.join("/")))
+                .map(|k| k.full.clone()),
+        );
+        // A file the member changed that was moved since is followed to its new name.
+        let renames = compare("--find-renames")?;
+        let mut fields = renames.split('\0').filter(|p| !p.trim().is_empty());
+        let mut moved = vec![];
+        while let (Some(status), Some(path)) = (fields.next(), fields.next()) {
+            if status.trim().starts_with(['R', 'C']) {
+                let Some(to) = fields.next() else { break };
+                if only.own.contains(path) {
+                    moved.push(to.to_string());
+                }
+            }
+        }
+        all.retain(|p| only.own.contains(p) || moved.contains(p));
+    }
+    let over: std::collections::BTreeSet<String> = all.iter().cloned().collect();
     // `git show` trims what it prints; a file of the worktree is compared the same way.
     let read = |p: &str| std::fs::read_to_string(wt.join(p)).ok();
     let old = |p: &str| git::run(wt, &["show", &format!("{tested}:{p}")]).ok();
     let existed = |p: &str| git::run(wt, &["cat-file", "-e", &format!("{tested}:{p}")]).is_ok();
     let inert = super::since::inert(pkgs, &added, &changed, &read, &old, &existed);
     // A lock file that only took the workspace's new version builds the same dependencies.
-    let lock = changed.iter().any(|p| p == "Cargo.lock")
+    let lock = all.iter().any(|p| p == "Cargo.lock")
+        && changed.iter().any(|p| p == "Cargo.lock")
         && old("Cargo.lock")
             .zip(read("Cargo.lock"))
             .is_some_and(|(a, b)| super::since::lock_differs_only_in_own_versions(&a, &b));
@@ -2270,18 +2327,19 @@ pub fn picked_since(
         all.retain(|p| p != "Cargo.lock");
     }
     // What was passed over is still under the tests that read the source tree.
-    let readers = if lock || !inert.new_files.is_empty() {
+    let mut readers = if lock || inert.new_files.iter().any(|p| over.contains(p.as_str())) {
         super::since::tree_readers(wt, known)
     } else {
         Default::default()
     };
+    readers.extend(edited);
     let (paths, _) = split_for_suite(def, suite, &all);
     if paths.is_empty() {
-        return Ok(readers);
+        return Ok((readers, over));
     }
     let narrowed = match crate::scope::narrow_since(wt, &paths, &named_in(suite), tested, &inert) {
         Ok(n) => n,
-        Err(why) if picks_nothing(&why) => return Ok(readers),
+        Err(why) if picks_nothing(&why) => return Ok((readers, over)),
         Err(why) => return Err(why),
     };
     let lines = match narrowed {
@@ -2290,7 +2348,70 @@ pub fn picked_since(
     };
     let mut picked = crate::group_run::names_of(pkgs, known, &lines);
     picked.extend(readers);
-    Ok(picked)
+    Ok((picked, over))
+}
+
+/// The files the member at `head` changed itself: what differs from its merge base with `base`
+/// (a moved file under both names), and every path a commit of its own touched.
+pub(crate) fn member_files(
+    wt: &Path,
+    base: &str,
+    head: &str,
+) -> Result<std::collections::BTreeSet<String>, String> {
+    let lines = |args: &[&str]| {
+        let mut all = vec!["-c", "core.quotePath=false"];
+        all.extend(args);
+        git::run(wt, &all).map_err(|_| "a member's own changes could not be read".to_string())
+    };
+    let diff = lines(&[
+        "diff",
+        "--name-only",
+        "--no-renames",
+        &format!("{base}...{head}"),
+    ])?;
+    let commits = lines(&[
+        "log",
+        "--no-merges",
+        "--no-renames",
+        "--name-only",
+        "--format=",
+        &format!("{base}..{head}"),
+    ])?;
+    Ok(diff
+        .lines()
+        .chain(commits.lines())
+        .filter(|l| !l.is_empty())
+        .map(String::from)
+        .collect())
+}
+
+/// The files the batch wrote itself in `wt`: what its own commits (over `base`, in no member's
+/// `heads`) change, a merge compared with what git alone would have made of its parents. So the
+/// files of a resolved conflict and of a fix-forward commit, and no file of a clean merge.
+pub(crate) fn batch_written(
+    wt: &Path,
+    base: &str,
+    heads: &[&str],
+) -> Result<std::collections::BTreeSet<String>, String> {
+    let mut args = vec![
+        "-c",
+        "core.quotePath=false",
+        "log",
+        "--remerge-diff",
+        "--no-renames",
+        "--name-only",
+        "--format=",
+        "HEAD",
+        "--not",
+        base,
+    ];
+    args.extend(heads);
+    let out = git::run(wt, &args).map_err(|_| "the batch's own changes could not be read")?;
+    Ok(out
+        .lines()
+        .filter(|l| !l.is_empty())
+        .map(String::from)
+        .collect())
 }
 
 /// The tests of the worktree that the smoke set and the regression set name. Some of them read
@@ -3389,6 +3510,57 @@ timeout = "5s"
             picked_since(&def, suite, wt, gone, &pkgs, &known),
             Err("its tested tree is not here".to_string())
         );
+    }
+
+    /// The file set of the overlap rule (#4446): the member's own paths, both names of a moved
+    /// file, what its commits touched and put back, and the files a resolver or a fix wrote.
+    #[test]
+    fn the_overlap_rule_picks_over_the_members_and_the_batchs_own_files() {
+        let (dir, tested) = moved("first");
+        let wt = dir.path();
+        let run = |args: &[&str]| git::run(wt, args).unwrap().trim().to_string();
+        let commit = |files: &[(&str, &str)], why: &str| {
+            for (p, text) in files {
+                std::fs::write(wt.join(p), text).unwrap();
+            }
+            run(&["add", "-A"]);
+            run(&["commit", "-qm", why]);
+            run(&["rev-parse", "HEAD"])
+        };
+        run(&["config", "user.name", "T"]);
+        run(&["config", "user.email", "t@fixture"]);
+        let first = run(&["rev-parse", "HEAD~1"]);
+        // The member: the move of `moved`, a clash, and a file it changes and puts back.
+        commit(&[("clash", "member"), ("back", "1")], "member");
+        std::fs::remove_file(wt.join("back")).unwrap();
+        let head = commit(&[], "back again");
+        run(&["checkout", "-qb", "base", &first]);
+        let base = commit(&[("clash", "base"), ("theirs", "x")], "base");
+        run(&["checkout", "-qb", "batch"]);
+        assert!(git::run(wt, &["merge", "--no-ff", &head]).is_err());
+        commit(&[("clash", "resolved")], "resolved");
+        commit(&[("fixed", "x")], "fix forward");
+
+        let names = |of: &std::collections::BTreeSet<String>| {
+            of.iter().cloned().collect::<Vec<_>>().join(" ")
+        };
+        let own = member_files(wt, &base, &head).unwrap();
+        assert_eq!(names(&own), "b/src/data.txt back clash docs/data.txt");
+        let written = batch_written(wt, &base, &[&head]).unwrap();
+        assert_eq!(names(&written), "clash fixed");
+
+        let def = mason_definition::parse(DEF).unwrap();
+        let suite = def.testing.suite("cargo").unwrap();
+        let pkgs = crate::group_run::packages_of(wt).unwrap();
+        let known = crate::filtercheck::universe(wt).tests;
+        let only = Overlap {
+            own: own.union(&written).cloned().collect(),
+            edited: Default::default(),
+        };
+        let (_, over) =
+            picked_since_over(&def, suite, wt, &tested, &pkgs, &known, Some(&only)).unwrap();
+        // `theirs` is the base's alone.
+        assert_eq!(names(&over), "b/src/data.txt clash docs/data.txt fixed");
     }
 }
 

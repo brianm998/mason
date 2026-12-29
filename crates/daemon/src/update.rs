@@ -3275,18 +3275,66 @@ pub fn takeover_waits_for(b: &mason_store::BatchRow, busy: &[String], since_ms: 
 }
 
 /// The batches a takeover begun at `since_ms` waits for ([`takeover_waits_for`]); a row a dead
-/// daemon left is not one, only a batch running now.
+/// daemon left is not one, only a batch running now. A batch whose runs the new daemon cannot
+/// keep ([`keeps_runs`]) is also waited for while it runs suites in its first verification.
 fn blocking_batches(d: &Daemon, since_ms: u64) -> Vec<mason_store::BatchRow> {
     let live = live_batches(d);
     let busy: Vec<String> = live.iter().map(|b| b.project.clone()).collect();
     live.into_iter()
-        .filter(|b| takeover_waits_for(b, &busy, since_ms))
-        // A batch the new daemon reopens from its record is not waited for or abandoned (#3556).
         .filter(|b| {
-            let r = d.store.batch_resume(b.id).ok().flatten();
-            !crate::reopen::survives_restart(b, r.as_ref())
+            takeover_waits_for(b, &busy, since_ms)
+                || (b.phase == "verifying" && b.at <= since_ms && runs_suites(d, b.id))
         })
+        // A batch the new daemon reopens with its runs is not waited for or abandoned (#3556).
+        .filter(|b| !keeps_runs(d, b))
         .collect()
+}
+
+/// Is the batch in a step that runs suites (not forming, waiting for the batch ahead, ...)?
+fn runs_suites(d: &Daemon, batch: u64) -> bool {
+    use mason_core::landing_step::StepId;
+    d.store
+        .batch_steps(batch)
+        .unwrap_or_default()
+        .iter()
+        .rev()
+        .find(|s| s.left_at.is_none())
+        .and_then(|s| StepId::from_id(&s.step))
+        .is_some_and(|s| {
+            matches!(
+                s,
+                StepId::Lint | StepId::Build | StepId::Suites | StepId::Fast
+            )
+        })
+}
+
+/// Will the new daemon reopen this batch as it stands, with the runs it has? Not one it cannot
+/// reopen, one whose recorded tree is out of date, or one stacked on a tree that is gone.
+fn keeps_runs(d: &Daemon, b: &mason_store::BatchRow) -> bool {
+    let resume = d.store.batch_resume(b.id).ok().flatten();
+    let Ok(o) = crate::reopen::classify(b, resume.as_ref(), 0) else {
+        return false;
+    };
+    if o.tree_stale {
+        return false;
+    }
+    let Some(n) = o.stacked_on else {
+        return true;
+    };
+    let Ok(Some(parent)) = d.store.batch(n) else {
+        return false;
+    };
+    if parent.finished_at.is_none() {
+        // The batch ahead must be reopened on the very tree this one was built on.
+        return parent.head == o.base && keeps_runs(d, &parent);
+    }
+    // It ended: what this one was built on must be in the base.
+    d.project_id_by_name(&b.project)
+        .and_then(|p| d.project(p))
+        .is_some_and(|p| {
+            mason_landing::git::rev_parse(&p.path, &p.base_ref())
+                .is_ok_and(|tip| mason_landing::git::is_ancestor(&p.path, &o.base, &tip))
+        })
 }
 
 /// The running batches the new daemon reopens after this takeover, as `<project> #<id> (<phase>)`.
@@ -3666,7 +3714,12 @@ fn drain_loop(d: &Arc<Daemon>, cap: Duration, held: Option<&str>) -> Option<Stri
         };
         if d.update_now.swap(false, Ordering::SeqCst) {
             // The batches named below are dropped for good: a restart must not reopen them.
+            // One that is reopened and assembled again keeps its record.
             for b in &blocking {
+                let r = d.store.batch_resume(b.id).ok().flatten();
+                if crate::reopen::survives_restart(b, r.as_ref()) {
+                    continue;
+                }
                 crate::reopen::mark_not_to_reopen(
                     &d.store,
                     b.id,

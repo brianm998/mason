@@ -1350,7 +1350,8 @@ fn wait_open_as(c: &Ctx, movable: bool) -> Result<(), ()> {
     wait_open_with(c, movable, true)
 }
 
-/// [`wait_open_as`]. `pause_moves`: a pause (a manual hold) asks for a move at once.
+/// [`wait_open_as`]. `pause_moves`: under a set `move_after`, a pause (a manual hold) still
+/// moves at once (see [`crate::moves::auto`]).
 fn wait_open_with(c: &Ctx, movable: bool, pause_moves: bool) -> Result<(), ()> {
     use crate::holds::Gate;
     let mut announced = false;
@@ -1371,19 +1372,17 @@ fn wait_open_with(c: &Ctx, movable: bool, pause_moves: bool) -> Result<(), ()> {
                                     account: c.project.account.clone(),
                                     until_ms: h.until_ms,
                                     reason: hold_reason(h),
+                                    kind: h.kind.clone(),
                                     since_ms: now_ms(),
                                 },
                             );
                             began = true;
                         }
                     }
-                    // A pause does not wait for `move_after`: it moves as soon as another
-                    // account accepts.
-                    if pause_moves
-                        && hold.is_some_and(|h| h.kind == "manual")
-                        && c.d.provider_waits.moving(c.task.0).is_none()
-                    {
-                        let _ = crate::moves::request(&c.d, c.task.0, None, false);
+                    c.d.provider_waits.set_pause_moves(c.task.0, pause_moves);
+                    // At once when the wait begins, then on the slow beat below.
+                    if n == 0 {
+                        crate::moves::auto(&c.d, c.task.0, now_ms());
                     }
                 }
                 if !announced {
@@ -1408,7 +1407,9 @@ fn wait_open_with(c: &Ctx, movable: bool, pause_moves: bool) -> Result<(), ()> {
                     if !still_open(c) {
                         return Err(());
                     }
-                    crate::moves::auto(&c.d, c.task.0, now_ms());
+                    if c.d.provider_waits.beat() {
+                        crate::moves::auto(&c.d, c.task.0, now_ms());
+                    }
                 }
             }
         }
@@ -1446,10 +1447,24 @@ fn start_elsewhere(c: &Ctx) {
     c.agent_wait.store(true, Ordering::SeqCst);
 }
 
-/// The agent step's session slot, once its account is open. A hold that
-/// begins while the step queues for the slot sends it back to waiting.
+/// The slot for another session of a step that has started: once its account is open, or `Err`
+/// after the step was moved to another account ([`Ctx::agent_wait`] then starts it again
+/// there). A hold that begins while the step queues for the slot sends it back to waiting.
 fn get_lease(c: &Ctx) -> Result<(), ()> {
-    get_lease_as(c, false)
+    let got = get_lease_as(c, true);
+    if !c.alt {
+        match c.d.provider_waits.moving(c.task.0) {
+            Some(to) if got.is_err() => {
+                move_session(c, &c.project.account, &to);
+                c.agent_wait.store(true, Ordering::SeqCst);
+            }
+            // The account opened before the move was taken up.
+            Some(to) => crate::holds::unclaim(&c.d, &to, c.task.0),
+            None => {}
+        }
+        c.d.provider_waits.end(c.task.0);
+    }
+    got
 }
 
 /// [`get_lease`]; `movable` as in [`wait_open_as`].
@@ -6421,14 +6436,21 @@ impl TestChecks {
 /// without `compile` or `test-suite`. It waits like any other request, and is given back when
 /// the lease is dropped.
 pub(crate) fn acquire_llm(c: &Ctx) -> Result<crate::sched::Lease, crate::sched::Cancelled> {
+    acquire_llm_on(c, &c.project.account)
+}
+
+/// [`acquire_llm`] for a session on `account`.
+pub(crate) fn acquire_llm_on(
+    c: &Ctx,
+    account: &str,
+) -> Result<crate::sched::Lease, crate::sched::Cancelled> {
     let d = &c.d;
     let t = d
         .world()
         .ok()
         .and_then(|w| w.tasks.get(&c.task).cloned())
         .ok_or(crate::sched::Cancelled)?;
-    let needs =
-        crate::sched::needs_of(&std::collections::BTreeMap::new(), Some(&c.project.account));
+    let needs = crate::sched::needs_of(&std::collections::BTreeMap::new(), Some(account));
     let rank = d.rank_for(&t, &c.def, &c.step.name);
     // The wait ends when the task is closed or has gone on too long (#2922); the caller then
     // leaves a "no session started" row or skips the session.
@@ -7580,6 +7602,11 @@ pub(crate) fn session_agent(c: &Ctx) -> (crate::config::AgentCfg, crate::tiermap
 /// The agent CLI for this project's provider, under the step host and, if the
 /// project asks for one, an OS sandbox.
 pub(crate) fn adapter(c: &Ctx) -> Box<dyn AgentAdapter> {
+    adapter_in(c, &c.project)
+}
+
+/// [`adapter`] for a side session on the account `project` names (task 4593).
+pub(crate) fn adapter_in(c: &Ctx, project: &ProjectCfg) -> Box<dyn AgentAdapter> {
     let dir = c.task_dir();
     // A second develop attempt (task 1392) has a proxy and so a remembered port of its own.
     let ports = if c.alt {
@@ -7594,10 +7621,10 @@ pub(crate) fn adapter(c: &Ctx) -> Box<dyn AgentAdapter> {
     };
     adapter_logged(
         &c.d,
-        &c.project,
+        project,
         &c.wt,
         log,
-        Some((&c.project.account, c.provider())),
+        Some((&project.account, project_provider(&c.d, project))),
         Some(c.task.0),
     )
 }
@@ -7688,7 +7715,9 @@ pub(crate) fn adapter_for(
         step: "session",
         port_file: None,
     };
-    adapter_logged(d, project, wt, log, None, None)
+    // The account's adapter, which may not be the project's preferred one (task 4593).
+    let on = (project.account.as_str(), project_provider(d, project));
+    adapter_logged(d, project, wt, log, Some(on), None)
 }
 
 /// The same, on an account the owner chose for the chat (task 1621): that account's adapter
@@ -8678,18 +8707,7 @@ fn run_session(c: &Ctx, input: &SessionInput, dir: &Path) -> Option<Session> {
     crate::cifiles::attach(&contract, &c.project, c.task_dir());
     // The listed workflows a develop agent may start on its branch (task 4303).
     if kind == StepKind::Develop && !review_task && !c.alt {
-        crate::agentrun::attach(
-            &contract,
-            crate::agentrun::Request {
-                d: c.d.clone(),
-                project: c.project.clone(),
-                listed: c.def.agent_runs.clone(),
-                task: c.task.0,
-                run: c.run.0,
-                trust: c.trust,
-                wt: c.wt.clone(),
-            },
-        );
+        crate::agentrun::attach(&contract, workflow_request(c));
     }
     // MASON's own state, for the read-only kinds that have no Bash (task 1495).
     crate::statetools::attach_in(&contract, &c.d, &c.wt);
@@ -9193,6 +9211,9 @@ fn run_session(c: &Ctx, input: &SessionInput, dir: &Path) -> Option<Session> {
         rec.tries.set(tries);
         // Held meanwhile: wait for the account before another session starts.
         if get_lease(c).is_err() {
+            if c.agent_wait.load(Ordering::SeqCst) {
+                contract.shutdown();
+            }
             return None;
         }
         rec.write(c, "retry", &spec);
@@ -9399,15 +9420,20 @@ impl LaunchRec<'_> {
 /// Keep what the attempt reported: the provider's limits as the latest for the
 /// account, and the tokens and cost against project, task, step and model.
 pub(crate) fn record_usage(c: &Ctx, spec: &SessionSpec, report: &StepReport) {
+    record_usage_on(c, &c.project.account, spec, report);
+}
+
+/// [`record_usage`] for a session that ran on `account`.
+pub(crate) fn record_usage_on(c: &Ctx, account: &str, spec: &SessionSpec, report: &StepReport) {
     let t = &report.tokens;
     let used = [t.input, t.output, t.cache_read, t.cache_create];
     c.spent
         .fetch_add(used.iter().flatten().sum(), Ordering::SeqCst);
     if let Some(u) = &report.usage {
-        crate::usage::record_snapshot(&c.d, &c.project.account, u);
+        crate::usage::record_snapshot(&c.d, account, u);
     }
     if let Some((asked, used, _)) = report.effort_retries.first() {
-        crate::effort_refusal::note(&c.project.account, asked, used);
+        crate::effort_refusal::note(account, asked, used);
         crate::attention::sync_alerts(&c.d);
     }
     if let Some(key) = &spec.run_key {
@@ -9428,7 +9454,7 @@ pub(crate) fn record_usage(c: &Ctx, spec: &SessionSpec, report: &StepReport) {
         let adapter =
             c.d.accounts
                 .iter()
-                .find(|a| a.name == c.project.account)
+                .find(|a| a.name == account)
                 .map(|a| crate::providers::adapter_name(a.adapter))
                 .unwrap_or_default();
         let who = crate::usage::Attempt {
@@ -9436,7 +9462,7 @@ pub(crate) fn record_usage(c: &Ctx, spec: &SessionSpec, report: &StepReport) {
             task: c.task.0,
             project: &c.project.id,
             step: &c.step.name,
-            account: &c.project.account,
+            account,
             model: reported.as_deref().or(spec.model.as_deref()),
             adapter,
             elapsed_ms: report.elapsed_ms,
@@ -9486,23 +9512,18 @@ fn settle_holds(
                     account: account.clone(),
                     until_ms: crate::holds::hold_of(&c.d, account).and_then(|h| h.until_ms),
                     reason: "usage limit".into(),
+                    kind: "limit".into(),
                     since_ms: now_ms(),
                 },
             );
         }
         // The session slot goes back while the account waits.
         c.release_lease();
-        if get_lease_as(c, true).is_err() {
-            // Moved by the owner (or by `move_after`): the step starts again on another
-            // account, in the same worktree, from `run_inner`'s loop.
-            if let Some(to) = c.d.provider_waits.moving(c.task.0) {
-                move_session(c, account, &to);
-                c.agent_wait.store(true, Ordering::SeqCst);
-            }
-            c.d.provider_waits.end(c.task.0);
+        // Moved (by the owner or by itself): the step starts again on another account, in
+        // the same worktree, from `run_inner`'s loop.
+        if get_lease(c).is_err() {
             return None;
         }
-        c.d.provider_waits.end(c.task.0);
         // No session id (an auth or credits failure printed only to stderr): there is nothing
         // to resume, so the step starts fresh, as `settle_all` does.
         if report.session_id.is_none() {
@@ -9572,10 +9593,15 @@ fn move_session(c: &Ctx, from: &str, to: &str) {
     if left.is_some() {
         let _ = std::fs::write(dir.join(MOVED_OFF_PIN), c.run.0.to_string());
     }
+    let why =
+        c.d.provider_waits
+            .get(c.task.0)
+            .map_or_else(|| "its account is held".into(), |w| w.reason);
     let note = crate::moves::handoff_note(&crate::moves::Handoff {
         left: left.as_deref(),
         from,
         to,
+        why: &why,
         task: c.task.0,
         title: &c.title,
         body: &c.body,
@@ -9593,7 +9619,7 @@ fn move_session(c: &Ctx, from: &str, to: &str) {
     let _ = std::fs::write(dir.join(RETRY_NOTE), note);
     crate::moves::count_move(&dir);
     c.d.record_account(c.task, to);
-    let said = format!("moved from {from} to {to}: its limit had not passed");
+    let said = format!("moved from {from} ({why}) to {to}");
     c.d.progress_report(c.run, |p, now| p.set_message(&said, now));
     tracing::info!(task = c.task.0, %from, %to, "{said}");
 }
@@ -10210,6 +10236,11 @@ fn finish_agent_inner(c: &Ctx, report: StepReport, dir: &Path) {
                     earlier = None;
                 }
             }
+            // MASON may offer to start the run the card asks the owner to start (task 4638).
+            if earlier.is_none() && !c.alt {
+                crate::agentrun::offer_grant(&workflow_request(c), &mut card);
+            }
+            crate::movedcard::record(&c.d, task, &mason_adapter_api::card::hash(&card.to_text()));
             let recorded = c.emit(EventKind::QuestionAsked { task, question: card.to_text() });
             // Recorded, or refused for good: a stored question must not return.
             let _ = std::fs::remove_file(dir.join(format!("asked-r{}.json", c.run.0)));
@@ -10591,6 +10622,15 @@ fn command_job(c: &Ctx) {
                                         builds_first(c).as_deref(),
                                         &base_cmd,
                                         &tests,
+                                        &|t| {
+                                            let one = crate::basecheck::base_command(
+                                                &cmd,
+                                                filter,
+                                                filter_off,
+                                                &[t.to_string()],
+                                            );
+                                            (one != cmd).then_some(one)
+                                        },
                                         &mut notes,
                                     ) {
                                         rest.retain(|t| !e.tests.contains(t));
@@ -13274,6 +13314,19 @@ mod check_view_tests {
         let d = def(&[("full", None)]);
         assert!(check_view(&d, &dev(), "build").is_none());
         assert!(check_view(&d, &dev(), "unit").is_none());
+    }
+}
+
+/// What this step run may start with `run_workflow`.
+fn workflow_request(c: &Ctx) -> crate::agentrun::Request {
+    crate::agentrun::Request {
+        d: c.d.clone(),
+        project: c.project.clone(),
+        listed: c.def.agent_runs.clone(),
+        task: c.task.0,
+        run: c.run.0,
+        trust: c.trust,
+        wt: c.wt.clone(),
     }
 }
 
