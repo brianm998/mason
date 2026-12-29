@@ -170,4 +170,99 @@ final class LandingPagesTests: XCTestCase {
         XCTAssertEqual(LandingPages.payNotice(#"{"paid":true}"#), "Paid.")
         XCTAssertEqual(LandingPages.payNotice(#"{"paid":false}"#), "Not paid.")
     }
+
+    /// A running batch with something for every section of the page (#4281).
+    static func fullBatch() -> Mason_V1_BatchDetail {
+        var b = Mason_V1_BatchLine()
+        b.id = 9; b.project = "mason"; b.running = true; b.phase = "verifying"; b.stateText = "running suites"
+        b.cardText = "Red in tests, finding the cause"; b.cardProgress = 0.4
+        b.severity = "stuck"; b.severityReason = "no runner"; b.etaText = "lands ~07:25 if green"
+        b.tasks = [1, 2, 3]; b.landed = [1]; b.parked = [2]; b.splitRound = 2; b.verifyRound = 2; b.roundLimit = 4
+        b.lastProgressMs = 120_000; b.rankText = "running 1st of 2"; b.planNote = "picked without conflicts"
+        b.suites = [.with { $0.name = "cargo"; $0.place = "GitHub"; $0.done = 5; $0.total = 9 }]
+        b.keptApart = [.with { $0.task = 7; $0.text = "#7: predicted conflict with #1" }]
+        var d = Mason_V1_BatchDetail()
+        d.found = true; d.batch = b; d.waitingOn = "a runner"; d.waitingMs = 240_000
+        d.members = (1...3).map { n in .with { $0.task = UInt64(n); $0.title = "Title \(n)"; $0.standing = "standing \(n)" } }
+        d.redTests = [.with { $0.suite = "cargo"; $0.name = "a::b" }]
+        d.fixLive = .with { $0.kind = "repair session"; $0.elapsedMs = 180_000; $0.turns = 12; $0.lastTool = "editing crates/core/src/access.rs" }
+        d.fixResults = [.with { $0.round = 1; $0.attempt = 1; $0.outcome = "still red"; $0.files = ["a.rs", "b.rs"]; $0.summary = "Tried a fix." }]
+        d.rungs = [.with { $0.round = 1; $0.name = "bisect"; $0.members = [1, 2]; $0.verdict = "red" }]
+        d.steps = [.with { $0.id = "forming"; $0.name = "forming"; $0.state = "done"; $0.enteredMs = 1000; $0.leftMs = 2000 }]
+        d.suiteRuns = [.with { $0.suite = "cargo"; $0.scope = "whole" }]
+        d.splits = splitTwice()
+        d.resolverRuns = [.with { $0.task = 3; $0.files = ["landing.rs"]; $0.outcome = "resolved"; $0.ms = 180_000 }]
+        d.note = "a note"; d.baseTip = String(repeating: "a", count: 40); d.head = String(repeating: "b", count: 40)
+        return d
+    }
+
+    func testBatchPageSectionsAreInOrderAndEmptyOnesAreLeftOut() {
+        let d = Self.fullBatch()
+        XCTAssertEqual(LandingPages.batchSections(d), LandingPages.BatchSection.allCases)
+        var bare = Mason_V1_BatchDetail()
+        bare.batch.id = 4; bare.batch.phase = "landed"
+        XCTAssertEqual(LandingPages.batchSections(bare), [.header])
+        var done = d; done.batch.running = false
+        XCTAssertFalse(LandingPages.batchSections(done).contains(.steps))
+        XCTAssertFalse(LandingPages.batchSections(done).contains(.happening))
+
+        XCTAssertTrue(LandingPages.isWideBatchPage(width: 800, compact: false))
+        XCTAssertFalse(LandingPages.isWideBatchPage(width: 799, compact: false))
+        XCTAssertFalse(LandingPages.isWideBatchPage(width: 1200, compact: true))
+        let wide = LandingPages.batchColumns(LandingPages.batchSections(d), wide: true)
+        XCTAssertEqual(wide.left, [.happening, .tasks, .redTests, .repairs])
+        XCTAssertEqual(wide.right, [.stepTimes, .suiteRuns, .split, .why, .links])
+        let narrow = LandingPages.batchColumns(LandingPages.batchSections(d), wide: false)
+        XCTAssertEqual(narrow.left, wide.left + wide.right)
+        XCTAssertTrue(narrow.right.isEmpty)
+
+        XCTAssertEqual(LandingPages.happeningLines(d),
+                       ["Waiting for a runner for 4 min", "Round 2 of at most 4", "Nothing reported for 2 min"])
+
+        // Split: grouped, and a task in the landing view keeps its item.
+        let mine: Mason_V1_TaskLanding = .with { $0.task = 3; $0.batch = 9; $0.status = "in_batch"; $0.title = "From the view" }
+        let groups = LandingPages.batchTasks(d, landing: [mine])
+        XCTAssertEqual(groups.map(\.label), ["Landed", "Parked", "Still verifying (round 2)"])
+        XCTAssertEqual(groups[2].items.first?.title, "From the view")
+        XCTAssertEqual(groups[2].items.first?.standing, "standing 3")
+        XCTAssertEqual(groups[0].items.first?.title, "Title 1")
+        // A finished batch: number, title and standing.
+        let over = LandingPages.batchTasks(done, landing: [])
+        XCTAssertEqual(over.last?.label, "Not landed")
+        let card = over[0].items[0]
+        XCTAssertEqual(LandingCards.extras(card), "standing 1")
+        XCTAssertEqual(LandingCards.taskContent(card).key, "#1")
+        XCTAssertEqual(LandingCards.taskContent(card).title, "Title 1")
+        XCTAssertEqual(LandingCards.taskContent(card).status, "done")
+    }
+
+    func testRepairsAndResolverRunsAreShownInWords() {
+        let d = Self.fullBatch()
+        XCTAssertEqual(LandingPages.liveRepairLines(d.fixLive),
+                       ["Repair session running for 3 min, 12 turns", "Now editing crates/core/src/access.rs"])
+        XCTAssertEqual(LandingPages.repairLines(d.fixResults[0]),
+                       ["Repair, round 1, attempt 1: still red", "Files: a.rs, b.rs", "Tried a fix."])
+        XCTAssertEqual(LandingPages.rungText(d.rungs[0]), "Round 1, bisect (#1 #2): red")
+        XCTAssertEqual(LandingPages.rungText(.with { $0.round = 2; $0.name = "fix-base" }),
+                       "Round 2, check of the base: no verdict yet")
+        XCTAssertEqual(LandingPages.resolverText(d.resolverRuns[0]),
+                       "Conflict resolver on #3: resolved, landing.rs, 3 min")
+    }
+
+    func testAnOlderDaemonsBatchStillHasAHeader() {
+        var d = Mason_V1_BatchDetail()
+        d.batch.id = 9; d.batch.project = "mason"; d.batch.tasks = [1, 2]
+        d.batch.stateText = "running suites"; d.batch.severity = "ok"; d.batch.severityReason = "fine"
+        var h = LandingPages.batchHeader(d)
+        XCTAssertEqual(h.title, "Batch #9 · mason · 2 tasks")
+        XCTAssertEqual(h.text, "running suites")
+        XCTAssertNil(h.progress)
+        XCTAssertEqual(h.eta, "")
+        XCTAssertEqual(h.reason, "")
+        h = LandingPages.batchHeader(Self.fullBatch())
+        XCTAssertEqual(h.text, "Red in tests, finding the cause")
+        XCTAssertEqual(h.progress, 0.4)
+        XCTAssertEqual(h.eta, "lands ~07:25 if green")
+        XCTAssertEqual(h.reason, "stuck: no runner")
+    }
 }

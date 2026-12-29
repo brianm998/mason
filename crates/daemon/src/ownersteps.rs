@@ -315,6 +315,16 @@ pub fn attach_hosts_for(
 ) {
     contract.set_shell_check(Arc::new(not_bash));
     let weak = Arc::downgrade(d);
+    contract.set_wait_check(Arc::new(move |named| {
+        let Some(w) = weak.upgrade().and_then(|d| d.world().ok()) else {
+            return vec![];
+        };
+        named
+            .iter()
+            .filter_map(|n| crate::deferred::blocker_problem(&w, task.map(|t| t.0), *n))
+            .collect()
+    }));
+    let weak = Arc::downgrade(d);
     contract.set_steps_hook(Arc::new(move |steps| {
         // A `gh` command that names no repository only works inside the project's checkout.
         let mut problems = gh_without_repo(steps);

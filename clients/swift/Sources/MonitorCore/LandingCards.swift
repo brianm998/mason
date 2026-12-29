@@ -125,7 +125,7 @@ public enum LandingCards {
         if c.key.isEmpty { c.key = i.key }
         if c.title.isEmpty { c.title = i.title }
         if c.project.isEmpty { c.project = i.project }
-        if !i.hasRow { c.status = i.status == "in_batch" ? "running" : "waiting" }
+        if !i.hasRow { c.status = i.status == "in_batch" ? "running" : i.status == "finished" ? "done" : "waiting" }
         return c
     }
 
@@ -134,6 +134,7 @@ public enum LandingCards {
     public static func extras(_ i: Mason_V1_TaskLanding) -> String {
         // #2660: the landing step the daemon names ("lint", "queued"), unless it only repeats "queued".
         let step = i.stepName.isEmpty || i.stepName.lowercased() == "queued" ? "" : "\(i.stepName) · "
+        if i.status == "finished" { return i.standing }
         if i.status == "in_batch" { return i.standing.isEmpty ? i.stepName : "\(step)\(i.standing)" }
         if i.position > 0 { return step + (i.why.isEmpty ? "queued #\(i.position)" : "queued #\(i.position), \(i.why)") }
         return step + i.why

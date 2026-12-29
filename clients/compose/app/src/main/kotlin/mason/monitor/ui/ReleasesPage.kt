@@ -46,6 +46,7 @@ fun ReleasesPage(model: MonitorModel) {
         val views = Releases.projectViews(model.releases, model.project)
         val cards = Releases.cards(views)
         val unconfigured = Releases.unconfigured(views)
+        if (model.releases == null) ViewLoading(model, mason.monitor.AwaitedView.Releases)
         views.filter { it.problem.isNotEmpty() }.forEach { Text(it.problem, style = theme.body(color = theme.attention)) }
         Row(
             Modifier.horizontalScroll(rememberScrollState()).testTag("releases:cards"),

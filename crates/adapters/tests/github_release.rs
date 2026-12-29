@@ -516,6 +516,63 @@ fn a_run_cancelled_only_for_want_of_a_runner_failed_and_says_which_jobs() {
     assert!(posts[0].url.ends_with("/runs/101/rerun-failed-jobs"));
 }
 
+/// The failed `build` job of `red_before_upload.json` with these annotations, and the requests
+/// made for them after its failures were asked for twice.
+fn failed_with(annotations: serde_json::Value) -> (FailedJob, usize) {
+    let mut script: serde_json::Value =
+        serde_json::from_str(&fixture("red_before_upload.json")).unwrap();
+    script.as_array_mut().unwrap().push(serde_json::json!({
+        "method": "GET", "url": "/check-runs/501/annotations", "repeat": true,
+        "response": {"status": 200, "body": annotations}
+    }));
+    let t = provider_of(&script.to_string(), false);
+    t.p.failures(&run_at(0)).unwrap().unwrap();
+    let mut f = t.p.failures(&run_at(0)).unwrap().unwrap();
+    let asked = t
+        .http
+        .requests()
+        .iter()
+        .filter(|q| q.url.contains("/annotations"))
+        .count();
+    (f.runs[0].failed.remove(0), asked)
+}
+
+fn note(level: &str, message: &str) -> serde_json::Value {
+    serde_json::json!({"annotation_level": level, "message": message})
+}
+
+/// Task 4334: the job's own error, not a warning and not the line that only says it failed.
+#[test]
+fn a_failed_job_carries_its_first_useful_error() {
+    let (job, asked) = failed_with(serde_json::json!([
+        note("warning", "Node.js 20 actions are deprecated."),
+        note("failure", "Process completed with exit code 1."),
+        note(
+            "failure",
+            "Missing macOS App Store secrets: MAC_APP_PROFILE_BASE64"
+        ),
+        note("failure", "a later error"),
+    ]));
+    assert_eq!(
+        job.error.as_deref(),
+        Some("Missing macOS App Store secrets: MAC_APP_PROFILE_BASE64")
+    );
+    assert_eq!(asked, 1, "read once per attempt");
+}
+
+#[test]
+fn a_failed_job_without_a_useful_annotation_has_no_error() {
+    let (job, _) = failed_with(serde_json::json!([
+        note("notice", "built"),
+        note("failure", "Process completed with exit code 65."),
+    ]));
+    assert_eq!((job.name.as_str(), job.error), ("build", None));
+    // Annotations that cannot be read.
+    let t = provider("red_before_upload.json", false);
+    let f = t.p.failures(&run_at(0)).unwrap().unwrap();
+    assert_eq!(f.runs[0].failed[0].error, None);
+}
+
 /// Task 3806: the job mapped to `draft` ran and failed beside jobs no runner took. It is marked
 /// as filling the draft, unless a destination upload ran in the same run.
 #[test]
@@ -582,6 +639,67 @@ fn a_cancel_of_queued_jobs_is_not_taken_for_a_missing_runner() {
     assert_eq!(f.runs[0].failed[0].infra.as_deref(), Some("cancelled"));
     t.p.rerun_failed(&run_at(0)).unwrap();
     assert!(t.http.requests().iter().all(|q| q.method == "GET"));
+}
+
+/// The djukebox shape (task 4333): the uploading job removed unless `uploaded`, one job failing
+/// on its own, the others never taken by a runner.
+fn beside_a_failure(uploaded: bool) -> String {
+    let mut script: serde_json::Value = serde_json::from_str(&fixture("runnerless.json")).unwrap();
+    for r in script.as_array_mut().unwrap() {
+        if let Some(c) = r.pointer_mut("/response/body/workflow_runs/0/conclusion") {
+            *c = "failure".into();
+        }
+        let Some(jobs) = r
+            .pointer_mut("/response/body/jobs")
+            .and_then(|j| j.as_array_mut())
+        else {
+            continue;
+        };
+        jobs.retain(|j| uploaded || j["id"] != 501);
+        for j in jobs.iter_mut().filter(|j| j["id"] == 599) {
+            j["name"] = "Lint".into();
+            j["conclusion"] = "failure".into();
+            j["steps"] = serde_json::json!(
+                [{"name": "Run", "status": "completed", "conclusion": "failure"}]
+            );
+        }
+    }
+    script.as_array_mut().unwrap().push(serde_json::json!({
+        "method": "POST", "url": "/rerun", "repeat": true,
+        "response": {"status": 201, "body": {}}
+    }));
+    script.to_string()
+}
+
+fn posted_urls(t: &P) -> Vec<String> {
+    t.http
+        .requests()
+        .into_iter()
+        .filter(|q| q.method == "POST")
+        .map(|q| q.url)
+        .collect()
+}
+
+#[test]
+fn a_job_rerun_asks_for_that_job_only() {
+    let t = provider_of(&beside_a_failure(false), false);
+    // The job that ran is named first and is passed over; one job is asked for per run.
+    let names = ["Lint", "iOS App", "Server"].map(String::from);
+    let asked = t.p.rerun_jobs(&run_at(0), &names).unwrap();
+    assert_eq!(asked, [("101".to_string(), "iOS App".to_string())]);
+    let got = posted_urls(&t);
+    assert_eq!(got.len(), 1, "{got:?}");
+    assert!(got[0].ends_with("/actions/jobs/502/rerun"), "{got:?}");
+}
+
+#[test]
+fn a_job_rerun_is_refused_when_a_dependant_could_upload_again() {
+    let t = provider_of(&beside_a_failure(true), false);
+    let e =
+        t.p.rerun_jobs(&run_at(0), &["iOS App".to_string()])
+            .unwrap_err();
+    assert_eq!(e.kind, ErrorKind::Invalid);
+    assert!(posted_urls(&t).is_empty());
 }
 
 /// Two red workflows: a refusal before anything is accepted is an error, one after is told.

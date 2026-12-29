@@ -43,6 +43,7 @@ test_paths = ["**/tests/**"]
 [suite.e2e]
 command = "npx playwright test --reporter=json"
 parser = "playwright"
+unit = "files"
 level = "e2e"
 env = "stack"
 results_file = "report.json"
@@ -110,6 +111,8 @@ fn the_testing_tables_parse_into_the_model() {
     let unit = t.suite("unit").unwrap();
     assert_eq!(unit.parser, ParserKind::Nextest);
     assert_eq!(unit.min_tests, 10);
+    assert_eq!(unit.unit, "tests");
+    assert_eq!(t.suite("e2e").unwrap().unit, "files");
     assert_eq!(unit.uses["compile"], 1);
     assert_eq!(unit.timeout.unwrap().as_secs(), 1200);
     assert_eq!(t.suite("e2e").unwrap().env, "stack");

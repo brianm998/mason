@@ -34,6 +34,10 @@ pub trait Judge: Send + Sync {
     fn ci_reading(&self, sha: &str) -> Result<CiReading, String> {
         self.ci(sha).map(CiReading::plain)
     }
+    /// Read the base's CI in one listing, in the order of the given commits.
+    fn branch_ci(&self, _branch: &str, _shas: &[String]) -> Result<Vec<CiReading>, String> {
+        Err("cannot list branch CI".into())
+    }
     /// Ask the owner for the train's missing secrets (#4332). The default does nothing.
     fn ask_for_secrets(&self, _train: &Train) {}
     /// The secrets the train lists that refuse a build, as text (#4332).
@@ -60,7 +64,7 @@ pub struct GitHost {
     pub pause: std::time::Duration,
 }
 
-fn g(dir: &Path, args: &[&str]) -> Result<String, String> {
+pub(crate) fn g(dir: &Path, args: &[&str]) -> Result<String, String> {
     git::run(dir, args).map_err(|e| e.to_string())
 }
 
