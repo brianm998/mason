@@ -6,7 +6,12 @@
 
 use crate::support::*;
 use mason_adapters::runner::{HoldReason, TokenTotals};
+use mason_core::*;
+use mason_daemon::challenge::{self, Challenge, Verdict};
+use mason_daemon::conflictagent::SessionResolver;
 use mason_daemon::holds::{self, SideKind};
+use mason_landing::agent::{ConflictAgent, End, Request};
+use serde_json::{json, Value};
 use std::sync::Arc;
 use std::time::Duration;
 
@@ -92,4 +97,133 @@ fn conflict_and_challenger_tokens_reach_the_task_budget() {
     let (used, _, _) = mason_daemon::task_budget::status(&d, mason_core::TaskId(77));
     assert_eq!(used.sessions, 2);
     assert_eq!(used.fresh, 300);
+}
+
+// ---- task 4593: another account takes the side session --------------------------------------
+
+const TWO: &str =
+    "[provider.side]\nadapter = \"claude\"\nbilling = \"subscription\"\npriority = 1\n\
+     [provider.other]\nadapter = \"claude\"\nbilling = \"subscription\"\npriority = 2\n";
+
+fn answer_turn() -> Value {
+    json!([
+        {"rate_limit": {"status": "allowed", "window": "five_hour", "utilization": 0.2}},
+        {"call": {"tool": "submit_challenge", "args": {"verdict": "holds", "reason": "it does",
+            "evidence": ["hello.txt"]}}}
+    ])
+}
+
+fn quiet_turn() -> Value {
+    json!([{"rate_limit": {"status": "allowed", "window": "five_hour", "utilization": 0.2}}])
+}
+
+fn refused_turn() -> Value {
+    json!([
+        {"sh": "echo partial > partial.txt"},
+        {"result": {"is_error": true, "text": "You've hit your limit", "api_error_status": 429}}
+    ])
+}
+
+struct Two {
+    s: Scratch,
+    d: Arc<mason_daemon::Daemon>,
+    pid: ProjectId,
+    task: TaskId,
+}
+
+fn two(extra: &str, chat: Vec<Value>, challenge: Vec<Value>) -> Two {
+    let script = json!({"steps": {"chat": chat, "challenge": challenge}});
+    let s = Scratch::new("test -f hello.txt", script);
+    std::fs::write(s.config_dir.join("providers.toml"), TWO).unwrap();
+    s.write_project("scratch", "test -f hello.txt", extra);
+    let d = s.start();
+    mason_daemon::attention::pause(&d, "", "claims", "test", 3600).unwrap();
+    let pid = d.project_id_by_name("scratch").unwrap();
+    let task = file_task(&d, "side sessions");
+    Two { s, d, pid, task }
+}
+
+impl Two {
+    fn conflict(&self) -> End {
+        SessionResolver::new(self.d.clone(), self.pid).resolve(&Request {
+            task: self.task.0,
+            wt: &self.s.repo,
+            files: vec![],
+            context: String::new(),
+            deadline: Duration::from_secs(60),
+        })
+    }
+
+    /// A deferred kind: the challenger.
+    fn challenge(&self) -> Challenge {
+        let p = self.d.project(self.pid).unwrap().clone();
+        challenge::run(&self.d, &p, &self.s.repo, Some(self.task), "x", "judge it")
+    }
+
+    /// The accounts of the recorded token rows.
+    fn billed(&self) -> Vec<String> {
+        let rows = self.d.store.usage_runs_since(0).unwrap();
+        rows.into_iter().map(|r| r.account).collect()
+    }
+
+    fn has_snapshot(&self, account: &str) -> bool {
+        let latest = self.d.store.usage_latest().unwrap();
+        latest.iter().any(|(a, _, _)| a == account)
+    }
+}
+
+#[test]
+fn a_held_account_sends_side_sessions_to_the_open_one() {
+    let w = two(
+        "accounts = [\"side\", \"other\"]",
+        vec![quiet_turn()],
+        vec![answer_turn()],
+    );
+    holds::pause(&w.d, "side", "owner", None, "paused for the test").unwrap();
+    assert_eq!(w.conflict(), End::Done);
+    let c = w.challenge();
+    assert_eq!(c.verdict, Verdict::Holds, "{}", c.reason);
+    assert_eq!(w.billed(), ["other", "other"]);
+    assert!(w.has_snapshot("other"));
+    assert!(!w.has_snapshot("side"));
+}
+
+#[test]
+fn with_no_account_that_accepts_side_sessions_behave_as_before() {
+    for extra in ["accounts = [\"side\", \"other\"]", "account = \"side\""] {
+        let w = two(extra, vec![quiet_turn()], vec![answer_turn()]);
+        holds::pause(&w.d, "side", "owner", None, "paused for the test").unwrap();
+        // A pinned project does not leave its account, whether the other is open or not.
+        if !extra.starts_with("account =") {
+            holds::pause(&w.d, "other", "owner", None, "paused for the test").unwrap();
+        }
+        let End::Failed(why) = w.conflict() else {
+            panic!("{extra}: a conflict session started")
+        };
+        assert!(why.contains("no session started"), "{why}");
+        let c = w.challenge();
+        assert!(c.reason.contains("deferred"), "{}", c.reason);
+        assert!(w.billed().is_empty());
+    }
+}
+
+#[test]
+fn a_session_refused_by_a_limit_runs_once_more_on_the_other_account() {
+    let w = two(
+        "accounts = [\"side\", \"other\"]",
+        vec![refused_turn(), quiet_turn()],
+        vec![refused_turn(), answer_turn()],
+    );
+    assert_eq!(w.conflict(), End::Done);
+    let h = holds::hold_of(&w.d, "side").expect("held after the limit");
+    assert_eq!(h.kind, "limit");
+    // The second attempt started from the worktree as the first found it.
+    assert!(!w.s.repo.join("partial.txt").exists());
+    assert!(w.billed().contains(&"other".to_string()));
+
+    holds::release(&w.d, "side", "owner").unwrap();
+    let c = w.challenge();
+    assert_eq!(c.verdict, Verdict::Holds, "{}", c.reason);
+    assert!(holds::hold_of(&w.d, "side").is_some());
+    assert!(holds::hold_of(&w.d, "other").is_none());
 }
