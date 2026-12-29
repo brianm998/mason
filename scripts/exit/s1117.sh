@@ -10,6 +10,7 @@ set -euo pipefail
 . "$(dirname "${BASH_SOURCE[0]}")/../lib/e2e.sh"
 cd "$(dirname "$0")/../.."
 root=$(mktemp -d /tmp/mason-s1117.XXXXXX); daemon=""
+e2e_env "$root"
 cleanup() {
   [ -n "$daemon" ] && kill -9 "$daemon" 2>/dev/null || true
   rm -rf "$root"

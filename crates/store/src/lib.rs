@@ -19,6 +19,7 @@ pub mod nodes;
 pub mod notify;
 pub mod owner_sessions;
 pub mod owner_steps;
+pub mod read_log;
 mod releases;
 pub mod snapshot;
 pub mod takeovers;
@@ -44,6 +45,7 @@ pub use devices::{DeviceRow, PushTarget};
 pub use introspect::{FindingRow, FullTestRow, ScheduleRow, StepHistoryRow, TriageRow};
 pub use nodes::NodeRow;
 pub use notify::{AnnouncementRow, DeliveryRow};
+pub use read_log::{measure_reads, Hold, ReadMeasure};
 pub use takeovers::TakeoverRow;
 
 #[derive(Debug)]
@@ -993,12 +995,16 @@ struct ReaderPool {
     background: std::sync::Condvar,
     /// Woken when a connection of either set is returned.
     interactive: std::sync::Condvar,
+    /// Who holds a connection and who held one long.
+    log: read_log::ReadLog,
 }
 
 struct ReaderGuard<'a> {
     pool: &'a ReaderPool,
     conn: Option<Connection>,
     reserved: bool,
+    /// Its entry in the pool's [`read_log::ReadLog`].
+    held: u64,
 }
 
 impl std::ops::Deref for ReaderGuard<'_> {
@@ -1011,6 +1017,7 @@ impl std::ops::Deref for ReaderGuard<'_> {
 impl Drop for ReaderGuard<'_> {
     fn drop(&mut self) {
         if let Some(c) = self.conn.take() {
+            self.pool.log.release(self.held);
             let mut g = self.pool.free.lock().unwrap_or_else(|e| e.into_inner());
             if self.reserved {
                 g.reserved.push(c);
@@ -1048,21 +1055,27 @@ impl ReaderPool {
             }),
             background: std::sync::Condvar::new(),
             interactive: std::sync::Condvar::new(),
+            log: read_log::ReadLog::default(),
         })
     }
 
-    fn get(&self) -> ReaderGuard<'_> {
+    /// Take a connection for `call`, the store method or closure that reads.
+    fn get(&self, call: &'static str) -> ReaderGuard<'_> {
         READS.with(|n| n.set(n.get() + 1));
+        let asked = std::time::Instant::now();
         let interactive = INTERACTIVE.get();
         let mut g = self.free.lock().unwrap_or_else(|e| e.into_inner());
         loop {
             let reserved = interactive.then(|| g.reserved.pop()).flatten();
             let from_reserved = reserved.is_some();
             if let Some(c) = reserved.or_else(|| g.shared.pop()) {
+                drop(g);
+                read_log::note_wait(asked.elapsed());
                 return ReaderGuard {
                     pool: self,
                     conn: Some(c),
                     reserved: from_reserved,
+                    held: self.log.take(call),
                 };
             }
             g = if interactive {
@@ -1765,6 +1778,20 @@ fn persist(
 }
 
 /// One row of the known-red ledger (the `quarantine` table).
+/// One base commit's verdict as stored (#4318).
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct BaseVerdictRow {
+    pub project: String,
+    pub sha: String,
+    /// `green`, `red` or `untested`.
+    pub state: String,
+    /// The parts, reds and tries, as JSON.
+    pub body: String,
+    /// A check of the commit is going (or was cut off).
+    pub checking: bool,
+    pub at_ms: u64,
+}
+
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct LedgerRow {
     pub suite: String,
@@ -1787,6 +1814,11 @@ pub struct LedgerRow {
 
 /// How long a base-red ledger entry excuses anything before the owner must renew or fix it.
 pub const KNOWN_RED_TTL_MS: u64 = 14 * 86_400_000;
+
+/// What a `fail_regex` parser gives as the message of every failure: it says nothing of how the
+/// test failed. Read as an error it made any two reds of one test the same, so a run that broke a
+/// base-red test another way was excused. Ledger entries written with it record no error.
+pub const NO_MESSAGE: &str = "matched fail_regex";
 
 impl Store {
     /// Open or create the database, migrate it, and bring projections up to
@@ -1946,13 +1978,13 @@ impl Store {
     /// Events with `seq > after`, oldest first. A client resumes from the
     /// last sequence number it saw.
     pub fn read_since(&self, after: u64, limit: usize) -> Result<Vec<StoredEvent>, StoreError> {
-        let conn = self.reader.get();
+        let conn = self.reader.get("read_since");
         read_events(&conn, after, limit)
     }
 
     /// The `WaitStarted` and `WaitEnded` events at or after `at_ms`, oldest first.
     pub fn wait_events_since(&self, at_ms: u64) -> Result<Vec<Event>, StoreError> {
-        let conn = self.reader.get();
+        let conn = self.reader.get("wait_events_since");
         let mut st = conn.prepare(
             "SELECT at, kind, payload FROM events
              WHERE kind IN ('wait_started', 'wait_ended') AND at >= ?1 ORDER BY seq",
@@ -1977,7 +2009,7 @@ impl Store {
 
     /// The release outcome and visibility events at or after `at_ms`, oldest first.
     pub fn release_events_since(&self, at_ms: u64) -> Result<Vec<Event>, StoreError> {
-        let conn = self.reader.get();
+        let conn = self.reader.get("release_events_since");
         let mut st = conn.prepare(
             "SELECT at, kind, payload FROM events
              WHERE kind IN ('release_outcome_recorded', 'release_visibility_changed')
@@ -2002,7 +2034,7 @@ impl Store {
     }
 
     pub fn last_seq(&self) -> Result<u64, StoreError> {
-        let conn = self.reader.get();
+        let conn = self.reader.get("last_seq");
         last_seq(&conn)
     }
 
@@ -2026,14 +2058,18 @@ impl Store {
     #[doc(hidden)]
     pub fn hold_shared_readers(&self) -> HeldReaders<'_> {
         HeldReaders {
-            _held: in_background(|| (0..READERS).map(|_| self.reader.get()).collect()),
+            _held: in_background(|| {
+                (0..READERS)
+                    .map(|_| self.reader.get("hold_shared_readers"))
+                    .collect()
+            }),
         }
     }
 
     /// Hold `n` read connections at once and run `f` (tests).
     #[cfg(test)]
     fn with_reader<T>(&self, f: impl FnOnce(&Connection) -> T) -> T {
-        let g = self.reader.get();
+        let g = self.reader.get("with_reader");
         f(&g)
     }
 
@@ -2100,8 +2136,26 @@ impl Store {
         &self,
         f: impl FnOnce(&Connection) -> rusqlite::Result<T>,
     ) -> Result<T, StoreError> {
-        let conn = self.reader.get();
+        // The closure's type names the store method that made it.
+        let conn = self.reader.get(std::any::type_name_of_val(&f));
         f(&conn).map_err(StoreError::from)
+    }
+
+    /// The longest a read connection was held by anyone at or after `since`, holds still going
+    /// on included; `None` when no read held one that long ago.
+    pub fn longest_hold_since(&self, since: std::time::Instant) -> Option<Hold> {
+        self.reader.log.longest_since(since)
+    }
+
+    /// The reads that held a connection longer than the limit (5 s), oldest first.
+    pub fn long_reads(&self) -> Vec<Hold> {
+        self.reader.log.long_reads()
+    }
+
+    /// Change the limit past which a read is named in the log (tests).
+    #[doc(hidden)]
+    pub fn set_long_read_limit(&self, limit: std::time::Duration) {
+        self.reader.log.set_long(limit);
     }
 
     /// Remember a definition by its hash, so a task pinned to it can always find it.
@@ -4356,6 +4410,48 @@ impl Store {
         })
     }
 
+    /// Keep the verdict row of a base commit (#4318). `checking`: a check of it is going.
+    pub fn put_base_verdict(&self, row: &BaseVerdictRow) -> Result<(), StoreError> {
+        let r = row.clone();
+        self.write(move |c| {
+            c.execute(
+                "INSERT OR REPLACE INTO base_verdict(project, sha, state, body, checking, at_ms) \
+                 VALUES (?1,?2,?3,?4,?5,?6)",
+                params![
+                    r.project,
+                    r.sha,
+                    r.state,
+                    r.body,
+                    r.checking,
+                    r.at_ms as i64
+                ],
+            )
+            .map(|_| ())
+        })
+    }
+
+    /// The verdict rows of `project`, newest first (at most 200).
+    pub fn base_verdicts(&self, project: &str) -> Result<Vec<BaseVerdictRow>, StoreError> {
+        let p = project.to_string();
+        self.read(move |c| {
+            let mut q = c.prepare(
+                "SELECT project, sha, state, body, checking, at_ms FROM base_verdict \
+                 WHERE project = ?1 ORDER BY at_ms DESC, rowid DESC LIMIT 200",
+            )?;
+            let rows = q.query_map(params![p], |r| {
+                Ok(BaseVerdictRow {
+                    project: r.get(0)?,
+                    sha: r.get(1)?,
+                    state: r.get(2)?,
+                    body: r.get(3)?,
+                    checking: r.get::<_, i64>(4)? != 0,
+                    at_ms: r.get::<_, i64>(5)? as u64,
+                })
+            })?;
+            rows.collect()
+        })
+    }
+
     /// A suite went green for this base: its test count is the next run's expected total.
     pub fn put_suite_green(
         &self,
@@ -5109,27 +5205,46 @@ impl Store {
         reason: &str,
         fix: Option<u64>,
     ) -> Result<(), StoreError> {
-        self.put_postland_hold_red(project, reason, fix, &[])
+        self.put_postland_hold_red(project, reason, fix, &[], 0)
     }
 
     /// [`Store::put_postland_hold`] with what was red (#3977): `(suite, test)`, the test empty
-    /// for a suite that did not build.
+    /// for a suite that did not build. `since` is when the hold began, in ms (#4344); 0: not
+    /// known, for [`Store::stamp_postland_hold`] to set.
     pub fn put_postland_hold_red(
         &self,
         project: &str,
         reason: &str,
         fix: Option<u64>,
         red: &[(String, String)],
+        since: u64,
     ) -> Result<(), StoreError> {
         let (p, r) = (project.to_string(), reason.to_string());
         let red: String = red.iter().map(|(s, t)| format!("{s}\t{t}\n")).collect();
         self.write(move |c| {
             c.execute(
-                "INSERT OR REPLACE INTO postland_holds(project, reason, fix, red) \
-                 VALUES (?1,?2,?3,?4)",
-                params![p, r, fix.map(|f| f as i64), red],
+                "INSERT OR REPLACE INTO postland_holds(project, reason, fix, red, since) \
+                 VALUES (?1,?2,?3,?4,?5)",
+                params![p, r, fix.map(|f| f as i64), red, since as i64],
             )
             .map(|_| ())
+        })
+    }
+
+    /// When the project's kept post-land hold began, giving one that does not say `now` (#4344).
+    pub fn stamp_postland_hold(&self, project: &str, now: u64) -> Result<u64, StoreError> {
+        let p = project.to_string();
+        self.write(move |c| {
+            c.execute(
+                "UPDATE postland_holds SET since = ?2 WHERE project = ?1 AND since = 0",
+                params![p, now as i64],
+            )?;
+            c.query_row(
+                "SELECT since FROM postland_holds WHERE project = ?1",
+                params![p],
+                |r| r.get::<_, i64>(0),
+            )
+            .map(|s| s as u64)
         })
     }
 
@@ -9941,10 +10056,10 @@ impl Store {
             )?;
             let n = c.execute(
                 "UPDATE quarantine SET last_seen_ms = ?3, \
-                 first_error = CASE WHEN first_error = '' THEN ?4 ELSE first_error END, \
+                 first_error = CASE WHEN first_error IN ('', ?6) THEN ?4 ELSE first_error END, \
                  project = CASE WHEN project = '' THEN ?5 ELSE project END \
                  WHERE suite = ?1 AND test = ?2",
-                params![s, t, now_ms as i64, e, p],
+                params![s, t, now_ms as i64, e, p, NO_MESSAGE],
             )?;
             if n > 0 {
                 return Ok(false);
@@ -9958,6 +10073,28 @@ impl Store {
         });
         self.shared.ledger_epoch.fetch_add(1, Ordering::SeqCst);
         written
+    }
+
+    /// Store `first_error`, as a run at the base gave it, in the base-red entry of `test` if it
+    /// records none. Never adds an entry.
+    pub fn ledger_fill_error(
+        &self,
+        suite: &str,
+        test: &str,
+        first_error: &str,
+    ) -> Result<(), StoreError> {
+        let (s, t, e) = (suite.to_string(), test.to_string(), first_error.to_string());
+        if e.is_empty() {
+            return Ok(());
+        }
+        self.write(move |c| {
+            c.execute(
+                "UPDATE quarantine SET first_error = ?3 \
+                 WHERE suite = ?1 AND test = ?2 AND source = 'base' AND first_error IN ('', ?4)",
+                params![s, t, e, NO_MESSAGE],
+            )
+            .map(|_| ())
+        })
     }
 
     /// The unexpired base-red entries for `suite`: `(test, first_error)`. What may excuse a red.
@@ -10123,7 +10260,7 @@ impl Store {
 
     /// Bugs filed so far: `(at_ms, kind, detail)`, oldest first.
     pub fn bugs(&self) -> Result<Vec<(u64, String, String)>, StoreError> {
-        let conn = self.reader.get();
+        let conn = self.reader.get("bugs");
         let mut st = conn.prepare("SELECT at, kind, detail FROM bugs ORDER BY id")?;
         let rows = st.query_map([], |r| {
             Ok((r.get::<_, i64>(0)? as u64, r.get(1)?, r.get(2)?))
@@ -10134,7 +10271,7 @@ impl Store {
 
     /// Bugs filed at or after `since_ms`: `(at_ms, kind, detail)`, oldest first.
     pub fn bugs_since(&self, since_ms: u64) -> Result<Vec<(u64, String, String)>, StoreError> {
-        let conn = self.reader.get();
+        let conn = self.reader.get("bugs_since");
         let mut st =
             conn.prepare("SELECT at, kind, detail FROM bugs WHERE at >= ?1 ORDER BY id")?;
         let rows = st.query_map(params![since_ms as i64], |r| {
@@ -10146,7 +10283,7 @@ impl Store {
 
     /// The projection tables as sorted text lines, for tests and diagnostics.
     pub fn projection_dump(&self) -> Result<Vec<String>, StoreError> {
-        let conn = self.reader.get();
+        let conn = self.reader.get("projection_dump");
         dump_db(&conn)
     }
 
@@ -10594,7 +10731,7 @@ mod published_world_tests {
         // Every reader of both sets, held at once so each is a different one.
         mark_thread_interactive();
         let readers: Vec<_> = (0..RESERVED_READERS + READERS)
-            .map(|_| s.reader.get())
+            .map(|_| s.reader.get("temp_store"))
             .collect();
         for (i, c) in readers.iter().enumerate() {
             assert_eq!(temp_store(c), MEMORY, "reader {i}");

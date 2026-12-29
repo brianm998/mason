@@ -17,6 +17,7 @@ echo "== 0. cargo tests"
 cargo test -q -p mason-engine --test state_entered
 cargo test -q -p mason-daemon --test it the_sidebar_is_in_queue_order_and_the_rest_newest_entry_first
 root=$(mktemp -d /tmp/mason-s73.XXXXXX); daemon=""
+e2e_env "$root"
 stop_daemon() {
   if [ -n "$daemon" ]; then kill -9 "$daemon" 2>/dev/null || true; wait "$daemon" 2>/dev/null || true; fi
   daemon=""
@@ -109,10 +110,6 @@ claude_bin = "$PWD/$bin/fake-claude"
 FAKE_CLAUDE_SCRIPT = "$root/script.json"
 TOML
 : > "$root/masond.log"
-"$bin/masond" --port 0 --data-dir "$root/d" --config-dir "$cdir" --heartbeat-ms 100 --sweep-ms 3600000 --owner "$owner" 2>>"$root/masond.log" &
-daemon=$!
-daemon_wait "$daemon" "$root/masond.log" m status || exit 1
-
 start_daemon() {
   "$bin/masond" --port 0 --data-dir "$root/d" --config-dir "$cdir" --heartbeat-ms 100 --sweep-ms 3600000 --owner "$owner" 2>>"$root/masond.log" &
   daemon=$!

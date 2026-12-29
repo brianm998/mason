@@ -177,7 +177,7 @@ mason: command-line client for the MASON pipeline
   mason task send-back <id> [--message M]   owner only: send a task the trust reviewer objected to round again, with its concerns (or M) as feedback
   mason task explore-anyway <id>      explore after all, even if it skipped exploring
   mason task override <id> <key> <value>
-  mason task priority <id> urgent|high|normal|low   owner only; re-ranks its waiting requests
+  mason task priority <id> urgent|high|normal|low   owner only; re-ranks its waiting requests and landing place
   mason task budget <id> [--raise]    the task's LLM use against its limits; --raise (owner only) doubles them and lets a held task go on
   mason task update-priority <id> urgent|normal   owner only; urgent: its landing takes the daemon's own update over at once
   mason task answer <id> <option number | 1,3 | text> [--context TEXT] [--steps-file F] [--card HASH] [--as NAME]
@@ -440,6 +440,18 @@ fn run_session(s: &Value) -> i32 {
     match sid {
         Some(i) => println!("Resuming the {provider} session {i} in {wt}"),
         None => println!("No session to resume; starting a fresh {provider} one in {wt}"),
+    }
+    let missing: Vec<&str> = s["missing"]
+        .as_array()
+        .into_iter()
+        .flatten()
+        .filter_map(|x| x.as_str())
+        .collect();
+    if !missing.is_empty() {
+        println!(
+            "A step's {provider} session also has these, which this shell may not: {}",
+            missing.join(", ")
+        );
     }
     let mut cmd = std::process::Command::new(&argv[0]);
     cmd.args(&argv[1..]).current_dir(&wt);
@@ -3151,6 +3163,13 @@ fn main() {
                             println!("    {}", e.as_str().unwrap_or(""));
                         }
                     }
+                    let slow = r["slow_views"]["lines"].as_array();
+                    if let Some(slow) = slow.filter(|l| !l.is_empty()) {
+                        println!("Slow views:");
+                        for l in slow {
+                            println!("    {}", l.as_str().unwrap_or(""));
+                        }
+                    }
                     if let Some(s) = r["session"].as_u64() {
                         println!("health session #{s} is open (mason session show {s})");
                     }
@@ -4283,6 +4302,9 @@ fn main() {
                     p["running_batches"],
                     p["queue_idle_ms"].as_u64().unwrap_or(0) / 1000
                 );
+                if let Some(l) = p["pause"]["text"].as_str() {
+                    println!("  {l}");
+                }
                 if let Some(n) = p["in_base_marked"].as_u64().filter(|n| *n > 0) {
                     println!("  {n} marked landed: already on the base");
                 }
@@ -4293,6 +4315,9 @@ fn main() {
                     println!("  {l}");
                 }
                 for l in develop_red_lines(p, verbose) {
+                    println!("  {l}");
+                }
+                if let Some(l) = p["goes_on"].as_str() {
                     println!("  {l}");
                 }
 
@@ -4816,6 +4841,9 @@ fn main() {
                         .map_or("(run not listed yet)".to_string(), |n| format!("run {n}")),
                     r["waiting_for"].as_str().unwrap_or("?")
                 );
+            }
+            for (name, v) in s["verdicts"].as_object().into_iter().flatten() {
+                println!("{name}: {}", v["line"].as_str().unwrap_or("?"));
             }
             for f in s["full_tests"].as_array().into_iter().flatten() {
                 println!(
@@ -6333,8 +6361,13 @@ fn main() {
                         &format!("/tasks/{id}/priority"),
                         Some(&json!({"priority": level})),
                     ));
+                    let landing = if r["landing_queued"].as_bool() == Some(true) {
+                        "; it waits to land, and the next batch is planned with this priority"
+                    } else {
+                        ""
+                    };
                     println!(
-                        "Task #{id}: priority {level} ({} waiting request(s) re-ranked)",
+                        "Task #{id}: priority {level} ({} waiting request(s) re-ranked{landing})",
                         r["reranked"]
                     );
                 }

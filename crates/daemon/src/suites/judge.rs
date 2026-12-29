@@ -609,11 +609,11 @@ pub fn new_script_known_red(
 
 /// What develop says of the tests that stayed red on the task's tree.
 pub(super) enum AtBase {
-    /// The tests that failed there, each with its first error (empty: they all passed).
-    /// With them, where that run was, as its `ran on ...` text says.
-    Failing(Vec<(String, String)>, Option<String>),
-    /// develop does not build: the build's first error.
-    Unbuilt(String),
+    /// The tests that failed there, each with its first error (empty: they all passed), where
+    /// that run was, as its `ran on ...` text says, and its output.
+    Failing(Vec<(String, String)>, Option<String>, String),
+    /// develop does not build: the build's first error and its output.
+    Unbuilt(String, String),
     /// No run finished with the tests' names read.
     Unknown,
     /// A run finished (exit code 0, not cut off) and its filter selected no test: develop has no
@@ -641,17 +641,124 @@ pub(super) fn failing_at_base(
     for _ in 0..2 {
         let tag = format!("t{}", now_ms());
         let run = run_on_base(who, c_repo, def, suite, base, lock, dev, &cmd, &tag);
-        if let Some((_, error)) = run
-            .as_ref()
-            .and_then(|r| r.0.iter().find(|f| f.0 == BUILD_CASE))
-        {
-            return AtBase::Unbuilt(error.clone());
+        if let Some((error, output)) = run.as_ref().and_then(|r| {
+            let build = r.0.iter().find(|f| f.0 == BUILD_CASE)?;
+            Some((&build.1, &r.5))
+        }) {
+            return AtBase::Unbuilt(error.clone(), output.clone());
         }
         if let Some(answer) = base_answer(run) {
             return answer;
         }
     }
     AtBase::Unknown
+}
+
+/// What the base run of an exit-scripts suite says of the scripts that are red on the change.
+#[derive(Debug, Default)]
+pub(super) struct ExitAtBase {
+    /// The asked names that failed at the base too, with the base's error. `None` when no run
+    /// at the base gave a result, so nothing was compared.
+    pub(super) failing: Option<Vec<(String, String)>>,
+    /// The asked names the base run did not run: neither red nor passing there.
+    pub(super) unchecked: Vec<String>,
+    /// Where the base run was.
+    pub(super) ran_on: Option<String>,
+}
+
+/// Run the scripts of `asked` at `base`, by id (`MASON_EXIT_ONLY`) and nothing else (#4311): the
+/// runner's own selection there is the base's, which need not hold them. The run is pinned to
+/// `host`, the one that showed the red, as a script can be red on one system only. A script the
+/// base does not have is left to [`judge_absent_scripts`].
+#[allow(clippy::too_many_arguments)]
+pub(super) fn exit_at_base(
+    who: &Who,
+    c_repo: &Path,
+    def: &Definition,
+    suite: &Suite,
+    base: &str,
+    lock: &crate::daemon::RepoLock,
+    dev: Option<&Dev>,
+    host: &crate::batch_suite::RedHost,
+    asked: &[String],
+) -> ExitAtBase {
+    let present: Vec<&String> = asked
+        .iter()
+        .filter(|t| !(is_script_id(exit_id(t)) && script_absent_at(c_repo, base, exit_id(t))))
+        .collect();
+    let mut ids: Vec<String> = present
+        .iter()
+        .map(|t| exit_id(t).to_string())
+        .filter(|i| is_script_id(i))
+        .collect();
+    ids.sort();
+    ids.dedup();
+    let unchecked_all = || present.iter().map(|t| (*t).clone()).collect();
+    if ids.is_empty() {
+        return ExitAtBase {
+            failing: present.is_empty().then(Vec::new),
+            unchecked: unchecked_all(),
+            ran_on: None,
+        };
+    }
+    // What the task's own tree answered from its cargo run says nothing of the base.
+    let mut there = who.clone();
+    there.env.retain(|(k, _)| {
+        ![
+            TESTS_ALREADY_RAN_ENV,
+            CARGO_ONLY_DEFER_ENV,
+            CARGO_ONLY_PASSED_ENV,
+            CARGO_ONLY_EXTRAS_ENV,
+            crate::remote::FIRST_TESTS_ENV,
+            crate::remote::SKIP_TESTS_ENV,
+        ]
+        .contains(&k.as_str())
+    });
+    there.cover.pin = Some(host.clone());
+    let cmd = with_crash_all(&exit_only_command(&suite.command, &ids));
+    for _ in 0..2 {
+        let tag = format!("t{}", now_ms());
+        let Some((failed, names, _, _, ran_on, _)) =
+            run_on_base(&there, c_repo, def, suite, base, lock, dev, &cmd, &tag)
+        else {
+            continue;
+        };
+        if let Some((_, error)) = failed.iter().find(|f| f.0 == BUILD_CASE) {
+            return ExitAtBase {
+                failing: Some(
+                    present
+                        .iter()
+                        .map(|t| ((*t).clone(), error.clone()))
+                        .collect(),
+                ),
+                unchecked: vec![],
+                ran_on,
+            };
+        }
+        let answered = |n: &str| crate::exhausted::ran(n) && !n.contains(DEFERRED_SUFFIX);
+        let mut failing = vec![];
+        let mut unchecked = vec![];
+        for t in &present {
+            let id = exit_id(t);
+            if !names.iter().any(|n| exit_id(n) == id && answered(n)) {
+                unchecked.push((*t).clone());
+            } else if let Some((_, error)) =
+                failed.iter().find(|(n, _)| exit_id(n) == id && answered(n))
+            {
+                failing.push(((*t).clone(), error.clone()));
+            }
+        }
+        return ExitAtBase {
+            failing: Some(failing),
+            unchecked,
+            ran_on,
+        };
+    }
+    ExitAtBase {
+        failing: None,
+        unchecked: unchecked_all(),
+        ran_on: None,
+    }
 }
 
 /// `held` are quarantined tests that failed this run and its rerun. Those on probation whose fix
@@ -687,7 +794,7 @@ pub(super) fn probation_at_base(
         return;
     }
     let names: Vec<String> = fixed.iter().map(|f| f.0.clone()).collect();
-    let AtBase::Failing(failing, _) =
+    let AtBase::Failing(failing, ..) =
         failing_at_base(who, c_repo, def, suite, base, lock, dev, template, &names)
     else {
         return;
@@ -724,9 +831,9 @@ pub(super) fn base_check_command(template: &str, tests: &[String]) -> String {
 /// What one base run says: `None` when it says nothing (no result, or a skipped crash boundary,
 /// which `run_on_base` reports as no result) and the check must be tried again.
 pub(super) fn base_answer(run: Option<BaseRun>) -> Option<AtBase> {
-    let (failing, _, executed, clean, ran_on) = run?;
+    let (failing, _, executed, clean, ran_on, output) = run?;
     if executed > 0 {
-        Some(AtBase::Failing(failing, ran_on))
+        Some(AtBase::Failing(failing, ran_on, output))
     } else if clean {
         Some(AtBase::NoneSelected)
     } else {
@@ -778,6 +885,8 @@ pub(super) fn with_first_errors(tail: String, output: &str, tests: &[String]) ->
     }
 }
 
+pub(crate) use mason_store::NO_MESSAGE;
+
 /// How each of `tests` failed: `(test, first error)`. The message of the parsed failure when it
 /// says more than "failed", else the first error in the test's own `---- name stdout ----`
 /// block (a panic line is joined with the message under it). Empty when none can be read.
@@ -801,7 +910,7 @@ pub(super) fn failure_errors(
                 .filter(|m| {
                     !matches!(
                         m.to_ascii_lowercase().as_str(),
-                        "failed" | "fail" | "failure" | "not ok" | "unexpected"
+                        "failed" | "fail" | "failure" | "not ok" | "unexpected" | NO_MESSAGE
                     )
                 });
             let err = match msg {
@@ -906,8 +1015,22 @@ pub(super) fn block_error(lines: &[&str]) -> String {
     basered::first_error(&block.join("\n"))
 }
 
+/// What a run at the base found red, kept so its fix task quotes that run.
+pub(super) struct SeenAtBase {
+    /// Each test red there with its first error there.
+    pub reds: Vec<(String, String)>,
+    pub output: String,
+    pub cmd: String,
+}
+
 /// Add the tests seen red at the base to the ledger and file one fix task each (the first
 /// time only). Returns a note naming the fixes, or nothing.
+///
+/// `output`, `ran_on` and `errors` are the judged run's, on the change under test. Where `at_base`
+/// ran one of the `tests`, the task's text, command and first errors are the base run's instead:
+/// the change under test can fail a base-red test in its own way. An entry already on the ledger
+/// takes an error from the base run only, never from the judged one; where it recorded none, the
+/// base run's is stored in it. A `~ledger` re-run records under the suite's own name.
 #[allow(clippy::too_many_arguments)]
 pub(super) fn record_known_red(
     who: &Who,
@@ -918,7 +1041,35 @@ pub(super) fn record_known_red(
     ran_on: Option<&str>,
     base_ran_on: Option<&str>,
     errors: &[(String, String)],
+    at_base: Option<&SeenAtBase>,
 ) -> String {
+    let at_base = at_base.filter(|b| b.reds.iter().any(|(n, _)| tests.contains(n)));
+    let mut errors = errors.to_vec();
+    // A `~ledger` re-run's name is its own, not a suite's: the entries go under the suite's.
+    let ledger_suite = crate::baselift::base_suite(&suite.name);
+    let rerun = format!("{ledger_suite}~ledger");
+    let ledger = who.d.store.ledger().unwrap_or_default();
+    errors.retain(|(n, _)| {
+        !ledger
+            .iter()
+            .any(|r| (r.suite == ledger_suite || r.suite == rerun) && &r.test == n)
+    });
+    let (output, cmd, ran_on) = match at_base {
+        Some(b) => {
+            errors.retain(|(n, _)| !b.reds.iter().any(|(m, _)| m == n));
+            errors.extend(b.reds.iter().cloned());
+            for (test, error) in &b.reds {
+                for name in [ledger_suite, rerun.as_str()] {
+                    if let Err(e) = who.d.store.ledger_fill_error(name, test, error) {
+                        tracing::warn!(test, "known-red entry's error not stored: {e}");
+                    }
+                }
+            }
+            // The task's run is not the one quoted, so its logs are not the ones to fetch.
+            (b.output.as_str(), b.cmd.as_str(), base_ran_on)
+        }
+        None => (output, suite.command.as_str(), ran_on),
+    };
     if tests.is_empty() || crate::net::tool_failure(output).is_some() {
         return String::new();
     }
@@ -930,9 +1081,9 @@ pub(super) fn record_known_red(
         project: pid,
         project_name: &who.project,
         task: who.task.map_or(0, |(t, _)| t.0),
-        step: &suite.name,
+        step: ledger_suite,
         base,
-        cmd: &suite.command,
+        cmd,
         log_tail: &tail,
         // The task's run on GitHub, to fetch its logs; else the node the base run was on.
         run: ran_on
@@ -940,7 +1091,8 @@ pub(super) fn record_known_red(
             .or(base_ran_on.filter(|r| crate::node_exec::node_in(r).is_some())),
         follows: None,
     };
-    let fixes = crate::basecheck::record_red_in(&who.d, &suite.name, &seen, tests, errors, output);
+    let fixes =
+        crate::basecheck::record_red_in(&who.d, ledger_suite, &seen, tests, &errors, output);
     let named: Vec<String> = fixes
         .iter()
         .filter_map(|(t, f)| f.as_ref().map(|f| format!("{t}: {}", f.text())))
@@ -1086,6 +1238,10 @@ pub(super) enum HostErr {
 }
 
 pub(super) fn host_error(shutting_down: bool, e: &str) -> HostErr {
+    // Before the texts below: a memory stop quotes the output's last test, whatever its name.
+    if !shutting_down && mason_step_host::memory::is_stop(e) {
+        return HostErr::Infra(e.to_string());
+    }
     if shutting_down || e.contains("Detached") || e.contains("the daemon is stopping") {
         return HostErr::Gone;
     }
@@ -2053,8 +2209,8 @@ mod crash_base_tests {
         assert!(answers.iter().all(Option::is_none));
         // A real result still answers.
         assert!(matches!(
-            base_answer(Some((vec![], vec![], 1, true, None))),
-            Some(AtBase::Failing(f, None)) if f.is_empty()
+            base_answer(Some((vec![], vec![], 1, true, None, String::new()))),
+            Some(AtBase::Failing(f, None, _)) if f.is_empty()
         ));
     }
 }

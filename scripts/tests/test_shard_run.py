@@ -1,6 +1,7 @@
 # SPDX-License-Identifier: GPL-3.0-or-later
-"""test-shard.py run(): a leftover child of a finished executable does not hold the shard; and a
-failed `--list` is tried again, then ends the shard."""
+"""test-shard.py run(): a leftover child of a finished executable does not hold the shard; lines
+are passed on while the executable runs; and a failed `--list` is tried again, then ends the
+shard."""
 import importlib.util
 import json
 import os
@@ -43,6 +44,24 @@ class RunTest(unittest.TestCase):
     def test_clean_exit_names_nothing(self):
         status, out = shard.run(["sh", "-c", "echo fine; exit 4"], ".", dict(os.environ))
         self.assertEqual((status, out), (4, "fine\n"))
+
+    def test_a_line_is_passed_on_while_the_program_runs(self):
+        with tempfile.TemporaryDirectory() as d:
+            go = os.path.join(d, "go")
+            script = (f"echo first; printf sec; while [ ! -f {go} ]; do sleep 0.05; done; "
+                      "echo ond; printf last")
+            got = []
+
+            def echo(text):
+                got.append(text)
+                open(go, "w").close()
+
+            # The program ends only when `echo` ran; the limit only stops a failing test.
+            status, out = shard.run(["sh", "-c", script], d, dict(os.environ), limit=60, echo=echo)
+            self.assertEqual((status, out), (0, "first\nsecond\nlast"))
+            self.assertEqual(got[0], "first\n")
+            self.assertEqual("".join(got), out)
+            self.assertTrue(all(t.endswith("\n") for t in got[:-1]), got)
 
 
 # A libtest stand-in whose first FAILS `--list` calls fail.

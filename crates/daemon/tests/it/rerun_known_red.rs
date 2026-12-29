@@ -71,6 +71,15 @@ fn calls(log: &Path, kind: &str) -> usize {
     std::fs::read_to_string(log).map_or(0, |t| t.lines().filter(|l| l.starts_with(kind)).count())
 }
 
+/// The reruns whose arguments name `test`.
+fn reruns_of(log: &Path, test: &str) -> usize {
+    std::fs::read_to_string(log).map_or(0, |t| {
+        t.lines()
+            .filter(|l| l.starts_with("rerun") && l.contains(test))
+            .count()
+    })
+}
+
 fn now() -> u64 {
     std::time::SystemTime::now()
         .duration_since(std::time::UNIX_EPOCH)
@@ -232,7 +241,9 @@ fn another_tasks_ledger_red_is_still_excused_in_a_fix_task() {
     let (_s, d, t, log) =
         task_world_with(ERR, &[(KNOWN, ERR), ("mine::red", ERR)], &[("mine::red")]);
     wait_state(&d, t, State::Landed, 180);
-    assert_eq!(calls(&log, "rerun"), 0, "no rerun and no base run");
+    // Landing this fix owes `mine::red` a re-run, on its own thread: it may or may not have logged
+    // yet. Only `known::red` must never be re-run.
+    assert_eq!(reruns_of(&log, KNOWN), 0, "known::red is not rerun");
     let (_, note) = d.store.closing(t.0).unwrap().expect("a closing note");
     assert!(note.contains("fix task #4242"), "{note}");
 }

@@ -933,7 +933,7 @@ pub(super) fn lift_deleted_scripts(d: &Arc<Daemon>) {
             if !d
                 .current_def(*pid)
                 .testing
-                .suite(&row.suite)
+                .suite(crate::baselift::base_suite(&row.suite))
                 .is_some_and(is_exit_runner)
             {
                 continue;
@@ -1656,18 +1656,7 @@ pub fn settle_tests_list(
     let Some(landed) = debt_landed(d, p, row, &tip) else {
         return false;
     };
-    let Some(schedule) = crate::whole_every::schedule_of(p) else {
-        return false;
-    };
-    let rows: Vec<(String, String)> = d
-        .store
-        .full_tests(&p.id, &schedule)
-        .unwrap_or_default()
-        .into_iter()
-        .map(|r| (r.commit, r.verdict))
-        .collect();
-    let Some(proof) =
-        crate::impact_brake::settled_by(&rows, &landed, &|a, b| is_anc(&p.path, a, b))
+    let Some(proof) = crate::impact_brake::full_proof(d, p, &landed, &|a, b| is_anc(&p.path, a, b))
     else {
         return false;
     };

@@ -310,3 +310,111 @@ fn a_script_that_still_exists_settles_nothing() {
     assert_eq!(fix_moot::sweep(&d), vec![t.0]);
     assert_eq!(state_of(&d, t), State::Canceled);
 }
+
+/// A world whose explorer closes the task as `args` says. `before` lays out the base and gives
+/// the arguments, so they can name its commits.
+fn closing_world(
+    before: impl FnOnce(&Scratch) -> serde_json::Value,
+) -> (Scratch, Arc<mason_daemon::Daemon>) {
+    let s = Scratch::new("true", json!({}));
+    let args = before(&s);
+    let close = json!([{"call": {"tool": "submit_close", "args": args}}]);
+    std::fs::write(
+        &s.script,
+        json!({"steps": {"explore": [close]}}).to_string(),
+    )
+    .unwrap();
+    let d = s.start();
+    (s, d)
+}
+
+fn already_done(fixed_by: &str) -> serde_json::Value {
+    json!({"kind": "already_done", "evidence": "fixed on the base", "fixed_by": fixed_by})
+}
+
+fn marked_body(red: &str) -> String {
+    format!(
+        "{}\n{}\n",
+        fix_body(red),
+        mason_daemon::redfix::mark_line(&mason_daemon::redfix::signature("unit", red))
+    )
+}
+
+fn file_owned(d: &Arc<mason_daemon::Daemon>, body: &str) -> TaskId {
+    file_task_as(d, "a red", body, false, TrustSource::Owner, false)
+}
+
+/// The pending close of a task that asked the owner, and its window in hours.
+fn asked(d: &Arc<mason_daemon::Daemon>, t: TaskId) -> u64 {
+    wait_state(d, t, State::NeedsAttention, 60);
+    let c = d
+        .store
+        .explore_close(t.0)
+        .unwrap()
+        .expect("a pending close");
+    (c.deadline_ms - c.at_ms) / 3_600_000
+}
+
+#[test]
+fn an_explorers_close_naming_a_landed_fix_closes_without_a_card() {
+    let mut commits = (String::new(), String::new());
+    let (_s, d) = closing_world(|s| {
+        commits = (land(s, "red"), land(s, "fix"));
+        already_done(&commits.1)
+    });
+    let (red, fix) = commits;
+    let t = file_owned(&d, &marked_body(&red));
+    wait_state(&d, t, State::Landed, 60);
+    assert_eq!(task_of(&d, t).landed, Some(LandedOutcome::ClosedNoChange));
+    assert_eq!(d.store.explore_close(t.0).unwrap(), None);
+    let rows = d.store.interventions(0).unwrap();
+    assert!(
+        rows.iter()
+            .any(|i| i.kind == "fix_moot" && i.reason.contains(&fix)),
+        "{rows:?}"
+    );
+}
+
+#[test]
+fn a_close_naming_a_commit_older_than_the_red_still_asks() {
+    let mut red = String::new();
+    let (_s, d) = closing_world(|s| {
+        let old = land(s, "old");
+        red = land(s, "red");
+        already_done(&old)
+    });
+    let t = file_owned(&d, &marked_body(&red));
+    assert_eq!(
+        asked(&d, t),
+        2,
+        "a fix task of MASON's gets the short window"
+    );
+}
+
+#[test]
+fn a_close_of_the_owners_own_task_still_asks() {
+    let (_s, d) = closing_world(|s| {
+        land(s, "old");
+        already_done(&land(s, "fix"))
+    });
+    let t = file_owned(&d, "Please add a button");
+    assert_eq!(asked(&d, t), 24);
+}
+
+#[test]
+fn a_duplicate_of_a_landed_task_closes_without_a_card() {
+    let s = Scratch::new("true", happy_script());
+    let d = s.start();
+    let done = file_task(&d, "add hello");
+    wait_state(&d, done, State::Landed, 120);
+    let close = json!([{"call": {"tool": "submit_close", "args": {
+        "kind": "duplicate", "duplicate_of": done.0, "evidence": "the same red"}}}]);
+    std::fs::write(
+        &s.script,
+        json!({"steps": {"explore": [close]}}).to_string(),
+    )
+    .unwrap();
+    let t = file_owned(&d, &marked_body("0123456789"));
+    wait_state(&d, t, State::Landed, 60);
+    assert_eq!(task_of(&d, t).landed, Some(LandedOutcome::ClosedNoChange));
+}

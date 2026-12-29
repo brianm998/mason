@@ -94,18 +94,12 @@ pub fn sweep(d: &Arc<Daemon>) -> usize {
         }
         tracing::info!(task = ?t.task, suite = %t.suite.name, node = %room.name, "{}", place.text());
         if let Some(task) = t.task {
-            let _ = d.emit(mason_core::EventKind::WaitStarted {
-                task,
-                on: format!(
-                    "{}: {}",
-                    t.suite.name,
-                    match &place {
-                        crate::place::Place::Node { why, .. } => why.clone(),
-                        _ => String::new(),
-                    }
-                ),
-                class: Some("environment".into()),
-            });
+            let why = match &place {
+                crate::place::Place::Node { why, .. } => why.clone(),
+                _ => String::new(),
+            };
+            let on = format!("{}: {why}", t.suite.name);
+            crate::stepwait::relabel(d, task, &t.suite.name, on, "environment");
         }
     }
     moved

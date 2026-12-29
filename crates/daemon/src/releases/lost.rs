@@ -121,7 +121,7 @@ fn ran_ms(r: &BuildRecord, now: u64) -> u64 {
 }
 
 /// The median time of the train's ready builds that were not retried.
-fn usual_ms(w: &World, r: &BuildRecord) -> Option<u64> {
+pub(crate) fn usual_ms(w: &World, r: &BuildRecord) -> Option<u64> {
     let mut times: Vec<u64> = w
         .releases
         .values()

@@ -8,6 +8,7 @@ set -euo pipefail
 cd "$(git rev-parse --show-toplevel)"
 command -v python3 >/dev/null || { echo "s152 needs python3" >&2; exit 1; }
 root=$(mktemp -d /tmp/mason-s152.XXXXXX); daemon=""
+e2e_env "$root"
 cleanup() {
   [ -n "$daemon" ] && kill -9 "$daemon" 2>/dev/null || true
   for f in "$root"/d/h/*/host.kv; do

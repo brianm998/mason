@@ -203,7 +203,10 @@ mod tests {
         l.enter_check(1, 1291, 5, "old", 0);
         l.begin_check(1, "GitHub", 0);
         l.enter_check(2, 1291, 5, "new", 0);
-        assert!(!l.check_has_begun(2), "the older check's door is not its own");
+        assert!(
+            !l.check_has_begun(2),
+            "the older check's door is not its own"
+        );
         l.begin_check(2, "marmot", 0);
         assert_eq!(l.running()[0].place, "GitHub");
         l.leave_check(1);

@@ -51,6 +51,9 @@ pub struct Filtered {
     pub by_group: BTreeMap<String, usize>,
     /// Left out because this tree already has them green.
     pub credited: usize,
+    /// Those of `credited` that passed on an earlier tree of the task, with nothing since that
+    /// reaches them.
+    pub earlier: usize,
 }
 
 impl Filtered {
@@ -75,10 +78,17 @@ impl Filtered {
                 by.join(", ")
             ));
         }
-        if self.credited > 0 {
+        if self.credited > self.earlier {
             parts.push(format!(
                 "test groups: {} picked test(s) already green on this tree, not run again",
-                self.credited
+                self.credited - self.earlier
+            ));
+        }
+        if self.earlier > 0 {
+            parts.push(format!(
+                "{} picked test(s) passed earlier in this task and nothing since reaches them, \
+                 not run again",
+                self.earlier
             ));
         }
         parts.join("; ")

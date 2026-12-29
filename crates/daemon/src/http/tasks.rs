@@ -1765,6 +1765,17 @@ async fn approve(
                     ));
                 }
             }
+            // A test step waiting on a workflow edit (#4255) is approved for that edit alone.
+            match crate::selfguard::approve_workflows(&d2, TaskId(id), &who) {
+                Ok(true) => return Ok(None),
+                Ok(false) => {}
+                Err((code, msg)) => {
+                    return Err(fail(
+                        StatusCode::from_u16(code).unwrap_or(StatusCode::BAD_REQUEST),
+                        msg,
+                    ))
+                }
+            }
             // A self-change held for the owner is approved by the owner's identity alone.
             match crate::selfguard::approve(&d2, TaskId(id), &who) {
                 Ok(true) => return Ok(None),
@@ -2069,9 +2080,9 @@ async fn task_run_on(
 
 /// `mason task priority <id> urgent|high|normal|low` (owner only): the task's
 /// priority, and with it the place of its waiting resource requests, which keep
-/// their arrival time. For a task imported from a tracker the tracker's own
-/// `priority:*` label is set too (on its next look), so the next sync does not
-/// take the priority back.
+/// their arrival time, and its place in the landing queue. For a task imported
+/// from a tracker the tracker's own `priority:*` label is set too (on its next
+/// look), so the next sync does not take the priority back.
 async fn task_priority(
     Shared(d): Shared<Arc<Daemon>>,
     headers: axum::http::HeaderMap,
@@ -2082,15 +2093,20 @@ async fn task_priority(
     let name = b["priority"].as_str().unwrap_or_default().to_string();
     let (prio, level) = parse_priority(&name)?;
     let d2 = d.clone();
-    let reranked = d
+    let (reranked, landing) = d
         .pool
         .run(move || {
             owner_only(&d2, &who, "change a task's priority")?;
-            apply_priority(&d2, id, prio, level, &name)
+            let n = apply_priority(&d2, id, prio, level, &name)?;
+            // The landing queue ranks by the priority as it is, so there is nothing to re-rank
+            // there; the answer only says that the task waits in it.
+            Ok::<_, (StatusCode, Json<Value>)>((n, d2.landing.queue_place(TaskId(id)).is_some()))
         })
         .await
         .map_err(pool_err)??;
-    Ok(Json(json!({"ok": true, "reranked": reranked})))
+    Ok(Json(
+        json!({"ok": true, "reranked": reranked, "landing_queued": landing}),
+    ))
 }
 
 /// `mason task hold <id> [--reason R]` / `--off` (owner only): hold the task from landing, or

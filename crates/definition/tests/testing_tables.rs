@@ -79,6 +79,30 @@ fn problems(text: &str) -> Vec<String> {
 }
 
 #[test]
+fn a_suite_may_set_its_own_memory_limit() {
+    let at = "[suite.unit]\n";
+    assert!(BASE.contains(at));
+    let with = |v: &str| BASE.replacen(at, &format!("{at}memory_limit_mb = {v}\n"), 1);
+    let limit = |text: &str| {
+        parse(text)
+            .unwrap()
+            .testing
+            .suite("unit")
+            .unwrap()
+            .memory_limit_mb
+    };
+    assert_eq!(limit(BASE), None);
+    assert_eq!(limit(&with("40000")), Some(40_000));
+    assert_eq!(limit(&with("0")), Some(0), "no limit");
+    let bad = problems(&with("\"40 GB\""));
+    assert!(
+        bad.iter()
+            .any(|m| m.contains("must be a whole number of MB")),
+        "{bad:?}"
+    );
+}
+
+#[test]
 fn the_testing_tables_parse_into_the_model() {
     let d = parse(BASE).unwrap();
     assert!(validate(&d, &Capabilities::now()).is_empty());
@@ -512,7 +536,7 @@ fn masons_own_impact_map_selects_suites_by_path() {
     assert_eq!(
         pick(&["clients/swift/Sources/A.swift"]),
         Selection::Some(
-            ["swift-clients", "ios-unit", "guards"]
+            ["swift-clients", "ios-unit", "guards", "repo-scan"]
                 .map(String::from)
                 .to_vec()
         )
@@ -520,7 +544,7 @@ fn masons_own_impact_map_selects_suites_by_path() {
     assert_eq!(
         pick(&["clients/compose/core/B.kt"]),
         Selection::Some(
-            ["compose-clients", "android-unit", "guards"]
+            ["compose-clients", "android-unit", "guards", "repo-scan"]
                 .map(String::from)
                 .to_vec()
         )
@@ -532,15 +556,12 @@ fn masons_own_impact_map_selects_suites_by_path() {
             "rust-toolchain.toml"
         ]),
         Selection::Some(
-            ["cargo-workspace", "fmt", "clippy", "guards"]
+            ["cargo-workspace", "fmt", "clippy", "guards", "repo-scan"]
                 .map(String::from)
                 .to_vec()
         )
     );
-    assert_eq!(
-        pick(&["Cargo.lock"]),
-        Selection::Some(vec!["cargo-workspace".to_string()])
-    );
+    assert_eq!(pick(&["Cargo.lock"]), two("cargo-workspace", "repo-scan"));
     // `windows-check` (#2648) is not a test-step suite (decision 2967): no path selects it there.
     let windows = |paths: &[&str]| match pick(paths) {
         Selection::Some(v) => v.contains(&"windows-check".to_string()),
@@ -557,6 +578,7 @@ fn masons_own_impact_map_selects_suites_by_path() {
             "swift-clients",
             "compose-clients",
             "android-unit",
+            "repo-scan",
         ]
         .map(String::from)
         .to_vec(),
@@ -569,7 +591,8 @@ fn masons_own_impact_map_selects_suites_by_path() {
                 "cargo-workspace",
                 "swift-clients",
                 "compose-clients",
-                "client-conformance"
+                "client-conformance",
+                "repo-scan"
             ]
             .map(String::from)
             .to_vec()
@@ -584,7 +607,8 @@ fn masons_own_impact_map_selects_suites_by_path() {
                 "exit-scripts",
                 "guards",
                 "exit-guards",
-                "exit-census"
+                "exit-census",
+                "repo-scan"
             ]
             .map(String::from)
             .to_vec()
@@ -592,7 +616,14 @@ fn masons_own_impact_map_selects_suites_by_path() {
     );
     // `scripts/*.sh` maps to exit-scripts (s249), so the probe sits under no glob.
     assert_eq!(pick(&["scripts/unmapped/tool.rs"]), Selection::All);
-    assert_eq!(pick(&["docs/x.md"]), two("guards", "exit-census"));
+    assert_eq!(
+        pick(&["docs/x.md"]),
+        Selection::Some(
+            ["guards", "exit-census", "repo-scan"]
+                .map(String::from)
+                .to_vec()
+        )
+    );
     // `clippy` (s778) is picked for Rust paths only, not for client or docs changes.
     let picked = |paths: &[&str]| match pick(paths) {
         Selection::Some(v) => v.contains(&"clippy".to_string()),
@@ -601,14 +632,15 @@ fn masons_own_impact_map_selects_suites_by_path() {
     assert!(picked(&["crates/daemon/src/a.rs"]));
     assert!(!picked(&["clients/swift/Sources/A.swift"]));
     assert!(!picked(&["docs/x.md"]));
-    // `[step.test] suites` lists all twelve unit-level suites: `guards`, `exit-guards` and
+    // `[step.test] suites` lists all thirteen unit-level suites: `guards`, `exit-guards` and
     // `exit-census` joined the step's list so a task's test step runs what its impact map
     // selects (2026-12-15), as run_check already did (s998, decision 0991). This follows the
     // definition as written; a change to the bindings updates the number on purpose.
+    // `repo-scan` is the thirteenth (decision 4051).
     // `windows-check` left the test step (2026-12-17, decision 2967): only landing runs it.
-    assert_eq!(all.len(), 12);
-    assert_eq!(d.testing.bound(When::Development).len(), 12);
-    assert_eq!(d.testing.bound(When::TestStep).len(), 12);
+    assert_eq!(all.len(), 13);
+    assert_eq!(d.testing.bound(When::Development).len(), 13);
+    assert_eq!(d.testing.bound(When::TestStep).len(), 13);
     assert!(!d
         .testing
         .bound(When::TestStep)
@@ -743,6 +775,22 @@ fn keep_on_skip_parses_and_defaults_to_false() {
     ))
     .unwrap();
     assert!(off.testing.suite("e2e").is_some_and(|s| !s.keep_on_skip));
+}
+
+// #4419: a skip of a task's tests leaves MASON's own buildless guards running.
+#[test]
+fn masons_own_slotless_guards_are_kept_on_a_skip() {
+    let text = std::fs::read_to_string(concat!(
+        env!("CARGO_MANIFEST_DIR"),
+        "/../../.mason/mason.toml"
+    ))
+    .unwrap();
+    let d = parse(&text).unwrap();
+    for name in ["guards", "exit-guards", "exit-census"] {
+        let s = d.testing.suite(name).expect(name);
+        assert!(s.keep_on_skip, "{name} is not kept on a skip");
+        assert!(s.uses.is_empty(), "{name} takes a slot");
+    }
 }
 
 #[test]

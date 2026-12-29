@@ -9,6 +9,7 @@ set -euo pipefail
 . "$(dirname "${BASH_SOURCE[0]}")/../lib/e2e.sh"
 cd "$(git rev-parse --show-toplevel)"
 root=$(mktemp -d /tmp/mason-s1659.XXXXXX)
+e2e_env "$root"
 trap 'rm -rf "$root"' EXIT
 cargo test -q -p mason-adapters --lib copilot::
 cargo test -q -p mason-adapters --test copilot a_session_loads_the_mason_server_and_never_githubs

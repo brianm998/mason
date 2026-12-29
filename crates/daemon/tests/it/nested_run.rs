@@ -30,7 +30,7 @@ fn a_run_inside_a_run_that_holds_the_class_does_not_wait_for_it() {
     // One unit only: the outer run holds all there is.
     s.mason_ok(&["resources", "limit", "compile", "1"]);
     let run = |needs: &str, tail: &[&str]| {
-        let mut c = Command::new(&mason);
+        let mut c = s.command(&mason);
         c.args(["--data-dir", &s.data_dir.display().to_string()])
             .args(["--config-dir", &s.config_dir.display().to_string()])
             .args(["run", "--needs", needs, "--"])

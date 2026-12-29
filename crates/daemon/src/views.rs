@@ -171,6 +171,75 @@ struct Bulk {
 
 type LogCache = std::collections::HashMap<u64, (Vec<crate::http::LogStamp>, String)>;
 
+/// The state and label of a task's current step, for the view and the live push alike.
+pub(crate) fn step_cell(
+    activity: &Activity,
+    own_command: Option<String>,
+    why: impl FnOnce() -> String,
+) -> (CellState, String) {
+    match activity {
+        Activity::Waiting(_) | Activity::Held(_) => (CellState::Hatched, why()),
+        _ => match own_command {
+            Some(sentence) => (CellState::Hatched, sentence),
+            None => (CellState::Part, "running".to_string()),
+        },
+    }
+}
+
+/// The words of what a task waits on that are read from the daemon, not from the task itself,
+/// with what kind of wait it is (see `Ctx::why_waiting_kind`).
+fn step_wait_words(
+    d: &Daemon,
+    task: TaskId,
+    wait_view: &crate::waitview::WaitsView,
+    waits: &std::collections::BTreeMap<TaskId, String>,
+    red: impl FnOnce() -> Option<String>,
+    now: u64,
+) -> Option<(String, &'static str)> {
+    // A session waiting at a provider limit says so, with when it should pass (task 1645).
+    if let Some(l) = crate::moves::line(d, task.0) {
+        return Some((l, "resource"));
+    }
+    if let Some((_, sentence)) = d.own_command_wait(task) {
+        return Some((sentence, "other"));
+    }
+    // The sentence comes with the structured wait, from the same plan.
+    if let Some(i) = wait_view.tasks.get(&task.0) {
+        let line = crate::nodewait::line_for(d, i, now).unwrap_or_else(|| i.sentence.clone());
+        return Some((line, "resource"));
+    }
+    if let Some(w) = waits.get(&task) {
+        return Some((w.clone(), "resource"));
+    }
+    red().map(|s| (s, "other"))
+}
+
+/// [`step_cell`] for a live push of `step`, without building a view. `None` when `step` is
+/// not the task's current one.
+pub(crate) fn pushed_step(d: &Daemon, task: TaskId, step: &str) -> Option<(CellState, String)> {
+    let w = d.world().ok()?;
+    let t = w.tasks.get(&task)?;
+    if !t.state.is_step() || t.step != step {
+        return None;
+    }
+    let own = d.own_command_wait(task).map(|x| x.1);
+    Some(step_cell(&t.activity, own, || {
+        let now = now_ms();
+        let red = || {
+            let held = crate::redwatch::held(d, &w, now);
+            held.get(&task.0).map(crate::redwatch::held_sentence)
+        };
+        let (view, waits) = (d.broker.wait_view(), d.broker.waits_snapshot());
+        match step_wait_words(d, task, &view, &waits, red, now) {
+            Some((line, _)) => line,
+            None => match &t.activity {
+                Activity::Waiting(WaitReason::On(on)) => on.clone(),
+                _ => String::new(),
+            },
+        }
+    }))
+}
+
 /// Most rows a history section (landed, canceled, failed...) sends. `count`
 /// stays the true total; a task past the cap still opens by id.
 pub const HISTORY_ROW_CAP: usize = 500;
@@ -658,7 +727,11 @@ impl<'a> Ctx<'a> {
         let waiting_approval =
             t.activity == Activity::Waiting(WaitReason::On(APPROVAL_WAIT.into()));
         if (waiting_approval || self.pending_hold(t).is_some()) && !a.contains(&"approve") {
-            a.extend(["approve", "reject"]);
+            a.push("approve");
+            // A workflow edit is not rejected here: the task is cancelled or retried (#4255).
+            if !crate::selfguard::waits_on_workflows(self.d, t) {
+                a.push("reject");
+            }
         }
         if t.state.is_step() && t.route.is_some_and(Route::skipped_exploring) {
             a.push("explore_anyway");
@@ -879,6 +952,20 @@ impl<'a> Ctx<'a> {
                 diff_command,
             });
         }
+        if crate::selfguard::waits_on_workflows(self.d, t) {
+            return Some(Approval {
+                kind: "approval".into(),
+                review: None,
+                waiting_for: format!(
+                    "Your approval of the workflow edit of task #{}, at the {} step",
+                    t.id.0, t.step
+                ),
+                lines: crate::selfguard::workflow_wait_lines(self.d, t),
+                diff_hash: String::new(),
+                branch,
+                diff_command,
+            });
+        }
         if t.activity == Activity::Waiting(WaitReason::On(APPROVAL_WAIT.into())) {
             return Some(Approval {
                 kind: "approval".into(),
@@ -950,29 +1037,13 @@ impl<'a> Ctx<'a> {
     /// owner, or held only by `--after` blockers): one call, so the words and the kind agree.
     pub(crate) fn why_waiting_kind(&self, t: &Task) -> (String, Option<TaskId>, &'static str) {
         let plain = |s: String, k: &'static str| (s, None, k);
-        // A session waiting at a provider limit says so, with when it should pass (task 1645).
-        if let Some(l) = crate::moves::line(self.d, t.id.0) {
-            return plain(l, "resource");
-        }
-        if let Some(i) = self.own_command(t) {
-            return plain(i.sentence, "other");
-        }
         if let Some((_, text)) = crate::deferred::card_wait(self.d, t) {
             return plain(text, "other");
         }
-        // The sentence comes with the structured wait, from the same plan.
-        if let Some(i) = self.wait_view.tasks.get(&t.id.0) {
-            return plain(
-                crate::nodewait::line_for(self.d, i, self.now)
-                    .unwrap_or_else(|| i.sentence.clone()),
-                "resource",
-            );
-        }
-        if let Some(w) = self.waits.get(&t.id) {
-            return plain(w.clone(), "resource");
-        }
-        if let Some(i) = self.red_wait(t) {
-            return plain(i.sentence, "other");
+        let red = || self.red_wait(t).map(|i| i.sentence);
+        let (view, waits) = (&self.wait_view, &self.waits);
+        if let Some((line, kind)) = step_wait_words(self.d, t.id, view, waits, red, self.now) {
+            return plain(line, kind);
         }
         if t.state == State::Proposed && !t.blockers.is_empty() {
             return plain(
@@ -1052,23 +1123,16 @@ impl<'a> Ctx<'a> {
                     .any(|r| r.name == s.name && r.outcome == Some(StepOutcome::Succeeded));
                 let current = t.state.is_step() && t.step == s.name;
                 let (state, label) = if current {
-                    match &t.activity {
-                        Activity::Waiting(_) | Activity::Held(_) => {
-                            (CellState::Hatched, self.why_waiting(t))
-                        }
-                        _ => match self.own_command(t) {
-                            Some(i) => (CellState::Hatched, i.sentence),
-                            None => (CellState::Part, "running".to_string()),
-                        },
-                    }
+                    let own = self.own_command(t).map(|i| i.sentence);
+                    step_cell(&t.activity, own, || self.why_waiting(t))
                 } else if done {
                     (CellState::Filled, String::new())
                 } else {
                     (CellState::Empty, String::new())
                 };
-                // A running step carries its live record: what it has counted, the
-                // output so far and when it last moved.
-                if current && state == CellState::Part {
+                // The current step carries its live record, running or waiting: what it has
+                // counted, the output so far and when it last moved.
+                if current {
                     if let Some(p) = live.iter().rev().find(|p| p.step == s.name) {
                         return crate::progress::cell_of(p, state, &label);
                     }
@@ -2426,6 +2490,15 @@ impl<'a> Ctx<'a> {
             .iter()
             .map(|l| format!("\n{l}"))
             .collect();
+        // Why the branch does not start at the base tip (#4346).
+        let started_at_green = std::fs::read_to_string(
+            self.d
+                .cfg
+                .task_dir(id)
+                .join(crate::base_verdict::STARTED_AT_FILE),
+        )
+        .map(|l| format!("\n{l}"))
+        .unwrap_or_default();
         Some(TaskDetailView {
             running_on: self.running_on(id),
             diagnosis_running: (t.state == State::Failed)
@@ -2531,7 +2604,8 @@ impl<'a> Ctx<'a> {
                 }
                 Some(Route::ExploreAnyway) => "explored, at the owner's request".into(),
             } + &removes
-                + &blocked,
+                + &blocked
+                + &started_at_green,
             started_at: self
                 .runs
                 .of_task(t.id)
@@ -2612,7 +2686,7 @@ impl<'a> Ctx<'a> {
                 ..Default::default()
             });
             modes.push(match cfg {
-                Ok(c) => {
+                Ok(ref c) => {
                     let mut s = format!("{}: {}", p.id, c.mode.name());
                     if !c.window.is_zero() {
                         s.push_str(&format!(", window {}s", c.window.as_secs()));
@@ -2626,18 +2700,22 @@ impl<'a> Ctx<'a> {
                     if c.speculate > 1 {
                         s.push_str(&format!(", up to {} stacked", c.speculate));
                     }
-                    if let Some(n) = crate::landing::speculation_note(self.d, *pid, &c) {
+                    if let Some(n) = crate::landing::speculation_note(self.d, *pid, c) {
                         s.push_str(&format!(", {n}"));
                     }
-                    if let Some(n) = crate::landing::batch_size_note(self.d, *pid, &c) {
+                    if let Some(n) = crate::landing::batch_size_note(self.d, *pid, c) {
+                        s.push_str(&format!(", {n}"));
+                    }
+                    if let Some(n) = crate::landing::unproven_note(self.d, *pid, c) {
                         s.push_str(&format!(", {n}"));
                     }
                     s
                 }
-                Err(e) => e,
+                Err(ref e) => e.clone(),
             });
             if let (Some(c), Some(m)) = (cards.last_mut(), modes.last()) {
                 c.mode = m.clone();
+                c.mode_error = mode_error(&cfg);
             }
         }
         // A batch in its post-land tier has a finished row but still holds its slot: live.
@@ -2939,12 +3017,24 @@ impl<'a> Ctx<'a> {
             let (_, fixes, live, rungs) = self.fix_view(b);
             line.fix_line = crate::fixvisible::fix_line(live.as_ref(), &fixes);
             line.rung_line = crate::fixvisible::rung_line(&rungs, &fixes);
+            line.card_text = card_text(&line, open, &self.base_branch(&b.project));
+            line.card_progress = card_progress(line.current_step.as_ref());
             line
         };
         if open {
             crate::github_links::check_batch(&base, &line);
         }
         line
+    }
+
+    /// The name of the project's base branch.
+    fn base_branch(&self, project: &str) -> String {
+        self.d
+            .projects()
+            .values()
+            .find(|p| p.id == project)
+            .map(|p| p.base.clone())
+            .unwrap_or_default()
     }
 
     /// How an open batch was chosen, and how many waiting tasks it holds out (#2826), from the
@@ -3278,15 +3368,17 @@ impl<'a> Ctx<'a> {
                 .filter(|x| x.project == c.project)
                 .cloned()
                 .collect();
-            // Live batches first, then the latest finished, newest first.
-            c.batches = self
+            // Running batches first, closest to landing first, then the latest finished.
+            let recent = self
                 .d
                 .store
                 .batches(Some(&c.project), 12)
-                .unwrap_or_default()
+                .unwrap_or_default();
+            c.batches = card_batch_rows(recent, &self.batches(), &c.project, live)
                 .iter()
                 .map(|b| self.batch_line(b, live, histories, in_flight))
                 .collect();
+            sort_batch_cards(&mut c.batches);
             let groups = crate::landing::planned_groups(self.d, pid);
             let extras = crate::landing::plan_extras(self.d, pid, &groups);
             let behind = follows_batch(&groups, &crate::landing::queue_waits(self.d, pid));
@@ -4619,6 +4711,158 @@ struct BatchInfo {
 /// usual time would not match.
 fn has_run_to_watch(phase: &str) -> bool {
     matches!(phase, "verifying" | "red" | "promoting")
+}
+
+/// The landing settings error of a project card (#4280); empty when the settings load.
+fn mode_error<T>(cfg: &Result<T, String>) -> String {
+    cfg.as_ref().err().cloned().unwrap_or_default()
+}
+
+/// The batches a project card draws (#4280): its `recent` rows, and every running batch of the
+/// project among `all` that the limit on `recent` left out.
+fn card_batch_rows(
+    mut recent: Vec<mason_store::BatchRow>,
+    all: &[mason_store::BatchRow],
+    project: &str,
+    live: &std::collections::BTreeSet<u64>,
+) -> Vec<mason_store::BatchRow> {
+    let have: std::collections::BTreeSet<u64> = recent.iter().map(|b| b.id).collect();
+    recent.extend(
+        all.iter()
+            .filter(|b| b.project == project && live.contains(&b.id) && !have.contains(&b.id))
+            .cloned(),
+    );
+    recent
+}
+
+/// The order of a card's batches (#4280): the running ones, closest to landing first (post-land,
+/// then promoting, then by id, the order they formed in), then the finished ones, newest first.
+fn sort_batch_cards(lines: &mut [BatchLine]) {
+    lines.sort_by_key(|l| {
+        let step = l.current_step.as_ref().map(|c| c.id.as_str());
+        match step {
+            _ if !l.running => (3, u64::MAX - l.id),
+            Some("post_land") => (0, l.id),
+            Some("promoting") => (1, l.id),
+            _ if l.phase == "promoting" => (1, l.id),
+            _ => (2, l.id),
+        }
+    });
+}
+
+/// The longest a card's line may be, in characters.
+const CARD_TEXT_MAX: usize = 60;
+
+/// What a batch card says (#4280): one short line from the current step, its progress and what
+/// it waits for. `open` is false once the batch has ended; `base` is the base branch's name.
+/// Display only.
+fn card_text(line: &BatchLine, open: bool, base: &str) -> String {
+    let text = card_words(line, open, base);
+    if text.chars().count() <= CARD_TEXT_MAX {
+        return text;
+    }
+    let cut: String = text.chars().take(CARD_TEXT_MAX - 1).collect();
+    format!("{cut}…")
+}
+
+fn card_words(line: &BatchLine, open: bool, base: &str) -> String {
+    let cur = line.current_step.as_ref();
+    let step = cur.map_or("", |c| c.id.as_str());
+    if step == "post_land" && line.running {
+        return "Landed, running post-land checks".into();
+    }
+    if !open {
+        return match line.phase.as_str() {
+            "landed" if !line.parked.is_empty() => {
+                format!("Landed, {} parked", line.parked.len())
+            }
+            "landed" => "Landed".into(),
+            "parked" => "Parked".into(),
+            "failed" => "Failed".into(),
+            "yielded" => "Stopped for an update".into(),
+            "abandoned" => "Abandoned".into(),
+            _ => "Ended".into(),
+        };
+    }
+    // Without a step record the phase is all there is.
+    let step = match (step, line.phase.as_str()) {
+        ("", "merged") => "merging",
+        ("", "verifying") => "suites",
+        ("", "red") => "finding_cause",
+        ("", phase @ ("fixing" | "promoting")) => phase,
+        ("", _) => "forming",
+        (step, _) => step,
+    };
+    // The check that failed, for a red batch.
+    let red_in = || {
+        line.steps
+            .iter()
+            .rev()
+            .find_map(|s| match (s.state.as_str(), s.id.as_str()) {
+                ("failed", "lint") => Some("Red in lint"),
+                ("failed", "build") => Some("Red in the build"),
+                ("failed", "suites") => Some("Red in tests"),
+                ("failed", "fast") => Some("Red in fast tests"),
+                ("failed", "ci") => Some("Red in CI"),
+                _ => None,
+            })
+            .unwrap_or("Red")
+    };
+    match step {
+        "waiting_ahead" => return "Waiting for the batch ahead".into(),
+        "promoting" => return format!("Pushing to {base}"),
+        _ => {}
+    }
+    let progress = cur
+        .and_then(|c| c.progress.as_ref())
+        .filter(|p| p.total > 0);
+    let suite = progress
+        .filter(|p| p.unit == "suites")
+        .map(|p| format!(", suite {} of {}", (p.done + 1).min(p.total), p.total))
+        .unwrap_or_default();
+    let waiting = cur.map_or("", |c| c.waiting.as_str());
+    if waiting == "the freeze on landing" {
+        return "Held by the freeze on landing".into();
+    }
+    // A wait with something still running beside it is not the line.
+    let queued = waiting == "CI queued"
+        || (!waiting.is_empty()
+            && waiting != "CI running"
+            && !line.suites.iter().any(|s| s.waiting.is_empty()));
+    if queued {
+        return format!("Waiting for a runner{suite}");
+    }
+    match step {
+        "merging" => match progress.filter(|p| p.unit == "members") {
+            Some(p) => format!("Merging, task {} of {}", (p.done + 1).min(p.total), p.total),
+            None => "Merging".into(),
+        },
+        "lint" => format!("Running lint{suite}"),
+        "build" => format!("Building{suite}"),
+        "suites" => format!("Running tests{suite}"),
+        "fast" => format!("Running fast tests{suite}"),
+        "ci" => match progress.filter(|p| matches!(p.unit.as_str(), "jobs" | "checks")) {
+            Some(p) => format!("CI, {} of {} {} done", p.done, p.total, p.unit),
+            None => "Running CI".into(),
+        },
+        "finding_cause" => format!("{}, finding the cause", red_in()),
+        "fixing" => format!("{}, fixing it", red_in()),
+        _ => "Forming".into(),
+    }
+}
+
+/// How far a batch is through its steps, 0 to 1 (#4280): the steps before the current one, and
+/// the current one's own done/total (0 when unknown), over the steps there are. None without a
+/// current step.
+fn card_progress(cur: Option<&BatchCurrentStep>) -> Option<f64> {
+    let cur = cur.filter(|c| c.total > 0)?;
+    let within = cur
+        .progress
+        .as_ref()
+        .filter(|p| p.total > 0)
+        .map_or(0.0, |p| (p.done as f64 / p.total as f64).min(1.0));
+    let done = f64::from(cur.index.saturating_sub(1)) + within;
+    Some((done / f64::from(cur.total)).clamp(0.0, 1.0))
 }
 
 /// When the batch entered the phase it is in.
@@ -6756,12 +7000,182 @@ mod tests {
         );
     }
 
-    use super::{batch_state, BatchFacts};
+    use super::{
+        batch_state, card_batch_rows, card_progress, card_text, mode_error, sort_batch_cards,
+        BatchFacts,
+    };
     use crate::config::Provider;
     use crate::moves::{pick, MoveOffer};
     use crate::providers::{Account, Billing};
     use crate::proxy::{AccountState, Request};
+    use mason_protocol::{
+        BatchCurrentStep, BatchLine, BatchProgress, BatchStep, BatchSuiteProgress,
+    };
     use std::collections::BTreeMap;
+
+    fn step(id: &str) -> BatchCurrentStep {
+        BatchCurrentStep {
+            id: id.into(),
+            index: 3,
+            total: 5,
+            ..Default::default()
+        }
+    }
+
+    fn with_progress(id: &str, done: u64, total: u64, unit: &str) -> BatchCurrentStep {
+        BatchCurrentStep {
+            progress: Some(BatchProgress {
+                done,
+                total,
+                unit: unit.into(),
+                approximate: false,
+            }),
+            ..step(id)
+        }
+    }
+
+    fn row(id: u64, project: &str, finished: bool) -> mason_store::BatchRow {
+        mason_store::BatchRow {
+            id,
+            project: project.into(),
+            at: 0,
+            finished_at: finished.then_some(1),
+            phase: if finished { "landed" } else { "verifying" }.into(),
+            tasks: String::new(),
+            landed: String::new(),
+            parked: String::new(),
+            note: String::new(),
+            head: String::new(),
+            round: 1,
+            base_tip: String::new(),
+        }
+    }
+
+    #[test]
+    fn running_batches_are_sent_closest_to_landing_first() {
+        // Newest first, as the store answers: two finished batches fill the limit, and the
+        // open batch 1 is older than it.
+        let recent = vec![
+            row(7, "p", true),
+            row(6, "p", false),
+            row(5, "p", false),
+            row(4, "p", true),
+            row(3, "p", false),
+        ];
+        let mut all = recent.clone();
+        all.extend([row(2, "other", false), row(1, "p", false)]);
+        // Batch 4 has ended but is in its post-land step, so it still runs.
+        let live = [1, 2, 3, 4, 5, 6].into();
+        let rows = card_batch_rows(recent, &all, "p", &live);
+        let mut lines: Vec<BatchLine> = rows
+            .iter()
+            .map(|b| BatchLine {
+                id: b.id,
+                phase: b.phase.clone(),
+                running: live.contains(&b.id),
+                current_step: match b.id {
+                    4 => Some(step("post_land")),
+                    6 => Some(step("promoting")),
+                    7 => None,
+                    _ => Some(step("suites")),
+                },
+                ..Default::default()
+            })
+            .collect();
+        lines.push(BatchLine {
+            id: 0,
+            ..Default::default()
+        });
+        sort_batch_cards(&mut lines);
+        let order: Vec<u64> = lines.iter().map(|l| l.id).collect();
+        assert_eq!(order, [4, 6, 1, 3, 5, 7, 0]);
+    }
+
+    #[test]
+    fn a_batch_card_line_is_short_and_names_the_step() {
+        let open = |cur: BatchCurrentStep| BatchLine {
+            phase: "verifying".into(),
+            running: true,
+            current_step: Some(cur),
+            ..Default::default()
+        };
+        let says = |line: &BatchLine, is_open: bool| {
+            let text = card_text(line, is_open, "develop");
+            assert!(text.chars().count() <= 60, "{text}");
+            text
+        };
+        let waiting = BatchCurrentStep {
+            waiting: "a node (node full: every job slot is in use)".into(),
+            ..step("build")
+        };
+        let red = BatchLine {
+            steps: vec![BatchStep {
+                id: "lint".into(),
+                state: "failed".into(),
+                ..Default::default()
+            }],
+            ..open(step("finding_cause"))
+        };
+        for (line, want) in [
+            (open(step("forming")), "Forming"),
+            (
+                open(with_progress("merging", 1, 4, "members")),
+                "Merging, task 2 of 4",
+            ),
+            (
+                open(with_progress("suites", 1, 6, "suites")),
+                "Running tests, suite 2 of 6",
+            ),
+            (
+                open(with_progress("ci", 15, 16, "jobs")),
+                "CI, 15 of 16 jobs done",
+            ),
+            (open(waiting.clone()), "Waiting for a runner"),
+            (open(step("waiting_ahead")), "Waiting for the batch ahead"),
+            (red, "Red in lint, finding the cause"),
+            (open(step("promoting")), "Pushing to develop"),
+            (open(step("post_land")), "Landed, running post-land checks"),
+        ] {
+            assert_eq!(says(&line, true), want);
+        }
+        // A suite that waits beside one that runs is not the line.
+        let beside = BatchLine {
+            suites: vec![BatchSuiteProgress::default()],
+            ..open(BatchCurrentStep {
+                waiting: waiting.waiting,
+                ..with_progress("suites", 0, 2, "suites")
+            })
+        };
+        assert_eq!(says(&beside, true), "Running tests, suite 1 of 2");
+        let ended = BatchLine {
+            phase: "landed".into(),
+            ..Default::default()
+        };
+        assert_eq!(says(&ended, false), "Landed");
+        // A long branch name is cut.
+        let long = card_text(&open(step("promoting")), true, &"b".repeat(80));
+        assert_eq!(long.chars().count(), 60, "{long}");
+    }
+
+    #[test]
+    fn a_batch_card_progress_counts_steps_and_the_current_one() {
+        assert_eq!(card_progress(Some(&step("suites"))), Some(0.4));
+        let half = with_progress("suites", 3, 6, "suites");
+        assert_eq!(card_progress(Some(&half)), Some(0.5));
+        let over = BatchCurrentStep {
+            index: 5,
+            ..with_progress("suites", 9, 6, "suites")
+        };
+        assert_eq!(card_progress(Some(&over)), Some(1.0));
+        assert_eq!(card_progress(None), None);
+    }
+
+    #[test]
+    fn a_landing_settings_error_is_its_own_field() {
+        let bad: Result<(), String> = Err("p (.mason/landing.toml): unknown mode".into());
+        assert_eq!(mode_error(&bad), "p (.mason/landing.toml): unknown mode");
+        assert_eq!(mode_error::<()>(&Ok(())), "");
+    }
 
     fn accounts() -> [Account; 2] {
         let mut a = Account::plain("codex", Provider::Claude, Billing::Subscription);

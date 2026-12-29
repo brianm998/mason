@@ -46,9 +46,73 @@ pub(super) fn ran_clean(ran: &Ran) -> bool {
 
 /// A failed case the result parser adds itself (a world held, a world slot leaked): it is no
 /// test of the suite, so no `rerun` filter or base run can select it. It is judged from the run
-/// that produced it.
+/// that produced it, except that a hang follows its test ([`hangs_cleared`]).
 pub(super) fn is_synthetic_case(name: &str) -> bool {
     name.starts_with("world_slot_hung::") || name.starts_with("world_slot_leak::")
+}
+
+/// The test a `world_slot_hung::<test>` case names.
+pub(super) fn hang_of(case: &str) -> Option<&str> {
+    case.strip_prefix("world_slot_hung::")
+}
+
+/// The hang cases of `failures` whose test takes them off the red (#4144): the test was one of
+/// the `rerun_names`, it is among the `passed` of that rerun (it really ran to a pass, so a
+/// rerun cut short clears nothing), and neither it nor its hang is in `again`, what the rerun
+/// still found failing. A leak is never cleared.
+pub(super) fn hangs_cleared(
+    failures: &[String],
+    rerun_names: &[String],
+    passed: &[String],
+    again: &[String],
+) -> Vec<String> {
+    failures
+        .iter()
+        .filter(|f| {
+            hang_of(f).is_some_and(|t| {
+                let is = |n: &String| n == t;
+                rerun_names.iter().any(is)
+                    && passed.iter().any(is)
+                    && !again.iter().any(is)
+                    && !again.contains(f)
+            })
+        })
+        .cloned()
+        .collect()
+}
+
+/// `again` without the `cleared` hangs. A hang whose test is in `own_selected` (the change's
+/// own test, which then failed a further rerun) stays.
+pub(super) fn without_cleared_hangs(
+    mut again: Vec<String>,
+    cleared: &[String],
+    own_selected: &[String],
+) -> Vec<String> {
+    again.retain(|n| {
+        !cleared.contains(n) || hang_of(n).is_some_and(|t| own_selected.iter().any(|o| o == t))
+    });
+    again
+}
+
+/// The flaky names as the flake log and auto-quarantine count them, each once: a hang counts
+/// against the test that hung. With them, the tests that had hung.
+pub(super) fn flake_names(flaky: Vec<String>) -> (Vec<String>, Vec<String>) {
+    let (mut names, mut hung) = (Vec::<String>::new(), Vec::<String>::new());
+    for f in flaky {
+        let name = match hang_of(&f) {
+            Some(t) => {
+                if !hung.iter().any(|h| h == t) {
+                    hung.push(t.to_string());
+                }
+                t.to_string()
+            }
+            None => f,
+        };
+        if !names.contains(&name) {
+            names.push(name);
+        }
+    }
+    (names, hung)
 }
 
 /// The note for a red whose failing names no rerun can select, with the first lines of the
@@ -645,6 +709,8 @@ pub(super) fn recover_attempts(
             &who.log_dir.join(format!("{id}.remote")),
             "superseded",
         );
+        // Its journal goes with it: what passed there is kept first.
+        super::keeppass::settle(&who.d, id, true);
         discard_host(&who.d.cfg.hosts_dir(), id, &who.log_dir);
         let _ = std::fs::remove_file(info_path(who, id));
     }
@@ -818,6 +884,7 @@ pub(super) fn run_hosted_resuming(
     cover: &Cover,
     batch_round: Option<&str>,
 ) -> Result<Ran, String> {
+    let env = with_memory_limit(env, place.map(|(_, s)| s).or(watch));
     let ran = run_hosted_resuming_unchecked(
         d,
         project,
@@ -845,6 +912,20 @@ pub(super) fn run_hosted_resuming(
         }
     }
     Ok(ran)
+}
+
+/// `env` with the memory limit of `suite`, if it sets one, for the host that runs it, here or on
+/// a node.
+pub(crate) fn with_memory_limit(
+    mut env: Vec<(String, String)>,
+    suite: Option<&Suite>,
+) -> Vec<(String, String)> {
+    use mason_step_host::memory::LIMIT_ENV;
+    if let Some(mb) = suite.and_then(|s| s.memory_limit_mb) {
+        env.retain(|(k, _)| k != LIMIT_ENV);
+        env.push((LIMIT_ENV.to_string(), mb.to_string()));
+    }
+    env
 }
 
 /// The OS family a runner label names: `windows-*`, `ubuntu-*` (and `linux`), `macos-*`.
@@ -1156,9 +1237,25 @@ fn run_hosted_resuming_unchecked(
                 }
                 // `covered`: a landing batch holds this machine's slots for this very run, so
                 // it does not ask again (s911, decision 0904).
-                _ => crate::remote::fallback_lease_unless_covered(
-                    d, project, task, &uses, &label, covered,
+                (_, true) => crate::remote::fallback_lease_unless_covered(
+                    d, project, task, &uses, &label, true,
                 )?,
+                // The wait ends with the run: a step restarted or skipped while it queued here
+                // asks for nothing any more.
+                _ => match crate::remote::fallback_lease_until(
+                    d,
+                    project,
+                    task,
+                    &uses,
+                    &label,
+                    &|| check() != Stop::No,
+                ) {
+                    Ok(lease) => lease,
+                    Err(e) => match check() {
+                        Stop::No => return Err(e),
+                        stop => return Ok(stopped_here(stop)),
+                    },
+                },
             };
         }
     } else if let (Some((owner, needs)), false) = (&cover.batch, covered) {
@@ -1188,6 +1285,7 @@ fn run_hosted_resuming_unchecked(
         let from = now_ms();
         let held = Cover {
             covered: true,
+            holds: cover.holds.clone(),
             ..Default::default()
         };
         let built = run_hosted(
@@ -1263,6 +1361,7 @@ fn run_hosted_resuming_unchecked(
             th,
             env.clone(),
             &key,
+            &cover.holds,
         ) {
             Ok(mut r) => {
                 if let Some(p) = plan.take() {
@@ -1441,28 +1540,31 @@ pub(super) fn off_machine_until_placed(
         while began.elapsed() < rest {
             match check() {
                 Stop::No => {}
-                stop => {
-                    return Ok(Ran {
-                        code: -1,
-                        signal: 9,
-                        output: String::new(),
-                        stop,
-                        timed_out: false,
-                        stalled: None,
-                        ran_ms: None,
-                        narrowed: false,
-                        resumed: None,
-                        step: None,
-                        ran_on: None,
-                        host: "local".into(),
-                    })
-                }
+                stop => return Ok(stopped_here(stop)),
             }
             if d.is_shutting_down() {
                 return Err(rm::env_err("the daemon is stopping; run the suite again"));
             }
             std::thread::sleep(Duration::from_millis(200).min(rest));
         }
+    }
+}
+
+/// A run ended by `stop` before anything of it ran.
+fn stopped_here(stop: Stop) -> Ran {
+    Ran {
+        code: -1,
+        signal: 9,
+        output: String::new(),
+        stop,
+        timed_out: false,
+        stalled: None,
+        ran_ms: None,
+        narrowed: false,
+        resumed: None,
+        step: None,
+        ran_on: None,
+        host: "local".into(),
     }
 }
 
@@ -1686,21 +1788,16 @@ pub(super) fn run_remote(
     // A wait to be granted runner units again is a capacity wait of the task, as a first
     // request's is: its activity, a wait event, and health's `capacity_wait_ms` (#3015).
     if let (Some(step), Some(t)) = (run, task) {
-        let dd = d.clone();
-        site.on_wait = Some(Arc::new(move |text: Option<&str>| match text {
-            Some(text) => {
-                dd.emit_for_run(
-                    t,
-                    step,
-                    mason_core::EventKind::WaitStarted {
-                        task: t,
-                        on: format!("waiting for gha: {text}"),
-                        class: Some(mason_scheduler::GHA.to_string()),
-                    },
-                );
-            }
-            None => {
-                dd.emit_for_run(t, step, mason_core::EventKind::WaitEnded { task: t });
+        let suite = watch.map(|w| w.name.as_str());
+        let wait = std::sync::Mutex::new(crate::stepwait::Waiting::new(d, t, step, suite));
+        site.on_wait = Some(Arc::new(move |text: Option<&str>| {
+            let mut wait = wait.lock().unwrap_or_else(|e| e.into_inner());
+            match text {
+                Some(text) => wait.say(
+                    format!("waiting for gha: {text}"),
+                    Some(mason_scheduler::GHA.to_string()),
+                ),
+                None => wait.end(),
             }
         }));
     }
@@ -2039,6 +2136,7 @@ pub(super) fn run_hosted_once(
     th: Thresholds,
     env: Vec<(String, String)>,
     key: &str,
+    holds: &std::collections::BTreeMap<String, u32>,
 ) -> Result<Ran, HostedErr> {
     let hosts = d.cfg.hosts_dir();
     let dir = hosts.join(id);
@@ -2097,16 +2195,21 @@ pub(super) fn run_hosted_once(
             stdin: None,
             linger: Duration::from_secs(600),
             heartbeat: d.cfg.heartbeat,
+            agent: false,
         };
         spawn_host(&o).map_err(|e| HostedErr::Other(format!("cannot start `{cmd}`: {e}")))?;
         if !key.is_empty() {
             let _ = std::fs::write(host_key_file(&dir), key);
         }
-        // The device the command is on stays locked for it across a restart (#2399). The units
-        // are the attempt's lease's, which this function is not given: they are not recorded.
+        // The device the command is on stays locked for it across a restart (#2399). A batch's
+        // run in a verification round records its slots too, so that a daemon which starts
+        // while it runs counts them and the reopened batch takes them over. Other attempts'
+        // units are their lease's, which this function is not given: they are not recorded.
+        let batch = crate::hostholds::round_batch(id).filter(|_| !holds.is_empty());
         crate::hostholds::write(&crate::hostholds::HostHold {
             dir: dir.clone(),
-            label: id.to_string(),
+            label: batch.map_or_else(|| id.to_string(), |b| format!("batch #{b}")),
+            uses: batch.map_or_else(Default::default, |_| holds.clone()),
             devices: crate::hostholds::device_in_command(cmd)
                 .into_iter()
                 .collect(),
@@ -2253,6 +2356,13 @@ pub(super) fn run_hosted_once(
             )))
         }
     };
+    // Its own exit status says nothing: it was stopped for its memory. A stop by the owner or
+    // for another reason, noted at the same time, stands.
+    if why.load(Ordering::SeqCst) < 2 {
+        if let Some(stop) = mason_step_host::memory::Stop::of_step(&dir) {
+            return Err(HostedErr::Other(stop.text()));
+        }
+    }
     Ok(Ran {
         code: rec.code,
         signal: rec.signal,
@@ -2338,6 +2448,20 @@ pub(super) fn suite_report(d: &Arc<Daemon>, run: StepRunId, name: &str, r: &Repo
             s.total = Figure::reported(n);
         }
     });
+}
+
+/// What `run_suite` tells of `suite`'s environment wait: a wait of that suite alone, ended when
+/// the suite runs again or is left.
+fn environment_wait(c: &Ctx, suite: &str) -> impl FnMut(Option<String>) {
+    let mut wait = crate::stepwait::Waiting::new(&c.d, c.task, c.run, Some(suite));
+    move |why| match why {
+        Some(w) => {
+            if !wait.is_open() {
+                wait.say(w, Some("environment".into()));
+            }
+        }
+        None => wait.end(),
+    }
 }
 
 /// The expected total of a suite: the last base-level run's count (never a task's own), else the
@@ -2613,17 +2737,19 @@ pub(super) fn env_up(
 pub(super) const BUILD_CASE: &str = "<build>";
 
 /// What a run at the base found: each failure with its error, every name seen, tests run.
-/// Then whether the run ended by itself with exit code 0 (not cut off, not signalled), and last
-/// where it ran, when not on this Mac (`ran on ...`).
+/// Then whether the run ended by itself with exit code 0 (not cut off, not signalled), where it
+/// ran, when not on this Mac (`ran on ...`), and last its output.
 pub(super) type BaseRun = (
     Vec<(String, String)>,
     Vec<String>,
     usize,
     bool,
     Option<String>,
+    String,
 );
 
-/// Run `cmd` in a checkout of `base`: what failed, every name seen, and how many tests ran.
+/// Run `cmd` in a checkout of `base`: what failed, every name seen, how many tests ran, whether
+/// it ended with exit code 0, and its output.
 /// `None` if the checkout, the run or its time limit did not give a result (a signal, a
 /// timeout). `tag` names the run's job id: `b` for the whole suite, `t` for a targeted one.
 #[allow(clippy::too_many_arguments)]
@@ -2659,14 +2785,16 @@ pub(super) fn run_on_base(
         return None;
     }
     // Off this Mac the build is the first part of the run itself.
-    let build = suite.build.as_deref().filter(|_| {
-        !crate::remote::executor_for(
+    // A pinned run goes to its host, wherever placement would send it (#4311).
+    let build = suite.build.as_deref().filter(|_| match &who.cover.pin {
+        Some(pin) => pin.kind == crate::batch_suite::RedKind::Mac,
+        None => !crate::remote::executor_for(
             &who.d,
             &who.project,
             crate::remote::Kind::Suite,
             base_run_place(who, suite),
         )
-        .is_off_machine()
+        .is_off_machine(),
     });
     let outcome = (|| {
         if let Some(build) = build {
@@ -2686,13 +2814,16 @@ pub(super) fn run_on_base(
                 // Stopped, or no network: nothing is said of the base.
                 Built::Gone | Built::Network { .. } => return None,
                 Built::Red(output) => {
-                    let error = basered::first_error(base_red::output_of(&output));
+                    let text = base_red::output_of(&output);
+                    let error = basered::first_error(text);
+                    let text = text.to_string();
                     return Some((
                         vec![(BUILD_CASE.to_string(), error)],
                         vec![BUILD_CASE.to_string()],
                         1,
                         false,
                         None,
+                        text,
                     ));
                 }
             }
@@ -2755,6 +2886,7 @@ pub(super) fn run_on_base(
             j.results.executed(),
             ran_clean(&ran),
             ran.ran_on.clone(),
+            j.output,
         ))
     })();
     env_down(who, def, suite, &wt, dev);
@@ -2772,6 +2904,7 @@ pub(super) fn rerun_failing(
     failures: &[String],
     attempt: u32,
     dev: Option<&Dev>,
+    passed: &mut Vec<String>,
 ) -> Rerun {
     let by_script = is_exit_runner(suite) && exit_rerun_command(suite, failures).is_some();
     // A task step's script verdicts outlive a restart (#4146).
@@ -2898,7 +3031,10 @@ pub(super) fn rerun_failing(
         None => format!("{}-r{}-{}", who.id_prefix, now_ms(), suite.name),
     };
     note_attempt(who, "r", &suite.name, &id, &want);
-    let mut still = match run_tests_alone_in(who, suite, cwd, &left, &id, false, dev, None) {
+    let mut report = crate::batch_red_tests::Report::default();
+    let ran = run_tests_alone_in(who, suite, cwd, &left, &id, false, dev, Some(&mut report));
+    passed.extend(report.passes.remove(&suite.name).unwrap_or_default());
+    let mut still = match ran {
         Rerun::Ran(v) => v,
         other => return other,
     };
@@ -3586,6 +3722,22 @@ pub(super) fn lease(c: &Ctx, needs: Needs) -> bool {
     }
 }
 
+/// Whether the suite names nothing to hold, of its own or of its environment (`fmt`).
+fn needs_nothing(def: &Definition, suite: &Suite) -> bool {
+    suite_uses(def, suite).is_empty()
+}
+
+/// What a suite run side by side asks for. One that needs nothing asks for no slot, not the
+/// step's `uses` as in [`run_needs`]: a file scan would take a test slot from a task that needs
+/// one (#4271). Placed on a node or on GitHub it still asks for that place's units.
+fn side_needs(def: &Definition, step: &Step, suite: &Suite) -> Needs {
+    if needs_nothing(def, suite) {
+        Needs::default()
+    } else {
+        run_needs(def, step, suite)
+    }
+}
+
 /// The suites that go beside the cargo suite as it starts (#2893): selected, not whole-only, no
 /// `build`, no `rerun`, not proven for this tree, and either holding nothing (`fmt`) or only
 /// `compile` (`clippy`). None of them needs a result of the cargo suite. Empty when the cargo
@@ -3620,7 +3772,7 @@ pub(super) fn light_beside(
             s.build.is_none()
                 && s.rerun.is_none()
                 && !is_proven(&s.name)
-                && (suite_uses(def, s).is_empty() || compile_only(def, step, s))
+                && (needs_nothing(def, s) || compile_only(def, step, s))
         })
         .collect()
 }
@@ -3656,7 +3808,7 @@ pub(super) fn side_first(
             }
             let needs_nothing = suite.build.is_none()
                 && suite.rerun.is_none()
-                && suite_uses(def, &suite).is_empty()
+                && needs_nothing(def, &suite)
                 && !sel.candidate
                 && !runs_changed_exit_scripts(&suite)
                 && !is_proven(&suite.name);
@@ -3768,7 +3920,7 @@ pub(super) fn run_exit_beside(
         suite,
         &c.wt,
         tree,
-        &mut |_| {},
+        &mut environment_wait(c, &suite.name),
     );
     if lease.is_some() {
         drop(lease);
@@ -3792,7 +3944,7 @@ pub(super) fn run_side_by_side(
             .iter()
             .map(|suite| {
                 sc.spawn(move || {
-                    let needs = run_needs(&c.def, &c.step, suite);
+                    let needs = side_needs(&c.def, &c.step, suite);
                     let mut who = who.clone();
                     who.env = held_env(c, &needs);
                     if let Some(stop) = stop {
@@ -3805,6 +3957,22 @@ pub(super) fn run_side_by_side(
                         Stop::Gone => return (suite.name.clone(), SuiteRun::Gone),
                         Stop::Skipped => None,
                         Stop::No if proven(&c.d, tree, &suite.name) => None,
+                        // Nothing to hold on this machine and no units of another: the
+                        // broker is not asked, so no gate of its own holds the run either.
+                        Stop::No
+                            if needs.is_empty()
+                                && crate::remote::suite_pool_needs(
+                                    &c.d,
+                                    &c.project.id,
+                                    Some(c.task),
+                                    &needs,
+                                    suite,
+                                    true,
+                                )
+                                .is_none() =>
+                        {
+                            None
+                        }
                         Stop::No => {
                             let wanted = || check() == Stop::No;
                             let expected = estimate(&who, &suite.name, "run");
@@ -3835,7 +4003,7 @@ pub(super) fn run_side_by_side(
                         suite,
                         &c.wt,
                         tree,
-                        &mut |_| {},
+                        &mut environment_wait(c, &suite.name),
                     );
                     if lease.is_some() {
                         drop(lease);
@@ -3928,7 +4096,7 @@ pub(super) fn run_build_once(
         who.run(),
         None,
         who.thresholds(),
-        who.env.clone(),
+        with_memory_limit(who.env.clone(), Some(suite)),
         None,
         &who.cover,
     ) {
@@ -4107,24 +4275,6 @@ pub(super) fn run_once(c: &Ctx, again: &std::cell::Cell<bool>, pass: u32) {
     let mut head_results: Vec<(Suite, Results)> = vec![];
     // The reuse plans of the suites that ran: a flaky new test marks its targets red (s707).
     let mut reuse_plans: ReusePlans = Default::default();
-    let mut waited = false;
-    let mut on_wait = |why: Option<String>| match why {
-        Some(w) if !waited => {
-            waited = c.emit(EventKind::WaitStarted {
-                task: c.task,
-                on: w,
-                class: Some("environment".into()),
-            });
-        }
-        Some(_) => {}
-        None => {
-            if waited {
-                c.emit(EventKind::WaitEnded { task: c.task });
-                waited = false;
-            }
-        }
-    };
-
     // A suite that builds first queues phase by phase: its build holds one `compile` slot and
     // gives it back, then its run holds the rest. The step then holds nothing between suites.
     // So does a step with a suite that needs the whole machine (s340): only that suite's run
@@ -4136,7 +4286,13 @@ pub(super) fn run_once(c: &Ctx, again: &std::cell::Cell<bool>, pass: u32) {
         .filter(|s| s.selected)
         .map(|s| s.suite.clone())
         .collect();
-    let per_suite = impact.changed_definition() || queues_per_suite(&c.def, &c.step, &chosen);
+    // So does a step with a suite that waits for the owner's approval: it holds nothing (#4255).
+    let per_suite = impact.changed_definition()
+        || queues_per_suite(&c.def, &c.step, &chosen)
+        || chosen.iter().any(|s| {
+            crate::place::place_of(d, &c.project.id, Some(c.task.0), s, "suite")
+                .waits_for_approval()
+        });
     if per_suite {
         c.release_lease();
     }
@@ -4276,6 +4432,7 @@ pub(super) fn run_once(c: &Ctx, again: &std::cell::Cell<bool>, pass: u32) {
             Ok(s) => s,
             Err(why) => return c.fail(why),
         };
+        let mut on_wait = environment_wait(c, &name);
         if let Some(g) = (!sel.whole)
             .then(|| crate::greenreuse::gate_green(&gate_greens, &name, &tree.tree))
             .flatten()
@@ -5043,6 +5200,10 @@ pub(super) fn run_once(c: &Ctx, again: &std::cell::Cell<bool>, pass: u32) {
             // Not a red round: the step fails outside the code, and is retried (#1185).
             SuiteRun::Network { line, feedback } => {
                 let _ = std::fs::write(c.task_dir().join("network-failure.txt"), feedback);
+                // It would pass its memory limit again: not retried, and the reason says where.
+                if mason_step_host::memory::is_limit_stop(&line) {
+                    return c.fail_cause(FailCause::MemoryLimit, network_reason(&name, &line));
+                }
                 // develop's answer never came: a check without a result, outside the code.
                 if line.starts_with(BASE_UNKNOWN_MARK) || line.starts_with(INFRA_MARK) {
                     return c.fail_cause(FailCause::CheckNoResult, network_reason(&name, &line));
@@ -7182,6 +7343,19 @@ mod light_beside_tests {
             pick(&sels(), &["proven"]),
             ["fmt", "clippy", "client-conformance"]
         );
+    }
+
+    #[test]
+    fn a_suite_that_needs_nothing_asks_for_no_slot_beside_the_cargo_run() {
+        let def = Definition::empty();
+        let mut step = step();
+        step.uses = [("compile".to_string(), 1), ("test-suite".to_string(), 1)].into();
+        let fmt = side_needs(&def, &step, &suite("fmt", &[]));
+        assert!(fmt.is_empty(), "{fmt:?}");
+        let clippy = suite("clippy", &[("compile", 1)]);
+        let got = side_needs(&def, &step, &clippy);
+        assert_eq!(got, run_needs(&def, &step, &clippy));
+        assert_eq!(got, Needs::of(&[("compile", 1), ("test-suite", 1)]));
     }
 
     #[test]
