@@ -9,7 +9,7 @@
 use crate::support::*;
 use crate::update::{source, start, status, wait_status};
 use serde_json::{json, Value};
-use std::process::{Child, Stdio};
+use std::process::{Child, Command, Stdio};
 use std::time::{Duration, Instant};
 
 /// Start the loader as the service manager would, until a daemon answers (bounded).
@@ -20,8 +20,7 @@ fn restart_until_up(s: &Scratch, max: u32) -> (Child, u32) {
         tries += 1;
         assert!(tries <= max, "no daemon came up after {max} restarts");
         let cfg = s.config();
-        let mut c = s
-            .command(env!("CARGO_BIN_EXE_masond"))
+        let mut c = Command::new(env!("CARGO_BIN_EXE_masond"))
             .args(["--managed", "--healthy-after-ms", "0", "--port", "0"])
             .args([
                 "--data-dir",
