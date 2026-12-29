@@ -25,14 +25,14 @@ fn window(mode: Mode) -> impl Fn(&mut DaemonConfig) {
 }
 
 /// A rig with one ticket landed, so there is something to build.
-fn rig(mode: Mode) -> T {
+pub(crate) fn rig(mode: Mode) -> T {
     let t = rig_with(NIGHT, &["night"], &window(mode));
     ticket(&t, 1);
     t
 }
 
 /// The merge of task `n` lands on the scratch project.
-fn ticket(t: &T, n: u64) {
+pub(crate) fn ticket(t: &T, n: u64) {
     let file = format!("t{n}.txt");
     let subject = format!("Merge branch 'mason/scratch/t{n}'");
     t.w.s.push_files(&[(&file, "x\n")], &subject);
@@ -45,7 +45,7 @@ impl T {
         self.t0 - HOUR
     }
 
-    fn night_tick(&self, now: u64) -> String {
+    pub(crate) fn night_tick(&self, now: u64) -> String {
         release_night::tick(&self.w.d, now, 0)
     }
 

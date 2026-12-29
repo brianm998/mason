@@ -105,6 +105,8 @@ pub struct Candidate {
     pub ready_age_ms: Option<u64>,
     /// When a ticket of the project is expected to land.
     pub ticket_due_ms: Option<u64>,
+    /// The task behind the estimate, when known.
+    pub ticket_id: Option<u64>,
     /// How long a build usually takes; [`DEFAULT_BUILD_MS`] when unknown.
     pub usual_ms: Option<u64>,
     /// The runners a build takes; `None` when unknown.
@@ -197,7 +199,7 @@ fn safe_start(c: &Candidate, night: &Night) -> Option<u64> {
 }
 
 fn expects_ticket(c: &Candidate, night: &Night) -> bool {
-    matches!((c.ticket_due_ms, safe_start(c, night)), (Some(due), Some(at)) if due <= at)
+    matches!((c.ticket_due_ms, safe_start(c, night)), (Some(due), Some(at)) if due < at)
 }
 
 fn score(c: &Candidate) -> u64 {
@@ -350,10 +352,17 @@ pub fn plan(input: &Input) -> Plan {
                 });
                 wait(
                     Some(slot),
-                    format!(
-                        "It waits for a ticket about to land, until {} at the latest.",
-                        at(slot)
-                    ),
+                    match (c.ticket_id, c.ticket_due_ms) {
+                        (Some(id), Some(due)) => format!(
+                            "It waits for #{id}, expected about {}; starts by {} at the latest.",
+                            at(due),
+                            at(slot)
+                        ),
+                        _ => format!(
+                            "It waits for a ticket about to land, until {} at the latest.",
+                            at(slot)
+                        ),
+                    },
                 )
             } else if owners {
                 wait(None, "A release of the owner's is running.".into())
@@ -515,7 +524,7 @@ mod tests {
         let latest = END - DEFAULT_BUILD_MS;
         assert_eq!(actions(&i), [until(latest)]);
         // It landed, or the next one comes too late to be worth waiting for.
-        for due in [None, Some(latest + 1)] {
+        for due in [None, Some(latest), Some(latest + 1)] {
             i.candidates[0].ticket_due_ms = due;
             assert_eq!(actions(&i), [Action::Start]);
         }
