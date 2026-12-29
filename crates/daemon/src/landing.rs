@@ -537,6 +537,8 @@ struct State {
     /// Reopened batches whose first verification may reuse a green result of the same batch
     /// over the same tree.
     green_reuse: HashSet<u64>,
+    /// What a batch's note must still say when it ends of the runs a restart cost it (#4461).
+    restart_notes: HashMap<u64, Vec<String>>,
     /// Per project, the tasks the queue is collecting for: still moving toward landing while a
     /// batch waits out its window. Empty when nothing waits on anyone.
     collecting: HashMap<ProjectId, Vec<u64>>,
@@ -1965,6 +1967,16 @@ impl Landing {
     pub fn set_batches_survive(&self, on: bool) {
         self.lock().survive = on;
         self.wake();
+    }
+
+    /// Say `text` in the note of batch `batch`, now and in the note it ends with.
+    pub(crate) fn note_restart(&self, store: &mason_store::Store, batch: u64, text: &str) {
+        let _ = store.append_batch_note(batch, text);
+        let mut g = self.lock();
+        let v = g.restart_notes.entry(batch).or_default();
+        if !v.iter().any(|x| x == text) {
+            v.push(text.to_string());
+        }
     }
 
     pub(crate) fn set_offers(&self, p: ProjectId, v: Vec<crate::reopen::Offer>) {
@@ -4413,6 +4425,39 @@ fn spawn_coordinator(d: &Arc<Daemon>, pid: ProjectId) {
     crate::bg::spawn_loop(d, format!("landing-{name}"), move |weak| {
         coordinate(weak, pid, &mut first, &mut last)
     });
+}
+
+/// Where a batch keeps the logs and records of its runs.
+pub(crate) fn batch_log_dir(d: &Daemon, batch: u64) -> PathBuf {
+    d.cfg
+        .task_dir(0)
+        .parent()
+        .map_or_else(|| PathBuf::from("."), Path::to_path_buf)
+        .join("batches")
+        .join(batch.to_string())
+}
+
+/// The running batch `batch` of project `pid`, for a reopened batch stacked on it. `Err`: it is
+/// offered and not yet started, or a batch just started has not said its number yet.
+fn running_link(d: &Daemon, pid: ProjectId, batch: u64) -> Result<Option<Arc<Link>>, ()> {
+    if d.landing.offers(pid).iter().any(|o| o.batch == batch) {
+        return Err(());
+    }
+    let g = d.landing.lock();
+    let running = g.running.get(&pid).into_iter().flatten();
+    let mut unnamed = false;
+    for r in running {
+        match r.link.batch.load(std::sync::atomic::Ordering::SeqCst) {
+            n if n == batch => return Ok(Some(r.link.clone())),
+            0 => unnamed = true,
+            _ => {}
+        }
+    }
+    if unnamed {
+        Err(())
+    } else {
+        Ok(None)
+    }
 }
 
 /// One pass of the coordinator. `false` when the daemon is gone.
@@ -6911,7 +6956,10 @@ fn form_and_start(
     // Batches of the dead daemon that can be reopened start again as they were, before anything
     // new is formed: their tasks may not go into another batch meanwhile.
     let mut hold_for_offer = false;
-    for o in d.landing.offers(pid) {
+    let mut offers = d.landing.offers(pid);
+    // A batch stacked on another is started after it, so that it can stand on it again.
+    offers.sort_by_key(|o| o.batch);
+    for o in offers {
         match crate::reopen::decide(&o, &queued, now_ms()) {
             crate::reopen::Decision::Wait => hold_for_offer = true,
             crate::reopen::Decision::Drop(why) => {
@@ -6919,6 +6967,14 @@ fn form_and_start(
                 d.landing.remove_offer(pid, o.batch);
             }
             crate::reopen::Decision::Reopen => {
+                let ahead = match o.stacked_on.map(|n| running_link(d, pid, n)) {
+                    Some(Err(())) => {
+                        hold_for_offer = true;
+                        continue;
+                    }
+                    Some(Ok(l)) => l,
+                    None => None,
+                };
                 // A member the batch held back, landed or parked is not in `o.tasks`.
                 let members: Vec<Wait> = o
                     .tasks
@@ -6952,7 +7008,7 @@ fn form_and_start(
                     "batch"
                 };
                 d.landing.set_reopened(o);
-                start(d, pid, members, cfg.clone(), kind, None);
+                start(d, pid, members, cfg.clone(), kind, ahead);
             }
         }
     }
@@ -9266,13 +9322,7 @@ impl Runner {
             );
         };
         let lock = d.repo_lock(self.pid);
-        let log_dir = d
-            .cfg
-            .task_dir(0)
-            .parent()
-            .map_or_else(|| PathBuf::from("."), Path::to_path_buf)
-            .join("batches")
-            .join(batch_id.to_string());
+        let log_dir = batch_log_dir(d, batch_id);
         // The base the batch is pushed onto, read just before the push (decision 1401).
         let onto = Mutex::new(String::new());
         let point = |s: &str| {
@@ -9586,9 +9636,16 @@ impl Runner {
             let mut resumed = false;
             let asm = match reopen.take() {
                 Some(o) if rounds == o.round.max(1) as usize => {
-                    // A stacked batch's tree holds its parent's commits, which may not exist now:
-                    // it is assembled again. A promoting one finishes only on a fast-forward of
-                    // the base that does not hold its head yet (#3346).
+                    // A stacked batch's tree holds its parent's commits (`o.base`): it stands
+                    // only while they do, either as the tree the batch ahead verifies again or
+                    // landed in the base. A promoting one finishes only on a fast-forward of the
+                    // base that does not hold its head yet (#3346).
+                    let parent_kept = o.stacked_on.is_none()
+                        || match &stack {
+                            Some(s) => s.sha == o.base,
+                            None => git::rev_parse(&p.path, &batch.base_ref())
+                                .is_ok_and(|tip| git::is_ancestor(&p.path, &o.base, &tip)),
+                        };
                     let promotable = !o.promoting || {
                         let tip = git::rev_parse(&p.path, &batch.base_ref()).unwrap_or_default();
                         crate::reopen::promote_plan(
@@ -9597,8 +9654,8 @@ impl Runner {
                         ) == crate::reopen::PromotePlan::Finish
                     };
                     let there = !o.tree_stale
-                        && o.stacked_on.is_none()
-                        && stack.is_none()
+                        && parent_kept
+                        && (o.stacked_on.is_some() || stack.is_none())
                         && promotable
                         && git::rev_parse(&int_wt, "HEAD").ok().as_deref() == Some(&o.head)
                         && git::rev_parse(&p.path, &int_branch).ok().as_deref() == Some(&o.head)
@@ -9614,13 +9671,20 @@ impl Runner {
                         })
                     } else {
                         d.stop_hosts(&format!("b{batch_id}-r{}", o.round.max(1)));
-                        let _ = d.store.append_batch_note(
+                        crate::suites::discard_reassembled(
+                            d,
+                            &log_dir,
+                            &format!("b{batch_id}-r{}-", o.round.max(1)),
+                        );
+                        d.landing.note_restart(
+                            &d.store,
                             batch_id,
                             if o.tree_stale {
                                 "members landed or left it before the restart; the rest are \
                                  assembled again"
-                            } else if o.stacked_on.is_some() {
-                                "it was stacked on another batch; its tree is assembled again"
+                            } else if !parent_kept {
+                                "the tree of the batch it was stacked on is gone; its tree is \
+                                 assembled again"
                             } else if o.promoting {
                                 "it was promoting and its head is no longer a fast-forward of the \
                                  base, or its tree was not where it was left; verifying again"
@@ -13606,11 +13670,13 @@ impl Runner {
         } else {
             format!("{assemble_note}; {final_note}")
         };
+        let restart_notes = d.landing.lock().restart_notes.remove(&batch_id);
         let sub_notes = self
             .sub_notes
             .lock()
             .unwrap_or_else(|e| e.into_inner())
             .iter()
+            .chain(restart_notes.iter().flatten())
             .filter(|n| !final_note.contains(n.as_str()))
             .cloned()
             .collect::<Vec<_>>();
@@ -14224,7 +14290,7 @@ impl Runner {
                 (narrowed, forced, narrowed_exit)
             }
         };
-        let narrowed = narrowed_exit.or(narrowed);
+        let mut narrowed = narrowed_exit.or(narrowed);
         if let Some(checks) = &light {
             // The exit suite a member's red names runs even with no script of the batch's to
             // select it (as selected: it was not replaced by a narrowed copy).
@@ -14243,6 +14309,23 @@ impl Runner {
             }
         }
         let local: Vec<String> = local.into_iter().filter(|s| !not_run.contains(s)).collect();
+        // This run's own name, which its ids and records start with.
+        let run = (!local.is_empty()).then(|| {
+            let n = self.runs.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+            format!("{prefix}-{n}")
+        });
+        if let Some(run) = &run {
+            self.leave_out_finished(
+                def,
+                &mut narrowed,
+                &local,
+                wt,
+                base,
+                log_dir,
+                run,
+                &mut notes,
+            );
+        }
         let reuse = base_excuses && narrowed.is_none();
         let def = narrowed.as_ref().unwrap_or(def);
         self.plan_step_suites(StepId::Suites, &local, |n| self.tier_name(n));
@@ -14251,8 +14334,7 @@ impl Runner {
             g.notes = notes;
             g
         } else {
-            let n = self.runs.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
-            let round = format!("{prefix}-{n}");
+            let round = run.unwrap_or_default();
             // Built before the slots are taken, so none is held while a build waits (#4153).
             let builds = crate::suites::build_first(
                 &self.d,
@@ -15347,6 +15429,70 @@ impl Runner {
             });
         }
         Ok((names, overlap.then_some(over.len())))
+    }
+
+    /// In the first verification of a reopened batch, a suite whose run a restart stopped runs
+    /// only the test groups that had not finished green in it (the rule of a run cut off at its
+    /// limit).
+    #[allow(clippy::too_many_arguments)]
+    fn leave_out_finished(
+        &self,
+        def: &mason_definition::Definition,
+        narrowed: &mut Option<mason_definition::Definition>,
+        local: &[String],
+        wt: &Path,
+        base: &str,
+        log_dir: &Path,
+        prefix: &str,
+        notes: &mut Vec<String>,
+    ) {
+        let batch = self.batch_id.load(std::sync::atomic::Ordering::SeqCst);
+        if !self.d.landing.lock().green_reuse.contains(&batch) {
+            return;
+        }
+        let Some(out) = narrowed.as_mut() else {
+            return;
+        };
+        let picks = self.picks.lock().unwrap_or_else(|e| e.into_inner()).clone();
+        for name in local {
+            let (Some((picked, groups)), Some(whole)) = (picks.get(name), def.testing.suite(name))
+            else {
+                continue;
+            };
+            let Some(slot) = out
+                .testing
+                .suites
+                .iter_mut()
+                .find(|s| s.name == *name && s.command == picked.command)
+            else {
+                continue;
+            };
+            let quarantined: Vec<String> = crate::knownred::known_at(&self.d.store, name, base)
+                .into_iter()
+                .filter(|k| k.base_error.is_none())
+                .map(|k| k.test)
+                .collect();
+            let Some(left) = crate::suites::unfinished_of_stopped(
+                &self.d,
+                &self.project().id,
+                log_dir,
+                prefix,
+                wt,
+                whole,
+                picked,
+                groups,
+                &quarantined,
+            ) else {
+                continue;
+            };
+            *slot = left.suite;
+            self.say(&format!("batch #{batch}: {}", left.note));
+            self.d
+                .landing
+                .note_restart(&self.d.store, batch, &left.note);
+            crate::takeover_cost::suite_runs(&self.d, vec![], 1);
+            notes.push(left.note);
+        }
     }
 
     /// What the rerun of a cut-off run needs to run, suite by suite (decision 2463): the batch's
@@ -18155,6 +18301,10 @@ impl Runner {
         // Runs stopped because the batch ahead did not hold proved nothing; nor do runs stopped
         // because a member was forced.
         if self.superseded().is_some() || self.forced() {
+            return;
+        }
+        // Nor do runs a stopping daemon left: kept, they would be read back as a red (#4461).
+        if self.d.is_shutting_down() {
             return;
         }
         // A CI red in which every failed job was infrastructure proved nothing either.
@@ -23677,6 +23827,10 @@ impl Runner {
             ran.unfinished = true;
             return Ok(ran);
         }
+        crate::suites::red_alone::sift_run(d, self.pid, &tip, &mut r);
+        if r.green {
+            return Ok(ran);
+        }
         ran.green = false;
         ran.red = red_names_of(&r, &crate::outside_push::real_red(&r))
             .into_iter()
@@ -23944,6 +24098,13 @@ impl Runner {
         // Only what ran and failed is red (#3388, #3552): otherwise the run is unfinished, with
         // no hold, no task and no bisect. Its scripts continue on the next post-land run, or
         // stay owed as debts.
+        let alone = crate::suites::red_alone::sift_run(d, self.pid, &tip, &mut r);
+        if !alone.is_empty() {
+            let _ = d.store.append_batch_note(last_batch, &alone);
+            if r.green {
+                return PostLandEnd::Green(alone);
+            }
+        }
         let real_red = post_land_red(&r);
         if real_red.is_empty() {
             let left = r.failed.iter().cloned().collect::<Vec<_>>().join(", ");
@@ -24214,6 +24375,11 @@ impl Runner {
         } else {
             r
         };
+        let mut r = r;
+        let alone = crate::suites::red_alone::sift_run(d, self.pid, &tip, &mut r);
+        if !alone.is_empty() {
+            let _ = d.store.append_batch_note(last_batch, &alone);
+        }
         let real_red = post_land_red(&r);
         if r.green {
             lift_red_entries(d, &r);

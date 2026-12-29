@@ -61,6 +61,10 @@ pub fn takeable(card: &Card, diagnosis: Option<&Value>) -> Option<usize> {
         return None;
     }
     let i = card.options.iter().position(|o| o.recommended)?;
+    // The question may be out of date: the clock leaves it to the owner (task 4638).
+    if card.options.iter().any(crate::movedcard::is_look_again) {
+        return None;
+    }
     // Only the owner's answer starts a wait for another task (task 4302).
     if !card.options[i].wait_for.is_empty() {
         return None;
