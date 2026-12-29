@@ -17,3 +17,9 @@ Amended 2026-12-29: the nightly run left GitHub, whose macOS runners were often 
 suite `ios-macos` (`scripts/ios-nightly.sh`) runs the simulator build, the unit bundle and the Release
 build on masond's Mac, in the registration's `nightly-mac` schedule. `ios.yml` has no schedule any
 more; pull requests and pushes run it as before, on GitHub's Xcode 27.2.
+
+Amended 2026-12-29: `ios.yml` no longer runs on a push to `develop`. Its three checks are the ones
+`ios-macos` runs nightly; `ios.yml` runs on pull requests and by hand. A break that lands on
+`develop` is now found by the nightly run, up to a day later, release paths included, and a change to
+`.github/actions/ios-setup/**` is checked by a pull request or a run by hand only. `ios-unit` loses
+its `ci_jobs`, since no run of `develop` has that job any more.
