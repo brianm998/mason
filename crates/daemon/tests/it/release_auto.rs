@@ -61,10 +61,13 @@ min_gap = "1h"
 /// CI is green on every commit but those listed.
 #[derive(Default)]
 pub(crate) struct Green {
-    not: Mutex<Vec<(String, Ci)>>,
-    base_red: Mutex<bool>,
+    pub(crate) not: Mutex<Vec<(String, Ci)>>,
+    pub(crate) base_red: Mutex<bool>,
     /// CI is still running on every commit.
     pub(crate) pending: Mutex<bool>,
+    /// CI is still running on these commits.
+    pub(crate) running: Mutex<Vec<String>>,
+    pub(crate) listings: Mutex<Vec<Vec<String>>>,
 }
 
 impl Judge for Green {
@@ -79,12 +82,17 @@ impl Judge for Green {
             .map_or(Ci::Green, |(_, c)| c.clone()))
     }
     fn ci_reading(&self, sha: &str) -> Result<CiReading, String> {
-        if *self.pending.lock().unwrap() {
+        if *self.pending.lock().unwrap() || self.running.lock().unwrap().iter().any(|s| s == sha) {
             let mut r = CiReading::plain(Ci::Unknown).with_why("still running (CI)");
             r.pending = true;
             return Ok(r);
         }
         self.ci(sha).map(CiReading::plain)
+    }
+    fn branch_ci(&self, branch: &str, shas: &[String]) -> Result<Vec<CiReading>, String> {
+        assert_eq!(branch, "main");
+        self.listings.lock().unwrap().push(shas.to_vec());
+        shas.iter().map(|s| self.ci_reading(s)).collect()
     }
     fn secret_missing(&self, _t: &Train) -> Result<Option<String>, String> {
         Ok(None)
@@ -109,7 +117,7 @@ fn rig_of(schedules: &'static str, names: &[&str]) -> T {
 
 /// As `rig_of`, with more of the daemon's configuration.
 pub(crate) fn rig_with(
-    schedules: &'static str,
+    schedules: &str,
     names: &[&str],
     cfg: &dyn Fn(&mut mason_daemon::config::DaemonConfig),
 ) -> T {
@@ -297,7 +305,7 @@ fn exit_a_failed_build_is_held_until_something_lands() {
     t.until(2, ReleaseOutcome::Ready);
 }
 
-const AFTER: &str = r#"
+pub(crate) const AFTER: &str = r#"
 [schedule.after]
 kind = "release"
 after_run = { workflow = "gherkin.yml", run_name = "Gherkin: full" }
@@ -308,7 +316,7 @@ const FULL: &str = "Gherkin: full";
 
 /// The runs of `gherkin.yml`, as GitHub would list them.
 #[derive(Default)]
-struct List(Mutex<Vec<WorkflowRun>>, Mutex<Option<String>>);
+pub(crate) struct List(Mutex<Vec<WorkflowRun>>, Mutex<Option<String>>);
 
 impl release_schedule::Runs for List {
     fn runs(&self, workflow: &str, branch: &str) -> Result<Vec<WorkflowRun>, String> {
@@ -338,7 +346,7 @@ impl List {
         });
     }
 
-    fn green(&self, sha: &str) {
+    pub(crate) fn green(&self, sha: &str) {
         self.add(sha, FULL, Some("success"));
     }
 }
@@ -351,11 +359,11 @@ fn after_rig() -> (T, Arc<List>) {
 }
 
 impl T {
-    fn origin(&self, args: &[&str]) -> String {
+    pub(crate) fn origin(&self, args: &[&str]) -> String {
         sh(&self.w.s.origin, args).trim().to_string()
     }
 
-    fn head(&self) -> String {
+    pub(crate) fn head(&self) -> String {
         self.origin(&["rev-parse", "main"])
     }
 }

@@ -4,7 +4,8 @@
 //! Task 4311: the run at the base of a red exit-scripts test step names the scripts that really
 //! failed (`MASON_EXIT_ONLY`). The exit runner here is a fixture that records what it was started
 //! with; with no list it stands for the coverage selection, which at the base holds only `s41`.
-//! The task's testing level is `full`, so the step itself runs with no list. No timing assertions.
+//! The task's testing level is `full` with `override`, so the step itself runs with no list (a plain
+//! filed `full` picks as `medium` does, decision 4060). No timing assertions.
 
 use crate::support;
 use mason_core::*;
@@ -120,9 +121,11 @@ fn start(marks: &[&str]) -> Fx {
         c.auto_retry_delays = vec![];
     });
     let t = file_task_as(&d, "Base run", "Do it.", true, TrustSource::Owner, false);
-    d.store
-        .set_task_override(t.0, "testing.level", "full", "owner", 1)
-        .unwrap();
+    for (key, value) in [("testing.level", "full"), ("testing.override", "true")] {
+        d.store
+            .set_task_override(t.0, key, value, "owner", 1)
+            .unwrap();
+    }
     Fx { _s: s, d, t, g }
 }
 

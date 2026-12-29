@@ -51,6 +51,8 @@ struct State {
     /// The errors the next `rerun_failed` calls answer, first first.
     rerun_errors: VecDeque<ApiError>,
     reruns: u32,
+    /// The jobs `rerun_jobs` was asked to run again, in order.
+    job_reruns: Vec<String>,
     /// Earlier tags this fake has seen, with what the forge says of each (one build's tag is
     /// current at a time; a new tag moves the old one here).
     archive: Vec<(String, Visibility)>,
@@ -234,6 +236,10 @@ impl FakeRelease {
 
     pub fn reruns(&self) -> u32 {
         self.s.lock().unwrap().reruns
+    }
+
+    pub fn job_reruns(&self) -> Vec<String> {
+        self.s.lock().unwrap().job_reruns.clone()
     }
 
     /// Stands in for the owner's step outside MASON.
@@ -545,6 +551,37 @@ impl ReleaseProvider for FakeRelease {
             None => s.evidence = None,
         }
         Ok(RunRef(id))
+    }
+    fn rerun_jobs(&self, run: &RunRef, jobs: &[String]) -> Result<Vec<(String, String)>, ApiError> {
+        self.known(run)?;
+        let mut s = self.s.lock().unwrap();
+        let runs = s.failures.clone().unwrap_or_default().runs;
+        let asked: Vec<(String, String)> = runs
+            .iter()
+            .filter_map(|x| {
+                let lost = |n: &&String| x.failed.iter().any(|j| j.name == **n);
+                Some((x.id.clone(), jobs.iter().find(lost)?.clone()))
+            })
+            .collect();
+        s.job_reruns.extend(asked.iter().map(|x| x.1.clone()));
+        match s.after_rerun.pop_front() {
+            Some(next) if s.lag > 0 => s.lagging = Some(next),
+            Some((e, v, f)) => {
+                s.evidence = Some(e);
+                s.visibility = v.or(s.visibility);
+                s.failures = f;
+            }
+            // Nothing scripted: no runner took the job this time either, so the next
+            // attempt ends as this one did.
+            None => {
+                for x in s.failures.iter_mut().flat_map(|f| &mut f.runs) {
+                    if asked.iter().any(|a| a.0 == x.id) {
+                        x.attempt += 1;
+                    }
+                }
+            }
+        }
+        Ok(asked)
     }
     fn cancel(&self, run: &RunRef) -> Result<bool, ApiError> {
         self.known(run)?;
