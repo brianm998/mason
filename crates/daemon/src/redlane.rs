@@ -6,6 +6,10 @@
 //! for the owner's action, and in any case `red_pause_max_s` after the first live fix was
 //! admitted (default 3 h; 0 turns the pause off), with one alert. Work already admitted goes on.
 //!
+//! Independently, `red_lane_max_s` gives live red fixes priority in landing in their own
+//! batch. It counts from the same first admission (default 3 h). Zero disables only the
+//! corresponding setting, so other work can start while the fix still lands first.
+//!
 //! The pure decision is [`pause_in`]; the daemon's admission and its wait text ask
 //! [`hold_for`].
 //!
@@ -22,7 +26,7 @@ use serde_json::{json, Value};
 use crate::daemon::Daemon;
 use crate::redfix::is_red_fix;
 
-/// The default cap on the pause, in seconds.
+/// The default cap on each of the pause and the landing lane, in seconds.
 pub const DEFAULT_MAX_S: u64 = 3 * 3600;
 
 /// A project's red pause: which fix it waits for and when it began and lifts.
@@ -105,17 +109,17 @@ pub fn past_cap(w: &World, project: ProjectId, cap_s: u64, now: u64) -> Option<P
 
 /// Does a red fix waiting in landing hold the rest of the landing queue? Only one of `waiting`
 /// that the pause counts as live (it fails nothing, asks the owner nothing, waits for no
-/// approval), that `frozen_out` does not hold back, while the pause is inside its cap (`cap_s` 0:
+/// approval), that `frozen_out` does not hold back, within the landing lane limit (`lane_max_s` 0:
 /// never). A red fix that cannot move never holds the queue.
 pub fn fix_holds_landing(
     w: &World,
     project: ProjectId,
-    cap_s: u64,
+    lane_max_s: u64,
     now: u64,
     waiting: &[TaskId],
     frozen_out: &dyn Fn(TaskId) -> bool,
 ) -> bool {
-    if pause_in(w, project, cap_s, now).is_none() {
+    if pause_in(w, project, lane_max_s, now).is_none() {
         return false;
     }
     waiting.iter().any(|id| {
@@ -361,7 +365,7 @@ pub fn alerts(d: &Daemon, w: &World, now: u64) -> Vec<(String, String, String)> 
                 format!("red-pause-lifted:{}", p.id),
                 "long_wait".to_string(),
                 format!(
-                    "{}: red-fix #{} is still not on the base after {} h; the red pause lifted and other tasks are admitted again (`red_pause_max_s`)",
+                    "{}: red-fix #{} is still not on the base after {} h. The red pause lifted and other tasks are admitted again (`red_pause_max_s`). Landing priority is controlled separately by `red_lane_max_s`.",
                     p.id,
                     pause.fix.0,
                     now.saturating_sub(pause.since) / 3_600_000

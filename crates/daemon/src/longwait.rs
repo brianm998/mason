@@ -17,12 +17,15 @@
 //!   was changed, what was being checked and the result.
 //!
 //! The lifetime is what the provider's usage fields say was written (`CacheTurn`), never a
-//! constant. Nothing here does I/O except the thread that runs the check and the clock it is
-//! given, so tests inject both.
+//! constant. The lifetime runs from the session's last model turn, whose time is kept in the
+//! task's folder so that a restarted daemon does not count it again from zero. Nothing here
+//! does I/O except that file, the thread that runs the check and the clock it is given, so
+//! tests inject them.
 
 use mason_adapter_api::contract::{CheckHandler, CheckRun, CheckScope};
 use mason_adapter_api::AgentEvent;
 use std::collections::HashMap;
+use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Condvar, Mutex, OnceLock};
 use std::time::Duration;
@@ -113,6 +116,8 @@ pub struct ResumeRecord {
     pub kind: &'static str,
     /// How long the agent had no model turn.
     pub gap_ms: u64,
+    /// The daemon restarted between the last model turn and the answer.
+    pub restart: bool,
     pub read: u64,
     pub write_5m: u64,
     pub write_1h: u64,
@@ -122,9 +127,14 @@ pub struct ResumeRecord {
 impl ResumeRecord {
     pub fn text(&self) -> String {
         format!(
-            "{} resume after {} s: read {} tokens, wrote {} (5 min {}, 1 h {}, other {})",
+            "{} resume after {} s{}: read {} tokens, wrote {} (5 min {}, 1 h {}, other {})",
             self.kind,
             self.gap_ms / 1000,
+            if self.restart {
+                " (daemon restarted in between)"
+            } else {
+                ""
+            },
             self.read,
             self.write_5m + self.write_1h + self.write_other,
             self.write_5m,
@@ -139,8 +149,44 @@ struct FactsInner {
     ttl_s: Option<u64>,
     context: u64,
     /// A wait ended: the next model turn is the resume it caused.
-    mark: Option<(&'static str, u64)>,
+    mark: Option<(&'static str, u64, bool)>,
     pending: Option<Arc<Pending>>,
+    /// Where the last turn is kept, and the clock that says when a turn happens.
+    keep: Option<(PathBuf, Arc<dyn Time>)>,
+    last_turn: Option<LastTurn>,
+}
+
+#[derive(Clone, Copy)]
+struct LastTurn {
+    /// Wall-clock time.
+    at_ms: u64,
+    /// Read back from the folder: a former daemon saw this turn.
+    kept: bool,
+}
+
+impl FactsInner {
+    /// The longest lifetime written this turn is the one the next turn can rely on.
+    fn wrote(&mut self, write_5m: u64, write_1h: u64) {
+        if write_1h > 0 {
+            self.ttl_s = Some(3600);
+        } else if write_5m > 0 {
+            self.ttl_s = Some(300);
+        }
+    }
+
+    /// A model turn happened now: keep when, for a daemon that takes over.
+    fn turned(&mut self) {
+        let Some((file, time)) = &self.keep else {
+            return;
+        };
+        let at_ms = time.wall_ms();
+        self.last_turn = Some(LastTurn { at_ms, kept: false });
+        let text = serde_json::json!({ "at_ms": at_ms, "ttl_s": self.ttl_s }).to_string();
+        let tmp = file.with_extension("tmp");
+        if std::fs::write(&tmp, text).is_ok() {
+            let _ = std::fs::rename(&tmp, file);
+        }
+    }
 }
 
 /// What the stream said of one session's cache, shared by the sink that reads the stream and
@@ -171,6 +217,33 @@ impl Facts {
         self.lock().context = tokens;
     }
 
+    /// Keep the last turn's time and the lifetime in `file`, reading back what a former
+    /// daemon left there. Only the first call of a process does anything.
+    pub fn keep_in(&self, file: PathBuf, time: Arc<dyn Time>) {
+        let mut g = self.lock();
+        if g.keep.is_some() {
+            return;
+        }
+        let kept = std::fs::read_to_string(&file)
+            .ok()
+            .and_then(|t| serde_json::from_str::<serde_json::Value>(&t).ok());
+        if let Some(v) = kept {
+            if let Some(at_ms) = v["at_ms"].as_u64() {
+                g.last_turn = Some(LastTurn { at_ms, kept: true });
+                g.ttl_s = g.ttl_s.or(v["ttl_s"].as_u64());
+            }
+        }
+        g.keep = Some((file, time));
+    }
+
+    /// How long ago the last model turn was at `wall_ms`, and whether a former daemon saw it.
+    /// A clock that went backwards counts as no time passed.
+    fn since_turn(&self, wall_ms: u64) -> Option<(u64, bool)> {
+        self.lock()
+            .last_turn
+            .map(|t| (wall_ms.saturating_sub(t.at_ms), t.kept))
+    }
+
     /// Take an event of the stream. A `CacheTurn` that follows a marked wait is the resume's
     /// cost, and is returned for recording.
     pub fn observe(&self, ev: &AgentEvent) -> Option<ResumeRecord> {
@@ -186,29 +259,30 @@ impl Facts {
                 write_1h,
                 write_other,
             } => {
-                // The longest lifetime written this turn is the one the next turn can rely on.
-                if *write_1h > 0 {
-                    g.ttl_s = Some(3600);
-                } else if *write_5m > 0 {
-                    g.ttl_s = Some(300);
-                }
-                let (kind, gap_ms) = g.mark.take()?;
+                g.wrote(*write_5m, *write_1h);
+                g.turned();
+                let (kind, gap_ms, restart) = g.mark.take()?;
                 Some(ResumeRecord {
                     kind,
                     gap_ms,
+                    restart,
                     read: *read,
                     write_5m: *write_5m,
                     write_1h: *write_1h,
                     write_other: *write_other,
                 })
             }
+            AgentEvent::ReplayedCacheTurn { write_5m, write_1h } => {
+                g.wrote(*write_5m, *write_1h);
+                None
+            }
             _ => None,
         }
     }
 
     /// The agent is about to be answered after `gap_ms` without a model turn.
-    pub fn mark_resume(&self, kind: &'static str, gap_ms: u64) {
-        self.lock().mark = Some((kind, gap_ms));
+    pub fn mark_resume(&self, kind: &'static str, gap_ms: u64, restart: bool) {
+        self.lock().mark = Some((kind, gap_ms, restart));
     }
 
     fn set_pending(&self, p: Arc<Pending>) {
@@ -305,6 +379,8 @@ impl Pending {
 /// The clock and the wait, injected so that no test sleeps.
 pub trait Time: Send + Sync {
     fn now_ms(&self) -> u64;
+    /// Milliseconds since the Unix epoch: the only time that means the same after a restart.
+    fn wall_ms(&self) -> u64;
     /// Wait for `p` for at most `limit`; true if it has finished.
     fn wait(&self, p: &Pending, limit: Duration) -> bool;
 }
@@ -321,6 +397,12 @@ impl Default for RealTime {
 impl Time for RealTime {
     fn now_ms(&self) -> u64 {
         self.0.elapsed().as_millis() as u64
+    }
+
+    fn wall_ms(&self) -> u64 {
+        std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .map_or(0, |d| d.as_millis() as u64)
     }
 
     fn wait(&self, p: &Pending, limit: Duration) -> bool {
@@ -420,6 +502,19 @@ impl<H: CheckHandler + 'static> LongWait<H> {
         }
     }
 
+    /// How long the agent has had no model turn, and whether the daemon restarted meanwhile.
+    /// With no kept turn, the time since this call began.
+    fn gap(&self, call_start: u64) -> (u64, bool) {
+        self.facts
+            .since_turn(self.time.wall_ms())
+            .unwrap_or_else(|| (self.time.now_ms().saturating_sub(call_start), false))
+    }
+
+    fn mark(&self, kind: &'static str, call_start: u64) {
+        let (gap, restart) = self.gap(call_start);
+        self.facts.mark_resume(kind, gap, restart);
+    }
+
     /// Wait for `p` for at most `limit`, looking for news of a failure on the way.
     fn wait_news(&self, p: &Pending, limit: Duration) -> Waited {
         let Some(e) = &self.early else {
@@ -455,8 +550,7 @@ impl<H: CheckHandler + 'static> LongWait<H> {
         if !self.slot.retake_within(self.policy.retake_budget) {
             return None;
         }
-        let gap = self.time.now_ms().saturating_sub(call_start);
-        self.facts.mark_resume("interim", gap);
+        self.mark("interim", call_start);
         self.interim.store(true, Ordering::SeqCst);
         Some(CheckRun::Running {
             summary: format!(
@@ -536,10 +630,10 @@ impl<H: CheckHandler + 'static> LongWait<H> {
 
     fn reply_of(&self, p: &Pending, call_start: u64) -> CheckRun {
         let r = p.take().unwrap_or(CheckRun::Unknown);
-        let gap = self.time.now_ms().saturating_sub(call_start);
         // A short wait is no resume worth a record.
+        let (gap, restart) = self.gap(call_start);
         if gap >= 60_000 {
-            self.facts.mark_resume("final", gap);
+            self.facts.mark_resume("final", gap, restart);
         }
         r
     }
@@ -558,15 +652,27 @@ impl<H: CheckHandler + 'static> CheckHandler for LongWait<H> {
             // The agent is awake and holds its slot; it waits again.
             self.slot.give_back();
         }
-        let Some(interval) = self.policy.interval(self.facts.ttl_s()) else {
-            // No lifetime reported: as before, the call returns when the check is done.
+        let ttl_s = self.facts.ttl_s();
+        let passed = self
+            .facts
+            .since_turn(self.time.wall_ms())
+            .map_or(Duration::ZERO, |(ms, _)| Duration::from_millis(ms));
+        // What is left of the interval since the last turn. A lifetime that has already
+        // lapsed has nothing to renew.
+        let first = self
+            .policy
+            .interval(ttl_s)
+            .filter(|_| passed < Duration::from_secs(ttl_s.unwrap_or(0)))
+            .map(|i| i.saturating_sub(passed));
+        let Some(first) = first else {
+            // No lifetime to renew: the call returns when the check is done.
             return match self.wait_done(&p, call_start) {
                 Ok(()) => self.reply_of(&p, call_start),
                 Err(r) => r,
             };
         };
         loop {
-            match self.wait_news(&p, interval) {
+            match self.wait_news(&p, first) {
                 Waited::Done => return self.reply_of(&p, call_start),
                 Waited::News(n) => {
                     if let Some(r) = self.news_reply(&n, call_start) {
@@ -579,17 +685,16 @@ impl<H: CheckHandler + 'static> CheckHandler for LongWait<H> {
         let now = self.time.now_ms();
         let elapsed = Duration::from_millis(now.saturating_sub(p.started_ms));
         let ttl = self.facts.ttl_s().unwrap_or(0);
-        let gap = now.saturating_sub(call_start);
         match self.policy.plan(ttl, self.facts.context(), elapsed, None) {
             Plan::Fresh => {
                 self.facts.set_pending(p);
-                self.facts.mark_resume("fresh", gap);
+                self.mark("fresh", call_start);
                 self.interim.store(true, Ordering::SeqCst);
                 CheckRun::Long { id: "fresh".into() }
             }
             Plan::Interim => {
                 if self.slot.retake_within(self.policy.retake_budget) {
-                    self.facts.mark_resume("interim", gap);
+                    self.mark("interim", call_start);
                     self.interim.store(true, Ordering::SeqCst);
                     CheckRun::Running {
                         summary: format!(
@@ -618,11 +723,11 @@ impl<H: CheckHandler + 'static> CheckHandler for LongWait<H> {
 }
 
 /// Keep one resume's cost: in the task's folder, and on the task page as a history line.
-pub fn record_resume(dir: &std::path::Path, run: u64, rec: &ResumeRecord) {
+pub fn record_resume(dir: &Path, run: u64, rec: &ResumeRecord) {
     use std::io::Write;
     let line = format!(
-        "{{\"run\":{run},\"kind\":\"{}\",\"gap_ms\":{},\"read\":{},\"write_5m\":{},\"write_1h\":{},\"write_other\":{}}}\n",
-        rec.kind, rec.gap_ms, rec.read, rec.write_5m, rec.write_1h, rec.write_other
+        "{{\"run\":{run},\"kind\":\"{}\",\"gap_ms\":{},\"restart\":{},\"read\":{},\"write_5m\":{},\"write_1h\":{},\"write_other\":{}}}\n",
+        rec.kind, rec.gap_ms, rec.restart, rec.read, rec.write_5m, rec.write_1h, rec.write_other
     );
     if let Ok(mut f) = std::fs::OpenOptions::new()
         .create(true)
@@ -674,6 +779,9 @@ mod tests {
         fn now_ms(&self) -> u64 {
             self.now.load(Ordering::SeqCst)
         }
+        fn wall_ms(&self) -> u64 {
+            WALL + self.now.load(Ordering::SeqCst)
+        }
         fn wait(&self, p: &Pending, limit: Duration) -> bool {
             let real = if self.open.load(Ordering::SeqCst) {
                 Duration::from_secs(60)
@@ -690,6 +798,9 @@ mod tests {
             false
         }
     }
+
+    /// The fake wall clock's start.
+    const WALL: u64 = 1_800_000_000_000;
 
     /// A check held by a gate; counts its runs.
     struct Gated {
@@ -877,7 +988,7 @@ mod tests {
         };
         assert_eq!(f.observe(&turn(0, 50_000)), None);
         assert_eq!(f.ttl_s(), Some(3600));
-        f.mark_resume("interim", 3_400_000);
+        f.mark_resume("interim", 3_400_000, false);
         let rec = f.observe(&turn(50_000, 100)).expect("the resume");
         assert_eq!((rec.kind, rec.read, rec.write_1h), ("interim", 50_000, 100));
         assert_eq!(f.observe(&turn(50_100, 10)), None);
@@ -891,6 +1002,89 @@ mod tests {
         };
         f.observe(&five);
         assert_eq!(f.ttl_s(), Some(300));
+    }
+
+    const TURN: AgentEvent = AgentEvent::CacheTurn {
+        read: 50_000,
+        write_5m: 0,
+        write_1h: 100,
+        write_other: 0,
+    };
+
+    /// A new daemon's rig: the folder holds a turn a former one saw `ago_s` seconds ago.
+    fn restarted(tag: &str, ago_s: Option<u64>) -> (Rig, std::path::PathBuf) {
+        let file = std::env::temp_dir().join(format!("longwait-{}-{tag}.json", std::process::id()));
+        let _ = std::fs::remove_file(&file);
+        if let Some(ago) = ago_s {
+            let at = WALL - ago * 1000;
+            std::fs::write(&file, format!("{{\"at_ms\":{at},\"ttl_s\":3600}}")).unwrap();
+        }
+        let r = rig(None, 200_000);
+        r.facts.keep_in(file.clone(), r.time.clone());
+        (r, file)
+    }
+
+    #[test]
+    fn a_call_after_a_restart_waits_only_what_is_left_since_the_last_turn() {
+        let (r, file) = restarted("left", Some(40 * 60));
+        assert_eq!(text_of(&r.lw.run("tests")), "running");
+        assert_eq!(r.time.now_ms(), 18 * 60_000);
+        let rec = r.facts.observe(&TURN).expect("the resume");
+        assert_eq!((rec.gap_ms, rec.restart), (58 * 60_000, true));
+        assert!(rec.text().contains("restarted"));
+        let _ = std::fs::remove_file(file);
+    }
+
+    #[test]
+    fn little_left_of_the_interval_is_answered_at_once() {
+        let (r, file) = restarted("little", Some(59 * 60));
+        assert_eq!(text_of(&r.lw.run("tests")), "running");
+        assert_eq!(r.time.now_ms(), 0);
+        assert_eq!(r.slots.retaken.load(Ordering::SeqCst), 1);
+        let _ = std::fs::remove_file(file);
+    }
+
+    #[test]
+    fn a_lapsed_lifetime_is_not_renewed() {
+        let (r, file) = restarted("lapsed", Some(3600));
+        std::thread::scope(|s| {
+            let h = s.spawn(|| r.lw.run("tests"));
+            r.release();
+            assert!(matches!(h.join().unwrap(), CheckRun::Done { .. }));
+        });
+        assert_eq!(r.slots.retaken.load(Ordering::SeqCst), 0);
+        let _ = std::fs::remove_file(file);
+    }
+
+    #[test]
+    fn with_no_kept_turn_the_whole_interval_is_waited() {
+        let (r, file) = restarted("none", None);
+        r.facts.set_ttl_s(Some(3600));
+        assert_eq!(text_of(&r.lw.run("tests")), "running");
+        assert_eq!(r.time.now_ms(), 58 * 60_000);
+        let _ = std::fs::remove_file(file);
+    }
+
+    #[test]
+    fn the_turn_is_read_back_by_new_facts_and_replayed_events_do_not_move_it() {
+        let (r, file) = restarted("kept", None);
+        r.time.now.store(5_000, Ordering::SeqCst);
+        r.facts.observe(&TURN);
+        r.time.now.store(65_000, Ordering::SeqCst);
+        let fresh = Facts::default();
+        fresh.keep_in(file.clone(), r.time.clone());
+        assert_eq!(fresh.ttl_s(), Some(3600));
+        fresh.observe(&AgentEvent::ReplayedCacheTurn {
+            write_5m: 0,
+            write_1h: 10,
+        });
+        assert_eq!(fresh.since_turn(r.time.wall_ms()), Some((60_000, true)));
+        // A wall clock that went backwards: no time passed.
+        assert_eq!(fresh.since_turn(WALL), Some((0, true)));
+        let again = Facts::default();
+        again.keep_in(file.clone(), r.time.clone());
+        assert_eq!(again.since_turn(r.time.wall_ms()), Some((60_000, true)));
+        let _ = std::fs::remove_file(file);
     }
 
     /// A check that reports a failure at once and then blocks on a marker file (#1610). Run 2,
