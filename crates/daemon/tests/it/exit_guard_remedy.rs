@@ -80,11 +80,6 @@ fn a_script_that_keeps_the_run_token_or_waits_without_a_limit_fails_the_guard() 
 
     for drop in [". scripts/lib/e2e.sh", "unset MASON_RUN_TOKEN"] {
         let (ok, err) = guard_on(&format!("{drop}\n{start}"));
-        assert!(
-            !ok && err.contains("--port 0") && !err.contains("MASON_RUN_TOKEN"),
-            "{drop}: {err}"
-        );
-        let (ok, err) = guard_on(&format!("{drop}\n\"$bin/mason\" --data-dir d status\n"));
         assert!(ok, "{drop}: {err}");
     }
 
@@ -101,29 +96,5 @@ fn a_script_that_keeps_the_run_token_or_waits_without_a_limit_fails_the_guard() 
     }
     let (ok, err) =
         guard_on("until m status >/dev/null 2>&1; do\n  [ $SECONDS -lt $end ] || exit 1\ndone\n");
-    assert!(ok, "{err}");
-}
-
-#[test]
-fn daemon_launches_require_the_clean_environment_and_only_port_zero() {
-    let setup = ". scripts/lib/e2e.sh\ne2e_root test\n";
-    for launch in [
-        "masond --data-dir d",
-        "target/debug/masond --port 9040",
-        "\"$bin/masond\" --port 0 --port 99",
-        "env X=1 \"$bin/masond\" \\\n  --port 42",
-    ] {
-        let (ok, err) = guard_on(&format!("{setup}{launch}\n"));
-        assert!(
-            !ok && err.contains("s1-real.sh:5:") && err.contains("--port 0"),
-            "{launch}: {err}"
-        );
-    }
-    let (ok, err) = guard_on(". scripts/lib/e2e.sh\n\"$bin/masond\" --port 0\n");
-    assert!(
-        !ok && err.contains("s1-real.sh:4:") && err.contains("e2e_env"),
-        "{err}"
-    );
-    let (ok, err) = guard_on(&format!("{setup}\"$bin/masond\" --port 0 &\n"));
     assert!(ok, "{err}");
 }

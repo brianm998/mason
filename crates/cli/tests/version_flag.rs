@@ -2,13 +2,9 @@
 
 //! `mason --version` prints `mason <version> (<commit>)`; `--help` still opens as before.
 
-#[path = "../../daemon/tests/support/clean.rs"]
-mod clean;
-
 #[test]
 fn mason_version_has_the_agreed_shape() {
-    let dir = clean::root();
-    let o = clean::command(dir.path(), env!("CARGO_BIN_EXE_mason"))
+    let o = std::process::Command::new(env!("CARGO_BIN_EXE_mason"))
         .arg("--version")
         .output()
         .unwrap();

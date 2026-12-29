@@ -9,7 +9,6 @@ trap 'rm -rf "$root"' EXIT
 # The same build as the other end-to-end scripts, so it is not made again beside them (#3798);
 # s00 builds the workspace without features.
 . scripts/lib/e2e.sh
-e2e_env "$root"
 e2e_build --features mason-daemon/test-config --workspace --bins
 bin=$PWD/target/debug
 d=$root/d; c=$root/c; mkdir -p "$c" "$d"

@@ -32,7 +32,7 @@ cd "$here"
 . scripts/lib/e2e.sh
 unset MASON_DATA_DIR
 # Step host socket paths are short only under /tmp.
-e2e_root e2e-installed tool:minisign
+TMPDIR=/tmp e2e_root e2e-installed
 land_wait=${E2E_LAND_WAIT_S:-600}
 update_wait=${E2E_UPDATE_WAIT_S:-900}
 W=""; CLI=""; tasks=""

@@ -10,7 +10,6 @@ set -euo pipefail
 . "$(dirname "${BASH_SOURCE[0]}")/../lib/e2e.sh"
 cd "$(git rev-parse --show-toplevel)"
 root=$(mktemp -d /tmp/mason-s155.XXXXXX); daemon=""; holds=""
-e2e_env "$root"
 cleanup() {
   exec 3>&-
   for p in $holds; do kill -9 "$p" 2>/dev/null || true; done
