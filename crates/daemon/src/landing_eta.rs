@@ -292,9 +292,12 @@ pub fn queue_texts(
     now: u64,
 ) -> Vec<String> {
     queue_times(d, project, kinds, running_ms, now)
-        .map(|times| times.into_iter()
-            .map(|(at, f)| format!("lands ~{} ({})", clock(at), f.source_text()))
-            .collect())
+        .map(|times| {
+            times
+                .into_iter()
+                .map(|(at, f)| format!("lands ~{} ({})", clock(at), f.source_text()))
+                .collect()
+        })
         .unwrap_or_else(|| vec![String::new(); kinds.len()])
 }
 
@@ -306,9 +309,16 @@ pub(crate) fn queue_times(
     running_ms: &[u64],
     now: u64,
 ) -> Option<Vec<(u64, eta::Forecast)>> {
-    let fs: Vec<_> = forecasts(d, project, kinds).into_iter().collect::<Option<_>>()?;
+    let fs: Vec<_> = forecasts(d, project, kinds)
+        .into_iter()
+        .collect::<Option<_>>()?;
     let ahead = running_ms.iter().max().map(|m| now.saturating_add(*m));
-    Some(eta::queued_lands_each(now, ahead, &fs).into_iter().zip(fs).collect())
+    Some(
+        eta::queued_lands_each(now, ahead, &fs)
+            .into_iter()
+            .zip(fs)
+            .collect(),
+    )
 }
 
 /// How far off the recent first estimates were, in words; `None` with no landed batch that
