@@ -397,3 +397,186 @@ echo "ok 1 - integration"
         "{notes:?}"
     );
 }
+
+/// Blocks on every tree with `x/one.txt`; with `once` in the marker's name, only the first time.
+/// The marker says that it has blocked.
+fn cut_off(marker: &std::path::Path) -> String {
+    format!(
+        r#"#!/bin/sh
+if [ -e x/one.txt ]; then
+  case "{m}" in
+    *once) if [ ! -e "{m}" ]; then touch "{m}"; exec sleep 600; fi ;;
+    *) touch "{m}"; exec sleep 600 ;;
+  esac
+fi
+echo "1..1"
+echo "ok 1 - integration"
+"#,
+        m = marker.display()
+    )
+}
+
+/// Red on every tree, the base's too.
+const RED_ON_BASE: &str = "#!/bin/sh\necho 1..1\necho 'not ok 1 - base_broken'\nexit 1\n";
+
+const GREEN: &str = "#!/bin/sh\necho 1..1\necho 'ok 1 - other'\n";
+
+/// Two batch suites, `integration` (`checks.sh`) and `other` (`other.sh`), and a lint that is
+/// red naming `bad` wherever that file is.
+fn two_suite_world(checks: &str, other: &str, limit: &str) -> W {
+    let s = Scratch::new("true", json!({"steps": {}}));
+    s.write_project("scratch", "true", "");
+    let definition = format!(
+        r#"schema = 1
+start = "develop"
+
+[step.develop]
+type = "agent"
+category = "developing"
+next = "land"
+
+[step.land]
+type = "landing"
+category = "landing"
+on_red = "develop"
+max_rounds = 3
+
+[suite.integration]
+command = "sh checks.sh"
+rerun = "sh checks.sh {{tests}}"
+parser = "tap"
+min_tests = 1
+level = "unit"
+timeout = "{limit}"
+
+[suite.other]
+command = "sh other.sh"
+rerun = "sh other.sh {{tests}}"
+parser = "tap"
+min_tests = 1
+level = "unit"
+
+[suite.lint]
+command = "sh lint.sh"
+parser = "tap"
+min_tests = 1
+level = "unit"
+"#
+    );
+    let landing = "window = \"5s\"\nmax_size = 2\n\
+        [[tier]]\nname = \"batch\"\nsuites = [\"integration\", \"other\"]\n\
+        [[tier]]\nname = \"lint\"\nsuites = [\"lint\"]\n";
+    let lint = "echo 1..1\nif [ -e bad ]; then echo 'bad: lint error'; echo 'not ok 1 - lint'; exit 1; fi\necho 'ok 1 - lint'\n";
+    s.push_files(
+        &[
+            (".mason/mason.toml", &definition),
+            (".mason/landing.toml", landing),
+            ("checks.sh", checks),
+            ("other.sh", other),
+            ("lint.sh", lint),
+            ("shared.txt", "base\n"),
+        ],
+        "project setup",
+    );
+    sh(&s.repo, &["fetch", "-q", "origin"]);
+    let d = s.start_with(|c| {
+        c.env_retry = Duration::from_millis(200);
+        c.landing_window_always = true;
+    });
+    mason_daemon::attention::pause(&d, "", "claims", "test", 3600).unwrap();
+    W { s, d }
+}
+
+/// The batch goes red on lint first, which starts the cause cap's clock and sends `bad` back.
+/// While the lone member's suite hangs in the next round, the clock passes the cap.
+fn past_the_cap_after_a_lint_red(marker: &std::path::Path, other: &str) -> (W, TaskId, TaskId) {
+    let w = two_suite_world(&cut_off(marker), other, "15s");
+    let bad = w.task("bad", &[("bad", "1")]);
+    let one = w.task("one", &[("x/one.txt", "1")]);
+    wait_for("the next round's suite to hang", 240, || marker.exists());
+    w.d.landing().advance_cause_clock(Duration::from_secs(3600));
+    (w, bad, one)
+}
+
+/// The lint red's author goes back once the round after it has not shown the same error.
+fn the_lint_author_goes_back(w: &W, bad: TaskId) {
+    wait_for("the lint red's author to go back", 120, || {
+        w.sent_back(bad).is_some()
+    });
+}
+
+fn lands_and_is_not_sent_back(w: &W, t: TaskId) {
+    wait_for("the member to land or go back", 240, || {
+        w.landed(t) || w.sent_back(t).is_some()
+    });
+    assert!(w.sent_back(t).is_none(), "{:?}", w.sent_back(t));
+}
+
+fn is_held_and_not_sent_back(w: &W, t: TaskId) {
+    wait_for("the member to be held or sent back", 240, || {
+        held_by_mason(w, t) || w.sent_back(t).is_some()
+    });
+    assert!(w.sent_back(t).is_none(), "{:?}", w.sent_back(t));
+    assert!(!w.landed(t));
+}
+
+/// Batch #2769: the cap, run out since an earlier red, does not undo a green rerun.
+#[test]
+fn a_green_rerun_of_a_cut_off_suite_lands_the_member_past_the_cause_cap() {
+    let dir = tempfile::tempdir().unwrap();
+    let (w, bad, one) = past_the_cap_after_a_lint_red(&dir.path().join("once"), GREEN);
+    lands_and_is_not_sent_back(&w, one);
+    the_lint_author_goes_back(&w, bad);
+}
+
+#[test]
+fn a_cut_off_suite_beside_one_red_on_the_base_lands_after_a_green_rerun() {
+    let dir = tempfile::tempdir().unwrap();
+    let (w, bad, one) = past_the_cap_after_a_lint_red(&dir.path().join("once"), RED_ON_BASE);
+    lands_and_is_not_sent_back(&w, one);
+    the_lint_author_goes_back(&w, bad);
+}
+
+#[test]
+fn past_the_cause_cap_a_member_with_only_cut_off_runs_is_held_not_charged() {
+    let dir = tempfile::tempdir().unwrap();
+    let (w, bad, one) = past_the_cap_after_a_lint_red(&dir.path().join("always"), GREEN);
+    is_held_and_not_sent_back(&w, one);
+    the_lint_author_goes_back(&w, bad);
+}
+
+/// The failing test passes on the rerun; what is left is the cut-off suite alone.
+#[test]
+fn a_failure_gone_on_the_rerun_leaves_a_cut_off_suite_that_blames_nobody() {
+    let dir = tempfile::tempdir().unwrap();
+    let runs = dir.path().join("runs");
+    // Red through the whole first whole run and its reruns by name, green from the next.
+    let other = format!(
+        r#"#!/bin/sh
+if [ -e x/one.txt ]; then
+  if [ -z "$1" ]; then echo x >>"{r}"; fi
+  if [ "$(grep -c x "{r}")" -le 1 ]; then echo 1..1; echo 'not ok 1 - red_once'; exit 1; fi
+fi
+echo 1..1
+echo 'ok 1 - red_once'
+"#,
+        r = runs.display()
+    );
+    let w = two_suite_world(&cut_off(&dir.path().join("always")), &other, "4s");
+    w.task("bad", &[("bad", "1")]);
+    let one = w.task("one", &[("x/one.txt", "1")]);
+    is_held_and_not_sent_back(&w, one);
+}
+
+#[test]
+fn a_failing_test_beside_a_cut_off_suite_still_sends_the_member_back() {
+    let dir = tempfile::tempdir().unwrap();
+    let other = "#!/bin/sh\necho 1..1\nif [ -e x/one.txt ]; then echo 'not ok 1 - broken'; exit 1; fi\necho 'ok 1 - broken'\n";
+    let w = two_suite_world(&cut_off(&dir.path().join("always")), other, "4s");
+    w.task("bad", &[("bad", "1")]);
+    let one = w.task("one", &[("x/one.txt", "1")]);
+    wait_for("the member to be held or sent back", 240, || {
+        held_by_mason(&w, one) || w.sent_back(one).is_some()
+    });
+    assert!(w.sent_back(one).is_some() && !w.landed(one));
+}

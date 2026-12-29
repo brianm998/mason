@@ -11383,7 +11383,13 @@ impl Runner {
                                         &format!("b{batch_id}-r{rounds}x"),
                                     );
                                     self.hunt.resume(d);
-                                    capped!('outer);
+                                    // Land now still ends it here. The cap is not asked: a run
+                                    // that was only cut off shows no failure to search for, and
+                                    // a green rerun ends the reason to search (decision 4168).
+                                    if self.hunt_land_now() && self.link.abandoned().is_none() {
+                                        hunted_out = true;
+                                        break 'red;
+                                    }
                                     red_tests::record(
                                         &d.store,
                                         batch_id,
@@ -11394,6 +11400,8 @@ impl Runner {
                                         break 'outer Err(e);
                                     }
                                     if r2.green {
+                                        // What is promoted next is not stopped at the cap.
+                                        self.hunt.pause();
                                         note = format!(
                                             "{} {TIMED_OUT_ONCE} and was green on a rerun",
                                             again.join(", ")
@@ -11411,6 +11419,8 @@ impl Runner {
                                         vr.failed = r2.failed;
                                         vr.failing = r2.failing;
                                         vr.unfinished = r2.unfinished;
+                                        vr.timed_out = r2.timed_out;
+                                        vr.cut_logs = r2.cut_logs;
                                         vr.notes = r2.notes;
                                         timeout_only = false;
                                         self.hunt.start(d);
@@ -11807,7 +11817,21 @@ impl Runner {
                                         &format!("b{batch_id}-r{rounds}"),
                                         &run_key,
                                     );
-                                    capped!('outer);
+                                    // A cut-off suite stood beside others that the rerun saw
+                                    // pass: what is left is only cut off, and is treated as such
+                                    // a round, not searched or capped (decision 4168).
+                                    let cut_left = r2.only_unfinished()
+                                        && vr
+                                            .failed
+                                            .iter()
+                                            .any(|s| vr.unfinished_without_failure(s))
+                                        && vr.failed.iter().all(|s| {
+                                            vr.unfinished_without_failure(s)
+                                                || r2.passed.contains_key(s)
+                                        });
+                                    if !cut_left {
+                                        capped!('outer);
+                                    }
                                     red_tests::record(
                                         &d.store,
                                         batch_id,
@@ -11816,6 +11840,18 @@ impl Runner {
                                     );
                                     if let Some(e) = self.take_service_error() {
                                         break 'outer Err(e);
+                                    }
+                                    if cut_left {
+                                        vr.failed = r2.failed;
+                                        vr.failing = r2.failing;
+                                        vr.unfinished = r2.unfinished;
+                                        vr.timed_out = r2.timed_out;
+                                        vr.cut_logs = r2.cut_logs;
+                                        vr.notes = r2.notes;
+                                        timeout_only = true;
+                                        self.hunt.hold(d);
+                                        ladder.push_front(Some(Rung::RerunFailed));
+                                        continue;
                                     }
                                     if r2.green {
                                         note = confirmed;
