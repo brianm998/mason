@@ -221,21 +221,26 @@ pub struct Scratch {
 /// suites. A per-binary limit let N binaries run 8*N daemons and hang the Mac. A test
 /// waits for a slot before its world exists, so the wait never counts against its
 /// deadlines. A test that already holds a world does not wait for its next one
-/// ([`slots::claim`]). `MASON_TEST_WORLDS` overrides the number.
+/// ([`slots::claim`]). `MASON_TEST_WORLDS` lowers the number for one run; a higher one opens no
+/// more slots than the machine's.
 ///
 /// The number is a node's ([`mason_daemon::node_run::node_test_worlds`]): two thirds of the
 /// cores, from 2 to 16. It was a quarter of the cores, at most 8, set on an 18-core Mac: on the
 /// 36-core coordinator the suites queued for those 8 while three quarters of the CPU was idle
 /// (2026-12-27).
 pub fn world_limit() -> usize {
-    std::env::var("MASON_TEST_WORLDS")
+    let asked = std::env::var("MASON_TEST_WORLDS")
         .ok()
-        .and_then(|v| v.parse().ok())
+        .and_then(|v| v.parse().ok());
+    asked
         .filter(|n| *n > 0)
-        .unwrap_or_else(|| {
-            let cpus = std::thread::available_parallelism().map_or(4, |n| n.get());
-            mason_daemon::node_run::node_test_worlds(cpus)
-        })
+        .unwrap_or(usize::MAX)
+        .min(machine_worlds())
+}
+
+fn machine_worlds() -> usize {
+    let cpus = std::thread::available_parallelism().map_or(4, |n| n.get());
+    mason_daemon::node_run::node_test_worlds(cpus)
 }
 
 /// The margin a test waits for a world slot beyond the longest a holder may hold one
@@ -260,7 +265,8 @@ impl Slot {
         // Outlast the watchdog: a hung holder is killed after `slots::max_hold()`, and its
         // waiters must still be waiting then.
         let patience = slots::patience(WORLD_PATIENCE, slots::max_hold());
-        let claim = slots::claim(&slots::shared_dir(), world_limit(), patience);
+        slots::identify_from_env(world_limit());
+        let claim = slots::claim(&slots::shared_dir(), machine_worlds(), patience);
         // The wait counts in libtest's `--report-time`; say how long it was so the parser can
         // take it off (#778). The thread's name is the test's name.
         let ms = t.elapsed().as_millis();

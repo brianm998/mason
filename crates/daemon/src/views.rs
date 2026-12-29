@@ -3260,21 +3260,25 @@ impl<'a> Ctx<'a> {
                     allowed_actions: vec!["land_now".into()],
                     position,
                     why: with_update_hold(
-                        queued_why_apart(
-                            crate::landing_stuck::with_batch_ahead(
-                                queued_why(
-                                    frozen,
-                                    false,
-                                    holding.len(),
-                                    cfg.as_ref().map(|c| (c.parallel, c.window.as_secs())),
-                                ),
-                                holding.last().and_then(|b| self.ahead_why(b)),
-                            ),
-                            frozen.is_some(),
-                            position,
-                            &waits,
-                            id.0,
-                        ),
+                        crate::entry_check::queue_status(self.d, *pid, id)
+                            .map(String::from)
+                            .unwrap_or_else(|| {
+                                queued_why_apart(
+                                    crate::landing_stuck::with_batch_ahead(
+                                        queued_why(
+                                            frozen,
+                                            false,
+                                            holding.len(),
+                                            cfg.as_ref().map(|c| (c.parallel, c.window.as_secs())),
+                                        ),
+                                        holding.last().and_then(|b| self.ahead_why(b)),
+                                    ),
+                                    frozen.is_some(),
+                                    position,
+                                    &waits,
+                                    id.0,
+                                )
+                            }),
                         self.d.landing().holds_batch_work(*pid),
                     ),
                     row: Some(self.card_row(t)),

@@ -11,7 +11,7 @@ struct LandingCardKey: Equatable {
 
     init(_ card: Mason_V1_ProjectLanding) {
         var ids: [String] = []
-        for b in card.batches where b.running {
+        for b in LandingCards.runningBatches(card.batches) {
             ids.append("b:\(b.id)")
             let split = LandingCards.splitBranches(b)
             if split.isEmpty {

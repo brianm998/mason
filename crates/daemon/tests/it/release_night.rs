@@ -25,7 +25,7 @@ pub(crate) fn window(mode: Mode) -> impl Fn(&mut DaemonConfig) {
 }
 
 /// A rig with one ticket landed, so there is something to build.
-fn rig(mode: Mode) -> T {
+pub(crate) fn rig(mode: Mode) -> T {
     let t = rig_with(NIGHT, &["night"], &window(mode));
     ticket(&t, 1);
     t

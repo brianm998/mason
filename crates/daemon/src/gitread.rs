@@ -6,6 +6,10 @@
 //! module apply. Nothing here can change a ref or the tree; the answer is cut at a fixed size
 //! and fenced as data.
 
+use mason_adapter_api::contract::{
+    GIT_READ_FORMS, GIT_READ_MAX_CONTEXT as MAX_CONTEXT, GIT_READ_MAX_PATHS as MAX_PATHS,
+    GIT_READ_MAX_PATTERNS as MAX_PATTERNS,
+};
 use mason_landing::git;
 use std::path::Path;
 
@@ -42,20 +46,6 @@ fn safe_path(p: &str) -> Result<&str, String> {
         Ok(p)
     }
 }
-
-const FORMS: &str = "git_read forms: `show <rev>:<path>`, \
-`log [-n N | -N] [--oneline] [--format=<fixed>] [<rev>] [-- <path>...]`, \
-`diff <rev>..<rev> [--stat] [-- <path>...]`, `blame <rev> -- <path>`, \
-`grep [-i] [-w] [-l] [-e <pattern> | <pattern>] <rev> [-- <path>...]`";
-
-const SHOW_FORM: &str = "show <rev>:<path>";
-const LOG_FORM: &str = "log [-n N | -N] [--oneline] [--format=<fixed>] [<rev>] [-- <path>...]";
-const DIFF_FORM: &str = "diff <rev>..<rev> [--stat] [-- <path>...]";
-const BLAME_FORM: &str = "blame <rev> -- <path>";
-const GREP_FORM: &str = "grep [-i] [-w] [-l] [-e <pattern> | <pattern>] <rev> [-- <path>...]";
-
-/// The most paths one call holds.
-const MAX_PATHS: usize = 10;
 
 /// The `--format=` values `log` accepts.
 const LOG_FORMATS: &[&str] = &[
@@ -132,6 +122,20 @@ fn split_shell(s: &str) -> Result<Vec<String>, String> {
     Ok(out)
 }
 
+/// The two sides of `<rev>..<rev>`, each checked; three dots are refused.
+fn safe_range(r: &str) -> Option<Result<String, String>> {
+    let (a, b) = r.split_once("..")?;
+    if b.starts_with('.') {
+        return None;
+    }
+    Some(safe_rev(a).and_then(|a| Ok(format!("{a}..{}", safe_rev(b)?))))
+}
+
+/// Every refusal that names no single subcommand.
+fn forms() -> String {
+    format!("git_read forms: `{}`", GIT_READ_FORMS.join("`, `"))
+}
+
 /// Push `--` and the checked paths, if there are any.
 fn push_paths(out: &mut Vec<String>, paths: &[String]) -> Result<(), String> {
     if paths.len() > MAX_PATHS {
@@ -150,24 +154,23 @@ fn push_paths(out: &mut Vec<String>, paths: &[String]) -> Result<(), String> {
 pub fn parse(command: &str) -> Result<Vec<String>, String> {
     let t = match split_shell(command) {
         Ok(t) => t,
-        Err(e) => return Err(format!("{e}. {FORMS}")),
+        Err(e) => return Err(format!("{e}. {}", forms())),
     };
     let Some((sub, rest)) = t.split_first() else {
-        return Err(FORMS.into());
+        return Err(forms());
     };
     let sub = sub.as_str();
-    let form = match sub {
-        "show" => SHOW_FORM,
-        "log" => LOG_FORM,
-        "diff" => DIFF_FORM,
-        "blame" => BLAME_FORM,
-        "grep" => GREP_FORM,
-        other => {
-            return Err(format!(
-                "`{other}` is refused: git_read only reads. {FORMS}"
-            ));
-        }
-    };
+    let accepted: Vec<&str> = GIT_READ_FORMS
+        .into_iter()
+        .filter(|f| f.split_whitespace().next() == Some(sub))
+        .collect();
+    if accepted.is_empty() {
+        return Err(format!(
+            "`{sub}` is refused: git_read only reads. {}",
+            forms()
+        ));
+    }
+    let form = accepted.join("` or `");
     let bad = |why: &str| -> String { format!("{sub}: {why}. Accepted form: `{form}`") };
     let mut out: Vec<String> = vec![sub.into()];
     // Split at the first `--`: before it flags and words, after it paths.
@@ -177,16 +180,39 @@ pub fn parse(command: &str) -> Result<Vec<String>, String> {
     };
     match sub {
         "show" => {
-            let [spec] = rest else {
-                return Err(bad("wrong arguments"));
+            out.extend(["--no-color", "--no-ext-diff", "--no-textconv"].map(String::from));
+            let mut spec: Option<&str> = None;
+            let mut stat = false;
+            for a in head {
+                if a == "--stat" {
+                    stat = true;
+                } else if a.starts_with('-') || spec.is_some() {
+                    return Err(bad("unexpected arguments"));
+                } else {
+                    spec = Some(a);
+                }
+            }
+            let Some(spec) = spec else {
+                return Err(bad("takes a revision"));
             };
-            let Some((rev, path)) = spec.split_once(':') else {
-                return Err(bad("takes <rev>:<path>"));
-            };
-            out.push(format!("{}:{}", safe_rev(rev)?, safe_path(path)?));
+            if let Some((rev, path)) = spec.split_once(':') {
+                if stat || !paths.is_empty() {
+                    return Err(bad("<rev>:<path> takes nothing else"));
+                }
+                let rev = safe_rev(rev).map_err(|e| bad(&e))?;
+                let path = safe_path(path).map_err(|e| bad(&e))?;
+                out.push(format!("{rev}:{path}"));
+            } else {
+                if stat {
+                    out.push("--stat".into());
+                }
+                out.push(safe_rev(spec).map_err(|e| bad(&e))?.into());
+                push_paths(&mut out, paths).map_err(|e| bad(&e))?;
+            }
         }
         "log" => {
-            out.push("--no-color".into());
+            out.extend(["--no-color", "--no-ext-diff", "--no-textconv"].map(String::from));
+            let mut flags: Vec<String> = Vec::new();
             let mut n: Option<u32> = None;
             let mut fmt: Option<String> = None;
             let mut rev: Option<&str> = None;
@@ -224,6 +250,20 @@ pub fn parse(command: &str) -> Result<Vec<String>, String> {
                         )));
                     }
                     fmt = Some(a.to_string());
+                } else if matches!(a, "--merges" | "--no-merges" | "--stat") {
+                    flags.push(a.into());
+                } else if let Some(text) = a.strip_prefix("-S") {
+                    let text = if text.is_empty() {
+                        i += 1;
+                        head.get(i).map_or("", String::as_str)
+                    } else {
+                        text
+                    };
+                    if text.is_empty() {
+                        return Err(bad("-S takes a text"));
+                    }
+                    // Joined, so the text is never read as a flag of its own.
+                    flags.push(format!("-S{text}"));
                 } else if a.starts_with('-') {
                     return Err(bad(&format!("`{a}` is not accepted")));
                 } else if rev.is_none() {
@@ -235,8 +275,14 @@ pub fn parse(command: &str) -> Result<Vec<String>, String> {
             }
             out.push(format!("-n{}", n.unwrap_or(50)));
             out.extend(fmt);
+            out.extend(flags);
             if let Some(r) = rev {
-                out.push(safe_rev(r)?.into());
+                if r.contains("..") {
+                    let range = safe_range(r).ok_or_else(|| bad("takes <rev>..<rev>"))?;
+                    out.push(range.map_err(|e| bad(&e))?);
+                } else {
+                    out.push(safe_rev(r).map_err(|e| bad(&e))?.into());
+                }
             }
             push_paths(&mut out, paths).map_err(|e| bad(&e))?;
         }
@@ -252,68 +298,101 @@ pub fn parse(command: &str) -> Result<Vec<String>, String> {
                     range = Some(a);
                 }
             }
-            let Some((a, b)) = range.and_then(|r| r.split_once("..")) else {
+            let Some(range) = range.and_then(safe_range) else {
                 return Err(bad("takes <rev>..<rev>"));
             };
-            if b.starts_with('.') {
-                return Err(bad("takes <rev>..<rev>"));
-            }
             if stat {
                 out.push("--stat".into());
             }
-            out.push(format!("{}..{}", safe_rev(a)?, safe_rev(b)?));
+            out.push(range.map_err(|e| bad(&e))?);
             push_paths(&mut out, paths).map_err(|e| bad(&e))?;
         }
         "blame" => {
             let ([rev], [path]) = (head, paths) else {
                 return Err(bad("wrong arguments"));
             };
-            out.push(safe_rev(rev)?.into());
+            out.push(safe_rev(rev).map_err(|e| bad(&e))?.into());
             out.push("--".into());
-            out.push(safe_path(path)?.into());
+            out.push(safe_path(path).map_err(|e| bad(&e))?.into());
         }
         _ => {
             // grep
-            let mut flags = String::new();
-            let mut pattern: Option<&str> = None;
+            let mut flags: Vec<String> = Vec::new();
+            let mut patterns: Vec<&str> = Vec::new();
             let mut words: Vec<&str> = Vec::new();
             let mut i = 0;
             while i < head.len() {
                 let a = head[i].as_str();
-                if a == "-e" {
-                    i += 1;
-                    let Some(p) = head.get(i).filter(|_| pattern.is_none()) else {
-                        return Err(bad("-e takes one pattern"));
-                    };
-                    pattern = Some(p);
-                } else if a.len() > 1
-                    && a.starts_with('-')
-                    && !a.starts_with("--")
-                    && a[1..].chars().all(|c| "iwln".contains(c))
-                {
-                    for c in a[1..].chars() {
-                        if c != 'n' && !flags.contains(c) {
-                            flags.push(c);
-                        }
-                    }
-                } else if a.starts_with('-') {
-                    return Err(bad(&format!(
-                        "`{a}` is not accepted; a pattern that starts with `-` goes after -e"
-                    )));
-                } else {
-                    words.push(a);
-                }
                 i += 1;
+                let Some(cluster) = a.strip_prefix('-').filter(|c| !c.is_empty()) else {
+                    words.push(a);
+                    continue;
+                };
+                let refused = || {
+                    bad(&format!(
+                        "`{a}` is not accepted; a pattern that starts with `-` goes after -e"
+                    ))
+                };
+                for (at, c) in cluster.char_indices() {
+                    match c {
+                        'i' | 'w' | 'l' | 'E' | 'F' => {
+                            let flag = format!("-{c}");
+                            if !flags.contains(&flag) {
+                                flags.push(flag);
+                            }
+                        }
+                        // `-n` is always on, and `git grep` is always recursive.
+                        'n' | 'r' | 'R' => {}
+                        'A' | 'B' | 'C' | 'e' => {
+                            // The value is the rest of this word, or the next one.
+                            let mut value = &cluster[at + 1..];
+                            if value.is_empty() {
+                                let Some(next) = head.get(i) else {
+                                    return Err(bad(&format!("-{c} takes a value")));
+                                };
+                                value = next;
+                                i += 1;
+                            }
+                            if c == 'e' {
+                                patterns.push(value);
+                            } else {
+                                let lines = value
+                                    .parse::<u32>()
+                                    .map_err(|_| bad(&format!("-{c} takes a number")))?;
+                                flags.push(format!("-{c}{}", lines.min(MAX_CONTEXT)));
+                            }
+                            break;
+                        }
+                        _ => return Err(refused()),
+                    }
+                }
             }
-            let (pat, rev) = match (pattern, words.as_slice()) {
-                (Some(p), [rev]) => (p, *rev),
-                (None, [p, rev]) => (*p, *rev),
+            if patterns.len() > MAX_PATTERNS {
+                return Err(bad(&format!("at most {MAX_PATTERNS} -e patterns")));
+            }
+            let spec = match (patterns.is_empty(), words.as_slice()) {
+                (false, [spec]) => *spec,
+                (true, [p, spec]) => {
+                    patterns.push(p);
+                    *spec
+                }
                 _ => return Err(bad("wrong arguments")),
             };
+            let mut all_paths = paths.to_vec();
+            let rev = match spec.split_once(':') {
+                Some((rev, path)) => {
+                    all_paths.insert(0, path.to_string());
+                    rev
+                }
+                None => spec,
+            };
             out.extend(["-n".into(), "-I".into()]);
-            out.extend(flags.chars().map(|c| format!("-{c}")));
-            out.extend(["-e".into(), pat.into(), safe_rev(rev)?.into()]);
-            push_paths(&mut out, paths).map_err(|e| bad(&e))?;
+            out.extend(flags);
+            for p in patterns {
+                out.extend(["-e".into(), p.into()]);
+            }
+            out.push(safe_rev(rev).map_err(|e| bad(&e))?.into());
+            push_paths(&mut out, &all_paths).map_err(|e| bad(&e))?;
         }
     }
     Ok(out)
@@ -360,8 +439,55 @@ mod tests {
             "diff HEAD~1..HEAD -- src/x.rs",
             "blame origin/develop -- src/x.rs",
             "grep foo origin/develop",
+            "show HEAD",
+            "show HEAD --stat",
+            "show --stat HEAD~1 -- a.rs b.rs",
         ] {
             assert!(parse(c).is_ok(), "{c}: {:?}", parse(c));
+        }
+        assert_eq!(
+            parse("show HEAD --stat").unwrap(),
+            [
+                "show",
+                "--no-color",
+                "--no-ext-diff",
+                "--no-textconv",
+                "--stat",
+                "HEAD"
+            ]
+        );
+        assert!(parse("show HEAD:a --stat").is_err());
+        assert!(parse("show HEAD --ext-diff").is_err());
+
+        // One or more calls for each form of the tool's description, using every flag it names.
+        let examples: [&[&str]; 6] = [
+            &["show HEAD:a"],
+            &["show HEAD --stat -- a"],
+            &[
+                "log -n 5 --oneline --format=%h --merges --stat -S x a..b -- p",
+                "log -5 --no-merges HEAD",
+            ],
+            &["diff a..b --stat -- p"],
+            &["blame HEAD -- p"],
+            &[
+                "grep -i -w -l -n -r -R -E -A 1 -B 1 -C 1 x HEAD:p -- q",
+                "grep -F -e x -e y HEAD",
+            ],
+        ];
+        let (description, _) = mason_adapter_api::contract::tool_spec("git_read").unwrap();
+        for (form, calls) in GIT_READ_FORMS.iter().zip(examples) {
+            assert!(description.contains(&format!("`{form}`")), "{form}");
+            for c in calls {
+                assert!(parse(c).is_ok(), "{c}: {:?}", parse(c));
+            }
+            let words: Vec<&str> = calls.iter().flat_map(|c| c.split([' ', '='])).collect();
+            for flag in form
+                .split([' ', '[', ']', '(', '='])
+                // `-N` stands for a number, such as `-5`.
+                .filter(|w| w.starts_with('-') && *w != "-N")
+            {
+                assert!(words.contains(&flag), "{form}: no example uses {flag}");
+            }
         }
     }
 
@@ -387,6 +513,41 @@ mod tests {
         assert_eq!(b, ["grep", "-n", "-I", "-w", "-l", "-e", "-x y", "HEAD"]);
         assert!(parse("grep foo HEAD -- ../x").is_err());
         assert!(parse("grep '\"unterminated HEAD").is_err());
+        let c = parse("grep -rn -E -A8 -e a -e b HEAD:crates/a.rs").unwrap();
+        assert_eq!(
+            c,
+            [
+                "grep",
+                "-n",
+                "-I",
+                "-E",
+                "-A8",
+                "-e",
+                "a",
+                "-e",
+                "b",
+                "HEAD",
+                "--",
+                "crates/a.rs"
+            ]
+        );
+        assert_eq!(
+            parse("grep -rln -C 500 foo origin/develop").unwrap(),
+            [
+                "grep",
+                "-n",
+                "-I",
+                "-l",
+                "-C50",
+                "-e",
+                "foo",
+                "origin/develop"
+            ]
+        );
+        assert!(parse("grep foo HEAD:../x").is_err());
+        assert!(parse("grep -A x foo HEAD").is_err());
+        assert!(parse("grep -f pats HEAD").is_err());
+        assert!(parse(&format!("grep {} HEAD", ["-e a"; 11].join(" "))).is_err());
         let e = parse("grep -P foo HEAD").unwrap_err();
         assert!(e.contains("grep ["), "{e}");
         assert!(!e.contains("blame"), "{e}");
@@ -400,6 +561,8 @@ mod tests {
             [
                 "log",
                 "--no-color",
+                "--no-ext-diff",
+                "--no-textconv",
                 "-n5",
                 "--oneline",
                 "origin/develop",
@@ -410,6 +573,20 @@ mod tests {
         );
         assert!(parse("log origin/develop --format=%h").is_ok());
         assert!(parse("log --format=%x00").is_err());
+        let r = parse("log --merges -S '-x y' origin/develop..HEAD").unwrap();
+        assert_eq!(
+            r[3..],
+            [
+                "--no-textconv",
+                "-n50",
+                "--merges",
+                "-S-x y",
+                "origin/develop..HEAD"
+            ]
+        );
+        assert!(parse("log a...b").is_err());
+        assert!(parse("log a..-x").is_err());
+        assert!(parse("log -S").is_err());
         let d = parse("diff --stat a..b -- x y").unwrap();
         assert_eq!(d, ["diff", "--stat", "a..b", "--", "x", "y"]);
         let many = format!("log -- {}", ["p"; 11].join(" "));
@@ -480,6 +657,14 @@ mod tests {
         assert!(answer(p, "blame HEAD -- a.txt").unwrap().contains("hello"));
         assert!(answer(p, "grep needle HEAD").unwrap().contains("a.txt"));
         assert!(answer(p, "grep absent HEAD").unwrap().contains("no match"));
+        assert!(answer(p, "grep -A1 -e needle -e absent HEAD:a.txt")
+            .unwrap()
+            .contains("more"));
+        assert!(answer(p, "show HEAD").unwrap().contains("+more"));
+        assert!(answer(p, "show HEAD --stat").unwrap().contains("a.txt"));
+        assert!(answer(p, "log --no-merges --stat -S more HEAD~1..HEAD")
+            .unwrap()
+            .contains("second"));
         assert!(answer(p, "show nonesuch:a.txt").is_err());
         assert!(answer(p, "reset --hard HEAD~1").is_err());
         assert!(g(&["log", "--oneline"]).contains("second"));
