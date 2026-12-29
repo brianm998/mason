@@ -188,8 +188,18 @@ fn a_lane_limit_of_zero_turns_off_the_lane_and_not_the_pause() {
     let t = other(&d, pid, 1, Priority::Normal);
     let w = world_of(&[(&f, State::Landing, Some(1)), (&t, State::Queued, None)]);
     let cap = d.project(pid).unwrap().red_lane_max_s;
-    assert!(!redlane::fix_holds_landing(&w, pid, cap, 2, &[f.id], &|_| false));
-    assert_eq!(redlane::hold_for(&d, &w, &w.tasks[&t.id], 2).unwrap().fix, f.id);
+    assert!(!redlane::fix_holds_landing(
+        &w,
+        pid,
+        cap,
+        2,
+        &[f.id],
+        &|_| false
+    ));
+    assert_eq!(
+        redlane::hold_for(&d, &w, &w.tasks[&t.id], 2).unwrap().fix,
+        f.id
+    );
 }
 
 #[test]
