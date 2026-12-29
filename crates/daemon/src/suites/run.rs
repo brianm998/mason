@@ -885,6 +885,7 @@ pub(super) fn run_hosted_resuming(
     batch_round: Option<&str>,
 ) -> Result<Ran, String> {
     let env = with_memory_limit(env, place.map(|(_, s)| s).or(watch));
+    let env = crate::testrun::named(env, id);
     let ran = run_hosted_resuming_unchecked(
         d,
         project,
@@ -3453,7 +3454,7 @@ pub(crate) fn run_alone_until(
         log_dir: log_dir.to_path_buf(),
         id_prefix: id_prefix.to_string(),
         sink,
-        env: vec![],
+        env: crate::testrun::batch_env(cover.landing, &p.id, id_prefix),
         trust_base: true,
         fresh: false,
         candidate: false,
@@ -4028,7 +4029,7 @@ pub(super) fn held_env(c: &Ctx, held: &Needs) -> Vec<(String, String)> {
             *v = crate::jobs::held_needs_text(held);
         }
     }
-    env
+    crate::testrun::named(env, &format!("t{}r{}", c.task.0, c.run.0))
 }
 
 /// A suite's build, in a worktree, under a step host. Green is exit status 0. A build that
@@ -6117,7 +6118,8 @@ pub(crate) fn run_over(
         tree: tree_hash,
         base: base.to_string(),
     };
-    let who = batch_who(d, &p.id, log_dir, id_prefix, sink, members, base_excuses);
+    let mut who = batch_who(d, &p.id, log_dir, id_prefix, sink, members, base_excuses);
+    who.env = crate::testrun::batch_env(cover.landing, &p.id, id_prefix);
     let _ = std::fs::create_dir_all(log_dir);
     let mut out = OverRun {
         green: true,
