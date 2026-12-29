@@ -13,7 +13,6 @@ cd "$(git rev-parse --show-toplevel)"
 cargo build -q -p mason-pipeline --bin mason
 bin=$(pwd)/target/debug/mason
 root=$(mktemp -d /tmp/mason-s724.XXXXXX)
-e2e_env "$root"
 trap 'rm -rf "$root"' EXIT
 repo="$root/repo"; cdir="$root/c"; ddir="$root/d"
 mkdir -p "$repo" "$cdir/projects" "$ddir"

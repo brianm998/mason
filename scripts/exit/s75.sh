@@ -14,7 +14,6 @@ set -euo pipefail
 . "$(dirname "${BASH_SOURCE[0]}")/../lib/e2e.sh"
 cd "$(git rev-parse --show-toplevel)"
 root=$(mktemp -d /tmp/mason-s75.XXXXXX); daemon=""; gh=""
-e2e_env "$root"
 cleanup() {
   [ -n "$daemon" ] && kill -9 "$daemon" 2>/dev/null || true
   [ -n "$gh" ] && kill -9 "$gh" 2>/dev/null || true
@@ -116,7 +115,8 @@ interval_s = 300
 TOML
 export FAKE_GITHUB_TOKEN=recorded-test-token
 # A free port, not the default one a real daemon may hold.
-"$bin/masond" --data-dir "$root/d" --config-dir "$root/c" --port 0 --heartbeat-ms 100 --sweep-ms 3600000 --owner "$owner" 2>>"$root/masond.log" &
+dport=$(python3 -c 'import socket; s=socket.socket(); s.bind(("127.0.0.1",0)); print(s.getsockname()[1])')
+"$bin/masond" --data-dir "$root/d" --config-dir "$root/c" --port "$dport" --heartbeat-ms 100 --sweep-ms 3600000 --owner "$owner" 2>>"$root/masond.log" &
 daemon=$!
 daemon_wait "$daemon" "$root/masond.log" m status || exit 1
 
