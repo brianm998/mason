@@ -85,7 +85,7 @@ cooldown_h = 24
 # [schedule.nightly-mac]
 # kind = "suites"
 # at = "02:00"
-# suites = ["exit-scripts-macos", "monitors-macos", "swift-clients"]
+# suites = ["exit-scripts-macos", "monitors-macos", "ios-macos", "swift-clients"]
 
 # A full test without a CI workflow (#783, decision 0799): every listed suite, whole, on the base
 # tip, here or on GitHub (as the remote switch says), as work below every task. Omit `suites` for
