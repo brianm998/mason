@@ -78,3 +78,4 @@
 -p mason-daemon --test it -- prebuilt_helpers::a_narrowed_pick_without_adapters_still_packs_fake_claude
 -p mason-pipeline --bins -- tests::a_reason_before_the_command_reaches_every_command_that_records_one
 -p mason-daemon --test it -- definitions::the_cargo_suites_set_the_test_wait_floor_and_keep_a_given_one
+-p mason-daemon --test it -- fix_moot::an_explorers_close_naming_a_landed_fix_closes_without_a_card

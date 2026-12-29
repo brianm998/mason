@@ -269,6 +269,10 @@ struct Feed {
     stream: String,
     /// Bytes of output seen so far, for the idle watcher.
     seen: Arc<AtomicU64>,
+    /// Bytes of output split into lines so far.
+    consumed: u64,
+    /// Output up to this offset was there before this controller took the session over.
+    replay_to: u64,
 }
 
 impl Feed {
@@ -285,6 +289,7 @@ impl Feed {
         self.partial.extend_from_slice(b);
         while let Some(i) = self.partial.iter().position(|c| *c == b'\n') {
             let line: Vec<u8> = self.partial.drain(..=i).collect();
+            self.consumed += line.len() as u64;
             self.line(&String::from_utf8_lossy(&line[..line.len() - 1]));
         }
     }
@@ -317,10 +322,35 @@ impl Feed {
         if let (Some(f), Some(t)) = (&self.on_tokens, self.st.take_live()) {
             f(&self.stream, &t);
         }
+        let replayed = self.consumed <= self.replay_to;
         for e in evs {
+            let e = if replayed { as_replayed(e) } else { e };
             let _ = self.tx.send(e);
         }
     }
+}
+
+/// An event of output a former controller had already read: a cache turn in it did not
+/// happen now.
+fn as_replayed(e: AgentEvent) -> AgentEvent {
+    match e {
+        AgentEvent::CacheTurn {
+            write_5m, write_1h, ..
+        } => AgentEvent::ReplayedCacheTurn { write_5m, write_1h },
+        e => e,
+    }
+}
+
+/// [`attach_as`] for a session found again after a controller restart: what its journal
+/// already holds is a replay.
+pub fn reattach_as(
+    h: &HostLaunch,
+    id: String,
+    spec: &SessionSpec,
+    dialect: Dialect,
+) -> Box<dyn SessionHandle> {
+    let held = std::fs::metadata(h.root.join(&id).join("journal")).map_or(0, |m| m.len());
+    follow_as(h, id, spec, dialect, held)
 }
 
 /// Follow a host's journal to the end and report how the session ended.
@@ -334,6 +364,16 @@ pub fn attach_as(
     id: String,
     spec: &SessionSpec,
     dialect: Dialect,
+) -> Box<dyn SessionHandle> {
+    follow_as(h, id, spec, dialect, 0)
+}
+
+fn follow_as(
+    h: &HostLaunch,
+    id: String,
+    spec: &SessionSpec,
+    dialect: Dialect,
+    replay_to: u64,
 ) -> Box<dyn SessionHandle> {
     let dir = h.root.join(&id);
     let invocation = id.clone();
@@ -409,6 +449,8 @@ pub fn attach_as(
                     .file_name()
                     .map_or(String::new(), |n| n.to_string_lossy().into_owned()),
                 seen,
+                consumed: 0,
+                replay_to,
             };
             let exit = follow(
                 &dir,
@@ -845,5 +887,47 @@ mod stderr_tests {
                 prop_assert!(buf.len() <= 4000 + 4 + 1 + 1200);
             }
         }
+    }
+}
+
+#[cfg(test)]
+mod replay_tests {
+    use super::{Dialect, Feed, ParseState};
+    use mason_adapter_api::AgentEvent;
+    use std::sync::mpsc::channel;
+
+    #[test]
+    fn a_turn_the_journal_already_held_is_a_replay_and_a_later_one_is_not() {
+        let line = |id: &str| {
+            format!(
+                "{{\"type\":\"assistant\",\"message\":{{\"id\":\"{id}\",\"content\":[],\
+                 \"usage\":{{\"cache_read_input_tokens\":5}}}}}}\n"
+            )
+        };
+        let (held, new) = (line("a"), line("b"));
+        let (tx, rx) = channel();
+        let mut feed = Feed {
+            st: ParseState::new(Dialect::Claude),
+            partial: vec![],
+            stderr: String::new(),
+            tx,
+            session_id: Default::default(),
+            progress: None,
+            on_tokens: None,
+            stream: String::new(),
+            seen: Default::default(),
+            consumed: 0,
+            replay_to: held.len() as u64,
+        };
+        feed.chunk(0, format!("{held}{new}").as_bytes());
+        let turns: Vec<bool> = rx
+            .try_iter()
+            .filter_map(|e| match e {
+                AgentEvent::ReplayedCacheTurn { .. } => Some(true),
+                AgentEvent::CacheTurn { .. } => Some(false),
+                _ => None,
+            })
+            .collect();
+        assert_eq!(turns, [true, false]);
     }
 }
