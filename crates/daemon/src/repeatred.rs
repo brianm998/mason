@@ -423,23 +423,23 @@ fn session(
         let materials = materials.clone();
         let (mut spec, said) = spec_on(p);
         ran_on = said;
-    let validator: mason_adapter_api::contract::Validator = Box::new(move |tool, args| {
-        if tool != "submit_diagnosis" {
-            return Ok(());
-        }
-        if args.get("repeat").is_none() {
-            return Err(vec![
+        let validator: mason_adapter_api::contract::Validator = Box::new(move |tool, args| {
+            if tool != "submit_diagnosis" {
+                return Ok(());
+            }
+            if args.get("repeat").is_none() {
+                return Err(vec![
                 "repeat: this is a repeated-red diagnosis; give `repeat` with a `note`, not options"
                     .into(),
             ]);
-        }
-        match args["quote"].as_str() {
-            Some(q) => mason_adapter_api::contract::check_quote(q, &materials)
-                .map_err(|why| vec![format!("quote: {why}")]),
-            None => Ok(()),
-        }
-    });
-    let contract =
+            }
+            match args["quote"].as_str() {
+                Some(q) => mason_adapter_api::contract::check_quote(q, &materials)
+                    .map_err(|why| vec![format!("quote: {why}")]),
+                None => Ok(()),
+            }
+        });
+        let contract =
             ContractHandle::with_validator(StepKind::Diagnose, Box::new(NoChecks), Some(validator));
         crate::statetools::attach(&contract, d);
         let key = format!("t{}r{}rep{}{moved}", task.0, run.0, rows.len());

@@ -823,7 +823,11 @@ fn choice<'a>(
     c: &Subject,
     p: &ProjectCfg,
     review_model: Option<&'a str>,
-) -> (crate::config::Provider, mason_definition::tiers::Entry, Option<&'a str>) {
+) -> (
+    crate::config::Provider,
+    mason_definition::tiers::Entry,
+    Option<&'a str>,
+) {
     let (agent, eff) = crate::jobs::session_agent_for(&c.d, p);
     let mapped = crate::tier_uses::entry(&eff, "trust-review");
     let own = agent.provider == c.project.agent().provider;

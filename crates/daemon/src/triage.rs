@@ -355,10 +355,7 @@ fn ask_session(d: &Arc<Daemon>, s: &Session, text: &str, n: usize) -> Result<Val
     // The account (task 4593): the task's recorded one while it accepts.
     let report = crate::sidepick::run(d, &c.project, true, c.task.0, |p, moved| {
         let report = session_on(d, c, p, wt, text, &format!("{n}{moved}"));
-        let refused = report
-            .as_ref()
-            .ok()
-            .and_then(|r| r.hold().cloned());
+        let refused = report.as_ref().ok().and_then(|r| r.hold().cloned());
         (report, refused)
     })?;
     if let Some(said) = crate::agentbin::could_not_start(&report.end) {

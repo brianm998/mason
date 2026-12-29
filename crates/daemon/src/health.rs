@@ -1569,28 +1569,28 @@ fn session_on(
     spec.tool_timeout = Duration::from_secs(120);
     spec.deadline = Some(Duration::from_secs(1800));
     spec.run_key = Some(key);
-        let (dd, id) = (d.clone(), sid);
-        spec.on_agent_event = Some(Arc::new(move |ev: &AgentEvent| match ev {
-            AgentEvent::Text(t) if !t.trim().is_empty() => {
-                let _ = dd.store.add_owner_message(id, "agent", t, now_ms());
-                dd.poke();
-            }
-            AgentEvent::ToolCall { name, summary } => {
-                let _ = dd.store.add_owner_message(
-                    id,
-                    "tool",
-                    &crate::usersession::tool_line(name, summary),
-                    now_ms(),
-                );
-                dd.poke();
-            }
-            _ => {}
-        }));
-        let adapter = crate::jobs::adapter_for(d, p, wt);
-        let runner = StepRunner::new(adapter.as_ref(), RunnerConfig::default());
-        let report = runner.run(spec, &contract);
-        contract.shutdown();
-        Some(report)
+    let (dd, id) = (d.clone(), sid);
+    spec.on_agent_event = Some(Arc::new(move |ev: &AgentEvent| match ev {
+        AgentEvent::Text(t) if !t.trim().is_empty() => {
+            let _ = dd.store.add_owner_message(id, "agent", t, now_ms());
+            dd.poke();
+        }
+        AgentEvent::ToolCall { name, summary } => {
+            let _ = dd.store.add_owner_message(
+                id,
+                "tool",
+                &crate::usersession::tool_line(name, summary),
+                now_ms(),
+            );
+            dd.poke();
+        }
+        _ => {}
+    }));
+    let adapter = crate::jobs::adapter_for(d, p, wt);
+    let runner = StepRunner::new(adapter.as_ref(), RunnerConfig::default());
+    let report = runner.run(spec, &contract);
+    contract.shutdown();
+    Some(report)
 }
 
 fn run_session(d: &Arc<Daemon>, sid: u64, text: &str, severe: bool, now: u64) {

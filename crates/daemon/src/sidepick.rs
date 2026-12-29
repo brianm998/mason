@@ -303,7 +303,10 @@ mod tests {
         // Not the proxy's first choice, but the one in use: it stays.
         assert_eq!(pick("third", &[]).as_deref(), Some("third"));
         assert_eq!(pick("third", &["third"]).as_deref(), Some("first"));
-        assert_eq!(pick("third", &["first", "third"]).as_deref(), Some("second"));
+        assert_eq!(
+            pick("third", &["first", "third"]).as_deref(),
+            Some("second")
+        );
         assert_eq!(pick("third", &["first", "second", "third"]), None);
     }
 

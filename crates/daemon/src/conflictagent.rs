@@ -127,35 +127,28 @@ pub(crate) fn run_session(
         .then(|| crate::sidepick::Snapshot::take(wt))
         .flatten();
     let mut said = (End::Failed("no session started".into()), vec![]);
-    crate::sidepick::run_from(
-        d,
-        p,
-        first,
-        read_only,
-        side.2.unwrap_or(0),
-        |on, again| {
-            if !again.is_empty() {
-                // Without the clean state back, the first end stands.
-                if !before.as_ref().is_some_and(|b| b.restore(wt)) {
-                    return ((), None);
-                }
+    crate::sidepick::run_from(d, p, first, read_only, side.2.unwrap_or(0), |on, again| {
+        if !again.is_empty() {
+            // Without the clean state back, the first end stands.
+            if !before.as_ref().is_some_and(|b| b.restore(wt)) {
+                return ((), None);
             }
-            let key = format!("{}{again}", side.0);
-            let (end, text, refused) = attempt(
-                d,
-                on,
-                wt,
-                prompt,
-                deadline,
-                (key, side.1, side.2),
-                live.clone(),
-                stop,
-                checks,
-            );
-            said = (end, text);
-            ((), refused)
-        },
-    );
+        }
+        let key = format!("{}{again}", side.0);
+        let (end, text, refused) = attempt(
+            d,
+            on,
+            wt,
+            prompt,
+            deadline,
+            (key, side.1, side.2),
+            live.clone(),
+            stop,
+            checks,
+        );
+        said = (end, text);
+        ((), refused)
+    });
     said
 }
 

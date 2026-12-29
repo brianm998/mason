@@ -1915,8 +1915,7 @@ fn run_cause(
             }
             // A spec of its own each time: a spec carries its session's acceptance flag.
             let (agent, eff) = crate::jobs::session_agent_for(d, p);
-            let (mut spec, _) =
-                crate::diagnose::session_spec(text, &wt, p, &eff, agent.provider);
+            let (mut spec, _) = crate::diagnose::session_spec(text, &wt, p, &eff, agent.provider);
             spec.model = crate::sidepick::account_model(d, &p.account).or(spec.model);
             spec.env = p.agent_env.clone();
             spec.env.retain(|(k, _)| k != "MASON_TASK");

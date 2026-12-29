@@ -101,7 +101,8 @@ fn conflict_and_challenger_tokens_reach_the_task_budget() {
 
 // ---- task 4593: another account takes the side session --------------------------------------
 
-const TWO: &str = "[provider.side]\nadapter = \"claude\"\nbilling = \"subscription\"\npriority = 1\n\
+const TWO: &str =
+    "[provider.side]\nadapter = \"claude\"\nbilling = \"subscription\"\npriority = 1\n\
      [provider.other]\nadapter = \"claude\"\nbilling = \"subscription\"\npriority = 2\n";
 
 fn answer_turn() -> Value {

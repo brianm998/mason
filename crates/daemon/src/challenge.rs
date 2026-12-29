@@ -393,7 +393,12 @@ fn run_on(
     let sess =
         match crate::holds::side_session(d, &p.account, task.map(|t| t.0), SideKind::Challenge) {
             Ok(s) => s,
-            Err(why) => return (Challenge::failed(&format!("deferred, not run ({why})")), None),
+            Err(why) => {
+                return (
+                    Challenge::failed(&format!("deferred, not run ({why})")),
+                    None,
+                )
+            }
         };
     let (agent, eff) = crate::jobs::session_agent_for(d, p);
     let mapped = crate::tier_uses::entry(&eff, "challenger");
@@ -403,7 +408,10 @@ fn run_on(
         .serve_session(d, &d.cfg.sockets_dir().join(format!("{key}.sock")))
         .is_err()
     {
-        return (Challenge::failed("the contract socket could not be made"), None);
+        return (
+            Challenge::failed("the contract socket could not be made"),
+            None,
+        );
     }
     let mut spec = SessionSpec::new(StepKind::Challenge, text, wt);
     spec.model = crate::sidepick::account_model(d, &p.account)
