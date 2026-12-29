@@ -181,9 +181,13 @@ pub struct Daemon {
     /// Step hosts whose process tree the stall watcher owns (so the compile-slot idle
     /// stop leaves them alone), and what it has done so far.
     pub watched: Mutex<std::collections::HashSet<String>>,
+    /// Which command hosts' processes used CPU lately, for the restart guard (`hung.rs`).
+    pub host_cpu: crate::hung::HostCpu,
     pub stall_conts: AtomicU64,
     /// The heat shed: what it holds stopped, and why (`shed.rs`).
     pub shed: crate::shed::Shed,
+    /// The memory guard: what it holds, and what was stopped lately (`memguard.rs`).
+    pub memguard: crate::memguard::Memguard,
     pub stall_kills: AtomicU64,
     /// What each `mason run` request asked for, by lease id, while it is open: under
     /// `[nodes] coordinator_only` a waiting one that needs a class with limit 0 is refused on
@@ -210,6 +214,8 @@ pub struct Daemon {
     pub demo: bool,
     pub(crate) demo_pos: Mutex<usize>,
     pub landing: Arc<crate::landing::Landing>,
+    /// `mason push` requests (#4316).
+    pub pushes: crate::push::Jobs,
     pub(crate) tracker: Arc<crate::tracker::Hub>,
     pub update_status: Mutex<crate::update::Status>,
     /// The tasks a current health `stuck` finding names, with its summary: kept by the health
@@ -258,6 +264,8 @@ pub struct Daemon {
     pub probes: crate::holds::Probes,
     /// Sessions waiting at a provider limit, and a request to move them (task 1645).
     pub provider_waits: crate::moves::Waits,
+    /// The open waits of the step runs, per suite (#4272).
+    pub(crate) step_waits: crate::stepwait::Book,
     /// When each project's `max_in_flight` first held a queued task (#1715).
     pub(crate) cap_held_since: Mutex<HashMap<ProjectId, u64>>,
     pub intro: crate::introspect::Runtime,
@@ -382,6 +390,10 @@ impl Daemon {
         }
 
         let rcfg = crate::sched::load_resource_cfg(&cfg.config_dir)?;
+        // Only a file that says so: a test's daemon must not undo another's in its process.
+        if rcfg.step_limit_mb.is_some() {
+            mason_step_host::memory::set_machine_limit(rcfg.step_limit_mb);
+        }
         // the test config key `cpu_file` names a file holding the percentage: how tests and the
         // exit scripts drive the compile gate without load.
         let cpu: Arc<dyn crate::cpu::CpuSource> = match (&cfg.cpu, crate::testcfg::path("cpu_file"))
@@ -555,8 +567,10 @@ impl Daemon {
             stop_log: Mutex::default(),
             after_landing: Default::default(),
             watched: Mutex::default(),
+            host_cpu: Default::default(),
             stall_conts: AtomicU64::new(0),
             shed: Default::default(),
+            memguard: Default::default(),
             stall_kills: AtomicU64::new(0),
             lease_uses: Mutex::default(),
             stall_spared: AtomicU64::new(0),
@@ -574,12 +588,14 @@ impl Daemon {
             demo,
             demo_pos: Mutex::new(0),
             landing: Default::default(),
+            pushes: Default::default(),
             release_cmds: Default::default(),
             reruns: Default::default(),
             tracker: Default::default(),
             drafts: Default::default(),
             probes: Default::default(),
             provider_waits: Default::default(),
+            step_waits: Default::default(),
             cap_held_since: Default::default(),
             intro: Default::default(),
             notify: Default::default(),
@@ -642,6 +658,7 @@ impl Daemon {
                 crate::downtime::spawn(&d);
                 // Continue what an earlier daemon left stopped for heat, then watch the heat.
                 crate::shed::spawn(&d);
+                crate::memguard::spawn(&d);
             }
             d.recover();
             crate::update::reached(crate::update::Milestone::Recovered);
@@ -695,6 +712,13 @@ impl Daemon {
             crate::suites::spawn_debts(&d);
             crate::suites::spawn_debt_settle(&d);
             crate::suites::spawn_debt_pay(&d);
+            // The passes of runs a restart or a reboot ended are read from their journals.
+            crate::bg::spawn_loop(&d, "kept-passes", |weak| {
+                if let Some(d) = weak.upgrade() {
+                    crate::suites::sweep_kept_passes(&d);
+                }
+                false
+            });
             crate::remote::spawn_other_workflows(&d);
             crate::release_downloads::spawn(&d);
             crate::releases::visibility::spawn(&d);
@@ -1632,6 +1656,7 @@ impl Daemon {
         loop {
             self.admit_again.store(false, Ordering::SeqCst);
             while !self.is_shutting_down() {
+                crate::holds::due_accounts(self, now_ms());
                 let Ok(w) = self.store.world() else { break };
                 let Some((id, account)) = self.admission(&w) else {
                     break;
@@ -1639,6 +1664,14 @@ impl Daemon {
                 let Some(t) = w.tasks.get(&id) else { break };
                 self.record_account(id, &account);
                 let entry = self.entry_for(t);
+                // Before the next pick: an account waiting for its check takes one task.
+                let agent = self
+                    .current_def(t.project)
+                    .step(&entry.step)
+                    .is_some_and(|s| s.kind == mason_definition::StepType::Agent);
+                if agent {
+                    crate::holds::claim_check(self, &account, id.0, now_ms());
+                }
                 // The task's numbers are handed out when it is first claimed.
                 if let Err(why) = self.ensure_numbers(t.id) {
                     self.record_bug(
@@ -2022,23 +2055,33 @@ impl Daemon {
 
     /// What the provider proxy would ask for on behalf of a queued task.
     pub fn proxy_request(&self, t: &Task) -> crate::proxy::Request {
-        let project = self.project(t.project);
+        let resume_on = self
+            .chosen_account(t.id)
+            .filter(|a| self.accounts.iter().any(|x| &x.name == a));
+        self.project_request(t.project, resume_on)
+    }
+
+    /// [`Self::proxy_request`] for a project: what a task of it with no session of its own
+    /// (`resume_on` none) asks for.
+    pub(crate) fn project_request(
+        &self,
+        pid: ProjectId,
+        resume_on: Option<String>,
+    ) -> crate::proxy::Request {
+        let project = self.project(pid);
         let agent = project.map(|p| p.agent()).unwrap_or_default();
-        let def = self.current_def(t.project);
+        let def = self.current_def(pid);
         let step = def
             .steps
             .iter()
             .find(|s| s.kind == mason_definition::StepType::Agent);
         let name = step.map_or_else(String::new, |s| s.name.clone());
-        let resume_on = self
-            .chosen_account(t.id)
-            .filter(|a| self.accounts.iter().any(|x| &x.name == a));
         // Only the adapters whose CLI can be started; a task that already has an account keeps
         // its provider.
         let adapters = if resume_on.is_some() {
             agent.adapters()
         } else {
-            crate::agentbin::startable(self, t.project, agent.adapters())
+            crate::agentbin::startable(self, pid, agent.adapters())
         };
         crate::proxy::Request {
             min_tier: agent
@@ -2053,19 +2096,47 @@ impl Daemon {
             prefer: agent.preferred,
             pin: agent.account,
             allowed: agent.accounts,
-            policy: self.llm_policy_for(t.project),
-            routing: self.llm_routing_for(t.project),
+            policy: self.llm_policy_for(pid),
+            routing: self.llm_routing_for(pid),
             starts: self.recent_start_counts(),
         }
     }
 
-    /// Every account's state for the proxy, for a task: held, paused (the usage pace or the
+    /// Does the account's next session cost extra money ([`crate::proxy::costs_extra`])?
+    /// The store is read only for the account kinds whose cost depends on use.
+    fn account_extra(&self, a: &crate::providers::Account) -> bool {
+        crate::proxy::costs_extra(a, false)
+            || (crate::proxy::costs_extra(a, true) && self.account_past_limit(a))
+    }
+
+    /// Every account's holds and cost, without sessions, windows or pacing: what
+    /// [`crate::proxy::pacing_lifted`] reads.
+    pub(crate) fn hold_states(
+        &self,
+    ) -> std::collections::BTreeMap<String, crate::proxy::AccountState> {
+        let holds = self.proxy_holds();
+        self.accounts
+            .iter()
+            .map(|a| {
+                let hold = holds.get(&a.name);
+                let st = crate::proxy::AccountState {
+                    held: hold.map(|h| h.0.clone()),
+                    held_spent: hold.is_some_and(|h| h.2),
+                    extra: self.account_extra(a),
+                    ..Default::default()
+                };
+                (a.name.clone(), st)
+            })
+            .collect()
+    }
+
+    /// Every account's state for the proxy, for a task: held, paced (the usage pace or the
     /// parked context; an urgent task is exempt from the pace) and free sessions.
     fn proxy_states(
         &self,
         t: &Task,
         free: &std::collections::HashMap<&str, u32>,
-        holds: &std::collections::HashMap<String, (String, Option<u64>)>,
+        holds: &std::collections::HashMap<String, (String, Option<u64>, bool)>,
         now_s: u64,
         pace: &mut std::collections::HashMap<String, (Option<String>, Option<String>)>,
         w: &mason_engine::World,
@@ -2085,14 +2156,12 @@ impl Daemon {
                         )
                     })
                     .clone();
-                let paused = if exempt { c } else { p.or(c) };
+                let paced = if exempt { c } else { p.or(c) };
                 let hold = holds.get(&a.name);
                 let free_at = hold
                     .and_then(|h| h.1)
                     .map(|ms| crate::holds::when(ms / 1000));
-                // The store is read only for the account kinds whose cost depends on use.
-                let extra = crate::proxy::costs_extra(a, false)
-                    || (crate::proxy::costs_extra(a, true) && self.account_past_limit(a));
+                let extra = self.account_extra(a);
                 let windows = if routed {
                     self.routing_windows_of(a, now_s)
                 } else {
@@ -2102,7 +2171,9 @@ impl Daemon {
                     a.name.clone(),
                     crate::proxy::AccountState {
                         held: hold.map(|h| h.0.clone()),
-                        paused,
+                        held_spent: hold.is_some_and(|h| h.2),
+                        paused: None,
+                        paced,
                         free: free.get(a.name.as_str()).copied().unwrap_or(0),
                         extra,
                         free_at,
@@ -2115,7 +2186,8 @@ impl Daemon {
     }
 
     /// The accounts that hold: name -> why (any hold kind).
-    fn proxy_holds(&self) -> std::collections::HashMap<String, (String, Option<u64>)> {
+    /// Each with its reset and whether it is a spent amount (`credits` or `budget`).
+    fn proxy_holds(&self) -> std::collections::HashMap<String, (String, Option<u64>, bool)> {
         let now = now_ms();
         self.store
             .account_holds()
@@ -2123,10 +2195,38 @@ impl Daemon {
             .into_iter()
             // A hold whose reset has passed is open; skipping its account would keep any task
             // from reaching the gate that clears it (the expired-hold deadlock).
-            .filter(|h| crate::holds::in_force(h, now))
+            // One whose check is due is offered too, so a task goes and checks it (#4590).
+            .filter(|h| crate::holds::kept_from_routing(h, now, self.probes.owner(&h.account)))
             .map(|h| {
                 let why = crate::holds::describe_with(&h, now, self.probes.owner(&h.account));
-                (h.account, (why, h.until_ms))
+                let spent = matches!(h.kind.as_str(), "credits" | "budget");
+                (h.account, (why, h.until_ms, spent))
+            })
+            .collect()
+    }
+
+    /// The sessions the proxy may promise on each account: [`Daemon::llm_free`], but at most
+    /// one on an account that waits for its check.
+    fn routing_free(&self, w: &mason_engine::World) -> std::collections::HashMap<&str, u32> {
+        let now = now_ms();
+        let unverified: Vec<String> = self
+            .store
+            .account_holds()
+            .unwrap_or_default()
+            .into_iter()
+            .filter(|h| crate::holds::awaiting_check(h, now, self.probes.owner(&h.account)))
+            .map(|h| h.account)
+            .collect();
+        self.accounts
+            .iter()
+            .map(|a| {
+                let free = self.llm_free(w, &a.name);
+                let cap = if unverified.contains(&a.name) {
+                    1
+                } else {
+                    u32::MAX
+                };
+                (a.name.as_str(), free.min(cap))
             })
             .collect()
     }
@@ -2138,11 +2238,7 @@ impl Daemon {
         t: &Task,
         now_s: u64,
     ) -> std::collections::BTreeMap<String, crate::proxy::AccountState> {
-        let free: std::collections::HashMap<&str, u32> = self
-            .accounts
-            .iter()
-            .map(|a| (a.name.as_str(), self.llm_free(w, &a.name)))
-            .collect();
+        let free = self.routing_free(w);
         self.proxy_states(
             t,
             &free,
@@ -2177,11 +2273,7 @@ impl Daemon {
     /// The proxy's answer for each queued task that waits for a session: where it would go, or
     /// every account it skipped and why. For `mason resources`.
     pub fn proxy_waits(&self, w: &mason_engine::World) -> Vec<(TaskId, crate::proxy::Choice)> {
-        let free: std::collections::HashMap<&str, u32> = self
-            .accounts
-            .iter()
-            .map(|a| (a.name.as_str(), self.llm_free(w, &a.name)))
-            .collect();
+        let free = self.routing_free(w);
         let holds = self.proxy_holds();
         let now_s = crate::usage::now_secs();
         let mut pace = std::collections::HashMap::new();
@@ -2252,12 +2344,43 @@ impl Daemon {
 
     /// Is this task held back from admission because the project's last post-land run was red
     /// (`verify = "after"`, #1673)? Says why. An urgent task (the fix) is never held; tasks
-    /// already started are not asked.
+    /// already started are not asked. A red of known reds with a fix going holds nothing
+    /// ([`crate::redlane::known_reds_fixes`], #4343).
     pub fn post_land_admission_hold(&self, t: &Task) -> Option<String> {
+        self.post_land_admission_hold_at(t, now_ms())
+    }
+
+    /// [`Daemon::post_land_admission_hold`] as it is at `now` (ms).
+    pub fn post_land_admission_hold_at(&self, t: &Task, now: u64) -> Option<String> {
         if t.priority == Priority::Urgent || crate::redfix::is_red_fix(t) {
             return None;
         }
-        self.landing.post_land_hold(t.project).map(|h| h.reason)
+        match self.world() {
+            Ok(w) => self.post_land_hold_reason(&w, t.project, now),
+            Err(_) => self.holding_post_land(t.project, now).map(|h| h.reason),
+        }
+    }
+
+    /// The project's post-land hold, while it is inside `post_land_hold_max_s` (#4344). Past
+    /// it new work starts again; the hold stays and still bars landing alone.
+    fn holding_post_land(&self, pid: ProjectId, now: u64) -> Option<crate::landing::PostLandHold> {
+        let max_s = self.project(pid).map_or(0, |p| p.post_land_hold_max_s);
+        self.landing
+            .post_land_hold(pid)
+            .filter(|h| !h.past_limit(max_s, now))
+    }
+
+    /// Why the project's post-land hold holds it, if it does.
+    fn post_land_hold_reason(
+        &self,
+        w: &mason_engine::World,
+        pid: ProjectId,
+        now: u64,
+    ) -> Option<String> {
+        let h = self.holding_post_land(pid, now)?;
+        crate::redlane::known_reds_fixes(self, w, pid, &h.red)
+            .is_none()
+            .then_some(h.reason)
     }
 
     /// The queued task that goes next, if an LLM session is free for it.
@@ -2270,17 +2393,24 @@ impl Daemon {
         let in_flight = crate::file_hold::InFlightCache::default();
         let order = crate::blockers::QueueOrder::of(w);
         // Accounts are separate: a full one holds back only its own projects.
-        let free: std::collections::HashMap<&str, u32> = self
-            .accounts
-            .iter()
-            .map(|a| (a.name.as_str(), self.llm_free(w, &a.name)))
-            .collect();
+        let free = self.routing_free(w);
         let holds = self.proxy_holds();
         let now_s = crate::usage::now_secs();
         let pace_cache = std::cell::RefCell::new(std::collections::HashMap::new());
         // The provider proxy picks the account; a task it finds none for waits (task 1641).
         let chosen: std::cell::RefCell<std::collections::HashMap<TaskId, String>> =
             Default::default();
+        // The red pause and the post-land hold are the same for every task of a project.
+        let red_held: std::cell::RefCell<std::collections::HashMap<ProjectId, (bool, bool)>> =
+            Default::default();
+        let red_held = |p: ProjectId| {
+            *red_held.borrow_mut().entry(p).or_insert_with(|| {
+                (
+                    crate::redlane::project_pause(self, w, p, now_ms()).is_some(),
+                    self.post_land_hold_reason(w, p, now_ms()).is_some(),
+                )
+            })
+        };
         let picked = w
             .tasks
             .values()
@@ -2320,10 +2450,18 @@ impl Daemon {
             // A project with a live red fix admits nothing else until it is on the base, or
             // the pause's cap passes (`red_pause_max_s`). The fix itself passes every hold
             // below, whatever its priority.
-            .filter(|t| crate::redlane::hold_for(self, w, t, now_ms()).is_none())
+            .filter(|t| {
+                crate::redfix::is_red_fix(t)
+                    || w.owner_actions.contains_key(&t.id)
+                    || !red_held(t.project).0
+            })
             // A project whose last post-land run was red admits nothing new but the fix (an
             // urgent task); tasks already started go on (#1673).
-            .filter(|t| self.post_land_admission_hold(t).is_none())
+            .filter(|t| {
+                t.priority == Priority::Urgent
+                    || crate::redfix::is_red_fix(t)
+                    || !red_held(t.project).1
+            })
             // A project whose agent cannot be started claims nothing (s1287).
             .filter(|t| !crate::agentbin::holds_claims(self, t.project))
             // A project whose check queue is long starts nothing new (s256).
@@ -2589,6 +2727,7 @@ impl Daemon {
         let mut last = String::new();
         let mut tracker = crate::hung::Tracker::default();
         let mut read_at: Option<std::time::Instant> = None;
+        let mut due: Vec<String> = vec![];
         crate::bg::spawn_loop(self, "compile-watch", move |weak| {
             crate::bg::sleep(std::time::Duration::from_secs(2));
             let Some(d) = weak.upgrade() else {
@@ -2598,12 +2737,19 @@ impl Daemon {
             if read_at.is_none_or(|t| t.elapsed() >= crate::hung::EVERY) {
                 read_at = Some(std::time::Instant::now());
                 crate::hung::check(&d, &mut tracker, now_ms());
+                crate::hung::sample_hosts(&d, now_ms());
                 crate::jobs::stop_overlong_runs(&d, now_ms());
                 crate::hostedcheck::stop_unwanted(&d);
                 crate::node_exec::keep_alive(&d);
                 crate::remote::reap_adopted(&d);
                 crate::remote::reap_untracked(&d);
             }
+            // An account's check falls due, or its window resets, with no event to say so.
+            let (lifted, waiting) = crate::holds::due_accounts(&d, now_ms());
+            if lifted || waiting.iter().any(|a| !due.contains(a)) {
+                d.admit();
+            }
+            due = waiting;
             let c = d.broker.compilation();
             let mut now = format!("{} {}", c.limit, c.used);
             for h in &c.running {
@@ -2673,12 +2819,18 @@ impl Daemon {
 
     fn spawn_sweeper(self: &Arc<Self>) {
         let every = self.cfg.sweep_interval;
+        // Test daemons left behind are looked for now and then, and not by a young daemon.
+        let mut looked = std::time::Instant::now();
         crate::bg::spawn_loop(self, "sweeper", move |weak| {
             crate::bg::sleep(every);
             let Some(d) = weak.upgrade() else {
                 return false;
             };
             crate::sweep::sweep_once(&d);
+            if looked.elapsed() >= crate::test_orphans::EVERY {
+                crate::test_orphans::sweep();
+                looked = std::time::Instant::now();
+            }
             true
         });
     }

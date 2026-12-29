@@ -1726,6 +1726,12 @@ const STEPS: &[&str] = &[
         at_ms    INTEGER NOT NULL,
         PRIMARY KEY (project, sha)
      );",
+    // (#4344) When a post-land hold began, in ms, so that its time limit counts across restarts;
+    // 0: from before this, set when the daemon next starts. Additive.
+    "ALTER TABLE postland_holds ADD COLUMN since INTEGER NOT NULL DEFAULT 0;",
+    // (#4462) A post-land run of a range that was green or red and ran every suite the range
+    // picked: it counts as the verdict of its landings. Additive.
+    "ALTER TABLE postland_runs ADD COLUMN complete INTEGER NOT NULL DEFAULT 0;",
 ];
 
 pub const SCHEMA_VERSION: u32 = STEPS.len() as u32;

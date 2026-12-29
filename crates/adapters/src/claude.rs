@@ -148,6 +148,11 @@ pub fn sanitized_env_for(
     let prefixes: Vec<&str> = std::iter::once("LC_")
         .chain(prefixes.iter().copied().filter(|p| *p != "LC_"))
         .collect();
+    let parent: Vec<(String, String)> = parent.into_iter().collect();
+    // Under the coverage job the agent, and what it starts, keep writing where the job reads.
+    let profile = mason_platform::process::coverage_profile(&|k| {
+        parent.iter().find(|(n, _)| n == k).map(|(_, v)| v.clone())
+    });
     let mut env: Vec<(String, String)> = parent
         .into_iter()
         .filter(|(k, _)| passes(k, cfg!(windows)) || prefixes.iter().any(|p| k.starts_with(p)))
@@ -156,6 +161,9 @@ pub fn sanitized_env_for(
         env.retain(|(ek, _)| ek != k);
         env.push((k.to_string(), v));
     };
+    if let Some((k, v)) = profile {
+        set(&k, v);
+    }
     // No prompts, no credentials, and git cannot reach any remote.
     set("GIT_TERMINAL_PROMPT", "0".into());
     set("GIT_ASKPASS", "/usr/bin/false".into());
@@ -237,6 +245,9 @@ pub struct ClaudeAdapter {
     pub egress: Option<std::sync::Arc<crate::egress::Proxy>>,
     /// The skills a session may use (s1153): the project's, and whether the owner's.
     pub skills: Skills,
+    /// Whether sessions load the auto-memory index the CLI keeps for the owner's
+    /// interactive sessions (`[agent] user_memory`, decision 4283).
+    pub user_memory: bool,
     /// The project's `[edit_check]` (s1427): empty, the sessions get no such hooks.
     pub edit_checks: Vec<EditCheck>,
     /// A local model's base URL (task 1635, no `/v1`): the session is pointed at it with a
@@ -280,6 +291,7 @@ impl ClaudeAdapter {
             sandbox: None,
             egress: None,
             skills: Skills::default(),
+            user_memory: false,
             edit_checks: vec![],
             local_base_url: None,
         }
@@ -470,7 +482,8 @@ impl ClaudeAdapter {
         };
         args.extend(["--permission-mode".into(), mode.into()]);
         // The owner's own user-level settings and instructions apply to their agents (their
-        // choice, docs/decisions/0003; user-level hooks run too). A session that judges
+        // choice, docs/decisions/0003; user-level hooks run too). Their auto-memory index
+        // does not (decision 4283). A session that judges
         // what a develop agent wrote loads nothing else: the worktree's `.claude/settings*.json`
         // and `CLAUDE.md` are the agent's own writing (decision 2313). MASON's guard hooks come
         // in through `--settings`, which this does not touch.
@@ -529,6 +542,7 @@ impl ClaudeAdapter {
     /// The settings file beside `mcp.json`. It puts the command guard (`mason hook
     /// guard`, s1107) in front of every Bash call and the skill guard (`mason hook
     /// skill`, s1153) in front of every Skill call, and carries what `skills` turns off.
+    /// It also turns auto-memory off unless `user_memory` is set.
     /// `mason` is the binary installed next to the MCP bridge. A guard that cannot run
     /// refuses the call (exit 2): any other failure of a hook lets it through.
     fn write_settings(
@@ -554,6 +568,10 @@ impl ClaudeAdapter {
         };
         let hook = |matcher: &str, command: String| json!({"matcher": matcher, "hooks": [{"type": "command", "command": command}]});
         let mut settings = Value::Object(skills.settings.clone());
+        // The CLI has it on by default, and `--setting-sources` does not stop it.
+        if !self.user_memory {
+            settings["autoMemoryEnabled"] = json!(false);
+        }
         settings["hooks"] = json!({"PreToolUse": [
             hook("Bash", guard("guard".into(), "command", "Bash")),
             hook(
@@ -700,7 +718,7 @@ impl AgentAdapter for ClaudeAdapter {
             return Ok(None);
         };
         Ok(crate::hosted::adoptable_invocation(&h.root, run_key)
-            .map(|id| crate::hosted::attach(h, id, &spec)))
+            .map(|id| crate::hosted::reattach_as(h, id, &spec, Dialect::Claude)))
     }
 }
 
@@ -1478,6 +1496,16 @@ pub fn usage_from_limit_info(i: &Value) -> UsageSnapshot {
     }
 }
 
+/// The session id the output of a `dialect` CLI names (a Codex thread id), read by that CLI's
+/// own parser. `None` when the output is another CLI's, or names none. It stops at the first one.
+pub fn session_id_in(dialect: Dialect, output: &str) -> Option<String> {
+    let mut st = ParseState::new(dialect);
+    output.lines().find_map(|line| {
+        parse_line(line, &mut st);
+        st.session_id.clone()
+    })
+}
+
 /// Parse one `stream-json` line. Unknown or malformed lines yield nothing.
 pub fn parse_line(line: &str, st: &mut ParseState) -> Vec<AgentEvent> {
     match st.dialect {
@@ -1935,6 +1963,33 @@ const CLAUDE_FACTS: &[(&str, &str, u64)] = &[
         200_000,
     ),
 ];
+
+/// What a token read from the prompt cache costs on each model, in thousandths of an input
+/// token's price (the published prices; a model not listed costs [`CACHE_READ_PERMILLE`]).
+/// Named by the id a session reports, which may carry a date or a `[1m]` after it.
+const CACHE_READ_PRICES: &[(&str, u64)] = &[
+    ("claude-fable-5-1", 25),
+    ("claude-fable-5-2", 25),
+    ("claude-opus-5-5", 50),
+    ("claude-opus-5-6", 50),
+    ("claude-sonnet-5-5", 50),
+    ("claude-sonnet-5-6", 50),
+];
+
+/// The read price of a model not in [`CACHE_READ_PRICES`]: a tenth of input.
+pub const CACHE_READ_PERMILLE: u64 = 100;
+
+/// The price of a cache read on `model`, in thousandths of an input token's price.
+pub fn cache_read_permille(model: &str) -> u64 {
+    CACHE_READ_PRICES
+        .iter()
+        .find(|(slug, _)| {
+            model
+                .strip_prefix(slug)
+                .is_some_and(|rest| rest.is_empty() || rest.starts_with(['-', '[']))
+        })
+        .map_or(CACHE_READ_PERMILLE, |(_, price)| *price)
+}
 
 fn claude_model_facts() -> Vec<mason_adapter_api::ModelFact> {
     CLAUDE_FACTS
@@ -2919,6 +2974,26 @@ mod tests {
             !c.args.iter().any(|x| x == "--setting-sources"),
             "the rest of the owner's settings still apply"
         );
+    }
+
+    #[test]
+    fn user_memory_is_off_in_the_sessions_settings_unless_the_project_asks() {
+        let mut a = adapter(&[("ANTHROPIC_BASE_URL", "http://127.0.0.1:1")]);
+        let launches = |a: &ClaudeAdapter| {
+            [
+                a.build_command(&spec(StepKind::Develop), None),
+                a.build_command(&spec(StepKind::Review), None),
+                a.build_command(&spec(StepKind::Develop), Some(("sess-1", "note"))),
+            ]
+            .map(|c| settings_of(&c.unwrap()))
+        };
+        for s in launches(&a) {
+            assert_eq!(s["autoMemoryEnabled"], false);
+        }
+        a.user_memory = true;
+        for s in launches(&a) {
+            assert!(s.get("autoMemoryEnabled").is_none(), "{s}");
+        }
     }
 
     #[test]

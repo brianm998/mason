@@ -24,11 +24,9 @@ android_reason = "The reconnect schedule is shared, but the Daemon restarting te
 [feature.view-loading-state]
 description = "A page or the sidebar whose view masond has not sent shows nothing for 1 s, then a spinner naming the page and project, and from 10 s the elapsed time and 'masond is slow to answer'; never a blank page or an empty-list text before the view arrives"
 swift = "done"
-compose = "todo"
+compose = "done"
 ios = "done"
-android = "todo"
-platform_reason = "The Compose task filed after #4213 takes over the same texts and thresholds"
-android_reason = "The Compose task filed after #4213 adds it to the shared module and the Android app"
+android = "done"
 
 [feature.top-bar]
 description = "Back, forward, home; attention indicator; project filter; LLM usage; add task; mute"
@@ -495,6 +493,15 @@ compose = "done"
 ios = "done"
 android = "done"
 
+[feature.landing-batch-cards]
+description = "Each running batch on the Landing page is one small card, closest to landing on top (the daemon's order): its number, its task count, one line on what it is doing and a progress bar, with the warned or stuck colour and reason. A double-click (also Return, the 'Open batch' menu item and the accessibility action) on the Mac, or a tap on iPhone and iPad, opens the batch page; the batch's tasks, suites, CI, badges, steps and estimate are only there"
+swift = "done"
+compose = "todo"
+ios = "done"
+android = "todo"
+platform_reason = "The Swift and iOS monitors share the small cards; the Compose monitor keeps its fuller batch block and the Android phone app lists tasks as lines"
+android_reason = "Not in the Android phone app yet: it has no landing batch block or batch page for it"
+
 [feature.landing-develop-red]
 description = "Each project's landing card says what is known red on its base (\"develop red at <commit>: N tests (fix #A)\"), and each red test of a batch says what is known of it on the base"
 swift = "done"
@@ -505,7 +512,7 @@ platform_reason = "The Android phone app has no landing card or batch page yet; 
 android_reason = "Not in the Android phone app yet: it has no landing batch screen for it"
 
 [feature.landing-conflict-plan]
-description = "Waiting tasks on the landing views show conflict badges (predicted, semantic, resolved ahead) with the evidence on hover or in the detail, a 'difficult' chip with its reason, and each batch line and batch page show the plan note and how many tasks it held out"
+description = "Waiting tasks on the landing views show conflict badges (predicted, semantic, resolved ahead) with the evidence on hover or in the detail, a 'difficult' chip with its reason, and each batch line and batch page show the plan note and how many tasks it held out (Swift and iOS: the Landing page's batch card does not, the batch page does)"
 swift = "done"
 compose = "done"
 ios = "todo"
@@ -514,7 +521,7 @@ platform_reason = "Swift and Compose draw it first; the iOS and Android phone ap
 android_reason = "Not in the Android phone app yet: it has no landing batch screen for it"
 
 [feature.landing-batch-steps]
-description = "The batch page lists the steps the batch went through, earliest first: name, round (when there is more than one), local start time, duration (a live 'running for' on the open step) and outcome; fix-forward is a step of its own; the page header has the 'Nothing reported for' line; a click on a running batch's card, or on its line in Home's landing preview, opens the page"
+description = "The batch page lists the steps the batch went through, earliest first: name, round (when there is more than one), local start time, duration (a live 'running for' on the open step) and outcome; fix-forward is a step of its own; the page header has the 'Nothing reported for' line; a running batch's card (a double-click on the Mac, a tap on iPhone and iPad, a click in Compose), or its line in Home's landing preview, opens the page"
 swift = "done"
 compose = "done"
 ios = "done"
@@ -531,8 +538,17 @@ android = "todo"
 platform_reason = "The Android phone app has no batch page yet"
 android_reason = "Not in the Android phone app yet: it has no landing batch page for it"
 
+[feature.landing-batch-page]
+description = "The batch page reads state and progress first (card line, progress bar, landing estimate, stuck or warned reason, Express), then the step strip, what is happening now, the batch's tasks as task cards, red tests and repairs, the steps, suite runs and split, why these tasks (rank, plan, tasks kept out, conflict resolver runs), and links and commits; two columns on a wide window"
+swift = "done"
+compose = "done"
+ios = "done"
+android = "todo"
+platform_reason = "The Swift, iOS and Compose monitors have the page; the Android phone app has no landing batch page"
+android_reason = "Not in the Android phone app yet: it has no landing batch page for it"
+
 [feature.landing-eta]
-description = "A running batch shows when it lands if green and what each red round adds ('lands ~07:25 if green, +~40 min per red round'; while red it counts from the next round), and each planned group of the queue shows 'lands ~HH:MM'"
+description = "A running batch shows (Swift and iOS: on its batch page) when it lands if green and what each red round adds ('lands ~07:25 if green, +~40 min per red round'; while red it counts from the next round), and each planned group of the queue shows 'lands ~HH:MM'"
 swift = "done"
 compose = "done"
 ios = "done"
@@ -552,7 +568,7 @@ platform_reason = "Deliberate: the wide pages do not fit a phone; the iPad and d
 android_reason = "Deliberately not required: the Android phone app has its own navigation and the iOS series does not ask it to copy this"
 
 [feature.landing-batch-ci]
-description = "The landing page shows each batch's CI under it: per workflow the jobs queued, running, passed and failed (failed in the alert colour), 'queued for a runner' while none has started, and a link that opens the run's http(s) address"
+description = "Each batch's CI is shown (Swift and iOS: on the batch page; Compose: under the batch on the landing page): per workflow the jobs queued, running, passed and failed (failed in the alert colour), 'queued for a runner' while none has started, and a link that opens the run's http(s) address"
 swift = "done"
 compose = "done"
 ios = "done"
@@ -560,7 +576,7 @@ android = "todo"
 android_reason = "Not in the first Android phone app (stage 469): the Android module has no screen for it yet"
 
 [feature.landing-step-strip]
-description = "Each running batch shows the canonical landing steps with the current one's progress, time in step against its usual time, and a stuck step in the alert colour; the batch page lists every step and round"
+description = "Each running batch shows the canonical landing steps with the current one's progress, time in step against its usual time, and a stuck step in the alert colour (Swift and iOS: on the batch page and Home's landing preview, not the Landing page's batch card; Compose: on the batch block too); the batch page lists every step and round"
 swift = "done"
 compose = "done"
 ios = "done"
@@ -592,7 +608,7 @@ ios = "done"
 android = "done"
 
 [feature.landing-batch-badges]
-description = "Every landing batch and planned group shows its rank and priority, a client-only badge, and which batch or task it is kept apart from or waits on, with the reason (predicted conflict, overlap, lane, cap)"
+description = "Every landing batch (Swift and iOS: on the batch page) and planned group shows its rank and priority, a client-only badge, and which batch or task it is kept apart from or waits on, with the reason (predicted conflict, overlap, lane, cap)"
 swift = "done"
 ios = "done"
 compose = "done"
@@ -632,7 +648,7 @@ ios = "done"
 android = "done"
 
 [feature.landing-task-cards]
-description = "Landing shows tasks as cards; a visible drag edge widens a project's card and its task cards grow"
+description = "Landing shows tasks as cards (Swift and iOS: the planned and queued ones; a batch's tasks are on its page); a visible drag edge widens a project's card and its task cards grow"
 swift = "done"
 ios = "done"
 compose = "done"

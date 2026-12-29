@@ -7,7 +7,7 @@
 //! for that watch, and a freeze of its own source that a green batch of other work does not lift.
 
 use crate::daemon::{now_ms, Daemon};
-use mason_core::{Effect, EventKind, Priority, ProjectId, TrustSource};
+use mason_core::ProjectId;
 use mason_store::Store;
 use std::collections::BTreeMap;
 use std::sync::Arc;
@@ -48,52 +48,46 @@ pub fn record_confirmed(d: &Arc<Daemon>, pid: ProjectId, c: &Confirmed) -> bool 
     let now = now_ms();
     let first = names[0];
     let sig = crate::redfix::signature(first.0, c.tip);
-    let fix = c.covering.or_else(|| {
-        let _g = crate::basecheck::FILING
-            .lock()
-            .unwrap_or_else(|e| e.into_inner());
-        let error = format!("test {} fails", first.1);
-        if let Ok(w) = d.world() {
-            let open = w.tasks.iter().find(|(_, t)| {
-                t.project == pid
-                    && !t.state.is_terminal()
-                    && mason_testing::basered::is_title_for(&t.title, first.0, &error)
-            });
-            if let Some((id, _)) = open {
-                return Some(id.0);
-            }
+    let mut red = crate::incident::Red::new(pid, first.0, c.tip);
+    red.names = names.iter().map(|(_, t)| t.to_string()).collect();
+    red.output = c.body;
+    red.evidence = format!("Confirmed red at {}: {}", short(c.tip), c.reason);
+    let fix = match c.covering {
+        Some(n) => {
+            crate::incident::attach(d, n, &red);
+            Some(n)
         }
-        d.emit(EventKind::TaskFiled {
-            project: pid,
-            title: mason_testing::basered::title(first.0, short(c.tip), &error),
-            body: format!(
-                "{}\n\nTests of `{}` that fail at this tip:\n{}\n\n{}\n",
-                c.body.trim_end(),
-                first.0,
-                c.failing
-                    .get(first.0)
-                    .into_iter()
-                    .flatten()
-                    .map(|t| format!("- `{t}`"))
-                    .collect::<Vec<_>>()
-                    .join("\n"),
-                crate::redfix::mark_line(&sig)
-            ),
-            priority: Priority::Urgent,
-            trust: TrustSource::Owner,
-            explored: false,
-            proposed: false,
-            blockers: vec![],
-            not_before: None,
-        })
-        .ok()
-        .and_then(|a| {
-            a.effects.iter().find_map(|e| match e {
-                Effect::TaskCreated { task } => Some(task.0),
-                _ => None,
+        None => {
+            let error = format!("test {} fails", first.1);
+            let known = || {
+                let w = d.world().ok()?;
+                let open = w.tasks.iter().find(|(_, t)| {
+                    t.project == pid
+                        && !t.state.is_terminal()
+                        && mason_testing::basered::is_title_for(&t.title, first.0, &error)
+                });
+                open.map(|(id, _)| id.0)
+            };
+            crate::incident::report(d, &red, known, || {
+                Some(crate::incident::Filing::urgent(
+                    mason_testing::basered::title(first.0, short(c.tip), &error),
+                    format!(
+                        "{}\n\nTests of `{}` that fail at this tip:\n{}\n\n{}\n",
+                        c.body.trim_end(),
+                        first.0,
+                        c.failing
+                            .get(first.0)
+                            .into_iter()
+                            .flatten()
+                            .map(|t| format!("- `{t}`"))
+                            .collect::<Vec<_>>()
+                            .join("\n"),
+                        crate::redfix::mark_line(&sig)
+                    ),
+                ))
             })
-        })
-    });
+        }
+    };
     let fix_text = fix.map(|t| format!("task #{t}")).unwrap_or_default();
     for (suite, tests) in c.failing {
         for t in tests {

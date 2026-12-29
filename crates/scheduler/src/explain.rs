@@ -1,6 +1,6 @@
 // SPDX-License-Identifier: GPL-3.0-or-later
 
-use crate::plan::{Kind, ThermalHold};
+use crate::plan::{Kind, LandingIdle, ThermalHold};
 
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum WaitCause {
@@ -52,6 +52,14 @@ pub enum WaitCause {
         resource: String,
         held: u32,
         limit: u32,
+    },
+    /// The units of the resource that are left are kept for a landing batch: other work may hold
+    /// `limit` of them and holds `held`. `idle` is set while no batch waits or holds anything.
+    KeptForLanding {
+        resource: String,
+        held: u32,
+        limit: u32,
+        idle: Option<LandingIdle>,
     },
 }
 
@@ -273,6 +281,7 @@ impl Wait {
             WaitCause::Unknown { .. } => "unknown",
             WaitCause::InteractiveShare { .. } => "interactive-share",
             WaitCause::DebtShare { .. } => "debt-share",
+            WaitCause::KeptForLanding { .. } => "kept-for-landing",
         }
     }
 
@@ -301,7 +310,8 @@ pub fn cause_class(cause: &WaitCause) -> String {
         | WaitCause::TooBig { resource, .. }
         | WaitCause::Unknown { resource }
         | WaitCause::InteractiveShare { resource, .. }
-        | WaitCause::DebtShare { resource, .. } => resource_class(resource),
+        | WaitCause::DebtShare { resource, .. }
+        | WaitCause::KeptForLanding { resource, .. } => resource_class(resource),
         WaitCause::Exclusive => "exclusive".into(),
         WaitCause::Memory { .. } => "memory".into(),
         WaitCause::Disk { .. } => "disk-floor".into(),
@@ -539,6 +549,28 @@ fn explain_cause(w: &Wait, now_ms: u64) -> String {
         } => format!(
             "Waiting: interactive runs hold {held} of the {limit} {resource} units they may take while pipeline work waits"
         ),
+        WaitCause::KeptForLanding {
+            resource,
+            held,
+            limit,
+            idle,
+        } => {
+            let idle = idle.map_or_else(String::new, |i| {
+                let mins = now_ms.saturating_sub(i.since) / 60_000;
+                let after = i.release_after_ms.map_or_else(String::new, |ms| {
+                    let s = ms / 1000;
+                    if s % 60 == 0 {
+                        format!("; released after {} min", s / 60)
+                    } else {
+                        format!("; released after {s} s")
+                    }
+                });
+                format!(", but no landing batch has waited or run for {mins} min{after}")
+            });
+            format!(
+                "Waiting: the other {resource} units are kept for landing{idle}; other work holds {held} of the {limit} it may take"
+            )
+        }
         WaitCause::DebtShare {
             resource,
             held,

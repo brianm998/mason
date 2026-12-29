@@ -505,6 +505,8 @@ fn the_smoke_set_runs_whatever_the_groups_of_its_tests() {
 #[test]
 fn a_level_widened_to_full_is_filtered_and_only_an_override_runs_everything() {
     let fx = start(Setup {
+        // A migration has no measured pick, so the level is whole in the test step (4060).
+        edit: Some("echo '// x' > crates/pk/src/migrations.rs"),
         overrides: &[(KEY_LEVEL, "full")],
         ..Default::default()
     });

@@ -166,6 +166,8 @@ fn the_pause_lifts_at_its_cap_and_the_owner_is_told_once() {
     let a = redlane::alerts(&d, &w, 1_000 + 2 * H + 5);
     assert_eq!(a.len(), 1, "{a:?}");
     assert_eq!(a[0].0, "red-pause-lifted:scratch");
+    assert!(a[0].2.contains("red_pause_max_s"));
+    assert!(a[0].2.contains("red_lane_max_s"));
     assert!(a[0].2.contains(&format!("#{}", f.id.0)), "{}", a[0].2);
 }
 
@@ -177,6 +179,27 @@ fn a_cap_of_zero_turns_the_pause_off() {
     let w = world_of(&[(&f, State::Developing, Some(1)), (&t, State::Queued, None)]);
     assert_eq!(redlane::hold_for(&d, &w, &w.tasks[&t.id], 2), None);
     assert!(redlane::alerts(&d, &w, 100 * H).is_empty());
+}
+
+#[test]
+fn a_lane_limit_of_zero_turns_off_the_lane_and_not_the_pause() {
+    let (_s, d, pid) = started("red_lane_max_s = 0\n");
+    let f = fix(&d, pid, 1);
+    let t = other(&d, pid, 1, Priority::Normal);
+    let w = world_of(&[(&f, State::Landing, Some(1)), (&t, State::Queued, None)]);
+    let cap = d.project(pid).unwrap().red_lane_max_s;
+    assert!(!redlane::fix_holds_landing(
+        &w,
+        pid,
+        cap,
+        2,
+        &[f.id],
+        &|_| false
+    ));
+    assert_eq!(
+        redlane::hold_for(&d, &w, &w.tasks[&t.id], 2).unwrap().fix,
+        f.id
+    );
 }
 
 #[test]
@@ -237,7 +260,7 @@ fn a_red_fix_in_landing_holds_the_queue_only_while_it_can_move() {
     assert!(holds(&w, 3 * 3600, 10, &never));
     // Held back by a freeze for another fix: it cannot form a batch, so it holds nothing.
     assert!(!holds(&w, 3 * 3600, 10, &|t| t == f.id));
-    // Past the cap, or with the pause off.
+    // Past the cap, or with the lane off.
     assert!(!holds(&w, 3600, 5 + 2 * H, &never));
     assert!(!holds(&w, 0, 10, &never));
     // Waiting for the owner's approval, or paused: it cannot move.
@@ -254,4 +277,43 @@ fn a_red_fix_in_landing_holds_the_queue_only_while_it_can_move() {
     let mut w = world_of(&[(&f, State::Landing, Some(5))]);
     w.tasks.get_mut(&f.id).unwrap().project = ProjectId(pid.0 + 1);
     assert!(!holds(&w, 3 * 3600, 10, &never));
+}
+
+/// A known-red ledger entry of the `cargo` suite that names `fix`.
+fn known(d: &Arc<Daemon>, test: &str, error: &str, fix: TaskId) {
+    let now = mason_daemon::daemon::now_ms();
+    d.store
+        .ledger_seen_red_with("cargo", test, "base", "abc", now, error, "scratch", now + H)
+        .unwrap();
+    d.store.ledger_set_fix("cargo", test, fix.0).unwrap();
+}
+
+#[test]
+fn a_named_known_red_with_a_live_fix_does_not_pause_the_project() {
+    let (_s, d, pid) = started("");
+    let f = fix(&d, pid, 1);
+    let t = other(&d, pid, 1, Priority::Normal);
+    let w = world_of(&[(&f, State::Developing, Some(5)), (&t, State::Queued, None)]);
+    known(&d, "a::b", "assertion failed: left == right", f.id);
+    assert_eq!(redlane::hold_for(&d, &w, &w.tasks[&t.id], 10), None);
+    assert!(redlane::view(&d, &w, 10).is_empty());
+    let said = redlane::goes_on(&d, &w, pid, 10).expect("said");
+    assert_eq!(
+        said,
+        format!("known red: a::b (fix #{}); other work goes on", f.id.0)
+    );
+    // A second name of the same fix with no recorded error holds again.
+    known(&d, "c::d", "", f.id);
+    assert!(redlane::hold_for(&d, &w, &w.tasks[&t.id], 10).is_some());
+    assert_eq!(redlane::goes_on(&d, &w, pid, 10), None);
+}
+
+#[test]
+fn a_build_red_still_pauses_the_project() {
+    let (_s, d, pid) = started("");
+    let f = fix(&d, pid, 1);
+    let t = other(&d, pid, 1, Priority::Normal);
+    let w = world_of(&[(&f, State::Developing, Some(5)), (&t, State::Queued, None)]);
+    known(&d, "build", "error[E0061]: wrong arguments", f.id);
+    assert!(redlane::hold_for(&d, &w, &w.tasks[&t.id], 10).is_some());
 }

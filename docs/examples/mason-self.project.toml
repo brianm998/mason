@@ -77,6 +77,16 @@ cooldown_h = 24
 # when_quiet = "30m"
 # max_tickets = 6
 
+# When masond runs on a Mac, the macOS checks of the full run can run there instead of on GitHub,
+# whose macOS runners may never be assigned: add `inputs = { macos = "false" }` to `full-ci` above
+# (no job of the run then needs a macOS runner) and this second schedule. A red of it files a task
+# and shows on the project card. The macOS half of `cargo test` needs a `cargo-workspace` run on
+# that Mac too (a `suites` schedule of its own, or add it to the list).
+# [schedule.nightly-mac]
+# kind = "suites"
+# at = "02:00"
+# suites = ["exit-scripts-macos", "monitors-macos", "ios-macos", "swift-clients"]
+
 # A full test without a CI workflow (#783, decision 0799): every listed suite, whole, on the base
 # tip, here or on GitHub (as the remote switch says), as work below every task. Omit `suites` for
 # every suite of the Test step and the landing tiers. Use it instead of `full-ci` above, not beside it.

@@ -5,6 +5,7 @@
 //! If the controller (the daemon) dies, the host keeps running and keeps
 //! journaling; a new controller reattaches by byte offset.
 
+use crate::memory::{self, Reader};
 use crate::protocol::{self, Frame, ProtoError, DATA_CHUNK};
 use crate::registry::{now_ms, proc_start, write_kv, ExitRecord};
 use mason_platform::net::{UnixListener, UnixStream};
@@ -53,6 +54,9 @@ pub fn sock_path(dir: &Path) -> PathBuf {
 /// How often a host looks at its step's process tree and records it.
 const TREE_EVERY: Duration = Duration::from_secs(2);
 
+/// How long the rest of a step has to end after one of its processes was killed for its memory.
+const MEMORY_GRACE_MS: u32 = 2000;
+
 /// How often a host whose command has ended looks whether its directory is still there.
 const DIR_EVERY: Duration = Duration::from_secs(1);
 
@@ -87,6 +91,10 @@ pub struct HostConfig {
     /// child exits before the host goes away (files stay on disk).
     pub linger: Duration,
     pub heartbeat: Duration,
+    /// The most real memory one process of the command may use, in MB. 0: no limit.
+    pub memory_limit_mb: u64,
+    /// The command is an agent's session: a process over the limit is ended without it.
+    pub agent: bool,
 }
 
 #[derive(Default)]
@@ -131,6 +139,7 @@ pub const PINNED_ENV: &[&str] = &[
     "MASON_RUN_BUDGET_S",
     "MASON_RUN_BUDGET_MARGIN_S",
     "MASON_RUN_BUDGET_FLOOR_S",
+    crate::memory::LIMIT_ENV,
 ];
 
 pub fn run(cfg: HostConfig) -> io::Result<()> {
@@ -148,6 +157,17 @@ pub fn run_reading(
     cfg: HostConfig,
     table: fn() -> Vec<process::ProcEntry>,
     accepted: fn(),
+) -> io::Result<()> {
+    run_measuring(cfg, table, accepted, Reader::default())
+}
+
+/// [`run_reading`] with the step's memory read by `memory`.
+#[doc(hidden)]
+pub fn run_measuring(
+    cfg: HostConfig,
+    table: fn() -> Vec<process::ProcEntry>,
+    accepted: fn(),
+    memory: Reader,
 ) -> io::Result<()> {
     fs::create_dir_all(&cfg.dir)?;
     let sock_path = sock_path(&cfg.dir);
@@ -234,6 +254,7 @@ pub fn run_reading(
             ("sock", sock_path.display().to_string()),
             ("started_ms", now_ms().to_string()),
             ("heartbeat_ms", cfg.heartbeat.as_millis().to_string()),
+            ("agent", cfg.agent.to_string()),
         ],
     )?;
 
@@ -332,6 +353,13 @@ pub fn run_reading(
         let s = shared.clone();
         thread::spawn(move || watch_tree(&s, table))
     });
+
+    // Stop the step when one of its processes uses more memory than it may.
+    if child_pid > 0 && cfg.memory_limit_mb > 0 {
+        let s = shared.clone();
+        let journal = journal.try_clone()?;
+        thread::spawn(move || watch_memory(&s, &memory, journal));
+    }
 
     // Connections are taken by a thread that blocks in `accept`, so an idle host does not wake.
     let closing = Arc::new(AtomicBool::new(false));
@@ -434,6 +462,51 @@ fn watch_tree(s: &Shared, table: fn() -> Vec<process::ProcEntry>) {
         crate::registry::write_tree(&s.cfg.dir, tree.entries());
     }
     lock(s).tree = tree;
+}
+
+/// Read the memory of the step's processes every [`memory::EVERY`] until the command has exited,
+/// and stop the first that is over the limit. The stop is on disk, and in the journal, before
+/// anything is killed: the exit that follows is then never read as a plain failure.
+fn watch_memory(s: &Shared, reader: &Reader, mut journal: File) {
+    let limit_mb = s.cfg.memory_limit_mb;
+    loop {
+        let g = lock(s);
+        let (g, _) =
+            s.cv.wait_timeout_while(g, memory::EVERY, |g| g.exit.is_none())
+                .unwrap_or_else(|e| e.into_inner());
+        if g.exit.is_some() {
+            return;
+        }
+        let recorded = g.tree.entries().to_vec();
+        drop(g);
+        let Some((pid, used_mb)) = memory::largest(reader, s.child_pid, &recorded)
+            .filter(|(_, used_mb)| *used_mb > limit_mb)
+        else {
+            continue;
+        };
+        // It must not grow while the stop is written down.
+        let _ = process::signal_process(pid, Signal::Stop);
+        let why = memory::Why::Limit { limit_mb };
+        let stop = memory::Stop::new(why, pid, used_mb, &s.cfg.dir, !s.cfg.agent);
+        let _ = stop.write(&s.cfg.dir);
+        crate::registry::note_stop(&s.cfg.dir, "memory limit", &stop.text());
+        if s.cfg.agent {
+            // The session's output is a protocol, so nothing is added to it.
+            memory::kill_tree(pid);
+            continue;
+        }
+        {
+            let mut g = lock(s);
+            let msg = format!("\nstep-host: {}\n", stop.text());
+            if g.exit.is_none() && journal.write_all(msg.as_bytes()).is_ok() {
+                g.size += msg.len() as u64;
+            }
+        }
+        s.cv.notify_all();
+        memory::kill_tree(pid);
+        stop_child(s, MEMORY_GRACE_MS);
+        return;
+    }
 }
 
 fn write_heartbeat(cfg: &HostConfig) {

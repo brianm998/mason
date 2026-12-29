@@ -9,7 +9,7 @@ A filed task says how much testing it needs with one word. The word is stored on
 | `none`   | Lint and the build only. No test targets. The test step still runs the suites that need nothing. |
 | `smoke`  | Lint, build and the smoke set (`.mason/smoke-tests.txt`). The test step still runs the suites that need nothing. |
 | `medium` | The default. The tests the coverage selector picks for the changed files, plus the smoke set (and the regression set when C0 code is touched). |
-| `full`   | Full regression: the whole cargo workspace, the regression set (`.mason/regression-tests.txt`), all exit scripts, and the client suites when clients are touched, at the test step and in the landing batch. |
+| `full`   | Full regression in the landing batch and the runs after it: the whole cargo workspace, the regression set (`.mason/regression-tests.txt`), all exit scripts, and the client suites when clients are touched. The test step of a filed `full` picks as `medium` does and always adds the regression set. |
 
 Anything else is refused with this list. A task filed with no level is `medium`.
 
@@ -34,7 +34,8 @@ accepted.
 
 - "Fix a typo in one label" is `smoke`.
 - "Rename a private helper in one crate" is `medium`.
-- "Change landing's merge rule" or "rewrite the scheduler" is `full`.
+- "Change landing's merge rule" or "rewrite the scheduler" is `full`: its test step runs the
+  selected tests and the regression set, and everything runs when it lands.
 - A change to a README only is `none`.
 
 An interactive agent asks the user before filing when the level is unclear. An automated filer
@@ -49,6 +50,12 @@ widened by the selector (C0 code: at least `medium`; a path no coverage pick can
 reaches every target, such as `Cargo.toml`, `.mason/**`, a migration or `build.rs`: `full`), never
 narrowed unless `override`. It is said on the step ("testing level: filed smoke, widened to
 medium: C0 code in x.rs") and in `mason task show`. A batch runs the widest level of its members.
+A task filed `full` with no widening narrows in the test step: the `medium` pick (changed files and
+coverage, plus the smoke set) and always the regression set, with the exit scripts and client suites
+selected as at `medium`. Its level line says "testing level: full: selected tests now, everything at
+landing". The test step still runs whole for a level the selector widened to `full` (no coverage pick
+can place the change), and for a change of that kind filed as `full`, and for `full` with `override`,
+which means exactly that level. Landing is the same in every case.
 At `none` and `smoke` the test step still runs every suite that needs nothing: no build of its own
 and no `uses`, its own or its environment's (the shell guards, the format check). They take seconds
 and no slot, and the landing `lint` tier would fail on the same findings. The step's level line

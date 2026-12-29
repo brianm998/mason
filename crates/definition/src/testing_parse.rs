@@ -20,6 +20,8 @@ pub const SUITE_KEYS: &[&str] = &[
     "build",
     "parser",
     "min_tests",
+    "unit",
+    "memory_limit_mb",
     "level",
     "uses",
     "env",
@@ -288,6 +290,10 @@ pub fn parse(doc: &DocumentMut, out: &mut Vec<Problem>) -> Testing {
                     Some(n) if (0..=i64::from(u32::MAX)).contains(&n) => s.min_tests = n as u32,
                     _ => out.push(Problem::new(&path, "must be a whole number")),
                 },
+                "memory_limit_mb" => match v.as_integer() {
+                    Some(n) if n >= 0 => s.memory_limit_mb = Some(n as u64),
+                    _ => out.push(Problem::new(&path, "must be a whole number of MB")),
+                },
                 "check" => match string(v, &path, out) {
                     Some(k) if mason_testing::CHECK_KINDS.contains(&k.as_str()) => {
                         s.check = Some(k)
@@ -296,6 +302,11 @@ pub fn parse(doc: &DocumentMut, out: &mut Vec<Problem>) -> Testing {
                     None => {}
                 },
                 "build" => s.build = string(v, &path, out),
+                "unit" => {
+                    if let Some(unit) = string(v, &path, out) {
+                        s.unit = unit;
+                    }
+                }
                 "level" => s.level = string(v, &path, out).unwrap_or_default(),
                 "uses" => {
                     s.uses = uses(v, &path, out);

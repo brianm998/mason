@@ -71,14 +71,14 @@ fn a_job_that_is_red_then_fixed_is_red_then_green_on_the_same_branch() {
     std::fs::write(dir.join("red.integration"), "x").unwrap();
     commit(&dir, "breaks the job");
     let id = mason_core::TaskId(77);
-    let r = batch_jobs::prove(&w.d, &p, &dir, id, &jobs(), &|_| {});
+    let r = batch_jobs::prove(&w.d, &p, &dir, id, &jobs(), "check", &|_| {});
     assert!(matches!(r, Proof::Red(_)), "{r:?}");
     // A job the red CI did not name is not the one proved.
-    let other = batch_jobs::prove(&w.d, &p, &dir, id, &["lint".to_string()], &|_| {});
+    let other = batch_jobs::prove(&w.d, &p, &dir, id, &["lint".to_string()], "check", &|_| {});
     assert!(matches!(other, Proof::Green(_)), "{other:?}");
     std::fs::remove_file(dir.join("red.integration")).unwrap();
     commit(&dir, "fixes it");
-    let r = batch_jobs::prove(&w.d, &p, &dir, id, &jobs(), &|_| {});
+    let r = batch_jobs::prove(&w.d, &p, &dir, id, &jobs(), "check", &|_| {});
     assert!(matches!(r, Proof::Green(_)), "{r:?}");
     assert_eq!(triggers(&log), 3);
 }
@@ -124,6 +124,27 @@ const CHECKS: &str = "#!/bin/sh\nif [ \"$1\" = integration ]; then [ -f red.inte
 /// A task whose develop step commits `file` (after a pause, so the test can write down the job
 /// the task was sent back for before its test step starts); then its test step runs.
 fn start(file: &str) -> (Scratch, std::sync::Arc<mason_daemon::Daemon>, PathBuf) {
+    let log = std::sync::Mutex::new(PathBuf::new());
+    let ci = |s: &Scratch| {
+        let (trigger, status, l) = ci_scripts(s.root.path(), &s.origin);
+        *log.lock().unwrap() = l;
+        format!(
+            "[ci]\nkind = \"command\"\ntrigger = \"{}\"\nstatus = \"{}\"\npoll_s = 1\ntimeout_s = 300\n",
+            q(&trigger),
+            q(&status)
+        )
+    };
+    let (s, d) = start_ci(file, &ci, |_| {});
+    let l = log.lock().unwrap().clone();
+    (s, d, l)
+}
+
+/// [`start`] with the project's `[ci]` section and the daemon's settings given.
+fn start_ci(
+    file: &str,
+    ci: &dyn Fn(&Scratch) -> String,
+    tune: impl FnOnce(&mut mason_daemon::config::DaemonConfig),
+) -> (Scratch, std::sync::Arc<mason_daemon::Daemon>) {
     let s = Scratch::new(
         "true",
         json!({"steps": {"develop": [[
@@ -133,22 +154,17 @@ fn start(file: &str) -> (Scratch, std::sync::Arc<mason_daemon::Daemon>, PathBuf)
             {"call": {"tool": "submit_change", "args": {"summary": "change", "head": "$HEAD"}}}
         ]]}}),
     );
-    let (trigger, status, log) = ci_scripts(s.root.path(), &s.origin);
-    s.write_project(
-        "scratch",
-        "true",
-        &format!(
-            "[ci]\nkind = \"command\"\ntrigger = \"{}\"\nstatus = \"{}\"\npoll_s = 1\ntimeout_s = 300\n",
-            q(&trigger),
-            q(&status)
-        ),
-    );
+    let section = ci(&s);
+    s.write_project("scratch", "true", &section);
     s.push_files(
         &[(".mason/mason.toml", DEFINITION), ("checks.sh", CHECKS)],
         "project setup",
     );
-    let d = s.start_with(|c| c.env_retry = std::time::Duration::from_millis(200));
-    (s, d, log)
+    let d = s.start_with(|c| {
+        c.env_retry = std::time::Duration::from_millis(200);
+        tune(c);
+    });
+    (s, d)
 }
 
 fn file_it(d: &std::sync::Arc<mason_daemon::Daemon>) -> TaskId {
@@ -188,4 +204,39 @@ fn a_green_job_is_proved_once_and_the_task_lands() {
         batch_jobs::owed(&d.task_dir(t)).is_empty(),
         "a green proof is not carried"
     );
+}
+
+#[test]
+fn a_pending_ci_proof_is_an_open_run_and_is_not_restarted_as_silent() {
+    let gate = tempfile::tempdir().unwrap();
+    let go = gate.path().join("go");
+    // A CI that answers `pending` until the gate file is there.
+    let status = format!(
+        "if [ -f '{}' ]; then echo green; else echo pending; fi",
+        go.display()
+    );
+    let ci = format!(
+        "[ci]\nkind = \"command\"\ntrigger = \"echo $MASON_SHA\"\nstatus = \"{}\"\npoll_s = 1\ntimeout_s = 600\n",
+        q(&status)
+    );
+    let (_s, d) = start_ci("ok.txt", &|_| ci.clone(), |c| {
+        // Short, so the driven clock passes both while the last poll is still fresh.
+        c.health.limits.stuck_min_ms = 60_000;
+        c.health.limits.host_silent_ms = 60_000;
+    });
+    let t = file_it(&d);
+    let hosts = d.cfg.hosts_dir();
+    let runs = || mason_daemon::remote_runs::of_task(&hosts, t.0);
+    wait_for("the CI proof to be a polled open run", 300, || {
+        runs().iter().any(|r| r.polled_ms.is_some())
+    });
+    assert_eq!(runs()[0].kind, "test step");
+    let w = d.world().unwrap();
+    let run = w.open_run(t);
+    let late = mason_daemon::daemon::now_ms() + 120_000;
+    assert!(mason_daemon::never_polled::silent_pass(&d, &w, late).is_empty());
+    assert_eq!(d.world().unwrap().open_run(t), run);
+    std::fs::write(&go, "").unwrap();
+    wait_state(&d, t, State::Landed, 300);
+    assert!(runs().is_empty(), "the entry is finished with the proof");
 }

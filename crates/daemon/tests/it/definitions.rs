@@ -1238,7 +1238,10 @@ fn the_cargo_suites_set_the_test_wait_floor_and_keep_a_given_one() {
             .replace("{packages}", "")
             .replace("{tests}", "a::b");
         let mut sh = std::process::Command::new("bash");
+        // From the repository root, as a step runs it: `exit-scripts-macos` reads its list of
+        // scripts relative to the working directory.
         sh.args(["-c", &command])
+            .current_dir(&root)
             .env("MASON_GATES", stubs.path())
             .env("MASON_SHARD", "1")
             .env("MASON_SHARDS", "2")
@@ -1282,6 +1285,7 @@ fn the_cargo_suites_set_the_test_wait_floor_and_keep_a_given_one() {
             "cargo-workspace",
             "exit-scripts",
             "exit-scripts-landing",
+            "exit-scripts-macos",
             "regression"
         ]
     );

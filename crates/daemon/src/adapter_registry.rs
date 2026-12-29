@@ -13,6 +13,7 @@ use crate::config::{ProjectCfg, Provider};
 use crate::providers::{Billing, Tier, Where};
 use mason_adapter_api::editcheck::EditCheck;
 use mason_adapter_api::AgentAdapter;
+use mason_adapters::claude::Dialect;
 use mason_adapters::{hosted::HostLaunch, sandbox::SandboxPolicy, skills::Skills};
 use std::path::PathBuf;
 use std::sync::Arc;
@@ -31,6 +32,8 @@ pub struct Build<'a> {
     pub egress: Option<Arc<mason_adapters::egress::Proxy>>,
     /// Skills from the base commit (`None`: the adapter's default).
     pub skills: Option<Skills>,
+    /// `[agent] user_memory`, for an adapter whose CLI keeps an auto-memory index.
+    pub user_memory: bool,
     pub edit_checks: Vec<EditCheck>,
     /// The account's own env file (task 1631); `None`: the adapter's default one.
     pub env_file: Option<PathBuf>,
@@ -56,6 +59,8 @@ pub struct AdapterDesc {
     pub billing: &'static [Billing],
     /// Does the adapter load skills (so the daemon reads them from the base commit for it)?
     pub skills: bool,
+    /// Which parser reads the CLI's output, its session id included.
+    pub dialect: Dialect,
     /// The CLI path the project sets, if it does.
     pub bin: fn(&ProjectCfg) -> Option<PathBuf>,
     /// The efforts the CLI accepts.
@@ -156,6 +161,7 @@ fn build_claude(b: &Build) -> Box<dyn AgentAdapter> {
     if let Some(s) = b.skills.clone() {
         a.skills = s;
     }
+    a.user_memory = b.user_memory;
     a.edit_checks = b.edit_checks.clone();
     Box::new(a)
 }
@@ -205,6 +211,7 @@ pub static ADAPTERS: &[AdapterDesc] = &[
             Billing::Api,
         ],
         skills: true,
+        dialect: Dialect::Claude,
         bin: claude_bin,
         effort_levels: || {
             mason_adapters::claude::EFFORT_LEVELS
@@ -233,6 +240,7 @@ pub static ADAPTERS: &[AdapterDesc] = &[
             Billing::Api,
         ],
         skills: false,
+        dialect: Dialect::Codex,
         bin: codex_bin,
         effort_levels: || {
             mason_adapters::codex::EFFORT_LEVELS
@@ -259,6 +267,7 @@ pub static ADAPTERS: &[AdapterDesc] = &[
         default_host: "cloudcode-pa.googleapis.com",
         billing: &[Billing::Free],
         skills: false,
+        dialect: Dialect::Antigravity,
         bin: agy_bin,
         effort_levels: || {
             mason_adapters::antigravity::EFFORT_LEVELS
@@ -287,6 +296,7 @@ pub static ADAPTERS: &[AdapterDesc] = &[
         default_host: "opencode.ai",
         billing: &[Billing::Free, Billing::Credits, Billing::Api],
         skills: false,
+        dialect: Dialect::Opencode,
         bin: opencode_bin,
         effort_levels: || {
             mason_adapters::opencode::EFFORT_LEVELS
@@ -317,6 +327,7 @@ pub static ADAPTERS: &[AdapterDesc] = &[
         default_host: "api.githubcopilot.com",
         billing: &[Billing::Free],
         skills: false,
+        dialect: Dialect::Copilot,
         bin: copilot_bin,
         effort_levels: || {
             mason_adapters::copilot::EFFORT_LEVELS

@@ -31,7 +31,10 @@ chmod 755 "$tmp/stage/$name/mason"
 tar -czf "$tmp/rel/$name.tar.gz" -C "$tmp/stage" "$name"
 bash scripts/package/checksums.sh "$tmp/rel" >/dev/null
 for d in keys other; do
-  minisign -G -W -f -s "$tmp/$d/k.key" -p "$tmp/$d/k.pub" >/dev/null
+  # -E: minisign 2 makes an SLH-DSA key without it, which install.sh refuses (decision 2126);
+  # an older minisign has no -E and makes Ed25519 keys only.
+  minisign -G -E -W -f -s "$tmp/$d/k.key" -p "$tmp/$d/k.pub" >/dev/null 2>&1 \
+    || minisign -G -W -f -s "$tmp/$d/k.key" -p "$tmp/$d/k.pub" >/dev/null
 done
 pub=$(sed -n 2p "$tmp/keys/k.pub")
 cp "$tmp/rel/SHA256SUMS" "$tmp/good-sums"

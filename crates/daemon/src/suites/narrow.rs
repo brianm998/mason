@@ -720,6 +720,15 @@ fn needs_nothing(def: &Definition, suite: &Suite) -> bool {
     suite.build.is_none() && suite_uses(def, suite).is_empty()
 }
 
+/// [`crate::scope::full_narrows`] for the task, over its own diff against the base.
+fn filed_full_narrows(c: &Ctx) -> bool {
+    let all = worktree_paths(&c.wt, &c.project.base_ref()).unwrap_or_default();
+    crate::scope::full_narrows(
+        testing_of(&c.d, c.task.0),
+        &crate::scope::wants_for(&c.wt, &all),
+    )
+}
+
 /// The level line the test step says, when the level is anything but the untouched default.
 /// Below `medium` it names the `selected` suites that run because they need nothing.
 pub(super) fn level_line<'a>(
@@ -763,6 +772,8 @@ fn level_step(c: &Ctx, suite: &Suite, reds: Option<&Vec<String>>) -> Option<Step
     }
     match eff.level {
         L::Medium => None,
+        // Filed `full`: the `medium` pick now, everything at landing (decision 4060).
+        L::Full if filed_full_narrows(c) => None,
         L::Full => Some(StepNarrow::Whole),
         L::None | L::Smoke => {
             let _ = ensure_level_debt(&c.d, c.task, eff.level, eff.forced.as_deref());
@@ -800,7 +811,8 @@ pub(super) fn narrow_step(
     reds: Option<&Vec<String>>,
     paths: Option<&[String]>,
 ) -> StepNarrow {
-    // The task's testing level (#3303): `full` runs everything, `none` and `smoke` run less.
+    // The task's testing level (#3303): `none` and `smoke` run less; `full` runs everything here
+    // only when widened or with `override`.
     if let Some(n) = level_step(c, suite, reds) {
         return n;
     }
@@ -1134,14 +1146,16 @@ pub(super) fn narrow_packages_for_step(
     // adds for itself does not add the smoke set (decision 1978).
     let own_only =
         crate::scope::wants_tests(dc) && crate::scope::only_new_own_files_in(&c.wt, &paths);
+    // A task filed `full` always runs the regression set in its test step (decision 4060).
+    let always_regression = filed_full_narrows(c);
     // The project's test groups: what the testing step does not run of the pick (rule `testing`).
     let groups_plan = crate::scope::wants_tests(dc)
         .then(|| testing_plan(c, suite, reds))
         .flatten();
-    let narrow = |plan: Option<&crate::group_run::Plan<'_>>| {
+    let narrow = |plan: Option<(&crate::group_run::Plan<'_>, &Carried)>| {
         let known = plan.map(|_| crate::filtercheck::universe(&c.wt).tests);
         let filter = |pkgs: &[crate::affected::Pkg], lines: &[String]| match (plan, &known) {
-            (Some(p), Some(k)) => crate::group_run::apply(p, pkgs, k, lines),
+            (Some((p, kept)), Some(k)) => apply_carrying(p, kept, pkgs, k, lines),
             _ => Default::default(),
         };
         crate::scope::narrow_grouped(
@@ -1153,17 +1167,18 @@ pub(super) fn narrow_packages_for_step(
             budget.as_ref(),
             true,
             &filter,
+            always_regression,
         )
     };
     // A list too long to pass is shortened; one that cannot be leaves nothing out. The pick
     // itself still stands.
     let mut too_long = false;
     let n = match groups_plan {
-        Some(mut plan) => {
+        Some((mut plan, carried)) => {
             let built = crate::group_run::fit_left_out(
                 &mut plan,
                 |p| {
-                    let r = narrow(Some(p));
+                    let r = narrow(Some((p, &carried)));
                     let f = match &r {
                         Ok((_, Some((f, _)))) => f.clone(),
                         _ => Default::default(),
@@ -1332,18 +1347,33 @@ fn testing_plan<'a>(
     c: &'a Ctx,
     suite: &Suite,
     reds: Option<&Vec<String>>,
-) -> Option<crate::group_run::Plan<'a>> {
+) -> Option<(crate::group_run::Plan<'a>, Carried)> {
     let t = testing_of(&c.d, c.task.0);
     if t.exact && t.level == mason_core::testing_level::TestingLevel::Full {
         return None;
     }
-    crate::test_groups::groups_of(&c.d, &c.project.id)?;
     // A red whose test is not named cannot be picked out: run all of it.
     if reds.is_some_and(Vec::is_empty) {
         return None;
     }
     let forced: std::collections::BTreeSet<String> = reds.into_iter().flatten().cloned().collect();
     let tree = git::run(&c.wt, &["rev-parse", "HEAD^{tree}"]).ok()?;
+    // What the task's own earlier runs passed, whether they ended green, red or cut.
+    let (same, mut earlier) = super::keeppass::carried(
+        &c.d,
+        &c.project.id,
+        &c.def,
+        suite,
+        &c.wt,
+        c.task.0,
+        tree.trim(),
+    );
+    if same.is_empty()
+        && earlier.is_empty()
+        && crate::test_groups::groups_of(&c.d, &c.project.id).is_none()
+    {
+        return None;
+    }
     // Passed on this very tree already, here or elsewhere: not run again, unless it must.
     let mut credited = step_credit(&c.d, &c.project.id, &c.def, suite, &c.wt, tree.trim()).0;
     credited.extend(develop_passes(
@@ -1354,18 +1384,97 @@ fn testing_plan<'a>(
         &c.wt,
         tree.trim(),
     ));
+    let mut kept: std::collections::BTreeSet<String> = same.union(&earlier).cloned().collect();
     for known in crate::knownred::known_for(&c.d.store, &suite.name) {
         credited.remove(&known.test);
+        kept.remove(&known.test);
     }
     credited.retain(|n| !forced.contains(n));
-    Some(crate::group_run::Plan {
+    kept.retain(|n| !forced.contains(n) && !credited.contains(n));
+    earlier.retain(|n| kept.contains(n));
+    let plan = crate::group_run::Plan {
         d: &c.d,
         project: &c.project.id,
         suites: vec![suite.name.clone()],
         step: mason_core::test_groups::Step::Testing,
         forced,
         credited,
-    })
+    };
+    Some((plan, Carried { kept, earlier }))
+}
+
+/// What a task's own earlier runs spare a testing step, beside what [`step_credit`] does.
+struct Carried {
+    kept: std::collections::BTreeSet<String>,
+    /// Those of `kept` that passed on an earlier tree only.
+    earlier: std::collections::BTreeSet<String>,
+}
+
+/// The longest command lines, and the most bytes of carried names, a pick may grow to by leaving
+/// out what the task's earlier runs passed.
+const CARRIED_LINES_MAX: usize = 64 * 1024;
+const CARRIED_NAMES_MAX: usize = 48 * 1024;
+
+/// [`crate::group_run::apply`], also leaving out what earlier runs of the task passed. They never
+/// leave nothing to run: a run that was red may have been red for something no test name says
+/// (a binary, a doc test, a later command), so the step still runs and is judged. A list too long
+/// for a command keeps the slowest tests, or else none.
+fn apply_carrying(
+    plan: &crate::group_run::Plan<'_>,
+    carried: &Carried,
+    pkgs: &[crate::affected::Pkg],
+    known: &[crate::filtercheck::Known],
+    lines: &[String],
+) -> crate::group_run::Filtered {
+    let without = || crate::group_run::apply(plan, pkgs, known, lines);
+    if carried.kept.is_empty() {
+        return without();
+    }
+    let with = |names: &std::collections::BTreeSet<String>| {
+        let mut p = crate::group_run::Plan {
+            d: plan.d,
+            project: plan.project,
+            suites: plan.suites.clone(),
+            step: plan.step,
+            forced: plan.forced.clone(),
+            credited: plan.credited.clone(),
+        };
+        p.credited.extend(names.iter().cloned());
+        let mut f = crate::group_run::apply(&p, pkgs, known, lines);
+        f.earlier = f
+            .left
+            .iter()
+            .filter(|n| carried.earlier.contains(*n))
+            .count();
+        f
+    };
+    let fits = |f: &crate::group_run::Filtered| {
+        f.lines.iter().map(String::len).sum::<usize>() <= CARRIED_LINES_MAX
+    };
+    let mut f = with(&carried.kept);
+    if !f.nothing() && !fits(&f) {
+        let medians = plan
+            .d
+            .store
+            .test_medians(plan.project, &plan.suites[0], None)
+            .unwrap_or_default();
+        let mut slow: Vec<&String> = carried.kept.iter().collect();
+        slow.sort_by_key(|n| std::cmp::Reverse(medians.get(n.as_str()).copied()));
+        let mut bytes = 0;
+        let some = slow
+            .into_iter()
+            .take_while(|n| {
+                bytes += n.len() + " --skip ".len();
+                bytes <= CARRIED_NAMES_MAX
+            })
+            .cloned()
+            .collect();
+        f = with(&some);
+    }
+    if f.nothing() || !fits(&f) {
+        return without();
+    }
+    f
 }
 
 /// The names the testing step counts as green on `tree` from earlier runs, and whether that
@@ -1494,7 +1603,7 @@ pub(super) fn grouped_whole(c: &Ctx, suite: &Suite, reds: Option<&Vec<String>>) 
     else {
         return StepNarrow::Whole;
     };
-    let Some(mut plan) = testing_plan(c, suite, reds) else {
+    let Some((mut plan, carried)) = testing_plan(c, suite, reds) else {
         return StepNarrow::Whole;
     };
     let Some(pkgs) = crate::group_run::packages_of(&c.wt) else {
@@ -1504,7 +1613,7 @@ pub(super) fn grouped_whole(c: &Ctx, suite: &Suite, reds: Option<&Vec<String>>) 
     let built = crate::group_run::fit_left_out(
         &mut plan,
         |p| {
-            let f = crate::group_run::apply(p, &pkgs, &known, &["--workspace".to_string()]);
+            let f = apply_carrying(p, &carried, &pkgs, &known, &["--workspace".to_string()]);
             let mut s = suite.clone();
             let run = crate::scope::Narrow::Targets(f.lines.clone());
             s.command = crate::scope::expand(dc, &run, false);

@@ -1714,7 +1714,7 @@ fn failed_verdict(rest: &str) -> Option<&str> {
 
 /// Names libtest printed as `FAILED` at any point of the output: a test that failed and passed
 /// on an in-place repeat is flaky, so red on the tree.
-fn failed_lines(output: &str) -> Vec<String> {
+pub(super) fn failed_lines(output: &str) -> Vec<String> {
     output
         .lines()
         .filter_map(|l| {
@@ -1741,6 +1741,16 @@ pub(super) fn evidence_of(
     passes_of(suite, env, ran, j, known, whole)
 }
 
+/// An `exit-scripts` run whose passes are not the test step's: it left out the cargo parts of
+/// the scripts because the cargo suite ran beside them.
+pub(super) fn exit_run_leaves_none(suite: &Suite, env: &[(String, String)]) -> bool {
+    suite.name == "exit-scripts"
+        && (env.iter().any(|(k, _)| {
+            k == TESTS_ALREADY_RAN_ENV || k == CARGO_ONLY_DEFER_ENV || k == CARGO_ONLY_PASSED_ENV
+        }) || suite.command.contains("MASON_TESTS_ALREADY_RAN=")
+            || suite.command.contains("MASON_CARGO_ONLY_DEFER="))
+}
+
 /// [`evidence_of`] wherever the run was: what it saw pass and fail, by the same rules.
 fn passes_of(
     suite: &Suite,
@@ -1753,12 +1763,7 @@ fn passes_of(
     // A develop-side exit-scripts run leaves evidence (#3127): its cache is keyed on the tree, so
     // a cached pass is a pass on this tree. Not when the scripts left out their cargo parts
     // because the cargo suite ran beside them: those passes are not the test step's.
-    if suite.name == "exit-scripts"
-        && (env.iter().any(|(k, _)| {
-            k == TESTS_ALREADY_RAN_ENV || k == CARGO_ONLY_DEFER_ENV || k == CARGO_ONLY_PASSED_ENV
-        }) || suite.command.contains("MASON_TESTS_ALREADY_RAN=")
-            || suite.command.contains("MASON_CARGO_ONLY_DEFER="))
-    {
+    if exit_run_leaves_none(suite, env) {
         return None;
     }
     let mut reds: Vec<String> = j.results.failed_names();

@@ -43,6 +43,7 @@ test_paths = ["**/tests/**"]
 [suite.e2e]
 command = "npx playwright test --reporter=json"
 parser = "playwright"
+unit = "files"
 level = "e2e"
 env = "stack"
 results_file = "report.json"
@@ -79,6 +80,30 @@ fn problems(text: &str) -> Vec<String> {
 }
 
 #[test]
+fn a_suite_may_set_its_own_memory_limit() {
+    let at = "[suite.unit]\n";
+    assert!(BASE.contains(at));
+    let with = |v: &str| BASE.replacen(at, &format!("{at}memory_limit_mb = {v}\n"), 1);
+    let limit = |text: &str| {
+        parse(text)
+            .unwrap()
+            .testing
+            .suite("unit")
+            .unwrap()
+            .memory_limit_mb
+    };
+    assert_eq!(limit(BASE), None);
+    assert_eq!(limit(&with("40000")), Some(40_000));
+    assert_eq!(limit(&with("0")), Some(0), "no limit");
+    let bad = problems(&with("\"40 GB\""));
+    assert!(
+        bad.iter()
+            .any(|m| m.contains("must be a whole number of MB")),
+        "{bad:?}"
+    );
+}
+
+#[test]
 fn the_testing_tables_parse_into_the_model() {
     let d = parse(BASE).unwrap();
     assert!(validate(&d, &Capabilities::now()).is_empty());
@@ -86,6 +111,8 @@ fn the_testing_tables_parse_into_the_model() {
     let unit = t.suite("unit").unwrap();
     assert_eq!(unit.parser, ParserKind::Nextest);
     assert_eq!(unit.min_tests, 10);
+    assert_eq!(unit.unit, "tests");
+    assert_eq!(t.suite("e2e").unwrap().unit, "files");
     assert_eq!(unit.uses["compile"], 1);
     assert_eq!(unit.timeout.unwrap().as_secs(), 1200);
     assert_eq!(t.suite("e2e").unwrap().env, "stack");
@@ -751,6 +778,22 @@ fn keep_on_skip_parses_and_defaults_to_false() {
     ))
     .unwrap();
     assert!(off.testing.suite("e2e").is_some_and(|s| !s.keep_on_skip));
+}
+
+// #4419: a skip of a task's tests leaves MASON's own buildless guards running.
+#[test]
+fn masons_own_slotless_guards_are_kept_on_a_skip() {
+    let text = std::fs::read_to_string(concat!(
+        env!("CARGO_MANIFEST_DIR"),
+        "/../../.mason/mason.toml"
+    ))
+    .unwrap();
+    let d = parse(&text).unwrap();
+    for name in ["guards", "exit-guards", "exit-census"] {
+        let s = d.testing.suite(name).expect(name);
+        assert!(s.keep_on_skip, "{name} is not kept on a skip");
+        assert!(s.uses.is_empty(), "{name} takes a slot");
+    }
 }
 
 #[test]

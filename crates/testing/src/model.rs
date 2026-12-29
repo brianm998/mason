@@ -85,6 +85,8 @@ pub struct Suite {
     pub plugin_parser: Option<String>,
     /// At least this many tests must execute (and never fewer than one).
     pub min_tests: u32,
+    /// Display unit for parsed cases. Only "tests" contributes to test totals.
+    pub unit: String,
     pub level: String,
     /// Resources it holds while it runs, like `compile = 1`.
     pub uses: BTreeMap<String, u32>,
@@ -122,6 +124,10 @@ pub struct Suite {
     pub credit_regex: Option<String>,
     pub fail_regex: Option<String>,
     pub timeout: Option<Duration>,
+    /// `memory_limit_mb = 40000`: the most real memory one process of this suite (or of its
+    /// build) may use, in MB, instead of the machine's `[memory] step_limit_mb`. 0: no limit.
+    /// Held to three quarters of the memory of the machine that runs it.
+    pub memory_limit_mb: Option<u64>,
     /// Files and directories worth keeping after a run.
     pub artifacts: Vec<String>,
     /// A file the suite appends progress to, for a monitor to show.
@@ -321,7 +327,9 @@ impl Suite {
             build: None,
             parser,
             plugin_parser: None,
+            memory_limit_mb: None,
             min_tests: 1,
+            unit: "tests".into(),
             level: String::new(),
             uses: BTreeMap::new(),
             uses_declared: false,

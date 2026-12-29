@@ -11,8 +11,8 @@ use crate::support;
 use mason_core::TaskId;
 use mason_scheduler::{Needs, Rank};
 use serde_json::{json, Value};
-use support::lw::*;
 use std::time::Duration;
+use support::lw::*;
 use support::*;
 
 #[test]
@@ -135,16 +135,22 @@ fn unanswered() -> (W, Vec<mason_daemon::sched::Lease>, TaskId, TaskId) {
 #[test]
 fn the_question_stops_waiting_for_a_slot_when_the_cause_cap_is_reached() {
     let _alone = scripted_alone();
-    let (w, _held, one, bad) = unanswered();
-    w.d.landing()
-        .advance_cause_clock(Duration::from_secs(3600));
-    wait_for("both to be sent back", 120, || {
-        w.sent_back(one).is_some() && w.sent_back(bad).is_some()
+    let (w, _held, _one, _bad) = unanswered();
+    let first = || {
+        let rows = w.d.store.batches(Some("scratch"), 20).unwrap();
+        rows.into_iter().min_by_key(|b| b.id).unwrap()
+    };
+    assert!(first().finished_at.is_none());
+    w.d.landing().advance_cause_clock(Duration::from_secs(3600));
+    wait_for("the batch to end at its cap", 120, || {
+        first().finished_at.is_some()
     });
-    for t in [one, bad] {
-        let why = w.sent_back(t).unwrap();
-        assert!(why.contains("on_red.cause_cap"), "{why}");
+    // The hunt ends without an answer: the pair is divided and nobody goes back (#4325).
+    let row = first();
+    for want in ["on_red.cause_cap", "nobody is sent back"] {
+        assert!(row.note.contains(want), "{want}: {}", row.note);
     }
+    assert!(row.parked.is_empty() && row.landed.is_empty(), "{row:?}");
 }
 
 #[test]

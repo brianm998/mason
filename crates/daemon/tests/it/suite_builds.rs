@@ -143,10 +143,20 @@ uses = {{ test-suite = 1 }}
     std::fs::write(gates.path().join("go-build"), "").unwrap();
     wait_for_reporting("the run to start", 90, || exists(&running), report);
     let (compile, suite) = holdings(&d, (0, 1));
-    assert_eq!(compile, 0, "compile was given back before the run\n{}", report());
+    assert_eq!(
+        compile,
+        0,
+        "compile was given back before the run\n{}",
+        report()
+    );
     assert_eq!(suite, 1, "the run holds the suite's own uses\n{}", report());
     std::fs::write(gates.path().join("go-run"), "").unwrap();
-    let over = || matches!(state_of(&d, t), State::Landed | State::Failed | State::Canceled);
+    let over = || {
+        matches!(
+            state_of(&d, t),
+            State::Landed | State::Failed | State::Canceled
+        )
+    };
     wait_for_reporting("the task to land", 90, over, report);
     assert_eq!(state_of(&d, t), State::Landed, "{}", report());
     // The second suite has the same build command, so the tree was built once.

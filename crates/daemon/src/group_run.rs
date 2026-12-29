@@ -55,6 +55,9 @@ pub struct Filtered {
     pub unfit_grouped: usize,
     /// The same for the tests already green.
     pub unfit_credited: usize,
+    /// Those of `credited` that passed on an earlier tree of the task, with nothing since that
+    /// reaches them.
+    pub earlier: usize,
 }
 
 impl Filtered {
@@ -79,10 +82,17 @@ impl Filtered {
                 by.join(", ")
             ));
         }
-        if self.credited > 0 {
+        if self.credited > self.earlier {
             parts.push(format!(
                 "test groups: {} picked test(s) already green on this tree, not run again",
-                self.credited
+                self.credited - self.earlier
+            ));
+        }
+        if self.earlier > 0 {
+            parts.push(format!(
+                "{} picked test(s) passed earlier in this task and nothing since reaches them, \
+                 not run again",
+                self.earlier
             ));
         }
         let unfit = self.unfit_grouped + self.unfit_credited;

@@ -151,6 +151,13 @@ outcome, retry choice, resume point, lock key) are `crates/releases/src/release_
   job name) may have failed beside them, since it lacks their assets: it is rerun with them
   (task 3806), unless a destination upload ran in the same run. Any other job that ran a step
   is not rerun by itself, nor is a build the owner cancelled.
+- Beside a job that failed on its own (task 4333, decision 4055), only the jobs no runner took
+  are run again, each alone, one per GitHub run at a time and at most twice per job, without
+  pauses; the window below does not apply, and `max_minutes = 0` still asks for none. A job that
+  ran a step is never asked for, though GitHub runs the dependants of a rerun job again, so
+  nothing is asked when a destination upload ran in the same GitHub run, nor when a job was
+  cancelled for another reason or the owner cancelled. When the dropped jobs have passed, the
+  build's reason is the real failure, and `mason release retry` reruns only that job.
 - It keeps asking for `[train.runner_wait] max_minutes` from the first such end (task 3822;
   default 720, range 0 to 1440, 0 asks for no rerun): at once, then after pauses of 5, 10, 20
   and then 30 minutes each. No rerun is asked for when its pause would end after the window; an
@@ -251,6 +258,58 @@ A train must meet these items. The setup session's gap analysis walks this list.
 - A train whose release run takes many GitHub runners should build nightly only (no
   `when_drained`) or with `every_days` of 2 or more: those runs share the account's job
   limit with MASON's own remote runs.
+
+## The nightly release window
+
+One scheduler for all projects (task 4291, decision 4124), set in `daemon.toml`:
+
+```
+[release_window]
+mode = "off"        # "off" (default), "watch" or "on"
+start = "23:00"     # local time; an end at or before the start is on the next day
+end = "05:00"
+
+[release_window.priority]
+mason = 2           # higher goes first; 0 when absent
+```
+
+An unknown key, or a start equal to the end, is refused by name. A change needs a restart.
+
+- **Candidates** are the trains with an enabled release schedule that has `at`, `after_run` or,
+  when the train has neither, `when_drained`;
+  `every_days` still applies, and a repository's schedule still waits for a first ready build.
+  A train with no tickets landed since its last **ready** build is left out. A train whose newest
+  build failed is not tried again until something new has landed.
+- **A failure is not repeated every night** (decision 4198). While the newest failed build has
+  an open release-fix task, the train is skipped and the line names the task. With no fix task,
+  two builds in a row that reached the build step and failed at the same jobs or destinations
+  put the train last and raise one alert, until a build ends ready or the owner clears the
+  failed build. Builds no runner took and gate refusals are not counted. A landed fix task makes
+  the train an ordinary candidate again, and the owner's `first` request overrides both rules.
+- **Order and room** are decision 4034's (`mason_core::release_night`). While the number of
+  free runners is unknown, one release runs at a time.
+- **`off`**: each schedule keeps its own times, as before.
+- **`watch`**: nothing is started and the schedules work as before. The night's record says what
+  would have been started, and when; a train that would have started is counted as running for
+  its usual length.
+- **`on`**: the scheduler starts the builds (trigger `nightly`) through the same start and gates
+  as `mason release start`. `at` and `after_run` no longer start a build by themselves;
+  `when_drained` still does, only as below. A build the scheduler pins to a commit, a tested one
+  too, has the trigger `nightly-pinned`.
+- Before a start the CI of the commit and the state of the base are read. When either would
+  refuse, no build number is spent, the reason shows on the project's release schedule, and the
+  train is tried again after 10 minutes, the same night.
+- A running build is never cancelled when the window ends.
+- **The owner's releases go first.** `mason release start`, a release plan and a retry's new
+  build begin at once at any hour; while one runs, the scheduler starts nothing. A release-fix
+  rebuild counts as an automatic release.
+- **Drained builds keep out of the way** (`on` only). Inside the window the drained trigger
+  starts nothing. Before it, no drained build starts that would still run when the window opens,
+  by the train's usual length (an hour when unknown). The schedule's line says
+  `waits for tonight's releases`.
+- `mason schedule list` shows the night in one line, the row `release-night`. The record of this
+  night and the one before is kept in the store, so a restart neither repeats nor forgets a
+  night. A train is started at most once a night.
 
 ## Version and build rules
 

@@ -45,6 +45,53 @@ fn a_census_row_is_missing_for_no_name_in_the_tree() {
     );
 }
 
+/// #4421: a committed row can keep a reason after a reformat moved the comment away from the
+/// name; the next rebuild writes `none found`, so the check judges the rebuilt row.
+#[test]
+fn the_check_names_a_row_whose_reason_the_generator_cannot_find() {
+    let dir = tempfile::tempdir().unwrap();
+    // Built at run time, so the scan of this repository does not see the name.
+    let name = format!("MASON_{}", "SCRATCH");
+    let src = dir.path().join("crates/x/src");
+    std::fs::create_dir_all(&src).unwrap();
+    std::fs::create_dir_all(dir.path().join("docs/config")).unwrap();
+    std::fs::write(
+        src.join("lib.rs"),
+        format!("// Why.\nfn f() {{\n    let _ = std::env::var(\"{name}\");\n}}\n"),
+    )
+    .unwrap();
+    // The committed row still states a reason.
+    std::fs::write(
+        dir.path().join("docs/config/census.tsv"),
+        format!("{HEADER}\n{name}\tenv-read\tx\ty\tz\tpath\tWhy.\tkeep\n"),
+    )
+    .unwrap();
+    let check = || {
+        let out = Command::new("python3")
+            .arg("-I")
+            .arg(root().join("docs/config/config-census.py"))
+            .arg("--check")
+            .arg("--root")
+            .arg(dir.path())
+            .output()
+            .expect("python3 runs");
+        (
+            out.status.success(),
+            String::from_utf8_lossy(&out.stdout).into_owned(),
+        )
+    };
+    let (ok, out) = check();
+    assert!(!ok, "{out}");
+    assert!(out.contains(&format!("reasonless: {name}\n")), "{out}");
+    std::fs::write(
+        dir.path().join("docs/config/census-baseline.txt"),
+        format!("# c\n{name}\n"),
+    )
+    .unwrap();
+    let (ok, out) = check();
+    assert!(ok, "{out}");
+}
+
 #[test]
 fn the_census_has_eight_columns_and_each_name_once() {
     let text = std::fs::read_to_string(root().join("docs/config/census.tsv")).unwrap();

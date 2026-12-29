@@ -13,7 +13,8 @@ Steps:
 2. Write its stand-in CLI under `crates/adapters/src/bin/`. A test that copies a binary must
    ad-hoc sign it (`codesign -s -`).
 3. Add one `AdapterDesc` to `ADAPTERS`: `name`, `bin_key` (such as `codex_bin`), `default_host`,
-   `billing`, `skills`, `bin` (the project's path for the CLI), `effort_levels`, `bare` (an
+   `billing`, `skills`, `dialect` (which parser reads its output, its session id
+   included), `bin` (the project's path for the CLI), `effort_levels`, `bare` (an
    adapter that starts no session, for its usage model), `build` (from a `Build`: project,
    account, paths, step host, sandbox, egress), `login_note`, and `install` and `login` (the words
    the Providers screen shows the owner; MASON runs neither).

@@ -135,9 +135,9 @@ fn the_clock_may_not_answer_what_the_guard_refuses() {
 }
 
 #[test]
-fn a_landing_attempt_held_by_a_pause_is_not_requeued_and_the_refusal_is_recorded() {
-    // The restart guard that every automated actor meets still applies: a landing that waits
-    // for capacity (here a pause) is not restarted, and the refusal is kept so it does not loop.
+fn a_landing_held_by_a_pause_is_not_tried_and_uses_no_try() {
+    // A landing that waits for capacity (here a pause) is one the restart guard would refuse,
+    // so it is not tried at all: no row, and none of the day's tries is used (task 4305).
     let (_s, d) = start(vec![develop_turn()], "");
     attention::pause(&d, "", "landing", "brian", 3600).unwrap();
     let u = file_it(&d, "Waits to land");
@@ -156,9 +156,11 @@ fn a_landing_attempt_held_by_a_pause_is_not_requeued_and_the_refusal_is_recorded
         .unwrap()
         .is_empty());
     assert!(owner_wait::requeue_orphans(&d, entered + 40 * 60_000).is_empty());
-    let rows = d.store.health_since(&["land_requeue"], 0).unwrap();
-    assert_eq!(rows.len(), 1, "{rows:?}");
-    assert!(rows[0].detail.contains("waiting for capacity"), "{rows:?}");
+    assert!(d
+        .store
+        .health_since(&["land_requeue"], 0)
+        .unwrap()
+        .is_empty());
     assert_eq!(task_of(&d, u).state, State::Landing);
 }
 

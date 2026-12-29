@@ -200,6 +200,44 @@ final class LandingCardsTests: XCTestCase {
         XCTAssertEqual(PendingCommand.describeNamed(cmd)?.key, "close_window:mason")
     }
 
+    // MARK: #4282 batch cards
+
+    private func line(_ id: UInt64, _ text: String = "", running: Bool = true) -> Mason_V1_BatchLine {
+        var b = Mason_V1_BatchLine(); b.id = id; b.running = running; b.cardText = text
+        return b
+    }
+
+    func testBatchCardsKeepTheDaemonsOrderAndSortByIdWithoutIt() {
+        let daemon = [line(9, "Pushing"), line(3, "Running tests"), line(5, "Done", running: false)]
+        XCTAssertEqual(LandingCards.runningBatches(daemon).map(\.id), [9, 3])
+        // One line is enough: the daemon that sent it ordered them.
+        XCTAssertEqual(LandingCards.runningBatches([line(9), line(3, "Running tests")]).map(\.id), [9, 3])
+        XCTAssertEqual(LandingCards.runningBatches([line(9), line(3), line(5)]).map(\.id), [3, 5, 9])
+    }
+
+    func testABatchCardSaysNumberTasksAndOneLine() {
+        var b = line(7, "Running tests")
+        b.tasks = [1, 2]; b.phase = "verifying"; b.phaseWords = "running suites"; b.stateText = "running suites: cargo"
+        b.severity = "ok"; b.severityReason = "not shown"
+        var c = LandingCards.batchCard(b)
+        XCTAssertEqual([c.title, c.tasks, c.line, c.reason], ["Batch #7", "2 tasks", "Running tests", ""])
+        XCTAssertNil(c.progress, "no bar when the daemon sends no figure")
+        XCTAssertEqual(c.hover(open: "Double-click to open"), "Running tests\nDouble-click to open")
+
+        b.cardProgress = 1.5; b.severity = "stuck"; b.severityReason = "no runner"
+        c = LandingCards.batchCard(b)
+        XCTAssertEqual(c.progress, 1)
+        XCTAssertEqual(c.hover(), "Running tests\nno runner")
+
+        // An older daemon: the phase in words, then the state, then the phase.
+        b.cardText = ""
+        XCTAssertEqual(LandingCards.batchCard(b).line, "running suites")
+        b.phaseWords = ""
+        XCTAssertEqual(LandingCards.batchCard(b).line, "running suites: cargo")
+        b.stateText = ""
+        XCTAssertEqual(LandingCards.batchCard(b).line, "verifying")
+    }
+
     // MARK: #2959 badges
 
     func testPlannedGroupBadges() {

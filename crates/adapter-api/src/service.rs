@@ -708,6 +708,12 @@ pub trait BuildSystemAdapter: Send + Sync {
             "this CI system cannot rerun the failed jobs of a run",
         ))
     }
+    /// The newest runs on `branch` with the commit each ran on, in one listing. `None`: the
+    /// system cannot list a branch.
+    fn runs_of_branch(&self, _branch: &str) -> Result<Option<Vec<(String, CommitRun)>>, ApiError> {
+        Ok(None)
+    }
+
     /// Every run of the commit `sha`, whatever started it (the release gate's input). A system
     /// that cannot list a commit's runs refuses.
     fn commit_runs(&self, _sha: &str) -> Result<Vec<CommitRun>, ApiError> {

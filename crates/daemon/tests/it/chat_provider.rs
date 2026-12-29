@@ -96,6 +96,41 @@ fn say(d: &Arc<Daemon>, id: u64, text: &str, turns: u32) {
 }
 
 #[test]
+fn a_chat_about_a_moved_task_starts_from_the_tasks_session() {
+    let s = Scratch::new("true", json!({"steps": {"chat": [[{"say": "seen"}]]}}));
+    std::fs::write(s.config_dir.join("providers.toml"), PROVIDERS).unwrap();
+    s.write_project("scratch", "true", "account = \"alpha\"");
+    // The task was moved to `beta`; the world is new, so the task filed below is its first.
+    let moved = s.data_dir.join("task-accounts");
+    std::fs::create_dir_all(&moved).unwrap();
+    std::fs::write(moved.join("0"), "beta").unwrap();
+    let d = s.start_with(|c| c.owner_names = vec!["brian".to_string()]);
+    let t = file_task_as(
+        &d,
+        "Moved",
+        "Body.",
+        false,
+        mason_core::TrustSource::Owner,
+        true,
+    );
+    let pid = d.project_id_by_name("scratch").unwrap();
+    std::fs::create_dir_all(d.project(pid).unwrap().worktree(&d.cfg, t.0)).unwrap();
+    finished_host(
+        &d,
+        t,
+        1,
+        "{\"type\":\"system\",\"subtype\":\"init\",\"session_id\":\"the-tasks-own\"}\n",
+    );
+    let Ok(o) = us::open_for_task(&d, t, "brian", true) else {
+        panic!("the session did not open");
+    };
+    assert_eq!(o.session.account, "beta");
+    say(&d, o.session.id, "what happened?", 1);
+    let a = argv(&s);
+    assert!(a[0].contains("--resume the-tasks-own"), "{a:?}");
+}
+
+#[test]
 fn settings_are_refused_while_the_agent_replies_and_for_what_does_not_exist() {
     let g = tempfile::Builder::new()
         .prefix("gate")

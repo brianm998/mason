@@ -12,6 +12,7 @@
 //! <root>/<id>/sock        unix socket while the host is running
 //! <root>/<id>/host.err    the host's own standard error, written by the launcher
 //! <root>/<id>/paused      ms the daemon has held the command stopped for heat, in total
+//! <root>/<id>/memory.kv   what was stopped for using too much memory ([`crate::memory::Stop`])
 //! <root>/<id>/stops       one line for each request to stop the command: when, who, how it went
 //! ```
 
@@ -57,6 +58,8 @@ pub struct HostInfo {
     pub sock: PathBuf,
     pub started_ms: u64,
     pub heartbeat_ms: u64,
+    /// The command is an agent's session (false in a record from before this was written).
+    pub agent: bool,
 }
 
 impl HostInfo {
@@ -73,6 +76,7 @@ impl HostInfo {
             sock: PathBuf::from(kv.get("sock").ok_or_else(|| bad("sock"))?),
             started_ms: num("started_ms")?,
             heartbeat_ms: num("heartbeat_ms")?,
+            agent: kv.get("agent").is_some_and(|v| v == "true"),
         })
     }
 }
