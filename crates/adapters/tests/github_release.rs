@@ -947,3 +947,21 @@ fn an_asset_goes_only_into_a_draft() {
         ]
     );
 }
+
+/// What the runner asks before it builds a dropped job itself (task 4335).
+#[test]
+fn passed_and_skipped_jobs_and_what_any_attempt_ran_are_read() {
+    let t = provider_of(&beside_a_failure(true), false);
+    let ends = t.p.job_ends(&run_at(0)).unwrap().unwrap();
+    assert_eq!(ends.passed, ["macOS App Store"]);
+    let ran = |job: &str| t.p.ran_before(&run_at(0), job).unwrap().unwrap();
+    assert_eq!(ran("macOS App Store"), Ran::Upload);
+    assert_eq!(ran("Lint"), Ran::Steps);
+    assert_eq!(ran("iOS App"), Ran::Nothing);
+    let all = t.http.requests();
+    assert!(all.iter().any(|q| q.url.contains("jobs?filter=all")));
+
+    let t = provider("runnerless.json", false);
+    let ends = t.p.job_ends(&run_at(0)).unwrap().unwrap();
+    assert_eq!(ends.skipped, [("Upload assets".to_string(), 1)]);
+}

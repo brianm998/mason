@@ -3734,8 +3734,9 @@ fn parse_train(
 }
 
 /// `[release.local]` (task 4335): `env_file`, and per job of `[release.steps]` a `command`,
-/// the `files` it makes, a `time_limit` (default 60m) and `uploads = true` when its command
-/// uploads to a store.
+/// the `files` it makes, the jobs it `needs`, the `artifact` its files stand in for, a
+/// `time_limit` (default 60m), `uploads = true` when its command uploads to a store and
+/// `marks_upload = true` when it says when it starts to.
 fn parse_local_release(
     id: &str,
     t: &dyn toml_edit::TableLike,
@@ -3769,13 +3770,21 @@ fn parse_local_release(
             .filter(|c| !c.trim().is_empty())
             .ok_or_else(|| at("needs a `command`"))?
             .to_string();
-        let files = match j.get("files") {
-            None => vec![],
-            Some(v) => v
-                .as_array()
-                .and_then(|a| a.iter().map(|x| x.as_str().map(String::from)).collect())
-                .ok_or_else(|| at("`files` is a list of paths"))?,
+        let list = |key: &str, what: &str| -> Result<Vec<String>, String> {
+            match j.get(key) {
+                None => Ok(vec![]),
+                Some(v) => v
+                    .as_array()
+                    .and_then(|a| a.iter().map(|x| x.as_str().map(String::from)).collect())
+                    .ok_or_else(|| at(what)),
+            }
         };
+        let files = list("files", "`files` is a list of paths")?;
+        let needs = list("needs", "`needs` is a list of job names")?;
+        if needs.iter().any(|n| n == name) {
+            return Err(at("`needs` itself"));
+        }
+        let yes = |key: &str| j.get(key).and_then(|v| v.as_bool()) == Some(true);
         let time_limit = match j.get("time_limit") {
             None => std::time::Duration::from_secs(3600),
             Some(v) => v
@@ -3790,7 +3799,10 @@ fn parse_local_release(
                 command,
                 files,
                 time_limit,
-                uploads: j.get("uploads").and_then(|v| v.as_bool()) == Some(true),
+                uploads: yes("uploads"),
+                marks_upload: yes("marks_upload"),
+                needs,
+                artifact: j.get("artifact").and_then(|v| v.as_str()).map(String::from),
             },
         );
     }

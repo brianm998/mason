@@ -4953,6 +4953,16 @@ impl Broker {
         self.lease_open_as(label, uses, None)
     }
 
+    /// Queue the daemon's own request for a release job built on this Mac, in the release work
+    /// class: ahead of landing, test and develop work, so a busy queue does not starve it.
+    pub fn lease_open_release(&self, label: &str, uses: &BTreeMap<String, u32>) -> u64 {
+        let new = Arrival::default();
+        let (id, _) = self.open_lease(label, uses, None, None, false, new, |st, now| {
+            Rank::new(false, 1, 1, now, st.rank_seq, false).release()
+        });
+        id
+    }
+
     /// Queue a request from `mason run`. With no `standing` it is a person's
     /// and outranks pipeline work. With one, it was made on behalf of a task
     /// and is ranked as that task's pipeline work: the task's steps remaining
@@ -8914,6 +8924,21 @@ pub(crate) mod tests {
             b.lease_units_of_adopted(&h.record).get("gha-debt"),
             Some(&2)
         );
+    }
+
+    #[test]
+    fn a_release_built_here_is_next_ahead_of_a_landing() {
+        let dir = tempfile::tempdir().unwrap();
+        let b = runner_broker(dir.path(), 1, 1, 0);
+        let all = BTreeMap::from([("compile".to_string(), 3)]);
+        let holder = b.lease_open("holder", &all);
+        assert!(held(&b, holder));
+        let landing = queue_ranked(&b, 1, true, &all);
+        let release = b.lease_open_release("release djukebox v1-1 macOS App", &all);
+        assert!(!held(&b, landing) && !held(&b, release));
+        b.lease_close(holder);
+        let _ = b.lease_poll(release);
+        assert!(held(&b, release) && !held(&b, landing));
     }
 
     #[test]

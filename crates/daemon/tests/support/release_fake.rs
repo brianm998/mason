@@ -66,6 +66,9 @@ struct State {
     assets: Vec<String>,
     /// The bytes of the one artifact archive the run has.
     archive_zip: Option<Vec<u8>>,
+    /// The jobs the run skipped, and what earlier attempts of a job ran.
+    skipped: Vec<String>,
+    ran: Vec<(String, Ran)>,
     /// What `upload_asset` was given: the name and the bytes.
     uploads: Vec<(String, Vec<u8>)>,
 }
@@ -299,6 +302,16 @@ impl FakeRelease {
     /// The run has one artifact archive with these bytes.
     pub fn set_archive(&self, zip: Vec<u8>) {
         self.s.lock().unwrap().archive_zip = Some(zip);
+    }
+
+    /// The jobs GitHub skipped on every attempt.
+    pub fn set_skipped(&self, jobs: &[&str]) {
+        self.s.lock().unwrap().skipped = jobs.iter().map(|j| j.to_string()).collect();
+    }
+
+    /// What an earlier attempt of `job` ran.
+    pub fn set_ran(&self, job: &str, ran: Ran) {
+        self.s.lock().unwrap().ran.push((job.into(), ran));
     }
 
     pub fn uploads(&self) -> Vec<(String, Vec<u8>)> {
@@ -631,17 +644,32 @@ impl ReleaseProvider for FakeRelease {
         e.upload_started = !e.destinations.is_empty();
         Ok(Some(e))
     }
+    fn job_ends(&self, run: &RunRef) -> Result<Option<JobEnds>, ApiError> {
+        self.known(run)?;
+        let s = self.s.lock().unwrap();
+        let attempt = s.failures.iter().flat_map(|f| &f.runs).map(|x| x.attempt);
+        let attempt = attempt.max().unwrap_or(1);
+        Ok(Some(JobEnds {
+            passed: vec![],
+            skipped: s.skipped.iter().map(|j| (j.clone(), attempt)).collect(),
+        }))
+    }
+    fn ran_before(&self, _run: &RunRef, job: &str) -> Result<Option<Ran>, ApiError> {
+        let s = self.s.lock().unwrap();
+        let found = s.ran.iter().find(|x| x.0 == job);
+        Ok(Some(found.map_or(Ran::Nothing, |x| x.1)))
+    }
     fn artifact_archives(
         &self,
         _run: &RunRef,
         dir: &std::path::Path,
-    ) -> Result<Vec<std::path::PathBuf>, ApiError> {
+    ) -> Result<Vec<(String, std::path::PathBuf)>, ApiError> {
         let Some(zip) = self.s.lock().unwrap().archive_zip.clone() else {
             return Ok(vec![]);
         };
         let to = dir.join("1.zip");
         std::fs::write(&to, zip).map_err(|e| invalid(&e.to_string()))?;
-        Ok(vec![to])
+        Ok(vec![("artifact".into(), to)])
     }
     fn upload_asset(&self, tag: &str, name: &str, file: &std::path::Path) -> Result<(), ApiError> {
         let mut s = self.s.lock().unwrap();

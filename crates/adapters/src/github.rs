@@ -2910,6 +2910,26 @@ impl GitHub {
         Ok(action_jobs(&v))
     }
 
+    /// The jobs of every attempt of a run, up to 1000: more is an error, not a part.
+    pub fn run_jobs_every_attempt(&self, id: u64) -> Result<Vec<ActionJob>, ApiError> {
+        let mut out = vec![];
+        for page in 1..=10 {
+            let v = self.json(Request::get(&self.url(&format!(
+                "/actions/runs/{id}/jobs?filter=all&per_page=100&page={page}"
+            ))))?;
+            let some = action_jobs(&v);
+            let last = some.len() < 100;
+            out.extend(some);
+            if last {
+                return Ok(out);
+            }
+        }
+        Err(ApiError::new(
+            ErrorKind::Invalid,
+            format!("run {id} has too many jobs to read"),
+        ))
+    }
+
     /// The jobs of a run, with the ETag of the last look: `None` on a 304, which does not count
     /// against the rate limit.
     pub fn remote_run_jobs_changed(

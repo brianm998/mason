@@ -359,7 +359,7 @@ fn ctx(d: &Arc<Daemon>, pid: ProjectId, train: Option<&str>) -> Result<Ctx, Refu
         }
     };
     let kit = lock(&d.release_cmds.kit).clone();
-    let local = kit.is_none().then(|| local_builds(d, p)).flatten();
+    let local = kit.is_none().then(|| local_builds(d, p, &t.name)).flatten();
     let pause = kit.as_ref().map_or(Duration::from_secs(60), |k| k.poll);
     let (provider, judge, poll): (Arc<dyn ReleaseProvider>, Arc<dyn Judge>, Duration) = match kit {
         Some(k) => (k.provider, k.judge, k.poll),
@@ -396,7 +396,7 @@ fn ctx(d: &Arc<Daemon>, pid: ProjectId, train: Option<&str>) -> Result<Ctx, Refu
 }
 
 /// The recipes of the project's registration file, ready to run (task 4335).
-fn local_builds(d: &Arc<Daemon>, p: &ProjectCfg) -> Option<Arc<LocalBuilds>> {
+fn local_builds(d: &Arc<Daemon>, p: &ProjectCfg, train: &str) -> Option<Arc<LocalBuilds>> {
     let Some(ReleaseCfg::GithubActions { local, .. }) = &p.services.release else {
         return None;
     };
@@ -412,6 +412,7 @@ fn local_builds(d: &Arc<Daemon>, p: &ProjectCfg) -> Option<Arc<LocalBuilds>> {
         project: p.id.clone(),
         source: url.clone().unwrap_or_else(|| p.path.display().to_string()),
         remote: url,
+        branches: vec![p.base.clone(), format!("release/{train}")],
         security: "/usr/bin/security".into(),
         xcodebuild: "/usr/bin/xcodebuild".into(),
         room: Arc::new(BrokerRoom(d.broker.clone())),

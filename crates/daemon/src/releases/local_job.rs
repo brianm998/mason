@@ -9,6 +9,9 @@
 //! `env_file` go into that process's environment and nowhere else: the log is redacted of them,
 //! and no event, record or reason carries the command's output.
 //!
+//! Before the command starts, the tag on the remote must still be at the sha MASON released and
+//! that sha must be on the project's base or release branch: a moved tag is refused.
+//!
 //! The release scripts change the user's keychain search list and put it back when they exit,
 //! so one local job runs at a time, the list is saved before it starts and restored after it,
 //! however it ends. What is running is kept in `<releases>/local-running.json`, so a daemon
@@ -34,7 +37,7 @@ const SHORTEST_SECRET: usize = 3;
 /// The shortest line of a multi-line value that is redacted on its own.
 const SHORTEST_LINE: usize = 8;
 
-#[derive(Clone, Debug, PartialEq, Eq)]
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
 pub struct Recipe {
     pub command: String,
     /// Paths in the clone that the command makes; `{version}` and `{build}` are filled in.
@@ -42,6 +45,13 @@ pub struct Recipe {
     pub time_limit: Duration,
     /// The command uploads to a store, though its job's name is not mapped to a destination.
     pub uploads: bool,
+    /// Jobs whose files the command reads from `$MASON_INPUTS`.
+    pub needs: Vec<String>,
+    /// The workflow artifact `files` stand in for: their folder in a dependant's inputs.
+    pub artifact: Option<String>,
+    /// The command creates `$MASON_UPLOAD_MARK` before it uploads anything, so one that ended
+    /// without it uploaded nothing.
+    pub marks_upload: bool,
 }
 
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -180,7 +190,7 @@ pub trait Room: Send + Sync {
     fn request(&self, label: &str) -> Box<dyn Ticket>;
 }
 
-/// A `compile` lease of the daemon's broker.
+/// A `compile` lease of the daemon's broker, in the release work class: ahead of landing.
 pub struct BrokerRoom(pub Arc<crate::sched::Broker>);
 
 struct BrokerTicket {
@@ -206,16 +216,7 @@ impl Drop for BrokerTicket {
 impl Room for BrokerRoom {
     fn request(&self, label: &str) -> Box<dyn Ticket> {
         let uses = BTreeMap::from([("compile".to_string(), 1u32)]);
-        let id = self.0.lease_open_as(
-            label,
-            &uses,
-            Some(crate::sched::Standing {
-                steps_remaining: 1,
-                priority: 1,
-                started_at: crate::daemon::now_ms(),
-                ..Default::default()
-            }),
-        );
+        let id = self.0.lease_open_release(label, &uses);
         // The daemon holds it: a lease with no process is taken back.
         self.0.lease_set_pid(id, std::process::id());
         Box::new(BrokerTicket {
@@ -257,8 +258,11 @@ pub struct JobRun<'a> {
     pub sha: &'a str,
     pub version: &'a str,
     pub build: u64,
-    /// Its command uploads to a store: once started it is never run again by itself.
+    /// Its command uploads to a store: once started it is never run again by itself, unless
+    /// the recipe marks the upload and it did not.
     pub destination: bool,
+    /// Give up on room after [`ROOM_WAIT`], because GitHub can still be asked.
+    pub bounded: bool,
 }
 
 /// How a local job ended.
@@ -269,6 +273,8 @@ pub enum Built {
     },
     /// Nothing was uploaded: GitHub may be asked again.
     NotBuilt(String),
+    /// This Mac had no room within [`ROOM_WAIT`]; nothing ran.
+    NoRoom,
     /// An upload may have happened.
     Unconfirmed(String),
     Cancelled,
@@ -293,6 +299,8 @@ pub struct LocalBuilds {
     /// Where the clone comes from: the project's remote, else its path.
     pub source: String,
     pub remote: Option<String>,
+    /// The branches a released sha may be on: the base and the train's release branch.
+    pub branches: Vec<String>,
     /// `security`, for the keychain search list.
     pub security: PathBuf,
     pub xcodebuild: PathBuf,
@@ -318,14 +326,14 @@ fn slug(s: &str) -> String {
     format!("{}-{sum:08x}", safe.trim_start_matches('.'))
 }
 
-fn git(args: &[&str], cwd: &Path) -> Result<(), String> {
+fn git(args: &[&str], cwd: &Path) -> Result<String, String> {
     let o = mason_landing::git::command_in(cwd)
         .args(args)
         .stdin(Stdio::null())
         .output()
         .map_err(|e| format!("git: {e}"))?;
     if o.status.success() {
-        Ok(())
+        Ok(String::from_utf8_lossy(&o.stdout).into_owned())
     } else {
         Err(format!(
             "git {}: {}",
@@ -347,9 +355,38 @@ impl LocalBuilds {
             .join(slug(tag))
     }
 
-    /// Where the files the jobs of `tag` made are kept.
+    /// Where the files the jobs of `tag` made are kept, a folder for each job.
     pub fn files_dir(&self, tag: &str) -> PathBuf {
         self.dir(tag).join("files")
+    }
+
+    /// The files `job` made.
+    pub fn job_files(&self, tag: &str, job: &str) -> PathBuf {
+        self.files_dir(tag).join(slug(job))
+    }
+
+    /// What the command of `job` finds at `$MASON_INPUTS`.
+    pub fn inputs_dir(&self, tag: &str, job: &str) -> PathBuf {
+        self.dir(tag).join("inputs").join(slug(job))
+    }
+
+    /// A folder name for `name`: itself when it is a plain name.
+    pub fn folder(name: &str) -> String {
+        let plain = Path::new(name)
+            .components()
+            .eq([std::path::Component::Normal(name.as_ref())]);
+        if plain {
+            name.to_string()
+        } else {
+            slug(name)
+        }
+    }
+
+    /// The job may have uploaded to a store, so it is never run again by itself.
+    /// `destination`: its command uploads.
+    pub fn may_have_uploaded(&self, tag: &str, job: &str, destination: bool) -> bool {
+        self.upload_begun(tag, job)
+            || (destination && !self.recipe(job).is_some_and(|r| r.marks_upload))
     }
 
     /// The redacted log of a job.
@@ -449,7 +486,7 @@ impl LocalBuilds {
             .map_err(|e| format!("cannot write {}: {e}", file.display()))
     }
 
-    fn clone_at(&self, sha: &str) -> Result<PathBuf, String> {
+    fn clone_at(&self, tag: &str, sha: &str) -> Result<PathBuf, String> {
         let root = self.releases.join(&self.project).join("local");
         let dir = root.join("clone");
         if !dir.join(".git").exists() {
@@ -460,12 +497,46 @@ impl LocalBuilds {
         if let Some(r) = &self.remote {
             git(&["remote", "set-url", "origin", r], &dir)?;
         }
-        // Offline is fine when the sha is already here; the checkout says if it is not.
-        let _ = git(&["fetch", "--quiet", "--tags", "--force", "origin"], &dir);
+        git(&["fetch", "--quiet", "--prune", "--tags", "--force", "origin"], &dir)?;
+        self.trusted(&dir, tag, sha)?;
         let _ = git(&["clean", "-fdxq"], &dir);
         git(&["checkout", "--quiet", "--force", "--detach", sha], &dir)?;
         let _ = git(&["clean", "-fdxq"], &dir);
         Ok(dir)
+    }
+
+    /// The remote still has `tag` at `sha`, and `sha` is on one of [`Self::branches`].
+    fn trusted(&self, clone: &Path, tag: &str, sha: &str) -> Result<(), String> {
+        let name = format!("refs/tags/{tag}");
+        let peeled = format!("{name}^{{}}");
+        let listed = git(&["ls-remote", "origin", &name, &peeled], clone)?;
+        let at = |want: &str| {
+            listed.lines().find_map(|l| {
+                let (sha, r) = l.split_once('\t')?;
+                (r == want).then_some(sha)
+            })
+        };
+        match at(&peeled).or_else(|| at(&name)) {
+            Some(found) if found == sha => {}
+            Some(found) => {
+                return Err(format!(
+                    "refused: the tag {tag} on the remote is at {found}, not at the released {sha}"
+                ))
+            }
+            None => return Err(format!("refused: the remote has no tag {tag}")),
+        }
+        let on = self.branches.iter().any(|b| {
+            let branch = format!("refs/remotes/origin/{b}");
+            git(&["merge-base", "--is-ancestor", sha, &branch], clone).is_ok()
+        });
+        if on {
+            Ok(())
+        } else {
+            Err(format!(
+                "refused: {sha} is on none of the branches {}",
+                self.branches.join(", ")
+            ))
+        }
     }
 
     fn xcode_version(&self) -> String {
@@ -482,12 +553,14 @@ impl LocalBuilds {
             .unwrap_or_else(|| "Xcode, version not read".into())
     }
 
-    /// Wait for the slot and for room, at most [`ROOM_WAIT`]. `Ok(None)`: the owner cancelled.
+    /// Wait for the slot and for room, at most [`ROOM_WAIT`] when `bounded`. `Ok(None)`: the
+    /// owner cancelled.
     fn wait_for_room(
         &self,
         label: &str,
+        bounded: bool,
         w: &Watch,
-    ) -> Result<Option<(Box<dyn Ticket>, impl Drop)>, String> {
+    ) -> Result<Option<(Box<dyn Ticket>, impl Drop)>, Built> {
         let since = (w.now_ms)();
         let mut held = None;
         let mut ticket: Option<Box<dyn Ticket>> = None;
@@ -497,6 +570,10 @@ impl LocalBuilds {
             }
             if held.is_none() {
                 held = self.slot.try_take();
+                // At once: an orphan of an earlier daemon must not run on while this waits.
+                if held.is_some() {
+                    self.clear_orphan().map_err(Built::NotBuilt)?;
+                }
             }
             if held.is_some() {
                 let t = ticket.get_or_insert_with(|| self.room.request(label));
@@ -504,8 +581,8 @@ impl LocalBuilds {
                     return Ok(ticket.zip(held));
                 }
             }
-            if (w.now_ms)().saturating_sub(since) >= ROOM_WAIT.as_millis() as u64 {
-                return Err("this Mac had no room for it in 30 min".into());
+            if bounded && (w.now_ms)().saturating_sub(since) >= ROOM_WAIT.as_millis() as u64 {
+                return Err(Built::NoRoom);
             }
             (w.rest)();
         }
@@ -521,21 +598,21 @@ impl LocalBuilds {
             Err(e) => return Built::NotBuilt(e),
         };
         let label = format!("release {} {} {}", self.project, run.tag, run.job);
-        let _room = match self.wait_for_room(&label, w) {
+        let _room = match self.wait_for_room(&label, run.bounded, w) {
             Ok(Some(room)) => room,
             Ok(None) => return Built::Cancelled,
-            Err(why) => return Built::NotBuilt(why),
+            Err(end) => return end,
         };
-        if let Err(e) = self.clear_orphan() {
-            return Built::NotBuilt(e);
-        }
+        let made = self.job_files(run.tag, run.job);
+        let _ = fs::remove_dir_all(&made);
         let ready = self
-            .clone_at(run.sha)
+            .clone_at(run.tag, run.sha)
             .and_then(|clone| Ok((clone, self.keychains()?)))
             .and_then(|x| {
-                fs::create_dir_all(self.files_dir(run.tag))
+                fs::create_dir_all(&made)
+                    .and_then(|()| fs::create_dir_all(self.inputs_dir(run.tag, run.job)))
                     .map(|()| x)
-                    .map_err(|e| format!("cannot make the files folder: {e}"))
+                    .map_err(|e| format!("cannot make the job's folders: {e}"))
             });
         let (clone, keychains) = match ready {
             Ok(x) => x,
@@ -561,7 +638,7 @@ impl LocalBuilds {
 
     /// The job did not pass: what that means depends on whether it may have uploaded.
     fn failed(&self, run: &JobRun, why: String) -> Built {
-        if run.destination || self.upload_begun(run.tag, run.job) {
+        if self.may_have_uploaded(run.tag, run.job, run.destination) {
             Built::Unconfirmed(why)
         } else {
             Built::NotBuilt(why)
@@ -585,7 +662,7 @@ impl LocalBuilds {
             if !fs::symlink_metadata(&from).is_ok_and(|m| m.is_file()) {
                 return Err(format!("the command did not make {f}"));
             }
-            fs::copy(&from, self.files_dir(run.tag).join(name))
+            fs::copy(&from, self.job_files(run.tag, run.job).join(name))
                 .map_err(|e| format!("cannot keep {f}: {e}"))?;
         }
         Ok(())
@@ -612,6 +689,8 @@ impl LocalBuilds {
             .envs(env.iter().map(|(k, v)| (k, v)))
             .env("VERSION", run.version)
             .env("BUILD_NUMBER", run.build.to_string())
+            .env("MASON_INPUTS", self.inputs_dir(run.tag, run.job))
+            .env("MASON_UPLOAD_MARK", self.upload_mark(run.tag, run.job))
             .stdin(Stdio::null())
             .stdout(Stdio::piped())
             .stderr(Stdio::piped());
@@ -690,7 +769,9 @@ impl LocalBuilds {
                 ),
             ),
             // A cancel after an upload began leaves it in doubt.
-            Err(Built::Cancelled) if self.upload_begun(run.tag, run.job) || run.destination => {
+            Err(Built::Cancelled)
+                if self.may_have_uploaded(run.tag, run.job, run.destination) =>
+            {
                 Built::Unconfirmed("the owner cancelled it while it was uploading".into())
             }
             Err(end) => end,

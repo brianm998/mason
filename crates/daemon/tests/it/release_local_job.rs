@@ -7,10 +7,14 @@ use crate::release_runner::{Rig, PROJECT};
 use crate::support::release_fake::Scenario;
 use mason_adapter_api::release_provider::*;
 use mason_core::*;
+use mason_daemon::landing::Landing;
+use mason_daemon::releases::alerts;
 use mason_daemon::releases::local_job::*;
+use mason_store::Store;
 use std::collections::BTreeMap;
 use std::path::{Path, PathBuf};
-use std::sync::Arc;
+use std::sync::atomic::{AtomicUsize, Ordering};
+use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
 const SECRET: &str = "s3cr3t-signing-value";
@@ -75,6 +79,7 @@ fn builds(root: &Path, origin: &Path, jobs: &[(&str, Recipe)], slot: Arc<Slot>) 
         project: "scratch".into(),
         source: origin.display().to_string(),
         remote: None,
+        branches: vec!["main".into()],
         security,
         xcodebuild,
         room: Arc::new(Free),
@@ -88,7 +93,7 @@ fn recipe(root: &Path, then: &str) -> Recipe {
         command: format!("echo ran >> '{}'; {then}", root.join("ran").display()),
         files: vec![],
         time_limit: Duration::from_secs(120),
-        uploads: false,
+        ..Recipe::default()
     }
 }
 
@@ -262,6 +267,7 @@ fn a_destination_job_that_ran_a_step_is_never_run_here() {
         .set_mapping(&[("iOS App", "destinations:testflight"), ("Draft", "draft")]);
     rig.fake.set_jobs(&["iOS App", "Draft"]);
     rig.fake.set_failures(dropped("iOS App", 2));
+    rig.fake.set_ran("iOS App", Ran::Upload);
     rig.train.runner_wait.max_minutes = 0;
     let fin = rig.runner.start(&rig.job()).unwrap();
     assert_ne!(fin.outcome, ReleaseOutcome::Ready, "{fin:?}");
@@ -299,6 +305,7 @@ fn local_release_jobs_run_one_at_a_time() {
         lock.display()
     );
     let r = recipe(&base.root, &then);
+    crate::release_runner::gi(&base.origin, &["tag", "v1-1", &sha]);
     let built: Vec<Built> = std::thread::scope(|s| {
         let jobs: Vec<_> = ["a", "b"]
             .into_iter()
@@ -320,6 +327,7 @@ fn local_release_jobs_run_one_at_a_time() {
                             version: "1",
                             build: 1,
                             destination: false,
+                            bounded: true,
                         },
                         &Watch {
                             cancelled: &|| false,
@@ -396,12 +404,12 @@ fn the_keychain_list_is_restored_after_a_killed_job() {
     assert_eq!(now, KEYCHAINS);
 }
 
-#[test]
-fn a_restart_does_not_start_a_local_job_twice() {
-    let rig = rig("macOS App", "macOS App", "true");
-    passes_on_rerun(&rig);
+/// A daemon died while `macOS App` was built here, having left the mark, the running command
+/// and a changed keychain list. The build is then taken up again with the recipe `edit` made.
+fn restarted_mid_job(edit_recipe: impl FnOnce(&mut Recipe)) -> (Rig, ReleaseOutcome) {
+    let mut rig = rig("macOS App", "macOS App", "true");
+    edit(&mut rig, "macOS App", edit_recipe);
     let begun = rig.runner.begin(&rig.job()).unwrap();
-    // What a daemon that died mid-job left: the mark, the running command and a changed list.
     rig.store
         .append(Event {
             at: Timestamp(1),
@@ -432,8 +440,309 @@ fn a_restart_does_not_start_a_local_job_twice() {
     let reaped = std::thread::spawn(move || orphan.wait().unwrap());
     let fin = rig.runner.run_begun(&rig.job(), begun.build).unwrap();
     assert!(!reaped.join().unwrap().success());
-    assert_eq!(fin.outcome, ReleaseOutcome::Ready, "{fin:?}");
-    assert_eq!((times_ran(&rig.root), rig.fake.reruns()), (0, 1));
     let now = std::fs::read_to_string(rig.root.join("keychains")).unwrap();
     assert_eq!(now, KEYCHAINS);
+    (rig, fin.outcome)
+}
+
+#[test]
+fn a_job_a_restart_interrupted_is_started_again_here() {
+    let (rig, outcome) = restarted_mid_job(|_| {});
+    assert_eq!(outcome, ReleaseOutcome::Ready);
+    assert_eq!((times_ran(&rig.root), rig.fake.reruns()), (1, 0));
+}
+
+#[test]
+fn only_an_upload_job_that_marks_its_upload_is_started_again_after_a_restart() {
+    let (rig, outcome) = restarted_mid_job(|r| r.uploads = true);
+    assert_eq!(outcome, ReleaseOutcome::Unconfirmed);
+    assert_eq!((times_ran(&rig.root), rig.fake.reruns()), (0, 0));
+    // It says when it starts to upload, and it had not.
+    let (rig, outcome) = restarted_mid_job(|r| {
+        r.uploads = true;
+        r.marks_upload = true;
+    });
+    assert_eq!(outcome, ReleaseOutcome::Ready);
+    assert_eq!(times_ran(&rig.root), 1);
+    // Once it has made the mark, a failure is not tried again.
+    let mut marked = self::rig("macOS App", "macOS App", "true");
+    edit(&mut marked, "macOS App", |r| {
+        r.command = format!("{}; : > \"$MASON_UPLOAD_MARK\"; exit 1", r.command);
+        r.uploads = true;
+        r.marks_upload = true;
+    });
+    let fin = marked.runner.start(&marked.job()).unwrap();
+    assert_eq!(fin.outcome, ReleaseOutcome::Unconfirmed, "{fin:?}");
+    assert_eq!(times_ran(&marked.root), 1);
+}
+
+/// `OpenCV` is dropped, so GitHub skips `Signed release` and `TestFlight`, which need it.
+fn chain(testflight: bool) -> Rig {
+    let mut rig = Rig::new();
+    let ran = rig.root.join("order");
+    let note = |name: &str| format!("echo '{name}' >> '{}'", ran.display());
+    let opencv = Recipe {
+        command: format!("{}; echo cv > opencv.tar.gz", note("OpenCV")),
+        files: vec!["opencv.tar.gz".into()],
+        artifact: Some("opencv-macos".into()),
+        time_limit: Duration::from_secs(120),
+        ..Recipe::default()
+    };
+    let signed = Recipe {
+        command: format!(
+            "{}; cat \"$MASON_INPUTS/opencv-macos/opencv.tar.gz\" \
+             \"$MASON_INPUTS/artifact/linux.txt\" > App-$VERSION.dmg",
+            note("Signed release")
+        ),
+        files: vec!["App-{version}.dmg".into()],
+        needs: vec!["OpenCV".into()],
+        time_limit: Duration::from_secs(120),
+        ..Recipe::default()
+    };
+    let upload = Recipe {
+        command: note("TestFlight"),
+        needs: vec!["Signed release".into()],
+        time_limit: Duration::from_secs(120),
+        uploads: true,
+        ..Recipe::default()
+    };
+    let mut jobs = vec![("OpenCV", opencv), ("Signed release", signed)];
+    if testflight {
+        jobs.push(("TestFlight", upload));
+    }
+    let local = builds(&rig.root, &rig.origin, &jobs, Arc::default());
+    rig.runner.local = Some(Arc::new(local));
+    rig.fake.set_mapping(&[
+        ("OpenCV", "build"),
+        ("Signed release", "build"),
+        ("TestFlight", "destinations:testflight"),
+    ]);
+    rig.fake.set_jobs(&["OpenCV", "Signed release", "TestFlight"]);
+    rig.fake.script(Scenario::FailedBeforeUpload);
+    rig.fake.set_failures(dropped("OpenCV", 1));
+    rig.fake.set_skipped(&["Signed release", "TestFlight"]);
+    rig.fake.set_archive(zip("linux.txt", b"linux\n"));
+    rig.train.assets.patterns = vec!["App-{version}.dmg".into()];
+    rig
+}
+
+fn order(rig: &Rig) -> Vec<String> {
+    let text = std::fs::read_to_string(rig.root.join("order")).unwrap_or_default();
+    text.lines().map(String::from).collect()
+}
+
+#[test]
+fn jobs_skipped_for_a_dropped_one_are_built_after_it_with_its_files() {
+    let rig = chain(true);
+    let fin = rig.runner.start(&rig.job()).unwrap();
+    assert_eq!(fin.outcome, ReleaseOutcome::Ready, "{fin:?}");
+    assert_eq!(order(&rig), ["OpenCV", "Signed release", "TestFlight"]);
+    assert_eq!(
+        rig.fake.uploads(),
+        [("App-3.0.4.dmg".to_string(), b"cv\nlinux\n".to_vec())]
+    );
+    assert_eq!(rig.fake.reruns(), 0);
+}
+
+#[test]
+fn a_skipped_job_without_a_recipe_is_named_as_needing_github() {
+    let mut rig = chain(false);
+    rig.train.runner_wait.max_minutes = 0;
+    let fin = rig.runner.start(&rig.job()).unwrap();
+    assert_ne!(fin.outcome, ReleaseOutcome::Ready, "{fin:?}");
+    assert_eq!(order(&rig), ["OpenCV", "Signed release"]);
+    let why = fin.errors.join(" ");
+    assert!(
+        why.contains("no recipe here for TestFlight, which still needs GitHub"),
+        "{why}"
+    );
+}
+
+#[test]
+fn a_job_dropped_on_a_later_attempt_is_built_here() {
+    let rig = rig("macOS App", "macOS App", "true");
+    rig.fake.set_failures(dropped("macOS App", 3));
+    rig.fake.set_ran("macOS App", Ran::Steps);
+    let fin = rig.runner.start(&rig.job()).unwrap();
+    assert_eq!(fin.outcome, ReleaseOutcome::Ready, "{fin:?}");
+    assert_eq!((times_ran(&rig.root), rig.fake.reruns()), (1, 0));
+}
+
+#[test]
+fn a_local_failure_is_tried_again_when_github_cannot_go_on() {
+    let mut rig = rig("macOS App", "macOS App", "true");
+    let flag = rig.root.join("flag");
+    edit(&mut rig, "macOS App", |r| {
+        r.command = format!(
+            "{0}; test -f '{1}' || {{ touch '{1}'; exit 1; }}",
+            r.command,
+            flag.display()
+        );
+    });
+    rig.train.runner_wait.max_minutes = 0;
+    let fin = rig.runner.start(&rig.job()).unwrap();
+    assert_eq!(fin.outcome, ReleaseOutcome::Ready, "{fin:?}");
+    assert_eq!(times_ran(&rig.root), 2);
+}
+
+#[test]
+fn when_neither_can_go_on_the_reason_names_both() {
+    let mut rig = rig("macOS App", "macOS App", "exit 7");
+    rig.train.runner_wait.max_minutes = 0;
+    let fin = rig.runner.start(&rig.job()).unwrap();
+    assert_ne!(fin.outcome, ReleaseOutcome::Ready, "{fin:?}");
+    let why = fin.errors.join(" ");
+    assert!(why.contains("never got a runner"), "{why}");
+    assert!(
+        why.contains("building macOS App on this Mac failed: the command exited with 7"),
+        "{why}"
+    );
+    assert_eq!(times_ran(&rig.root), 2);
+}
+
+/// Room that comes after `after` looks; it says what the build and its alert read meanwhile.
+struct Late {
+    looks: Arc<AtomicUsize>,
+    after: usize,
+    seen: Arc<Mutex<Vec<String>>>,
+    store: Arc<Store>,
+    landing: Arc<Landing>,
+}
+
+struct LateTicket(Late);
+
+impl Ticket for LateTicket {
+    fn granted(&mut self) -> bool {
+        let l = &self.0;
+        let world = l.store.world().unwrap();
+        alerts::sync(&world, &l.landing);
+        let mut seen = l.seen.lock().unwrap();
+        if seen.is_empty() {
+            let r = world.releases.values().next().unwrap();
+            let shown = mason_daemon::releases::record_json(&world, r);
+            let steps = shown["steps"].as_array().unwrap();
+            let build = steps.iter().find(|s| s["name"] == "build").unwrap();
+            seen.push(build["reason"].as_str().unwrap_or_default().to_string());
+            seen.extend(l.landing.attention().into_iter().map(|a| a.2));
+        }
+        l.looks.fetch_add(1, Ordering::SeqCst) >= l.after
+    }
+}
+
+impl Room for Late {
+    fn request(&self, _label: &str) -> Box<dyn Ticket> {
+        Box::new(LateTicket(Late {
+            looks: self.looks.clone(),
+            after: self.after,
+            seen: self.seen.clone(),
+            store: self.store.clone(),
+            landing: self.landing.clone(),
+        }))
+    }
+}
+
+#[test]
+fn with_no_room_and_github_done_the_release_waits_and_says_why() {
+    let mut rig = rig("macOS App", "macOS App", "true");
+    rig.train.runner_wait.max_minutes = 0;
+    let mut local = builds(
+        &rig.root,
+        &rig.origin,
+        &[("macOS App", recipe(&rig.root, "true"))],
+        Arc::default(),
+    );
+    let seen: Arc<Mutex<Vec<String>>> = Arc::default();
+    let landing: Arc<Landing> = Arc::default();
+    // Each look is a minute of the fake clock: more than the 30 of one bounded wait.
+    local.room = Arc::new(Late {
+        looks: Arc::default(),
+        after: 70,
+        seen: seen.clone(),
+        store: rig.store.clone(),
+        landing: landing.clone(),
+    });
+    rig.runner.local = Some(Arc::new(local));
+    let fin = rig.runner.start(&rig.job()).unwrap();
+    assert_eq!(fin.outcome, ReleaseOutcome::Ready, "{fin:?}");
+    assert_eq!(times_ran(&rig.root), 1);
+    let said = "GitHub had no Mac; building macOS App on this Mac";
+    let seen = seen.lock().unwrap();
+    assert_eq!(seen[0], said);
+    assert!(seen.iter().skip(1).any(|a| a.ends_with(said)), "{seen:?}");
+    alerts::sync(&rig.store.world().unwrap(), &landing);
+    assert!(landing.attention().is_empty());
+}
+
+#[test]
+fn a_job_dropped_beside_a_real_failure_is_built_here_after_the_retry() {
+    let mut rig = rig("macOS App", "macOS App", "true");
+    rig.train.runner_wait.max_minutes = 0;
+    let mut beside = dropped("macOS App", 1);
+    beside.runs[0].failed.push(FailedJob {
+        name: "Server".into(),
+        step: Some("Build".into()),
+        ..FailedJob::default()
+    });
+    rig.fake.script(Scenario::FailedAfterUpload);
+    rig.fake.set_failures(beside);
+    let fin = rig.runner.start(&rig.job()).unwrap();
+    assert_eq!(fin.outcome, ReleaseOutcome::FailedAfterUpload, "{fin:?}");
+    assert_eq!(times_ran(&rig.root), 0);
+    // `Server` passes on the retry, and the other is dropped again.
+    rig.fake
+        .script_attempt(Scenario::FailedBeforeUpload, dropped("macOS App", 2));
+    let fin = rig.runner.retry(&rig.job(), 1).unwrap();
+    assert_eq!(fin.outcome, ReleaseOutcome::Ready, "{fin:?}");
+    assert_eq!(times_ran(&rig.root), 1);
+}
+
+#[test]
+fn a_moved_tag_and_a_sha_off_the_branches_are_refused() {
+    use crate::release_runner::gi;
+    let base = Rig::new();
+    let at = |args: &[&str]| gi(&base.origin, args).trim().to_string();
+    let main = at(&["rev-parse", "main"]);
+    let side = at(&[
+        "-c",
+        "user.name=t",
+        "-c",
+        "user.email=t@t",
+        "commit-tree",
+        "main^{tree}",
+        "-p",
+        "main",
+        "-m",
+        "side",
+    ]);
+    at(&["tag", "v1-1", &side]);
+    let r = recipe(&base.root, "true");
+    let local = builds(&base.root, &base.origin, &[("macOS App", r)], Arc::default());
+    let build = |sha: &str| {
+        local.build(
+            &JobRun {
+                job: "macOS App",
+                tag: "v1-1",
+                sha,
+                version: "1",
+                build: 1,
+                destination: false,
+                bounded: true,
+            },
+            &Watch {
+                cancelled: &|| false,
+                now_ms: &|| 0,
+                rest: &|| {},
+                starting: &|| Ok(()),
+            },
+        )
+    };
+    let why = |b: Built| match b {
+        Built::NotBuilt(why) => why,
+        other => panic!("{other:?}"),
+    };
+    let moved = why(build(&main));
+    assert!(moved.contains("not at the released"), "{moved}");
+    let off = why(build(&side));
+    assert!(off.contains("on none of the branches"), "{off}");
+    assert_eq!(times_ran(&base.root), 0);
 }
