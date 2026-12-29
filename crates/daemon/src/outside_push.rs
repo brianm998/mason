@@ -262,8 +262,8 @@ pub(crate) fn record_red_as(
             let fix =
                 crate::base_fix_once::join_existing_fix(d, pid, project, &group, tip, 0, &why)
                     .or_else(|| {
-                        crate::base_fix_once::file_or_join(
-                            d, pid, suite, &error, tip, 0, &why, &body,
+                        crate::base_fix_once::file_or_join_named(
+                            d, pid, suite, &group, &error, tip, 0, &why, &body,
                         )
                     });
             if let Some(n) = fix {

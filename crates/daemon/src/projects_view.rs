@@ -16,6 +16,12 @@ use mason_protocol::{
 
 /// The Project view for every registered project, the self project first.
 pub fn projects(ctx: &Ctx) -> ProjectsView {
+    cards(ctx, true)
+}
+
+/// [`projects`]; `incidents`: list the open incidents of a red base (task 4320) in place of the
+/// rows that each route raises for it. The diagnosis reads the rows themselves.
+pub(crate) fn cards(ctx: &Ctx, incidents: bool) -> ProjectsView {
     let landing = ctx.landing_scoped("", &[]);
     let self_project =
         crate::proposals::self_project(ctx.d).map_or_else(String::new, |(_, p)| p.id.clone());
@@ -124,8 +130,8 @@ pub fn projects(ctx: &Ctx) -> ProjectsView {
             slow,
             release_waits: false,
         };
-        let verdict = health(&facts);
-        let rows: Vec<ProjectProblem> = problems(&facts)
+        let mut verdict = health(&facts);
+        let mut rows: Vec<ProjectProblem> = problems(&facts)
             .into_iter()
             .map(|p| {
                 let fix = crate::problems::fix_state(ctx.d, ctx.w, &p);
@@ -154,6 +160,9 @@ pub fn projects(ctx: &Ctx) -> ProjectsView {
                 }
             })
             .collect();
+        if incidents {
+            incident_rows(ctx, p, &name, &mut verdict, &mut rows);
+        }
         cards.push(ProjectCard {
             is_self: name == self_project,
             paused,
@@ -178,6 +187,52 @@ pub fn projects(ctx: &Ctx) -> ProjectsView {
     // The self project first; the rest keep the registry's order.
     cards.sort_by_key(|c| !c.is_self);
     ProjectsView { cards }
+}
+
+/// One row per open incident of the base: its age, fix task and state. They replace the rows of
+/// the routes that hold the base red (the base-red freeze and the red CI).
+fn incident_rows(
+    ctx: &Ctx,
+    p: &crate::config::ProjectCfg,
+    name: &str,
+    verdict: &mut mason_core::project_health::Health,
+    rows: &mut Vec<ProjectProblem>,
+) {
+    let open = crate::incident::open_of(ctx.d, name);
+    if open.is_empty() {
+        return;
+    }
+    rows.retain(|r| {
+        r.kind != "red_base"
+            && !(r.kind == "frozen" && crate::diagproblem::is_red_base(ctx.d, &r.key))
+    });
+    let mine: Vec<ProjectProblem> = open
+        .iter()
+        .map(|i| {
+            let line = i.line(&p.base, ctx.now);
+            let live = i
+                .fix
+                .and_then(|n| ctx.w.tasks.get(&mason_core::TaskId(n)))
+                .is_some_and(|t| !t.state.is_terminal());
+            ProjectProblem {
+                kind: "incident".into(),
+                key: format!("incident:{name}:{}", i.id),
+                line: line.clone(),
+                open: "mason://landing".into(),
+                fix_state: if live { "fixing" } else { "none" }.into(),
+                fix_line: line,
+                fix_task: i.fix.unwrap_or(0),
+                started_ms: i.opened_ms,
+                ..Default::default()
+            }
+        })
+        .collect();
+    if verdict.level.name() != "error" {
+        verdict.level = mason_core::project_health::Level::Error;
+        verdict.line = mine[0].line.clone();
+        verdict.open = "mason://landing".into();
+    }
+    rows.splice(0..0, mine);
 }
 
 /// The release part of a card: configured, a build running (train, version, step) and the

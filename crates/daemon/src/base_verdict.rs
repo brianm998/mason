@@ -550,6 +550,10 @@ fn check(d: &Arc<Daemon>, pid: ProjectId, now: u64) -> Vec<Verdict> {
         if v.state == State::Green && tip_of(&p).as_deref() == Some(sha.as_str()) {
             d.landing.lift_post_land_hold_stored(d, pid);
         }
+        // The tip's verdict closes or reopens the incidents (task 4320).
+        if tip_of(&p).as_deref() == Some(sha.as_str()) {
+            crate::incident::on_verdict(d, pid, &v);
+        }
         done.push(v);
         d.poke();
     }

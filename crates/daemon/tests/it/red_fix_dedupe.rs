@@ -7,10 +7,14 @@
 use crate::support;
 use mason_core::ci_watch::{Attached, RunRef};
 use mason_core::*;
-use mason_daemon::base_fix_once::file_or_join;
+use mason_daemon::base_fix_once::{file_or_join, file_or_join_named};
+use mason_daemon::base_red_once::{record_confirmed, Confirmed};
+use mason_daemon::base_verdict::{Red, State as VerdictState, Verdict};
 use mason_daemon::basecheck::{record_red, Fix, Seen};
+use mason_daemon::incident::{self, Status};
 use mason_daemon::redfix;
 use serde_json::json;
+use std::collections::BTreeMap;
 use std::sync::Arc;
 use support::*;
 
@@ -213,4 +217,200 @@ fn a_gate_job_joining_a_plain_ci_ticket_makes_it_a_red_fix() {
     assert!(redfix::is_red_fix(t));
     assert_eq!(t.priority, Priority::Urgent);
     assert_eq!(redfix::signature_of(&t.body), Some("ci@0123456789"));
+}
+
+// ---- one incident per break of the base (task 4320) -------------------------------------------
+
+/// A world whose tasks stay queued, so a test can move them.
+fn held() -> (Scratch, Arc<mason_daemon::Daemon>) {
+    let (s, d) = start();
+    mason_daemon::attention::pause(&d, "", "claims", "test", 3600).unwrap();
+    (s, d)
+}
+
+fn pid(d: &Arc<mason_daemon::Daemon>) -> ProjectId {
+    d.project_id_by_name("scratch").unwrap()
+}
+
+fn named(d: &Arc<mason_daemon::Daemon>, check: &str, error: &str, at: &str, test: &str) -> u64 {
+    file_or_join_named(
+        d,
+        pid(d),
+        check,
+        &[test.to_string()],
+        error,
+        at,
+        1,
+        "batch #1",
+        "body",
+    )
+    .unwrap()
+}
+
+const BASE: &str = "d2223816aeffff";
+
+#[test]
+fn one_break_seen_by_three_routes_files_one_task() {
+    let (_s, d) = held();
+    let first = red(&d, "regression", BASE, &["census::rows"]);
+    let n = match first[0].1 {
+        Some(Fix::Task(n)) => n,
+        ref f => panic!("{f:?}"),
+    };
+    // The same test in another suite, at a later commit, met by a landing's filer.
+    assert_eq!(
+        named(&d, "lint", "no row for X", "eeeeeeeeeeeeee", "census::rows"),
+        n
+    );
+    // And confirmed by a landing base check, with a second name of the same break.
+    let failing: BTreeMap<String, Vec<String>> = [(
+        "cargo-workspace".to_string(),
+        vec!["census::rows".to_string(), "census::more".to_string()],
+    )]
+    .into();
+    assert!(record_confirmed(
+        &d,
+        pid(&d),
+        &Confirmed {
+            failing: &failing,
+            members: &[],
+            tip: "ffffffffffffff",
+            reason: "red at the tip",
+            body: "body",
+            covering: None,
+        },
+    ));
+    let t = marked(&d);
+    assert_eq!(t.len(), 1, "{:?}", t.iter().map(|t| &t.title).collect::<Vec<_>>());
+    assert!(t[0].body.contains("\n- `census::more`"), "{}", t[0].body);
+    let checks = redfix::checks_of([t[0].body.as_str()]);
+    assert!(checks.iter().any(|c| c == "cargo-workspace"), "{checks:?}");
+    let open = incident::open_of(&d, "scratch");
+    assert_eq!(open.len(), 1, "{open:?}");
+    assert_eq!(open[0].names, ["census::rows", "census::more"]);
+    assert_eq!(open[0].first_bad, BASE);
+    assert_eq!(open[0].fix, Some(n));
+}
+
+#[test]
+fn two_causes_at_one_commit_stay_two_incidents() {
+    let (_s, d) = held();
+    let a = named(&d, "lint", "assertion failed", BASE, "one::a");
+    // The same commit and a line every red of its kind shows: still its own cause.
+    let b = named(&d, "tests", "assertion failed", BASE, "two::b");
+    assert_ne!(a, b);
+    assert_eq!(marked(&d).len(), 2);
+    assert_eq!(incident::open_of(&d, "scratch").len(), 2);
+}
+
+#[test]
+fn a_red_already_fixed_on_the_tip_files_nothing() {
+    let (s, d) = held();
+    let rev = || sh(&s.repo, &["rev-parse", "origin/main"]).trim().to_string();
+    let old = rev();
+    s.push_files(&[("fixed.txt", "x\n")], "the fix");
+    sh(&s.repo, &["fetch", "-q", "origin"]);
+    let tip = rev();
+    assert_ne!(old, tip);
+    d.store
+        .put_base_verdict(&mason_store::BaseVerdictRow {
+            project: "scratch".into(),
+            sha: tip.clone(),
+            state: "green".into(),
+            body: "{}".into(),
+            checking: false,
+            at_ms: 1,
+        })
+        .unwrap();
+    let out = red(&d, "regression", &old, &["census::rows"]);
+    assert_eq!(out[0].1, None);
+    assert!(marked(&d).is_empty());
+    assert!(incident::open_of(&d, "scratch").is_empty());
+    // Seen at the tip itself, it is filed.
+    red(&d, "regression", &tip, &["census::other"]);
+    assert_eq!(marked(&d).len(), 1);
+}
+
+fn verdict(state: VerdictState, sha: &str, reds: &[&str]) -> Verdict {
+    Verdict {
+        sha: sha.into(),
+        state,
+        reds: reds
+            .iter()
+            .map(|t| Red {
+                suite: "regression".into(),
+                test: t.to_string(),
+                ..Default::default()
+            })
+            .collect(),
+        ..Default::default()
+    }
+}
+
+#[test]
+fn an_incident_closes_only_when_the_tip_proves_every_name() {
+    let (s, d) = held();
+    let tip = sh(&s.repo, &["rev-parse", "origin/main"]).trim().to_string();
+    let n = named(&d, "lint", "no row for X", &tip, "census::rows");
+    assert_eq!(named(&d, "lint", "no row for X", &tip, "census::more"), n);
+    let open = |d: &Arc<mason_daemon::Daemon>| incident::open_of(d, "scratch");
+    incident::on_verdict(&d, pid(&d), &verdict(VerdictState::Red, &tip, &["census::more"]));
+    incident::on_verdict(&d, pid(&d), &verdict(VerdictState::Untested, &tip, &[]));
+    assert_eq!(open(&d).len(), 1);
+    // A green tip with one of the names still known red proves only the other.
+    d.store
+        .ledger_seen_red_with(
+            "regression",
+            "census::more",
+            "base",
+            &tip,
+            mason_daemon::daemon::now_ms(),
+            "",
+            "scratch",
+            u64::MAX / 4,
+        )
+        .unwrap();
+    incident::on_verdict(&d, pid(&d), &verdict(VerdictState::Green, &tip, &[]));
+    assert_eq!(open(&d).len(), 1);
+    d.store
+        .ledger_lift("regression", &["census::more".to_string()])
+        .unwrap();
+    incident::on_verdict(&d, pid(&d), &verdict(VerdictState::Green, &tip, &[]));
+    assert!(open(&d).is_empty());
+    let all = incident::all_of(&d, "scratch");
+    assert_eq!(all[0].state, Status::Closed);
+    assert_eq!(all[0].closed_by, tip);
+}
+
+#[test]
+fn a_name_still_red_after_the_fix_reopens_the_incident() {
+    let (_s, d) = held();
+    let n = named(&d, "lint", "no row for X", BASE, "census::rows");
+    let t = TaskId(n);
+    let def = d.current_def(pid(&d));
+    d.emit(EventKind::Admitted {
+        task: t,
+        entry: Some(Entry {
+            def: def.hash.clone(),
+            step: "land".into(),
+            state: State::Landing,
+            route: Route::Explore,
+        }),
+    })
+    .unwrap();
+    d.emit(EventKind::StepSucceeded {
+        task: t,
+        next: Some(Next {
+            step: String::new(),
+            state: State::Landed,
+        }),
+    })
+    .unwrap();
+    let open = incident::open_of(&d, "scratch");
+    assert_eq!(open[0].state, Status::FixLanded, "{open:?}");
+    assert_eq!(named(&d, "lint", "no row for X", BASE, "census::rows"), n);
+    assert_eq!(marked(&d).len(), 1, "no second task");
+    assert_ne!(d.world().unwrap().tasks[&t].state, State::Landed);
+    let open = incident::open_of(&d, "scratch");
+    assert_eq!((open.len(), open[0].state), (1, Status::Open));
 }
