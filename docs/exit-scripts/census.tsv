@@ -29,7 +29,7 @@ s1045.sh	e2e	-	-	n	n	-	-
 s105.sh	e2e	-	compile .* 1/2 in use ;; long_wait ;; never_fits	y	n	-	sources scripts/lib
 s1052.sh	e2e	-	Add Project… ;; add-project ;; #if os(macOS) ;; add-project" ;; canAddProject ;; add-project\|AddProject	n	n	-	-
 s1054.sh	cargo+text	-p mason-daemon --lib place::	Node { ;; Node { ;; fn may_leave	n	n	-	-
-s1055.sh	cargo+text	-p mason-store --test nodes ;; -p mason-daemon --test nodes	mason node add ;; mason node doctor ;; export-runtime	n	n	-	-
+s1055.sh	cargo+text	-p mason-store --test nodes ;; -p mason-daemon --test nodes -- --exact a_node_pairs_by_code_reports_its_switch_and_takes_the_coordinators_settings a_cl	mason node add ;; mason node doctor ;; export-runtime	n	n	-	-
 s1056.sh	cargo+text	-p mason-daemon --test nodes	environment audit	n	n	-	-
 s1058.sh	e2e	-	Reaching the node ;; node-accept-toggle	n	y:900	-	-
 s1061.sh	e2e	-q' scripts/exit/s664.sh; then echo "FAILED: s664 uses cargo test -q" >&2; exit 1; fi	^unset MASON_EXIT_SHARD	n	n	-	hand-checked
