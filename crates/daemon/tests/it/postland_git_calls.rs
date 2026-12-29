@@ -123,7 +123,10 @@ fn git_calls_do_not_grow_with_the_number_of_open_debts() {
         + 1;
     let end = start + src.lines().skip(start).position(|l| l == "}").unwrap();
     let here = || git::spawns_on_this_thread_between("landing.rs", start as u32, end as u32 + 1);
+    // `git::run` keeps what a commit holds, so only the first selection starts git for its
+    // `rev-list`: one uncounted selection before each counted one makes the two alike.
     let measure = || {
+        let _ = pick(&w, &range);
         let before = here();
         let _ = pick(&w, &range);
         here() - before
