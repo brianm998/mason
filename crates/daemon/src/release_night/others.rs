@@ -7,10 +7,11 @@
 use crate::config::{ProjectCfg, ReleaseWindowMode as Mode};
 use crate::daemon::Daemon;
 use crate::schedule::Spec;
-use mason_core::release_auto::{armed, held, Facts, Settings};
+use mason_core::release_auto::{Facts, Settings, Trigger, Verdict};
 use mason_core::release_night::{Window, DEFAULT_BUILD_MS};
 use mason_core::*;
 use std::collections::BTreeSet;
+use std::sync::Arc;
 
 /// What the line of a drained train says while the night holds it back.
 const WAITS: &str = "waits for tonight's releases";
@@ -40,14 +41,15 @@ pub(super) fn is_timed(s: &Settings) -> bool {
 }
 
 /// How long a build of the train usually takes; an hour when that is unknown.
-fn usual_ms(d: &Daemon, project: &ProjectCfg, train: Option<&str>) -> u64 {
+fn usual_ms(d: &Arc<Daemon>, project: &ProjectCfg, train: Option<&str>) -> u64 {
     let found = || {
         let pid = d.project_id_by_name(&project.id)?;
+        let train = crate::releases::commands::train_name(d, pid, train).ok()?;
         let w = d.world().ok()?;
         let newest = w
             .releases
             .values()
-            .filter(|r| r.project == pid && train.is_none_or(|t| r.train == t))
+            .filter(|r| r.project == pid && r.train == train)
             .filter(|r| r.outcome == Some(ReleaseOutcome::Ready))
             .max_by_key(|r| r.build)?;
         crate::releases::lost::usual_ms(&w, newest)
@@ -55,28 +57,18 @@ fn usual_ms(d: &Daemon, project: &ProjectCfg, train: Option<&str>) -> u64 {
     found().unwrap_or(DEFAULT_BUILD_MS)
 }
 
-/// Why the drained trigger must not start a build now, with the scheduler `on`: it is inside
-/// the night's window, where the train is the scheduler's, or the build would still be running
-/// when the window opens. `None` too when the drain has nothing to start, so that the line
-/// keeps saying why.
+/// Only defer a drain that would otherwise start. Keep the ordinary outlook for
+/// a busy queue, a settling train or a train with nothing new to build.
 pub(crate) fn drain_hold(
-    d: &Daemon,
+    d: &Arc<Daemon>,
     project: &ProjectCfg,
     train: Option<&str>,
-    s: &Settings,
     f: &Facts,
-) -> Option<String> {
+    verdict: Verdict,
+) -> Verdict {
     let cfg = &d.cfg.release_window;
-    let nothing_new = f.newest.is_some() && f.landed == Some(0);
-    if cfg.mode != Mode::On
-        || !s.when_drained
-        || !armed(s, f)
-        || f.drained_since.is_none()
-        || f.building
-        || held(f)
-        || nothing_new
-    {
-        return None;
+    if cfg.mode != Mode::On || verdict != Verdict::Build(Trigger::Drained) {
+        return verdict;
     }
     let window = Window {
         start_min: cfg.start_min,
@@ -85,7 +77,11 @@ pub(crate) fn drain_hold(
     let night = window.night(f.now, f.tz_min);
     let clear = !night.contains(f.now)
         && f.now.saturating_add(usual_ms(d, project, train)) <= night.start_ms;
-    (!clear).then(|| super::outlook(d, project, train).unwrap_or_else(|| WAITS.into()))
+    if clear {
+        verdict
+    } else {
+        Verdict::Wait(super::outlook(d, project, train).unwrap_or_else(|| WAITS.into()))
+    }
 }
 
 #[cfg(test)]
