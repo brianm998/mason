@@ -14,6 +14,7 @@ pub(crate) mod commit;
 mod free;
 mod go_last;
 mod needs;
+pub(crate) mod others;
 pub mod record;
 mod request;
 mod ticket_due;
@@ -95,7 +96,8 @@ fn tickets_since(
     Ok(mason_releases::accounting::landed(t, &commits).tasks.len() as u64)
 }
 
-/// The candidates: trains with an enabled release schedule that has `at` or `after_run`,
+/// The candidates: trains with an enabled release schedule that has `at`, `after_run` or
+/// (with no other such schedule for the train) `when_drained`,
 /// `every_days` still applying. A train in `done` already had its turn tonight.
 fn gather(
     d: &Arc<Daemon>,
@@ -109,6 +111,11 @@ fn gather(
     for (pid, project) in d.projects() {
         // A fixed-time schedule for the same train must never bypass its named run.
         let mut specs = all_specs(project);
+        // Nor a drained one bypass either: the stable sort below keeps the timed ones first.
+        specs.sort_by_key(|spec| {
+            let release = spec.release.as_ref();
+            !release.is_some_and(|r| others::is_timed(&r.settings))
+        });
         specs.sort_by_key(|spec| {
             spec.release
                 .as_ref()
@@ -120,7 +127,7 @@ fn gather(
                 continue;
             };
             let s = &rel.settings;
-            if !s.enabled || (s.nightly_at.is_none() && s.after_run.is_none()) {
+            if !s.enabled || !(others::is_timed(s) || s.when_drained) {
                 continue;
             }
             let Ok(train) = commands::train_name(d, pid, rel.train.as_deref()) else {
@@ -253,7 +260,7 @@ fn room(d: &Daemon, w: &World, night: Option<&Night>, watch: bool, now: u64) -> 
         .values()
         .filter(|r| !r.finished())
         .map(|r| {
-            let owners = r.trigger == "owner" || r.trigger == "plan";
+            let owners = others::owners(&r.trigger);
             running(name(r.project), r.train.clone(), owners)
         })
         .collect();
