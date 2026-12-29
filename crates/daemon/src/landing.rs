@@ -1080,6 +1080,10 @@ fn lift_red_entries(d: &Daemon, r: &crate::suites::OverRun) {
     }
 }
 
+/// What the exit runner says of a script it started and the run's time budget cut
+/// (scripts/run-changed-exit-scripts.sh).
+const CUT_AT_BUDGET: &str = "cut at the run's time budget";
+
 /// How often a post-land run that gave no result is made again before its suites are owed as
 /// debts (#3993).
 const POST_LAND_AGAIN: u64 = 3;
@@ -1155,12 +1159,14 @@ fn close_stale_post_land(d: &Daemon, pending: &[(String, u64, String)]) {
             "range",
             &end,
             step.entered_at,
+            false,
         );
     }
 }
 
 /// Record how a post-land run ended (#3878): one stored row, a line on each of its batches, and
 /// the end of their open `post_land` step.
+#[allow(clippy::too_many_arguments)]
 fn record_post_land(
     d: &Daemon,
     project: &str,
@@ -1169,6 +1175,7 @@ fn record_post_land(
     kind: &str,
     end: &PostLandEnd,
     at_ms: u64,
+    complete: bool,
 ) {
     let ids: Vec<String> = batches.iter().map(u64::to_string).collect();
     let _ = d.store.add_postland_run(&mason_store::PostlandRun {
@@ -1179,6 +1186,7 @@ fn record_post_land(
         outcome: end.word().to_string(),
         detail: end.detail().to_string(),
         at_ms,
+        complete,
     });
     for b in batches {
         let _ = d.store.append_batch_note(*b, &end.note());
@@ -1227,7 +1235,7 @@ fn resume_project(d: &Arc<Daemon>, pid: ProjectId, landings: Vec<(u64, String)>)
         let ids: Vec<u64> = landings.iter().map(|l| l.0).collect();
         let tip = landings.last().map_or("", |l| l.1.as_str());
         let end = PostLandEnd::NoResult(format!("not run again after a restart: {why}"));
-        record_post_land(d, &p.id, &ids, tip, "range", &end, now_ms());
+        record_post_land(d, &p.id, &ids, tip, "range", &end, now_ms(), false);
     };
     let Some(cfg) = cfg else {
         not_resumed("the landing configuration could not be read");
@@ -1335,7 +1343,7 @@ pub fn run_outside_post_land(
         )),
         Err(why) => PostLandEnd::NoResult(why.clone()),
     };
-    record_post_land(d, &p.id, &[], &tip, "outside", &end, now_ms());
+    record_post_land(d, &p.id, &[], &tip, "outside", &end, now_ms(), false);
     ran
 }
 
@@ -6102,19 +6110,31 @@ pub fn not_alone_first(d: &Daemon, task: u64, head: &str) -> bool {
 const HELD_UNPROVEN: &str = "tested before landing";
 
 /// How many of `pid`'s landings that went alone have no green or red verdict yet (#4319), the
-/// running ones included. A verdict on a later tip settles the landings it contains.
+/// running ones included. A verdict on a later tip settles the landings it contains, and a
+/// complete post-land run settles the landings it ran for (#4462).
 pub fn unproven_landings(d: &Daemon, pid: ProjectId) -> usize {
+    unproven_batches(d, pid).len()
+}
+
+/// The batches [`unproven_landings`] counts, oldest first.
+fn unproven_batches(d: &Daemon, pid: ProjectId) -> BTreeSet<u64> {
     let Some(p) = d.project(pid) else {
-        return 0;
+        return BTreeSet::new();
     };
     let rows = d.store.batches(Some(&p.id), 200).unwrap_or_default();
+    let ran = d.store.postland_proved_batches(&p.id).unwrap_or_default();
     let alone: Vec<(u64, &str)> = rows
         .iter()
         .filter(|b| b.note.starts_with(LANDED_ALONE) && !b.landed.is_empty() && !b.head.is_empty())
+        .filter(|b| !ran.contains(&b.id))
         .map(|b| (b.id, b.head.as_str()))
         .collect();
     let unproven = unproven_heads(d, pid, p, &alone);
-    let mut n = alone.iter().filter(|(_, h)| unproven.contains(*h)).count();
+    let mut out: BTreeSet<u64> = alone
+        .iter()
+        .filter(|(_, h)| unproven.contains(*h))
+        .map(|(b, _)| *b)
+        .collect();
     let running: Vec<u64> = d
         .landing
         .lock()
@@ -6127,15 +6147,41 @@ pub fn unproven_landings(d: &Daemon, pid: ProjectId) -> usize {
                 .collect()
         });
     // A running one is counted until its row says it has ended: landed rows are counted above.
-    n += running
+    out.extend(running.into_iter().filter(|id| {
+        rows.iter()
+            .find(|b| b.id == *id)
+            .is_none_or(|b| b.finished_at.is_none() && !b.note.starts_with(LANDED_ALONE))
+    }));
+    out
+}
+
+/// What the oldest unproven landing, of batch `batch`, waits for.
+fn unproven_waits_for(d: &Daemon, project: &str, batch: u64) -> String {
+    let landed = d
+        .store
+        .batch(batch)
+        .ok()
+        .flatten()
+        .is_some_and(|b| b.note.starts_with(LANDED_ALONE));
+    if !landed {
+        return "to land".into();
+    }
+    let owed = d.store.postland_pending().unwrap_or_default();
+    if owed.iter().any(|(p, b, _)| p == project && *b == batch) {
+        return "its post-land run".into();
+    }
+    let id = batch.to_string();
+    let last = d
+        .store
+        .postland_runs(Some(project), 0, u64::MAX)
+        .unwrap_or_default()
         .into_iter()
-        .filter(|id| {
-            rows.iter()
-                .find(|b| b.id == *id)
-                .is_none_or(|b| b.finished_at.is_none() && !b.note.starts_with(LANDED_ALONE))
-        })
-        .count();
-    n
+        .rev()
+        .find(|r| r.batches.split(',').any(|b| b == id));
+    match last {
+        Some(r) => format!("a base verdict (its post-land run ended {})", r.outcome),
+        None => "a base verdict".into(),
+    }
 }
 
 /// Which of the landed commits no green or red verdict (#4318) holds.
@@ -6190,19 +6236,28 @@ fn unproven_heads(
     unproven
 }
 
-/// "1 of 2 landings unproven", for the landing page's project line (#4319); `None` when no limit
-/// applies.
+/// "1 of 2 landings unproven", for the landing page's project line (#4319) and `mason landing`,
+/// with the oldest one's batch and what it waits for (#4462); `None` when no limit applies.
 pub fn unproven_note(d: &Daemon, pid: ProjectId, cfg: &LandingConfig) -> Option<String> {
-    (cfg.verify == config::Verify::After
+    let applies = cfg.verify == config::Verify::After
         && cfg.mode == config::Mode::Direct
-        && cfg.max_unproven > 0)
-        .then(|| {
-            format!(
-                "{} of {} landings unproven",
-                unproven_landings(d, pid),
-                cfg.max_unproven
-            )
-        })
+        && cfg.max_unproven > 0;
+    if !applies {
+        return None;
+    }
+    let unproven = unproven_batches(d, pid);
+    let mut said = format!(
+        "{} of {} landings unproven",
+        unproven.len(),
+        cfg.max_unproven
+    );
+    if let (Some(oldest), Some(p)) = (unproven.first(), d.project(pid)) {
+        said.push_str(&format!(
+            " (oldest: batch #{oldest}, waiting for {})",
+            unproven_waits_for(d, &p.id, *oldest)
+        ));
+    }
+    Some(said)
 }
 
 /// May this task land alone, with only the cheap tiers, under `verify = "after"`? `Ok` when its
@@ -13684,7 +13739,7 @@ impl Runner {
                 if let Some(end) = self.post_land(batch_id, &commit, &def, &log_dir) {
                     // A run owed after it records its own outcome and ends the step.
                     let ids = [batch_id];
-                    record_post_land(d, &p.id, &ids, &commit, "tier", &end, now_ms());
+                    record_post_land(d, &p.id, &ids, &commit, "tier", &end, now_ms(), false);
                 }
                 if owed_after {
                     self.release_slot();
@@ -23312,6 +23367,7 @@ impl Runner {
                 LandingGroups::Nothing(note) => {
                     said.notes.push(note);
                     said.suites.insert(name.clone());
+                    said.left_out = true;
                 }
                 LandingGroups::Run(s, note) => {
                     said.notes.push(note);
@@ -23434,7 +23490,9 @@ impl Runner {
         while let Some(range) = self.d.landing.postland_take(self.pid) {
             // A batch that was verified before it landed has only owed exit scripts to run.
             let verify = range.iter().any(|(b, _)| !self.verified_before_landing(*b));
-            let ranged = verify.then(|| self.post_land_range(&range, def, log_dir));
+            // Set by a range run that is a verdict of its landings (#4462).
+            let mut whole = false;
+            let ranged = verify.then(|| self.post_land_range(&range, def, log_dir, &mut whole));
             let owed = self.post_land_owed(&range, def, log_dir);
             let kind = if verify { "range" } else { "owed" };
             // Did the suites of these landings go unrun? Owed scripts stay listed either way, so
@@ -23458,10 +23516,10 @@ impl Runner {
             if lost {
                 // Counted first: what is recorded is then what a restart finds.
                 self.post_land_lost(&range, def, &end);
-                record_post_land(&self.d, &name, &batches, tip, kind, &end, now_ms());
+                record_post_land(&self.d, &name, &batches, tip, kind, &end, now_ms(), false);
                 continue;
             }
-            record_post_land(&self.d, &name, &batches, tip, kind, &end, now_ms());
+            record_post_land(&self.d, &name, &batches, tip, kind, &end, now_ms(), whole);
             for (b, _) in &range {
                 let _ = self.d.store.done_postland_pending(&name, *b);
             }
@@ -23542,6 +23600,7 @@ impl Runner {
         range: &[(u64, String)],
         def: &mason_definition::Definition,
         log_dir: &Path,
+        whole: &mut bool,
     ) -> PostLandEnd {
         let d = &self.d;
         let p = self.project().clone();
@@ -23556,6 +23615,7 @@ impl Runner {
         };
         if suites.is_empty() {
             lift("had no suite to run");
+            *whole = true;
             return PostLandEnd::Green("no suite to run".into());
         }
         self.plan_step_suites(StepId::PostLand, &suites, |_| "post-land".into());
@@ -23596,6 +23656,7 @@ impl Runner {
             );
             let mut said: Vec<String> = warned.values().map(|n| crate::warnred::note(n)).collect();
             said.append(&mut grouped.notes);
+            *whole = !grouped.left_out;
             return PostLandEnd::Green(said.join("; "));
         }
         let ladder = &self.cfg.ladder;
@@ -23610,6 +23671,7 @@ impl Runner {
                     lift("green on the rerun");
                     let mut said = vec!["a red did not come back on the rerun".to_string()];
                     said.append(&mut grouped.notes);
+                    *whole = !grouped.left_out;
                     return PostLandEnd::Green(said.join("; "));
                 }
                 Some(again) => match again.network.clone() {
@@ -23672,6 +23734,13 @@ impl Runner {
                 "{left}: no test ran and failed; what did not run stays owed"
             ));
         }
+        // A red is a verdict too, unless a suite was cut or left out.
+        *whole = !grouped.left_out
+            && r.timed_out.is_empty()
+            && r.unfinished.is_empty()
+            && r.failing
+                .values()
+                .all(|f| crate::exitcov::not_run_ids(f).is_empty());
         self.post_land_hold_red(range, def, &suites, log_dir, &r, &real_red, false)
     }
 
@@ -23705,10 +23774,41 @@ impl Runner {
         );
     }
 
-    /// Run the owed exit scripts (#3553) on the newest landing of `range`, oldest first. What runs
-    /// to an end is owed no more; what is cut stays for the next post-land run. Only a script that
-    /// ran and failed, again when run alone, is a red. A green here lifts no hold and pays no
-    /// debt: it covers these scripts only.
+    /// What the map selects of the owed scripts for the files the landed `range` changed; empty
+    /// with no fresh map, or a selection that says "every script": the oldest owed then go first.
+    fn owed_picks(&self, range: &[(u64, String)]) -> BTreeSet<String> {
+        let p = self.project();
+        let (Some((batch, first)), Some((_, tip))) = (range.first(), range.last()) else {
+            return BTreeSet::new();
+        };
+        let before = landed_onto(&self.d, &p.id, *batch, first);
+        let selection = || -> Result<crate::exitcov::Selection, String> {
+            let map = crate::exitcov::load_fresh(crate::exitcov::now_secs())
+                .ok_or("no exit-coverage map newer than 7 days")?;
+            let base = git::run(&p.path, &["rev-parse", &before]).map_err(|e| e.to_string())?;
+            let base = base.trim();
+            let paths = definition_selection::paths_between(&p.path, base, tip)
+                .ok_or("the changed files cannot be read")?;
+            let git = |args: &[&str], stdin: Option<&[u8]>| {
+                crate::exitcov::git_in_dir(&p.path, args, stdin)
+            };
+            Ok(crate::exitcov::decide(&git, Some(&map), base, tip, Some(&paths))?.0)
+        };
+        match selection() {
+            Ok(s) if s.all.is_none() => s.picked.into_keys().collect(),
+            Ok(_) => BTreeSet::new(),
+            Err(why) => {
+                tracing::info!("owed exit scripts: oldest first ({why})");
+                BTreeSet::new()
+            }
+        }
+    }
+
+    /// Run the owed exit scripts (#3553) on the newest landing of `range`: as many as fit the
+    /// suite's time (#4462), the range's picks first, then the oldest owed. What runs to an end
+    /// is owed no more; what is not started or is cut stays for the next post-land run. Green
+    /// when every started script passed. Only a script that ran and failed, again when run alone,
+    /// is a red. A green here lifts no hold and pays no debt: it covers these scripts only.
     fn post_land_owed(
         &self,
         range: &[(u64, String)],
@@ -23762,7 +23862,32 @@ impl Runner {
             }
             out
         };
-        let all = narrowed(&owed);
+        let read = |path: &str| git::run(&p.path, &["show", &format!("{tip}:{path}")]).ok();
+        // The shortest limit among the runners, less the runner's margin.
+        let budget = suites
+            .iter()
+            .filter_map(|s| def.testing.suite(s).and_then(|s| s.timeout))
+            .map(|t| t.as_secs().saturating_sub(crate::exitcov::LANDING_MARGIN_S))
+            .min()
+            .unwrap_or(crate::exitcov::LANDING_BUDGET_S);
+        let fitted = crate::exitcov::postland_fit(
+            &owed,
+            &self.owed_picks(range),
+            &crate::exitcov_job::weights(&read),
+            budget,
+        );
+        let scheduled = crate::schedule::has_full_test_trigger(&p.schedules());
+        let rest = if scheduled {
+            "the scheduled full test runs what is still owed"
+        } else {
+            "what did not run stays owed"
+        };
+        if fitted.is_empty() {
+            return Some(PostLandEnd::Unfinished(format!(
+                "no owed exit script fits the {budget} s a run has; {rest}"
+            )));
+        }
+        let all = narrowed(&fitted);
         self.plan_step_suites(StepId::PostLand, &suites, |_| "post-land".into());
         let label = |what: &str| format!("b{last_batch}-post-exit{what}");
         let Some(r) = self.run_at(&all, &suites, &tip, log_dir, &label("")) else {
@@ -23778,33 +23903,57 @@ impl Runner {
             return Some(PostLandEnd::NoResult(why.clone()));
         }
         // A suite red naming nothing (killed, or not built) says nothing about any script.
-        if r.failed
+        let named = r
+            .failed
             .iter()
-            .all(|s| r.failing.get(s).is_some_and(|f| !f.is_empty()))
-        {
-            let cut: BTreeSet<String> = r
-                .failing
-                .values()
-                .flat_map(|f| crate::exitcov::not_run_ids(f))
-                .collect();
-            let done: Vec<String> = owed
+            .all(|s| r.failing.get(s).is_some_and(|f| !f.is_empty()));
+        let cut: BTreeSet<String> = r
+            .failing
+            .values()
+            .flat_map(|f| crate::exitcov::not_run_ids(f))
+            .collect();
+        let done: Vec<String> = if named {
+            fitted
                 .iter()
                 .filter(|s| !cut.contains(crate::exitcov::script_id(s)))
                 .cloned()
-                .collect();
-            crate::exitcov::update_owed_scripts(&dir, &p.id, &[], &done);
-        }
+                .collect()
+        } else {
+            vec![]
+        };
+        crate::exitcov::update_owed_scripts(&dir, &p.id, &[], &done);
+        let passed = |passed: usize, note: &str| {
+            let left = crate::exitcov::owed_scripts(&dir, &p.id).len();
+            let mut said = format!("{note}{passed} passed, {left} still owed");
+            if left > 0 && scheduled {
+                said.push_str("; ");
+                said.push_str(rest);
+            }
+            Some(PostLandEnd::Green(said))
+        };
         if r.green {
             lift_red_entries(d, &r);
-            return Some(PostLandEnd::Green(String::new()));
+            return passed(done.len(), "");
         }
         let unfinished = || {
-            Some(PostLandEnd::Unfinished(
-                "no owed exit script ran and failed; what did not run stays owed".into(),
-            ))
+            Some(PostLandEnd::Unfinished(format!(
+                "no owed exit script ran and failed; {rest}"
+            )))
         };
         if post_land_red(&r).is_empty() {
-            return unfinished();
+            // Only scripts that were never started are missing: every started one passed. One
+            // that was cut, or a suite killed or naming nothing, is not an answer.
+            let never_started = named
+                && r.timed_out.is_empty()
+                && r.failing
+                    .values()
+                    .flatten()
+                    .all(|n| !crate::exhausted::ran(n) && !n.contains(CUT_AT_BUDGET));
+            return if never_started && !done.is_empty() {
+                passed(done.len(), "")
+            } else {
+                unfinished()
+            };
         }
         let failed: BTreeSet<&str> = r
             .failing
@@ -23840,9 +23989,8 @@ impl Runner {
         let real_red = post_land_red(&r);
         if r.green {
             lift_red_entries(d, &r);
-            Some(PostLandEnd::Green(
-                "a red did not come back on the rerun".into(),
-            ))
+            // The rerun held only the red scripts; with the others they all passed.
+            passed(done.len(), "a red did not come back on the rerun; ")
         } else if real_red.is_empty() {
             crate::exitcov::update_owed_scripts(&dir, &p.id, &red, &[]);
             unfinished()
@@ -25671,6 +25819,8 @@ struct DeltaPlan {
 struct Grouped {
     /// The suites that did not run whole.
     suites: BTreeSet<String>,
+    /// One of them did not run at all.
+    left_out: bool,
     notes: Vec<String>,
 }
 

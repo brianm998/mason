@@ -177,6 +177,9 @@ async fn landing_status(Shared(d): Shared<Arc<Daemon>>) -> Res {
                         "collecting_for": d2.landing().collecting(*pid),
                         "update_hold": d2.landing().holds_batch_work(*pid),
                         "express": crate::testing_pause::express_text(&d2, *pid),
+                        "unproven": crate::landing::load_config(&d2, *pid)
+                            .ok()
+                            .and_then(|c| crate::landing::unproven_note(&d2, *pid, &c)),
                     })
                 })
                 .collect();
