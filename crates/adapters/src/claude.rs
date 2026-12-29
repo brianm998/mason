@@ -148,6 +148,11 @@ pub fn sanitized_env_for(
     let prefixes: Vec<&str> = std::iter::once("LC_")
         .chain(prefixes.iter().copied().filter(|p| *p != "LC_"))
         .collect();
+    let parent: Vec<(String, String)> = parent.into_iter().collect();
+    // Under the coverage job the agent, and what it starts, keep writing where the job reads.
+    let profile = mason_platform::process::coverage_profile(&|k| {
+        parent.iter().find(|(n, _)| n == k).map(|(_, v)| v.clone())
+    });
     let mut env: Vec<(String, String)> = parent
         .into_iter()
         .filter(|(k, _)| passes(k, cfg!(windows)) || prefixes.iter().any(|p| k.starts_with(p)))
@@ -156,6 +161,9 @@ pub fn sanitized_env_for(
         env.retain(|(ek, _)| ek != k);
         env.push((k.to_string(), v));
     };
+    if let Some((k, v)) = profile {
+        set(&k, v);
+    }
     // No prompts, no credentials, and git cannot reach any remote.
     set("GIT_TERMINAL_PROMPT", "0".into());
     set("GIT_ASKPASS", "/usr/bin/false".into());

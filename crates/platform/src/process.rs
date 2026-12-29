@@ -33,6 +33,19 @@ fn nix_signal(s: Signal) -> nix::sys::signal::Signal {
     }
 }
 
+/// The variable that says where an instrumented program writes its profile.
+pub const PROFILE_VAR: &str = "LLVM_PROFILE_FILE";
+
+/// Under the coverage job (`MASON_COVMAP` in `parent`), the profile path to hand on to a command
+/// started with a clean environment; `None` in a normal run. Without it an instrumented program
+/// writes `default_*.profraw` into its current directory, which is a task's worktree, and the
+/// gate then finds uncommitted files there.
+pub fn coverage_profile(parent: &dyn Fn(&str) -> Option<String>) -> Option<(String, String)> {
+    parent("MASON_COVMAP").filter(|v| !v.is_empty())?;
+    let path = parent(PROFILE_VAR).filter(|v| !v.is_empty())?;
+    Some((PROFILE_VAR.to_string(), path))
+}
+
 /// Make the child lead its own process group, so the whole tree can be
 /// signalled at once. (`process_group(0)` on Unix. Windows has no groups; the
 /// process-tree port task will use a job object here.)
