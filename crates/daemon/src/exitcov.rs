@@ -1965,6 +1965,118 @@ pub fn landing_fit(
     LandingFit { run, left }
 }
 
+/// [`landing_fit`] for a tier that runs `jobs` scripts side by side: each of them has `budget_s`
+/// seconds, so the list has `jobs` times that. A script `alone` marks holds every other one up,
+/// so its time counts against each of them.
+#[allow(clippy::too_many_arguments)]
+pub fn landing_fit_jobs(
+    own: &[String],
+    red: &[String],
+    sel: Option<&Selection>,
+    picks: bool,
+    all: &[String],
+    cargo_only: &dyn Fn(&str) -> bool,
+    alone: &dyn Fn(&str) -> bool,
+    weights: &BTreeMap<String, u64>,
+    fails: &BTreeMap<String, u64>,
+    budget_s: u64,
+    jobs: u32,
+) -> LandingFit {
+    let jobs = u64::from(jobs.max(1));
+    let mut weights = weights.clone();
+    if jobs > 1 {
+        let picked = sel.into_iter().flat_map(|s| s.picked.keys());
+        let listed: BTreeSet<&String> = own.iter().chain(red).chain(picked).collect();
+        for p in listed.into_iter().filter(|p| alone(p)) {
+            let w = weights.entry(script_id(p).to_string()).or_insert(60);
+            *w = w.saturating_mul(jobs);
+        }
+    }
+    let budget = budget_s.saturating_mul(jobs);
+    landing_fit(
+        own, red, sel, picks, all, cargo_only, &weights, fails, budget,
+    )
+}
+
+/// Does the script text carry the `# mason: alone` mark? The runner starts such a script with
+/// nothing beside it (the whole line, as its `grep -x` reads it).
+pub fn is_alone(text: &str) -> bool {
+    text.lines().any(|l| l == "# mason: alone")
+}
+
+/// The batch note of a fitted list: how much of the selection runs at landing, how many scripts
+/// at a time, and how many of those that run have a measured time.
+pub fn landing_fit_note(fit: &LandingFit, jobs: u32, measured: &dyn Fn(&str) -> bool) -> String {
+    format!(
+        "exit scripts: {} of {} at landing, {} at a time, {} with measured times; {} owed to \
+         the post-land run",
+        fit.run.len(),
+        fit.run.len() + fit.left.len(),
+        jobs.max(1),
+        fit.run.iter().filter(|p| measured(script_id(p))).count(),
+        fit.left.len()
+    )
+}
+
+fn times_file(dir: &Path, project: &str) -> std::path::PathBuf {
+    dir.join(format!("{project}-exit-times.txt"))
+}
+
+static TIMES: std::sync::Mutex<()> = std::sync::Mutex::new(());
+
+/// The seconds each script of `project` took in the last finished run of it that
+/// [`record_exit_times`] kept.
+pub fn exit_times(dir: &Path, project: &str) -> BTreeMap<String, u64> {
+    std::fs::read_to_string(times_file(dir, project))
+        .unwrap_or_default()
+        .lines()
+        .filter_map(|l| {
+            let (id, s) = l.split_once(' ')?;
+            Some((id.to_string(), s.parse().ok()?))
+        })
+        .collect()
+}
+
+/// Keep the `MASON-EXIT-TIME sNNN <seconds>` lines of an exit run's output, for the scripts that
+/// passed or were killed at their own limit: a script that failed early, or was cut because the
+/// run had no time left, did not show how long it takes. Kept in the data directory, not in the
+/// tree, so no batch conflicts over it.
+pub fn record_exit_times(dir: &Path, project: &str, output: &str) {
+    let finished: BTreeSet<&str> = output
+        .lines()
+        .filter_map(|l| {
+            if let Some(id) = l.strip_prefix("PASS ") {
+                return Some(id.trim_end());
+            }
+            let (id, why) = l.strip_prefix("FAIL ")?.split_once(' ')?;
+            why.starts_with("(over ").then_some(id)
+        })
+        .collect();
+    let new: Vec<(&str, u64)> = output
+        .lines()
+        .filter_map(|l| {
+            let (id, s) = l.strip_prefix("MASON-EXIT-TIME ")?.split_once(' ')?;
+            let s: u64 = s.trim().parse().ok()?;
+            finished.contains(id).then_some((id, s.max(1)))
+        })
+        .collect();
+    if new.is_empty() {
+        return;
+    }
+    let _g = TIMES.lock().unwrap_or_else(|e| e.into_inner());
+    let mut times = exit_times(dir, project);
+    times.extend(new.into_iter().map(|(id, s)| (id.to_string(), s)));
+    let text: String = times.iter().map(|(id, s)| format!("{id} {s}\n")).collect();
+    let file = times_file(dir, project);
+    let tmp = file.with_extension("tmp");
+    let written = std::fs::create_dir_all(dir)
+        .and_then(|()| std::fs::write(&tmp, text))
+        .and_then(|()| std::fs::rename(&tmp, &file));
+    if let Err(e) = written {
+        tracing::warn!("cannot keep the exit scripts' times: {e}");
+    }
+}
+
 /// The names of `failing` (as the exit runner prints them) that name a script which never ran
 /// to an end (`not run: out of time`), as script ids.
 pub fn not_run_ids(failing: &[String]) -> BTreeSet<String> {
@@ -2765,5 +2877,65 @@ mod tests {
             read: &|_: &str, _: bool| None,
         });
         assert!(no_map.all.is_some());
+    }
+
+    fn fit_jobs(own: &[&str], picks: &[&str], alone: &str, jobs: u32) -> LandingFit {
+        let mut sel = Selection::default();
+        for p in paths(picks) {
+            sel.picked.insert(p, "executed".into());
+        }
+        let weights = own
+            .iter()
+            .chain(picks)
+            .map(|i| (i.to_string(), 100))
+            .collect();
+        landing_fit_jobs(
+            &paths(own),
+            &[],
+            Some(&sel),
+            true,
+            &[],
+            &|_| false,
+            &|p| script_id(p) == alone,
+            &weights,
+            &BTreeMap::new(),
+            200,
+            jobs,
+        )
+    }
+
+    #[test]
+    fn landing_fit_counts_the_limit_for_each_of_the_jobs() {
+        let ids = ["s1", "s2", "s3", "s4", "s5"];
+        assert_eq!(fit_jobs(&[], &ids, "", 1).run, paths(&["s1", "s2"]));
+        let two = fit_jobs(&[], &ids, "", 2);
+        assert_eq!(two.run, paths(&["s1", "s2", "s3", "s4"]));
+        assert_eq!(two.left, paths(&["s5"]));
+    }
+
+    #[test]
+    fn landing_fit_counts_an_alone_script_against_every_job() {
+        let picks = ["s2", "s3", "s4", "s5", "s6"];
+        // Three lanes of 200 s: the batch's own s1 alone takes 3 x 100 of them, so three others
+        // fit beside it; unmarked it takes 100 and all five do.
+        let got = fit_jobs(&["s1"], &picks, "s1", 3);
+        assert_eq!(got.run, paths(&["s1", "s2", "s3", "s4"]));
+        assert_eq!(got.left, paths(&["s5", "s6"]));
+        assert!(fit_jobs(&["s1"], &picks, "", 3).left.is_empty());
+        // With one job the mark costs nothing extra.
+        assert_eq!(fit_jobs(&["s1"], &picks, "s1", 1).run, paths(&["s1", "s2"]));
+    }
+
+    #[test]
+    fn landing_fit_note_counts_jobs_and_measured() {
+        let fit = LandingFit {
+            run: paths(&["s1", "s2", "s3"]),
+            left: paths(&["s4", "s5"]),
+        };
+        assert_eq!(
+            landing_fit_note(&fit, 4, &|id| id == "s1" || id == "s3" || id == "s4"),
+            "exit scripts: 3 of 5 at landing, 4 at a time, 2 with measured times; 2 owed to the \
+             post-land run"
+        );
     }
 }

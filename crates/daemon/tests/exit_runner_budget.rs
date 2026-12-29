@@ -942,6 +942,40 @@ fn n_scripts_run_side_by_side_and_each_reports() {
 }
 
 #[test]
+fn the_suite_key_jobs_reaches_the_runner_and_scripts_run_side_by_side() {
+    let (a, b) = (meets("a", "b"), meets("b", "a"));
+    let r = Repo::new(&[("s10", &a), ("s11", &b)]);
+    let marks = tempfile::tempdir().unwrap();
+    let mut suite = mason_testing::Suite::new(
+        "exit-scripts-landing",
+        &format!("bash '{}'", runner().display()),
+        mason_testing::ParserKind::Regex,
+    );
+    suite.jobs = 2;
+    let list = ["s10", "s11"].map(|i| format!("scripts/exit/{i}.sh"));
+    let (narrowed, _) = mason_daemon::suites::narrow_exit_for_landing(&suite, &list).unwrap();
+    let o = Command::new("sh")
+        .args(["-c", &narrowed.command])
+        .current_dir(r.path())
+        .env_remove("MASON_EXIT_JOBS")
+        .env_remove("MASON_EXIT_SHARD")
+        .env_remove("MASON_EXIT_SELECTION_FILE")
+        .env_remove("MASON_EXIT_CACHE")
+        .env_remove("MASON_RUN_BUDGET_S")
+        .env("MASON_EXIT_SCRIPT_LIMIT_S", "60")
+        .env("MASON_TEST_MARK", marks.path())
+        .output()
+        .expect("the runner starts");
+    let out = String::from_utf8_lossy(&o.stdout);
+    assert!(o.status.success(), "{out}");
+    assert!(
+        out.lines()
+            .any(|l| l == "exit-scripts: side by side: at most 2 at a time, 2 ran together"),
+        "{out}"
+    );
+}
+
+#[test]
 fn a_script_marked_alone_runs_by_itself() {
     let other =
         "m=$MASON_TEST_MARK\n[ ! -e \"$m/alone\" ] || echo started-beside >> \"$m/overlap\"\n\
