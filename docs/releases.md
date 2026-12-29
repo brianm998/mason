@@ -252,6 +252,44 @@ A train must meet these items. The setup session's gap analysis walks this list.
   `when_drained`) or with `every_days` of 2 or more: those runs share the account's job
   limit with MASON's own remote runs.
 
+## The nightly release window
+
+One scheduler for all projects (task 4291, decision 4124), set in `daemon.toml`:
+
+```
+[release_window]
+mode = "off"        # "off" (default), "watch" or "on"
+start = "23:00"     # local time; an end at or before the start is on the next day
+end = "05:00"
+
+[release_window.priority]
+mason = 2           # higher goes first; 0 when absent
+```
+
+An unknown key, or a start equal to the end, is refused by name. A change needs a restart.
+
+- **Candidates** are the trains with an enabled release schedule that has `at` or `after_run`;
+  `every_days` still applies, and a repository's schedule still waits for a first ready build.
+  A train with no tickets landed since its last **ready** build is left out. A train whose newest
+  build failed is not tried again until something new has landed.
+- **Order and room** are decision 4034's (`mason_core::release_night`). While the number of
+  free runners is unknown, one release runs at a time.
+- **`off`**: each schedule keeps its own times, as before.
+- **`watch`**: nothing is started and the schedules work as before. The night's record says what
+  would have been started, and when; a train that would have started is counted as running for
+  its usual length.
+- **`on`**: the scheduler starts the builds (trigger `nightly`) through the same start and gates
+  as `mason release start`. `at` no longer starts a build by itself; `when_drained` and
+  `after_run` still do. An `after_run` build keeps the trigger `after-run`, which is what pins it
+  to the tested commit.
+- Before a start the CI of the commit and the state of the base are read. When either would
+  refuse, no build number is spent, the reason shows on the project's release schedule, and the
+  train is tried again after 10 minutes, the same night.
+- A running build is never cancelled when the window ends.
+- `mason schedule list` shows the night in one line, the row `release-night`. The record of this
+  night and the one before is kept in the store, so a restart neither repeats nor forgets a
+  night. A train is started at most once a night.
+
 ## Version and build rules
 
 `crates/releases` (`history.rs`, `tags.rs`, `write.rs`) turns facts into answers; the daemon

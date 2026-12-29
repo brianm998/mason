@@ -488,18 +488,50 @@ fn same_file(a: &str, b: &str) -> bool {
     a == b || tail(a, b) || tail(b, a)
 }
 
+/// The names a text gives that can tie two reports to one defect: a test or item path, as
+/// `module::name` with at least two underscores in the last part (the last two segments are
+/// compared), and an upper-case identifier with at least two underscores.
+pub fn defect_names(text: &str) -> BTreeSet<String> {
+    let two = |s: &str| s.matches('_').count() >= 2;
+    let mut out = BTreeSet::new();
+    for tok in text.split(|c: char| !(c.is_ascii_alphanumeric() || c == '_' || c == ':')) {
+        let mut parts = tok.split("::").map(|p| p.trim_matches(':'));
+        let (mut module, mut name) = ("", parts.next().unwrap_or(""));
+        for next in parts {
+            (module, name) = (name, next);
+        }
+        if !module.is_empty() && two(name) {
+            out.insert(format!("{module}::{name}"));
+        }
+        for word in tok.split(':') {
+            if two(word)
+                && word.chars().any(|c| c.is_ascii_uppercase())
+                && !word.chars().any(|c| c.is_ascii_lowercase())
+            {
+                out.insert(word.to_string());
+            }
+        }
+    }
+    out
+}
+
 /// Whether two reports point at the same place: they name the same file, and either lines
-/// close to each other in it or the same function.
-pub fn same_place(a: &str, b: &str) -> bool {
+/// close to each other in it, the same function, or the same one of the [`defect_names`].
+/// `common` holds the names too many reports carry to tell one defect from another.
+pub fn same_place(a: &str, b: &str, common: &BTreeSet<String>) -> bool {
     let (fa, fb) = (files_named(a), files_named(b));
     let mut shared = fa.iter().flat_map(|x| {
         fb.iter()
             .filter(|y| same_file(&x.0, &y.0))
             .map(|y| (x.1, y.1))
     });
-    let same_function = !functions_named(a).is_disjoint(&functions_named(b));
+    let theirs = defect_names(b);
+    let same_name = !functions_named(a).is_disjoint(&functions_named(b))
+        || defect_names(a)
+            .iter()
+            .any(|n| theirs.contains(n) && !common.contains(n));
     shared.any(|lines| {
-        same_function || matches!(lines, (Some(x), Some(y)) if x.abs_diff(y) <= NEAR_LINES)
+        same_name || matches!(lines, (Some(x), Some(y)) if x.abs_diff(y) <= NEAR_LINES)
     })
 }
 
@@ -765,16 +797,76 @@ mod tests {
         assert!(evidence_with_body("broken", "see main.rs").is_err());
 
         // The same place: one file, with near lines or the same function.
+        let none = BTreeSet::new();
         let a = "crates/daemon/src/jobs.rs:120 unwraps";
-        assert!(same_place(a, "jobs.rs:131 panics"));
-        assert!(!same_place(a, "jobs.rs:400 panics"));
-        assert!(!same_place(a, "queue.rs:120 panics"));
+        assert!(same_place(a, "jobs.rs:131 panics", &none));
+        assert!(!same_place(a, "jobs.rs:400 panics", &none));
+        assert!(!same_place(a, "queue.rs:120 panics", &none));
         assert!(same_place(
             "in jobs.rs, run_check() passes",
-            "crates/daemon/src/jobs.rs: fn run_check"
+            "crates/daemon/src/jobs.rs: fn run_check",
+            &none
         ));
-        assert!(!same_place("jobs.rs: run_check()", "queue.rs: run_check()"));
-        assert!(!same_place("src/lib.rs:3 here", "lib.rs:3 there"));
+        assert!(!same_place(
+            "jobs.rs: run_check()",
+            "queue.rs: run_check()",
+            &none
+        ));
+        assert!(!same_place("src/lib.rs:3 here", "lib.rs:3 there", &none));
+    }
+
+    #[test]
+    fn reports_that_name_one_test_or_variable_in_one_file_join() {
+        // #H589, #H591 and #H593: one defect, no line number for the shared file.
+        let h589 = "Config census on develop goes red on regeneration: MASON_BUNDLE_EXIT loses its \
+            stated reason\n`docs/config/census.tsv` on develop gives MASON_BUNDLE_EXIT the reason \
+            \"The same through the script's output.\", but `python3 -I docs/config/config-census.py` \
+            now produces `none found` for it. The name is not in `census-baseline.txt`, so any \
+            branch or landing batch that regenerates the census fails \
+            `config_census::a_name_added_after_the_census_states_a_reason`.";
+        let h591 = "Census regeneration turns MASON_BUNDLE_EXIT into `none found`, reddening the \
+            next branch that regenerates it\n`python3 -I docs/config/config-census.py` on current \
+            `origin/develop` changes the `stated reason` of `MASON_BUNDLE_EXIT` to `none found`. \
+            The row is not in `docs/config/census-baseline.txt`, so \
+            `config_census::a_name_added_after_the_census_states_a_reason` fails. The committed \
+            census still carries the old text.";
+        let h593 = "Regenerating the config census turns MASON_BUNDLE_EXIT's reason into \"none \
+            found\", which fails its test\n`python3 -I docs/config/config-census.py` rewrites the \
+            committed reason for `MASON_BUNDLE_EXIT` to `none found`. \
+            `config_census::a_name_added_after_the_census_states_a_reason` would reject the \
+            regenerated file.";
+        let none = BTreeSet::new();
+        for (a, b) in [(h589, h591), (h589, h593), (h591, h593)] {
+            assert!(same_place(a, b, &none), "{a}\n{b}");
+        }
+        // The variable alone joins them, unless too many reports carry it.
+        let a = "docs/config/census.tsv loses MASON_BUNDLE_EXIT";
+        let b = "MASON_BUNDLE_EXIT has no reason in census.tsv";
+        assert!(same_place(a, b, &none));
+        assert!(!same_place(a, b, &defect_names(a)));
+        // The test alone does too, however long its path.
+        assert!(same_place(
+            "census.tsv fails mason_daemon::config_census::a_name_states_a_reason",
+            "config_census::a_name_states_a_reason rejects census.tsv",
+            &none
+        ));
+        // Only the file in common, or a name with one underscore, stays apart.
+        assert!(!same_place(
+            "census.tsv: MASON_BUNDLE_EXIT, census::a_name_states_it",
+            "census.tsv: MASON_TEST_ENGINE, census::a_row_is_stale",
+            &none
+        ));
+        assert!(!same_place(
+            "census.tsv MAX_ROWS census::is_stale",
+            "census.tsv MAX_ROWS census::is_stale",
+            &none
+        ));
+        // The name without a shared file is not a place.
+        assert!(!same_place(
+            "a.rs MASON_BUNDLE_EXIT",
+            "b.rs MASON_BUNDLE_EXIT",
+            &none
+        ));
     }
 
     #[test]

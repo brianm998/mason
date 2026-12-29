@@ -16,8 +16,8 @@ use mason_core::owner_action::{ActionBlock, ActionItem, ActionScope, EditAction}
 use mason_core::*;
 use mason_engine::World;
 use mason_releases::config::{Secret, SecretScope};
-use mason_releases::Train;
 use mason_releases::secrets::{self, Need, Presence, Status};
+use mason_releases::Train;
 use serde_json::{json, Value};
 use std::collections::HashMap;
 use std::sync::{Arc, Mutex};
@@ -685,7 +685,10 @@ fn judge_trains(d: &Daemon, w: &World, pid: ProjectId, trains: &[Train]) -> Vec<
             .collect()
     };
     let needs: Vec<Vec<Need>> = trains.iter().map(listed).collect();
-    let scopes: Vec<SecretScope> = needs.iter().flat_map(|n: &Vec<Need>| scopes_of(n)).collect();
+    let scopes: Vec<SecretScope> = needs
+        .iter()
+        .flat_map(|n: &Vec<Need>| scopes_of(n))
+        .collect();
     let seen = presence(d, pid, &scopes);
     needs.iter().map(|n| secrets::evaluate(n, &seen)).collect()
 }
@@ -756,7 +759,9 @@ pub fn release_gate(d: &Arc<Daemon>, pid: ProjectId, train: &Train) -> Option<St
 /// Where the owner adds a secret of `scope`.
 fn where_to_add(name: &str, scope: &SecretScope, repo: &str) -> String {
     match scope {
-        SecretScope::Repo => format!("Add `{name}` to the Actions secrets of the repository {repo}"),
+        SecretScope::Repo => {
+            format!("Add `{name}` to the Actions secrets of the repository {repo}")
+        }
         SecretScope::Var => {
             format!("Add `{name}` to the Actions variables of the repository {repo}")
         }

@@ -33,6 +33,7 @@ pub fn check(config_dir: &Path) -> Result<(), String> {
         load_health(d)?;
         load_flow(d)?;
         load_task_budget(d)?;
+        load_release_window(d)?;
         load_second_stage(d)?;
         load_onboarding(d)?;
         load_newproject(d)?;

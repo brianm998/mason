@@ -70,6 +70,18 @@ fn a_red_post_land_run_holds_admissions_files_one_task_and_a_green_run_lifts_the
         w.d.landing().post_land_hold(pid(&w)).is_some()
     });
     wait_for("the fix task", 60, || filed(&w, "Fix or revert") == 1);
+    // A named red holds only while it has no live fix (#4343): cancel the one filed.
+    wait_for("the hold to name its fix", 60, || {
+        w.d.landing()
+            .post_land_hold(pid(&w))
+            .is_some_and(|h| h.fix.is_some())
+    });
+    let fix = w.d.landing().post_land_hold(pid(&w)).unwrap().fix.unwrap();
+    w.d.emit(EventKind::Canceled {
+        task: TaskId(fix),
+        delete_branch: false,
+    })
+    .unwrap();
     assert!(batch_notes(&w)
         .iter()
         .any(|n| n.contains(mason_daemon::landing::POST_LAND_RED)));
@@ -142,4 +154,38 @@ fn two_tasks_land_one_at_a_time_and_a_planted_red_in_the_second_holds_and_files(
         w.d.landing().post_land_hold(pid(&w)).is_some()
     });
     wait_for("the fix task", 60, || filed(&w, "Fix or revert") == 1);
+}
+
+/// A world held after a landing red on `integration`, with the fix it filed still live.
+fn held_with_live_fix() -> W {
+    let w = world_built(&toml("verify = \"after\""), &[]);
+    let bad = w.task("breaks integration", &[("stale.a", "1"), ("stale.b", "1")]);
+    wait_for("it to land", 300, || w.landed(bad));
+    wait_for("the hold to name its fix", 300, || {
+        w.d.landing()
+            .post_land_hold(pid(&w))
+            .is_some_and(|h| h.fix.is_some())
+    });
+    wait_for("the post-land run to be over", 300, || {
+        w.d.store.postland_pending().unwrap().is_empty()
+    });
+    w
+}
+
+#[test]
+fn a_task_that_does_not_run_the_red_test_lands_alone() {
+    let w = held_with_live_fix();
+    // `a/**` impacts `alpha` only, so this change does not run the red `integration`.
+    let t = w.task("elsewhere", &[("a/x.txt", "1")]);
+    wait_for("it to land", 300, || w.landed(t));
+    assert_eq!(alone(&w), 2, "{:?}", batch_notes(&w));
+}
+
+#[test]
+fn a_task_whose_pick_is_unknown_takes_the_batch_path_under_a_hold() {
+    let w = held_with_live_fix();
+    // A path no impact rule names selects every suite, the red one among them.
+    let t = w.task("anywhere", &[("z.txt", "1"), ("cure.txt", "1")]);
+    wait_for("it to land", 300, || w.landed(t));
+    assert_eq!(alone(&w), 1, "{:?}", batch_notes(&w));
 }

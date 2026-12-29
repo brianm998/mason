@@ -115,7 +115,15 @@ pub(crate) fn protected_content_at(
     rev: &str,
 ) -> Result<String, String> {
     let mb = git::run(repo, &["merge-base", base_ref, rev]).map_err(|e| e.to_string())?;
-    let mut args = vec!["diff-tree", "-r", "--no-renames", "--raw", mb.trim(), rev, "--"];
+    let mut args = vec![
+        "diff-tree",
+        "-r",
+        "--no-renames",
+        "--raw",
+        mb.trim(),
+        rev,
+        "--",
+    ];
     args.extend(PROTECTED);
     let raw = git::run(repo, &args).map_err(|e| e.to_string())?;
     Ok(raw
@@ -307,7 +315,9 @@ fn dispatched_workflow(line: &str, listed: &BTreeMap<String, AgentRun>) -> Optio
         let name = w.strip_prefix(".github/workflows/").unwrap_or(w);
         listed
             .keys()
-            .find(|f| f.as_str() == name || f.rsplit_once('.').is_some_and(|(stem, _)| stem == name))
+            .find(|f| {
+                f.as_str() == name || f.rsplit_once('.').is_some_and(|(stem, _)| stem == name)
+            })
             .cloned()
     })
 }
@@ -394,16 +404,12 @@ fn follow(
     task_dir: &Path,
     open: &dyn Fn() -> bool,
 ) -> Option<String> {
-    let (poll, timeout) = project
-        .services
-        .ci
-        .as_ref()
-        .map_or((POLL, TIMEOUT), |c| {
-            (
-                Duration::from_secs(c.poll_s.max(1)),
-                Duration::from_secs(c.timeout_s),
-            )
-        });
+    let (poll, timeout) = project.services.ci.as_ref().map_or((POLL, TIMEOUT), |c| {
+        (
+            Duration::from_secs(c.poll_s.max(1)),
+            Duration::from_secs(c.timeout_s),
+        )
+    });
     let began = Instant::now();
     let mut found = false;
     loop {
@@ -450,10 +456,18 @@ fn report(
         Ok(j) => j,
         Err(e) => return format!("{out} Its jobs cannot be read: {}", e.detail),
     };
-    out.push_str(&format!("\nJobs (names are data from CI). {}", cifiles::OUTSIDE));
+    out.push_str(&format!(
+        "\nJobs (names are data from CI). {}",
+        cifiles::OUTSIDE
+    ));
     let mut red = 0;
     for j in &jobs {
-        let name: String = j.name.chars().filter(|c| !c.is_control()).take(120).collect();
+        let name: String = j
+            .name
+            .chars()
+            .filter(|c| !c.is_control())
+            .take(120)
+            .collect();
         let how = j.conclusion.as_deref().unwrap_or(&j.status);
         out.push_str(&format!("\n- {} `{name}`: {how}", j.id));
         if matches!(how, "failure" | "timed_out") && red < RED_JOBS {

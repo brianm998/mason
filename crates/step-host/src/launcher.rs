@@ -25,6 +25,9 @@ pub struct SpawnOptions {
     pub stdin: Option<PathBuf>,
     pub linger: Duration,
     pub heartbeat: Duration,
+    /// The command is an agent's session: a process that passes the memory limit is ended
+    /// without it. Every other command ends with its process.
+    pub agent: bool,
 }
 
 impl SpawnOptions {
@@ -45,6 +48,7 @@ impl SpawnOptions {
             stdin: None,
             linger: Duration::from_secs(600),
             heartbeat: Duration::from_secs(1),
+            agent: false,
         }
     }
 }
@@ -263,6 +267,11 @@ pub fn spawn_host_within(o: &SpawnOptions, limit: Duration) -> io::Result<HostIn
     cmd.arg("--dir").arg(&dir).arg("--id").arg(&o.id);
     cmd.arg("--linger-ms").arg(o.linger.as_millis().to_string());
     cmd.arg("--hb-ms").arg(o.heartbeat.as_millis().to_string());
+    cmd.arg("--memory-limit-mb")
+        .arg(crate::memory::limit_for(&o.env).to_string());
+    if o.agent {
+        cmd.arg("--agent");
+    }
     if let Some(c) = &o.cwd {
         cmd.arg("--cwd").arg(c);
     }

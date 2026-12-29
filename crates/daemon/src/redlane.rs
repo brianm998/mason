@@ -8,9 +8,15 @@
 //!
 //! The pure decision is [`pause_in`]; the daemon's admission and its wait text ask
 //! [`hold_for`].
+//!
+//! A red that is only known reds with a fix going holds nothing (#4343, decision 4123):
+//! [`known_reds_fixes`] decides it, for this pause and for the post-land hold.
+
+use std::collections::BTreeSet;
 
 use mason_core::{Activity, ProjectId, State, Task, TaskId, WaitReason};
 use mason_engine::World;
+use mason_store::LedgerRow;
 use serde_json::{json, Value};
 
 use crate::daemon::Daemon;
@@ -130,17 +136,142 @@ pub fn sentence(p: &Pause) -> String {
     )
 }
 
+/// Does `e` say how a test failed?
+pub fn real_error(e: &str) -> bool {
+    !matches!(e.trim(), "" | crate::suites::NO_MESSAGE)
+}
+
+/// The base-red ledger entries of `project` that have not expired.
+fn base_reds(d: &Daemon, project: &str, now: u64) -> Vec<LedgerRow> {
+    let mut rows = d.store.ledger().unwrap_or_default();
+    rows.retain(|r| {
+        r.source == "base" && r.expires_at > now && (r.project.is_empty() || r.project == project)
+    });
+    rows
+}
+
+/// The suite an entry is for, without the `~ledger` of a re-run.
+fn entry_suite(r: &LedgerRow) -> &str {
+    r.suite.strip_suffix("~ledger").unwrap_or(&r.suite)
+}
+
+/// The entries of `rows` for the red `(suite, test)`.
+pub fn entries_of<'a>(
+    rows: &'a [LedgerRow],
+    suite: &'a str,
+    test: &'a str,
+) -> impl Iterator<Item = &'a LedgerRow> + 'a {
+    rows.iter().filter(move |r| {
+        entry_suite(r) == suite
+            && crate::landing::bare_name(&r.test) == crate::landing::bare_name(test)
+    })
+}
+
+/// The one decision whether the red names `red` (`(suite, test)`) hold `project`. `Some` when
+/// they do not: every name is a test or exit script with a ledger entry that records how it
+/// failed and a live fix ([`is_live_fix`]); it gives those fixes. `None` when they hold: there
+/// is no name, a build or lint is red, a red has no test name, an entry records no error, or a
+/// red has no live fix (it failed, was canceled, waits for the owner, or landed).
+pub fn known_reds_fixes(
+    d: &Daemon,
+    w: &World,
+    project: ProjectId,
+    red: &[(String, String)],
+) -> Option<BTreeSet<TaskId>> {
+    if red.is_empty() {
+        return None;
+    }
+    let name = &d.project(project)?.id;
+    let rows = base_reds(d, name, crate::daemon::now_ms());
+    let mut fixes = BTreeSet::new();
+    for (suite, test) in red {
+        if matches!(test.as_str(), "" | "build") || suite == "lint" {
+            return None;
+        }
+        let fix = entries_of(&rows, suite, test)
+            .filter(|r| real_error(&r.first_error))
+            .filter_map(|r| r.fix_task.map(TaskId))
+            .find(|f| {
+                w.tasks
+                    .get(f)
+                    .is_some_and(|t| t.project == project && is_live_fix(w, t))
+            })?;
+        fixes.insert(fix);
+    }
+    // Read last: only a red that would not hold asks for the configuration.
+    let cfg = crate::landing::load_config(d, project).ok()?;
+    let lint = cfg.tier("lint");
+    if lint.is_some_and(|t| red.iter().any(|(s, _)| t.suites.contains(s))) {
+        return None;
+    }
+    Some(fixes)
+}
+
+/// What the ledger says the live fixes of `project` are for. `None` when one of them has no
+/// entry: then nothing says its red is a known test.
+fn live_fix_reds(d: &Daemon, w: &World, project: ProjectId) -> Option<Vec<(String, String)>> {
+    let name = &d.project(project)?.id;
+    let rows = base_reds(d, name, crate::daemon::now_ms());
+    let mut red = vec![];
+    for f in live_fixes(w, project) {
+        let before = red.len();
+        red.extend(
+            rows.iter()
+                .filter(|r| r.fix_task == Some(f.id.0))
+                .map(|r| (entry_suite(r).to_string(), r.test.clone())),
+        );
+        if red.len() == before {
+            return None;
+        }
+    }
+    Some(red)
+}
+
+/// Is every live fix of `project` for known test reds only, so that no pause is due?
+fn fixes_known_reds(d: &Daemon, w: &World, project: ProjectId) -> bool {
+    live_fix_reds(d, w, project).is_some_and(|red| known_reds_fixes(d, w, project, &red).is_some())
+}
+
+/// The project's pause at `now`, if one holds its other tasks.
+pub fn project_pause(d: &Daemon, w: &World, project: ProjectId, now: u64) -> Option<Pause> {
+    let p = d.project(project)?;
+    let pause = pause_in(w, project, p.red_pause_max_s, now)?;
+    // A base tip proved green has nothing to pause for (#4318): the fix of an exit script no
+    // landed change picked does not hold the project's work. Nor do known reds (#4343).
+    (!crate::base_verdict::tip_is_green(d, p) && !fixes_known_reds(d, w, project)).then_some(pause)
+}
+
+/// What the card and `mason landing` say when the project is red and goes on all the same: what
+/// is red and its fix. `None` when it is not red, or its red holds it.
+pub fn goes_on(d: &Daemon, w: &World, project: ProjectId, now: u64) -> Option<String> {
+    let red = match d.landing().post_land_hold(project) {
+        Some(h) => h.red,
+        None => {
+            let p = d.project(project)?;
+            pause_in(w, project, p.red_pause_max_s, now)?;
+            live_fix_reds(d, w, project)?
+        }
+    };
+    let fixes = known_reds_fixes(d, w, project, &red)?;
+    let mut names: Vec<String> = red.iter().take(3).map(|(_, t)| t.clone()).collect();
+    if red.len() > 3 {
+        names.push(format!("and {} more", red.len() - 3));
+    }
+    let fixes: Vec<String> = fixes.iter().map(|f| format!("#{}", f.0)).collect();
+    Some(format!(
+        "known red: {} (fix {}); other work goes on",
+        names.join(", "),
+        fixes.join(", ")
+    ))
+}
+
 /// The pause that holds queued task `t` back, if one does. A red fix, an owner-action task
 /// and a task already started are never held.
 pub fn hold_for(d: &Daemon, w: &World, t: &Task, now: u64) -> Option<Pause> {
     if t.state != State::Queued || is_red_fix(t) || w.owner_actions.contains_key(&t.id) {
         return None;
     }
-    let p = d.project(t.project)?;
-    let pause = pause_in(w, t.project, p.red_pause_max_s, now)?;
-    // A base tip proved green has nothing to pause for (#4318): the fix of an exit script no
-    // landed change picked does not hold the project's work.
-    (!crate::base_verdict::tip_is_green(d, p)).then_some(pause)
+    project_pause(d, w, t.project, now)
 }
 
 /// The pause per project for `mason resources` and the monitor: projects with one now.
@@ -148,10 +279,7 @@ pub fn view(d: &Daemon, w: &World, now: u64) -> Vec<Value> {
     d.projects()
         .into_iter()
         .filter_map(|(pid, p)| {
-            let pause = pause_in(w, pid, p.red_pause_max_s, now)?;
-            if crate::base_verdict::tip_is_green(d, p) {
-                return None;
-            }
+            let pause = project_pause(d, w, pid, now)?;
             Some(json!({
                 "project": p.id,
                 "fix_task": pause.fix.0,
@@ -163,13 +291,70 @@ pub fn view(d: &Daemon, w: &World, now: u64) -> Vec<Value> {
         .collect()
 }
 
-/// The alerts: one per project whose pause ran out its cap with the fix still live.
-pub fn alerts(d: &Daemon, w: &World, now: u64) -> Vec<(String, String, String)> {
+/// One alert per post-land hold that has passed `post_land_hold_max_s` and still holds (#4344).
+/// The key carries the hold's start, so a renewed hold is not told again.
+fn post_land_alerts(d: &Daemon, w: &World, now: u64) -> Vec<(String, String, String)> {
     d.projects()
         .into_iter()
         .filter_map(|(pid, p)| {
+            let hold = d
+                .landing()
+                .post_land_hold(pid)
+                .filter(|h| h.past_limit(p.post_land_hold_max_s, now))?;
+            if known_reds_fixes(d, w, pid, &hold.red).is_some() {
+                return None;
+            }
+            let red: Vec<&str> = hold
+                .red
+                .iter()
+                .map(|(s, t)| if t.is_empty() { s } else { t }.as_str())
+                .collect();
+            let red = if red.is_empty() {
+                hold.reason.clone()
+            } else {
+                red.join(", ")
+            };
+            let fix = match hold.fix {
+                Some(n) => match w.tasks.get(&TaskId(n)) {
+                    Some(t) => format!("fix #{n} is {}", fix_state(w, t)),
+                    None => format!("fix #{n} is not known"),
+                },
+                None => "no fix task".to_string(),
+            };
+            Some((
+                format!("post-land-hold-lifted:{}:{}", p.id, hold.since),
+                "long_wait".to_string(),
+                format!(
+                    "{}: still red after {} h: {red}; {fix}. New tasks are admitted again and every batch is tested before it lands (`post_land_hold_max_s`)",
+                    p.id,
+                    now.saturating_sub(hold.since) / 3_600_000
+                ),
+            ))
+        })
+        .collect()
+}
+
+/// Where a hold's fix task stands, in words.
+fn fix_state(w: &World, t: &Task) -> String {
+    let mut s = format!("{:?}", t.state).to_lowercase();
+    if t.paused {
+        s.push_str(", paused");
+    }
+    if w.owner_actions.contains_key(&t.id) || t.activity == Activity::Waiting(WaitReason::Owner) {
+        s.push_str(", waiting for the owner");
+    }
+    s
+}
+
+/// The alerts: one per project whose pause ran out its cap with the fix still live, and one per
+/// post-land hold past its limit.
+pub fn alerts(d: &Daemon, w: &World, now: u64) -> Vec<(String, String, String)> {
+    let mut out: Vec<_> = d
+        .projects()
+        .into_iter()
+        .filter_map(|(pid, p)| {
             let pause = past_cap(w, pid, p.red_pause_max_s, now)?;
-            if crate::base_verdict::tip_is_green(d, p) {
+            if crate::base_verdict::tip_is_green(d, p) || fixes_known_reds(d, w, pid) {
                 return None;
             }
             Some((
@@ -183,7 +368,9 @@ pub fn alerts(d: &Daemon, w: &World, now: u64) -> Vec<(String, String, String)> 
                 ),
             ))
         })
-        .collect()
+        .collect();
+    out.extend(post_land_alerts(d, w, now));
+    out
 }
 
 #[cfg(test)]

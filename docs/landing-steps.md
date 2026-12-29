@@ -39,6 +39,16 @@ as skipped, not pending. Before that is decided they are pending. `finding_cause
 The red ladder's reruns and the base re-check while promoting call the same check functions as a
 round does; they do not move the batch off `finding_cause` or `promoting`.
 
+## Landing alone, and `max_unproven`
+
+With `verify = "after"` a task tested on the base as it stands lands alone: lint and a build
+before the push, the tests after it. `max_unproven` in `.mason/landing.toml` (a whole number,
+default 2; 0 means no limit) is how many such batches may have no green or red verdict on the
+base (#4318) at once, running ones included. A verdict on a later tip settles the batches it
+contains. At the limit a task takes the ordinary batch path, tested before it lands, and its
+batch note says so. A fix for a red on the base and the owner's Land now are not held. The
+landing page's project line shows the count and the limit.
+
 ## Restart
 
 When a batch is reopened after a restart, the entry the old daemon left open is ended with outcome

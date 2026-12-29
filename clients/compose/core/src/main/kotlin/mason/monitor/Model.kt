@@ -2187,7 +2187,7 @@ class MonitorModel(
             val i = old.indexOfFirst { it.step == cell.step }
             if (i < 0) return null
             // A finished or stopped run says what it ended as on the next view; until then, no "running".
-            val c = if (cell.state != CellState.PART) cell.copy(label = "") else cell
+            val c = if (cell.state != CellState.PART && cell.state != CellState.HATCHED) cell.copy(label = "") else cell
             return old.toMutableList().also { it[i] = c }
         }
         taskDetail?.let { d ->

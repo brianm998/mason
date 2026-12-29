@@ -10,6 +10,7 @@ set -euo pipefail
 cd "$(git rev-parse --show-toplevel)"
 
 root=$(mktemp -d /tmp/mason-s2232.XXXXXX); daemon=""; waiter=""
+e2e_env "$root"
 cleanup() {
   if [ -n "$waiter" ]; then kill -9 "$waiter" 2>/dev/null || true; fi
   if [ -n "$daemon" ]; then kill -9 "$daemon" 2>/dev/null || true; wait "$daemon" 2>/dev/null || true; fi

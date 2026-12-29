@@ -1380,7 +1380,7 @@ fn turn(d: &Arc<Daemon>, id: u64, text: &str, newest: u64) -> Option<String> {
                 // A steps chat has its own agent session, never the task agent's.
                 Some(s.adapter_session.clone()).filter(|a| !a.is_empty())
             } else if s.adapter_session.is_empty() {
-                // The task agent's latest session is the chat's start only on the project's own
+                // The task agent's latest session is the chat's start only on the task's own
                 // account and only before the conversation has begun: another account cannot
                 // resume it, and a later fresh start is given the transcript instead.
                 let begun = d
@@ -1389,7 +1389,7 @@ fn turn(d: &Arc<Daemon>, id: u64, text: &str, newest: u64) -> Option<String> {
                     .unwrap_or_default()
                     .iter()
                     .any(|m| m.id < newest && (m.kind == "owner" || m.kind == "agent"));
-                if begun || s.account != d.account_of(t.project) {
+                if begun || s.account != d.account_of_task(t) {
                     None
                 } else {
                     crate::attention::session_for(d, task)

@@ -286,44 +286,39 @@ fn file_once(
     error: &str,
 ) -> Option<crate::basecheck::Fix> {
     use crate::basecheck::Fix;
-    let _g = crate::basecheck::FILING
-        .lock()
-        .unwrap_or_else(|e| e.into_inner());
     let sig = crate::redfix::signature(suite, base);
-    if let Some(f) = existing_filing(c, suite, error) {
-        return Some(f);
+    let existing = existing_filing(c, suite, error);
+    if let Some(Fix::Issue(n)) = existing {
+        return Some(Fix::Issue(n));
     }
-    let what = match kind {
-        RedKind::Build => "its build fails",
-        RedKind::Vacuous => "its run proves nothing (too few tests run)",
-        RedKind::Nameless => "its run is red and names no failing test",
-    };
-    let body = format!(
-        "Suite `{suite}` is red on `{base}` (the merge base of task #{}): {what}.\n\n\
-         First error:\n```\n{error}\n```\n\n\
-         Tasks that meet the same red wait in their test step (wait class `base-red`) and are \
-         not sent back; they fold in the base and run the step again once the suite is green \
-         there.\n\nFiled by the test step's base check.\n\n{}\n",
-        c.task.0,
-        crate::redfix::mark_line(&sig)
-    );
-    let a =
-        c.d.emit(EventKind::TaskFiled {
-            project: c.project_id,
-            title: basered::title(suite, short(base), error),
-            body,
-            priority: Priority::Urgent,
-            trust: TrustSource::Owner,
-            explored: false,
-            proposed: false,
-            blockers: vec![],
-            not_before: None,
-        })
-        .ok()?;
-    a.effects.iter().find_map(|e| match e {
-        Effect::TaskCreated { task } => Some(Fix::Task(task.0)),
+    let mut red = crate::incident::Red::new(c.project_id, suite, base);
+    red.error = error;
+    red.evidence = format!("Also met by task #{}'s base check.", c.task.0);
+    let known = || match existing_filing(c, suite, error) {
+        Some(Fix::Task(n)) => Some(n),
         _ => None,
+    };
+    crate::incident::report(&c.d, &red, known, || {
+        let what = match kind {
+            RedKind::Build => "its build fails",
+            RedKind::Vacuous => "its run proves nothing (too few tests run)",
+            RedKind::Nameless => "its run is red and names no failing test",
+        };
+        let body = format!(
+            "Suite `{suite}` is red on `{base}` (the merge base of task #{}): {what}.\n\n\
+             First error:\n```\n{error}\n```\n\n\
+             Tasks that meet the same red wait in their test step (wait class `base-red`) and are \
+             not sent back; they fold in the base and run the step again once the suite is green \
+             there.\n\nFiled by the test step's base check.\n\n{}\n",
+            c.task.0,
+            crate::redfix::mark_line(&sig)
+        );
+        Some(crate::incident::Filing::urgent(
+            basered::title(suite, short(base), error),
+            body,
+        ))
     })
+    .map(Fix::Task)
 }
 
 /// The longest the base-red question waits for a session slot.

@@ -21,9 +21,8 @@ fn world(test_cmd: &str, script: Value) -> (Scratch, Fake) {
     let s = Scratch::new(test_cmd, script);
     f.put("origin-path", s.origin.display().to_string());
     s.write_project("scratch", test_cmd, &f.ci_section());
-    let def = format!(
-        "{BUILTIN}\n[ci.agent_runs.\"wgpu.yml\"]\ninputs = {{ dry_run = \"true\" }}\n"
-    );
+    let def =
+        format!("{BUILTIN}\n[ci.agent_runs.\"wgpu.yml\"]\ninputs = {{ dry_run = \"true\" }}\n");
     s.push_files(&[(".mason/mason.toml", &def)], "list wgpu.yml");
     (s, f)
 }
@@ -131,12 +130,13 @@ fn an_unlisted_workflow_an_unapproved_workflow_edit_and_an_outside_task_are_refu
         wt: wt.clone(),
     };
     let r = request(TrustSource::Owner);
-    let card = |file: &str| {
-        json!({"options": [{"owner_steps": [{"run": format!("gh workflow run {file} -R o/r")}]}]})
-    };
+    let card = |file: &str| json!({"options": [{"owner_steps": [{"run": format!("gh workflow run {file} -R o/r")}]}]});
 
     let e = r.start("release.yml").unwrap_err();
-    assert!(e.contains("not a workflow") && e.contains("wgpu.yml"), "{e}");
+    assert!(
+        e.contains("not a workflow") && e.contains("wgpu.yml"),
+        "{e}"
+    );
     let e = request(TrustSource::Outside).start("wgpu.yml").unwrap_err();
     assert!(e.contains("outside"), "{e}");
     std::fs::write(wt.join("dirty.txt"), "x").unwrap();
@@ -158,8 +158,15 @@ fn an_unlisted_workflow_an_unapproved_workflow_edit_and_an_outside_task_are_refu
     assert_eq!(read(&f, "dispatch.log"), "");
 
     let approve = |by: &str| {
-        mason_daemon::submit::record_workflow_approval(&d, 999, &wt, "origin/main", Some("HEAD"), by)
-            .unwrap()
+        mason_daemon::submit::record_workflow_approval(
+            &d,
+            999,
+            &wt,
+            "origin/main",
+            Some("HEAD"),
+            by,
+        )
+        .unwrap()
     };
     // A model's approval is not the owner's.
     approve("reviewer:model");
@@ -188,13 +195,7 @@ fn the_wait_survives_a_restart_and_the_run_is_not_started_twice() {
     wait_for("the daemon to answer", 60, || {
         s.mason(&["status", "--json"]).status.success()
     });
-    let added = s.mason(&[
-        "task",
-        "add",
-        "Add hello",
-        "--project",
-        "scratch",
-    ]);
+    let added = s.mason(&["task", "add", "Add hello", "--project", "scratch"]);
     assert!(added.status.success(), "{added:?}");
     wait_for("MASON to look at the run", 180, || {
         read(&f, "requests.log").contains("/actions/workflows/wgpu.yml/runs")

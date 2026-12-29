@@ -1791,6 +1791,18 @@ final class MonitorCoreTests: XCTestCase {
         m.apply(progress: q, local: at)
         XCTAssertEqual(m.liveLog.count, 40)
         XCTAssertEqual(m.liveLog.last, "l59")
+        // A waiting step's push keeps the wait's words, so the view that follows changes nothing.
+        var waiting = n
+        waiting.state = .hatched
+        waiting.label = "Waiting for compile slot"
+        var h = p
+        h.progress = waiting
+        m.apply(progress: h, local: at)
+        XCTAssertEqual(m.progressCells(task: 1).first, waiting)
+        XCTAssertEqual(m.progress.detail.cells?.first, waiting)
+        m.sidebar?.sections[0].rows[0].progress = [waiting]
+        m.progress.resetAll()
+        XCTAssertEqual(m.progressCells(task: 1).first, waiting)
     }
 
     func testAProgressPushForOneTaskLeavesOtherRowsEqualAndHighFrequencyStateOutOfTheSidebar() {

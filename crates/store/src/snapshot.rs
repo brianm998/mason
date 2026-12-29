@@ -201,6 +201,7 @@ fn enc_cause(w: &mut W, c: &FailCause) {
         FailCause::CodeOther => w.u8(14),
         FailCause::BaseRed => w.u8(15),
         FailCause::Tampered => w.u8(16),
+        FailCause::MemoryLimit => w.u8(17),
     }
 }
 
@@ -223,6 +224,7 @@ fn dec_cause(r: &mut Rd) -> R<FailCause> {
         14 => FailCause::CodeOther,
         15 => FailCause::BaseRed,
         16 => FailCause::Tampered,
+        17 => FailCause::MemoryLimit,
         _ => return Err(Bad),
     })
 }
