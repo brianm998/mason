@@ -2932,6 +2932,13 @@ message ProviderStatus {
   string level = 41;
   // One sentence for hover and accessibility: "Running low: 5-hour 82%, resets 1 h 10 m."
   string level_text = 42;
+  // Task 4594: new work is held back for pacing while `availability` stays "accepting".
+  bool paced = 43;
+  // The daemon's sentence for the pacing state: why new work is held back, or, when `paced` is
+  // false, why pacing is set aside (the other accounts are out). "" when there is none.
+  string pacing_text = 44;
+  // While the account is out and sessions moved off it: the sentence saying how many and where.
+  string moved_text = 45;
 }
 
 // One task on an account (task 2179).

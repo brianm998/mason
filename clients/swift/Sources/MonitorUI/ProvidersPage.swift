@@ -30,6 +30,11 @@ struct ProvidersPage: View {
                     ProviderWaitView(model: model, wait: w, compact: compact)
                         .providersProbe("wait:\(w.task)")
                 }
+                ForEach(cards.filter { !$0.movedText.isEmpty }) { c in
+                    ProviderMovedNote(text: c.movedText)
+                        .accessibilityIdentifier("providers:moved:\(c.name)")
+                        .providersProbe("moved:\(c.name)")
+                }
                 ProviderCardsLayout(model: model, cards: cards, compact: compact)
                 if cards.isEmpty { Text("No providers yet. Press + to add one.").font(theme.body()).foregroundStyle(theme.muted) }
                 if let n = model.providerNotice { Text(n).font(theme.body()).foregroundStyle(theme.attention) }
@@ -135,6 +140,16 @@ struct ProvidersHeader: View {
             }
             .providersProbe("header")
         }
+    }
+}
+
+/// The daemon's sentence on the sessions moved off an account that is out (task 4594).
+struct ProviderMovedNote: View {
+    @Environment(\.theme) var theme
+    let text: String
+
+    var body: some View {
+        Text(text).font(theme.body()).foregroundStyle(theme.attention).wraps()
     }
 }
 
@@ -643,7 +658,7 @@ struct ProviderCardView: View {
                 }
             }
             Text(card.availabilityText).font(theme.body()).wraps()
-                .foregroundStyle(card.availability == .accepting ? theme.ok : theme.attention)
+                .foregroundStyle(card.availability == .accepting && !card.paced ? theme.ok : theme.attention)
                 .accessibilityIdentifier("providers:availability:\(card.name)")
             ProviderUsageView(name: card.name, usage: card.usage)
             Text("\(card.adapterModel) · \(card.priceCategory)").font(theme.small()).wraps()

@@ -35,6 +35,25 @@ final class ProvidersSnapshotTests: XCTestCase {
         }
     }
 
+    // Task 4594: a paced card is not drawn as plain accepting; the moved sentence wraps at phone width.
+    func testPacingAndMovedSentenceRender() {
+        let model = MonitorModel()
+        var p = Mason_V1_ProviderStatus()
+        p.name = "claude"; p.adapterName = "claude"; p.billing = "subscription"; p.availability = "accepting"
+        let plain = render(ProviderCardView(model: model, card: ProviderCard(p)).frame(width: 340).fixedSize(horizontal: false, vertical: true))
+        p.paced = true
+        p.pacingText = "Pacing: usage window will not last (5-hour at 47%, rising 38%/h); new tasks start when the pace allows"
+        let paced = render(ProviderCardView(model: model, card: ProviderCard(p)).frame(width: 340).fixedSize(horizontal: false, vertical: true))
+        XCTAssertNotNil(paced)
+        XCTAssertNotEqual(plain, paced)
+        let text = "Claude is out until 21:10; 9 sessions moved to Codex"
+        func height(_ width: CGFloat) -> Int {
+            image(ProviderMovedNote(text: text).frame(width: width, alignment: .leading).fixedSize(horizontal: false, vertical: true))?.height ?? 0
+        }
+        XCTAssertGreaterThan(height(900), 0)
+        XCTAssertGreaterThan(height(200), height(900), "the sentence wraps rather than being cut")
+    }
+
     func testAddDialogRenders() {
         let model = MonitorModel()
         var f = AddProviderForm()
