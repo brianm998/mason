@@ -168,10 +168,12 @@ wait_state "$s" landed 60
 m task show "$s" | grep -E 'tests |debt'
 m task show "$s" | grep -q 'tests     unverified: .*slow: skipped by force'
 m debt list | grep -q "task #$s .*suite:slow"
+touch "$root/slow.flag"
 c=$(m task add "Cancel me" --project worker --explored --body "x" | task_id)
 wait_slow "$c"
 m --reason "changed my mind" task cancel "$c"
 wait_state "$c" canceled 30
+rm -f "$root/slow.flag"
 echo "== land now and force are recorded as an override and a debt"
 m task land-now "$s" --reason "in a hurry" | tee "$root/ln.out"
 grep -q "recorded. marked; its own batch starts at once" "$root/ln.out"
