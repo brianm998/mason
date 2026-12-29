@@ -263,6 +263,8 @@ struct Running {
     link: Arc<Link>,
     /// Every member fixes a red on the base: no other batch starts while it runs.
     red: bool,
+    /// It lands alone, so its landing is unproven until a verdict (#4319).
+    solo: bool,
     /// Its members: a half of a red batch waits while one of its family is in a batch (#4325).
     tasks: Vec<u64>,
 }
@@ -543,6 +545,11 @@ struct State {
     /// Per project, what git said about each queued head against the base tip the land-alone
     /// check last saw, so a pass does not ask again for a pair it already knows.
     solo_git_memo: HashMap<ProjectId, SoloGitMemo>,
+    /// Tasks `max_unproven` sent down the batch path, with why, for their batch's note (#4319).
+    unproven_held: HashMap<TaskId, String>,
+    /// The landed-alone commits with no verdict, by project, with what they were read from, so
+    /// git is asked only when the batches or verdicts change.
+    unproven_memo: HashMap<ProjectId, (String, HashSet<String>)>,
     /// Projects whose last batch stopped for want of the network (#1185): when to look next
     /// whether a fetch of the base works. No batch starts until one does.
     offline: HashMap<ProjectId, Instant>,
@@ -1851,6 +1858,7 @@ impl Landing {
                 footprint: Footprint::default(),
                 link: Arc::new(Link::default()),
                 red: false,
+                solo: false,
                 tasks: vec![],
             });
         }
@@ -5853,6 +5861,106 @@ pub fn not_alone_first(d: &Daemon, task: u64, head: &str) -> bool {
         .insert((task, head.to_string()))
 }
 
+/// What a task held to the batch path by `max_unproven` is told (#4319).
+const HELD_UNPROVEN: &str = "tested before landing";
+
+/// How many of `pid`'s landings that went alone have no green or red verdict yet (#4319), the
+/// running ones included. A verdict on a later tip settles the landings it contains.
+pub fn unproven_landings(d: &Daemon, pid: ProjectId) -> usize {
+    let Some(p) = d.project(pid) else {
+        return 0;
+    };
+    let rows = d.store.batches(Some(&p.id), 200).unwrap_or_default();
+    let alone: Vec<(u64, &str)> = rows
+        .iter()
+        .filter(|b| b.note.starts_with(LANDED_ALONE) && !b.landed.is_empty() && !b.head.is_empty())
+        .map(|b| (b.id, b.head.as_str()))
+        .collect();
+    let unproven = unproven_heads(d, pid, p, &alone);
+    let mut n = alone.iter().filter(|(_, h)| unproven.contains(*h)).count();
+    let running: Vec<u64> = d.landing.lock().running.get(&pid).map_or_else(Vec::new, |v| {
+        v.iter()
+            .filter(|r| r.solo)
+            .map(|r| r.link.batch.load(std::sync::atomic::Ordering::SeqCst))
+            .collect()
+    });
+    // A running one is counted until its row says it has ended: landed rows are counted above.
+    n += running
+        .into_iter()
+        .filter(|id| {
+            rows.iter()
+                .find(|b| b.id == *id)
+                .is_none_or(|b| b.finished_at.is_none() && !b.note.starts_with(LANDED_ALONE))
+        })
+        .count();
+    n
+}
+
+/// Which of the landed commits no green or red verdict (#4318) holds.
+fn unproven_heads(
+    d: &Daemon,
+    pid: ProjectId,
+    p: &crate::config::ProjectCfg,
+    alone: &[(u64, &str)],
+) -> HashSet<String> {
+    if alone.is_empty() {
+        return HashSet::new();
+    }
+    let proved: Vec<String> = d
+        .store
+        .base_verdicts(&p.id)
+        .unwrap_or_default()
+        .into_iter()
+        .filter(|v| !v.checking && matches!(v.state.as_str(), "green" | "red"))
+        .map(|v| v.sha)
+        .take(50)
+        .collect();
+    let heads: Vec<&str> = alone.iter().map(|(_, h)| *h).collect();
+    let all = || heads.iter().map(|h| h.to_string()).collect();
+    if proved.is_empty() {
+        return all();
+    }
+    let key = format!("{}/{}", heads.join(","), proved.join(","));
+    if let Some((k, v)) = d.landing.lock().unproven_memo.get(&pid) {
+        if *k == key {
+            return v.clone();
+        }
+    }
+    // Everything a landed commit reaches that no verdict's commit does.
+    let mut args = vec!["rev-list", "--ignore-missing"];
+    args.extend(heads.iter().copied());
+    args.push("--not");
+    args.extend(proved.iter().map(String::as_str));
+    let Ok(out) = git::run(&p.path, &args) else {
+        // Unreadable: nothing is proved.
+        return all();
+    };
+    let reached: HashSet<&str> = out.lines().map(str::trim).collect();
+    let unproven: HashSet<String> = heads
+        .iter()
+        .filter(|h| reached.contains(*h))
+        .map(|h| h.to_string())
+        .collect();
+    d.landing
+        .lock()
+        .unproven_memo
+        .insert(pid, (key, unproven.clone()));
+    unproven
+}
+
+/// "1 of 2 landings unproven", for the landing page's project line (#4319); `None` when no limit
+/// applies.
+pub fn unproven_note(d: &Daemon, pid: ProjectId, cfg: &LandingConfig) -> Option<String> {
+    (cfg.verify == config::Verify::After && cfg.mode == config::Mode::Direct && cfg.max_unproven > 0)
+        .then(|| {
+            format!(
+                "{} of {} landings unproven",
+                unproven_landings(d, pid),
+                cfg.max_unproven
+            )
+        })
+}
+
 /// May this task land alone, with only the cheap tiers, under `verify = "after"`? `Ok` when its
 /// head sits on the base's current tip, or the base moved only in files the task does not touch
 /// or in other functions of files it does ([`mason_landing::funcs::apart`], not with a `semantic`
@@ -5865,6 +5973,7 @@ fn qualifies_alone(
     cfg: &LandingConfig,
     w: &Wait,
     semantic: bool,
+    red_fix: bool,
     pass_tip: &mut Option<Result<String, String>>,
 ) -> Result<(), String> {
     if cfg.verify != config::Verify::After {
@@ -5894,6 +6003,16 @@ fn qualifies_alone(
         }
         if let Some(why) = runs_held_red(d, pid, p, w, &h.red) {
             return Err(why);
+        }
+    }
+    // A fix for a red on the base is what clears the unproven landings: never held by them.
+    if cfg.max_unproven > 0 && !red_fix {
+        let open = unproven_landings(d, pid);
+        if open >= cfg.max_unproven {
+            return Err(format!(
+                "{HELD_UNPROVEN}: {open} landings have no verdict yet (max_unproven = {})",
+                cfg.max_unproven
+            ));
         }
     }
     // The fetch (when due) and the read of the base tip happen once per pass, for the first task
@@ -6616,12 +6735,22 @@ fn form_and_start(
                 // A task the freeze does not hold (the check above) may land alone under it too
                 // (#3373).
                 if cfg.verify == config::Verify::After {
-                    match qualifies_alone(d, pid, &cfg, w, semantic, &mut pass_tip) {
+                    let red_fix = red_tasks.contains(&w.task.0);
+                    match qualifies_alone(d, pid, &cfg, w, semantic, red_fix, &mut pass_tip) {
                         Ok(()) => {
+                            d.landing.lock().unproven_held.remove(&w.task);
                             solos.push(w.clone());
                             continue;
                         }
                         Err(why) => {
+                            {
+                                let mut g = d.landing.lock();
+                                if why.starts_with(HELD_UNPROVEN) {
+                                    g.unproven_held.insert(w.task, why.clone());
+                                } else {
+                                    g.unproven_held.remove(&w.task);
+                                }
+                            }
                             if not_alone_first(d, w.task.0, &w.head) {
                                 tracing::info!(task = w.task.0, "not landed alone: {why}");
                             }
@@ -7171,6 +7300,7 @@ fn start(
             footprint: fp,
             link: link.clone(),
             red,
+            solo: kind == "solo",
             tasks: members.iter().map(|w| w.task.0).collect(),
         });
         g.owed.extend(members.iter().map(|w| w.task));
@@ -7366,10 +7496,23 @@ fn run_batch(
             let built = (|| -> Result<_, String> {
                 Ok((crate::services::ci(p)?, crate::services::host(p)?))
             })();
+            // A task `max_unproven` held to this path says so on its batch (#4319).
+            let held: Vec<String> = {
+                let mut g = d2.landing.lock();
+                tasks
+                    .iter()
+                    .filter_map(|(t, _)| {
+                        let why = g.unproven_held.remove(t)?;
+                        (kind == "batch").then(|| format!("#{} {why}", t.0))
+                    })
+                    .collect()
+            };
             match built {
                 Ok((ci, host)) => {
-                    Runner::new(d2.clone(), pid, slot, members, cfg, kind, link, ci, host)
-                        .run(tasks)
+                    let mut runner =
+                        Runner::new(d2.clone(), pid, slot, members, cfg, kind, link, ci, host);
+                    runner.sub_notes = Mutex::new(held);
+                    runner.run(tasks)
                 }
                 Err(e) => {
                     for (t, _) in &tasks {
@@ -27255,6 +27398,7 @@ mod red_lane_plan_tests {
             footprint: Default::default(),
             link,
             red: false,
+            solo: false,
             tasks: vec![],
         }
     }
