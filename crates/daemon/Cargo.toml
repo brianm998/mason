@@ -25,6 +25,7 @@ path = "src/main.rs"
 test-config = []
 
 [dependencies]
+tempfile = "3.27.0"
 mason-workspace-hack = { path = "../workspace-hack" }
 axum = { version = "0.8.9", features = ["ws"] }
 mason-adapter-api = { path = "../adapter-api" }
@@ -88,6 +89,5 @@ mason-it-modules = { path = "../it-modules" }
 mason-modlist = { path = "../modlist" }
 tokio = { version = "1.54.1", features = ["test-util"] }
 mason-conformance = { path = "../conformance" }
-tempfile = "3.27.0"
 ring = "0.17"
 base64 = "0.22"

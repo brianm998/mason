@@ -42,7 +42,7 @@ fun DownloadsPage(model: MonitorModel, readOnly: Boolean = false) {
             val d = model.downloads
             when {
                 model.project.isEmpty() -> Text("Pick a project to see its downloads", style = theme.body(color = theme.muted))
-                d == null -> Text("Loading downloads…", style = theme.body(color = theme.muted))
+                d == null -> ViewLoading(model, mason.monitor.AwaitedView.Downloads)
                 else -> DownloadsContent(model, d, readOnly)
             }
         }
