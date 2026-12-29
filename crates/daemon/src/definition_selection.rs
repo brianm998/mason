@@ -169,16 +169,19 @@ pub(crate) fn unchanged_definition(repo: &Path, base: &str, head: &str) -> bool 
     paths_between(repo, base, head).is_some_and(|paths| !has_definition(Some(&paths)))
 }
 
+#[track_caller]
 pub(crate) fn merge_base(repo: &Path, base: &str, head: &str) -> Result<String, git::GitError> {
     git::run(repo, &["merge-base", base, head])
 }
 
+#[track_caller]
 pub(crate) fn paths_between(repo: &Path, base: &str, head: &str) -> Option<Vec<String>> {
     diff_paths(repo, &[base, head]).ok()
 }
 
 /// Preserve the destination-only path list of `git diff --name-only`, while noticing a
 /// definition renamed away. Its missing head blob requires the all-suite fallback.
+#[track_caller]
 pub(crate) fn diff_paths(repo: &Path, revisions: &[&str]) -> Result<Vec<String>, git::GitError> {
     let mut args = vec!["diff", "--name-status"];
     args.extend_from_slice(revisions);
