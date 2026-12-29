@@ -1789,21 +1789,16 @@ pub(super) fn run_remote(
     // A wait to be granted runner units again is a capacity wait of the task, as a first
     // request's is: its activity, a wait event, and health's `capacity_wait_ms` (#3015).
     if let (Some(step), Some(t)) = (run, task) {
-        let dd = d.clone();
-        site.on_wait = Some(Arc::new(move |text: Option<&str>| match text {
-            Some(text) => {
-                dd.emit_for_run(
-                    t,
-                    step,
-                    mason_core::EventKind::WaitStarted {
-                        task: t,
-                        on: format!("waiting for gha: {text}"),
-                        class: Some(mason_scheduler::GHA.to_string()),
-                    },
-                );
-            }
-            None => {
-                dd.emit_for_run(t, step, mason_core::EventKind::WaitEnded { task: t });
+        let suite = watch.map(|w| w.name.as_str());
+        let wait = std::sync::Mutex::new(crate::stepwait::Waiting::new(d, t, step, suite));
+        site.on_wait = Some(Arc::new(move |text: Option<&str>| {
+            let mut wait = wait.lock().unwrap_or_else(|e| e.into_inner());
+            match text {
+                Some(text) => wait.say(
+                    format!("waiting for gha: {text}"),
+                    Some(mason_scheduler::GHA.to_string()),
+                ),
+                None => wait.end(),
             }
         }));
     }
@@ -2454,6 +2449,20 @@ pub(super) fn suite_report(d: &Arc<Daemon>, run: StepRunId, name: &str, r: &Repo
             s.total = Figure::reported(n);
         }
     });
+}
+
+/// What `run_suite` tells of `suite`'s environment wait: a wait of that suite alone, ended when
+/// the suite runs again or is left.
+fn environment_wait(c: &Ctx, suite: &str) -> impl FnMut(Option<String>) {
+    let mut wait = crate::stepwait::Waiting::new(&c.d, c.task, c.run, Some(suite));
+    move |why| match why {
+        Some(w) => {
+            if !wait.is_open() {
+                wait.say(w, Some("environment".into()));
+            }
+        }
+        None => wait.end(),
+    }
 }
 
 /// The expected total of a suite: the last base-level run's count (never a task's own), else the
@@ -3919,7 +3928,7 @@ pub(super) fn run_exit_beside(
         suite,
         &c.wt,
         tree,
-        &mut |_| {},
+        &mut environment_wait(c, &suite.name),
     );
     if lease.is_some() {
         drop(lease);
@@ -4002,7 +4011,7 @@ pub(super) fn run_side_by_side(
                         suite,
                         &c.wt,
                         tree,
-                        &mut |_| {},
+                        &mut environment_wait(c, &suite.name),
                     );
                     if lease.is_some() {
                         drop(lease);
@@ -4274,24 +4283,6 @@ pub(super) fn run_once(c: &Ctx, again: &std::cell::Cell<bool>, pass: u32) {
     let mut head_results: Vec<(Suite, Results)> = vec![];
     // The reuse plans of the suites that ran: a flaky new test marks its targets red (s707).
     let mut reuse_plans: ReusePlans = Default::default();
-    let mut waited = false;
-    let mut on_wait = |why: Option<String>| match why {
-        Some(w) if !waited => {
-            waited = c.emit(EventKind::WaitStarted {
-                task: c.task,
-                on: w,
-                class: Some("environment".into()),
-            });
-        }
-        Some(_) => {}
-        None => {
-            if waited {
-                c.emit(EventKind::WaitEnded { task: c.task });
-                waited = false;
-            }
-        }
-    };
-
     // A suite that builds first queues phase by phase: its build holds one `compile` slot and
     // gives it back, then its run holds the rest. The step then holds nothing between suites.
     // So does a step with a suite that needs the whole machine (s340): only that suite's run
@@ -4449,6 +4440,7 @@ pub(super) fn run_once(c: &Ctx, again: &std::cell::Cell<bool>, pass: u32) {
             Ok(s) => s,
             Err(why) => return c.fail(why),
         };
+        let mut on_wait = environment_wait(c, &name);
         if let Some(g) = (!sel.whole)
             .then(|| crate::greenreuse::gate_green(&gate_greens, &name, &tree.tree))
             .flatten()

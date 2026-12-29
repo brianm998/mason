@@ -262,6 +262,8 @@ pub struct Daemon {
     pub probes: crate::holds::Probes,
     /// Sessions waiting at a provider limit, and a request to move them (task 1645).
     pub provider_waits: crate::moves::Waits,
+    /// The open waits of the step runs, per suite (#4272).
+    pub(crate) step_waits: crate::stepwait::Book,
     /// When each project's `max_in_flight` first held a queued task (#1715).
     pub(crate) cap_held_since: Mutex<HashMap<ProjectId, u64>>,
     pub intro: crate::introspect::Runtime,
@@ -590,6 +592,7 @@ impl Daemon {
             drafts: Default::default(),
             probes: Default::default(),
             provider_waits: Default::default(),
+            step_waits: Default::default(),
             cap_held_since: Default::default(),
             intro: Default::default(),
             notify: Default::default(),

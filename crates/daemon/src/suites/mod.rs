@@ -1014,6 +1014,11 @@ fn run_suite_observed(
     on_wait: &mut dyn FnMut(Option<String>),
     report: Option<&mut crate::batch_red_tests::Report>,
 ) -> SuiteRun {
+    // The task's step counts this suite as working while it is in here, except while a wait
+    // of its own is open (#4272).
+    let _working = who
+        .task
+        .map(|(task, run)| crate::stepwait::Working::new(&who.d, task, run, &suite.name));
     let mut credited_note: Option<String> = None;
     let mut res = run_suite_credited(
         who,
@@ -1465,7 +1470,9 @@ fn run_suite_credited(
                 // Once it is asked for again the step only waits in line: the environment's wait
                 // text ends, and the queue's own is shown as for a first request (#3847).
                 let queue_on = who.task.map(|(t, _)| t).zip(who.run());
-                let mut queued_said = false;
+                let mut queued = queue_on.map(|(task, step)| {
+                    crate::stepwait::Waiting::new(d, task, step, Some(&suite.name))
+                });
                 if crate::remote::wait_again_noting(
                     &crate::remote::SystemClock,
                     d.cfg.env_retry,
@@ -1473,28 +1480,21 @@ fn run_suite_credited(
                     units,
                     remote_env_fails,
                     &stop,
-                    &mut |text| match (text, queue_on) {
-                        (None, _) => on_wait(None),
-                        (Some(text), Some((task, step))) if !queued_said => {
-                            queued_said = true;
-                            d.emit_for_run(
-                                task,
-                                step,
-                                mason_core::EventKind::WaitStarted {
-                                    task,
-                                    on: format!("waiting for gha: {text}"),
-                                    class: Some(mason_scheduler::GHA.to_string()),
-                                },
-                            );
+                    &mut |text| match text {
+                        None => on_wait(None),
+                        Some(text) => {
+                            if let Some(q) = queued.as_mut().filter(|q| !q.is_open()) {
+                                q.say(
+                                    format!("waiting for gha: {text}"),
+                                    Some(mason_scheduler::GHA.to_string()),
+                                );
+                            }
                         }
-                        _ => {}
                     },
                 ) {
                     own.cover.giver = parked.giver();
                 }
-                if let (true, Some((task, step))) = (queued_said, queue_on) {
-                    d.emit_for_run(task, step, mason_core::EventKind::WaitEnded { task });
-                }
+                drop(queued);
                 env_clock.queued(crate::remote::take_queued_ms());
                 // Told to stop while it waited: the top of the loop says which.
                 continue;
