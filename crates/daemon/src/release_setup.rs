@@ -16,8 +16,8 @@
 //! filing rules), `setup_progress` (the Releases card's progress) and the read-only state tools.
 
 use crate::daemon::Daemon;
-pub use crate::setup_session::{card_text, norm_title};
 use crate::setup_session::{self, Setup};
+pub use crate::setup_session::{card_text, norm_title};
 use mason_adapter_api::contract::SETUP_STEPS;
 use mason_adapter_api::StepKind;
 use mason_store::owner_sessions::OwnerSessionRow;

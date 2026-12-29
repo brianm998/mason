@@ -327,12 +327,7 @@ fn filing_guard(d: &Daemon, pid: ProjectId) -> Result<(), String> {
 /// `file_task` from the session's agent: a code task, through the path `mason task add` takes
 /// with every filing rule (selfguard's included), or an owner-action task after selfguard's check.
 /// A refusal is returned to the agent and stored in the chat; no task is made then.
-pub fn file_task(
-    d: &Arc<Daemon>,
-    setup: &Setup,
-    id: u64,
-    a: &Value,
-) -> Result<String, String> {
+pub fn file_task(d: &Arc<Daemon>, setup: &Setup, id: u64, a: &Value) -> Result<String, String> {
     let s = d
         .store
         .owner_session(id)
@@ -420,12 +415,7 @@ pub fn file_task(
 }
 
 /// `setup_progress` from the agent: one step's state, stored as a notice in the chat.
-pub fn set_progress(
-    d: &Arc<Daemon>,
-    setup: &Setup,
-    id: u64,
-    a: &Value,
-) -> Result<String, String> {
+pub fn set_progress(d: &Arc<Daemon>, setup: &Setup, id: u64, a: &Value) -> Result<String, String> {
     let step = a["step"].as_str().unwrap_or_default();
     let state = a["state"].as_str().unwrap_or_default();
     if !setup_steps(setup.step).contains(&step) {
