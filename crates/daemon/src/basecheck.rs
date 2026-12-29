@@ -827,7 +827,7 @@ fn file_group(
         if tests.len() > 1 { "each of them" } else { names.as_str() },
         s.cmd,
         s.log_tail,
-        s.follows.map_or(String::new(), |n| format!("\n\nFollow-up to task #{n}, which landed while this test was still red.")),
+        s.follows.map_or(String::new(), |n| follow_note(d, n)),
         client_guard_note(&format!("{} {} {all}", s.step, s.cmd))
     );
     let body = with_regression_note(body);
@@ -839,6 +839,21 @@ fn file_group(
         Some(crate::incident::Filing::urgent(title, body))
     })
     .map(Fix::Task)
+}
+
+/// What a follow-up's body says of the earlier fix task `n`.
+fn follow_note(d: &crate::daemon::Daemon, n: u64) -> String {
+    let canceled = d.world().is_ok_and(|w| {
+        w.tasks
+            .get(&TaskId(n))
+            .is_some_and(|t| t.state == State::Canceled)
+    });
+    let ended = if canceled {
+        "was canceled, and this test is still red"
+    } else {
+        "landed while this test was still red"
+    };
+    format!("\n\nFollow-up to task #{n}, which {ended}.")
 }
 
 /// The fix for `test` failing at `base`: the one already open, or a new urgent task.
