@@ -537,7 +537,9 @@ impl<'a> StepRunner<'a> {
                             f(&ev);
                         }
                     }
-                    Some(ev @ AgentEvent::CacheTurn { .. }) => {
+                    Some(
+                        ev @ (AgentEvent::CacheTurn { .. } | AgentEvent::ReplayedCacheTurn { .. }),
+                    ) => {
                         if let Some(f) = &spec.on_agent_event {
                             f(&ev);
                         }
