@@ -490,7 +490,8 @@ fn ordinary(mode: u32) -> bool {
 /// would leave the folder refuses the whole archive; links and files over the per-file limit are
 /// left out and named in the notes.
 fn unpack(s: &Site, zip: &[u8], into: &Path, left: u64) -> Result<Vec<String>, String> {
-    unpack_capped(zip, into, left, s.file_max, s.task_max)
+    let scrub = |p: &Path| scrub_file(&s.gh, p).map(|_| ());
+    unpack_capped(zip, into, left, s.file_max, s.task_max, &scrub)
 }
 
 /// [`unpack`] with its limits given: the largest file, and the limit the whole was taken from.
@@ -500,6 +501,7 @@ pub(crate) fn unpack_capped(
     left: u64,
     file_max: u64,
     task_max: u64,
+    each: &dyn Fn(&Path) -> Result<(), String>,
 ) -> Result<Vec<String>, String> {
     let all = entries(zip)?;
     let mut notes = vec![];
@@ -580,7 +582,7 @@ pub(crate) fn unpack_capped(
             inflate(data, e.crc, e.size, &mut file)?;
         }
         drop(file);
-        scrub_file(&s.gh, &to)?;
+        each(&to)?;
     }
     Ok(notes)
 }

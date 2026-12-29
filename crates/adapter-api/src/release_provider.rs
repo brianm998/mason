@@ -363,7 +363,12 @@ pub trait ReleaseProvider: Send + Sync {
     }
     /// Put `file` into the draft of `tag` as the asset `name`, replacing one of that name. A
     /// release that is not a draft is refused.
-    fn upload_asset(&self, tag: &str, _name: &str, _file: &std::path::Path) -> Result<(), ApiError> {
+    fn upload_asset(
+        &self,
+        tag: &str,
+        _name: &str,
+        _file: &std::path::Path,
+    ) -> Result<(), ApiError> {
         Err(ApiError::new(
             crate::service::ErrorKind::Invalid,
             format!("this provider cannot upload an asset to {tag}"),

@@ -60,7 +60,7 @@ fn private_to_user(path: &Path) -> Result<(), String> {
     if !md.is_file() {
         return Err(format!("{at} is not a file"));
     }
-    if md.uid() != nix::unistd::geteuid().as_raw() {
+    if md.uid() != crate::node_doctor::effective_uid() {
         return Err(format!("{at} is not owned by this user"));
     }
     if md.mode() & 0o077 != 0 {

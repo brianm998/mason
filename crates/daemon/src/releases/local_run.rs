@@ -297,7 +297,14 @@ impl Runner {
             {
                 let data = std::fs::read(&zip).map_err(|e| e.to_string())?;
                 let into = scratch.join(format!("unpacked-{i}"));
-                crate::cifiles::unpack_capped(&data, &into, UNPACK_CAP, UNPACK_CAP, UNPACK_CAP)?;
+                crate::cifiles::unpack_capped(
+                    &data,
+                    &into,
+                    UNPACK_CAP,
+                    UNPACK_CAP,
+                    UNPACK_CAP,
+                    &|_| Ok(()),
+                )?;
                 walk(&into, &mut found);
             }
             // Last, so a file made here replaces an artifact's of the same name.
