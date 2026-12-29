@@ -723,7 +723,10 @@ fn needs_nothing(def: &Definition, suite: &Suite) -> bool {
 /// [`crate::scope::full_narrows`] for the task, over its own diff against the base.
 fn filed_full_narrows(c: &Ctx) -> bool {
     let all = worktree_paths(&c.wt, &c.project.base_ref()).unwrap_or_default();
-    crate::scope::full_narrows(testing_of(&c.d, c.task.0), &crate::scope::wants_for(&c.wt, &all))
+    crate::scope::full_narrows(
+        testing_of(&c.d, c.task.0),
+        &crate::scope::wants_for(&c.wt, &all),
+    )
 }
 
 /// The level line the test step says, when the level is anything but the untouched default.
