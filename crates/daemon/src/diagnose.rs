@@ -1132,13 +1132,22 @@ fn diagnose(
         ),
         _ => text,
     };
-    let (agent, eff) = crate::jobs::session_agent(&c);
-    let (spec, mut ran_on) = session_spec(&text, wt, &c.project, &eff, agent.provider);
+    // The account (task 4593): the task's recorded one while it accepts.
+    let first = crate::sidepick::pick(d, &c.project, true);
+    let spec_on = |p: &crate::config::ProjectCfg, repeat: bool| {
+        let (agent, eff) = crate::jobs::session_agent_for(d, p);
+        let (mut spec, ran_on) = if repeat {
+            repeat_session_spec(&text, wt, p, &eff, agent.provider)
+        } else {
+            session_spec(&text, wt, p, &eff, agent.provider)
+        };
+        spec.model = crate::sidepick::account_model(d, &p.account).or(spec.model);
+        (spec, ran_on)
+    };
+    let mut ran_on = spec_on(&first, false).1;
     mark.ran_on(&ran_on);
     // The agent's messages and calls, kept as they happen for the DIAGNOSIS view (task 3291).
     let rec = crate::diagview::Recorder::begin(d, task.0, "task", "", &ran_on);
-    let adapter = crate::jobs::adapter(&c);
-    let runner = StepRunner::new(adapter.as_ref(), RunnerConfig::default());
     // The quote must be in what the agent was given or can read: the failure, the task and
     // plan, what the rounds were told, the whole test logs, or the diff of the branch.
     let materials = {
@@ -1164,7 +1173,8 @@ fn diagnose(
     };
     // One session: its contract, the quote check, the slot, the run. Called again for the tier
     // retry of a crash, a lost host or the deadline (#2922).
-    let attempt = |spec: SessionSpec,
+    let attempt = |p: &crate::config::ProjectCfg,
+                   spec: SessionSpec,
                    tag: &str|
      -> Result<mason_adapters::runner::StepReport, Early> {
         let materials = materials.clone();
@@ -1202,10 +1212,12 @@ fn diagnose(
         spec.on_agent_event = Some(rec.hook());
         // The same session slot an agent step takes; the diagnosis waits for it like any request
         // (until the task closes or the wait is too long) and gives it back when it ends.
-        let Ok(slot) = crate::jobs::acquire_llm(&c) else {
+        let Ok(slot) = crate::jobs::acquire_llm_on(&c, &p.account) else {
             contract.shutdown();
             return Err(Early::Slot);
         };
+        let adapter = crate::jobs::adapter_in(&c, p);
+        let runner = StepRunner::new(adapter.as_ref(), RunnerConfig::default());
         let report = runner.run(spec, &contract);
         drop(slot);
         contract.shutdown();
@@ -1241,12 +1253,12 @@ fn diagnose(
     };
     let mut net_waits = 0usize;
     let mut net_waited = std::time::Duration::ZERO;
-    let mut reaching = |spec: SessionSpec, tag: &str| loop {
+    let mut reaching = |p: &crate::config::ProjectCfg, spec: SessionSpec, tag: &str| loop {
         let again = match net_waits {
             0 => tag.to_string(),
             n => format!("{tag}net{n}"),
         };
-        let report = attempt(spec.clone(), &again)?;
+        let report = attempt(p, spec.clone(), &again)?;
         let detail = match &report.end {
             StepEnd::Failed(mason_adapters::runner::FailReason::Crash { detail })
                 if crate::net::agent_unreachable(detail) =>
@@ -1280,7 +1292,20 @@ fn diagnose(
         net_waited += wait;
         net_waits += 1;
     };
-    let mut report = match reaching(spec, "") {
+    let mut on = first.clone();
+    let reached = crate::sidepick::run_from(d, &c.project, first, true, task.0, |p, moved| {
+        on = p.clone();
+        let (spec, said) = spec_on(p, false);
+        if !moved.is_empty() {
+            mark.ran_on(&said);
+            rec.ran_on(&said);
+        }
+        ran_on = said;
+        let report = reaching(p, spec, moved);
+        let refused = report.as_ref().ok().and_then(|r| r.hold().cloned());
+        (report, refused)
+    });
+    let mut report = match reached {
         Ok(r) => r,
         Err(e) => return early(e),
     };
@@ -1299,11 +1324,14 @@ fn diagnose(
         let rows = d.store.recoveries(Some(task.0)).unwrap_or_default();
         if crate::fallback::next_rung(&end, &rows, failed_at) == crate::fallback::Rung::Tier {
             crate::fallback::note_tier_attempt(d, task.0, failed_at, &end);
-            let (spec2, ran2) = repeat_session_spec(&text, wt, &c.project, &eff, agent.provider);
+            let (spec2, ran2) = spec_on(&on, true);
             mark.ran_on(&ran2);
             rec.ran_on(&ran2);
-            match reaching(spec2, "alt") {
+            match reaching(&on, spec2, "alt") {
                 Ok(r) => {
+                    if let Some(reason) = r.hold() {
+                        crate::holds::observe_end(d, &on.account, task.0, reason);
+                    }
                     if let Some(said) = crate::agentbin::could_not_start(&r.end) {
                         if !closed_under_it(d, task, wt) {
                             crate::agentbin::launch_failed(d, c.project_id, said);

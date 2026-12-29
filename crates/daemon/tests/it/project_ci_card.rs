@@ -14,10 +14,11 @@ use mason_core::ci_watch::Rules;
 use mason_daemon::ci_watch::{pass, Source};
 use mason_daemon::releases::ci_read::{judge_runs, Which};
 use mason_daemon::views::Ctx;
-use mason_protocol::{CiStatus, ProjectsView, ViewKind};
+use mason_protocol::{CiSetup, CiStatus, ProjectsView, ViewKind};
 use mason_releases::release_run::Ci;
 use std::sync::Mutex;
 use support::lw::*;
+use support::sh;
 
 const CFG: &str =
     "window = \"600s\"\nmax_size = 10\n[[tier]]\nname = \"batch\"\nsuites = [\"alpha\"]\n";
@@ -194,7 +195,10 @@ fn a_project_with_no_ci_says_none_and_an_unchanged_reading_is_the_same_view() {
     let w = world(CFG, &[]);
     let c = card(&w);
     assert_eq!((c.state.as_str(), c.url.as_str()), ("none", ""));
+    // The scratch remote is a folder, not GitHub.
+    assert_eq!(c.setup(), CiSetup::Unavailable);
     let w = with_ci();
+    assert_eq!(card(&w).setup(), CiSetup::Configured);
     let h = Host::default();
     read(
         &w,
@@ -203,6 +207,75 @@ fn a_project_with_no_ci_says_none_and_an_unchanged_reading_is_the_same_view() {
         false,
     );
     assert_eq!(view_of(&w), view_of(&w));
+}
+
+/// A project whose `[ci]` is `github-actions`; the address refuses every request.
+fn with_github_ci(files: &[(&str, &str)]) -> W {
+    world_with(
+        CFG,
+        &|s| {
+            let token = s.root.path().join("ci-token");
+            std::fs::write(&token, "t").unwrap();
+            format!(
+                "[ci]\nkind = \"github-actions\"\napi = \"http://127.0.0.1:1\"\nrepo = \"o/r\"\ntoken = \"file:{}\"\npoll_s = 100000\ntimeout_s = 120\n",
+                token.display()
+            )
+        },
+        files,
+    )
+}
+
+#[test]
+fn ci_without_the_watch_says_the_watch_is_off() {
+    let c = card(&with_github_ci(&[]));
+    assert_eq!(
+        (c.state.as_str(), c.line.as_str()),
+        (
+            "unknown",
+            "CI connected, but [watch.ci] is off in .mason/mason.toml"
+        )
+    );
+    assert_eq!(c.setup(), CiSetup::WatchOff);
+    let definition = format!("{}\n[watch.ci]\nenabled = true\n", support::lw::def());
+    let c = card(&with_github_ci(&[(".mason/mason.toml", &definition)]));
+    assert_eq!(c.setup(), CiSetup::Configured);
+    assert!(!c.line.contains("is off"), "{}", c.line);
+}
+
+#[test]
+fn the_setup_state_follows_the_registration_the_remote_and_an_open_session() {
+    let w = world(CFG, &[]);
+    let c = card(&w);
+    assert_eq!((c.setup(), c.has_workflow), (CiSetup::Unavailable, false));
+    // A workflow that arrives on the base is seen once the base has moved.
+    w.s.push_files(
+        &[(".github/workflows/ci.yml", "on: push\njobs: {}\n")],
+        "add CI",
+    );
+    sh(&w.s.repo, &["fetch", "-q", "origin"]);
+    assert!(card(&w).has_workflow);
+    // Nothing fetches from GitHub here: the proxy refuses it.
+    sh(
+        &w.s.repo,
+        &["config", "remote.origin.proxy", "http://127.0.0.1:1"],
+    );
+    sh(
+        &w.s.repo,
+        &["remote", "set-url", "origin", "https://github.com/o/r.git"],
+    );
+    let c = card(&w);
+    assert_eq!((c.setup(), c.state.as_str()), (CiSetup::None, "none"));
+    assert_eq!(c.line, "No CI configured");
+    let pid = w.d.project_id_by_name("scratch").unwrap();
+    let session =
+        w.d.store
+            .add_owner_session_for_project(pid.0, "ci-setup", "a", "owner", 1)
+            .unwrap();
+    assert_eq!(card(&w).setup(), CiSetup::SettingUp);
+    w.d.store
+        .set_owner_session_state(session, "ended", 2)
+        .unwrap();
+    assert_eq!(card(&w).setup(), CiSetup::None);
 }
 
 /// A `suites` schedule's red (the macOS tests of the nightly run on this Mac) shows on the full
