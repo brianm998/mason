@@ -25,6 +25,7 @@ pub(super) fn routes() -> Router<Arc<Daemon>> {
         .route("/sessions/review/draft", get(review_session_draft))
         .route("/sessions/{id}", get(owner_session_show))
         .route("/sessions/{id}/handoff", post(owner_session_handoff))
+        .route("/sessions/{id}/done", post(owner_session_done))
         .route("/sessions/{id}/messages", post(owner_session_post))
         .route("/sessions/{id}/stop", post(owner_session_stop))
         .route("/sessions/{id}/end", post(owner_session_end))
@@ -306,17 +307,55 @@ async fn owner_session_end(
     Ok(Json(json!({"ended": true})))
 }
 
+/// Without `opened`: what to open in the provider's app (409 and `step_running` beside a running
+/// step, unless `confirm`). With `{"opened": true}`, once the app is open: mark the session as
+/// handed off.
 async fn owner_session_handoff(
     Shared(d): Shared<Arc<Daemon>>,
     headers: axum::http::HeaderMap,
     Path(id): Path<u64>,
+    body: Option<Json<Value>>,
 ) -> Res {
     owner_only(&d, &who_of(&headers), "hand off a session")?;
+    let b = body.map_or(json!({}), |Json(b)| b);
     let daemon = d.clone();
-    d.pool
-        .run(move || crate::usersession::handoff(&daemon, id))
+    let r = d
+        .pool
+        .run(move || {
+            if b["opened"].as_bool() == Some(true) {
+                crate::usersession::handed_off(&daemon, id)
+                    .map(|s| json!({"session": crate::usersession::session_json_in(&daemon, &s)}))
+            } else {
+                crate::usersession::handoff(&daemon, id, b["confirm"].as_bool() == Some(true))
+            }
+        })
+        .await
+        .map_err(pool_err)?;
+    match r {
+        Ok(v) => Ok(Json(v)),
+        Err((c, msg)) if msg == crate::usersession::STEP_RUNNING => {
+            Err((code(c), Json(json!({"error": msg, "step_running": true}))))
+        }
+        Err((c, msg)) => Err(fail(code(c), msg)),
+    }
+}
+
+/// End a hand-off: the session is open in MASON again (owner only).
+async fn owner_session_done(
+    Shared(d): Shared<Arc<Daemon>>,
+    headers: axum::http::HeaderMap,
+    Path(id): Path<u64>,
+) -> Res {
+    let who = who_of(&headers);
+    owner_only(&d, &who, "end a hand-off")?;
+    let daemon = d.clone();
+    let s = d
+        .pool
+        .run(move || crate::usersession::done(&daemon, id, &who))
         .await
         .map_err(pool_err)?
-        .map(Json)
-        .map_err(|(c, msg)| fail(code(c), msg))
+        .map_err(|(c, msg)| fail(code(c), msg))?;
+    Ok(Json(
+        json!({"session": crate::usersession::session_json_in(&d, &s)}),
+    ))
 }
