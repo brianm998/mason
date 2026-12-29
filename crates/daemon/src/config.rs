@@ -184,9 +184,10 @@ pub struct DaemonConfig {
     /// Second-stage recovery sessions, red-base auto-apply and denied-write cards (`[recovery]
     /// second_stage` in `daemon.toml`, task 1713). Off until the owner approves decision 1660.
     pub second_stage: bool,
-    /// `[llm] move_after` in `daemon.toml` (task 1645): a session waiting at a provider limit
+    /// `[llm] move_after` in `daemon.toml` (task 1645): a session waiting at a held account
     /// for this long is moved to another account that is accepting; when the provider gave no
-    /// reset time, after 5 minutes at most. `None`: never by itself.
+    /// reset time, after 5 minutes at most. `None` (the default, decision 4334): at once,
+    /// unless the known reset is under 5 minutes away, and after 2 minutes on an outage.
     pub move_after_ms: Option<u64>,
     /// Where Add Project looks for repositories (`[onboarding] roots` in `daemon.toml`).
     pub onboarding: OnboardingCfg,

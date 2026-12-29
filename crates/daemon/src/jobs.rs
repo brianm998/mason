@@ -1350,7 +1350,8 @@ fn wait_open_as(c: &Ctx, movable: bool) -> Result<(), ()> {
     wait_open_with(c, movable, true)
 }
 
-/// [`wait_open_as`]. `pause_moves`: a pause (a manual hold) asks for a move at once.
+/// [`wait_open_as`]. `pause_moves`: under a set `move_after`, a pause (a manual hold) still
+/// moves at once (see [`crate::moves::auto`]).
 fn wait_open_with(c: &Ctx, movable: bool, pause_moves: bool) -> Result<(), ()> {
     use crate::holds::Gate;
     let mut announced = false;
@@ -1371,19 +1372,17 @@ fn wait_open_with(c: &Ctx, movable: bool, pause_moves: bool) -> Result<(), ()> {
                                     account: c.project.account.clone(),
                                     until_ms: h.until_ms,
                                     reason: hold_reason(h),
+                                    kind: h.kind.clone(),
                                     since_ms: now_ms(),
                                 },
                             );
                             began = true;
                         }
                     }
-                    // A pause does not wait for `move_after`: it moves as soon as another
-                    // account accepts.
-                    if pause_moves
-                        && hold.is_some_and(|h| h.kind == "manual")
-                        && c.d.provider_waits.moving(c.task.0).is_none()
-                    {
-                        let _ = crate::moves::request(&c.d, c.task.0, None, false);
+                    c.d.provider_waits.set_pause_moves(c.task.0, pause_moves);
+                    // At once when the wait begins, then on the slow beat below.
+                    if n == 0 {
+                        crate::moves::auto(&c.d, c.task.0, now_ms());
                     }
                 }
                 if !announced {
@@ -1408,7 +1407,9 @@ fn wait_open_with(c: &Ctx, movable: bool, pause_moves: bool) -> Result<(), ()> {
                     if !still_open(c) {
                         return Err(());
                     }
-                    crate::moves::auto(&c.d, c.task.0, now_ms());
+                    if c.d.provider_waits.beat() {
+                        crate::moves::auto(&c.d, c.task.0, now_ms());
+                    }
                 }
             }
         }
@@ -1446,10 +1447,24 @@ fn start_elsewhere(c: &Ctx) {
     c.agent_wait.store(true, Ordering::SeqCst);
 }
 
-/// The agent step's session slot, once its account is open. A hold that
-/// begins while the step queues for the slot sends it back to waiting.
+/// The slot for another session of a step that has started: once its account is open, or `Err`
+/// after the step was moved to another account ([`Ctx::agent_wait`] then starts it again
+/// there). A hold that begins while the step queues for the slot sends it back to waiting.
 fn get_lease(c: &Ctx) -> Result<(), ()> {
-    get_lease_as(c, false)
+    let got = get_lease_as(c, true);
+    if !c.alt {
+        match c.d.provider_waits.moving(c.task.0) {
+            Some(to) if got.is_err() => {
+                move_session(c, &c.project.account, &to);
+                c.agent_wait.store(true, Ordering::SeqCst);
+            }
+            // The account opened before the move was taken up.
+            Some(to) => crate::holds::unclaim(&c.d, &to, c.task.0),
+            None => {}
+        }
+        c.d.provider_waits.end(c.task.0);
+    }
+    got
 }
 
 /// [`get_lease`]; `movable` as in [`wait_open_as`].
@@ -9181,6 +9196,9 @@ fn run_session(c: &Ctx, input: &SessionInput, dir: &Path) -> Option<Session> {
         rec.tries.set(tries);
         // Held meanwhile: wait for the account before another session starts.
         if get_lease(c).is_err() {
+            if c.agent_wait.load(Ordering::SeqCst) {
+                contract.shutdown();
+            }
             return None;
         }
         rec.write(c, "retry", &spec);
@@ -9474,23 +9492,18 @@ fn settle_holds(
                     account: account.clone(),
                     until_ms: crate::holds::hold_of(&c.d, account).and_then(|h| h.until_ms),
                     reason: "usage limit".into(),
+                    kind: "limit".into(),
                     since_ms: now_ms(),
                 },
             );
         }
         // The session slot goes back while the account waits.
         c.release_lease();
-        if get_lease_as(c, true).is_err() {
-            // Moved by the owner (or by `move_after`): the step starts again on another
-            // account, in the same worktree, from `run_inner`'s loop.
-            if let Some(to) = c.d.provider_waits.moving(c.task.0) {
-                move_session(c, account, &to);
-                c.agent_wait.store(true, Ordering::SeqCst);
-            }
-            c.d.provider_waits.end(c.task.0);
+        // Moved (by the owner or by itself): the step starts again on another account, in
+        // the same worktree, from `run_inner`'s loop.
+        if get_lease(c).is_err() {
             return None;
         }
-        c.d.provider_waits.end(c.task.0);
         // No session id (an auth or credits failure printed only to stderr): there is nothing
         // to resume, so the step starts fresh, as `settle_all` does.
         if report.session_id.is_none() {
@@ -9560,10 +9573,15 @@ fn move_session(c: &Ctx, from: &str, to: &str) {
     if left.is_some() {
         let _ = std::fs::write(dir.join(MOVED_OFF_PIN), c.run.0.to_string());
     }
+    let why =
+        c.d.provider_waits
+            .get(c.task.0)
+            .map_or_else(|| "its account is held".into(), |w| w.reason);
     let note = crate::moves::handoff_note(&crate::moves::Handoff {
         left: left.as_deref(),
         from,
         to,
+        why: &why,
         task: c.task.0,
         title: &c.title,
         body: &c.body,
@@ -9581,7 +9599,7 @@ fn move_session(c: &Ctx, from: &str, to: &str) {
     let _ = std::fs::write(dir.join(RETRY_NOTE), note);
     crate::moves::count_move(&dir);
     c.d.record_account(c.task, to);
-    let said = format!("moved from {from} to {to}: its limit had not passed");
+    let said = format!("moved from {from} ({why}) to {to}");
     c.d.progress_report(c.run, |p, now| p.set_message(&said, now));
     tracing::info!(task = c.task.0, %from, %to, "{said}");
 }
