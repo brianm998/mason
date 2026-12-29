@@ -375,6 +375,9 @@ fn an_agents_card_with_wait_for_holds_the_task_until_the_blocker_lands() {
     assert!(!question_alert(&d, t));
     let wait = mason_daemon::deferred::card_wait(&d, &task_of(&d, t)).expect("a wait");
     assert_eq!(wait.1, format!("waits for #{} to land", b.0));
+    let w = d.world().unwrap();
+    let row = mason_daemon::views::Ctx::new(&d, &w).row(&w.tasks[&t]);
+    assert_eq!(row.why_waiting, wait.1);
     assert_eq!(waiting_json(&d, t)["waiting"]["tasks"], json!([b.0]));
     assert!(decisions(&d, t).is_empty(), "not delivered yet");
     land(&d, b);

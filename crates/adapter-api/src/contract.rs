@@ -5620,6 +5620,16 @@ mod tests {
         let r = c.call("ask", &card("Hold it until #12 lands", json!([12])));
         assert!(!r.ok && r.text.contains("no task #12"), "{}", r.text);
         c.set_wait_check(Arc::new(|_| vec![]));
+        // A valid wait must still pass the daemon's independent ask policy.
+        c.set_ask_refusal(Arc::new(|_| Some("run the workflow first".into())));
+        let r = c.call("ask", &card("Hold it until #12 lands", json!([12])));
+        assert!(
+            !r.ok && r.text.contains("run the workflow first"),
+            "{}",
+            r.text
+        );
+        assert!(c.state().asked.is_none());
+        c.set_ask_refusal(Arc::new(|_| None));
         assert!(
             c.call("ask", &card("Hold it until #12 lands", json!([12])))
                 .ok
