@@ -12,7 +12,6 @@ cd "$(git rev-parse --show-toplevel)"
 # A check or a test step runs this as a task's command; the `mason run` calls below are a person's.
 unset MASON_TASK MASON_HELD
 root=$(mktemp -d /tmp/mason-s08.XXXXXX); daemon=""; holder=""
-e2e_env "$root"
 cleanup() {
   for p in $holder; do kill -9 "$p" 2>/dev/null || true; done
   [ -n "$daemon" ] && kill -9 "$daemon" 2>/dev/null || true
