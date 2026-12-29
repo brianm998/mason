@@ -20,19 +20,19 @@ kind = "release"
 at = "02:30"
 "#;
 
-fn window(mode: Mode) -> impl Fn(&mut DaemonConfig) {
+pub(crate) fn window(mode: Mode) -> impl Fn(&mut DaemonConfig) {
     move |c| c.release_window.mode = mode
 }
 
 /// A rig with one ticket landed, so there is something to build.
-fn rig(mode: Mode) -> T {
+pub(crate) fn rig(mode: Mode) -> T {
     let t = rig_with(NIGHT, &["night"], &window(mode));
     ticket(&t, 1);
     t
 }
 
 /// The merge of task `n` lands on the scratch project.
-fn ticket(t: &T, n: u64) {
+pub(crate) fn ticket(t: &T, n: u64) {
     let file = format!("t{n}.txt");
     let subject = format!("Merge branch 'mason/scratch/t{n}'");
     t.w.s.push_files(&[(&file, "x\n")], &subject);
@@ -41,15 +41,15 @@ fn ticket(t: &T, n: u64) {
 
 impl T {
     /// 23:00 before the simulated midnight, when the window opens.
-    fn opens(&self) -> u64 {
+    pub(crate) fn opens(&self) -> u64 {
         self.t0 - HOUR
     }
 
-    fn night_tick(&self, now: u64) -> String {
+    pub(crate) fn night_tick(&self, now: u64) -> String {
         release_night::tick(&self.w.d, now, 0)
     }
 
-    fn night_train(&self, key: &str) -> record::Train {
+    pub(crate) fn night_train(&self, key: &str) -> record::Train {
         let r = record::load(&self.w.d);
         r.nights
             .last()
@@ -60,7 +60,7 @@ impl T {
             .unwrap_or_default()
     }
 
-    fn line(&self) -> String {
+    pub(crate) fn line(&self) -> String {
         let row = self.w.d.store.schedule(release_night::ROW).unwrap();
         row.expect("the night's row").last_status
     }
@@ -100,7 +100,7 @@ fn a_refusal_for_running_ci_is_tried_again_the_same_night() {
 }
 
 /// A second project with its own origin, a ticket already landed and a nightly schedule.
-fn second_project(t: &T) {
+pub(crate) fn second_project(t: &T) {
     let root = t.w.s.repo.parent().unwrap().to_path_buf();
     let (origin, repo) = (root.join("other.git"), root.join("other"));
     let path = |p: &std::path::Path| p.to_str().unwrap().to_string();
@@ -127,7 +127,7 @@ fn second_project(t: &T) {
 }
 
 /// Stop the daemon and start another over the same store and configuration.
-fn restart(t: &mut T, extra: &dyn Fn(&mut DaemonConfig)) {
+pub(crate) fn restart(t: &mut T, extra: &dyn Fn(&mut DaemonConfig)) {
     t.w.d.shut_down();
     t.w.d = t.w.s.start_with(|c| {
         c.owner_names = vec!["brian".into()];

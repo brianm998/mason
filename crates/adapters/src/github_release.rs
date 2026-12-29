@@ -172,6 +172,38 @@ pub struct GitHubRelease {
     unacquired: Mutex<HashMap<u64, bool>>,
 }
 
+/// The jobs of builds whose runs were all seen ended, by run address. Kept for the process,
+/// because the provider that follows a build is not the one asked afterwards.
+static ENDED: Mutex<Vec<(String, Vec<RanJob>)>> = Mutex::new(Vec::new());
+const ENDED_KEPT: usize = 32;
+
+fn keep_ended(run: &Run, seen: &[Seen]) {
+    let done = |s: &Seen| s.run.as_ref().is_some_and(|x| x.status == "completed");
+    if !seen.iter().all(done) {
+        return;
+    }
+    let jobs = seen
+        .iter()
+        .flat_map(|s| &s.jobs)
+        .filter(|j| j.conclusion.as_deref() != Some("skipped"))
+        .filter_map(|j| {
+            let at = |t: &Option<String>| t.as_deref().map(iso_ms).filter(|ms| *ms > 0);
+            Some(RanJob {
+                labels: j.labels.clone(),
+                started_ms: at(&j.started_at)?,
+                ended_ms: at(&j.completed_at)?,
+            })
+        })
+        .collect();
+    let key = run.to_ref().0;
+    let mut kept = ENDED.lock().unwrap_or_else(|e| e.into_inner());
+    kept.retain(|(k, _)| *k != key);
+    kept.push((key, jobs));
+    if kept.len() > ENDED_KEPT {
+        kept.remove(0);
+    }
+}
+
 fn now_ms() -> u64 {
     std::time::SystemTime::now()
         .duration_since(std::time::UNIX_EPOCH)
@@ -327,6 +359,7 @@ impl GitHubRelease {
                 jobs,
             });
         }
+        keep_ended(r, &out);
         Ok(out)
     }
 
@@ -757,6 +790,12 @@ impl ReleaseProvider for GitHubRelease {
             }
         }
         Ok(None)
+    }
+
+    fn ran_jobs(&self, run: &RunRef) -> Result<Option<Vec<RanJob>>, ApiError> {
+        let key = Run::parse(run)?.to_ref().0;
+        let kept = ENDED.lock().unwrap_or_else(|e| e.into_inner());
+        Ok(kept.iter().find(|(k, _)| *k == key).map(|(_, j)| j.clone()))
     }
 
     fn poll(&self, run: &RunRef) -> Result<RunSnapshot, ApiError> {

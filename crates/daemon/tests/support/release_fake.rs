@@ -62,6 +62,9 @@ struct State {
     job_log: Option<Result<String, String>>,
     /// The names `draft_assets` lists for the current tag.
     assets: Vec<String>,
+    /// What `ran_jobs` answers, and how often it was asked.
+    ran: Vec<RanJob>,
+    ran_asked: u32,
 }
 
 impl State {
@@ -105,6 +108,15 @@ impl FakeRelease {
         FakeRelease {
             s: Mutex::new(State::default()),
         }
+    }
+
+    /// The jobs every build from here on is said to have run.
+    pub fn script_jobs(&self, jobs: Vec<RanJob>) {
+        self.s.lock().unwrap().ran = jobs;
+    }
+
+    pub fn ran_jobs_asked(&self) -> u32 {
+        self.s.lock().unwrap().ran_asked
     }
 
     /// What the next `outcome` reports, and the draft that goes with it.
@@ -345,6 +357,11 @@ impl Default for FakeRelease {
 impl ReleaseProvider for FakeRelease {
     fn name(&self) -> &'static str {
         "fake"
+    }
+    fn ran_jobs(&self, _run: &RunRef) -> Result<Option<Vec<RanJob>>, ApiError> {
+        let mut s = self.s.lock().unwrap();
+        s.ran_asked += 1;
+        Ok(Some(s.ran.clone()))
     }
     fn create_draft(&self, r: &ReleaseRef) -> Result<Draft, ApiError> {
         let mut s = self.s.lock().unwrap();
