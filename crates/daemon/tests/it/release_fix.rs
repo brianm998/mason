@@ -174,6 +174,7 @@ impl Rig {
             poll: Duration::from_millis(5),
             wait: Duration::from_secs(5),
             hook: Arc::new(|_: &str| {}),
+            local: None,
         };
         Rig {
             _tmp: tmp,

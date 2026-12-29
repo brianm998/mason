@@ -64,6 +64,10 @@ struct State {
     job_log: Option<Result<String, String>>,
     /// The names `draft_assets` lists for the current tag.
     assets: Vec<String>,
+    /// The bytes of the one artifact archive the run has.
+    archive_zip: Option<Vec<u8>>,
+    /// What `upload_asset` was given: the name and the bytes.
+    uploads: Vec<(String, Vec<u8>)>,
 }
 
 impl State {
@@ -290,6 +294,15 @@ impl FakeRelease {
     /// The asset names the draft carries (none by default).
     pub fn set_assets(&self, names: &[&str]) {
         self.s.lock().unwrap().assets = names.iter().map(|n| n.to_string()).collect();
+    }
+
+    /// The run has one artifact archive with these bytes.
+    pub fn set_archive(&self, zip: Vec<u8>) {
+        self.s.lock().unwrap().archive_zip = Some(zip);
+    }
+
+    pub fn uploads(&self) -> Vec<(String, Vec<u8>)> {
+        self.s.lock().unwrap().uploads.clone()
     }
 
     /// The tags `create_draft` actually created (a find is not a creation).
@@ -582,6 +595,66 @@ impl ReleaseProvider for FakeRelease {
             }
         }
         Ok(asked)
+    }
+    fn mapped_step(&self, job: &str) -> Option<String> {
+        let s = self.s.lock().unwrap();
+        let found = s.mapping.iter().flatten().find(|(k, _)| k == job);
+        found.map(|(_, v)| v.clone())
+    }
+    fn settled_with(
+        &self,
+        run: &RunRef,
+        passed: &[String],
+    ) -> Result<Option<RunEvidence>, ApiError> {
+        self.known(run)?;
+        let mut e = self.evidence();
+        let s = self.s.lock().unwrap();
+        let left = s
+            .failures
+            .iter()
+            .flat_map(|f| &f.runs)
+            .flat_map(|x| &x.failed)
+            .any(|j| !passed.contains(&j.name));
+        e.run = if left {
+            RunEnd::Failed
+        } else {
+            RunEnd::Succeeded
+        };
+        e.destinations = s
+            .mapping
+            .iter()
+            .flatten()
+            .filter(|(k, _)| passed.contains(k))
+            .filter_map(|(_, v)| v.strip_prefix("destinations:"))
+            .map(|n| dest(n, DestinationState::Confirmed))
+            .collect();
+        e.upload_started = !e.destinations.is_empty();
+        Ok(Some(e))
+    }
+    fn artifact_archives(
+        &self,
+        _run: &RunRef,
+        dir: &std::path::Path,
+    ) -> Result<Vec<std::path::PathBuf>, ApiError> {
+        let Some(zip) = self.s.lock().unwrap().archive_zip.clone() else {
+            return Ok(vec![]);
+        };
+        let to = dir.join("1.zip");
+        std::fs::write(&to, zip).map_err(|e| invalid(&e.to_string()))?;
+        Ok(vec![to])
+    }
+    fn upload_asset(&self, tag: &str, name: &str, file: &std::path::Path) -> Result<(), ApiError> {
+        let mut s = self.s.lock().unwrap();
+        if s.tag != tag || s.visibility != Some(Visibility::Draft) {
+            return Err(invalid("not a draft"));
+        }
+        let bytes = std::fs::read(file).map_err(|e| invalid(&e.to_string()))?;
+        s.uploads.retain(|u| u.0 != name);
+        s.uploads.push((name.into(), bytes));
+        if !s.assets.iter().any(|a| a == name) {
+            s.assets.push(name.into());
+        }
+        Ok(())
     }
     fn cancel(&self, run: &RunRef) -> Result<bool, ApiError> {
         self.known(run)?;
