@@ -280,6 +280,12 @@ An unknown key, or a start equal to the end, is refused by name. A change needs 
   `every_days` still applies, and a repository's schedule still waits for a first ready build.
   A train with no tickets landed since its last **ready** build is left out. A train whose newest
   build failed is not tried again until something new has landed.
+- **A failure is not repeated every night** (decision 4198). While the newest failed build has
+  an open release-fix task, the train is skipped and the line names the task. With no fix task,
+  two builds in a row that reached the build step and failed at the same jobs or destinations
+  put the train last and raise one alert, until a build ends ready or the owner clears the
+  failed build. Builds no runner took and gate refusals are not counted. A landed fix task makes
+  the train an ordinary candidate again, and the owner's `first` request overrides both rules.
 - **Order and room** are decision 4034's (`mason_core::release_night`). While the number of
   free runners is unknown, one release runs at a time.
 - **`off`**: each schedule keeps its own times, as before.
