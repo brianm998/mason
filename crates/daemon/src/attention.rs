@@ -2020,7 +2020,15 @@ pub fn alerts_now(d: &Daemon) -> Vec<(String, String, String)> {
             out.push((
                 format!("approval:{}", t.id.0),
                 "needs_you".into(),
-                format!("Task #{} waits for your approval", t.id.0),
+                if crate::selfguard::waits_on_workflows(d, t) {
+                    format!(
+                        "Task #{} waits for your approval of its workflow edit: {}",
+                        t.id.0,
+                        crate::selfguard::workflow_wait_lines(d, t).join("; ")
+                    )
+                } else {
+                    format!("Task #{} waits for your approval", t.id.0)
+                },
             ));
         }
         if let Some((done, total, rows)) = crate::views::owner_action_open(d, &w, t) {

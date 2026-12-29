@@ -1049,8 +1049,9 @@ pub fn start(
 }
 
 /// The last guard for a `github_only` suite (#3737): no node is sent it, whatever placed it.
-/// The refusal is an outage, never a verdict and never a fallback to this machine: the caller
-/// places the run again later, when the owner may have approved the workflow edit.
+/// The refusal is never a verdict and never a fallback to this machine. A run that waits for the
+/// owner's approval of the workflow edit is refused as [`crate::remote::approval_err`], which the
+/// suite loop waits on (#4255); any other is an outage.
 pub fn allowed_on_a_node(d: &Daemon, want: Option<&str>, spec: &RunSpec) -> Result<(), Fail> {
     let github_only = d.project_id_by_name(&spec.project).is_some_and(|p| {
         d.current_def(p)
@@ -1076,7 +1077,11 @@ pub fn allowed_on_a_node(d: &Daemon, want: Option<&str>, spec: &RunSpec) -> Resu
             why
         }
     };
-    Err(Fail::Error(crate::remote::env_err(&why)))
+    Err(Fail::Error(if approval {
+        crate::remote::approval_err(&why)
+    } else {
+        crate::remote::env_err(&why)
+    }))
 }
 
 /// Run `spec` on a node and give back its result: [`start`] it (or, after a restart, attach to
