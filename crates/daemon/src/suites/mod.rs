@@ -1321,17 +1321,11 @@ fn run_suite_credited(
         );
         // What the command is made of, apart from the skip list: a restart that only moves the
         // skip list does not throw away a run of the same tree that left out no more.
-        let selected = suite.selected_tests.join("\n");
         let want = Wanted::new(
             cwd,
             RunInfo {
                 cmd: run_cmd.clone(),
-                sel: sel_hash(&[
-                    &suite.command,
-                    &selected,
-                    dev_id(dev.as_ref()).unwrap_or(""),
-                    if suite.pty { "pty" } else { "" },
-                ]),
+                sel: suite_sel(suite, dev_id(dev.as_ref())),
                 skips: if skipped_cmd.is_some() {
                     quarantined.clone()
                 } else {
