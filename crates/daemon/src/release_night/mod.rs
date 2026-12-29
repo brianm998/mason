@@ -109,15 +109,17 @@ fn gather(
 ) -> Gathered {
     let mut out = Gathered::default();
     for (pid, project) in d.projects() {
-        // A fixed-time schedule for the same train must never bypass its named run, nor a
-        // drained one bypass either.
+        // A fixed-time schedule for the same train must never bypass its named run.
         let mut specs = all_specs(project);
+        // Nor a drained one bypass either: the stable sort below keeps the timed ones first.
         specs.sort_by_key(|spec| {
-            let s = spec.release.as_ref().map(|r| &r.settings);
-            (
-                s.is_none_or(|s| s.after_run.is_none()),
-                !s.is_some_and(others::is_timed),
-            )
+            let release = spec.release.as_ref();
+            !release.is_some_and(|r| others::is_timed(&r.settings))
+        });
+        specs.sort_by_key(|spec| {
+            spec.release
+                .as_ref()
+                .is_none_or(|r| r.settings.after_run.is_none())
         });
         let mut seen = std::collections::BTreeSet::new();
         for spec in specs {

@@ -342,7 +342,8 @@ pub fn look_at(
         v => v,
     };
     let train = rel.train.as_deref();
-    match crate::release_night::others::drain_hold(d, project, train, &f, verdict) {
+    let verdict = crate::release_night::others::drain_hold(d, project, train, &f, verdict);
+    match verdict {
         Verdict::Build(t) => {
             if t == Trigger::AfterRun {
                 line(outlook(&rel.settings, &f).unwrap_or_default());
