@@ -13,6 +13,9 @@ the failing log, lifts the post-land hold and cancels the "Fix or revert" task i
 Every other case files "Fix or revert" as before. A fix task for a known red, and a revert, are
 never reverted.
 
+Which landing is reverted, batches of several tasks, direct pushes and what is never reverted
+were changed by decision 4205.
+
 ## Why
 
 Pipelines that test after landing back the culprit out (Mozilla sheriffs, Google's automatic

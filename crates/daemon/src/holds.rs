@@ -10,7 +10,9 @@
 //! provider gave, or, when there is none we can read, by a probe: one session
 //! at a time, tried again on a backoff that doubles from `hold_retry` up to 30
 //! minutes. Reset texts that name a zone we cannot resolve count as no reset
-//! (decision 0049).
+//! (decision 0049). Once that probe is due and nobody runs it, the proxy may send a
+//! task to the account again, and that task claims the probe; a `limit` hold also
+//! lifts when the reset in the last usage snapshot passes (decision 4261).
 //!
 //! Kinds: `limit` (a usage limit), `outage` (the provider is down), `credentials`
 //! (the agent cannot authenticate; probed like an outage, raises the `credentials`
@@ -169,6 +171,8 @@ pub fn describe(h: &AccountHold, now_ms: u64) -> String {
 /// [`describe`], told which task (if any) is running the account's probe now.
 pub fn describe_with(h: &AccountHold, now_ms: u64, probe_owner: Option<u64>) -> String {
     let now = now_ms / 1000;
+    // Its check is due and nobody runs it: no time left to name.
+    let due = now_ms >= h.probe_ms && probe_owner.is_none();
     let why = if h.why.is_empty() {
         label_of(&h.kind)
     } else {
@@ -197,11 +201,24 @@ pub fn describe_with(h: &AccountHold, now_ms: u64, probe_owner: Option<u64>) -> 
                         h.account
                     ),
                     None => format!(
-                        "{why}; logging in (`claude /login`) does not lift it: the hold lifts at the next successful check (in {}), or `mason account release {}` now",
-                        words::span(next),
+                        "{why}; logging in (`claude /login`) does not lift it: the hold lifts at the next successful check ({}), or `mason account release {}` now",
+                        if due {
+                            "the next session will try it".to_string()
+                        } else {
+                            format!("in {}", words::span(next))
+                        },
                         h.account
                     ),
                 }
+            } else if let Some(t) = probe_owner {
+                format!("{why}, checking now with task #{t}")
+            } else if due {
+                let unknown = if h.kind == "outage" {
+                    ""
+                } else {
+                    ", reset time unknown"
+                };
+                format!("{why}{unknown}, the next session will try it")
             } else if h.kind == "outage" {
                 format!("{why}, trying again in {}", words::span(next))
             } else {
@@ -583,6 +600,89 @@ pub fn in_force(h: &AccountHold, now_ms: u64) -> bool {
     h.until_ms.is_none_or(|u| u > now_ms)
 }
 
+/// Is the hold's check due at `now_ms`: it has no end time, it is not the owner's to lift and
+/// the backoff has passed?
+fn check_due(h: &AccountHold, now_ms: u64) -> bool {
+    h.until_ms.is_none() && !matches!(h.kind.as_str(), "manual" | "budget") && now_ms >= h.probe_ms
+}
+
+/// Is the account waiting for a session to check it: its check is due and `probing` (the task
+/// running the probe) is nobody?
+pub fn awaiting_check(h: &AccountHold, now_ms: u64, probing: Option<u64>) -> bool {
+    check_due(h, now_ms) && probing.is_none()
+}
+
+/// Does the hold keep the account out of the proxy's choice at `now_ms`? As [`in_force`],
+/// except that an account waiting for its check is offered: otherwise, once every task has
+/// moved elsewhere, nobody would check it and it would stay held for good.
+pub fn kept_from_routing(h: &AccountHold, now_ms: u64, probing: Option<u64>) -> bool {
+    in_force(h, now_ms) && !awaiting_check(h, now_ms, probing)
+}
+
+/// `task` is being sent to `account` (admitted or moved there): if the account's check is due,
+/// claim it now, so no other task is sent to the unverified account. `false` when another task
+/// holds the probe.
+pub fn claim_check(d: &Daemon, account: &str, task: u64, now: u64) -> bool {
+    match hold_of(d, account) {
+        Some(h) if check_due(&h, now) => d.probes.claim(account, task),
+        _ => true,
+    }
+}
+
+/// Give back a claim made for a task that is not going to the account after all.
+pub fn unclaim(d: &Daemon, account: &str, task: u64) {
+    d.probes.release(account, task);
+}
+
+/// The reset (ms) the snapshot names for its fullest window of a day or less.
+fn short_window_reset_ms(s: &UsageSnapshot) -> Option<u64> {
+    s.windows
+        .iter()
+        .filter(|w| w.length_secs.is_some_and(|l| l <= 86_400))
+        .filter_map(|w| Some((w.utilization?, w.resets_at?)))
+        .max_by(|a, b| a.0.total_cmp(&b.0).then(a.1.cmp(&b.1)))
+        .map(|(_, r)| r.saturating_mul(1000))
+}
+
+/// Clear a `limit` hold with no reset time when the last stored usage snapshot names a reset
+/// that has passed since the hold began. Asks the provider nothing.
+fn lift_at_window_reset(d: &Daemon, h: &AccountHold, now: u64) -> bool {
+    if h.kind != "limit" || h.until_ms.is_some() {
+        return false;
+    }
+    let reset = d
+        .store
+        .usage_latest()
+        .unwrap_or_default()
+        .into_iter()
+        .find(|(a, _, _)| *a == h.account)
+        .and_then(|(_, _, j)| serde_json::from_str(&j).ok())
+        .and_then(|v| crate::usage::snapshot_from_json(&v))
+        .and_then(|s| short_window_reset_ms(&s));
+    let passed = reset.is_some_and(|r| r > h.since_ms && r <= now);
+    if !passed || !d.store.clear_account_hold(&h.account).unwrap_or(false) {
+        return false;
+    }
+    d.probes.clear(&h.account);
+    changed(d);
+    true
+}
+
+/// Lift every hold whose window reset has passed, and name the accounts that wait for a
+/// session to check them. `true` first: a hold was lifted.
+pub fn due_accounts(d: &Daemon, now: u64) -> (bool, Vec<String>) {
+    let mut lifted = false;
+    let mut waiting = vec![];
+    for h in d.store.account_holds().unwrap_or_default() {
+        if lift_at_window_reset(d, &h, now) {
+            lifted = true;
+        } else if awaiting_check(&h, now, d.probes.owner(&h.account)) {
+            waiting.push(h.account);
+        }
+    }
+    (lifted, waiting)
+}
+
 /// May `task` start a session on `account`? Claims the probe when it is due.
 pub fn gate(d: &Daemon, account: &str, task: u64) -> Gate {
     if let Some(g) = local_model_gate(d, account) {
@@ -608,7 +708,10 @@ pub fn gate_at(d: &Daemon, account: &str, task: u64, now: u64) -> Gate {
         }
         None => {}
     }
-    if matches!(h.kind.as_str(), "manual" | "budget") || now < h.probe_ms {
+    if lift_at_window_reset(d, &h, now) {
+        return Gate::Open;
+    }
+    if !check_due(&h, now) {
         return Gate::Wait(waiting_text(&h, now, d.probes.owner(account)));
     }
     if d.probes.claim(account, task) {
@@ -1167,6 +1270,39 @@ mod tests {
         assert!(in_force(&h, 999), "reset not yet due");
         assert!(!in_force(&h, 1_000), "reset due now");
         assert!(!in_force(&h, 5_000), "reset passed");
+    }
+
+    fn unknown(kind: &str) -> AccountHold {
+        AccountHold {
+            kind: kind.into(),
+            why: "usage limit".into(),
+            ..creds()
+        }
+    }
+
+    #[test]
+    fn a_hold_with_no_reset_leaves_routing_once_its_check_is_due_and_unclaimed() {
+        for kind in ["limit", "outage", "credentials", "overage"] {
+            let h = unknown(kind);
+            assert!(kept_from_routing(&h, 119_999, None), "{kind}: not due");
+            assert!(!kept_from_routing(&h, 120_000, None), "{kind}: due");
+            assert!(kept_from_routing(&h, 120_000, Some(7)), "{kind}: probing");
+            assert!(in_force(&h, 120_000), "{kind}: side sessions still wait");
+        }
+        for kind in ["manual", "budget"] {
+            assert!(kept_from_routing(&unknown(kind), u64::MAX, None), "{kind}");
+        }
+    }
+
+    #[test]
+    fn a_due_check_nobody_runs_says_the_next_session_will_try_it() {
+        for kind in ["limit", "outage", "credentials"] {
+            let t = describe_with(&unknown(kind), 130_000, None);
+            assert!(t.contains("the next session will try it"), "{t}");
+            assert!(!t.contains(" in 0"), "{t}");
+        }
+        let t = describe_with(&unknown("limit"), 130_000, Some(9));
+        assert!(t.contains("checking now with task #9"), "{t}");
     }
 
     fn creds() -> AccountHold {

@@ -1414,6 +1414,11 @@ fn wait_open_with(c: &Ctx, movable: bool, pause_moves: bool) -> Result<(), ()> {
         }
     }
     if began {
+        // The account opened before a requested move was taken up: its check is not this
+        // task's to make.
+        if let Some(to) = c.d.provider_waits.moving(c.task.0) {
+            crate::holds::unclaim(&c.d, &to, c.task.0);
+        }
         c.d.provider_waits.end(c.task.0);
     }
     if announced {
@@ -8485,12 +8490,19 @@ fn run_session(c: &Ctx, input: &SessionInput, dir: &Path) -> Option<Session> {
             watch: checks.slots.watch.clone(),
             tree: Arc::new(move || crate::hostedcheck::tree_key(&wt)),
         };
+        let time: Arc<dyn crate::longwait::Time> = Arc::new(crate::longwait::RealTime::default());
+        let facts = crate::longwait::facts(c.run.0);
+        // Before any reattach, so that a restarted daemon knows when the last turn was.
+        facts.keep_in(
+            dir.join(format!("cache-turn-r{}.json", c.run.0)),
+            time.clone(),
+        );
         let boxed: Box<dyn CheckHandler> = Box::new(crate::longwait::LongWait::new(
             checks.clone(),
             Arc::new(SlotHandle(checks)),
-            crate::longwait::facts(c.run.0),
+            facts,
             crate::longwait::Policy::default(),
-            Arc::new(crate::longwait::RealTime::default()),
+            time,
             Some(early),
         ));
         (gate, boxed)
