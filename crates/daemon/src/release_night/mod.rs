@@ -10,8 +10,8 @@
 
 mod busy;
 mod busy_nights;
-pub mod failures;
 pub(crate) mod commit;
+pub mod failures;
 mod free;
 mod needs;
 pub mod record;
