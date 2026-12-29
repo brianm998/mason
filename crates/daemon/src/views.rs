@@ -1037,6 +1037,9 @@ impl<'a> Ctx<'a> {
     /// owner, or held only by `--after` blockers): one call, so the words and the kind agree.
     pub(crate) fn why_waiting_kind(&self, t: &Task) -> (String, Option<TaskId>, &'static str) {
         let plain = |s: String, k: &'static str| (s, None, k);
+        if let Some((_, text)) = crate::deferred::card_wait(self.d, t) {
+            return plain(text, "other");
+        }
         let red = || self.red_wait(t).map(|i| i.sentence);
         let (view, waits) = (&self.wait_view, &self.waits);
         if let Some((line, kind)) = step_wait_words(self.d, t.id, view, waits, red, self.now) {
