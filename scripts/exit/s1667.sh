@@ -28,7 +28,6 @@ for t in \
 done
 cargo build -q --features mason-daemon/test-config -p mason-daemon --bin masond
 root=$(mktemp -d /tmp/mason-s1667.XXXXXX)
-e2e_env "$root"
 trap 'rm -rf "$root"' EXIT
 target/debug/masond exitcov-request --data-dir "$root" | grep -q 'asked for an exit-script coverage map' || { echo "FAILED: no request was made" >&2; exit 1; }
 [ -s "$root/exitcov/request" ] || { echo "FAILED: the request file is missing" >&2; exit 1; }

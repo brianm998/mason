@@ -7,7 +7,6 @@ set -euo pipefail
 . "$(dirname "${BASH_SOURCE[0]}")/../lib/e2e.sh"
 cd "$(git rev-parse --show-toplevel)"
 root=$(mktemp -d /tmp/mason-s162.XXXXXX); daemon=""
-e2e_env "$root"
 cleanup() { [ -n "$daemon" ] && kill -9 "$daemon" 2>/dev/null || true; rm -rf "$root"; }
 trap cleanup EXIT
 cargo build -q --features mason-daemon/test-config --workspace --bins
@@ -62,7 +61,8 @@ test = "true"
 claude_bin = "$bin/fake-claude"
 TOML
 write_def "" one
-"$bin/masond" --data-dir "$root/d" --config-dir "$root/c" --port 0 --heartbeat-ms 100 --sweep-ms 3600000 --owner "$owner" 2>>"$root/masond.log" &
+port=$(python3 -c 'import socket; s=socket.socket(); s.bind(("127.0.0.1",0)); print(s.getsockname()[1])')
+"$bin/masond" --data-dir "$root/d" --config-dir "$root/c" --port "$port" --heartbeat-ms 100 --sweep-ms 3600000 --owner "$owner" 2>>"$root/masond.log" &
 daemon=$!
 daemon_wait "$daemon" "$root/masond.log" m status || exit 1
 

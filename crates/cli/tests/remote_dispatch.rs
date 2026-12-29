@@ -3,16 +3,15 @@
 //! `mason remote` routes `setup` to the workflow writer and the rest to the daemon, and no
 //! `remote` or `provider` subcommand of the daemon is refused before it gets there.
 
-#[path = "../../daemon/tests/support/clean.rs"]
-mod clean;
+use std::process::Command;
 
 fn run(args: &[&str]) -> (bool, String) {
-    let root = clean::root();
-    let dir = root.path();
-    let o = clean::command(dir, env!("CARGO_BIN_EXE_mason"))
+    let dir = std::env::temp_dir().join(format!("mason-remote-dispatch-{}", std::process::id()));
+    std::fs::create_dir_all(&dir).unwrap();
+    let o = Command::new(env!("CARGO_BIN_EXE_mason"))
         .args(args)
-        .env("MASON_CONFIG_DIR", dir)
-        .env("MASON_DATA_DIR", dir)
+        .env("MASON_CONFIG_DIR", &dir)
+        .env("MASON_DATA_DIR", &dir)
         .output()
         .unwrap();
     let text = format!(
