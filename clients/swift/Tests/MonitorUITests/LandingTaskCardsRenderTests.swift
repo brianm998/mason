@@ -124,4 +124,24 @@ final class LandingTaskCardsRenderTests: XCTestCase {
             }
         }
     }
+
+    /// Task #4279: a conflict label and the difficult chip are cut after three lines.
+    func testALongConflictLabelIsAtMostThreeLines() throws {
+        func height(evidence: String = "", difficult: String = "") throws -> Int {
+            var i = item(1)
+            i.difficult = difficult
+            if !evidence.isEmpty {
+                var c = Mason_V1_ConflictInfo(); c.with = "#9"; c.kind = "semantic"; c.evidence = evidence
+                i.conflicts = [c]
+            }
+            return try XCTUnwrap(render(ConflictBadges(item: i).frame(width: 200))).pixelsHigh
+        }
+        let long = Array(repeating: "crates/daemon/src/conflict_view.rs:91 breaks literals", count: 13).joined(separator: "; ")
+        let one = try height(evidence: "a.rs"), three = try height(evidence: "a.rs\nb.rs\nc.rs")
+        XCTAssertLessThan(one, three)
+        XCTAssertEqual(try height(evidence: long), three)
+        // The chip starts with "difficult: ", so its three lines are as tall as the badge's.
+        XCTAssertEqual(try height(difficult: long), try height(difficult: "a\nb\nc"))
+        XCTAssertLessThan(try height(difficult: "a"), try height(difficult: long))
+    }
 }
