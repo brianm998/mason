@@ -75,6 +75,7 @@ mod prompts;
 mod provider_bench;
 mod provider_cmd;
 mod provider_test;
+mod push;
 mod release;
 mod remote;
 mod remove;
@@ -141,6 +142,12 @@ mason: command-line client for the MASON pipeline
   mason task submit <branch> --project P [--title T] [--body-file F] [--review|--no-review]
                                       hand a pushed, finished branch to the pipeline: it starts at the test
                                       step, is reviewed and lands like any task (--no-review: owner only)
+  mason push [--project P] [--override REASON]
+                                      push this worktree's commits to the base only after the lint tier,
+                                      the build and the selected tests are green on them (--override: lint
+                                      and the build only, recorded, and the tip tested at once)
+  mason push --install-hook [--project P]
+                                      a pre-push hook that refuses a plain push to the base
   mason task approve-protected <id> [--off]   owner only: approve the task's protected file changes in
                                       advance (holds = owner), or stop doing so
   mason express on [--project P] [--hours H] --reason R | off | status
@@ -1144,6 +1151,10 @@ fn main() {
             resources::run(&d, uses, label, &command, outside.as_ref(), origin)
                 .unwrap_or_else(|e| die(&e)),
         );
+    }
+    if cmd == "push" {
+        act_as_owner();
+        exit(push::run(&d, &std::mem::take(&mut a.rest)).unwrap_or_else(|e| die(&e)));
     }
     if cmd == "hold" {
         let mut uses = resources::parse_needs(
@@ -4339,6 +4350,9 @@ fn main() {
                 if let Some(l) = p["express"].as_str() {
                     println!("  {l}");
                 }
+                if let Some(l) = p["unproven"].as_str() {
+                    println!("  {l}");
+                }
                 for l in develop_red_lines(p, verbose) {
                     println!("  {l}");
                 }
@@ -6876,6 +6890,7 @@ fn print_report(r: &serde_json::Value) {
             );
         }
     }
+    print_prompt_cache(&r["prompt_cache"]);
     let ledger = r["ledger_runs"].as_array().cloned().unwrap_or_default();
     if !ledger.is_empty() {
         println!("known-red re-runs after landings (wall time; floor is the test-wait floor they ran under):");
@@ -6909,6 +6924,49 @@ fn print_report(r: &serde_json::Value) {
                 }
             );
         }
+    }
+}
+
+/// How well each provider's prompt cache did, by project (#4588). A figure a provider does
+/// not report says so.
+fn print_prompt_cache(v: &serde_json::Value) {
+    let Some(rows) = v.as_array().filter(|r| !r.is_empty()) else {
+        return;
+    };
+    println!("Prompt cache:");
+    for r in rows {
+        let or_not = |v: &serde_json::Value, unit: &str| {
+            if v.is_null() {
+                "not reported".to_string()
+            } else {
+                format!("{v}{unit}")
+            }
+        };
+        let resumes = &r["resumes"];
+        let resumes = if resumes.is_null() {
+            "not reported".to_string()
+        } else {
+            format!(
+                "{} warm, {} cold ({} tokens rewritten), {} continued fresh",
+                resumes["warm"], resumes["cold"], resumes["cold_rewritten"], resumes["fresh"]
+            )
+        };
+        let first = &r["first_turn"];
+        let first = if first.is_null() {
+            "not reported".to_string()
+        } else {
+            format!(
+                "{} tokens on average ({} sessions)",
+                first["avg_written"], first["sessions"]
+            )
+        };
+        println!(
+            "  {} {}: read from cache {}; written {}; resumes {resumes}; first turn wrote {first}",
+            r["provider"].as_str().unwrap_or("?"),
+            r["project"].as_str().unwrap_or("?"),
+            or_not(&r["read_share_percent"], "% of input"),
+            or_not(&r["tokens_written"], " tokens"),
+        );
     }
 }
 

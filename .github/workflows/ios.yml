@@ -4,17 +4,11 @@ name: iOS
 # Builds the universal iOS app for the simulator, unsigned, when the Swift client changes.
 # A workflow of its own so the path filter is possible (ci.yml must run on every change);
 # macOS runners are scarce, so nothing else triggers it and a newer push cancels the older run.
+# Nothing runs it on a push: the nightly run on masond's Mac (suite `ios-macos`, decision 2670)
+# checks develop. Run it by hand for a clean-runner check.
 on:
+  workflow_dispatch:
   pull_request:
-    paths:
-      - "clients/swift/**"
-      - ".github/workflows/ios.yml"
-      - ".github/actions/ios-setup/**"
-  # The Release build runs nightly and on release paths (decision 2670).
-  schedule:
-    - cron: "17 3 * * *"
-  push:
-    branches: [develop]
     paths:
       - "clients/swift/**"
       - ".github/workflows/ios.yml"
@@ -42,16 +36,14 @@ jobs:
         env:
           EVENT: ${{ github.event_name }}
           BASE: ${{ github.event.pull_request.base.sha }}
-          BEFORE: ${{ github.event.before }}
         run: |
           set -euo pipefail
           from=""
           [ "$EVENT" = pull_request ] && from="$BASE"
-          [ "$EVENT" = push ] && from="$BEFORE"
           if [ -n "$from" ] && git cat-file -e "$from^{commit}" 2>/dev/null; then
             echo "release=$(git diff --name-only "$from" HEAD | bash scripts/ios-release-paths.sh)" >> "$GITHUB_OUTPUT"
           else
-            # No usable base (a new branch, a schedule): build it.
+            # No usable base (a run by hand): build it.
             echo "release=true" >> "$GITHUB_OUTPUT"
           fi
       - uses: ./.github/actions/ios-setup
@@ -64,7 +56,7 @@ jobs:
         working-directory: clients/swift
       # A Release (-O, whole-module) build, unsigned: a Release-only compiler crash must show here,
       # not at the TestFlight archive.
-      # Nightly (develop only) and when a release path changed (decision 2670).
-      - if: github.event_name == 'schedule' || steps.paths.outputs.release == 'true'
+      # Only when a release path changed; the nightly one runs on masond's Mac (decision 2670).
+      - if: steps.paths.outputs.release == 'true'
         run: make ios-release
         working-directory: clients/swift

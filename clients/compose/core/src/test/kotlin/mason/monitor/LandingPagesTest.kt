@@ -1,13 +1,7 @@
 // SPDX-License-Identifier: GPL-3.0-or-later
 package mason.monitor
 
-import mason.v1.BatchDetail
-import mason.v1.BatchHistory
-import mason.v1.BatchHistoryLine
-import mason.v1.BatchLine
-import mason.v1.DebtLine
-import mason.v1.DebtList
-import mason.v1.SplitNode
+import mason.v1.*
 import kotlin.test.Test
 import kotlin.test.assertEquals
 import kotlin.test.assertFalse
@@ -92,8 +86,8 @@ class LandingPagesTest {
         )
         val t = LandingPages.splitTree(s)
         assertEquals(listOf(0, 1, 1, 2), t.map { it.depth })
-        assertEquals("Round 0: #1 #2 #3 #4 — red (lint)", t[0].text)
-        assertEquals("Round 1: #1 #2 — green", t[1].text)
+        assertEquals("Round 0: #1 #2 #3 #4, red: lint", t[0].text)
+        assertEquals("Round 1 (half): #1 #2, green", t[1].text)
         // Self parent, out-of-range parent and a loop all become top nodes.
         val bad = LandingPages.splitTree(listOf(
             SplitNode(tasks = listOf(1L), parent = 0), SplitNode(tasks = listOf(2L), parent = 9),
@@ -124,5 +118,94 @@ class LandingPagesTest {
         assertEquals("Queued: 2 ahead.", LandingPages.payNotice("""{"queued":true,"ahead":2,"detail":"queued: 2 ahead of it"}"""))
         assertEquals("Paid.", LandingPages.payNotice("""{"paid":true}"""))
         assertEquals("Not paid:", LandingPages.payNotice("""{"paid":false}"""))
+    }
+
+    /** A running batch with something for every section of the page (#4285, the Swift fixture). */
+    private fun fullBatch() = BatchDetail(
+        found = true,
+        batch = BatchLine(
+            id = 9, project = "mason", running = true, phase = "verifying", state_text = "running suites",
+            card_text = "Red in tests, finding the cause", card_progress = 0.4, severity = "stuck", severity_reason = "no runner",
+            eta_text = "lands ~07:25 if green", tasks = listOf(1L, 2L, 3L), landed = listOf(1L), parked = listOf(2L),
+            split_round = 2, verify_round = 2, round_limit = 4, last_progress_ms = 120_000, rank_text = "running 1st of 2",
+            priority = "high", lane = "clients", plan_note = "picked without conflicts",
+            suites = listOf(BatchSuiteProgress(name = "cargo", place = "GitHub", done = 5, total = 9)),
+            kept_apart = listOf(KeptApart(task = 7, text = "#7: predicted conflict with #1")),
+        ),
+        waiting_on = "a runner", waiting_ms = 240_000,
+        members = (1..3).map { BatchMemberDetail(task = it.toLong(), title = "Title $it", standing = "standing $it") },
+        red_tests = listOf(RedTest(suite = "cargo", name = "a::b")),
+        fix_live = FixLive(kind = "repair session", elapsed_ms = 180_000, turns = 12, last_tool = "editing crates/core/src/access.rs"),
+        fix_results = listOf(FixResult(round = 1, attempt = 1, outcome = "still red", files = listOf("a.rs", "b.rs"), summary = "Tried a fix.")),
+        rungs = listOf(RungDetail(round = 1, name = "bisect", members = listOf(1L, 2L), verdict = "red")),
+        steps = listOf(BatchStep(id = "forming", name = "forming", state = "done", entered_ms = 1000, left_ms = 2000)),
+        suite_runs = listOf(BatchSuiteRun(suite = "cargo", scope = "whole")),
+        splits = listOf(SplitNode(round = 1, tasks = listOf(1L, 2L), red = true, parent = -1)),
+        resolver_runs = listOf(ResolverRunDetail(task = 3, files = listOf("landing.rs"), outcome = "resolved", ms = 180_000)),
+        note = "a note", base_tip = "a".repeat(40), head = "b".repeat(40),
+    )
+
+    @Test
+    fun batchPageSectionsAreInOrderAndEmptyOnesAreLeftOut() {
+        val d = fullBatch()
+        assertEquals(LandingPages.BatchSection.entries.toList(), LandingPages.batchSections(d))
+        val bare = BatchDetail(batch = BatchLine(id = 4, phase = "landed"))
+        assertEquals(listOf(LandingPages.BatchSection.Header), LandingPages.batchSections(bare))
+        val done = d.copy(batch = d.batch!!.copy(running = false))
+        assertFalse(LandingPages.BatchSection.Steps in LandingPages.batchSections(done))
+        assertFalse(LandingPages.BatchSection.Happening in LandingPages.batchSections(done))
+
+        assertTrue(LandingPages.isWideBatchPage(800.0))
+        assertFalse(LandingPages.isWideBatchPage(799.0))
+        assertFalse(LandingPages.isWideBatchPage(1200.0, compact = true))
+        val wide = LandingPages.batchColumns(LandingPages.batchSections(d), wide = true)
+        assertEquals(listOf("Happening", "Tasks", "RedTests", "Repairs"), wide.left.map { it.name })
+        assertEquals(listOf("StepTimes", "SuiteRuns", "Split", "Why", "Links"), wide.right.map { it.name })
+        val narrow = LandingPages.batchColumns(LandingPages.batchSections(d), wide = false)
+        assertEquals(wide.left + wide.right, narrow.left)
+        assertTrue(narrow.right.isEmpty())
+
+        val header = LandingPages.batchHeader(d)
+        assertEquals("Batch #9 · mason · 3 tasks", header.title)
+        assertEquals("Red in tests, finding the cause", header.text)
+        assertEquals(0.4, header.progress)
+        assertEquals("stuck: no runner", header.reason)
+        // An older daemon's batch: its state in words and no bar.
+        val old = LandingPages.batchHeader(BatchDetail(batch = BatchLine(id = 9, state_text = "running suites", severity = "ok", severity_reason = "fine")))
+        assertEquals("running suites", old.text)
+        assertNull(old.progress)
+        assertEquals("", old.reason)
+
+        assertEquals(listOf("Waiting for a runner for 4 min", "Round 2 of at most 4", "Nothing reported for 2 min"), LandingPages.happeningLines(d))
+        assertEquals("cargo on GitHub · 5 of 9 tests", LandingPages.suiteText(d.batch!!.suites[0]))
+
+        // Split: grouped, and a task in the landing view keeps its item.
+        val mine = TaskLanding(task = 3, batch = 9, status = "in_batch", title = "From the view")
+        val groups = LandingPages.batchTasks(d, listOf(mine))
+        assertEquals(listOf("Landed", "Parked", "Still verifying (round 2)"), groups.map { it.label })
+        assertEquals("From the view", groups[2].items[0].title)
+        assertEquals("standing 3", groups[2].items[0].standing)
+        assertEquals("Title 1", groups[0].items[0].title)
+        // A finished batch: number, title and standing.
+        val over = LandingPages.batchTasks(done, emptyList())
+        assertEquals("Not landed", over.last().label)
+        val card = over[0].items[0]
+        assertEquals("standing 1", LandingCards.extras(card))
+        val content = LandingCards.taskContent(card)
+        assertEquals(listOf("#1", "Title 1", "done"), listOf(content.key, content.title, content.status))
+    }
+
+    @Test
+    fun repairsAndResolverRunsAreShownInWords() {
+        val d = fullBatch()
+        assertEquals(listOf("Repair session running for 3 min, 12 turns", "Now editing crates/core/src/access.rs"), LandingPages.liveRepairLines(d.fix_live!!))
+        assertEquals(listOf("Repair, round 1, attempt 1: still red", "Files: a.rs, b.rs", "Tried a fix."), LandingPages.repairLines(d.fix_results[0]))
+        assertEquals("Round 1, bisect (#1 #2): red", LandingPages.rungText(d.rungs[0]))
+        assertEquals("Round 2, check of the base: no verdict yet", LandingPages.rungText(RungDetail(round = 2, name = "fix-base")))
+        assertEquals("Conflict resolver on #3: resolved, landing.rs, 3 min", LandingPages.resolverText(d.resolver_runs[0]))
+        assertEquals(
+            LandingPages.WhyBadges(listOf("high", "client-only"), "running 1st of 2", listOf("keeps out: #7: predicted conflict with #1")),
+            LandingPages.whyBadges(d.batch!!),
+        )
     }
 }

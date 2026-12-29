@@ -49,6 +49,9 @@ fn checks(state: &Path, red_at_base: bool) -> String {
     format!(
         r#"#!/bin/sh
 state="{state}"
+if [ -n "$MASON_RUN_ALONE" ] && [ -f "$state/alone-red" ]; then
+  echo "1..1"; echo "not ok 1 - known_red"; exit 1
+fi
 if [ "$(git rev-parse HEAD)" = "$(git rev-parse origin/main)" ]; then
   echo base >> "$state/runs"
   if [ {red_at_base} = 1 ] && [ "$(grep -c '^base$' "$state/runs")" -gt 1 ]; then
@@ -100,6 +103,11 @@ fn fx_with(red_at_base: bool, ladder: &str) -> Fx {
 }
 
 impl Fx {
+    /// From now on `known_red` fails when run alone too (#4448).
+    pub(crate) fn fail_alone(&self) {
+        std::fs::write(self.state.path().join("alone-red"), "").unwrap();
+    }
+
     pub(crate) fn runs(&self) -> Vec<String> {
         let path: PathBuf = self.state.path().join("runs");
         std::fs::read_to_string(path)

@@ -324,6 +324,69 @@ public nonisolated enum Mason_V1_ProgressSource: SwiftProtobuf.Enum, Swift.CaseI
 
 }
 
+/// Where a project's CI setup stands (#4595).
+public nonisolated enum Mason_V1_CiSetup: SwiftProtobuf.Enum, Swift.CaseIterable {
+  public typealias RawValue = Int
+
+  /// An older daemon: clients offer nothing.
+  case unspecified // = 0
+
+  /// No `[ci]`, and the project's remote is on GitHub.
+  case none // = 1
+
+  /// A `ci-setup` session is open.
+  case settingUp // = 2
+
+  /// `[ci]` of kind `github-actions`, but `[watch.ci]` is off.
+  case watchOff // = 3
+
+  /// `[ci]` is in place (of another kind, or watched).
+  case configured // = 4
+
+  /// No `[ci]` and no GitHub remote: the card can only read GitHub Actions.
+  case unavailable // = 5
+  case UNRECOGNIZED(Int)
+
+  public init() {
+    self = .unspecified
+  }
+
+  public init?(rawValue: Int) {
+    switch rawValue {
+    case 0: self = .unspecified
+    case 1: self = .none
+    case 2: self = .settingUp
+    case 3: self = .watchOff
+    case 4: self = .configured
+    case 5: self = .unavailable
+    default: self = .UNRECOGNIZED(rawValue)
+    }
+  }
+
+  public var rawValue: Int {
+    switch self {
+    case .unspecified: return 0
+    case .none: return 1
+    case .settingUp: return 2
+    case .watchOff: return 3
+    case .configured: return 4
+    case .unavailable: return 5
+    case .UNRECOGNIZED(let i): return i
+    }
+  }
+
+  // The compiler won't synthesize support with the UNRECOGNIZED case.
+  public static let allCases: [Mason_V1_CiSetup] = [
+    .unspecified,
+    .none,
+    .settingUp,
+    .watchOff,
+    .configured,
+    .unavailable,
+  ]
+
+}
+
 public nonisolated enum Mason_V1_SetupState: SwiftProtobuf.Enum, Swift.CaseIterable {
   public typealias RawValue = Int
   case setupUnspecified // = 0
@@ -852,6 +915,15 @@ public nonisolated struct Mason_V1_Command: Sendable {
     set {body = .setProviderLabel(newValue)}
   }
 
+  /// Set up CI for a project (#4595). Owner only.
+  public var ciSetup: Mason_V1_CiSetupCommand {
+    get {
+      if case .ciSetup(let v)? = body {return v}
+      return Mason_V1_CiSetupCommand()
+    }
+    set {body = .ciSetup(newValue)}
+  }
+
   /// Who is acting and, optionally, why (recorded with overrides).
   public var actor: String = String()
 
@@ -917,6 +989,8 @@ public nonisolated struct Mason_V1_Command: Sendable {
     case setTierModel(Mason_V1_SetTierModel)
     /// Rename an LLM account's shown label (empty clears it). Owner only.
     case setProviderLabel(Mason_V1_SetProviderLabel)
+    /// Set up CI for a project (#4595). Owner only.
+    case ciSetup(Mason_V1_CiSetupCommand)
 
   }
 
@@ -957,6 +1031,22 @@ public nonisolated struct Mason_V1_ReleaseCommand: Sendable {
   public var answer: String = String()
 
   public var planAction: String = String()
+
+  public var unknownFields = SwiftProtobuf.UnknownStorage()
+
+  public init() {}
+}
+
+/// `action` is `start` (open a CI setup session) or `open` (show the open one). `project` is the
+/// project's name. A refusal's reason is the answer's error.
+public nonisolated struct Mason_V1_CiSetupCommand: Sendable {
+  // SwiftProtobuf.Message conformance is added in an extension below. See the
+  // `Message` and `Message+*Additions` files in the SwiftProtobuf library for
+  // methods supported on all messages.
+
+  public var action: String = String()
+
+  public var project: String = String()
 
   public var unknownFields = SwiftProtobuf.UnknownStorage()
 
@@ -6520,6 +6610,12 @@ public nonisolated struct Mason_V1_CiStatus: Sendable {
   /// The full run's line, when the daemon words it (a `settled` one); empty: the client does.
   public var fullLine: String = String()
 
+  public var setup: Mason_V1_CiSetup = .unspecified
+
+  /// The base branch already has a workflow that runs on its pushes or on pull requests (a
+  /// release-only one does not count).
+  public var hasWorkflow_p: Bool = false
+
   public var unknownFields = SwiftProtobuf.UnknownStorage()
 
   public init() {}
@@ -9641,6 +9737,10 @@ nonisolated extension Mason_V1_ProgressSource: SwiftProtobuf._ProtoNameProviding
   public static let _protobuf_nameMap = SwiftProtobuf._NameMap(bytecode: "\0\u{2}\0SOURCE_NONE\0\u{1}SOURCE_REPORTED\0\u{1}SOURCE_COUNTED\0\u{1}SOURCE_HISTORY\0\u{1}SOURCE_EXPECTED\0\u{1}SOURCE_MINIMUM\0")
 }
 
+nonisolated extension Mason_V1_CiSetup: SwiftProtobuf._ProtoNameProviding {
+  public static let _protobuf_nameMap = SwiftProtobuf._NameMap(bytecode: "\0\u{2}\0CI_SETUP_UNSPECIFIED\0\u{1}CI_SETUP_NONE\0\u{1}CI_SETUP_SETTING_UP\0\u{1}CI_SETUP_WATCH_OFF\0\u{1}CI_SETUP_CONFIGURED\0\u{1}CI_SETUP_UNAVAILABLE\0")
+}
+
 nonisolated extension Mason_V1_SetupState: SwiftProtobuf._ProtoNameProviding {
   public static let _protobuf_nameMap = SwiftProtobuf._NameMap(bytecode: "\0\u{2}\0SETUP_UNSPECIFIED\0\u{1}SETUP_NONE\0\u{1}SETUP_SETTING_UP\0\u{1}SETUP_CONFIGURED\0")
 }
@@ -9973,7 +10073,7 @@ nonisolated extension Mason_V1_Ping: SwiftProtobuf.Message, SwiftProtobuf._Messa
 
 nonisolated extension Mason_V1_Command: SwiftProtobuf.Message, SwiftProtobuf._MessageImplementationBase, SwiftProtobuf._ProtoNameProviding {
   public static let protoMessageName: String = _protobuf_package + ".Command"
-  public static let _protobuf_nameMap = SwiftProtobuf._NameMap(bytecode: "\0\u{1}id\0\u{3}add_task\0\u{1}cancel\0\u{1}retry\0\u{1}approve\0\u{1}reject\0\u{3}explore_anyway\0\u{1}answer\0\u{1}skip\0\u{3}land_now\0\u{1}force\0\u{1}pause\0\u{1}resume\0\u{3}set_limit\0\u{3}approve_hold\0\u{1}unblock\0\u{1}block\0\u{1}revive\0\u{3}set_gate\0\u{1}defer\0\u{1}undefer\0\u{3}land_now_batch\0\u{3}set_placement\0\u{1}diagnose\0\u{3}pay_debt\0\u{3}waive_debt\0\u{3}batch_detail\0\u{3}batch_history\0\u{3}list_debts\0\u{1}raw\0\u{1}release\0\u{3}set_task_priority\0\u{3}close_window\0\u{3}set_tier_model\0\u{3}set_provider_label\0\u{2}\u{5}actor\0\u{1}reason\0")
+  public static let _protobuf_nameMap = SwiftProtobuf._NameMap(bytecode: "\0\u{1}id\0\u{3}add_task\0\u{1}cancel\0\u{1}retry\0\u{1}approve\0\u{1}reject\0\u{3}explore_anyway\0\u{1}answer\0\u{1}skip\0\u{3}land_now\0\u{1}force\0\u{1}pause\0\u{1}resume\0\u{3}set_limit\0\u{3}approve_hold\0\u{1}unblock\0\u{1}block\0\u{1}revive\0\u{3}set_gate\0\u{1}defer\0\u{1}undefer\0\u{3}land_now_batch\0\u{3}set_placement\0\u{1}diagnose\0\u{3}pay_debt\0\u{3}waive_debt\0\u{3}batch_detail\0\u{3}batch_history\0\u{3}list_debts\0\u{1}raw\0\u{1}release\0\u{3}set_task_priority\0\u{3}close_window\0\u{3}set_tier_model\0\u{3}set_provider_label\0\u{3}ci_setup\0\u{2}\u{4}actor\0\u{1}reason\0")
 
   public mutating func decodeMessage<D: SwiftProtobuf.Decoder>(decoder: inout D) throws {
     while let fieldNumber = try decoder.nextFieldNumber() {
@@ -10424,6 +10524,19 @@ nonisolated extension Mason_V1_Command: SwiftProtobuf.Message, SwiftProtobuf._Me
           self.body = .setProviderLabel(v)
         }
       }()
+      case 36: try {
+        var v: Mason_V1_CiSetupCommand?
+        var hadOneofValue = false
+        if let current = self.body {
+          hadOneofValue = true
+          if case .ciSetup(let m) = current {v = m}
+        }
+        try decoder.decodeSingularMessageField(value: &v)
+        if let v = v {
+          if hadOneofValue {try decoder.handleConflictingOneOf()}
+          self.body = .ciSetup(v)
+        }
+      }()
       case 40: try { try decoder.decodeSingularStringField(value: &self.actor) }()
       case 41: try { try decoder.decodeSingularStringField(value: &self.reason) }()
       default: break
@@ -10576,6 +10689,10 @@ nonisolated extension Mason_V1_Command: SwiftProtobuf.Message, SwiftProtobuf._Me
       guard case .setProviderLabel(let v)? = self.body else { preconditionFailure() }
       try visitor.visitSingularMessageField(value: v, fieldNumber: 35)
     }()
+    case .ciSetup?: try {
+      guard case .ciSetup(let v)? = self.body else { preconditionFailure() }
+      try visitor.visitSingularMessageField(value: v, fieldNumber: 36)
+    }()
     case nil: break
     }
     if !self.actor.isEmpty {
@@ -10677,6 +10794,41 @@ nonisolated extension Mason_V1_ReleaseCommand: SwiftProtobuf.Message, SwiftProto
     if lhs.plan != rhs.plan {return false}
     if lhs.answer != rhs.answer {return false}
     if lhs.planAction != rhs.planAction {return false}
+    if lhs.unknownFields != rhs.unknownFields {return false}
+    return true
+  }
+}
+
+nonisolated extension Mason_V1_CiSetupCommand: SwiftProtobuf.Message, SwiftProtobuf._MessageImplementationBase, SwiftProtobuf._ProtoNameProviding {
+  public static let protoMessageName: String = _protobuf_package + ".CiSetupCommand"
+  public static let _protobuf_nameMap = SwiftProtobuf._NameMap(bytecode: "\0\u{1}action\0\u{1}project\0")
+
+  public mutating func decodeMessage<D: SwiftProtobuf.Decoder>(decoder: inout D) throws {
+    while let fieldNumber = try decoder.nextFieldNumber() {
+      // The use of inline closures is to circumvent an issue where the compiler
+      // allocates stack space for every case branch when no optimizations are
+      // enabled. https://github.com/apple/swift-protobuf/issues/1034
+      switch fieldNumber {
+      case 1: try { try decoder.decodeSingularStringField(value: &self.action) }()
+      case 2: try { try decoder.decodeSingularStringField(value: &self.project) }()
+      default: break
+      }
+    }
+  }
+
+  public func traverse<V: SwiftProtobuf.Visitor>(visitor: inout V) throws {
+    if !self.action.isEmpty {
+      try visitor.visitSingularStringField(value: self.action, fieldNumber: 1)
+    }
+    if !self.project.isEmpty {
+      try visitor.visitSingularStringField(value: self.project, fieldNumber: 2)
+    }
+    try unknownFields.traverse(visitor: &visitor)
+  }
+
+  public static func ==(lhs: Mason_V1_CiSetupCommand, rhs: Mason_V1_CiSetupCommand) -> Bool {
+    if lhs.action != rhs.action {return false}
+    if lhs.project != rhs.project {return false}
     if lhs.unknownFields != rhs.unknownFields {return false}
     return true
   }
@@ -20618,7 +20770,7 @@ nonisolated extension Mason_V1_ProjectCard: SwiftProtobuf.Message, SwiftProtobuf
 
 nonisolated extension Mason_V1_CiStatus: SwiftProtobuf.Message, SwiftProtobuf._MessageImplementationBase, SwiftProtobuf._ProtoNameProviding {
   public static let protoMessageName: String = _protobuf_package + ".CiStatus"
-  public static let _protobuf_nameMap = SwiftProtobuf._NameMap(bytecode: "\0\u{1}state\0\u{1}line\0\u{1}url\0\u{1}sha\0\u{3}since_ms\0\u{3}full_state\0\u{3}full_url\0\u{3}full_sha\0\u{3}full_since_ms\0\u{3}full_behind\0\u{3}full_running\0\u{3}full_line\0")
+  public static let _protobuf_nameMap = SwiftProtobuf._NameMap(bytecode: "\0\u{1}state\0\u{1}line\0\u{1}url\0\u{1}sha\0\u{3}since_ms\0\u{3}full_state\0\u{3}full_url\0\u{3}full_sha\0\u{3}full_since_ms\0\u{3}full_behind\0\u{3}full_running\0\u{3}full_line\0\u{1}setup\0\u{3}has_workflow\0")
 
   public mutating func decodeMessage<D: SwiftProtobuf.Decoder>(decoder: inout D) throws {
     while let fieldNumber = try decoder.nextFieldNumber() {
@@ -20638,6 +20790,8 @@ nonisolated extension Mason_V1_CiStatus: SwiftProtobuf.Message, SwiftProtobuf._M
       case 10: try { try decoder.decodeSingularUInt32Field(value: &self.fullBehind) }()
       case 11: try { try decoder.decodeSingularBoolField(value: &self.fullRunning) }()
       case 12: try { try decoder.decodeSingularStringField(value: &self.fullLine) }()
+      case 13: try { try decoder.decodeSingularEnumField(value: &self.setup) }()
+      case 14: try { try decoder.decodeSingularBoolField(value: &self.hasWorkflow_p) }()
       default: break
       }
     }
@@ -20680,6 +20834,12 @@ nonisolated extension Mason_V1_CiStatus: SwiftProtobuf.Message, SwiftProtobuf._M
     if !self.fullLine.isEmpty {
       try visitor.visitSingularStringField(value: self.fullLine, fieldNumber: 12)
     }
+    if self.setup != .unspecified {
+      try visitor.visitSingularEnumField(value: self.setup, fieldNumber: 13)
+    }
+    if self.hasWorkflow_p != false {
+      try visitor.visitSingularBoolField(value: self.hasWorkflow_p, fieldNumber: 14)
+    }
     try unknownFields.traverse(visitor: &visitor)
   }
 
@@ -20696,6 +20856,8 @@ nonisolated extension Mason_V1_CiStatus: SwiftProtobuf.Message, SwiftProtobuf._M
     if lhs.fullBehind != rhs.fullBehind {return false}
     if lhs.fullRunning != rhs.fullRunning {return false}
     if lhs.fullLine != rhs.fullLine {return false}
+    if lhs.setup != rhs.setup {return false}
+    if lhs.hasWorkflow_p != rhs.hasWorkflow_p {return false}
     if lhs.unknownFields != rhs.unknownFields {return false}
     return true
   }

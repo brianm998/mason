@@ -58,6 +58,17 @@ fn untested_tasks_form_one_batch_together() {
     let b = w.task_with("second", &[("b/two.txt", "2")], |w, t| {
         add_debt(w, t, "step:test", "skipped");
     });
+    let pid = w.d.project_id_by_name("scratch").unwrap();
+    wait_for(
+        "both entry checks to pass before releasing the batch",
+        180,
+        || {
+            [a, b].iter().all(|t| {
+                mason_daemon::entry_check::queue_status(&w.d, pid, *t)
+                    == Some(mason_daemon::entry_check::PASSED)
+            })
+        },
+    );
     release(&w, 2, other);
     wait_state(&w.d, a, State::Landed, 300);
     wait_state(&w.d, b, State::Landed, 300);

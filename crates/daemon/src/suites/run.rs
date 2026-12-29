@@ -484,7 +484,7 @@ impl RunInfo {
 
     /// Which part of the command differs from `now`'s, in words.
     pub(super) fn what_changed(old: Option<&RunInfo>, now: &RunInfo) -> &'static str {
-        let Some(old) = old else { return "other" };
+        let Some(old) = old else { return UNREADABLE };
         let skip = old.skips != now.skips;
         let sel = old.sel != now.sel;
         match (skip, sel) {
@@ -499,12 +499,30 @@ impl RunInfo {
     }
 }
 
+/// What [`RunInfo::what_changed`] says of a run whose record is missing or unreadable.
+const UNREADABLE: &str = "its record could not be read";
+
 fn info_path(who: &Who, id: &str) -> PathBuf {
     who.log_dir.join(format!("{id}.runinfo"))
 }
 
+fn read_info_at(log_dir: &Path, id: &str) -> Option<RunInfo> {
+    RunInfo::from_json(&std::fs::read_to_string(log_dir.join(format!("{id}.runinfo"))).ok()?)
+}
+
 fn read_info(who: &Who, id: &str) -> Option<RunInfo> {
-    RunInfo::from_json(&std::fs::read_to_string(info_path(who, id)).ok()?)
+    read_info_at(&who.log_dir, id)
+}
+
+/// The hash of what a suite's own run selects: its command, the picked tests, the device and the
+/// pty wrap.
+pub(super) fn suite_sel(suite: &Suite, device: Option<&str>) -> String {
+    sel_hash(&[
+        &suite.command,
+        &suite.selected_tests.join("\n"),
+        device.unwrap_or(""),
+        if suite.pty { "pty" } else { "" },
+    ])
 }
 
 /// A hash of what a command's selection is made of.
@@ -609,9 +627,11 @@ pub(super) fn progress_text(plan: &Plan, suite: &str, changed: &str) -> Option<S
     } else if plan.tree_changed {
         Some(format!("{suite} started again: the tree changed"))
     } else if !plan.cancel.is_empty() {
-        Some(format!(
-            "{suite} started again: same tree, the command changed ({changed})"
-        ))
+        Some(if changed == UNREADABLE {
+            format!("{suite} started again: same tree, {changed}")
+        } else {
+            format!("{suite} started again: same tree, the command changed ({changed})")
+        })
     } else {
         None
     }
@@ -675,6 +695,10 @@ pub(super) fn recover_attempts(
                 .unwrap_or(false)
     };
     let plan = plan_recovery(&all, &want.key, &want.tree, &compat);
+    // Why each run is thrown away, for the takeover record; and what differs in a run of this
+    // tree, read before its record is removed.
+    let mut discarded = vec![];
+    let mut differs = None;
     for id in &plan.cancel {
         let same_tree = all
             .iter()
@@ -699,6 +723,19 @@ pub(super) fn recover_attempts(
         } else {
             "another tree".to_string()
         };
+        let newer = all.iter().any(|a| &a.id == id && a.key == want.key);
+        discarded.push(format!(
+            "{id}: {}",
+            if newer {
+                why.clone()
+            } else if same_tree {
+                let changed = RunInfo::what_changed(read_info(who, id).as_ref(), &want.info);
+                differs = Some(changed);
+                format!("the command ({changed})")
+            } else {
+                why.clone()
+            }
+        ));
         let selected = match read_info(who, id) {
             Some(old) if tag == "r" => selection_change(&old.sel, &want.info.sel),
             _ => String::new(),
@@ -725,21 +762,200 @@ pub(super) fn recover_attempts(
         .as_ref()
         .filter(|_| plan.command_changed)
         .and_then(|id| read_info(who, id));
-    let changed = RunInfo::what_changed(old_info.as_ref(), &want.info);
-    if let Some(run) = who.run() {
-        if let Some(t) = progress_text(&plan, suite, changed) {
-            who.d.progress_report(run, |p, now| p.set_message(&t, now));
-        }
+    let changed = match differs.filter(|_| plan.attach.is_none()) {
+        Some(c) => c,
+        None => RunInfo::what_changed(old_info.as_ref(), &want.info),
+    };
+    let said = progress_text(&plan, suite, changed);
+    if let (Some(run), Some(t)) = (who.run(), &said) {
+        who.d.progress_report(run, |p, now| p.set_message(t, now));
     }
-    crate::takeover_cost::suite_runs(
-        &who.d,
-        plan.cancel.len() as u64,
-        u64::from(plan.attach.is_some()),
-    );
+    // A batch has no step to report on: its note says why a run of it started again.
+    if let (None, None, Some(batch), Some(t)) = (
+        who.task,
+        &plan.attach,
+        crate::batch_home::batch_of(&who.id_prefix),
+        &said,
+    ) {
+        who.d.landing.note_restart(&who.d.store, batch, t);
+    }
+    crate::takeover_cost::suite_runs(&who.d, discarded, u64::from(plan.attach.is_some()));
     Recovered {
         attach: plan.attach,
         had_any: true,
         old_cmd: old_info.map(|i| i.cmd),
+    }
+}
+
+/// The part of a batch's pick that a run stopped by a restart had not finished, kept beside its
+/// attempts so that a later restart finds the run of that part again.
+#[derive(Clone)]
+struct StoppedRest {
+    tree: String,
+    /// The selection of the whole pick ([`suite_sel`]).
+    pick: String,
+    /// The tests the runs whose groups were kept had left out.
+    skips: Vec<String>,
+    groups: Vec<String>,
+}
+
+impl StoppedRest {
+    fn read(path: &Path) -> Option<StoppedRest> {
+        let v: serde_json::Value =
+            serde_json::from_str(&std::fs::read_to_string(path).ok()?).ok()?;
+        let list = |k: &str| -> Option<Vec<String>> {
+            Some(
+                v[k].as_array()?
+                    .iter()
+                    .filter_map(|s| s.as_str().map(str::to_string))
+                    .collect(),
+            )
+        };
+        Some(StoppedRest {
+            tree: v["tree"].as_str()?.to_string(),
+            pick: v["pick"].as_str()?.to_string(),
+            skips: list("skips")?,
+            groups: list("groups")?,
+        })
+    }
+
+    fn write(&self, path: &Path) -> std::io::Result<()> {
+        let v = serde_json::json!({
+            "tree": self.tree, "pick": self.pick, "skips": self.skips, "groups": self.groups,
+        });
+        std::fs::write(path, v.to_string())
+    }
+}
+
+/// A suite of a batch's pick, narrowed to what a stopped run of it had not finished.
+pub(crate) struct Unfinished {
+    pub(crate) suite: Suite,
+    /// For the batch note.
+    pub(crate) note: String,
+}
+
+/// Has the run `id` stopped without a result: its host is gone and left no exit record?
+fn run_stopped(hosts: &Path, log_dir: &Path, id: &str) -> bool {
+    use mason_step_host::registry::{find_dir, status_of, HostState};
+    match status_of(&find_dir(hosts, id)) {
+        Ok(s) => s.state == HostState::Lost,
+        Err(_) => !log_dir.join(format!("{id}.exit")).exists(),
+    }
+}
+
+/// When a restart stopped the run of a batch's `picked` suite (`groups`) over the tree at `wt`,
+/// the suite without the test groups that finished green in it, by the rule of a run cut off at
+/// its limit (`cutrerun::rest_of_pick`): a group that was running runs whole. `quarantined`: what
+/// a run may leave out now; a run that left out more is not used. `None`: run the pick as it is.
+#[allow(clippy::too_many_arguments)]
+pub(crate) fn unfinished_of_stopped(
+    d: &Daemon,
+    project: &str,
+    log_dir: &Path,
+    id_prefix: &str,
+    wt: &Path,
+    whole: &Suite,
+    picked: &Suite,
+    groups: &[String],
+    quarantined: &[String],
+) -> Option<Unfinished> {
+    let tree = crate::hostedcheck::tree_key(wt);
+    if tree.is_empty() {
+        return None;
+    }
+    let name = &picked.name;
+    let rest_path = log_dir.join(format!("{id_prefix}-u-{name}.rest"));
+    let pick = suite_sel(picked, None);
+    let covered = |skips: &[String]| skips.iter().all(|t| quarantined.contains(t));
+    let saved = StoppedRest::read(&rest_path)
+        .filter(|r| r.tree == tree && r.pick == pick && covered(&r.skips));
+    let medians = d.store.target_medians(project, name).ok();
+    let narrowed =
+        |g: &[String]| super::narrow_for_cut_rest(whole, picked, g, &[], medians.as_ref()).ok();
+    let (now, current) = match &saved {
+        Some(r) => (r.groups.clone(), narrowed(&r.groups)?),
+        None => (groups.to_vec(), picked.clone()),
+    };
+    let again = || {
+        saved.as_ref().map(|_| Unfinished {
+            suite: current.clone(),
+            note: format!(
+                "{name}: stopped by a restart earlier; running only what had not finished"
+            ),
+        })
+    };
+    let attempts_path = log_dir.join(format!("{id_prefix}-u-{name}.attempts"));
+    let mut attempts = read_attempts(&attempts_path);
+    let Some(at) = attempts.iter().rposition(|a| a.tree == tree) else {
+        return again();
+    };
+    let id = attempts[at].id.clone();
+    let hosts = d.cfg.hosts_dir();
+    let second = mason_hostloss_id(&id);
+    let last = if hosts.join(&second).exists() {
+        &second
+    } else {
+        &id
+    };
+    let Some(info) = read_info_at(log_dir, &id)
+        .filter(|i| i.sel == suite_sel(&current, None) && covered(&i.skips))
+    else {
+        return again();
+    };
+    if !run_stopped(&hosts, log_dir, last) {
+        return again();
+    }
+    let log: String = [&id, &second]
+        .iter()
+        .filter_map(|i| crate::jobs::read_lossy(&log_dir.join(format!("{i}.log"))).ok())
+        .collect::<Vec<_>>()
+        .join("\n");
+    let Some(rest) =
+        crate::resume::units_at(wt).and_then(|u| crate::cutrerun::rest_of_pick(&u, &log, &now))
+    else {
+        return again();
+    };
+    let suite = narrowed(&rest.rest)?;
+    let mut skips = saved.as_ref().map(|r| r.skips.clone()).unwrap_or_default();
+    skips.extend(info.skips);
+    skips.sort();
+    skips.dedup();
+    StoppedRest {
+        tree,
+        pick,
+        skips,
+        groups: rest.rest.clone(),
+    }
+    .write(&rest_path)
+    .ok()?;
+    // Its groups are kept, so it is not a run thrown away: it goes here, not in recovery.
+    discard_host(&hosts, &id, log_dir);
+    let _ = std::fs::remove_file(log_dir.join(format!("{id}.runinfo")));
+    attempts.remove(at);
+    write_attempts(&attempts_path, &attempts);
+    Some(Unfinished {
+        suite,
+        note: format!("{name}: stopped by a restart; {}", rest.note()),
+    })
+}
+
+/// The runs on record under `log_dir` for ids starting with `prefix` are given up because their
+/// batch is assembled again: the takeover record says so for each.
+pub(crate) fn discard_reassembled(d: &Daemon, log_dir: &Path, prefix: &str) {
+    let mut discarded = vec![];
+    for e in std::fs::read_dir(log_dir).into_iter().flatten().flatten() {
+        let name = e.file_name().to_string_lossy().into_owned();
+        if name.starts_with(prefix) && name.ends_with(".attempts") {
+            discarded.extend(
+                read_attempts(&e.path())
+                    .into_iter()
+                    .map(|a| format!("{}: a batch assembled again", a.id)),
+            );
+        }
+    }
+    discarded.sort();
+    if !discarded.is_empty() {
+        crate::takeover_cost::suite_runs(d, discarded, 0);
     }
 }
 
@@ -885,6 +1101,7 @@ pub(super) fn run_hosted_resuming(
     batch_round: Option<&str>,
 ) -> Result<Ran, String> {
     let env = with_memory_limit(env, place.map(|(_, s)| s).or(watch));
+    let env = crate::testrun::named(env, id);
     let ran = run_hosted_resuming_unchecked(
         d,
         project,
@@ -3453,7 +3670,7 @@ pub(crate) fn run_alone_until(
         log_dir: log_dir.to_path_buf(),
         id_prefix: id_prefix.to_string(),
         sink,
-        env: vec![],
+        env: crate::testrun::batch_env(cover.landing, &p.id, id_prefix),
         trust_base: true,
         fresh: false,
         candidate: false,
@@ -4028,7 +4245,7 @@ pub(super) fn held_env(c: &Ctx, held: &Needs) -> Vec<(String, String)> {
             *v = crate::jobs::held_needs_text(held);
         }
     }
-    env
+    crate::testrun::named(env, &format!("t{}r{}", c.task.0, c.run.0))
 }
 
 /// A suite's build, in a worktree, under a step host. Green is exit status 0. A build that
@@ -6117,7 +6334,8 @@ pub(crate) fn run_over(
         tree: tree_hash,
         base: base.to_string(),
     };
-    let who = batch_who(d, &p.id, log_dir, id_prefix, sink, members, base_excuses);
+    let mut who = batch_who(d, &p.id, log_dir, id_prefix, sink, members, base_excuses);
+    who.env = crate::testrun::batch_env(cover.landing, &p.id, id_prefix);
     let _ = std::fs::create_dir_all(log_dir);
     let mut out = OverRun {
         green: true,
@@ -7166,6 +7384,21 @@ mod attempts_tests {
     }
 
     #[test]
+    fn plan_recovery_attaches_when_the_selection_and_skip_list_are_the_same() {
+        let info = |cmd: &str| RunInfo {
+            cmd: cmd.into(),
+            sel: "s".into(),
+            skips: vec!["a".into()],
+        };
+        let all = vec![full("old", "T", "cmd-1")];
+        // Only the command around the selection moved: the run is attached to, not cancelled.
+        let covers = |_: &Attempt| info("cmd-1").covers(&info("cmd-2"));
+        let p = plan_recovery(&all, "T+cmd-2", "T", &covers);
+        assert_eq!(p.attach.as_deref(), Some("old"));
+        assert!(p.cancel.is_empty());
+    }
+
+    #[test]
     fn plan_recovery_cancels_when_the_tree_changed() {
         let all = vec![full("old", "T1", "cmd-1")];
         // Compatible by command, but another tree: never attached, never carried over.
@@ -7201,7 +7434,10 @@ mod attempts_tests {
             RunInfo::what_changed(Some(&info("s", &[])), &info("t", &[])),
             "selection"
         );
-        assert_eq!(RunInfo::what_changed(None, &info("t", &[])), "other");
+        assert_eq!(
+            RunInfo::what_changed(None, &info("t", &[])),
+            "its record could not be read"
+        );
         // A rerun names its selection: the scripts that came and went.
         assert_eq!(selection_change("s1 s2", "s2 s3"), "added s3; left out s1");
         assert_eq!(selection_change("s1", "s1"), "");
@@ -7239,6 +7475,12 @@ mod attempts_tests {
         let t = progress_text(&p, "cargo", "selection").unwrap();
         assert!(!t.contains("the tree changed"), "{t}");
         assert!(t.contains("selection"), "{t}");
+        // A run with no record says so, not "other".
+        let now = RunInfo::default();
+        assert_eq!(
+            progress_text(&p, "cargo", RunInfo::what_changed(None, &now)).unwrap(),
+            "cargo started again: same tree, its record could not be read"
+        );
         p.tree_changed = true;
         assert_eq!(
             progress_text(&p, "cargo", "").unwrap(),

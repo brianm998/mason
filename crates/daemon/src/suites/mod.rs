@@ -53,6 +53,7 @@ mod narrow;
 mod nextest;
 mod once;
 mod prebuild;
+pub(crate) mod red_alone;
 mod run;
 pub mod since;
 mod unrun;
@@ -65,7 +66,7 @@ pub use self::green::*;
 pub use self::judge::*;
 use self::judge::{base_ask, base_red, reason_names};
 pub use self::keeppass::sweep_kept_passes;
-pub(crate) use self::keeppass::{earlier_passes, open as keep_passes};
+pub(crate) use self::keeppass::{earlier_passes, open as keep_passes, passes_in, record_passes};
 pub use self::kept::*;
 pub use self::ledger_group::*;
 pub use self::narrow::*;
@@ -327,6 +328,8 @@ pub struct BatchCover {
     pub pool: Option<Arc<BatchPool>>,
     /// What was built for the runs before the lease was taken (#4153).
     pub builds: Prebuilt,
+    /// The runs are the batch's before the landing: its tests are told so (#4337).
+    pub landing: bool,
 }
 
 impl BatchCover {
@@ -1321,17 +1324,11 @@ fn run_suite_credited(
         );
         // What the command is made of, apart from the skip list: a restart that only moves the
         // skip list does not throw away a run of the same tree that left out no more.
-        let selected = suite.selected_tests.join("\n");
         let want = Wanted::new(
             cwd,
             RunInfo {
                 cmd: run_cmd.clone(),
-                sel: sel_hash(&[
-                    &suite.command,
-                    &selected,
-                    dev_id(dev.as_ref()).unwrap_or(""),
-                    if suite.pty { "pty" } else { "" },
-                ]),
+                sel: suite_sel(suite, dev_id(dev.as_ref())),
                 skips: if skipped_cmd.is_some() {
                     quarantined.clone()
                 } else {

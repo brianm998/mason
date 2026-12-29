@@ -21,6 +21,7 @@
 //! always, and the daemon pushes nothing and lands nothing by a side road: the finished branch
 //! is handed to the owner with `needs_owner`.
 
+use crate::attention::What;
 use crate::contract_token::ServeSession;
 use crate::cpu::CpuSource;
 use crate::daemon::{now_ms, Daemon};
@@ -30,6 +31,7 @@ use mason_adapter_api::{AgentEvent, SessionSpec, StepKind};
 use mason_adapters::runner::{RunnerConfig, StepEnd, StepRunner};
 use mason_core::health::{self, Facts, FailedFact, Finding, Limits, TaskFact};
 use mason_core::*;
+use mason_store::PauseRow;
 use serde_json::{json, Value};
 use std::sync::Arc;
 use std::time::Duration;
@@ -279,6 +281,21 @@ pub fn ci_progress_since(c: &crate::batch_ci::CiNow, entered_ms: u64) -> u64 {
     }
 }
 
+/// When the last pause that held `project`'s landing ended: the newest of the expired rows
+/// and of the lifted pauses the store noted, global ones included.
+fn landing_pause_end(d: &Daemon, expired: &[PauseRow], project: &str) -> Option<u64> {
+    let expired_end = expired
+        .iter()
+        .filter(|p| {
+            crate::attention::paused_in(std::slice::from_ref(*p), project, What::Landing).is_some()
+        })
+        .map(|p| p.expires_at);
+    let lifted_end = ["", project]
+        .into_iter()
+        .filter_map(|p| d.store.landing_pause_ended(p).ok());
+    expired_end.chain(lifted_end).max().filter(|end| *end > 0)
+}
+
 /// The approval a step parked for a gated diff waits for (selfguard `wait_for_owner`): a test
 /// step before its tests, or a landing.
 fn hold_text(state: State, head: &str, reasons: &str) -> Option<String> {
@@ -372,6 +389,10 @@ pub fn gather(d: &Arc<Daemon>, now: u64) -> Facts {
         })
         .collect();
     let diagnoses = d.store.diagnoses(None).unwrap_or_default();
+    // Every pause row, expired ones too, read once per pass.
+    let pauses = d.store.pauses(0).unwrap_or_default();
+    let (live_pauses, expired_pauses): (Vec<_>, Vec<_>) =
+        pauses.into_iter().partition(|p| p.expires_at > now);
     let self_pid = crate::proposals::self_project(d).map(|(p, _)| p);
     // Every age below that a stuck rule judges leaves out the time masond was down.
     let downs = crate::downtime::entries(&d.cfg.data_dir);
@@ -583,11 +604,22 @@ pub fn gather(d: &Arc<Daemon>, now: u64) -> Facts {
                     || d.landing.offline(t.project));
             let suites_running =
                 suites_running(t.state, &crate::restartguard::batch_of(d, t).phase);
+            let landing_of = (t.state == State::Landing)
+                .then(|| d.project(t.project))
+                .flatten();
+            let paused = landing_of.as_ref().is_some_and(|p| {
+                crate::attention::paused_in(&live_pauses, &p.id, What::Landing).is_some()
+            });
+            let pause_ended_ago_ms = landing_of
+                .as_ref()
+                .and_then(|p| landing_pause_end(d, &expired_pauses, &p.id))
+                .map(|end| age_up(&downs, end, now));
             x.tasks.push(TaskFact {
                 id: t.id.0,
                 queued_to_land,
                 queue_held: t.state == State::Landing
-                    && (d.landing.draining() || d.landing.offline(t.project)),
+                    && (d.landing.draining() || d.landing.offline(t.project) || paused),
+                pause_ended_ago_ms,
                 suites_running,
                 state: mason_store::state_name(t.state).to_string(),
                 is_step: true,
@@ -654,6 +686,7 @@ pub fn gather(d: &Arc<Daemon>, now: u64) -> Facts {
                     held: false,
                     queued_to_land: false,
                     queue_held: false,
+                    pause_ended_ago_ms: None,
                     suites_running: false,
                     ci_progress_ms: 0,
                     provider_pause: None,
@@ -682,7 +715,7 @@ pub fn gather(d: &Arc<Daemon>, now: u64) -> Facts {
     x.open_batches = open_batches(d, &landing_ids, &downs, now);
     // Free slots: nothing that could start is waiting on a resource, and nothing runs.
     x.free_slots = x.running == 0 && waits.is_empty();
-    x.paused = !d.store.pauses(now).unwrap_or_default().is_empty();
+    x.paused = !live_pauses.is_empty();
     x.landing_failed = landing_failed;
     x.landed = landed;
     // Pending diagnoses that still need the owner.

@@ -98,7 +98,13 @@ fn land_now_while_frozen_says_only_the_fix_lands() {
 
 #[test]
 fn land_now_on_a_red_batch_says_the_batch_is_red() {
-    let (w, t, _g) = world_with_task();
+    let gate = tempfile::tempdir().unwrap();
+    let w = world(NOW_TOML, &[("checks.sh", &checks(gate.path()))]);
+    // No coordinator: the batch row below is written by hand, and a coordinator's first pass
+    // abandons an unfinished row it did not write. A task's land step starts one, on its own
+    // thread, and waits instead while the project's landing is paused.
+    mason_daemon::attention::pause(&w.d, "scratch", "landing", "test", 3600).unwrap();
+    let t = w.task("one", &[("x/one.integration", "1")]);
     let id =
         w.d.store
             .add_batch("scratch", &t.0.to_string(), mason_daemon::daemon::now_ms())
