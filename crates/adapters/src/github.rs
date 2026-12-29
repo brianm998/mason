@@ -1336,17 +1336,26 @@ impl GitHub {
         Ok(runs)
     }
 
-    fn branch_runs(&self, branch: &str, filter: &str) -> Result<Vec<ActionsRun>, ApiError> {
+    fn branch_run_list(&self, branch: &str, filter: &str) -> Result<Vec<Value>, ApiError> {
         let b = branch
             .replace('%', "%25")
             .replace('/', "%2F")
-            .replace(' ', "%20");
-        let v = self.json(Request::get(&self.url(&format!(
+            .replace(' ', "%20")
+            .replace('&', "%26")
+            .replace('#', "%23")
+            .replace('+', "%2B");
+        let mut v = self.json(Request::get(&self.url(&format!(
             "/actions/runs?branch={b}{filter}&exclude_pull_requests=true&per_page=100"
         ))))?;
-        Ok(v["workflow_runs"]
-            .as_array()
-            .ok_or_else(|| ApiError::new(ErrorKind::Unavailable, "a list of runs was expected"))?
+        v["workflow_runs"]
+            .as_array_mut()
+            .map(std::mem::take)
+            .ok_or_else(|| ApiError::new(ErrorKind::Unavailable, "a list of runs was expected"))
+    }
+
+    fn branch_runs(&self, branch: &str, filter: &str) -> Result<Vec<ActionsRun>, ApiError> {
+        Ok(self
+            .branch_run_list(branch, filter)?
             .iter()
             .filter_map(|r| {
                 Some(ActionsRun {
@@ -1507,6 +1516,21 @@ impl GitHub {
 
 // ---- Actions -------------------------------------------------------------------------------
 
+impl GitHub {
+    fn commit_run(&self, r: &Value) -> CommitRun {
+        CommitRun {
+            workflow: self.workflow_name(r),
+            path: r["path"].as_str().unwrap_or_default().to_string(),
+            event: r["event"].as_str().unwrap_or_default().to_string(),
+            status: r["status"].as_str().unwrap_or_default().to_string(),
+            conclusion: r["conclusion"].as_str().map(String::from),
+            url: r["html_url"].as_str().unwrap_or_default().to_string(),
+            id: r["id"].as_u64().map(|n| n.to_string()).unwrap_or_default(),
+            attempt: r["run_attempt"].as_u64().unwrap_or(0) as u32,
+        }
+    }
+}
+
 impl BuildSystemAdapter for GitHub {
     fn name(&self) -> &'static str {
         "github-actions"
@@ -1519,24 +1543,24 @@ impl BuildSystemAdapter for GitHub {
         }
     }
 
+    fn runs_of_branch(&self, branch: &str) -> Result<Option<Vec<(String, CommitRun)>>, ApiError> {
+        let runs = self.branch_run_list(branch, "")?;
+        Ok(Some(
+            runs.iter()
+                .map(|r| {
+                    let sha = r["head_sha"].as_str().unwrap_or_default().to_string();
+                    (sha, self.commit_run(r))
+                })
+                .collect(),
+        ))
+    }
+
     fn commit_runs(&self, sha: &str) -> Result<Vec<CommitRun>, ApiError> {
         let runs = self.paged(
             &format!("/actions/runs?head_sha={sha}&per_page=100"),
             "workflow_runs",
         )?;
-        Ok(runs
-            .iter()
-            .map(|r| CommitRun {
-                workflow: self.workflow_name(r),
-                path: r["path"].as_str().unwrap_or_default().to_string(),
-                event: r["event"].as_str().unwrap_or_default().to_string(),
-                status: r["status"].as_str().unwrap_or_default().to_string(),
-                conclusion: r["conclusion"].as_str().map(String::from),
-                url: r["html_url"].as_str().unwrap_or_default().to_string(),
-                id: r["id"].as_u64().map(|n| n.to_string()).unwrap_or_default(),
-                attempt: r["run_attempt"].as_u64().unwrap_or(0) as u32,
-            })
-            .collect())
+        Ok(runs.iter().map(|r| self.commit_run(r)).collect())
     }
 
     fn red_jobs(&self, run: &str, workflow: &str) -> Result<Vec<JobFailure>, ApiError> {

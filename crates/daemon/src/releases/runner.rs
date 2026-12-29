@@ -21,7 +21,7 @@ use mason_adapter_api::release_provider::{
     RunState, Visibility, NEVER_GOT_A_RUNNER,
 };
 use mason_adapter_api::service::{ApiError, ErrorKind};
-use mason_core::release_auto::AFTER_RUN;
+use mason_core::release_auto::{AFTER_RUN, NIGHTLY_PINNED};
 use mason_core::*;
 use mason_engine::World;
 use mason_releases::release_run::*;
@@ -229,15 +229,16 @@ pub struct Job {
     pub version: Option<String>,
     /// The owner's reason for building on a sha whose CI is not green.
     pub ci_override: Option<String>,
-    /// The commit to build instead of the base's tip. Only the `after_run` schedule sets it;
-    /// the record keeps it as `base_sha` with the trigger [`AFTER_RUN`], and that is what
-    /// later steps read (decision 3988).
+    /// The commit to build instead of the base's tip. Only the `after_run` schedule and the
+    /// nightly scheduler set it; the record keeps it as `base_sha` with the trigger
+    /// [`AFTER_RUN`] or [`NIGHTLY_PINNED`], and that is what later steps read (decisions 3988
+    /// and 4202).
     pub pinned: Option<String>,
 }
 
 /// The build builds a given commit, not the tip.
 fn is_pinned(r: &BuildRecord) -> bool {
-    r.trigger == AFTER_RUN
+    r.trigger == AFTER_RUN || r.trigger == NIGHTLY_PINNED
 }
 
 /// How a call ended.
@@ -769,6 +770,7 @@ impl Runner {
             .next_build
             .max(w.next_build_number(job.project, &job.train.name));
         let (base_sha, trigger) = match &job.pinned {
+            Some(sha) if job.trigger == NIGHTLY_PINNED => (sha.clone(), job.trigger.clone()),
             Some(sha) => (sha.clone(), AFTER_RUN.to_string()),
             None => (self.host.local_sha().map_err(infra)?, job.trigger.clone()),
         };
