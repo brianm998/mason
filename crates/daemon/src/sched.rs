@@ -106,6 +106,9 @@ pub struct ResourceCfg {
     /// How long a waiting runner-pool request sets its units aside before smaller requests that
     /// fit may pass it (0: no bound), `[order] pool_reserve_max_s` (#1960).
     pub pool_reserve_max_s: u64,
+    /// Seconds with no unlanded landing batch waiting or holding before the `test-suite` slot
+    /// kept for one goes to other work (0: never), `[order] landing_keep_idle_s` (#4621).
+    pub landing_keep_idle_s: u64,
     /// The order of the work classes, `[order] classes` (#3121).
     pub class_order: mason_scheduler::ClassOrder,
     /// Runner units maintenance work is guaranteed, `[order] maintenance_min` (default 1).
@@ -208,6 +211,9 @@ pub fn reserve_for(items: &[Forecast], now_ms: u64, policy: &ReservePolicy) -> u
 
 /// The default `order.pool_reserve_max_s`: ten minutes.
 pub const DEFAULT_POOL_RESERVE_MAX_S: u64 = 600;
+
+/// The default `order.landing_keep_idle_s`: ten minutes.
+pub const DEFAULT_LANDING_KEEP_IDLE_S: u64 = 600;
 
 /// The default `order.exclusive_max_wait_s`: ten minutes.
 pub const DEFAULT_EXCLUSIVE_MAX_WAIT_S: u64 = 600;
@@ -331,6 +337,7 @@ impl Default for ResourceCfg {
             from_file: Default::default(),
             exclusive_max_wait_s: DEFAULT_EXCLUSIVE_MAX_WAIT_S,
             pool_reserve_max_s: DEFAULT_POOL_RESERVE_MAX_S,
+            landing_keep_idle_s: DEFAULT_LANDING_KEEP_IDLE_S,
             class_order: Default::default(),
             maintenance_min: None,
             gha_task_share_pct: None,
@@ -408,6 +415,12 @@ pub fn parse_resource_cfg(text: &str) -> Result<ResourceCfg, String> {
             if key == "order" && name == "pool_reserve_max_s" {
                 c.pool_reserve_max_s = v.as_integer().filter(|n| *n >= 0).ok_or_else(|| {
                     "resources.toml: order.pool_reserve_max_s must be a whole number".to_string()
+                })? as u64;
+                continue;
+            }
+            if key == "order" && name == "landing_keep_idle_s" {
+                c.landing_keep_idle_s = v.as_integer().filter(|n| *n >= 0).ok_or_else(|| {
+                    "resources.toml: order.landing_keep_idle_s must be a whole number".to_string()
                 })? as u64;
                 continue;
             }
@@ -1689,6 +1702,7 @@ impl Broker {
         if cfg.pool_reserve_max_s > 0 {
             ledger.set_pool_reserve_max(Some(cfg.pool_reserve_max_s.saturating_mul(1000)));
         }
+        ledger.set_landing_keep_idle(Some(cfg.landing_keep_idle_s.saturating_mul(1000)));
         let b = Broker {
             st: Mutex::new(State {
                 ledger,
@@ -7055,6 +7069,10 @@ pub(crate) mod tests {
         assert!(parse_resource_cfg("[machine]\ncompile = \"x\"\n").is_err());
         assert!(parse_resource_cfg("[wat]\nx = 1\n").is_err());
         assert_eq!(parse_resource_cfg("").unwrap(), ResourceCfg::default());
+        let idle = |text: &str| parse_resource_cfg(text).map(|c| c.landing_keep_idle_s);
+        assert_eq!(idle(""), Ok(600));
+        assert_eq!(idle("[order]\nlanding_keep_idle_s = 0\n"), Ok(0));
+        assert!(idle("[order]\nlanding_keep_idle_s = -1\n").is_err());
     }
 
     fn waiting_broker(dir: &std::path::Path) -> (Arc<Broker>, u64, u64) {

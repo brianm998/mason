@@ -907,7 +907,7 @@ pub fn pause(
 pub fn resume(d: &Arc<Daemon>, project: &str, mode: &str) -> Result<usize, String> {
     let n = d
         .store
-        .remove_pauses(project, mode)
+        .remove_pauses(project, mode, now_ms())
         .map_err(|e| e.to_string())?;
     // Claims that were held back can go now, and so can the landing queue.
     d.admit();
