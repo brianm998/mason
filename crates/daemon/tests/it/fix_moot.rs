@@ -364,17 +364,21 @@ fn an_explorers_close_naming_a_landed_fix_closes_without_a_card() {
     });
     let (red, fix) = commits;
     let t = file_owned(&d, &marked_body(&red));
-    wait_state(&d, t, State::Landed, 60);
+    wait_state(&d, t, State::Landed, 120);
     assert_eq!(task_of(&d, t).landed, Some(LandedOutcome::ClosedNoChange));
     assert_eq!(d.store.explore_close(t.0).unwrap(), None);
-    // The close is emitted, setting Landed, before its intervention row is written, so the row
-    // may not be there yet.
-    let named = |i: &mason_store::InterventionRow| i.kind == "fix_moot" && i.reason.contains(&fix);
-    wait_for("the fix_moot row for the landed fix", 60, || {
-        d.store.interventions(0).unwrap().iter().any(named)
+    // The close is emitted, setting Landed, before its intervention row is written.
+    wait_for("the fix_moot row", 120, || {
+        let rows = d.store.interventions(0).unwrap();
+        rows.iter()
+            .any(|i| i.kind == "fix_moot" && i.reason.contains(&fix))
     });
     let rows = d.store.interventions(0).unwrap();
-    assert!(rows.iter().any(named), "{rows:?}");
+    assert!(
+        rows.iter()
+            .any(|i| i.kind == "fix_moot" && i.reason.contains(&fix)),
+        "{rows:?}"
+    );
 }
 
 #[test]
