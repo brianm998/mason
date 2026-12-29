@@ -4,6 +4,7 @@ package mason.monitor
 import java.io.File
 import kotlin.test.Test
 import kotlin.test.assertEquals
+import kotlin.test.assertFalse
 import kotlin.test.assertTrue
 
 /**
@@ -27,8 +28,10 @@ class RecordedFlowTest {
             assertTrue(t.messages.any { it.isAgent && it.text.contains("Carried on") }, "$what: the answer after the switch")
             assertTrue(t.messages.any { it.kind == "notice" && it.what == "stopped" }, "$what: the stop notice")
             assertTrue(t.messages.any { it.kind == "notice" && it.what == "settings" }, "$what: the switch notice")
-            assertEquals("open", t.state, what)
-            assertTrue(ChatControls.canChangeSettings(t), what)
+            // The recording is taken after the owner's answer, which ends the steps chat.
+            assertEquals("ended", t.state, what)
+            assertTrue(t.messages.any { it.text == "the question was answered" }, "$what: why it ended")
+            assertFalse(ChatControls.canChangeSettings(t), what)
         }
     }
 }
