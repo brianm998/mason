@@ -928,6 +928,9 @@ struct Dev {
 
 /// The failures of `still` left after quarantine, when the red is only a warning: the command
 /// ran to its end, nothing but named tests failed, and each of those is in `warnable`.
+///
+/// A command killed by a signal did not run to its end. A shell or sandbox between it and the
+/// step host says so with exit status 128 + signal and no signal of its own (s4367).
 #[allow(clippy::too_many_arguments)]
 fn warned_reds(
     suite: &Suite,
@@ -952,6 +955,7 @@ fn warned_reds(
     if !all
         || !run_finished(ran)
         || ran.signal != 0
+        || ran.code > 128
         || why != format!("{} failing", failures.len())
         || narrow::stops_at_first_failure(suite, None)
         || !crate::warnred::only_named_failures(output)
@@ -3435,14 +3439,14 @@ mod not_selectable_tests {
     }
 
     #[test]
-    fn a_timed_out_run_is_never_a_warning() {
+    fn a_timed_out_or_killed_run_is_never_a_warning() {
         let suite = Suite::new("s", "x", mason_testing::ParserKind::Tap);
         let names = vec!["slow".to_string()];
         let warnable = names.iter().cloned().collect();
-        let warned = |timed_out| {
+        let warned = |code, timed_out| {
             warned_reds(
                 &suite,
-                &ran(1, timed_out, Stop::No),
+                &ran(code, timed_out, Stop::No),
                 "not ok 1 - slow\n",
                 &[],
                 ("1 failing", &names),
@@ -3451,8 +3455,10 @@ mod not_selectable_tests {
                 &warnable,
             )
         };
-        assert_eq!(warned(false), Some(names.clone()));
-        assert_eq!(warned(true), None);
+        assert_eq!(warned(1, false), Some(names.clone()));
+        assert_eq!(warned(1, true), None);
+        // Killed by signal 9 behind a shell.
+        assert_eq!(warned(137, false), None);
     }
 
     #[test]
