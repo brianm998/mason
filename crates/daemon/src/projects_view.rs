@@ -5,14 +5,18 @@
 //! project whatever the subscription's project filter says. The health comes from one pure
 //! function in `mason_core::project_health`; this module only gathers its facts.
 
+use crate::config::CiKind;
 use crate::daemon::Daemon;
 use crate::views::Ctx;
 use mason_core::project_health::{health, problems, Facts, ReleaseFailure};
 use mason_core::{ReleaseStepState, State};
 use mason_protocol::{
-    CiStatus, ProjectCard, ProjectHealth, ProjectProblem, ProjectReleaseCard, ProjectsView,
-    StateCount,
+    CiSetup, CiStatus, ProjectCard, ProjectHealth, ProjectProblem, ProjectReleaseCard,
+    ProjectsView, StateCount,
 };
+use std::collections::HashMap;
+use std::path::PathBuf;
+use std::sync::{LazyLock, Mutex};
 
 /// The Project view for every registered project, the self project first.
 pub fn projects(ctx: &Ctx) -> ProjectsView {
@@ -324,8 +328,6 @@ fn release_card(
     (out, failures)
 }
 
-/// The CI card: what the base-branch watch read at its last poll, never a request of its own.
-/// A project with no `[ci]` has none; one with `[ci]` but no watch has no reading (`unknown`).
 /// What the key of a red base ends in. A red is named by its cause, which a landing does not
 /// change (task 3816).
 fn base_ref_of(
@@ -375,15 +377,97 @@ pub(crate) fn red_base_problems(
     out
 }
 
+/// The kind of the owner session that sets up a project's CI.
+const CI_SETUP_KIND: &str = "ci-setup";
+
+/// What the card needs from a project's repository.
+#[derive(Clone, Copy, Default)]
+struct RepoFacts {
+    on_github: bool,
+    has_workflow: bool,
+}
+
+/// What [`repo_facts`] read, and what it was read at: the base commit, the remote's name, and
+/// the size and time of `.git/config` (where the remote's URL lives).
+type FactsKey = (String, String, Option<(u64, std::time::SystemTime)>);
+
+/// The facts of `p`'s repository, read again only when the base commit or the repository's
+/// config moved, so a view of an unmoved project starts no git process. Never asks GitHub.
+fn repo_facts(p: &crate::config::ProjectCfg) -> RepoFacts {
+    static KEPT: LazyLock<Mutex<HashMap<PathBuf, (FactsKey, RepoFacts)>>> =
+        LazyLock::new(Mutex::default);
+    let base_ref = p.base_ref();
+    let Some(base) = crate::file_hold::read_ref(&p.path, &base_ref)
+        .or_else(|| mason_landing::git::rev_parse(&p.path, &base_ref).ok())
+    else {
+        return RepoFacts::default();
+    };
+    let config = std::fs::metadata(p.path.join(".git/config"))
+        .ok()
+        .and_then(|m| Some((m.len(), m.modified().ok()?)));
+    let remote = p.remote.clone().unwrap_or_default();
+    let key = (base, remote, config);
+    let kept = || KEPT.lock().unwrap_or_else(|e| e.into_inner());
+    if let Some((_, facts)) = kept().get(&p.path).filter(|(k, _)| *k == key) {
+        return *facts;
+    }
+    let texts: Vec<String> = mason_adapters::github::workflow_files_at(&p.path, &key.0)
+        .into_iter()
+        .map(|(_, text)| text)
+        .collect();
+    let facts = RepoFacts {
+        on_github: p
+            .remote
+            .as_deref()
+            .and_then(|r| crate::ssh_keys::remote_url(&p.path, r))
+            .is_some_and(|url| crate::ssh_keys::github_repo(&url).is_some()),
+        has_workflow: crate::ci_card::has_workflow(&texts, &p.base),
+    };
+    kept().insert(p.path.clone(), (key, facts));
+    facts
+}
+
+/// The CI card: what the base-branch watch read at its last poll, never a request of its own.
+/// A project with no `[ci]` has none; a `github-actions` one with the watch off says so; any
+/// other with no reading yet is `unknown`.
 fn ci_card(d: &Daemon, p: &crate::config::ProjectCfg) -> CiStatus {
     let interval = p.services.ci.as_ref().map_or(20, |c| c.poll_s);
     let saved = crate::ci_watch::load(d, &p.id);
-    let r = crate::ci_card::present(
-        p.services.ci.is_some(),
-        saved.card.as_ref(),
-        crate::daemon::now_ms(),
-        interval,
+    let pid = d.project_id_by_name(&p.id);
+    let github = matches!(
+        p.services.ci.as_ref().map(|c| &c.kind),
+        Some(CiKind::GithubActions { .. })
     );
+    let watch_off = github && pid.is_some_and(|pid| d.current_def(pid).watch_ci.is_none());
+    let r = if watch_off {
+        crate::ci_card::watch_off()
+    } else {
+        crate::ci_card::present(
+            p.services.ci.is_some(),
+            saved.card.as_ref(),
+            crate::daemon::now_ms(),
+            interval,
+        )
+    };
+    let repo = repo_facts(p);
+    let setting_up = pid.is_some_and(|pid| {
+        d.store
+            .open_owner_sessions()
+            .unwrap_or_default()
+            .iter()
+            .any(|s| s.kind == CI_SETUP_KIND && s.project == Some(pid.0))
+    });
+    let setup = if setting_up {
+        CiSetup::SettingUp
+    } else if watch_off {
+        CiSetup::WatchOff
+    } else if p.services.ci.is_some() {
+        CiSetup::Configured
+    } else if repo.on_github {
+        CiSetup::None
+    } else {
+        CiSetup::Unavailable
+    };
     let push_state = r.push_state;
     let f = r.full.unwrap_or_default();
     let full_line = if f.state == "settled" || f.state == "warn" {
@@ -404,6 +488,8 @@ fn ci_card(d: &Daemon, p: &crate::config::ProjectCfg) -> CiStatus {
         full_behind: f.behind,
         full_running: f.running,
         full_line,
+        setup: setup.into(),
+        has_workflow: repo.has_workflow,
     };
     // MASON's own full test (no CI run to read) keeps its warning on the run's row.
     if out.full_state.is_empty() {
