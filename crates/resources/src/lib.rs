@@ -14,6 +14,10 @@
 //!   Whether a lease is still alive is whether that marker is still locked.
 //! * `<class>.<i>.holder`: who holds a slot and since when, for display.
 //!
+//! Every lock taken here is unlocked explicitly, never left to the close: a child another thread
+//! is spawning holds a copy of the descriptor until its `exec`, and closing ours alone would
+//! leave the lock held that long.
+//!
 //! Nothing here queues. Order is decided by `mason-scheduler`; this only
 //! makes the grant real, and proves after the fact that a holder is gone.
 
@@ -83,7 +87,7 @@ const PROBES_MAX: usize = 512;
 #[derive(Debug)]
 pub struct Held {
     // Held only to keep the kernel locks; released on drop.
-    _locks: Vec<File>,
+    _locks: Vec<Flock>,
     paths: Vec<PathBuf>,
     marker: PathBuf,
 }
@@ -113,9 +117,20 @@ fn open(path: &Path) -> io::Result<File> {
         .open(path)
 }
 
+/// A file this process has locked, unlocked when dropped (see the module documentation).
+#[derive(Debug)]
+struct Flock(File);
+
+impl Drop for Flock {
+    fn drop(&mut self) {
+        // Nothing to do on failure: the close that follows releases the lock too.
+        let _ = self.0.unlock();
+    }
+}
+
 /// Take a non-blocking `flock` (`LockFileEx` on Windows) on `path`; `None` if
-/// someone else holds a conflicting one. The lock lasts as long as the file.
-fn lock(path: &Path, exclusive: bool) -> Result<Option<File>, io::Error> {
+/// someone else holds a conflicting one. The lock lasts as long as the [`Flock`].
+fn lock(path: &Path, exclusive: bool) -> Result<Option<Flock>, io::Error> {
     let f = open(path)?;
     let got = if exclusive {
         f.try_lock()
@@ -123,7 +138,7 @@ fn lock(path: &Path, exclusive: bool) -> Result<Option<File>, io::Error> {
         f.try_lock_shared()
     };
     match got {
-        Ok(()) => Ok(Some(f)),
+        Ok(()) => Ok(Some(Flock(f))),
         Err(std::fs::TryLockError::WouldBlock) => Ok(None),
         Err(std::fs::TryLockError::Error(e)) => Err(e),
     }
@@ -161,7 +176,7 @@ impl Locks {
         want: &Take,
         capacity: &BTreeMap<String, u32>,
     ) -> Result<Held, TakeError> {
-        let mut locks: Vec<File> = vec![];
+        let mut locks: Vec<Flock> = vec![];
         let mut paths: Vec<PathBuf> = vec![];
         let machine = self.dir.join("machine.lock");
         let uses_machine = want.exclusive || !want.classes.is_empty();
@@ -271,9 +286,10 @@ impl Locks {
             match f.try_lock() {
                 // A kept descriptor may be on a file that has been replaced since, so "free" from
                 // one is not believed: it is asked again on a fresh open of the path.
-                Ok(()) if reused => drop(f),
+                Ok(()) if reused => drop(Flock(f)),
                 Ok(()) => {
-                    // We got it, so nobody holds it: the holder is gone. Dropping `f` frees it.
+                    // We got it, so nobody holds it: the holder is gone. Dropping this frees it.
+                    let _free = Flock(f);
                     let _ = std::fs::remove_file(&m);
                     return false;
                 }
@@ -402,6 +418,25 @@ mod tests {
         assert!(l
             .take(5, "#5", 9, &want(&[("compile", 2)], false), &cap)
             .is_ok());
+    }
+
+    #[test]
+    fn a_dropped_holder_frees_its_slot_while_a_copy_of_its_descriptor_is_open() {
+        let d = tempfile::tempdir().unwrap();
+        let l = Locks::new(d.path()).unwrap();
+        let cap = caps(&[("compile", 1)]);
+        let one = want(&[("compile", 1)], false);
+        let held = l.take(1, "#1", 0, &one, &cap).unwrap();
+        // What a child being spawned by another thread holds until its `exec`.
+        let copies: Vec<File> = held
+            ._locks
+            .iter()
+            .map(|f| f.0.try_clone().unwrap())
+            .collect();
+        drop(held);
+        assert!(l.slots("compile", 1)[0].is_none(), "the slot is free");
+        assert!(l.take(2, "#2", 0, &one, &cap).is_ok());
+        drop(copies);
     }
 
     #[test]

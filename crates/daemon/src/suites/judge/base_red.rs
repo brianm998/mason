@@ -383,7 +383,7 @@ fn judged_same(
         "base-red check",
         &prompt,
         &|| slot_wanted(crate::jobs::still_open(c), began.elapsed()),
-        &mut |why| {
+        &mut |_, why| {
             if let Some(why) = why {
                 tracing::info!(task = c.task.0, %why, "base-red check waits for a model session");
             }

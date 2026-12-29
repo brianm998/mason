@@ -342,21 +342,41 @@ fn session(c: &Ctx, text: &str) -> Option<Value> {
     if crate::task_budget::over(&c.d, c.task).is_some() {
         return None;
     }
+    // The explore session is over: its slot goes back, and the critique waits for one like any
+    // agent session.
+    c.release_lease();
+    crate::sidepick::run(&c.d, &c.project, true, c.task.0, |p, again| {
+        let mut refused = None;
+        let said = session_on(c, p, text, again, &mut refused);
+        (said, refused)
+    })
+}
+
+/// One critique session on `p`'s account; `refused` says why the provider would not run it.
+fn session_on(
+    c: &Ctx,
+    p: &crate::config::ProjectCfg,
+    text: &str,
+    again: &str,
+    refused: &mut Option<mason_adapters::runner::HoldReason>,
+) -> Option<Value> {
     let contract = ContractHandle::new(StepKind::Critique, Box::new(NoChecks));
-    let key = format!("t{}r{}crit", c.task.0, c.run.0);
+    let key = format!("t{}r{}crit{again}", c.task.0, c.run.0);
     contract
         .serve_session(&c.d, &c.d.cfg.sockets_dir().join(format!("{key}.sock")))
         .ok()?;
     let mut spec = SessionSpec::new(StepKind::Critique, text, &c.wt);
-    let (agent, eff) = crate::jobs::session_agent(c);
+    let (agent, eff) = crate::jobs::session_agent_for(&c.d, p);
     let deep = crate::tier_uses::entry(&eff, "critic");
-    spec.model = deep.model.or_else(|| agent.ladder.last().cloned());
+    spec.model = crate::sidepick::account_model(&c.d, &p.account)
+        .or(deep.model)
+        .or_else(|| agent.ladder.last().cloned());
     spec.effort = deep.effort;
     crate::tier_uses::record(
         &c.d,
         "critic",
         c.task.0,
-        c.project.agent().provider.name(),
+        agent.provider.name(),
         &spec.model,
         &spec.effort,
     );
@@ -366,13 +386,10 @@ fn session(c: &Ctx, text: &str) -> Option<Value> {
     spec.tool_timeout = Duration::from_secs(120);
     spec.deadline = Some(Duration::from_secs(600));
     spec.run_key = Some(key);
-    // The explore session is over: its slot goes back, and the critique waits for one like any
-    // agent session.
-    c.release_lease();
     // The one gate for side sessions (task 2930), after the slot went back so a wait holds none.
     let Ok(sess) = crate::holds::side_session(
         &c.d,
-        &c.project.account,
+        &p.account,
         Some(c.task.0),
         crate::holds::SideKind::Critic,
     ) else {
@@ -380,19 +397,17 @@ fn session(c: &Ctx, text: &str) -> Option<Value> {
         return None;
     };
     spec.on_tokens = sess.sink(&c.d);
-    let Ok(slot) = crate::jobs::acquire_llm(c) else {
+    let Ok(slot) = crate::jobs::acquire_llm_on(c, &p.account) else {
         contract.shutdown();
         return None;
     };
-    let adapter = crate::jobs::adapter(c);
+    let adapter = crate::jobs::adapter_in(c, p);
     let runner = StepRunner::new(adapter.as_ref(), RunnerConfig::default());
     let report = runner.run(spec.clone(), &contract);
     drop(slot);
     contract.shutdown();
-    crate::jobs::record_usage(c, &spec, &report);
-    if let Some(reason) = report.hold() {
-        sess.ended_hold(&c.d, reason);
-    }
+    crate::jobs::record_usage_on(c, &p.account, &spec, &report);
+    *refused = report.hold().cloned();
     if let Some(said) = crate::agentbin::could_not_start(&report.end) {
         crate::agentbin::launch_failed(&c.d, c.project_id, said);
     }
