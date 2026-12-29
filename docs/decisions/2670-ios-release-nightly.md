@@ -12,3 +12,8 @@ Source edits seldom change whether the compiler crashes; toolchain and package c
 Cost: a Release-only crash caused by a source edit is found up to a day later, by the nightly run.
 
 Not verified: the workflow itself (it runs on GitHub only).
+
+Amended 2026-12-29: the nightly run left GitHub, whose macOS runners were often never assigned. The
+suite `ios-macos` (`scripts/ios-nightly.sh`) runs the simulator build, the unit bundle and the Release
+build on masond's Mac, in the registration's `nightly-mac` schedule. `ios.yml` has no schedule any
+more; pull requests and pushes run it as before, on GitHub's Xcode 27.2.
