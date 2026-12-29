@@ -764,7 +764,14 @@ fn a_recommended_rerun_reruns_the_run_the_problem_names_once() {
 
 #[test]
 fn a_fix_naming_a_protected_path_waits_for_the_owner() {
+    // This fixture has no [self] section. The review exception must never be implicit.
     let r = rig(|_| json!([{"sh": "true"}]), false);
+    assert!(r
+        .d
+        .project(r.d.project_id_by_name("scratch").unwrap())
+        .unwrap()
+        .self_cfg
+        .is_none());
     let key = red_base(&r, RED);
     let top = r.top();
     let ids = [
@@ -953,8 +960,15 @@ fn a_red_base_fix_in_a_protected_path_is_filed_under_review() {
     let r = rig_with(|_| json!([{"sh": "true"}]), false, setup);
     let key = red_base(&r, RED);
     let top = r.top();
+    let other = waiting(
+        &r,
+        &key,
+        json!({"action": "file_task", "project": "elsewhere",
+        "title": "Fix it", "body": "Make it green."}),
+    );
     let id = waiting(&r, &key, protected_fix());
     diagproblem::pass(&r.d);
+    assert_eq!(row_of(&r, other).0, "pending");
     let (status, a) = row_of(&r, id);
     assert_eq!(status, "applied", "{a}");
     let filed = r.filed_since(top);
@@ -1221,7 +1235,19 @@ fn an_incident_without_progress_gets_one_strong_session_then_an_alert() {
     let hour = diagfollow::NO_PROGRESS_MS / 2;
     diagfollow::escalate_at(&r.d, i.opened_ms + hour);
     assert!(r.filed_since(top).is_empty(), "too soon");
+    let config = r.d.cfg.config_dir.join("daemon.toml");
+    std::fs::write(&config, "[diagnose]\nproblems_per_day = 1\n").unwrap();
+    waiting(&r, "base:scratch:earlier", dismissal());
     diagfollow::escalate_at(&r.d, i.opened_ms + 2 * hour);
+    assert!(r.filed_since(top).is_empty(), "daily budget spent");
+    std::fs::write(&config, "[diagnose]\nproblems_per_day = 2\n").unwrap();
+    diagfollow::escalate_at(&r.d, i.opened_ms + 2 * hour);
+    let rows = r.d.store.diagnoses(Some(0)).unwrap();
+    assert_eq!(
+        diagproblem::spent_today(&rows, "scratch", i.opened_ms + 2 * hour),
+        2
+    );
+    std::fs::write(&config, "[diagnose]\nproblems_per_day = 3\n").unwrap();
     diagfollow::escalate_at(&r.d, i.opened_ms + 3 * hour);
     let filed = r.filed_since(top);
     assert_eq!(filed.len(), 1, "one session: {filed:?}");

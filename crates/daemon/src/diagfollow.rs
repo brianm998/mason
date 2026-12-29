@@ -21,7 +21,7 @@ static CHECKING: Mutex<Vec<(String, u64)>> = Mutex::new(Vec::new());
 /// What running the failing names on the tip said.
 enum Tip {
     Green {
-        ids: Vec<u64>,
+        checked: Vec<Incident>,
         names: Vec<String>,
         sha: String,
     },
@@ -59,8 +59,11 @@ fn run_tip(d: &Arc<Daemon>, project: &str) -> Tip {
         names.extend(i.names.clone());
     }
     if red.is_empty() {
-        let ids = open.iter().map(|i| i.id).collect();
-        Tip::Green { ids, names, sha }
+        Tip::Green {
+            checked: open,
+            names,
+            sha,
+        }
     } else {
         Tip::Red { names: red, sha }
     }
@@ -131,8 +134,15 @@ fn finish_dismissal(d: &Arc<Daemon>, id: u64, option: &Value) -> Option<String> 
         .iter()
         .any(|r| diagproblem::key_of_row(r).as_deref() == Some(&key) && diagproblem::refuted(r));
     let said = match tip {
-        Tip::Green { ids, names, sha } => {
-            incident::close_green(d, &project, &ids, &sha);
+        Tip::Green {
+            checked,
+            names,
+            sha,
+        } => {
+            // Leave the card pending for a fresh run if the evidence has changed.
+            if !incident::close_green(d, &project, &checked, &sha) {
+                return None;
+            }
             let said = format!("{} passed at {}", names.join(", "), short(&sha));
             a["auto"] = json!({"applied": true});
             a["answered"] = json!({"by": "mason", "option": label, "at": now_ms()});
@@ -259,7 +269,7 @@ fn evidence(d: &Arc<Daemon>, project: &str, key: &str, i: &Incident) -> (String,
 
 /// Start the strong session of incident `i`: one urgent task, its develop step at the strong tier,
 /// at once. A diagnosis row records it, so it counts in the day's budget and is the only one.
-fn start_session(d: &Arc<Daemon>, project: &str, i: &Incident) -> Result<u64, String> {
+fn start_session(d: &Arc<Daemon>, project: &str, i: &Incident, now: u64) -> Result<u64, String> {
     let pid = d.project_id_by_name(project).ok_or("no such project")?;
     let key = format!("base:{project}:incident-{}", i.id);
     let (mut body, mark) = evidence(d, project, &key, i);
@@ -279,6 +289,17 @@ fn start_session(d: &Arc<Daemon>, project: &str, i: &Incident) -> Result<u64, St
         .chars()
         .take(120)
         .collect();
+    // Gathering CI evidence may take a while. Recheck the incident and share the
+    // daily budget lock with ordinary diagnosis starts through recording this one.
+    let _gate = lock(&diagproblem::GATE);
+    let rows = d.store.diagnoses(Some(0)).map_err(|e| e.to_string())?;
+    if session_of(&rows, project, i.id).is_some()
+        || diagproblem::spent_today(&rows, project, now) >= diagproblem::limits(d).0
+        || !incident::open_of(d, project).contains(i)
+        || !stuck(d, i, now)
+    {
+        return Err("incident or available budget changed".into());
+    }
     let task = d.with_admission_held(|| {
         let appended = d
             .emit(EventKind::TaskFiled {
@@ -311,7 +332,6 @@ fn start_session(d: &Arc<Daemon>, project: &str, i: &Incident) -> Result<u64, St
         Ok::<TaskId, String>(task)
     })?;
     incident::take_over(d, project, i.id, task.0);
-    let now = now_ms();
     let label = "Strong session";
     let args = json!({
         "kind": "problem", "key": key, "project": project, "owner": false,
@@ -340,7 +360,6 @@ pub fn escalate_at(d: &Arc<Daemon>, now: u64) {
     if !diagproblem::switched_on(d) {
         return;
     }
-    let _apply = lock(&diagproblem::APPLY);
     let (cap, _) = diagproblem::limits(d);
     let names: Vec<String> = d
         .projects()
@@ -360,7 +379,7 @@ pub fn escalate_at(d: &Arc<Daemon>, now: u64) {
             {
                 continue;
             }
-            if let Err(why) = start_session(d, &project, &i) {
+            if let Err(why) = start_session(d, &project, &i, now) {
                 tracing::warn!(project, incident = i.id, "no strong session: {why}");
             }
         }

@@ -646,25 +646,41 @@ pub(crate) fn run_on_tip(
     })
 }
 
-/// A run at `commit` passed every name of the incidents `ids`: they are closed.
-pub(crate) fn close_green(d: &Daemon, project: &str, ids: &[u64], commit: &str) {
+/// Close only the incidents actually checked, while the tip and the set of reds still match.
+pub(crate) fn close_green(d: &Daemon, project: &str, checked: &[Incident], commit: &str) -> bool {
     let _g = lock();
+    let Some(p) = d.project_id_by_name(project).and_then(|id| d.project(id)) else {
+        return false;
+    };
+    let rev = format!("{}^{{commit}}", p.base_ref());
+    if !mason_landing::git::rev_parse(&p.path, &rev).is_ok_and(|tip| tip.trim() == commit) {
+        return false;
+    }
     let mut list = load(d, project);
-    for i in list
-        .iter_mut()
-        .filter(|i| i.state != Status::Closed && ids.contains(&i.id))
+    refresh(d, &mut list);
+    if !list
+        .iter()
+        .filter(|i| i.state != Status::Closed)
+        .eq(checked)
     {
+        return false;
+    }
+    for i in list.iter_mut().filter(|i| i.state != Status::Closed) {
         i.state = Status::Closed;
         i.closed_by = commit.to_string();
     }
     save(d, project, &list);
+    true
 }
 
 /// `task` is now the fix of incident `id`.
 pub(crate) fn take_over(d: &Daemon, project: &str, id: u64, task: u64) {
     let _g = lock();
     let mut list = load(d, project);
-    for i in list.iter_mut().filter(|i| i.id == id) {
+    for i in list
+        .iter_mut()
+        .filter(|i| i.id == id && i.state != Status::Closed)
+    {
         i.fix = Some(task);
         i.state = Status::Open;
     }

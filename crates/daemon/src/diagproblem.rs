@@ -463,7 +463,7 @@ struct Live {
 }
 
 static LIVE: Mutex<Vec<Live>> = Mutex::new(Vec::new());
-static GATE: Mutex<()> = Mutex::new(());
+pub(crate) static GATE: Mutex<()> = Mutex::new(());
 /// Held while a card is carried out, so the owner's answer and MASON's own never both do it.
 pub(crate) static APPLY: Mutex<()> = Mutex::new(());
 
