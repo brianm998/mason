@@ -367,12 +367,13 @@ fn an_explorers_close_naming_a_landed_fix_closes_without_a_card() {
     wait_state(&d, t, State::Landed, 60);
     assert_eq!(task_of(&d, t).landed, Some(LandedOutcome::ClosedNoChange));
     assert_eq!(d.store.explore_close(t.0).unwrap(), None);
+    // The row is written after the event that lands the task, so it may not be there yet.
+    let named = |i: &mason_store::InterventionRow| i.kind == "fix_moot" && i.reason.contains(&fix);
+    wait_for("the fix_moot row for the landed fix", 60, || {
+        d.store.interventions(0).unwrap().iter().any(named)
+    });
     let rows = d.store.interventions(0).unwrap();
-    assert!(
-        rows.iter()
-            .any(|i| i.kind == "fix_moot" && i.reason.contains(&fix)),
-        "{rows:?}"
-    );
+    assert!(rows.iter().any(named), "{rows:?}");
 }
 
 #[test]
