@@ -133,6 +133,23 @@ pub fn for_batch(
     suites: &[BatchSuiteProgress],
     now: u64,
 ) -> Option<BatchEstimate> {
+    let estimate = estimate_batch(d, b, entries, suites, now)?;
+    if !matches!(b.phase.as_str(), "red" | "fixing") {
+        if let Some(g) = estimate.green_ms {
+            note_first(d, b.id, now, now.saturating_add(g));
+        }
+    }
+    Some(estimate)
+}
+
+/// The same forecast without recording a calibration sample.
+pub(crate) fn estimate_batch(
+    d: &Daemon,
+    b: &BatchRow,
+    entries: &[Entry],
+    suites: &[BatchSuiteProgress],
+    now: u64,
+) -> Option<BatchEstimate> {
     if b.finished_at.is_some() {
         return None;
     }
@@ -200,11 +217,6 @@ pub fn for_batch(
         )
         .green_ms
     };
-    if !red {
-        if let Some(g) = green_ms {
-            note_first(d, b.id, now, now.saturating_add(g));
-        }
-    }
     Some(BatchEstimate {
         green_ms,
         red_round_ms,
@@ -279,17 +291,34 @@ pub fn queue_texts(
     running_ms: &[u64],
     now: u64,
 ) -> Vec<String> {
-    let fs = forecasts(d, project, kinds);
-    if fs.iter().any(Option::is_none) {
-        return vec![String::new(); kinds.len()];
-    }
-    let fs: Vec<eta::Forecast> = fs.into_iter().flatten().collect();
-    let ahead = running_ms.iter().max().map(|m| now.saturating_add(*m));
-    eta::queued_lands_each(now, ahead, &fs)
+    queue_times(d, project, kinds, running_ms, now)
+        .map(|times| {
+            times
+                .into_iter()
+                .map(|(at, f)| format!("lands ~{} ({})", clock(at), f.source_text()))
+                .collect()
+        })
+        .unwrap_or_else(|| vec![String::new(); kinds.len()])
+}
+
+/// Absolute finishes and their sources in planned group order.
+pub(crate) fn queue_times(
+    d: &Daemon,
+    project: &str,
+    kinds: &[eta::BatchKind],
+    running_ms: &[u64],
+    now: u64,
+) -> Option<Vec<(u64, eta::Forecast)>> {
+    let fs: Vec<_> = forecasts(d, project, kinds)
         .into_iter()
-        .zip(&fs)
-        .map(|(at, f)| format!("lands ~{} ({})", clock(at), f.source_text()))
-        .collect()
+        .collect::<Option<_>>()?;
+    let ahead = running_ms.iter().max().map(|m| now.saturating_add(*m));
+    Some(
+        eta::queued_lands_each(now, ahead, &fs)
+            .into_iter()
+            .zip(fs)
+            .collect(),
+    )
 }
 
 /// How far off the recent first estimates were, in words; `None` with no landed batch that
