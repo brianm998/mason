@@ -168,9 +168,12 @@ pub struct TaskFact {
     /// A land-step task that only waits its turn: queued behind another batch, or held by a
     /// takeover drain or the network. It posts no progress; the landing findings judge the queue.
     pub queued_to_land: bool,
-    /// `queued_to_land` because a takeover drain or the network holds the queue, not because no
-    /// batch has formed: stuck:landing-queue leaves it alone.
+    /// `queued_to_land` because a takeover drain, the network or a pause of landing holds the
+    /// queue, not because no batch has formed: stuck:landing-queue leaves it alone.
     pub queue_held: bool,
+    /// Since the last pause of landing for the task's project ended, lifted or expired:
+    /// stuck:landing-queue does not count the time before that.
+    pub pause_ended_ago_ms: Option<u64>,
     /// A land batch in `verifying` or `red` (running suites): its silent host is judged
     /// against `suites_silent_ms`.
     pub suites_running: bool,
@@ -899,12 +902,15 @@ pub fn judge(x: &Facts, l: &Limits) -> Vec<Finding> {
                 .iter()
                 .filter(|b| b.tasks.contains(&t.id))
                 .min_by_key(|b| b.quiet_ms);
+            let waited = t
+                .pause_ended_ago_ms
+                .map_or(t.in_state_ms, |ago| ago.min(t.in_state_ms));
             if t.queued_to_land
                 && ahead.is_none_or(|b| b.quiet_ms >= l.stuck_min_ms)
                 && !t.queue_held
                 && t.hold_on.is_none()
                 && t.state == "landing"
-                && t.in_state_ms > limit
+                && waited > limit
                 && t.silent_ms >= l.stuck_min_ms
                 && !t.pool_wait
                 && !frozen
@@ -927,7 +933,7 @@ pub fn judge(x: &Facts, l: &Limits) -> Vec<Finding> {
                     format!(
                         "#{} has waited to land for {} min with no batch forming (limit {} min)",
                         t.id,
-                        mins(t.in_state_ms),
+                        mins(waited),
                         mins(limit)
                     ),
                     ev,
@@ -1552,6 +1558,7 @@ mod tests {
             held: false,
             queued_to_land: false,
             queue_held: false,
+            pause_ended_ago_ms: None,
             suites_running: false,
             ci_progress_ms: 0,
             provider_pause: None,
@@ -1616,6 +1623,7 @@ mod tests {
                 held: false,
                 queued_to_land: false,
                 queue_held: false,
+                pause_ended_ago_ms: None,
                 suites_running: false,
                 ci_progress_ms: 0,
                 provider_pause: None,
@@ -1831,6 +1839,7 @@ mod tests {
                 held: false,
                 queued_to_land: false,
                 queue_held: false,
+                pause_ended_ago_ms: None,
                 suites_running: false,
                 ci_progress_ms: 0,
                 provider_pause: None,
@@ -1891,6 +1900,7 @@ mod tests {
                 held: false,
                 queued_to_land: false,
                 queue_held: false,
+                pause_ended_ago_ms: None,
                 suites_running: false,
                 ci_progress_ms: 0,
                 provider_pause: None,
@@ -1923,6 +1933,7 @@ mod tests {
             held: false,
             queued_to_land: false,
             queue_held: false,
+            pause_ended_ago_ms: None,
             suites_running: false,
             ci_progress_ms: 0,
             provider_pause: None,
@@ -2173,6 +2184,14 @@ mod tests {
         t.queue_held = true;
         assert!(!run(&t).contains(&"stuck:landing-queue:9".to_string()));
         t.queue_held = false;
+        // Queued long before a pause that has just ended: the time under it does not count.
+        t.pause_ended_ago_ms = Some(MIN);
+        assert!(!run(&t).contains(&"stuck:landing-queue:9".to_string()));
+        t.pause_ended_ago_ms = Some(l().long_landing_min_ms.max(l().stuck_min_ms));
+        assert!(!run(&t).contains(&"stuck:landing-queue:9".to_string()));
+        t.pause_ended_ago_ms = Some(l().long_landing_min_ms.max(l().stuck_min_ms) + 1);
+        assert!(run(&t).contains(&"stuck:landing-queue:9".to_string()));
+        t.pause_ended_ago_ms = None;
         t.queued_to_land = false;
         let k = run(&t);
         assert!(k.contains(&"stuck:task:9".to_string()));
@@ -2297,6 +2316,7 @@ mod tests {
             held: false,
             queued_to_land: false,
             queue_held: false,
+            pause_ended_ago_ms: None,
             suites_running: false,
             ci_progress_ms: 0,
             provider_pause: None,
@@ -2344,6 +2364,7 @@ mod tests {
             held: false,
             queued_to_land: false,
             queue_held: false,
+            pause_ended_ago_ms: None,
             suites_running: false,
             ci_progress_ms: 0,
             provider_pause: None,
@@ -2640,6 +2661,7 @@ mod tests {
             held: false,
             queued_to_land: false,
             queue_held: false,
+            pause_ended_ago_ms: None,
             suites_running: false,
             ci_progress_ms: 0,
             provider_pause: None,
