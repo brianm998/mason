@@ -6,11 +6,9 @@
 
 use crate::config::{ProjectCfg, ReleaseWindowMode as Mode};
 use crate::daemon::Daemon;
-use crate::schedule::Spec;
 use mason_core::release_auto::{Facts, Settings, Trigger, Verdict};
 use mason_core::release_night::{Window, DEFAULT_BUILD_MS};
 use mason_core::*;
-use std::collections::BTreeSet;
 use std::sync::Arc;
 
 /// What the line of a drained train says while the night holds it back.
@@ -22,20 +20,7 @@ pub(super) fn owners(trigger: &str) -> bool {
     matches!(trigger, "owner" | "plan" | "retry") || trigger.starts_with("retry:")
 }
 
-/// The trains of `specs` that an enabled `at` or `after_run` schedule speaks for. A drained
-/// schedule of such a train adds no candidate, so it cannot go round `every_days` or the pin.
-pub(super) fn timed(
-    specs: &[Spec],
-    train: &dyn Fn(Option<&str>) -> Option<String>,
-) -> BTreeSet<String> {
-    specs
-        .iter()
-        .filter_map(|s| s.release.as_ref())
-        .filter(|r| r.settings.enabled && is_timed(&r.settings))
-        .filter_map(|r| train(r.train.as_deref()))
-        .collect()
-}
-
+/// Has the schedule a time or a named run of its own, beside any drain.
 pub(super) fn is_timed(s: &Settings) -> bool {
     s.nightly_at.is_some() || s.after_run.is_some()
 }
@@ -78,10 +63,14 @@ pub(crate) fn drain_hold(
     let clear = !night.contains(f.now)
         && f.now.saturating_add(usual_ms(d, project, train)) <= night.start_ms;
     if clear {
-        verdict
-    } else {
-        Verdict::Wait(super::outlook(d, project, train).unwrap_or_else(|| WAITS.into()))
+        return verdict;
     }
+    // Only inside the window is the night's own reason tonight's; before it, it is last night's.
+    let said = night
+        .contains(f.now)
+        .then(|| super::outlook(d, project, train))
+        .flatten();
+    Verdict::Wait(said.unwrap_or_else(|| WAITS.into()))
 }
 
 #[cfg(test)]

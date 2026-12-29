@@ -720,6 +720,15 @@ fn needs_nothing(def: &Definition, suite: &Suite) -> bool {
     suite.build.is_none() && suite_uses(def, suite).is_empty()
 }
 
+/// [`crate::scope::full_narrows`] for the task, over its own diff against the base.
+fn filed_full_narrows(c: &Ctx) -> bool {
+    let all = worktree_paths(&c.wt, &c.project.base_ref()).unwrap_or_default();
+    crate::scope::full_narrows(
+        testing_of(&c.d, c.task.0),
+        &crate::scope::wants_for(&c.wt, &all),
+    )
+}
+
 /// The level line the test step says, when the level is anything but the untouched default.
 /// Below `medium` it names the `selected` suites that run because they need nothing.
 pub(super) fn level_line<'a>(
@@ -763,6 +772,8 @@ fn level_step(c: &Ctx, suite: &Suite, reds: Option<&Vec<String>>) -> Option<Step
     }
     match eff.level {
         L::Medium => None,
+        // Filed `full`: the `medium` pick now, everything at landing (decision 4060).
+        L::Full if filed_full_narrows(c) => None,
         L::Full => Some(StepNarrow::Whole),
         L::None | L::Smoke => {
             let _ = ensure_level_debt(&c.d, c.task, eff.level, eff.forced.as_deref());
@@ -800,7 +811,8 @@ pub(super) fn narrow_step(
     reds: Option<&Vec<String>>,
     paths: Option<&[String]>,
 ) -> StepNarrow {
-    // The task's testing level (#3303): `full` runs everything, `none` and `smoke` run less.
+    // The task's testing level (#3303): `none` and `smoke` run less; `full` runs everything here
+    // only when widened or with `override`.
     if let Some(n) = level_step(c, suite, reds) {
         return n;
     }
@@ -1134,6 +1146,8 @@ pub(super) fn narrow_packages_for_step(
     // adds for itself does not add the smoke set (decision 1978).
     let own_only =
         crate::scope::wants_tests(dc) && crate::scope::only_new_own_files_in(&c.wt, &paths);
+    // A task filed `full` always runs the regression set in its test step (decision 4060).
+    let always_regression = filed_full_narrows(c);
     // The project's test groups: what the testing step does not run of the pick (rule `testing`).
     let groups_plan = crate::scope::wants_tests(dc)
         .then(|| testing_plan(c, suite, reds))
@@ -1153,6 +1167,7 @@ pub(super) fn narrow_packages_for_step(
             budget.as_ref(),
             true,
             &filter,
+            always_regression,
         )
     };
     let n = narrow(groups_plan.as_ref());

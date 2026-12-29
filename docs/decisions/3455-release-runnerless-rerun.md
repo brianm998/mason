@@ -34,3 +34,8 @@ says (`runner-waiting`) are entries of the build's run list, like the rerun mark
 
 **Rejected.** A count of reruns (attempts fail after 21 to 64 minutes, so a count says little about
 how long the build tries); a longer `timeout-minutes` (it does not lengthen GitHub's wait).
+
+## Amendment (task 4333, decision 4055)
+
+Beside a job that failed on its own, the runnerless jobs are now rerun alone, one job at a time,
+at most twice each. A job that ran a step is still never rerun on its account. See 4055.

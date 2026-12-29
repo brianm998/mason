@@ -60,7 +60,7 @@ impl T {
             .unwrap_or_default()
     }
 
-    fn line(&self) -> String {
+    pub(crate) fn line(&self) -> String {
         let row = self.w.d.store.schedule(release_night::ROW).unwrap();
         row.expect("the night's row").last_status
     }

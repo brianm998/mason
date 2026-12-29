@@ -151,6 +151,13 @@ outcome, retry choice, resume point, lock key) are `crates/releases/src/release_
   job name) may have failed beside them, since it lacks their assets: it is rerun with them
   (task 3806), unless a destination upload ran in the same run. Any other job that ran a step
   is not rerun by itself, nor is a build the owner cancelled.
+- Beside a job that failed on its own (task 4333, decision 4055), only the jobs no runner took
+  are run again, each alone, one per GitHub run at a time and at most twice per job, without
+  pauses; the window below does not apply, and `max_minutes = 0` still asks for none. A job that
+  ran a step is never asked for, though GitHub runs the dependants of a rerun job again, so
+  nothing is asked when a destination upload ran in the same GitHub run, nor when a job was
+  cancelled for another reason or the owner cancelled. When the dropped jobs have passed, the
+  build's reason is the real failure, and `mason release retry` reruns only that job.
 - It keeps asking for `[train.runner_wait] max_minutes` from the first such end (task 3822;
   default 720, range 0 to 1440, 0 asks for no rerun): at once, then after pauses of 5, 10, 20
   and then 30 minutes each. No rerun is asked for when its pause would end after the window; an
@@ -280,9 +287,9 @@ An unknown key, or a start equal to the end, is refused by name. A change needs 
   would have been started, and when; a train that would have started is counted as running for
   its usual length.
 - **`on`**: the scheduler starts the builds (trigger `nightly`) through the same start and gates
-  as `mason release start`. `at` no longer starts a build by itself; `when_drained` and
-  `after_run` still do, `when_drained` only as below. An `after_run` build keeps the trigger `after-run`, which is what pins it
-  to the tested commit.
+  as `mason release start`. `at` and `after_run` no longer start a build by themselves;
+  `when_drained` still does, only as below. A build the scheduler pins to a commit, a tested one
+  too, has the trigger `nightly-pinned`.
 - Before a start the CI of the commit and the state of the base are read. When either would
   refuse, no build number is spent, the reason shows on the project's release schedule, and the
   train is tried again after 10 minutes, the same night.
