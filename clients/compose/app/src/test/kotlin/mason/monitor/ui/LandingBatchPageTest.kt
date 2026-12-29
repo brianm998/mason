@@ -4,17 +4,20 @@ package mason.monitor.ui
 import androidx.compose.runtime.CompositionLocalProvider
 import androidx.compose.ui.test.ExperimentalTestApi
 import androidx.compose.ui.test.onNodeWithTag
+import androidx.compose.ui.test.onNodeWithText
 import androidx.compose.ui.test.performClick
 import androidx.compose.ui.test.runComposeUiTest
 import mason.monitor.*
 import mason.v1.BatchDetail
 import mason.v1.BatchLine
+import mason.v1.BatchMemberDetail
+import mason.v1.FixResult
 import mason.v1.BatchStep
 import mason.v1.ProjectLanding
 import kotlin.test.Test
 import kotlin.test.assertEquals
 
-/** Task #2988: the batch page's Steps section and the click on a batch card, rendered offscreen. */
+/** Tasks #2988 and #4285: the batch page's sections and the click on a batch card, rendered offscreen. */
 @OptIn(ExperimentalTestApi::class)
 class LandingBatchPageTest {
     private val theme = Theme(dark = false, scale = 1.0)
@@ -33,6 +36,25 @@ class LandingBatchPageTest {
         onNodeWithTag("batch:steps").assertExists()
         onNodeWithTag("batch:step:0").assertExists()
         onNodeWithTag("batch:step:1").assertExists()
+    }
+
+    @Test fun batchPageShowsTaskCardsAndRepairs() = runComposeUiTest {
+        val model = MonitorModel(MemoryPreferences())
+        model.batchDetail = BatchDetail(
+            batch = BatchLine(id = 7, project = "web", phase = "landed", tasks = listOf(1L, 2L), landed = listOf(1L), parked = listOf(2L)),
+            members = listOf(BatchMemberDetail(task = 1, title = "One", standing = "landed"), BatchMemberDetail(task = 2, title = "Two", standing = "parked by blame")),
+            fix_results = listOf(FixResult(round = 1, attempt = 1, outcome = "still red")),
+            base_tip = "abc",
+        )
+        setContent { CompositionLocalProvider(LocalTheme provides theme) { LandingDetailPage(model, LandingRoute.Batch(7)) } }
+        onNodeWithTag("batch-section:Tasks").assertExists()
+        onNodeWithTag("batch:task:1").assertExists()
+        onNodeWithTag("batch:task:2").assertExists()
+        onNodeWithTag("batch:group:parked").assertExists()
+        onNodeWithTag("batch-section:Repairs").assertExists()
+        onNodeWithText("Repair, round 1, attempt 1: still red").assertExists()
+        onNodeWithTag("batch-section:Happening now").assertDoesNotExist()
+        onNodeWithTag("batch:column:right").assertExists()
     }
 
     @Test fun tappingBatchCardOpensBatchPage() = runComposeUiTest {

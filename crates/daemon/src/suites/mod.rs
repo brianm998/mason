@@ -65,7 +65,7 @@ pub use self::green::*;
 pub use self::judge::*;
 use self::judge::{base_ask, base_red, reason_names};
 pub use self::keeppass::sweep_kept_passes;
-pub(crate) use self::keeppass::{earlier_passes, open as keep_passes};
+pub(crate) use self::keeppass::{earlier_passes, open as keep_passes, passes_in, record_passes};
 pub use self::kept::*;
 pub use self::ledger_group::*;
 pub use self::narrow::*;
@@ -327,6 +327,8 @@ pub struct BatchCover {
     pub pool: Option<Arc<BatchPool>>,
     /// What was built for the runs before the lease was taken (#4153).
     pub builds: Prebuilt,
+    /// The runs are the batch's before the landing: its tests are told so (#4337).
+    pub landing: bool,
 }
 
 impl BatchCover {

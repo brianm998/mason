@@ -2077,6 +2077,29 @@ pub fn record_exit_times(dir: &Path, project: &str, output: &str) {
     }
 }
 
+/// The owed scripts one post-land run starts (#4462), in the order it starts them: those in
+/// `picks` (what the landed range's changed files select) first, then the rest as `owed` lists
+/// them, oldest first, each while the weights estimate still fits `budget_s`. A script too long
+/// for what is left is passed over, not a wall before the shorter ones. The rest stays owed.
+pub fn postland_fit(
+    owed: &[String],
+    picks: &BTreeSet<String>,
+    weights: &BTreeMap<String, u64>,
+    budget_s: u64,
+) -> Vec<String> {
+    let (first, then): (Vec<&String>, Vec<&String>) = owed.iter().partition(|p| picks.contains(*p));
+    let mut left_s = budget_s;
+    let mut run = vec![];
+    for p in first.into_iter().chain(then) {
+        let w = weights.get(script_id(p)).copied().unwrap_or(60);
+        if w <= left_s {
+            left_s -= w;
+            run.push(p.clone());
+        }
+    }
+    run
+}
+
 /// The names of `failing` (as the exit runner prints them) that name a script which never ran
 /// to an end (`not run: out of time`), as script ids.
 pub fn not_run_ids(failing: &[String]) -> BTreeSet<String> {

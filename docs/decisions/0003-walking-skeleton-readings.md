@@ -46,3 +46,5 @@ Where the plan or design left room, Stage 6 chose the following. Any can be over
   restriction was removed. This means user-level instructions, and any user-level
   hooks, apply to unattended agents. Agents also tend to add a `Co-Authored-By`
   trailer, which is Claude Code's own default.
+  Amended by decision 4283: the owner's auto-memory index is not loaded unless the
+  project asks.
