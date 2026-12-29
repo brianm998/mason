@@ -12,6 +12,7 @@ use crate::releases::commands::{Out, Refusal};
 use mason_core::release_night::{Request, Window};
 use mason_core::ProjectId;
 use serde_json::{json, Value};
+use std::sync::Arc;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Ask {
@@ -53,7 +54,7 @@ pub(crate) fn skipped_now(d: &Daemon, project: &str, now: u64, tz_min: i32) -> b
 }
 
 /// `{request, projects}`, as `POST /releases/night/request` takes it.
-pub(crate) fn from_json(d: &Daemon, body: &Value, now: u64, tz_min: i32) -> Out {
+pub(crate) fn from_json(d: &Arc<Daemon>, body: &Value, now: u64, tz_min: i32) -> Out {
     let what = match body["request"].as_str() {
         Some("first") => Ask::First,
         Some("skip") => Ask::Skip,
@@ -83,7 +84,7 @@ fn change(night: &mut Night, what: Ask, projects: &[String]) {
 }
 
 /// What to say about a project whose request will not lead to a build as things stand.
-fn idle(d: &Daemon, pid: ProjectId, project: &ProjectCfg) -> Option<String> {
+fn idle(d: &Arc<Daemon>, pid: ProjectId, project: &ProjectCfg) -> Option<String> {
     let trains = scheduled(d, pid, project);
     let name = &project.id;
     if trains.is_empty() {
@@ -106,7 +107,7 @@ fn idle(d: &Daemon, pid: ProjectId, project: &ProjectCfg) -> Option<String> {
 
 /// Record a request for the night `now` belongs to. All the projects are checked before any is
 /// recorded.
-pub fn set(d: &Daemon, what: Ask, projects: &[String], now: u64, tz_min: i32) -> Out {
+pub fn set(d: &Arc<Daemon>, what: Ask, projects: &[String], now: u64, tz_min: i32) -> Out {
     let mode = d.cfg.release_window.mode;
     if mode == Mode::Off {
         return Err(Refusal::new(

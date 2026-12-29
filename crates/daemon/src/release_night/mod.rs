@@ -98,7 +98,7 @@ fn tickets_since(project: &ProjectCfg, train: &str, since: Option<&str>) -> Resu
 
 /// The trains of a project the night looks at: those with an enabled release schedule that has
 /// `at` or `after_run`, each with that schedule.
-fn scheduled(d: &Daemon, pid: ProjectId, project: &ProjectCfg) -> Vec<(Spec, Settings, String)> {
+fn scheduled(d: &Arc<Daemon>, pid: ProjectId, project: &ProjectCfg) -> Vec<(Spec, Settings, String)> {
     all_specs(project)
         .into_iter()
         .filter_map(|spec| {
