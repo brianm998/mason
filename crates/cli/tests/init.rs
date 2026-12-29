@@ -8,6 +8,9 @@
 // Unix-only: the fixtures are `#!/bin/sh` agent stubs and `std::os::unix` permissions. Windows
 // coverage comes with the later port tasks.
 
+#[path = "../../daemon/tests/support/clean.rs"]
+mod clean;
+
 use std::path::{Path, PathBuf};
 use std::process::{Command, Output};
 
@@ -37,7 +40,7 @@ fn git(dir: &Path, args: &[&str]) -> String {
 }
 
 fn fixture(files: &[(&str, &str)]) -> Fixture {
-    let dir = tempfile::tempdir().unwrap();
+    let dir = clean::root();
     let repo = dir.path().join("My Repo");
     std::fs::create_dir_all(&repo).unwrap();
     git(&repo, &["init", "-q", "-b", "main"]);
@@ -66,16 +69,8 @@ fn fixture(files: &[(&str, &str)]) -> Fixture {
 }
 
 impl Fixture {
-    /// The throwaway agents come before any real `claude` or `codex` of whoever runs the tests.
-    fn path(&self) -> std::ffi::OsString {
-        let mut dirs = vec![self._dir.path().join("home/.local/bin")];
-        dirs.extend(std::env::split_paths(
-            &std::env::var_os("PATH").unwrap_or_default(),
-        ));
-        std::env::join_paths(dirs).unwrap()
-    }
     fn mason(&self, args: &[&str]) -> Output {
-        Command::new(env!("CARGO_BIN_EXE_mason"))
+        clean::command(self._dir.path(), env!("CARGO_BIN_EXE_mason"))
             .args([
                 "--config-dir",
                 self.config.to_str().unwrap(),
@@ -85,14 +80,12 @@ impl Fixture {
             .args(args)
             .current_dir(&self.repo)
             .stdin(std::process::Stdio::null())
-            .env("HOME", self._dir.path().join("home"))
-            .env("PATH", self.path())
             .output()
             .unwrap()
     }
     /// Like `mason`, with environment variables set (and `GITHUB_TOKEN` otherwise unset).
     fn mason_env(&self, args: &[&str], env: &[(&str, &str)]) -> Output {
-        Command::new(env!("CARGO_BIN_EXE_mason"))
+        clean::command(self._dir.path(), env!("CARGO_BIN_EXE_mason"))
             .args([
                 "--config-dir",
                 self.config.to_str().unwrap(),
@@ -103,8 +96,6 @@ impl Fixture {
             .current_dir(&self.repo)
             .stdin(std::process::Stdio::null())
             .env_remove("GITHUB_TOKEN")
-            .env("HOME", self._dir.path().join("home"))
-            .env("PATH", self.path())
             .env("MASON_NO_OPEN", "1")
             .envs(env.iter().copied())
             .output()
@@ -405,7 +396,7 @@ fn each_refusal_says_what_to_do_and_writes_nothing() {
     assert!(!f.overlay().exists() && !f.config.exists());
     assert_eq!(git(&f.repo, &["branch", "--list", "mason/*"]), "");
     // Not a repository at all.
-    let o = Command::new(env!("CARGO_BIN_EXE_mason"))
+    let o = clean::command(f._dir.path(), env!("CARGO_BIN_EXE_mason"))
         .args(["--config-dir", f.config.to_str().unwrap(), "init", "--yes"])
         .current_dir(f.config.parent().unwrap())
         .output()
@@ -414,7 +405,7 @@ fn each_refusal_says_what_to_do_and_writes_nothing() {
     // No commits.
     let empty = tempfile::tempdir().unwrap();
     git(empty.path(), &["init", "-q", "-b", "main"]);
-    let o = Command::new(env!("CARGO_BIN_EXE_mason"))
+    let o = clean::command(f._dir.path(), env!("CARGO_BIN_EXE_mason"))
         .args([
             "--config-dir",
             f.config.to_str().unwrap(),
@@ -423,7 +414,6 @@ fn each_refusal_says_what_to_do_and_writes_nothing() {
             "--no-prove",
         ])
         .current_dir(empty.path())
-        .env("HOME", f._dir.path().join("home"))
         .output()
         .unwrap();
     refused(&o, "no commits");
@@ -727,7 +717,7 @@ fn remove_keeps_notes_that_were_edited_and_deletes_a_file_that_was_only_ours() {
 #[test]
 fn doctor_warns_when_mason_on_path_is_someone_elses() {
     let f = fixture(&[]);
-    let bin = f.config.parent().unwrap().join("bin");
+    let bin = f.config.parent().unwrap().join("stubs");
     std::fs::create_dir_all(&bin).unwrap();
     let fake = bin.join("mason");
     std::fs::write(&fake, "#!/bin/sh\necho 'Bricks are great: mason_cli 0.1'\n").unwrap();
@@ -735,12 +725,7 @@ fn doctor_warns_when_mason_on_path_is_someone_elses() {
         .args(["+x", fake.to_str().unwrap()])
         .status()
         .unwrap();
-    let path = format!(
-        "{}:{}",
-        bin.display(),
-        std::env::var("PATH").unwrap_or_default()
-    );
-    let o = Command::new(env!("CARGO_BIN_EXE_mason"))
+    let o = clean::command(f._dir.path(), env!("CARGO_BIN_EXE_mason"))
         .args([
             "--config-dir",
             f.config.to_str().unwrap(),
@@ -748,7 +733,6 @@ fn doctor_warns_when_mason_on_path_is_someone_elses() {
             f.data.to_str().unwrap(),
             "doctor",
         ])
-        .env("PATH", path)
         .output()
         .unwrap();
     let out = text(&o);
@@ -759,7 +743,7 @@ fn doctor_warns_when_mason_on_path_is_someone_elses() {
         "{out}"
     );
     // With no mason on PATH at all, it says so instead.
-    let o = Command::new(env!("CARGO_BIN_EXE_mason"))
+    let o = clean::command(f._dir.path(), env!("CARGO_BIN_EXE_mason"))
         .args([
             "--config-dir",
             f.config.to_str().unwrap(),

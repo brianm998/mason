@@ -11,18 +11,19 @@ set -euo pipefail
 cd "$(git rev-parse --show-toplevel)"
 command -v python3 >/dev/null || { echo "s379 needs python3 (its fake phone)" >&2; exit 1; }
 root=$(mktemp -d /tmp/mason-s379.XXXXXX); daemon=""
+e2e_env "$root"
 cleanup() { [ -n "$daemon" ] && kill -9 "$daemon" 2>/dev/null || true; rm -rf "$root"; }
 trap cleanup EXIT
 cargo build -q --features mason-daemon/test-config --workspace --bins
 bin=target/debug
 owner=${USER:-owner}
 free() { python3 -c 'import socket; s=socket.socket(); s.bind(("127.0.0.1",0)); print(s.getsockname()[1])'; }
-port=$(free); lanport=$(free)
+lanport=$(free)
 mkdir -p "$root/c"
 m() { "$bin/mason" --data-dir "$root/d" --config-dir "$root/c" "$@"; }
 fail() { echo "FAIL: $*" >&2; tail -20 "$root/masond.log" >&2 || true; exit 1; }
 start() {
-  "$bin/masond" --data-dir "$root/d" --config-dir "$root/c" --port "$port" --owner "$owner" "$@" 2>>"$root/masond.log" &
+  "$bin/masond" --data-dir "$root/d" --config-dir "$root/c" --port 0 --owner "$owner" "$@" 2>>"$root/masond.log" &
   daemon=$!
   daemon_wait "$daemon" "$root/masond.log" m status || fail "masond did not start"
 }
@@ -31,7 +32,7 @@ stop() { [ -n "$daemon" ] || return 0; kill "$daemon"; wait "$daemon" 2>/dev/nul
 echo "== 1. bad values are refused"
 for bad in 'hosts = "x"' 'hosts = ["a b"]' 'hosts = [3]' 'bind = []' 'bind = ["nope"]' 'bind = "0.0.0.0"'; do
   printf '[lan]\nenabled = true\nport = %s\n%s\n' "$lanport" "$bad" > "$root/c/daemon.toml"
-  if "$bin/masond" --data-dir "$root/d" --config-dir "$root/c" --port "$port" 2>"$root/bad.log"; then fail "accepted: $bad"; fi
+  if "$bin/masond" --data-dir "$root/d" --config-dir "$root/c" --port 0 2>"$root/bad.log"; then fail "accepted: $bad"; fi
   grep -q "daemon.toml: lan\.\(hosts\|bind\)" "$root/bad.log" || fail "did not name the setting for $bad: $(cat "$root/bad.log")"
 done
 echo "PASS: bad hosts/bind are refused, naming daemon.toml"

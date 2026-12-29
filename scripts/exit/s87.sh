@@ -8,6 +8,7 @@ set -euo pipefail
 . "$(dirname "${BASH_SOURCE[0]}")/../lib/e2e.sh"
 cd "$(dirname "$0")/../.."
 root=$(mktemp -d /tmp/mason-s87.XXXXXX); pids=()
+e2e_env "$root"
 cleanup() { for p in "${pids[@]:-}"; do [ -n "$p" ] && kill -9 "$p" 2>/dev/null || true; done; rm -rf "$root"; }
 trap cleanup EXIT
 cargo build -q --features mason-daemon/test-config -p mason-daemon --bins -p mason-step-host --bins -p mason-adapters 2>/dev/null || cargo build -q --features mason-daemon/test-config --workspace --bins
@@ -17,7 +18,7 @@ sha=0123456789abcdef0123456789abcdef01234567
 rt=$d/runtimes/$sha; mkdir -p "$rt"
 for b in masond step-host mason-mcp; do cp "$bin/$b" "$rt/$b"; done
 touch "$rt/READY"; echo "$sha" > "$d/runtimes/current"
-args=(--managed --port 0 --data-dir "$d" --config-dir "$c" --host-bin "$bin/step-host" --mcp-bin "$bin/mason-mcp" --heartbeat-ms 100 --sweep-ms 3600000)
+args=(--managed --data-dir "$d" --config-dir "$c" --host-bin "$bin/step-host" --mcp-bin "$bin/mason-mcp" --heartbeat-ms 100 --sweep-ms 3600000)
 
 echo "== 1. a held port, three managed starts"
 python3 -I -c '
@@ -43,7 +44,7 @@ set +e; "$bin/masond" "${args[@]}" --port "$port" 2>/dev/null; set -e
 echo "== 2. a stale daemon.json naming a live, unrelated pid"
 sleep 600 & other=$!; pids+=($other)
 printf '{"pid":%s,"port":1,"started_ms":1}' "$other" > "$d/daemon.json"
-"$bin/masond" "${args[@]}" 2>"$root/masond.log" &
+"$bin/masond" "${args[@]}" --port 0 2>"$root/masond.log" &
 dpid=$!; pids+=($dpid)
 for _ in $(seq 1 100); do
   kill -0 "$dpid" 2>/dev/null || { cat "$root/masond.log" >&2; echo "masond exited" >&2; exit 1; }

@@ -15,6 +15,7 @@ cd "$(git rev-parse --show-toplevel)"
 unset MASON_TASK MASON_STEP MASON_TITLE MASON_STEP_KIND
 command -v python3 >/dev/null || { echo "s130 needs python3" >&2; exit 1; }
 root=$(mktemp -d /tmp/mason-s130.XXXXXX); daemon=""
+e2e_env "$root"
 cleanup() {
   pkill -9 -f "mason-s130-" 2>/dev/null || true
   [ -n "$daemon" ] && kill -9 "$daemon" 2>/dev/null || true

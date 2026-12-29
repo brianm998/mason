@@ -118,7 +118,8 @@ fn run_job_logged(
     envs: &[(&str, &str)],
     log: Option<&Path>,
 ) -> std::process::ExitStatus {
-    let mut c = Command::new(env!("CARGO_BIN_EXE_masond"));
+    let env_root = crate::support::clean::root();
+    let mut c = crate::support::clean::command(env_root.path(), env!("CARGO_BIN_EXE_masond"));
     c.arg("covmap-job")
         .current_dir(wt)
         .env("MASON_COVMAP_COMMIT", "abcdef0123")
