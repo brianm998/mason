@@ -4043,62 +4043,63 @@ impl TestChecks {
                     && crate::test_groups::groups_of(&self.slots.d, &self.project).is_some();
                 // `len` is the longest command made of a pick: the list left out is shortened to
                 // fit it, and one that cannot be leaves nothing out; the pick itself still stands.
-                let grouped = |n: crate::scope::Narrow,
-                               suite: &mason_testing::Suite,
-                               len: &dyn Fn(&crate::scope::Narrow) -> usize| {
-                    let crate::scope::Narrow::Targets(picked) = &n else {
-                        return (n, None);
+                let grouped =
+                    |n: crate::scope::Narrow,
+                     suite: &mason_testing::Suite,
+                     len: &dyn Fn(&crate::scope::Narrow) -> usize| {
+                        let crate::scope::Narrow::Targets(picked) = &n else {
+                            return (n, None);
+                        };
+                        let pkgs = groups_apply
+                            .then(|| crate::group_run::packages_of(&self.wt))
+                            .flatten();
+                        let Some(pkgs) = pkgs else {
+                            return (n, None);
+                        };
+                        let known = crate::filtercheck::universe(&self.wt).tests;
+                        let mut forced = crate::group_run::changed_tests(&self.wt, &dev.base_ref);
+                        forced.extend(red.iter().flatten().cloned());
+                        forced.extend(
+                            self.slots
+                                .d
+                                .store
+                                .task_step_reds(self.task)
+                                .unwrap_or_default()
+                                .into_iter()
+                                .flat_map(|(_, names)| names),
+                        );
+                        forced.extend(
+                            known
+                                .iter()
+                                .filter(|k| orig_scope.tests.iter().any(|f| k.full.contains(f)))
+                                .map(|k| k.full.clone()),
+                        );
+                        let mut suites = vec![suite.name.clone()];
+                        // A light check suite's tests are mostly timed under the whole suite.
+                        if suite.check.is_some() {
+                            suites.push(crate::suites::CARGO_SUITE.to_string());
+                        }
+                        let mut plan = crate::group_run::Plan {
+                            d: &self.slots.d,
+                            project: &self.project,
+                            suites,
+                            step: mason_core::test_groups::Step::Develop,
+                            forced,
+                            credited: Default::default(),
+                        };
+                        let built = crate::group_run::fit_left_out(
+                            &mut plan,
+                            |p| {
+                                let f = crate::group_run::apply(p, &pkgs, &known, picked);
+                                (crate::scope::Narrow::Targets(f.lines.clone()), f)
+                            },
+                            |n| len(n) <= crate::suites::NARROWED_COMMAND_MAX_BYTES,
+                        );
+                        match built {
+                            Some((filtered, f)) if !f.left.is_empty() => (filtered, Some(f)),
+                            _ => (n, None),
+                        }
                     };
-                    let pkgs = groups_apply
-                        .then(|| crate::group_run::packages_of(&self.wt))
-                        .flatten();
-                    let Some(pkgs) = pkgs else {
-                        return (n, None);
-                    };
-                    let known = crate::filtercheck::universe(&self.wt).tests;
-                    let mut forced = crate::group_run::changed_tests(&self.wt, &dev.base_ref);
-                    forced.extend(red.iter().flatten().cloned());
-                    forced.extend(
-                        self.slots
-                            .d
-                            .store
-                            .task_step_reds(self.task)
-                            .unwrap_or_default()
-                            .into_iter()
-                            .flat_map(|(_, names)| names),
-                    );
-                    forced.extend(
-                        known
-                            .iter()
-                            .filter(|k| orig_scope.tests.iter().any(|f| k.full.contains(f)))
-                            .map(|k| k.full.clone()),
-                    );
-                    let mut suites = vec![suite.name.clone()];
-                    // A light check suite's tests are mostly timed under the whole suite.
-                    if suite.check.is_some() {
-                        suites.push(crate::suites::CARGO_SUITE.to_string());
-                    }
-                    let mut plan = crate::group_run::Plan {
-                        d: &self.slots.d,
-                        project: &self.project,
-                        suites,
-                        step: mason_core::test_groups::Step::Develop,
-                        forced,
-                        credited: Default::default(),
-                    };
-                    let built = crate::group_run::fit_left_out(
-                        &mut plan,
-                        |p| {
-                            let f = crate::group_run::apply(p, &pkgs, &known, picked);
-                            (crate::scope::Narrow::Targets(f.lines.clone()), f)
-                        },
-                        |n| len(n) <= crate::suites::NARROWED_COMMAND_MAX_BYTES,
-                    );
-                    match built {
-                        Some((filtered, f)) if !f.left.is_empty() => (filtered, Some(f)),
-                        _ => (n, None),
-                    }
-                };
                 // What a changed path can be named in: the commands that run and build the suite.
                 let named = [
                     Some(suite.command.as_str()),
@@ -4225,8 +4226,9 @@ impl TestChecks {
                         // Only the change's own pick is filtered: named packages run whole.
                         let changed = changed.map(|n| match suite.dev_command.as_deref() {
                             Some(_) if tests_mode => {
-                                let len =
-                                    |n: &crate::scope::Narrow| crate::suites::narrowed_len(&suite, n);
+                                let len = |n: &crate::scope::Narrow| {
+                                    crate::suites::narrowed_len(&suite, n)
+                                };
                                 let (n, f) = grouped(n, &suite, &len);
                                 if let Some(f) = f {
                                     groups_said = Some(f);
