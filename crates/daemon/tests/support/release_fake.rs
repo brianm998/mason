@@ -571,7 +571,15 @@ impl ReleaseProvider for FakeRelease {
                 s.visibility = v.or(s.visibility);
                 s.failures = f;
             }
-            None => s.evidence = None,
+            // Nothing scripted: no runner took the job this time either, so the next
+            // attempt ends as this one did.
+            None => {
+                for x in s.failures.iter_mut().flat_map(|f| &mut f.runs) {
+                    if asked.iter().any(|a| a.0 == x.id) {
+                        x.attempt += 1;
+                    }
+                }
+            }
         }
         Ok(asked)
     }
