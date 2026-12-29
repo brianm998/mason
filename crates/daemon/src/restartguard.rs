@@ -86,7 +86,7 @@ pub(crate) fn batch_of(d: &Daemon, t: &Task) -> Batch {
 }
 
 /// The wait for capacity or for another task that `t` is in.
-fn waiting(d: &Daemon, t: &Task) -> Option<String> {
+pub(crate) fn waiting(d: &Daemon, t: &Task) -> Option<String> {
     let others = |ids: &mut dyn Iterator<Item = &TaskId>| {
         ids.map(|b| format!("#{}", b.0))
             .collect::<Vec<_>>()
