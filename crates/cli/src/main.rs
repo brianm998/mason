@@ -75,6 +75,7 @@ mod prompts;
 mod provider_bench;
 mod provider_cmd;
 mod provider_test;
+mod push;
 mod release;
 mod remote;
 mod remove;
@@ -141,6 +142,12 @@ mason: command-line client for the MASON pipeline
   mason task submit <branch> --project P [--title T] [--body-file F] [--review|--no-review]
                                       hand a pushed, finished branch to the pipeline: it starts at the test
                                       step, is reviewed and lands like any task (--no-review: owner only)
+  mason push [--project P] [--override REASON]
+                                      push this worktree's commits to the base only after the lint tier,
+                                      the build and the selected tests are green on them (--override: lint
+                                      and the build only, recorded, and the tip tested at once)
+  mason push --install-hook [--project P]
+                                      a pre-push hook that refuses a plain push to the base
   mason task approve-protected <id> [--off]   owner only: approve the task's protected file changes in
                                       advance (holds = owner), or stop doing so
   mason express on [--project P] [--hours H] --reason R | off | status
@@ -1144,6 +1151,10 @@ fn main() {
             resources::run(&d, uses, label, &command, outside.as_ref(), origin)
                 .unwrap_or_else(|e| die(&e)),
         );
+    }
+    if cmd == "push" {
+        act_as_owner();
+        exit(push::run(&d, &std::mem::take(&mut a.rest)).unwrap_or_else(|e| die(&e)));
     }
     if cmd == "hold" {
         let mut uses = resources::parse_needs(
@@ -4323,6 +4334,9 @@ fn main() {
                     println!("  warning: {}", w.as_str().unwrap_or("?"));
                 }
                 if let Some(l) = p["express"].as_str() {
+                    println!("  {l}");
+                }
+                if let Some(l) = p["unproven"].as_str() {
                     println!("  {l}");
                 }
                 for l in develop_red_lines(p, verbose) {

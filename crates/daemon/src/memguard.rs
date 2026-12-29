@@ -122,8 +122,8 @@ pub struct Memguard {
 struct St {
     /// While new steps are held: the memory free and compressed, in MB.
     low: Option<(u64, u64)>,
-    /// The last stop of each host directory, for [`SHOWN_MS`].
-    stops: BTreeMap<PathBuf, Stop>,
+    /// The last stop of each host directory, for [`SHOWN_MS`], and how often it was stopped.
+    stops: BTreeMap<PathBuf, (Stop, u32)>,
 }
 
 impl Memguard {
@@ -134,21 +134,29 @@ impl Memguard {
     /// Take in the stops recorded under `roots`, and forget the old ones.
     pub fn collect(&self, roots: &[PathBuf], now: u64) {
         let fresh = |s: &Stop| now.saturating_sub(s.at_ms) < SHOWN_MS;
-        let found: Vec<(PathBuf, Stop)> = roots
+        let found: Vec<(PathBuf, Stop, u32)> = roots
             .iter()
             .filter_map(|r| std::fs::read_dir(r).ok())
             .flat_map(|d| d.flatten())
             .map(|e| e.path())
             .filter_map(|p| Stop::read(&p).map(|s| (p, s)))
             .filter(|(_, s)| fresh(s))
+            .map(|(p, s)| {
+                let noted = noted_stops(&p);
+                (p, s, noted)
+            })
             .collect();
         let mut st = self.lock();
-        st.stops.retain(|_, s| fresh(s));
-        for (dir, s) in found {
-            if st.stops.get(&dir) != Some(&s) {
+        st.stops.retain(|_, (s, _)| fresh(s));
+        for (dir, s, noted) in found {
+            let seen = st.stops.get(&dir);
+            let mut times = seen.map_or(0, |(_, n)| *n);
+            if seen.map(|(last, _)| last) != Some(&s) {
                 tracing::warn!(host = %dir.display(), "{}", s.text());
-                st.stops.insert(dir, s);
+                times += 1;
             }
+            // The host notes each of its stops, also those between two readings here.
+            st.stops.insert(dir, (s, times.max(noted)));
         }
     }
 
@@ -168,12 +176,20 @@ impl Memguard {
                 ),
             )
         });
-        let stops = st.stops.iter().map(|(dir, s)| {
+        // One alert for each step's host, whose key stays: a further stop changes the text
+        // only, so it is not announced again and an acknowledgement holds.
+        let stops = st.stops.iter().map(|(dir, (s, times))| {
             let id = name_of(dir);
+            let mut text = s.text();
+            if *times > 1 {
+                if let Some((mark, last)) = text.split_once(": ") {
+                    text = format!("{mark} {times} times, last: {last}");
+                }
+            }
             (
-                format!("memory_stop:{id}:{}", s.at_ms),
+                format!("memory_stop:{id}"),
                 "environment".to_string(),
-                format!("{id}: {}", s.text()),
+                format!("{id}: {text}"),
             )
         });
         low.into_iter().chain(stops).collect()
@@ -183,6 +199,17 @@ impl Memguard {
 fn name_of(dir: &Path) -> String {
     dir.file_name()
         .map_or_else(String::new, |n| n.to_string_lossy().into_owned())
+}
+
+/// How many stops at the memory limit the host in `dir` has written down, one line each
+/// (`mason_step_host::registry::note_stop`).
+fn noted_stops(dir: &Path) -> u32 {
+    let text = std::fs::read_to_string(dir.join("stops")).unwrap_or_default();
+    let ours = |l: &&str| {
+        l.split_once(' ')
+            .is_some_and(|(_, rest)| rest.starts_with("memory limit: "))
+    };
+    text.lines().filter(ours).count() as u32
 }
 
 /// Where the hosts of this machine's steps are: the coordinator's, and a node's jobs.
@@ -365,10 +392,7 @@ mod tests {
         g.collect(&[d.path().to_path_buf(), d.path().join("none")], stop.at_ms);
         let alerts = g.alerts();
         assert_eq!(alerts.len(), 1, "{alerts:?}");
-        assert_eq!(
-            alerts[0].0,
-            format!("memory_stop:t7-test-r1:{}", stop.at_ms)
-        );
+        assert_eq!(alerts[0].0, "memory_stop:t7-test-r1");
         assert_eq!(alerts[0].1, "environment");
         assert_eq!(
             mason_core::notify::place_of(&alerts[0].0, &alerts[0].1),
@@ -382,5 +406,61 @@ mod tests {
         );
         g.collect(&[d.path().to_path_buf()], stop.at_ms + SHOWN_MS);
         assert!(g.alerts().is_empty());
+    }
+
+    #[test]
+    fn repeated_stops_of_a_step_are_one_alert_that_counts_them() {
+        let d = tempfile::tempdir().unwrap();
+        let host = |name: &str| {
+            let p = d.path().join(name);
+            std::fs::create_dir(&p).unwrap();
+            p
+        };
+        let (a, b) = (host("t7r1-1"), host("t8r2-1"));
+        let stop = |dir: &Path, pid: u32, at_ms: u64| {
+            let why = Why::Limit { limit_mb: 32 * GB };
+            let mut s = Stop::new(why, pid, 40 * GB, dir, false);
+            s.program = "/usr/bin/star".into();
+            s.at_ms = at_ms;
+            s.write(dir).unwrap();
+        };
+        let roots = [d.path().to_path_buf()];
+        let g = Memguard::default();
+        let collect = |at| {
+            g.collect(&roots, at);
+            g.alerts()
+        };
+
+        stop(&a, u32::MAX - 2, 1000);
+        let first = collect(1000);
+        assert_eq!(first.len(), 1, "{first:?}");
+        assert!(!first[0].2.contains("times"), "{first:?}");
+
+        stop(&a, u32::MAX - 1, 2000);
+        let second = collect(2000);
+        assert_eq!(second.len(), 1, "{second:?}");
+        assert_eq!(second[0].0, first[0].0);
+        let said = format!(
+            "t7r1-1: stopped at the memory limit 2 times, last: star (pid {}) used 40.0 GB",
+            u32::MAX - 1
+        );
+        assert!(second[0].2.starts_with(&said), "{second:?}");
+        // The same record read again is no further stop.
+        assert_eq!(collect(3000), second);
+
+        // What the host noted between two readings counts too.
+        for _ in 0..5 {
+            mason_step_host::registry::note_stop(&a, "memory limit", "again");
+        }
+        mason_step_host::registry::note_stop(&a, "memory guard", "another matter");
+        assert!(collect(4000)[0].2.contains(" 5 times, last: "));
+
+        stop(&b, u32::MAX, 5000);
+        let both = collect(5000);
+        let keys: Vec<&str> = both.iter().map(|x| x.0.as_str()).collect();
+        assert_eq!(keys, ["memory_stop:t7r1-1", "memory_stop:t8r2-1"]);
+        assert!(!both[1].2.contains("times"), "{both:?}");
+
+        assert!(collect(5000 + SHOWN_MS).is_empty());
     }
 }
