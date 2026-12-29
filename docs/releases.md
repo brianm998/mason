@@ -172,49 +172,101 @@ outcome, retry choice, resume point, lock key) are `crates/releases/src/release_
 
 ### A dropped job is built on this Mac (task 4335)
 
-GitHub sometimes drops a macOS job ("never got a runner"). A recipe in the **machine's
-registration file** (`~/.config/mason/projects/<P>.toml`, never the repository: these commands
-run with signing credentials) lets MASON build that job here.
+GitHub sometimes has no Mac for a job ("never got a runner"). That is not a failure of the
+release: a recipe in the **machine's registration file** (`~/.config/mason/projects/<P>.toml`,
+never the repository: these commands run with signing credentials) lets MASON build the job
+here. `mason release show` and an alert then read `GitHub had no Mac; building <job> on this Mac`.
+
+#### Recipe format
 
 ```toml
 [release.local]
-env_file = "/Users/you/.config/mason/release/djukebox.env"
+env_file = "/Users/you/.config/mason/release/star.env"
 
-[release.local.jobs."macOS App"]     # a name `[release.steps]` maps
-command = "./release_darwin.sh --mac"
-files = ["dist/DJukebox-{version}.dmg"]
-time_limit = "60m"                   # default 60m
-# uploads = true                     # the command uploads to a store
+[release.local.jobs."OpenCV"]           # the job's name, as `[release.steps]` maps it
+command = "./scripts/build-opencv.sh"   # run in a clone at the tag's sha
+files = ["out/opencv.tar.gz"]           # paths in the clone that it makes
+artifact = "opencv-macos"               # the workflow artifact these files stand in for
+
+[release.local.jobs."Signed release"]
+needs = ["OpenCV", "ffmpeg"]            # jobs whose files it uses
+command = """
+tar -xzf "$MASON_INPUTS/opencv-macos/opencv.tar.gz"
+tar -xzf "$MASON_INPUTS/ffmpeg-macos/ffmpeg.tar.gz"
+./release_darwin.sh
+"""
+files = ["dist/Star-{version}.dmg"]
+time_limit = "90m"                      # default 60m
+
+[release.local.jobs."TestFlight"]
+needs = ["OpenCV", "ffmpeg"]
+command = "./scripts/testflight.sh"
+uploads = true                          # the command uploads to a store
+marks_upload = true                     # it creates "$MASON_UPLOAD_MARK" before it uploads
 ```
+
+| key | meaning |
+|---|---|
+| `command` | Run by the shell in the clone, with `VERSION`, `BUILD_NUMBER`, `MASON_INPUTS`, `MASON_UPLOAD_MARK` and the `env_file` values. |
+| `files` | Files it makes, relative to the clone; `{version}` and `{build}` are filled in. |
+| `needs` | Names of the run's jobs whose files the command uses. Default none. |
+| `artifact` | The name of the workflow artifact the job uploads on GitHub. Default: the job's name. |
+| `time_limit` | A duration. Default `60m`. |
+| `uploads` | The command uploads to a store, though the job's name is not mapped to `destinations:*`. |
+| `marks_upload` | The command creates the file `$MASON_UPLOAD_MARK` before it uploads anything. |
+
+**Inputs.** `$MASON_INPUTS` is a directory with one folder per artifact of the run's passed GitHub
+jobs, named as the artifact, holding the artifact's files (as `actions/download-artifact` without
+a `name` lays them out). A needed job that was built here puts its `files`, by file name, in the
+folder named by its `artifact`, else by the job. So set `artifact` on the producing recipe to the
+workflow's artifact name and a command reads the same path wherever the job was built. The
+directory is empty for a recipe without `needs`.
 
 A project without recipes behaves as before.
 
-- **When.** A job with a recipe that never got a runner on its run's first attempt is built here
-  at once. It is not when another job failed of its own. If this Mac has no room for 30 minutes,
-  or the command fails before any upload began, the GitHub reruns and their window go on as
-  above. A job is never on GitHub and here at the same time. Once a job is built here, only the
-  others are rerun on GitHub, each alone.
-- **How.** In a dedicated clone, `<data>/releases/<project>/local/clone`, at the tag's sha, with
-  `VERSION`, `BUILD_NUMBER` and the `env_file` values set for that process only. The log
-  (`local/<tag>/<job>.log`) is redacted of them. It holds a `compile` lease, and one local release
-  job runs at a time on the machine. MASON records `security list-keychains` before the job and
-  restores it after, also after a kill, a time limit or a daemon restart. Nothing may open a
-  dialog or appear on the screen; a job that waits for one ends at its time limit.
+- **When.** A job with a recipe that never got a runner is built here at once, on any attempt of
+  the run, when no attempt of it ever ran a step of an upload (a job that uploads: no step at
+  all). If MASON cannot read the earlier attempts, only the first attempt counts. It is not built
+  while another job of the run failed of its own: fix or rerun that (`mason release retry`), and a
+  job dropped then is built here.
+- **Jobs that depend on a dropped one.** GitHub skips them. A skipped job whose recipe `needs` a
+  job that was dropped or built here is built here too, after what it needs. `needs` is how MASON
+  knows the dependency, so list every job whose output the command uses. A dropped or skipped job
+  that has no recipe still needs GitHub, and the build says which. Only jobs `[release.steps]`
+  maps (not to `draft`) are waited for.
+- **Trying again.** A local failure before any upload is not final: GitHub's reruns go on, and the
+  job is tried here once more when GitHub drops it again, or when GitHub cannot go on (its window
+  closed, or a rerun refused). Two local tries per job (an owner retry gives two more). The build
+  fails only when neither can go on, and the reason names both.
+- **Room.** A local job takes a `compile` lease in the release work class, which ranks ahead of
+  landing, test and develop work (`[order] classes`), so it is next when a unit frees; nothing
+  running is stopped. With no room in 30 minutes GitHub is asked again. When GitHub cannot go on,
+  MASON keeps waiting.
+- **One at a time.** A job is never on GitHub and here at the same time. One local release job
+  runs at a time on the machine. Jobs that upload go last, and only when nothing else is left that
+  GitHub would have to run; after an upload from here GitHub is not asked again for that build.
+- **How.** In a dedicated clone, `<data>/releases/<project>/local/clone`, at the tag's sha. MASON
+  refuses when the tag on the remote is not at that sha, or the sha is not on the project's base
+  or `release/<train>` branch. The `env_file` values are set for that process only and the log
+  (`local/<tag>/<job>.log`) is redacted of them. MASON records `security list-keychains` before
+  the job and restores it after, also after a kill, a time limit or a daemon restart. Nothing may
+  open a dialog or appear on the screen; a job that waits for one ends at its time limit.
 - **Uploads happen once.** A job whose name is mapped to `destinations:*`, or whose recipe says
   `uploads = true`, is never run again once its command started: if it fails, is interrupted or
-  its end is unclear, the build is `unconfirmed`, and you look at the store. A command says it
-  began an upload by printing `::release-step destinations:<name> start`; any job that printed it
-  is treated the same way. Set `uploads = true` when the upload is a *step* of the job in the
-  workflow, because a job GitHub never ran shows no steps.
-- **The draft.** When every other job passed, MASON takes the run's artifacts and the recipe's
-  `files`, and uploads those that match `[train.assets] patterns` (and their `.minisig`) into the
-  same draft, replacing a file of the same name. A release that is not a draft is refused. The
-  `draft` step then checks as usual.
+  its end is unclear, the build is `unconfirmed`, and you look at the store. With
+  `marks_upload = true`, one that ended before it created `$MASON_UPLOAD_MARK` uploaded nothing
+  and may be run again. Any job that created the file, or printed
+  `::release-step destinations:<name> start`, is taken to have uploaded. Set `uploads = true` when
+  the upload is a *step* of the job in the workflow, because a job GitHub never ran shows no steps.
+- **The draft.** When nothing is left, MASON takes the run's artifacts and the recipes' `files`,
+  uploads those that match `[train.assets] patterns` (and their `.minisig`) into the same draft,
+  replacing a file of the same name. A release that is not a draft is refused. The `draft` step
+  then checks as usual.
 - **Shown as.** `mason release show` and the build page read `built on this Mac (Xcode X)` on the
   `job:<name>` step. GitHub's Xcode may differ (djukebox pins 27.2; this Mac has 27.3).
-- **Restart.** A daemon restart (a self-update too) stops a local job that is running: its
-  command is killed and the keychain list restored. It is not started again here; it goes back to
-  GitHub, or the build is `unconfirmed` if it uploads.
+- **Restart.** A daemon restart (a self-update too) kills a local job's command and restores the
+  keychain list. It is then started again here from the beginning, without counting as a try,
+  unless it may have uploaded (above): then the build is `unconfirmed`.
 - **Retry.** After an upload from this Mac, `mason release retry` starts a new build instead of
   rerunning the old run, which could upload again.
 
