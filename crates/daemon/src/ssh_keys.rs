@@ -67,7 +67,9 @@ pub fn held(d: &Daemon, project: &str) -> bool {
 
 /// Lift the hold, let what waited go on.
 pub fn lift(d: &Arc<Daemon>, project: &str) {
-    let _ = d.store.remove_pauses_of(project, "landing", PAUSE_OWNER);
+    let _ = d
+        .store
+        .remove_pauses_of(project, "landing", PAUSE_OWNER, now_ms());
     seen_map(|m| m.remove(project));
     d.admit();
     d.landing().wake();
