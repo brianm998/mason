@@ -532,10 +532,10 @@ android_reason = "Not in the Android phone app yet: it has no landing batch page
 [feature.landing-batch-page]
 description = "The batch page reads state and progress first (card line, progress bar, landing estimate, stuck or warned reason, Express), then the step strip, what is happening now, the batch's tasks as task cards, red tests and repairs, the steps, suite runs and split, why these tasks (rank, plan, tasks kept out, conflict resolver runs), and links and commits; two columns on a wide window"
 swift = "done"
-compose = "todo"
+compose = "done"
 ios = "done"
 android = "todo"
-platform_reason = "The Swift and iOS monitors share the new page; the Compose monitor keeps its earlier batch page and the Android phone app has none"
+platform_reason = "The Swift, iOS and Compose monitors have the page; the Android phone app has no landing batch page"
 android_reason = "Not in the Android phone app yet: it has no landing batch page for it"
 
 [feature.landing-eta]
