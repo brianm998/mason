@@ -175,9 +175,9 @@ pub fn section(usage: &[UsageRun], turns: &[Turn], project: Option<&str>) -> Val
                 json!({"warm": t.warm, "cold": t.cold,
                        "cold_rewritten": t.cold_rewritten, "fresh": t.fresh})
             });
-            let first = (t.sessions > 0).then(|| {
-                json!({"sessions": t.sessions, "avg_written": t.first_written / t.sessions})
-            });
+            let first = (t.sessions > 0).then(
+                || json!({"sessions": t.sessions, "avg_written": t.first_written / t.sessions}),
+            );
             json!({"provider": provider, "project": project, "read_share_percent": share,
                    "tokens_written": t.written, "resumes": resumes, "first_turn": first})
         })
