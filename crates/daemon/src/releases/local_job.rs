@@ -149,6 +149,17 @@ fn redact(line: &str, secrets: &[String]) -> String {
     mason_core::redact::secrets(&line).0
 }
 
+/// When the process `pid` started: with the pid, what names it. `None`: not known.
+#[cfg(target_os = "macos")]
+pub fn started_at(pid: u32) -> Option<String> {
+    process::bsd_info(pid).flatten().map(|i| i.lstart)
+}
+
+#[cfg(not(target_os = "macos"))]
+pub fn started_at(pid: u32) -> Option<String> {
+    process::start_time(pid)
+}
+
 // ---- room and the one slot -----------------------------------------------------------------
 
 /// A request for room on this Mac; dropping it gives the room back.
@@ -395,7 +406,7 @@ impl LocalBuilds {
         if let (Some(pid), Some(started)) = (v["pid"].as_u64(), v["started"].as_str()) {
             let pid = pid as u32;
             // Only the same process: its pid may be another's by now.
-            if process::start_time(pid).as_deref() == Some(started) {
+            if started_at(pid).as_deref() == Some(started) {
                 let _ = process::signal_group(pid, Signal::Kill);
                 process::wait_until(Duration::from_secs(10), || !process::is_alive(pid));
             }
@@ -609,7 +620,7 @@ impl LocalBuilds {
         };
         let pid = child.id();
         let running = json!({
-            "keychains": keychains, "pid": pid, "started": process::start_time(pid),
+            "keychains": keychains, "pid": pid, "started": started_at(pid),
         });
         if let Err(e) = self.write_running(&running) {
             let _ = process::signal_group(pid, Signal::Kill);

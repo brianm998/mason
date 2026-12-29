@@ -96,6 +96,18 @@ fn times_ran(root: &Path) -> usize {
     std::fs::read_to_string(root.join("ran")).map_or(0, |t| t.lines().count())
 }
 
+/// The rerun on GitHub ends green, on a second attempt.
+fn passes_on_rerun(rig: &Rig) {
+    let second = RunFailures {
+        runs: vec![AttemptedRun {
+            id: "7".into(),
+            attempt: 2,
+            failed: vec![],
+        }],
+    };
+    rig.fake.script_attempt(Scenario::Ready, second);
+}
+
 fn dropped(job: &str, attempt: u32) -> RunFailures {
     RunFailures {
         runs: vec![AttemptedRun {
@@ -226,7 +238,7 @@ fn a_dropped_job_with_a_recipe_is_built_here_and_the_draft_completes() {
 #[test]
 fn a_dropped_job_without_a_recipe_is_rerun_on_github() {
     let rig = rig("macOS App", "iOS App", "true");
-    rig.fake.script_after_rerun(Scenario::Ready);
+    passes_on_rerun(&rig);
     let fin = rig.runner.start(&rig.job()).unwrap();
     assert_eq!(fin.outcome, ReleaseOutcome::Ready, "{fin:?}");
     assert_eq!((rig.fake.reruns(), times_ran(&rig.root)), (1, 0));
@@ -235,7 +247,7 @@ fn a_dropped_job_without_a_recipe_is_rerun_on_github() {
 #[test]
 fn a_local_failure_before_upload_goes_back_to_github() {
     let rig = rig("macOS App", "macOS App", "exit 1");
-    rig.fake.script_after_rerun(Scenario::Ready);
+    passes_on_rerun(&rig);
     let fin = rig.runner.start(&rig.job()).unwrap();
     assert_eq!(fin.outcome, ReleaseOutcome::Ready, "{fin:?}");
     assert_eq!((rig.fake.reruns(), times_ran(&rig.root)), (1, 1));
@@ -263,7 +275,7 @@ fn an_interrupted_local_upload_is_unconfirmed_and_not_repeated() {
         r.uploads = true;
         r.time_limit = Duration::from_secs(1);
     });
-    rig.fake.script_after_rerun(Scenario::Ready);
+    passes_on_rerun(&rig);
     let fin = rig.runner.start(&rig.job()).unwrap();
     assert_eq!(fin.outcome, ReleaseOutcome::Unconfirmed, "{fin:?}");
     assert!(
@@ -340,7 +352,7 @@ fn the_credentials_reach_only_the_command_and_no_log() {
             seen.display()
         );
     });
-    rig.fake.script_after_rerun(Scenario::Ready);
+    passes_on_rerun(&rig);
     rig.runner.start(&rig.job()).unwrap();
     assert_eq!(std::fs::read_to_string(&seen).unwrap(), SECRET);
     let log = local_log(&rig, "macOS App");
@@ -358,7 +370,7 @@ fn a_readable_credentials_file_is_refused() {
     mode(&file, 0o644);
     let why = env_file_values(&file).unwrap_err();
     assert!(why.contains("others") && !why.contains(SECRET), "{why}");
-    rig.fake.script_after_rerun(Scenario::Ready);
+    passes_on_rerun(&rig);
     let fin = rig.runner.start(&rig.job()).unwrap();
     assert_eq!(fin.outcome, ReleaseOutcome::Ready, "{fin:?}");
     assert_eq!((rig.fake.reruns(), times_ran(&rig.root)), (1, 0));
@@ -377,7 +389,7 @@ fn the_keychain_list_is_restored_after_a_killed_job() {
         );
         r.time_limit = Duration::from_secs(5);
     });
-    rig.fake.script_after_rerun(Scenario::Ready);
+    passes_on_rerun(&rig);
     rig.runner.start(&rig.job()).unwrap();
     assert!(changed.exists());
     let now = std::fs::read_to_string(rig.root.join("keychains")).unwrap();
@@ -387,7 +399,7 @@ fn the_keychain_list_is_restored_after_a_killed_job() {
 #[test]
 fn a_restart_does_not_start_a_local_job_twice() {
     let rig = rig("macOS App", "macOS App", "true");
-    rig.fake.script_after_rerun(Scenario::Ready);
+    passes_on_rerun(&rig);
     let begun = rig.runner.begin(&rig.job()).unwrap();
     // What a daemon that died mid-job left: the mark, the running command and a changed list.
     rig.store
@@ -412,7 +424,7 @@ fn a_restart_does_not_start_a_local_job_twice() {
     std::fs::create_dir_all(&releases).unwrap();
     let running = serde_json::json!({
         "pid": pid,
-        "started": mason_platform::process::start_time(pid),
+        "started": started_at(pid),
         "keychains": [KEYCHAINS.trim().trim_matches('"')],
     });
     std::fs::write(releases.join("local-running.json"), running.to_string()).unwrap();
