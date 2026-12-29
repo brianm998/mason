@@ -9,7 +9,9 @@
 use crate::support;
 use mason_core::*;
 use mason_daemon::diagcause;
+use mason_daemon::diagfollow;
 use mason_daemon::diagproblem;
+use mason_daemon::incident;
 use mason_daemon::releases::accounting::{ProjectSnap, Snap};
 use mason_daemon::releases::commands::Kit;
 use mason_daemon::releases::githost::Judge;
@@ -124,16 +126,43 @@ fn gated(rec: &Path, args: Value) -> Value {
 }
 
 fn rig(turn: impl FnOnce(&Path) -> Value, failing: bool) -> R {
+    rig_with(turn, failing, Setup::default())
+}
+
+/// What a test adds to the usual world.
+#[derive(Default)]
+struct Setup<'a> {
+    /// Lines of the project file; `diagnose = false` unless they say otherwise.
+    project: &'a str,
+    /// Files the base holds from the start.
+    files: &'a [(&'a str, &'a str)],
+    /// The develop session's turn, instead of the happy one.
+    develop: Option<Value>,
+}
+
+fn rig_with(turn: impl FnOnce(&Path) -> Value, failing: bool, setup: Setup) -> R {
     // A failing world lets the scheduler claim; the others place their tasks themselves.
     let rec = tempfile::tempdir().unwrap();
     let mut script = happy_script();
     script["steps"]["diagnose"] = json!([turn(rec.path())]);
+    if let Some(turn) = setup.develop {
+        script["steps"]["develop"] = json!([turn]);
+    }
     let s = Scratch::new("test -f hello.txt", script);
+    let diagnose = if setup.project.contains("diagnose =") {
+        ""
+    } else {
+        "diagnose = false\n"
+    };
     s.write_project(
         "scratch",
         "test -f hello.txt",
-        "auto_retry = true\ndiagnose = false\n",
+        &format!("auto_retry = true\n{diagnose}{}", setup.project),
     );
+    if !setup.files.is_empty() {
+        s.push_files(setup.files, "project setup");
+        sh(&s.repo, &["fetch", "-q", "origin"]);
+    }
     if failing {
         reject_pushes(&s);
     }
@@ -735,7 +764,14 @@ fn a_recommended_rerun_reruns_the_run_the_problem_names_once() {
 
 #[test]
 fn a_fix_naming_a_protected_path_waits_for_the_owner() {
+    // This fixture has no [self] section. The review exception must never be implicit.
     let r = rig(|_| json!([{"sh": "true"}]), false);
+    assert!(r
+        .d
+        .project(r.d.project_id_by_name("scratch").unwrap())
+        .unwrap()
+        .self_cfg
+        .is_none());
     let key = red_base(&r, RED);
     let top = r.top();
     let ids = [
@@ -905,4 +941,326 @@ fn open_session_on_a_problem_with_no_tasks_opens_a_writable_session_of_the_proje
     );
     assert!(diagcause::diag_worktree(&r.d, n).join(".git").exists());
     assert_eq!(row_of(&r, n).0, "applied");
+}
+
+// ---- task 4322: under review MASON's own repair goes on; a dismissal is proved -----------------
+
+const UNDER_REVIEW: &str = "[self]\nholds = \"review\"\n";
+
+fn protected_fix() -> Value {
+    fix_of("Raise the step timeout.", "crates/daemon/src/protect.rs")
+}
+
+#[test]
+fn a_red_base_fix_in_a_protected_path_is_filed_under_review() {
+    let setup = Setup {
+        project: UNDER_REVIEW,
+        ..Setup::default()
+    };
+    let r = rig_with(|_| json!([{"sh": "true"}]), false, setup);
+    let key = red_base(&r, RED);
+    let top = r.top();
+    let other = waiting(
+        &r,
+        &key,
+        json!({"action": "file_task", "project": "elsewhere",
+        "title": "Fix it", "body": "Make it green."}),
+    );
+    let id = waiting(&r, &key, protected_fix());
+    diagproblem::pass(&r.d);
+    assert_eq!(row_of(&r, other).0, "pending");
+    let (status, a) = row_of(&r, id);
+    assert_eq!(status, "applied", "{a}");
+    let filed = r.filed_since(top);
+    assert_eq!(filed.len(), 1, "{filed:?}");
+    assert!(
+        filed[0].body.contains(diagproblem::NO_WEAKENING),
+        "{}",
+        filed[0].body
+    );
+}
+
+#[test]
+fn with_holds_owner_a_protected_fix_still_waits() {
+    let setup = Setup {
+        project: "[self]\nholds = \"owner\"\n",
+        ..Setup::default()
+    };
+    let r = rig_with(|_| json!([{"sh": "true"}]), false, setup);
+    let key = red_base(&r, RED);
+    let top = r.top();
+    let ids = [
+        waiting(
+            &r,
+            &key,
+            fix_of("change it", "crates/daemon/src/protect.rs"),
+        ),
+        waiting(&r, &key, fix_of("Raise the step timeout.", "x.rs")),
+    ];
+    diagproblem::pass(&r.d);
+    for id in ids {
+        let (status, a) = row_of(&r, id);
+        assert_eq!(status, "pending", "{a}");
+        assert!(a["auto"]["left"].is_string(), "{a}");
+    }
+    assert!(r.filed_since(top).is_empty());
+}
+
+const ASSERTS: &str = "#[test]\nfn pairs() {\n    assert_eq!(a, 1);\n}\n";
+const WEAKEN: &str =
+    "printf '#[test]\\nfn pairs() {\\n    assert!(true);\\n}\\n' > crates/engine/tests/a.rs \
+     && git add -A && git -c user.name=t -c user.email=t@t commit -qm weaken";
+
+#[test]
+fn a_weakening_change_from_such_a_fix_is_still_refused() {
+    let setup = Setup {
+        project: UNDER_REVIEW,
+        files: &[("crates/engine/tests/a.rs", ASSERTS)],
+        develop: Some(json!([
+            {"sh": TASK_SCRIPT_COMMIT},
+            {"sh": WEAKEN},
+            {"call": {"tool": "submit_change", "args": {"summary": "weakens", "head": "$HEAD"}}}
+        ])),
+    };
+    let r = rig_with(|_| json!([{"sh": "true"}]), true, setup);
+    mason_daemon::trustreview::script(
+        &r.d.cfg.config_dir,
+        Some(Box::new(|_| {
+            Some(
+                json!({"verdict": "object", "summary": "it drops an assertion",
+                        "concerns": ["it loosens the test"], "recommendation": "reject it"}),
+            )
+        })),
+    );
+    let key = red_base(&r, RED);
+    let top = r.top();
+    waiting(&r, &key, protected_fix());
+    diagproblem::pass(&r.d);
+    let filed = r.filed_since(top);
+    assert_eq!(filed.len(), 1, "{filed:?}");
+    let t = filed[0].id;
+    wait_for("the reviewer's objection", 180, || {
+        mason_daemon::trustreview::recorded(&r.d, t.0).is_some_and(|x| x.verdict == "object")
+    });
+    assert!(r
+        .d
+        .store
+        .hold(t.0)
+        .unwrap()
+        .is_none_or(|h| h.approved_by.is_none()));
+    assert!(!matches!(
+        task_of(&r.d, t).state,
+        State::Landing | State::Landed
+    ));
+    mason_daemon::trustreview::script(&r.d.cfg.config_dir, Some(Box::new(|_| None)));
+}
+
+/// A suite that runs a test by name: `alpha` fails while `state.txt` says `bad`.
+const SUITE: &str = r#"schema = 1
+start = "develop"
+
+[resource.compile]
+count = 1
+
+[resource.test-suite]
+count = 1
+
+[step.develop]
+type = "agent"
+category = "developing"
+next = "test"
+
+[step.test]
+type = "test"
+category = "testing"
+uses = { compile = 1, test-suite = 1 }
+suites = ["only"]
+on_red = "develop"
+max_rounds = 2
+next = "land"
+
+[suite.only]
+command = "sh checks.sh"
+parser = "tap"
+min_tests = 1
+level = "unit"
+
+[binding.unit]
+when = ["development", "test_step"]
+
+[step.land]
+type = "landing"
+category = "landing"
+"#;
+
+const CHECKS: &str = r#"#!/bin/sh
+if [ "$(cat state.txt)" = bad ]; then echo "test alpha ... FAILED <0.054s>"; exit 1; fi
+echo "test alpha ... ok <0.001s>"
+"#;
+
+const BY_NAME: &str = "diagnose = true\nrerun_filter = \"sh checks.sh {tests}\"\n";
+
+const FILES: &[(&str, &str)] = &[
+    (".mason/mason.toml", SUITE),
+    ("checks.sh", CHECKS),
+    ("state.txt", "bad\n"),
+];
+
+fn tip(r: &R) -> String {
+    let p =
+        r.d.project(r.d.project_id_by_name("scratch").unwrap())
+            .unwrap();
+    mason_landing::git::rev_parse(&p.path, &p.base_ref())
+        .unwrap()
+        .trim()
+        .to_string()
+}
+
+/// An incident of `alpha` seen red at the tip, with its fix task.
+fn incident_of_alpha(r: &R) -> incident::Incident {
+    let at = tip(r);
+    let mut red = incident::Red::new(r.d.project_id_by_name("scratch").unwrap(), "only", &at);
+    red.names = vec!["alpha".into()];
+    incident::report(
+        &r.d,
+        &red,
+        || None,
+        || {
+            Some(incident::Filing::urgent(
+                "alpha is red".into(),
+                "Make `alpha` pass.".into(),
+            ))
+        },
+    )
+    .expect("a fix task");
+    incident::open_of(&r.d, "scratch").remove(0)
+}
+
+fn dismissal() -> Value {
+    json!({"action": "dismiss", "reason": "it has gone"})
+}
+
+#[test]
+fn a_dismissal_closes_only_after_the_names_pass_on_the_tip() {
+    let setup = Setup {
+        project: BY_NAME,
+        files: FILES,
+        ..Setup::default()
+    };
+    let r = rig_with(|_| json!([{"sh": "true"}]), false, setup);
+    incident_of_alpha(&r);
+    let key = red_base(&r, RED);
+    // The fix is on the tip: the names pass there.
+    r.s.push_files(&[("state.txt", "good\n")], "fix alpha");
+    sh(&r.s.repo, &["fetch", "-q", "origin"]);
+    let id = waiting(&r, &key, dismissal());
+    diagproblem::settle(&r.d, id);
+    wait_for("the dismissal", 180, || row_of(&r, id).0 == "dismissed");
+    let a = row_of(&r, id).1;
+    let said = a["reason"].as_str().unwrap();
+    assert!(said.contains("alpha passed at"), "{said}");
+    assert!(incident::open_of(&r.d, "scratch").is_empty());
+    let closed = incident::all_of(&r.d, "scratch").remove(0);
+    assert_eq!(closed.closed_by, tip(&r), "the run is the evidence");
+}
+
+#[test]
+fn a_dismissal_of_a_red_that_stands_starts_one_more_diagnosis() {
+    let setup = Setup {
+        project: BY_NAME,
+        files: FILES,
+        ..Setup::default()
+    };
+    let r = rig_with(
+        |_| {
+            json!([{"call": {"tool": "submit_diagnosis",
+                    "args": answer_with(dismissal())}}])
+        },
+        false,
+        setup,
+    );
+    incident_of_alpha(&r);
+    let key = red_base(&r, RED);
+    let id = waiting(&r, &key, dismissal());
+    diagproblem::settle(&r.d, id);
+    // The one more diagnosis dismisses too: it is refused and left to the owner, no third one.
+    let rows = || r.d.store.diagnoses(Some(0)).unwrap();
+    wait_for("the second card left to the owner", 180, || {
+        rows()
+            .iter()
+            .any(|x| x.id != id && x.status == "pending" && x.args.contains("\"left\""))
+    });
+    let (status, a) = row_of(&r, id);
+    assert_eq!(status, "dismissed", "{a}");
+    assert!(
+        a["refuted"].as_str().unwrap().contains("alpha still fail"),
+        "{a}"
+    );
+    assert_eq!(rows().len(), 2);
+    let second = rows().into_iter().find(|x| x.id != id).unwrap();
+    let facts =
+        std::fs::read_to_string(diagcause::diagnosis_dir(&r.d, second.id).join("facts.json"))
+            .unwrap();
+    assert!(facts.contains("its dismissal was wrong"), "{facts}");
+    assert_eq!(incident::open_of(&r.d, "scratch").len(), 1);
+}
+
+#[test]
+fn an_incident_without_progress_gets_one_strong_session_then_an_alert() {
+    let ask = json!({
+        "ask": "Should alpha be changed or the code under it?",
+        "why": "The two readings of the ticket cannot both hold.",
+        "options": [{"label": "The code", "recommended": true}, {"label": "The test"}],
+        "evidence": ["the ticket"],
+        "key": "k"
+    });
+    let rec = tempfile::tempdir().unwrap();
+    let go = rec.path().join("go");
+    let setup = Setup {
+        project: "diagnose = true\n",
+        develop: Some(json!([
+            {"sh": format!("while [ ! -f {} ] && kill -0 {} 2>/dev/null; do sleep 0.1; done", go.display(), std::process::id())},
+            {"call": {"tool": "ask", "args": ask}}
+        ])),
+        ..Setup::default()
+    };
+    let r = rig_with(|_| json!([{"sh": "true"}]), false, setup);
+    let i = incident_of_alpha(&r);
+    let alert = || {
+        mason_daemon::attention::alerts_now(&r.d)
+            .into_iter()
+            .find(|(k, _, _)| k == &format!("incident-stuck:scratch:{}", i.id))
+    };
+    let top = r.top();
+    let hour = diagfollow::NO_PROGRESS_MS / 2;
+    diagfollow::escalate_at(&r.d, i.opened_ms + hour);
+    assert!(r.filed_since(top).is_empty(), "too soon");
+    let config = r.d.cfg.config_dir.join("daemon.toml");
+    std::fs::write(&config, "[diagnose]\nproblems_per_day = 1\n").unwrap();
+    waiting(&r, "base:scratch:earlier", dismissal());
+    diagfollow::escalate_at(&r.d, i.opened_ms + 2 * hour);
+    assert!(r.filed_since(top).is_empty(), "daily budget spent");
+    std::fs::write(&config, "[diagnose]\nproblems_per_day = 2\n").unwrap();
+    diagfollow::escalate_at(&r.d, i.opened_ms + 2 * hour);
+    let rows = r.d.store.diagnoses(Some(0)).unwrap();
+    assert_eq!(
+        diagproblem::spent_today(&rows, "scratch", i.opened_ms + 2 * hour),
+        2
+    );
+    std::fs::write(&config, "[diagnose]\nproblems_per_day = 3\n").unwrap();
+    diagfollow::escalate_at(&r.d, i.opened_ms + 3 * hour);
+    let filed = r.filed_since(top);
+    assert_eq!(filed.len(), 1, "one session: {filed:?}");
+    let t = &filed[0];
+    assert_eq!(t.priority, Priority::Urgent);
+    assert!(t.body.contains("first bad commit"), "{}", t.body);
+    assert!(t.body.contains("The attempt so far"), "{}", t.body);
+    let want = diagproblem::route_models(&r.d, "scratch");
+    let model = model_of(&r.overrides(t)).expect("a model");
+    assert!(want["strong"].as_str().unwrap().starts_with(&model));
+    assert_eq!(incident::open_of(&r.d, "scratch")[0].fix, Some(t.id.0));
+    assert!(alert().is_none(), "no alert while it works");
+    std::fs::write(&go, "").unwrap();
+    wait_for("the alert", 180, || alert().is_some());
+    assert!(alert().unwrap().2.contains("asks you"));
 }

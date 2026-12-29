@@ -238,6 +238,9 @@ pub fn earlier(d: &Daemon, key: &str) -> String {
         if let Some(o) = a["answered"]["option"].as_str() {
             s.push_str(&format!("  answered: {o}\n"));
         }
+        if let Some(why) = a["refuted"].as_str() {
+            s.push_str(&format!("  its dismissal was wrong: {why}\n"));
+        }
         for t in a["fixed"]
             .as_array()
             .into_iter()

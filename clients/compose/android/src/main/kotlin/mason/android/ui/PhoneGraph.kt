@@ -415,7 +415,11 @@ fun GraphPage(model: MonitorModel, onOpen: (Page) -> Unit) {
         val slot = g.openingSlot() ?: return@LaunchedEffect
         scroll.scrollTo((TaskGraphGeometry.of(g, scale, false, fontScale0, TaskCardSize.fromLegacyScale(scale)).slotOffset(slot) * density).toInt())
     }
-    if (g == null || g.nodes.isEmpty()) {
+    if (g == null) {
+        PhoneViewLoading(model, AwaitedView.TaskGraph)
+        return
+    }
+    if (g.nodes.isEmpty()) {
         Text("Nothing to show", Modifier.padding(16.dp).testTag("graph:empty"), color = MaterialTheme.colorScheme.onSurfaceVariant)
         return
     }
@@ -457,7 +461,9 @@ fun MiniTaskGraph(model: MonitorModel, onOpen: (Page) -> Unit) {
     val horizontal = remember { ScrollState(0) }
     val down = remember { ScrollState(0) }
     Row(Modifier.fillMaxWidth().padding(horizontal = 16.dp, vertical = 4.dp), verticalAlignment = Alignment.CenterVertically) {
-        if (g == null || g.nodes.isEmpty()) {
+        if (g == null) {
+            Box(Modifier.weight(1f).testTag("home:graph-strip")) { PhoneViewLoading(model, AwaitedView.TaskGraph, modifier = Modifier) }
+        } else if (g.nodes.isEmpty()) {
             Text("Task graph: nothing to show", Modifier.weight(1f).testTag("home:graph-strip"),
                 style = MaterialTheme.typography.bodySmall, color = MaterialTheme.colorScheme.onSurfaceVariant)
         } else {

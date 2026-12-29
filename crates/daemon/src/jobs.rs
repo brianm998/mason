@@ -1414,6 +1414,11 @@ fn wait_open_with(c: &Ctx, movable: bool, pause_moves: bool) -> Result<(), ()> {
         }
     }
     if began {
+        // The account opened before a requested move was taken up: its check is not this
+        // task's to make.
+        if let Some(to) = c.d.provider_waits.moving(c.task.0) {
+            crate::holds::unclaim(&c.d, &to, c.task.0);
+        }
         c.d.provider_waits.end(c.task.0);
     }
     if announced {
@@ -7788,6 +7793,7 @@ fn adapter_logged(
         sandbox,
         egress,
         skills,
+        user_memory: agent.user_memory,
         edit_checks,
         env_file: session_env.0,
         api_key_only: d
@@ -8485,12 +8491,19 @@ fn run_session(c: &Ctx, input: &SessionInput, dir: &Path) -> Option<Session> {
             watch: checks.slots.watch.clone(),
             tree: Arc::new(move || crate::hostedcheck::tree_key(&wt)),
         };
+        let time: Arc<dyn crate::longwait::Time> = Arc::new(crate::longwait::RealTime::default());
+        let facts = crate::longwait::facts(c.run.0);
+        // Before any reattach, so that a restarted daemon knows when the last turn was.
+        facts.keep_in(
+            dir.join(format!("cache-turn-r{}.json", c.run.0)),
+            time.clone(),
+        );
         let boxed: Box<dyn CheckHandler> = Box::new(crate::longwait::LongWait::new(
             checks.clone(),
             Arc::new(SlotHandle(checks)),
-            crate::longwait::facts(c.run.0),
+            facts,
             crate::longwait::Policy::default(),
-            Arc::new(crate::longwait::RealTime::default()),
+            time,
             Some(early),
         ));
         (gate, boxed)
@@ -8790,7 +8803,11 @@ fn run_session(c: &Ctx, input: &SessionInput, dir: &Path) -> Option<Session> {
     if let Some(name) = attempt {
         // The other attempt's launch row is in the same run: update this one's only.
         let (d, run, ran, dir) = (c.d.clone(), c.run.0, c.ran.clone(), c.task_dir());
+        let alt = c.alt;
         spec.on_model = Some(Arc::new(move |m| {
+            if !alt {
+                crate::longwait::facts(run).set_model(m);
+            }
             let mut r = ran.lock().unwrap_or_else(|e| e.into_inner());
             r.reported = m.to_string();
             crate::attempts::save_ran(&dir, run, name, &r);
@@ -8801,6 +8818,8 @@ fn run_session(c: &Ctx, input: &SessionInput, dir: &Path) -> Option<Session> {
     } else {
         let (d, run) = (c.d.clone(), c.run.0);
         spec.on_model = Some(Arc::new(move |m| {
+            // A long check wait prices a cache read by the session's model.
+            crate::longwait::facts(run).set_model(m);
             let _ = d.store.set_reported_model(run, m);
         }));
     }
@@ -9033,7 +9052,8 @@ fn run_session(c: &Ctx, input: &SessionInput, dir: &Path) -> Option<Session> {
             crate::toolerrors::record(&task_dir.join(crate::toolerrors::FILE), run.0, ev);
             if !alt {
                 d.progress_agent_event(run, ev);
-                // What a resume after a long wait wrote and read (#1525).
+                // What a resume after a long wait wrote and read (#1525), and a session's
+                // first turn.
                 if let Some(rec) = crate::longwait::facts(run.0).observe(ev) {
                     crate::longwait::record_resume(&task_dir, run.0, &rec);
                 }

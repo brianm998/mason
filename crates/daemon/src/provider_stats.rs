@@ -155,7 +155,7 @@ pub(crate) fn own_model<'a>(adapter: &str, model: Option<&'a str>) -> Option<&'a
 }
 
 /// The step run an attempt's key names (`t<task>r<run>...`).
-fn run_of(attempt: &str) -> Option<u64> {
+pub(crate) fn run_of(attempt: &str) -> Option<u64> {
     let (_, rest) = attempt.strip_prefix('t')?.split_once('r')?;
     let end = rest
         .find(|c: char| !c.is_ascii_digit())

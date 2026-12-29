@@ -477,7 +477,7 @@ pub fn world_minimum(landing_toml: &str, log: &Path, hold: &Path) -> W {
         q(&hold.display().to_string()),
     );
     let alpha = format!(
-        "#!/bin/sh\necho alpha >> {log}\necho \"alpha-in ${{PWD##*/}}\" >> {log}\nwhile [ -f {hold} ]; do sleep 0.1; done\nexec sh checks.sh alpha\n"
+        "#!/bin/sh\ncase ${{PWD##*/}} in scratch-entry*) echo entry-alpha >> {log} ;; *) echo alpha >> {log} ;; esac\necho \"alpha-in ${{PWD##*/}}\" >> {log}\nwhile [ -f {hold} ]; do sleep 0.1; done\nexec sh checks.sh alpha\n"
     );
     // While `<hold>.flaky` exists, the next run is red and removes it.
     let regression = format!(
@@ -485,7 +485,7 @@ pub fn world_minimum(landing_toml: &str, log: &Path, hold: &Path) -> W {
     );
     let newtests = NEWTESTS.replacen(
         "bad=0\n",
-        &format!("echo \"newtests $*\" >> {log}\nbad=0\n"),
+        &format!("case ${{PWD##*/}} in scratch-entry*) echo \"entry-newtests $*\" >> {log} ;; *) echo \"newtests $*\" >> {log} ;; esac\nbad=0\n"),
         1,
     );
     let all: Vec<(&str, &str)> = vec![
@@ -526,7 +526,14 @@ impl W {
         before: impl FnOnce(&W, TaskId),
     ) -> TaskId {
         let t = file_task_as(&self.d, title, "x", true, TrustSource::Owner, false);
-        let pid = self.d.project_id_by_name("scratch").unwrap();
+        self.branch_for(t, title, files);
+        before(self, t);
+        self.to_landing(t);
+        t
+    }
+
+    /// Give the task `t` a branch carrying `files`.
+    pub fn branch_for(&self, t: TaskId, title: &str, files: &[(&str, &str)]) {
         let br = format!("mason/scratch/t{}", t.0);
         let tmp = self.s.root.path().join(format!("mk{}", t.0));
         // The remote's main may have moved: start from it.
@@ -554,7 +561,11 @@ impl W {
             &self.s.repo,
             &["worktree", "remove", "--force", tmp.to_str().unwrap()],
         );
-        before(self, t);
+    }
+
+    /// Put the filed task `t` into its landing step.
+    pub fn to_landing(&self, t: TaskId) {
+        let pid = self.d.project_id_by_name("scratch").unwrap();
         let def = self.d.current_def(pid);
         self.d
             .emit(EventKind::Admitted {
@@ -567,7 +578,6 @@ impl W {
                 }),
             })
             .unwrap();
-        t
     }
 
     pub fn sent_back(&self, t: TaskId) -> Option<String> {

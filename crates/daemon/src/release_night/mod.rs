@@ -11,18 +11,19 @@
 mod busy;
 mod busy_nights;
 pub(crate) mod commit;
-mod go_last;
+pub mod failures;
+pub(crate) mod others;
 pub mod record;
 mod request;
 pub mod runners;
-mod ticket_due;
+mod soon;
 
 use crate::config::{ProjectCfg, ReleaseWindowMode as Mode};
 use crate::daemon::Daemon;
 use crate::release_schedule::{all_specs, facts};
 use crate::releases::commands::{self, StartReq};
 use mason_core::release_auto::{armed, gap_passed, held, newer_passed, AFTER_RUN, NIGHTLY_PINNED};
-use mason_core::release_night::{self as rules, Action, Candidate, Room, Running, Window};
+use mason_core::release_night::{self as rules, Action, Candidate, Request, Room, Running, Window};
 use mason_core::*;
 use mason_engine::World;
 use mason_store::ScheduleRow;
@@ -78,6 +79,8 @@ struct Gathered {
     extra: BTreeMap<String, Extra>,
     /// Trains that cannot be judged, and why.
     unknown: Vec<(String, String)>,
+    /// Trains skipped because a fix task is open, with the line to show.
+    skips: BTreeMap<String, String>,
 }
 
 /// Tickets landed between the commits `since` and `upto` that the train's users would get: the
@@ -94,7 +97,8 @@ fn tickets_since(
     Ok(mason_releases::accounting::landed(t, &commits).tasks.len() as u64)
 }
 
-/// The candidates: trains with an enabled release schedule that has `at` or `after_run`,
+/// The candidates: trains with an enabled release schedule that has `at`, `after_run` or
+/// (with no other such schedule for the train) `when_drained`,
 /// `every_days` still applying. A train in `done` already had its turn tonight.
 fn gather(
     d: &Arc<Daemon>,
@@ -106,8 +110,14 @@ fn gather(
 ) -> Gathered {
     let mut out = Gathered::default();
     for (pid, project) in d.projects() {
+        let mut next = None;
         // A fixed-time schedule for the same train must never bypass its named run.
         let mut specs = all_specs(project);
+        // Nor a drained one bypass either: the stable sort below keeps the timed ones first.
+        specs.sort_by_key(|spec| {
+            let release = spec.release.as_ref();
+            !release.is_some_and(|r| others::is_timed(&r.settings))
+        });
         specs.sort_by_key(|spec| {
             spec.release
                 .as_ref()
@@ -119,7 +129,7 @@ fn gather(
                 continue;
             };
             let s = &rel.settings;
-            if !s.enabled || (s.nightly_at.is_none() && s.after_run.is_none()) {
+            if !s.enabled || !(others::is_timed(s) || s.when_drained) {
                 continue;
             }
             let Ok(train) = commands::train_name(d, pid, rel.train.as_deref()) else {
@@ -166,8 +176,15 @@ fn gather(
                 .as_ref()
                 .and_then(|_| newer_passed(&f))
                 .map(String::from);
+            let request = request::of(d, &project.id, &train);
+            let failed = failures::judge(w, pid, &train, request);
+            if let Some(why) = &failed.skip {
+                out.skips.insert(k.clone(), format!("skipped: {why}"));
+            }
             // A failed newest build is not tried again until something new has landed.
-            let hold = if held(&f) {
+            let hold = if failed.skip.is_some() {
+                failed.skip
+            } else if held(&f) {
                 Some("the last build failed and nothing has landed since".to_string())
             } else if s.after_run.is_some() && pinned.is_none() {
                 Some("no newer commit has passed its run".to_string())
@@ -205,6 +222,7 @@ fn gather(
                     }
                 }
             }
+            let ticket = *next.get_or_insert_with(|| soon::of(d, w, pid, &project.id, now));
             out.candidates.push(Candidate {
                 project: project.id.clone(),
                 train: train.clone(),
@@ -215,16 +233,17 @@ fn gather(
                     .get(&project.id)
                     .copied()
                     .unwrap_or(0),
-                request: request::of(d, &project.id, &train),
+                request,
                 tickets,
                 ready_age_ms: ready.map(|r| now.saturating_sub(r.created_at.0)),
-                ticket_due_ms: ticket_due::of(d, &project.id, &train),
+                ticket_due_ms: ticket.map(|(at, _)| at),
+                ticket_id: ticket.map(|(_, id)| id),
                 usual_ms,
                 needs: runners::needs(d, &project.id, &train),
                 hold,
                 not_before_ms: None,
                 busy_nights: busy_nights::of(d, &project.id, &train),
-                go_last: go_last::of(d, &project.id, &train),
+                go_last: failed.go_last,
             });
             out.extra.insert(
                 k,
@@ -252,7 +271,7 @@ fn room(d: &Daemon, w: &World, night: Option<&Night>, watch: bool, now: u64) -> 
         .values()
         .filter(|r| !r.finished())
         .map(|r| {
-            let owners = r.trigger == "owner" || r.trigger == "plan";
+            let owners = others::owners(&r.trigger);
             running(name(r.project), r.train.clone(), owners)
         })
         .collect();
@@ -443,7 +462,11 @@ fn act(
         match (e.action, c) {
             (Action::Start, Some(c)) => starting.push((k, c.clone())),
             _ if refused => {}
-            _ => t.say(now, &e.why),
+            _ => {
+                let skip = g.skips.get(&k);
+                let skip = skip.filter(|_| c.is_some_and(|c| c.request != Request::Skip));
+                t.say(now, skip.unwrap_or(&e.why));
+            }
         }
     }
     for (k, c) in starting {
@@ -510,7 +533,7 @@ pub fn tick(d: &Arc<Daemon>, now: u64, tz_min: i32) -> String {
         }
         return "off".into();
     }
-    let w = match d.world() {
+    let mut w = match d.world() {
         Ok(w) => w,
         Err(e) => return format!("cannot read the builds: {e}"),
     };
@@ -527,11 +550,13 @@ pub fn tick(d: &Arc<Daemon>, now: u64, tz_min: i32) -> String {
     if inside {
         unknown = act(d, &w, &mut r, window, now, tz_min);
         // What the starts just recorded.
-        if let Ok(w) = d.world() {
+        if let Ok(updated) = d.world() {
+            w = updated;
             settle(d, &w, &mut r);
         }
     }
     record::save(d, &r);
+    failures::sync(d, &w);
     let mode = cfg.mode.name();
     let line = match r.nights.last() {
         Some(n) if inside => format!("{mode}, tonight: {}", summary(n, tz_min)),
