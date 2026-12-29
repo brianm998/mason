@@ -37,6 +37,23 @@ fn fast_track(w: &W, t: TaskId) {
         .unwrap();
 }
 
+/// A fast-tracked task the owner also lands now: these worlds are red in a skipped or
+/// compile-only suite on purpose, which the entry check (#4454) would send back before the
+/// landing under test saw it.
+fn fast_track_now(w: &W, t: TaskId) {
+    fast_track(w, t);
+    w.d.store
+        .set_landing_flag(
+            t.0,
+            mason_daemon::suites::LAND_NOW_RUNNING,
+            "brian",
+            0,
+            None,
+            None,
+        )
+        .unwrap();
+}
+
 fn notes(w: &W) -> Vec<String> {
     w.d.store
         .batches(Some("scratch"), 10)
@@ -67,7 +84,7 @@ fn a_tests_all_debt_skips_a_test_suite_and_keeps_a_compile_only_one() {
 fn a_fast_tracked_batch_runs_the_compile_only_suite_and_skips_the_test_suite() {
     let w = world_compile();
     // `alpha` would be red, but it is a test suite and is skipped; `beta` is clean.
-    let t = w.task_with("fast", &[("a/red.alpha", "x")], fast_track);
+    let t = w.task_with("fast", &[("a/red.alpha", "x")], fast_track_now);
     wait_for("it to land", 240, || w.landed(t));
     assert!(w.on_main("a/red.alpha"));
     assert!(
@@ -82,7 +99,7 @@ fn a_fast_tracked_batch_runs_the_compile_only_suite_and_skips_the_test_suite() {
 #[test]
 fn a_compile_red_in_a_fast_tracked_batch_sends_back_the_member_that_caused_it() {
     let w = world_compile();
-    let bad = w.task_with("bad", &[("a/red.beta", "x")], fast_track);
+    let bad = w.task_with("bad", &[("a/red.beta", "x")], fast_track_now);
     wait_for("the culprit to go back", 240, || w.sent_back(bad).is_some());
     assert!(!w.landed(bad));
     assert!(!w.on_main("a/red.beta"));
