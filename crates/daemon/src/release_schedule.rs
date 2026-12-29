@@ -334,7 +334,12 @@ pub fn look_at(
         settings.nightly_at = None;
         crate::release_night::outlook(d, project, rel.train.as_deref())
     });
-    match decide(&settings, &f) {
+    let train = rel.train.as_deref();
+    let verdict = match crate::release_night::others::drain_hold(d, project, train, &settings, &f) {
+        Some(why) => Verdict::Wait(why),
+        None => decide(&settings, &f),
+    };
+    match verdict {
         Verdict::Build(t) => {
             if t == Trigger::AfterRun {
                 line(outlook(&rel.settings, &f).unwrap_or_default());

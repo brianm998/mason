@@ -13,6 +13,7 @@ mod busy_nights;
 mod free;
 mod go_last;
 mod needs;
+pub(crate) mod others;
 pub mod record;
 mod request;
 mod ticket_due;
@@ -88,7 +89,8 @@ fn tickets_since(project: &ProjectCfg, train: &str, since: Option<&str>) -> Resu
     Ok(mason_releases::accounting::landed(t, &commits).tasks.len() as u64)
 }
 
-/// The candidates: trains with an enabled release schedule that has `at` or `after_run`,
+/// The candidates: trains with an enabled release schedule that has `at`, `after_run` or
+/// (with no other such schedule for the train) `when_drained`,
 /// `every_days` still applying. A train in `done` already had its turn tonight.
 fn gather(
     d: &Arc<Daemon>,
@@ -99,19 +101,22 @@ fn gather(
 ) -> Gathered {
     let mut out = Gathered::default();
     for (pid, project) in d.projects() {
-        for spec in all_specs(project) {
+        let specs = all_specs(project);
+        let timed = others::timed(&specs, &|t| commands::train_name(d, pid, t).ok());
+        for spec in specs {
             let Some(rel) = spec.release.as_ref() else {
                 continue;
             };
             let s = &rel.settings;
-            if !s.enabled || (s.nightly_at.is_none() && s.after_run.is_none()) {
+            if !s.enabled || !(others::is_timed(s) || s.when_drained) {
                 continue;
             }
             let Ok(train) = commands::train_name(d, pid, rel.train.as_deref()) else {
                 continue;
             };
             let k = key(&project.id, &train);
-            if done(&k) || out.extra.contains_key(&k) {
+            let spoken_for = !others::is_timed(s) && timed.contains(&train);
+            if spoken_for || done(&k) || out.extra.contains_key(&k) {
                 continue;
             }
             let name = crate::schedule::row_name(&project.id, &spec.name);
@@ -203,7 +208,7 @@ fn room(d: &Daemon, w: &World, night: Option<&Night>, watch: bool, now: u64) -> 
         .values()
         .filter(|r| !r.finished())
         .map(|r| {
-            let owners = r.trigger == "owner" || r.trigger == "plan";
+            let owners = others::owners(&r.trigger);
             running(name(r.project), r.train.clone(), owners)
         })
         .collect();

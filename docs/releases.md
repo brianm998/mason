@@ -268,7 +268,8 @@ mason = 2           # higher goes first; 0 when absent
 
 An unknown key, or a start equal to the end, is refused by name. A change needs a restart.
 
-- **Candidates** are the trains with an enabled release schedule that has `at` or `after_run`;
+- **Candidates** are the trains with an enabled release schedule that has `at`, `after_run` or,
+  when the train has neither, `when_drained`;
   `every_days` still applies, and a repository's schedule still waits for a first ready build.
   A train with no tickets landed since its last **ready** build is left out. A train whose newest
   build failed is not tried again until something new has landed.
@@ -280,12 +281,19 @@ An unknown key, or a start equal to the end, is refused by name. A change needs 
   its usual length.
 - **`on`**: the scheduler starts the builds (trigger `nightly`) through the same start and gates
   as `mason release start`. `at` no longer starts a build by itself; `when_drained` and
-  `after_run` still do. An `after_run` build keeps the trigger `after-run`, which is what pins it
+  `after_run` still do, `when_drained` only as below. An `after_run` build keeps the trigger `after-run`, which is what pins it
   to the tested commit.
 - Before a start the CI of the commit and the state of the base are read. When either would
   refuse, no build number is spent, the reason shows on the project's release schedule, and the
   train is tried again after 10 minutes, the same night.
 - A running build is never cancelled when the window ends.
+- **The owner's releases go first.** `mason release start`, a release plan and a retry's new
+  build begin at once at any hour; while one runs, the scheduler starts nothing. A release-fix
+  rebuild counts as an automatic release.
+- **Drained builds keep out of the way** (`on` only). Inside the window the drained trigger
+  starts nothing. Before it, no drained build starts that would still run when the window opens,
+  by the train's usual length (an hour when unknown). The schedule's line says
+  `waits for tonight's releases`.
 - `mason schedule list` shows the night in one line, the row `release-night`. The record of this
   night and the one before is kept in the store, so a restart neither repeats nor forgets a
   night. A train is started at most once a night.
