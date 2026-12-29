@@ -55,12 +55,14 @@ func suiteStepFraction(_ activity: String) -> Double? {
 struct StepBar: View {
     @Environment(\.theme) var theme
     let fraction: Double
+    /// The fill; the text colour when nil.
+    var color: Color? = nil
 
     var body: some View {
         GeometryReader { g in
             ZStack(alignment: .leading) {
                 Capsule().fill(theme.muted.opacity(0.25))
-                Capsule().fill(theme.text).frame(width: g.size.width * fraction)
+                Capsule().fill(color ?? theme.text).frame(width: g.size.width * fraction)
             }
         }
         .frame(height: 3)

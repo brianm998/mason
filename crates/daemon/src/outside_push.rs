@@ -456,8 +456,26 @@ pub fn pass(d: &Arc<Daemon>) {
     pass_at(d, now_ms());
 }
 
+/// Test `tip`, pushed onto `before` by `mason push --override`, at once rather than after the
+/// grace a landing's own record needs.
+pub fn test_now(d: &Arc<Daemon>, pid: mason_core::ProjectId, before: &str, tip: &str) {
+    let Some(p) = d.project(pid) else { return };
+    let _one = d.pushes.watching.lock().unwrap_or_else(|e| e.into_inner());
+    let mut w = d.landing.outside_watch(pid);
+    // What the watch has not judged yet stays in the range.
+    if w.last.is_empty() {
+        w.last = before.to_string();
+    }
+    w.noticed = Some((tip.to_string(), 0));
+    w.tries = 0;
+    d.landing.set_outside_watch(pid, w);
+    watch(d, pid, p, now_ms());
+}
+
 /// [`pass`] on a given clock; the runs it made.
 pub fn pass_at(d: &Arc<Daemon>, now: u64) -> Vec<Ran> {
+    // One pass at a time: two runs of one range would share their step hosts.
+    let _one = d.pushes.watching.lock().unwrap_or_else(|e| e.into_inner());
     let mut out = vec![];
     for (pid, p) in d.projects() {
         if d.is_shutting_down() {

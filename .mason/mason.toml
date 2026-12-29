@@ -376,6 +376,7 @@ uses = {}
 # A debt that names one of them still skips it.
 [suite.guards]
 command = '''if { bash "${MASON_GATES:-.}/scripts/check-spdx.sh" && bash "${MASON_GATES:-.}/scripts/check-workflows.sh" && bash "${MASON_GATES:-.}/scripts/check-stage-notes.sh" && python3 -I docs/config/config-census.py --check; } 2>&1; then echo "test guards_clean ... ok"; else echo "test guards_clean ... FAILED"; exit 1; fi'''
+unit = "files"
 parser = "regex"
 pass_regex = '^test (.+) \.\.\. ok$'
 fail_regex = '^test (.+) \.\.\. FAILED$'
@@ -398,6 +399,7 @@ uses = {}
 # census row fails on its own name (the base-red excusal is by name). A file scan: always runs whole.
 [suite.exit-census]
 command = '''if out=$(bash "${MASON_GATES:-.}/scripts/check-exit-census.sh" 2>&1); then printf '%s\n' "$out"; else printf '%s\n' "$out" | grep -v ' \.\.\. ok$'; echo "fix: regenerate the census with the generator command named above"; exit 1; fi'''
+unit = "files"
 parser = "regex"
 pass_regex = '^test (.+) \.\.\. ok$'
 fail_regex = '^test (.+) \.\.\. FAILED$'
