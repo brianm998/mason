@@ -630,7 +630,7 @@ s513.sh	e2e	-	adhoc_codesign ;; SIGN_APP=1	n	n	-	-
 s52.sh	e2e	-	1 of 1 agent steps in 24 h (1 of yours not counted) ;; 1 of 1 agent steps in 24 h (3 of yours not counted) ;; filing is blocked	y	n	-	-
 s521.sh	cargo+text	-p mason-daemon --test it -- --exact landing::a_batch_that_is_not_lint_clean_is_parked_with_the_lint_in_its_note landing	name   = "lint" ;; ^\[suite.lint\]	n	n	-	-
 s527.sh	e2e	-	behind-exclusive ;; queue_hold	n	n	-	-
-s53.sh	e2e	-p mason-daemon --lib protect 2>&1 | grep 'test result'	waiting for your approval ;; waiting for your approval ;; task #0 ;; scripts/gen-status.sh ;; task #0 ;; scripts the daemon runs when changes land	y	n	-	mentions docs/stages; tests MASON_TESTS_ALREADY_RAN
+s53.sh	e2e	-p mason-daemon --lib protect 2>&1) || { printf '%s\n' "$out" | tail -n 40 >&2; echo "s53: the protect unit tests failed	waiting for your approval ;; waiting for your approval ;; task #0 ;; scripts/gen-status.sh ;; task #0 ;; scripts the daemon runs when changes land	y	n	-	mentions docs/stages; tests MASON_TESTS_ALREADY_RAN
 s530.sh	e2e	-	sidebar = \|taskDetail =	n	n	-	-
 s531.sh	e2e	-	FAILED|tests completed|error:	n	n	-	-
 s534.sh	e2e	-	LazyVStack(alignment: .leading, spacing: 0) ;; ViewThatFits	n	n	-	-
