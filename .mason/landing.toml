@@ -187,3 +187,9 @@ hotspots = [
   "crates/core/src/**",
   "crates/store/src/migrations.rs",
 ]
+
+# A backed-up queue (8 or more ready tasks, the oldest ready for 2 h, 4 or more batches planned)
+# lands as one batch of the tasks that merge (docs/landing-steps.md, "A backed-up queue").
+# To undo: delete this table.
+[combine]
+enabled = true
