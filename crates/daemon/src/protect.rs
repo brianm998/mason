@@ -67,6 +67,10 @@ pub const PROTECTED: &[(&str, &str)] = &[
         "gates: the iOS nightly suite's command (ios-macos), run from the task's own worktree",
     ),
     (
+        "scripts/ios-unit.sh",
+        "gates: the iOS unit suite's command (ios-unit and ios-macos), run from the task's own worktree",
+    ),
+    (
         "scripts/run-regression-tests.sh",
         "gates: the regression suite's command",
     ),
