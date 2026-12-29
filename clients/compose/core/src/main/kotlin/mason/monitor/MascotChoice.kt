@@ -26,7 +26,7 @@ val MonitorModel.homeMascot: MascotChoice
 
 /** True when a search is on and no section has a matching row. */
 val MonitorModel.searchMatchesNothing: Boolean
-    get() = search.isActive && sidebar?.sections.orEmpty().all { filteredRows(it).isEmpty() }
+    get() = search.isActive && sidebar != null && sidebar?.sections.orEmpty().all { filteredRows(it).isEmpty() }
 
 /** The active states, earliest stage first; a tie for the most tasks goes to the later one. */
 val ACTIVE_STATES_IN_ORDER = listOf(
