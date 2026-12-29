@@ -93,7 +93,7 @@ pub fn trial_merge(repo: &Path, a: &str, b: &str) -> Result<Vec<String>, String>
 }
 
 /// The merged tree of `a` and `b` and the paths it left conflicted.
-fn merge_tree(repo: &Path, a: &str, b: &str) -> Result<(String, Vec<String>), String> {
+pub(crate) fn merge_tree(repo: &Path, a: &str, b: &str) -> Result<(String, Vec<String>), String> {
     let mut cmd = git::command_in(repo);
     cmd.args(["merge-tree", "--write-tree", "--name-only", "-z", a, b])
         .current_dir(repo);
@@ -108,18 +108,14 @@ fn merge_tree(repo: &Path, a: &str, b: &str) -> Result<(String, Vec<String>), St
     }
 }
 
-/// A commit of `tree` on `parent`, with a fixed identity and date so a repeat is the same object.
-fn commit_tree(repo: &Path, tree: &str, parent: &str) -> Result<String, String> {
+/// A commit of `tree` on `parents`, with a fixed identity and date so a repeat is the same object.
+pub(crate) fn commit_tree(repo: &Path, tree: &str, parents: &[&str]) -> Result<String, String> {
     let mut cmd = git::command_in(repo);
-    cmd.args([
-        "commit-tree",
-        tree,
-        "-p",
-        parent,
-        "-m",
-        "conflict prediction",
-    ])
-    .current_dir(repo);
+    cmd.args(["commit-tree", tree]).current_dir(repo);
+    for p in parents {
+        cmd.args(["-p", p]);
+    }
+    cmd.args(["-m", "conflict prediction"]);
     for who in ["AUTHOR", "COMMITTER"] {
         cmd.env(format!("GIT_{who}_NAME"), "MASON")
             .env(format!("GIT_{who}_EMAIL"), "mason@localhost")
@@ -137,7 +133,7 @@ fn prepare(repo: &Path, tip: &str, head: &str) -> Result<(Vec<String>, Head), St
     let (tree, conflicts) = merge_tree(repo, head, tip)?;
     let info = if conflicts.is_empty() {
         Head::Clean {
-            commit: commit_tree(repo, &tree, tip)?,
+            commit: commit_tree(repo, &tree, &[tip])?,
             own: None,
         }
     } else {
