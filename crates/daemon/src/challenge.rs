@@ -28,7 +28,7 @@ use crate::contract_token::ServeSession;
 use crate::daemon::{now_ms, Daemon};
 use crate::holds::SideKind;
 use mason_adapter_api::{SessionSpec, StepKind};
-use mason_adapters::runner::{RunnerConfig, StepEnd, StepRunner};
+use mason_adapters::runner::{HoldReason, RunnerConfig, StepEnd, StepRunner};
 use mason_core::*;
 use serde_json::{json, Value};
 use std::collections::BTreeMap;
@@ -374,12 +374,26 @@ pub fn run(
     tag: &str,
     text: &str,
 ) -> Challenge {
+    crate::sidepick::run(d, p, true, task.map_or(0, |t| t.0), |p, again| {
+        run_on(d, p, wt, task, &format!("{tag}{again}"), text)
+    })
+}
+
+/// [`run`] on `p`'s account, and why the provider refused the session, if it did.
+fn run_on(
+    d: &Arc<Daemon>,
+    p: &crate::config::ProjectCfg,
+    wt: &Path,
+    task: Option<TaskId>,
+    tag: &str,
+    text: &str,
+) -> (Challenge, Option<HoldReason>) {
     // The one gate for side sessions (task 2930): a held or paused account defers the
     // challenge (no verdict, nothing charged), and its tokens count against the task's budget.
     let sess =
         match crate::holds::side_session(d, &p.account, task.map(|t| t.0), SideKind::Challenge) {
             Ok(s) => s,
-            Err(why) => return Challenge::failed(&format!("deferred, not run ({why})")),
+            Err(why) => return (Challenge::failed(&format!("deferred, not run ({why})")), None),
         };
     let (agent, eff) = crate::jobs::session_agent_for(d, p);
     let mapped = crate::tier_uses::entry(&eff, "challenger");
@@ -389,16 +403,18 @@ pub fn run(
         .serve_session(d, &d.cfg.sockets_dir().join(format!("{key}.sock")))
         .is_err()
     {
-        return Challenge::failed("the contract socket could not be made");
+        return (Challenge::failed("the contract socket could not be made"), None);
     }
     let mut spec = SessionSpec::new(StepKind::Challenge, text, wt);
-    spec.model = mapped.model.or_else(|| agent.ladder.first().cloned());
+    spec.model = crate::sidepick::account_model(d, &p.account)
+        .or(mapped.model)
+        .or_else(|| agent.ladder.first().cloned());
     spec.effort = mapped.effort;
     crate::tier_uses::record(
         d,
         "challenger",
         task.map_or(0, |t| t.0),
-        p.agent().provider.name(),
+        agent.provider.name(),
         &spec.model,
         &spec.effort,
     );
@@ -426,7 +442,7 @@ pub fn run(
                 Ok(s) => Some(s),
                 Err(_) => {
                     contract.shutdown();
-                    return Challenge::failed("no session slot");
+                    return (Challenge::failed("no session slot"), None);
                 }
             }
         }
@@ -442,9 +458,7 @@ pub fn run(
     if let Some(u) = &report.usage {
         crate::usage::record_snapshot(d, &p.account, u);
     }
-    if let Some(reason) = report.hold() {
-        sess.ended_hold(d, reason);
-    }
+    let refused = report.hold().cloned();
     sess.record(
         d,
         &p.id,
@@ -453,13 +467,14 @@ pub fn run(
         started.elapsed().as_millis() as u64,
         &report.tokens,
     );
-    match report.end {
+    let challenge = match report.end {
         StepEnd::Accepted { submission, .. } => Challenge::from_submission(&submission),
         other => Challenge::failed(&format!(
             "the session ended without a verdict ({})",
             crate::diagnose::end_name(&other)
         )),
-    }
+    };
+    (challenge, refused)
 }
 
 /// Store a shadow challenge on a cause card's row, reading the row's arguments again so a task

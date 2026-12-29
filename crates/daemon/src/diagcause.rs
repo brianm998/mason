@@ -1320,62 +1320,78 @@ fn run_slowdown(
     let trigger = Trigger::Slowdown { finding: f.id };
     let text = crate::diagslow::prompt(key, &trigger.text(), &facts);
     let checkout = make_checkout(d, f.task, &project);
-    let (agent, eff) = crate::jobs::session_agent_for(d, &project);
-    let (mut spec, ran_on) =
-        crate::diagnose::session_spec(&text, &checkout, &project, &eff, agent.provider);
+    // The account (task 4593): the task's recorded one while it accepts.
+    let first = crate::sidepick::pick(d, &project, true);
+    let spec_for = |p: &crate::config::ProjectCfg| {
+        let (agent, eff) = crate::jobs::session_agent_for(d, p);
+        let (mut spec, ran_on) =
+            crate::diagnose::session_spec(&text, &checkout, p, &eff, agent.provider);
+        spec.model = crate::sidepick::account_model(d, &p.account).or(spec.model);
+        (spec, ran_on)
+    };
+    let mut ran_on = spec_for(&first).1;
     guard.ran_on(&ran_on);
     let rec = crate::diagview::Recorder::begin(d, f.task, "slowdown", key, &ran_on);
     let materials = vec![("the facts it was given".to_string(), facts.clone())];
-    let validator: mason_adapter_api::contract::Validator =
-        Box::new(move |tool, args| match (tool, args["quote"].as_str()) {
-            ("submit_diagnosis", Some(q)) => {
-                mason_adapter_api::contract::check_quote(q, &materials)
-                    .map_err(|why| vec![format!("quote: {why}")])
-            }
-            _ => Ok(()),
-        });
-    let contract =
-        ContractHandle::with_validator(StepKind::Diagnose, Box::new(NoChecks), Some(validator));
-    contract.set_task_less();
-    crate::statetools::attach(&contract, d);
-    let sock = format!("slow{}-{now}", f.id);
-    if contract
-        .serve_session(d, &d.cfg.sockets_dir().join(format!("{sock}.sock")))
-        .is_err()
-    {
-        remove_checkout(&project, Some(&checkout));
-        return;
-    }
-    spec.env = project.agent_env.clone();
-    spec.env.retain(|(k, _)| k != "MASON_TASK");
-    spec.env.push(("MASON_TASK".into(), f.task.to_string()));
-    spec.tool_timeout = std::time::Duration::from_secs(120);
-    spec.deadline = Some(std::time::Duration::from_secs(SESSION_DEADLINE_S));
-    spec.run_key = Some(sock);
-    spec.on_agent_event = Some(rec.hook());
-    let needs = crate::sched::needs_of(&std::collections::BTreeMap::new(), Some(&project.account));
-    let rank = mason_scheduler::Rank::new(false, 0, 3, now, f.task, false).debt();
-    let slot = d.broker.acquire(
-        TaskId(f.task),
-        &format!("#{} slowdown", f.task),
-        rank,
-        needs,
-        &|| true,
-        &mut |_why| {},
-    );
-    let Ok(slot) = slot else {
+    let report = crate::sidepick::run_from(d, &project, first, true, f.task, |p, again| {
+        let (mut spec, on) = spec_for(p);
+        ran_on = on;
+        let materials = materials.clone();
+        let validator: mason_adapter_api::contract::Validator =
+            Box::new(move |tool, args| match (tool, args["quote"].as_str()) {
+                ("submit_diagnosis", Some(q)) => {
+                    mason_adapter_api::contract::check_quote(q, &materials)
+                        .map_err(|why| vec![format!("quote: {why}")])
+                }
+                _ => Ok(()),
+            });
+        let contract =
+            ContractHandle::with_validator(StepKind::Diagnose, Box::new(NoChecks), Some(validator));
+        contract.set_task_less();
+        crate::statetools::attach(&contract, d);
+        let sock = format!("slow{}-{now}{again}", f.id);
+        if contract
+            .serve_session(d, &d.cfg.sockets_dir().join(format!("{sock}.sock")))
+            .is_err()
+        {
+            return (None, None);
+        }
+        spec.env = p.agent_env.clone();
+        spec.env.retain(|(k, _)| k != "MASON_TASK");
+        spec.env.push(("MASON_TASK".into(), f.task.to_string()));
+        spec.tool_timeout = std::time::Duration::from_secs(120);
+        spec.deadline = Some(std::time::Duration::from_secs(SESSION_DEADLINE_S));
+        spec.run_key = Some(sock);
+        spec.on_agent_event = Some(rec.hook());
+        let needs = crate::sched::needs_of(&std::collections::BTreeMap::new(), Some(&p.account));
+        let rank = mason_scheduler::Rank::new(false, 0, 3, now, f.task, false).debt();
+        let slot = d.broker.acquire(
+            TaskId(f.task),
+            &format!("#{} slowdown", f.task),
+            rank,
+            needs,
+            &|| true,
+            &mut |_why| {},
+        );
+        let Ok(slot) = slot else {
+            contract.shutdown();
+            return (None, None);
+        };
+        let adapter = crate::jobs::adapter_for(d, p, &checkout);
+        let runner = StepRunner::new(adapter.as_ref(), RunnerConfig::default());
+        let report = runner.run(spec, &contract);
+        drop(slot);
         contract.shutdown();
+        if let Some(u) = &report.usage {
+            crate::usage::record_snapshot(d, &p.account, u);
+        }
+        let refused = report.hold().cloned();
+        (Some(report), refused)
+    });
+    let Some(report) = report else {
         remove_checkout(&project, Some(&checkout));
         return;
     };
-    let adapter = crate::jobs::adapter_for(d, &project, &checkout);
-    let runner = StepRunner::new(adapter.as_ref(), RunnerConfig::default());
-    let report = runner.run(spec, &contract);
-    drop(slot);
-    contract.shutdown();
-    if let Some(u) = &report.usage {
-        crate::usage::record_snapshot(d, &project.account, u);
-    }
     remove_checkout(&project, Some(&checkout));
     if let Some(said) = crate::agentbin::could_not_start(&report.end) {
         crate::agentbin::launch_failed(d, pid, said);
@@ -1832,12 +1848,12 @@ fn run_cause(
         .clone()
         .or(checkout.clone())
         .unwrap_or_else(|| c.wt.clone());
-    let (agent, eff) = crate::jobs::session_agent(&c);
-    let (_, ran_on) = crate::diagnose::session_spec(&text, &wt, &c.project, &eff, agent.provider);
+    // The account (task 4593): the task's recorded one while it accepts.
+    let on = crate::sidepick::pick(d, &c.project, true);
+    let (agent, eff) = crate::jobs::session_agent_for(d, &on);
+    let (_, ran_on) = crate::diagnose::session_spec(&text, &wt, &on, &eff, agent.provider);
     guard.ran_on(&ran_on);
     let rec = crate::diagview::Recorder::begin(d, primary, "cause", key, &ran_on);
-    let adapter = crate::jobs::adapter_for(d, &c.project, &wt);
-    let runner = StepRunner::new(adapter.as_ref(), RunnerConfig::default());
     // The quote must be in what the agent was given or can read: the facts of the prompt, the
     // tasks' text and whole logs.
     let materials = {
@@ -1869,54 +1885,64 @@ fn run_cause(
     // One session of the cause; run again (`n` 1) when an active challenge refuted the first
     // answer. `None`: it could not be started.
     let session = |text: &str, n: u32| -> Option<StepEnd> {
-        let materials = materials.clone();
-        let validator: mason_adapter_api::contract::Validator =
-            Box::new(move |tool, args| match (tool, args["quote"].as_str()) {
-                ("submit_diagnosis", Some(q)) => {
-                    mason_adapter_api::contract::check_quote(q, &materials)
-                        .map_err(|why| vec![format!("quote: {why}")])
-                }
-                _ => Ok(()),
-            });
-        let contract =
-            ContractHandle::with_validator(StepKind::Diagnose, Box::new(NoChecks), Some(validator));
-        crate::statetools::attach(&contract, d);
-        let again = if n == 0 {
-            String::new()
-        } else {
-            format!("b{n}")
-        };
-        let sock = format!("t{primary}r{}cause{so_far}{again}", run.0);
-        if contract
-            .serve_session(d, &d.cfg.sockets_dir().join(format!("{sock}.sock")))
-            .is_err()
-        {
-            return None;
-        }
-        // A spec of its own each time: a spec carries its session's acceptance flag.
-        let (mut spec, _) =
-            crate::diagnose::session_spec(text, &wt, &c.project, &eff, agent.provider);
-        spec.env = c.project.agent_env.clone();
-        spec.env.retain(|(k, _)| k != "MASON_TASK");
-        spec.env.push(("MASON_TASK".into(), primary.to_string()));
-        spec.tool_timeout = std::time::Duration::from_secs(120);
-        spec.deadline = Some(std::time::Duration::from_secs(SESSION_DEADLINE_S));
-        spec.run_key = Some(sock);
-        spec.on_agent_event = Some(rec.hook());
-        if n > 0 {
-            rec.push(
-                "status",
-                "a second answer was asked for after the challenge",
+        crate::sidepick::run(d, &c.project, true, primary, |p, moved| {
+            let materials = materials.clone();
+            let validator: mason_adapter_api::contract::Validator =
+                Box::new(move |tool, args| match (tool, args["quote"].as_str()) {
+                    ("submit_diagnosis", Some(q)) => {
+                        mason_adapter_api::contract::check_quote(q, &materials)
+                            .map_err(|why| vec![format!("quote: {why}")])
+                    }
+                    _ => Ok(()),
+                });
+            let contract = ContractHandle::with_validator(
+                StepKind::Diagnose,
+                Box::new(NoChecks),
+                Some(validator),
             );
-        }
-        let Ok(slot) = crate::jobs::acquire_llm(&c) else {
+            crate::statetools::attach(&contract, d);
+            let again = if n == 0 {
+                String::new()
+            } else {
+                format!("b{n}")
+            };
+            let sock = format!("t{primary}r{}cause{so_far}{again}{moved}", run.0);
+            if contract
+                .serve_session(d, &d.cfg.sockets_dir().join(format!("{sock}.sock")))
+                .is_err()
+            {
+                return (None, None);
+            }
+            // A spec of its own each time: a spec carries its session's acceptance flag.
+            let (agent, eff) = crate::jobs::session_agent_for(d, p);
+            let (mut spec, _) =
+                crate::diagnose::session_spec(text, &wt, p, &eff, agent.provider);
+            spec.model = crate::sidepick::account_model(d, &p.account).or(spec.model);
+            spec.env = p.agent_env.clone();
+            spec.env.retain(|(k, _)| k != "MASON_TASK");
+            spec.env.push(("MASON_TASK".into(), primary.to_string()));
+            spec.tool_timeout = std::time::Duration::from_secs(120);
+            spec.deadline = Some(std::time::Duration::from_secs(SESSION_DEADLINE_S));
+            spec.run_key = Some(sock);
+            spec.on_agent_event = Some(rec.hook());
+            if n > 0 {
+                rec.push(
+                    "status",
+                    "a second answer was asked for after the challenge",
+                );
+            }
+            let Ok(slot) = crate::jobs::acquire_llm_on(&c, &p.account) else {
+                contract.shutdown();
+                return (None, None);
+            };
+            let adapter = crate::jobs::adapter_for(d, p, &wt);
+            let runner = StepRunner::new(adapter.as_ref(), RunnerConfig::default());
+            let report = runner.run(spec, &contract);
+            drop(slot);
             contract.shutdown();
-            return None;
-        };
-        let report = runner.run(spec, &contract);
-        drop(slot);
-        contract.shutdown();
-        Some(report.end)
+            let refused = report.hold().cloned();
+            (Some(report.end), refused)
+        })
     };
     let Some(end) = session(&text, 0) else {
         remove_checkout(&c.project, checkout.as_deref());

@@ -386,12 +386,17 @@ fn session(
         &diffstat,
         &steps,
     );
-    let (agent, eff) = crate::jobs::session_agent(&c);
-    let (mut spec, ran_on) =
-        crate::diagnose::repeat_session_spec(&text, &c.wt, &c.project, &eff, agent.provider);
+    // The account (task 4593): the task's recorded one while it accepts.
+    let first = crate::sidepick::pick(d, &c.project, true);
+    let spec_on = |p: &crate::config::ProjectCfg| {
+        let (agent, eff) = crate::jobs::session_agent_for(d, p);
+        let (mut spec, ran_on) =
+            crate::diagnose::repeat_session_spec(&text, &c.wt, p, &eff, agent.provider);
+        spec.model = crate::sidepick::account_model(d, &p.account).or(spec.model);
+        (spec, ran_on)
+    };
+    let mut ran_on = spec_on(&first).1;
     mark.ran_on(&ran_on);
-    let adapter = crate::jobs::adapter(&c);
-    let runner = StepRunner::new(adapter.as_ref(), RunnerConfig::default());
     let materials = {
         let diff = mason_landing::git::run(&c.wt, &["diff", &format!("{base}...HEAD")])
             .unwrap_or_default();
@@ -414,6 +419,10 @@ fn session(
             (format!("the diff against {base}"), diff),
         ]
     };
+    let report = crate::sidepick::run_from(d, &c.project, first, true, task.0, |p, moved| {
+        let materials = materials.clone();
+        let (mut spec, said) = spec_on(p);
+        ran_on = said;
     let validator: mason_adapter_api::contract::Validator = Box::new(move |tool, args| {
         if tool != "submit_diagnosis" {
             return Ok(());
@@ -431,25 +440,33 @@ fn session(
         }
     });
     let contract =
-        ContractHandle::with_validator(StepKind::Diagnose, Box::new(NoChecks), Some(validator));
-    crate::statetools::attach(&contract, d);
-    let key = format!("t{}r{}rep{}", task.0, run.0, rows.len());
-    contract
-        .serve_session(d, &d.cfg.sockets_dir().join(format!("{key}.sock")))
-        .ok()?;
-    spec.env = c.project.agent_env.clone();
-    spec.env.retain(|(k, _)| k != "MASON_TASK");
-    spec.env.push(("MASON_TASK".into(), task.0.to_string()));
-    spec.tool_timeout = std::time::Duration::from_secs(120);
-    spec.deadline = Some(std::time::Duration::from_secs(900));
-    spec.run_key = Some(key);
-    let Ok(slot) = crate::jobs::acquire_llm(&c) else {
+            ContractHandle::with_validator(StepKind::Diagnose, Box::new(NoChecks), Some(validator));
+        crate::statetools::attach(&contract, d);
+        let key = format!("t{}r{}rep{}{moved}", task.0, run.0, rows.len());
+        if contract
+            .serve_session(d, &d.cfg.sockets_dir().join(format!("{key}.sock")))
+            .is_err()
+        {
+            return (None, None);
+        }
+        spec.env = c.project.agent_env.clone();
+        spec.env.retain(|(k, _)| k != "MASON_TASK");
+        spec.env.push(("MASON_TASK".into(), task.0.to_string()));
+        spec.tool_timeout = std::time::Duration::from_secs(120);
+        spec.deadline = Some(std::time::Duration::from_secs(900));
+        spec.run_key = Some(key);
+        let Ok(slot) = crate::jobs::acquire_llm_on(&c, &p.account) else {
+            contract.shutdown();
+            return (None, None);
+        };
+        let adapter = crate::jobs::adapter_in(&c, p);
+        let runner = StepRunner::new(adapter.as_ref(), RunnerConfig::default());
+        let report = runner.run(spec, &contract);
+        drop(slot);
         contract.shutdown();
-        return None;
-    };
-    let report = runner.run(spec, &contract);
-    drop(slot);
-    contract.shutdown();
+        let refused = report.hold().cloned();
+        (Some(report), refused)
+    })?;
     if let Some(said) = crate::agentbin::could_not_start(&report.end) {
         crate::agentbin::launch_failed(d, c.project_id, said);
         return None;

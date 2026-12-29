@@ -1003,6 +1003,23 @@ fn run_session(
             h.0, h.1, h.2
         ));
     }
+    crate::sidepick::run(d, p, true, t.id.0, |p, again| {
+        let mut refused = None;
+        let said = refine_on(d, t, p, wt, prompt, again, &mut refused);
+        (said, refused)
+    })
+}
+
+/// One refine session on `p`'s account; `refused` says why the provider would not run it.
+fn refine_on(
+    d: &Arc<Daemon>,
+    t: &Task,
+    p: &crate::config::ProjectCfg,
+    wt: &Path,
+    prompt: &str,
+    again: &str,
+    refused: &mut Option<mason_adapters::runner::HoldReason>,
+) -> Result<Value, String> {
     // The one gate for side sessions (task 2930): a held or paused account defers the refine.
     let sess =
         crate::holds::side_session(d, &p.account, Some(t.id.0), crate::holds::SideKind::Refine)
@@ -1019,18 +1036,20 @@ fn run_session(
     };
     let prompt = prompt.as_str();
     let contract = ContractHandle::new(StepKind::Refine, Box::new(NoChecks));
-    let key = format!("refine{}x{}", t.id.0, now_ms());
+    let key = format!("refine{}x{}{again}", t.id.0, now_ms());
     contract
         .serve_session(d, &d.cfg.sockets_dir().join(format!("{key}.sock")))
         .map_err(|e| format!("the contract socket could not be made: {e}"))?;
     let mut spec = SessionSpec::new(StepKind::Refine, prompt, wt);
-    spec.model = mapped.model.or_else(|| agent.ladder.first().cloned());
+    spec.model = crate::sidepick::account_model(d, &p.account)
+        .or(mapped.model)
+        .or_else(|| agent.ladder.first().cloned());
     spec.effort = mapped.effort;
     crate::tier_uses::record(
         d,
         "refine",
         t.id.0,
-        p.agent().provider.name(),
+        agent.provider.name(),
         &spec.model,
         &spec.effort,
     );
@@ -1069,9 +1088,7 @@ fn run_session(
         crate::usage::record_snapshot(d, &p.account, u);
     }
     // The session counts toward the task's budget (task 2416), and a limit holds the account.
-    if let Some(reason) = report.hold() {
-        sess.ended_hold(d, reason);
-    }
+    *refused = report.hold().cloned();
     sess.record(
         d,
         &p.id,

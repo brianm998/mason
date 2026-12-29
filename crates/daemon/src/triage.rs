@@ -19,7 +19,7 @@ use crate::contract_token::ServeSession;
 use crate::daemon::{now_ms, Daemon};
 use mason_adapter_api::card::Card;
 use mason_adapter_api::{SessionSpec, StepKind};
-use mason_adapters::runner::{RunnerConfig, StepEnd, StepRunner};
+use mason_adapters::runner::{RunnerConfig, StepEnd, StepReport, StepRunner};
 use mason_core::*;
 use mason_store::TriageRow;
 use serde_json::{json, Value};
@@ -281,6 +281,59 @@ fn prompt_text(
     )
 }
 
+/// One triage session on `p`'s account.
+fn session_on(
+    d: &Arc<Daemon>,
+    c: &crate::jobs::Ctx,
+    p: &crate::config::ProjectCfg,
+    wt: &std::path::Path,
+    text: &str,
+    n: &str,
+) -> Result<StepReport, String> {
+    let contract = crate::statetools::read_only_contract(StepKind::Triage, d);
+    // A question that asks for a CI run number, address or log is looked up first (#2510).
+    crate::cifiles::attach(&contract, &c.project, c.task_dir());
+    let key = format!("t{}r{}tri{}", c.task.0, c.run.0, n);
+    contract
+        .serve_session(d, &d.cfg.sockets_dir().join(format!("{key}.sock")))
+        .map_err(|_| "the contract socket could not be made".to_string())?;
+    let (agent, eff) = crate::jobs::session_agent_for(d, p);
+    let mapped = crate::tier_uses::entry(&eff, "triage");
+    let mut spec = SessionSpec::new(StepKind::Triage, text, wt);
+    spec.model = crate::sidepick::account_model(d, &p.account).or(mapped.model);
+    spec.effort = mapped.effort;
+    crate::tier_uses::record(
+        d,
+        "triage",
+        c.task.0,
+        agent.provider.name(),
+        &spec.model,
+        &spec.effort,
+    );
+    spec.env = c.project.agent_env.clone();
+    spec.env.retain(|(k, _)| k != "MASON_TASK");
+    spec.env.push(("MASON_TASK".into(), c.task.0.to_string()));
+    spec.tool_timeout = Duration::from_secs(120);
+    spec.deadline = Some(Duration::from_secs(900));
+    spec.run_key = Some(key);
+    let guard = crate::task_budget::Guard::for_task(d, c.task);
+    {
+        let d2 = d.clone();
+        spec.on_tokens = Some(Arc::new(move |stream, t| guard.watch(&d2, stream, t)));
+    }
+    let Ok(slot) = crate::jobs::acquire_llm_on(c, &p.account) else {
+        contract.shutdown();
+        return Err("no session slot was free".into());
+    };
+    let adapter = crate::jobs::adapter_for(d, p, wt);
+    let runner = StepRunner::new(adapter.as_ref(), RunnerConfig::default());
+    let report = runner.run(spec.clone(), &contract);
+    drop(slot);
+    contract.shutdown();
+    crate::jobs::record_usage_on(c, &p.account, &spec, &report);
+    Ok(report)
+}
+
 /// Run the session; its `submit_triage` arguments, or why there are none.
 fn ask_session(d: &Arc<Daemon>, s: &Session, text: &str, n: usize) -> Result<Value, String> {
     let c = &s.c;
@@ -299,47 +352,15 @@ fn ask_session(d: &Arc<Daemon>, s: &Session, text: &str, n: usize) -> Result<Val
     };
     let wt = checkout.dir.as_deref().unwrap_or(&c.wt);
     let _ = &s.base;
-    let contract = crate::statetools::read_only_contract(StepKind::Triage, d);
-    // A question that asks for a CI run number, address or log is looked up first (#2510).
-    crate::cifiles::attach(&contract, &c.project, c.task_dir());
-    let key = format!("t{}r{}tri{}", c.task.0, c.run.0, n);
-    contract
-        .serve_session(d, &d.cfg.sockets_dir().join(format!("{key}.sock")))
-        .map_err(|_| "the contract socket could not be made".to_string())?;
-    let (_, eff) = crate::jobs::session_agent(c);
-    let mapped = crate::tier_uses::entry(&eff, "triage");
-    let mut spec = SessionSpec::new(StepKind::Triage, text, wt);
-    spec.model = mapped.model;
-    spec.effort = mapped.effort;
-    crate::tier_uses::record(
-        d,
-        "triage",
-        c.task.0,
-        c.project.agent().provider.name(),
-        &spec.model,
-        &spec.effort,
-    );
-    spec.env = c.project.agent_env.clone();
-    spec.env.retain(|(k, _)| k != "MASON_TASK");
-    spec.env.push(("MASON_TASK".into(), c.task.0.to_string()));
-    spec.tool_timeout = Duration::from_secs(120);
-    spec.deadline = Some(Duration::from_secs(900));
-    spec.run_key = Some(key);
-    let guard = crate::task_budget::Guard::for_task(d, c.task);
-    {
-        let d2 = d.clone();
-        spec.on_tokens = Some(Arc::new(move |stream, t| guard.watch(&d2, stream, t)));
-    }
-    let Ok(slot) = crate::jobs::acquire_llm(c) else {
-        contract.shutdown();
-        return Err("no session slot was free".into());
-    };
-    let adapter = crate::jobs::adapter_for(d, &c.project, wt);
-    let runner = StepRunner::new(adapter.as_ref(), RunnerConfig::default());
-    let report = runner.run(spec.clone(), &contract);
-    drop(slot);
-    contract.shutdown();
-    crate::jobs::record_usage(c, &spec, &report);
+    // The account (task 4593): the task's recorded one while it accepts.
+    let report = crate::sidepick::run(d, &c.project, true, c.task.0, |p, moved| {
+        let report = session_on(d, c, p, wt, text, &format!("{n}{moved}"));
+        let refused = report
+            .as_ref()
+            .ok()
+            .and_then(|r| r.hold().cloned());
+        (report, refused)
+    })?;
     if let Some(said) = crate::agentbin::could_not_start(&report.end) {
         crate::agentbin::launch_failed(d, c.project_id, said);
         return Err("the triage session could not start".into());

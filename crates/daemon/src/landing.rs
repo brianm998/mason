@@ -12676,7 +12676,7 @@ impl Runner {
                                 &format!("batch #{batch_id} blame"),
                                 &prompt,
                                 &wanted,
-                                &mut |why| self.model_wait(batch_id, &p.account, why),
+                                &mut |account, why| self.model_wait(batch_id, account, why),
                             );
                             let _ = std::fs::write(
                                 log_dir.join(format!("b{batch_id}-r{rounds}-blame-judge.txt")),

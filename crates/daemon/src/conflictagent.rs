@@ -7,6 +7,7 @@
 
 use crate::Daemon;
 use mason_adapter_api::{Access, AgentEvent, Outcome as AgentOutcome, SessionSpec, StepKind};
+use mason_adapters::runner::HoldReason;
 use mason_core::*;
 use mason_landing::agent::{ConflictAgent, End, Outcome, Request, INSTRUCTIONS};
 use std::sync::Arc;
@@ -119,12 +120,67 @@ pub(crate) fn run_session(
     stop: Option<&StopCheck<'_>>,
     checks: Option<&mason_adapter_api::ContractHandle>,
 ) -> (End, Vec<String>) {
+    let read_only = false;
+    let first = crate::sidepick::pick(d, p, read_only);
+    // What a second attempt starts from (task 4593): the worktree as the first one found it.
+    let before = (d.accounts.len() > 1)
+        .then(|| crate::sidepick::Snapshot::take(wt))
+        .flatten();
+    let mut said = (End::Failed("no session started".into()), vec![]);
+    crate::sidepick::run_from(
+        d,
+        p,
+        first,
+        read_only,
+        side.2.unwrap_or(0),
+        |on, again| {
+            if !again.is_empty() {
+                // Without the clean state back, the first end stands.
+                if !before.as_ref().is_some_and(|b| b.restore(wt)) {
+                    return ((), None);
+                }
+            }
+            let key = format!("{}{again}", side.0);
+            let (end, text, refused) = attempt(
+                d,
+                on,
+                wt,
+                prompt,
+                deadline,
+                (key, side.1, side.2),
+                live.clone(),
+                stop,
+                checks,
+            );
+            said = (end, text);
+            ((), refused)
+        },
+    );
+    said
+}
+
+/// One session of [`run_session`] on `p`'s account, and why the provider refused it, if it did.
+#[allow(clippy::too_many_arguments)]
+fn attempt(
+    d: &Daemon,
+    p: &crate::config::ProjectCfg,
+    wt: &std::path::Path,
+    prompt: &str,
+    deadline: Duration,
+    side: (String, crate::holds::SideKind, Option<u64>),
+    live: Option<(String, String)>,
+    stop: Option<&StopCheck<'_>>,
+    checks: Option<&mason_adapter_api::ContractHandle>,
+) -> (End, Vec<String>, Option<HoldReason>) {
     // One gate for every side session (task 2930): a held or paused account starts nothing, a
     // task's tokens count against its budget, and a limit holds the account.
     let key = side.0.clone();
     let sess = match crate::holds::side_session(d, &p.account, side.2, side.1) {
         Ok(s) => s,
-        Err(why) => return (End::Failed(format!("no session started ({why})")), vec![]),
+        Err(why) => {
+            let end = End::Failed(format!("no session started ({why})"));
+            return (end, vec![], None);
+        }
     };
     let _slot = side.2.and_then(|t| {
         let needs = crate::sched::needs_of(&std::collections::BTreeMap::new(), Some(&p.account));
@@ -143,20 +199,22 @@ pub(crate) fn run_session(
     });
     let started = std::time::Instant::now();
     let mut tokens = mason_adapters::runner::TokenTotals::default();
-    let (_, eff) = crate::jobs::session_agent_for(d, p);
+    let (agent, eff) = crate::jobs::session_agent_for(d, p);
     let entry = crate::tier_uses::entry(&eff, "conflict-resolver");
     let adapter = crate::jobs::adapter_for(d, p, wt);
     let (kind, tools) = session_tools(checks.is_some());
     let mut spec = SessionSpec::new(kind, prompt, wt);
     spec.tools = Some(tools);
     spec.contract = checks.cloned();
-    spec.model = entry.model.or_else(|| p.agent().ladder.first().cloned());
+    spec.model = crate::sidepick::account_model(d, &p.account)
+        .or(entry.model)
+        .or_else(|| agent.ladder.first().cloned());
     spec.effort = entry.effort;
     crate::tier_uses::record(
         d,
         "conflict-resolver",
         side.2.unwrap_or(0),
-        p.agent().provider.name(),
+        agent.provider.name(),
         &spec.model,
         &spec.effort,
     );
@@ -178,14 +236,13 @@ pub(crate) fn run_session(
             if let Some(t) = tracker {
                 t.finish();
             }
-            return (
-                End::Failed(format!("the agent could not be started: {e}")),
-                vec![],
-            );
+            let end = End::Failed(format!("the agent could not be started: {e}"));
+            return (end, vec![], None);
         }
     };
     let mut text = Vec::new();
     let cancel = h.canceller();
+    let mut refused = None;
     let end = supervise(stop, cancel, STOP_POLL, || {
         drive(
             d,
@@ -194,6 +251,7 @@ pub(crate) fn run_session(
             &mut tracker,
             &mut text,
             &mut tokens,
+            &mut refused,
             &sess,
             &key,
             started,
@@ -202,7 +260,7 @@ pub(crate) fn run_session(
     if let Some(t) = tracker {
         t.finish();
     }
-    (end, text)
+    (end, text, refused)
 }
 
 /// The step kind and pipeline tools of a landing session: the fix session (`fix`) has
@@ -258,6 +316,7 @@ fn drive(
     tracker: &mut Option<crate::fixvisible::Tracker>,
     text: &mut Vec<String>,
     tokens: &mut mason_adapters::runner::TokenTotals,
+    refused: &mut Option<HoldReason>,
     sess: &crate::holds::SideSession,
     key: &str,
     started: std::time::Instant,
@@ -279,9 +338,7 @@ fn drive(
             }
             AgentEvent::Usage(u) => crate::usage::record_snapshot(d, &p.account, &u),
             AgentEvent::Finished(end) => {
-                if let Some(r) = crate::holds::hold_reason_of(&end) {
-                    sess.ended_hold(d, &r);
-                }
+                *refused = crate::holds::hold_reason_of(&end);
                 sess.record(
                     d,
                     &p.id,

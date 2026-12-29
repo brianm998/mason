@@ -757,10 +757,9 @@ fn review_as(
     let shown = lay_out(&c.wt, i);
     let unread = Unread::of(&shown);
     let text = prompt(c, i, &shown, &fence);
-    let agent = c.project.agent();
-    let eff =
-        crate::tiermap::effective(&c.d.cfg.config_dir, agent.provider, &c.project.overlay_text);
-    let mapped = crate::tier_uses::entry(&eff, "trust-review");
+    // The account (task 4593), and the model of its adapter (decision 2624).
+    let on = crate::sidepick::pick(&c.d, &c.project, true);
+    let (agent, mapped, review_model) = choice(c, &on, review_model);
     let model = review_model
         .map(String::from)
         .or(mapped.model.clone())
@@ -785,25 +784,71 @@ fn review_as(
         &c.d,
         "trust-review",
         c.budget.map_or(0, |t| t.0),
-        agent.provider.name(),
+        agent.name(),
         &review_model.map(String::from).or(mapped.model.clone()),
         &mapped.effort,
     );
-    let r = ask_session(c, ctx, &text, &unread, review_model, &mapped, &model)?;
+    let task = c.budget.map_or(0, |t| t.0);
+    let asked = c.key.clone();
+    let r = crate::sidepick::run_from(&c.d, &c.project, on, true, task, |p, moved| {
+        let (_, mapped, review_model) = choice(c, p, review_model);
+        let model = review_model
+            .map(String::from)
+            .or(mapped.model.clone())
+            .unwrap_or_else(|| "strong".to_string());
+        let key = format!("{asked}{moved}");
+        let mut refused = None;
+        let r = ask_session(
+            c,
+            ctx,
+            p,
+            &key,
+            &text,
+            &unread,
+            review_model,
+            &mapped,
+            &model,
+            &mut refused,
+        );
+        (r, refused)
+    })?;
     let r = unread.judge(r);
     remember(dir, c.cache_id, i.hash, &r);
     Ok(r)
 }
 
+/// The adapter and tier entry of a review on `p`'s account, and the configured model, which
+/// names the preferred adapter's and so does not go to another one.
+fn choice<'a>(
+    c: &Subject,
+    p: &ProjectCfg,
+    review_model: Option<&'a str>,
+) -> (crate::config::Provider, mason_definition::tiers::Entry, Option<&'a str>) {
+    let (agent, eff) = crate::jobs::session_agent_for(&c.d, p);
+    let mapped = crate::tier_uses::entry(&eff, "trust-review");
+    let own = agent.provider == c.project.agent().provider;
+    let review_model = review_model.filter(|_| own);
+    let model = crate::sidepick::account_model(&c.d, &p.account).or(mapped.model.clone());
+    (
+        agent.provider,
+        mason_definition::tiers::Entry { model, ..mapped },
+        review_model,
+    )
+}
+
 /// Run the session; its `submit_trust_review` arguments as a review, or why there are none.
+#[allow(clippy::too_many_arguments)]
 fn ask_session(
     c: &Subject,
     ctx: Option<&Ctx>,
+    on: &ProjectCfg,
+    key: &str,
     text: &str,
     unread: &Unread,
     review_model: Option<&str>,
     mapped: &mason_definition::tiers::Entry,
     model: &str,
+    refused: &mut Option<mason_adapters::runner::HoldReason>,
 ) -> Result<Review, String> {
     let d = &c.d;
     if let Some(task) = c.budget {
@@ -825,7 +870,7 @@ fn ask_session(
         _ => Err(format!("{tool}: not a tool of this session")),
     }));
     contract
-        .serve_session(d, &d.cfg.sockets_dir().join(format!("{}.sock", c.key)))
+        .serve_session(d, &d.cfg.sockets_dir().join(format!("{key}.sock")))
         .map_err(|_| "the contract socket could not be made".to_string())?;
     let mut spec = SessionSpec::new(StepKind::TrustReview, text, &c.wt);
     spec.model = review_model.map(String::from).or(mapped.model.clone());
@@ -837,14 +882,14 @@ fn ask_session(
     }
     spec.tool_timeout = Duration::from_secs(120);
     spec.deadline = Some(Duration::from_secs(1200));
-    spec.run_key = Some(c.key.clone());
+    spec.run_key = Some(key.to_string());
     if let Some(t) = c.budget {
         let guard = crate::task_budget::Guard::for_task(d, t);
         let d2 = d.clone();
         spec.on_tokens = Some(Arc::new(move |stream, t| guard.watch(&d2, stream, t)));
     }
     let slot = match ctx {
-        Some(c) => match crate::jobs::acquire_llm(c) {
+        Some(c) => match crate::jobs::acquire_llm_on(c, &on.account) {
             Ok(s) => Some(s),
             Err(_) => {
                 contract.shutdown();
@@ -853,16 +898,16 @@ fn ask_session(
         },
         None => None,
     };
-    let adapter = crate::jobs::adapter_for(d, &c.project, &c.wt);
+    let adapter = crate::jobs::adapter_for(d, on, &c.wt);
     let runner = StepRunner::new(adapter.as_ref(), RunnerConfig::default());
     let report = runner.run(spec.clone(), &contract);
     drop(slot);
     contract.shutdown();
     match ctx {
-        Some(x) => crate::jobs::record_usage(x, &spec, &report),
+        Some(x) => crate::jobs::record_usage_on(x, &on.account, &spec, &report),
         None => {
             if let Some(u) = &report.usage {
-                crate::usage::record_snapshot(d, &c.project.account, u);
+                crate::usage::record_snapshot(d, &on.account, u);
             }
         }
     }
@@ -872,6 +917,7 @@ fn ask_session(
         }
         return Err("the reviewer session could not start".into());
     }
+    *refused = report.hold().cloned();
     match report.end {
         StepEnd::Accepted { submission, .. } => parse(&submission, model)
             .ok_or_else(|| "the reviewer's answer was not a verdict".to_string()),

@@ -6416,14 +6416,21 @@ impl TestChecks {
 /// without `compile` or `test-suite`. It waits like any other request, and is given back when
 /// the lease is dropped.
 pub(crate) fn acquire_llm(c: &Ctx) -> Result<crate::sched::Lease, crate::sched::Cancelled> {
+    acquire_llm_on(c, &c.project.account)
+}
+
+/// [`acquire_llm`] for a session on `account`.
+pub(crate) fn acquire_llm_on(
+    c: &Ctx,
+    account: &str,
+) -> Result<crate::sched::Lease, crate::sched::Cancelled> {
     let d = &c.d;
     let t = d
         .world()
         .ok()
         .and_then(|w| w.tasks.get(&c.task).cloned())
         .ok_or(crate::sched::Cancelled)?;
-    let needs =
-        crate::sched::needs_of(&std::collections::BTreeMap::new(), Some(&c.project.account));
+    let needs = crate::sched::needs_of(&std::collections::BTreeMap::new(), Some(account));
     let rank = d.rank_for(&t, &c.def, &c.step.name);
     // The wait ends when the task is closed or has gone on too long (#2922); the caller then
     // leaves a "no session started" row or skips the session.
@@ -7575,6 +7582,11 @@ pub(crate) fn session_agent(c: &Ctx) -> (crate::config::AgentCfg, crate::tiermap
 /// The agent CLI for this project's provider, under the step host and, if the
 /// project asks for one, an OS sandbox.
 pub(crate) fn adapter(c: &Ctx) -> Box<dyn AgentAdapter> {
+    adapter_in(c, &c.project)
+}
+
+/// [`adapter`] for a side session on the account `project` names (task 4593).
+pub(crate) fn adapter_in(c: &Ctx, project: &ProjectCfg) -> Box<dyn AgentAdapter> {
     let dir = c.task_dir();
     // A second develop attempt (task 1392) has a proxy and so a remembered port of its own.
     let ports = if c.alt {
@@ -7589,10 +7601,10 @@ pub(crate) fn adapter(c: &Ctx) -> Box<dyn AgentAdapter> {
     };
     adapter_logged(
         &c.d,
-        &c.project,
+        project,
         &c.wt,
         log,
-        Some((&c.project.account, c.provider())),
+        Some((&project.account, project_provider(&c.d, project))),
         Some(c.task.0),
     )
 }
@@ -7683,7 +7695,9 @@ pub(crate) fn adapter_for(
         step: "session",
         port_file: None,
     };
-    adapter_logged(d, project, wt, log, None, None)
+    // The account's adapter, which may not be the project's preferred one (task 4593).
+    let on = (project.account.as_str(), project_provider(d, project));
+    adapter_logged(d, project, wt, log, Some(on), None)
 }
 
 /// The same, on an account the owner chose for the chat (task 1621): that account's adapter
@@ -9387,15 +9401,20 @@ impl LaunchRec<'_> {
 /// Keep what the attempt reported: the provider's limits as the latest for the
 /// account, and the tokens and cost against project, task, step and model.
 pub(crate) fn record_usage(c: &Ctx, spec: &SessionSpec, report: &StepReport) {
+    record_usage_on(c, &c.project.account, spec, report);
+}
+
+/// [`record_usage`] for a session that ran on `account`.
+pub(crate) fn record_usage_on(c: &Ctx, account: &str, spec: &SessionSpec, report: &StepReport) {
     let t = &report.tokens;
     let used = [t.input, t.output, t.cache_read, t.cache_create];
     c.spent
         .fetch_add(used.iter().flatten().sum(), Ordering::SeqCst);
     if let Some(u) = &report.usage {
-        crate::usage::record_snapshot(&c.d, &c.project.account, u);
+        crate::usage::record_snapshot(&c.d, account, u);
     }
     if let Some((asked, used, _)) = report.effort_retries.first() {
-        crate::effort_refusal::note(&c.project.account, asked, used);
+        crate::effort_refusal::note(account, asked, used);
         crate::attention::sync_alerts(&c.d);
     }
     if let Some(key) = &spec.run_key {
@@ -9416,7 +9435,7 @@ pub(crate) fn record_usage(c: &Ctx, spec: &SessionSpec, report: &StepReport) {
         let adapter =
             c.d.accounts
                 .iter()
-                .find(|a| a.name == c.project.account)
+                .find(|a| a.name == account)
                 .map(|a| crate::providers::adapter_name(a.adapter))
                 .unwrap_or_default();
         let who = crate::usage::Attempt {
@@ -9424,7 +9443,7 @@ pub(crate) fn record_usage(c: &Ctx, spec: &SessionSpec, report: &StepReport) {
             task: c.task.0,
             project: &c.project.id,
             step: &c.step.name,
-            account: &c.project.account,
+            account,
             model: reported.as_deref().or(spec.model.as_deref()),
             adapter,
             elapsed_ms: report.elapsed_ms,

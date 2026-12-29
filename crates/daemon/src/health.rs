@@ -1096,11 +1096,12 @@ pub fn tick(d: &Arc<Daemon>, now: u64) -> Tick {
         out.held_back = "a health session is working".into();
         return out;
     }
-    let Some((pid, project)) = crate::proposals::self_project(d) else {
+    let Some((_, project)) = crate::proposals::self_project(d) else {
         out.held_back = "no project of MASON's own is registered".into();
         return out;
     };
-    let account = d.account_of(pid).to_string();
+    // Held only when no other account would take the session either (task 4593).
+    let account = crate::sidepick::pick(d, project, true).account;
     if crate::holds::hold_of(d, &account).is_some() {
         out.held_back = "the provider account is held".into();
         return out;
@@ -1520,55 +1521,54 @@ pub(crate) fn make_checkout(
     }
 }
 
-fn run_session(d: &Arc<Daemon>, sid: u64, text: &str, severe: bool, now: u64) {
-    let Some((pid, project)) = crate::proposals::self_project(d) else {
-        end_session(d, sid);
-        return;
-    };
-    let project = project.clone();
-    let wt = make_checkout(d, sid, &project);
-    let (_, eff) = crate::jobs::session_agent_for(d, &project);
-    let use_name = if severe { "health-severe" } else { "health" };
+/// One health session on `p`'s account; `None`: the contract socket could not be made.
+#[allow(clippy::too_many_arguments)]
+fn session_on(
+    d: &Arc<Daemon>,
+    sid: u64,
+    p: &crate::config::ProjectCfg,
+    wt: &std::path::Path,
+    use_name: &str,
+    text: &str,
+    n: u32,
+    moved: &str,
+) -> Option<mason_adapters::runner::StepReport> {
+    let (agent, eff) = crate::jobs::session_agent_for(d, p);
     let mapped = crate::tier_uses::entry(&eff, use_name);
-    let adapter = crate::jobs::adapter_for(d, &project, &wt);
-    let runner = StepRunner::new(adapter.as_ref(), RunnerConfig::default());
-    // One session; run again (`n` 1) when an active challenge refuted its verdict (task 2272).
-    // `None`: the contract socket could not be made.
-    let session = |text: &str, n: u32| -> Option<mason_adapters::runner::StepReport> {
-        let contract = crate::statetools::read_only_contract_with(
-            StepKind::Health,
-            Some(crate::statetools::health_evidence_validator()),
+    let contract = crate::statetools::read_only_contract_with(
+        StepKind::Health,
+        Some(crate::statetools::health_evidence_validator()),
+        d,
+    );
+    let key = if n == 0 {
+        format!("health{sid}{moved}")
+    } else {
+        format!("health{sid}b{n}{moved}")
+    };
+    if contract
+        .serve_session(d, &d.cfg.sockets_dir().join(format!("{key}.sock")))
+        .is_err()
+    {
+        return None;
+    }
+    let mut spec = SessionSpec::new(StepKind::Health, text, wt);
+    spec.model = crate::sidepick::account_model(d, &p.account).or(mapped.model);
+    spec.effort = mapped.effort;
+    if n == 0 {
+        crate::tier_uses::record(
             d,
+            use_name,
+            0,
+            agent.provider.name(),
+            &spec.model,
+            &spec.effort,
         );
-        let key = if n == 0 {
-            format!("health{sid}")
-        } else {
-            format!("health{sid}b{n}")
-        };
-        if contract
-            .serve_session(d, &d.cfg.sockets_dir().join(format!("{key}.sock")))
-            .is_err()
-        {
-            return None;
-        }
-        let mut spec = SessionSpec::new(StepKind::Health, text, &wt);
-        spec.model = mapped.model.clone();
-        spec.effort = mapped.effort.clone();
-        if n == 0 {
-            crate::tier_uses::record(
-                d,
-                use_name,
-                0,
-                project.agent().provider.name(),
-                &spec.model,
-                &spec.effort,
-            );
-        }
-        spec.env = project.agent_env.clone();
-        spec.env.retain(|(k, _)| k != "MASON_TASK");
-        spec.tool_timeout = Duration::from_secs(120);
-        spec.deadline = Some(Duration::from_secs(1800));
-        spec.run_key = Some(key);
+    }
+    spec.env = p.agent_env.clone();
+    spec.env.retain(|(k, _)| k != "MASON_TASK");
+    spec.tool_timeout = Duration::from_secs(120);
+    spec.deadline = Some(Duration::from_secs(1800));
+    spec.run_key = Some(key);
         let (dd, id) = (d.clone(), sid);
         spec.on_agent_event = Some(Arc::new(move |ev: &AgentEvent| match ev {
             AgentEvent::Text(t) if !t.trim().is_empty() => {
@@ -1586,9 +1586,32 @@ fn run_session(d: &Arc<Daemon>, sid: u64, text: &str, severe: bool, now: u64) {
             }
             _ => {}
         }));
+        let adapter = crate::jobs::adapter_for(d, p, wt);
+        let runner = StepRunner::new(adapter.as_ref(), RunnerConfig::default());
         let report = runner.run(spec, &contract);
         contract.shutdown();
         Some(report)
+}
+
+fn run_session(d: &Arc<Daemon>, sid: u64, text: &str, severe: bool, now: u64) {
+    let Some((pid, project)) = crate::proposals::self_project(d) else {
+        end_session(d, sid);
+        return;
+    };
+    let project = project.clone();
+    let wt = make_checkout(d, sid, &project);
+    let use_name = if severe { "health-severe" } else { "health" };
+    // The account that answered, for the owner's follow-up.
+    let ran_on = std::cell::RefCell::new(String::new());
+    // One session; run again (`n` 1) when an active challenge refuted its verdict (task 2272).
+    // `None`: the contract socket could not be made.
+    let session = |text: &str, n: u32| -> Option<mason_adapters::runner::StepReport> {
+        crate::sidepick::run(d, &project, true, 0, |p, moved| {
+            let report = session_on(d, sid, p, &wt, use_name, text, n, moved);
+            ran_on.replace(p.account.clone());
+            let refused = report.as_ref().and_then(|r| r.hold().cloned());
+            (report, refused)
+        })
     };
     let Some(report) = session(text, 0) else {
         let _ = d.store.add_owner_message(
@@ -1655,6 +1678,10 @@ fn run_session(d: &Arc<Daemon>, sid: u64, text: &str, severe: bool, now: u64) {
                 .add_owner_message(sid, "tool", &ch.card_line(), now_ms());
         }
     }
+    // A provider session does not move: the id is kept only when the account the session is
+    // listed under is the one that answered (task 4593).
+    let listed = d.store.owner_session(sid).ok().flatten().map(|r| r.account);
+    let session_id = session_id.filter(|_| listed.as_deref() == Some(ran_on.borrow().as_str()));
     let _ = d.store.finish_owner_turn(sid, session_id.as_deref(), now);
     let waits = apply(d, sid, pid, &submission, now);
     if challenged && mode == crate::challenge::Mode::Shadow {
@@ -2286,29 +2313,44 @@ fn make_fix(
         ],
     )
     .map_err(|e| format!("the worktree could not be made: {e}"))?;
-    let adapter = crate::jobs::adapter_for(d, p, &dir);
     let text = format!(
         "Make the smallest fix for this, in this worktree (branch {branch}), and commit it with \
          `git commit -s`. Do not push. It must pass fmt, clippy, the tests and the exit scripts \
          before it lands; run what you can. The fix:\n\n{}",
         f["summary"].as_str().unwrap_or("")
     );
-    let mut spec = SessionSpec::new(StepKind::Chat, &text, &dir);
-    // Not an owner chat: no owner to offer choices to (task 2263).
-    spec.tools = Some(vec![]);
-    spec.env = p.agent_env.clone();
-    spec.env.retain(|(k, _)| k != "MASON_TASK");
-    spec.tool_timeout = Duration::from_secs(120);
-    spec.deadline = Some(Duration::from_secs(1800));
-    spec.run_key = Some(format!("health{sid}fix"));
-    let mut h = adapter
-        .start(spec)
-        .map_err(|e| format!("the agent could not be started: {e}"))?;
-    while let Some(ev) = h.next_event() {
-        if matches!(ev, AgentEvent::Finished(_)) {
-            break;
+    crate::sidepick::run(d, p, false, 0, |p, moved| {
+        // A second attempt starts from the base again (task 4593).
+        if !moved.is_empty() {
+            let clean = mason_landing::git::run(&dir, &["reset", "--hard", "--quiet", &base])
+                .and_then(|_| mason_landing::git::run(&dir, &["clean", "-fdq"]));
+            if let Err(e) = clean {
+                return (Err(format!("the worktree could not be reset: {e}")), None);
+            }
         }
-    }
+        let adapter = crate::jobs::adapter_for(d, p, &dir);
+        let mut spec = SessionSpec::new(StepKind::Chat, &text, &dir);
+        // Not an owner chat: no owner to offer choices to (task 2263).
+        spec.tools = Some(vec![]);
+        spec.model = crate::sidepick::account_model(d, &p.account);
+        spec.env = p.agent_env.clone();
+        spec.env.retain(|(k, _)| k != "MASON_TASK");
+        spec.tool_timeout = Duration::from_secs(120);
+        spec.deadline = Some(Duration::from_secs(1800));
+        spec.run_key = Some(format!("health{sid}fix{moved}"));
+        let mut h = match adapter.start(spec) {
+            Ok(h) => h,
+            Err(e) => return (Err(format!("the agent could not be started: {e}")), None),
+        };
+        let mut refused = None;
+        while let Some(ev) = h.next_event() {
+            if let AgentEvent::Finished(end) = ev {
+                refused = crate::holds::hold_reason_of(&end);
+                break;
+            }
+        }
+        (Ok(()), refused)
+    })?;
     let changed =
         mason_landing::git::run(&dir, &["diff", "--name-only", &format!("{base}...HEAD")])
             .map_err(|e| e.to_string())?;

@@ -504,3 +504,33 @@ fn an_approval_that_never_read_a_cut_finding_is_unsure() {
     let t = w.task("weaken after a look", &[(TESTS, &weak)]);
     wait_for("it to land", 120, || w.landed(t));
 }
+
+// ---- task 4593 -------------------------------------------------------------------------
+
+#[test]
+fn a_review_on_another_providers_account_gets_that_providers_model() {
+    const PROVIDERS: &str = "[provider.side]\nadapter = \"claude\"\nbilling = \"subscription\"\n\
+         priority = 1\n[provider.cx]\nadapter = \"codex\"\nbilling = \"subscription\"\n\
+         priority = 2\n";
+    const CODEX: &str = "[strong]\nlow = { model = \"gpt-judge\" }\n\
+         medium = { model = \"gpt-judge\" }\nhigh = { model = \"gpt-judge\" }\n";
+    let w = world_with(
+        "mode = \"direct\"\nwindow = \"0s\"\n",
+        &|s| {
+            std::fs::write(s.config_dir.join("providers.toml"), PROVIDERS).unwrap();
+            std::fs::create_dir_all(s.config_dir.join("providers")).unwrap();
+            std::fs::write(s.config_dir.join("providers/codex.toml"), CODEX).unwrap();
+            format!(
+                "codex_bin = \"{}\"\nagents = [\"claude\", \"codex\"]\n[self]\nholds = \"owner\"\n",
+                bin("mason-adapters", "fake-codex").display()
+            )
+        },
+        &[(GATE, "// the verdict\n")],
+    );
+    mason_daemon::holds::hold(&w.d, "side", "test", None, "at its limit").unwrap();
+    let _s = scripted(&w, |_| say("approve"));
+    let t = w.task("edit a verdict", &[(GATE, "// a change\n")]);
+    wait_for("it to land", 120, || w.landed(t));
+    let h = hold(&w, t).unwrap();
+    assert_eq!(h.approved_by.as_deref(), Some("reviewer:gpt-judge"));
+}
