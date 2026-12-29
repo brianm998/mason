@@ -12,6 +12,17 @@ use std::path::PathBuf;
 use std::process::{Command, Stdio};
 use support::*;
 
+/// A `mason` command against the scratch's daemon, as `Scratch::mason` builds it (the shared
+/// support module is left alone so the change does not run every `it` test).
+fn mason_cmd(s: &Scratch, args: &[&str]) -> Command {
+    let mut c = Command::new(bin("mason-pipeline", "mason"));
+    c.env("MASON_UPDATE_WAIT_S", "8")
+        .args(["--data-dir", &s.data_dir.display().to_string()])
+        .args(["--config-dir", &s.config_dir.display().to_string()])
+        .args(args);
+    c
+}
+
 fn bindir() -> PathBuf {
     let m = bin("mason-daemon", "masond");
     bin("mason-step-host", "step-host");
@@ -63,8 +74,9 @@ fn an_update_waiting_for_compile_uses_a_runtime_that_appears_and_builds_nothing(
     // (and so takes the kernel lock that tells the broker its holder is alive) while it sleeps.
     s.mason_ok(&["resources", "limit", "compile", "1"]);
     let started = s.root.path().join("holder-started");
-    let mut holder = s
-        .mason_cmd(&[
+    let mut holder = mason_cmd(
+        &s,
+        &[
             "run",
             "--needs",
             "compile",
@@ -74,16 +86,16 @@ fn an_update_waiting_for_compile_uses_a_runtime_that_appears_and_builds_nothing(
             "sh",
             "-c",
             &format!("touch '{}'; sleep 600", started.display()),
-        ])
-        .stdout(Stdio::null())
-        .stderr(Stdio::null())
-        .spawn()
-        .unwrap();
+        ],
+    )
+    .stdout(Stdio::null())
+    .stderr(Stdio::null())
+    .spawn()
+    .unwrap();
     wait_for("the holder to be granted compile", 60, || started.exists());
 
     // The update waits for the slot.
-    let child = s
-        .mason_cmd(&["update", "--check"])
+    let child = mason_cmd(&s, &["update", "--check"])
         .stdout(Stdio::piped())
         .stderr(Stdio::piped())
         .spawn()

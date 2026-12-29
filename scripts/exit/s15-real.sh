@@ -32,7 +32,6 @@ cleanup() {
   rm -rf "$root"
 }
 trap cleanup EXIT
-e2e_env "$root" GH_TOKEN tool:gh
 cargo build -q --features mason-daemon/test-config --workspace --bins
 bin=$PWD/target/debug
 m() { "$bin/mason" --data-dir "$root/d" --config-dir "$root/c" "$@"; }

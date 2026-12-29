@@ -19,7 +19,6 @@ set -euo pipefail
 [ "${MASON_REAL_APPROVED:-}" = yes ] || { echo "refusing: set MASON_REAL_APPROVED=yes once you approve running this" >&2; exit 2; }
 cd "$(git rev-parse --show-toplevel)"
 root=$(mktemp -d /tmp/mason-s24r.XXXXXX); daemon=""
-e2e_env "$root" tool:qrencode
 cleanup() { [ -n "$daemon" ] && kill -9 "$daemon" 2>/dev/null || true; rm -rf "$root"; }
 trap cleanup EXIT
 cargo build -q --features mason-daemon/test-config --workspace --bins

@@ -25,7 +25,6 @@ echo "== 1. the tests of the rules, the record and the decision"
 [ -n "${MASON_TESTS_ALREADY_RAN:-}" ] || cargo test -q -p mason-store --test store -- full_test_rows
 [ -n "${MASON_TESTS_ALREADY_RAN:-}" ] || cargo test -q -p mason-daemon --test it -- ci_schedule::the_record ci_schedule::a_red_full ci_schedule::a_project_with_only
 . scripts/lib/e2e.sh
-e2e_env "$root"
 e2e_build --features mason-daemon/test-config --workspace --bins
 bin=target/debug
 owner=${USER:-owner}
