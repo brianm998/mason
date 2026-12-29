@@ -6798,12 +6798,11 @@ fn form_and_start(
     let (red_solos, other_solos): (Vec<Wait>, Vec<Wait>) = solos
         .into_iter()
         .partition(|w| red_tasks.contains(&w.task.0));
-    {
-        let mut g = d.landing.lock();
-        for w in &waiting {
-            g.next_group.remove(&w.task);
-        }
-    }
+    // `start_solo_group` marks those that qualify again, and only when it looks at them.
+    d.landing.lock().next_group.retain(|t| {
+        !waiting.iter().any(|w| w.task == *t)
+            || red_solos.iter().chain(&other_solos).any(|w| w.task == *t)
+    });
     let red_wait = start_solo_group(d, pid, &cfg, red_solos);
     let solo_wait = start_solo_group(d, pid, &cfg, other_solos).or(red_wait);
     let half_wait = start_halves(d, pid, &cfg, &division, halves);
@@ -7073,9 +7072,16 @@ fn start_solo_group(
         let v = g.running.get(&pid).map_or(&[][..], Vec::as_slice);
         quick_group_room(v, &g.searching)
     };
+    // None starts now: the marks of the last group stay, so those tasks still say so.
     let Some(taken) = taken else {
         return Some(Duration::from_secs(1));
     };
+    {
+        let mut g = d.landing.lock();
+        for w in &solos {
+            g.next_group.remove(&w.task);
+        }
+    }
     let mut members: Vec<Wait> = vec![];
     let mut left_out = false;
     let mut over: Vec<TaskId> = vec![];
