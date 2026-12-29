@@ -2250,9 +2250,16 @@ pub fn forget(project: &str, task: Option<u64>, suite: &str, kind: &'static str)
 /// A `favor-local` run placed at `placed_at` stays where it was, except that one placed here
 /// and waiting longer than `spill_after` while a hold is active moves to GitHub when GitHub has
 /// room (#832). `now` is given, so a test fixes the clock. `None`: decide afresh.
+///
+/// A wait for the owner's approval of the workflow edit is never kept: it names no host, and it
+/// ends when the owner approves, not ten minutes after it was decided. Nor is a place on GitHub
+/// kept once the workflow edit has no approval: [`decide`] sends no such run there.
 pub fn keep_or_move(prev: &(Place, u64), now: u64, f: &Facts) -> Option<Place> {
     let (place, at) = prev;
     if now.saturating_sub(*at) > STICKY_MS {
+        return None;
+    }
+    if place.waits_for_approval() || (f.workflow_edit_unapproved && place.is_github()) {
         return None;
     }
     let Place::Local { from, .. } = place else {
@@ -4441,6 +4448,43 @@ mod workflow_edit_tests {
     #[test]
     fn approved_workflow_edit_goes_to_github() {
         assert!(decide(&facts(true, vec![])).is_github());
+    }
+
+    /// A favor-local run's place stands for ten minutes. The wait for the approval must not: the
+    /// owner approved star #3642 and its test step went on waiting until the place was old.
+    #[test]
+    fn a_kept_place_follows_the_approval_of_the_workflow_edit() {
+        let favor_local = |approved: bool| Facts {
+            task: Some(Mode::FavorLocal),
+            suite_runs_on: Some("ubuntu-latest".into()),
+            no_node_fits: true,
+            ..facts(approved, vec![])
+        };
+        let (placed_at, now) = (1_000_000, 1_000_250);
+        let waiting = decide(&favor_local(false));
+        assert!(waiting.waits_for_approval(), "{waiting:?}");
+        // Approved a moment later: decided afresh, and that is GitHub.
+        assert_eq!(
+            keep_or_move(&(waiting.clone(), placed_at), now, &favor_local(true)),
+            None
+        );
+        let github = decide(&favor_local(true));
+        assert!(github.is_github(), "{github:?}");
+        // Still not approved: decided afresh too, which is the same wait.
+        assert_eq!(
+            keep_or_move(&(waiting.clone(), placed_at), now, &favor_local(false)),
+            None
+        );
+        assert_eq!(decide(&favor_local(false)), waiting);
+        // A place on GitHub stands while the edit is approved, and not once it is not.
+        assert_eq!(
+            keep_or_move(&(github.clone(), placed_at), now, &favor_local(true)),
+            Some(github.clone())
+        );
+        assert_eq!(
+            keep_or_move(&(github, placed_at), now, &favor_local(false)),
+            None
+        );
     }
 
     #[test]
