@@ -22,6 +22,9 @@ E2E_PIDS=""
 # e2e_env ROOT [HOST_VARIABLE | tool:PROGRAM ...] for scripts with their own cleanup trap.
 # Keep the runner's build shim and test controls, plus the named build inputs
 # shared with Scratch. Unexport the rest so shell settings stay local.
+# A script that removes ROOT itself and then runs `cargo test` gets the caller's environment back
+# for it (stage s4528): HOME, TMPDIR and PATH would otherwise name removed folders.
+_e2e_env_dir=
 _e2e_inputs=$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)/test-env.txt
 e2e_env() {
   local dir=$1/.env name reason tool src keep extra=
@@ -29,6 +32,12 @@ e2e_env() {
   case "$dir" in /tmp/*) ;; *) echo "e2e_env: expected a root under /tmp" >&2; return 1 ;; esac
   [ "${#dir}" -le 65 ] || { echo "e2e_env: long socket root $dir" >&2; return 1; }
   mkdir -p "$dir/home" "$dir/codex" "$dir/tmp" "$dir/tools" "$dir/stubs"
+  [ -n "$_e2e_env_dir" ] || _e2e_env_save
+  _e2e_env_dir=$dir
+  cargo() {
+    [ -d "$_e2e_env_dir" ] || _e2e_env_leave
+    command cargo "$@"
+  }
   export CARGO_HOME=${CARGO_HOME:-$HOME/.cargo} RUSTUP_HOME=${RUSTUP_HOME:-$HOME/.rustup}
   export GRADLE_USER_HOME=${GRADLE_USER_HOME:-$HOME/.gradle}
   for name in "$@"; do
@@ -41,16 +50,36 @@ e2e_env() {
     keep="$keep$name "
   done < "$_e2e_inputs"
   for name in $(compgen -e); do
-    case "$keep" in *" $name "*) ;; *) export -n "$name" ;; esac
+    case "$keep" in *" $name "*) ;; *) export -n "$name"; _e2e_unexported="$_e2e_unexported $name" ;; esac
   done
   # Symlink named programs only. The cargo shim and a developer's agents
   # can live alongside unrelated programs in the same PATH directory.
-  for tool in cargo rustup rustc rustdoc rustfmt cargo-fmt clippy-driver cargo-clippy swift java gradle $extra; do
+  # python3 by name: /usr/bin's is Xcode's shim, slow to start in a new TMPDIR and an older Python
+  # than the one the fixtures and example plugins were run with.
+  for tool in cargo rustup rustc rustdoc rustfmt cargo-fmt clippy-driver cargo-clippy python3 swift java gradle $extra; do
     src=$(type -P "$tool") || continue
     case "$src" in /*) ln -s "$src" "$dir/tools/$tool" ;; esac
   done
   export HOME="$dir/home" CODEX_HOME="$dir/codex" TMPDIR="$dir/tmp"
   export PATH="$dir/stubs:$dir/tools:/usr/bin:/bin:/usr/sbin:/sbin"
+}
+
+_e2e_env_save() {
+  _e2e_unexported=
+  _e2e_path=$PATH _e2e_home=$HOME
+  _e2e_codex=${CODEX_HOME-} _e2e_codex_set=${CODEX_HOME+set}
+  _e2e_tmp=${TMPDIR-} _e2e_tmp_set=${TMPDIR+set}
+}
+
+# Undo e2e_env in this shell.
+_e2e_env_leave() {
+  local name
+  export PATH="$_e2e_path" HOME="$_e2e_home"
+  if [ -n "$_e2e_codex_set" ]; then export CODEX_HOME="$_e2e_codex"; else unset CODEX_HOME; fi
+  if [ -n "$_e2e_tmp_set" ]; then export TMPDIR="$_e2e_tmp"; else unset TMPDIR; fi
+  for name in $_e2e_unexported; do export "$name"; done
+  _e2e_env_dir=
+  unset -f cargo
 }
 
 # Read the port after daemon_wait, without racing another listener for a free port.
