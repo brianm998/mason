@@ -5966,6 +5966,10 @@ pub const POST_LAND_REVERT: &str = "revert of";
 /// The note of a verified batch whose owed exit scripts run after it (#3553).
 pub const EXIT_OWED: &str = "exit scripts owed to the post-land run";
 
+/// What the note of a batch says when the overlap rule left tests out of it (#4446): its
+/// post-land run runs the tiers on the new tip.
+pub const OVERLAP_OWED: &str = "tests left out by the overlap rule: post-land run owed";
+
 /// Files whose change on the base means a task tested before it cannot be trusted without a
 /// full run, whatever else it touches: they change what everything builds against.
 fn shifts_everything(f: &str) -> bool {
@@ -13488,6 +13492,17 @@ impl Runner {
         } else {
             final_note
         };
+        // What the overlap rule left out is run on the new tip, as for a task landed alone
+        // (#4446). A solo landing's post-land run below does so anyway.
+        let overlap_owed = self.kind != "solo"
+            && (outcome.is_ok() || !early_ids.is_empty())
+            && !commit.is_empty()
+            && self.overlap_mark().exists();
+        let final_note = if overlap_owed {
+            format!("{final_note}; {OVERLAP_OWED}")
+        } else {
+            final_note
+        };
         // A finding of the pre-check that the build did not confirm: the members landed, so what
         // verified the batch built them, and the finding was false.
         let final_note = {
@@ -13741,7 +13756,7 @@ impl Runner {
                     let ids = [batch_id];
                     record_post_land(d, &p.id, &ids, &commit, "tier", &end, now_ms(), false);
                 }
-                if owed_after {
+                if owed_after || overlap_owed {
                     self.release_slot();
                     self.post_land_after(batch_id, &commit, &def, &log_dir);
                 }
@@ -14930,9 +14945,10 @@ impl Runner {
         let mut passed = BTreeSet::new();
         // A search for the culprit runs what it is asked to.
         let searching = self.searching.load(std::sync::atomic::Ordering::SeqCst) > 0;
+        let mut overlap = None;
         if let Some(notes) = reuse.filter(|_| !searching) {
-            match self.member_passed(def, suite, wt) {
-                Ok(names) => passed = names,
+            match self.member_passed(def, suite, wt, base) {
+                Ok((names, files)) => (passed, overlap) = (names, files),
                 Err(why) => notes.push(format!(
                     "{}: could not leave out what members passed: {why}",
                     suite.name
@@ -14947,8 +14963,35 @@ impl Runner {
             tasks: &tasks,
             reds: &reds,
             passed: &passed,
+            overlap,
         };
-        crate::suites::landing_groups(&at, suite, picked, lines, binaries)
+        let groups = crate::suites::landing_groups(&at, suite, picked, lines, binaries);
+        if overlap.is_some() {
+            if let LandingGroups::Run(_, said) | LandingGroups::Nothing(said) = &groups {
+                if said.contains(crate::suites::MEMBER_PASSED) {
+                    self.mark_overlap_left();
+                }
+            }
+        }
+        groups
+    }
+
+    /// The file that says the overlap rule left tests out of this batch (#4446). On disk: a
+    /// repair leg and a daemon that takes the batch over read it too.
+    fn overlap_mark(&self) -> PathBuf {
+        let batch = self.batch_id.load(std::sync::atomic::Ordering::SeqCst);
+        self.d
+            .cfg
+            .landing_dir()
+            .join(format!("overlap-{}-{batch}", self.project().id))
+    }
+
+    fn mark_overlap_left(&self) {
+        let mark = self.overlap_mark();
+        let dir = self.d.cfg.landing_dir();
+        if let Err(e) = std::fs::create_dir_all(dir).and_then(|()| std::fs::write(&mark, "")) {
+            tracing::warn!("could not note that the overlap rule left tests out: {e}");
+        }
     }
 
     /// The suite `name`, which would run whole, under the landing step's test groups: put in
@@ -15020,19 +15063,22 @@ impl Runner {
 
     /// The tests of `suite` that members' testing steps passed and nothing since can have
     /// changed (#3133, decision 2965), or in a few words why there are none. A suite with no
-    /// command for picked tests has nothing to leave out.
+    /// command for picked tests has nothing to leave out. Under `member_passes = "overlap"`
+    /// (#4446) "can have changed" looks only at the files both sides changed since `base`, whose
+    /// number comes with the names.
     fn member_passed(
         &self,
         def: &mason_definition::Definition,
         suite: &mason_testing::Suite,
         wt: &Path,
-    ) -> Result<BTreeSet<String>, String> {
+        base: &str,
+    ) -> Result<(BTreeSet<String>, Option<usize>), String> {
         let picks = suite
             .dev_command
             .as_deref()
             .is_some_and(crate::scope::wants_tests);
         if !picks || suite.name == crate::suites::REGRESSION_SUITE {
-            return Ok(BTreeSet::new());
+            return Ok((BTreeSet::new(), None));
         }
         let project = self.project().id.clone();
         let tree_of = |rev: &str| -> Option<String> {
@@ -15052,9 +15098,37 @@ impl Runner {
         let (mut on_head, mut recorded) = (false, false);
         // Why the selection cannot say, for the members it cannot say it for.
         let mut run_whole = vec![];
+        // Under the overlap rule: what the batch wrote and edited, and the files picked over.
+        let overlap = self.cfg.member_passes == config::MemberPasses::Overlap;
+        let mut batch = crate::suites::Overlap::default();
+        let mut over = BTreeSet::new();
+        if overlap {
+            let heads: Vec<&str> = self.waits.iter().map(|w| w.head.as_str()).collect();
+            batch.own = crate::suites::batch_written(wt, base, &heads)?;
+            batch.edited = crate::group_run::changed_tests(wt, base);
+        }
         for w in &self.waits {
             let failed = self.d.store.task_step_reds(w.task.0).unwrap_or_default();
             reds.extend(failed.into_iter().flat_map(|(_, names)| names));
+            let only = if overlap {
+                let mut own = crate::suites::member_files(wt, base, &w.head)?;
+                own.extend(batch.own.iter().cloned());
+                Some(crate::suites::Overlap {
+                    own,
+                    edited: batch.edited.clone(),
+                })
+            } else {
+                None
+            };
+            let mut pick = |tree: &str| {
+                crate::suites::picked_since_over(def, suite, wt, tree, &pkgs, &known, only.as_ref())
+                    .map(|(picked, files)| {
+                        over.extend(files);
+                        picked
+                    })
+                    .map_err(|why| run_whole.push(why))
+                    .ok()
+            };
             // What the member's runs passed on trees it may have no green step on: the
             // selection says what has changed since each.
             for (tree, passed) in
@@ -15065,9 +15139,7 @@ impl Runner {
                     same_tree.extend(passed);
                     continue;
                 }
-                let picked = crate::suites::picked_since(def, suite, wt, &tree, &pkgs, &known)
-                    .map_err(|why| run_whole.push(why))
-                    .ok();
+                let picked = pick(&tree);
                 members.push(crate::cross_member::Member { passed, picked });
             }
             let green = self.d.store.last_task_step_green(w.task.0).ok().flatten();
@@ -15094,9 +15166,7 @@ impl Runner {
                 same_tree.extend(passed);
                 continue;
             }
-            let picked = crate::suites::picked_since(def, suite, wt, &gt, &pkgs, &known)
-                .map_err(|why| run_whole.push(why))
-                .ok();
+            let picked = pick(&gt);
             members.push(crate::cross_member::Member { passed, picked });
         }
         if !on_head && !recorded {
@@ -15124,7 +15194,7 @@ impl Runner {
                     .to_string(),
             });
         }
-        Ok(names)
+        Ok((names, overlap.then_some(over.len())))
     }
 
     /// What the rerun of a cut-off run needs to run, suite by suite (decision 2463): the batch's
@@ -23349,6 +23419,7 @@ impl Runner {
             tasks,
             reds,
             passed: &Default::default(),
+            overlap: None,
         };
         let mut out = def.clone();
         let mut left = vec![];
@@ -23763,7 +23834,11 @@ impl Runner {
             .batches(Some(name), 500)
             .ok()
             .and_then(|rows| rows.into_iter().find(|b| b.id == batch))
-            .is_some_and(|b| !b.note.starts_with(LANDED_ALONE) && b.note.contains(EXIT_OWED))
+            .is_some_and(|b| {
+                !b.note.starts_with(LANDED_ALONE)
+                    && b.note.contains(EXIT_OWED)
+                    && !b.note.contains(OVERLAP_OWED)
+            })
     }
 
     /// Owe the exit scripts a post-land run of `r` was cut before running.
