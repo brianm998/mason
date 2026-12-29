@@ -5706,6 +5706,11 @@ fn parked_at_head(reads: &QueueReads, batch: u64, task: u64, now_head: Option<&s
     }
 }
 
+/// `#1, #2`: the tasks of a note.
+fn names<'a>(ids: impl Iterator<Item = &'a u64>) -> String {
+    ids.map(|t| format!("#{t}")).collect::<Vec<_>>().join(", ")
+}
+
 /// The task's risk class (#3025): never when its test step was skipped (#3011's check; this is
 /// the batch path, where a skipped task still goes alone: under `verify = "after"` it lands
 /// alone before it gets here, #3373), iffy when
@@ -11068,12 +11073,40 @@ impl Runner {
                                     {
                                         continue;
                                     }
-                                    let Some(authors) =
+                                    let Some(found) =
                                         self.blame_by_author(&vr, &active, &int_wt, &asm.base_tip)
                                     else {
                                         continue;
                                     };
                                     capped!('outer);
+                                    // An edited test names a suspect only: its failing tests have to
+                                    // pass on the tree without the suspects.
+                                    let suspected = found.suspected;
+                                    if !suspected.is_empty() {
+                                        let cured =
+                                            !vr.failed.iter().any(|s| definition_impact.whole(s))
+                                                && self.cured_without(
+                                                    &def, &batch, &lock, &active, &suspected,
+                                                    &log_dir, batch_id, rounds,
+                                                );
+                                        capped!('outer);
+                                        if let Some(e) = self.take_service_error() {
+                                            break 'outer Err(e);
+                                        }
+                                        if !cured {
+                                            continue;
+                                        }
+                                    }
+                                    let mut authors = found.authored;
+                                    for (task, tests) in &suspected {
+                                        authors.entry(*task).or_default().extend(tests.clone());
+                                    }
+                                    // Was this test one the member's edit made it a suspect of?
+                                    let edited = |task: u64, test: &str| {
+                                        suspected
+                                            .get(&task)
+                                            .is_some_and(|t| t.iter().any(|a| a.test == test))
+                                    };
                                     let blamed: Vec<u64> = authors.keys().copied().collect();
                                     for (task, found) in &authors {
                                         let mut mine = BTreeMap::<String, Vec<String>>::new();
@@ -11093,7 +11126,12 @@ impl Runner {
                                                         vec![mason_protocol::RedTestSuspect {
                                                             task: *task,
                                                             reason: format!(
-                                                                "authorship: its diff adds {}",
+                                                                "authorship: its diff {} {}{}",
+                                                                if suspected.contains_key(task) {
+                                                                    "edits or adds tests in"
+                                                                } else {
+                                                                    "adds"
+                                                                },
                                                                 found
                                                                     .iter()
                                                                     .filter(|a| &a.suite == suite)
@@ -11101,7 +11139,12 @@ impl Runner {
                                                                     .collect::<BTreeSet<_>>()
                                                                     .into_iter()
                                                                     .collect::<Vec<_>>()
-                                                                    .join(", ")
+                                                                    .join(", "),
+                                                                if suspected.contains_key(task) {
+                                                                    "; green without it"
+                                                                } else {
+                                                                    ""
+                                                                }
                                                             ),
                                                         }],
                                                     )
@@ -11130,25 +11173,46 @@ impl Runner {
                                                 format!("{} ({}){why}", a.test, a.file)
                                             })
                                             .collect();
+                                        let proven = found.iter().any(|a| edited(p.task, &a.test));
                                         p.reason = format!(
-                                    "red in batch #{batch_id}: its own new test(s) fail: {}",
-                                    found
-                                        .iter()
-                                        .map(|a| a.test.as_str())
-                                        .collect::<Vec<_>>()
-                                        .join(", ")
-                                );
+                                            "red in batch #{batch_id}: {} fail: {}",
+                                            if proven {
+                                                "the test(s) it changed"
+                                            } else {
+                                                "its own new test(s)"
+                                            },
+                                            found
+                                                .iter()
+                                                .map(|a| a.test.as_str())
+                                                .collect::<Vec<_>>()
+                                                .join(", ")
+                                        );
                                         p.feedback = format!(
-                                    "Your change adds test(s) that fail in the batch (#{batch_id}); no other member touches them, so the batch was not split to find you.\n{}\n\n{}",
-                                    lines.join("\n"),
-                                    vr.notes.join("\n")
-                                );
+                                            "{}\n{}\n\n{}",
+                                            if proven {
+                                                format!("Your change edits test(s) that fail in the batch (#{batch_id}); no other member edits them, and they pass on the batch's tree without {}, so the batch was not split to find you.", names(suspected.keys()))
+                                            } else {
+                                                format!("Your change adds test(s) that fail in the batch (#{batch_id}); no other member touches them, so the batch was not split to find you.")
+                                            },
+                                            lines.join("\n"),
+                                            vr.notes.join("\n")
+                                        );
                                     }
                                     note = format!(
-                                "{} blamed by authorship: {} (added by it; no split run was needed)",
-                                blamed.iter().map(|t| format!("#{t}")).collect::<Vec<_>>().join(", "),
-                                authors.values().flatten().map(|a| a.test.as_str()).collect::<Vec<_>>().join(", ")
-                            );
+                                        "{} blamed by authorship: {} ({})",
+                                        names(blamed.iter()),
+                                        authors
+                                            .values()
+                                            .flatten()
+                                            .map(|a| a.test.as_str())
+                                            .collect::<Vec<_>>()
+                                            .join(", "),
+                                        if suspected.is_empty() {
+                                            "added by it; no split run was needed".to_string()
+                                        } else {
+                                            format!("changed by it; green without {}, no split run was needed", names(suspected.keys()))
+                                        }
+                                    );
                                     split_note = note.clone();
                                     continue 'outer;
                                 }
@@ -21811,16 +21875,99 @@ impl Runner {
         })
     }
 
-    /// The members that added every failing test of `vr`, each with its tests, read from their
-    /// diffs against `base` and the base's own files (`blame_author`); `None` unless every test
-    /// has exactly one author, or when git could not say.
+    /// Do the failing tests of `suspected` pass, run alone, on the batch's tree without those
+    /// members? The tree is assembled in a worktree of its own. False on anything that is not a
+    /// finished green of exactly that tree.
+    #[allow(clippy::too_many_arguments)]
+    fn cured_without(
+        &self,
+        def: &mason_definition::Definition,
+        batch: &Batch,
+        lock: &crate::daemon::RepoLock,
+        active: &[BatchTask],
+        suspected: &BTreeMap<u64, Vec<crate::blame_author::Authored>>,
+        log_dir: &Path,
+        batch_id: u64,
+        round: usize,
+    ) -> bool {
+        let mut failing = BTreeMap::<String, Vec<String>>::new();
+        for a in suspected.values().flatten() {
+            failing
+                .entry(a.suite.clone())
+                .or_default()
+                .push(a.test.clone());
+        }
+        let suites: BTreeSet<String> = failing.keys().cloned().collect();
+        if !crate::suites::can_run_alone(def, &suites, &failing) {
+            return false;
+        }
+        let sub: Vec<BatchTask> = active
+            .iter()
+            .filter(|t| !suspected.contains_key(&t.id) && !self.left(t.id))
+            .cloned()
+            .collect();
+        let mut wt = batch.int_wt.as_os_str().to_owned();
+        wt.push("-author");
+        let wt = PathBuf::from(wt);
+        let branch = format!("{}-author", batch.int_branch);
+        let _extra = ExtraWorktrees {
+            repo: &self.project().path,
+            lock,
+            items: vec![(wt.clone(), branch.clone())],
+        };
+        let assembled = {
+            let _g = lock.lock().unwrap_or_else(|e| e.into_inner());
+            Batch {
+                int_wt: &wt,
+                int_branch: &branch,
+                ..batch.clone()
+            }
+            .assemble(&sub, &|_| {})
+        };
+        let Ok(a) = assembled else {
+            return false;
+        };
+        if a.merged.len() + a.already.len() != sub.len() {
+            return false;
+        }
+        if let Err(e) = crate::jobs::setup_own_checkout(def, &wt) {
+            tracing::warn!(batch = batch_id, "{e}");
+        }
+        self.say(&format!(
+            "batch #{batch_id} is red: running the failing test(s) without {}, which changed them",
+            names(suspected.keys())
+        ));
+        let r = self.with_red_evidence(|| {
+            self.run_alone(
+                def,
+                &failing,
+                &wt,
+                log_dir,
+                &format!("b{batch_id}-r{round}-author"),
+                true,
+                false,
+            )
+        });
+        // A suite the owner stopped is green without having run.
+        r.green
+            && failing.keys().all(|s| {
+                r.notes
+                    .iter()
+                    .any(|n| n.starts_with(&format!("{s}: ")) && n.ends_with("green on their own"))
+            })
+    }
+
+    /// The members that added every failing test of `vr`, or edited one the base has, each with
+    /// its tests, read from their diffs against `base` and the base's own files
+    /// (`blame_author`); `None` unless every test has exactly one author or suspect, or when git
+    /// could not say.
     fn blame_by_author(
         &self,
         vr: &crate::suites::OverRun,
         active: &[BatchTask],
         wt: &Path,
         base: &str,
-    ) -> Option<BTreeMap<u64, Vec<crate::blame_author::Authored>>> {
+    ) -> Option<crate::blame_author::Attribution> {
         let mut diffs = vec![];
         for t in active {
             let range = format!("{base}...{}", t.head);
@@ -21830,6 +21977,7 @@ impl Runner {
                 id: t.id,
                 files: crate::blame_author::parse_diff(&text),
                 added: crate::blame_author::added_files(&text),
+                hunks: crate::blame_author::parse_hunks(&text),
             });
         }
         let unreadable = std::cell::Cell::new(false);
@@ -21848,7 +21996,14 @@ impl Runner {
                 }
             }
         };
-        let found = crate::blame_author::attribute(&vr.failing, &diffs, &base_defs);
+        // A file where a member's diff starts: what its hunks' old lines number.
+        let old_source = |id: u64, path: &str| -> Option<String> {
+            let head = &active.iter().find(|t| t.id == id)?.head;
+            let read = git::run(wt, &["merge-base", base, head])
+                .and_then(|from| git::run(wt, &["show", &format!("{}:{path}", from.trim())]));
+            read.map_err(|_| unreadable.set(true)).ok()
+        };
+        let found = crate::blame_author::attribute(&vr.failing, &diffs, &base_defs, &old_source);
         if unreadable.get() {
             return None;
         }
