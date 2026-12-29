@@ -37,7 +37,11 @@ fn limit_turn() -> Value {
     ])
 }
 
-fn start(explore: Value, develop: Vec<Value>) -> (Scratch, Arc<Daemon>) {
+fn start_with(
+    explore: Value,
+    develop: Vec<Value>,
+    cfg: impl FnOnce(&mut mason_daemon::config::DaemonConfig),
+) -> (Scratch, Arc<Daemon>) {
     let script = json!({"steps": {"explore": [explore], "develop": develop}});
     let s = Scratch::new("test -f hello.txt", script);
     std::fs::write(
@@ -46,7 +50,7 @@ fn start(explore: Value, develop: Vec<Value>) -> (Scratch, Arc<Daemon>) {
     )
     .unwrap();
     s.write_project("scratch", "test -f hello.txt", "");
-    let d = s.start();
+    let d = s.start_with(cfg);
     (s, d)
 }
 
@@ -134,7 +138,10 @@ fn with_both_paused_the_step_waits_and_shows_on_the_card_until_resumed() {
 
 #[test]
 fn a_step_already_waiting_at_a_limit_moves_when_its_account_is_paused() {
-    let (_s, d) = start(explore_turn(), vec![limit_turn(), develop_turn()]);
+    // A set `move_after`: the limit waits, and only the pause moves it at once.
+    let (_s, d) = start_with(explore_turn(), vec![limit_turn(), develop_turn()], |c| {
+        c.move_after_ms = Some(3_600_000)
+    });
     let t = file_task(&d, "limited");
     wait_for("the limit wait", 90, || d.provider_waits.get(t.0).is_some());
     let w = d.provider_waits.get(t.0).unwrap();
@@ -142,7 +149,7 @@ fn a_step_already_waiting_at_a_limit_moves_when_its_account_is_paused() {
         (w.account.as_str(), w.reason.as_str()),
         ("a", "usage limit")
     );
-    // A usage limit waits (no `move_after`): nothing asked for a move.
+    // A usage limit waits out `move_after`: nothing asked for a move.
     assert!(d.provider_waits.moving(t.0).is_none());
     assert_eq!(d.chosen_account(t).as_deref(), Some("a"));
     holds::pause(&d, "a", "brian", None, "").unwrap();

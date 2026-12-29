@@ -117,7 +117,8 @@ fn a_refused_check_holds_the_account_again_with_a_longer_backoff() {
         "text": "You've hit your limit \u{b7} resets 3pm (America/Los_Angeles)",
         "api_error_status": 429}}]);
     let s = two_accounts(json!({"steps": {"explore": [refused]}}));
-    let d = s.start();
+    // A long `move_after`: the refused task stays on `a` (by default it would move to `b`).
+    let d = s.start_with(|c| c.move_after_ms = Some(3_600_000));
     d.store.put_account_hold(unknown_reset()).unwrap();
     let t = file_task(&d, "checks a");
 
