@@ -13,6 +13,8 @@
 //! - **Resumptions.** Agents coming back from a check in a burst take their slots a few at a
 //!   time, those whose prompt cache is still warm first.
 //!
+//! The first two never block the only provider left ([`crate::proxy::pacing_lifted`]).
+//!
 //! The decisions are pure and take readings and clocks as arguments; the `Daemon` methods gather
 //! the facts.
 
@@ -150,6 +152,11 @@ pub fn release(waiting: &[Waiter], recent: usize, batch: usize, now_ms: u64) -> 
         .collect()
 }
 
+/// The words for a climbing window on an account that is used all the same.
+fn lifted_pace_text(fact: &str) -> String {
+    format!("Climbing fast ({fact}); {}", crate::proxy::LIFTED_NOTE)
+}
+
 /// The gate's state: who waits, who was let go and has not yet noticed, and when the last ones
 /// were let go.
 #[derive(Default)]
@@ -241,16 +248,20 @@ impl Daemon {
 
     /// Why the account admits nothing new: a window that will run out before it resets.
     pub fn pace_hold(&self, account: &str, now: u64) -> Option<String> {
+        self.pace_fact(account, now).map(|fact| {
+            format!(
+                "Held: usage window will not last ({fact}); new tasks start when the pace allows"
+            )
+        })
+    }
+
+    /// The window that will run out before it resets, as text.
+    fn pace_fact(&self, account: &str, now: u64) -> Option<String> {
         self.paces(account, now)
             .into_iter()
             .filter(|(_, p)| p.runs_out())
             .min_by_key(|(_, p)| p.exhaust_at.unwrap_or(0))
-            .map(|(label, p)| {
-                format!(
-                    "Held: usage window will not last ({}); new tasks start when the pace allows",
-                    p.text(&label, now)
-                )
-            })
+            .map(|(label, p)| p.text(&label, now))
     }
 
     /// Agents of the account parked on checks and the tokens of their contexts (the last
@@ -290,6 +301,12 @@ impl Daemon {
 
     /// Why the account admits nothing new for the context waiting on checks.
     pub fn context_hold(&self, w: &World, account: &str) -> Option<String> {
+        self.context_fact(w, account)
+            .map(|fact| format!("Held: {fact}; new tasks start as they come back"))
+    }
+
+    /// The parked context past the account's cap, as text.
+    fn context_fact(&self, w: &World, account: &str) -> Option<String> {
         let cap = self.park_context_cap(account);
         if cap == 0 {
             return None;
@@ -297,11 +314,44 @@ impl Daemon {
         let (n, tokens) = self.parked_context(w, account);
         context_hold(tokens, cap).then(|| {
             format!(
-                "Held: {n} agents wait on checks with {} tokens of context (cap {}); new tasks start as they come back",
+                "{n} agents wait on checks with {} tokens of context (cap {})",
                 mason_core::usage_text::count(tokens),
                 mason_core::usage_text::count(cap)
             )
         })
+    }
+
+    /// Is pacing lifted on the account for any project ([`crate::proxy::pacing_lifted`]): is
+    /// it used though paced, because the others are out?
+    pub fn pace_lifted(&self, account: &str) -> bool {
+        let Some(a) = self.accounts.iter().find(|a| a.name == account) else {
+            return false;
+        };
+        let states = self.hold_states();
+        self.projects().into_iter().any(|(pid, _)| {
+            let req = self.project_request(pid, None);
+            crate::proxy::pacing_lifted(&self.accounts, &states, &req, a)
+        })
+    }
+
+    /// What is said of the account's usage pace: held, or used all the same.
+    pub fn pace_words(&self, account: &str, now: u64) -> Option<String> {
+        let fact = self.pace_fact(account, now)?;
+        if self.pace_lifted(account) {
+            Some(lifted_pace_text(&fact))
+        } else {
+            self.pace_hold(account, now)
+        }
+    }
+
+    /// What is said of the account's parked context: held, or used all the same.
+    fn context_words(&self, w: &World, account: &str) -> Option<String> {
+        let fact = self.context_fact(w, account)?;
+        if self.pace_lifted(account) {
+            Some(format!("{fact}; {}", crate::proxy::LIFTED_NOTE))
+        } else {
+            self.context_hold(w, account)
+        }
     }
 
     /// Why a queued task is held by pacing, if it is. An urgent task is exempt from the usage
@@ -314,11 +364,11 @@ impl Daemon {
         let exempt = t.priority == Priority::Urgent
             && !self.project(t.project).is_some_and(|p| p.pace_urgent);
         if !exempt {
-            if let Some(why) = self.pace_hold(account, now) {
+            if let Some(why) = self.pace_words(account, now) {
                 return Some(why);
             }
         }
-        self.context_hold(w, account)
+        self.context_words(w, account)
     }
 
     /// One line for `mason usage`: rate, projection, live and parked contexts, and why
@@ -334,10 +384,15 @@ impl Daemon {
             out += &format!("; {}", p.text(&label, now));
         }
         if let Some(why) = self
-            .pace_hold(account, now)
-            .or_else(|| self.context_hold(w, account))
+            .pace_words(account, now)
+            .or_else(|| self.context_words(w, account))
         {
-            out += &format!("; admission {}", why.to_lowercase());
+            let head = if self.pace_lifted(account) {
+                "admission open"
+            } else {
+                "admission"
+            };
+            out += &format!("; {head} {}", why.to_lowercase());
         }
         out
     }

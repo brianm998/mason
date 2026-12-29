@@ -107,6 +107,20 @@ fn a_run_in_flight_is_pending_until_given_and_then_a_call_runs_afresh() {
     );
 }
 
+/// Wait until the host in `dir` has ended. A collected host is still on its way out: until then
+/// its last heartbeat can land in a directory being removed (`ENOTEMPTY`), and its closing
+/// removal of the socket can take the next host's, which has the same path.
+fn wait_for_host_exit(dir: &Path) {
+    let pid = mason_step_host::registry::HostInfo::read(dir)
+        .unwrap()
+        .host_pid;
+    let end = Instant::now() + Duration::from_secs(60);
+    while mason_step_host::registry::pid_alive(pid) {
+        assert!(Instant::now() < end, "the collected host did not exit");
+        std::thread::sleep(Duration::from_millis(20));
+    }
+}
+
 #[test]
 fn a_check_whose_host_is_gone_is_not_collected_into_the_log_left_behind() {
     // The host's directory was retired or swept while the run was still owed: the same id gets
@@ -121,7 +135,9 @@ fn a_check_whose_host_is_gone_is_not_collected_into_the_log_left_behind() {
         .unwrap()
         .replace("delivered=1", "delivered=0");
     std::fs::write(&record, owed).unwrap();
-    std::fs::remove_dir_all(d.cfg.hosts_dir().join(&first.id)).unwrap();
+    let host_dir = d.cfg.hosts_dir().join(&first.id);
+    wait_for_host_exit(&host_dir);
+    std::fs::remove_dir_all(&host_dir).unwrap();
     let log = sp.log_dir.join(format!("{}.log", first.id));
     std::fs::write(&log, "an earlier run\n".repeat(100)).unwrap();
 
