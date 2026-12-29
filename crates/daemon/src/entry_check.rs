@@ -118,9 +118,11 @@ fn forced_skip(d: &Daemon, pid: ProjectId, task: TaskId) -> bool {
     })
 }
 
-/// Whether the task must pass the check before a batch may take it. Reads only.
+/// Whether the task must pass the check before a batch may take it. Reads only, and none for a
+/// task with no open debt: the queue asks this of every waiting task at each look, so the
+/// cached debt snapshot is asked before anything that reads the store.
 pub(crate) fn needed(d: &Daemon, pid: ProjectId, task: TaskId, head: &str) -> bool {
-    if crate::suites::minimum_bypassed(d, task) || !forced_skip(d, pid, task) {
+    if !forced_skip(d, pid, task) || crate::suites::minimum_bypassed(d, task) {
         return false;
     }
     let Some(p) = d.project(pid) else {
