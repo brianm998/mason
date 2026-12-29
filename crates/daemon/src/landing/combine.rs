@@ -110,7 +110,7 @@ pub(crate) fn note(d: &Daemon, pid: ProjectId) -> Option<String> {
         format!(
             "combined batch #{} was dissolved; no other forms for {} min",
             s.batch,
-            (left + 59_999) / 60_000
+            left.div_ceil(60_000)
         )
     })
 }
