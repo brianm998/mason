@@ -1,6 +1,7 @@
 // SPDX-License-Identifier: GPL-3.0-or-later
 package mason.monitor
 
+import androidx.compose.runtime.snapshots.Snapshot
 import mason.v1.ViewKind
 
 /** Task #4214, decision 4027: a view that a change of project empties, and that the pages wait for. */
@@ -52,8 +53,11 @@ internal fun MonitorModel.isMissing(v: AwaitedView): Boolean = when (v) {
 /**
  * Note which of the subscribed views are not held, and since when. A view already awaited keeps its
  * time; one no longer asked for is forgotten.
+ *
+ * Nothing read here is observed: a model may be made or changed inside a composition, and a
+ * composition that observed these reads would be run again by the next write to them, without end.
  */
-internal fun MonitorModel.noteAwaited() {
+internal fun MonitorModel.noteAwaited() = Snapshot.withoutReadObservation {
     val at = now()
     val next = buildMap {
         for (kind in MonitorConnection.subscribedViews(page)) {
@@ -65,7 +69,7 @@ internal fun MonitorModel.noteAwaited() {
 }
 
 /** Forget the views that have arrived. */
-internal fun MonitorModel.noteArrived() {
+internal fun MonitorModel.noteArrived() = Snapshot.withoutReadObservation {
     if (awaitedSince.keys.any { !isMissing(it) }) awaitedSince = awaitedSince.filterKeys { isMissing(it) }
 }
 

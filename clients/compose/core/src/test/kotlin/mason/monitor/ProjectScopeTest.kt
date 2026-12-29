@@ -1,6 +1,7 @@
 // SPDX-License-Identifier: GPL-3.0-or-later
 package mason.monitor
 
+import androidx.compose.runtime.snapshots.Snapshot
 import mason.v1.*
 import kotlin.test.*
 
@@ -43,6 +44,17 @@ class ProjectScopeTest {
         assertNull(m.landing)
         m.apply(View(landing = LandingView(project = "", queue = listOf(TaskRow(id = 9)))))
         assertNull(m.landing)
+    }
+
+    /** A composition that observed these reads and then wrote a view would be run again without end. */
+    @Test fun notingWhatIsAwaitedObservesNoState() {
+        val m = MonitorModel()
+        var reads = 0
+        Snapshot.observe(readObserver = { reads++ }) {
+            m.noteAwaited()
+            m.noteArrived()
+        }
+        assertEquals(0, reads)
     }
 
     @Test fun aMissingViewIsHiddenThenLoadingThenSlowUntilTheNewOneArrives() {
