@@ -1247,8 +1247,6 @@ mod tests {
         assert_eq!(l.schedule(11, None, None).grants, vec![b]);
     }
 
-    const MIN: u64 = 60_000;
-
     #[test]
     fn the_kept_slot_is_released_after_the_idle_bound_and_held_within_it() {
         let mut l = suite_ledger(3);
