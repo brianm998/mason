@@ -188,6 +188,8 @@ fn the_seed_names_the_base_branchs_workflows_and_open_tasks() {
         )],
         "Add CI",
     );
+    // The clone's view of the base branch, which the seed reads.
+    sh(&s.repo, &["fetch", "-q", "origin"]);
     file_task_as(
         &d,
         "An open task",
