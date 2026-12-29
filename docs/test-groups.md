@@ -139,6 +139,12 @@ through a helper in another file is not seen.
 A test that a smoke or regression set line names is never left out: some of them read the whole
 source tree (the config census), which the selection cannot see.
 
+A batch runs the regression set once (decision 4380). What the `regression` suite, which runs
+first, passed is left out of the `cargo-workspace` run of the same round on the same tree, and the
+note says "N regression test(s) not run again: the regression suite passed them on this tree". A
+red or cut run of that suite leaves nothing out, nor does a forced whole run, a search for the
+culprit, a member with `--testing-override full`, or a tree that changed between the two runs.
+
 It also runs when it is on the known-red ledger, when a member was filed to fix it, or when it
 was red for a member in its last round or in this batch. "Tests the batch adds or edits always
 run" holds against the groups only. Nothing is left out of a forced whole run (`whole_every`), a

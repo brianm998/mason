@@ -8132,6 +8132,7 @@ impl Runner {
             cut_rest: Default::default(),
             group_reds: Default::default(),
             searching: Default::default(),
+            regression_passed: Default::default(),
             forced_why: Default::default(),
             forced_run: Default::default(),
             red_light: Default::default(),
@@ -8209,6 +8210,20 @@ struct Evidence {
     service_error: Mutex<Option<String>>,
 }
 
+/// A green run of the `regression` suite: the round it ran in, the tree it ran on and the tests
+/// that passed.
+struct RegressionPass {
+    round: u64,
+    tree: String,
+    names: BTreeSet<String>,
+}
+
+/// The tree at the head of `wt`.
+fn head_tree(wt: &Path) -> Option<String> {
+    let tree = git::run(wt, &["rev-parse", "HEAD^{tree}"]).ok()?;
+    Some(tree.trim().to_string())
+}
+
 struct Runner {
     d: Arc<Daemon>,
     /// The red evidence of the last verification run by this Runner.
@@ -8265,6 +8280,9 @@ struct Runner {
     group_reds: Mutex<BTreeSet<String>>,
     /// Above zero while a red is being searched: nothing a member passed is left out then.
     searching: std::sync::atomic::AtomicUsize,
+    /// What the `regression` suite last ran green (#4464): the cargo run of the same round on
+    /// the same tree does not run it again.
+    regression_passed: Mutex<Option<RegressionPass>>,
     /// Why the batch tier runs whole for this batch (`whole_every`, #2388), once a run was forced.
     forced_why: Mutex<Option<String>>,
     /// Set by `narrowed_def` when the run being set up is a forced whole one.
@@ -15045,6 +15063,7 @@ impl Runner {
             tasks: &tasks,
             reds: &reds,
             passed: &passed,
+            regression: &self.regression_passed_on(wt),
             overlap,
         };
         let groups = crate::suites::landing_groups(&at, suite, picked, lines, binaries);
@@ -15056,6 +15075,53 @@ impl Runner {
             }
         }
         groups
+    }
+
+    /// Keep what `r`, a run of the `regression` suite alone over `tree`, passed. A red or cut
+    /// run keeps nothing, so every test of the set runs again.
+    fn note_regression(&self, tree: Option<String>, r: &crate::suites::OverRun) {
+        let passed = r.passed.get(crate::suites::REGRESSION_SUITE);
+        let kept = tree
+            .zip(passed)
+            .filter(|_| r.green)
+            .map(|(tree, names)| RegressionPass {
+                round: self.step_round.load(std::sync::atomic::Ordering::SeqCst),
+                tree,
+                names: names.iter().cloned().collect(),
+            });
+        *self
+            .regression_passed
+            .lock()
+            .unwrap_or_else(|e| e.into_inner()) = kept;
+    }
+
+    /// The tests a run over `wt` need not run because the `regression` suite passed them on this
+    /// tree in this round: none in a forced whole run, in a search for the culprit, or when a
+    /// member has `--testing-override full`.
+    fn regression_passed_on(&self, wt: &Path) -> BTreeSet<String> {
+        use std::sync::atomic::Ordering::SeqCst;
+        if self.searching.load(SeqCst) > 0
+            || self.forced_run.load(SeqCst)
+            || self.everything_asked()
+        {
+            return BTreeSet::new();
+        }
+        let round = self.step_round.load(SeqCst);
+        self.regression_passed
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .as_ref()
+            .filter(|p| p.round == round && head_tree(wt).as_ref() == Some(&p.tree))
+            .map(|p| p.names.clone())
+            .unwrap_or_default()
+    }
+
+    /// Whether the owner asked a member for everything (`--testing-override full`).
+    fn everything_asked(&self) -> bool {
+        self.member_tasks.iter().any(|t| {
+            let t = crate::suites::testing_of(&self.d, t.0);
+            t.exact && t.level == mason_core::testing_level::TestingLevel::Full
+        })
     }
 
     /// The file that says the overlap rule left tests out of this batch (#4446). On disk: a
@@ -15128,11 +15194,7 @@ impl Runner {
         not_run: &mut Vec<String>,
     ) -> Option<mason_definition::Definition> {
         let tier = self.cfg.batch_suites()?;
-        let everything = self.member_tasks.iter().any(|t| {
-            let t = crate::suites::testing_of(&self.d, t.0);
-            t.exact && t.level == mason_core::testing_level::TestingLevel::Full
-        });
-        if everything || self.forced_reason_over(base).is_some() {
+        if self.everything_asked() || self.forced_reason_over(base).is_some() {
             return None;
         }
         let mut out = def.clone();
@@ -16391,6 +16453,7 @@ impl Runner {
             return self.run_local(def, &suites, wt, base, log_dir, prefix);
         }
         suites.retain(|s| s != name);
+        let tree = head_tree(wt);
         let first = {
             let _kept = KeptGuard::new(&self.kept, crate::remote::Kept::UntilBypass);
             self.run_local(
@@ -16405,6 +16468,7 @@ impl Runner {
         if self.forced() {
             return first;
         }
+        self.note_regression(tree, &first);
         let mut r = self.run_local(def, &suites, wt, base, log_dir, prefix);
         r.green &= first.green;
         r.failed.extend(first.failed);
@@ -23569,6 +23633,7 @@ impl Runner {
             tasks,
             reds,
             passed: &Default::default(),
+            regression: &Default::default(),
             overlap: None,
         };
         let mut out = def.clone();
