@@ -95,8 +95,9 @@ impl Default for Reader {
     }
 }
 
-/// The largest process of the step whose command is `root`, with its size in MB. `recorded` is
-/// the step's tree as last written: a process whose parent has ended is found only there.
+/// The largest process of the step whose command is `root`, with its size in MB, rounded up so
+/// that any byte over a limit in MB counts. `recorded` is the step's tree as last written: a
+/// process whose parent has ended is found only there.
 pub fn largest(r: &Reader, root: u32, recorded: &[ProcEntry]) -> Option<(u32, u64)> {
     let table = (r.processes)();
     let tree = process::descendants(&table, root, &[std::process::id()]);
@@ -109,7 +110,7 @@ pub fn largest(r: &Reader, root: u32, recorded: &[ProcEntry]) -> Option<(u32, u6
         .iter()
         .map(|e| (e.pid, None))
         .chain(escaped.map(|e| (e.pid, Some(e))))
-        .filter_map(|(pid, was)| Some((pid, (r.footprint)(pid)? / MB, was)))
+        .filter_map(|(pid, was)| Some((pid, (r.footprint)(pid)?.div_ceil(MB), was)))
         .collect();
     sizes.sort_by_key(|(pid, mb, _)| (std::cmp::Reverse(*mb), *pid));
     // A recorded pid may have been given to a stranger since.
@@ -392,6 +393,12 @@ mod tests {
         let reused = [entry(ROOT + 7, ROOT, ROOT + 7)];
         assert_eq!(largest(&r, ROOT, &reused), Some((ROOT + 2, 300)));
         assert_eq!(largest(&r, ROOT + 50, &[]), None);
+        // One byte over 1 MB is over a 1 MB limit: a small shell is between 1 and 2 MB.
+        let r = Reader {
+            footprint: |_| Some(MB + 1),
+            ..r
+        };
+        assert_eq!(largest(&r, ROOT, &[]), Some((ROOT, 2)));
     }
 
     fn stop(why: Why) -> Stop {
