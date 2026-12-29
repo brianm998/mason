@@ -17,8 +17,7 @@ case "$(uname -s)" in
   *) echo "s223: skipped, no tarball target for $(uname -s)"; exit 0 ;;
 esac
 
-. scripts/lib/e2e.sh
-tmp=$(mktemp -d /tmp/mason-s223.XXXXXX)
+tmp=$(mktemp -d "${TMPDIR:-/tmp}/s223.XXXXXX")
 trap 'rm -rf "$tmp"' EXIT
 rel="$tmp/release"; mkdir -p "$rel"
 
@@ -40,7 +39,7 @@ echo "== install.sh from the fake release"
 mkdir -p "$tmp/shim"; echo placeholder > "$rel/SHA256SUMS.minisig"
 printf '#!/bin/sh\nexit 0\n' > "$tmp/shim/minisign"; chmod 755 "$tmp/shim/minisign"
 PATH="$tmp/shim:$PATH" bash scripts/install.sh --version "$ver" --base-url "file://$rel" --prefix "$tmp/prefix"
-got=$(e2e_env "$tmp" && "$tmp/prefix/bin/mason" --version)
+got=$("$tmp/prefix/bin/mason" --version)
 case "$got" in "mason $ver "*) echo "$got" ;; *) echo "FAILED: mason --version said '$got', want 'mason $ver ...'" >&2; exit 1 ;; esac
 
 echo "== .deb"

@@ -19,7 +19,6 @@ cd "$(git rev-parse --show-toplevel)"
 [ "$(uname)" = Darwin ] && [ -z "${MASON_SKIP_SWIFT:-}" ] && command -v swift >/dev/null \
   || { echo "s1782 SKIP: needs macOS and Swift"; exit 0; }
 base=$(mktemp -d /tmp/mason-s1782.XXXXXX); daemon=""; root=""
-e2e_env "$base"
 cleanup() {
   [ -n "$daemon" ] && kill -9 "$daemon" 2>/dev/null || true
   [ -x target/debug/step-host-ctl ] && [ -n "$root" ] && target/debug/step-host-ctl reap "$root/d/h" >/dev/null 2>&1 || true
@@ -114,10 +113,11 @@ FAKE_CLAUDE_SCRIPT = "$cl_script"
 FAKE_CODEX_SCRIPT = "$cx_script"
 TOML
   local dport
-  "$bin/masond" --port 0 --data-dir "$root/d" --config-dir "$root/c" --max-concurrent 1 --heartbeat-ms 100 --sweep-ms 3600000 --owner "$owner" 2>>"$root/masond.log" &
+  dport=$(python3 -I -c 'import socket; s = socket.socket(); s.bind(("127.0.0.1", 0)); print(s.getsockname()[1])')
+  printf '[daemon]\nport = %s\n' "$dport" > "$root/c/daemon.toml"
+  "$bin/masond" --data-dir "$root/d" --config-dir "$root/c" --max-concurrent 1 --heartbeat-ms 100 --sweep-ms 3600000 --owner "$owner" 2>>"$root/masond.log" &
   daemon=$!
   daemon_wait "$daemon" "$root/masond.log" m status || exit 1
-  dport=$(e2e_port "$root/d")
   # A registered node (a fake one: the steps name it, nothing connects to it).
   python3 -I - "$root/d/store.db" <<'PY'
 import sqlite3, sys

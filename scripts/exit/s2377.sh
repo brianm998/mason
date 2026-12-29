@@ -14,8 +14,6 @@ rm -f /tmp/s2377.$$
 cargo test -q -p mason-pipeline the_test_level_pick_reaches_both_the_words_and_the_json
 cargo test -q -p mason-pipeline windows_are_read_in_days_hours_and_minutes
 cargo build -q -p mason-pipeline --bins
-. scripts/lib/e2e.sh
-e2e_root s2377
 out=$(target/debug/mason --help 2>&1 || true)
 echo "$out" | grep -q "mason narrowing replay" || { echo "usage missing: $out" >&2; exit 1; }
 echo "s2377 OK"

@@ -9,8 +9,7 @@ cd "$(dirname "$0")/../.."
 cargo build -q --features mason-daemon/test-config -p mason-daemon --bin masond
 bin="${CARGO_TARGET_DIR:-$PWD/target}/debug/masond"
 
-tmp=$(mktemp -d /tmp/mason-s1106.XXXXXX)
-e2e_env "$tmp"
+tmp="$(mktemp -d)"
 trap 'rm -rf "$tmp"' EXIT
 repo="$tmp/repo"
 git init -q -b main "$repo"
