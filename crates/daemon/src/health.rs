@@ -22,7 +22,6 @@
 //! is handed to the owner with `needs_owner`.
 
 use crate::attention::What;
-use mason_store::PauseRow;
 use crate::contract_token::ServeSession;
 use crate::cpu::CpuSource;
 use crate::daemon::{now_ms, Daemon};
@@ -32,6 +31,7 @@ use mason_adapter_api::{AgentEvent, SessionSpec, StepKind};
 use mason_adapters::runner::{RunnerConfig, StepEnd, StepRunner};
 use mason_core::health::{self, Facts, FailedFact, Finding, Limits, TaskFact};
 use mason_core::*;
+use mason_store::PauseRow;
 use serde_json::{json, Value};
 use std::sync::Arc;
 use std::time::Duration;

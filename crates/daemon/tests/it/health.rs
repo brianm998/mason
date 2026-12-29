@@ -843,7 +843,9 @@ fn a_landing_pause_is_not_a_stuck_landing_queue() {
     );
     let t = w.task("one", &[("x/one.txt", "1")]);
     let pid = w.d.project_id_by_name("scratch").unwrap();
-    wait_for("the task to queue", 120, || w.d.landing().queued(pid) == [t]);
+    wait_for("the task to queue", 120, || {
+        w.d.landing().queued(pid) == [t]
+    });
     let limits = mason_core::health::Limits::default();
     let key = format!("stuck:landing-queue:{}", t.0);
     let now = later();
