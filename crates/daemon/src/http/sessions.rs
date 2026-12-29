@@ -24,6 +24,7 @@ pub(super) fn routes() -> Router<Arc<Daemon>> {
         .route("/sessions/review", post(review_session_open))
         .route("/sessions/review/draft", get(review_session_draft))
         .route("/sessions/{id}", get(owner_session_show))
+        .route("/sessions/{id}/handoff", post(owner_session_handoff))
         .route("/sessions/{id}/messages", post(owner_session_post))
         .route("/sessions/{id}/stop", post(owner_session_stop))
         .route("/sessions/{id}/end", post(owner_session_end))
@@ -303,4 +304,19 @@ async fn owner_session_end(
         .map_err(pool_err)?
         .map_err(|e| fail(StatusCode::NOT_FOUND, e))?;
     Ok(Json(json!({"ended": true})))
+}
+
+async fn owner_session_handoff(
+    Shared(d): Shared<Arc<Daemon>>,
+    headers: axum::http::HeaderMap,
+    Path(id): Path<u64>,
+) -> Res {
+    owner_only(&d, &who_of(&headers), "hand off a session")?;
+    let daemon = d.clone();
+    d.pool
+        .run(move || crate::usersession::handoff(&daemon, id))
+        .await
+        .map_err(pool_err)?
+        .map(Json)
+        .map_err(|(c, msg)| fail(code(c), msg))
 }
