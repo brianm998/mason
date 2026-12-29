@@ -4314,6 +4314,9 @@ fn main() {
                 if let Some(l) = p["express"].as_str() {
                     println!("  {l}");
                 }
+                if let Some(l) = p["unproven"].as_str() {
+                    println!("  {l}");
+                }
                 for l in develop_red_lines(p, verbose) {
                     println!("  {l}");
                 }
