@@ -160,11 +160,9 @@ impl Progress {
 
     /// The sum of the counts of the sub-counts named `check …`: "212 of 340 tests".
     fn check_counts(&self) -> Option<(u64, Option<u64>, String)> {
-        let subs: Vec<_> = self
-            .subs
-            .iter()
-            .filter(|s| s.name.starts_with("check "))
-            .collect();
+        let subs = crate::progress::matching_counts(
+            self.subs.iter().filter(|s| s.name.starts_with("check ")),
+        );
         let first = subs.first()?;
         let done: u64 = subs.iter().map(|s| s.done.value).sum();
         let total = subs
@@ -389,6 +387,12 @@ mod tests {
             unit: "tests".into(),
             done: Figure::counted(212),
             total: Figure::reported(340),
+            ..SubProgress::default()
+        });
+        p.subs.push(SubProgress {
+            name: "check guards".into(),
+            unit: "files".into(),
+            done: Figure::counted(2342),
             ..SubProgress::default()
         });
         assert_eq!(p.check_short(181_000), "check: 212/340 tests, 2 min");

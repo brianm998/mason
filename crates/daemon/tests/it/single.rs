@@ -7,7 +7,7 @@ use crate::support;
 use support::*;
 
 fn run(s: &Scratch) -> std::process::Output {
-    s.command(env!("CARGO_BIN_EXE_masond"))
+    std::process::Command::new(env!("CARGO_BIN_EXE_masond"))
         .args(["--data-dir", &s.data_dir.display().to_string()])
         .args(["--config-dir", &s.config_dir.display().to_string()])
         .args(["--port", "0"])
