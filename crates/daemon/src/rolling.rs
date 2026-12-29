@@ -542,11 +542,7 @@ pub fn pass(
                 build: None,
             },
         );
-        passed_alone.extend(
-            ids.into_iter()
-                .filter(|i| alone.passed(&i.name))
-                .cloned(),
-        );
+        passed_alone.extend(ids.into_iter().filter(|i| alone.passed(&i.name)).cloned());
         if !alone.note.is_empty() {
             alone_notes.push(alone.note);
         }

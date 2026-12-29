@@ -1406,9 +1406,7 @@ pub fn follow(
                             .all(|j| alone.cleared.contains(&j.job) || warned.contains_key(&j.job));
                     let red: Vec<full::RedJob> = red
                         .into_iter()
-                        .filter(|j| {
-                            !warned.contains_key(&j.job) && !alone.cleared.contains(&j.job)
-                        })
+                        .filter(|j| !warned.contains_key(&j.job) && !alone.cleared.contains(&j.job))
                         .collect();
                     record_red(d, pid, name, &r.sha, &red);
                     let mut parts =

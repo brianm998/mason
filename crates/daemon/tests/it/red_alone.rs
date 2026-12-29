@@ -282,7 +282,13 @@ fn a_base_red_that_passes_alone_files_no_task_and_sets_no_hold() {
             .any(|r| r.0 == "cargo-workspace" && r.1 == "t_busy"),
         "{rows:?}"
     );
-    assert_eq!(steps_run(&w.d, t).iter().filter(|s| *s == "develop").count(), 1);
+    assert_eq!(
+        steps_run(&w.d, t)
+            .iter()
+            .filter(|s| *s == "develop")
+            .count(),
+        1
+    );
 }
 
 #[test]
@@ -294,17 +300,22 @@ fn a_base_red_that_fails_alone_three_times_is_filed_as_today() {
             .iter()
             .any(|t| t.starts_with("t_busy fails on "))
     });
-    let fix = w
-        .d
-        .world()
-        .unwrap()
-        .tasks
-        .values()
-        .find(|t| t.title.starts_with("t_busy fails on "))
-        .cloned()
-        .unwrap();
+    let fix =
+        w.d.world()
+            .unwrap()
+            .tasks
+            .values()
+            .find(|t| t.title.starts_with("t_busy fails on "))
+            .cloned()
+            .unwrap();
     assert_eq!(fix.priority, Priority::Urgent);
-    assert!(w.d.store.ledger().unwrap().iter().any(|r| r.test == "t_busy"));
+    assert!(w
+        .d
+        .store
+        .ledger()
+        .unwrap()
+        .iter()
+        .any(|r| r.test == "t_busy"));
     assert_eq!(alone_runs(&w), 3);
     assert!(flakes(&w.d).is_empty());
 }
@@ -332,13 +343,19 @@ fn base_flakes_at_three_commits_quarantine_the_test_and_file_one_normal_task() {
     let w = start(true, false);
     for n in 0..3 {
         assert!(
-            w.d.store.quarantined(mason_daemon::daemon::now_ms()).unwrap().is_empty(),
+            w.d.store
+                .quarantined(mason_daemon::daemon::now_ms())
+                .unwrap()
+                .is_empty(),
             "not before the third commit ({n})"
         );
         let sha = commit(&w.s, &[("n.txt", &n.to_string())]);
         nightly(&w, &sha, BUSY_LOG);
     }
-    let q = w.d.store.quarantined(mason_daemon::daemon::now_ms()).unwrap();
+    let q =
+        w.d.store
+            .quarantined(mason_daemon::daemon::now_ms())
+            .unwrap();
     assert!(q.iter().any(|q| q.1 == "t_busy"), "{q:?}");
     let filed = titles(&w.d);
     assert_eq!(filed, vec!["flaky: cargo-workspace t_busy".to_string()]);
@@ -351,7 +368,7 @@ fn a_hold_waiting_only_on_tests_that_pass_alone_is_lifted() {
     let w = start(true, false);
     let red = vec![("cargo-workspace".to_string(), "t_busy".to_string())];
     w.d.store
-        .put_postland_hold_red("scratch", "t_busy went red on the base", None, &red)
+        .put_postland_hold_red("scratch", "t_busy went red on the base", None, &red, 0)
         .unwrap();
     nightly(&w, &head(&w), BUSY_LOG);
     assert!(w.d.store.postland_holds().unwrap().is_empty());
@@ -367,11 +384,10 @@ fn an_alone_run_that_cannot_start_leaves_the_red_standing() {
         None,
     );
     let rank = mason_scheduler::Rank::new(false, 0, 0, 0, 0, false);
-    let _held = w
-        .d
-        .broker
-        .acquire_beside(TaskId(999), "held", rank, needs, &|| true, &mut |_| {})
-        .unwrap();
+    let _held =
+        w.d.broker
+            .acquire_beside(TaskId(999), "held", rank, needs, &|| true, &mut |_| {})
+            .unwrap();
     let sha = head(&w);
     let said = nightly(&w, &sha, BUSY_LOG);
     assert!(said.contains("could not run alone"), "{said}");

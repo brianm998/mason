@@ -361,7 +361,11 @@ fn lift(d: &Arc<Daemon>, pid: ProjectId, project: &str, suite: &str, passed: &[S
     } else if let Some(h) = d.landing().post_land_hold(pid) {
         crate::landing::narrow_hold(d, pid, project, &h, left);
     } else {
-        let _ = d.store.put_postland_hold_red(project, &reason, fix, &left);
+        // The hold keeps when it began (#4344): rewriting it must not restart its time limit.
+        let since = d.store.stamp_postland_hold(project, now_ms()).unwrap_or(0);
+        let _ = d
+            .store
+            .put_postland_hold_red(project, &reason, fix, &left, since);
     }
 }
 
