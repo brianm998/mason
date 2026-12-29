@@ -79,6 +79,8 @@ fn people_over_their_share_queue_behind_waiting_pipeline_work() {
     let d = s.start();
     d.broker.set_limit("test-suite", 4).unwrap();
     d.broker.set_limit("interactive_share", 50).unwrap();
+    // All four units are shared out here: none is kept for landing.
+    d.broker.set_landing_units(0);
     // Two of the four units go to people (the share), two to pipeline work.
     let p1 = d.broker.lease_open("mason run a", &uses());
     let p2 = d.broker.lease_open("mason run b", &uses());

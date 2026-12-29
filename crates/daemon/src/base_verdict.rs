@@ -214,6 +214,100 @@ pub fn update_proof(d: &Daemon, sha: &str) -> Option<crate::update::Proof> {
     }
 }
 
+// ---- where a task's work starts --------------------------------------------------------------
+
+/// A green commit further behind the tip than this is not started from.
+pub const MAX_START_BEHIND: u64 = 50;
+
+/// The file in a task's directory saying why its branch does not start at the base tip.
+pub const STARTED_AT_FILE: &str = "started-at.txt";
+
+/// Is the commit of `v` one that does not build (a product does not compile, or lint fails)?
+/// A red in named tests only is not.
+fn does_not_build(v: &Verdict) -> bool {
+    v.compiled.state == State::Red || v.lint.state == State::Red
+}
+
+fn is_red_fix(d: &Daemon, task: TaskId) -> bool {
+    d.world()
+        .ok()
+        .and_then(|w| w.tasks.get(&task).map(crate::redfix::is_red_fix))
+        .unwrap_or(false)
+}
+
+/// The base tip `task`'s branch must not take in, because it does not build. `None` for a red
+/// fix, which has to see the break.
+pub fn held_back(d: &Daemon, p: &crate::config::ProjectCfg, task: TaskId) -> Option<String> {
+    let all = verdicts(d, &p.id);
+    if !all.iter().any(|v| !v.checking && does_not_build(v)) {
+        return None;
+    }
+    let tip = tip_of(p)?;
+    let broken = all
+        .iter()
+        .any(|v| !v.checking && v.sha == tip && does_not_build(v));
+    (broken && !is_red_fix(d, task)).then_some(tip)
+}
+
+/// Where a new branch of `task` starts: the last green commit and the line that says why, or
+/// `None` for the base tip.
+fn earlier_start(
+    d: &Daemon,
+    p: &crate::config::ProjectCfg,
+    task: TaskId,
+) -> Option<(String, String)> {
+    let tip = held_back(d, p, task)?;
+    let green = last_green(&p.path, &verdicts(d, &p.id), &tip)?;
+    let behind: u64 = git::run(
+        &p.path,
+        &["rev-list", "--count", &format!("{green}..{tip}")],
+    )
+    .ok()
+    .and_then(|s| s.trim().parse().ok())?;
+    if behind > MAX_START_BEHIND {
+        return None;
+    }
+    let line = format!(
+        "started at {}, the last green commit, because {} does not build at {}",
+        short(&green),
+        p.base,
+        short(&tip)
+    );
+    Some((green, line))
+}
+
+/// [`git::ensure_worktree`] for a task's `branch`: a branch that does not exist yet starts at
+/// the last green commit while the base tip does not build, and the task says so.
+pub fn ensure_task_worktree(
+    d: &Daemon,
+    p: &crate::config::ProjectCfg,
+    task: TaskId,
+    wt: &Path,
+    branch: &str,
+) -> Result<(), git::GitError> {
+    if git::branch_exists(&p.path, branch) {
+        return git::ensure_worktree(&p.path, wt, branch, &p.base_ref());
+    }
+    let earlier = earlier_start(d, p, task);
+    let start = earlier
+        .as_ref()
+        .map_or_else(|| p.base_ref(), |(sha, _)| sha.clone());
+    git::ensure_worktree(&p.path, wt, branch, &start)?;
+    let dir = d.task_dir(task);
+    let note = dir.join(STARTED_AT_FILE);
+    match earlier {
+        Some((_, line)) => {
+            tracing::info!(task = task.0, "{line}");
+            let _ = std::fs::create_dir_all(&dir);
+            let _ = std::fs::write(note, line);
+        }
+        None => {
+            let _ = std::fs::remove_file(note);
+        }
+    }
+    Ok(())
+}
+
 fn short(sha: &str) -> &str {
     sha.get(..7).unwrap_or(sha)
 }
@@ -289,7 +383,15 @@ pub fn pass(d: &Arc<Daemon>) {
         let spawned = std::thread::Builder::new()
             .name("base-verdict".into())
             .spawn(move || {
-                check(&d2, pid, now_ms());
+                // The claim and the `checking` row are settled by the guards in `check`.
+                crate::bg::guarded(
+                    &d2,
+                    "base verdict check",
+                    || {},
+                    || {
+                        check(&d2, pid, now_ms());
+                    },
+                );
             });
         if let Ok(t) = spawned {
             d.shutdown.track(t);
@@ -322,6 +424,32 @@ impl Drop for Guard {
             .lock()
             .unwrap_or_else(|e| e.into_inner())
             .remove(&self.0);
+    }
+}
+
+/// Settles the `checking` row of a check that panicked: untested, with the try counted, so the
+/// commit is retried no more than [`MAX_TRIES`] times and a newer tip is not held behind it.
+struct Going<'a> {
+    d: &'a Daemon,
+    project: &'a str,
+    sha: &'a str,
+    at_ms: u64,
+    tries: u64,
+}
+
+impl Drop for Going<'_> {
+    fn drop(&mut self) {
+        if !std::thread::panicking() {
+            return;
+        }
+        let v = Verdict {
+            at_ms: self.at_ms,
+            tries: self.tries,
+            ..no_answer(self.sha, "the check panicked")
+        };
+        if let Err(e) = self.d.store.put_base_verdict(&v.row(self.project)) {
+            tracing::warn!(project = %self.project, "cannot settle the panicked base check: {e}");
+        }
     }
 }
 
@@ -397,6 +525,14 @@ fn check(d: &Arc<Daemon>, pid: ProjectId, now: u64) -> Vec<Verdict> {
             tracing::warn!(project = %p.id, "cannot keep the base check: {e}");
             break;
         }
+        let settle = Going {
+            d,
+            project: &p.id,
+            sha: &sha,
+            at_ms: now,
+            tries,
+        };
+        d.crash.panic_point("base-verdict");
         // `None`: the daemon is ending; the row stays `checking` and the next one finishes it.
         let Some(mut v) = run(d, pid, &p, &sha, &all) else {
             break;
@@ -407,10 +543,16 @@ fn check(d: &Arc<Daemon>, pid: ProjectId, now: u64) -> Vec<Verdict> {
             tracing::warn!(project = %p.id, "cannot keep the base verdict: {e}");
             break;
         }
+        // The verdict is kept: a later panic must not replace it.
+        drop(settle);
         tracing::info!(project = %p.id, sha = %sha, "base verdict: {}", v.state.name());
         // A green tip proves every name the post-land hold waits for.
         if v.state == State::Green && tip_of(&p).as_deref() == Some(sha.as_str()) {
             d.landing.lift_post_land_hold_stored(d, pid);
+        }
+        // The tip's verdict closes or reopens the incidents (task 4320).
+        if tip_of(&p).as_deref() == Some(sha.as_str()) {
+            crate::incident::on_verdict(d, pid, &v);
         }
         done.push(v);
         d.poke();

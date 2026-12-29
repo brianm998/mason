@@ -1118,6 +1118,7 @@ mod tests {
             max_in_flight: None,
             red_pause_max_s: crate::redlane::DEFAULT_MAX_S,
             red_lane_max_s: crate::redlane::DEFAULT_MAX_S,
+            post_land_hold_max_s: crate::redlane::DEFAULT_MAX_S,
             flow_max_waiting_downstream: None,
             flow_max_demand_factor: None,
             stuck_after_h: 6,

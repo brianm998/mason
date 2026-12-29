@@ -5,6 +5,8 @@
 set -euo pipefail
 cd "$(git rev-parse --show-toplevel)"
 cargo build -q -p mason-pipeline
+. scripts/lib/e2e.sh
+e2e_root s192
 out=$(target/debug/mason service install --print)
 echo "$out"
 masond="$(cd target/debug && pwd)/masond"

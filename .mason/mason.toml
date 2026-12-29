@@ -53,7 +53,7 @@ count = 2
 type = "test"
 category = "testing"
 uses = { compile = 1, test-suite = 1 }
-suites = ["cargo-workspace", "swift-clients", "compose-clients", "android-unit", "ios-unit", "exit-scripts", "fmt", "clippy", "client-conformance", "guards", "exit-guards", "exit-census"]
+suites = ["cargo-workspace", "swift-clients", "compose-clients", "android-unit", "ios-unit", "exit-scripts", "fmt", "clippy", "client-conformance", "guards", "exit-guards", "exit-census", "repo-scan"]
 max_rounds = 3
 on_red = "develop"
 next = "land"
@@ -293,6 +293,47 @@ min_tests = 1
 level = "unit"
 uses = { test-suite = 1 }
 
+# The macOS tests of the nightly full run, on this Mac (2026-12-28, owner): GitHub's macOS runners
+# were often never assigned, so the nightly did not end. ci.yml's `test-macos` is the macOS half of
+# `cargo-workspace`, which the nightly already runs here; these two are the rest, and the
+# registration's `suites` schedule names them (with `swift-clients`, for ci.yml's `monitor-swift`).
+# Level `nightly` is bound to nothing and no step or landing tier lists them: only that schedule and
+# a run that names them run them. `remote = false`: never GitHub, never a node.
+#
+# What `exit-scripts-macos` of ci.yml runs: the scripts of scripts/exit/macos-only.txt, whole, with
+# the same environment. A preset MASON_EXIT_ONLY (the rerun of the failed scripts) wins over the
+# list. The runner stops starting scripts before the limit and reports the rest `FAIL sNNN (not
+# run: out of time; ...)`, so a cut run is red, never green. About an hour of script time on
+# GitHub's runners; the limit leaves more than twice that.
+[suite.exit-scripts-macos]
+remote = false
+timeout = "150m"
+command = '''list=$(awk '/^s[0-9]/ { printf "scripts/exit/%s.sh ", $1 }' scripts/exit/macos-only.txt); [ -n "$list" ] || { echo "FAIL macos-only-list"; exit 1; }; MASON_EXIT_ONLY="${MASON_EXIT_ONLY:-$list}" MASON_TESTS_ALREADY_RAN=1 MASON_SKIP_SWIFT=1 MASON_SKIP_COMPOSE=1 MASON_NO_GUI=1 MASON_EXIT_SCRIPT_LIMIT_S=${MASON_EXIT_SCRIPT_LIMIT_S:-3600} MASON_TEST_MIN_WAIT_S=${MASON_TEST_MIN_WAIT_S:-540} bash "${MASON_GATES:-.}/scripts/run-changed-exit-scripts.sh"'''
+parser = "regex"
+pass_regex = '^PASS (.+)$'
+credit_regex = '\((?:cached|from cargo-workspace|deferred to cargo-workspace)\)$'
+fail_regex = '^FAIL (.+)$'
+min_tests = 1
+level = "nightly"
+uses = { test-suite = 1 }
+
+# What `monitor-swift`, `monitor-compose-macos` and `device-sample-ios` of ci.yml check that
+# `swift-clients` and `compose-clients` do not: s12 (the SwiftUI monitor against `masond --demo`,
+# and its bundle), s13 (both monitors against it and each other) and the build of the iOS sample.
+# A script that skips itself prints no `sNN OK` and fails. No window is opened (MASON_NO_GUI).
+# Every JVM gets a cap on heap, metaspace and direct memory (a Java test took this Mac down twice
+# on 2026-12-28).
+[suite.monitors-macos]
+remote = false
+timeout = "60m"
+command = '''export MASON_NO_GUI=1 JAVA_TOOL_OPTIONS="-Xmx2g -XX:MaxMetaspaceSize=768m -XX:MaxDirectMemorySize=512m" GRADLE_USER_HOME="${MASON_GRADLE_HOME:-$HOME/.cache/mason-gradle}"; unset MASON_SKIP_SWIFT MASON_SKIP_COMPOSE; rc=0; log=$(mktemp); for n in s12 s13; do bash scripts/exit/$n.sh 2>&1 | tee "$log"; if grep -qx "$n OK" "$log"; then echo "test ${n}_monitors ... ok"; else echo "test ${n}_monitors ... FAILED"; rc=1; fi; done; rm -f "$log"; if swift build --package-path docs/examples/device-sample/ios --scratch-path "${MASON_SWIFT_SCRATCH:-$HOME/.cache/mason-swift}/device-sample-ios"; then echo "test device_sample_ios ... ok"; else echo "test device_sample_ios ... FAILED"; rc=1; fi; exit $rc'''
+parser = "regex"
+pass_regex = '^test (.+) \.\.\. ok$'
+fail_regex = '^test (.+) \.\.\. FAILED$'
+min_tests = 3
+level = "nightly"
+uses = { test-suite = 1 }
+
 # A fast formatting gate for the test step (s691): no build, no slot, a few seconds. An unformatted
 # change goes back from its own test step, and `run_check` shows the develop agent the `Diff in`
 # lines. Its own suite, so a skip of `cargo-workspace` does not skip it. The landing `lint` tier
@@ -300,7 +341,7 @@ uses = { test-suite = 1 }
 [suite.fmt]
 # CI job names of the nightly/develop run that prove this suite (#2153, decision 1973).
 ci_jobs = ["lint"]
-command = '''if cargo fmt --all -- --check; then echo "test fmt_clean ... ok"; else echo "test fmt_clean ... FAILED"; exit 1; fi'''
+command = '''if cargo fmt --all -- --check && bash "${MASON_GATES:-.}/scripts/check-fmt.sh"; then echo "test fmt_clean ... ok"; else echo "test fmt_clean ... FAILED"; exit 1; fi'''
 parser = "regex"
 pass_regex = '^test (.+) \.\.\. ok$'
 fail_regex = '^test (.+) \.\.\. FAILED$'
@@ -314,6 +355,10 @@ uses = {}
 # sends it back to its own developer. No build, no slot, like `fmt`. The landing tier still runs them
 # over the union. `guards` reads the whole tree (SPDX headers, workflow YAML); `exit-guards` reads
 # every script under scripts/exit/ and nothing else, so only an exit-script change selects it.
+# `keep_on_skip` (#4419), on these two and on `exit-census`: a skip of the test step or of all tests
+# leaves them running, since they need no build and no slot and take seconds, and what they would
+# have caught otherwise turns the landing batch's `lint` red for every task in it (batch #2597).
+# A debt that names one of them still skips it.
 [suite.guards]
 command = '''if { bash "${MASON_GATES:-.}/scripts/check-spdx.sh" && bash "${MASON_GATES:-.}/scripts/check-workflows.sh" && bash "${MASON_GATES:-.}/scripts/check-stage-notes.sh" && python3 -I docs/config/config-census.py --check; } 2>&1; then echo "test guards_clean ... ok"; else echo "test guards_clean ... FAILED"; exit 1; fi'''
 parser = "regex"
@@ -321,6 +366,7 @@ pass_regex = '^test (.+) \.\.\. ok$'
 fail_regex = '^test (.+) \.\.\. FAILED$'
 min_tests = 1
 level = "unit"
+keep_on_skip = true
 uses = {}
 
 [suite.exit-guards]
@@ -330,6 +376,7 @@ pass_regex = '^test (.+) \.\.\. ok$'
 fail_regex = '^test (.+) \.\.\. FAILED$'
 min_tests = 1
 level = "unit"
+keep_on_skip = true
 uses = {}
 
 # #2729: one `exit_census_row::<script>` test per exit script, so a task that adds a script without a
@@ -341,6 +388,24 @@ pass_regex = '^test (.+) \.\.\. ok$'
 fail_regex = '^test (.+) \.\.\. FAILED$'
 min_tests = 1
 level = "unit"
+keep_on_skip = true
+uses = {}
+
+# The checks that read the whole tree (#4317, decision 4051): the rows of `.mason/repo-scan.txt`
+# and the guard that refuses a new tree-reading test or exit script that is not listed. A change can
+# break them without touching code they cover, so every line of [impact] selects this suite, it runs
+# at every testing level (no build, no slot) and on every landing batch (the lint tier of
+# .mason/landing.toml), and a skip of all tests does not skip it (`keep_on_skip`). About 35 s. The
+# script falls back to the worktree's copy while the base has none.
+[suite.repo-scan]
+command = '''s="${MASON_GATES:-.}/scripts/check-repo-scan.py"; [ -f "$s" ] || s=scripts/check-repo-scan.py; python3 -I "$s"'''
+timeout = "10m"
+parser = "regex"
+pass_regex = '^test (.+) \.\.\. ok$'
+fail_regex = '^test (.+) \.\.\. FAILED$'
+min_tests = 1
+level = "unit"
+keep_on_skip = true
 uses = {}
 
 # Clippy in the test step (s778, #773): 12 lint send-backs in a week were clippy lints in a task's own
@@ -386,7 +451,7 @@ uses = { compile = 1 }
 # markers nor cargo's progress lines match pass_regex or fail_regex). Clippy writes its
 # `Building [=>] N/M: crate` lines without a terminal. The conformance run is not `-q`, so its
 # build shows in the log and the run does not look stalled.
-command = '''echo "lint step 1 of 7: spdx" && bash "${MASON_GATES:-.}/scripts/check-spdx.sh" && echo "lint step 2 of 7: workflows" && bash "${MASON_GATES:-.}/scripts/check-workflows.sh" && bash "${MASON_GATES:-.}/scripts/check-stage-notes.sh" >/dev/null && python3 -I docs/config/config-census.py --check &&echo "lint step 3 of 7: exit-guards" && bash "${MASON_GATES:-.}/scripts/check-exit-guards.sh" && echo "lint step 4 of 7: portability" && bash "${MASON_GATES:-.}/scripts/check-exit-portability.sh" && echo "lint step 5 of 7: fmt" && { [ -n "${MASON_LINT_SKIP_FMT:-}" ] || cargo fmt --all -- --check; } && echo "lint step 6 of 7: clippy" && { [ -n "${MASON_LINT_SKIP_CLIPPY:-}" ] || CARGO_TERM_PROGRESS_WHEN=always CARGO_TERM_PROGRESS_WIDTH=80 cargo clippy --workspace --all-targets -- -D warnings; } && echo "lint step 7 of 7: conformance" && { [ -n "${MASON_LINT_SKIP_CONFORMANCE:-}" ] || cargo run -p mason-conformance -- features clients/features.toml; } && echo "lint clean"'''
+command = '''echo "lint step 1 of 7: spdx" && bash "${MASON_GATES:-.}/scripts/check-spdx.sh" && echo "lint step 2 of 7: workflows" && bash "${MASON_GATES:-.}/scripts/check-workflows.sh" && bash "${MASON_GATES:-.}/scripts/check-stage-notes.sh" >/dev/null && python3 -I docs/config/config-census.py --check &&echo "lint step 3 of 7: exit-guards" && bash "${MASON_GATES:-.}/scripts/check-exit-guards.sh" && echo "lint step 4 of 7: portability" && bash "${MASON_GATES:-.}/scripts/check-exit-portability.sh" && echo "lint step 5 of 7: fmt" && { [ -n "${MASON_LINT_SKIP_FMT:-}" ] || { cargo fmt --all -- --check && bash "${MASON_GATES:-.}/scripts/check-fmt.sh"; }; } && echo "lint step 6 of 7: clippy" && { [ -n "${MASON_LINT_SKIP_CLIPPY:-}" ] || CARGO_TERM_PROGRESS_WHEN=always CARGO_TERM_PROGRESS_WIDTH=80 cargo clippy --workspace --all-targets -- -D warnings; } && echo "lint step 7 of 7: conformance" && { [ -n "${MASON_LINT_SKIP_CONFORMANCE:-}" ] || cargo run -p mason-conformance -- features clients/features.toml; } && echo "lint clean"'''
 parser = "regex"
 # The landing daemon sets MASON_LINT_SKIP_FMT, _CLIPPY and _CONFORMANCE for a check the batch needs
 # no run of: no Rust in it, or the test step already proved it on this tree (decision 2967).
@@ -418,7 +483,7 @@ uses = { test-suite = 1 }
 
 # Optional mechanical repair for the lint suite. Only the landing fix rung invokes it.
 [suite.lint-fix]
-command = "cargo fmt --all && cargo clippy --fix --allow-dirty --workspace --all-targets && echo 'lint fix complete'"
+command = '''cargo fmt --all && bash "${MASON_GATES:-.}/scripts/check-fmt.sh" --fix && cargo clippy --fix --allow-dirty --workspace --all-targets && echo "lint fix complete"'''
 parser = "regex"
 pass_regex = '^lint fix complete$'
 min_tests = 1
@@ -477,85 +542,88 @@ level = "landing"
 [binding.unit]
 when = ["development", "test_step"]
 
-# Which suites a change needs. A path no line names runs everything. Docs-only changes select no
+# Which suites a change needs. A path no line names runs everything. Every line names `repo-scan`
+# (decision 4051), whose checks read the whole tree. Docs-only changes select no
 # cargo suite (decision 2917), except the few docs files a cargo test reads at run time (decision
 # 2974: landing-steps.md, migrations/, examples/); other docs run only the guards and the census.
 [impact]
-"crates/**" = ["cargo-workspace", "fmt", "clippy", "guards", "cargo-build", "cargo-unit", "windows-check"]
-"crates/conformance/**" = ["cargo-workspace", "fmt", "clippy", "guards", "cargo-build", "cargo-unit", "client-conformance", "windows-check"]
-"Cargo.*" = ["cargo-workspace", "cargo-build", "cargo-unit", "windows-check"]
-"rust-toolchain.toml" = ["cargo-workspace", "cargo-build", "cargo-unit"]
-"scripts/exit/**" = ["cargo-workspace", "exit-scripts", "guards", "exit-guards", "exit-census"]
-"clients/swift/**" = ["swift-clients", "guards", "swift-build", "swift-unit"]
-"clients/compose/**" = ["compose-clients", "guards", "compose-build", "compose-unit"]
-"clients/features.toml" = ["client-conformance"]
-"clients/compose/android/**" = ["android-unit"]
-"clients/compose/core/**" = ["android-unit"]
-"clients/compose/*.kts" = ["android-unit"]
-"clients/swift/ios/**" = ["ios-unit"]
-"clients/swift/Sources/**" = ["ios-unit"]
-"clients/tokens.toml" = ["client-conformance", "cargo-workspace","swift-clients", "compose-clients", "swift-build", "swift-unit", "compose-build", "compose-unit"]
-"schemas/**" = ["cargo-workspace", "swift-clients", "compose-clients", "android-unit", "swift-build", "swift-unit", "compose-build", "compose-unit"]
-"docs/**" = ["guards", "exit-census"]
-"**/*.md" = ["guards", "exit-census"]
+"crates/**" = ["cargo-workspace", "fmt", "clippy", "guards", "cargo-build", "cargo-unit", "windows-check", "repo-scan"]
+"crates/conformance/**" = ["cargo-workspace", "fmt", "clippy", "guards", "cargo-build", "cargo-unit", "client-conformance", "windows-check", "repo-scan"]
+"Cargo.*" = ["cargo-workspace", "cargo-build", "cargo-unit", "windows-check", "repo-scan"]
+"rust-toolchain.toml" = ["cargo-workspace", "cargo-build", "cargo-unit", "repo-scan"]
+"scripts/exit/**" = ["cargo-workspace", "exit-scripts", "guards", "exit-guards", "exit-census", "repo-scan"]
+"clients/swift/**" = ["swift-clients", "guards", "swift-build", "swift-unit", "repo-scan"]
+"clients/compose/**" = ["compose-clients", "guards", "compose-build", "compose-unit", "repo-scan"]
+"clients/features.toml" = ["client-conformance", "repo-scan"]
+"clients/compose/android/**" = ["android-unit", "repo-scan"]
+"clients/compose/core/**" = ["android-unit", "repo-scan"]
+"clients/compose/*.kts" = ["android-unit", "repo-scan"]
+"clients/swift/ios/**" = ["ios-unit", "repo-scan"]
+"clients/swift/Sources/**" = ["ios-unit", "repo-scan"]
+"clients/tokens.toml" = ["client-conformance", "cargo-workspace","swift-clients", "compose-clients", "swift-build", "swift-unit", "compose-build", "compose-unit", "repo-scan"]
+"schemas/**" = ["cargo-workspace", "swift-clients", "compose-clients", "android-unit", "swift-build", "swift-unit", "compose-build", "compose-unit", "repo-scan"]
+"docs/**" = ["guards", "exit-census", "repo-scan"]
+"**/*.md" = ["guards", "exit-census", "repo-scan"]
 # Docs a cargo test reads (decision 2974).
-"docs/landing-steps.md" = ["cargo-workspace"]
-"docs/migrations/**" = ["cargo-workspace"]
-"docs/examples/**" = ["cargo-workspace"]
+"docs/landing-steps.md" = ["cargo-workspace", "repo-scan"]
+"docs/migrations/**" = ["cargo-workspace", "repo-scan"]
+"docs/examples/**" = ["cargo-workspace", "repo-scan"]
 # Paths that used to run every suite whole (s685, decision 0678). Each choice follows what reads the
 # file; `.mason/mason.toml` is left unmapped on purpose, so a definition change tests everything.
 # CI runs the workflows itself and the CI watch checks them; only ci.yml is read by a cargo test.
 # Cargo tests read workflow files too (repo_release_toml, ci_gates, daemon lib tests).
-".github/**" = ["cargo-workspace", "guards"]
-".github/workflows/ci.yml" = ["cargo-workspace", "guards"]
-".cargo/**" = ["cargo-workspace"]
-".gitignore" = []
-".claude/**" = []
-"LICENSE*" = []
-"deny.toml" = []
-"packaging/**" = []
-"site/**" = []
-"spikes/**" = []
+".github/**" = ["cargo-workspace", "guards", "repo-scan"]
+".github/workflows/ci.yml" = ["cargo-workspace", "guards", "repo-scan"]
+".cargo/**" = ["cargo-workspace", "repo-scan"]
+".gitignore" = ["repo-scan"]
+".claude/**" = ["repo-scan"]
+"LICENSE*" = ["repo-scan"]
+"deny.toml" = ["repo-scan"]
+"packaging/**" = ["repo-scan"]
+"site/**" = ["repo-scan"]
+"spikes/**" = ["repo-scan"]
 # release_setup.rs includes prompts/release-setup.md.
-"prompts/**" = ["cargo-workspace"]
+"prompts/**" = ["cargo-workspace", "repo-scan"]
 # `mason init` embeds the templates and the cli tests parse them.
-"templates/**" = ["cargo-workspace", "guards"]
+"templates/**" = ["cargo-workspace", "guards", "repo-scan"]
 # it/landing_exit_tier reads it.
-".mason/landing.toml" = ["cargo-workspace"]
-".mason/smoke-tests.txt" = ["cargo-workspace"]
+".mason/landing.toml" = ["cargo-workspace", "repo-scan"]
+".mason/smoke-tests.txt" = ["cargo-workspace", "repo-scan"]
 # The regression set (decision 2756) is read by the `regression` suite and by `narrow_for`; the
 # repo test of its lines (`tests/regression_set`) is in the cargo suite.
-".mason/regression-tests.txt" = ["cargo-workspace"]
+".mason/regression-tests.txt" = ["cargo-workspace", "repo-scan"]
 # The tier manifest is read by the tier tests (`it` code_tiers) and `mason tiers why`.
-".mason/tiers.toml" = ["cargo-workspace"]
+".mason/tiers.toml" = ["cargo-workspace", "repo-scan"]
 # The seed rules (s1152) are read by the daemon's rules tests (include_str!).
-".mason/rules/**" = ["cargo-workspace"]
-".mason/serial-tests.txt" = ["cargo-workspace"]
+".mason/rules/**" = ["cargo-workspace", "repo-scan"]
+".mason/serial-tests.txt" = ["cargo-workspace", "repo-scan"]
+# The rows and exceptions of `repo-scan` (decision 4051); it::repo_scan reads the definition.
+".mason/repo-scan*.txt" = ["cargo-workspace", "repo-scan"]
 # Read by crates/daemon/tests/it/doc_test_packages.rs and scripts/test-shard.py.
-".mason/doc-test-packages.txt" = ["cargo-workspace"]
+".mason/doc-test-packages.txt" = ["cargo-workspace", "repo-scan"]
 # The releases crate's repo_release_toml test reads the mason train (include_str!, s2291).
-".mason/release.toml" = ["cargo-workspace"]
+".mason/release.toml" = ["cargo-workspace", "repo-scan"]
 # The conformance crate reads the mascot art list.
-"clients/mascot.toml" = ["client-conformance", "cargo-workspace","swift-clients", "compose-clients"]
+"clients/mascot.toml" = ["client-conformance", "cargo-workspace","swift-clients", "compose-clients", "repo-scan"]
 # Cargo tests run or read scripts (exit_runner_budget runs three of them; release.rs reads
 # scripts/tests/fixtures/release/releases.json), so these select the cargo suite as well.
-"scripts/*.sh" = ["cargo-workspace", "exit-scripts", "guards"]
-"scripts/lib/**" = ["cargo-workspace", "exit-scripts", "guards"]
-"scripts/tests/**" = ["cargo-workspace", "exit-scripts", "guards"]
+"scripts/*.sh" = ["cargo-workspace", "exit-scripts", "guards", "repo-scan"]
+"scripts/lib/**" = ["cargo-workspace", "exit-scripts", "guards", "repo-scan"]
+"scripts/tests/**" = ["cargo-workspace", "exit-scripts", "guards", "repo-scan"]
 # The conformance tests read only these two generated token files of the client trees.
-"clients/swift/Sources/MasonTokens/Tokens.swift" = ["cargo-workspace", "client-conformance"]
-"clients/compose/core/src/main/kotlin/mason/Tokens.kt" = ["cargo-workspace", "client-conformance"]
-"scripts/package/**" = ["swift-clients"]
-"scripts/bundle-monitor.sh" = ["swift-clients"]
-"scripts/gen-app-icon-macos.swift" = ["swift-clients"]
-"scripts/install.sh" = []
-"scripts/rustdoc-bootstrap.sh" = ["cargo-workspace"]
+"clients/swift/Sources/MasonTokens/Tokens.swift" = ["cargo-workspace", "client-conformance", "repo-scan"]
+"clients/compose/core/src/main/kotlin/mason/Tokens.kt" = ["cargo-workspace", "client-conformance", "repo-scan"]
+"scripts/package/**" = ["swift-clients", "repo-scan"]
+"scripts/bundle-monitor.sh" = ["swift-clients", "repo-scan"]
+"scripts/gen-app-icon-macos.swift" = ["swift-clients", "repo-scan"]
+"scripts/install.sh" = ["repo-scan"]
+"scripts/rustdoc-bootstrap.sh" = ["cargo-workspace", "repo-scan"]
 # cargo-nextest's settings (timeouts, retries) change every result of the cargo suite.
-".config/nextest.toml" = ["cargo-workspace"]
+".config/nextest.toml" = ["cargo-workspace", "repo-scan"]
 # Python helpers (rerun-failed.py, test-parallel.py, test-shard.py behind shard_command, s729/#722)
 # have no suite of their own; the cargo tests are what exercises them.
-"scripts/*.py" = ["cargo-workspace"]
-"scripts/spike/**" = []
+"scripts/*.py" = ["cargo-workspace", "repo-scan"]
+"scripts/spike/**" = ["repo-scan"]
 
 [step.land]
 type = "landing"

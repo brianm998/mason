@@ -257,7 +257,7 @@ pub fn cell_of(p: &Progress, state: CellState, label: &str) -> ProgressCell {
         unit: p.unit.clone(),
         done_source: source(p.done.source) as i32,
         total_source: source(p.total.source) as i32,
-        message: p.message.clone(),
+        message: p.message_shown(),
         lines: p.output.lines,
         bytes: p.output.bytes,
         last_output_ms: p.output.last_output_ms,
@@ -345,7 +345,17 @@ impl Daemon {
         }
     }
 
-    fn progress_publish(&self, u: Update) {
+    /// Send a change. A running cell is decided here, outside the book's lock, by the same
+    /// rule as the view, so a waiting step is pushed as waiting (#4272).
+    fn progress_publish(&self, mut u: Update) {
+        if u.cell.state == CellState::Part as i32 {
+            if let Some((state, label)) =
+                crate::views::pushed_step(self, TaskId(u.task), &u.cell.step)
+            {
+                u.cell.state = state as i32;
+                u.cell.label = label;
+            }
+        }
         let _ = self.progress_bus.send(u);
     }
 
@@ -913,5 +923,55 @@ impl Daemon {
             d.progress_tick();
             true
         });
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use mason_core::progress::Figure;
+
+    #[test]
+    fn the_push_and_the_view_agree_on_a_waiting_step() {
+        let dir = tempfile::tempdir().unwrap();
+        let cfg = crate::config::DaemonConfig::new(
+            dir.path().join("d"),
+            dir.path().join("c"),
+            "/usr/bin/false".into(),
+            "/usr/bin/false".into(),
+        );
+        std::fs::create_dir_all(&cfg.data_dir).unwrap();
+        mason_landing::git::keep_global_config();
+        let d = Daemon::start_demo(cfg).unwrap();
+        // The demo's task #1 is in testing, waiting for a compile slot.
+        for _ in 0..5 {
+            d.demo_next().unwrap();
+        }
+        let task = TaskId(1);
+        let run = d.world().unwrap().open_run(task).unwrap();
+        d.progress_begin(task, run);
+        let mut pushes = d.progress_bus.subscribe();
+        d.progress_report(run, |p, _| {
+            p.unit = "tests".into();
+            p.done = Figure::counted(4_999);
+            p.total = Figure::expected(12_335);
+            Change::Urgent
+        });
+        let pushed = std::iter::from_fn(|| pushes.try_recv().ok())
+            .find(|u| u.run == run.0)
+            .expect("a push")
+            .cell;
+
+        let w = d.world().unwrap();
+        let row = crate::views::Ctx::new(&d, &w).row(&w.tasks[&task]);
+        let seen = row.progress.iter().find(|c| c.step == pushed.step).unwrap();
+
+        assert_eq!(pushed.state, CellState::Hatched as i32);
+        assert!(pushed.label.contains("compile slot"), "{}", pushed.label);
+        assert_eq!(
+            (seen.state, &seen.label, seen.done, seen.total),
+            (pushed.state, &pushed.label, pushed.done, pushed.total)
+        );
+        assert_eq!((seen.done, seen.total), (4_999, 12_335));
     }
 }

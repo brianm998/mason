@@ -268,3 +268,42 @@ fn a_red_fix_in_landing_holds_the_queue_only_while_it_can_move() {
     w.tasks.get_mut(&f.id).unwrap().project = ProjectId(pid.0 + 1);
     assert!(!holds(&w, 3 * 3600, 10, &never));
 }
+
+/// A known-red ledger entry of the `cargo` suite that names `fix`.
+fn known(d: &Arc<Daemon>, test: &str, error: &str, fix: TaskId) {
+    let now = mason_daemon::daemon::now_ms();
+    d.store
+        .ledger_seen_red_with("cargo", test, "base", "abc", now, error, "scratch", now + H)
+        .unwrap();
+    d.store.ledger_set_fix("cargo", test, fix.0).unwrap();
+}
+
+#[test]
+fn a_named_known_red_with_a_live_fix_does_not_pause_the_project() {
+    let (_s, d, pid) = started("");
+    let f = fix(&d, pid, 1);
+    let t = other(&d, pid, 1, Priority::Normal);
+    let w = world_of(&[(&f, State::Developing, Some(5)), (&t, State::Queued, None)]);
+    known(&d, "a::b", "assertion failed: left == right", f.id);
+    assert_eq!(redlane::hold_for(&d, &w, &w.tasks[&t.id], 10), None);
+    assert!(redlane::view(&d, &w, 10).is_empty());
+    let said = redlane::goes_on(&d, &w, pid, 10).expect("said");
+    assert_eq!(
+        said,
+        format!("known red: a::b (fix #{}); other work goes on", f.id.0)
+    );
+    // A second name of the same fix with no recorded error holds again.
+    known(&d, "c::d", "", f.id);
+    assert!(redlane::hold_for(&d, &w, &w.tasks[&t.id], 10).is_some());
+    assert_eq!(redlane::goes_on(&d, &w, pid, 10), None);
+}
+
+#[test]
+fn a_build_red_still_pauses_the_project() {
+    let (_s, d, pid) = started("");
+    let f = fix(&d, pid, 1);
+    let t = other(&d, pid, 1, Priority::Normal);
+    let w = world_of(&[(&f, State::Developing, Some(5)), (&t, State::Queued, None)]);
+    known(&d, "build", "error[E0061]: wrong arguments", f.id);
+    assert!(redlane::hold_for(&d, &w, &w.tasks[&t.id], 10).is_some());
+}

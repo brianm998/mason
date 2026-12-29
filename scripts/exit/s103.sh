@@ -10,13 +10,14 @@ set -euo pipefail
 . "$(dirname "${BASH_SOURCE[0]}")/../lib/e2e.sh"
 cd "$(dirname "$0")/../.."
 root=$(mktemp -d /tmp/mason-s103.XXXXXX); pids=()
+e2e_env "$root"
 cleanup() { for p in "${pids[@]:-}"; do [ -n "$p" ] && kill -9 "$p" 2>/dev/null || true; done; rm -rf "$root"; }
 trap cleanup EXIT
 bash scripts/tests/watchdog.sh >/dev/null
 cargo build -q --features mason-daemon/test-config -p mason-daemon --bins -p mason-step-host --bins -p mason-adapters 2>/dev/null || cargo build -q --features mason-daemon/test-config --workspace --bins
 bin=$PWD/target/debug
 d=$root/d; c=$root/c; mkdir -p "$c" "$d"
-args=(--port 0 --data-dir "$d" --config-dir "$c" --host-bin "$bin/step-host" --mcp-bin "$bin/mason-mcp" --heartbeat-ms 100 --sweep-ms 3600000)
+args=(--data-dir "$d" --config-dir "$c" --host-bin "$bin/step-host" --mcp-bin "$bin/mason-mcp" --heartbeat-ms 100 --sweep-ms 3600000)
 cat >"$root/say" <<SH
 #!/bin/bash
 echo "\$*" >> "$root/said"
@@ -31,7 +32,7 @@ runreal() { env -u MASON_WATCHDOG_NOW bash scripts/mason-watchdog.sh; }
 count() { awk -v p="$1" 'index($0, p) { n++ } END { print n + 0 }' "$root/said"; }
 start() {
   rm -f "$d/daemon.json"
-  "$bin/masond" "${args[@]}" 2>"$root/masond.log" & dpid=$!; pids+=($dpid)
+  "$bin/masond" --port 0 "${args[@]}" 2>"$root/masond.log" & dpid=$!; pids+=($dpid)
   for _ in $(seq 1 100); do
     kill -0 "$dpid" 2>/dev/null || { cat "$root/masond.log" >&2; echo "masond exited" >&2; exit 1; }
     [ -s "$d/daemon.json" ] && "$bin/mason" --data-dir "$d" --config-dir "$c" status >/dev/null 2>&1 && return

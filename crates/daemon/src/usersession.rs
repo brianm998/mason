@@ -33,6 +33,23 @@ use std::time::Duration;
 /// The session kind of a conversation about a task.
 pub const KIND_TASK: &str = "task";
 
+/// The session kind of a conversation about a project problem (a red base, a freeze, a red batch,
+/// a failed release): a session of the project, in its diagnosis' worktree.
+pub const KIND_PROBLEM: &str = "problem";
+
+/// The seed rows of a problem's chat, each with the diagnosis it is about.
+fn problem_seeds(d: &Daemon, session: u64) -> Vec<(u64, OwnerMessageRow)> {
+    d.store
+        .owner_messages(session, 0)
+        .unwrap_or_default()
+        .into_iter()
+        .filter_map(|m| {
+            let meta: Value = serde_json::from_str(&m.meta).ok()?;
+            Some((meta["diagnosis"].as_u64()?, m))
+        })
+        .collect()
+}
+
 /// Why a task's next agent step waits while a session is replying.
 pub const HOLD_REASON: &str = "owner session replying";
 
@@ -1363,7 +1380,7 @@ fn turn(d: &Arc<Daemon>, id: u64, text: &str, newest: u64) -> Option<String> {
                 // A steps chat has its own agent session, never the task agent's.
                 Some(s.adapter_session.clone()).filter(|a| !a.is_empty())
             } else if s.adapter_session.is_empty() {
-                // The task agent's latest session is the chat's start only on the project's own
+                // The task agent's latest session is the chat's start only on the task's own
                 // account and only before the conversation has begun: another account cannot
                 // resume it, and a later fresh start is given the transcript instead.
                 let begun = d
@@ -1372,7 +1389,7 @@ fn turn(d: &Arc<Daemon>, id: u64, text: &str, newest: u64) -> Option<String> {
                     .unwrap_or_default()
                     .iter()
                     .any(|m| m.id < newest && (m.kind == "owner" || m.kind == "agent"));
-                if begun || s.account != d.account_of(t.project) {
+                if begun || s.account != d.account_of_task(t) {
                     None
                 } else {
                     crate::attention::session_for(d, task)
@@ -1384,6 +1401,22 @@ fn turn(d: &Arc<Daemon>, id: u64, text: &str, newest: u64) -> Option<String> {
             };
             Some((p, wt, before))
         }),
+        // A problem's chat works in the worktree of its diagnosis, at the project's base.
+        None if s.kind == KIND_PROBLEM => s
+            .project
+            .and_then(|p| d.project(ProjectId(p)).cloned())
+            .and_then(|p| {
+                let diagnosis = problem_seeds(d, id).first()?.0;
+                let wt = crate::diagcause::make_diag_worktree(d, diagnosis, &p)
+                    .inspect_err(|e| tracing::warn!(session = id, "{e}"))
+                    .ok()?
+                    .0;
+                Some((
+                    p,
+                    wt,
+                    Some(s.adapter_session.clone()).filter(|a| !a.is_empty()),
+                ))
+            }),
         // A health session works in its own checkout of MASON's project (s432).
         None if s.kind == crate::health::KIND || s.kind == crate::reviewchat::KIND => {
             crate::proposals::self_project(d).map(|(_, p)| {
@@ -1512,6 +1545,17 @@ fn turn(d: &Arc<Daemon>, id: u64, text: &str, newest: u64) -> Option<String> {
         crate::owneraction_help::contract(d, id, s.turns)
     } else if review_chat {
         review_contract(d, id, s.turns)
+    } else if s.kind == KIND_PROBLEM {
+        // The seed rows the agent has not been sent: all of them to a fresh adapter session.
+        let unseen: Vec<String> = problem_seeds(d, id)
+            .into_iter()
+            .filter(|(_, m)| s.adapter_session.is_empty() || m.id > s.seen)
+            .map(|(_, m)| m.text)
+            .collect();
+        if !unseen.is_empty() {
+            owned_text = format!("{}\n\n# The owner writes\n{text}", unseen.join("\n\n"));
+        }
+        chat_contract(d, id, s.turns)
     } else {
         chat_contract(d, id, s.turns)
     };

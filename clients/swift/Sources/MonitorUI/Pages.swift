@@ -954,6 +954,7 @@ struct LandingTaskCard: View {
 }
 
 /// #2827: a waiting task's conflict badges and "difficult" chip; the evidence is the hover text.
+/// Each label is at most three lines (#4279), so the hover text (a long press on touch) has all of it.
 struct ConflictBadges: View {
     let item: Mason_V1_TaskLanding
     @Environment(\.theme) private var theme
@@ -965,15 +966,18 @@ struct ConflictBadges: View {
             VStack(alignment: .leading, spacing: 2) {
                 if let chip {
                     Text(chip).font(theme.small(.semibold)).foregroundStyle(theme.attention)
+                        .lineLimit(3)
                         .borderedLabel(theme.attention)
                         .fixedSize(horizontal: false, vertical: true)
+                        .hint(chip)
                         .accessibilityIdentifier("landing-difficult:\(item.task)")
                 }
                 ForEach(badges, id: \.detail) { b in
                     Text(b.text).font(theme.small(.semibold)).foregroundStyle(theme.attention)
+                        .lineLimit(3)
                         .borderedLabel(theme.muted)
                         .fixedSize(horizontal: false, vertical: true)
-                        .help(b.detail)
+                        .hint(b.detail)
                         .accessibilityLabel(b.detail)
                         .accessibilityIdentifier("landing-conflict:\(item.task)")
                 }

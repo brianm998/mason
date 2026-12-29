@@ -189,3 +189,24 @@ fn a_base_that_moves_while_the_map_waits_keeps_its_wait_and_the_run_takes_the_ne
     )
     .unwrap();
 }
+
+#[test]
+fn a_panic_in_a_reads_pass_ends_the_run_it_recorded() {
+    let w = world(false);
+    let rdir = w.dir.join("reads");
+    fs::create_dir_all(&rdir).unwrap();
+    fs::write(rdir.join("request"), "requested\n").unwrap();
+    // Room for every shard the run asks for: the world caps `gha` at 1.
+    w.daemon
+        .broker
+        .set_limit("gha", covmap::MAX_SHARDS)
+        .unwrap();
+    w.daemon.crash.arm_panic(Some("covmap-reads"));
+    let r = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+        covmap::reads_pass(&w.daemon, &w.dir)
+    }));
+    assert!(r.is_err());
+    let st = covmap::load_state(&rdir);
+    assert_eq!((st.out_since, st.failures), (0, 1), "{st:?}");
+    assert!(covmap::OnePass::take(&rdir).is_some(), "the pass is free");
+}

@@ -2054,7 +2054,10 @@ fn the_task_filed_for_a_base_red_quotes_the_base_run_not_the_changes() {
     let t = file_it(&d, "Base evidence");
     wait_state(&d, t, State::Landed, 90);
     let ledger = d.store.ledger().unwrap();
-    let entry = ledger.iter().find(|r| r.test == "legacy").expect("ledgered");
+    let entry = ledger
+        .iter()
+        .find(|r| r.test == "legacy")
+        .expect("ledgered");
     assert!(
         entry.first_error.ends_with("waited 11s"),
         "{}",
@@ -2148,7 +2151,10 @@ fn a_base_run_fills_in_the_error_of_an_entry_that_has_none() {
     let t = file_it(&d, "Old entry");
     wait_state(&d, t, State::Landed, 90);
     let ledger = d.store.ledger().unwrap();
-    let entry = ledger.iter().find(|r| r.test == "legacy").expect("ledgered");
+    let entry = ledger
+        .iter()
+        .find(|r| r.test == "legacy")
+        .expect("ledgered");
     assert!(
         entry.first_error.ends_with("legacy at the base"),
         "{}",

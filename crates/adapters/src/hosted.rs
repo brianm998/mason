@@ -205,6 +205,7 @@ pub fn spawn(
         stdin: Some(input),
         linger: h.linger,
         heartbeat: h.heartbeat,
+        agent: true,
     };
     spawn_host(&opts).map_err(AdapterError::HostStart)?;
     Ok(id)

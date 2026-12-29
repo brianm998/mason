@@ -16,6 +16,7 @@ if [ -n "${MASON_SKIP_SWIFT:-}" ] || [ "$(uname)" != Darwin ] || ! command -v sw
   echo "s12 skipped: needs macOS and Swift (and is not run by the Rust job)"; exit 0
 fi
 root=$(mktemp -d /tmp/mason-s12.XXXXXX); daemon=""
+e2e_env "$root"
 cleanup() { [ -n "$daemon" ] && kill -9 "$daemon" 2>/dev/null || true; rm -rf "$root"; }
 # A bundle this test built must not answer mason:// links once it is gone (decision 2008).
 unregister_and_clean() { bash scripts/tests/lsunregister.sh "$root/build/MASON.app"; cleanup; }

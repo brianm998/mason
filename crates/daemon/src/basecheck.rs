@@ -572,39 +572,41 @@ pub(crate) fn storm_task(
             String::new()
         },
     );
-    let a = d
-        .emit(EventKind::TaskFiled {
-            project,
-            title: format!(
-                "{} tests fail on {} (storm of {filer} filings)",
+    let mut red = crate::incident::Red::new(project, step, base);
+    red.names = all.clone();
+    red.output = log_tail;
+    let mut filed = false;
+    let task = crate::incident::report(
+        d,
+        &red,
+        || None,
+        || {
+            filed = true;
+            Some(crate::incident::Filing::urgent(
+                format!(
+                    "{} tests fail on {} (storm of {filer} filings)",
+                    all.len(),
+                    short(base)
+                ),
+                body,
+            ))
+        },
+    )?;
+    note_filed(d, &key, tests);
+    if filed {
+        filer_note(
+            d,
+            &format!("knownred-storm:{key}"),
+            "needs_you",
+            &format!(
+                "Known-red filer: {} failures at {} in {project_name} were merged into one task \
+                 (limit {limit} filings an hour)",
                 all.len(),
                 short(base)
             ),
-            body,
-            priority: Priority::Urgent,
-            trust: TrustSource::Owner,
-            explored: false,
-            proposed: false,
-            blockers: vec![],
-            not_before: None,
-        })
-        .ok()?;
-    note_filed(d, &key, tests);
-    filer_note(
-        d,
-        &format!("knownred-storm:{key}"),
-        "needs_you",
-        &format!(
-            "Known-red filer: {} failures at {} in {project_name} were merged into one task \
-             (limit {limit} filings an hour)",
-            all.len(),
-            short(base)
-        ),
-    );
-    a.effects.iter().find_map(|e| match e {
-        Effect::TaskCreated { task } => Some(Fix::Task(task.0)),
-        _ => None,
-    })
+        );
+    }
+    Some(Fix::Task(task))
 }
 
 /// A script killed at its per-script limit is slow, not red: one normal-priority task, found
@@ -732,19 +734,27 @@ fn file_group(
     s: &Seen,
     tests: &[String],
 ) -> Option<Fix> {
-    let _g = FILING.lock().unwrap_or_else(|e| e.into_inner());
     let tests = distinct(tests);
     let tests = tests.as_slice();
-    for t in tests {
-        if let Some(f) = existing_fix_in(d, s.project, s.project_name, t) {
-            return Some(f);
-        }
-    }
     let class = tests.first().and_then(|t| class_of(t));
-    if let Some(c) = &class {
-        if let Some(f) = existing_group(d, s, c) {
-            return Some(f);
+    let mut red = crate::incident::Red::new(s.project, s.step, s.base);
+    red.names = tests.to_vec();
+    red.output = s.log_tail;
+    red.evidence = format!("Also seen at {}.", short(s.base));
+    // The open task or issue that already names one of the tests, or their class at this base.
+    let existing = || {
+        tests
+            .iter()
+            .find_map(|t| existing_fix_in(d, s.project, s.project_name, t))
+            .or_else(|| class.as_ref().and_then(|c| existing_group(d, s, c)))
+    };
+    match existing() {
+        Some(Fix::Task(n)) => {
+            crate::incident::attach(d, n, &red);
+            return Some(Fix::Task(n));
         }
+        Some(issue) => return Some(issue),
+        None => {}
     }
     // Fixed on develop after this base: an old merge base reporting it again files nothing.
     if crate::fix_moot::known_fixed(d, s.project, s.project_name, s.base, tests).is_some() {
@@ -821,23 +831,14 @@ fn file_group(
         client_guard_note(&format!("{} {} {all}", s.step, s.cmd))
     );
     let body = with_regression_note(body);
-    let a = d
-        .emit(EventKind::TaskFiled {
-            project: s.project,
-            title,
-            body,
-            priority: Priority::Urgent,
-            trust: TrustSource::Owner,
-            explored: false,
-            proposed: false,
-            blockers: vec![],
-            not_before: None,
-        })
-        .ok()?;
-    a.effects.iter().find_map(|e| match e {
-        Effect::TaskCreated { task } => Some(Fix::Task(task.0)),
+    let known = || match existing() {
+        Some(Fix::Task(n)) => Some(n),
         _ => None,
+    };
+    crate::incident::report(d, &red, known, || {
+        Some(crate::incident::Filing::urgent(title, body))
     })
+    .map(Fix::Task)
 }
 
 /// The fix for `test` failing at `base`: the one already open, or a new urgent task.
@@ -1039,7 +1040,6 @@ pub fn record_red_in(
     let storm = if groups.is_empty() || !has_evidence(s.log_tail) {
         None
     } else {
-        let _g = FILING.lock().unwrap_or_else(|e| e.into_inner());
         let all: Vec<String> = groups.iter().flatten().cloned().collect();
         let open_each = all
             .iter()

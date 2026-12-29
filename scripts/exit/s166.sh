@@ -12,6 +12,7 @@ set -euo pipefail
 OT='|''| true'
 cd "$(git rev-parse --show-toplevel)"
 root=$(mktemp -d /tmp/mason-s166.XXXXXX); daemon=""
+e2e_env "$root"
 cleanup() {
   [ -n "$daemon" ] && kill -9 "$daemon" 2>/dev/null || :
   for hd in "$root"/d/h; do target/debug/step-host-ctl reap "$hd" >/dev/null 2>&1 || :; done

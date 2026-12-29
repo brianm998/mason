@@ -337,7 +337,8 @@ fn a_build_that_crashes_is_rolled_back_by_itself_with_an_alert() {
         tries += 1;
         assert!(tries <= 8, "no daemon came up after {tries} restarts");
         let cfg = s.config();
-        let mut c = Command::new(env!("CARGO_BIN_EXE_masond"))
+        let mut c = s
+            .command(env!("CARGO_BIN_EXE_masond"))
             .args(["--managed", "--healthy-after-ms", "1500"])
             // A free port, as every other test daemon has: the default may be a real daemon's.
             .args(["--port", "0"])
@@ -501,7 +502,8 @@ fn the_self_test_runs_on_a_copy_and_a_bad_database_fails_it() {
     std::fs::copy(s.data_dir.join("store.db"), &copy).unwrap();
     let masond = Path::new(env!("CARGO_BIN_EXE_masond"));
     bindir();
-    let ok = Command::new(masond)
+    let ok = s
+        .command(masond)
         .args(["selftest", "--db"])
         .arg(&copy)
         .output()
@@ -523,7 +525,8 @@ fn the_self_test_runs_on_a_copy_and_a_bad_database_fails_it() {
         let _ = std::fs::remove_file(copy.with_extension(ext));
     }
     std::fs::write(&copy, b"this is not a database at all").unwrap();
-    let bad = Command::new(masond)
+    let bad = s
+        .command(masond)
         .args(["selftest", "--db"])
         .arg(&copy)
         .output()

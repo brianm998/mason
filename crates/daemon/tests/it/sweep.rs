@@ -309,6 +309,7 @@ fn a_host_of_a_finished_batch_with_no_run_in_progress_is_stopped() {
         stdin: None,
         linger: std::time::Duration::from_secs(5),
         heartbeat: d.cfg.heartbeat,
+        agent: false,
     })
     .unwrap();
     wait_for("the host to run", 60, || !running_hosts(&d, &id).is_empty());

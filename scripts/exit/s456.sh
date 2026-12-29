@@ -10,6 +10,7 @@ set -euo pipefail
 cd "$(git rev-parse --show-toplevel)"
 [ "$(uname)" = Darwin ] && [ -z "${MASON_SKIP_SWIFT:-}" ] || { echo "s456 SKIP: needs macOS for the Swift package"; exit 0; }
 root=$(mktemp -d /tmp/mason-s456.XXXXXX); daemon=""
+e2e_env "$root"
 cleanup() { [ -n "$daemon" ] && kill -9 "$daemon" 2>/dev/null || true; rm -rf "$root"; }
 trap cleanup EXIT
 fail() { echo "FAIL: $*" >&2; [ -f "$root/masond.log" ] && tail -20 "$root/masond.log" >&2; exit 1; }
