@@ -126,7 +126,7 @@ s134.sh	e2e	-	-	n	n	-	-
 s1342.sh	cargo+text	-p mason-daemon --lib repeatred::tests:: -- --quiet	pub fn on_test_red ;; pub fn on_circling ;; crate::repeatred::on_test_red ;; crate::repeatred::on_circling ;; diagnose_repeat_model	n	y:300	-	-
 s1349.sh	cargo+text	-p mason-conformance --test ci_gates	^      max_runners: ;; max-parallel:	n	n	-	calls repo gate: bash scripts/check-workflows.sh
 s1350.sh	e2e	-	-	n	n	-	-
-s1354.sh	cargo+text	-p mason-pipeline --bin mason definition::tests	^".mason/rules/\*\*" = \["cargo-workspace"\]	n	n	-	-
+s1354.sh	cargo+text	-p mason-pipeline --bin mason definition::tests	^".mason/rules/\*\*" = \["cargo-workspace"	n	n	-	-
 s1355.sh	cargo+text	-p mason-daemon --lib blockers::credit_tests:: -- --quiet	pub fn ranked_start ;; unblock_credit_s ;; crate::blockers::ranked_start	n	y:300	-	-
 s1356.sh	cargo+text	-p mason-daemon --lib inflight::tests:: -- --quiet	in_flight_hold ;; at the in-flight cap ;; "max_in_flight" ;; stuck_alerts	n	y:300	-	-
 s1358.sh	e2e	-p mason-daemon --lib greenreuse::	-	n	n	-	tests MASON_TESTS_ALREADY_RAN
