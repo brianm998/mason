@@ -19,6 +19,36 @@ fn start() -> (Scratch, Arc<Daemon>) {
     (s, d)
 }
 
+/// [`start`] with a definition that holds the `integration` suite: a quarantine names no
+/// project, so it is this project's through its suite.
+fn start_with_suite() -> (Scratch, Arc<Daemon>) {
+    let s = Scratch::new("true", json!({"steps": {}}));
+    s.write_project("scratch", "true", "");
+    let definition = r#"schema = 1
+start = "develop"
+
+[step.develop]
+type = "agent"
+category = "developing"
+next = "land"
+
+[step.land]
+type = "landing"
+category = "landing"
+on_red = "develop"
+max_rounds = 3
+
+[suite.integration]
+command = "true"
+parser = "tap"
+level = "unit"
+"#;
+    s.push_files(&[(".mason/mason.toml", definition)], "project setup");
+    sh(&s.repo, &["fetch", "-q", "origin"]);
+    let d = s.start();
+    (s, d)
+}
+
 fn serve(d: &Arc<Daemon>) -> u16 {
     let d2 = d.clone();
     std::thread::spawn(move || {
@@ -113,8 +143,7 @@ fn both(port: u16) -> (Value, Value) {
 
 #[test]
 fn only_tests_being_confirmed_leave_the_base_not_red() {
-    let (_s, d) = start();
-    // A quarantine names no project: it belongs through the suite.
+    let (_s, d) = start_with_suite();
     let port = serve(&d);
     quarantined(&d, "c::one", "mason", 7, Some(17));
     known(&d, "held", 9);
@@ -204,7 +233,7 @@ fn pair(test: &str, verdict: &str) -> (String, String) {
 
 #[test]
 fn the_landing_view_shows_develops_known_red_set() {
-    let (s, d) = start();
+    let (s, d) = start_with_suite();
     let port = serve(&d);
     let project = |v: &Value| {
         v["projects"]
