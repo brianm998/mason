@@ -161,31 +161,46 @@ class MonitorConnection(
     /** Which views to keep sending, given the page being shown. Refused before the greeting, which
      *  loses nothing: the welcome sends the subscription as the model then stands. */
     fun sendSubscription() {
+        model.noteAwaited()
         write(subscriptionMessage())
     }
 
     private fun subscriptionMessage(): ClientMessage = subscribeMessage(model)
 
     companion object {
-    /** What to subscribe to, given the model: a pure read, so tests can check what would be sent. */
-    fun subscribeMessage(model: MonitorModel): ClientMessage {
+    /** The views [page] is drawn from, without those a dialog asks for. */
+    internal fun subscribedViews(page: Page): MutableList<ViewKind> {
         val views = mutableListOf(ViewKind.HEADER, ViewKind.SIDEBAR, ViewKind.HOME, ViewKind.USAGE)
-        var task = 0L
-        var release = 0L
-        when (val p = model.page) {
-            is Page.Task -> { views += ViewKind.TASK_DETAIL; task = p.id }
+        when (page) {
+            is Page.Task -> views += ViewKind.TASK_DETAIL
             Page.Landing -> views += ViewKind.LANDING
             Page.Landed -> views += ViewKind.LANDED
             Page.Releases -> views += ViewKind.RELEASES
-            is Page.Release -> { views += ViewKind.RELEASE; release = p.id }
+            is Page.Release -> views += ViewKind.RELEASE
             Page.Downloads -> views += ViewKind.DOWNLOADS
             Page.Home, Page.Section("cpu"), Page.Section("disk") -> { views += ViewKind.CPU_HISTORY; views += ViewKind.DISK_HISTORY; views += ViewKind.TASK_GRAPH }
             Page.Graph -> views += ViewKind.TASK_GRAPH
             Page.Timeline -> views += ViewKind.TIMELINE
-            is Page.Diagnosis -> {}
             Page.Hosts -> { views += ViewKind.CPU_HISTORY; views += ViewKind.DISK_HISTORY }
             Page.Projects -> { views += ViewKind.PROJECTS; views += ViewKind.LANDING }
             Page.Pipeline -> views += ViewKind.EDITOR
+            else -> {}
+        }
+        if (page == Page.Home) views += ViewKind.LANDING
+        // The sidebar's Releases block needs the releases (of the selected project, or of all) on every page: its row
+        // is the way onto the Releases page, so asking only from that page left it unreachable.
+        if (ViewKind.RELEASES !in views) views += ViewKind.RELEASES
+        return views
+    }
+
+    /** What to subscribe to, given the model: a pure read, so tests can check what would be sent. */
+    fun subscribeMessage(model: MonitorModel): ClientMessage {
+        val views = subscribedViews(model.page)
+        var task = 0L
+        var release = 0L
+        when (val p = model.page) {
+            is Page.Task -> task = p.id
+            is Page.Release -> release = p.id
             Page.Health -> {
                 model.raw("GET", "/resources", id = "health")
                 model.raw("GET", "/health", id = "introspection")
@@ -193,10 +208,6 @@ class MonitorConnection(
             Page.Settings -> model.loadSettings()
             else -> {}
         }
-        if (model.page == Page.Home) views += ViewKind.LANDING
-        // The sidebar's Releases block needs the releases (of the selected project, or of all) on every page: its row
-        // is the way onto the Releases page, so asking only from that page left it unreachable.
-        if (ViewKind.RELEASES !in views) views += ViewKind.RELEASES
         // The pause dialog asks for what it would cover, for its one project, only while it is open.
         val pause = model.testingPauseAsk
         // A diagnosis page, or the Make fixes sheet once its diagnosis is stored, asks for that diagnosis.
