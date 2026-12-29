@@ -92,7 +92,7 @@ fn idle(d: &Arc<Daemon>, pid: ProjectId, project: &ProjectCfg) -> Option<String>
     let w = d.world().ok()?;
     let nothing = trains.iter().all(|(_, _, train)| {
         let since = last_ready(&w, pid, train).map(|r| r.base_sha.as_str());
-        tickets_since(project, train, since) == Ok(0)
+        tickets_since(project, train, since, &project.base_ref()) == Ok(0)
     });
     nothing.then(|| {
         format!(

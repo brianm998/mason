@@ -75,6 +75,7 @@ fun SidebarPane(model: MonitorModel, width: Dp) {
         // Another project, connection or search is another list: it starts with nothing to move or fade.
         key(model.sidebarListEpoch()) {
             HoldScroll(state, keys, search.isActive)
+            if (sidebar == null) ViewLoading(model, mason.monitor.AwaitedView.Sidebar, modifier = Modifier.padding(theme.spacing))
             LazyColumn(state = state, modifier = Modifier.fillMaxWidth().weight(1f)) {
                 if (model.searchMatchesNothing) item(key = NO_RESULTS_KEY) {
                     Column(Modifier.fillMaxWidth().padding(theme.spacing), horizontalAlignment = Alignment.CenterHorizontally,

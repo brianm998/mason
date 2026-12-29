@@ -328,13 +328,20 @@ pub fn look_at(
     };
     // While the nightly scheduler is on, `at` starts nothing by itself (task 4291).
     let mut settings = rel.settings.clone();
-    let night = (d.cfg.release_window.mode == ReleaseWindowMode::On
-        && settings.nightly_at.is_some())
-    .then(|| {
-        settings.nightly_at = None;
-        crate::release_night::outlook(d, project, rel.train.as_deref(), now)
-    });
-    match decide(&settings, &f) {
+    // Nor does `after_run`: the scheduler says when its tested commit is built (task 4296).
+    let on = d.cfg.release_window.mode == ReleaseWindowMode::On;
+    let night =
+        (on && (settings.nightly_at.is_some() || settings.after_run.is_some())).then(|| {
+            settings.nightly_at = None;
+            crate::release_night::outlook(d, project, rel.train.as_deref(), now)
+        });
+    let verdict = match decide(&settings, &f) {
+        Verdict::Build(Trigger::AfterRun) if on => {
+            Verdict::Wait("builds in the nightly release window".into())
+        }
+        v => v,
+    };
+    match verdict {
         Verdict::Build(t) => {
             // "Skip tonight" also holds what the schedules start by themselves (task 4292).
             if crate::release_night::requests::skipped_now(d, &project.id, now, tz_min) {
