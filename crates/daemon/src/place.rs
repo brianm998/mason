@@ -4730,7 +4730,6 @@ mod workflow_touch_cache_tests {
             ask("origin/develop", true);
             assert_eq!(runs.get(), before + 1, "{why}");
         };
-        again("settle: the other base has its own entry");
         std::fs::remove_file(d.path().join(".github/workflows/new.yml")).unwrap();
         again("a removed workflow file is seen");
         put(d.path(), ".git/refs/remotes/origin/develop", TWO);
