@@ -15,7 +15,7 @@ use mason_adapter_api::service::JobVerdict;
 use mason_core::TaskId;
 use mason_landing::git;
 use std::collections::{BTreeMap, BTreeSet};
-use std::path::Path;
+use std::path::{Path, PathBuf};
 use std::sync::Arc;
 use std::time::{Duration, Instant};
 
@@ -102,13 +102,15 @@ pub enum Proof {
 /// Run the CI's `jobs` for the commit at `wt`'s HEAD: push it under a `mason/ci/` name, start the
 /// project's CI on it, wait until the jobs have an answer, cancel what is left and delete the
 /// name. `say` is told what is being waited for. The whole CI workflow starts, as it does for a
-/// landing; only the named jobs decide.
+/// landing; only the named jobs decide. While it waits, the CI run is an open remote run of the
+/// task, of `kind` (`test_step` or `check`), so the wait is not taken for silence (#4417).
 pub fn prove(
     d: &Arc<Daemon>,
     p: &ProjectCfg,
     wt: &Path,
     task: TaskId,
     jobs: &[String],
+    kind: &str,
     say: &dyn Fn(&str),
 ) -> Proof {
     let (ci, cfg) = match crate::services::ci(p) {
@@ -153,12 +155,19 @@ pub fn prove(
             return Proof::Unknown(format!("CI could not be started on {name}: {}", e.detail));
         }
     };
+    let mut open = OpenRun::new(d, p, task, jobs, kind, cfg.timeout_s);
     let started = Instant::now();
     let poll = Duration::from_secs(cfg.poll_s.max(1));
     let limit = Duration::from_secs(cfg.timeout_s);
     let mut errors = 0;
     let out = loop {
-        match ci.job_verdict(&run, &name, jobs) {
+        let verdict = ci.job_verdict(&run, &name, jobs);
+        // Only an answer keeps the wait alive: a poll loop that gets none is still found.
+        match &verdict {
+            Ok(_) => open.polled(),
+            Err(e) => crate::remote_runs::poll_failed(&open.record, &e.detail, now_ms()),
+        }
+        match verdict {
             Ok(JobVerdict::Green) => {
                 break Proof::Green(format!("CI on {name}: {} green", jobs.join(", ")))
             }
@@ -184,8 +193,69 @@ pub fn prove(
         }
         std::thread::sleep(poll);
     };
+    open.outcome = match out {
+        Proof::Green(_) => Some("green"),
+        Proof::Red(_) => Some("red"),
+        Proof::Unknown(_) => None,
+    };
     finish(&run);
     out
+}
+
+/// The CI run of a proof in [`crate::remote_runs`], finished when dropped. It has no record file:
+/// `record` only names the entry to its polls.
+struct OpenRun {
+    hosts: PathBuf,
+    id: String,
+    record: PathBuf,
+    /// When CI took the run: its limit (`[ci] timeout_s`) counts from here.
+    since_ms: u64,
+    outcome: Option<&'static str>,
+}
+
+impl OpenRun {
+    fn new(
+        d: &Daemon,
+        p: &ProjectCfg,
+        task: TaskId,
+        jobs: &[String],
+        kind: &str,
+        timeout_s: u64,
+    ) -> Self {
+        let since_ms = now_ms();
+        let hosts = d.cfg.hosts_dir();
+        let id = format!("ci-{}-t{}-{since_ms}", p.id, task.0);
+        let record = d.task_dir(task).join(format!("{id}.ci-proof"));
+        crate::remote_runs::started(
+            &hosts,
+            &id,
+            &format!("task {}", task.0),
+            kind,
+            &jobs.join(", "),
+            "GitHub CI",
+            1,
+            &record,
+            timeout_s.saturating_mul(1000),
+        );
+        OpenRun {
+            hosts,
+            id,
+            record,
+            since_ms,
+            outcome: None,
+        }
+    }
+
+    /// A poll got an answer.
+    fn polled(&mut self) {
+        crate::remote_runs::polled(&self.record, Some(self.since_ms), now_ms());
+    }
+}
+
+impl Drop for OpenRun {
+    fn drop(&mut self) {
+        crate::remote_runs::finished(&self.hosts, &self.id, self.outcome);
+    }
 }
 
 /// The test step's part of it: when the task was sent back for CI jobs, run them on its commit.
@@ -201,7 +271,15 @@ pub(crate) fn gate(c: &crate::jobs::Ctx, notes: &mut Vec<String>) -> bool {
     // Nothing local is used while GitHub runs: give the step's slots back.
     drop(c.lease.lock().unwrap_or_else(|e| e.into_inner()).take());
     let say = |t: &str| c.d.progress_message(c.run, t);
-    match prove(&c.d, &c.project, &c.wt, c.task, &owed, &say) {
+    match prove(
+        &c.d,
+        &c.project,
+        &c.wt,
+        c.task,
+        &owed,
+        "test_step",
+        &say,
+    ) {
         Proof::Green(note) => {
             record(&c.task_dir(), &[]);
             notes.push(note);
