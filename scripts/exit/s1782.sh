@@ -38,6 +38,7 @@ mkdir -p "$base/recorded"
 # it and is switched to the SECOND. Accounts: cl (claude adapter), cx (codex adapter).
 flow() {
   local first=$1 second=$2 label=$1-then-$2
+  local provider=claude; [ "$first" = cl ] || provider=codex
   root=$base/$label; mkdir -p "$root"; daemon=""
   m() { "$bin/mason" --data-dir "$root/d" --config-dir "$root/c" "$@"; }
   echo "== $label: a real masond, a registered node and a scripted agent per provider"
@@ -108,6 +109,7 @@ test = "true"
 claude_bin = "$bin/fake-claude"
 codex_bin = "$bin/fake-codex"
 account = "$first"
+provider = "$provider"
 [agent_env]
 FAKE_CLAUDE_SCRIPT = "$cl_script"
 FAKE_CODEX_SCRIPT = "$cx_script"
