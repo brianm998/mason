@@ -305,8 +305,10 @@ impl Unread {
                     l.ends_with(&format!(" b/{path}")) || l == format!("{path} {path}")
                 })
             }),
+            // The parser puts `<rev>:<path>` last; a commit's `show` ends in a revision or a
+            // path, neither of which holds a `:`.
             Some("show") => args
-                .get(1)
+                .last()
                 .and_then(|a| a.split_once(':'))
                 .is_some_and(|(rev, p)| {
                     p == path && (rev == self.base || rev.len() >= 7 && self.base.starts_with(rev))
