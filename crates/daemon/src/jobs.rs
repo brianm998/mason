@@ -7788,6 +7788,7 @@ fn adapter_logged(
         sandbox,
         egress,
         skills,
+        user_memory: agent.user_memory,
         edit_checks,
         env_file: session_env.0,
         api_key_only: d

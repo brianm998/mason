@@ -204,6 +204,7 @@ pub static KEYS: &[K] = &[
     ),
     k("network_hosts", "models", List, "null", Guard, Step),
     k("agent.user_skills", "models", Bool, "true", Guard, Step),
+    k("agent.user_memory", "models", Bool, "false", Guard, Step),
     k(
         "autocompact_window",
         "models",
@@ -1038,6 +1039,7 @@ fn effective_special(cfg: &crate::config::ProjectCfg, path: &str, legacy: &Value
         // The list in force, which is the default one when the file names none.
         "network_hosts" => json!(agent.network_allow),
         "agent.user_skills" => json!(!agent.user_skills_off),
+        "agent.user_memory" => json!(agent.user_memory),
         "introspect.enabled" => json!(intro.enabled),
         "introspect.analyst" => json!(intro.analyst),
         "introspect.min_samples" => json!(intro.th.min_samples),
