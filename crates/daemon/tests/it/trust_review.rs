@@ -521,7 +521,7 @@ fn a_review_on_another_providers_account_gets_that_providers_model() {
             std::fs::create_dir_all(s.config_dir.join("providers")).unwrap();
             std::fs::write(s.config_dir.join("providers/codex.toml"), CODEX).unwrap();
             format!(
-                "codex_bin = \"{}\"\nagents = [\"claude\", \"codex\"]\n[self]\nholds = \"owner\"\n",
+                "codex_bin = \"{}\"\nagents = [\"claude\", \"codex\"]\nagents_ack = [\"codex-without-guard-hook\"]\n[self]\nholds = \"owner\"\n",
                 bin("mason-adapters", "fake-codex").display()
             )
         },

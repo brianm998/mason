@@ -108,7 +108,8 @@ const TWO: &str =
 fn answer_turn() -> Value {
     json!([
         {"rate_limit": {"status": "allowed", "window": "five_hour", "utilization": 0.2}},
-        {"call": {"tool": "submit_challenge", "args": {"verdict": "holds", "reason": "it does"}}}
+        {"call": {"tool": "submit_challenge", "args": {"verdict": "holds", "reason": "it does",
+            "evidence": ["hello.txt"]}}}
     ])
 }
 
@@ -180,7 +181,8 @@ fn a_held_account_sends_side_sessions_to_the_open_one() {
     );
     holds::pause(&w.d, "side", "owner", None, "paused for the test").unwrap();
     assert_eq!(w.conflict(), End::Done);
-    assert_eq!(w.challenge().verdict, Verdict::Holds);
+    let c = w.challenge();
+    assert_eq!(c.verdict, Verdict::Holds, "{}", c.reason);
     assert_eq!(w.billed(), ["other", "other"]);
     assert!(w.has_snapshot("other"));
     assert!(!w.has_snapshot("side"));
@@ -220,7 +222,8 @@ fn a_session_refused_by_a_limit_runs_once_more_on_the_other_account() {
     assert!(w.billed().contains(&"other".to_string()));
 
     holds::release(&w.d, "side", "owner").unwrap();
-    assert_eq!(w.challenge().verdict, Verdict::Holds);
+    let c = w.challenge();
+    assert_eq!(c.verdict, Verdict::Holds, "{}", c.reason);
     assert!(holds::hold_of(&w.d, "side").is_some());
     assert!(holds::hold_of(&w.d, "other").is_none());
 }
