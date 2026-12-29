@@ -3,9 +3,13 @@
 //! directory, each taken with `flock`. A scratch world holds one for as long as it lives.
 //! The kernel drops a lock when its process dies, so a killed test run leaves nothing stale.
 //!
-//! The slots are shared fairly between the processes that want them. A process that holds
-//! or waits for a slot also holds a presence lock (`procs/<pid>.lock`), and no process
-//! takes more than its share: `limit` divided by the processes present, rounded up.
+//! The slots are shared fairly between the runs that want them. A process that holds
+//! or waits for a slot also holds a presence lock (`procs/<pid>.lock`), in which it says which
+//! run it belongs to ([`identify_from_env`]), how many slots it holds and whether it waits for one. No
+//! run takes more than its share: `limit` divided by the runs present, rounded up. A process
+//! with no run name, or of an older build (an empty presence file), is a run of its own.
+//! A landing batch's run goes first (#4337): while one waits, it takes the free slots up to half
+//! of `limit`, and another run takes a new one only when it holds none.
 //! Without that, one test binary with many threads re-took every slot the moment it came
 //! free (its threads polled far more often than another binary's few), and the other
 //! binaries' tests sat idle until their patience ran out, holding their suites' test-suite
@@ -47,8 +51,111 @@ const YIELD: Duration = Duration::from_millis(100);
 /// go: it only has to notice that its share grew because another process went.
 const PASS: Duration = Duration::from_millis(250);
 
-/// Whether a process that now holds `own` of `limit` slots, one just let go, leaves it to the
-/// other processes for a moment: only if others are present and it already has an even
+/// Which run this process belongs to, and whether it is a landing batch's run before the landing.
+struct Identity {
+    run: String,
+    landing: bool,
+    cap: usize,
+}
+
+static IDENTITY: std::sync::OnceLock<Identity> = std::sync::OnceLock::new();
+
+fn own_run(pid: &str) -> String {
+    format!("pid:{pid}")
+}
+
+fn identity() -> &'static Identity {
+    IDENTITY.get_or_init(|| Identity {
+        run: own_run(&std::process::id().to_string()),
+        landing: false,
+        cap: usize::MAX,
+    })
+}
+
+/// Only the shared scratch pool uses the suite environment. Isolated slot tests
+/// use their own limits and default to a separate run per process.
+pub fn identify_from_env(cap: usize) {
+    use mason_daemon::testrun::{LANDING_ENV, RUN_ENV};
+    IDENTITY.get_or_init(|| Identity {
+        run: std::env::var(RUN_ENV)
+            .ok()
+            .filter(|r| !r.is_empty())
+            .map(|r| format!("run:{}", r.replace(['\t', '\n'], " ")))
+            .unwrap_or_else(|| own_run(&std::process::id().to_string())),
+        landing: std::env::var(LANDING_ENV).is_ok_and(|v| v == "1"),
+        cap,
+    });
+}
+
+/// The most a waiting landing run takes ahead of the others.
+fn half(limit: usize) -> usize {
+    (limit / 2).max(1)
+}
+
+/// What one process present says in its presence file.
+struct Record {
+    run: String,
+    landing: bool,
+    held: usize,
+    waiting: bool,
+    cap: usize,
+}
+
+impl Record {
+    fn encode(&self) -> String {
+        format!(
+            "{}\t{}\t{}\t{}\t{}\n",
+            self.run,
+            u8::from(self.landing),
+            self.held,
+            u8::from(self.waiting),
+            self.cap
+        )
+    }
+
+    fn decode(text: &str) -> Option<Record> {
+        let mut it = text.lines().next()?.split('\t');
+        Some(Record {
+            run: it.next().filter(|r| !r.is_empty())?.to_string(),
+            landing: it.next()? == "1",
+            held: it.next()?.parse().ok()?,
+            waiting: it.next()? == "1",
+            cap: it.next()?.parse().ok()?,
+        })
+    }
+}
+
+/// How one run stands among those present.
+struct Standing {
+    runs: usize,
+    /// Slots the run holds, over all its processes.
+    held: usize,
+    /// Another run that is a landing's waits and holds less than [`half`].
+    landing_waits: bool,
+}
+
+fn standing(records: &[Record], run: &str, limit: usize) -> Standing {
+    // Per run: total held, landing flag, priority target of waiting processes.
+    let mut runs: HashMap<&str, (usize, bool, usize)> = HashMap::new();
+    for r in records {
+        let e = runs.entry(&r.run).or_default();
+        e.0 += r.held;
+        e.1 |= r.landing;
+        if r.waiting {
+            e.2 = e.2.max(r.cap.min(half(limit)));
+        }
+    }
+    Standing {
+        runs: runs.len().max(1),
+        held: runs.get(run).map_or(0, |e| e.0),
+        landing_waits: runs
+            .iter()
+            .any(|(name, (held, landing, waiting))| *name != run && *landing && *held < *waiting),
+    }
+}
+
+/// Whether a run that now holds `own` of `limit` slots, one just let go, leaves it to the
+/// other runs for a moment: only if others are present and it already has an even
 /// split, rounded down.
 pub fn yields(own: usize, limit: usize, procs: usize) -> bool {
     procs > 1 && own >= limit / procs
@@ -81,7 +188,10 @@ impl Drop for Held {
         s.own = s.own.saturating_sub(1);
         s.released += 1;
         s.pass_until = None;
-        if yields(s.own, self.limit, s.procs_seen) {
+        publish(s);
+        let held = s.siblings_hold + s.own;
+        let landing_short = identity().landing && held < half(self.limit);
+        if !landing_short && yields(held, self.limit, s.runs_seen) {
             s.yield_until = Some(Instant::now() + YIELD);
         }
         s.wake_head();
@@ -141,8 +251,10 @@ struct DirState {
     /// Slots this process has let go, ever: a head that sees it move looks again at once.
     released: u64,
     yield_until: Option<Instant>,
-    /// Processes present at the last look.
-    procs_seen: usize,
+    /// Runs present at the last look.
+    runs_seen: usize,
+    /// Slots the other processes of this run held at the last look.
+    siblings_hold: usize,
     /// The looker's role, held by the head of the queue only.
     role: Option<Flock<File>>,
     /// A helper thread of this process is blocked waiting for the role.
@@ -157,6 +269,28 @@ impl DirState {
             cv.notify_one();
         }
     }
+}
+
+/// Write what this process holds and waits for into its presence file. Best effort: without it
+/// the others count this process as a run of its own holding nothing.
+fn publish(s: &DirState) {
+    use std::os::unix::fs::FileExt;
+    let Some(lock) = &s.presence else {
+        return;
+    };
+    let me = identity();
+    let text = Record {
+        run: me.run.clone(),
+        cap: me.cap,
+        landing: me.landing,
+        held: s.own,
+        waiting: !s.queue.is_empty(),
+    }
+    .encode();
+    let f: &File = lock;
+    // Written over and then cut, so a reader never finds the file empty.
+    let _ = f.write_all_at(text.as_bytes(), 0);
+    let _ = f.set_len(text.len() as u64);
 }
 
 static STATE: Mutex<Option<HashMap<PathBuf, DirState>>> = Mutex::new(None);
@@ -197,6 +331,7 @@ fn enter(dir: &Path) {
     s.users += 1;
     if s.presence.is_none() {
         s.presence = take_presence(dir);
+        publish(s);
     }
 }
 
@@ -239,10 +374,15 @@ fn take_presence(dir: &Path) -> Option<Flock<File>> {
 /// How many processes are present in `dir`, this one included when it is. A presence file
 /// nobody holds belongs to a process that has gone, and is removed.
 pub fn present(dir: &Path) -> usize {
+    census(dir).len()
+}
+
+/// What each process present in `dir` says of itself.
+fn census(dir: &Path) -> Vec<Record> {
+    let mut live = vec![];
     let Ok(entries) = std::fs::read_dir(procs_dir(dir)) else {
-        return 0;
+        return live;
     };
-    let mut live = 0;
     for e in entries.flatten() {
         let path = e.path();
         if path.extension().and_then(|x| x.to_str()) != Some("lock") {
@@ -254,7 +394,17 @@ pub fn present(dir: &Path) -> usize {
         // flock locks belong to the open file, so this process's own presence is busy to
         // the probe too.
         match Flock::lock(f, FlockArg::LockExclusiveNonblock) {
-            Err(_) => live += 1,
+            Err(_) => {
+                let text = std::fs::read_to_string(&path).unwrap_or_default();
+                let pid = path.file_stem().and_then(|x| x.to_str()).unwrap_or("?");
+                live.push(Record::decode(&text).unwrap_or_else(|| Record {
+                    run: own_run(pid),
+                    landing: false,
+                    held: 0,
+                    waiting: false,
+                    cap: usize::MAX,
+                }));
+            }
             Ok(stale) => {
                 let _ = std::fs::remove_file(&path);
                 drop(stale);
@@ -264,7 +414,7 @@ pub fn present(dir: &Path) -> usize {
     live
 }
 
-/// The most slots one process may hold out of `limit` while `procs` processes want them.
+/// The most slots one run may hold out of `limit` while `procs` runs want them.
 pub fn share(limit: usize, procs: usize) -> usize {
     limit.div_ceil(procs.max(1)).max(1)
 }
@@ -275,41 +425,72 @@ pub fn shared_dir() -> PathBuf {
     PathBuf::from("/tmp/mason-test-worlds")
 }
 
-/// Take a free slot of `limit` in `dir` without waiting, or `None` when all are held or
-/// this process already holds its share.
+/// Take a free slot of `limit` in `dir` without waiting, or `None` when all are held, this
+/// process's run already holds its share, or a landing run waits and this run holds one.
 pub fn try_take(dir: &Path, limit: usize) -> Option<Held> {
+    match look(dir, limit) {
+        Look::Got(h) => Some(h),
+        Look::Full | Look::NotOurs => None,
+    }
+}
+
+/// What one look at the lock files found.
+enum Look {
+    Got(Held),
+    Full,
+    /// This run may not take a slot now, free or not.
+    NotOurs,
+}
+
+fn look(dir: &Path, limit: usize) -> Look {
     LOOKS.with(|n| n.set(n.get() + 1));
     PROCESS_LOOKS.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
-    make_dir(dir).ok()?;
+    if make_dir(dir).is_err() {
+        return Look::Full;
+    }
+    // A nonblocking try (including a nested world) can race the queue's
+    // looker. Serialize the census through publication of the new count.
+    let Some(_admission) = open_lock(&dir.join("admission.lock"))
+        .and_then(|f| Flock::lock(f, FlockArg::LockExclusiveNonblock).ok())
+    else {
+        return Look::Full;
+    };
     enter(dir);
-    let procs = present(dir);
+    let me = identity();
+    let records = census(dir);
+    let at = standing(&records, &me.run, limit);
     let mut st = state();
     let s = entry(&mut st, dir);
-    s.procs_seen = procs;
-    let lock = if s.own < share(limit, procs) {
-        lock_free_slot(dir, limit)
-    } else {
-        None
-    };
-    match lock {
-        Some(lock) => {
-            record_holder(&lock);
-            s.own += 1;
-            let id = watch_new();
-            // The `enter` above stays counted for as long as the slot is held.
-            Some(Held {
-                dir: dir.to_path_buf(),
-                id,
-                limit,
-                lock: Some(lock),
-            })
-        }
-        None => {
-            drop(st);
-            leave(dir);
-            None
-        }
+    let held = at.held.max(s.own);
+    s.runs_seen = at.runs;
+    s.siblings_hold = held - s.own;
+    let mut cap = share(limit, at.runs);
+    if me.landing {
+        cap = cap.max(half(limit));
     }
+    // Leave room for a first slot each, where the machine can fit them.
+    cap = cap.min(limit.saturating_sub(at.runs - 1).max(1));
+    let waits_for_landing = at.landing_waits && held > 0 && (!me.landing || held >= half(limit));
+    let found = if held >= cap.min(me.cap) || waits_for_landing {
+        Look::NotOurs
+    } else if let Some(lock) = lock_free_slot(dir, limit) {
+        record_holder(&lock);
+        s.own += 1;
+        publish(s);
+        let id = watch_new();
+        // The `enter` above stays counted for as long as the slot is held.
+        return Look::Got(Held {
+            dir: dir.to_path_buf(),
+            id,
+            limit,
+            lock: Some(lock),
+        });
+    } else {
+        Look::Full
+    };
+    drop(st);
+    leave(dir);
+    found
 }
 
 fn lock_free_slot(dir: &Path, limit: usize) -> Option<Flock<File>> {
@@ -817,7 +998,12 @@ impl Turn {
     fn join(dir: &Path) -> Turn {
         let id = NEXT_ID.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
         let wake = Arc::new(Condvar::new());
-        entry(&mut state(), dir).queue.push_back((id, wake.clone()));
+        {
+            let mut st = state();
+            let s = entry(&mut st, dir);
+            s.queue.push_back((id, wake.clone()));
+            publish(s);
+        }
         Turn {
             dir: dir.to_path_buf(),
             id,
@@ -835,6 +1021,7 @@ impl Drop for Turn {
             s.role = None;
         }
         s.queue.retain(|(id, _)| *id != self.id);
+        publish(s);
         s.wake_head();
     }
 }
@@ -873,9 +1060,11 @@ pub fn take(dir: &Path, limit: usize, patience: Duration) -> Option<Held> {
         } else {
             let released = s.released;
             drop(st);
-            if let Some(h) = try_take(dir, limit) {
-                return Some(h);
-            }
+            let not_ours = match look(dir, limit) {
+                Look::Got(h) => return Some(h),
+                Look::Full => false,
+                Look::NotOurs => true,
+            };
             let now = Instant::now();
             st = state();
             if now >= end {
@@ -885,7 +1074,7 @@ pub fn take(dir: &Path, limit: usize, patience: Duration) -> Option<Held> {
             if s.released != released {
                 continue;
             }
-            let look = if s.own >= share(limit, s.procs_seen) {
+            let look = if not_ours {
                 s.role = None;
                 s.pass_until = Some(now + PASS);
                 PASS

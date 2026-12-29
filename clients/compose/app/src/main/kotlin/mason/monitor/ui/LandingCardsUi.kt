@@ -329,7 +329,7 @@ private fun CappedLabel(text: String, border: Color, modifier: Modifier) {
  * a one-line small label, so a wrapped label keeps it; the padding holds the text clear of the line and the arc.
  */
 @Composable
-private fun Modifier.borderedLabel(color: Color): Modifier {
+internal fun Modifier.borderedLabel(color: Color): Modifier {
     val scale = LocalTheme.current.scale
     return border(1.dp, color, RoundedCornerShape((8 * scale).dp))
         .padding(horizontal = (6 * scale).dp, vertical = (2 * scale).dp)

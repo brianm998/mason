@@ -13,6 +13,8 @@
 //! - **Resumptions.** Agents coming back from a check in a burst take their slots a few at a
 //!   time, those whose prompt cache is still warm first.
 //!
+//! The first two never block the only provider left ([`crate::proxy::pacing_lifted`]).
+//!
 //! The decisions are pure and take readings and clocks as arguments; the `Daemon` methods gather
 //! the facts.
 
@@ -31,7 +33,8 @@ pub const MIN_SPAN_SECS: u64 = 600;
 pub const MIN_RISE: f64 = 0.03;
 /// A reading older than this says nothing about the rate now.
 pub const FRESH_SECS: u64 = 900;
-/// A prompt cache lives about this long after its last use.
+/// How long a prompt cache is taken to live after its last use where the waiter's stream
+/// reported no lifetime.
 pub const CACHE_WARM_SECS: u64 = 300;
 /// Parked contexts, in tokens, past which nothing new is admitted: ten full 200k windows. With
 /// the default `park_extra` (half the limit) this bounds the bill of a burst of returns by
@@ -131,23 +134,42 @@ pub struct Waiter {
     pub task: u64,
     /// Epoch ms it was parked.
     pub parked_at: u64,
+    /// The cache lifetime its stream reported, in seconds.
+    pub ttl_s: Option<u64>,
+}
+
+impl Waiter {
+    /// Epoch ms its prompt cache lapses.
+    fn lapses_at(&self) -> u64 {
+        let ttl = self.ttl_s.filter(|t| *t > 0).unwrap_or(CACHE_WARM_SECS);
+        self.parked_at.saturating_add(ttl.saturating_mul(1000))
+    }
 }
 
 /// Which of the waiting agents may go now, by ticket. `recent` is how many were let go in the last
 /// interval. While the waiting and the recent together fit one batch, everyone goes; in a burst
-/// only what is left of the batch does, warm caches first, then the longest parked.
+/// only what is left of the batch does: warm caches first, the one closest to lapsing ahead,
+/// then the cold ones, the longest parked ahead.
 pub fn release(waiting: &[Waiter], recent: usize, batch: usize, now_ms: u64) -> Vec<u64> {
     if waiting.len() + recent <= batch {
         return waiting.iter().map(|w| w.ticket).collect();
     }
     let mut order: Vec<&Waiter> = waiting.iter().collect();
-    let warm = |w: &Waiter| now_ms.saturating_sub(w.parked_at) < CACHE_WARM_SECS * 1000;
-    order.sort_by_key(|w| (!warm(w), w.parked_at, w.task, w.ticket));
+    order.sort_by_key(|w| {
+        let warm = now_ms < w.lapses_at();
+        let since = if warm { w.lapses_at() } else { w.parked_at };
+        (!warm, since, w.task, w.ticket)
+    });
     order
         .into_iter()
         .take(batch.saturating_sub(recent))
         .map(|w| w.ticket)
         .collect()
+}
+
+/// The words for a climbing window on an account that is used all the same.
+fn lifted_pace_text(fact: &str) -> String {
+    format!("Climbing fast ({fact}); {}", crate::proxy::LIFTED_NOTE)
 }
 
 /// The gate's state: who waits, who was let go and has not yet noticed, and when the last ones
@@ -163,13 +185,14 @@ pub struct ResumeGate {
 
 impl ResumeGate {
     /// Join the queue of agents waiting to resume. The ticket is this waiter's own.
-    pub fn join(&mut self, task: u64, parked_at: u64) -> u64 {
+    pub fn join(&mut self, task: u64, parked_at: u64, ttl_s: Option<u64>) -> u64 {
         self.last_ticket += 1;
         let ticket = self.last_ticket;
         self.waiting.push(Waiter {
             ticket,
             task,
             parked_at,
+            ttl_s,
         });
         ticket
     }
@@ -241,16 +264,20 @@ impl Daemon {
 
     /// Why the account admits nothing new: a window that will run out before it resets.
     pub fn pace_hold(&self, account: &str, now: u64) -> Option<String> {
+        self.pace_fact(account, now).map(|fact| {
+            format!(
+                "Held: usage window will not last ({fact}); new tasks start when the pace allows"
+            )
+        })
+    }
+
+    /// The window that will run out before it resets, as text.
+    fn pace_fact(&self, account: &str, now: u64) -> Option<String> {
         self.paces(account, now)
             .into_iter()
             .filter(|(_, p)| p.runs_out())
             .min_by_key(|(_, p)| p.exhaust_at.unwrap_or(0))
-            .map(|(label, p)| {
-                format!(
-                    "Held: usage window will not last ({}); new tasks start when the pace allows",
-                    p.text(&label, now)
-                )
-            })
+            .map(|(label, p)| p.text(&label, now))
     }
 
     /// Agents of the account parked on checks and the tokens of their contexts (the last
@@ -290,6 +317,12 @@ impl Daemon {
 
     /// Why the account admits nothing new for the context waiting on checks.
     pub fn context_hold(&self, w: &World, account: &str) -> Option<String> {
+        self.context_fact(w, account)
+            .map(|fact| format!("Held: {fact}; new tasks start as they come back"))
+    }
+
+    /// The parked context past the account's cap, as text.
+    fn context_fact(&self, w: &World, account: &str) -> Option<String> {
         let cap = self.park_context_cap(account);
         if cap == 0 {
             return None;
@@ -297,11 +330,44 @@ impl Daemon {
         let (n, tokens) = self.parked_context(w, account);
         context_hold(tokens, cap).then(|| {
             format!(
-                "Held: {n} agents wait on checks with {} tokens of context (cap {}); new tasks start as they come back",
+                "{n} agents wait on checks with {} tokens of context (cap {})",
                 mason_core::usage_text::count(tokens),
                 mason_core::usage_text::count(cap)
             )
         })
+    }
+
+    /// Is pacing lifted on the account for any project ([`crate::proxy::pacing_lifted`]): is
+    /// it used though paced, because the others are out?
+    pub fn pace_lifted(&self, account: &str) -> bool {
+        let Some(a) = self.accounts.iter().find(|a| a.name == account) else {
+            return false;
+        };
+        let states = self.hold_states();
+        self.projects().into_iter().any(|(pid, _)| {
+            let req = self.project_request(pid, None);
+            crate::proxy::pacing_lifted(&self.accounts, &states, &req, a)
+        })
+    }
+
+    /// What is said of the account's usage pace: held, or used all the same.
+    pub fn pace_words(&self, account: &str, now: u64) -> Option<String> {
+        let fact = self.pace_fact(account, now)?;
+        if self.pace_lifted(account) {
+            Some(lifted_pace_text(&fact))
+        } else {
+            self.pace_hold(account, now)
+        }
+    }
+
+    /// What is said of the account's parked context: held, or used all the same.
+    fn context_words(&self, w: &World, account: &str) -> Option<String> {
+        let fact = self.context_fact(w, account)?;
+        if self.pace_lifted(account) {
+            Some(format!("{fact}; {}", crate::proxy::LIFTED_NOTE))
+        } else {
+            self.context_hold(w, account)
+        }
     }
 
     /// Why a queued task is held by pacing, if it is. An urgent task is exempt from the usage
@@ -314,11 +380,11 @@ impl Daemon {
         let exempt = t.priority == Priority::Urgent
             && !self.project(t.project).is_some_and(|p| p.pace_urgent);
         if !exempt {
-            if let Some(why) = self.pace_hold(account, now) {
+            if let Some(why) = self.pace_words(account, now) {
                 return Some(why);
             }
         }
-        self.context_hold(w, account)
+        self.context_words(w, account)
     }
 
     /// One line for `mason usage`: rate, projection, live and parked contexts, and why
@@ -334,10 +400,15 @@ impl Daemon {
             out += &format!("; {}", p.text(&label, now));
         }
         if let Some(why) = self
-            .pace_hold(account, now)
-            .or_else(|| self.context_hold(w, account))
+            .pace_words(account, now)
+            .or_else(|| self.context_words(w, account))
         {
-            out += &format!("; admission {}", why.to_lowercase());
+            let head = if self.pace_lifted(account) {
+                "admission open"
+            } else {
+                "admission"
+            };
+            out += &format!("; {head} {}", why.to_lowercase());
         }
         out
     }
@@ -352,11 +423,17 @@ impl Daemon {
             .unwrap_or_else(|e| e.into_inner())
             .remove(&task)
             .unwrap_or_else(now_ms);
+        // What the run's stream said its cache lives; none known is the short kind.
+        let ttl_s = self
+            .world()
+            .ok()
+            .and_then(|w| w.open_run(task))
+            .and_then(|run| crate::longwait::facts(run.0).ttl_s());
         let ticket = self
             .resume_gate
             .lock()
             .unwrap_or_else(|e| e.into_inner())
-            .join(task.0, since);
+            .join(task.0, since, ttl_s);
         loop {
             let go = self
                 .resume_gate
@@ -473,6 +550,7 @@ mod tests {
             ticket: task,
             task,
             parked_at: now - age_s * 1000,
+            ttl_s: None,
         }
     }
 
@@ -489,7 +567,7 @@ mod tests {
         let mut gate = ResumeGate::default();
         // Joined in task order, so each ticket is its task's number.
         for (t, age) in [(1, 3000), (2, 2000), (3, 100), (4, 4000), (5, 10)] {
-            assert_eq!(gate.join(t, now - age * 1000), t);
+            assert_eq!(gate.join(t, now - age * 1000, None), t);
         }
         let batch = 3;
         let interval = 30_000;
@@ -502,12 +580,32 @@ mod tests {
         // The next interval lets the rest go.
         assert!(gate.poll(1, now + interval, batch, interval));
         assert!(gate.poll(2, now + interval, batch, interval));
+
+        // With the lifetimes the streams reported: an hour keeps 1, 2 and 4 warm; 3, with
+        // none, is cold at ten minutes. Of the warm, the nearest to lapsing goes first.
+        let now = 10_000_000_000;
+        let mut gate = ResumeGate::default();
+        for (t, age, ttl) in [
+            (1, 1000, Some(3600)),
+            (2, 3000, Some(3600)),
+            (3, 600, None),
+            (4, 3500, Some(3600)),
+            (5, 100, None),
+        ] {
+            assert_eq!(gate.join(t, now - age * 1000, ttl), t);
+        }
+        // 4 lapses in 100 s, 5 in 200 s, 2 in 600 s, 1 in 2600 s; 3 is cold.
+        for t in [4, 5, 2] {
+            assert!(gate.poll(t, now, batch, interval), "{t}");
+        }
+        assert!(!gate.poll(1, now, batch, interval));
+        assert!(!gate.poll(3, now, batch, interval));
     }
 
     #[test]
     fn leaving_forgets_the_waiter() {
         let mut gate = ResumeGate::default();
-        let ticket = gate.join(1, 0);
+        let ticket = gate.join(1, 0, None);
         gate.leave(ticket);
         assert!(gate.waiting.is_empty());
     }
@@ -515,7 +613,7 @@ mod tests {
     #[test]
     fn two_waiters_of_one_task_are_both_let_go() {
         let mut gate = ResumeGate::default();
-        let (a, b) = (gate.join(7, 0), gate.join(7, 0));
+        let (a, b) = (gate.join(7, 0, None), gate.join(7, 0, None));
         assert_ne!(a, b);
         assert!(gate.poll(a, 0, 3, 30_000));
         assert!(gate.poll(b, 0, 3, 30_000));
@@ -524,7 +622,7 @@ mod tests {
     #[test]
     fn a_waiter_whose_wait_is_over_leaves_the_gate() {
         let mut gate = ResumeGate::default();
-        let (a, b) = (gate.join(7, 0), gate.join(7, 0));
+        let (a, b) = (gate.join(7, 0, None), gate.join(7, 0, None));
         gate.leave(a);
         assert_eq!(gate.waiting.len(), 1, "the other waiter of the task stays");
         assert!(gate.poll(b, 0, 3, 30_000));

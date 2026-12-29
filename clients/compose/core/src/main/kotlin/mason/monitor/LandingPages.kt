@@ -5,10 +5,16 @@ import mason.v1.BatchDetail
 import mason.v1.BatchHistory
 import mason.v1.BatchHistoryLine
 import mason.v1.BatchLine
+import mason.v1.BatchSuiteProgress
 import mason.v1.CommandResult
 import mason.v1.DebtLine
 import mason.v1.DebtList
+import mason.v1.FixLive
+import mason.v1.FixResult
+import mason.v1.ResolverRunDetail
+import mason.v1.RungDetail
 import mason.v1.SplitNode
+import mason.v1.TaskLanding
 import java.net.URLEncoder
 
 /** One thing the Landing detail pages are about, read from a [Page.Section] name. */
@@ -64,17 +70,203 @@ object LandingPages {
 
     /** What the batch waits for and how long; null when it waits for nothing. */
     fun waitText(d: BatchDetail): String? =
-        d.waiting_on.takeIf { it.isNotEmpty() }?.let { "Waiting for $it for ${Format.duration(d.waiting_ms)}" }
+        d.waiting_on.takeIf { it.isNotEmpty() }?.let { "Waiting for $it for ${cardDuration(d.waiting_ms)}" }
 
-    fun memberText(task: Long, title: String, standing: String): String =
-        "#$task ${title.ifEmpty { "(no title)" }}${if (standing.isNotEmpty()) " — $standing" else ""}"
+    /** "17 min", "45 s": the batch page's times, as the Swift page writes them. */
+    fun cardDuration(ms: Long): String = if (ms >= 60_000) "${ms / 60_000} min" else "${ms / 1000} s"
 
-    /** The tasks of a batch with titles and standing from the detail; the batch's own list when the detail has none. */
-    fun members(d: BatchDetail): List<String> =
-        if (d.members.isNotEmpty()) d.members.map { memberText(it.task, it.title, it.standing) }
-        else d.batch?.members.orEmpty().map { memberText(it.task, "", it.standing) }
+    /** The line in place of the step strip for a batch without steps (an older daemon). */
+    fun timingText(b: BatchLine): String {
+        val t = "In this phase ${cardDuration(b.phase_ms)}"
+        return if (b.typical_ms > 0) "$t (usually ~${maxOf(1L, b.typical_ms / 60_000)} min)" else t
+    }
 
-    class SplitRow(val depth: Int, val node: SplitNode, val text: String)
+    // ---- batch page layout (#4281, #4285) ----
+
+    /** The page's sections, in the order they are read. */
+    enum class BatchSection { Header, Steps, Happening, Tasks, RedTests, Repairs, StepTimes, SuiteRuns, Split, Why, Links }
+
+    /** The sections that have something to say, in order. */
+    fun batchSections(d: BatchDetail): List<BatchSection> {
+        val b = d.batch ?: BatchLine()
+        return BatchSection.entries.filter { s ->
+            when (s) {
+                BatchSection.Header -> true
+                BatchSection.Steps -> b.running
+                BatchSection.Happening -> b.running && (b.suites.isNotEmpty() || happeningLines(d).isNotEmpty())
+                BatchSection.Tasks -> d.members.isNotEmpty() || b.tasks.isNotEmpty()
+                BatchSection.RedTests -> d.red_tests.isNotEmpty()
+                BatchSection.Repairs -> d.fix_live != null || d.fix_results.isNotEmpty() || d.rungs.isNotEmpty()
+                BatchSection.StepTimes -> d.steps.isNotEmpty()
+                BatchSection.SuiteRuns -> d.suite_runs.isNotEmpty()
+                BatchSection.Split -> d.splits.isNotEmpty()
+                BatchSection.Why -> !whyBadges(b).isEmpty || ConflictPlan.batchLines(b).isNotEmpty() || d.resolver_runs.isNotEmpty()
+                BatchSection.Links -> b.ci?.workflows?.isNotEmpty() == true || githubLinks(d).isNotEmpty() ||
+                    noteText(d).isNotEmpty() || d.base_tip.isNotEmpty() || d.head.isNotEmpty()
+            }
+        }
+    }
+
+    /** The narrowest page, in dp, that puts two columns side by side. */
+    const val BATCH_PAGE_WIDE_DP = 800.0
+
+    /** Never on a phone ([compact]). */
+    fun isWideBatchPage(width: Double, compact: Boolean = false) = !compact && width >= BATCH_PAGE_WIDE_DP
+
+    /** One column has everything in [left] and an empty [right]. */
+    data class BatchColumns(val left: List<BatchSection>, val right: List<BatchSection>)
+
+    /**
+     * The columns under the header and steps: what is going on beside the record. One column when
+     * narrow or when either side has nothing.
+     */
+    fun batchColumns(sections: List<BatchSection>, wide: Boolean): BatchColumns {
+        val left = sections.filter { it >= BatchSection.Happening && it <= BatchSection.Repairs }
+        val right = sections.filter { it >= BatchSection.StepTimes }
+        return if (wide && left.isNotEmpty() && right.isNotEmpty()) BatchColumns(left, right) else BatchColumns(left + right, emptyList())
+    }
+
+    data class BatchHeader(
+        val title: String,
+        /** The daemon's card line; an older daemon's state in words. */
+        val text: String,
+        /** 0..1; null draws no bar. */
+        val progress: Double?,
+        val eta: String,
+        /** "stuck: …" / "warn: …", empty when the batch is neither. */
+        val reason: String,
+    )
+
+    fun batchHeader(d: BatchDetail): BatchHeader {
+        val b = d.batch ?: BatchLine()
+        val older = b.card_text.isEmpty()
+        val text = if (older) b.state_text.ifEmpty { b.phase } else b.card_text
+        val progress = b.card_progress?.takeIf { !older && it.isFinite() }?.coerceIn(0.0, 1.0)
+        val warned = (b.severity == "stuck" || b.severity == "warn") && b.severity_reason.isNotEmpty()
+        val title = listOf("Batch #${b.id}", b.project, LandingCards.batchSizeText(b, d.members.size))
+            .filter { it.isNotEmpty() }.joinToString(" · ")
+        return BatchHeader(title, text, progress, b.eta_text, if (warned) "${b.severity}: ${b.severity_reason}" else "")
+    }
+
+    /** The lines of "Happening now" under the suites in flight: the wait, the round and the silence. */
+    fun happeningLines(d: BatchDetail): List<String> {
+        val b = d.batch ?: BatchLine()
+        return buildList {
+            waitText(d)?.let { add(it) }
+            if (b.verify_round > 0) add(if (b.round_limit > 0) "Round ${b.verify_round} of at most ${b.round_limit}" else "Round ${b.verify_round}")
+            if (b.last_progress_ms > 0) add("Nothing reported for ${cardDuration(b.last_progress_ms)}")
+        }
+    }
+
+    /** "cargo-workspace on GitHub · step 4 of 7 (cargo test) · 1212 of ~3635 tests". */
+    fun suiteText(s: BatchSuiteProgress): String = buildList {
+        add("${s.name} on ${s.place}")
+        if (s.activity.isNotEmpty()) add(s.activity)
+        if (s.done > 0) add(if (s.total == 0L) "${s.done} tests" else "${s.done} of ${if (s.total_expected) "~" else ""}${s.total} tests")
+    }.joinToString(" · ")
+
+    // ---- batch page tasks ----
+
+    /** [label] is empty before a split; [kind] is "landed", "parked", "held", "verifying", "pushing" or empty. */
+    data class BatchTaskGroup(val label: String, val kind: String, val items: List<TaskLanding>)
+
+    /**
+     * The batch's tasks as Landing page cards, grouped once the batch has split. [landing] are the
+     * project's items in the landing view; a task that is not in this batch there (a finished batch)
+     * gets an item of its number, title and standing.
+     */
+    fun batchTasks(d: BatchDetail, landing: List<TaskLanding>): List<BatchTaskGroup> {
+        val b = d.batch ?: BatchLine()
+        val all = b.tasks.ifEmpty { d.members.map { it.task } }
+        fun item(task: Long): TaskLanding {
+            val member = d.members.firstOrNull { it.task == task }
+            val standing = member?.standing ?: b.members.firstOrNull { it.task == task }?.standing.orEmpty()
+            val live = if (b.running) landing.firstOrNull { it.task == task && it.batch == b.id && it.status == "in_batch" } else null
+            if (live != null) return if (standing.isNotEmpty()) live.copy(standing = standing) else live
+            return TaskLanding(
+                task = task, key = "#$task", project = b.project, title = member?.title.orEmpty(), batch = b.id,
+                standing = standing, status = if (b.running) "in_batch" else "finished",
+            )
+        }
+        val split = LandingCards.split(b)
+        if (split.isEmpty()) return if (all.isEmpty()) emptyList() else listOf(BatchTaskGroup("", "", all.map(::item)))
+        return split.map { s ->
+            val kind = when (s.label) {
+                "Landed" -> "landed"
+                "Parked" -> "parked"
+                "Sent back" -> "held"
+                "Pushing" -> "pushing"
+                else -> "verifying"
+            }
+            val over = !b.running && (kind == "verifying" || kind == "pushing")
+            val label = when {
+                over -> "Not landed"
+                kind == "verifying" -> "Still ${s.label.replaceFirstChar { it.lowercase() }}"
+                else -> s.label
+            }
+            BatchTaskGroup(label, kind, s.tasks.map(::item))
+        }
+    }
+
+    // ---- batch page repairs, conflicts and links ----
+
+    /** The repair running now: what, for how long, how many turns, and what it is doing. */
+    fun liveRepairLines(f: FixLive): List<String> {
+        val kind = f.kind.ifEmpty { "repair session" }.replaceFirstChar { it.uppercase() }
+        var head = "$kind running for ${cardDuration(f.elapsed_ms)}"
+        if (f.turns > 0) head += ", ${f.turns} turn${if (f.turns == 1) "" else "s"}"
+        return listOfNotNull(head, f.last_tool.takeIf { it.isNotEmpty() }?.let { "Now $it" })
+    }
+
+    /** A finished repair: round, attempt and outcome, the files it changed, its summary. */
+    fun repairLines(r: FixResult): List<String> = listOfNotNull(
+        "Repair, round ${r.round}, attempt ${r.attempt}: ${r.outcome.ifEmpty { "no outcome" }}",
+        if (r.files.isEmpty()) null else "Files: ${r.files.joinToString(", ")}",
+        r.summary.ifEmpty { null },
+    )
+
+    /** "Round 1, bisect (#1 #2): red". */
+    fun rungText(r: RungDetail): String {
+        val name = when (r.name) {
+            "rerun-failed" -> "rerun of the failed tests"
+            "fix-base" -> "check of the base"
+            "fix-forward" -> "repair"
+            else -> r.name
+        }
+        val members = if (r.members.isEmpty()) "" else " (" + r.members.joinToString(" ") { "#$it" } + ")"
+        val verdict = when (r.verdict) { "" -> "no verdict yet"; "warn" -> "warning"; else -> r.verdict }
+        return "Round ${r.round}, $name$members: $verdict"
+    }
+
+    /** "Conflict resolver on #12: resolved, a.rs, b.rs, 3 min". */
+    fun resolverText(r: ResolverRunDetail): String {
+        val parts = listOf(r.outcome.ifEmpty { "no outcome" }) + r.files + cardDuration(r.ms)
+        return "Conflict resolver on #${r.task}: " + parts.joinToString(", ") + if (r.parallel) " (in parallel)" else ""
+    }
+
+    /** "Why these tasks": priority and client-only chips, the daemon's rank words, one line per reason. */
+    data class WhyBadges(val chips: List<String>, val rankText: String, val lines: List<String>) {
+        val isEmpty get() = chips.isEmpty() && rankText.isEmpty() && lines.isEmpty()
+    }
+
+    fun whyBadges(b: BatchLine) = WhyBadges(
+        listOfNotNull(b.priority.ifEmpty { null }, if (b.lane == "clients") "client-only" else null),
+        b.rank_text,
+        b.kept_apart.map { it.text }.filter { it.isNotEmpty() }.map { "keeps out: $it" } +
+            listOfNotNull(b.waits_on?.text?.takeIf { it.isNotEmpty() }?.let { "waits on: $it" }),
+    )
+
+    /** The live GitHub links the detail lists, else the batch line's; the pull request once. */
+    fun githubLinks(d: BatchDetail): List<GithubLink> {
+        val b = d.batch ?: BatchLine()
+        val out = GithubLinks.all(d.github_links).ifEmpty { GithubLinks.batch(b) }
+        val pr = GithubLinks.pullRequest(b)
+        return if (pr != null && out.none { it.url == pr.url }) out + pr else out
+    }
+
+    fun noteText(d: BatchDetail): String = d.note.ifEmpty { d.batch?.note.orEmpty() }
+
+    class SplitRow(val index: Int, val depth: Int, val node: SplitNode, val text: String)
 
     /**
      * The split search as an indented tree, children under their parent in the order the daemon
@@ -96,17 +288,18 @@ object LandingPages {
         val children = (0 until n).groupBy { parentOf[it] }
         val out = mutableListOf<SplitRow>()
         fun walk(i: Int, depth: Int) {
-            out += SplitRow(depth, splits[i], splitText(splits[i]))
+            out += SplitRow(i, depth, splits[i], splitText(splits[i], half = depth > 0))
             children[i].orEmpty().forEach { walk(it, depth + 1) }
         }
         children[-1].orEmpty().forEach { walk(it, 0) }
         return out
     }
 
-    fun splitText(s: SplitNode): String {
+    /** "Round 1: #1 #2 #3 #4, red: lint failed" / "Round 2 (half): #1 #2, green". */
+    fun splitText(s: SplitNode, half: Boolean): String {
         val tasks = s.tasks.joinToString(" ") { "#$it" }
         val result = if (s.red) "red" else "green"
-        return "Round ${s.round}: $tasks — $result" + if (s.why.isNotEmpty()) " (${s.why})" else ""
+        return "Round ${s.round}${if (half) " (half)" else ""}: $tasks, $result" + if (s.why.isNotEmpty()) ": ${s.why}" else ""
     }
 
     // ---- history ----

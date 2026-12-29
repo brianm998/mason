@@ -259,6 +259,12 @@ fn reads_of_a_sidebar(queued: usize) -> u64 {
     for i in 0..queued {
         file_now(&d, &format!("queued {i}"));
     }
+    // The daemon's own thread turns the admitted task from running to waiting on the pause, and
+    // a running row reads other store rows than a waiting one: measure only once it has.
+    wait_for("the admitted task to wait on the pause", 60, || {
+        let w = d.world().unwrap();
+        matches!(w.tasks[&running].activity, Activity::Waiting(_)) && w.waits.contains_key(&running)
+    });
     let w = d.world().unwrap();
     assert!(
         d.in_flight_hold(&w, pid).is_some(),
@@ -275,4 +281,9 @@ fn reads_of_a_sidebar(queued: usize) -> u64 {
 #[test]
 fn store_reads_do_not_grow_with_the_number_of_rows() {
     assert_eq!(reads_of_a_sidebar(5), reads_of_a_sidebar(50));
+}
+
+#[test]
+fn reads_are_stable_at_one_size() {
+    assert_eq!(reads_of_a_sidebar(5), reads_of_a_sidebar(5));
 }

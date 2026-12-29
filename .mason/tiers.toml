@@ -54,6 +54,7 @@ paths = [
   "scripts/*-suite.sh",
   "scripts/*.py",
   "scripts/run-*exit-scripts.sh",
+  "scripts/ios-nightly.sh",
   "scripts/select-exit-scripts.sh",
   "scripts/cargo-only.sh",
   "docs/exit-scripts/cargo-manifest*.txt",

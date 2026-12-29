@@ -26,6 +26,9 @@ pub(super) fn routes() -> Router<Arc<Daemon>> {
         )
         .route("/batches/{id}/abandon", post(abandon_batch))
         .route("/landing", get(landing_status))
+        .route("/push", post(push_start))
+        .route("/push/target", post(push_target))
+        .route("/push/{id}", get(push_status))
         .route("/debts", get(debts_list))
         .route("/debts/{id}/waive", post(debt_waive))
         .route("/batches", get(batch_history))
@@ -34,6 +37,71 @@ pub(super) fn routes() -> Router<Arc<Daemon>> {
         .route("/quarantine", get(quarantine_list).post(quarantine_add))
         .route("/quarantine/remove", post(quarantine_remove))
         .route("/quarantine/rerun", post(quarantine_rerun))
+}
+
+/// `POST /push` (#4316): check a worktree's commits and push them to the base. Only the owner's
+/// own process may: a step's agent never pushes.
+async fn push_start(
+    Shared(d): Shared<Arc<Daemon>>,
+    crate::principal::Caller(who): crate::principal::Caller,
+    headers: axum::http::HeaderMap,
+    Json(b): Json<Value>,
+) -> Res {
+    crate::principal::require_local(&who, "push to the base")
+        .map_err(|crate::principal::Refusal(c, m)| fail(c, m))?;
+    let req = crate::push::Request {
+        cwd: b["cwd"].as_str().unwrap_or_default().into(),
+        head: b["head"].as_str().unwrap_or_default().to_string(),
+        override_reason: b["override"].as_str().map(str::to_string),
+        who: who_of(&headers),
+    };
+    let id = d
+        .clone()
+        .pool
+        .run(move || {
+            let pid = crate::push::project_for(&d, b["project"].as_str(), &req.cwd)
+                .map_err(|e| fail(StatusCode::BAD_REQUEST, e))?;
+            if req.head.is_empty() || req.head.starts_with('-') {
+                return Err(fail(StatusCode::BAD_REQUEST, "give the commit to push"));
+            }
+            crate::push::start(&d, pid, req).map_err(|e| fail(StatusCode::SERVICE_UNAVAILABLE, e))
+        })
+        .await
+        .map_err(pool_err)??;
+    Ok(Json(json!({"id": id})))
+}
+
+async fn push_status(Shared(d): Shared<Arc<Daemon>>, Path(id): Path<u64>) -> Res {
+    let Some((lines, report)) = d.pushes.status(id) else {
+        return Err(fail(
+            StatusCode::NOT_FOUND,
+            "no such push: the daemon restarted, so it did not finish",
+        ));
+    };
+    Ok(Json(
+        json!({"lines": lines, "report": report.map(|r| r.json())}),
+    ))
+}
+
+/// The project a `mason push --install-hook` in `cwd` is for.
+async fn push_target(Shared(d): Shared<Arc<Daemon>>, Json(b): Json<Value>) -> Res {
+    let v = d
+        .clone()
+        .pool
+        .run(move || {
+            let cwd = std::path::PathBuf::from(b["cwd"].as_str().unwrap_or_default());
+            let pid = crate::push::project_for(&d, b["project"].as_str(), &cwd)
+                .map_err(|e| fail(StatusCode::BAD_REQUEST, e))?;
+            let p = d
+                .project(pid)
+                .ok_or_else(|| fail(StatusCode::NOT_FOUND, "no such project"))?;
+            Ok::<_, (StatusCode, Json<Value>)>(
+                json!({"project": p.id, "path": p.path, "base": p.base}),
+            )
+        })
+        .await
+        .map_err(pool_err)??;
+    Ok(Json(v))
 }
 
 pub(super) fn debt_json(d: &Daemon, x: &mason_store::DebtRow) -> Value {
@@ -109,6 +177,9 @@ async fn landing_status(Shared(d): Shared<Arc<Daemon>>) -> Res {
                         "collecting_for": d2.landing().collecting(*pid),
                         "update_hold": d2.landing().holds_batch_work(*pid),
                         "express": crate::testing_pause::express_text(&d2, *pid),
+                        "unproven": crate::landing::load_config(&d2, *pid)
+                            .ok()
+                            .and_then(|c| crate::landing::unproven_note(&d2, *pid, &c)),
                     })
                 })
                 .collect();

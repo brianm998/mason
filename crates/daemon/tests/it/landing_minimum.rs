@@ -92,7 +92,8 @@ fn a_skipped_batch_runs_the_tests_its_tasks_changed() {
     assert!(ran.contains(&"added_one".to_string()), "{ran:?}");
     assert!(!ran.contains(&"untouched".to_string()), "{ran:?}");
     assert_eq!(count(&p.log, "regression"), 1, "{:?}", lines(&p.log));
-    // What the owner skipped stays skipped.
+    // Entry runs alpha separately. The batch still respects the skip.
+    assert_eq!(count(&p.log, "entry-alpha"), 1, "{:?}", lines(&p.log));
     assert_eq!(count(&p.log, "alpha"), 0, "{:?}", lines(&p.log));
 }
 
@@ -123,6 +124,13 @@ fn a_red_own_test_sends_back_only_its_task() {
     let bad = mk("bad", "x/bad.rs", "#[test]\nfn adds_bad() {}\n");
     wait_for("the failing one to go back", 180, || {
         w.sent_back(bad).is_some()
+    });
+    // The red task never filled the second place. Close the window for the green one.
+    let pid = w.d.project_id_by_name("scratch").unwrap();
+    wait_for("the green task to be ready", 180, || {
+        w.landed(good)
+            || w.d.landing().in_batch(good)
+            || mason_daemon::landing::close_window(&w.d, pid, "brian").is_ok()
     });
     wait_for("the other to land", 180, || w.landed(good));
     let why = w.sent_back(bad).unwrap();
@@ -245,6 +253,13 @@ fn two_tasks_editing_one_test_file_answer_only_for_their_own_tests() {
     );
     wait_for("the failing one to go back", 180, || {
         w.sent_back(bad).is_some()
+    });
+    // The red task never filled the second place. Close the window for the green one.
+    let pid = w.d.project_id_by_name("scratch").unwrap();
+    wait_for("the green task to be ready", 180, || {
+        w.landed(good)
+            || w.d.landing().in_batch(good)
+            || mason_daemon::landing::close_window(&w.d, pid, "brian").is_ok()
     });
     wait_for("the other to land", 180, || w.landed(good));
     assert!(w.sent_back(good).is_none(), "{:?}", w.sent_back(good));

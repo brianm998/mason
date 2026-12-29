@@ -41,6 +41,13 @@ fn a_skipped_task_whose_new_test_fails_is_parked_and_the_others_land() {
     wait_for("the failing one to go back", 180, || {
         w.sent_back(bad).is_some()
     });
+    // The red task never filled the second place. Close the window for the green one.
+    let pid = w.d.project_id_by_name("scratch").unwrap();
+    wait_for("the green task to be ready", 180, || {
+        w.landed(good)
+            || w.d.landing().in_batch(good)
+            || mason_daemon::landing::close_window(&w.d, pid, "brian").is_ok()
+    });
     wait_for("the other to land", 180, || w.landed(good));
     assert!(w.on_main("x/good.rs"));
     assert!(!w.on_main("x/bad.rs"));
