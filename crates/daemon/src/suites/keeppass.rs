@@ -110,7 +110,7 @@ impl Note {
 /// read by `suite`'s parser. Only whole lines count. Where the output times its results
 /// (`... ok <0.2s>`), an untimed `ok` line is no pass: with one test thread libtest prints the
 /// name first, and anything that prints `ok` while the test runs would finish the line.
-pub(super) fn passes_in(suite: &Suite, known: &[String], text: &str) -> (Vec<String>, Vec<String>) {
+pub(crate) fn passes_in(suite: &Suite, known: &[String], text: &str) -> (Vec<String>, Vec<String>) {
     let text = &text[..text.rfind('\n').map_or(0, |i| i + 1)];
     let Ok(results) = parse(suite.parser, text, suite) else {
         return (vec![], vec![]);
@@ -317,6 +317,23 @@ fn record(
     if !passes.is_empty() {
         let _ = store.put_test_greens(project, family, tree, kind, passes, task, now_ms());
     }
+}
+
+/// Record `passes` of `suite` on `tree` as `task`'s own, as a testing step's run of its would:
+/// a batch then finds them ([`earlier_passes`]). For the entry check (#4454).
+pub(crate) fn record_passes(
+    d: &Daemon,
+    project: &str,
+    def: &Definition,
+    suite: &Suite,
+    task: u64,
+    tree: &str,
+    passes: &[String],
+) {
+    let family = family_hash(def, suite);
+    let kind = LOCAL_STEP_KIND;
+    record(&d.store, project, &family, tree, kind, task, passes, &[]);
+    note_tree(&d.cfg.task_dir(task), tree, &[]);
 }
 
 /// Note in the task's directory that a testing step's run recorded passes on `tree`, and what

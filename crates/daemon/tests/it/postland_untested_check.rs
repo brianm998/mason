@@ -30,7 +30,9 @@ t ok "$n"
 if [ "$n" = alpha ]; then
   if has owed.rs; then t ok owed::owed_one; fi
   if has other.rs; then t ok other::other_one; fi
-  if has red.tests; then t "not ok" tests::broke_new; t "not ok" tests::broke_old; fi
+  # Model a regression that first appears on the landed tip. The old red
+  # still runs on every checkout, including both sides of the base check.
+  if has red.tests && [ "${PWD##*/}" = scratch-untested ]; then t "not ok" tests::broke_new; t "not ok" tests::broke_old; fi
   if has old.red; then t "not ok" tests::always_red; fi
 fi
 echo "1..$i"

@@ -294,6 +294,32 @@ pub struct PauseRow {
     pub expires_at: u64,
 }
 
+fn landing_pause_ended_key(project: &str) -> String {
+    format!("landing-pause-ended:{project}")
+}
+
+/// Keep when lifted pauses that held landing ended: their rows are gone.
+fn note_landing_pause_end(
+    c: &rusqlite::Connection,
+    lifted: &[PauseRow],
+    now_ms: u64,
+) -> rusqlite::Result<()> {
+    for r in lifted
+        .iter()
+        .filter(|r| matches!(r.mode.as_str(), "all" | "landing"))
+    {
+        c.execute(
+            "INSERT INTO meta(key, value) VALUES (?1, ?2) ON CONFLICT(key) DO UPDATE SET value = ?2
+             WHERE CAST(value AS INTEGER) < CAST(?2 AS INTEGER)",
+            params![
+                landing_pause_ended_key(&r.project),
+                r.expires_at.min(now_ms).to_string()
+            ],
+        )?;
+    }
+    Ok(())
+}
+
 /// A `pauses` row selected as id, project, mode, owner, created_at, expires_at.
 fn pause_row(r: &rusqlite::Row<'_>) -> rusqlite::Result<PauseRow> {
     Ok(PauseRow {
@@ -462,6 +488,9 @@ pub struct PostlandRun {
     pub outcome: String,
     pub detail: String,
     pub at_ms: u64,
+    /// The range part was green or red and ran every suite the range's impact picked (#4462):
+    /// it is the verdict of the landings in `batches`.
+    pub complete: bool,
 }
 
 /// One entry of a batch into a landing step (`mason_core::landing_step`).
@@ -2490,6 +2519,10 @@ impl Store {
                 params![po, pn],
             )?;
             changed += c.execute(
+                "UPDATE meta SET key = ?2 WHERE key = ?1",
+                params![landing_pause_ended_key(&old), landing_pause_ended_key(&new)],
+            )?;
+            changed += c.execute(
                 "UPDATE schedules SET name = ?2 WHERE name = ?1",
                 params![format!("analyst:{old}"), format!("analyst:{new}")],
             )?;
@@ -2499,13 +2532,32 @@ impl Store {
 
     /// Lift pauses: those of `project` (empty: the global ones) in `mode`
     /// (empty: any). Returns how many.
-    pub fn remove_pauses(&self, project: &str, mode: &str) -> Result<usize, StoreError> {
-        Ok(self.take_pauses(project, mode)?.len())
+    pub fn remove_pauses(
+        &self,
+        project: &str,
+        mode: &str,
+        now_ms: u64,
+    ) -> Result<usize, StoreError> {
+        Ok(self.take_pauses(project, mode, now_ms)?.len())
+    }
+
+    /// When the last lifted pause that held `project`'s landing ended (empty: a global pause),
+    /// 0 if none was. An expired pause that was never lifted is still a row of `pauses`.
+    pub fn landing_pause_ended(&self, project: &str) -> Result<u64, StoreError> {
+        Ok(self
+            .meta(&landing_pause_ended_key(project))?
+            .and_then(|v| v.parse().ok())
+            .unwrap_or(0))
     }
 
     /// As `remove_pauses`, but returns the rows it removed (oldest first), expired ones
     /// included, so the caller can record what was lifted.
-    pub fn take_pauses(&self, project: &str, mode: &str) -> Result<Vec<PauseRow>, StoreError> {
+    pub fn take_pauses(
+        &self,
+        project: &str,
+        mode: &str,
+        now_ms: u64,
+    ) -> Result<Vec<PauseRow>, StoreError> {
         let (p, m) = (project.to_string(), mode.to_string());
         self.write(move |c| {
             let mut st = c.prepare(
@@ -2516,6 +2568,7 @@ impl Store {
             let mut rows = rows.collect::<rusqlite::Result<Vec<_>>>()?;
             // RETURNING promises no order.
             rows.sort_by_key(|r| r.id);
+            note_landing_pause_end(c, &rows, now_ms)?;
             Ok(rows)
         })
     }
@@ -2526,13 +2579,18 @@ impl Store {
         project: &str,
         mode: &str,
         owner: &str,
+        now_ms: u64,
     ) -> Result<usize, StoreError> {
         let (p, m, o) = (project.to_string(), mode.to_string(), owner.to_string());
         self.write(move |c| {
-            c.execute(
-                "DELETE FROM pauses WHERE project = ?1 AND mode = ?2 AND owner = ?3",
-                params![p, m, o],
-            )
+            let mut st = c.prepare(
+                "DELETE FROM pauses WHERE project = ?1 AND mode = ?2 AND owner = ?3
+                 RETURNING id, project, mode, owner, created_at, expires_at",
+            )?;
+            let rows = st.query_map(params![p, m, o], pause_row)?;
+            let rows = rows.collect::<rusqlite::Result<Vec<_>>>()?;
+            note_landing_pause_end(c, &rows, now_ms)?;
+            Ok(rows.len())
         })
     }
 
@@ -5298,8 +5356,8 @@ impl Store {
         let r = run.clone();
         self.write(move |c| {
             c.execute(
-                "INSERT INTO postland_runs(project, batches, tip, kind, outcome, detail, at_ms)
-                 VALUES (?1,?2,?3,?4,?5,?6,?7)",
+                "INSERT INTO postland_runs(project, batches, tip, kind, outcome, detail, at_ms,
+                 complete) VALUES (?1,?2,?3,?4,?5,?6,?7,?8)",
                 params![
                     r.project,
                     r.batches,
@@ -5307,7 +5365,8 @@ impl Store {
                     r.kind,
                     r.outcome,
                     r.detail,
-                    r.at_ms as i64
+                    r.at_ms as i64,
+                    r.complete
                 ],
             )
             .map(|_| ())
@@ -5326,7 +5385,8 @@ impl Store {
         let (from, to) = (clamp(from), clamp(to));
         self.read(move |c| {
             let mut q = c.prepare(
-                "SELECT project, batches, tip, kind, outcome, detail, at_ms FROM postland_runs
+                "SELECT project, batches, tip, kind, outcome, detail, at_ms, complete
+                 FROM postland_runs
                  WHERE (?1 IS NULL OR project = ?1) AND at_ms >= ?2 AND at_ms < ?3
                  ORDER BY rowid",
             )?;
@@ -5339,9 +5399,31 @@ impl Store {
                     outcome: r.get(4)?,
                     detail: r.get(5)?,
                     at_ms: r.get::<_, i64>(6)? as u64,
+                    complete: r.get::<_, i64>(7)? != 0,
                 })
             })?;
             rows.collect()
+        })
+    }
+
+    /// The batches a complete post-land run of `project` checked (#4462), of its newest 200 runs
+    /// that are complete.
+    pub fn postland_proved_batches(
+        &self,
+        project: &str,
+    ) -> Result<std::collections::BTreeSet<u64>, StoreError> {
+        let p = project.to_string();
+        self.read(move |c| {
+            let mut q = c.prepare(
+                "SELECT batches FROM postland_runs WHERE project = ?1 AND complete = 1
+                 ORDER BY rowid DESC LIMIT 200",
+            )?;
+            let rows = q.query_map(params![p], |r| r.get::<_, String>(0))?;
+            let mut out = std::collections::BTreeSet::new();
+            for row in rows {
+                out.extend(row?.split(',').filter_map(|b| b.parse::<u64>().ok()));
+            }
+            Ok(out)
         })
     }
 

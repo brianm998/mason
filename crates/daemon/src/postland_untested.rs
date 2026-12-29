@@ -38,7 +38,7 @@ pub const DONE: &str = "untested check done";
 static QUEUE: Mutex<BTreeSet<(usize, String)>> = Mutex::new(BTreeSet::new());
 
 #[derive(Clone, Debug)]
-struct Item {
+pub(crate) struct Item {
     batch: u64,
     parent: String,
     tip: String,
@@ -47,6 +47,17 @@ struct Item {
 }
 
 impl Item {
+    /// The change of one task's entry check (#4454): what `tip` adds to `parent`.
+    pub(crate) fn entry(parent: &str, tip: &str, task: u64) -> Item {
+        Item {
+            batch: 0,
+            parent: parent.to_string(),
+            tip: tip.to_string(),
+            tasks: vec![task],
+            tries: 0,
+        }
+    }
+
     fn json(&self) -> Value {
         json!({"batch": self.batch, "parent": self.parent, "tip": self.tip,
                "tasks": self.tasks, "tries": self.tries})
@@ -272,7 +283,7 @@ fn put(def: &mut Definition, suite: mason_testing::Suite) {
 }
 
 /// The suites to run for `item` over the checkout `wt`, each narrowed to the change.
-fn targeted(
+pub(crate) fn targeted(
     d: &Daemon,
     pid: ProjectId,
     item: &Item,
@@ -287,7 +298,30 @@ fn targeted(
         .unwrap_or_default();
     let cur = d.current_def(pid);
     let mut skipped: Vec<String> = vec![];
-    for row in item.tasks.iter().flat_map(|t| owner_debts(d, *t)) {
+    // Entry checks select against the entire change, even for a single skipped suite.
+    if item.batch == 0 {
+        skipped.extend(tier.iter().cloned());
+        if paths.iter().any(|path| path.starts_with("clients/")) {
+            if let Some(clients) = cfg.tier("clients") {
+                skipped.extend(clients.suites.iter().cloned());
+            }
+        }
+        if let Some(step) = def
+            .steps
+            .iter()
+            .find(|s| s.kind == mason_definition::StepType::Test)
+        {
+            skipped.extend(step.suites.iter().cloned());
+        }
+        skipped.sort();
+        skipped.dedup();
+    }
+    for row in item
+        .tasks
+        .iter()
+        .filter(|_| item.batch != 0)
+        .flat_map(|t| owner_debts(d, *t))
+    {
         let mut names = crate::suites::debt_suite_names_in(&cur, &tier, &row.scope);
         names.extend(
             row.owed
@@ -347,6 +381,7 @@ fn targeted(
             tasks: &tasks,
             reds: &Default::default(),
             passed: &Default::default(),
+            overlap: None,
         };
         match crate::suites::landing_groups(&at, suite, &s, &lines, false) {
             LandingGroups::Same(said) => note(d, item, said),
@@ -386,7 +421,7 @@ fn targeted(
 }
 
 /// The suites of `run` that ran a test or script and saw it fail, with those names.
-fn failing(run: &crate::suites::OverRun) -> BTreeMap<String, Vec<String>> {
+pub(crate) fn failing(run: &crate::suites::OverRun) -> BTreeMap<String, Vec<String>> {
     run.failing
         .iter()
         .filter(|(s, _)| run.failed.contains(*s))
@@ -403,7 +438,10 @@ fn failing(run: &crate::suites::OverRun) -> BTreeMap<String, Vec<String>> {
 }
 
 /// `def` with each suite of `tests` cut down to running those tests alone.
-fn only(def: &Definition, tests: &BTreeMap<String, Vec<String>>) -> (Definition, Vec<String>) {
+pub(crate) fn only(
+    def: &Definition,
+    tests: &BTreeMap<String, Vec<String>>,
+) -> (Definition, Vec<String>) {
     let mut out = def.clone();
     let mut run = vec![];
     for (name, t) in tests {
@@ -423,7 +461,7 @@ fn only(def: &Definition, tests: &BTreeMap<String, Vec<String>>) -> (Definition,
 
 /// Whether `test`, as `suite` names it, is surely not in the tree of `parent`: an exit script
 /// with no file there, or a Rust test path whose `fn` is nowhere in it.
-fn absent_at(repo: &Path, parent: &str, exit: bool, test: &str) -> bool {
+pub(crate) fn absent_at(repo: &Path, parent: &str, exit: bool, test: &str) -> bool {
     if exit {
         let id = test.split_whitespace().next().unwrap_or(test);
         return git::run(
