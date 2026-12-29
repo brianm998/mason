@@ -170,6 +170,89 @@ outcome, retry choice, resume point, lock key) are `crates/releases/src/release_
   `iOS App never got a runner in 12 h, 9 attempts`, and no release-fix task is filed. A rerun
   GitHub refuses ends the build with that reason.
 
+### A dropped job is built on this Mac (task 4335)
+
+GitHub sometimes drops a macOS job ("never got a runner"). A recipe in the **machine's
+registration file** (`~/.config/mason/projects/<P>.toml`, never the repository: these commands
+run with signing credentials) lets MASON build that job here.
+
+```toml
+[release.local]
+env_file = "/Users/you/.config/mason/release/djukebox.env"
+
+[release.local.jobs."macOS App"]     # a name `[release.steps]` maps
+command = "./release_darwin.sh --mac"
+files = ["dist/DJukebox-{version}.dmg"]
+time_limit = "60m"                   # default 60m
+# uploads = true                     # the command uploads to a store
+```
+
+A project without recipes behaves as before.
+
+- **When.** A job with a recipe that never got a runner on its run's first attempt is built here
+  at once. It is not when another job failed of its own. If this Mac has no room for 30 minutes,
+  or the command fails before any upload began, the GitHub reruns and their window go on as
+  above. A job is never on GitHub and here at the same time. Once a job is built here, only the
+  others are rerun on GitHub, each alone.
+- **How.** In a dedicated clone, `<data>/releases/<project>/local/clone`, at the tag's sha, with
+  `VERSION`, `BUILD_NUMBER` and the `env_file` values set for that process only. The log
+  (`local/<tag>/<job>.log`) is redacted of them. It holds a `compile` lease, and one local release
+  job runs at a time on the machine. MASON records `security list-keychains` before the job and
+  restores it after, also after a kill, a time limit or a daemon restart. Nothing may open a
+  dialog or appear on the screen; a job that waits for one ends at its time limit.
+- **Uploads happen once.** A job whose name is mapped to `destinations:*`, or whose recipe says
+  `uploads = true`, is never run again once its command started: if it fails, is interrupted or
+  its end is unclear, the build is `unconfirmed`, and you look at the store. A command says it
+  began an upload by printing `::release-step destinations:<name> start`; any job that printed it
+  is treated the same way. Set `uploads = true` when the upload is a *step* of the job in the
+  workflow, because a job GitHub never ran shows no steps.
+- **The draft.** When every other job passed, MASON takes the run's artifacts and the recipe's
+  `files`, and uploads those that match `[train.assets] patterns` (and their `.minisig`) into the
+  same draft, replacing a file of the same name. A release that is not a draft is refused. The
+  `draft` step then checks as usual.
+- **Shown as.** `mason release show` and the build page read `built on this Mac (Xcode X)` on the
+  `job:<name>` step. GitHub's Xcode may differ (djukebox pins 27.2; this Mac has 27.3).
+- **Retry.** After an upload from this Mac, `mason release retry` starts a new build instead of
+  rerunning the old run, which could upload again.
+
+#### Owner: the credentials file
+
+GitHub does not give secrets back, so make the file from the original certificates and keys.
+
+1. Export each signing certificate with its private key from Keychain Access as a `.p12`, and
+   find the App Store Connect API key (`AuthKey_<id>.p8`) and the notarization credentials.
+2. Write `KEY=VALUE` lines with the names the release scripts read, the same names as the
+   repository's GitHub secrets (`mason release secrets <project>` lists them). Base64 a binary
+   file with `base64 -i cert.p12`. A quoted value may span lines.
+3. `chmod 600` the file. MASON refuses one that another user can read or that you do not own;
+   `mason doctor` reports a missing or refused one.
+
+#### Owner: the djukebox recipe
+
+Add to djukebox's registration file, then `mason project reload --project djukebox`. Check each
+command and file name against the release scripts in the repository first: they were not run.
+
+```toml
+[release.local]
+env_file = "/Users/you/.config/mason/release/djukebox.env"
+
+[release.local.jobs."Server"]
+command = "./release_darwin.sh --server"
+files = ["dist/DJukebox-Server-{version}.dmg"]
+
+[release.local.jobs."macOS App"]
+command = "./release_darwin.sh --mac"
+files = ["dist/DJukebox-{version}.dmg"]
+
+[release.local.jobs."iOS App"]
+command = "./release_darwin.sh --ios"
+uploads = true
+
+[release.local.jobs."macOS App Store"]
+command = "./release_darwin.sh --mac-app-store"
+uploads = true
+```
+
 ### Assets, the visibility watcher and cleanup (task 1696)
 
 - **Workflows only upload.** MASON writes the draft and its notes (`create_draft`, #1695). A
