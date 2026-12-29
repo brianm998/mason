@@ -6,7 +6,7 @@ The `read at` column lists files, never lines (production files first, then test
 joined by ", "); a row changes only when a name, its kind, its files or its text change.
 
   python3 -I docs/config/config-census.py [--root DIR] [--out FILE]   write docs/config/census.tsv
-  python3 -I docs/config/config-census.py --check [--root DIR]         exit 1 if a name has no row
+  python3 -I docs/config/config-census.py --check [--root DIR]         exit 1 if a name has no row or no reason
   python3 -I docs/config/config-census.py --self-test
 
 Rows: every `pub` field of every `pub struct` in crates/daemon/src/config.rs (name
@@ -304,15 +304,36 @@ def read_census(path):
     return [l.split("\t") for l in lines[1:] if l]
 
 
+def reasonless(rows, baseline):
+    """Names outside `baseline` whose freshly built reason is empty or `none found` (#4421)."""
+    out = []
+    for r in rows:
+        why = r["stated reason"].strip().lower()
+        if r["name"] not in baseline and (not why or why.startswith("none found")):
+            out.append(r["name"])
+    return out
+
+
+def read_baseline(root):
+    try:
+        with open(os.path.join(root, "docs/config/census-baseline.txt"), encoding="utf-8") as f:
+            return {l.strip() for l in f if l.strip() and not l.strip().startswith("#")}
+    except FileNotFoundError:
+        return set()
+
+
 def check(root):
-    """Names the tree has and the census file lacks, and rows it has twice."""
+    """Names the tree has and the census file lacks, rows it has twice, and names that the
+    generator can find no reason for, whatever the committed row still says."""
     have = {}
     for r in read_census(os.path.join(root, "docs/config/census.tsv")):
         have[r[0]] = have.get(r[0], 0) + 1
-    want = [r["name"] for r in build(root)]
+    rows = build(root)
+    want = [r["name"] for r in rows]
     problems = ["missing: " + n for n in want if n not in have]
     problems += ["duplicate: " + n for n, c in have.items() if c > 1]
     problems += ["stale: " + n for n in have if n not in set(want)]
+    problems += ["reasonless: " + n for n in reasonless(rows, read_baseline(root))]
     return problems
 
 
@@ -359,6 +380,13 @@ def self_test():
     assert z["set by"] == "tests only" and z["proposal"] == "keep"  # read only by a test: not a production hook
     z2 = env_rows([("crates/x/src/lib.rs", FIXTURE_SRC), ("crates/x/tests/t.rs", 'c.env("' + PREFIX + 'X", "1");\n')])[0]
     assert z2["proposal"] == "make test-only" and z2["affects"] == "test hook", z2
+    above = "// Why.\n" + FIXTURE_SRC
+    apart = "// Why.\nfn g() {}\n" + FIXTURE_SRC
+    assert reasonless(env_rows([("crates/x/src/lib.rs", above)]), set()) == []
+    lost = env_rows([("crates/x/src/lib.rs", apart)])
+    assert reasonless(lost, set()) == [PREFIX + "X"], lost  # one line too far away
+    assert reasonless(lost, {PREFIX + "X"}) == []
+    assert reasonless(rows, set()) == ["AaaCfg.label", "BbbCfg.enabled"]
     text = render(rows + er)
     assert text.split("\n")[0].split("\t") == COLS
     assert all(len(l.split("\t")) == 8 for l in text.strip().split("\n"))
@@ -377,8 +405,10 @@ def main(argv):
         for p in problems:
             print(p)
         print("config census: %d problem(s)" % len(problems))
-        if problems:
+        if any(not p.startswith("reasonless: ") for p in problems):
             print("rebuild it with: python3 -I docs/config/config-census.py")
+        if any(p.startswith("reasonless: ") for p in problems):
+            print("state the reason in a comment directly above a line that names it")
         return 1 if problems else 0
     out = os.path.join(root, "docs/config/census.tsv")
     if "--out" in argv:
