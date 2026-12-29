@@ -11,8 +11,8 @@ use crate::views::Ctx;
 use mason_core::project_health::{health, problems, Facts, ReleaseFailure};
 use mason_core::{ReleaseStepState, State};
 use mason_protocol::{
-    CiSetup, CiStatus, ProjectCard, ProjectHealth, ProjectProblem, ProjectReleaseCard, ProjectsView,
-    StateCount,
+    CiSetup, CiStatus, ProjectCard, ProjectHealth, ProjectProblem, ProjectReleaseCard,
+    ProjectsView, StateCount,
 };
 use std::collections::HashMap;
 use std::path::PathBuf;

@@ -293,10 +293,12 @@ fn takes_base(filter: Option<&Node>, base: &str, push: bool) -> bool {
     };
     if let Some(only) = patterns("branches") {
         // The last pattern that matches decides; `!` takes a branch out again.
-        return only.iter().fold(false, |taken, p| match p.strip_prefix('!') {
-            Some(not) => taken && !glob(not.as_bytes(), base.as_bytes()),
-            None => taken || glob(p.as_bytes(), base.as_bytes()),
-        });
+        return only
+            .iter()
+            .fold(false, |taken, p| match p.strip_prefix('!') {
+                Some(not) => taken && !glob(not.as_bytes(), base.as_bytes()),
+                None => taken || glob(p.as_bytes(), base.as_bytes()),
+            });
     }
     if let Some(not) = patterns("branches-ignore") {
         return !not.iter().any(|p| glob(p.as_bytes(), base.as_bytes()));
