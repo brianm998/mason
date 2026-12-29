@@ -23,6 +23,7 @@ editor_apply_clean.rs	NOT_LANDING
 express_mode.rs	BATCHING
 fallback_lease.rs	OTHER_SETTINGS
 force_binding.rs	LAND_NOW
+health.rs	The window keeps the queued task out of a batch while the health pass looks at it, and the test does not wait for it to run out.
 ladder_base_first.rs	BATCHING
 land_now_member_alone.rs	LAND_NOW
 land_now_once.rs	LAND_NOW

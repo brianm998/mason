@@ -337,12 +337,23 @@ pub fn on_start(d: &Arc<Daemon>, pid: ProjectId, project: &str) {
 
 fn abandon_one(d: &Arc<Daemon>, b: &BatchRow, why: &str, now: u64) {
     crate::takeover_cost::batch(d, b.id, "abandoned", why);
+    discard_runs(d, b.id);
     let _ = d.store.abandon_batch(
         b.id,
         &format!("the daemon restarted; {why}; its tasks were queued again"),
         now,
     );
     d.stop_hosts(&format!("b{}-", b.id));
+}
+
+/// The suite runs of a batch that is given up are thrown away with it: its tasks are assembled
+/// again in another.
+fn discard_runs(d: &Arc<Daemon>, batch: u64) {
+    crate::suites::discard_reassembled(
+        d,
+        &crate::landing::batch_log_dir(d, batch),
+        &format!("b{batch}-"),
+    );
 }
 
 /// A batch with nothing left to verify is over: every member landed or had left it (#3898).
@@ -396,6 +407,7 @@ pub fn give_up(d: &Arc<Daemon>, o: &Offer, why: &str) {
         "abandoned",
         &format!("could not be reopened: {why}"),
     );
+    discard_runs(d, o.batch);
     let _ = d.store.abandon_batch(
         o.batch,
         &format!(

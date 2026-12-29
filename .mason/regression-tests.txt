@@ -79,3 +79,4 @@
 -p mason-pipeline --bins -- tests::a_reason_before_the_command_reaches_every_command_that_records_one
 -p mason-daemon --test it -- definitions::the_cargo_suites_set_the_test_wait_floor_and_keep_a_given_one
 -p mason-daemon --test it -- fix_moot::an_explorers_close_naming_a_landed_fix_closes_without_a_card
+-p mason-daemon --test it -- landing_entry_check::a_skipped_task_that_passes_joins_the_next_batch_and_its_passes_count
