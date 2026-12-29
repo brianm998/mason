@@ -2,8 +2,8 @@
 
 use crate::explain::{explain, WaitCause};
 use crate::plan::{
-    plan, Capacity, CompilePace, CpuGate, DiskGate, HeatCeiling, Holder, Kind, Needs, Plan,
-    PolicyGate, Request, StallGate, ThermalGate, World, COMPILE,
+    plan, Capacity, CompilePace, CpuGate, DiskGate, HeatCeiling, Holder, Kind, LandingIdle, Needs,
+    Plan, PolicyGate, Request, StallGate, ThermalGate, World, COMPILE,
 };
 use crate::rank::{Class, ClassOrder, Rank};
 use std::collections::BTreeMap;
@@ -39,6 +39,9 @@ pub struct Ledger {
     gha_task_share_pct: Option<u32>,
     debt_share_pct: Option<u32>,
     landing_keep: BTreeMap<String, u32>,
+    landing_keep_idle_ms: Option<u64>,
+    /// When a scheduling pass last saw an unlanded batch (or the first pass).
+    landing_seen: Option<u64>,
 }
 
 /// A wait the owner should hear about.
@@ -282,6 +285,34 @@ impl Ledger {
         }
     }
 
+    /// Give the units kept for landing to other work once no unlanded batch has waited or held
+    /// anything for this long (`None`: keep them always). A batch that arrives keeps them again.
+    pub fn set_landing_keep_idle(&mut self, ms: Option<u64>) {
+        self.landing_keep_idle_ms = ms.filter(|m| *m > 0);
+    }
+
+    fn landing_active(&self) -> bool {
+        self.holders.iter().any(|h| h.landing)
+            || self.waiting.iter().any(|r| r.rank.is_unlanded_batch())
+    }
+
+    /// What is kept for landing at `now`, and how long it has been idle.
+    fn landing_keep_at(&self, now: u64) -> (BTreeMap<String, u32>, Option<LandingIdle>) {
+        if self.landing_keep.is_empty() || self.landing_active() {
+            return (self.landing_keep.clone(), None);
+        }
+        let since = self.landing_seen.unwrap_or(now);
+        let release_after_ms = self.landing_keep_idle_ms;
+        if release_after_ms.is_some_and(|m| now.saturating_sub(since) >= m) {
+            return (BTreeMap::new(), None);
+        }
+        let idle = LandingIdle {
+            since,
+            release_after_ms,
+        };
+        (self.landing_keep.clone(), Some(idle))
+    }
+
     /// Change a waiting request's rank (its task moved, or a priority changed).
     pub fn rerank(&mut self, id: u64, rank: Rank) {
         if let Some(r) = self.waiting.iter_mut().find(|r| r.id == id) {
@@ -324,6 +355,10 @@ impl Ledger {
         memory_floor_mb: Option<u64>,
         cpu: Option<CpuGate>,
     ) -> Plan {
+        if self.landing_seen.is_none() || self.landing_active() {
+            self.landing_seen = Some(now);
+        }
+        let (landing_keep, landing_idle) = self.landing_keep_at(now);
         let p = plan(
             &World {
                 now,
@@ -346,7 +381,8 @@ impl Ledger {
                 maintenance_min: self.maintenance_min(),
                 gha_task_share_pct: self.gha_task_share_pct,
                 debt_share_pct: self.debt_share_pct,
-                landing_keep: &self.landing_keep,
+                landing_keep: &landing_keep,
+                landing_idle,
             },
             &self.waiting,
         );
@@ -508,6 +544,7 @@ impl Ledger {
         memory_floor_mb: Option<u64>,
         cpu: Option<CpuGate>,
     ) -> Plan {
+        let (landing_keep, landing_idle) = self.landing_keep_at(now);
         plan(
             &World {
                 now,
@@ -530,7 +567,8 @@ impl Ledger {
                 maintenance_min: self.maintenance_min(),
                 gha_task_share_pct: self.gha_task_share_pct,
                 debt_share_pct: self.debt_share_pct,
-                landing_keep: &self.landing_keep,
+                landing_keep: &landing_keep,
+                landing_idle,
             },
             &self.waiting,
         )
@@ -1207,6 +1245,60 @@ mod tests {
         // The kept slot is the batch's at once, past everything that waits.
         let b = suite(&mut l, 6, batch(6));
         assert_eq!(l.schedule(11, None, None).grants, vec![b]);
+    }
+
+    const MIN: u64 = 60_000;
+
+    #[test]
+    fn the_kept_slot_is_released_after_the_idle_bound_and_held_within_it() {
+        let mut l = suite_ledger(3);
+        l.set_landing_keep_idle(Some(10 * MIN));
+        let b = suite(&mut l, 1, batch(1));
+        assert_eq!(l.schedule(0, None, None).grants, vec![b]);
+        // The batch is seen while it holds, so the bound counts from its last pass.
+        assert!(l.schedule(5 * MIN, None, None).grants.is_empty());
+        l.release(b);
+        let held: Vec<u64> = (2..=4).map(|i| suite(&mut l, i, work(i))).collect();
+        assert_eq!(l.schedule(6 * MIN, None, None).grants, held[..2]);
+        let plan = l.schedule(15 * MIN - 1, None, None);
+        assert!(plan.grants.is_empty());
+        let text = explain(&plan.waits[&held[2]], 15 * MIN - 1);
+        assert_eq!(
+            text,
+            "Waiting: the other test-suite units are kept for landing, but no landing batch has \
+             waited or run for 9 min; released after 10 min; other work holds 2 of the 2 it may take"
+        );
+        assert_eq!(l.schedule(15 * MIN, None, None).grants, vec![held[2]]);
+    }
+
+    #[test]
+    fn a_waiting_batch_keeps_the_slot_however_long_and_is_not_called_idle() {
+        let mut l = suite_ledger(3);
+        l.set_landing_keep_idle(Some(10 * MIN));
+        // The batch waits for something else, and holds nothing.
+        l.set_capacity("compile", 0, Kind::Machine);
+        l.submit(batch(1), Needs::of(&[("compile", 1)]), "#b", 0);
+        let held: Vec<u64> = (2..=4).map(|i| suite(&mut l, i, work(i))).collect();
+        assert_eq!(l.schedule(0, None, None).grants, held[..2]);
+        let plan = l.schedule(60 * MIN, None, None);
+        assert!(plan.grants.is_empty());
+        assert_eq!(
+            explain(&plan.waits[&held[2]], 60 * MIN),
+            "Waiting: the other test-suite units are kept for landing; other work holds 2 of the \
+             2 it may take"
+        );
+    }
+
+    #[test]
+    fn idle_bound_zero_never_releases_the_kept_slot() {
+        let mut l = suite_ledger(3);
+        l.set_landing_keep_idle(Some(0));
+        let held: Vec<u64> = (1..=3).map(|i| suite(&mut l, i, work(i))).collect();
+        assert_eq!(l.schedule(0, None, None).grants, held[..2]);
+        let plan = l.schedule(600 * MIN, None, None);
+        assert!(plan.grants.is_empty());
+        let text = explain(&plan.waits[&held[2]], 600 * MIN);
+        assert!(text.contains("for 600 min; other work"), "{text}");
     }
 
     #[test]
