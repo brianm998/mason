@@ -548,9 +548,9 @@ fn answer_inner(
             ));
         }
         let decision = t.decision.expect("checked by card_of");
-        if let Some(said) =
-            crate::deferred::hold(d, &w, task, decision.0, option, &current, who, context, waits)?
-        {
+        if let Some(said) = crate::deferred::hold(
+            d, &w, task, decision.0, option, &current, who, context, waits,
+        )? {
             return Ok(Answer::Held(said));
         }
     }

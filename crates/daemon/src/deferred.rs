@@ -45,8 +45,7 @@ pub fn blocker_problem(w: &World, me: Option<u64>, blocker: u64) -> Option<Strin
     let Some(other) = w.tasks.get(&TaskId(blocker)) else {
         return Some(format!("no task #{blocker}"));
     };
-    if me == Some(blocker)
-        || matches!(other.state, State::Landed | State::Canceled | State::Failed)
+    if me == Some(blocker) || matches!(other.state, State::Landed | State::Canceled | State::Failed)
     {
         return Some(format!("#{blocker} is not an open task to wait for"));
     }
