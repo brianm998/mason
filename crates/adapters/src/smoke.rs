@@ -132,7 +132,7 @@ pub fn event_kind(e: &AgentEvent) -> &'static str {
         AgentEvent::Usage(_) => "usage",
         AgentEvent::ApiRetry { .. } => "api_retry",
         AgentEvent::Context { .. } => "context",
-        AgentEvent::CacheTurn { .. } => "cache_turn",
+        AgentEvent::CacheTurn { .. } | AgentEvent::ReplayedCacheTurn { .. } => "cache_turn",
         AgentEvent::Compacted { .. } => "compacted",
         AgentEvent::EffortRetry { .. } => "effort_retry",
         AgentEvent::Warning(_) => "warning",

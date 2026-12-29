@@ -1798,62 +1798,62 @@ pub fn excuse(
     let mut tail = String::new();
     // Where the red ran is where its base check runs (task 2013).
     let spot = command_spot(c, build, base_cmd);
-    let failing = {
-        let lock = BASE_RUNS.lock_for(&run_key);
-        let _g = lock.take(
-            c,
-            &format!(
-                "{} at {}{}",
+    // Held until the fix is filed, not only for the run: a task that waited reads the cached
+    // failures with no output of the run, and files nothing from that.
+    let lock = BASE_RUNS.lock_for(&run_key);
+    let _one = lock.take(
+        c,
+        &format!(
+            "{} at {}{}",
+            command_label(base_cmd),
+            short(&base),
+            spot_words(c, &spot)
+        ),
+    )?;
+    let failing = cached_failures(&c.d.store, &base, &key, &mut || {
+        if ran_out_of_time(&run_key) {
+            notes.push(format!(
+                "{} at {} already ran out of time; not started again for this base, so nothing is excused",
                 command_label(base_cmd),
-                short(&base),
-                spot_words(c, &spot)
-            ),
-        )?;
-        cached_failures(&c.d.store, &base, &key, &mut || {
-            if ran_out_of_time(&run_key) {
+                short(&base)
+            ));
+            return None;
+        }
+        let scope = c.step.name.as_str();
+        let node = match &spot {
+            Spot::Node(nid) => Some(OnNode { nid, scope }),
+            _ => None,
+        };
+        match run_at_base_in(
+            c,
+            &base,
+            build,
+            base_cmd,
+            &[],
+            None,
+            node.as_ref(),
+            spot == Spot::GitHub,
+        ) {
+            Ok((names, t, _)) => {
+                tail = t;
+                Some(names)
+            }
+            Err(NoBase::OutOfTime) => {
+                note_out_of_time(&run_key);
                 notes.push(format!(
-                    "{} at {} already ran out of time; not started again for this base, so nothing is excused",
+                    "{} at {} ran out of time; it is not run again for this base",
                     command_label(base_cmd),
                     short(&base)
                 ));
-                return None;
+                None
             }
-            let scope = c.step.name.as_str();
-            let node = match &spot {
-                Spot::Node(nid) => Some(OnNode { nid, scope }),
-                _ => None,
-            };
-            match run_at_base_in(
-                c,
-                &base,
-                build,
-                base_cmd,
-                &[],
-                None,
-                node.as_ref(),
-                spot == Spot::GitHub,
-            ) {
-                Ok((names, t, _)) => {
-                    tail = t;
-                    Some(names)
-                }
-                Err(NoBase::OutOfTime) => {
-                    note_out_of_time(&run_key);
-                    notes.push(format!(
-                        "{} at {} ran out of time; it is not run again for this base",
-                        command_label(base_cmd),
-                        short(&base)
-                    ));
-                    None
-                }
-                Err(NoBase::Gone) => None,
-                Err(NoBase::Failed) => {
-                    notes.push("the run at the base gave no result; nothing is excused".into());
-                    None
-                }
+            Err(NoBase::Gone) => None,
+            Err(NoBase::Failed) => {
+                notes.push("the run at the base gave no result; nothing is excused".into());
+                None
             }
-        })?
-    };
+        }
+    })?;
     let mut tests = at_base(persistent, &failing);
     tests.retain(|t| !own.contains(t));
     if tests.is_empty() {
