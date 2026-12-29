@@ -4,7 +4,7 @@
 use crate::support::*;
 use serde_json::Value;
 use std::path::Path;
-use std::process::Stdio;
+use std::process::{Command, Stdio};
 
 fn coordinator(s: &Scratch, only: bool) {
     std::fs::write(
@@ -40,7 +40,7 @@ fn start_node(s: &Scratch) -> GroupChild {
         ),
     )
     .unwrap();
-    let mut cmd = s.command(env!("CARGO_BIN_EXE_masond"));
+    let mut cmd = Command::new(env!("CARGO_BIN_EXE_masond"));
     let mut node = GroupChild::spawn(
         cmd.args([
             "--port",
@@ -71,7 +71,7 @@ fn start_node(s: &Scratch) -> GroupChild {
     .unwrap();
     let cli = bin("mason-pipeline", "mason");
     let node_cli = |args: &[&str]| {
-        s.command(&cli)
+        Command::new(&cli)
             .arg("--data-dir")
             .arg(&data)
             .arg("--config-dir")

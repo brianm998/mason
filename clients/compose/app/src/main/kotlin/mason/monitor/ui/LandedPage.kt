@@ -35,7 +35,7 @@ fun LandedPage(model: MonitorModel) {
         }
         val v = model.landed
         when {
-            v == null -> ViewLoading(model, mason.monitor.AwaitedView.Landed)
+            v == null -> Text("Loading…", style = theme.body(color = theme.muted), modifier = Modifier.testTag("landed:loading"))
             v.columns.isEmpty() -> Text(LandedPageData.EMPTY, style = theme.body(color = theme.muted), modifier = Modifier.testTag("landed:empty"))
             else -> Row(
                 Modifier.horizontalScroll(rememberScrollState()).testTag("landed:columns"),
