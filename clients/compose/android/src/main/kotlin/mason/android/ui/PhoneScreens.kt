@@ -74,6 +74,7 @@ fun SidebarScreen(model: MonitorModel, push: (Page) -> Unit) {
     key(model.sidebarListEpoch()) {
         HoldScroll(state, keys, search.isActive)
         LazyColumn(Modifier.fillMaxSize(), state = state) {
+            if (model.sidebar == null) item(key = "loading") { PhoneViewLoading(model, AwaitedView.Sidebar) }
             items(entries, key = { it.key }) { e ->
                 val item = if (moves) {
                     Modifier.animateItem(fadeInSpec = motion.normalSpec(), placementSpec = motion.moveSpec(), fadeOutSpec = motion.normalSpec())
@@ -222,7 +223,7 @@ fun phoneNeedsYouLine(home: HomeView?): String? {
 private fun HomePage(model: MonitorModel, open: (Page) -> Unit) {
     val home = model.home
     Text(home?.status ?: model.header?.status.orEmpty(), Modifier.padding(16.dp), style = MaterialTheme.typography.titleLarge)
-    if (home == null) { MiniTaskGraph(model, open); return }
+    if (home == null) { PhoneViewLoading(model, AwaitedView.Home); MiniTaskGraph(model, open); return }
     phoneNeedsYouLine(home)?.let { line ->
         Column(Modifier.padding(horizontal = 16.dp, vertical = 4.dp)) {
             Text(line, Modifier.testTag("home:question-count"), color = MaterialTheme.colorScheme.error, style = MaterialTheme.typography.bodyLarge)
@@ -247,12 +248,19 @@ private fun HomePage(model: MonitorModel, open: (Page) -> Unit) {
     model.placementText(PlacementScope.Global)?.let { Text("Runs on: $it", Modifier.padding(horizontal = 16.dp, vertical = 2.dp), style = MaterialTheme.typography.bodySmall) }
 }
 
+/** What Home's Landing preview draws: null while the view has not arrived, so that nothing is called empty. */
+fun phoneHomeLanding(model: MonitorModel): LandingPreview? = model.landing?.let { LandingPreview(it.cards) }
+
 /** The Landing preview: a heading that opens Landing, a block per busy project, then the button. The LANDING view is subscribed while Home shows (Connection.kt). */
 @Composable
 private fun HomeLanding(model: MonitorModel, open: (Page) -> Unit) {
-    val cards = model.landing?.cards.orEmpty()
-    val preview = remember(cards) { LandingPreview(cards) }
     Row(Modifier.fillMaxWidth().clickable { open(Page.Landing) }) { Heading("Landing") }
+    val preview = remember(model.landing) { phoneHomeLanding(model) }
+    if (preview == null) {
+        PhoneViewLoading(model, AwaitedView.Landing, modifier = Modifier.padding(horizontal = 16.dp))
+        OutlinedButton(onClick = { open(Page.Landing) }, Modifier.padding(horizontal = 16.dp).testTag("home:open-landing")) { Text("Open landing queue") }
+        return
+    }
     if (preview.isEmpty) {
         Text("Nothing is landing.", Modifier.padding(horizontal = 16.dp), style = MaterialTheme.typography.bodyMedium)
     }
@@ -317,7 +325,8 @@ private fun SessionTotalLine(home: HomeView) {
 private fun SectionPage(model: MonitorModel, name: String, open: (Page) -> Unit) {
     val rows = model.sectionRows(name)
     model.sectionCountText(name)?.let { Text(it, Modifier.padding(horizontal = 16.dp), style = MaterialTheme.typography.bodySmall) }
-    if (rows.isEmpty()) Text("Nothing here.", Modifier.padding(16.dp))
+    if (model.sidebar == null) PhoneViewLoading(model, AwaitedView.Sidebar, SectionPages.title(name))
+    else if (rows.isEmpty()) Text("Nothing here.", Modifier.padding(16.dp))
     if (name == "testing" && rows.isNotEmpty()) {
         OutlinedButton(onClick = { model.skipAllTests(rows) }, Modifier.padding(horizontal = 16.dp), enabled = model.skipDisabledReason == null && !model.anySkipPending(rows)) { Text(model.skipAllLabel(rows) ?: "Skip testing for all") }
         (model.skipDisabledReason ?: model.skipNotice ?: model.lastResult)?.let { Text(it, Modifier.padding(horizontal = 16.dp), style = MaterialTheme.typography.bodySmall) }
@@ -370,7 +379,7 @@ private fun LandNowButton(model: MonitorModel, target: LandNowTarget, shown: Boo
 @Composable
 private fun LandingPage(model: MonitorModel) {
     val l = model.landing
-    if (l == null) { Text("Loading…", Modifier.padding(16.dp)); return }
+    if (l == null) { PhoneViewLoading(model, AwaitedView.Landing); return }
     if (l.frozen) Text("Landing is frozen. ${l.note}", Modifier.padding(16.dp), color = MaterialTheme.colorScheme.error)
     for (m in l.modes) Text(m, Modifier.padding(horizontal = 16.dp, vertical = 2.dp), style = MaterialTheme.typography.bodySmall)
     MovingList(phoneLandingItems(l), model.project to model.landingFrom) { item, leaving ->
@@ -432,6 +441,7 @@ fun phoneReleases(model: MonitorModel): PhoneReleases? {
 @Composable
 private fun ReleasesPage(model: MonitorModel, open: (Page) -> Unit) {
     val pr = phoneReleases(model)
+    if (model.releases == null) { PhoneViewLoading(model, AwaitedView.Releases); return }
     if (pr == null) { Text("Loading…", Modifier.padding(16.dp)); return }
     for (p in pr.problems) Text(p, Modifier.padding(16.dp), color = MaterialTheme.colorScheme.error)
     for (c in pr.cards) {
