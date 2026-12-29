@@ -274,6 +274,9 @@ fn e2e_env_keeps_cargo_after_the_root_is_removed() {
     )
     .unwrap();
     mason_platform::fs::set_executable(&cargo, true).unwrap();
+    let python = host.path().join("python3");
+    std::fs::write(&python, "#!/bin/sh\necho the-host-python\n").unwrap();
+    mason_platform::fs::set_executable(&python, true).unwrap();
     let out = bash(
         host.path(),
         Some(host.path()),
@@ -282,6 +285,7 @@ set -eu
 export HOST_SETTING=kept
 root=$(mktemp -d /tmp/mason-envtest.XXXXXX)
 e2e_env "$root"
+test "$(python3)" = the-host-python
 test "$(command cargo || true)" = ran
 rm -rf "$root"
 cargo test

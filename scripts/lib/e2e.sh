@@ -54,7 +54,8 @@ e2e_env() {
   done
   # Symlink named programs only. The cargo shim and a developer's agents
   # can live alongside unrelated programs in the same PATH directory.
-  for tool in cargo rustup rustc rustdoc rustfmt cargo-fmt clippy-driver cargo-clippy swift java gradle $extra; do
+  # python3 by name: /usr/bin's is Xcode's shim, an older Python without tomllib (s238).
+  for tool in cargo rustup rustc rustdoc rustfmt cargo-fmt clippy-driver cargo-clippy python3 swift java gradle $extra; do
     src=$(type -P "$tool") || continue
     case "$src" in /*) ln -s "$src" "$dir/tools/$tool" ;; esac
   done
