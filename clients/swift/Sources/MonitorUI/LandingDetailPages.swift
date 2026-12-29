@@ -17,15 +17,23 @@ struct LandingBatchPage: View {
     }
 
     var body: some View {
-        RestoringScroll(model: model, ready: detail != nil) {
-            VStack(alignment: .leading, spacing: theme.spacingLarge) {
-                Button("Back") { model.goBack() }.accessibilityIdentifier("landing-batch-back")
-                if let d = detail { content(d) }
-                else if let e = model.landingPages.detailError { Text(e).font(theme.body()).foregroundStyle(theme.attention) }
-                else { Text(LandingPages.loadingText(id)).font(theme.body()).foregroundStyle(theme.muted) }
+        GeometryReader { g in
+            let wide = LandingPages.isWideBatchPage(width: Double(g.size.width), compact: compact)
+            RestoringScroll(model: model, ready: detail != nil) {
+                VStack(alignment: .leading, spacing: theme.spacingLarge) {
+                    Button("Back") { model.goBack() }.accessibilityIdentifier("landing-batch-back")
+                    if let d = detail {
+                        LandingBatchContent(model: model, detail: d, width: g.size.width - 2 * theme.spacingLarge,
+                                            wide: wide, compact: compact)
+                    } else if let e = model.landingPages.detailError {
+                        Text(e).font(theme.body()).foregroundStyle(theme.attention)
+                    } else {
+                        Text(LandingPages.loadingText(id)).font(theme.body()).foregroundStyle(theme.muted)
+                    }
+                }
+                .padding(theme.spacingLarge)
+                .frame(maxWidth: .infinity, alignment: .leading)
             }
-            .padding(theme.spacingLarge)
-            .frame(maxWidth: .infinity, alignment: .leading)
         }
         .accessibilityIdentifier("landing-batch-page")
         .task(id: id) {
@@ -36,86 +44,205 @@ struct LandingBatchPage: View {
             }
         }
     }
+}
 
-    @ViewBuilder private func content(_ d: Mason_V1_BatchDetail) -> some View {
-        let b = d.batch
-        let color = batchSeverityColor(b.severity, theme)
-        VStack(alignment: .leading, spacing: theme.spacing) {
-            Text(LandingPages.headline(d)).font(theme.title()).foregroundStyle(color)
-            if b.steps.isEmpty && !b.severityReason.isEmpty && b.severity != "ok" {
-                Text("\(b.severity): \(b.severityReason)").font(theme.body()).foregroundStyle(color)
-            }
-            if b.running && b.steps.isEmpty { Text(LandingCardText.timing(b)).font(theme.body()).foregroundStyle(theme.muted) }
-            if b.running { LandingStepStripView(batch: b, compact: compact, epoch: model.landingPages.detailEpoch) }
-            if b.lastProgressMs > 0 {
-                Text("Nothing reported for \(LandingCardText.duration(b.lastProgressMs))").font(theme.small()).foregroundStyle(theme.muted)
-            }
-            ForEach(ConflictPlan.batchLines(b), id: \.self) { l in
-                LinkedText(model: model, text: l, font: theme.body(), color: theme.muted)
-            }
-            let w = LandingPages.waiting(d)
-            if !w.isEmpty { Text(w).font(theme.body()) }
-        }
-        LandingBatchStepsSection(steps: Array(d.steps))
-        LandingRedTestsSection(tests: Array(d.redTests))
-        LandingSuiteRunsSection(runs: Array(d.suiteRuns))
-        section("Tasks") {
-            ForEach(d.members, id: \.task) { m in
-                TaskLink(title: LandingPages.memberText(m), font: theme.body()) { model.go(.task(m.task)) }
+/// The batch page below its Back button (#4281): the header and step strip across the page, then
+/// what is going on beside the record when `wide`, else one column. `LandingPages` decides which
+/// sections there are and what they say.
+struct LandingBatchContent: View {
+    @Environment(\.theme) private var theme
+    let model: MonitorModel
+    let detail: Mason_V1_BatchDetail
+    /// The room the content has.
+    let width: CGFloat
+    let wide: Bool
+    /// The phone.
+    var compact = false
+
+    var body: some View {
+        let sections = LandingPages.batchSections(detail)
+        let columns = LandingPages.batchColumns(sections, wide: wide)
+        let columnWidth = columns.right.isEmpty ? width : (width - theme.spacingLarge) / 2
+        VStack(alignment: .leading, spacing: theme.spacingLarge) {
+            header
+            if sections.contains(.steps) { stepStrip }
+            HStack(alignment: .top, spacing: theme.spacingLarge) {
+                column(columns.left, width: columnWidth)
+                if !columns.right.isEmpty { column(columns.right, width: columnWidth) }
             }
         }
-        let tree = LandingPages.splitTree(d.splits)
-        if !tree.isEmpty {
-            section("Split", folded: true) {
-                ForEach(tree, id: \.index) { r in
-                    LinkedText(model: model, text: r.text, font: theme.body()).padding(.leading, CGFloat(r.depth) * theme.spacingLarge)
-                        .accessibilityIdentifier("split-row:\(r.index)")
+        .frame(width: max(0, width), alignment: .leading)
+    }
+
+    private func column(_ sections: [LandingPages.BatchSection], width: CGFloat) -> some View {
+        VStack(alignment: .leading, spacing: theme.spacingLarge) {
+            ForEach(sections, id: \.self) { s in content(s) }
+        }
+        .frame(width: max(0, width), alignment: .topLeading)
+        .environment(\.landingInnerWidth, Double(max(0, width)))
+        .environment(\.landingCompact, compact)
+    }
+
+    private var header: some View {
+        let h = LandingPages.batchHeader(detail)
+        let color = batchSeverityColor(detail.batch.severity, theme)
+        return VStack(alignment: .leading, spacing: theme.spacingSmall) {
+            HStack(alignment: .firstTextBaseline, spacing: theme.spacing) {
+                wrapped(h.title, theme.title(), color)
+                Spacer(minLength: 0)
+                ExpressButton(model: model, project: detail.batch.project)
+            }
+            wrapped(h.text, theme.body(), color)
+            if let p = h.progress {
+                StepBar(fraction: p).accessibilityIdentifier("batch-progress:\(detail.batch.id)")
+            }
+            if !h.eta.isEmpty {
+                wrapped(h.eta, theme.body(), theme.muted).accessibilityIdentifier("batch-eta:\(detail.batch.id)")
+            }
+            if !h.reason.isEmpty { wrapped(h.reason, theme.body(), color) }
+        }
+    }
+
+    @ViewBuilder private var stepStrip: some View {
+        let b = detail.batch
+        if b.steps.isEmpty {
+            wrapped(LandingCardText.timing(b), theme.body(), theme.muted)
+        } else {
+            LandingStepStripView(batch: b, compact: compact, epoch: model.landingPages.detailEpoch)
+        }
+    }
+
+    private func wrapped(_ text: String, _ font: Font, _ color: Color) -> some View {
+        Text(text).font(font).foregroundStyle(color).fixedSize(horizontal: false, vertical: true)
+    }
+
+    private func linked(_ text: String, _ font: Font, _ color: Color? = nil) -> some View {
+        LinkedText(model: model, text: text, font: font, color: color).fixedSize(horizontal: false, vertical: true)
+    }
+
+    @ViewBuilder private func content(_ s: LandingPages.BatchSection) -> some View {
+        switch s {
+        case .header, .steps: EmptyView()
+        case .happening: happening
+        case .tasks: tasks
+        case .redTests: LandingRedTestsSection(tests: Array(detail.redTests))
+        case .repairs: repairs
+        case .stepTimes: LandingBatchStepsSection(steps: Array(detail.steps))
+        case .suiteRuns: LandingSuiteRunsSection(runs: Array(detail.suiteRuns))
+        case .split: split
+        case .why: why
+        case .links: links
+        }
+    }
+
+    private var happening: some View {
+        section("Happening now") {
+            if !detail.batch.suites.isEmpty {
+                folding("Suites") {
+                    ForEach(detail.batch.suites, id: \.name) { s in SuiteLine(suite: s, font: theme.body()) }
                 }
             }
+            ForEach(LandingPages.happeningLines(detail), id: \.self) { l in linked(l, theme.body()) }
         }
-        if !b.suites.isEmpty {
-            section("Suites", folded: true) {
-                ForEach(b.suites, id: \.name) { s in SuiteLine(suite: s, font: theme.body()) }
-            }
-        }
-        if b.hasCi {
-            section("CI") {
-                ForEach(b.ci.workflows, id: \.workflow) { wf in
-                    Text(batchCiText(.with { $0.workflows = [wf] }).replacingOccurrences(of: "CI: ", with: ""))
-                        .font(theme.body()).foregroundStyle(wf.failed > 0 ? theme.attention : theme.text)
+    }
+
+    private var tasks: some View {
+        let items = model.landing?.cards.first { $0.project == detail.batch.project }?.items ?? []
+        let groups = LandingPages.batchTasks(detail, landing: Array(items))
+        return section("Tasks") {
+            ForEach(groups, id: \.label) { g in
+                if !g.label.isEmpty {
+                    wrapped(g.label, theme.small(.semibold), g.kind == "parked" ? theme.attention : theme.muted)
                 }
-                if let c = GithubLinks.ci(b.ci) { GithubWebLink(link: c) }
-            }
-        }
-        let live = GithubLinks.batch(b)
-        let all = GithubLinks.all(Array(d.githubLinks))
-        if !all.isEmpty || !live.isEmpty {
-            section("GitHub") { GithubLinkList(links: all.isEmpty ? live : all) }
-        }
-        if !d.note.isEmpty || !b.note.isEmpty {
-            section("Notes") { Text(d.note.isEmpty ? b.note : d.note).font(theme.body()) }
-        }
-        if !d.baseTip.isEmpty || !d.head.isEmpty {
-            section("Commits", folded: true) {
-                if !d.baseTip.isEmpty { Text("Base \(d.baseTip)").font(theme.small()).foregroundStyle(theme.muted) }
-                if !d.head.isEmpty { Text("Head \(d.head)").font(theme.small()).foregroundStyle(theme.muted) }
+                ForEach(g.items, id: \.task) { i in LandingTaskCard(model: model, item: i) }
             }
         }
     }
 
-    @ViewBuilder private func section<C: View>(_ title: String, folded: Bool = false, @ViewBuilder _ c: () -> C) -> some View {
-        if compact && folded {
+    private var repairs: some View {
+        section("Repairs") {
+            if detail.hasFixLive {
+                ForEach(LandingPages.liveRepairLines(detail.fixLive), id: \.self) { l in linked(l, theme.body()) }
+            }
+            ForEach(Array(detail.fixResults.enumerated()), id: \.offset) { _, r in
+                VStack(alignment: .leading, spacing: 2) {
+                    ForEach(Array(LandingPages.repairLines(r).enumerated()), id: \.offset) { i, l in
+                        linked(l, i == 0 ? theme.body() : theme.small(), i == 0 ? nil : theme.muted)
+                    }
+                }
+            }
+            ForEach(Array(detail.rungs.enumerated()), id: \.offset) { _, r in
+                linked(LandingPages.rungText(r), theme.small(), theme.muted)
+            }
+        }
+    }
+
+    private var split: some View {
+        folding("Split") {
+            ForEach(LandingPages.splitTree(detail.splits), id: \.index) { r in
+                linked(r.text, theme.body()).padding(.leading, CGFloat(r.depth) * theme.spacingLarge)
+                    .accessibilityIdentifier("split-row:\(r.index)")
+            }
+        }
+    }
+
+    private var why: some View {
+        let badges = LandingCards.batchBadges(detail.batch)
+        return section("Why these tasks") {
+            BadgeRow(model: model, chips: batchChips(badges),
+                     lines: badges.keepsOut.map { "keeps out: \($0)" }
+                        + (badges.waitsOn.isEmpty ? [] : ["waits on: \(badges.waitsOn)"]),
+                     rankText: badges.rankText)
+            ForEach(ConflictPlan.batchLines(detail.batch), id: \.self) { l in linked(l, theme.body(), theme.muted) }
+            ForEach(Array(detail.resolverRuns.enumerated()), id: \.offset) { _, r in
+                linked(LandingPages.resolverText(r), theme.small(), theme.muted)
+            }
+        }
+    }
+
+    private var links: some View {
+        let b = detail.batch
+        let github = LandingPages.githubLinks(detail)
+        let note = LandingPages.noteText(detail)
+        return section("Links and commits") {
+            if b.hasCi {
+                ForEach(b.ci.workflows, id: \.workflow) { wf in
+                    wrapped(batchCiText(.with { $0.workflows = [wf] }).replacingOccurrences(of: "CI: ", with: ""),
+                            theme.body(), wf.failed > 0 ? theme.attention : theme.text)
+                }
+            }
+            if !github.isEmpty { GithubLinkList(links: github) }
+            if !note.isEmpty { linked(note, theme.body()) }
+            if !detail.baseTip.isEmpty || !detail.head.isEmpty {
+                folding("Commits") {
+                    if !detail.baseTip.isEmpty { wrapped("Base \(detail.baseTip)", theme.small(), theme.muted) }
+                    if !detail.head.isEmpty { wrapped("Head \(detail.head)", theme.small(), theme.muted) }
+                }
+            }
+        }
+    }
+
+    private func section<C: View>(_ title: String, @ViewBuilder _ c: () -> C) -> some View {
+        VStack(alignment: .leading, spacing: theme.spacingSmall) {
+            Text(title).font(theme.body(.semibold))
+            c()
+        }
+        .frame(maxWidth: .infinity, alignment: .leading)
+        .accessibilityElement(children: .contain)
+        .accessibilityIdentifier("batch-section:\(title)")
+    }
+
+    /// A long part: behind a disclosure in the one-column page.
+    @ViewBuilder private func folding<C: View>(_ title: String, @ViewBuilder _ c: () -> C) -> some View {
+        if wide {
+            section(title, c)
+        } else {
             let inner = c()
             DisclosureGroup {
                 VStack(alignment: .leading, spacing: theme.spacingSmall) { inner }
                     .frame(maxWidth: .infinity, alignment: .leading)
             } label: {
                 Text(title).font(theme.body(.semibold))
-            }
-        } else {
-            VStack(alignment: .leading, spacing: theme.spacingSmall) {
-                Text(title).font(theme.body(.semibold))
-                c()
             }
         }
     }
