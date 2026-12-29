@@ -2311,6 +2311,8 @@ fn run_suite_credited(
                     .any(|t| !quarantined.contains(t) && !ledger_red.contains(t));
                 let mut reuse_note: Option<String> = None;
                 let mut unknown_at_base: Vec<String> = vec![];
+                // Red exit scripts the run at the base did not run (#4311).
+                let mut unchecked_at_base: Vec<String> = vec![];
                 // A whole-suite baseline already known for this base is used as is.
                 let cached = !suite.narrowed
                     && d.store
@@ -2334,6 +2336,37 @@ fn run_suite_credited(
                 let mut seen_at_base: Option<SeenAtBase> = None;
                 let base = if persistent.is_empty() || !unexcused || !who.trust_base {
                     None
+                } else if suite.rerun.is_none() && is_exit_runner(suite) {
+                    // The red scripts by id, on the host that showed them: never the runner's
+                    // selection at the base, nor a baseline of one (#4311).
+                    let ask: Vec<String> = persistent
+                        .iter()
+                        .filter(|t| {
+                            !quarantined.contains(t)
+                                && !ledger_red.contains(t)
+                                && !is_synthetic_case(t)
+                                && crate::exhausted::ran(t)
+                        })
+                        .cloned()
+                        .collect();
+                    let at = exit_at_base(
+                        who,
+                        c_repo,
+                        def,
+                        suite,
+                        &tree.base,
+                        repo_lock,
+                        dev.as_ref(),
+                        &first_host,
+                        &ask,
+                    );
+                    base_ran_on = at.ran_on;
+                    unchecked_at_base = at.unchecked;
+                    at.failing.map(|f| {
+                        f.into_iter()
+                            .filter(|(t, _)| !own_fixes.contains(t))
+                            .collect()
+                    })
                 } else if let (Some(tpl), false) = (suite.rerun.as_deref(), cached) {
                     // Only the tests that failed, not the suite (#494).
                     let ask: Vec<String> = base_ask(
@@ -2549,6 +2582,7 @@ fn run_suite_credited(
                                 test.outcome = "excused".into();
                             }
                         } else if checked_base
+                            && !unchecked_at_base.contains(name)
                             && persistent.contains(name)
                             && !quarantined.contains(name)
                         {
@@ -2843,6 +2877,17 @@ fn run_suite_credited(
                         }
                         if !tests.is_empty() {
                             extra.push_str(&format!(" Failing: {}.", tests.join(", ")));
+                        }
+                        let unchecked: Vec<&str> = tests
+                            .iter()
+                            .filter(|t| unchecked_at_base.contains(t))
+                            .map(String::as_str)
+                            .collect();
+                        if !unchecked.is_empty() {
+                            extra.push_str(&format!(
+                                " Not checked at the base (the base run did not run them): {}.",
+                                unchecked.join(", ")
+                            ));
                         }
                         for (t, was, now) in &changed {
                             extra.push_str(&format!(
