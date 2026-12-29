@@ -125,9 +125,9 @@ impl Runner {
 
     /// An upload from this Mac happened, or may have.
     pub(super) fn local_uploaded(&self, r: &BuildRecord) -> bool {
-        marks(r).into_iter().any(|(job, (state, _))| {
-            state == UNCONFIRMED || (state == PASSED && self.uploads(job))
-        })
+        marks(r)
+            .into_iter()
+            .any(|(job, (state, _))| state == UNCONFIRMED || (state == PASSED && self.uploads(job)))
     }
 
     /// Close the jobs a daemon that is gone left `started`. The build's lock is held, so no
@@ -202,8 +202,7 @@ impl Runner {
                 format!("{name} {NEVER_GOT_A_RUNNER}; building it on this Mac"),
             )?;
             let cancelled = || {
-                self.locks.cancel_asked(&key)
-                    || self.owner_cancelled(job, build).unwrap_or(false)
+                self.locks.cancel_asked(&key) || self.owner_cancelled(job, build).unwrap_or(false)
             };
             let built = local.build(
                 &JobRun {

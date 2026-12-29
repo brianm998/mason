@@ -57,7 +57,11 @@ fn builds(root: &Path, origin: &Path, jobs: &[(&str, Recipe)], slot: Arc<Slot>) 
     let xcodebuild = root.join("xcodebuild");
     executable(&xcodebuild, "#!/bin/sh\necho 'Xcode 27.3'\n");
     let env_file = root.join("release.env");
-    std::fs::write(&env_file, format!("# keys\nexport SIGNING_KEY='{SECRET}'\n")).unwrap();
+    std::fs::write(
+        &env_file,
+        format!("# keys\nexport SIGNING_KEY='{SECRET}'\n"),
+    )
+    .unwrap();
     mode(&env_file, 0o600);
     LocalBuilds {
         cfg: LocalCfg {
@@ -242,10 +246,8 @@ fn a_local_failure_before_upload_goes_back_to_github() {
 fn a_destination_job_that_ran_a_step_is_never_run_here() {
     // A second attempt says an earlier one may have run the job's steps.
     let mut rig = rig("iOS App", "iOS App", "true");
-    rig.fake.set_mapping(&[
-        ("iOS App", "destinations:testflight"),
-        ("Draft", "draft"),
-    ]);
+    rig.fake
+        .set_mapping(&[("iOS App", "destinations:testflight"), ("Draft", "draft")]);
     rig.fake.set_jobs(&["iOS App", "Draft"]);
     rig.fake.set_failures(dropped("iOS App", 2));
     rig.train.runner_wait.max_minutes = 0;
@@ -264,7 +266,10 @@ fn an_interrupted_local_upload_is_unconfirmed_and_not_repeated() {
     rig.fake.script_after_rerun(Scenario::Ready);
     let fin = rig.runner.start(&rig.job()).unwrap();
     assert_eq!(fin.outcome, ReleaseOutcome::Unconfirmed, "{fin:?}");
-    assert!(fin.errors.join(" ").contains("look at the store"), "{fin:?}");
+    assert!(
+        fin.errors.join(" ").contains("look at the store"),
+        "{fin:?}"
+    );
     assert!(rig.runner.retry(&rig.job(), 1).is_err());
     assert_eq!((times_ran(&rig.root), rig.fake.reruns()), (1, 0));
 }

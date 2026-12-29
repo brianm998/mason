@@ -2018,18 +2018,15 @@ impl Runner {
                                     // With a job built here, "all failed jobs" would build
                                     // it again: only the others are asked for.
                                     let asked = if here.is_empty() {
-                                        self.provider.rerun_failed(&run).map(|new| {
-                                            (new, runs.clone(), vec![])
-                                        })
+                                        self.provider
+                                            .rerun_failed(&run)
+                                            .map(|new| (new, runs.clone(), vec![]))
                                     } else {
                                         self.provider.rerun_jobs(&run, &dropped).map(|jobs| {
-                                            let of = |id: &str| {
-                                                runs.iter().find(|x| x.0 == id).cloned()
-                                            };
-                                            let asked = jobs
-                                                .iter()
-                                                .filter_map(|(id, _)| of(id))
-                                                .collect();
+                                            let of =
+                                                |id: &str| runs.iter().find(|x| x.0 == id).cloned();
+                                            let asked =
+                                                jobs.iter().filter_map(|(id, _)| of(id)).collect();
                                             (run.clone(), asked, jobs)
                                         })
                                     };

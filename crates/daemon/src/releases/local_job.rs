@@ -19,7 +19,7 @@ use mason_platform::process::{self, Signal};
 use serde_json::{json, Value};
 use std::collections::BTreeMap;
 use std::fs;
-use std::io::{BufRead, Write};
+use std::io::{Read, Write};
 use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
 use std::sync::{Arc, Mutex};
@@ -132,11 +132,7 @@ fn secrets_of(env: &[(String, String)]) -> Vec<String> {
         }
         if v.contains('\n') {
             let lines = v.lines().map(str::trim);
-            out.extend(
-                lines
-                    .filter(|l| l.len() >= SHORTEST_LINE)
-                    .map(String::from),
-            );
+            out.extend(lines.filter(|l| l.len() >= SHORTEST_LINE).map(String::from));
         }
     }
     out.sort_by_key(|v| std::cmp::Reverse(v.len()));
@@ -304,9 +300,8 @@ fn slug(s: &str) -> String {
 }
 
 fn git(args: &[&str], cwd: &Path) -> Result<(), String> {
-    let o = Command::new("git")
+    let o = mason_landing::git::command_in(cwd)
         .args(args)
-        .current_dir(cwd)
         .stdin(Stdio::null())
         .output()
         .map_err(|e| format!("git: {e}"))?;
@@ -439,7 +434,8 @@ impl LocalBuilds {
         let root = self.releases.join(&self.project).join("local");
         let dir = root.join("clone");
         if !dir.join(".git").exists() {
-            fs::create_dir_all(&root).map_err(|e| format!("cannot make the clone's folder: {e}"))?;
+            fs::create_dir_all(&root)
+                .map_err(|e| format!("cannot make the clone's folder: {e}"))?;
             git(&["clone", "--quiet", &self.source, "clone"], &root)?;
         }
         if let Some(r) = &self.remote {
@@ -620,28 +616,22 @@ impl LocalBuilds {
             let _ = child.wait();
             return self.failed(run, e);
         }
-        let secrets = Arc::new(secrets_of(env));
-        let lock = Arc::new(Mutex::new(()));
-        let (done, drained) = std::sync::mpsc::channel::<()>();
-        let pipes = [
-            child
-                .stdout
-                .take()
-                .map(|o| Box::new(o) as Box<dyn std::io::Read + Send>),
-            child.stderr.take().map(|e| Box::new(e) as _),
-        ];
-        let mut readers = 0;
-        for pipe in pipes.into_iter().flatten() {
-            readers += 1;
-            let (log, mark) = (log.clone(), self.upload_mark(run.tag, run.job));
-            let (secrets, lock, done) = (secrets.clone(), lock.clone(), done.clone());
-            std::thread::spawn(move || {
-                pump(pipe, &log, &mark, &secrets, &lock);
-                let _ = done.send(());
-            });
-        }
+        let mut tails = match tails_of(&mut child) {
+            Ok(t) => t,
+            Err(e) => {
+                let _ = process::signal_group(pid, Signal::Kill);
+                let _ = child.wait();
+                return self.failed(run, e);
+            }
+        };
+        let sink = Sink {
+            log,
+            mark: self.upload_mark(run.tag, run.job),
+            secrets: secrets_of(env),
+        };
         let deadline = Instant::now() + recipe.time_limit;
         let ended = loop {
+            tails.iter_mut().for_each(|t| t.drain(&sink));
             match child.try_wait() {
                 Ok(Some(status)) => break Ok(status),
                 Ok(None) => {}
@@ -662,9 +652,13 @@ impl LocalBuilds {
         // Stragglers go too.
         let _ = process::signal_group(pid, Signal::Kill);
         let _ = child.wait();
-        for _ in 0..readers {
-            let _ = drained.recv_timeout(Duration::from_secs(10));
+        // A process that left the group may hold a pipe open: not for long.
+        let until = Instant::now() + Duration::from_secs(10);
+        while tails.iter().any(|t| t.pipe.is_some()) && Instant::now() < until {
+            tails.iter_mut().for_each(|t| t.drain(&sink));
+            std::thread::sleep(LOOK);
         }
+        tails.iter_mut().for_each(|t| t.flush(&sink));
         match ended {
             Ok(s) if s.success() => Built::Passed {
                 xcode: self.xcode_version(),
@@ -685,27 +679,90 @@ impl LocalBuilds {
     }
 }
 
-/// Copy a pipe into the log, redacted. An upload's start marker is kept as a file.
-fn pump(
-    pipe: Box<dyn std::io::Read + Send>,
-    log: &Path,
-    mark: &Path,
-    secrets: &[String],
-    lock: &Mutex<()>,
-) {
-    let mut pipe = std::io::BufReader::new(pipe);
-    let mut buf = vec![];
-    while matches!(pipe.read_until(b'\n', &mut buf), Ok(n) if n > 0) {
-        let line = String::from_utf8_lossy(&buf).trim_end().to_string();
-        buf.clear();
-        let _g = lock.lock().unwrap_or_else(|e| e.into_inner());
-        let uploading = parse_marker(&line)
+/// Where a command's output goes: the log, redacted, and the mark of an upload's start.
+struct Sink {
+    log: PathBuf,
+    mark: PathBuf,
+    secrets: Vec<String>,
+}
+
+impl Sink {
+    fn line(&self, bytes: &[u8]) {
+        let line = String::from_utf8_lossy(bytes);
+        let line = line.trim_end();
+        let uploading = parse_marker(line)
             .is_some_and(|m| m.name.starts_with("destinations") && m.state != MarkerState::Skip);
         if uploading {
-            let _ = fs::write(mark, "");
+            let _ = fs::write(&self.mark, "");
         }
-        if let Ok(mut f) = fs::OpenOptions::new().create(true).append(true).open(log) {
-            let _ = writeln!(f, "{}", redact(&line, secrets));
+        if let Ok(mut f) = fs::OpenOptions::new()
+            .create(true)
+            .append(true)
+            .open(&self.log)
+        {
+            let _ = writeln!(f, "{}", redact(line, &self.secrets));
         }
     }
+}
+
+/// One of the command's pipes, read without waiting; `None` once it is closed.
+struct Tail {
+    pipe: Option<Box<dyn Read>>,
+    buf: Vec<u8>,
+}
+
+impl Tail {
+    /// Take what is there now.
+    fn drain(&mut self, sink: &Sink) {
+        let mut chunk = [0u8; 8192];
+        // Bounded, so a command that never stops writing is still watched.
+        for _ in 0..256 {
+            let Some(pipe) = &mut self.pipe else {
+                break;
+            };
+            match pipe.read(&mut chunk) {
+                Ok(0) => self.pipe = None,
+                Ok(n) => self.buf.extend_from_slice(&chunk[..n]),
+                Err(e) if e.kind() == std::io::ErrorKind::Interrupted => {}
+                Err(e) if e.kind() == std::io::ErrorKind::WouldBlock => break,
+                Err(_) => self.pipe = None,
+            }
+            while let Some(end) = self.buf.iter().position(|b| *b == b'\n') {
+                let line: Vec<u8> = self.buf.drain(..=end).collect();
+                sink.line(&line);
+            }
+        }
+    }
+
+    /// The last line, which no newline ended.
+    fn flush(&mut self, sink: &Sink) {
+        if !self.buf.is_empty() {
+            sink.line(&std::mem::take(&mut self.buf));
+        }
+    }
+}
+
+#[cfg(unix)]
+fn tails_of(child: &mut std::process::Child) -> Result<Vec<Tail>, String> {
+    use nix::fcntl::{fcntl, FcntlArg, OFlag};
+    let cannot = |e| format!("cannot read the command's output: {e}");
+    let mut out = vec![];
+    let tail = |pipe: Box<dyn Read>| Tail {
+        pipe: Some(pipe),
+        buf: vec![],
+    };
+    if let Some(o) = child.stdout.take() {
+        fcntl(&o, FcntlArg::F_SETFL(OFlag::O_NONBLOCK)).map_err(cannot)?;
+        out.push(tail(Box::new(o)));
+    }
+    if let Some(e) = child.stderr.take() {
+        fcntl(&e, FcntlArg::F_SETFL(OFlag::O_NONBLOCK)).map_err(cannot)?;
+        out.push(tail(Box::new(e)));
+    }
+    Ok(out)
+}
+
+#[cfg(not(unix))]
+fn tails_of(_child: &mut std::process::Child) -> Result<Vec<Tail>, String> {
+    Err("a release job is only built on Unix".into())
 }
