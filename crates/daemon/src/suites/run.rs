@@ -1845,7 +1845,7 @@ pub(super) fn run_remote(
                         if let Ok(r) = parse(s.parser, &ran.output, s) {
                             let n = r.executed() as u64;
                             d.progress_sub(step, &s.name, None, |x| {
-                                x.unit = "tests".into();
+                                x.unit.clone_from(&s.unit);
                                 x.done = Figure::counted(n);
                                 x.total = Figure::counted(n);
                             });
@@ -1924,6 +1924,7 @@ pub(super) fn run_on_node(
         Stop::Gone => Some(rm::StopWhy::Gone),
     };
     // Live counts, for progress only: the verdict is the full parse at the end.
+    let unit = watch.map_or("tests", |w| w.unit.as_str());
     let name = watch.map(|w| w.name.clone()).unwrap_or_default();
     let mut live = watch.and_then(|w| LiveCount::new(w.parser, w));
     // Which group of a multi-group batch command runs (display only, #2258).
@@ -1951,7 +1952,7 @@ pub(super) fn run_on_node(
         }
         if let (Some(run), Some(l)) = (run, live.as_mut()) {
             l.feed(b);
-            suite_counts(d, run, &name, l);
+            suite_counts(d, run, &name, unit, l);
         }
     };
     // A task's test step of a suite with shards is split as its checks are: the shards the node
@@ -2289,6 +2290,7 @@ pub(super) fn run_hosted_once(
             // Which group of a multi-group batch command runs (display only, #2258).
             let mut groups = crate::batch_progress::GroupFeed::new(id, cmd);
             let mut lint = crate::batch_progress::LintFeed::new(id, cmd);
+            let unit = watch.map_or("tests", |w| w.unit.as_str());
             let name = watch.map(|w| w.name.clone()).unwrap_or_default();
             // A suite's build run: its output counts units compiled (display only).
             let mut building = crate::buildfeed::building_now()
@@ -2305,12 +2307,14 @@ pub(super) fn run_hosted_once(
                 }
                 if let Some(l) = live.as_mut() {
                     l.feed(&old);
-                    suite_counts(d, run, &name, l);
+                    suite_counts(d, run, &name, unit, l);
                 }
             }
             let _tail = watch.and_then(|w| w.progress.as_ref()).map(|f| {
-                let (d, name) = (d.clone(), name.clone());
-                FileTail::start(cwd.join(f), move |r| suite_report(&d, run, &name, &r))
+                let (d, name, unit) = (d.clone(), name.clone(), unit.to_owned());
+                FileTail::start(cwd.join(f), move |r| {
+                    suite_report(&d, run, &name, &unit, &r)
+                })
             });
             let observe = &mut |off, b: &[u8]| {
                 d.progress_observe(run, id, off, b);
@@ -2325,7 +2329,7 @@ pub(super) fn run_hosted_once(
                 }
                 if let Some(l) = live.as_mut() {
                     l.feed(b);
-                    suite_counts(d, run, &name, l);
+                    suite_counts(d, run, &name, unit, l);
                 }
             };
             collect_to_file_until(&dir, &log, &exit, observe, Some(&|| d.is_shutting_down()))
@@ -2414,11 +2418,11 @@ pub(super) fn raise_total(s: &mut SubProgress) {
 
 /// A suite's live count, as its sub-count: passed out of what is expected, with the
 /// failed and skipped in the message. A count the suite itself reports is kept.
-pub(super) fn suite_counts(d: &Arc<Daemon>, run: StepRunId, name: &str, l: &LiveCount) {
+pub(super) fn suite_counts(d: &Arc<Daemon>, run: StepRunId, name: &str, unit: &str, l: &LiveCount) {
     let c = l.counts();
     d.progress_sub(run, name, None, |s| {
         if s.done.source != Source::Reported {
-            s.unit = "tests".into();
+            s.unit = unit.into();
             s.done = Figure::counted(c.passed);
         }
         raise_total(s);
@@ -2433,13 +2437,13 @@ pub(super) fn suite_counts(d: &Arc<Daemon>, run: StepRunId, name: &str, l: &Live
 }
 
 /// A line of a suite's own progress file.
-pub(super) fn suite_report(d: &Arc<Daemon>, run: StepRunId, name: &str, r: &Report) {
+pub(super) fn suite_report(d: &Arc<Daemon>, run: StepRunId, name: &str, unit: &str, r: &Report) {
     let msg = r.message.as_ref().map(|m| format!("{name}: {m}"));
     d.progress_sub(run, name, msg, |s| {
         if let Some(u) = &r.unit {
             s.unit = u.clone();
         } else if s.unit.is_empty() {
-            s.unit = "tests".into();
+            s.unit = unit.into();
         }
         if let Some(n) = r.done {
             s.done = Figure::reported(n);
@@ -4246,7 +4250,7 @@ pub(super) fn run_once(c: &Ctx, again: &std::cell::Cell<bool>, pass: u32) {
         .filter(|s| s.selected)
         .map(|s| SubProgress {
             name: s.suite.name.clone(),
-            unit: "tests".into(),
+            unit: s.suite.unit.clone(),
             done: Figure::counted(0),
             total: expected_total(d, &c.project.id, &s.suite, &base),
             ..SubProgress::default()

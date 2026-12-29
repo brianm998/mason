@@ -55,7 +55,8 @@ fun IntakePage(model: MonitorModel) {
     Scrolling(model) {
         Column(Modifier.testTag("intake-page"), verticalArrangement = Arrangement.spacedBy(theme.spacing)) {
             Section(SectionPages.title("intake")) {
-                if (groups.isEmpty()) Text("Nothing is waiting in intake.", style = theme.body(color = theme.muted))
+                if (model.sidebar == null) ViewLoading(model, mason.monitor.AwaitedView.Sidebar, SectionPages.title("intake"))
+                else if (groups.isEmpty()) Text("Nothing is waiting in intake.", style = theme.body(color = theme.muted))
                 if (model.intakeNeedsYouCount > 0) {
                     Text("${model.intakeNeedsYouCount} need you", style = theme.body(FontWeight.SemiBold, theme.attention),
                         modifier = Modifier.testTag("intake:needs-you-count"))

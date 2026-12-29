@@ -1,6 +1,7 @@
 # 3693: the test step's exit scripts depend on the testing level
 
-Status: accepted (task 3872). It records what the code and decisions 1762 and 3116 already do together; no behaviour changes.
+Status: accepted (task 3872). It records what the code and decisions 1762 and 3116 already do together; no behaviour changes. Amended by
+4060: a filed `full` no longer runs the wide pick in the test step.
 
 ## Question
 
