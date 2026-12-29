@@ -140,19 +140,23 @@ fn five_planned_suites_two_held_for_a_node_read_suite_k_of_5_and_why_they_wait()
                 Some((mason_daemon::nodewait::Why::Full, now())),
             );
         }
-        let c = line(&w, b).and_then(|l| l.current_step);
+        let l = line(&w, b);
         for id in &ids {
             mason_daemon::nodewait::set_waiting(id, None);
         }
-        match c {
+        let current = l.as_ref().and_then(|l| l.current_step.clone());
+        match current {
             Some(c) if c.progress.is_some() && !c.waiting.is_empty() => {
-                found = Some(c);
+                found = Some((c, l));
                 true
             }
             _ => false,
         }
     });
-    let c = found.unwrap();
+    let (c, l) = found.unwrap();
+    let l = l.expect("the batch's line");
+    assert!(l.card_text.ends_with("suite 1 of 5"), "{l:?}");
+    assert!(l.card_progress.is_some(), "{l:?}");
     let p = c.progress.clone().expect("a figure for the planned suites");
     assert_eq!((p.total, p.unit.as_str()), (5, "suites"), "{c:?}");
     assert!(c.detail.starts_with("suite 1 of 5"), "{c:?}");

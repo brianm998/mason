@@ -131,11 +131,20 @@ pub fn check_of(signature: &str) -> Option<&str> {
     (!check.is_empty() && !check.starts_with("release:")).then_some(check)
 }
 
+/// Every signature a body's markers name: a task that several reds joined has one per check.
+pub fn signatures_of(body: &str) -> impl Iterator<Item = &str> {
+    body.lines()
+        .map(str::trim)
+        .filter_map(|l| l.strip_prefix(MARK))
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+}
+
 /// The checks the bodies' markers name, once each, in order.
 pub fn checks_of<'a>(bodies: impl IntoIterator<Item = &'a str>) -> Vec<String> {
     let mut out: Vec<String> = vec![];
     for b in bodies {
-        if let Some(c) = signature_of(b).and_then(check_of) {
+        for c in signatures_of(b).filter_map(check_of) {
             if !out.iter().any(|x| x == c) {
                 out.push(c.to_string());
             }

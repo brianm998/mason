@@ -1,7 +1,8 @@
 // SPDX-License-Identifier: GPL-3.0-or-later
 
-//! The owner's hold on one task's landing (task 4179): `mason task hold <id>`, lifted with
-//! `--off`. Everything before landing goes on; only landing waits. The hold is kept in
+//! A hold on one task's landing (task 4179): `mason task hold <id>`, lifted with `--off`.
+//! Landing sets one itself when two runs in a row were cut off with no test failing (decision
+//! 4168). Everything before landing goes on; only landing waits. The hold is kept in
 //! `task_overrides` under [`KEY`] (the reason as value), so it survives a restart, and it has no
 //! expiry: something outside MASON must happen first.
 
@@ -10,7 +11,7 @@ use mason_core::{State, TaskId};
 use std::sync::Arc;
 
 /// The `task_overrides` key. `mason task override` refuses it (`check_override`), so only the
-/// owner's route sets or clears it.
+/// owner's route and [`after_timeouts`] set it, and only the owner clears it.
 pub const KEY: &str = "landing_hold";
 /// The class of the wait a held task shows.
 pub const CLASS: &str = "landing-hold";
@@ -45,6 +46,17 @@ pub fn of(d: &Daemon, task: TaskId) -> Option<Hold> {
             reason,
             since_ms,
         })
+}
+
+/// Hold a member of a batch that proved nothing: it was cut off twice. The batch queues it no
+/// more, so this does not restart its step.
+pub(crate) fn after_timeouts(d: &Daemon, task: TaskId, reason: &str) {
+    if let Err(error) = d
+        .store
+        .set_task_override(task.0, KEY, reason, "MASON", now_ms())
+    {
+        tracing::warn!(task = task.0, %error, "could not hold the task after two timeouts");
+    }
 }
 
 /// Why Land now and force are refused for a held task.

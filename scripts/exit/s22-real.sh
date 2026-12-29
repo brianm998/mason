@@ -52,7 +52,7 @@ command = "cargo mutants -p mason-core --no-shuffle -j2"
 timeout_s = 7200
 $live
 TOML
-"$bin/masond" --data-dir "$root/d" --config-dir "$root/c" --owner "${USER:-owner}" 2>>"$root/masond.log" &
+"$bin/masond" --port 0 --data-dir "$root/d" --config-dir "$root/c" --owner "${USER:-owner}" 2>>"$root/masond.log" &
 daemon=$!
 daemon_wait "$daemon" "$root/masond.log" m status || exit 1
 m pause --mode claims --for 2h >/dev/null

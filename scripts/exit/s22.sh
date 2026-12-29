@@ -17,6 +17,7 @@ set -Eeuo pipefail
 . "$(dirname "${BASH_SOURCE[0]}")/../lib/e2e.sh"
 cd "$(git rev-parse --show-toplevel)"
 root=$(mktemp -d /tmp/mason-s22.XXXXXX); daemon=""
+e2e_env "$root"
 cleanup() {
   rc=$?  # a silent exit says where it came from, and the daemon's log is shown with it
   if [ "$rc" -ne 0 ]; then echo "s22: exiting $rc (last command: ${BASH_COMMAND:-?})" >&2; tail -n 20 "$root/masond.log" >&2 2>/dev/null || true; fi

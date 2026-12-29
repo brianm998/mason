@@ -291,9 +291,66 @@ pub fn view(d: &Daemon, w: &World, now: u64) -> Vec<Value> {
         .collect()
 }
 
-/// The alerts: one per project whose pause ran out its cap with the fix still live.
-pub fn alerts(d: &Daemon, w: &World, now: u64) -> Vec<(String, String, String)> {
+/// One alert per post-land hold that has passed `post_land_hold_max_s` and still holds (#4344).
+/// The key carries the hold's start, so a renewed hold is not told again.
+fn post_land_alerts(d: &Daemon, w: &World, now: u64) -> Vec<(String, String, String)> {
     d.projects()
+        .into_iter()
+        .filter_map(|(pid, p)| {
+            let hold = d
+                .landing()
+                .post_land_hold(pid)
+                .filter(|h| h.past_limit(p.post_land_hold_max_s, now))?;
+            if known_reds_fixes(d, w, pid, &hold.red).is_some() {
+                return None;
+            }
+            let red: Vec<&str> = hold
+                .red
+                .iter()
+                .map(|(s, t)| if t.is_empty() { s } else { t }.as_str())
+                .collect();
+            let red = if red.is_empty() {
+                hold.reason.clone()
+            } else {
+                red.join(", ")
+            };
+            let fix = match hold.fix {
+                Some(n) => match w.tasks.get(&TaskId(n)) {
+                    Some(t) => format!("fix #{n} is {}", fix_state(w, t)),
+                    None => format!("fix #{n} is not known"),
+                },
+                None => "no fix task".to_string(),
+            };
+            Some((
+                format!("post-land-hold-lifted:{}:{}", p.id, hold.since),
+                "long_wait".to_string(),
+                format!(
+                    "{}: still red after {} h: {red}; {fix}. New tasks are admitted again and every batch is tested before it lands (`post_land_hold_max_s`)",
+                    p.id,
+                    now.saturating_sub(hold.since) / 3_600_000
+                ),
+            ))
+        })
+        .collect()
+}
+
+/// Where a hold's fix task stands, in words.
+fn fix_state(w: &World, t: &Task) -> String {
+    let mut s = format!("{:?}", t.state).to_lowercase();
+    if t.paused {
+        s.push_str(", paused");
+    }
+    if w.owner_actions.contains_key(&t.id) || t.activity == Activity::Waiting(WaitReason::Owner) {
+        s.push_str(", waiting for the owner");
+    }
+    s
+}
+
+/// The alerts: one per project whose pause ran out its cap with the fix still live, and one per
+/// post-land hold past its limit.
+pub fn alerts(d: &Daemon, w: &World, now: u64) -> Vec<(String, String, String)> {
+    let mut out: Vec<_> = d
+        .projects()
         .into_iter()
         .filter_map(|(pid, p)| {
             let pause = past_cap(w, pid, p.red_pause_max_s, now)?;
@@ -311,7 +368,9 @@ pub fn alerts(d: &Daemon, w: &World, now: u64) -> Vec<(String, String, String)> 
                 ),
             ))
         })
-        .collect()
+        .collect();
+    out.extend(post_land_alerts(d, w, now));
+    out
 }
 
 #[cfg(test)]

@@ -11,6 +11,7 @@
 
 use crate::daemon::Daemon;
 use std::collections::{HashMap, HashSet};
+use std::sync::Mutex;
 
 /// One process from `ps`.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -138,6 +139,91 @@ impl Tracker {
     /// Forget holders that are gone.
     pub fn keep(&mut self, live: &HashSet<String>) {
         self.seen.retain(|k, _| live.contains(k));
+    }
+}
+
+/// What the restart guard knows of each command host's processes: did they use CPU lately? A
+/// test program that writes nothing until it ends is alive while they do.
+#[derive(Default)]
+pub struct HostCpu {
+    seen: Mutex<HashMap<String, CpuSeen>>,
+}
+
+#[derive(Default)]
+struct CpuSeen {
+    /// pid -> CPU ms at the last reading.
+    procs: HashMap<u32, u64>,
+    read_at: u64,
+    worked_at: Option<u64>,
+}
+
+impl HostCpu {
+    /// Note a reading of `(pid, CPU ms)` for the processes of host `id`. It counts as work when
+    /// the processes also in the last reading used at least [`IDLE_SHARE_PCT`]% of a core since.
+    /// A first reading says nothing, and one older than the last is ignored.
+    pub fn observe(&self, id: &str, procs: &[(u32, u64)], now: u64) {
+        let mut seen = self.seen.lock().unwrap_or_else(|e| e.into_inner());
+        let e = seen.entry(id.to_string()).or_default();
+        if now < e.read_at {
+            return;
+        }
+        // A process that ended has passed its time to its parent (`ps -S`).
+        let used: u64 = procs
+            .iter()
+            .filter_map(|(pid, ms)| e.procs.get(pid).map(|last| ms.saturating_sub(*last)))
+            .sum();
+        if used > 0 && used * 100 >= (now - e.read_at) * IDLE_SHARE_PCT {
+            e.worked_at = Some(now);
+        }
+        e.procs = procs.iter().copied().collect();
+        e.read_at = now;
+    }
+
+    /// When the processes of host `id` were last seen to use CPU.
+    pub fn worked_at(&self, id: &str) -> Option<u64> {
+        let seen = self.seen.lock().unwrap_or_else(|e| e.into_inner());
+        seen.get(id).and_then(|e| e.worked_at)
+    }
+
+    /// Forget hosts that are gone.
+    fn keep(&self, live: &HashSet<String>) {
+        let mut seen = self.seen.lock().unwrap_or_else(|e| e.into_inner());
+        seen.retain(|k, _| live.contains(k));
+    }
+}
+
+/// Read the CPU time of every running command host's processes into [`Daemon::host_cpu`].
+pub fn sample_hosts(d: &Daemon, now: u64) {
+    let hosts: Vec<_> = mason_step_host::registry::Registry::new(d.cfg.hosts_dir())
+        .scan()
+        .unwrap_or_default()
+        .into_iter()
+        .filter(|h| h.state == mason_step_host::registry::HostState::Running)
+        .filter(|h| !is_agent_host(&h.info.id) && h.info.child_pid > 0)
+        .collect();
+    d.host_cpu
+        .keep(&hosts.iter().map(|h| h.info.id.clone()).collect());
+    if hosts.is_empty() {
+        return;
+    }
+    // As in [`check`]: the sampling thread's latest table, or our own without it.
+    let shared = crate::cputasks::recent_table();
+    let own;
+    let procs: &[Proc] = match &shared {
+        Some(t) => &t.procs,
+        None => {
+            own = read_ps();
+            &own
+        }
+    };
+    for h in &hosts {
+        let tree: Vec<(u32, u64)> = tree_of(procs, h.info.child_pid)
+            .iter()
+            .map(|p| (p.pid, p.cpu_ms))
+            .collect();
+        if !tree.is_empty() {
+            d.host_cpu.observe(&h.info.id, &tree, now);
+        }
     }
 }
 

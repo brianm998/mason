@@ -104,6 +104,7 @@ pub fn script(b: &Bundle) -> String {
 }
 
 /// Reads the per-member results back from a bundle script's output.
+/// The output marker carries each suite’s exit status through a shared shell.
 pub fn parse_results(output: &str) -> Vec<MemberResult> {
     output
         .lines()

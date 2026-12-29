@@ -15,6 +15,7 @@ pub mod batch;
 pub mod config;
 pub mod direct;
 pub mod edit;
+pub mod funcs;
 pub mod gate;
 pub mod git;
 pub mod jsonunion;
