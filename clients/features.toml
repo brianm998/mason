@@ -502,6 +502,15 @@ android = "todo"
 platform_reason = "The Swift and iOS monitors share the small cards; the Compose monitor keeps its fuller batch block and the Android phone app lists tasks as lines"
 android_reason = "Not in the Android phone app yet: it has no landing batch block or batch page for it"
 
+[feature.landing-queue-page]
+description = "A project's card on the Landing page shows the next two planned batches as small dashed cards (heading, task count, when it starts, else lands, else why it ends) and how many more tasks wait; they open the 'Landing queue' page with every planned group (badges, times, Close window) and unplanned task as task cards"
+swift = "done"
+compose = "todo"
+ios = "done"
+android = "todo"
+platform_reason = "The Swift and iOS monitors have the page; the Compose monitor lists the waiting tasks on the project card and the Android phone app lists tasks as lines"
+android_reason = "Not in the Android phone app yet: it has no landing project card or queue page for it"
+
 [feature.landing-develop-red]
 description = "Each project's landing card says what is known red on its base (\"develop red at <commit>: N tests (fix #A)\"), and each red test of a batch says what is known of it on the base"
 swift = "done"
@@ -512,7 +521,7 @@ platform_reason = "The Android phone app has no landing card or batch page yet; 
 android_reason = "Not in the Android phone app yet: it has no landing batch screen for it"
 
 [feature.landing-conflict-plan]
-description = "Waiting tasks on the landing views show conflict badges (predicted, semantic, resolved ahead) with the evidence on hover or in the detail, a 'difficult' chip with its reason, and each batch line and batch page show the plan note and how many tasks it held out (Swift and iOS: the Landing page's batch card does not, the batch page does)"
+description = "Waiting tasks on the landing views show conflict badges (predicted, semantic, resolved ahead) with the evidence on hover or in the detail, a 'difficult' chip with its reason, and each batch line and batch page show the plan note and how many tasks it held out (Swift and iOS: the waiting tasks' badges are on the Landing queue page; the Landing page's batch card shows no plan note, the batch page does)"
 swift = "done"
 compose = "done"
 ios = "todo"
@@ -641,7 +650,7 @@ platform_reason = "The desktop monitors move to Express first; the iOS Land now 
 android_reason = "The Android monitor keeps its Land now buttons until a mobile follow-up"
 
 [feature.landing-close-window]
-description = "A Close window button on the Landing page's next planned group while it waits out the batch window, on owner devices where the daemon offers it (can_close_window): a one-line confirm, then the pending states; the group forms at once and lands the normal way, with its tests, no override and no debt (unlike Land now)"
+description = "A Close window button on the next planned group (Swift and iOS: on the Landing queue page; Compose: on the Landing page) while it waits out the batch window, on owner devices where the daemon offers it (can_close_window): a one-line confirm, then the pending states; the group forms at once and lands the normal way, with its tests, no override and no debt (unlike Land now)"
 swift = "done"
 compose = "done"
 ios = "done"
