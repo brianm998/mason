@@ -119,8 +119,10 @@ fn test_host(d: &Arc<Daemon>, t: TaskId) -> String {
 /// No real process has this pid.
 fn read_cpu(d: &Arc<Daemon>, t: TaskId, now: u64, first_ms: u64, second_ms: u64) {
     let id = test_host(d, t);
-    d.host_cpu.observe(&id, &[(u32::MAX, first_ms)], now - 120_000);
-    d.host_cpu.observe(&id, &[(u32::MAX, second_ms)], now - 60_000);
+    d.host_cpu
+        .observe(&id, &[(u32::MAX, first_ms)], now - 120_000);
+    d.host_cpu
+        .observe(&id, &[(u32::MAX, second_ms)], now - 60_000);
 }
 
 #[test]

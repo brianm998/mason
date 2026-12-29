@@ -58,7 +58,14 @@ fn hosted_commands_use_the_scratch_environment() {
     assert!(result.passed, "{}", result.output);
     for name in ["home", "codex", "tmp", "stubs"] {
         let path = root.join(name);
-        assert!(result.output.lines().any(|line| line == path.to_str().unwrap()), "{}", result.output);
+        assert!(
+            result
+                .output
+                .lines()
+                .any(|line| line == path.to_str().unwrap()),
+            "{}",
+            result.output
+        );
     }
 }
 

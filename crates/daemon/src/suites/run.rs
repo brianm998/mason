@@ -89,8 +89,7 @@ pub(super) fn without_cleared_hangs(
     own_selected: &[String],
 ) -> Vec<String> {
     again.retain(|n| {
-        !cleared.contains(n)
-            || hang_of(n).is_some_and(|t| own_selected.iter().any(|o| o == t))
+        !cleared.contains(n) || hang_of(n).is_some_and(|t| own_selected.iter().any(|o| o == t))
     });
     again
 }
@@ -3033,16 +3032,7 @@ pub(super) fn rerun_failing(
     };
     note_attempt(who, "r", &suite.name, &id, &want);
     let mut report = crate::batch_red_tests::Report::default();
-    let ran = run_tests_alone_in(
-        who,
-        suite,
-        cwd,
-        &left,
-        &id,
-        false,
-        dev,
-        Some(&mut report),
-    );
+    let ran = run_tests_alone_in(who, suite, cwd, &left, &id, false, dev, Some(&mut report));
     passed.extend(report.passes.remove(&suite.name).unwrap_or_default());
     let mut still = match ran {
         Rerun::Ran(v) => v,

@@ -176,7 +176,12 @@ impl Incident {
 
     /// The card's line: the names, the age, the fix and the state.
     pub fn line(&self, base: &str, now: u64) -> String {
-        let mut what: Vec<String> = self.names.iter().take(3).map(|n| format!("`{n}`")).collect();
+        let mut what: Vec<String> = self
+            .names
+            .iter()
+            .take(3)
+            .map(|n| format!("`{n}`"))
+            .collect();
         if self.names.len() > 3 {
             what.push(format!("and {} more", self.names.len() - 3));
         }
@@ -197,10 +202,7 @@ impl Incident {
         } else {
             format!(" {}", what.join(", "))
         };
-        format!(
-            "{base} red for {age}:{what} ({fix}, {})",
-            self.state.name()
-        )
+        format!("{base} red for {age}:{what} ({fix}, {})", self.state.name())
     }
 }
 
@@ -256,7 +258,10 @@ fn landed(t: &Task) -> bool {
 /// Set each unclosed incident's state from its fix task.
 fn refresh(d: &Daemon, list: &mut [Incident]) {
     for i in list.iter_mut().filter(|i| i.state != Status::Closed) {
-        let done = i.fix.and_then(|n| task_of(d, n)).is_some_and(|t| landed(&t));
+        let done = i
+            .fix
+            .and_then(|n| task_of(d, n))
+            .is_some_and(|t| landed(&t));
         i.state = if done {
             Status::FixLanded
         } else {
@@ -326,7 +331,9 @@ fn failing_lines(output: &str) -> String {
             let low = l.to_lowercase();
             !low.contains("0 failed")
                 && !l.trim_start().starts_with("PASS")
-                && ["fail", "panicked", "error"].iter().any(|w| low.contains(w))
+                && ["fail", "panicked", "error"]
+                    .iter()
+                    .any(|w| low.contains(w))
         })
         .collect::<Vec<_>>()
         .join("\n")
@@ -471,9 +478,10 @@ fn hold(d: &Daemon, list: &mut Vec<Incident>, task: u64, red: &Red) {
                 return;
             };
             absorb(i, red);
-            if i.fix.and_then(|n| task_of(d, n)).is_none_or(|t| {
-                t.state.is_terminal() && !landed(&t)
-            }) {
+            if i.fix
+                .and_then(|n| task_of(d, n))
+                .is_none_or(|t| t.state.is_terminal() && !landed(&t))
+            {
                 i.fix = Some(task);
             }
         }
@@ -640,7 +648,8 @@ pub fn on_verdict(d: &Arc<Daemon>, pid: ProjectId, v: &crate::base_verdict::Verd
                     r.source == "base" && r.project == p.id && r.expires_at > now && &r.test == n
                 })
             };
-            let real_commit = |rev: &str| git::rev_parse(&p.path, &format!("{rev}^{{commit}}")).ok();
+            let real_commit =
+                |rev: &str| git::rev_parse(&p.path, &format!("{rev}^{{commit}}")).ok();
             for i in list.iter_mut().filter(|i| i.state != Status::Closed) {
                 let newer = real_commit(&i.last_bad)
                     .is_some_and(|at| !git::is_ancestor(&p.path, at.trim(), &v.sha));
@@ -660,7 +669,8 @@ pub fn on_verdict(d: &Arc<Daemon>, pid: ProjectId, v: &crate::base_verdict::Verd
                     .filter(|r| i.names.contains(&r.test))
                     .map(|r| r.test.clone())
                     .collect();
-                let (Some(first), Some(task)) = (v.reds.iter().find(|r| still.contains(&r.test)), i.fix)
+                let (Some(first), Some(task)) =
+                    (v.reds.iter().find(|r| still.contains(&r.test)), i.fix)
                 else {
                     continue;
                 };

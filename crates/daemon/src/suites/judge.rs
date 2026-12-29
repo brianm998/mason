@@ -1091,7 +1091,8 @@ pub(super) fn record_known_red(
             .or(base_ran_on.filter(|r| crate::node_exec::node_in(r).is_some())),
         follows: None,
     };
-    let fixes = crate::basecheck::record_red_in(&who.d, ledger_suite, &seen, tests, &errors, output);
+    let fixes =
+        crate::basecheck::record_red_in(&who.d, ledger_suite, &seen, tests, &errors, output);
     let named: Vec<String> = fixes
         .iter()
         .filter_map(|(t, f)| f.as_ref().map(|f| format!("{t}: {}", f.text())))

@@ -479,7 +479,12 @@ fn a_hold_past_its_limit_alerts_once() {
     let says = Says::new(OTHER, RED);
     let w = held_without_fix(&says, "post_land_hold_max_s = 7200\n");
     let since = since_of(&w.d);
-    let fix = w.d.landing().post_land_hold(pid(&w.d)).unwrap().fix.unwrap();
+    let fix =
+        w.d.landing()
+            .post_land_hold(pid(&w.d))
+            .unwrap()
+            .fix
+            .unwrap();
     assert!(hold_alerts(&w.d, since + 2 * HOUR - 1).is_empty());
     let first = hold_alerts(&w.d, since + 2 * HOUR);
     assert_eq!(first.len(), 1, "{first:?}");

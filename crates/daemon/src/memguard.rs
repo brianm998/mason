@@ -339,7 +339,10 @@ mod tests {
         let (reader, steps) = two_steps();
         let (s, pid, mb) = victim(&reader, &steps, 256 * GB).unwrap();
         assert_eq!((name_of(&s.dir), pid, mb), ("b".into(), B + 1, 102 * GB));
-        assert!(victim(&reader, &steps[..1], 256 * GB).is_none(), "2 GB is not the cause");
+        assert!(
+            victim(&reader, &steps[..1], 256 * GB).is_none(),
+            "2 GB is not the cause"
+        );
         assert!(victim(&reader, &steps[..1], 64 * GB).is_some());
         assert!(victim(&reader, &[], 256 * GB).is_none());
     }
@@ -349,21 +352,32 @@ mod tests {
         let d = tempfile::tempdir().unwrap();
         let host = d.path().join("t7-test-r1");
         std::fs::create_dir(&host).unwrap();
-        let mut stop = Stop::new(Why::Limit { limit_mb: 32 * GB }, u32::MAX, 40 * GB, &host, true);
+        let mut stop = Stop::new(
+            Why::Limit { limit_mb: 32 * GB },
+            u32::MAX,
+            40 * GB,
+            &host,
+            true,
+        );
         stop.program = "/usr/bin/java".into();
         stop.write(&host).unwrap();
         let g = Memguard::default();
         g.collect(&[d.path().to_path_buf(), d.path().join("none")], stop.at_ms);
         let alerts = g.alerts();
         assert_eq!(alerts.len(), 1, "{alerts:?}");
-        assert_eq!(alerts[0].0, format!("memory_stop:t7-test-r1:{}", stop.at_ms));
+        assert_eq!(
+            alerts[0].0,
+            format!("memory_stop:t7-test-r1:{}", stop.at_ms)
+        );
         assert_eq!(alerts[0].1, "environment");
         assert_eq!(
             mason_core::notify::place_of(&alerts[0].0, &alerts[0].1),
             mason_core::notify::Place::Header
         );
         assert!(
-            alerts[0].2.starts_with("t7-test-r1: stopped at the memory limit: java"),
+            alerts[0]
+                .2
+                .starts_with("t7-test-r1: stopped at the memory limit: java"),
             "{alerts:?}"
         );
         g.collect(&[d.path().to_path_buf()], stop.at_ms + SHOWN_MS);

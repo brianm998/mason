@@ -2038,22 +2038,21 @@ pub fn parse_release_window(text: &str) -> Result<ReleaseWindowCfg, String> {
                 let (h, m) = (h.parse::<u32>().ok()?, m.parse::<u32>().ok()?);
                 (h < 24 && m < 60 && s.len() == 5).then_some(h * 60 + m)
             })
-            .ok_or_else(|| {
-                format!("daemon.toml: release_window.{k} must be a time like \"23:00\"")
-            })
+            .ok_or_else(|| format!("daemon.toml: release_window.{k} must be a time like \"23:00\""))
     };
     for (k, v) in t.iter() {
         match k {
             "mode" => {
-                c.mode = match v.as_str() {
-                    Some("off") => ReleaseWindowMode::Off,
-                    Some("watch") => ReleaseWindowMode::Watch,
-                    Some("on") => ReleaseWindowMode::On,
-                    _ => {
-                        return Err("daemon.toml: release_window.mode must be \"off\", \"watch\" or \"on\""
-                            .into())
+                c.mode =
+                    match v.as_str() {
+                        Some("off") => ReleaseWindowMode::Off,
+                        Some("watch") => ReleaseWindowMode::Watch,
+                        Some("on") => ReleaseWindowMode::On,
+                        _ => return Err(
+                            "daemon.toml: release_window.mode must be \"off\", \"watch\" or \"on\""
+                                .into(),
+                        ),
                     }
-                }
             }
             "start" => c.start_min = clock(k, v)?,
             "end" => c.end_min = clock(k, v)?,

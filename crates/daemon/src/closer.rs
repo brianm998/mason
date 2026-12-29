@@ -105,16 +105,16 @@ fn proven(c: &Ctx, body: &str, close: &ExploreClose, fixed_by: Option<&str>) -> 
     }
     if let Some(sha) = fixed_by.filter(|s| is_hash(s)) {
         if fixes_the_red(c, body, sha) {
-            return Some(format!("the fix {sha} is on the base and is newer than the red"));
+            return Some(format!(
+                "the fix {sha} is on the base and is newer than the red"
+            ));
         }
     }
     let other = close.duplicate_of.filter(|_| close.kind == "duplicate")?;
     let w = c.d.world().ok()?;
     let t = w.tasks.get(&TaskId(other))?;
-    (other != close.task
-        && t.project == c.project_id
-        && t.landed == Some(LandedOutcome::Merged))
-    .then(|| format!("#{other} has landed"))
+    (other != close.task && t.project == c.project_id && t.landed == Some(LandedOutcome::Merged))
+        .then(|| format!("#{other} has landed"))
 }
 
 /// What is written on the closed task: why it was closed without a change.

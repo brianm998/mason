@@ -199,7 +199,13 @@ fn a_filing_that_quotes_an_open_tasks_compile_error_is_its_duplicate() {
     for blocks in [false, true] {
         let e = proposals::file(
             d,
-            &filing(p.client, c, "develop does not build on a runner", ev, blocks),
+            &filing(
+                p.client,
+                c,
+                "develop does not build on a runner",
+                ev,
+                blocks,
+            ),
         )
         .unwrap_err();
         assert!(e.contains(&format!("duplicate of #{}", open.0)), "{e}");

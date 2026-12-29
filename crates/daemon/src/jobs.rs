@@ -1646,8 +1646,7 @@ fn acquire_needs_as(
     }
     let asked = needs.clone();
     // One wait of this request: it ends with the request, and never ends another's.
-    let mut wait =
-        crate::stepwait::Waiting::new(d, c.task, c.run, suite.map(|s| s.name.as_str()));
+    let mut wait = crate::stepwait::Waiting::new(d, c.task, c.run, suite.map(|s| s.name.as_str()));
     let mut on_wait = |why: &str| {
         wait.say(
             match label {

@@ -10,8 +10,8 @@ use mason_adapters::github::{ActionsJob, ActionsRun};
 use mason_core::ci_watch::Rules;
 use mason_core::rolling::Id;
 use mason_core::{Effect, EventKind, Priority, TaskId, TrustSource};
-use mason_daemon::basefold::{self, BaseFold};
 use mason_daemon::base_verdict::{self, pass_at, State, Verdict};
+use mason_daemon::basefold::{self, BaseFold};
 use mason_daemon::ci_watch::Source;
 use mason_daemon::rolling::{self, Coverage};
 use mason_daemon::schedule::CiSpec;
@@ -304,9 +304,8 @@ fn head_at_start(w: &W, out: &std::path::Path, t: TaskId) -> String {
 /// File urgent work, which a build red does not hold back, and let the scheduler claim.
 fn urgent(w: &W) -> TaskId {
     let project = w.d.project_id_by_name("scratch").unwrap();
-    let filed = w
-        .d
-        .emit(EventKind::TaskFiled {
+    let filed =
+        w.d.emit(EventKind::TaskFiled {
             project,
             title: "new work".into(),
             body: "Please do: new work".into(),

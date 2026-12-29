@@ -2286,9 +2286,7 @@ impl Daemon {
         }
         match self.world() {
             Ok(w) => self.post_land_hold_reason(&w, t.project, now),
-            Err(_) => self
-                .holding_post_land(t.project, now)
-                .map(|h| h.reason),
+            Err(_) => self.holding_post_land(t.project, now).map(|h| h.reason),
         }
     }
 

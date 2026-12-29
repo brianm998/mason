@@ -51,7 +51,9 @@ impl T {
 
     fn night_train(&self, key: &str) -> record::Train {
         let r = record::load(&self.w.d);
-        r.nights.last().expect("a night")
+        r.nights
+            .last()
+            .expect("a night")
             .trains
             .get(key)
             .cloned()
@@ -76,7 +78,11 @@ fn a_refusal_for_running_ci_is_tried_again_the_same_night() {
     assert!(t.records().is_empty(), "no number is spent on the refusal");
     assert!(t.line().contains("waiting: CI on"), "{}", t.line());
     assert_eq!(t.tick("night", at + MIN), None);
-    assert!(t.outlook("night").starts_with("waiting: CI on"), "{}", t.outlook("night"));
+    assert!(
+        t.outlook("night").starts_with("waiting: CI on"),
+        "{}",
+        t.outlook("night")
+    );
     *t.judge.pending.lock().unwrap() = false;
     // Not before ten minutes have passed.
     t.night_tick(at + 9 * MIN);
@@ -87,7 +93,10 @@ fn a_refusal_for_running_ci_is_tried_again_the_same_night() {
     let recs = t.records();
     assert_eq!(recs.len(), 1, "{recs:?}");
     assert_eq!((recs[0].build, recs[0].trigger.as_str()), (1, "nightly"));
-    assert_eq!(t.night_train("scratch/scratch").outcome.as_deref(), Some("ready"));
+    assert_eq!(
+        t.night_train("scratch/scratch").outcome.as_deref(),
+        Some("ready")
+    );
 }
 
 /// A second project with its own origin, a ticket already landed and a nightly schedule.
@@ -95,13 +104,25 @@ fn second_project(t: &T) {
     let root = t.w.s.repo.parent().unwrap().to_path_buf();
     let (origin, repo) = (root.join("other.git"), root.join("other"));
     let path = |p: &std::path::Path| p.to_str().unwrap().to_string();
-    sh(&root, &["clone", "-q", "--bare", &path(&t.w.s.origin), &path(&origin)]);
+    sh(
+        &root,
+        &[
+            "clone",
+            "-q",
+            "--bare",
+            &path(&t.w.s.origin),
+            &path(&origin),
+        ],
+    );
     sh(&root, &["clone", "-q", &path(&origin), &path(&repo)]);
     sh(&repo, &["config", "user.email", "t@example.invalid"]);
     sh(&repo, &["config", "user.name", "t"]);
     let file = t.w.s.config_dir.join("projects/scratch.toml");
     let toml = std::fs::read_to_string(file).unwrap();
-    let toml = toml.replace(&format!("path = \"{}\"", path(&t.w.s.repo)), &format!("path = \"{}\"", path(&repo)));
+    let toml = toml.replace(
+        &format!("path = \"{}\"", path(&t.w.s.repo)),
+        &format!("path = \"{}\"", path(&repo)),
+    );
     std::fs::write(t.w.s.config_dir.join("projects/other.toml"), toml).unwrap();
 }
 
@@ -144,7 +165,9 @@ fn two_projects_build_one_after_the_other_in_order() {
     wait_for("the first build to end", 60, || t.records()[0].finished());
     t.night_tick(at + 2 * MIN);
     wait_for("the second build", 60, || {
-        t.records().iter().any(|r| r.project == pid("scratch") && r.finished())
+        t.records()
+            .iter()
+            .any(|r| r.project == pid("scratch") && r.finished())
     });
     assert_eq!(t.records().len(), 2);
 }
@@ -157,8 +180,14 @@ fn watch_records_and_starts_nothing() {
     t.night_tick(at + 30 * MIN);
     assert!(t.records().is_empty());
     let seen = t.night_train("scratch/scratch");
-    assert_eq!((seen.would_at, seen.started_at, seen.tickets), (Some(at), None, 1));
-    assert_eq!(t.line(), "watch, tonight: scratch/scratch would start at 23:00");
+    assert_eq!(
+        (seen.would_at, seen.started_at, seen.tickets),
+        (Some(at), None, 1)
+    );
+    assert_eq!(
+        t.line(),
+        "watch, tonight: scratch/scratch would start at 23:00"
+    );
     // The fixed time still starts its build.
     t.fake.script(Scenario::Ready);
     assert!(t.tick("night", t.t0 + 2 * HOUR + 30 * MIN).is_some());

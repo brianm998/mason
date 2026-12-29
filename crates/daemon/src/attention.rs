@@ -2540,10 +2540,7 @@ pub fn session_for(d: &Daemon, task: TaskId) -> Result<Value, String> {
 
 /// What a session of this account is started with that `argv` run by hand lacks. It names
 /// variables and files and never their values, which may be secrets.
-fn unset_environment(
-    p: &crate::config::ProjectCfg,
-    a: &crate::providers::Account,
-) -> Vec<String> {
+fn unset_environment(p: &crate::config::ProjectCfg, a: &crate::providers::Account) -> Vec<String> {
     let desc = crate::adapter_registry::desc(a.adapter);
     let (env_file, api_key_only) = a.session_env();
     let mut out = vec![];

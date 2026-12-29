@@ -80,7 +80,10 @@ fn a_script_that_keeps_the_run_token_or_waits_without_a_limit_fails_the_guard() 
 
     for drop in [". scripts/lib/e2e.sh", "unset MASON_RUN_TOKEN"] {
         let (ok, err) = guard_on(&format!("{drop}\n{start}"));
-        assert!(!ok && err.contains("--port 0") && !err.contains("MASON_RUN_TOKEN"), "{drop}: {err}");
+        assert!(
+            !ok && err.contains("--port 0") && !err.contains("MASON_RUN_TOKEN"),
+            "{drop}: {err}"
+        );
         let (ok, err) = guard_on(&format!("{drop}\n\"$bin/mason\" --data-dir d status\n"));
         assert!(ok, "{drop}: {err}");
     }

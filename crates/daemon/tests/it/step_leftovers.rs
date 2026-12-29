@@ -234,9 +234,7 @@ fn an_orphaned_test_daemon_is_stopped_and_its_folder_removed() {
     // A folder nothing runs in goes after a day.
     let unused = folder(t, "mason-s75.cccccc");
     let none = Listed::default();
-    assert!(pass(&none, t, uid, 99, SystemTime::now())
-        .1
-        .is_empty());
+    assert!(pass(&none, t, uid, 99, SystemTime::now()).1.is_empty());
     let later = SystemTime::now() + FOLDER_AGE + Duration::from_secs(60);
     assert_eq!(pass(&none, t, uid, 99, later).1, vec![unused]);
 

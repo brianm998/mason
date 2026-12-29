@@ -3020,7 +3020,11 @@ fn await_workflow_approval(who: &Who, suite: &Suite, why: &str) -> bool {
         d.progress_report(run, |p, now| p.set_message(why, now));
     }
     let approval = Activity::Waiting(WaitReason::On(APPROVAL_WAIT.into()));
-    let activity = || d.world().ok().and_then(|w| w.tasks.get(&task).map(|t| t.activity.clone()));
+    let activity = || {
+        d.world()
+            .ok()
+            .and_then(|w| w.tasks.get(&task).map(|t| t.activity.clone()))
+    };
     let check = who.check(&suite.name);
     loop {
         // Another suite of the step may have ended its own wait over this one.

@@ -4810,7 +4810,9 @@ fn card_words(line: &BatchLine, open: bool, base: &str) -> String {
         "promoting" => return format!("Pushing to {base}"),
         _ => {}
     }
-    let progress = cur.and_then(|c| c.progress.as_ref()).filter(|p| p.total > 0);
+    let progress = cur
+        .and_then(|c| c.progress.as_ref())
+        .filter(|p| p.total > 0);
     let suite = progress
         .filter(|p| p.unit == "suites")
         .map(|p| format!(", suite {} of {}", (p.done + 1).min(p.total), p.total))
@@ -4829,11 +4831,7 @@ fn card_words(line: &BatchLine, open: bool, base: &str) -> String {
     }
     match step {
         "merging" => match progress.filter(|p| p.unit == "members") {
-            Some(p) => format!(
-                "Merging, task {} of {}",
-                (p.done + 1).min(p.total),
-                p.total
-            ),
+            Some(p) => format!("Merging, task {} of {}", (p.done + 1).min(p.total), p.total),
             None => "Merging".into(),
         },
         "lint" => format!("Running lint{suite}"),
@@ -7003,13 +7001,13 @@ mod tests {
         batch_state, card_batch_rows, card_progress, card_text, mode_error, sort_batch_cards,
         BatchFacts,
     };
-    use mason_protocol::{
-        BatchCurrentStep, BatchLine, BatchProgress, BatchStep, BatchSuiteProgress,
-    };
     use crate::config::Provider;
     use crate::moves::{pick, MoveOffer};
     use crate::providers::{Account, Billing};
     use crate::proxy::{AccountState, Request};
+    use mason_protocol::{
+        BatchCurrentStep, BatchLine, BatchProgress, BatchStep, BatchSuiteProgress,
+    };
     use std::collections::BTreeMap;
 
     fn step(id: &str) -> BatchCurrentStep {

@@ -328,11 +328,12 @@ pub fn look_at(
     };
     // While the nightly scheduler is on, `at` starts nothing by itself (task 4291).
     let mut settings = rel.settings.clone();
-    let night = (d.cfg.release_window.mode == ReleaseWindowMode::On && settings.nightly_at.is_some())
-        .then(|| {
-            settings.nightly_at = None;
-            crate::release_night::outlook(d, project, rel.train.as_deref())
-        });
+    let night = (d.cfg.release_window.mode == ReleaseWindowMode::On
+        && settings.nightly_at.is_some())
+    .then(|| {
+        settings.nightly_at = None;
+        crate::release_night::outlook(d, project, rel.train.as_deref())
+    });
     match decide(&settings, &f) {
         Verdict::Build(t) => {
             if t == Trigger::AfterRun {

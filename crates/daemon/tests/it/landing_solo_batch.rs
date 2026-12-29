@@ -58,7 +58,11 @@ fn a_third_unproven_landing_is_tested_before_it_lands() {
     assert!(w.on_main("c/three.txt"));
     assert_eq!(alone(&w), 2, "{:?}", notes(&w));
     let held = format!("#{} tested before landing: 2 landings", c.0);
-    assert!(notes(&w).iter().any(|n| n.contains(&held)), "{:?}", notes(&w));
+    assert!(
+        notes(&w).iter().any(|n| n.contains(&held)),
+        "{:?}",
+        notes(&w)
+    );
 }
 
 #[test]

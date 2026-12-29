@@ -137,9 +137,11 @@ fn a_red_script_outside_the_base_selection_is_run_at_the_base_and_excused() {
 fn a_red_script_the_base_run_did_not_run_is_reported_as_not_checked_there() {
     let fx = start(&["skip"]);
     wait_for("the red to go back to development", 240, || {
-        fx.d.store.read_since(0, 5000).unwrap().iter().any(
-            |e| matches!(&e.event.kind, EventKind::SentBack { task, .. } if *task == fx.t),
-        )
+        fx.d.store
+            .read_since(0, 5000)
+            .unwrap()
+            .iter()
+            .any(|e| matches!(&e.event.kind, EventKind::SentBack { task, .. } if *task == fx.t))
     });
     // The feedback is on file before the send-back shows.
     let said = std::fs::read_to_string(fx.d.task_dir(fx.t).join("feedback-history.txt")).unwrap();

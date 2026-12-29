@@ -281,7 +281,12 @@ fn one_break_seen_by_three_routes_files_one_task() {
         },
     ));
     let t = marked(&d);
-    assert_eq!(t.len(), 1, "{:?}", t.iter().map(|t| &t.title).collect::<Vec<_>>());
+    assert_eq!(
+        t.len(),
+        1,
+        "{:?}",
+        t.iter().map(|t| &t.title).collect::<Vec<_>>()
+    );
     assert!(t[0].body.contains("\n- `census::more`"), "{}", t[0].body);
     let checks = redfix::checks_of([t[0].body.as_str()]);
     assert!(checks.iter().any(|c| c == "cargo-workspace"), "{checks:?}");
@@ -306,7 +311,11 @@ fn two_causes_at_one_commit_stay_two_incidents() {
 #[test]
 fn a_red_already_fixed_on_the_tip_files_nothing() {
     let (s, d) = held();
-    let rev = || sh(&s.repo, &["rev-parse", "origin/main"]).trim().to_string();
+    let rev = || {
+        sh(&s.repo, &["rev-parse", "origin/main"])
+            .trim()
+            .to_string()
+    };
     let old = rev();
     s.push_files(&[("fixed.txt", "x\n")], "the fix");
     sh(&s.repo, &["fetch", "-q", "origin"]);
@@ -350,11 +359,17 @@ fn verdict(state: VerdictState, sha: &str, reds: &[&str]) -> Verdict {
 #[test]
 fn an_incident_closes_only_when_the_tip_proves_every_name() {
     let (s, d) = held();
-    let tip = sh(&s.repo, &["rev-parse", "origin/main"]).trim().to_string();
+    let tip = sh(&s.repo, &["rev-parse", "origin/main"])
+        .trim()
+        .to_string();
     let n = named(&d, "lint", "no row for X", &tip, "census::rows");
     assert_eq!(named(&d, "lint", "no row for X", &tip, "census::more"), n);
     let open = |d: &Arc<mason_daemon::Daemon>| incident::open_of(d, "scratch");
-    incident::on_verdict(&d, pid(&d), &verdict(VerdictState::Red, &tip, &["census::more"]));
+    incident::on_verdict(
+        &d,
+        pid(&d),
+        &verdict(VerdictState::Red, &tip, &["census::more"]),
+    );
     incident::on_verdict(&d, pid(&d), &verdict(VerdictState::Untested, &tip, &[]));
     assert_eq!(open(&d).len(), 1);
     // A green tip with one of the names still known red proves only the other.

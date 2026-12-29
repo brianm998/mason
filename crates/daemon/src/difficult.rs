@@ -59,8 +59,7 @@ fn build_check(
         Some(Priority::Low) => 3,
         _ => 2,
     };
-    let rank =
-        mason_scheduler::Rank::new(false, 0, priority, crate::daemon::now_ms(), task, false);
+    let rank = mason_scheduler::Rank::new(false, 0, priority, crate::daemon::now_ms(), task, false);
     let needs = crate::sched::needs_of(&crate::jobs::build_uses(), None);
     let began = Instant::now();
     let lease = d.broker.acquire_beside(

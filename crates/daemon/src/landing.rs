@@ -389,7 +389,10 @@ impl Stack {
     /// own new commits folded into it (task 4328)?
     fn base_folded(&self, landed: &str) -> bool {
         !self.ahead.failed()
-            && !self.ahead.went_red.load(std::sync::atomic::Ordering::SeqCst)
+            && !self
+                .ahead
+                .went_red
+                .load(std::sync::atomic::Ordering::SeqCst)
             && *self
                 .folded
                 .get_or_init(|| git::only_base_folded_in(&self.repo, &self.sha, landed))
@@ -5878,12 +5881,17 @@ pub fn unproven_landings(d: &Daemon, pid: ProjectId) -> usize {
         .collect();
     let unproven = unproven_heads(d, pid, p, &alone);
     let mut n = alone.iter().filter(|(_, h)| unproven.contains(*h)).count();
-    let running: Vec<u64> = d.landing.lock().running.get(&pid).map_or_else(Vec::new, |v| {
-        v.iter()
-            .filter(|r| r.solo)
-            .map(|r| r.link.batch.load(std::sync::atomic::Ordering::SeqCst))
-            .collect()
-    });
+    let running: Vec<u64> = d
+        .landing
+        .lock()
+        .running
+        .get(&pid)
+        .map_or_else(Vec::new, |v| {
+            v.iter()
+                .filter(|r| r.solo)
+                .map(|r| r.link.batch.load(std::sync::atomic::Ordering::SeqCst))
+                .collect()
+        });
     // A running one is counted until its row says it has ended: landed rows are counted above.
     n += running
         .into_iter()
@@ -5951,7 +5959,9 @@ fn unproven_heads(
 /// "1 of 2 landings unproven", for the landing page's project line (#4319); `None` when no limit
 /// applies.
 pub fn unproven_note(d: &Daemon, pid: ProjectId, cfg: &LandingConfig) -> Option<String> {
-    (cfg.verify == config::Verify::After && cfg.mode == config::Mode::Direct && cfg.max_unproven > 0)
+    (cfg.verify == config::Verify::After
+        && cfg.mode == config::Mode::Direct
+        && cfg.max_unproven > 0)
         .then(|| {
             format!(
                 "{} of {} landings unproven",
@@ -6080,12 +6090,11 @@ fn qualifies_alone(
             if let Ok(m) = &m {
                 git_said.moved = Some(m.clone());
             }
-            d.landing
-                .lock()
-                .solo_git_memo
-                .entry(pid)
-                .or_default()
-                .put(&tip, &w.head, git_said.clone());
+            d.landing.lock().solo_git_memo.entry(pid).or_default().put(
+                &tip,
+                &w.head,
+                git_said.clone(),
+            );
             m?
         }
     };
@@ -6174,7 +6183,8 @@ fn runs_held_red(
 /// `None` when that cannot be said.
 fn picked_scripts(p: &crate::config::ProjectCfg, head: &str) -> Option<BTreeSet<String>> {
     let map = crate::exitcov::load_fresh(crate::exitcov::now_secs())?;
-    let git = |args: &[&str], stdin: Option<&[u8]>| crate::exitcov::git_in_dir(&p.path, args, stdin);
+    let git =
+        |args: &[&str], stdin: Option<&[u8]>| crate::exitcov::git_in_dir(&p.path, args, stdin);
     let base = git(&["merge-base", &p.base_ref(), head], None).ok()?;
     let (sel, _) = crate::exitcov::decide(&git, Some(&map), base.trim(), head, None).ok()?;
     sel.all.is_none().then(|| {
@@ -26056,7 +26066,11 @@ mod tests {
         let texts = super::ConfigTexts::new();
         texts.put(key("/cfgtest/a", "t1"), "one".into());
         assert_eq!(texts.get(&key("/cfgtest/a", "t1")).as_deref(), Some("one"));
-        assert_eq!(texts.get(&key("/cfgtest/a", "t2")), None, "another tip is a miss");
+        assert_eq!(
+            texts.get(&key("/cfgtest/a", "t2")),
+            None,
+            "another tip is a miss"
+        );
         assert_eq!(
             texts.get(&key("/cfgtest/b", "t1")),
             None,

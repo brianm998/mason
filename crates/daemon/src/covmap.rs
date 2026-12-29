@@ -394,7 +394,11 @@ impl CoverageMap {
         let prefix = format!("{bin}/");
         let mut n = 0usize;
         let mut count: BTreeMap<u32, usize> = BTreeMap::new();
-        for (_, e) in self.read_sets.iter().filter(|(k, _)| k.starts_with(&prefix)) {
+        for (_, e) in self
+            .read_sets
+            .iter()
+            .filter(|(k, _)| k.starts_with(&prefix))
+        {
             n += 1;
             for r in e {
                 *count.entry(*r).or_default() += 1;
@@ -1737,12 +1741,13 @@ pub fn entry_holds(map: &CoverageMap, key: &str, cur: &Current) -> bool {
 /// in a directory it listed (`changed` is every path that differs from the map's commit)? Records
 /// that are not of the map's commit say nothing about what changed since it.
 pub fn reads_hold(map: &CoverageMap, key: &str, changed: &BTreeSet<String>) -> bool {
-    !map.reads_measured || map.reads_of(key).all(|p| match p.strip_suffix('/') {
-        Some(dir) => !changed
-            .iter()
-            .any(|c| c.rsplit_once('/').map_or("", |(d, _)| d) == dir),
-        None => !changed.contains(p),
-    })
+    !map.reads_measured
+        || map.reads_of(key).all(|p| match p.strip_suffix('/') {
+            Some(dir) => !changed
+                .iter()
+                .any(|c| c.rsplit_once('/').map_or("", |(d, _)| d) == dir),
+            None => !changed.contains(p),
+        })
 }
 
 /// Carry over every test of `prior` named in `listed` that still holds ([`entry_holds`],
@@ -3505,9 +3510,11 @@ pub fn request_reads(d: &std::sync::Arc<crate::daemon::Daemon>) -> Result<String
     std::fs::create_dir_all(&rdir).map_err(|e| e.to_string())?;
     std::fs::write(request_file(&rdir), b"requested\n").map_err(|e| e.to_string())?;
     spawn_reads_pass(d, dir);
-    Ok("a run to measure the files the tests open was requested; progress is in the daemon \
+    Ok(
+        "a run to measure the files the tests open was requested; progress is in the daemon \
         log and `covmap/reads/state.kv`"
-        .to_string())
+            .to_string(),
+    )
 }
 
 fn spawn_reads_pass(d: &std::sync::Arc<crate::daemon::Daemon>, dir: PathBuf) {
@@ -3593,10 +3600,7 @@ pub fn reads_pass(d: &std::sync::Arc<crate::daemon::Daemon>, dir: &Path) {
                 } else {
                     tracing::info!(commit = %tip, "coverage map reads measured");
                 }
-                note(
-                    &rdir,
-                    &kept.map_or_else(Made::Failed, |()| Made::Whole),
-                );
+                note(&rdir, &kept.map_or_else(Made::Failed, |()| Made::Whole));
                 let _ = std::fs::remove_file(request_file(&rdir));
             }
             // Left running for the next daemon.
@@ -4529,14 +4533,20 @@ mod tests {
             store(dir.path(), &mac, commit);
         }
         let m = read_disk(dir.path()).unwrap();
-        assert!(!m.reads_measured, "not of this commit: no answer at landing");
+        assert!(
+            !m.reads_measured,
+            "not of this commit: no answer at landing"
+        );
         assert_eq!(m.reads_base(), Some(("aaa", 100)));
         assert_eq!(
             m.tests_reading("p/lib", "data.json"),
             BTreeSet::from(["reads"])
         );
         assert!(m.has_reads("p/lib/none") && !m.has_reads("p/lib/new"));
-        assert_eq!(reads_note(&m, 100 + 3 * 86_400), "file reads of aaa 3 d old");
+        assert_eq!(
+            reads_note(&m, 100 + 3 * 86_400),
+            "file reads of aaa 3 d old"
+        );
         assert!(!reads_due(&m, 100, false) && reads_due(&m, 100 + READS_EVERY_SECS, false));
         // A run for the reads alone: only its records and their date are taken.
         let mut run = CoverageMap::new("ddd", 400);
@@ -4544,14 +4554,20 @@ mod tests {
         run.insert_test("p/lib", "new", &set("f.rs::g"), &set("data.json"));
         store_reads(dir.path(), &run).unwrap();
         let m = read_disk(dir.path()).unwrap();
-        assert_eq!((m.commit.as_str(), m.reads_base()), ("ccc", Some(("ddd", 400))));
+        assert_eq!(
+            (m.commit.as_str(), m.reads_base()),
+            ("ccc", Some(("ddd", 400)))
+        );
         assert_eq!(m.fns_of("p/lib/new").count(), 0);
         assert_eq!(
             m.tests_reading("p/lib", "data.json"),
             BTreeSet::from(["new", "reads"])
         );
         run.reads_measured = false;
-        assert!(store_reads(dir.path(), &run).is_err(), "no strace: nothing taken");
+        assert!(
+            store_reads(dir.path(), &run).is_err(),
+            "no strace: nothing taken"
+        );
     }
 
     #[test]

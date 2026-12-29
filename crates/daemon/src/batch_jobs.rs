@@ -271,15 +271,7 @@ pub(crate) fn gate(c: &crate::jobs::Ctx, notes: &mut Vec<String>) -> bool {
     // Nothing local is used while GitHub runs: give the step's slots back.
     drop(c.lease.lock().unwrap_or_else(|e| e.into_inner()).take());
     let say = |t: &str| c.d.progress_message(c.run, t);
-    match prove(
-        &c.d,
-        &c.project,
-        &c.wt,
-        c.task,
-        &owed,
-        "test_step",
-        &say,
-    ) {
+    match prove(&c.d, &c.project, &c.wt, c.task, &owed, "test_step", &say) {
         Proof::Green(note) => {
             record(&c.task_dir(), &[]);
             notes.push(note);

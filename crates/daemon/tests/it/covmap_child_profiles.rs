@@ -8,9 +8,7 @@
 //! says so and returns. `stop_child` is the path `Masond::drop` takes under `MASON_COVMAP`.
 
 #[cfg(unix)]
-use crate::support::{
-    explore_turn, stop_child, wait_for, Scratch, Stop, TASK_SCRIPT_COMMIT,
-};
+use crate::support::{explore_turn, stop_child, wait_for, Scratch, Stop, TASK_SCRIPT_COMMIT};
 use mason_daemon::covmap::{llvm_tools, CoverageMap};
 use serde_json::json;
 use std::io::{BufRead, BufReader};

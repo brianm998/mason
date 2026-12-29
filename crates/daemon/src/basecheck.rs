@@ -576,17 +576,22 @@ pub(crate) fn storm_task(
     red.names = all.clone();
     red.output = log_tail;
     let mut filed = false;
-    let task = crate::incident::report(d, &red, || None, || {
-        filed = true;
-        Some(crate::incident::Filing::urgent(
-            format!(
-                "{} tests fail on {} (storm of {filer} filings)",
-                all.len(),
-                short(base)
-            ),
-            body,
-        ))
-    })?;
+    let task = crate::incident::report(
+        d,
+        &red,
+        || None,
+        || {
+            filed = true;
+            Some(crate::incident::Filing::urgent(
+                format!(
+                    "{} tests fail on {} (storm of {filer} filings)",
+                    all.len(),
+                    short(base)
+                ),
+                body,
+            ))
+        },
+    )?;
     note_filed(d, &key, tests);
     if filed {
         filer_note(
@@ -831,9 +836,7 @@ fn file_group(
         _ => None,
     };
     crate::incident::report(d, &red, known, || {
-        Some(crate::incident::Filing::urgent(
-            title, body,
-        ))
+        Some(crate::incident::Filing::urgent(title, body))
     })
     .map(Fix::Task)
 }

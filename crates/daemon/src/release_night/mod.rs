@@ -59,7 +59,9 @@ pub(crate) fn outlook(d: &Daemon, project: &ProjectCfg, train: Option<&str>) -> 
         Some(t) => **k == key(&project.id, t),
         None => k.starts_with(&prefix),
     });
-    let (_, t) = found.next().filter(|_| train.is_some() || found.next().is_none())?;
+    let (_, t) = found
+        .next()
+        .filter(|_| train.is_some() || found.next().is_none())?;
     (t.started_at.is_none() && t.not_before_ms.is_some()).then(|| t.why.clone())
 }
 
@@ -82,8 +84,7 @@ struct Gathered {
 fn tickets_since(project: &ProjectCfg, train: &str, since: Option<&str>) -> Result<u64, String> {
     let cfg = crate::releases::version::config_of(project)?;
     let t = cfg.train(train).ok_or("no such train")?;
-    let commits =
-        crate::releases::accounting::commits_range(project, since, &project.base_ref())?;
+    let commits = crate::releases::accounting::commits_range(project, since, &project.base_ref())?;
     Ok(mason_releases::accounting::landed(t, &commits).tasks.len() as u64)
 }
 
@@ -137,7 +138,8 @@ fn gather(
             let tickets = match tickets_since(project, &train, since) {
                 Ok(n) => n,
                 Err(e) => {
-                    out.unknown.push((k, format!("cannot count its tickets: {e}")));
+                    out.unknown
+                        .push((k, format!("cannot count its tickets: {e}")));
                     continue;
                 }
             };
@@ -258,14 +260,7 @@ fn settle(d: &Daemon, w: &World, r: &mut Record) {
 
 /// Start `c`, or in `watch` record that it would start now.
 #[allow(clippy::too_many_arguments)]
-fn attempt(
-    d: &Arc<Daemon>,
-    r: &mut Record,
-    c: &Candidate,
-    extra: &Extra,
-    mode: Mode,
-    now: u64,
-) {
+fn attempt(d: &Arc<Daemon>, r: &mut Record, c: &Candidate, extra: &Extra, mode: Mode, now: u64) {
     let k = key(&c.project, &c.train);
     let pinned = extra.pinned.as_deref();
     let refusal = commands::would_refuse(d, &c.project, &c.train, pinned).err();
@@ -339,7 +334,9 @@ fn act(d: &Arc<Daemon>, w: &World, r: &mut Record, window: Window, now: u64, tz_
         Mode::Watch => t.would_at.is_some() || t.started_at.is_some(),
         _ => t.started_at.is_some(),
     };
-    let mut g = gather(d, w, now, tz_min, &|k| night.trains.get(k).is_some_and(had_turn));
+    let mut g = gather(d, w, now, tz_min, &|k| {
+        night.trains.get(k).is_some_and(had_turn)
+    });
     for c in &mut g.candidates {
         let kept = night.trains.get(&key(&c.project, &c.train));
         c.not_before_ms = kept.and_then(|t| t.not_before_ms);
@@ -351,7 +348,9 @@ fn act(d: &Arc<Daemon>, w: &World, r: &mut Record, window: Window, now: u64, tz_
         room: room(d, w, Some(night), mode == Mode::Watch, now),
         candidates: g.candidates.clone(),
     });
-    night.order.retain(|k| night.trains.get(k).is_some_and(had_turn));
+    night
+        .order
+        .retain(|k| night.trains.get(k).is_some_and(had_turn));
     for (k, why) in &g.unknown {
         night.trains.entry(k.clone()).or_default().say(now, why);
         night.order.push(k.clone());
@@ -369,8 +368,8 @@ fn act(d: &Arc<Daemon>, w: &World, r: &mut Record, window: Window, now: u64, tz_
             night.order.push(k.clone());
         }
         // While a refusal waits to be asked again, the refusal is the reason to show.
-        let refused = t.not_before_ms.is_some_and(|u| u > now)
-            && matches!(e.action, Action::Wait { .. });
+        let refused =
+            t.not_before_ms.is_some_and(|u| u > now) && matches!(e.action, Action::Wait { .. });
         match (e.action, c) {
             (Action::Start, Some(c)) => starting.push((k, c.clone())),
             _ if refused => {}
