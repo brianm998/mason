@@ -13,7 +13,7 @@ use crate::contract_token::ServeSession;
 use crate::daemon::{now_ms, Daemon};
 use mason_adapter_api::contract::{ContractHandle, NoChecks};
 use mason_adapter_api::{SessionSpec, StepKind};
-use mason_adapters::runner::{RunnerConfig, StepEnd, StepRunner};
+use mason_adapters::runner::{HoldReason, RunnerConfig, StepEnd, StepRunner};
 use mason_core::*;
 use serde_json::Value;
 use std::collections::BTreeMap;
@@ -37,6 +37,9 @@ fn scripted(prompt: &str) -> Option<Option<Value>> {
     g.as_ref().map(|f| f(prompt))
 }
 
+/// Hears the account a session waits for, and why it waits.
+pub type OnWait<'a> = &'a mut dyn FnMut(&str, Option<&str>);
+
 /// Ask `prompt` of a light session reading `wt`, on behalf of `task` (whose project's account
 /// pays). `None` when there is no usable reply.
 ///
@@ -51,7 +54,28 @@ pub fn ask(
     tag: &str,
     prompt: &str,
     wanted: &dyn Fn() -> bool,
-    on_wait: &mut dyn FnMut(Option<&str>),
+    on_wait: OnWait<'_>,
+) -> Option<Value> {
+    crate::sidepick::run(d, p, true, task.0, |p, again| {
+        let tag = format!("{tag}{again}");
+        let mut refused = None;
+        let said = ask_on(d, task, p, wt, &tag, prompt, wanted, on_wait, &mut refused);
+        (said, refused)
+    })
+}
+
+/// One session of [`ask`] on `p`'s account; `refused` says why the provider would not run it.
+#[allow(clippy::too_many_arguments)]
+fn ask_on(
+    d: &Arc<Daemon>,
+    task: TaskId,
+    p: &crate::config::ProjectCfg,
+    wt: &Path,
+    tag: &str,
+    prompt: &str,
+    wanted: &dyn Fn() -> bool,
+    on_wait: OnWait<'_>,
+    refused: &mut Option<HoldReason>,
 ) -> Option<Value> {
     let needs = crate::sched::needs_of(&BTreeMap::new(), Some(&p.account));
     let rank = mason_scheduler::Rank::new(false, 0, 3, now_ms(), task.0, false).debt();
@@ -66,12 +90,12 @@ pub fn ask(
             wanted,
             &mut |why| {
                 waited = true;
-                on_wait(Some(why));
+                on_wait(&p.account, Some(why));
             },
         )
         .ok()?;
     if waited {
-        on_wait(None);
+        on_wait(&p.account, None);
     }
     if let Some(r) = scripted(prompt) {
         return r;
@@ -79,18 +103,20 @@ pub fn ask(
     let (agent, eff) = crate::jobs::session_agent_for(d, p);
     let mapped = crate::tier_uses::entry(&eff, "blame-judge");
     let contract = ContractHandle::new(StepKind::Judge, Box::new(NoChecks));
-    let key = format!("judge{}x{}", task.0, now_ms());
+    let key = format!("judge{}x{}{}", task.0, now_ms(), tag.len());
     contract
         .serve_session(d, &d.cfg.sockets_dir().join(format!("{key}.sock")))
         .ok()?;
     let mut spec = SessionSpec::new(StepKind::Judge, prompt, wt);
-    spec.model = mapped.model.or_else(|| agent.ladder.first().cloned());
+    spec.model = crate::sidepick::account_model(d, &p.account)
+        .or(mapped.model)
+        .or_else(|| agent.ladder.first().cloned());
     spec.effort = mapped.effort;
     crate::tier_uses::record(
         d,
         "blame-judge",
         task.0,
-        p.agent().provider.name(),
+        agent.provider.name(),
         &spec.model,
         &spec.effort,
     );
@@ -107,6 +133,7 @@ pub fn ask(
     if let Some(u) = &report.usage {
         crate::usage::record_snapshot(d, &p.account, u);
     }
+    *refused = report.hold().cloned();
     match report.end {
         StepEnd::Accepted { submission, .. } => Some(submission),
         _ => None,

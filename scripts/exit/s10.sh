@@ -31,9 +31,9 @@ wait_state() {  # TASK STATE SECONDS
     sleep 0.2
   done
 }
-wait_slow() {  # TASK: until its slow suite is running
+wait_slow() {  # TASK: until its slow suite is running and has taken the flag
   local end=$((SECONDS + 60))
-  until ls "$root"/d/h 2>/dev/null | grep -q "^t${1}r[0-9]*-u-slow$"; do
+  until [ ! -f "$root/slow.flag" ] && ls "$root"/d/h 2>/dev/null | grep -q "^t${1}r[0-9]*-u-slow$"; do
     [ $SECONDS -lt $end ] || { echo "the slow suite never started for task $1" >&2; m task show "$1" >&2; ls "$root/d/h" >&2; tail -20 "$root/masond.log" >&2; exit 1; }
     sleep 0.2
   done
@@ -87,7 +87,8 @@ claude_bin = "$PWD/$bin/fake-claude"
 FAKE_CLAUDE_SCRIPT = "$root/${p##*:}.json"
 TOML
 done
-# develop, then a suite that is slow while a flag file exists.
+# develop, then a suite that is slow once for each flag file: the run that takes the flag
+# sleeps, a later one does not (the entry check before landing runs a skipped suite again).
 pusher main .mason/mason.toml "definition" <<'TOML'
 schema = 1
 start = "develop"
@@ -115,7 +116,7 @@ parser = "tap"
 min_tests = 1
 level = "unit"
 TOML
-printf '#!/bin/sh\nif [ -f %s/slow.flag ]; then sleep 120; fi\necho 1..1; echo "ok 1 - slow"\n' "$root" | pusher main slow.sh "a suite"
+printf '#!/bin/sh\nif mv %s/slow.flag %s/slow.taken 2>/dev/null; then sleep 120; fi\necho 1..1; echo "ok 1 - slow"\n' "$root" "$root" | pusher main slow.sh "a suite"
 
 "$bin/masond" --port 0 --data-dir "$root/d" --config-dir "$root/c" --heartbeat-ms 100 --sweep-ms 3600000 --max-concurrent 3 --owner "$owner" 2>>"$root/masond.log" &
 daemon=$!
@@ -168,6 +169,7 @@ wait_state "$s" landed 60
 m task show "$s" | grep -E 'tests |debt'
 m task show "$s" | grep -q 'tests     unverified: .*slow: skipped by force'
 m debt list | grep -q "task #$s .*suite:slow"
+touch "$root/slow.flag"
 c=$(m task add "Cancel me" --project worker --explored --body "x" | task_id)
 wait_slow "$c"
 m --reason "changed my mind" task cancel "$c"

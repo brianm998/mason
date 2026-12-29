@@ -1077,6 +1077,29 @@ pub(super) fn record_known_red(
         return String::new();
     };
     let tail = with_first_errors(failure_tail(output, tests), output, tests);
+    // The run that saw the red holds its slot, so the alone runs go in it (#4448).
+    let alone = red_alone::sift(
+        &who.d,
+        &red_alone::Red {
+            project: pid,
+            commit: base,
+            suite: ledger_suite,
+            tests,
+            printed: &tail,
+            held: true,
+            command: None,
+            build: None,
+        },
+    );
+    let tests = &alone.standing(tests);
+    let said = if alone.note.is_empty() {
+        String::new()
+    } else {
+        format!(" {}.", alone.note)
+    };
+    if tests.is_empty() {
+        return said;
+    }
     let seen = crate::basecheck::Seen {
         project: pid,
         project_name: &who.project,
@@ -1098,9 +1121,9 @@ pub(super) fn record_known_red(
         .filter_map(|(t, f)| f.as_ref().map(|f| format!("{t}: {}", f.text())))
         .collect();
     if named.is_empty() {
-        String::new()
+        said
     } else {
-        format!(" Fix: {}.", named.join("; "))
+        format!(" Fix: {}.{said}", named.join("; "))
     }
 }
 

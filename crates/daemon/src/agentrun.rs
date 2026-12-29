@@ -10,10 +10,14 @@
 //! trust. What runs is recorded per task before it is dispatched, so a daemon restart neither
 //! loses the wait nor starts the run twice. The result is a diagnostic: nothing here records a
 //! green.
+//!
+//! The owner can also grant one unlisted, unapproved or used-up workflow to one task, from the
+//! card that asks them to start it (task 4638, decision 4328).
 
 use crate::cifiles::{self, Site};
 use crate::config::ProjectCfg;
 use crate::daemon::{now_ms, Daemon};
+use mason_adapter_api::card::{Card, CardOption, Who};
 use mason_adapter_api::contract::ContractHandle;
 use mason_adapter_api::github_budget;
 use mason_core::TrustSource;
@@ -27,6 +31,12 @@ use std::time::{Duration, Instant};
 
 /// The task override that holds the workflow and `.mason/` files a person approved.
 pub const APPROVED: &str = "agent_runs.approved";
+/// The task override that holds the grant a card offers, keyed by the card's hash.
+const OFFER: &str = "agent_runs.offer";
+/// The task override that holds the workflows the owner granted a task.
+const GRANTED: &str = "agent_runs.granted";
+/// The fewest runs a grant gives.
+const GRANT_RUNS: u32 = 3;
 /// The task override that holds the runs started for a task.
 const RUNS: &str = "agent_runs.started";
 /// The refs MASON pushes heads to for these runs.
@@ -141,6 +151,155 @@ pub(crate) fn protected_content_at(
         .collect())
 }
 
+/// What a card offers to let MASON start.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct Offer {
+    /// The option's index on the card.
+    pub option: usize,
+    pub workflow: String,
+    pub runs: u32,
+    /// The protected content the option's text names.
+    content: String,
+}
+
+#[derive(Clone, Debug)]
+struct Grant {
+    workflow: String,
+    /// The most dispatched runs of the workflow the task may have in all.
+    max: u32,
+    content: String,
+}
+
+fn grants(d: &Daemon, task: u64) -> Vec<Grant> {
+    let row = d.store.task_override_row(task, GRANTED).ok().flatten();
+    let v: Value = row
+        .and_then(|(text, _, _)| serde_json::from_str(&text).ok())
+        .unwrap_or_default();
+    v.as_array()
+        .into_iter()
+        .flatten()
+        .filter_map(|g| {
+            Some(Grant {
+                workflow: g["workflow"].as_str()?.to_string(),
+                max: u32::try_from(g["max"].as_u64()?).ok()?,
+                content: g["content"].as_str()?.to_string(),
+            })
+        })
+        .collect()
+}
+
+/// The grant the card with `hash` offers, if MASON put one on it. An agent's own option that
+/// reads like one is not it.
+pub fn offered(d: &Daemon, task: u64, hash: &str) -> Option<Offer> {
+    let (text, _, _) = d.store.task_override_row(task, OFFER).ok().flatten()?;
+    let v: Value = serde_json::from_str(&text).ok()?;
+    if v["hash"].as_str() != Some(hash) {
+        return None;
+    }
+    Some(Offer {
+        option: usize::try_from(v["option"].as_u64()?).ok()?,
+        workflow: v["workflow"].as_str()?.to_string(),
+        runs: u32::try_from(v["runs"].as_u64()?).ok()?,
+        content: v["content"].as_str()?.to_string(),
+    })
+}
+
+/// The owner picked the offer: record the grant and say what the agent is told.
+pub fn grant(d: &Daemon, task: u64, offer: &Offer) -> Result<String, String> {
+    let project = d
+        .world()
+        .map_err(|e| e.to_string())?
+        .tasks
+        .get(&mason_core::TaskId(task))
+        .map(|t| t.project)
+        .and_then(|p| d.project(p))
+        .ok_or("the task's project is gone")?
+        .clone();
+    let content = protected_content_at(&project.path, &project.base_ref(), &project.branch(task))
+        .map_err(|e| format!("cannot tell what the branch changes: {e}"))?;
+    if content != offer.content {
+        return Err(
+            "the branch's workflow or `.mason/` files changed since this was asked, so the \
+             option no longer names them: ask for the question afresh"
+                .into(),
+        );
+    }
+    let used = load(d, task)?
+        .iter()
+        .filter(|s| s.workflow == offer.workflow && s.dispatched)
+        .count();
+    let mut all = grants(d, task);
+    all.retain(|g| g.workflow != offer.workflow);
+    all.push(Grant {
+        workflow: offer.workflow.clone(),
+        max: offer.runs.saturating_add(used as u32),
+        content,
+    });
+    let text = Value::Array(
+        all.iter()
+            .map(|g| json!({"workflow": g.workflow, "max": g.max, "content": g.content}))
+            .collect(),
+    )
+    .to_string();
+    d.store
+        .set_task_override(task, GRANTED, &text, "owner", now_ms())
+        .map_err(|e| e.to_string())?;
+    Ok(format!(
+        "(MASON now lets this task start `{w}`: call run_workflow with workflow \"{w}\", once \
+         for each run needed, up to {n}. Do not ask the owner to start it.)",
+        w = offer.workflow,
+        n = offer.runs
+    ))
+}
+
+/// Add the grant option to a card that asks the owner to start a run MASON would refuse, and
+/// remember that MASON put it there.
+pub fn offer_grant(request: &Request, card: &mut Card) {
+    let Some(mut offer) = request.offer(card) else {
+        return;
+    };
+    let files: Vec<&str> = offer
+        .content
+        .lines()
+        .filter_map(|l| match l.strip_prefix("D ") {
+            Some(name) => Some(name),
+            None => l.splitn(3, ' ').nth(2),
+        })
+        .collect();
+    let changes = if files.is_empty() {
+        "the branch changes no protected file".to_string()
+    } else {
+        format!(
+            "the branch changes these protected files: {}",
+            files.join(", ")
+        )
+    };
+    offer.option = card.options.len();
+    card.options.push(CardOption {
+        label: format!(
+            "Let MASON start `{}` on this branch, up to {} runs. The workflow runs with the \
+             repository's secrets; {changes}.",
+            offer.workflow, offer.runs
+        ),
+        recommended: false,
+        owner_steps: vec![],
+        who: Who::Mason,
+        wait_for: vec![],
+    });
+    let text = json!({"hash": mason_adapter_api::card::hash(&card.to_text()),
+        "option": offer.option, "workflow": offer.workflow, "runs": offer.runs,
+        "content": offer.content})
+    .to_string();
+    if let Err(e) = request
+        .d
+        .store
+        .set_task_override(request.task, OFFER, &text, "mason", now_ms())
+    {
+        tracing::warn!(task = request.task, "cannot record the offered grant: {e}");
+        card.options.pop();
+    }
+}
+
 fn head_of(wt: &Path) -> Result<String, String> {
     git::run(wt, &["rev-parse", "HEAD"])
         .map(|s| s.trim().to_string())
@@ -148,10 +307,14 @@ fn head_of(wt: &Path) -> Result<String, String> {
 }
 
 impl Request {
-    /// The listed entry and the head it would run, or why nothing may be started. Says
-    /// nothing of a dirty tree, which the agent mends by committing.
+    /// The listed or granted entry and the head it would run, or why nothing may be started.
+    /// Says nothing of a dirty tree, which the agent mends by committing.
     fn allowed(&self, workflow: &str) -> Result<(AgentRun, String), String> {
-        let Some(entry) = self.listed.get(workflow) else {
+        let listed = self.listed.get(workflow);
+        let grant = grants(&self.d, self.task)
+            .into_iter()
+            .find(|g| g.workflow == workflow);
+        if listed.is_none() && grant.is_none() {
             let have: Vec<&str> = self.listed.keys().map(String::as_str).collect();
             return Err(if have.is_empty() {
                 "this project lists no workflow its agents may start".to_string()
@@ -161,7 +324,7 @@ impl Request {
                     have.join(", ")
                 )
             });
-        };
+        }
         if self.trust == TrustSource::Outside {
             return Err("this task comes from outside, so it may not start a workflow".into());
         }
@@ -169,14 +332,32 @@ impl Request {
         let base = self.project.base_ref();
         let changed = protected_content_at(&self.wt, &base, &head)
             .map_err(|e| format!("cannot tell what the branch changes: {e}"))?;
-        if !changed.is_empty() && !self.approved(&head, &changed) {
-            return Err(format!(
-                "{} or `.mason/` as it is now (commit it, then run `mason task approve-protected \
-                 {}`; again if it was approved before the files changed)",
-                crate::place::WAITS_FOR_WORKFLOW_APPROVAL,
-                self.task
-            ));
+        // A grant covers the protected files as they were when the owner gave it.
+        let grant = grant.filter(|g| g.content == changed);
+        if grant.is_none() {
+            if listed.is_none() {
+                return Err(format!(
+                    "the owner's grant for `{workflow}` ended: the branch's workflow or \
+                     `.mason/` files changed since it was given"
+                ));
+            }
+            if !changed.is_empty() && !self.approved(&head, &changed) {
+                return Err(format!(
+                    "{} or `.mason/` as it is now (commit it, then run `mason task \
+                     approve-protected {}`; again if it was approved before the files changed)",
+                    crate::place::WAITS_FOR_WORKFLOW_APPROVAL,
+                    self.task
+                ));
+            }
         }
+        // A grant gives no inputs; a listed workflow keeps the project's, never the agent's.
+        let entry = AgentRun {
+            inputs: listed.map(|e| e.inputs.clone()).unwrap_or_default(),
+            max_per_task: grant
+                .map(|g| g.max)
+                .or_else(|| listed.map(|e| e.max_per_task))
+                .unwrap_or_default(),
+        };
         let used = load(&self.d, self.task)?
             .iter()
             .filter(|s| s.workflow == workflow && s.dispatched)
@@ -186,7 +367,65 @@ impl Request {
                 "this task already started `{workflow}` {used} times, the most it may"
             ));
         }
-        Ok((entry.clone(), head))
+        Ok((entry, head))
+    }
+
+    /// The grant to offer for `card`: a step of it starts a workflow of this repository that
+    /// `run_workflow` refuses only as unlisted, unapproved or used up. Never for an outside
+    /// task, nor for a workflow the default branch cannot dispatch.
+    fn offer(&self, card: &Card) -> Option<Offer> {
+        if self.trust == TrustSource::Outside {
+            return None;
+        }
+        self.remote().ok()?;
+        let lines: Vec<String> = card
+            .options
+            .iter()
+            .flat_map(|o| &o.owner_steps)
+            .map(|s| s.run.replace("\\\n", " "))
+            .collect();
+        for line in lines.iter().flat_map(|l| l.lines()) {
+            let Some((name, Some(repo))) = workflow_run_line(line) else {
+                continue;
+            };
+            let site = cifiles::site(&self.project).ok()?;
+            if !repo.eq_ignore_ascii_case(site.gh.repo()) {
+                continue;
+            }
+            let file = dispatched_workflow(line, &self.listed).unwrap_or(name);
+            if !is_workflow_file(&file) || self.allowed(&file).is_ok() {
+                continue;
+            }
+            if !self.dispatchable(&file) {
+                continue;
+            }
+            let head = head_of(&self.wt).ok()?;
+            let content = protected_content_at(&self.wt, &self.project.base_ref(), &head).ok()?;
+            let listed = self.listed.get(&file).map_or(0, |e| e.max_per_task);
+            return Some(Offer {
+                option: 0,
+                workflow: file,
+                runs: GRANT_RUNS.max(listed),
+                content,
+            });
+        }
+        None
+    }
+
+    /// Does the default branch hold the workflow with `workflow_dispatch`?
+    fn dispatchable(&self, file: &str) -> bool {
+        let default = self
+            .project
+            .remote
+            .as_ref()
+            .and_then(|r| {
+                let head = format!("refs/remotes/{r}/HEAD");
+                git::run(&self.project.path, &["symbolic-ref", "-q", &head]).ok()
+            })
+            .map_or_else(|| self.project.base_ref(), |s| s.trim().to_string());
+        let spec = format!("{default}:.github/workflows/{file}");
+        git::run(&self.project.path, &["show", &spec])
+            .is_ok_and(|text| mason_adapters::runref::dispatches(&text))
     }
 
     fn approved(&self, head: &str, changed: &str) -> bool {
@@ -285,8 +524,15 @@ impl Request {
             .iter()
             .flat_map(|o| o["owner_steps"].as_array().into_iter().flatten())
             .filter_map(|s| s["run"].as_str());
+        let mut known = self.listed.clone();
+        for g in grants(&self.d, self.task) {
+            known.entry(g.workflow).or_insert(AgentRun {
+                inputs: vec![],
+                max_per_task: g.max,
+            });
+        }
         for line in runs.flat_map(str::lines) {
-            let Some(file) = dispatched_workflow(line, &self.listed) else {
+            let Some(file) = dispatched_workflow(line, &known) else {
                 continue;
             };
             if self.allowed(&file).is_ok() {
@@ -301,8 +547,9 @@ impl Request {
     }
 }
 
-/// The listed workflow a shell line's `gh workflow run` names.
-fn dispatched_workflow(line: &str, listed: &BTreeMap<String, AgentRun>) -> Option<String> {
+/// The workflow a shell line's `gh workflow run` starts, as written but without its folder,
+/// and the repository its `-R` or `--repo` names.
+fn workflow_run_line(line: &str) -> Option<(String, Option<String>)> {
     let words: Vec<&str> = line
         .split_whitespace()
         .map(|w| w.trim_matches(|c| matches!(c, '"' | '\'' | ';')))
@@ -311,15 +558,45 @@ fn dispatched_workflow(line: &str, listed: &BTreeMap<String, AgentRun>) -> Optio
     let at = words[gh..]
         .windows(2)
         .position(|w| w == ["workflow", "run"])?;
-    words[gh + at + 2..].iter().find_map(|w| {
-        let name = w.strip_prefix(".github/workflows/").unwrap_or(w);
-        listed
-            .keys()
-            .find(|f| {
-                f.as_str() == name || f.rsplit_once('.').is_some_and(|(stem, _)| stem == name)
-            })
-            .cloned()
-    })
+    let mut repo = None;
+    let mut name = None;
+    let mut rest = words[gh + 1..].iter().enumerate();
+    while let Some((i, w)) = rest.next() {
+        if matches!(*w, "&&" | "||" | "|" | "done") {
+            break;
+        }
+        if matches!(*w, "-R" | "--repo") {
+            repo = rest.next().map(|(_, r)| r.to_string());
+        } else if let Some(r) = w.strip_prefix("--repo=") {
+            repo = Some(r.to_string());
+        } else if matches!(*w, "--ref" | "-r" | "-f" | "-F" | "--field" | "--raw-field") {
+            rest.next();
+        } else if !w.starts_with('-') && i > at && name.is_none() {
+            name = Some(
+                w.strip_prefix(".github/workflows/")
+                    .unwrap_or(w)
+                    .to_string(),
+            );
+        }
+    }
+    name.map(|n| (n, repo))
+}
+
+/// A plain workflow file name, safe to read from git.
+fn is_workflow_file(name: &str) -> bool {
+    (name.ends_with(".yml") || name.ends_with(".yaml"))
+        && name
+            .chars()
+            .all(|c| c.is_ascii_alphanumeric() || matches!(c, '.' | '_' | '-'))
+}
+
+/// The listed workflow a shell line's `gh workflow run` names.
+fn dispatched_workflow(line: &str, listed: &BTreeMap<String, AgentRun>) -> Option<String> {
+    let (name, _) = workflow_run_line(line)?;
+    listed
+        .keys()
+        .find(|f| f.as_str() == name || f.rsplit_once('.').is_some_and(|(stem, _)| stem == name))
+        .cloned()
 }
 
 fn started_text(s: &Started) -> String {
@@ -492,9 +769,7 @@ pub fn attach(contract: &ContractHandle, request: Request) {
     contract.set_on_run_workflow(Arc::new(move |args| {
         r.start(args["workflow"].as_str().unwrap_or_default())
     }));
-    if !request.listed.is_empty() {
-        contract.set_ask_refusal(Arc::new(move |card| request.ask_refusal(card)));
-    }
+    contract.set_ask_refusal(Arc::new(move |card| request.ask_refusal(card)));
 }
 
 /// What a develop prompt says of the listed workflows; `None` with none.
@@ -536,5 +811,9 @@ mod tests {
         for line in ["gh workflow run ci.yml -R o/r", "gh run watch release.yml"] {
             assert_eq!(dispatched_workflow(line, &listed), None, "{line}");
         }
+        assert_eq!(
+            workflow_run_line("gh workflow run pr-gate.yml --ref x -f a=b --repo=o/r && ls"),
+            Some(("pr-gate.yml".into(), Some("o/r".into())))
+        );
     }
 }
