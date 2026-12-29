@@ -135,6 +135,8 @@ object LandingSteps {
     fun taskExtras(i: TaskLanding): String {
         val step = if (i.step_name.isEmpty() || i.step_name.lowercase() == "queued") "" else "${i.step_name} · "
         return when {
+            // A finished batch's task on the batch page (#4285): only how it ended.
+            i.status == "finished" -> i.standing
             i.status == "in_batch" -> if (i.standing.isEmpty()) i.step_name else "$step${i.standing}"
             i.position > 0 -> step + (if (i.why.isEmpty()) "queued #${i.position}" else "queued #${i.position}, ${i.why}")
             else -> step + i.why
