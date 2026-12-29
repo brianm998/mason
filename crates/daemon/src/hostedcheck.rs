@@ -1110,6 +1110,7 @@ fn check_run_spec(
     let mut rs = crate::remote::spec_for(
         project, id, None, &spec.cmd, spec.limit, &spec.env, runs_on, &spec.tree,
     );
+    rs.env = crate::testrun::named(rs.env, id);
     if let Some((_, suite)) = spec.place.as_ref() {
         rs.suite = suite.name.clone();
     }
@@ -2505,6 +2506,7 @@ fn collect_placed(
             spec.place.as_ref().map(|(_, s)| &**s),
         );
         crate::exitcov::provide(&spec.cmd, &spec.cwd, id, &mut env);
+        let env = crate::testrun::named(env, id);
         let argv = vec![
             "sh".into(),
             "-c".into(),

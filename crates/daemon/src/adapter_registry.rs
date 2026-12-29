@@ -32,6 +32,8 @@ pub struct Build<'a> {
     pub egress: Option<Arc<mason_adapters::egress::Proxy>>,
     /// Skills from the base commit (`None`: the adapter's default).
     pub skills: Option<Skills>,
+    /// `[agent] user_memory`, for an adapter whose CLI keeps an auto-memory index.
+    pub user_memory: bool,
     pub edit_checks: Vec<EditCheck>,
     /// The account's own env file (task 1631); `None`: the adapter's default one.
     pub env_file: Option<PathBuf>,
@@ -159,6 +161,7 @@ fn build_claude(b: &Build) -> Box<dyn AgentAdapter> {
     if let Some(s) = b.skills.clone() {
         a.skills = s;
     }
+    a.user_memory = b.user_memory;
     a.edit_checks = b.edit_checks.clone();
     Box::new(a)
 }

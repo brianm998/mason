@@ -57,6 +57,45 @@ public enum LandingCards {
         c.developRed.isEmpty ? nil : c.developRed
     }
 
+    // MARK: batch cards (#4282)
+
+    /// The running batches in the order their cards are drawn: the daemon's, or from an older
+    /// daemon (no card line on any of them) by id, lowest first.
+    public static func runningBatches(_ batches: [Mason_V1_BatchLine]) -> [Mason_V1_BatchLine] {
+        let running = batches.filter(\.running)
+        return running.allSatisfy { $0.cardText.isEmpty } ? running.sorted { $0.id < $1.id } : running
+    }
+
+    /// All that a running batch's small card on the Landing page says.
+    public struct BatchCard: Equatable, Sendable {
+        public let id: UInt64
+        /// "Batch #7".
+        public let title: String
+        /// "12 tasks".
+        public let tasks: String
+        /// The daemon's card line; from an older daemon its phase or state in words.
+        public let line: String
+        /// 0...1; nil draws no bar.
+        public let progress: Double?
+        /// "ok", "warn" or "stuck".
+        public let severity: String
+        /// Why the batch is warned or stuck; empty when it is neither.
+        public let reason: String
+
+        /// The hover text: the whole line, the reason, and `open` (how to open the card).
+        public func hover(open: String = "") -> String {
+            [line, reason, open].filter { !$0.isEmpty }.joined(separator: "\n")
+        }
+    }
+
+    public static func batchCard(_ b: Mason_V1_BatchLine) -> BatchCard {
+        let line = [b.cardText, b.phaseWords, b.stateText, b.phase].first { !$0.isEmpty } ?? ""
+        let progress = b.hasCardProgress && b.cardProgress.isFinite ? min(1, max(0, b.cardProgress)) : nil
+        let warned = b.severity == "stuck" || b.severity == "warn"
+        return BatchCard(id: b.id, title: "Batch #\(b.id)", tasks: LandingCardText.batchSizeText(b), line: line,
+                         progress: progress, severity: b.severity, reason: warned ? b.severityReason : "")
+    }
+
     // MARK: masond update drain (#2048)
 
     /// The card header's "not forming: held for the masond update (since 18:48)", or nil when
