@@ -128,6 +128,8 @@ impl Status {
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
 pub struct Incident {
     pub id: u64,
+    /// The suite or CI workflow the first red that named one was seen in.
+    pub suite: String,
     pub names: Vec<String>,
     /// First errors, normalised.
     pub errors: Vec<String>,
@@ -145,7 +147,7 @@ pub struct Incident {
 impl Incident {
     fn json(&self) -> Value {
         json!({
-            "id": self.id, "names": self.names, "errors": self.errors,
+            "id": self.id, "suite": self.suite, "names": self.names, "errors": self.errors,
             "first_bad": self.first_bad, "last_bad": self.last_bad, "fix": self.fix,
             "state": self.state.name(), "opened_ms": self.opened_ms,
             "closed_by": self.closed_by,
@@ -163,6 +165,7 @@ impl Incident {
         };
         Incident {
             id: v["id"].as_u64().unwrap_or(0),
+            suite: text("suite"),
             names: list("names"),
             errors: list("errors"),
             first_bad: text("first_bad"),
@@ -373,6 +376,9 @@ fn absorb(i: &mut Incident, red: &Red) {
         if !i.errors.contains(&e) {
             i.errors.push(e);
         }
+    }
+    if i.suite.is_empty() {
+        i.suite = red.suite.to_string();
     }
     if i.first_bad.is_empty() {
         i.first_bad = red.at.to_string();
@@ -610,20 +616,59 @@ fn fixed_on_tip(d: &Arc<Daemon>, red: &Red) -> bool {
     if green && !scripts {
         return true;
     }
-    if red.names.is_empty() || !red.names.iter().all(|n| real(n)) {
-        return false;
+    run_on_tip(d, red.project, red.suite, &red.names, &tip)
+        .is_some_and(|failing| failing.is_empty())
+}
+
+/// Run `names` of `suite` at `tip`: the ones that failed, or `None` when that cannot be told (a
+/// name that is no test, no suite that can run them, or no run).
+pub(crate) fn run_on_tip(
+    d: &Arc<Daemon>,
+    pid: ProjectId,
+    suite: &str,
+    names: &[String],
+    tip: &str,
+) -> Option<Vec<String>> {
+    if names.is_empty() || !names.iter().all(|n| real(n)) {
+        return None;
     }
-    let def = d.current_def(red.project);
-    let suite = def.testing.suite(red.suite).cloned().or_else(|| {
-        let name = crate::full_causes::suite_of(d, red.project, scripts, &[])?;
+    let scripts = names
+        .iter()
+        .any(|n| crate::suites::is_script_id(crate::suites::exit_id(n)));
+    let def = d.current_def(pid);
+    let suite = def.testing.suite(suite).cloned().or_else(|| {
+        let name = crate::full_causes::suite_of(d, pid, scripts, &[])?;
         def.testing.suite(&name).cloned()
-    });
-    let Some(suite) = suite else { return false };
+    })?;
     let started = Instant::now();
-    crate::redwatch::probe(d, red.project, &suite, &tip, &red.names, &|| {
+    crate::redwatch::probe(d, pid, &suite, tip, names, &|| {
         started.elapsed() > PROBE_WAIT
     })
-    .is_some_and(|failing| failing.is_empty())
+}
+
+/// A run at `commit` passed every name of the incidents `ids`: they are closed.
+pub(crate) fn close_green(d: &Daemon, project: &str, ids: &[u64], commit: &str) {
+    let _g = lock();
+    let mut list = load(d, project);
+    for i in list
+        .iter_mut()
+        .filter(|i| i.state != Status::Closed && ids.contains(&i.id))
+    {
+        i.state = Status::Closed;
+        i.closed_by = commit.to_string();
+    }
+    save(d, project, &list);
+}
+
+/// `task` is now the fix of incident `id`.
+pub(crate) fn take_over(d: &Daemon, project: &str, id: u64, task: u64) {
+    let _g = lock();
+    let mut list = load(d, project);
+    for i in list.iter_mut().filter(|i| i.id == id) {
+        i.fix = Some(task);
+        i.state = Status::Open;
+    }
+    save(d, project, &list);
 }
 
 /// The tip's verdict `v` is in. A green one closes every incident it covers: one seen no later

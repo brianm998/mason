@@ -15,8 +15,9 @@
 //! parts that the owner carries out by one of three routes ([`Route`]): `tasks` (explored tasks
 //! in the develop queue), `deep` or `strong` (the same tasks, their develop step started at
 //! once in a session of that tier; every later step runs as for any task). [`answer`] applies
-//! the owner's pick. The one exception is a red base: its recommended rerun or code fix is applied
-//! without asking ([`settle`], task 3815, decision 3510).
+//! the owner's pick. The one exception is a red base: its recommended rerun, code fix or dismissal
+//! is applied without asking ([`settle`], task 3815, decisions 3510 and 4195; a dismissal only
+//! after its failing names pass on the tip, `diagfollow.rs`).
 //!
 //! The session runs at the `strong` tier of the account's provider ([`crate::tiermap`] resolves
 //! it through `builtin_diagnose`), never named here. Automatic starts are capped per project per
@@ -181,8 +182,14 @@ pub enum Past {
     Held,
 }
 
+/// Whether a row's dismissal was proved wrong: its failing names are still red on the tip.
+pub(crate) fn refuted(r: &DiagnosisRow) -> bool {
+    serde_json::from_str::<Value>(&r.args).is_ok_and(|a| a["refuted"].is_string())
+}
+
 /// A key has one diagnosis. A red base's gets another when the last ended with no verdict, or was
-/// applied and `unhelped` says its fixes did not clear the red.
+/// applied and `unhelped` says its fixes did not clear the red. A key whose first dismissal was
+/// refuted gets one more.
 pub fn past_of(rows: &[DiagnosisRow], key: &str, unhelped: &dyn Fn(&DiagnosisRow) -> bool) -> Past {
     let mine: Vec<&DiagnosisRow> = rows
         .iter()
@@ -191,8 +198,9 @@ pub fn past_of(rows: &[DiagnosisRow], key: &str, unhelped: &dyn Fn(&DiagnosisRow
     let Some(last) = mine.iter().max_by_key(|r| r.id) else {
         return Past::Fresh;
     };
-    let failed = kind_of(key) == Some("base")
-        && (last.status == "none" || (last.status == "applied" && unhelped(last)));
+    let failed = (refuted(last) && mine.iter().filter(|r| refuted(r)).count() == 1)
+        || (kind_of(key) == Some("base")
+            && (last.status == "none" || (last.status == "applied" && unhelped(last))));
     match failed {
         false => Past::Held,
         true if mine.len() >= PER_KEY => Past::Spent,
@@ -457,9 +465,9 @@ struct Live {
 static LIVE: Mutex<Vec<Live>> = Mutex::new(Vec::new());
 static GATE: Mutex<()> = Mutex::new(());
 /// Held while a card is carried out, so the owner's answer and MASON's own never both do it.
-static APPLY: Mutex<()> = Mutex::new(());
+pub(crate) static APPLY: Mutex<()> = Mutex::new(());
 
-fn lock<T>(m: &Mutex<T>) -> std::sync::MutexGuard<'_, T> {
+pub(crate) fn lock<T>(m: &Mutex<T>) -> std::sync::MutexGuard<'_, T> {
     m.lock().unwrap_or_else(|e| e.into_inner())
 }
 
@@ -674,7 +682,9 @@ pub fn gather(d: &Arc<Daemon>, key: &str, src: Option<&dyn Source>) -> String {
             s
         }
         Some("base") => gather_base(d, p, key, src),
+        // A red base's freeze also tells what was said of it before.
         Some("freeze") => {
+            let before = crate::basecause::earlier(d, key);
             let f = d
                 .store
                 .freezes()
@@ -683,7 +693,7 @@ pub fn gather(d: &Arc<Daemon>, key: &str, src: Option<&dyn Source>) -> String {
                 .find(|f| f.project == project && f.source != "ci");
             match f {
                 Some(f) => format!(
-                    "# The develop freeze\nsource: {}\nreason: {}\nsince: {}\nfix task: {}\n",
+                    "# The develop freeze\nsource: {}\nreason: {}\nsince: {}\nfix task: {}\n{before}",
                     f.source,
                     f.reason,
                     f.since,
@@ -835,7 +845,7 @@ impl Refused {
     }
 }
 
-fn account_held(d: &Daemon, project: &str) -> bool {
+pub(crate) fn account_held(d: &Daemon, project: &str) -> bool {
     let Some(p) = d.project_id_by_name(project).and_then(|i| d.project(i)) else {
         return false;
     };
@@ -972,6 +982,7 @@ pub fn pass(d: &Arc<Daemon>) {
             settle(d, r.id);
         }
     }
+    crate::diagfollow::escalate_at(d, now_ms());
     let (cap, _) = limits(d);
     let names: Vec<String> = d
         .projects()
@@ -1255,6 +1266,8 @@ struct Filing {
     pub trust: TrustSource,
     /// The red-fix marker line, when the red is the project's gate.
     pub mark: Option<String>,
+    /// A line every task of the answer carries.
+    pub note: Option<&'static str>,
 }
 
 impl Filing {
@@ -1264,10 +1277,14 @@ impl Filing {
             priority: Priority::Normal,
             trust: TrustSource::Owner,
             mark: None,
+            note: None,
         }
     }
 
     fn body(&self, mut body: String) -> String {
+        if let Some(n) = self.note {
+            body = format!("{}\n\n{n}\n", body.trim_end());
+        }
         if let Some(m) = &self.mark {
             body = format!("{}\n\n{m}\n", body.trim_end());
         }
@@ -1707,17 +1724,7 @@ fn file_parts_as(
             .map_err(|e| format!("part {} could not be filed: {e}", i + 1))?;
             ids.push(task.0);
             if let Some(e) = &entry {
-                for (attr, v) in [("model", &e.model), ("effort", &e.effort)] {
-                    if let Some(v) = v {
-                        let _ = d.store.set_task_override(
-                            task.0,
-                            &format!("step.develop.{attr}"),
-                            v,
-                            "owner",
-                            now_ms(),
-                        );
-                    }
-                }
+                set_develop_entry(d, task, e);
             }
             if start_now {
                 now_parts.push(task.0);
@@ -1726,6 +1733,21 @@ fn file_parts_as(
         }
         Ok(ids)
     })
+}
+
+/// Give the develop step of `task` the model and effort of `e`.
+pub(crate) fn set_develop_entry(d: &Daemon, task: TaskId, e: &Entry) {
+    for (attr, v) in [("model", &e.model), ("effort", &e.effort)] {
+        if let Some(v) = v {
+            let _ = d.store.set_task_override(
+                task.0,
+                &format!("step.develop.{attr}"),
+                v,
+                "owner",
+                now_ms(),
+            );
+        }
+    }
 }
 
 // ---- a red base's own answer ------------------------------------------------------------------
@@ -1742,7 +1764,7 @@ pub const GONE: &str = "no longer a problem";
 pub(crate) const RED_FREEZES: [&str; 3] = ["post-land", "base-red", "ci"];
 
 /// Whether the switch is on.
-fn switched_on(d: &Daemon) -> bool {
+pub(crate) fn switched_on(d: &Daemon) -> bool {
     match std::fs::read_to_string(d.cfg.config_dir.join("daemon.toml")) {
         Ok(t) => crate::config::DiagnoseSwitch::parse(&t).apply_base_fixes,
         Err(e) => e.kind() == std::io::ErrorKind::NotFound,
@@ -1942,6 +1964,39 @@ fn plan_is_the_owners(files: &[String], text: &str, protect: &[String]) -> Resul
     Ok(())
 }
 
+/// Whether the project lets a change to its rules land on review alone (`[self] holds`).
+fn under_review(d: &Daemon, project: &str) -> bool {
+    d.project_id_by_name(project)
+        .and_then(|i| d.project(i))
+        .and_then(|p| p.self_cfg.as_ref())
+        .is_some_and(|c| c.holds == crate::config::Holds::Review)
+}
+
+/// The words of every plan and ticket option `o` would file.
+fn plan_texts(o: &Value) -> Vec<String> {
+    let mut out = vec![];
+    for act in actions_of(o) {
+        match act["action"].as_str().unwrap_or("none") {
+            "fix" => out.extend(
+                parse_parts(&act)
+                    .unwrap_or_default()
+                    .into_iter()
+                    .map(|p| format!("{}\n{}", p.title, p.plan)),
+            ),
+            "file_task" => out.push(format!(
+                "{}\n{}",
+                act["title"].as_str().unwrap_or(""),
+                act["body"].as_str().unwrap_or("")
+            )),
+            _ => {}
+        }
+    }
+    out
+}
+
+/// What a task filed from a plan that reads as loosening something is told.
+pub const NO_WEAKENING: &str = "No test, limit or gate may be weakened to make this pass.";
+
 /// The option of card `a` that MASON applies by itself, or why the card stays the owner's.
 fn eligible(d: &Daemon, project: &str, key: &str, a: &Value) -> Result<Value, String> {
     if !(a["red_base"] == true || is_red_base(d, key)) {
@@ -1964,13 +2019,19 @@ fn eligible(d: &Daemon, project: &str, key: &str, a: &Value) -> Result<Value, St
         .and_then(|i| d.project(i))
         .and_then(|p| p.self_cfg.as_ref().map(|c| c.protect.clone()))
         .unwrap_or_default();
+    // Under `holds = "review"` a change is judged as it is, at `submit_change`, not by its plan.
+    let review = under_review(d, project);
+    let dismissal = actions_of(o).iter().all(|x| x["action"] == "dismiss");
     for act in actions_of(o) {
         match act["action"].as_str().unwrap_or("none") {
             "rerun_ci" => {}
+            "dismiss" if dismissal => {}
             "fix" => {
                 for p in parse_parts(&act)? {
                     let text = format!("{}\n{}", p.title, p.plan);
-                    plan_is_the_owners(&p.files, &text, &protect)?;
+                    if !review {
+                        plan_is_the_owners(&p.files, &text, &protect)?;
+                    }
                 }
             }
             "file_task" => {
@@ -1982,7 +2043,9 @@ fn eligible(d: &Daemon, project: &str, key: &str, a: &Value) -> Result<Value, St
                     act["title"].as_str().unwrap_or(""),
                     act["body"].as_str().unwrap_or("")
                 );
-                plan_is_the_owners(&[], &text, &protect)?;
+                if !review {
+                    plan_is_the_owners(&[], &text, &protect)?;
+                }
             }
             "wait_for" => {
                 if !act["task"]
@@ -2106,9 +2169,17 @@ pub fn settle(d: &Arc<Daemon>, id: u64) {
             return;
         }
     };
+    if actions_of(&o).iter().all(|x| x["action"] == "dismiss") {
+        crate::diagfollow::check_dismissal(d, id, o);
+        return;
+    }
     let files = actions_of(&o)
         .iter()
         .any(|x| x["action"] == "fix" || x["action"] == "file_task");
+    let note = plan_texts(&o)
+        .iter()
+        .any(|t| loosens(t))
+        .then_some(NO_WEAKENING);
     let mark = files
         .then(|| red_mark(d, &project, &key, a["run"].as_u64()))
         .flatten();
@@ -2122,6 +2193,7 @@ pub fn settle(d: &Arc<Daemon>, id: u64) {
             // The text comes from a session that read CI logs.
             trust: TrustSource::OwnerAgent,
             mark,
+            note,
         },
     };
     let mut done = Done::default();
@@ -2222,6 +2294,7 @@ pub fn alerts(d: &Daemon) -> Vec<(String, String, String)> {
             }
         }
     }
+    out.extend(crate::diagfollow::alerts(d));
     out
 }
 
