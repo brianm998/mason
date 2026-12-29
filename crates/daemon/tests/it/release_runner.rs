@@ -1656,7 +1656,7 @@ fn build_reason(rig: &Rig) -> String {
     r.steps
         .iter()
         .find(|s| s.name == "build")
-        .unwrap()
+        .unwrap_or_else(|| panic!("no build step: {:?}", r.steps))
         .reason
         .clone()
 }
