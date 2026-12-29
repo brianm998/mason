@@ -51,6 +51,8 @@ pub(super) fn routes() -> Router<Arc<Daemon>> {
         .route("/projects/{name}/editor/apply", post(editor_apply))
         .route("/projects/{name}/editor/{what}", post(editor_history))
         .route("/projects/{name}/reload", post(project_reload))
+        .route("/projects/{name}/ci/setup/start", post(ci_setup_start))
+        .route("/projects/{name}/ci/setup/open", post(ci_setup_open))
         .route(
             "/projects/{name}/problems/{key}/diagnose",
             post(problem_diagnose),
@@ -1128,4 +1130,39 @@ async fn problem_answer(
         v["session"] = json!(s);
     }
     Ok(Json(v))
+}
+
+/// `POST /projects/{name}/ci/setup/start`: the open CI setup session of the project, or a new one
+/// (task 4596). Only the owner may start a session that files tasks.
+async fn ci_setup_start(
+    Shared(d): Shared<Arc<Daemon>>,
+    Path(name): Path<String>,
+    headers: axum::http::HeaderMap,
+) -> Res {
+    let who = who_of(&headers);
+    owner_only(&d, &who, "start a CI setup session")?;
+    let d2 = d.clone();
+    let r = d
+        .pool
+        .run(move || crate::ci_setup::start(&d2, &name, &who))
+        .await
+        .map_err(pool_err)?;
+    r.map(Json).map_err(|(c, e)| fail(code(c), e))
+}
+
+/// `POST /projects/{name}/ci/setup/open`: the same conversation again, reopening an ended one.
+async fn ci_setup_open(
+    Shared(d): Shared<Arc<Daemon>>,
+    Path(name): Path<String>,
+    headers: axum::http::HeaderMap,
+) -> Res {
+    let who = who_of(&headers);
+    owner_only(&d, &who, "open a CI setup session")?;
+    let d2 = d.clone();
+    let r = d
+        .pool
+        .run(move || crate::ci_setup::open(&d2, &name, &who))
+        .await
+        .map_err(pool_err)?;
+    r.map(Json).map_err(|(c, e)| fail(code(c), e))
 }

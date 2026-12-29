@@ -1755,8 +1755,9 @@ impl<'a> Ctx<'a> {
                             .get(&TaskId(t))
                             .map_or_else(|| format!("#{t}"), |x| format!("#{t} {}", x.title)),
                         None if s.kind == "review" => "Pipeline review".to_string(),
-                        None if s.kind == crate::release_setup::KIND => format!(
-                            "Release setup: {}",
+                        None if crate::setup_session::of(&s.kind).is_some() => format!(
+                            "{}: {}",
+                            crate::setup_session::of(&s.kind).map_or("Setup", |k| k.title),
                             s.project
                                 .and_then(|p| self.w.projects.get(&ProjectId(p)))
                                 .map_or("?", |p| p.name.as_str())
