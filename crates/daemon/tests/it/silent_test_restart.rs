@@ -97,6 +97,56 @@ fn a_test_step_waiting_for_a_runner_is_left_alone() {
     assert_eq!(state_of(&d, t), State::Testing);
 }
 
+/// The id of the step host that runs the task's test command.
+fn test_host(d: &Arc<Daemon>, t: TaskId) -> String {
+    let reg = mason_step_host::registry::Registry::new(d.cfg.hosts_dir());
+    let prefix = format!("t{}r", t.0);
+    let mut id = None;
+    wait_for("the test step's host", 60, || {
+        id = reg
+            .scan()
+            .unwrap_or_default()
+            .into_iter()
+            .filter(|h| h.state == mason_step_host::registry::HostState::Running)
+            .map(|h| h.info.id)
+            .find(|i| i.starts_with(&prefix) && i.contains("-test"));
+        id.is_some()
+    });
+    id.unwrap()
+}
+
+/// Two readings of one process of the test host, a minute apart, the last a minute before `now`.
+/// No real process has this pid.
+fn read_cpu(d: &Arc<Daemon>, t: TaskId, now: u64, first_ms: u64, second_ms: u64) {
+    let id = test_host(d, t);
+    d.host_cpu.observe(&id, &[(u32::MAX, first_ms)], now - 120_000);
+    d.host_cpu.observe(&id, &[(u32::MAX, second_ms)], now - 60_000);
+}
+
+#[test]
+fn a_quiet_test_step_whose_processes_work_is_left_alone() {
+    let (_s, d, t, _gate) = testing();
+    let before = test_runs(&d, t);
+    let now = late(&d);
+    read_cpu(&d, t, now, 1_000, 31_000);
+    assert!(pass(&d, now).is_empty());
+    assert_eq!(test_runs(&d, t), before);
+    let w = d.world().unwrap();
+    let facts = mason_daemon::restartguard::facts_at(&d, &w, &w.tasks[&t], now);
+    assert_eq!(
+        facts.live.as_deref(),
+        Some("a command host whose processes used CPU 1 min ago")
+    );
+}
+
+#[test]
+fn a_quiet_test_step_whose_processes_are_idle_is_restarted() {
+    let (_s, d, t, _gate) = testing();
+    let now = late(&d);
+    read_cpu(&d, t, now, 1_000, 1_000);
+    assert_eq!(pass(&d, now), vec![t.0]);
+}
+
 /// Restart the silent step and wait until the run that replaces it is open.
 fn restart(d: &Arc<Daemon>, t: TaskId, now: u64) {
     let run = d.world().unwrap().open_run(t).unwrap();
