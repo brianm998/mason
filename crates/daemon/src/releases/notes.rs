@@ -47,52 +47,73 @@ pub struct SessionAgent;
 impl NotesAgent for SessionAgent {
     fn write(&self, d: &Arc<Daemon>, project: ProjectId, prompt: &str) -> Result<String, String> {
         let p = d.project(project).ok_or("the project is gone")?;
-        let (_, eff) = crate::jobs::session_agent_for(d, p);
-        let entry = crate::tier_uses::entry(&eff, "release-notes");
-        let dir = d.cfg.data_dir.join("release-notes");
-        std::fs::create_dir_all(&dir).map_err(|e| format!("no directory for the session: {e}"))?;
-        let adapter = crate::jobs::adapter_for(d, p, &dir);
-        let mut spec = SessionSpec::new(StepKind::Chat, prompt, &dir);
-        // Not an owner chat: no owner to offer choices to (task 2263).
-        spec.tools = Some(vec![]);
-        spec.model = entry.model;
-        spec.effort = entry.effort;
-        crate::tier_uses::record(
-            d,
-            "release-notes",
-            0,
-            p.agent().provider.name(),
-            &spec.model,
-            &spec.effort,
-        );
-        spec.access = Some(mason_adapter_api::Access::ReadOnly);
-        spec.env = p.agent_env.clone();
-        spec.env.retain(|(k, _)| k != "MASON_TASK");
-        spec.tool_timeout = Duration::from_secs(120);
-        spec.deadline = Some(SESSION_DEADLINE);
-        spec.run_key = Some(format!("relnotes{}x{}", project.0, crate::daemon::now_ms()));
-        let mut h = adapter
-            .start(spec)
-            .map_err(|e| format!("the agent could not be started: {e}"))?;
-        let mut text = String::new();
-        while let Some(ev) = h.next_event() {
-            match ev {
-                AgentEvent::Text(t) => {
-                    text.push_str(&t);
-                    text.push('\n');
-                }
-                AgentEvent::Finished(Outcome::Accepted | Outcome::NoResult) => break,
-                AgentEvent::Finished(other) => {
-                    return Err(format!("the session ended without an answer: {other:?}"))
-                }
-                _ => {}
-            }
-        }
-        if text.trim().is_empty() {
-            return Err("the session wrote nothing".into());
-        }
-        Ok(text)
+        crate::sidepick::run(d, p, true, 0, |p, again| {
+            let mut refused = None;
+            let said = write_on(d, project, p, prompt, again, &mut refused);
+            (said, refused)
+        })
     }
+}
+
+/// One notes session on `p`'s account; `refused` says why the provider would not run it.
+fn write_on(
+    d: &Arc<Daemon>,
+    project: ProjectId,
+    p: &crate::config::ProjectCfg,
+    prompt: &str,
+    again: &str,
+    refused: &mut Option<mason_adapters::runner::HoldReason>,
+) -> Result<String, String> {
+    let (agent, eff) = crate::jobs::session_agent_for(d, p);
+    let entry = crate::tier_uses::entry(&eff, "release-notes");
+    let dir = d.cfg.data_dir.join("release-notes");
+    std::fs::create_dir_all(&dir).map_err(|e| format!("no directory for the session: {e}"))?;
+    let adapter = crate::jobs::adapter_for(d, p, &dir);
+    let mut spec = SessionSpec::new(StepKind::Chat, prompt, &dir);
+    // Not an owner chat: no owner to offer choices to (task 2263).
+    spec.tools = Some(vec![]);
+    spec.model = crate::sidepick::account_model(d, &p.account).or(entry.model);
+    spec.effort = entry.effort;
+    crate::tier_uses::record(
+        d,
+        "release-notes",
+        0,
+        agent.provider.name(),
+        &spec.model,
+        &spec.effort,
+    );
+    spec.access = Some(mason_adapter_api::Access::ReadOnly);
+    spec.env = p.agent_env.clone();
+    spec.env.retain(|(k, _)| k != "MASON_TASK");
+    spec.tool_timeout = Duration::from_secs(120);
+    spec.deadline = Some(SESSION_DEADLINE);
+    spec.run_key = Some(format!(
+        "relnotes{}x{}{again}",
+        project.0,
+        crate::daemon::now_ms()
+    ));
+    let mut h = adapter
+        .start(spec)
+        .map_err(|e| format!("the agent could not be started: {e}"))?;
+    let mut text = String::new();
+    while let Some(ev) = h.next_event() {
+        match ev {
+            AgentEvent::Text(t) => {
+                text.push_str(&t);
+                text.push('\n');
+            }
+            AgentEvent::Finished(Outcome::Accepted | Outcome::NoResult) => break,
+            AgentEvent::Finished(other) => {
+                *refused = crate::holds::hold_reason_of(&other);
+                return Err(format!("the session ended without an answer: {other:?}"));
+            }
+            _ => {}
+        }
+    }
+    if text.trim().is_empty() {
+        return Err("the session wrote nothing".into());
+    }
+    Ok(text)
 }
 
 /// What a regeneration recorded.
