@@ -32,8 +32,10 @@ internal fun ViewLoading(model: MonitorModel, view: AwaitedView, name: String? =
         horizontalArrangement = Arrangement.spacedBy(theme.spacingSmall),
         verticalAlignment = Alignment.CenterVertically,
     ) {
-        // With less motion asked for, a still hourglass.
-        if (LocalMotion.current.reduced) Text("⌛", style = theme.body(color = theme.muted))
+        // A still hourglass with less motion asked for, and where motion is off (tests): a spinner never
+        // lets a test's clock go idle.
+        val motion = LocalMotion.current
+        if (!motion.enabled || motion.reduced) Text("⌛", style = theme.body(color = theme.muted))
         else CircularProgressIndicator(Modifier.size(14.dp), color = theme.muted, strokeWidth = 2.dp)
         Column(verticalArrangement = Arrangement.spacedBy(theme.spacingSmall)) {
             Text(model.loadingText(view, name), style = theme.body(color = theme.muted))

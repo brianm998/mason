@@ -135,6 +135,8 @@ class HomePageTest {
         time += 2_000
         setContent { CompositionLocalProvider(LocalTheme provides theme) { MainPane(model) } }
         onNodeWithTag("loading:landing").assertExists()
+            .assertTextContains("⌛")
+            .assertTextContains("Loading Landing for all projects…")
         onNodeWithText("Nothing is landing.").assertDoesNotExist()
         model.apply(View(landing = LandingView()))
         onNodeWithTag("loading:landing").assertDoesNotExist()

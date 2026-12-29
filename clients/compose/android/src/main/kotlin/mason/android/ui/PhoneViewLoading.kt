@@ -32,8 +32,10 @@ internal fun PhoneViewLoading(model: MonitorModel, view: AwaitedView, name: Stri
         horizontalArrangement = Arrangement.spacedBy(8.dp),
         verticalAlignment = Alignment.CenterVertically,
     ) {
-        // With animations off, a still hourglass.
-        if (LocalMotion.current.reduced) Text("⌛", color = color)
+        // A still hourglass with animations off, and where motion is off (tests): a spinner never lets
+        // a test's clock go idle.
+        val motion = LocalMotion.current
+        if (!motion.enabled || motion.reduced) Text("⌛", color = color)
         else CircularProgressIndicator(Modifier.size(14.dp), color = color, strokeWidth = 2.dp)
         Column {
             Text(model.loadingText(view, name), style = MaterialTheme.typography.bodyMedium, color = color)
