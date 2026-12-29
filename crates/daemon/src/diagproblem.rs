@@ -849,11 +849,13 @@ pub(crate) fn account_held(d: &Daemon, project: &str) -> bool {
     let Some(p) = d.project_id_by_name(project).and_then(|i| d.project(i)) else {
         return false;
     };
+    // Held only when no other account would take the session either (task 4593).
+    let on = crate::sidepick::pick(d, p, true);
     d.store
         .account_holds()
         .unwrap_or_default()
         .iter()
-        .any(|h| h.account == p.account)
+        .any(|h| h.account == on.account)
 }
 
 /// Record what a person or the daemon did about a problem, with its key, for the health check.
@@ -1027,7 +1029,7 @@ fn drop_dead_sessions(d: &Daemon) {
 }
 
 fn run(d: &Arc<Daemon>, id: u64, key: &str, pid: ProjectId, base: &Value, guard: &LiveGuard) {
-    let Some(mut project) = d.project(pid).cloned() else {
+    let Some(project) = d.project(pid).cloned() else {
         let _ = d.store.set_diagnosis_status(id, "none", now_ms());
         return;
     };
@@ -1041,9 +1043,16 @@ fn run(d: &Arc<Daemon>, id: u64, key: &str, pid: ProjectId, base: &Value, guard:
         .then(|| run_of(d, pid, key))
         .flatten();
     let checkout = crate::diagcause::make_checkout(d, id, &project);
-    let (agent, eff) = crate::jobs::session_agent_for(d, &project);
-    let (mut spec, ran_on) =
-        crate::diagnose::session_spec(&text, &checkout, &project, &eff, agent.provider);
+    // The account (task 4593): the project's while it accepts.
+    let first = crate::sidepick::pick(d, &project, true);
+    let spec_for = |p: &crate::config::ProjectCfg| {
+        let (agent, eff) = crate::jobs::session_agent_for(d, p);
+        let (mut spec, ran_on) =
+            crate::diagnose::session_spec(&text, &checkout, p, &eff, agent.provider);
+        spec.model = crate::sidepick::account_model(d, &p.account).or(spec.model);
+        (spec, ran_on)
+    };
+    let mut ran_on = spec_for(&first).1;
     guard.ran_on(&ran_on);
     let finish_none = |why: &str| {
         tracing::info!(key, "the problem diagnosis ended without a card: {why}");
@@ -1052,60 +1061,71 @@ fn run(d: &Arc<Daemon>, id: u64, key: &str, pid: ProjectId, base: &Value, guard:
     };
     let rec = crate::diagview::Recorder::begin(d, 0, "problem", key, &ran_on);
     let materials = vec![("the facts it was given".to_string(), facts.clone())];
-    let validator: mason_adapter_api::contract::Validator =
-        Box::new(move |tool, args| match (tool, args["quote"].as_str()) {
-            ("submit_diagnosis", Some(q)) => {
-                mason_adapter_api::contract::check_quote(q, &materials)
-                    .map_err(|why| vec![format!("quote: {why}")])
-            }
-            _ => Ok(()),
-        });
-    let contract =
-        ContractHandle::with_validator(StepKind::Diagnose, Box::new(NoChecks), Some(validator));
-    contract.set_task_less();
-    crate::statetools::attach(&contract, d);
-    let sock = format!("prob{id}-{now}");
-    if contract
-        .serve_session(d, &d.cfg.sockets_dir().join(format!("{sock}.sock")))
-        .is_err()
-    {
-        crate::diagcause::remove_checkout(&project, Some(&checkout));
-        return finish_none("the contract could not be served");
-    }
-    spec.env = project.agent_env.clone();
-    spec.env.retain(|(k, _)| k != "MASON_TASK");
-    spec.env.push(("MASON_TASK".into(), "0".into()));
-    spec.tool_timeout = std::time::Duration::from_secs(120);
-    spec.deadline = Some(std::time::Duration::from_secs(
-        crate::diagcause::SESSION_DEADLINE_S,
-    ));
-    spec.run_key = Some(sock);
-    spec.on_agent_event = Some(rec.hook());
-    let needs = crate::sched::needs_of(&std::collections::BTreeMap::new(), Some(&project.account));
-    let rank = mason_scheduler::Rank::new(false, 0, 3, now, lease.0, false).debt();
-    let slot = d.broker.acquire(
-        lease,
-        &format!("problem {key}"),
-        rank,
-        needs,
-        &|| true,
-        &mut |_why| {},
-    );
-    let Ok(slot) = slot else {
+    let report = crate::sidepick::run_from(d, &project, first, true, 0, |p, again| {
+        let (mut spec, on) = spec_for(p);
+        ran_on = on;
+        let materials = materials.clone();
+        let validator: mason_adapter_api::contract::Validator =
+            Box::new(move |tool, args| match (tool, args["quote"].as_str()) {
+                ("submit_diagnosis", Some(q)) => {
+                    mason_adapter_api::contract::check_quote(q, &materials)
+                        .map_err(|why| vec![format!("quote: {why}")])
+                }
+                _ => Ok(()),
+            });
+        let contract =
+            ContractHandle::with_validator(StepKind::Diagnose, Box::new(NoChecks), Some(validator));
+        contract.set_task_less();
+        crate::statetools::attach(&contract, d);
+        let sock = format!("prob{id}-{now}{again}");
+        if contract
+            .serve_session(d, &d.cfg.sockets_dir().join(format!("{sock}.sock")))
+            .is_err()
+        {
+            return (Err("the contract could not be served"), None);
+        }
+        spec.env = p.agent_env.clone();
+        spec.env.retain(|(k, _)| k != "MASON_TASK");
+        spec.env.push(("MASON_TASK".into(), "0".into()));
+        spec.tool_timeout = std::time::Duration::from_secs(120);
+        spec.deadline = Some(std::time::Duration::from_secs(
+            crate::diagcause::SESSION_DEADLINE_S,
+        ));
+        spec.run_key = Some(sock);
+        spec.on_agent_event = Some(rec.hook());
+        let needs = crate::sched::needs_of(&std::collections::BTreeMap::new(), Some(&p.account));
+        let rank = mason_scheduler::Rank::new(false, 0, 3, now, lease.0, false).debt();
+        let slot = d.broker.acquire(
+            lease,
+            &format!("problem {key}"),
+            rank,
+            needs,
+            &|| true,
+            &mut |_why| {},
+        );
+        let Ok(slot) = slot else {
+            contract.shutdown();
+            return (Err("no session slot"), None);
+        };
+        let adapter = crate::jobs::adapter_for(d, p, &checkout);
+        let runner = StepRunner::new(adapter.as_ref(), RunnerConfig::default());
+        let report = runner.run(spec, &contract);
+        drop(slot);
         contract.shutdown();
-        crate::diagcause::remove_checkout(&project, Some(&checkout));
-        return finish_none("no session slot");
+        if let Some(u) = &report.usage {
+            crate::usage::record_snapshot(d, &p.account, u);
+        }
+        let refused = report.hold().cloned();
+        (Ok(report), refused)
+    });
+    let report = match report {
+        Ok(r) => r,
+        Err(why) => {
+            crate::diagcause::remove_checkout(&project, Some(&checkout));
+            return finish_none(why);
+        }
     };
-    let adapter = crate::jobs::adapter_for(d, &project, &checkout);
-    let runner = StepRunner::new(adapter.as_ref(), RunnerConfig::default());
-    let report = runner.run(spec, &contract);
-    drop(slot);
-    contract.shutdown();
-    if let Some(u) = &report.usage {
-        crate::usage::record_snapshot(d, &project.account, u);
-    }
     crate::diagcause::remove_checkout(&project, Some(&checkout));
-    project.account.clear();
     if let Some(said) = crate::agentbin::could_not_start(&report.end) {
         crate::agentbin::launch_failed(d, pid, said);
         return finish_none("the agent could not start");

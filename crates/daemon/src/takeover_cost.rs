@@ -89,6 +89,9 @@ pub struct Cost {
     pub runs_discarded: u64,
     /// Suite runs the new daemon reattached to (or took the finished result of).
     pub runs_kept: u64,
+    /// Why each discarded run was discarded, as `<run>: <reason>`: another tree, the command, or
+    /// a batch assembled again.
+    pub discarded_why: Vec<String>,
 }
 
 fn strs(v: &Value) -> Vec<String> {
@@ -116,6 +119,7 @@ impl Cost {
             "batches": self.batches.iter().map(|b| json!({"batch": b.batch, "outcome": b.outcome, "reason": b.reason})).collect::<Vec<_>>(),
             "hosts_lost": self.hosts_lost,
             "runs_discarded": self.runs_discarded, "runs_kept": self.runs_kept,
+            "discarded_why": self.discarded_why,
         })
     }
 
@@ -156,6 +160,7 @@ impl Cost {
             hosts_lost: u("hosts_lost"),
             runs_discarded: u("runs_discarded"),
             runs_kept: u("runs_kept"),
+            discarded_why: strs(&v["discarded_why"]),
         }
     }
 
@@ -208,6 +213,12 @@ impl Cost {
         );
         if self.drain_start_ms == 0 {
             s = s.replacen("drain 0s; ", "no drain; ", 1);
+        }
+        if !self.discarded_why.is_empty() {
+            s.push_str(&format!(
+                "; discarded because: {}",
+                self.discarded_why.join(", ")
+            ));
         }
         s
     }
@@ -372,6 +383,7 @@ pub fn detail_lines(row: &TakeoverRow) -> Vec<String> {
         "  suite runs discarded: {}, kept: {}",
         c.runs_discarded, c.runs_kept
     ));
+    out.extend(c.discarded_why.iter().map(|w| format!("    {w}")));
     out
 }
 
@@ -665,10 +677,11 @@ pub fn batch(d: &Daemon, batch: u64, outcome: &str, reason: &str) {
     });
 }
 
-/// A recovered suite step cancelled `discarded` earlier runs and kept `kept` (0 or 1).
-pub fn suite_runs(d: &Daemon, discarded: u64, kept: u64) {
+/// Suite runs given up after a restart, each with why, and `kept` runs kept.
+pub fn suite_runs(d: &Daemon, discarded: Vec<String>, kept: u64) {
     record(d, |c, _| {
-        c.runs_discarded += discarded;
+        c.runs_discarded += discarded.len() as u64;
+        c.discarded_why.extend(discarded);
         c.runs_kept += kept;
     });
 }

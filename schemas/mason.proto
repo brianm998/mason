@@ -195,6 +195,8 @@ message Command {
     SetTierModel set_tier_model = 34;
     // Rename an LLM account's shown label (empty clears it). Owner only.
     SetProviderLabel set_provider_label = 35;
+    // Set up CI for a project (#4595). Owner only.
+    CiSetupCommand ci_setup = 36;
   }
   // Who is acting and, optionally, why (recorded with overrides).
   string actor = 40;
@@ -220,6 +222,13 @@ message ReleaseCommand {
   string plan = 10;
   string answer = 11;
   string plan_action = 12;
+}
+
+// `action` is `start` (open a CI setup session) or `open` (show the open one). `project` is the
+// project's name. A refusal's reason is the answer's error.
+message CiSetupCommand {
+  string action = 1;
+  string project = 2;
 }
 
 message TaskRef {
@@ -2477,6 +2486,26 @@ message CiStatus {
   bool full_running = 11;
   // The full run's line, when the daemon words it (a `settled` one); empty: the client does.
   string full_line = 12;
+  CiSetup setup = 13;
+  // The base branch already has a workflow that runs on its pushes or on pull requests (a
+  // release-only one does not count).
+  bool has_workflow = 14;
+}
+
+// Where a project's CI setup stands (#4595).
+enum CiSetup {
+  // An older daemon: clients offer nothing.
+  CI_SETUP_UNSPECIFIED = 0;
+  // No `[ci]`, and the project's remote is on GitHub.
+  CI_SETUP_NONE = 1;
+  // A `ci-setup` session is open.
+  CI_SETUP_SETTING_UP = 2;
+  // `[ci]` of kind `github-actions`, but `[watch.ci]` is off.
+  CI_SETUP_WATCH_OFF = 3;
+  // `[ci]` is in place (of another kind, or watched).
+  CI_SETUP_CONFIGURED = 4;
+  // No `[ci]` and no GitHub remote: the card can only read GitHub Actions.
+  CI_SETUP_UNAVAILABLE = 5;
 }
 
 message ProjectReleaseCard {
