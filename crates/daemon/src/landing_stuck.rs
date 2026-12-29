@@ -226,7 +226,8 @@ pub fn judge(f: &Facts) -> Option<Verdict> {
         };
         let limit = QUIET_LIMIT_MS
             .max(f.run_stale_ms)
-            .max(f.typical_ms.unwrap_or(fallback));
+            // The usual time is a median, which half of all normal runs pass.
+            .max(f.typical_ms.map_or(fallback, |t| t.saturating_mul(2)));
         return (quiet > limit).then(|| Verdict {
             severity: "stuck",
             reason: format!(
@@ -661,15 +662,15 @@ mod tests {
         let mut f = figure_step(20 * MIN, 40 * MIN);
         f.typical_ms = Some(33 * MIN);
         assert!(judge(&f).is_none());
-        f.now = 53 * MIN;
+        f.now = 54 * MIN;
         assert!(judge(&f).is_none());
     }
 
     #[test]
     fn a_figure_step_quiet_past_its_usual_time_is_stuck() {
-        let mut f = figure_step(20 * MIN, 54 * MIN);
+        let mut f = figure_step(20 * MIN, 87 * MIN);
         f.typical_ms = Some(33 * MIN);
-        let v = judge(&f).expect("34 quiet minutes");
+        let v = judge(&f).expect("67 quiet minutes");
         assert_eq!(v.stuck_step, "suites");
         assert!(v.reason.contains("usually 33 min"));
     }

@@ -15,7 +15,7 @@ use crate::daemon::now_ms;
 use crate::jobs::Ctx;
 use mason_adapter_api::contract::{ContractHandle, NoChecks, Validator};
 use mason_adapter_api::{SessionSpec, StepKind};
-use mason_adapters::runner::{RunnerConfig, StepEnd, StepRunner};
+use mason_adapters::runner::{RunnerConfig, StepEnd, StepReport, StepRunner};
 use serde_json::{json, Value};
 use std::time::Duration;
 
@@ -197,6 +197,60 @@ fn verdict_validator(blocking: Vec<usize>) -> Validator {
     })
 }
 
+/// One validation session on `p`'s account; `None` when it could not be started.
+fn session_on(
+    c: &Ctx,
+    p: &crate::config::ProjectCfg,
+    text: &str,
+    idx: &[usize],
+    again: &str,
+) -> Option<StepReport> {
+    let contract = ContractHandle::with_validator(
+        StepKind::Validate,
+        Box::new(NoChecks),
+        Some(verdict_validator(idx.to_vec())),
+    );
+    let key = format!("t{}r{}val{again}", c.task.0, c.run.0);
+    contract
+        .serve_session(&c.d, &c.d.cfg.sockets_dir().join(format!("{key}.sock")))
+        .ok()?;
+    let mut spec = SessionSpec::new(StepKind::Validate, text, &c.wt);
+    let (model, effort) = model_and_effort(
+        &c.project,
+        crate::jobs::session_agent_for(&c.d, p).0.provider,
+    );
+    spec.model = crate::sidepick::account_model(&c.d, &p.account).or(model);
+    spec.effort = effort;
+    spec.env = c.project.agent_env.clone();
+    spec.env.retain(|(k, _)| k != "MASON_TASK");
+    spec.env.push(("MASON_TASK".into(), c.task.0.to_string()));
+    spec.tool_timeout = Duration::from_secs(120);
+    spec.deadline = Some(Duration::from_secs(600));
+    spec.run_key = Some(key);
+    // The one gate for side sessions (task 2930), after the slot went back so a wait holds none.
+    let Ok(sess) = crate::holds::side_session(
+        &c.d,
+        &p.account,
+        Some(c.task.0),
+        crate::holds::SideKind::Validate,
+    ) else {
+        contract.shutdown();
+        return None;
+    };
+    spec.on_tokens = sess.sink(&c.d);
+    let Ok(slot) = crate::jobs::acquire_llm_on(c, &p.account) else {
+        contract.shutdown();
+        return None;
+    };
+    let adapter = crate::jobs::adapter_in(c, p);
+    let runner = StepRunner::new(adapter.as_ref(), RunnerConfig::default());
+    let report = runner.run(spec.clone(), &contract);
+    drop(slot);
+    contract.shutdown();
+    crate::jobs::record_usage_on(c, &p.account, &spec, &report);
+    Some(report)
+}
+
 /// Run the validation of a `changes` review, if the project has it on.
 pub fn run(c: &Ctx, plan: Option<&Value>, submission: &Value) -> Outcome {
     if !c.project.review_validate {
@@ -216,55 +270,19 @@ pub fn run(c: &Ctx, plan: Option<&Value>, submission: &Value) -> Outcome {
     }
     let diff = crate::jobs::review_diff_block(&c.wt, &c.project.base_ref());
     let text = prompt(c, plan, submission, &diff, &crate::prompts::Fence::random());
-    let contract = ContractHandle::with_validator(
-        StepKind::Validate,
-        Box::new(NoChecks),
-        Some(verdict_validator(idx.clone())),
-    );
-    let key = format!("t{}r{}val", c.task.0, c.run.0);
-    if contract
-        .serve_session(&c.d, &c.d.cfg.sockets_dir().join(format!("{key}.sock")))
-        .is_err()
-    {
-        return Outcome::Stands;
-    }
-    let mut spec = SessionSpec::new(StepKind::Validate, &text, &c.wt);
-    let (model, effort) = model_and_effort(&c.project, crate::jobs::session_agent(c).0.provider);
-    spec.model = model;
-    spec.effort = effort;
-    spec.env = c.project.agent_env.clone();
-    spec.env.retain(|(k, _)| k != "MASON_TASK");
-    spec.env.push(("MASON_TASK".into(), c.task.0.to_string()));
-    spec.tool_timeout = Duration::from_secs(120);
-    spec.deadline = Some(Duration::from_secs(600));
-    spec.run_key = Some(key);
     // The review session is over: its slot goes back, and the validation waits for one like any
     // agent session.
     c.release_lease();
-    // The one gate for side sessions (task 2930), after the slot went back so a wait holds none.
-    let Ok(sess) = crate::holds::side_session(
-        &c.d,
-        &c.project.account,
-        Some(c.task.0),
-        crate::holds::SideKind::Validate,
-    ) else {
-        contract.shutdown();
+    // The wait for an account (task 4593): any that accepts, not only today's.
+    let first = crate::sidepick::pick_waiting(&c.d, &c.project, true, c.task.0);
+    let report = crate::sidepick::run_from(&c.d, &c.project, first, true, c.task.0, |p, again| {
+        let report = session_on(c, p, &text, &idx, again);
+        let refused = report.as_ref().and_then(|r| r.hold().cloned());
+        (report, refused)
+    });
+    let Some(report) = report else {
         return Outcome::Stands;
     };
-    spec.on_tokens = sess.sink(&c.d);
-    let Ok(slot) = crate::jobs::acquire_llm(c) else {
-        contract.shutdown();
-        return Outcome::Stands;
-    };
-    let adapter = crate::jobs::adapter(c);
-    let runner = StepRunner::new(adapter.as_ref(), RunnerConfig::default());
-    let report = runner.run(spec.clone(), &contract);
-    drop(slot);
-    contract.shutdown();
-    crate::jobs::record_usage(c, &spec, &report);
-    if let Some(reason) = report.hold() {
-        sess.ended_hold(&c.d, reason);
-    }
     if let Some(said) = crate::agentbin::could_not_start(&report.end) {
         crate::agentbin::launch_failed(&c.d, c.project_id, said);
     }
