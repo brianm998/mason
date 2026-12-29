@@ -13,7 +13,6 @@ set -euo pipefail
 cd "$(git rev-parse --show-toplevel)"
 command -v python3 >/dev/null || { echo "s48 needs python3" >&2; exit 1; }
 root=$(mktemp -d /tmp/mason-s48.XXXXXX); daemon=""; gh=""; cc=""; first=""
-e2e_env "$root"
 cleanup() {
   [ -n "$cc" ] && kill "$cc" 2>/dev/null || true
   [ -n "$first" ] && { touch "$root/release"; kill "$first" 2>/dev/null; } || true

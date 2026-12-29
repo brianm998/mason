@@ -118,8 +118,6 @@ pub(crate) fn make_key(dir: &Path) -> String {
 
 /// Sign the published SHA256SUMS with `key_dir`'s key and list the signature in the release.
 pub(crate) fn sign_release(s: &Scratch, key_dir: &Path, tamper: bool) {
-    // The daemon verifies the fixture with the same host tool that signs it.
-    assert!(clean::expose_host_tool(s.root.path(), "minisign"));
     let root = s.root.path().join("fake-release");
     let assets = root.join("assets");
     let sums = assets.join("SHA256SUMS");

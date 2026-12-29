@@ -10,7 +10,6 @@ set -euo pipefail
 trap 'rc=$?; [ "$rc" -eq 0 ] || echo "FAILED (exit $rc) at line $LINENO: $BASH_COMMAND" >&2' ERR
 cd "$(git rev-parse --show-toplevel)"
 root=$(mktemp -d /tmp/mason-s750.XXXXXX); daemon=""; gh=""; holder=""
-e2e_env "$root"
 cleanup() {
   exec 3>&- 2>/dev/null || true
   [ -n "$holder" ] && kill "$holder" 2>/dev/null || true
