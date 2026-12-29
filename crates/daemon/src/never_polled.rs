@@ -52,7 +52,8 @@ pub fn pass(d: &Arc<Daemon>, w: &World, now: u64) -> Vec<u64> {
         }
         // The guard's own facts: act only where nothing is live and nothing is waited for.
         let facts = crate::restartguard::facts_at(d, w, t, now);
-        if facts.live.is_some() || facts.waiting.is_some() {
+        // An approval wait too, before the run is cancelled for a restart the guard would refuse.
+        if facts.live.is_some() || facts.waiting.is_some() || facts.approval {
             continue;
         }
         let latest = crate::http::latest_run(w, TaskId(t.id.0));
@@ -202,7 +203,8 @@ pub fn silent_pass(d: &Arc<Daemon>, w: &World, now: u64) -> Vec<u64> {
             continue;
         }
         let facts = crate::restartguard::facts_at(d, w, t, now);
-        if !is_silent(&facts.live, &facts.waiting) {
+        // Nothing runs while the owner is asked, and a restart would only ask again (#4418).
+        if facts.approval || !is_silent(&facts.live, &facts.waiting) {
             continue;
         }
         let ask = crate::http::RetryAsk {

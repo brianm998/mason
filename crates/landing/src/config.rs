@@ -8,6 +8,7 @@
 //! base     = "develop"
 //! window   = "20m"        # collect from the oldest ready task
 //! max_size = 0            # 0 means no cap
+//! solo_max_size = 8       # the most tasks in a group that lands alone (0: no cap)
 //! parallel = 2            # extra batches only if files and suites don't overlap
 //! speculate = 4           # stack batches on running ones, window of up to 4 (0: off)
 //!
@@ -195,6 +196,9 @@ pub struct LandingConfig {
     pub window: Duration,
     /// 0 means no cap.
     pub max_size: usize,
+    /// The most tasks in one group that lands alone under `verify = "after"` (#4327). 0 means
+    /// no cap.
+    pub solo_max_size: usize,
     /// Batches running at once (they must not overlap in files or suites).
     pub parallel: usize,
     /// The cap of the speculative window (task 1385): the most batches in verification at once
@@ -241,6 +245,9 @@ pub struct LandingConfig {
     /// `[resolve] parallel = n` (task 2818): resolver sessions of independent conflicts that
     /// run at once while a batch forms. 1: one after another.
     pub resolve_parallel: usize,
+    /// `[resolve] check` (#4422): a command that builds a merge a session resolved ahead in a
+    /// `.rs` file, before it is kept.
+    pub resolve_check: Option<String>,
     /// `[resolve] auto_approve_migrations` (#3351): a conflict resolution whose only protected
     /// change is an append-only merge by the `migrations` resolver needs no owner approval.
     pub auto_approve_migrations: bool,
@@ -272,9 +279,10 @@ pub struct LandingConfig {
     /// `llm_blame` (#2100): before a red that the ladder could not pin sends every task back, a
     /// light LLM session may name the one task (or pair) to send back. Off unless set.
     pub llm_blame: bool,
-    /// `[on_red] post_land_revert` (#3027): a post-land red pinned on one landing, reproduced
-    /// twice there and green on its parent, is reverted on the base instead of filing "Fix or
-    /// revert". Off unless set.
+    /// `[on_red] post_land_revert` (#3027, #4321): a post-land red pinned on a landing,
+    /// reproduced there and green on its parent, is reverted on the base instead of filing "Fix
+    /// or revert": only the member that broke a batch, and a direct push after 30 minutes with no
+    /// fix. Off unless set.
     pub post_land_revert: bool,
     /// `known_red_max` (#2387): the most distinct known-red causes (tests red at the base, counted by
     /// fix task or error signature, #3171) the project may carry. Over it landing freezes, and only fix tasks pass, until the count
@@ -294,6 +302,9 @@ pub struct LandingConfig {
     /// `member_passes = "selection" | "overlap"` (#4446): which of a batch member's passed tests
     /// landing runs again.
     pub member_passes: MemberPasses,
+    /// `max_unproven` (#4319): under `verify = "after"`, how many landed-alone batches may have no
+    /// green or red verdict before the next task is tested before it lands (0: no limit).
+    pub max_unproven: usize,
     /// `[plan] predict_jobs` (#2822): the most git processes the background conflict prediction
     /// runs at once. 0: prediction is off.
     pub predict_jobs: usize,
@@ -341,6 +352,7 @@ impl Default for LandingConfig {
             base: None,
             window: Duration::ZERO,
             max_size: 0,
+            solo_max_size: DEFAULT_SOLO_MAX_SIZE,
             parallel: 1,
             speculate: 0,
             tiers: vec![],
@@ -363,6 +375,7 @@ impl Default for LandingConfig {
             json_union: vec![],
             resolve: Default::default(),
             resolve_parallel: 1,
+            resolve_check: None,
             auto_approve_migrations: true,
             max_fold: 3,
             fix_task_rounds: DEFAULT_FIX_TASK_ROUNDS,
@@ -379,6 +392,7 @@ impl Default for LandingConfig {
             testing_pause_hint: TestingPauseHint::default(),
             verify: Verify::Before,
             member_passes: MemberPasses::Selection,
+            max_unproven: DEFAULT_MAX_UNPROVEN,
             predict_jobs: DEFAULT_PREDICT_JOBS,
             difficult_max: DEFAULT_DIFFICULT_MAX,
             hotspots: vec![],
@@ -460,6 +474,9 @@ pub fn parse_duration(s: &str) -> Option<Duration> {
 }
 
 /// Every top-level key of a `landing.toml` this build parses.
+/// The default of `max_unproven`.
+pub const DEFAULT_MAX_UNPROVEN: usize = 2;
+
 /// The default of `known_red_max`.
 pub const DEFAULT_KNOWN_RED_MAX: usize = 20;
 
@@ -486,6 +503,9 @@ impl Default for TestingPauseHint {
 /// The default of `fix_task_rounds`.
 pub const DEFAULT_FIX_TASK_ROUNDS: u32 = 3;
 
+/// The default of `solo_max_size`.
+pub const DEFAULT_SOLO_MAX_SIZE: usize = 8;
+
 /// The default of `[plan] predict_jobs`.
 pub const DEFAULT_PREDICT_JOBS: usize = 4;
 
@@ -497,6 +517,7 @@ pub const TOP: &[&str] = &[
     "base",
     "window",
     "max_size",
+    "solo_max_size",
     "parallel",
     "speculate",
     "tier",
@@ -519,6 +540,7 @@ pub const TOP: &[&str] = &[
     "testing_pause_hint",
     "verify",
     "member_passes",
+    "max_unproven",
     "plan",
 ];
 
@@ -568,6 +590,10 @@ fn parse_with(text: &str, lenient: bool) -> Result<LandingConfig, Vec<String>> {
                 Some(n) if n >= 0 => c.max_size = n as usize,
                 _ => p.push("max_size: must be a whole number (0 means no cap)".into()),
             },
+            "solo_max_size" => match v.as_integer() {
+                Some(n) if n >= 0 => c.solo_max_size = n as usize,
+                _ => p.push("solo_max_size: must be a whole number (0 means no cap)".into()),
+            },
             "parallel" => match v.as_integer() {
                 Some(n) if (1..=16).contains(&n) => c.parallel = n as usize,
                 _ => p.push("parallel: must be a whole number from 1 to 16".into()),
@@ -593,6 +619,10 @@ fn parse_with(text: &str, lenient: bool) -> Result<LandingConfig, Vec<String>> {
                 Some("selection") => c.member_passes = MemberPasses::Selection,
                 Some("overlap") => c.member_passes = MemberPasses::Overlap,
                 _ => p.push("member_passes: must be \"selection\" or \"overlap\"".into()),
+            },
+            "max_unproven" => match v.as_integer() {
+                Some(n) if n >= 0 => c.max_unproven = n as usize,
+                _ => p.push("max_unproven: must be a whole number (0 means no limit)".into()),
             },
             "floor_where" => match v.as_str() {
                 Some(w @ ("local" | "remote" | "github")) => c.floor_where = Some(w.into()),
@@ -693,6 +723,13 @@ fn parse_with(text: &str, lenient: bool) -> Result<LandingConfig, Vec<String>> {
                             }
                             continue;
                         }
+                        if rk == "check" {
+                            match rv.as_str() {
+                                Some(s) if !s.trim().is_empty() => c.resolve_check = Some(s.into()),
+                                _ => p.push("resolve.check: must be a command".into()),
+                            }
+                            continue;
+                        }
                         if rk == "auto_approve_migrations" {
                             match rv.as_bool() {
                                 Some(b) => c.auto_approve_migrations = b,
@@ -756,7 +793,7 @@ fn parse_with(text: &str, lenient: bool) -> Result<LandingConfig, Vec<String>> {
                                 "resolve: unknown key `{other}`; the kinds are migrations, \
                                  generated_lists (a list built from the directory), \
                                  sorted_lines, append_lines, sorted_rows, token_lines, generated, json_union, max_deferrals, \
-                                 parallel, auto_approve_migrations"
+                                 parallel, check, auto_approve_migrations"
                             )),
                         }
                     }
@@ -1197,6 +1234,9 @@ mod tests {
 
     #[test]
     fn resolve_generated_entries_parse() {
+        let c = super::parse("[resolve]\ncheck = \"cargo check\"\n").unwrap();
+        assert_eq!(c.resolve_check.as_deref(), Some("cargo check"));
+        assert!(super::parse("[resolve]\ncheck = \"\"\n").is_err());
         let text =
             "[resolve]\ngenerated = [{ file = \"docs/c.tsv\", command = \"python3 -I g.py\" }]\n";
         let c = super::parse(text).unwrap();
@@ -1313,6 +1353,16 @@ mod tests {
             "{e:?}"
         );
         assert!(parse("floor_where = 1\n").is_err());
+    }
+
+    #[test]
+    fn max_unproven_is_read_and_a_negative_number_is_refused() {
+        assert_eq!(parse("").unwrap().max_unproven, 2);
+        assert_eq!(parse("max_unproven = 0\n").unwrap().max_unproven, 0);
+        assert_eq!(parse("max_unproven = 5\n").unwrap().max_unproven, 5);
+        let err = parse("max_unproven = -1\n").unwrap_err();
+        assert!(err.iter().any(|e| e.contains("max_unproven")), "{err:?}");
+        assert!(parse("max_unproven = \"two\"\n").is_err());
     }
 
     #[test]
@@ -1604,6 +1654,9 @@ ladder = ["rerun-failed", "blame-by-impact", "bisect", "ask"]
         assert_eq!(c.batch_suites().unwrap(), ["integration"]);
         assert_eq!(c.post_land().unwrap().on_red.as_deref(), Some("freeze"));
         assert_eq!(c.ladder.len(), 4);
+        assert_eq!(c.solo_max_size, 8, "the default");
+        assert_eq!(parse("solo_max_size = 3").unwrap().solo_max_size, 3);
+        assert_eq!(parse("solo_max_size = 0").unwrap().solo_max_size, 0);
     }
 
     #[test]
@@ -1668,6 +1721,7 @@ ladder = ["rerun-failed", "blame-by-impact", "bisect", "ask"]
             ("mode = 3", "mode: must be a string"),
             ("window = \"soon\"", "window:"),
             ("max_size = -1", "max_size:"),
+            ("solo_max_size = -1", "solo_max_size:"),
             ("parallel = 0", "parallel:"),
             ("speculate = 17", "speculate:"),
             ("speculate = -1", "speculate:"),

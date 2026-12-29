@@ -35,6 +35,9 @@ pub struct Facts {
     pub queued_to_land: bool,
     /// What it waits for (capacity or another task), as words that follow "is waiting".
     pub waiting: Option<String>,
+    /// Its test step waits for the owner's approval. Kept beside `waiting` because the owner may
+    /// still retry such a task.
+    pub approval: bool,
     /// The run that is alive, as words that follow "has a live run:".
     pub live: Option<String>,
     /// How long the step has had no live run and no wait (0: it has, or it is not known).
@@ -73,6 +76,11 @@ pub fn judge(actor: Actor, f: &Facts) -> Result<(), String> {
         Actor::Automated => {
             if f.queued_to_land {
                 Err(format!("#{t} is queued to land"))
+            } else if f.approval {
+                Err(format!(
+                    "#{t} is waiting for the owner's approval (`mason task approve-protected {t}` \
+                     for a workflow edit); a restart would only wait again"
+                ))
             } else if let Some(w) = &f.waiting {
                 Err(format!("#{t} is waiting {w}"))
             } else if let Some(l) = &f.live {
@@ -98,6 +106,7 @@ mod tests {
             batch: None,
             queued_to_land: false,
             waiting: None,
+            approval: false,
             live: None,
             silent_ms: 0,
             silent_limit_ms: 0,
@@ -193,6 +202,17 @@ mod tests {
             assert!(why.contains(said) && why.contains("#1391"), "{why}");
             assert_eq!(judge(CONFIRMED, &f), Ok(()), "the owner may: {why}");
         }
+    }
+
+    #[test]
+    fn a_step_waiting_for_approval_is_restarted_by_the_owner_alone() {
+        let f = Facts {
+            approval: true,
+            ..facts(State::Testing)
+        };
+        let why = judge(Actor::Automated, &f).unwrap_err();
+        assert!(why.contains("approve-protected 1391"), "{why}");
+        assert_eq!(judge(CONFIRMED, &f), Ok(()));
     }
 
     #[test]

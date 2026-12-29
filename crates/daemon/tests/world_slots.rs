@@ -620,3 +620,318 @@ fn the_hung_line_reaches_the_log() {
     );
     assert!(details[2].ends_with(": SIGKILL sent"), "{}", details[2]);
 }
+
+/// Run as a child of the looker tests, in the directory `MASON_SLOTS_CHILD_DIR` names: when the
+/// first line on stdin is `hold`, take one slot first; then wait in
+/// `take` for another on a thread of its own. Says `READY` once that wait has looked or sleeps
+/// waiting for the looker's role, `GOT` when it gets its slot, and `LOOKS <n>` (its looks since
+/// the wait began) for each line on stdin, until stdin closes.
+#[test]
+fn waiter_child() {
+    let Some(dir) = std::env::var_os("MASON_SLOTS_CHILD_DIR") else {
+        return;
+    };
+    let dir = std::path::PathBuf::from(dir);
+    let mut s = String::new();
+    std::io::stdin().read_line(&mut s).unwrap();
+    let _held = (s.trim() == "hold").then(|| slots::try_take(&dir, 2).expect("a slot to hold"));
+    let before = slots::looks_in_process();
+    let path = dir.clone();
+    std::thread::spawn(move || {
+        let held = slots::take(&path, 2, LONG);
+        if held.is_some() {
+            println!("\nGOT");
+        }
+        // Held until the process ends.
+        std::mem::forget(held);
+    });
+    let end = std::time::Instant::now() + LONG;
+    while slots::looks_in_process() == before && !slots::asking(&dir) {
+        assert!(std::time::Instant::now() < end, "never waited");
+        std::thread::sleep(std::time::Duration::from_millis(5));
+    }
+    println!("\nREADY");
+    while std::io::stdin().read_line(&mut s).is_ok_and(|n| n > 0) {
+        println!("\nLOOKS {}", slots::looks_in_process() - before);
+    }
+}
+
+/// A `waiter_child` process, killed when dropped.
+struct Waiter {
+    child: support::GroupChild,
+    lines: std::sync::mpsc::Receiver<String>,
+}
+
+impl Waiter {
+    /// Start one and wait until it is waiting.
+    fn start(dir: &std::path::Path, hold: bool) -> Waiter {
+        let mut cmd = Command::new(std::env::current_exe().unwrap());
+        cmd.args(["--exact", "waiter_child", "--test-threads=1", "--nocapture"])
+            .env("MASON_SLOTS_CHILD_DIR", dir)
+            .stdin(Stdio::piped())
+            .stdout(Stdio::piped());
+        let mut w = Waiter::of(cmd);
+        let role = if hold { "hold" } else { "wait" };
+        std::io::Write::write_all(
+            w.child.stdin.as_mut().unwrap(),
+            format!("{role}\n").as_bytes(),
+        )
+        .unwrap();
+        w.line("READY");
+        w
+    }
+
+    /// Spawn `cmd`, whose stdin and stdout are piped, and read its lines.
+    fn of(mut cmd: Command) -> Waiter {
+        let mut child = support::GroupChild::spawn(&mut cmd).unwrap();
+        let out = child.stdout.take().unwrap();
+        let (tx, lines) = std::sync::mpsc::channel();
+        std::thread::spawn(move || {
+            for l in BufReader::new(out).lines().map_while(Result::ok) {
+                let _ = tx.send(l);
+            }
+        });
+        Waiter { child, lines }
+    }
+
+    /// The next line that starts with `marker`.
+    fn line(&self, marker: &str) -> String {
+        loop {
+            let l = self
+                .lines
+                .recv_timeout(LONG)
+                .unwrap_or_else(|e| panic!("child never printed {marker}: {e}"));
+            if l.starts_with(marker) {
+                return l;
+            }
+        }
+    }
+
+    fn looks(&mut self) -> u64 {
+        use std::io::Write;
+        writeln!(self.child.stdin.as_mut().unwrap(), "report").unwrap();
+        self.line("LOOKS ")["LOOKS ".len()..].parse().unwrap()
+    }
+}
+
+#[test]
+fn only_one_of_many_waiting_processes_looks_for_a_slot() {
+    let dir = tempfile::tempdir().unwrap();
+    let _held: Vec<_> = std::iter::from_fn(|| slots::try_take(dir.path(), 2)).collect();
+    let mut waiters: Vec<_> = (0..4).map(|_| Waiter::start(dir.path(), false)).collect();
+    let looks: Vec<_> = waiters.iter_mut().map(Waiter::looks).collect();
+    assert_eq!(looks.iter().filter(|n| **n > 0).count(), 1, "{looks:?}");
+}
+
+#[test]
+fn a_killed_looker_is_replaced() {
+    let dir = tempfile::tempdir().unwrap();
+    let mut held: Vec<_> = std::iter::from_fn(|| slots::try_take(dir.path(), 2)).collect();
+    let mut looker = Waiter::start(dir.path(), false);
+    assert!(looker.looks() > 0);
+    let mut next = Waiter::start(dir.path(), false);
+    assert_eq!(next.looks(), 0);
+    looker.child.kill().unwrap();
+    looker.child.wait().unwrap();
+    held.pop();
+    next.line("GOT");
+}
+
+#[test]
+fn a_looker_at_its_share_lets_another_process_take_the_free_slot() {
+    let dir = tempfile::tempdir().unwrap();
+    // This process holds one of the two slots, the first child the other: its share.
+    let held = slots::try_take(dir.path(), 2).unwrap();
+    let mut at_share = Waiter::start(dir.path(), true);
+    assert!(at_share.looks() > 0);
+    let other = Waiter::start(dir.path(), false);
+    drop(held);
+    other.line("GOT");
+}
+
+/// Hold slots until the parent releases them or closes the pipe.
+#[test]
+fn run_child() {
+    // The private pool shared by this test’s child processes.
+    let Some(dir) = std::env::var_os("MASON_RUN_CHILD_DIR") else {
+        return;
+    };
+    let dir = std::path::PathBuf::from(dir);
+    let cap = if std::env::var_os("MASON_TEST_WORLDS").is_some() {
+        support::world_limit()
+    } else {
+        usize::MAX
+    };
+    slots::identify_from_env(cap);
+    // Simulate a fixed machine size independently of the run’s own cap.
+    let limit: usize = std::env::var("MASON_RUN_CHILD_LIMIT")
+        .unwrap()
+        .parse()
+        .unwrap();
+    let mut held = vec![];
+    let mut line = String::new();
+    while std::io::stdin().read_line(&mut line).is_ok_and(|n| n > 0) {
+        match line.trim() {
+            "take" => {
+                held.extend(std::iter::from_fn(|| slots::try_take(&dir, limit)));
+                println!("\nHOLDS {}", held.len());
+            }
+            "drop" => {
+                held.pop();
+                println!("\nHOLDS {}", held.len());
+            }
+            "one" => {
+                held.push(slots::try_take(&dir, limit).unwrap());
+                println!("\nHOLDS {}", held.len());
+            }
+            "wait" => {
+                // The parent holds the looker's lock until we report waiting.
+                std::thread::scope(|scope| {
+                    let next = scope.spawn(|| slots::take(&dir, limit, LONG).unwrap());
+                    while !slots::asking(&dir) {
+                        std::thread::yield_now();
+                    }
+                    println!("\nWAITING");
+                    held.push(next.join().unwrap());
+                });
+                println!("\nGOT");
+            }
+            _ => panic!("unexpected command"),
+        }
+        line.clear();
+    }
+}
+
+/// A `run_child` process, killed when dropped.
+struct Run(Waiter);
+
+impl Run {
+    fn start(dir: &std::path::Path, name: &str, landing: bool, limit: usize) -> Run {
+        Self::with_cap(dir, name, landing, limit, None)
+    }
+
+    fn with_cap(
+        dir: &std::path::Path,
+        name: &str,
+        landing: bool,
+        limit: usize,
+        cap: Option<usize>,
+    ) -> Run {
+        let mut cmd = Command::new(std::env::current_exe().unwrap());
+        cmd.env_remove("MASON_TEST_WORLDS");
+        if let Some(n) = cap {
+            cmd.env("MASON_TEST_WORLDS", n.to_string());
+        }
+        cmd.args(["--exact", "run_child", "--test-threads=1", "--nocapture"])
+            .env("MASON_RUN_CHILD_DIR", dir)
+            .env(mason_daemon::testrun::RUN_ENV, name)
+            .env(
+                mason_daemon::testrun::LANDING_ENV,
+                if landing { "1" } else { "0" },
+            )
+            .env("MASON_RUN_CHILD_LIMIT", limit.to_string())
+            .stdin(Stdio::piped())
+            .stdout(Stdio::piped());
+        Run(Waiter::of(cmd))
+    }
+
+    fn say(&mut self, what: &str) {
+        use std::io::Write;
+        writeln!(self.0.child.stdin.as_mut().unwrap(), "{what}").unwrap();
+    }
+
+    /// Ask for `take` or `drop`; how many slots it then holds.
+    fn holds(&mut self, what: &str) -> usize {
+        self.say(what);
+        self.0.line("HOLDS ")["HOLDS ".len()..].parse().unwrap()
+    }
+
+    fn wait(&mut self) {
+        self.say("wait");
+        self.0.line("WAITING");
+    }
+}
+
+/// Pause the queue before the landing can take a slot. Nonblocking
+/// attempts still see the real queued landing in the presence files.
+fn pause_queue(dir: &std::path::Path) -> nix::fcntl::Flock<std::fs::File> {
+    let file = std::fs::File::create(dir.join("looker.lock")).unwrap();
+    nix::fcntl::Flock::lock(file, nix::fcntl::FlockArg::LockExclusiveNonblock).unwrap()
+}
+
+#[test]
+fn a_waiting_landing_run_gets_the_next_free_slots_up_to_half() {
+    let dir = tempfile::tempdir().unwrap();
+    let mut first = Run::start(dir.path(), "check", false, 8);
+    let mut second = Run::start(dir.path(), "debt", false, 8);
+    assert_eq!(first.holds("one"), 1);
+    assert_eq!(second.holds("one"), 1);
+    let mut landing = Run::start(dir.path(), "batch", true, 8);
+    let pause = pause_queue(dir.path());
+    landing.wait();
+    // Six slots are free and both are under their share, but the landing is first.
+    assert_eq!(first.holds("take"), 1);
+    assert_eq!(second.holds("take"), 1);
+    drop(pause);
+    landing.0.line("GOT");
+    assert_eq!(landing.holds("take"), 4);
+    // Even with a fifth request queued, priority ends at half.
+    let _pause = pause_queue(dir.path());
+    landing.wait();
+    assert_eq!(first.holds("take"), 3);
+    assert_eq!(slots::held_count(dir.path(), 8), 8);
+}
+
+#[test]
+fn other_runs_keep_at_least_one_slot_beside_a_landing() {
+    let dir = tempfile::tempdir().unwrap();
+    let mut before = Run::start(dir.path(), "check", false, 4);
+    assert_eq!(before.holds("take"), 4);
+    assert_eq!(before.holds("drop"), 3);
+    assert_eq!(before.holds("drop"), 2);
+    let _pause = pause_queue(dir.path());
+    let mut landing = Run::start(dir.path(), "batch", true, 4);
+    landing.wait();
+    // It keeps the two it holds and gets no third.
+    assert_eq!(before.holds("take"), 2);
+    // A run holding nothing takes one, and no second.
+    let mut after = Run::start(dir.path(), "debt", false, 4);
+    assert_eq!(after.holds("take"), 1);
+    assert_eq!(slots::held_count(dir.path(), 4), 3);
+}
+
+#[test]
+fn a_run_of_many_processes_has_one_share() {
+    let dir = tempfile::tempdir().unwrap();
+    let mut alone = Run::start(dir.path(), "task", false, 6);
+    let mut many: Vec<_> = (0..3)
+        .map(|_| Run::start(dir.path(), "batch", false, 6))
+        .collect();
+    assert_eq!(alone.holds("one"), 1);
+    for p in &mut many {
+        assert_eq!(p.holds("one"), 1);
+    }
+    let held: usize = many.iter_mut().map(|p| p.holds("take")).sum();
+    assert_eq!(held, 3, "a run of many processes took more than its share");
+    assert_eq!(alone.holds("take"), 3);
+    assert_eq!(slots::held_count(dir.path(), 6), 6);
+}
+
+#[test]
+fn a_higher_limit_of_one_run_does_not_open_more_slots_than_the_machines() {
+    let dir = tempfile::tempdir().unwrap();
+    let cpus = std::thread::available_parallelism().map_or(4, |n| n.get());
+    let machine = mason_daemon::node_run::node_test_worlds(cpus);
+    // Offer extra slot files so only the cap can stop this run.
+    let mut high = Run::with_cap(dir.path(), "high", false, machine + 4, Some(100000));
+    assert_eq!(high.holds("take"), machine);
+    assert_eq!(slots::held_count(dir.path(), machine + 4), machine);
+    drop(high);
+
+    let mut low = Run::with_cap(dir.path(), "low", false, machine, Some(1));
+    assert_eq!(low.holds("take"), 1);
+    let mut sibling = Run::with_cap(dir.path(), "low", false, machine, Some(1));
+    assert_eq!(sibling.holds("take"), 0);
+    let mut other = Run::start(dir.path(), "other", false, machine);
+    assert_eq!(other.holds("take"), machine.div_ceil(2));
+}

@@ -1,7 +1,8 @@
 // SPDX-License-Identifier: GPL-3.0-or-later
 #![cfg(unix)]
 
-//! #2518: a deferred answer to a failed task's diagnosis card. The pass is driven by hand
+//! #2518: a deferred answer to a failed task's diagnosis card, and (task 4302) an answer to an
+//! agent's question that waits for other tasks. The pass is driven by hand
 //! (`pass_waits`); nothing here asserts a duration.
 
 use crate::support::*;
@@ -297,4 +298,132 @@ fn a_deferred_answer_is_refused_when_it_cannot_be_kept() {
     );
     assert_eq!(code, 403);
     assert!(d.store.deferred_answers().unwrap().is_empty());
+}
+
+/// A task whose agent asked to hold it until `blocker` lands, and the card's hash.
+fn asked(d: &Arc<Daemon>) -> (TaskId, TaskId, String) {
+    let blocker = file(d, "blocker");
+    let t = file(d, "asking one");
+    d.emit(EventKind::Admitted {
+        task: t,
+        entry: None,
+    })
+    .unwrap();
+    let card = mason_adapter_api::card::parse(&json!({
+        "ask": "Hold this task?", "why": "the red is another task's",
+        "options": [
+            {"label": format!("Hold this task until #{} lands", blocker.0), "recommended": true,
+             "wait_for": [blocker.0]},
+            {"label": "Change the code here"}]}))
+    .unwrap();
+    d.emit(EventKind::QuestionAsked {
+        task: t,
+        question: card.to_text(),
+    })
+    .unwrap();
+    let hash = attention::card_of(d, &task_of(d, t)).expect("a card").1;
+    (t, blocker, hash)
+}
+
+fn answer(d: &Arc<Daemon>, t: TaskId, option: &str, hash: &str) -> (u16, Value) {
+    call(
+        d,
+        t,
+        json!({"answer": option, "hash": hash, "as": d.cfg.owner_names[0]}),
+    )
+}
+
+fn question_alert(d: &Arc<Daemon>, t: TaskId) -> bool {
+    let key = format!("question:{}", t.0);
+    attention::alerts_now(d).iter().any(|a| a.0 == key)
+}
+
+fn land(d: &Arc<Daemon>, t: TaskId) {
+    d.emit(EventKind::ClosedNoChange {
+        task: t,
+        reason: "test".into(),
+    })
+    .unwrap();
+}
+
+fn decisions(d: &Arc<Daemon>, t: TaskId) -> String {
+    std::fs::read_to_string(d.cfg.task_dir(t.0).join("decisions.txt")).unwrap_or_default()
+}
+
+#[test]
+fn an_agents_card_with_wait_for_holds_the_task_until_the_blocker_lands() {
+    let (_s, d) = world();
+    let (t, b, hash) = asked(&d);
+    assert!(question_alert(&d, t));
+    // Only the owner starts the wait.
+    assert_eq!(
+        attention::answer_as_triage(&d, t, "1", &hash)
+            .unwrap_err()
+            .0,
+        403
+    );
+    assert_eq!(
+        attention::answer_as_expiry(&d, t, "1", &hash)
+            .unwrap_err()
+            .0,
+        403
+    );
+    let (code, body) = answer(&d, t, "1", &hash);
+    assert_eq!(code, 200, "{body}");
+    diagcause::pass_waits(&d);
+    assert_eq!(state_of(&d, t), State::NeedsAttention);
+    assert!(!question_alert(&d, t));
+    let wait = mason_daemon::deferred::card_wait(&d, &task_of(&d, t)).expect("a wait");
+    assert_eq!(wait.1, format!("waits for #{} to land", b.0));
+    let w = d.world().unwrap();
+    let row = mason_daemon::views::Ctx::new(&d, &w).row(&w.tasks[&t]);
+    assert_eq!(row.why_waiting, wait.1);
+    assert_eq!(waiting_json(&d, t)["waiting"]["tasks"], json!([b.0]));
+    assert!(decisions(&d, t).is_empty(), "not delivered yet");
+    land(&d, b);
+    diagcause::pass_waits(&d);
+    assert_ne!(state_of(&d, t), State::NeedsAttention);
+    assert!(decisions(&d, t).contains(&format!("until #{} lands", b.0)));
+    assert!(d.store.deferred_answers().unwrap().is_empty());
+}
+
+#[test]
+fn a_wait_on_an_agents_card_survives_a_restart() {
+    let (s, d) = world();
+    let (t, b, hash) = asked(&d);
+    assert_eq!(answer(&d, t, "1", &hash).0, 200);
+    drop(d);
+    let d = s.start();
+    diagcause::pass_waits(&d);
+    assert_eq!(state_of(&d, t), State::NeedsAttention);
+    assert!(!question_alert(&d, t));
+    land(&d, b);
+    diagcause::pass_waits(&d);
+    assert_ne!(state_of(&d, t), State::NeedsAttention);
+    assert!(decisions(&d, t).contains("lands"));
+}
+
+#[test]
+fn a_canceled_blocker_gives_an_agents_card_back_to_the_owner() {
+    let (_s, d) = world();
+    let (t, b, hash) = asked(&d);
+    assert_eq!(answer(&d, t, "1", &hash).0, 200);
+    d.emit(EventKind::Canceled {
+        task: b,
+        delete_branch: false,
+    })
+    .unwrap();
+    diagcause::pass_waits(&d);
+    let text = alert_of(&d, t).expect("an alert");
+    assert!(text.contains(&format!("#{}", b.0)), "{text}");
+    assert_eq!(state_of(&d, t), State::NeedsAttention);
+    assert!(question_alert(&d, t));
+    assert_eq!(waiting_json(&d, t).get("waiting"), None);
+    // Picking the wait again is refused; a new answer replaces the ended wait.
+    assert_eq!(answer(&d, t, "1", &hash).0, 409);
+    let (code, body) = answer(&d, t, "2", &hash);
+    assert_eq!(code, 200, "{body}");
+    assert_ne!(state_of(&d, t), State::NeedsAttention);
+    assert!(d.store.deferred_answers().unwrap().is_empty());
+    assert!(alert_of(&d, t).is_none());
 }

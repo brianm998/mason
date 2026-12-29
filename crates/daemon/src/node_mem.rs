@@ -71,7 +71,11 @@ pub(crate) fn command_text(prog: &str, args: &[&str]) -> Option<String> {
 
 /// Run a program and read its output, giving up (and killing it) after `limit`: a listing that
 /// blocks on a stale mount must not hold the job thread, and with it the slot, for ever.
-pub(crate) fn command_text_within(prog: &str, args: &[&str], limit: std::time::Duration) -> Option<String> {
+pub(crate) fn command_text_within(
+    prog: &str,
+    args: &[&str],
+    limit: std::time::Duration,
+) -> Option<String> {
     use std::io::Read;
     use std::process::Stdio;
     let mut child = Command::new(prog)

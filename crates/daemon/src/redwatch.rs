@@ -26,7 +26,7 @@
 
 use crate::basefold::BaseFold;
 use crate::daemon::{now_ms, Daemon};
-use mason_core::{EventKind, Priority, State, TaskId, TrustSource};
+use mason_core::{State, TaskId};
 use mason_landing::git;
 use std::collections::{BTreeMap, BTreeSet};
 use std::sync::Arc;
@@ -95,10 +95,7 @@ pub fn refused_note(tests: &[String], fold: &BaseFold) -> String {
         BaseFold::Failed(e) => {
             format!("{what} merging it failed ({e}): merge develop before anything else.")
         }
-        BaseFold::Merged(_)
-        | BaseFold::Current
-        | BaseFold::Skipped(_)
-        | BaseFold::Broken(..) => {
+        BaseFold::Merged(_) | BaseFold::Current | BaseFold::Skipped(_) | BaseFold::Broken(..) => {
             format!("{what} merge develop before anything else.")
         }
     }
@@ -348,12 +345,13 @@ fn deliver(
 /// Run `tests` of `suite` narrowed at `tip` in a throwaway worktree. `None` when that cannot be
 /// told: the project has no `rerun_filter`, the checkout could not be set up, or the run was
 /// stopped. Otherwise the tests that failed.
-fn probe(
+pub(crate) fn probe(
     d: &Arc<Daemon>,
     pid: mason_core::ProjectId,
     suite: &mason_testing::Suite,
     tip: &str,
     tests: &[String],
+    give_up: &dyn Fn() -> bool,
 ) -> Option<Vec<String>> {
     static ONE: std::sync::Mutex<()> = std::sync::Mutex::new(());
     let _one = ONE.lock().unwrap_or_else(|e| e.into_inner());
@@ -426,7 +424,8 @@ fn probe(
         }
         let local = units.is_none();
         let ask = units.unwrap_or_else(|| uses.clone());
-        let lease = crate::remote::fallback_lease(d, &p.id, None, &ask, &spec.label).ok()?;
+        let lease =
+            crate::remote::fallback_lease_until(d, &p.id, None, &ask, &spec.label, give_up).ok()?;
         // Bound for GitHub the lease is the push's grant; here it is held while the run lasts.
         let (_slots, grant) = if local {
             (lease, crate::remote::Grant::attached())
@@ -460,39 +459,34 @@ fn probe(
 
 /// One urgent task for a test that is red on develop at `tip`, unless one is open.
 fn file_once(d: &Arc<Daemon>, pid: mason_core::ProjectId, suite: &str, tip: &str, test: &str) {
-    let _g = crate::basecheck::FILING
-        .lock()
-        .unwrap_or_else(|e| e.into_inner());
     let error = format!("test {test} fails");
     let sig = crate::redfix::signature(suite, tip);
     let line = format!("- `{test}`");
-    if let Ok(w) = d.world() {
-        if w.tasks.values().any(|t| {
-            t.project == pid
-                && !t.state.is_terminal()
-                && mason_testing::basered::is_title_for(&t.title, suite, &error)
-        }) {
-            return;
-        }
-    }
-    let body = format!(
-        "Test `{test}` of suite `{suite}` fails on develop at `{tip}`. It failed in the checks \
-         of {MIN_TASKS} or more tasks within six hours and fails when run alone at the tip, so \
-         it is red on develop and not those tasks' change.\n\nTasks that meet it are told \"red \
-         on develop\" in their check results.\n\n{line}\n\n{}\n\nFiled by the red-develop watch (#1023).",
-        crate::redfix::mark_line(&sig)
-    );
-    let body = crate::basecheck::with_regression_note(body);
-    let _ = d.emit(EventKind::TaskFiled {
-        project: pid,
-        title: mason_testing::basered::title(suite, short(tip), &error),
-        body,
-        priority: Priority::Urgent,
-        trust: TrustSource::Owner,
-        explored: false,
-        proposed: false,
-        blockers: vec![],
-        not_before: None,
+    let mut red = crate::incident::Red::new(pid, suite, tip);
+    red.names = vec![test.to_string()];
+    let known = || {
+        let w = d.world().ok()?;
+        w.tasks
+            .values()
+            .find(|t| {
+                t.project == pid
+                    && !t.state.is_terminal()
+                    && mason_testing::basered::is_title_for(&t.title, suite, &error)
+            })
+            .map(|t| t.id.0)
+    };
+    crate::incident::report(d, &red, known, || {
+        let body = format!(
+            "Test `{test}` of suite `{suite}` fails on develop at `{tip}`. It failed in the checks \
+             of {MIN_TASKS} or more tasks within six hours and fails when run alone at the tip, so \
+             it is red on develop and not those tasks' change.\n\nTasks that meet it are told \"red \
+             on develop\" in their check results.\n\n{line}\n\n{}\n\nFiled by the red-develop watch (#1023).",
+            crate::redfix::mark_line(&sig)
+        );
+        Some(crate::incident::Filing::urgent(
+            mason_testing::basered::title(suite, short(tip), &error),
+            crate::basecheck::with_regression_note(body),
+        ))
     });
 }
 
@@ -543,7 +537,7 @@ fn probe_once(
     {
         return None;
     }
-    let r = probe(d, pid, suite, tip, tests);
+    let r = probe(d, pid, suite, tip, tests, &|| false);
     let _ = d
         .store
         .put_red_probe(&project, &suite.name, tip, tests, now);

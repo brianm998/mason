@@ -706,6 +706,10 @@ struct Held<'a> {
     route: Dest,
 }
 
+/// A test or variable name that more held items of one project than this carry says nothing
+/// about which defect a report is of.
+const COMMON_NAME_ITEMS: usize = 5;
+
 /// One filing at a time joins the held list, so that a held item is filed only once.
 static HOLDING: std::sync::Mutex<()> = std::sync::Mutex::new(());
 
@@ -744,8 +748,23 @@ fn hold(
             normalise(&h.title) == normalise(&title) || similar(&title, &f.body, &h.title, &h.body)
         })
         .or_else(|| {
+            let theirs: Vec<String> = held
+                .iter()
+                .map(|h| text(&h.title, &h.body, &h.evidence))
+                .collect();
+            let mut in_items = std::collections::BTreeMap::<String, usize>::new();
+            for name in theirs.iter().flat_map(|t| defect_names(t)) {
+                *in_items.entry(name).or_default() += 1;
+            }
+            let common = in_items
+                .into_iter()
+                .filter(|(_, n)| *n > COMMON_NAME_ITEMS)
+                .map(|(name, _)| name)
+                .collect();
             held.iter()
-                .find(|h| same_place(&mine, &text(&h.title, &h.body, &h.evidence)))
+                .zip(&theirs)
+                .find(|(_, t)| same_place(&mine, t, &common))
+                .map(|(h, _)| h)
         });
     let reporter = f.from_task.map(|t| t.0);
     let mut item = match same {

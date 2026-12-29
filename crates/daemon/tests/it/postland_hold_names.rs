@@ -389,3 +389,120 @@ fn an_entry_without_an_error_keeps_the_hold() {
     record_error(&w, "", fix);
     assert!(w.d.post_land_admission_hold(&t).is_some());
 }
+
+const HOUR: u64 = 3_600_000;
+
+/// A held world with `extra` in the project file, and its fix canceled so the hold holds.
+fn held_without_fix(says: &Says, extra: &str) -> W {
+    let c = checks();
+    let w = world_built_extra(&toml(), extra, &[("checks.sh", c.as_str())], false);
+    land(&w, "breaks it", &[("state.integration", says.path())]);
+    wait_for("the hold", 300, || !red_of(&w.d).is_empty());
+    run_over(&w.d);
+    let fix = w.d.landing().post_land_hold(pid(&w.d)).unwrap().fix;
+    w.d.emit(EventKind::Canceled {
+        task: TaskId(fix.expect("a fix task")),
+        delete_branch: false,
+    })
+    .unwrap();
+    w
+}
+
+fn since_of(d: &Daemon) -> u64 {
+    d.landing().post_land_hold(pid(d)).unwrap().since
+}
+
+fn hold_alerts(d: &Daemon, now: u64) -> Vec<(String, String, String)> {
+    let world = d.world().unwrap();
+    let mut a = mason_daemon::redlane::alerts(d, &world, now);
+    a.retain(|a| a.0.starts_with("post-land-hold-lifted:"));
+    a
+}
+
+#[test]
+fn a_hold_past_its_limit_admits_tasks_and_still_bars_landing_alone() {
+    let says = Says::new(OTHER, RED);
+    // One second: the hold is past it by the time the next task has been tested.
+    let w = held_without_fix(&says, "post_land_hold_max_s = 1\n");
+    let t = queued(&w);
+    let since = since_of(&w.d);
+    assert!(w.d.post_land_admission_hold_at(&t, since + 999).is_some());
+    assert_eq!(w.d.post_land_admission_hold_at(&t, since + 1_000), None);
+    assert_eq!(red_of(&w.d), named(&["s1336"]), "the hold stays");
+
+    // It still may not land alone: it goes through a batch.
+    let later = w.task("lands in a batch", &[("later.one", "1")]);
+    wait_for("it to land", 300, || w.landed(later));
+    let rows = w.d.store.batches(Some("scratch"), 50).unwrap();
+    let row = rows
+        .iter()
+        .find(|b| b.landed.split(',').any(|n| n.trim() == later.0.to_string()))
+        .expect("its batch");
+    assert!(
+        !row.note.starts_with(mason_daemon::landing::LANDED_ALONE),
+        "{}",
+        row.note
+    );
+}
+
+#[test]
+fn the_limit_counts_from_the_first_hold_across_a_restart_and_a_renewal() {
+    let says = Says::new(OTHER, RED);
+    let w = held_without_fix(&says, "");
+    let hold = w.d.landing().post_land_hold(pid(&w.d)).unwrap();
+    let began = hold.since - 5 * HOUR;
+    w.d.store
+        .put_postland_hold_red("scratch", &hold.reason, hold.fix, &hold.red, began)
+        .unwrap();
+    let W { s, d } = w;
+    d.shut_down();
+    let d = s.start();
+    assert_eq!(since_of(&d), began, "kept across the restart");
+
+    // A new name while the first is still red: the same hold.
+    says.set("post", "1..1\nnot ok 1 - s2\n");
+    let w = run_again(W { s, d }, "renews", 9001);
+    assert_eq!(red_of(&w.d), named(&["s1336", "s2"]));
+    assert_eq!(since_of(&w.d), began);
+    assert_eq!(w.d.store.stamp_postland_hold("scratch", 1).unwrap(), began);
+
+    // Once it is gone, a red starts afresh.
+    assert!(w.d.landing().lift_post_land_hold_stored(&w.d, pid(&w.d)));
+    // Another name: the two above are known reds with a live fix, which put no hold.
+    says.set("post", "1..1\nnot ok 1 - s3\n");
+    let w = run_again(w, "red.again", 9002);
+    assert!(since_of(&w.d) > began + 4 * HOUR);
+}
+
+#[test]
+fn a_hold_past_its_limit_alerts_once() {
+    let says = Says::new(OTHER, RED);
+    let w = held_without_fix(&says, "post_land_hold_max_s = 7200\n");
+    let since = since_of(&w.d);
+    let fix =
+        w.d.landing()
+            .post_land_hold(pid(&w.d))
+            .unwrap()
+            .fix
+            .unwrap();
+    assert!(hold_alerts(&w.d, since + 2 * HOUR - 1).is_empty());
+    let first = hold_alerts(&w.d, since + 2 * HOUR);
+    assert_eq!(first.len(), 1, "{first:?}");
+    let text = &first[0].2;
+    assert!(text.contains("s1336"), "{text}");
+    assert!(text.contains(&format!("fix #{fix} is canceled")), "{text}");
+    // Later, it is the same condition: the same key, so it is not told again.
+    let later = hold_alerts(&w.d, since + 9 * HOUR);
+    assert_eq!(later.len(), 1, "{later:?}");
+    assert_eq!(later[0].0, first[0].0);
+}
+
+#[test]
+fn a_limit_of_zero_never_lifts() {
+    let says = Says::new(OTHER, RED);
+    let w = held_without_fix(&says, "post_land_hold_max_s = 0\n");
+    let t = queued(&w);
+    let later = since_of(&w.d) + 1_000 * HOUR;
+    assert!(w.d.post_land_admission_hold_at(&t, later).is_some());
+    assert!(hold_alerts(&w.d, later).is_empty());
+}

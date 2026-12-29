@@ -211,22 +211,24 @@ fn a_project_with_no_ci_says_none_and_an_unchanged_reading_is_the_same_view() {
 fn a_red_of_masons_own_full_test_shows_on_the_full_row() {
     let w = world_with(
         CFG,
-        &|_| "[schedule.nightly-mac]\nkind = \"suites\"\nat = \"02:00\"\nsuites = [\"alpha\"]\n".into(),
+        &|_| {
+            "[schedule.nightly-mac]\nkind = \"suites\"\nat = \"02:00\"\nsuites = [\"alpha\"]\n"
+                .into()
+        },
         &[],
     );
     let run = |commit: &str, verdict: &str| {
-        let id = w
-            .d
-            .store
-            .add_full_test(&mason_store::FullTestRow {
-                project: "scratch".into(),
-                schedule: "nightly-mac".into(),
-                commit: commit.into(),
-                trigger: "nightly".into(),
-                started_ms: 1000,
-                ..Default::default()
-            })
-            .unwrap();
+        let id =
+            w.d.store
+                .add_full_test(&mason_store::FullTestRow {
+                    project: "scratch".into(),
+                    schedule: "nightly-mac".into(),
+                    commit: commit.into(),
+                    trigger: "nightly".into(),
+                    started_ms: 1000,
+                    ..Default::default()
+                })
+                .unwrap();
         w.d.store.finish_full_test(id, 2000, verdict, "").unwrap();
     };
     assert_eq!(card(&w).full_state, "");
@@ -235,7 +237,10 @@ fn a_red_of_masons_own_full_test_shows_on_the_full_row() {
         .unwrap();
     run("aaaa", "red");
     let c = card(&w);
-    assert_eq!((c.full_state.as_str(), c.full_sha.as_str()), ("red", "aaaa"));
+    assert_eq!(
+        (c.full_state.as_str(), c.full_sha.as_str()),
+        ("red", "aaaa")
+    );
     assert!(
         c.full_line.contains("nightly-mac") && c.full_line.contains("alpha"),
         "{}",

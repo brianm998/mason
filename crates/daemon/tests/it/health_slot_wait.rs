@@ -52,9 +52,10 @@ fn a_base_check_slot_wait_is_not_a_silent_host() {
 /// and the run.
 pub(crate) fn queued_run(d: &Arc<Daemon>, t: TaskId) -> (u64, u64) {
     let units = d.broker.limit("test-suite").unwrap_or(1);
-    let holder = d
-        .broker
-        .lease_open("holder", &BTreeMap::from([("test-suite".to_string(), units)]));
+    let holder = d.broker.lease_open(
+        "holder",
+        &BTreeMap::from([("test-suite".to_string(), units)]),
+    );
     let run = d.broker.lease_open(
         &format!("task {} cargo test", t.0),
         &BTreeMap::from([("test-suite".to_string(), 1)]),

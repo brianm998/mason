@@ -859,13 +859,17 @@ fn host_offset_min() -> Option<i32> {
 
 /// The reset time a usage-limit message names (`... or try again at Dec 18th, 2026 8:20 PM.`)
 /// as epoch seconds. The time is the host's local time at `offset_min` from UTC. With no year,
-/// the next occurrence after `now_s`. Anything unreadable, in the past, or over 35 days ahead
-/// gives `None`.
+/// the next occurrence after `now_s`; with no date at all (`try again at 10:12 PM.`), see
+/// [`reset_at_clock`]. Anything unreadable, in the past, or over 35 days ahead gives `None`.
 fn reset_from_message(msg: &str, now_s: u64, offset_min: i32) -> Option<u64> {
     let low = msg.to_lowercase();
     let (_, rest) = low.rsplit_once("try again at ")?;
     let rest = rest.trim().trim_end_matches('.').trim();
     let toks: Vec<&str> = rest.split_whitespace().collect();
+    if toks.first()?.starts_with(|c: char| c.is_ascii_digit()) {
+        let (hour, min) = clock_of(&toks)?;
+        return reset_at_clock(hour, min, now_s, offset_min);
+    }
     let month_name = toks.first()?.trim_end_matches('.');
     let months = [
         "jan", "feb", "mar", "apr", "may", "jun", "jul", "aug", "sep", "oct", "nov", "dec",
@@ -893,36 +897,8 @@ fn reset_from_message(msg: &str, now_s: u64, offset_min: i32) -> Option<u64> {
             i += 1;
         }
     }
-    let clock = toks.get(i)?;
-    let (h, m) = clock.split_once(':')?;
-    let (mm_digits, mer) = match toks.get(i + 1) {
-        Some(x) => (m, Some(*x)),
-        None => {
-            let d: String = m.chars().take_while(char::is_ascii_digit).collect();
-            let rest = &m[d.len()..];
-            (m, (!rest.is_empty()).then_some(rest))
-        }
-    };
-    let mm: String = mm_digits.chars().take_while(char::is_ascii_digit).collect();
-    let mut hour: i64 = h.parse().ok()?;
-    let min: i64 = mm.parse().ok()?;
-    match mer {
-        Some("am") | Some("pm") => {
-            if !(1..=12).contains(&hour) {
-                return None;
-            }
-            hour %= 12;
-            if mer == Some("pm") {
-                hour += 12;
-            }
-        }
-        None => {}
-        Some(_) => return None,
-    }
-    if toks.len() != i + 1 + usize::from(toks.get(i + 1).is_some()) {
-        return None;
-    }
-    if !(1..=31).contains(&day) || hour > 23 || min > 59 {
+    let (hour, min) = clock_of(toks.get(i..)?)?;
+    if !(1..=31).contains(&day) {
         return None;
     }
     let at = |y: i64| -> Option<u64> {
@@ -946,6 +922,56 @@ fn reset_from_message(msg: &str, now_s: u64, offset_min: i32) -> Option<u64> {
         }
     };
     (when > now_s && when - now_s <= 35 * 86400).then_some(when)
+}
+
+/// `8:20 PM`, `8:20pm` or `20:20` as (hour, minute); `toks` must hold the time and nothing else.
+fn clock_of(toks: &[&str]) -> Option<(i64, i64)> {
+    let (clock, mer) = match toks {
+        [clock] => (*clock, None),
+        [clock, mer] => (*clock, Some(*mer)),
+        _ => return None,
+    };
+    let (h, m) = clock.split_once(':')?;
+    let mm: String = m.chars().take_while(char::is_ascii_digit).collect();
+    let suffix = &m[mm.len()..];
+    let mer = mer.or((!suffix.is_empty()).then_some(suffix));
+    let mut hour: i64 = h.parse().ok()?;
+    let min: i64 = mm.parse().ok()?;
+    match mer {
+        Some("am") | Some("pm") => {
+            if !(1..=12).contains(&hour) {
+                return None;
+            }
+            hour %= 12;
+            if mer == Some("pm") {
+                hour += 12;
+            }
+        }
+        None => {}
+        Some(_) => return None,
+    }
+    (hour <= 23 && min <= 59).then_some((hour, min))
+}
+
+/// How long after a reset named by a time alone the message still means that reset.
+const JUST_RESET_S: u64 = 600;
+
+/// The next occurrence after `now_s` of a local time named with no date. A time at most
+/// [`JUST_RESET_S`] in the past is the reset that has just come, not tomorrow's: `None`, so the
+/// ordinary retry applies (ADR 4264).
+fn reset_at_clock(hour: i64, min: i64, now_s: u64, offset_min: i32) -> Option<u64> {
+    const DAY: i64 = 86_400;
+    let now = i64::try_from(now_s).ok()?;
+    let target = hour * 3600 + min * 60 - i64::from(offset_min) * 60;
+    let ahead = match (target - now).rem_euclid(DAY) {
+        0 => DAY,
+        s => s,
+    };
+    let ago = u64::try_from(DAY - ahead).ok()?;
+    if ago <= JUST_RESET_S {
+        return None;
+    }
+    u64::try_from(now + ahead).ok()
 }
 
 /// A limit message: the session file's reading when there is one (the window the CLI says is
@@ -1314,6 +1340,51 @@ mod tests {
     }
 
     #[test]
+    fn a_reset_given_as_a_time_alone_is_its_next_occurrence() {
+        // Word for word, at 19:41 on 2026-12-28, five hours behind UTC.
+        let m = "You’ve hit your usage limit. Upgrade to Pro (https://chatgpt.com/explore/pro), \
+                 visit https://chatgpt.com/settings/usage to purchase more credits or try again \
+                 at 10:12 PM.";
+        let at_1941 = 1798504860;
+        let reset = 1798513920; // 22:12 that evening
+        assert_eq!(reset_from_message(m, at_1941, -300), Some(reset));
+        // After midnight, the same words mean that day's evening.
+        let at_0030 = at_1941 + 4 * 3600 + 49 * 60;
+        assert_eq!(reset_from_message(m, at_0030, -300), Some(reset + 86_400));
+        // And a time after midnight, read before it, is the next day's.
+        assert_eq!(
+            reset_from_message("try again at 1:05 AM.", at_1941, -300),
+            Some(at_1941 + 5 * 3600 + 24 * 60)
+        );
+        for m in [
+            "try again at 22:12.",
+            "try again at 10:12pm.",
+            "try again at 10:12 pm",
+        ] {
+            assert_eq!(reset_from_message(m, at_1941, -300), Some(reset), "{m}");
+        }
+    }
+
+    #[test]
+    fn a_time_alone_just_past_is_the_reset_that_has_come() {
+        let m = "try again at 10:12 PM.";
+        let reset = 1798513920; // 2026-12-28 22:12, five hours behind UTC
+        for past in [0, 60, 600] {
+            assert_eq!(reset_from_message(m, reset + past, -300), None, "{past}");
+        }
+        assert_eq!(
+            reset_from_message(m, reset + 660, -300),
+            Some(reset + 86_400)
+        );
+        // Also across midnight: 23:58 read at 00:03.
+        let at_0003 = reset + 3600 + 51 * 60;
+        assert_eq!(
+            reset_from_message("try again at 11:58 PM.", at_0003, -300),
+            None
+        );
+    }
+
+    #[test]
     fn an_unreadable_reset_stays_unknown() {
         for m in [
             "limit reached",
@@ -1323,6 +1394,11 @@ mod tests {
             "try again at Dec 18th, 2026 25:20.",
             "try again at Dec 99th 8:20 PM.",
             "try again at Dec 18th, 2026 13:20 PM.",
+            "try again at 13:20 PM.",
+            "try again at 24:00.",
+            "try again at 10 PM.",
+            "try again at 10:12 PM later.",
+            "try again at 10:12 UTC.",
         ] {
             assert_eq!(reset_from_message(m, NOW, 0), None, "{m}");
         }

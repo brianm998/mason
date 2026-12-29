@@ -39,6 +39,42 @@ as skipped, not pending. Before that is decided they are pending. `finding_cause
 The red ladder's reruns and the base re-check while promoting call the same check functions as a
 round does; they do not move the batch off `finding_cause` or `promoting`.
 
+## Landing alone, and `max_unproven`
+
+With `verify = "after"` a task tested on the base as it stands lands alone: lint and a build
+before the push, the tests after it. `max_unproven` in `.mason/landing.toml` (a whole number,
+default 2; 0 means no limit) is how many such batches may have no green or red verdict on the
+base (#4318) at once, running ones included. A verdict on a later tip settles the batches it
+contains. At the limit a task takes the ordinary batch path, tested before it lands, and its
+batch note says so. A fix for a red on the base and the owner's Land now are not held. The
+landing page's project line shows the count and the limit.
+
+## Reverting a break (`post_land_revert`)
+
+With `[on_red] post_land_revert = true`, a red on the base is taken off first and fixed
+afterwards. It applies to a red post-land run and to a red direct push.
+
+- **Which landing.** The one the open incident first saw red (its first bad commit), else the one
+  the post-land bisect pinned. The names must be red on its commit again, run alone where the
+  project has a `rerun_filter`.
+- **Its parent.** The base it was pushed onto must be green in those names. A red parent means an
+  earlier landing is the cause and is looked at instead, at most three back.
+- **A batch of several tasks.** Its member merges are run in order; the first red one is reverted
+  and the others stay landed. When they cannot be told apart (a run gives no result, none is red,
+  or later members build on the culprit) the whole batch is reverted.
+- **A direct push** has 30 minutes from the confirmed red. If no fix task of it has landed or is
+  landing by then and the names are still red on the tip, its commits are reverted the same way,
+  one alert names them and the revert, and its fix tasks are told. A restart keeps the wait.
+- **Never by itself:** a change to `crates/store/src/migrations.rs` or
+  `crates/store/migrations.lock`, a revert, a fix (a fix task, or a direct commit whose subject
+  starts with `Fix`), or a revert that does not apply to the tip. These keep the fix task.
+- The revert passes lint (run again once when red: a killed run is no verdict) and the build
+  before it is pushed. Each one is a row of `revert_log`, and the reverted commits stay in history.
+- Each reverted task goes back to development with the failing output and the revert commit, on a
+  branch that starts at the revert with its change applied again. A plain merge of the base would
+  leave the change out.
+- Each refusal is noted on the batch (`not reverted: ...`) and on the incident.
+
 ## Restart
 
 When a batch is reopened after a restart, the entry the old daemon left open is ended with outcome

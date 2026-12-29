@@ -6,7 +6,7 @@
 //! nothing and reports the conflict.
 
 use mason_landing::agent::{ConflictAgent, End, Outcome, Request};
-use mason_landing::ahead::{self, Ahead};
+use mason_landing::ahead::{self, Ahead, BuildCheck, Checked};
 use mason_landing::batch::{ahead_ref, Batch, BatchTask};
 use mason_landing::git;
 use std::path::{Path, PathBuf};
@@ -110,8 +110,35 @@ impl Fx {
             &[],
             &NO_KNOWN,
             agent,
+            None,
         )
         .unwrap()
+    }
+
+    /// [`Fx::ahead`] with a shell command, run in the merged worktree, as the build check.
+    fn ahead_checked(&self, t: &BatchTask, agent: &dyn ConflictAgent, cmd: &str) -> Ahead {
+        let check = shell(cmd);
+        let check: &BuildCheck<'_> = &check;
+        ahead::resolve(
+            &self.repo,
+            &self.root.join("ahead-wt"),
+            t.id,
+            &t.head,
+            "origin/main",
+            &[],
+            &NO_KNOWN,
+            agent,
+            Some(check),
+        )
+        .unwrap()
+    }
+
+    /// A task and a landed change that conflict in `shared.rs`.
+    fn rust_conflict(&self) -> BatchTask {
+        self.land("shared.rs", "one\n");
+        let t = self.branch("t1", "shared.rs", "from the task\n");
+        self.land("shared.rs", "landed on the base\n");
+        t
     }
 
     fn batch<'a>(&'a self, agent: &'a dyn ConflictAgent) -> Batch<'a> {
@@ -208,4 +235,108 @@ fn a_clean_merge_is_kept_without_a_session_and_stale_refs_are_found() {
         ahead::stale_refs(&fx.repo, &[(2, "abc".into())]),
         vec![ahead_ref(1, &t1.head)]
     );
+}
+
+fn shell(cmd: &str) -> impl Fn(&Path) -> Checked + '_ {
+    move |wt| {
+        let out = std::process::Command::new("/bin/sh")
+            .args(["-c", cmd])
+            .current_dir(wt)
+            .output()
+            .unwrap();
+        Checked::of(out.status.success(), &String::from_utf8_lossy(&out.stdout))
+    }
+}
+
+/// Writes the next of `bodies` into every conflicted file and keeps what it was told.
+#[derive(Debug)]
+struct Script {
+    bodies: Vec<&'static str>,
+    asked: Mutex<Vec<String>>,
+}
+
+impl ConflictAgent for Script {
+    fn resolve(&self, req: &Request<'_>) -> End {
+        let mut asked = self.asked.lock().unwrap();
+        let body = self.bodies[asked.len()];
+        asked.push(req.context.clone());
+        for f in &req.files {
+            std::fs::write(req.wt.join(f), body).unwrap();
+        }
+        End::Done
+    }
+}
+
+const BROKEN: &str = "landed on the base\nfrom the task\n";
+const FIXED: &str = "landed on the base\nfrom the task\nfixed\n";
+/// Builds only a `shared.rs` that says it is fixed.
+const BUILD: &str = "grep -q fixed shared.rs || { echo 'error[E0061]: seven arguments'; \
+                     echo ' --> shared.rs:2'; exit 101; }";
+
+#[test]
+fn a_resolution_that_does_not_build_is_not_kept() {
+    let fx = Fx::new();
+    let t1 = fx.rust_conflict();
+    let agent = Script {
+        bodies: vec![BROKEN, BROKEN],
+        asked: Mutex::default(),
+    };
+    match fx.ahead_checked(&t1, &agent, BUILD) {
+        Ahead::Broken { files, errors } => {
+            assert_eq!(files, "shared.rs");
+            assert!(errors.contains("seven arguments"), "{errors}");
+        }
+        other => panic!("{other:?}"),
+    }
+    assert_eq!(agent.asked.lock().unwrap().len(), 2);
+    assert!(!ahead::exists(&fx.repo, 1, &t1.head));
+    assert!(!fx.root.join("ahead-wt").exists());
+}
+
+#[test]
+fn a_second_session_gets_the_build_errors_and_its_fix_is_kept() {
+    let fx = Fx::new();
+    let t1 = fx.rust_conflict();
+    let agent = Script {
+        bodies: vec![BROKEN, FIXED],
+        asked: Mutex::default(),
+    };
+    let Ahead::Resolved(m) = fx.ahead_checked(&t1, &agent, BUILD) else {
+        panic!("not resolved");
+    };
+    let asked = agent.asked.lock().unwrap();
+    assert_eq!(asked.len(), 2);
+    assert!(!asked[0].contains("seven arguments"));
+    assert!(asked[1].contains("seven arguments"), "{}", asked[1]);
+    assert_eq!(sh(&fx.repo, &["rev-parse", &ahead_ref(1, &t1.head)]), m);
+    // Still one merge commit on the task's pinned head.
+    assert_eq!(sh(&fx.repo, &["rev-parse", &format!("{m}^1")]), t1.head);
+    assert_eq!(
+        sh(&fx.repo, &["rev-parse", &format!("{m}^2")]),
+        sh(&fx.repo, &["rev-parse", "origin/main"])
+    );
+    assert_eq!(
+        sh(&fx.repo, &["show", &format!("{m}:shared.rs")]),
+        FIXED.trim_end()
+    );
+}
+
+#[test]
+fn a_check_that_could_not_run_keeps_the_resolution_and_says_so() {
+    let fx = Fx::new();
+    let t1 = fx.rust_conflict();
+    let agent = Script {
+        bodies: vec![BROKEN],
+        asked: Mutex::default(),
+    };
+    // Killed before any compiler error.
+    let Ahead::Unchecked { commit, why } = fx.ahead_checked(&t1, &agent, "kill -KILL $$") else {
+        panic!("not kept as unchecked");
+    };
+    assert!(why.contains("without a compiler error"), "{why}");
+    assert_eq!(
+        sh(&fx.repo, &["rev-parse", &ahead_ref(1, &t1.head)]),
+        commit
+    );
+    assert_eq!(agent.asked.lock().unwrap().len(), 1);
 }
