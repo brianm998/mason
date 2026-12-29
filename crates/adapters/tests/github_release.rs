@@ -903,16 +903,18 @@ fn a_green_run_without_the_draft_job_is_told_apart_from_a_failed_one() {
 fn an_asset_goes_only_into_a_draft() {
     let releases = |draft: bool| {
         serde_json::json!([{
-            "method": "GET", "url": "/releases?per_page=100&page=1", "status": 200,
-            "body": [{
+            "method": "GET", "url": "/releases?per_page=100&page=1",
+            "response": {"status": 200, "body": [{
                 "id": 9, "tag_name": "v1.0-1", "draft": draft,
                 "upload_url": "https://uploads.github.com/repos/o/r/releases/9/assets{?name,label}",
                 "assets": [{"id": 4, "name": "App 1.dmg"}],
-            }],
+            }]},
         }, {
-            "method": "DELETE", "url": "/releases/assets/4", "status": 204,
+            "method": "DELETE", "url": "/releases/assets/4",
+            "response": {"status": 204},
         }, {
-            "method": "POST", "url": "uploads.github.com", "status": 201, "body": {},
+            "method": "POST", "url": "uploads.github.com",
+            "response": {"status": 201, "body": {}},
         }])
         .to_string()
     };
