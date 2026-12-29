@@ -279,9 +279,10 @@ pub struct LandingConfig {
     /// `llm_blame` (#2100): before a red that the ladder could not pin sends every task back, a
     /// light LLM session may name the one task (or pair) to send back. Off unless set.
     pub llm_blame: bool,
-    /// `[on_red] post_land_revert` (#3027): a post-land red pinned on one landing, reproduced
-    /// twice there and green on its parent, is reverted on the base instead of filing "Fix or
-    /// revert". Off unless set.
+    /// `[on_red] post_land_revert` (#3027, #4321): a post-land red pinned on a landing,
+    /// reproduced there and green on its parent, is reverted on the base instead of filing "Fix
+    /// or revert": only the member that broke a batch, and a direct push after 30 minutes with no
+    /// fix. Off unless set.
     pub post_land_revert: bool,
     /// `known_red_max` (#2387): the most distinct known-red causes (tests red at the base, counted by
     /// fix task or error signature, #3171) the project may carry. Over it landing freezes, and only fix tasks pass, until the count
