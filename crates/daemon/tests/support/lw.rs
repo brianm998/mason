@@ -526,7 +526,14 @@ impl W {
         before: impl FnOnce(&W, TaskId),
     ) -> TaskId {
         let t = file_task_as(&self.d, title, "x", true, TrustSource::Owner, false);
-        let pid = self.d.project_id_by_name("scratch").unwrap();
+        self.branch_for(t, title, files);
+        before(self, t);
+        self.to_landing(t);
+        t
+    }
+
+    /// Give the task `t` a branch carrying `files`.
+    pub fn branch_for(&self, t: TaskId, title: &str, files: &[(&str, &str)]) {
         let br = format!("mason/scratch/t{}", t.0);
         let tmp = self.s.root.path().join(format!("mk{}", t.0));
         // The remote's main may have moved: start from it.
@@ -554,7 +561,11 @@ impl W {
             &self.s.repo,
             &["worktree", "remove", "--force", tmp.to_str().unwrap()],
         );
-        before(self, t);
+    }
+
+    /// Put the filed task `t` into its landing step.
+    pub fn to_landing(&self, t: TaskId) {
+        let pid = self.d.project_id_by_name("scratch").unwrap();
         let def = self.d.current_def(pid);
         self.d
             .emit(EventKind::Admitted {
@@ -567,7 +578,6 @@ impl W {
                 }),
             })
             .unwrap();
-        t
     }
 
     pub fn sent_back(&self, t: TaskId) -> Option<String> {

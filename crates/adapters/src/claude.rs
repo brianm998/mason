@@ -708,7 +708,7 @@ impl AgentAdapter for ClaudeAdapter {
             return Ok(None);
         };
         Ok(crate::hosted::adoptable_invocation(&h.root, run_key)
-            .map(|id| crate::hosted::attach(h, id, &spec)))
+            .map(|id| crate::hosted::reattach_as(h, id, &spec, Dialect::Claude)))
     }
 }
 
