@@ -100,6 +100,8 @@ pub struct Daemon {
     /// The files each in-flight task's branch changes, as last read from git, and when
     /// (`file_hold::BRANCH_FILES_FOR`): every queued task asks about every in-flight one.
     pub(crate) branch_files: Mutex<HashMap<TaskId, crate::file_hold::BranchFiles>>,
+    /// The last look at whether a waiting question's branch moved (task 4638).
+    pub(crate) moved_cards: Mutex<crate::movedcard::Cache>,
     /// The projects whose agent CLI cannot be started (see `agentbin`).
     pub(crate) agent_holds: crate::agentbin::Holds,
     /// GitHub remotes switched by the owner, awaiting a successful SSH probe.
@@ -518,6 +520,7 @@ impl Daemon {
             admit_again: AtomicBool::new(false),
             file_held: Mutex::default(),
             branch_files: Mutex::default(),
+            moved_cards: Mutex::default(),
             agent_holds: Default::default(),
             pending_ssh: Default::default(),
             notices: Default::default(),
