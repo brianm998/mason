@@ -293,6 +293,47 @@ min_tests = 1
 level = "unit"
 uses = { test-suite = 1 }
 
+# The macOS tests of the nightly full run, on this Mac (2026-12-28, owner): GitHub's macOS runners
+# were often never assigned, so the nightly did not end. ci.yml's `test-macos` is the macOS half of
+# `cargo-workspace`, which the nightly already runs here; these two are the rest, and the
+# registration's `suites` schedule names them (with `swift-clients`, for ci.yml's `monitor-swift`).
+# Level `nightly` is bound to nothing and no step or landing tier lists them: only that schedule and
+# a run that names them run them. `remote = false`: never GitHub, never a node.
+#
+# What `exit-scripts-macos` of ci.yml runs: the scripts of scripts/exit/macos-only.txt, whole, with
+# the same environment. A preset MASON_EXIT_ONLY (the rerun of the failed scripts) wins over the
+# list. The runner stops starting scripts before the limit and reports the rest `FAIL sNNN (not
+# run: out of time; ...)`, so a cut run is red, never green. About an hour of script time on
+# GitHub's runners; the limit leaves more than twice that.
+[suite.exit-scripts-macos]
+remote = false
+timeout = "150m"
+command = '''list=$(awk '/^s[0-9]/ { printf "scripts/exit/%s.sh ", $1 }' scripts/exit/macos-only.txt); [ -n "$list" ] || { echo "FAIL macos-only-list"; exit 1; }; MASON_EXIT_ONLY="${MASON_EXIT_ONLY:-$list}" MASON_TESTS_ALREADY_RAN=1 MASON_SKIP_SWIFT=1 MASON_SKIP_COMPOSE=1 MASON_NO_GUI=1 MASON_EXIT_SCRIPT_LIMIT_S=${MASON_EXIT_SCRIPT_LIMIT_S:-3600} MASON_TEST_MIN_WAIT_S=${MASON_TEST_MIN_WAIT_S:-540} bash "${MASON_GATES:-.}/scripts/run-changed-exit-scripts.sh"'''
+parser = "regex"
+pass_regex = '^PASS (.+)$'
+credit_regex = '\((?:cached|from cargo-workspace|deferred to cargo-workspace)\)$'
+fail_regex = '^FAIL (.+)$'
+min_tests = 1
+level = "nightly"
+uses = { test-suite = 1 }
+
+# What `monitor-swift`, `monitor-compose-macos` and `device-sample-ios` of ci.yml check that
+# `swift-clients` and `compose-clients` do not: s12 (the SwiftUI monitor against `masond --demo`,
+# and its bundle), s13 (both monitors against it and each other) and the build of the iOS sample.
+# A script that skips itself prints no `sNN OK` and fails. No window is opened (MASON_NO_GUI).
+# Every JVM gets a cap on heap, metaspace and direct memory (a Java test took this Mac down twice
+# on 2026-12-28).
+[suite.monitors-macos]
+remote = false
+timeout = "60m"
+command = '''export MASON_NO_GUI=1 JAVA_TOOL_OPTIONS="-Xmx2g -XX:MaxMetaspaceSize=768m -XX:MaxDirectMemorySize=512m" GRADLE_USER_HOME="${MASON_GRADLE_HOME:-$HOME/.cache/mason-gradle}"; unset MASON_SKIP_SWIFT MASON_SKIP_COMPOSE; rc=0; log=$(mktemp); for n in s12 s13; do bash scripts/exit/$n.sh 2>&1 | tee "$log"; if grep -qx "$n OK" "$log"; then echo "test ${n}_monitors ... ok"; else echo "test ${n}_monitors ... FAILED"; rc=1; fi; done; rm -f "$log"; if swift build --package-path docs/examples/device-sample/ios --scratch-path "${MASON_SWIFT_SCRATCH:-$HOME/.cache/mason-swift}/device-sample-ios"; then echo "test device_sample_ios ... ok"; else echo "test device_sample_ios ... FAILED"; rc=1; fi; exit $rc'''
+parser = "regex"
+pass_regex = '^test (.+) \.\.\. ok$'
+fail_regex = '^test (.+) \.\.\. FAILED$'
+min_tests = 3
+level = "nightly"
+uses = { test-suite = 1 }
+
 # A fast formatting gate for the test step (s691): no build, no slot, a few seconds. An unformatted
 # change goes back from its own test step, and `run_check` shows the develop agent the `Diff in`
 # lines. Its own suite, so a skip of `cargo-workspace` does not skip it. The landing `lint` tier
@@ -300,7 +341,7 @@ uses = { test-suite = 1 }
 [suite.fmt]
 # CI job names of the nightly/develop run that prove this suite (#2153, decision 1973).
 ci_jobs = ["lint"]
-command = '''if cargo fmt --all -- --check; then echo "test fmt_clean ... ok"; else echo "test fmt_clean ... FAILED"; exit 1; fi'''
+command = '''if cargo fmt --all -- --check && bash "${MASON_GATES:-.}/scripts/check-fmt.sh"; then echo "test fmt_clean ... ok"; else echo "test fmt_clean ... FAILED"; exit 1; fi'''
 parser = "regex"
 pass_regex = '^test (.+) \.\.\. ok$'
 fail_regex = '^test (.+) \.\.\. FAILED$'
@@ -314,6 +355,10 @@ uses = {}
 # sends it back to its own developer. No build, no slot, like `fmt`. The landing tier still runs them
 # over the union. `guards` reads the whole tree (SPDX headers, workflow YAML); `exit-guards` reads
 # every script under scripts/exit/ and nothing else, so only an exit-script change selects it.
+# `keep_on_skip` (#4419), on these two and on `exit-census`: a skip of the test step or of all tests
+# leaves them running, since they need no build and no slot and take seconds, and what they would
+# have caught otherwise turns the landing batch's `lint` red for every task in it (batch #2597).
+# A debt that names one of them still skips it.
 [suite.guards]
 command = '''if { bash "${MASON_GATES:-.}/scripts/check-spdx.sh" && bash "${MASON_GATES:-.}/scripts/check-workflows.sh" && bash "${MASON_GATES:-.}/scripts/check-stage-notes.sh" && python3 -I docs/config/config-census.py --check; } 2>&1; then echo "test guards_clean ... ok"; else echo "test guards_clean ... FAILED"; exit 1; fi'''
 parser = "regex"
@@ -321,6 +366,7 @@ pass_regex = '^test (.+) \.\.\. ok$'
 fail_regex = '^test (.+) \.\.\. FAILED$'
 min_tests = 1
 level = "unit"
+keep_on_skip = true
 uses = {}
 
 [suite.exit-guards]
@@ -330,6 +376,7 @@ pass_regex = '^test (.+) \.\.\. ok$'
 fail_regex = '^test (.+) \.\.\. FAILED$'
 min_tests = 1
 level = "unit"
+keep_on_skip = true
 uses = {}
 
 # #2729: one `exit_census_row::<script>` test per exit script, so a task that adds a script without a
@@ -341,6 +388,7 @@ pass_regex = '^test (.+) \.\.\. ok$'
 fail_regex = '^test (.+) \.\.\. FAILED$'
 min_tests = 1
 level = "unit"
+keep_on_skip = true
 uses = {}
 
 # The checks that read the whole tree (#4317, decision 4051): the rows of `.mason/repo-scan.txt`
@@ -403,7 +451,7 @@ uses = { compile = 1 }
 # markers nor cargo's progress lines match pass_regex or fail_regex). Clippy writes its
 # `Building [=>] N/M: crate` lines without a terminal. The conformance run is not `-q`, so its
 # build shows in the log and the run does not look stalled.
-command = '''echo "lint step 1 of 7: spdx" && bash "${MASON_GATES:-.}/scripts/check-spdx.sh" && echo "lint step 2 of 7: workflows" && bash "${MASON_GATES:-.}/scripts/check-workflows.sh" && bash "${MASON_GATES:-.}/scripts/check-stage-notes.sh" >/dev/null && python3 -I docs/config/config-census.py --check &&echo "lint step 3 of 7: exit-guards" && bash "${MASON_GATES:-.}/scripts/check-exit-guards.sh" && echo "lint step 4 of 7: portability" && bash "${MASON_GATES:-.}/scripts/check-exit-portability.sh" && echo "lint step 5 of 7: fmt" && { [ -n "${MASON_LINT_SKIP_FMT:-}" ] || cargo fmt --all -- --check; } && echo "lint step 6 of 7: clippy" && { [ -n "${MASON_LINT_SKIP_CLIPPY:-}" ] || CARGO_TERM_PROGRESS_WHEN=always CARGO_TERM_PROGRESS_WIDTH=80 cargo clippy --workspace --all-targets -- -D warnings; } && echo "lint step 7 of 7: conformance" && { [ -n "${MASON_LINT_SKIP_CONFORMANCE:-}" ] || cargo run -p mason-conformance -- features clients/features.toml; } && echo "lint clean"'''
+command = '''echo "lint step 1 of 7: spdx" && bash "${MASON_GATES:-.}/scripts/check-spdx.sh" && echo "lint step 2 of 7: workflows" && bash "${MASON_GATES:-.}/scripts/check-workflows.sh" && bash "${MASON_GATES:-.}/scripts/check-stage-notes.sh" >/dev/null && python3 -I docs/config/config-census.py --check &&echo "lint step 3 of 7: exit-guards" && bash "${MASON_GATES:-.}/scripts/check-exit-guards.sh" && echo "lint step 4 of 7: portability" && bash "${MASON_GATES:-.}/scripts/check-exit-portability.sh" && echo "lint step 5 of 7: fmt" && { [ -n "${MASON_LINT_SKIP_FMT:-}" ] || { cargo fmt --all -- --check && bash "${MASON_GATES:-.}/scripts/check-fmt.sh"; }; } && echo "lint step 6 of 7: clippy" && { [ -n "${MASON_LINT_SKIP_CLIPPY:-}" ] || CARGO_TERM_PROGRESS_WHEN=always CARGO_TERM_PROGRESS_WIDTH=80 cargo clippy --workspace --all-targets -- -D warnings; } && echo "lint step 7 of 7: conformance" && { [ -n "${MASON_LINT_SKIP_CONFORMANCE:-}" ] || cargo run -p mason-conformance -- features clients/features.toml; } && echo "lint clean"'''
 parser = "regex"
 # The landing daemon sets MASON_LINT_SKIP_FMT, _CLIPPY and _CONFORMANCE for a check the batch needs
 # no run of: no Rust in it, or the test step already proved it on this tree (decision 2967).
@@ -435,7 +483,7 @@ uses = { test-suite = 1 }
 
 # Optional mechanical repair for the lint suite. Only the landing fix rung invokes it.
 [suite.lint-fix]
-command = "cargo fmt --all && cargo clippy --fix --allow-dirty --workspace --all-targets && echo 'lint fix complete'"
+command = '''cargo fmt --all && bash "${MASON_GATES:-.}/scripts/check-fmt.sh" --fix && cargo clippy --fix --allow-dirty --workspace --all-targets && echo "lint fix complete"'''
 parser = "regex"
 pass_regex = '^lint fix complete$'
 min_tests = 1

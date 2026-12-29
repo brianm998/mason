@@ -148,6 +148,11 @@ pub fn sanitized_env_for(
     let prefixes: Vec<&str> = std::iter::once("LC_")
         .chain(prefixes.iter().copied().filter(|p| *p != "LC_"))
         .collect();
+    let parent: Vec<(String, String)> = parent.into_iter().collect();
+    // Under the coverage job the agent, and what it starts, keep writing where the job reads.
+    let profile = mason_platform::process::coverage_profile(&|k| {
+        parent.iter().find(|(n, _)| n == k).map(|(_, v)| v.clone())
+    });
     let mut env: Vec<(String, String)> = parent
         .into_iter()
         .filter(|(k, _)| passes(k, cfg!(windows)) || prefixes.iter().any(|p| k.starts_with(p)))
@@ -156,6 +161,9 @@ pub fn sanitized_env_for(
         env.retain(|(ek, _)| ek != k);
         env.push((k.to_string(), v));
     };
+    if let Some((k, v)) = profile {
+        set(&k, v);
+    }
     // No prompts, no credentials, and git cannot reach any remote.
     set("GIT_TERMINAL_PROMPT", "0".into());
     set("GIT_ASKPASS", "/usr/bin/false".into());
@@ -1476,6 +1484,16 @@ pub fn usage_from_limit_info(i: &Value) -> UsageSnapshot {
         blocked,
         ..Default::default()
     }
+}
+
+/// The session id the output of a `dialect` CLI names (a Codex thread id), read by that CLI's
+/// own parser. `None` when the output is another CLI's, or names none. It stops at the first one.
+pub fn session_id_in(dialect: Dialect, output: &str) -> Option<String> {
+    let mut st = ParseState::new(dialect);
+    output.lines().find_map(|line| {
+        parse_line(line, &mut st);
+        st.session_id.clone()
+    })
 }
 
 /// Parse one `stream-json` line. Unknown or malformed lines yield nothing.

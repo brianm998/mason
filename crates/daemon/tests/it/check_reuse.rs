@@ -266,7 +266,9 @@ fn an_ended_check_leaves_the_newer_checks_state_alone() {
         .run;
     let check = |i: usize| d.progress_of(run).expect("progress").checks[i].clone();
     mark("release");
-    wait_for("the first check to end", 120, || !check(0).result.is_empty());
+    wait_for("the first check to end", 120, || {
+        !check(0).result.is_empty()
+    });
     assert!(
         d.live.running().iter().any(|i| i.kind == Kind::Check),
         "the second check still counts as running"

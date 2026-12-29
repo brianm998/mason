@@ -324,6 +324,10 @@ fn past_the_cap_a_red_is_filed_proposed() {
     let (_s, d, pid) = start();
     let (b, mut r) = (Base::default(), rules());
     r.max_open_auto = 1;
+    // Two breaks: jobs that fail the same test are one, and share its ticket.
+    for job in [21, 31] {
+        b.logs.lock().unwrap().insert(job, "FAILED test_y".into());
+    }
     b.run(
         1,
         "CI",

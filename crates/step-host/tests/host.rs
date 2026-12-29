@@ -2,11 +2,14 @@
 #![cfg(unix)] // Unix-only: signals, permission bits or unix sockets. Windows coverage comes with the later port tasks.
 
 use mason_step_host::client::{collect_to_file, stop_or_reap, ClientError, Event, HostClient};
-use mason_step_host::host::{check_sock_path, run_reading, sock_path, HostConfig, MAX_SOCK_PATH};
+use mason_step_host::host::{
+    check_sock_path, run_measuring, run_reading, sock_path, HostConfig, MAX_SOCK_PATH,
+};
 use mason_step_host::launcher::{
     exit_signal, launching, launching_under, spawn_host, spawn_host_within, SpawnOptions, HOST_ERR,
     START_LIMIT,
 };
+use mason_step_host::memory::{self, Reader, Stop};
 use mason_step_host::protocol::{self, Frame};
 use mason_step_host::registry::{
     lost_report, pid_alive, proc_pgid, proc_start, read_journal, read_kv, reap_dir, reap_verified,
@@ -614,6 +617,8 @@ fn no_process_table_read_happens_after_the_command_has_exited() {
         // Several looks' worth: the host stays while its result is uncollected.
         linger: Duration::from_secs(7),
         heartbeat: Duration::from_millis(50),
+        memory_limit_mb: 0,
+        agent: false,
     };
     let host = std::thread::spawn(move || run_reading(cfg, table, || {}));
     wait_until("the first look", || READS.load(SeqCst) > 0);
@@ -635,6 +640,8 @@ fn in_process(dir: &Path, linger: Duration) -> HostConfig {
         stdin: None,
         linger,
         heartbeat: Duration::from_millis(50),
+        memory_limit_mb: 0,
+        agent: false,
     }
 }
 
@@ -1289,4 +1296,110 @@ fn a_dead_hosts_recorded_descendants_are_reaped_and_a_live_hosts_are_not() {
     wait_until("the descendant to go", || {
         !pid_alive(escaped) || mason_step_host::registry::is_zombie(escaped)
     });
+}
+
+/// Memory as the tests below want it: every `sleep` of the machine uses 5000 MB, the rest 10.
+/// Only processes of the host's own command are ever looked at.
+fn sleep_is_huge() -> Reader {
+    Reader {
+        footprint: |pid| {
+            let huge = mason_platform::memory::program(pid).is_some_and(|p| p.ends_with("sleep"));
+            Some(if huge { 5000 } else { 10 } * 1024 * 1024)
+        },
+        ..Reader::default()
+    }
+}
+
+fn measured(dir: &Path, script: &str, limit_mb: u64, agent: bool) -> std::thread::JoinHandle<()> {
+    let mut cfg = in_process(dir, Duration::from_secs(60));
+    cfg.cmd = vec!["sh".into(), "-c".into(), script.into()];
+    cfg.memory_limit_mb = limit_mb;
+    cfg.agent = agent;
+    std::thread::spawn(move || {
+        run_measuring(
+            cfg,
+            mason_platform::process::read_table,
+            || {},
+            sleep_is_huge(),
+        )
+        .unwrap()
+    })
+}
+
+#[test]
+fn a_process_over_the_memory_limit_ends_its_step_and_is_named() {
+    let (_d, r) = root();
+    let dir = r.join("a");
+    // Without the limit this would run for an hour, and `after` would be printed.
+    let script = "echo 'test pictures::every_pixel ... '; sleep 3600; echo after; sleep 3600";
+    let host = measured(&dir, script, 4000, false);
+    wait_until("the exit record", || dir.join("exit.kv").exists());
+
+    let stop = Stop::of_step(&dir).expect("a recorded stop");
+    assert_eq!(stop.used_mb, 5000);
+    assert_eq!(stop.why, memory::Why::Limit { limit_mb: 4000 });
+    assert!(stop.program.ends_with("sleep"), "{stop:?}");
+    assert_eq!(stop.last_test.as_deref(), Some("pictures::every_pixel"));
+    wait_until("the process to be gone", || !pid_alive(stop.pid));
+
+    let mut c = connect(&dir.join("sock"));
+    let (out, rec, _) = drain(&mut c, 0);
+    let out = String::from_utf8(out).unwrap();
+    assert!(
+        out.contains("step-host: stopped at the memory limit: sleep"),
+        "{out}"
+    );
+    assert_ne!((rec.code, rec.signal), (0, 0), "not a pass");
+    c.release().unwrap();
+    host.join().unwrap();
+}
+
+#[test]
+fn a_step_under_its_limit_or_without_one_is_left_alone() {
+    for (id, limit_mb) in [("under", 6000), ("off", 0)] {
+        let (_d, r) = root();
+        let dir = r.join(id);
+        let host = measured(&dir, "sleep 3; echo done", limit_mb, false);
+        wait_until("the exit record", || dir.join("exit.kv").exists());
+        let mut c = connect(&dir.join("sock"));
+        let (out, rec, _) = drain(&mut c, 0);
+        assert_eq!((out.as_slice(), rec.code), (&b"done\n"[..], 0), "{id}");
+        assert_eq!(Stop::read(&dir), None, "{id}");
+        c.release().unwrap();
+        host.join().unwrap();
+    }
+}
+
+#[test]
+fn an_agents_session_goes_on_without_the_process_over_the_limit() {
+    let (_d, r) = root();
+    let dir = r.join("agent-1");
+    let host = measured(&dir, "sleep 3600; echo going on", 4000, true);
+    wait_until("the exit record", || dir.join("exit.kv").exists());
+    assert!(Stop::read(&dir).is_some_and(|s| s.pid > 0));
+    assert_eq!(Stop::of_step(&dir), None, "its result still counts");
+    let mut c = connect(&dir.join("sock"));
+    let (out, rec, _) = drain(&mut c, 0);
+    // A shell may say that its child was killed; MASON itself adds nothing.
+    let out = String::from_utf8(out).unwrap();
+    assert!(
+        out.ends_with("going on\n") && !out.contains("step-host"),
+        "{out}"
+    );
+    assert_eq!(rec.code, 0);
+    c.release().unwrap();
+    host.join().unwrap();
+}
+
+#[test]
+fn the_launcher_hands_the_suites_limit_to_the_host() {
+    let (_d, r) = root();
+    // No process fits in 1 MB, so the real reading of the shell is over it.
+    let mut o = opts(&r, "a", "while :; do sleep 0.2; done");
+    o.env = vec![(memory::LIMIT_ENV.into(), "1".into())];
+    spawn_host(&o).unwrap();
+    let dir = r.join("a");
+    wait_until("the exit record", || dir.join("exit.kv").exists());
+    let stop = Stop::of_step(&dir).expect("a recorded stop");
+    assert_eq!(stop.why, memory::Why::Limit { limit_mb: 1 });
 }

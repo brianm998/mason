@@ -10,8 +10,8 @@ use mason_adapters::github::{ActionsJob, ActionsRun};
 use mason_core::ci_watch::Rules;
 use mason_core::rolling::Id;
 use mason_core::{Effect, EventKind, Priority, TaskId, TrustSource};
-use mason_daemon::basefold::{self, BaseFold};
 use mason_daemon::base_verdict::{self, pass_at, State, Verdict};
+use mason_daemon::basefold::{self, BaseFold};
 use mason_daemon::ci_watch::Source;
 use mason_daemon::rolling::{self, Coverage};
 use mason_daemon::schedule::CiSpec;
@@ -273,14 +273,15 @@ fn the_verdict_and_a_cut_check_survive_a_restart() {
     assert_eq!(got, [(cut, State::Green), (newest, State::Green)]);
 }
 
-/// A world with a first, green verdict, whose agents record the commit they start on.
+/// A world with a first, green verdict, whose agents record the commit they start on. Each writes
+/// a file of its own: the fix task's agent runs beside the new task's.
 fn started_world() -> (W, String, std::path::PathBuf) {
     let w = world(LANDING, &[]);
     let green = one(&w, T0).sha;
     let out = outside_path("base-verdict-heads");
     std::fs::create_dir_all(&out).unwrap();
     let record = format!(
-        "git rev-parse HEAD > {o}/tmp && mv {o}/tmp {o}/$(git rev-parse --abbrev-ref HEAD | tr / _)",
+        "f={o}/$(git rev-parse --abbrev-ref HEAD | tr / _); git rev-parse HEAD > $f.tmp && mv $f.tmp $f",
         o = out.display()
     );
     std::fs::write(
@@ -303,9 +304,8 @@ fn head_at_start(w: &W, out: &std::path::Path, t: TaskId) -> String {
 /// File urgent work, which a build red does not hold back, and let the scheduler claim.
 fn urgent(w: &W) -> TaskId {
     let project = w.d.project_id_by_name("scratch").unwrap();
-    let filed = w
-        .d
-        .emit(EventKind::TaskFiled {
+    let filed =
+        w.d.emit(EventKind::TaskFiled {
             project,
             title: "new work".into(),
             body: "Please do: new work".into(),

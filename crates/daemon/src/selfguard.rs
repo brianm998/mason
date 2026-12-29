@@ -473,6 +473,56 @@ pub fn set_protected_approval(
     })
 }
 
+/// Does `t`'s test step wait for the owner's approval of its workflow edit (#4255)? The wait is
+/// [`APPROVAL_WAIT`](mason_core::APPROVAL_WAIT), as an approval step's is.
+pub(crate) fn waits_on_workflows(d: &Daemon, t: &mason_core::Task) -> bool {
+    t.activity
+        == mason_core::Activity::Waiting(mason_core::WaitReason::On(
+            mason_core::APPROVAL_WAIT.into(),
+        ))
+        && d.pinned_def(&t.def).is_some_and(|def| {
+            def.step(&t.step)
+                .is_some_and(|s| s.kind == mason_definition::StepType::Test)
+        })
+}
+
+/// The one text of that wait's card and alert: the workflow files and the command.
+pub(crate) fn workflow_wait_lines(d: &Daemon, t: &mason_core::Task) -> Vec<String> {
+    let mut lines: Vec<String> = d
+        .project(t.project)
+        .and_then(|p| crate::suites::worktree_paths(&p.worktree(&d.cfg, t.id.0), &p.base_ref()))
+        .unwrap_or_default()
+        .into_iter()
+        .filter(|f| f.starts_with(".github/workflows/"))
+        .collect();
+    lines.push(format!(
+        "Approve them as committed with `mason task approve-protected {}`",
+        t.id.0
+    ));
+    lines
+}
+
+/// The owner answers that card with Approve: the committed workflow files are approved, and
+/// nothing else is (no protected files). `false`: the task has no such wait.
+pub fn approve_workflows(d: &Arc<Daemon>, task: TaskId, who: &str) -> Result<bool, (u16, String)> {
+    let w = d.world().map_err(|e| (500, e.to_string()))?;
+    let Some(t) = w.tasks.get(&task).filter(|t| waits_on_workflows(d, t)) else {
+        return Ok(false);
+    };
+    if !crate::attention::is_owner(d, who) {
+        return Err(refuse_not_owner(d, who));
+    }
+    let p = d
+        .project(t.project)
+        .ok_or((404, "the task's project is gone".to_string()))?;
+    let branch = p.branch(task.0);
+    crate::submit::record_workflow_approval(d, task.0, &p.path, &p.base_ref(), Some(&branch), who)
+        .map_err(|e| (500, e))?;
+    crate::attention::intervene(d, "protected_approval", Some(task), who, "workflows", "");
+    d.poke();
+    Ok(true)
+}
+
 /// The most hours a standing approval can be given for; longer means `None` (until turned off).
 pub const STANDING_MAX_HOURS: u64 = 168;
 

@@ -23,6 +23,10 @@ pub(super) fn rerun_or_back(
     passed: &mut Vec<String>,
 ) -> Rerun {
     let why = match rerun_failing(who, suite, cwd, failures, attempt, dev, passed) {
+        // It would pass its memory limit there too.
+        Rerun::Infra(why) if mason_step_host::memory::is_limit_stop(&why) => {
+            return Rerun::Infra(why)
+        }
         Rerun::Infra(why) => why,
         other => return other,
     };

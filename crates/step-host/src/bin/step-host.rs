@@ -1,6 +1,6 @@
 // SPDX-License-Identifier: GPL-3.0-or-later
 
-//! `step-host --dir DIR --id ID [--linger-ms N] [--hb-ms N] [--cwd D] [--stdin FILE] [--clear-env] [--env K=V]... [--env-pass NAME]... -- CMD ARGS...`
+//! `step-host --dir DIR --id ID [--linger-ms N] [--hb-ms N] [--cwd D] [--stdin FILE] [--clear-env] [--memory-limit-mb N] [--agent] [--env K=V]... [--env-pass NAME]... -- CMD ARGS...`
 
 use mason_step_host::host::{run, HostConfig};
 use std::time::Duration;
@@ -17,6 +17,8 @@ fn main() {
         stdin: None,
         linger: Duration::from_secs(600),
         heartbeat: Duration::from_secs(1),
+        memory_limit_mb: 0,
+        agent: false,
     };
     let mut i = 0;
     while i < args.len() {
@@ -30,6 +32,10 @@ fn main() {
             "--cwd" => cfg.cwd = Some(next(&mut i).into()),
             "--stdin" => cfg.stdin = Some(next(&mut i).into()),
             "--clear-env" => cfg.clear_env = true,
+            "--agent" => cfg.agent = true,
+            "--memory-limit-mb" => {
+                cfg.memory_limit_mb = next(&mut i).parse().unwrap_or_else(|_| usage())
+            }
             "--linger-ms" => {
                 cfg.linger = Duration::from_millis(next(&mut i).parse().unwrap_or_else(|_| usage()))
             }
@@ -65,6 +71,6 @@ fn main() {
 }
 
 fn usage() -> ! {
-    eprintln!("usage: step-host --dir DIR --id ID [--linger-ms N] [--hb-ms N] [--cwd D] [--stdin FILE] [--clear-env] [--env K=V]... [--env-pass NAME]... -- CMD ARGS...");
+    eprintln!("usage: step-host --dir DIR --id ID [--linger-ms N] [--hb-ms N] [--cwd D] [--stdin FILE] [--clear-env] [--memory-limit-mb N] [--agent] [--env K=V]... [--env-pass NAME]... -- CMD ARGS...");
     std::process::exit(2);
 }

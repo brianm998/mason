@@ -11,6 +11,7 @@ use crate::support::orphans::{
     sweep_leftovers, sweep_these, sweep_wanted,
 };
 use crate::support::{file_task, happy_script, wait_for, GroupChild, Scratch};
+use nix::fcntl::{Flock, FlockArg};
 use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
 use std::time::{Duration, Instant};
@@ -383,54 +384,56 @@ fn etime_parses_every_ps_shape() {
 /// scratch root, and used to run (spawning a `sleep` every 50 ms) for ever. A sweep stops it.
 #[test]
 fn an_orphaned_gate_loop_is_swept_and_a_live_one_is_not() {
+    // The sweep at zero age stops every orphaned loop of this user, so a second run of this
+    // test (another worktree's) would stop this one's young orphan: one run at a time.
+    let lock = std::fs::File::options()
+        .create(true)
+        .truncate(false)
+        .write(true)
+        .open("/tmp/.mason-test-orphan-loop.lock")
+        .unwrap();
+    let _one_run = Flock::lock(lock, FlockArg::LockExclusive).unwrap();
     let dir = fresh_root();
-    let marker = dir.join("go");
     let looper = format!(
         "while [ ! -f {} ]; do sleep 0.05; done; test -f hello.txt",
-        marker.display()
+        dir.join("go").display()
     );
-    let probe = |needle: &str| -> Vec<(i32, i32)> {
-        let out = Command::new("/bin/ps")
-            .args(["-axo", "pid=,ppid=,command="])
-            .output()
-            .unwrap();
-        String::from_utf8_lossy(&out.stdout)
-            .lines()
-            .filter(|l| l.contains(needle) && l.contains("sleep 0.05") && !l.contains("ps -axo"))
-            .filter_map(|l| {
-                let mut it = l.split_whitespace();
-                Some((it.next()?.parse().ok()?, it.next()?.parse().ok()?))
-            })
-            .collect()
-    };
-    let needle = marker.display().to_string();
-    // Orphaned: the middle shell exits at once, leaving the loop to launchd.
-    Command::new("/bin/sh")
-        .args(["-c", &format!("/bin/sh -c '{looper}' >/dev/null 2>&1 &")])
+    // Orphaned: the middle shell writes the loop's pid and exits, leaving it to launchd.
+    let pidfile = dir.join("orphan.pid");
+    let status = Command::new("/bin/sh")
+        .args([
+            "-c",
+            &format!(
+                "/bin/sh -c '{looper}' >/dev/null 2>&1 & echo $! > {}",
+                pidfile.display()
+            ),
+        ])
         .status()
         .unwrap();
+    assert!(status.success());
+    let orphan: i32 = std::fs::read_to_string(&pidfile)
+        .unwrap()
+        .trim()
+        .parse()
+        .unwrap();
     wait_until("the orphaned loop to be re-parented", || {
-        probe(&needle).iter().any(|(_, ppid)| *ppid == 1)
+        running_parent(orphan) == Some(1)
     });
     // A live one, whose parent is this test: never touched, however old the bar.
     let mut live = Command::new("/bin/sh")
         .args(["-c", &looper])
         .spawn()
         .unwrap();
-    wait_until("the live loop to start", || {
-        probe(&needle)
-            .iter()
-            .any(|(pid, _)| *pid as u32 == live.id())
-    });
     // Younger than the bar: left alone.
     sweep_leftovers(Duration::from_secs(3600));
-    assert!(
-        probe(&needle).iter().any(|(_, ppid)| *ppid == 1),
+    assert_eq!(
+        running_parent(orphan),
+        Some(1),
         "a young orphan was stopped"
     );
     sweep_leftovers(Duration::ZERO);
     wait_until("the orphan to be gone", || {
-        !probe(&needle).iter().any(|(_, ppid)| *ppid == 1)
+        nix::sys::signal::kill(nix::unistd::Pid::from_raw(orphan), None).is_err()
     });
     assert!(
         live.try_wait().unwrap().is_none(),
@@ -439,4 +442,19 @@ fn an_orphaned_gate_loop_is_swept_and_a_live_one_is_not() {
     live.kill().unwrap();
     live.wait().unwrap();
     let _ = std::fs::remove_dir_all(&dir);
+}
+
+/// The parent of `pid`, or `None` if it has ended (a zombie included).
+fn running_parent(pid: i32) -> Option<i32> {
+    let out = Command::new("/bin/ps")
+        .args(["-o", "stat=,ppid=", "-p", &pid.to_string()])
+        .output()
+        .unwrap();
+    let text = String::from_utf8_lossy(&out.stdout);
+    let mut words = text.split_whitespace();
+    let stat = words.next()?;
+    if stat.starts_with('Z') {
+        return None;
+    }
+    words.next()?.parse().ok()
 }

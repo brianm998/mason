@@ -5205,27 +5205,46 @@ impl Store {
         reason: &str,
         fix: Option<u64>,
     ) -> Result<(), StoreError> {
-        self.put_postland_hold_red(project, reason, fix, &[])
+        self.put_postland_hold_red(project, reason, fix, &[], 0)
     }
 
     /// [`Store::put_postland_hold`] with what was red (#3977): `(suite, test)`, the test empty
-    /// for a suite that did not build.
+    /// for a suite that did not build. `since` is when the hold began, in ms (#4344); 0: not
+    /// known, for [`Store::stamp_postland_hold`] to set.
     pub fn put_postland_hold_red(
         &self,
         project: &str,
         reason: &str,
         fix: Option<u64>,
         red: &[(String, String)],
+        since: u64,
     ) -> Result<(), StoreError> {
         let (p, r) = (project.to_string(), reason.to_string());
         let red: String = red.iter().map(|(s, t)| format!("{s}\t{t}\n")).collect();
         self.write(move |c| {
             c.execute(
-                "INSERT OR REPLACE INTO postland_holds(project, reason, fix, red) \
-                 VALUES (?1,?2,?3,?4)",
-                params![p, r, fix.map(|f| f as i64), red],
+                "INSERT OR REPLACE INTO postland_holds(project, reason, fix, red, since) \
+                 VALUES (?1,?2,?3,?4,?5)",
+                params![p, r, fix.map(|f| f as i64), red, since as i64],
             )
             .map(|_| ())
+        })
+    }
+
+    /// When the project's kept post-land hold began, giving one that does not say `now` (#4344).
+    pub fn stamp_postland_hold(&self, project: &str, now: u64) -> Result<u64, StoreError> {
+        let p = project.to_string();
+        self.write(move |c| {
+            c.execute(
+                "UPDATE postland_holds SET since = ?2 WHERE project = ?1 AND since = 0",
+                params![p, now as i64],
+            )?;
+            c.query_row(
+                "SELECT since FROM postland_holds WHERE project = ?1",
+                params![p],
+                |r| r.get::<_, i64>(0),
+            )
+            .map(|s| s as u64)
         })
     }
 
