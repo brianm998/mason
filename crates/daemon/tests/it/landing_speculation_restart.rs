@@ -7,14 +7,19 @@
 //! restart and attaches to its running suites. Suite runs are counted; nothing is timed.
 
 use crate::support;
+#[cfg(unix)]
 use mason_core::TaskId;
 use mason_daemon::views::Ctx;
 use mason_daemon::Daemon;
+#[cfg(unix)]
 use std::path::PathBuf;
 use std::sync::Arc;
+#[cfg(unix)]
 use std::time::Duration;
 use support::lw::*;
+#[cfg(unix)]
 use support::orphans::blocking_loop;
+#[cfg(unix)]
 use support::*;
 
 const TOML: &str = "window = \"1s\"\nmax_size = 4\nspeculate = 4\n[[tier]]\nname = \"batch\"\nsuites = [\"integration\"]\n";
@@ -57,8 +62,10 @@ fn the_window_after_reds_survives_a_restart() {
     assert!(line.contains("stacking window 1 of 4"), "{line}");
 }
 
+#[cfg(unix)]
 const STACKED: &str = "window = \"0s\"\nmax_size = 1\nspeculate = 2\n[[tier]]\nname = \"batch\"\nsuites = [\"integration\"]\n";
 
+#[cfg(unix)]
 /// Two batches, the second stacked on the first, both inside a suite run that blocks until
 /// `release` exists. Every start of the suite writes a line to `runs`.
 pub(crate) struct Stacked {
@@ -69,10 +76,12 @@ pub(crate) struct Stacked {
     pub batches: [u64; 2],
 }
 
+#[cfg(unix)]
 pub(crate) fn run_count(runs: &std::path::Path) -> usize {
     std::fs::read_to_string(runs).map_or(0, |t| t.lines().count())
 }
 
+#[cfg(unix)]
 pub(crate) fn stacked() -> Stacked {
     let w = world(STACKED, &[]);
     let release = w.s.root.path().join("release");
@@ -105,6 +114,7 @@ pub(crate) fn stacked() -> Stacked {
     }
 }
 
+#[cfg(unix)]
 /// Stop the daemon as a takeover does: its step hosts run on.
 pub(crate) fn stop(d: Arc<Daemon>) {
     d.shut_down();
@@ -115,6 +125,7 @@ pub(crate) fn stop(d: Arc<Daemon>) {
     drop(d);
 }
 
+#[cfg(unix)]
 pub(crate) fn restart(s: &Scratch) -> Arc<Daemon> {
     s.start_with(|c| {
         c.env_retry = Duration::from_millis(200);
@@ -122,6 +133,7 @@ pub(crate) fn restart(s: &Scratch) -> Arc<Daemon> {
     })
 }
 
+#[cfg(unix)]
 /// The restarted daemon has taken the batch up again: the step the old one left open ended as
 /// interrupted (the batch's note is rewritten as it goes, so it is not what to wait on).
 pub(crate) fn reopened(d: &Arc<Daemon>, batch: u64) -> bool {
@@ -129,10 +141,12 @@ pub(crate) fn reopened(d: &Arc<Daemon>, batch: u64) -> bool {
     steps.iter().any(|s| s.outcome == "interrupted")
 }
 
+#[cfg(unix)]
 fn note(d: &Arc<Daemon>, batch: u64) -> String {
     d.store.batch(batch).unwrap().unwrap().note
 }
 
+#[cfg(unix)]
 /// Restart with both suites running, after `tamper`, and let both land: the suite's starts and
 /// the second batch's note.
 fn restarted(tamper: impl FnOnce(&Stacked)) -> (usize, String) {
@@ -156,6 +170,7 @@ fn restarted(tamper: impl FnOnce(&Stacked)) -> (usize, String) {
     (run_count(&runs), note(&w.d, batches[1]))
 }
 
+#[cfg(unix)]
 #[test]
 fn a_stacked_batch_whose_parent_is_still_there_reopens_in_place_and_keeps_its_run() {
     let (runs, note) = restarted(|_| {});
@@ -163,6 +178,7 @@ fn a_stacked_batch_whose_parent_is_still_there_reopens_in_place_and_keeps_its_ru
     assert!(!note.contains("assembled again"), "{note}");
 }
 
+#[cfg(unix)]
 #[test]
 fn a_stacked_batch_whose_parent_is_another_commit_is_assembled_again() {
     let (runs, note) = restarted(|st| {

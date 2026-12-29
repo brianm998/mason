@@ -7,8 +7,10 @@
 //! #4461: the same for a landing batch, on real daemons: a run of the same tree is attached to,
 //! and one the restart stopped is followed by a run of only what had not finished.
 
+#[cfg(unix)]
 use crate::landing_speculation_restart::{reopened, restart, run_count, stop};
 use crate::support::lw;
+#[cfg(unix)]
 use crate::support::*;
 use mason_daemon::suites::{self, restart_decision, RestartRun};
 
