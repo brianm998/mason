@@ -69,6 +69,7 @@ pub struct Inputs {
     /// What GitHub's run says: `3 of 7 shards done`.
     pub activity: String,
     pub suites: Vec<AgentSuite>,
+    pub suite_units: std::collections::HashMap<String, String>,
     /// When anything last came from the check (output, a count, a poll); 0 none.
     pub last_output_ms: u64,
 }
@@ -135,17 +136,19 @@ fn held_text(q: &Queue) -> String {
     parts.join("; ")
 }
 
-fn suites_text(suites: &[AgentSuite], scope: &str) -> String {
+fn suites_text(i: &Inputs, scope: &str) -> String {
+    let suites = &i.suites;
     if suites.is_empty() {
         return scope.to_string();
     }
     suites
         .iter()
         .map(|s| {
+            let unit = i.suite_units.get(&s.name).map_or("tests", String::as_str);
             let counts = match (s.done, s.total) {
                 (0, _) => String::new(),
-                (d, 0) => format!(" {d} tests"),
-                (d, t) => format!(" {d}/{t} tests"),
+                (d, 0) => format!(" {d} {unit}"),
+                (d, t) => format!(" {d}/{t} {unit}"),
             };
             format!("{} {}{counts}", s.name, s.state)
         })
@@ -222,7 +225,7 @@ pub fn assemble(i: &Inputs, node_name: &dyn Fn(&str) -> String) -> Option<Wait> 
         let waited = c.waited_ms + i.now_ms.saturating_sub(since);
         let summary = format!(
             "{head} ({}) nothing is running this step: no live run, no waiting request, no node job, {}",
-            suites_text(&i.suites, &scope),
+            suites_text(i, &scope),
             dur(waited)
         );
         return Some(Wait {
@@ -254,7 +257,7 @@ pub fn assemble(i: &Inputs, node_name: &dyn Fn(&str) -> String) -> Option<Wait> 
         };
         let mut summary = format!(
             "{head} ({}) queued for {name}{}, {}",
-            suites_text(&i.suites, &scope),
+            suites_text(i, &scope),
             place_text(&q),
             dur(waited)
         );
@@ -313,10 +316,7 @@ pub fn assemble(i: &Inputs, node_name: &dyn Fn(&str) -> String) -> Option<Wait> 
         QUIET_FALLBACK_MS
     };
     let quiet_long = quiet_ms > limit;
-    let mut summary = format!(
-        "{head} ({}) running {words}",
-        suites_text(&i.suites, &scope)
-    );
+    let mut summary = format!("{head} ({}) running {words}", suites_text(i, &scope));
     if !i.activity.is_empty() {
         summary += &format!(": {}", i.activity);
     }
