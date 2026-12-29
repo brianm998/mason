@@ -98,7 +98,7 @@ private fun TimelineBody(model: MonitorModel, onOpen: (Page) -> Unit, now: Long,
     val layout = remember(v, model.timelineHidden, from, now) {
         v?.let { TimelineGeometry.layout(it, model.timelineVisible, from, now, TimelineRules.tzOffsetMs(now)) }
     }
-    if (v == null) { PhoneViewLoading(model, AwaitedView.Timeline, modifier = Modifier); return }
+    if (v == null) { Text("Loading…", Modifier.testTag("timeline:loading")); return }
     if (layout == null || layout.isEmpty) {
         Text(TimelineRules.emptyText(span), Modifier.testTag("timeline:empty"), color = MaterialTheme.colorScheme.onSurfaceVariant)
         return

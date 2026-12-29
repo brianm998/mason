@@ -12,8 +12,7 @@ mod daemon_build;
 
 #[test]
 fn masond_version_has_the_agreed_shape() {
-    let env_root = crate::support::clean::root();
-    let o = crate::support::clean::command(env_root.path(), env!("CARGO_BIN_EXE_masond"))
+    let o = std::process::Command::new(env!("CARGO_BIN_EXE_masond"))
         .arg("--version")
         .output()
         .unwrap();

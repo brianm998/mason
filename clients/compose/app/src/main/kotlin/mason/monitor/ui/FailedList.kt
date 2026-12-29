@@ -40,8 +40,7 @@ fun FailedList(model: MonitorModel) {
         model.sectionCountText("failed")?.let {
             androidx.compose.material3.Text(it, style = theme.body(color = theme.muted), modifier = Modifier.testTag("section-count:failed"))
         }
-        if (model.home == null) ViewLoading(model, mason.monitor.AwaitedView.Home, SectionPages.title("failed"))
-        else if (items.isEmpty()) androidx.compose.material3.Text("Nothing here.", style = theme.body(color = theme.muted))
+        if (items.isEmpty()) androidx.compose.material3.Text("Nothing here.", style = theme.body(color = theme.muted))
         Column(verticalArrangement = Arrangement.spacedBy(theme.spacingLarge)) { FailedQuestions(model, items) }
     }
 }
