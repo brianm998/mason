@@ -160,6 +160,9 @@ struct Entry {
     quiet_s: Option<u64>,
     /// The last poll's error and when it failed; cleared when a poll succeeds.
     poll_error: Option<(String, u64)>,
+    /// Why the watch of this run ended while it stayed open, and when; cleared when a poll
+    /// succeeds or another attempt is watched.
+    gave_up: Option<(String, u64)>,
 }
 
 static REG: Mutex<Vec<Entry>> = Mutex::new(Vec::new());
@@ -289,6 +292,56 @@ pub fn polled(record: &Path, picked_ms: Option<u64>, now: u64) {
         e.picked_ms = picked_ms;
         e.polled_ms = Some(now);
         e.poll_error = None;
+        e.gave_up = None;
+    }
+}
+
+/// The run `id`, recorded at `record`, is about to be watched. A retry (`-r1`), a shard rerun
+/// (`-s1`) and a later wave (`-w2`) have their own id and record, so the open entry of the run
+/// they stand in for moves to that record; without this its polls reach no entry and a live run
+/// looks stale (decision 4320).
+pub fn follow(record: &Path, id: &str, now: u64) {
+    let mut r = reg();
+    if let Some(e) = r.iter_mut().find(|e| e.record.as_deref() == Some(record)) {
+        e.gave_up = None;
+        return;
+    }
+    let attempt_of = |e: &Entry| {
+        e.finished_ms.is_none()
+            && e.record.as_deref().and_then(Path::parent) == record.parent()
+            && id
+                .strip_prefix(e.id.as_str())
+                .is_some_and(is_attempt_suffix)
+    };
+    if let Some(e) = r.iter_mut().find(|e| attempt_of(e)) {
+        e.record = Some(record.to_path_buf());
+        e.jobs.clear();
+        e.picked_ms = None;
+        e.polled_ms = Some(now);
+        e.updated_ms = now;
+        e.poll_error = None;
+        e.gave_up = None;
+    }
+}
+
+/// One or more of `-r<n>`, `-s<n>` and `-w<n>`.
+fn is_attempt_suffix(s: &str) -> bool {
+    s.strip_prefix('-').is_some_and(|s| {
+        s.split('-').all(|p| {
+            p.strip_prefix(['r', 's', 'w'])
+                .is_some_and(|n| !n.is_empty() && n.bytes().all(|b| b.is_ascii_digit()))
+        })
+    })
+}
+
+/// The watch of the run at `record` ended at `now` because of `why`. The first reason stands.
+pub fn gave_up(record: &Path, why: &str, now: u64) {
+    for e in reg()
+        .iter_mut()
+        .filter(|e| e.record.as_deref() == Some(record))
+    {
+        e.gave_up
+            .get_or_insert_with(|| (why.chars().take(200).collect(), now));
     }
 }
 
@@ -444,8 +497,10 @@ pub fn running_of(scope: &Path, task: u64, now: u64, stale_ms: u64) -> Option<St
 }
 
 /// A GitHub run is not live once its last successful poll is this old: above the poll backoff cap
-/// (10 min), so a run polled on schedule never reaches it (decision 3109).
+/// ([`crate::remote::RUN_POLL_MAX_BACKOFF_S`]), so a run polled on schedule never reaches it
+/// (decisions 3109 and 4320).
 pub const POLL_STALE_MS: u64 = 15 * 60 * 1000;
+const _: () = assert!(crate::remote::RUN_POLL_MAX_BACKOFF_S * 1000 < POLL_STALE_MS);
 
 /// Was this GitHub run polled, but not for [`POLL_STALE_MS`]? Node runs never are.
 fn poll_is_stale(e: &Entry, now: u64) -> bool {
@@ -559,8 +614,14 @@ pub fn open_of(scope: &Path, task: u64, now: u64) -> Vec<String> {
                     now.saturating_sub(*at) / 60_000
                 )
             });
+            let gave_up = e.gave_up.as_ref().map_or(String::new(), |(why, at)| {
+                format!(
+                    ", poll gave up {} min ago: {why}",
+                    now.saturating_sub(*at) / 60_000
+                )
+            });
             format!(
-                "{} on {on}, waiting {}, {poll}{failed}{quiet}",
+                "{} on {on}, waiting {}, {poll}{failed}{gave_up}{quiet}",
                 e.kind, e.waiting
             )
         })
@@ -891,6 +952,37 @@ mod tests {
         assert!(lines[0].contains("last poll failed 3 min ago: HTTP 502"));
         polled(&record, Some(PICKED), t0 + 9 * MIN);
         assert!(!open_of(&scope, 7, t0 + 9 * MIN)[0].contains("failed"));
+    }
+
+    #[test]
+    fn gave_up_keeps_the_first_reason_and_open_of_names_it() {
+        let (scope, record) = run("gave_up");
+        let t0 = 1_000 * MIN;
+        polled(&record, Some(PICKED), t0);
+        gave_up(&record, "GitHub did not answer", t0 + MIN);
+        gave_up(&record, "later", t0 + 2 * MIN);
+        let line = open_of(&scope, 7, t0 + 4 * MIN).remove(0);
+        assert!(line.contains("poll gave up 3 min ago: GitHub did not answer"));
+        assert_eq!(of_task(&scope, 7).len(), 1);
+        polled(&record, Some(PICKED), t0 + 5 * MIN);
+        assert!(!open_of(&scope, 7, t0 + 5 * MIN)[0].contains("gave up"));
+    }
+
+    #[test]
+    fn a_retrys_polls_keep_the_first_runs_entry_live() {
+        let (scope, record) = run("retry_follows");
+        let t0 = 1_000 * MIN;
+        polled(&record, Some(PICKED), t0);
+        gave_up(&record, "the run was cut", t0);
+        // Another task's id that only shares the prefix is not an attempt of this run.
+        let other = record.with_file_name("t7r1-u2.remote");
+        follow(&other, "t7r1-u2", t0);
+        let retry = record.with_file_name("t7r1-u-r1-s1.remote");
+        follow(&retry, "t7r1-u-r1-s1", t0 + 20 * MIN);
+        assert!(!open_of(&scope, 7, t0 + 20 * MIN)[0].contains("gave up"));
+        polled(&retry, None, t0 + 40 * MIN);
+        assert!(polled_stale_of(&scope, 7, t0 + 40 * MIN).is_empty());
+        assert_eq!(of_task(&scope, 7).len(), 1);
     }
 
     #[test]
