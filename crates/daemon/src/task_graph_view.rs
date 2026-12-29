@@ -126,7 +126,9 @@ pub fn task_graph(ctx: &Ctx, project: &str) -> TaskGraphView {
                     None => f,
                 }
             } else if attention {
-                if t.state == State::NeedsAttention {
+                if let Some((_, w)) = crate::deferred::card_wait(ctx.d, t) {
+                    w
+                } else if t.state == State::NeedsAttention {
                     one_line(t.failure.as_deref().unwrap_or("needs your attention"))
                 } else if ctx.waits_on_owner_action(t) {
                     "waits for steps only you can do".to_string()

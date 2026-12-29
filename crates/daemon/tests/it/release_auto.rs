@@ -12,6 +12,7 @@ use mason_adapters::github::WorkflowRun;
 use mason_core::*;
 use mason_daemon::config::ProjectCfg;
 use mason_daemon::release_schedule;
+use mason_daemon::releases::ci_read::CiReading;
 use mason_daemon::releases::commands::Kit;
 use mason_daemon::releases::githost::Judge;
 use mason_daemon::schedule::{self, Spec};
@@ -21,9 +22,9 @@ use mason_store::ScheduleRow;
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
-const MIN: u64 = 60_000;
-const HOUR: u64 = 60 * MIN;
-const DAY: u64 = 24 * HOUR;
+pub(crate) const MIN: u64 = 60_000;
+pub(crate) const HOUR: u64 = 60 * MIN;
+pub(crate) const DAY: u64 = 24 * HOUR;
 
 const TRAIN: &str = r#"# SPDX-License-Identifier: GPL-3.0-or-later
 schema = 1
@@ -45,7 +46,7 @@ files = [{ path = "BUILD", pattern = '^(\d+)$' }]
 workflows = [{ file = ".github/workflows/release.yml", required = true }]
 "#;
 
-const SCHEDULES: &str = r#"
+pub(crate) const SCHEDULES: &str = r#"
 [schedule.night]
 kind = "release"
 at = "02:30"
@@ -59,9 +60,14 @@ min_gap = "1h"
 
 /// CI is green on every commit but those listed.
 #[derive(Default)]
-struct Green {
-    not: Mutex<Vec<(String, Ci)>>,
-    base_red: Mutex<bool>,
+pub(crate) struct Green {
+    pub(crate) not: Mutex<Vec<(String, Ci)>>,
+    pub(crate) base_red: Mutex<bool>,
+    /// CI is still running on every commit.
+    pub(crate) pending: Mutex<bool>,
+    /// CI is still running on these commits.
+    pub(crate) running: Mutex<Vec<String>>,
+    pub(crate) listings: Mutex<Vec<Vec<String>>>,
 }
 
 impl Judge for Green {
@@ -75,17 +81,30 @@ impl Judge for Green {
             .find(|(s, _)| s == sha)
             .map_or(Ci::Green, |(_, c)| c.clone()))
     }
+    fn ci_reading(&self, sha: &str) -> Result<CiReading, String> {
+        if *self.pending.lock().unwrap() || self.running.lock().unwrap().iter().any(|s| s == sha) {
+            let mut r = CiReading::plain(Ci::Unknown).with_why("still running (CI)");
+            r.pending = true;
+            return Ok(r);
+        }
+        self.ci(sha).map(CiReading::plain)
+    }
+    fn branch_ci(&self, branch: &str, shas: &[String]) -> Result<Vec<CiReading>, String> {
+        assert_eq!(branch, "main");
+        self.listings.lock().unwrap().push(shas.to_vec());
+        shas.iter().map(|s| self.ci_reading(s)).collect()
+    }
     fn secret_missing(&self, _t: &Train) -> Result<Option<String>, String> {
         Ok(None)
     }
 }
 
-struct T {
-    w: W,
-    fake: Arc<FakeRelease>,
-    judge: Arc<Green>,
+pub(crate) struct T {
+    pub(crate) w: W,
+    pub(crate) fake: Arc<FakeRelease>,
+    pub(crate) judge: Arc<Green>,
     /// The simulated midnight (UTC) the test's days start from.
-    t0: u64,
+    pub(crate) t0: u64,
 }
 
 fn rig() -> T {
@@ -93,11 +112,21 @@ fn rig() -> T {
 }
 
 fn rig_of(schedules: &'static str, names: &[&str]) -> T {
+    rig_with(schedules, names, &|_| {})
+}
+
+/// As `rig_of`, with more of the daemon's configuration.
+pub(crate) fn rig_with(
+    schedules: &str,
+    names: &[&str],
+    cfg: &dyn Fn(&mut mason_daemon::config::DaemonConfig),
+) -> T {
     let w = world_cfg(
         "mode = \"direct\"\nwindow = \"30s\"\n",
         &|_| schedules.to_string(),
         &|c| {
             c.owner_names = vec!["brian".into()];
+            cfg(c);
         },
     );
     w.s.push_files(
@@ -141,7 +170,7 @@ fn rig_of(schedules: &'static str, names: &[&str]) -> T {
 /// What a landing does right after its push (#2587): the local base follows the remote's, by
 /// fast-forward. The test's pushes stand in for landings, and the schedule reads the train from
 /// the local base before any build runs; the runner's own sync is covered by the gate.
-fn sync(w: &W) {
+pub(crate) fn sync(w: &W) {
     mason_landing::promote::sync_after_promote(&w.s.repo, Some("origin"), "main");
 }
 
@@ -158,7 +187,7 @@ impl T {
     }
 
     /// One tick of the schedule at `now`: ask, and run it when it is due, as the tick does.
-    fn tick(&self, name: &str, now: u64) -> Option<String> {
+    pub(crate) fn tick(&self, name: &str, now: u64) -> Option<String> {
         let (pc, spec) = self.spec(name);
         let row = self.w.d.store.schedule(&format!("scratch/{name}")).unwrap();
         let row = row.unwrap();
@@ -166,7 +195,7 @@ impl T {
         Some(schedule::run_at(&self.w.d, &pc, &spec, now))
     }
 
-    fn outlook(&self, name: &str) -> String {
+    pub(crate) fn outlook(&self, name: &str) -> String {
         let row = self.w.d.store.schedule(&format!("scratch/{name}")).unwrap();
         release_schedule::outlook_of(&self.w.d, &row.unwrap())
             .as_str()
@@ -174,7 +203,7 @@ impl T {
             .to_string()
     }
 
-    fn records(&self) -> Vec<BuildRecord> {
+    pub(crate) fn records(&self) -> Vec<BuildRecord> {
         let mut v: Vec<_> = self
             .w
             .d
@@ -188,7 +217,7 @@ impl T {
         v
     }
 
-    fn until(&self, build: u64, outcome: ReleaseOutcome) {
+    pub(crate) fn until(&self, build: u64, outcome: ReleaseOutcome) {
         wait_for(&format!("build {build} to be {outcome:?}"), 60, || {
             self.records()
                 .iter()
@@ -276,7 +305,7 @@ fn exit_a_failed_build_is_held_until_something_lands() {
     t.until(2, ReleaseOutcome::Ready);
 }
 
-const AFTER: &str = r#"
+pub(crate) const AFTER: &str = r#"
 [schedule.after]
 kind = "release"
 after_run = { workflow = "gherkin.yml", run_name = "Gherkin: full" }
@@ -287,7 +316,7 @@ const FULL: &str = "Gherkin: full";
 
 /// The runs of `gherkin.yml`, as GitHub would list them.
 #[derive(Default)]
-struct List(Mutex<Vec<WorkflowRun>>, Mutex<Option<String>>);
+pub(crate) struct List(Mutex<Vec<WorkflowRun>>, Mutex<Option<String>>);
 
 impl release_schedule::Runs for List {
     fn runs(&self, workflow: &str, branch: &str) -> Result<Vec<WorkflowRun>, String> {
@@ -317,7 +346,7 @@ impl List {
         });
     }
 
-    fn green(&self, sha: &str) {
+    pub(crate) fn green(&self, sha: &str) {
         self.add(sha, FULL, Some("success"));
     }
 }
@@ -330,11 +359,11 @@ fn after_rig() -> (T, Arc<List>) {
 }
 
 impl T {
-    fn origin(&self, args: &[&str]) -> String {
+    pub(crate) fn origin(&self, args: &[&str]) -> String {
         sh(&self.w.s.origin, args).trim().to_string()
     }
 
-    fn head(&self) -> String {
+    pub(crate) fn head(&self) -> String {
         self.origin(&["rev-parse", "main"])
     }
 }

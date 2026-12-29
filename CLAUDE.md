@@ -15,6 +15,10 @@ The running daemon updates itself from **GitHub** `develop`, not the local branc
 live only after it is pushed. `mason update --check` builds and self-tests only; `mason update`
 is what takes over.
 
+A session that has to push to `develop` uses `mason push` from its worktree, never `git push`: it
+lints, builds and tests the commit first (`docs/self-hosting.md`). `--override "REASON"` skips only
+the tests and is recorded.
+
 ## Config edits
 
 Apply an edit to a registration file (`~/.config/mason/projects/<P>.toml`) with
@@ -63,7 +67,7 @@ re-queues the in-flight test steps. Restart only for a change to `path`, `base`,
   landing send-back never turns on a `not run` line and you do not resubmit unchanged for one.
 - A `cargo-workspace` red whose only named failures are marked "not yours" (base reds with a fix task), and that GitHub cut at its 3600 s runner limit, is not yours: change no code for it; resubmit unchanged and name the fix tasks it waits on.
 - A red outside your diff — a test binary that panics in its support code before any test runs (a helper missing from the prebuilt pack), a red only on one node (green on GitHub or another host), or a round cut at its time limit — is not yours: change no code, resubmit unchanged, and name the cause and the run in the submission.
-- A red that also hangs or fails on develop and already has a fix task is not yours: make "Hold this task until #N lands, then resubmit unchanged" the recommended option of your card, naming #N, never a code change or a waiver.
+- A red that also hangs or fails on develop and already has a fix task is not yours: make "Hold this task until #N lands, then resubmit unchanged" the recommended option of your card, naming #N, and set `wait_for: [N]` on that option so MASON holds the task until #N lands; never a code change or a waiver.
 - `run_check` `build` and `unit` are cargo-only and select nothing for clients/swift or
   clients/compose: before `submit_change` on a client change, run `run_check` name `tests` with
   `changed: true` (it runs swift-clients/compose-clients on their node) and get it green.

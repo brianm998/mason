@@ -13,7 +13,7 @@
 
 use crate::daemon::Daemon;
 use crate::suites::LandingGroups;
-use mason_core::{Effect, EventKind, Priority, ProjectId, TaskId, TrustSource};
+use mason_core::{ProjectId, TaskId};
 use mason_definition::Definition;
 use mason_landing::config::LandingConfig;
 use mason_landing::git;
@@ -38,7 +38,7 @@ pub const DONE: &str = "untested check done";
 static QUEUE: Mutex<BTreeSet<(usize, String)>> = Mutex::new(BTreeSet::new());
 
 #[derive(Clone, Debug)]
-struct Item {
+pub(crate) struct Item {
     batch: u64,
     parent: String,
     tip: String,
@@ -47,6 +47,17 @@ struct Item {
 }
 
 impl Item {
+    /// The change of one task's entry check (#4454): what `tip` adds to `parent`.
+    pub(crate) fn entry(parent: &str, tip: &str, task: u64) -> Item {
+        Item {
+            batch: 0,
+            parent: parent.to_string(),
+            tip: tip.to_string(),
+            tasks: vec![task],
+            tries: 0,
+        }
+    }
+
     fn json(&self) -> Value {
         json!({"batch": self.batch, "parent": self.parent, "tip": self.tip,
                "tasks": self.tasks, "tries": self.tries})
@@ -272,7 +283,7 @@ fn put(def: &mut Definition, suite: mason_testing::Suite) {
 }
 
 /// The suites to run for `item` over the checkout `wt`, each narrowed to the change.
-fn targeted(
+pub(crate) fn targeted(
     d: &Daemon,
     pid: ProjectId,
     item: &Item,
@@ -287,7 +298,30 @@ fn targeted(
         .unwrap_or_default();
     let cur = d.current_def(pid);
     let mut skipped: Vec<String> = vec![];
-    for row in item.tasks.iter().flat_map(|t| owner_debts(d, *t)) {
+    // Entry checks select against the entire change, even for a single skipped suite.
+    if item.batch == 0 {
+        skipped.extend(tier.iter().cloned());
+        if paths.iter().any(|path| path.starts_with("clients/")) {
+            if let Some(clients) = cfg.tier("clients") {
+                skipped.extend(clients.suites.iter().cloned());
+            }
+        }
+        if let Some(step) = def
+            .steps
+            .iter()
+            .find(|s| s.kind == mason_definition::StepType::Test)
+        {
+            skipped.extend(step.suites.iter().cloned());
+        }
+        skipped.sort();
+        skipped.dedup();
+    }
+    for row in item
+        .tasks
+        .iter()
+        .filter(|_| item.batch != 0)
+        .flat_map(|t| owner_debts(d, *t))
+    {
         let mut names = crate::suites::debt_suite_names_in(&cur, &tier, &row.scope);
         names.extend(
             row.owed
@@ -386,7 +420,7 @@ fn targeted(
 }
 
 /// The suites of `run` that ran a test or script and saw it fail, with those names.
-fn failing(run: &crate::suites::OverRun) -> BTreeMap<String, Vec<String>> {
+pub(crate) fn failing(run: &crate::suites::OverRun) -> BTreeMap<String, Vec<String>> {
     run.failing
         .iter()
         .filter(|(s, _)| run.failed.contains(*s))
@@ -403,7 +437,10 @@ fn failing(run: &crate::suites::OverRun) -> BTreeMap<String, Vec<String>> {
 }
 
 /// `def` with each suite of `tests` cut down to running those tests alone.
-fn only(def: &Definition, tests: &BTreeMap<String, Vec<String>>) -> (Definition, Vec<String>) {
+pub(crate) fn only(
+    def: &Definition,
+    tests: &BTreeMap<String, Vec<String>>,
+) -> (Definition, Vec<String>) {
     let mut out = def.clone();
     let mut run = vec![];
     for (name, t) in tests {
@@ -423,7 +460,7 @@ fn only(def: &Definition, tests: &BTreeMap<String, Vec<String>>) -> (Definition,
 
 /// Whether `test`, as `suite` names it, is surely not in the tree of `parent`: an exit script
 /// with no file there, or a Rust test path whose `fn` is nowhere in it.
-fn absent_at(repo: &Path, parent: &str, exit: bool, test: &str) -> bool {
+pub(crate) fn absent_at(repo: &Path, parent: &str, exit: bool, test: &str) -> bool {
     if exit {
         let id = test.split_whitespace().next().unwrap_or(test);
         return git::run(
@@ -589,53 +626,34 @@ fn record(
     );
     let short = item.tip.get(..10).unwrap_or(&item.tip);
     let why = format!("`{test}` of `{suite}` fails after an untested landing");
-    let fix = {
-        let _g = crate::basecheck::FILING
-            .lock()
-            .unwrap_or_else(|e| e.into_inner());
-        match crate::basecheck::existing_fix_in(d, pid, project, test) {
-            Some(crate::basecheck::Fix::Task(n)) => {
-                crate::base_fix_once::add_evidence(
-                    d,
-                    n,
-                    &crate::base_fix_once::evidence(item.batch, &item.tip, &why),
-                );
-                Some(n)
-            }
-            _ => {
-                let tasks = hashes(&item.tasks);
-                let tail: String = notes.join("\n").chars().take(3000).collect();
-                let body = crate::basecheck::with_regression_note(format!(
-                    "`{test}` of `{suite}` fails on {project}'s base at {}: task {tasks} landed \
-                     in batch #{} without its tests (skipped by the owner). It fails there twice \
-                     and not on the parent tip {}. Batches excuse it from the known-red ledger \
-                     until this is fixed.\n\nOutput:\n```\n{tail}\n```\n\n{}\n",
-                    item.tip,
-                    item.batch,
-                    item.parent,
-                    crate::redfix::mark_line(&crate::redfix::signature(suite, &item.tip)),
-                ));
-                d.emit(EventKind::TaskFiled {
-                    project: pid,
-                    title: format!("{test} fails on {short}"),
-                    body,
-                    priority: Priority::Urgent,
-                    trust: TrustSource::Owner,
-                    explored: false,
-                    proposed: false,
-                    blockers: vec![],
-                    not_before: None,
-                })
-                .ok()
-                .and_then(|a| {
-                    a.effects.iter().find_map(|e| match e {
-                        Effect::TaskCreated { task } => Some(task.0),
-                        _ => None,
-                    })
-                })
-            }
-        }
+    let mut red = crate::incident::Red::new(pid, suite, &item.tip);
+    red.names = vec![test.to_string()];
+    red.error = &error;
+    let output = notes.join("\n");
+    red.output = &output;
+    red.evidence = crate::base_fix_once::evidence(item.batch, &item.tip, &why);
+    let known = || match crate::basecheck::existing_fix_in(d, pid, project, test) {
+        Some(crate::basecheck::Fix::Task(n)) => Some(n),
+        _ => None,
     };
+    let fix = crate::incident::report(d, &red, known, || {
+        let tasks = hashes(&item.tasks);
+        let tail: String = output.chars().take(3000).collect();
+        let body = crate::basecheck::with_regression_note(format!(
+            "`{test}` of `{suite}` fails on {project}'s base at {}: task {tasks} landed \
+             in batch #{} without its tests (skipped by the owner). It fails there twice \
+             and not on the parent tip {}. Batches excuse it from the known-red ledger \
+             until this is fixed.\n\nOutput:\n```\n{tail}\n```\n\n{}\n",
+            item.tip,
+            item.batch,
+            item.parent,
+            crate::redfix::mark_line(&crate::redfix::signature(suite, &item.tip)),
+        ));
+        Some(crate::incident::Filing::urgent(
+            format!("{test} fails on {short}"),
+            body,
+        ))
+    });
     if let Some(n) = fix {
         let _ = d.store.ledger_set_fix(suite, test, n);
     }

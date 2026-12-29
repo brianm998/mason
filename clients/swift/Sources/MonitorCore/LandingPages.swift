@@ -151,11 +151,183 @@ public enum LandingPages {
 
     // MARK: batch view
 
-    /// "Batch #7 landed" with the state in words.
+    /// "Batch #7 · mason · 5 tasks": the page's title.
     public static func headline(_ d: Mason_V1_BatchDetail) -> String {
         let b = d.batch
-        return "Batch #\(b.id) · \(LandingCardText.batchSizeText(b)) \(b.project): \(b.stateText.isEmpty ? b.phase : b.stateText)"
+        return ["Batch #\(b.id)", b.project, LandingCardText.batchSizeText(b, rows: d.members.count)]
+            .filter { !$0.isEmpty }.joined(separator: " · ")
     }
+
+    // MARK: batch page layout (#4281)
+
+    /// The page's sections, in the order they are read.
+    public enum BatchSection: Int, Equatable, Sendable, CaseIterable {
+        case header, steps, happening, tasks, redTests, repairs, stepTimes, suiteRuns, split, why, links
+    }
+
+    /// The sections that have something to say, in order.
+    public static func batchSections(_ d: Mason_V1_BatchDetail) -> [BatchSection] {
+        BatchSection.allCases.filter { s in
+            switch s {
+            case .header: return true
+            case .steps: return d.batch.running
+            case .happening: return d.batch.running && (!d.batch.suites.isEmpty || !happeningLines(d).isEmpty)
+            case .tasks: return !d.members.isEmpty || !d.batch.tasks.isEmpty
+            case .redTests: return !d.redTests.isEmpty
+            case .repairs: return d.hasFixLive || !d.fixResults.isEmpty || !d.rungs.isEmpty
+            case .stepTimes: return !d.steps.isEmpty
+            case .suiteRuns: return !d.suiteRuns.isEmpty
+            case .split: return !d.splits.isEmpty
+            case .why:
+                return !LandingCards.batchBadges(d.batch).isEmpty || !ConflictPlan.batchLines(d.batch).isEmpty
+                    || !d.resolverRuns.isEmpty
+            case .links:
+                return (d.batch.hasCi && !d.batch.ci.workflows.isEmpty) || !githubLinks(d).isEmpty
+                    || !noteText(d).isEmpty || !d.baseTip.isEmpty || !d.head.isEmpty
+            }
+        }
+    }
+
+    /// The narrowest page that puts two columns side by side.
+    public static let batchPageWideWidth = 800.0
+
+    /// Never on a phone.
+    public static func isWideBatchPage(width: Double, compact: Bool) -> Bool { !compact && width >= batchPageWideWidth }
+
+    /// The columns under the header and steps: what is going on (sections 3 to 5) and the record
+    /// (6 to 8). One column, `right` empty, when narrow or when either side has nothing.
+    public static func batchColumns(_ sections: [BatchSection], wide: Bool) -> (left: [BatchSection], right: [BatchSection]) {
+        let left = sections.filter { [.happening, .tasks, .redTests, .repairs].contains($0) }
+        let right = sections.filter { [.stepTimes, .suiteRuns, .split, .why, .links].contains($0) }
+        if wide && !left.isEmpty && !right.isEmpty { return (left, right) }
+        return (left + right, [])
+    }
+
+    public struct BatchHeader: Equatable, Sendable {
+        public let title: String
+        /// The daemon's card line; an older daemon's state in words.
+        public let text: String
+        /// 0...1; nil draws no bar.
+        public let progress: Double?
+        public let eta: String
+        /// "stuck: …" / "warn: …", empty when the batch is neither.
+        public let reason: String
+    }
+
+    public static func batchHeader(_ d: Mason_V1_BatchDetail) -> BatchHeader {
+        let b = d.batch
+        let older = b.cardText.isEmpty
+        let text = older ? (b.stateText.isEmpty ? b.phase : b.stateText) : b.cardText
+        let progress: Double? = !older && b.hasCardProgress && b.cardProgress.isFinite
+            ? min(1, max(0, b.cardProgress)) : nil
+        let warned = (b.severity == "stuck" || b.severity == "warn") && !b.severityReason.isEmpty
+        return BatchHeader(title: headline(d), text: text, progress: progress, eta: LandingCardText.etaText(b),
+                           reason: warned ? "\(b.severity): \(b.severityReason)" : "")
+    }
+
+    /// The lines of "Happening now" under the suites in flight: what it waits for, the round and
+    /// how long nothing has been reported.
+    public static func happeningLines(_ d: Mason_V1_BatchDetail) -> [String] {
+        let b = d.batch
+        var out: [String] = []
+        let w = waiting(d)
+        if !w.isEmpty { out.append(w) }
+        if b.verifyRound > 0 {
+            out.append(b.roundLimit > 0 ? "Round \(b.verifyRound) of at most \(b.roundLimit)" : "Round \(b.verifyRound)")
+        }
+        if b.lastProgressMs > 0 { out.append("Nothing reported for \(LandingCardText.duration(b.lastProgressMs))") }
+        return out
+    }
+
+    // MARK: batch page tasks
+
+    public struct BatchTaskGroup: Equatable {
+        /// "Landed", "Parked", "Sent back", "Still verifying (round 2)"; empty before a split.
+        public let label: String
+        /// "landed", "parked", "held", "verifying", "pushing" or empty.
+        public let kind: String
+        public let items: [Mason_V1_TaskLanding]
+    }
+
+    /// The batch's tasks as Landing page cards, grouped once the batch has split. `landing` are
+    /// the project's items in the landing view; a task that is not in this batch there (a finished
+    /// batch) gets an item of its number, title and standing.
+    public static func batchTasks(_ d: Mason_V1_BatchDetail, landing: [Mason_V1_TaskLanding]) -> [BatchTaskGroup] {
+        let b = d.batch
+        var all = b.tasks
+        if all.isEmpty { all = d.members.map(\.task) }
+        func item(_ task: UInt64) -> Mason_V1_TaskLanding {
+            let member = d.members.first { $0.task == task }
+            let standing = member?.standing ?? b.members.first { $0.task == task }?.standing ?? ""
+            if b.running, var i = landing.first(where: { $0.task == task && $0.batch == b.id && $0.status == "in_batch" }) {
+                if !standing.isEmpty { i.standing = standing }
+                return i
+            }
+            var i = Mason_V1_TaskLanding()
+            i.task = task; i.key = "#\(task)"; i.project = b.project; i.title = member?.title ?? ""
+            i.batch = b.id; i.standing = standing
+            i.status = b.running ? "in_batch" : "finished"
+            return i
+        }
+        let split = LandingCards.splitBranches(b)
+        if split.isEmpty { return all.isEmpty ? [] : [BatchTaskGroup(label: "", kind: "", items: all.map(item))] }
+        return split.map { br in
+            let over = !b.running && (br.kind == "verifying" || br.kind == "pushing")
+            return BatchTaskGroup(label: over ? "Not landed" : br.label, kind: br.kind, items: br.tasks.map(item))
+        }
+    }
+
+    // MARK: batch page repairs and conflicts
+
+    /// The repair running now: what, for how long, how many turns, and what it is doing.
+    public static func liveRepairLines(_ f: Mason_V1_FixLive) -> [String] {
+        let kind = f.kind.isEmpty ? "repair session" : f.kind
+        var head = "\(kind.prefix(1).uppercased())\(kind.dropFirst()) running for \(LandingCardText.duration(f.elapsedMs))"
+        if f.turns > 0 { head += ", \(f.turns) turn\(f.turns == 1 ? "" : "s")" }
+        return f.lastTool.isEmpty ? [head] : [head, "Now \(f.lastTool)"]
+    }
+
+    /// A finished repair: round, attempt and outcome, the files it changed, its summary.
+    public static func repairLines(_ r: Mason_V1_FixResult) -> [String] {
+        var out = ["Repair, round \(r.round), attempt \(r.attempt): \(r.outcome.isEmpty ? "no outcome" : r.outcome)"]
+        if !r.files.isEmpty { out.append("Files: \(r.files.joined(separator: ", "))") }
+        if !r.summary.isEmpty { out.append(r.summary) }
+        return out
+    }
+
+    /// "Round 1, bisect (#1 #2): red".
+    public static func rungText(_ r: Mason_V1_RungDetail) -> String {
+        let name: String
+        switch r.name {
+        case "rerun-failed": name = "rerun of the failed tests"
+        case "fix-base": name = "check of the base"
+        case "fix-forward": name = "repair"
+        default: name = r.name
+        }
+        let members = r.members.isEmpty ? "" : " (" + r.members.map { "#\($0)" }.joined(separator: " ") + ")"
+        let verdict = r.verdict.isEmpty ? "no verdict yet" : r.verdict == "warn" ? "warning" : r.verdict
+        return "Round \(r.round), \(name)\(members): \(verdict)"
+    }
+
+    /// "Conflict resolver on #12: resolved, a.rs, b.rs, 3 min".
+    public static func resolverText(_ r: Mason_V1_ResolverRunDetail) -> String {
+        var parts = [r.outcome.isEmpty ? "no outcome" : r.outcome]
+        parts += r.files
+        parts.append(LandingCardText.duration(r.ms))
+        return "Conflict resolver on #\(r.task): " + parts.joined(separator: ", ") + (r.parallel ? " (in parallel)" : "")
+    }
+
+    // MARK: batch page links
+
+    /// The live GitHub links the detail lists, else the batch line's; the pull request once.
+    public static func githubLinks(_ d: Mason_V1_BatchDetail) -> [GithubLink] {
+        var out = GithubLinks.all(Array(d.githubLinks))
+        if out.isEmpty { out = GithubLinks.batch(d.batch) }
+        if let p = GithubLinks.pullRequest(d.batch), !out.contains(where: { $0.url == p.url }) { out.append(p) }
+        return out
+    }
+
+    public static func noteText(_ d: Mason_V1_BatchDetail) -> String { d.note.isEmpty ? d.batch.note : d.note }
 
     /// What the batch waits for: "waiting for a runner for 4 min"; empty when it waits for nothing.
     public static func waiting(_ d: Mason_V1_BatchDetail) -> String {

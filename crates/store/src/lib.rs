@@ -462,6 +462,9 @@ pub struct PostlandRun {
     pub outcome: String,
     pub detail: String,
     pub at_ms: u64,
+    /// The range part was green or red and ran every suite the range's impact picked (#4462):
+    /// it is the verdict of the landings in `batches`.
+    pub complete: bool,
 }
 
 /// One entry of a batch into a landing step (`mason_core::landing_step`).
@@ -5205,27 +5208,46 @@ impl Store {
         reason: &str,
         fix: Option<u64>,
     ) -> Result<(), StoreError> {
-        self.put_postland_hold_red(project, reason, fix, &[])
+        self.put_postland_hold_red(project, reason, fix, &[], 0)
     }
 
     /// [`Store::put_postland_hold`] with what was red (#3977): `(suite, test)`, the test empty
-    /// for a suite that did not build.
+    /// for a suite that did not build. `since` is when the hold began, in ms (#4344); 0: not
+    /// known, for [`Store::stamp_postland_hold`] to set.
     pub fn put_postland_hold_red(
         &self,
         project: &str,
         reason: &str,
         fix: Option<u64>,
         red: &[(String, String)],
+        since: u64,
     ) -> Result<(), StoreError> {
         let (p, r) = (project.to_string(), reason.to_string());
         let red: String = red.iter().map(|(s, t)| format!("{s}\t{t}\n")).collect();
         self.write(move |c| {
             c.execute(
-                "INSERT OR REPLACE INTO postland_holds(project, reason, fix, red) \
-                 VALUES (?1,?2,?3,?4)",
-                params![p, r, fix.map(|f| f as i64), red],
+                "INSERT OR REPLACE INTO postland_holds(project, reason, fix, red, since) \
+                 VALUES (?1,?2,?3,?4,?5)",
+                params![p, r, fix.map(|f| f as i64), red, since as i64],
             )
             .map(|_| ())
+        })
+    }
+
+    /// When the project's kept post-land hold began, giving one that does not say `now` (#4344).
+    pub fn stamp_postland_hold(&self, project: &str, now: u64) -> Result<u64, StoreError> {
+        let p = project.to_string();
+        self.write(move |c| {
+            c.execute(
+                "UPDATE postland_holds SET since = ?2 WHERE project = ?1 AND since = 0",
+                params![p, now as i64],
+            )?;
+            c.query_row(
+                "SELECT since FROM postland_holds WHERE project = ?1",
+                params![p],
+                |r| r.get::<_, i64>(0),
+            )
+            .map(|s| s as u64)
         })
     }
 
@@ -5279,8 +5301,8 @@ impl Store {
         let r = run.clone();
         self.write(move |c| {
             c.execute(
-                "INSERT INTO postland_runs(project, batches, tip, kind, outcome, detail, at_ms)
-                 VALUES (?1,?2,?3,?4,?5,?6,?7)",
+                "INSERT INTO postland_runs(project, batches, tip, kind, outcome, detail, at_ms,
+                 complete) VALUES (?1,?2,?3,?4,?5,?6,?7,?8)",
                 params![
                     r.project,
                     r.batches,
@@ -5288,7 +5310,8 @@ impl Store {
                     r.kind,
                     r.outcome,
                     r.detail,
-                    r.at_ms as i64
+                    r.at_ms as i64,
+                    r.complete
                 ],
             )
             .map(|_| ())
@@ -5307,7 +5330,8 @@ impl Store {
         let (from, to) = (clamp(from), clamp(to));
         self.read(move |c| {
             let mut q = c.prepare(
-                "SELECT project, batches, tip, kind, outcome, detail, at_ms FROM postland_runs
+                "SELECT project, batches, tip, kind, outcome, detail, at_ms, complete
+                 FROM postland_runs
                  WHERE (?1 IS NULL OR project = ?1) AND at_ms >= ?2 AND at_ms < ?3
                  ORDER BY rowid",
             )?;
@@ -5320,9 +5344,31 @@ impl Store {
                     outcome: r.get(4)?,
                     detail: r.get(5)?,
                     at_ms: r.get::<_, i64>(6)? as u64,
+                    complete: r.get::<_, i64>(7)? != 0,
                 })
             })?;
             rows.collect()
+        })
+    }
+
+    /// The batches a complete post-land run of `project` checked (#4462), of its newest 200 runs
+    /// that are complete.
+    pub fn postland_proved_batches(
+        &self,
+        project: &str,
+    ) -> Result<std::collections::BTreeSet<u64>, StoreError> {
+        let p = project.to_string();
+        self.read(move |c| {
+            let mut q = c.prepare(
+                "SELECT batches FROM postland_runs WHERE project = ?1 AND complete = 1
+                 ORDER BY rowid DESC LIMIT 200",
+            )?;
+            let rows = q.query_map(params![p], |r| r.get::<_, String>(0))?;
+            let mut out = std::collections::BTreeSet::new();
+            for row in rows {
+                out.extend(row?.split(',').filter_map(|b| b.parse::<u64>().ok()));
+            }
+            Ok(out)
         })
     }
 

@@ -493,12 +493,6 @@ struct TaskGraphPage: View {
     }
 }
 
-/// The canvas' origin in the scroll view's space: the scroll offset, negated.
-struct GraphScrollOffsetKey: PreferenceKey {
-    static var defaultValue: CGPoint { .zero }
-    static func reduce(value: inout CGPoint, nextValue: () -> CGPoint) { value = nextValue() }
-}
-
 /// The canvas in a scroll view (both ways, in either orientation) that opens on the
 /// first running card. After a change of size or orientation the card that was nearest the scroll
 /// origin is brought back to it.
@@ -514,7 +508,6 @@ struct GraphScroller: View {
     var openLanded: () -> Void = {}
     @Environment(\.theme) var theme
     @Environment(\.motion) private var motion
-    private static let space = "graph-scroll"
     @State private var placed = false
     /// The slot nearest the scroll origin, and the layout it was read in.
     @State private var origin: (slot: Int, shape: Shape)?
@@ -538,14 +531,12 @@ struct GraphScroller: View {
             ScrollView([.horizontal, .vertical]) {
                 TaskGraphCanvas(model: model, graph: graph, size: size, vertical: vertical, labels: false,
                                 open: open, openLanded: openLanded, visible: visible)
-                    .background(GeometryReader { p in
-                        Color.clear.preference(key: GraphScrollOffsetKey.self, value: p.frame(in: .named(Self.space)).origin)
-                    })
                     .onGeometryChange(for: Viewport.self) { proxy in
                         // The viewport in canvas coordinates: `bounds(of:)` already answers in them.
                         Viewport(rect: proxy.bounds(of: .scrollView) ?? .zero, shape: shape)
                     } action: { view in
                         guard view.rect.width > 0, view.rect.height > 0 else { return }
+                        scroll = view.rect.origin
                         // A new layout's first offsets say nothing until `keep` has put the slot back.
                         if origin == nil || origin?.shape == view.shape {
                             let along = view.shape.vertical ? view.rect.minY : view.rect.minX
@@ -566,8 +557,6 @@ struct GraphScroller: View {
                         .padding(vertical ? .top : .leading, TaskGraphGeometry.margin + g.gutter)
                     }
             }
-            .coordinateSpace(name: Self.space)
-            .onPreferenceChange(GraphScrollOffsetKey.self) { o in scroll = CGPoint(x: -o.x, y: -o.y) }
             .overlay(alignment: .topLeading) {
                 TaskGraphPinnedLayers(model: model, graph: graph, size: size, vertical: vertical, scroll: scroll,
                                       openLanded: openLanded)

@@ -204,6 +204,7 @@ pub static KEYS: &[K] = &[
     ),
     k("network_hosts", "models", List, "null", Guard, Step),
     k("agent.user_skills", "models", Bool, "true", Guard, Step),
+    k("agent.user_memory", "models", Bool, "false", Guard, Step),
     k(
         "autocompact_window",
         "models",
@@ -310,6 +311,22 @@ pub static KEYS: &[K] = &[
     ),
     k(
         "red_pause_max_s",
+        "limits",
+        Int(0, NOLIM),
+        "10800",
+        Plain,
+        Live,
+    ),
+    k(
+        "red_lane_max_s",
+        "limits",
+        Int(0, NOLIM),
+        "10800",
+        Plain,
+        Live,
+    ),
+    k(
+        "post_land_hold_max_s",
         "limits",
         Int(0, NOLIM),
         "10800",
@@ -1030,6 +1047,7 @@ fn effective_special(cfg: &crate::config::ProjectCfg, path: &str, legacy: &Value
         // The list in force, which is the default one when the file names none.
         "network_hosts" => json!(agent.network_allow),
         "agent.user_skills" => json!(!agent.user_skills_off),
+        "agent.user_memory" => json!(agent.user_memory),
         "introspect.enabled" => json!(intro.enabled),
         "introspect.analyst" => json!(intro.analyst),
         "introspect.min_samples" => json!(intro.th.min_samples),
@@ -1092,7 +1110,11 @@ fn entry(
         "writable": why.is_none(), "why_not": why,
         "can_unset": why.is_none() && item.is_some(),
         "sensitivity": k.sens.name(), "needs_confirmation": k.sens.local_only(),
-        "effect": k.eff.name(), "effect_text": k.eff.text(),
+        "effect": k.eff.name(), "effect_text": match path {
+            "red_pause_max_s" | "red_lane_max_s" =>
+                "the next time the daemon reads it. red_pause_max_s pauses admission and red_lane_max_s gives red fixes priority in landing. Both count seconds from the first live fix's admission. Zero disables only that setting.",
+            _ => k.eff.text(),
+        },
     })
 }
 

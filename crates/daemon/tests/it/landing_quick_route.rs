@@ -91,7 +91,13 @@ fn quick_world() -> W {
         "",
         &[("big.txt", &big("line 0", "line 30", "line 59"))],
         false,
-        &|d| d.replacen("[resource.compile]\ncount = 1", "[resource.compile]\ncount = 4", 1),
+        &|d| {
+            d.replacen(
+                "[resource.compile]\ncount = 1",
+                "[resource.compile]\ncount = 4",
+                1,
+            )
+        },
     )
 }
 

@@ -1049,8 +1049,9 @@ pub fn start(
 }
 
 /// The last guard for a `github_only` suite (#3737): no node is sent it, whatever placed it.
-/// The refusal is an outage, never a verdict and never a fallback to this machine: the caller
-/// places the run again later, when the owner may have approved the workflow edit.
+/// The refusal is never a verdict and never a fallback to this machine. A run that waits for the
+/// owner's approval of the workflow edit is refused as [`crate::remote::approval_err`], which the
+/// suite loop waits on (#4255); any other is an outage.
 pub fn allowed_on_a_node(d: &Daemon, want: Option<&str>, spec: &RunSpec) -> Result<(), Fail> {
     let github_only = d.project_id_by_name(&spec.project).is_some_and(|p| {
         d.current_def(p)
@@ -1076,7 +1077,11 @@ pub fn allowed_on_a_node(d: &Daemon, want: Option<&str>, spec: &RunSpec) -> Resu
             why
         }
     };
-    Err(Fail::Error(crate::remote::env_err(&why)))
+    Err(Fail::Error(if approval {
+        crate::remote::approval_err(&why)
+    } else {
+        crate::remote::env_err(&why)
+    }))
 }
 
 /// Run `spec` on a node and give back its result: [`start`] it (or, after a restart, attach to
@@ -1120,7 +1125,7 @@ pub fn execute(
     let mut failed = 0u32;
     let mut said = false;
     // A cell: a try ends the wait as soon as a node has the job.
-    let waiting = std::cell::RefCell::new(Waiting::new(d, &spec.id));
+    let waiting = std::cell::RefCell::new(Waiting::new(d, &spec.id, &spec.suite));
     // Refusals of a full node, which only slow the tries down.
     let mut fulls = 0u32;
     // How long to leave the nodes alone after an attempt that gave nothing.
@@ -1223,22 +1228,24 @@ struct Waiting<'a> {
     d: &'a Arc<Daemon>,
     id: String,
     task: Option<mason_core::TaskId>,
-    on: bool,
+    suite: String,
+    on: Option<crate::stepwait::Waiting>,
 }
 
 impl<'a> Waiting<'a> {
-    fn new(d: &'a Arc<Daemon>, id: &str) -> Self {
+    fn new(d: &'a Arc<Daemon>, id: &str, suite: &str) -> Self {
         Waiting {
             d,
             id: id.to_string(),
             task: crate::nodewait::task_of_run(id).map(mason_core::TaskId),
-            on: false,
+            suite: suite.to_string(),
+            on: None,
         }
     }
 
     fn start(&mut self, why: &crate::nodewait::Why) {
         crate::nodewait::set_waiting(&self.id, Some((why.clone(), now_ms())));
-        if self.on {
+        if self.on.is_some() {
             return;
         }
         if let Some(task) = self.task {
@@ -1264,25 +1271,18 @@ impl<'a> Waiting<'a> {
             } else {
                 text
             };
-            self.on = self
-                .d
-                .emit(mason_core::EventKind::WaitStarted {
-                    task,
-                    on: text,
-                    class: Some("environment".into()),
-                })
-                .is_ok();
+            if let Some(run) = self.d.world().ok().and_then(|w| w.open_run(task)) {
+                let mut wait = crate::stepwait::Waiting::new(self.d, task, run, Some(&self.suite));
+                wait.say(text, Some("environment".into()));
+                self.on = Some(wait);
+            }
         }
     }
 
     fn end(&mut self) {
         crate::nodewait::set_waiting(&self.id, None);
-        if self.on {
-            if let Some(task) = self.task {
-                let _ = self.d.emit(mason_core::EventKind::WaitEnded { task });
-            }
-            self.on = false;
-        }
+        // Dropping the wait ends it.
+        self.on = None;
     }
 }
 

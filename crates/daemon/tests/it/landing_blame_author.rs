@@ -1,8 +1,9 @@
 // SPDX-License-Identifier: GPL-3.0-or-later
 
 //! The `blame-by-author` rung: a red whose failing test one member added goes back to that
-//! member at once, with no split; a test the base has, or a file two members touch, is left to
-//! the next rung. Nothing here asserts a duration.
+//! member at once, with no split; one that edits a test the base has goes back after one run
+//! without it proves it; a test the base has that nobody edits, or a file two members touch, is
+//! left to the next rung. Nothing here asserts a duration.
 
 use crate::support::lw::*;
 use crate::support::*;
@@ -93,4 +94,53 @@ fn two_members_touching_the_file_go_to_the_next_rung() {
     wait_for("the other member to land", 120, || w.landed(other));
     assert!(splits(&w) > 0, "the bisect found it");
     assert!(!w.sent_back(bad).unwrap().contains("own new test"));
+}
+
+/// `integration` is red on `old::old_test` when the base's test was made stricter, or when
+/// `red.old` is in the tree.
+const EDITED: &str = r##"#!/bin/sh
+echo "1..1"
+if [ "$1" = integration ] && { grep -q 'limit: 1$' src/old.rs || [ -f red.old ]; }; then
+  echo "not ok 1 - old::old_test"; exit 1
+fi
+if [ "$1" = integration ]; then echo "ok 1 - old::old_test"; else echo "ok 1 - $1"; fi
+"##;
+
+const OLD_TEST: &str = "#[test]\nfn old_test() {\n    // limit: 10\n}\n";
+
+fn edited_world() -> W {
+    world_rerun_windowed(
+        "window = \"2s\"\n[[tier]]\nname = \"batch\"\nsuites = [\"integration\"]\n[on_red]\nladder = [\"blame-by-author\", \"bisect\"]\n",
+        &[("checks.sh", EDITED), ("src/old.rs", OLD_TEST)],
+    )
+}
+
+#[test]
+fn the_member_that_edited_the_failing_test_goes_back_after_one_run_without_it() {
+    let w = edited_world();
+    let stricter = OLD_TEST.replace("limit: 10", "limit: 1");
+    let bad = w.task("makes a test stricter", &[("src/old.rs", &stricter)]);
+    let fine = w.task("fine", &[("b/ok.txt", "1")]);
+    wait_for("the editor to be sent back", 120, || {
+        w.sent_back(bad).is_some()
+    });
+    wait_for("the other member to land", 120, || w.landed(fine));
+    let why = w.sent_back(bad).unwrap();
+    assert!(why.contains("it changed"), "{why}");
+    assert_eq!(splits(&w), 0, "no search was run");
+    assert!(w.on_main("b/ok.txt"));
+}
+
+#[test]
+fn a_suspect_whose_absence_does_not_cure_the_red_is_not_blamed() {
+    let w = edited_world();
+    let commented = OLD_TEST.replace("limit: 10", "limit: 10, as before");
+    let editor = w.task("edits the test", &[("src/old.rs", &commented)]);
+    let bad = w.task("breaks what it checks", &[("red.old", "x")]);
+    wait_for("the culprit to be sent back", 120, || {
+        w.sent_back(bad).is_some()
+    });
+    wait_for("the editor to land", 120, || w.landed(editor));
+    assert!(splits(&w) > 0, "the bisect found it");
+    assert!(!w.sent_back(bad).unwrap().contains("it changed"));
 }

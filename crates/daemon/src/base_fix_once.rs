@@ -6,7 +6,7 @@
 //! change affects: a change that touches only docs runs no cargo tests.
 
 use crate::daemon::Daemon;
-use mason_core::{Effect, EventKind, Priority, ProjectId, TrustSource};
+use mason_core::{EventKind, ProjectId};
 use std::sync::Arc;
 
 fn short(tip: &str) -> &str {
@@ -81,9 +81,6 @@ pub fn join_existing_fix(
     batch_id: u64,
     why: &str,
 ) -> Option<u64> {
-    let _g = crate::basecheck::FILING
-        .lock()
-        .unwrap_or_else(|e| e.into_inner());
     let n = tests
         .iter()
         .filter(|t| mason_testing::gates::is_test_name(t))
@@ -93,7 +90,10 @@ pub fn join_existing_fix(
                 _ => None,
             },
         )?;
-    add_evidence(d, n, &evidence(batch_id, tip, why));
+    let mut red = crate::incident::Red::new(pid, "", tip);
+    red.names = tests.to_vec();
+    red.evidence = evidence(batch_id, tip, why);
+    crate::incident::attach(d, n, &red);
     Some(n)
 }
 
@@ -139,7 +139,7 @@ pub fn add_evidence(d: &Arc<Daemon>, task: u64, line: &str) {
 }
 
 /// File the fix task for a red signature, or add this batch's evidence to the open one. Returns
-/// the task either way. Serialised with the other base-red filers.
+/// the task either way.
 #[allow(clippy::too_many_arguments)]
 pub fn file_or_join(
     d: &Arc<Daemon>,
@@ -151,48 +151,52 @@ pub fn file_or_join(
     why: &str,
     body: &str,
 ) -> Option<u64> {
-    let _g = crate::basecheck::FILING
-        .lock()
-        .unwrap_or_else(|e| e.into_inner());
-    let open: Vec<(u64, String, mason_core::State)> = d
-        .world()
-        .map(|w| {
-            w.tasks
-                .values()
-                .filter(|t| t.project == pid)
-                .map(|t| (t.id.0, t.title.clone(), t.state))
-                .collect()
-        })
-        .unwrap_or_default();
-    // One task per red signature, check plus first error (task 3117): two errors of one check
-    // stay two causes, as the known-red ceiling counts them. The red-fix marker names the check
-    // and the base, so the red lane knows the task.
-    let sig = crate::redfix::signature(check, tip);
-    if let Some(t) = open_for(&open, check, error) {
-        add_evidence(d, t, &evidence(batch_id, tip, why));
-        return Some(t);
-    }
-    d.emit(EventKind::TaskFiled {
-        project: pid,
-        title: mason_testing::basered::title(check, short(tip), error),
-        body: format!(
-            "{}\n\n{}\n",
-            body.trim_end(),
-            crate::redfix::mark_line(&sig)
-        ),
-        priority: Priority::Urgent,
-        trust: TrustSource::Owner,
-        explored: false,
-        proposed: false,
-        blockers: vec![],
-        not_before: None,
-    })
-    .ok()
-    .and_then(|a| {
-        a.effects.iter().find_map(|e| match e {
-            Effect::TaskCreated { task } => Some(task.0),
-            _ => None,
-        })
+    file_or_join_named(d, pid, check, &[], error, tip, batch_id, why, body)
+}
+
+/// [`file_or_join`] with the failing names, when the run gave them.
+#[allow(clippy::too_many_arguments)]
+pub fn file_or_join_named(
+    d: &Arc<Daemon>,
+    pid: ProjectId,
+    check: &str,
+    names: &[String],
+    error: &str,
+    tip: &str,
+    batch_id: u64,
+    why: &str,
+    body: &str,
+) -> Option<u64> {
+    let mut red = crate::incident::Red::new(pid, check, tip);
+    red.names = names.to_vec();
+    red.error = error;
+    red.output = body;
+    red.evidence = evidence(batch_id, tip, why);
+    // The open task of this check and first error (task 3117).
+    let known = || {
+        let open: Vec<(u64, String, mason_core::State)> = d
+            .world()
+            .map(|w| {
+                w.tasks
+                    .values()
+                    .filter(|t| t.project == pid)
+                    .map(|t| (t.id.0, t.title.clone(), t.state))
+                    .collect()
+            })
+            .unwrap_or_default();
+        open_for(&open, check, error)
+    };
+    crate::incident::report(d, &red, known, || {
+        // The red-fix marker names the check and the base, so the red lane knows the task.
+        let sig = crate::redfix::signature(check, tip);
+        Some(crate::incident::Filing::urgent(
+            mason_testing::basered::title(check, short(tip), error),
+            format!(
+                "{}\n\n{}\n",
+                body.trim_end(),
+                crate::redfix::mark_line(&sig)
+            ),
+        ))
     })
 }
 

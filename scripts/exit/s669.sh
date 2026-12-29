@@ -16,11 +16,14 @@ mkdir -p crates/x; printf '# SPDX-License-Identifier: GPL-3.0-or-later\n[package
 # The lint parses workflow files; one of each kind so its globs match.
 printf '# SPDX-License-Identifier: GPL-3.0-or-later\non: push\n' > .github/workflows/a.yml
 printf '# SPDX-License-Identifier: MIT\non: push\n' > templates/github/a.yml
+# The census refuses a name with no reason (#4421): these two scripts state the reasons for the names
+# they read, and the baseline lists the older names that have none.
+cp "$root"/scripts/run-exit-scripts.sh "$root"/scripts/cargo-only.sh scripts/
 cp "$root"/scripts/check-spdx.sh "$root"/scripts/check-workflows.sh "$root"/scripts/check-exit-guards.sh "$root"/scripts/check-exit-portability.sh \
    "$root"/scripts/check-stage-notes.sh "$root"/scripts/select-exit-scripts.sh "$root"/scripts/run-changed-exit-scripts.sh scripts/
 cp "$root"/.mason/mason.toml .mason/
 # The lint's census step needs the census script and a census of the tree it checks.
-mkdir -p docs/config && cp "$root"/docs/config/config-census.py docs/config/
+mkdir -p docs/config && cp "$root"/docs/config/config-census.py "$root"/docs/config/census-baseline.txt docs/config/
 python3 -I docs/config/config-census.py >/dev/null
 # The lint command, as defined (a multi-line TOML string). Its cargo checks (fmt, clippy,
 # conformance) need a workspace, so the skip variables the landing daemon sets turn them off.

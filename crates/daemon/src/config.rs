@@ -183,6 +183,8 @@ pub struct DaemonConfig {
     pub flow: FlowCfg,
     /// The per-task LLM budget (`[task_budget]` in `daemon.toml`, task 2171).
     pub task_budget: TaskBudgetCfg,
+    /// The nightly release scheduler (`[release_window]` in `daemon.toml`, task 4291).
+    pub release_window: ReleaseWindowCfg,
     /// Second-stage recovery sessions, red-base auto-apply and denied-write cards (`[recovery]
     /// second_stage` in `daemon.toml`, task 1713). Off until the owner approves decision 1660.
     pub second_stage: bool,
@@ -1976,6 +1978,128 @@ pub fn load_task_budget(config_dir: &std::path::Path) -> Result<Option<TaskBudge
     }
 }
 
+/// What the nightly release scheduler does (task 4291).
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub enum ReleaseWindowMode {
+    /// Nothing: each release schedule keeps its own times.
+    #[default]
+    Off,
+    /// Record what would have been started, and start nothing.
+    Watch,
+    /// Start the night's releases; a schedule's `at` no longer starts a build by itself.
+    On,
+}
+
+impl ReleaseWindowMode {
+    pub fn name(self) -> &'static str {
+        match self {
+            ReleaseWindowMode::Off => "off",
+            ReleaseWindowMode::Watch => "watch",
+            ReleaseWindowMode::On => "on",
+        }
+    }
+}
+
+/// `[release_window]` in `daemon.toml`.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct ReleaseWindowCfg {
+    /// `off` (default), `watch` (record only) or `on`: the owner runs `watch` before `on`.
+    pub mode: ReleaseWindowMode,
+    /// Minutes after midnight, local time: releases may start from here.
+    pub start_min: u32,
+    /// ... until here; an end at or before the start is on the next day.
+    pub end_min: u32,
+    /// By project: higher goes first, 0 when absent.
+    pub priority: std::collections::BTreeMap<String, i32>,
+}
+
+impl Default for ReleaseWindowCfg {
+    fn default() -> ReleaseWindowCfg {
+        let w = mason_core::release_night::Window::default();
+        ReleaseWindowCfg {
+            mode: ReleaseWindowMode::Off,
+            start_min: w.start_min,
+            end_min: w.end_min,
+            priority: Default::default(),
+        }
+    }
+}
+
+/// `[release_window]`: `mode`, `start`, `end` and the `[release_window.priority]` table.
+pub fn parse_release_window(text: &str) -> Result<ReleaseWindowCfg, String> {
+    let doc: toml_edit::DocumentMut = text.parse().map_err(|e| format!("daemon.toml: {e}"))?;
+    let mut c = ReleaseWindowCfg::default();
+    let Some(t) = doc.get("release_window") else {
+        return Ok(c);
+    };
+    let t = t
+        .as_table_like()
+        .ok_or("daemon.toml: [release_window] must be a table")?;
+    let clock = |k: &str, v: &toml_edit::Item| -> Result<u32, String> {
+        v.as_str()
+            .and_then(|s| {
+                let (h, m) = s.split_once(':')?;
+                let (h, m) = (h.parse::<u32>().ok()?, m.parse::<u32>().ok()?);
+                (h < 24 && m < 60 && s.len() == 5).then_some(h * 60 + m)
+            })
+            .ok_or_else(|| format!("daemon.toml: release_window.{k} must be a time like \"23:00\""))
+    };
+    for (k, v) in t.iter() {
+        match k {
+            "mode" => {
+                c.mode =
+                    match v.as_str() {
+                        Some("off") => ReleaseWindowMode::Off,
+                        Some("watch") => ReleaseWindowMode::Watch,
+                        Some("on") => ReleaseWindowMode::On,
+                        _ => return Err(
+                            "daemon.toml: release_window.mode must be \"off\", \"watch\" or \"on\""
+                                .into(),
+                        ),
+                    }
+            }
+            "start" => c.start_min = clock(k, v)?,
+            "end" => c.end_min = clock(k, v)?,
+            "priority" => {
+                let p = v
+                    .as_table_like()
+                    .ok_or("daemon.toml: [release_window.priority] must be a table")?;
+                for (project, n) in p.iter() {
+                    let n = n
+                        .as_integer()
+                        .and_then(|n| i32::try_from(n).ok())
+                        .filter(|n| *n >= 0)
+                        .ok_or_else(|| {
+                            format!(
+                                "daemon.toml: release_window.priority.{project} must be a whole number"
+                            )
+                        })?;
+                    c.priority.insert(project.to_string(), n);
+                }
+            }
+            other => {
+                return Err(format!(
+                    "daemon.toml: release_window.{other} is not a known key"
+                ))
+            }
+        }
+    }
+    if c.start_min == c.end_min {
+        return Err(
+            "daemon.toml: release_window.start and release_window.end must not be equal".into(),
+        );
+    }
+    Ok(c)
+}
+
+pub fn load_release_window(config_dir: &std::path::Path) -> Result<ReleaseWindowCfg, String> {
+    match std::fs::read_to_string(config_dir.join("daemon.toml")) {
+        Ok(t) => parse_release_window(&t),
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(ReleaseWindowCfg::default()),
+        Err(e) => Err(format!("daemon.toml: {e}")),
+    }
+}
+
 /// `[recovery] second_stage = true` in `daemon.toml` (task 1713); absent means off.
 pub fn parse_second_stage(text: &str) -> Result<bool, String> {
     let doc: toml_edit::DocumentMut = text.parse().map_err(|e| format!("daemon.toml: {e}"))?;
@@ -2204,6 +2328,7 @@ impl DaemonConfig {
             health: HealthCfg::default(),
             flow: FlowCfg::default(),
             task_budget: TaskBudgetCfg::default(),
+            release_window: ReleaseWindowCfg::default(),
             second_stage: false,
             move_after_ms: None,
             onboarding: OnboardingCfg::default(),
@@ -2421,10 +2546,15 @@ pub struct ProjectCfg {
     /// Tasks admitted and not yet landed, failed or canceled, leaving out those waiting to land,
     /// that a project may have at once (`max_in_flight`; 0 or absent: no cap) (#1275, #1715).
     pub max_in_flight: Option<u32>,
-    /// Seconds the project admits nothing but its red fix while one is live (`red_pause_max_s`,
-    /// default 10800; 0 turns the pause off): the cap on the red pause, counted from the first
-    /// live fix's admission.
+    /// Seconds to pause admission of other tasks from the first live red fix's admission
+    /// (`red_pause_max_s`, default 10800). Zero disables only the pause. Landing uses `red_lane_max_s`.
     pub red_pause_max_s: u64,
+    /// Seconds to give red fixes priority in landing from the first live fix's admission
+    /// (`red_lane_max_s`, default 10800). Zero disables only the lane. Admission uses `red_pause_max_s`.
+    pub red_lane_max_s: u64,
+    /// Seconds a red post-land run holds new work back (`post_land_hold_max_s`, default 10800;
+    /// 0: no limit), counted from when the hold began. Past it, every batch is still tested first.
+    pub post_land_hold_max_s: u64,
     /// `[flow] max_waiting_downstream`: new explore/develop work is admitted only while fewer
     /// tasks than this wait for a test runner or for landing (absent or 0: off) (#3129).
     pub flow_max_waiting_downstream: Option<u32>,
@@ -2560,6 +2690,9 @@ pub struct AgentCfg {
     /// `[agent] user_skills = false`: the owner's user-level skills do not load in this
     /// project's sessions (they do by default; s1153).
     pub user_skills_off: bool,
+    /// `[agent] user_memory = true`: this project's sessions load the auto-memory index of the
+    /// owner's interactive sessions (they do not by default; decision 4283).
+    pub user_memory: bool,
     /// `develop_attempts = true`: after a repeated red, two develop sessions run side by
     /// side and the first green one is kept (task 1392; off by default).
     pub develop_attempts: bool,
@@ -2868,25 +3001,26 @@ fn parse_network(
     }
 }
 
-/// `[agent]` of the project file.
-fn parse_user_skills_off(id: &str, doc: &DocumentMut) -> Result<bool, String> {
+/// `[agent]` of the project file: `(user_skills_off, user_memory)`.
+fn parse_agent_table(id: &str, doc: &DocumentMut) -> Result<(bool, bool), String> {
     let Some(item) = doc.get("agent") else {
-        return Ok(false);
+        return Ok((false, false));
     };
     let table = item
         .as_table_like()
         .ok_or_else(|| format!("{id}: `[agent]` is a table"))?;
-    let mut off = false;
+    let (mut off, mut memory) = (false, false);
     for (k, v) in table.iter() {
         match (k, v.as_bool()) {
             ("user_skills", Some(on)) => off = !on,
-            ("user_skills", None) => {
-                return Err(format!("{id}: `[agent] user_skills` is `true` or `false`"))
+            ("user_memory", Some(on)) => memory = on,
+            ("user_skills" | "user_memory", None) => {
+                return Err(format!("{id}: `[agent] {k}` is `true` or `false`"))
             }
             _ => return Err(format!("{id}: unknown key `[agent] {k}`")),
         }
     }
-    Ok(off)
+    Ok((off, memory))
 }
 
 pub fn parse_agent(id: &str, doc: &DocumentMut) -> Result<AgentCfg, String> {
@@ -3038,6 +3172,7 @@ pub fn parse_agent_with(
         }
     };
     let network_allow = parse_network(id, doc, &agents, sandbox)?;
+    let (user_skills_off, user_memory) = parse_agent_table(id, doc)?;
     Ok(AgentCfg {
         agents,
         agents_ack,
@@ -3050,7 +3185,8 @@ pub fn parse_agent_with(
         llm_policy,
         llm_routing,
         network_allow,
-        user_skills_off: parse_user_skills_off(id, doc)?,
+        user_skills_off,
+        user_memory,
         provider,
         preferred,
         escalate_model,
@@ -4614,6 +4750,14 @@ pub fn parse_project(id: &str, text: &str) -> Result<ProjectCfg, String> {
             .get("red_pause_max_s")
             .and_then(|v| v.as_integer())
             .map_or(crate::redlane::DEFAULT_MAX_S, |n| n.max(0) as u64),
+        red_lane_max_s: doc
+            .get("red_lane_max_s")
+            .and_then(|v| v.as_integer())
+            .map_or(crate::redlane::DEFAULT_MAX_S, |n| n.max(0) as u64),
+        post_land_hold_max_s: doc
+            .get("post_land_hold_max_s")
+            .and_then(|v| v.as_integer())
+            .map_or(crate::redlane::DEFAULT_MAX_S, |n| n.max(0) as u64),
         flow_max_waiting_downstream: doc
             .get("flow")
             .and_then(|f| f.get("max_waiting_downstream"))
@@ -4824,6 +4968,37 @@ pub fn load_store_dir(config_dir: &std::path::Path) -> Result<Option<PathBuf>, S
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn parse_release_window_reads_the_keys_and_refuses_bad_ones_by_name() {
+        let off = parse_release_window("").unwrap();
+        assert_eq!(off, ReleaseWindowCfg::default());
+        assert_eq!(
+            (off.mode, off.start_min, off.end_min),
+            (ReleaseWindowMode::Off, 23 * 60, 5 * 60)
+        );
+        let c = parse_release_window(
+            "[release_window]\nmode = \"watch\"\nstart = \"22:30\"\nend = \"04:00\"\n\
+             [release_window.priority]\nmason = 2\n",
+        )
+        .unwrap();
+        assert_eq!(
+            (c.mode, c.start_min, c.end_min),
+            (ReleaseWindowMode::Watch, 22 * 60 + 30, 4 * 60)
+        );
+        assert_eq!(c.priority.get("mason"), Some(&2));
+        for (text, names) in [
+            ("modes = \"on\"", "release_window.modes"),
+            ("mode = \"yes\"", "release_window.mode"),
+            ("start = \"24:00\"", "release_window.start"),
+            ("end = 5", "release_window.end"),
+            ("start = \"05:00\"", "release_window.end"),
+            ("priority = { a = -1 }", "release_window.priority.a"),
+        ] {
+            let e = parse_release_window(&format!("[release_window]\n{text}\n")).unwrap_err();
+            assert!(e.contains(names), "{text}: {e}");
+        }
+    }
+
     #[test]
     fn parse_debts_reads_pay_settle_and_repay() {
         assert_eq!(
@@ -5374,6 +5549,19 @@ mod tests {
         assert!(off("[agent]\nuser_skils = false").is_err());
         assert!(off("agent = 1").is_err());
         assert!(!AgentCfg::default().user_skills_off);
+    }
+
+    #[test]
+    fn user_memory_stays_off_unless_the_agent_table_turns_it_on() {
+        let on = |extra: &str| {
+            let doc: DocumentMut = extra.parse().unwrap();
+            parse_agent("p", &doc).map(|a| a.user_memory)
+        };
+        assert_eq!(on(""), Ok(false));
+        assert_eq!(on("[agent]\nuser_memory = true"), Ok(true));
+        assert_eq!(on("[agent]\nuser_memory = false"), Ok(false));
+        assert!(on("[agent]\nuser_memory = \"yes\"").is_err());
+        assert!(!AgentCfg::default().user_memory);
     }
 
     #[test]

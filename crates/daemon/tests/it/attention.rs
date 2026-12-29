@@ -475,6 +475,71 @@ fn opening_a_session_finds_the_agents_session_and_says_whether_the_step_is_idle(
     assert!(attention::session_for(&d, TaskId(9999)).is_err());
 }
 
+const CLAUDE_RUN: &str = "{\"type\":\"system\",\"subtype\":\"init\",\"session_id\":\"cl-1\"}\n";
+const CODEX_RUN: &str = "{\"type\":\"thread.started\",\"thread_id\":\"th-1\"}\n\
+                         {\"type\":\"turn.started\"}\n";
+
+/// A task that never runs, in a project on the claude account `alpha`; with `moved_to`, its
+/// sessions use that account instead.
+fn parked(moved_to: Option<&str>) -> (Scratch, Arc<Daemon>, TaskId) {
+    let s = world(vec![]);
+    std::fs::write(
+        s.config_dir.join("providers.toml"),
+        "[provider.alpha]\nadapter = \"claude\"\nbilling = \"free\"\n\
+         [provider.beta]\nadapter = \"codex\"\nbilling = \"free\"\n",
+    )
+    .unwrap();
+    s.write_project(
+        "scratch",
+        "true",
+        "account = \"alpha\"\ncodex_bin = \"/x/codex\"",
+    );
+    if let Some(a) = moved_to {
+        // Before the daemon starts, as a move that ran earlier left it. The world is new, so
+        // the task filed below is its first.
+        let dir = s.data_dir.join("task-accounts");
+        std::fs::create_dir_all(&dir).unwrap();
+        std::fs::write(dir.join("0"), a).unwrap();
+    }
+    let d = start(&s);
+    let t = file_task_as(&d, "Parked", "Body.", false, TrustSource::Owner, true);
+    assert_eq!(t, TaskId(0));
+    (s, d, t)
+}
+
+#[test]
+fn opening_a_codex_task_resumes_its_thread() {
+    let (_s, d, t) = parked(Some("beta"));
+    finished_host(&d, t, 1, CODEX_RUN);
+    let v = attention::session_for(&d, t).unwrap();
+    assert_eq!(v["session"], "th-1", "{v}");
+    assert_eq!(v["argv"], json!(["/x/codex", "resume", "th-1"]), "{v}");
+}
+
+#[test]
+fn a_moved_task_opens_with_its_own_accounts_provider_and_binary() {
+    let (_s, d, t) = parked(Some("beta"));
+    let v = attention::session_for(&d, t).unwrap();
+    assert_eq!(v["provider"], "codex", "{v}");
+    assert_eq!(v["bin"], "/x/codex", "{v}");
+    assert_eq!(v["argv"], json!(["/x/codex"]), "{v}");
+    assert_eq!(v["missing"], json!([]), "{v}");
+}
+
+#[test]
+fn a_session_of_another_provider_is_never_resumed() {
+    let (_s, d, t) = parked(Some("beta"));
+    finished_host(&d, t, 1, CLAUDE_RUN);
+    let v = attention::session_for(&d, t).unwrap();
+    assert!(v["session"].is_null(), "a fresh start: {v}");
+    assert_eq!(v["argv"], json!(["/x/codex"]), "{v}");
+    // The newest run of the provider wins over a newer one of another.
+    finished_host(&d, t, 2, CODEX_RUN);
+    finished_host(&d, t, 3, CLAUDE_RUN);
+    let v = attention::session_for(&d, t).unwrap();
+    assert_eq!(v["session"], "th-1", "{v}");
+}
+
 #[test]
 fn a_frozen_base_raises_an_alert_naming_the_fix_task_until_the_freeze_clears() {
     let s = Scratch::new("true", happy_script());

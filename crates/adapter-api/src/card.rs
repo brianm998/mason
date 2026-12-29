@@ -699,6 +699,8 @@ pub struct CardOption {
     pub owner_steps: Vec<OwnerStep>,
     /// Who acts; set by the daemon, never by the agent.
     pub who: Who,
+    /// Tasks that must land before the owner's pick of this option is delivered (task 4302).
+    pub wait_for: Vec<u64>,
 }
 
 impl CardOption {
@@ -711,6 +713,9 @@ impl CardOption {
                 .iter()
                 .map(OwnerStep::to_json)
                 .collect::<Vec<_>>());
+        }
+        if !self.wait_for.is_empty() {
+            v["wait_for"] = json!(self.wait_for);
         }
         v
     }
@@ -815,6 +820,7 @@ impl Card {
                         recommended: o.get("recommended").and_then(Value::as_bool) == Some(true),
                         owner_steps,
                         who,
+                        wait_for: lenient_wait_for(o.get("wait_for")),
                     })
                 })
                 .collect(),
@@ -946,6 +952,112 @@ fn evidence_lines(v: Option<&Value>, p: &mut Vec<String>) -> Vec<String> {
     lines
 }
 
+/// The most tasks one option may wait for.
+pub const WAIT_FOR_MAX: usize = 10;
+
+/// The task numbers of a `wait_for` value, each once; anything else in it is dropped.
+fn lenient_wait_for(v: Option<&Value>) -> Vec<u64> {
+    let mut out: Vec<u64> = vec![];
+    for n in v.and_then(Value::as_array).into_iter().flatten() {
+        match n.as_u64() {
+            Some(n) if !out.contains(&n) && out.len() < WAIT_FOR_MAX => out.push(n),
+            _ => {}
+        }
+    }
+    out
+}
+
+/// Does the label say the pick waits for a task to land, such as "Hold this task until #12
+/// lands"? "until", an optional "task(s)", one or more `#N`, then "lands" or "has landed".
+fn label_says_wait(label: &str) -> bool {
+    let l = label.to_lowercase().replace(',', " ");
+    let words: Vec<&str> = l.split_whitespace().collect();
+    let number = |w: &str| {
+        w.strip_prefix('#')
+            .is_some_and(|n| !n.is_empty() && n.chars().all(|c| c.is_ascii_digit()))
+    };
+    words.iter().enumerate().any(|(i, w)| {
+        if *w != "until" {
+            return false;
+        }
+        let mut rest = words[i + 1..]
+            .iter()
+            .skip_while(|w| matches!(**w, "task" | "tasks"))
+            .peekable();
+        let mut named = false;
+        while rest
+            .peek()
+            .is_some_and(|w| number(w) || (named && matches!(**w, "and" | "&")))
+        {
+            named = true;
+            rest.next();
+        }
+        let next = match rest.next() {
+            Some(&"has" | &"have" | &"is" | &"are") => rest.next(),
+            w => w,
+        };
+        named && next.is_some_and(|w| w.starts_with("land"))
+    })
+}
+
+/// What refuses an `ask` over its waits (task 4302). Unlike a card that only does not fit, these
+/// are never rewritten: a rebuilt card would ask the question without the hold.
+pub fn wait_problems(a: &Value) -> Vec<String> {
+    let mut p = vec![];
+    let multi = a.get("multi_select").and_then(Value::as_bool) == Some(true);
+    let options = a.get("options").and_then(Value::as_array);
+    for (i, o) in options.into_iter().flatten().enumerate() {
+        let given = o.get("wait_for").filter(|v| !v.is_null());
+        if let Some(v) = given {
+            let ok = v
+                .as_array()
+                .is_some_and(|l| l.len() <= WAIT_FOR_MAX && l.iter().all(Value::is_u64));
+            if !ok {
+                p.push(format!(
+                    "options[{i}].wait_for: a list of at most {WAIT_FOR_MAX} task numbers"
+                ));
+            } else if multi && v.as_array().is_some_and(|l| !l.is_empty()) {
+                p.push(format!(
+                    "options[{i}].wait_for: not on a multi_select card; ask for one option"
+                ));
+            }
+        }
+        let label = o.get("label").and_then(Value::as_str).unwrap_or_default();
+        if lenient_wait_for(given).is_empty() && label_says_wait(label) {
+            p.push(format!(
+                "options[{i}].label: {label:?} says to wait for a task, so set `wait_for` on the option to the task numbers (for example [12]); MASON then holds this task until they land, and without it the owner's pick restarts you at once"
+            ));
+        }
+    }
+    p
+}
+
+/// Every task any option of an `ask` waits for, each once.
+pub fn named_waits(a: &Value) -> Vec<u64> {
+    let mut out: Vec<u64> = vec![];
+    let options = a.get("options").and_then(Value::as_array);
+    for o in options.into_iter().flatten() {
+        for n in lenient_wait_for(o.get("wait_for")) {
+            if !out.contains(&n) {
+                out.push(n);
+            }
+        }
+    }
+    out
+}
+
+/// The options' waits, sorted, for telling whether a rewrite kept them.
+pub fn waits_of(card: &Card) -> Vec<Vec<u64>> {
+    let mut out: Vec<Vec<u64>> = card
+        .options
+        .iter()
+        .filter(|o| !o.wait_for.is_empty())
+        .map(|o| o.wait_for.clone())
+        .collect();
+    out.sort();
+    out
+}
+
 /// Read and check a card exactly as the agent wrote it. `Err` lists every
 /// way it does not fit.
 pub fn parse(a: &Value) -> Result<Card, Vec<String>> {
@@ -1015,6 +1127,7 @@ pub fn parse(a: &Value) -> Result<Card, Vec<String>> {
                     recommended: x.get("recommended").and_then(Value::as_bool) == Some(true),
                     owner_steps,
                     who,
+                    wait_for: lenient_wait_for(x.get("wait_for")),
                 });
             }
             let rec = options.iter().filter(|o| o.recommended).count();
@@ -1151,6 +1264,7 @@ pub fn fallback(a: &Value, problems: &[String]) -> Card {
                     recommended: x.get("recommended").and_then(Value::as_bool) == Some(true),
                     owner_steps,
                     who,
+                    wait_for: lenient_wait_for(x.get("wait_for")),
                 });
             }
         }
@@ -1166,6 +1280,7 @@ pub fn fallback(a: &Value, problems: &[String]) -> Card {
             recommended: false,
             owner_steps: vec![],
             who: Who::Mason,
+            wait_for: vec![],
         });
     }
     // Exactly one recommended: the first the agent marked, else the first.

@@ -109,6 +109,15 @@ fn wait_gone(pid: u32) -> bool {
 
 /// Run the job on `wt`; returns its exit status once it ends (a stuck job is killed and fails).
 fn run_job_process(wt: &Path, envs: &[(&str, &str)]) -> std::process::ExitStatus {
+    run_job_logged(wt, envs, None)
+}
+
+/// As [`run_job_process`], with what the job says on stderr written to `log`.
+fn run_job_logged(
+    wt: &Path,
+    envs: &[(&str, &str)],
+    log: Option<&Path>,
+) -> std::process::ExitStatus {
     let mut c = Command::new(env!("CARGO_BIN_EXE_masond"));
     c.arg("covmap-job")
         .current_dir(wt)
@@ -119,6 +128,9 @@ fn run_job_process(wt: &Path, envs: &[(&str, &str)]) -> std::process::ExitStatus
         .stdin(std::process::Stdio::null());
     for (k, v) in envs {
         c.env(k, v);
+    }
+    if let Some(log) = log {
+        c.stderr(std::fs::File::create(log).unwrap());
     }
     let mut child = c.spawn().unwrap();
     // A guard against a job that never ends, which is what is under test: not an assertion on
@@ -185,8 +197,21 @@ fn a_test_over_the_limit_that_ignores_sigterm_and_has_a_child_in_a_new_session_i
             child_code(true)
         ),
     );
-    let st = run_job_process(&wt, &[("MASON_COVMAP_TEST_LIMIT_SECS", "20")]);
+    let log = d.path().join("job.log");
+    let st = run_job_logged(&wt, &[("MASON_COVMAP_TEST_LIMIT_SECS", "20")], Some(&log));
     assert!(st.success(), "{st:?}");
+    // The stopped test is named as it happens, and again with the count at the end.
+    let log = std::fs::read_to_string(log).unwrap();
+    assert!(
+        log.lines()
+            .any(|l| l.starts_with("covmap-job: stopped ") && l.contains("hangs")),
+        "{log}"
+    );
+    assert!(
+        log.lines()
+            .any(|l| l.contains("1 tests stopped at the per-test limit: ") && l.ends_with("hangs")),
+        "{log}"
+    );
     let text = std::fs::read_to_string(wt.join("covmap-shard-1.kv")).unwrap();
     let map = CoverageMap::decode(&text).unwrap();
     assert!(

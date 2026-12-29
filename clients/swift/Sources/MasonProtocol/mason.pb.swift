@@ -5817,6 +5817,23 @@ public nonisolated struct Mason_V1_BatchLine: @unchecked Sendable {
     set {_uniqueStorage()._heldOut = newValue}
   }
 
+  /// #4280: the batch card. One short line in plain words (at most 60 characters), and how far
+  /// the batch is through its steps, 0 to 1; absent when it has no current step to count. It may
+  /// fall when a red batch starts another round. Empty / absent from an older daemon.
+  public var cardText: String {
+    get {_storage._cardText}
+    set {_uniqueStorage()._cardText = newValue}
+  }
+
+  public var cardProgress: Double {
+    get {_storage._cardProgress ?? 0}
+    set {_uniqueStorage()._cardProgress = newValue}
+  }
+  /// Returns true if `cardProgress` has been explicitly set.
+  public var hasCardProgress: Bool {_storage._cardProgress != nil}
+  /// Clears the value of `cardProgress`. Subsequent reads from it will return its default value.
+  public mutating func clearCardProgress() {_uniqueStorage()._cardProgress = nil}
+
   public var unknownFields = SwiftProtobuf.UnknownStorage()
 
   public init() {}
@@ -6185,7 +6202,8 @@ public nonisolated struct Mason_V1_ProjectLanding: @unchecked Sendable {
     set {_uniqueStorage()._tracker = newValue}
   }
 
-  /// Landing batches: live ones and the latest finished.
+  /// Landing batches: the running ones first, closest to landing first (post-land, promoting,
+  /// then by id), then the latest finished, newest first.
   public var batches: [Mason_V1_BatchLine] {
     get {_storage._batches}
     set {_uniqueStorage()._batches = newValue}
@@ -6276,6 +6294,13 @@ public nonisolated struct Mason_V1_ProjectLanding: @unchecked Sendable {
   public var developRed: String {
     get {_storage._developRed}
     set {_uniqueStorage()._developRed = newValue}
+  }
+
+  /// #4280: why the landing settings do not load; empty when they do. `mode` carries the same
+  /// text for older clients.
+  public var modeError: String {
+    get {_storage._modeError}
+    set {_uniqueStorage()._modeError = newValue}
   }
 
   public var unknownFields = SwiftProtobuf.UnknownStorage()
@@ -19041,7 +19066,7 @@ nonisolated extension Mason_V1_NumberLine: SwiftProtobuf.Message, SwiftProtobuf.
 
 nonisolated extension Mason_V1_BatchLine: SwiftProtobuf.Message, SwiftProtobuf._MessageImplementationBase, SwiftProtobuf._ProtoNameProviding {
   public static let protoMessageName: String = _protobuf_package + ".BatchLine"
-  public static let _protobuf_nameMap = SwiftProtobuf._NameMap(bytecode: "\0\u{1}id\0\u{1}project\0\u{1}phase\0\u{1}tasks\0\u{1}landed\0\u{1}parked\0\u{1}note\0\u{1}running\0\u{1}ci\0\u{3}allowed_actions\0\u{3}state_text\0\u{1}severity\0\u{3}severity_reason\0\u{3}phase_ms\0\u{3}typical_ms\0\u{3}split_round\0\u{1}remaining\0\u{1}members\0\u{3}phase_words\0\u{1}suites\0\u{3}last_progress_ms\0\u{3}github_links\0\u{3}pr_url\0\u{3}current_step\0\u{1}steps\0\u{3}verify_round\0\u{3}round_limit\0\u{3}fix_line\0\u{3}rung_line\0\u{3}stuck_step\0\u{3}held_back\0\u{3}eta_text\0\u{3}eta_green_ms\0\u{3}eta_red_round_ms\0\u{1}lane\0\u{3}lane_text\0\u{1}priority\0\u{3}rank_text\0\u{3}kept_apart\0\u{3}waits_on\0\u{3}plan_note\0\u{3}held_out\0")
+  public static let _protobuf_nameMap = SwiftProtobuf._NameMap(bytecode: "\0\u{1}id\0\u{1}project\0\u{1}phase\0\u{1}tasks\0\u{1}landed\0\u{1}parked\0\u{1}note\0\u{1}running\0\u{1}ci\0\u{3}allowed_actions\0\u{3}state_text\0\u{1}severity\0\u{3}severity_reason\0\u{3}phase_ms\0\u{3}typical_ms\0\u{3}split_round\0\u{1}remaining\0\u{1}members\0\u{3}phase_words\0\u{1}suites\0\u{3}last_progress_ms\0\u{3}github_links\0\u{3}pr_url\0\u{3}current_step\0\u{1}steps\0\u{3}verify_round\0\u{3}round_limit\0\u{3}fix_line\0\u{3}rung_line\0\u{3}stuck_step\0\u{3}held_back\0\u{3}eta_text\0\u{3}eta_green_ms\0\u{3}eta_red_round_ms\0\u{1}lane\0\u{3}lane_text\0\u{1}priority\0\u{3}rank_text\0\u{3}kept_apart\0\u{3}waits_on\0\u{3}plan_note\0\u{3}held_out\0\u{3}card_text\0\u{3}card_progress\0")
 
   fileprivate class _StorageClass {
     var _id: UInt64 = 0
@@ -19086,6 +19111,8 @@ nonisolated extension Mason_V1_BatchLine: SwiftProtobuf.Message, SwiftProtobuf._
     var _waitsOn: Mason_V1_Blocker? = nil
     var _planNote: String = String()
     var _heldOut: UInt32 = 0
+    var _cardText: String = String()
+    var _cardProgress: Double? = nil
 
       // This property is used as the initial default value for new instances of the type.
       // The type itself is protecting the reference to its storage via CoW semantics.
@@ -19138,6 +19165,8 @@ nonisolated extension Mason_V1_BatchLine: SwiftProtobuf.Message, SwiftProtobuf._
       _waitsOn = source._waitsOn
       _planNote = source._planNote
       _heldOut = source._heldOut
+      _cardText = source._cardText
+      _cardProgress = source._cardProgress
     }
   }
 
@@ -19198,6 +19227,8 @@ nonisolated extension Mason_V1_BatchLine: SwiftProtobuf.Message, SwiftProtobuf._
         case 40: try { try decoder.decodeSingularMessageField(value: &_storage._waitsOn) }()
         case 41: try { try decoder.decodeSingularStringField(value: &_storage._planNote) }()
         case 42: try { try decoder.decodeSingularUInt32Field(value: &_storage._heldOut) }()
+        case 43: try { try decoder.decodeSingularStringField(value: &_storage._cardText) }()
+        case 44: try { try decoder.decodeSingularDoubleField(value: &_storage._cardProgress) }()
         default: break
         }
       }
@@ -19336,6 +19367,12 @@ nonisolated extension Mason_V1_BatchLine: SwiftProtobuf.Message, SwiftProtobuf._
       if _storage._heldOut != 0 {
         try visitor.visitSingularUInt32Field(value: _storage._heldOut, fieldNumber: 42)
       }
+      if !_storage._cardText.isEmpty {
+        try visitor.visitSingularStringField(value: _storage._cardText, fieldNumber: 43)
+      }
+      try { if let v = _storage._cardProgress {
+        try visitor.visitSingularDoubleField(value: v, fieldNumber: 44)
+      } }()
     }
     try unknownFields.traverse(visitor: &visitor)
   }
@@ -19387,6 +19424,8 @@ nonisolated extension Mason_V1_BatchLine: SwiftProtobuf.Message, SwiftProtobuf._
         if _storage._waitsOn != rhs_storage._waitsOn {return false}
         if _storage._planNote != rhs_storage._planNote {return false}
         if _storage._heldOut != rhs_storage._heldOut {return false}
+        if _storage._cardText != rhs_storage._cardText {return false}
+        if _storage._cardProgress != rhs_storage._cardProgress {return false}
         return true
       }
       if !storagesAreEqual {return false}
@@ -20082,7 +20121,7 @@ nonisolated extension Mason_V1_LandingView: SwiftProtobuf.Message, SwiftProtobuf
 
 nonisolated extension Mason_V1_ProjectLanding: SwiftProtobuf.Message, SwiftProtobuf._MessageImplementationBase, SwiftProtobuf._ProtoNameProviding {
   public static let protoMessageName: String = _protobuf_package + ".ProjectLanding"
-  public static let _protobuf_nameMap = SwiftProtobuf._NameMap(bytecode: "\0\u{1}project\0\u{1}mode\0\u{1}tracker\0\u{1}batches\0\u{1}items\0\u{1}freezes\0\u{1}debts\0\u{1}planned\0\u{3}queue_idle_ms\0\u{3}max_size\0\u{3}window_s\0\u{1}parallel\0\u{1}holds\0\u{3}drain_hold\0\u{3}testing_pause\0\u{3}offer_testing_pause\0\u{3}offer_reason\0\u{3}develop_red\0")
+  public static let _protobuf_nameMap = SwiftProtobuf._NameMap(bytecode: "\0\u{1}project\0\u{1}mode\0\u{1}tracker\0\u{1}batches\0\u{1}items\0\u{1}freezes\0\u{1}debts\0\u{1}planned\0\u{3}queue_idle_ms\0\u{3}max_size\0\u{3}window_s\0\u{1}parallel\0\u{1}holds\0\u{3}drain_hold\0\u{3}testing_pause\0\u{3}offer_testing_pause\0\u{3}offer_reason\0\u{3}develop_red\0\u{3}mode_error\0")
 
   fileprivate class _StorageClass {
     var _project: String = String()
@@ -20103,6 +20142,7 @@ nonisolated extension Mason_V1_ProjectLanding: SwiftProtobuf.Message, SwiftProto
     var _offerTestingPause: Bool = false
     var _offerReason: String = String()
     var _developRed: String = String()
+    var _modeError: String = String()
 
       // This property is used as the initial default value for new instances of the type.
       // The type itself is protecting the reference to its storage via CoW semantics.
@@ -20131,6 +20171,7 @@ nonisolated extension Mason_V1_ProjectLanding: SwiftProtobuf.Message, SwiftProto
       _offerTestingPause = source._offerTestingPause
       _offerReason = source._offerReason
       _developRed = source._developRed
+      _modeError = source._modeError
     }
   }
 
@@ -20167,6 +20208,7 @@ nonisolated extension Mason_V1_ProjectLanding: SwiftProtobuf.Message, SwiftProto
         case 16: try { try decoder.decodeSingularBoolField(value: &_storage._offerTestingPause) }()
         case 17: try { try decoder.decodeSingularStringField(value: &_storage._offerReason) }()
         case 18: try { try decoder.decodeSingularStringField(value: &_storage._developRed) }()
+        case 19: try { try decoder.decodeSingularStringField(value: &_storage._modeError) }()
         default: break
         }
       }
@@ -20233,6 +20275,9 @@ nonisolated extension Mason_V1_ProjectLanding: SwiftProtobuf.Message, SwiftProto
       if !_storage._developRed.isEmpty {
         try visitor.visitSingularStringField(value: _storage._developRed, fieldNumber: 18)
       }
+      if !_storage._modeError.isEmpty {
+        try visitor.visitSingularStringField(value: _storage._modeError, fieldNumber: 19)
+      }
     }
     try unknownFields.traverse(visitor: &visitor)
   }
@@ -20260,6 +20305,7 @@ nonisolated extension Mason_V1_ProjectLanding: SwiftProtobuf.Message, SwiftProto
         if _storage._offerTestingPause != rhs_storage._offerTestingPause {return false}
         if _storage._offerReason != rhs_storage._offerReason {return false}
         if _storage._developRed != rhs_storage._developRed {return false}
+        if _storage._modeError != rhs_storage._modeError {return false}
         return true
       }
       if !storagesAreEqual {return false}

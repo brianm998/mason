@@ -28,6 +28,10 @@ window   = "10m"
 # 32 tasks whose own test steps were mostly skipped (#1626, 31 of 32) met its tests for the
 # first time at landing, went red, and needed about five split rounds to find the culprits.
 max_size = 4
+# The tasks that qualify to land alone (verify = "after", below) go in one group of at most this
+# many, front of the queue first; the rest wait for the next group. 0 is no limit; 8 is the
+# default. On 2026-12-27 batch #2471 had 35, and one lint error sent back 31 of them (#4327).
+solo_max_size = 8
 parallel = 1
 # A red the ladder could not pin goes to a light LLM session before every task is sent back; it may
 # name one task (or an interacting pair). It names none: every task goes back as before (#2100).
@@ -40,8 +44,12 @@ llm_blame = true
 # rerun once, the folded landings are bisected, and one urgent "Fix or revert" task is filed while
 # admission is held. The hold and the owed post-land runs are kept in the store, so a restart
 # keeps the hold and runs the post-land run again (decision 2870). Tasks that do not qualify keep
-# the batch path, capped by max_size above.
+# the batch path, capped by max_size above; the group that lands alone by solo_max_size.
 verify   = "after"
+# 2026-12-27, owner (#4319): at most this many batches that landed alone may have no green or red
+# verdict (#4318) on the base. Past it a task is tested before it lands, until a verdict on a later
+# tip settles them. A fix for a red on the base still lands alone, and so does Land now. 0: no limit.
+max_unproven = 2
 # 2026-12-17, owner (#3026): stack the next batch on the one that is verifying, inside a window
 # that starts at 2, grows by one per landing and halves on a red (decision 1446). Only 3 of 168
 # batches went red in round 1 over the last 3 days (about 2%), so stacking rarely has to be
@@ -156,6 +164,10 @@ generated_lists = ["crates/daemon/src/lib.rs", "crates/daemon/tests/it/main.rs"]
 # forms (task 2818); each resolution is merged in queue order and redone in series if it no
 # longer applies.
 parallel     = 4
+# A merge a session resolved ahead in a `.rs` file is built before it is kept (#4422): a red one
+# gets one more session with the errors, then goes back to development. A check that could not
+# run decides nothing.
+check        = "cargo check --workspace --all-targets"
 # 2026-12-19, owner (#3351): a conflict resolution whose only protected change is an append-only
 # merge of crates/store/migrations.lock by the `migrations` resolver above (the base's lines first
 # and unchanged, new hashes after, well-formed and distinct) is approved without the owner, as

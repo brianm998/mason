@@ -75,6 +75,7 @@ fn the_job_attributes_a_spawned_binarys_functions_to_the_test_that_spawned_it() 
         changed: &std::collections::BTreeSet::new(),
         shard: (1, 1),
         say: &|_| {},
+        local: false,
     };
     if llvm_tools().is_none() {
         assert_eq!(run_job(&job).unwrap_err(), JobError::NoLlvmTools);

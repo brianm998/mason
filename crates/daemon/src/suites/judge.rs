@@ -654,6 +654,113 @@ pub(super) fn failing_at_base(
     AtBase::Unknown
 }
 
+/// What the base run of an exit-scripts suite says of the scripts that are red on the change.
+#[derive(Debug, Default)]
+pub(super) struct ExitAtBase {
+    /// The asked names that failed at the base too, with the base's error. `None` when no run
+    /// at the base gave a result, so nothing was compared.
+    pub(super) failing: Option<Vec<(String, String)>>,
+    /// The asked names the base run did not run: neither red nor passing there.
+    pub(super) unchecked: Vec<String>,
+    /// Where the base run was.
+    pub(super) ran_on: Option<String>,
+}
+
+/// Run the scripts of `asked` at `base`, by id (`MASON_EXIT_ONLY`) and nothing else (#4311): the
+/// runner's own selection there is the base's, which need not hold them. The run is pinned to
+/// `host`, the one that showed the red, as a script can be red on one system only. A script the
+/// base does not have is left to [`judge_absent_scripts`].
+#[allow(clippy::too_many_arguments)]
+pub(super) fn exit_at_base(
+    who: &Who,
+    c_repo: &Path,
+    def: &Definition,
+    suite: &Suite,
+    base: &str,
+    lock: &crate::daemon::RepoLock,
+    dev: Option<&Dev>,
+    host: &crate::batch_suite::RedHost,
+    asked: &[String],
+) -> ExitAtBase {
+    let present: Vec<&String> = asked
+        .iter()
+        .filter(|t| !(is_script_id(exit_id(t)) && script_absent_at(c_repo, base, exit_id(t))))
+        .collect();
+    let mut ids: Vec<String> = present
+        .iter()
+        .map(|t| exit_id(t).to_string())
+        .filter(|i| is_script_id(i))
+        .collect();
+    ids.sort();
+    ids.dedup();
+    let unchecked_all = || present.iter().map(|t| (*t).clone()).collect();
+    if ids.is_empty() {
+        return ExitAtBase {
+            failing: present.is_empty().then(Vec::new),
+            unchecked: unchecked_all(),
+            ran_on: None,
+        };
+    }
+    // What the task's own tree answered from its cargo run says nothing of the base.
+    let mut there = who.clone();
+    there.env.retain(|(k, _)| {
+        ![
+            TESTS_ALREADY_RAN_ENV,
+            CARGO_ONLY_DEFER_ENV,
+            CARGO_ONLY_PASSED_ENV,
+            CARGO_ONLY_EXTRAS_ENV,
+            crate::remote::FIRST_TESTS_ENV,
+            crate::remote::SKIP_TESTS_ENV,
+        ]
+        .contains(&k.as_str())
+    });
+    there.cover.pin = Some(host.clone());
+    let cmd = with_crash_all(&exit_only_command(&suite.command, &ids));
+    for _ in 0..2 {
+        let tag = format!("t{}", now_ms());
+        let Some((failed, names, _, _, ran_on, _)) =
+            run_on_base(&there, c_repo, def, suite, base, lock, dev, &cmd, &tag)
+        else {
+            continue;
+        };
+        if let Some((_, error)) = failed.iter().find(|f| f.0 == BUILD_CASE) {
+            return ExitAtBase {
+                failing: Some(
+                    present
+                        .iter()
+                        .map(|t| ((*t).clone(), error.clone()))
+                        .collect(),
+                ),
+                unchecked: vec![],
+                ran_on,
+            };
+        }
+        let answered = |n: &str| crate::exhausted::ran(n) && !n.contains(DEFERRED_SUFFIX);
+        let mut failing = vec![];
+        let mut unchecked = vec![];
+        for t in &present {
+            let id = exit_id(t);
+            if !names.iter().any(|n| exit_id(n) == id && answered(n)) {
+                unchecked.push((*t).clone());
+            } else if let Some((_, error)) =
+                failed.iter().find(|(n, _)| exit_id(n) == id && answered(n))
+            {
+                failing.push(((*t).clone(), error.clone()));
+            }
+        }
+        return ExitAtBase {
+            failing: Some(failing),
+            unchecked,
+            ran_on,
+        };
+    }
+    ExitAtBase {
+        failing: None,
+        unchecked: unchecked_all(),
+        ran_on: None,
+    }
+}
+
 /// `held` are quarantined tests that failed this run and its rerun. Those on probation whose fix
 /// `base` contains are run alone at `base`; each that fails there too is the fix's regression
 /// ([`crate::autoquarantine::regressed`]). The run at the base tells a fix that broke the test
@@ -1007,7 +1114,8 @@ pub(super) fn record_known_red(
             .or(base_ran_on.filter(|r| crate::node_exec::node_in(r).is_some())),
         follows: None,
     };
-    let fixes = crate::basecheck::record_red_in(&who.d, ledger_suite, &seen, tests, &errors, output);
+    let fixes =
+        crate::basecheck::record_red_in(&who.d, ledger_suite, &seen, tests, &errors, output);
     let named: Vec<String> = fixes
         .iter()
         .filter_map(|(t, f)| f.as_ref().map(|f| format!("{t}: {}", f.text())))

@@ -45,9 +45,8 @@ fn queue_then_pause(w: &W, secs: u64, tasks: &dyn Fn() -> Vec<TaskId>) -> Vec<Ta
 /// The pause holds the queue: every wait names it, and no batch was formed.
 fn assert_held(w: &W, ids: &[TaskId]) {
     wait_for("each wait to name the pause", 60, || {
-        ids.iter().all(|t| {
-            wait_of(w, *t).as_deref() == Some("paused by brian (landing for scratch)")
-        })
+        ids.iter()
+            .all(|t| wait_of(w, *t).as_deref() == Some("paused by brian (landing for scratch)"))
     });
     assert!(batches(w).is_empty(), "{:?}", batches(w));
     assert_eq!(queued(w), ids);

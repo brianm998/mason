@@ -484,6 +484,7 @@ pub fn build_card_with(
                     recommended: o["recommended"].as_bool() == Some(true),
                     who: mason_adapter_api::card::option_who(!owner_steps.is_empty(), &names),
                     owner_steps,
+                    wait_for: vec![],
                 }
             })
             .collect(),

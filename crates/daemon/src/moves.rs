@@ -169,7 +169,8 @@ impl Waits {
 ///
 /// `force` is the owner's own Move: it sets aside the project's pin, its account list and its
 /// agent list (decision 2907), so every configured account can accept. Unforced (the automatic
-/// move) an unattended move never leaves what the owner set.
+/// move) an unattended move never leaves what the owner set. The owner's move also ignores
+/// pacing; an unforced one goes to a paced account only as [`crate::proxy::select`] allows.
 pub fn pick(
     accounts: &[Account],
     states: &BTreeMap<String, AccountState>,
@@ -192,6 +193,10 @@ pub fn pick(
         }
         req.adapters = every;
     }
+    let mut states = states.clone();
+    if force {
+        states.values_mut().for_each(|s| s.paced = None);
+    }
     if let Some(to) = to {
         if to == from {
             return Err(format!("it already waits on {to}"));
@@ -202,7 +207,6 @@ pub fn pick(
         req.pin = Some(to.to_string());
         req.allowed = vec![];
     }
-    let mut states = states.clone();
     states.entry(from.to_string()).or_default().held =
         Some(format!("the session waits at its limit ({from})"));
     match crate::proxy::select(accounts, &states, &req) {
@@ -348,13 +352,19 @@ pub fn request(d: &Daemon, task: u64, to: Option<&str>, force: bool) -> Result<S
     let Some(wait) = d.provider_waits.get(task) else {
         return Err(not_waiting(d, task));
     };
+    crate::holds::due_accounts(d, crate::daemon::now_ms());
     let w = d.world().map_err(|e| e.to_string())?;
     let t = w
         .tasks
         .get(&TaskId(task))
         .ok_or_else(|| format!("no task #{task}"))?;
     let target = d.move_target(&w, t, &wait.account, to, force)?;
+    // An account waiting for its check takes one task: claimed with the move.
+    if !crate::holds::claim_check(d, &target, task, crate::daemon::now_ms()) {
+        return Err(format!("another task is checking {target} now"));
+    }
     if !d.provider_waits.request(task, &target) {
+        crate::holds::unclaim(d, &target, task);
         return Err(format!("task #{task} stopped waiting meanwhile"));
     }
     Ok(target)
@@ -642,6 +652,30 @@ mod tests {
         let mut r = req();
         r.allowed = vec!["a".into()];
         assert!(pick(&accts, &st, &r, "a", None, false).is_err());
+    }
+
+    #[test]
+    fn a_forced_move_goes_to_a_paced_account_whatever_the_others_do() {
+        let accts = [acct("a", 1), acct("b", 2), acct("c", 3)];
+        let mut st = states(&[("a", 1, None), ("b", 1, None), ("c", 1, None)]);
+        st.get_mut("b").unwrap().paced = Some("climbing".into());
+        st.get_mut("c").unwrap().paced = Some("climbing".into());
+        assert_eq!(pick(&accts, &st, &req(), "a", None, true), Ok("b".into()));
+        assert_eq!(
+            pick(&accts, &st, &req(), "a", Some("c"), true),
+            Ok("c".into())
+        );
+    }
+
+    #[test]
+    fn an_unforced_move_goes_to_a_paced_account_only_when_the_others_are_held() {
+        let accts = [acct("a", 1), acct("b", 2), acct("c", 3)];
+        let mut st = states(&[("a", 1, None), ("b", 1, None), ("c", 0, None)]);
+        st.get_mut("b").unwrap().paced = Some("climbing".into());
+        // `c` is only full, so pacing stays.
+        assert!(pick(&accts, &st, &req(), "a", None, false).is_err());
+        st.get_mut("c").unwrap().held = Some("usage limit".into());
+        assert_eq!(pick(&accts, &st, &req(), "a", None, false), Ok("b".into()));
     }
 
     #[test]

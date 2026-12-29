@@ -299,6 +299,10 @@ fn task_json(d: &Daemon, w: &World, t: &Task, detail: bool) -> Value {
                 ),
             });
         }
+        // An answered question that waits for other tasks (task 4302).
+        if let Some((open, text)) = crate::deferred::card_wait(d, t) {
+            v["waits_for"] = json!({"task": open[0], "tasks": open, "text": text});
+        }
         v["places"] = json!(crate::place::seen(Some(t.id.0)));
         if let Some(p) = d.project(t.project) {
             v["step_home"] =
@@ -1759,6 +1763,17 @@ async fn approve(
                         StatusCode::CONFLICT,
                         format!("the change on task #{id} is not the diff you were shown (it is {}); look again before approving", h.diff_hash),
                     ));
+                }
+            }
+            // A test step waiting on a workflow edit (#4255) is approved for that edit alone.
+            match crate::selfguard::approve_workflows(&d2, TaskId(id), &who) {
+                Ok(true) => return Ok(None),
+                Ok(false) => {}
+                Err((code, msg)) => {
+                    return Err(fail(
+                        StatusCode::from_u16(code).unwrap_or(StatusCode::BAD_REQUEST),
+                        msg,
+                    ))
                 }
             }
             // A self-change held for the owner is approved by the owner's identity alone.

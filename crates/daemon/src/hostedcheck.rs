@@ -103,6 +103,11 @@ impl CheckProgress {
             .filter(|_| self.build.is_none())
             .and_then(|s| mason_testing::LiveCount::new(s.parser, s))
             .map(|l| (l, Default::default()));
+        let unit = self
+            .suite
+            .as_ref()
+            .map(|s| s.unit.clone())
+            .unwrap_or_default();
         let mut building = self.build.as_ref().map(|suite| {
             crate::buildfeed::BuildFeed::new(d, self.run, mason_core::buildcount::CHECK_SUB, suite)
         });
@@ -121,7 +126,7 @@ impl CheckProgress {
                     *last = Some(c.passed);
                     d.progress_sub(run, &name, None, |s| {
                         if s.done.source != mason_core::progress::Source::Reported {
-                            s.unit = "tests".into();
+                            s.unit.clone_from(&unit);
                             s.done = mason_core::progress::Figure::counted(c.passed);
                         }
                     });
@@ -1105,6 +1110,7 @@ fn check_run_spec(
     let mut rs = crate::remote::spec_for(
         project, id, None, &spec.cmd, spec.limit, &spec.env, runs_on, &spec.tree,
     );
+    rs.env = crate::testrun::named(rs.env, id);
     if let Some((_, suite)) = spec.place.as_ref() {
         rs.suite = suite.name.clone();
     }
@@ -2500,6 +2506,7 @@ fn collect_placed(
             spec.place.as_ref().map(|(_, s)| &**s),
         );
         crate::exitcov::provide(&spec.cmd, &spec.cwd, id, &mut env);
+        let env = crate::testrun::named(env, id);
         let argv = vec![
             "sh".into(),
             "-c".into(),
