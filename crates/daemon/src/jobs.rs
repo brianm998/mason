@@ -1414,6 +1414,11 @@ fn wait_open_with(c: &Ctx, movable: bool, pause_moves: bool) -> Result<(), ()> {
         }
     }
     if began {
+        // The account opened before a requested move was taken up: its check is not this
+        // task's to make.
+        if let Some(to) = c.d.provider_waits.moving(c.task.0) {
+            crate::holds::unclaim(&c.d, &to, c.task.0);
+        }
         c.d.provider_waits.end(c.task.0);
     }
     if announced {
