@@ -109,7 +109,8 @@ fn wait_gone(pid: u32) -> bool {
 
 /// Run the job on `wt`; returns its exit status once it ends (a stuck job is killed and fails).
 fn run_job_process(wt: &Path, envs: &[(&str, &str)]) -> std::process::ExitStatus {
-    let mut c = Command::new(env!("CARGO_BIN_EXE_masond"));
+    let env_root = crate::support::clean::root();
+    let mut c = crate::support::clean::command(env_root.path(), env!("CARGO_BIN_EXE_masond"));
     c.arg("covmap-job")
         .current_dir(wt)
         .env("MASON_COVMAP_COMMIT", "abcdef0123")

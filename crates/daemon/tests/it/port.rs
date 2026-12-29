@@ -72,7 +72,8 @@ fn a_taken_port_fails_with_the_message_and_no_other_port() {
     // stderr is dropped by the helper; run it again by hand to read it.
     let _ = m.child.kill();
     let _ = m.child.wait();
-    let out = std::process::Command::new(env!("CARGO_BIN_EXE_masond"))
+    let out = s
+        .command(env!("CARGO_BIN_EXE_masond"))
         .args(["--data-dir", &s.data_dir.display().to_string()])
         .args(["--config-dir", &s.config_dir.display().to_string()])
         .args(["--port", &port.to_string()])
@@ -115,7 +116,8 @@ fn port_from_daemon_toml_applies_and_a_bad_file_refuses_to_start() {
     let _ = m.child.wait();
 
     std::fs::write(s.config_dir.join("daemon.toml"), "[daemon]\nport = \"x\"\n").unwrap();
-    let out = std::process::Command::new(env!("CARGO_BIN_EXE_masond"))
+    let out = s
+        .command(env!("CARGO_BIN_EXE_masond"))
         .args(["--data-dir", &s.data_dir.display().to_string()])
         .args(["--config-dir", &s.config_dir.display().to_string()])
         .output()
