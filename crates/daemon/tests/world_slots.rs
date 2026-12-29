@@ -569,6 +569,19 @@ fn hung_child() {
     cmd.arg("600");
     let mut child = support::GroupChild::spawn(&mut cmd).unwrap();
     slots::note_child(child.id());
+    // A step host of the test's daemon, which was asked to stop and has not.
+    let data = tempfile::tempdir().unwrap();
+    let host = data.path().join("h").join("t1r2-test");
+    std::fs::create_dir_all(&host).unwrap();
+    std::fs::write(
+        host.join("host.kv"),
+        "id=t1r2-test\nhost_pid=999999999\nchild_pid=999999999\nsock=/none\n\
+         started_ms=1\nheartbeat_ms=1\n",
+    )
+    .unwrap();
+    mason_step_host::registry::note_stop(&host, "daemon", "sent to the host");
+    slots::note_dir(data.path());
+    let _waiting = slots::waiting("the host to be stopped");
     std::thread::sleep(std::time::Duration::from_millis(20));
     assert_eq!(slots::kill_hung(std::time::Duration::from_millis(1)), 1);
     let _ = child.wait();
@@ -593,4 +606,140 @@ fn the_hung_line_reaches_the_log() {
     assert_eq!(f[2], "hung_child", "{line}");
     assert_eq!(&f[3..5], ["killed", "after"], "{line}");
     assert!(f[5].parse::<u64>().is_ok() && f[6] == "s", "{line}");
+    let details: Vec<&str> = err
+        .lines()
+        .filter_map(|l| l.strip_prefix("mason-world-hung-detail hung_child "))
+        .collect();
+    assert_eq!(details.len(), 3, "{err}");
+    assert_eq!(details[0], "waiting for: the host to be stopped");
+    assert!(
+        details[1].starts_with("host t1r2-test (child 999999999): lost")
+            && details[1].ends_with("daemon: sent to the host"),
+        "{}",
+        details[1]
+    );
+    assert!(details[2].ends_with(": SIGKILL sent"), "{}", details[2]);
+}
+
+/// Run as a child of the looker tests, in the directory `MASON_SLOTS_CHILD_DIR` names: when the
+/// first line on stdin is `hold`, take one slot first; then wait in
+/// `take` for another on a thread of its own. Says `READY` once that wait has looked or sleeps
+/// waiting for the looker's role, `GOT` when it gets its slot, and `LOOKS <n>` (its looks since
+/// the wait began) for each line on stdin, until stdin closes.
+#[test]
+fn waiter_child() {
+    let Some(dir) = std::env::var_os("MASON_SLOTS_CHILD_DIR") else {
+        return;
+    };
+    let dir = std::path::PathBuf::from(dir);
+    let mut s = String::new();
+    std::io::stdin().read_line(&mut s).unwrap();
+    let _held = (s.trim() == "hold").then(|| slots::try_take(&dir, 2).expect("a slot to hold"));
+    let before = slots::looks_in_process();
+    let path = dir.clone();
+    std::thread::spawn(move || {
+        let held = slots::take(&path, 2, LONG);
+        if held.is_some() {
+            println!("\nGOT");
+        }
+        // Held until the process ends.
+        std::mem::forget(held);
+    });
+    let end = std::time::Instant::now() + LONG;
+    while slots::looks_in_process() == before && !slots::asking(&dir) {
+        assert!(std::time::Instant::now() < end, "never waited");
+        std::thread::sleep(std::time::Duration::from_millis(5));
+    }
+    println!("\nREADY");
+    while std::io::stdin().read_line(&mut s).is_ok_and(|n| n > 0) {
+        println!("\nLOOKS {}", slots::looks_in_process() - before);
+    }
+}
+
+/// A `waiter_child` process, killed when dropped.
+struct Waiter {
+    child: support::GroupChild,
+    lines: std::sync::mpsc::Receiver<String>,
+}
+
+impl Waiter {
+    /// Start one and wait until it is waiting.
+    fn start(dir: &std::path::Path, hold: bool) -> Waiter {
+        let mut cmd = Command::new(std::env::current_exe().unwrap());
+        cmd.args(["--exact", "waiter_child", "--test-threads=1", "--nocapture"])
+            .env("MASON_SLOTS_CHILD_DIR", dir)
+            .stdin(Stdio::piped())
+            .stdout(Stdio::piped());
+        let mut child = support::GroupChild::spawn(&mut cmd).unwrap();
+        let role = if hold { "hold" } else { "wait" };
+        std::io::Write::write_all(
+            child.stdin.as_mut().unwrap(),
+            format!("{role}\n").as_bytes(),
+        )
+        .unwrap();
+        let out = child.stdout.take().unwrap();
+        let (tx, lines) = std::sync::mpsc::channel();
+        std::thread::spawn(move || {
+            for l in BufReader::new(out).lines().map_while(Result::ok) {
+                let _ = tx.send(l);
+            }
+        });
+        let w = Waiter { child, lines };
+        w.line("READY");
+        w
+    }
+
+    /// The next line that starts with `marker`.
+    fn line(&self, marker: &str) -> String {
+        loop {
+            let l = self
+                .lines
+                .recv_timeout(LONG)
+                .unwrap_or_else(|e| panic!("child never printed {marker}: {e}"));
+            if l.starts_with(marker) {
+                return l;
+            }
+        }
+    }
+
+    fn looks(&mut self) -> u64 {
+        use std::io::Write;
+        writeln!(self.child.stdin.as_mut().unwrap(), "report").unwrap();
+        self.line("LOOKS ")["LOOKS ".len()..].parse().unwrap()
+    }
+}
+
+#[test]
+fn only_one_of_many_waiting_processes_looks_for_a_slot() {
+    let dir = tempfile::tempdir().unwrap();
+    let _held: Vec<_> = std::iter::from_fn(|| slots::try_take(dir.path(), 2)).collect();
+    let mut waiters: Vec<_> = (0..4).map(|_| Waiter::start(dir.path(), false)).collect();
+    let looks: Vec<_> = waiters.iter_mut().map(Waiter::looks).collect();
+    assert_eq!(looks.iter().filter(|n| **n > 0).count(), 1, "{looks:?}");
+}
+
+#[test]
+fn a_killed_looker_is_replaced() {
+    let dir = tempfile::tempdir().unwrap();
+    let mut held: Vec<_> = std::iter::from_fn(|| slots::try_take(dir.path(), 2)).collect();
+    let mut looker = Waiter::start(dir.path(), false);
+    assert!(looker.looks() > 0);
+    let mut next = Waiter::start(dir.path(), false);
+    assert_eq!(next.looks(), 0);
+    looker.child.kill().unwrap();
+    looker.child.wait().unwrap();
+    held.pop();
+    next.line("GOT");
+}
+
+#[test]
+fn a_looker_at_its_share_lets_another_process_take_the_free_slot() {
+    let dir = tempfile::tempdir().unwrap();
+    // This process holds one of the two slots, the first child the other: its share.
+    let held = slots::try_take(dir.path(), 2).unwrap();
+    let mut at_share = Waiter::start(dir.path(), true);
+    assert!(at_share.looks() > 0);
+    let other = Waiter::start(dir.path(), false);
+    drop(held);
+    other.line("GOT");
 }

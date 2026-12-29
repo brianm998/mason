@@ -41,6 +41,7 @@ import androidx.compose.ui.platform.testTag
 import androidx.compose.ui.semantics.contentDescription
 import androidx.compose.ui.semantics.semantics
 import androidx.compose.ui.text.font.FontWeight
+import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
 import mason.monitor.*
 import mason.v1.BatchLine
@@ -293,17 +294,33 @@ internal fun LandingTaskCard(model: MonitorModel, item: TaskLanding, size: TaskC
             Column(Modifier.padding(top = theme.spacingSmall), verticalArrangement = Arrangement.spacedBy(theme.spacingSmall)) {
                 if (extra.isNotEmpty()) Text(extra, style = theme.small(color = theme.muted), modifier = Modifier.testTag("landing:extras:${item.task}"))
                 // #2827: conflict badges and the difficult chip; the evidence is the badge's description.
-                chip?.let {
-                    Text(it, style = theme.small(FontWeight.SemiBold, theme.attention),
-                        modifier = Modifier.testTag("landing:difficult:${item.task}").borderedLabel(theme.attention))
-                }
+                chip?.let { CappedLabel(it, theme.attention, Modifier.testTag("landing:difficult:${item.task}")) }
                 badges.forEach { b ->
-                    Text(b.text, style = theme.small(FontWeight.SemiBold, theme.attention),
-                        modifier = Modifier.testTag("landing:conflict:${item.task}").semantics { contentDescription = b.detail }
-                            .borderedLabel(theme.muted))
+                    key(b.detail) {
+                        CappedLabel(b.text, theme.muted,
+                            Modifier.testTag("landing:conflict:${item.task}").semantics { contentDescription = b.detail })
+                    }
                 }
             }
         }),
+    )
+}
+
+/**
+ * A conflict label or the difficult chip: at most three lines (#4279). A click on one that is cut shows all
+ * of it, and a second click cuts it again; a label that fits takes no click.
+ */
+@Composable
+private fun CappedLabel(text: String, border: Color, modifier: Modifier) {
+    val theme = LocalTheme.current
+    var expanded by remember(text) { mutableStateOf(false) }
+    var cut by remember(text) { mutableStateOf(false) }
+    Text(
+        text, style = theme.small(FontWeight.SemiBold, theme.attention),
+        maxLines = if (expanded) Int.MAX_VALUE else 3, overflow = TextOverflow.Ellipsis,
+        onTextLayout = { if (!expanded) cut = it.hasVisualOverflow },
+        modifier = modifier.let { m -> if (cut || expanded) m.clickable { expanded = !expanded } else m }
+            .borderedLabel(border),
     )
 }
 

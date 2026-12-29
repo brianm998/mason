@@ -256,6 +256,9 @@ pub struct Progress {
     pub live: Vec<String>,
     /// While the failed tests are run again: `(how many, when it started in ms)`. Not stored.
     pub rerun: Option<(u64, u64)>,
+    /// The waits of suites beside one that is working, one line each, shown with the message.
+    /// Not stored.
+    pub beside: Vec<String>,
 }
 
 /// A line of terminal output without its control sequences: CSI (`ESC [ … final`),
@@ -311,6 +314,16 @@ pub enum Change {
 impl Progress {
     /// The live lines of a step out on GitHub: while the failed tests are rerun, one line
     /// saying so with the elapsed time; else the per-job lines of the last poll.
+    /// The message, with a line for each suite that waits beside a working one.
+    pub fn message_shown(&self) -> String {
+        std::iter::once(&self.message)
+            .filter(|m| !m.is_empty())
+            .chain(&self.beside)
+            .cloned()
+            .collect::<Vec<_>>()
+            .join("\n")
+    }
+
     pub fn live_lines(&self, now_ms: u64) -> Vec<String> {
         match self.rerun {
             Some((n, since)) => vec![format!(

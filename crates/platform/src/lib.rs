@@ -13,6 +13,7 @@
 pub mod disk;
 pub mod fs;
 pub mod host;
+pub mod memory;
 pub mod net;
 pub mod process;
 pub mod shell;

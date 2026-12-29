@@ -381,6 +381,10 @@ pub fn tick(d: &Arc<Daemon>) {
             }
         }
     }
+    // The night's release scheduler (task 4291): a job of its own, since a start takes a while.
+    if crate::release_night::wants_tick(d) {
+        jobs.push((crate::release_night::ROW.into(), Job::Night, false));
+    }
     for (name, job, own) in jobs {
         if !claim(d, &name) {
             continue;
@@ -502,6 +506,7 @@ fn look_quiet(d: &Daemon, project: &str, name: &str, dur_ms: u64, now: u64) -> b
 
 enum Job {
     Cycle,
+    Night,
     Schedule(String, String),
 }
 
@@ -580,6 +585,9 @@ fn run_job(d: &Arc<Daemon>, name: &str, job: &Job) -> String {
             let v = cycle(d);
             v["summary"].as_str().unwrap_or("ran").to_string()
         }
+        Job::Night => {
+            crate::release_night::tick(d, now_ms(), crate::ci_schedule::local_offset_min())
+        }
         Job::Schedule(p, s) => {
             let spec = d
                 .project_id_by_name(p)
@@ -597,7 +605,7 @@ fn run_job(d: &Arc<Daemon>, name: &str, job: &Job) -> String {
         }
     };
     if let Ok(Some(mut row)) = d.store.schedule(name) {
-        if !matches!(job, Job::Schedule(..)) {
+        if matches!(job, Job::Cycle) {
             row.last_status = said.clone();
             row.runs += 1;
             row.last_run = now_ms();
@@ -698,11 +706,16 @@ fn accept(d: &Arc<Daemon>, name: &str, trigger: &str, force: bool) -> Result<Acc
     if name == crate::covmap::ROW {
         return crate::covmap::request(d).map(Accepted::Done);
     }
+    if name == crate::covmap::READS_ROW {
+        return crate::covmap::request_reads(d).map(Accepted::Done);
+    }
     if name.starts_with("analyst:") {
         return Err("the analyst is now the pipeline review: use `mason review run`".into());
     }
     let job = if name == "introspect" {
         Job::Cycle
+    } else if name == crate::release_night::ROW {
+        Job::Night
     } else if let Some((p, s)) = name.split_once('/') {
         Job::Schedule(p.to_string(), s.to_string())
     } else {

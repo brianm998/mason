@@ -11,17 +11,24 @@
 //! binaries' tests sat idle until their patience ran out, holding their suites' test-suite
 //! slots the whole time.
 //!
-//! In one process only one thread looks at the lock files. The [`take`]s queue up, first come
-//! first served; the one at the head looks every [`LOOK_EMPTY`] (a process holding nothing)
-//! or [`LOOK_HOLDING`], and the others sleep on a condvar of their own until they are at the
-//! head. A slot this process lets go wakes the head at once. A blocking `flock` cannot do the
-//! looking: it waits for one file of the `limit`, not for any of them, and it cannot see this
-//! process's share grow when another process goes.
+//! In one process only one thread waits to look at the lock files. The [`take`]s queue up, first
+//! come first served, and the others sleep on a condvar of their own until they are at the head.
+//! On the whole machine only one of those heads looks: the holder of the looker's role, a lock on
+//! `looker.lock`. It looks every [`LOOK_EMPTY`] (a process holding nothing) or [`LOOK_HOLDING`].
+//! The others sleep in the kernel, each with a helper thread in a blocking `flock` on that file,
+//! so their patience still runs out on time, and the kernel hands the role on when the looker
+//! gets its slot, gives up or is killed. A looker at its share or yielding passes the role on.
+//! Without the role every waiting process looked for itself, and each look opens one file per
+//! process present: with a process per test, that filled the machine with system CPU.
+//! A blocking `flock` cannot do the looking itself: it waits for one file of the `limit`, not for
+//! any of them, and it cannot see this process's share grow when another process goes. A slot
+//! this process lets go wakes its head at once.
 //!
 //! A process that lets go a slot at or above an even split ([`yields`]) leaves it alone for
 //! [`YIELD`], longer than other processes' looks are apart, so that when `limit` does not
 //! divide evenly the odd slots move round instead of staying with whoever had them first.
-//! The files and locks are the same as older builds use, and both kinds may run at once.
+//! The slot and presence files are the same as older builds use, and both kinds may run at once
+//! (an older build takes no role and looks for itself).
 
 use nix::fcntl::{Flock, FlockArg};
 use std::collections::{HashMap, VecDeque};
@@ -31,11 +38,14 @@ use std::path::{Path, PathBuf};
 use std::sync::{Arc, Condvar, Mutex, MutexGuard};
 use std::time::{Duration, Instant};
 
-/// How often the head of the queue looks while its process holds no slot, and while it does.
+/// How often the looker looks while its process holds no slot, and while it does.
 const LOOK_EMPTY: Duration = Duration::from_millis(25);
 const LOOK_HOLDING: Duration = Duration::from_millis(50);
 /// How long this process leaves a slot it let go to the others (see [`yields`]).
 const YIELD: Duration = Duration::from_millis(100);
+/// How long a process that found itself at its share leaves the role alone, unless it lets a slot
+/// go: it only has to notice that its share grew because another process went.
+const PASS: Duration = Duration::from_millis(250);
 
 /// Whether a process that now holds `own` of `limit` slots, one just let go, leaves it to the
 /// other processes for a moment: only if others are present and it already has an even
@@ -70,6 +80,7 @@ impl Drop for Held {
         let s = entry(&mut st, &self.dir);
         s.own = s.own.saturating_sub(1);
         s.released += 1;
+        s.pass_until = None;
         if yields(s.own, self.limit, s.procs_seen) {
             s.yield_until = Some(Instant::now() + YIELD);
         }
@@ -132,6 +143,12 @@ struct DirState {
     yield_until: Option<Instant>,
     /// Processes present at the last look.
     procs_seen: usize,
+    /// The looker's role, held by the head of the queue only.
+    role: Option<Flock<File>>,
+    /// A helper thread of this process is blocked waiting for the role.
+    asking: bool,
+    /// Until when this process, at its share, leaves the role to the others.
+    pass_until: Option<Instant>,
 }
 
 impl DirState {
@@ -262,6 +279,7 @@ pub fn shared_dir() -> PathBuf {
 /// this process already holds its share.
 pub fn try_take(dir: &Path, limit: usize) -> Option<Held> {
     LOOKS.with(|n| n.set(n.get() + 1));
+    PROCESS_LOOKS.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
     make_dir(dir).ok()?;
     enter(dir);
     let procs = present(dir);
@@ -461,6 +479,8 @@ struct Watched {
     test: String,
     since: Instant,
     pids: Vec<u32>,
+    /// The data directories of those daemons, whose step hosts a hang is explained by.
+    dirs: Vec<PathBuf>,
     killed: bool,
     /// What the test is waiting for right now (see [`waiting`]).
     waiting: Option<String>,
@@ -510,6 +530,7 @@ fn watch_new() -> u64 {
         test: thread_name(),
         since: Instant::now(),
         pids: vec![],
+        dirs: vec![],
         killed: false,
         waiting: None,
         said_slow: false,
@@ -524,6 +545,50 @@ pub fn note_child(pid: u32) {
     for w in watched().iter_mut().filter(|w| w.test == me) {
         w.pids.push(pid);
     }
+}
+
+/// Record that the current test thread's daemons keep their step hosts under `data_dir`.
+pub fn note_dir(data_dir: &Path) {
+    let me = thread_name();
+    for w in watched().iter_mut().filter(|w| w.test == me) {
+        if !w.dirs.iter().any(|d| d == data_dir) {
+            w.dirs.push(data_dir.to_path_buf());
+        }
+    }
+}
+
+/// One line for each step host under `data_dir`: whether its command still runs, how long ago
+/// it last beat, and the last request to stop it.
+pub fn host_lines(data_dir: &Path) -> Vec<String> {
+    use mason_step_host::registry::{now_ms, status_of, HostState};
+    let mut dirs: Vec<PathBuf> = std::fs::read_dir(data_dir.join("h"))
+        .into_iter()
+        .flatten()
+        .flatten()
+        .map(|e| e.path())
+        .collect();
+    dirs.sort();
+    dirs.iter()
+        .filter_map(|d| {
+            let s = status_of(d).ok()?;
+            let state = match &s.state {
+                HostState::Running => "running".to_string(),
+                HostState::Exited(e) => format!("exited code {} signal {}", e.code, e.signal),
+                HostState::Lost => "lost (no exit record)".to_string(),
+            };
+            let beat = s.last_heartbeat_ms.map_or("no heartbeat".to_string(), |b| {
+                format!("heartbeat {} s ago", now_ms().saturating_sub(b) / 1000)
+            });
+            let stop = std::fs::read_to_string(d.join("stops"))
+                .ok()
+                .and_then(|t| t.lines().last().map(str::to_string))
+                .map_or("no stop sent".to_string(), |l| format!("last stop: {l}"));
+            Some(format!(
+                "host {} (child {}): {state}, {beat}, {stop}",
+                s.info.id, s.info.child_pid
+            ))
+        })
+        .collect()
 }
 
 /// The daemon `pid` is gone (stopped or dropped): the watchdog must not signal it any more.
@@ -595,22 +660,39 @@ fn report_slow(after: Duration) {
 
 /// Kill the daemons (and their process groups) of every test that has held a world for longer
 /// than `max`, so its own waits fail quickly and its slot is released. Says so once per test
-/// on stderr: `mason-world-hung <held_ms> <test> killed after <s> s`. Returns how many tests
+/// on stderr: `mason-world-hung <held_ms> <test> killed after <s> s`, followed by
+/// `mason-world-hung-detail <test> <text>` lines ([`Hung::details`]). Returns how many tests
 /// it killed. A holder with no daemon recorded has nothing to kill and is left alone.
 pub fn kill_hung(max: Duration) -> usize {
     use std::io::Write;
     let hung = kill_hung_quietly(max);
     let mut err = std::io::stderr();
-    for (held, test) in &hung {
-        let _ = writeln!(err, "{}", hung_line(held.as_millis(), test, held.as_secs()));
+    for h in &hung {
+        let _ = writeln!(
+            err,
+            "{}",
+            hung_line(h.held.as_millis(), &h.test, h.held.as_secs())
+        );
+        for d in &h.details {
+            let _ = writeln!(err, "mason-world-hung-detail {} {d}", h.test);
+        }
     }
     hung.len()
 }
 
-/// [`kill_hung`] without the stderr line: each killed test with how long it held its world.
+/// A test the watchdog killed.
+pub struct Hung {
+    pub held: Duration,
+    pub test: String,
+    /// What it was waiting for, its step hosts as they were before the kill, and how the
+    /// kill of its daemons went.
+    pub details: Vec<String>,
+}
+
+/// [`kill_hung`] without the stderr lines: each killed test.
 /// For a test of the killing itself, run inside the suite: a real `mason-world-hung` line in
 /// the suite's output names a hung test and turns the whole run red.
-pub fn kill_hung_quietly(max: Duration) -> Vec<(Duration, String)> {
+pub fn kill_hung_quietly(max: Duration) -> Vec<Hung> {
     use nix::sys::signal::{kill, killpg, Signal};
     use nix::unistd::Pid;
     let mut hung = vec![];
@@ -620,12 +702,25 @@ pub fn kill_hung_quietly(max: Duration) -> Vec<(Duration, String)> {
             continue;
         }
         w.killed = true;
+        let mut details = vec![match &w.waiting {
+            Some(what) => format!("waiting for: {what}"),
+            None => "not in a wait".to_string(),
+        }];
+        details.extend(w.dirs.iter().flat_map(|d| host_lines(d)));
         for pid in &w.pids {
-            let pid = Pid::from_raw(*pid as i32);
-            let _ = killpg(pid, Signal::SIGKILL);
-            let _ = kill(pid, Signal::SIGKILL);
+            let id = Pid::from_raw(*pid as i32);
+            let group = killpg(id, Signal::SIGKILL);
+            let one = kill(id, Signal::SIGKILL);
+            details.push(match group.or(one) {
+                Ok(()) => format!("daemon {pid}: SIGKILL sent"),
+                Err(e) => format!("daemon {pid}: SIGKILL not delivered ({e})"),
+            });
         }
-        hung.push((held, w.test.clone()));
+        hung.push(Hung {
+            held,
+            test: w.test.clone(),
+            details,
+        });
     }
     hung
 }
@@ -639,9 +734,71 @@ thread_local! {
     static LOOKS: std::cell::Cell<u64> = const { std::cell::Cell::new(0) };
 }
 
+static PROCESS_LOOKS: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+
 /// How many times the calling thread has looked at the lock files for a slot.
 pub fn looks_on_this_thread() -> u64 {
     LOOKS.with(std::cell::Cell::get)
+}
+
+/// How many times any thread of this process has looked at the lock files for a slot.
+pub fn looks_in_process() -> u64 {
+    PROCESS_LOOKS.load(std::sync::atomic::Ordering::SeqCst)
+}
+
+/// Whether this process is waiting in the kernel for the looker's role in `dir`.
+pub fn asking(dir: &Path) -> bool {
+    entry(&mut state(), dir).asking
+}
+
+/// Take the looker's role for this process if it is free. Otherwise have a helper thread block
+/// until it is, unless one already does; that thread wakes the head of the queue with the role.
+fn take_role(s: &mut DirState, dir: &Path) -> bool {
+    if s.role.is_some() {
+        return true;
+    }
+    if s.asking {
+        return false;
+    }
+    // An unusable directory has no role to take: the look then finds no slot either.
+    let _ = make_dir(dir);
+    let Some(file) = open_lock(&dir.join("looker.lock")) else {
+        return true;
+    };
+    match Flock::lock(file, FlockArg::LockExclusiveNonblock) {
+        Ok(lock) => {
+            s.role = Some(lock);
+            true
+        }
+        Err((file, _)) => {
+            let dir = dir.to_path_buf();
+            s.asking = std::thread::Builder::new()
+                .name("world-looker".into())
+                .spawn(move || await_role(&dir, file))
+                .is_ok();
+            // Without a helper, look as if the role were ours rather than sleep unwoken.
+            !s.asking
+        }
+    }
+}
+
+/// Block until the role's lock is ours and give it to the head of the queue, or let it go at once
+/// when nobody waits any more.
+fn await_role(dir: &Path, mut file: File) {
+    let lock = loop {
+        match Flock::lock(file, FlockArg::LockExclusive) {
+            Ok(lock) => break Some(lock),
+            Err((back, nix::errno::Errno::EINTR)) => file = back,
+            Err(_) => break None,
+        }
+    };
+    let mut st = state();
+    let s = entry(&mut st, dir);
+    s.asking = false;
+    if !s.queue.is_empty() {
+        s.role = lock;
+        s.wake_head();
+    }
 }
 
 /// How many `take`s of this process are waiting in `dir`.
@@ -673,6 +830,10 @@ impl Drop for Turn {
     fn drop(&mut self) {
         let mut st = state();
         let s = entry(&mut st, &self.dir);
+        // The role goes with the head: it got its slot or gave up.
+        if s.queue.front().is_some_and(|(id, _)| *id == self.id) {
+            s.role = None;
+        }
         s.queue.retain(|(id, _)| *id != self.id);
         s.wake_head();
     }
@@ -683,8 +844,9 @@ impl Drop for Turn {
 /// and makes another could wait for ever if every slot were held that way, so it goes ahead.
 ///
 /// The waits of one process are served in the order they came, and only the oldest looks at
-/// the lock files. The queue and the count of slots let go are read under the same mutex the
-/// condvars wait on, so no wakeup is lost between a look and the sleep after it.
+/// the lock files, and only while its process has the looker's role. The queue, the role and the
+/// count of slots let go are read under the same mutex the condvars wait on, so no wakeup is lost
+/// between a look and the sleep after it.
 pub fn take(dir: &Path, limit: usize, patience: Duration) -> Option<Held> {
     let _waiting = join(dir);
     let end = Instant::now() + patience;
@@ -695,13 +857,19 @@ pub fn take(dir: &Path, limit: usize, patience: Duration) -> Option<Held> {
         let now = Instant::now();
         let s = entry(&mut st, dir);
         let head = s.queue.front().is_some_and(|(id, _)| *id == turn.id);
-        let pause = if !head {
+        let hold_off = s
+            .yield_until
+            .max(s.pass_until)
+            .filter(|u| *u > now && now < end);
+        let pause = if let (true, Some(until)) = (head, hold_off) {
+            s.role = None;
+            until.min(end) - now
+        } else if !head || !take_role(s, dir) {
+            // Woken at the head of the queue, or with the role.
             if now >= end {
                 return None;
             }
             end - now
-        } else if let Some(until) = s.yield_until.filter(|u| *u > now && now < end) {
-            until.min(end) - now
         } else {
             let released = s.released;
             drop(st);
@@ -717,7 +885,15 @@ pub fn take(dir: &Path, limit: usize, patience: Duration) -> Option<Held> {
             if s.released != released {
                 continue;
             }
-            let look = if s.own == 0 { LOOK_EMPTY } else { LOOK_HOLDING };
+            let look = if s.own >= share(limit, s.procs_seen) {
+                s.role = None;
+                s.pass_until = Some(now + PASS);
+                PASS
+            } else if s.own == 0 {
+                LOOK_EMPTY
+            } else {
+                LOOK_HOLDING
+            };
             look.min(end - now)
         };
         st = turn

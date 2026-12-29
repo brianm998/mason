@@ -8,6 +8,7 @@ cd "$(git rev-parse --show-toplevel)"
 cargo build -q --workspace --bins
 bin=$PWD/target/debug/mason
 root=$(mktemp -d /tmp/mason-s2804.XXXXXX)
+e2e_env "$root"
 trap 'rm -rf "$root"' EXIT
 pkg=$root/pkg
 mkdir -p "$pkg/Sources/P" "$pkg/Tests/PTests"

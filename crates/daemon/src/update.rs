@@ -784,11 +784,20 @@ pub fn resolve_green(
     })?;
     let commits: Vec<String> = log.lines().map(String::from).collect();
     // Beside the present green: a commit the rolling full test found fully tested (#3750).
-    let whole = |c: &str| match proof_in(d, GREEN_SUITES, c) {
-        Proof::Untested if fully_tested(d, c) => Proof::Green,
-        p => p,
+    // The commit's verdict says it first (#4318): green counts, a red of a test not yet on the
+    // known-red ledger does not.
+    let whole = |c: &str| {
+        crate::base_verdict::update_proof(d, c).unwrap_or_else(|| {
+            match proof_in(d, GREEN_SUITES, c) {
+                Proof::Untested if fully_tested(d, c) => Proof::Green,
+                p => p,
+            }
+        })
     };
-    pick_green(&commits, &whole, &|c| proof_in(d, URGENT_SUITES, c), urgent)
+    let own = |c: &str| {
+        crate::base_verdict::update_proof(d, c).unwrap_or_else(|| proof_in(d, URGENT_SUITES, c))
+    };
+    pick_green(&commits, &whole, &own, urgent)
 }
 
 /// `resolve`, for a daemon that has the test record a green channel reads.

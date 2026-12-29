@@ -13,7 +13,7 @@
 
 use crate::daemon::Daemon;
 use crate::suites::LandingGroups;
-use mason_core::{Effect, EventKind, Priority, ProjectId, TaskId, TrustSource};
+use mason_core::{ProjectId, TaskId};
 use mason_definition::Definition;
 use mason_landing::config::LandingConfig;
 use mason_landing::git;
@@ -563,53 +563,34 @@ fn record(
     );
     let short = item.tip.get(..10).unwrap_or(&item.tip);
     let why = format!("`{test}` of `{suite}` fails after an untested landing");
-    let fix = {
-        let _g = crate::basecheck::FILING
-            .lock()
-            .unwrap_or_else(|e| e.into_inner());
-        match crate::basecheck::existing_fix_in(d, pid, project, test) {
-            Some(crate::basecheck::Fix::Task(n)) => {
-                crate::base_fix_once::add_evidence(
-                    d,
-                    n,
-                    &crate::base_fix_once::evidence(item.batch, &item.tip, &why),
-                );
-                Some(n)
-            }
-            _ => {
-                let tasks = hashes(&item.tasks);
-                let tail: String = notes.join("\n").chars().take(3000).collect();
-                let body = crate::basecheck::with_regression_note(format!(
-                    "`{test}` of `{suite}` fails on {project}'s base at {}: task {tasks} landed \
-                     in batch #{} without its tests (skipped by the owner). It fails there twice \
-                     and not on the parent tip {}. Batches excuse it from the known-red ledger \
-                     until this is fixed.\n\nOutput:\n```\n{tail}\n```\n\n{}\n",
-                    item.tip,
-                    item.batch,
-                    item.parent,
-                    crate::redfix::mark_line(&crate::redfix::signature(suite, &item.tip)),
-                ));
-                d.emit(EventKind::TaskFiled {
-                    project: pid,
-                    title: format!("{test} fails on {short}"),
-                    body,
-                    priority: Priority::Urgent,
-                    trust: TrustSource::Owner,
-                    explored: false,
-                    proposed: false,
-                    blockers: vec![],
-                    not_before: None,
-                })
-                .ok()
-                .and_then(|a| {
-                    a.effects.iter().find_map(|e| match e {
-                        Effect::TaskCreated { task } => Some(task.0),
-                        _ => None,
-                    })
-                })
-            }
-        }
+    let mut red = crate::incident::Red::new(pid, suite, &item.tip);
+    red.names = vec![test.to_string()];
+    red.error = &error;
+    let output = notes.join("\n");
+    red.output = &output;
+    red.evidence = crate::base_fix_once::evidence(item.batch, &item.tip, &why);
+    let known = || match crate::basecheck::existing_fix_in(d, pid, project, test) {
+        Some(crate::basecheck::Fix::Task(n)) => Some(n),
+        _ => None,
     };
+    let fix = crate::incident::report(d, &red, known, || {
+        let tasks = hashes(&item.tasks);
+        let tail: String = output.chars().take(3000).collect();
+        let body = crate::basecheck::with_regression_note(format!(
+            "`{test}` of `{suite}` fails on {project}'s base at {}: task {tasks} landed \
+             in batch #{} without its tests (skipped by the owner). It fails there twice \
+             and not on the parent tip {}. Batches excuse it from the known-red ledger \
+             until this is fixed.\n\nOutput:\n```\n{tail}\n```\n\n{}\n",
+            item.tip,
+            item.batch,
+            item.parent,
+            crate::redfix::mark_line(&crate::redfix::signature(suite, &item.tip)),
+        ));
+        Some(crate::incident::Filing::urgent(
+            format!("{test} fails on {short}"),
+            body,
+        ))
+    });
     if let Some(n) = fix {
         let _ = d.store.ledger_set_fix(suite, test, n);
     }

@@ -207,6 +207,8 @@ struct Settled {
     /// The files of the deleted scripts, when every named test is one: a started task with
     /// nothing else on its branch can be cancelled.
     all_deleted: Option<Vec<String>>,
+    /// The commit that shows it: green there, or the script gone.
+    at: String,
 }
 
 /// Is every one of `tests`, red at `base`, green later or deleted since?
@@ -215,6 +217,7 @@ fn settled(d: &Daemon, project: ProjectId, base: &str, tests: &[String]) -> Opti
     let mut green = None;
     let (mut lines, mut reasons, mut scripts) = (vec![], vec![], vec![]);
     let mut tip = None;
+    let mut deleted = None;
     for test in tests {
         if let Some(g) = green_after(d, project, base, test) {
             if !regressed(d, project, base, test) {
@@ -229,9 +232,11 @@ fn settled(d: &Daemon, project: ProjectId, base: &str, tests: &[String]) -> Opti
         let sha = deleted_at(&p.path, base, tip.as_deref()?.trim(), &path)?;
         lines.push(deleted_line(test, &sha));
         reasons.push(format!("`{test}` deleted on develop at {sha}"));
+        deleted = Some(sha);
         scripts.push(path);
     }
     let all_deleted = (green.is_none() && !scripts.is_empty()).then_some(scripts);
+    let at = green.clone().or(deleted).unwrap_or_default();
     if let Some(g) = green {
         lines.push(moot_line(&g));
         reasons.push(format!("fixed on develop at {g} (test green there)"));
@@ -240,6 +245,7 @@ fn settled(d: &Daemon, project: ProjectId, base: &str, tests: &[String]) -> Opti
         lines,
         why: reasons.join(", "),
         all_deleted,
+        at,
     })
 }
 
@@ -309,6 +315,7 @@ pub fn sweep(d: &Arc<Daemon>) -> Vec<u64> {
             {
                 continue;
             }
+            crate::incident::closed_by(d, t.project, t.id.0, &found.at);
         } else {
             crate::repeatred::deliver(
                 &d.task_dir(t.id),

@@ -39,6 +39,10 @@ fn scripted(prompt: &str) -> Option<Option<Value>> {
 
 /// Ask `prompt` of a light session reading `wt`, on behalf of `task` (whose project's account
 /// pays). `None` when there is no usable reply.
+///
+/// The session waits for a slot of the account for as long as `wanted` says so. `on_wait` hears
+/// why it waits, and `None` when a slot it waited for is granted.
+#[allow(clippy::too_many_arguments)]
 pub fn ask(
     d: &Arc<Daemon>,
     task: TaskId,
@@ -46,7 +50,29 @@ pub fn ask(
     wt: &Path,
     tag: &str,
     prompt: &str,
+    wanted: &dyn Fn() -> bool,
+    on_wait: &mut dyn FnMut(Option<&str>),
 ) -> Option<Value> {
+    let needs = crate::sched::needs_of(&BTreeMap::new(), Some(&p.account));
+    let rank = mason_scheduler::Rank::new(false, 0, 3, now_ms(), task.0, false).debt();
+    let mut waited = false;
+    let slot = d
+        .broker
+        .acquire(
+            task,
+            &format!("#{} {tag}", task.0),
+            rank,
+            needs,
+            wanted,
+            &mut |why| {
+                waited = true;
+                on_wait(Some(why));
+            },
+        )
+        .ok()?;
+    if waited {
+        on_wait(None);
+    }
     if let Some(r) = scripted(prompt) {
         return r;
     }
@@ -73,22 +99,6 @@ pub fn ask(
     spec.tool_timeout = Duration::from_secs(120);
     spec.deadline = Some(Duration::from_secs(600));
     spec.run_key = Some(key);
-    let needs = crate::sched::needs_of(&BTreeMap::new(), Some(&p.account));
-    let rank = mason_scheduler::Rank::new(false, 0, 3, now_ms(), task.0, false).debt();
-    let slot = match d.broker.acquire(
-        task,
-        &format!("#{} {tag}", task.0),
-        rank,
-        needs,
-        &|| true,
-        &mut |_why| {},
-    ) {
-        Ok(s) => s,
-        Err(_) => {
-            contract.shutdown();
-            return None;
-        }
-    };
     let adapter = crate::jobs::adapter_for(d, p, wt);
     let runner = StepRunner::new(adapter.as_ref(), RunnerConfig::default());
     let report = runner.run(spec, &contract);

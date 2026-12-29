@@ -11,6 +11,7 @@
 //! too), so there is one implementation of every operation.
 
 use crate::daemon::Daemon;
+use crate::slow_views::{Sample, Why};
 use crate::views::{summarize, Ctx};
 use axum::extract::ws::{Message, WebSocket, WebSocketUpgrade};
 use axum::extract::State as Shared;
@@ -20,11 +21,12 @@ use mason_core::*;
 use mason_protocol::{
     client_message::Body as C, command::Body as Cmd, server_message::Body as S, *,
 };
+use mason_store::{measure_reads, ReadMeasure};
 use serde_json::{json, Value};
 use std::collections::HashMap;
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::Arc;
-use std::time::Duration;
+use std::time::{Duration, Instant};
 use tower::ServiceExt;
 
 /// Further behind than this and a client gets a snapshot instead of the events.
@@ -205,20 +207,83 @@ fn decode(msg: &Message) -> Option<(Encoding, Result<ClientMessage, String>)> {
 /// name the page: its views are those outside that set. With none, Home counts as the page, and
 /// Releases (which every page asks for) goes ahead of it, being all the Releases page shows.
 fn build_order(views: &[ViewKind]) -> Vec<ViewKind> {
-    use ViewKind::{Header, Home, Releases, Sidebar, Usage};
-    let general = |k: ViewKind| matches!(k, Header | Sidebar | Home | Usage | Releases);
     let has_page = views.iter().any(|k| !general(*k));
     let mut ordered = views.to_vec();
     // A stable sort: views of one rank keep the client's order.
-    ordered.sort_by_key(|k| match *k {
+    ordered.sort_by_key(|k| rank(*k, has_page));
+    ordered
+}
+
+/// `build_order`'s rank of one view; `has_page` says the list has a view that is not general.
+/// Ranks 0 and 1 are the page on screen.
+fn rank(k: ViewKind, has_page: bool) -> u8 {
+    use ViewKind::{Header, Home, Releases, Sidebar};
+    match k {
         k if !general(k) => 0,
         Releases if !has_page => 0,
         Home if !has_page => 1,
         Sidebar => 2,
         Header => 3,
         _ => 4,
-    });
-    ordered
+    }
+}
+
+/// A view every page shows.
+fn general(k: ViewKind) -> bool {
+    use ViewKind::{Header, Home, Releases, Sidebar, Usage};
+    matches!(k, Header | Sidebar | Home | Usage | Releases)
+}
+
+/// What asked for views, and when.
+#[derive(Clone, Copy)]
+struct Ask {
+    at: Instant,
+    why: Why,
+}
+
+impl Ask {
+    fn now(why: Why) -> Ask {
+        Ask {
+            at: Instant::now(),
+            why,
+        }
+    }
+}
+
+/// How one built view came to be, until it is handed to the socket.
+struct Timing {
+    ask: Ask,
+    kind: ViewKind,
+    project: String,
+    page: bool,
+    /// When its build began, and how long its reads waited for a connection.
+    started: Instant,
+    store_wait: Duration,
+}
+
+/// The view is about to be handed to the socket: record how long it took.
+fn note_view(d: &Daemon, t: Timing) {
+    let total = t.ask.at.elapsed();
+    let queue = t.started.saturating_duration_since(t.ask.at).min(total);
+    let store = t.store_wait.min(total - queue);
+    let holder = d
+        .slow_views
+        .is_slow(total)
+        .then(|| d.store.longest_hold_since(t.ask.at))
+        .flatten();
+    d.slow_views.record(
+        crate::daemon::now_ms(),
+        Sample {
+            kind: format!("{:?}", t.kind),
+            project: t.project,
+            why: t.ask.why,
+            page: t.page,
+            queue,
+            store,
+            build: total - queue - store,
+            holder,
+        },
+    );
 }
 
 /// Whether a view's content follows `Subscribe.project` and `projects`. A new kind is taken
@@ -242,16 +307,20 @@ fn project_scoped(kind: ViewKind) -> bool {
 fn build_views(
     d: &Daemon,
     sub: &Sub,
+    ask: Ask,
     wanted: impl Fn() -> bool,
-    mut emit: impl FnMut(u64, View) -> bool,
+    mut emit: impl FnMut(u64, View, Timing) -> bool,
 ) -> u64 {
-    let seq = d.store.last_seq().unwrap_or(0);
+    // What comes before the first view is part of its build.
+    let mut begun = Some(Instant::now());
+    let (seq, mut setup) = measure_reads(|| d.store.last_seq().unwrap_or(0));
     if !wanted() {
         return seq;
     }
     let Ok(w) = d.world() else {
         return seq;
     };
+    let has_page = sub.views.iter().any(|k| !general(*k));
     let mut ctx = Ctx::new(d, &w);
     ctx.row_bodies = sub.row_bodies;
     ctx.release = sub.release;
@@ -267,16 +336,28 @@ fn build_views(
         if !wanted() {
             break;
         }
-        let view = ctx.view(
-            *k,
-            &sub.project,
-            sub.task,
-            &sub.editor_step,
-            sub.cpu_span_ms,
-            sub.disk_span_ms,
-        );
+        let started = begun.take().unwrap_or_else(Instant::now);
+        let (view, reads) = measure_reads(|| {
+            ctx.view(
+                *k,
+                &sub.project,
+                sub.task,
+                &sub.editor_step,
+                sub.cpu_span_ms,
+                sub.disk_span_ms,
+            )
+        });
+        let ReadMeasure { wait } = std::mem::take(&mut setup);
         if let Some(v) = view {
-            if !emit(seq, v) {
+            let timing = Timing {
+                ask,
+                kind: *k,
+                project: sub.project.clone(),
+                page: rank(*k, has_page) <= 1,
+                started,
+                store_wait: wait + reads.wait,
+            };
+            if !emit(seq, v, timing) {
                 break;
             }
         }
@@ -285,14 +366,15 @@ fn build_views(
 }
 
 /// The current views for a subscription, all at once.
-fn compute(d: &Daemon, sub: &Sub) -> (u64, Vec<View>) {
+fn compute(d: &Daemon, sub: &Sub, ask: Ask) -> (u64, Vec<(View, Timing)>) {
     let mut views = vec![];
     let seq = build_views(
         d,
         sub,
+        ask,
         || true,
-        |_, v| {
-            views.push(v);
+        |_, v, t| {
+            views.push((v, t));
             true
         },
     );
@@ -364,6 +446,8 @@ async fn talk(
     // The first frame must be a hello, and decides the encoding.
     let first = tokio::time::timeout(Duration::from_secs(10), sock.recv()).await;
     let Ok(Some(Ok(msg))) = first else { return };
+    // A snapshot is asked for by the hello.
+    let greeted = Ask::now(Why::Snapshot);
     if let Some(p) = &peer {
         if !device_is_live(&d, p.device).await {
             return;
@@ -515,10 +599,19 @@ async fn talk(
             );
             // Never an empty snapshot: wait for room, and failing that close, so
             // the client reconnects (and says so) rather than drawing nothing.
-            let Ok((seq, views)) = on_view_pool(&d, move || compute(&d2, &sub_views)).await else {
+            let Ok((seq, views)) =
+                on_view_pool(&d, move || compute(&d2, &sub_views, greeted)).await
+            else {
                 return;
             };
             sent = seq.max(last);
+            let views = views
+                .into_iter()
+                .map(|(v, t)| {
+                    note_view(&d, t);
+                    v
+                })
+                .collect();
             if !send(&d, sock, server(S::Snapshot(Snapshot { seq, views })), enc).await {
                 return;
             }
@@ -537,7 +630,7 @@ async fn talk(
             if !send(&d, sock, server(S::Events(Events { events })), enc).await {
                 return;
             }
-            match push_views(&d, sock, &sub, enc).await {
+            match push_views(&d, sock, &sub, greeted, enc).await {
                 Push::Closed => return,
                 Push::Busy => owed = true,
                 Push::Sent => {}
@@ -580,6 +673,10 @@ async fn talk(
     let mut last_rebuild: Option<tokio::time::Instant> = None;
     let mut last_gap = std::time::Duration::ZERO;
     let mut gap_wait = false;
+    // What the next rebuild serves (the oldest event not yet served), and what the running one
+    // does.
+    let mut ask: Option<Ask> = None;
+    let mut launched: Option<Ask> = None;
     macro_rules! rebuild {
         () => {
             if pending {
@@ -598,7 +695,9 @@ async fn talk(
                     views: build_order(&sub.views),
                     ..sub.clone()
                 };
-                spawn_rebuild(&d, &out_tx, ordered, sent, &gen);
+                let serving = ask.take().unwrap_or_else(|| Ask::now(Why::Event));
+                launched = Some(serving);
+                spawn_rebuild(&d, &out_tx, ordered, serving, sent, &gen);
             }
         };
     }
@@ -616,6 +715,7 @@ async fn talk(
         tokio::select! {
             _ = badge_tick.tick(), if sub.views.iter().any(|v| matches!(
                 v, ViewKind::Sidebar | ViewKind::Home | ViewKind::TaskGraph | ViewKind::TaskDetail)) => {
+                ask.get_or_insert_with(|| Ask::now(Why::Event));
                 rebuild!();
             }
             // A rebuild that waited out the gap.
@@ -636,11 +736,12 @@ async fn talk(
                         if !send(&d, sock, server(S::Events(Events { events })), enc).await { return }
                     }
                     // Stale if the subscription has changed since it was built.
-                    Out::View { gen: g, seq, view } => {
-                        if g == gen.load(Ordering::SeqCst)
-                            && !send_views(&d, sock, seq, vec![*view], &mut shown, enc).await
-                        {
-                            return;
+                    Out::View { gen: g, seq, view, timing } => {
+                        if g == gen.load(Ordering::SeqCst) {
+                            note_view(&d, *timing);
+                            if !send_views(&d, sock, seq, vec![*view], &mut shown, enc).await {
+                                return;
+                            }
                         }
                     }
                     Out::Rebuilt { gen: g, at, ok } => {
@@ -651,6 +752,7 @@ async fn talk(
                         if !ok {
                             owed = true;
                             dirty = false;
+                            ask = launched.or(ask);
                             continue;
                         }
                         if g != gen.load(Ordering::SeqCst) {
@@ -664,9 +766,10 @@ async fn talk(
                     }
                     // The pool had no room for the newly asked-for views: they are owed, and a
                     // rebuild brings them.
-                    Out::FirstRefused { gen: g } => {
+                    Out::FirstRefused { gen: g, ask: refused } => {
                         if g == gen.load(Ordering::SeqCst) {
                             owed = true;
+                            ask = Some(refused);
                         }
                     }
                 }
@@ -683,6 +786,7 @@ async fn talk(
                         if !send(&d, sock, server(S::Pong(Pong { nonce: p.nonce })), enc).await { return }
                     }
                     Ok(ClientMessage { body: Some(C::Subscribe(s)) }) => {
+                        let asked_at = Instant::now();
                         let old = std::mem::replace(&mut sub, Sub {
                             views: s.views.iter().filter_map(|v| ViewKind::try_from(*v).ok()).collect(),
                             project: s.project,
@@ -726,8 +830,12 @@ async fn talk(
                         if moved || !first.is_empty() {
                             shown.hash.clear();
                         }
+                        let why = if moved { Why::ProjectChange } else { Why::NewPage };
+                        let subscribed = Ask { at: asked_at, why };
+                        // With nothing to build first, the rebuild is what was asked for.
+                        ask = first.is_empty().then_some(subscribed);
                         if !first.is_empty() {
-                            spawn_first(&d, &out_tx, Sub { views: first, ..sub.clone() }, &gen);
+                            spawn_first(&d, &out_tx, Sub { views: first, ..sub.clone() }, subscribed, &gen);
                         }
                         // Then the rest, as one rebuild once any running one lands. A new
                         // subscription is not held back by the gap.
@@ -810,6 +918,7 @@ async fn talk(
                     Ok(_) | Err(tokio::sync::broadcast::error::RecvError::Lagged(_)) => {}
                     Err(_) => return,
                 }
+                ask.get_or_insert_with(|| Ask::now(Why::Event));
                 // A burst of events is one update.
                 tokio::time::sleep(Duration::from_millis(10)).await;
                 while bus.try_recv().is_ok() {}
@@ -920,6 +1029,7 @@ enum Out {
         gen: u64,
         seq: u64,
         view: Box<View>,
+        timing: Box<Timing>,
     },
     /// A rebuild ended at `at`; not `ok` if it never ran or was lost.
     Rebuilt {
@@ -930,6 +1040,7 @@ enum Out {
     /// The newly asked-for views were never built.
     FirstRefused {
         gen: u64,
+        ask: Ask,
     },
 }
 
@@ -939,16 +1050,24 @@ fn stream_views(
     d: &Daemon,
     out: &tokio::sync::mpsc::UnboundedSender<Out>,
     sub: &Sub,
+    ask: Ask,
     gen: u64,
     latest: &AtomicU64,
 ) {
     build_views(
         d,
         sub,
+        ask,
         || latest.load(Ordering::SeqCst) == gen,
-        |seq, v| {
-            let view = Box::new(v);
-            out.send(Out::View { gen, seq, view }).is_ok()
+        |seq, v, t| {
+            let (view, timing) = (Box::new(v), Box::new(t));
+            out.send(Out::View {
+                gen,
+                seq,
+                view,
+                timing,
+            })
+            .is_ok()
         },
     );
 }
@@ -957,6 +1076,7 @@ fn spawn_rebuild(
     d: &Arc<Daemon>,
     out: &tokio::sync::mpsc::UnboundedSender<Out>,
     sub: Sub,
+    ask: Ask,
     after: u64,
     latest: &Arc<AtomicU64>,
 ) {
@@ -973,7 +1093,7 @@ fn spawn_rebuild(
                 if !events.is_empty() {
                     let _ = out2.send(Out::Events(events));
                 }
-                stream_views(&d2, &out2, &sub, gen, &latest);
+                stream_views(&d2, &out2, &sub, ask, gen, &latest);
             })
             .await
             .is_ok();
@@ -987,6 +1107,7 @@ fn spawn_first(
     d: &Arc<Daemon>,
     out: &tokio::sync::mpsc::UnboundedSender<Out>,
     sub: Sub,
+    ask: Ask,
     latest: &Arc<AtomicU64>,
 ) {
     let (d, out, latest) = (d.clone(), out.clone(), latest.clone());
@@ -996,10 +1117,10 @@ fn spawn_first(
         let (d2, out2) = (d.clone(), out.clone());
         let res = d
             .view_pool
-            .run(move || stream_views(&d2, &out2, &sub, gen, &latest))
+            .run(move || stream_views(&d2, &out2, &sub, ask, gen, &latest))
             .await;
         if res.is_err() {
-            let _ = out.send(Out::FirstRefused { gen });
+            let _ = out.send(Out::FirstRefused { gen, ask });
         }
     };
     tokio::spawn(crate::loop_label::labelled(
@@ -1078,7 +1199,13 @@ enum Push {
     Closed,
 }
 
-async fn push_views(d: &Arc<Daemon>, sock: &mut WebSocket, sub: &Sub, e: Encoding) -> Push {
+async fn push_views(
+    d: &Arc<Daemon>,
+    sock: &mut WebSocket,
+    sub: &Sub,
+    ask: Ask,
+    e: Encoding,
+) -> Push {
     let (d2, s2) = (
         d.clone(),
         Sub {
@@ -1101,10 +1228,11 @@ async fn push_views(d: &Arc<Daemon>, sock: &mut WebSocket, sub: &Sub, e: Encodin
             owner: sub.owner,
         },
     );
-    let Ok((seq, views)) = d.view_pool.run(move || compute(&d2, &s2)).await else {
+    let Ok((seq, views)) = d.view_pool.run(move || compute(&d2, &s2, ask)).await else {
         return Push::Busy;
     };
-    for v in views {
+    for (v, timing) in views {
+        note_view(d, timing);
         if !send(
             d,
             sock,

@@ -15,6 +15,11 @@ SCRIPT = os.path.join(HERE, "..", "test-shard.py")
 
 FAKE_CARGO = """#!/bin/sh
 echo "$@" >> "$FAKE_CARGO_LOG"
+if [ "$1" = build ]; then
+  mkdir -p "$CARGO_TARGET_DIR/debug"
+  while [ $# -gt 0 ]; do [ "$1" = --bin ] && : > "$CARGO_TARGET_DIR/debug/$2"; shift; done
+  exit 0
+fi
 T="$FAKE_TARGET/debug/deps"
 mkdir -p "$T"
 for n in alpha beta; do
@@ -101,6 +106,39 @@ class PrebuiltTest(unittest.TestCase):
         self.assertNotEqual(r.returncode, 0)
         self.assertIn(gone, r.stderr)
         self.assertEqual(fx.cargo_calls(), [])
+
+    def _run_in_another_slot(self, fx, *select):
+        """Run shard 2 from fx.out with a target directory other than the one it was built in."""
+        other = os.path.join(fx.tmp.name, "slot-2")
+        e = fx.env()
+        e.update(FAKE_TARGET=other, CARGO_TARGET_DIR=other,
+                 MASON_GATES=os.path.join(HERE, "..", ".."))
+        r = subprocess.run([sys.executable, "-I", SCRIPT, "--run-json", fx.run_json, "--prebuilt", fx.out,
+                            "--shard", "2", "--", "cargo", "test", *select, "--lib"],
+                           capture_output=True, text=True, env=e, cwd=fx.tmp.name)
+        return r, other
+
+    def test_a_shard_in_another_slot_builds_there_and_leaves_the_build_slot_alone(self):
+        fx = Fixture()
+        self.assertEqual(fx.sh("--emit-manifest", fx.out).returncode, 0)
+        shutil.rmtree(fx.target)
+        open(fx.log, "w").close()
+        r, _ = self._run_in_another_slot(fx)
+        self.assertEqual(r.returncode, 0, r.stdout + r.stderr)
+        self.assertIn("building here instead", r.stdout)
+        self.assertIn("test t_alpha_two ... ok", r.stdout)
+        self.assertIn("test t_beta_two ... ok", r.stdout)
+        self.assertEqual(len(fx.cargo_calls()), 1)
+        self.assertFalse(os.path.exists(fx.target))
+
+    def test_a_shard_in_another_slot_builds_the_helpers_there(self):
+        fx = Fixture()
+        self.assertEqual(fx.sh("--emit-manifest", fx.out).returncode, 0)
+        subprocess.run(["git", "init", "-q", fx.tmp.name], check=True)
+        r, other = self._run_in_another_slot(fx, "-p", "mason-daemon")
+        self.assertEqual(r.returncode, 0, r.stdout + r.stderr)
+        for name in self._load().helper_names():
+            self.assertTrue(os.path.isfile(os.path.join(other, "debug", name)), name)
 
     def _load(self):
         spec = importlib.util.spec_from_file_location("test_shard", SCRIPT)

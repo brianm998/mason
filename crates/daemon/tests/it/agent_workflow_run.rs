@@ -1,0 +1,233 @@
+// SPDX-License-Identifier: GPL-3.0-or-later
+
+//! `run_workflow` (task 4303): a develop agent starts a listed workflow on its own head,
+//! against `fake-github`.
+
+use crate::ci_fetch::Fake;
+use crate::support;
+use mason_core::*;
+use mason_daemon::agentrun::Request;
+use mason_daemon::Daemon;
+use mason_definition::builtin::BUILTIN;
+use mason_definition::AgentRun;
+use serde_json::{json, Value};
+use std::collections::BTreeMap;
+use std::sync::Arc;
+use support::*;
+
+/// A world with `fake-github` as the project's CI and `wgpu.yml` listed on the base branch.
+fn world(test_cmd: &str, script: Value) -> (Scratch, Fake) {
+    let f = Fake::start();
+    let s = Scratch::new(test_cmd, script);
+    f.put("origin-path", s.origin.display().to_string());
+    s.write_project("scratch", test_cmd, &f.ci_section());
+    let def =
+        format!("{BUILTIN}\n[ci.agent_runs.\"wgpu.yml\"]\ninputs = {{ dry_run = \"true\" }}\n");
+    s.push_files(&[(".mason/mason.toml", &def)], "list wgpu.yml");
+    (s, f)
+}
+
+/// The run the next dispatch makes, and its jobs.
+fn prepare_run(f: &Fake, conclusion: Option<&str>) {
+    f.put("dispatch-run.json", run_json(conclusion, "$REF"));
+    f.put(
+        "jobs-700.json",
+        json!([
+            {"id": 7001, "name": "linux", "status": "completed", "conclusion": "success"},
+            {"id": 7002, "name": "windows", "status": "completed", "conclusion": "failure"},
+        ])
+        .to_string(),
+    );
+    f.put("log-7002.txt", "the windows build broke\n");
+}
+
+fn run_json(conclusion: Option<&str>, sha: &str) -> String {
+    json!({"id": 700, "name": "wgpu", "head_sha": sha, "event": "workflow_dispatch",
+           "status": if conclusion.is_some() { "completed" } else { "in_progress" },
+           "conclusion": conclusion, "html_url": "https://github.com/o/r/actions/runs/700",
+           "created_at": "2026-01-01T00:00:00Z"})
+    .to_string()
+}
+
+fn read(f: &Fake, name: &str) -> String {
+    std::fs::read_to_string(f.dir.path().join(name)).unwrap_or_default()
+}
+
+/// Develop: commit, start the workflow, end the turn; resumed, keep the note and submit.
+fn script(note: &std::path::Path) -> Value {
+    json!({"steps": {"explore": [explore_turn()], "develop": [
+        [
+            {"sh": TASK_SCRIPT_COMMIT},
+            {"call": {"tool": "run_workflow", "args": {"workflow": "wgpu.yml"}}}
+        ],
+        [
+            {"sh": format!("printf '%s' \"$FAKE_PROMPT\" > '{}'", note.display())},
+            {"call": {"tool": "submit_change", "args": {"summary": "added hello.txt", "head": "$HEAD"}}}
+        ]
+    ]}})
+}
+
+fn landed(d: &Arc<Daemon>, t: TaskId) -> bool {
+    task_of(d, t).landed == Some(LandedOutcome::Merged)
+}
+
+#[test]
+fn a_listed_workflow_runs_on_the_branch_head_with_the_listed_inputs() {
+    let out = tempfile::tempdir().unwrap();
+    let note = out.path().join("note");
+    let (s, f) = world("true", script(&note));
+    prepare_run(&f, Some("failure"));
+    let d = s.start();
+    let t = file_task(&d, "Add hello");
+    wait_for("the task to land", 180, || landed(&d, t));
+
+    let dispatches = read(&f, "dispatch.log");
+    let body: Value = serde_json::from_str(dispatches.trim()).expect("one dispatch");
+    assert_eq!(body["inputs"], json!({"dry_run": "true"}));
+    assert_eq!(body["ref"], format!("mason/agent-run/scratch/t{}-1", t.0));
+    let tested = read(&f, "dispatch-refs.log").trim().to_string();
+    let said = std::fs::read_to_string(&note).unwrap();
+    assert!(said.contains(&format!("tested commit {tested}.")), "{said}");
+    assert!(!said.contains("did not test"), "{said}");
+    assert!(said.contains("`linux`: success"), "{said}");
+    assert!(said.contains("`windows`: failure; log: "), "{said}");
+    let log = d.task_dir(t).join("ci/run-700/job-7002.log");
+    assert!(said.contains(&log.display().to_string()), "{said}");
+    // The run ref is gone once the run is answered.
+    assert_eq!(
+        sh(&s.origin, &["for-each-ref", "refs/heads/mason/agent-run"]).trim(),
+        ""
+    );
+}
+
+#[test]
+fn an_unlisted_workflow_an_unapproved_workflow_edit_and_an_outside_task_are_refused() {
+    let (s, f) = world("true", json!({"steps": {}}));
+    let d = s.start();
+    let pid = d.project_id_by_name("scratch").unwrap();
+    let wt = s.repo.clone();
+    sh(&wt, &["checkout", "-q", "-b", "work"]);
+    let commit = |path: &str, text: &str| {
+        std::fs::create_dir_all(wt.join(path).parent().unwrap()).unwrap();
+        std::fs::write(wt.join(path), text).unwrap();
+        sh(&wt, &["add", "-A"]);
+        sh(&wt, &["commit", "-q", "-m", path]);
+    };
+    commit("a.txt", "a");
+    let request = |trust| Request {
+        d: d.clone(),
+        project: d.project(pid).unwrap().clone(),
+        listed: BTreeMap::from([(
+            "wgpu.yml".to_string(),
+            AgentRun {
+                inputs: vec![],
+                max_per_task: 1,
+            },
+        )]),
+        task: 999,
+        run: 1,
+        trust,
+        wt: wt.clone(),
+    };
+    let r = request(TrustSource::Owner);
+    let card = |file: &str| json!({"options": [{"owner_steps": [{"run": format!("gh workflow run {file} -R o/r")}]}]});
+
+    let e = r.start("release.yml").unwrap_err();
+    assert!(
+        e.contains("not a workflow") && e.contains("wgpu.yml"),
+        "{e}"
+    );
+    let e = request(TrustSource::Outside).start("wgpu.yml").unwrap_err();
+    assert!(e.contains("outside"), "{e}");
+    std::fs::write(wt.join("dirty.txt"), "x").unwrap();
+    let e = r.start("wgpu.yml").unwrap_err();
+    assert!(e.contains("uncommitted"), "{e}");
+    std::fs::remove_file(wt.join("dirty.txt")).unwrap();
+
+    let why = r.ask_refusal(&card("wgpu.yml")).expect("refused");
+    assert!(why.contains("run_workflow"), "{why}");
+    assert_eq!(r.ask_refusal(&card("release.yml")), None);
+
+    for path in [".github/workflows/wgpu.yml", ".mason/extra.toml"] {
+        commit(path, "one");
+        let e = r.start("wgpu.yml").unwrap_err();
+        assert!(e.contains("approve-protected 999"), "{e}");
+        // The owner may be asked while MASON would refuse.
+        assert_eq!(r.ask_refusal(&card("wgpu.yml")), None);
+    }
+    assert_eq!(read(&f, "dispatch.log"), "");
+
+    let approve = |by: &str| {
+        mason_daemon::submit::record_workflow_approval(
+            &d,
+            999,
+            &wt,
+            "origin/main",
+            Some("HEAD"),
+            by,
+        )
+        .unwrap()
+    };
+    // A model's approval is not the owner's.
+    approve("reviewer:model");
+    assert!(r.start("wgpu.yml").is_err());
+    approve("owner");
+    commit(".mason/extra.toml", "two");
+    let e = r.start("wgpu.yml").unwrap_err();
+    assert!(e.contains("approve-protected 999"), "changed since: {e}");
+    approve("owner");
+    r.start("wgpu.yml").unwrap();
+    assert_eq!(read(&f, "dispatch.log").lines().count(), 1);
+
+    commit("b.txt", "b");
+    let e = r.start("wgpu.yml").unwrap_err();
+    assert!(e.contains("the most it may"), "{e}");
+    assert_eq!(read(&f, "dispatch.log").lines().count(), 1);
+}
+
+#[test]
+fn the_wait_survives_a_restart_and_the_run_is_not_started_twice() {
+    let out = tempfile::tempdir().unwrap();
+    let note = out.path().join("note");
+    let (s, f) = world("true", script(&note));
+    prepare_run(&f, None);
+    let first = s.masond(&[], &[]);
+    wait_for("the daemon to answer", 60, || {
+        s.mason(&["status", "--json"]).status.success()
+    });
+    let added = s.mason(&["task", "add", "Add hello", "--project", "scratch"]);
+    assert!(added.status.success(), "{added:?}");
+    wait_for("MASON to look at the run", 180, || {
+        read(&f, "requests.log").contains("/actions/workflows/wgpu.yml/runs")
+    });
+    drop(first);
+    let _second = s.masond(&[], &[]);
+    let sha = read(&f, "dispatch-refs.log").trim().to_string();
+    f.put(
+        "wf-runs.json",
+        format!("[{}]", run_json(Some("success"), &sha)),
+    );
+    wait_for("the task to land", 180, || {
+        s.origin_log().iter().any(|m| m == "add hello")
+    });
+    assert_eq!(read(&f, "dispatch.log").lines().count(), 1);
+    let said = std::fs::read_to_string(&note).unwrap();
+    assert!(said.contains(&format!("tested commit {sha}.")), "{said}");
+}
+
+#[test]
+fn a_green_run_does_not_satisfy_the_test_step() {
+    let out = tempfile::tempdir().unwrap();
+    let note = out.path().join("note");
+    let (s, f) = world("test -f never.txt", script(&note));
+    prepare_run(&f, Some("success"));
+    let d = s.start();
+    let t = file_task(&d, "Add hello");
+    wait_for("the test step to have run and been red", 180, || {
+        steps_run(&d, t).iter().filter(|n| *n == "develop").count() >= 2
+    });
+    let said = std::fs::read_to_string(&note).unwrap();
+    assert!(said.contains("ended: success"), "{said}");
+    assert!(steps_run(&d, t).iter().any(|n| n == "test"));
+    assert!(!landed(&d, t));
+}

@@ -15,6 +15,7 @@ set -euo pipefail
 cd "$(git rev-parse --show-toplevel)"
 command -v python3 >/dev/null || { echo "s45 needs python3 (its WebSocket client)" >&2; exit 1; }
 root=$(mktemp -d /tmp/mason-s45.XXXXXX); daemon=""; watcher=""
+e2e_env "$root"
 export MASON_OWNER_SECRET_FILE="$root/d/owner.secret"
 cleanup() {
   [ -n "$watcher" ] && kill "$watcher" 2>/dev/null || true
@@ -28,7 +29,6 @@ cargo build -q --features mason-daemon/test-config --workspace --bins
 bin=target/debug
 ws=scripts/exit/fixtures/s45/wsclient.py
 owner=${USER:-owner}
-port=$(python3 -c 'import socket; s=socket.socket(); s.bind(("127.0.0.1",0)); print(s.getsockname()[1])')
 m() { "$bin/mason" --data-dir "$root/d" --config-dir "$root/c" "$@"; }
 fail() { echo "FAILED: $*" >&2; m task list >&2 2>&1 || true; tail -20 "$root/masond.log" >&2 || true; exit 1; }
 state_of() { m task show "$1" --json 2>/dev/null | sed -n 's/^  "state": "\(.*\)",$/\1/p'; }
@@ -37,9 +37,10 @@ wait_for() {  # SECONDS DESCRIPTION COMMAND...
   until "$@" >/dev/null 2>&1; do [ $SECONDS -lt $end ] || fail "timed out waiting for: $what"; sleep 0.2; done
 }
 start_daemon() {
-  "$bin/masond" --data-dir "$root/d" --config-dir "$root/c" --port "$port" --max-concurrent 4 --heartbeat-ms 100 --sweep-ms 3600000 --owner "$owner" 2>>"$root/masond.log" &
+  "$bin/masond" --data-dir "$root/d" --config-dir "$root/c" --port 0 --max-concurrent 4 --heartbeat-ms 100 --sweep-ms 3600000 --owner "$owner" 2>>"$root/masond.log" &
   daemon=$!
   daemon_wait "$daemon" "$root/masond.log" m status || exit 1
+  port=$(e2e_port "$root/d")
 }
 add() { m task add "$1" --project web --body "$1" | sed -n 's/^Filed task #\([0-9]*\) .*/\1/p'; }
 prog() { m task progress "$1" --json; }  # JSON of the open runs

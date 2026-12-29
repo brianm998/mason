@@ -9,11 +9,18 @@
 //! (`ClosedNoChange`); "Close now" closes it at once; any other answer reopens it, back in
 //! exploring with what the owner said. The pending close is a row in the store, so it survives a
 //! restart, and a loop looks at the rows.
+//!
+//! A fix task MASON filed for a red (its body says so, whatever its trust) always gets the short
+//! window. It is closed with no card when MASON can prove the close itself (decision 4072): the
+//! agent's `fixed_by` commit is on the base tip and was not in any commit the red was seen at, or
+//! the task it duplicates has landed.
 
 use crate::daemon::{now_ms, Daemon};
 use crate::jobs::Ctx;
+use crate::redfix;
 use mason_adapter_api::card::{Card, CardOption, Origin};
 use mason_core::*;
+use mason_landing::git;
 use mason_store::ExploreClose;
 use serde_json::Value;
 use std::sync::Arc;
@@ -24,12 +31,90 @@ pub const CLOSE_NOW: &str = "Close now";
 /// The label of the option that sends it back to exploring.
 pub const REOPEN: &str = "Reopen and explore";
 
+/// Did MASON file this task for a red? Read from the body's red-fix mark or CI-watch key: MASON's
+/// red filers file with the owner's trust, so the trust value does not say.
+fn filed_for_a_red(body: &str) -> bool {
+    redfix::signature_of(body).is_some()
+        || body.contains(crate::ci_watch::FOUND_BY)
+        || body
+            .lines()
+            .any(|l| l.trim().starts_with(crate::ci_watch::CI_RED))
+}
+
+fn short_window(trust: TrustSource, body: &str) -> bool {
+    trust == TrustSource::OwnerAgent || filed_for_a_red(body)
+}
+
 /// How long the owner has to veto: tasks MASON or its agents filed get the short window.
-pub fn window(d: &Daemon, trust: TrustSource) -> Duration {
-    match trust {
-        TrustSource::OwnerAgent => d.cfg.close_window_agent,
-        _ => d.cfg.close_window_owner,
+pub fn window(d: &Daemon, trust: TrustSource, body: &str) -> Duration {
+    if short_window(trust, body) {
+        d.cfg.close_window_agent
+    } else {
+        d.cfg.close_window_owner
     }
+}
+
+/// Every commit the body says the red was seen at: the mark or CI-watch key, the watch's
+/// `Commit:` line, and the later batches that met it.
+fn seen_at(body: &str) -> Vec<&str> {
+    body.lines()
+        .map(str::trim)
+        .filter_map(|l| {
+            if let Some(sig) = l
+                .strip_prefix(redfix::MARK)
+                .or_else(|| l.strip_prefix(crate::ci_watch::CI_RED))
+            {
+                let (check, sha) = sig.trim().rsplit_once('@')?;
+                (!check.starts_with("release:")).then_some(sha)
+            } else if let Some(sha) = l.strip_prefix("Commit: ") {
+                Some(sha)
+            } else {
+                let met = l.strip_prefix("Also met by batch #")?;
+                met.split_once(" at ")?.1.split(':').next()
+            }
+        })
+        .map(str::trim)
+        .filter(|s| is_hash(s))
+        .collect()
+}
+
+fn is_hash(s: &str) -> bool {
+    (7..=40).contains(&s.len()) && s.bytes().all(|c| c.is_ascii_hexdigit())
+}
+
+/// Is `fixed_by` on the base tip and in none of the commits the red was seen at? A git read that
+/// fails, or a red with no known commit, answers no.
+fn fixes_the_red(c: &Ctx, body: &str, fixed_by: &str) -> bool {
+    let repo = &c.project.path;
+    let commit = |rev: &str| git::rev_parse(repo, rev).ok().map(|s| s.trim().to_string());
+    let seen = seen_at(body);
+    let (Some(fix), Some(tip)) = (commit(fixed_by), commit(&c.project.base_ref())) else {
+        return false;
+    };
+    !seen.is_empty()
+        && git::is_ancestor(repo, &fix, &tip)
+        && seen
+            .iter()
+            .all(|s| commit(s).is_some_and(|s| !git::is_ancestor(repo, &fix, &s)))
+}
+
+/// Why this close of a red-fix task needs no card, when MASON can check that for itself.
+fn proven(c: &Ctx, body: &str, close: &ExploreClose, fixed_by: Option<&str>) -> Option<String> {
+    if !filed_for_a_red(body) {
+        return None;
+    }
+    if let Some(sha) = fixed_by.filter(|s| is_hash(s)) {
+        if fixes_the_red(c, body, sha) {
+            return Some(format!(
+                "the fix {sha} is on the base and is newer than the red"
+            ));
+        }
+    }
+    let other = close.duplicate_of.filter(|_| close.kind == "duplicate")?;
+    let w = c.d.world().ok()?;
+    let t = w.tasks.get(&TaskId(other))?;
+    (other != close.task && t.project == c.project_id && t.landed == Some(LandedOutcome::Merged))
+        .then(|| format!("#{other} has landed"))
 }
 
 /// What is written on the closed task: why it was closed without a change.
@@ -83,15 +168,48 @@ pub fn card(task: u64, c: &ExploreClose, hours: u64) -> Card {
 pub fn ask(c: &Ctx, a: &Value) {
     let d = &c.d;
     let now = now_ms();
-    let hours = window(d, c.trust).as_secs().div_ceil(3600);
+    // Read again: a batch may have added a later sighting since the step began.
+    let body = d
+        .world()
+        .ok()
+        .and_then(|w| w.tasks.get(&c.task).map(|t| t.body.clone()))
+        .unwrap_or_else(|| c.body.clone());
+    let window = window(d, c.trust, &body);
+    let hours = window.as_secs().div_ceil(3600);
     let close = ExploreClose {
         task: c.task.0,
         kind: a["kind"].as_str().unwrap_or("already_done").to_string(),
         duplicate_of: a["duplicate_of"].as_u64(),
         evidence: a["evidence"].as_str().unwrap_or_default().to_string(),
-        deadline_ms: now + window(d, c.trust).as_millis() as u64,
+        deadline_ms: now + window.as_millis() as u64,
         at_ms: now,
     };
+    if let Some(why) = proven(c, &body, &close, a["fixed_by"].as_str()) {
+        let reason = format!("{}; closed without a card: {why}", reason(&close));
+        let closed = d.emit(EventKind::ClosedNoChange {
+            task: c.task,
+            reason: reason.clone(),
+        });
+        // Not closed: ask, as for any other close.
+        if closed.is_ok() {
+            // Its incident closes with it when a commit proves the fix (task 4320).
+            if let Some(sha) = a["fixed_by"].as_str().filter(|s| is_hash(s)) {
+                if fixes_the_red(c, &body, sha) {
+                    crate::incident::closed_by(d, c.project_id, c.task.0, sha);
+                }
+            }
+            let _ = d.store.record_intervention(
+                "fix_moot",
+                Some(c.task.0),
+                &c.project.id,
+                "mason",
+                &reason,
+                &reason,
+                now,
+            );
+            return;
+        }
+    }
     let text = card(c.task.0, &close, hours).to_text();
     // Written first: a restart between the two still closes it when the window ends, and a
     // question that did not get asked is asked again by the step's own recovery.
@@ -182,6 +300,28 @@ mod tests {
             long.ask.chars().count()
         );
         assert!(long.ask.starts_with("Close #7: already_done: "));
+    }
+
+    #[test]
+    fn a_red_fix_task_gets_the_short_window() {
+        let marked = format!("x\n{}\n", redfix::mark_line("unit@0123456789"));
+        for body in [
+            marked.as_str(),
+            "y\nci-red: CI/docs@0123456789\n",
+            "z\n\nFound by the base-branch CI watch.",
+        ] {
+            assert!(short_window(TrustSource::Owner, body), "{body}");
+        }
+        assert!(!short_window(TrustSource::Owner, "Please add a button"));
+        assert!(short_window(TrustSource::OwnerAgent, "Please add a button"));
+    }
+
+    #[test]
+    fn every_sighting_of_a_red_is_read() {
+        let body = "mason-red-fix: unit@0123456789\nCommit: abcdef0123\n\
+                    Also met by batch #7 at 9999999999: red\nCommit: c\n\
+                    mason-red-fix: release:mason@1234567\n";
+        assert_eq!(seen_at(body), ["0123456789", "abcdef0123", "9999999999"]);
     }
 
     #[test]

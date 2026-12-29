@@ -80,7 +80,7 @@ A build run goes through eight steps, in order: `releasable`, `gate`, `version`,
 
 | Step | What it does | Failure | Outcome | Tag and draft |
 |------|--------------|---------|---------|---------------|
-| `releasable` | checks the train names no public destination, every secret it lists exists, and (GitHub Actions) the names of `[release.steps]` are in the workflows of the base commit | public destination, secret missing, no name mapped to `draft` or to one destination in the workflows | `failed-before-upload` | none exist yet; number spent |
+| `releasable` | checks the train names no public destination, every secret it lists exists (see "Listed secrets"), and (GitHub Actions) the names of `[release.steps]` are in the workflows of the base commit | public destination, secret missing, no name mapped to `draft` or to one destination in the workflows | `failed-before-upload` | none exist yet; number spent |
 | `gate` | requires the base not red, the local base equal to the remote's, no build of the train running, and green CI on the sha (an owner override is logged with its reason) | any of them | `failed-before-upload` | none exist yet; number spent |
 | `version` | decides the version, allocates the build number | rule cannot decide | `failed-before-upload` | none exist yet; number spent |
 | `bump` | edits version and build files and lands the commit on the base (skipped on `tag-only`); a build whose files already hold its values makes no commit and the tag goes on the base | edit fails, the base moved first | `failed-before-upload` | removed (if created) |
@@ -92,6 +92,19 @@ A build run goes through eight steps, in order: `releasable`, `gate`, `version`,
 | `draft` | confirms the draft MASON created at `push` is there and complete; when no job or step mapped to `draft` was seen at all, the reason names the mapping and the jobs that ran | draft gone or incomplete | `failed-after-upload` | stay, draft failed |
 
 Any step: the owner cancels, giving `cancelled`.
+
+### Listed secrets
+
+`releasable` judges the train's own `secrets` list, each in its scope, by the same lookup as
+`mason release secrets` (task 4332). A name the `[services.secrets]` token reads as missing
+refuses the build, ticked or not, and the reason names every such secret and the owner-action
+task that asks for it. A name that cannot be verified (no token, token denied, lookup failed)
+refuses only while an open checklist names it and it is not ticked.
+
+MASON files one owner-action task for the missing names no open checklist holds: every
+`recheck_s` seconds for the trains of the base's `release.toml`, and when a real build is
+refused. A dry run only reports them. A name in a canceled checklist is not filed again; the
+build is still refused and names it.
 
 The name check of `releasable` (task 3857) reads job ids, job `name:` and step `name:` values of
 the train's workflows. The refusal names the missing names, the registration file and the
@@ -204,7 +217,7 @@ A train must meet these items. The setup session's gap analysis walks this list.
 - **C9** Artifacts: what the build produces and where each is kept.
 - **C10** Draft per build: each build has its own draft titled `{version} (build {build})`.
 - **C11** Notes since the last public release: the draft's notes cover everything since then.
-- **C12** Secrets checked first: required secrets are verified at `releasable`, before anything is built.
+- **C12** Secrets checked first: required secrets are verified at `releasable`, before anything is built (see "Listed secrets").
 - **C13** CI gate: the build starts only on a green base sha.
 - **C14** Private destinations: where uploads go, all private, and how each is confirmed.
 - **C15** Nothing public: the train never publishes, submits for review or promotes.
@@ -238,6 +251,44 @@ A train must meet these items. The setup session's gap analysis walks this list.
 - A train whose release run takes many GitHub runners should build nightly only (no
   `when_drained`) or with `every_days` of 2 or more: those runs share the account's job
   limit with MASON's own remote runs.
+
+## The nightly release window
+
+One scheduler for all projects (task 4291, decision 4124), set in `daemon.toml`:
+
+```
+[release_window]
+mode = "off"        # "off" (default), "watch" or "on"
+start = "23:00"     # local time; an end at or before the start is on the next day
+end = "05:00"
+
+[release_window.priority]
+mason = 2           # higher goes first; 0 when absent
+```
+
+An unknown key, or a start equal to the end, is refused by name. A change needs a restart.
+
+- **Candidates** are the trains with an enabled release schedule that has `at` or `after_run`;
+  `every_days` still applies, and a repository's schedule still waits for a first ready build.
+  A train with no tickets landed since its last **ready** build is left out. A train whose newest
+  build failed is not tried again until something new has landed.
+- **Order and room** are decision 4034's (`mason_core::release_night`). While the number of
+  free runners is unknown, one release runs at a time.
+- **`off`**: each schedule keeps its own times, as before.
+- **`watch`**: nothing is started and the schedules work as before. The night's record says what
+  would have been started, and when; a train that would have started is counted as running for
+  its usual length.
+- **`on`**: the scheduler starts the builds (trigger `nightly`) through the same start and gates
+  as `mason release start`. `at` no longer starts a build by itself; `when_drained` and
+  `after_run` still do. An `after_run` build keeps the trigger `after-run`, which is what pins it
+  to the tested commit.
+- Before a start the CI of the commit and the state of the base are read. When either would
+  refuse, no build number is spent, the reason shows on the project's release schedule, and the
+  train is tried again after 10 minutes, the same night.
+- A running build is never cancelled when the window ends.
+- `mason schedule list` shows the night in one line, the row `release-night`. The record of this
+  night and the one before is kept in the store, so a restart neither repeats nor forgets a
+  night. A train is started at most once a night.
 
 ## Version and build rules
 

@@ -723,7 +723,9 @@ share refused with the most common reason, and the peak swap. Shares are of the 
 the coordinator's daemon was not running is not counted.
 
 - At `max_jobs` often, with CPU to spare, pressure 1 and little swap: raise it one step.
-- Swap growing, pressure 2 or 4, refusals for `memory pressure` or `swap`: lower it.
+- Swap growing, pressure 2 or 4, refusals for `memory pressure` or `swap`: lower it. The pressure is
+  the kernel's level, or 2 (low) or 4 (running out) when the memory itself says so
+  (`docs/self-hosting.md`, "A step that takes too much memory is stopped").
 - Refusals for `other CPU`: other work fills the machine, so more job slots will not help. Look at
   that work, or at `max_other_cpu_pct`.
 - Unreachable time: the node or the network, not `max_jobs`.

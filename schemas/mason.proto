@@ -2183,6 +2183,11 @@ message BatchLine {
   // from an older daemon. (41-42: after #2958's 35-40.)
   string plan_note = 41;
   uint32 held_out = 42;
+  // #4280: the batch card. One short line in plain words (at most 60 characters), and how far
+  // the batch is through its steps, 0 to 1; absent when it has no current step to count. It may
+  // fall when a red batch starts another round. Empty / absent from an older daemon.
+  string card_text = 43;
+  optional double card_progress = 44;
 }
 
 // #2958: a queued task kept out of a batch (or group), and by what.
@@ -2363,7 +2368,8 @@ message ProjectLanding {
   // How the project lands, in words: mode, window, size, batches at once.
   string mode = 2;
   string tracker = 3;
-  // Landing batches: live ones and the latest finished.
+  // Landing batches: the running ones first, closest to landing first (post-land, promoting,
+  // then by id), then the latest finished, newest first.
   repeated BatchLine batches = 4;
   // Queued tasks and tasks in a running batch.
   repeated TaskLanding items = 5;
@@ -2392,6 +2398,9 @@ message ProjectLanding {
   // "develop red at 0123456789: 2 tests (fix #7, #9)": the base branch's known red set (#3572).
   // Empty when nothing is known red.
   string develop_red = 18;
+  // #4280: why the landing settings do not load; empty when they do. `mode` carries the same
+  // text for older clients.
+  string mode_error = 19;
 }
 
 // A project's testing pause as the landing card shows it (#2814).
