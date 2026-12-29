@@ -15,7 +15,6 @@ set -euo pipefail
 cd "$(git rev-parse --show-toplevel)"
 command -v python3 >/dev/null || { echo "s45 needs python3 (its WebSocket client)" >&2; exit 1; }
 root=$(mktemp -d /tmp/mason-s45.XXXXXX); daemon=""; watcher=""
-e2e_env "$root"
 export MASON_OWNER_SECRET_FILE="$root/d/owner.secret"
 cleanup() {
   [ -n "$watcher" ] && kill "$watcher" 2>/dev/null || true
@@ -29,6 +28,7 @@ cargo build -q --features mason-daemon/test-config --workspace --bins
 bin=target/debug
 ws=scripts/exit/fixtures/s45/wsclient.py
 owner=${USER:-owner}
+port=$(python3 -c 'import socket; s=socket.socket(); s.bind(("127.0.0.1",0)); print(s.getsockname()[1])')
 m() { "$bin/mason" --data-dir "$root/d" --config-dir "$root/c" "$@"; }
 fail() { echo "FAILED: $*" >&2; m task list >&2 2>&1 || true; tail -20 "$root/masond.log" >&2 || true; exit 1; }
 state_of() { m task show "$1" --json 2>/dev/null | sed -n 's/^  "state": "\(.*\)",$/\1/p'; }
@@ -37,10 +37,9 @@ wait_for() {  # SECONDS DESCRIPTION COMMAND...
   until "$@" >/dev/null 2>&1; do [ $SECONDS -lt $end ] || fail "timed out waiting for: $what"; sleep 0.2; done
 }
 start_daemon() {
-  "$bin/masond" --data-dir "$root/d" --config-dir "$root/c" --port 0 --max-concurrent 4 --heartbeat-ms 100 --sweep-ms 3600000 --owner "$owner" 2>>"$root/masond.log" &
+  "$bin/masond" --data-dir "$root/d" --config-dir "$root/c" --port "$port" --max-concurrent 4 --heartbeat-ms 100 --sweep-ms 3600000 --owner "$owner" 2>>"$root/masond.log" &
   daemon=$!
   daemon_wait "$daemon" "$root/masond.log" m status || exit 1
-  port=$(e2e_port "$root/d")
 }
 add() { m task add "$1" --project web --body "$1" | sed -n 's/^Filed task #\([0-9]*\) .*/\1/p'; }
 prog() { m task progress "$1" --json; }  # JSON of the open runs
@@ -48,6 +47,8 @@ prog() { m task progress "$1" --json; }  # JSON of the open runs
 pf() { prog "$1" | python3 -c "import json,sys; r=json.load(sys.stdin)['runs']; d=r[0] if r else None; print(eval(sys.argv[1], {'d': d}) if d else '')" "$2"; }
 ge() { [ "$(pf "$1" "$2")" -ge "$3" ] 2>/dev/null; }  # TASK EXPR N: the figure is at least N
 worked() { [ "$(m task show "$1" | grep -ci ' work .*succeeded')" -ge 1 ]; }  # the work step succeeded
+# N: the watcher has recorded at least N live pushes. Pushes come about one a second, later on a busy machine.
+pushes_seen() { [ "$(grep -c '"state": "PART"' "$root/ws.jsonl" 2>/dev/null || true)" -ge "$1" ] 2>/dev/null; }
 
 echo "== setup: a bare repository and a pipeline whose first step is a command (its behaviour follows the task's title)"
 git init -q --bare -b main "$root/origin.git"
@@ -99,7 +100,7 @@ python3 "$ws" watch "$port" 0 30 "$root/ws.jsonl" &
 watcher=$!
 t1=$(add "slow one")
 wait_for 20 "the slow step to start counting" ge "$t1" "d['output']['lines']" 5
-sleep 3
+wait_for 20 "five live pushes" pushes_seen 5
 snap=$(python3 "$ws" snap "$port" "$t1")
 echo "   a view of the task mid-run: $snap"
 before=$(pf "$t1" "d['output']['lines']")
@@ -107,6 +108,10 @@ echo "   $before lines so far; killing the daemon (the step host keeps the comma
 kill -9 "$daemon"; wait "$daemon" 2>/dev/null || true; daemon=""
 sleep 1
 start_daemon
+# the new daemon has a new port (--port 0), so the watcher is restarted on it; it appends to the same file
+kill "$watcher" 2>/dev/null || true; wait "$watcher" 2>/dev/null || true
+python3 "$ws" watch "$port" 0 40 "$root/ws.jsonl" &
+watcher=$!
 wait_for 20 "the record after the restart" ge "$t1" "d['output']['lines']" "$before"
 after=$(pf "$t1" "d['output']['lines']")
 echo "   after the restart: $after lines (was $before)"

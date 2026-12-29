@@ -326,7 +326,22 @@ uses = { test-suite = 1 }
 [suite.monitors-macos]
 remote = false
 timeout = "60m"
-command = '''export MASON_NO_GUI=1 JAVA_TOOL_OPTIONS="-Xmx2g -XX:MaxMetaspaceSize=768m -XX:MaxDirectMemorySize=512m" GRADLE_USER_HOME="${MASON_GRADLE_HOME:-$HOME/.cache/mason-gradle}"; unset MASON_SKIP_SWIFT MASON_SKIP_COMPOSE; rc=0; log=$(mktemp); for n in s12 s13; do bash scripts/exit/$n.sh 2>&1 | tee "$log"; if grep -qx "$n OK" "$log"; then echo "test ${n}_monitors ... ok"; else echo "test ${n}_monitors ... FAILED"; rc=1; fi; done; rm -f "$log"; if swift build --package-path docs/examples/device-sample/ios --scratch-path "${MASON_SWIFT_SCRATCH:-$HOME/.cache/mason-swift}/device-sample-ios"; then echo "test device_sample_ios ... ok"; else echo "test device_sample_ios ... FAILED"; rc=1; fi; exit $rc'''
+command = '''export MASON_NO_GUI=1 JAVA_TOOL_OPTIONS="-Xmx2g -XX:MaxMetaspaceSize=768m -XX:MaxDirectMemorySize=512m" GRADLE_USER_HOME="${MASON_GRADLE_HOME:-$HOME/.cache/mason-gradle}"; unset MASON_SKIP_SWIFT MASON_SKIP_COMPOSE; rc=0; log=$(mktemp); for n in s12 s13; do bash "$PWD/scripts/exit/$n.sh" 2>&1 | tee "$log"; if grep -qx "$n OK" "$log"; then echo "test ${n}_monitors ... ok"; else echo "test ${n}_monitors ... FAILED"; rc=1; fi; done; rm -f "$log"; if swift build --package-path docs/examples/device-sample/ios --scratch-path "${MASON_SWIFT_SCRATCH:-$HOME/.cache/mason-swift}/device-sample-ios"; then echo "test device_sample_ios ... ok"; else echo "test device_sample_ios ... FAILED"; rc=1; fi; exit $rc'''
+parser = "regex"
+pass_regex = '^test (.+) \.\.\. ok$'
+fail_regex = '^test (.+) \.\.\. FAILED$'
+min_tests = 3
+level = "nightly"
+uses = { test-suite = 1 }
+
+# The nightly run of the iOS app (2026-12-29, owner), which was a schedule in ios.yml and was often
+# never given a macOS runner: the simulator build, the unit bundle and the Release build. Pull
+# requests and pushes still run ios.yml. Needs XcodeGen, an Xcode with a valid test certificate (27)
+# and its iOS simulator runtime. No window is opened.
+[suite.ios-macos]
+remote = false
+timeout = "60m"
+command = 'MASON_NO_GUI=1 bash scripts/ios-nightly.sh'
 parser = "regex"
 pass_regex = '^test (.+) \.\.\. ok$'
 fail_regex = '^test (.+) \.\.\. FAILED$'

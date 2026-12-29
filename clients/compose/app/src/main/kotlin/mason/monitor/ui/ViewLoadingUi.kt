@@ -22,7 +22,10 @@ import mason.monitor.*
 internal fun ViewLoading(model: MonitorModel, view: AwaitedView, name: String? = null, modifier: Modifier = Modifier) {
     if (model.loadState(view) == null) return
     var ticks by remember { mutableStateOf(0) }
-    LaunchedEffect(view) { while (true) { delay(500); ticks++ } }
+    val motion = LocalMotion.current
+    // Task #4475: a desktop test counts a waiting `delay` as work, so a tick that starts over never lets its
+    // clock go idle. The app turns motion on (reduced motion too, so the time still counts up); tests do not.
+    if (motion.enabled) LaunchedEffect(view) { while (true) { delay(500); ticks++ } }
     // Read so that each tick draws again: the model's clock is not observed.
     ticks.let { }
     if (model.loadState(view) == ViewLoadState.Hidden) return
@@ -34,7 +37,6 @@ internal fun ViewLoading(model: MonitorModel, view: AwaitedView, name: String? =
     ) {
         // A still hourglass with less motion asked for, and where motion is off (tests): a spinner never
         // lets a test's clock go idle.
-        val motion = LocalMotion.current
         if (!motion.enabled || motion.reduced) Text("⌛", style = theme.body(color = theme.muted))
         else CircularProgressIndicator(Modifier.size(14.dp), color = theme.muted, strokeWidth = 2.dp)
         Column(verticalArrangement = Arrangement.spacedBy(theme.spacingSmall)) {

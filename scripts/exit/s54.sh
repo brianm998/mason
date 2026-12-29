@@ -14,7 +14,6 @@ set -euo pipefail
 cd "$(git rev-parse --show-toplevel)"
 unset MASON_TASK MASON_STEP MASON_TITLE MASON_STEP_KIND  # a task's own, which the daemon would pass on
 root=$(mktemp -d /tmp/mason-s54.XXXXXX); daemon=""
-e2e_env "$root"
 cleanup() {
   [ -n "$daemon" ] && kill -9 "$daemon" 2>/dev/null || true
   # Verified before it is killed: a stale pid in a registry may belong to someone else now.
@@ -25,6 +24,7 @@ trap cleanup EXIT
 cargo build -q --features mason-daemon/test-config --workspace --bins
 bin=target/debug
 owner=${USER:-owner}
+port=$(python3 -c 'import socket; s=socket.socket(); s.bind(("127.0.0.1",0)); print(s.getsockname()[1])')
 m() { "$bin/mason" --data-dir "$root/d" --config-dir "$root/c" "$@"; }
 fail() { set +e; echo "FAILED: $*" >&2; m task list >&2 2>&1; m self >&2 2>&1; tail -20 "$root/masond.log" >&2; exit 1; }
 state_of() { m task show "$1" --json 2>/dev/null | sed -n 's/^  "state": "\(.*\)",$/\1/p' | tr 'A-Z' 'a-z'; }
@@ -84,7 +84,7 @@ test = "true"
 max_open = 3
 per_week = 100
 TOML
-"$bin/masond" --data-dir "$root/d" --config-dir "$root/c" --port 0 --max-concurrent 4 --heartbeat-ms 100 --sweep-ms 3600000 --owner "$owner" 2>>"$root/masond.log" &
+"$bin/masond" --data-dir "$root/d" --config-dir "$root/c" --port "$port" --max-concurrent 4 --heartbeat-ms 100 --sweep-ms 3600000 --owner "$owner" 2>>"$root/masond.log" &
 daemon=$!
 daemon_wait "$daemon" "$root/masond.log" m status || exit 1
 

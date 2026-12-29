@@ -29,7 +29,7 @@ s1045.sh	e2e	-	-	n	n	-	-
 s105.sh	e2e	-	compile .* 1/2 in use ;; long_wait ;; never_fits	y	n	-	sources scripts/lib
 s1052.sh	e2e	-	Add Project… ;; add-project ;; #if os(macOS) ;; add-project" ;; canAddProject ;; add-project\|AddProject	n	n	-	-
 s1054.sh	cargo+text	-p mason-daemon --lib place::	Node { ;; Node { ;; fn may_leave	n	n	-	-
-s1055.sh	cargo+text	-p mason-store --test nodes ;; -p mason-daemon --test nodes	mason node add ;; mason node doctor ;; export-runtime	n	n	-	-
+s1055.sh	cargo+text	-p mason-store --test nodes ;; -p mason-daemon --test nodes -- --exact a_node_pairs_by_code_reports_its_switch_and_takes_the_coordinators_settings a_cl	mason node add ;; mason node doctor ;; export-runtime	n	n	-	-
 s1056.sh	cargo+text	-p mason-daemon --test nodes	environment audit	n	n	-	-
 s1058.sh	e2e	-	Reaching the node ;; node-accept-toggle	n	y:900	-	-
 s1061.sh	e2e	-q' scripts/exit/s664.sh; then echo "FAILED: s664 uses cargo test -q" >&2; exit 1; fi	^unset MASON_EXIT_SHARD	n	n	-	hand-checked
@@ -213,7 +213,7 @@ s177.sh	e2e	-	excused .*a: also fails at the merge base	y	n	-	-
 s1772.sh	e2e	-p mason-daemon --lib -- --exact suites::debts::debt_units_tests::a_test_steps_own_exit_list_replaces_a_list_the_command ;; -p mason-daemon --test it test_step_own_exits 2>&1) || { echo "$out" >&2; fail "test_step_own_exits"; }	^NONE$	n	n	-	tests MASON_TESTS_ALREADY_RAN
 s1773.sh	e2e	-p mason-daemon --lib exitcov -- --quiet ;; -p mason-daemon --test it exitcov_carry:: -- --quiet	scripts/exit/s1.sh=code it ran changed ;; scripts/exit/s2.sh=text changed ;; scripts/exit/s3.sh=not in the map ;; s4 ;; ^script scripts/exit/s1.sh [0-9]* $base $((now - 100)) 0$ ;; ^script scripts/exit/s1.sh ;; ^script scripts/exit/s3.sh [0-9]* $tip $now 12$ ;; ^script scripts/exit/s3.sh	n	n	-	tests MASON_TESTS_ALREADY_RAN
 s1778.sh	e2e	-	^keyed node$ ;; suite keyed: .*not on GitHub: the suite rules it out ;; ^keyed here$ ;; suite keyed: on this Mac: not on GitHub: the suite rules it out	y	n	-	sources scripts/lib
-s1782.sh	e2e	-	$needle ;; Owner steps run (option 1, version 1, revised in steps session # ;; 1. on marmot: security unlock-keychain login.keychain-db - changed. Owner's note: used the other label ;; 2. on marmot: launchctl kickstart -k gui/501/relay - done.	n	n	-	-
+s1782.sh	e2e	-	$needle ;; Owner steps run (option 1, version 1, revised in steps session # ;; 1. on marmot in /tmp: security unlock-keychain login.keychain-db - changed. Owner's note: used the other label ;; 2. on marmot in /tmp: launchctl kickstart -k gui/501/relay - done.	n	n	-	-
 s1789.sh	e2e	-	extension-notice-action ;; noticeActPath ;; object NoticeAction	n	n	-	-
 s179.sh	e2e	-	green for this exact tree already	y	n	-	-
 s1793.sh	cargo+text	-p mason-daemon --lib -- schedule_place ;; -p mason-daemon --test it -- coordinator_schedules::	runs_here	n	n	-	tests MASON_TESTS_ALREADY_RAN
@@ -227,7 +227,7 @@ s1823.sh	e2e	-p mason-daemon --lib node_run::tests::a_job_with_a_key ;; -p mason
 s183.sh	e2e	"${args[@]}" -- --exact "$2" 2>&1) && grep 'test result: ok. 1 passed' <<<"$out" || { echo "FAILED: $2" >&2; printf '%s\ ;; run mason-daemon landing_modes::direct_ci_batch_red_only_on_the_union_lands_the_first_and_tells_the_second it ;; run mason-pipeline doctor::tests::star_example_has_a_cheap_batch_tier_the_impact_map_narrows ;; run mason-pipeline doctor::tests::doctor_warns_when_a_ci_or_pr_mode_has_no_batch_tier	-	n	n	-	tests MASON_TESTS_ALREADY_RAN; cargo via helper function
 s19.sh	e2e	-p mason-plugins 2>&1 | grep 'test result' | head -3 ;; -p mason-definition --test plugins 2>&1 | grep 'test result'	$2 ;; ^migration-check  unapproved ;; "x-plugin": "migration-check" ;; check-two (migration-check) ;; ^junit-parser  refused ;; needs protocol 3 ;; check ;; needs approval	y	n	-	tests MASON_TESTS_ALREADY_RAN; sources scripts/lib
 s191.sh	e2e	-	-	n	n	-	calls repo gate: bash scripts/tests/release-version.sh || fail=1
-s192.sh	e2e	-p mason-pipeline service::	$masond	n	n	-	sources scripts/lib
+s192.sh	e2e	-p mason-pipeline service::	$masond	n	n	-	-
 s193.sh	e2e	-p mason-platform	$target	n	n	-	calls repo gate: cargo check -q --workspace --all-targets --target "$target"
 s20.sh	e2e	-p mason-adapters "$@" 2>&1) || { echo "$out" >&2; echo "FAILED: $label" >&2; exit 1; } ;; t "Codex: run_all (plain, and under a step host), reattach, parser on four fixtures" --test codex ;; t "Codex: parser and command unit tests" --lib codex ;; t "Jenkins: build_kit on recorded responses" --test jenkins ;; t "generic build adapter, command and URL halves" --test generic ;; t "plain git: plain_host_kit" --test plain ;; t "the conformance kit's own tests (fake agent, Claude, hosted)" --test conformance ;; -p mason-adapters --test sandbox -- --nocapture 2>&1) || { echo "$out" >&2; exit 1; } ;; -p mason-adapter-api 2>&1 | grep 'test result' | head -1 | sed 's/^/ adapter-api: /' ;; -p mason-definition --lib ladder 2>&1 | grep 'test result' | head -1 | sed 's/^/ retry ladder rung: /' ;; -p mason-adapters --lib ladder 2>&1 | grep 'test result' | head -1 | sed 's/^/ retry ladder triggers: /'	^\[host\] ;; stamp (command) ;; polish (agent) ;; \[step.stamp\] ;; # Codex-driven pipeline ;; stamp ;; -m gpt-small ;; -m gpt-big	y	n	-	tests MASON_TESTS_ALREADY_RAN; sources scripts/lib; cargo via helper function
 s203.sh	e2e	-p mason-daemon --test it usage::	max_by(|x, y| ;; shortest first ;; testCrowdedTopBarFitsTheMainWindowMinimum ;; testZeroCountIsMutedAndNonZeroIsNot ;; zeroCountIsMutedAndNonZeroIsNot ;; TopBarProviders ;; TopBarProviders ;; Grid(	n	n	-	-
@@ -317,7 +317,7 @@ s2226.sh	e2e	-	ForEach(card.serving) ;; a.account == b.account ;; Account:  ;; $
 s2227.sh	e2e	-	object ProviderServing ;; ServingList(model, card.name, status) ;; SidebarCard.pieces(row, model.accountCount ;; account = ProviderServing.rowLabel(r, accounts) ;; p.account?.let { Text(it ;; ProviderServing.pageLine(r) ;; ProviderServing.rowLabel(r, accounts) ;; ProviderServing.pageLine(row)	n	n	-	-
 s2228.sh	e2e	-	-	n	n	-	-
 s2229.sh	e2e	-	-	n	n	-	-
-s223.sh	e2e	-	$name.tar.gz\$	n	n	-	sources scripts/lib
+s223.sh	e2e	-	$name.tar.gz\$	n	n	-	-
 s2230.sh	cargo+text	-p mason-daemon --lib -- node_exec::tests::a_node_that_has_the_snapshot_and_needs_no_base_is_sent_no_bundle node_exec::t	send_base.is_none() && have.iter().any(|h| h == sha)	n	n	-	-
 s2231.sh	cargo+text	-p mason-daemon --lib -- update_plan::tests::update_retry_alert 2>&1) || { echo "$out"; exit 1; }	crate::update_plan::alerts(d)	n	n	-	-
 s2232.sh	e2e	-	test-suite ;; coordinator_only ;; exits 78 ;; mason:  ;; coordinator_only	y	n	-	-
@@ -419,7 +419,7 @@ s2370.sh	e2e	-	enum PhoneLandscape ;; selectInSplit ;; PhoneLandscape.shape	n	n	
 s2371.sh	e2e	-	Cannot untick Second on task #$oa	n	n	-	-
 s2374.sh	e2e	-	mason lan doctor ;; --appstore ;; production ;; development	n	n	-	-
 s2375.sh	e2e	-	func $t() ;; func $t() ;; owner-action:card: ;; struct CodeBox ;; CodeBox( ;; CodeBox( ;; OwnerAction.taskText ;; ^\[feature.owner-action-cards\]	n	n	-	-
-s2377.sh	e2e	-p mason-daemon --lib narrowing::tests 2>&1 | tee /tmp/s2377.$$ | tail -5 ;; -p mason-pipeline the_test_level_pick_reaches_both_the_words_and_the_json ;; -p mason-pipeline windows_are_read_in_days_hours_and_minutes	test result: ok\. [1-9][0-9]* passed	n	n	-	sources scripts/lib
+s2377.sh	e2e	-p mason-daemon --lib narrowing::tests 2>&1 | tee /tmp/s2377.$$ | tail -5 ;; -p mason-pipeline the_test_level_pick_reaches_both_the_words_and_the_json ;; -p mason-pipeline windows_are_read_in_days_hours_and_minutes	test result: ok\. [1-9][0-9]* passed	n	n	-	-
 s2379.sh	cargo+text	-p mason-daemon --test it filer_storm	storm_task ;; filer_storm_limit	n	n	-	tests MASON_TESTS_ALREADY_RAN
 s238.sh	e2e	-	compile .* 1/2 in use	y	n	-	sources scripts/lib
 s2393.sh	e2e	-	-	n	n	-	-
@@ -630,7 +630,7 @@ s513.sh	e2e	-	adhoc_codesign ;; SIGN_APP=1	n	n	-	-
 s52.sh	e2e	-	1 of 1 agent steps in 24 h (1 of yours not counted) ;; 1 of 1 agent steps in 24 h (3 of yours not counted) ;; filing is blocked	y	n	-	-
 s521.sh	cargo+text	-p mason-daemon --test it -- --exact landing::a_batch_that_is_not_lint_clean_is_parked_with_the_lint_in_its_note landing	name   = "lint" ;; ^\[suite.lint\]	n	n	-	-
 s527.sh	e2e	-	behind-exclusive ;; queue_hold	n	n	-	-
-s53.sh	e2e	-p mason-daemon --lib protect 2>&1 | grep 'test result'	waiting for your approval ;; waiting for your approval ;; task #0 ;; scripts/gen-status.sh ;; task #0 ;; scripts the daemon runs when changes land	y	n	-	mentions docs/stages; tests MASON_TESTS_ALREADY_RAN
+s53.sh	e2e	-p mason-daemon --lib protect 2>&1) || { printf '%s\n' "$out" | tail -n 40 >&2; echo "s53: the protect unit tests failed	waiting for your approval ;; waiting for your approval ;; task #0 ;; scripts/gen-status.sh ;; task #0 ;; scripts the daemon runs when changes land	y	n	-	mentions docs/stages; tests MASON_TESTS_ALREADY_RAN
 s530.sh	e2e	-	sidebar = \|taskDetail =	n	n	-	-
 s531.sh	e2e	-	FAILED|tests completed|error:	n	n	-	-
 s534.sh	e2e	-	LazyVStack(alignment: .leading, spacing: 0) ;; ViewThatFits	n	n	-	-

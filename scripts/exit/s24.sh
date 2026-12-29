@@ -19,7 +19,6 @@ set -euo pipefail
 cd "$(git rev-parse --show-toplevel)"
 command -v python3 >/dev/null || { echo "s24 needs python3 (its fake phone)" >&2; exit 1; }
 root=$(mktemp -d /tmp/mason-s24.XXXXXX); daemon=""
-e2e_env "$root"
 export MASON_OWNER_SECRET_FILE="$root/d/owner.secret"
 cleanup() { [ -n "$daemon" ] && kill -9 "$daemon" 2>/dev/null || true; rm -rf "$root"; }
 trap cleanup EXIT
@@ -27,15 +26,14 @@ cargo build -q --features mason-daemon/test-config --workspace --bins
 bin=target/debug
 owner=${USER:-owner}
 free() { python3 -c 'import socket; s=socket.socket(); s.bind(("127.0.0.1",0)); print(s.getsockname()[1])'; }
-lanport=$(free)
+port=$(free); lanport=$(free)
 mkdir -p "$root/c"
 m() { "$bin/mason" --data-dir "$root/d" --config-dir "$root/c" "$@"; }
 fail() { echo "FAIL: $*" >&2; tail -20 "$root/masond.log" >&2 || true; exit 1; }
 start() {  # EXTRA-ARGS...
-  "$bin/masond" --data-dir "$root/d" --config-dir "$root/c" --port 0 --owner "$owner" "$@" 2>>"$root/masond.log" &
+  "$bin/masond" --data-dir "$root/d" --config-dir "$root/c" --port "$port" --owner "$owner" "$@" 2>>"$root/masond.log" &
   daemon=$!
   daemon_wait "$daemon" "$root/masond.log" m status || fail "masond did not start"
-  port=$(e2e_port "$root/d")
 }
 stop() {
   [ -n "$daemon" ] || return 0
@@ -56,7 +54,7 @@ case "$out" in *"LAN access is off"*) ;; *) fail "pair failed for the wrong reas
 stop
 echo "PASS: default is loopback only"
 printf '[lan]\nenabled = "yes"\n' > "$root/c/daemon.toml"
-if "$bin/masond" --data-dir "$root/d" --config-dir "$root/c" --port 0 2>"$root/bad.log"; then fail "a bad [lan] value was accepted"; fi
+if "$bin/masond" --data-dir "$root/d" --config-dir "$root/c" --port "$port" 2>"$root/bad.log"; then fail "a bad [lan] value was accepted"; fi
 grep -q "daemon.toml: lan.enabled" "$root/bad.log" || fail "the bad value did not name the file: $(cat "$root/bad.log")"
 echo "PASS: a bad [lan] value is refused, naming daemon.toml"
 printf '[lan]\nenabled = true\nport = %s\n' "$lanport" > "$root/c/daemon.toml"

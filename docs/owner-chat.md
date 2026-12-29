@@ -47,6 +47,34 @@ go to the same session, with the steps and their last check results as context.
 `mason new` runs the whole New Project flow in a terminal, with the same session and endpoints.
 See [new-project.md](new-project.md).
 
+## Handing a chat to the provider's app
+
+`mason session handoff <id>` opens an owner session in the Claude or Codex app on this machine;
+`--print` shows what `POST /v1/sessions/{id}/handoff` (owner only) answers and opens nothing. No
+turn is started.
+
+**What is handed over:** the folder of the chat; the agent's own session when there is one the
+account can resume (mode `resume`); and a brief file, `.mason-handoff-*.md` in that folder, with
+the chat's draft or seed, the transcript so far and how to hand results back. Git ignores the file
+(an entry in the repository's `info/exclude`), and known secret shapes are removed from it. In mode
+`new` the app gets a short prompt that names the file, filled in and not sent. A resumed session
+is not given the brief: the file is there to read, and the agent has its own history, which may
+lack what another account said.
+
+- Claude resumes with `claude --desktop --resume <id>`, which needs the command line signed in with
+  a Claude account. If that fails, a new session opens with the prompt, and the command says why.
+  The app asks to confirm the folder of a new session.
+- Codex opens `codex://threads/<id>`, or `codex://threads/new`.
+
+**What the app cannot do:** it has none of MASON's tools (`ask`, `revise_steps` and the rest), so
+New Project, its plan, release setup and steps chats are refused. What is said in the app does not
+come back into MASON's transcript. File work with `mason task add` and answer a question with
+`mason task answer`; MASON lands work only through its tasks. The read-only setting of a MASON chat
+does not apply there: the app's own permissions do.
+
+The command refuses a folder that is on another host. Exit code 3 means no app on this machine
+handles the provider's links (or the link could not be opened), so a caller can use the terminal.
+
 ## What the agent may not do
 
 - It never runs the steps. MASON does not run them either: nothing in this path executes a command

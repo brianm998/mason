@@ -6,8 +6,12 @@
 set -euo pipefail
 . "$(dirname "${BASH_SOURCE[0]}")/../lib/e2e.sh"
 cd "$(git rev-parse --show-toplevel)"
+# Before e2e_env: it points PATH into $root, which is gone once cleanup has run (s4458).
+if [ -z "${MASON_TESTS_ALREADY_RAN:-}" ]; then
+  out=$(cargo test -q -p mason-daemon --lib protect 2>&1) || { printf '%s\n' "$out" | tail -n 40 >&2; echo "s53: the protect unit tests failed" >&2; exit 1; }
+  printf '%s\n' "$out" | grep 'test result'
+fi
 root=$(mktemp -d /tmp/mason-s53.XXXXXX); daemon=""
-e2e_env "$root"
 cleanup() {
   [ -n "$daemon" ] && kill -9 "$daemon" 2>/dev/null || true
   # Verified before it is killed: a stale pid in a registry may belong to someone else now.
@@ -98,7 +102,4 @@ echo "task #1 (a stage note) landed freely"
 m self
 
 trap - EXIT; cleanup
-if [ -z "${MASON_TESTS_ALREADY_RAN:-}" ]; then
-  cargo test -q -p mason-daemon --lib protect 2>&1 | grep 'test result'
-fi
 echo "s53 OK"

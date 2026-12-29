@@ -19,7 +19,6 @@ cd "$(git rev-parse --show-toplevel)"
 [ "$(uname)" = Darwin ] && [ -z "${MASON_SKIP_SWIFT:-}" ] && command -v swift >/dev/null \
   || { echo "s1782 SKIP: needs macOS and Swift"; exit 0; }
 base=$(mktemp -d /tmp/mason-s1782.XXXXXX); daemon=""; root=""
-e2e_env "$base"
 cleanup() {
   [ -n "$daemon" ] && kill -9 "$daemon" 2>/dev/null || true
   [ -x target/debug/step-host-ctl ] && [ -n "$root" ] && target/debug/step-host-ctl reap "$root/d/h" >/dev/null 2>&1 || true
@@ -39,6 +38,7 @@ mkdir -p "$base/recorded"
 # it and is switched to the SECOND. Accounts: cl (claude adapter), cx (codex adapter).
 flow() {
   local first=$1 second=$2 label=$1-then-$2
+  local provider=claude; [ "$first" = cl ] || provider=codex
   root=$base/$label; mkdir -p "$root"; daemon=""
   m() { "$bin/mason" --data-dir "$root/d" --config-dir "$root/c" "$@"; }
   echo "== $label: a real masond, a registered node and a scripted agent per provider"
@@ -60,8 +60,8 @@ flow() {
       "options": [
         {"label": "Restart the relay on marmot and unlock the keychain", "recommended": true,
          "owner_steps": [
-           {"host": "marmot", "run": "security unlock-keychain login.keychain", "why": "the relay needs it", "expect": "no output"},
-           {"host": "marmot", "run": "launchctl kickstart -k gui/501/relay", "why": "restart", "expect": "prints ok"}]},
+           {"host": "marmot", "dir": "/tmp", "run": "security unlock-keychain login.keychain", "why": "the relay needs it", "expect": "no output"},
+           {"host": "marmot", "dir": "/tmp", "run": "launchctl kickstart -k gui/501/relay", "why": "restart", "expect": "prints ok"}]},
         {"label": "Leave the relay down"}],
       "evidence": ["relay log: keychain locked"]}}}],
     [{"sh": "echo hello > hello.txt && git add -A && git -c user.name=t -c user.email=t@t commit -qm 'add hello'"},
@@ -72,8 +72,8 @@ flow() {
      {"call": {"tool": "revise_steps", "args": {
        "option": 1, "why": "the file is login.keychain-db here",
        "steps": [
-         {"host": "marmot", "run": "security unlock-keychain login.keychain-db", "why": "the relay needs it", "expect": "no output"},
-         {"host": "marmot", "run": "launchctl kickstart -k gui/501/relay", "why": "restart", "expect": "prints ok"}]}}},
+         {"host": "marmot", "dir": "/tmp", "run": "security unlock-keychain login.keychain-db", "why": "the relay needs it", "expect": "no output"},
+         {"host": "marmot", "dir": "/tmp", "run": "launchctl kickstart -k gui/501/relay", "why": "restart", "expect": "prints ok"}]}}},
      {"sleep_ms": 120000}, {"say": "never seen"}],
     [{"say": "Noted: login.keychain-db it is."}]
   ]
@@ -109,15 +109,17 @@ test = "true"
 claude_bin = "$bin/fake-claude"
 codex_bin = "$bin/fake-codex"
 account = "$first"
+provider = "$provider"
 [agent_env]
 FAKE_CLAUDE_SCRIPT = "$cl_script"
 FAKE_CODEX_SCRIPT = "$cx_script"
 TOML
   local dport
-  "$bin/masond" --port 0 --data-dir "$root/d" --config-dir "$root/c" --max-concurrent 1 --heartbeat-ms 100 --sweep-ms 3600000 --owner "$owner" 2>>"$root/masond.log" &
+  dport=$(python3 -I -c 'import socket; s = socket.socket(); s.bind(("127.0.0.1", 0)); print(s.getsockname()[1])')
+  printf '[daemon]\nport = %s\n' "$dport" > "$root/c/daemon.toml"
+  "$bin/masond" --data-dir "$root/d" --config-dir "$root/c" --max-concurrent 1 --heartbeat-ms 100 --sweep-ms 3600000 --owner "$owner" 2>>"$root/masond.log" &
   daemon=$!
   daemon_wait "$daemon" "$root/masond.log" m status || exit 1
-  dport=$(e2e_port "$root/d")
   # A registered node (a fake one: the steps name it, nothing connects to it).
   python3 -I - "$root/d/store.db" <<'PY'
 import sqlite3, sys
@@ -166,8 +168,8 @@ PY
   notes=$(find "$root/d" -name decisions.txt | head -1)
   [ -n "$notes" ] || fail "no decisions.txt"
   grep -q "Owner steps run (option 1, version 1, revised in steps session #" "$notes" || fail "the note does not name the revised version"
-  grep -qF "1. on marmot: security unlock-keychain login.keychain-db - changed. Owner's note: used the other label" "$notes" || fail "step 1's state is not in the note"
-  grep -qF "2. on marmot: launchctl kickstart -k gui/501/relay - done." "$notes" || fail "step 2's state is not in the note"
+  grep -qF "1. on marmot in /tmp: security unlock-keychain login.keychain-db - changed. Owner's note: used the other label" "$notes" || fail "step 1's state is not in the note"
+  grep -qF "2. on marmot in /tmp: launchctl kickstart -k gui/501/relay - done." "$notes" || fail "step 2's state is not in the note"
 
   # What the Compose client reads: the steps chat's session as the daemon serves it.
   local sid
