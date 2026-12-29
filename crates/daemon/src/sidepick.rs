@@ -48,6 +48,15 @@ pub(crate) fn held(d: &Daemon, account: &str) -> bool {
 /// Unchanged when the account accepts, or when no other one does.
 pub(crate) fn pick(d: &Daemon, project: &ProjectCfg, read_only: bool) -> ProjectCfg {
     let mut out = project.clone();
+    // The usual case, answered without reading every account's state.
+    let open = d
+        .accounts
+        .iter()
+        .find(|a| a.name == project.account)
+        .is_none_or(|a| !read_only || crate::adapter_registry::can_read_only(a.adapter));
+    if open && !held(d, &project.account) {
+        return out;
+    }
     let Some(pid) = d.project_id_by_name(&project.id) else {
         return out;
     };
