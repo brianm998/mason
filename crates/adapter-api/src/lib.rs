@@ -425,6 +425,13 @@ pub enum AgentEvent {
         write_1h: u64,
         write_other: u64,
     },
+    /// A [`AgentEvent::CacheTurn`] read again from the stream log when a restarted controller
+    /// takes a session over: what it wrote still says the lifetime, but it is no turn
+    /// happening now.
+    ReplayedCacheTurn {
+        write_5m: u64,
+        write_1h: u64,
+    },
     /// The CLI compacted the conversation. `subtype` is the `system` line's own, so a
     /// rename in a later CLI shows. The sizes are `None` when the stream did not say.
     Compacted {

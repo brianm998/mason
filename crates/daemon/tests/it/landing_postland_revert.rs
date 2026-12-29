@@ -5,11 +5,16 @@
 //! development; any other red files "Fix or revert" as before; with the key off nothing is
 //! reverted.
 //!
+//! #4321: of a batch of several tasks only the one that turned the names red is reverted, all
+//! when they cannot be told apart; a direct push is reverted when its grace is over and no fix
+//! is coming; a migration is never reverted, and each refusal is named on the batch.
+//!
 //! Real git, real suites, the real coordinator, as in `landing_verify_after.rs`; no timing is
 //! asserted.
 
 use crate::support;
 use mason_core::*;
+use mason_daemon::outside_push::{pass_at, GRACE_MS, REVERT_GRACE_MS};
 use support::lw::*;
 use support::*;
 
@@ -231,4 +236,185 @@ fn with_the_key_off_nothing_is_reverted() {
         w.d.landing().post_land_hold(pid(&w)).is_some()
     });
     assert!(w.d.landing().post_land_hold(pid(&w)).is_some());
+}
+
+/// File `members` while an earlier landing is held at its lint, so that they queue up and then
+/// land together as one batch. A task on the base lands alone as soon as it queues, so nothing
+/// else puts several in one batch under `verify = "after"`.
+fn landed_together(w: &W, members: &[&[(&str, &str)]]) -> Vec<TaskId> {
+    let gate = outside_path("revert-batch-gate");
+    std::fs::write(&gate, "").unwrap();
+    w.task("earlier", &[("gate.lint", gate.to_str().unwrap())]);
+    let entered = std::path::PathBuf::from(format!("{}.entered", gate.display()));
+    wait_for("the earlier landing to be held", 300, || entered.exists());
+    let tasks: Vec<TaskId> = members
+        .iter()
+        .enumerate()
+        .map(|(i, files)| w.task(&format!("member {i}"), files))
+        .collect();
+    std::fs::remove_file(&gate).unwrap();
+    wait_for("the members to land", 300, || {
+        w.d.store
+            .batches(Some("scratch"), 50)
+            .unwrap()
+            .iter()
+            .any(|b| b.landed.split(',').count() == members.len())
+    });
+    tasks
+}
+
+fn batch_note(w: &W, what: &str) -> Option<String> {
+    w.d.store
+        .batches(Some("scratch"), 50)
+        .unwrap()
+        .into_iter()
+        .map(|b| b.note)
+        .find(|n| n.contains(what))
+}
+
+#[test]
+fn the_red_member_of_a_batch_of_three_is_reverted_alone() {
+    let w = world_built(&toml(true), &[]);
+    let tasks = landed_together(
+        &w,
+        &[
+            &[("one.txt", "1")],
+            &[("stale.a", "1"), ("stale.b", "1")],
+            &[("three.txt", "3")],
+        ],
+    );
+    let (first, bad, last) = (tasks[0], tasks[1], tasks[2]);
+    wait_for("the revert", 300, || reopened(&w, bad).is_some());
+    assert!(!w.on_main("stale.a"), "the culprit is off the base");
+    assert!(w.on_main("one.txt"), "the other members stay");
+    assert!(w.on_main("three.txt"));
+    assert!(reopened(&w, first).is_none());
+    assert!(reopened(&w, last).is_none());
+    let rows = w.d.store.reverts("scratch").unwrap();
+    assert_eq!(rows.len(), 1, "{rows:?}");
+    assert_eq!(rows[0].action, "reverted");
+}
+
+#[test]
+fn members_that_cannot_be_told_apart_are_reverted_together() {
+    // With only one of the two files the run only runs out of time, so it cannot clear
+    // whichever member was merged first.
+    let c = CHECKS.replacen(
+        "echo \"1..1\"\n",
+        r#"has() { [ -n "$(find . -name "$1" -not -path "./.git/*")" ]; }
+if [ "$n" = integration ] && has one.txt && has two.txt; then echo 1..1; echo "not ok 1 - s1336"; exit 1; fi
+if [ "$n" = integration ] && { has one.txt || has two.txt; }; then
+  echo 1..1; echo "not ok 1 - s1336 (not run: out of time; run the check again to continue)"; exit 1
+fi
+echo "1..1"
+"#,
+        1,
+    );
+    let w = world_built(&toml(true), &[("checks.sh", c.as_str())]);
+    let tasks = landed_together(&w, &[&[("one.txt", "1")], &[("two.txt", "2")]]);
+    wait_for("both to be sent back", 300, || {
+        tasks.iter().all(|t| reopened(&w, *t).is_some())
+    });
+    assert!(!w.on_main("one.txt"));
+    assert!(!w.on_main("two.txt"));
+}
+
+#[test]
+fn a_migration_is_never_reverted() {
+    let w = world_built(&toml(true), &[]);
+    let bad = w.task(
+        "adds a migration",
+        &[
+            ("stale.a", "1"),
+            ("stale.b", "1"),
+            ("crates/store/src/migrations.rs", "// a step\n"),
+        ],
+    );
+    wait_for("the fix task", 300, || filed(&w, "Fix or revert") == 1);
+    wait_for("the refusal", 60, || {
+        batch_note(&w, "not reverted: it changes the store migrations").is_some()
+    });
+    assert!(w.on_main("stale.a"));
+    assert!(w.on_main("crates/store/src/migrations.rs"));
+    assert!(reopened(&w, bad).is_none());
+    assert!(w.d.store.reverts("scratch").unwrap().is_empty());
+}
+
+#[test]
+fn a_refusal_is_named_on_the_batch() {
+    let w = world_built(&toml(true), &[]);
+    let bad = w.task("Fix a thing", &[("stale.a", "1"), ("stale.b", "1")]);
+    let why = format!("not reverted: task #{} is a fix task", bad.0);
+    wait_for("the refusal on the batch", 300, || {
+        batch_note(&w, &why).is_some()
+    });
+    wait_for("the refusal on the incident", 60, || {
+        mason_daemon::incident::all_of(&w.d, "scratch")
+            .iter()
+            .any(|i| i.line("main", i.opened_ms).contains(&why))
+    });
+    assert!(w.on_main("stale.a"));
+}
+
+/// A direct push that turns `integration` red, run and confirmed by the watch: the clock at the
+/// confirmation and the fix tasks it filed. The clock is a day ahead, so the daemon's own pass
+/// finds nothing due.
+fn red_direct_push(w: &W) -> (u64, Vec<u64>) {
+    let t0 = mason_daemon::daemon::now_ms() + 86_400_000;
+    assert!(pass_at(&w.d, t0).is_empty());
+    w.s.push_files(&[("red.integration", "x\n")], "hand merge that breaks it");
+    sh(&w.s.repo, &["fetch", "-q", "--prune", "origin"]);
+    assert!(pass_at(&w.d, t0 + 1).is_empty());
+    let at = t0 + 1 + GRACE_MS;
+    let ran = pass_at(&w.d, at);
+    assert_eq!(ran.len(), 1, "{ran:?}");
+    assert!(!ran[0].green, "{ran:?}");
+    (at, ran[0].fixes.clone())
+}
+
+const DIRECT: &str = "mode = \"direct\"\nwindow = \"1s\"\nmax_size = 5\n\
+     [[tier]]\nname = \"batch\"\nsuites = [\"integration\"]\n\
+     [[tier]]\nname = \"lint\"\nsuites = [\"lint\"]\n\
+     [on_red]\npost_land_revert = true\n";
+
+fn reverted_alert(w: &W) -> bool {
+    w.d.landing()
+        .attention()
+        .iter()
+        .any(|(_, _, text)| text.contains("after a direct push: reverted"))
+}
+
+#[test]
+fn a_direct_push_is_reverted_only_after_its_grace() {
+    let w = world_built(DIRECT, &[]);
+    let (at, _) = red_direct_push(&w);
+    pass_at(&w.d, at + REVERT_GRACE_MS - 1);
+    assert!(w.on_main("red.integration"), "still in its grace");
+    assert!(!reverted_alert(&w));
+    pass_at(&w.d, at + REVERT_GRACE_MS);
+    assert!(!w.on_main("red.integration"), "reverted");
+    assert!(reverted_alert(&w), "{:?}", w.d.landing().attention());
+    let rows = w.d.store.reverts("scratch").unwrap();
+    assert_eq!(rows.len(), 1, "{rows:?}");
+}
+
+#[test]
+fn a_fix_that_is_landing_stops_the_revert_of_a_direct_push() {
+    let w = world_built(DIRECT, &[]);
+    let (at, fixes) = red_direct_push(&w);
+    let fix = TaskId(fixes[0]);
+    // The fix is held in its batch's run while this file is there.
+    let gate = outside_path("revert-fix-gate");
+    std::fs::write(&gate, "").unwrap();
+    w.branch_for(
+        fix,
+        "the fix",
+        &[("gate.integration", gate.to_str().unwrap())],
+    );
+    w.to_landing(fix);
+    pass_at(&w.d, at + REVERT_GRACE_MS);
+    assert!(w.on_main("red.integration"), "left to the fix");
+    assert!(!reverted_alert(&w));
+    assert!(w.d.store.reverts("scratch").unwrap().is_empty());
+    let _ = std::fs::remove_file(&gate);
 }

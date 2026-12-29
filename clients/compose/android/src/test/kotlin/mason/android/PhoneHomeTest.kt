@@ -1,13 +1,20 @@
 // SPDX-License-Identifier: GPL-3.0-or-later
 package mason.android
 
+import mason.android.ui.phoneHomeLanding
 import mason.android.ui.phoneNeedsYouLine
+import mason.monitor.AwaitedView
 import mason.monitor.Hosts
+import mason.monitor.MonitorModel
+import mason.monitor.ViewLoadState
+import mason.monitor.loadState
 import mason.v1.AttentionItem
 import mason.v1.HomeView
 import mason.v1.HostRun
 import mason.v1.HostView
+import mason.v1.LandingView
 import mason.v1.TaskRow
+import mason.v1.View
 import java.io.File
 import kotlin.test.Test
 import kotlin.test.assertEquals
@@ -53,5 +60,20 @@ class PhoneHomeTest {
         val busy = HostView(kind = "node", name = "marmot", runs = listOf(run))
         assertEquals(listOf(7L), Hosts.cards(busy).tasks.map { it.row.id })
         assertEquals("idle", Hosts.count(HostView(kind = "local")))
+    }
+
+    /** #4214: a landing view not yet arrived is loading, not empty. Android tests draw nothing, so
+     *  what the preview composes is read from the source. */
+    @Test fun aMissingLandingViewLoadsAndIsNotCalledEmpty() {
+        var time = 1_000_000L
+        val model = MonitorModel(now = { time })
+        time += 2_000
+        assertNull(phoneHomeLanding(model))
+        assertEquals(ViewLoadState.Loading, model.loadState(AwaitedView.Landing))
+        model.apply(View(landing = LandingView()))
+        assertNull(model.loadState(AwaitedView.Landing))
+        assertTrue(phoneHomeLanding(model)!!.isEmpty)
+        val preview = src.substringAfter("private fun HomeLanding(").substringBefore("private fun HomeHosts")
+        assertTrue(preview.indexOf("PhoneViewLoading(model, AwaitedView.Landing") in 0 until preview.indexOf("Nothing is landing."))
     }
 }
