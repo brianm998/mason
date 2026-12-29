@@ -13479,12 +13479,10 @@ impl Runner {
             Err(why) => crate::ssh_keys::hold_if_refused(d, &p.id, why),
             Ok(()) => false,
         };
-        // A combined batch that failed any other way than on the base is dissolved too.
+        // Only a red round dissolves a combined batch. A failure that is nobody's red (a refused
+        // push, a service that gave no result) is handled above and below as for any batch, so
+        // it starts no cooldown.
         if self.kind == combine::KIND {
-            if let (None, Err(why), None, false) = (&dissolved, &outcome, typed_fail, refused) {
-                dissolved = Some(why.clone());
-                outcome = Ok(());
-            }
             if let Some(why) = dissolved.take() {
                 for t in &active {
                     if !deferred.contains(&t.id)
@@ -28639,6 +28637,19 @@ mod red_lane_plan_tests {
             .stackable(p, 2, &Default::default())
             .expect("window counts lane holders only");
         assert!(std::sync::Arc::ptr_eq(&got, &want));
+    }
+
+    #[test]
+    fn nothing_stacks_on_a_combined_batch() {
+        let p = ProjectId(1);
+        let running = vec![running_link(super::Tip::Verifying("m1".into()))];
+        running[0]
+            .link
+            .combined
+            .store(true, std::sync::atomic::Ordering::SeqCst);
+        let l = landing_with(running, &[]);
+        l.seed_speculation(p, 2, &[]);
+        assert!(l.stackable(p, 2, &Default::default()).is_none());
     }
 
     #[test]

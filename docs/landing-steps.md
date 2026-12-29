@@ -93,6 +93,14 @@ place in the queue, none is sent back or charged a failure, one alert is raised 
 cooldown starts. `mason landing` shows the running combined batch, who was left out and why,
 and a cooldown.
 
+**A failure that is nobody's red** (a refused push, a CI service or node that gave no result, a
+script not run for lack of time, no network) does not dissolve the batch: no cooldown, no
+dissolve alert, nobody sent back. It is handled as for any batch. A network or environment
+failure puts the members back in the queue and holds landing until the pause has passed. Any
+other service failure fails the members' landing step as outside the code, which is retried
+automatically (`auto_retry_delays`, at most once per delay inside the window, and not again
+with the same head, base and failure), so it cannot form and fail in a loop.
+
 ## Reverting a break (`post_land_revert`)
 
 With `[on_red] post_land_revert = true`, a red on the base is taken off first and fixed

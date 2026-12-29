@@ -4,7 +4,7 @@
 //! member the evidence names.
 
 use crate::support::{lw::*, *};
-use mason_core::TaskId;
+use mason_core::{FailClass, State, TaskId};
 use mason_store::BatchRow;
 use serde_json::{json, Value};
 
@@ -45,8 +45,61 @@ fn combine(min_tasks: usize) -> String {
     format!("{BASE}[combine]\nenabled = true\nmin_tasks = {min_tasks}\nmin_wait = \"0s\"\nmin_batches = 2\n")
 }
 
+/// `CHECKS` with `extra` run first.
+fn checks(extra: &str) -> String {
+    CHECKS.replacen("echo \"1..1\"\n", &format!("{extra}\necho \"1..1\"\n"), 1)
+}
+
+/// A suite run waits while the file that `hold.NAME` names is there, and says so.
+const HOLD: &str = r#"h="$(find . -name "hold.$n" -not -path "./.git/*" | head -1)"
+if [ -n "$h" ]; then f="$(cat "$h")"; i=0
+  while [ -f "$f" ] && [ "$i" -lt 1500 ]; do touch "$f.entered"; sleep 0.2; i=$((i + 1)); done
+fi"#;
+
+/// A combined batch of three plain tasks and one whose `z/hold.integration` keeps it running.
+struct Held {
+    _dir: tempfile::TempDir,
+    file: std::path::PathBuf,
+    tasks: Vec<TaskId>,
+}
+
+impl Held {
+    fn release(&self) {
+        std::fs::remove_file(&self.file).unwrap();
+    }
+}
+
+fn held(w: &W) -> Held {
+    let dir = tempfile::tempdir().unwrap();
+    let file = dir.path().join("held");
+    std::fs::write(&file, "").unwrap();
+    let tasks = queued(w, |w| {
+        let mut t = plain(w, 2);
+        t.push(w.task("held", &[("z/hold.integration", file.to_str().unwrap())]));
+        t
+    });
+    let entered = dir.path().join("held.entered");
+    wait_for("the combined batch to be verifying", 240, || {
+        entered.exists()
+    });
+    Held {
+        _dir: dir,
+        file,
+        tasks,
+    }
+}
+
+fn mode_line(w: &W) -> String {
+    let world = w.d.world().unwrap();
+    mason_daemon::views::Ctx::new(&w.d, &world)
+        .landing("scratch")
+        .modes
+        .join("; ")
+}
+
 /// Tasks placed while a first batch is verifying, so that they all wait when it has landed.
 fn queued(w: &W, add: impl FnOnce(&W) -> Vec<TaskId>) -> Vec<TaskId> {
+    let before = batches(w).len();
     let gate = tempfile::tempdir().unwrap();
     let open = gate.path().join("open");
     std::fs::write(&open, "").unwrap();
@@ -62,7 +115,11 @@ fn queued(w: &W, add: impl FnOnce(&W) -> Vec<TaskId>) -> Vec<TaskId> {
             .iter()
             .all(|t| in_queue.contains(t) || mason_daemon::landing_hold::of(&w.d, *t).is_some())
     });
-    assert_eq!(batches(w).len(), 1, "nothing starts beside the first batch");
+    assert_eq!(
+        batches(w).len(),
+        before + 1,
+        "nothing starts beside the first batch"
+    );
     std::fs::remove_file(&open).unwrap();
     wait_landed(w, &[first]);
     tasks
@@ -235,6 +292,8 @@ fn a_red_nothing_pins_dissolves_the_batch_and_the_cooldown_holds() {
             .filter(|a| format!("{a:?}").contains("dissolved"))
             .collect();
     assert_eq!(alerts.len(), 1, "one alert, not one per member: {alerts:?}");
+    let cooling = "was dissolved; no other forms for";
+    assert!(mode_line(&w).contains(cooling), "{}", mode_line(&w));
 }
 
 #[test]
@@ -294,6 +353,7 @@ fn a_frozen_task_never_joins() {
 #[cfg(unix)]
 #[test]
 fn a_restart_resumes_the_combined_batch() {
+    use std::os::unix::fs::PermissionsExt;
     use std::os::unix::process::ExitStatusExt;
     let s = Scratch::new("true", develop_script());
     s.write_project("scratch", "true", "");
@@ -313,6 +373,22 @@ fn a_restart_resumes_the_combined_batch() {
         "setup",
     );
     sh(&s.repo, &["fetch", "-q", "origin"]);
+    // The push waits while `held` is there, so the reopened batch can be asked what it is.
+    let dir = tempfile::tempdir().unwrap();
+    let file = dir.path().join("held");
+    std::fs::write(&file, "").unwrap();
+    let hook = s.origin.join("hooks/pre-receive");
+    std::fs::create_dir_all(hook.parent().unwrap()).unwrap();
+    std::fs::write(
+        &hook,
+        format!(
+            "#!/bin/sh\ni=0\nwhile [ -f {path} ] && [ \"$i\" -lt 1500 ]; do\n  \
+             touch {path}.entered; sleep 0.2; i=$((i + 1))\ndone\n",
+            path = file.display()
+        ),
+    )
+    .unwrap();
+    std::fs::set_permissions(&hook, std::fs::Permissions::from_mode(0o755)).unwrap();
     let mut first = s.masond(&[], &[("MASON_CRASH_AT", "batch_verified")]);
     wait_for("the daemon to answer", 120, || {
         s.mason(&["status", "--json"]).status.success()
@@ -321,12 +397,12 @@ fn a_restart_resumes_the_combined_batch() {
     for t in ["one", "two"] {
         s.mason_ok(&["task", "add", t, "--body", "Do it.", "--explored"]);
     }
-    let in_landing = |i: u32| {
+    let in_state = |i: u32, state: &str| {
         let out = s.mason(&["task", "show", &i.to_string(), "--json"]).stdout;
-        serde_json::from_slice::<Value>(&out).is_ok_and(|v| v["state"].as_str() == Some("landing"))
+        serde_json::from_slice::<Value>(&out).is_ok_and(|v| v["state"].as_str() == Some(state))
     };
     wait_for("both tasks to wait in landing", 270, || {
-        in_landing(0) && in_landing(1)
+        in_state(0, "landing") && in_state(1, "landing")
     });
     s.mason_ok(&["resume", "--mode", "landing"]);
     wait_for("the injected crash", 270, || {
@@ -334,15 +410,15 @@ fn a_restart_resumes_the_combined_batch() {
     });
     assert_eq!(first.child.wait().unwrap().signal(), Some(9));
     let second = s.masond(&[], &[]);
-    wait_for("the restarted daemon", 240, || {
-        s.mason(&["status", "--json"]).status.success()
-    });
+    let entered = dir.path().join("held.entered");
+    wait_for("the reopened batch to be pushing", 270, || entered.exists());
+    // Only a batch that is still combined is shown as one while it runs.
+    let out = s.mason(&["landing"]);
+    let text = String::from_utf8_lossy(&out.stdout);
+    assert!(text.contains("  combined batch #1: "), "{text}");
+    std::fs::remove_file(&file).unwrap();
     wait_for("both tasks to land", 450, || {
-        (0..2).all(|i| {
-            let out = s.mason(&["task", "show", &i.to_string(), "--json"]).stdout;
-            serde_json::from_slice::<Value>(&out)
-                .is_ok_and(|v| v["state"].as_str() == Some("landed"))
-        })
+        in_state(0, "landed") && in_state(1, "landed")
     });
     drop(second);
     kill_hosts(&s.data_dir);
@@ -357,4 +433,294 @@ fn a_restart_resumes_the_combined_batch() {
         steps.iter().any(|x| x.outcome == "interrupted"),
         "{steps:?}"
     );
+}
+
+/// The hook of the origin refuses a base that holds `z/refuse`, as a protected branch would.
+#[cfg(unix)]
+fn refuse_pushes(s: &Scratch) {
+    use std::os::unix::fs::PermissionsExt;
+    let p = s.origin.join("hooks/pre-receive");
+    std::fs::create_dir_all(p.parent().unwrap()).unwrap();
+    std::fs::write(
+        &p,
+        "#!/bin/sh\nwhile read old new ref; do\n  if [ \"$ref\" = refs/heads/main ] && \
+         git ls-tree -r --name-only \"$new\" | grep -q '^z/refuse$'; then\n    \
+         echo 'rejected by the hook' >&2; exit 1\n  fi\ndone\n",
+    )
+    .unwrap();
+    std::fs::set_permissions(&p, std::fs::Permissions::from_mode(0o755)).unwrap();
+}
+
+#[cfg(unix)]
+#[test]
+fn a_service_failure_is_nobodys_red_and_starts_no_cooldown() {
+    let w = world_cfg(&combine(3), &|_| String::new(), &|c| {
+        c.auto_retry_tick = std::time::Duration::from_secs(3600);
+    });
+    refuse_pushes(&w.s);
+    let t = queued(&w, |w| {
+        let mut t = plain(w, 2);
+        t.push(w.task("refused", &[("z/refuse", "1")]));
+        t
+    });
+    wait_for("the refused push to be answered", 240, || {
+        t.iter().all(|t| task_of(&w.d, *t).state == State::Failed)
+    });
+    wait_done(&w);
+    for t in &t {
+        assert_eq!(task_of(&w.d, *t).failure_class, Some(FailClass::Outside));
+    }
+    assert_eq!(sent(&w, &t), vec![None, None, None]);
+    let c = combined(&w);
+    assert_eq!(c.len(), 1, "{:?}", batches(&w));
+    assert!(c[0].parked.is_empty(), "{}", c[0].note);
+    assert!(!c[0].note.contains("dissolved"), "{}", c[0].note);
+    assert!(!mode_line(&w).contains("dissolved"), "{}", mode_line(&w));
+    assert!(w
+        .d
+        .landing
+        .attention()
+        .iter()
+        .all(|a| !format!("{a:?}").contains("dissolved")));
+    // No cooldown: the next backed-up queue is combined at once.
+    let next = queued(&w, |w| {
+        (1..=3)
+            .map(|i| w.task(&format!("n{i}"), &[(&format!("b/{i}.txt"), "1")]))
+            .collect()
+    });
+    wait_landed(&w, &next);
+    wait_done(&w);
+    assert_eq!(combined(&w).len(), 2, "{:?}", batches(&w));
+}
+
+#[test]
+fn a_members_own_red_test_sends_back_only_that_member() {
+    let w = world_new_tests(&combine(3));
+    let skipped = |title: &str, file: &str, body: &str| {
+        w.task_with(title, &[(file, body)], |w, t| {
+            // A landing-only testing pause: the task stays eligible, and the batch runs its
+            // own tests.
+            w.d.store
+                .add_debt(
+                    t.0,
+                    "scratch",
+                    mason_daemon::suites::ALL_TESTS,
+                    "testing pause #1 (landing)",
+                    "brian",
+                    false,
+                    0,
+                )
+                .unwrap();
+        })
+    };
+    let t = queued(&w, |_| {
+        vec![
+            skipped("good", "x/good.rs", "#[test]\nfn adds_fine() {}\n"),
+            skipped("bad", "x/bad.rs", "#[test]\nfn adds_bad() {}\n"),
+            skipped("also", "x/also.rs", "#[test]\nfn adds_more() {}\n"),
+        ]
+    });
+    wait_landed(&w, &[t[0], t[2]]);
+    wait_done(&w);
+    let why = w.sent_back(t[1]).expect("the red member goes back");
+    assert!(why.contains("its own test adds_bad failed"), "{why}");
+    assert_eq!(sent(&w, &[t[0], t[2]]), vec![None, None]);
+    assert_eq!(combined(&w)[0].parked, t[1].0.to_string());
+}
+
+#[test]
+fn the_author_of_the_failing_test_is_sent_back() {
+    let red = checks(
+        r##"if [ "$n" = integration ] && grep -qs 'fn added_test' src/newtests.rs; then
+  echo 1..1; echo "not ok 1 - newtests::added_test"
+  echo "# panicked at src/newtests.rs:3: it fails"; exit 1
+fi"##,
+    );
+    let w = world_rerun(&combine(3), &[("checks.sh", &red)]);
+    let t = queued(&w, |w| {
+        let mut t = plain(w, 2);
+        t.push(w.task(
+            "adds a test",
+            &[("src/newtests.rs", "#[test]\nfn added_test() {}\n")],
+        ));
+        t
+    });
+    wait_landed(&w, &t[..2]);
+    wait_done(&w);
+    let why = w.sent_back(t[2]).expect("the author goes back");
+    assert!(why.contains("it wrote the failing test(s)"), "{why}");
+    assert_eq!(sent(&w, &t[..2]), vec![None, None]);
+    assert_eq!(combined(&w)[0].phase, "landed");
+}
+
+const LINT_RED: &str = r#"if [ "$n" = lint ] && [ -f x/def.rs ] && [ -f x/use.rs ]; then
+  echo 'error[E0063]: missing field `extra` in initializer of `T`'
+  echo ' --> x/use.rs:1:1'; echo 1..1; echo "not ok 1 - lint"; exit 1
+fi
+if [ "$n" = lint ] && [ -f x/lint.a ] && [ -f x/lint.b ]; then
+  echo 'error: the two do not lint together'; echo 1..1; echo "not ok 1 - lint"; exit 1
+fi"#;
+
+fn linted() -> W {
+    let toml = combine(3).replace(
+        "[on_red]",
+        "[[tier]]\nname = \"lint\"\nsuites = [\"lint\"]\n[on_red]",
+    );
+    world(&toml, &[("checks.sh", &checks(LINT_RED))])
+}
+
+#[test]
+fn a_lint_error_sends_back_the_member_it_is_about() {
+    let w = linted();
+    let t = queued(&w, |w| {
+        vec![
+            w.task("other", &[("a/other.txt", "1")]),
+            w.task(
+                "adds the field",
+                &[(
+                    "x/def.rs",
+                    "pub struct T {\n    pub id: u64,\n    pub extra: String,\n}\n",
+                )],
+            ),
+            // The error is shown in this one's file, and it is not the cause.
+            w.task("uses it", &[("x/use.rs", "fn f() { T { id: 1 }; }\n")]),
+        ]
+    });
+    wait_landed(&w, &[t[0], t[2]]);
+    wait_done(&w);
+    let why = w.sent_back(t[1]).expect("the cause goes back");
+    assert!(why.contains("red in combined batch"), "{why}");
+    assert_eq!(sent(&w, &[t[0], t[2]]), vec![None, None]);
+}
+
+#[test]
+fn a_lint_red_nothing_pins_dissolves_with_nobody_sent_back() {
+    let w = linted();
+    let t = queued(&w, |w| {
+        vec![
+            w.task("other", &[("a/other.txt", "1")]),
+            w.task("half", &[("x/lint.a", "1")]),
+            w.task("other half", &[("x/lint.b", "1")]),
+        ]
+    });
+    wait_for("the queue to be worked off", 240, || {
+        t.iter().all(|t| w.landed(*t) || w.sent_back(*t).is_some())
+    });
+    wait_done(&w);
+    let c = combined(&w);
+    assert_eq!(c.len(), 1, "{:?}", batches(&w));
+    assert!(c[0].parked.is_empty(), "{}", c[0].note);
+    assert!(
+        c[0].note.contains("dissolved: nothing pins"),
+        "{}",
+        c[0].note
+    );
+    // Whoever went back was sent by the normal batch that then tried it.
+    for why in t.iter().filter_map(|t| w.sent_back(*t)) {
+        assert!(!why.contains("combined batch"), "{why}");
+    }
+}
+
+#[test]
+fn a_test_that_only_flaked_sends_nobody_back() {
+    let dir = tempfile::tempdir().unwrap();
+    let once = dir.path().join("once");
+    std::fs::write(&once, "").unwrap();
+    let flaky = checks(
+        r#"x="$(find . -name "flaky.$n" -not -path "./.git/*" | head -1)"
+if [ -n "$x" ]; then
+  echo 1..1
+  if rm "$(cat "$x")" 2>/dev/null; then echo "not ok 1 - flaky_case"; exit 1; fi
+  echo "ok 1 - flaky_case"; exit 0
+fi"#,
+    );
+    let w = world_rerun(&combine(3), &[("checks.sh", &flaky)]);
+    let t = queued(&w, |w| {
+        let mut t = plain(w, 2);
+        t.push(w.task("flaky", &[("z/flaky.integration", once.to_str().unwrap())]));
+        t
+    });
+    wait_landed(&w, &t);
+    wait_done(&w);
+    assert!(!once.exists(), "the run was red once");
+    assert_eq!(sent(&w, &t), vec![None, None, None]);
+    let c = combined(&w);
+    assert_eq!(c.len(), 1, "{:?}", batches(&w));
+    assert_eq!((c[0].phase.as_str(), c[0].parked.as_str()), ("landed", ""));
+}
+
+#[test]
+fn a_red_the_base_has_too_is_excused_and_the_batch_lands() {
+    let dir = tempfile::tempdir().unwrap();
+    let broken = dir.path().join("broken");
+    // Read before the gate: the first batch is past this line when the base breaks.
+    let red = checks(&format!(
+        "if [ -f {} ]; then echo 1..1; echo 'not ok 1 - known_red'; exit 1; fi",
+        broken.display()
+    ));
+    let toml = format!("known_red_max = 10\n{}", combine(3));
+    let w = world(&toml, &[("checks.sh", &red)]);
+    let t = queued(&w, |w| {
+        std::fs::write(&broken, "").unwrap();
+        // Outside `[impact]`, so that `integration` runs.
+        (1..=3)
+            .map(|i| w.task(&format!("t{i}"), &[(&format!("z/{i}.txt"), "1")]))
+            .collect()
+    });
+    wait_landed(&w, &t);
+    wait_done(&w);
+    assert_eq!(sent(&w, &t), vec![None, None, None]);
+    let c = combined(&w);
+    assert_eq!(c.len(), 1, "{:?}", batches(&w));
+    assert_eq!(c[0].phase, "landed", "{}", c[0].note);
+    assert!(
+        c[0].note.contains("excused") && c[0].note.contains("known_red"),
+        "{}",
+        c[0].note
+    );
+}
+
+#[test]
+fn land_now_starts_while_a_combined_batch_runs() {
+    let w = world(&combine(3), &[("checks.sh", &checks(HOLD))]);
+    let h = held(&w);
+    let running = "combined batch #2: ";
+    assert!(mode_line(&w).contains(running), "{}", mode_line(&w));
+    let urgent = w.task_with("urgent", &[("a/urgent.txt", "1")], |w, t| {
+        w.d.store
+            .set_landing_flag(t.0, "now", "brian", 0, None, None)
+            .unwrap();
+    });
+    wait_landed(&w, &[urgent]);
+    assert!(h.tasks.iter().all(|t| !w.landed(*t)));
+    h.release();
+    wait_landed(&w, &h.tasks);
+    wait_done(&w);
+    assert!(
+        !mode_line(&w).contains("combined batch"),
+        "{}",
+        mode_line(&w)
+    );
+}
+
+#[test]
+fn nothing_forms_beside_a_combined_batch() {
+    let toml = format!("parallel = 2\n{}", combine(3));
+    let w = world(&toml, &[("checks.sh", &checks(HOLD))]);
+    let h = held(&w);
+    let formed = batches(&w).len();
+    // Disjoint from every member: the normal plan would start them beside the batch.
+    let later: Vec<TaskId> = (1..=2)
+        .map(|i| w.task(&format!("l{i}"), &[(&format!("c/{i}.txt"), "1")]))
+        .collect();
+    let pid = w.d.project_id_by_name("scratch").unwrap();
+    wait_for("the later tasks to be in the queue", 120, || {
+        later.iter().all(|t| w.d.landing.queued(pid).contains(t))
+    });
+    // Longer than the window: a slow machine can only make this pass, never fail.
+    std::thread::sleep(std::time::Duration::from_secs(5));
+    assert_eq!(batches(&w).len(), formed, "{:?}", batches(&w));
+    h.release();
+    wait_landed(&w, &h.tasks);
+    wait_landed(&w, &later);
 }
