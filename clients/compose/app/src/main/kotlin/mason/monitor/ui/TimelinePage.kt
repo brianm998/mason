@@ -105,7 +105,7 @@ private fun ColumnScope.TimelineBody(model: MonitorModel, now: Long) {
         v?.let { TimelineGeometry.layout(it, model.timelineVisible, from, now, TimelineRules.tzOffsetMs(now)) }
     }
     if (v == null) {
-        ViewLoading(model, AwaitedView.Timeline)
+        Text("Loading…", style = theme.body(color = theme.muted), modifier = Modifier.testTag("timeline:loading"))
         return
     }
     if (layout == null || layout.isEmpty) {

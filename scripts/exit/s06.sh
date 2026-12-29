@@ -15,7 +15,6 @@ cleanup() {
 trap cleanup EXIT
 
 . scripts/lib/e2e.sh
-e2e_env "$root"
 e2e_build --features mason-daemon/test-config --workspace --bins
 bin=target/debug
 m() { "$bin/mason" --data-dir "$root/d" --config-dir "$root/c" "$@"; }

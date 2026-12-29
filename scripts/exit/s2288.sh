@@ -16,7 +16,6 @@ cleanup() {
 trap cleanup EXIT
 fail() { echo "FAILED: $*" >&2; tail -20 "$root/masond.log" >&2 || true; exit 1; }
 . scripts/lib/e2e.sh
-e2e_env "$root"
 e2e_build --features mason-daemon/test-config -p mason-daemon -p mason-pipeline -p mason-adapters --bins
 bin=$PWD/target/debug
 owner=${USER:-owner}
