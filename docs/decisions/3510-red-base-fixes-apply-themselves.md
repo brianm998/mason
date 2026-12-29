@@ -1,6 +1,8 @@
 # 3510: a red base's recommended rerun or code fix is applied without asking
 
-Status: accepted (owner, 2026-12-22, task 3815). Amends decision 3133.
+Status: accepted (owner, 2026-12-22, task 3815). Amends decision 3133. Amended by
+[decision 4195](4195-repair-goes-through-review.md): under `holds = "review"` a protected or looser
+plan is filed too, and a dismissal is applied once proved.
 
 Red-base cards waited for a click that nobody knew to make: of 33 project diagnoses in two days,
 none was applied. So for a `base:` problem, or a `freeze:` one a red base caused, the recommended
