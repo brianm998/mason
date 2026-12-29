@@ -26,6 +26,9 @@ pub const DEFAULT_MIN_GAP_MS: u64 = 6 * 3_600_000;
 /// The `trigger` of a build of the commit an `after_run` run passed on. A build record with it
 /// is pinned: its `base_sha` is that commit, not the tip (decision 3988).
 pub const AFTER_RUN: &str = "after-run";
+/// The `trigger` of a nightly build of a commit other than the tip (task 4296): pinned as
+/// [`AFTER_RUN`] is.
+pub const NIGHTLY_PINNED: &str = "nightly-pinned";
 
 /// The workflow run an `after_run` schedule waits for.
 #[derive(Clone, Debug, PartialEq, Eq)]
