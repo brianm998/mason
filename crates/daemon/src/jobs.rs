@@ -8673,18 +8673,7 @@ fn run_session(c: &Ctx, input: &SessionInput, dir: &Path) -> Option<Session> {
     crate::cifiles::attach(&contract, &c.project, c.task_dir());
     // The listed workflows a develop agent may start on its branch (task 4303).
     if kind == StepKind::Develop && !review_task && !c.alt {
-        crate::agentrun::attach(
-            &contract,
-            crate::agentrun::Request {
-                d: c.d.clone(),
-                project: c.project.clone(),
-                listed: c.def.agent_runs.clone(),
-                task: c.task.0,
-                run: c.run.0,
-                trust: c.trust,
-                wt: c.wt.clone(),
-            },
-        );
+        crate::agentrun::attach(&contract, workflow_request(c));
     }
     // MASON's own state, for the read-only kinds that have no Bash (task 1495).
     crate::statetools::attach_in(&contract, &c.d, &c.wt);
@@ -10205,6 +10194,11 @@ fn finish_agent_inner(c: &Ctx, report: StepReport, dir: &Path) {
                     earlier = None;
                 }
             }
+            // MASON may offer to start the run the card asks the owner to start (task 4638).
+            if earlier.is_none() && !c.alt {
+                crate::agentrun::offer_grant(&workflow_request(c), &mut card);
+            }
+            crate::movedcard::record(&c.d, task, &mason_adapter_api::card::hash(&card.to_text()));
             let recorded = c.emit(EventKind::QuestionAsked { task, question: card.to_text() });
             // Recorded, or refused for good: a stored question must not return.
             let _ = std::fs::remove_file(dir.join(format!("asked-r{}.json", c.run.0)));
@@ -13278,6 +13272,19 @@ mod check_view_tests {
         let d = def(&[("full", None)]);
         assert!(check_view(&d, &dev(), "build").is_none());
         assert!(check_view(&d, &dev(), "unit").is_none());
+    }
+}
+
+/// What this step run may start with `run_workflow`.
+fn workflow_request(c: &Ctx) -> crate::agentrun::Request {
+    crate::agentrun::Request {
+        d: c.d.clone(),
+        project: c.project.clone(),
+        listed: c.def.agent_runs.clone(),
+        task: c.task.0,
+        run: c.run.0,
+        trust: c.trust,
+        wt: c.wt.clone(),
     }
 }
 
