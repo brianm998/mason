@@ -7,8 +7,9 @@
 //! `scripts/test-shard.py --emit-manifest` runs here against a fake `cargo`; no real build runs
 //! and nothing is timed.
 
+use std::io::Write;
 use std::path::{Path, PathBuf};
-use std::process::{Command, Output};
+use std::process::{Command, Output, Stdio};
 
 fn root() -> PathBuf {
     Path::new(env!("CARGO_MANIFEST_DIR"))
@@ -46,6 +47,24 @@ struct Run {
     _tmp: tempfile::TempDir,
 }
 
+/// Writes `text` to `path` as an executable from a child process, so this process never holds a
+/// write handle on a file that is about to be executed (ETXTBSY).
+fn write_executable(path: &Path, text: &str) {
+    let mut child = Command::new("sh")
+        .args(["-ec", r#"cat > "$1"; chmod 755 "$1""#, "sh"])
+        .arg(path)
+        .stdin(Stdio::piped())
+        .spawn()
+        .expect("sh runs");
+    child
+        .stdin
+        .take()
+        .unwrap()
+        .write_all(text.as_bytes())
+        .unwrap();
+    assert!(child.wait().unwrap().success(), "{}", path.display());
+}
+
 fn emit(pick: &[&str], skip: &str) -> Run {
     let tmp = tempfile::tempdir().unwrap();
     let t = tmp.path();
@@ -54,11 +73,7 @@ fn emit(pick: &[&str], skip: &str) -> Run {
     std::fs::create_dir_all(&bindir).unwrap();
     std::fs::create_dir_all(&pkg).unwrap();
     let cargo = bindir.join("cargo");
-    std::fs::write(&cargo, FAKE_CARGO).unwrap();
-    {
-        use std::os::unix::fs::PermissionsExt;
-        std::fs::set_permissions(&cargo, std::fs::Permissions::from_mode(0o755)).unwrap();
-    }
+    write_executable(&cargo, FAKE_CARGO);
     let run_json = t.join("run.json");
     std::fs::write(&run_json, r#"{"shards":2,"shard_lists":[["a"],["b"]]}"#).unwrap();
     let pack = t.join("pack");
@@ -92,6 +107,11 @@ fn emit(pick: &[&str], skip: &str) -> Run {
         .env_remove("MASON_TEST_ENGINE")
         .env_remove("MASON_SHARD")
         .env_remove("MASON_SHARDS")
+        // The script reads these too, so the outcome does not depend on the suite's environment.
+        .env_remove("MASON_TEST_EXE_LIMIT_S")
+        .env_remove("MASON_TEST_MIN_WAIT_S")
+        .env_remove("MASON_TEST_HELPERS_BUILT")
+        .env_remove("RUSTDOC")
         .output()
         .unwrap();
     Run {

@@ -42,6 +42,10 @@ llm_blame = true
 # keeps the hold and runs the post-land run again (decision 2870). Tasks that do not qualify keep
 # the batch path, capped by max_size above.
 verify   = "after"
+# 2026-12-27, owner (#4319): at most this many batches that landed alone may have no green or red
+# verdict (#4318) on the base. Past it a task is tested before it lands, until a verdict on a later
+# tip settles them. A fix for a red on the base still lands alone, and so does Land now. 0: no limit.
+max_unproven = 2
 # 2026-12-17, owner (#3026): stack the next batch on the one that is verifying, inside a window
 # that starts at 2, grows by one per landing and halves on a red (decision 1446). Only 3 of 168
 # batches went red in round 1 over the last 3 days (about 2%), so stacking rarely has to be
@@ -156,6 +160,10 @@ generated_lists = ["crates/daemon/src/lib.rs", "crates/daemon/tests/it/main.rs"]
 # forms (task 2818); each resolution is merged in queue order and redone in series if it no
 # longer applies.
 parallel     = 4
+# A merge a session resolved ahead in a `.rs` file is built before it is kept (#4422): a red one
+# gets one more session with the errors, then goes back to development. A check that could not
+# run decides nothing.
+check        = "cargo check --workspace --all-targets"
 # 2026-12-19, owner (#3351): a conflict resolution whose only protected change is an append-only
 # merge of crates/store/migrations.lock by the `migrations` resolver above (the base's lines first
 # and unchanged, new hashes after, well-formed and distinct) is approved without the owner, as

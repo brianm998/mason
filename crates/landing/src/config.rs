@@ -241,6 +241,9 @@ pub struct LandingConfig {
     /// `[resolve] parallel = n` (task 2818): resolver sessions of independent conflicts that
     /// run at once while a batch forms. 1: one after another.
     pub resolve_parallel: usize,
+    /// `[resolve] check` (#4422): a command that builds a merge a session resolved ahead in a
+    /// `.rs` file, before it is kept.
+    pub resolve_check: Option<String>,
     /// `[resolve] auto_approve_migrations` (#3351): a conflict resolution whose only protected
     /// change is an append-only merge by the `migrations` resolver needs no owner approval.
     pub auto_approve_migrations: bool,
@@ -291,6 +294,9 @@ pub struct LandingConfig {
     /// push. `After` lands a task whose own test step ran on the current base alone, with only
     /// the lint tier and a build, and runs the other tiers on the new tip.
     pub verify: Verify,
+    /// `max_unproven` (#4319): under `verify = "after"`, how many landed-alone batches may have no
+    /// green or red verdict before the next task is tested before it lands (0: no limit).
+    pub max_unproven: usize,
     /// `[plan] predict_jobs` (#2822): the most git processes the background conflict prediction
     /// runs at once. 0: prediction is off.
     pub predict_jobs: usize,
@@ -349,6 +355,7 @@ impl Default for LandingConfig {
             json_union: vec![],
             resolve: Default::default(),
             resolve_parallel: 1,
+            resolve_check: None,
             auto_approve_migrations: true,
             max_fold: 3,
             fix_task_rounds: DEFAULT_FIX_TASK_ROUNDS,
@@ -364,6 +371,7 @@ impl Default for LandingConfig {
             ledger_rerun_grace: Duration::from_secs(2 * 3600),
             testing_pause_hint: TestingPauseHint::default(),
             verify: Verify::Before,
+            max_unproven: DEFAULT_MAX_UNPROVEN,
             predict_jobs: DEFAULT_PREDICT_JOBS,
             difficult_max: DEFAULT_DIFFICULT_MAX,
             hotspots: vec![],
@@ -445,6 +453,9 @@ pub fn parse_duration(s: &str) -> Option<Duration> {
 }
 
 /// Every top-level key of a `landing.toml` this build parses.
+/// The default of `max_unproven`.
+pub const DEFAULT_MAX_UNPROVEN: usize = 2;
+
 /// The default of `known_red_max`.
 pub const DEFAULT_KNOWN_RED_MAX: usize = 20;
 
@@ -503,6 +514,7 @@ pub const TOP: &[&str] = &[
     "ledger_rerun_grace",
     "testing_pause_hint",
     "verify",
+    "max_unproven",
     "plan",
 ];
 
@@ -572,6 +584,10 @@ fn parse_with(text: &str, lenient: bool) -> Result<LandingConfig, Vec<String>> {
                 Some("before") => c.verify = Verify::Before,
                 Some("after") => c.verify = Verify::After,
                 _ => p.push("verify: must be \"before\" or \"after\"".into()),
+            },
+            "max_unproven" => match v.as_integer() {
+                Some(n) if n >= 0 => c.max_unproven = n as usize,
+                _ => p.push("max_unproven: must be a whole number (0 means no limit)".into()),
             },
             "floor_where" => match v.as_str() {
                 Some(w @ ("local" | "remote" | "github")) => c.floor_where = Some(w.into()),
@@ -672,6 +688,13 @@ fn parse_with(text: &str, lenient: bool) -> Result<LandingConfig, Vec<String>> {
                             }
                             continue;
                         }
+                        if rk == "check" {
+                            match rv.as_str() {
+                                Some(s) if !s.trim().is_empty() => c.resolve_check = Some(s.into()),
+                                _ => p.push("resolve.check: must be a command".into()),
+                            }
+                            continue;
+                        }
                         if rk == "auto_approve_migrations" {
                             match rv.as_bool() {
                                 Some(b) => c.auto_approve_migrations = b,
@@ -735,7 +758,7 @@ fn parse_with(text: &str, lenient: bool) -> Result<LandingConfig, Vec<String>> {
                                 "resolve: unknown key `{other}`; the kinds are migrations, \
                                  generated_lists (a list built from the directory), \
                                  sorted_lines, append_lines, sorted_rows, token_lines, generated, json_union, max_deferrals, \
-                                 parallel, auto_approve_migrations"
+                                 parallel, check, auto_approve_migrations"
                             )),
                         }
                     }
@@ -1176,6 +1199,9 @@ mod tests {
 
     #[test]
     fn resolve_generated_entries_parse() {
+        let c = super::parse("[resolve]\ncheck = \"cargo check\"\n").unwrap();
+        assert_eq!(c.resolve_check.as_deref(), Some("cargo check"));
+        assert!(super::parse("[resolve]\ncheck = \"\"\n").is_err());
         let text =
             "[resolve]\ngenerated = [{ file = \"docs/c.tsv\", command = \"python3 -I g.py\" }]\n";
         let c = super::parse(text).unwrap();
@@ -1292,6 +1318,16 @@ mod tests {
             "{e:?}"
         );
         assert!(parse("floor_where = 1\n").is_err());
+    }
+
+    #[test]
+    fn max_unproven_is_read_and_a_negative_number_is_refused() {
+        assert_eq!(parse("").unwrap().max_unproven, 2);
+        assert_eq!(parse("max_unproven = 0\n").unwrap().max_unproven, 0);
+        assert_eq!(parse("max_unproven = 5\n").unwrap().max_unproven, 5);
+        let err = parse("max_unproven = -1\n").unwrap_err();
+        assert!(err.iter().any(|e| e.contains("max_unproven")), "{err:?}");
+        assert!(parse("max_unproven = \"two\"\n").is_err());
     }
 
     #[test]

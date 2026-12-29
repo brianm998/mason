@@ -96,6 +96,7 @@ pub fn victim<'a>(
 }
 
 /// End `pid` of the step `s`: recorded first, so the step's result is not read as a failure.
+/// [`tick`] then has the host of a step that is no agent's session end the rest of it.
 pub fn end(s: &Running, pid: u32, used_mb: u64, m: &Machine) -> Stop {
     let _ = mason_platform::process::signal_process(pid, Signal::Stop);
     let why = Why::Machine {
@@ -108,13 +109,6 @@ pub fn end(s: &Running, pid: u32, used_mb: u64, m: &Machine) -> Stop {
         let _ = stop.write(&s.dir);
     }
     memory::kill_tree(pid);
-    if !s.agent {
-        let dir = s.dir.clone();
-        // Asks the host, which may be slow to answer on a machine in this state.
-        std::thread::spawn(move || {
-            mason_step_host::client::stop_or_reap(&dir, 2000, "memory guard")
-        });
-    }
     stop
 }
 
@@ -215,7 +209,7 @@ pub fn running(roots: &[PathBuf]) -> Vec<Running> {
 }
 
 /// One reading of the machine: hold or free the new steps, and end a process if it must be.
-pub fn tick(d: &Daemon, decider: &mut Decider, m: &Machine, reader: &Reader) {
+pub fn tick(d: &Arc<Daemon>, decider: &mut Decider, m: &Machine, reader: &Reader) {
     let action = decider.next(m);
     d.broker.set_memory_hold(action.hold);
     let was = {
@@ -238,6 +232,14 @@ pub fn tick(d: &Daemon, decider: &mut Decider, m: &Machine, reader: &Reader) {
     match victim(reader, &steps, m.total_mb) {
         Some((s, pid, used_mb)) => {
             let stop = end(s, pid, used_mb, m);
+            if !s.agent {
+                let dir = s.dir.clone();
+                // Asks the host, which may be slow to answer on a machine in this state.
+                crate::bg::spawn_loop(d, "memory-stop", move |_| {
+                    mason_step_host::client::stop_or_reap(&dir, 2000, "memory guard");
+                    false
+                });
+            }
             tracing::warn!(host = %s.dir.display(), "{}", stop.text());
         }
         None => tracing::warn!(
@@ -337,7 +339,10 @@ mod tests {
         let (reader, steps) = two_steps();
         let (s, pid, mb) = victim(&reader, &steps, 256 * GB).unwrap();
         assert_eq!((name_of(&s.dir), pid, mb), ("b".into(), B + 1, 102 * GB));
-        assert!(victim(&reader, &steps[..1], 256 * GB).is_none(), "2 GB is not the cause");
+        assert!(
+            victim(&reader, &steps[..1], 256 * GB).is_none(),
+            "2 GB is not the cause"
+        );
         assert!(victim(&reader, &steps[..1], 64 * GB).is_some());
         assert!(victim(&reader, &[], 256 * GB).is_none());
     }
@@ -347,21 +352,32 @@ mod tests {
         let d = tempfile::tempdir().unwrap();
         let host = d.path().join("t7-test-r1");
         std::fs::create_dir(&host).unwrap();
-        let mut stop = Stop::new(Why::Limit { limit_mb: 32 * GB }, u32::MAX, 40 * GB, &host, true);
+        let mut stop = Stop::new(
+            Why::Limit { limit_mb: 32 * GB },
+            u32::MAX,
+            40 * GB,
+            &host,
+            true,
+        );
         stop.program = "/usr/bin/java".into();
         stop.write(&host).unwrap();
         let g = Memguard::default();
         g.collect(&[d.path().to_path_buf(), d.path().join("none")], stop.at_ms);
         let alerts = g.alerts();
         assert_eq!(alerts.len(), 1, "{alerts:?}");
-        assert_eq!(alerts[0].0, format!("memory_stop:t7-test-r1:{}", stop.at_ms));
+        assert_eq!(
+            alerts[0].0,
+            format!("memory_stop:t7-test-r1:{}", stop.at_ms)
+        );
         assert_eq!(alerts[0].1, "environment");
         assert_eq!(
             mason_core::notify::place_of(&alerts[0].0, &alerts[0].1),
             mason_core::notify::Place::Header
         );
         assert!(
-            alerts[0].2.starts_with("t7-test-r1: stopped at the memory limit: java"),
+            alerts[0]
+                .2
+                .starts_with("t7-test-r1: stopped at the memory limit: java"),
             "{alerts:?}"
         );
         g.collect(&[d.path().to_path_buf()], stop.at_ms + SHOWN_MS);

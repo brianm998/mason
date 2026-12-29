@@ -7,7 +7,8 @@ set -euo pipefail
 cd "$(dirname "$0")/../.."
 cargo build -q -p mason-pipeline
 bin="$(cargo metadata --format-version 1 --no-deps | python3 -c 'import json,sys; print(json.load(sys.stdin)["target_directory"])')/debug"
-root=$(mktemp -d)
+root=$(mktemp -d /tmp/mason-s2243.XXXXXX)
+e2e_env "$root"
 trap 'rm -rf "$root"' EXIT
 proj="$root/proj"
 mkdir -p "$proj/.mason/scripts" "$proj/.claude" "$root/c/projects" "$root/d"

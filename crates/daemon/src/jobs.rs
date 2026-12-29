@@ -601,7 +601,7 @@ impl Ctx {
 static WAITS: std::sync::Mutex<std::collections::BTreeMap<u64, (u64, Option<u64>)>> =
     std::sync::Mutex::new(std::collections::BTreeMap::new());
 
-fn wait_note(run: u64, start: bool) {
+pub(crate) fn wait_note(run: u64, start: bool) {
     let now = now_ms();
     let mut m = WAITS.lock().unwrap_or_else(|e| e.into_inner());
     let e = m.entry(run).or_insert((0, None));
@@ -1644,17 +1644,17 @@ fn acquire_needs_as(
             return Ok(l);
         }
     }
-    let mut waited = false;
     let asked = needs.clone();
+    // One wait of this request: it ends with the request, and never ends another's.
+    let mut wait = crate::stepwait::Waiting::new(d, c.task, c.run, suite.map(|s| s.name.as_str()));
     let mut on_wait = |why: &str| {
-        waited = c.emit(EventKind::WaitStarted {
-            task: c.task,
-            on: match label {
+        wait.say(
+            match label {
                 Some(l) => format!("{l}: {}", crate::targets::wait_text(d, &asked, why)),
                 None => crate::targets::wait_text(d, &asked, why),
             },
-            class: Some(crate::targets::wait_class(d, &asked, c.task)),
-        });
+            Some(crate::targets::wait_class(d, &asked, c.task)),
+        );
     };
     // A suite waiting for runner units may move to a node's unit while it waits (#1956).
     let hop = suite
@@ -1693,8 +1693,8 @@ fn acquire_needs_as(
             expected_ms,
         )?,
     };
-    if waited {
-        c.emit(EventKind::WaitEnded { task: c.task });
+    if wait.is_open() {
+        wait.end();
         // How long a wait for this resource usually lasts, for the task health badge (#2206).
         // A gate's wait (heat, CPU, disk) is a deliberate hold, not a queue: not kept.
         let class = crate::targets::wait_class(d, &asked, c.task);
@@ -6105,6 +6105,7 @@ impl TestChecks {
                 &self.wt,
                 TaskId(self.task),
                 &[name.to_string()],
+                "check",
                 &|t| d.progress_message(StepRunId(self.run), t),
             )
         });
@@ -6649,7 +6650,6 @@ impl CheckSlots {
         // The wait shows on the task, as a step's does: a check that queued
         // used to leave the task reading "running" for hours.
         let asked = needs.clone();
-        let mut waited = false;
         // With how long it is expected to hold the slots, a check may run while the machine
         // drains for an exclusive request, if it will be done in time (s385, s422).
         // A check waiting for runner units says so in its label, for `mason resources`.
@@ -6670,6 +6670,7 @@ impl CheckSlots {
                     .try_acquire_expecting(self.task, &label, rank, needs, expected_ms)
             };
         }
+        let mut wait = crate::stepwait::Waiting::new(d, task, run, None);
         let lease = d.broker.acquire_expecting(
             self.task,
             &label,
@@ -6687,22 +6688,12 @@ impl CheckSlots {
                         c.wait = t;
                     });
                 }
-                waited = d.emit_for_run(
-                    task,
-                    run,
-                    EventKind::WaitStarted {
-                        task,
-                        on: text,
-                        class: Some(crate::targets::wait_class(d, &asked, task)),
-                    },
-                );
+                wait.say(text, Some(crate::targets::wait_class(d, &asked, task)));
             },
             self.beside,
             expected_ms,
         );
-        if waited {
-            d.emit_for_run(task, run, EventKind::WaitEnded { task });
-        }
+        wait.end();
         lease
     }
 

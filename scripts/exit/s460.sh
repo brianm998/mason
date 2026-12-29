@@ -16,6 +16,7 @@ cd "$(git rev-parse --show-toplevel)"
 command -v python3 >/dev/null || { echo "s460 needs python3 (its fake phone and APNs)" >&2; exit 1; }
 command -v openssl >/dev/null || { echo "s460 needs openssl (to make the key)" >&2; exit 1; }
 root=$(mktemp -d /tmp/mason-s460.XXXXXX); daemon=""; fake=""
+e2e_env "$root" tool:openssl
 cleanup() {
   [ -n "$daemon" ] && kill -9 "$daemon" 2>/dev/null || true
   [ -n "$fake" ] && kill -9 "$fake" 2>/dev/null || true
@@ -31,7 +32,7 @@ cargo build -q --features mason-daemon/test-config --workspace --bins
 bin=target/debug
 owner=${USER:-owner}
 free() { python3 -c 'import socket; s=socket.socket(); s.bind(("127.0.0.1",0)); print(s.getsockname()[1])'; }
-port=$(free); lanport=$(free); apnsport=$(free)
+lanport=$(free); apnsport=$(free)
 m() { "$bin/mason" --data-dir "$root/d" --config-dir "$root/c" "$@"; }
 fail() { echo "FAIL: $*" >&2; tail -20 "$root/masond.log" >&2 || true; exit 1; }
 wait_for() {  # SECONDS WHAT CMD...
@@ -101,7 +102,7 @@ claude_bin = "$PWD/$bin/fake-claude"
 FAKE_CLAUDE_SCRIPT = "$root/ask.json"
 TOML
 
-"$bin/masond" --data-dir "$root/d" --config-dir "$root/c" --port "$port" --owner "$owner" 2>>"$root/masond.log" &
+"$bin/masond" --data-dir "$root/d" --config-dir "$root/c" --port 0 --owner "$owner" 2>>"$root/masond.log" &
 daemon=$!
 daemon_wait "$daemon" "$root/masond.log" m status || fail "masond did not start"
 

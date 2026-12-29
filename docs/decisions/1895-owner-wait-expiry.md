@@ -14,7 +14,9 @@ Decision:
    not seen it. `review-cap` and multi-select cards are never answered by the clock.
 3. A cause card's hold on automatic retries ends after a TTL.
 4. A landing attempt no batch, queue or run holds is restarted into landing after a delay,
-   by the same guarded restart every automated actor uses.
+   by the same guarded restart every automated actor uses. A landing in a wait that guard would
+   refuse is held, not tried. At most three accepted restarts a day; a refused try does not count,
+   and its row is written once per task and reason a day (task 4305).
 5. Health does not raise a finding about a task that has an open card.
 
 Trust: `attention.rs` (a new actor that may answer) and the slot rule (a budget) need the owner's

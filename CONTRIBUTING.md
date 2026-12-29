@@ -16,7 +16,7 @@ without it. There is no CLA.
 
 ## Checks that must pass
 
-`cargo fmt --check`, `cargo clippy --workspace --all-targets -- -D warnings`,
+`cargo fmt --check`, `scripts/check-fmt.sh`, `cargo clippy --workspace --all-targets -- -D warnings`,
 `cargo test --workspace`, `cargo deny check`, `scripts/check-spdx.sh`,
 `scripts/check-dco.sh`, `scripts/check-action-pins.sh`, and the exit scripts in `scripts/exit/`. The full local
 suite must stay under 10 minutes.

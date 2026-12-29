@@ -89,8 +89,7 @@ pub(super) fn without_cleared_hangs(
     own_selected: &[String],
 ) -> Vec<String> {
     again.retain(|n| {
-        !cleared.contains(n)
-            || hang_of(n).is_some_and(|t| own_selected.iter().any(|o| o == t))
+        !cleared.contains(n) || hang_of(n).is_some_and(|t| own_selected.iter().any(|o| o == t))
     });
     again
 }
@@ -1789,21 +1788,16 @@ pub(super) fn run_remote(
     // A wait to be granted runner units again is a capacity wait of the task, as a first
     // request's is: its activity, a wait event, and health's `capacity_wait_ms` (#3015).
     if let (Some(step), Some(t)) = (run, task) {
-        let dd = d.clone();
-        site.on_wait = Some(Arc::new(move |text: Option<&str>| match text {
-            Some(text) => {
-                dd.emit_for_run(
-                    t,
-                    step,
-                    mason_core::EventKind::WaitStarted {
-                        task: t,
-                        on: format!("waiting for gha: {text}"),
-                        class: Some(mason_scheduler::GHA.to_string()),
-                    },
-                );
-            }
-            None => {
-                dd.emit_for_run(t, step, mason_core::EventKind::WaitEnded { task: t });
+        let suite = watch.map(|w| w.name.as_str());
+        let wait = std::sync::Mutex::new(crate::stepwait::Waiting::new(d, t, step, suite));
+        site.on_wait = Some(Arc::new(move |text: Option<&str>| {
+            let mut wait = wait.lock().unwrap_or_else(|e| e.into_inner());
+            match text {
+                Some(text) => wait.say(
+                    format!("waiting for gha: {text}"),
+                    Some(mason_scheduler::GHA.to_string()),
+                ),
+                None => wait.end(),
             }
         }));
     }
@@ -2456,6 +2450,20 @@ pub(super) fn suite_report(d: &Arc<Daemon>, run: StepRunId, name: &str, r: &Repo
     });
 }
 
+/// What `run_suite` tells of `suite`'s environment wait: a wait of that suite alone, ended when
+/// the suite runs again or is left.
+fn environment_wait(c: &Ctx, suite: &str) -> impl FnMut(Option<String>) {
+    let mut wait = crate::stepwait::Waiting::new(&c.d, c.task, c.run, Some(suite));
+    move |why| match why {
+        Some(w) => {
+            if !wait.is_open() {
+                wait.say(w, Some("environment".into()));
+            }
+        }
+        None => wait.end(),
+    }
+}
+
 /// The expected total of a suite: the last base-level run's count (never a task's own), else the
 /// declared minimum, else none.
 pub(super) fn expected_total(d: &Arc<Daemon>, project: &str, suite: &Suite, base: &str) -> Figure {
@@ -2777,14 +2785,16 @@ pub(super) fn run_on_base(
         return None;
     }
     // Off this Mac the build is the first part of the run itself.
-    let build = suite.build.as_deref().filter(|_| {
-        !crate::remote::executor_for(
+    // A pinned run goes to its host, wherever placement would send it (#4311).
+    let build = suite.build.as_deref().filter(|_| match &who.cover.pin {
+        Some(pin) => pin.kind == crate::batch_suite::RedKind::Mac,
+        None => !crate::remote::executor_for(
             &who.d,
             &who.project,
             crate::remote::Kind::Suite,
             base_run_place(who, suite),
         )
-        .is_off_machine()
+        .is_off_machine(),
     });
     let outcome = (|| {
         if let Some(build) = build {
@@ -3022,16 +3032,7 @@ pub(super) fn rerun_failing(
     };
     note_attempt(who, "r", &suite.name, &id, &want);
     let mut report = crate::batch_red_tests::Report::default();
-    let ran = run_tests_alone_in(
-        who,
-        suite,
-        cwd,
-        &left,
-        &id,
-        false,
-        dev,
-        Some(&mut report),
-    );
+    let ran = run_tests_alone_in(who, suite, cwd, &left, &id, false, dev, Some(&mut report));
     passed.extend(report.passes.remove(&suite.name).unwrap_or_default());
     let mut still = match ran {
         Rerun::Ran(v) => v,
@@ -3721,6 +3722,22 @@ pub(super) fn lease(c: &Ctx, needs: Needs) -> bool {
     }
 }
 
+/// Whether the suite names nothing to hold, of its own or of its environment (`fmt`).
+fn needs_nothing(def: &Definition, suite: &Suite) -> bool {
+    suite_uses(def, suite).is_empty()
+}
+
+/// What a suite run side by side asks for. One that needs nothing asks for no slot, not the
+/// step's `uses` as in [`run_needs`]: a file scan would take a test slot from a task that needs
+/// one (#4271). Placed on a node or on GitHub it still asks for that place's units.
+fn side_needs(def: &Definition, step: &Step, suite: &Suite) -> Needs {
+    if needs_nothing(def, suite) {
+        Needs::default()
+    } else {
+        run_needs(def, step, suite)
+    }
+}
+
 /// The suites that go beside the cargo suite as it starts (#2893): selected, not whole-only, no
 /// `build`, no `rerun`, not proven for this tree, and either holding nothing (`fmt`) or only
 /// `compile` (`clippy`). None of them needs a result of the cargo suite. Empty when the cargo
@@ -3755,7 +3772,7 @@ pub(super) fn light_beside(
             s.build.is_none()
                 && s.rerun.is_none()
                 && !is_proven(&s.name)
-                && (suite_uses(def, s).is_empty() || compile_only(def, step, s))
+                && (needs_nothing(def, s) || compile_only(def, step, s))
         })
         .collect()
 }
@@ -3791,7 +3808,7 @@ pub(super) fn side_first(
             }
             let needs_nothing = suite.build.is_none()
                 && suite.rerun.is_none()
-                && suite_uses(def, &suite).is_empty()
+                && needs_nothing(def, &suite)
                 && !sel.candidate
                 && !runs_changed_exit_scripts(&suite)
                 && !is_proven(&suite.name);
@@ -3903,7 +3920,7 @@ pub(super) fn run_exit_beside(
         suite,
         &c.wt,
         tree,
-        &mut |_| {},
+        &mut environment_wait(c, &suite.name),
     );
     if lease.is_some() {
         drop(lease);
@@ -3927,7 +3944,7 @@ pub(super) fn run_side_by_side(
             .iter()
             .map(|suite| {
                 sc.spawn(move || {
-                    let needs = run_needs(&c.def, &c.step, suite);
+                    let needs = side_needs(&c.def, &c.step, suite);
                     let mut who = who.clone();
                     who.env = held_env(c, &needs);
                     if let Some(stop) = stop {
@@ -3940,6 +3957,22 @@ pub(super) fn run_side_by_side(
                         Stop::Gone => return (suite.name.clone(), SuiteRun::Gone),
                         Stop::Skipped => None,
                         Stop::No if proven(&c.d, tree, &suite.name) => None,
+                        // Nothing to hold on this machine and no units of another: the
+                        // broker is not asked, so no gate of its own holds the run either.
+                        Stop::No
+                            if needs.is_empty()
+                                && crate::remote::suite_pool_needs(
+                                    &c.d,
+                                    &c.project.id,
+                                    Some(c.task),
+                                    &needs,
+                                    suite,
+                                    true,
+                                )
+                                .is_none() =>
+                        {
+                            None
+                        }
                         Stop::No => {
                             let wanted = || check() == Stop::No;
                             let expected = estimate(&who, &suite.name, "run");
@@ -3970,7 +4003,7 @@ pub(super) fn run_side_by_side(
                         suite,
                         &c.wt,
                         tree,
-                        &mut |_| {},
+                        &mut environment_wait(c, &suite.name),
                     );
                     if lease.is_some() {
                         drop(lease);
@@ -4242,24 +4275,6 @@ pub(super) fn run_once(c: &Ctx, again: &std::cell::Cell<bool>, pass: u32) {
     let mut head_results: Vec<(Suite, Results)> = vec![];
     // The reuse plans of the suites that ran: a flaky new test marks its targets red (s707).
     let mut reuse_plans: ReusePlans = Default::default();
-    let mut waited = false;
-    let mut on_wait = |why: Option<String>| match why {
-        Some(w) if !waited => {
-            waited = c.emit(EventKind::WaitStarted {
-                task: c.task,
-                on: w,
-                class: Some("environment".into()),
-            });
-        }
-        Some(_) => {}
-        None => {
-            if waited {
-                c.emit(EventKind::WaitEnded { task: c.task });
-                waited = false;
-            }
-        }
-    };
-
     // A suite that builds first queues phase by phase: its build holds one `compile` slot and
     // gives it back, then its run holds the rest. The step then holds nothing between suites.
     // So does a step with a suite that needs the whole machine (s340): only that suite's run
@@ -4271,7 +4286,13 @@ pub(super) fn run_once(c: &Ctx, again: &std::cell::Cell<bool>, pass: u32) {
         .filter(|s| s.selected)
         .map(|s| s.suite.clone())
         .collect();
-    let per_suite = impact.changed_definition() || queues_per_suite(&c.def, &c.step, &chosen);
+    // So does a step with a suite that waits for the owner's approval: it holds nothing (#4255).
+    let per_suite = impact.changed_definition()
+        || queues_per_suite(&c.def, &c.step, &chosen)
+        || chosen.iter().any(|s| {
+            crate::place::place_of(d, &c.project.id, Some(c.task.0), s, "suite")
+                .waits_for_approval()
+        });
     if per_suite {
         c.release_lease();
     }
@@ -4411,6 +4432,7 @@ pub(super) fn run_once(c: &Ctx, again: &std::cell::Cell<bool>, pass: u32) {
             Ok(s) => s,
             Err(why) => return c.fail(why),
         };
+        let mut on_wait = environment_wait(c, &name);
         if let Some(g) = (!sel.whole)
             .then(|| crate::greenreuse::gate_green(&gate_greens, &name, &tree.tree))
             .flatten()
@@ -7321,6 +7343,19 @@ mod light_beside_tests {
             pick(&sels(), &["proven"]),
             ["fmt", "clippy", "client-conformance"]
         );
+    }
+
+    #[test]
+    fn a_suite_that_needs_nothing_asks_for_no_slot_beside_the_cargo_run() {
+        let def = Definition::empty();
+        let mut step = step();
+        step.uses = [("compile".to_string(), 1), ("test-suite".to_string(), 1)].into();
+        let fmt = side_needs(&def, &step, &suite("fmt", &[]));
+        assert!(fmt.is_empty(), "{fmt:?}");
+        let clippy = suite("clippy", &[("compile", 1)]);
+        let got = side_needs(&def, &step, &clippy);
+        assert_eq!(got, run_needs(&def, &step, &clippy));
+        assert_eq!(got, Needs::of(&[("compile", 1), ("test-suite", 1)]));
     }
 
     #[test]

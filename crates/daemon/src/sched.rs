@@ -1471,12 +1471,7 @@ pub type RunWaits = BTreeMap<TaskId, (String, u64)>;
 /// The oldest queued `mason run` of each task. A task with a run that holds its slot is left
 /// out: that run is working, and is judged by what it says.
 fn run_waits_of(st: &State, waits: &BTreeMap<u64, mason_scheduler::Wait>, now: u64) -> RunWaits {
-    let is_run = |id: &u64| {
-        matches!(
-            st.meta.get(id),
-            Some(Meta::External { pipeline: None, .. })
-        )
-    };
+    let is_run = |id: &u64| matches!(st.meta.get(id), Some(Meta::External { pipeline: None, .. }));
     let mut out = RunWaits::new();
     if st.lease_tasks.is_empty() {
         return out;

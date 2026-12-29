@@ -34,6 +34,7 @@ run "the review in a daemon" -p mason-daemon --test it -- review:: introspection
 
 echo "== a real daemon"
 root=$(mktemp -d /tmp/mason-s1093.XXXXXX); daemon=""
+e2e_env "$root"
 cleanup() {
   [ -n "$daemon" ] && kill -9 "$daemon" 2>/dev/null || true
   for f in "$root"/d/h/*/host.kv; do

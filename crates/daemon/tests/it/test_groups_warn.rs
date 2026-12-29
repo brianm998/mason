@@ -28,8 +28,9 @@ const GROUPS: &str =
     "\n[test_groups.fast]\nup_to_s = 1\nsteps = [\"develop\", \"testing\", \"nightly\"]\n\n\
     [test_groups.slow]\nsteps = [\"develop\", \"testing\", \"nightly\"]\non_red = \"warn\"\n";
 
-/// Red, naming each, for every `red.NAME` file in the tree. A `build.*` file adds a build error
-/// and a `crash.*` file kills the command after its results.
+/// Red, naming each, for every `red.NAME` file in the tree. A `build.*` file adds a build error,
+/// a `crash.*` file kills the command after its results and an `under.*` file exits as a shell
+/// does for a child that was killed.
 const CHECKS: &str = r#"#!/bin/sh
 has() { [ -n "$(find . -name "$1" -not -path "./.git/*")" ]; }
 case "$1" in integration|checks) ;; *) echo "1..1"; echo "ok 1 - $1"; exit 0;; esac
@@ -41,6 +42,7 @@ has 'build.*' && echo 'error: could not compile `x` (lib test)'
 if [ $i -eq 0 ]; then echo "ok 1 - fine"; echo "1..1"; exit 0; fi
 echo "1..$i"
 has 'crash.*' && kill -9 $$
+has 'under.*' && exit 137
 exit 1
 "#;
 
@@ -179,9 +181,19 @@ fn any_other_red_in_the_test_step_sends_the_task_back() {
         "red.t_new",
         "red.t_slow build.x",
         "red.t_slow crash.x",
+        "red.t_slow under.x",
     ] {
         let (w, t) = step_world(adds);
-        wait_for("the task to go back", 180, || w.sent_back(t).is_some());
+        // A task that landed can no longer go back: say which case at once.
+        wait_poll(&format!("{adds}: the task to go back"), 180, || {
+            if w.sent_back(t).is_some() {
+                Poll::Done
+            } else if state_of(&w.d, t) == State::Landed {
+                Poll::Never("it landed".into())
+            } else {
+                Poll::Pending
+            }
+        });
         assert!(!w.on_main("x/red.t_slow"), "{adds}");
     }
 }

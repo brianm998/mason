@@ -83,7 +83,7 @@ public final class ProgressStore {
     static func merged(_ old: [ProgressCell], _ cell: ProgressCell) -> [ProgressCell]? {
         guard let i = old.firstIndex(where: { $0.step == cell.step }) else { return nil }
         var c = cell
-        if c.state != .part { c.label = "" }
+        if c.state != .part && c.state != .hatched { c.label = "" }
         var out = old
         out[i] = c
         return out

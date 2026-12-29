@@ -341,7 +341,7 @@ uses = { test-suite = 1 }
 [suite.fmt]
 # CI job names of the nightly/develop run that prove this suite (#2153, decision 1973).
 ci_jobs = ["lint"]
-command = '''if cargo fmt --all -- --check; then echo "test fmt_clean ... ok"; else echo "test fmt_clean ... FAILED"; exit 1; fi'''
+command = '''if cargo fmt --all -- --check && bash "${MASON_GATES:-.}/scripts/check-fmt.sh"; then echo "test fmt_clean ... ok"; else echo "test fmt_clean ... FAILED"; exit 1; fi'''
 parser = "regex"
 pass_regex = '^test (.+) \.\.\. ok$'
 fail_regex = '^test (.+) \.\.\. FAILED$'
@@ -355,6 +355,10 @@ uses = {}
 # sends it back to its own developer. No build, no slot, like `fmt`. The landing tier still runs them
 # over the union. `guards` reads the whole tree (SPDX headers, workflow YAML); `exit-guards` reads
 # every script under scripts/exit/ and nothing else, so only an exit-script change selects it.
+# `keep_on_skip` (#4419), on these two and on `exit-census`: a skip of the test step or of all tests
+# leaves them running, since they need no build and no slot and take seconds, and what they would
+# have caught otherwise turns the landing batch's `lint` red for every task in it (batch #2597).
+# A debt that names one of them still skips it.
 [suite.guards]
 command = '''if { bash "${MASON_GATES:-.}/scripts/check-spdx.sh" && bash "${MASON_GATES:-.}/scripts/check-workflows.sh" && bash "${MASON_GATES:-.}/scripts/check-stage-notes.sh" && python3 -I docs/config/config-census.py --check; } 2>&1; then echo "test guards_clean ... ok"; else echo "test guards_clean ... FAILED"; exit 1; fi'''
 parser = "regex"
@@ -362,6 +366,7 @@ pass_regex = '^test (.+) \.\.\. ok$'
 fail_regex = '^test (.+) \.\.\. FAILED$'
 min_tests = 1
 level = "unit"
+keep_on_skip = true
 uses = {}
 
 [suite.exit-guards]
@@ -371,6 +376,7 @@ pass_regex = '^test (.+) \.\.\. ok$'
 fail_regex = '^test (.+) \.\.\. FAILED$'
 min_tests = 1
 level = "unit"
+keep_on_skip = true
 uses = {}
 
 # #2729: one `exit_census_row::<script>` test per exit script, so a task that adds a script without a
@@ -382,6 +388,7 @@ pass_regex = '^test (.+) \.\.\. ok$'
 fail_regex = '^test (.+) \.\.\. FAILED$'
 min_tests = 1
 level = "unit"
+keep_on_skip = true
 uses = {}
 
 # The checks that read the whole tree (#4317, decision 4051): the rows of `.mason/repo-scan.txt`
@@ -444,7 +451,7 @@ uses = { compile = 1 }
 # markers nor cargo's progress lines match pass_regex or fail_regex). Clippy writes its
 # `Building [=>] N/M: crate` lines without a terminal. The conformance run is not `-q`, so its
 # build shows in the log and the run does not look stalled.
-command = '''echo "lint step 1 of 7: spdx" && bash "${MASON_GATES:-.}/scripts/check-spdx.sh" && echo "lint step 2 of 7: workflows" && bash "${MASON_GATES:-.}/scripts/check-workflows.sh" && bash "${MASON_GATES:-.}/scripts/check-stage-notes.sh" >/dev/null && python3 -I docs/config/config-census.py --check &&echo "lint step 3 of 7: exit-guards" && bash "${MASON_GATES:-.}/scripts/check-exit-guards.sh" && echo "lint step 4 of 7: portability" && bash "${MASON_GATES:-.}/scripts/check-exit-portability.sh" && echo "lint step 5 of 7: fmt" && { [ -n "${MASON_LINT_SKIP_FMT:-}" ] || cargo fmt --all -- --check; } && echo "lint step 6 of 7: clippy" && { [ -n "${MASON_LINT_SKIP_CLIPPY:-}" ] || CARGO_TERM_PROGRESS_WHEN=always CARGO_TERM_PROGRESS_WIDTH=80 cargo clippy --workspace --all-targets -- -D warnings; } && echo "lint step 7 of 7: conformance" && { [ -n "${MASON_LINT_SKIP_CONFORMANCE:-}" ] || cargo run -p mason-conformance -- features clients/features.toml; } && echo "lint clean"'''
+command = '''echo "lint step 1 of 7: spdx" && bash "${MASON_GATES:-.}/scripts/check-spdx.sh" && echo "lint step 2 of 7: workflows" && bash "${MASON_GATES:-.}/scripts/check-workflows.sh" && bash "${MASON_GATES:-.}/scripts/check-stage-notes.sh" >/dev/null && python3 -I docs/config/config-census.py --check &&echo "lint step 3 of 7: exit-guards" && bash "${MASON_GATES:-.}/scripts/check-exit-guards.sh" && echo "lint step 4 of 7: portability" && bash "${MASON_GATES:-.}/scripts/check-exit-portability.sh" && echo "lint step 5 of 7: fmt" && { [ -n "${MASON_LINT_SKIP_FMT:-}" ] || { cargo fmt --all -- --check && bash "${MASON_GATES:-.}/scripts/check-fmt.sh"; }; } && echo "lint step 6 of 7: clippy" && { [ -n "${MASON_LINT_SKIP_CLIPPY:-}" ] || CARGO_TERM_PROGRESS_WHEN=always CARGO_TERM_PROGRESS_WIDTH=80 cargo clippy --workspace --all-targets -- -D warnings; } && echo "lint step 7 of 7: conformance" && { [ -n "${MASON_LINT_SKIP_CONFORMANCE:-}" ] || cargo run -p mason-conformance -- features clients/features.toml; } && echo "lint clean"'''
 parser = "regex"
 # The landing daemon sets MASON_LINT_SKIP_FMT, _CLIPPY and _CONFORMANCE for a check the batch needs
 # no run of: no Rust in it, or the test step already proved it on this tree (decision 2967).
@@ -476,7 +483,7 @@ uses = { test-suite = 1 }
 
 # Optional mechanical repair for the lint suite. Only the landing fix rung invokes it.
 [suite.lint-fix]
-command = "cargo fmt --all && cargo clippy --fix --allow-dirty --workspace --all-targets && echo 'lint fix complete'"
+command = '''cargo fmt --all && bash "${MASON_GATES:-.}/scripts/check-fmt.sh" --fix && cargo clippy --fix --allow-dirty --workspace --all-targets && echo "lint fix complete"'''
 parser = "regex"
 pass_regex = '^lint fix complete$'
 min_tests = 1

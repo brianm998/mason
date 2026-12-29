@@ -1787,6 +1787,9 @@ pub fn job_env(
     }
     put("MASON_WORKTREE", slot.to_string_lossy().into_owned());
     put("MASON_NODE", "1".into());
+    if let Some((k, v)) = mason_platform::process::coverage_profile(base) {
+        put(&k, v);
+    }
     // How many scratch worlds the daemon tests may run at once on this node. The test slots are
     // counted across every process on the machine, so this is a limit for the whole node, not
     // for one job; a quarter of the cores (the first default) was 4 on an 18-core node that ran up to

@@ -181,6 +181,8 @@ pub struct Daemon {
     /// Step hosts whose process tree the stall watcher owns (so the compile-slot idle
     /// stop leaves them alone), and what it has done so far.
     pub watched: Mutex<std::collections::HashSet<String>>,
+    /// Which command hosts' processes used CPU lately, for the restart guard (`hung.rs`).
+    pub host_cpu: crate::hung::HostCpu,
     pub stall_conts: AtomicU64,
     /// The heat shed: what it holds stopped, and why (`shed.rs`).
     pub shed: crate::shed::Shed,
@@ -260,6 +262,8 @@ pub struct Daemon {
     pub probes: crate::holds::Probes,
     /// Sessions waiting at a provider limit, and a request to move them (task 1645).
     pub provider_waits: crate::moves::Waits,
+    /// The open waits of the step runs, per suite (#4272).
+    pub(crate) step_waits: crate::stepwait::Book,
     /// When each project's `max_in_flight` first held a queued task (#1715).
     pub(crate) cap_held_since: Mutex<HashMap<ProjectId, u64>>,
     pub intro: crate::introspect::Runtime,
@@ -561,6 +565,7 @@ impl Daemon {
             stop_log: Mutex::default(),
             after_landing: Default::default(),
             watched: Mutex::default(),
+            host_cpu: Default::default(),
             stall_conts: AtomicU64::new(0),
             shed: Default::default(),
             memguard: Default::default(),
@@ -587,6 +592,7 @@ impl Daemon {
             drafts: Default::default(),
             probes: Default::default(),
             provider_waits: Default::default(),
+            step_waits: Default::default(),
             cap_held_since: Default::default(),
             intro: Default::default(),
             notify: Default::default(),
@@ -2270,18 +2276,37 @@ impl Daemon {
     /// already started are not asked. A red of known reds with a fix going holds nothing
     /// ([`crate::redlane::known_reds_fixes`], #4343).
     pub fn post_land_admission_hold(&self, t: &Task) -> Option<String> {
+        self.post_land_admission_hold_at(t, now_ms())
+    }
+
+    /// [`Daemon::post_land_admission_hold`] as it is at `now` (ms).
+    pub fn post_land_admission_hold_at(&self, t: &Task, now: u64) -> Option<String> {
         if t.priority == Priority::Urgent || crate::redfix::is_red_fix(t) {
             return None;
         }
         match self.world() {
-            Ok(w) => self.post_land_hold_reason(&w, t.project),
-            Err(_) => self.landing.post_land_hold(t.project).map(|h| h.reason),
+            Ok(w) => self.post_land_hold_reason(&w, t.project, now),
+            Err(_) => self.holding_post_land(t.project, now).map(|h| h.reason),
         }
     }
 
+    /// The project's post-land hold, while it is inside `post_land_hold_max_s` (#4344). Past
+    /// it new work starts again; the hold stays and still bars landing alone.
+    fn holding_post_land(&self, pid: ProjectId, now: u64) -> Option<crate::landing::PostLandHold> {
+        let max_s = self.project(pid).map_or(0, |p| p.post_land_hold_max_s);
+        self.landing
+            .post_land_hold(pid)
+            .filter(|h| !h.past_limit(max_s, now))
+    }
+
     /// Why the project's post-land hold holds it, if it does.
-    fn post_land_hold_reason(&self, w: &mason_engine::World, pid: ProjectId) -> Option<String> {
-        let h = self.landing.post_land_hold(pid)?;
+    fn post_land_hold_reason(
+        &self,
+        w: &mason_engine::World,
+        pid: ProjectId,
+        now: u64,
+    ) -> Option<String> {
+        let h = self.holding_post_land(pid, now)?;
         crate::redlane::known_reds_fixes(self, w, pid, &h.red)
             .is_none()
             .then_some(h.reason)
@@ -2315,7 +2340,7 @@ impl Daemon {
             *red_held.borrow_mut().entry(p).or_insert_with(|| {
                 (
                     crate::redlane::project_pause(self, w, p, now_ms()).is_some(),
-                    self.post_land_hold_reason(w, p).is_some(),
+                    self.post_land_hold_reason(w, p, now_ms()).is_some(),
                 )
             })
         };
@@ -2644,6 +2669,7 @@ impl Daemon {
             if read_at.is_none_or(|t| t.elapsed() >= crate::hung::EVERY) {
                 read_at = Some(std::time::Instant::now());
                 crate::hung::check(&d, &mut tracker, now_ms());
+                crate::hung::sample_hosts(&d, now_ms());
                 crate::jobs::stop_overlong_runs(&d, now_ms());
                 crate::hostedcheck::stop_unwanted(&d);
                 crate::node_exec::keep_alive(&d);

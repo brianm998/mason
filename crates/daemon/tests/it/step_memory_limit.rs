@@ -236,7 +236,9 @@ fn a_machine_running_out_ends_the_largest_step_process_and_holds_new_steps() {
         memguard::running(&[d.cfg.hosts_dir()])
             .iter()
             .filter(|r| r.dir == large)
-            .any(|r| mason_step_host::memory::largest(&reader, r.root, &[]).is_some_and(|l| l.1 > 9000))
+            .any(|r| {
+                mason_step_host::memory::largest(&reader, r.root, &[]).is_some_and(|l| l.1 > 9000)
+            })
     });
 
     let mut decider = memguard::Decider::default();
@@ -250,7 +252,9 @@ fn a_machine_running_out_ends_the_largest_step_process_and_holds_new_steps() {
     assert_eq!(stop.used_mb, 90 * 1024);
     assert!(matches!(stop.why, Why::Machine { free_mb: 5120, .. }));
     assert_eq!(stop.last_test.as_deref(), Some("big::one"));
-    wait_for("the stopped step to end", 60, || large.join("exit.kv").exists());
+    wait_for("the stopped step to end", 60, || {
+        large.join("exit.kv").exists()
+    });
     assert_eq!(Stop::read(&small), None);
     assert!(!small.join("exit.kv").exists(), "the others go on");
 

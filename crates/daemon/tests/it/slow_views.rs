@@ -97,7 +97,12 @@ fn a_slow_view_is_recorded_with_its_three_parts() {
     let v = views.json(MINUTE);
     let r = &v["recent"][0];
     assert_eq!(
-        (&r["queue_ms"], &r["store_ms"], &r["build_ms"], &r["total_ms"]),
+        (
+            &r["queue_ms"],
+            &r["store_ms"],
+            &r["build_ms"],
+            &r["total_ms"]
+        ),
         (&1_000.into(), &2_500.into(), &500.into(), &4_000.into())
     );
     assert_eq!(r["holder"]["call"], "Store::releases");
@@ -126,7 +131,10 @@ fn a_slow_view_is_recorded_with_its_three_parts() {
 #[test]
 fn a_fast_view_is_not_recorded() {
     let views = SlowViews::default();
-    assert_eq!(views.record(MINUTE, sample("Landing", 500, 500, 1_000)), None);
+    assert_eq!(
+        views.record(MINUTE, sample("Landing", 500, 500, 1_000)),
+        None
+    );
     let v = views.json(MINUTE);
     assert!(v["recent"].as_array().unwrap().is_empty(), "{v}");
     assert!(v["lines"].as_array().unwrap().is_empty(), "{v}");
