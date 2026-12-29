@@ -184,7 +184,9 @@ pub fn prompt_block(m: &Mine) -> String {
         "Your numbers were handed out by MASON: your stage note is {note}, your decision record is {dec}, \
          the stage note and decision record numbers are the task's own, and the exit script {script} (and {script_real}, {script_manual}) \
          is yours only if the exception applies: a cargo test cannot prove the change. Do not look for \
-         the next number yourself; do not take another number. A change that {EXEMPT_CHANGE} needs no \
+         the next number yourself; do not take another number. These numbers are not the task's number: never name a file after \
+         the task, and rename a note you bring back from reverted or earlier work to yours. \
+         A change that {EXEMPT_CHANGE} needs no \
          stage note and no decision record: its commit message says what changed. Any other change needs \
          the stage note, and a decision record only when it makes {DECISION_WHEN}. A number you do not \
          use is not an error. Do not add an entry to README.md for your change; edit README.md only when \
@@ -751,6 +753,7 @@ mod tests {
         assert!(b.contains("docs/stages/s40.md") && b.contains("docs/decisions/0018-<slug>.md"));
         assert!(b.contains("scripts/exit/s40.sh") && b.contains("do not take another number"));
         for want in [
+            "These numbers are not the task's number: never name a file after the task, and rename a note you bring back from reverted or earlier work to yours.",
             "needs no stage note and no decision record: its commit message says what changed",
             "a decision record only when it makes a decision someone may later need to look up",
             "A number you do not use is not an error",
