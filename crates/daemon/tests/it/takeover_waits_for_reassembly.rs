@@ -30,7 +30,10 @@ fn a_takeover_waits_for_the_suites_of_a_batch_it_could_not_reopen_in_place() {
     });
     let said = log();
     for b in st.batches {
-        assert!(said.contains(&format!("scratch #{b} (verifying)")), "{said}");
+        assert!(
+            said.contains(&format!("scratch #{b} (verifying)")),
+            "{said}"
+        );
     }
     assert!(!waiter.is_finished());
     std::fs::write(&st.release, "").unwrap();
