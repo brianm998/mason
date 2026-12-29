@@ -1,6 +1,6 @@
 // SPDX-License-Identifier: GPL-3.0-or-later
 
-use crate::plan::{Kind, ThermalHold};
+use crate::plan::{Kind, LandingIdle, ThermalHold};
 
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum WaitCause {
@@ -54,11 +54,12 @@ pub enum WaitCause {
         limit: u32,
     },
     /// The units of the resource that are left are kept for a landing batch: other work may hold
-    /// `limit` of them and holds `held`.
+    /// `limit` of them and holds `held`. `idle` is set while no batch waits or holds anything.
     KeptForLanding {
         resource: String,
         held: u32,
         limit: u32,
+        idle: Option<LandingIdle>,
     },
 }
 
@@ -552,9 +553,24 @@ fn explain_cause(w: &Wait, now_ms: u64) -> String {
             resource,
             held,
             limit,
-        } => format!(
-            "Waiting: the other {resource} units are kept for landing; other work holds {held} of the {limit} it may take"
-        ),
+            idle,
+        } => {
+            let idle = idle.map_or_else(String::new, |i| {
+                let mins = now_ms.saturating_sub(i.since) / 60_000;
+                let after = i.release_after_ms.map_or_else(String::new, |ms| {
+                    let s = ms / 1000;
+                    if s % 60 == 0 {
+                        format!("; released after {} min", s / 60)
+                    } else {
+                        format!("; released after {s} s")
+                    }
+                });
+                format!(", but no landing batch has waited or run for {mins} min{after}")
+            });
+            format!(
+                "Waiting: the other {resource} units are kept for landing{idle}; other work holds {held} of the {limit} it may take"
+            )
+        }
         WaitCause::DebtShare {
             resource,
             held,
