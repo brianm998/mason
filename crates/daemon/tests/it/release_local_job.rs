@@ -251,7 +251,7 @@ fn a_local_failure_before_upload_goes_back_to_github() {
     let fin = rig.runner.start(&rig.job()).unwrap();
     assert_eq!(fin.outcome, ReleaseOutcome::Ready, "{fin:?}");
     assert_eq!((rig.fake.reruns(), times_ran(&rig.root)), (1, 1));
-    assert!(notes(&rig).contains("was not built on this Mac"));
+    assert!(notes(&rig).contains("failed · macOS App · the command exited with 1"));
 }
 
 #[test]

@@ -400,15 +400,18 @@ fn local_builds(d: &Arc<Daemon>, p: &ProjectCfg) -> Option<Arc<LocalBuilds>> {
     let Some(ReleaseCfg::GithubActions { local, .. }) = &p.services.release else {
         return None;
     };
+    let cfg = local.clone()?;
+    // `remote` is a remote's name in the project's repository; the clone needs its address.
+    let url = p.remote.as_deref().and_then(|r| {
+        let got = mason_landing::git::run(&p.path, &["remote", "get-url", r]);
+        got.ok().map(|u| u.trim().to_string())
+    });
     Some(Arc::new(LocalBuilds {
-        cfg: local.clone()?,
+        cfg,
         releases: d.cfg.data_dir.join("releases"),
         project: p.id.clone(),
-        source: p
-            .remote
-            .clone()
-            .unwrap_or_else(|| p.path.display().to_string()),
-        remote: p.remote.clone(),
+        source: url.clone().unwrap_or_else(|| p.path.display().to_string()),
+        remote: url,
         security: "/usr/bin/security".into(),
         xcodebuild: "/usr/bin/xcodebuild".into(),
         room: Arc::new(BrokerRoom(d.broker.clone())),

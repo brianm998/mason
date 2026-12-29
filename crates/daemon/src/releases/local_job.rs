@@ -155,7 +155,15 @@ pub fn started_at(pid: u32) -> Option<String> {
     process::bsd_info(pid).flatten().map(|i| i.lstart)
 }
 
-#[cfg(not(target_os = "macos"))]
+#[cfg(all(unix, not(target_os = "macos")))]
+pub fn started_at(pid: u32) -> Option<String> {
+    let stat = fs::read_to_string(format!("/proc/{pid}/stat")).ok()?;
+    // The 22nd field; the second, a name in parentheses, may hold spaces.
+    let after = stat.rsplit_once(')')?.1;
+    after.split_whitespace().nth(19).map(String::from)
+}
+
+#[cfg(not(unix))]
 pub fn started_at(pid: u32) -> Option<String> {
     process::start_time(pid)
 }
@@ -717,6 +725,7 @@ impl Sink {
 }
 
 /// One of the command's pipes, read without waiting; `None` once it is closed.
+#[cfg_attr(not(unix), allow(dead_code))]
 struct Tail {
     pipe: Option<Box<dyn Read>>,
     buf: Vec<u8>,
