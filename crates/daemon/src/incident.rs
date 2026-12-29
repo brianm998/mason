@@ -140,6 +140,8 @@ pub struct Incident {
     pub opened_ms: u64,
     /// The commit that closed it.
     pub closed_by: String,
+    /// Why its break was not reverted by MASON itself (#4321), one entry per reason.
+    pub refused: Vec<String>,
 }
 
 impl Incident {
@@ -148,7 +150,7 @@ impl Incident {
             "id": self.id, "names": self.names, "errors": self.errors,
             "first_bad": self.first_bad, "last_bad": self.last_bad, "fix": self.fix,
             "state": self.state.name(), "opened_ms": self.opened_ms,
-            "closed_by": self.closed_by,
+            "closed_by": self.closed_by, "refused": self.refused,
         })
     }
 
@@ -171,6 +173,7 @@ impl Incident {
             state: Status::parse(&text("state")),
             opened_ms: v["opened_ms"].as_u64().unwrap_or(0),
             closed_by: text("closed_by"),
+            refused: list("refused"),
         }
     }
 
@@ -202,7 +205,14 @@ impl Incident {
         } else {
             format!(" {}", what.join(", "))
         };
-        format!("{base} red for {age}:{what} ({fix}, {})", self.state.name())
+        let refused = self
+            .refused
+            .last()
+            .map_or_else(String::new, |why| format!("; not reverted: {why}"));
+        format!(
+            "{base} red for {age}:{what} ({fix}, {}{refused})",
+            self.state.name()
+        )
     }
 }
 
@@ -689,6 +699,29 @@ pub fn on_verdict(d: &Arc<Daemon>, pid: ProjectId, v: &crate::base_verdict::Verd
         crate::base_verdict::State::Untested => return,
     }
     save(d, &p.id, &list);
+}
+
+/// MASON did not revert the break of `names` (fix task `fix`): keep `why` on its incident.
+pub fn refused(d: &Daemon, pid: ProjectId, fix: Option<u64>, names: &[String], why: &str) {
+    let Some(project) = name_of(d, pid) else {
+        return;
+    };
+    let _g = lock();
+    let mut list = load(d, &project);
+    let Some(i) = list
+        .iter_mut()
+        .filter(|i| i.state != Status::Closed)
+        .find(|i| {
+            (fix.is_some() && i.fix == fix) || names.iter().any(|n| real(n) && i.names.contains(n))
+        })
+    else {
+        return;
+    };
+    let why = why.to_string();
+    if !i.refused.contains(&why) {
+        i.refused.push(why);
+        save(d, &project, &list);
+    }
 }
 
 /// MASON proved that `commit` fixed what `task` was filed for and closed the task: its incident

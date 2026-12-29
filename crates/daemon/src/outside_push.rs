@@ -17,11 +17,18 @@
 use crate::daemon::{now_ms, Daemon};
 use mason_landing::git;
 use mason_testing::basered;
+use serde_json::{json, Value};
 use std::collections::HashSet;
 use std::sync::Arc;
 
 /// How long a new tip stands before it is judged an outside push.
 pub const GRACE_MS: u64 = 120_000;
+
+/// How long a direct push has from its confirmed red before it is reverted (#4321).
+pub const REVERT_GRACE_MS: u64 = 30 * 60_000;
+
+/// The alert of a direct push MASON took off the base.
+pub const REVERTED_KEY: &str = "outside-push-reverted";
 
 /// How often a run that gave no result (no network, no checkout) is tried for one tip.
 const MAX_TRIES: u32 = 3;
@@ -56,6 +63,151 @@ pub struct Ran {
     pub unfinished: bool,
     /// The fix tasks of a red run, one per error signature, each once.
     pub fixes: Vec<u64>,
+    /// What a red run saw red: `(suite, test)`, the test empty for a suite that named none.
+    pub red: Vec<(String, String)>,
+}
+
+/// A red direct push that is reverted unless a fix lands first (#4321), kept in the store so a
+/// restart does not forget it.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct PendingRevert {
+    pub tip: String,
+    /// The commits no landing made, oldest first.
+    pub commits: Vec<String>,
+    pub suites: Vec<String>,
+    pub red: Vec<(String, String)>,
+    pub fixes: Vec<u64>,
+    /// When the red was confirmed.
+    pub at: u64,
+}
+
+impl PendingRevert {
+    fn json(&self) -> Value {
+        json!({
+            "tip": self.tip, "commits": self.commits, "suites": self.suites,
+            "red": self.red, "fixes": self.fixes, "at": self.at,
+        })
+    }
+
+    fn of(v: &Value) -> PendingRevert {
+        let texts = |v: &Value| -> Vec<String> {
+            v.as_array()
+                .into_iter()
+                .flatten()
+                .filter_map(|x| x.as_str().map(String::from))
+                .collect()
+        };
+        PendingRevert {
+            tip: v["tip"].as_str().unwrap_or("").to_string(),
+            commits: texts(&v["commits"]),
+            suites: texts(&v["suites"]),
+            red: v["red"]
+                .as_array()
+                .into_iter()
+                .flatten()
+                .filter_map(|n| Some((n[0].as_str()?.to_string(), n[1].as_str()?.to_string())))
+                .collect(),
+            fixes: v["fixes"]
+                .as_array()
+                .into_iter()
+                .flatten()
+                .filter_map(Value::as_u64)
+                .collect(),
+            at: v["at"].as_u64().unwrap_or(0),
+        }
+    }
+}
+
+fn pending_key(project: &str) -> String {
+    format!("outside-revert:{project}")
+}
+
+fn pending(d: &Daemon, project: &str) -> Vec<PendingRevert> {
+    d.store
+        .meta(&pending_key(project))
+        .ok()
+        .flatten()
+        .and_then(|s| serde_json::from_str::<Value>(&s).ok())
+        .and_then(|v| {
+            v.as_array()
+                .map(|a| a.iter().map(PendingRevert::of).collect())
+        })
+        .unwrap_or_default()
+}
+
+fn keep_pending(d: &Daemon, project: &str, list: &[PendingRevert]) {
+    let text = Value::Array(list.iter().map(PendingRevert::json).collect()).to_string();
+    if let Err(e) = d
+        .store
+        .edit_meta(&pending_key(project), move |_| Some(text.clone()))
+    {
+        tracing::warn!(project, "cannot keep the pending reverts: {e}");
+    }
+}
+
+/// Is a fix for one of these tasks on the base, or on its way there?
+fn fix_coming(d: &Daemon, fixes: &[u64]) -> bool {
+    let Ok(w) = d.world() else { return false };
+    fixes.iter().any(|f| {
+        w.tasks.get(&mason_core::TaskId(*f)).is_some_and(|t| {
+            t.state == mason_core::State::Landing
+                || t.state == mason_core::State::Landed
+                    && t.landed == Some(mason_core::LandedOutcome::Merged)
+        })
+    })
+}
+
+/// Revert the direct pushes whose grace is over and that no fix is coming for.
+fn revert_due(
+    d: &Arc<Daemon>,
+    pid: mason_core::ProjectId,
+    p: &crate::config::ProjectCfg,
+    now: u64,
+) {
+    let all = pending(d, &p.id);
+    let (due, wait): (Vec<_>, Vec<_>) = all
+        .into_iter()
+        .partition(|r| now >= r.at.saturating_add(REVERT_GRACE_MS));
+    if due.is_empty() {
+        return;
+    }
+    keep_pending(d, &p.id, &wait);
+    for push in due {
+        if fix_coming(d, &push.fixes) {
+            tracing::info!(project = %p.id, tip = %push.tip, "direct push not reverted: a fix is coming");
+            continue;
+        }
+        let names: Vec<String> = push.red.iter().map(|(_, t)| t.clone()).collect();
+        match crate::landing::revert_outside(d, pid, &push) {
+            Ok(Some((revert, reverted))) => {
+                let text = format!(
+                    "{} was red after a direct push: reverted {} in {}; bring the change back \
+                     with the fix (a plain merge leaves it out)",
+                    p.base,
+                    reverted.join(", "),
+                    short(&revert)
+                );
+                d.landing.clear(pid, ALERT_KEY);
+                d.landing.raise(pid, REVERTED_KEY, "landing", &text);
+                // Its fix tasks would else find the base green and not know why.
+                for (fix, suite) in push.fixes.iter().zip(push.suites.iter().cycle()) {
+                    let mut red = crate::incident::Red::new(pid, suite, &revert);
+                    red.names = names.clone();
+                    red.evidence = text.clone();
+                    crate::incident::attach(d, *fix, &red);
+                }
+            }
+            Ok(None) => {
+                tracing::info!(project = %p.id, tip = %push.tip, "direct push not reverted: green now");
+            }
+            Err(why) => {
+                tracing::warn!(project = %p.id, tip = %push.tip, "direct push not reverted: {why}");
+                crate::incident::refused(d, pid, push.fixes.first().copied(), &names, &why);
+            }
+        }
+        d.landing.wake();
+        d.poke();
+    }
 }
 
 fn short(sha: &str) -> &str {
@@ -334,6 +486,7 @@ fn watch(
     p: &crate::config::ProjectCfg,
     now: u64,
 ) -> Option<Ran> {
+    revert_due(d, pid, p, now);
     // The definition watcher fetches every `fetch_interval`; this pass shares that fetch.
     let _ = d.fetch_remote_if_older_than(pid, d.cfg.fetch_interval);
     // The ref files say the tip without a process; git is asked only when they cannot.
@@ -433,6 +586,25 @@ fn watch(
     } else {
         d.landing
             .raise(pid, ALERT_KEY, "landing", &alert_text(&p.base, &tip, &ran));
+        let reverts = crate::landing::read_config(d, pid).is_ok_and(|c| c.post_land_revert);
+        if reverts && !ran.red.is_empty() {
+            let mut list = pending(d, &p.id);
+            // A later push red in the same names is the same break.
+            if !list
+                .iter()
+                .any(|r| r.red.iter().any(|n| ran.red.contains(n)))
+            {
+                list.push(PendingRevert {
+                    tip: tip.clone(),
+                    commits: outside,
+                    suites: ran.suites.clone(),
+                    red: ran.red.clone(),
+                    fixes: ran.fixes.clone(),
+                    at: now,
+                });
+                keep_pending(d, &p.id, &list);
+            }
+        }
         w.alert = Some(tip);
     }
     save(&w);
