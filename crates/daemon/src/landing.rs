@@ -17351,6 +17351,7 @@ impl Runner {
         };
         let cover = crate::suites::BatchCover {
             owner: self.owner(def, watch)?.map(Arc::new),
+            landing: watch && !self.landed.load(std::sync::atomic::Ordering::SeqCst),
             held: (lease.is_some() || bound).then_some(needs),
             ..Default::default()
         };

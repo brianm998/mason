@@ -327,6 +327,8 @@ pub struct BatchCover {
     pub pool: Option<Arc<BatchPool>>,
     /// What was built for the runs before the lease was taken (#4153).
     pub builds: Prebuilt,
+    /// The runs are the batch's before the landing: its tests are told so (#4337).
+    pub landing: bool,
 }
 
 impl BatchCover {
