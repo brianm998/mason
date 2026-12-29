@@ -31,6 +31,7 @@ pub struct Update {
     pub shards_total: u64,
     /// Tests passed in the finished shards whose logs were read; `None` while none was.
     pub tests: Option<u64>,
+    unit: String,
     /// The step's live lines: one per job with its state, and what the test count is as of
     /// (see [`live_lines`]).
     pub live: Vec<String>,
@@ -116,11 +117,13 @@ impl Tracker {
                 }
             }
         }
+        let unit = self.suite.as_ref().map_or("tests", |s| s.unit.as_str());
         Update {
+            unit: unit.into(),
             shards_done: done.len() as u64,
             shards_total: run.len() as u64,
             tests: (!st.read.is_empty()).then(|| st.read.values().sum()),
-            live: live_lines(&run, &st.read, now_ms),
+            live: live_lines(&run, &st.read, now_ms, unit),
             saved: self.saved.clone(),
         }
     }
@@ -137,7 +140,12 @@ fn clock(ms: u64) -> String {
 /// "job 3/4 queued", "job 1/4 done, 1,845 tests". `run` are the run jobs in order; `read` is
 /// the tests counted from each finished job's log. A job with no log read has no count.
 /// Display only.
-pub fn live_lines(run: &[&ActionJob], read: &HashMap<u64, u64>, now_ms: u64) -> Vec<String> {
+pub fn live_lines(
+    run: &[&ActionJob],
+    read: &HashMap<u64, u64>,
+    now_ms: u64,
+    unit: &str,
+) -> Vec<String> {
     if run.is_empty() {
         return vec![];
     }
@@ -145,7 +153,7 @@ pub fn live_lines(run: &[&ActionJob], read: &HashMap<u64, u64>, now_ms: u64) -> 
     let mut out = vec![];
     if !read.is_empty() {
         out.push(format!(
-            "tests as of {}, {} of {n} jobs reported",
+            "{unit} as of {}, {} of {n} jobs reported",
             clock(now_ms),
             read.len()
         ));
@@ -154,7 +162,7 @@ pub fn live_lines(run: &[&ActionJob], read: &HashMap<u64, u64>, now_ms: u64) -> 
         let k = i + 1;
         out.push(match j.status.as_str() {
             "completed" => match read.get(&j.id) {
-                Some(t) => format!("job {k}/{n} done, {t} tests"),
+                Some(t) => format!("job {k}/{n} done, {t} {unit}"),
                 None => format!("job {k}/{n} done"),
             },
             "in_progress" => {
@@ -217,7 +225,7 @@ pub fn apply(d: &Daemon, run: StepRunId, name: &str, u: &Update) {
         }
         match u.tests {
             Some(n) => {
-                s.unit = "tests".into();
+                s.unit.clone_from(&u.unit);
                 s.done = Figure::counted(n);
                 let mut saved = u.saved.lock().unwrap_or_else(|e| e.into_inner());
                 if let Some(f) = saved.remove(&run.0) {

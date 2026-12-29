@@ -1116,6 +1116,9 @@ pub fn assemble(i: &BatchProgressInputs) -> Live {
                 .find(|x| x.name == s.name);
             if building(&run.id) {
                 s.activity = "building".into();
+            } else if let Some(x) = sub.filter(|x| x.unit != "tests") {
+                // The wire counts are tests. Keep other units on the suite's activity line.
+                s.activity = format!("{} {}", grouped(x.done.value), x.unit);
             } else {
                 s.done = sub.map_or(0, |x| x.done.value);
                 let group = i
@@ -1663,6 +1666,7 @@ mod tests {
         p.unit = "phases".into();
         p.subs.push(SubProgress {
             name: "cargo-workspace".into(),
+            unit: "tests".into(),
             done: Figure::counted(done),
             ..Default::default()
         });
@@ -1704,7 +1708,34 @@ mod tests {
 
     #[test]
     fn the_batch_runs_own_count_is_shown() {
-        let live = run_with(&[members_test_step(6878), counted(120)]);
+        let mut member = members_test_step(6878);
+        member.subs[0].total = Figure::expected(9099);
+        member.subs.insert(
+            0,
+            SubProgress {
+                name: "guards".into(),
+                unit: "files".into(),
+                done: Figure::counted(2342),
+                total: Figure::expected(2400),
+                ..Default::default()
+            },
+        );
+        crate::progress::rollup(&mut member);
+        assert_eq!(member.unit, "tests");
+        assert_eq!((member.done.value, member.total.value), (6878, 9099));
+        assert_eq!(member.subs[0].unit, "files");
+        assert_eq!(
+            (member.subs[0].done.value, member.subs[0].total.value),
+            (2342, 2400)
+        );
+
+        let mut files = counted(2342);
+        files.subs[0].unit = "files".into();
+        let scan = run_with(&[files]);
+        assert_eq!(scan.suites[0].done, 0);
+        assert_eq!(scan.suites[0].activity, "2,342 files");
+
+        let live = run_with(&[member, counted(120)]);
         assert_eq!(count_text(&live.suites[0]), "120 of ~2,057 tests");
         assert_eq!(live.warnings, Vec::<String>::new());
     }
@@ -2003,6 +2034,7 @@ mod tests {
         p.unit = "phases".into();
         p.subs.push(SubProgress {
             name: "cargo-workspace".into(),
+            unit: "tests".into(),
             done: Figure::counted(640),
             ..Default::default()
         });

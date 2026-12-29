@@ -11,6 +11,7 @@
 mod busy;
 mod busy_nights;
 pub mod failures;
+pub(crate) mod commit;
 mod free;
 mod needs;
 pub mod record;
@@ -21,7 +22,7 @@ use crate::config::{ProjectCfg, ReleaseWindowMode as Mode};
 use crate::daemon::Daemon;
 use crate::release_schedule::{all_specs, facts};
 use crate::releases::commands::{self, StartReq};
-use mason_core::release_auto::{armed, gap_passed, held, newer_passed, AFTER_RUN};
+use mason_core::release_auto::{armed, gap_passed, held, newer_passed, AFTER_RUN, NIGHTLY_PINNED};
 use mason_core::release_night::{self as rules, Action, Candidate, Request, Room, Running, Window};
 use mason_core::*;
 use mason_engine::World;
@@ -62,7 +63,8 @@ pub(crate) fn outlook(d: &Daemon, project: &ProjectCfg, train: Option<&str>) -> 
     let (_, t) = found
         .next()
         .filter(|_| train.is_some() || found.next().is_none())?;
-    (t.started_at.is_none() && t.not_before_ms.is_some()).then(|| t.why.clone())
+    (t.started_at.is_none() && (t.not_before_ms.is_some() || t.why.starts_with("waiting:")))
+        .then(|| t.why.clone())
 }
 
 /// What acting on one candidate needs beside what the rules read.
@@ -81,12 +83,17 @@ struct Gathered {
     skips: BTreeMap<String, String>,
 }
 
-/// Tickets landed on the base since the commit `since` that the train's users would get: the
+/// Tickets landed between the commits `since` and `upto` that the train's users would get: the
 /// release accounting's merge-to-task rule, from the last ready build's commit.
-fn tickets_since(project: &ProjectCfg, train: &str, since: Option<&str>) -> Result<u64, String> {
+fn tickets_since(
+    project: &ProjectCfg,
+    train: &str,
+    since: Option<&str>,
+    upto: &str,
+) -> Result<u64, String> {
     let cfg = crate::releases::version::config_of(project)?;
     let t = cfg.train(train).ok_or("no such train")?;
-    let commits = crate::releases::accounting::commits_range(project, since, &project.base_ref())?;
+    let commits = crate::releases::accounting::commits_range(project, since, upto)?;
     Ok(mason_releases::accounting::landed(t, &commits).tasks.len() as u64)
 }
 
@@ -97,11 +104,20 @@ fn gather(
     w: &World,
     now: u64,
     tz_min: i32,
+    end_ms: u64,
     done: &dyn Fn(&str) -> bool,
 ) -> Gathered {
     let mut out = Gathered::default();
     for (pid, project) in d.projects() {
-        for spec in all_specs(project) {
+        // A fixed-time schedule for the same train must never bypass its named run.
+        let mut specs = all_specs(project);
+        specs.sort_by_key(|spec| {
+            spec.release
+                .as_ref()
+                .is_none_or(|r| r.settings.after_run.is_none())
+        });
+        let mut seen = std::collections::BTreeSet::new();
+        for spec in specs {
             let Some(rel) = spec.release.as_ref() else {
                 continue;
             };
@@ -113,7 +129,7 @@ fn gather(
                 continue;
             };
             let k = key(&project.id, &train);
-            if done(&k) || out.extra.contains_key(&k) {
+            if done(&k) || !seen.insert(train.clone()) {
                 continue;
             }
             let name = crate::schedule::row_name(&project.id, &spec.name);
@@ -137,15 +153,18 @@ fn gather(
                 .filter(|r| r.outcome == Some(ReleaseOutcome::Ready))
                 .max_by_key(|r| r.build);
             let since = ready.map(|r| r.base_sha.as_str());
-            let tickets = match tickets_since(project, &train, since) {
+            let count = |upto: &str| {
+                tickets_since(project, &train, since, upto)
+                    .map_err(|e| format!("cannot count its tickets: {e}"))
+            };
+            let mut tickets = match count(&project.base_ref()) {
                 Ok(n) => n,
                 Err(e) => {
-                    out.unknown
-                        .push((k, format!("cannot count its tickets: {e}")));
+                    out.unknown.push((k, e));
                     continue;
                 }
             };
-            let pinned = s
+            let mut pinned = s
                 .after_run
                 .as_ref()
                 .and_then(|_| newer_passed(&f))
@@ -165,6 +184,37 @@ fn gather(
             } else {
                 None
             };
+            let usual_ms = ready.and_then(|r| crate::releases::lost::usual_ms(w, r));
+            // An `after_run` train takes its tested commit; any other, the commit whose CI is
+            // green (task 4296).
+            if hold.is_none() && s.after_run.is_none() && tickets > 0 {
+                let newest = f.newest.as_ref().map(|n| (n.build, n.base_sha.as_str()));
+                let last_safe = end_ms.checked_sub(usual_ms.unwrap_or(rules::DEFAULT_BUILD_MS));
+                match commit::choose(d, pid, project, newest, last_safe, now) {
+                    Ok(choice) => pinned = choice,
+                    Err(why) => {
+                        out.unknown.push((k, why));
+                        continue;
+                    }
+                }
+            }
+            // A pinned build ships only what its commit holds.
+            if let Some(sha) = pinned.as_deref().filter(|_| tickets > 0) {
+                match count(sha) {
+                    Ok(0) => {
+                        let short = sha.get(..10).unwrap_or(sha);
+                        let why =
+                            format!("waiting: {short} holds no ticket since the last ready build");
+                        out.unknown.push((k, why));
+                        continue;
+                    }
+                    Ok(n) => tickets = n,
+                    Err(e) => {
+                        out.unknown.push((k, e));
+                        continue;
+                    }
+                }
+            }
             out.candidates.push(Candidate {
                 project: project.id.clone(),
                 train: train.clone(),
@@ -179,7 +229,7 @@ fn gather(
                 tickets,
                 ready_age_ms: ready.map(|r| now.saturating_sub(r.created_at.0)),
                 ticket_due_ms: ticket_due::of(d, &project.id, &train),
-                usual_ms: ready.and_then(|r| crate::releases::lost::usual_ms(w, r)),
+                usual_ms,
                 needs: needs::of(d, &project.id, &train),
                 hold,
                 not_before_ms: None,
@@ -248,7 +298,8 @@ fn settle(d: &Daemon, w: &World, r: &mut Record) {
                 t.build = builds
                     .clone()
                     .filter(|b| {
-                        let automatic = b.trigger == "nightly" || b.trigger == AFTER_RUN;
+                        let automatic =
+                            ["nightly", NIGHTLY_PINNED, AFTER_RUN].contains(&b.trigger.as_str());
                         b.build > t.before_build && automatic
                     })
                     .map(|b| b.build)
@@ -298,7 +349,13 @@ fn attempt(d: &Arc<Daemon>, r: &mut Record, c: &Candidate, extra: &Extra, mode: 
         &StartReq {
             project: c.project.clone(),
             train: Some(c.train.clone()),
-            trigger: Some("nightly".into()),
+            trigger: Some(
+                extra
+                    .pinned
+                    .as_ref()
+                    .map_or("nightly", |_| NIGHTLY_PINNED)
+                    .into(),
+            ),
             pinned: extra.pinned.clone(),
             ..Default::default()
         },
@@ -343,7 +400,7 @@ fn act(d: &Arc<Daemon>, w: &World, r: &mut Record, window: Window, now: u64, tz_
         Mode::Watch => t.would_at.is_some() || t.started_at.is_some(),
         _ => t.started_at.is_some(),
     };
-    let mut g = gather(d, w, now, tz_min, &|k| {
+    let mut g = gather(d, w, now, tz_min, at.end_ms, &|k| {
         night.trains.get(k).is_some_and(had_turn)
     });
     for c in &mut g.candidates {
@@ -361,7 +418,9 @@ fn act(d: &Arc<Daemon>, w: &World, r: &mut Record, window: Window, now: u64, tz_
         .order
         .retain(|k| night.trains.get(k).is_some_and(had_turn));
     for (k, why) in &g.unknown {
-        night.trains.entry(k.clone()).or_default().say(now, why);
+        let t = night.trains.entry(k.clone()).or_default();
+        t.tickets = 0;
+        t.say(now, why);
         night.order.push(k.clone());
     }
     let mut starting = vec![];

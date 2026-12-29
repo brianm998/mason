@@ -95,6 +95,11 @@ anyway. They are listed, with their cargo lines, in `deleted-cargo-only.tsv`. Th
 `cargo-manifest-retired.txt`, whose rows are still checked. The other `cargo-manifest` rows (loops
 and wrappers) are left for a later task.
 
+## Steps 1, 3 and 4: done (#3751, s3729)
+
+The `dead`, `text-lint` and `wrapper` scripts are converted or dropped, listed in `converted.tsv`.
+Step 5 (`cargo+text`) is left.
+
 ## Follow-ups
 
 One proposal per step; the order and `--after` links are in the table. `crates/daemon/src/suites.rs`

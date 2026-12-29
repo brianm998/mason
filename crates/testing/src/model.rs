@@ -85,6 +85,8 @@ pub struct Suite {
     pub plugin_parser: Option<String>,
     /// At least this many tests must execute (and never fewer than one).
     pub min_tests: u32,
+    /// Display unit for parsed cases. Only "tests" contributes to test totals.
+    pub unit: String,
     pub level: String,
     /// Resources it holds while it runs, like `compile = 1`.
     pub uses: BTreeMap<String, u32>,
@@ -327,6 +329,7 @@ impl Suite {
             plugin_parser: None,
             memory_limit_mb: None,
             min_tests: 1,
+            unit: "tests".into(),
             level: String::new(),
             uses: BTreeMap::new(),
             uses_declared: false,
