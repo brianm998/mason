@@ -228,6 +228,33 @@ fn a_red_nothing_pins_dissolves_the_batch_and_the_cooldown_holds() {
     );
     assert!(c[0].parked.is_empty(), "{}", c[0].note);
     assert!(c[0].note.contains("dissolved"), "{}", c[0].note);
+    let alerts: Vec<_> =
+        w.d.landing
+            .attention()
+            .into_iter()
+            .filter(|a| format!("{a:?}").contains("dissolved"))
+            .collect();
+    assert_eq!(alerts.len(), 1, "one alert, not one per member: {alerts:?}");
+}
+
+#[test]
+fn past_max_removals_a_red_batch_is_dissolved_even_when_a_member_could_be_named() {
+    let none = combine(3).replace("enabled = true", "enabled = true\nmax_removals = 0");
+    let w = world_rerun(&none, &[]);
+    let t = queued(&w, |w| {
+        let mut t = vec![w.task("bad", &[("z/red.integration", "1")])];
+        t.extend(plain(w, 3));
+        t
+    });
+    wait_landed(&w, &t[1..]);
+    wait_for("the red task to be answered", 120, || {
+        w.sent_back(t[0]).is_some()
+    });
+    wait_done(&w);
+    let c = combined(&w);
+    assert_eq!(c.len(), 1, "{:?}", batches(&w));
+    assert!(c[0].parked.is_empty(), "{}", c[0].note);
+    assert!(c[0].note.contains("max_removals"), "{}", c[0].note);
 }
 
 #[test]
