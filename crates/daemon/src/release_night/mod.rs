@@ -17,7 +17,7 @@ mod needs;
 pub(crate) mod others;
 pub mod record;
 mod request;
-mod ticket_due;
+mod soon;
 
 use crate::config::{ProjectCfg, ReleaseWindowMode as Mode};
 use crate::daemon::Daemon;
@@ -109,6 +109,7 @@ fn gather(
 ) -> Gathered {
     let mut out = Gathered::default();
     for (pid, project) in d.projects() {
+        let mut next = None;
         // A fixed-time schedule for the same train must never bypass its named run.
         let mut specs = all_specs(project);
         // Nor a drained one bypass either: the stable sort below keeps the timed ones first.
@@ -213,6 +214,7 @@ fn gather(
                     }
                 }
             }
+            let ticket = *next.get_or_insert_with(|| soon::of(d, w, pid, &project.id, now));
             out.candidates.push(Candidate {
                 project: project.id.clone(),
                 train: train.clone(),
@@ -226,7 +228,8 @@ fn gather(
                 request: request::of(d, &project.id, &train),
                 tickets,
                 ready_age_ms: ready.map(|r| now.saturating_sub(r.created_at.0)),
-                ticket_due_ms: ticket_due::of(d, &project.id, &train),
+                ticket_due_ms: ticket.map(|(at, _)| at),
+                ticket_id: ticket.map(|(_, id)| id),
                 usual_ms,
                 needs: needs::of(d, &project.id, &train),
                 hold,
