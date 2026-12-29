@@ -196,6 +196,8 @@ pub struct World<'a> {
     /// kept: a task's check runs two suites side by side, and at a limit of 2 the second could
     /// never have a unit of its own. An exclusive request is not held by it.
     pub landing_keep: &'a BTreeMap<String, u32>,
+    /// Set while units are kept and no unlanded batch waits or holds anything.
+    pub landing_idle: Option<LandingIdle>,
 }
 
 /// The build disk has stopped answering promptly. A stall shows up as *less* CPU
@@ -626,6 +628,15 @@ impl Share {
 /// The smallest limit of a resource at which units of it are kept for landing.
 pub const LANDING_KEEP_MIN_UNITS: u32 = 3;
 
+/// How long the units kept for landing have had no batch to take them.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct LandingIdle {
+    /// When an unlanded batch last waited or held anything (ms), or the first pass if none has.
+    pub since: u64,
+    /// How long after `since` the units are given to other work (`None`: never).
+    pub release_after_ms: Option<u64>,
+}
+
 /// The units of `res` kept for landing at its limit now.
 fn kept_units(world: &World, res: &str) -> u32 {
     match world.capacity.get(res) {
@@ -663,6 +674,7 @@ fn kept_for_landing(
             resource: res.clone(),
             held,
             limit,
+            idle: world.landing_idle,
         })
     })
 }

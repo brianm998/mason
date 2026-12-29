@@ -116,7 +116,7 @@ object LandingCards {
             key = c.key.ifEmpty { i.key.ifEmpty { "#${i.task}" } },
             title = c.title.ifEmpty { i.title },
             project = c.project.ifEmpty { i.project },
-            status = if (row != null) c.status else if (i.status == "in_batch") "running" else "waiting",
+            status = if (row != null) c.status else when (i.status) { "in_batch" -> "running"; "finished" -> "done"; else -> "waiting" },
         )
     }
 

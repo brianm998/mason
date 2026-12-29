@@ -118,6 +118,7 @@ pub(crate) fn build(
         sandbox: None,
         egress: None,
         skills: None,
+        user_memory: false,
         edit_checks: vec![],
         env_file,
         api_key_only,

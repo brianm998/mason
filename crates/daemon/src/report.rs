@@ -51,6 +51,10 @@ pub struct Rows {
     pub landing: Vec<crate::report_landing::BatchObs>,
     /// The post-land runs recorded in the window (#3878).
     pub postland_runs: Vec<mason_store::PostlandRun>,
+    /// The usage rows of the window, for the prompt-cache section.
+    pub cache_usage: Vec<mason_store::UsageRun>,
+    /// The first turns and resumes recorded in the folders of the window's tasks.
+    pub cache_turns: Vec<crate::report_cache::Turn>,
 }
 
 /// One diagnosis as the per-cause counts read it.
@@ -132,6 +136,8 @@ pub struct Collector {
     sent_back_runs: BTreeSet<u64>,
     /// (project, class, stage) -> each step run's time inside the window, in ms (F2).
     runs_ms: BTreeMap<(String, String, String), Vec<u64>>,
+    /// The tasks an event inside the window touched.
+    active: BTreeSet<u64>,
     /// Each land step run inside the window (s3759).
     lands: Vec<crate::report_landing::LandStep>,
 }
@@ -247,6 +253,9 @@ impl Collector {
             {
                 self.note_wait(wait, at);
             }
+        }
+        if inw {
+            self.active.extend(touched.tasks.iter().map(|t| t.0));
         }
         // A project's name changes every task under it; those events are rare.
         if touched.projects.is_empty() {
@@ -407,7 +416,10 @@ impl Collector {
             project,
             to,
         );
+        let prompt_cache =
+            crate::report_cache::section(&rows.cache_usage, &rows.cache_turns, project);
         json!({
+            "prompt_cache": prompt_cache,
             "landing": landing,
             "runner_hours": runner_hours,
             "stage_times": stage_times,
@@ -726,7 +738,29 @@ pub fn report(d: &Daemon, project: Option<&str>, days: u64) -> Value {
         .filter(|b| b.at >= from && b.at < to)
         .collect();
     let all_debts = d.store.debts(None, false).unwrap_or_default();
+    let cache_usage: Vec<mason_store::UsageRun> = d
+        .store
+        .usage_runs_since(from / 1000)
+        .unwrap_or_default()
+        .into_iter()
+        .filter(|u| u.at < to / 1000 + 1)
+        .collect();
+    let cache_turns = crate::report_cache::read(
+        &c.active,
+        &cache_usage,
+        |task| c.projects.get(&task).cloned(),
+        |run| {
+            c.w.step_runs
+                .get(&mason_core::StepRunId(run))
+                .map(|r| r.started_at.0)
+        },
+        |task| d.cfg.task_dir(task),
+        (from, to),
+        project,
+    );
     let rows = Rows {
+        cache_usage,
+        cache_turns,
         landing: crate::report_landing::read(&d.store, project, from, to),
         postland_runs: d.store.postland_runs(project, from, to).unwrap_or_default(),
         diagnoses,
@@ -1288,5 +1322,71 @@ mod tests {
                  "median_ms": 3_000, "max_ms": 5_000, "total_ms": 9_000},
             ])
         );
+    }
+
+    #[test]
+    fn the_prompt_cache_section_gives_shares_and_cold_counts_and_says_what_is_not_reported() {
+        let row = |task, run: u64, adapter: &str, read, create| mason_store::UsageRun {
+            attempt: format!("t{task}r{run}"),
+            task,
+            project: "p".into(),
+            step: "develop".into(),
+            account: "a".into(),
+            model: None,
+            adapter: adapter.into(),
+            input: Some(100),
+            output: None,
+            cache_read: read,
+            cache_create: create,
+            cost_usd: None,
+            at: 0,
+            duration_ms: 0,
+        };
+        let usage = vec![
+            row(1, 7, "claude", Some(600), Some(300)),
+            row(2, 8, "claude", Some(200), Some(200)),
+            row(3, 9, "codex", Some(300), None),
+        ];
+        // A line from before `at` was recorded is dated by its run; the second `first` of a
+        // run is a session found again.
+        let text = [
+            r#"{"run":7,"at":500,"kind":"first","gap_ms":0,"read":0,"write_5m":0,"write_1h":40000,"write_other":0}"#,
+            r#"{"run":7,"at":600,"kind":"first","gap_ms":0,"read":40000,"write_5m":0,"write_1h":10,"write_other":0}"#,
+            r#"{"run":7,"kind":"interim","gap_ms":9,"read":90000,"write_5m":0,"write_1h":500,"write_other":0}"#,
+            r#"{"run":7,"at":700,"kind":"interim","gap_ms":9,"read":1000,"write_5m":0,"write_1h":95000,"write_other":0}"#,
+            r#"{"run":7,"at":800,"kind":"fresh","gap_ms":9,"read":0,"write_5m":20000,"write_1h":0,"write_other":0}"#,
+            r#"{"run":7,"at":9000,"kind":"final","gap_ms":9,"read":0,"write_5m":0,"write_1h":7,"write_other":0}"#,
+            r#"{"run":6,"kind":"final","gap_ms":9,"read":0,"write_5m":0,"write_1h":7,"write_other":0}"#,
+            "not a line",
+        ]
+        .join("\n");
+        let started = |run| Some(if run == 6 { 1 } else { 400 });
+        let turns: Vec<_> = crate::report_cache::lines_in(&text, started, (100, 1000))
+            .into_iter()
+            .map(|line| crate::report_cache::Turn {
+                provider: "claude".into(),
+                project: "p".into(),
+                line,
+            })
+            .collect();
+        let rows = Rows {
+            cache_usage: usage,
+            cache_turns: turns,
+            ..Default::default()
+        };
+        let v = Collector::new(100, 1000).finish(&rows, None);
+        assert_eq!(
+            v["prompt_cache"],
+            json!([
+                {"provider": "claude", "project": "p", "read_share_percent": 53.3,
+                 "tokens_written": 500,
+                 "resumes": {"warm": 1, "cold": 1, "cold_rewritten": 95000, "fresh": 1},
+                 "first_turn": {"sessions": 2, "avg_written": 30000}},
+                {"provider": "codex", "project": "p", "read_share_percent": 75.0,
+                 "tokens_written": null, "resumes": null, "first_turn": null},
+            ])
+        );
+        let other = Collector::new(100, 1000).finish(&rows, Some("q"));
+        assert_eq!(other["prompt_cache"], json!([]));
     }
 }

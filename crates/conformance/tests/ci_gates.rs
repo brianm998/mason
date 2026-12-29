@@ -314,7 +314,7 @@ fn the_macos_suites_stay_on_this_mac_and_are_bound_to_no_step() {
     }
     let step = text.split("[step.test]").nth(1).unwrap();
     let step = step.split("\n[suite.").next().unwrap();
-    for name in ["exit-scripts-macos", "monitors-macos"] {
+    for name in ["exit-scripts-macos", "monitors-macos", "ios-macos"] {
         let suite = text
             .split(&format!("[suite.{name}]"))
             .nth(1)
@@ -325,6 +325,7 @@ fn the_macos_suites_stay_on_this_mac_and_are_bound_to_no_step() {
         assert!(suite.contains("MASON_NO_GUI=1"), "{name}");
         assert!(!step.contains(&format!("\"{name}\"")), "{name}");
     }
+    assert!(text.contains("bash scripts/ios-nightly.sh"));
     assert!(!text.contains("[binding.nightly]"));
 }
 
