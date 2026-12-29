@@ -66,6 +66,9 @@ object LandingCards {
     /** "develop red at 0123456789: 2 tests (fix #7, #9)" (#3572), or null when nothing is known red. */
     fun developRed(c: ProjectLanding): String? = c.develop_red.ifEmpty { null }
 
+    /** "2 fixed tests being confirmed on develop (#7 17/20, #9 1/20)" (#4728), or null when none is. */
+    fun developConfirming(c: ProjectLanding): String? = c.develop_confirming.ifEmpty { null }
+
     /** The page line about a drain holding landing, or null when none runs. */
     fun drainLine(v: LandingView): String? = v.drain.ifEmpty { null }
 

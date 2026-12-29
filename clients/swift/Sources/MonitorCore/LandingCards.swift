@@ -57,6 +57,11 @@ public enum LandingCards {
         c.developRed.isEmpty ? nil : c.developRed
     }
 
+    /// "2 fixed tests being confirmed on develop (#7 17/20, #9 1/20)" (#4728), or nil when none is.
+    public static func developConfirming(_ c: Mason_V1_ProjectLanding) -> String? {
+        c.developConfirming.isEmpty ? nil : c.developConfirming
+    }
+
     // MARK: batch cards (#4282)
 
     /// The running batches in the order their cards are drawn: the daemon's, or from an older

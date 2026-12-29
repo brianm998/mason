@@ -42,6 +42,19 @@ class LandingCardsTest {
     }
 
     @Test
+    fun theRedAndConfirmingLinesAreSeparate() {
+        val none = ProjectLanding(project = "star")
+        assertEquals(null, LandingCards.developRed(none))
+        assertEquals(null, LandingCards.developConfirming(none))
+        val line = "1 fixed test being confirmed on develop (#7 17/20)"
+        val confirming = ProjectLanding(project = "star", develop_confirming = line)
+        assertEquals(null, LandingCards.developRed(confirming))
+        assertEquals(line, LandingCards.developConfirming(confirming))
+        val red = "develop red at 0123456789: 1 test (fix #9)"
+        assertEquals(red, LandingCards.developRed(confirming.copy(develop_red = red)))
+    }
+
+    @Test
     fun cardsOrderMostContentFirstAndWaitingListsOnlyIdle() {
         assertEquals(listOf("busy", "mid"), LandingCards.ordered(fixture()).map { it.project })
         assertEquals(listOf("quiet"), LandingCards.waiting(fixture()))

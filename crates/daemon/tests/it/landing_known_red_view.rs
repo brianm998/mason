@@ -79,6 +79,96 @@ fn known(d: &Daemon, test: &str, fix: u64) {
     d.store.ledger_set_fix("integration", test, fix).unwrap();
 }
 
+/// `test` is quarantined by `owner`; `passes` puts it on probation.
+fn quarantined(d: &Daemon, test: &str, owner: &str, fix: u64, passes: Option<u32>) {
+    let now = now_ms();
+    let mut reason = format!("auto: flaky in 3 tasks since 2026-12-01; task #{fix}");
+    if let Some(n) = passes {
+        reason = mason_daemon::autoquarantine::with_probation(&reason, n);
+    }
+    d.store
+        .put_flaky_quarantine(
+            "integration",
+            test,
+            owner,
+            now + 3_600_000,
+            &reason,
+            "",
+            now,
+        )
+        .unwrap();
+}
+
+/// `(develop_red, develop_confirming)` of the scratch project.
+fn both(port: u16) -> (Value, Value) {
+    let v = landing(port);
+    let p = v["projects"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|p| p["project"] == "scratch")
+        .expect("the project");
+    (p["develop_red"].clone(), p["develop_confirming"].clone())
+}
+
+#[test]
+fn only_tests_being_confirmed_leave_the_base_not_red() {
+    let (_s, d) = start();
+    // A quarantine names no project: it belongs through the suite.
+    let port = serve(&d);
+    quarantined(&d, "c::one", "mason", 7, Some(17));
+    known(&d, "held", 9);
+    let (red, confirming) = both(port);
+    assert_eq!(red["tests"].as_array().unwrap().len(), 1, "{red}");
+    assert_eq!(
+        confirming["tests"].as_array().unwrap().len(),
+        1,
+        "{confirming}"
+    );
+
+    d.store
+        .ledger_lift("integration", &["held".into()])
+        .unwrap();
+    let (red, confirming) = both(port);
+    assert!(red.is_null(), "{red}");
+    assert!(
+        confirming["line"].as_str().unwrap().ends_with("(#7 17/20)"),
+        "{confirming}"
+    );
+    assert_eq!(
+        confirming["tests"][0],
+        json!({"suite": "integration", "test": "c::one",
+               "fix": "auto: flaky in 3 tasks since 2026-12-01; task #7",
+               "passes": 17, "needed": 20}),
+        "{confirming}"
+    );
+
+    // Red at the base again, under `~ledger`; and a person's quarantine, probation mark or not.
+    let now = now_ms();
+    d.store
+        .ledger_seen_red_with(
+            "integration~ledger",
+            "c::one",
+            "base",
+            "abc",
+            now,
+            "boom",
+            "scratch",
+            now + 3_600_000,
+        )
+        .unwrap();
+    quarantined(&d, "mine", "brian", 8, Some(3));
+    let (red, confirming) = both(port);
+    let names: Vec<&str> = red["tests"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|t| t["test"].as_str().unwrap())
+        .collect();
+    assert_eq!(names, ["c::one", "mine"], "{red}");
+    assert!(confirming.is_null(), "{confirming}");
+}
+
 /// The verdict of each red of batch `id`, as `/landing` and the batch page both give it.
 fn verdicts(d: &Arc<Daemon>, port: u16, id: u64) -> Vec<(String, String)> {
     let v = landing(port);
@@ -143,6 +233,8 @@ fn the_landing_view_shows_develops_known_red_set() {
             now + 3_600_000,
         )
         .unwrap();
+    quarantined(&d, "a::fixed", "mason", 4, Some(17));
+    let confirming_line = "1 fixed test being confirmed on main (#4 17/20)";
     let tip = sh(&s.repo, &["rev-parse", "origin/main"]);
     let line = format!("main red at {}: 2 tests (fix #7, #9)", &tip.trim()[..10]);
     let red = project(&landing(port))["develop_red"].clone();
@@ -159,6 +251,10 @@ fn the_landing_view_shows_develops_known_red_set() {
     let view = Ctx::new(&d, &world).landing("");
     let card = view.cards.iter().find(|c| c.project == "scratch").unwrap();
     assert_eq!(card.develop_red, line);
+    assert_eq!(card.develop_confirming, confirming_line);
+    let confirming = project(&landing(port))["develop_confirming"].clone();
+    assert_eq!(confirming["line"], confirming_line, "{confirming}");
+    assert_eq!(confirming["tests"][0]["test"], "a::fixed", "{confirming}");
 }
 
 #[test]

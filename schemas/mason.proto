@@ -2410,6 +2410,9 @@ message ProjectLanding {
   // #4280: why the landing settings do not load; empty when they do. `mode` carries the same
   // text for older clients.
   string mode_error = 19;
+  // "2 fixed tests being confirmed on develop (#7 17/20, #9 1/20)" (#4728): quarantined tests on
+  // probation, which `develop_red` leaves out. Empty when there are none.
+  string develop_confirming = 20;
 }
 
 // A project's testing pause as the landing card shows it (#2814).
