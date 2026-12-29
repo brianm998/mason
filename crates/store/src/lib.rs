@@ -294,6 +294,32 @@ pub struct PauseRow {
     pub expires_at: u64,
 }
 
+fn landing_pause_ended_key(project: &str) -> String {
+    format!("landing-pause-ended:{project}")
+}
+
+/// Keep when lifted pauses that held landing ended: their rows are gone.
+fn note_landing_pause_end(
+    c: &rusqlite::Connection,
+    lifted: &[PauseRow],
+    now_ms: u64,
+) -> rusqlite::Result<()> {
+    for r in lifted
+        .iter()
+        .filter(|r| matches!(r.mode.as_str(), "all" | "landing"))
+    {
+        c.execute(
+            "INSERT INTO meta(key, value) VALUES (?1, ?2) ON CONFLICT(key) DO UPDATE SET value = ?2
+             WHERE CAST(value AS INTEGER) < CAST(?2 AS INTEGER)",
+            params![
+                landing_pause_ended_key(&r.project),
+                r.expires_at.min(now_ms).to_string()
+            ],
+        )?;
+    }
+    Ok(())
+}
+
 /// A `pauses` row selected as id, project, mode, owner, created_at, expires_at.
 fn pause_row(r: &rusqlite::Row<'_>) -> rusqlite::Result<PauseRow> {
     Ok(PauseRow {
@@ -2490,6 +2516,10 @@ impl Store {
                 params![po, pn],
             )?;
             changed += c.execute(
+                "UPDATE meta SET key = ?2 WHERE key = ?1",
+                params![landing_pause_ended_key(&old), landing_pause_ended_key(&new)],
+            )?;
+            changed += c.execute(
                 "UPDATE schedules SET name = ?2 WHERE name = ?1",
                 params![format!("analyst:{old}"), format!("analyst:{new}")],
             )?;
@@ -2499,13 +2529,32 @@ impl Store {
 
     /// Lift pauses: those of `project` (empty: the global ones) in `mode`
     /// (empty: any). Returns how many.
-    pub fn remove_pauses(&self, project: &str, mode: &str) -> Result<usize, StoreError> {
-        Ok(self.take_pauses(project, mode)?.len())
+    pub fn remove_pauses(
+        &self,
+        project: &str,
+        mode: &str,
+        now_ms: u64,
+    ) -> Result<usize, StoreError> {
+        Ok(self.take_pauses(project, mode, now_ms)?.len())
+    }
+
+    /// When the last lifted pause that held `project`'s landing ended (empty: a global pause),
+    /// 0 if none was. An expired pause that was never lifted is still a row of `pauses`.
+    pub fn landing_pause_ended(&self, project: &str) -> Result<u64, StoreError> {
+        Ok(self
+            .meta(&landing_pause_ended_key(project))?
+            .and_then(|v| v.parse().ok())
+            .unwrap_or(0))
     }
 
     /// As `remove_pauses`, but returns the rows it removed (oldest first), expired ones
     /// included, so the caller can record what was lifted.
-    pub fn take_pauses(&self, project: &str, mode: &str) -> Result<Vec<PauseRow>, StoreError> {
+    pub fn take_pauses(
+        &self,
+        project: &str,
+        mode: &str,
+        now_ms: u64,
+    ) -> Result<Vec<PauseRow>, StoreError> {
         let (p, m) = (project.to_string(), mode.to_string());
         self.write(move |c| {
             let mut st = c.prepare(
@@ -2516,6 +2565,7 @@ impl Store {
             let mut rows = rows.collect::<rusqlite::Result<Vec<_>>>()?;
             // RETURNING promises no order.
             rows.sort_by_key(|r| r.id);
+            note_landing_pause_end(c, &rows, now_ms)?;
             Ok(rows)
         })
     }
@@ -2526,13 +2576,18 @@ impl Store {
         project: &str,
         mode: &str,
         owner: &str,
+        now_ms: u64,
     ) -> Result<usize, StoreError> {
         let (p, m, o) = (project.to_string(), mode.to_string(), owner.to_string());
         self.write(move |c| {
-            c.execute(
-                "DELETE FROM pauses WHERE project = ?1 AND mode = ?2 AND owner = ?3",
-                params![p, m, o],
-            )
+            let mut st = c.prepare(
+                "DELETE FROM pauses WHERE project = ?1 AND mode = ?2 AND owner = ?3
+                 RETURNING id, project, mode, owner, created_at, expires_at",
+            )?;
+            let rows = st.query_map(params![p, m, o], pause_row)?;
+            let rows = rows.collect::<rusqlite::Result<Vec<_>>>()?;
+            note_landing_pause_end(c, &rows, now_ms)?;
+            Ok(rows.len())
         })
     }
 

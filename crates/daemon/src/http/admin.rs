@@ -103,7 +103,7 @@ async fn pause_clear(
         .pool
         .run(move || {
             // As `attention::resume`, but keeping the rows, in one write.
-            let rows = d2.store.take_pauses(&project, &mode)?;
+            let rows = d2.store.take_pauses(&project, &mode, now_ms())?;
             // Claims that were held back can go now.
             d2.admit();
             d2.poke();

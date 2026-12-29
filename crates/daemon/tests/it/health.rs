@@ -833,3 +833,47 @@ fn a_second_session_for_the_same_finding_sees_the_live_proposal_and_is_refused()
     );
     assert_eq!(d.store.proposals_in(&id).unwrap().len(), n + 2);
 }
+
+#[test]
+fn a_landing_pause_is_not_a_stuck_landing_queue() {
+    // The window keeps the queued task out of a batch for the whole test.
+    let w = support::lw::world(
+        "window = \"1h\"\nmax_size = 5\n[[tier]]\nname = \"batch\"\nsuites = [\"integration\"]\n",
+        &[],
+    );
+    let t = w.task("one", &[("x/one.txt", "1")]);
+    let pid = w.d.project_id_by_name("scratch").unwrap();
+    wait_for("the task to queue", 120, || w.d.landing().queued(pid) == [t]);
+    let limits = mason_core::health::Limits::default();
+    let key = format!("stuck:landing-queue:{}", t.0);
+    let now = later();
+    let reported = |at: u64| {
+        mason_core::health::judge(&health::gather(&w.d, at), &limits)
+            .iter()
+            .any(|f| f.key == key)
+    };
+    assert!(reported(now));
+    // A pause of another project does not hide it.
+    let start = mason_daemon::daemon::now_ms();
+    w.d.store
+        .add_pause("other", "landing", "brian", start, now + 100 * H)
+        .unwrap();
+    assert!(reported(now));
+    // A pause that covers this project's landing does.
+    mason_daemon::attention::pause(&w.d, "scratch", "landing", "brian", 100 * 3600).unwrap();
+    assert!(!reported(now));
+    // Lifted: the time under it does not count.
+    mason_daemon::attention::resume(&w.d, "scratch", "landing").unwrap();
+    let ended = w.d.store.landing_pause_ended("scratch").unwrap();
+    assert!(ended >= start);
+    assert!(!reported(ended + limits.stuck_min_ms));
+    assert!(reported(now));
+    // Expired and never lifted: the same, from its expiry.
+    let expiry = now + H;
+    w.d.store
+        .add_pause("", "all", "brian", start, expiry)
+        .unwrap();
+    assert!(!reported(expiry - 1));
+    assert!(!reported(expiry + limits.stuck_min_ms));
+    assert!(reported(expiry + 100 * H));
+}
