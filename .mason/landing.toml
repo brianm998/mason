@@ -42,6 +42,11 @@ llm_blame = true
 # keeps the hold and runs the post-land run again (decision 2870). Tasks that do not qualify keep
 # the batch path, capped by max_size above.
 verify   = "after"
+# 2026-12-28, owner (#4446): a batch runs a test a member already passed again only for the files
+# both the member and the rest of the batch tree changed, and for what a conflict resolver or a
+# fix-forward commit wrote. What this leaves out runs on the new tip after the batch lands.
+# "selection" (the default) picks over every file that differs from the member's tested tree.
+member_passes = "overlap"
 # 2026-12-17, owner (#3026): stack the next batch on the one that is verifying, inside a window
 # that starts at 2, grows by one per landing and halves on a red (decision 1446). Only 3 of 168
 # batches went red in round 1 over the last 3 days (about 2%), so stacking rarely has to be

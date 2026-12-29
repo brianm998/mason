@@ -291,6 +291,9 @@ pub struct LandingConfig {
     /// push. `After` lands a task whose own test step ran on the current base alone, with only
     /// the lint tier and a build, and runs the other tiers on the new tip.
     pub verify: Verify,
+    /// `member_passes = "selection" | "overlap"` (#4446): which of a batch member's passed tests
+    /// landing runs again.
+    pub member_passes: MemberPasses,
     /// `[plan] predict_jobs` (#2822): the most git processes the background conflict prediction
     /// runs at once. 0: prediction is off.
     pub predict_jobs: usize,
@@ -318,6 +321,17 @@ impl Verify {
             Verify::After => "after",
         }
     }
+}
+
+/// Which changed files landing picks over to say whether a test a batch member passed runs again.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Default)]
+pub enum MemberPasses {
+    /// Every file that differs between the member's tested tree and the batch's.
+    #[default]
+    Selection,
+    /// Of those, only the files the member changed itself and those the batch wrote by resolving
+    /// a conflict or fixing forward.
+    Overlap,
 }
 
 impl Default for LandingConfig {
@@ -364,6 +378,7 @@ impl Default for LandingConfig {
             ledger_rerun_grace: Duration::from_secs(2 * 3600),
             testing_pause_hint: TestingPauseHint::default(),
             verify: Verify::Before,
+            member_passes: MemberPasses::Selection,
             predict_jobs: DEFAULT_PREDICT_JOBS,
             difficult_max: DEFAULT_DIFFICULT_MAX,
             hotspots: vec![],
@@ -503,6 +518,7 @@ pub const TOP: &[&str] = &[
     "ledger_rerun_grace",
     "testing_pause_hint",
     "verify",
+    "member_passes",
     "plan",
 ];
 
@@ -572,6 +588,11 @@ fn parse_with(text: &str, lenient: bool) -> Result<LandingConfig, Vec<String>> {
                 Some("before") => c.verify = Verify::Before,
                 Some("after") => c.verify = Verify::After,
                 _ => p.push("verify: must be \"before\" or \"after\"".into()),
+            },
+            "member_passes" => match v.as_str() {
+                Some("selection") => c.member_passes = MemberPasses::Selection,
+                Some("overlap") => c.member_passes = MemberPasses::Overlap,
+                _ => p.push("member_passes: must be \"selection\" or \"overlap\"".into()),
             },
             "floor_where" => match v.as_str() {
                 Some(w @ ("local" | "remote" | "github")) => c.floor_where = Some(w.into()),

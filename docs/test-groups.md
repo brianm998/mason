@@ -174,6 +174,32 @@ A test left out by its group is **not run**, never passed: it is no credit, pays
 known red, and a filtered run is never recorded as a whole one. A pick with nothing left in the
 step's groups is said as such; it does not fall back to the whole suite.
 
+#### `member_passes = "overlap"`
+
+`member_passes` in `landing.toml` says which changed files that question is asked about.
+`"selection"`, the default, is the rule above: every file that differs. `"overlap"` (#4446) asks
+it of fewer files. What the base gained was tested when it landed and each member's change on its
+own tree, so only their meeting is untested. For each member the files of the difference are cut
+to:
+
+- those the member changed itself: its diff from its merge base with the batch's base, by path,
+  both names of a moved file, and every path one of its own commits touched;
+- those the batch wrote for itself: what a conflict resolver or a fix-forward commit changed (a
+  merge is compared with what git alone would have made of its parents).
+
+A file only the base or only another member changed starts no test for this member's passes. A
+test the batch adds or edits still runs when its file differs from the member's tested tree.
+Everything else is as above: the reds, the known-red ledger, the smoke and regression sets, names
+held by two tests or none, and a `Cargo.toml`, build script or command file among the files that
+are left runs the suite whole. Level `full` or `smoke`, a forced whole run, a search for the
+culprit, post-land runs and the nightly leave nothing out under either rule.
+
+The batch note says `N test(s) left out because a member already passed them (overlap rule: K
+file(s) both sides changed)`, where K counts the files the picks were made over. Such a run is a
+narrowed run: no whole green, no debt paid. After the batch lands, the post-land run runs the
+batch tier on the new tip, as for a task that landed alone, so a red from two changes that share
+no file is found there and rerun, reverted or fixed by the usual rules.
+
 ## A red in a `warn` group
 
 If every test that still fails is in a `warn` group, the run ends as passed with a warning. The
