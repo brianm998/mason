@@ -4454,6 +4454,8 @@ mod workflow_edit_tests {
     /// owner approved star #3642 and its test step went on waiting until the place was old.
     #[test]
     fn a_kept_place_follows_the_approval_of_the_workflow_edit() {
+        // A favor-local run leaves this machine, and so meets the approval, only when this one
+        // is overloaded and GitHub has room. With no `spill` it always runs here.
         let favor_local = |approved: bool| Facts {
             task: Some(Mode::FavorLocal),
             suite_runs_on: Some("ubuntu-latest".into()),

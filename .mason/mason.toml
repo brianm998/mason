@@ -334,6 +334,21 @@ min_tests = 3
 level = "nightly"
 uses = { test-suite = 1 }
 
+# The nightly run of the iOS app (2026-12-29, owner), which was a schedule in ios.yml and was often
+# never given a macOS runner: the simulator build, the unit bundle and the Release build. Pull
+# requests and pushes still run ios.yml. Needs XcodeGen, an Xcode with a valid test certificate (27)
+# and its iOS simulator runtime. No window is opened.
+[suite.ios-macos]
+remote = false
+timeout = "60m"
+command = 'MASON_NO_GUI=1 bash scripts/ios-nightly.sh'
+parser = "regex"
+pass_regex = '^test (.+) \.\.\. ok$'
+fail_regex = '^test (.+) \.\.\. FAILED$'
+min_tests = 3
+level = "nightly"
+uses = { test-suite = 1 }
+
 # A fast formatting gate for the test step (s691): no build, no slot, a few seconds. An unformatted
 # change goes back from its own test step, and `run_check` shows the develop agent the `Diff in`
 # lines. Its own suite, so a skip of `cargo-workspace` does not skip it. The landing `lint` tier
