@@ -72,6 +72,15 @@ fn a_refusal_for_running_ci_is_tried_again_the_same_night() {
     t.fake.script(Scenario::Ready);
     *t.judge.pending.lock().unwrap() = true;
     let at = t.opens();
+    // Asking to go first during the window still leaves CI in charge.
+    release_night::requests::set(
+        &t.w.d,
+        release_night::requests::Ask::First,
+        &["scratch".into()],
+        at,
+        0,
+    )
+    .unwrap();
     // The fixed time starts nothing by itself while the scheduler is on.
     assert_eq!(t.tick("night", t.t0 + 2 * HOUR + 30 * MIN), None);
     t.night_tick(at);

@@ -61,12 +61,8 @@ pub(crate) fn from_json(d: &Arc<Daemon>, body: &Value, now: u64, tz_min: i32) ->
         Some("clear") => Ask::Clear,
         _ => return Err(Refusal::new(400, "request is first, skip or clear")),
     };
-    let projects: Vec<String> = body["projects"]
-        .as_array()
-        .into_iter()
-        .flatten()
-        .filter_map(|p| p.as_str().map(String::from))
-        .collect();
+    let projects: Vec<String> = serde_json::from_value(body["projects"].clone())
+        .map_err(|_| Refusal::new(400, "projects must be a list of project names"))?;
     set(d, what, &projects, now, tz_min)
 }
 

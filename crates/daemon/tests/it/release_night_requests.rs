@@ -125,6 +125,14 @@ fn a_viewer_is_refused() {
         assert!(r["error"].as_str().unwrap().contains("only the owner can"));
     }
     assert!(record::load(&t.w.d).nights.is_empty());
+    let (code, r) = call(
+        &t.w.d,
+        "POST",
+        "brian",
+        "/releases/night/request",
+        json!({"request": "first", "projects": ["scratch", 42]}),
+    );
+    assert_eq!(code, 400, "{r}");
     let (code, r) = ask("brian", "nowhere");
     assert_eq!(code, 404, "{r}");
     let (code, r) = ask("brian", "other");
@@ -133,7 +141,10 @@ fn a_viewer_is_refused() {
     assert!(record::load(&t.w.d).nights.is_empty());
     let (code, r) = ask("brian", "scratch");
     assert_eq!(code, 200, "{r}");
-    assert!(r["notes"].to_string().contains("unless something lands"), "{r}");
+    assert!(
+        r["notes"].to_string().contains("unless something lands"),
+        "{r}"
+    );
 
     let off = rig_with(NIGHT, &["night"], &window(Mode::Off));
     let refused = set(&off.w.d, Ask::Skip, &names(&["scratch"]), off.t0, 0).unwrap_err();

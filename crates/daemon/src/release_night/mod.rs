@@ -21,8 +21,8 @@ mod ticket_due;
 use crate::config::{ProjectCfg, ReleaseWindowMode as Mode};
 use crate::daemon::Daemon;
 use crate::release_schedule::{all_specs, facts};
-use crate::schedule::Spec;
 use crate::releases::commands::{self, StartReq};
+use crate::schedule::Spec;
 use mason_core::release_auto::{armed, gap_passed, held, newer_passed, Settings, AFTER_RUN};
 use mason_core::release_night::{self as rules, Action, Candidate, Room, Running, Window};
 use mason_core::*;
@@ -98,7 +98,11 @@ fn tickets_since(project: &ProjectCfg, train: &str, since: Option<&str>) -> Resu
 
 /// The trains of a project the night looks at: those with an enabled release schedule that has
 /// `at` or `after_run`, each with that schedule.
-fn scheduled(d: &Arc<Daemon>, pid: ProjectId, project: &ProjectCfg) -> Vec<(Spec, Settings, String)> {
+fn scheduled(
+    d: &Arc<Daemon>,
+    pid: ProjectId,
+    project: &ProjectCfg,
+) -> Vec<(Spec, Settings, String)> {
     all_specs(project)
         .into_iter()
         .filter_map(|spec| {
