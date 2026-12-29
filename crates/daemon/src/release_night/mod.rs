@@ -10,8 +10,8 @@
 
 mod busy;
 mod busy_nights;
+pub mod failures;
 mod free;
-mod go_last;
 mod needs;
 pub mod record;
 mod request;
@@ -22,7 +22,7 @@ use crate::daemon::Daemon;
 use crate::release_schedule::{all_specs, facts};
 use crate::releases::commands::{self, StartReq};
 use mason_core::release_auto::{armed, gap_passed, held, newer_passed, AFTER_RUN};
-use mason_core::release_night::{self as rules, Action, Candidate, Room, Running, Window};
+use mason_core::release_night::{self as rules, Action, Candidate, Request, Room, Running, Window};
 use mason_core::*;
 use mason_engine::World;
 use mason_store::ScheduleRow;
@@ -77,6 +77,8 @@ struct Gathered {
     extra: BTreeMap<String, Extra>,
     /// Trains that cannot be judged, and why.
     unknown: Vec<(String, String)>,
+    /// Trains skipped because a fix task is open, with the line to show.
+    skips: BTreeMap<String, String>,
 }
 
 /// Tickets landed on the base since the commit `since` that the train's users would get: the
@@ -148,8 +150,15 @@ fn gather(
                 .as_ref()
                 .and_then(|_| newer_passed(&f))
                 .map(String::from);
+            let request = request::of(d, &project.id, &train);
+            let failed = failures::judge(w, pid, &train, request);
+            if let Some(why) = &failed.skip {
+                out.skips.insert(k.clone(), format!("skipped: {why}"));
+            }
             // A failed newest build is not tried again until something new has landed.
-            let hold = if held(&f) {
+            let hold = if failed.skip.is_some() {
+                failed.skip
+            } else if held(&f) {
                 Some("the last build failed and nothing has landed since".to_string())
             } else if s.after_run.is_some() && pinned.is_none() {
                 Some("no newer commit has passed its run".to_string())
@@ -166,7 +175,7 @@ fn gather(
                     .get(&project.id)
                     .copied()
                     .unwrap_or(0),
-                request: request::of(d, &project.id, &train),
+                request,
                 tickets,
                 ready_age_ms: ready.map(|r| now.saturating_sub(r.created_at.0)),
                 ticket_due_ms: ticket_due::of(d, &project.id, &train),
@@ -175,7 +184,7 @@ fn gather(
                 hold,
                 not_before_ms: None,
                 busy_nights: busy_nights::of(d, &project.id, &train),
-                go_last: go_last::of(d, &project.id, &train),
+                go_last: failed.go_last,
             });
             out.extra.insert(
                 k,
@@ -373,7 +382,11 @@ fn act(d: &Arc<Daemon>, w: &World, r: &mut Record, window: Window, now: u64, tz_
         match (e.action, c) {
             (Action::Start, Some(c)) => starting.push((k, c.clone())),
             _ if refused => {}
-            _ => t.say(now, &e.why),
+            _ => {
+                let skip = g.skips.get(&k);
+                let skip = skip.filter(|_| c.is_some_and(|c| c.request != Request::Skip));
+                t.say(now, skip.unwrap_or(&e.why));
+            }
         }
     }
     for (k, c) in starting {
@@ -439,7 +452,7 @@ pub fn tick(d: &Arc<Daemon>, now: u64, tz_min: i32) -> String {
         }
         return "off".into();
     }
-    let w = match d.world() {
+    let mut w = match d.world() {
         Ok(w) => w,
         Err(e) => return format!("cannot read the builds: {e}"),
     };
@@ -454,11 +467,13 @@ pub fn tick(d: &Arc<Daemon>, now: u64, tz_min: i32) -> String {
     if inside {
         act(d, &w, &mut r, window, now, tz_min);
         // What the starts just recorded.
-        if let Ok(w) = d.world() {
+        if let Ok(updated) = d.world() {
+            w = updated;
             settle(d, &w, &mut r);
         }
     }
     record::save(d, &r);
+    failures::sync(d, &w);
     let mode = cfg.mode.name();
     let line = match r.nights.last() {
         Some(n) if inside => format!("{mode}, tonight: {}", summary(n, tz_min)),

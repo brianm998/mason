@@ -80,7 +80,7 @@ fn failed(r: &BuildRecord) -> bool {
 
 /// A build that had ended badly and is being run again into the same tag (or is between a
 /// failed step and its recorded outcome).
-fn retrying(r: &BuildRecord) -> bool {
+pub(crate) fn retrying(r: &BuildRecord) -> bool {
     !r.finished()
         && (r.runs.iter().any(|x| x.step == RETRY_MARK)
             || r.steps.iter().any(|s| s.state == ReleaseStepState::Failed))
@@ -195,7 +195,7 @@ pub fn title(w: &World, r: &BuildRecord) -> String {
     format!("{name}{train} {} build {}", r.version, r.build)
 }
 
-/// The project id in an alert key `landing:<project>:release[-fix]:<build id>`.
+/// The project id in an alert key `landing:<project>:release[-<what>]:<build id>`.
 pub fn project_of_key(key: &str) -> Option<u64> {
     release_key_of(key).map(|k| k.0)
 }
@@ -208,7 +208,11 @@ pub fn target_of_key(key: &str) -> Option<String> {
 fn release_key_of(key: &str) -> Option<(u64, u64)> {
     let mut parts = key.strip_prefix("landing:")?.split(':');
     let project = parts.next()?.parse().ok()?;
-    matches!(parts.next()?, "release" | "release-fix" | "release-lost").then_some(())?;
+    matches!(
+        parts.next()?,
+        "release" | "release-fix" | "release-lost" | "release-repeat"
+    )
+    .then_some(())?;
     Some((project, parts.next()?.parse().ok()?))
 }
 

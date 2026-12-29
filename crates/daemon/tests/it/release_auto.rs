@@ -62,7 +62,7 @@ min_gap = "1h"
 #[derive(Default)]
 pub(crate) struct Green {
     not: Mutex<Vec<(String, Ci)>>,
-    base_red: Mutex<bool>,
+    pub(crate) base_red: Mutex<bool>,
     /// CI is still running on every commit.
     pub(crate) pending: Mutex<bool>,
 }
