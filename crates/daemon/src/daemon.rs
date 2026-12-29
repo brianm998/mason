@@ -1756,7 +1756,13 @@ impl Daemon {
             .unwrap_or_else(|e| e.into_inner())
             .clone();
         let (mut unclaimed, mut parked) = (0u32, 0u32);
+        // A move asked for is a session taken here before the step has started.
+        let moving = self.provider_waits.moving_to(account);
         for t in w.tasks.values() {
+            if moving.contains(&t.id.0) && t.state.is_step() && !self.broker.has_lease(t.id) {
+                unclaimed += 1;
+                continue;
+            }
             if t.state.is_step()
                 && t.activity != approving
                 && !self.broker.has_lease(t.id)
