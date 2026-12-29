@@ -212,6 +212,9 @@ A project without recipes behaves as before.
   `draft` step then checks as usual.
 - **Shown as.** `mason release show` and the build page read `built on this Mac (Xcode X)` on the
   `job:<name>` step. GitHub's Xcode may differ (djukebox pins 27.2; this Mac has 27.3).
+- **Restart.** A daemon restart (a self-update too) stops a local job that is running: its
+  command is killed and the keychain list restored. It is not started again here; it goes back to
+  GitHub, or the build is `unconfirmed` if it uploads.
 - **Retry.** After an upload from this Mac, `mason release retry` starts a new build instead of
   rerunning the old run, which could upload again.
 

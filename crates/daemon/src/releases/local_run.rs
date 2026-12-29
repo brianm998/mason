@@ -195,15 +195,18 @@ impl Runner {
         };
         let key = build_key(job.project, &job.train.name, build);
         for name in names {
+            // A cancel on record from before a restart stops the next job too.
+            if self.owner_cancelled(job, build)? {
+                return Ok(Some(LocalEnd::Cancelled));
+            }
             let r = self.record(job, build)?;
             let sha = Self::tag_sha(&r);
             self.say(
                 &r,
                 format!("{name} {NEVER_GOT_A_RUNNER}; building it on this Mac"),
             )?;
-            let cancelled = || {
-                self.locks.cancel_asked(&key) || self.owner_cancelled(job, build).unwrap_or(false)
-            };
+            // Looked at many times a second: the flag only, which a cancel always sets.
+            let cancelled = || self.locks.cancel_asked(&key);
             let built = local.build(
                 &JobRun {
                     job: name,
