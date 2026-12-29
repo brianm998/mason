@@ -3924,7 +3924,16 @@ pub fn execute(
 ) -> Result<Outcome, Fail> {
     let mut live = Live::default();
     let began = site.clock.now_ms();
+    let rec = record_path(dir, &spec.id);
+    crate::remote_runs::follow(&rec, &spec.id, began);
     let out = execute_watched(site, spec, dir, stop, grant, &mut live);
+    // The entry can outlive this watch (another attempt, a wait for units): say why it ended.
+    let why = match &out {
+        Ok(Outcome::Done(_)) => "the run ended".to_string(),
+        Ok(Outcome::Stopped(why)) => format!("the step stopped ({})", why.by()),
+        Err(Fail::Environmental(why) | Fail::Error(why)) => why.clone(),
+    };
+    crate::remote_runs::gave_up(&rec, &why, site.clock.now_ms());
     let watched = site.clock.now_ms().saturating_sub(began);
     note_queued_ms(runner_queue_ms(&live.jobs, live.created_s, watched));
     out
@@ -4091,7 +4100,7 @@ fn execute_watched(
             }
         }
     }
-    let mut poller = Poller::new(site.poll_s);
+    let mut poller = run_poller(site.poll_s);
     let mut outage_since: Option<u64> = None;
     // MASON's limit, the pickup timeout, the spill and the move to a node are judged only on a
     // fresh view of the run: not before this process has read it, nor after a poll that failed
@@ -4274,7 +4283,7 @@ fn execute_watched(
         if let Some(a) = site.spill_after {
             deadline = deadline.min(a.as_millis() as u64);
         }
-        poller.interval_s = github_budget::paced(
+        let paced = github_budget::paced(
             run_poll_interval_s(
                 site.poll_s,
                 st.run_id.is_some(),
@@ -4285,6 +4294,7 @@ fn execute_watched(
             ),
             Priority::Collect,
         );
+        poller.interval_s = paced.min(RUN_POLL_MAX_BACKOFF_S);
         let step = poll(
             site,
             &mut st,
@@ -4551,6 +4561,17 @@ fn push(site: &Site, st: &State) -> Result<(), String> {
             Err(e) => return Err(e),
         }
     }
+}
+
+/// The longest a GitHub run's poll waits between looks, after errors or a stretched budget. Below
+/// [`crate::remote_runs::POLL_STALE_MS`], so a run polled on schedule is never reported stale. A
+/// rate limit's own `retry_after` is still waited out.
+pub const RUN_POLL_MAX_BACKOFF_S: u64 = 600;
+
+fn run_poller(poll_s: u64) -> Poller {
+    let mut p = Poller::new(poll_s);
+    p.max_backoff_s = RUN_POLL_MAX_BACKOFF_S;
+    p
 }
 
 /// Seconds between looks at a run, before the budget stretches them. Quick (`base_s`) while the
@@ -8844,6 +8865,19 @@ mod tests {
         // Only this machine's slots short: nothing is left to queue for.
         let only: std::collections::BTreeMap<String, u32> = [("compile".to_string(), 1)].into();
         assert!(super::coordinator_shortfall(&only, |_| Some(0)).is_empty());
+    }
+
+    #[test]
+    fn a_run_poll_waits_at_most_its_cap_after_a_permanent_error() {
+        use mason_adapter_api::service::{ApiError, ErrorKind, Observed};
+        let mut p = super::run_poller(10);
+        assert_eq!(p.max_backoff_s, super::RUN_POLL_MAX_BACKOFF_S);
+        let gone = ApiError {
+            kind: ErrorKind::NotFound,
+            detail: "gone".into(),
+        };
+        p.observe(0, Observed::Failed(gone));
+        assert!(p.due(super::RUN_POLL_MAX_BACKOFF_S));
     }
 
     #[test]
