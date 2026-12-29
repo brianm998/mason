@@ -97,7 +97,7 @@ fn source(s: Source) -> ProgressSource {
 }
 
 /// The step's own count as the sum of its sub-counts (a test step's suites): the
-/// total only when every sub-count has one.
+/// total only when every sub-count in the same unit has one.
 pub fn rollup(p: &mut Progress) {
     // A landing batch counts its own phases; its sub-counts (suites, checks) are beside them.
     // An agent's figure is its own (tool calls); a check's counts beside it are not its count.
@@ -105,11 +105,11 @@ pub fn rollup(p: &mut Progress) {
         return;
     }
     // A build's count (crates, files) is beside the tests' count, not part of it.
-    let subs: Vec<&SubProgress> = p
-        .subs
-        .iter()
-        .filter(|s| !mason_core::buildcount::is_build_sub(&s.name))
-        .collect();
+    let subs = mason_core::progress::matching_counts(
+        p.subs
+            .iter()
+            .filter(|s| !mason_core::buildcount::is_build_sub(&s.name)),
+    );
     let Some(first) = subs.first() else {
         return;
     };

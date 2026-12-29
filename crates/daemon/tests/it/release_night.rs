@@ -20,7 +20,7 @@ kind = "release"
 at = "02:30"
 "#;
 
-fn window(mode: Mode) -> impl Fn(&mut DaemonConfig) {
+pub(crate) fn window(mode: Mode) -> impl Fn(&mut DaemonConfig) {
     move |c| c.release_window.mode = mode
 }
 
@@ -41,7 +41,7 @@ pub(crate) fn ticket(t: &T, n: u64) {
 
 impl T {
     /// 23:00 before the simulated midnight, when the window opens.
-    fn opens(&self) -> u64 {
+    pub(crate) fn opens(&self) -> u64 {
         self.t0 - HOUR
     }
 
@@ -49,7 +49,7 @@ impl T {
         release_night::tick(&self.w.d, now, 0)
     }
 
-    fn night_train(&self, key: &str) -> record::Train {
+    pub(crate) fn night_train(&self, key: &str) -> record::Train {
         let r = record::load(&self.w.d);
         r.nights
             .last()
@@ -60,7 +60,7 @@ impl T {
             .unwrap_or_default()
     }
 
-    fn line(&self) -> String {
+    pub(crate) fn line(&self) -> String {
         let row = self.w.d.store.schedule(release_night::ROW).unwrap();
         row.expect("the night's row").last_status
     }

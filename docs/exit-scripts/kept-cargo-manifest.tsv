@@ -1,12 +1,10 @@
 # SPDX-License-Identifier: GPL-3.0-or-later
 # Exit scripts #3790 kept, the census class each has, and why. exit-census.py takes the class from here.
 script	class	reason
-s69.sh	cargo-manifest	s1187 (class wrapper, left to #3751) runs it
+s69.sh	cargo-manifest	s1187 ran it until #3751 removed that wrapper; #3790 had kept it for that, its removal is left to #3790's rule
 s422.sh	cargo+text	also runs clippy, which no cargo test does
-s435.sh	text-lint	greps the client sources; runs no cargo test (`need` was read as a cargo helper)
 s464.sh	cargo+text	greps health.rs for the removed text match
 s576.sh	cargo+text	greps scripts/exit for stale test targets
-s580.sh	wrapper	a --no-run build, clippy and a Windows cross-check; runs no test
 s594.sh	cargo+text	greps the daemon for a removed call
 s628.sh	cargo+text	greps the adapter tests for a removed call
 s666.sh	cargo+text	greps for removed sentences
