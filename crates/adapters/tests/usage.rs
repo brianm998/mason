@@ -193,6 +193,10 @@ fn codex_failure_text_gives_a_refusal_with_no_window_and_nothing_invented() {
     ))
     .unwrap();
     let mut st = ParseState::new(mason_adapters::claude::Dialect::Codex);
+    let before = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .unwrap()
+        .as_secs();
     let snaps: Vec<_> = text
         .lines()
         .flat_map(|l| parse_line(l, &mut st))
@@ -206,5 +210,12 @@ fn codex_failure_text_gives_a_refusal_with_no_window_and_nothing_invented() {
     assert!(u.windows.is_empty() && u.spend_usd.is_none());
     let b = u.blocked.as_ref().unwrap();
     assert!(matches!(&b.why, BlockedWhy::Unreported(m) if m.contains("3:00 PM")));
-    assert_eq!(b.until, None);
+    // The message names a time alone (ADR 4264): its next occurrence on this host, or unknown
+    // in the minutes just after it. The exact values are checked at a given clock in `codex.rs`.
+    if let Some(until) = b.until {
+        assert!(until > before, "{until}");
+        assert!(until - before < 2 * 86_400, "{until}");
+        // Every UTC offset is a whole number of quarter hours.
+        assert_eq!(until % 900, 0, "{until}");
+    }
 }
