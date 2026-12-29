@@ -23900,7 +23900,7 @@ impl Runner {
         let fitted = crate::exitcov::postland_fit(
             &owed,
             &self.owed_picks(range),
-            &crate::exitcov_job::weights(&read),
+            &crate::exitcov_job::weights(&read, &crate::exitcov::exit_times(&dir, &p.id)),
             budget,
         );
         let scheduled = crate::schedule::has_full_test_trigger(&p.schedules());
