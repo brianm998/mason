@@ -321,6 +321,12 @@ fn main() {
             bad_config(&cfg, demo, &e);
         }
     }
+    match mason_daemon::config::load_release_window(&cfg.config_dir) {
+        Ok(w) => cfg.release_window = w,
+        Err(e) => {
+            bad_config(&cfg, demo, &e);
+        }
+    }
     match mason_daemon::config::load_second_stage(&cfg.config_dir) {
         Ok(on) => cfg.second_stage = on,
         Err(e) => {

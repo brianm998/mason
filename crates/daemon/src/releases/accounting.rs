@@ -446,7 +446,7 @@ fn count_log_run(_p: &ProjectCfg) {}
 /// A start the repository does not have starts the range at the root. The result is kept by
 /// the resolved start and end commits; when only the end moved forward along its first-parent
 /// line, only the new commits are read.
-pub(super) fn commits_range(
+pub(crate) fn commits_range(
     p: &ProjectCfg,
     tag: Option<&str>,
     end: &str,

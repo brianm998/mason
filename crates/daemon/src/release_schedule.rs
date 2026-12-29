@@ -12,7 +12,7 @@
 //! newest green run of its name tested.
 
 use crate::ci_watch::Memory;
-use crate::config::ProjectCfg;
+use crate::config::{ProjectCfg, ReleaseWindowMode};
 use crate::daemon::Daemon;
 use crate::releases::commands::{landed_since_cached, start, train_name, StartReq};
 use crate::releases::githost::{fetch_base, work_between};
@@ -326,7 +326,14 @@ pub fn look_at(
             return None;
         }
     };
-    match decide(&rel.settings, &f) {
+    // While the nightly scheduler is on, `at` starts nothing by itself (task 4291).
+    let mut settings = rel.settings.clone();
+    let night = (d.cfg.release_window.mode == ReleaseWindowMode::On && settings.nightly_at.is_some())
+        .then(|| {
+            settings.nightly_at = None;
+            crate::release_night::outlook(d, project, rel.train.as_deref())
+        });
+    match decide(&settings, &f) {
         Verdict::Build(t) => {
             if t == Trigger::AfterRun {
                 line(outlook(&rel.settings, &f).unwrap_or_default());
@@ -340,7 +347,14 @@ pub fn look_at(
             Some(t)
         }
         Verdict::Wait(say) => {
-            line(say);
+            line(match night {
+                // A refusal of the night's start is the reason to show.
+                Some(Some(why)) => why,
+                Some(None) if !settings.when_drained && settings.after_run.is_none() => {
+                    "builds in the nightly release window".into()
+                }
+                _ => say,
+            });
             None
         }
     }
