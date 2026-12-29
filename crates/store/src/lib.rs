@@ -6033,14 +6033,16 @@ impl Store {
     }
 
     /// `(suite, test, task, at_ms)` for every flake since `since_ms` that was not on the
-    /// recording task's own test: the rows an automatic quarantine counts (#2390).
+    /// recording task's own test: the rows an automatic quarantine counts (#2390). Flakes at
+    /// the base are counted by commit instead ([`Store::base_flaky_since`]).
     pub fn flaky_tasks_since(
         &self,
         since_ms: u64,
     ) -> Result<Vec<(String, String, u64, u64)>, StoreError> {
         self.read(move |c| {
             let mut st = c.prepare(
-                "SELECT suite, test, task, at FROM flaky WHERE at >= ?1 AND own = 0 ORDER BY id",
+                "SELECT suite, test, task, at FROM flaky \
+                 WHERE at >= ?1 AND own = 0 AND base_commit IS NULL ORDER BY id",
             )?;
             let rows = st.query_map(params![since_ms as i64], |r| {
                 Ok((
@@ -6103,6 +6105,45 @@ impl Store {
                 params![now_ms as i64, s, t, task as i64, p, own as i64],
             )
             .map(|_| ())
+        })
+    }
+
+    /// Record that `test` was red at the base `commit` and passed when run alone (#4448):
+    /// a flaky row with task 0, with what the failing run printed.
+    pub fn record_base_flaky(
+        &self,
+        suite: &str,
+        test: &str,
+        commit: &str,
+        project: &str,
+        output: &str,
+        now_ms: u64,
+    ) -> Result<(), StoreError> {
+        let [s, t, c_, p, o] = [suite, test, commit, project, output].map(str::to_string);
+        self.write(move |c| {
+            c.execute(
+                "INSERT INTO flaky(at, suite, test, task, project, own, base_commit, base_output) \
+                 VALUES (?1,?2,?3,0,?4,0,?5,?6)",
+                params![now_ms as i64, s, t, p, c_, o],
+            )
+            .map(|_| ())
+        })
+    }
+
+    /// `(suite, test, commit, at_ms)` of every flake at the base since `since_ms`.
+    pub fn base_flaky_since(
+        &self,
+        since_ms: u64,
+    ) -> Result<Vec<(String, String, String, u64)>, StoreError> {
+        self.read(move |c| {
+            let mut st = c.prepare(
+                "SELECT suite, test, base_commit, at FROM flaky \
+                 WHERE at >= ?1 AND base_commit IS NOT NULL ORDER BY id",
+            )?;
+            let rows = st.query_map(params![since_ms as i64], |r| {
+                Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get::<_, i64>(3)? as u64))
+            })?;
+            rows.collect()
         })
     }
 

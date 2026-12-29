@@ -301,6 +301,8 @@ fn run_on_tip(
             }
             SuiteRun::Gone | SuiteRun::Network { .. } => String::new(),
         };
+        // The alone runs take their own slot, at a landing's rank (#4448).
+        drop(lease);
         if reds.is_empty() {
             continue;
         }
@@ -316,7 +318,23 @@ fn run_on_tip(
             run: None,
             follows: None,
         };
-        crate::basecheck::record_red(d, name, &seen, &reds);
+        let alone = red_alone::sift(
+            d,
+            &red_alone::Red {
+                project: pid,
+                commit: &tip,
+                suite: name,
+                tests: &reds,
+                printed: &tail,
+                held: false,
+                command: None,
+                build: None,
+            },
+        );
+        for t in &alone.passed {
+            done.insert(t.clone(), true);
+        }
+        crate::basecheck::record_red(d, name, &seen, &alone.standing(&reds));
     }
     Ok(done)
 }

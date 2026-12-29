@@ -53,6 +53,7 @@ mod narrow;
 mod nextest;
 mod once;
 mod prebuild;
+pub(crate) mod red_alone;
 mod run;
 pub mod since;
 mod unrun;

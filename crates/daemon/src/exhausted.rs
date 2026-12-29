@@ -536,7 +536,37 @@ fn check_at_base(
         .into_iter()
         .partition(|t| is_own(&own, t));
     j.red = others;
+    let one = |t: &str| {
+        let cmd = cmd_for(&[t.to_string()]);
+        (cmd != cmd_for(&[])).then_some(cmd)
+    };
+    let held = c
+        .lease
+        .lock()
+        .unwrap_or_else(|e| e.into_inner())
+        .as_ref()
+        .is_some_and(|l| l.holds("test-suite"));
+    let alone = crate::suites::red_alone::sift(
+        &c.d,
+        &crate::suites::red_alone::Red {
+            project: c.project_id,
+            commit: &base,
+            suite: scope,
+            tests: &j.red,
+            printed: &tail,
+            held,
+            command: if suite.is_some() { None } else { Some(&one) },
+            build,
+        },
+    );
     for t in &j.red {
+        if alone.passed(t) {
+            out.lines.push(format!(
+                "{t}: failed under load at the merge base {}{at} and passed alone; flaky, nothing filed",
+                basecheck::short(&base)
+            ));
+            continue;
+        }
         let (what, by) = match origin {
             Origin::LastRound => (
                 format!("failed on every run of every round of task #{}", c.task.0),

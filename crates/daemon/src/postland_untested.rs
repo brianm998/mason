@@ -556,6 +556,32 @@ fn check(d: &Arc<Daemon>, pid: ProjectId, project: &str, item: &Item) -> Option<
     if red.is_empty() {
         return Some("red on the parent tip too: not this landing's".into());
     }
+    // A test that passes alone is nobody's red (#4448).
+    let mut alone_notes = vec![];
+    for (suite, tests) in &mut red {
+        let names: Vec<String> = tests.to_vec();
+        let alone = crate::suites::red_alone::sift(
+            d,
+            &crate::suites::red_alone::Red {
+                project: pid,
+                commit: &item.tip,
+                suite,
+                tests: &names,
+                printed: &first.notes.join("\n"),
+                held: false,
+                command: None,
+                build: None,
+            },
+        );
+        tests.retain(|t| !alone.passed(t));
+        if !alone.note.is_empty() {
+            alone_notes.push(alone.note);
+        }
+    }
+    red.retain(|_, t| !t.is_empty());
+    if red.is_empty() {
+        return Some(alone_notes.join("; "));
+    }
     for (suite, tests) in &red {
         let head = format!("{suite}: ");
         let notes: Vec<String> = first

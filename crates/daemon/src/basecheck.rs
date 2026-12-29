@@ -1782,6 +1782,7 @@ pub fn excuse(
     build: Option<&str>,
     base_cmd: &str,
     persistent: &[String],
+    one: &dyn Fn(&str) -> Option<String>,
     notes: &mut Vec<String>,
 ) -> Option<Excused> {
     if persistent.is_empty() {
@@ -1870,9 +1871,38 @@ pub fn excuse(
         run: None,
         follows: None,
     };
-    let fixes = record_red(&c.d, &c.step.name, &seen, &tests);
+    let held = c
+        .lease
+        .lock()
+        .unwrap_or_else(|e| e.into_inner())
+        .as_ref()
+        .is_some_and(|l| l.holds("test-suite"));
+    let alone = crate::suites::red_alone::sift(
+        &c.d,
+        &crate::suites::red_alone::Red {
+            project: c.project_id,
+            commit: &base,
+            suite: &c.step.name,
+            tests: &tests,
+            printed: &tail,
+            held,
+            command: Some(one),
+            build,
+        },
+    );
+    if !alone.note.is_empty() {
+        notes.push(alone.note.clone());
+    }
+    let fixes = record_red(&c.d, &c.step.name, &seen, &alone.standing(&tests));
     let mut lines = vec![];
     for t in &tests {
+        if alone.passed(t) {
+            lines.push(format!(
+                "{t}: failed under load at the merge base {} and passed alone; flaky, nothing filed",
+                short(&base)
+            ));
+            continue;
+        }
         let fix = fixes
             .iter()
             .find(|(n, _)| n == t)

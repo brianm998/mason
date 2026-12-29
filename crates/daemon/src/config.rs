@@ -147,6 +147,10 @@ pub struct DaemonConfig {
     /// How often a task waiting because the base is red the same way looks at whether the base
     /// branch has moved (s246).
     pub base_red_poll: Duration,
+    /// How long a red test's alone run waits for a test slot before the red stands (#4448).
+    pub red_alone_wait: Duration,
+    /// How long one alone run of one test may take (#4448).
+    pub red_alone_limit: Duration,
     /// Automatic retries of failures outside the code (s247): how long after the failure the
     /// first, second and third retry come (a fourth outside failure in `auto_retry_window` stays
     /// failed), how often the loop looks, and the window the retries are counted in.
@@ -2294,6 +2298,8 @@ impl DaemonConfig {
             landing_window_always: false,
             relaxed_store_sync: false,
             base_red_poll: Duration::from_secs(60),
+            red_alone_wait: Duration::from_secs(1800),
+            red_alone_limit: Duration::from_secs(600),
             auto_retry_delays: vec![
                 Duration::from_secs(120),
                 Duration::from_secs(600),
