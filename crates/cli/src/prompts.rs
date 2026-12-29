@@ -115,6 +115,7 @@ fn adapter(p: &ProjectCfg, data_dir: &Path) -> Box<dyn AgentAdapter> {
             sandbox: None,
             egress: None,
             skills: None,
+            user_memory: false,
             edit_checks: vec![],
             env_file: None,
             api_key_only: false,

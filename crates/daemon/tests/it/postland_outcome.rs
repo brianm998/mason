@@ -2,9 +2,13 @@
 
 //! #3878: every post-land run ends in one recorded outcome on its batches, which closes their
 //! `post_land` step. No timing is asserted; every wait is for a state.
+//!
+//! #4462: a run of the owed exit scripts starts only what fits its time and ends with a verdict.
 
 use crate::support;
+use mason_daemon::exitcov;
 use mason_store::PostlandRun;
+use std::collections::{BTreeMap, BTreeSet};
 use std::time::Duration;
 use support::lw::*;
 use support::*;
@@ -173,4 +177,85 @@ fn a_stale_open_step_is_closed_at_start() {
         [Some("green".to_string()), Some("no_result".to_string())]
     );
     assert!(note.contains("restarted"), "{note}");
+}
+
+/// The exit runner of the scratch project: it writes each script it is given in a post-land
+/// checkout (on no branch) to the file named in `ran.path`, and passes it; with `cut` in the
+/// tree it says there that the run's time budget cut it.
+const RUNNER: &str = r#"#!/bin/sh
+post=
+[ "$(git rev-parse --abbrev-ref HEAD)" = HEAD ] && post=1
+for s in ${MASON_EXIT_ONLY:-scripts/exit/*.sh}; do
+  [ -e "$s" ] || continue
+  id="$(basename "$s" .sh)"
+  [ -n "$post" ] && echo "$id" >> "$(cat ran.path)"
+  if [ -n "$post" ] && [ -e cut ]; then
+    echo "FAIL $id (not run: out of time; cut at the run's time budget after 9 s)"
+    exit 1
+  fi
+  echo "PASS $id"
+done
+"#;
+
+const EXIT_TOML: &str = "mode = \"direct\"\nwindow = \"1s\"\nmax_size = 1\n\
+    [[tier]]\nname = \"batch\"\nsuites = [\"integration\"]\n\
+    [[tier]]\nname = \"exit\"\nsuites = [\"exit-scripts-landing\"]\n\
+    [[tier]]\nname = \"lint\"\nsuites = [\"lint\"]\n";
+
+/// Land a task that adds a script into a base with `s1` and `s2`, of 100 s each, under a suite
+/// limit of 5 minutes (180 s of scripts): the post-land run, what it ran and what is still owed.
+fn owed_run(files: &[(&str, &str)]) -> (PostlandRun, Vec<String>, Vec<String>) {
+    let dir = tempfile::tempdir().unwrap();
+    let ran = dir.path().join("ran");
+    let ran_path = format!("{}\n", ran.display());
+    let mut base = vec![
+        ("run-changed-exit-scripts.sh", RUNNER),
+        ("ran.path", ran_path.as_str()),
+        ("scripts/exit/s1.sh", "#!/bin/sh\n"),
+        ("scripts/exit/s2.sh", "#!/bin/sh\n"),
+        ("scripts/exit/weights.txt", "s1 100\ns2 100\n"),
+    ];
+    base.extend_from_slice(files);
+    let w = world_built_tweaked(EXIT_TOML, "", &base, false, &|d| {
+        d + "\n[suite.exit-scripts-landing]\ncommand = \"sh run-changed-exit-scripts.sh\"\n\
+             parser = \"regex\"\npass_regex = '^PASS (.+)$'\nfail_regex = '^FAIL (.+)$'\n\
+             min_tests = 1\nlevel = \"landing\"\ntimeout = \"5m\"\n"
+    });
+    let run = land(&w, &[("scripts/exit/s9001.sh", "#!/bin/sh\n")]);
+    let ran = std::fs::read_to_string(&ran).unwrap_or_default();
+    let owed = exitcov::owed_scripts(&w.d.cfg.landing_dir(), "scratch");
+    (run, ran.lines().map(String::from).collect(), owed)
+}
+
+#[test]
+fn an_owed_run_starts_only_the_scripts_that_fit_its_limit() {
+    let (_, ran, owed) = owed_run(&[]);
+    assert_eq!(ran, ["s1"]);
+    assert_eq!(owed, ["scripts/exit/s2.sh"]);
+    // What the range picks goes first, then the oldest owed; a script too long is passed over.
+    let owed: Vec<String> = ["a", "b", "c", "d"].map(String::from).to_vec();
+    let weights: BTreeMap<String, u64> = [("a", 60), ("b", 500), ("c", 60), ("d", 30)]
+        .map(|(k, v)| (k.to_string(), v))
+        .into();
+    let picks = BTreeSet::from(["c".to_string()]);
+    assert_eq!(
+        exitcov::postland_fit(&owed, &picks, &weights, 150),
+        ["c", "a", "d"]
+    );
+}
+
+#[test]
+fn an_owed_run_whose_started_scripts_all_pass_is_green_and_names_what_is_still_owed() {
+    let (run, _, _) = owed_run(&[]);
+    assert_eq!(run.outcome, "green", "{run:?}");
+    assert!(run.detail.contains("1 passed, 1 still owed"), "{run:?}");
+}
+
+#[test]
+fn an_owed_run_with_a_cut_script_is_unfinished() {
+    let (run, ran, owed) = owed_run(&[("cut", "")]);
+    assert_eq!(run.outcome, "unfinished", "{run:?}");
+    // The suite reruns a red once; `s2` is never started.
+    assert!(!ran.is_empty() && ran.iter().all(|s| s == "s1"), "{ran:?}");
+    assert_eq!(owed, ["scripts/exit/s1.sh", "scripts/exit/s2.sh"]);
 }
