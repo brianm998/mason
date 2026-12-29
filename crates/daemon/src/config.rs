@@ -2540,10 +2540,12 @@ pub struct ProjectCfg {
     /// Tasks admitted and not yet landed, failed or canceled, leaving out those waiting to land,
     /// that a project may have at once (`max_in_flight`; 0 or absent: no cap) (#1275, #1715).
     pub max_in_flight: Option<u32>,
-    /// Seconds the project admits nothing but its red fix while one is live (`red_pause_max_s`,
-    /// default 10800; 0 turns the pause off): the cap on the red pause, counted from the first
-    /// live fix's admission.
+    /// Seconds to pause admission of other tasks from the first live red fix's admission
+    /// (`red_pause_max_s`, default 10800). Zero disables only the pause. Landing uses `red_lane_max_s`.
     pub red_pause_max_s: u64,
+    /// Seconds to give red fixes priority in landing from the first live fix's admission
+    /// (`red_lane_max_s`, default 10800). Zero disables only the lane. Admission uses `red_pause_max_s`.
+    pub red_lane_max_s: u64,
     /// Seconds a red post-land run holds new work back (`post_land_hold_max_s`, default 10800;
     /// 0: no limit), counted from when the hold began. Past it, every batch is still tested first.
     pub post_land_hold_max_s: u64,
@@ -2682,6 +2684,9 @@ pub struct AgentCfg {
     /// `[agent] user_skills = false`: the owner's user-level skills do not load in this
     /// project's sessions (they do by default; s1153).
     pub user_skills_off: bool,
+    /// `[agent] user_memory = true`: this project's sessions load the auto-memory index of the
+    /// owner's interactive sessions (they do not by default; decision 4283).
+    pub user_memory: bool,
     /// `develop_attempts = true`: after a repeated red, two develop sessions run side by
     /// side and the first green one is kept (task 1392; off by default).
     pub develop_attempts: bool,
@@ -2990,25 +2995,26 @@ fn parse_network(
     }
 }
 
-/// `[agent]` of the project file.
-fn parse_user_skills_off(id: &str, doc: &DocumentMut) -> Result<bool, String> {
+/// `[agent]` of the project file: `(user_skills_off, user_memory)`.
+fn parse_agent_table(id: &str, doc: &DocumentMut) -> Result<(bool, bool), String> {
     let Some(item) = doc.get("agent") else {
-        return Ok(false);
+        return Ok((false, false));
     };
     let table = item
         .as_table_like()
         .ok_or_else(|| format!("{id}: `[agent]` is a table"))?;
-    let mut off = false;
+    let (mut off, mut memory) = (false, false);
     for (k, v) in table.iter() {
         match (k, v.as_bool()) {
             ("user_skills", Some(on)) => off = !on,
-            ("user_skills", None) => {
-                return Err(format!("{id}: `[agent] user_skills` is `true` or `false`"))
+            ("user_memory", Some(on)) => memory = on,
+            ("user_skills" | "user_memory", None) => {
+                return Err(format!("{id}: `[agent] {k}` is `true` or `false`"))
             }
             _ => return Err(format!("{id}: unknown key `[agent] {k}`")),
         }
     }
-    Ok(off)
+    Ok((off, memory))
 }
 
 pub fn parse_agent(id: &str, doc: &DocumentMut) -> Result<AgentCfg, String> {
@@ -3160,6 +3166,7 @@ pub fn parse_agent_with(
         }
     };
     let network_allow = parse_network(id, doc, &agents, sandbox)?;
+    let (user_skills_off, user_memory) = parse_agent_table(id, doc)?;
     Ok(AgentCfg {
         agents,
         agents_ack,
@@ -3172,7 +3179,8 @@ pub fn parse_agent_with(
         llm_policy,
         llm_routing,
         network_allow,
-        user_skills_off: parse_user_skills_off(id, doc)?,
+        user_skills_off,
+        user_memory,
         provider,
         preferred,
         escalate_model,
@@ -4736,6 +4744,10 @@ pub fn parse_project(id: &str, text: &str) -> Result<ProjectCfg, String> {
             .get("red_pause_max_s")
             .and_then(|v| v.as_integer())
             .map_or(crate::redlane::DEFAULT_MAX_S, |n| n.max(0) as u64),
+        red_lane_max_s: doc
+            .get("red_lane_max_s")
+            .and_then(|v| v.as_integer())
+            .map_or(crate::redlane::DEFAULT_MAX_S, |n| n.max(0) as u64),
         post_land_hold_max_s: doc
             .get("post_land_hold_max_s")
             .and_then(|v| v.as_integer())
@@ -5531,6 +5543,19 @@ mod tests {
         assert!(off("[agent]\nuser_skils = false").is_err());
         assert!(off("agent = 1").is_err());
         assert!(!AgentCfg::default().user_skills_off);
+    }
+
+    #[test]
+    fn user_memory_stays_off_unless_the_agent_table_turns_it_on() {
+        let on = |extra: &str| {
+            let doc: DocumentMut = extra.parse().unwrap();
+            parse_agent("p", &doc).map(|a| a.user_memory)
+        };
+        assert_eq!(on(""), Ok(false));
+        assert_eq!(on("[agent]\nuser_memory = true"), Ok(true));
+        assert_eq!(on("[agent]\nuser_memory = false"), Ok(false));
+        assert!(on("[agent]\nuser_memory = \"yes\"").is_err());
+        assert!(!AgentCfg::default().user_memory);
     }
 
     #[test]

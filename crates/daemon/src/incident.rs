@@ -128,6 +128,8 @@ impl Status {
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
 pub struct Incident {
     pub id: u64,
+    /// The suite or CI workflow the first red that named one was seen in.
+    pub suite: String,
     pub names: Vec<String>,
     /// First errors, normalised.
     pub errors: Vec<String>,
@@ -140,15 +142,17 @@ pub struct Incident {
     pub opened_ms: u64,
     /// The commit that closed it.
     pub closed_by: String,
+    /// Why its break was not reverted by MASON itself (#4321), one entry per reason.
+    pub refused: Vec<String>,
 }
 
 impl Incident {
     fn json(&self) -> Value {
         json!({
-            "id": self.id, "names": self.names, "errors": self.errors,
+            "id": self.id, "suite": self.suite, "names": self.names, "errors": self.errors,
             "first_bad": self.first_bad, "last_bad": self.last_bad, "fix": self.fix,
             "state": self.state.name(), "opened_ms": self.opened_ms,
-            "closed_by": self.closed_by,
+            "closed_by": self.closed_by, "refused": self.refused,
         })
     }
 
@@ -163,6 +167,7 @@ impl Incident {
         };
         Incident {
             id: v["id"].as_u64().unwrap_or(0),
+            suite: text("suite"),
             names: list("names"),
             errors: list("errors"),
             first_bad: text("first_bad"),
@@ -171,6 +176,7 @@ impl Incident {
             state: Status::parse(&text("state")),
             opened_ms: v["opened_ms"].as_u64().unwrap_or(0),
             closed_by: text("closed_by"),
+            refused: list("refused"),
         }
     }
 
@@ -202,7 +208,14 @@ impl Incident {
         } else {
             format!(" {}", what.join(", "))
         };
-        format!("{base} red for {age}:{what} ({fix}, {})", self.state.name())
+        let refused = self
+            .refused
+            .last()
+            .map_or_else(String::new, |why| format!("; not reverted: {why}"));
+        format!(
+            "{base} red for {age}:{what} ({fix}, {}{refused})",
+            self.state.name()
+        )
     }
 }
 
@@ -373,6 +386,9 @@ fn absorb(i: &mut Incident, red: &Red) {
         if !i.errors.contains(&e) {
             i.errors.push(e);
         }
+    }
+    if i.suite.is_empty() {
+        i.suite = red.suite.to_string();
     }
     if i.first_bad.is_empty() {
         i.first_bad = red.at.to_string();
@@ -610,20 +626,75 @@ fn fixed_on_tip(d: &Arc<Daemon>, red: &Red) -> bool {
     if green && !scripts {
         return true;
     }
-    if red.names.is_empty() || !red.names.iter().all(|n| real(n)) {
-        return false;
+    run_on_tip(d, red.project, red.suite, &red.names, &tip)
+        .is_some_and(|failing| failing.is_empty())
+}
+
+/// Run `names` of `suite` at `tip`: the ones that failed, or `None` when that cannot be told (a
+/// name that is no test, no suite that can run them, or no run).
+pub(crate) fn run_on_tip(
+    d: &Arc<Daemon>,
+    pid: ProjectId,
+    suite: &str,
+    names: &[String],
+    tip: &str,
+) -> Option<Vec<String>> {
+    if names.is_empty() || !names.iter().all(|n| real(n)) {
+        return None;
     }
-    let def = d.current_def(red.project);
-    let suite = def.testing.suite(red.suite).cloned().or_else(|| {
-        let name = crate::full_causes::suite_of(d, red.project, scripts, &[])?;
+    let scripts = names
+        .iter()
+        .any(|n| crate::suites::is_script_id(crate::suites::exit_id(n)));
+    let def = d.current_def(pid);
+    let suite = def.testing.suite(suite).cloned().or_else(|| {
+        let name = crate::full_causes::suite_of(d, pid, scripts, &[])?;
         def.testing.suite(&name).cloned()
-    });
-    let Some(suite) = suite else { return false };
+    })?;
     let started = Instant::now();
-    crate::redwatch::probe(d, red.project, &suite, &tip, &red.names, &|| {
+    crate::redwatch::probe(d, pid, &suite, tip, names, &|| {
         started.elapsed() > PROBE_WAIT
     })
-    .is_some_and(|failing| failing.is_empty())
+}
+
+/// Close only the incidents actually checked, while the tip and the set of reds still match.
+pub(crate) fn close_green(d: &Daemon, project: &str, checked: &[Incident], commit: &str) -> bool {
+    let _g = lock();
+    let Some(p) = d.project_id_by_name(project).and_then(|id| d.project(id)) else {
+        return false;
+    };
+    let rev = format!("{}^{{commit}}", p.base_ref());
+    if !mason_landing::git::rev_parse(&p.path, &rev).is_ok_and(|tip| tip.trim() == commit) {
+        return false;
+    }
+    let mut list = load(d, project);
+    refresh(d, &mut list);
+    if !list
+        .iter()
+        .filter(|i| i.state != Status::Closed)
+        .eq(checked)
+    {
+        return false;
+    }
+    for i in list.iter_mut().filter(|i| i.state != Status::Closed) {
+        i.state = Status::Closed;
+        i.closed_by = commit.to_string();
+    }
+    save(d, project, &list);
+    true
+}
+
+/// `task` is now the fix of incident `id`.
+pub(crate) fn take_over(d: &Daemon, project: &str, id: u64, task: u64) {
+    let _g = lock();
+    let mut list = load(d, project);
+    for i in list
+        .iter_mut()
+        .filter(|i| i.id == id && i.state != Status::Closed)
+    {
+        i.fix = Some(task);
+        i.state = Status::Open;
+    }
+    save(d, project, &list);
 }
 
 /// The tip's verdict `v` is in. A green one closes every incident it covers: one seen no later
@@ -689,6 +760,29 @@ pub fn on_verdict(d: &Arc<Daemon>, pid: ProjectId, v: &crate::base_verdict::Verd
         crate::base_verdict::State::Untested => return,
     }
     save(d, &p.id, &list);
+}
+
+/// MASON did not revert the break of `names` (fix task `fix`): keep `why` on its incident.
+pub fn refused(d: &Daemon, pid: ProjectId, fix: Option<u64>, names: &[String], why: &str) {
+    let Some(project) = name_of(d, pid) else {
+        return;
+    };
+    let _g = lock();
+    let mut list = load(d, &project);
+    let Some(i) = list
+        .iter_mut()
+        .filter(|i| i.state != Status::Closed)
+        .find(|i| {
+            (fix.is_some() && i.fix == fix) || names.iter().any(|n| real(n) && i.names.contains(n))
+        })
+    else {
+        return;
+    };
+    let why = why.to_string();
+    if !i.refused.contains(&why) {
+        i.refused.push(why);
+        save(d, &project, &list);
+    }
 }
 
 /// MASON proved that `commit` fixed what `task` was filed for and closed the task: its incident

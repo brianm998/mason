@@ -45,6 +45,7 @@ crates/daemon/src/pool.rs	1	pool workers catch a panicking job and go on
 crates/daemon/src/postland_untested.rs	1	runs under catch_unwind, which clears its QUEUE entry
 crates/daemon/src/progress.rs	1	existing before #2926; not audited: wrap in catch_unwind or justify
 crates/daemon/src/provider_api.rs	2	existing before #2926; not audited: wrap in catch_unwind or justify
+crates/daemon/src/push.rs	2	both run under bg::guarded; a panic in a push still ends its job with a report, and its checkout claim is freed on unwind
 crates/daemon/src/recovery.rs	1	existing before #2926; not audited: wrap in catch_unwind or justify
 crates/daemon/src/refine.rs	2	existing before #2926; not audited: wrap in catch_unwind or justify
 crates/daemon/src/releases/commands.rs	5	a follow thread holds only its LockGuard, released on unwind; the older: existing before #2926, not audited

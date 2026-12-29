@@ -42,10 +42,18 @@ fn land(w: &W, title: &str, file: &str) -> TaskId {
 
 /// A world where two landings went alone and have no verdict yet.
 fn two_unproven() -> (W, ProjectId) {
-    let w = world_built(AFTER, &[]);
+    // A post-land run that only ran out of time is no verdict (#4462), so both stay unproven.
+    let checks = CHECKS.replacen(
+        "echo \"1..1\"\n",
+        "echo \"1..1\"\ncase \"$PWD\" in *-postland*) \
+         echo \"not ok 1 - s1 (not run: out of time)\"; exit 1;; esac\n",
+        1,
+    );
+    let w = world_built(AFTER, &[("checks.sh", checks.as_str())]);
     let pid = w.d.project_id_by_name("scratch").unwrap();
-    land(&w, "one", "a/one.txt");
-    land(&w, "two", "b/two.txt");
+    // Paths no impact rule names, so their post-land runs have suites to run.
+    land(&w, "one", "x/one.txt");
+    land(&w, "two", "y/two.txt");
     assert_eq!(alone(&w), 2, "{:?}", notes(&w));
     assert_eq!(unproven_landings(&w.d, pid), 2);
     (w, pid)
@@ -74,7 +82,7 @@ fn a_verdict_on_a_later_tip_opens_the_fast_way_again() {
         "{checked:?}"
     );
     assert_eq!(unproven_landings(&w.d, pid), 0);
-    land(&w, "three", "c/three.txt");
+    land(&w, "three", "z/three.txt");
     assert_eq!(alone(&w), 3, "{:?}", notes(&w));
     assert_eq!(unproven_landings(&w.d, pid), 1);
 }

@@ -779,7 +779,7 @@ struct LandingPage: View {
                 if compact {
                     VStack(alignment: .leading, spacing: theme.spacing) {
                         ForEach(lay.cards, id: \.project) { c in
-                            LandingCardFrame(model: model, key: c.project, compact: true) { ProjectLandingCard(model: model, card: c, compact: true) }
+                            LandingCardFrame(model: model, key: c.project, compact: true) { ProjectLandingCard(model: model, card: c) }
                                 .id("landing-card:\(c.project)")
                         }
                         if !lay.waiting.isEmpty || lay.cards.isEmpty {
@@ -1006,8 +1006,6 @@ struct WaitingCard: View {
 struct ProjectLandingCard: View {
     let model: MonitorModel
     let card: Mason_V1_ProjectLanding
-    /// The phone: the batch's suites and CI sit behind a disclosure.
-    var compact = false
     @Environment(\.theme) private var theme
     @Environment(\.motion) private var motion
     @State private var cardMotion = LandingMotionMemory<LandingCardKey>()
@@ -1062,7 +1060,9 @@ struct ProjectLandingCard: View {
                 Text(card.mode).font(theme.small()).foregroundStyle(theme.muted)
             }
             TestingPausedPill(model: model, project: card.project)
-            ForEach(card.batches.filter { $0.running }, id: \.id) { b in batch(b) }
+            ForEach(LandingCards.runningBatches(card.batches), id: \.id) { b in
+                LandingBatchCard(model: model, card: LandingCards.batchCard(b))
+            }
             planned
             Button("History") { model.go(.landingHistory(card.project)) }
                 .accessibilityIdentifier("landing-history:\(card.project)")
@@ -1075,80 +1075,6 @@ struct ProjectLandingCard: View {
             }
         }
         .animation(animation, value: key)
-    }
-
-    @ViewBuilder private func batch(_ b: Mason_V1_BatchLine) -> some View {
-        // A tap on the card's own background opens the batch page; controls inside keep theirs (#2988).
-        VStack(alignment: .leading, spacing: theme.spacingSmall) {
-            let color = batchSeverityColor(b.severity, theme)
-            Text("Batch #\(b.id) · \(LandingCardText.batchSizeText(b))").font(theme.body(.semibold)).foregroundStyle(color)
-            Text(b.stateText.isEmpty ? b.phase : b.stateText).font(theme.body()).foregroundStyle(color)
-            BadgeRow(model: model, chips: batchChips(LandingCards.batchBadges(b)),
-                     lines: LandingCards.batchBadges(b).keepsOut.map { "keeps out: \($0)" }
-                        + (LandingCards.batchBadges(b).waitsOn.isEmpty ? [] : ["waits on: \(LandingCards.batchBadges(b).waitsOn)"]),
-                     rankText: LandingCards.batchBadges(b).rankText)
-            if b.steps.isEmpty {
-                Text(LandingCardText.timing(b)).font(theme.small()).foregroundStyle(theme.muted)
-            } else {
-                LandingStepStripView(batch: b, compact: compact, epoch: model.landingEpoch)
-            }
-            ForEach(ConflictPlan.batchLines(b), id: \.self) { l in
-                LinkedText(model: model, text: l, font: theme.small(), color: theme.muted)
-                    .fixedSize(horizontal: false, vertical: true)
-            }
-            if !LandingCardText.etaText(b).isEmpty {
-                Text(LandingCardText.etaText(b)).font(theme.small()).foregroundStyle(theme.muted)
-                    .accessibilityIdentifier("batch-eta:\(b.id)")
-            }
-            // With steps the stuck reason is the first line under the current step.
-            if b.steps.isEmpty && !b.severityReason.isEmpty && b.severity != "ok" {
-                Text(b.severityReason).font(theme.small()).foregroundStyle(color)
-            }
-            if b.lastProgressMs > 0 {
-                Text("Nothing reported for \(LandingCardText.duration(b.lastProgressMs))").font(theme.small()).foregroundStyle(theme.muted)
-            }
-            if compact {
-                if !b.suites.isEmpty {
-                    DisclosureGroup("Suites") {
-                        VStack(alignment: .leading, spacing: 2) {
-                            ForEach(b.suites, id: \.name) { s in SuiteLine(suite: s) }
-                        }.frame(maxWidth: .infinity, alignment: .leading)
-                    }
-                    .font(theme.small())
-                }
-            } else {
-                ForEach(b.suites, id: \.name) { s in SuiteLine(suite: s) }
-            }
-            if b.hasCi {
-                HStack(spacing: theme.spacing) {
-                    Text(batchCiText(b.ci)).font(theme.small()).foregroundStyle(batchCiFailed(b.ci) ? theme.attention : theme.muted)
-                    BatchGithubLinks(batch: b)
-                }
-            } else if GithubLinks.pullRequest(b) != nil {
-                BatchGithubLinks(batch: b)
-            }
-            let split = LandingCards.splitBranches(b)
-            if split.isEmpty {
-                ForEach(b.members, id: \.task) { m in
-                    LandingTaskCard(model: model, item: item(m.task), standing: m.standing)
-                }
-            } else {
-                ForEach(split, id: \.label) { br in
-                    Text(br.label).font(theme.small(.semibold))
-                        .foregroundStyle(br.kind == "parked" ? theme.attention : theme.muted)
-                    ForEach(br.tasks, id: \.self) { t in
-                        LandingTaskCard(model: model, item: item(t), standing: b.members.first { $0.task == t }?.standing)
-                    }
-                }
-            }
-            Button("Open batch") { model.go(.landingBatch(b.id)) }
-                .accessibilityIdentifier("landing-batch:\(b.id)")
-        }
-        .background {
-            Rectangle().fill(Color.clear).contentShape(Rectangle())
-                .onTapGesture { model.go(.landingBatch(b.id)) }
-                .accessibilityHidden(true)
-        }
     }
 
     @ViewBuilder private var planned: some View {
@@ -1172,6 +1098,66 @@ struct ProjectLandingCard: View {
                 LandingTaskCard(model: model, item: i)
             }
         }
+    }
+}
+
+/// One running batch on the Landing page (#4282): its number and size, one line and a progress
+/// bar. Everything else is on the batch page, opened by a double-click on the Mac (also Return,
+/// the context menu and the accessibility action) and by a tap on iPhone and iPad.
+struct LandingBatchCard: View {
+    let model: MonitorModel
+    let card: LandingCards.BatchCard
+    @Environment(\.theme) private var theme
+    @Environment(\.motion) private var motion
+    @State private var progressMotion = LandingMotionMemory<Double?>()
+
+    func open() { model.go(.landingBatch(card.id)) }
+
+    private var hover: String {
+        #if canImport(AppKit)
+        card.hover(open: "Double-click to open")
+        #else
+        card.hover()
+        #endif
+    }
+
+    var body: some View {
+        let color = batchSeverityColor(card.severity, theme)
+        let warned = card.severity == "warn" || card.severity == "stuck"
+        let box = VStack(alignment: .leading, spacing: theme.spacingSmall) {
+            HStack(alignment: .firstTextBaseline, spacing: theme.spacing) {
+                Text(card.title).font(theme.body(.semibold))
+                Spacer(minLength: 0)
+                Text(card.tasks).font(theme.small()).foregroundStyle(theme.muted)
+            }
+            Text(card.line).font(theme.body()).foregroundStyle(color)
+                .lineLimit(2).fixedSize(horizontal: false, vertical: true)
+            if let p = card.progress {
+                StepBar(fraction: p, color: color)
+                    .animation(progressMotion.step(p, batch: card.id, epoch: model.landingEpoch) { _ in motion.normal }, value: p)
+                    .accessibilityIdentifier("batch-progress:\(card.id)")
+            }
+        }
+        .padding(theme.spacing)
+        .frame(maxWidth: .infinity, alignment: .leading)
+        .background(RoundedRectangle(cornerRadius: theme.radius).fill(theme.surface))
+        .overlay(RoundedRectangle(cornerRadius: theme.radius).stroke(warned ? color : theme.muted.opacity(0.3)))
+        .contentShape(Rectangle())
+        .hint(hover)
+        .accessibilityElement(children: .ignore)
+        .accessibilityLabel("\(card.title), \(card.tasks), \(card.hover())")
+        .accessibilityAddTraits(.isButton)
+        .accessibilityAction { open() }
+        .accessibilityIdentifier("landing-batch:\(card.id)")
+        #if canImport(AppKit)
+        box
+            .onTapGesture(count: 2) { open() }
+            .focusable()
+            .onKeyPress(.return) { open(); return .handled }
+            .contextMenu { Button("Open batch") { open() } }
+        #else
+        box.onTapGesture { open() }
+        #endif
     }
 }
 

@@ -1,0 +1,14 @@
+#!/bin/sh
+# SPDX-License-Identifier: GPL-3.0-or-later
+# mason pre-push hook, installed by `mason push --install-hook` (#4316). It refuses a plain
+# push to the base branch of a registered project. MASON's own git runs no hooks, so landing
+# and `mason push` are not stopped. `git push --no-verify` passes it: the daemon's outside-push
+# watch is the net below.
+base='@BASE@'
+while read -r _local_ref _local_sha remote_ref _remote_sha; do
+  if [ "$remote_ref" = "refs/heads/$base" ]; then
+    echo "pre-push: a push to $base goes through \`mason push\`, which lints, builds and tests it first." >&2
+    exit 1
+  fi
+done
+exit 0

@@ -341,6 +341,8 @@ pub fn look_at(
         }
         v => v,
     };
+    let train = rel.train.as_deref();
+    let verdict = crate::release_night::others::drain_hold(d, project, train, &f, verdict);
     match verdict {
         Verdict::Build(t) => {
             // "Skip tonight" also holds what the schedules start by themselves (task 4292).
