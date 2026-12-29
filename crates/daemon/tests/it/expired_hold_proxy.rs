@@ -98,7 +98,10 @@ fn a_due_check_takes_exactly_one_queued_task_and_an_answer_lifts_the_hold() {
     chosen.sort();
     assert_eq!(chosen, ["a", "b"], "one task checks a, the other goes to b");
     assert_eq!(d.probes.in_flight(), 1);
-    assert!(holds::hold_of(&d, "a").is_some(), "unverified until answered");
+    assert!(
+        holds::hold_of(&d, "a").is_some(),
+        "unverified until answered"
+    );
 
     std::fs::write(&go, "").unwrap();
     wait_for("the answered check to lift the hold", 60, || {
@@ -162,5 +165,8 @@ fn a_limit_hold_is_lifted_at_the_reset_of_the_fullest_short_window() {
         holds::gate_at(&d, "a", 1, 3_000_000),
         holds::Gate::Wait(_)
     ));
-    assert!(holds::hold_of(&d, "a").is_some(), "that reset was before it");
+    assert!(
+        holds::hold_of(&d, "a").is_some(),
+        "that reset was before it"
+    );
 }
