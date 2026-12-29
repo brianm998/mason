@@ -19,7 +19,6 @@ cd "$(git rev-parse --show-toplevel)"
 root=$(mktemp -d /tmp/mason-s22m.XXXXXX); daemon=""
 cleanup() { [ -n "$daemon" ] && kill -9 "$daemon" 2>/dev/null || true; rm -rf "$root"; }
 trap cleanup EXIT
-e2e_env "$root"
 cargo build -q --features mason-daemon/test-config --workspace --bins
 cargo build -q -p mason-store --example plant
 bin=target/debug
@@ -31,7 +30,7 @@ printf 'schema = 1\nstart = "develop"\n[step.develop]\ntype = "agent"\ncategory 
 printf 'mode = "direct"\n' > "$root/shop/.mason/landing.toml"
 git -C "$root/shop" add -A; git -C "$root/shop" -c user.name=t -c user.email=t@t commit -qm init
 printf 'path = "%s"\nbase = "main"\ntest = "true"\n' "$root/shop" > "$root/c/projects/shop.toml"
-"$bin/masond" --port 0 --data-dir "$root/d" --config-dir "$root/c" --owner "${USER:-owner}" --introspect-ms 2000 --schedule-ms 500 2>>"$root/masond.log" &
+"$bin/masond" --data-dir "$root/d" --config-dir "$root/c" --owner "${USER:-owner}" --introspect-ms 2000 --schedule-ms 500 2>>"$root/masond.log" &
 daemon=$!
 daemon_wait "$daemon" "$root/masond.log" m status || exit 1
 m pause --mode claims --for 2h >/dev/null
