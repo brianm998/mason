@@ -12,9 +12,21 @@ use support::*;
 const TIERS: &str =
     "window = \"2s\"\nmax_size = 4\n[[tier]]\nname = \"batch\"\nsuites = [\"alpha\", \"beta\"]\n";
 
+/// A fast-tracked task runs its skipped suites in an entry check of its own first (#4454). Here
+/// that check finds the tree clean, so the red is left for the batch under test to find.
+const ENTRY_CLEAN: &str = r#"#!/bin/sh
+case "${PWD##*/}" in scratch-entry*) rm -f a/red.alpha a/red.beta ;; esac
+exec sh checks.sh "$1"
+"#;
+
 fn world_compile() -> W {
-    world_built_tweaked(TIERS, "", &[], false, &|d| {
-        let d = d.replacen("[suite.beta]\n", "[suite.beta]\ncompile_only = true\n", 1);
+    world_built_tweaked(TIERS, "", &[("entry.sh", ENTRY_CLEAN)], false, &|d| {
+        let mut d = d.replacen("[suite.beta]\n", "[suite.beta]\ncompile_only = true\n", 1);
+        for n in ["alpha", "beta"] {
+            let command = format!("command = \"sh checks.sh {n}\"");
+            assert!(d.contains(&command), "suite {n} in the definition");
+            d = d.replacen(&command, &format!("command = \"sh entry.sh {n}\""), 1);
+        }
         d.replacen(
             "\"a/**\" = [\"alpha\"]",
             "\"a/**\" = [\"alpha\", \"beta\"]",
