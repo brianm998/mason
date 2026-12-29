@@ -1964,6 +1964,33 @@ const CLAUDE_FACTS: &[(&str, &str, u64)] = &[
     ),
 ];
 
+/// What a token read from the prompt cache costs on each model, in thousandths of an input
+/// token's price (the published prices; a model not listed costs [`CACHE_READ_PERMILLE`]).
+/// Named by the id a session reports, which may carry a date or a `[1m]` after it.
+const CACHE_READ_PRICES: &[(&str, u64)] = &[
+    ("claude-fable-5-1", 25),
+    ("claude-fable-5-2", 25),
+    ("claude-opus-5-5", 50),
+    ("claude-opus-5-6", 50),
+    ("claude-sonnet-5-5", 50),
+    ("claude-sonnet-5-6", 50),
+];
+
+/// The read price of a model not in [`CACHE_READ_PRICES`]: a tenth of input.
+pub const CACHE_READ_PERMILLE: u64 = 100;
+
+/// The price of a cache read on `model`, in thousandths of an input token's price.
+pub fn cache_read_permille(model: &str) -> u64 {
+    CACHE_READ_PRICES
+        .iter()
+        .find(|(slug, _)| {
+            model
+                .strip_prefix(slug)
+                .is_some_and(|rest| rest.is_empty() || rest.starts_with(['-', '[']))
+        })
+        .map_or(CACHE_READ_PERMILLE, |(_, price)| *price)
+}
+
 fn claude_model_facts() -> Vec<mason_adapter_api::ModelFact> {
     CLAUDE_FACTS
         .iter()
