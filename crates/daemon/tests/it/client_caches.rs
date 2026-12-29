@@ -109,11 +109,15 @@ fn compose_clients_runs_gradle_once() {
 #[test]
 fn ios_release_runs_only_nightly_or_on_release_paths() {
     let t = read(".github/workflows/ios.yml");
-    assert!(t.contains("schedule:"));
+    // The nightly run is on masond's Mac, not a schedule of this workflow.
+    assert!(!t.contains("schedule"));
+    let nightly = read("scripts/ios-nightly.sh");
+    for target in ["make ios\n", "make ios-test ", "make ios-release\n"] {
+        assert!(nightly.contains(target), "{target}");
+    }
     let at = t.find("make ios-release").expect("the release step");
     let before = &t[..at];
     let step_if = before.rsplit("- if:").next().unwrap();
-    assert!(step_if.contains("github.event_name == 'schedule'"));
     assert!(step_if.contains("steps.paths.outputs.release == 'true'"));
     assert!(t.contains("scripts/ios-release-paths.sh"));
 }

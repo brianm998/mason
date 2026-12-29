@@ -24,15 +24,16 @@
 
 use mason_adapter_api::contract::{CheckHandler, CheckRun, CheckScope};
 use mason_adapter_api::AgentEvent;
+use mason_adapters::claude::cache_read_permille;
 use std::collections::HashMap;
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Condvar, Mutex, OnceLock};
 use std::time::Duration;
 
-/// How the choice is made. The constants are the model's price ratios, not a provider's
-/// lifetime: a cache read costs a tenth of an input token, a 5-minute write 1.25 and a
-/// 1-hour write 2.
+/// How the choice is made. The constants are price ratios, not a provider's lifetime: a
+/// 5-minute write costs 1.25 input tokens and a 1-hour write 2. What a cache read costs
+/// depends on the session's model ([`cache_read_permille`]).
 #[derive(Clone, Debug, PartialEq)]
 pub struct Policy {
     /// The interim answer is given this long before the lifetime ends.
@@ -83,8 +84,8 @@ impl Policy {
         }
     }
 
-    /// The check has run `elapsed` and is still going; the context holds `context` tokens.
-    /// Keeping warm costs a read of the whole context per lifetime still to wait; starting
+    /// The check has run `elapsed` and is still going; the context holds `context` tokens of
+    /// a session on `model` (empty when not known). Keeping warm costs a read of the whole context per lifetime still to wait; starting
     /// over costs `fresh_start_tokens` written. `expected_left` is what is known of the wait
     /// still ahead; without it a check that has run this long is assumed to run as long again.
     pub fn plan(
@@ -93,13 +94,14 @@ impl Policy {
         context: u64,
         elapsed: Duration,
         expected_left: Option<Duration>,
+        model: &str,
     ) -> Plan {
         let Some(interval) = self.interval(Some(ttl_s)) else {
             return Plan::Interim;
         };
         let left = expected_left.unwrap_or_else(|| elapsed.max(interval));
         let renewals = left.as_secs().div_ceil(interval.as_secs().max(1));
-        let warm = renewals * context / 10;
+        let warm = renewals * context * cache_read_permille(model) / 1000;
         let fresh = Self::write_cost(self.fresh_start_tokens, ttl_s);
         if renewals >= 1 && warm > fresh {
             Plan::Fresh
@@ -109,10 +111,11 @@ impl Policy {
     }
 }
 
-/// What one resume of the agent after a wait read from the cache and wrote to it.
+/// What one resume of the agent after a wait read from the cache and wrote to it, or (kind
+/// `first`) what a session's first turn did.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct ResumeRecord {
-    /// `interim`, `final` or `fresh`.
+    /// `interim`, `final`, `fresh` or `first`.
     pub kind: &'static str,
     /// How long the agent had no model turn.
     pub gap_ms: u64,
@@ -148,6 +151,10 @@ impl ResumeRecord {
 struct FactsInner {
     ttl_s: Option<u64>,
     context: u64,
+    /// The session's model as its stream named it; empty until it does.
+    model: String,
+    /// A model turn was seen, so a later one is not the session's first.
+    turned: bool,
     /// A wait ended: the next model turn is the resume it caused.
     mark: Option<(&'static str, u64, bool)>,
     pending: Option<Arc<Pending>>,
@@ -213,6 +220,14 @@ impl Facts {
         self.lock().ttl_s = ttl;
     }
 
+    pub fn model(&self) -> String {
+        self.lock().model.clone()
+    }
+
+    pub fn set_model(&self, model: &str) {
+        self.lock().model = model.to_string();
+    }
+
     pub fn set_context(&self, tokens: u64) {
         self.lock().context = tokens;
     }
@@ -245,7 +260,8 @@ impl Facts {
     }
 
     /// Take an event of the stream. A `CacheTurn` that follows a marked wait is the resume's
-    /// cost, and is returned for recording.
+    /// cost, and the first one of all is what the session began with; both are returned for
+    /// recording.
     pub fn observe(&self, ev: &AgentEvent) -> Option<ResumeRecord> {
         let mut g = self.lock();
         match ev {
@@ -261,7 +277,9 @@ impl Facts {
             } => {
                 g.wrote(*write_5m, *write_1h);
                 g.turned();
-                let (kind, gap_ms, restart) = g.mark.take()?;
+                let first = !std::mem::replace(&mut g.turned, true);
+                let (kind, gap_ms, restart) =
+                    g.mark.take().or(first.then_some(("first", 0, false)))?;
                 Some(ResumeRecord {
                     kind,
                     gap_ms,
@@ -685,7 +703,8 @@ impl<H: CheckHandler + 'static> CheckHandler for LongWait<H> {
         let now = self.time.now_ms();
         let elapsed = Duration::from_millis(now.saturating_sub(p.started_ms));
         let ttl = self.facts.ttl_s().unwrap_or(0);
-        match self.policy.plan(ttl, self.facts.context(), elapsed, None) {
+        let (context, model) = (self.facts.context(), self.facts.model());
+        match self.policy.plan(ttl, context, elapsed, None, &model) {
             Plan::Fresh => {
                 self.facts.set_pending(p);
                 self.mark("fresh", call_start);
@@ -725,8 +744,9 @@ impl<H: CheckHandler + 'static> CheckHandler for LongWait<H> {
 /// Keep one resume's cost: in the task's folder, and on the task page as a history line.
 pub fn record_resume(dir: &Path, run: u64, rec: &ResumeRecord) {
     use std::io::Write;
+    let at = crate::daemon::now_ms();
     let line = format!(
-        "{{\"run\":{run},\"kind\":\"{}\",\"gap_ms\":{},\"restart\":{},\"read\":{},\"write_5m\":{},\"write_1h\":{},\"write_other\":{}}}\n",
+        "{{\"run\":{run},\"at\":{at},\"kind\":\"{}\",\"gap_ms\":{},\"restart\":{},\"read\":{},\"write_5m\":{},\"write_1h\":{},\"write_other\":{}}}\n",
         rec.kind, rec.gap_ms, rec.restart, rec.read, rec.write_5m, rec.write_1h, rec.write_other
     );
     if let Ok(mut f) = std::fs::OpenOptions::new()
@@ -970,11 +990,21 @@ mod tests {
         assert_eq!(p.interval(Some(60)), None);
         let hour = Duration::from_secs(3600);
         // A modest context is renewed; a very large one, or a very long wait, starts over.
-        assert_eq!(p.plan(3600, 200_000, hour, None), Plan::Interim);
-        assert_eq!(p.plan(3600, 900_000, hour, None), Plan::Fresh);
-        assert_eq!(p.plan(3600, 250_000, hour * 3, None), Plan::Fresh);
-        assert_eq!(p.plan(3600, 250_000, hour, Some(hour * 6)), Plan::Fresh);
-        assert_eq!(p.plan(3600, 250_000, hour, Some(hour)), Plan::Interim);
+        assert_eq!(p.plan(3600, 200_000, hour, None, ""), Plan::Interim);
+        assert_eq!(p.plan(3600, 900_000, hour, None, ""), Plan::Fresh);
+        assert_eq!(p.plan(3600, 250_000, hour * 3, None, ""), Plan::Fresh);
+        assert_eq!(p.plan(3600, 250_000, hour, Some(hour * 6), ""), Plan::Fresh);
+        assert_eq!(p.plan(3600, 250_000, hour, Some(hour), ""), Plan::Interim);
+        // The same wait of the same context: dear enough to start over where a read costs a
+        // tenth, worth renewing where it costs a twentieth.
+        let on = |model| p.plan(3600, 400_000, hour, None, model);
+        assert_eq!(on("claude-haiku-5-5"), Plan::Fresh);
+        assert_eq!(on("claude-opus-5-6"), Plan::Interim);
+        assert_eq!(on("claude-sonnet-5-6[1m]"), Plan::Interim);
+        assert_eq!(on("claude-opus-5"), Plan::Fresh);
+        assert_eq!(on("some-new-model"), Plan::Fresh);
+        assert_eq!(cache_read_permille("claude-fable-5-2-20261101"), 25);
+        assert_eq!(cache_read_permille("some-new-model"), 100);
     }
 
     #[test]
@@ -986,7 +1016,8 @@ mod tests {
             write_1h: w1h,
             write_other: 0,
         };
-        assert_eq!(f.observe(&turn(0, 50_000)), None);
+        let first = f.observe(&turn(0, 50_000)).expect("the first turn");
+        assert_eq!((first.kind, first.write_1h), ("first", 50_000));
         assert_eq!(f.ttl_s(), Some(3600));
         f.mark_resume("interim", 3_400_000, false);
         let rec = f.observe(&turn(50_000, 100)).expect("the resume");
