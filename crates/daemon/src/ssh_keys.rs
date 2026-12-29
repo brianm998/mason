@@ -502,7 +502,7 @@ pub fn upgrade_alerts(d: &Daemon) -> Vec<(String, String, String)> {
 }
 
 /// The URL of `remote` in the repository at `path` (`remote` may already be a URL).
-fn remote_url(path: &Path, remote: &str) -> Option<String> {
+pub(crate) fn remote_url(path: &Path, remote: &str) -> Option<String> {
     if remote.contains(':') || remote.contains('/') {
         return Some(remote.to_string());
     }
