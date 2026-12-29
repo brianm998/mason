@@ -4766,9 +4766,12 @@ fn note_difficult(
             continue;
         };
         let ahead = if mason_landing::ahead::exists(&p.path, c.id, &w.head) {
-            ", resolved ahead"
+            match crate::difficult::unchecked(d, c.id, &w.head) {
+                Some(why) => format!(", resolved ahead, not built: {why}"),
+                None => ", resolved ahead".to_string(),
+            }
         } else {
-            ""
+            String::new()
         };
         let text = format!("difficult: {why}{ahead}");
         d.progress_report(w.run, |p, now| p.set_message(&text, now));
@@ -4785,27 +4788,64 @@ pub(crate) fn send_back_unresolved(
     head: &str,
     files: &str,
 ) -> bool {
-    let waiting = d
-        .landing
+    let files = files.trim().replace('\n', ", ");
+    send_back_ahead(
+        d,
+        pid,
+        task,
+        head,
+        format!("conflicts with the base in {files}; resolving it ahead was refused"),
+        format!(
+            "Your change conflicts with the base branch in: {files}. Resolving it while the task waited to land did not produce a merge that keeps what both sides meant. Bring in the latest base branch and resolve it."
+        ),
+    )
+}
+
+/// [`send_back_unresolved`] for a resolution that does not build (#4422), with the compiler's
+/// errors.
+pub(crate) fn send_back_broken(
+    d: &Arc<Daemon>,
+    pid: ProjectId,
+    task: u64,
+    head: &str,
+    files: &str,
+    errors: &str,
+) -> bool {
+    let files = files.trim().replace('\n', ", ");
+    send_back_ahead(
+        d,
+        pid,
+        task,
+        head,
+        format!("conflicts with the base in {files}; the resolution made ahead does not build"),
+        format!(
+            "Your change conflicts with the base branch in: {files}. It was resolved while the task waited to land, but the merged tree does not build. Bring in the latest base branch, resolve the conflict and fix the build. The compiler said:\n{errors}"
+        ),
+    )
+}
+
+/// Whether `task` still waits to land at `head`.
+pub(crate) fn still_waiting(d: &Daemon, pid: ProjectId, task: u64, head: &str) -> bool {
+    d.landing
         .lock()
         .waiting
         .get(&pid)
-        .is_some_and(|q| q.iter().any(|w| w.task.0 == task && w.head == head));
-    if !waiting {
+        .is_some_and(|q| q.iter().any(|w| w.task.0 == task && w.head == head))
+}
+
+fn send_back_ahead(
+    d: &Arc<Daemon>,
+    pid: ProjectId,
+    task: u64,
+    head: &str,
+    reason: String,
+    feedback: String,
+) -> bool {
+    if !still_waiting(d, pid, task, head) {
         return false;
     }
-    let files = files.trim().replace('\n', ", ");
     take(d, pid, TaskId(task));
-    deliver(
-        d,
-        TaskId(task),
-        Verdict::Conflict {
-            reason: format!("conflicts with the base in {files}; resolving it ahead was refused"),
-            feedback: format!(
-                "Your change conflicts with the base branch in: {files}. Resolving it while the task waited to land did not produce a merge that keeps what both sides meant. Bring in the latest base branch and resolve it."
-            ),
-        },
-    );
+    deliver(d, TaskId(task), Verdict::Conflict { reason, feedback });
     true
 }
 

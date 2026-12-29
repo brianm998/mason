@@ -12,11 +12,97 @@
 //! they leave sends the task back at once.
 
 use crate::daemon::Daemon;
-use mason_core::ProjectId;
+use mason_core::{Priority, ProjectId, TaskId};
 use mason_landing::agent::{ConflictAgent, End, Request};
-use mason_landing::ahead::{self, Ahead};
+use mason_landing::ahead::{self, Ahead, BuildCheck, Checked};
 use mason_landing::config::LandingConfig;
+use std::path::Path;
 use std::sync::Arc;
+use std::time::{Duration, Instant};
+
+/// How long the build check waits for a `compile` slot before it is given up.
+const CHECK_SLOT_WAIT: Duration = Duration::from_secs(30 * 60);
+
+/// File in a task directory: the head whose kept resolution was not built, and why.
+const UNCHECKED_FILE: &str = "ahead-unchecked.txt";
+
+/// Why the resolution kept for `task`'s `head` was not built, if it was not.
+pub(crate) fn unchecked(d: &Daemon, task: u64, head: &str) -> Option<String> {
+    let text = std::fs::read_to_string(d.task_dir(TaskId(task)).join(UNCHECKED_FILE)).ok()?;
+    let (at, why) = text.split_once('\n')?;
+    (at == head).then(|| why.to_string())
+}
+
+/// Run the project's `[resolve] check` in the resolve-ahead worktree `wt`, holding one `compile`
+/// slot in the ordinary order. Stopped once the task no longer waits to land.
+fn build_check(
+    d: &Arc<Daemon>,
+    pid: ProjectId,
+    cmd: &str,
+    task: u64,
+    head: &str,
+    wt: &Path,
+) -> Checked {
+    let Some(p) = d.project(pid) else {
+        return Checked::Unchecked("the project is gone".into());
+    };
+    if crate::place::coordinator_only(d) {
+        return Checked::Unchecked("this Mac only coordinates".into());
+    }
+    let priority = d
+        .world()
+        .ok()
+        .and_then(|w| w.tasks.get(&TaskId(task)).map(|t| t.priority));
+    let priority = match priority {
+        Some(Priority::Urgent) => 0,
+        Some(Priority::High) => 1,
+        Some(Priority::Low) => 3,
+        _ => 2,
+    };
+    let rank =
+        mason_scheduler::Rank::new(false, 0, priority, crate::daemon::now_ms(), task, false);
+    let needs = crate::sched::needs_of(&crate::jobs::build_uses(), None);
+    let began = Instant::now();
+    let lease = d.broker.acquire_beside(
+        TaskId(task),
+        &format!("#{task} resolution build"),
+        rank,
+        needs,
+        &|| began.elapsed() < CHECK_SLOT_WAIT && crate::landing::still_waiting(d, pid, task, head),
+        &mut |_| {},
+    );
+    let Ok(_lease) = lease else {
+        return Checked::Unchecked("no compile slot in time, or the task left landing".into());
+    };
+    // The task's own build directory is warm; its step is over while it waits to land.
+    crate::taskcache::point_cargo_at_task_cache(d, p, task, wt);
+    let (daemon, head) = (d.clone(), head.to_string());
+    let spec = crate::hostedcheck::CheckSpec {
+        id_prefix: format!("t{task}-ahead"),
+        log_dir: d.task_dir(TaskId(task)),
+        cmd: cmd.to_string(),
+        build: None,
+        cwd: wt.to_path_buf(),
+        env: vec![],
+        limit: p.test_timeout,
+        tree: crate::hostedcheck::tree_key(wt),
+        stop: Some(Arc::new(move || {
+            (!crate::landing::still_waiting(&daemon, pid, task, &head))
+                .then(|| "the task left landing".to_string())
+        })),
+        holds: Default::default(),
+        label: format!("#{task} resolution build"),
+        place: None,
+        global: false,
+        reuse_delivered: false,
+    };
+    match crate::hostedcheck::run(d, &spec, &crate::remote::Grant::attached()) {
+        Ok(o) if o.stopped.is_some() => Checked::Unchecked(o.stopped.unwrap_or_default()),
+        Ok(o) if o.timed_out => Checked::Unchecked("the check ran out of time".into()),
+        Ok(o) => Checked::of(o.passed, &o.full),
+        Err(e) => Checked::Unchecked(e),
+    }
+}
 
 /// The agent of a project without `agent_resolver`: it starts no session and resolves nothing.
 #[derive(Debug)]
@@ -86,7 +172,12 @@ fn pass(d: &Arc<Daemon>, pid: ProjectId, cfg: &LandingConfig, tip: &str, todo: &
             .data_dir
             .join("ahead")
             .join(format!("{}-t{task}", p.id));
-        match ahead::resolve(
+        let build = |wt: &Path| match &cfg.resolve_check {
+            Some(cmd) => build_check(d, pid, cmd, *task, head, wt),
+            None => Checked::Passed,
+        };
+        let build: &BuildCheck<'_> = &build;
+        let kept = ahead::resolve(
             &p.path,
             &dir,
             *task,
@@ -95,7 +186,19 @@ fn pass(d: &Arc<Daemon>, pid: ProjectId, cfg: &LandingConfig, tip: &str, todo: &
             &cfg.json_union,
             &cfg.resolve,
             agent,
-        ) {
+            cfg.resolve_check.is_some().then_some(build),
+        );
+        let kept = match kept {
+            Ok(Ahead::Unchecked { commit, why }) => {
+                tracing::warn!(task, "resolution ahead kept without a build: {why}");
+                let dir = d.task_dir(TaskId(*task));
+                let _ = std::fs::create_dir_all(&dir);
+                let _ = std::fs::write(dir.join(UNCHECKED_FILE), format!("{head}\n{why}"));
+                Ok(Ahead::Resolved(commit))
+            }
+            other => other,
+        };
+        match kept {
             Ok(Ahead::Resolved(c)) => {
                 if !cfg.agent_resolver && !passes_gates(p, cfg, *task, head, tip, &c) {
                     let kept = mason_landing::batch::ahead_ref(*task, head);
@@ -105,7 +208,13 @@ fn pass(d: &Arc<Daemon>, pid: ProjectId, cfg: &LandingConfig, tip: &str, todo: &
                 tracing::info!(task, commit = %c, "conflict with the base resolved ahead");
                 d.landing.wake();
             }
-            Ok(Ahead::Current) => {}
+            // Mapped to `Resolved` above.
+            Ok(Ahead::Current | Ahead::Unchecked { .. }) => {}
+            Ok(Ahead::Broken { files, errors }) => {
+                if crate::landing::send_back_broken(d, pid, *task, head, &files, &errors) {
+                    tracing::info!(task, "the resolution made ahead does not build");
+                }
+            }
             Ok(Ahead::Refused(files)) => {
                 if crate::landing::send_back_unresolved(d, pid, *task, head, &files) {
                     tracing::info!(task, "conflict with the base could not be resolved ahead");
