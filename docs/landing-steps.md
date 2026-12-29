@@ -49,6 +49,50 @@ contains. At the limit a task takes the ordinary batch path, tested before it la
 batch note says so. A fix for a red on the base and the owner's Land now are not held. The
 landing page's project line shows the count and the limit.
 
+## A backed-up queue (`[combine]`)
+
+When the queue backs up, the normal plan lands it in many small batches: red fixes first and
+alone, at most `max_size` tasks, overlapping and difficult tasks apart. With `[combine]`
+enabled, MASON instead lands the waiting tasks that merge as one batch.
+
+```toml
+[combine]
+enabled = true     # default false
+min_tasks = 8      # at least this many eligible tasks wait (2 to 1000)
+min_wait = "2h"    # the oldest of them has been ready this long
+min_batches = 4    # the normal plan would need this many batches
+max_tasks = 20     # the most tasks in the combined batch
+max_removals = 3   # rounds that take a member out before the batch is given up (0 to 20)
+cooldown = "6h"    # no other combined batch this long after one is dissolved
+```
+
+**Backed up** means all of: `min_tasks` eligible tasks, the oldest ready `min_wait`, a normal
+plan of `min_batches`, and no dissolve within `cooldown`. A task is eligible when it is queued,
+has no owner hold, is not held by a freeze, its own test step ran (no open skip or `tests:list`
+debt) and it is not marked Land now or force. Red fixes are eligible.
+
+**Members.** The eligible tasks, in queue order (rank, then ready time), are merged one after
+another on the base's tip, each on top of the ones before. A task that conflicts is left out,
+stays queued and is told why; `append_only` and the known resolvers (`[resolve]`, `json_union`)
+apply as in assembly, and no resolver command or agent is asked. `max_size`, `difficult_max`,
+hotspots and predicted overlaps do not keep a task out. With fewer than `min_tasks` merging,
+nothing changes.
+
+**The batch.** Running batches are never cut: no new normal batch forms, and the combined one
+forms when they have ended (Land now and force still start). Nothing runs beside it or stacks
+on it. It is an ordinary tested batch in every check: assembly, lint, build, every tier,
+regression, approvals and protected files, promotion, debts and post-land runs.
+
+**A red one** takes a member out only on evidence against it: its own test, the author of the
+failing tests, the failing tests passing on the tree without it, or a lint or build error that
+is its change or in a file only it touches. That member goes back to development and the rest
+are verified again, running what failed and what the removal can reach where that is known. There is
+no fix-forward, bisect, divide or model judge. When nothing pins the red, or it is red again
+after `max_removals` rounds, the batch is **dissolved**: every remaining member returns to its
+place in the queue, none is sent back or charged a failure, one alert is raised and the
+cooldown starts. `mason landing` shows the running combined batch, who was left out and why,
+and a cooldown.
+
 ## Reverting a break (`post_land_revert`)
 
 With `[on_red] post_land_revert = true`, a red on the base is taken off first and fixed
