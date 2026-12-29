@@ -752,6 +752,7 @@ fn a_looker_at_its_share_lets_another_process_take_the_free_slot() {
 /// Hold slots until the parent releases them or closes the pipe.
 #[test]
 fn run_child() {
+    // The private pool shared by this test’s child processes.
     let Some(dir) = std::env::var_os("MASON_RUN_CHILD_DIR") else {
         return;
     };
@@ -762,6 +763,7 @@ fn run_child() {
         usize::MAX
     };
     slots::identify_from_env(cap);
+    // Simulate a fixed machine size independently of the run’s own cap.
     let limit: usize = std::env::var("MASON_RUN_CHILD_LIMIT")
         .unwrap()
         .parse()
