@@ -1,6 +1,6 @@
 # 3100: testing levels are task overrides
 
-Status: accepted (task 3302).
+Status: accepted (task 3302). Amended by 4060: what `full` runs in the test step.
 
 **Decision.** A task's requested testing is a `TestingLevel` (`none|smoke|medium|full`, default
 `medium`) and an `override` flag, stored as task overrides `testing.level` and `testing.override`.

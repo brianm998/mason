@@ -299,6 +299,10 @@ fn task_json(d: &Daemon, w: &World, t: &Task, detail: bool) -> Value {
                 ),
             });
         }
+        // An answered question that waits for other tasks (task 4302).
+        if let Some((open, text)) = crate::deferred::card_wait(d, t) {
+            v["waits_for"] = json!({"task": open[0], "tasks": open, "text": text});
+        }
         v["places"] = json!(crate::place::seen(Some(t.id.0)));
         if let Some(p) = d.project(t.project) {
             v["step_home"] =
