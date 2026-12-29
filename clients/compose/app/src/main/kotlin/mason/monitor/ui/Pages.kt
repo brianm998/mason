@@ -282,7 +282,6 @@ fun HomePage(model: MonitorModel) {
             }
         }
         if (adding) AddTaskDialog(model) { adding = false }
-        if (h == null) ViewLoading(model, AwaitedView.Home)
         val questions = h?.attention?.size ?: 0
         if (questions > 0) {
             Row(
@@ -685,7 +684,6 @@ fun LandingPage(model: MonitorModel) {
         Text("Landing", style = theme.title())
         TestingPauseBanners(model)
         TestingPauseHost(model)
-        if (landing == null) ViewLoading(model, AwaitedView.Landing)
         landing?.let { l ->
             LandingCards.drainLine(l)?.let { Text(it, style = theme.body(color = theme.attention), modifier = Modifier.testTag("landing:drain")) }
             if (l.note.isNotEmpty()) Text(l.note, style = theme.body(color = if (l.frozen) theme.attention else theme.muted))
@@ -1420,7 +1418,6 @@ fun SectionPage(model: MonitorModel, name: String) {
             "compilation" -> {
                 val c = model.home?.compilation
                 if (c != null) CompilationSection(model, c)
-                else if (model.home == null) Section(SectionPages.title(name)) { ViewLoading(model, AwaitedView.Home, SectionPages.title(name)) }
                 else Section(SectionPages.title(name)) { Text("Nothing is compiling.", style = theme.body(color = theme.muted)) }
             }
             else -> if (name.startsWith("landing-")) {
@@ -1471,8 +1468,7 @@ fun NeedsYouList(model: MonitorModel) {
         model.sectionCountText("needs_attention")?.let {
             Text(it, style = theme.body(color = theme.muted), modifier = Modifier.testTag("section-count:needs_attention"))
         }
-        if (model.home == null) ViewLoading(model, AwaitedView.Home, SectionPages.title("needs_attention"))
-        else if (items.isEmpty()) Text("Nothing here.", style = theme.body(color = theme.muted))
+        if (items.isEmpty()) Text("Nothing here.", style = theme.body(color = theme.muted))
         Column(verticalArrangement = Arrangement.spacedBy(theme.spacingLarge)) { NeedsYouQuestions(model, items) }
     }
 }
@@ -1506,8 +1502,7 @@ private fun StageRows(model: MonitorModel, name: String) {
             }
         }
         model.sectionCountText(name)?.let { Text(it, style = theme.body(color = theme.muted), modifier = Modifier.testTag("section-count:$name")) }
-        if (model.sidebar == null) ViewLoading(model, AwaitedView.Sidebar, SectionPages.title(name))
-        else if (rows.isEmpty()) Text("Nothing here.", style = theme.body(color = theme.muted))
+        if (rows.isEmpty()) Text("Nothing here.", style = theme.body(color = theme.muted))
         StageCardGrid(rows, model, view, TaskCardGrid.SECTION_DEFAULT) { r, size -> StageCard(model, name, r, size) }
     }
     TestingPauseHost(model)
