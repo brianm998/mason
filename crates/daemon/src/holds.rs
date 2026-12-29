@@ -936,7 +936,7 @@ pub fn alerts(d: &Daemon) -> Vec<(String, String, String)> {
     out.extend(crate::effort_refusal::alerts());
     // A usage window that will not last: one alert per account (#1526).
     for a in &d.accounts {
-        if let Some(why) = d.pace_hold(&a.name, now / 1000) {
+        if let Some(why) = d.pace_words(&a.name, now / 1000) {
             out.push((
                 format!("pace-hold:{}", a.name),
                 "provider_warning".into(),
