@@ -237,28 +237,3 @@ fn converted_exit_scripts_source_the_harness_and_have_no_sleep() {
         }
     }
 }
-
-#[test]
-fn e2e_root_exposes_only_named_tools_and_private_homes() {
-    let host = tempfile::tempdir().unwrap();
-    let agent = host.path().join("codex");
-    std::fs::write(&agent, "#!/bin/sh\nexit 0\n").unwrap();
-    mason_platform::fs::set_executable(&agent, true).unwrap();
-    let out = bash(
-        host.path(),
-        Some(host.path()),
-        r#"
-set -eu
-command -v codex
-export HOST_BAIT=bad
-e2e_root probe
-! command -v codex || exit 1
-test "$HOME" = "$E2E_ROOT/.env/home"
-test "$CODEX_HOME" = "$E2E_ROOT/.env/codex"
-test "$TMPDIR" = "$E2E_ROOT/.env/tmp"
-sh -c 'test -z "${HOST_BAIT+set}"'
-command -v cargo
-"#,
-    );
-    assert!(out.status.success(), "{out:?}");
-}

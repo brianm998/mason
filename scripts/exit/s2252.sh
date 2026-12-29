@@ -8,7 +8,6 @@ set -euo pipefail
 cd "$(git rev-parse --show-toplevel)"
 cargo build -q -p mason-pipeline --bin mason
 root=$(mktemp -d /tmp/mason-s2252.XXXXXX)
-e2e_env "$root"
 trap 'rm -rf "$root"' EXIT
 mkdir -p "$root/c/projects" "$root/repo"
 printf '[provider.cl]\nadapter = "claude"\nbilling = "free"\n[provider.cx]\nadapter = "codex"\nbilling = "free"\n' > "$root/c/providers.toml"

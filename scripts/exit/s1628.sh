@@ -7,7 +7,6 @@ set -euo pipefail
 . "$(dirname "${BASH_SOURCE[0]}")/../lib/e2e.sh"
 cd "$(git rev-parse --show-toplevel)"
 root=$(mktemp -d /tmp/mason-s1628.XXXXXX)
-e2e_env "$root"
 trap 'rm -rf "$root"' EXIT
 cargo build -q --workspace --bins
 bin=target/debug

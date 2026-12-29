@@ -24,12 +24,7 @@ import mason.monitor.TaskCardSize
 @Composable
 internal fun HomeLandingPreview(model: MonitorModel) {
     val theme = LocalTheme.current
-    val landing = model.landing
-    if (landing == null) {
-        ViewLoading(model, mason.monitor.AwaitedView.Landing)
-        return
-    }
-    val cards = landing.cards
+    val cards = model.landing?.cards.orEmpty()
     val preview = remember(cards) { LandingPreview(cards) }
     if (preview.isEmpty) {
         Text("Nothing is landing.", style = theme.body(color = theme.muted))
