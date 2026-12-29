@@ -310,6 +310,14 @@ fn short(detail: &str) -> String {
     line.chars().take(200).collect()
 }
 
+/// A failed job's error as the build's reason shows it: without its secrets, on one line and
+/// short. It has no `"; "`, which parts the jobs of a reason.
+fn shown_error(error: &str) -> String {
+    let line = mason_core::redact::secrets(error).0;
+    let line = line.split_whitespace().collect::<Vec<_>>().join(" ");
+    short(&line.replace("; ", ", "))
+}
+
 /// A provider's refusal of a rerun, in the owner's words.
 fn refusal_of(e: &ApiError) -> String {
     match e.kind {
@@ -1516,16 +1524,20 @@ impl Runner {
     }
 
     /// The run's failed jobs and why, as far as the provider knows (`name: reason at step
-    /// "..."; ...`), and the job whose log says most: the first that failed of its own, else the
-    /// first that had a runner.
+    /// "...": error; ...`), those that failed of their own first, and the job whose log says
+    /// most: the first that failed of its own, else the first that had a runner.
     fn failed_jobs(&self, run: &RunRef) -> Option<(String, Option<String>)> {
         let failures = self.provider.failures(run).ok()??;
-        let all: Vec<&FailedJob> = failures.runs.iter().flat_map(|x| &x.failed).collect();
+        let mut all: Vec<&FailedJob> = failures.runs.iter().flat_map(|x| &x.failed).collect();
+        all.sort_by_key(|j| j.infra.is_some());
         let mut jobs: Vec<String> = vec![];
         for j in &all {
             let mut job = format!("{}: {}", j.name, j.infra.as_deref().unwrap_or("failed"));
             if let Some(step) = &j.step {
                 job = format!("{job} at step \"{}\"", short(step));
+            }
+            if let Some(error) = &j.error {
+                job = format!("{job}: {}", shown_error(error));
             }
             if !jobs.contains(&job) {
                 jobs.push(job);

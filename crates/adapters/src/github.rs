@@ -1452,17 +1452,28 @@ impl GitHub {
     /// limit carries "The job has exceeded the maximum execution time of 1h0m0s". Best
     /// effort: `None` if they cannot be read.
     pub fn job_annotations(&self, job: u64) -> Option<String> {
+        let all = self.job_annotation_levels(job)?;
+        let text: Vec<&str> = all.iter().map(|(_, m)| m.as_str()).collect();
+        Some(text.join("\n"))
+    }
+
+    /// [`Self::job_annotations`] one by one, each as `(level, message)`; the level is
+    /// `notice`, `warning` or `failure`.
+    pub fn job_annotation_levels(&self, job: u64) -> Option<Vec<(String, String)>> {
         let v = self
             .json(Request::get(
                 &self.url(&format!("/check-runs/{job}/annotations?per_page=50")),
             ))
             .ok()?;
-        let text: Vec<&str> = v
-            .as_array()?
-            .iter()
-            .filter_map(|a| a["message"].as_str())
-            .collect();
-        Some(text.join("\n"))
+        Some(
+            v.as_array()?
+                .iter()
+                .filter_map(|a| {
+                    let level = a["annotation_level"].as_str().unwrap_or_default();
+                    Some((level.to_string(), a["message"].as_str()?.to_string()))
+                })
+                .collect(),
+        )
     }
 
     /// A finished job's whole log, at most `max` bytes, as text (for counting its tests: no
