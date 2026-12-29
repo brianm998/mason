@@ -39,6 +39,8 @@ pub const STEPS: [&str; 8] = [
 
 /// Most bytes of an artifact or asset downloaded to be hashed.
 const HASH_CAP: u64 = 512 * 1024 * 1024;
+/// Most bytes of an artifact downloaded to be put into a draft.
+const DRAFT_CAP: u64 = 4 * 1024 * 1024 * 1024;
 /// Most bytes of a job log read.
 const LOG_CAP: u64 = 4 * 1024 * 1024;
 /// The largest log of a failed job that is downloaded to keep its end, and how much is kept.
@@ -1050,6 +1052,99 @@ impl ReleaseProvider for GitHubRelease {
             Some(e) if asked.is_empty() => Err(e),
             _ => Ok(asked),
         }
+    }
+
+    fn mapped_step(&self, job: &str) -> Option<String> {
+        self.train.step_of(job).map(String::from)
+    }
+
+    fn settled_with(
+        &self,
+        run: &RunRef,
+        passed: &[String],
+    ) -> Result<Option<RunEvidence>, ApiError> {
+        let mut seen = self.seen(&Run::parse(run)?)?;
+        let mut running = false;
+        let mut undone = false;
+        for s in &mut seen {
+            for j in &mut s.jobs {
+                if passed.contains(&j.name) {
+                    j.status = "completed".into();
+                    j.conclusion = Some("success".into());
+                    j.steps.clear();
+                }
+            }
+            if !s.wf.required {
+                continue;
+            }
+            running |= s.run.as_ref().is_none_or(|x| x.status != "completed");
+            undone |= s.jobs.iter().any(|j| match j.conclusion.as_deref() {
+                Some("success" | "neutral") => false,
+                // The draft job is skipped when a job it needs was lost; a destination job
+                // skipped for that has not uploaded.
+                Some("skipped") => self
+                    .train
+                    .step_of(&j.name)
+                    .is_some_and(|x| x.starts_with("destinations")),
+                _ => true,
+            });
+        }
+        let mut e = self.evidence_of(&seen);
+        e.run = if running {
+            RunEnd::Running
+        } else if undone {
+            RunEnd::Failed
+        } else {
+            RunEnd::Succeeded
+        };
+        Ok(Some(e))
+    }
+
+    fn artifact_archives(
+        &self,
+        run: &RunRef,
+        dir: &std::path::Path,
+    ) -> Result<Vec<PathBuf>, ApiError> {
+        let r = Run::parse(run)?;
+        let mut out = vec![];
+        for s in self.seen(&r)? {
+            let Some(x) = s.run else { continue };
+            for a in self.gh.run_artifacts(x.id)? {
+                if a.expired {
+                    return Err(invalid(format!("the artifact {} has expired", a.name)));
+                }
+                let zip = dir.join(format!("{}.zip", a.id));
+                if !self.gh.artifact_capped(a.id, &zip, DRAFT_CAP)? {
+                    return Err(invalid(format!("the artifact {} is too large", a.name)));
+                }
+                out.push(zip);
+            }
+        }
+        Ok(out)
+    }
+
+    fn upload_asset(&self, tag: &str, name: &str, file: &std::path::Path) -> Result<(), ApiError> {
+        let rels = self.releases_of(tag)?;
+        if rels.iter().any(|r| r["draft"].as_bool() != Some(true)) {
+            return Err(invalid(format!(
+                "the release of {tag} is not a draft: nothing is uploaded to it"
+            )));
+        }
+        let Some(rel) = rels.first() else {
+            return Err(ApiError::new(
+                ErrorKind::NotFound,
+                format!("{tag} has no draft"),
+            ));
+        };
+        for a in rel["assets"].as_array().into_iter().flatten() {
+            if a["name"].as_str() == Some(name) {
+                if let Some(id) = a["id"].as_u64() {
+                    self.gh.delete_release_asset(id)?;
+                }
+            }
+        }
+        let url = rel["upload_url"].as_str().unwrap_or_default();
+        self.gh.upload_release_asset(url, name, file)
     }
 
     fn cancel(&self, run: &RunRef) -> Result<bool, ApiError> {

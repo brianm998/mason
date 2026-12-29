@@ -258,6 +258,7 @@ fn build_runner(
             poll: Duration::from_millis(5),
             wait,
             hook,
+            local: None,
         },
         log,
     )

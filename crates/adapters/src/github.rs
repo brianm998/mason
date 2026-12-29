@@ -3259,6 +3259,57 @@ impl GitHub {
         .map(|_| ())
     }
 
+    /// Delete a release asset by id. The caller has checked its release is a draft.
+    pub fn delete_release_asset(&self, id: u64) -> Result<(), ApiError> {
+        self.send(Request::get(&self.url(&format!("/releases/assets/{id}"))).method("DELETE"))
+            .map(|_| ())
+    }
+
+    /// Upload `file` as the asset `name` to a release's `upload_url`. The token goes only to
+    /// GitHub's upload host, or to the API address itself.
+    pub fn upload_release_asset(
+        &self,
+        upload_url: &str,
+        name: &str,
+        file: &Path,
+    ) -> Result<(), ApiError> {
+        let base = upload_url.split('{').next().unwrap_or_default();
+        if !base.starts_with("https://uploads.github.com/")
+            && !base.starts_with(&format!("{}/", self.api))
+        {
+            return Err(ApiError::new(
+                ErrorKind::Invalid,
+                "the release names an upload address MASON does not send its token to",
+            ));
+        }
+        let name: String = name
+            .bytes()
+            .map(|b| {
+                if b.is_ascii_alphanumeric() || b"-_.".contains(&b) {
+                    (b as char).to_string()
+                } else {
+                    format!("%{b:02X}")
+                }
+            })
+            .collect();
+        let token = self.token.read()?;
+        let r = Request::get(&format!("{base}?name={name}"))
+            .method("POST")
+            .with("Authorization", &format!("Bearer {token}"))
+            .with("Accept", "application/vnd.github+json")
+            .with("Content-Type", "application/octet-stream")
+            .with("X-GitHub-Api-Version", "2022-11-28")
+            .with("User-Agent", "mason");
+        let resp = self
+            .http
+            .upload(&r, file)
+            .map_err(|e| ApiError::new(ErrorKind::Unavailable, e.to_string()))?;
+        match classify(resp.status, &resp.headers, &resp.body) {
+            None => Ok(()),
+            Some(e) => Err(e),
+        }
+    }
+
     /// A release asset's bytes to `dest`, at most `max`. `false`: it is larger.
     pub fn download_release_asset(&self, id: u64, dest: &Path, max: u64) -> Result<bool, ApiError> {
         self.capped_as(

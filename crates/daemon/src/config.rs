@@ -3388,6 +3388,9 @@ pub enum ReleaseCfg {
         repo: String,
         token: String,
         train: mason_adapters::github_release::Train,
+        /// `[release.local]`: how a job GitHub dropped is built on this Mac (task 4335). Only
+        /// the machine's registration file has it: it names commands run with signing keys.
+        local: Option<crate::releases::local_job::LocalCfg>,
     },
 }
 
@@ -3715,6 +3718,73 @@ fn parse_train(
     Ok(train)
 }
 
+/// `[release.local]` (task 4335): `env_file`, and per job of `[release.steps]` a `command`,
+/// the `files` it makes, a `time_limit` (default 60m) and `uploads = true` when its command
+/// uploads to a store.
+fn parse_local_release(
+    id: &str,
+    t: &dyn toml_edit::TableLike,
+    steps: &[(String, String)],
+) -> Result<Option<crate::releases::local_job::LocalCfg>, String> {
+    use crate::releases::local_job::{LocalCfg, Recipe};
+    let Some(local) = t.get("local") else {
+        return Ok(None);
+    };
+    let bad = |m: String| format!("{id}: `[release.local]` {m}");
+    let local = local
+        .as_table_like()
+        .ok_or_else(|| bad("is a table".into()))?;
+    let env_file = local
+        .get("env_file")
+        .and_then(|v| v.as_str())
+        .map(std::path::PathBuf::from)
+        .filter(|p| p.is_absolute())
+        .ok_or_else(|| bad("needs `env_file`, an absolute path".into()))?;
+    let mut jobs = std::collections::BTreeMap::new();
+    let table = local.get("jobs").and_then(|v| v.as_table_like());
+    for (name, v) in table.map(|t| t.iter()).into_iter().flatten() {
+        let at = |m: &str| bad(format!("job {name:?} {m}"));
+        if !steps.iter().any(|(k, _)| k == name) {
+            return Err(at("is not a name `[release.steps]` maps"));
+        }
+        let j = v.as_table_like().ok_or_else(|| at("is a table"))?;
+        let command = j
+            .get("command")
+            .and_then(|v| v.as_str())
+            .filter(|c| !c.trim().is_empty())
+            .ok_or_else(|| at("needs a `command`"))?
+            .to_string();
+        let files = match j.get("files") {
+            None => vec![],
+            Some(v) => v
+                .as_array()
+                .and_then(|a| a.iter().map(|x| x.as_str().map(String::from)).collect())
+                .ok_or_else(|| at("`files` is a list of paths"))?,
+        };
+        let time_limit = match j.get("time_limit") {
+            None => std::time::Duration::from_secs(3600),
+            Some(v) => v
+                .as_str()
+                .and_then(mason_definition::model::parse_duration)
+                .filter(|d| !d.is_zero())
+                .ok_or_else(|| at("`time_limit` is a duration such as \"45m\""))?,
+        };
+        jobs.insert(
+            name.to_string(),
+            Recipe {
+                command,
+                files,
+                time_limit,
+                uploads: j.get("uploads").and_then(|v| v.as_bool()) == Some(true),
+            },
+        );
+    }
+    if jobs.is_empty() {
+        return Err(bad("names no job".into()));
+    }
+    Ok(Some(LocalCfg { env_file, jobs }))
+}
+
 fn parse_services(id: &str, doc: &DocumentMut) -> Result<ServicesCfg, String> {
     let table = |k: &str| doc.get(k).and_then(|v| v.as_table_like());
     let get =
@@ -3764,12 +3834,16 @@ fn parse_services(id: &str, doc: &DocumentMut) -> Result<ServicesCfg, String> {
             o if plugin_name(o).is_some() => ReleaseCfg::Plugin {
                 name: plugin_name(o).unwrap_or_default().to_string(),
             },
-            "github-actions" => ReleaseCfg::GithubActions {
-                api: api(t),
-                repo: need(t, "release", "repo")?,
-                token: token(t, "release")?,
-                train: parse_train(id, t)?,
-            },
+            "github-actions" => {
+                let train = parse_train(id, t)?;
+                ReleaseCfg::GithubActions {
+                    api: api(t),
+                    repo: need(t, "release", "repo")?,
+                    token: token(t, "release")?,
+                    local: parse_local_release(id, t, &train.steps)?,
+                    train,
+                }
+            }
             o => {
                 return Err(format!(
                     "{id}: `[release] kind` is `script`, `plugin:<name>` or `github-actions`, not {o:?}"

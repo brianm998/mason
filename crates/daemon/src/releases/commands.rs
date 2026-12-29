@@ -15,9 +15,10 @@
 
 use super::ci_read::{self, CiReading, Which};
 use super::githost::{GitHost, Judge};
+use super::local_job::{BrokerRoom, LocalBuilds, Slot};
 use super::runner::{retry_trigger, Asked, Drive, Job, Ledger, LockGuard, Locks, RunError, Runner};
 use super::version::{config_in, Repo};
-use crate::config::ProjectCfg;
+use crate::config::{ProjectCfg, ReleaseCfg};
 use crate::Daemon;
 use mason_adapter_api::release_provider::{DeleteBy, ReleaseProvider, ReleaseRef};
 use mason_adapter_api::service::{CommitRun, ErrorKind};
@@ -81,6 +82,8 @@ pub(crate) type LandedLook = (String, u64, Option<u64>);
 #[derive(Default)]
 pub struct Service {
     pub locks: Arc<Locks>,
+    /// One release job is built on this Mac at a time (task 4335).
+    pub local_slot: Arc<Slot>,
     /// What the nightly scheduler last read of each base's CI (task 4296).
     pub(crate) night_ci: crate::release_night::commit::Looks,
     /// The builds the watchdog flags as lost or slow (task 3759).
@@ -356,6 +359,7 @@ fn ctx(d: &Arc<Daemon>, pid: ProjectId, train: Option<&str>) -> Result<Ctx, Refu
         }
     };
     let kit = lock(&d.release_cmds.kit).clone();
+    let local = kit.is_none().then(|| local_builds(d, p)).flatten();
     let pause = kit.as_ref().map_or(Duration::from_secs(60), |k| k.poll);
     let (provider, judge, poll): (Arc<dyn ReleaseProvider>, Arc<dyn Judge>, Duration) = match kit {
         Some(k) => (k.provider, k.judge, k.poll),
@@ -386,8 +390,30 @@ fn ctx(d: &Arc<Daemon>, pid: ProjectId, train: Option<&str>) -> Result<Ctx, Refu
             poll,
             wait: Duration::from_secs(6 * 3600),
             hook: Arc::new(|_| {}),
+            local,
         },
     })
+}
+
+/// The recipes of the project's registration file, ready to run (task 4335).
+fn local_builds(d: &Arc<Daemon>, p: &ProjectCfg) -> Option<Arc<LocalBuilds>> {
+    let Some(ReleaseCfg::GithubActions { local, .. }) = &p.services.release else {
+        return None;
+    };
+    Some(Arc::new(LocalBuilds {
+        cfg: local.clone()?,
+        releases: d.cfg.data_dir.join("releases"),
+        project: p.id.clone(),
+        source: p
+            .remote
+            .clone()
+            .unwrap_or_else(|| p.path.display().to_string()),
+        remote: p.remote.clone(),
+        security: "/usr/bin/security".into(),
+        xcodebuild: "/usr/bin/xcodebuild".into(),
+        room: Arc::new(BrokerRoom(d.broker.clone())),
+        slot: d.release_cmds.local_slot.clone(),
+    }))
 }
 
 /// The same CI judge used at the release gate, including an injected test judge.

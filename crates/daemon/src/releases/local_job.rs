@@ -1,0 +1,711 @@
+// SPDX-License-Identifier: GPL-3.0-or-later
+
+//! A release job built on this Mac (task 4335, decision 4214), after GitHub lost it for want of
+//! a runner. This file is release trust: it reads the signing credentials and starts the
+//! owner's command with them.
+//!
+//! The recipe is in the machine's registration file only (`[release.local]`), never in a
+//! repository. The command runs in a dedicated clone at the tag's sha. The values of
+//! `env_file` go into that process's environment and nowhere else: the log is redacted of them,
+//! and no event, record or reason carries the command's output.
+//!
+//! The release scripts change the user's keychain search list and put it back when they exit,
+//! so one local job runs at a time, the list is saved before it starts and restored after it,
+//! however it ends. What is running is kept in `<releases>/local-running.json`, so a daemon
+//! that restarted can stop an orphan and put the list back.
+
+use mason_adapter_api::release_script::{parse_marker, MarkerState};
+use mason_platform::process::{self, Signal};
+use serde_json::{json, Value};
+use std::collections::BTreeMap;
+use std::fs;
+use std::io::{BufRead, Write};
+use std::path::{Path, PathBuf};
+use std::process::{Command, Stdio};
+use std::sync::{Arc, Mutex};
+use std::time::{Duration, Instant};
+
+/// How long a job waits for this Mac to have room before GitHub is asked again.
+pub const ROOM_WAIT: Duration = Duration::from_secs(30 * 60);
+/// How often a running command is looked at.
+const LOOK: Duration = Duration::from_millis(50);
+/// A value shorter than this is not a secret worth mangling the log over.
+const SHORTEST_SECRET: usize = 3;
+/// The shortest line of a multi-line value that is redacted on its own.
+const SHORTEST_LINE: usize = 8;
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct Recipe {
+    pub command: String,
+    /// Paths in the clone that the command makes; `{version}` and `{build}` are filled in.
+    pub files: Vec<String>,
+    pub time_limit: Duration,
+    /// The command uploads to a store, though its job's name is not mapped to a destination.
+    pub uploads: bool,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct LocalCfg {
+    /// `KEY=VALUE` lines: owned by the user, readable by nobody else.
+    pub env_file: PathBuf,
+    /// Keyed by the job's name, as `[release.steps]` has it.
+    pub jobs: BTreeMap<String, Recipe>,
+}
+
+#[cfg(unix)]
+fn private_to_user(path: &Path) -> Result<(), String> {
+    use std::os::unix::fs::MetadataExt;
+    let at = path.display();
+    let md = fs::metadata(path).map_err(|e| format!("cannot read {at}: {e}"))?;
+    if !md.is_file() {
+        return Err(format!("{at} is not a file"));
+    }
+    if md.uid() != nix::unistd::geteuid().as_raw() {
+        return Err(format!("{at} is not owned by this user"));
+    }
+    if md.mode() & 0o077 != 0 {
+        return Err(format!(
+            "{at} is readable or writable by others (mode {:o}): chmod 600 it",
+            md.mode() & 0o777
+        ));
+    }
+    Ok(())
+}
+
+#[cfg(not(unix))]
+fn private_to_user(path: &Path) -> Result<(), String> {
+    Err(format!(
+        "{}: the credentials file is only used on Unix",
+        path.display()
+    ))
+}
+
+/// The variables of the credentials file, or why it is refused. `KEY=VALUE`, an optional
+/// `export `, `#` comments; a quoted value may span lines. No error names a value.
+pub fn env_file_values(path: &Path) -> Result<Vec<(String, String)>, String> {
+    private_to_user(path)?;
+    let at = path.display();
+    let text = fs::read_to_string(path).map_err(|e| format!("cannot read {at}: {e}"))?;
+    let mut out = vec![];
+    let mut lines = text.lines().enumerate();
+    while let Some((n, line)) = lines.next() {
+        let line = line.trim_start();
+        if line.is_empty() || line.starts_with('#') {
+            continue;
+        }
+        let line = line.strip_prefix("export ").unwrap_or(line);
+        let bad = |why: &str| format!("{at} line {}: {why}", n + 1);
+        let (key, value) = line.split_once('=').ok_or_else(|| bad("not KEY=VALUE"))?;
+        let key = key.trim();
+        let name = !key.is_empty()
+            && !key.starts_with(|c: char| c.is_ascii_digit())
+            && key.chars().all(|c| c.is_ascii_alphanumeric() || c == '_');
+        if !name {
+            return Err(bad("not a variable name"));
+        }
+        let quote = value.chars().next().filter(|c| matches!(c, '"' | '\''));
+        let value = match quote {
+            None => value.trim_end().to_string(),
+            Some(q) => {
+                let mut v = value[1..].to_string();
+                loop {
+                    if let Some(body) = v.trim_end().strip_suffix(q) {
+                        break body.to_string();
+                    }
+                    let (_, more) = lines.next().ok_or_else(|| bad("the quote is not closed"))?;
+                    v.push('\n');
+                    v.push_str(more);
+                }
+            }
+        };
+        out.push((key.to_string(), value));
+    }
+    Ok(out)
+}
+
+/// What is replaced in the log, longest first.
+fn secrets_of(env: &[(String, String)]) -> Vec<String> {
+    let mut out = vec![];
+    for (_, v) in env {
+        if v.len() >= SHORTEST_SECRET {
+            out.push(v.clone());
+        }
+        if v.contains('\n') {
+            let lines = v.lines().map(str::trim);
+            out.extend(
+                lines
+                    .filter(|l| l.len() >= SHORTEST_LINE)
+                    .map(String::from),
+            );
+        }
+    }
+    out.sort_by_key(|v| std::cmp::Reverse(v.len()));
+    out
+}
+
+fn redact(line: &str, secrets: &[String]) -> String {
+    let mut line = line.to_string();
+    for s in secrets {
+        if line.contains(s) {
+            line = line.replace(s, "[redacted]");
+        }
+    }
+    mason_core::redact::secrets(&line).0
+}
+
+// ---- room and the one slot -----------------------------------------------------------------
+
+/// A request for room on this Mac; dropping it gives the room back.
+pub trait Ticket {
+    fn granted(&mut self) -> bool;
+}
+
+/// Where room on this Mac is asked for.
+pub trait Room: Send + Sync {
+    fn request(&self, label: &str) -> Box<dyn Ticket>;
+}
+
+/// A `compile` lease of the daemon's broker.
+pub struct BrokerRoom(pub Arc<crate::sched::Broker>);
+
+struct BrokerTicket {
+    broker: Arc<crate::sched::Broker>,
+    id: u64,
+}
+
+impl Ticket for BrokerTicket {
+    fn granted(&mut self) -> bool {
+        matches!(
+            self.broker.lease_poll(self.id),
+            crate::sched::LeaseState::Granted { .. }
+        )
+    }
+}
+
+impl Drop for BrokerTicket {
+    fn drop(&mut self) {
+        self.broker.lease_close(self.id);
+    }
+}
+
+impl Room for BrokerRoom {
+    fn request(&self, label: &str) -> Box<dyn Ticket> {
+        let uses = BTreeMap::from([("compile".to_string(), 1u32)]);
+        let id = self.0.lease_open_as(
+            label,
+            &uses,
+            Some(crate::sched::Standing {
+                steps_remaining: 1,
+                priority: 1,
+                started_at: crate::daemon::now_ms(),
+                ..Default::default()
+            }),
+        );
+        // The daemon holds it: a lease with no process is taken back.
+        self.0.lease_set_pid(id, std::process::id());
+        Box::new(BrokerTicket {
+            broker: self.0.clone(),
+            id,
+        })
+    }
+}
+
+/// One local release job at a time on the machine.
+#[derive(Default)]
+pub struct Slot(Mutex<bool>);
+
+struct Held(Arc<Slot>);
+
+impl Slot {
+    fn try_take(self: &Arc<Self>) -> Option<Held> {
+        let mut taken = self.0.lock().unwrap_or_else(|e| e.into_inner());
+        if *taken {
+            return None;
+        }
+        *taken = true;
+        Some(Held(self.clone()))
+    }
+}
+
+impl Drop for Held {
+    fn drop(&mut self) {
+        *(self.0).0.lock().unwrap_or_else(|e| e.into_inner()) = false;
+    }
+}
+
+// ---- the job -------------------------------------------------------------------------------
+
+/// One job to build.
+pub struct JobRun<'a> {
+    pub job: &'a str,
+    pub tag: &'a str,
+    pub sha: &'a str,
+    pub version: &'a str,
+    pub build: u64,
+    /// Its command uploads to a store: once started it is never run again by itself.
+    pub destination: bool,
+}
+
+/// How a local job ended.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum Built {
+    Passed {
+        xcode: String,
+    },
+    /// Nothing was uploaded: GitHub may be asked again.
+    NotBuilt(String),
+    /// An upload may have happened.
+    Unconfirmed(String),
+    Cancelled,
+}
+
+/// What the runner asks of the clock and the owner while a job is built.
+pub struct Watch<'a> {
+    pub cancelled: &'a dyn Fn() -> bool,
+    pub now_ms: &'a dyn Fn() -> u64,
+    /// One pause while waiting for room.
+    pub rest: &'a dyn Fn(),
+    /// Called once, right before the command starts: the record of it must be kept first.
+    pub starting: &'a dyn Fn() -> Result<(), String>,
+}
+
+/// The local builds of one project.
+pub struct LocalBuilds {
+    pub cfg: LocalCfg,
+    /// `<data>/releases`.
+    pub releases: PathBuf,
+    pub project: String,
+    /// Where the clone comes from: the project's remote, else its path.
+    pub source: String,
+    pub remote: Option<String>,
+    /// `security`, for the keychain search list.
+    pub security: PathBuf,
+    pub xcodebuild: PathBuf,
+    pub room: Arc<dyn Room>,
+    pub slot: Arc<Slot>,
+}
+
+/// A file name for a job's name or a tag.
+fn slug(s: &str) -> String {
+    let safe: String = s
+        .chars()
+        .map(|c| {
+            if c.is_ascii_alphanumeric() || "._-+".contains(c) {
+                c
+            } else {
+                '_'
+            }
+        })
+        .collect();
+    let sum = s
+        .bytes()
+        .fold(0u32, |a, b| a.wrapping_mul(31).wrapping_add(b.into()));
+    format!("{}-{sum:08x}", safe.trim_start_matches('.'))
+}
+
+fn git(args: &[&str], cwd: &Path) -> Result<(), String> {
+    let o = Command::new("git")
+        .args(args)
+        .current_dir(cwd)
+        .stdin(Stdio::null())
+        .output()
+        .map_err(|e| format!("git: {e}"))?;
+    if o.status.success() {
+        Ok(())
+    } else {
+        Err(format!(
+            "git {}: {}",
+            args.first().copied().unwrap_or_default(),
+            String::from_utf8_lossy(&o.stderr).trim()
+        ))
+    }
+}
+
+impl LocalBuilds {
+    pub fn recipe(&self, job: &str) -> Option<&Recipe> {
+        self.cfg.jobs.get(job)
+    }
+
+    fn dir(&self, tag: &str) -> PathBuf {
+        self.releases
+            .join(&self.project)
+            .join("local")
+            .join(slug(tag))
+    }
+
+    /// Where the files the jobs of `tag` made are kept.
+    pub fn files_dir(&self, tag: &str) -> PathBuf {
+        self.dir(tag).join("files")
+    }
+
+    /// The redacted log of a job.
+    pub fn log_path(&self, tag: &str, job: &str) -> PathBuf {
+        self.dir(tag).join(format!("{}.log", slug(job)))
+    }
+
+    fn upload_mark(&self, tag: &str, job: &str) -> PathBuf {
+        self.dir(tag).join(format!("{}.uploading", slug(job)))
+    }
+
+    /// The job's command said it began an upload.
+    pub fn upload_begun(&self, tag: &str, job: &str) -> bool {
+        self.upload_mark(tag, job).exists()
+    }
+
+    fn running_file(&self) -> PathBuf {
+        self.releases.join("local-running.json")
+    }
+
+    fn keychains(&self) -> Result<Vec<String>, String> {
+        let o = Command::new(&self.security)
+            .args(["list-keychains", "-d", "user"])
+            .stdin(Stdio::null())
+            .output()
+            .map_err(|e| format!("cannot list the keychains: {e}"))?;
+        if !o.status.success() {
+            return Err("cannot list the keychains".into());
+        }
+        Ok(String::from_utf8_lossy(&o.stdout)
+            .lines()
+            .map(|l| l.trim().trim_matches('"').to_string())
+            .filter(|l| !l.is_empty())
+            .collect())
+    }
+
+    fn restore_keychains(&self, saved: &[String]) -> Result<(), String> {
+        if saved.is_empty() || self.keychains().is_ok_and(|now| now == saved) {
+            return Ok(());
+        }
+        let done = Command::new(&self.security)
+            .args(["list-keychains", "-d", "user", "-s"])
+            .args(saved)
+            .stdin(Stdio::null())
+            .status()
+            .map_err(|e| format!("cannot restore the keychain list: {e}"))?;
+        if done.success() {
+            Ok(())
+        } else {
+            Err("the keychain list was not restored".into())
+        }
+    }
+
+    /// Stop whatever an earlier daemon left running and put the keychain list back. Only for
+    /// the holder of the slot, or for the build that was running it.
+    fn clear_orphan(&self) -> Result<(), String> {
+        let file = self.running_file();
+        let Ok(text) = fs::read_to_string(&file) else {
+            return Ok(());
+        };
+        let v: Value = serde_json::from_str(&text).unwrap_or(Value::Null);
+        if let (Some(pid), Some(started)) = (v["pid"].as_u64(), v["started"].as_str()) {
+            let pid = pid as u32;
+            // Only the same process: its pid may be another's by now.
+            if process::start_time(pid).as_deref() == Some(started) {
+                let _ = process::signal_group(pid, Signal::Kill);
+                process::wait_until(Duration::from_secs(10), || !process::is_alive(pid));
+            }
+        }
+        let saved: Vec<String> = v["keychains"]
+            .as_array()
+            .into_iter()
+            .flatten()
+            .filter_map(|x| x.as_str().map(String::from))
+            .collect();
+        self.restore_keychains(&saved)?;
+        let _ = fs::remove_file(file);
+        Ok(())
+    }
+
+    /// After a restart, for a job whose end nobody saw: clean up after it, unless another job
+    /// of this daemon holds the machine (it has cleaned up already).
+    pub fn recover(&self) {
+        let Some(_held) = self.slot.try_take() else {
+            return;
+        };
+        if let Err(e) = self.clear_orphan() {
+            tracing::warn!("local release job: {e}");
+        }
+    }
+
+    fn write_running(&self, v: &Value) -> Result<(), String> {
+        let file = self.running_file();
+        let tmp = file.with_extension("tmp");
+        fs::write(&tmp, v.to_string())
+            .and_then(|()| fs::rename(&tmp, &file))
+            .map_err(|e| format!("cannot write {}: {e}", file.display()))
+    }
+
+    fn clone_at(&self, sha: &str) -> Result<PathBuf, String> {
+        let root = self.releases.join(&self.project).join("local");
+        let dir = root.join("clone");
+        if !dir.join(".git").exists() {
+            fs::create_dir_all(&root).map_err(|e| format!("cannot make the clone's folder: {e}"))?;
+            git(&["clone", "--quiet", &self.source, "clone"], &root)?;
+        }
+        if let Some(r) = &self.remote {
+            git(&["remote", "set-url", "origin", r], &dir)?;
+        }
+        // Offline is fine when the sha is already here; the checkout says if it is not.
+        let _ = git(&["fetch", "--quiet", "--tags", "--force", "origin"], &dir);
+        let _ = git(&["clean", "-fdxq"], &dir);
+        git(&["checkout", "--quiet", "--force", "--detach", sha], &dir)?;
+        let _ = git(&["clean", "-fdxq"], &dir);
+        Ok(dir)
+    }
+
+    fn xcode_version(&self) -> String {
+        Command::new(&self.xcodebuild)
+            .arg("-version")
+            .stdin(Stdio::null())
+            .output()
+            .ok()
+            .filter(|o| o.status.success())
+            .and_then(|o| {
+                let text = String::from_utf8_lossy(&o.stdout).into_owned();
+                text.lines().next().map(|l| l.trim().to_string())
+            })
+            .unwrap_or_else(|| "Xcode, version not read".into())
+    }
+
+    /// Wait for the slot and for room, at most [`ROOM_WAIT`]. `Ok(None)`: the owner cancelled.
+    fn wait_for_room(
+        &self,
+        label: &str,
+        w: &Watch,
+    ) -> Result<Option<(Box<dyn Ticket>, impl Drop)>, String> {
+        let since = (w.now_ms)();
+        let mut held = None;
+        let mut ticket: Option<Box<dyn Ticket>> = None;
+        loop {
+            if (w.cancelled)() {
+                return Ok(None);
+            }
+            if held.is_none() {
+                held = self.slot.try_take();
+            }
+            if held.is_some() {
+                let t = ticket.get_or_insert_with(|| self.room.request(label));
+                if t.granted() {
+                    return Ok(ticket.zip(held));
+                }
+            }
+            if (w.now_ms)().saturating_sub(since) >= ROOM_WAIT.as_millis() as u64 {
+                return Err("this Mac had no room for it in 30 min".into());
+            }
+            (w.rest)();
+        }
+    }
+
+    /// Build the job. Blocks until its command ends, is cancelled or is out of time.
+    pub fn build(&self, run: &JobRun, w: &Watch) -> Built {
+        let Some(recipe) = self.recipe(run.job) else {
+            return Built::NotBuilt("it has no recipe".into());
+        };
+        let env = match env_file_values(&self.cfg.env_file) {
+            Ok(env) => env,
+            Err(e) => return Built::NotBuilt(e),
+        };
+        let label = format!("release {} {} {}", self.project, run.tag, run.job);
+        let _room = match self.wait_for_room(&label, w) {
+            Ok(Some(room)) => room,
+            Ok(None) => return Built::Cancelled,
+            Err(why) => return Built::NotBuilt(why),
+        };
+        if let Err(e) = self.clear_orphan() {
+            return Built::NotBuilt(e);
+        }
+        let ready = self
+            .clone_at(run.sha)
+            .and_then(|clone| Ok((clone, self.keychains()?)))
+            .and_then(|x| {
+                fs::create_dir_all(self.files_dir(run.tag))
+                    .map(|()| x)
+                    .map_err(|e| format!("cannot make the files folder: {e}"))
+            });
+        let (clone, keychains) = match ready {
+            Ok(x) => x,
+            Err(e) => return Built::NotBuilt(e),
+        };
+        let out = self.run_command(run, recipe, &env, &clone, &keychains, w);
+        if let Err(e) = self.restore_keychains(&keychains) {
+            tracing::error!("local release job: {e}");
+        } else {
+            let _ = fs::remove_file(self.running_file());
+        }
+        let out = match out {
+            Built::Passed { .. } => match self.keep_files(run, recipe, &clone) {
+                Ok(()) => out,
+                Err(why) => self.failed(run, why),
+            },
+            other => other,
+        };
+        // Whatever the command wrote from the credentials goes with it.
+        let _ = git(&["clean", "-fdxq"], &clone);
+        out
+    }
+
+    /// The job did not pass: what that means depends on whether it may have uploaded.
+    fn failed(&self, run: &JobRun, why: String) -> Built {
+        if run.destination || self.upload_begun(run.tag, run.job) {
+            Built::Unconfirmed(why)
+        } else {
+            Built::NotBuilt(why)
+        }
+    }
+
+    fn keep_files(&self, run: &JobRun, recipe: &Recipe, clone: &Path) -> Result<(), String> {
+        for f in &recipe.files {
+            let f = f
+                .replace("{version}", run.version)
+                .replace("{build}", &run.build.to_string());
+            let rel = Path::new(&f);
+            let inside = rel
+                .components()
+                .all(|c| matches!(c, std::path::Component::Normal(_)));
+            let from = clone.join(rel);
+            let (Some(name), true) = (rel.file_name(), inside) else {
+                return Err(format!("`files` entry {f} is not a path inside the clone"));
+            };
+            // A link could name any file of the user's.
+            if !fs::symlink_metadata(&from).is_ok_and(|m| m.is_file()) {
+                return Err(format!("the command did not make {f}"));
+            }
+            fs::copy(&from, self.files_dir(run.tag).join(name))
+                .map_err(|e| format!("cannot keep {f}: {e}"))?;
+        }
+        Ok(())
+    }
+
+    fn run_command(
+        &self,
+        run: &JobRun,
+        recipe: &Recipe,
+        env: &[(String, String)],
+        clone: &Path,
+        keychains: &[String],
+        w: &Watch,
+    ) -> Built {
+        let not = Built::NotBuilt;
+        let log = self.log_path(run.tag, run.job);
+        let _ = fs::remove_file(&log);
+        let _ = fs::remove_file(self.upload_mark(run.tag, run.job));
+        let mut c = match mason_platform::shell::shell_command(&recipe.command) {
+            Ok(c) => c,
+            Err(e) => return not(e),
+        };
+        c.current_dir(clone)
+            .envs(env.iter().map(|(k, v)| (k, v)))
+            .env("VERSION", run.version)
+            .env("BUILD_NUMBER", run.build.to_string())
+            .stdin(Stdio::null())
+            .stdout(Stdio::piped())
+            .stderr(Stdio::piped());
+        // The list is on disk before the command can change it.
+        if let Err(e) = self.write_running(&json!({"keychains": keychains})) {
+            return not(e);
+        }
+        if let Err(e) = (w.starting)() {
+            return not(e);
+        }
+        let mut child = match process::spawn_group(&mut c) {
+            Ok(ch) => ch,
+            Err(e) => return not(format!("cannot start the command: {e}")),
+        };
+        let pid = child.id();
+        let running = json!({
+            "keychains": keychains, "pid": pid, "started": process::start_time(pid),
+        });
+        if let Err(e) = self.write_running(&running) {
+            let _ = process::signal_group(pid, Signal::Kill);
+            let _ = child.wait();
+            return self.failed(run, e);
+        }
+        let secrets = Arc::new(secrets_of(env));
+        let lock = Arc::new(Mutex::new(()));
+        let (done, drained) = std::sync::mpsc::channel::<()>();
+        let pipes = [
+            child
+                .stdout
+                .take()
+                .map(|o| Box::new(o) as Box<dyn std::io::Read + Send>),
+            child.stderr.take().map(|e| Box::new(e) as _),
+        ];
+        let mut readers = 0;
+        for pipe in pipes.into_iter().flatten() {
+            readers += 1;
+            let (log, mark) = (log.clone(), self.upload_mark(run.tag, run.job));
+            let (secrets, lock, done) = (secrets.clone(), lock.clone(), done.clone());
+            std::thread::spawn(move || {
+                pump(pipe, &log, &mark, &secrets, &lock);
+                let _ = done.send(());
+            });
+        }
+        let deadline = Instant::now() + recipe.time_limit;
+        let ended = loop {
+            match child.try_wait() {
+                Ok(Some(status)) => break Ok(status),
+                Ok(None) => {}
+                Err(e) => break Err(self.failed(run, format!("cannot watch the command: {e}"))),
+            }
+            if (w.cancelled)() {
+                break Err(Built::Cancelled);
+            }
+            if Instant::now() >= deadline {
+                let why = format!(
+                    "it was killed at its time limit of {} s",
+                    recipe.time_limit.as_secs()
+                );
+                break Err(self.failed(run, why));
+            }
+            std::thread::sleep(LOOK);
+        };
+        // Stragglers go too.
+        let _ = process::signal_group(pid, Signal::Kill);
+        let _ = child.wait();
+        for _ in 0..readers {
+            let _ = drained.recv_timeout(Duration::from_secs(10));
+        }
+        match ended {
+            Ok(s) if s.success() => Built::Passed {
+                xcode: self.xcode_version(),
+            },
+            Ok(s) => self.failed(
+                run,
+                s.code().map_or_else(
+                    || "the command was killed".into(),
+                    |c| format!("the command exited with {c}"),
+                ),
+            ),
+            // A cancel after an upload began leaves it in doubt.
+            Err(Built::Cancelled) if self.upload_begun(run.tag, run.job) || run.destination => {
+                Built::Unconfirmed("the owner cancelled it while it was uploading".into())
+            }
+            Err(end) => end,
+        }
+    }
+}
+
+/// Copy a pipe into the log, redacted. An upload's start marker is kept as a file.
+fn pump(
+    pipe: Box<dyn std::io::Read + Send>,
+    log: &Path,
+    mark: &Path,
+    secrets: &[String],
+    lock: &Mutex<()>,
+) {
+    let mut pipe = std::io::BufReader::new(pipe);
+    let mut buf = vec![];
+    while matches!(pipe.read_until(b'\n', &mut buf), Ok(n) if n > 0) {
+        let line = String::from_utf8_lossy(&buf).trim_end().to_string();
+        buf.clear();
+        let _g = lock.lock().unwrap_or_else(|e| e.into_inner());
+        let uploading = parse_marker(&line)
+            .is_some_and(|m| m.name.starts_with("destinations") && m.state != MarkerState::Skip);
+        if uploading {
+            let _ = fs::write(mark, "");
+        }
+        if let Ok(mut f) = fs::OpenOptions::new().create(true).append(true).open(log) {
+            let _ = writeln!(f, "{}", redact(&line, secrets));
+        }
+    }
+}

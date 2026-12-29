@@ -15,6 +15,7 @@
 //! the version; a pushed tag is never moved.
 
 use super::alerts::RETRY_MARK;
+use super::local_run::LocalEnd;
 use mason_adapter_api::release_provider::{
     classify, only_for_want_of_a_runner, runnerless_beside_a_failure, DeleteBy, DestinationState,
     FailedJob, Outcome, ReleaseProvider, ReleaseRef, RunEnd, RunEvidence, RunFailures, RunRef,
@@ -355,8 +356,8 @@ pub struct Begun {
 }
 
 /// Why a step stopped the run, and how the run ended because of it.
-struct Stop {
-    reason: String,
+pub(super) struct Stop {
+    pub(super) reason: String,
     ended: Ended,
 }
 
@@ -388,6 +389,8 @@ pub struct Runner {
     pub wait: Duration,
     /// Called at named points (`polling`, `step:<name>`); the tests and the exit script use it.
     pub hook: Arc<dyn Fn(&str) + Send + Sync>,
+    /// Builds a job GitHub dropped on this Mac (task 4335). `None`: the project has no recipe.
+    pub local: Option<Arc<super::local_job::LocalBuilds>>,
 }
 
 /// Polls of "no CI runs on it" (a sha just landed) before the wait gives up on runs appearing.
@@ -426,6 +429,9 @@ fn shipped(
             .flat_map(|x| &x.failed)
         {
             let name = format!("{JOB_STEP}{}", j.name);
+            if super::local_run::built_here(r, &name).is_some() {
+                continue;
+            }
             if !want.iter().any(|w| w.0 == name) {
                 let why = j.infra.clone().unwrap_or_else(|| "failed".into());
                 want.push((name, Some(why)));
@@ -532,6 +538,9 @@ pub fn waiting_for_runner(r: &BuildRecord) -> Option<&str> {
 
 /// The reason a step shows: its own, or, for the running `build` step, what it waits for.
 pub(super) fn step_reason(r: &BuildRecord, s: &ReleaseStep) -> String {
+    if let Some(here) = super::local_run::built_here(r, &s.name) {
+        return here;
+    }
     match waiting_for_runner(r) {
         Some(w) if s.name == "build" && s.state == ReleaseStepState::Started => w.to_string(),
         _ => s.reason.clone(),
@@ -559,7 +568,9 @@ enum AfterRed {
     /// The provider could not be asked: look again.
     Unread,
     /// Every failed job never got a runner: their names, and the runs with their attempts.
-    Runnerless(String, Vec<(String, u32)>),
+    Runnerless(Vec<String>, Vec<(String, u32)>),
+    /// Every job that failed was built here.
+    AllHere,
     /// Jobs no runner took beside a failure of the build's own.
     Beside(Vec<Dropped>),
 }
@@ -648,14 +659,14 @@ impl Runner {
         self.ledger.world().map_err(infra)
     }
 
-    fn record(&self, job: &Job, build: u64) -> Result<BuildRecord, RunError> {
+    pub(super) fn record(&self, job: &Job, build: u64) -> Result<BuildRecord, RunError> {
         self.world()?
             .release_of(job.project, &job.train.name, build)
             .cloned()
             .ok_or(RunError::NoSuchBuild(build))
     }
 
-    fn emit(&self, k: EventKind) -> Result<(), RunError> {
+    pub(super) fn emit(&self, k: EventKind) -> Result<(), RunError> {
         self.ledger.emit(k).map_err(infra)
     }
 
@@ -873,6 +884,12 @@ impl Runner {
         match decision {
             Retry::Refused(why) => Err(RunError::Refused(why)),
             Retry::NewBuild { version, .. } => Ok(Asked::NewBuild { version, why: None }),
+            Retry::RerunSameTag if self.local_uploaded(&r) => Ok(Asked::NewBuild {
+                version: r.version.clone(),
+                why: Some(format!(
+                    "build {build} uploaded from this Mac: a rerun on GitHub could upload it again"
+                )),
+            }),
             Retry::RerunSameTag => {
                 let run = run.expect("a rerun needs a run");
                 let who = match self.provider.name() {
@@ -956,7 +973,7 @@ impl Runner {
         })
     }
 
-    fn step_event(
+    pub(super) fn step_event(
         &self,
         r: &BuildRecord,
         step: &str,
@@ -986,7 +1003,7 @@ impl Runner {
         }
     }
 
-    fn done(&self, job: &Job, build: u64, step: &str) -> Result<(), RunError> {
+    pub(super) fn done(&self, job: &Job, build: u64, step: &str) -> Result<(), RunError> {
         let r = self.record(job, build)?;
         self.step_event(&r, step, |project, train, build, step| {
             EventKind::ReleaseStepDone {
@@ -1130,6 +1147,12 @@ impl Runner {
         if !matches!(step, "build" | "destinations" | "draft") {
             return Ended::FailedBeforeUpload;
         }
+        if super::local_run::in_doubt(r).is_some() {
+            return Ended::Unconfirmed;
+        }
+        if self.local_uploaded(r) {
+            return Ended::FailedAfterUpload;
+        }
         let Some(run) = run_of(r, "build") else {
             return Ended::Unconfirmed;
         };
@@ -1140,7 +1163,7 @@ impl Runner {
     }
 
     /// The owner asked to cancel: the flag, or the mark that outlives a restart.
-    fn owner_cancelled(&self, job: &Job, build: u64) -> Result<bool, RunError> {
+    pub(super) fn owner_cancelled(&self, job: &Job, build: u64) -> Result<bool, RunError> {
         let key = build_key(job.project, &job.train.name, build);
         Ok(self.locks.cancel_asked(&key) || cancel_on_record(&self.record(job, build)?))
     }
@@ -1247,7 +1270,7 @@ impl Runner {
         )
     }
 
-    fn note(&self, r: &BuildRecord, lines: &[String]) -> Result<(), Stop> {
+    pub(super) fn note(&self, r: &BuildRecord, lines: &[String]) -> Result<(), Stop> {
         for line in lines {
             self.emit(EventKind::ReleaseNotesDrafted {
                 project: r.project,
@@ -1397,7 +1420,7 @@ impl Runner {
     }
 
     /// The sha the tag is on: the bump commit, or the base when there is none.
-    fn tag_sha(r: &BuildRecord) -> String {
+    pub(super) fn tag_sha(r: &BuildRecord) -> String {
         run_of(r, "bump").map_or_else(|| r.base_sha.clone(), |x| x.run_id.clone())
     }
 
@@ -1450,12 +1473,19 @@ impl Runner {
         }
     }
 
-    fn after_red(&self, run: &RunRef) -> AfterRed {
-        let failures = match self.provider.failures(run) {
+    fn after_red(&self, run: &RunRef, here: &[String]) -> AfterRed {
+        let mut failures = match self.provider.failures(run) {
             Ok(Some(f)) => f,
             Ok(None) => return AfterRed::Stands,
             Err(_) => return AfterRed::Unread,
         };
+        // A job built here still reads as dropped on GitHub.
+        let mut was_here = false;
+        for x in &mut failures.runs {
+            let n = x.failed.len();
+            x.failed.retain(|j| !here.contains(&j.name));
+            was_here |= x.failed.len() < n;
+        }
         let failed: Vec<_> = failures
             .runs
             .iter()
@@ -1463,17 +1493,21 @@ impl Runner {
             .collect();
         let runnerless = |j: &&FailedJob| j.infra.as_deref() == Some(NEVER_GOT_A_RUNNER);
         if failed.is_empty() {
-            return AfterRed::Stands;
+            return if was_here {
+                AfterRed::AllHere
+            } else {
+                AfterRed::Stands
+            };
         }
         if failed.iter().all(|x| only_for_want_of_a_runner(&x.failed)) {
-            let mut names: Vec<&str> = vec![];
+            let mut names: Vec<String> = vec![];
             for j in failed.iter().flat_map(|x| &x.failed).filter(runnerless) {
-                if !names.contains(&j.name.as_str()) {
-                    names.push(&j.name);
+                if !names.contains(&j.name) {
+                    names.push(j.name.clone());
                 }
             }
             let runs = failed.iter().map(|x| (x.id.clone(), x.attempt)).collect();
-            return AfterRed::Runnerless(names.join(", "), runs);
+            return AfterRed::Runnerless(names, runs);
         }
         let all: Vec<FailedJob> = failed.iter().flat_map(|x| x.failed.clone()).collect();
         if !runnerless_beside_a_failure(&all) {
@@ -1656,9 +1690,10 @@ impl Runner {
     /// The run's failed jobs and why, as far as the provider knows (`name: reason at step
     /// "...": error; ...`), those that failed of their own first, and the job whose log says
     /// most: the first that failed of its own, else the first that had a runner.
-    fn failed_jobs(&self, run: &RunRef) -> Option<(String, Option<String>)> {
+    fn failed_jobs(&self, run: &RunRef, here: &[String]) -> Option<(String, Option<String>)> {
         let failures = self.provider.failures(run).ok()??;
         let mut all: Vec<&FailedJob> = failures.runs.iter().flat_map(|x| &x.failed).collect();
+        all.retain(|j| !here.contains(&j.name));
         all.sort_by_key(|j| j.infra.is_some());
         let mut jobs: Vec<String> = vec![];
         for j in &all {
@@ -1798,7 +1833,16 @@ impl Runner {
             Ok(())
         };
 
+        self.recover_local(job, build)
+            .map_err(|e| unconfirmed(e.to_string()))?;
         enter("build")?;
+        let now = self
+            .record(job, build)
+            .map_err(|e| unconfirmed(e.to_string()))?;
+        if let Some(why) = super::local_run::in_doubt(&now) {
+            fail("build", &why)?;
+            return Err(unconfirmed(why));
+        }
         // A log an earlier attempt left is not this one's.
         if !r.log_path.is_empty() {
             let _ = std::fs::remove_file(&r.log_path);
@@ -1839,7 +1883,7 @@ impl Runner {
         let mut rest_until: Option<u64> = None;
         // The jobs that never got a runner and were not rerun, for the recorded reason.
         let mut runnerless: Option<String> = None;
-        let evidence = loop {
+        let mut evidence = loop {
             // Nothing is asked of the provider during a pause; a cancel ends it at once.
             if let Some(until) = rest_until {
                 if !self.locks.cancel_asked(&key) && self.host.now_ms() < until {
@@ -1866,8 +1910,36 @@ impl Runner {
                         if e.run == RunEnd::Succeeded {
                             break e;
                         }
-                        match self.after_red(&run) {
+                        let now = self
+                            .record(job, build)
+                            .map_err(|e| unconfirmed(e.to_string()))?;
+                        let here = super::local_run::passed(&now);
+                        match self.after_red(&run, &here) {
                             AfterRed::Stands => break e,
+                            AfterRed::AllHere => {
+                                if self.locks.cancel_asked(&key) || cancel_on_record(&now) {
+                                    e.run = RunEnd::Cancelled;
+                                    break e;
+                                }
+                                match self.provider.settled_with(&run, &here) {
+                                    Ok(Some(all)) if all.run == RunEnd::Succeeded => {
+                                        if let Err(why) = self.fill_draft(job, &now, &run, &rel) {
+                                            let why = format!("the draft was not filled: {why}");
+                                            fail("build", &why)?;
+                                            return Err(Stop {
+                                                reason: why,
+                                                ended: Ended::FailedAfterUpload,
+                                            });
+                                        }
+                                        e = all;
+                                        e.draft_complete = true;
+                                        break e;
+                                    }
+                                    Ok(Some(all)) if all.run == RunEnd::Running => {}
+                                    Ok(_) => break e,
+                                    Err(_) => {}
+                                }
+                            }
                             AfterRed::Unread => {}
                             AfterRed::Beside(dropped) => {
                                 let now = self
@@ -1893,6 +1965,30 @@ impl Runner {
                                     e.run = RunEnd::Cancelled;
                                     break e;
                                 }
+                                let candidates = self
+                                    .local_candidates(job, build, &run)
+                                    .map_err(|e| unconfirmed(e.to_string()))?;
+                                if !candidates.is_empty() {
+                                    match self
+                                        .build_here(job, build, &candidates)
+                                        .map_err(|e| unconfirmed(e.to_string()))?
+                                    {
+                                        Some(LocalEnd::Cancelled) => {
+                                            e.run = RunEnd::Cancelled;
+                                            break e;
+                                        }
+                                        Some(LocalEnd::Unconfirmed(why)) => {
+                                            fail("build", &why)?;
+                                            return Err(unconfirmed(why));
+                                        }
+                                        None => {}
+                                    }
+                                    // Time spent building here is not time the run had.
+                                    started = Instant::now();
+                                    continue;
+                                }
+                                let dropped = names;
+                                let names = dropped.join(", ");
                                 let attempt = runs.iter().map(|x| x.1).max().unwrap_or(1);
                                 let asked = |(id, was): &(String, u32)| {
                                     let mark = rerun_mark(id, was + 1).0;
@@ -1919,8 +2015,36 @@ impl Runner {
                                         }
                                         Next::Rerun(waiting) => waiting,
                                     };
-                                    match self.provider.rerun_failed(&run) {
-                                        Ok(new) => {
+                                    // With a job built here, "all failed jobs" would build
+                                    // it again: only the others are asked for.
+                                    let asked = if here.is_empty() {
+                                        self.provider.rerun_failed(&run).map(|new| {
+                                            (new, runs.clone(), vec![])
+                                        })
+                                    } else {
+                                        self.provider.rerun_jobs(&run, &dropped).map(|jobs| {
+                                            let of = |id: &str| {
+                                                runs.iter().find(|x| x.0 == id).cloned()
+                                            };
+                                            let asked = jobs
+                                                .iter()
+                                                .filter_map(|(id, _)| of(id))
+                                                .collect();
+                                            (run.clone(), asked, jobs)
+                                        })
+                                    };
+                                    match asked {
+                                        Ok((new, runs, jobs)) if !runs.is_empty() => {
+                                            for (id, name) in &jobs {
+                                                let Some((_, was)) =
+                                                    runs.iter().find(|x| x.0 == *id)
+                                                else {
+                                                    continue;
+                                                };
+                                                let mark = job_mark(id, was + 1, name);
+                                                self.attach(&now, RERUN_MARK, &mark)
+                                                    .map_err(|e| unconfirmed(e.to_string()))?;
+                                            }
                                             for (id, was) in &runs {
                                                 self.attach(
                                                     &now,
@@ -1947,6 +2071,14 @@ impl Runner {
                                                 .map_err(|e| unconfirmed(e.to_string()))?;
                                             awaiting = runs;
                                             started = Instant::now();
+                                        }
+                                        Ok(_) => {
+                                            runnerless = Some(format!(
+                                                "{names} {NEVER_GOT_A_RUNNER}; no job could be \
+                                                 rerun"
+                                            ));
+                                            e.run = RunEnd::Failed;
+                                            break e;
                                         }
                                         Err(err) => {
                                             runnerless = Some(format!(
@@ -1981,6 +2113,18 @@ impl Runner {
             }
             std::thread::sleep(self.poll);
         };
+        // What was uploaded from here counts, however the run ended.
+        let now = self
+            .record(job, build)
+            .map_err(|e| unconfirmed(e.to_string()))?;
+        let here = super::local_run::passed(&now);
+        if !here.is_empty() {
+            if let Ok(Some(all)) = self.provider.settled_with(&run, &here) {
+                evidence.destinations = all.destinations;
+                evidence.upload_started |= all.upload_started;
+            }
+        }
+        evidence.upload_started |= self.local_uploaded(&now);
         if let Ok(list) = self.provider.artifacts(&run) {
             for a in list {
                 let _ = self.emit(EventKind::ReleaseArtifactRecorded {
@@ -2001,7 +2145,7 @@ impl Runner {
                 if let Some(jobs) = &runnerless {
                     why = format!("{why}: {jobs}");
                 } else if evidence.run == RunEnd::Failed {
-                    if let Some((jobs, tell)) = self.failed_jobs(&run) {
+                    if let Some((jobs, tell)) = self.failed_jobs(&run, &here) {
                         why = format!("{why}: {jobs}");
                         if let Some(lost) = tell.and_then(|j| self.keep_log(&r, &run, &j)) {
                             why = format!("{why}; {lost}");
