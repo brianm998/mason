@@ -6,6 +6,10 @@
 //! for the owner's action, and in any case `red_pause_max_s` after the first live fix was
 //! admitted (default 3 h; 0 turns the pause off), with one alert. Work already admitted goes on.
 //!
+//! Independently, `red_lane_max_s` gives live red fixes priority in landing in their own
+//! batch. It counts from the same first admission (default 3 h). Zero disables only the
+//! corresponding setting, so other work can start while the fix still lands first.
+//!
 //! The pure decision is [`pause_in`]; the daemon's admission and its wait text ask
 //! [`hold_for`].
 //!
@@ -22,7 +26,7 @@ use serde_json::{json, Value};
 use crate::daemon::Daemon;
 use crate::redfix::is_red_fix;
 
-/// The default cap on the pause, in seconds.
+/// The default cap on each of the pause and the landing lane, in seconds.
 pub const DEFAULT_MAX_S: u64 = 3 * 3600;
 
 /// A project's red pause: which fix it waits for and when it began and lifts.
@@ -105,17 +109,17 @@ pub fn past_cap(w: &World, project: ProjectId, cap_s: u64, now: u64) -> Option<P
 
 /// Does a red fix waiting in landing hold the rest of the landing queue? Only one of `waiting`
 /// that the pause counts as live (it fails nothing, asks the owner nothing, waits for no
-/// approval), that `frozen_out` does not hold back, while the pause is inside its cap (`cap_s` 0:
+/// approval), that `frozen_out` does not hold back, within the landing lane limit (`lane_max_s` 0:
 /// never). A red fix that cannot move never holds the queue.
 pub fn fix_holds_landing(
     w: &World,
     project: ProjectId,
-    cap_s: u64,
+    lane_max_s: u64,
     now: u64,
     waiting: &[TaskId],
     frozen_out: &dyn Fn(TaskId) -> bool,
 ) -> bool {
-    if pause_in(w, project, cap_s, now).is_none() {
+    if pause_in(w, project, lane_max_s, now).is_none() {
         return false;
     }
     waiting.iter().any(|id| {
@@ -291,9 +295,66 @@ pub fn view(d: &Daemon, w: &World, now: u64) -> Vec<Value> {
         .collect()
 }
 
-/// The alerts: one per project whose pause ran out its cap with the fix still live.
-pub fn alerts(d: &Daemon, w: &World, now: u64) -> Vec<(String, String, String)> {
+/// One alert per post-land hold that has passed `post_land_hold_max_s` and still holds (#4344).
+/// The key carries the hold's start, so a renewed hold is not told again.
+fn post_land_alerts(d: &Daemon, w: &World, now: u64) -> Vec<(String, String, String)> {
     d.projects()
+        .into_iter()
+        .filter_map(|(pid, p)| {
+            let hold = d
+                .landing()
+                .post_land_hold(pid)
+                .filter(|h| h.past_limit(p.post_land_hold_max_s, now))?;
+            if known_reds_fixes(d, w, pid, &hold.red).is_some() {
+                return None;
+            }
+            let red: Vec<&str> = hold
+                .red
+                .iter()
+                .map(|(s, t)| if t.is_empty() { s } else { t }.as_str())
+                .collect();
+            let red = if red.is_empty() {
+                hold.reason.clone()
+            } else {
+                red.join(", ")
+            };
+            let fix = match hold.fix {
+                Some(n) => match w.tasks.get(&TaskId(n)) {
+                    Some(t) => format!("fix #{n} is {}", fix_state(w, t)),
+                    None => format!("fix #{n} is not known"),
+                },
+                None => "no fix task".to_string(),
+            };
+            Some((
+                format!("post-land-hold-lifted:{}:{}", p.id, hold.since),
+                "long_wait".to_string(),
+                format!(
+                    "{}: still red after {} h: {red}; {fix}. New tasks are admitted again and every batch is tested before it lands (`post_land_hold_max_s`)",
+                    p.id,
+                    now.saturating_sub(hold.since) / 3_600_000
+                ),
+            ))
+        })
+        .collect()
+}
+
+/// Where a hold's fix task stands, in words.
+fn fix_state(w: &World, t: &Task) -> String {
+    let mut s = format!("{:?}", t.state).to_lowercase();
+    if t.paused {
+        s.push_str(", paused");
+    }
+    if w.owner_actions.contains_key(&t.id) || t.activity == Activity::Waiting(WaitReason::Owner) {
+        s.push_str(", waiting for the owner");
+    }
+    s
+}
+
+/// The alerts: one per project whose pause ran out its cap with the fix still live, and one per
+/// post-land hold past its limit.
+pub fn alerts(d: &Daemon, w: &World, now: u64) -> Vec<(String, String, String)> {
+    let mut out: Vec<_> = d
+        .projects()
         .into_iter()
         .filter_map(|(pid, p)| {
             let pause = past_cap(w, pid, p.red_pause_max_s, now)?;
@@ -304,14 +365,16 @@ pub fn alerts(d: &Daemon, w: &World, now: u64) -> Vec<(String, String, String)> 
                 format!("red-pause-lifted:{}", p.id),
                 "long_wait".to_string(),
                 format!(
-                    "{}: red-fix #{} is still not on the base after {} h; the red pause lifted and other tasks are admitted again (`red_pause_max_s`)",
+                    "{}: red-fix #{} is still not on the base after {} h. The red pause lifted and other tasks are admitted again (`red_pause_max_s`). Landing priority is controlled separately by `red_lane_max_s`.",
                     p.id,
                     pause.fix.0,
                     now.saturating_sub(pause.since) / 3_600_000
                 ),
             ))
         })
-        .collect()
+        .collect();
+    out.extend(post_land_alerts(d, w, now));
+    out
 }
 
 #[cfg(test)]

@@ -128,10 +128,6 @@ fn outcomes(w: &W) -> Vec<Value> {
         .collect()
 }
 
-fn agent_ran(w: &W) -> bool {
-    std::path::PathBuf::from(format!("{}.argv", w.s.script.display())).exists()
-}
-
 #[test]
 fn a_ledger_entry_lands_a_batch_red_only_on_that_test() {
     let w = fixture(repair(), "[\"bisect\"]");
@@ -216,6 +212,12 @@ fn fix_forward_never_starts_for_a_known_red() {
     wait_for("the culprit to go back and the other to land", 180, || {
         w.sent_back(a).is_some() && w.landed(b) && finished(&w)
     });
-    assert!(!agent_ran(&w), "no repair session was started");
-    assert!(outcomes(&w).is_empty());
+    // Not "no agent ran": `a`, once sent back, starts its own develop round at once.
+    let note = batch(&w).note;
+    assert!(
+        note.contains("fix-forward skipped: every red test is known red"),
+        "{note}"
+    );
+    assert!(outcomes(&w).is_empty(), "no repair session was started");
+    assert!(!w.on_main("repair"));
 }

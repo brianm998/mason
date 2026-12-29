@@ -1,0 +1,534 @@
+// SPDX-License-Identifier: GPL-3.0-or-later
+
+//! The one nightly release scheduler (task 4291, decision 4124). Every tick inside
+//! `[release_window]` it gathers the trains that have something to build, asks
+//! `mason_core::release_night` (the order and start rules) and acts: in `on` it starts builds
+//! through the same `releases::commands::start` the owner uses, in `watch` it only records what
+//! it would have started. A running build is never cancelled.
+//!
+//! Each input a later task fills has its own file here and answers "unknown" for now.
+
+mod busy;
+mod busy_nights;
+pub(crate) mod commit;
+mod free;
+mod go_last;
+mod needs;
+pub mod record;
+mod request;
+mod ticket_due;
+
+use crate::config::{ProjectCfg, ReleaseWindowMode as Mode};
+use crate::daemon::Daemon;
+use crate::release_schedule::{all_specs, facts};
+use crate::releases::commands::{self, StartReq};
+use mason_core::release_auto::{armed, gap_passed, held, newer_passed, AFTER_RUN, NIGHTLY_PINNED};
+use mason_core::release_night::{self as rules, Action, Candidate, Room, Running, Window};
+use mason_core::*;
+use mason_engine::World;
+use mason_store::ScheduleRow;
+use record::{Night, Record};
+use std::collections::BTreeMap;
+use std::sync::Arc;
+
+/// The schedule row whose line says where the night stands.
+pub const ROW: &str = "release-night";
+/// How long after a refusal the same train is tried again.
+pub const RETRY_MS: u64 = 10 * 60_000;
+const DAY_MS: u64 = 24 * 3_600_000;
+
+/// Is there anything for a tick to do: the scheduler is on or watching, or its row still says so.
+pub(crate) fn wants_tick(d: &Daemon) -> bool {
+    d.cfg.release_window.mode != Mode::Off
+        || d.store
+            .schedule(ROW)
+            .ok()
+            .flatten()
+            .is_some_and(|r| r.last_status != "off")
+}
+
+fn key(project: &str, train: &str) -> String {
+    format!("{project}/{train}")
+}
+
+/// Why tonight's start of a train was refused, for the line of its release schedule.
+pub(crate) fn outlook(d: &Daemon, project: &ProjectCfg, train: Option<&str>) -> Option<String> {
+    let r = record::load(d);
+    let night = r.nights.last()?;
+    let prefix = format!("{}/", project.id);
+    let mut found = night.trains.iter().filter(|(k, _)| match train {
+        Some(t) => **k == key(&project.id, t),
+        None => k.starts_with(&prefix),
+    });
+    let (_, t) = found
+        .next()
+        .filter(|_| train.is_some() || found.next().is_none())?;
+    (t.started_at.is_none() && (t.not_before_ms.is_some() || t.why.starts_with("waiting:")))
+        .then(|| t.why.clone())
+}
+
+/// What acting on one candidate needs beside what the rules read.
+struct Extra {
+    pinned: Option<String>,
+    newest_build: u64,
+}
+
+#[derive(Default)]
+struct Gathered {
+    candidates: Vec<Candidate>,
+    extra: BTreeMap<String, Extra>,
+    /// Trains that cannot be judged, and why.
+    unknown: Vec<(String, String)>,
+}
+
+/// Tickets landed between the commits `since` and `upto` that the train's users would get: the
+/// release accounting's merge-to-task rule, from the last ready build's commit.
+fn tickets_since(
+    project: &ProjectCfg,
+    train: &str,
+    since: Option<&str>,
+    upto: &str,
+) -> Result<u64, String> {
+    let cfg = crate::releases::version::config_of(project)?;
+    let t = cfg.train(train).ok_or("no such train")?;
+    let commits = crate::releases::accounting::commits_range(project, since, upto)?;
+    Ok(mason_releases::accounting::landed(t, &commits).tasks.len() as u64)
+}
+
+/// The candidates: trains with an enabled release schedule that has `at` or `after_run`,
+/// `every_days` still applying. A train in `done` already had its turn tonight.
+fn gather(
+    d: &Arc<Daemon>,
+    w: &World,
+    now: u64,
+    tz_min: i32,
+    end_ms: u64,
+    done: &dyn Fn(&str) -> bool,
+) -> Gathered {
+    let mut out = Gathered::default();
+    for (pid, project) in d.projects() {
+        // A fixed-time schedule for the same train must never bypass its named run.
+        let mut specs = all_specs(project);
+        specs.sort_by_key(|spec| {
+            spec.release
+                .as_ref()
+                .is_none_or(|r| r.settings.after_run.is_none())
+        });
+        let mut seen = std::collections::BTreeSet::new();
+        for spec in specs {
+            let Some(rel) = spec.release.as_ref() else {
+                continue;
+            };
+            let s = &rel.settings;
+            if !s.enabled || (s.nightly_at.is_none() && s.after_run.is_none()) {
+                continue;
+            }
+            let Ok(train) = commands::train_name(d, pid, rel.train.as_deref()) else {
+                continue;
+            };
+            let k = key(&project.id, &train);
+            if done(&k) || !seen.insert(train.clone()) {
+                continue;
+            }
+            let name = crate::schedule::row_name(&project.id, &spec.name);
+            let row = d.store.schedule(&name).ok().flatten().unwrap_or_default();
+            let f = match facts(d, project, &spec, &row, now, tz_min) {
+                Ok(f) => f,
+                Err(e) => {
+                    out.unknown.push((k, format!("cannot tell: {e}")));
+                    continue;
+                }
+            };
+            if !armed(s, &f) || !gap_passed(s, &f) {
+                continue;
+            }
+            let builds = || {
+                w.releases
+                    .values()
+                    .filter(|r| r.project == pid && r.train == train)
+            };
+            let ready = builds()
+                .filter(|r| r.outcome == Some(ReleaseOutcome::Ready))
+                .max_by_key(|r| r.build);
+            let since = ready.map(|r| r.base_sha.as_str());
+            let count = |upto: &str| {
+                tickets_since(project, &train, since, upto)
+                    .map_err(|e| format!("cannot count its tickets: {e}"))
+            };
+            let mut tickets = match count(&project.base_ref()) {
+                Ok(n) => n,
+                Err(e) => {
+                    out.unknown.push((k, e));
+                    continue;
+                }
+            };
+            let mut pinned = s
+                .after_run
+                .as_ref()
+                .and_then(|_| newer_passed(&f))
+                .map(String::from);
+            // A failed newest build is not tried again until something new has landed.
+            let hold = if held(&f) {
+                Some("the last build failed and nothing has landed since".to_string())
+            } else if s.after_run.is_some() && pinned.is_none() {
+                Some("no newer commit has passed its run".to_string())
+            } else {
+                None
+            };
+            let usual_ms = ready.and_then(|r| crate::releases::lost::usual_ms(w, r));
+            // An `after_run` train takes its tested commit; any other, the commit whose CI is
+            // green (task 4296).
+            if hold.is_none() && s.after_run.is_none() && tickets > 0 {
+                let newest = f.newest.as_ref().map(|n| (n.build, n.base_sha.as_str()));
+                let last_safe = end_ms.checked_sub(usual_ms.unwrap_or(rules::DEFAULT_BUILD_MS));
+                match commit::choose(d, pid, project, newest, last_safe, now) {
+                    Ok(choice) => pinned = choice,
+                    Err(why) => {
+                        out.unknown.push((k, why));
+                        continue;
+                    }
+                }
+            }
+            // A pinned build ships only what its commit holds.
+            if let Some(sha) = pinned.as_deref().filter(|_| tickets > 0) {
+                match count(sha) {
+                    Ok(0) => {
+                        let short = sha.get(..10).unwrap_or(sha);
+                        let why =
+                            format!("waiting: {short} holds no ticket since the last ready build");
+                        out.unknown.push((k, why));
+                        continue;
+                    }
+                    Ok(n) => tickets = n,
+                    Err(e) => {
+                        out.unknown.push((k, e));
+                        continue;
+                    }
+                }
+            }
+            out.candidates.push(Candidate {
+                project: project.id.clone(),
+                train: train.clone(),
+                priority: d
+                    .cfg
+                    .release_window
+                    .priority
+                    .get(&project.id)
+                    .copied()
+                    .unwrap_or(0),
+                request: request::of(d, &project.id, &train),
+                tickets,
+                ready_age_ms: ready.map(|r| now.saturating_sub(r.created_at.0)),
+                ticket_due_ms: ticket_due::of(d, &project.id, &train),
+                usual_ms,
+                needs: needs::of(d, &project.id, &train),
+                hold,
+                not_before_ms: None,
+                busy_nights: busy_nights::of(d, &project.id, &train),
+                go_last: go_last::of(d, &project.id, &train),
+            });
+            out.extra.insert(
+                k,
+                Extra {
+                    pinned,
+                    newest_build: builds().map(|r| r.build).max().unwrap_or(0),
+                },
+            );
+        }
+    }
+    out
+}
+
+/// What runs now, and in `watch` what would be running.
+fn room(d: &Daemon, w: &World, night: Option<&Night>, watch: bool, now: u64) -> Room {
+    let name = |id: ProjectId| d.project(id).map(|p| p.id.clone()).unwrap_or_default();
+    let running = |project: String, train: String, owners: bool| Running {
+        needs: needs::of(d, &project, &train),
+        project,
+        train,
+        owners,
+    };
+    let mut list: Vec<Running> = w
+        .releases
+        .values()
+        .filter(|r| !r.finished())
+        .map(|r| {
+            let owners = r.trigger == "owner" || r.trigger == "plan";
+            running(name(r.project), r.train.clone(), owners)
+        })
+        .collect();
+    for (k, t) in night.filter(|_| watch).into_iter().flat_map(|n| &n.trains) {
+        if t.would_until.is_some_and(|u| now < u) {
+            if let Some((p, train)) = k.split_once('/') {
+                list.push(running(p.into(), train.into(), false));
+            }
+        }
+    }
+    Room {
+        running: list,
+        free: free::now(d),
+        busy: busy::reason(d),
+    }
+}
+
+/// Fill in what became of the builds, and settle a start a restart cut off.
+fn settle(d: &Daemon, w: &World, r: &mut Record) {
+    for night in &mut r.nights {
+        for (k, t) in &mut night.trains {
+            let Some((project, train)) = k.split_once('/') else {
+                continue;
+            };
+            let Some(pid) = d.project_id_by_name(project) else {
+                continue;
+            };
+            let mut builds = w
+                .releases
+                .values()
+                .filter(|b| b.project == pid && b.train == train);
+            if t.started_at.is_some() && t.build.is_none() {
+                t.build = builds
+                    .clone()
+                    .filter(|b| {
+                        let automatic =
+                            ["nightly", NIGHTLY_PINNED, AFTER_RUN].contains(&b.trigger.as_str());
+                        b.build > t.before_build && automatic
+                    })
+                    .map(|b| b.build)
+                    .min();
+                if t.build.is_none() {
+                    // It never began: the train has not had its turn.
+                    t.started_at = None;
+                }
+            }
+            if let Some(n) = t.build {
+                if let Some(b) = builds.find(|b| b.build == n) {
+                    t.outcome = b.outcome.map(|o| o.name().to_string());
+                }
+            }
+        }
+    }
+}
+
+/// Start `c`, or in `watch` record that it would start now.
+#[allow(clippy::too_many_arguments)]
+fn attempt(d: &Arc<Daemon>, r: &mut Record, c: &Candidate, extra: &Extra, mode: Mode, now: u64) {
+    let k = key(&c.project, &c.train);
+    let pinned = extra.pinned.as_deref();
+    let refusal = commands::would_refuse(d, &c.project, &c.train, pinned).err();
+    let Some(night) = r.nights.last_mut() else {
+        return;
+    };
+    let t = night.trains.entry(k.clone()).or_default();
+    if let Some(why) = refusal {
+        t.not_before_ms = Some(now + RETRY_MS);
+        t.say(now, &why);
+        return;
+    }
+    t.not_before_ms = None;
+    if mode == Mode::Watch {
+        t.would_at = Some(now);
+        t.would_until = Some(now + c.usual_ms.unwrap_or(rules::DEFAULT_BUILD_MS));
+        t.say(now, "it would start now");
+        return;
+    }
+    // Kept before the start, so that a restart during it does not start a second one.
+    t.started_at = Some(now);
+    t.before_build = extra.newest_build;
+    record::save(d, r);
+    let said = commands::start(
+        d,
+        &StartReq {
+            project: c.project.clone(),
+            train: Some(c.train.clone()),
+            trigger: Some(
+                extra
+                    .pinned
+                    .as_ref()
+                    .map_or("nightly", |_| NIGHTLY_PINNED)
+                    .into(),
+            ),
+            pinned: extra.pinned.clone(),
+            ..Default::default()
+        },
+    );
+    let Some(t) = r.nights.last_mut().and_then(|n| n.trains.get_mut(&k)) else {
+        return;
+    };
+    match said {
+        Ok(v) => {
+            t.build = v["build"].as_u64();
+            t.say(now, "it was started");
+        }
+        Err(refused) => {
+            // A refusal that spent a number is this night's build.
+            t.build = refused.extra["build"].as_u64();
+            if t.build.is_none() {
+                t.started_at = None;
+                t.not_before_ms = Some(now + RETRY_MS);
+            }
+            t.say(now, &refused.reason);
+        }
+    }
+}
+
+/// One look inside the window: plan the night and act on it.
+fn act(d: &Arc<Daemon>, w: &World, r: &mut Record, window: Window, now: u64, tz_min: i32) {
+    let mode = d.cfg.release_window.mode;
+    let at = window.night(now, tz_min);
+    if r.nights.last().is_none_or(|n| n.day != at.day) {
+        r.nights.push(Night {
+            day: at.day,
+            ..Default::default()
+        });
+        r.nights.retain(|n| n.day >= at.day - 1);
+    }
+    let Some(night) = r.nights.last_mut() else {
+        return;
+    };
+    night.start_ms = at.start_ms;
+    night.end_ms = at.end_ms;
+    let had_turn = |t: &record::Train| match mode {
+        Mode::Watch => t.would_at.is_some() || t.started_at.is_some(),
+        _ => t.started_at.is_some(),
+    };
+    let mut g = gather(d, w, now, tz_min, at.end_ms, &|k| {
+        night.trains.get(k).is_some_and(had_turn)
+    });
+    for c in &mut g.candidates {
+        let kept = night.trains.get(&key(&c.project, &c.train));
+        c.not_before_ms = kept.and_then(|t| t.not_before_ms);
+    }
+    let plan = rules::plan(&rules::Input {
+        now,
+        tz_min,
+        window,
+        room: room(d, w, Some(night), mode == Mode::Watch, now),
+        candidates: g.candidates.clone(),
+    });
+    night
+        .order
+        .retain(|k| night.trains.get(k).is_some_and(had_turn));
+    for (k, why) in &g.unknown {
+        let t = night.trains.entry(k.clone()).or_default();
+        t.tickets = 0;
+        t.say(now, why);
+        night.order.push(k.clone());
+    }
+    let mut starting = vec![];
+    for e in &plan.entries {
+        let k = key(&e.project, &e.train);
+        let c = g
+            .candidates
+            .iter()
+            .find(|c| c.project == e.project && c.train == e.train);
+        let t = night.trains.entry(k.clone()).or_default();
+        t.tickets = c.map_or(0, |c| c.tickets);
+        if !night.order.contains(&k) {
+            night.order.push(k.clone());
+        }
+        // While a refusal waits to be asked again, the refusal is the reason to show.
+        let refused =
+            t.not_before_ms.is_some_and(|u| u > now) && matches!(e.action, Action::Wait { .. });
+        match (e.action, c) {
+            (Action::Start, Some(c)) => starting.push((k, c.clone())),
+            _ if refused => {}
+            _ => t.say(now, &e.why),
+        }
+    }
+    for (k, c) in starting {
+        if let Some(extra) = g.extra.get(&k) {
+            attempt(d, r, &c, extra, mode, now);
+        }
+    }
+}
+
+fn clock(ms: u64, tz_min: i32) -> String {
+    let m = (ms as i64 / 60_000 + i64::from(tz_min)).rem_euclid(24 * 60);
+    format!("{:02}:{:02}", m / 60, m % 60)
+}
+
+fn summary(night: &Night, tz_min: i32) -> String {
+    let parts: Vec<String> = night
+        .order
+        .iter()
+        .filter_map(|k| {
+            let t = night.trains.get(k)?;
+            Some(match (t.build, t.would_at) {
+                (Some(n), _) => {
+                    let how = t.outcome.as_deref().unwrap_or("running");
+                    format!("{k} build {n} {how}")
+                }
+                (None, Some(at)) => format!("{k} would start at {}", clock(at, tz_min)),
+                (None, None) => format!("{k}: {}", t.why.trim_end_matches('.')),
+            })
+        })
+        .collect();
+    if parts.is_empty() {
+        "nothing to build".into()
+    } else {
+        parts.join("; ")
+    }
+}
+
+fn put_row(d: &Daemon, line: &str, now: u64) {
+    let found = d.store.schedule(ROW).ok().flatten();
+    if found.as_ref().is_some_and(|r| r.last_status == line) {
+        return;
+    }
+    let mut row = found.unwrap_or_else(|| ScheduleRow {
+        name: ROW.into(),
+        kind: ROW.into(),
+        every_ms: DAY_MS,
+        ..Default::default()
+    });
+    row.last_status = line.into();
+    row.last_run = now;
+    row.runs += 1;
+    let _ = d.store.put_schedule(&row);
+    d.poke();
+}
+
+/// One look at the night at `now` (`tz_min`: the local offset). Returns the line of the row.
+pub fn tick(d: &Arc<Daemon>, now: u64, tz_min: i32) -> String {
+    let cfg = &d.cfg.release_window;
+    if cfg.mode == Mode::Off {
+        // A row left from before says so; without one, nothing is written.
+        if d.store.schedule(ROW).ok().flatten().is_some() {
+            put_row(d, "off", now);
+        }
+        return "off".into();
+    }
+    let w = match d.world() {
+        Ok(w) => w,
+        Err(e) => return format!("cannot read the builds: {e}"),
+    };
+    let window = Window {
+        start_min: cfg.start_min,
+        end_min: cfg.end_min,
+    };
+    let mut r = record::load(d);
+    settle(d, &w, &mut r);
+    let at = window.night(now, tz_min);
+    let inside = at.contains(now);
+    if inside {
+        act(d, &w, &mut r, window, now, tz_min);
+        // What the starts just recorded.
+        if let Ok(w) = d.world() {
+            settle(d, &w, &mut r);
+        }
+    }
+    record::save(d, &r);
+    let mode = cfg.mode.name();
+    let line = match r.nights.last() {
+        Some(n) if inside => format!("{mode}, tonight: {}", summary(n, tz_min)),
+        last => {
+            let opens = clock(at.start_ms, tz_min);
+            let last = last.map_or_else(String::new, |n| {
+                format!("; last night: {}", summary(n, tz_min))
+            });
+            format!("{mode}: the window opens at {opens}{last}")
+        }
+    };
+    put_row(d, &line, now);
+    line
+}

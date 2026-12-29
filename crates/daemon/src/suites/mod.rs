@@ -928,6 +928,9 @@ struct Dev {
 
 /// The failures of `still` left after quarantine, when the red is only a warning: the command
 /// ran to its end, nothing but named tests failed, and each of those is in `warnable`.
+///
+/// A command killed by a signal did not run to its end. A shell or sandbox between it and the
+/// step host says so with exit status 128 + signal and no signal of its own (s4367).
 #[allow(clippy::too_many_arguments)]
 fn warned_reds(
     suite: &Suite,
@@ -952,6 +955,7 @@ fn warned_reds(
     if !all
         || !run_finished(ran)
         || ran.signal != 0
+        || ran.code > 128
         || why != format!("{} failing", failures.len())
         || narrow::stops_at_first_failure(suite, None)
         || !crate::warnred::only_named_failures(output)
@@ -1010,6 +1014,11 @@ fn run_suite_observed(
     on_wait: &mut dyn FnMut(Option<String>),
     report: Option<&mut crate::batch_red_tests::Report>,
 ) -> SuiteRun {
+    // The task's step counts this suite as working while it is in here, except while a wait
+    // of its own is open (#4272).
+    let _working = who
+        .task
+        .map(|(task, run)| crate::stepwait::Working::new(&who.d, task, run, &suite.name));
     let mut credited_note: Option<String> = None;
     let mut res = run_suite_credited(
         who,
@@ -1099,7 +1108,7 @@ fn run_suite_credited(
     {
         if let Some(run) = who.run() {
             d.progress_sub(run, &suite.name, None, |s| {
-                s.unit = "tests".into();
+                s.unit.clone_from(&suite.unit);
                 s.done = Figure::counted(executed as u64);
                 s.total = Figure::expected(executed as u64);
             });
@@ -1109,8 +1118,8 @@ fn run_suite_credited(
             results: None,
             notes: vec![adopted.unwrap_or_else(|| {
                 format!(
-                    "{}: green for this exact tree already ({executed} tests, from task #{task})",
-                    suite.name
+                    "{}: green for this exact tree already ({executed} {}, from task #{task})",
+                    suite.name, suite.unit
                 )
             })],
         };
@@ -1404,6 +1413,36 @@ fn run_suite_credited(
                 env_down(who, def, suite, cwd, dev.as_ref());
                 return SuiteRun::Gone;
             }
+            Err(e) if crate::remote::awaits_approval(&e).is_some() => {
+                // Not an outage (#4255): no limit, no round, and nothing held meanwhile.
+                env_down(who, def, suite, cwd, dev.as_ref());
+                drop(dev);
+                if waiting {
+                    on_wait(None);
+                    waiting = false;
+                }
+                env_clock = EnvClock::default();
+                remote_env_fails = 0;
+                parked.give(&parked.units());
+                let why = crate::remote::awaits_approval(&e).unwrap_or_default();
+                let waited = await_workflow_approval(who, suite, why);
+                note_phase(who, &suite.name, "wait", hosted_from, now_ms(), None);
+                if !waited {
+                    return SuiteRun::Gone;
+                }
+                // The units the approved run's place takes, at its place in line.
+                let units = requeue_units(d, who, suite, &run_cmd);
+                let check = who.check(&suite.name);
+                let stop = || match check() {
+                    Stop::No => None,
+                    Stop::Skipped => Some(crate::remote::StopWhy::Skipped),
+                    Stop::Gone => Some(crate::remote::StopWhy::Gone),
+                };
+                if parked.ask_again(units, &stop) {
+                    own.cover.giver = parked.giver();
+                }
+                continue;
+            }
             Err(e) if crate::remote::environmental(&e).is_some() => {
                 note_phase(who, &suite.name, "wait", hosted_from, now_ms(), None);
                 // No runner, or GitHub is down: a wait charged to no task, as a missing device is.
@@ -1431,7 +1470,9 @@ fn run_suite_credited(
                 // Once it is asked for again the step only waits in line: the environment's wait
                 // text ends, and the queue's own is shown as for a first request (#3847).
                 let queue_on = who.task.map(|(t, _)| t).zip(who.run());
-                let mut queued_said = false;
+                let mut queued = queue_on.map(|(task, step)| {
+                    crate::stepwait::Waiting::new(d, task, step, Some(&suite.name))
+                });
                 if crate::remote::wait_again_noting(
                     &crate::remote::SystemClock,
                     d.cfg.env_retry,
@@ -1439,28 +1480,21 @@ fn run_suite_credited(
                     units,
                     remote_env_fails,
                     &stop,
-                    &mut |text| match (text, queue_on) {
-                        (None, _) => on_wait(None),
-                        (Some(text), Some((task, step))) if !queued_said => {
-                            queued_said = true;
-                            d.emit_for_run(
-                                task,
-                                step,
-                                mason_core::EventKind::WaitStarted {
-                                    task,
-                                    on: format!("waiting for gha: {text}"),
-                                    class: Some(mason_scheduler::GHA.to_string()),
-                                },
-                            );
+                    &mut |text| match text {
+                        None => on_wait(None),
+                        Some(text) => {
+                            if let Some(q) = queued.as_mut().filter(|q| !q.is_open()) {
+                                q.say(
+                                    format!("waiting for gha: {text}"),
+                                    Some(mason_scheduler::GHA.to_string()),
+                                );
+                            }
                         }
-                        _ => {}
                     },
                 ) {
                     own.cover.giver = parked.giver();
                 }
-                if let (true, Some((task, step))) = (queued_said, queue_on) {
-                    d.emit_for_run(task, step, mason_core::EventKind::WaitEnded { task });
-                }
+                drop(queued);
                 env_clock.queued(crate::remote::take_queued_ms());
                 // Told to stop while it waited: the top of the loop says which.
                 continue;
@@ -2277,6 +2311,8 @@ fn run_suite_credited(
                     .any(|t| !quarantined.contains(t) && !ledger_red.contains(t));
                 let mut reuse_note: Option<String> = None;
                 let mut unknown_at_base: Vec<String> = vec![];
+                // Red exit scripts the run at the base did not run (#4311).
+                let mut unchecked_at_base: Vec<String> = vec![];
                 // A whole-suite baseline already known for this base is used as is.
                 let cached = !suite.narrowed
                     && d.store
@@ -2300,6 +2336,37 @@ fn run_suite_credited(
                 let mut seen_at_base: Option<SeenAtBase> = None;
                 let base = if persistent.is_empty() || !unexcused || !who.trust_base {
                     None
+                } else if suite.rerun.is_none() && is_exit_runner(suite) {
+                    // The red scripts by id, on the host that showed them: never the runner's
+                    // selection at the base, nor a baseline of one (#4311).
+                    let ask: Vec<String> = persistent
+                        .iter()
+                        .filter(|t| {
+                            !quarantined.contains(t)
+                                && !ledger_red.contains(t)
+                                && !is_synthetic_case(t)
+                                && crate::exhausted::ran(t)
+                        })
+                        .cloned()
+                        .collect();
+                    let at = exit_at_base(
+                        who,
+                        c_repo,
+                        def,
+                        suite,
+                        &tree.base,
+                        repo_lock,
+                        dev.as_ref(),
+                        &first_host,
+                        &ask,
+                    );
+                    base_ran_on = at.ran_on;
+                    unchecked_at_base = at.unchecked;
+                    at.failing.map(|f| {
+                        f.into_iter()
+                            .filter(|(t, _)| !own_fixes.contains(t))
+                            .collect()
+                    })
                 } else if let (Some(tpl), false) = (suite.rerun.as_deref(), cached) {
                     // Only the tests that failed, not the suite (#494).
                     let ask: Vec<String> = base_ask(
@@ -2515,6 +2582,7 @@ fn run_suite_credited(
                                 test.outcome = "excused".into();
                             }
                         } else if checked_base
+                            && !unchecked_at_base.contains(name)
                             && persistent.contains(name)
                             && !quarantined.contains(name)
                         {
@@ -2810,6 +2878,17 @@ fn run_suite_credited(
                         if !tests.is_empty() {
                             extra.push_str(&format!(" Failing: {}.", tests.join(", ")));
                         }
+                        let unchecked: Vec<&str> = tests
+                            .iter()
+                            .filter(|t| unchecked_at_base.contains(t))
+                            .map(String::as_str)
+                            .collect();
+                        if !unchecked.is_empty() {
+                            extra.push_str(&format!(
+                                " Not checked at the base (the base run did not run them): {}.",
+                                unchecked.join(", ")
+                            ));
+                        }
                         for (t, was, now) in &changed {
                             extra.push_str(&format!(
                                 " `{t}` also fails at the base, but differently, so it is yours: at the base `{was}`, here `{now}`."
@@ -2926,6 +3005,50 @@ fn run_suite_credited(
         };
         return result;
     }
+}
+
+/// Wait, holding nothing, until `suite` no longer waits for the owner's approval of the task's
+/// workflow edit, or is skipped or cancelled (#4255). The task shows [`APPROVAL_WAIT`] meanwhile.
+/// `false`: the daemon is stopping.
+fn await_workflow_approval(who: &Who, suite: &Suite, why: &str) -> bool {
+    let d = &who.d;
+    let Some((task, _)) = who.task else {
+        return false;
+    };
+    tracing::info!(task = task.0, suite = %suite.name, %why, "waiting for the owner's approval");
+    if let Some(run) = who.run() {
+        d.progress_report(run, |p, now| p.set_message(why, now));
+    }
+    let approval = Activity::Waiting(WaitReason::On(APPROVAL_WAIT.into()));
+    let activity = || {
+        d.world()
+            .ok()
+            .and_then(|w| w.tasks.get(&task).map(|t| t.activity.clone()))
+    };
+    let check = who.check(&suite.name);
+    loop {
+        // Another suite of the step may have ended its own wait over this one.
+        if !matches!(activity(), Some(Activity::Waiting(_))) {
+            let _ = d.emit(EventKind::WaitStarted {
+                task,
+                on: APPROVAL_WAIT.into(),
+                class: Some("approval".into()),
+            });
+        }
+        if d.wait_for_shutdown(Duration::from_millis(250)) {
+            return false;
+        }
+        if check() != Stop::No
+            || !crate::place::place_of(d, &who.project, Some(task.0), suite, "suite")
+                .waits_for_approval()
+        {
+            break;
+        }
+    }
+    if activity() == Some(approval) {
+        let _ = d.emit(EventKind::WaitEnded { task });
+    }
+    true
 }
 
 /// The runner units a run of `cmd` asks for again after GitHub failed it (#822): those of the
@@ -3435,14 +3558,14 @@ mod not_selectable_tests {
     }
 
     #[test]
-    fn a_timed_out_run_is_never_a_warning() {
+    fn a_timed_out_or_killed_run_is_never_a_warning() {
         let suite = Suite::new("s", "x", mason_testing::ParserKind::Tap);
         let names = vec!["slow".to_string()];
         let warnable = names.iter().cloned().collect();
-        let warned = |timed_out| {
+        let warned = |code, timed_out| {
             warned_reds(
                 &suite,
-                &ran(1, timed_out, Stop::No),
+                &ran(code, timed_out, Stop::No),
                 "not ok 1 - slow\n",
                 &[],
                 ("1 failing", &names),
@@ -3451,8 +3574,10 @@ mod not_selectable_tests {
                 &warnable,
             )
         };
-        assert_eq!(warned(false), Some(names.clone()));
-        assert_eq!(warned(true), None);
+        assert_eq!(warned(1, false), Some(names.clone()));
+        assert_eq!(warned(1, true), None);
+        // Killed by signal 9 behind a shell.
+        assert_eq!(warned(137, false), None);
     }
 
     #[test]

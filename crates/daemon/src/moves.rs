@@ -348,13 +348,19 @@ pub fn request(d: &Daemon, task: u64, to: Option<&str>, force: bool) -> Result<S
     let Some(wait) = d.provider_waits.get(task) else {
         return Err(not_waiting(d, task));
     };
+    crate::holds::due_accounts(d, crate::daemon::now_ms());
     let w = d.world().map_err(|e| e.to_string())?;
     let t = w
         .tasks
         .get(&TaskId(task))
         .ok_or_else(|| format!("no task #{task}"))?;
     let target = d.move_target(&w, t, &wait.account, to, force)?;
+    // An account waiting for its check takes one task: claimed with the move.
+    if !crate::holds::claim_check(d, &target, task, crate::daemon::now_ms()) {
+        return Err(format!("another task is checking {target} now"));
+    }
     if !d.provider_waits.request(task, &target) {
+        crate::holds::unclaim(d, &target, task);
         return Err(format!("task #{task} stopped waiting meanwhile"));
     }
     Ok(target)

@@ -1343,15 +1343,20 @@ fn status_line(meta: &Value) -> String {
     }
 }
 
-/// One turn: the adapter's events become stored messages, in order.
-fn turn(d: &Arc<Daemon>, id: u64, text: &str, newest: u64) -> Option<String> {
-    let mut rec = Rec::new(id, newest);
-    let say = |t: &str| notice(d, id, t, "failed", newest);
-    let Ok(Some(s)) = d.store.owner_session(id) else {
-        return None;
-    };
+/// Resolve the same checkout and resumable conversation for a turn or an app handoff.
+/// A turn excludes its new message when deciding whether the conversation has begun.
+fn target(
+    d: &Arc<Daemon>,
+    s: &OwnerSessionRow,
+    newest: u64,
+) -> Option<(
+    crate::config::ProjectCfg,
+    std::path::PathBuf,
+    Option<String>,
+)> {
+    let id = s.id;
     let task = s.task.map(TaskId);
-    let found = match task {
+    match task {
         // A help chat reads a detached checkout of the project's base, never a task worktree
         // (an owner-action task has none), and has its own agent session.
         Some(task) if s.kind == crate::owneraction_help::KIND => d.world().ok().and_then(|w| {
@@ -1380,7 +1385,7 @@ fn turn(d: &Arc<Daemon>, id: u64, text: &str, newest: u64) -> Option<String> {
                 // A steps chat has its own agent session, never the task agent's.
                 Some(s.adapter_session.clone()).filter(|a| !a.is_empty())
             } else if s.adapter_session.is_empty() {
-                // The task agent's latest session is the chat's start only on the project's own
+                // The task agent's latest session is the chat's start only on the task's own
                 // account and only before the conversation has begun: another account cannot
                 // resume it, and a later fresh start is given the transcript instead.
                 let begun = d
@@ -1389,7 +1394,7 @@ fn turn(d: &Arc<Daemon>, id: u64, text: &str, newest: u64) -> Option<String> {
                     .unwrap_or_default()
                     .iter()
                     .any(|m| m.id < newest && (m.kind == "owner" || m.kind == "agent"));
-                if begun || s.account != d.account_of(t.project) {
+                if begun || s.account != d.account_of_task(t) {
                     None
                 } else {
                     crate::attention::session_for(d, task)
@@ -1454,17 +1459,32 @@ fn turn(d: &Arc<Daemon>, id: u64, text: &str, newest: u64) -> Option<String> {
                 )
             })
         }
-        None if s.kind == crate::release_setup::KIND => crate::release_setup::project_of(d, &s)
-            .map(|p| {
+        None if s.kind == crate::release_setup::KIND => {
+            crate::release_setup::project_of(d, s).map(|p| {
                 let wt = crate::release_setup::checkout(d, id, &p);
                 (
                     p,
                     wt,
                     Some(s.adapter_session.clone()).filter(|a| !a.is_empty()),
                 )
-            }),
+            })
+        }
         None => None,
+    }
+}
+
+mod handoff;
+pub use handoff::handoff;
+
+/// One turn: the adapter's events become stored messages, in order.
+fn turn(d: &Arc<Daemon>, id: u64, text: &str, newest: u64) -> Option<String> {
+    let mut rec = Rec::new(id, newest);
+    let say = |t: &str| notice(d, id, t, "failed", newest);
+    let Ok(Some(s)) = d.store.owner_session(id) else {
+        return None;
     };
+    let task = s.task.map(TaskId);
+    let found = target(d, &s, newest);
     let Some((project, wt, before)) = found else {
         say("the task or its project is gone");
         return None;

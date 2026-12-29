@@ -80,6 +80,9 @@ pub fn clean_env(
             }
         }
     }
+    if let Some((k, v)) = mason_platform::process::coverage_profile(parent) {
+        put(&k, v);
+    }
     let mut needed = vec![];
     crate::node_run::pass_needed_env(&mut needed, needs, parent);
     for (k, v) in needed {
@@ -169,6 +172,27 @@ mod tests {
         for gone in ["SSH_AUTH_SOCK", "GH_TOKEN", "AWS_SECRET_ACCESS_KEY", "BAZ"] {
             assert_eq!(get(gone), None, "{gone}");
         }
+    }
+
+    #[test]
+    fn the_profile_path_is_passed_only_under_the_coverage_job() {
+        let profile = |covmap: Option<&str>| {
+            let parent = |k: &str| match k {
+                "MASON_COVMAP" => covmap.map(String::from),
+                "LLVM_PROFILE_FILE" => Some("/work/t1/p-%p-%m.profraw".to_string()),
+                _ => None,
+            };
+            clean_env(&parent, &[], &[])
+                .into_iter()
+                .find(|(n, _)| n == "LLVM_PROFILE_FILE")
+                .map(|(_, v)| v)
+        };
+        assert_eq!(
+            profile(Some("1")).as_deref(),
+            Some("/work/t1/p-%p-%m.profraw")
+        );
+        assert_eq!(profile(None), None);
+        assert_eq!(profile(Some("")), None);
     }
 
     #[test]

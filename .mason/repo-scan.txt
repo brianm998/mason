@@ -11,6 +11,7 @@ daemon-timers | builtin:daemon-timers | DaemonConfig's fields, TIMERS in it/test
 long-windows | builtin:long-windows | crates/daemon/tests/it
 lint-rows | builtin:lint-rows | every file a row of docs/exit-scripts/lint.toml names | crates/daemon/tests/it/exit_lint.rs
 bare-spawns | python3 -I scripts/exit/s2880-spawns.py | crates/daemon/src
+shrunk-scripts | python3 -I scripts/check-shrunk-scripts.py | scripts/exit, scripts, .github, .mason, every tracked file name
 s1052 | bash scripts/exit/s1052.sh | clients/swift/Sources
 s1225 | bash scripts/exit/s1225.sh | crates/daemon/src/suites
 s1249 | bash scripts/exit/s1249.sh | crates/cli/tests

@@ -1,6 +1,6 @@
 # 3116: the test step and landing apply the testing level
 
-Status: accepted (task 3303).
+Status: accepted (task 3303). Amended by 4060: a filed `full` narrows in the test step.
 
 **Decision.** Effective level = filed level, widened (never narrowed) by what the changed files
 want, unless `override`. Widening: C0 code → at least `medium`; paths no coverage pick can place or

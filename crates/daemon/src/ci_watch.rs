@@ -2003,7 +2003,33 @@ fn file_task(
         urgent: f.urgent,
         signatures: f.signatures.clone(),
     };
+    // What the incident of this break is told (task 4320).
+    let at = f.at.sha.clone();
+    let named: Vec<String> = f
+        .signatures
+        .iter()
+        .filter(|s| !s.starts_with(rules::ERROR_SIG))
+        .map(|s| rules::short(s).to_string())
+        .collect();
+    let compile = f
+        .signatures
+        .iter()
+        .find_map(|s| s.strip_prefix(rules::ERROR_SIG))
+        .unwrap_or("");
+    let red_of = |error: &str, output: &str| {
+        let mut red = crate::incident::Red::new(pid, &f.workflow, &at);
+        red.names = named.clone();
+        red.urgent = f.urgent;
+        (red, error.to_string(), output.to_string())
+    };
+    let join = |t: u64, error: &str, output: &str| {
+        let (mut red, error, output) = red_of(error, output);
+        red.error = &error;
+        red.output = &output;
+        crate::incident::attach(d, t, &red);
+    };
     if let Some(t) = attach_to_run(d, pid, &attached) {
+        join(t, compile, "");
         return Ok(Some(t));
     }
     // One ticket per workflow and commit: another run of it, or another job, is listed there.
@@ -2016,9 +2042,16 @@ fn file_task(
                 ..attached.clone()
             },
         );
+        join(t, compile, "");
         return Ok(Some(t));
     }
     let (heading, tail) = failure_text(src, f.at.job);
+    // A raw log tail's first line is too often the runner's own: only an error excerpt tells.
+    let first = if f.signatures.is_empty() && heading.starts_with("Error lines") {
+        crate::base_fix_once::first_error(std::slice::from_ref(&tail))
+    } else {
+        compile.to_string()
+    };
     // The same failure as an open ticket of this run: attach, file nothing (task 1577).
     if f.signatures.is_empty() {
         if let Some(t) = same_run_twin(d, pid, f, &tail).or_else(|| same_job_twin(d, pid, f)) {
@@ -2033,6 +2066,7 @@ fn file_task(
                     signatures: vec![],
                 },
             );
+            join(t, &first, &tail);
             return Ok(Some(t));
         }
     }
@@ -2167,18 +2201,27 @@ fn file_task(
     } else {
         format!(": {}", title_shorts.join(", "))
     };
-    let task = emit_task(
+    let (mut incident, error, output) = red_of(&first, &tail);
+    incident.error = &error;
+    incident.output = &output;
+    incident.evidence = format!("Also red: {key} ({})", f.at.url);
+    let title = format!("{key} red on {base}{what}");
+    let task = crate::incident::report(
         d,
-        pid,
-        format!("{key} red on {base}{what}"),
-        body,
-        if f.urgent {
-            Priority::Urgent
-        } else {
-            Priority::Normal
+        &incident,
+        || None,
+        || {
+            Some(crate::incident::Filing {
+                priority: if f.urgent {
+                    Priority::Urgent
+                } else {
+                    Priority::Normal
+                },
+                proposed: f.proposed,
+                ..crate::incident::Filing::urgent(title, body)
+            })
         },
-        f.proposed,
-    )?;
+    );
     let mut red = vec![(key, f.at.run, f.at.job)];
     if !f.also.is_empty() {
         for j in src.jobs(f.at.run).unwrap_or_default() {

@@ -11,8 +11,8 @@ use crate::support;
 use mason_core::TaskId;
 use mason_scheduler::{Needs, Rank};
 use serde_json::{json, Value};
-use support::lw::*;
 use std::time::Duration;
+use support::lw::*;
 use support::*;
 
 #[test]
@@ -141,8 +141,7 @@ fn the_question_stops_waiting_for_a_slot_when_the_cause_cap_is_reached() {
         rows.into_iter().min_by_key(|b| b.id).unwrap()
     };
     assert!(first().finished_at.is_none());
-    w.d.landing()
-        .advance_cause_clock(Duration::from_secs(3600));
+    w.d.landing().advance_cause_clock(Duration::from_secs(3600));
     wait_for("the batch to end at its cap", 120, || {
         first().finished_at.is_some()
     });

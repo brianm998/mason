@@ -49,6 +49,15 @@ fn message_of(w: &W, t: TaskId) -> String {
 
 #[test]
 fn a_red_fix_lands_first_in_a_batch_of_its_own_and_the_other_task_waits() {
+    check_red_lane("");
+}
+
+#[test]
+fn a_red_fix_keeps_its_lane_with_the_red_pause_off() {
+    check_red_lane("red_pause_max_s = 0\n");
+}
+
+fn check_red_lane(extra: &str) {
     let dir = tempfile::tempdir().unwrap().keep();
     let gate = dir.join("gate");
     std::fs::write(&gate, "").unwrap();
@@ -61,7 +70,8 @@ fn a_red_fix_lands_first_in_a_batch_of_its_own_and_the_other_task_waits() {
         ),
         1,
     );
-    let w = world(TOML, &[("checks.sh", &checks)]);
+    let w = world_with(TOML, &|_| extra.into(), &[("checks.sh", &checks)]);
+    assert_eq!(w.d.project(pid(&w)).unwrap().red_lane_max_s, 10_800);
     w.d.landing().set_draining(true);
     let other = w.task("other work", &[("o/other.txt", "1")]);
     let fix = w.task_with("the fix", &[("x/fix.txt", "1")], mark_red);

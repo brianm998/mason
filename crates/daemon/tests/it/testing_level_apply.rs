@@ -255,3 +255,166 @@ fn a_smoke_task_still_runs_a_suite_that_needs_nothing() {
 fn a_none_task_still_runs_a_suite_that_needs_nothing() {
     red_guard_sends_back("none");
 }
+
+/// Writes what ran it and its arguments down, and passes one test.
+const RUN: &str = r#"log="$1"; shift
+echo "$*" >> "$log"
+echo "test tests::quick ... ok"
+"#;
+
+/// A two-package workspace whose cargo suite narrows; `other` holds the regression set's test.
+const CARGO_DEF: &str = r#"schema = 1
+start = "develop"
+
+[resource.compile]
+count = 1
+
+[step.develop]
+type = "agent"
+category = "developing"
+next = "test"
+
+[step.test]
+type = "test"
+category = "testing"
+suites = ["cargo-workspace"]
+uses = { compile = 1 }
+on_red = "develop"
+max_rounds = 2
+next = "land"
+
+[step.land]
+type = "landing"
+category = "landing"
+
+[suite.cargo-workspace]
+command = "sh run.sh LOG whole"
+dev_command = "sh run.sh LOG step {tests_for_change}"
+narrow_packages = true
+parser = "regex"
+pass_regex = '^test (.+) \.\.\. ok$'
+fail_regex = '^test (.+) \.\.\. FAILED$'
+min_tests = 1
+level = "unit"
+
+[binding.unit]
+when = ["development", "test_step"]
+
+[impact]
+"crates/**" = ["cargo-workspace"]
+"#;
+
+const BATCH: &str = "mode = \"direct\"\nwindow = \"1s\"\nmax_size = 1\n\
+    [[tier]]\nname = \"batch\"\nsuites = [\"cargo-workspace\"]\n";
+
+/// The argument lines a landed task's runs wrote, and its level line. `step` holds the narrowed
+/// runs (`dev_command`, the test step's alone here), `whole` the runs of the whole suite.
+struct Ran {
+    step: Vec<String>,
+    whole: Vec<String>,
+    line: String,
+}
+
+/// Lands a task filed `full`, with the task overrides `more`, whose change is `edit`.
+fn land_full(edit: &str, more: &[(&str, &str)]) -> Ran {
+    let dir = tempfile::tempdir().unwrap();
+    let log = dir.path().join("ran");
+    let go = dir.path().join("go");
+    let wait = format!(
+        "while [ ! -e {go} ]; do sleep 0.1; done && {edit} && git add -A && git -c user.name=t -c user.email=t@t commit -qm change",
+        go = go.display()
+    );
+    let s = Scratch::new(
+        "false",
+        json!({"steps": {"develop": [[
+            {"sh": wait},
+            {"call": {"tool": "submit_change", "args": {"summary": "change", "head": "$HEAD"}}}
+        ]]}}),
+    );
+    let def = CARGO_DEF.replace("LOG", &log.display().to_string());
+    let manifest = |name: &str| {
+        format!("[package]\nname = \"{name}\"\nversion = \"0.1.0\"\nedition = \"2021\"\n")
+    };
+    let lib = "#[cfg(test)]\nmod tests {\n    #[test]\n    fn quick() {}\n}\n";
+    s.push_files(
+        &[
+            (".mason/mason.toml", &def),
+            (".mason/landing.toml", BATCH),
+            ("run.sh", RUN),
+            (
+                "Cargo.toml",
+                "[workspace]\nmembers = [\"crates/pk\", \"crates/other\"]\nresolver = \"2\"\n",
+            ),
+            ("crates/pk/Cargo.toml", &manifest("pk")),
+            ("crates/pk/src/lib.rs", lib),
+            ("crates/other/Cargo.toml", &manifest("other")),
+            ("crates/other/src/lib.rs", lib),
+            (".gitignore", "Cargo.lock\ntarget\n"),
+            (
+                ".mason/regression-tests.txt",
+                "-p other --lib -- tests::quick\n",
+            ),
+        ],
+        "project setup",
+    );
+    let d = s.start();
+    let t = file_task_as(&d, "Full", "Do it.", true, TrustSource::Owner, false);
+    for (k, v) in [("testing.level", "full")].iter().chain(more) {
+        d.store.set_task_override(t.0, k, v, "owner", 1).unwrap();
+    }
+    std::fs::write(&go, "").unwrap();
+    wait_state(&d, t, State::Landed, 240);
+    let ran = std::fs::read_to_string(&log).unwrap_or_default();
+    let of = |who: &str| -> Vec<String> {
+        ran.lines()
+            .filter(|l| l.split(' ').next() == Some(who))
+            .map(str::to_string)
+            .collect()
+    };
+    Ran {
+        step: of("step"),
+        whole: of("whole"),
+        line: std::fs::read_to_string(d.cfg.task_dir(t.0).join(mason_daemon::suites::LEVEL_FILE))
+            .unwrap(),
+    }
+}
+
+const EDIT_PK: &str = "echo '// x' >> crates/pk/src/lib.rs";
+
+#[test]
+fn a_task_filed_full_narrows_in_the_test_step_with_the_regression_set() {
+    let r = land_full(EDIT_PK, &[]);
+    assert_eq!(
+        r.step,
+        ["step -p pk --lib", "step -p other --lib -- tests::quick"]
+    );
+    assert_eq!(
+        r.line,
+        "testing level: full: selected tests now, everything at landing"
+    );
+}
+
+#[test]
+fn a_batch_with_a_full_member_runs_everything() {
+    // The test step narrowed, so the only whole run is the batch's.
+    let r = land_full(EDIT_PK, &[]);
+    assert!(!r.step.is_empty());
+    assert_eq!(r.whole.len(), 1, "{:?}", r.whole);
+}
+
+#[test]
+fn a_level_widened_to_full_still_runs_whole() {
+    // A migration has no measured pick, though the selection would name its package.
+    let r = land_full("echo '// x' > crates/pk/src/migrations.rs", &[]);
+    assert!(r.step.is_empty(), "{:?}", r.step);
+    assert!(!r.whole.is_empty());
+    assert_eq!(r.line, "testing level: full");
+}
+
+#[test]
+fn full_with_override_still_runs_whole() {
+    let r = land_full(EDIT_PK, &[("testing.override", "true")]);
+    assert!(r.step.is_empty(), "{:?}", r.step);
+    assert!(!r.whole.is_empty());
+    assert_eq!(r.line, "testing level: full (override)");
+}

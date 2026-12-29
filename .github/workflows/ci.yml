@@ -94,6 +94,9 @@ jobs:
       - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
       - if: steps.landed.outputs.landed_lint != 'true'
         run: cargo fmt --all --check
+      # The files `cargo fmt` never reaches: those of a generated module list (decision 3691).
+      - if: steps.landed.outputs.landed_lint != 'true'
+        run: bash scripts/check-fmt.sh
       - if: steps.landed.outputs.landed_lint != 'true'
         run: cargo clippy --workspace --all-targets -- -D warnings
       - if: steps.landed.outputs.landed_lint != 'true'

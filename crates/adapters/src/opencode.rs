@@ -92,6 +92,9 @@ impl OpencodeAdapter {
             .arg("--version")
             .env_clear()
             .env("PATH", path)
+            .envs(mason_platform::process::coverage_profile(&|k| {
+                std::env::var(k).ok()
+            }))
             .output()
             .map_err(AdapterError::Spawn)?;
         let text = String::from_utf8_lossy(&out.stdout).to_string();

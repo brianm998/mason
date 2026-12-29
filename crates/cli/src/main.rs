@@ -60,6 +60,7 @@ mod disk;
 mod doctor;
 mod editcheck;
 mod guard;
+mod handoff;
 mod hookbash;
 mod hosts;
 mod init;
@@ -201,7 +202,7 @@ mason: command-line client for the MASON pipeline
   mason diagnosis show <id> [--follow]  one diagnosis: subject, state, model, the agent's transcript (--follow: keep printing as it grows); <id> is its number or the live-.. key of a running one
   mason diagnosis chat <id> [--access read_only|write]   open (or return) the owner session about it (owner only)
   mason session list [--all] [--task N] | open <task> [--confirm] [--account A] [--model M] [--effort E] [--access read_only|write]
-                                      | show <id> [--after N] | send <id> <text|-> [--no-wait] [--answers <msg>] | end <id> | reopen <id>
+                                      | handoff <id> [--print] | show <id> [--after N] | send <id> <text|-> [--no-wait] [--answers <msg>] | end <id> | reopen <id>
                                       | set <id> [--account A] [--model M] [--effort E] [--access read_only|write] | choices
                                       the owner's chat sessions with an agent (what the monitor's dialog does)
   mason health pipeline [--json] | health check | health history [--limit N]
@@ -447,6 +448,18 @@ fn run_session(s: &Value) -> i32 {
     match sid {
         Some(i) => println!("Resuming the {provider} session {i} in {wt}"),
         None => println!("No session to resume; starting a fresh {provider} one in {wt}"),
+    }
+    let missing: Vec<&str> = s["missing"]
+        .as_array()
+        .into_iter()
+        .flatten()
+        .filter_map(|x| x.as_str())
+        .collect();
+    if !missing.is_empty() {
+        println!(
+            "A step's {provider} session also has these, which this shell may not: {}",
+            missing.join(", ")
+        );
     }
     let mut cmd = std::process::Command::new(&argv[0]);
     cmd.args(&argv[1..]).current_dir(&wt);
@@ -3032,6 +3045,16 @@ fn main() {
                         println!("--- drafted first message ---\n{t}");
                     }
                 }
+                "handoff" => {
+                    let print = a.flag("--print");
+                    let id = sid(&mut a);
+                    finish(&a);
+                    let r = or_die(d.call("POST", &format!("/sessions/{id}/handoff"), Some(&json!({}))));
+                    if print {
+                        return println!("{r:#}");
+                    }
+                    exit(handoff::run(&r));
+                }
                 "show" => {
                     let id = sid(&mut a);
                     let after = a.opt("--after").unwrap_or_else(|| "0".into());
@@ -3125,7 +3148,7 @@ fn main() {
                     }
                 }
                 other => die(&format!(
-                    "mason session {other:?}: list, open, show, send, stop, end, reopen, set or choices"
+                    "mason session {other:?}: list, open, handoff, show, send, stop, end, reopen, set or choices"
                 )),
             }
         }
