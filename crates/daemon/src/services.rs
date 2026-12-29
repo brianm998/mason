@@ -19,9 +19,25 @@ pub fn token(r: &str) -> Result<TokenRef, String> {
 }
 
 fn github(api: &str, repo: &str, tok: &str, workflow: Option<String>) -> Result<GitHub, String> {
-    let mut g = GitHub::new(Arc::new(Curl::default()), api, repo, token(tok)?);
+    let mut g = GitHub::new(Arc::new(Curl::default()), api, repo, token(tok)?)
+        .with_kept(&kept(api, repo, tok));
     g.workflow = workflow;
     Ok(g)
+}
+
+/// What earlier looks learned of a repository through one token reference: a `GitHub` is built
+/// for each look, and without this it would ask again who its token belongs to every time.
+fn kept(api: &str, repo: &str, tok: &str) -> mason_adapters::github::Kept {
+    use std::collections::HashMap;
+    use std::sync::Mutex;
+    type Key = (String, String, String);
+    static KEPT: Mutex<Option<HashMap<Key, mason_adapters::github::Kept>>> = Mutex::new(None);
+    KEPT.lock()
+        .unwrap_or_else(|e| e.into_inner())
+        .get_or_insert_with(Default::default)
+        .entry((api.into(), repo.into(), tok.into()))
+        .or_default()
+        .clone()
 }
 
 fn infra_of(c: Option<&CiCfg>) -> Option<Vec<String>> {
