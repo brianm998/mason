@@ -15121,21 +15121,13 @@ impl Runner {
                 None
             };
             let mut pick = |tree: &str| {
-                crate::suites::picked_since_over(
-                    def,
-                    suite,
-                    wt,
-                    tree,
-                    &pkgs,
-                    &known,
-                    only.as_ref(),
-                )
-                .map(|(picked, files)| {
-                    over.extend(files);
-                    picked
-                })
-                .map_err(|why| run_whole.push(why))
-                .ok()
+                crate::suites::picked_since_over(def, suite, wt, tree, &pkgs, &known, only.as_ref())
+                    .map(|(picked, files)| {
+                        over.extend(files);
+                        picked
+                    })
+                    .map_err(|why| run_whole.push(why))
+                    .ok()
             };
             // What the member's runs passed on trees it may have no green step on: the
             // selection says what has changed since each.
