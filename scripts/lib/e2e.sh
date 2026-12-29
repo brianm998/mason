@@ -54,9 +54,7 @@ e2e_env() {
   done
   # Symlink named programs only. The cargo shim and a developer's agents
   # can live alongside unrelated programs in the same PATH directory.
-  # python3 by name: /usr/bin's is Xcode's shim, slow to start in a new TMPDIR and an older Python
-  # than the one the fixtures and example plugins were run with.
-  for tool in cargo rustup rustc rustdoc rustfmt cargo-fmt clippy-driver cargo-clippy python3 swift java gradle $extra; do
+  for tool in cargo rustup rustc rustdoc rustfmt cargo-fmt clippy-driver cargo-clippy swift java gradle $extra; do
     src=$(type -P "$tool") || continue
     case "$src" in /*) ln -s "$src" "$dir/tools/$tool" ;; esac
   done

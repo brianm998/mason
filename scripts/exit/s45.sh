@@ -95,7 +95,7 @@ TOML
 start_daemon
 
 echo "== 1. a step printing every 200 ms for 10 s, watched over the WebSocket"
-python3 "$ws" watch "$port" 0 30 "$root/ws.jsonl" &
+python3 "$ws" watch "$root/d/daemon.json" 0 30 "$root/ws.jsonl" &
 watcher=$!
 t1=$(add "slow one")
 wait_for 20 "the slow step to start counting" ge "$t1" "d['output']['lines']" 5

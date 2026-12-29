@@ -1,6 +1,7 @@
 # SPDX-License-Identifier: GPL-3.0-or-later
 # A minimal WebSocket client for the s45 exit test (standard library only; proto3 JSON frames).
-#   wsclient.py watch PORT TASK SECONDS OUTFILE   record StepProgress pushes (reconnecting) as JSON lines
+#   wsclient.py watch DAEMON_JSON TASK SECONDS OUTFILE   record StepProgress pushes (reconnecting) as
+#                                                 JSON lines; a restarted daemon has a new port
 #   wsclient.py snap PORT TASK                    print the progress cell the task's view carries
 import base64, json, os, socket, struct, sys, time
 
@@ -107,12 +108,13 @@ def flat(c):
     }
 
 
-def watch(port, task, seconds, out):
+def watch(daemon_json, task, seconds, out):
     end = time.time() + seconds
     with open(out, "a") as f:
         while time.time() < end:
             try:
-                ws = Ws(port)
+                with open(daemon_json) as d:
+                    ws = Ws(json.load(d)["port"])
                 hello(ws, task)
                 while time.time() < end:
                     m = ws.recv()
@@ -129,7 +131,7 @@ def watch(port, task, seconds, out):
                     elif "view" in m:
                         f.write(json.dumps({"kind": "view", "t": t}) + "\n")
                     f.flush()
-            except OSError:
+            except (OSError, ValueError):  # ValueError: daemon.json is being written
                 time.sleep(0.2)
 
 
@@ -149,6 +151,6 @@ def snap(port, task):
 
 if __name__ == "__main__":
     if sys.argv[1] == "watch":
-        watch(int(sys.argv[2]), int(sys.argv[3]), float(sys.argv[4]), sys.argv[5])
+        watch(sys.argv[2], int(sys.argv[3]), float(sys.argv[4]), sys.argv[5])
     else:
         snap(int(sys.argv[2]), int(sys.argv[3]))
