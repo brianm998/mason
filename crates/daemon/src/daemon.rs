@@ -2055,23 +2055,33 @@ impl Daemon {
 
     /// What the provider proxy would ask for on behalf of a queued task.
     pub fn proxy_request(&self, t: &Task) -> crate::proxy::Request {
-        let project = self.project(t.project);
+        let resume_on = self
+            .chosen_account(t.id)
+            .filter(|a| self.accounts.iter().any(|x| &x.name == a));
+        self.project_request(t.project, resume_on)
+    }
+
+    /// [`Self::proxy_request`] for a project: what a task of it with no session of its own
+    /// (`resume_on` none) asks for.
+    pub(crate) fn project_request(
+        &self,
+        pid: ProjectId,
+        resume_on: Option<String>,
+    ) -> crate::proxy::Request {
+        let project = self.project(pid);
         let agent = project.map(|p| p.agent()).unwrap_or_default();
-        let def = self.current_def(t.project);
+        let def = self.current_def(pid);
         let step = def
             .steps
             .iter()
             .find(|s| s.kind == mason_definition::StepType::Agent);
         let name = step.map_or_else(String::new, |s| s.name.clone());
-        let resume_on = self
-            .chosen_account(t.id)
-            .filter(|a| self.accounts.iter().any(|x| &x.name == a));
         // Only the adapters whose CLI can be started; a task that already has an account keeps
         // its provider.
         let adapters = if resume_on.is_some() {
             agent.adapters()
         } else {
-            crate::agentbin::startable(self, t.project, agent.adapters())
+            crate::agentbin::startable(self, pid, agent.adapters())
         };
         crate::proxy::Request {
             min_tier: agent
@@ -2086,19 +2096,47 @@ impl Daemon {
             prefer: agent.preferred,
             pin: agent.account,
             allowed: agent.accounts,
-            policy: self.llm_policy_for(t.project),
-            routing: self.llm_routing_for(t.project),
+            policy: self.llm_policy_for(pid),
+            routing: self.llm_routing_for(pid),
             starts: self.recent_start_counts(),
         }
     }
 
-    /// Every account's state for the proxy, for a task: held, paused (the usage pace or the
+    /// Does the account's next session cost extra money ([`crate::proxy::costs_extra`])?
+    /// The store is read only for the account kinds whose cost depends on use.
+    fn account_extra(&self, a: &crate::providers::Account) -> bool {
+        crate::proxy::costs_extra(a, false)
+            || (crate::proxy::costs_extra(a, true) && self.account_past_limit(a))
+    }
+
+    /// Every account's holds and cost, without sessions, windows or pacing: what
+    /// [`crate::proxy::pacing_lifted`] reads.
+    pub(crate) fn hold_states(
+        &self,
+    ) -> std::collections::BTreeMap<String, crate::proxy::AccountState> {
+        let holds = self.proxy_holds();
+        self.accounts
+            .iter()
+            .map(|a| {
+                let hold = holds.get(&a.name);
+                let st = crate::proxy::AccountState {
+                    held: hold.map(|h| h.0.clone()),
+                    held_spent: hold.is_some_and(|h| h.2),
+                    extra: self.account_extra(a),
+                    ..Default::default()
+                };
+                (a.name.clone(), st)
+            })
+            .collect()
+    }
+
+    /// Every account's state for the proxy, for a task: held, paced (the usage pace or the
     /// parked context; an urgent task is exempt from the pace) and free sessions.
     fn proxy_states(
         &self,
         t: &Task,
         free: &std::collections::HashMap<&str, u32>,
-        holds: &std::collections::HashMap<String, (String, Option<u64>)>,
+        holds: &std::collections::HashMap<String, (String, Option<u64>, bool)>,
         now_s: u64,
         pace: &mut std::collections::HashMap<String, (Option<String>, Option<String>)>,
         w: &mason_engine::World,
@@ -2118,14 +2156,12 @@ impl Daemon {
                         )
                     })
                     .clone();
-                let paused = if exempt { c } else { p.or(c) };
+                let paced = if exempt { c } else { p.or(c) };
                 let hold = holds.get(&a.name);
                 let free_at = hold
                     .and_then(|h| h.1)
                     .map(|ms| crate::holds::when(ms / 1000));
-                // The store is read only for the account kinds whose cost depends on use.
-                let extra = crate::proxy::costs_extra(a, false)
-                    || (crate::proxy::costs_extra(a, true) && self.account_past_limit(a));
+                let extra = self.account_extra(a);
                 let windows = if routed {
                     self.routing_windows_of(a, now_s)
                 } else {
@@ -2135,7 +2171,9 @@ impl Daemon {
                     a.name.clone(),
                     crate::proxy::AccountState {
                         held: hold.map(|h| h.0.clone()),
-                        paused,
+                        held_spent: hold.is_some_and(|h| h.2),
+                        paused: None,
+                        paced,
                         free: free.get(a.name.as_str()).copied().unwrap_or(0),
                         extra,
                         free_at,
@@ -2148,7 +2186,8 @@ impl Daemon {
     }
 
     /// The accounts that hold: name -> why (any hold kind).
-    fn proxy_holds(&self) -> std::collections::HashMap<String, (String, Option<u64>)> {
+    /// Each with its reset and whether it is a spent amount (`credits` or `budget`).
+    fn proxy_holds(&self) -> std::collections::HashMap<String, (String, Option<u64>, bool)> {
         let now = now_ms();
         self.store
             .account_holds()
@@ -2160,7 +2199,8 @@ impl Daemon {
             .filter(|h| crate::holds::kept_from_routing(h, now, self.probes.owner(&h.account)))
             .map(|h| {
                 let why = crate::holds::describe_with(&h, now, self.probes.owner(&h.account));
-                (h.account, (why, h.until_ms))
+                let spent = matches!(h.kind.as_str(), "credits" | "budget");
+                (h.account, (why, h.until_ms, spent))
             })
             .collect()
     }

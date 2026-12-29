@@ -12,6 +12,9 @@
 //! capability the request needs, holds the session of a resumed step elsewhere, is held, is
 //! paused, or has no free session. The first account left is the answer; if none is, the
 //! answer is to wait, with every reason.
+//!
+//! Pacing (a usage window climbing fast, context parked on checks) never blocks the only
+//! provider left (task 4589): see [`pacing_lifted`].
 
 use crate::config::Provider;
 use crate::providers::{Account, Billing, Overage, Tier};
@@ -99,14 +102,22 @@ pub fn costs_extra(a: &Account, past_limit: bool) -> bool {
 
 const RESTRAINT_SKIP: &str = "fiscal restraint: the next session costs extra";
 const FREE_AT: &str = " | free at ";
+/// What is said of a paced account that is used all the same ([`pacing_lifted`]).
+pub const LIFTED_NOTE: &str = "used because the other accounts are out";
 
 /// What the daemon knows of one account right now.
 #[derive(Clone, Debug, Default, PartialEq)]
 pub struct AccountState {
     /// Why the account is held (any hold kind), if it is.
     pub held: Option<String>,
+    /// The hold is a spent amount (`credits` or `budget`). It can last weeks, so it does not
+    /// count as an account being out when pacing is decided ([`pacing_lifted`]).
+    pub held_spent: bool,
     /// Why the account is paused, if it is.
     pub paused: Option<String>,
+    /// Why the usage pace or the parked context holds new work off the account. Unlike the
+    /// other reasons it gives way when no other account is left ([`pacing_lifted`]).
+    pub paced: Option<String>,
     /// Sessions free to promise.
     pub free: u32,
     /// The account's next session costs extra money ([`costs_extra`]).
@@ -429,8 +440,31 @@ pub fn held_fallback(
     }
     usable
         .into_iter()
-        .find(|a| st(a).paused.is_none() && st(a).free > 0)
+        .find(|a| st(a).paused.is_none() && st(a).paced.is_none() && st(a).free > 0)
         .map(|a| a.name.clone())
+}
+
+/// Does pacing give way on `a` for this request: is every other account it may structurally
+/// use held, and at least one? A spent `credits` or `budget` hold is left out of that count. An
+/// account that is only full or only paced is not held. Never for an account that is itself
+/// held, or whose next session costs extra. Says nothing of whether `a` is paced or free.
+pub fn pacing_lifted(
+    accounts: &[Account],
+    states: &BTreeMap<String, AccountState>,
+    req: &Request,
+    a: &Account,
+) -> bool {
+    let st = state_of(states, a);
+    if st.held.is_some() || st.extra || structural_skip(a, req).is_some() {
+        return false;
+    }
+    let mut others = accounts
+        .iter()
+        .filter(|o| o.name != a.name && structural_skip(o, req).is_none())
+        .map(|o| state_of(states, o))
+        .filter(|o| !(o.held.is_some() && o.held_spent))
+        .peekable();
+    others.peek().is_some() && others.all(|o| o.held.is_some())
 }
 
 /// Why `a` cannot take the request now, or `None` when it can.
@@ -442,15 +476,19 @@ fn skip_reason(
     if let Some(why) = structural_skip(a, req) {
         return Some(why);
     }
-    let st = states.get(&a.name).cloned().unwrap_or_default();
+    state_skip(a, state_of(states, a), req)
+}
+
+/// [`skip_reason`] once the account fits the request: what its state says.
+fn state_skip(a: &Account, st: &AccountState, req: &Request) -> Option<String> {
     let at = st
         .free_at
         .as_ref()
         .map_or(String::new(), |t| format!("{FREE_AT}{t}"));
-    if let Some(h) = st.held {
+    if let Some(h) = &st.held {
         return Some(format!("held: {h}{at}"));
     }
-    if let Some(p) = st.paused {
+    if let Some(p) = st.paused.as_ref().or(st.paced.as_ref()) {
         return Some(format!("paused: {p}{at}"));
     }
     if st.free == 0 {
@@ -482,6 +520,29 @@ pub fn select(
                 skipped.push((a.name.clone(), why));
             }
             None => usable.push(a),
+        }
+    }
+    // Pacing never blocks the only provider left (task 4589). At most one account can have
+    // every other one held.
+    if usable.is_empty() {
+        let lifted = walk_order(accounts, req).into_iter().find(|a| {
+            state_of(states, a).paced.is_some() && pacing_lifted(accounts, states, req, a)
+        });
+        if let Some(a) = lifted {
+            let unpaced = AccountState {
+                paced: None,
+                ..state_of(states, a).clone()
+            };
+            if let Some(i) = skipped.iter().position(|(n, _)| n == &a.name) {
+                match state_skip(a, &unpaced, req) {
+                    Some(why) => skipped[i].1 = format!("{why} (climbing fast; {LIFTED_NOTE})"),
+                    None => {
+                        skipped.remove(i);
+                        at.remove(i);
+                        usable.push(a);
+                    }
+                }
+            }
         }
     }
     if usable.is_empty() {
@@ -986,6 +1047,100 @@ mod tests {
         r.pin = Some("second".into());
         held(&mut s, "late");
         assert_eq!(held_fallback(&three(), &s, &r).as_deref(), Some("second"));
+    }
+
+    fn pair() -> Vec<Account> {
+        vec![
+            acct("main", Some(1), Tier::Frontier),
+            acct("spare", Some(2), Tier::Frontier),
+        ]
+    }
+
+    /// `main` held, `spare` climbing.
+    fn main_out_spare_paced() -> BTreeMap<String, AccountState> {
+        let mut s = free(&["main", "spare"]);
+        s.get_mut("main").unwrap().held = Some("limit".into());
+        s.get_mut("spare").unwrap().paced = Some("Held: window out".into());
+        s
+    }
+
+    #[test]
+    fn a_paced_account_is_used_when_the_other_is_held_in_every_routing_mode() {
+        for routing in Routing::ALL {
+            let r = Request { routing, ..req() };
+            let c = select(&pair(), &main_out_spare_paced(), &r);
+            assert_eq!(c.account(), Some("spare"), "{routing:?} {c:?}");
+        }
+    }
+
+    #[test]
+    fn a_paced_account_is_refused_while_the_other_is_not_held() {
+        let open = AccountState {
+            free: 1,
+            ..Default::default()
+        };
+        let full = AccountState::default();
+        let mut s = main_out_spare_paced();
+        s.insert("main".into(), open);
+        assert_eq!(select(&pair(), &s, &req()).account(), Some("main"));
+        s.insert("main".into(), full);
+        let c = select(&pair(), &s, &req());
+        assert_eq!(c.account(), None, "{c:?}");
+        s.get_mut("main").unwrap().free = 1;
+        s.get_mut("main").unwrap().paced = Some("Held: window out".into());
+        let c = select(&pair(), &s, &req());
+        assert_eq!(c.account(), None, "{c:?}");
+    }
+
+    #[test]
+    fn a_spent_credits_or_budget_hold_does_not_lift_pacing() {
+        let mut s = main_out_spare_paced();
+        s.get_mut("main").unwrap().held_spent = true;
+        assert_eq!(select(&pair(), &s, &req()).account(), None);
+        // With a held account besides it, the rule applies.
+        let mut three = pair();
+        three.push(acct("other", Some(3), Tier::Frontier));
+        s.insert(
+            "other".into(),
+            AccountState {
+                held: Some("limit".into()),
+                ..Default::default()
+            },
+        );
+        assert_eq!(select(&three, &s, &req()).account(), Some("spare"));
+    }
+
+    #[test]
+    fn the_only_usable_account_stays_paced() {
+        let mut r = req();
+        r.pin = Some("spare".into());
+        let c = select(&pair(), &main_out_spare_paced(), &r);
+        assert_eq!(c.account(), None, "{c:?}");
+        assert_eq!(wait_sentence(c.skipped()), "Held: window out");
+    }
+
+    #[test]
+    fn lifting_pacing_never_starts_a_session_that_costs_extra() {
+        let mut s = main_out_spare_paced();
+        s.get_mut("spare").unwrap().extra = true;
+        for policy in [Policy::FiscalRestraint, Policy::Speed] {
+            let r = Request { policy, ..req() };
+            let c = select(&pair(), &s, &r);
+            assert_eq!(c.account(), None, "{policy:?} {c:?}");
+        }
+    }
+
+    #[test]
+    fn a_full_account_that_pacing_lets_through_waits_as_full() {
+        let mut s = main_out_spare_paced();
+        s.get_mut("spare").unwrap().free = 0;
+        let c = select(&pair(), &s, &req());
+        let text = skipped_text(c.skipped());
+        assert!(
+            text.contains("spare: full: no free session (climbing fast; used because"),
+            "{text}"
+        );
+        assert!(!text.contains("window out"), "{text}");
     }
 
     fn mixed() -> Vec<Account> {
