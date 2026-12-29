@@ -480,7 +480,10 @@ impl GitHubRelease {
         if end != RunEnd::Cancelled {
             return Some(end);
         }
-        let runnerless = only_for_want_of_a_runner(&self.failed_of(s));
+        let failed = self.failed_of(s);
+        // Beside a job that failed on its own, the run failed too (task 4333).
+        let runnerless = only_for_want_of_a_runner(&failed)
+            || (runnerless_beside_a_failure(&failed) && failed.iter().any(|j| j.infra.is_none()));
         Some(if runnerless { RunEnd::Failed } else { end })
     }
 
@@ -1008,6 +1011,45 @@ impl ReleaseProvider for GitHubRelease {
             accepted,
             refused,
         })
+    }
+
+    fn rerun_jobs(&self, run: &RunRef, jobs: &[String]) -> Result<Vec<(String, String)>, ApiError> {
+        let r = Run::parse(run)?;
+        let mut asked = vec![];
+        let mut refused = None;
+        for s in self.seen(&r)? {
+            let Some(x) = &s.run else { continue };
+            if Self::end_of(x).is_none_or(|e| e == RunEnd::Succeeded) {
+                continue;
+            }
+            // Only a job no runner took: one that ran a step is never run again (3455).
+            let found = jobs.iter().find_map(|name| {
+                s.jobs.iter().find(|j| {
+                    j.name == *name
+                        && j.steps.is_empty()
+                        && Self::unsuccessful(j)
+                        && self.reason_of(j).as_deref() == Some(NEVER_GOT_A_RUNNER)
+                })
+            });
+            let Some(j) = found else { continue };
+            // GitHub also reruns the job's dependants, and the jobs API does not give them.
+            let done = if self.destination_ran(&s.jobs) {
+                Err(invalid(format!(
+                    "a job that depends on {} could repeat a destination upload that already ran",
+                    j.name
+                )))
+            } else {
+                self.gh.rerun_job(j.id)
+            };
+            match done {
+                Ok(()) => asked.push((x.id.to_string(), j.name.clone())),
+                Err(e) => refused = refused.or(Some(e)),
+            }
+        }
+        match refused {
+            Some(e) if asked.is_empty() => Err(e),
+            _ => Ok(asked),
+        }
     }
 
     fn cancel(&self, run: &RunRef) -> Result<bool, ApiError> {

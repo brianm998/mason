@@ -1565,10 +1565,102 @@ fn a_real_failure_or_a_job_that_ran_is_not_rerun() {
             1,
             &[("iOS App", Some(NEVER_GOT_A_RUNNER)), ("Server", other)],
         ));
+        rig.fake.script_attempt(
+            Scenario::FailedAfterUpload,
+            failed_jobs(2, &[("Server", other)]),
+        );
         let fin = rig.runner.start(&rig.job()).unwrap();
         assert_eq!(fin.outcome, ReleaseOutcome::FailedAfterUpload, "{fin:?}");
         assert_eq!(rig.fake.reruns(), 0, "{other:?}");
+        // The dropped job is run again alone; the one that ran never is (task 4333).
+        let want: &[&str] = if other.is_none() { &["iOS App"] } else { &[] };
+        assert_eq!(rig.fake.job_reruns(), want, "{other:?}");
     }
+}
+
+// ---- task 4333: dropped jobs beside a real failure are rerun alone ----
+
+const BESIDE: [(&str, Option<&str>); 2] = [("iOS App", Some(NEVER_GOT_A_RUNNER)), ("Server", None)];
+
+#[test]
+fn a_runnerless_job_beside_a_real_failure_is_rerun_alone() {
+    let rig = Rig::new();
+    let dropped = Some(NEVER_GOT_A_RUNNER);
+    let real = ("Server", None);
+    rig.fake.script(Scenario::FailedAfterUpload);
+    rig.fake.set_failures(failed_jobs(
+        1,
+        &[("iOS App", dropped), ("macOS App", dropped), real],
+    ));
+    rig.fake.script_attempt(
+        Scenario::FailedAfterUpload,
+        failed_jobs(2, &[("macOS App", dropped), real]),
+    );
+    rig.fake
+        .script_attempt(Scenario::FailedAfterUpload, failed_jobs(3, &[real]));
+    let fin = rig.runner.start(&rig.job()).unwrap();
+    assert_eq!(fin.outcome, ReleaseOutcome::FailedAfterUpload, "{fin:?}");
+    assert_eq!(rig.fake.job_reruns(), ["iOS App", "macOS App"]);
+    assert_eq!(rig.fake.reruns(), 0);
+    assert_eq!(
+        build_reason(&rig),
+        "the build run ended Failed: Server: failed"
+    );
+    let r = rig.records().pop().unwrap();
+    assert_eq!(
+        rerun_marks(&r),
+        ["900 attempt 2 job iOS App", "900 attempt 3 job macOS App"]
+    );
+    // The owner's retry reruns what is left failed: the real failure.
+    rig.fake
+        .script_attempt(Scenario::Ready, failed_jobs(4, &[]));
+    let fin = rig.runner.retry(&rig.job(), 1).unwrap();
+    assert_eq!(fin.outcome, ReleaseOutcome::Ready, "{fin:?}");
+    assert_eq!(rig.fake.reruns(), 1);
+}
+
+#[test]
+fn beside_a_real_failure_a_job_is_rerun_at_most_twice() {
+    let rig = Rig::new();
+    fails_through(&rig, Scenario::FailedAfterUpload, &BESIDE, 4);
+    let fin = rig.runner.start(&rig.job()).unwrap();
+    assert_eq!(fin.outcome, ReleaseOutcome::FailedAfterUpload, "{fin:?}");
+    assert_eq!(rig.fake.job_reruns(), ["iOS App", "iOS App"]);
+    assert_eq!(rig.fake.reruns(), 0);
+}
+
+#[test]
+fn a_restart_does_not_ask_for_the_same_job_rerun_twice() {
+    let rig = Rig::new();
+    left_after_mark(&rig, "900 attempt 2 job iOS App");
+    // The forge has not shown attempt 2 yet: the first looks still give attempt 1's end.
+    rig.fake.script(Scenario::FailedAfterUpload);
+    rig.fake.set_failures(failed_jobs(1, &BESIDE));
+    let looks = Arc::new(Mutex::new(0));
+    let (seen, fake) = (looks.clone(), rig.fake.clone());
+    let (runner, _) = build_runner(
+        &rig.root,
+        &rig.store,
+        &rig.stub,
+        &rig.fake,
+        Arc::new(move |p: &str| {
+            if p == "polling" {
+                let mut n = seen.lock().unwrap();
+                *n += 1;
+                if *n == 4 {
+                    fake.script(Scenario::FailedAfterUpload);
+                    fake.set_failures(failed_jobs(2, &[("Server", None)]));
+                }
+            }
+        }),
+        Duration::from_secs(5),
+        &rig.clock,
+    );
+    let t = rig.train.clone();
+    let out = runner.resume(PROJECT, &resume_job(&t));
+    let fin = out.into_iter().next().unwrap().unwrap();
+    assert_eq!(fin.outcome, ReleaseOutcome::FailedAfterUpload, "{fin:?}");
+    assert!(rig.fake.job_reruns().is_empty());
 }
 
 // ---- task 3806: the upload job fails because an asset's job never ran ----
@@ -1608,9 +1700,16 @@ fn a_draft_job_alone_or_beside_another_failure_is_not_rerun() {
         let rig = Rig::new();
         rig.fake.script(Scenario::FailedAfterUpload);
         rig.fake.set_failures(failed_jobs(1, &jobs));
+        for attempt in 2..=3 {
+            rig.fake
+                .script_attempt(Scenario::FailedAfterUpload, failed_jobs(attempt, &jobs));
+        }
         let fin = rig.runner.start(&rig.job()).unwrap();
         assert_eq!(fin.outcome, ReleaseOutcome::FailedAfterUpload, "{fin:?}");
         assert_eq!(rig.fake.reruns(), 0, "{jobs:?}");
+        // Only the dropped job may be asked for alone (task 4333), never `upload`.
+        let asked = rig.fake.job_reruns();
+        assert!(asked.iter().all(|j| j == "macos-tarball-e2e"), "{asked:?}");
     }
 }
 
@@ -1827,6 +1926,11 @@ fn an_owner_retry_opens_a_new_window() {
 
 /// A build a daemon left after asking for the rerun of attempt 1.
 fn left_after_rerun(rig: &Rig) {
+    left_after_mark(rig, "900 attempt 2");
+}
+
+/// [`left_after_rerun`] with the rerun's mark given.
+fn left_after_mark(rig: &Rig, mark: &str) {
     left_after_push(rig);
     let emit = |k| rig.runner.ledger.emit(k).unwrap();
     let step = |name: &str| (PROJECT, "scratch".to_string(), 1, name.to_string());
@@ -1865,7 +1969,7 @@ fn left_after_rerun(rig: &Rig) {
         url: String::new(),
     });
     emit(marker("runner-wait-since", &START.to_string()));
-    emit(marker("auto-rerun", "900 attempt 2"));
+    emit(marker("auto-rerun", mark));
 }
 
 fn marker(step: &str, run_id: &str) -> EventKind {

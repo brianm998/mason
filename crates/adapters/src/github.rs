@@ -1428,6 +1428,15 @@ impl GitHub {
         .map(|_| ())
     }
 
+    /// Rerun one job of a finished run, and the jobs that depend on it (a new attempt of the run).
+    pub fn rerun_job(&self, job: u64) -> Result<(), ApiError> {
+        self.send(Request::post(
+            &self.url(&format!("/actions/jobs/{job}/rerun")),
+            "{}",
+        ))
+        .map(|_| ())
+    }
+
     /// The jobs of one run (the latest attempt).
     pub fn run_jobs(&self, run: u64) -> Result<Vec<ActionsJob>, ApiError> {
         let v = self.json(Request::get(&self.url(&format!(
