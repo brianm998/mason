@@ -19,6 +19,46 @@ unset MASON_RUN_TOKEN
 
 E2E_PIDS=""
 
+# e2e_env ROOT [HOST_VARIABLE | tool:PROGRAM ...] for scripts with their own cleanup trap.
+# Keep the runner's build shim and test controls, plus the named build inputs
+# shared with Scratch. Unexport the rest so shell settings stay local.
+_e2e_inputs=$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)/test-env.txt
+e2e_env() {
+  local dir=$1/.env name reason tool src keep extra=
+  shift
+  case "$dir" in /tmp/*) ;; *) echo "e2e_env: expected a root under /tmp" >&2; return 1 ;; esac
+  [ "${#dir}" -le 65 ] || { echo "e2e_env: long socket root $dir" >&2; return 1; }
+  mkdir -p "$dir/home" "$dir/codex" "$dir/tmp" "$dir/tools" "$dir/stubs"
+  export CARGO_HOME=${CARGO_HOME:-$HOME/.cargo} RUSTUP_HOME=${RUSTUP_HOME:-$HOME/.rustup}
+  export GRADLE_USER_HOME=${GRADLE_USER_HOME:-$HOME/.gradle}
+  for name in "$@"; do
+    case "$name" in tool:*) extra="$extra ${name#tool:}" ;; esac
+  done
+  keep=" $* MASON_TEST_CONFIG MASON_REAL_CARGO MASON_CARGO_SHIM_LOG MASON_CARGO_SHIM_COUNT "
+  keep="$keep MASON_SKIP_SWIFT MASON_SKIP_COMPOSE MASON_TEST_HELPERS_BUILT MASON_PREBUILT_BINS "
+  while read -r name reason; do
+    case "$name" in ''|'#'*) continue ;; esac
+    keep="$keep$name "
+  done < "$_e2e_inputs"
+  for name in $(compgen -e); do
+    case "$keep" in *" $name "*) ;; *) export -n "$name" ;; esac
+  done
+  # Symlink named programs only. The cargo shim and a developer's agents
+  # can live alongside unrelated programs in the same PATH directory.
+  for tool in cargo rustup rustc rustdoc rustfmt cargo-fmt clippy-driver cargo-clippy swift java gradle $extra; do
+    src=$(type -P "$tool") || continue
+    case "$src" in /*) ln -s "$src" "$dir/tools/$tool" ;; esac
+  done
+  export HOME="$dir/home" CODEX_HOME="$dir/codex" TMPDIR="$dir/tmp"
+  export PATH="$dir/stubs:$dir/tools:/usr/bin:/bin:/usr/sbin:/sbin"
+}
+
+# Read the port after daemon_wait, without racing another listener for a free port.
+e2e_port() {
+  python3 -I -c 'import json,sys; print(json.load(open(sys.argv[1]))["port"])' "$1/daemon.json"
+}
+
+
 # wait_for DEADLINE_S CMD...: run CMD until it succeeds; return 1 naming CMD when the deadline passes.
 wait_for() {
   local secs=$1 end i=0 d; shift
@@ -78,6 +118,7 @@ e2e_root() {
     return 1
   fi
   trap e2e_cleanup EXIT
+  e2e_env "$E2E_ROOT" "${@:2}"
 }
 
 # e2e_build CARGO_BUILD_ARGS...: `cargo build -q ARGS` once per tree and argument list. A stamp under
@@ -149,6 +190,9 @@ e2e_base() {
 e2e_daemon() {
   local data=$1 config=$2 project=$3 bin=${E2E_BIN:-target/debug} log
   shift 3
+  case " ${E2E_DAEMON_ARGS:-} " in
+    *" --port "*|*" --port="*) echo "e2e_daemon: --port is always 0" >&2; return 1 ;;
+  esac
   log=${E2E_DAEMON_LOG:-$E2E_ROOT/masond.log}
   mkdir -p "$data" "$config/projects"
   [ "$#" -eq 0 ] || printf '%s\n' "$@" > "$config/projects/$project.toml"

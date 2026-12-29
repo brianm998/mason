@@ -25,6 +25,7 @@ impact_budget: used by other projects to cap an impact selection
 remote: placement is set per project in the registration file; MASON's own suites take the default
 github: placement is set per project in the registration file; MASON's own suites take the default
 needs: used by other projects' suites that hold a resource beyond the default
+memory_limit_mb: optional tuning; the default limit (an eighth of the machine's memory, 16 GB to half) fits every suite here, none sets it
 # TEMPORARY: each of these is set by an owner edit of a protected file that has not been made.
 # Delete the line when the .mason edit lands, so the test then guards the key (#2155).
 fast_command: PENDING owner edit of .mason/mason.toml (skipped-batch fast unit tier, #500)

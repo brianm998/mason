@@ -8,8 +8,8 @@
 use crate::support::*;
 use serde_json::json;
 use std::io::{BufRead, BufReader, Read};
-use std::path::{Path, PathBuf};
-use std::process::{Child, Command, Stdio};
+use std::path::PathBuf;
+use std::process::{Child, Stdio};
 use std::sync::mpsc::{channel, Receiver};
 
 const NAME: &str = "scratch/cmd";
@@ -54,7 +54,7 @@ impl World {
     }
 
     fn cli(&self) -> Cli {
-        Cli::start(&self.s.data_dir, &self.s.config_dir)
+        Cli::start(&self.s)
     }
 }
 
@@ -72,13 +72,9 @@ struct Cli {
 }
 
 impl Cli {
-    fn start(data: &Path, config: &Path) -> Cli {
-        let mut child = Command::new(bin("mason-pipeline", "mason"))
-            .arg("--data-dir")
-            .arg(data)
-            .arg("--config-dir")
-            .arg(config)
-            .args(["schedule", "run", NAME])
+    fn start(s: &Scratch) -> Cli {
+        let mut child = s
+            .mason_cmd(&["schedule", "run", NAME])
             .stdout(Stdio::piped())
             .stderr(Stdio::piped())
             .spawn()

@@ -241,10 +241,11 @@ impl Judge for DaemonJudge {
     }
 
     fn secret_missing(&self, train: &Train) -> Result<Option<String>, String> {
-        let names: Vec<String> = train.secrets.iter().map(|s| s.name.clone()).collect();
-        Ok(crate::owneraction::gate(&self.d, self.pid, &names)
-            .err()
-            .map(|m| format!("missing secret {} (task #{})", m.name, m.task)))
+        Ok(crate::owneraction::release_gate(&self.d, self.pid, train))
+    }
+
+    fn ask_for_secrets(&self, train: &Train) {
+        crate::owneraction::ask_for_secrets(&self.d, self.pid, std::slice::from_ref(train));
     }
 }
 
@@ -511,6 +512,53 @@ pub fn start(d: &Arc<Daemon>, req: &StartReq) -> Out {
         }
     }
     begin(d, &c, job, "start")
+}
+
+/// Would the gate refuse a build of the train now for the CI of the commit or the state of the
+/// base? Asked by the nightly scheduler before it starts one, so no build number is spent
+/// (task 4291). Records nothing. `pinned`: the commit of an `after_run` build.
+pub(crate) fn would_refuse(
+    d: &Arc<Daemon>,
+    project: &str,
+    train: &str,
+    pinned: Option<&str>,
+) -> Result<(), String> {
+    let why = |r: Refusal| r.reason;
+    let pid = project_of(d, project).map_err(why)?;
+    let c = ctx(d, pid, Some(train)).map_err(why)?;
+    let host = &c.runner.host;
+    let unsynced = host.sync_local_base();
+    let sha = match pinned {
+        Some(s) => s.to_string(),
+        None => host.local_sha()?,
+    };
+    let short = &sha[..sha.len().min(10)];
+    let reading = host
+        .ci_reading(&sha)
+        .map_err(|e| format!("cannot read CI on {short}: {e}"))?;
+    if reading.pending {
+        return Err(format!("waiting: CI on {short} is {}", reading.why));
+    }
+    let facts = GateFacts {
+        base_red: host.base_red()?,
+        remote_sha: host.remote_sha()?,
+        ci: reading.ci.clone(),
+        pinned_on_base: match pinned {
+            Some(s) => Some(host.on_remote_base(s)?),
+            None => None,
+        },
+        local_sha: sha.clone(),
+        running: None,
+        ci_override: None,
+    };
+    gate(&facts).map(|_| ()).map_err(|g| {
+        use mason_releases::release_run::Gate;
+        match (g.gate, &unsynced) {
+            (Gate::CiNotGreen, _) => format!("{}{}", g.reason, ci_read::suffix(&reading)),
+            (Gate::BaseNotRemote, Some(u)) => format!("{u} ({})", g.reason),
+            _ => g.reason,
+        }
+    })
 }
 
 /// The name of the train a project's automatic build is for: the one named, or the only one.

@@ -87,6 +87,20 @@ fn start(def: &str) -> (Scratch, std::sync::Arc<mason_daemon::Daemon>, TaskId) {
     (s, d, t)
 }
 
+#[test]
+fn a_quick_suite_runs_beside_the_cargo_suite_with_one_test_slot() {
+    let g = tempfile::tempdir().unwrap();
+    let gate = g.path().display().to_string();
+    let def = suites(WAITS_FOR_FMT, FMT_GREEN, &gate).replace(
+        "[resource.test-suite]\ncount = 3",
+        "[resource.test-suite]\ncount = 1",
+    );
+    assert!(def.contains("[resource.test-suite]\ncount = 1"));
+    let (_s, d, t) = start(&def);
+    wait_state(&d, t, State::Landed, 240);
+    assert!(g.path().join("cargo.ended").exists());
+}
+
 fn failure(d: &std::sync::Arc<mason_daemon::Daemon>, t: TaskId) -> String {
     d.world().unwrap().tasks[&t]
         .failure

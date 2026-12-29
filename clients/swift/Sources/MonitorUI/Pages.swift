@@ -954,6 +954,7 @@ struct LandingTaskCard: View {
 }
 
 /// #2827: a waiting task's conflict badges and "difficult" chip; the evidence is the hover text.
+/// Each label is at most three lines (#4279), so the hover text (a long press on touch) has all of it.
 struct ConflictBadges: View {
     let item: Mason_V1_TaskLanding
     @Environment(\.theme) private var theme
@@ -965,15 +966,18 @@ struct ConflictBadges: View {
             VStack(alignment: .leading, spacing: 2) {
                 if let chip {
                     Text(chip).font(theme.small(.semibold)).foregroundStyle(theme.attention)
+                        .lineLimit(3)
                         .borderedLabel(theme.attention)
                         .fixedSize(horizontal: false, vertical: true)
+                        .hint(chip)
                         .accessibilityIdentifier("landing-difficult:\(item.task)")
                 }
                 ForEach(badges, id: \.detail) { b in
                     Text(b.text).font(theme.small(.semibold)).foregroundStyle(theme.attention)
+                        .lineLimit(3)
                         .borderedLabel(theme.muted)
                         .fixedSize(horizontal: false, vertical: true)
-                        .help(b.detail)
+                        .hint(b.detail)
                         .accessibilityLabel(b.detail)
                         .accessibilityIdentifier("landing-conflict:\(item.task)")
                 }
@@ -1410,6 +1414,7 @@ struct HealthPage: View {
                     }
                 }
                 if let i = model.introspection {
+                    SlowViewsSection(lines: i.slowViews)
                     foldable("Findings") {
                         if i.findings.isEmpty {
                             MascotPicture(id: "all_clear", points: MasonTokens.sizeMascotStatus)
@@ -1440,6 +1445,20 @@ struct HealthPage: View {
         }
         // Once when the page appears, and again whenever the connection comes back while it is shown.
         .task(id: model.connected) { if model.connected { model.loadHealth() } }
+    }
+}
+
+/// The Health page's "Slow views": nothing while there are none.
+struct SlowViewsSection: View {
+    @Environment(\.theme) var theme
+    let lines: [String]
+
+    var body: some View {
+        if !lines.isEmpty {
+            section("Slow views", theme: theme) {
+                ForEach(Array(lines.enumerated()), id: \.offset) { Text($0.element).font(theme.small()) }
+            }
+        }
     }
 }
 

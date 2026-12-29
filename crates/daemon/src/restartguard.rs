@@ -56,6 +56,8 @@ pub fn facts_at(d: &Daemon, w: &World, t: &Task, now: u64) -> Facts {
         batch,
         queued_to_land,
         waiting,
+        approval: t.state == State::Testing
+            && t.activity == Activity::Waiting(WaitReason::On(APPROVAL_WAIT.into())),
         live,
         silent_ms,
         silent_limit_ms: d.cfg.health.limits.stuck_min_ms,
@@ -86,7 +88,7 @@ pub(crate) fn batch_of(d: &Daemon, t: &Task) -> Batch {
 }
 
 /// The wait for capacity or for another task that `t` is in.
-fn waiting(d: &Daemon, t: &Task) -> Option<String> {
+pub(crate) fn waiting(d: &Daemon, t: &Task) -> Option<String> {
     let others = |ids: &mut dyn Iterator<Item = &TaskId>| {
         ids.map(|b| format!("#{}", b.0))
             .collect::<Vec<_>>()
@@ -107,6 +109,9 @@ fn waiting(d: &Daemon, t: &Task) -> Option<String> {
     }
     if let Some(on) = d.broker.waits_snapshot().get(&t.id) {
         return Some(format!("for capacity ({on})"));
+    }
+    if let Some((on, _)) = d.broker.run_waits_snapshot().get(&t.id) {
+        return Some(format!("for capacity (its `mason run`: {on})"));
     }
     if let Some(on) = pool_wait(&d.cfg.hosts_dir(), t.id.0) {
         return Some(on);
@@ -139,7 +144,8 @@ pub(crate) fn pool_wait(hosts_dir: &std::path::Path, task: u64) -> Option<String
 }
 
 /// The run of `task` that is alive: one open on a node or GitHub, or an agent or command that
-/// has shown progress within `[health] host_silent` (a run's progress, or its host's output).
+/// has shown progress within `[health] host_silent` (a run's progress, or its host's output), or
+/// a command host whose processes used CPU within it.
 fn live(d: &Daemon, w: &World, task: TaskId, now: u64) -> Option<String> {
     let hosts_dir = d.cfg.hosts_dir();
     if let Some(r) =
@@ -177,7 +183,18 @@ fn live(d: &Daemon, w: &World, task: TaskId, now: u64) -> Option<String> {
     let last = started.max(progress).max(output)?;
     let quiet = now.saturating_sub(last);
     if quiet >= d.cfg.health.limits.host_silent_ms {
-        return None;
+        // Silent, but working: a test program may write nothing until it ends.
+        let worked = hosts
+            .iter()
+            .filter_map(|h| d.host_cpu.worked_at(&h.info.id))
+            .max()?;
+        let idle = now.saturating_sub(worked);
+        return (idle < d.cfg.health.limits.host_silent_ms).then(|| {
+            format!(
+                "a command host whose processes used CPU {} min ago",
+                idle / 60_000
+            )
+        });
     }
     let what = if hosts.iter().any(|h| crate::hung::is_agent_host(&h.info.id)) {
         "an agent step"

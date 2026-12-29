@@ -1715,6 +1715,20 @@ const STEPS: &[&str] = &[
         at_ms   INTEGER NOT NULL,
         PRIMARY KEY (project, sha)
      );",
+    // (#4318) One verdict per project and base commit (green, red, untested) with its parts, and
+    // whether a check of the commit is going, so a restart finishes it. Additive.
+    "CREATE TABLE base_verdict (
+        project  TEXT NOT NULL,
+        sha      TEXT NOT NULL,
+        state    TEXT NOT NULL,
+        body     TEXT NOT NULL,
+        checking INTEGER NOT NULL DEFAULT 0,
+        at_ms    INTEGER NOT NULL,
+        PRIMARY KEY (project, sha)
+     );",
+    // (#4344) When a post-land hold began, in ms, so that its time limit counts across restarts;
+    // 0: from before this, set when the daemon next starts. Additive.
+    "ALTER TABLE postland_holds ADD COLUMN since INTEGER NOT NULL DEFAULT 0;",
 ];
 
 pub const SCHEMA_VERSION: u32 = STEPS.len() as u32;

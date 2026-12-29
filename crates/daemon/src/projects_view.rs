@@ -16,6 +16,12 @@ use mason_protocol::{
 
 /// The Project view for every registered project, the self project first.
 pub fn projects(ctx: &Ctx) -> ProjectsView {
+    cards(ctx, true)
+}
+
+/// [`projects`]; `incidents`: list the open incidents of a red base (task 4320) in place of the
+/// rows that each route raises for it. The diagnosis reads the rows themselves.
+pub(crate) fn cards(ctx: &Ctx, incidents: bool) -> ProjectsView {
     let landing = ctx.landing_scoped("", &[]);
     let self_project =
         crate::proposals::self_project(ctx.d).map_or_else(String::new, |(_, p)| p.id.clone());
@@ -124,8 +130,8 @@ pub fn projects(ctx: &Ctx) -> ProjectsView {
             slow,
             release_waits: false,
         };
-        let verdict = health(&facts);
-        let rows: Vec<ProjectProblem> = problems(&facts)
+        let mut verdict = health(&facts);
+        let mut rows: Vec<ProjectProblem> = problems(&facts)
             .into_iter()
             .map(|p| {
                 let fix = crate::problems::fix_state(ctx.d, ctx.w, &p);
@@ -154,6 +160,9 @@ pub fn projects(ctx: &Ctx) -> ProjectsView {
                 }
             })
             .collect();
+        if incidents {
+            incident_rows(ctx, p, &name, &mut verdict, &mut rows);
+        }
         cards.push(ProjectCard {
             is_self: name == self_project,
             paused,
@@ -178,6 +187,52 @@ pub fn projects(ctx: &Ctx) -> ProjectsView {
     // The self project first; the rest keep the registry's order.
     cards.sort_by_key(|c| !c.is_self);
     ProjectsView { cards }
+}
+
+/// One row per open incident of the base: its age, fix task and state. They replace the rows of
+/// the routes that hold the base red (the base-red freeze and the red CI).
+fn incident_rows(
+    ctx: &Ctx,
+    p: &crate::config::ProjectCfg,
+    name: &str,
+    verdict: &mut mason_core::project_health::Health,
+    rows: &mut Vec<ProjectProblem>,
+) {
+    let open = crate::incident::open_of(ctx.d, name);
+    if open.is_empty() {
+        return;
+    }
+    rows.retain(|r| {
+        r.kind != "red_base"
+            && !(r.kind == "frozen" && crate::diagproblem::is_red_base(ctx.d, &r.key))
+    });
+    let mine: Vec<ProjectProblem> = open
+        .iter()
+        .map(|i| {
+            let line = i.line(&p.base, ctx.now);
+            let live = i
+                .fix
+                .and_then(|n| ctx.w.tasks.get(&mason_core::TaskId(n)))
+                .is_some_and(|t| !t.state.is_terminal());
+            ProjectProblem {
+                kind: "incident".into(),
+                key: format!("incident:{name}:{}", i.id),
+                line: line.clone(),
+                open: "mason://landing".into(),
+                fix_state: if live { "fixing" } else { "none" }.into(),
+                fix_line: line,
+                fix_task: i.fix.unwrap_or(0),
+                started_ms: i.opened_ms,
+                ..Default::default()
+            }
+        })
+        .collect();
+    if verdict.level.name() != "error" {
+        verdict.level = mason_core::project_health::Level::Error;
+        verdict.line = mine[0].line.clone();
+        verdict.open = "mason://landing".into();
+    }
+    rows.splice(0..0, mine);
 }
 
 /// The release part of a card: configured, a build running (train, version, step) and the
@@ -329,6 +384,7 @@ fn ci_card(d: &Daemon, p: &crate::config::ProjectCfg) -> CiStatus {
         crate::daemon::now_ms(),
         interval,
     );
+    let push_state = r.push_state;
     let f = r.full.unwrap_or_default();
     let full_line = if f.state == "settled" || f.state == "warn" {
         f.line
@@ -367,5 +423,93 @@ fn ci_card(d: &Daemon, p: &crate::config::ProjectCfg) -> CiStatus {
             }
         }
     }
+    own_full_red(d, p, &mut out);
+    follow_verdict(d, p, &push_state, &mut out);
+    say_goes_on(d, p, &mut out);
     out
+}
+
+/// A red of MASON's own full test (a `suites` schedule: its newest finished run) shows on the
+/// card's full row as a red CI leg would. The macOS tests of the nightly run that way, so the CI
+/// full run alone can be green while this Mac found them red.
+fn own_full_red(d: &Daemon, p: &crate::config::ProjectCfg, card: &mut CiStatus) {
+    use mason_core::full_test as full;
+    if card.full_state == "red" {
+        return;
+    }
+    for spec in p.schedules().into_iter().filter(|s| s.kind == "suites") {
+        let rows = d.store.full_tests(&p.id, &spec.name).unwrap_or_default();
+        let Some(row) = rows
+            .iter()
+            .find(|r| r.verdict == full::GREEN || r.verdict == full::RED)
+            .filter(|r| r.verdict == full::RED)
+        else {
+            continue;
+        };
+        let suites: Vec<String> = spec
+            .ci
+            .iter()
+            .flat_map(|c| &c.suites)
+            .filter(|n| {
+                matches!(d.store.suite_red(&p.id, n), Ok(Some((base, ..))) if base == row.commit)
+            })
+            .cloned()
+            .collect();
+        card.full_state = "red".into();
+        card.full_url.clear();
+        card.full_sha.clone_from(&row.commit);
+        card.full_since_ms = row.started_ms;
+        card.full_line = format!(
+            "Full test `{}` is red at {}: {}",
+            spec.name,
+            full::short(&row.commit),
+            if suites.is_empty() {
+                "see its task".to_string()
+            } else {
+                suites.join(", ")
+            }
+        );
+        return;
+    }
+}
+
+/// A red project whose known reds have their fix says so, and that it goes on (#4343).
+fn say_goes_on(d: &Daemon, p: &crate::config::ProjectCfg, card: &mut CiStatus) {
+    let said = d.project_id_by_name(&p.id).and_then(|pid| {
+        let w = d.world().ok()?;
+        crate::redlane::goes_on(d, &w, pid, crate::daemon::now_ms())
+    });
+    if let Some(said) = said {
+        if !card.line.is_empty() {
+            card.line.push_str(" \u{b7} ");
+        }
+        card.line.push_str(&said);
+    }
+}
+
+/// The card follows the base commit's verdict (#4318) once there is one: red when it is red,
+/// else what the push runs alone say. A red full run stays on its own row and makes nothing red.
+fn follow_verdict(
+    d: &Daemon,
+    p: &crate::config::ProjectCfg,
+    push_state: &str,
+    card: &mut CiStatus,
+) {
+    let Some((v, line)) = crate::base_verdict::summary(d, p, crate::daemon::now_ms()) else {
+        return;
+    };
+    if v.state == crate::base_verdict::State::Red {
+        card.state = "red".into();
+        card.line = line;
+        card.sha = v.sha;
+        return;
+    }
+    if card.state == "red" && !push_state.is_empty() && push_state != "red" {
+        card.state = push_state.to_string();
+        card.line = line;
+    } else if card.line.is_empty() {
+        card.line = line;
+    } else {
+        card.line = format!("{} \u{b7} {line}", card.line);
+    }
 }

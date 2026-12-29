@@ -339,6 +339,9 @@ pub enum FailCause {
     Network,
     /// A check (CI, a hosted run) gave no result.
     CheckNoResult,
+    /// A process of the step passed its memory limit and was stopped. Class Code: running it
+    /// again ends the same way until the test or the limit is changed.
+    MemoryLimit,
     /// Landing could not land: CI service, push, auth, services unusable.
     LandingService,
     /// Landing found the base red (or an environment difference): the task waits behind the
@@ -385,6 +388,7 @@ impl FailCause {
             FailCause::HostRefusal => "host_refusal".into(),
             FailCause::Network => "network".into(),
             FailCause::CheckNoResult => "check_no_result".into(),
+            FailCause::MemoryLimit => "memory_limit".into(),
             FailCause::LandingService => "landing_service".into(),
             FailCause::BaseRed => "base_red".into(),
             FailCause::Tampered => "tampered".into(),
@@ -409,6 +413,7 @@ impl FailCause {
             "git_remote" => FailCause::GitRemote,
             "no_result" => FailCause::NoResult,
             "host_refusal" => FailCause::HostRefusal,
+            "memory_limit" => FailCause::MemoryLimit,
             "network" => FailCause::Network,
             "check_no_result" => FailCause::CheckNoResult,
             "landing_service" => FailCause::LandingService,
@@ -434,6 +439,12 @@ impl FailCause {
             && !r.starts_with("landing failed: landing is not configured")
         {
             return Some(FailCause::LandingService);
+        }
+        if r.contains("stopped at the memory limit: ") {
+            return Some(FailCause::MemoryLimit);
+        }
+        if r.contains("stopped because the machine ran out of memory: ") {
+            return Some(FailCause::CheckNoResult);
         }
         if r.contains("the command was lost") || r.contains("the step host was lost") {
             return Some(FailCause::HostLost);

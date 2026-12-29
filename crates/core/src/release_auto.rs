@@ -168,7 +168,7 @@ pub enum Verdict {
     Wait(String),
 }
 
-fn held(f: &Facts) -> bool {
+pub fn held(f: &Facts) -> bool {
     // A failed newest build holds until something new lands. Not knowing counts as nothing.
     f.newest.as_ref().is_some_and(|n| n.failed) && !matches!(f.landed, Some(n) if n > 0)
 }
@@ -205,13 +205,13 @@ pub fn decide(s: &Settings, f: &Facts) -> Verdict {
 
 /// Does the schedule act at all: not switched off, and a repository's waits for a first
 /// ready build, so landing a release.toml never starts an unattended first build.
-fn armed(s: &Settings, f: &Facts) -> bool {
+pub fn armed(s: &Settings, f: &Facts) -> bool {
     s.enabled && (s.source == Source::Registration || f.has_ready)
 }
 
 /// Have `every_days` days passed since the newest build? The catch-up window is allowed as
 /// slack, so a build that started late one night does not push the next one a day further.
-fn gap_passed(s: &Settings, f: &Facts) -> bool {
+pub fn gap_passed(s: &Settings, f: &Facts) -> bool {
     match &f.newest {
         Some(n) if s.every_days > 1 => {
             f.now.saturating_sub(n.created_ms) + CATCH_UP_MS >= u64::from(s.every_days) * DAY_MS

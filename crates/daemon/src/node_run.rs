@@ -425,6 +425,11 @@ pub fn host_key(coord: &str, id: &str, phase: &str) -> String {
     k
 }
 
+/// Where the step hosts of a node's jobs are, under the daemon's `data_dir`.
+pub(crate) fn hosts_root(data_dir: &Path) -> PathBuf {
+    Jobs::new(data_dir).hosts_dir()
+}
+
 /// The socket of a step host of the node whose data directory is `data_dir`. Every one has the
 /// same length, so this also stands for the longest.
 pub fn host_socket(data_dir: &Path, key: &str) -> PathBuf {
@@ -527,7 +532,7 @@ impl Jobs {
             .join(format!("{project}-slot-{k}"))
     }
 
-    fn hosts_dir(&self) -> PathBuf {
+    pub(crate) fn hosts_dir(&self) -> PathBuf {
         self.root.join("hosts")
     }
 
@@ -1782,6 +1787,9 @@ pub fn job_env(
     }
     put("MASON_WORKTREE", slot.to_string_lossy().into_owned());
     put("MASON_NODE", "1".into());
+    if let Some((k, v)) = mason_platform::process::coverage_profile(base) {
+        put(&k, v);
+    }
     // How many scratch worlds the daemon tests may run at once on this node. The test slots are
     // counted across every process on the machine, so this is a limit for the whole node, not
     // for one job; a quarter of the cores (the first default) was 4 on an 18-core node that ran up to
@@ -1888,6 +1896,7 @@ fn run_phase(
             stdin: None,
             linger: Duration::from_secs(600),
             heartbeat: d.cfg.heartbeat,
+            agent: false,
         };
         spawn_host(&o).map_err(|e| format!("cannot start the {name}: {e}"))?;
     }
@@ -1936,6 +1945,10 @@ fn run_phase(
         }
         Err(e) => return Err(format!("cannot collect the {name}: {e}")),
     };
+    // Not a result: the coordinator is told why instead (`node_exec`).
+    if let Some(stop) = mason_step_host::memory::Stop::of_step(&dir) {
+        return Err(format!("the {name} was {}", stop.text()));
+    }
     let secs = match (
         mason_step_host::registry::HostInfo::read(&dir),
         mason_step_host::registry::ExitRecord::read(&dir),

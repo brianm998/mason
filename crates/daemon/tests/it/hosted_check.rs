@@ -49,6 +49,27 @@ fn lines(p: &Path) -> usize {
 }
 
 #[test]
+fn hosted_commands_use_the_scratch_environment() {
+    let s = Scratch::new("true", happy_script());
+    let d = s.start();
+    let root = s.root.path();
+    let cmd = r#"echo "$HOME"; echo "$CODEX_HOME"; echo "$TMPDIR"; echo "${PATH%%:*}""#;
+    let result = run(&d, &spec(&d, root, cmd, "tree", 60), &grant()).unwrap();
+    assert!(result.passed, "{}", result.output);
+    for name in ["home", "codex", "tmp", "stubs"] {
+        let path = root.join(name);
+        assert!(
+            result
+                .output
+                .lines()
+                .any(|line| line == path.to_str().unwrap()),
+            "{}",
+            result.output
+        );
+    }
+}
+
+#[test]
 fn a_second_call_attaches_and_a_different_tree_runs_afresh() {
     let s = Scratch::new("true", happy_script());
     let d = s.start();
@@ -322,6 +343,7 @@ fn start_left_behind(
         stdin: None,
         linger: Duration::from_secs(5),
         heartbeat: d.cfg.heartbeat,
+        agent: false,
     })
     .unwrap();
     wait_for("the left-behind host to run", 60, || host_running(d, id));

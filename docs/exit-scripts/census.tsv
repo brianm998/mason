@@ -126,7 +126,7 @@ s134.sh	e2e	-	-	n	n	-	-
 s1342.sh	cargo+text	-p mason-daemon --lib repeatred::tests:: -- --quiet	pub fn on_test_red ;; pub fn on_circling ;; crate::repeatred::on_test_red ;; crate::repeatred::on_circling ;; diagnose_repeat_model	n	y:300	-	-
 s1349.sh	cargo+text	-p mason-conformance --test ci_gates	^      max_runners: ;; max-parallel:	n	n	-	calls repo gate: bash scripts/check-workflows.sh
 s1350.sh	e2e	-	-	n	n	-	-
-s1354.sh	cargo+text	-p mason-pipeline --bin mason definition::tests	^".mason/rules/\*\*" = \["cargo-workspace"\]	n	n	-	-
+s1354.sh	cargo+text	-p mason-pipeline --bin mason definition::tests	^".mason/rules/\*\*" = \["cargo-workspace"	n	n	-	-
 s1355.sh	cargo+text	-p mason-daemon --lib blockers::credit_tests:: -- --quiet	pub fn ranked_start ;; unblock_credit_s ;; crate::blockers::ranked_start	n	y:300	-	-
 s1356.sh	cargo+text	-p mason-daemon --lib inflight::tests:: -- --quiet	in_flight_hold ;; at the in-flight cap ;; "max_in_flight" ;; stuck_alerts	n	y:300	-	-
 s1358.sh	e2e	-p mason-daemon --lib greenreuse::	-	n	n	-	tests MASON_TESTS_ALREADY_RAN
@@ -261,7 +261,7 @@ s1823.sh	e2e	-p mason-daemon --lib node_run::tests::a_job_with_a_key ;; -p mason
 s183.sh	e2e	"${args[@]}" -- --exact "$2" 2>&1) && grep 'test result: ok. 1 passed' <<<"$out" || { echo "FAILED: $2" >&2; printf '%s\ ;; run mason-daemon landing_modes::direct_ci_batch_red_only_on_the_union_lands_the_first_and_tells_the_second it ;; run mason-pipeline doctor::tests::star_example_has_a_cheap_batch_tier_the_impact_map_narrows ;; run mason-pipeline doctor::tests::doctor_warns_when_a_ci_or_pr_mode_has_no_batch_tier	-	n	n	-	tests MASON_TESTS_ALREADY_RAN; cargo via helper function
 s19.sh	e2e	-p mason-plugins 2>&1 | grep 'test result' | head -3 ;; -p mason-definition --test plugins 2>&1 | grep 'test result'	$2 ;; ^migration-check  unapproved ;; "x-plugin": "migration-check" ;; check-two (migration-check) ;; ^junit-parser  refused ;; needs protocol 3 ;; check ;; needs approval	y	n	-	tests MASON_TESTS_ALREADY_RAN; sources scripts/lib
 s191.sh	e2e	-	-	n	n	-	calls repo gate: bash scripts/tests/release-version.sh || fail=1
-s192.sh	e2e	-p mason-pipeline service::	$masond	n	n	-	-
+s192.sh	e2e	-p mason-pipeline service::	$masond	n	n	-	sources scripts/lib
 s193.sh	e2e	-p mason-platform	$target	n	n	-	calls repo gate: cargo check -q --workspace --all-targets --target "$target"
 s20.sh	e2e	-p mason-adapters "$@" 2>&1) || { echo "$out" >&2; echo "FAILED: $label" >&2; exit 1; } ;; t "Codex: run_all (plain, and under a step host), reattach, parser on four fixtures" --test codex ;; t "Codex: parser and command unit tests" --lib codex ;; t "Jenkins: build_kit on recorded responses" --test jenkins ;; t "generic build adapter, command and URL halves" --test generic ;; t "plain git: plain_host_kit" --test plain ;; t "the conformance kit's own tests (fake agent, Claude, hosted)" --test conformance ;; -p mason-adapters --test sandbox -- --nocapture 2>&1) || { echo "$out" >&2; exit 1; } ;; -p mason-adapter-api 2>&1 | grep 'test result' | head -1 | sed 's/^/ adapter-api: /' ;; -p mason-definition --lib ladder 2>&1 | grep 'test result' | head -1 | sed 's/^/ retry ladder rung: /' ;; -p mason-adapters --lib ladder 2>&1 | grep 'test result' | head -1 | sed 's/^/ retry ladder triggers: /'	^\[host\] ;; stamp (command) ;; polish (agent) ;; \[step.stamp\] ;; # Codex-driven pipeline ;; stamp ;; -m gpt-small ;; -m gpt-big	y	n	-	tests MASON_TESTS_ALREADY_RAN; sources scripts/lib; cargo via helper function
 s203.sh	e2e	-p mason-daemon --test it usage::	max_by(|x, y| ;; shortest first ;; testCrowdedTopBarFitsTheMainWindowMinimum ;; testZeroCountIsMutedAndNonZeroIsNot ;; zeroCountIsMutedAndNonZeroIsNot ;; TopBarProviders ;; TopBarProviders ;; Grid(	n	n	-	-
@@ -360,7 +360,7 @@ s2226.sh	e2e	-	ForEach(card.serving) ;; a.account == b.account ;; Account:  ;; $
 s2227.sh	e2e	-	object ProviderServing ;; ServingList(model, card.name, status) ;; SidebarCard.pieces(row, model.accountCount ;; account = ProviderServing.rowLabel(r, accounts) ;; p.account?.let { Text(it ;; ProviderServing.pageLine(r) ;; ProviderServing.rowLabel(r, accounts) ;; ProviderServing.pageLine(row)	n	n	-	-
 s2228.sh	e2e	-	-	n	n	-	-
 s2229.sh	e2e	-	-	n	n	-	-
-s223.sh	e2e	-	$name.tar.gz\$	n	n	-	-
+s223.sh	e2e	-	$name.tar.gz\$	n	n	-	sources scripts/lib
 s2230.sh	cargo+text	-p mason-daemon --lib -- node_exec::tests::a_node_that_has_the_snapshot_and_needs_no_base_is_sent_no_bundle node_exec::t	send_base.is_none() && have.iter().any(|h| h == sha)	n	n	-	-
 s2231.sh	cargo+text	-p mason-daemon --lib -- update_plan::tests::update_retry_alert 2>&1) || { echo "$out"; exit 1; }	crate::update_plan::alerts(d)	n	n	-	-
 s2232.sh	e2e	-	test-suite ;; coordinator_only ;; exits 78 ;; mason:  ;; coordinator_only	y	n	-	-
@@ -473,7 +473,7 @@ s2373.sh	text-lint	-	^\[feature\.$f\] ;; ^\[$t\]	n	n	-	-
 s2374.sh	e2e	-	mason lan doctor ;; --appstore ;; production ;; development	n	n	-	-
 s2375.sh	e2e	-	func $t() ;; func $t() ;; owner-action:card: ;; struct CodeBox ;; CodeBox( ;; CodeBox( ;; OwnerAction.taskText ;; ^\[feature.owner-action-cards\]	n	n	-	-
 s2376.sh	text-lint	-	fun $t() ;; fun $t() ;; owner-action:card: ;; fun CodeBox ;; CodeBox( ;; CodeBox( ;; OwnerAction.taskText ;; ^\[feature.owner-action-cards\]	n	n	-	-
-s2377.sh	e2e	-p mason-daemon --lib narrowing::tests 2>&1 | tee /tmp/s2377.$$ | tail -5 ;; -p mason-pipeline the_test_level_pick_reaches_both_the_words_and_the_json ;; -p mason-pipeline windows_are_read_in_days_hours_and_minutes	test result: ok\. [1-9][0-9]* passed	n	n	-	-
+s2377.sh	e2e	-p mason-daemon --lib narrowing::tests 2>&1 | tee /tmp/s2377.$$ | tail -5 ;; -p mason-pipeline the_test_level_pick_reaches_both_the_words_and_the_json ;; -p mason-pipeline windows_are_read_in_days_hours_and_minutes	test result: ok\. [1-9][0-9]* passed	n	n	-	sources scripts/lib
 s2378.sh	text-lint	-	fn $t() ;; filtercheck::resolve ;; include!(concat!(env!("OUT_DIR"), "/daemon_mods.rs")); ;; daemon_mods!(); ;; mason_it_modules::it_modules!(); ;; fn a_filter_that_names_no_test_never_starts_the_filtered_run()	n	n	-	-
 s2379.sh	cargo+text	-p mason-daemon --test it filer_storm	storm_task ;; filer_storm_limit	n	n	-	tests MASON_TESTS_ALREADY_RAN
 s238.sh	e2e	-	compile .* 1/2 in use	y	n	-	sources scripts/lib
@@ -485,7 +485,7 @@ s2399.sh	e2e	-	-	n	n	-	-
 s24-manual.sh	e2e	-	-	n	n	-	mentions docs/stages
 s24-real.sh	e2e	-	-	n	n	-	-
 s24.sh	e2e	-	$root/d/daemon.json ;; daemon.toml: lan.enabled	n	n	-	-
-s240.sh	e2e	-	$t ;; no such file	n	n	-	calls repo gate: bash -n scripts/package/notarize.sh
+s240.sh	e2e	-	$t	n	n	-	calls repo gate: bash -n scripts/package/notarize.sh
 s2402.sh	dead	-	-	n	n	-	-
 s2405.sh	cargo+text	-p mason-store --test newer_schema --test migration_lock	NewerSchema ;; "incompatible"	n	n	-	-
 s2407.sh	text-lint	-	mason_it_modules::it_modules!(); ;; decision 1656	n	n	-	-

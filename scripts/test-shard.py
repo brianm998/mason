@@ -300,6 +300,22 @@ def own_target_root(root=None):
     return os.path.join(os.path.expanduser("~"), ".cache", "mason-target", os.path.basename(root or os.getcwd()))
 
 
+def same_dir(a, b):
+    """The same path, or the same directory once links are resolved."""
+    return os.path.abspath(a) == os.path.abspath(b) or os.path.realpath(a) == os.path.realpath(b)
+
+
+def foreign_root(d, own=None):
+    """The target directory the pack in `d` was built in, when it is not this run's own; None when
+    it is, or when the manifest cannot be read (load_prebuilt then says why)."""
+    try:
+        with open(os.path.join(d, "manifest.json"), encoding="utf-8") as f:
+            root = json.load(f).get("root")
+    except (OSError, ValueError):
+        return None
+    return root if root and not same_dir(root, own or own_target_root()) else None
+
+
 def place_at_original_paths(d, man, own=None):
     """Tests bake absolute paths at compile time (`env!("CARGO_BIN_EXE_<name>")`, the build
     checkout's target directory), so put every file the manifest names at `<recorded root>/<rel>`
@@ -310,7 +326,7 @@ def place_at_original_paths(d, man, own=None):
     if not root:
         return
     own = own or own_target_root()
-    if os.path.abspath(root) != os.path.abspath(own) and os.path.realpath(root) != os.path.realpath(own):
+    if not same_dir(root, own):
         raise SystemExit(f"test-shard: the prebuilt tests were built in {root}, but this run's target "
                          f"directory is {own}; refusing to place files outside it")
     rels = [i["exe"] for i in man.get("items", [])] + list(man.get("helpers", []))
@@ -373,12 +389,16 @@ def _group_members(pgid):
 DRAIN_S = 2.0
 
 
-def run(cmd, cwd, env, limit=None, drain=DRAIN_S):
+def run(cmd, cwd, env, limit=None, drain=DRAIN_S, echo=None):
     """(status, output). The executable runs in its own session. With `limit` seconds, a run that
     outlasts it is killed (with its process group) and ends `(124, output so far + a timeout
     line)`. Once the executable itself has exited, what it left running (a child that inherited
     the output pipe) is read for `drain` seconds at most, then killed and named in the output,
-    so it cannot hold the shard open."""
+    so it cannot hold the shard open.
+
+    With `echo`, the output is also passed on while the executable runs: each call gets whole
+    lines, and the last one what remains of the returned text. A run whose output is held until
+    it ends looks silent to MASON and is restarted."""
     import select
     import time
     p = subprocess.Popen(cmd, cwd=cwd, env=env, stdin=subprocess.DEVNULL, start_new_session=True,
@@ -386,6 +406,28 @@ def run(cmd, cwd, env, limit=None, drain=DRAIN_S):
     fd = p.stdout.fileno()
     os.set_blocking(fd, False)
     chunks = []
+    partial = []  # read since the last newline, not yet passed on
+    passed = 0  # characters of the output given to `echo`
+
+    def keep(data):
+        nonlocal passed
+        chunks.append(data)
+        if echo is None:
+            return
+        head, newline, tail = data.rpartition(b"\n")
+        if not newline:
+            partial.append(data)
+            return
+        lines = (b"".join(partial) + head + newline).decode("utf-8", "replace")
+        partial[:] = [tail]
+        passed += len(lines)
+        echo(lines)
+
+    def done(status, text):
+        if echo is not None and text[passed:]:
+            echo(text[passed:])
+        return status, text
+
     start = time.monotonic()
     exited_at = None
     eof = False
@@ -413,7 +455,7 @@ def run(cmd, cwd, env, limit=None, drain=DRAIN_S):
             if not data:
                 eof = True
             else:
-                chunks.append(data)
+                keep(data)
     left = [(pid, c) for pid, c in _group_members(p.pid) if pid != p.pid]
     try:
         os.killpg(p.pid, signal.SIGKILL)
@@ -427,7 +469,7 @@ def run(cmd, cwd, env, limit=None, drain=DRAIN_S):
             data = os.read(fd, 65536)
             if not data:
                 break
-            chunks.append(data)
+            keep(data)
     except OSError:
         pass
     p.stdout.close()
@@ -437,12 +479,12 @@ def run(cmd, cwd, env, limit=None, drain=DRAIN_S):
         return text + ("" if text.endswith("\n") or not text else "\n") + line
 
     if timed_out:
-        return 124, add(f"(timed out after {limit:g} s)")
+        return done(124, add(f"(timed out after {limit:g} s)"))
     if left:
         exe = os.path.basename(cmd[0])
         for pid, c in left:
             text = add(f"test-shard: left running after {exe}: pid {pid} `{c}` (killed)")
-    return p.returncode, text
+    return done(p.returncode, text)
 
 
 def exe_limit():
@@ -702,8 +744,7 @@ def run_doc_tests(g, root, shard, shards, lists, skip, doc_done):
         kept_total += len(mine)
     failed = []
     if doc_cmd:
-        rc, out = run(doc_cmd, root, env, exe_limit())
-        emit(out)
+        rc, _ = run(doc_cmd, root, env, exe_limit(), echo=emit)
         if rc != 0:
             failed.append("doc tests")
     return kept_total, credited_total, failed
@@ -764,13 +805,28 @@ def main():
         g["matched"] = set()
     # Executables of every group, once each (decision 2924). Cargo refuses `--doc` with --no-run
     # and with a target selector.
-    if args.prebuilt and not all(g["doc_only"] for g in groups):
-        items, bins = load_prebuilt(args.prebuilt)
+    prebuilt = args.prebuilt if not all(g["doc_only"] for g in groups) else None
+    elsewhere = foreign_root(prebuilt) if prebuilt else None
+    if prebuilt and not elsewhere:
+        items, bins = load_prebuilt(prebuilt)
         for i in items:
             i.setdefault("groups", [0])
         env_bins = bins
     else:
-        items = list_group_executables(groups, root)
+        helpers = None
+        if elsewhere:
+            # A node runs this shard in another slot than the build's (#4434). The tests bake the
+            # build's paths in, and that slot is not ours to write: build here.
+            print(f"test-shard: the prebuilt tests were built in {elsewhere}, this run's target "
+                  f"directory is {own_target_root()}; building here instead")
+            sys.stdout.flush()
+            helpers = []
+            for g in groups:
+                g["env"].pop("MASON_PREBUILT", None)
+        items = list_group_executables(groups, root, helpers)
+        if elsewhere:
+            # The suite's commands say the helpers are built already; here they are not.
+            pack_helpers(groups, items, helpers)
         env_bins = None
     if env_bins:
         for g in groups:
@@ -828,9 +884,8 @@ def main():
             if head:
                 # The task's own reds run first, in one invocation; a red stops the shard.
                 mine = [n for n in mine if n not in first]
-                rc, out = run([item["exe"], "--exact"] + head + lt, item["dir"], e, exe_limit())
                 emit(f"     Running {item['src']} ({item['exe']})")
-                emit(out)
+                rc, _ = run([item["exe"], "--exact"] + head + lt, item["dir"], e, exe_limit(), echo=emit)
                 ran_exes += 1
                 kept_total += len(head)
                 if rc != 0:
@@ -846,9 +901,8 @@ def main():
                     continue
                 kept = len(mine)
             cmd = [item["exe"], "--exact"] + mine + lt
-        rc, out = run(cmd, item["dir"], e, exe_limit())
         emit(f"     Running {item['src']} ({item['exe']})")
-        emit(out)
+        rc, out = run(cmd, item["dir"], e, exe_limit(), echo=emit)
         ran_exes += 1
         kept_total += kept or 0
         if rc != 0:

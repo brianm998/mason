@@ -5,7 +5,7 @@ Summary: shard runners put the shipped executables at the build job's absolute t
 ## Decision
 
 The manifest records the target root; loading it places each file at `<root>/<rel>` as well as under
-the artifact directory. The root must equal the shard's own target directory, else the run stops.
+the artifact directory. The root must equal the shard's own target directory, else nothing is placed (decision 4172: the shard builds for itself).
 
 ## Why
 
