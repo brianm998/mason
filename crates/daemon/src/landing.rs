@@ -493,6 +493,9 @@ struct State {
     semantic_pending: HashMap<TaskId, Vec<String>>,
     /// The `landing` wait recorded for each queued task: its run and the text it shows.
     queue_waits: HashMap<TaskId, (StepRunId, String)>,
+    /// Queued tasks that qualify to land alone and were over `solo_max_size` at the last look:
+    /// they wait for the next group (#4327).
+    next_group: HashSet<TaskId>,
     /// The last landing configuration of each project that this daemon read and accepted: used
     /// while the base's file is refused (a key or value this build does not know).
     last_good_config: HashMap<ProjectId, LandingConfig>,
@@ -2109,6 +2112,14 @@ fn rank_of(p: Priority, task: TaskId) -> u64 {
     p * 1_000_000_000 + task.0
 }
 
+/// A waiting task's rank by its priority in `world`: the lower, the nearer the front.
+fn rank_in(world: Option<&mason_engine::World>, task: TaskId) -> u64 {
+    let priority = world
+        .and_then(|x| x.tasks.get(&task).map(|t| t.priority))
+        .unwrap_or(Priority::Normal);
+    rank_of(priority, task)
+}
+
 /// A waiting task as the planner sees it. Its rank comes from the task's priority as it is now,
 /// not as it was when the task joined the queue, so a change applies to the next plan.
 fn candidate(
@@ -2119,9 +2130,6 @@ fn candidate(
     w: &Wait,
 ) -> Candidate {
     let (d, pid) = (reads.d, reads.pid);
-    let priority = world
-        .and_then(|x| x.tasks.get(&w.task).map(|t| t.priority))
-        .unwrap_or(Priority::Normal);
     // Read before the literal: its guard would live to the end of the statement, and
     // `difficult_of` takes the same lock (a self-deadlock).
     let passed_over = d
@@ -2133,7 +2141,7 @@ fn candidate(
         .unwrap_or(0);
     Candidate {
         id: w.task.0,
-        rank: rank_of(priority, w.task),
+        rank: rank_in(world, w.task),
         ready_at: w.ready_at,
         footprint: w.footprint.clone(),
         apart_from: apart_of(d, pid, w.task.0),
@@ -4252,6 +4260,9 @@ fn queue_wait_text(d: &Daemon, pid: ProjectId, w: &Wait) -> String {
             Some(n) => format!("held after a red post-land run: {} (fix #{n})", h.reason),
             None => format!("held after a red post-land run: {}", h.reason),
         };
+    }
+    if d.landing.lock().next_group.contains(&w.task) {
+        return "waiting for the next group".into();
     }
     let open: Vec<(u64, String)> = d
         .store
@@ -6787,6 +6798,11 @@ fn form_and_start(
     let (red_solos, other_solos): (Vec<Wait>, Vec<Wait>) = solos
         .into_iter()
         .partition(|w| red_tasks.contains(&w.task.0));
+    // `start_solo_group` marks those that qualify again, and only when it looks at them.
+    d.landing.lock().next_group.retain(|t| {
+        !waiting.iter().any(|w| w.task == *t)
+            || red_solos.iter().chain(&other_solos).any(|w| w.task == *t)
+    });
     let red_wait = start_solo_group(d, pid, &cfg, red_solos);
     let solo_wait = start_solo_group(d, pid, &cfg, other_solos).or(red_wait);
     let half_wait = start_halves(d, pid, &cfg, &division, halves);
@@ -7037,15 +7053,16 @@ fn quick_group_room(running: &[Running], searching: &HashSet<usize>) -> Option<F
     )
 }
 
-/// One batch for every task that qualifies alone and is not kept apart from another in it: one
-/// lint, one build, one push, one post-land run (#3131). It runs beside the full batches, one
-/// quick group at a time; a task that changes what one of them changes stays queued without
-/// holding back the rest. Returns how long to wait before looking again.
+/// One batch for the tasks that qualify alone and are not kept apart from another in it, at most
+/// `solo_max_size` of them, the front of the queue first (#4327): one lint, one build, one push,
+/// one post-land run (#3131). It runs beside the full batches, one quick group at a time; a task
+/// that changes what one of them changes stays queued without holding back the rest. Returns how
+/// long to wait before looking again.
 fn start_solo_group(
     d: &Arc<Daemon>,
     pid: ProjectId,
     cfg: &LandingConfig,
-    solos: Vec<Wait>,
+    mut solos: Vec<Wait>,
 ) -> Option<Duration> {
     if solos.is_empty() {
         return None;
@@ -7055,12 +7072,27 @@ fn start_solo_group(
         let v = g.running.get(&pid).map_or(&[][..], Vec::as_slice);
         quick_group_room(v, &g.searching)
     };
+    // None starts now: the marks of the last group stay, so those tasks still say so.
     let Some(taken) = taken else {
         return Some(Duration::from_secs(1));
     };
+    {
+        let mut g = d.landing.lock();
+        for w in &solos {
+            g.next_group.remove(&w.task);
+        }
+    }
     let mut members: Vec<Wait> = vec![];
     let mut left_out = false;
+    let mut over: Vec<TaskId> = vec![];
+    let world = d.world().ok();
+    solos.sort_by_key(|w| rank_in(world.as_deref(), w.task));
     for w in solos {
+        if cfg.solo_max_size > 0 && members.len() >= cfg.solo_max_size {
+            over.push(w.task);
+            left_out = true;
+            continue;
+        }
         let apart = apart_of(d, pid, w.task.0);
         if !w.footprint.files.is_disjoint(&taken.files)
             || w.footprint.same_behaviour(&taken)
@@ -7071,13 +7103,14 @@ fn start_solo_group(
         }
         members.push(w);
     }
+    d.landing.lock().next_group.extend(over);
     if !members.is_empty() {
         for w in &members {
             take(d, pid, w.task);
         }
         start(d, pid, members, cfg.clone(), "solo", None);
     }
-    // Tasks left out stay queued for the next group.
+    // Tasks left out, or over the limit, stay queued for the next group.
     left_out.then(|| Duration::from_secs(1))
 }
 

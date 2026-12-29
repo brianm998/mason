@@ -13,7 +13,6 @@ set -euo pipefail
 cd "$(git rev-parse --show-toplevel)"
 command -v python3 >/dev/null || { echo "s71 needs python3 (its WebSocket client)" >&2; exit 1; }
 root=$(mktemp -d /tmp/mason-s71.XXXXXX); daemon=""; watcher=""
-e2e_env "$root"
 export MASON_OWNER_SECRET_FILE="$root/d/owner.secret"
 cleanup() {
   [ -n "$watcher" ] && kill "$watcher" 2>/dev/null || true
@@ -29,6 +28,7 @@ cargo build -q --features mason-daemon/test-config --workspace --bins
 bin=target/debug
 ws=scripts/exit/fixtures/s71/wsclient.py
 owner=${USER:-owner}
+port=$(python3 -c 'import socket; s=socket.socket(); s.bind(("127.0.0.1",0)); print(s.getsockname()[1])')
 m() { "$bin/mason" --data-dir "$root/d" --config-dir "$root/c" "$@"; }
 fail() { set +e; echo "FAILED: $*" >&2; m task list >&2 2>&1; tail -20 "$root/masond.log" >&2; exit 1; }
 wait_for() {  # SECONDS DESCRIPTION COMMAND...
@@ -74,10 +74,9 @@ mkdir -p "$root/c/projects"
 mkproject pa "$now, $(rep 'reading the files' 1 4), $(sleep_ms 2500), $now, $(rep 'editing the files' 2 4), $(sleep_ms 2500), $commit, $submit"
 mkproject pb "$(todo), $(sleep_ms 3000), $commit, $submit"
 mkproject pc "$(tool Read '{"file_path": "crates/daemon/src/views.rs"}'), $(sleep_ms 1300), $(tool Edit '{"file_path": "crates/daemon/src/views.rs"}'), $(sleep_ms 1300), $(tool Bash '{"command": "cargo test API_TOKEN=hunter2"}'), $(sleep_ms 2000), $commit, $submit"
-"$bin/masond" --data-dir "$root/d" --config-dir "$root/c" --port 0 --max-concurrent 6 --heartbeat-ms 100 --sweep-ms 3600000 --owner "$owner" 2>>"$root/masond.log" &
+"$bin/masond" --data-dir "$root/d" --config-dir "$root/c" --port "$port" --max-concurrent 6 --heartbeat-ms 100 --sweep-ms 3600000 --owner "$owner" 2>>"$root/masond.log" &
 daemon=$!
 daemon_wait "$daemon" "$root/masond.log" m status || exit 1
-port=$(e2e_port "$root/d")
 python3 "$ws" watch "$port" 0 240 "$root/ws.jsonl" &
 watcher=$!
 sleep 1

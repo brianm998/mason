@@ -156,6 +156,18 @@ pub struct SubProgress {
     pub jobs: Option<JobBreakdown>,
 }
 
+/// Sum like units only. Prefer tests regardless of suite order, preserving the
+/// first unit for runs that only report other work (for example, shards).
+pub fn matching_counts<'a>(subs: impl Iterator<Item = &'a SubProgress>) -> Vec<&'a SubProgress> {
+    let mut counts: Vec<_> = subs.collect();
+    if counts.iter().any(|s| s.unit == "tests") {
+        counts.retain(|s| s.unit == "tests");
+    } else if let Some(&first) = counts.first() {
+        counts.retain(|s| s.unit == first.unit);
+    }
+    counts
+}
+
 /// CI jobs by state (see `CiJobCounts` in the adapter API), as the monitor shows them.
 #[derive(Clone, Debug, PartialEq, Eq, Default)]
 pub struct JobBreakdown {

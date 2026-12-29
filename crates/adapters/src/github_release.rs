@@ -168,8 +168,19 @@ pub struct GitHubRelease {
     /// Per finished job: its `::release-step` lines and the end of its log.
     logs: Mutex<HashMap<u64, (Vec<String>, String)>>,
     hash_warnings: Mutex<Vec<String>>,
-    /// Per cancelled job: whether GitHub says no runner took it.
-    unacquired: Mutex<HashMap<u64, bool>>,
+    /// Per unsuccessful job, its annotations as `(level, message)`, once they could be read.
+    annotations: Mutex<HashMap<u64, Annotations>>,
+}
+
+type Annotations = Vec<(String, String)>;
+
+/// Whether an annotation only says that something failed, not what.
+fn says_nothing(message: &str) -> bool {
+    let m = message.trim();
+    m.is_empty()
+        || m.starts_with("Process completed with exit code ")
+        || (m.starts_with("The process ") && m.contains(" failed with exit code "))
+        || m == "The operation was canceled."
 }
 
 /// The jobs of builds whose runs were all seen ended, by run address. Kept for the process,
@@ -315,7 +326,7 @@ impl GitHubRelease {
             base,
             logs: Mutex::new(HashMap::new()),
             hash_warnings: Mutex::new(vec![]),
-            unacquired: Mutex::new(HashMap::new()),
+            annotations: Mutex::new(HashMap::new()),
         }
     }
 
@@ -401,26 +412,37 @@ impl GitHubRelease {
         })
     }
 
+    /// A job's annotations, read once; `None` (and asked again next time) if they cannot be.
+    fn annotations_of(&self, job: u64) -> Option<Annotations> {
+        if let Some(known) = self
+            .annotations
+            .lock()
+            .ok()
+            .and_then(|c| c.get(&job).cloned())
+        {
+            return Some(known);
+        }
+        let read = self.gh.job_annotation_levels(job)?;
+        if let Ok(mut c) = self.annotations.lock() {
+            c.insert(job, read.clone());
+        }
+        Some(read)
+    }
+
     /// GitHub's own word that no runner took the job. A job an owner cancelled while it was
     /// still queued has no steps either, so the missing steps alone do not say it. An answer
     /// that cannot be read says no.
     fn not_acquired(&self, job: u64) -> bool {
-        if let Some(known) = self
-            .unacquired
-            .lock()
-            .ok()
-            .and_then(|c| c.get(&job).copied())
-        {
-            return known;
-        }
-        let Some(text) = self.gh.job_annotations(job) else {
-            return false;
-        };
-        let is = crate::ci_infra::not_acquired(&text);
-        if let Ok(mut c) = self.unacquired.lock() {
-            c.insert(job, is);
-        }
-        is
+        self.annotations_of(job)
+            .is_some_and(|a| a.iter().any(|(_, m)| crate::ci_infra::not_acquired(m)))
+    }
+
+    /// The first failure annotation of a job that says what went wrong.
+    fn error_of(&self, job: u64) -> Option<String> {
+        self.annotations_of(job)?
+            .into_iter()
+            .find(|(level, m)| level == "failure" && !says_nothing(m))
+            .map(|(_, m)| m)
     }
 
     /// [`crate::ci_infra::judge`]'s reason for a job that did not succeed or skip; `None` for a
@@ -447,9 +469,11 @@ impl GitHubRelease {
             .jobs
             .iter()
             .filter(|j| Self::unsuccessful(j))
-            .map(|j| FailedJob {
+            .map(|j| (j, self.reason_of(j)))
+            .map(|(j, infra)| FailedJob {
                 name: j.name.clone(),
-                infra: self.reason_of(j),
+                error: infra.is_none().then(|| self.error_of(j.id)).flatten(),
+                infra,
                 fills_draft: self.train.step_of(&j.name) == Some("draft"),
                 step: j
                     .steps
@@ -489,7 +513,10 @@ impl GitHubRelease {
         if end != RunEnd::Cancelled {
             return Some(end);
         }
-        let runnerless = only_for_want_of_a_runner(&self.failed_of(s));
+        let failed = self.failed_of(s);
+        // Beside a job that failed on its own, the run failed too (task 4333).
+        let runnerless = only_for_want_of_a_runner(&failed)
+            || (runnerless_beside_a_failure(&failed) && failed.iter().any(|j| j.infra.is_none()));
         Some(if runnerless { RunEnd::Failed } else { end })
     }
 
@@ -1023,6 +1050,45 @@ impl ReleaseProvider for GitHubRelease {
             accepted,
             refused,
         })
+    }
+
+    fn rerun_jobs(&self, run: &RunRef, jobs: &[String]) -> Result<Vec<(String, String)>, ApiError> {
+        let r = Run::parse(run)?;
+        let mut asked = vec![];
+        let mut refused = None;
+        for s in self.seen(&r)? {
+            let Some(x) = &s.run else { continue };
+            if Self::end_of(x).is_none_or(|e| e == RunEnd::Succeeded) {
+                continue;
+            }
+            // Only a job no runner took: one that ran a step is never run again (3455).
+            let found = jobs.iter().find_map(|name| {
+                s.jobs.iter().find(|j| {
+                    j.name == *name
+                        && j.steps.is_empty()
+                        && Self::unsuccessful(j)
+                        && self.reason_of(j).as_deref() == Some(NEVER_GOT_A_RUNNER)
+                })
+            });
+            let Some(j) = found else { continue };
+            // GitHub also reruns the job's dependants, and the jobs API does not give them.
+            let done = if self.destination_ran(&s.jobs) {
+                Err(invalid(format!(
+                    "a job that depends on {} could repeat a destination upload that already ran",
+                    j.name
+                )))
+            } else {
+                self.gh.rerun_job(j.id)
+            };
+            match done {
+                Ok(()) => asked.push((x.id.to_string(), j.name.clone())),
+                Err(e) => refused = refused.or(Some(e)),
+            }
+        }
+        match refused {
+            Some(e) if asked.is_empty() => Err(e),
+            _ => Ok(asked),
+        }
     }
 
     fn cancel(&self, run: &RunRef) -> Result<bool, ApiError> {

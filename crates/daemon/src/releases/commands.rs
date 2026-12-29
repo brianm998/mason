@@ -17,9 +17,10 @@ use super::ci_read::{self, CiReading, Which};
 use super::githost::{GitHost, Judge};
 use super::runner::{retry_trigger, Asked, Drive, Job, Ledger, LockGuard, Locks, RunError, Runner};
 use super::version::{config_in, Repo};
+use crate::config::ProjectCfg;
 use crate::Daemon;
 use mason_adapter_api::release_provider::{DeleteBy, ReleaseProvider, ReleaseRef};
-use mason_adapter_api::service::ErrorKind;
+use mason_adapter_api::service::{CommitRun, ErrorKind};
 use mason_core::*;
 use mason_engine::World;
 use mason_releases::release_run::{gate, releasable, version_gate, Ci, GateFacts};
@@ -80,6 +81,8 @@ pub(crate) type LandedLook = (String, u64, Option<u64>);
 #[derive(Default)]
 pub struct Service {
     pub locks: Arc<Locks>,
+    /// What the nightly scheduler last read of each base's CI (task 4296).
+    pub(crate) night_ci: crate::release_night::commit::Looks,
     /// The builds the watchdog flags as lost or slow (task 3759).
     pub lost: super::lost::Watch,
     /// By (project, train). In memory only: a restart forgets it, the records do not.
@@ -164,6 +167,43 @@ pub fn release_workflows(p: &crate::config::ProjectCfg) -> Vec<String> {
         .collect()
 }
 
+/// Which runs of a commit count for a release: the workflows `[ci]` names, never a train's own
+/// release workflow.
+fn which_runs(p: &ProjectCfg) -> Which {
+    let mut which = Which::default();
+    if let Some(c) = &p.services.ci {
+        if let crate::config::CiKind::GithubActions {
+            workflow: Some(w), ..
+        } = &c.kind
+        {
+            which.only.push(w.clone());
+        }
+        for r in &c.required {
+            if let Some((w, _)) = r.split_once('/') {
+                if !which.only.iter().any(|x| x == w) {
+                    which.only.push(w.to_string());
+                }
+            }
+        }
+    }
+    which.never = release_workflows(p);
+    which
+}
+
+impl DaemonJudge {
+    /// Beside a green CI: a commit with no red and nothing running that the rolling full test
+    /// found fully tested (#3750).
+    fn or_rolling_tested(&self, project: &str, sha: &str, reading: CiReading) -> CiReading {
+        if reading.ci == Ci::Unknown
+            && !reading.pending
+            && self.d.store.rolling_tested(project, sha).unwrap_or(false)
+        {
+            return CiReading::plain(Ci::Green);
+        }
+        reading
+    }
+}
+
 /// MASON's own judgements for a project's runner.
 pub struct DaemonJudge {
     pub d: Arc<Daemon>,
@@ -199,23 +239,7 @@ impl Judge for DaemonJudge {
         let Some(p) = self.d.project(self.pid) else {
             return Err("no such project".into());
         };
-        let mut which = Which::default();
-        if let Some(c) = &p.services.ci {
-            if let crate::config::CiKind::GithubActions {
-                workflow: Some(w), ..
-            } = &c.kind
-            {
-                which.only.push(w.clone());
-            }
-            for r in &c.required {
-                if let Some((w, _)) = r.split_once('/') {
-                    if !which.only.iter().any(|x| x == w) {
-                        which.only.push(w.to_string());
-                    }
-                }
-            }
-        }
-        which.never = release_workflows(p);
+        let which = which_runs(p);
         let adapter = match crate::services::ci(p) {
             Ok(a) => a,
             Err(e) => {
@@ -229,15 +253,35 @@ impl Judge for DaemonJudge {
             sha,
             &self.d.cfg.data_dir.join("release-ci-reruns"),
         );
-        // Beside a green CI: a commit with no red and nothing running that the rolling full
-        // test found fully tested (#3750).
-        if reading.ci == Ci::Unknown
-            && !reading.pending
-            && self.d.store.rolling_tested(&p.id, sha).unwrap_or(false)
-        {
-            return Ok(CiReading::plain(Ci::Green));
-        }
-        Ok(reading)
+        Ok(self.or_rolling_tested(&p.id, sha, reading))
+    }
+
+    /// One listing for the whole branch. Only the release gate may rerun a job.
+    fn branch_ci(&self, branch: &str, shas: &[String]) -> Result<Vec<CiReading>, String> {
+        let p = self.d.project(self.pid).ok_or("no such project")?;
+        let listed = match crate::services::ci(p)? {
+            Some((a, _)) => a.runs_of_branch(branch).map_err(|e| e.to_string())?,
+            None => None,
+        };
+        let Some(runs) = listed else {
+            // With no branch listing, check only the tip as before.
+            return shas
+                .first()
+                .map(|sha| self.ci_reading(sha))
+                .into_iter()
+                .collect();
+        };
+        let which = which_runs(p);
+        let judge = |sha: &String| {
+            let mine: Vec<CommitRun> = runs
+                .iter()
+                .filter(|(s, _)| s == sha)
+                .map(|(_, r)| r.clone())
+                .collect();
+            let reading = ci_read::judge_runs(&mine, &which);
+            self.or_rolling_tested(&p.id, sha, reading)
+        };
+        Ok(shas.iter().map(judge).collect())
     }
 
     fn secret_missing(&self, train: &Train) -> Result<Option<String>, String> {
@@ -346,6 +390,14 @@ fn ctx(d: &Arc<Daemon>, pid: ProjectId, train: Option<&str>) -> Result<Ctx, Refu
     })
 }
 
+/// The same CI judge used at the release gate, including an injected test judge.
+pub(crate) fn judge_of(d: &Arc<Daemon>, pid: ProjectId) -> Arc<dyn Judge> {
+    match lock(&d.release_cmds.kit).as_ref() {
+        Some(k) => k.judge.clone(),
+        None => Arc::new(DaemonJudge { d: d.clone(), pid }),
+    }
+}
+
 pub(super) fn project_of(d: &Daemon, name: &str) -> Result<ProjectId, Refusal> {
     d.project_id_by_name(name)
         .ok_or_else(|| Refusal::new(404, format!("no project {name:?}")))
@@ -394,8 +446,8 @@ pub struct StartReq {
     /// Who started it, as the record keeps it; `owner` when unset. Only MASON's own automatic
     /// builds set it (`release_schedule`): `from_json` never does, so no HTTP caller can.
     pub trigger: Option<String>,
-    /// The commit to build instead of the base's tip. Only the `after_run` schedule sets it
-    /// (decision 3988); `from_json` never does.
+    /// The commit to build instead of the base's tip. Only the `after_run` schedule and the
+    /// nightly scheduler set it (decisions 3988 and 4202); `from_json` never does.
     pub pinned: Option<String>,
 }
 
