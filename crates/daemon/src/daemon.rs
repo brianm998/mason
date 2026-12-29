@@ -2139,6 +2139,36 @@ impl Daemon {
             .collect()
     }
 
+    /// Every account's state for a side session (task 4593): held as the side gate reads it
+    /// (an account waiting for its check is not offered), paced, and one session to queue for
+    /// (a side session waits in the broker behind every step).
+    pub(crate) fn side_states(
+        &self,
+        routed: bool,
+    ) -> std::collections::BTreeMap<String, crate::proxy::AccountState> {
+        let now = now_ms();
+        let now_s = crate::usage::now_secs();
+        let world = self.world().ok();
+        self.hold_states()
+            .into_iter()
+            .map(|(name, mut st)| {
+                st.held = crate::holds::side_held_at(self, &name, now);
+                st.held_spent &= st.held.is_some();
+                st.paced = self
+                    .pace_hold(&name, now_s)
+                    .or_else(|| world.as_ref().and_then(|w| self.context_hold(w, &name)));
+                st.free = 1;
+                if let Some(a) = self.accounts.iter().find(|a| a.name == name) {
+                    if routed {
+                        st.windows = self.routing_windows_of(a, now_s);
+                    }
+                    st.no_usage = st.windows.is_empty() && crate::usage::reports_no_usage(a);
+                }
+                (name, st)
+            })
+            .collect()
+    }
+
     /// Every account's state for the proxy, for a task: held, paced (the usage pace or the
     /// parked context; an urgent task is exempt from the pace) and free sessions.
     fn proxy_states(
