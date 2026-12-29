@@ -341,7 +341,7 @@ uses = { test-suite = 1 }
 [suite.ios-macos]
 remote = false
 timeout = "60m"
-command = 'MASON_NO_GUI=1 bash scripts/ios-nightly.sh'
+command = 'MASON_NO_GUI=1 bash "$PWD/scripts/ios-nightly.sh"'
 parser = "regex"
 pass_regex = '^test (.+) \.\.\. ok$'
 fail_regex = '^test (.+) \.\.\. FAILED$'

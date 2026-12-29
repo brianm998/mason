@@ -325,7 +325,7 @@ fn the_macos_suites_stay_on_this_mac_and_are_bound_to_no_step() {
         assert!(suite.contains("MASON_NO_GUI=1"), "{name}");
         assert!(!step.contains(&format!("\"{name}\"")), "{name}");
     }
-    assert!(text.contains("bash scripts/ios-nightly.sh"));
+    assert!(text.contains("scripts/ios-nightly.sh"));
     assert!(!text.contains("[binding.nightly]"));
 }
 
