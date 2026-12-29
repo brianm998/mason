@@ -1227,6 +1227,17 @@ pub fn ws_call(
                 "ci_override": f.ci_override,
             })),
         ),
+        "night-first" | "night-skip" | "night-clear" => {
+            let mut projects = f.projects.clone();
+            if projects.is_empty() && !f.project.is_empty() {
+                projects.push(f.project.clone());
+            }
+            (
+                "POST",
+                "/releases/night/request".into(),
+                Some(json!({"request": &action[6..], "projects": projects})),
+            )
+        }
         "setup-start" | "setup-open" => (
             "POST",
             format!("/releases/setup/{}", &action[6..]),
@@ -1315,6 +1326,8 @@ pub struct WsFields {
     pub dry_run: bool,
     pub ci_override: String,
     pub tasks: Vec<u64>,
+    /// The projects of the `night-*` actions, in the order asked.
+    pub projects: Vec<String>,
     pub plan: String,
     pub answer: String,
     pub plan_action: String,

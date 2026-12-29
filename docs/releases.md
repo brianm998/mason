@@ -290,6 +290,29 @@ An unknown key, or a start equal to the end, is refused by name. A change needs 
   night and the one before is kept in the store, so a restart neither repeats nor forgets a
   night. A train is started at most once a night.
 
+### Asking for one night
+
+The owner can put projects first, or leave them out, for one night (task 4292, decision 4200):
+
+```
+mason release tonight <project>... --first | --skip | --clear [--json]
+```
+
+- A request belongs to the running night inside the window, and to the next one outside it. It
+  is kept in that night's record, survives a restart and ends when the window closes.
+- `--first` builds the named projects first, in the order given; a later `--first` goes ahead of
+  an earlier one. It does not wait for a busy pipeline or for a ticket about to land, but it
+  passes the same CI and base gates, and it does not start beside a release of the owner's.
+- `--skip` builds none of the project's trains that night. With `mode = "on"`, `when_drained`
+  and `after_run` start nothing of it either while the window is open. `mason release start` is
+  unaffected.
+- `--clear` takes back either request. The newest request for a project replaces its earlier one.
+- Refused: a project with no release train, and any request while the scheduler is `off`. A
+  project with nothing to release is accepted, and the answer says it will not build unless
+  something lands. With `watch` a request changes only what is recorded.
+- The protocol's `ReleaseCommand` has the actions `night-first`, `night-skip` and `night-clear`
+  (`projects`); they are `POST /releases/night/request` `{request, projects}`, owner only.
+
 ## Version and build rules
 
 `crates/releases` (`history.rs`, `tags.rs`, `write.rs`) turns facts into answers; the daemon

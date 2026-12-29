@@ -1301,6 +1301,7 @@ fn call_for(c: &Command) -> Result<Call, String> {
                     dry_run: r.dry_run,
                     ci_override: r.ci_override.clone(),
                     tasks: r.tasks.clone(),
+                    projects: r.projects.clone(),
                     plan: r.plan.clone(),
                     answer: r.answer.clone(),
                     plan_action: r.plan_action.clone(),
@@ -1913,6 +1914,20 @@ mod tests {
         let call = call_for(&c).unwrap();
         assert_eq!(call.path, "/releases/start");
         assert_eq!(call.body.unwrap()["dry_run"], true);
+        let c = cmd(
+            "r",
+            Cmd::Release(mason_protocol::ReleaseCommand {
+                action: "night-first".into(),
+                projects: vec!["star".into(), "mason".into()],
+                ..Default::default()
+            }),
+        );
+        let call = call_for(&c).unwrap();
+        assert_eq!(call.path, "/releases/night/request");
+        assert_eq!(
+            call.body.unwrap(),
+            serde_json::json!({"request": "first", "projects": ["star", "mason"]})
+        );
         let c = cmd(
             "r",
             Cmd::Release(mason_protocol::ReleaseCommand {

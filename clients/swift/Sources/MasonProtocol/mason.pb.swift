@@ -925,7 +925,8 @@ public nonisolated struct Mason_V1_Command: Sendable {
 
 /// One owner command of the release runner. `action` is start, cancel, retry, watch,
 /// clear-failed or last-attempt; later release commands add actions, not messages. `id` is a
-/// build's record id or tag (cancel, retry, watch). A refusal's reason is the answer's error.
+/// build's record id or tag (cancel, retry, watch). night-first, night-skip and night-clear are
+/// the owner's requests for one release night, for `projects` in that order (#4292). A refusal's reason is the answer's error.
 public nonisolated struct Mason_V1_ReleaseCommand: Sendable {
   // SwiftProtobuf.Message conformance is added in an extension below. See the
   // `Message` and `Message+*Additions` files in the SwiftProtobuf library for
@@ -957,6 +958,8 @@ public nonisolated struct Mason_V1_ReleaseCommand: Sendable {
   public var answer: String = String()
 
   public var planAction: String = String()
+
+  public var projects: [String] = []
 
   public var unknownFields = SwiftProtobuf.UnknownStorage()
 
@@ -10587,7 +10590,7 @@ nonisolated extension Mason_V1_Command: SwiftProtobuf.Message, SwiftProtobuf._Me
 
 nonisolated extension Mason_V1_ReleaseCommand: SwiftProtobuf.Message, SwiftProtobuf._MessageImplementationBase, SwiftProtobuf._ProtoNameProviding {
   public static let protoMessageName: String = _protobuf_package + ".ReleaseCommand"
-  public static let _protobuf_nameMap = SwiftProtobuf._NameMap(bytecode: "\0\u{1}action\0\u{1}project\0\u{1}train\0\u{1}version\0\u{1}id\0\u{3}allow_empty\0\u{3}dry_run\0\u{3}ci_override\0\u{1}tasks\0\u{1}plan\0\u{1}answer\0\u{3}plan_action\0")
+  public static let _protobuf_nameMap = SwiftProtobuf._NameMap(bytecode: "\0\u{1}action\0\u{1}project\0\u{1}train\0\u{1}version\0\u{1}id\0\u{3}allow_empty\0\u{3}dry_run\0\u{3}ci_override\0\u{1}tasks\0\u{1}plan\0\u{1}answer\0\u{3}plan_action\0\u{1}projects\0")
 
   public mutating func decodeMessage<D: SwiftProtobuf.Decoder>(decoder: inout D) throws {
     while let fieldNumber = try decoder.nextFieldNumber() {
@@ -10607,6 +10610,7 @@ nonisolated extension Mason_V1_ReleaseCommand: SwiftProtobuf.Message, SwiftProto
       case 10: try { try decoder.decodeSingularStringField(value: &self.plan) }()
       case 11: try { try decoder.decodeSingularStringField(value: &self.answer) }()
       case 12: try { try decoder.decodeSingularStringField(value: &self.planAction) }()
+      case 13: try { try decoder.decodeRepeatedStringField(value: &self.projects) }()
       default: break
       }
     }
@@ -10649,6 +10653,9 @@ nonisolated extension Mason_V1_ReleaseCommand: SwiftProtobuf.Message, SwiftProto
     if !self.planAction.isEmpty {
       try visitor.visitSingularStringField(value: self.planAction, fieldNumber: 12)
     }
+    if !self.projects.isEmpty {
+      try visitor.visitRepeatedStringField(value: self.projects, fieldNumber: 13)
+    }
     try unknownFields.traverse(visitor: &visitor)
   }
 
@@ -10665,6 +10672,7 @@ nonisolated extension Mason_V1_ReleaseCommand: SwiftProtobuf.Message, SwiftProto
     if lhs.plan != rhs.plan {return false}
     if lhs.answer != rhs.answer {return false}
     if lhs.planAction != rhs.planAction {return false}
+    if lhs.projects != rhs.projects {return false}
     if lhs.unknownFields != rhs.unknownFields {return false}
     return true
   }

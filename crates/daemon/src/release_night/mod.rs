@@ -6,7 +6,8 @@
 //! through the same `releases::commands::start` the owner uses, in `watch` it only records what
 //! it would have started. A running build is never cancelled.
 //!
-//! Each input a later task fills has its own file here and answers "unknown" for now.
+//! The owner's requests for one night are in [`requests`] (task 4292). Each input a later task
+//! fills has its own file here and answers "unknown" for now.
 
 mod busy;
 mod busy_nights;
@@ -14,14 +15,15 @@ mod free;
 mod go_last;
 mod needs;
 pub mod record;
-mod request;
+pub mod requests;
 mod ticket_due;
 
 use crate::config::{ProjectCfg, ReleaseWindowMode as Mode};
 use crate::daemon::Daemon;
 use crate::release_schedule::{all_specs, facts};
+use crate::schedule::Spec;
 use crate::releases::commands::{self, StartReq};
-use mason_core::release_auto::{armed, gap_passed, held, newer_passed, AFTER_RUN};
+use mason_core::release_auto::{armed, gap_passed, held, newer_passed, Settings, AFTER_RUN};
 use mason_core::release_night::{self as rules, Action, Candidate, Room, Running, Window};
 use mason_core::*;
 use mason_engine::World;
@@ -51,9 +53,15 @@ fn key(project: &str, train: &str) -> String {
 }
 
 /// Why tonight's start of a train was refused, for the line of its release schedule.
-pub(crate) fn outlook(d: &Daemon, project: &ProjectCfg, train: Option<&str>) -> Option<String> {
+pub(crate) fn outlook(
+    d: &Daemon,
+    project: &ProjectCfg,
+    train: Option<&str>,
+    now: u64,
+) -> Option<String> {
     let r = record::load(d);
-    let night = r.nights.last()?;
+    // A night asked about before it opens has nothing to say yet.
+    let night = r.nights.iter().rev().find(|n| n.start_ms <= now)?;
     let prefix = format!("{}/", project.id);
     let mut found = night.trains.iter().filter(|(k, _)| match train {
         Some(t) => **k == key(&project.id, t),
@@ -88,6 +96,39 @@ fn tickets_since(project: &ProjectCfg, train: &str, since: Option<&str>) -> Resu
     Ok(mason_releases::accounting::landed(t, &commits).tasks.len() as u64)
 }
 
+/// The trains of a project the night looks at: those with an enabled release schedule that has
+/// `at` or `after_run`, each with that schedule.
+fn scheduled(d: &Daemon, pid: ProjectId, project: &ProjectCfg) -> Vec<(Spec, Settings, String)> {
+    all_specs(project)
+        .into_iter()
+        .filter_map(|spec| {
+            let rel = spec.release.as_ref()?;
+            let s = rel.settings.clone();
+            if !s.enabled || (s.nightly_at.is_none() && s.after_run.is_none()) {
+                return None;
+            }
+            let train = commands::train_name(d, pid, rel.train.as_deref()).ok()?;
+            Some((spec, s, train))
+        })
+        .collect()
+}
+
+fn builds_of<'a>(
+    w: &'a World,
+    pid: ProjectId,
+    train: &'a str,
+) -> impl Iterator<Item = &'a BuildRecord> {
+    w.releases
+        .values()
+        .filter(move |r| r.project == pid && r.train == train)
+}
+
+fn last_ready<'a>(w: &'a World, pid: ProjectId, train: &'a str) -> Option<&'a BuildRecord> {
+    builds_of(w, pid, train)
+        .filter(|r| r.outcome == Some(ReleaseOutcome::Ready))
+        .max_by_key(|r| r.build)
+}
+
 /// The candidates: trains with an enabled release schedule that has `at` or `after_run`,
 /// `every_days` still applying. A train in `done` already had its turn tonight.
 fn gather(
@@ -99,17 +140,8 @@ fn gather(
 ) -> Gathered {
     let mut out = Gathered::default();
     for (pid, project) in d.projects() {
-        for spec in all_specs(project) {
-            let Some(rel) = spec.release.as_ref() else {
-                continue;
-            };
-            let s = &rel.settings;
-            if !s.enabled || (s.nightly_at.is_none() && s.after_run.is_none()) {
-                continue;
-            }
-            let Ok(train) = commands::train_name(d, pid, rel.train.as_deref()) else {
-                continue;
-            };
+        for (spec, s, train) in scheduled(d, pid, project) {
+            let s = &s;
             let k = key(&project.id, &train);
             if done(&k) || out.extra.contains_key(&k) {
                 continue;
@@ -126,14 +158,8 @@ fn gather(
             if !armed(s, &f) || !gap_passed(s, &f) {
                 continue;
             }
-            let builds = || {
-                w.releases
-                    .values()
-                    .filter(|r| r.project == pid && r.train == train)
-            };
-            let ready = builds()
-                .filter(|r| r.outcome == Some(ReleaseOutcome::Ready))
-                .max_by_key(|r| r.build);
+            let builds = || builds_of(w, pid, &train);
+            let ready = last_ready(w, pid, &train);
             let since = ready.map(|r| r.base_sha.as_str());
             let tickets = match tickets_since(project, &train, since) {
                 Ok(n) => n,
@@ -166,7 +192,7 @@ fn gather(
                     .get(&project.id)
                     .copied()
                     .unwrap_or(0),
-                request: request::of(d, &project.id, &train),
+                request: rules::Request::None,
                 tickets,
                 ready_age_ms: ready.map(|r| now.saturating_sub(r.created_at.0)),
                 ticket_due_ms: ticket_due::of(d, &project.id, &train),
@@ -340,6 +366,7 @@ fn act(d: &Arc<Daemon>, w: &World, r: &mut Record, window: Window, now: u64, tz_
     for c in &mut g.candidates {
         let kept = night.trains.get(&key(&c.project, &c.train));
         c.not_before_ms = kept.and_then(|t| t.not_before_ms);
+        c.request = requests::of(night, &c.project);
     }
     let plan = rules::plan(&rules::Input {
         now,
@@ -460,7 +487,8 @@ pub fn tick(d: &Arc<Daemon>, now: u64, tz_min: i32) -> String {
     }
     record::save(d, &r);
     let mode = cfg.mode.name();
-    let line = match r.nights.last() {
+    // A night asked about before it opens is not yet "last night".
+    let line = match r.nights.iter().rev().find(|n| n.start_ms <= now) {
         Some(n) if inside => format!("{mode}, tonight: {}", summary(n, tz_min)),
         last => {
             let opens = clock(at.start_ms, tz_min);

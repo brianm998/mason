@@ -332,10 +332,15 @@ pub fn look_at(
         && settings.nightly_at.is_some())
     .then(|| {
         settings.nightly_at = None;
-        crate::release_night::outlook(d, project, rel.train.as_deref())
+        crate::release_night::outlook(d, project, rel.train.as_deref(), now)
     });
     match decide(&settings, &f) {
         Verdict::Build(t) => {
+            // "Skip tonight" also holds what the schedules start by themselves (task 4292).
+            if crate::release_night::requests::skipped_now(d, &project.id, now, tz_min) {
+                line("the owner asked to skip it tonight".into());
+                return None;
+            }
             if t == Trigger::AfterRun {
                 line(outlook(&rel.settings, &f).unwrap_or_default());
                 if let Some(sha) = newer_passed(&f) {

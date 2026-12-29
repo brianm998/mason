@@ -203,7 +203,8 @@ message Command {
 
 // One owner command of the release runner. `action` is start, cancel, retry, watch,
 // clear-failed or last-attempt; later release commands add actions, not messages. `id` is a
-// build's record id or tag (cancel, retry, watch). A refusal's reason is the answer's error.
+// build's record id or tag (cancel, retry, watch). night-first, night-skip and night-clear are
+// the owner's requests for one release night, for `projects` in that order (#4292). A refusal's reason is the answer's error.
 message ReleaseCommand {
   string action = 1;
   string project = 2;
@@ -220,6 +221,7 @@ message ReleaseCommand {
   string plan = 10;
   string answer = 11;
   string plan_action = 12;
+  repeated string projects = 13;
 }
 
 message TaskRef {
