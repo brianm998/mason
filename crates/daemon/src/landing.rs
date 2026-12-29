@@ -245,13 +245,13 @@ fn run_departed(d: &Daemon, pairs: &[(TaskId, StepRunId)]) -> bool {
 }
 
 #[derive(Clone, Debug)]
-struct Wait {
-    task: TaskId,
+pub(crate) struct Wait {
+    pub(crate) task: TaskId,
     /// The landing step run this task waits in (its progress record).
-    run: StepRunId,
+    pub(crate) run: StepRunId,
     branch: String,
     /// The branch's head when the task joined the queue: the commit the batch merges.
-    head: String,
+    pub(crate) head: String,
     ready_at: u64,
     footprint: Footprint,
 }
@@ -1378,6 +1378,104 @@ pub(crate) fn run_untested(
     r.run_checkout("untested", &def, commit, log_dir, label, &|wt| {
         pick(wt, &cfg, &def)
     })
+}
+
+/// One run of a task's entry check (#4454).
+pub(crate) struct EntryRun {
+    /// The task's own added or edited tests.
+    pub own: crate::suites::OverRun,
+    /// Those that failed: suite, names, the log's tail.
+    pub own_red: Vec<(String, Vec<String>, String)>,
+    /// The suites `pick` chose; `None` when there were none or the own tests were red.
+    pub suites: Option<crate::suites::OverRun>,
+}
+
+/// A run of the entry check on `commit`, ranked as the landing of `w`'s task: its own tests
+/// (when `own`, against `base`), then what `pick` chooses. `None`: it could not be run at all.
+#[allow(clippy::too_many_arguments)]
+pub(crate) fn run_entry(
+    d: &Arc<Daemon>,
+    pid: ProjectId,
+    w: &Wait,
+    commit: &str,
+    base: &str,
+    log_dir: &Path,
+    label: &str,
+    own: bool,
+    pick: &UntestedPick,
+) -> Option<EntryRun> {
+    let cfg = read_config(d, pid).ok()?;
+    let p = d.project(pid)?;
+    let (ci, host) =
+        (|| -> Result<_, String> { Ok((crate::services::ci(p)?, crate::services::host(p)?)) })()
+            .ok()?;
+    let def = d.current_def(pid);
+    let mut r = Runner::new(
+        d.clone(),
+        pid,
+        0,
+        vec![w.clone()],
+        cfg.clone(),
+        "entry".into(),
+        Arc::new(Link::default()),
+        ci,
+        host,
+    );
+    r.member_tasks = vec![w.task];
+    let own_run = std::cell::RefCell::new(crate::suites::OverRun {
+        green: true,
+        ..Default::default()
+    });
+    let suites = r.run_checkout("entry", &def, commit, log_dir, label, &|wt| {
+        if own {
+            let mut out = own_run.borrow_mut();
+            let tasks = [w.task];
+            r.own_tests(&mut out, &def, wt, base, log_dir, label, &tasks, false);
+            if !out.green {
+                return Some(((*def).clone(), vec![]));
+            }
+        }
+        let (mut selected, names) = pick(wt, &cfg, &def)?;
+        // Entry gives per-test credit only. A whole-suite proof here would
+        // suppress the post-landing run that settles the skipped debt.
+        for suite in &mut selected.testing.suites {
+            if names.contains(&suite.name) {
+                suite.narrowed = true;
+            }
+        }
+        Some((selected, names))
+    })?;
+    let own_red = std::mem::take(&mut *r.own_red.lock().unwrap_or_else(|e| e.into_inner()))
+        .into_iter()
+        .map(|o| (o.suite, o.names, o.log))
+        .collect();
+    Some(EntryRun {
+        own: own_run.into_inner(),
+        own_red,
+        suites,
+    })
+}
+
+/// Send `w`'s task back from the queue with its entry check's answer (#4454), if it still waits
+/// at that head.
+pub(crate) fn send_back_entry(
+    d: &Arc<Daemon>,
+    pid: ProjectId,
+    w: &Wait,
+    reason: String,
+    feedback: String,
+    conflict: bool,
+) {
+    if !still_waiting(d, pid, w.task.0, &w.head) {
+        return;
+    }
+    take(d, pid, w.task);
+    let v = if conflict {
+        Verdict::Conflict { reason, feedback }
+    } else {
+        Verdict::SentBack { reason, feedback }
+    };
+    deliver(d, w.task, v);
 }
 
 /// The exit scripts the untested-landing check runs: the change's own, then the coverage map's
@@ -5590,6 +5688,7 @@ fn planned_candidates(d: &Daemon, pid: ProjectId) -> Option<(Vec<Candidate>, Lan
             || freeze
                 .as_ref()
                 .is_some_and(|f| f.fix_task != Some(w.task.0) && held_by_freeze(&reads, f, w))
+            || crate::entry_check::needed(d, pid, w.task, &w.head)
         {
             continue;
         }
@@ -6688,6 +6787,8 @@ fn form_and_start(
     let mut halves: BTreeMap<(u64, u8), Vec<Wait>> = BTreeMap::new();
     // The base tip for this pass, read (after the fetch if due) by the first task that needs it.
     let mut pass_tip: Option<Result<String, String>> = None;
+    // Tasks that wait for their entry check (#4454): the queue looks again while there are any.
+    let mut entry_wait = None;
     for w in &waiting {
         match flag_of(d, w).as_deref() {
             Some("force") => singles.push((w.clone(), "force".to_string())),
@@ -6702,6 +6803,10 @@ fn form_and_start(
                 // Waits for the red fix: the queue looks again when its batch has ended.
                 let text = "waits: a red fix lands first".to_string();
                 d.progress_report(w.run, |p, now| p.set_message(&text, now));
+            }
+            // #4454: a skipped test step is not batched before its own tests have passed.
+            _ if !crate::entry_check::admit(d, pid, w) => {
+                entry_wait = Some(Duration::from_secs(1));
             }
             _ => {
                 // A change that breaks code already on the base goes back at once, before any
@@ -6780,6 +6885,7 @@ fn form_and_start(
         d.landing.lock().idle_ms.remove(&pid);
     }
     for (w, kind) in singles {
+        crate::entry_check::overridden(d, pid, &w, &kind);
         take(d, pid, w.task);
         start(d, pid, vec![w], cfg.clone(), &kind, None);
     }
@@ -6919,7 +7025,7 @@ fn form_and_start(
         }
     }
     let left = d.landing.lock().waiting.get(&pid).map_or(0, Vec::len);
-    (left, next_wait.or(solo_wait))
+    (left, next_wait.or(solo_wait).or(entry_wait))
 }
 
 /// A batch for each half of a red batch (#4325), one of a family at a time: two that break the
@@ -6998,6 +7104,7 @@ fn start_ordered_only(d: &Arc<Daemon>, pid: ProjectId, waiting: &[Wait], cfg: &L
             }
             _ => continue,
         };
+        crate::entry_check::overridden(d, pid, w, kind);
         take(d, pid, w.task);
         start(d, pid, vec![w.clone()], cfg.clone(), kind, None);
     }
@@ -7841,7 +7948,7 @@ struct Runner {
     pid: ProjectId,
     cfg: LandingConfig,
     slot: usize,
-    /// `batch`, `now` or `force`.
+    /// `batch`, `now`, `force` or an unbatched `entry` check.
     kind: String,
     fps: HashMap<u64, Footprint>,
     /// The landing step runs of the batch's tasks: where its progress is shown.
@@ -16161,9 +16268,18 @@ impl Runner {
                         "{suite}: own tests of task #{task} were not run to the end, owed after the merge: {}",
                         o.stopped.unwrap_or_default()
                     ));
+                    if self.kind == "entry" {
+                        r.green = false;
+                    }
                     owe();
                 }
                 Ok(o) if o.passed => {
+                    if self.kind == "entry" && script.is_empty() {
+                        if let Some(spec) = def.testing.suite(&suite) {
+                            let (passed, _) = crate::suites::passes_in(spec, &[], &o.full);
+                            r.passed.entry(suite.clone()).or_default().extend(passed);
+                        }
+                    }
                     self.own_green
                         .lock()
                         .unwrap_or_else(|e| e.into_inner())
@@ -16180,6 +16296,9 @@ impl Runner {
                     r.notes.push(format!(
                         "{suite}: own tests of task #{task} ran out of time, owed after the merge: {what}"
                     ));
+                    if self.kind == "entry" {
+                        r.green = false;
+                    }
                     owe();
                 }
                 Ok(o) => {
@@ -17322,7 +17441,14 @@ impl Runner {
         watch: bool,
     ) -> Result<(Option<crate::sched::Lease>, crate::suites::BatchCover), String> {
         let (here, there) = self.by_placement(def, names);
-        let needs = suites_needs(def, &here);
+        let mut needs = suites_needs(def, &here);
+        if self.kind == "entry" {
+            // Take the test step's suite slot together with any suite-specific needs.
+            if let Some(&units) = self.test_step_needs(def, true).amounts.get("test-suite") {
+                let n = needs.amounts.entry("test-suite".into()).or_default();
+                *n = (*n).max(units);
+            }
+        }
         // A suite bound for GitHub takes no slot of this machine (#818), and the lease holds no
         // runner unit for it: it asks the broker for the units of its jobs (its shards, and
         // `gha-macos` on a macOS runner) at the batch's landing rank when it comes to run, and

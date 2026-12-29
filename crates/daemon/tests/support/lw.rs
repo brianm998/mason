@@ -477,7 +477,7 @@ pub fn world_minimum(landing_toml: &str, log: &Path, hold: &Path) -> W {
         q(&hold.display().to_string()),
     );
     let alpha = format!(
-        "#!/bin/sh\necho alpha >> {log}\necho \"alpha-in ${{PWD##*/}}\" >> {log}\nwhile [ -f {hold} ]; do sleep 0.1; done\nexec sh checks.sh alpha\n"
+        "#!/bin/sh\ncase ${{PWD##*/}} in scratch-entry*) echo entry-alpha >> {log} ;; *) echo alpha >> {log} ;; esac\necho \"alpha-in ${{PWD##*/}}\" >> {log}\nwhile [ -f {hold} ]; do sleep 0.1; done\nexec sh checks.sh alpha\n"
     );
     // While `<hold>.flaky` exists, the next run is red and removes it.
     let regression = format!(
@@ -485,7 +485,7 @@ pub fn world_minimum(landing_toml: &str, log: &Path, hold: &Path) -> W {
     );
     let newtests = NEWTESTS.replacen(
         "bad=0\n",
-        &format!("echo \"newtests $*\" >> {log}\nbad=0\n"),
+        &format!("case ${{PWD##*/}} in scratch-entry*) echo \"entry-newtests $*\" >> {log} ;; *) echo \"newtests $*\" >> {log} ;; esac\nbad=0\n"),
         1,
     );
     let all: Vec<(&str, &str)> = vec![
