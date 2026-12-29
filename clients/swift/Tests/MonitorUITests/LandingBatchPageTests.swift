@@ -89,9 +89,36 @@ final class LandingBatchPageTests: XCTestCase {
         let preview = LandingPreview(cards: [card])
         XCTAssertEqual(preview.projects.first?.batchIds, [42])
         let model = MonitorModel()
-        // The tap handlers call exactly this.
+        // Home's preview line opens the page by its id.
         model.go(.landingBatch(preview.projects[0].batchIds[0]))
         XCTAssertEqual(model.page, .landingBatch(42))
+        // The Landing page's card: double-click, Return, the menu, the accessibility action and a
+        // tap all call this.
+        let other = MonitorModel()
+        LandingBatchCard(model: other, card: LandingCards.batchCard(line)).open()
+        XCTAssertEqual(other.page, .landingBatch(42))
+    }
+
+    /// #4282: whatever the batch holds, its card on the Landing page is the same size.
+    func testABatchCardStaysSmallWhateverTheBatchHolds() {
+        func height(_ b: Mason_V1_BatchLine) -> CGFloat {
+            var card = Mason_V1_ProjectLanding()
+            card.project = "mason"; card.batches = [b]
+            card.items = b.tasks.map { t in .with { $0.task = t; $0.project = "mason"; $0.status = "in_batch"; $0.batch = b.id } }
+            let view = ProjectLandingCard(model: MonitorModel(), card: card).environment(\.theme, theme).frame(width: 320)
+            return NSHostingController(rootView: view).sizeThatFits(in: CGSize(width: 320, height: 100_000)).height
+        }
+        var one = Mason_V1_BatchLine()
+        one.id = 9; one.running = true; one.tasks = [1]; one.cardText = "Running tests"; one.cardProgress = 0.4
+        var many = one
+        many.tasks = Array(1...12)
+        many.members = many.tasks.map { t in .with { $0.task = t; $0.standing = "verifying" } }
+        many.suites = fullBatch().batch.suites
+        many.steps = steps()
+        many.planNote = "#2 was picked without conflicts"; many.etaText = "lands ~07:25 if green"
+        many.priority = "high"; many.rankText = "running 1st of 2"
+        many.ci = .with { $0.workflows = [.with { $0.workflow = "pr-gate"; $0.running = 2 }]; $0.url = "https://example.test/runs/1" }
+        XCTAssertEqual(height(many), height(one))
     }
 }
 
