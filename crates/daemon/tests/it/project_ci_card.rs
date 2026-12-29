@@ -18,6 +18,7 @@ use mason_protocol::{CiSetup, CiStatus, ProjectsView, ViewKind};
 use mason_releases::release_run::Ci;
 use std::sync::Mutex;
 use support::lw::*;
+use support::sh;
 
 const CFG: &str =
     "window = \"600s\"\nmax_size = 10\n[[tier]]\nname = \"batch\"\nsuites = [\"alpha\"]\n";
@@ -213,7 +214,7 @@ fn with_github_ci(files: &[(&str, &str)]) -> W {
     world_with(
         CFG,
         &|s| {
-            let token = s.root.join("ci-token");
+            let token = s.root.path().join("ci-token");
             std::fs::write(&token, "t").unwrap();
             format!(
                 "[ci]\nkind = \"github-actions\"\napi = \"http://127.0.0.1:1\"\nrepo = \"o/r\"\ntoken = \"file:{}\"\npoll_s = 100000\ntimeout_s = 120\n",
