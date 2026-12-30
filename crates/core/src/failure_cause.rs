@@ -39,10 +39,31 @@ const MARKS: [&str; 12] = [
     "cannot",
 ];
 
+/// Whether `line` reports that nothing failed, however much it says `fail`: a passing summary
+/// (`test result: ok. 27 passed; 0 failed`) or a `PASS` line. A runner's `|` in front is ignored.
+pub fn reports_no_failure(line: &str) -> bool {
+    let t = line.trim_start();
+    let t = t.strip_prefix('|').unwrap_or(t).trim_start();
+    if t.starts_with("PASS") {
+        return true;
+    }
+    let low = t.to_ascii_lowercase();
+    let zero = low
+        .match_indices("0 failed")
+        .any(|(i, _)| !low[..i].ends_with(|c: char| c.is_ascii_digit()));
+    zero && low
+        .split(|c: char| !c.is_ascii_alphanumeric())
+        .any(|w| w == "ok")
+}
+
 /// The first line of `log` that says something failed, else its last line that says anything.
-/// Empty for an empty log.
+/// A line that reports no failure ([`reports_no_failure`]) is never it. Empty for an empty log.
 pub fn first_failing_line(log: &str) -> &str {
-    let lines = || log.lines().map(str::trim).filter(|l| !l.is_empty());
+    let lines = || {
+        log.lines()
+            .map(str::trim)
+            .filter(|l| !l.is_empty() && !reports_no_failure(l))
+    };
     lines()
         .find(|l| {
             let low = l.to_ascii_lowercase();
@@ -156,6 +177,26 @@ mod tests {
         );
         assert_eq!(first_failing_line("one\ntwo\n\n"), "two");
         assert_eq!(first_failing_line(""), "");
+    }
+
+    /// The tail of #4747: passing summaries come before the failure.
+    #[test]
+    fn a_passing_summary_is_not_the_first_failing_line() {
+        let log = "...........................\n\
+            test result: ok. 27 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out\n\
+            PASS s2100 failover\n\
+            running 16 tests\n\
+            no_suite_command_runs_a_script_by_a_bare_path --- FAILED\n";
+        assert_eq!(
+            first_failing_line(log),
+            "no_suite_command_runs_a_script_by_a_bare_path --- FAILED"
+        );
+        assert!(!reports_no_failure(
+            "test result: FAILED. 5 passed; 10 failed"
+        ));
+        assert!(reports_no_failure(
+            "    | test result: ok. 4 passed; 0 failed"
+        ));
     }
 
     #[test]

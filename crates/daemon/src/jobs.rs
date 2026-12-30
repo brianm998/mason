@@ -897,14 +897,15 @@ fn since_recovered(c: &Ctx) -> Option<Duration> {
 }
 
 /// What a recovered agent step waits for when it has no live session to go back to: the
-/// pause, an owner's reply and its LLM session, as a new step does. Ends the recovery.
+/// pause, an owner's session (replying, or open in an app) and its LLM session, as a new step does.
+/// Ends the recovery.
 fn waits_after_recovery(c: &Ctx) -> Result<(), ()> {
     c.d.recovered
         .lock()
         .unwrap_or_else(|e| e.into_inner())
         .remove(&c.run);
     wait_while_paused(c)?;
-    wait_while_owner_replies(c)?;
+    wait_while_owner_holds(c)?;
     // A held account is a provider wait the owner sees and can move, as for a new step.
     get_lease_as(c, !c.alt)
 }
@@ -1018,8 +1019,9 @@ fn execute(c: &Ctx, step: State) {
             crate::selfguard::Gate::Go => {}
         }
     }
-    // An agent step does not launch while the owner's session about this task is replying.
-    if c.step.kind == StepType::Agent && wait_while_owner_replies(c).is_err() {
+    // An agent step does not launch while the owner's session about this task is replying, or
+    // is open in a provider's app.
+    if c.step.kind == StepType::Agent && wait_while_owner_holds(c).is_err() {
         return;
     }
     // Everything the step needs, acquired at once, in rank order across every
@@ -1029,9 +1031,19 @@ fn execute(c: &Ctx, step: State) {
     if c.step.kind == StepType::Agent {
         // A held account starts no new session; the task waits without a lease, or starts
         // on another account when the owner paused this one.
-        if get_lease_as(c, true).is_err() {
-            start_elsewhere(c);
-            return;
+        loop {
+            if get_lease_as(c, true).is_err() {
+                start_elsewhere(c);
+                return;
+            }
+            // A session handed off while the step queued for its lease holds it too.
+            if crate::usersession::hold(&c.d, c.task).is_none() {
+                break;
+            }
+            c.release_lease();
+            if wait_while_owner_holds(c).is_err() {
+                return;
+            }
         }
     } else if c.step.kind != StepType::Approval
         && builds_first(c).is_none()
@@ -1288,18 +1300,18 @@ fn wait_while_held(c: &Ctx) -> Result<(), ()> {
     Ok(())
 }
 
-/// Hold an agent step back while an owner session about the task has a turn in flight (s364).
-/// The wait is shown on the task; an open session that is idle holds nothing. `Err` means the
-/// task went away meanwhile.
-fn wait_while_owner_replies(c: &Ctx) -> Result<(), ()> {
-    let mut announced = false;
-    while crate::usersession::replying(&c.d, c.task) {
-        if !announced {
-            announced = true;
+/// Hold an agent step back while an owner session about the task has a turn in flight (s364) or
+/// is open in a provider's app (task 4274). The wait is shown on the task; an open session that
+/// is idle holds nothing. `Err` means the task went away meanwhile.
+fn wait_while_owner_holds(c: &Ctx) -> Result<(), ()> {
+    let mut announced = None;
+    while let Some((on, class)) = crate::usersession::hold(&c.d, c.task) {
+        if announced.as_ref() != Some(&on) {
+            announced = Some(on.clone());
             if !c.emit(EventKind::WaitStarted {
                 task: c.task,
-                on: crate::usersession::HOLD_REASON.into(),
-                class: Some("owner-session".into()),
+                on,
+                class: Some(class.into()),
             }) {
                 return Err(());
             }
@@ -1308,7 +1320,7 @@ fn wait_while_owner_replies(c: &Ctx) -> Result<(), ()> {
             return Err(());
         }
     }
-    if announced {
+    if announced.is_some() {
         c.emit(EventKind::WaitEnded { task: c.task });
     }
     Ok(())

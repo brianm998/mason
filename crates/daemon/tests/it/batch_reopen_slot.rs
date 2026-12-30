@@ -52,6 +52,18 @@ fn logged(dir: &Path, line: &str) -> bool {
     })
 }
 
+/// Whether a step host under `dir` has recorded that a batch holds slots for it.
+fn hold_recorded(dir: &Path) -> bool {
+    mason_step_host::registry::Registry::new(dir.join("h"))
+        .scan()
+        .is_ok_and(|hosts| {
+            hosts.iter().any(|h| {
+                std::fs::read_to_string(h.info.dir.join("holds.kv"))
+                    .is_ok_and(|t| t.contains("batch #"))
+            })
+        })
+}
+
 #[test]
 fn a_reopened_batch_takes_over_the_test_suite_slot_of_its_running_suite() {
     let s = Scratch::new(
@@ -100,6 +112,11 @@ fn a_reopened_batch_takes_over_the_test_suite_slot_of_its_running_suite() {
     s.mason_ok(&["resources", "limit", "test-suite", "2"]);
     s.mason_ok(&["task", "add", "one", "--body", "Do it.", "--explored"]);
     wait_for("the batch's suite runs", 450, || counted() > 0);
+    // The command can count before the daemon has written what its host holds. A daemon
+    // killed in between leaves no record for the next one to count and hand to the batch.
+    wait_for("the host's hold is recorded", 450, || {
+        hold_recorded(&s.data_dir)
+    });
     first.child.kill().unwrap();
     first.child.wait().unwrap();
     let _second = s.masond(&[], &[]);

@@ -73,7 +73,7 @@ s1180.sh	e2e	-	$want	n	n	-	calls repo gate: bash -n scripts/exit/s13.sh
 s1181.sh	e2e	-	-	n	n	-	-
 s119.sh	e2e	-	-	y	n	-	-
 s12-real.sh	e2e	-	"state": "needs_attention" ;; "state": "landed" ;; state|failures	y	n	-	-
-s12.sh	e2e	-	Executed .* tests ;; <string>mason</string>	y	n	-	-
+s12.sh	e2e	-	error:|' failed \(|recorded an issue|unexpected signal ;; Executed .* tests ;; <string>mason</string>	y	n	-	-
 s120.sh	e2e	-	git fetch has been failing ;; origin.git	y	n	-	-
 s1206.sh	cargo+text	-p mason-daemon --test it recovery::	self.recover_failed(failing); ;; recovery::alerts	n	n	-	-
 s1208.sh	e2e	-	-	n	n	-	hand-checked

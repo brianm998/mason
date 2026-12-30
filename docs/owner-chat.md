@@ -53,6 +53,18 @@ See [new-project.md](new-project.md).
 `--print` shows what `POST /v1/sessions/{id}/handoff` (owner only) answers and opens nothing. No
 turn is started.
 
+**Until Done.** MASON cannot see the app working, so once it has opened, the session is marked as
+handed off (the same call with `{"opened": true}`; a failed opening marks nothing). While it is:
+
+- the task's next agent step does not launch, and its wait says the session is open in Claude (or
+  Codex) and that Done releases it. Other tasks are not held, and a step already running is not
+  stopped: handing off beside one needs `--confirm`;
+- a message or a settings change in MASON is refused, so two programs never write to one session;
+- `mason session done <id>` (`POST /v1/sessions/{id}/done`, owner only) ends it, and the session
+  can be continued here or handed off again;
+- it also ends by itself `[sessions] idle_end_h` hours (default 24; 0: never) after the hand-off,
+  with a notice in the transcript.
+
 **What is handed over:** the folder of the chat; the agent's own session when there is one the
 account can resume (mode `resume`); and a brief file, `.mason-handoff-*.md` in that folder, with
 the chat's draft or seed, the transcript so far and how to hand results back. Git ignores the file

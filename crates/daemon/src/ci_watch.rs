@@ -2024,11 +2024,13 @@ fn file_task(
         .filter(|s| !s.starts_with(rules::ERROR_SIG))
         .map(|s| rules::short(s).to_string())
         .collect();
+    // Every compiler error, one per line: a suite may see them in another order (task 4755).
     let compile = f
         .signatures
         .iter()
-        .find_map(|s| s.strip_prefix(rules::ERROR_SIG))
-        .unwrap_or("");
+        .filter_map(|s| s.strip_prefix(rules::ERROR_SIG))
+        .collect::<Vec<_>>()
+        .join("\n");
     let red_of = |error: &str, output: &str| {
         let mut red = crate::incident::Red::new(pid, &f.workflow, &at);
         red.names = named.clone();
@@ -2042,7 +2044,7 @@ fn file_task(
         crate::incident::attach(d, t, &red);
     };
     if let Some(t) = attach_to_run(d, pid, &attached) {
-        join(t, compile, "");
+        join(t, &compile, "");
         return Ok(Some(t));
     }
     // One ticket per workflow and commit: another run of it, or another job, is listed there.
@@ -2055,7 +2057,7 @@ fn file_task(
                 ..attached.clone()
             },
         );
-        join(t, compile, "");
+        join(t, &compile, "");
         return Ok(Some(t));
     }
     let (heading, tail) = failure_text(src, f.at.job);
@@ -2063,7 +2065,7 @@ fn file_task(
     let first = if f.signatures.is_empty() && heading.starts_with("Error lines") {
         crate::base_fix_once::first_error(std::slice::from_ref(&tail))
     } else {
-        compile.to_string()
+        compile.clone()
     };
     // The same failure as an open ticket of this run: attach, file nothing (task 1577).
     if f.signatures.is_empty() {
