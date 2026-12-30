@@ -641,14 +641,13 @@ static LEAK_REPORTED: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicB
 /// Say in the log, on stderr itself (libtest swallows a passing test's own), why a wait ran
 /// out of patience: who holds the slots, and the first time in this binary, who leaked them.
 fn report_timeout(dir: &Path, limit: usize, ms: u128) {
-    use std::io::Write;
     let hs = holders(dir, limit);
     let mut err = std::io::stderr();
-    let _ = writeln!(err, "{}", timeout_line(ms, &thread_name(), &hs, now_ms()));
+    super::write_line(&mut err, &timeout_line(ms, &thread_name(), &hs, now_ms()));
     let names = leakers(&hs, limit);
     if !names.is_empty() && !LEAK_REPORTED.swap(true, std::sync::atomic::Ordering::SeqCst) {
         for n in names {
-            let _ = writeln!(err, "mason-world-leak {n}");
+            super::write_line(&mut err, &format!("mason-world-leak {n}"));
         }
     }
 }
@@ -830,12 +829,11 @@ pub fn slow_lines(after: Duration, test: Option<&str>) -> Vec<String> {
 
 /// Write the [`slow_lines`] to the process's stderr, past libtest's capture.
 fn report_slow(after: Duration) {
-    use std::io::Write;
     // Collected first: the lock is not held while writing.
     let lines = slow_lines(after, None);
     let mut err = std::io::stderr();
     for line in lines {
-        let _ = writeln!(err, "{line}");
+        super::write_line(&mut err, &line);
     }
 }
 
@@ -845,17 +843,15 @@ fn report_slow(after: Duration) {
 /// `mason-world-hung-detail <test> <text>` lines ([`Hung::details`]). Returns how many tests
 /// it killed. A holder with no daemon recorded has nothing to kill and is left alone.
 pub fn kill_hung(max: Duration) -> usize {
-    use std::io::Write;
     let hung = kill_hung_quietly(max);
     let mut err = std::io::stderr();
     for h in &hung {
-        let _ = writeln!(
-            err,
-            "{}",
-            hung_line(h.held.as_millis(), &h.test, h.held.as_secs())
+        super::write_line(
+            &mut err,
+            &hung_line(h.held.as_millis(), &h.test, h.held.as_secs()),
         );
         for d in &h.details {
-            let _ = writeln!(err, "mason-world-hung-detail {} {d}", h.test);
+            super::write_line(&mut err, &format!("mason-world-hung-detail {} {d}", h.test));
         }
     }
     hung.len()
