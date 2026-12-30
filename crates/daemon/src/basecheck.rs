@@ -741,6 +741,8 @@ fn file_group(
     red.names = tests.to_vec();
     red.output = s.log_tail;
     red.evidence = format!("Also seen at {}.", short(s.base));
+    let error = crate::incident::error_of(&red);
+    red.error = &error;
     // The open task or issue that already names one of the tests, or their class at this base.
     let existing = || {
         tests

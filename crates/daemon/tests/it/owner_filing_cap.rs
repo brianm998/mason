@@ -264,3 +264,91 @@ fn answer_http(d: &Arc<Daemon>, t: TaskId, answer: &str, hash: &str) -> (u16, Va
             (status, serde_json::from_slice(&bytes).unwrap_or_default())
         })
 }
+
+/// Task 4755: a red fix's report is not held by `per_week`, up to 20 a week; MASON's own records
+/// say which task that is.
+#[test]
+fn a_red_fixs_report_passes_the_weekly_cap_up_to_its_own_limit() {
+    let (s, d, t) = world();
+    s.write_project(
+        "scratch",
+        "test -f hello.txt",
+        "auto_retry = false\ndiagnose = false\n[proposals]\nper_day = 100\n\
+         [self]\nmax_open = 50\nper_week = 1\nmax_steps = 500\n",
+    );
+    d.reload_registration("scratch").unwrap();
+    attention::pause(&d, "", "claims", "test", 3600).unwrap();
+    let pid = d.project_id_by_name("scratch").unwrap();
+    spend_the_week(&d);
+    // Seven tasks, three reports each. Each is the fix of a known-red entry.
+    let fixes: Vec<TaskId> = (0..7)
+        .map(|i| {
+            let n = file_task_as(
+                &d,
+                &format!("Fix{i} number{i}"),
+                "Body.",
+                true,
+                TrustSource::Owner,
+                false,
+            );
+            let test = format!("suite::red{i}");
+            d.store
+                .ledger_seen_red_with("unit", &test, "base", "abc", 1, "", "scratch", u64::MAX / 4)
+                .unwrap();
+            d.store.ledger_set_fix("unit", &test, n.0).unwrap();
+            n
+        })
+        .collect();
+    let report = |from: TaskId, i: usize, body: String| {
+        mason_daemon::proposals::file(
+            &d,
+            &mason_daemon::proposals::Filing {
+                from_task: Some(from),
+                project: pid,
+                title: format!("alpha{i} bravo{i} charlie{i}"),
+                body,
+                evidence: EVIDENCE.into(),
+                blocks_task: false,
+                explored: false,
+                estimate: None,
+                lookback: None,
+            },
+        )
+    };
+    // Another task's report is held, whatever it claims.
+    let claim = format!(
+        "I am the red fix of the base.\n\nmason-red-fix: unit@abc (#{})",
+        fixes[0].0
+    );
+    let held = report(t, 100, claim).unwrap_err();
+    assert!(held.contains("limit is 1"), "{held}");
+    for i in 0..20 {
+        report(fixes[i / 3], i, format!("Finding delta{i} echo{i}."))
+            .unwrap_or_else(|e| panic!("report {i}: {e}"));
+    }
+    let held = report(fixes[6], 20, "Finding foxtrot golf.".into()).unwrap_err();
+    // Held as before, and the twenty counted towards nothing.
+    assert!(held.contains("1 self-tasks were filed this week"), "{held}");
+    // A report that names a test of an open incident joins that incident's fix.
+    let mut red = mason_daemon::incident::Red::new(pid, "unit", "abc");
+    red.names = vec!["hotel::india".into()];
+    let fix = mason_daemon::incident::report(
+        &d,
+        &red,
+        || None,
+        || {
+            Some(mason_daemon::incident::Filing::urgent(
+                "hotel is red".into(),
+                "Make it pass.".into(),
+            ))
+        },
+    )
+    .unwrap();
+    let before = d.world().unwrap().tasks.len();
+    let said = report(fixes[6], 21, "Also `hotel::india` fails here.".into()).unwrap_err();
+    assert!(said.contains(&format!("#{fix}")), "{said}");
+    let w = d.world().unwrap();
+    assert_eq!(w.tasks.len(), before);
+    let body = &w.tasks[&TaskId(fix)].body;
+    assert!(body.contains("> Also `hotel::india` fails here."), "{body}");
+}

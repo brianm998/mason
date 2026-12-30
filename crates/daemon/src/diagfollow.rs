@@ -8,11 +8,12 @@
 use crate::daemon::{now_ms, Daemon};
 use crate::diagproblem::{self, lock, Route};
 use crate::incident::{self, Incident, Status};
-use mason_core::{Effect, EventKind, Priority, State, TaskId, TrustSource};
+use mason_core::{Effect, EventKind, Priority, State, StepOutcome, TaskId, TrustSource};
 use serde_json::{json, Value};
 use std::sync::{Arc, Mutex};
 
-/// How long an incident is open before a fix that has not reached landing counts as stuck.
+/// How long an incident is open, and its current fix filed, before a fix that has not reached
+/// landing counts as stuck.
 pub const NO_PROGRESS_MS: u64 = 2 * 3_600_000;
 
 /// The diagnoses whose dismissal is being proved now, by (data directory, id).
@@ -193,21 +194,34 @@ fn session_of(rows: &[mason_store::DiagnosisRow], project: &str, id: u64) -> Opt
         .and_then(|a| a["fixed"][0].as_u64())
 }
 
-/// Whether incident `i` has been open long enough with a fix that has not reached landing. A fix
+/// Whether incident `i` has been open, and its current fix filed, long enough with that fix not
+/// having reached landing. A fix in its test step that has not failed there is being proved. A fix
 /// the owner holds back (proposed, deferred, canceled) is the owner's.
 fn stuck(d: &Daemon, i: &Incident, now: u64) -> bool {
-    if i.state != Status::Open || now.saturating_sub(i.opened_ms) < NO_PROGRESS_MS {
+    if i.state != Status::Open {
         return false;
     }
-    let state = i.fix.and_then(|n| {
-        d.world()
-            .ok()
-            .and_then(|w| w.tasks.get(&TaskId(n)).map(|t| t.state))
-    });
-    !matches!(
-        state,
-        Some(State::Landing | State::Landed | State::Proposed | State::Deferred | State::Canceled)
-    )
+    let w = d.world().ok();
+    let fix = w
+        .as_ref()
+        .zip(i.fix)
+        .and_then(|(w, n)| Some((w, w.tasks.get(&TaskId(n))?)));
+    let since = fix.map_or(i.opened_ms, |(_, t)| i.opened_ms.max(t.enqueued_at.0));
+    if now.saturating_sub(since) < NO_PROGRESS_MS {
+        return false;
+    }
+    let Some((w, t)) = fix else { return true };
+    match t.state {
+        State::Testing => w.step_runs.values().any(|r| {
+            r.task == t.id
+                && r.step == State::Testing
+                && matches!(r.outcome, Some(StepOutcome::SentBack | StepOutcome::Failed))
+        }),
+        State::Landing | State::Landed | State::Proposed | State::Deferred | State::Canceled => {
+            false
+        }
+        _ => true,
+    }
 }
 
 /// The body of the strong session's task: all there is of the red.
@@ -323,6 +337,13 @@ fn start_session(d: &Arc<Daemon>, project: &str, i: &Incident, now: u64) -> Resu
                 _ => None,
             })
             .ok_or("the task was not created")?;
+        crate::selfguard::note_weekly_exempt(
+            d,
+            project,
+            task.0,
+            crate::selfguard::Exempt::Session,
+            now_ms(),
+        );
         if let Some(e) = &entry {
             diagproblem::set_develop_entry(d, task, e);
         }
