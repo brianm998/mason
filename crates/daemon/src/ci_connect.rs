@@ -87,10 +87,7 @@ fn token_for(p: &ProjectCfg, repo: &str) -> Option<(&'static str, String, String
         .map(|r| ("[remote_runs]", &r.repo, &r.api, &r.token));
     let host = match &s.host {
         Some(HostCfg::Github {
-            api,
-            repo,
-            token,
-            ..
+            api, repo, token, ..
         }) => Some(("[host]", repo, api, token)),
         _ => None,
     };
@@ -108,7 +105,13 @@ fn token_for(p: &ProjectCfg, repo: &str) -> Option<(&'static str, String, String
 
 /// Read the base branch's runs with what the section would hold. An error names the token by its
 /// reference and never carries its value or the server's words.
-fn read_runs(p: &ProjectCfg, api: &str, repo: &str, section: &str, token: &str) -> Result<usize, String> {
+fn read_runs(
+    p: &ProjectCfg,
+    api: &str,
+    repo: &str,
+    section: &str,
+    token: &str,
+) -> Result<usize, String> {
     let named = format!("the token `{token}` (from {section})");
     let token_ref = crate::services::token(token)?;
     token_ref
@@ -125,7 +128,10 @@ fn read_runs(p: &ProjectCfg, api: &str, repo: &str, section: &str, token: &str) 
             ErrorKind::RateLimited { .. } => "GitHub's rate limit is used up; try again later",
             ErrorKind::Unavailable => "GitHub did not answer",
         };
-        format!("MASON cannot read the runs of {repo} on {} with {named}: {why}", p.base)
+        format!(
+            "MASON cannot read the runs of {repo} on {} with {named}: {why}",
+            p.base
+        )
     })
 }
 
