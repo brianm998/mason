@@ -486,9 +486,13 @@ fn act(
         );
     }
     let room = room(d, w, Some(night), mode == Mode::Watch, now);
-    // Said only while there is a release the counts would bear on: not a held or skipped one.
-    let up = |c: &Candidate| c.hold.is_none() && c.request != Request::Skip;
-    let unknown = room.unknown.clone().filter(|_| g.candidates.iter().any(up));
+    // Said only while there is a release the counts would bear on: a held train cannot start.
+    // Nor can a skipped one.
+    let startable = g
+        .candidates
+        .iter()
+        .any(|c| c.hold.is_none() && c.request != Request::Skip);
+    let unknown = room.unknown.clone().filter(|_| startable);
     let plan = rules::plan(&rules::Input {
         now,
         tz_min,
