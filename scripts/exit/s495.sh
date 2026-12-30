@@ -1,5 +1,6 @@
 #!/usr/bin/env bash
 # SPDX-License-Identifier: GPL-3.0-or-later
+# mason: alone
 # s495 exit test: the Skia native library loads in the Compose test JVM.
 set -euo pipefail
 cd "$(dirname "$0")/../.."

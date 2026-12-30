@@ -1,5 +1,6 @@
 #!/usr/bin/env bash
 # SPDX-License-Identifier: GPL-3.0-or-later
+# mason: alone
 # s876 exit test: Settings shows and changes where runs go, in both monitors (#891).
 # Static checks first (the feature entry, both models name /remote), then the Swift and Compose
 # tests by name (when swift / gradle are installed; MASON_SKIP_SWIFT or MASON_SKIP_COMPOSE skips one).

@@ -1,5 +1,6 @@
 #!/usr/bin/env bash
 # SPDX-License-Identifier: GPL-3.0-or-later
+# mason: alone
 # Stage 153 exit test: the CI judge tells infrastructure reds from real ones.
 #  1. A candidate red with "runner lost" is rerun once and lands green.
 #  2. A candidate red with a test failure is sent back with one CI trigger.

@@ -1,5 +1,6 @@
 #!/usr/bin/env bash
 # SPDX-License-Identifier: GPL-3.0-or-later
+# mason: alone
 # s2251 exit test: the Compose routing mode names, help and body exist; the Compose core tests run where Gradle is set up.
 set -euo pipefail
 cd "$(dirname "$0")/../.."

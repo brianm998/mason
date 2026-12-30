@@ -1,5 +1,6 @@
 #!/usr/bin/env bash
 # SPDX-License-Identifier: GPL-3.0-or-later
+# mason: alone
 # s2283 exit test (task #2222): the Compose stage pages and the Landed page draw the shared task card in a
 # grid sized with '-' and '+': the core JVM tests of the grid's pure parts and the app's offscreen tests pass.
 set -euo pipefail

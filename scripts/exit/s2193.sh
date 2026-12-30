@@ -1,5 +1,6 @@
 #!/usr/bin/env bash
 # SPDX-License-Identifier: GPL-3.0-or-later
+# mason: alone
 # s2193 exit test (task 2148): the progress bar on each Compose task graph card.
 set -euo pipefail
 cd "$(dirname "$0")/../.."

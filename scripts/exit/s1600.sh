@@ -1,5 +1,6 @@
 #!/usr/bin/env bash
 # SPDX-License-Identifier: GPL-3.0-or-later
+# mason: alone
 # s1600 exit test (#1570): the Compose Landing cards. The three-project fixture (busy with a
 # batch, planned group and debt; mid with queued tasks; quiet idle) gives the card order
 # busy, mid and a Waiting card of quiet only. Skipped when java or gradle is missing, or with

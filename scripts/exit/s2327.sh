@@ -1,5 +1,6 @@
 #!/usr/bin/env bash
 # SPDX-License-Identifier: GPL-3.0-or-later
+# mason: alone
 # s2327 exit test: the Compose chat has choices cards and Tab-to-use suggestions, and the feature
 # table says so.
 set -euo pipefail

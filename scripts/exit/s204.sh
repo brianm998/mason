@@ -1,5 +1,6 @@
 #!/usr/bin/env bash
 # SPDX-License-Identifier: GPL-3.0-or-later
+# mason: alone
 # s204 exit test: issue and CI references on the task detail page are links (task numbers open
 # the task's page, CI references open in the browser). Nothing is opened and nothing is shown:
 # both clients' core test targets assert the segments linkify produces for a fixture whose

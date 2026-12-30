@@ -1,5 +1,6 @@
 #!/usr/bin/env bash
 # SPDX-License-Identifier: GPL-3.0-or-later
+# mason: alone
 # s2284 exit test (task #2223): Compose Landing task cards, sized from the project card's width: the pure
 # parts pass their core JVM tests and the cards' offscreen Compose tests pass.
 set -euo pipefail

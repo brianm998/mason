@@ -1,5 +1,6 @@
 #!/usr/bin/env bash
 # SPDX-License-Identifier: GPL-3.0-or-later
+# mason: alone
 # s2162 exit test (#1979): the Downloads page (D6) in both monitors. Swift and Compose implement the
 # same rules against one hand-written vector file, and the features gate accepts the page as done.
 set -euo pipefail

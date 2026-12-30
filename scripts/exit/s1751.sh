@@ -1,5 +1,6 @@
 #!/usr/bin/env bash
 # SPDX-License-Identifier: GPL-3.0-or-later
+# mason: alone
 # s1751 exit test: the Compose monitor has the chat, the task-page Chat, the history and the
 # Instructions dialog with the Swift rules; clients/features.toml marks them done in both desktop
 # clients and the parity check passes; the Compose core tests for these rules are green.

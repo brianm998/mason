@@ -1,5 +1,6 @@
 #!/usr/bin/env bash
 # SPDX-License-Identifier: GPL-3.0-or-later
+# mason: alone
 # Stage 451: the Android device sample has a manifest that names MainActivity as the launcher.
 set -euo pipefail
 cd "$(dirname "$0")/../.."

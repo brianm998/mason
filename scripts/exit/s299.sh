@@ -1,5 +1,6 @@
 #!/usr/bin/env bash
 # SPDX-License-Identifier: GPL-3.0-or-later
+# mason: alone
 # s299 exit test: the offscreen editor tests and the owner's list of real checks.
 #  1. Both clients' editor tests drive the editor's controls (add a step, connect it, edit a form
 #     field, undo) and compare the operations they send with a stand-in draft. Nothing is shown:
