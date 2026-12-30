@@ -28,7 +28,7 @@ const B: u64 = 1825;
 const ROUND: &str = "b1825-r1xn";
 
 /// The starts of a job the fake nodes were asked for, in order: the node's name and the body.
-type Starts = Arc<Mutex<Vec<(String, String)>>>;
+pub type Starts = Arc<Mutex<Vec<(String, String)>>>;
 
 async fn fake_node(
     State((name, starts)): State<(String, Starts)>,
@@ -47,6 +47,48 @@ async fn fake_node(
         .push((name, String::from_utf8_lossy(&body).into_owned()));
     let why = json!({"error": "the fake node takes no job"});
     (StatusCode::INTERNAL_SERVER_ERROR, Json(why)).into_response()
+}
+
+/// Serve a fake node called `name`, seeded in `d` as paired with a slot free. It lives as long as
+/// `rt` and the returned directory.
+pub fn serve_node(
+    d: &Arc<Daemon>,
+    rt: &tokio::runtime::Runtime,
+    nid: &str,
+    name: &str,
+    starts: &Starts,
+) -> tempfile::TempDir {
+    let dir = tempfile::tempdir().unwrap();
+    let identity = lan::load_or_create_identity(dir.path()).unwrap();
+    let fp = lan::sha256_hex(&identity.0);
+    let acceptor =
+        tokio_rustls::TlsAcceptor::from(node_serve::server_config(identity.0, identity.1).unwrap());
+    let app = Router::new()
+        .fallback(any(fake_node))
+        .with_state((name.to_string(), starts.clone()));
+    let port = rt.block_on(async {
+        let l = tokio::net::TcpListener::bind(("127.0.0.1", 0))
+            .await
+            .unwrap();
+        let port = l.local_addr().unwrap().port();
+        tokio::spawn(node_serve::serve(l, acceptor, app));
+        port
+    });
+    d.nodes.seed_at(
+        nid,
+        name,
+        port,
+        &fp,
+        json!({
+            "accepting": true,
+            "jobs": {"max": 3, "running": 0},
+            "toolchains": {"rust": ["1.96.0"], "xcode": []},
+            "needs": {},
+        }),
+    );
+    d.broker
+        .set_pool_units(&mason_daemon::nodes::resource(nid), 3);
+    dir
 }
 
 struct World {
@@ -78,38 +120,7 @@ impl World {
 
     /// Serve a fake node called `name`, seeded as paired with a slot free.
     fn node(&mut self, nid: &str, name: &str) {
-        let dir = tempfile::tempdir().unwrap();
-        let identity = lan::load_or_create_identity(dir.path()).unwrap();
-        let fp = lan::sha256_hex(&identity.0);
-        let acceptor = tokio_rustls::TlsAcceptor::from(
-            node_serve::server_config(identity.0, identity.1).unwrap(),
-        );
-        let app = Router::new()
-            .fallback(any(fake_node))
-            .with_state((name.to_string(), self.starts.clone()));
-        let port = self.rt.block_on(async {
-            let l = tokio::net::TcpListener::bind(("127.0.0.1", 0))
-                .await
-                .unwrap();
-            let port = l.local_addr().unwrap().port();
-            tokio::spawn(node_serve::serve(l, acceptor, app));
-            port
-        });
-        self.d.nodes.seed_at(
-            nid,
-            name,
-            port,
-            &fp,
-            json!({
-                "accepting": true,
-                "jobs": {"max": 3, "running": 0},
-                "toolchains": {"rust": ["1.96.0"], "xcode": []},
-                "needs": {},
-            }),
-        );
-        self.d
-            .broker
-            .set_pool_units(&mason_daemon::nodes::resource(nid), 3);
+        let dir = serve_node(&self.d, &self.rt, nid, name, &self.starts);
         self.dirs.push(dir);
     }
 

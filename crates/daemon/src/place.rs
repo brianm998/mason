@@ -1997,8 +1997,72 @@ pub fn in_held_slot(f: &Facts) -> Option<Place> {
 /// however long the line is. A landing goes to the front of it, so what others have waited says
 /// nothing about it, and a debt has all the time there is. GitHub is left as the fallback for a
 /// heat hold, and then only while it has room ([`balance`]). `None`: place it as any other. Pure.
+/// A batch leaves a full machine for a node by its home ([`home_batch_when_full`]), not here.
 pub fn landing_here(f: &Facts) -> Option<Place> {
     here_under_load(f, "landing runs here first, whatever waits")
+}
+
+/// Why this machine is full for a landing suite that would run here, or `None` when it is not: the
+/// CPU hold is on, an exclusive request blocks the line, or a slot the suite uses has no free unit
+/// (`compile` counts only for a suite that uses nothing else: every run may build). Who waits says
+/// nothing, for a landing goes to the front of the line. Pure.
+fn full_for_landing(f: &Facts) -> Option<String> {
+    landing_here(f)?;
+    let load = &f.spill.as_ref()?.load;
+    if let Some(h) = &load.held {
+        return Some(format!("this machine {h}"));
+    }
+    if let Some(x) = &load.exclusive_waiting {
+        return Some(format!("an exclusive request ({x}) is waiting here"));
+    }
+    let only_compile = load.free.keys().all(|k| k == mason_scheduler::COMPILE);
+    load.free
+        .iter()
+        .find(|(k, n)| **n == 0 && (only_compile || k.as_str() != mason_scheduler::COMPILE))
+        .map(|(k, _)| format!("no {k} slot is free here"))
+}
+
+/// The node a landing suite overflows to when this machine is full for it, and why: one with room
+/// that takes the suite. `None`: it stays here, or goes where [`decide`] sends it. Pure.
+pub fn landing_overflow(f: &Facts) -> Option<(NodeRoom, String)> {
+    if f.prefer_github || shared_stay(f).is_some() {
+        return None;
+    }
+    let why = full_for_landing(f)?;
+    best_node(&f.nodes).map(|n| (n.clone(), why))
+}
+
+/// Give landing batch `batch` a home node when this machine is full for one of `suites` and a node
+/// has room for it, before the batch builds or takes slots for them. Without it a batch had a home
+/// only if its first check happened to go to a node, and else every suite queued here while the
+/// node stood idle. A batch that has a home, has left one, or has a run going on this machine
+/// keeps what it has. Returns the line for the batch's notes.
+pub fn home_batch_when_full(
+    d: &Daemon,
+    project: &str,
+    batch: u64,
+    suites: &[&mason_testing::Suite],
+) -> Option<String> {
+    use crate::batch_home as bh;
+    let data = &d.cfg.data_dir;
+    if batch == 0 || bh::get(data, project, batch).is_some() || d.broker.batch_has_host(batch) {
+        return None;
+    }
+    let (node, why) = suites
+        .iter()
+        .find_map(|s| landing_overflow(&facts_for(d, project, None, s)))?;
+    bh::put(
+        data,
+        project,
+        batch,
+        bh::Home::new(&node.nid, &node.name, now_ms(), vec![]),
+    );
+    let line = format!(
+        "{why}, so the batch's suites go to node {} where it takes them",
+        node.name
+    );
+    tracing::info!(batch, "{line}");
+    Some(line)
 }
 
 /// Here, for `why`, when `f` would run here but for this machine's queue or CPU.
@@ -3120,6 +3184,53 @@ mod tests {
             ..favor_local(load(cpu, 0, 3, 500), true)
         };
         assert!(in_held_slot(&remote).is_none());
+    }
+
+    #[test]
+    fn a_landing_overflows_to_a_node_only_when_this_machine_is_full() {
+        let node = NodeRoom {
+            nid: "n1".into(),
+            name: "marmot".into(),
+            free: 2,
+            ..Default::default()
+        };
+        let suites = |test_suite: u32, compile: u32| LocalLoad {
+            free: BTreeMap::from([
+                ("test-suite".to_string(), test_suite),
+                ("compile".to_string(), compile),
+            ]),
+            ..Default::default()
+        };
+        let with = |l: LocalLoad| Facts {
+            nodes: vec![node.clone()],
+            ..favor_local(l, true)
+        };
+        let goes = |f: &Facts| landing_overflow(f).map(|(n, _)| n.name);
+        let marmot = Some("marmot".to_string());
+        assert_eq!(goes(&with(suites(0, 3))), marmot);
+        // A free slot of its own keeps it here: a busy `compile`, or others waiting, do not count.
+        assert_eq!(goes(&with(suites(1, 0))), None);
+        assert_eq!(goes(&with(load(None, 1, 3, 500))), None);
+        assert_eq!(goes(&with(load(None, 0, 0, 0))), marmot);
+        let cpu = Some("held for CPU (100% busy, limit 85%)");
+        assert_eq!(goes(&with(load(cpu, 2, 0, 0))), marmot);
+        // No node with room, a suite that must stay, and another mode: as before.
+        let full = with(suites(0, 0));
+        let none = Facts {
+            nodes: vec![],
+            ..full.clone()
+        };
+        assert_eq!(goes(&none), None);
+        let stays = Facts {
+            suite_remote: false,
+            ..full.clone()
+        };
+        assert_eq!(goes(&stays), None);
+        let local = Facts {
+            task: Some(Mode::Local),
+            ..full
+        };
+        assert_eq!(goes(&local), None);
     }
 
     #[test]
