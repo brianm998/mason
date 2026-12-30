@@ -1,5 +1,6 @@
 #!/usr/bin/env bash
 # SPDX-License-Identifier: GPL-3.0-or-later
+# mason: alone
 # Owner chat and owner steps, the whole path (s1782, task 1626), once with the project's agent on a
 # Claude-shaped account and a Codex-shaped one to switch to, then the other way round. A real masond
 # with the scripted agents (fake-claude, fake-codex) and a registered node:

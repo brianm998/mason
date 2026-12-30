@@ -1,5 +1,6 @@
 #!/usr/bin/env bash
 # SPDX-License-Identifier: GPL-3.0-or-later
+# mason: alone
 # s2266 exit test: the Compose shared task card (six sizes XS-XXL): the pure parts (sizes, content, which
 # lines fit, size preferences) pass their core JVM tests, and the card's offscreen UI tests pass.
 set -euo pipefail

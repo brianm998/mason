@@ -1,5 +1,6 @@
 #!/usr/bin/env bash
 # SPDX-License-Identifier: GPL-3.0-or-later
+# mason: alone
 # s2264 exit test: the Compose badge style, bar ticks and tip (core) and the offscreen badge UI test pass.
 set -euo pipefail
 cd "$(dirname "$0")/../.."

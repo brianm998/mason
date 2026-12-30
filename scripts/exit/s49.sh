@@ -1,5 +1,6 @@
 #!/usr/bin/env bash
 # SPDX-License-Identifier: GPL-3.0-or-later
+# mason: alone
 # Live step progress shown (s49) exit test.
 #  1. Against `masond --demo`, the daemon's own reading of each case (real count, typical total,
 #     no total, quiet, sub-counts, todo list) has the right words: a percentage only from a real

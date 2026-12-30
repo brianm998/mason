@@ -1,5 +1,6 @@
 #!/usr/bin/env bash
 # SPDX-License-Identifier: GPL-3.0-or-later
+# mason: alone
 # s2911 exit test (#2709): the Compose New Project design mode: its core tests pass and
 # clients/features.toml has [feature.new-project-design] with compose = "done".
 set -euo pipefail

@@ -1,5 +1,6 @@
 #!/usr/bin/env bash
 # SPDX-License-Identifier: GPL-3.0-or-later
+# mason: alone
 # s2651 exit test: every command the Compose monitor sends records a pending command (task #2581).
 set -euo pipefail
 cd "$(dirname "$0")/.."/..

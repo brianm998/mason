@@ -1,5 +1,6 @@
 #!/usr/bin/env bash
 # SPDX-License-Identifier: GPL-3.0-or-later
+# mason: alone
 # s1639 exit test: an `agy` (Antigravity) account on the stand-in CLI passes `mason provider test`
 # (explore, MASON MCP, plan accepted), a weekly-quota refusal is held with its reset, a signed-out
 # CLI is reported, and a usage probe through the stand-in fills the account's weekly window.

@@ -1,5 +1,6 @@
 #!/usr/bin/env bash
 # SPDX-License-Identifier: GPL-3.0-or-later
+# mason: alone
 # s492 exit test: MascotTest passes (Skia's native library loads in the test JVM).
 set -euo pipefail
 cd "$(dirname "$0")/../.."

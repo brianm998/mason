@@ -1,5 +1,6 @@
 #!/usr/bin/env bash
 # SPDX-License-Identifier: GPL-3.0-or-later
+# mason: alone
 # s79 exit test: the sidebar width logic and the pinned/scrolling split are tested in both
 # clients, the generated tokens are current and the feature table is in parity.
 set -euo pipefail
