@@ -1,6 +1,7 @@
 // SPDX-License-Identifier: GPL-3.0-or-later
 package mason.monitor.ui
 
+import androidx.compose.foundation.layout.Column
 import androidx.compose.runtime.CompositionLocalProvider
 import androidx.compose.ui.test.ExperimentalTestApi
 import androidx.compose.ui.test.onNodeWithTag
@@ -22,7 +23,7 @@ class SessionHandoffUiTest {
         model.sender = {}
         model.cliRunner = { CliResult(0) }
         setContent {
-            CompositionLocalProvider(LocalTheme provides Theme(dark = false, scale = 1.0)) { SettingsPage(model) }
+            CompositionLocalProvider(LocalTheme provides Theme(dark = false, scale = 1.0)) { Column { AgentSessionsBody(model) } }
         }
         onNodeWithTag("settings:agent-sessions:MASON").performClick()
         waitForIdle()
