@@ -1227,8 +1227,8 @@ impl RepoState {
 
 /// What the account's other workflows have on GitHub's runners, running or queued, in every
 /// repository given to [`AccountJobs::poll`]. Each repository's lists of runs are asked with
-/// their last ETag; jobs are looked up only for runs of a list that changed, and with the run's
-/// own ETag.
+/// their last ETag; a run's jobs are looked up, with the run's own ETag, when it is new, when
+/// it moved between the lists, and once its last read is [`JOBS_AGAIN_MS`] old.
 #[derive(Default)]
 pub struct AccountJobs {
     repos: std::collections::BTreeMap<String, RepoState>,
@@ -1296,7 +1296,11 @@ impl AccountJobs {
                     st.read = true;
                     st.error = None;
                 }
-                Err(e) => st.error = Some(e),
+                Err(e) => {
+                    // What was read of the other runs counts, marked stale.
+                    st.read |= st.runs.values().any(|r| r.read_ms > 0);
+                    st.error = Some(e);
+                }
             }
         }
         let mut out = crate::sched::OtherJobs::default();
@@ -1346,7 +1350,6 @@ impl AccountJobs {
         own: &[String],
         now_ms: u64,
     ) -> Result<(), String> {
-        let mut changed = false;
         for (i, status) in ["in_progress", "queued"].into_iter().enumerate() {
             let found = gh
                 .runs_with_status(status, st.list_etag[i].as_deref())
@@ -1354,7 +1357,6 @@ impl AccountJobs {
             if let Some((runs, etag)) = found {
                 st.lists[i] = runs;
                 st.list_etag[i] = etag;
-                changed = true;
             }
         }
         st.empty_since = st
@@ -1373,10 +1375,10 @@ impl AccountJobs {
                 }
             }
         }
-        Self::poll_own(st, gh, &own_live, now_ms)?;
-        if !changed {
-            return Ok(());
-        }
+        // A run that cannot be read does not stop the others.
+        let mut failed = Self::poll_own(st, gh, &own_live, now_ms).err();
+        // Also when neither list changed: a job that starts, finishes or queues inside a run
+        // does not change the lists.
         let mut live: std::collections::BTreeMap<u64, (String, usize, String)> = Default::default();
         for (id, name, _, created) in st.lists.iter().flatten() {
             if own_live.iter().any(|(o, _, _)| o == id) {
@@ -1400,14 +1402,18 @@ impl AccountJobs {
             {
                 continue;
             }
-            let Some((jobs, etag)) = gh
-                .remote_run_jobs_changed(id, run.etag.as_deref())
-                .map_err(|e| e.to_string())?
-            else {
-                run.name = name;
-                run.list = list;
-                run.read_ms = now_ms.max(1);
-                continue;
+            let (jobs, etag) = match gh.remote_run_jobs_changed(id, run.etag.as_deref()) {
+                Ok(Some(answer)) => answer,
+                Ok(None) => {
+                    run.name = name;
+                    run.list = list;
+                    run.read_ms = now_ms.max(1);
+                    continue;
+                }
+                Err(e) => {
+                    failed.get_or_insert(e.to_string());
+                    continue;
+                }
             };
             *run = RunJobs {
                 etag,
@@ -1432,7 +1438,7 @@ impl AccountJobs {
                 }
             }
         }
-        Ok(())
+        failed.map_or(Ok(()), Err)
     }
 
     /// Read the jobs of MASON's own runs in the lists: a run's finished jobs do not change the
@@ -1445,6 +1451,7 @@ impl AccountJobs {
     ) -> Result<(), String> {
         st.own_runs
             .retain(|id, _| live.iter().any(|(l, _, _)| l == id));
+        let mut failed = None;
         for (id, list, created) in live {
             let run = st.own_runs.entry(*id).or_default();
             if run.ghost && *list == 1 {
@@ -1454,10 +1461,13 @@ impl AccountJobs {
                 continue;
             }
             run.read_ms = now_ms.max(1);
-            if let Some((jobs, etag)) = gh
+            let answer = gh
                 .remote_run_jobs_changed(*id, run.etag.as_deref())
-                .map_err(|e| e.to_string())?
-            {
+                .unwrap_or_else(|e| {
+                    failed.get_or_insert(e.to_string());
+                    None
+                });
+            if let Some((jobs, etag)) = answer {
                 run.etag = etag;
                 run.done = jobs.iter().filter(|j| j.status == "completed").count() as u32;
                 run.queued = jobs.iter().filter(|j| j.status == "queued").count() as u32;
@@ -1471,12 +1481,12 @@ impl AccountJobs {
                 run.ghost = is_ghost_run(*list, created, jobs.is_empty(), now_ms);
             }
         }
-        Ok(())
+        failed.map_or(Ok(()), Err)
     }
 }
 
-/// How long a run of another workflow keeps the jobs read for it when its status in the lists
-/// has not changed.
+/// How long a run keeps the jobs read for it: then they are asked for again (of another
+/// workflow's run, sooner if it moved between the lists).
 const JOBS_AGAIN_MS: u64 = 180_000;
 
 /// Seconds between looks at the account's other workflows.
@@ -14813,6 +14823,10 @@ mod tests {
         log: Mutex<Vec<String>>,
         /// Runs GitHub lists as queued that have no job: (repo, id, workflow file, created_at).
         ghosts: Mutex<Vec<(String, u64, String, String)>>,
+        /// The ETag of a run's jobs, where it differs from the lists'.
+        job_etags: Mutex<std::collections::BTreeMap<u64, String>>,
+        /// Runs whose jobs answer 500.
+        broken: Mutex<Vec<u64>>,
     }
 
     impl Http for FakeActions {
@@ -14871,10 +14885,23 @@ mod tests {
                 return ok(serde_json::json!({"workflow_runs": list}), Some(etag));
             }
             if let Some(id) = r.url.split("/actions/runs/").nth(1) {
-                if not_modified {
+                let id: u64 = id.split('/').next().unwrap().parse().unwrap();
+                if self.broken.lock().unwrap().contains(&id) {
+                    return status(500);
+                }
+                let etag = self
+                    .job_etags
+                    .lock()
+                    .unwrap()
+                    .get(&id)
+                    .cloned()
+                    .unwrap_or(etag);
+                if r.headers
+                    .iter()
+                    .any(|(k, v)| k == "If-None-Match" && *v == etag)
+                {
                     return status(304);
                 }
-                let id: u64 = id.split('/').next().unwrap().parse().unwrap();
                 let jobs: Vec<_> = runs
                     .iter()
                     .filter(|(i, ..)| *i == id)
@@ -15159,6 +15186,119 @@ mod tests {
         let mut seen = AccountJobs::default();
         let other = seen.poll(&[source(&api, "o/star", &[])], 1);
         assert_eq!((other.gha(), other.macos()), (2, 2));
+    }
+
+    /// Change a run's jobs: its own ETag changes, the lists' does not.
+    fn set_jobs(api: &Arc<FakeActions>, repo: &str, id: u64, jobs: FakeJobs, etag: &str) {
+        let mut repos = api.repos.lock().unwrap();
+        let run = repos.get_mut(repo).unwrap().iter_mut().find(|r| r.0 == id);
+        run.unwrap().3 = jobs;
+        api.job_etags.lock().unwrap().insert(id, etag.into());
+    }
+
+    fn asked(api: &Arc<FakeActions>) -> usize {
+        api.log.lock().unwrap().len()
+    }
+
+    fn one_ci_run(jobs: FakeJobs) -> Arc<FakeActions> {
+        fake(vec![(
+            "o/r",
+            vec![(1, "CI", ".github/workflows/ci.yml", jobs)],
+        )])
+    }
+
+    #[test]
+    fn a_job_that_finishes_in_a_run_of_unchanged_lists_stops_counting() {
+        let api = one_ci_run(jobs(3, "in_progress", "ubuntu-latest"));
+        let sources = [source(&api, "o/r", &[])];
+        let mut seen = AccountJobs::default();
+        assert_eq!(seen.poll(&sources, 1000).gha(), 3);
+        let mut left = jobs(1, "in_progress", "ubuntu-latest");
+        left.extend(jobs(2, "completed", "ubuntu-latest"));
+        set_jobs(&api, "o/r", 1, left, "\"j2\"");
+        // Not long enough since the read: only the two lists are asked.
+        let before = asked(&api);
+        assert_eq!(seen.poll(&sources, 999 + JOBS_AGAIN_MS).gha(), 3);
+        assert_eq!(asked(&api), before + 2);
+        // Then the lists answer 304 and the run's jobs are read all the same.
+        let before = asked(&api);
+        let other = seen.poll(&sources, 1000 + JOBS_AGAIN_MS);
+        assert_eq!((other.gha(), other.label.as_str()), (1, "r CI 1 running"));
+        assert_eq!(asked(&api), before + 3);
+    }
+
+    #[test]
+    fn a_queued_job_that_starts_in_a_run_of_unchanged_lists_counts_as_running() {
+        let mut first = jobs(1, "in_progress", "macos-14");
+        first.extend(jobs(1, "queued", "macos-14"));
+        let api = one_ci_run(first);
+        let sources = [source(&api, "o/r", &[])];
+        let mut seen = AccountJobs::default();
+        let other = seen.poll(&sources, 1000);
+        assert_eq!((other.macos_running, other.macos_queued), (1, 1));
+        set_jobs(&api, "o/r", 1, jobs(2, "in_progress", "macos-14"), "\"j2\"");
+        let other = seen.poll(&sources, 1000 + JOBS_AGAIN_MS);
+        assert_eq!((other.gha_running, other.gha_queued), (2, 0));
+        assert_eq!((other.macos_running, other.macos_queued), (2, 0));
+        assert_eq!(other.label, "r CI 2 running");
+    }
+
+    #[test]
+    fn an_unchanged_run_is_asked_again_with_its_etag_and_keeps_its_count() {
+        let api = one_ci_run(jobs(3, "in_progress", "ubuntu-latest"));
+        let sources = [source(&api, "o/r", &[])];
+        let mut seen = AccountJobs::default();
+        assert_eq!(seen.poll(&sources, 1000).gha(), 3);
+        let before = asked(&api);
+        assert_eq!(seen.poll(&sources, 1000 + JOBS_AGAIN_MS).gha(), 3);
+        assert_eq!(asked(&api), before + 3);
+        // The 304 counts as a read: the next one is due a full interval later.
+        assert_eq!(seen.poll(&sources, 999 + 2 * JOBS_AGAIN_MS).gha(), 3);
+        assert_eq!(asked(&api), before + 5);
+    }
+
+    #[test]
+    fn a_run_that_cannot_be_read_keeps_its_count_and_the_others_are_still_read() {
+        let api = fake(vec![(
+            "o/r",
+            vec![
+                (
+                    1,
+                    "CI",
+                    ".github/workflows/ci.yml",
+                    jobs(2, "in_progress", "ubuntu-latest"),
+                ),
+                (
+                    2,
+                    "Docs",
+                    ".github/workflows/docs.yml",
+                    jobs(2, "in_progress", "ubuntu-latest"),
+                ),
+            ],
+        )]);
+        let sources = [source(&api, "o/r", &[])];
+        api.broken.lock().unwrap().push(1);
+        // Never read in full: what was read counts, marked stale.
+        let mut seen = AccountJobs::default();
+        let other = seen.poll(&sources, 1000);
+        assert_eq!((other.gha(), other.stale), (2, true));
+        assert!(other.not_counted.is_empty(), "{:?}", other.not_counted);
+        api.broken.lock().unwrap().clear();
+        let other = seen.poll(&sources, 2000);
+        assert_eq!((other.gha(), other.stale), (4, false));
+        api.broken.lock().unwrap().push(1);
+        set_jobs(
+            &api,
+            "o/r",
+            2,
+            jobs(1, "in_progress", "ubuntu-latest"),
+            "\"j2\"",
+        );
+        let other = seen.poll(&sources, 2000 + JOBS_AGAIN_MS);
+        assert_eq!(
+            (other.gha(), other.stale, other.read_at_ms),
+            (3, true, 2000)
+        );
     }
 
     #[test]
