@@ -27,18 +27,23 @@ final class DisclosureMotionTests: XCTestCase {
         return Drawn(width: image.width, height: image.height, pixels: try XCTUnwrap(image.dataProvider?.data) as Data)
     }
 
+    /// `view` drawn with motion `m` is exactly its drawing without motion. Once in a process, at any
+    /// drawing, the renderer's result for the same view changes by 1/255 in a few pixels (s4675), so
+    /// where `before` was drawn too early the drawing made just after must be the same.
+    private func checkSame(_ view: some View, _ m: Motion, _ before: Drawn, _ name: String) throws {
+        let moved = try draw(view, m)
+        if moved != before { XCTAssertEqual(moved, try draw(view, Motion()), name) }
+    }
+
     /// Closed and open differ, open is taller unless said, and motion changes neither.
     private func check(_ name: String, taller: Bool = true, _ view: (Bool) -> some View) throws {
-        // The process's first drawing of a symbol or a font can differ from later ones by a pixel.
-        _ = try draw(view(false), Motion())
-        _ = try draw(view(true), Motion())
         let closed = try draw(view(false), Motion())
         let open = try draw(view(true), Motion())
         XCTAssertNotEqual(closed, open, name)
         if taller { XCTAssertGreaterThan(open.height, closed.height, name) }
         for m in motions {
-            XCTAssertEqual(try draw(view(false), m), closed, "\(name) closed \(m)")
-            XCTAssertEqual(try draw(view(true), m), open, "\(name) open \(m)")
+            try checkSame(view(false), m, closed, "\(name) closed \(m)")
+            try checkSame(view(true), m, open, "\(name) open \(m)")
         }
     }
 

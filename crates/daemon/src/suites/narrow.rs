@@ -1679,11 +1679,16 @@ pub(crate) struct AtLanding<'a> {
     pub regression: &'a std::collections::BTreeSet<String>,
     /// `passed` was found under `member_passes = "overlap"` (#4446), over this many files.
     pub overlap: Option<usize>,
+    /// Those of `passed` that no member vouches for, only an earlier round of this batch
+    /// (#4465), with that round's number.
+    pub rounds: &'a std::collections::BTreeMap<String, u64>,
 }
 
 /// What the note of a run says of the tests left out because a member passed them. A batch with
 /// it settles no debt.
 pub(crate) const MEMBER_PASSED: &str = "left out because a member already passed";
+/// The end of the same for the tests an earlier round of the batch passed (#4465).
+pub(crate) const ROUND_PASSED: &str = "of this batch passed them";
 /// The same of the tests the `regression` suite passed in the batch (#4464).
 const REGRESSION_PASSED: &str =
     "regression test(s) not run again: the regression suite passed them on this tree";
@@ -1852,8 +1857,17 @@ pub(crate) fn landing_groups(
             suite.name
         )));
     };
-    let by_member = f.credited - again(&f);
-    let unfit_member = passed_picked.unwrap_or_default().saturating_sub(by_member);
+    let by_passed = f.credited - again(&f);
+    let unfit_member = passed_picked.unwrap_or_default().saturating_sub(by_passed);
+    // Of those, the ones only an earlier round of the batch vouches for, by its number.
+    let mut by_round = std::collections::BTreeMap::<u64, usize>::new();
+    for name in &f.left {
+        if let Some(round) = at.rounds.get(name).filter(|_| !regression.contains(name)) {
+            *by_round.entry(*round).or_default() += 1;
+        }
+    }
+    let from_rounds = by_round.values().sum::<usize>().min(by_passed);
+    let by_member = by_passed - from_rounds;
     let too_long = if unfit_member > 0 {
         format!("; {unfit_member} more a member passed still run: the command would be too long")
     } else {
@@ -1889,6 +1903,9 @@ pub(crate) fn landing_groups(
     } else if !too_long.is_empty() {
         parts.push(too_long.trim_start_matches("; ").to_string());
     }
+    parts.extend(by_round.iter().map(|(round, left)| {
+        format!("{left} test(s) left out because round {round} {ROUND_PASSED}")
+    }));
     if again(&f) > 0 {
         parts.push(format!("{} {REGRESSION_PASSED}", again(&f)));
     }
@@ -1896,6 +1913,7 @@ pub(crate) fn landing_groups(
     if f.nothing() {
         return LandingGroups::Nothing(if f.by_group.is_empty() {
             let by = match (by_member, again(&f)) {
+                (0, 0) if from_rounds > 0 => "in an earlier round of the batch",
                 (_, 0) => "for a member",
                 (0, _) => "in the regression suite",
                 _ => "for a member or in the regression suite",
