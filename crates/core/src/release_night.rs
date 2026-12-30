@@ -19,6 +19,9 @@ pub const DEFAULT_BUILD_MS: u64 = 60 * MIN_MS;
 pub const SCORE_PER_DAY: u64 = 10;
 /// The platform whose free runners decide whether a second release may start.
 pub const MACOS: &str = "macos";
+/// In [`Room::free`] and [`Room::limits`]: the account's whole runner pool, which every job
+/// takes from, macOS ones included.
+pub const ALL: &str = "all";
 
 /// Runner counts by platform (`"macos"`, `"linux"`). A platform that is absent is unknown.
 pub type Runners = BTreeMap<String, u32>;
@@ -135,7 +138,12 @@ pub struct Running {
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
 pub struct Room {
     pub running: Vec<Running>,
+    /// Free runners now: [`MACOS`] and [`ALL`].
     pub free: Runners,
+    /// How many the account allows at once, by the same names; for the reason of a wait.
+    pub limits: Runners,
+    /// Why the free runners are unknown, to be said; `free` is then empty.
+    pub unknown: Option<String>,
     /// Why the pipeline is busy; `None` when it is not.
     pub busy: Option<String>,
 }
@@ -293,6 +301,27 @@ fn room_for(room: &Room, starting: &[Option<&Runners>], needs: Option<&Runners>)
     }
 }
 
+/// Why the runners a build of `needs` takes are not free beside what starts already; `None`
+/// when they are, or when the need or the free count is unknown.
+fn short_of(room: &Room, starting: &[Option<&Runners>], needs: Option<&Runners>) -> Option<String> {
+    let needs = needs?;
+    let mac = |r: &Runners| r.get(MACOS).copied().unwrap_or(0);
+    let all = |r: &Runners| r.values().fold(0u32, |a, n| a.saturating_add(*n));
+    let count = |pool: &str, r: &Runners| if pool == MACOS { mac(r) } else { all(r) };
+    [(MACOS, "macOS runners"), (ALL, "runners")]
+        .into_iter()
+        .find_map(|(pool, name)| {
+            let free = *room.free.get(pool)?;
+            let taken = starting.iter().flatten().map(|r| count(pool, r)).sum();
+            let free = free.saturating_sub(taken);
+            let need = count(pool, needs);
+            let limit = room.limits.get(pool).copied().unwrap_or(free);
+            let used = limit.saturating_sub(free);
+            (need > free)
+                .then(|| format!("waits for {name}: {used} of {limit} in use, needs {need}"))
+        })
+}
+
 fn clock(ms: u64, tz_min: i32) -> String {
     let m = (ms as i64 + i64::from(tz_min) * MIN_MS as i64).div_euclid(MIN_MS as i64);
     let m = m.rem_euclid(24 * 60);
@@ -323,11 +352,20 @@ pub fn plan(input: &Input) -> Plan {
             answer
         } else if let Some(alone) = safe_start(c, &night) {
             let not_before = c.not_before_ms.filter(|t| *t > input.now);
+            let short = short_of(&input.room, &starting, c.needs.as_ref());
+            let carried = |short: &str| {
+                (
+                    Action::Skip,
+                    format!("It is carried to the next night: it {short}."),
+                )
+            };
             if !night.contains(input.now) {
                 wait(
                     Some(night.start_ms),
                     format!("The night's window opens at {}.", at(night.start_ms)),
                 )
+            } else if let Some(s) = short.as_deref().filter(|_| input.now > alone) {
+                carried(s)
             } else if input.now > alone {
                 (
                     Action::Skip,
@@ -366,11 +404,24 @@ pub fn plan(input: &Input) -> Plan {
                 )
             } else if owners {
                 wait(None, "A release of the owner's is running.".into())
+            } else if let Some(s) = short.as_deref() {
+                if input.now >= alone {
+                    carried(s)
+                } else {
+                    wait(None, format!("It {s}."))
+                }
             } else if !room_for(&input.room, &starting, c.needs.as_ref()) {
-                wait(
-                    None,
-                    "Another release is running and there is no known room for a second.".into(),
-                )
+                let why = match &input.room.unknown {
+                    Some(u) => {
+                        format!(
+                            "The runner counts are unknown ({u}), so one release runs at a time."
+                        )
+                    }
+                    None => {
+                        "Another release is running and there is no known room for a second.".into()
+                    }
+                };
+                wait(None, why)
             } else if let Some(w) = waiters.iter().find(|w| {
                 let mut beside = starting.clone();
                 beside.push(w.needs);
