@@ -37,6 +37,12 @@ object LandingCards {
     }
 
     // ---- batch cards (#4282) ----
+    /** The running batches in the order their cards are drawn: the daemon's, or from an older daemon by id (as [liveBatches]). */
+    fun runningBatches(batches: List<BatchLine>): List<BatchLine> {
+        val running = batches.filter { it.running }
+        return if (running.all { it.card_text.isEmpty() }) running.sortedBy { it.id } else running
+    }
+
     /** All that a running batch's small card on the Landing page says. */
     data class BatchCard(
         val id: Long,
