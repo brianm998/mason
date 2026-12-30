@@ -98,7 +98,8 @@ fn moved_note(prompts: &Path) -> String {
 
 #[test]
 fn a_recovered_session_waiting_at_a_limit_can_be_moved() {
-    let (s, mut m, gate, prompts) = live("");
+    // A long `move_after`: the owner moves it, not the daemon by itself.
+    let (s, mut m, gate, prompts) = live("[llm]\nmove_after = \"2h\"\n");
     kill9(&mut m);
     limit_a(&s);
     let mut m2 = s.masond(&[], &[]);

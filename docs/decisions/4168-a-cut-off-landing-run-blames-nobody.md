@@ -26,3 +26,14 @@ Decision:
 
 The trade-off: a suite that has grown past its limit holds each batch's tasks after two full
 runs, one batch after another, until the owner acts.
+
+## Later: the cap does not judge the rerun
+
+Batch #2769 (2026-12-29) went red on lint first, which started the cap's clock. A later round was
+cut off, its rerun was green, and the cap, long run out, sent the lone task back anyway.
+
+- The cap is not asked about the rerun of a cut-off run. Green, the batch goes on as a green one.
+  Cut off again, the rules above apply, however long ago the first red was. Another red is
+  searched under the cap as before.
+- Where a suite was cut off beside others that failed, and the rerun sees those pass while it is
+  cut off again, only the cut-off run is left and the rules above apply to it.

@@ -215,19 +215,29 @@ level = "unit"
 needs = ["env:ANDROID_HOME"]
 uses = { test-suite = 1 }
 
-# The iOS app's unit bundle (#2865): `make ios-test` is a host-less XCTest bundle on a simulator (no UI test,
-# nothing on a screen) and refuses to run unless CI is set, because the coordinator's Xcode test certificate
-# hangs it; so it runs on GitHub's macOS runner only. mason-run.yml's macOS image has no
-# XcodeGen, so the command installs it when missing. No `ci_jobs`: ios.yml runs no job on the base
-# branch, so a hold on this suite that waited for one would never lift.
+# The iOS app's unit bundle (#2865): a host-less XCTest bundle on a simulator (no UI test, nothing on a
+# screen), run by scripts/ios-unit.sh, which the nightly `ios-macos` uses too. It runs on masond's Mac
+# only (2026-12-29, owner): GitHub often had no Mac free and checks waited over 1.5 h. `remote = false`
+# keeps it off GitHub and the nodes; marmot has no XcodeGen on its PATH and its test certificate is
+# untried. Each run makes its own simulator, so several may go at once. `uses` is `compile`, as it
+# builds the app: a `run_check` then does not wait for `test-suite` (a test step's own `uses` still
+# holds). No `ci_jobs`: ios.yml runs no job on the base branch.
+[environment.ios-tools]
+# A Mac that lacks XcodeGen, Xcode or a runtime is an environment problem, charged to no task. A
+# tree from before the script has nothing to ask.
+health = "test ! -f scripts/ios-unit.sh || bash scripts/ios-unit.sh preflight"
+health_timeout = "30s"
+
 [suite.ios-unit]
-github_only = true
-command = "command -v xcodegen >/dev/null 2>&1 || brew install xcodegen; cd clients/swift && make ios-test"
+remote = false
+env = "ios-tools"
+# A run alone takes minutes; this cuts a hung one on a busy Mac.
+timeout = "30m"
+command = 'bash "$PWD/scripts/ios-unit.sh"'
 parser = "xctest"
 min_tests = 1
 level = "unit"
-runs_on = "macos-latest"
-uses = { test-suite = 1 }
+uses = { compile = 1 }
 
 [suite.swift-clients]
 # CI job names of the nightly/develop run that prove this suite (#2153, decision 1973).
@@ -341,7 +351,7 @@ uses = { test-suite = 1 }
 [suite.ios-macos]
 remote = false
 timeout = "60m"
-command = 'MASON_NO_GUI=1 bash scripts/ios-nightly.sh'
+command = 'MASON_NO_GUI=1 bash "$PWD/scripts/ios-nightly.sh"'
 parser = "regex"
 pass_regex = '^test (.+) \.\.\. ok$'
 fail_regex = '^test (.+) \.\.\. FAILED$'

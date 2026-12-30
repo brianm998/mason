@@ -303,6 +303,13 @@ fn a_dispatch_without_macos_needs_no_macos_runner() {
     }
 }
 
+/// A remote run of #4721 gets the base branch's mason.toml (the trust overlay), which still runs
+/// the iOS unit suite by a bare path.
+fn base_copy_with_the_bare_ios_path(text: &str) -> bool {
+    root().join(".mason/run.json").exists()
+        && text.contains("command = \"bash scripts/ios-unit.sh\"")
+}
+
 /// The macOS suites run on this Mac only, and nothing but a run that names them starts them.
 #[test]
 fn the_macos_suites_stay_on_this_mac_and_are_bound_to_no_step() {
@@ -325,8 +332,31 @@ fn the_macos_suites_stay_on_this_mac_and_are_bound_to_no_step() {
         assert!(suite.contains("MASON_NO_GUI=1"), "{name}");
         assert!(!step.contains(&format!("\"{name}\"")), "{name}");
     }
-    assert!(text.contains("bash scripts/ios-nightly.sh"));
+    assert!(text.contains(r#"bash "$PWD/scripts/ios-nightly.sh""#));
     assert!(!text.contains("[binding.nightly]"));
+}
+
+/// Mirrors scripts/exit/s2500.sh, so that the regression set holds it: no suite command runs a
+/// gate script by a bare `scripts/` path.
+#[test]
+fn no_suite_command_runs_a_script_by_a_bare_path() {
+    let text = std::fs::read_to_string(root().join(".mason/mason.toml")).unwrap();
+    if base_copy_with_the_bare_ios_path(&text) {
+        eprintln!("mason.toml is the base branch's copy (trust overlay): not checked");
+        return;
+    }
+    let keys = [
+        "command = ",
+        "dev_command = ",
+        "shard_command = ",
+        "dev_shard_command = ",
+    ];
+    let bare: Vec<&str> = text
+        .lines()
+        .filter(|l| keys.iter().any(|k| l.starts_with(k)))
+        .filter(|l| l.contains("bash scripts/") || l.contains("python3 -I scripts/"))
+        .collect();
+    assert!(bare.is_empty(), "{bare:#?}");
 }
 
 /// #1655: what keeps a workflow text from capping every macOS matrix job by
@@ -486,5 +516,16 @@ fn the_client_unit_suites_are_selected_by_their_paths() {
     assert!(android.contains("testDebugUnitTest") && android.contains("parser = \"junit\""));
     let ios = text.split("[suite.ios-unit]").nth(1).unwrap();
     let ios = ios.split("\n[").next().unwrap();
-    assert!(ios.contains("make ios-test") && ios.contains("parser = \"xctest\""));
+    assert!(
+        ios.contains(r#"bash "$PWD/scripts/ios-unit.sh""#)
+            || base_copy_with_the_bare_ios_path(&text)
+    );
+    assert!(ios.contains("parser = \"xctest\""));
+    assert!(ios.contains("remote = false") && !ios.contains("runs_on"));
+    let script = std::fs::read_to_string(concat!(
+        env!("CARGO_MANIFEST_DIR"),
+        "/../../scripts/ios-unit.sh"
+    ))
+    .unwrap();
+    assert!(script.contains("ios-test"));
 }

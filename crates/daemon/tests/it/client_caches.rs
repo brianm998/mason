@@ -112,9 +112,11 @@ fn ios_release_runs_only_nightly_or_on_release_paths() {
     // The nightly run is on masond's Mac, not a schedule of this workflow.
     assert!(!t.contains("schedule"));
     let nightly = read("scripts/ios-nightly.sh");
-    for target in ["make ios\n", "make ios-test ", "make ios-release\n"] {
+    // The unit bundle is run by the script the `ios-unit` suite runs too.
+    for target in ["make ios\n", "ios-unit.sh\"\n", "make ios-release\n"] {
         assert!(nightly.contains(target), "{target}");
     }
+    assert!(read("scripts/ios-unit.sh").contains("make -C \"$run/swift\" ios-test "));
     let at = t.find("make ios-release").expect("the release step");
     let before = &t[..at];
     let step_if = before.rsplit("- if:").next().unwrap();
