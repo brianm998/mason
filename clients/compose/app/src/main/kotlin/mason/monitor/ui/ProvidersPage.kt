@@ -69,6 +69,9 @@ fun ProvidersPage(model: MonitorModel) {
     Scrolling(model) {
         ProvidersHeader(model, cards.size)
         waits.forEach { ProviderWaitView(model, it) }
+        cards.filter { it.movedText.isNotEmpty() }.forEach {
+            Text(it.movedText, style = theme.body(color = theme.attention), modifier = Modifier.testTag("providers:moved:${it.name}"))
+        }
         BoxWithConstraints(Modifier.fillMaxWidth()) {
             val wide = maxWidth >= ProviderCardLayout.compactBelowDp.dp
             ProviderCardsFlow(model, cards, statuses, wide, drag)
@@ -436,10 +439,11 @@ private fun ProviderCardView(
                     }
                 }
             }
-            if (status != null && status.level_text.isNotEmpty()) Text(status.level_text, style = theme.small())
+            // A paced card's level text is the pacing sentence itself, shown on the line below.
+            if (status != null && status.level_text.isNotEmpty() && !card.paced) Text(status.level_text, style = theme.small())
             Text(
                 card.availabilityText,
-                style = theme.body(color = if (card.availability == ProviderAvailability.ACCEPTING) theme.ok else theme.attention),
+                style = theme.body(color = if (card.availability == ProviderAvailability.ACCEPTING && !card.paced) theme.ok else theme.attention),
                 modifier = Modifier.testTag("providers:availability:${card.name}"),
             )
             if (status != null) CardUsage(card, status)

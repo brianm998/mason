@@ -50,6 +50,24 @@ class ProvidersTest {
         assertEquals("status unknown", ProviderCard.of(status("a", availability = "what"), utc).availabilityText)
     }
 
+    // Task 4594: the pacing and moved-sessions words are the daemon's.
+    @Test fun pacingAndMovedWords() {
+        val p = status("a").copy(
+            paced = true, pacing_text = "Pacing: usage window will not last",
+            moved_text = "Claude is out until 21:10; 9 sessions moved to Codex",
+        )
+        val c = ProviderCard.of(p, utc)
+        assertEquals("Pacing: usage window will not last", c.availabilityText)
+        assertTrue(c.paced)
+        assertEquals("Claude is out until 21:10; 9 sessions moved to Codex", c.movedText)
+        // Set aside: still accepting, with the daemon's sentence.
+        val lifted = p.copy(paced = false, pacing_text = "Climbing fast; used because the other accounts are out")
+        assertEquals(lifted.pacing_text, ProviderCard.of(lifted, utc).availabilityText)
+        assertFalse(ProviderCard.of(lifted, utc).paced)
+        // A held account says its hold, not the pacing.
+        assertEquals("paused", ProviderCard.of(p.copy(availability = "paused"), utc).availabilityText)
+    }
+
     @Test fun costingExtraAndAdapterModel() {
         val c = ProviderCard.of(status("a", overage = "allow").copy(costs_extra_now = true), utc)
         assertTrue(c.costsExtra)

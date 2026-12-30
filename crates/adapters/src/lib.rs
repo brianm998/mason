@@ -16,6 +16,7 @@ pub mod generic;
 pub mod github;
 pub mod github_release;
 pub mod hosted;
+mod instructions;
 pub mod jenkins;
 pub mod opencode;
 pub mod plain;

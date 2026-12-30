@@ -20,6 +20,7 @@ pub fn handoff(d: &Arc<Daemon>, id: u64) -> Result<Value, (u16, String)> {
         crate::newproject::KIND
             | crate::newproject_plan::KIND
             | crate::release_setup::KIND
+            | crate::ci_setup::KIND
             | crate::ownersteps::KIND
     ) {
         return Err((
