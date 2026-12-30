@@ -12,7 +12,7 @@ use crate::exitcov::{decide, now_secs, script_hashes, script_id, ExitMap, MAX_AG
 use crate::exitcov_job::Why;
 use crate::suites::Confirmed;
 use mason_core::failure_cause::{group, Cause, Failure};
-use mason_core::{Effect, EventKind, Priority, ProjectId, TaskId, TrustSource};
+use mason_core::ProjectId;
 use mason_landing::git;
 use std::collections::{BTreeMap, BTreeSet};
 use std::path::{Path, PathBuf};
@@ -517,7 +517,8 @@ fn enter_reds(
     }
 }
 
-/// The open fix task of a cause, or a new one naming every script of it.
+/// The fix task of a cause: the open one that carries its marker or the incident it matches
+/// (task 4755), or a new one naming every script of it.
 fn cause_task(
     d: &Arc<Daemon>,
     pid: ProjectId,
@@ -530,12 +531,12 @@ fn cause_task(
         "<!-- exitcov-cause:{:016x} -->",
         crate::exitcov::script_hash(&cause.key)
     );
-    let open = d.world().ok()?.tasks.values().find_map(|t| {
-        (t.project == pid && !t.state.is_terminal() && t.body.contains(&marker)).then_some(t.id)
-    });
-    if let Some(TaskId(n)) = open {
-        return Some(n);
-    }
+    let known = || {
+        d.world().ok()?.tasks.values().find_map(|t| {
+            (t.project == pid && !t.state.is_terminal() && t.body.contains(&marker))
+                .then_some(t.id.0)
+        })
+    };
     let short = &tip[..tip.len().min(10)];
     let title = match &cause.names[..] {
         [one] => format!("{one} fails on {short}"),
@@ -553,22 +554,15 @@ fn cause_task(
          coverage job (task 3745).",
         cause.line, cause.log
     );
-    let a = d
-        .emit(EventKind::TaskFiled {
-            project: pid,
-            title,
-            body,
-            priority: Priority::Urgent,
-            trust: TrustSource::Owner,
-            explored: false,
-            proposed: false,
-            blockers: vec![],
-            not_before: None,
-        })
-        .map_err(|e| tracing::warn!("fix task of failing exit scripts not filed: {e}"))
-        .ok()?;
-    a.effects.iter().find_map(|e| match e {
-        Effect::TaskCreated { task } => Some(task.0),
-        _ => None,
+    let mut red = crate::incident::Red::new(pid, suite, tip);
+    red.names = cause.names.clone();
+    red.error = &cause.line;
+    red.output = &cause.log;
+    red.evidence = format!(
+        "Also failing in the coverage run at {short}: {}.",
+        cause.names.join(", ")
+    );
+    crate::incident::report(d, &red, known, || {
+        Some(crate::incident::Filing::urgent(title, body))
     })
 }

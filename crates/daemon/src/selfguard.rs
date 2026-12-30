@@ -1187,11 +1187,100 @@ pub fn count_steps<'a>(
     (counted, yours)
 }
 
+/// The reports of red fixes that pass `per_week` in a week, for each project (task 4755).
+pub const RED_FIX_REPORTS_PER_WEEK: usize = 20;
+
+/// Why a task does not count towards `per_week`: what MASON itself recorded when it filed it.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Exempt {
+    /// A report filed by a step of a red-fix task.
+    Report,
+    /// The strong session of an incident whose fix got nowhere.
+    Session,
+}
+
+impl Exempt {
+    fn word(self) -> &'static str {
+        match self {
+            Exempt::Report => "report",
+            Exempt::Session => "session",
+        }
+    }
+}
+
+fn exempt_key(project: &str) -> String {
+    format!("weekly-exempt:{project}")
+}
+
+/// `(task, kind, at)` of the tasks of `project` that do not count towards `per_week`.
+fn weekly_exempt(d: &Daemon, project: &str) -> Vec<(u64, String, u64)> {
+    d.store
+        .meta(&exempt_key(project))
+        .ok()
+        .flatten()
+        .and_then(|s| serde_json::from_str(&s).ok())
+        .unwrap_or_default()
+}
+
+/// Record that `task` of `project` does not count towards `per_week`. Entries older than a week
+/// are dropped: nothing counts them any more.
+pub fn note_weekly_exempt(d: &Daemon, project: &str, task: u64, why: Exempt, now: u64) {
+    let written = d.store.edit_meta(&exempt_key(project), move |old| {
+        let mut list: Vec<(u64, String, u64)> = old
+            .and_then(|s| serde_json::from_str(&s).ok())
+            .unwrap_or_default();
+        list.retain(|e| now.saturating_sub(e.2) <= WEEK_MS && e.0 != task);
+        list.push((task, why.word().to_string(), now));
+        serde_json::to_string(&list).ok()
+    });
+    if let Err(e) = written {
+        tracing::warn!(project, task, "cannot keep the weekly exemption: {e}");
+    }
+}
+
+/// Is `task` the fix of an incident or of a known-red entry? Only MASON's own records say so.
+pub fn is_red_fix_of_record(d: &Daemon, project: &str, task: u64) -> bool {
+    crate::incident::is_fix_of_one(d, project, task)
+        || d.store
+            .ledger()
+            .unwrap_or_default()
+            .iter()
+            .any(|r| r.fix_task == Some(task))
+}
+
+/// A report by a step of a red-fix task: held to the rollback cooldown, `max_open` and
+/// `max_steps` as an agent's is, but not to `per_week`. It has its own limit,
+/// [`RED_FIX_REPORTS_PER_WEEK`]; past it this is `Err`, and the caller applies the ordinary check.
+pub fn check_filing_red_fix(d: &Daemon, pid: ProjectId, trust: TrustSource) -> Result<(), String> {
+    let Some(p) = d.project(pid) else {
+        return Ok(());
+    };
+    let Some(cfg) = &p.self_cfg else {
+        return Ok(());
+    };
+    let now = now_ms();
+    let reports = weekly_exempt(d, &p.id)
+        .iter()
+        .filter(|e| e.1 == Exempt::Report.word() && now.saturating_sub(e.2) <= WEEK_MS)
+        .count();
+    if reports >= RED_FIX_REPORTS_PER_WEEK {
+        return Err(format!(
+            "{reports} reports of red fixes passed the weekly limit this week, and that is their own limit"
+        ));
+    }
+    let mut u = usage(d, pid, cfg, now);
+    u.status.week = 0;
+    check_as(&u.status, u.yours, cfg, trust)
+}
+
 /// The week's filings as `(counted, not_counted)`. A task counts unless the owner filed it,
-/// or it was cancelled before any agent step started (it spent nothing).
-pub fn count<'a>(tasks: impl Iterator<Item = &'a Task>, now: u64) -> (u32, u32) {
+/// or it was cancelled before any agent step started (it spent nothing). `exempt` tasks
+/// (red fixes' reports and strong sessions) are in neither.
+pub fn count<'a>(tasks: impl Iterator<Item = &'a Task>, now: u64, exempt: &[u64]) -> (u32, u32) {
     let (mut counted, mut yours) = (0, 0);
-    for t in tasks.filter(|t| now.saturating_sub(t.enqueued_at.0) <= WEEK_MS) {
+    for t in tasks
+        .filter(|t| now.saturating_sub(t.enqueued_at.0) <= WEEK_MS && !exempt.contains(&t.id.0))
+    {
         let unstarted = t.state == State::Canceled && t.attempts.is_empty();
         if is_owner_filed(t) || unstarted {
             yours += 1;
@@ -1240,7 +1329,11 @@ pub fn usage(d: &Daemon, pid: ProjectId, cfg: &SelfCfg, now: u64) -> Usage {
                 .filter(|t| t.trust == TrustSource::Owner),
         )
         .0;
-        (week, yours) = count(w.tasks.values().filter(|t| t.project == pid), now);
+        let exempt: Vec<u64> = d
+            .project(pid)
+            .map(|p| weekly_exempt(d, &p.id).iter().map(|e| e.0).collect())
+            .unwrap_or_default();
+        (week, yours) = count(w.tasks.values().filter(|t| t.project == pid), now, &exempt);
         let period = cfg.period_h * 3600 * 1000;
         (steps, yours_steps) = count_steps(
             w.step_runs
@@ -1638,7 +1731,7 @@ mod tests {
                 now - WEEK_MS - 1,
             ),
         ];
-        assert_eq!(count(ts.iter(), now), (3, 3));
+        assert_eq!(count(ts.iter(), now, &[]), (3, 3));
     }
 
     #[test]
@@ -1671,7 +1764,7 @@ mod tests {
             .map(|_| task(TrustSource::OwnerAgent, State::Queued, false, now))
             .collect();
         ts.extend((0..5).map(|_| task(TrustSource::Owner, State::Queued, false, now)));
-        let (week, yours) = count(ts.iter(), now);
+        let (week, yours) = count(ts.iter(), now, &[]);
         assert_eq!((week, yours), (10, 5));
         let s = st(0, week, 0, None);
         let e = check_as(&s, yours, &c, TrustSource::OwnerAgent).unwrap_err();
