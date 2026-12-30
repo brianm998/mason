@@ -1201,6 +1201,28 @@ struct RepoState {
     /// Read in full at least once.
     read: bool,
     error: Option<String>,
+    /// When the lists were last asked for, and since when they have been empty (ms).
+    asked_ms: u64,
+    empty_since: Option<u64>,
+}
+
+/// A repository with no unfinished run for this long is quiet, and is then asked only every
+/// [`QUIET_EVERY_MS`]: a run that starts there is counted that much later at worst.
+const QUIET_AFTER_MS: u64 = 600_000;
+const QUIET_EVERY_MS: u64 = 300_000;
+
+impl RepoState {
+    /// Whether this look may leave the repository out. Never one where MASON starts runs of its
+    /// own: the reconcile reads their jobs.
+    fn may_skip(&self, own: &[String], now_ms: u64) -> bool {
+        own.is_empty()
+            && self.read
+            && self.error.is_none()
+            && self
+                .empty_since
+                .is_some_and(|t| now_ms.saturating_sub(t) >= QUIET_AFTER_MS)
+            && now_ms.saturating_sub(self.asked_ms) < QUIET_EVERY_MS
+    }
 }
 
 /// What the account's other workflows have on GitHub's runners, running or queued, in every
@@ -1265,6 +1287,10 @@ impl AccountJobs {
             .retain(|k, _| sources.iter().any(|(r, _)| &r.repo == k));
         for (r, gh) in sources {
             let st = self.repos.entry(r.repo.clone()).or_default();
+            if st.may_skip(&r.own, now_ms) {
+                continue;
+            }
+            st.asked_ms = now_ms;
             match Self::poll_repo(st, gh, &r.own, now_ms) {
                 Ok(()) => {
                     st.read = true;
@@ -1331,6 +1357,11 @@ impl AccountJobs {
                 changed = true;
             }
         }
+        st.empty_since = st
+            .lists
+            .iter()
+            .all(Vec::is_empty)
+            .then(|| st.empty_since.unwrap_or(now_ms));
         let mut own_live: Vec<(u64, usize, String)> = vec![];
         for (list, runs) in st.lists.iter().enumerate() {
             for (id, _, path, created) in runs {
@@ -15150,6 +15181,42 @@ mod tests {
         // list requests are made, with no job lookups.
         assert_eq!(seen.poll(&sources, 2).gha(), 3);
         assert_eq!(api.log.lock().unwrap().len(), asked + 2);
+    }
+
+    #[test]
+    fn a_quiet_repository_is_asked_less_often_but_not_one_mason_runs_in() {
+        let api = fake(vec![("o/quiet", vec![]), ("o/own", vec![])]);
+        let sources = [
+            source(&api, "o/quiet", &[]),
+            source(&api, "o/own", &["mason-run.yml"]),
+        ];
+        let mut seen = AccountJobs::default();
+        let asked = |repo: &str| {
+            let log = api.log.lock().unwrap();
+            log.iter().filter(|u| u.contains(repo)).count()
+        };
+        let min = 60_000;
+        for m in 0..=30 {
+            seen.poll(&sources, m * min);
+        }
+        // Two lists a look. Every minute up to 9, then at 14, 19, 24 and 29.
+        assert_eq!((asked("o/quiet"), asked("o/own")), (2 * 14, 2 * 31));
+        // A run shows up: found at the next look, and asked about every minute again.
+        api.repos.lock().unwrap().insert(
+            "o/quiet".into(),
+            vec![(
+                1,
+                "CI".into(),
+                ".github/workflows/ci.yml".into(),
+                jobs(2, "in_progress", "ubuntu-latest"),
+            )],
+        );
+        *api.etag.lock().unwrap() = "\"b\"".into();
+        assert_eq!(seen.poll(&sources, 33 * min).gha(), 0);
+        assert_eq!(seen.poll(&sources, 34 * min).gha(), 2);
+        let before = asked("o/quiet");
+        seen.poll(&sources, 35 * min);
+        assert_eq!(asked("o/quiet"), before + 2);
     }
 
     #[test]
