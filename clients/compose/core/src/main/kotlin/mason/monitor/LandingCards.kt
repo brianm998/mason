@@ -167,6 +167,14 @@ object LandingCards {
     fun item(c: ProjectLanding, task: Long): TaskLanding =
         c.items.firstOrNull { it.task == task } ?: TaskLanding(task = task, key = "#$task", project = c.project)
 
+    /** The members of a batch, in the batch's order: its member list when it has one, else the items in it. */
+    fun members(c: ProjectLanding, b: BatchLine): List<TaskLanding> =
+        if (b.members.isNotEmpty()) {
+            b.members.map { m -> item(c, m.task).let { if (m.standing.isNotEmpty()) it.copy(standing = m.standing) else it } }
+        } else {
+            c.items.filter { it.batch == b.id }
+        }
+
     /** Queued tasks in no planned group, in queue order: the queue page's "Queued" list. */
     fun unplanned(c: ProjectLanding): List<TaskLanding> {
         val planned = c.planned.flatMap { it.tasks }.toSet()
