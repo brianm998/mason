@@ -2226,7 +2226,9 @@ impl Daemon {
 
     /// The accounts that hold: name -> why (any hold kind).
     /// Each with its reset and whether it is a spent amount (`credits` or `budget`).
-    fn proxy_holds(&self) -> std::collections::HashMap<String, (String, Option<u64>, bool)> {
+    pub(crate) fn proxy_holds(
+        &self,
+    ) -> std::collections::HashMap<String, (String, Option<u64>, bool)> {
         let now = now_ms();
         self.store
             .account_holds()
