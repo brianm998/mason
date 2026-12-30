@@ -397,6 +397,9 @@ fn structural_skip(a: &Account, req: &Request) -> Option<String> {
             )
         });
     }
+    if let Some(why) = a.uncredited() {
+        return Some(why);
+    }
     if let Some(on) = &req.resume_on {
         if &a.name != on {
             return Some(format!("the session being resumed lives on {on}"));
@@ -1779,6 +1782,8 @@ mod tests {
             Billing::Free,
         ));
         v[2].priority = Some(1);
+        v[2].co_author =
+            Some(mason_adapter_api::credit::Credit::parse("Qwen <noreply@qwen.ai>").unwrap());
         r.routing = Routing::PreferredAlways;
         let c = select(&v, &free(&["c", "x", "g"]), &r);
         assert_eq!(c.account(), Some("c"));

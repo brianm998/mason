@@ -33,6 +33,9 @@
 //! adapter = "claude"
 //! billing = "free"
 //! model = "qwen3-coder"       # optional; used unless a step sets a model
+//! co_author = "Qwen4-35B-A3B <noreply@qwen.ai>"   # the model its commits are credited to;
+//!                             # required for a local model account and for the opencode,
+//!                             # copilot and agy adapters (task 4741)
 //! endpoint = "http://127.0.0.1:8080"   # optional; the adapter is pointed at it
 //! env_file = "local.env"      # optional; must exist; secrets stay in that file
 //! priority = 5                # optional; lower first (the proxy)
@@ -47,6 +50,7 @@
 //! ```
 
 use crate::config::Provider;
+use mason_adapter_api::credit::Credit;
 use std::path::{Path, PathBuf};
 
 pub const DEFAULT_WARN_AT: f64 = 0.8;
@@ -224,6 +228,8 @@ pub struct Account {
     pub purchased: bool,
     /// Passed as `SessionSpec.model` unless a step sets one.
     pub model: Option<String>,
+    /// `co_author`: the model this account's commits are credited to (task 4741).
+    pub co_author: Option<Credit>,
     /// A URL the adapter is pointed at (a local model server).
     pub endpoint: Option<String>,
     /// `server`: the account is a local model behind `endpoint` (task 1635).
@@ -261,6 +267,22 @@ impl Account {
         )
     }
 
+    /// Why MASON gives this account no session (task 4741): its model's commits need a
+    /// line only the owner can name, and the file names none. The text says what to add.
+    pub fn uncredited(&self) -> Option<String> {
+        let local = self.server.is_some() || self.endpoint.is_some() || self.node.is_some();
+        let desc = crate::adapter_registry::desc(self.adapter);
+        let needs = local || desc.credit == crate::adapter_registry::CreditSource::Account;
+        (needs && self.co_author.is_none()).then(|| {
+            format!(
+                "account {0:?} names no model for its commits, so it takes no session: add \
+                 `co_author = \"Model name <noreply@vendor>\"` under [provider.{0}] in \
+                 providers.toml",
+                self.name
+            )
+        })
+    }
+
     /// An account with no optional setting; the description comes from the registry.
     pub fn plain(name: &str, adapter: Provider, billing: Billing) -> Account {
         let d = crate::adapter_registry::desc(adapter);
@@ -278,6 +300,7 @@ impl Account {
             cycle_day: None,
             purchased: false,
             model: None,
+            co_author: None,
             endpoint: None,
             server: None,
             node: None,
@@ -410,6 +433,7 @@ pub fn parse_providers(text: &str) -> Result<Vec<Account>, String> {
                         | "cycle_day"
                         | "purchased"
                         | "model"
+                        | "co_author"
                         | "endpoint"
                         | "server"
                         | "node"
@@ -423,7 +447,7 @@ pub fn parse_providers(text: &str) -> Result<Vec<Account>, String> {
                     return Err(err(
                         name,
                         format!(
-                        "unknown key `{k}` (keys: label, adapter, billing, sessions, warn_at, critical_at, monthly_budget_usd, overage, monthly_credit_usd, cycle_day, purchased, model, endpoint, server, node, env_file, priority, tier, speed_tps, context, where; credentials never go in this file)"
+                        "unknown key `{k}` (keys: label, adapter, billing, sessions, warn_at, critical_at, monthly_budget_usd, overage, monthly_credit_usd, cycle_day, purchased, model, co_author, endpoint, server, node, env_file, priority, tier, speed_tps, context, where; credentials never go in this file)"
                     ),
                     ));
                 }
@@ -583,6 +607,9 @@ pub fn parse_providers(text: &str) -> Result<Vec<Account>, String> {
             if model.as_deref().is_some_and(|m| m.trim().is_empty()) {
                 return Err(err(name, "`model` must not be empty"));
             }
+            let co_author = text_of("co_author")?
+                .map(|v| Credit::parse(&v).map_err(|w| err(name, format!("`co_author`: {w}"))))
+                .transpose()?;
             let endpoint = text_of("endpoint")?;
             if let Some(e) = &endpoint {
                 check_endpoint(e).map_err(|w| err(name, w))?;
@@ -743,6 +770,7 @@ pub fn parse_providers(text: &str) -> Result<Vec<Account>, String> {
                 cycle_day,
                 purchased,
                 model,
+                co_author,
                 endpoint,
                 server,
                 node,
@@ -848,6 +876,7 @@ const ADD_KEYS: &[&str] = &[
     "cycle_day",
     "purchased",
     "model",
+    "co_author",
     "endpoint",
     "server",
     "node",
@@ -1245,6 +1274,46 @@ pub fn check_llm_conflict(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_local_account_without_co_author_loads_but_is_unusable() {
+        for body in [
+            "adapter=\"claude\"\nbilling=\"free\"\nserver=\"ollama\"\nendpoint=\"http://h:1\"\nmodel=\"m\"\n",
+            "adapter=\"claude\"\nbilling=\"free\"\nendpoint=\"http://h:1\"\n",
+            "adapter=\"claude\"\nbilling=\"free\"\nnode=\"marmot\"\n",
+            "adapter=\"opencode\"\nbilling=\"free\"\n",
+            "adapter=\"copilot\"\nbilling=\"free\"\n",
+            "adapter=\"agy\"\nbilling=\"free\"\n",
+        ] {
+            let why = one(body).unwrap().uncredited().expect(body);
+            assert!(why.contains("co_author = \"Model name <noreply@vendor>\""), "{why}");
+            assert!(why.contains("[provider.a]"), "{why}");
+            let named = one(&format!("{body}co_author=\"Qwen4 <noreply@qwen.ai>\"\n")).unwrap();
+            assert_eq!(named.uncredited(), None, "{body}");
+            assert_eq!(named.co_author.unwrap().name(), "Qwen4");
+        }
+    }
+
+    #[test]
+    fn an_ordinary_claude_or_codex_account_needs_no_co_author() {
+        for body in [
+            "adapter=\"claude\"\nbilling=\"subscription\"\n",
+            "adapter=\"codex\"\nbilling=\"api\"\n",
+        ] {
+            assert_eq!(one(body).unwrap().uncredited(), None);
+        }
+    }
+
+    #[test]
+    fn a_malformed_co_author_is_an_error() {
+        for bad in ["Qwen4", "Qwen4 <>", "<a@b>", "a\\nb <a@b>", "a>b <a@b>"] {
+            let e = one(&format!(
+                "adapter=\"claude\"\nbilling=\"api\"\nco_author=\"{bad}\"\n"
+            ))
+            .unwrap_err();
+            assert!(e.contains("`co_author`"), "{bad}: {e}");
+        }
+    }
 
     fn one(body: &str) -> Result<Account, String> {
         parse_providers(&format!("[provider.a]\n{body}")).map(|v| v[0].clone())

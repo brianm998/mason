@@ -28,7 +28,6 @@
 use crate::claude::{
     clip, launch_process, sanitized_env_for, AgentCommand, Dialect, ParseState, ResultInfo,
 };
-use mason_adapter_api::contract::preamble;
 use mason_adapter_api::{
     netguard, AdapterError, AgentAdapter, AgentCaps, AgentEvent, BillingKind, Blocked, BlockedWhy,
     SessionHandle, SessionSpec, UsageModel, UsageSnapshot, Window, WindowSpec, WindowState,
@@ -82,6 +81,8 @@ pub struct CopilotAdapter {
     pub sandbox: Option<crate::sandbox::SandboxPolicy>,
     /// The allowlist proxy the sandbox points at, kept running as long as the adapter is.
     pub egress: Option<std::sync::Arc<crate::egress::Proxy>>,
+    /// How a session that may write signs its commits (task 4741).
+    pub signing: mason_adapter_api::credit::Signing,
 }
 
 impl CopilotAdapter {
@@ -98,6 +99,7 @@ impl CopilotAdapter {
             host: None,
             sandbox: None,
             egress: None,
+            signing: Default::default(),
         }
     }
 
@@ -193,7 +195,11 @@ impl CopilotAdapter {
         // The prompt is an argument of `-p`: the CLI was not seen reading it from stdin.
         args.extend([
             "-p".into(),
-            format!("{}\n\n{}", preamble(spec.step), spec.prompt),
+            format!(
+                "{}\n\n{}",
+                crate::prompt_lead(&self.signing, spec),
+                spec.prompt
+            ),
         ]);
         Ok(AgentCommand {
             program: self.bin.clone(),
@@ -573,6 +579,21 @@ mod tests {
             (WORKSPACE_MCP_VAR.into(), "true".into()),
         ]);
         a
+    }
+
+    #[test]
+    fn a_writing_session_carries_the_accounts_line_and_a_resume_too() {
+        let mut a = adapter();
+        let credit = mason_adapter_api::credit::Credit::parse("Qwen4 <noreply@qwen.ai>").unwrap();
+        let line = "`Co-Authored-By: Qwen4 <noreply@qwen.ai>`";
+        a.signing = mason_adapter_api::credit::Signing::As(credit);
+        let prompt = |sp: &SessionSpec| a.build_command(sp).unwrap().args.pop().unwrap();
+        assert!(prompt(&spec(StepKind::Develop)).contains(line));
+        // A resume is a fresh start whose prompt ends with the note.
+        let mut again = spec(StepKind::Develop);
+        again.prompt = "do it\n\nNote from MASON:\ncarry on".into();
+        assert!(prompt(&again).contains(line));
+        assert!(!prompt(&spec(StepKind::Explore)).contains("Co-Authored-By"));
     }
 
     #[test]
