@@ -721,6 +721,8 @@ public final class MonitorModel {
     public var ownerSessionError: String?
     /// The project whose "set up releases?" confirmation is showing (#1692); nil: none is.
     public var releaseSetupAsk: String?
+    /// The "set up CI?" confirmation that is showing (task 4598); nil: none is.
+    public var ciSetupAsk: CiSetupAsk?
     /// The chat's composer (s1661), the picker's choices, the ended sessions and the task whose
     /// Chat button found its step running (it needs the owner's confirm).
     public var chatComposer = ChatComposer()

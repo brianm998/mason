@@ -703,7 +703,7 @@ platform_reason = "The iPhone and iPad get the Project view in a follow-up; the 
 
 [feature.project-ci-setup]
 description = "A project card with no CI connected opens an owner chat with an agent that sets it up: it reads the workflows on the base branch and their recent runs, asks which is the gate (or proposes one when there is none), files one code task for the repository and says which [ci] lines to add to the registration"
-swift = "todo"
+swift = "done"
 compose = "todo"
 ios = "todo"
 android = "todo"
