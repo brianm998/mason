@@ -21,7 +21,7 @@ use std::collections::{HashMap, HashSet};
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
-use std::time::SystemTime;
+use std::time::{Duration, SystemTime};
 
 type Key = [u8; 20];
 
@@ -618,9 +618,16 @@ fn ancestors(graph: &HashMap<Key, Node>, from: &Key) -> HashSet<Key> {
 
 // ---- budget ----
 
-/// Git processes per minute, over all callers, above which the rate counts as too high: an idle
-/// daemon (nothing landing, no step running) stays well under it.
+/// Git processes per minute, over all callers, that an idle daemon (nothing landing, no step
+/// running) stays well under.
 pub const DEFAULT_SPAWN_BUDGET: usize = 30;
+
+/// Git processes per minute above which the owner is alerted: a busy daemon stays under it
+/// (decision 4381).
+pub const ALERT_SPAWN_BUDGET: usize = 200;
+
+/// How long after the daemon starts, with its caches empty, no rate alert is looked for.
+pub const STARTUP_GRACE: Duration = Duration::from_secs(5 * 60);
 
 /// HTTP requests per minute, over all callers, above which the rate counts as too high. Only
 /// those that cost something count: an answer "not modified" (304) uses no GitHub quota.
@@ -669,8 +676,23 @@ impl Budget {
         self.standing.as_deref()
     }
 
+    /// [`Budget::look`] by a daemon that has run for `uptime`: a look within [`STARTUP_GRACE`]
+    /// raises nothing and counts toward no episode.
+    pub fn look_after(
+        &mut self,
+        uptime: Duration,
+        rates: &[(String, usize)],
+        budget: usize,
+    ) -> Option<String> {
+        if uptime < STARTUP_GRACE {
+            return None;
+        }
+        self.look(rates, budget)
+    }
+
     /// Look at `rates` (call site and spawns in the last minute, most first). `Some(text)` on
-    /// the look that makes the excess sustained; then silent until the rate is back under.
+    /// the look that makes the excess sustained; then `None` until the rate is back under,
+    /// while [`Budget::standing`] follows the latest rates.
     pub fn look(&mut self, rates: &[(String, usize)], budget: usize) -> Option<String> {
         let total: usize = rates.iter().map(|(_, n)| n).sum();
         if total <= budget {
@@ -679,18 +701,18 @@ impl Budget {
             self.standing = None;
             return None;
         }
-        self.over += 1;
-        if self.over < SUSTAINED_LOOKS || self.raised {
+        self.over = self.over.saturating_add(1);
+        if self.over < SUSTAINED_LOOKS {
             return None;
         }
-        self.raised = true;
         let top = rates.iter().max_by_key(|(_, n)| *n)?;
         let text = format!(
             "{} {total} times a minute (budget {budget}); the top {} is {} with {}",
             self.what, self.by, top.0, top.1
         );
         self.standing = Some(text.clone());
-        Some(text)
+        let first = !std::mem::replace(&mut self.raised, true);
+        first.then_some(text)
     }
 }
 
@@ -699,13 +721,14 @@ static HTTP_BUDGET: Mutex<Option<Budget>> = Mutex::new(None);
 
 /// The owner alerts for the spawn and request budgets: (key, kind, text). Called from the alert
 /// pass (`attention::alerts_now`); an alert stands as long as its episode over the budget does.
-pub fn alerts(_d: &crate::daemon::Daemon) -> Vec<(String, String, String)> {
+pub fn alerts(d: &crate::daemon::Daemon) -> Vec<(String, String, String)> {
     let mut out = vec![];
+    let uptime = d.started.elapsed();
     let git_rates = git::spawns_per_minute();
     {
         let mut g = BUDGET.lock().unwrap_or_else(|e| e.into_inner());
         let b = g.get_or_insert_with(Budget::default);
-        b.look(&git_rates, DEFAULT_SPAWN_BUDGET);
+        b.look_after(uptime, &git_rates, ALERT_SPAWN_BUDGET);
         if let Some(t) = b.standing() {
             out.push(("git-spawn-budget".into(), "notice".into(), t.to_string()));
         }
@@ -713,7 +736,7 @@ pub fn alerts(_d: &crate::daemon::Daemon) -> Vec<(String, String, String)> {
     let http_rates = mason_adapter_api::http::charged_per_minute();
     let mut g = HTTP_BUDGET.lock().unwrap_or_else(|e| e.into_inner());
     let b = g.get_or_insert_with(Budget::http);
-    b.look(&http_rates, DEFAULT_HTTP_BUDGET);
+    b.look_after(uptime, &http_rates, DEFAULT_HTTP_BUDGET);
     if let Some(t) = b.standing() {
         out.push(("http-call-budget".into(), "notice".into(), t.to_string()));
     }
@@ -769,8 +792,25 @@ mod tests {
         let text = b.look(&hot, 30).expect("sustained");
         assert!(text.contains("a.rs:1"), "{text}");
         assert!(b.look(&hot, 30).is_none());
+        assert!(b.look(&[site("c.rs:3", 70)], 30).is_none());
+        let now = b.standing().expect("still standing");
+        assert!(
+            now.contains("70 times") && now.contains("c.rs:3 with 70"),
+            "{now}"
+        );
         assert!(b.look(&[site("a.rs:1", 5)], 30).is_none());
         assert!(b.look(&hot, 30).is_none());
+
+        // Looks during start-up raise nothing and count toward no episode.
+        let mut b = Budget::default();
+        let early = STARTUP_GRACE - Duration::from_secs(1);
+        for _ in 0..10 {
+            assert!(b.look_after(early, &hot, 30).is_none());
+        }
+        assert!(b.standing().is_none());
+        assert!(b.look_after(STARTUP_GRACE, &hot, 30).is_none());
+        assert!(b.look_after(STARTUP_GRACE, &hot, 30).is_none());
+        assert!(b.look_after(STARTUP_GRACE, &hot, 30).is_some());
     }
 
     #[test]
@@ -782,6 +822,7 @@ mod tests {
             "attention::alerts_now does not call repo_state::alerts"
         );
         assert_eq!(DEFAULT_SPAWN_BUDGET, 30);
+        assert_eq!(ALERT_SPAWN_BUDGET, 200);
         assert_eq!(DEFAULT_HTTP_BUDGET, 20);
         // An episode's alert stands until the rate is back under the budget.
         let mut b = Budget::http();

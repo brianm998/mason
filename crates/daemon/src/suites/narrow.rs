@@ -12,12 +12,14 @@ pub struct Sel {
 }
 
 /// Paths the task's branch changes against its base.
+#[track_caller]
 pub(crate) fn changed_paths(repo: &Path, base_ref: &str, branch: &str) -> Option<Vec<String>> {
     definition_selection::diff_paths(repo, &[&format!("{base_ref}...{branch}")]).ok()
 }
 
 /// Paths the worktree differs in from the merge base with `base_ref`: committed,
 /// uncommitted and new files, so a `run_check` sees work not yet committed.
+#[track_caller]
 pub(crate) fn worktree_paths(wt: &Path, base_ref: &str) -> Option<Vec<String>> {
     let base = git::run(wt, &["merge-base", base_ref, "HEAD"]).ok()?;
     let mut v = definition_selection::diff_paths(wt, &[base.trim()]).ok()?;
