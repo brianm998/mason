@@ -712,9 +712,14 @@ fn save(d: &Daemon, project: &str, s: &Saved) {
 /// which this then is. Each project has its own clock: with one for all, the first project of a
 /// pass took every turn.
 fn ci_proof_due(last: &mut BTreeMap<ProjectId, u64>, pid: ProjectId, now: u64) -> bool {
+    look_due(last, pid, 300, now)
+}
+
+/// Whether `every_s` have passed since the project's last look, which this then is.
+fn look_due(last: &mut BTreeMap<ProjectId, u64>, pid: ProjectId, every_s: u64, now: u64) -> bool {
     let due = last
         .get(&pid)
-        .is_none_or(|at| now.saturating_sub(*at) >= 300_000);
+        .is_none_or(|at| now.saturating_sub(*at) >= every_s.saturating_mul(1000));
     if due {
         last.insert(pid, now);
     }
@@ -730,11 +735,16 @@ fn base_sha(repo: &std::path::Path, base: &str) -> Result<String, mason_landing:
     }
 }
 
+/// Seconds between two turns of the loop at most. A turn asks the CI host only about the projects
+/// whose `[ci] poll_s` has passed.
+const TICK_S: u64 = 20;
+
 /// Start the watch. One loop looks at every project; a project whose definition has no
 /// `[watch.ci]` costs nothing (no call to the CI host).
 pub fn spawn(d: &Arc<Daemon>) {
     let memory = Arc::new(Memory::default());
     let mut proof_at = BTreeMap::new();
+    let mut looked_at = BTreeMap::new();
     crate::bg::spawn_loop(d, "ci-watch", move |weak| {
         let Some(d) = weak.upgrade() else {
             return false;
@@ -746,7 +756,7 @@ pub fn spawn(d: &Arc<Daemon>) {
             crate::bg::sleep(Duration::from_secs(w.min(60)));
             return true;
         }
-        let mut every = 20;
+        let mut tick = TICK_S;
         for (pid, p) in &d.projects() {
             // A post-land hold on tests that only warn now is not waited for.
             crate::landing::lift_warned_hold(&d, *pid);
@@ -793,7 +803,14 @@ pub fn spawn(d: &Arc<Daemon>) {
             }
             let gh = match watched(p, "[watch.ci]", &memory) {
                 Ok((gh, poll_s)) => {
-                    every = every.min(poll_s.max(1));
+                    let poll_s = poll_s.max(1);
+                    tick = tick.min(poll_s);
+                    // Each project is asked as often as its own `[ci] poll_s` says, and less
+                    // when the quota runs short: the CI history is the first to slow down.
+                    let every = github_budget::paced(poll_s, github_budget::Priority::Background);
+                    if !look_due(&mut looked_at, *pid, every, now_ms()) {
+                        continue;
+                    }
                     gh
                 }
                 Err(e) => {
@@ -820,11 +837,7 @@ pub fn spawn(d: &Arc<Daemon>) {
             }
         }
         drop(d);
-        // The CI history is the first to slow down when the quota runs short.
-        crate::bg::sleep(Duration::from_secs(github_budget::paced(
-            every,
-            github_budget::Priority::Background,
-        )));
+        crate::bg::sleep(Duration::from_secs(tick));
         true
     });
 }
@@ -2700,6 +2713,18 @@ mod tests {
         assert!(ci_proof_due(&mut last, b, 1_000_000));
         assert!(!ci_proof_due(&mut last, a, 1_299_999));
         assert!(ci_proof_due(&mut last, a, 1_300_000));
+    }
+
+    #[test]
+    fn a_project_is_asked_as_often_as_its_own_poll_s_not_every_turn_of_the_loop() {
+        let mut last = BTreeMap::new();
+        let mut looks = |pid: u64, poll_s: u64| {
+            (0..10)
+                .filter(|turn| look_due(&mut last, ProjectId(pid), poll_s, turn * TICK_S * 1000))
+                .count()
+        };
+        // 200 s of turns: at 0, 60, 120 and 180 s for one, on every turn for the other.
+        assert_eq!((looks(1, 60), looks(2, 20)), (4, 10));
     }
 
     use super::*;
