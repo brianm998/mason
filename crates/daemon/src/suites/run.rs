@@ -2415,7 +2415,8 @@ pub(super) fn run_hosted_once(
             heartbeat: d.cfg.heartbeat,
             agent: false,
         };
-        spawn_host(&o).map_err(|e| HostedErr::Other(format!("cannot start `{cmd}`: {e}")))?;
+        crate::taskcache::spawn_in_build_dir(d, project.as_ref(), cwd, &dir, || spawn_host(&o))
+            .map_err(|e| HostedErr::Other(format!("cannot start `{cmd}`: {e}")))?;
         if !key.is_empty() {
             let _ = std::fs::write(host_key_file(&dir), key);
         }
@@ -3054,10 +3055,6 @@ pub(super) fn run_on_base(
             remove_results(&wt, f);
         }
         let id = format!("{}-{tag}-{}", who.id_prefix, suite.name);
-        // The develop comparison's directory (`base-<suite>`) is never a task's: prepare it (#556).
-        if let Some(p) = who.project_cfg().filter(|_| build.is_none()) {
-            crate::taskcache::prepare_for_build(&who.d, &p, &wt, now_ms());
-        }
         let ran = run_hosted(
             &who.d,
             &who.project,
@@ -4295,13 +4292,11 @@ pub(super) fn run_build_once(
     cwd: &Path,
 ) -> Built {
     let limit = suite.timeout.unwrap_or(Duration::from_secs(1800));
-    // Object sets of older crate hashes pile up in a build directory (#476). Every directory a
-    // build runs in is prepared: a task's, a landing slot's, `wt`'s (#556).
-    if let Some(p) = who.project_cfg() {
-        crate::taskcache::prepare_for_build(&who.d, &p, cwd, now_ms());
-        if let Some((task, _)) = who.task {
-            crate::taskcache::prune_task_objects(&who.d, &p, task.0, now_ms());
-        }
+    // Object sets of older crate hashes pile up in a build directory (#476). The directory
+    // `cwd` builds in is prepared as the host starts ([`crate::taskcache::spawn_in_build_dir`]);
+    // a task's own, which may be another, here.
+    if let (Some(p), Some((task, _))) = (who.project_cfg(), who.task) {
+        crate::taskcache::prune_task_objects(&who.d, &p, task.0, now_ms());
     }
     forget_other_builds(cwd);
     let counting = crate::buildfeed::Building::of(&suite.name);
