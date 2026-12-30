@@ -163,12 +163,15 @@ final class ProvidersPhoneFitTests: XCTestCase {
         let window = NSWindow(contentRect: view.frame, styleMask: .borderless, backing: .buffered, defer: true)
         window.isReleasedWhenClosed = false
         window.contentView = view
-        func settle() async throws {
-            view.layoutSubtreeIfNeeded()
-            try await Task.sleep(for: .milliseconds(20))
+        func waitUntil(_ what: String, _ f: () -> Bool) async throws {
+            for _ in 0..<1500 {
+                if f() { return }
+                view.layoutSubtreeIfNeeded()
+                try await Task.sleep(for: .milliseconds(20))
+            }
+            XCTFail("timed out waiting for \(what)")
         }
-        for _ in 0..<500 where asked < 2 { try await settle() }
-        XCTAssertGreaterThanOrEqual(asked, 2)
+        try await waitUntil("the page to ask") { asked >= 2 }
 
         let before = ProviderFiguresView.evaluations
         var next = Mason_V1_ProviderLiveView()
@@ -178,14 +181,17 @@ final class ProvidersPhoneFitTests: XCTestCase {
         var r = Mason_V1_CommandResult()
         r.id = "prov-live"; r.ok = true; r.json = try next.jsonString()
         m.handleProviders(r)
-        for _ in 0..<5 { try await settle() }
-        XCTAssertGreaterThan(ProviderFiguresView.evaluations["qwen", default: 0], before["qwen", default: 0])
+        try await waitUntil("the local card to redraw") {
+            ProviderFiguresView.evaluations["qwen", default: 0] > before["qwen", default: 0]
+        }
         XCTAssertEqual(ProviderFiguresView.evaluations["claude"], before["claude"])
 
         view.rootView = AnyView(Color.clear)
-        for _ in 0..<5 { try await settle() }
+        // The page's following has ended, so nothing is left that could ask.
+        try await waitUntil("a page that has gone to stop asking") { m.providerLiveFollowers == 0 }
         let after = asked
-        for _ in 0..<10 { try await settle() }
-        XCTAssertEqual(asked, after, "a page that has gone asks no more")
+        m.visible = false
+        m.visible = true
+        XCTAssertEqual(asked, after)
     }
 }

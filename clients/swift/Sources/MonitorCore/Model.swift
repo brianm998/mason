@@ -250,7 +250,7 @@ public final class MonitorModel {
     /// How often the live view is asked for while the Providers page is on screen.
     @ObservationIgnored public var providerLiveInterval: Duration = .seconds(5)
     /// How many Providers pages are following the live view now.
-    @ObservationIgnored private var providerLiveFollowers = 0
+    @ObservationIgnored public private(set) var providerLiveFollowers = 0
     /// The Provider settings dialog (task #3314): open or not, the account tab, each account's
     /// mapping view (`GET /providers/<name>/models`) and the note of the last model choice.
     public var providerSettingsOpen = false

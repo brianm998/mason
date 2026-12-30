@@ -503,16 +503,27 @@ final class ProvidersTests: XCTestCase {
         m.providerLiveInterval = .milliseconds(1)
         m.visible = false
         let following = Task { await m.followProviderLive() }
-        for _ in 0..<20 { try? await Task.sleep(for: .milliseconds(2)) }
+        // Once it follows, its first turn has run: it counts itself and looks in one step.
+        await waitUntil("the follower") { m.providerLiveFollowers == 1 }
         XCTAssertEqual(asked, 0, "a hidden window asks for nothing")
         m.visible = true
         XCTAssertEqual(asked, 1, "becoming visible asks at once")
-        while asked < 3 { try? await Task.sleep(for: .milliseconds(1)) }
+        await waitUntil("asking again") { asked >= 3 }
         following.cancel()
         await following.value
         let after = asked
         m.visible = false
         m.visible = true
         XCTAssertEqual(asked, after)
+        XCTAssertEqual(m.providerLiveFollowers, 0)
+    }
+
+    @MainActor
+    private func waitUntil(_ what: String, _ f: () -> Bool) async {
+        for _ in 0..<3000 {
+            if f() { return }
+            try? await Task.sleep(for: .milliseconds(10))
+        }
+        XCTFail("timed out waiting for \(what)")
     }
 }
