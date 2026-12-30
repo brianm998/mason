@@ -15,10 +15,12 @@ if grep -Eq 'NeedsYouQuestions\(|"Active models"|GitHubSection\(' <<<"$home" ||
     exit 1
 fi
 for feature in home-needs-you-button home-landing-preview; do
+    # #4287: Home's Landing preview is Swift-first; until Compose follows it may be a recorded "todo".
     awk -v table="[feature.$feature]" '
         $0 == table { in_feature=1; next }
         /^\[/ { in_feature=0 }
         in_feature && /^compose = "done"$/ { done=1 }
+        in_feature && table == "[feature.home-landing-preview]" && /^platform_reason = "./ { done=1 }
         END { exit !done }
     ' clients/features.toml
 done

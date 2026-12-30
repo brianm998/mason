@@ -24,6 +24,7 @@
 //! appended to `<config>/remote-changes.log`.
 
 use crate::daemon::{now_ms, Daemon};
+use mason_landing::git;
 use serde_json::{json, Value};
 use std::collections::BTreeMap;
 use std::sync::Mutex;
@@ -910,9 +911,12 @@ fn workflow_edit_unapproved(d: &Daemon, project: &str, task: u64) -> bool {
     if submitted && crate::submit::workflows_from_branch(d, task) {
         return false;
     }
-    let touches = workflow_touch_cached(&wt, &base, || {
-        crate::suites::worktree_paths(&wt, &base).is_some_and(|v| touches_workflows(&v))
-    });
+    let now = Instant::now();
+    let touches = workflow_touch_in(&WORKFLOW_TOUCH, &p.path, &wt, &base, now, || {
+        workflow_paths_touched(&wt, &base)
+    })
+    // Git could not say: asked again after `WORKFLOW_TOUCH_TTL`.
+    .unwrap_or(false);
     if !touches || submitted {
         return touches;
     }
@@ -921,104 +925,212 @@ fn workflow_edit_unapproved(d: &Daemon, project: &str, task: u64) -> bool {
         return true;
     };
     crate::submit::is_reviewed_by(&by)
-        || workflow_touch_in(&WORKFLOW_CONTENT, &wt, &base, || {
+        || workflow_touch_in(&WORKFLOW_CONTENT, &p.path, &wt, &base, now, || {
             crate::remote::workflow_content(&wt, &base).ok()
         })
-        .is_none_or(|now| now != approved)
+        .is_none_or(|content| content != approved)
 }
 
-/// How long a worktree's "touches the workflows" answer is reused when nothing in the worktree
-/// changed: the one input the stamp cannot see is the base moving.
+/// Does the worktree differ under `.github/workflows` from the merge base with `base`, its
+/// uncommitted and new files included? `None` when any of the git reads failed, unlike
+/// [`crate::suites::worktree_paths`], which takes a failed listing of new files for none.
+fn workflow_paths_touched(wt: &std::path::Path, base: &str) -> Option<bool> {
+    let from = git::run(wt, &["merge-base", base, "HEAD"]).ok()?;
+    if touches_workflows(&crate::definition_selection::diff_paths(wt, &[from.trim()]).ok()?) {
+        return Some(true);
+    }
+    let new = git::run(wt, &["ls-files", "--others", "--exclude-standard"]).ok()?;
+    Some(
+        new.lines()
+            .any(|l| touches_workflows(std::slice::from_ref(&l.to_string()))),
+    )
+}
+
+/// How long a worktree's workflow answer is reused when it cannot be kept for longer: the
+/// commits it was computed at cannot be read without git, or a git read failed.
 const WORKFLOW_TOUCH_TTL: std::time::Duration = std::time::Duration::from_secs(30);
 
-type WorkflowStamp = Vec<(String, u64, u64)>;
-type WorkflowCache<T = bool> =
-    Mutex<BTreeMap<(std::path::PathBuf, String), (WorkflowStamp, T, Instant)>>;
+/// Worktree and base pairs kept per cache; the one asked for longest ago makes room.
+const WORKFLOW_SLOTS: usize = 512;
 
-static WORKFLOW_TOUCH: WorkflowCache = Mutex::new(BTreeMap::new());
+type WorkflowStamp = Vec<(String, u64, u64, u64)>;
+
+struct WorkflowEntry<T> {
+    stamp: WorkflowStamp,
+    /// The (base, `HEAD`) commits, when they could be read.
+    commits: Option<(String, String)>,
+    /// `None`: the computation failed.
+    value: Option<T>,
+    at: Instant,
+}
+
+/// One worktree and base. Its lock is held while the answer is computed.
+type WorkflowSlot<T> = std::sync::Arc<Mutex<Option<WorkflowEntry<T>>>>;
+
+/// Each slot with when it was last asked for, on a counter of the asks.
+type WorkflowSlots<T> = (
+    u64,
+    BTreeMap<(std::path::PathBuf, String), (u64, WorkflowSlot<T>)>,
+);
+
+struct WorkflowCache<T = bool>(Mutex<WorkflowSlots<T>>);
+
+impl<T> WorkflowCache<T> {
+    const fn new() -> Self {
+        WorkflowCache(Mutex::new((0, BTreeMap::new())))
+    }
+
+    fn slot(&self, wt: &std::path::Path, base: &str) -> WorkflowSlot<T> {
+        let key = (wt.to_path_buf(), base.to_string());
+        let mut g = self.0.lock().unwrap_or_else(|e| e.into_inner());
+        let (asks, slots) = &mut *g;
+        *asks += 1;
+        if slots.len() >= WORKFLOW_SLOTS && !slots.contains_key(&key) {
+            let oldest = slots
+                .iter()
+                .min_by_key(|(_, v)| v.0)
+                .map(|(k, _)| k.clone());
+            if let Some(k) = oldest {
+                slots.remove(&k);
+            }
+        }
+        let used = slots.entry(key).or_default();
+        used.0 = *asks;
+        used.1.clone()
+    }
+}
+
+static WORKFLOW_TOUCH: WorkflowCache = WorkflowCache::new();
 /// The workflow content of a worktree with an approval to check it against. A stale answer here
 /// only places the run: the snapshot checks the content it keeps.
-static WORKFLOW_CONTENT: WorkflowCache<Option<String>> = Mutex::new(BTreeMap::new());
+static WORKFLOW_CONTENT: WorkflowCache<String> = WorkflowCache::new();
 
-fn stat_stamp(path: &std::path::Path) -> Option<(u64, u64)> {
-    let m = std::fs::metadata(path).ok()?;
-    let t = m
+/// Size, modified time and (on unix) change time: an edit that puts the old modified time back
+/// still moves the change time.
+fn stat_stamp(m: &std::fs::Metadata) -> (u64, u64, u64) {
+    let modified = m
         .modified()
-        .ok()?
-        .duration_since(std::time::UNIX_EPOCH)
-        .ok()?
-        .as_nanos() as u64;
-    Some((m.len(), t))
+        .ok()
+        .and_then(|t| t.duration_since(std::time::UNIX_EPOCH).ok())
+        .map_or(0, |t| t.as_nanos() as u64);
+    #[cfg(unix)]
+    let changed = {
+        use std::os::unix::fs::MetadataExt;
+        (m.ctime() as u64)
+            .wrapping_mul(1_000_000_000)
+            .wrapping_add(m.ctime_nsec() as u64)
+    };
+    #[cfg(not(unix))]
+    let changed = 0;
+    (m.len(), modified, changed)
 }
 
-/// What a worktree's workflow answer depends on, read without running git: every file under
-/// `.github/workflows` (size and mtime) and the worktree's own `HEAD` and `index` (a commit or
-/// a staging moves them). Empty when the answer cannot be keyed.
-fn workflow_stamp(wt: &std::path::Path) -> WorkflowStamp {
-    let mut out = vec![];
-    let mut add = |name: String, path: &std::path::Path| {
-        let (len, t) = stat_stamp(path).unwrap_or((0, 0));
-        out.push((name, len, t));
-    };
-    if let Ok(rd) = std::fs::read_dir(wt.join(".github/workflows")) {
-        let mut names: Vec<_> = rd.flatten().map(|e| e.path()).collect();
-        names.sort();
-        for p in names {
-            add(p.display().to_string(), &p);
-        }
-    }
-    let gitdir = match std::fs::read_to_string(wt.join(".git")) {
-        Ok(t) => t
-            .trim()
-            .strip_prefix("gitdir:")
-            .map(|g| std::path::PathBuf::from(g.trim())),
+/// The git directory of the worktree `wt`, whose `.git` is a file naming it.
+fn worktree_gitdir(wt: &std::path::Path) -> Option<std::path::PathBuf> {
+    match std::fs::read_to_string(wt.join(".git")) {
+        Ok(t) => t.trim().strip_prefix("gitdir:").map(|g| wt.join(g.trim())),
         Err(_) => Some(wt.join(".git")),
-    };
-    match gitdir {
-        Some(g) => {
-            add("HEAD".into(), &g.join("HEAD"));
-            add("index".into(), &g.join("index"));
-            out
-        }
-        None => vec![],
     }
 }
 
-/// `compute`, unless this worktree's stamp is the one the last answer was computed under, less
-/// than [`WORKFLOW_TOUCH_TTL`] ago. The placement of every waiting check asks this each tick;
-/// the answer is four git runs.
-fn workflow_touch_cached(wt: &std::path::Path, base: &str, compute: impl FnOnce() -> bool) -> bool {
-    workflow_touch_in(&WORKFLOW_TOUCH, wt, base, compute)
+fn stamp_file(out: &mut WorkflowStamp, path: &std::path::Path) {
+    let (len, modified, changed) =
+        std::fs::symlink_metadata(path).map_or((0, 0, 0), |m| stat_stamp(&m));
+    out.push((path.display().to_string(), len, modified, changed));
 }
 
-fn workflow_touch_in<T: Clone>(
-    cache: &WorkflowCache<T>,
+fn stamp_tree(out: &mut WorkflowStamp, dir: &std::path::Path) {
+    let Ok(rd) = std::fs::read_dir(dir) else {
+        return;
+    };
+    let mut entries: Vec<_> = rd.flatten().collect();
+    entries.sort_by_key(|e| e.file_name());
+    for e in entries {
+        if e.file_type().is_ok_and(|t| t.is_dir()) {
+            stamp_tree(out, &e.path());
+        } else {
+            stamp_file(out, &e.path());
+        }
+    }
+}
+
+/// What a worktree's workflow answer depends on besides the commits, read without running git:
+/// every file under `.github/workflows`, the ignore files that can hide a new one, and the
+/// worktree's own `HEAD` and `index`. Empty when the answer cannot be keyed.
+fn workflow_stamp(repo: &std::path::Path, wt: &std::path::Path) -> WorkflowStamp {
+    let Some(gitdir) = worktree_gitdir(wt) else {
+        return vec![];
+    };
+    let mut out = vec![];
+    stamp_tree(&mut out, &wt.join(".github/workflows"));
+    for f in [
+        wt.join(".gitignore"),
+        wt.join(".github/.gitignore"),
+        repo.join(".git/info/exclude"),
+        gitdir.join("HEAD"),
+        gitdir.join("index"),
+    ] {
+        stamp_file(&mut out, &f);
+    }
+    out
+}
+
+/// The commits `base` and the worktree's `HEAD` name, read from the ref files of `repo`: a
+/// branch moves without its worktree's `HEAD` file changing. `None` when git would be needed.
+fn workflow_commits(
+    repo: &std::path::Path,
     wt: &std::path::Path,
     base: &str,
-    compute: impl FnOnce() -> T,
-) -> T {
-    let stamp = workflow_stamp(wt);
+) -> Option<(String, String)> {
+    let head = std::fs::read_to_string(worktree_gitdir(wt)?.join("HEAD")).ok()?;
+    let head = head.trim();
+    let head = match head.strip_prefix("ref:") {
+        Some(name) => crate::file_hold::read_ref(repo, name.trim())?,
+        None if head.len() >= 40 && head.bytes().all(|b| b.is_ascii_hexdigit()) => head.to_string(),
+        None => return None,
+    };
+    Some((crate::file_hold::read_ref(repo, base)?, head))
+}
+
+/// `compute`, unless this worktree's stamp and commits are the ones the last answer was
+/// computed under: the placement of every waiting check asks this each tick. A failed
+/// computation, or one whose commits cannot be read, is reused for [`WORKFLOW_TOUCH_TTL`] only.
+/// Callers that miss together wait for the one computing and take its answer.
+fn workflow_touch_in<T: Clone>(
+    cache: &WorkflowCache<T>,
+    repo: &std::path::Path,
+    wt: &std::path::Path,
+    base: &str,
+    now: Instant,
+    compute: impl FnOnce() -> Option<T>,
+) -> Option<T> {
+    let slot = cache.slot(wt, base);
+    // A computation that panicked left the entry before it, which is checked like any other.
+    let mut entry = slot.lock().unwrap_or_else(|e| e.into_inner());
+    // Read before computing: a change in between leaves a key older than the answer.
+    let stamp = workflow_stamp(repo, wt);
     if stamp.is_empty() {
+        drop(entry);
         return compute();
     }
-    let key = (wt.to_path_buf(), base.to_string());
-    if let Some((at, got, when)) = cache
-        .lock()
-        .unwrap_or_else(|e| e.into_inner())
-        .get(&key)
-        .cloned()
-    {
-        if at == stamp && when.elapsed() < WORKFLOW_TOUCH_TTL {
-            return got;
+    let commits = workflow_commits(repo, wt, base);
+    if let Some(e) = entry.as_ref() {
+        let lasting = e.commits.is_some() && e.value.is_some();
+        if e.stamp == stamp
+            && e.commits == commits
+            && (lasting || now.saturating_duration_since(e.at) < WORKFLOW_TOUCH_TTL)
+        {
+            return e.value.clone();
         }
     }
-    let got = compute();
-    let mut m = cache.lock().unwrap_or_else(|e| e.into_inner());
-    if m.len() > 512 {
-        m.retain(|_, v| v.2.elapsed() < WORKFLOW_TOUCH_TTL);
-    }
-    m.insert(key, (stamp, got.clone(), Instant::now()));
-    got
+    let value = compute();
+    *entry = Some(WorkflowEntry {
+        stamp,
+        commits,
+        value: value.clone(),
+        at: now,
+    });
+    value
 }
 
 /// Does any of `paths` lie under `.github/workflows/`? Pure.
@@ -4639,31 +4751,53 @@ mod workflow_edit_tests {
 mod workflow_touch_cache_tests {
     use super::*;
     use std::cell::Cell;
+    use std::path::Path;
+    use std::time::Duration;
+
+    const ONE: &str = "1111111111111111111111111111111111111111\n";
+    const TWO: &str = "2222222222222222222222222222222222222222\n";
+
+    fn put(d: &Path, file: &str, text: &str) {
+        let f = d.join(file);
+        std::fs::create_dir_all(f.parent().unwrap()).unwrap();
+        std::fs::write(f, text).unwrap();
+    }
 
     fn repo() -> tempfile::TempDir {
         let d = tempfile::tempdir().unwrap();
-        std::fs::create_dir_all(d.path().join(".git")).unwrap();
-        std::fs::write(d.path().join(".git/HEAD"), "ref: refs/heads/a\n").unwrap();
-        std::fs::create_dir_all(d.path().join(".github/workflows")).unwrap();
-        std::fs::write(d.path().join(".github/workflows/ci.yml"), "on: push\n").unwrap();
+        put(d.path(), ".git/HEAD", "ref: refs/heads/a\n");
+        put(d.path(), ".git/refs/heads/a", ONE);
+        put(d.path(), ".git/refs/remotes/origin/develop", ONE);
+        put(d.path(), ".git/refs/remotes/origin/main", ONE);
+        put(d.path(), ".github/workflows/ci.yml", "on: push\n");
         d
+    }
+
+    fn ask_at(
+        cache: &WorkflowCache,
+        d: &Path,
+        base: &str,
+        now: Instant,
+        compute: impl FnOnce() -> Option<bool>,
+    ) -> Option<bool> {
+        workflow_touch_in(cache, d, d, base, now, compute)
     }
 
     #[test]
     fn an_unchanged_worktree_is_asked_of_git_once() {
         let d = repo();
-        let cache: WorkflowCache = Mutex::new(BTreeMap::new());
+        let cache: WorkflowCache = WorkflowCache::new();
         let runs = Cell::new(0);
-        for _ in 0..5 {
-            assert!(workflow_touch_in(
-                &cache,
-                d.path(),
-                "origin/develop",
-                || {
+        let start = Instant::now();
+        for hour in 0..5 {
+            let later = start + Duration::from_secs(hour * 3600);
+            assert_eq!(
+                ask_at(&cache, d.path(), "origin/develop", later, || {
                     runs.set(runs.get() + 1);
-                    true
-                }
-            ));
+                    Some(true)
+                }),
+                Some(true)
+            );
         }
         assert_eq!(runs.get(), 1, "the repeat calls reuse the answer");
     }
@@ -4671,33 +4805,162 @@ mod workflow_touch_cache_tests {
     #[test]
     fn a_changed_workflow_file_or_head_or_base_asks_again() {
         let d = repo();
-        let cache: WorkflowCache = Mutex::new(BTreeMap::new());
+        let cache: WorkflowCache = WorkflowCache::new();
         let runs = Cell::new(0);
         let ask = |base: &str, want: bool| {
-            workflow_touch_in(&cache, d.path(), base, || {
+            ask_at(&cache, d.path(), base, Instant::now(), || {
                 runs.set(runs.get() + 1);
-                want
-            })
+                Some(want)
+            }) == Some(true)
         };
         assert!(!ask("origin/develop", false));
         assert!(!ask("origin/develop", true), "unchanged: the first answer");
         assert_eq!(runs.get(), 1);
-        std::fs::write(
-            d.path().join(".github/workflows/ci.yml"),
+        put(
+            d.path(),
+            ".github/workflows/ci.yml",
             "on: [push, pull_request]\n",
-        )
-        .unwrap();
+        );
         assert!(ask("origin/develop", true), "an edited workflow is seen");
         assert_eq!(runs.get(), 2);
-        std::fs::write(d.path().join(".git/HEAD"), "ref: refs/heads/other-branch\n").unwrap();
+        put(d.path(), ".git/refs/heads/other-branch", ONE);
+        put(d.path(), ".git/HEAD", "ref: refs/heads/other-branch\n");
         assert!(ask("origin/develop", true));
         assert_eq!(runs.get(), 3, "a moved HEAD is seen");
-        std::fs::write(d.path().join(".github/workflows/new.yml"), "on: push\n").unwrap();
+        put(d.path(), ".github/workflows/new.yml", "on: push\n");
         assert!(ask("origin/develop", true));
         assert_eq!(runs.get(), 4, "a new workflow file is seen");
         ask("origin/main", true);
         let after = runs.get();
         ask("origin/main", true);
         assert_eq!(runs.get(), after, "a different base is its own entry");
+
+        let again = |why: &str| {
+            let before = runs.get();
+            ask("origin/develop", true);
+            ask("origin/develop", true);
+            assert_eq!(runs.get(), before + 1, "{why}");
+        };
+        std::fs::remove_file(d.path().join(".github/workflows/new.yml")).unwrap();
+        again("a removed workflow file is seen");
+        put(d.path(), ".git/refs/remotes/origin/develop", TWO);
+        again("a moved base commit is seen");
+        put(d.path(), ".git/refs/heads/other-branch", TWO);
+        again("a branch that moved under an unchanged HEAD file is seen");
+        put(d.path(), ".github/workflows/sub/x.yml", "a\n");
+        again("a nested file is seen");
+        put(d.path(), ".github/workflows/sub/x.yml", "ab\n");
+        again("an edited nested file is seen");
+        put(d.path(), ".gitignore", "target\n");
+        again("an edited ignore file is seen");
+    }
+
+    #[test]
+    fn a_failed_read_is_not_kept() {
+        let d = repo();
+        let cache: WorkflowCache = WorkflowCache::new();
+        let runs = Cell::new(0);
+        let start = Instant::now();
+        let ask = |base: &str, secs: u64, got: Option<bool>| {
+            ask_at(
+                &cache,
+                d.path(),
+                base,
+                start + Duration::from_secs(secs),
+                || {
+                    runs.set(runs.get() + 1);
+                    got
+                },
+            )
+        };
+        assert_eq!(ask("origin/develop", 0, None), None);
+        assert_eq!(ask("origin/develop", 29, Some(true)), None);
+        assert_eq!(runs.get(), 1, "a failure is not asked again at once");
+        assert_eq!(ask("origin/develop", 31, Some(true)), Some(true));
+        assert_eq!(ask("origin/develop", 3600, Some(false)), Some(true));
+        assert_eq!(runs.get(), 2, "the answer that followed it is kept");
+        // A base whose commit cannot be read without git: the answer lasts the short time.
+        assert_eq!(ask("origin/gone", 0, Some(false)), Some(false));
+        assert_eq!(ask("origin/gone", 29, Some(true)), Some(false));
+        assert_eq!(ask("origin/gone", 31, Some(true)), Some(true));
+    }
+
+    #[test]
+    fn callers_that_miss_together_compute_once() {
+        const CALLERS: usize = 6;
+        let d = repo();
+        let cache: WorkflowCache = WorkflowCache::new();
+        let runs = std::sync::atomic::AtomicUsize::new(0);
+        let inside = std::sync::Barrier::new(2);
+        let release = std::sync::Barrier::new(2);
+        let ask = || {
+            ask_at(&cache, d.path(), "origin/develop", Instant::now(), || {
+                if runs.fetch_add(1, std::sync::atomic::Ordering::SeqCst) == 0 {
+                    inside.wait();
+                    release.wait();
+                }
+                Some(true)
+            })
+        };
+        std::thread::scope(|s| {
+            let threads: Vec<_> = (0..CALLERS).map(|_| s.spawn(ask)).collect();
+            inside.wait();
+            // The map holds one reference to the slot and each caller one.
+            let slot = cache.slot(d.path(), "origin/develop");
+            while std::sync::Arc::strong_count(&slot) < CALLERS + 2 {
+                std::thread::yield_now();
+            }
+            // Other worktrees are not blocked meanwhile.
+            assert_eq!(
+                ask_at(&cache, d.path(), "origin/main", Instant::now(), || Some(
+                    false
+                )),
+                Some(false)
+            );
+            release.wait();
+            for t in threads {
+                assert_eq!(t.join().unwrap(), Some(true));
+            }
+        });
+        assert_eq!(runs.load(std::sync::atomic::Ordering::SeqCst), 1);
+    }
+
+    #[test]
+    fn a_panicked_computation_leaves_the_next_caller_to_compute() {
+        let d = repo();
+        let cache: WorkflowCache = WorkflowCache::new();
+        let ask = |compute: fn() -> Option<bool>| {
+            ask_at(&cache, d.path(), "origin/develop", Instant::now(), compute)
+        };
+        let panicked = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+            ask(|| panic!("git fell over"))
+        }));
+        assert!(panicked.is_err());
+        assert_eq!(ask(|| Some(true)), Some(true));
+    }
+
+    #[test]
+    fn a_full_cache_drops_only_the_pair_asked_longest_ago() {
+        let cache: WorkflowCache = WorkflowCache::new();
+        let slot = |i: usize| cache.slot(Path::new("/wt"), &i.to_string());
+        let held: Vec<_> = (0..WORKFLOW_SLOTS).map(slot).collect();
+        slot(0);
+        slot(WORKFLOW_SLOTS);
+        let kept = |i: usize| std::sync::Arc::ptr_eq(&held[i], &slot(i));
+        assert!(kept(0) && kept(2), "the others stay");
+        assert!(!kept(1), "the oldest made room");
+    }
+
+    #[test]
+    fn worktree_paths_is_counted_at_its_caller() {
+        let d = tempfile::tempdir().unwrap();
+        let run = |args: &[&str]| git::run(d.path(), args).unwrap();
+        run(&["init", "-q"]);
+        run(&["commit", "-q", "--allow-empty", "-m", "a"]);
+        let line = line!() + 1;
+        let paths = crate::suites::worktree_paths(d.path(), "HEAD");
+        assert_eq!(paths, Some(vec![]));
+        let here = format!("{}:{line}", file!());
+        assert!(git::spawns_on_this_thread(&here) >= 2, "diff and ls-files");
     }
 }
