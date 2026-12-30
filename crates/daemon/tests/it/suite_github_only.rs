@@ -64,7 +64,11 @@ fn the_ios_unit_suite_runs_on_this_mac_in_every_mode() {
     assert!(!s.remote && !s.github_only);
     assert_eq!(s.runs_on, None);
     assert_eq!(s.min_tests, 1);
-    assert_eq!(s.command, "bash scripts/ios-unit.sh");
+    // A remote run of #4721 gets the base branch's definition (trust overlay), with the bare path.
+    let base_copy = path.with_file_name("run.json").exists();
+    if !(base_copy && s.command == "bash scripts/ios-unit.sh") {
+        assert_eq!(s.command, r#"bash "$PWD/scripts/ios-unit.sh""#);
+    }
     assert!(s.timeout.is_some());
     assert!(!s.uses.contains_key("test-suite"));
     let env = d.testing.environment(&s.env).expect("its environment");

@@ -233,7 +233,7 @@ remote = false
 env = "ios-tools"
 # A run alone takes minutes; this cuts a hung one on a busy Mac.
 timeout = "30m"
-command = "bash scripts/ios-unit.sh"
+command = 'bash "$PWD/scripts/ios-unit.sh"'
 parser = "xctest"
 min_tests = 1
 level = "unit"

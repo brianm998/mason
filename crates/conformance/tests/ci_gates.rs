@@ -303,10 +303,11 @@ fn a_dispatch_without_macos_needs_no_macos_runner() {
     }
 }
 
-/// A remote run of #4658 gets the base branch's mason.toml (the trust overlay), which still runs
-/// the iOS nightly by a bare path.
+/// A remote run of #4721 gets the base branch's mason.toml (the trust overlay), which still runs
+/// the iOS unit suite by a bare path.
 fn base_copy_with_the_bare_ios_path(text: &str) -> bool {
-    root().join(".mason/run.json").exists() && text.contains("bash scripts/ios-nightly.sh")
+    root().join(".mason/run.json").exists()
+        && text.contains("command = \"bash scripts/ios-unit.sh\"")
 }
 
 /// The macOS suites run on this Mac only, and nothing but a run that names them starts them.
@@ -314,9 +315,7 @@ fn base_copy_with_the_bare_ios_path(text: &str) -> bool {
 fn the_macos_suites_stay_on_this_mac_and_are_bound_to_no_step() {
     let text = std::fs::read_to_string(root().join(".mason/mason.toml")).unwrap();
     // As above: the trust overlay gives a remote run the base branch's definition.
-    if (root().join(".mason/run.json").exists() && !text.contains("[suite.monitors-macos]"))
-        || base_copy_with_the_bare_ios_path(&text)
-    {
+    if root().join(".mason/run.json").exists() && !text.contains("[suite.monitors-macos]") {
         eprintln!("mason.toml is the base branch's copy (trust overlay): not checked");
         return;
     }
@@ -517,7 +516,11 @@ fn the_client_unit_suites_are_selected_by_their_paths() {
     assert!(android.contains("testDebugUnitTest") && android.contains("parser = \"junit\""));
     let ios = text.split("[suite.ios-unit]").nth(1).unwrap();
     let ios = ios.split("\n[").next().unwrap();
-    assert!(ios.contains("bash scripts/ios-unit.sh") && ios.contains("parser = \"xctest\""));
+    assert!(
+        ios.contains(r#"bash "$PWD/scripts/ios-unit.sh""#)
+            || base_copy_with_the_bare_ios_path(&text)
+    );
+    assert!(ios.contains("parser = \"xctest\""));
     assert!(ios.contains("remote = false") && !ios.contains("runs_on"));
     let script = std::fs::read_to_string(concat!(
         env!("CARGO_MANIFEST_DIR"),
