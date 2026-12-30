@@ -14,7 +14,7 @@ use support::*;
 
 const PROVIDERS: &str = "[provider.alpha]\nadapter = \"claude\"\nbilling = \"free\"\n\
     [provider.beta]\nadapter = \"claude\"\nbilling = \"free\"\nmodel = \"sonnet\"\n\
-    [provider.gamma]\nadapter = \"opencode\"\nbilling = \"free\"\n";
+    [provider.gamma]\nadapter = \"opencode\"\nbilling = \"free\"\nco_author = \"Qwen3-Coder <noreply@qwen.ai>\"\n";
 
 fn recorder(dir: &Path, say: &str) -> Value {
     json!([

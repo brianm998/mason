@@ -15,6 +15,7 @@ use crate::claude::{
     clip, launch_process, num, sanitized_env_for, AgentCommand, Dialect, ParseState, ResultInfo,
 };
 use mason_adapter_api::contract::preamble;
+use mason_adapter_api::credit::{instruction, Credit, Signing};
 use mason_adapter_api::{
     netguard, AdapterError, AgentAdapter, AgentCaps, AgentEvent, BillingKind, Blocked, BlockedWhy,
     ModelInfo, SessionHandle, SessionSpec, TokenReport, UsageModel, UsageSnapshot, Window,
@@ -191,17 +192,6 @@ fn last_model(file: &Path) -> Option<String> {
         .map(String::from)
 }
 
-/// What a session that may write is told about its commit messages; `name` is the trailer's
-/// author, the model that runs or `Codex` when that is unknown.
-fn commit_instruction(name: &str) -> String {
-    format!(
-        "End every git commit message you write, merge commits included, with the line \
-         `Co-Authored-By: {name} <noreply@openai.com>` in the same trailer block as \
-         `Signed-off-by`. Keep the trailers already there, never add the same line twice, and \
-         do not rewrite existing commits to add it."
-    )
-}
-
 /// A session preceded by the model MASON knows it runs: `codex exec --json` never names it,
 /// so the adapter does (task 3794).
 struct Named {
@@ -357,7 +347,12 @@ pub struct CodexAdapter {
     /// The allowlist proxy the sandbox points at (s1413), kept running as long as
     /// the adapter is.
     pub egress: Option<std::sync::Arc<crate::egress::Proxy>>,
+    /// How a session that may write signs its commits (task 4741).
+    pub signing: mason_adapter_api::credit::Signing,
 }
+
+/// The email a Codex model's commits are credited with.
+pub const VENDOR_EMAIL: &str = "noreply@openai.com";
 
 /// A string as a TOML basic string, for `-c key=value`.
 fn toml_str(s: &str) -> String {
@@ -439,6 +434,7 @@ impl CodexAdapter {
             host: None,
             sandbox: None,
             egress: None,
+            signing: Default::default(),
         }
     }
 
@@ -638,11 +634,19 @@ impl CodexAdapter {
         );
         // Not part of the prompt: on a resume stdin stays the note alone.
         if !read_only {
-            let name = runs.map_or_else(|| "Codex".into(), |m| self.display_name(&m));
-            cfg(
-                "developer_instructions",
-                toml_str(&commit_instruction(&name)),
-            );
+            let credit = match &self.signing {
+                Signing::Off => None,
+                Signing::As(c) => Some(c.clone()),
+                Signing::Own => {
+                    let name = runs.map_or_else(|| "Codex".into(), |m| self.display_name(&m));
+                    Credit::new(&name, VENDOR_EMAIL)
+                        .or_else(|_| Credit::new("Codex", VENDOR_EMAIL))
+                        .ok()
+                }
+            };
+            if let Some(c) = credit {
+                cfg("developer_instructions", toml_str(&instruction(&c)));
+            }
         }
         if let Some(m) = pass {
             args.extend(["-m".into(), m]);
@@ -2235,6 +2239,26 @@ mod tests {
         let c = adapter()
             .build_command(&spec(StepKind::Explore), None)
             .unwrap();
+        assert_eq!(instruction(&c), None, "{:?}", c.args);
+    }
+
+    #[test]
+    fn an_account_credit_wins_and_a_project_may_turn_it_off() {
+        let mut a = adapter();
+        let credit = Credit::parse("Qwen4 <noreply@qwen.ai>").unwrap();
+        a.signing = Signing::As(credit);
+        for resume in [None, Some((THREAD, "carry on"))] {
+            let c = a.build_command(&spec(StepKind::Develop), resume).unwrap();
+            let said = instruction(&c).unwrap();
+            assert!(
+                said.contains("`Co-Authored-By: Qwen4 <noreply@qwen.ai>`"),
+                "{said}"
+            );
+        }
+        let c = a.build_command(&spec(StepKind::Explore), None).unwrap();
+        assert_eq!(instruction(&c), None, "{:?}", c.args);
+        a.signing = Signing::Off;
+        let c = a.build_command(&spec(StepKind::Develop), None).unwrap();
         assert_eq!(instruction(&c), None, "{:?}", c.args);
     }
 }

@@ -23,6 +23,8 @@
 //! `{"sh": "..."}` (run a shell command in the working directory, so the
 //! "agent" can really edit and commit; the prompt is in `$FAKE_PROMPT`). In a call's arguments the string
 //! `"$HEAD"` is replaced by `git rev-parse HEAD`.
+//! Commits made by `sh` are credited as the real CLI credits them (`attribution.commit`, else
+//! its own line), unless the script has `"no_credit": true`.
 //! A turn with no `result` or `exit` gets a normal successful result.
 
 use mason_platform::net::UnixStream;
@@ -248,6 +250,18 @@ fn main() {
     };
     let turn = turns.get(n).and_then(Value::as_array).unwrap_or(&empty);
 
+    // Like the real CLI, a commit is credited with `attribution.commit` of the settings, else
+    // with a line of its own. `"no_credit": true` in the script: a model that signs nothing.
+    let credit = (script["no_credit"] != json!(true)).then(|| {
+        args.iter()
+            .position(|a| a == "--settings")
+            .and_then(|i| args.get(i + 1))
+            .and_then(|p| std::fs::read_to_string(p).ok())
+            .and_then(|t| serde_json::from_str::<Value>(&t).ok())
+            .and_then(|v| v["attribution"]["commit"].as_str().map(String::from))
+            .unwrap_or_else(|| "Co-Authored-By: Claude Fake <noreply@anthropic.com>".into())
+    });
+
     let sid = resume.unwrap_or_else(|| "fake-claude-session".to_string());
     // Like the real CLI, report the model asked for (`--model`), else a stand-in.
     let reported = args
@@ -421,10 +435,12 @@ fn main() {
         } else if let Some(cmd) = a.get("sh").and_then(Value::as_str) {
             // The prompt is handed to the command, so a scripted "agent" can read what
             // it was told (its reserved numbers, say) the way a real one would.
-            let st = std::process::Command::new(shell())
-                .args(["-c", cmd])
-                .env("FAKE_PROMPT", &prompt)
-                .status();
+            let mut st = std::process::Command::new(shell());
+            st.args(["-c", cmd]).env("FAKE_PROMPT", &prompt);
+            if let Some(line) = &credit {
+                mason_adapters::standin::sign_commits(&mut st, line);
+            }
+            let st = st.status();
             if !st.map(|s| s.success()).unwrap_or(false) {
                 eprintln!("fake-claude: sh action failed: {cmd}");
             }

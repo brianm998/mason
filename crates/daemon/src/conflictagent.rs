@@ -223,6 +223,12 @@ fn attempt(
     spec.run_key = Some(key.clone());
     let mut tracker =
         live.map(|(k, kind)| crate::fixvisible::Tracker::start(&d.cfg.data_dir, &k, &kind, &key));
+    // A session MASON cannot send back gets a missing co-author line added (task 4741).
+    let signed = (!agent.commit_credit_off)
+        .then(|| d.accounts.iter().find(|a| a.name == p.account))
+        .flatten()
+        .and_then(|a| Some((a, crate::commit_credit::line_of(a, spec.model.as_deref())?)))
+        .zip(mason_landing::git::rev_parse(wt, "HEAD").ok());
     let mut h = match adapter.start(spec) {
         Ok(h) => h,
         Err(e) => {
@@ -252,6 +258,10 @@ fn attempt(
     });
     if let Some(t) = tracker {
         t.finish();
+    }
+    if let Some(((account, line), before)) = signed {
+        let wanted = crate::commit_credit::wanted(account, &[], true);
+        crate::commit_credit::add_missing(wt, &before, &line, &wanted);
     }
     (end, text, refused)
 }
