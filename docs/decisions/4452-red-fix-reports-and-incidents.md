@@ -17,7 +17,7 @@ Task 4755, asked for by the owner on 2026-12-29.
   a week. Sessions started before this change were not recorded and still count until they age out.
 - Such a report that names a test of another task's open incident is added to that incident's fix
   task, quoted, and files nothing. A report that descends from outside text is never added to a
-  running task.
+  running task. One task adds at most its per-task proposal cap to a fix task.
 
 ## What joins an incident
 
@@ -26,4 +26,7 @@ Task 4755, asked for by the owner on 2026-12-29.
 - Compile errors are compared without `error:` and without the file the CI watch puts in front,
   and every error line is compared, not only the first. The price: the same message in two
   different files now reads as one break. Joining never excuses a red.
+- A base check takes a non-compile error only from a line that names the red's own tests, or from
+  a red script's own part of a runner's output: two causes in one run stay two fix tasks and two
+  known-red causes.
 - A fix in its test step that has not failed there is not stuck.

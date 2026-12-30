@@ -1313,7 +1313,9 @@ fn no_strong_session_while_the_fix_is_in_testing_and_one_after_it_failed_there()
         delete_branch: false,
     })
     .unwrap();
-    std::thread::sleep(Duration::from_millis(20));
+    wait_for("a later millisecond", 30, || {
+        mason_daemon::daemon::now_ms() > first.opened_ms
+    });
     let i = incident_of_alpha(&r);
     let fix = TaskId(i.fix.unwrap());
     let since = task_of(&r.d, fix).enqueued_at.0;

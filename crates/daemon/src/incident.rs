@@ -425,10 +425,20 @@ fn compile_errors(output: &str) -> Vec<&str> {
 }
 
 /// What a red's output says went wrong, for [`Red::error`]: every compiler error line of a
-/// compile failure, one per line, else the first failing line that [`telling`] accepts. A red
-/// of exit scripts reads only their own part of the output. Empty when nothing tells.
+/// compile failure, one per line, else the first failing line that [`telling`] accepts and that
+/// is this red's own: it names one of the red's tests, or stands in a red script's part of a
+/// runner's output. A run's other failures are other causes. Empty when nothing tells.
 pub(crate) fn error_of(red: &Red) -> String {
-    let part = script_part(red.output, &scripts_of(red));
+    let scripts = scripts_of(red);
+    let part = script_part(red.output, &scripts);
+    let cut_out = !scripts.is_empty() && part != red.output;
+    let own = |l: &str| {
+        cut_out
+            || red
+                .names
+                .iter()
+                .any(|n| mason_core::ci_watch::mentions(l, n))
+    };
     let lines = compile_errors(&part);
     if !lines.is_empty() {
         let told: Vec<&str> = lines.into_iter().filter(|l| telling(l).is_some()).collect();
@@ -436,7 +446,7 @@ pub(crate) fn error_of(red: &Red) -> String {
     }
     failing_lines(&part)
         .lines()
-        .find(|l| !l.starts_with("FAIL ") && telling(l).is_some())
+        .find(|l| !l.starts_with("FAIL ") && own(l) && telling(l).is_some())
         .unwrap_or("")
         .to_string()
 }
@@ -740,8 +750,15 @@ fn older_than_a_close(d: &Daemon, list: &[Incident], red: &Red) -> bool {
 
 /// An agent's report `said` names a test of an open incident of `project`: add it, quoted so that
 /// none of it reads as a marker or a list of the task's own, to that incident's fix task. The
-/// reporter's own task `from` is not given its own report back. Returns the fix task.
-pub(crate) fn add_report(d: &Arc<Daemon>, project: &str, from: u64, said: &str) -> Option<u64> {
+/// reporter's own task `from` is not given its own report back. Returns the fix task, and whether
+/// it holds the report: one task adds at most `most` to it.
+pub(crate) fn add_report(
+    d: &Arc<Daemon>,
+    project: &str,
+    from: u64,
+    said: &str,
+    most: u32,
+) -> Option<(u64, bool)> {
     let _g = lock();
     let mut list = load(d, project);
     refresh(d, &mut list);
@@ -756,9 +773,13 @@ pub(crate) fn add_report(d: &Arc<Daemon>, project: &str, from: u64, said: &str) 
         .filter_map(|i| i.fix)
         .find(|n| *n != from && task_of(d, *n).is_some_and(|t| !t.state.is_terminal()))?;
     let quoted: Vec<String> = said.lines().take(60).map(|l| format!("> {l}")).collect();
-    let note = format!("Also reported by #{from}:\n{}", quoted.join("\n"));
+    let by = format!("Also reported by #{from}:\n");
+    let note = format!("{by}{}", quoted.join("\n"));
     let t = task_of(d, task)?;
     if !t.body.contains(&note) {
+        if t.body.matches(&by).count() >= most as usize {
+            return Some((task, false));
+        }
         d.emit(EventKind::TrackerEdited {
             task: t.id,
             title: t.title.clone(),
@@ -768,7 +789,7 @@ pub(crate) fn add_report(d: &Arc<Daemon>, project: &str, from: u64, said: &str) 
         .map_err(|e| tracing::warn!("#{task}: report not added: {e}"))
         .ok()?;
     }
-    Some(task)
+    Some((task, true))
 }
 
 /// Is `task` the fix of one of the incidents kept for `project`?

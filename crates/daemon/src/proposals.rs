@@ -387,9 +387,16 @@ fn file_as(d: &Arc<Daemon>, f: &Filing, filer: Filer) -> Result<Filed, String> {
     if let (true, Some(from)) = (red_fix, f.from_task) {
         if inherited_trust(d, &w, f.from_task) != Some(TrustSource::Outside) {
             let said = format!("{title}\n{}\n{}", f.body.trim(), f.evidence.trim());
-            if let Some(n) = crate::incident::add_report(d, &tproj.id, from.0, &said) {
+            let most = cfg_here.caps.per_task;
+            if let Some((n, added)) = crate::incident::add_report(d, &tproj.id, from.0, &said, most)
+            {
+                let done = if added {
+                    "your report was added to it, do not file it again".to_string()
+                } else {
+                    format!("it already holds {most} of your reports; put the rest in your final summary")
+                };
                 return Err(format!(
-                    "{DUPLICATE_OF}{n}: it names a test of that task's open incident; your report was added to it, do not file it again"
+                    "{DUPLICATE_OF}{n}: it names a test of that task's open incident; {done}"
                 ));
             }
         }

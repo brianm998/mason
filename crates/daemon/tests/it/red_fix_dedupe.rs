@@ -615,3 +615,36 @@ fn two_scripts_with_different_causes_in_one_run_stay_two_incidents() {
     assert_ne!(a, b);
     assert_eq!(incident::open_of(&d, "scratch").len(), 2);
 }
+
+#[test]
+fn two_test_classes_that_fail_in_one_run_stay_two_causes() {
+    let (_s, d) = held();
+    // The run's first failing line belongs to neither class in particular.
+    let run = "error: no socket to speak of\n\
+               thread 'beta::two' panicked at b.rs:1:1: beta is wrong\n\
+               test result: FAILED. 0 passed; 2 failed";
+    let seen = Seen {
+        project: pid(&d),
+        project_name: "scratch",
+        task: 0,
+        step: "regression",
+        base: BASE,
+        cmd: "cargo test",
+        log_tail: run,
+        run: None,
+        follows: None,
+    };
+    let tests = ["alpha::one".to_string(), "beta::two".to_string()];
+    let out = record_red(&d, "regression", &seen, &tests);
+    assert!(out.iter().all(|(_, f)| f.is_some()), "{out:?}");
+    assert_ne!(out[0].1, out[1].1, "one fix task per class");
+    assert_eq!(incident::open_of(&d, "scratch").len(), 2);
+    let fixes: std::collections::BTreeSet<Option<u64>> = d
+        .store
+        .ledger()
+        .unwrap()
+        .iter()
+        .map(|r| r.fix_task)
+        .collect();
+    assert_eq!(fixes.len(), 2, "two known-red causes");
+}
