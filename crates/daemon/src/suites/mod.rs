@@ -54,6 +54,7 @@ mod nextest;
 mod once;
 mod prebuild;
 pub(crate) mod red_alone;
+pub(crate) mod round_passes;
 mod run;
 pub mod since;
 mod unrun;
