@@ -17,8 +17,8 @@ use crate::config::ProjectCfg;
 use crate::config::Provider;
 use crate::contract_token::ServeSession;
 use crate::daemon::{now_ms, Daemon};
-use mason_adapter_api::credit::Signing;
 use mason_adapter_api::contract::{CheckHandler, CheckRun, CheckScope, ContractHandle, Validator};
+use mason_adapter_api::credit::Signing;
 use mason_adapter_api::{AgentAdapter, SessionSpec, StepKind};
 use mason_adapters::egress::Proxy;
 use mason_adapters::hosted::HostLaunch;
@@ -12511,7 +12511,9 @@ mod tests {
             }),
             None,
             Default::default(),
-            Box::new(|| false), None);
+            Box::new(|| false),
+            None,
+        );
         (v("submit_change", &serde_json::json!({"head": head})), note)
     }
 
@@ -12534,7 +12536,9 @@ mod tests {
                 None,
                 None,
                 Default::default(),
-                Box::new(move || analyst), None)("submit_change", &serde_json::json!({"head": head}))
+                Box::new(move || analyst),
+                None,
+            )("submit_change", &serde_json::json!({"head": head}))
         };
         assert_eq!(submit(true), Ok(()));
         let other = submit(false).unwrap_err().join("\n");
@@ -12577,7 +12581,9 @@ mod tests {
                 note_file: note.clone(),
             }),
             Default::default(),
-            Box::new(|| false), None);
+            Box::new(|| false),
+            None,
+        );
         let first = v("submit_change", &serde_json::json!({"head": head}));
         let problems = first.unwrap_err();
         assert!(
@@ -12668,7 +12674,9 @@ mod tests {
             }),
             None,
             Default::default(),
-            Box::new(|| false), None);
+            Box::new(|| false),
+            None,
+        );
         let head = weaker(1);
         assert!(v("submit_change", &serde_json::json!({"head": head})).is_err());
         // The owner waives this diff.
@@ -12730,7 +12738,9 @@ mod tests {
             None,
             None,
             Default::default(),
-            Box::new(|| false), None);
+            Box::new(|| false),
+            None,
+        );
         v(
             "submit_change",
             &serde_json::json!({"head": head, "removes": removes}),

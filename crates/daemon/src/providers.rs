@@ -608,9 +608,7 @@ pub fn parse_providers(text: &str) -> Result<Vec<Account>, String> {
                 return Err(err(name, "`model` must not be empty"));
             }
             let co_author = text_of("co_author")?
-                .map(|v| {
-                    Credit::parse(&v).map_err(|w| err(name, format!("`co_author`: {w}")))
-                })
+                .map(|v| Credit::parse(&v).map_err(|w| err(name, format!("`co_author`: {w}"))))
                 .transpose()?;
             let endpoint = text_of("endpoint")?;
             if let Some(e) = &endpoint {

@@ -62,7 +62,9 @@ pub(crate) fn wanted(current: &Account, worked: &[&Account], model_known: bool) 
 }
 
 fn credited(c: &Commit, wanted: &[Wanted]) -> bool {
-    c.credits.iter().any(|x| wanted.iter().any(|w| w.accepts(x)))
+    c.credits
+        .iter()
+        .any(|x| wanted.iter().any(|w| w.accepts(x)))
 }
 
 /// `s` as one word of a shell command.
@@ -218,7 +220,11 @@ pub(crate) fn for_task(
     if project.agent().commit_credit_off {
         return None;
     }
-    let account = d.accounts.get().iter().find(|a| a.name == project.account)?;
+    let account = d
+        .accounts
+        .get()
+        .iter()
+        .find(|a| a.name == project.account)?;
     // The model the run's session reported; `None` while MASON does not know it.
     let model = {
         let d = d.clone();
@@ -274,8 +280,17 @@ pub(crate) fn add_missing(wt: &Path, before: &str, line: &Credit, wanted: &[Want
     let mut moved: Option<(String, String)> = None;
     for hash in list.lines() {
         let format = "%an%x00%ae%x00%ad%x00%cn%x00%ce%x00%cd%x00%T%x00%P%x00%B";
-        let Some(raw) = git_env(wt, &["log", "-1", "--date=raw", &format!("--format={format}"), hash], &[])
-        else {
+        let Some(raw) = git_env(
+            wt,
+            &[
+                "log",
+                "-1",
+                "--date=raw",
+                &format!("--format={format}"),
+                hash,
+            ],
+            &[],
+        ) else {
             return;
         };
         let f: Vec<&str> = raw.splitn(9, '\0').collect();

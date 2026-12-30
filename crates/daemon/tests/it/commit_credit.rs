@@ -89,8 +89,7 @@ fn a_commit_without_the_models_line_is_refused_with_the_line_to_add() {
 
 #[test]
 fn a_local_models_commit_credited_to_claude_is_refused() {
-    let claude =
-        format!("{COMMIT} -m 'Co-Authored-By: Claude Code <noreply@anthropic.com>'");
+    let claude = format!("{COMMIT} -m 'Co-Authored-By: Claude Code <noreply@anthropic.com>'");
     let s = Scratch::new(
         "test -f hello.txt",
         unsigned(vec![json!({"sh": claude}), submit()]),
