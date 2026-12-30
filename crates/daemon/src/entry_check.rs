@@ -19,6 +19,7 @@ use crate::postland_untested::{absent_at, failing, only, targeted, Item};
 use crate::suites::OverRun;
 use mason_core::{ProjectId, TaskId};
 use mason_definition::{Definition, StepType};
+use mason_landing::config::{is_remote, LandingConfig};
 use mason_landing::git;
 use serde_json::{json, Map, Value};
 use std::collections::{BTreeMap, BTreeSet};
@@ -366,6 +367,26 @@ fn merged(repo: &std::path::Path, tip: &str, head: &str) -> Result<(String, Stri
     Ok((commit.trim().to_string(), tree))
 }
 
+/// Put the lint tier's suites first in `names`. As in a batch (#811), they run on this Mac
+/// whatever the global switch says, unless the tier says `where = "remote"`.
+fn with_lint(cfg: &LandingConfig, def: &mut Definition, names: &mut Vec<String>) {
+    let Some(tier) = cfg.tier("lint") else {
+        return;
+    };
+    for name in tier.suites.iter().rev() {
+        if !names.contains(name) {
+            names.insert(0, name.clone());
+        }
+    }
+    if !is_remote(tier.place.as_deref()) {
+        for suite in &mut def.testing.suites {
+            if tier.suites.contains(&suite.name) {
+                suite.remote = false;
+            }
+        }
+    }
+}
+
 /// `red` without what is known red at the base and not this task's to fix.
 fn not_known(d: &Daemon, task: TaskId, red: &mut BTreeMap<String, Vec<String>>) {
     for (suite, tests) in red.iter_mut() {
@@ -401,13 +422,8 @@ fn evaluate(d: &Arc<Daemon>, pid: ProjectId, w: &Wait) -> Outcome {
     // What was picked, kept for the reruns.
     let picked: std::cell::RefCell<Option<Definition>> = Default::default();
     let first = run(&commit, "", true, &|wt, cfg, def| {
-        let (def, mut names) = targeted(d, pid, &item, wt, cfg, def)?;
-        let lint = cfg.tier("lint").map(|t| t.suites.clone());
-        for name in lint.unwrap_or_default().into_iter().rev() {
-            if !names.contains(&name) {
-                names.insert(0, name);
-            }
-        }
+        let (mut def, mut names) = targeted(d, pid, &item, wt, cfg, def)?;
+        with_lint(cfg, &mut def, &mut names);
         *picked.borrow_mut() = Some(def.clone());
         Some((def, names))
     });
@@ -548,4 +564,48 @@ fn judge_base(
         });
     }
     red.retain(|_, t| !t.is_empty());
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn the_entry_checks_lint_stays_on_this_mac_unless_the_tier_says_remote() {
+        let def = mason_definition::parse(
+            r#"
+schema = 1
+start = "develop"
+[step.develop]
+type = "agent"
+category = "developing"
+next = "land"
+[step.land]
+type = "landing"
+category = "landing"
+[suite.lint]
+command = "sh lint.sh"
+parser = "tap"
+level = "unit"
+[suite.checks]
+command = "sh checks.sh"
+parser = "tap"
+level = "unit"
+"#,
+        )
+        .unwrap();
+        for (place, lint_remote) in [("", false), ("where = \"remote\"\n", true)] {
+            let cfg = mason_landing::config::parse(&format!(
+                "[[tier]]\nname = \"lint\"\nsuites = [\"lint\"]\n{place}"
+            ))
+            .unwrap();
+            let mut picked = def.clone();
+            let mut names = vec!["checks".to_string()];
+            with_lint(&cfg, &mut picked, &mut names);
+            assert_eq!(names, ["lint", "checks"]);
+            let remote = |n: &str| picked.testing.suite(n).unwrap().remote;
+            assert_eq!(remote("lint"), lint_remote, "{place}");
+            assert!(remote("checks"), "other suites are placed as usual");
+        }
+    }
 }
