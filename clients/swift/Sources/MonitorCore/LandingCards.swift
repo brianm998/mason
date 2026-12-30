@@ -190,6 +190,10 @@ public enum LandingCards {
         public let size: String
         public let why: String
         public let starts: String
+        /// Why the group ends where it does, or empty.
+        public let ends: String
+        /// "lands ~09:10", or empty.
+        public let lands: String
         /// The daemon offers Close window on this group (the first, still in its window).
         public let canCloseWindow: Bool
         /// "1st", "2nd": the group's place among the planned ones (the daemon's ordinal).
@@ -247,11 +251,12 @@ public enum LandingCards {
     public static func plannedGroups(_ c: Mason_V1_ProjectLanding) -> [PlannedGroupRows] {
         c.planned.sorted { $0.ordinal < $1.ordinal }.enumerated().map { (i, g) in
             let n = g.tasks.count
+            let ends = g.endsText.isEmpty ? g.ends : g.endsText
             return PlannedGroupRows(
                 heading: i == 0 ? "Next batch" : "Then", ordinal: g.ordinal, tasks: g.tasks,
                 size: "\(n) task\(n == 1 ? "" : "s")",
-                why: [g.endsText.isEmpty ? g.ends : g.endsText, g.landsText].filter { !$0.isEmpty }.joined(separator: " · "),
-                starts: g.starts.isEmpty ? "" : g.starts, canCloseWindow: g.canCloseWindow,
+                why: [ends, g.landsText].filter { !$0.isEmpty }.joined(separator: " · "),
+                starts: g.starts, ends: ends, lands: g.landsText, canCloseWindow: g.canCloseWindow,
                 rank: g.ordinal > 0 ? ordinalWord(g.ordinal) : ordinalWord(UInt32(i + 1)),
                 rankText: g.rankText, priority: g.priority, clientOnly: g.lane == "clients",
                 keptApart: g.keptApart.map(\.text).filter { !$0.isEmpty },
@@ -264,6 +269,46 @@ public enum LandingCards {
     public static func unplanned(_ c: Mason_V1_ProjectLanding) -> [Mason_V1_TaskLanding] {
         let planned = Set(c.planned.flatMap(\.tasks))
         return c.items.filter { $0.status != "in_batch" && !planned.contains($0.task) }.sorted { $0.position < $1.position }
+    }
+
+    // MARK: waiting tasks on a project card (#4283)
+
+    /// How many planned groups a project card draws.
+    public static let plannedCardCount = 2
+
+    /// All that a planned batch's small card says: it has no number or progress yet.
+    public struct PlannedCard: Equatable, Sendable {
+        public let ordinal: UInt32
+        /// "Next batch" or "Then".
+        public let heading: String
+        /// "3 tasks".
+        public let tasks: String
+        /// When it starts, else when it lands, else why it ends there; empty when none is said.
+        public let line: String
+        /// The hover text: the whole line.
+        public var hover: String { line }
+    }
+
+    /// What waits to land, as a project card says it.
+    public struct WaitingSummary: Equatable, Sendable {
+        /// The first planned groups.
+        public let planned: [PlannedCard]
+        /// "+N more tasks waiting" for the tasks on none of `planned`, "N tasks waiting" when
+        /// there is no planned group; nil when N is 0.
+        public let more: String?
+    }
+
+    public static func waitingSummary(_ c: Mason_V1_ProjectLanding) -> WaitingSummary {
+        let groups = plannedGroups(c)
+        let planned = groups.prefix(plannedCardCount).map { g in
+            let starts = g.starts.isEmpty ? "" : "Starts: \(g.starts)"
+            return PlannedCard(ordinal: g.ordinal, heading: g.heading, tasks: g.size,
+                               line: [starts, g.lands, g.ends].first { !$0.isEmpty } ?? "")
+        }
+        let rest = groups.dropFirst(plannedCardCount).reduce(unplanned(c).count) { $0 + $1.tasks.count }
+        let tasks = "task\(rest == 1 ? "" : "s")"
+        let more = rest == 0 ? nil : planned.isEmpty ? "\(rest) \(tasks) waiting" : "+\(rest) more \(tasks) waiting"
+        return WaitingSummary(planned: planned, more: more)
     }
 
     // MARK: split batch

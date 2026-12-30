@@ -55,6 +55,10 @@ pub(crate) fn drain_hold(
     if cfg.mode != Mode::On || verdict != Verdict::Build(Trigger::Drained) {
         return verdict;
     }
+    // A project skipped for tonight does not wait for the night: the schedule says it is skipped.
+    if super::requests::skipped_now(d, &project.id, f.now, f.tz_min) {
+        return verdict;
+    }
     let window = Window {
         start_min: cfg.start_min,
         end_min: cfg.end_min,
@@ -68,7 +72,7 @@ pub(crate) fn drain_hold(
     // Only inside the window is the night's own reason tonight's; before it, it is last night's.
     let said = night
         .contains(f.now)
-        .then(|| super::outlook(d, project, train))
+        .then(|| super::outlook(d, project, train, f.now))
         .flatten();
     Verdict::Wait(said.unwrap_or_else(|| WAITS.into()))
 }

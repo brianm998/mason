@@ -51,6 +51,10 @@ pub struct Filtered {
     pub by_group: BTreeMap<String, usize>,
     /// Left out because this tree already has them green.
     pub credited: usize,
+    /// Would have been left out by their group, but the command had no room ([`fit_left_out`]).
+    pub unfit_grouped: usize,
+    /// The same for the tests already green.
+    pub unfit_credited: usize,
     /// Those of `credited` that passed on an earlier tree of the task, with nothing since that
     /// reaches them.
     pub earlier: usize,
@@ -90,6 +94,10 @@ impl Filtered {
                  not run again",
                 self.earlier
             ));
+        }
+        let unfit = self.unfit_grouped + self.unfit_credited;
+        if unfit > 0 {
+            parts.push(format!("{unfit} more did not fit the command"));
         }
         parts.join("; ")
     }
@@ -366,6 +374,63 @@ pub fn apply(plan: &Plan<'_>, pkgs: &[Pkg], known: &[Known], lines: &[String]) -
         out.lines.push(with);
     }
     out
+}
+
+/// What `build` makes of `plan`, its list of tests left out shortened until `fits` accepts it:
+/// the slowest by recorded time stay left out, three quarters of the list at each try, and a test
+/// with no recorded time goes first. A test taken off the list runs. `build` also gives what it
+/// left out. `None` when no list that leaves something out fits.
+pub(crate) fn fit_left_out<T>(
+    plan: &mut Plan<'_>,
+    mut build: impl FnMut(&Plan<'_>) -> (T, Filtered),
+    fits: impl Fn(&T) -> bool,
+) -> Option<(T, Filtered)> {
+    let (made, full) = build(plan);
+    if fits(&made) {
+        return Some((made, full));
+    }
+    // A pick that does not fit with nothing left out cannot be helped by a shorter list.
+    let mut none = Plan {
+        d: plan.d,
+        project: plan.project,
+        suites: plan.suites.clone(),
+        step: plan.step,
+        forced: plan.forced.clone(),
+        credited: Default::default(),
+    };
+    none.forced.extend(full.left.iter().cloned());
+    if !fits(&build(&none).0) {
+        return None;
+    }
+    let mut times = BTreeMap::<String, f64>::new();
+    for suite in &plan.suites {
+        let rows = plan.d.store.test_group_rows(plan.project, Some(suite));
+        for r in rows.unwrap_or_default() {
+            if let Some(ms) = r.mean_ms {
+                times.entry(r.test).or_insert(ms);
+            }
+        }
+    }
+    let ms = |n: &String| times.get(n).copied().unwrap_or(-1.0);
+    let mut order = full.left.clone();
+    order.sort_by(|a, b| ms(b).total_cmp(&ms(a)).then_with(|| a.cmp(b)));
+    while !order.is_empty() {
+        for n in order.split_off(order.len() * 3 / 4) {
+            plan.credited.remove(&n);
+            plan.forced.insert(n);
+        }
+        let (made, mut f) = build(plan);
+        if f.left.is_empty() {
+            break;
+        }
+        if fits(&made) {
+            let grouped = |f: &Filtered| f.by_group.values().sum::<usize>();
+            f.unfit_grouped = grouped(&full).saturating_sub(grouped(&f));
+            f.unfit_credited = full.credited.saturating_sub(f.credited);
+            return Some((made, f));
+        }
+    }
+    None
 }
 
 /// The tests of the worktree that `lines` picks: those of the targets a line names, or those its

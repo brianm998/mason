@@ -31,7 +31,7 @@ public enum PhoneTab: Int, CaseIterable, Hashable, Sendable {
         switch page {
         case .home: return .home
         case .task, .section, .graph, .timeline: return .tasks
-        case .landing, .landed, .landingBatch, .landingHistory, .landingDebts: return .landing
+        case .landing, .landed, .landingBatch, .landingHistory, .landingQueue, .landingDebts: return .landing
         case .usage, .projects, .hosts, .releases, .release, .downloads, .diagnosis, .health, .settings, .pipeline: return .more
         }
     }

@@ -768,12 +768,12 @@ fn run(
         .cloned();
     if let (Some(name), Some(base), Some(paths)) = (exit, &base, &paths) {
         let own = crate::greenreuse::own_exit_scripts(wt, paths);
-        let list = crate::landing::untested_exit_list(wt, base, paths, &own);
-        if let Some(Ok((s, _))) = def
-            .testing
-            .suite(&name)
-            .map(|s| crate::suites::narrow_exit_for_landing(s, &list))
-        {
+        let finished = crate::exitcov::exit_times(&d.cfg.landing_dir(), &p.id);
+        let narrowed = def.testing.suite(&name).map(|s| {
+            let list = crate::landing::untested_exit_list(wt, base, paths, &own, s.jobs, &finished);
+            crate::suites::narrow_exit_for_landing(s, &list)
+        });
+        if let Some(Ok((s, _))) = narrowed {
             put(&mut def, s);
             names.push(name);
         }

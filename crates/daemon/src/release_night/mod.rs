@@ -6,7 +6,8 @@
 //! through the same `releases::commands::start` the owner uses, in `watch` it only records what
 //! it would have started. A running build is never cancelled.
 //!
-//! Each input a later task fills has its own file here and answers "unknown" for now.
+//! The owner's requests for one night are in [`requests`] (task 4292). Each input a later task
+//! fills has its own file here and answers "unknown" for now.
 
 mod busy;
 mod busy_nights;
@@ -14,7 +15,7 @@ pub(crate) mod commit;
 pub mod failures;
 pub(crate) mod others;
 pub mod record;
-mod request;
+pub mod requests;
 pub mod runners;
 mod soon;
 
@@ -22,7 +23,10 @@ use crate::config::{ProjectCfg, ReleaseWindowMode as Mode};
 use crate::daemon::Daemon;
 use crate::release_schedule::{all_specs, facts};
 use crate::releases::commands::{self, StartReq};
-use mason_core::release_auto::{armed, gap_passed, held, newer_passed, AFTER_RUN, NIGHTLY_PINNED};
+use crate::schedule::Spec;
+use mason_core::release_auto::{
+    armed, gap_passed, held, newer_passed, Settings, AFTER_RUN, NIGHTLY_PINNED,
+};
 use mason_core::release_night::{self as rules, Action, Candidate, Request, Room, Running, Window};
 use mason_core::*;
 use mason_engine::World;
@@ -52,9 +56,15 @@ fn key(project: &str, train: &str) -> String {
 }
 
 /// Why tonight's start of a train was refused, for the line of its release schedule.
-pub(crate) fn outlook(d: &Daemon, project: &ProjectCfg, train: Option<&str>) -> Option<String> {
+pub(crate) fn outlook(
+    d: &Daemon,
+    project: &ProjectCfg,
+    train: Option<&str>,
+    now: u64,
+) -> Option<String> {
     let r = record::load(d);
-    let night = r.nights.last()?;
+    // A night asked about before it opens has nothing to say yet.
+    let night = r.nights.iter().rev().find(|n| n.start_ms <= now)?;
     let prefix = format!("{}/", project.id);
     let mut found = night.trains.iter().filter(|(k, _)| match train {
         Some(t) => **k == key(&project.id, t),
@@ -97,6 +107,55 @@ fn tickets_since(
     Ok(mason_releases::accounting::landed(t, &commits).tasks.len() as u64)
 }
 
+/// The trains of a project the night looks at, each with the schedule that speaks for it.
+fn scheduled(
+    d: &Arc<Daemon>,
+    pid: ProjectId,
+    project: &ProjectCfg,
+) -> Vec<(Spec, Settings, String)> {
+    // A fixed-time schedule for the same train must never bypass its named run.
+    let mut specs = all_specs(project);
+    // Nor a drained one bypass either: the stable sort below keeps the timed ones first.
+    specs.sort_by_key(|spec| {
+        let release = spec.release.as_ref();
+        !release.is_some_and(|r| others::is_timed(&r.settings))
+    });
+    specs.sort_by_key(|spec| {
+        spec.release
+            .as_ref()
+            .is_none_or(|r| r.settings.after_run.is_none())
+    });
+    let mut seen = std::collections::BTreeSet::new();
+    specs
+        .into_iter()
+        .filter_map(|spec| {
+            let rel = spec.release.as_ref()?;
+            let s = rel.settings.clone();
+            if !s.enabled || !(others::is_timed(&s) || s.when_drained) {
+                return None;
+            }
+            let train = commands::train_name(d, pid, rel.train.as_deref()).ok()?;
+            seen.insert(train.clone()).then_some((spec, s, train))
+        })
+        .collect()
+}
+
+fn builds_of<'a>(
+    w: &'a World,
+    pid: ProjectId,
+    train: &'a str,
+) -> impl Iterator<Item = &'a BuildRecord> {
+    w.releases
+        .values()
+        .filter(move |r| r.project == pid && r.train == train)
+}
+
+fn last_ready<'a>(w: &'a World, pid: ProjectId, train: &'a str) -> Option<&'a BuildRecord> {
+    builds_of(w, pid, train)
+        .filter(|r| r.outcome == Some(ReleaseOutcome::Ready))
+        .max_by_key(|r| r.build)
+}
+
 /// The candidates: trains with an enabled release schedule that has `at`, `after_run` or
 /// (with no other such schedule for the train) `when_drained`,
 /// `every_days` still applying. A train in `done` already had its turn tonight.
@@ -107,36 +166,15 @@ fn gather(
     tz_min: i32,
     end_ms: u64,
     done: &dyn Fn(&str) -> bool,
+    asked: &dyn Fn(&str) -> Request,
 ) -> Gathered {
     let mut out = Gathered::default();
     for (pid, project) in d.projects() {
         let mut next = None;
-        // A fixed-time schedule for the same train must never bypass its named run.
-        let mut specs = all_specs(project);
-        // Nor a drained one bypass either: the stable sort below keeps the timed ones first.
-        specs.sort_by_key(|spec| {
-            let release = spec.release.as_ref();
-            !release.is_some_and(|r| others::is_timed(&r.settings))
-        });
-        specs.sort_by_key(|spec| {
-            spec.release
-                .as_ref()
-                .is_none_or(|r| r.settings.after_run.is_none())
-        });
-        let mut seen = std::collections::BTreeSet::new();
-        for spec in specs {
-            let Some(rel) = spec.release.as_ref() else {
-                continue;
-            };
-            let s = &rel.settings;
-            if !s.enabled || !(others::is_timed(s) || s.when_drained) {
-                continue;
-            }
-            let Ok(train) = commands::train_name(d, pid, rel.train.as_deref()) else {
-                continue;
-            };
+        for (spec, s, train) in scheduled(d, pid, project) {
+            let s = &s;
             let k = key(&project.id, &train);
-            if done(&k) || !seen.insert(train.clone()) {
+            if done(&k) {
                 continue;
             }
             let name = crate::schedule::row_name(&project.id, &spec.name);
@@ -151,14 +189,8 @@ fn gather(
             if !armed(s, &f) || !gap_passed(s, &f) {
                 continue;
             }
-            let builds = || {
-                w.releases
-                    .values()
-                    .filter(|r| r.project == pid && r.train == train)
-            };
-            let ready = builds()
-                .filter(|r| r.outcome == Some(ReleaseOutcome::Ready))
-                .max_by_key(|r| r.build);
+            let builds = || builds_of(w, pid, &train);
+            let ready = last_ready(w, pid, &train);
             let since = ready.map(|r| r.base_sha.as_str());
             let count = |upto: &str| {
                 tickets_since(project, &train, since, upto)
@@ -176,7 +208,7 @@ fn gather(
                 .as_ref()
                 .and_then(|_| newer_passed(&f))
                 .map(String::from);
-            let request = request::of(d, &project.id, &train);
+            let request = asked(&project.id);
             let failed = failures::judge(w, pid, &train, request);
             if let Some(why) = &failed.skip {
                 out.skips.insert(k.clone(), format!("skipped: {why}"));
@@ -418,9 +450,15 @@ fn act(
         Mode::Watch => t.would_at.is_some() || t.started_at.is_some(),
         _ => t.started_at.is_some(),
     };
-    let mut g = gather(d, w, now, tz_min, at.end_ms, &|k| {
-        night.trains.get(k).is_some_and(had_turn)
-    });
+    let mut g = gather(
+        d,
+        w,
+        now,
+        tz_min,
+        at.end_ms,
+        &|k| night.trains.get(k).is_some_and(had_turn),
+        &|project| requests::of(night, project),
+    );
     for c in &mut g.candidates {
         let kept = night.trains.get(&key(&c.project, &c.train));
         c.not_before_ms = kept.and_then(|t| t.not_before_ms);
@@ -558,7 +596,8 @@ pub fn tick(d: &Arc<Daemon>, now: u64, tz_min: i32) -> String {
     record::save(d, &r);
     failures::sync(d, &w);
     let mode = cfg.mode.name();
-    let line = match r.nights.last() {
+    // A night asked about before it opens is not yet "last night".
+    let line = match r.nights.iter().rev().find(|n| n.start_ms <= now) {
         Some(n) if inside => format!("{mode}, tonight: {}", summary(n, tz_min)),
         last => {
             let opens = clock(at.start_ms, tz_min);
