@@ -1,5 +1,6 @@
 #!/usr/bin/env bash
 # SPDX-License-Identifier: GPL-3.0-or-later
+# mason: alone
 # s2216 exit test (task #2174): the zone-heading layout tests exist and pass in both clients, and
 # the clients no longer cut a heading to one line.
 set -euo pipefail

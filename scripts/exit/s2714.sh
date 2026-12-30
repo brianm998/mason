@@ -1,5 +1,6 @@
 #!/usr/bin/env bash
 # SPDX-License-Identifier: GPL-3.0-or-later
+# mason: alone
 # s2714 exit test: node shard-cache and replay regressions, plus Compose core tests.
 set -euo pipefail
 

@@ -1,5 +1,6 @@
 #!/usr/bin/env bash
 # SPDX-License-Identifier: GPL-3.0-or-later
+# mason: alone
 # Task 1633 exit test: `mason provider test` on a fake-claude and a fake-codex account. Stand-in
 # CLIs only: no network, no real provider. Checks the report and the exit status for success,
 # a logged-out CLI, a CLI that never reaches MCP, and --record's scrubbed output.

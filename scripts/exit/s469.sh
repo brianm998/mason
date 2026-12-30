@@ -1,5 +1,6 @@
 #!/usr/bin/env bash
 # SPDX-License-Identifier: GPL-3.0-or-later
+# mason: alone
 # s469 exit test: the Android phone app builds.
 #  1. The parity gate (`conformance features clients/features.toml`) passes with `android` as the
 #     fourth client, and every feature has an `android` entry.

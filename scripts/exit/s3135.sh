@@ -1,5 +1,6 @@
 #!/usr/bin/env bash
 # SPDX-License-Identifier: GPL-3.0-or-later
+# mason: alone
 # s3135 exit test: both monitors show conflict badges, the difficult chip and the batch plan note (#2827).
 set -euo pipefail
 cd "$(dirname "$0")/../.."

@@ -1,5 +1,6 @@
 #!/usr/bin/env bash
 # SPDX-License-Identifier: GPL-3.0-or-later
+# mason: alone
 # s433 exit test: both monitors have the Devices feature recorded, the QR encoder and the devices
 # model pass their tests, and the conformance features check passes with the new row.
 set -euo pipefail

@@ -1,5 +1,6 @@
 #!/usr/bin/env bash
 # SPDX-License-Identifier: GPL-3.0-or-later
+# mason: alone
 # s2227 exit test: the Compose client shows each account's serving tasks on its card, the account
 # on task rows (only with more than one account) and an Account line on the task page; the core
 # tests for those rules are green.

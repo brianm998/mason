@@ -1,5 +1,6 @@
 #!/usr/bin/env bash
 # SPDX-License-Identifier: GPL-3.0-or-later
+# mason: alone
 # s1659 exit test: a `copilot` (GitHub Copilot CLI) account on the stand-in CLI passes `mason
 # provider test` (explore, MASON MCP, plan accepted) and the session had no GitHub MCP server: the
 # stand-in logs the servers it would have loaded and that is `mason` alone, even with the

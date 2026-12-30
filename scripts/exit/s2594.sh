@@ -1,5 +1,6 @@
 #!/usr/bin/env bash
 # SPDX-License-Identifier: GPL-3.0-or-later
+# mason: alone
 # Stage 2594 exit test: test-shard.py over a tiny crate whose passing test leaves `sleep 600`
 # behind ends promptly, reports the test passed, names the leftover, and kills it.
 set -euo pipefail
