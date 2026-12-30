@@ -349,6 +349,7 @@ mason: command-line client for the MASON pipeline
                                       extra money, tasks wait for a free account; speed uses every account when work waits,
                                       including ones that bill extra
   mason ci setup [start|open] <project> [--json]   chat with an agent that connects (or writes) a project's CI (owner only)
+  mason ci setup <project> --connect              write the [ci] that chat proposed (owner only)
   mason release list [--project P] [--train T] [--json]   builds of release trains, grouped by version, the public one marked
   mason release show <id | project/train --last> [--json]   one build: steps, timings, runs, artifacts, notes, outcome
   mason release version <project> [--train T] [--check X.Y.Z] [--json]   last public release, newest build, default version, next build number, and whether a typed version is allowed

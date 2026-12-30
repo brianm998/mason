@@ -67,18 +67,18 @@ Once the owner has said yes, file **one** task with `file_task` (kind `code`) fo
 The task body says that it touches protected files and waits for the owner's approval. If an open task below
 already covers it, give the owner its number instead of filing it again.
 
-## 5. The `[ci]` lines the owner adds
+## 5. Connect the registration
 
-The watch also needs `[ci]` in the project's registration (`~/.config/mason/projects/{project}.toml`), which
-only the owner edits. Tell them which lines to add:
+The watch also needs `[ci]` in the project's registration on the owner's Mac. You cannot write it, and you do
+not tell the owner what to type: call `connect_ci` (with `workflow`, a file name, only when the watch should
+use that one workflow). MASON works out the repository from the git remote and a token reference the
+registration already has, reads the base branch's runs with them, and shows the owner the diff with the
+choices "Connect CI" and "Not now". **Nothing is written until the owner chooses "Connect CI"**; end your
+reply and wait. MASON then writes it and tells you.
 
-```toml
-[ci]
-kind = "github-actions"
-repo = "<owner>/<repository>"
-token = "env:<NAME>"   # a reference, or "file:/path"; never the token itself
-```
+- If the call is refused, tell the owner what is missing, naming the token reference and never a value.
+- If it says `[ci]` is already there, skip this: MASON never replaces it.
+- If the owner chooses "Not now", leave it. They can ask you to propose it again.
 
-and that `mason project reload --project {project}` applies them. Skip this when `[ci]` is already there.
-Report `connected` done once the owner says they applied it and the task has landed, and `first_reading`
-done once the Project view's CI card shows a result.
+`connected` is done once `[ci]` is in the registration, and `first_reading` once the Project view's CI card
+shows a result, which needs the `[watch.ci]` task to land. MASON reads both itself.

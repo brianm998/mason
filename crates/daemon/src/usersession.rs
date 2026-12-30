@@ -980,6 +980,20 @@ pub fn post_answering(
     who: &str,
     answers: Option<u64>,
 ) -> Result<(), String> {
+    let principal = mason_core::access::Principal::OwnerLocal;
+    post_from(d, id, text, who, answers, &principal)
+}
+
+/// [`post_answering`] for a request whose principal is known: what a message may apply (a CI
+/// proposal) depends on who sent it.
+pub(crate) fn post_from(
+    d: &Arc<Daemon>,
+    id: u64,
+    text: &str,
+    who: &str,
+    answers: Option<u64>,
+    principal: &mason_core::access::Principal,
+) -> Result<(), String> {
     if text.trim().is_empty() {
         return Err("the message is empty".into());
     }
@@ -1038,9 +1052,11 @@ pub fn post_answering(
     d.store
         .set_owner_session_state(id, "working", now)
         .map_err(|e| e.to_string())?;
-    let _ = who;
     let first = row(mid, "owner", "owner", text, &meta, now);
     push(d, id, mid.saturating_sub(1), vec![first], true);
+    let did = (s.kind == crate::ci_setup::KIND)
+        .then(|| crate::ci_connect::on_owner_message(d, id, text, answers, who, principal))
+        .flatten();
     if removed > 0 {
         notice(
             d,
@@ -1054,7 +1070,10 @@ pub fn post_answering(
     }
     d.poke();
     let d2 = d.clone();
-    let text = text.to_string();
+    let text = match did {
+        Some(note) => format!("{text}\n\n# FROM MASON (not the owner)\n{note}"),
+        None => text.to_string(),
+    };
     std::thread::Builder::new()
         .name(format!("owner-turn-{id}"))
         .spawn(move || {

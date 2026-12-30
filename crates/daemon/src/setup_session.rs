@@ -262,6 +262,7 @@ pub fn contract(
         match tool {
             "file_task" => file_task(&d, setup, id, args),
             "setup_progress" => set_progress(&d, setup, id, args),
+            "connect_ci" => crate::ci_connect::propose(&d, id, args),
             t if crate::usersession::is_chat_tool(t) => {
                 crate::usersession::chat_tool(&d, id, t, args)
             }
@@ -415,7 +416,7 @@ pub fn file_task(d: &Arc<Daemon>, setup: &Setup, id: u64, a: &Value) -> Result<S
 }
 
 /// `setup_progress` from the agent: one step's state, stored as a notice in the chat.
-pub fn set_progress(d: &Arc<Daemon>, setup: &Setup, id: u64, a: &Value) -> Result<String, String> {
+pub fn set_progress(d: &Daemon, setup: &Setup, id: u64, a: &Value) -> Result<String, String> {
     let step = a["step"].as_str().unwrap_or_default();
     let state = a["state"].as_str().unwrap_or_default();
     if !setup_steps(setup.step).contains(&step) {
@@ -424,7 +425,26 @@ pub fn set_progress(d: &Arc<Daemon>, setup: &Setup, id: u64, a: &Value) -> Resul
     if !matches!(state, "pending" | "doing" | "done") {
         return Err(format!("no state {state:?}"));
     }
-    let note = a["note"].as_str().unwrap_or_default();
+    store_progress(d, id, step, state, a["note"].as_str().unwrap_or_default())
+}
+
+/// MASON's own report of a step it did itself.
+pub(crate) fn set_progress_of(
+    d: &Daemon,
+    id: u64,
+    step: &str,
+    state: &str,
+) -> Result<String, String> {
+    store_progress(d, id, step, state, "")
+}
+
+fn store_progress(
+    d: &Daemon,
+    id: u64,
+    step: &str,
+    state: &str,
+    note: &str,
+) -> Result<String, String> {
     let meta = json!({"what": "setup_progress", "step": step, "state": state, "note": note});
     d.store
         .add_owner_message_kind(
