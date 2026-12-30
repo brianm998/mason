@@ -5,6 +5,7 @@
 
 use crate::support::*;
 use mason_core::*;
+use mason_daemon::Daemon;
 use serde_json::{json, Value};
 use std::path::Path;
 use std::sync::Arc;
