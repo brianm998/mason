@@ -706,7 +706,7 @@ description = "A project card with no CI connected opens an owner chat with an a
 swift = "todo"
 compose = "done"
 ios = "todo"
-android = "na"
+android = "n/a"
 android_reason = "The Android phone's Project view is read-only: it says a project with no CI is not set up and has no button"
 platform_reason = "The Compose desktop card has the button; the Mac and iPhone follow, and the Android phone is read-only"
 
