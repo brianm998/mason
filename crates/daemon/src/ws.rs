@@ -1317,7 +1317,7 @@ fn call_for(c: &Command) -> Result<Call, String> {
             }
         }
         Cmd::CiSetup(c) => {
-            if !matches!(c.action.as_str(), "start" | "open") {
+            if !matches!(c.action.as_str(), "start" | "open" | "connect") {
                 return Err(format!("unknown CI setup action {:?}", c.action));
             }
             if !crate::config::valid_id(&c.project) {

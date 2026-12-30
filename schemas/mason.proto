@@ -2954,6 +2954,72 @@ message ProviderStatus {
   string moved_text = 45;
 }
 
+// `GET /providers/live` (task 4743): what each local model account's server, process and GPU do
+// now. A figure is there only with its `has_*` flag; one nobody gave is absent, never 0.
+message ProviderLiveView {
+  repeated ProviderLive providers = 1;
+}
+
+// One point of the last 10 minutes.
+message ProviderLivePoint {
+  uint64 at_ms = 1;
+  bool has_gpu = 2;
+  double gpu_percent = 3; // the server process's share of the GPU
+  bool has_cpu = 4;
+  double cpu_percent = 5; // the server process's share of the whole machine
+}
+
+message ProviderLive {
+  string name = 1;
+  bool up = 2;
+  string down_reason = 3; // why the server is not answering; "" when up
+  uint64 at_ms = 4;       // when the figures were read
+  string age = 5;         // "just now", "as of 2 min ago"
+  // The server's own figures.
+  bool has_model_loaded = 6;
+  bool model_loaded = 7;
+  repeated string loaded_models = 8;
+  bool has_uptime = 9;
+  uint64 uptime_seconds = 10;
+  bool has_requests_running = 11;
+  uint32 requests_running = 12;
+  bool has_requests_waiting = 13;
+  uint32 requests_waiting = 14;
+  bool has_memory_used = 15;
+  uint64 memory_used_bytes = 16;
+  bool has_memory_max = 17;
+  uint64 memory_max_bytes = 18;
+  bool has_generation_tps = 19;
+  double generation_tps = 20; // the server's own average, tokens a second
+  bool has_prompt_tps = 21;
+  double prompt_tps = 22;
+  bool has_last_generation_tps = 23;
+  double last_generation_tps = 24; // over the last finished stretch, from the server's totals
+  bool has_last_prompt_tps = 25;
+  double last_prompt_tps = 26;
+  bool has_cache_share = 27;
+  double cache_share = 28; // 0 to 1: how much of the prompt came from the cache
+  // The server's process and its children, on this machine only.
+  bool has_cpu = 29;
+  double cpu_percent = 30; // of the whole machine
+  double cpu_cores_used = 31;
+  uint32 cores = 32;
+  bool has_process_memory = 33;
+  uint64 process_memory_bytes = 34;
+  bool has_gpu = 35;
+  double gpu_percent = 36;
+  string not_measured_reason = 37; // why the process figures are absent; "" otherwise
+  bool has_machine_gpu = 38;
+  double machine_gpu_percent = 39; // this machine's `Device Utilization %`
+  // The current session's context.
+  bool has_context = 40;
+  uint64 context_used = 41;
+  uint64 context_limit = 42; // the account's `context`; 0 when it has none
+  // Other accounts served by the same process: its CPU and GPU figures are not split.
+  repeated string shared_with = 43;
+  repeated ProviderLivePoint points = 44; // oldest first
+}
+
 // One task on an account (task 2179).
 message ProviderTask {
   uint64 task = 1;

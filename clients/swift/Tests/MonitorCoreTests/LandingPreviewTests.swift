@@ -39,12 +39,24 @@ final class LandingPreviewTests: XCTestCase {
         XCTAssertEqual(preview.projects.map(\.name), ["alpha", "bravo", "charlie"])
         XCTAssertEqual(preview.moreProjects, 2)
         let first = try XCTUnwrap(preview.projects.first)
-        XCTAssertEqual(first.batchSummaries, ["Batch #7 · running suites · 6 tasks"])
+        XCTAssertEqual(first.batches.map(\.title), ["Batch #7"])
+        XCTAssertEqual(first.batches.map(\.line), ["running suites"])
         XCTAssertEqual(first.queuedCount, 2)
-        XCTAssertEqual(first.tasks.map(\.task), [1, 2, 3, 4])
-        XCTAssertEqual(first.moreTasks, 2)
-        XCTAssertEqual(preview.projects[1].tasks.count, 0)
-        XCTAssertEqual(preview.projects[2].moreTasks, 0)
+        XCTAssertEqual(first.moreBatches, 0)
+        XCTAssertEqual(preview.projects[1].batches.count, 0)
+        XCTAssertEqual(preview.projects[2].moreBatches, 0)
+    }
+
+    func testHomeShowsThreeBatchCardsInLandingOrderAndCountsTheRest() throws {
+        var card = project("alpha", queued: 4)
+        card.batches = ([9, 3, 8, 5, 1, 2] as [UInt64]).map { id in
+            .with { $0.id = id; $0.running = id != 8; $0.cardText = "batch \(id)"; $0.tasks = [id] }
+        }
+        let first = try XCTUnwrap(LandingPreview(cards: [card]).projects.first)
+        XCTAssertEqual(first.batches.map(\.id), [9, 3, 5])
+        XCTAssertEqual(first.batches, LandingCards.runningBatches(card.batches).prefix(3).map(LandingCards.batchCard))
+        XCTAssertEqual(first.moreBatches, 2)
+        XCTAssertEqual(first.queuedCount, 4)
     }
 
     func testFrozenProjectShowsTheFreezeHoldAndDrain() throws {
@@ -55,9 +67,9 @@ final class LandingPreviewTests: XCTestCase {
         let preview = LandingPreview(cards: [frozen, project("idle")])
         let card = try XCTUnwrap(preview.projects.first)
         XCTAssertEqual(card.name, "frozen")
-        XCTAssertEqual(card.attentionLines, [
-            "not forming: held for the masond update", "Frozen: base failed",
-            "Fix #42 is testing", "Held: operator pause",
+        XCTAssertEqual(card.problems.map(\.line), [
+            "not forming: held for the masond update", "Frozen: base failed · Fix #42 is testing",
+            "Held: operator pause",
         ])
         XCTAssertEqual(card.queuedCount, 0)
     }
@@ -65,11 +77,11 @@ final class LandingPreviewTests: XCTestCase {
     func testWaitingAndEmptyAreDistinct() {
         let waiting = LandingPreview(cards: [project("c"), project("a"), project("b")])
         XCTAssertTrue(waiting.projects.isEmpty)
-        XCTAssertEqual(waiting.waitingLine, "Waiting: a, b, c")
+        XCTAssertEqual(waiting.idleLine, "Idle: a, b, c")
         XCTAssertFalse(waiting.isEmpty)
         let empty = LandingPreview(cards: [])
         XCTAssertTrue(empty.isEmpty)
-        XCTAssertNil(empty.waitingLine)
+        XCTAssertNil(empty.idleLine)
         XCTAssertEqual(empty.moreProjects, 0)
     }
 

@@ -87,10 +87,10 @@ final class LandingBatchPageTests: XCTestCase {
         card.project = "mason"; card.batches = [line]
         card.items = [.with { $0.task = 1; $0.key = "#1"; $0.project = "mason"; $0.status = "in_batch"; $0.batch = 42 }]
         let preview = LandingPreview(cards: [card])
-        XCTAssertEqual(preview.projects.first?.batchIds, [42])
+        XCTAssertEqual(preview.projects.first?.batches.map(\.id), [42])
         let model = MonitorModel()
-        // Home's preview line opens the page by its id.
-        model.go(.landingBatch(preview.projects[0].batchIds[0]))
+        // Home's preview draws the same card.
+        LandingBatchCard(model: model, card: preview.projects[0].batches[0]).open()
         XCTAssertEqual(model.page, .landingBatch(42))
         // The Landing page's card: double-click, Return, the menu, the accessibility action and a
         // tap all call this.
