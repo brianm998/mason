@@ -1231,24 +1231,27 @@ fn an_incident_without_progress_gets_one_strong_session_then_an_alert() {
             .into_iter()
             .find(|(k, _, _)| k == &format!("incident-stuck:scratch:{}", i.id))
     };
+    // The clock starts at the later of the incident's opening and its current fix.
+    let filed = task_of(&r.d, TaskId(i.fix.unwrap())).enqueued_at.0;
+    let since = filed.max(i.opened_ms);
     let top = r.top();
     let hour = diagfollow::NO_PROGRESS_MS / 2;
-    diagfollow::escalate_at(&r.d, i.opened_ms + hour);
+    diagfollow::escalate_at(&r.d, since + hour);
     assert!(r.filed_since(top).is_empty(), "too soon");
     let config = r.d.cfg.config_dir.join("daemon.toml");
     std::fs::write(&config, "[diagnose]\nproblems_per_day = 1\n").unwrap();
     waiting(&r, "base:scratch:earlier", dismissal());
-    diagfollow::escalate_at(&r.d, i.opened_ms + 2 * hour);
+    diagfollow::escalate_at(&r.d, since + 2 * hour);
     assert!(r.filed_since(top).is_empty(), "daily budget spent");
     std::fs::write(&config, "[diagnose]\nproblems_per_day = 2\n").unwrap();
-    diagfollow::escalate_at(&r.d, i.opened_ms + 2 * hour);
+    diagfollow::escalate_at(&r.d, since + 2 * hour);
     let rows = r.d.store.diagnoses(Some(0)).unwrap();
     assert_eq!(
-        diagproblem::spent_today(&rows, "scratch", i.opened_ms + 2 * hour),
+        diagproblem::spent_today(&rows, "scratch", since + 2 * hour),
         2
     );
     std::fs::write(&config, "[diagnose]\nproblems_per_day = 3\n").unwrap();
-    diagfollow::escalate_at(&r.d, i.opened_ms + 3 * hour);
+    diagfollow::escalate_at(&r.d, since + 3 * hour);
     let filed = r.filed_since(top);
     assert_eq!(filed.len(), 1, "one session: {filed:?}");
     let t = &filed[0];
@@ -1259,8 +1262,79 @@ fn an_incident_without_progress_gets_one_strong_session_then_an_alert() {
     let model = model_of(&r.overrides(t)).expect("a model");
     assert!(want["strong"].as_str().unwrap().starts_with(&model));
     assert_eq!(incident::open_of(&r.d, "scratch")[0].fix, Some(t.id.0));
+    let exempt = r.d.store.meta("weekly-exempt:scratch").unwrap().unwrap();
+    assert!(
+        exempt.contains(&format!("[{},\"session\"", t.id.0)),
+        "not counted towards the week: {exempt}"
+    );
     assert!(alert().is_none(), "no alert while it works");
     std::fs::write(&go, "").unwrap();
     wait_for("the alert", 180, || alert().is_some());
     assert!(alert().unwrap().2.contains("asks you"));
+}
+
+#[test]
+fn no_strong_session_while_the_fix_is_in_testing_and_one_after_it_failed_there() {
+    let rec = tempfile::tempdir().unwrap();
+    let red = rec.path().join("red");
+    let wait = |file: &Path| {
+        format!(
+            "while [ ! -f {} ] && kill -0 {} 2>/dev/null; do sleep 0.1; done",
+            file.display(),
+            std::process::id()
+        )
+    };
+    // The test step runs until `red` is there, and fails; the develop turn after it never ends.
+    let checks = format!(
+        "#!/bin/sh\n{}\necho \"test alpha ... FAILED <0.054s>\"\nexit 1\n",
+        wait(&red)
+    );
+    let files = [(".mason/mason.toml", SUITE), ("checks.sh", checks.as_str())];
+    let again = format!(
+        "if [ -f {} ]; then {}; fi",
+        red.display(),
+        wait(&rec.path().join("never"))
+    );
+    let setup = Setup {
+        project: "diagnose = true\n",
+        files: &files,
+        develop: Some(json!([
+            {"sh": again},
+            {"sh": TASK_SCRIPT_COMMIT},
+            {"call": {"tool": "submit_change", "args": {"summary": "a try", "head": "$HEAD"}}}
+        ])),
+    };
+    // Claims are not paused: the fix runs.
+    let r = rig_with(|_| json!([{"sh": "true"}]), true, setup);
+    let first = incident_of_alpha(&r);
+    // The first fix is given up, and a later report files another: the clock is that one's.
+    r.d.emit(EventKind::Canceled {
+        task: TaskId(first.fix.unwrap()),
+        delete_branch: false,
+    })
+    .unwrap();
+    std::thread::sleep(Duration::from_millis(20));
+    let i = incident_of_alpha(&r);
+    let fix = TaskId(i.fix.unwrap());
+    let since = task_of(&r.d, fix).enqueued_at.0;
+    assert!(since > i.opened_ms, "{since} {}", i.opened_ms);
+    let reaches = |want: State| {
+        wait_for_reporting(
+            &format!("the fix {want:?}"),
+            180,
+            || task_of(&r.d, fix).state == want,
+            || describe_task(&r.d, fix),
+        )
+    };
+    reaches(State::Testing);
+    let top = r.top();
+    let two = diagfollow::NO_PROGRESS_MS;
+    diagfollow::escalate_at(&r.d, since + 2 * two);
+    assert!(r.filed_since(top).is_empty(), "it is being proved");
+    std::fs::write(&red, "").unwrap();
+    reaches(State::Developing);
+    diagfollow::escalate_at(&r.d, i.opened_ms + two);
+    assert!(r.filed_since(top).is_empty(), "too soon for this fix");
+    diagfollow::escalate_at(&r.d, since + two);
+    assert_eq!(r.filed_since(top).len(), 1, "one session");
 }

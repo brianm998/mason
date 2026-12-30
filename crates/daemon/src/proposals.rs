@@ -374,6 +374,27 @@ fn file_as(d: &Arc<Daemon>, f: &Filing, filer: Filer) -> Result<Filed, String> {
     let (tid, tproj) = target;
     let now = now_ms();
 
+    // Is this a report by a step of a red-fix task? MASON's records say, never the report.
+    let red_fix = filer == Filer::Agent
+        && f.from_task.is_some_and(|t| {
+            w.tasks
+                .get(&t)
+                .and_then(|t| d.project(t.project))
+                .is_some_and(|p| crate::selfguard::is_red_fix_of_record(d, &p.id, t.0))
+        });
+    // One that names a test of an open incident joins that incident's fix task (task 4755).
+    // Outside text is never added to a task that runs.
+    if let (true, Some(from)) = (red_fix, f.from_task) {
+        if inherited_trust(d, &w, f.from_task) != Some(TrustSource::Outside) {
+            let said = format!("{title}\n{}\n{}", f.body.trim(), f.evidence.trim());
+            if let Some(n) = crate::incident::add_report(d, &tproj.id, from.0, &said) {
+                return Err(format!(
+                    "{DUPLICATE_OF}{n}: it names a test of that task's open incident; your report was added to it, do not file it again"
+                ));
+            }
+        }
+    }
+
     // An agent that quotes a compiler error an open task already quotes has found that task's
     // defect, however differently the two are titled, and also when it blocks the agent.
     if filer == Filer::Agent {
@@ -538,6 +559,8 @@ fn file_as(d: &Arc<Daemon>, f: &Filing, filer: Filer) -> Result<Filed, String> {
         rule = format!("inherited outside trust from #{}", from.0);
     }
     let mut proposed = disposition == Disposition::Proposed;
+    // Set when the report passes under the red fixes' own weekly limit.
+    let mut exempt = false;
     if tproj.self_cfg.is_some() {
         // A review filing only waits for the owner, so it spends none of the self-task
         // limits (decision 0046); the cooldown after a rollback still refuses it.
@@ -574,7 +597,17 @@ fn file_as(d: &Arc<Daemon>, f: &Filing, filer: Filer) -> Result<Filed, String> {
             } else {
                 TrustSource::OwnerAgent
             };
-            if let Err(e) = crate::selfguard::check_filing_as(d, tid, limit_trust) {
+            let checked = if red_fix {
+                exempt = crate::selfguard::check_filing_red_fix(d, tid, limit_trust).is_ok();
+                if exempt {
+                    Ok(())
+                } else {
+                    crate::selfguard::check_filing_as(d, tid, limit_trust)
+                }
+            } else {
+                crate::selfguard::check_filing_as(d, tid, limit_trust)
+            };
+            if let Err(e) = checked {
                 // A blocking filing the cap refuses waits for the owner instead of being held
                 // (#1721): it spends no limit, the rollback cooldown still refuses it, and the
                 // filer is retried when it lands (`resume_filers`).
@@ -624,6 +657,15 @@ fn file_as(d: &Arc<Daemon>, f: &Filing, filer: Filer) -> Result<Filed, String> {
             }
         })
         .ok_or("the task was not created")?;
+    if exempt {
+        crate::selfguard::note_weekly_exempt(
+            d,
+            &tproj.id,
+            task.0,
+            crate::selfguard::Exempt::Report,
+            now,
+        );
+    }
     let _ = crate::http::record_testing(d, task.0, level, false, "agent");
     d.store
         .put_proposal(&ProposalRow {
