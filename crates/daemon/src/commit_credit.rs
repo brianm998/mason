@@ -6,12 +6,15 @@
 //! agent and the conflict resolver) the line added to the session's own commits.
 
 use crate::adapter_registry::CreditSource;
+use crate::attempts::Ran;
 use crate::config::ProjectCfg;
 use crate::providers::Account;
 use crate::Daemon;
 use mason_adapter_api::credit::{self, Commit, Credit, Wanted};
 use mason_landing::git;
+use mason_store::LaunchRow;
 use std::path::{Path, PathBuf};
+use std::sync::{Arc, Mutex};
 
 /// Is `a` a local model, whose commits the vendor's own line would credit wrongly?
 fn local(a: &Account) -> bool {
@@ -242,6 +245,19 @@ impl Check {
     }
 }
 
+/// The model the session being checked named itself: that of its attempt in a round of two
+/// (`ran`), else that of the run's newest launch. `None` while it named none. A model that was
+/// only asked for is not one: the adapter may have dropped it, and then told the session the
+/// CLI's bare name (task 4793, decision 4521).
+fn reported(ran: &Ran, launches: &[LaunchRow]) -> Option<String> {
+    let said = if ran.account.is_empty() {
+        launches.last().map(|l| l.reported_model.as_str())
+    } else {
+        Some(ran.reported.as_str())
+    };
+    said.filter(|m| !m.is_empty()).map(str::to_string)
+}
+
 /// The accounts that have run a session of `task`.
 fn worked_on(d: &Daemon, task: u64) -> Vec<&'static Account> {
     let mut names: Vec<String> = d
@@ -261,7 +277,8 @@ fn worked_on(d: &Daemon, task: u64) -> Vec<&'static Account> {
 }
 
 /// The check of the sessions of `task`'s run `run` on the project's account, or `None` when
-/// the project wants no such lines.
+/// the project wants no such lines. `ran` is what this attempt's sessions ran on.
+#[allow(clippy::too_many_arguments)]
 pub(crate) fn for_task(
     d: &std::sync::Arc<Daemon>,
     project: &ProjectCfg,
@@ -269,6 +286,7 @@ pub(crate) fn for_task(
     task: u64,
     run: u64,
     task_dir: &Path,
+    ran: Arc<Mutex<Ran>>,
     note: Note,
 ) -> Option<Check> {
     if project.agent().commit_credit_off {
@@ -279,18 +297,11 @@ pub(crate) fn for_task(
         .get()
         .iter()
         .find(|a| a.name == project.account)?;
-    // The model the run's session reported; `None` while MASON does not know it.
     let model = {
         let d = d.clone();
         move || {
-            d.store
-                .launches(run)
-                .unwrap_or_default()
-                .into_iter()
-                .rev()
-                .map(|l| l.reported_model)
-                .find(|m| !m.is_empty())
-                .or_else(|| Some(crate::longwait::facts(run).model()).filter(|m| !m.is_empty()))
+            let ran = ran.lock().unwrap_or_else(|e| e.into_inner()).clone();
+            reported(&ran, &d.store.launches(run).unwrap_or_default())
         }
     };
     let (d, known) = (d.clone(), model.clone());
@@ -532,6 +543,40 @@ mod tests {
         let head = g(p, &["rev-parse", "HEAD"]);
         add_missing(p, &before, &line, &[Wanted::Exact(line.clone())]);
         assert_eq!(g(p, &["rev-parse", "HEAD"]), head, "nothing is added twice");
+    }
+
+    #[test]
+    fn only_a_model_the_session_named_counts_as_known() {
+        let accounts = crate::providers::parse_providers(
+            "[provider.codex]\nadapter=\"codex\"\nbilling=\"subscription\"\n",
+        )
+        .unwrap();
+        let bare = Credit::parse("Codex <noreply@openai.com>").unwrap();
+        let takes_bare = |m: Option<String>| {
+            wanted(&accounts[0], &[], m.is_some())
+                .iter()
+                .any(|w| w.accepts(&bare))
+        };
+        let row = |model: &str, said: &str| LaunchRow {
+            model: model.into(),
+            reported_model: said.into(),
+            ..Default::default()
+        };
+        let none = Ran::default();
+        // Asked for, and named by an earlier session only: neither is this session's.
+        let rows = [row("sonnet", "sonnet"), row("gpt-asked", "")];
+        assert_eq!(reported(&none, &rows), None);
+        assert!(takes_bare(reported(&none, &rows)));
+        let rows = [row("gpt-asked", "gpt-ran")];
+        assert_eq!(reported(&none, &rows).as_deref(), Some("gpt-ran"));
+        assert!(!takes_bare(reported(&none, &rows)));
+        // In a round of two the newest launch may be the other attempt's.
+        let mine = Ran {
+            account: "codex".into(),
+            asked: "gpt-asked".into(),
+            ..Default::default()
+        };
+        assert_eq!(reported(&mine, &rows), None);
     }
 
     #[test]
