@@ -14,11 +14,8 @@ import androidx.compose.ui.platform.testTag
 import androidx.compose.ui.semantics.Role
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.unit.dp
-import mason.monitor.LandingCards
 import mason.monitor.LandingPreview
 import mason.monitor.MonitorModel
-import mason.monitor.Page
-import mason.monitor.TaskCardSize
 
 @OptIn(ExperimentalLayoutApi::class)
 @Composable
@@ -51,16 +48,21 @@ internal fun HomeLandingPreview(model: MonitorModel) {
         }
     }
     if (preview.moreProjects > 0) Text("+${preview.moreProjects} more projects", style = theme.small(color = theme.muted))
-    preview.waitingLine?.let { Text(it, style = theme.body(color = theme.muted)) }
+    preview.idleLine?.let { Text(it, style = theme.body(color = theme.muted)) }
 }
 
+/**
+ * One project (#4288): its problems a line each, its first running batches as the Landing page's compact
+ * cards, and the counts. A click opens the project on Landing; a batch card opens its page as it does there.
+ */
 @Composable
 private fun HomeLandingProject(model: MonitorModel, project: LandingPreview.Project, modifier: Modifier) {
     val theme = LocalTheme.current
     val shape = RoundedCornerShape(theme.radius)
+    fun open() = model.openLanding(project.name)
     Column(
         modifier.background(theme.accent.copy(alpha = 0.06f), shape)
-            .pointingHand().clickable(role = Role.Button) { model.openLanding(project.name) }
+            .pointingHand().clickable(role = Role.Button) { open() }
             .testTag("home:landing-project:${project.name}").padding(theme.spacing),
         verticalArrangement = Arrangement.spacedBy(theme.spacingSmall),
     ) {
@@ -69,25 +71,19 @@ private fun HomeLandingProject(model: MonitorModel, project: LandingPreview.Proj
             ExpressButton(model, project.name)
             Text("›", style = theme.small(color = theme.muted))
         }
-        // A click on a batch line opens that batch's page (#2988).
-        project.batchSummaries.forEachIndexed { i, line ->
-            val id = project.batchIds[i]
-            Text(line, style = theme.small(), modifier = Modifier.clickable(role = Role.Button) { model.go(LandingCards.batchRoute(id)) }
-                .testTag("home:landing-batch:$id"))
-        }
-        project.batchesWithSteps.forEach { key(model.project, model.homeFrom) { LandingStepStrip(it, model.daemonNow()) } }
         TestingPausedPill(model, project.name)
-        Text("${project.queuedCount} queued", style = theme.small(color = theme.muted))
-        project.attentionLines.forEach { Text(it, style = theme.small(color = theme.attention)) }
-        BoxWithConstraints(Modifier.fillMaxWidth()) {
-            val width = maxWidth
-            Column(verticalArrangement = Arrangement.spacedBy(theme.spacingSmall)) {
-                project.tasks.forEach { item ->
-                    TaskCard(LandingCards.taskContent(item), TaskCardSize.S, width = width, model = model,
-                        open = { model.go(Page.Task(it)) })
-                }
-            }
+        project.problems.forEach { ProblemText(model, project.name, it, oneLine = true) }
+        // The Landing page's own card, so a batch looks and opens the same in both places.
+        project.batches.forEach { card ->
+            key(card.id) { LandingBatchCard(model, card, "home:landing-batch:${card.id}") }
         }
-        if (project.moreTasks > 0) Text("+${project.moreTasks}", style = theme.small(color = theme.muted))
+        @Composable fun link(text: String, tag: String) {
+            Text(text, style = theme.small(color = theme.muted),
+                modifier = Modifier.pointingHand().clickable(role = Role.Button) { open() }.testTag(tag))
+        }
+        if (project.moreBatches > 0) {
+            link("+${project.moreBatches} more batches", "home:landing-more-batches:${project.name}")
+        }
+        link("${project.queuedCount} queued", "home:landing-queued:${project.name}")
     }
 }
