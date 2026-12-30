@@ -21,7 +21,7 @@ class LandingPagesTest {
         assertEquals(LandingRoute.Queue("my app"), LandingPages.route(LandingPages.queueRoute("my app").name))
         assertEquals("mason://landing/queue/my%20app", LandingPages.queueRoute("my app").url)
         assertEquals(LandingPages.queueRoute("my app"), Page.from("mason://landing/queue/my%20app"))
-        assertTrue(mason.v1.ViewKind.LANDING in Connection.subscribedViews(LandingPages.queueRoute("p")))
+        assertTrue(mason.v1.ViewKind.LANDING in MonitorConnection.subscribedViews(LandingPages.queueRoute("p")))
         assertNull(LandingPages.route("landing-batch:x"))
         assertNull(LandingPages.route("cpu"))
         assertEquals("Batch #7", LandingPages.title("landing-batch:7"))
