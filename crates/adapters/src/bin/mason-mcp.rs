@@ -14,7 +14,7 @@
 //! without applying it again (#2087). While a takeover marker exists (the updater writes it
 //! before `exec`, the new daemon removes it) a call waits up to 15 minutes for the controller.
 
-use mason_adapter_api::contract::{tool_spec, StepKind};
+use mason_adapter_api::contract::{tool_spec_for, StepKind};
 use mason_platform::net::UnixStream;
 use serde_json::{json, Value};
 use std::io::{BufRead, BufReader, Write};
@@ -204,12 +204,12 @@ fn main() {
             })),
             Some("tools/list") => {
                 let tools: Vec<Value> = step
-                    .map(|s| s.tools().to_vec())
-                    .unwrap_or_default()
+                    .map(|s| (s, s.tools()))
                     .into_iter()
-                    .filter(|t| only.as_ref().is_none_or(|o| o.iter().any(|x| x == t)))
-                    .filter_map(|t| {
-                        tool_spec(t).map(|(d, schema)| json!({"name": t, "description": d, "inputSchema": schema}))
+                    .flat_map(|(s, tools)| tools.iter().map(move |t| (s, *t)))
+                    .filter(|(_, t)| only.as_ref().is_none_or(|o| o.iter().any(|x| x == t)))
+                    .filter_map(|(s, t)| {
+                        tool_spec_for(s, t).map(|(d, schema)| json!({"name": t, "description": d, "inputSchema": schema}))
                     })
                     .collect();
                 reply(json!({"tools": tools}));

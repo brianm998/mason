@@ -5,7 +5,7 @@
 
 use crate::daemon::Daemon;
 use serde_json::{json, Value};
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
 
 const KEY: &str = "release_night";
 /// Changes of reason kept for one train in one night.
@@ -55,6 +55,10 @@ pub struct Night {
     pub order: Vec<String>,
     /// By `project/train`.
     pub trains: BTreeMap<String, Train>,
+    /// Projects the owner asked to build first tonight, in that order (task 4292).
+    pub first: Vec<String>,
+    /// Projects the owner asked not to build tonight.
+    pub skip: BTreeSet<String>,
 }
 
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
@@ -94,13 +98,20 @@ fn train_of(v: &Value) -> Train {
 
 /// The kept record; empty when there is none or it cannot be read.
 pub fn load(d: &Daemon) -> Record {
-    let v: Value = d
-        .store
-        .meta(KEY)
-        .ok()
-        .flatten()
-        .and_then(|s| serde_json::from_str(&s).ok())
+    parse(d.store.meta(KEY).ok().flatten().as_deref())
+}
+
+fn parse(text: Option<&str>) -> Record {
+    let v: Value = text
+        .and_then(|s| serde_json::from_str(s).ok())
         .unwrap_or_default();
+    let names = |v: &Value| {
+        v.as_array()
+            .into_iter()
+            .flatten()
+            .filter_map(|k| k.as_str().map(String::from))
+            .collect::<Vec<_>>()
+    };
     let nights = v["nights"]
         .as_array()
         .into_iter()
@@ -109,12 +120,9 @@ pub fn load(d: &Daemon) -> Record {
             day: n["day"].as_i64().unwrap_or(0),
             start_ms: n["start_ms"].as_u64().unwrap_or(0),
             end_ms: n["end_ms"].as_u64().unwrap_or(0),
-            order: n["order"]
-                .as_array()
-                .into_iter()
-                .flatten()
-                .filter_map(|k| k.as_str().map(String::from))
-                .collect(),
+            order: names(&n["order"]),
+            first: names(&n["first"]),
+            skip: names(&n["skip"]).into_iter().collect(),
             trains: n["trains"]
                 .as_object()
                 .into_iter()
@@ -126,7 +134,7 @@ pub fn load(d: &Daemon) -> Record {
     Record { nights }
 }
 
-pub(super) fn save(d: &Daemon, r: &Record) {
+fn text(r: &Record) -> String {
     let nights: Vec<Value> = r
         .nights
         .iter()
@@ -138,14 +146,74 @@ pub(super) fn save(d: &Daemon, r: &Record) {
                 .collect();
             json!({
                 "day": n.day, "start_ms": n.start_ms, "end_ms": n.end_ms,
-                "order": n.order, "trains": trains,
+                "order": n.order, "trains": trains, "first": n.first, "skip": n.skip,
             })
         })
         .collect();
-    let text = json!({ "nights": nights }).to_string();
-    if let Err(e) = d.store.edit_meta(KEY, move |old| {
-        (old.as_deref() != Some(text.as_str())).then_some(text)
-    }) {
-        tracing::warn!("cannot keep the release night's record: {e}");
+    json!({ "nights": nights }).to_string()
+}
+
+fn write(d: &Daemon, edit: impl FnOnce(Record) -> Record + Send + 'static) -> Result<(), String> {
+    d.store
+        .edit_meta(KEY, move |old| {
+            let new = text(&edit(parse(old.as_deref())));
+            (old.as_deref() != Some(new.as_str())).then_some(new)
+        })
+        .map_err(|e| format!("cannot keep the release night's record: {e}"))
+}
+
+/// Keep what the scheduler's tick saw and did. The owner's requests are the stored ones: one
+/// may have been made while the tick was starting a build.
+pub(super) fn save(d: &Daemon, r: &Record) {
+    let mut new = r.clone();
+    let saved = write(d, move |kept| {
+        for n in &mut new.nights {
+            if let Some(k) = kept.nights.iter().find(|k| k.day == n.day) {
+                n.first = k.first.clone();
+                n.skip = k.skip.clone();
+            }
+        }
+        let newest = new.nights.last().map(|n| n.day);
+        new.nights
+            .extend(kept.nights.into_iter().filter(|k| Some(k.day) > newest));
+        trim(&mut new);
+        new
+    });
+    if let Err(e) = saved {
+        tracing::warn!("{e}");
     }
+}
+
+fn trim(r: &mut Record) {
+    let extra = r.nights.len().saturating_sub(2);
+    r.nights.drain(..extra);
+}
+
+/// Change the requests of the night `at`, adding its record when there is none yet.
+pub(super) fn ask(
+    d: &Daemon,
+    at: mason_core::release_night::Night,
+    change: impl FnOnce(&mut Night) + Send + 'static,
+) -> Result<(), String> {
+    write(d, move |mut r| {
+        let i = match r.nights.iter().position(|n| n.day == at.day) {
+            Some(i) => i,
+            None => {
+                let i = r.nights.partition_point(|n| n.day < at.day);
+                r.nights.insert(
+                    i,
+                    Night {
+                        day: at.day,
+                        start_ms: at.start_ms,
+                        end_ms: at.end_ms,
+                        ..Default::default()
+                    },
+                );
+                i
+            }
+        };
+        change(&mut r.nights[i]);
+        trim(&mut r);
+        r
+    })
 }

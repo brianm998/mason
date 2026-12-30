@@ -67,7 +67,7 @@ lack what another account said.
 - Codex opens `codex://threads/<id>`, or `codex://threads/new`.
 
 **What the app cannot do:** it has none of MASON's tools (`ask`, `revise_steps` and the rest), so
-New Project, its plan, release setup and steps chats are refused. What is said in the app does not
+New Project, its plan, release setup, CI setup and steps chats are refused. What is said in the app does not
 come back into MASON's transcript. File work with `mason task add` and answer a question with
 `mason task answer`; MASON lands work only through its tasks. The read-only setting of a MASON chat
 does not apply there: the app's own permissions do.

@@ -408,12 +408,19 @@ pub(crate) fn targeted(
         .or_else(|| exits.first().cloned());
     let own = crate::greenreuse::own_exit_scripts(wt, &paths);
     if let Some(name) = exit.filter(|_| !exits.is_empty() || !own.is_empty()) {
-        let list = crate::landing::untested_exit_list(wt, &item.parent, &paths, &own);
-        if let Some(Ok((s, _))) = def
-            .testing
-            .suite(&name)
-            .map(|s| crate::suites::narrow_exit_for_landing(s, &list))
-        {
+        let finished = crate::exitcov::exit_times(&d.cfg.landing_dir(), &d.project(pid)?.id);
+        let narrowed = def.testing.suite(&name).map(|s| {
+            let list = crate::landing::untested_exit_list(
+                wt,
+                &item.parent,
+                &paths,
+                &own,
+                s.jobs,
+                &finished,
+            );
+            crate::suites::narrow_exit_for_landing(s, &list)
+        });
+        if let Some(Ok((s, _))) = narrowed {
             put(&mut out, capped(s));
             run.push(name);
         }

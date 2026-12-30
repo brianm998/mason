@@ -8,7 +8,7 @@ use mason_adapter_api::http::Recorded;
 use mason_adapter_api::kit::*;
 use mason_adapter_api::service::*;
 use mason_adapters::fakehost::{CommandCi, FakeHost};
-use mason_adapters::github::{workflow_problems, GitHub, TokenRef};
+use mason_adapters::github::{workflow_problems, GitHub, Kept, TokenRef};
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
 
@@ -2291,4 +2291,82 @@ fn post_commit_status_posts_the_context_and_state_on_the_sha() {
             .unwrap_err();
     assert_eq!(e.kind, ErrorKind::Auth);
     assert!(e.detail.contains("repo:status"), "{}", e.detail);
+}
+
+/// A `GitHub` of `o/r` with a token of its own text, over recorded answers.
+fn made(http: &Arc<Recorded>, dir: &std::path::Path, token: &str, kept: &Kept) -> GitHub {
+    let tok = dir.join(token);
+    std::fs::write(&tok, token).unwrap();
+    let api = "https://api.github.com";
+    GitHub::new(http.clone(), api, "o/r", TokenRef::File(tok)).with_kept(kept)
+}
+
+#[test]
+fn the_tokens_account_is_asked_once_for_all_the_githubs_that_share_what_was_kept() {
+    let d = tempfile::tempdir().unwrap();
+    let answer = |login: &str| serde_json::json!({"url": "/user", "response": {"status": 200, "body": {"login": login}}});
+    let script = serde_json::json!([answer("me"), answer("other")]).to_string();
+    let http = Arc::new(Recorded::from_json(&script).unwrap());
+    let kept = Kept::default();
+    for _ in 0..3 {
+        let g = made(&http, d.path(), "tok-a", &kept);
+        assert_eq!(g.own_login().as_deref(), Some("me"));
+    }
+    assert_eq!(http.requests().len(), 1);
+    // Another token is another account.
+    let g = made(&http, d.path(), "tok-b", &kept);
+    assert_eq!(g.own_login().as_deref(), Some("other"));
+    assert_eq!(http.requests().len(), 2);
+}
+
+#[test]
+fn releases_are_asked_again_with_their_etag_and_a_304_gives_the_last_answer() {
+    let d = tempfile::tempdir().unwrap();
+    let page = |tag: &str, etag: &str| {
+        serde_json::json!({"url": "/releases?", "response": {
+            "status": 200, "headers": {"ETag": etag}, "body": [{"tag_name": tag}]}})
+    };
+    let same = serde_json::json!({"url": "/releases?", "response": {"status": 304}});
+    let script = serde_json::json!([page("v1", "e1"), same, page("v2", "e2")]).to_string();
+    let http = Arc::new(Recorded::from_json(&script).unwrap());
+    let kept = Kept::default();
+    let tags: Vec<String> = (0..3)
+        .map(|_| {
+            let r = made(&http, d.path(), "tok", &kept).releases().unwrap();
+            r[0]["tag_name"].as_str().unwrap().to_string()
+        })
+        .collect();
+    assert_eq!(tags, ["v1", "v1", "v2"]);
+    let sent: Vec<Option<String>> = http
+        .requests()
+        .into_iter()
+        .map(|r| {
+            let h = r.headers.into_iter();
+            h.into_iter()
+                .find(|(k, _)| k == "If-None-Match")
+                .map(|(_, v)| v)
+        })
+        .collect();
+    assert_eq!(sent, [None, Some("e1".into()), Some("e1".into())]);
+}
+
+#[test]
+fn the_accounts_issues_name_their_repository_and_an_unreadable_one_is_an_error() {
+    let d = tempfile::tempdir().unwrap();
+    let issue = serde_json::json!({"number": 7, "updated_at": "2026-12-29T06:29:27Z",
+        "repository": {"full_name": "o/r"}});
+    let script = serde_json::json!([
+        {"url": "/issues?filter=all&state=all&sort=updated", "response": {
+            "status": 200, "headers": {"ETag": "e"}, "body": [issue]}},
+        {"url": "/issues?", "response": {"status": 304}},
+        {"url": "/issues?", "response": {"status": 200, "body": [{"number": 7}]}},
+    ])
+    .to_string();
+    let http = Arc::new(Recorded::from_json(&script).unwrap());
+    let g = made(&http, d.path(), "tok", &Kept::default());
+    let (marks, etag) = g.account_issues(None).unwrap().unwrap();
+    assert_eq!((marks[0].repo.as_str(), marks[0].number), ("o/r", 7));
+    assert_eq!(etag.as_deref(), Some("e"));
+    assert_eq!(g.account_issues(Some("e")).unwrap(), None);
+    assert!(g.account_issues(None).is_err());
 }

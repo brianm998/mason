@@ -640,8 +640,9 @@ fn the_nightly_runs_a_suite_green_elsewhere_and_its_times_sort_the_groups_again(
 }
 
 #[test]
-fn a_list_too_long_for_a_command_line_leaves_nothing_out_and_says_so() {
+fn a_list_too_long_for_a_command_line_leaves_out_the_slowest_that_fit() {
     // 1,500 slow tests with long names: their `--skip` words pass the limit of a command line.
+    // The higher the number, the longer the recorded time.
     let names: Vec<String> = (0..1500)
         .map(|i| format!("slow_{}_{i:04}", "x".repeat(80)))
         .collect();
@@ -653,7 +654,7 @@ fn a_list_too_long_for_a_command_line_leaves_nothing_out_and_says_so() {
             .collect::<String>()
     );
     let full: Vec<String> = names.iter().map(|n| format!("tests::{n}")).collect();
-    let mut times: Vec<(&str, u64)> = full.iter().map(|n| (n.as_str(), 60_000)).collect();
+    let mut times: Vec<(&str, u64)> = full.iter().map(String::as_str).zip(60_000..).collect();
     times.push(("tests::quick", 100));
     let fx = start(Setup {
         lib: Some(&lib),
@@ -661,9 +662,59 @@ fn a_list_too_long_for_a_command_line_leaves_nothing_out_and_says_so() {
         ..Default::default()
     });
     fx.landed();
-    assert_eq!(fx.runs("step"), ["-p pk --lib"], "{}", fx.logs());
+    let step = fx.runs("step");
+    assert_eq!(step.len(), 1, "{}", fx.logs());
+    let line = &step[0];
+    assert!(line.len() <= 96 * 1024, "{}", line.len());
+    assert!(runs_it(line, "tests::quick"));
+    let left: Vec<bool> = full.iter().map(|n| skips(line, n)).collect();
+    let kept = left.iter().filter(|l| **l).count();
+    assert!(kept > 0 && kept < full.len(), "{kept}");
+    // Exactly the slowest are left out.
+    assert!(left[full.len() - kept..].iter().all(|l| *l), "{kept}");
     let notes = fx.notes();
-    assert!(notes.contains("too long to pass"), "{notes}");
+    let said = format!("test groups: {kept} of 1501 picked tests left out");
+    assert!(notes.contains(&said), "{notes}");
+    let unfit = format!("{} more did not fit the command", full.len() - kept);
+    assert!(notes.contains(&unfit), "{notes}");
+}
+
+#[test]
+fn a_landing_list_too_long_leaves_out_the_slowest_that_fit() {
+    use crate::test_groups_landing as landing;
+    let names: Vec<String> = (0..1500)
+        .map(|i| format!("slow_{}_{i:04}", "x".repeat(80)))
+        .collect();
+    let a: String = std::iter::once("quick")
+        .chain(names.iter().map(String::as_str))
+        .map(|n| format!("#[test]\nfn {n}() {{}}\n"))
+        .collect();
+    let dir = tempfile::tempdir().unwrap();
+    let log = dir.path().join("ran");
+    let w = landing::world(&log, landing::LANDING, true, &a);
+    let mut times: Vec<(String, u64)> = names.iter().cloned().zip(60_000..).collect();
+    times.push(("quick".to_string(), 10));
+    let now = mason_daemon::daemon::now_ms();
+    w.d.store
+        .record_test_times("scratch", "cargo", "local", &times, now)
+        .unwrap();
+    let edited = landing::edit(&a);
+    landing::land(&w, w.task("one", &[("crates/a/src/lib.rs", &edited)]));
+    let ran = landing::ran(&log);
+    assert_eq!(ran.len(), 1, "{}", landing::notes(&w));
+    let line = &ran[0];
+    assert!(line.len() <= 96 * 1024, "{}", line.len());
+    assert!(!skips(line, "quick"));
+    let left: Vec<bool> = names.iter().map(|n| skips(line, n)).collect();
+    let kept = left.iter().filter(|l| **l).count();
+    assert!(kept > 0 && kept < names.len(), "{kept}");
+    // Exactly the slowest are left out.
+    assert!(left[names.len() - kept..].iter().all(|l| *l), "{kept}");
+    let notes = landing::notes(&w);
+    let said = format!("test groups: {kept} of 1501 picked tests left out");
+    assert!(notes.contains(&said), "{notes}");
+    let unfit = format!("{} more did not fit the command", names.len() - kept);
+    assert!(notes.contains(&unfit), "{notes}");
 }
 
 #[test]

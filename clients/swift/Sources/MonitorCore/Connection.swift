@@ -244,7 +244,7 @@ public final class MonitorConnection {
         if !model.visible { views = [.header, .sidebar] }
         else { switch model.page {
         case .task(let id): views.append(.taskDetail); taskId = id
-        case .landing: views.append(.landing)
+        case .landing, .landingQueue: views.append(.landing)
         case .landed: views.append(.landed)
         case .projects: views.append(contentsOf: [.projects, .landing])
         case .timeline: views.append(.timeline)
