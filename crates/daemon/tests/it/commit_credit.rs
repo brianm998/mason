@@ -11,7 +11,14 @@ use std::path::Path;
 use std::sync::Arc;
 
 const QWEN: &str = "Co-Authored-By: Qwen4 <noreply@qwen.ai>";
+/// A CI runner has no git identity, so every script that commits names one.
+const WHO: &str = "export GIT_AUTHOR_NAME=t GIT_AUTHOR_EMAIL=t@t \
+                   GIT_COMMITTER_NAME=t GIT_COMMITTER_EMAIL=t@t; ";
 const COMMIT: &str = "echo hello > hello.txt && git add -A && git commit -qm 'add hello'";
+
+fn commit_turn(script: &str) -> Value {
+    json!({"sh": format!("{WHO}{script}")})
+}
 
 /// A script whose stand-in signs nothing by itself.
 fn unsigned(develop: Vec<Value>) -> Value {
@@ -77,7 +84,7 @@ fn run(s: &Scratch, title: &str) -> (Arc<Daemon>, TaskId) {
 fn a_commit_without_the_models_line_is_refused_with_the_line_to_add() {
     let s = Scratch::new(
         "test -f hello.txt",
-        unsigned(vec![json!({"sh": COMMIT}), submit()]),
+        unsigned(vec![commit_turn(COMMIT), submit()]),
     );
     let (d, t) = run(&s, "Forget the line");
     let said = wait_refusal(&d);
@@ -92,7 +99,7 @@ fn a_local_models_commit_credited_to_claude_is_refused() {
     let claude = format!("{COMMIT} -m 'Co-Authored-By: Claude Code <noreply@anthropic.com>'");
     let s = Scratch::new(
         "test -f hello.txt",
-        unsigned(vec![json!({"sh": claude}), submit()]),
+        unsigned(vec![commit_turn(&claude), submit()]),
     );
     local_account(&s, "co_author = \"Qwen4 <noreply@qwen.ai>\"\n");
     let (d, t) = run(&s, "Claim to be Claude");
@@ -107,9 +114,9 @@ fn a_corrected_commit_is_accepted() {
     let s = Scratch::new(
         "test -f hello.txt",
         unsigned(vec![
-            json!({"sh": COMMIT}),
+            commit_turn(COMMIT),
             submit(),
-            json!({"sh": amend}),
+            commit_turn(&amend),
             submit(),
         ]),
     );
@@ -132,12 +139,12 @@ fn a_base_merge_and_masons_own_commits_are_not_checked() {
          git commit -qm 'the base moves' && git update-ref refs/remotes/origin/main HEAD && \
          git checkout -q $branch && git merge -q --no-edit origin/main"
     );
-    let mut explore = vec![json!({"sh": before})];
+    let mut explore = vec![commit_turn(before)];
     explore.extend(explore_turn().as_array().unwrap().clone());
     let s = Scratch::new(
         "test -f hello.txt",
         json!({"no_credit": true, "steps": {"explore": [explore],
-            "develop": [[{"sh": merge}, submit()]]}}),
+            "develop": [[commit_turn(&merge), submit()]]}}),
     );
     local_account(&s, "co_author = \"Qwen4 <noreply@qwen.ai>\"\n");
     let (d, t) = run(&s, "Merge the base");
@@ -176,7 +183,7 @@ fn an_account_without_a_credit_gets_no_session_and_says_why() {
 fn commit_credit_off_checks_nothing() {
     let s = Scratch::new(
         "test -f hello.txt",
-        unsigned(vec![json!({"sh": COMMIT}), submit()]),
+        unsigned(vec![commit_turn(COMMIT), submit()]),
     );
     s.write_project(
         "scratch",
