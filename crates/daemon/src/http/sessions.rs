@@ -256,6 +256,7 @@ async fn owner_session_show(
 
 async fn owner_session_post(
     Shared(d): Shared<Arc<Daemon>>,
+    crate::principal::Caller(principal): crate::principal::Caller,
     headers: axum::http::HeaderMap,
     Path(id): Path<u64>,
     Json(b): Json<Value>,
@@ -267,7 +268,7 @@ async fn owner_session_post(
     let answers = b["answers"].as_u64();
     let d2 = d.clone();
     d.pool
-        .run(move || crate::usersession::post_answering(&d2, id, &text, &who, answers))
+        .run(move || crate::usersession::post_from(&d2, id, &text, &who, answers, &principal))
         .await
         .map_err(pool_err)?
         .map_err(|e| fail(StatusCode::CONFLICT, e))?;
