@@ -2579,6 +2579,26 @@ fn test_limit_secs(local: bool, was: Option<u32>, set: Option<u64>) -> u64 {
     })
 }
 
+/// The [`Job::workers`] of a map job on a machine of `cores` cores. `shared` is a machine that
+/// does other work too (the coordinator, a node): a sixth of its cores, at least one and at most
+/// six, because each worker runs a whole integration test and then `llvm-cov export` (several
+/// threads, hundreds of MiB). One worker per core took a 36-core coordinator to 30 exports
+/// holding 21 GB and overloaded it for over half an hour (2026-12-29). A GitHub runner is the
+/// job's alone and keeps every core (0).
+fn map_workers(cores: usize, shared: bool) -> usize {
+    if shared {
+        (cores / 6).clamp(1, 6)
+    } else {
+        0
+    }
+}
+
+/// [`map_workers`] of this machine.
+fn workers_here(shared: bool) -> usize {
+    let cores = std::thread::available_parallelism().map_or(1, |n| n.get());
+    map_workers(cores, shared)
+}
+
 /// The environment variable that marks every process a measured test started (inherited by its
 /// descendants, also by those that moved to a session of their own). Its value is
 /// `<job pid>-<test number>`.
@@ -2729,7 +2749,8 @@ pub fn job_main() -> i32 {
         work_dir: &cwd.join("target/covmap-prof"),
         now_secs: now_secs(),
         go_on: &|| std::time::Instant::now() < deadline,
-        workers: 0,
+        // A node's job environment sets `MASON_NODE`; a GitHub runner's does not.
+        workers: workers_here(std::env::var_os("MASON_NODE").is_some()),
         prior: prior.as_ref(),
         changed: &changed,
         shard: (shard, shards),
@@ -4471,7 +4492,7 @@ fn make(
                 work_dir: &dir.join("prof"),
                 now_secs: now_secs(),
                 go_on: &|| !d.is_shutting_down(),
-                workers: 0,
+                workers: workers_here(true),
                 prior: old,
                 changed: &changed,
                 shard: (1, 1),
@@ -5364,6 +5385,15 @@ mod tests {
         );
         assert_eq!(m.file_hashes["crates/c/src/a.rs"], residue_hash(A_RS));
         assert_eq!(CoverageMap::decode(&m.encode()), Some(m));
+    }
+
+    #[test]
+    fn a_shared_machine_measures_few_tests_at_once_and_a_runner_one_per_core() {
+        for (cores, want) in [(1, 1), (5, 1), (6, 1), (12, 2), (18, 3), (36, 6), (128, 6)] {
+            assert_eq!(map_workers(cores, true), want, "{cores} cores");
+            // 0 is one per core (`collect`).
+            assert_eq!(map_workers(cores, false), 0, "{cores} cores");
+        }
     }
 
     #[test]
