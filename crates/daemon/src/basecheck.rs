@@ -829,7 +829,9 @@ fn file_group(
         if tests.len() > 1 { "each of them" } else { names.as_str() },
         s.cmd,
         s.log_tail,
-        s.follows.map_or(String::new(), |n| format!("\n\nFollow-up to task #{n}, which landed while this test was still red.")),
+        s.follows
+            .or_else(|| canceled_fix_of(d, tests))
+            .map_or(String::new(), |n| follow_note(d, n)),
         client_guard_note(&format!("{} {} {all}", s.step, s.cmd))
     );
     let body = with_regression_note(body);
@@ -841,6 +843,38 @@ fn file_group(
         Some(crate::incident::Filing::urgent(title, body))
     })
     .map(Fix::Task)
+}
+
+/// The canceled fix task a ledger entry of one of `tests` still names. The run that finds the
+/// test red may file the next fix before the re-run's follow-up does, and it names this one too.
+fn canceled_fix_of(d: &crate::daemon::Daemon, tests: &[String]) -> Option<u64> {
+    let w = d.world().ok()?;
+    d.store
+        .ledger()
+        .unwrap_or_default()
+        .into_iter()
+        .filter(|r| r.source != "owner" && r.source != "flaky" && tests.contains(&r.test))
+        .filter_map(|r| r.fix_task)
+        .find(|n| {
+            w.tasks
+                .get(&TaskId(*n))
+                .is_some_and(|t| t.state == State::Canceled)
+        })
+}
+
+/// What a follow-up's body says of the earlier fix task `n`.
+fn follow_note(d: &crate::daemon::Daemon, n: u64) -> String {
+    let canceled = d.world().is_ok_and(|w| {
+        w.tasks
+            .get(&TaskId(n))
+            .is_some_and(|t| t.state == State::Canceled)
+    });
+    let ended = if canceled {
+        "was canceled, and this test is still red"
+    } else {
+        "landed while this test was still red"
+    };
+    format!("\n\nFollow-up to task #{n}, which {ended}.")
 }
 
 /// The fix for `test` failing at `base`: the one already open, or a new urgent task.

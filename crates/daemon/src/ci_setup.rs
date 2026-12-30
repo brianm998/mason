@@ -3,7 +3,8 @@
 //! The CI setup chat (task 4596): the owner's session with an agent that connects a project's CI
 //! to MASON, or proposes a workflow when it has none. It is a [`Setup`] like the release setup
 //! (`setup_session`): an owner session of kind `ci-setup` that belongs to a project, a read-only
-//! checkout at the base, and the contract of `StepKind::CiSetup`.
+//! checkout at the base, and the contract of `StepKind::CiSetup`. Writing the registration's `[ci]`
+//! is `ci_connect` (task 4597).
 
 use crate::daemon::Daemon;
 use crate::setup_session::{self, Setup};

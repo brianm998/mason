@@ -277,11 +277,12 @@ compose = "done"
 android = "done"
 
 [feature.home-landing-preview]
-description = "Home previews up to three Landing project cards in Landing order, with batch tasks, queued counts and holds. A project opens its card on Landing and a task opens its task page"
+description = "Home previews up to three Landing project cards in Landing order, each with its problems one line each, up to three running batches as the Landing page's compact batch cards, the count of further batches and the queued count, then a line naming the idle projects. A project opens its card on Landing and a batch card opens its batch page"
 swift = "done"
 ios = "done"
-compose = "done"
+compose = "todo"
 android = "done"
+platform_reason = "The Compose monitor still draws batch lines, step strips and task cards; its own task brings it the compact batch cards. The Android phone app's older preview (batch lines and task cards) has not moved to the compact cards either"
 
 [feature.home-compilation]
 description = "Home's Compilation section: what holds a compile slot (and how long it has used no CPU), what waits for one and why, in line order (a landing marked), the CPU reading, what the daemon stopped lately, and a stepper for how many compiles may run at once"
@@ -503,21 +504,21 @@ ios = "done"
 android = "done"
 
 [feature.landing-batch-cards]
-description = "Each running batch on the Landing page is one small card, closest to landing on top (the daemon's order): its number, its task count, one line on what it is doing and a progress bar, with the warned or stuck colour and reason. A double-click (also Return, the 'Open batch' menu item and the accessibility action) on the Mac, or a tap on iPhone and iPad, opens the batch page; the batch's tasks, suites, CI, badges, steps and estimate are only there"
+description = "Each running batch on the Landing page is one small card, closest to landing on top (the daemon's order): its number, its task count, one line on what it is doing and a progress bar, with the warned or stuck colour and reason. A double-click (also Return, the 'Open batch' menu item and the accessibility action) on the Mac and in Compose, or a tap on iPhone and iPad, opens the batch page; the batch's tasks, suites, CI, badges, steps and estimate are only there"
 swift = "done"
-compose = "todo"
+compose = "done"
 ios = "done"
 android = "todo"
-platform_reason = "The Swift and iOS monitors share the small cards; the Compose monitor keeps its fuller batch block and the Android phone app lists tasks as lines"
+platform_reason = "The Swift, iOS and Compose monitors have the small cards; the Android phone app lists tasks as lines"
 android_reason = "Not in the Android phone app yet: it has no landing batch block or batch page for it"
 
 [feature.landing-queue-page]
 description = "A project's card on the Landing page shows the next two planned batches as small dashed cards (heading, task count, when it starts, else lands, else why it ends) and how many more tasks wait; they open the 'Landing queue' page with every planned group (badges, times, Close window) and unplanned task as task cards"
 swift = "done"
-compose = "todo"
+compose = "done"
 ios = "done"
 android = "todo"
-platform_reason = "The Swift and iOS monitors have the page; the Compose monitor lists the waiting tasks on the project card and the Android phone app lists tasks as lines"
+platform_reason = "The Swift, iOS and Compose monitors have the page; the Android phone app lists tasks as lines"
 android_reason = "Not in the Android phone app yet: it has no landing project card or queue page for it"
 
 [feature.landing-develop-red]
@@ -530,7 +531,7 @@ platform_reason = "The Android phone app has no landing card or batch page yet; 
 android_reason = "Not in the Android phone app yet: it has no landing batch screen for it"
 
 [feature.landing-conflict-plan]
-description = "Waiting tasks on the landing views show conflict badges (predicted, semantic, resolved ahead) with the evidence on hover or in the detail, a 'difficult' chip with its reason, and each batch line and batch page show the plan note and how many tasks it held out (Swift and iOS: the waiting tasks' badges are on the Landing queue page; the Landing page's batch card shows no plan note, the batch page does)"
+description = "Waiting tasks on the landing views show conflict badges (predicted, semantic, resolved ahead) with the evidence on hover or in the detail, a 'difficult' chip with its reason, and each batch line and batch page show the plan note and how many tasks it held out (the waiting tasks' badges are on the Landing queue page; the Landing page's batch card shows no plan note, the batch page does)"
 swift = "done"
 compose = "done"
 ios = "todo"
@@ -539,7 +540,7 @@ platform_reason = "Swift and Compose draw it first; the iOS and Android phone ap
 android_reason = "Not in the Android phone app yet: it has no landing batch screen for it"
 
 [feature.landing-batch-steps]
-description = "The batch page lists the steps the batch went through, earliest first: name, round (when there is more than one), local start time, duration (a live 'running for' on the open step) and outcome; fix-forward is a step of its own; the page header has the 'Nothing reported for' line; a running batch's card (a double-click on the Mac, a tap on iPhone and iPad, a click in Compose), or its line in Home's landing preview, opens the page"
+description = "The batch page lists the steps the batch went through, earliest first: name, round (when there is more than one), local start time, duration (a live 'running for' on the open step) and outcome; fix-forward is a step of its own; the page header has the 'Nothing reported for' line; a running batch's card (a double-click on the Mac and in Compose, a tap on iPhone and iPad), or its line in Home's landing preview, opens the page"
 swift = "done"
 compose = "done"
 ios = "done"
@@ -566,7 +567,7 @@ platform_reason = "The Swift, iOS and Compose monitors have the page; the Androi
 android_reason = "Not in the Android phone app yet: it has no landing batch page for it"
 
 [feature.landing-eta]
-description = "A running batch shows (Swift and iOS: on its batch page) when it lands if green and what each red round adds ('lands ~07:25 if green, +~40 min per red round'; while red it counts from the next round), and each planned group of the queue shows 'lands ~HH:MM'"
+description = "A running batch shows (on its batch page) when it lands if green and what each red round adds ('lands ~07:25 if green, +~40 min per red round'; while red it counts from the next round), and each planned group of the queue shows 'lands ~HH:MM'"
 swift = "done"
 compose = "done"
 ios = "done"
@@ -586,7 +587,7 @@ platform_reason = "Deliberate: the wide pages do not fit a phone; the iPad and d
 android_reason = "Deliberately not required: the Android phone app has its own navigation and the iOS series does not ask it to copy this"
 
 [feature.landing-batch-ci]
-description = "Each batch's CI is shown (Swift and iOS: on the batch page; Compose: under the batch on the landing page): per workflow the jobs queued, running, passed and failed (failed in the alert colour), 'queued for a runner' while none has started, and a link that opens the run's http(s) address"
+description = "Each batch's CI is shown (on the batch page): per workflow the jobs queued, running, passed and failed (failed in the alert colour), 'queued for a runner' while none has started, and a link that opens the run's http(s) address"
 swift = "done"
 compose = "done"
 ios = "done"
@@ -594,7 +595,7 @@ android = "todo"
 android_reason = "Not in the first Android phone app (stage 469): the Android module has no screen for it yet"
 
 [feature.landing-step-strip]
-description = "Each running batch shows the canonical landing steps with the current one's progress, time in step against its usual time, and a stuck step in the alert colour (Swift and iOS: on the batch page and Home's landing preview, not the Landing page's batch card; Compose: on the batch block too); the batch page lists every step and round"
+description = "Each running batch shows the canonical landing steps with the current one's progress, time in step against its usual time, and a stuck step in the alert colour (on the batch page and Home's landing preview, not the Landing page's batch card); the batch page lists every step and round"
 swift = "done"
 compose = "done"
 ios = "done"
@@ -626,7 +627,7 @@ ios = "done"
 android = "done"
 
 [feature.landing-batch-badges]
-description = "Every landing batch (Swift and iOS: on the batch page) and planned group shows its rank and priority, a client-only badge, and which batch or task it is kept apart from or waits on, with the reason (predicted conflict, overlap, lane, cap)"
+description = "Every landing batch (on the batch page) and planned group shows its rank and priority, a client-only badge, and which batch or task it is kept apart from or waits on, with the reason (predicted conflict, overlap, lane, cap)"
 swift = "done"
 ios = "done"
 compose = "done"
@@ -659,14 +660,14 @@ platform_reason = "The desktop monitors move to Express first; the iOS Land now 
 android_reason = "The Android monitor keeps its Land now buttons until a mobile follow-up"
 
 [feature.landing-close-window]
-description = "A Close window button on the next planned group (Swift and iOS: on the Landing queue page; Compose: on the Landing page) while it waits out the batch window, on owner devices where the daemon offers it (can_close_window): a one-line confirm, then the pending states; the group forms at once and lands the normal way, with its tests, no override and no debt (unlike Land now)"
+description = "A Close window button on the next planned group (on the Landing queue page) while it waits out the batch window, on owner devices where the daemon offers it (can_close_window): a one-line confirm, then the pending states; the group forms at once and lands the normal way, with its tests, no override and no debt (unlike Land now)"
 swift = "done"
 compose = "done"
 ios = "done"
 android = "done"
 
 [feature.landing-task-cards]
-description = "Landing shows tasks as cards (Swift and iOS: the planned and queued ones; a batch's tasks are on its page); a visible drag edge widens a project's card and its task cards grow"
+description = "Landing shows tasks as cards (the planned and queued ones on the Landing queue page; a batch's tasks are on its page); a visible drag edge widens a project's card and its task cards grow"
 swift = "done"
 ios = "done"
 compose = "done"

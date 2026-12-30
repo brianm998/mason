@@ -95,6 +95,7 @@ fn commit(d: &Arc<Daemon>, text: &str) -> Result<Vec<Account>, ApiError> {
     d.broker
         .sync_llm_accounts(&accounts, d.cfg.max_concurrent as u32);
     d.poke();
+    crate::locallive::ensure(d);
     Ok(accounts)
 }
 
@@ -113,6 +114,7 @@ pub fn reload_as(d: &Arc<Daemon>, who: &str) -> Result<usize, ApiError> {
     d.broker
         .sync_llm_accounts(&accounts, d.cfg.max_concurrent as u32);
     d.poke();
+    crate::locallive::ensure(d);
     if !who.is_empty() {
         crate::attention::intervene(
             d,

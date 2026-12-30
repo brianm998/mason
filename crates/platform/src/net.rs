@@ -317,6 +317,117 @@ mod winsock {
 }
 
 /// The same behaviour on both systems.
+/// A program's output, or `None` when it did not start, failed, or did not end within `limit`
+/// (it is then killed).
+pub fn output_within(
+    cmd: &mut std::process::Command,
+    limit: std::time::Duration,
+) -> Option<String> {
+    use std::io::Read;
+    use std::process::Stdio;
+    let mut child = cmd
+        .stdin(Stdio::null())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::null())
+        .spawn()
+        .ok()?;
+    let mut out = child.stdout.take()?;
+    // Read as it comes: a full pipe would block the program.
+    let reader = std::thread::spawn(move || {
+        let mut bytes = Vec::new();
+        let _ = out.read_to_end(&mut bytes);
+        bytes
+    });
+    let end = std::time::Instant::now() + limit;
+    let ok = loop {
+        match child.try_wait() {
+            Ok(Some(status)) => break status.success(),
+            Ok(None) if std::time::Instant::now() < end => {
+                std::thread::sleep(std::time::Duration::from_millis(5));
+            }
+            _ => {
+                let _ = child.kill();
+                let _ = child.wait();
+                break false;
+            }
+        }
+    };
+    if !ok {
+        return None;
+    }
+    let bytes = reader.join().ok()?;
+    Some(String::from_utf8_lossy(&bytes).into_owned())
+}
+
+/// The process listening on TCP `port` of this machine, when it can be told (one of this
+/// user's). `None` on Windows.
+pub fn listener_pid(port: u16, limit: std::time::Duration) -> Option<u32> {
+    #[cfg(target_os = "macos")]
+    {
+        let out = output_within(
+            std::process::Command::new("/usr/sbin/lsof").args([
+                "-nP",
+                &format!("-iTCP:{port}"),
+                "-sTCP:LISTEN",
+                "-Fp",
+            ]),
+            limit,
+        )?;
+        out.lines()
+            .find_map(|l| l.strip_prefix('p')?.parse::<u32>().ok())
+    }
+    #[cfg(all(unix, not(target_os = "macos")))]
+    {
+        let _ = limit;
+        let inodes: Vec<String> = ["/proc/net/tcp", "/proc/net/tcp6"]
+            .iter()
+            .filter_map(|p| std::fs::read_to_string(p).ok())
+            .flat_map(|t| listening_inodes(&t, port))
+            .map(|i| format!("socket:[{i}]"))
+            .collect();
+        if inodes.is_empty() {
+            return None;
+        }
+        std::fs::read_dir("/proc").ok()?.flatten().find_map(|e| {
+            let pid: u32 = e.file_name().to_str()?.parse().ok()?;
+            let fds = std::fs::read_dir(e.path().join("fd")).ok()?;
+            fds.flatten()
+                .filter_map(|f| std::fs::read_link(f.path()).ok())
+                .any(|l| inodes.iter().any(|i| l.as_os_str() == i.as_str()))
+                .then_some(pid)
+        })
+    }
+    #[cfg(not(unix))]
+    {
+        let _ = (port, limit);
+        None
+    }
+}
+
+/// The socket inodes listening on `port`, from the text of `/proc/net/tcp`.
+pub fn listening_inodes(text: &str, port: u16) -> Vec<u64> {
+    let want = format!(":{port:04X}");
+    text.lines()
+        .skip(1)
+        .filter_map(|l| {
+            let f: Vec<&str> = l.split_whitespace().collect();
+            (f.get(1)?.ends_with(&want) && *f.get(3)? == "0A").then(|| f.get(9)?.parse().ok())?
+        })
+        .collect()
+}
+
+#[cfg(test)]
+mod proc_net_tests {
+    #[test]
+    fn the_listening_socket_of_a_port() {
+        let t = "  sl local rem st\n\
+          0: 0100007F:1F90 00000000:0000 0A 00000000:00000000 00:00000000 00000000 501 0 4242 1\n\
+          1: 0100007F:1F90 0100007F:D2F0 01 00000000:00000000 00:00000000 00000000 501 0 4343 1\n";
+        assert_eq!(super::listening_inodes(t, 8080), vec![4242]);
+        assert!(super::listening_inodes(t, 80).is_empty());
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::{UnixListener, UnixStream};

@@ -81,3 +81,49 @@ fn a_landed_fix_puts_the_quarantine_on_probation_n_passes_lift_it_and_a_flake_ke
     }
     assert!(reason_of(&d, now + 3).is_none(), "lifted after N passes");
 }
+
+#[test]
+fn a_canceled_fix_puts_the_quarantine_on_probation_and_flakes_before_the_cancel_do_not_end_it() {
+    let s = Scratch::new("true", happy_script());
+    let d = s.start();
+    let pid = d.project_id_by_name("scratch").unwrap();
+    let now = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .unwrap()
+        .as_millis() as u64;
+    d.store.note_passing("unit", &["t".into()], now).unwrap();
+    for (task, ago) in [(1, 3), (2, 2), (3, 1)] {
+        d.store
+            .record_flaky("unit", "t", task, now - ago * DAY, false)
+            .unwrap();
+    }
+    consider_at(&d, pid, "unit", &["t".into()], now, &[vec![]]);
+    let fix = titled(&d, "flaky: unit t");
+    assert_eq!(fix.len(), 1);
+    d.emit(EventKind::Canceled {
+        task: fix[0].id,
+        delete_branch: false,
+    })
+    .unwrap();
+    let canceled = d.world().unwrap().tasks[&fix[0].id].state_entered_at.0;
+
+    lift_landed(&d);
+    let r = reason_of(&d, canceled).expect("still quarantined, not lifted by the cancel");
+    assert_eq!(probation_of(&r), Some(0), "{r}");
+    // The three flakes from before the cancel say nothing about it.
+    consider_at(&d, pid, "unit", &["t".into()], canceled + 1, &[vec![]]);
+    let r = reason_of(&d, canceled + 1).unwrap();
+    assert_eq!(probation_of(&r), Some(0), "{r}");
+    assert_eq!(titled(&d, "flaky: unit t").len(), 1);
+
+    // One after it does: off probation, with a new task.
+    d.store
+        .record_flaky("unit", "t", 9, canceled + 2, false)
+        .unwrap();
+    consider_at(&d, pid, "unit", &["t".into()], canceled + 3, &[vec![]]);
+    let r = reason_of(&d, canceled + 3).unwrap();
+    assert_eq!(probation_of(&r), None, "flaked on probation: {r}");
+    let tasks = titled(&d, "flaky: unit t");
+    assert_eq!(tasks.len(), 2);
+    assert_eq!(task_in(&r), Some(tasks[1].id.0), "{r}");
+}

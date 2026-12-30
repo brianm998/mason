@@ -773,6 +773,9 @@ pub fn view(d: &Daemon, now: u64, title: &dyn Fn(u64) -> String) -> UsageView {
                             windows.push(l);
                         }
                     }
+                    // A local model has no subscription limits and never will report
+                    // them (task 4743).
+                    None if a.local_model().is_some() || a.is_node_model() => {}
                     None => {
                         let w = Window {
                             id: spec.id.clone(),

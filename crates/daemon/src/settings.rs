@@ -312,9 +312,24 @@ pub fn set_project_as(
     change: &Value,
     caller: &crate::projsettings::Caller,
 ) -> Result<Value, Refused> {
+    set_project_expecting(d, name, change, caller, None)
+}
+
+/// [`set_project_as`] that writes only while the file still has the SHA-256 `expect` (the file
+/// a preview was made of).
+pub(crate) fn set_project_expecting(
+    d: &Daemon,
+    name: &str,
+    change: &Value,
+    caller: &crate::projsettings::Caller,
+    expect: Option<&str>,
+) -> Result<Value, Refused> {
     let _one = EDITING.lock().unwrap_or_else(|e| e.into_inner());
     let path = project_file(d, name);
     let old = std::fs::read_to_string(&path).map_err(|e| (404, format!("{name}: {e}")))?;
+    if expect.is_some_and(|h| h != crate::lan::sha256_hex(old.as_bytes())) {
+        return Err((409, format!("{name}: the registration changed meanwhile")));
+    }
     let mut doc: DocumentMut = old.parse().map_err(|e| bad(format!("{name}: {e}")))?;
     let mut rest = change.clone();
     let (mut set, mut preview, mut confirm) = (Map::new(), false, false);
