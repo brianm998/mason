@@ -14,11 +14,7 @@ use mason_scheduler::{Needs, Rank};
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::Arc;
 
-fn take(
-    d: &Arc<mason_daemon::Daemon>,
-    task: u64,
-    alive: &dyn Fn() -> bool,
-) -> Option<Lease> {
+fn take(d: &Arc<mason_daemon::Daemon>, task: u64, alive: &dyn Fn() -> bool) -> Option<Lease> {
     d.broker
         .acquire(
             TaskId(task),
