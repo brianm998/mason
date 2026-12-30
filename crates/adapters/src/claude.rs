@@ -2795,6 +2795,7 @@ mod tests {
         ])
     }
 
+    #[cfg(unix)]
     fn in_dir(step: StepKind, work: &Path) -> SessionSpec {
         let mut s = spec(step);
         s.workdir = work.to_path_buf();
@@ -2813,6 +2814,7 @@ mod tests {
     }
 
     /// What the settings file excludes; nothing is excluded without the key.
+    #[cfg(unix)]
     fn excluded(c: &AgentCommand) -> Vec<PathBuf> {
         settings_of(c)["claudeMdExcludes"]
             .as_array()
