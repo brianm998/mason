@@ -1,5 +1,6 @@
 #!/usr/bin/env bash
 # SPDX-License-Identifier: GPL-3.0-or-later
+# mason: alone
 # Stage 0 exit test: workspace builds, and the SPDX and DCO checks reject
 # deliberately bad samples while accepting good ones.
 set -euo pipefail

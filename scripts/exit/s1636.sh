@@ -90,6 +90,7 @@ billing = "free"
 server = "ollama"
 endpoint = "http://127.0.0.1:$port/v1"
 model = "qwen3-coder:30b"
+co_author = "Qwen3-Coder <noreply@qwen.ai>"
 TOML
 cat > "$root/c/projects/p1.toml" <<TOML
 path = "$root/repo"

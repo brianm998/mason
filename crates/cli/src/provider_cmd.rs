@@ -59,6 +59,7 @@ const KEYS: &[(&str, Kind)] = &[
     ("cycle_day", Kind::Whole),
     ("purchased", Kind::Bool),
     ("model", Kind::Text),
+    ("co_author", Kind::Text),
     ("endpoint", Kind::Text),
     ("server", Kind::Text),
     ("node", Kind::Text),
@@ -122,7 +123,73 @@ pub fn add_body(rest: &mut Vec<String>) -> Result<Value, String> {
     Ok(Value::Object(m))
 }
 
-fn list_text(r: &Value) -> String {
+/// The line a local model account gets from `GET /providers/live` (task 4743).
+fn live_text(p: &Value) -> String {
+    let has = |k: &str| p[k].as_bool().unwrap_or(false);
+    let num = |k: &str| p[k].as_f64().unwrap_or(0.0);
+    let whole = |k: &str| mason_pipeline::uint(&p[k]).unwrap_or(0);
+    if !has("up") {
+        let why = p["downReason"].as_str().unwrap_or("");
+        return format!("model server not answering: {why}");
+    }
+    let mut v = vec![];
+    if has("hasRequestsRunning") {
+        let n = whole("requestsRunning");
+        v.push(format!("{n} request{}", if n == 1 { "" } else { "s" }));
+        if whole("requestsWaiting") > 0 {
+            v.push(format!("{} waiting", whole("requestsWaiting")));
+        }
+    }
+    let mac = has("hasMachineGpu").then(|| format!("Mac {:.0}%", num("machineGpuPercent")));
+    match (has("hasGpu"), mac) {
+        (true, Some(m)) => v.push(format!("GPU {:.0}% ({m})", num("gpuPercent"))),
+        (true, None) => v.push(format!("GPU {:.0}%", num("gpuPercent"))),
+        (false, Some(m)) => v.push(format!("GPU ({m})")),
+        (false, None) => {}
+    }
+    if has("hasCpu") {
+        v.push(format!(
+            "CPU {:.1} of {} cores",
+            num("cpuCoresUsed"),
+            whole("cores")
+        ));
+    }
+    let gb = |k: &str| whole(k) as f64 / f64::from(1 << 30);
+    if has("hasMemoryUsed") && has("hasMemoryMax") {
+        v.push(format!(
+            "{:.0} of {:.0} GB",
+            gb("memoryUsedBytes"),
+            gb("memoryMaxBytes")
+        ));
+    } else if has("hasMemoryUsed") {
+        v.push(format!("{:.0} GB", gb("memoryUsedBytes")));
+    }
+    if has("hasLastGenerationTps") {
+        v.push(format!("{:.0} tok/s", num("lastGenerationTps")));
+    } else if has("hasGenerationTps") {
+        v.push(format!("{:.0} tok/s", num("generationTps")));
+    }
+    let shared: Vec<&str> = p["sharedWith"]
+        .as_array()
+        .into_iter()
+        .flatten()
+        .filter_map(Value::as_str)
+        .collect();
+    if !shared.is_empty() {
+        v.push(format!("process shared with {}", shared.join(", ")));
+    }
+    if let Some(why) = p["notMeasuredReason"].as_str().filter(|w| !w.is_empty()) {
+        v.push(why.to_string());
+    }
+    if v.is_empty() {
+        "running".into()
+    } else {
+        format!("running: {}", v.join(", "))
+    }
+}
+
+/// `provider list` as text; `live` is `GET /providers/live`, or null where there is none.
+fn list_text(r: &Value, live: &Value) -> String {
     let mut out = String::new();
     for (i, p) in r["providers"].as_array().into_iter().flatten().enumerate() {
         let s = |k: &str| p[k].as_str().unwrap_or("").to_string();
@@ -142,6 +209,14 @@ fn list_text(r: &Value) -> String {
             },
             s("description"),
         ));
+        let now = live["providers"]
+            .as_array()
+            .into_iter()
+            .flatten()
+            .find(|l| l["name"] == p["name"]);
+        if let Some(l) = now {
+            out.push_str(&format!("   {}\n", live_text(l)));
+        }
         let serving: Vec<String> = p["serving"]
             .as_array()
             .into_iter()
@@ -221,7 +296,9 @@ pub fn run(d: &Daemon, mut rest: Vec<String>, json_out: bool) -> Result<i32, Str
                 if json_out {
                     format!("{r:#}\n")
                 } else {
-                    list_text(&r)
+                    // A daemon that cannot say leaves the list as it is.
+                    let live = call("GET", "/providers/live", None).unwrap_or(Value::Null);
+                    list_text(&r, &live)
                 }
             );
         }
@@ -427,6 +504,25 @@ mod tests {
             b,
             json!({"name": "fake", "adapter": "claude", "billing": "free", "sessions": 2, "warn_at": 0.5})
         );
+    }
+
+    #[test]
+    fn a_local_account_gets_a_line_of_what_runs() {
+        let gb = |n: u64| (n << 30).to_string();
+        let up = json!({"name": "m", "up": true, "hasRequestsRunning": true, "requestsRunning": 1,
+            "hasGpu": true, "gpuPercent": 70.2, "hasMachineGpu": true, "machineGpuPercent": 72.0,
+            "hasCpu": true, "cpuCoresUsed": 1.1, "cores": 36,
+            "hasMemoryUsed": true, "memoryUsedBytes": gb(59),
+            "hasMemoryMax": true, "memoryMaxBytes": gb(100),
+            "hasLastGenerationTps": true, "lastGenerationTps": 58.0});
+        assert_eq!(
+            live_text(&up),
+            "running: 1 request, GPU 70% (Mac 72%), CPU 1.1 of 36 cores, 59 of 100 GB, 58 tok/s"
+        );
+        let r = json!({"providers": [{"name": "m"}]});
+        let live = json!({"providers": [{"name": "m", "up": false, "downReason": "gone"}]});
+        assert!(list_text(&r, &live).contains("model server not answering: gone"));
+        assert!(!list_text(&r, &Value::Null).contains("model server"));
     }
 
     #[test]

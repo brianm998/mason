@@ -428,6 +428,17 @@ impl Runner {
             return Ok(self.combined_lint(&r, vr, &prefix, floor));
         }
 
+        // A compile red of a suite that is no lint (`windows-check`): its errors name their files.
+        // When they pin nobody the red is searched as any other.
+        if compile_red_text(vr, r.log_dir)
+            .and_then(|t| compile_error_files(&t, &self.union_files()))
+            .is_some()
+        {
+            if let Red::Remove(out) = self.combined_lint(&r, vr, &prefix, false) {
+                return Ok(Red::Remove(out));
+            }
+        }
+
         let failed: Vec<String> = vr.failed.iter().cloned().collect();
         let all_named = |vr: &crate::suites::OverRun| {
             !vr.failed.is_empty()
@@ -482,6 +493,7 @@ impl Runner {
             }
             vr.failed = again.failed;
             vr.failing = again.failing;
+            vr.ci_failing = again.ci_failing;
             vr.unfinished = again.unfinished;
             vr.timed_out = again.timed_out;
             vr.notes = again.notes;
@@ -497,7 +509,9 @@ impl Runner {
         }
 
         // By author: a member added or edited the failing tests.
-        if let Some(found) = self.blame_by_author(vr, r.active, r.batch.int_wt, &r.asm.base_tip) {
+        if let Some(found) =
+            self.blame_by_author(&vr.failing, r.active, r.batch.int_wt, &r.asm.base_tip)
+        {
             let cured = found.suspected.is_empty()
                 || self.cured_without(
                     r.def,

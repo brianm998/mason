@@ -1,5 +1,6 @@
 #!/usr/bin/env bash
 # SPDX-License-Identifier: GPL-3.0-or-later
+# mason: alone
 # Stage 2837 exit test: `mason new --design --prompt-file <multi-paragraph file>` against a test
 # daemon (scripted stand-in agent) opens a design-mode session whose first message holds every
 # paragraph of the file; `--design --skeleton` is refused; the new in-chat commands answer.

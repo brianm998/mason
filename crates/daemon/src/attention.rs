@@ -1170,8 +1170,13 @@ fn entry_project(
 /// stays while there is no task to point it at.
 fn file_missing_fixes(d: &Arc<Daemon>, now: u64) {
     let Ok(w) = d.world() else { return };
+    let owed = crate::suites::owed_reruns(d);
     for (r, state) in stale_entries(d, &w, now) {
         if !matches!(state, None | Some(State::Canceled)) {
+            continue;
+        }
+        // A canceled fix is first owed one re-run; only a red one files the next.
+        if owed.iter().any(|(_, s, t)| *s == r.suite && *t == r.test) {
             continue;
         }
         let Some(pid) = entry_project(d, &w, &r) else {
@@ -1250,6 +1255,7 @@ fn file_freeze_fixes(d: &Arc<Daemon>, w: &mason_engine::World, pid: ProjectId, n
 /// The periodic pass: file what a stale known-red entry lacks, hold landing to the known-red
 /// ceiling, then bring the alerts up to date.
 pub fn alert_pass(d: &Arc<Daemon>) -> (Vec<String>, Vec<String>) {
+    let _ = d.store.ledger_adopt_exhausted();
     file_missing_fixes(d, now_ms());
     known_red_ceiling_pass(d, now_ms());
     crate::suites::resume_owed_reruns(d);
@@ -1323,6 +1329,8 @@ fn cause_key(r: &mason_store::LedgerRow) -> String {
 /// Does `known_red_max` count the entry? An unexpired base-red one, except one the exit-script
 /// coverage job put there (task 3745): no landing caused it lately and it has a fix task, so
 /// dozens of old failures becoming visible at once must not freeze landing.
+/// A `mason:exhausted` entry (source `exhausted`) never counts: clearing it must not freeze
+/// landing.
 fn counts_toward_ceiling(r: &mason_store::LedgerRow, now: u64) -> bool {
     r.source == "base" && r.expires_at > now && r.owner != crate::exitcov_reds::LEDGER_OWNER
 }
@@ -1897,7 +1905,7 @@ fn ceiling_alerts(d: &Daemon, w: &mason_engine::World) -> Vec<(String, String, S
             format!("frozen-rerun:{}", p.id),
             "landing".to_string(),
             format!(
-                "{}: frozen: {n} entries waiting on their re-runs (known_red_max = {max}); every fix task has landed, so landing is not held{named}",
+                "{}: frozen: {n} entries waiting on their re-runs (known_red_max = {max}); every fix task has landed or been canceled, so landing is not held{named}",
                 p.id
             ),
         ));

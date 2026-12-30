@@ -112,6 +112,9 @@ export SSH_SHIM_LOG="$root/ssh.log" GIT_SSH_COMMAND="$root/ssh-shim" GIT_ALLOW_P
 export CODEX_HOME="$root/codex-home"
 mkdir -p "$CODEX_HOME"
 
+# The "stamp" command step's commit is no agent's, so it carries no co-author line, and "polish"
+# submits on top of it: the commit credit check must look only at polish's own commits (s4660).
+
 # The scripted Codex. Per invocation, in order, in the develop worktree:
 #   1 dies at once (a crash)  -> the ladder retries on the next model, a fresh session
 #   2 replays the plain fixture and submits nothing -> nudged by `codex exec resume <thread> -`

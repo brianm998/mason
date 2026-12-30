@@ -1,5 +1,6 @@
 #!/usr/bin/env bash
 # SPDX-License-Identifier: GPL-3.0-or-later
+# mason: alone
 # s2130 exit test (D5): the downloads line, sparkline and tracking text on the Releases card in both
 # monitors, and the feature parity check with release-downloads-card done.
 set -euo pipefail

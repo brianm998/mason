@@ -568,6 +568,9 @@ ci_jobs = ["windows"]
 # Explicit, so a selection that cannot finish stops at a known limit; the runner's `not run` lines
 # then hold the batch instead of being bisected as a red (#2398).
 timeout = "20m"
+# Up to four scripts at once (decision 4218). A script that cannot run beside others carries the
+# line `# mason: alone` (decision 4500).
+jobs = 4
 command = '''MASON_TEST_MIN_WAIT_S=${MASON_TEST_MIN_WAIT_S:-540} bash "${MASON_GATES:-.}/scripts/run-changed-exit-scripts.sh"'''
 parser = "regex"
 pass_regex = '^PASS (.+)$'

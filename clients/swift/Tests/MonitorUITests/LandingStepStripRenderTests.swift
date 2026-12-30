@@ -60,7 +60,7 @@ final class LandingStepStripRenderTests: XCTestCase {
         card.items = [.with { $0.task = 1; $0.key = "#1"; $0.project = "mason"; $0.status = "in_batch"; $0.batch = 9 }]
         let preview = LandingPreview(cards: [card])
         let p = try XCTUnwrap(preview.projects.first)
-        XCTAssertEqual(p.batchSeverities, ["stuck"])
-        XCTAssertEqual(p.batches.first?.steps.count, 7)
+        XCTAssertEqual(p.batches.map(\.severity), ["stuck"])
+        XCTAssertEqual(p.batches.first?.reason, stuck().severityReason)
     }
 }

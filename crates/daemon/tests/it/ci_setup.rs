@@ -4,10 +4,16 @@
 //! contract. The agent is scripted; nothing here waits for a time, only for the events the session
 //! stores.
 
+use crate::ci_fetch::Fake;
 use crate::support;
+use mason_adapter_api::http::Curl;
+use mason_adapters::github::{GitHub, TokenRef};
+use mason_core::access::Principal;
 use mason_core::TrustSource;
 use mason_daemon::daemon::now_ms;
-use mason_daemon::{ci_setup as cs, setup_session, usersession as us, Daemon};
+use mason_daemon::views::Ctx;
+use mason_daemon::{ci_connect, ci_setup as cs, setup_session, usersession as us, Daemon};
+use mason_protocol::{CiSetup, ViewKind};
 use serde_json::{json, Value};
 use std::sync::Arc;
 use support::*;
@@ -212,4 +218,282 @@ fn the_seed_names_the_base_branchs_workflows_and_open_tasks() {
         !seed.contains("{test_cmd}") && !seed.contains("{project}"),
         "{seed}"
     );
+}
+
+// ---- connect_ci (task 4597) ------------------------------------------------------------------
+
+const TOKEN: &str = "ghp_fetch_test_token_0123456789";
+
+/// A project whose remote reads as `o/r` on GitHub and whose `[tracker]` holds a token reference for it, against a fake GitHub.
+struct Connect {
+    s: Scratch,
+    d: Arc<Daemon>,
+    fake: Fake,
+    sid: u64,
+}
+
+fn connect_world(tracker: bool, definition: &str, turns: Value) -> Connect {
+    let fake = Fake::start();
+    let s = Scratch::new("true", json!({"steps": {"ci-setup": turns}}));
+    let token = fake.dir.path().join("token");
+    // The fake's address, as `[ci] api` will carry it.
+    let section = fake.ci_section();
+    let api = section
+        .lines()
+        .find_map(|l| l.strip_prefix("api = "))
+        .unwrap()
+        .to_string();
+    let extra = if tracker {
+        format!(
+            "# the tracker of this project\n[tracker]\nkind = \"github\"\napi = {api}\n\
+             repo = \"o/r\"\ntoken = \"file:{}\"\n",
+            token.display()
+        )
+    } else {
+        "# no token reference here\n".to_string()
+    };
+    s.write_project("scratch", "true", &extra);
+    if !definition.is_empty() {
+        s.push_files(&[(".mason/mason.toml", definition)], "Watch CI");
+        sh(&s.repo, &["fetch", "-q", "origin"]);
+    }
+    // Nothing fetches from GitHub here: the proxy refuses it.
+    sh(
+        &s.repo,
+        &["config", "remote.origin.proxy", "http://127.0.0.1:1"],
+    );
+    let url = "https://github.com/o/r.git";
+    sh(&s.repo, &["remote", "set-url", "origin", url]);
+    let d = s.start_with(|c| c.owner_names = vec!["brian".to_string()]);
+    let sid = sid_of(&cs::start(&d, "scratch", "brian").unwrap());
+    wait_idle(&d, sid);
+    Connect { s, d, fake, sid }
+}
+
+impl Connect {
+    fn file(&self) -> String {
+        std::fs::read_to_string(self.s.config_dir.join("projects/scratch.toml")).unwrap()
+    }
+
+    fn has_ci(&self) -> bool {
+        let pid = self.d.project_id_by_name("scratch").unwrap();
+        self.d.project(pid).unwrap().services.ci.is_some()
+    }
+
+    /// The owner (or `who`) sends `text`, answering `card`; waits for the turn that follows.
+    fn say(&self, who: &str, text: &str, card: Option<u64>) {
+        let turns = self.turns();
+        us::post_answering(&self.d, self.sid, text, who, card).unwrap();
+        wait_for("the reply to the message", 60, || {
+            self.turns() > turns
+                && self.d.store.owner_session(self.sid).unwrap().unwrap().state == "open"
+        });
+    }
+
+    fn turns(&self) -> u32 {
+        self.d.store.owner_session(self.sid).unwrap().unwrap().turns
+    }
+
+    /// The ids of the proposal cards, oldest first.
+    fn proposals(&self) -> Vec<u64> {
+        let rows = self.d.store.owner_messages(self.sid, 0).unwrap();
+        rows.iter()
+            .filter(|m| m.kind == "choices" && m.meta.contains("connect_ci"))
+            .map(|m| m.id)
+            .collect()
+    }
+
+    fn chat(&self) -> String {
+        let rows = self.d.store.owner_messages(self.sid, 0).unwrap();
+        rows.iter()
+            .map(|m| format!("{} {}\n", m.text, m.meta))
+            .collect()
+    }
+
+    fn progress(&self, step: &str) -> String {
+        let row = self.d.store.owner_session(self.sid).unwrap().unwrap();
+        ci_connect::progress(&self.d, &row)
+            .into_iter()
+            .find(|(n, _)| *n == step)
+            .unwrap()
+            .1
+    }
+
+    fn card_setup(&self) -> CiSetup {
+        let world = self.d.world().unwrap();
+        let view = Ctx::new(&self.d, &world)
+            .view(ViewKind::Projects, "", 0, "", 0, 0)
+            .and_then(|v| v.body);
+        match view {
+            Some(mason_protocol::view::Body::Projects(mut p)) => {
+                p.cards.remove(0).ci.unwrap().setup()
+            }
+            other => panic!("no projects view: {other:?}"),
+        }
+    }
+}
+
+fn propose_turn() -> Value {
+    json!([
+        {"call": {"tool": "connect_ci", "args": {"workflow": "ci.yml"}}},
+        {"say": "Connect CI"}
+    ])
+}
+
+#[test]
+fn connect_writes_the_ci_section_only_after_the_owner_chooses_it() {
+    let other = json!([
+        {"call": {"tool": "offer_choices", "args": {"question": "Unrelated?",
+            "options": [{"label": "Connect CI"}, {"label": "No"}], "recommended": 0}}},
+        {"say": "Asked."}
+    ]);
+    let c = connect_world(
+        true,
+        "",
+        json!([propose_turn(), other, [{"say": "ok"}], [{"say": "ok"}], [{"say": "done"}]]),
+    );
+    // The agent's call and its own words changed nothing.
+    let before = c.file();
+    assert!(!before.contains("[ci]"), "{before}");
+    let card = c.proposals()[0];
+    let chat = c.chat();
+    assert!(chat.contains("+ kind = \"github-actions\""), "{chat}");
+    assert!(!chat.contains(TOKEN), "{chat}");
+    // A message that is not from the owner applies nothing, and neither does the owner's click
+    // on another card that happens to offer the same words.
+    let _ = us::post_answering(&c.d, c.sid, "Connect CI", "mallory", Some(card));
+    wait_idle(&c.d, c.sid);
+    let others =
+        c.d.store
+            .owner_messages(c.sid, 0)
+            .unwrap()
+            .iter()
+            .filter(|m| m.kind == "choices" && !m.meta.contains("connect_ci"))
+            .map(|m| m.id)
+            .next_back()
+            .expect("the agent's own card");
+    c.say("brian", "Connect CI", Some(others));
+    // Typed words answer the newest card only, which is not the proposal.
+    c.say("brian", "Connect CI", None);
+    assert_eq!(c.file(), before);
+    assert!(!c.has_ci());
+
+    c.say("brian", "Connect CI", Some(card));
+    let after = c.file();
+    assert!(after.starts_with(&before), "{after}");
+    assert!(after.contains("# the tracker of this project"), "{after}");
+    for line in [
+        "[ci]",
+        "kind = \"github-actions\"",
+        "repo = \"o/r\"",
+        "poll_s = 60",
+        "workflow = \"ci.yml\"",
+    ] {
+        assert!(after.contains(line), "{line}: {after}");
+    }
+    assert!(c.has_ci(), "loaded without a restart");
+    assert_eq!(c.progress("connected"), "done");
+}
+
+#[test]
+fn connect_refuses_when_the_runs_cannot_be_read_and_writes_nothing() {
+    let none = connect_world(false, "", json!([propose_turn()]));
+    assert!(none.proposals().is_empty());
+    assert!(
+        none.chat().contains("no token reference for o/r"),
+        "{}",
+        none.chat()
+    );
+    assert!(!none.file().contains("[ci]"));
+
+    let c = connect_world(true, "", json!([[{"say": "ready"}], propose_turn()]));
+    c.fake.put("runs-floor-fault", "status:403");
+    let before = c.file();
+    c.say("brian", "Connect it", None);
+    assert!(c.proposals().is_empty());
+    let chat = c.chat();
+    let reference = format!("file:{}", c.fake.dir.path().join("token").display());
+    assert!(chat.contains("CI not connected"), "{chat}");
+    assert!(chat.contains(&reference), "{chat}");
+    assert!(!chat.contains(TOKEN), "{chat}");
+    assert_eq!(c.file(), before);
+    assert!(!c.has_ci());
+}
+
+#[test]
+fn connect_never_replaces_a_ci_section_or_applies_a_stale_proposal() {
+    let c = connect_world(
+        true,
+        "",
+        json!([propose_turn(), [{"say": "ok"}], [{"say": "ok"}], [{"say": "ok"}]]),
+    );
+    let path = c.s.config_dir.join("projects/scratch.toml");
+    let first = c.proposals()[0];
+    // The registration changes after the preview: a new preview, nothing written.
+    let edited = format!("# edited after the preview\n{}", c.file());
+    std::fs::write(&path, &edited).unwrap();
+    c.say("brian", "Connect CI", Some(first));
+    assert_eq!(c.file(), edited);
+    let cards = c.proposals();
+    assert_eq!(cards.len(), 2, "{}", c.chat());
+    // The older proposal applies nothing.
+    c.say("brian", "Connect CI", Some(first));
+    assert_eq!(c.file(), edited);
+
+    // A [ci] the owner wrote meanwhile stays, from the chat and from the terminal.
+    let theirs =
+        format!("{edited}\n[ci]\nkind = \"command\"\ntrigger = \"true\"\nstatus = \"true\"\n");
+    std::fs::write(&path, &theirs).unwrap();
+    c.say("brian", "Connect CI", Some(cards[1]));
+    assert_eq!(c.file(), theirs);
+    let e = ci_connect::connect(&c.d, "scratch", "brian", &Principal::OwnerLocal).unwrap_err();
+    assert_eq!(e.0, 409, "{}", e.1);
+    let e = ci_connect::propose(&c.d, c.sid, &json!({})).unwrap_err();
+    assert!(e.contains("already"), "{e}");
+    assert_eq!(c.file(), theirs);
+}
+
+#[test]
+fn the_first_reading_ends_the_setup_on_the_card() {
+    let definition = format!("{}\n[watch.ci]\nenabled = true\n", support::lw::def());
+    let c = connect_world(true, &definition, json!([propose_turn()]));
+    let run = json!([{"id": 7, "name": "CI", "head_sha": "abc", "status": "completed",
+        "conclusion": "success", "event": "push", "created_at": "2026-12-01T00:00:00Z",
+        "html_url": "https://github.com/o/r/actions/runs/7"}]);
+    c.fake.put("runs.json", run.to_string());
+    c.fake.put(
+        "jobs-7.json",
+        json!([{"id": 70, "name": "linux", "status": "completed", "conclusion": "success"}])
+            .to_string(),
+    );
+    assert_eq!(c.card_setup(), CiSetup::SettingUp);
+    // From the terminal, owner only.
+    let agent = Principal::Agent { run: 1, task: 1 };
+    let e = ci_connect::connect(&c.d, "scratch", "brian", &agent).unwrap_err();
+    assert_eq!(e.0, 403);
+    ci_connect::connect(&c.d, "scratch", "brian", &Principal::OwnerLocal).unwrap();
+    assert!(c.has_ci());
+    assert_eq!(c.progress("connected"), "done");
+
+    let pid = c.d.project_id_by_name("scratch").unwrap();
+    let rules =
+        c.d.current_def(pid)
+            .watch_ci
+            .clone()
+            .expect("the watch is on");
+    let section = c.fake.ci_section();
+    let api = section
+        .lines()
+        .find_map(|l| l.strip_prefix("api = "))
+        .unwrap()
+        .trim_matches('"');
+    let token = TokenRef::File(c.fake.dir.path().join("token"));
+    let gh = GitHub::new(Arc::new(Curl::default()), api, "o/r", token);
+    mason_daemon::ci_watch::pass(&c.d, pid, &rules, &gh, now_ms()).unwrap();
+    assert_eq!(c.progress("first_reading"), "done");
+    assert_eq!(
+        c.d.store.owner_session(c.sid).unwrap().unwrap().state,
+        "open"
+    );
+    assert_eq!(c.card_setup(), CiSetup::Configured);
 }

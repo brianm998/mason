@@ -1,5 +1,6 @@
 #!/usr/bin/env bash
 # SPDX-License-Identifier: GPL-3.0-or-later
+# mason: alone
 # s270 exit test: paused banners collapse to icons and Resume lifts exactly one pause.
 #   1. the daemon test: a paused banner carries its pause's project and mode;
 #   2. the Swift and Compose unit tests for collapse, prune and resume-exact-pause

@@ -1,5 +1,6 @@
 #!/usr/bin/env bash
 # SPDX-License-Identifier: GPL-3.0-or-later
+# mason: alone
 # s2172 exit test (#1980): per-asset download counts and the Day / Week / Month chart on the release
 # page (D7) in both monitors, from D4's build-assets golden, and the features gate accepts it.
 set -euo pipefail

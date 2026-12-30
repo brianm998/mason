@@ -1,5 +1,6 @@
 #!/usr/bin/env bash
 # SPDX-License-Identifier: GPL-3.0-or-later
+# mason: alone
 # Stage 2804 exit test: `mason init --yes --workflow solo-fast` in a Swift package writes a
 # landing.toml with a `[[tier]]` naming the test step's suite, and the definition accepts it.
 set -euo pipefail

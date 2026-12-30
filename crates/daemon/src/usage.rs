@@ -773,6 +773,9 @@ pub fn view(d: &Daemon, now: u64, title: &dyn Fn(u64) -> String) -> UsageView {
                             windows.push(l);
                         }
                     }
+                    // A local model has no subscription limits and never will report
+                    // them (task 4743).
+                    None if a.local_model().is_some() || a.is_node_model() => {}
                     None => {
                         let w = Window {
                             id: spec.id.clone(),
@@ -927,7 +930,7 @@ pub fn view(d: &Daemon, now: u64, title: &dyn Fn(u64) -> String) -> UsageView {
         };
         let check_due = hold
             .is_some_and(|h| crate::holds::awaiting_check(h, now * 1000, d.probes.owner(&a.name)));
-        let avail = crate::availability::availability(&crate::availability::Facts {
+        let mut avail = crate::availability::availability(&crate::availability::Facts {
             billing: a.billing,
             overage: a.overage,
             hold,
@@ -938,6 +941,13 @@ pub fn view(d: &Daemon, now: u64, title: &dyn Fn(u64) -> String) -> UsageView {
             check_due,
             now_ms: now * 1000,
         });
+        // An account that cannot say what to credit takes no session until the owner adds
+        // the key (task 4741).
+        if let Some(why) = a.uncredited() {
+            avail.state = crate::availability::State::Paused;
+            avail.until_ms = None;
+            avail.reason = why;
+        }
         let words = world.as_ref().and_then(|w| d.pacing_words(w, &a.name, now));
         let (paced, pacing_text) = crate::availability::pacing(
             avail.state,

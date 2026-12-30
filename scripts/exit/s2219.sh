@@ -1,5 +1,6 @@
 #!/usr/bin/env bash
 # SPDX-License-Identifier: GPL-3.0-or-later
+# mason: alone
 # Task 2178 exit test: `mason provider test` with no --bin runs the project's `claude_bin`, and a
 # credits account's env file key reaches the CLI with no OAuth token. Stand-in CLI only.
 set -euo pipefail

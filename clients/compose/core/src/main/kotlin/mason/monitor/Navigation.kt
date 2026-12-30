@@ -51,7 +51,11 @@ sealed class Page {
             Timeline -> "mason://timeline"
             Projects -> "mason://projects"
             Hosts -> "mason://hosts"
-            is Section -> "mason://section/$name"
+            is Section -> when (val r = LandingPages.route(name)) {
+                // The queue page has an address of its own (#4286); a project name is escaped as a path needs.
+                is LandingRoute.Queue -> URI("mason", "landing", "/queue/${r.project}", null).toASCIIString()
+                else -> "mason://section/$name"
+            }
             is Diagnosis -> "mason://diagnosis/$id"
         }
 
@@ -77,7 +81,11 @@ sealed class Page {
             return when (host) {
                 "home" -> if (rest.isEmpty()) Home else null
                 "task" -> rest.singleOrNull()?.toLongOrNull()?.takeIf { it >= 0 }?.let(::Task)
-                "landing" -> if (rest.isEmpty()) Landing else null
+                "landing" -> when {
+                    rest.isEmpty() -> Landing
+                    rest.size == 2 && rest[0] == "queue" -> LandingPages.queueRoute(rest[1])
+                    else -> null
+                }
                 "landed" -> if (rest.isEmpty()) Landed else null
                 "releases" -> if (rest.isEmpty()) Releases else null
                 "release" -> rest.singleOrNull()?.toLongOrNull()?.takeIf { it >= 0 }?.let(::Release)

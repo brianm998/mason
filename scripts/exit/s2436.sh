@@ -1,5 +1,6 @@
 #!/usr/bin/env bash
 # SPDX-License-Identifier: GPL-3.0-or-later
+# mason: alone
 # s2436 exit test (#2483): ReleasesView carries the project's downloads when it names a GitHub repo
 # and has no release setup, and none without a repo; both monitors show the line; features gate.
 set -euo pipefail

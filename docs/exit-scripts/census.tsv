@@ -606,7 +606,7 @@ s451.sh	e2e	-	SPDX-License-Identifier ;; android:name="mason.sample.MainActivity
 s455.sh	e2e	-	clients/swift/\*\* ;; cancel-in-progress: true ;; group: ios- ;; runs-on: xcode-27 ;; make ios	n	n	-	-
 s456.sh	e2e	-	remote snapshot received	n	n	-	-
 s457.sh	e2e	-	NSCameraUsageDescription ;; <string>mason</string> ;; DataScannerViewController ;; PairingScreenState ;; onOpenURL	n	n	-	-
-s458.sh	e2e	-	iPadTextScale = 0.9 ;; features: .iPad	n	n	-	-
+s458.sh	e2e	-	iPadTextScale = 0.9 ;; case .pad: PadRootView(model: model)	n	n	-	-
 s459.sh	e2e	-	-	n	n	-	-
 s460.sh	e2e	-	Bearer\|authorization ;; $root/err.txt	y	n	-	mentions docs/stages
 s461.sh	e2e	-	AppIcon.appiconset/AppIcon-1024.png ;; AppIcon-1024.png	n	n	-	-

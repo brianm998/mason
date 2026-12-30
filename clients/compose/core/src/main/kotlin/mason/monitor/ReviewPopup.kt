@@ -17,6 +17,8 @@ data class ReviewPopup(
     /** The draft has arrived (or failed to). */
     val loaded: Boolean = false,
     val starting: Boolean = false,
+    /** The session went to the provider's app: the popup only says so. */
+    val handedOff: Boolean = false,
     /** A refusal or a failed draft; the edited text stays. */
     val error: String? = null,
 ) {
@@ -34,7 +36,7 @@ data class ReviewPopup(
         )
     }
 
-    val canStart: Boolean get() = !starting && openSession == null && prompt.isNotBlank()
+    val canStart: Boolean get() = !starting && !handedOff && openSession == null && prompt.isNotBlank()
 
     /** Effort is offered only where the account's adapter takes some. */
     fun showsEffort(choices: ChatChoices?): Boolean = (choices?.effortLevels(account)?.size ?: 0) > 1
@@ -47,14 +49,17 @@ data class ReviewPopup(
     )
 
     /** The body of `POST /sessions/review`: the prompt as edited, and the choice. */
-    val body: String
-        get() {
-            val o = sortedMapOf<String, Any?>("prompt" to prompt)
-            if (account.isNotEmpty()) o["account"] = account
-            if (model.isNotEmpty()) o["model"] = model
-            if (effort.isNotEmpty()) o["effort"] = effort
-            return Codec.body(o)
-        }
+    val body: String get() = body(start = true)
+
+    /** With [start] false the daemon stores the prompt and starts no turn. */
+    fun body(start: Boolean): String {
+        val o = sortedMapOf<String, Any?>("prompt" to prompt)
+        if (!start) o["start"] = false
+        if (account.isNotEmpty()) o["account"] = account
+        if (model.isNotEmpty()) o["model"] = model
+        if (effort.isNotEmpty()) o["effort"] = effort
+        return Codec.body(o)
+    }
 
     /** "work (claude) · opus · medium": what Start would use. */
     fun choiceLine(c: ChatChoices): String {

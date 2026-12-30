@@ -81,6 +81,8 @@ pub struct Daemon {
     pub accounts: crate::providers::Accounts,
     /// The last `mason provider test` per account, started over the API (task 1647).
     pub provider_tests: Mutex<std::collections::HashMap<String, crate::provider_api::TestRun>>,
+    /// What the local model accounts' servers do now (task 4743); in memory only.
+    pub local_live: crate::locallive::Live,
     /// Blocking work for the async layer (the store, git).
     pub pool: Pool,
     /// View computation and event reads for the screens, apart from `pool` so
@@ -473,7 +475,8 @@ impl Daemon {
                 crate::stall::Prober::start(disk_paths.clone()),
                 rcfg.disk_stall_ms,
             );
-            broker.set_policy(crate::policyd::Sampler::start(), rcfg.syspolicyd_max_pct);
+            let policy = crate::policyd::Sampler::start(&cfg.data_dir, rcfg.syspolicyd_max_pct);
+            broker.set_policy(policy, rcfg.syspolicyd_max_pct);
             broker.set_thermal(crate::thermal::Sampler::start(), rcfg.thermal_min_pct);
         }
         broker.set_disk(disk, disk_paths, rcfg.disk_floor_gb, disk_every);
@@ -583,6 +586,7 @@ impl Daemon {
             broker,
             accounts: crate::providers::Accounts::new(accounts),
             provider_tests: Default::default(),
+            local_live: Default::default(),
             bus: tokio::sync::broadcast::channel(1024).0,
             progress: Default::default(),
             progress_bus: tokio::sync::broadcast::channel(1024).0,
@@ -703,6 +707,7 @@ impl Daemon {
                 crate::diskhistory::spawn(&d, history_disk);
             }
             crate::usage::spawn_probe(&d);
+            crate::locallive::ensure(&d);
             // Before the watcher: its first pass over the alert table must see these.
             crate::releases::alerts::spawn(&d);
             d.spawn_watcher();

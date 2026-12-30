@@ -1,6 +1,8 @@
 // SPDX-License-Identifier: GPL-3.0-or-later
 package mason.monitor
 
+import mason.v1.CiSetup
+import mason.v1.CiSetupCommand
 import mason.v1.Command
 import mason.v1.PauseWork
 import mason.v1.ProjectCard
@@ -63,15 +65,46 @@ data class CiCardContent(
     val fullLine: String = "",
     val fullTone: CiCardTone = CiCardTone.NONE,
     val fullLink: String? = null,
+    /** Where the project's CI setup stands; unspecified from an older daemon. */
+    val setup: CiSetup = CiSetup.CI_SETUP_UNSPECIFIED,
+    /** The base branch has a CI workflow already, connected to MASON or not. */
+    val hasWorkflow: Boolean = false,
+    /** [word] stands alone and muted, with no status dot. */
+    val muted: Boolean = false,
+    /** The setup's words under a status row that has a reading to keep; empty otherwise. */
+    val note: String = "",
+    /** The "Set up CI" button. */
+    val setUp: Boolean = false,
+    /** The "Open chat" button, for the open setup session. */
+    val openChat: Boolean = false,
 ) {
     companion object {
         const val LINK_TITLE = "Open on GitHub"
 
-        fun of(c: mason.v1.CiStatus?, nowMs: Long = System.currentTimeMillis()): CiCardContent {
+        /** What the confirmation before "Set up CI" asks. */
+        fun confirmSetupText(project: String, hasWorkflow: Boolean): String =
+            (if (hasWorkflow) "$project already has a CI workflow; MASON is not connected to it. " else "") +
+                "This will start an LLM session to help set up CI for $project. Continue?"
+
+        fun of(c: mason.v1.CiStatus?, nowMs: Long = System.currentTimeMillis(), canAct: Boolean = false): CiCardContent {
             val tone = CiCardTone.of(c?.state ?: "none")
+            val setup = c?.setup ?: CiSetup.CI_SETUP_UNSPECIFIED
+            val said = when (setup) {
+                CiSetup.CI_SETUP_SETTING_UP -> "Setting up"
+                CiSetup.CI_SETUP_WATCH_OFF -> c?.line.orEmpty()
+                else -> ""
+            }
+            // With no reading to show, the setup's words take the status row's place.
+            val replaces = said.isNotEmpty() && (tone == CiCardTone.NONE || tone == CiCardTone.UNKNOWN)
             return CiCardContent(
                 tone = tone,
-                word = tone.word,
+                word = if (replaces) said else tone.word,
+                setup = setup,
+                hasWorkflow = c?.has_workflow == true,
+                muted = replaces || tone == CiCardTone.NONE,
+                note = if (replaces) "" else said,
+                setUp = canAct && (setup == CiSetup.CI_SETUP_NONE || setup == CiSetup.CI_SETUP_WATCH_OFF),
+                openChat = canAct && setup == CiSetup.CI_SETUP_SETTING_UP,
                 sha = c?.sha.orEmpty().take(7),
                 age = if (c == null || c.since_ms == 0L) "" else ago((nowMs - c.since_ms) / 1000),
                 line = c?.line.orEmpty(),
@@ -178,7 +211,7 @@ data class ProjectCardContent(
                 showPause = canAct,
                 pauseLabel = if (c.paused) "Resume" else "Pause",
                 paused = c.paused,
-                ci = CiCardContent.of(c.ci, nowMs),
+                ci = CiCardContent.of(c.ci, nowMs, canAct),
                 problems = if (shows) c.health?.problems.orEmpty().map { ProjectProblemRow.of(it, nowMs) } else emptyList(),
             )
         }
@@ -213,6 +246,28 @@ fun MonitorModel.openProjectReleases(p: String) {
 /** The health line's link, when it is a `mason://` address. */
 fun MonitorModel.openHealth(address: String) {
     Page.from(address)?.let { go(it) }
+}
+
+/** The "Set up CI" confirmation that is showing. */
+data class CiSetupAsk(val project: String, val hasWorkflow: Boolean)
+
+/** "Set up CI": ask first. */
+fun MonitorModel.askCiSetup(p: String, hasWorkflow: Boolean) {
+    ciSetupAsk = CiSetupAsk(p, hasWorkflow)
+}
+
+/** The answer to the confirmation: Yes starts the setup session, No does nothing. */
+fun MonitorModel.confirmCiSetup(yes: Boolean) {
+    val ask = ciSetupAsk ?: return
+    ciSetupAsk = null
+    if (yes) send(Command(ci_setup = CiSetupCommand(action = "start", project = ask.project)))
+}
+
+/** The card's Open chat button: the project's CI setup session, when the header lists one. */
+fun MonitorModel.openCiSetupChat(p: String): Boolean {
+    val s = header?.active_sessions.orEmpty().firstOrNull { it.kind == "ci-setup" && it.label == "CI setup: $p" } ?: return false
+    openOwnerSession(s.id)
+    return true
 }
 
 /** Pause or resume one project: `PauseWork` for all work, `ResumeWork` for every mode. */

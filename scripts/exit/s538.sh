@@ -1,5 +1,6 @@
 #!/usr/bin/env bash
 # SPDX-License-Identifier: GPL-3.0-or-later
+# mason: alone
 # s538 exit test: with launchers and speech sinks that block until released, opening a session
 # and loading the voices never block the UI executor (UiThreadTest, injected executors).
 set -euo pipefail

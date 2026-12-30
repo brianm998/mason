@@ -43,6 +43,8 @@ public struct ProviderCard: Equatable, Sendable, Identifiable {
     public var levelText: String
     /// The account's usage, drawn on the card without a fold (task 2190).
     public var usage: ProviderUsage
+    /// A model that runs on the owner's own machines (`location` "local"): no subscription windows.
+    public var local: Bool
 
     /// `now` is epoch ms (the daemon's clock), for how long each serving task has been on it.
     public init(_ p: Mason_V1_ProviderStatus, timeZone: TimeZone = .current, now: UInt64 = UInt64(Date().timeIntervalSince1970 * 1000)) {
@@ -68,6 +70,7 @@ public struct ProviderCard: Equatable, Sendable, Identifiable {
         level = ProviderLevel(rawValue: p.level) ?? .unknown
         levelText = p.levelText
         usage = ProviderUsage(p, timeZone: timeZone, now: now / 1000)
+        local = p.location == "local"
     }
 
     public static func category(billing: String, overage: String) -> String {

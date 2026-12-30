@@ -1,5 +1,6 @@
 #!/usr/bin/env bash
 # SPDX-License-Identifier: GPL-3.0-or-later
+# mason: alone
 # s357 exit test: links in both monitors share one link look (colour, underline, hand cursor).
 set -euo pipefail
 cd "$(dirname "$0")/../.."

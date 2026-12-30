@@ -790,7 +790,7 @@ pub(super) fn probation_at_base(
             Some((t.clone(), fix, merge))
         })
         .collect();
-    if fixed.is_empty() {
+    if fixed.is_empty() || ahead_tree(who, base) {
         return;
     }
     let names: Vec<String> = fixed.iter().map(|f| f.0.clone()).collect();
@@ -1023,6 +1023,12 @@ pub(super) struct SeenAtBase {
     pub cmd: String,
 }
 
+/// Is `base`, for a landing batch's run, a commit the base branch does not hold
+/// ([`crate::basecheck::off_base`])?
+fn ahead_tree(who: &Who, base: &str) -> bool {
+    batch_project(who).is_some_and(|p| crate::basecheck::off_base(&who.d, p, base))
+}
+
 /// Add the tests seen red at the base to the ledger and file one fix task each (the first
 /// time only). Returns a note naming the fixes, or nothing.
 ///
@@ -1043,6 +1049,18 @@ pub(super) fn record_known_red(
     errors: &[(String, String)],
     at_base: Option<&SeenAtBase>,
 ) -> String {
+    // A batch stacked on another reads "the base" from the tree of the batch ahead: what is red
+    // there excuses this batch's members, and nothing is kept of it for the base branch.
+    if ahead_tree(who, base) {
+        return if tests.is_empty() {
+            String::new()
+        } else {
+            format!(
+                " Red at {}, the unlanded tree of the batch ahead: no known-red entry and no fix task.",
+                &base[..base.len().min(10)]
+            )
+        };
+    }
     let at_base = at_base.filter(|b| b.reds.iter().any(|(n, _)| tests.contains(n)));
     let mut errors = errors.to_vec();
     // A `~ledger` re-run's name is its own, not a suite's: the entries go under the suite's.
@@ -1583,6 +1601,7 @@ pub(super) fn batch_ran_whole(filter: &str, detail: &str, suite: &str) -> Option
             || n.contains("not selected")
             || n.contains("picked tests left out (")
             || n.contains(super::MEMBER_PASSED)
+            || n.contains(super::ROUND_PASSED)
     }) {
         return None;
     }

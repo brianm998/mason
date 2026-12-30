@@ -1,5 +1,6 @@
 #!/usr/bin/env bash
 # SPDX-License-Identifier: GPL-3.0-or-later
+# mason: alone
 # s819 exit test: the monitors set the placement mode for MASON, a project and a task (#834).
 # A real masond; the three owner set commands go through HTTP exactly as masond maps a monitor's
 # typed `SetPlacement` command (POST /remote, POST /remote with a project, POST /tasks/N/run_on).

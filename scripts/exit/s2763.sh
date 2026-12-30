@@ -1,5 +1,6 @@
 #!/usr/bin/env bash
 # SPDX-License-Identifier: GPL-3.0-or-later
+# mason: alone
 # s2763 exit test: with every step passed or skipped, the New Project Setup label does not say "for you".
 set -euo pipefail
 cd "$(dirname "$0")/../.."

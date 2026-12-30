@@ -1,5 +1,6 @@
 #!/usr/bin/env bash
 # SPDX-License-Identifier: GPL-3.0-or-later
+# mason: alone
 # s2915 exit test: the owner changes a node's CPU and swap ceilings. A real coordinator and one
 # paired node on loopback. `mason node set NODE max_other_cpu_pct 60` and `max_swap_used_gb 8`
 # change daemon.toml (with a backup) and `mason node list` reports them; out-of-range values

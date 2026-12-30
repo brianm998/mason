@@ -1,5 +1,6 @@
 #!/usr/bin/env bash
 # SPDX-License-Identifier: GPL-3.0-or-later
+# mason: alone
 # s2873 exit test: the end of a testing pause (#2813). A real masond on a fake-host project
 # with landing paused and one task waiting in landing; then, by the CLI:
 #  1. `mason testing-pause start --set waiting` covers that one task;

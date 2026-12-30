@@ -41,6 +41,9 @@ pub fn go(rest: &mut Vec<String>, config_dir: &Path, data_dir: &Path) -> Result<
         .iter()
         .find(|a| a.name == name)
         .ok_or_else(|| format!("no account {name:?} in providers.toml"))?;
+    if let Some(why) = acct.uncredited() {
+        return Err(why);
+    }
     let p = place(acct, config_dir, data_dir).ok_or_else(|| {
         format!(
             "account {name:?} is not a model account (it needs `server` and `endpoint`, or `node`)"
@@ -88,9 +91,17 @@ pub fn go(rest: &mut Vec<String>, config_dir: &Path, data_dir: &Path) -> Result<
             adapter.as_ref(),
             &[],
             Some(&p.model),
+            acct.co_author.as_ref(),
             Duration::from_secs(deadline),
             Path::new("/tmp"),
             |o| {
+                if o.kind == mason_adapter_api::StepKind::Develop {
+                    println!(
+                        "  task {}: commit line: {}",
+                        o.name,
+                        o.credit.as_deref().unwrap_or("none found")
+                    );
+                }
                 println!(
                     "  task {}: {}{}",
                     o.name,
@@ -108,9 +119,58 @@ pub fn go(rest: &mut Vec<String>, config_dir: &Path, data_dir: &Path) -> Result<
     }
     modelbench::append(data_dir, &e).map_err(|err| format!("bench history: {err}"))?;
     if let Some(t) = e.decode_tps {
-        modelbench::record_speed(config_dir, &name, t)?;
-        println!("  speed_tps = {t:.1} written to providers.toml");
+        let said = publish_speed(config_dir, &name, t, || {
+            let d = crate::client::find(data_dir).map_err(|e| e.to_string())?;
+            d.call("POST", "/providers/reload", Some(&serde_json::json!({})))
+                .map_err(|e| e.to_string())
+        })?;
+        println!("  {said}");
     }
     println!("{}", e.line());
     Ok(if e.decode_tps.is_some() { 0 } else { 1 })
+}
+
+/// Write the speed into `providers.toml`, then have the daemon read it again, so the account's
+/// card says it at once. A daemon that does not answer is said, not an error: the file is right.
+fn publish_speed(
+    config_dir: &Path,
+    name: &str,
+    tps: f64,
+    reload: impl FnOnce() -> Result<serde_json::Value, String>,
+) -> Result<String, String> {
+    modelbench::record_speed(config_dir, name, tps)?;
+    let written = format!("speed_tps = {tps:.1} written to providers.toml");
+    Ok(match reload() {
+        Ok(_) => format!("{written}; the daemon has reloaded the providers"),
+        Err(why) => format!(
+            "{written}; the daemon did not answer ({why}), so run `mason provider reload` once it does"
+        ),
+    })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn the_daemon_reloads_after_the_speed_is_written() {
+        let d = tempfile::tempdir().unwrap();
+        let file = d.path().join("providers.toml");
+        std::fs::write(
+            &file,
+            "[provider.m]\nadapter = \"claude\"\nbilling = \"free\"\n",
+        )
+        .unwrap();
+        let said = publish_speed(d.path(), "m", 40.0, || {
+            // The new figure is on disk when the daemon is asked to read it.
+            assert!(std::fs::read_to_string(&file)
+                .unwrap()
+                .contains("speed_tps"));
+            Ok(serde_json::json!({"reloaded": 1}))
+        })
+        .unwrap();
+        assert!(said.contains("reloaded"), "{said}");
+        let said = publish_speed(d.path(), "m", 41.0, || Err("no daemon".into())).unwrap();
+        assert!(said.contains("did not answer (no daemon)"), "{said}");
+    }
 }

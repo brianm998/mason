@@ -1,5 +1,6 @@
 #!/usr/bin/env bash
 # SPDX-License-Identifier: GPL-3.0-or-later
+# mason: alone
 # s2766: the sidebar toggle exists in both desktop monitors.
 set -euo pipefail
 cd "$(dirname "$0")/../.."

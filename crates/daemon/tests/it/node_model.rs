@@ -9,7 +9,7 @@ use crate::support::*;
 fn node_account(s: &Scratch) {
     std::fs::write(
         s.config_dir.join("providers.toml"),
-        "[provider.hosted]\nadapter = \"claude\"\nbilling = \"free\"\nnode = \"studio\"\n",
+        "[provider.hosted]\nadapter = \"claude\"\nbilling = \"free\"\nnode = \"studio\"\nco_author = \"Qwen3-Coder <noreply@qwen.ai>\"\n",
     )
     .unwrap();
     std::fs::write(

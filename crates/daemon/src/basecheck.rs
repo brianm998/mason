@@ -829,7 +829,9 @@ fn file_group(
         if tests.len() > 1 { "each of them" } else { names.as_str() },
         s.cmd,
         s.log_tail,
-        s.follows.map_or(String::new(), |n| format!("\n\nFollow-up to task #{n}, which landed while this test was still red.")),
+        s.follows
+            .or_else(|| canceled_fix_of(d, tests))
+            .map_or(String::new(), |n| follow_note(d, n)),
         client_guard_note(&format!("{} {} {all}", s.step, s.cmd))
     );
     let body = with_regression_note(body);
@@ -841,6 +843,38 @@ fn file_group(
         Some(crate::incident::Filing::urgent(title, body))
     })
     .map(Fix::Task)
+}
+
+/// The canceled fix task a ledger entry of one of `tests` still names. The run that finds the
+/// test red may file the next fix before the re-run's follow-up does, and it names this one too.
+fn canceled_fix_of(d: &crate::daemon::Daemon, tests: &[String]) -> Option<u64> {
+    let w = d.world().ok()?;
+    d.store
+        .ledger()
+        .unwrap_or_default()
+        .into_iter()
+        .filter(|r| r.source != "owner" && r.source != "flaky" && tests.contains(&r.test))
+        .filter_map(|r| r.fix_task)
+        .find(|n| {
+            w.tasks
+                .get(&TaskId(*n))
+                .is_some_and(|t| t.state == State::Canceled)
+        })
+}
+
+/// What a follow-up's body says of the earlier fix task `n`.
+fn follow_note(d: &crate::daemon::Daemon, n: u64) -> String {
+    let canceled = d.world().is_ok_and(|w| {
+        w.tasks
+            .get(&TaskId(n))
+            .is_some_and(|t| t.state == State::Canceled)
+    });
+    let ended = if canceled {
+        "was canceled, and this test is still red"
+    } else {
+        "landed while this test was still red"
+    };
+    format!("\n\nFollow-up to task #{n}, which {ended}.")
 }
 
 /// The fix for `test` failing at `base`: the one already open, or a new urgent task.
@@ -914,6 +948,29 @@ pub fn fix_entry(
         return Some(n);
     }
     None
+}
+
+/// Is `commit` one this repository holds and the base branch of `project` does not? The base of
+/// a batch stacked on another is the unlanded merge commit of the batch ahead: a red there is
+/// that batch's own, never a red of the base branch, so it must enter no known-red ledger and
+/// file no fix (batch #2848 landed on an entry the batch stacked on it wrote). `false` for a
+/// commit this repository does not know.
+pub(crate) fn off_base(d: &crate::daemon::Daemon, project: ProjectId, commit: &str) -> bool {
+    d.project(project)
+        .is_some_and(|p| not_on(&p.path, &[p.base_ref(), p.base.clone()], commit))
+}
+
+/// [`off_base`] by git: `commit` resolves in `repo`, a ref of `bases` does too, and none of
+/// those that do holds it.
+fn not_on(repo: &std::path::Path, bases: &[String], commit: &str) -> bool {
+    if git::rev_parse(repo, commit).is_err() {
+        return false;
+    }
+    let tips: Vec<String> = bases
+        .iter()
+        .filter_map(|r| git::rev_parse(repo, r).ok())
+        .collect();
+    !tips.is_empty() && !tips.iter().any(|t| git::is_ancestor(repo, commit, t))
 }
 
 /// Put the tests seen red at the base into the ledger and give each a fix: the first
@@ -2188,5 +2245,50 @@ mod tests {
         assert_eq!(red_place(t.path(), 5, "test"), RedPlace::Here);
         note_red_place(t.path(), 4, "test", false);
         assert_eq!(red_place(t.path(), 4, "test"), RedPlace::Here);
+    }
+}
+
+#[cfg(test)]
+mod off_base_tests {
+    use super::not_on;
+    use mason_landing::git;
+
+    #[test]
+    fn only_a_known_commit_the_base_does_not_hold_is_off_it() {
+        let dir = tempfile::tempdir().unwrap();
+        let repo = dir.path();
+        let run = |args: &[&str]| git::run(repo, args).unwrap();
+        run(&["init", "-q", "-b", "develop"]);
+        let commit = |name: &str| {
+            std::fs::write(repo.join(name), name).unwrap();
+            run(&["add", name]);
+            run(&[
+                "-c",
+                "user.name=t",
+                "-c",
+                "user.email=t@example.com",
+                "commit",
+                "-q",
+                "-m",
+                name,
+            ]);
+            git::rev_parse(repo, "HEAD").unwrap()
+        };
+        let landed = commit("one");
+        run(&["checkout", "-q", "-b", "mason/int/ahead"]);
+        let unlanded = commit("two");
+        run(&["checkout", "-q", "develop"]);
+        let bases = ["origin/develop".to_string(), "develop".to_string()];
+        assert!(!not_on(repo, &bases, &landed));
+        assert!(not_on(repo, &bases, &unlanded));
+        // A name git does not know, and a base it cannot read, say nothing.
+        assert!(!not_on(
+            repo,
+            &bases,
+            "0123456789012345678901234567890123456789"
+        ));
+        assert!(!not_on(repo, &["nowhere".to_string()], &unlanded));
+        run(&["merge", "-q", "--ff-only", "mason/int/ahead"]);
+        assert!(!not_on(repo, &bases, &unlanded), "it landed");
     }
 }

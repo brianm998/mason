@@ -4075,12 +4075,12 @@ fn start_watchdog(
         .ok()
 }
 
-/// Why a takeover must wait: `syspolicyd` is held (down) or pegged, so a new non-Apple binary
-/// would hang at `_dyld_start`. Pure: `held` is the spawn hold, `reading` the broker's
-/// (busy %, limit %, since).
+/// Why a takeover must wait: `syspolicyd` is held (down or stuck) or pegged, so a new
+/// non-Apple binary would hang at `_dyld_start`. Pure: `held` is the spawn hold, `reading` the
+/// broker's (busy %, limit %, since).
 pub fn syspolicyd_refusal(held: bool, reading: Option<(u32, u32, Option<u64>)>) -> Option<String> {
     if held {
-        return Some("macOS's syspolicyd is not running".into());
+        return Some("macOS's syspolicyd is not running or is stuck".into());
     }
     match reading {
         Some((busy, max, _)) if max > 0 && busy >= max => Some(format!(

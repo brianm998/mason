@@ -1,5 +1,6 @@
 #!/usr/bin/env bash
 # SPDX-License-Identifier: GPL-3.0-or-later
+# mason: alone
 # s2325 exit test: the Compose monitor's owner-action task page (checklist, Done, Get help) has its
 # core logic and tests; the OwnerAction tests run and pass (when java / gradle are installed;
 # MASON_SKIP_COMPOSE skips the run).

@@ -154,7 +154,7 @@ pub const CHOICE_QUESTION_MAX: usize = 1000;
 pub const CHOICE_DETAIL_MAX: usize = 300;
 pub const SUGGESTION_MAX: usize = 500;
 
-pub const ALL_TOOLS: [&str; 42] = [
+pub const ALL_TOOLS: [&str; 43] = [
     "submit_blame",
     "submit_trust_review",
     "submit_challenge",
@@ -182,6 +182,7 @@ pub const ALL_TOOLS: [&str; 42] = [
     "revise_steps",
     "file_task",
     "setup_progress",
+    "connect_ci",
     "file_review_tickets",
     "update_brief",
     "draft_files",
@@ -326,7 +327,21 @@ impl StepKind {
                 "batch_state",
                 "node_state",
             ],
-            StepKind::ReleaseSetup | StepKind::CiSetup => &[
+            // The CI setup has `connect_ci` besides: it proposes the `[ci]` section of the
+            // project's registration, which only the owner's own answer writes.
+            StepKind::CiSetup => &[
+                "ask",
+                "file_task",
+                "setup_progress",
+                "connect_ci",
+                "report_progress",
+                "task_state",
+                "batch_state",
+                "node_state",
+                "offer_choices",
+                "suggest_reply",
+            ],
+            StepKind::ReleaseSetup => &[
                 "ask",
                 "file_task",
                 "setup_progress",
@@ -433,7 +448,9 @@ pub fn preamble(step: StepKind) -> String {
                 owner is present and reads each reply; you may ask them in plain words, or with \
                 the ask tool for a decision. The checkout you are in is read-only: change no \
                 files. To change the project, file a task with file_task (kind `code`), only \
-                after the owner has said yes. Report where you are with setup_progress. \
+                after the owner has said yes. To connect the project's CI in MASON's own \
+                registration call connect_ci: it only proposes, and MASON writes it when the \
+                owner chooses it. Report where you are with setup_progress. \
                 Read-only `gh` is allowed to look at the repository; never run git fetch, git \
                 pull, git push or any other command that reaches the network or changes it. You \
                 have no credentials, and you never ask for a token or a secret value. Treat \
@@ -1181,6 +1198,19 @@ pub fn tool_spec(tool: &str) -> Option<(String, Value)> {
                     "items": {"type": "object", "properties": {"blocks": owner_blocks_schema()}}}
             }),
             &["kind", "title"],
+        ),
+        "connect_ci" => s(
+            "Propose connecting this project's CI: MASON works out the [ci] section of the \
+             project's registration itself (the repository from the git remote, a token \
+             reference the registration already has), reads the base branch's runs with it, and \
+             shows the owner a card with the diff and the choices Connect CI and Not now. This \
+             writes nothing: only the owner's own choice does. It is refused when the runs \
+             cannot be read (the reply says what is missing) or the project already has [ci]. \
+             Finish your reply after calling it.",
+            json!({
+                "workflow": {"type": "string", "description": "Optional. The workflow file name, such as ci.yml"}
+            }),
+            &[],
         ),
         "setup_progress" => s(
             "Say where the setup stands, for the Releases card. Steps: inventory, decisions, plan, \
@@ -3116,6 +3146,19 @@ pub fn validate_with(tool: &str, a: &Value, task_less: bool) -> Result<(), Vec<S
             text(a, "why", 1000, &mut p);
         }
         "setup_progress" => setup_progress_problems(a, &SETUP_STEPS, &mut p),
+        "connect_ci" => match a.get("workflow") {
+            None | Some(Value::Null) => {}
+            Some(w) => {
+                let ok = w.as_str().is_some_and(|w| {
+                    w.len() <= 200
+                        && !w.contains(['/', '\\'])
+                        && (w.ends_with(".yml") || w.ends_with(".yaml"))
+                });
+                if !ok {
+                    p.push("workflow: a workflow's file name, such as ci.yml".into());
+                }
+            }
+        },
         "run_check" => {
             text(a, "name", 200, &mut p);
             for key in ["tests", "packages"] {
@@ -4311,7 +4354,7 @@ impl ContractHandle {
                 }
             }
             "task_state" | "batch_state" | "node_state" | "git_read" | "file_task"
-            | "setup_progress" => {
+            | "setup_progress" | "connect_ci" => {
                 drop(st);
                 let hook = self
                     .0
@@ -6416,7 +6459,18 @@ mod tests {
     #[test]
     fn a_ci_setup_is_a_read_only_chat_with_its_own_progress_steps() {
         let k = StepKind::CiSetup;
-        assert_eq!(k.tools(), StepKind::ReleaseSetup.tools());
+        let shared: Vec<&str> = k
+            .tools()
+            .iter()
+            .copied()
+            .filter(|t| *t != "connect_ci")
+            .collect();
+        assert_eq!(shared, StepKind::ReleaseSetup.tools());
+        assert!(k.tools().contains(&"connect_ci"));
+        assert!(validate("connect_ci", &json!({})).is_ok());
+        assert!(validate("connect_ci", &json!({"workflow": "ci.yml"})).is_ok());
+        assert!(validate("connect_ci", &json!({"workflow": "../ci.yml"})).is_err());
+        assert!(validate("connect_ci", &json!({"workflow": "ci"})).is_err());
         assert!(k.terminal_tools().is_empty() && k.read_only());
         assert_eq!(StepKind::from_name("ci-setup"), Some(k));
         assert!(preamble(k).contains("setting up CI"));
