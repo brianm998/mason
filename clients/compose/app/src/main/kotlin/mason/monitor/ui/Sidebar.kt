@@ -139,13 +139,21 @@ fun ActiveSessionsPanel(model: MonitorModel) {
             modifier = Modifier.padding(horizontal = theme.spacing).padding(top = theme.spacing).testTag("active-sessions-title"))
         sessions.forEach { s ->
             Row(
-                Modifier.fillMaxWidth().clickable { if (s.kind == "newproject") model.resumeNewProject(s.id) else model.openOwnerSession(s.id) }
+                Modifier.fillMaxWidth().clickable { if (s.kind == "newproject") model.resumeNewProject(s.id) else model.openSession(s.id, SessionOrigin.Panel, kind = s.kind) }
                     .padding(horizontal = theme.spacing, vertical = theme.spacing / 2).testTag("active-session:${s.id}"),
                 verticalAlignment = Alignment.CenterVertically,
             ) {
                 Text(s.label, style = theme.body(), maxLines = 1, overflow = TextOverflow.Ellipsis, modifier = Modifier.weight(1f))
                 val marker = ActiveSessions.marker(s)
                 if (marker.isNotEmpty()) Text(marker, style = theme.small(color = if (s.working) theme.accent else theme.attention))
+            }
+            if (s.handoff_app.isNotEmpty()) Box(Modifier.padding(horizontal = theme.spacing)) { HandoffControls(model, s.id, SessionOrigin.Panel) }
+        }
+        // The panel's own lines, and those of a popup or dialog that has closed. The banner draws its own.
+        Box(Modifier.padding(horizontal = theme.spacing)) {
+            HandoffNoticeLine(model) {
+                it.origin == SessionOrigin.Panel || (it.origin == SessionOrigin.Review && model.reviewPopup == null) ||
+                    (it.origin == SessionOrigin.History && !model.sessionHistoryOpen)
             }
         }
         Text(
