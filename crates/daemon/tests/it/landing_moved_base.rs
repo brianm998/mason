@@ -326,3 +326,105 @@ fn a_verified_batch_whose_base_moves_on_a_file_it_touches_is_built_not_tested_ag
     assert_eq!(owed.len(), 1, "{:?}", debts_of(&w, &[t]));
     assert_eq!(owed[0].status, "open");
 }
+
+/// The build of the floor, logging each run over the folded tree (the one with `a/other.txt`)
+/// and red there, as the lint is, while its count in `<dir>/<what>.reds` lasts.
+const FLAKY: &str = r##"#!/bin/sh
+dir="$1"; what="$2"; suite="$3"
+if [ -f a/other.txt ]; then
+  echo "$what $suite folded" >> "$dir/ran"
+  left="$(cat "$dir/$what.reds" 2>/dev/null || echo 0)"
+  if [ "$left" -gt 0 ]; then
+    echo $((left - 1)) > "$dir/$what.reds"
+    echo "Compiling $suite"
+    echo "error: crate bitflags required to be available in rlib format"
+    echo "1..1"; echo "not ok 1 - $suite"
+    exit 101
+  fi
+fi
+[ "$what" = build ] && echo "built $suite" && exit 0
+echo "$what $suite" >> "$dir/ran"
+exec sh real-checks.sh "$suite"
+"##;
+
+struct Folded {
+    note: String,
+    runs: String,
+}
+
+impl Folded {
+    fn count(&self, line: &str) -> usize {
+        self.runs.lines().filter(|l| *l == line).count()
+    }
+}
+
+/// One task lands over a base that moved while its suite ran. Over the folded tree, `what`
+/// (`build`: the floor's; `check`: the lint's, the first check to run there) is red the first
+/// `reds` times.
+fn fold_with_reds(what: &str, reds: u32) -> Folded {
+    let dir = tempfile::tempdir().unwrap();
+    let at = dir.path().display();
+    let gate = dir.path().join("gate");
+    std::fs::write(&gate, "").unwrap();
+    let build = format!("#!/bin/sh\nexec sh flaky.sh {at} build \"$1\"\n");
+    let checks = format!(
+        "#!/bin/sh\ncase \"$1\" in lint|alpha) exec sh flaky.sh {at} check \"$1\";; esac\nexec sh real-checks.sh \"$1\"\n"
+    );
+    let w = lw::world_built_extra(
+        "window = \"1s\"\n[[tier]]\nname = \"batch\"\nsuites = [\"alpha\"]\n[[tier]]\nname = \"lint\"\nsuites = [\"lint\"]\n",
+        "[schedule.nightly]\nkind = \"suites\"\nsuites = [\"alpha\"]\nwhen_quiet = \"240h\"\n",
+        &[
+            ("checks.sh", &checks),
+            ("real-checks.sh", lw::CHECKS),
+            ("build.sh", &build),
+            ("flaky.sh", FLAKY),
+        ],
+        false,
+    );
+    let t = w.task(
+        "moves",
+        &[("a/x.txt", "1"), ("a/gate.alpha", gate.to_str().unwrap())],
+    );
+    wait_for("the suite to be running", 240, || {
+        dir.path().join("gate.entered").exists()
+    });
+    std::fs::write(dir.path().join(format!("{what}.reds")), reds.to_string()).unwrap();
+    w.s.push_files(&[("a/other.txt", "o")], "the base moves");
+    std::fs::remove_file(&gate).unwrap();
+    wait_for_reporting("the batch to land", 240, || w.landed(t), || notes(&w));
+    assert!(w.on_main("a/x.txt") && w.on_main("a/other.txt"));
+    Folded {
+        note: notes(&w),
+        runs: std::fs::read_to_string(dir.path().join("ran")).unwrap_or_default(),
+    }
+}
+
+#[test]
+fn a_fold_floor_that_fails_once_is_built_again_and_lands_without_a_new_round() {
+    let f = fold_with_reds("build", 1);
+    // One round: the suite ran once, and the folded tree was built twice.
+    assert_eq!(f.count("check alpha"), 1, "a new round ran:\n{}", f.runs);
+    assert_eq!(f.count("build alpha folded"), 2, "{}", f.runs);
+    assert!(
+        f.note.contains("failed and passed on a retry")
+            && f.note.contains("error: crate bitflags required"),
+        "{}",
+        f.note
+    );
+}
+
+#[test]
+fn a_fold_floor_that_fails_twice_verifies_a_new_round() {
+    let f = fold_with_reds("build", 2);
+    assert_eq!(f.count("check alpha"), 2, "{}", f.runs);
+    // The fold's floor, its one retry, and the new round's build before its suite.
+    assert_eq!(f.count("build alpha folded"), 3, "{}", f.runs);
+    assert!(!f.note.contains("passed on a retry"), "{}", f.note);
+}
+
+#[test]
+fn a_lint_red_in_a_fold_is_not_retried() {
+    // A retry of the lint would pass and land the first round's result.
+    let f = fold_with_reds("check", 1);
+    assert_eq!(f.count("check alpha"), 2, "{}", f.runs);
+}

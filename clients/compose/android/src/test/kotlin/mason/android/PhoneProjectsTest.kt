@@ -46,6 +46,10 @@ class PhoneProjectsTest {
         assertTrue(p.controls.isEmpty())
         assertEquals("Not set up", p.releasesNote)
         assertNull(phoneProjects(model(card("a"))).single().releasesNote)
+        val noCi = phoneProjects(model(card("a").copy(ci = CiStatus(state = "none", setup = CiSetup.CI_SETUP_NONE)))).single()
+        assertEquals("Not set up", noCi.ciNote)
+        assertTrue(noCi.controls.isEmpty())
+        assertNull(phoneProjects(model(card("a"))).single().ciNote)
     }
 
     @Test fun unknownReleaseStateShowsNoNotSetUpNote() {

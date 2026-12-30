@@ -3457,6 +3457,15 @@ impl Broker {
         })
     }
 
+    /// Does a host that batch `batch` started on this machine before a restart still run?
+    pub fn batch_has_host(&self, batch: u64) -> bool {
+        use mason_step_host::registry::{status_of, HostState};
+        lock(&self.st).meta.values().any(|m| {
+            matches!(m, Meta::Host { dir, .. } if batch_of_host(dir) == Some(batch)
+                && matches!(status_of(dir), Ok(s) if s.state == HostState::Running))
+        })
+    }
+
     /// Make the adopted entry of a running host that `is` accepts, and that holds all of
     /// `needs`, the lease of `task`. An entry is handed out once, so its units count once.
     fn take_over(
