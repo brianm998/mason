@@ -36,7 +36,7 @@ fn a_429_from_opencode_is_an_account_hold_with_its_reset_and_the_task_still_land
     std::fs::write(&file, text).unwrap();
     std::fs::write(
         s.config_dir.join("providers.toml"),
-        "[provider.oc]\nadapter = \"opencode\"\nbilling = \"free\"\n",
+        "[provider.oc]\nadapter = \"opencode\"\nbilling = \"free\"\nco_author = \"Qwen3-Coder <noreply@qwen.ai>\"\n",
     )
     .unwrap();
     let d = s.start();

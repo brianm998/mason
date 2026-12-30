@@ -123,6 +123,9 @@ pub(crate) fn build(
         env_file,
         api_key_only,
         local_endpoint: place.map(|p| mason_daemon::localmodel::base_url(&p.endpoint)),
+        signing: acct.co_author.clone().map_or_else(Default::default, |c| {
+            mason_adapter_api::credit::Signing::As(c)
+        }),
         bin: None,
     }))
 }
@@ -257,6 +260,9 @@ fn go(rest: &mut Vec<String>, config_dir: &Path, data_dir: &Path) -> Result<i32,
             have.join(", ")
         ));
     };
+    if let Some(why) = acct.uncredited() {
+        return Err(why);
+    }
     let place = place(acct, config_dir, data_dir).transpose()?;
     let model = model.or_else(|| place.as_ref().map(|p| p.model.clone()));
     let desc = adapter_registry::desc(acct.adapter);
