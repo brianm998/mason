@@ -13,6 +13,8 @@
 //! where it knows and runs the test, or the whole binary, where it does not.
 
 use crate::affected::Pkg;
+use serde::de::{DeserializeSeed, IgnoredAny, MapAccess, SeqAccess, Visitor};
+use serde::Deserializer;
 use std::collections::{BTreeMap, BTreeSet};
 use std::path::{Path, PathBuf};
 use std::process::Command;
@@ -1085,47 +1087,228 @@ pub fn covered_functions(
     json: &str,
     root: &Path,
 ) -> Result<(BTreeSet<String>, BTreeSet<String>), String> {
-    let mut fns = BTreeSet::new();
-    let mut files = BTreeSet::new();
-    let v: serde_json::Value =
-        serde_json::from_str(json).map_err(|e| format!("cannot read the llvm-cov export: {e}"))?;
-    let data = v["data"].as_array().ok_or("llvm-cov export: no `data`")?;
-    for d in data {
-        let functions = d["functions"]
-            .as_array()
-            .ok_or("llvm-cov export: no `functions`")?;
-        for f in functions {
-            if f["count"].as_u64().unwrap_or(0) == 0 {
-                continue;
-            }
-            let Some(file) = f["filenames"][0]
-                .as_str()
-                .and_then(|p| Path::new(p).strip_prefix(root).ok())
-                .map(|r| r.to_string_lossy().into_owned())
-                .filter(|r| r.ends_with(".rs") && !r.starts_with("target/"))
-            else {
-                continue;
-            };
-            files.insert(file.clone());
-            if let Some(n) = f["name"].as_str().and_then(bare_fn_name) {
-                fns.insert(fn_key(&file, &n));
-            }
-        }
-    }
-    Ok((fns, files))
+    read_export(json.as_bytes(), root, in_test_map)
 }
 
-/// Run an `llvm-cov export` and read what it printed. A child that fails is an error whatever it
-/// printed.
-fn run_export(
+/// The files (relative to the checkout) the test map keeps.
+fn in_test_map(file: &str) -> bool {
+    file.ends_with(".rs") && !file.starts_with("target/")
+}
+
+/// The functions with a nonzero count in the files of `root` that `keep` takes, as `path::fn`
+/// keys, and those files, from an `llvm-cov export` read as a stream. An export is gigabytes of
+/// regions for hundreds of MiB of names: it is never held whole, as text or as a tree (a map run
+/// took masond to 39.6 GB, 2026-12-29). One function is held at a time and the rest is skipped.
+/// An error on anything that is not a whole export with its `data` and `functions` lists.
+pub(crate) fn read_export(
+    json: impl std::io::Read,
+    root: &Path,
+    keep: fn(&str) -> bool,
+) -> Result<(BTreeSet<String>, BTreeSet<String>), String> {
+    let mut out = Executed {
+        root,
+        keep,
+        fns: BTreeSet::new(),
+        files: BTreeSet::new(),
+    };
+    let mut de = serde_json::Deserializer::from_reader(json);
+    Member {
+        name: "data",
+        of: Level::Export,
+        out: &mut out,
+    }
+    .deserialize(&mut de)
+    .and_then(|()| de.end())
+    .map_err(|e| format!("cannot read the llvm-cov export: {e}"))?;
+    Ok((out.fns, out.files))
+}
+
+struct Executed<'a> {
+    root: &'a Path,
+    keep: fn(&str) -> bool,
+    fns: BTreeSet<String>,
+    files: BTreeSet<String>,
+}
+
+/// The members of a function that are read; its regions and branches are skipped.
+#[derive(serde::Deserialize)]
+struct ExportFn {
+    #[serde(default)]
+    name: serde_json::Value,
+    #[serde(default)]
+    count: serde_json::Value,
+    #[serde(default)]
+    filenames: serde_json::Value,
+}
+
+impl Executed<'_> {
+    fn take(&mut self, f: &ExportFn) {
+        if f.count.as_u64().unwrap_or(0) == 0 {
+            return;
+        }
+        let Some(file) = f.filenames[0]
+            .as_str()
+            .and_then(|p| Path::new(p).strip_prefix(self.root).ok())
+            .map(|r| r.to_string_lossy().into_owned())
+            .filter(|r| (self.keep)(r))
+        else {
+            return;
+        };
+        if let Some(n) = f.name.as_str().and_then(bare_fn_name) {
+            self.fns.insert(fn_key(&file, &n));
+        }
+        self.files.insert(file);
+    }
+}
+
+/// Where in an export a value is.
+#[derive(Clone, Copy)]
+enum Level {
+    /// The whole export, an object with `data`.
+    Export,
+    /// One entry of `data`, an object with `functions`.
+    Entry,
+}
+
+/// An object whose member `name` (an array) is read and whose other members are skipped.
+struct Member<'a, 'r> {
+    name: &'static str,
+    of: Level,
+    out: &'a mut Executed<'r>,
+}
+
+impl<'de> DeserializeSeed<'de> for Member<'_, '_> {
+    type Value = ();
+    fn deserialize<D: Deserializer<'de>>(self, d: D) -> Result<(), D::Error> {
+        d.deserialize_map(self)
+    }
+}
+
+impl<'de> Visitor<'de> for Member<'_, '_> {
+    type Value = ();
+
+    fn expecting(&self, f: &mut std::fmt::Formatter) -> std::fmt::Result {
+        write!(f, "an object with `{}`", self.name)
+    }
+
+    fn visit_map<A: MapAccess<'de>>(self, mut map: A) -> Result<(), A::Error> {
+        let mut found = false;
+        while let Some(key) = map.next_key::<String>()? {
+            if key == self.name {
+                found = true;
+                map.next_value_seed(List {
+                    of: self.of,
+                    out: self.out,
+                })?;
+            } else {
+                map.next_value::<IgnoredAny>()?;
+            }
+        }
+        if found {
+            Ok(())
+        } else {
+            Err(serde::de::Error::custom(format!("no `{}`", self.name)))
+        }
+    }
+}
+
+/// The array under `data` (of the export) or under `functions` (of an entry).
+struct List<'a, 'r> {
+    of: Level,
+    out: &'a mut Executed<'r>,
+}
+
+impl<'de> DeserializeSeed<'de> for List<'_, '_> {
+    type Value = ();
+    fn deserialize<D: Deserializer<'de>>(self, d: D) -> Result<(), D::Error> {
+        d.deserialize_seq(self)
+    }
+}
+
+impl<'de> Visitor<'de> for List<'_, '_> {
+    type Value = ();
+
+    fn expecting(&self, f: &mut std::fmt::Formatter) -> std::fmt::Result {
+        f.write_str("a list")
+    }
+
+    fn visit_seq<A: SeqAccess<'de>>(self, mut seq: A) -> Result<(), A::Error> {
+        match self.of {
+            Level::Export => {
+                while seq
+                    .next_element_seed(Member {
+                        name: "functions",
+                        of: Level::Entry,
+                        out: self.out,
+                    })?
+                    .is_some()
+                {}
+            }
+            Level::Entry => {
+                while let Some(f) = seq.next_element::<ExportFn>()? {
+                    self.out.take(&f);
+                }
+            }
+        }
+        Ok(())
+    }
+}
+
+/// Run an `llvm-cov export` and read what it prints as it prints it ([`read_export`]). A child
+/// that fails is an error whatever it printed. It has ended and been reaped on every return.
+pub(crate) fn run_export(
     cmd: &mut Command,
     root: &Path,
+    keep: fn(&str) -> bool,
 ) -> Result<(BTreeSet<String>, BTreeSet<String>), String> {
-    let out = cmd.output().map_err(|e| format!("llvm-cov: {e}"))?;
-    if !out.status.success() {
-        return Err(format!("llvm-cov export failed ({})", out.status));
+    let mut child = cmd
+        .stdin(std::process::Stdio::null())
+        .stdout(std::process::Stdio::piped())
+        .stderr(std::process::Stdio::piped())
+        .spawn()
+        .map_err(|e| format!("llvm-cov: {e}"))?;
+    let (stdout, stderr) = (child.stdout.take(), child.stderr.take());
+    let (read, said) = std::thread::scope(|s| {
+        // Drained beside the export, so that a child with much to say is never stuck.
+        let said = s.spawn(move || stderr.map_or_else(String::new, last_said));
+        let read = match stdout {
+            Some(o) => {
+                let mut o = std::io::BufReader::with_capacity(1 << 16, o);
+                let read = read_export(&mut o, root, keep);
+                // After an early error the rest is taken too, so that the child can end.
+                let _ = std::io::copy(&mut o, &mut std::io::sink());
+                read
+            }
+            None => Err("llvm-cov: no output pipe".into()),
+        };
+        (read, said.join().unwrap_or_default())
+    });
+    let status = child.wait().map_err(|e| format!("llvm-cov: {e}"))?;
+    if !status.success() {
+        return Err(format!(
+            "llvm-cov export failed ({status}){}",
+            log_tail(&said, 3)
+        ));
     }
-    covered_functions(&String::from_utf8_lossy(&out.stdout), root)
+    read
+}
+
+/// The end of what `from` says, at most a few KiB of it.
+fn last_said(mut from: impl std::io::Read) -> String {
+    const KEEP: usize = 4096;
+    let (mut kept, mut buf) = (Vec::new(), [0u8; KEEP]);
+    loop {
+        match from.read(&mut buf) {
+            Ok(0) => break,
+            Ok(n) => {
+                kept.extend_from_slice(&buf[..n]);
+                kept.drain(..kept.len().saturating_sub(KEEP));
+            }
+            Err(e) if e.kind() == std::io::ErrorKind::Interrupted => {}
+            Err(_) => break,
+        }
+    }
+    String::from_utf8_lossy(&kept).into_owned()
 }
 
 /// Full test names from `<test exe> --list` output (`mod::test_name: test`).
@@ -2279,7 +2462,7 @@ pub fn run_job(j: &Job) -> Result<CoverageMap, JobError> {
         for o in objects.iter().filter(|o| **o != exe.as_str()) {
             c.arg(format!("-object={o}"));
         }
-        let ran = run_export(&mut c, &root);
+        let ran = run_export(&mut c, &root, in_test_map);
         // The profiles are large: keep none past their test.
         let _ = std::fs::remove_dir_all(&dir);
         let (fns, files) = ran?;
@@ -5813,6 +5996,11 @@ mod tests {
             "{}",
             r#"{"data":[{}]}"#,
             "no export",
+            "[]",
+            r#"{"data":{}}"#,
+            r#"{"data":[{"functions":{}}]}"#,
+            r#"{"data":[{"functions":[]},{}]}"#,
+            &format!("{EXPORT} x"),
         ] {
             assert!(covered_functions(bad, Path::new("/w")).is_err(), "{bad}");
         }
@@ -5827,7 +6015,7 @@ mod tests {
         let run = |script: &str| {
             let mut c = Command::new("sh");
             c.args(["-c", script, "sh"]).arg(&file);
-            run_export(&mut c, Path::new("/w"))
+            run_export(&mut c, Path::new("/w"), in_test_map)
         };
         assert_eq!(
             run(r#"cat "$1""#).unwrap().0,
@@ -5836,6 +6024,15 @@ mod tests {
         // A whole export and a bad exit, a cut one and a good exit.
         assert!(run(r#"cat "$1"; exit 1"#).is_err());
         assert!(run(r#"head -c 100 "$1""#).is_err());
+        assert!(run(r#"cat "$1"; echo x"#).is_err());
+        // Refused at its first byte with much more to print than a pipe holds: it still ran to
+        // its end.
+        assert!(run(r#"echo x; head -c 1000000 /dev/zero && : > "$1.done""#).is_err());
+        assert!(d.path().join("export.json.done").exists());
+        // Much on stderr does not stop it, and the end of it is said.
+        let e =
+            run(r#"head -c 1000000 /dev/zero >&2; echo >&2; echo why >&2; exit 1"#).unwrap_err();
+        assert!(e.ends_with("why") && e.len() < 8192, "{e}");
     }
 
     #[test]
