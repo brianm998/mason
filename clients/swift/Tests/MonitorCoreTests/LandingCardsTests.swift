@@ -148,8 +148,41 @@ final class LandingCardsTests: XCTestCase {
         XCTAssertEqual(LandingCards.plannedGroups(c)[0].why, "full at 1 tasks · lands ~09:10")
     }
 
+    func testTwoPlannedCardsAndACountOfTheRest() {
+        func group(_ o: UInt32, _ tasks: [UInt64]) -> Mason_V1_PlannedGroup {
+            var g = Mason_V1_PlannedGroup(); g.ordinal = o; g.tasks = tasks; g.endsText = "end \(o)"; return g
+        }
+        // No groups (an older daemon, or the plan lagging the queue): only the count.
+        var none = card("p", landing: 2, queued: 3)
+        XCTAssertEqual(LandingCards.waitingSummary(none), .init(planned: [], more: "3 tasks waiting"))
+        none = card("p", queued: 1)
+        XCTAssertEqual(LandingCards.waitingSummary(none).more, "1 task waiting")
+        XCTAssertEqual(LandingCards.waitingSummary(card("p", landing: 2)), .init(planned: [], more: nil))
+
+        var one = card("p", queued: 2)
+        one.planned = [group(1, [200, 201])]
+        var w = LandingCards.waitingSummary(one)
+        XCTAssertEqual(w.planned.map { [$0.heading, $0.tasks, $0.line] }, [["Next batch", "2 tasks", "end 1"]])
+        XCTAssertNil(w.more)
+
+        var two = card("p", queued: 4)
+        var first = group(1, [200]), second = group(2, [201, 202])
+        first.starts = "now"; first.landsText = "lands ~09:10"; second.landsText = "lands ~10:00"
+        two.planned = [second, first]
+        w = LandingCards.waitingSummary(two)
+        XCTAssertEqual(w.planned.map(\.heading), ["Next batch", "Then"])
+        XCTAssertEqual(w.planned.map(\.line), ["Starts: now", "lands ~10:00"])
+        XCTAssertEqual(w.more, "+1 more task waiting", "the unplanned task")
+
+        var five = card("p", queued: 8)
+        five.planned = (1...5).map { group(UInt32($0), [UInt64(199 + $0)]) }
+        w = LandingCards.waitingSummary(five)
+        XCTAssertEqual(w.planned.map(\.ordinal), [1, 2])
+        XCTAssertEqual(w.more, "+6 more tasks waiting", "three later groups and three unplanned tasks")
+    }
+
     func testStubRoutesRoundTripThroughUrls() {
-        for p in [Page.landingBatch(5), .landingHistory("star"), .landingDebts("disk_free")] {
+        for p in [Page.landingBatch(5), .landingHistory("star"), .landingDebts("disk_free"), .landingQueue("star")] {
             XCTAssertEqual(Page.from(url: p.url), p)
         }
     }

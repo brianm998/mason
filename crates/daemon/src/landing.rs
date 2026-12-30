@@ -1633,8 +1633,11 @@ pub(crate) fn untested_exit_list(
     base: &str,
     paths: &[String],
     own: &[String],
+    jobs: u32,
+    finished: &BTreeMap<String, u64>,
 ) -> Vec<String> {
-    Runner::fit_exit(wt, base, paths, own, &[], true, &mut vec![]).run
+    let notes = &mut vec![];
+    Runner::fit_exit(wt, base, paths, own, &[], true, jobs, finished, notes).run
 }
 
 impl State {
@@ -14585,12 +14588,27 @@ impl Runner {
                     .to_string(),
             );
         }
-        let fit = Self::fit_exit(wt, base, &paths, &own, &red, picks, notes);
-        notes.push(format!(
-            "exit scripts: {} to run at landing, {} owed to the post-land run",
-            fit.run.len(),
-            fit.left.len()
-        ));
+        let jobs = names
+            .iter()
+            .filter(|n| runner(n))
+            .filter_map(|n| def.testing.suite(n))
+            .map(|s| s.jobs)
+            .min()
+            .unwrap_or(1);
+        let finished = crate::exitcov::exit_times(&self.d.cfg.landing_dir(), &self.project().id);
+        let fit = Self::fit_exit(wt, base, &paths, &own, &red, picks, jobs, &finished, notes);
+        let measured = crate::exitcov_job::weights(
+            &|p| {
+                let committed = p.ends_with("weights.measured.txt");
+                committed
+                    .then(|| std::fs::read_to_string(wt.join(p)).ok())
+                    .flatten()
+            },
+            &finished,
+        );
+        notes.push(crate::exitcov::landing_fit_note(&fit, jobs, &|id| {
+            measured.contains_key(id)
+        }));
         self.exit_left
             .lock()
             .unwrap_or_else(|e| e.into_inner())
@@ -14630,8 +14648,10 @@ impl Runner {
         any.then_some(out)
     }
 
-    /// [`crate::exitcov::landing_fit`] for the tree in `wt`. With no fresh map, or one that
+    /// [`crate::exitcov::landing_fit_jobs`] for the tree in `wt`, by the times of `finished` runs
+    /// ahead of the weights files. With no fresh map, or one that
     /// cannot be applied to the change, only the batch's own and red scripts run.
+    #[allow(clippy::too_many_arguments)]
     fn fit_exit(
         wt: &Path,
         base: &str,
@@ -14639,6 +14659,8 @@ impl Runner {
         own: &[String],
         red: &[String],
         picks: bool,
+        jobs: u32,
+        finished: &BTreeMap<String, u64>,
         notes: &mut Vec<String>,
     ) -> crate::exitcov::LandingFit {
         let selection = || -> Result<crate::exitcov::Selection, String> {
@@ -14656,16 +14678,18 @@ impl Runner {
             }
         };
         let read = |p: &str| std::fs::read_to_string(wt.join(p)).ok();
-        crate::exitcov::landing_fit(
+        crate::exitcov::landing_fit_jobs(
             own,
             red,
             sel.as_ref(),
             picks,
             &crate::greenreuse::runnable_exit_scripts(wt),
             &|p| read(p).is_some_and(|t| crate::exitcov::is_cargo_only(&t)),
-            &crate::exitcov_job::weights(&|p| read(p)),
+            &|p| read(p).is_some_and(|t| crate::exitcov::is_alone(&t)),
+            &crate::exitcov_job::weights(&|p| read(p), finished),
             &crate::exitcov::failure_counts(&|p| read(p)),
             crate::exitcov::LANDING_BUDGET_S,
+            jobs,
         )
     }
 
@@ -16686,7 +16710,10 @@ impl Runner {
             .as_ref()
             .and_then(|(n, _)| d.store.test_medians(&self.project().id, n, None).ok())
             .unwrap_or_default();
-        let weights = crate::exitcov_job::weights(&|p| std::fs::read_to_string(wt.join(p)).ok());
+        let weights = crate::exitcov_job::weights(
+            &|p| std::fs::read_to_string(wt.join(p)).ok(),
+            &crate::exitcov::exit_times(&d.cfg.landing_dir(), &self.project().id),
+        );
         let mut items = vec![];
         let _kept = KeptGuard::new(&self.kept, crate::remote::Kept::UntilBypass);
         // What the merged tree holds: a task parked in an earlier round is still a member, and
@@ -24262,7 +24289,7 @@ impl Runner {
         let fitted = crate::exitcov::postland_fit(
             &owed,
             &self.owed_picks(range),
-            &crate::exitcov_job::weights(&read),
+            &crate::exitcov_job::weights(&read, &crate::exitcov::exit_times(&dir, &p.id)),
             budget,
         );
         let scheduled = crate::schedule::has_full_test_trigger(&p.schedules());

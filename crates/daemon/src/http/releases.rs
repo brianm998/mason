@@ -16,6 +16,7 @@ pub(super) fn routes() -> Router<Arc<Daemon>> {
         .route("/releases/last", get(releases_last))
         .route("/releases/last-attempt", get(releases_last_attempt))
         .route("/releases/start", post(releases_start))
+        .route("/releases/night/request", post(releases_night_request))
         .route("/releases/setup/start", post(release_setup_start))
         .route("/releases/setup/open", post(release_setup_open))
         .route("/releases/plans", get(plans_list).post(plans_create))
@@ -177,6 +178,25 @@ async fn releases_start(
     owner_only(&d, &who_of(&headers), "start a release build")?;
     let req = crate::releases::commands::StartReq::from_json(&b);
     release_cmd(d, move |d| crate::releases::commands::start(d, &req)).await
+}
+
+/// `POST /releases/night/request` `{request: "first"|"skip"|"clear", projects: [NAME]}`: what
+/// the owner asks of the nightly scheduler for one night (task 4292).
+async fn releases_night_request(
+    Shared(d): Shared<Arc<Daemon>>,
+    headers: axum::http::HeaderMap,
+    Json(b): Json<Value>,
+) -> Res {
+    owner_only(&d, &who_of(&headers), "ask something of the release night")?;
+    release_cmd(d, move |d| {
+        crate::release_night::requests::from_json(
+            d,
+            &b,
+            crate::daemon::now_ms(),
+            crate::ci_schedule::local_offset_min(),
+        )
+    })
+    .await
 }
 
 /// `POST /releases/setup/start` `{project}`: the open release-setup session of the project, or a

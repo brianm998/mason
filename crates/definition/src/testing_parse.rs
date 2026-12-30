@@ -46,6 +46,7 @@ pub const SUITE_KEYS: &[&str] = &[
     "narrow_never",
     "narrow_packages",
     "keep_on_skip",
+    "jobs",
     "compile_only",
     "selects",
     "narrow_smoke",
@@ -337,6 +338,10 @@ pub fn parse(doc: &DocumentMut, out: &mut Vec<Problem>) -> Testing {
                 "keep_on_skip" => match v.as_bool() {
                     Some(b) => s.keep_on_skip = b,
                     None => out.push(Problem::new(&path, "must be true or false")),
+                },
+                "jobs" => match v.as_integer().and_then(|n| u32::try_from(n).ok()) {
+                    Some(n) if n >= 1 => s.jobs = n,
+                    _ => out.push(Problem::new(&path, "must be a whole number of 1 or more")),
                 },
                 "compile_only" => match v.as_bool() {
                     Some(b) => s.compile_only = b,

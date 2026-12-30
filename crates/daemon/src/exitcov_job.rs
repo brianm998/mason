@@ -451,9 +451,13 @@ pub fn job_main() -> i32 {
 
 // ---- planning ---------------------------------------------------------------------------------
 
-/// Seconds a script takes by the weights files (`sNN seconds` lines; measured ones win), 60 when
-/// none says.
-pub fn weights(read: &dyn Fn(&str) -> Option<String>) -> BTreeMap<String, u64> {
+/// Seconds a script takes: what a finished run of it took (`finished`,
+/// [`crate::exitcov::exit_times`]), else the weights files (`sNN seconds` lines; measured ones
+/// win). A script none of them names is taken as 60 s by the callers.
+pub fn weights(
+    read: &dyn Fn(&str) -> Option<String>,
+    finished: &BTreeMap<String, u64>,
+) -> BTreeMap<String, u64> {
     let mut w = BTreeMap::new();
     for f in [
         "scripts/exit/weights.txt",
@@ -466,6 +470,7 @@ pub fn weights(read: &dyn Fn(&str) -> Option<String>) -> BTreeMap<String, u64> {
             }
         }
     }
+    w.extend(finished.iter().map(|(n, s)| (n.clone(), *s)));
     w
 }
 
@@ -1487,7 +1492,10 @@ fn plan_and_run(
     let mut asm = assess(&run, old, tip, now_secs())?;
     crate::exitcov_reds::never_run_first(d, project, &asm.hashes, &mut asm.todo);
     let limit = day_limit_secs(&d.cfg.config_dir);
-    let w = weights(&|f| std::fs::read_to_string(wt.join(f)).ok());
+    let w = weights(
+        &|f| std::fs::read_to_string(wt.join(f)).ok(),
+        &crate::exitcov::exit_times(&d.cfg.landing_dir(), project),
+    );
     let mut known: BTreeMap<String, u64> = BTreeMap::new();
     if let Some(m) = old {
         known.extend(m.scripts.iter().map(|(p, e)| (p.clone(), e.secs)));
@@ -2258,8 +2266,40 @@ mod tests {
             "scripts/exit/weights.measured.txt" => Some("s2 99\n".to_string()),
             _ => None,
         };
-        let w = weights(&read);
+        let w = weights(&read, &BTreeMap::new());
         assert_eq!((w["s1"], w["s2"]), (10, 99));
+    }
+
+    #[test]
+    fn weights_from_finished_runs_win_over_the_weights_file() {
+        let dir = tempfile::tempdir().unwrap();
+        // The second run is the later one. A script cut at the run's budget, or red early, says
+        // nothing about its time; one killed at its own limit took at least that.
+        crate::exitcov::record_exit_times(
+            dir.path(),
+            "p",
+            "MASON-EXIT-TIME s1 300\nPASS s1\nMASON-EXIT-TIME s3 4\nPASS s3\n",
+        );
+        crate::exitcov::record_exit_times(
+            dir.path(),
+            "p",
+            "MASON-EXIT-TIME s1 200\nPASS s1\n\
+             MASON-EXIT-TIME s2 7\nFAIL s2 (not run: out of time; cut at the run's time budget)\n\
+             MASON-EXIT-TIME s3 1\nFAIL s3\n\
+             MASON-EXIT-TIME s4 900\nFAIL s4 (over 900 s)\n\
+             MASON-EXIT-TIME s5 0\nPASS s5\n",
+        );
+        let read = |f: &str| match f {
+            "scripts/exit/weights.txt" => Some("s1 10\ns2 20\n".to_string()),
+            "scripts/exit/weights.measured.txt" => Some("s1 11\n".to_string()),
+            _ => None,
+        };
+        let w = weights(&read, &crate::exitcov::exit_times(dir.path(), "p"));
+        let got: Vec<(&str, u64)> = w.iter().map(|(n, s)| (n.as_str(), *s)).collect();
+        assert_eq!(
+            got,
+            [("s1", 200), ("s2", 20), ("s3", 4), ("s4", 900), ("s5", 1)]
+        );
     }
 
     fn hashes(v: &[(&str, u64)]) -> BTreeMap<String, u64> {
