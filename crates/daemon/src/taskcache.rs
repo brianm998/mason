@@ -10,7 +10,8 @@
 use crate::config::ProjectCfg;
 use crate::daemon::Daemon;
 use mason_core::*;
-use std::collections::BTreeSet;
+use mason_step_host::registry::{status_of, HostState};
+use std::collections::{BTreeMap, BTreeSet};
 use std::path::{Component, Path, PathBuf};
 use std::sync::{Arc, Mutex};
 
@@ -555,26 +556,56 @@ pub fn deps_note(name: &str, bytes: u64) -> String {
     }
 }
 
-/// Prepare the shared build directory of a build about to run in `cwd`: prune it or, if its
-/// `deps` is over the limit, rename it aside (see [`prepare_dir`]). Logged, and noted for the
-/// home page when a directory is renamed.
-pub fn prepare_for_build(d: &Daemon, p: &ProjectCfg, cwd: &Path, now_ms: u64) {
-    let Some(dir) = build_dir_for(d, p, cwd) else {
-        return;
+/// The file in a host's directory that names the build directory its command uses.
+const USES: &str = "build.dir";
+
+/// One lock per build directory, so that looking who uses it, preparing it and recording the new
+/// user are one step.
+static GATES: Mutex<BTreeMap<PathBuf, Arc<Mutex<()>>>> = Mutex::new(BTreeMap::new());
+
+/// Start a command in `cwd` as the host in `host_dir` (`spawn` starts it): the one way a command
+/// starts on this machine, so that every build finds its build directory prepared, whoever asked
+/// for it (a suite, a check, landing's build floor or lint).
+///
+/// Before `spawn`, the directory is pruned or, over [`DEPS_LIMIT_BYTES`], renamed aside
+/// ([`prepare_unused`]). Not once a build of the tree `cwd` holds has passed there: what follows
+/// runs the programs of that build.
+pub(crate) fn spawn_in_build_dir<T, E>(
+    d: &Daemon,
+    p: Option<&ProjectCfg>,
+    cwd: &Path,
+    host_dir: &Path,
+    spawn: impl FnOnce() -> Result<T, E>,
+) -> Result<T, E> {
+    let Some(dir) = p.and_then(|p| build_dir_for(d, p, cwd)) else {
+        return spawn();
     };
+    let gate = GATES
+        .lock()
+        .unwrap_or_else(|e| e.into_inner())
+        .entry(dir.clone())
+        .or_default()
+        .clone();
+    let _one = gate.lock().unwrap_or_else(|e| e.into_inner());
     if let Some(parent) = dir.parent() {
         resume_removals(parent);
     }
-    match prepare_dir(
+    let now_ms = crate::daemon::now_ms();
+    let prepared = prepare_unused(
         &dir,
         now_ms,
         DEPS_LIMIT_BYTES,
         &deps_size,
+        crate::suites::built_tree(cwd),
+        &|| used_by_a_host(&d.cfg.hosts_dir(), &dir, host_dir),
         &mut remove_aside_in_background,
-    ) {
-        Prepared::Absent | Prepared::Pruned(0) => {}
-        Prepared::Pruned(n) => eprintln!("pruned {n} stale object files in {}", dir.display()),
-        Prepared::RenamedAside { size, aside } => {
+    );
+    match prepared {
+        None | Some(Prepared::Absent | Prepared::Pruned(0)) => {}
+        Some(Prepared::Pruned(n)) => {
+            eprintln!("pruned {n} stale object files in {}", dir.display())
+        }
+        Some(Prepared::RenamedAside { size, aside }) => {
             let text = format!(
                 "build directory {} had a deps listing of {} MB; renamed to {} and removed in the background (the next build there is cold)",
                 dir.display(),
@@ -585,6 +616,63 @@ pub fn prepare_for_build(d: &Daemon, p: &ProjectCfg, cwd: &Path, now_ms: u64) {
             d.broker.note(now_ms, text);
         }
     }
+    let started = spawn()?;
+    let _ = std::fs::write(host_dir.join(USES), dir.to_string_lossy().as_bytes());
+    Ok(started)
+}
+
+/// [`prepare_dir`], unless `dir` is in use: `built` says a build of the tree about to be used
+/// has passed, cargo's locks say a build is running, and `used` (asked only over the limit, when
+/// the directory would be renamed) says a command that may run its programs is. `None`: left.
+fn prepare_unused(
+    dir: &Path,
+    now_ms: u64,
+    limit: u64,
+    size: &dyn Fn(&Path) -> Option<u64>,
+    built: bool,
+    used: &dyn Fn() -> bool,
+    remove: &mut dyn FnMut(PathBuf),
+) -> Option<Prepared> {
+    if built {
+        return None;
+    }
+    let over = size(dir)? > limit;
+    if cargo_building(dir) || (over && used()) {
+        if over {
+            eprintln!(
+                "build directory {} is over the limit and in use: not renamed now",
+                dir.display()
+            );
+        }
+        return None;
+    }
+    Some(prepare_dir(dir, now_ms, limit, size, remove))
+}
+
+/// Is cargo building into `dir` now? It holds these locks while it builds, not while the tests
+/// it built run.
+fn cargo_building(dir: &Path) -> bool {
+    [".cargo-lock", ".cargo-build-lock", ".cargo-artifact-lock"]
+        .iter()
+        .any(|name| {
+            std::fs::File::open(dir.join("debug").join(name))
+                .is_ok_and(|f| matches!(f.try_lock(), Err(std::fs::TryLockError::WouldBlock)))
+        })
+}
+
+/// Is a command still running under a host in `hosts`, other than `own`, that was started for
+/// the build directory `dir`?
+fn used_by_a_host(hosts: &Path, dir: &Path, own: &Path) -> bool {
+    std::fs::read_dir(hosts)
+        .into_iter()
+        .flatten()
+        .flatten()
+        .map(|e| e.path())
+        .any(|h| {
+            h != own
+                && std::fs::read_to_string(h.join(USES)).is_ok_and(|t| Path::new(&t) == dir)
+                && status_of(&h).is_ok_and(|s| s.state == HostState::Running)
+        })
 }
 
 /// What a directory beside the tasks' build directories is.
@@ -756,7 +844,7 @@ pub fn sweep_runs(d: &Daemon, w: &mason_engine::World) -> usize {
 }
 
 /// Prune the incremental data of every build directory nothing is building in (a build prunes
-/// its own before it starts, see [`prepare_for_build`]). Unknown names are left. Returns the
+/// its own before it starts, see [`spawn_in_build_dir`]). Unknown names are left. Returns the
 /// directories pruned from, with how many went from each.
 pub fn prune_idle_builds(d: &Daemon, now_ms: u64) -> Vec<(PathBuf, usize)> {
     let mut out = vec![];
@@ -1986,5 +2074,29 @@ mod tests {
         assert!(chk("/Users/me/git/proj").is_err());
         assert!(chk("relative/7").is_err());
         assert_eq!(expand_name("/c/{task}", "mason-b0", &home()), "/c/mason-b0");
+    }
+
+    #[test]
+    fn a_build_directory_in_use_or_holding_a_passed_build_is_not_renamed() {
+        let t = tempfile::tempdir().unwrap();
+        let dir = t.path().join("wt");
+        std::fs::create_dir_all(dir.join("debug")).unwrap();
+        let lock = std::fs::File::create(dir.join("debug").join(".cargo-lock")).unwrap();
+        let go = |built: bool, used: bool| {
+            prepare_unused(&dir, 1, 10, &|_| Some(11), built, &|| used, &mut |_| {})
+        };
+        assert_eq!(go(true, false), None, "a passed build's programs stay");
+        assert_eq!(go(false, true), None, "a command's programs stay");
+        lock.lock().unwrap();
+        assert_eq!(go(false, false), None, "a build is running in it");
+        lock.unlock().unwrap();
+        assert!(dir.exists());
+        // Windows renames no directory that holds an open file.
+        drop(lock);
+        assert!(matches!(
+            go(false, false),
+            Some(Prepared::RenamedAside { size: 11, .. })
+        ));
+        assert!(!dir.exists());
     }
 }
