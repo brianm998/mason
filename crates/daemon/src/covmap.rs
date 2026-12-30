@@ -1619,6 +1619,8 @@ pub struct Job<'a> {
     /// An older map and the files changed since its commit: a test it measured whose functions
     /// and files are unchanged is carried over, not run again.
     pub prior: Option<&'a CoverageMap>,
+    /// `prior` is this run's own progress at `commit`: every entry of it stands.
+    pub resume: bool,
     pub changed: &'a BTreeSet<String>,
     /// This run's share: (shard 1-based, shards). The tests to run are dealt out by their order;
     /// shard 1 also carries the prior map's entries over.
@@ -2040,6 +2042,8 @@ pub struct Refresh<'a> {
     /// Every test the binaries list.
     pub listed: &'a BTreeSet<String>,
     pub prior: Option<&'a CoverageMap>,
+    /// [`Job::resume`].
+    pub resume: bool,
     /// The paths changed since the prior map's commit (see [`with_changed_execs`]).
     pub changed: &'a BTreeSet<String>,
     pub cur: &'a Current<'a>,
@@ -2059,6 +2063,16 @@ pub fn measure(
     one: &(dyn Fn(usize, &str) -> Result<Ran, String> + Sync),
 ) -> Result<CoverageMap, JobError> {
     let carried = match r.prior {
+        // An earlier round measured them at this commit: none is judged, or run, again.
+        Some(p) if r.resume => {
+            let done: BTreeSet<String> =
+                r.listed.iter().filter(|k| p.has_test(k)).cloned().collect();
+            for key in &done {
+                map.copy_test(p, key);
+            }
+            map.inputs.extend(p.inputs.clone());
+            done
+        }
         Some(p) if r.shard.0 <= 1 => carry(&mut map, p, r.listed, r.changed, r.cur),
         Some(p) => {
             let mut scratch = CoverageMap {
@@ -2473,6 +2487,7 @@ pub fn run_job(j: &Job) -> Result<CoverageMap, JobError> {
         &Refresh {
             listed: &listed,
             prior: j.prior,
+            resume: j.resume,
             changed: &changed_x,
             cur: &cur,
             shard: j.shard,
@@ -2935,6 +2950,7 @@ pub fn job_main() -> i32 {
         // A node's job environment sets `MASON_NODE`; a GitHub runner's does not.
         workers: workers_here(std::env::var_os("MASON_NODE").is_some()),
         prior: prior.as_ref(),
+        resume: false,
         changed: &changed,
         shard: (shard, shards),
         local: false,
@@ -3174,9 +3190,6 @@ pub struct RunState {
     pub stalls: u32,
     /// The pending tests after the last finished run.
     pub pending_left: usize,
-    /// The last run made here stopped with tests still to reach ([`Round`]): the next one is
-    /// wanted at once, however busy the machine and however few are left.
-    pub cut: bool,
 }
 
 /// A map that has waited this long for runner units ranks ahead of ordinary task work.
@@ -3195,7 +3208,7 @@ impl RunState {
     pub fn encode(&self) -> String {
         format!(
             "failures={}\nlast_fail={}\nout_since={}\nlast_error={}\nwaiting_since={}\n\
-             waiting_units={}\nwaiting_why={}\nstalls={}\npending_left={}\ncut={}\n",
+             waiting_units={}\nwaiting_why={}\nstalls={}\npending_left={}\n",
             self.failures,
             self.last_fail,
             self.out_since,
@@ -3204,8 +3217,7 @@ impl RunState {
             self.waiting_units,
             self.waiting_why,
             self.stalls,
-            self.pending_left,
-            u8::from(self.cut)
+            self.pending_left
         )
     }
 
@@ -3222,7 +3234,6 @@ impl RunState {
                 Some(("waiting_why", v)) => s.waiting_why = v.into(),
                 Some(("stalls", v)) => s.stalls = v.parse().unwrap_or(0),
                 Some(("pending_left", v)) => s.pending_left = v.parse().unwrap_or(0),
-                Some(("cut", v)) => s.cut = v == "1",
                 _ => {}
             }
         }
@@ -3642,19 +3653,61 @@ enum Made {
     NotRun,
     Whole,
     Partial,
-    /// A run made here that stopped before it reached every test.
+    /// A round made here that stopped with tests still to reach: its progress is saved beside the
+    /// map in use.
     Cut,
     Failed(String),
 }
 
-/// How a run that returned a map ended; `stopped`: its `go_on` said to stop.
-fn made_of(m: &CoverageMap, stopped: bool) -> Made {
-    match (stopped && m.work_left() > 0, m.partial()) {
-        (true, _) => Made::Cut,
-        (false, true) => Made::Partial,
-        (false, false) => Made::Whole,
+/// How a round made here ended; `stopped`: its `go_on` said to stop; `before`: the work left in
+/// the progress it resumed. A round that left no less than that ends the map as it stands, so
+/// rounds cannot go on for ever.
+fn made_of(m: &CoverageMap, stopped: bool, before: Option<usize>) -> Made {
+    let left = m.work_left();
+    if stopped && left > 0 && before.is_none_or(|b| left < b) {
+        Made::Cut
+    } else if m.partial() {
+        Made::Partial
+    } else {
+        Made::Whole
     }
 }
+
+/// The progress of a map being made here in rounds: a map of the commit the first round started
+/// at, with what is not reached yet pending. Selection never reads it. The map in use stays as it
+/// was until the last round, because one hash per function serves all entries of a map: an entry
+/// kept from the old map beside newly measured ones would pass for fresh and be left out.
+fn round_file(dir: &Path) -> PathBuf {
+    dir.join("covmap.round.kv")
+}
+
+fn read_round(dir: &Path) -> Option<CoverageMap> {
+    std::fs::read_to_string(round_file(dir))
+        .ok()
+        .and_then(|t| CoverageMap::decode(&t))
+}
+
+/// Keep what a round made here returned: a cut one as progress, a finished one as the map.
+pub(crate) fn keep_round(dir: &Path, m: &CoverageMap, stopped: bool) {
+    let made = made_of(m, stopped, read_round(dir).map(|r| r.work_left()));
+    if matches!(made, Made::Cut) {
+        let tmp = dir.join("covmap.round.tmp");
+        if let Err(e) =
+            std::fs::write(&tmp, m.encode()).and_then(|()| std::fs::rename(&tmp, round_file(dir)))
+        {
+            note(dir, &Made::Failed(format!("cannot save the progress: {e}")));
+            return;
+        }
+        tracing::info!("coverage map: round over, {}", counts_note(m));
+    } else {
+        store(dir, m, &m.commit);
+    }
+    note(dir, &made);
+}
+
+/// Failed tries in a row after which saved progress is dropped, so that the next one starts from
+/// the base as it is then.
+const ROUND_GIVE_UP: u32 = 3;
 
 /// How long one round of a map made on this machine measures. A run lives inside the daemon and
 /// stores its map only when it returns, so one of hours lost everything to an update. A round
@@ -3724,16 +3777,18 @@ fn note(dir: &Path, made: &Made) {
         Made::Failed(e) if cancelled_by_mason(e) => st.out_since = 0,
         Made::NotRun => st.out_since = 0,
         Made::Whole | Made::Partial => st.ended(now_secs(), Ok(())),
-        Made::Cut => {
-            st.ended(now_secs(), Ok(()));
-            // It measured what it could. Tests that went stale meanwhile are no sign of a stall.
-            st.stalls = 0;
-        }
+        Made::Cut => st.ended(now_secs(), Ok(())),
         Made::Failed(e) => st.ended(now_secs(), Err(e.clone())),
     }
-    // A failed or cancelled round leaves the mark: the rest is still wanted after the back-off.
-    if !matches!(made, Made::Failed(_)) {
-        st.cut = matches!(made, Made::Cut);
+    // A map made (here or away) or no tools to make one ends any rounds; a failed try leaves the
+    // progress for after the back-off.
+    let over = match made {
+        Made::Cut => false,
+        Made::Failed(_) => st.failures >= ROUND_GIVE_UP,
+        Made::NotRun | Made::Whole | Made::Partial => true,
+    };
+    if over {
+        let _ = std::fs::remove_file(round_file(dir));
     }
     save_state(dir, &st);
 }
@@ -4276,7 +4331,7 @@ pub fn pass_in(d: &std::sync::Arc<crate::daemon::Daemon>, dir: PathBuf) {
                 .is_none_or(|m| m.made_at != h.made_at || m.commit != h.commit)
         });
         ran |= granted;
-        again |= granted && finished && wants_another(&dir);
+        again |= granted && wants_another(&dir, finished);
     }
     // Over before the next one starts, or that would find this one still at work. A pass that ran
     // nothing may have turned away one that has something to run.
@@ -4298,17 +4353,19 @@ impl Drop for CloseLease<'_> {
     }
 }
 
-/// Did the last run finish and either get cut ([`Made::Cut`]), or shrink the pending list and
-/// leave more than [`REFRESH_STALE`] on it?
-fn wants_another(dir: &Path) -> bool {
+/// Are rounds under way, or did the last run `publish` a map, shrink the pending list and leave
+/// more than [`REFRESH_STALE`] on it?
+fn wants_another(dir: &Path, published: bool) -> bool {
     let st = load_state(dir);
-    st.failures == 0 && (st.cut || (st.stalls == 0 && st.pending_left > REFRESH_STALE))
+    st.failures == 0
+        && (round_file(dir).exists()
+            || (published && st.stalls == 0 && st.pending_left > REFRESH_STALE))
 }
 
 /// Is a map wanted whether or not one is [`due`], and however busy the machine: a requested
-/// refresh, the owner's request, or the rest of a round that was cut?
+/// refresh, the owner's request, or the rest of the rounds under way?
 fn forced_now(dir: &Path, replacing: bool) -> bool {
-    replacing || request_file(dir).exists() || load_state(dir).cut
+    replacing || request_file(dir).exists() || round_file(dir).exists()
 }
 
 // A dispatched run is pinned to its own commit. Only an unstarted run tracks the base.
@@ -4708,9 +4765,10 @@ fn write_map(dir: &Path, m: &CoverageMap) -> std::io::Result<()> {
 fn local_job<'a>(
     wt: &'a Path,
     tip: &'a str,
-    target_dir: &'a Path,
-    work_dir: &'a Path,
+    // The target directory and the profiles'.
+    dirs: &'a (PathBuf, PathBuf),
     old: Option<&'a CoverageMap>,
+    resumed: Option<&'a CoverageMap>,
     changed: &'a BTreeSet<String>,
     go_on: &'a (dyn Fn() -> bool + Sync),
 ) -> Job<'a> {
@@ -4720,12 +4778,14 @@ fn local_job<'a>(
     Job {
         wt,
         commit: tip,
-        target_dir,
-        work_dir,
-        now_secs: now_secs(),
+        target_dir: &dirs.0,
+        work_dir: &dirs.1,
+        // The map is as old as its first round.
+        now_secs: resumed.map_or_else(now_secs, |r| r.made_at),
         go_on,
         workers: workers_here(true),
-        prior: old,
+        prior: resumed.or(old),
+        resume: resumed.is_some(),
         changed,
         shard: (1, 1),
         say: &say,
@@ -4743,6 +4803,10 @@ fn make(
 ) {
     use mason_landing::git;
     let _ = std::fs::create_dir_all(dir);
+    // Rounds under way go on at their own commit, so that they end whatever lands meanwhile.
+    let resumed = read_round(dir);
+    let tip = resumed.as_ref().map_or(tip, |r| r.commit.as_str());
+    let prior = resumed.as_ref().or(old);
     let wt = dir.join("wt");
     let lock = d.repo_lock(pid);
     {
@@ -4757,22 +4821,23 @@ fn make(
             return;
         }
     }
-    let changed: BTreeSet<String> = old.map_or_else(BTreeSet::new, |o| {
+    let changed: BTreeSet<String> = prior.map_or_else(BTreeSet::new, |o| {
         git::run(repo, &["diff", "--name-only", &o.commit, tip])
             .map(|t| t.lines().map(String::from).collect())
             .unwrap_or_default()
     });
     let def = d.current_def(pid);
     let round = Round::new(LOCAL_ROUND);
+    let dirs = (dir.join("target"), dir.join("prof"));
     let r = crate::jobs::setup_own_checkout(&def, &wt)
         .map_err(JobError::Failed)
         .and_then(|()| {
             run_job(&local_job(
                 &wt,
                 tip,
-                &dir.join("target"),
-                &dir.join("prof"),
+                &dirs,
                 old,
+                resumed.as_ref(),
                 &changed,
                 &|| round.go_on(std::time::Instant::now(), d.is_shutting_down()),
             ))
@@ -4783,9 +4848,7 @@ fn make(
     }
     match r {
         Ok(m) => {
-            let made = made_of(&m, round.stopped());
-            store(dir, &m, tip);
-            note(dir, &made);
+            keep_round(dir, &m, round.stopped());
         }
         Err(JobError::NoLlvmTools) => {
             note(dir, &Made::NotRun);
@@ -5602,6 +5665,15 @@ mod tests {
         assert_eq!(carried, set(&["c/it/t::works"]));
     }
 
+    fn map_of(commit: &str) -> CoverageMap {
+        CoverageMap {
+            commit: commit.into(),
+            made_at: 5,
+            version: FORMAT,
+            ..Default::default()
+        }
+    }
+
     fn ran(f: &str, g: &str) -> Ran {
         Ran {
             fns: set(&[&format!("{f}::{g}")]),
@@ -5682,6 +5754,7 @@ mod tests {
             let refresh = Refresh {
                 listed: &listed,
                 prior,
+                resume: prior.is_some(),
                 changed: &BTreeSet::new(),
                 cur: &cur,
                 shard: (1, 1),
@@ -5695,42 +5768,68 @@ mod tests {
             let m = measure(map, &refresh, &|_, t| {
                 ran_now.lock().unwrap().push(t.to_string());
                 secs.fetch_add(5, Ordering::SeqCst);
-                Ok(ran("crates/c/src/a.rs", "run"))
+                // The first ran a function the checkout has no hash for: it never "holds".
+                Ok(ran(
+                    "crates/c/src/a.rs",
+                    if t.ends_with("t1") { "nosuch" } else { "run" },
+                ))
             })
             .unwrap();
-            note(dir.path(), &made_of(&m, round.stopped()));
+            keep_round(dir.path(), &m, round.stopped());
             (m, ran_now.into_inner().unwrap())
         };
-        // Stalls counted before do not survive a round that measured something.
-        save_state(
-            dir.path(),
-            &RunState {
-                stalls: 2,
-                ..RunState::default()
-            },
+        // The map in use, of which nothing still holds.
+        let mut old = map_of("old");
+        old.insert_test(
+            "c/it",
+            "b::t1",
+            &set(&["crates/c/src/a.rs::run"]),
+            &BTreeSet::new(),
         );
+        store(dir.path(), &old, "old");
         let (first, ran_first) = round_of("one", None);
         assert_eq!(ran_first, ["c/it/a::t1", "c/it/a::t2"]);
         assert_eq!(first.pending, set(&["c/it/b::t1", "c/it/c::t1"]));
-        let st = load_state(dir.path());
-        assert_eq!((st.cut, st.stalls, st.failures), (true, 0, 0));
+        // It stays in use, whole; the progress is beside it.
+        assert_eq!(read_disk(dir.path()), Some(old));
+        let saved = read_round(dir.path()).unwrap();
+        assert_eq!(saved, first);
         // The rest is wanted at once, few as they are, and after a failed try too.
-        assert!(wants_another(dir.path()) && forced_now(dir.path(), false));
+        assert!(wants_another(dir.path(), false) && forced_now(dir.path(), false));
         note(dir.path(), &Made::Failed("own".into()));
-        assert!(load_state(dir.path()).cut);
-        let stored = CoverageMap::decode(&first.encode()).unwrap();
-        let (second, ran_second) = round_of("two", Some(&stored));
+        assert!(forced_now(dir.path(), false) && !wants_another(dir.path(), false));
+        let (second, ran_second) = round_of("one", Some(&saved));
         assert_eq!(ran_second, ["c/it/b::t1", "c/it/c::t1"]);
         assert!(!second.partial() && second.has_test("c/it/a::t1"));
-        assert!(!load_state(dir.path()).cut);
-        assert!(!wants_another(dir.path()) && !forced_now(dir.path(), false));
+        assert_eq!(read_disk(dir.path()), Some(second));
+        assert!(!wants_another(dir.path(), true) && !forced_now(dir.path(), false));
+    }
+
+    #[test]
+    fn rounds_end_without_progress_and_saved_progress_is_dropped_after_failures() {
+        let dir = tempfile::tempdir().unwrap();
+        let mut m = map_of("one");
+        m.pending = set(&["c/it/a::t1", "c/it/a::t2"]);
+        keep_round(dir.path(), &m, true);
+        assert!(read_round(dir.path()).is_some() && read_disk(dir.path()).is_none());
+        for failed in 1..=ROUND_GIVE_UP {
+            assert!(read_round(dir.path()).is_some(), "{failed}");
+            note(dir.path(), &Made::Failed("own".into()));
+        }
+        assert!(read_round(dir.path()).is_none());
+        // A round that left no less than it found publishes what there is.
+        keep_round(dir.path(), &m, true);
+        keep_round(dir.path(), &m, true);
+        assert!(read_round(dir.path()).is_none());
+        assert_eq!(read_disk(dir.path()), Some(m));
     }
 
     #[test]
     fn a_map_made_here_measures_as_few_at_once_as_a_shared_machine_does() {
         let p = Path::new("/w");
         let changed = BTreeSet::new();
-        let j = local_job(p, "tip", p, p, None, &changed, &|| true);
+        let dirs = (p.to_path_buf(), p.to_path_buf());
+        let j = local_job(p, "tip", &dirs, None, None, &changed, &|| true);
         assert!(j.local);
         assert_eq!(j.workers, workers_here(true));
         assert!((1..=6).contains(&j.workers), "{}", j.workers);

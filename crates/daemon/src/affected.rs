@@ -2760,6 +2760,45 @@ mod tests {
         assert!(own.iter().any(|l| l.contains("zzz_works")), "{own:?}");
     }
 
+    /// A round cut before it reached a stale test leaves the map in use as it was, so the test is
+    /// picked as before: by last known coverage in a task's checks, strictly at landing.
+    #[test]
+    fn a_stale_test_a_cut_round_did_not_reach_is_picked_as_before() {
+        const SHAPES: &str = "crates/leaf/src/shapes.rs";
+        let mut fx = Fx::new();
+        let map = fx.map();
+        let dir = tempfile::tempdir().unwrap();
+        crate::covmap::store(dir.path(), &map, COMMIT);
+        // The base changed `zzz`, and a round of a new map stopped before its test.
+        let other = "crates/leaf/src/other_mod.rs";
+        let landed = fx.base[other].replacen("fn zzz() {", "fn zzz() {\n    let _ = 3;", 1);
+        fx.base.insert(other.into(), landed.clone());
+        fx.files.insert(other.into(), landed);
+        let mut round = map.clone();
+        round.commit = "newer".into();
+        round
+            .pending
+            .insert("leaf/lib/other_mod::tests::zzz_works".into());
+        crate::covmap::keep_round(dir.path(), &round, true);
+        let used = std::fs::read_to_string(crate::covmap::file_in(dir.path())).unwrap();
+        let used = CoverageMap::decode(&used).unwrap();
+        fx.edit(SHAPES, &fx.base[SHAPES].replace("    1\n", "    5\n"));
+        for fine in [true, false] {
+            assert_eq!(
+                fx.lines_fine(&[SHAPES], Some(&used), fine),
+                fx.lines_fine(&[SHAPES], Some(&map), fine),
+                "fine: {fine}"
+            );
+        }
+        let checks = fx.lines_fine(&[SHAPES], Some(&used), true);
+        assert!(
+            !checks.iter().any(|l| l.contains("zzz_works")),
+            "{checks:?}"
+        );
+        let strict = fx.lines_fine(&[SHAPES], Some(&used), false);
+        assert!(strict.iter().any(|l| l.contains("zzz_works")), "{strict:?}");
+    }
+
     #[test]
     fn a_new_trait_impl_in_a_task_still_picks_by_file() {
         let mut fx = Fx::new();
