@@ -1,5 +1,6 @@
 #!/usr/bin/env bash
 # SPDX-License-Identifier: GPL-3.0-or-later
+# mason: alone
 # Stage 13 exit test: the Compose monitor beside the SwiftUI one.
 #  1. The Compose project builds and its tests pass.
 #  2. Both clients run the same conformance scenarios against `masond --demo` and

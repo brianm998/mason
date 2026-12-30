@@ -1,5 +1,6 @@
 #!/usr/bin/env bash
 # SPDX-License-Identifier: GPL-3.0-or-later
+# mason: alone
 # s3141 exit test (#2835): task-card text uses the theme's styles in every client. Greps the client UI
 # sources for literal font sizes outside the theme files (fails on any hit, shell only), then runs the
 # Swift and Compose guard tests (the cargo suite cannot drive them; skipped by MASON_SKIP_SWIFT / MASON_SKIP_COMPOSE).

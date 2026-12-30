@@ -1,5 +1,6 @@
 #!/usr/bin/env bash
 # SPDX-License-Identifier: GPL-3.0-or-later
+# mason: alone
 # s64 exit test: LLM usage is recorded and shown (windows with resets, overage,
 # spend, tokens by project/task/step/model), kept across a restart with its age,
 # and `mason usage --json` is the view. Then the usage page of both monitors is

@@ -1,5 +1,6 @@
 #!/usr/bin/env bash
 # SPDX-License-Identifier: GPL-3.0-or-later
+# mason: alone
 # s2104 exit test (#1701): the Release now dialog and the release-plan picker in both desktop
 # monitors. The pure rules and the views are tested in Swift and Compose, and the feature parity
 # check passes with the two new features.

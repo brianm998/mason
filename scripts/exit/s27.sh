@@ -1,5 +1,6 @@
 #!/usr/bin/env bash
 # SPDX-License-Identifier: GPL-3.0-or-later
+# mason: alone
 # Stage 27 exit test for a star `.mason/` folder: the draft in docs/migrations/star/.mason by default, or
 # the folder given as the first argument (star's own, once it has landed). No network, no star build,
 # no LLM. It fails if any of these is false:

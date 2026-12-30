@@ -1,5 +1,6 @@
 #!/usr/bin/env bash
 # SPDX-License-Identifier: GPL-3.0-or-later
+# mason: alone
 # s493 exit test: the Compose app tests (MascotTest and the other Skia-backed ones) pass.
 set -euo pipefail
 cd "$(dirname "$0")/../.."

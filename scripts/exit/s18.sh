@@ -1,5 +1,6 @@
 #!/usr/bin/env bash
 # SPDX-License-Identifier: GPL-3.0-or-later
+# mason: alone
 # Stage 18 exit test: the graphical editor's API, driven through the CLI of a real
 # masond (the monitors send the same operations).
 #  1. Add, connect, remove and edit steps; the comments in the TOML survive.

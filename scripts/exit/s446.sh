@@ -1,5 +1,6 @@
 #!/usr/bin/env bash
 # SPDX-License-Identifier: GPL-3.0-or-later
+# mason: alone
 # s446 exit test: the universal iOS app builds for the simulator with `make ios`.
 # Skips (exit 0, with the reason printed) where Xcode or XcodeGen is missing.
 set -euo pipefail

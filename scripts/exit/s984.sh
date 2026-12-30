@@ -1,5 +1,6 @@
 #!/usr/bin/env bash
 # SPDX-License-Identifier: GPL-3.0-or-later
+# mason: alone
 # s984 exit test: "failed" is a section page in both monitor clients, and the client tests are green.
 set -euo pipefail
 cd "$(dirname "$0")/../.."

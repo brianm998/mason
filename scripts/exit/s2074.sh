@@ -1,5 +1,6 @@
 #!/usr/bin/env bash
 # SPDX-License-Identifier: GPL-3.0-or-later
+# mason: alone
 # s2074 exit test: the Compose monitor has a Providers screen; the Compose client builds and its tests pass.
 set -euo pipefail
 cd "$(dirname "$0")/../.."

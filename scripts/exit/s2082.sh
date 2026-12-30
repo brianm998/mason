@@ -1,5 +1,6 @@
 #!/usr/bin/env bash
 # SPDX-License-Identifier: GPL-3.0-or-later
+# mason: alone
 # s2082 exit test (#1691): the Releases block in the sidebar and the Releases page in both
 # monitors. The pure rules and the page are tested against #1690's golden views, and the feature
 # parity check passes with the two new features.
