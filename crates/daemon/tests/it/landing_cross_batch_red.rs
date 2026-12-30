@@ -15,6 +15,7 @@ use mason_daemon::cross_batch_red::{self, Sighting};
 /// Batch 1: `bad` goes back for `known_red`, `two` lands. Returns what it left behind.
 fn first_batch() -> (Fx, Sighting) {
     let f = fx(false);
+    f.fail_alone();
     red_batch(&f, false);
     let (out, seen) = std::sync::mpsc::channel();
     cross_batch_red::edit(&f.w.d, "scratch", move |all| {

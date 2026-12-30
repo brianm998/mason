@@ -9,9 +9,20 @@
 //! (`POST /tasks/{id}/move`) ends the wait and starts the step again, in a fresh session, on the
 //! account the proxy picks (or the one named), in the same worktree. A provider's session id
 //! cannot be resumed by another provider, so the new session is told what happened in a
-//! handoff note instead, cut to the bounds below. `[llm] move_after = "30m"` in `daemon.toml`
-//! does the same by itself once the wait has lasted that long, or 5 minutes when the provider gave
-//! no reset time (whichever is shorter).
+//! handoff note instead, cut to the bounds below.
+//!
+//! The same happens by itself, in every routing mode, as soon as another account accepts
+//! (decision 4334): a session that hit its limit, a step about to start and a recovered session
+//! alike, whether the account is held for a limit, overage, credits, budget, credentials or by
+//! the owner. It stays when the reset is known and under 5 minutes away, and on an outage it
+//! moves only after 2 minutes. `[llm] move_after = "30m"` in `daemon.toml` replaces all of that
+//! with a wait of that long (5 minutes at most when the provider gave no reset time); a pause
+//! still moves a step with no session at once. Waiting sessions move in the order the queue
+//! ranks them, a move asked for counts as a session taken on the target, and the automatic move
+//! keeps the project's pin, account and agent list and tier floor and never goes to an account
+//! whose next session costs extra. A session that holds a slot is left alone until its provider
+//! refuses it. A second develop attempt waits on its own account, and nothing moves back when
+//! the first account opens again.
 //!
 //! The activity is kept here, beside the task's `Waiting` activity (whose text stays the hold's
 //! own sentence), not as a new `Activity` variant: it is shown by `views::why_waiting`, `mason
@@ -23,8 +34,12 @@ use crate::daemon::{now_ms, Daemon};
 use crate::providers::Account;
 use crate::proxy::{AccountState, Choice, Request};
 use mason_core::TaskId;
-use std::collections::{BTreeMap, HashMap, VecDeque};
+use std::collections::{BTreeMap, HashMap, HashSet, VecDeque};
 use std::sync::Mutex;
+use std::time::{Duration, Instant};
+
+/// How often, at most, the waiting steps run the periodic pass.
+const PASS_EVERY: Duration = Duration::from_millis(400);
 
 /// The task text in the handoff note is cut to this many characters.
 pub const BODY_MAX: usize = 3000;
@@ -45,6 +60,8 @@ pub struct ProviderWait {
     /// When the limit is expected to pass; `None` when the provider gave no reset we can read.
     pub until_ms: Option<u64>,
     pub reason: String,
+    /// The hold's kind (see [`crate::holds`]).
+    pub kind: String,
     pub since_ms: u64,
 }
 
@@ -78,6 +95,8 @@ struct Entry {
     wait: ProviderWait,
     /// A move was asked for: the account to start on.
     moving: Option<String>,
+    /// Does a pause move it at once, whatever `move_after` says? Not a recovered session.
+    pause_moves: bool,
 }
 
 #[derive(Default)]
@@ -89,15 +108,70 @@ struct Inner {
 
 /// The sessions waiting at a limit, by task.
 #[derive(Default)]
-pub struct Waits(Mutex<Inner>);
+pub struct Waits {
+    inner: Mutex<Inner>,
+    /// Held while a move is chosen and asked for, so two cannot take the same free session.
+    deciding: Mutex<()>,
+    /// When a waiting step last ran the periodic pass (see [`Waits::beat`]).
+    beat: Mutex<Option<Instant>>,
+}
 
 impl Waits {
     fn lock(&self) -> std::sync::MutexGuard<'_, Inner> {
-        self.0.lock().unwrap_or_else(|e| e.into_inner())
+        self.inner.lock().unwrap_or_else(|e| e.into_inner())
+    }
+
+    /// Is it time for a waiting step to run [`auto`] again? One pass covers every waiting
+    /// session, so the steps that wait share one beat rather than each running its own.
+    pub fn beat(&self) -> bool {
+        let mut at = self.beat.lock().unwrap_or_else(|e| e.into_inner());
+        if at.is_some_and(|t| t.elapsed() < PASS_EVERY) {
+            return false;
+        }
+        *at = Some(Instant::now());
+        true
+    }
+
+    fn decide(&self) -> std::sync::MutexGuard<'_, ()> {
+        self.deciding.lock().unwrap_or_else(|e| e.into_inner())
     }
 
     pub fn begin(&self, task: u64, wait: ProviderWait) {
-        self.lock().waits.insert(task, Entry { wait, moving: None });
+        self.lock().waits.insert(
+            task,
+            Entry {
+                wait,
+                moving: None,
+                pause_moves: true,
+            },
+        );
+    }
+
+    /// Say whether a pause moves the waiting task at once (see [`auto`]).
+    pub fn set_pause_moves(&self, task: u64, on: bool) {
+        if let Some(e) = self.lock().waits.get_mut(&task) {
+            e.pause_moves = on;
+        }
+    }
+
+    /// The tasks asked to move to `account` that have not started there yet.
+    pub fn moving_to(&self, account: &str) -> HashSet<u64> {
+        self.lock()
+            .waits
+            .iter()
+            .filter(|(_, e)| e.moving.as_deref() == Some(account))
+            .map(|(t, _)| *t)
+            .collect()
+    }
+
+    /// The waiting tasks with no move asked for: task, wait, `pause_moves`.
+    fn unasked(&self) -> Vec<(u64, ProviderWait, bool)> {
+        self.lock()
+            .waits
+            .iter()
+            .filter(|(_, e)| e.moving.is_none())
+            .map(|(t, e)| (*t, e.wait.clone(), e.pause_moves))
+            .collect()
     }
 
     pub fn end(&self, task: u64) {
@@ -196,6 +270,12 @@ pub fn pick(
     let mut states = states.clone();
     if force {
         states.values_mut().for_each(|s| s.paced = None);
+    } else {
+        // Unattended, a move never starts a session that costs extra, whatever the policy.
+        states
+            .values_mut()
+            .filter(|s| s.extra)
+            .for_each(|s| s.paused = Some("its next session costs extra".into()));
     }
     if let Some(to) = to {
         if to == from {
@@ -256,14 +336,32 @@ pub fn auto_due(since_ms: u64, move_after_ms: Option<u64>, now_ms: u64) -> bool 
 /// is nothing to wait for.
 pub const UNKNOWN_RESET_MOVE_AFTER_MS: u64 = 5 * 60 * 1000;
 
-/// Is `wait` due for an automatic move at `now_ms`? As [`auto_due`], but a wait whose reset time
-/// is unknown moves after `min(move_after, 5 min)`. With `move_after` unset nothing moves.
+/// With `move_after` unset, a session whose known reset is nearer than this stays.
+pub const NEAR_RESET_STAYS_MS: u64 = 5 * 60 * 1000;
+
+/// With `move_after` unset, a wait on an outage moves only after this long: a short blip does
+/// not restart every session.
+pub const OUTAGE_MOVE_AFTER_MS: u64 = 2 * 60 * 1000;
+
+/// Is `wait` due for an automatic move at `now_ms`? With `move_after` set: as [`auto_due`], but
+/// a wait whose reset time is unknown moves after `min(move_after, 5 min)`. Unset: at once,
+/// except near a known reset ([`NEAR_RESET_STAYS_MS`]) and early in an outage
+/// ([`OUTAGE_MOVE_AFTER_MS`]).
 pub fn auto_due_for(wait: &ProviderWait, move_after_ms: Option<u64>, now_ms: u64) -> bool {
-    let span = match (move_after_ms, wait.until_ms) {
-        (Some(m), None) => Some(m.min(UNKNOWN_RESET_MOVE_AFTER_MS)),
-        (m, _) => m,
-    };
-    auto_due(wait.since_ms, span, now_ms)
+    if let Some(m) = move_after_ms {
+        let span = match wait.until_ms {
+            Some(_) => m,
+            None => m.min(UNKNOWN_RESET_MOVE_AFTER_MS),
+        };
+        return auto_due(wait.since_ms, Some(span), now_ms);
+    }
+    if wait
+        .until_ms
+        .is_some_and(|u| u < now_ms.saturating_add(NEAR_RESET_STAYS_MS))
+    {
+        return false;
+    }
+    wait.kind != "outage" || auto_due(wait.since_ms, Some(OUTAGE_MOVE_AFTER_MS), now_ms)
 }
 
 /// `text` cut to `max` characters, with a mark when it was cut.
@@ -282,6 +380,8 @@ pub fn cut(text: &str, max: usize) -> String {
 pub struct Handoff<'a> {
     pub from: &'a str,
     pub to: &'a str,
+    /// Why `from` could not take more work.
+    pub why: &'a str,
     pub task: u64,
     pub title: &'a str,
     pub body: &'a str,
@@ -296,13 +396,14 @@ pub struct Handoff<'a> {
 
 pub fn handoff_note(h: &Handoff) -> String {
     let mut out = format!(
-        "This step moved from account {} to {} because {} hit its usage limit. You are a new \
-         session: the earlier one is gone and its transcript is not available to you, but its \
+        "This step moved from account {} to {} because {} could not take more work ({}). You are \
+         a new session: the earlier one is gone and its transcript is not available to you, but its \
          worktree is as it left it (commits and uncommitted changes). Carry on from there; do \
          not start over.\n\nTask #{}: {}\n{}\n",
         h.from,
         h.to,
         h.from,
+        h.why,
         h.task,
         h.title,
         cut(h.body, BODY_MAX)
@@ -349,6 +450,12 @@ pub fn handoff_note(h: &Handoff) -> String {
 /// start on. `Err`: it does not wait at a limit, or no other account is accepting. `force`: the
 /// owner's move, which overrides the project's pin and agent list (see [`pick`]).
 pub fn request(d: &Daemon, task: u64, to: Option<&str>, force: bool) -> Result<String, String> {
+    let _one = d.provider_waits.decide();
+    ask(d, task, to, force)
+}
+
+/// [`request`], with the deciding lock held.
+fn ask(d: &Daemon, task: u64, to: Option<&str>, force: bool) -> Result<String, String> {
     let Some(wait) = d.provider_waits.get(task) else {
         return Err(not_waiting(d, task));
     };
@@ -430,23 +537,42 @@ pub fn offer_in(d: &Daemon, w: &mason_engine::World, task: u64) -> MoveOffer {
     MoveOffer::from_target(d.move_target(w, t, &wait.account, None, true))
 }
 
-/// The automatic move, `[llm] move_after`: asked for the waiting task at `now_ms` (the tests
-/// inject the clock). `true` when it asked for one.
+/// The automatic move (see the module text), at `now_ms` (the tests inject the clock): asks for
+/// every waiting session that is due, in the order the queue ranks them, so long as its target
+/// has a session free; the rest are asked for on a later call. `true` when it asked for `task`.
 pub fn auto(d: &Daemon, task: u64, now_ms: u64) -> bool {
-    let Some(wait) = d.provider_waits.get(task) else {
+    let _one = d.provider_waits.decide();
+    let Ok(w) = d.world() else {
         return false;
     };
-    if d.provider_waits.moving(task).is_some() || !auto_due_for(&wait, d.cfg.move_after_ms, now_ms)
-    {
-        return false;
-    }
-    match request(d, task, None, false) {
-        Ok(to) => {
-            tracing::info!(task, from = %wait.account, %to, "moving a session that waited at its limit");
-            true
+    let mut due = vec![];
+    for (id, mut wait, pause_moves) in d.provider_waits.unasked() {
+        // An account that is no longer held opens its gate; there is nothing to leave.
+        let Some(hold) = crate::holds::hold_of(d, &wait.account) else {
+            continue;
+        };
+        // The hold as it is now: it may have changed since the wait began.
+        wait.until_ms = hold.until_ms;
+        wait.kind = hold.kind;
+        let paused = pause_moves && wait.kind == "manual" && d.cfg.move_after_ms.is_some();
+        if !paused && !auto_due_for(&wait, d.cfg.move_after_ms, now_ms) {
+            continue;
         }
-        Err(_) => false,
+        let Some(t) = w.tasks.get(&TaskId(id)) else {
+            continue;
+        };
+        let rank = d.rank_for(t, &d.current_def(t.project), &t.step);
+        due.push((rank, id, wait.account));
     }
+    due.sort();
+    let mut mine = false;
+    for (_, id, from) in due {
+        if let Ok(to) = ask(d, id, None, false) {
+            tracing::info!(task = id, %from, %to, "moving a session that waited at a held account");
+            mine |= id == task;
+        }
+    }
+    mine
 }
 
 const MOVES_FILE: &str = "moves-done";
@@ -520,6 +646,7 @@ mod tests {
             account: "a".into(),
             until_ms: Some(10_000_000),
             reason: "usage limit".into(),
+            kind: "limit".into(),
             since_ms: 0,
         };
         let t = w.text(1_000_000);
@@ -586,6 +713,7 @@ mod tests {
             account: "a".into(),
             until_ms,
             reason: String::new(),
+            kind: "limit".into(),
             since_ms: 1000,
         }
     }
@@ -614,9 +742,62 @@ mod tests {
     }
 
     #[test]
-    fn auto_due_for_never_moves_when_move_after_is_unset() {
-        assert!(!auto_due_for(&wait(None), None, u64::MAX));
-        assert!(!auto_due_for(&wait(Some(5)), None, u64::MAX));
+    fn auto_due_for_moves_at_once_when_move_after_is_unset() {
+        let w = wait(None);
+        assert!(auto_due_for(&w, None, w.since_ms));
+        for kind in [
+            "limit",
+            "overage",
+            "credits",
+            "budget",
+            "credentials",
+            "manual",
+        ] {
+            let w = ProviderWait {
+                kind: kind.into(),
+                ..wait(Some(10_000_000))
+            };
+            assert!(auto_due_for(&w, None, w.since_ms), "{kind}");
+        }
+    }
+
+    #[test]
+    fn auto_due_for_stays_when_the_known_reset_is_under_five_minutes_away() {
+        let w = wait(Some(1_000_000));
+        let edge = 1_000_000 - NEAR_RESET_STAYS_MS;
+        assert!(auto_due_for(&w, None, edge));
+        assert!(!auto_due_for(&w, None, edge + 1));
+        assert!(!auto_due_for(&w, None, 2_000_000));
+    }
+
+    #[test]
+    fn auto_due_for_waits_two_minutes_on_an_outage() {
+        let w = ProviderWait {
+            kind: "outage".into(),
+            ..wait(None)
+        };
+        assert!(!auto_due_for(&w, None, 1000 + OUTAGE_MOVE_AFTER_MS - 1));
+        assert!(auto_due_for(&w, None, 1000 + OUTAGE_MOVE_AFTER_MS));
+    }
+
+    #[test]
+    fn auto_due_for_still_waits_a_set_move_after() {
+        let w = wait(Some(10_000_000));
+        assert!(!auto_due_for(&w, Some(60_000), 1000 + 59_999));
+        assert!(auto_due_for(&w, Some(60_000), 1000 + 60_000));
+    }
+
+    #[test]
+    fn an_unforced_move_never_goes_to_an_account_that_costs_extra() {
+        let accts = [acct("a", 1), acct("b", 2)];
+        let mut st = states(&[("a", 1, None), ("b", 1, None)]);
+        st.get_mut("b").unwrap().extra = true;
+        // Even where the policy would spend; the owner's move may.
+        let mut r = req();
+        r.policy = crate::proxy::Policy::Speed;
+        let e = pick(&accts, &st, &r, "a", None, false).unwrap_err();
+        assert!(e.contains("costs extra"), "{e}");
+        assert_eq!(pick(&accts, &st, &r, "a", None, true), Ok("b".into()));
     }
 
     #[test]
@@ -705,6 +886,7 @@ mod tests {
         let n = handoff_note(&Handoff {
             from: "a",
             to: "b",
+            why: "usage limit",
             task: 7,
             title: "T",
             body: "B",
@@ -744,6 +926,7 @@ mod tests {
         let n = handoff_note(&Handoff {
             from: "a",
             to: "b",
+            why: "usage limit",
             task: 7,
             title: "T",
             body: &big,
@@ -771,6 +954,7 @@ mod tests {
                 account: "a".into(),
                 until_ms: None,
                 reason: "usage limit".into(),
+                kind: "limit".into(),
                 since_ms: 5,
             },
         );

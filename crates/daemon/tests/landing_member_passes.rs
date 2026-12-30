@@ -85,6 +85,11 @@ struct World {
 }
 
 fn world(members: usize, extra_toml: &str, ladder: &str, turns: Value) -> World {
+    world_with("", members, extra_toml, ladder, turns)
+}
+
+/// [`world`] with `top`, top-level keys of `landing.toml`.
+fn world_with(top: &str, members: usize, extra_toml: &str, ladder: &str, turns: Value) -> World {
     map();
     let dir = tempfile::tempdir().unwrap();
     let log = dir.path().join("ran");
@@ -123,7 +128,7 @@ timeout = "5s"
         log = log.display()
     );
     let landing = format!(
-        "window = \"5s\"\nmax_size = {members}\n[[tier]]\nname = \"batch\"\nsuites = [\"cargo\"]\n\
+        "window = \"5s\"\nmax_size = {members}\n{top}[[tier]]\nname = \"batch\"\nsuites = [\"cargo\"]\n\
          narrow = true\n{ladder}"
     );
     let manifest =
@@ -652,4 +657,130 @@ fn passed_without_green(w: &W, t: TaskId, names: &[&str]) -> String {
     std::fs::create_dir_all(w.d.cfg.task_dir(t.0)).unwrap();
     std::fs::write(seen_file(w, t), format!("{tree}\t\n")).unwrap();
     tree
+}
+
+const OVERLAP: &str = "member_passes = \"overlap\"\n";
+
+/// One task that edits `a` and passed [`ALL`], with `files` besides and `seed` run before it is
+/// admitted, under the overlap rule.
+fn overlapping(files: &[(&str, &str)], seed: impl FnOnce(&W, TaskId)) -> (World, TaskId) {
+    let t = world_with(OVERLAP, 1, "", "", json!([]));
+    let a = changed(A, "fa");
+    let mut all = vec![("crates/a/src/lib.rs", a.as_str())];
+    all.extend_from_slice(files);
+    let task = t.w.task_with("one", &all, |w, id| {
+        passed(w, id, "tree", ALL);
+        seed(w, id);
+    });
+    (t, task)
+}
+
+fn drift_b(w: &W) {
+    w.s.push_files(&[("crates/b/src/lib.rs", &changed(B, "fb"))], "drift");
+}
+
+#[test]
+fn overlap_rule_keeps_a_pass_when_the_base_moved_only_in_files_the_member_did_not_touch() {
+    let (t, task) = overlapping(&[], |w, _| drift_b(w));
+    land(&t, task);
+    let ran = ran(&t.log);
+    let n = notes(&t.w);
+    assert_eq!(
+        skipped(&ran[0]),
+        ["a_one", "a_two", "a_new"],
+        "{ran:?}\n{n}"
+    );
+    assert!(
+        n.contains(
+            "3 test(s) left out because a member already passed them (overlap rule: 0 file(s) \
+             both sides changed)"
+        ),
+        "{n}"
+    );
+}
+
+#[test]
+fn overlap_rule_runs_the_tests_of_a_file_both_sides_changed() {
+    // The member adds to the end of b, the base changes `fb` at its start: a clean merge.
+    let theirs = format!("{B}\npub fn fc() {{}}\n");
+    let (t, task) = overlapping(&[("crates/b/src/lib.rs", &theirs)], |w, _| drift_b(w));
+    land(&t, task);
+    let ran = ran(&t.log);
+    let n = notes(&t.w);
+    assert_eq!(skipped(&ran[0]), ["a_one"], "{ran:?}\n{n}");
+    assert!(
+        n.contains("overlap rule: 1 file(s) both sides changed"),
+        "{n}"
+    );
+}
+
+#[test]
+fn overlap_rule_runs_the_tests_of_a_resolved_conflict() {
+    // The second member and the base change the same line of b, which the first never touched.
+    // The base's line stays, as the audit of a resolution asks.
+    let resolved = "pub fn fb() { let _x = 1; }\\npub fn fc() {}\\n\\n#[test]\\nfn b_one() {}\\n";
+    let resolver = format!(
+        "{OVERLAP}resolver = \"printf '{resolved}' > crates/b/src/lib.rs && git add -A && \
+         git -c user.name=R -c user.email=r@fixture commit -qm resolved\"\n"
+    );
+    let t = world_with(&resolver, 2, "", "", json!([]));
+    let a = changed(A, "fa");
+    let theirs = B.replace("pub fn fb() {}", "pub fn fb() { let _x = 2; }");
+    let mut other = None;
+    let one = t.w.task_with(
+        "one",
+        &[("crates/a/src/lib.rs", &a), ("red-a.md", "x")],
+        |w, id| {
+            passed(w, id, "tree", ALL);
+            other = Some(w.task(
+                "two",
+                &[("crates/b/src/lib.rs", &theirs), ("red-b.md", "x")],
+            ));
+            drift_b(w);
+        },
+    );
+    let ran = land_both(&t, one, other.unwrap());
+    assert_eq!(skipped(&ran[0]), ["a_one"], "{ran:?}\n{}", notes(&t.w));
+}
+
+#[test]
+fn overlap_rule_still_runs_reds_and_the_regression_set() {
+    let (t, task) = overlapping(&[], |w, _| {
+        w.s.push_files(
+            &[(".mason/regression-tests.txt", "-p a --lib -- a_two # why\n")],
+            "set",
+        );
+        drift_b(w);
+        let now = mason_daemon::daemon::now_ms();
+        w.d.store
+            .ledger_seen_red("cargo", "a_one", "base", "0123456789abcdef", now)
+            .unwrap();
+    });
+    land(&t, task);
+    let ran = ran(&t.log);
+    assert_eq!(skipped(&ran[0]), ["a_new"], "{ran:?}\n{}", notes(&t.w));
+}
+
+#[test]
+fn the_default_rule_still_picks_over_every_changed_file() {
+    let (skip, n) = alone(|w, t| {
+        passed(w, t, "tree", ALL);
+        drift_b(w);
+    });
+    assert_eq!(skip, ["a_one"], "{n}");
+    assert!(!n.contains("overlap rule"), "{n}");
+}
+
+#[test]
+fn a_batch_that_used_the_overlap_rule_gets_the_batch_tier_after_it_lands() {
+    let (t, task) = overlapping(&[], |w, _| drift_b(w));
+    land(&t, task);
+    wait_for_reporting(
+        "the post-land run of the whole suite",
+        240,
+        || ran(&t.log).iter().any(|l| l.ends_with(" whole")),
+        || format!("{}\n{:?}", notes(&t.w), ran(&t.log)),
+    );
+    let n = notes(&t.w);
+    assert!(n.contains("tests left out by the overlap rule"), "{n}");
 }
