@@ -44,6 +44,22 @@ class LandingPreviewTest {
         assertTrue(preview.projects[2].tasks.isEmpty())
     }
 
+    @Test fun homeShowsThreeBatchCardsInLandingOrderAndCountsTheRest() {
+        val card = project("alpha", queued = 4).copy(batches = listOf(9L, 3L, 8L, 5L, 1L, 2L).map { id ->
+            BatchLine(id = id, running = id != 8L, card_text = "batch $id", tasks = listOf(id))
+        })
+        val first = LandingPreview(listOf(card)).projects.single()
+        assertEquals(listOf(9L, 3L, 5L), first.batches.map { it.id })
+        assertEquals(LandingCards.batchCard(card.batches.first()), first.batches.first())
+        assertEquals(2, first.moreBatches)
+        assertEquals(4, first.queuedCount)
+
+        // An older daemon sends no card line: lowest number first.
+        val old = card.copy(batches = card.batches.map { it.copy(card_text = "") })
+        assertEquals(listOf(1L, 2L, 3L), LandingPreview(listOf(old)).projects.single().batches.map { it.id })
+        assertEquals("Idle: a, b", LandingPreview(listOf(project("b"), project("a"))).idleLine)
+    }
+
     @Test fun frozenProjectShowsTheFreezeHoldAndDrain() {
         val frozen = project("frozen").copy(
             freezes = listOf(FreezeLine(reason = "base failed", fix_note = "Fix #42 is testing")),
@@ -56,6 +72,10 @@ class LandingPreviewTest {
             "not forming: held for the masond update", "Frozen: base failed",
             "Fix #42 is testing", "Held: operator pause",
         ), card.attentionLines)
+        assertEquals(listOf(
+            "not forming: held for the masond update", "Frozen: base failed · Fix #42 is testing",
+            "Held: operator pause",
+        ), card.problems.map { it.line })
         assertEquals(0, card.queuedCount)
     }
 
