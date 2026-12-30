@@ -513,7 +513,17 @@ struct ActiveSessionsPanel: View {
             return
         }
         #endif
-        model.openOwnerSession(s.id)
+        model.openSession(s.id, from: .panel, kind: s.kind)
+    }
+
+    /// The panel's own lines, the banner's, and those of a popup or sheet that has closed.
+    private func showsHere(_ n: HandoffNotice) -> Bool {
+        switch n.origin {
+        case .panel, .banner: return true
+        case .review: return model.reviewPopup == nil
+        case .history: return !model.sessionHistoryOpen
+        case .task, .help, .diagnosis: return false
+        }
     }
 
     var body: some View {
@@ -539,7 +549,13 @@ struct ActiveSessionsPanel: View {
                     }
                     .buttonStyle(.plain).touchTarget()
                     .accessibilityIdentifier("active-session:\(s.id)")
+                    if !s.handoffApp.isEmpty {
+                        HandoffControls(model: model, session: s.id, origin: .panel)
+                            .padding(.horizontal, theme.spacing).padding(.bottom, theme.spacingSmall)
+                    }
                 }
+                HandoffNoticeLine(model: model) { showsHere($0) }
+                    .padding(.horizontal, theme.spacing)
                 Button { model.showSessionHistory() } label: {
                     Text("History…").font(theme.small()).foregroundStyle(theme.link)
                         .padding(.horizontal, theme.spacing).padding(.vertical, theme.spacing / 2)

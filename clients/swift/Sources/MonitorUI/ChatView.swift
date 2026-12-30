@@ -34,8 +34,15 @@ struct ChatView: View {
                 Text(e).font(theme.small()).foregroundStyle(theme.attention)
                     .accessibilityIdentifier("chat-error")
             }
-            ChatQueuedView(model: model)
-            ChatComposerView(model: model, session: session)
+            HandoffNoticeLine(model: model) { $0.session == model.ownerSessionDialog }
+            if session.handoffApp.isEmpty {
+                ChatQueuedView(model: model)
+                ChatComposerView(model: model, session: session)
+            } else {
+                Text("This session is open in \(session.handoffApp).").font(theme.body())
+                    .accessibilityIdentifier("chat-handed-off")
+                HandoffControls(model: model, session: session.id, origin: .panel)
+            }
         }
         .accessibilityIdentifier("chat-view")
     }
@@ -730,6 +737,7 @@ struct SessionHistoryList: View {
                 }
             }
             if let e = model.chatOpenError { Text(e).font(theme.small()).foregroundStyle(theme.attention) }
+            HandoffNoticeLine(model: model) { $0.origin == .history }
             HStack { Spacer(); Button("Close") { model.sessionHistoryOpen = false }.keyboardShortcut(.cancelAction) }
         }
         .padding(theme.spacingLarge).frame(minWidth: 480, minHeight: 280)

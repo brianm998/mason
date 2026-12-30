@@ -150,6 +150,15 @@ ios_iphone = "phone.agent-sessions"
 android = "difference"
 android_phone = "phone.agent-sessions"
 
+[feature.agent-sessions-app]
+description = "Settings has a first section, Agent sessions: Open agent sessions in Native app (default) or MASON. With Native app the task page's Chat, the health banner, the Active sessions panel, the review popup, Get help and Talk to it hand the session to the Claude or Codex app (Terminal, then MASON's chat, when it cannot be opened, saying why in one line); New Project and its plan, release setup, the Instructions dialog, decision cards and Make fixes stay in MASON. A handed-off session reads open in Claude (or Codex) with Open again, Done and Continue in MASON, in the panel and in place of the chat's composer"
+platform_reason = "The phone and iPad apps have no agent sessions; the Compose monitor has its own task"
+android_reason = "The phone has no agent sessions"
+swift = "done"
+compose = "todo"
+ios = "n/a"
+android = "n/a"
+
 [feature.review-popup]
 description = "The wand button in the top bar opens a popup with two tabs: Review (default) shows the prompt from GET /sessions/review/draft in a large editable field with the chat's account, model and effort picker (effort hidden when the adapter takes none), preselected from the draft (Opus, medium), and Cancel and Start; nothing is sent until Start, which calls POST /sessions/review and opens the session in the chat dialog; a refusal is shown in the popup and keeps the edited text; an already open review chat is offered with Open it; the Active sessions panel lists it as Pipeline review. Quick idea is the one-line box that files an improvement task"
 platform_reason = "The phone and iPad apps have no agent sessions: they keep the quick-idea box only"
