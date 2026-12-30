@@ -39,6 +39,7 @@ class WindowRegistry(
     fun open(opener: MonitorModel? = null): MonitorWindow {
         val model = MonitorModel(WindowPreferences(shared, primary = open.isEmpty()))
         configure?.invoke(model)
+        model.sessionTargetChanged = { open.forEach { it.model.reloadSessionTarget() } }
         val w = MonitorWindow(nextId++, model)
         open += w
         if (opener != null) model.adoptPlace(opener)
