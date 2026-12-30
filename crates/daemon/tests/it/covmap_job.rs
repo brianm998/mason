@@ -72,6 +72,7 @@ fn the_job_attributes_a_spawned_binarys_functions_to_the_test_that_spawned_it() 
         go_on: &|| true,
         workers: 2,
         prior: None,
+        resume: false,
         changed: &std::collections::BTreeSet::new(),
         shard: (1, 1),
         say: &|_| {},

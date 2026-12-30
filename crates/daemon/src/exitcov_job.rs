@@ -11,8 +11,8 @@
 //! runners, asks for the runs, and merges what comes back with the entries it carries over.
 
 use crate::exitcov::{
-    changed_items, decide, diff_files, executed, file_in, is_runnable, now_secs, script_hash,
-    script_hashes, traced_reads, Entry, ExitMap, Skip, MAX_AGE_SECS,
+    changed_items, decide, diff_files, file_in, is_runnable, now_secs, script_hash, script_hashes,
+    traced_reads, Entry, ExitMap, Skip, MAX_AGE_SECS,
 };
 use std::collections::{BTreeMap, BTreeSet};
 use std::path::{Path, PathBuf};
@@ -385,11 +385,7 @@ fn measure(
         for o in it {
             export.arg(format!("-object={o}"));
         }
-        let out = export.output().map_err(|e| format!("llvm-cov: {e}"))?;
-        if !out.status.success() {
-            return Err("llvm-cov export failed".into());
-        }
-        executed(&String::from_utf8_lossy(&out.stdout), root)
+        crate::covmap::run_export(&mut export, root, crate::exitcov::in_exit_map)?
     };
     // The profiles are large: keep none past their script.
     let _ = std::fs::remove_dir_all(&dir);

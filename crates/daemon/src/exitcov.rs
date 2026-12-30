@@ -18,7 +18,7 @@
 //! in a snapshot, `MASON_EXIT_SELECTION_FILE` for a local run): a remote run cannot read the map.
 
 use crate::affected::fn_spans;
-use crate::covmap::{bare_fn_name, fn_key, hash_text, key_file, key_name};
+use crate::covmap::{fn_key, hash_text, key_file, key_name};
 use std::collections::{BTreeMap, BTreeSet};
 use std::path::{Path, PathBuf};
 
@@ -1358,35 +1358,10 @@ pub fn changed_items(
 
 // ---- what a coverage run says ----------------------------------------------------------------
 
-/// The functions an `llvm-cov export` (JSON) says were executed, as `path::fn` keys, and the files
-/// holding them: every function with a nonzero count in a Rust file of `root` that is not under
-/// `target/`. Unlike the daemon's test map this keeps test files too: a script runs those.
-pub fn executed(json: &str, root: &Path) -> (BTreeSet<String>, BTreeSet<String>) {
-    let mut fns = BTreeSet::new();
-    let mut files = BTreeSet::new();
-    let Ok(v) = serde_json::from_str::<serde_json::Value>(json) else {
-        return (fns, files);
-    };
-    for d in v["data"].as_array().into_iter().flatten() {
-        for f in d["functions"].as_array().into_iter().flatten() {
-            if f["count"].as_u64().unwrap_or(0) == 0 {
-                continue;
-            }
-            let Some(file) = f["filenames"][0]
-                .as_str()
-                .and_then(|p| Path::new(p).strip_prefix(root).ok())
-                .map(|r| r.to_string_lossy().into_owned())
-                .filter(|r| r.ends_with(".rs") && !r.starts_with("target/") && !r.contains(' '))
-            else {
-                continue;
-            };
-            files.insert(file.clone());
-            if let Some(n) = f["name"].as_str().and_then(bare_fn_name) {
-                fns.insert(fn_key(&file, &n));
-            }
-        }
-    }
-    (fns, files)
+/// The files (relative to the checkout) whose executed functions the exit map keeps: unlike the
+/// daemon's test map it keeps test files too, as a script runs those.
+pub(crate) fn in_exit_map(file: &str) -> bool {
+    file.ends_with(".rs") && !file.starts_with("target/") && !file.contains(' ')
 }
 
 /// The processes whose reads are the build's, not the script's: opening every source file is what
@@ -2583,7 +2558,8 @@ mod tests {
           {"name":"_ZN2mx1a3bar17h0123456789abcdefE","count":0,"filenames":["/r/crates/x/src/a.rs"]},
           {"name":"_ZN2mx1b3baz17h0123456789abcdefE","count":1,"filenames":["/r/crates/x/tests/t.rs"]},
           {"name":"_ZN3std2io3foo17h0123456789abcdefE","count":1,"filenames":["/rustc/abc/library/std/src/io.rs"]}]}]}"#;
-        let (f, files) = executed(json, Path::new("/r"));
+        let (f, files) =
+            crate::covmap::read_export(json.as_bytes(), Path::new("/r"), in_exit_map).unwrap();
         assert_eq!(
             f,
             BTreeSet::from([
