@@ -1,7 +1,12 @@
 // SPDX-License-Identifier: GPL-3.0-or-later
 package mason.monitor.ui
 
+import androidx.compose.foundation.layout.Box
+import androidx.compose.foundation.layout.width
 import androidx.compose.runtime.CompositionLocalProvider
+import androidx.compose.ui.Modifier
+import androidx.compose.ui.test.assertContentDescriptionContains
+import androidx.compose.ui.unit.dp
 import androidx.compose.ui.test.ExperimentalTestApi
 import androidx.compose.ui.test.assertTextContains
 import androidx.compose.ui.test.onNodeWithTag
@@ -39,18 +44,18 @@ class LandingStepsUiTest {
         model.setCardWidth("web", 900.0)
         val card = ProjectLanding(project = "web", batches = listOf(stuck(3)))
         setContent { CompositionLocalProvider(LocalTheme provides theme) { LandingCardRow(model, listOf(card)) } }
-        // The batch part of the card is clickable and merges its children, so look in the unmerged tree.
-        onNodeWithTag("landing-step-strip:3", useUnmergedTree = true).assertExists()
-        onNodeWithTag("landing-step:3:lint", useUnmergedTree = true).assertExists()
-        onNodeWithTag("landing-step-line:3:0", useUnmergedTree = true).assertTextContains("lint made no progress for 31 min", substring = true)
-        onNodeWithTag("landing:progress:3", useUnmergedTree = true).assertTextContains("Nothing reported for 31 min", substring = true)
+        // The card is small (#4282): the steps and the silence are on the batch page.
+        onNodeWithTag("landing:batch-card:web").assertContentDescriptionContains("lint made no progress for 31 min", substring = true)
+        onNodeWithTag("landing-step-strip:3", useUnmergedTree = true).assertDoesNotExist()
+        onNodeWithTag("landing-step:3:lint", useUnmergedTree = true).assertDoesNotExist()
+        onNodeWithTag("landing:progress:3", useUnmergedTree = true).assertDoesNotExist()
     }
 
     @Test fun aNarrowCardFallsBackToStepIOfN() = runComposeUiTest {
         val model = MonitorModel(MemoryPreferences())
-        model.setCardWidth("web", 300.0)
-        val card = ProjectLanding(project = "web", batches = listOf(stuck(3)))
-        setContent { CompositionLocalProvider(LocalTheme provides theme) { LandingCardRow(model, listOf(card)) } }
+        setContent {
+            CompositionLocalProvider(LocalTheme provides theme) { Box(Modifier.width(260.dp)) { LandingStepStrip(stuck(3), model.daemonNow()) } }
+        }
         onNodeWithTag("landing-step-narrow:3", useUnmergedTree = true).assertTextContains("step 3 of 5 · lint", substring = true)
     }
 
@@ -60,8 +65,8 @@ class LandingStepsUiTest {
         setContent { CompositionLocalProvider(LocalTheme provides theme) { LandingCardRow(model, listOf(card)) } }
         onNodeWithTag("landing:batch-card:web").assertExists()
         onNodeWithTag("landing:batch-card:web:8").assertExists()
-        onNodeWithTag("landing-step-strip:3", useUnmergedTree = true).assertExists()
-        onNodeWithTag("landing-step-strip:8", useUnmergedTree = true).assertExists()
+        onNodeWithTag("landing-step-strip:3", useUnmergedTree = true).assertDoesNotExist()
+        onNodeWithTag("landing-step-strip:8", useUnmergedTree = true).assertDoesNotExist()
     }
 
     @Test fun anOldDaemonBatchKeepsTodaysCard() = runComposeUiTest {
