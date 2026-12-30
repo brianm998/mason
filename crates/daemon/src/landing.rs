@@ -8265,6 +8265,16 @@ fn head_tree(wt: &Path) -> Option<String> {
     Some(tree.trim().to_string())
 }
 
+/// What a batch need not run again ([`Runner::member_passed`]).
+#[derive(Default)]
+struct Vouched {
+    names: BTreeSet<String>,
+    /// Under the overlap rule, the number of files it looked at.
+    overlap: Option<usize>,
+    /// Those of `names` that only an earlier round of the batch vouches for, with its number.
+    rounds: BTreeMap<String, u64>,
+}
+
 struct Runner {
     d: Arc<Daemon>,
     /// The red evidence of the last verification run by this Runner.
@@ -9113,6 +9123,7 @@ impl Runner {
             .map(|b| b.phase)
             .unwrap_or_default();
         if mason_core::landing_step::ENDINGS.contains(&phase.as_str()) {
+            let _ = std::fs::remove_file(self.round_file());
             let now = now_ms();
             let _ = self.d.store.end_batch_step(batch, "done", now);
             let round = self.step_round.load(std::sync::atomic::Ordering::SeqCst);
@@ -10154,6 +10165,7 @@ impl Runner {
             if !recheck_note.is_empty() {
                 self.say(&format!("batch #{batch_id}: {recheck_note}"));
             }
+            let tested_tree = head_tree(&int_wt);
             let mut vr = match &plan {
                 Some(pl) => self.verify_split_delta(
                     &def,
@@ -10192,6 +10204,9 @@ impl Runner {
                 .and_then(|_| git::rev_parse(&int_wt, "HEAD").ok());
             if d.is_shutting_down() {
                 return;
+            }
+            if !force {
+                self.note_round(&def, &int_wt, &asm.base_tip, tested_tree, &vr);
             }
             if self.forced() || self.yielded.load(std::sync::atomic::Ordering::SeqCst) {
                 self.yielded
@@ -15317,9 +15332,10 @@ impl Runner {
         // A search for the culprit runs what it is asked to.
         let searching = self.searching.load(std::sync::atomic::Ordering::SeqCst) > 0;
         let mut overlap = None;
+        let mut rounds = BTreeMap::new();
         if let Some(notes) = reuse.filter(|_| !searching) {
             match self.member_passed(def, suite, wt, base) {
-                Ok((names, files)) => (passed, overlap) = (names, files),
+                Ok(m) => (passed, overlap, rounds) = (m.names, m.overlap, m.rounds),
                 Err(why) => notes.push(format!(
                     "{}: could not leave out what members passed: {why}",
                     suite.name
@@ -15336,11 +15352,14 @@ impl Runner {
             passed: &passed,
             regression: &self.regression_passed_on(wt),
             overlap,
+            rounds: &rounds,
         };
         let groups = crate::suites::landing_groups(&at, suite, picked, lines, binaries);
         if overlap.is_some() {
             if let LandingGroups::Run(_, said) | LandingGroups::Nothing(said) = &groups {
-                if said.contains(crate::suites::MEMBER_PASSED) {
+                if said.contains(crate::suites::MEMBER_PASSED)
+                    || said.contains(crate::suites::ROUND_PASSED)
+                {
                     self.mark_overlap_left();
                 }
             }
@@ -15480,20 +15499,21 @@ impl Runner {
     /// changed (#3133, decision 2965), or in a few words why there are none. A suite with no
     /// command for picked tests has nothing to leave out. Under `member_passes = "overlap"`
     /// (#4446) "can have changed" looks only at the files both sides changed since `base`, whose
-    /// number comes with the names.
+    /// number comes with the names. What an earlier round of this batch passed counts the same
+    /// way (#4465), but for the tests the batch adds or edits.
     fn member_passed(
         &self,
         def: &mason_definition::Definition,
         suite: &mason_testing::Suite,
         wt: &Path,
         base: &str,
-    ) -> Result<(BTreeSet<String>, Option<usize>), String> {
+    ) -> Result<Vouched, String> {
         let picks = suite
             .dev_command
             .as_deref()
             .is_some_and(crate::scope::wants_tests);
         if !picks || suite.name == crate::suites::REGRESSION_SUITE {
-            return Ok((BTreeSet::new(), None));
+            return Ok(Vouched::default());
         }
         let project = self.project().id.clone();
         let tree_of = |rev: &str| -> Option<String> {
@@ -15522,6 +15542,15 @@ impl Runner {
             batch.own = crate::suites::batch_written(wt, base, &heads)?;
             batch.edited = crate::group_run::changed_tests(wt, base);
         }
+        let mut pick = |tree: &str, only: Option<&crate::suites::Overlap>| {
+            crate::suites::picked_since_over(def, suite, wt, tree, &pkgs, &known, only)
+                .map(|(picked, files)| {
+                    over.extend(files);
+                    picked
+                })
+                .map_err(|why| run_whole.push(why))
+                .ok()
+        };
         for w in &self.waits {
             let failed = self.d.store.task_step_reds(w.task.0).unwrap_or_default();
             reds.extend(failed.into_iter().flat_map(|(_, names)| names));
@@ -15535,15 +15564,6 @@ impl Runner {
             } else {
                 None
             };
-            let mut pick = |tree: &str| {
-                crate::suites::picked_since_over(def, suite, wt, tree, &pkgs, &known, only.as_ref())
-                    .map(|(picked, files)| {
-                        over.extend(files);
-                        picked
-                    })
-                    .map_err(|why| run_whole.push(why))
-                    .ok()
-            };
             // What the member's runs passed on trees it may have no green step on: the
             // selection says what has changed since each.
             for (tree, passed) in
@@ -15554,7 +15574,7 @@ impl Runner {
                     same_tree.extend(passed);
                     continue;
                 }
-                let picked = pick(&tree);
+                let picked = pick(&tree, only.as_ref());
                 members.push(crate::cross_member::Member { passed, picked });
             }
             let green = self.d.store.last_task_step_green(w.task.0).ok().flatten();
@@ -15581,27 +15601,88 @@ impl Runner {
                 same_tree.extend(passed);
                 continue;
             }
-            let picked = pick(&gt);
+            let picked = pick(&gt, only.as_ref());
             members.push(crate::cross_member::Member { passed, picked });
         }
-        if !on_head && !recorded {
-            return Err("no member has a green test step on its current head".into());
+        // The batch's own earlier rounds (#4465), newest first.
+        let batch_id = self.batch_id.load(std::sync::atomic::Ordering::SeqCst);
+        let mut earlier = vec![];
+        let now = self.step_round.load(std::sync::atomic::Ordering::SeqCst);
+        let kept = crate::suites::round_passes::read(&self.round_file());
+        // Red in any round of this batch: it runs.
+        reds.extend(kept.iter().flat_map(|r| r.reds.iter().cloned()));
+        reds.extend(
+            red_tests::read(&self.d.store, batch_id)
+                .into_iter()
+                .map(|t| t.name),
+        );
+        // Not after the landing, in a forced whole run, or when everything was asked for.
+        let none = self.landed.load(std::sync::atomic::Ordering::SeqCst)
+            || self.forced_run.load(std::sync::atomic::Ordering::SeqCst)
+            || self.everything_asked();
+        let before = kept.into_iter().rev().filter(|r| !none && r.round < now);
+        for r in before {
+            let Some(passed) = r.passed.get(&hash) else {
+                continue;
+            };
+            let only = match (overlap, r.own) {
+                (false, _) => None,
+                (true, Some(mut own)) => {
+                    own.extend(batch.own.iter().cloned());
+                    for w in &self.waits {
+                        own.extend(crate::suites::member_files(wt, base, &w.head)?);
+                    }
+                    Some(crate::suites::Overlap {
+                        own,
+                        edited: batch.edited.clone(),
+                    })
+                }
+                (true, None) => continue,
+            };
+            let picked = if r.tree == whole {
+                Some(BTreeSet::new())
+            } else if crate::suites::round_passes::definition_moved(wt, &r.tree) {
+                None
+            } else {
+                pick(&r.tree, only.as_ref())
+            };
+            let passed = passed.clone();
+            earlier.push((r.round, crate::cross_member::Member { passed, picked }));
         }
-        if !recorded {
-            return Err("no test is recorded as passed on a member's green tree".into());
+        if earlier.is_empty() {
+            if !on_head && !recorded {
+                return Err("no member has a green test step on its current head".into());
+            }
+            if !recorded {
+                return Err("no test is recorded as passed on a member's green tree".into());
+            }
         }
         let mut places: std::collections::HashMap<&str, usize> = Default::default();
         for k in &known {
             *places.entry(k.full.as_str()).or_default() += 1;
         }
-        let mut names =
-            crate::cross_member::droppable(&members, &|n| places.get(n).copied().unwrap_or(0));
+        let places = |n: &str| places.get(n).copied().unwrap_or(0);
+        let mut names = crate::cross_member::droppable(&members, &places);
         names.extend(same_tree);
+        // What only an earlier round vouches for, with the newest such round.
+        let mut rounds = BTreeMap::new();
+        if !earlier.is_empty() {
+            let edited = crate::group_run::changed_tests(wt, base);
+            for (round, m) in &earlier {
+                for n in crate::cross_member::droppable(std::slice::from_ref(m), &places) {
+                    if !edited.contains(&n) && !names.contains(&n) {
+                        rounds.entry(n).or_insert(*round);
+                    }
+                }
+            }
+            names.extend(rounds.keys().cloned());
+        }
         let always = crate::suites::always_run(wt, &pkgs, &known);
         names.retain(|n| !reds.contains(n) && !always.contains(n));
+        rounds.retain(|n, _| names.contains(n));
         if names.is_empty() {
             return Err(match run_whole.first() {
-                Some(why) if run_whole.len() == members.len() => {
+                Some(why) if run_whole.len() == members.len() + earlier.len() => {
                     format!("the selection runs the suite whole over what changed since: {why}")
                 }
                 _ => "every passed test is picked by what changed since, red for a member, in the \
@@ -15609,7 +15690,77 @@ impl Runner {
                     .to_string(),
             });
         }
-        Ok((names, overlap.then_some(over.len())))
+        Ok(Vouched {
+            names,
+            overlap: overlap.then_some(over.len()),
+            rounds,
+        })
+    }
+
+    /// The file of what this batch's rounds passed.
+    fn round_file(&self) -> PathBuf {
+        let batch = self.batch_id.load(std::sync::atomic::Ordering::SeqCst);
+        crate::suites::round_passes::file(&self.d.cfg.landing_dir(), &self.project().id, batch)
+    }
+
+    /// Keep what `vr`, this round's verification over `tree`, passed and saw red, for the
+    /// batch's later rounds (#4465). A suite that was cut, or red without naming its failures,
+    /// vouches for nothing, and nor does a run during which the tree moved.
+    fn note_round(
+        &self,
+        def: &mason_definition::Definition,
+        wt: &Path,
+        base: &str,
+        tree: Option<String>,
+        vr: &crate::suites::OverRun,
+    ) {
+        let Some(tree) = tree.filter(|t| head_tree(wt).as_ref() == Some(t)) else {
+            return;
+        };
+        let reds: BTreeSet<String> = vr
+            .failing
+            .values()
+            .flatten()
+            .map(|n| bare_name(n).to_string())
+            .chain(vr.test_report.reds.iter().map(|r| r.name.clone()))
+            .collect();
+        let mut passed = BTreeMap::<String, BTreeSet<String>>::new();
+        for (name, names) in &vr.test_report.passes {
+            let cut = vr.timed_out.contains(name) || vr.unfinished.contains_key(name);
+            let unnamed = vr.failed.contains(name) && !vr.failing.contains_key(name);
+            let Some(suite) = def.testing.suite(name).filter(|_| !cut && !unnamed) else {
+                continue;
+            };
+            passed
+                .entry(crate::suites::family_hash(def, suite))
+                .or_default()
+                .extend(names.iter().filter(|n| !reds.contains(*n)).cloned());
+        }
+        passed.retain(|_, names| !names.is_empty());
+        if passed.is_empty() && reds.is_empty() {
+            return;
+        }
+        let own = (self.cfg.member_passes == config::MemberPasses::Overlap)
+            .then(|| {
+                let heads: Vec<&str> = self.waits.iter().map(|w| w.head.as_str()).collect();
+                let mut own = crate::suites::batch_written(wt, base, &heads).ok()?;
+                for head in heads {
+                    own.extend(crate::suites::member_files(wt, base, head).ok()?);
+                }
+                Some(own)
+            })
+            .flatten();
+        let round = self.step_round.load(std::sync::atomic::Ordering::SeqCst);
+        crate::suites::round_passes::add(
+            &self.round_file(),
+            crate::suites::round_passes::Round {
+                round,
+                tree,
+                own,
+                passed,
+                reds,
+            },
+        );
     }
 
     /// In the first verification of a reopened batch, a suite whose run a restart stopped runs
@@ -24124,6 +24275,7 @@ impl Runner {
             passed: &Default::default(),
             regression: &Default::default(),
             overlap: None,
+            rounds: &Default::default(),
         };
         let mut out = def.clone();
         let mut left = vec![];

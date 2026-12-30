@@ -185,6 +185,25 @@ A test left out by its group is **not run**, never passed: it is no credit, pays
 known red, and a filtered run is never recorded as a whole one. A pick with nothing left in the
 step's groups is said as such; it does not fall back to the whole suite.
 
+#### What an earlier round of the batch passed
+
+A batch that starts a new round (a member left, the batch ahead did not hold, a red after
+folding, a restart that assembled the tree again) does not run again what an earlier round of the
+same batch passed (#4465, decision 4494). Each round keeps the tree its suites ran over, the
+tests that passed on it and the tests that were red. A later round treats that record like a
+member's passes: the selection is asked what differs between the round's tree and the new one,
+under the same `member_passes` rule, and everything above that runs a passed test still does.
+In addition:
+
+- a test red in any round of the batch runs in every later one;
+- a test the batch adds or edits runs, whatever an earlier round said of it;
+- a suite that was cut, or red without naming its failures, vouches for nothing, and nor does a
+  round during which the tree moved;
+- a difference that touches `.mason/` takes nothing from that round.
+
+The note says "N test(s) left out because round R of this batch passed them". The record is a
+file in the landing directory, removed when the batch ends.
+
 #### `member_passes = "overlap"`
 
 `member_passes` in `landing.toml` says which changed files that question is asked about.

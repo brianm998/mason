@@ -22,11 +22,30 @@ use support::*;
 /// Writes `one` or `both` (whether both `red-a.md` and `red-b.md` are in the tree) and its words
 /// to the log. `named.cfg`: red, naming `a_two`, when both are and `a_two` is not skipped.
 /// `unnamed.cfg`: red with no name when both are. `broken.md`: red, naming `a_three`.
+///
+/// For a test of later rounds: the first `<log>.hook<n>` there is is sourced once, and with
+/// `<log>.print` the tests not skipped are printed as passed, but for `$flaky`, which fails.
 const RUN: &str = r##"#!/bin/sh
 log="$1"; shift
 at=one
 [ -e red-a.md ] && [ -e red-b.md ] && at=both
 echo "$at $*" >> "$log"
+case "$1" in
+rerun) if [ -e "$log.print" ]; then shift; for n in "$@"; do echo "test $n ... ok"; done; exit 0; fi ;;
+*)
+  flaky=
+  for h in "$log".hook*; do
+    if [ -e "$h" ]; then mv "$h" "$log.done"; . "$log.done"; break; fi
+  done
+  if [ -e "$log.print" ]; then
+    red=0
+    for n in a_one a_two a_three a_new b_one; do
+      case " $* " in *" --skip $n "*) continue;; esac
+      if [ $n = "$flaky" ]; then echo "test $n ... FAILED"; red=1; else echo "test $n ... ok"; fi
+    done
+    exit $red
+  fi ;;
+esac
 if [ -e broken.md ]; then echo "test a_three ... FAILED"; exit 1; fi
 if [ $at = both ] && [ -e unnamed.cfg ]; then echo "it broke"; exit 1; fi
 if [ $at = both ] && [ -e named.cfg ]; then
@@ -107,6 +126,19 @@ cat reg.out
 ! grep -q -e FAILED -e '^cut$' reg.out
 "##;
 
+/// The `lint` suite: green, but once for a `<log>.lintred`, after `<log>.hold` is gone.
+const LINT: &str = r##"#!/bin/sh
+echo '1..1'
+if [ -e "$1.lintred" ]; then
+  rm "$1.lintred"
+  : > "$1.waiting"
+  while [ -e "$1.hold" ]; do sleep 0.05; done
+  echo 'not ok 1 - lint'
+  exit 1
+fi
+echo 'ok 1 - lint'
+"##;
+
 /// The `regression` suite of a world: what it prints, and whether it folds.
 struct Reg {
     out: &'static str,
@@ -169,6 +201,15 @@ timeout = "5s"
         ),
         None => definition,
     };
+    let definition = if ladder.contains("\"lint\"") {
+        format!(
+            "{definition}\n[suite.lint]\ncommand = \"sh lint.sh {}\"\nparser = \"tap\"\n\
+             min_tests = 1\nlevel = \"unit\"\ntimeout = \"120s\"\n",
+            log.display()
+        )
+    } else {
+        definition
+    };
     let landing = format!(
         "window = \"5s\"\nmax_size = {members}\n{top}[[tier]]\nname = \"batch\"\nsuites = [\"cargo\"]\n\
          narrow = true\n{ladder}"
@@ -190,6 +231,7 @@ timeout = "5s"
             (".mason/mason.toml", &definition),
             (".mason/landing.toml", &landing),
             ("run.sh", RUN),
+            ("lint.sh", LINT),
             (
                 "Cargo.toml",
                 "[workspace]\nresolver = \"2\"\nmembers = [\"crates/*\"]\n",
@@ -984,4 +1026,143 @@ fn a_regression_test_runs_again_when_the_owner_asked_for_everything_or_the_run_i
     let n = notes(&t.w);
     assert!(n.contains("forced whole run"), "{n}");
     assert!(skipped(&first_cargo(&t)).is_empty(), "{n}");
+}
+
+/// Shell for a hook: the base gains a commit that writes `text` (no quotes) to `path`, and the
+/// lint check of the folded tree is red, so that the batch starts a new round on the new tip.
+fn base_moves(path: &str, text: &str) -> String {
+    format!(
+        "(export GIT_INDEX_FILE=\"$log.index\"; git fetch -q origin main && git read-tree FETCH_HEAD \
+         && h=$(printf '%b' '{text}' | git hash-object -w --stdin) \
+         && git update-index --add --cacheinfo 100644,$h,{path} \
+         && c=$(git -c user.name=h -c user.email=h@fixture commit-tree $(git write-tree) -p FETCH_HEAD -m drift) \
+         && git push -q origin $c:refs/heads/main && : > \"$log.lintred\")\n",
+        text = text.replace('\n', "\\n")
+    )
+}
+
+/// A batch of a member that edits `a` and one member for each of `others`, none with a pass of
+/// its own. `hooks` gets the ids of the others and gives the hook of each run of the suite.
+/// `level_full` asks everything for the first member.
+fn rounds(
+    others: &[&[(&str, &str)]],
+    level_full: bool,
+    hooks: impl FnOnce(&[TaskId]) -> Vec<String>,
+) -> (World, TaskId) {
+    use mason_core::testing_level::{KEY_LEVEL, KEY_OVERRIDE};
+    let lint = "\n[[tier]]\nname = \"lint\"\nsuites = [\"lint\"]\n";
+    let t = world(1 + others.len(), "", lint, json!([]));
+    std::fs::write(t.log.with_extension("print"), "").unwrap();
+    let a = changed(A, "fa");
+    let task =
+        t.w.task_with("one", &[("crates/a/src/lib.rs", &a)], |w, id| {
+            let ids: Vec<TaskId> = others.iter().map(|files| w.task("other", files)).collect();
+            for (n, hook) in hooks(&ids).into_iter().enumerate() {
+                std::fs::write(t.log.with_extension(format!("hook{}", n + 1)), hook).unwrap();
+            }
+            if level_full {
+                for (key, value) in [(KEY_LEVEL, "full"), (KEY_OVERRIDE, "true")] {
+                    w.d.store
+                        .set_task_override(id.0, key, value, "brian", 0)
+                        .unwrap();
+                }
+            }
+        });
+    (t, task)
+}
+
+/// The words of the first run of each of the first `n` rounds, once the first member landed.
+fn round_runs(t: &World, task: TaskId, n: usize) -> Vec<String> {
+    land(t, task);
+    let ran = ran(&t.log);
+    assert!(ran.len() >= n, "{ran:?}\n{}", notes(&t.w));
+    ran
+}
+
+const ASSET: &[(&str, &str)] = &[("assets/theirs.txt", "x")];
+
+#[test]
+fn a_new_round_leaves_out_what_the_last_round_passed_when_the_base_moved_elsewhere() {
+    let (t, task) = rounds(&[ASSET], false, |_| vec![base_moves("moved.md", "x")]);
+    let ran = round_runs(&t, task, 2);
+    let n = notes(&t.w);
+    assert!(skipped(&ran[0]).is_empty(), "{ran:?}\n{n}");
+    assert_eq!(
+        skipped(&ran[1]),
+        ["a_one", "a_two", "a_new"],
+        "{ran:?}\n{n}"
+    );
+    assert!(
+        n.contains("test(s) left out because round 1 of this batch passed them"),
+        "{n}"
+    );
+    assert!(!n.contains("a member already passed"), "{n}");
+}
+
+#[test]
+fn a_new_round_runs_the_tests_of_a_file_the_base_changed_under_the_batch() {
+    let (t, task) = rounds(&[ASSET], false, |_| {
+        vec![base_moves("crates/b/src/lib.rs", &changed(B, "fb"))]
+    });
+    let ran = round_runs(&t, task, 2);
+    // a_two runs the code of b that changed; a_new, which the map never measured, runs with
+    // the pick of its binary.
+    assert_eq!(skipped(&ran[1]), ["a_one"], "{ran:?}\n{}", notes(&t.w));
+}
+
+#[test]
+fn a_test_red_in_an_earlier_round_runs_in_every_later_round() {
+    // `a_two` fails once in round 1 and passes its rerun; round 2 passes it outright, and
+    // nothing that moved since reaches it.
+    let (t, task) = rounds(&[ASSET], false, |_| {
+        vec![
+            "flaky=a_two\n".to_string() + &base_moves("moved.md", "x"),
+            base_moves("again.md", "x"),
+        ]
+    });
+    let ran = round_runs(&t, task, 3);
+    let n = notes(&t.w);
+    for later in &ran[1..3] {
+        assert!(!skipped(later).contains(&"a_two"), "{ran:?}\n{n}");
+        assert!(skipped(later).contains(&"a_one"), "{ran:?}\n{n}");
+    }
+}
+
+#[test]
+fn a_round_after_a_member_left_runs_what_that_member_changed() {
+    let b = changed(B, "fb");
+    let theirs: &[(&str, &str)] = &[("crates/b/src/lib.rs", &b)];
+    let mut other = None;
+    let (t, task) = rounds(&[theirs], false, |ids| {
+        other = Some(ids[0]);
+        vec![base_moves("moved.md", "x")]
+    });
+    // The member is canceled while the lint check of the folded tree is held.
+    std::fs::write(t.log.with_extension("hold"), "").unwrap();
+    wait_for_reporting(
+        "the lint check after the base moved",
+        240,
+        || t.log.with_extension("waiting").exists(),
+        || format!("{}\n{:?}", notes(&t.w), ran(&t.log)),
+    );
+    t.w.d
+        .emit(mason_core::EventKind::Canceled {
+            task: other.unwrap(),
+            delete_branch: false,
+        })
+        .unwrap();
+    std::fs::remove_file(t.log.with_extension("hold")).unwrap();
+    let ran = round_runs(&t, task, 2);
+    let n = notes(&t.w);
+    assert!(!t.w.landed(other.unwrap()), "{n}");
+    assert_eq!(skipped(ran.last().unwrap()), ["a_one"], "{ran:?}\n{n}");
+}
+
+#[test]
+fn a_full_level_batch_leaves_nothing_out_in_a_later_round() {
+    let (t, task) = rounds(&[ASSET], true, |_| vec![base_moves("moved.md", "x")]);
+    let ran = round_runs(&t, task, 2);
+    let n = notes(&t.w);
+    assert!(skipped(&ran[1]).is_empty(), "{ran:?}\n{n}");
+    assert!(!n.contains("of this batch passed them"), "{n}");
 }
