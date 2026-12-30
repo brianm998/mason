@@ -43,6 +43,36 @@ final class OwnerSessionTests: XCTestCase {
         XCTAssertNil(model.ownerSessionDialog)
     }
 
+    func testDoneAndContinueOnAHandedOffSessionSendTheirRequestsInOrder() {
+        var row = session(7, kind: "task", label: "#4 Fix it")
+        row.handoffApp = "Codex"
+        XCTAssertEqual(ActiveSessions.marker(row), "open in Codex")
+        let t = OwnerSessionTranscript(json: #"{"session":{"id":7,"state":"handed_off","handoff":{"app":"Claude","at_ms":1}}}"#)
+        XCTAssertEqual(t.handoffApp, "Claude")
+        XCTAssertFalse(ChatControls.canWrite(t))
+
+        let model = MonitorModel()
+        var sent: [Mason_V1_Command] = []
+        model.sender = { sent.append($0) }
+        func ok(_ id: String) {
+            var r = Mason_V1_CommandResult()
+            r.id = id; r.ok = true; r.json = "{}"
+            model.handle(result: r)
+        }
+        model.endHandoff(7)
+        XCTAssertEqual(sent.map { "\($0.raw.method) \($0.raw.path)" }, ["POST /sessions/7/done"])
+        ok(sent[0].id)
+        XCTAssertNil(model.ownerSessionDialog)
+
+        sent = []
+        model.continueInMason(7)
+        XCTAssertNil(model.ownerSessionDialog, "the chat waits for the hand-off to end")
+        ok(sent[0].id)
+        XCTAssertEqual(model.ownerSessionDialog, 7)
+        XCTAssertEqual(sent.prefix(2).map { "\($0.raw.method) \($0.raw.path)" },
+                       ["POST /sessions/7/done", "GET /sessions/7"])
+    }
+
     func testATranscriptIsReadFromTheDaemonsAnswer() {
         let t = OwnerSessionTranscript(json: #"{"session":{"id":7,"kind":"health","state":"open","working":false,"messages":[{"id":1,"role":"agent","text":"hello"}]}}"#)
         XCTAssertEqual(t.id, 7)

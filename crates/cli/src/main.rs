@@ -3062,10 +3062,15 @@ fn main() {
                     if print {
                         return println!("{r:#}");
                     }
-                    let code = handoff::run(&r);
+                    let (code, resumed) = handoff::run(&r);
                     // Only an app that opened holds the task's next step.
                     if code == 0 {
                         or_die(d.call("POST", &path, Some(&json!({"opened": true}))));
+                    }
+                    if json_out {
+                        // The monitor reads this, with or without an app.
+                        println!("{}", handoff::report(&r, code, resumed));
+                    } else if code == 0 {
                         println!("Opened. `mason session done {id}` when you are finished there.");
                     }
                     exit(code);

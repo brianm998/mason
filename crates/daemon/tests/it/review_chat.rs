@@ -173,6 +173,31 @@ fn open_sends_the_edited_prompt_and_the_data_with_the_chosen_settings_and_is_own
 }
 
 #[test]
+fn a_review_for_the_app_stores_the_prompt_and_starts_no_turn() {
+    let p = tmp();
+    let (_s, d) = world(p.path(), two(), false);
+    let body = json!({"prompt": "Review it in the app.", "start": false});
+    let (code, v) = call(&d, "POST", "brian", "/sessions/review", body);
+    assert_eq!(code, 200, "{v}");
+    assert_eq!(v["session"]["created"], true);
+    let id = v["session"]["id"].as_u64().unwrap();
+    let row = d.store.owner_session(id).unwrap().unwrap();
+    assert_eq!((row.turns, row.state.as_str()), (0, "open"));
+    let said = d.store.owner_messages(id, 0).unwrap();
+    assert!(
+        said.iter()
+            .any(|m| m.role == "owner" && m.text == "Review it in the app."),
+        "{said:?}"
+    );
+    let path = format!("/sessions/{id}/handoff");
+    let (code, h) = call(&d, "POST", "brian", &path, json!({}));
+    assert_eq!(code, 200, "{h}");
+    let brief = std::fs::read_to_string(h["brief_file"].as_str().unwrap()).unwrap();
+    assert!(brief.contains("Review it in the app."), "{brief}");
+    assert!(brief.contains("Pipeline data for this review"), "{brief}");
+}
+
+#[test]
 fn the_chat_files_the_approved_tickets_as_proposed_with_after_inside_the_call() {
     let p = tmp();
     let (_s, d) = world(p.path(), two(), false);

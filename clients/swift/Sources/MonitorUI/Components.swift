@@ -1115,6 +1115,7 @@ struct ActionButtons: View {
             Text(why).font(theme.small()).foregroundStyle(theme.attention)
                 .accessibilityIdentifier("action:\(row.id):chat:error")
         }
+        HandoffNoticeLine(model: model) { $0.origin == .task(row.id) }
         if let notice = model.sessionNotice {
             Text(notice).font(theme.small()).foregroundStyle(theme.attention)
                 .accessibilityIdentifier("action:\(row.id):open_session:notice")
@@ -1456,7 +1457,10 @@ struct ReviewTab: View {
             if p.openSession != nil {
                 HStack {
                     Text("A review chat is already open.")
-                    Button("Open it") { model.openReviewChat(); isPresented = false }
+                    Button("Open it") {
+                        model.openReviewChat()
+                        if model.ownerSessionDialog != nil { isPresented = false }
+                    }
                         .accessibilityIdentifier("review:open")
                 }
             }
@@ -1478,9 +1482,10 @@ struct ReviewTab: View {
             if let e = p.error {
                 Text(e).font(theme.small()).foregroundStyle(theme.attention).accessibilityIdentifier("review:error")
             }
+            HandoffNoticeLine(model: model) { $0.origin == .review }
             HStack {
                 Spacer()
-                Button("Cancel") { model.cancelReview(); isPresented = false }
+                Button(p.handedOff ? "Close" : "Cancel") { model.cancelReview(); isPresented = false }
                     .accessibilityIdentifier("review:cancel")
                 Button("Start") { model.startReview() }
                     .keyboardShortcut(.defaultAction)

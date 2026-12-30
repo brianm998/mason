@@ -682,6 +682,31 @@ public final class MonitorModel {
     @ObservationIgnored public var copier: ((String) -> Void)?
     /// The CLI by its full path.
     @ObservationIgnored public var cliPath = OpenSession.defaultCLI()
+    /// Settings, Agent sessions: kept in this monitor's preferences and applied at once.
+    public var sessionTarget: SessionTarget = .nativeApp {
+        didSet {
+            guard sessionTarget != oldValue, sessionTarget != Self.storedSessionTarget(prefs) else { return }
+            prefs.setString(sessionTarget.rawValue, for: Keys.sessionTarget)
+            sessionTargetChanged?()
+        }
+    }
+    /// The window registry tells the other windows' models.
+    @ObservationIgnored var sessionTargetChanged: (() -> Void)?
+    /// The one line about the last session asked for, shown where the button was pressed.
+    public var handoffNotice: HandoffNotice?
+    /// Sessions asked for and not answered yet.
+    @ObservationIgnored var handingOff: [HandoffRequest] = []
+    /// Tasks whose Chat was confirmed beside a running step.
+    @ObservationIgnored var confirmedChats: Set<UInt64> = []
+    /// Runs the CLI off the main thread and answers on it. The Mac app sets it.
+    @ObservationIgnored public var appLauncher: (([String], @escaping @MainActor (CLIResult) -> Void) -> Void)?
+    /// The App Store build opens a link itself; false when no app takes it.
+    @ObservationIgnored public var linkOpener: ((URL) -> Bool)?
+    /// Terminal for a missing app; calls `failed` later when Terminal refuses.
+    @ObservationIgnored public var terminalFallback: (([String], _ failed: @escaping @MainActor () -> Void) -> Bool)?
+    /// The daemon is reached over the network, not on this Mac.
+    @ObservationIgnored public var daemonIsRemote = false
+    @ObservationIgnored public var localHostName: () -> String = { MonitorModel.hostName() }
     /// What `mason proposal publish --preview` would send, in the daemon's words, once asked for.
     public var publishPreview: PublishPreview?
     /// The SSH key sheet after a refused push: the project it is for, the keys offered, and what
@@ -721,6 +746,7 @@ public final class MonitorModel {
     public enum Keys {
         static let scale = "textScale"
         static let mute = "muted"
+        static let sessionTarget = "agentSessionsTarget"
         static let sidebarWidth = "sidebarWidth"
         static let sidebarHidden = "sidebarHidden"
         /// What one window keeps for itself (see WindowPreferences); everything else is shared.
@@ -742,6 +768,7 @@ public final class MonitorModel {
         disk = DiskModel(preferences: preferences)
         textScale = preferences.double(Keys.scale) ?? defaultTextScale
         muted = preferences.bool(Keys.mute) ?? false
+        sessionTarget = Self.storedSessionTarget(preferences)
         sidebarWidth = Self.clampSidebar(preferences.double(Keys.sidebarWidth) ?? Double(MasonTokens.sizeSidebarWidth))
         sidebarHidden = preferences.bool(Keys.sidebarHidden) ?? false
         let box = MuteBox()
@@ -1537,6 +1564,7 @@ public final class MonitorModel {
 
     public func closeOwnerSession() {
         holdChat()
+        if handoffNotice?.session == ownerSessionDialog { handoffNotice = nil }
         ownerSessionDialog = nil
         ownerSession = nil
         ownerSessionError = nil
@@ -1615,6 +1643,7 @@ public final class MonitorModel {
 
     /// The task page's Chat button: open the task's session (or create it) and show it.
     public func openTaskChat(_ task: UInt64, confirm: Bool = false) {
+        if confirm { confirmedChats.insert(task) } else { confirmedChats.remove(task) }
         chatStepRunning = nil
         chatOpenError = nil
         raw("POST", "/tasks/\(task)/owner-session", json: confirm ? "{\"confirm\":true}" : "{}", id: "osession-open:\(task)")
@@ -1666,14 +1695,14 @@ public final class MonitorModel {
         p.starting = true
         p.error = nil
         reviewPopup = p
-        raw("POST", "/sessions/review", json: p.body, id: "review-start")
+        raw("POST", "/sessions/review", json: opensInNativeApp ? p.body(start: false) : p.body, id: "review-start")
     }
 
     /// The Review tab found a review chat already open: show it.
     public func openReviewChat() {
         guard let id = reviewPopup?.openSession else { return }
-        reviewPopup = nil
-        openOwnerSession(id)
+        if !opensInNativeApp { reviewPopup = nil }
+        openSession(id, from: .review, kind: "review")
     }
 
     func handleReview(result r: Mason_V1_CommandResult) {
@@ -1684,8 +1713,9 @@ public final class MonitorModel {
         if r.id == "review-start", var p = reviewPopup {
             p.starting = false
             if r.ok, let o = OwnerSessionOpened(json: r.json) {
-                reviewPopup = nil
-                openOwnerSession(o.id)
+                // The popup stays for the app's line; MASON's chat closes it.
+                if opensInNativeApp { p.starting = true; reviewPopup = p } else { reviewPopup = nil }
+                openSession(o.id, from: .review, kind: "review", startReview: opensInNativeApp && o.created)
                 return
             }
             p.error = r.ok ? "The daemon's answer had no session." : r.error
@@ -1726,7 +1756,9 @@ public final class MonitorModel {
         if r.id.hasPrefix("osession-end:"), r.ok { closeOwnerSession() }
         if r.id.hasPrefix("osession-open:") {
             if r.ok, let o = OwnerSessionOpened(json: r.json) {
-                openOwnerSession(o.id, seed: o.created ? o.draft : nil)
+                let task = UInt64(r.id.dropFirst("osession-open:".count)) ?? 0
+                openSession(o.id, from: .task(task), kind: o.kind, seed: o.created ? o.draft : nil,
+                            confirm: confirmedChats.remove(task) != nil)
             } else if !r.ok, r.json.contains("\"step_running\"") {
                 chatStepRunning = UInt64(r.id.dropFirst("osession-open:".count))
             } else if !r.ok {
@@ -1735,7 +1767,7 @@ public final class MonitorModel {
             }
         }
         if r.id.hasPrefix("osession-reopen:") {
-            if r.ok, let o = OwnerSessionOpened(json: r.json) { openOwnerSession(o.id) }
+            if r.ok, let o = OwnerSessionOpened(json: r.json) { openSession(o.id, from: .history, kind: o.kind) }
             else if !r.ok { chatOpenError = r.error }
         }
     }
@@ -2466,6 +2498,7 @@ public final class MonitorModel {
             }
         }
         handleChat(result: r)
+        handleHandoff(result: r)
         handleProblems(result: r)
         handleInstructions(result: r)
         if r.id.hasPrefix("use-ssh:") {

@@ -24,6 +24,8 @@ public struct OwnerSessionTranscript: Equatable, Sendable {
     public var kind = ""
     public var state = ""
     public var working = false
+    /// "Claude" or "Codex" while the session is handed off to that app; "" otherwise.
+    public var handoffApp = ""
     public var account = ""
     public var provider = ""
     public var model = ""
@@ -58,6 +60,7 @@ public struct OwnerSessionTranscript: Equatable, Sendable {
         effort = o["effort"] as? String ?? ""
         access = (o["access"] as? String).flatMap { $0.isEmpty ? nil : $0 } ?? "read_only"
         partial = o["partial"] as? String ?? ""
+        handoffApp = (o["handoff"] as? [String: Any])?["app"] as? String ?? ""
         if let c = o["caps"] as? [String: Any] {
             caps.textDeltas = c["text_deltas"] as? Bool ?? false
             caps.resume = c["resume"] as? Bool ?? false
@@ -107,7 +110,8 @@ public enum ActiveSessions {
 
     /// The marker beside a session: replying, waiting for the owner, or none.
     public static func marker(_ s: Mason_V1_ActiveSession) -> String {
-        s.working ? "replying" : (s.waiting ? "waiting for you" : "")
+        if !s.handoffApp.isEmpty { return "open in \(s.handoffApp)" }
+        return s.working ? "replying" : (s.waiting ? "waiting for you" : "")
     }
 }
 
@@ -117,6 +121,7 @@ public struct OwnerSessionOpened: Equatable, Sendable {
     public var id: UInt64
     public var draft: String
     public var created: Bool
+    public var kind = ""
 
     public init?(json: String) {
         guard let d = json.data(using: .utf8),
@@ -126,5 +131,6 @@ public struct OwnerSessionOpened: Equatable, Sendable {
         self.id = id
         draft = o["draft"] as? String ?? ""
         created = o["created"] as? Bool ?? false
+        kind = o["kind"] as? String ?? ""
     }
 }

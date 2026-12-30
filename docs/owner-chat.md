@@ -50,8 +50,8 @@ See [new-project.md](new-project.md).
 ## Handing a chat to the provider's app
 
 `mason session handoff <id>` opens an owner session in the Claude or Codex app on this machine;
-`--print` shows what `POST /v1/sessions/{id}/handoff` (owner only) answers and opens nothing. No
-turn is started.
+`--print` shows what `POST /v1/sessions/{id}/handoff` (owner only) answers and opens nothing;
+`--json` prints that answer with `opened` and `resumed` after trying. No turn is started.
 
 **Until Done.** MASON cannot see the app working, so once it has opened, the session is marked as
 handed off (the same call with `{"opened": true}`; a failed opening marks nothing). While it is:
@@ -86,6 +86,15 @@ does not apply there: the app's own permissions do.
 
 The command refuses a folder that is on another host. Exit code 3 means no app on this machine
 handles the provider's links (or the link could not be opened), so a caller can use the terminal.
+
+**From the macOS monitor.** Settings, *Agent sessions*, *Open agent sessions in*: **Native app**
+(the default) or **MASON**. It is this monitor's own preference. With Native app, the task page's
+Chat, the health banner, the Active sessions panel, the review popup, Get help, Talk to it and a
+reopened session run `mason session handoff` (the App Store build, which cannot, opens the
+new-session link itself). New Project and its plan, release and CI setup, steps chats, decision
+cards and Make fixes stay in MASON. With no app the provider's command line opens in Terminal; if
+that fails too, or the daemon is on another machine, MASON's chat opens. One line says which and
+why. A handed-off session offers Open again, Done and Continue in MASON. See decision 4480.
 
 ## What the agent may not do
 
