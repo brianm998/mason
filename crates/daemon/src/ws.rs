@@ -1316,6 +1316,19 @@ fn call_for(c: &Command) -> Result<Call, String> {
                 needs: None,
             }
         }
+        Cmd::CiSetup(c) => {
+            if !matches!(c.action.as_str(), "start" | "open") {
+                return Err(format!("unknown CI setup action {:?}", c.action));
+            }
+            if !crate::config::valid_id(&c.project) {
+                return Err(format!("not a project name: {:?}", c.project));
+            }
+            post(
+                format!("/projects/{}/ci/setup/{}", c.project, c.action),
+                None,
+                None,
+            )
+        }
         Cmd::Cancel(t) => post(
             format!("/tasks/{}/cancel", t.task),
             None,
@@ -1936,6 +1949,25 @@ mod tests {
             }),
         );
         assert!(call_for(&c).is_err());
+    }
+
+    #[test]
+    fn a_ci_setup_command_is_the_route_of_its_action() {
+        let ci = |action: &str| {
+            cmd(
+                "c",
+                Cmd::CiSetup(mason_protocol::CiSetupCommand {
+                    action: action.into(),
+                    project: "star".into(),
+                }),
+            )
+        };
+        for action in ["start", "open"] {
+            let call = call_for(&ci(action)).unwrap();
+            assert_eq!(call.method, "POST");
+            assert_eq!(call.path, format!("/projects/star/ci/setup/{action}"));
+        }
+        assert!(call_for(&ci("remove")).is_err());
     }
 
     #[test]

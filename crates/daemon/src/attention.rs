@@ -68,7 +68,7 @@ pub fn card_of(d: &Daemon, t: &Task) -> Option<(Card, String)> {
     let w = d.world().ok()?;
     let id = t.decision?;
     let text = &w.decisions.get(&id)?.question;
-    let card = serde_json::from_str::<Value>(text)
+    let mut card = serde_json::from_str::<Value>(text)
         .ok()
         .and_then(|v| Card::from_json(&v))
         .unwrap_or(Card {
@@ -82,7 +82,11 @@ pub fn card_of(d: &Daemon, t: &Task) -> Option<(Card, String)> {
             problems: vec![],
             multi_select: false,
         });
-    Some((card, card::hash(text)))
+    let hash = card::hash(text);
+    if t.state == State::NeedsAttention {
+        crate::movedcard::mark(d, t, &hash, &mut card);
+    }
+    Some((card, hash))
 }
 
 /// What the owner sees of a task's open question.
@@ -323,6 +327,9 @@ fn answer_by(
             .filter(|(c, _)| c.key == "weakening")
             .map(|(c, _)| {
                 let l = c.pick(answer).map(|o| o.label.clone());
+                if c.pick(answer).is_some_and(crate::movedcard::is_look_again) {
+                    return (false, None, false);
+                }
                 let waives = l.as_deref().is_some_and(is_weakening_waive_pick);
                 (true, l, waives)
             })
@@ -499,6 +506,32 @@ fn answer_inner(
     let picked = card
         .pick(answer)
         .and_then(|o| card.options.iter().position(|x| std::ptr::eq(x, o)));
+    // Every option the answer picks, by number.
+    let chosen: Vec<usize> = if card.multi_select {
+        card.pick_many(answer.trim())
+            .map(|p| {
+                p.iter()
+                    .filter_map(|o| card.options.iter().position(|x| std::ptr::eq(x, *o)))
+                    .collect()
+            })
+            .unwrap_or_else(|_| picked.into_iter().collect())
+    } else {
+        picked.into_iter().collect()
+    };
+    let asked = diagnosis.is_none() && t.state == State::NeedsAttention;
+    // MASON's own two options are the owner's alone (task 4638).
+    let look_again = asked
+        && chosen
+            .iter()
+            .any(|i| crate::movedcard::is_look_again(&card.options[*i]));
+    let grant = crate::agentrun::offered(d, task.0, &current)
+        .filter(|o| asked && chosen.contains(&o.option));
+    if actor != Actor::Owner && (look_again || grant.is_some()) {
+        return Err((
+            403,
+            "only the owner may let MASON start a workflow or ask for the question afresh".into(),
+        ));
+    }
     // At the review round cap triage may pick one more round and nothing else: landing and
     // cancelling are the owner's call (task 2096).
     if actor == Actor::Triage
@@ -559,6 +592,17 @@ fn answer_inner(
         Actor::Triage => format!("{stored}\n{TRIAGE_NOTE}"),
         Actor::Expiry => format!("{stored}\n{EXPIRY_NOTE}"),
     };
+    // What the resumed agent is told of MASON's own options (task 4638).
+    let mut stored = stored;
+    if asked {
+        if let Some(offer) = &grant {
+            let said = crate::agentrun::grant(d, task.0, offer).map_err(|e| (409, e))?;
+            stored = format!("{stored}\n{said}");
+        }
+        if let Some(m) = crate::movedcard::now(d, task, &current) {
+            stored = format!("{stored}\n{}", crate::movedcard::note(&m, look_again));
+        }
+    }
     // Who is on record as having answered.
     let record = |d: &Daemon, ask: &str| match actor {
         Actor::Owner => remember(d, task, ask, &stored),
@@ -833,6 +877,8 @@ pub fn earlier_answer(d: &Daemon, task: TaskId, key: &str) -> Option<String> {
                 .flatten()
         })
         .next_back()
+        // "Look again" put the question back: it answered nothing (task 4638).
+        .filter(|a| !crate::movedcard::looked_again(a))
 }
 
 // ---- pauses ----------------------------------------------------------------
@@ -907,7 +953,7 @@ pub fn pause(
 pub fn resume(d: &Arc<Daemon>, project: &str, mode: &str) -> Result<usize, String> {
     let n = d
         .store
-        .remove_pauses(project, mode)
+        .remove_pauses(project, mode, now_ms())
         .map_err(|e| e.to_string())?;
     // Claims that were held back can go now, and so can the landing queue.
     d.admit();
