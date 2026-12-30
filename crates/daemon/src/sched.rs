@@ -9276,8 +9276,8 @@ pub(crate) mod tests {
         drop(first);
     }
 
-    /// 2026-11-23: a waiting exclusive request shows in the placement reading, with its label,
-    /// so `favor-remote`/`favor-local` do not place work into the convoy behind it.
+    /// While runner units are kept for landing, so is one test-suite slot, for a batch that
+    /// has not landed.
     #[test]
     fn a_test_suite_slot_is_kept_for_landing_while_runners_are_kept_for_it() {
         let dir = tempfile::tempdir().unwrap();

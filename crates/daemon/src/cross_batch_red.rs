@@ -298,6 +298,23 @@ fn ledger(
         "landing batches #{} and #{}, which share no task: the suite `{}`, rerun on `{}`",
         other.batch, b.id, m.suite, m.test
     );
+    let alone = crate::suites::red_alone::sift(
+        d,
+        &crate::suites::red_alone::Red {
+            project: b.project,
+            commit: older,
+            suite: &m.suite,
+            tests: std::slice::from_ref(&m.test),
+            printed: &tail,
+            held: true,
+            command: None,
+            build: None,
+        },
+    );
+    // Flaky at the base: not either batch's, and nothing is filed for it (#4448).
+    if alone.passed(&m.test) {
+        return Some(None);
+    }
     let fixes = basecheck::record_red_with_errors(
         d,
         &m.suite,

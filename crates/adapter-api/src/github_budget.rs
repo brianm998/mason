@@ -514,6 +514,11 @@ pub fn current_caller() -> String {
     }
 }
 
+/// The name given with [`as_caller`], if this thread has one now.
+pub fn named_caller() -> Option<&'static str> {
+    Some(CALLER.with(|c| c.get())).filter(|c| *c != "other")
+}
+
 /// The request path without the host or the query: what a debug line may show.
 pub(crate) fn path_of(url: &str) -> &str {
     let rest = url.split_once("://").map_or(url, |(_, r)| r);
