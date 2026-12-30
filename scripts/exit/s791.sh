@@ -2,10 +2,12 @@
 # SPDX-License-Identifier: GPL-3.0-or-later
 # s791 exit test: the landing lint tier runs on this Mac although the global switch says GitHub (#806).
 # A real masond, `remote.toml` default = "github", a fake GitHub that never assigns a runner
-# (every run stays queued), and a task fast-tracked with `mason task skip --all`:
+# (every run stays queued), and a task fast-tracked with `mason task skip --all`. The skipped
+# test step's suite runs in the entry check before landing (#4454), so it is pinned to this Mac
+# (`remote = false`); the lint suite is not, and must stay here by the lint tier's own rule:
 #  1. the task lands;
 #  2. `mason landing` shows `lint: clean (on this Mac`;
-#  3. the origin's push log has no `-lint-` ref.
+#  3. the origin's push log has no lint ref, from the batch or the entry check.
 set -euo pipefail
 . "$(dirname "${BASH_SOURCE[0]}")/../lib/e2e.sh"
 trap 'rc=$?; [ "$rc" -eq 0 ] || echo "FAILED (exit $rc) at line $LINENO: $BASH_COMMAND" >&2' ERR
@@ -98,14 +100,14 @@ uses = { compile = 1 }
 
 [suite.checks]
 command = "sh checks.sh"
+remote = false
 parser = "tap"
 min_tests = 3
 level = "unit"
 build = "true"
 uses = { test-suite = 1 }
 TOML
-# The suite's own command is red: only the fake's artifact can make the step green.
-printf '#!/bin/sh\necho 1..1\necho "not ok 1 - ran here"\nexit 1\n' > "$root/repo/checks.sh"
+printf '#!/bin/sh\necho 1..3\necho "ok 1 - one"\necho "ok 2 - two"\necho "ok 3 - three"\n' > "$root/repo/checks.sh"
 echo scratch > "$root/repo/README"
 git -C "$root/repo" add -A
 git -C "$root/repo" -c user.name=t -c user.email=t@t commit -qm "base"
@@ -151,5 +153,5 @@ m task add "Add hello" --project alpha --body "x" > /dev/null
 m task skip 0 --all --reason "exit test" > /dev/null
 wait_state 0 landed 240
 m landing 2>&1 | grep -q 'lint: clean (on this Mac' || fail "mason landing does not say the lint ran on this Mac"
-if grep -q -- '-lint-' "$root/pushes.log" 2>/dev/null; then fail "a lint ref was pushed to the origin"; fi
+if grep -qE -- '-lint(-|$)' "$root/pushes.log" 2>/dev/null; then fail "a lint ref was pushed to the origin"; fi
 echo "s791 passed"

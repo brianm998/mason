@@ -112,6 +112,34 @@ fn green_run_is_ready() {
     );
 }
 
+/// Task 4295: the jobs of an ended build are answered from what was read while following it.
+#[test]
+fn an_ended_builds_jobs_are_answered_without_another_read() {
+    let script = fixture("green.json").replace(
+        r#""name": "build","#,
+        r#""name": "build", "labels": ["macos-15"],
+           "started_at": "2026-12-05T10:00:00Z", "completed_at": "2026-12-05T10:30:00Z","#,
+    );
+    let t = provider_of(&script, false);
+    // An address no other test uses: what is kept is kept for the process.
+    let run = run_at(1);
+    assert_eq!(t.p.ran_jobs(&run).unwrap(), None);
+    t.p.outcome(&run).unwrap();
+    let reads = t.http.requests().len();
+    let jobs = t.p.ran_jobs(&run).unwrap().expect("kept");
+    assert_eq!(t.http.requests().len(), reads);
+    let at = iso_ms("2026-12-05T10:00:00Z");
+    // The other workflow's job says nothing of when it ran, so it is left out.
+    assert_eq!(
+        jobs,
+        [RanJob {
+            labels: vec!["macos-15".into()],
+            started_ms: at,
+            ended_ms: at + 30 * 60_000,
+        }]
+    );
+}
+
 #[test]
 fn red_before_upload() {
     let t = provider("red_before_upload.json", false);
