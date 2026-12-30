@@ -139,6 +139,7 @@ public final class MonitorConnection {
     /// One connection, from open to the first failure. Returns by throwing.
     private func session(welcomed: inout Bool) async throws {
         guard let info = await findDaemon() else { throw Down.noDaemon }
+        model.daemonIsRemote = info.host != nil
         let s = makeSocket()
         socket = s
         lastWrite = nil

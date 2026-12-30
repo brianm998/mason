@@ -53,6 +53,7 @@ public final class WindowRegistry {
     public func open(from opener: MonitorModel? = nil) -> MonitorWindow {
         let model = MonitorModel(preferences: WindowPreferences(shared: shared, primary: open.isEmpty))
         configure?(model)
+        model.sessionTargetChanged = { [weak self] in self?.windows.forEach { $0.model.reloadSessionTarget() } }
         let w = MonitorWindow(id: nextId, model: model)
         nextId += 1
         open.append(w)
