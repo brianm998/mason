@@ -266,6 +266,7 @@ pub const ROUTES: &[(&str, &str, Rule)] = &[
     ("POST", "/projects/{name}/reload", OwnerOnly),
     ("POST", "/projects/{name}/ci/setup/start", OwnerOnly),
     ("POST", "/projects/{name}/ci/setup/open", OwnerOnly),
+    ("POST", "/projects/{name}/ci/setup/connect", OwnerOnly),
     (
         "POST",
         "/projects/{name}/problems/{key}/diagnose",
