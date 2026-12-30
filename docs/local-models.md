@@ -13,11 +13,15 @@ billing  = "free"                      # required for a local account
 server   = "ollama"                    # ollama | llamacpp | openai
 endpoint = "http://127.0.0.1:11434"    # plain http; a trailing /v1 is dropped
 model    = "qwen3-coder:30b"           # the name the server knows
+co_author = "Qwen3-Coder <noreply@qwen.ai>"   # required: the model its commits are credited to
 # sessions = 1                         # the default for a local account
 # tier = "local", where = "local"      # the defaults when `server` is set
 ```
 
 Point a project at it with `account = "local"` in the project file.
+
+Without `co_author` the file still loads and the other accounts work, but this account takes no
+session: `mason provider list`, `mason doctor` and the Providers screens show the key to add.
 
 ## What a session gets
 
@@ -89,6 +93,7 @@ and in `providers.toml` an account that names the node instead of an `endpoint`:
 adapter = "claude"
 billing = "free"
 node    = "marmot"                # server, model and address come from [nodes.marmot.llm]
+co_author = "Qwen3-Coder <noreply@qwen.ai>"   # required (task 4741)
 # model = "other-model"           # optional: another model on the same server
 ```
 

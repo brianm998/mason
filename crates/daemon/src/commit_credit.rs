@@ -12,7 +12,6 @@ use crate::Daemon;
 use mason_adapter_api::credit::{self, Commit, Credit, Wanted};
 use mason_landing::git;
 use std::path::{Path, PathBuf};
-use std::process::Command;
 
 /// Is `a` a local model, whose commits the vendor's own line would credit wrongly?
 fn local(a: &Account) -> bool {
@@ -256,8 +255,8 @@ pub(crate) fn for_task(
 
 /// Git in `wt` with `env`, its stdout.
 fn git_env(wt: &Path, args: &[&str], env: &[(&str, &str)]) -> Option<String> {
-    let mut c = Command::new("git");
-    c.current_dir(wt).args(args);
+    let mut c = git::command_in(wt);
+    c.args(args);
     for (k, v) in env {
         c.env(k, v);
     }
@@ -370,6 +369,7 @@ pub(crate) fn add_missing(wt: &Path, before: &str, line: &Credit, wanted: &[Want
 #[cfg(test)]
 mod tests {
     use super::*;
+    use std::process::Command;
 
     fn g(dir: &Path, args: &[&str]) -> String {
         git::run(dir, args).unwrap_or_else(|e| panic!("{e}"))
