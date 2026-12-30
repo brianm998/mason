@@ -102,6 +102,8 @@ fn an_open_fix_task_skips_the_project_and_names_it() {
     assert_eq!(t.records().len(), 1);
     let want = format!("skipped: build 1 failed at {JOB}; #{} is fixing it", task.0);
     assert!(line(&t).ends_with(&want), "{}", line(&t));
+    // Nothing can start, so the line says nothing about the unread runner counts.
+    assert!(!line(&t).contains("runner counts"), "{}", line(&t));
     // The fix lands: an ordinary candidate again.
     t.w.d
         .emit(EventKind::ClosedNoChange {

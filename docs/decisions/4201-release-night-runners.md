@@ -32,4 +32,4 @@ Task 4295. Code: `crates/daemon/src/release_night/runners.rs` and `short_of` in
 - **Only the GitHub Actions provider reports jobs.** A script or plugin train has no need kept
   and runs alone.
 - **The night's line says the counts are unknown only while a release is up for a turn**; with
-  none to build they bear on nothing.
+  none to build they bear on nothing. A held or skipped train is not up for a turn.
