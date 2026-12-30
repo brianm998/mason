@@ -753,6 +753,50 @@ impl Batch<'_> {
         Ok(out)
     }
 
+    /// Merge `what` (the head of `t`, or its resolution) onto `onto` in the integration worktree
+    /// and settle a conflict as [`Batch::assemble`] would: the JSON union, the known resolvers
+    /// and, when this batch has one, the resolver. The merge commit, or the files left
+    /// conflicted or whose base lines the resolution dropped.
+    pub(crate) fn merge_with_resolvers(
+        &self,
+        t: &BatchTask,
+        what: &str,
+        base_tip: &str,
+        onto: &str,
+    ) -> Result<Result<String, Vec<String>>, GitError> {
+        self.ensure_wt(onto)?;
+        let wt = self.int_wt;
+        let _ = git::run(wt, &["merge", "--abort"]);
+        git::run(wt, &["checkout", "--force", "-B", self.int_branch, onto])?;
+        git::run(wt, &["reset", "--hard", "--quiet", onto])?;
+        git::run(wt, &["clean", "-fd", "--quiet"])?;
+        let merge_msg = format!("Merge branch '{}'", t.branch);
+        if git::run(
+            wt,
+            &["merge", "--no-edit", "--no-ff", "-m", &merge_msg, what],
+        )
+        .is_ok()
+        {
+            return Ok(Ok(git::rev_parse(wt, "HEAD")?));
+        }
+        let files = git::run(wt, &["diff", "--name-only", "--diff-filter=U"]).unwrap_or_default();
+        let list = crate::gate::file_list(&files);
+        let done = !list.is_empty()
+            && matches!(self.resolve(t, base_tip, onto, &files).0, Resolution::Done);
+        let kept = done && {
+            let mb = git::run(wt, &["merge-base", &t.head, base_tip])?;
+            audit::audit(wt, mb.trim(), base_tip, &t.head, None, "HEAD", &t.removes)?
+                .iter()
+                .all(|d| self.known.is_generated_file(&d.file))
+        };
+        if kept {
+            return Ok(Ok(git::rev_parse(wt, "HEAD")?));
+        }
+        let _ = git::run(wt, &["merge", "--abort"]);
+        let _ = git::run(wt, &["reset", "--hard", "--quiet", onto]);
+        Ok(Err(list))
+    }
+
     /// Run the resolver on a conflicted merge of `t` onto `before`. `Done` if it left the merge
     /// complete: no conflict markers, only the conflicted files edited, one merge commit.
     fn resolve(
@@ -985,7 +1029,7 @@ impl Batch<'_> {
         out
     }
 
-    fn drop_side(&self, dir: &Path) {
+    pub(crate) fn drop_side(&self, dir: &Path) {
         let _ = git::run(
             self.repo,
             &["worktree", "remove", "--force", &dir.display().to_string()],
@@ -1011,7 +1055,7 @@ impl Batch<'_> {
 
     /// The merge commit that resolved `t`'s conflict with the base while it waited (#3052): kept
     /// under [`ahead_ref`], and only if its first parent is the task's pinned head.
-    fn ahead_commit(&self, t: &BatchTask) -> Option<String> {
+    pub(crate) fn ahead_commit(&self, t: &BatchTask) -> Option<String> {
         let c = git::rev_parse(self.repo, &ahead_ref(t.id, &t.head)).ok()?;
         let first = git::rev_parse(self.repo, &format!("{c}^1")).ok()?;
         (first == git::rev_parse(self.repo, &t.head).ok()?).then_some(c)
