@@ -2790,13 +2790,16 @@ mod tests {
                 "fine: {fine}"
             );
         }
+        // By its name, or with the whole binary: a line without a filter runs all of it.
+        let runs_stale = |lines: &[String]| {
+            lines
+                .iter()
+                .any(|l| l.contains("--lib") && (!l.contains(" -- ") || l.contains("zzz_works")))
+        };
         let checks = fx.lines_fine(&[SHAPES], Some(&used), true);
-        assert!(
-            !checks.iter().any(|l| l.contains("zzz_works")),
-            "{checks:?}"
-        );
+        assert!(!runs_stale(&checks), "{checks:?}");
         let strict = fx.lines_fine(&[SHAPES], Some(&used), false);
-        assert!(strict.iter().any(|l| l.contains("zzz_works")), "{strict:?}");
+        assert!(runs_stale(&strict), "{strict:?}");
     }
 
     #[test]
