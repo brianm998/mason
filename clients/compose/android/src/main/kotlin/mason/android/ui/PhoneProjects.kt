@@ -14,6 +14,7 @@ import androidx.compose.ui.platform.testTag
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.unit.dp
 import mason.monitor.*
+import mason.v1.CiSetup
 
 /** What the phone's read-only project card shows. It has no control entries by construction. */
 data class PhoneProjectCard(
@@ -22,6 +23,8 @@ data class PhoneProjectCard(
     val controls: List<String>,
     /** "Not set up" (muted) when the project has no releases; null otherwise. */
     val releasesNote: String?,
+    /** "Not set up" (muted) beside "No CI configured" when CI could be set up; null otherwise. */
+    val ciNote: String?,
     /** "Runs on" text for the bottom band; null hides the band. */
     val runsOn: String?,
     val bandLabel: String?,
@@ -37,6 +40,7 @@ fun phoneProjects(model: MonitorModel): List<PhoneProjectCard> = model.projectCa
         content = c,
         controls = emptyList(),
         releasesNote = if (c.setUpReleases) "Not set up" else null,
+        ciNote = if (c.ci.setup == CiSetup.CI_SETUP_NONE) "Not set up" else null,
         runsOn = model.placementText(PlacementScope.Project(c.project)),
         bandLabel = if (c.paused) "Paused" else null,
     )
@@ -92,10 +96,13 @@ fun ProjectsPage(model: MonitorModel, onOpen: (Page) -> Unit) {
                             }
                         }
                         val ci = c.ci
-                        Text(
-                            listOf("CI ${ci.word}", ci.sha, ci.age, ci.line).filter { it.isNotEmpty() }.joinToString(" · "),
-                            style = MaterialTheme.typography.bodySmall,
-                        )
+                        FlowRow(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+                            Text(
+                                listOf("CI ${ci.word}", ci.sha, ci.age, ci.line.takeIf { it != ci.word }.orEmpty()).filter { it.isNotEmpty() }.joinToString(" · "),
+                                style = MaterialTheme.typography.bodySmall,
+                            )
+                            p.ciNote?.let { Text(it, style = MaterialTheme.typography.bodySmall, color = MaterialTheme.colorScheme.onSurfaceVariant) }
+                        }
                         // A warning is yellow and says so; a red or warned full run is on the desktop monitor's card.
                         if (ci.tone == CiCardTone.WARN || ci.fullTone == CiCardTone.WARN) Text(
                             (if (ci.tone == CiCardTone.WARN) "CI" else "Full CI") + " warning: only tests of a warning-only group failed",
