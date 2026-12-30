@@ -14434,6 +14434,7 @@ impl Runner {
             g
         } else {
             let round = run.unwrap_or_default();
+            notes.extend(self.overflow_to_node(def, &local));
             // Built before the slots are taken, so none is held while a build waits (#4153).
             let builds = crate::suites::build_first(
                 &self.d,
@@ -18215,9 +18216,13 @@ impl Runner {
     ) -> (Vec<String>, Vec<String>) {
         let mut here = vec![];
         let mut there = vec![];
+        let project = &self.project().id;
+        let batch = self.batch_id.load(std::sync::atomic::Ordering::SeqCst);
         for n in names {
+            // A suite the batch's home node takes needs no slot of this machine either.
             let remote = def.testing.suite(n).is_some_and(|s| {
-                crate::remote::suite_goes_remote(&self.d, &self.project().id, None, s)
+                crate::remote::suite_goes_remote(&self.d, project, None, s)
+                    || crate::place::batch_suite_on_node(&self.d, project, batch, s, None)
             });
             if remote {
                 there.push(n.clone());
@@ -18226,6 +18231,22 @@ impl Runner {
             }
         }
         (here, there)
+    }
+
+    /// Before `names` are built or take slots: a batch without a home gets one on a node when this
+    /// machine is full ([`crate::place::home_batch_when_full`]). The line for its notes.
+    fn overflow_to_node(
+        &self,
+        def: &mason_definition::Definition,
+        names: &[String],
+    ) -> Option<String> {
+        let suites: Vec<_> = names.iter().filter_map(|n| def.testing.suite(n)).collect();
+        crate::place::home_batch_when_full(
+            &self.d,
+            &self.project().id,
+            self.batch_id.load(std::sync::atomic::Ordering::SeqCst),
+            &suites,
+        )
     }
 
     /// Hold the slots of the suites of `names` that run on this machine, and say what the lease
