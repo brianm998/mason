@@ -1504,7 +1504,9 @@ impl Runner {
             .collect();
         let runnerless = |j: &&FailedJob| j.infra.as_deref() == Some(NEVER_GOT_A_RUNNER);
         // The draft job alone, red for lack of what was built here, is replaced too.
-        let drafts = failed.iter().all(|x| x.failed.iter().all(|j| j.fills_draft));
+        let drafts = failed
+            .iter()
+            .all(|x| x.failed.iter().all(|j| j.fills_draft));
         if !was_here.is_empty() && drafts {
             return AfterRed::AllHere(was_here);
         }
@@ -2045,8 +2047,7 @@ impl Runner {
                                 if plan.left.is_empty() && !here.is_empty() {
                                     match self.provider.settled_with(&run, &here) {
                                         Ok(Some(all)) if all.run == RunEnd::Succeeded => {
-                                            if let Err(why) =
-                                                self.fill_draft(job, &now, &run, &rel)
+                                            if let Err(why) = self.fill_draft(job, &now, &run, &rel)
                                             {
                                                 let why =
                                                     format!("the draft was not filled: {why}");
@@ -2117,10 +2118,8 @@ impl Runner {
                             }
                             if !to_build.is_empty() {
                                 if !plan.left.is_empty() {
-                                    let line = format!(
-                                        "{} still needs GitHub",
-                                        plan.left.join(", ")
-                                    );
+                                    let line =
+                                        format!("{} still needs GitHub", plan.left.join(", "));
                                     self.note(&now, &[line])
                                         .map_err(|s| unconfirmed(s.reason))?;
                                 }

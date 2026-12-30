@@ -519,7 +519,8 @@ fn chain(testflight: bool) -> Rig {
         ("Signed release", "build"),
         ("TestFlight", "destinations:testflight"),
     ]);
-    rig.fake.set_jobs(&["OpenCV", "Signed release", "TestFlight"]);
+    rig.fake
+        .set_jobs(&["OpenCV", "Signed release", "TestFlight"]);
     rig.fake.script(Scenario::FailedBeforeUpload);
     rig.fake.set_failures(dropped("OpenCV", 1));
     rig.fake.set_skipped(&["Signed release", "TestFlight"]);
@@ -723,7 +724,12 @@ fn a_moved_tag_and_a_sha_off_the_branches_are_refused() {
     ]);
     at(&["tag", "v1-1", &side]);
     let r = recipe(&base.root, "true");
-    let local = builds(&base.root, &base.origin, &[("macOS App", r)], Arc::default());
+    let local = builds(
+        &base.root,
+        &base.origin,
+        &[("macOS App", r)],
+        Arc::default(),
+    );
     let build = |sha: &str| {
         local.build(
             &JobRun {

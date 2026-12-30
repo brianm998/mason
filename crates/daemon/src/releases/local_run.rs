@@ -231,7 +231,12 @@ impl Runner {
         let r = self.record(job, build)?;
         let here = passed(&r);
         let failures = self.provider.failures(run).ok().flatten();
-        let ends = self.provider.job_ends(run).ok().flatten().unwrap_or_default();
+        let ends = self
+            .provider
+            .job_ends(run)
+            .ok()
+            .flatten()
+            .unwrap_or_default();
         let draft = |n: &str| self.provider.mapped_step(n).is_some_and(|s| s == "draft");
         // (name, the run's attempt, skipped)
         let mut wanted: Vec<(String, u32, bool)> = vec![];
@@ -250,9 +255,8 @@ impl Runner {
             let mapped = self.provider.mapped_step(name).is_some();
             let needs = local.recipe(name).map(|x| &x.needs);
             // Skipped for a reason of its own: everything it needs passed on GitHub.
-            let own = needs.is_some_and(|n| {
-                !n.is_empty() && n.iter().all(|n| ends.passed.contains(n))
-            });
+            let own =
+                needs.is_some_and(|n| !n.is_empty() && n.iter().all(|n| ends.passed.contains(n)));
             if mapped && !own && !draft(name) && !here.contains(name) {
                 wanted.push((name.clone(), *attempt, true));
             }
@@ -310,8 +314,7 @@ impl Runner {
         // Nothing is uploaded while GitHub still has a job to run: its rerun could reach the
         // upload again.
         if !left.is_empty() {
-            let (up, rest): (Vec<_>, Vec<_>) =
-                chosen.into_iter().partition(|c| self.uploads(&c.0));
+            let (up, rest): (Vec<_>, Vec<_>) = chosen.into_iter().partition(|c| self.uploads(&c.0));
             chosen = rest;
             left.extend(up.into_iter().map(|c| c.0));
         }
@@ -343,7 +346,9 @@ impl Runner {
         }
         if !without.is_empty() {
             let names = without.join(", ");
-            out.push(format!("no recipe here for {names}, which still needs GitHub"));
+            out.push(format!(
+                "no recipe here for {names}, which still needs GitHub"
+            ));
         }
         out.join("; ")
     }
@@ -367,7 +372,10 @@ impl Runner {
         let done = (|| {
             let got = self.provider.artifact_archives(run, &scratch);
             for (artifact, zip) in got.map_err(|e| e.to_string())? {
-                unpack(&zip, &inputs.join(super::local_job::LocalBuilds::folder(&artifact)))?;
+                unpack(
+                    &zip,
+                    &inputs.join(super::local_job::LocalBuilds::folder(&artifact)),
+                )?;
             }
             for need in needs {
                 let mut made = vec![];
@@ -416,15 +424,19 @@ impl Runner {
             let needs = local.recipe(name).map_or(&[][..], |x| &x.needs);
             let unmet = failed
                 && (self.uploads(name)
-                    || needs.iter().any(|n| {
-                        jobs.iter().any(|j| &j.0 == n) && !here.contains(n)
-                    }));
+                    || needs
+                        .iter()
+                        .any(|n| jobs.iter().any(|j| &j.0 == n) && !here.contains(n)));
             if unmet {
                 continue;
             }
             let sha = Self::tag_sha(&r);
             self.mark_local(&r, TRIED, name, &attempt.to_string())?;
-            self.say_waiting(job, build, &format!("{NO_MAC}; building {name} on this Mac"))?;
+            self.say_waiting(
+                job,
+                build,
+                &format!("{NO_MAC}; building {name} on this Mac"),
+            )?;
             if let Err(why) = self.prepare_inputs(&r.tag, run, name) {
                 let why = format!("its inputs could not be fetched: {why}");
                 self.not_built(job, build, name, &why)?;

@@ -497,7 +497,10 @@ impl LocalBuilds {
         if let Some(r) = &self.remote {
             git(&["remote", "set-url", "origin", r], &dir)?;
         }
-        git(&["fetch", "--quiet", "--prune", "--tags", "--force", "origin"], &dir)?;
+        git(
+            &["fetch", "--quiet", "--prune", "--tags", "--force", "origin"],
+            &dir,
+        )?;
         self.trusted(&dir, tag, sha)?;
         let _ = git(&["clean", "-fdxq"], &dir);
         git(&["checkout", "--quiet", "--force", "--detach", sha], &dir)?;
@@ -771,9 +774,7 @@ impl LocalBuilds {
                 ),
             ),
             // A cancel after an upload began leaves it in doubt.
-            Err(Built::Cancelled)
-                if self.may_have_uploaded(run.tag, run.job, run.destination) =>
-            {
+            Err(Built::Cancelled) if self.may_have_uploaded(run.tag, run.job, run.destination) => {
                 Built::Unconfirmed("the owner cancelled it while it was uploading".into())
             }
             Err(end) => end,
