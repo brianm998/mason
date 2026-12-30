@@ -46,6 +46,8 @@ struct ProvidersPage: View {
         }
         .onPreferenceChange(ProvidersProbe.self) { onProbe?($0) }
         .onAppear { model.refreshProviders() }
+        // Cancelled when the page leaves the screen, which stops the asking.
+        .task { await model.followProviderLive() }
         .sheet(isPresented: Binding(get: { model.addProvider != nil }, set: { if !$0 { model.closeAddProvider() } })) {
             AddProviderSheet(model: model)
         }
@@ -660,7 +662,7 @@ struct ProviderCardView: View {
             Text(card.availabilityText).font(theme.body()).wraps()
                 .foregroundStyle(card.availability == .accepting && !card.paced ? theme.ok : theme.attention)
                 .accessibilityIdentifier("providers:availability:\(card.name)")
-            ProviderUsageView(name: card.name, usage: card.usage)
+            ProviderFiguresView(model: model, card: card)
             Text("\(card.adapterModel) · \(card.priceCategory)").font(theme.small()).wraps()
             Text(card.tierSpeed).font(theme.small()).foregroundStyle(theme.muted).wraps()
             if !card.measured.isEmpty {
