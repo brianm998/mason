@@ -53,6 +53,7 @@ pub(super) fn routes() -> Router<Arc<Daemon>> {
         .route("/projects/{name}/reload", post(project_reload))
         .route("/projects/{name}/ci/setup/start", post(ci_setup_start))
         .route("/projects/{name}/ci/setup/open", post(ci_setup_open))
+        .route("/projects/{name}/ci/setup/connect", post(ci_setup_connect))
         .route(
             "/projects/{name}/problems/{key}/diagnose",
             post(problem_diagnose),
@@ -1162,6 +1163,25 @@ async fn ci_setup_open(
     let r = d
         .pool
         .run(move || crate::ci_setup::open(&d2, &name, &who))
+        .await
+        .map_err(pool_err)?;
+    r.map(Json).map_err(|(c, e)| fail(code(c), e))
+}
+
+/// `POST /projects/{name}/ci/setup/connect`: apply the pending `[ci]` proposal of the project's
+/// CI setup chat (task 4597). Only the owner.
+async fn ci_setup_connect(
+    Shared(d): Shared<Arc<Daemon>>,
+    crate::principal::Caller(principal): crate::principal::Caller,
+    Path(name): Path<String>,
+    headers: axum::http::HeaderMap,
+) -> Res {
+    let who = who_of(&headers);
+    owner_only(&d, &who, "connect CI")?;
+    let d2 = d.clone();
+    let r = d
+        .pool
+        .run(move || crate::ci_connect::connect(&d2, &name, &who, &principal))
         .await
         .map_err(pool_err)?;
     r.map(Json).map_err(|(c, e)| fail(code(c), e))
