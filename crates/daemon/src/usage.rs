@@ -969,7 +969,7 @@ pub fn view(d: &Daemon, now: u64, title: &dyn Fn(u64) -> String) -> UsageView {
                 .collect();
             crate::provider_level::moved_sentence(
                 a.shown_label(),
-                h.kind == "manual",
+                matches!(h.kind.as_str(), "manual" | "stopped"),
                 h.until_ms,
                 &to,
                 now,
