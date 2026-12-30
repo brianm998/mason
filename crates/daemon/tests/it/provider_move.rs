@@ -230,11 +230,27 @@ fn with_one_session_free_the_first_by_rank_moves_and_the_others_follow() {
     wait_for("three provider waits", 90, || {
         d.provider_waits.all().len() == 3
     });
-    mason_daemon::holds::release(&d, "b", "test").unwrap();
+    // `b` opens in the middle of a pass, after the first by rank was refused it: the sessions
+    // ranked behind must not take it (s4646).
+    let now = mason_daemon::daemon::now_ms();
+    moves::auto_observed(&d, urgent.0, now, &|_| {
+        mason_daemon::holds::release(&d, "b", "test").unwrap();
+    });
+    for t in [first, second] {
+        assert!(d.provider_waits.moving(t.0).is_none());
+    }
     wait_for("the first by rank to move", 90, || {
         d.chosen_account(urgent).as_deref() == Some("b")
+            && d.provider_waits.get(urgent.0).is_none()
+            && d.provider_waits.moving(urgent.0).is_none()
+    });
+    wait_for("the others to stay on a", 90, || {
+        [first, second].iter().all(|t| {
+            d.chosen_account(*t).as_deref() == Some("a") && d.provider_waits.moving(t.0).is_none()
+        })
     });
     // Its session holds the one free place (it sits at the explore gate).
+    assert_eq!(moves::offered(&d, first.0), None);
     let since = mason_daemon::daemon::now_ms();
     assert!(!moves::auto(&d, first.0, since));
     for t in [first, second] {
