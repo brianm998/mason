@@ -30,6 +30,7 @@ struct MainPane: View {
             case .landingBatch(let id): LandingBatchPage(model: model, id: id)
             case .landingHistory(let p): LandingHistoryPage(model: model, project: p)
             case .landingDebts(let p): LandingDebtsPage(model: model, project: p)
+            case .landingQueue(let p): LandingQueuePage(model: model, project: p)
             case .usage: ProvidersPage(model: model)
             case .pipeline: EditorPage(model: model)
             case .health: HealthPage(model: model)
@@ -1077,27 +1078,94 @@ struct ProjectLandingCard: View {
         .animation(animation, value: key)
     }
 
+    /// #4283: the next two planned batches, and how many more wait; the list is on the queue page.
     @ViewBuilder private var planned: some View {
-        ForEach(LandingCards.plannedGroups(card), id: \.ordinal) { g in
-            VStack(alignment: .leading, spacing: theme.spacingSmall) {
-                Text("\(g.heading) · \(g.size) · \(g.why)").font(theme.body(.semibold))
-                CloseWindowButton(model: model, project: card.project, tasks: g.tasks.count, shown: model.canCloseWindow(g))
-                BadgeRow(model: model, chips: groupChips(g),
-                         lines: g.keptApart + (g.waitsOn.isEmpty || g.waitsOn == g.starts ? [] : ["waits on: \(g.waitsOn)"]),
-                         rankText: g.rankText)
-                if !g.starts.isEmpty { Text("Starts: \(g.starts)").font(theme.small()).foregroundStyle(theme.muted) }
-                ForEach(g.tasks, id: \.self) { t in
-                    LandingTaskCard(model: model, item: item(t))
-                }
+        let waiting = LandingCards.waitingSummary(card)
+        ForEach(waiting.planned, id: \.ordinal) { g in
+            PlannedBatchCard(model: model, project: card.project, card: g)
+        }
+        if let more = waiting.more {
+            WaitingMoreLine(model: model, project: card.project, text: more)
+        }
+    }
+}
+
+/// A planned batch on the Landing page (#4283): the shape of a running batch's card with a dashed
+/// border, and no number or bar since it has neither yet. It opens the project's queue page.
+struct PlannedBatchCard: View {
+    let model: MonitorModel
+    let project: String
+    let card: LandingCards.PlannedCard
+    @Environment(\.theme) private var theme
+
+    func open() { model.go(.landingQueue(project)) }
+
+    var body: some View {
+        VStack(alignment: .leading, spacing: theme.spacingSmall) {
+            HStack(alignment: .firstTextBaseline, spacing: theme.spacing) {
+                Text(card.heading).font(theme.body(.semibold))
+                Spacer(minLength: 0)
+                Text(card.tasks).font(theme.small()).foregroundStyle(theme.muted)
+            }
+            if !card.line.isEmpty {
+                Text(card.line).font(theme.body())
+                    .lineLimit(2).fixedSize(horizontal: false, vertical: true)
             }
         }
-        let rest = LandingCards.unplanned(card)
-        if !rest.isEmpty {
-            Text("Queued").font(theme.body(.semibold))
-            ForEach(rest, id: \.task) { i in
-                LandingTaskCard(model: model, item: i)
-            }
-        }
+        .padding(theme.spacing)
+        .frame(maxWidth: .infinity, alignment: .leading)
+        .background(RoundedRectangle(cornerRadius: theme.radius).fill(theme.surface))
+        .overlay(RoundedRectangle(cornerRadius: theme.radius)
+            .stroke(theme.muted.opacity(0.6), style: StrokeStyle(lineWidth: 1, dash: [4, 3])))
+        .opensLandingPage(card.hover, label: "\(card.heading), \(card.tasks), \(card.line)",
+                          menu: "Open queue", open: open)
+        .accessibilityIdentifier("landing-planned:\(project):\(card.ordinal)")
+    }
+}
+
+/// "+N more tasks waiting" under the planned cards, or "N tasks waiting" without them.
+struct WaitingMoreLine: View {
+    let model: MonitorModel
+    let project: String
+    let text: String
+    @Environment(\.theme) private var theme
+
+    func open() { model.go(.landingQueue(project)) }
+
+    var body: some View {
+        Text(text).font(theme.body()).foregroundStyle(theme.muted)
+            .frame(maxWidth: .infinity, minHeight: CGFloat(PlatformFeatures.minTouchTarget), alignment: .leading)
+            .opensLandingPage("", label: text, menu: "Open queue", open: open)
+            .accessibilityIdentifier("landing-more:\(project)")
+    }
+}
+
+extension View {
+    /// How a card of the Landing page opens its page: a double-click on the Mac (also Return, the
+    /// context menu and the accessibility action), a tap on iPhone and iPad. `hover` is the hover
+    /// text without "Double-click to open", which the Mac adds.
+    @ViewBuilder func opensLandingPage(_ hover: String, label: String, menu: String,
+                                       open: @escaping () -> Void) -> some View {
+        #if canImport(AppKit)
+        let hint = [hover, "Double-click to open"].filter { !$0.isEmpty }.joined(separator: "\n")
+        #else
+        let hint = hover
+        #endif
+        let box = contentShape(Rectangle())
+            .hint(hint)
+            .accessibilityElement(children: .ignore)
+            .accessibilityLabel(label)
+            .accessibilityAddTraits(.isButton)
+            .accessibilityAction { open() }
+        #if canImport(AppKit)
+        box
+            .onTapGesture(count: 2) { open() }
+            .focusable()
+            .onKeyPress(.return) { open(); return .handled }
+            .contextMenu { Button(menu) { open() } }
+        #else
+        box.onTapGesture { open() }
+        #endif
     }
 }
 
@@ -1113,18 +1181,10 @@ struct LandingBatchCard: View {
 
     func open() { model.go(.landingBatch(card.id)) }
 
-    private var hover: String {
-        #if canImport(AppKit)
-        card.hover(open: "Double-click to open")
-        #else
-        card.hover()
-        #endif
-    }
-
     var body: some View {
         let color = batchSeverityColor(card.severity, theme)
         let warned = card.severity == "warn" || card.severity == "stuck"
-        let box = VStack(alignment: .leading, spacing: theme.spacingSmall) {
+        return VStack(alignment: .leading, spacing: theme.spacingSmall) {
             HStack(alignment: .firstTextBaseline, spacing: theme.spacing) {
                 Text(card.title).font(theme.body(.semibold))
                 Spacer(minLength: 0)
@@ -1142,22 +1202,9 @@ struct LandingBatchCard: View {
         .frame(maxWidth: .infinity, alignment: .leading)
         .background(RoundedRectangle(cornerRadius: theme.radius).fill(theme.surface))
         .overlay(RoundedRectangle(cornerRadius: theme.radius).stroke(warned ? color : theme.muted.opacity(0.3)))
-        .contentShape(Rectangle())
-        .hint(hover)
-        .accessibilityElement(children: .ignore)
-        .accessibilityLabel("\(card.title), \(card.tasks), \(card.hover())")
-        .accessibilityAddTraits(.isButton)
-        .accessibilityAction { open() }
+        .opensLandingPage(card.hover(), label: "\(card.title), \(card.tasks), \(card.hover())",
+                          menu: "Open batch", open: open)
         .accessibilityIdentifier("landing-batch:\(card.id)")
-        #if canImport(AppKit)
-        box
-            .onTapGesture(count: 2) { open() }
-            .focusable()
-            .onKeyPress(.return) { open(); return .handled }
-            .contextMenu { Button("Open batch") { open() } }
-        #else
-        box.onTapGesture { open() }
-        #endif
     }
 }
 

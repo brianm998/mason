@@ -20,6 +20,7 @@ pub(super) fn stays_in_mason(kind: &str) -> Result<(), (u16, String)> {
         crate::newproject::KIND
             | crate::newproject_plan::KIND
             | crate::release_setup::KIND
+            | crate::ci_setup::KIND
             | crate::ownersteps::KIND
     ) {
         return Err((

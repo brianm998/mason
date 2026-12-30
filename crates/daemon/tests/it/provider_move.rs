@@ -85,6 +85,11 @@ fn a_limit_is_a_wait_with_the_reset_and_a_move_restarts_it_on_the_other_account(
     wait_state(&d, t, State::Landed, 90);
     assert_eq!(d.chosen_account(t).as_deref(), Some("b"));
     assert!(d.provider_waits.get(t.0).is_none());
+    let hold = mason_daemon::holds::hold_of(&d, "a").expect("a is still held");
+    assert_eq!(
+        moves::moved_off(&d, "a", hold.since_ms),
+        [("b".to_string(), 1)]
+    );
     let note = std::fs::read_to_string(prompts.path().join("moved")).unwrap();
     assert!(
         note.contains("moved from account a to b")

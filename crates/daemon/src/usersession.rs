@@ -113,9 +113,7 @@ pub fn end_idle(d: &Arc<Daemon>, now: u64) -> Vec<u64> {
                 now,
             );
             let _ = d.store.set_owner_session_state(s.id, "ended", now);
-            if s.kind == crate::release_setup::KIND {
-                crate::release_setup::remove_checkout(d, s.id);
-            }
+            crate::setup_session::remove_checkout(d, s.id);
             crate::health::remove_checkout(d, s.id);
             crate::owneraction_help::remove_checkout(d, s.id);
             crate::newproject::remove_scratch(d, s.id);
@@ -456,13 +454,13 @@ fn project_of(d: &Daemon, s: &OwnerSessionRow) -> Option<crate::config::ProjectC
 }
 
 /// Kinds whose chat is read-only by its own step kind (an adapter's read-only mode does not apply).
-/// A release setup is one: its step kind has no tool that edits the tree, and it changes the
+/// A release or CI setup is one: its step kind has no tool that edits the tree, and it changes the
 /// project by filing tasks through MASON's tools, which Claude's plan mode refuses.
 fn advises_only(kind: &str) -> bool {
     kind == crate::ownersteps::KIND
         || kind == crate::owneraction_help::KIND
         || kind == crate::reviewchat::KIND
-        || kind == crate::release_setup::KIND
+        || crate::setup_session::of(kind).is_some()
         || kind == crate::newproject_plan::KIND
 }
 
@@ -646,8 +644,11 @@ pub fn settings(
     {
         return Err(format!("a {} session is read-only", s.kind));
     }
-    if access == "write" && s.kind == crate::release_setup::KIND {
-        return Err("a release setup session is read-only: it files tasks instead".into());
+    if let Some(setup) = crate::setup_session::of(&s.kind).filter(|_| access == "write") {
+        return Err(format!(
+            "a {} session is read-only: it files tasks instead",
+            setup.name
+        ));
     }
     // A steps chat advises only, by its own kind: access does not apply to it.
     if access == "read_only" && !advises_only(&s.kind) {
@@ -758,14 +759,14 @@ pub fn reopen(d: &Arc<Daemon>, id: u64, who: &str) -> Result<OwnerSessionRow, St
                 s.seen,
             )
             .map_err(|e| e.to_string())?;
-    } else if s.kind == crate::release_setup::KIND {
+    } else if let Some(setup) = crate::setup_session::of(&s.kind) {
         if let Some(o) = s
             .project
-            .and_then(|p| crate::release_setup::open_of(d, ProjectId(p)))
+            .and_then(|p| crate::setup_session::open_of(d, setup, ProjectId(p)))
         {
             return Err(format!(
-                "release setup session #{} is already open for this project",
-                o.id
+                "{} session #{} is already open for this project",
+                setup.name, o.id
             ));
         }
     } else if s.kind == crate::reviewchat::KIND {
@@ -1586,17 +1587,16 @@ fn target(
                 )
             })
         }
-        None if s.kind == crate::release_setup::KIND => {
-            crate::release_setup::project_of(d, s).map(|p| {
-                let wt = crate::release_setup::checkout(d, id, &p);
+        None => crate::setup_session::of(&s.kind).and_then(|setup| {
+            crate::setup_session::project_of(d, s).map(|p| {
+                let wt = crate::setup_session::checkout(d, setup, id, &p);
                 (
                     p,
                     wt,
                     Some(s.adapter_session.clone()).filter(|a| !a.is_empty()),
                 )
             })
-        }
-        None => None,
+        }),
     }
 }
 
@@ -1626,7 +1626,7 @@ fn turn(d: &Arc<Daemon>, id: u64, text: &str, newest: u64) -> Option<String> {
     let provider_name = crate::adapter_registry::desc(provider).name;
     // A steps chat: the agent advises, and its one tool stores revised steps.
     let steps_chat = s.kind == crate::ownersteps::KIND;
-    let setup_chat = s.kind == crate::release_setup::KIND;
+    let setup_chat = crate::setup_session::of(&s.kind);
     let review_chat = s.kind == crate::reviewchat::KIND;
     let new_project_chat = s.kind == crate::newproject::KIND;
     let plan_chat = s.kind == crate::newproject_plan::KIND;
@@ -1661,14 +1661,14 @@ fn turn(d: &Arc<Daemon>, id: u64, text: &str, newest: u64) -> Option<String> {
             );
         }
         crate::newproject_plan::contract(d, id, s.turns)
-    } else if setup_chat {
+    } else if let Some(setup) = setup_chat {
         if s.adapter_session.is_empty() && s.turns == 0 {
             owned_text = format!(
                 "{}\n\n# The owner writes\n{text}",
-                crate::release_setup::seed(d, &project)
+                (setup.seed)(d, &project)
             );
         }
-        crate::release_setup::contract(d, id, s.turns)
+        crate::setup_session::contract(d, setup, id, s.turns)
     } else if steps_chat {
         if s.adapter_session.is_empty() {
             if let Some(seed) = crate::ownersteps::seed_for_session(d, id) {
@@ -1746,8 +1746,8 @@ fn turn(d: &Arc<Daemon>, id: u64, text: &str, newest: u64) -> Option<String> {
             StepKind::OwnerHelp
         } else if help_chat {
             StepKind::OwnerActionHelp
-        } else if setup_chat {
-            StepKind::ReleaseSetup
+        } else if let Some(setup) = setup_chat {
+            setup.step
         } else if review_chat {
             StepKind::PipelineReview
         } else if new_project_chat {
@@ -1872,9 +1872,9 @@ fn turn(d: &Arc<Daemon>, id: u64, text: &str, newest: u64) -> Option<String> {
     }
     if let Some(c) = &contract {
         // A decision card the agent asked stays in the chat for the owner to answer there.
-        if setup_chat {
+        if setup_chat.is_some() {
             if let Some(card) = c.state().asked {
-                let text = crate::release_setup::card_text(&card);
+                let text = crate::setup_session::card_text(&card);
                 let meta = json!({"what": "card", "card": card});
                 let at = now_ms();
                 if let Ok(mid) = d.store.add_owner_message_kind(
@@ -2119,7 +2119,7 @@ pub fn end(d: &Arc<Daemon>, id: u64, _who: &str) -> Result<(), String> {
         .set_owner_session_state(id, "ended", now_ms())
         .map_err(|e| e.to_string())?;
     crate::health::remove_checkout(d, id);
-    crate::release_setup::remove_checkout(d, id);
+    crate::setup_session::remove_checkout(d, id);
     crate::owneraction_help::remove_checkout(d, id);
     crate::newproject::remove_scratch(d, id);
     if row.kind == crate::newproject_plan::KIND && row.state != "ended" {
@@ -2242,6 +2242,7 @@ mod tests {
         let setup = crate::release_setup::KIND;
         assert_eq!(chat_access(setup, "read_only"), None);
         assert_eq!(chat_access(setup, ""), None);
+        assert_eq!(chat_access(crate::ci_setup::KIND, "read_only"), None);
         assert_eq!(chat_access(crate::reviewchat::KIND, ""), None);
         assert_eq!(chat_access(crate::ownersteps::KIND, ""), None);
         assert_eq!(chat_access(crate::owneraction_help::KIND, "write"), None);

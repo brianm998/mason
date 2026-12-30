@@ -54,6 +54,7 @@ mod adopt;
 mod batch_ci;
 mod batch_red_tests;
 mod check;
+mod ci;
 mod client;
 mod definition;
 mod disk;
@@ -347,6 +348,7 @@ mason: command-line client for the MASON pipeline
   mason llm policy [speed|fiscal-restraint]   show or set the spend policy: fiscal-restraint never starts a session that costs
                                       extra money, tasks wait for a free account; speed uses every account when work waits,
                                       including ones that bill extra
+  mason ci setup [start|open] <project> [--json]   chat with an agent that connects (or writes) a project's CI (owner only)
   mason release list [--project P] [--train T] [--json]   builds of release trains, grouped by version, the public one marked
   mason release show <id | project/train --last> [--json]   one build: steps, timings, runs, artifacts, notes, outcome
   mason release version <project> [--train T] [--check X.Y.Z] [--json]   last public release, newest build, default version, next build number, and whether a typed version is allowed
@@ -1181,6 +1183,11 @@ fn main() {
     if cmd == "release" {
         act_as_owner();
         release::run(&mut a, &d, json_out);
+        return;
+    }
+    if cmd == "ci" {
+        act_as_owner();
+        ci::run(&mut a, &d, json_out);
         return;
     }
     if cmd == "node" {

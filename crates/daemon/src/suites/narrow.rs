@@ -597,6 +597,20 @@ pub(crate) fn narrowed_exit_step(suite: &Suite, list: &[String]) -> Suite {
     s
 }
 
+/// `command`, which [`exit_only_paths_command`] made, with the runner told to run `jobs` scripts
+/// side by side. The list stays first: the callers read it there.
+fn with_exit_jobs(command: &str, jobs: u32) -> String {
+    match command
+        .strip_prefix("MASON_EXIT_ONLY='")
+        .and_then(|r| r.split_once("' "))
+    {
+        Some((list, rest)) if !rest.starts_with("MASON_EXIT_JOBS=") => {
+            format!("MASON_EXIT_ONLY='{list}' MASON_EXIT_JOBS={jobs} {rest}")
+        }
+        _ => command.to_string(),
+    }
+}
+
 /// `suite` (an exit tier suite running the changed-exit-scripts runner) narrowed to `list`
 /// (decision 2200): its command and shard command get `MASON_EXIT_ONLY`. An empty list is `Err`
 /// with the note to record and runs nothing: an empty `MASON_EXIT_ONLY` must never mean "every
@@ -605,7 +619,11 @@ pub fn narrow_exit_for_landing(suite: &Suite, list: &[String]) -> Result<(Suite,
     if list.is_empty() {
         return Err(format!("{}: {BATCH_NOT_RUN}{LANDING_NO_EXIT}", suite.name));
     }
-    let s = narrowed_exit_step(suite, list);
+    let mut s = narrowed_exit_step(suite, list);
+    if suite.jobs > 1 {
+        s.command = with_exit_jobs(&s.command, suite.jobs);
+        s.shard_command = s.shard_command.map(|c| with_exit_jobs(&c, suite.jobs));
+    }
     let note = format!(
         "{}: narrowed to {} script(s) (the batch's own, its reds and the map's picks); the post-land run has the rest",
         suite.name,
@@ -1152,7 +1170,7 @@ pub(super) fn narrow_packages_for_step(
     let groups_plan = crate::scope::wants_tests(dc)
         .then(|| testing_plan(c, suite, reds))
         .flatten();
-    let narrow = |plan: Option<&(crate::group_run::Plan<'_>, Carried)>| {
+    let narrow = |plan: Option<(&crate::group_run::Plan<'_>, &Carried)>| {
         let known = plan.map(|_| crate::filtercheck::universe(&c.wt).tests);
         let filter = |pkgs: &[crate::affected::Pkg], lines: &[String]| match (plan, &known) {
             (Some((p, kept)), Some(k)) => apply_carrying(p, kept, pkgs, k, lines),
@@ -1170,17 +1188,37 @@ pub(super) fn narrow_packages_for_step(
             always_regression,
         )
     };
-    let n = narrow(groups_plan.as_ref());
-    // A list too long to pass leaves nothing out; the pick itself still stands.
+    // A list too long to pass is shortened; one that cannot be leaves nothing out. The pick
+    // itself still stands.
     let mut too_long = false;
-    let n = match n {
-        Ok(((filtered, ..), Some(_)))
-            if crate::scope::expand(dc, &filtered, false).len() > NARROWED_COMMAND_MAX_BYTES =>
-        {
-            too_long = true;
-            narrow(None)
+    let n = match groups_plan {
+        Some((mut plan, carried)) => {
+            let built = crate::group_run::fit_left_out(
+                &mut plan,
+                |p| {
+                    let r = narrow(Some((p, &carried)));
+                    let f = match &r {
+                        Ok((_, Some((f, _)))) => f.clone(),
+                        _ => Default::default(),
+                    };
+                    (r, f)
+                },
+                |r| match r {
+                    Ok(((filtered, ..), Some(_))) => {
+                        narrowed_len(suite, filtered) <= NARROWED_COMMAND_MAX_BYTES
+                    }
+                    _ => true,
+                },
+            );
+            match built {
+                Some((r, f)) => r.map(|(sel, grouped)| (sel, grouped.map(|(_, bare)| (f, bare)))),
+                None => {
+                    too_long = true;
+                    narrow(None)
+                }
+            }
         }
-        n => n,
+        None => narrow(None),
     };
     let (n, deferred, what_drove, selected, grouped) = match n {
         Ok(((n, notes, deferred, selected), grouped)) => {
@@ -1583,24 +1621,32 @@ pub(super) fn grouped_whole(c: &Ctx, suite: &Suite, reds: Option<&Vec<String>>) 
     else {
         return StepNarrow::Whole;
     };
-    let Some((plan, carried)) = testing_plan(c, suite, reds) else {
+    let Some((mut plan, carried)) = testing_plan(c, suite, reds) else {
         return StepNarrow::Whole;
     };
     let Some(pkgs) = crate::group_run::packages_of(&c.wt) else {
         return StepNarrow::Whole;
     };
     let known = crate::filtercheck::universe(&c.wt).tests;
-    let f = apply_carrying(&plan, &carried, &pkgs, &known, &["--workspace".to_string()]);
+    let built = crate::group_run::fit_left_out(
+        &mut plan,
+        |p| {
+            let f = apply_carrying(p, &carried, &pkgs, &known, &["--workspace".to_string()]);
+            let mut s = suite.clone();
+            let run = crate::scope::Narrow::Targets(f.lines.clone());
+            s.command = crate::scope::expand(dc, &run, false);
+            (s, f)
+        },
+        |s| oversized_command(s).is_none(),
+    );
+    let Some((mut s, f)) = built else {
+        return StepNarrow::Whole;
+    };
     if f.left.is_empty() {
         return StepNarrow::Whole;
     }
     if f.nothing() {
         return StepNarrow::NotRun(nothing_in_groups(&suite.name, &f));
-    }
-    let mut s = suite.clone();
-    s.command = crate::scope::expand(dc, &crate::scope::Narrow::Targets(f.lines.clone()), false);
-    if oversized_command(&s).is_some() {
-        return StepNarrow::Whole;
     }
     s.narrowed = true;
     s.min_tests = 1;
@@ -1764,43 +1810,24 @@ pub(crate) fn landing_groups(
         }
         s
     };
-    let mut f = crate::group_run::apply(&plan, &pkgs, &known, lines);
-    let passed_picked = f.credited;
-    let mut s = build(&f);
-    // Too long to pass: fewer of the passed tests are left out, the slowest first kept out of
-    // the run. Running one is only slower.
-    let mut slowest: Option<Vec<String>> = None;
-    while oversized_command(&s).is_some() && !plan.credited.is_empty() {
-        let order = slowest.get_or_insert_with(|| {
-            let mut times = std::collections::BTreeMap::<String, f64>::new();
-            for name in &plan.suites {
-                for r in
-                    at.d.store
-                        .test_group_rows(at.project, Some(name))
-                        .unwrap_or_default()
-                {
-                    times.entry(r.test).or_insert(r.mean_ms.unwrap_or(0.0));
-                }
-            }
-            let mut names: Vec<String> = plan.credited.iter().cloned().collect();
-            let ms = |n: &String| times.get(n).copied().unwrap_or(0.0);
-            names.sort_by(|a, b| ms(b).total_cmp(&ms(a)).then_with(|| a.cmp(b)));
-            names
-        });
-        order.truncate(order.len() * 3 / 4);
-        plan.credited = order.iter().cloned().collect();
-        f = crate::group_run::apply(&plan, &pkgs, &known, lines);
-        s = build(&f);
-    }
-    let too_long = if oversized_command(&s).is_some() {
+    let built = crate::group_run::fit_left_out(
+        &mut plan,
+        |p| {
+            let f = crate::group_run::apply(p, &pkgs, &known, lines);
+            (build(&f), f)
+        },
+        |s| oversized_command(s).is_none(),
+    );
+    let Some((mut s, f)) = built else {
         return LandingGroups::Same(Some(format!(
             "{}: test groups: the list to leave out is too long to pass, so nothing is left out",
             suite.name
         )));
-    } else if f.credited < passed_picked {
+    };
+    let too_long = if f.unfit_credited > 0 {
         format!(
             "; {} more a member passed still run: the command would be too long",
-            passed_picked - f.credited
+            f.unfit_credited
         )
     } else {
         String::new()
@@ -1814,9 +1841,15 @@ pub(crate) fn landing_groups(
     if !f.by_group.is_empty() {
         let groups = crate::group_run::Filtered {
             credited: 0,
+            unfit_credited: 0,
             ..f.clone()
         };
         parts.push(groups.note());
+    } else if f.unfit_grouped > 0 {
+        parts.push(format!(
+            "test groups: {} more did not fit the command",
+            f.unfit_grouped
+        ));
     }
     if f.credited > 0 {
         parts.push(format!(
@@ -1826,6 +1859,8 @@ pub(crate) fn landing_groups(
                 .map(|k| format!(" (overlap rule: {k} file(s) both sides changed)"))
                 .unwrap_or_default()
         ));
+    } else if !too_long.is_empty() {
+        parts.push(too_long.trim_start_matches("; ").to_string());
     }
     let said = parts.join("; ");
     if f.nothing() {
