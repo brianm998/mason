@@ -13,6 +13,7 @@ import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.platform.LocalUriHandler
 import androidx.compose.ui.platform.testTag
 import androidx.compose.ui.text.AnnotatedString
+import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.text.LinkAnnotation
 import androidx.compose.ui.text.SpanStyle
 import androidx.compose.ui.text.TextLinkStyles
@@ -87,14 +88,16 @@ private fun rememberActions(model: MonitorModel): LinkActions {
 fun LinkedText(
     model: MonitorModel, text: String, style: TextStyle, modifier: Modifier = Modifier,
     selectable: Boolean = false, base: AnnotatedString? = null,
+    /** A line that does not fit in [maxLines] is cut with "…". */
+    maxLines: Int = Int.MAX_VALUE,
 ) {
     val theme = LocalTheme.current
     val actions = rememberActions(model)
     val plain = base ?: AnnotatedString(text)
     val segments = androidx.compose.runtime.remember(plain.text, model.sidebar, model.taskDetail) { model.linkify(plain.text) }
     val shown = linkedString(plain, segments, theme.link, actions)
-    if (selectable) SelectionContainer { Text(shown, style = style, modifier = modifier) }
-    else Text(shown, style = style, modifier = modifier)
+    if (selectable) SelectionContainer { Text(shown, style = style, modifier = modifier, maxLines = maxLines, overflow = TextOverflow.Ellipsis) }
+    else Text(shown, style = style, modifier = modifier, maxLines = maxLines, overflow = TextOverflow.Ellipsis)
 }
 
 /** The "CI" line and the tracker issue of a task's page: each reference a link. */

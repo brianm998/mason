@@ -2,6 +2,14 @@
 package mason.monitor.ui
 
 import androidx.compose.runtime.CompositionLocalProvider
+import androidx.compose.ui.input.key.Key
+import androidx.compose.ui.semantics.SemanticsActions
+import androidx.compose.ui.test.doubleClick
+import androidx.compose.ui.test.performKeyInput
+import androidx.compose.ui.test.performMouseInput
+import androidx.compose.ui.test.performSemanticsAction
+import androidx.compose.ui.test.pressKey
+import androidx.compose.ui.test.requestFocus
 import androidx.compose.ui.test.ExperimentalTestApi
 import androidx.compose.ui.test.onNodeWithTag
 import androidx.compose.ui.test.onNodeWithText
@@ -63,7 +71,21 @@ class LandingBatchPageTest {
         setContent {
             CompositionLocalProvider(LocalTheme provides theme) { LandingCardRow(model, listOf(card)) }
         }
+        val before = model.page
         onNodeWithTag("landing:batch-card:web").performClick()
+        waitForIdle()
+        assertEquals(before, model.page, "a single click does nothing")
+        // Past the double-click time, so the click above is not the first half of one.
+        mainClock.advanceTimeBy(1_000)
+        onNodeWithTag("landing:batch-card:web").performMouseInput { doubleClick() }
+        waitForIdle()
+        assertEquals(LandingCards.batchRoute(3), model.page)
+        model.go(before)
+        onNodeWithTag("landing:batch-card:web").performSemanticsAction(SemanticsActions.OnClick)
+        assertEquals(LandingCards.batchRoute(3), model.page)
+        model.go(before)
+        onNodeWithTag("landing:batch-card:web").requestFocus()
+        onNodeWithTag("landing:batch-card:web").performKeyInput { pressKey(Key.Enter) }
         assertEquals(LandingCards.batchRoute(3), model.page)
     }
 }
