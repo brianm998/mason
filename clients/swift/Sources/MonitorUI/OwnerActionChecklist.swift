@@ -26,6 +26,7 @@ struct OwnerActionChecklist: View {
                 Text(why).font(theme.small()).foregroundStyle(theme.attention)
                     .accessibilityIdentifier("owner-action:help:error")
             }
+            HandoffNoticeLine(model: model) { $0.origin == .help(task) }
             ForEach(rows, id: \.name) { r in card(r) }
         }
     }

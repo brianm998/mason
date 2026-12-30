@@ -84,12 +84,13 @@ pub fn handoff(d: &Arc<Daemon>, id: u64, confirm: bool) -> Result<Value, (u16, S
             .map(|r| r.detail)
             .collect::<Vec<_>>()
             .join("\n\n"),
+        // The pipeline's figures a turn in MASON would be given.
+        crate::reviewchat::KIND => crate::reviewchat::data_block(d, crate::daemon::now_ms()),
         _ => match s.task {
             Some(t) => match crate::ownersteps::help_seed(d, id) {
                 Some(seed) => seed,
                 None => draft(d, TaskId(t)).map_err(|e| (409, e))?,
             },
-            // Review starts with the chosen prompt as the first owner message.
             None => String::new(),
         },
     };

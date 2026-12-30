@@ -85,26 +85,38 @@ fn encode(value: &str) -> String {
     out
 }
 
-pub fn run(answer: &Value) -> i32 {
+/// Open the answer's session in the app: the exit code, and whether the app resumed the agent's
+/// own session (so it was given no prompt).
+pub fn run(answer: &Value) -> (i32, bool) {
     launch(answer, mason_platform::host::name().as_deref(), &System)
 }
 
-fn launch(answer: &Value, host: Option<&str>, opener: &impl Opener) -> i32 {
+/// The line `mason session handoff --json` prints: the daemon's answer, and whether it resumed.
+pub fn report(answer: &Value, code: i32, resumed: bool) -> Value {
+    let mut out = answer.clone();
+    out["opened"] = Value::Bool(code == 0);
+    out["resumed"] = Value::Bool(resumed);
+    out
+}
+
+fn launch(answer: &Value, host: Option<&str>, opener: &impl Opener) -> (i32, bool) {
     let field = |key: &str| answer[key].as_str().unwrap_or_default();
     if field("host").is_empty() || host != Some(field("host")) {
         eprintln!(
             "This folder is on another host. Run the handoff on {}.",
             field("host")
         );
-        return 1;
+        return (1, false);
     }
     let provider = field("provider");
     if !matches!(provider, "claude" | "codex") || !opener.handles(provider) {
         eprintln!("No local app is registered for {provider}. Use the terminal instead.");
-        return NO_APP;
+        return (NO_APP, false);
     }
     let folder = field("folder");
     let prompt = encode(field("prompt"));
+    // A thread link resumes; so does `claude --desktop --resume`, which returns early.
+    let resumed = provider == "codex" && answer["session"].is_string();
     let link = match (provider, answer["session"].as_str()) {
         ("codex", Some(id)) => format!("codex://threads/{}", encode(id)),
         ("codex", None) => format!(
@@ -114,7 +126,7 @@ fn launch(answer: &Value, host: Option<&str>, opener: &impl Opener) -> i32 {
         (_, session) => {
             if let Some(id) = session {
                 match opener.desktop(folder, &["claude", "--desktop", "--resume", id]) {
-                    Ok(()) => return 0,
+                    Ok(()) => return (0, true),
                     Err(e) => eprintln!("{e}. Opening a new Claude session with the brief."),
                 }
             }
@@ -122,10 +134,10 @@ fn launch(answer: &Value, host: Option<&str>, opener: &impl Opener) -> i32 {
         }
     };
     if opener.open(&link) {
-        0
+        (0, resumed)
     } else {
         eprintln!("Could not open the {provider} app. Use the terminal instead.");
-        NO_APP
+        (NO_APP, false)
     }
 }
 
@@ -170,7 +182,7 @@ mod tests {
     }
 
     fn run_with(fake: Fake, answer: &Value) -> (i32, Vec<Vec<String>>) {
-        let code = launch(answer, Some("here"), &fake);
+        let (code, _) = launch(answer, Some("here"), &fake);
         (code, fake.calls.into_inner())
     }
 
@@ -231,8 +243,34 @@ mod tests {
     #[test]
     fn a_folder_on_another_host_is_refused() {
         let fake = Fake::default();
-        assert_eq!(launch(&answer("codex", None), Some("there"), &fake), 1);
-        assert_eq!(launch(&answer("codex", None), None, &fake), 1);
+        assert_eq!(launch(&answer("codex", None), Some("there"), &fake).0, 1);
+        assert_eq!(launch(&answer("codex", None), None, &fake).0, 1);
         assert!(fake.calls.into_inner().is_empty());
+    }
+
+    #[test]
+    fn only_a_resumed_session_is_reported_as_resumed() {
+        let resumed = |fake: Fake, a: &Value| launch(a, Some("here"), &fake);
+        let fails = || Fake {
+            desktop_fails: true,
+            ..Fake::default()
+        };
+        let claude = answer("claude", Some("abc"));
+        assert_eq!(resumed(Fake::default(), &claude), (0, true));
+        assert_eq!(resumed(fails(), &claude), (0, false));
+        assert_eq!(
+            resumed(Fake::default(), &answer("claude", None)),
+            (0, false)
+        );
+        assert_eq!(
+            resumed(Fake::default(), &answer("codex", Some("a"))),
+            (0, true)
+        );
+        let out = report(&claude, NO_APP, false);
+        assert_eq!(out["folder"], claude["folder"]);
+        assert_eq!(
+            (&out["opened"], &out["resumed"]),
+            (&json!(false), &json!(false))
+        );
     }
 }

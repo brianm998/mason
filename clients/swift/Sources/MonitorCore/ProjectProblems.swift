@@ -336,7 +336,8 @@ extension MonitorModel {
         if r.id.hasPrefix("diagchat:") {
             if r.ok, let o = OwnerSessionOpened(json: r.json) {
                 diagnosisChatError = nil
-                openOwnerSession(o.id, seed: o.created ? o.draft : nil)
+                openSession(o.id, from: .diagnosis(String(r.id.dropFirst("diagchat:".count))), kind: o.kind,
+                            seed: o.created ? o.draft : nil)
             } else if !r.ok {
                 diagnosisChatError = r.error
             }

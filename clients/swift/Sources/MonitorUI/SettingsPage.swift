@@ -20,6 +20,7 @@ struct SettingsPage: View {
                 Text(model.settingsNotice ?? " ").font(theme.body()).foregroundStyle(theme.muted)
                     .frame(minHeight: 20, alignment: .topLeading)
                     .accessibilityIdentifier("settings:notice")
+                AgentSessionsSection(model: model)
                 review()
                 if let s = model.settings {
                     proposals(s)
