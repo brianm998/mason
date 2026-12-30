@@ -57,6 +57,24 @@ final class LandingTaskCardsRenderTests: XCTestCase {
             widths.append(rep.pixelsHigh)
         }
         XCTAssertGreaterThan(widths[0], 0)
+        // #4284: a freeze, a hold and "develop red" are one line each, however long their text.
+        func height(_ c: Mason_V1_ProjectLanding, _ w: Double) throws -> Int {
+            try XCTUnwrap(render(ProjectLandingCard(model: model, card: c).padding(8).frame(width: CGFloat(w)))).pixelsHigh
+        }
+        func troubled(_ words: String) -> Mason_V1_ProjectLanding {
+            var c = card
+            c.developRed = "develop red at 0123456789: \(words)"
+            c.freezes = [.with { $0.project = "web"; $0.reason = words; $0.fixNote = words; $0.lifting = words }]
+            c.holds = ["frozen: \(words)", "paused (\(words))"]
+            return c
+        }
+        let long = Array(repeating: "fix #4101, #4102,", count: 40).joined(separator: " ")
+        for w in [LandingCards.minWidth, LandingCards.maxWidth] {
+            let short = try height(troubled("x"), w)
+            XCTAssertGreaterThan(short, try height(card, w), "width \(w): the lines are drawn")
+            XCTAssertEqual(try height(troubled(long), w), short, "width \(w)")
+            XCTAssertEqual(try height(troubled("x\ny\nz"), w), short, "width \(w)")
+        }
         let framed = try XCTUnwrap(render(
             LandingCardFrame(model: model, key: "web") { Text("x").frame(height: 120) }.frame(height: 160)))
         // The grip line is ink at the right edge, where the card has none otherwise.

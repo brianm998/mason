@@ -83,6 +83,8 @@ pub struct Service {
     pub locks: Arc<Locks>,
     /// What the nightly scheduler last read of each base's CI (task 4296).
     pub(crate) night_ci: crate::release_night::commit::Looks,
+    /// Its last look at the runners task work waits for (task 4297).
+    pub(crate) night_busy: crate::release_night::busy::Seen,
     /// The builds the watchdog flags as lost or slow (task 3759).
     pub lost: super::lost::Watch,
     /// By (project, train). In memory only: a restart forgets it, the records do not.

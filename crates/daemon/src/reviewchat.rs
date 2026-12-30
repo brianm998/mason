@@ -128,8 +128,9 @@ pub fn draft(d: &Daemon) -> Value {
     })
 }
 
-/// Open the review chat with the owner's choice and send `prompt` as the first message. An open
-/// review session is returned as it is. `Err` is a status code and a reason.
+/// Open the review chat with the owner's choice and send `prompt` as the first message. With
+/// `"start": false` the message is only stored: no turn starts, for a session handed to the
+/// provider's app. An open review session is returned as it is. `Err` is a status code and a reason.
 pub fn open(
     d: &Arc<Daemon>,
     who: &str,
@@ -190,7 +191,15 @@ pub fn open(
         &format!("session #{id}"),
         "",
     );
-    if let Err(e) = crate::usersession::post(d, id, &prompt, who) {
+    let sent = if b["start"].as_bool() == Some(false) {
+        d.store
+            .add_owner_message_kind(id, "owner", "owner", &prompt, "", now_ms())
+            .map(|_| ())
+            .map_err(|e| e.to_string())
+    } else {
+        crate::usersession::post(d, id, &prompt, who)
+    };
+    if let Err(e) = sent {
         undo(d);
         return Err((409, e));
     }

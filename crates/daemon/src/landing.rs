@@ -8155,6 +8155,7 @@ impl Runner {
             cut_rest: Default::default(),
             group_reds: Default::default(),
             searching: Default::default(),
+            regression_passed: Default::default(),
             forced_why: Default::default(),
             forced_run: Default::default(),
             red_light: Default::default(),
@@ -8232,6 +8233,20 @@ struct Evidence {
     service_error: Mutex<Option<String>>,
 }
 
+/// A green run of the `regression` suite: the round it ran in, the tree it ran on and the tests
+/// that passed.
+struct RegressionPass {
+    round: u64,
+    tree: String,
+    names: BTreeSet<String>,
+}
+
+/// The tree at the head of `wt`.
+fn head_tree(wt: &Path) -> Option<String> {
+    let tree = git::run(wt, &["rev-parse", "HEAD^{tree}"]).ok()?;
+    Some(tree.trim().to_string())
+}
+
 struct Runner {
     d: Arc<Daemon>,
     /// The red evidence of the last verification run by this Runner.
@@ -8288,6 +8303,9 @@ struct Runner {
     group_reds: Mutex<BTreeSet<String>>,
     /// Above zero while a red is being searched: nothing a member passed is left out then.
     searching: std::sync::atomic::AtomicUsize,
+    /// What the `regression` suite last ran green (#4464): the cargo run of the same round on
+    /// the same tree does not run it again.
+    regression_passed: Mutex<Option<RegressionPass>>,
     /// Why the batch tier runs whole for this batch (`whole_every`, #2388), once a run was forced.
     forced_why: Mutex<Option<String>>,
     /// Set by `narrowed_def` when the run being set up is a forced whole one.
@@ -11006,6 +11024,69 @@ impl Runner {
                                     _ => {
                                         ok = false;
                                         break;
+                                    }
+                                }
+                            }
+                        }
+                        // Formatting alone is repaired in place, the author staying in the batch,
+                        // before anyone is parked (#4611). Once: the round ends here either way.
+                        let repair = match (ok, sole, vr.failed.iter().next()) {
+                            (true, Some(id), Some(name))
+                                if vr.failed.len() == 1 && format_only(&text) =>
+                            {
+                                def.testing
+                                    .suite(&format!("{name}-format-fix"))
+                                    .map(|s| (id, s.command.clone()))
+                            }
+                            _ => None,
+                        };
+                        if let Some((id, command)) = repair {
+                            let repaired = self.format_repair(
+                                &def,
+                                &suites,
+                                &batch,
+                                &asm,
+                                &active,
+                                &vr,
+                                &command,
+                                &log_dir,
+                                &format!("b{batch_id}-r{rounds}-format-fix"),
+                                batch_id,
+                            );
+                            if let Some(e) = self.take_service_error() {
+                                break 'outer Err(e);
+                            }
+                            // An owner's stop is no verdict on the repair: nobody is parked for it.
+                            if self.forced()
+                                || self.yielded.load(std::sync::atomic::Ordering::SeqCst)
+                            {
+                                self.yielded
+                                    .store(true, std::sync::atomic::Ordering::SeqCst);
+                                yield_batch!('outer);
+                            }
+                            capped!('outer);
+                            match repaired {
+                                Ok(head) => {
+                                    let n = format!("formatting repaired in place (#{id}'s file)");
+                                    self.say(&format!("batch #{batch_id}: {n}"));
+                                    fix_notes.push(n);
+                                    asm.head = head.clone();
+                                    self.link
+                                        .reverifies
+                                        .store(true, std::sync::atomic::Ordering::SeqCst);
+                                    round_fix = Some(head);
+                                    self.hunt.pause();
+                                    vr.green = true;
+                                    break 'red;
+                                }
+                                Err(why) => {
+                                    self.say(&format!(
+                                        "batch #{batch_id}: formatting not repaired: {why}"
+                                    ));
+                                    if let Err(e) =
+                                        crate::fixagent::restore(&int_wt, &int_branch, &asm.head)
+                                    {
+                                        break 'outer Err(e);
                                     }
                                 }
                             }
@@ -15221,6 +15302,7 @@ impl Runner {
             tasks: &tasks,
             reds: &reds,
             passed: &passed,
+            regression: &self.regression_passed_on(wt),
             overlap,
         };
         let groups = crate::suites::landing_groups(&at, suite, picked, lines, binaries);
@@ -15232,6 +15314,53 @@ impl Runner {
             }
         }
         groups
+    }
+
+    /// Keep what `r`, a run of the `regression` suite alone over `tree`, passed. A red or cut
+    /// run keeps nothing, so every test of the set runs again.
+    fn note_regression(&self, tree: Option<String>, r: &crate::suites::OverRun) {
+        let passed = r.passed.get(crate::suites::REGRESSION_SUITE);
+        let kept = tree
+            .zip(passed)
+            .filter(|_| r.green)
+            .map(|(tree, names)| RegressionPass {
+                round: self.step_round.load(std::sync::atomic::Ordering::SeqCst),
+                tree,
+                names: names.iter().cloned().collect(),
+            });
+        *self
+            .regression_passed
+            .lock()
+            .unwrap_or_else(|e| e.into_inner()) = kept;
+    }
+
+    /// The tests a run over `wt` need not run because the `regression` suite passed them on this
+    /// tree in this round: none in a forced whole run, in a search for the culprit, or when a
+    /// member has `--testing-override full`.
+    fn regression_passed_on(&self, wt: &Path) -> BTreeSet<String> {
+        use std::sync::atomic::Ordering::SeqCst;
+        if self.searching.load(SeqCst) > 0
+            || self.forced_run.load(SeqCst)
+            || self.everything_asked()
+        {
+            return BTreeSet::new();
+        }
+        let round = self.step_round.load(SeqCst);
+        self.regression_passed
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .as_ref()
+            .filter(|p| p.round == round && head_tree(wt).as_ref() == Some(&p.tree))
+            .map(|p| p.names.clone())
+            .unwrap_or_default()
+    }
+
+    /// Whether the owner asked a member for everything (`--testing-override full`).
+    fn everything_asked(&self) -> bool {
+        self.member_tasks.iter().any(|t| {
+            let t = crate::suites::testing_of(&self.d, t.0);
+            t.exact && t.level == mason_core::testing_level::TestingLevel::Full
+        })
     }
 
     /// The file that says the overlap rule left tests out of this batch (#4446). On disk: a
@@ -15304,11 +15433,7 @@ impl Runner {
         not_run: &mut Vec<String>,
     ) -> Option<mason_definition::Definition> {
         let tier = self.cfg.batch_suites()?;
-        let everything = self.member_tasks.iter().any(|t| {
-            let t = crate::suites::testing_of(&self.d, t.0);
-            t.exact && t.level == mason_core::testing_level::TestingLevel::Full
-        });
-        if everything || self.forced_reason_over(base).is_some() {
+        if self.everything_asked() || self.forced_reason_over(base).is_some() {
             return None;
         }
         let mut out = def.clone();
@@ -16568,6 +16693,7 @@ impl Runner {
             return self.run_local(def, &suites, wt, base, log_dir, prefix);
         }
         suites.retain(|s| s != name);
+        let tree = head_tree(wt);
         let first = {
             let _kept = KeptGuard::new(&self.kept, crate::remote::Kept::UntilBypass);
             self.run_local(
@@ -16582,6 +16708,7 @@ impl Runner {
         if self.forced() {
             return first;
         }
+        self.note_regression(tree, &first);
         let mut r = self.run_local(def, &suites, wt, base, log_dir, prefix);
         r.green &= first.green;
         r.failed.extend(first.failed);
@@ -21216,21 +21343,22 @@ impl Runner {
         (result.green, format!("{out}\n{log}"))
     }
 
+    /// The gate every repair of a red batch passes, mechanical or by a session: [`fixagent::gate`]
+    /// with the trust reviewer for what is protected, then the append-only files. `Ok` is the
+    /// repair's commit.
+    ///
+    /// [`fixagent::gate`]: crate::fixagent::gate
     #[allow(clippy::too_many_arguments)]
-    fn fix_round(
+    fn repair_gate(
         &self,
-        def: &mason_definition::Definition,
-        batch: &Batch,
+        wt: &Path,
+        branch: &str,
         asm: &Assembled,
         active: &[BatchTask],
-        suites: &[String],
         red: &crate::suites::OverRun,
-        log_dir: &Path,
-        prefix: &str,
         batch_id: u64,
     ) -> Result<String, crate::fixagent::Failure> {
-        use crate::fixagent::{gate, mechanical, remaining, restore, session, Failure};
-        let wt = batch.int_wt;
+        use crate::fixagent::{gate, Failure};
         let member_heads: Vec<&str> = active.iter().map(|task| task.head.as_str()).collect();
         // A repair that touches a protected file, or has a weakening finding, is the trust
         // reviewer's to judge (#2940): approved, it goes on to verification like any repair;
@@ -21297,25 +21425,110 @@ impl Runner {
                 )),
             }
         };
-        let gated = || -> Result<String, Failure> {
-            let head = gate(
-                self.project(),
+        let head = gate(
+            self.project(),
+            wt,
+            branch,
+            &asm.base_tip,
+            &member_heads,
+            &asm.head,
+            self.cfg.fix_max_lines,
+            &review,
+        )?;
+        if let Some((path, why)) =
+            append_only_violation(wt, &self.cfg.append_only, &asm.base_tip, &head)
+                .map_err(|e| Failure::Refused(e.to_string()))?
+        {
+            return Err(Failure::Refused(format!("append-only path {path}: {why}")));
+        }
+        Ok(head)
+    }
+
+    /// Repair a formatting-only lint red on the assembled union with the definition's
+    /// `<suite>-format-fix` `command` (#4611): gate the commit as any repair, then verify the
+    /// round again with every member. `Ok` is the verified commit, `Err` why the repair is not
+    /// used; the worktree is then the caller's to put back.
+    #[allow(clippy::too_many_arguments)]
+    fn format_repair(
+        &self,
+        def: &mason_definition::Definition,
+        suites: &[String],
+        batch: &Batch,
+        asm: &Assembled,
+        active: &[BatchTask],
+        red: &crate::suites::OverRun,
+        command: &str,
+        log_dir: &Path,
+        prefix: &str,
+        batch_id: u64,
+    ) -> Result<String, String> {
+        use crate::fixagent::{mechanical, restore, Failure};
+        let wt = batch.int_wt;
+        let why = |f: Failure| match f {
+            Failure::Refused(e) | Failure::Unrepaired(e) | Failure::Stopped(e) => e,
+            Failure::NoFix(_) => "the repair changed nothing".to_string(),
+            Failure::TimedOut => "the repair ran out of time".to_string(),
+        };
+        let at = git::rev_parse(wt, "HEAD").map_err(|e| e.to_string())?;
+        let clean = git::run(wt, &["status", "--porcelain"]).map_err(|e| e.to_string())?;
+        if at != asm.head || !clean.is_empty() {
+            return Err("the worktree changed during the red checks".into());
+        }
+        restore(wt, batch.int_branch, &asm.head)?;
+        let gated = || {
+            self.repair_gate(wt, batch.int_branch, asm, active, red, batch_id)
+                .map_err(why)
+        };
+        let stop = || {
+            self.link.abandoned().or_else(|| {
+                (self.forced() || self.land_now()).then(|| "stopped by the owner".to_string())
+            })
+        };
+        self.with_red_evidence(|| {
+            let edited = mechanical(
                 wt,
-                batch.int_branch,
-                &asm.base_tip,
-                &member_heads,
-                &asm.head,
-                self.cfg.fix_max_lines,
-                &review,
-            )?;
-            if let Some((path, why)) =
-                append_only_violation(wt, &self.cfg.append_only, &asm.base_tip, &head)
-                    .map_err(|e| Failure::Refused(e.to_string()))?
-            {
-                return Err(Failure::Refused(format!("append-only path {path}: {why}")));
+                &[command],
+                Instant::now(),
+                self.cfg.fix_timeout,
+                Some(&stop),
+            )
+            .map_err(why)?;
+            if !edited {
+                return Err("the repair changed nothing".to_string());
+            }
+            let head = gated()?;
+            let result = self.verify(def, suites, wt, &asm.base_tip, log_dir, prefix);
+            if !result.green {
+                return Err(still_red_detail(
+                    &result.failed,
+                    &result.failing,
+                    &result.notes,
+                ));
+            }
+            if gated()? != head {
+                return Err("verification changed the fix commit".to_string());
             }
             Ok(head)
-        };
+        })
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn fix_round(
+        &self,
+        def: &mason_definition::Definition,
+        batch: &Batch,
+        asm: &Assembled,
+        active: &[BatchTask],
+        suites: &[String],
+        red: &crate::suites::OverRun,
+        log_dir: &Path,
+        prefix: &str,
+        batch_id: u64,
+    ) -> Result<String, crate::fixagent::Failure> {
+        use crate::fixagent::{mechanical, remaining, restore, session, Failure};
+        let wt = batch.int_wt;
+        let member_heads: Vec<&str> = active.iter().map(|task| task.head.as_str()).collect();
+        let gated = || self.repair_gate(wt, batch.int_branch, asm, active, red, batch_id);
         let check = || {
             gated().inspect_err(|f| {
                 if matches!(f, Failure::Refused(_)) {
@@ -23749,6 +23962,7 @@ impl Runner {
             tasks,
             reds,
             passed: &Default::default(),
+            regression: &Default::default(),
             overlap: None,
         };
         let mut out = def.clone();
@@ -26667,6 +26881,21 @@ fn short_type(s: &str) -> String {
     s.rsplit("::").next().unwrap_or(s).trim().to_string()
 }
 
+/// Is a red lint nothing but formatting (#4611)? The `fmt` step is the last the log announces
+/// (`lint step K of N: fmt`), rustfmt reports at least one `Diff in` hunk, and no error of any
+/// other kind stands beside it.
+fn format_only(text: &str) -> bool {
+    let out = strip_ansi(text);
+    let step = out
+        .lines()
+        .filter_map(|l| l.strip_prefix("lint step "))
+        .next_back()
+        .and_then(|s| s.split_once(": "));
+    step.is_some_and(|(_, name)| name.trim() == "fmt")
+        && out.lines().any(|l| l.starts_with("Diff in "))
+        && !out.lines().any(|l| l.starts_with("error"))
+}
+
 /// Every rustc error of `output` that has a `-->` place.
 fn compile_errors(output: &str) -> Vec<CompileError> {
     let out = strip_ansi(output);
@@ -27330,6 +27559,29 @@ mod tests {
         assert!(runner.service_error.lock().unwrap().is_none());
         assert!(runner.lint_text.lock().unwrap().is_empty());
         assert_eq!(*runner.lint_where.lock().unwrap(), " (at a.rs:1)");
+    }
+
+    #[test]
+    fn format_only_is_a_fmt_step_red_with_diff_hunks_and_nothing_else() {
+        let fmt = "lint step 4 of 7: portability\nlint step 5 of 7: fmt\n\
+                   Diff in /w/crates/a/src/lib.rs:3:\n-let a=1;\n+let a = 1;\n";
+        assert!(super::format_only(fmt));
+        // A clippy error: a later step, though fmt was announced.
+        assert!(!super::format_only(
+            "lint step 5 of 7: fmt\nlint step 6 of 7: clippy\nerror: unused variable: `x`\n"
+        ));
+        // A guard line: an earlier step stopped the chain.
+        assert!(!super::format_only(
+            "lint step 3 of 7: exit-guards\n  note.md has no line starting 'Summary: '\n"
+        ));
+        // A compile error rustfmt could not read past, beside a hunk.
+        assert!(!super::format_only(&format!(
+            "{fmt}error: expected `;`, found `}}`\n --> crates/a/src/lib.rs:9:1\n"
+        )));
+        // The fmt step red with no hunk at all.
+        assert!(!super::format_only(
+            "lint step 5 of 7: fmt\ncheck-fmt: no edition in Cargo.toml\n"
+        ));
     }
 
     #[test]

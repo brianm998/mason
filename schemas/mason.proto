@@ -962,6 +962,10 @@ message OwnerSessionInfo {
   bool working = 5;
   // "task" now; a session with no task has another kind.
   string kind = 6;
+  // The app the session is open in ("Claude" or "Codex") while it is handed off, else "".
+  string handoff_app = 7;
+  // When it was handed off (0: it is not).
+  uint64 handoff_ms = 8;
 }
 
 message BlockerLink {
@@ -1088,6 +1092,10 @@ message ActiveSession {
   bool working = 5;
   // The agent has said its piece and waits for the owner.
   bool waiting = 6;
+  // The app the session is open in ("Claude" or "Codex") while it is handed off, else "".
+  string handoff_app = 7;
+  // When it was handed off (0: it is not).
+  uint64 handoff_ms = 8;
 }
 
 // What the daemon found the last time it looked at its update channel.
@@ -2412,6 +2420,9 @@ message ProjectLanding {
   // #4280: why the landing settings do not load; empty when they do. `mode` carries the same
   // text for older clients.
   string mode_error = 19;
+  // "2 fixed tests being confirmed on develop (#7 17/20, #9 1/20)" (#4728): quarantined tests on
+  // probation, which `develop_red` leaves out. Empty when there are none.
+  string develop_confirming = 20;
 }
 
 // A project's testing pause as the landing card shows it (#2814).

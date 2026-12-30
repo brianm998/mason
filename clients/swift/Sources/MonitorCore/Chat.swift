@@ -681,13 +681,13 @@ public enum ChatControls {
     public static func escapeStops(_ s: OwnerSessionTranscript) -> Bool { canStop(s) }
 
     /// The owner can write (a message sent now is queued while a turn is in flight).
-    public static func canWrite(_ s: OwnerSessionTranscript) -> Bool { !s.ended && s.id != 0 }
+    public static func canWrite(_ s: OwnerSessionTranscript) -> Bool { !s.ended && s.id != 0 && s.handoffApp.isEmpty }
 
     /// End session is for an open session, working or not.
     public static func canEnd(_ s: OwnerSessionTranscript) -> Bool { !s.ended && s.id != 0 }
 
     /// Account, model, effort and access change between turns only.
-    public static func canChangeSettings(_ s: OwnerSessionTranscript) -> Bool { !s.ended && !s.working && s.id != 0 }
+    public static func canChangeSettings(_ s: OwnerSessionTranscript) -> Bool { !s.ended && !s.working && s.id != 0 && s.handoffApp.isEmpty }
 
     /// The agent's partial text is drawn as its bubble while there is some.
     public static func showsPartial(_ s: OwnerSessionTranscript) -> Bool { s.working && !s.partial.isEmpty }

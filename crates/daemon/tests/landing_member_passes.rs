@@ -90,6 +90,38 @@ fn world(members: usize, extra_toml: &str, ladder: &str, turns: Value) -> World 
 
 /// [`world`] with `top`, top-level keys of `landing.toml`.
 fn world_with(top: &str, members: usize, extra_toml: &str, ladder: &str, turns: Value) -> World {
+    world_full(top, members, extra_toml, ladder, turns, None)
+}
+
+/// The `regression` suite's stand-in: it says it ran and prints `reg.out`; red on a `FAILED` or
+/// a `cut` line in it. With `fold` it commits to the tree under test first.
+const REG: &str = r##"#!/bin/sh
+echo reg >> "$1"
+if [ "$2" = fold ] && [ ! -e assets/folded.txt ]; then
+  echo x > assets/folded.txt
+  git add assets/folded.txt
+  git -c user.name=f -c user.email=f@fixture commit -qm folded || exit 2
+  echo folded >> "$1"
+fi
+cat reg.out
+! grep -q -e FAILED -e '^cut$' reg.out
+"##;
+
+/// The `regression` suite of a world: what it prints, and whether it folds.
+struct Reg {
+    out: &'static str,
+    fold: bool,
+}
+
+/// [`world_with`], with a `regression` suite when `reg` is given.
+fn world_full(
+    top: &str,
+    members: usize,
+    extra_toml: &str,
+    ladder: &str,
+    turns: Value,
+    reg: Option<&Reg>,
+) -> World {
     map();
     let dir = tempfile::tempdir().unwrap();
     let log = dir.path().join("ran");
@@ -127,6 +159,16 @@ timeout = "5s"
 "#,
         log = log.display()
     );
+    let definition = match reg {
+        Some(r) => format!(
+            "{definition}\n[suite.regression]\ncommand = \"sh reg.sh {} {}\"\nparser = \"regex\"\n\
+             pass_regex = '^test (.+) \\.\\.\\. ok$'\nfail_regex = '^test (.+) \\.\\.\\. FAILED$'\n\
+             min_tests = 1\nlevel = \"landing\"\nkeep_on_skip = true\n",
+            log.display(),
+            if r.fold { "fold" } else { "" }
+        ),
+        None => definition,
+    };
     let landing = format!(
         "window = \"5s\"\nmax_size = {members}\n{top}[[tier]]\nname = \"batch\"\nsuites = [\"cargo\"]\n\
          narrow = true\n{ladder}"
@@ -161,6 +203,19 @@ timeout = "5s"
         ],
         "project setup",
     );
+    if let Some(r) = reg {
+        scratch.push_files(
+            &[
+                ("reg.sh", REG),
+                ("reg.out", r.out),
+                (
+                    ".mason/regression-tests.txt",
+                    "-p a --lib -- a_one a_two # why\n",
+                ),
+            ],
+            "the regression set",
+        );
+    }
     lw::retry_git(&scratch.repo, &["fetch", "-q", "origin"]);
     let d = scratch.start_with(|c| {
         c.env_retry = std::time::Duration::from_millis(200);
@@ -783,4 +838,150 @@ fn a_batch_that_used_the_overlap_rule_gets_the_batch_tier_after_it_lands() {
     );
     let n = notes(&t.w);
     assert!(n.contains("tests left out by the overlap rule"), "{n}");
+}
+
+const BOTH_OK: &str = "test a_one ... ok\ntest a_two ... ok\n";
+
+/// One task that edits `a` in a world with the `regression` suite, its testing step having passed
+/// the two tests of the set; `seed` runs once it exists.
+fn with_regression(reg: Reg, ladder: &str, seed: impl FnOnce(&W, TaskId)) -> (World, TaskId) {
+    let t = world_full("", 1, "", ladder, json!([]), Some(&reg));
+    let a = changed(A, "fa");
+    let task =
+        t.w.task_with("one", &[("crates/a/src/lib.rs", &a)], |w, id| {
+            passed(w, id, "tree", &["a_one", "a_two"]);
+            seed(w, id);
+        });
+    (t, task)
+}
+
+/// The first run of the cargo suite.
+fn first_cargo(t: &World) -> String {
+    let ran = ran(&t.log);
+    let found = ran.iter().find(|l| l.starts_with("one "));
+    found
+        .unwrap_or_else(|| panic!("{ran:?}\n{}", notes(&t.w)))
+        .clone()
+}
+
+fn regression_runs(t: &World) -> usize {
+    ran(&t.log).iter().filter(|l| *l == "reg").count()
+}
+
+#[test]
+fn a_regression_test_the_regression_suite_passed_is_not_run_again_in_the_same_round() {
+    let reg = Reg {
+        out: BOTH_OK,
+        fold: false,
+    };
+    let (t, task) = with_regression(reg, "", |_, _| {});
+    land(&t, task);
+    let n = notes(&t.w);
+    assert_eq!(skipped(&first_cargo(&t)), ["a_one", "a_two"], "{n}");
+    assert_eq!(regression_runs(&t), 1, "{:?}", ran(&t.log));
+    assert!(
+        n.contains(
+            "2 regression test(s) not run again: the regression suite passed them on this tree"
+        ),
+        "{n}"
+    );
+    assert!(!n.contains("a member already passed"), "{n}");
+}
+
+#[test]
+fn a_regression_test_by_a_name_two_tests_hold_runs_in_the_cargo_suite() {
+    let reg = Reg {
+        out: BOTH_OK,
+        fold: false,
+    };
+    let (t, task) = with_regression(reg, "", |w, _| {
+        w.s.push_files(
+            &[("crates/b/tests/twin.rs", "#[test]\nfn a_one() {}\n")],
+            "a second a_one",
+        );
+    });
+    land(&t, task);
+    assert_eq!(skipped(&first_cargo(&t)), ["a_two"], "{}", notes(&t.w));
+}
+
+#[test]
+fn a_regression_test_that_failed_or_was_cut_still_runs_in_the_cargo_suite() {
+    // Not in what the suite ran, though the set names it and the member passed it.
+    let reg = Reg {
+        out: "test a_one ... ok\n",
+        fold: false,
+    };
+    let (t, task) = with_regression(reg, "", |_, _| {});
+    land(&t, task);
+    assert_eq!(skipped(&first_cargo(&t)), ["a_one"], "{}", notes(&t.w));
+    // A red run, by a failed test or stopped before its end, vouches for nothing.
+    for out in [
+        "test a_one ... ok\ntest a_two ... FAILED\n",
+        "test a_one ... ok\ncut\n",
+    ] {
+        let (t, _) = with_regression(Reg { out, fold: false }, "", |_, _| {});
+        wait_for_reporting(
+            "the cargo suite to run",
+            240,
+            || ran(&t.log).iter().any(|l| l.starts_with("one ")),
+            || format!("{}\n{:?}", notes(&t.w), ran(&t.log)),
+        );
+        assert!(
+            skipped(&first_cargo(&t)).is_empty(),
+            "{out:?}: {:?}",
+            ran(&t.log)
+        );
+    }
+}
+
+#[test]
+fn a_fold_between_the_two_runs_runs_the_regression_tests_again() {
+    let reg = Reg {
+        out: BOTH_OK,
+        fold: true,
+    };
+    let (t, task) = with_regression(reg, "", |_, _| {});
+    // The first cargo run is what is under test; how the batch ends is not.
+    wait_for_reporting(
+        "the cargo suite to run",
+        90,
+        || ran(&t.log).iter().any(|l| l.starts_with("one ")) || t.w.sent_back(task).is_some(),
+        || format!("{}\n{:?}", notes(&t.w), ran(&t.log)),
+    );
+    assert_eq!(regression_runs(&t), 1, "{:?}", ran(&t.log));
+    assert!(
+        ran(&t.log).iter().any(|l| l == "folded"),
+        "{:?}",
+        ran(&t.log)
+    );
+    assert!(
+        skipped(&first_cargo(&t)).is_empty(),
+        "{:?}\n{}",
+        ran(&t.log),
+        notes(&t.w)
+    );
+}
+
+#[test]
+fn a_regression_test_runs_again_when_the_owner_asked_for_everything_or_the_run_is_forced() {
+    use mason_core::testing_level::{KEY_LEVEL, KEY_OVERRIDE};
+    let reg = || Reg {
+        out: BOTH_OK,
+        fold: false,
+    };
+    let (t, task) = with_regression(reg(), "", |w, id| {
+        for (key, value) in [(KEY_LEVEL, "full"), (KEY_OVERRIDE, "true")] {
+            w.d.store
+                .set_task_override(id.0, key, value, "brian", 0)
+                .unwrap();
+        }
+    });
+    land(&t, task);
+    assert!(skipped(&first_cargo(&t)).is_empty(), "{}", notes(&t.w));
+    let every = "whole_every = { landings = 1, max_age = \"24h\" }\n";
+    let (t, task) = with_regression(reg(), every, |_, _| {});
+    land(&t, task);
+    let n = notes(&t.w);
+    assert!(n.contains("forced whole run"), "{n}");
+    assert!(skipped(&first_cargo(&t)).is_empty(), "{n}");
 }

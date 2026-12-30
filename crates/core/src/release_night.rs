@@ -17,6 +17,8 @@ const DAY_MS: u64 = 24 * 60 * MIN_MS;
 pub const DEFAULT_BUILD_MS: u64 = 60 * MIN_MS;
 /// The score one day without a ready build is worth, in tickets.
 pub const SCORE_PER_DAY: u64 = 10;
+/// After this many nights skipped for a busy pipeline, the next does not wait for it.
+pub const BUSY_NIGHTS_MAX: u32 = 2;
 /// The platform whose free runners decide whether a second release may start.
 pub const MACOS: &str = "macos";
 /// In [`Room::free`] and [`Room::limits`]: the account's whole runner pool, which every job
@@ -118,8 +120,10 @@ pub struct Candidate {
     pub hold: Option<String>,
     /// It is not tried again before this time.
     pub not_before_ms: Option<u64>,
-    /// Nights already skipped because the pipeline was busy. No rule here reads it yet.
+    /// Nights already skipped because the pipeline was busy, since its last build.
     pub busy_nights: u32,
+    /// Why the pipeline is too busy for this train now; `None` when it is not.
+    pub busy: Option<String>,
     /// It failed repeatedly: it goes after every other train that has no request.
     pub go_last: bool,
 }
@@ -144,8 +148,6 @@ pub struct Room {
     pub limits: Runners,
     /// Why the free runners are unknown, to be said; `free` is then empty.
     pub unknown: Option<String>,
-    /// Why the pipeline is busy; `None` when it is not.
-    pub busy: Option<String>,
 }
 
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
@@ -184,6 +186,8 @@ pub struct Entry {
     pub action: Action,
     /// One plain sentence.
     pub why: String,
+    /// It is skipped because the pipeline was still busy at its last safe start.
+    pub busy_skip: bool,
 }
 
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
@@ -348,6 +352,11 @@ pub fn plan(input: &Input) -> Plan {
         let first = matches!(c.request, Request::First(_));
         let wait = |until_ms, why: String| (Action::Wait { until_ms }, why);
         let at = |ms| clock(ms, input.tz_min);
+        let busy = c
+            .busy
+            .as_deref()
+            .filter(|_| !first && c.busy_nights < BUSY_NIGHTS_MAX);
+        let mut busy_skip = false;
         let (action, why) = if let Some(answer) = settled(c, &night, input) {
             answer
         } else if let Some(alone) = safe_start(c, &night) {
@@ -364,6 +373,15 @@ pub fn plan(input: &Input) -> Plan {
                     Some(night.start_ms),
                     format!("The night's window opens at {}.", at(night.start_ms)),
                 )
+            } else if let Some(busy) = busy.filter(|_| input.now >= alone) {
+                busy_skip = true;
+                (
+                    Action::Skip,
+                    format!(
+                        "It is carried to the next night: the pipeline was still busy at the \
+                         last safe start ({busy})."
+                    ),
+                )
             } else if let Some(s) = short.as_deref().filter(|_| input.now > alone) {
                 carried(s)
             } else if input.now > alone {
@@ -378,8 +396,6 @@ pub fn plan(input: &Input) -> Plan {
                 )
             } else if let Some(t) = not_before {
                 wait(Some(t), format!("It is not tried again before {}.", at(t)))
-            } else if let Some(busy) = input.room.busy.as_ref().filter(|_| !first) {
-                wait(None, format!("The pipeline is busy: {busy}."))
             } else if let Some(slot) =
                 slot.filter(|s| !first && expects_ticket(c, &night) && input.now < *s)
             {
@@ -402,6 +418,9 @@ pub fn plan(input: &Input) -> Plan {
                         ),
                     },
                 )
+            } else if let Some(busy) = busy {
+                // After the wait for a ticket: once that ends, this is judged as it is then.
+                wait(None, format!("waits: {busy}"))
             } else if owners {
                 wait(None, "A release of the owner's is running.".into())
             } else if let Some(s) = short.as_deref() {
@@ -447,6 +466,7 @@ pub fn plan(input: &Input) -> Plan {
             train: c.train.clone(),
             action,
             why,
+            busy_skip,
         });
     }
     Plan { night, entries }
@@ -659,17 +679,14 @@ mod tests {
 
         // A busy pipeline holds automatic trains, not the owner's first.
         i.room.running.clear();
-        i.room.busy = Some("12 tickets are landing".into());
+        i.candidates[0].busy = Some("batch #12 is being tested".into());
         assert_eq!(actions(&i), [Action::Start]);
         i.candidates[0].request = Request::None;
         assert_eq!(actions(&i), [HELD]);
-        assert_eq!(
-            plan(&i).entries[0].why,
-            "The pipeline is busy: 12 tickets are landing."
-        );
+        assert_eq!(plan(&i).entries[0].why, "waits: batch #12 is being tested");
 
         // A skip request and a hold are listed and do not start.
-        i.room.busy = None;
+        i.candidates[0].busy = None;
         i.candidates[0].request = Request::Skip;
         assert_eq!(actions(&i), [Action::Skip]);
         i.candidates[0].request = Request::First(0);

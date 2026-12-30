@@ -2965,6 +2965,12 @@ public nonisolated struct Mason_V1_OwnerSessionInfo: Sendable {
   /// "task" now; a session with no task has another kind.
   public var kind: String = String()
 
+  /// The app the session is open in ("Claude" or "Codex") while it is handed off, else "".
+  public var handoffApp: String = String()
+
+  /// When it was handed off (0: it is not).
+  public var handoffMs: UInt64 = 0
+
   public var unknownFields = SwiftProtobuf.UnknownStorage()
 
   public init() {}
@@ -3240,6 +3246,12 @@ public nonisolated struct Mason_V1_ActiveSession: Sendable {
 
   /// The agent has said its piece and waits for the owner.
   public var waiting: Bool = false
+
+  /// The app the session is open in ("Claude" or "Codex") while it is handed off, else "".
+  public var handoffApp: String = String()
+
+  /// When it was handed off (0: it is not).
+  public var handoffMs: UInt64 = 0
 
   public var unknownFields = SwiftProtobuf.UnknownStorage()
 
@@ -6394,6 +6406,13 @@ public nonisolated struct Mason_V1_ProjectLanding: @unchecked Sendable {
   public var modeError: String {
     get {_storage._modeError}
     set {_uniqueStorage()._modeError = newValue}
+  }
+
+  /// "2 fixed tests being confirmed on develop (#7 17/20, #9 1/20)" (#4728): quarantined tests on
+  /// probation, which `develop_red` leaves out. Empty when there are none.
+  public var developConfirming: String {
+    get {_storage._developConfirming}
+    set {_uniqueStorage()._developConfirming = newValue}
   }
 
   public var unknownFields = SwiftProtobuf.UnknownStorage()
@@ -14304,7 +14323,7 @@ nonisolated extension Mason_V1_QueueHold: SwiftProtobuf.Message, SwiftProtobuf._
 
 nonisolated extension Mason_V1_OwnerSessionInfo: SwiftProtobuf.Message, SwiftProtobuf._MessageImplementationBase, SwiftProtobuf._ProtoNameProviding {
   public static let protoMessageName: String = _protobuf_package + ".OwnerSessionInfo"
-  public static let _protobuf_nameMap = SwiftProtobuf._NameMap(bytecode: "\0\u{1}id\0\u{3}opened_ms\0\u{3}last_activity_ms\0\u{1}turns\0\u{1}working\0\u{1}kind\0")
+  public static let _protobuf_nameMap = SwiftProtobuf._NameMap(bytecode: "\0\u{1}id\0\u{3}opened_ms\0\u{3}last_activity_ms\0\u{1}turns\0\u{1}working\0\u{1}kind\0\u{3}handoff_app\0\u{3}handoff_ms\0")
 
   public mutating func decodeMessage<D: SwiftProtobuf.Decoder>(decoder: inout D) throws {
     while let fieldNumber = try decoder.nextFieldNumber() {
@@ -14318,6 +14337,8 @@ nonisolated extension Mason_V1_OwnerSessionInfo: SwiftProtobuf.Message, SwiftPro
       case 4: try { try decoder.decodeSingularUInt32Field(value: &self.turns) }()
       case 5: try { try decoder.decodeSingularBoolField(value: &self.working) }()
       case 6: try { try decoder.decodeSingularStringField(value: &self.kind) }()
+      case 7: try { try decoder.decodeSingularStringField(value: &self.handoffApp) }()
+      case 8: try { try decoder.decodeSingularUInt64Field(value: &self.handoffMs) }()
       default: break
       }
     }
@@ -14342,6 +14363,12 @@ nonisolated extension Mason_V1_OwnerSessionInfo: SwiftProtobuf.Message, SwiftPro
     if !self.kind.isEmpty {
       try visitor.visitSingularStringField(value: self.kind, fieldNumber: 6)
     }
+    if !self.handoffApp.isEmpty {
+      try visitor.visitSingularStringField(value: self.handoffApp, fieldNumber: 7)
+    }
+    if self.handoffMs != 0 {
+      try visitor.visitSingularUInt64Field(value: self.handoffMs, fieldNumber: 8)
+    }
     try unknownFields.traverse(visitor: &visitor)
   }
 
@@ -14352,6 +14379,8 @@ nonisolated extension Mason_V1_OwnerSessionInfo: SwiftProtobuf.Message, SwiftPro
     if lhs.turns != rhs.turns {return false}
     if lhs.working != rhs.working {return false}
     if lhs.kind != rhs.kind {return false}
+    if lhs.handoffApp != rhs.handoffApp {return false}
+    if lhs.handoffMs != rhs.handoffMs {return false}
     if lhs.unknownFields != rhs.unknownFields {return false}
     return true
   }
@@ -14807,7 +14836,7 @@ nonisolated extension Mason_V1_HeaderView: SwiftProtobuf.Message, SwiftProtobuf.
 
 nonisolated extension Mason_V1_ActiveSession: SwiftProtobuf.Message, SwiftProtobuf._MessageImplementationBase, SwiftProtobuf._ProtoNameProviding {
   public static let protoMessageName: String = _protobuf_package + ".ActiveSession"
-  public static let _protobuf_nameMap = SwiftProtobuf._NameMap(bytecode: "\0\u{1}id\0\u{1}task\0\u{1}kind\0\u{1}label\0\u{1}working\0\u{1}waiting\0")
+  public static let _protobuf_nameMap = SwiftProtobuf._NameMap(bytecode: "\0\u{1}id\0\u{1}task\0\u{1}kind\0\u{1}label\0\u{1}working\0\u{1}waiting\0\u{3}handoff_app\0\u{3}handoff_ms\0")
 
   public mutating func decodeMessage<D: SwiftProtobuf.Decoder>(decoder: inout D) throws {
     while let fieldNumber = try decoder.nextFieldNumber() {
@@ -14821,6 +14850,8 @@ nonisolated extension Mason_V1_ActiveSession: SwiftProtobuf.Message, SwiftProtob
       case 4: try { try decoder.decodeSingularStringField(value: &self.label) }()
       case 5: try { try decoder.decodeSingularBoolField(value: &self.working) }()
       case 6: try { try decoder.decodeSingularBoolField(value: &self.waiting) }()
+      case 7: try { try decoder.decodeSingularStringField(value: &self.handoffApp) }()
+      case 8: try { try decoder.decodeSingularUInt64Field(value: &self.handoffMs) }()
       default: break
       }
     }
@@ -14845,6 +14876,12 @@ nonisolated extension Mason_V1_ActiveSession: SwiftProtobuf.Message, SwiftProtob
     if self.waiting != false {
       try visitor.visitSingularBoolField(value: self.waiting, fieldNumber: 6)
     }
+    if !self.handoffApp.isEmpty {
+      try visitor.visitSingularStringField(value: self.handoffApp, fieldNumber: 7)
+    }
+    if self.handoffMs != 0 {
+      try visitor.visitSingularUInt64Field(value: self.handoffMs, fieldNumber: 8)
+    }
     try unknownFields.traverse(visitor: &visitor)
   }
 
@@ -14855,6 +14892,8 @@ nonisolated extension Mason_V1_ActiveSession: SwiftProtobuf.Message, SwiftProtob
     if lhs.label != rhs.label {return false}
     if lhs.working != rhs.working {return false}
     if lhs.waiting != rhs.waiting {return false}
+    if lhs.handoffApp != rhs.handoffApp {return false}
+    if lhs.handoffMs != rhs.handoffMs {return false}
     if lhs.unknownFields != rhs.unknownFields {return false}
     return true
   }
@@ -20300,7 +20339,7 @@ nonisolated extension Mason_V1_LandingView: SwiftProtobuf.Message, SwiftProtobuf
 
 nonisolated extension Mason_V1_ProjectLanding: SwiftProtobuf.Message, SwiftProtobuf._MessageImplementationBase, SwiftProtobuf._ProtoNameProviding {
   public static let protoMessageName: String = _protobuf_package + ".ProjectLanding"
-  public static let _protobuf_nameMap = SwiftProtobuf._NameMap(bytecode: "\0\u{1}project\0\u{1}mode\0\u{1}tracker\0\u{1}batches\0\u{1}items\0\u{1}freezes\0\u{1}debts\0\u{1}planned\0\u{3}queue_idle_ms\0\u{3}max_size\0\u{3}window_s\0\u{1}parallel\0\u{1}holds\0\u{3}drain_hold\0\u{3}testing_pause\0\u{3}offer_testing_pause\0\u{3}offer_reason\0\u{3}develop_red\0\u{3}mode_error\0")
+  public static let _protobuf_nameMap = SwiftProtobuf._NameMap(bytecode: "\0\u{1}project\0\u{1}mode\0\u{1}tracker\0\u{1}batches\0\u{1}items\0\u{1}freezes\0\u{1}debts\0\u{1}planned\0\u{3}queue_idle_ms\0\u{3}max_size\0\u{3}window_s\0\u{1}parallel\0\u{1}holds\0\u{3}drain_hold\0\u{3}testing_pause\0\u{3}offer_testing_pause\0\u{3}offer_reason\0\u{3}develop_red\0\u{3}mode_error\0\u{3}develop_confirming\0")
 
   fileprivate class _StorageClass {
     var _project: String = String()
@@ -20322,6 +20361,7 @@ nonisolated extension Mason_V1_ProjectLanding: SwiftProtobuf.Message, SwiftProto
     var _offerReason: String = String()
     var _developRed: String = String()
     var _modeError: String = String()
+    var _developConfirming: String = String()
 
       // This property is used as the initial default value for new instances of the type.
       // The type itself is protecting the reference to its storage via CoW semantics.
@@ -20351,6 +20391,7 @@ nonisolated extension Mason_V1_ProjectLanding: SwiftProtobuf.Message, SwiftProto
       _offerReason = source._offerReason
       _developRed = source._developRed
       _modeError = source._modeError
+      _developConfirming = source._developConfirming
     }
   }
 
@@ -20388,6 +20429,7 @@ nonisolated extension Mason_V1_ProjectLanding: SwiftProtobuf.Message, SwiftProto
         case 17: try { try decoder.decodeSingularStringField(value: &_storage._offerReason) }()
         case 18: try { try decoder.decodeSingularStringField(value: &_storage._developRed) }()
         case 19: try { try decoder.decodeSingularStringField(value: &_storage._modeError) }()
+        case 20: try { try decoder.decodeSingularStringField(value: &_storage._developConfirming) }()
         default: break
         }
       }
@@ -20457,6 +20499,9 @@ nonisolated extension Mason_V1_ProjectLanding: SwiftProtobuf.Message, SwiftProto
       if !_storage._modeError.isEmpty {
         try visitor.visitSingularStringField(value: _storage._modeError, fieldNumber: 19)
       }
+      if !_storage._developConfirming.isEmpty {
+        try visitor.visitSingularStringField(value: _storage._developConfirming, fieldNumber: 20)
+      }
     }
     try unknownFields.traverse(visitor: &visitor)
   }
@@ -20485,6 +20530,7 @@ nonisolated extension Mason_V1_ProjectLanding: SwiftProtobuf.Message, SwiftProto
         if _storage._offerReason != rhs_storage._offerReason {return false}
         if _storage._developRed != rhs_storage._developRed {return false}
         if _storage._modeError != rhs_storage._modeError {return false}
+        if _storage._developConfirming != rhs_storage._developConfirming {return false}
         return true
       }
       if !storagesAreEqual {return false}

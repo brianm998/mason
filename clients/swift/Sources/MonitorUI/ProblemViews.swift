@@ -216,6 +216,7 @@ struct DiagnosisPage: View {
             if let e = model.diagnosisChatError {
                 Text(e).font(theme.small()).foregroundStyle(theme.attention)
             }
+            HandoffNoticeLine(model: model) { $0.origin == .diagnosis(id) }
         }
     }
 }

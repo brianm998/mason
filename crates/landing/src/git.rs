@@ -826,6 +826,19 @@ pub fn spawns_on_this_thread(site_contains: &str) -> usize {
     })
 }
 
+/// Git processes started by the calling thread from a call site in a file whose path contains
+/// `file`, on a line from `lo` to `hi` inclusive: the calls written in one function. Monotonic,
+/// no clock, as [`spawns_on_this_thread`].
+pub fn spawns_on_this_thread_between(file: &str, lo: u32, hi: u32) -> usize {
+    THREAD_SPAWNS.with(|m| {
+        m.borrow()
+            .iter()
+            .filter(|((f, l), _)| f.contains(file) && (lo..=hi).contains(l))
+            .map(|(_, n)| *n)
+            .sum()
+    })
+}
+
 fn count_spawn(at: &'static std::panic::Location<'static>) {
     SPAWN_TOTAL.fetch_add(1, Ordering::Relaxed);
     THREAD_SPAWNS.with(|m| *m.borrow_mut().entry((at.file(), at.line())).or_default() += 1);
@@ -1890,6 +1903,22 @@ mod hygiene_tests {
             assert!(vet_local_config(&at).is_ok(), "{}", at.display());
         }
         assert_eq!(spawns_on_this_thread(""), before);
+    }
+
+    #[test]
+    fn spawns_on_this_thread_between_counts_only_the_lines_and_file_asked() {
+        let d = tempfile::tempdir().unwrap();
+        let line = line!() + 1;
+        run(d.path(), &["init", "-q"]).unwrap();
+        let count = |file: &str, lo, hi| spawns_on_this_thread_between(file, lo, hi);
+        assert_eq!(count(file!(), line, line), 1);
+        assert_eq!(count(file!(), line - 1, line + 1), 1);
+        assert_eq!(count(file!(), line + 1, line + 1), 0);
+        assert_eq!(count(file!(), line - 1, line - 1), 0);
+        assert_eq!(count("no_such_file.rs", line, line), 0);
+        std::thread::scope(|s| {
+            s.spawn(|| assert_eq!(count(file!(), line, line), 0));
+        });
     }
 
     #[test]

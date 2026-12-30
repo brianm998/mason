@@ -9,7 +9,7 @@
 //! The owner's requests for one night are in [`requests`] (task 4292). Each input a later task
 //! fills has its own file here and answers "unknown" for now.
 
-mod busy;
+pub(crate) mod busy;
 mod busy_nights;
 pub(crate) mod commit;
 pub mod failures;
@@ -274,7 +274,8 @@ fn gather(
                 needs: runners::needs(d, &project.id, &train),
                 hold,
                 not_before_ms: None,
-                busy_nights: busy_nights::of(d, &project.id, &train),
+                busy_nights: 0,
+                busy: None,
                 go_last: failed.go_last,
             });
             out.extra.insert(
@@ -320,7 +321,6 @@ fn room(d: &Daemon, w: &World, night: Option<&Night>, watch: bool, now: u64) -> 
         free: free.free,
         limits: free.limits,
         unknown: free.unknown,
-        busy: busy::reason(d),
     }
 }
 
@@ -379,6 +379,7 @@ fn attempt(d: &Arc<Daemon>, r: &mut Record, c: &Candidate, extra: &Extra, mode: 
     }
     t.not_before_ms = None;
     if mode == Mode::Watch {
+        busy_nights::reset(d, &k);
         t.would_at = Some(now);
         t.would_until = Some(now + c.usual_ms.unwrap_or(rules::DEFAULT_BUILD_MS));
         t.say(now, "it would start now");
@@ -433,6 +434,7 @@ fn act(
     window: Window,
     now: u64,
     tz_min: i32,
+    waiting: Option<String>,
 ) -> Option<String> {
     let mode = d.cfg.release_window.mode;
     let at = window.night(now, tz_min);
@@ -459,13 +461,38 @@ fn act(
         &|k| night.trains.get(k).is_some_and(had_turn),
         &|project| requests::of(night, project),
     );
+    let watch = mode == Mode::Watch;
+    let day = night.day;
     for c in &mut g.candidates {
-        let kept = night.trains.get(&key(&c.project, &c.train));
-        c.not_before_ms = kept.and_then(|t| t.not_before_ms);
+        let k = key(&c.project, &c.train);
+        c.not_before_ms = night.trains.get(&k).and_then(|t| t.not_before_ms);
+        let project = d
+            .project_id_by_name(&c.project)
+            .and_then(|id| d.project(id));
+        let (Some(project), Some(extra)) = (project, g.extra.get(&k)) else {
+            continue;
+        };
+        c.busy = waiting
+            .clone()
+            .or_else(|| busy::batch(d, project, &c.train, extra.pinned.as_deref()));
+        c.busy_nights = busy_nights::of(
+            d,
+            &busy_nights::At {
+                key: &k,
+                day,
+                newest_build: extra.newest_build,
+                watch,
+            },
+        );
     }
     let room = room(d, w, Some(night), mode == Mode::Watch, now);
-    // Said only while there is a release the counts would bear on.
-    let unknown = room.unknown.clone().filter(|_| !g.candidates.is_empty());
+    // Said only while there is a release the counts would bear on: a held train cannot start.
+    // Nor can a skipped one.
+    let startable = g
+        .candidates
+        .iter()
+        .any(|c| c.hold.is_none() && c.request != Request::Skip);
+    let unknown = room.unknown.clone().filter(|_| startable);
     let plan = rules::plan(&rules::Input {
         now,
         tz_min,
@@ -491,6 +518,17 @@ fn act(
             .find(|c| c.project == e.project && c.train == e.train);
         let t = night.trains.entry(k.clone()).or_default();
         t.tickets = c.map_or(0, |c| c.tickets);
+        if let Some(extra) = g.extra.get(&k).filter(|_| e.busy_skip) {
+            busy_nights::count(
+                d,
+                &busy_nights::At {
+                    key: &k,
+                    day,
+                    newest_build: extra.newest_build,
+                    watch,
+                },
+            );
+        }
         if !night.order.contains(&k) {
             night.order.push(k.clone());
         }
@@ -582,11 +620,13 @@ pub fn tick(d: &Arc<Daemon>, now: u64, tz_min: i32) -> String {
     let mut r = record::load(d);
     settle(d, &w, &mut r);
     runners::learn(d, &w);
+    // Looked at outside the window too, so that the window's first tick has one before it.
+    let waiting = busy::look(d);
     let at = window.night(now, tz_min);
     let inside = at.contains(now);
     let mut unknown = None;
     if inside {
-        unknown = act(d, &w, &mut r, window, now, tz_min);
+        unknown = act(d, &w, &mut r, window, now, tz_min, waiting);
         // What the starts just recorded.
         if let Ok(updated) = d.world() {
             w = updated;
