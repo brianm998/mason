@@ -12,11 +12,10 @@ mod busy;
 mod busy_nights;
 pub(crate) mod commit;
 pub mod failures;
-mod free;
-mod needs;
 pub(crate) mod others;
 pub mod record;
 mod request;
+pub mod runners;
 mod soon;
 
 use crate::config::{ProjectCfg, ReleaseWindowMode as Mode};
@@ -240,7 +239,7 @@ fn gather(
                 ticket_due_ms: ticket.map(|(at, _)| at),
                 ticket_id: ticket.map(|(_, id)| id),
                 usual_ms,
-                needs: needs::of(d, &project.id, &train),
+                needs: runners::needs(d, &project.id, &train),
                 hold,
                 not_before_ms: None,
                 busy_nights: busy_nights::of(d, &project.id, &train),
@@ -262,7 +261,7 @@ fn gather(
 fn room(d: &Daemon, w: &World, night: Option<&Night>, watch: bool, now: u64) -> Room {
     let name = |id: ProjectId| d.project(id).map(|p| p.id.clone()).unwrap_or_default();
     let running = |project: String, train: String, owners: bool| Running {
-        needs: needs::of(d, &project, &train),
+        needs: runners::needs(d, &project, &train),
         project,
         train,
         owners,
@@ -283,9 +282,12 @@ fn room(d: &Daemon, w: &World, night: Option<&Night>, watch: bool, now: u64) -> 
             }
         }
     }
+    let free = runners::free(d, w, now);
     Room {
         running: list,
-        free: free::now(d),
+        free: free.free,
+        limits: free.limits,
+        unknown: free.unknown,
         busy: busy::reason(d),
     }
 }
@@ -390,8 +392,16 @@ fn attempt(d: &Arc<Daemon>, r: &mut Record, c: &Candidate, extra: &Extra, mode: 
     }
 }
 
-/// One look inside the window: plan the night and act on it.
-fn act(d: &Arc<Daemon>, w: &World, r: &mut Record, window: Window, now: u64, tz_min: i32) {
+/// One look inside the window: plan the night and act on it. Returns why the runner counts
+/// are unknown, when they are.
+fn act(
+    d: &Arc<Daemon>,
+    w: &World,
+    r: &mut Record,
+    window: Window,
+    now: u64,
+    tz_min: i32,
+) -> Option<String> {
     let mode = d.cfg.release_window.mode;
     let at = window.night(now, tz_min);
     if r.nights.last().is_none_or(|n| n.day != at.day) {
@@ -401,9 +411,7 @@ fn act(d: &Arc<Daemon>, w: &World, r: &mut Record, window: Window, now: u64, tz_
         });
         r.nights.retain(|n| n.day >= at.day - 1);
     }
-    let Some(night) = r.nights.last_mut() else {
-        return;
-    };
+    let night = r.nights.last_mut()?;
     night.start_ms = at.start_ms;
     night.end_ms = at.end_ms;
     let had_turn = |t: &record::Train| match mode {
@@ -417,11 +425,14 @@ fn act(d: &Arc<Daemon>, w: &World, r: &mut Record, window: Window, now: u64, tz_
         let kept = night.trains.get(&key(&c.project, &c.train));
         c.not_before_ms = kept.and_then(|t| t.not_before_ms);
     }
+    let room = room(d, w, Some(night), mode == Mode::Watch, now);
+    // Said only while there is a release the counts would bear on.
+    let unknown = room.unknown.clone().filter(|_| !g.candidates.is_empty());
     let plan = rules::plan(&rules::Input {
         now,
         tz_min,
         window,
-        room: room(d, w, Some(night), mode == Mode::Watch, now),
+        room,
         candidates: g.candidates.clone(),
     });
     night
@@ -463,6 +474,7 @@ fn act(d: &Arc<Daemon>, w: &World, r: &mut Record, window: Window, now: u64, tz_
             attempt(d, r, &c, extra, mode, now);
         }
     }
+    unknown
 }
 
 fn clock(ms: u64, tz_min: i32) -> String {
@@ -531,10 +543,12 @@ pub fn tick(d: &Arc<Daemon>, now: u64, tz_min: i32) -> String {
     };
     let mut r = record::load(d);
     settle(d, &w, &mut r);
+    runners::learn(d, &w);
     let at = window.night(now, tz_min);
     let inside = at.contains(now);
+    let mut unknown = None;
     if inside {
-        act(d, &w, &mut r, window, now, tz_min);
+        unknown = act(d, &w, &mut r, window, now, tz_min);
         // What the starts just recorded.
         if let Ok(updated) = d.world() {
             w = updated;
@@ -553,6 +567,10 @@ pub fn tick(d: &Arc<Daemon>, now: u64, tz_min: i32) -> String {
             });
             format!("{mode}: the window opens at {opens}{last}")
         }
+    };
+    let line = match unknown {
+        Some(why) => format!("{line} (runner counts unknown: {why}; one release at a time)"),
+        None => line,
     };
     put_row(d, &line, now);
     line
