@@ -13,7 +13,8 @@ import mason.monitor.Motion
 import mason.v1.BatchLine
 import mason.v1.DebtLine
 import mason.v1.LandingView
-import mason.v1.TaskRow
+import mason.v1.PlannedGroup
+import mason.v1.ProjectLanding
 import org.junit.Assert.assertEquals
 import org.junit.Assert.assertFalse
 import org.junit.Assert.assertNotEquals
@@ -92,47 +93,49 @@ class PhoneListMotionTest {
         }
     }
 
+    /** One project's card: [queue] its planned groups (one task each), then its [batches] and [debts]. */
     private fun landing(queue: List<Long>, batches: List<Long> = emptyList(), debts: List<Long> = emptyList(), phase: String = "verifying") =
-        phoneLandingItems(LandingView(
-            queue = queue.map { TaskRow(id = it) },
-            batches = batches.map { BatchLine(id = it, phase = phase) },
+        phoneLandingItems(LandingView(cards = if (queue.isEmpty() && batches.isEmpty() && debts.isEmpty()) emptyList() else listOf(ProjectLanding(
+            project = "p",
+            planned = queue.map { PlannedGroup(ordinal = it.toInt(), tasks = listOf(it)) },
+            batches = batches.map { BatchLine(id = it, phase = phase, running = true, card_text = phase) },
             debts = debts.map { DebtLine(id = it) },
-        ))
+        ))))
 
     private fun shownLanding(motion: Motion = on, vararg lists: List<Pair<String, PhoneLandingItem>>) =
         MovingRows<PhoneLandingItem>().let { rows -> rows to lists.map { rows.update(it, "" to 1, motion) }.last() }
 
     @Test fun landingKeysAreUniqueAcrossQueueBatchesAndDebtsWithTheSameNumbers() {
         val k = landing(listOf(1, 2), listOf(1, 2), listOf(1, 2)).map { it.first }
-        assertEquals(listOf("h:queue", "q:1", "q:2", "h:batches", "b:1", "b:2", "h:debts", "d:1", "d:2"), k)
-        assertEquals(listOf("h:queue", "q:none"), landing(emptyList()).map { it.first })
+        assertEquals(listOf("p:p:title", "b:1", "b:2", "p:p:planned:1", "p:p:planned:2", "p:p:debt:1", "p:p:debt:2"), k)
+        assertEquals(listOf("q:none"), landing(emptyList()).map { it.first })
     }
 
     @Test fun aTaskLeavingTheQueueShutsItsRowAndNothingElseSlides() {
         val (rows, shown) = shownLanding(on, landing(listOf(1, 2), listOf(7)), landing(listOf(2), listOf(7)))
-        assertEquals(listOf("q:1"), shown.filter { it.leaving }.map { it.key })
+        assertEquals(listOf("p:p:planned:1"), shown.filter { it.leaving }.map { it.key })
         assertFalse(shown.any { it.entering })
         assertFalse(rows.slide)
-        rows.drop("q:1")
+        rows.drop("p:p:planned:1")
         assertEquals(landing(listOf(2), listOf(7)).map { it.first }, rows.update(landing(listOf(2), listOf(7)), "" to 1, on).map { it.key })
     }
 
     @Test fun onlyAReorderSlidesAndANewPhaseTextAnimatesNothing() {
         assertEquals(0, rowsReordered(listOf("a", "b", "c"), listOf("b", "c", "d")))
         assertEquals(2, rowsReordered(listOf("a", "b", "c"), listOf("b", "a", "c")))
-        val reordered = landing(listOf(2, 1), listOf(7))
-        val (rows, _) = shownLanding(on, landing(listOf(1, 2), listOf(7)), reordered)
+        val reordered = landing(emptyList(), listOf(8, 7))
+        val (rows, _) = shownLanding(on, landing(emptyList(), listOf(7, 8)), reordered)
         assertTrue(rows.slide)
         rows.update(reordered, "" to 1, on)
         assertTrue(rows.slide)
-        val shown = rows.update(landing(listOf(2, 1), listOf(7), phase = "red"), "" to 1, on)
+        val shown = rows.update(landing(emptyList(), listOf(8, 7), phase = "red"), "" to 1, on)
         assertFalse(rows.slide)
         assertFalse(shown.any { it.entering || it.leaving })
     }
 
     @Test fun landingSnapsFirstWithMotionOffOrReducedAndOnAnotherProjectOrConnection() {
-        val before = landing(listOf(1, 2))
-        val after = landing(listOf(3, 2, 1))
+        val before = landing(emptyList(), listOf(1, 2))
+        val after = landing(emptyList(), listOf(3, 2, 1))
         val (first, opened) = shownLanding(on, before)
         assertFalse(first.slide || opened.any { it.entering })
         for (motion in listOf(Motion(), phoneMotion(0f))) {
