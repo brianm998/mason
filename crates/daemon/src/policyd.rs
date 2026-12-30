@@ -128,6 +128,10 @@ impl Down {
 pub const ANSWER_LIMIT_MS: u64 = 60_000;
 /// An answer within this is a normal one.
 pub const NORMAL_ANSWER_MS: u64 = 10_000;
+/// A `ps` or probe still running after this long is killed, so that another can be asked: one
+/// that never comes back must not keep the hold on for good. Twice the 270 s a check took in the
+/// jam of 2026-12-30.
+pub const GIVE_UP_MS: u64 = 10 * 60_000;
 /// Normal answers in a row that lift a jam.
 pub const CLEAR_AFTER: u32 = 3;
 /// The reading must have stayed at or over the limit this long before a probe is started.
@@ -169,6 +173,20 @@ impl Asked {
             self.normal += 1;
             self.stuck = self.normal < CLEAR_AFTER;
         }
+    }
+
+    /// Whether the unanswered request has had long enough and its process is to be killed.
+    pub fn overdue(&self, now_ms: u64) -> bool {
+        self.outstanding_ms(now_ms)
+            .is_some_and(|ms| ms >= GIVE_UP_MS)
+    }
+
+    /// The process of an overdue request has been killed and is gone. No answer: still stuck,
+    /// and the next request may be made.
+    pub fn given_up(&mut self) {
+        self.since = None;
+        self.stuck = true;
+        self.normal = 0;
     }
 
     /// The request could not be made at all: that is no answer.
@@ -440,18 +458,40 @@ impl Sampler {
                 jam: Mutex::new(Jam::new(limit)),
             });
             let dir = data_dir.join("syspolicyd-probe");
-            let spawn = |name: &str, f: Box<dyn FnOnce() + Send>| {
-                let _ = std::thread::Builder::new().name(name.into()).spawn(f);
-            };
+            clear_old_probes(&dir);
             let me = watch.clone();
-            spawn("syspolicyd-sampler", Box::new(move || me.sample()));
+            let _ = start_thread("syspolicyd-sampler", move || forever(|| me.sample()));
             let me = watch.clone();
-            spawn("syspolicyd-probe", Box::new(move || me.probe(&dir)));
-            spawn("syspolicyd-watch", Box::new(move || watch.watch()));
+            let _ = start_thread("syspolicyd-probe", move || forever(|| me.probe(&dir)));
+            let _ = start_thread("syspolicyd-watch", move || forever(|| watch.watch()));
         }
         #[cfg(not(target_os = "macos"))]
         let _ = (data_dir, limit);
         s
+    }
+}
+
+/// The one place this module starts a thread: a panic is logged, never a silent death.
+#[cfg(any(target_os = "macos", all(test, unix)))]
+fn start_thread(name: &str, body: impl FnOnce() + Send + 'static) -> std::io::Result<()> {
+    std::thread::Builder::new()
+        .name(name.into())
+        .spawn(move || {
+            if std::panic::catch_unwind(std::panic::AssertUnwindSafe(body)).is_err() {
+                tracing::error!("a syspolicyd thread panicked");
+            }
+        })
+        .map(|_| ())
+}
+
+/// Run `body` again whenever it panics: a dead watch thread would leave the hold as it was.
+#[cfg(target_os = "macos")]
+fn forever(body: impl Fn()) {
+    loop {
+        if std::panic::catch_unwind(std::panic::AssertUnwindSafe(&body)).is_err() {
+            tracing::error!("a syspolicyd thread panicked; starting it again");
+            std::thread::sleep(Duration::from_secs(1));
+        }
     }
 }
 
@@ -501,23 +541,26 @@ impl Watch {
         }
     }
 
-    /// One `ps` at a time: a hung one hangs this thread and no other is started.
+    /// One `ps` at a time: a hung one is waited for, then killed, and no other is started until
+    /// it has gone.
     fn sample(&self) {
         let mut meter = Meter::default();
         let mut pid: Option<u32> = None;
         let mut down = Down::default();
+        // Nothing is outstanding when this starts, also after a panic.
+        self.jam().ps.abandoned();
         loop {
-            self.jam().ps.ask(mono_ms());
-            if pid.is_none() {
-                pid = ps(&["-A", "-o", "pid=,comm="])
-                    .as_deref()
-                    .and_then(find_pid);
-            }
-            let sample = pid.and_then(|p| {
-                ps(&["-o", "time=", "-p", &p.to_string()])
-                    .as_deref()
-                    .and_then(parse_cputime)
-            });
+            let sample = match self.cpu_seconds(&mut pid) {
+                Ok(sample) => sample,
+                Err(GaveUp) => {
+                    // It says nothing about whether syspolicyd is there.
+                    self.jam().ps.given_up();
+                    pid = None;
+                    meter.lost();
+                    self.apply();
+                    continue;
+                }
+            };
             let now = crate::daemon::now_ms();
             match sample {
                 Some(cpu_s) => meter.add(now, cpu_s),
@@ -536,9 +579,47 @@ impl Watch {
         }
     }
 
+    /// `syspolicyd`'s CPU time, finding its pid first if need be.
+    fn cpu_seconds(&self, pid: &mut Option<u32>) -> Result<Option<f64>, GaveUp> {
+        if pid.is_none() {
+            self.jam().ps.ask(mono_ms());
+            *pid = self
+                .ps(&["-A", "-o", "pid=,comm="])?
+                .as_deref()
+                .and_then(find_pid);
+        }
+        let Some(p) = *pid else {
+            return Ok(None);
+        };
+        self.jam().ps.ask(mono_ms());
+        Ok(self
+            .ps(&["-o", "time=", "-p", &p.to_string()])?
+            .as_deref()
+            .and_then(parse_cputime))
+    }
+
+    /// `/bin/ps` with `args`, its stdout if it exited 0.
+    fn ps(&self, args: &[&str]) -> Result<Option<String>, GaveUp> {
+        let mut cmd = std::process::Command::new("/bin/ps");
+        cmd.args(args)
+            .stdin(std::process::Stdio::null())
+            .stdout(std::process::Stdio::piped())
+            .stderr(std::process::Stdio::null());
+        Ok(
+            match run_limited(&mut cmd, || self.jam().ps.overdue(mono_ms())) {
+                Ok(Ran::Answered(status, out)) => status
+                    .success()
+                    .then(|| String::from_utf8_lossy(&out).into_owned()),
+                Ok(Ran::GaveUp) => return Err(GaveUp),
+                Err(_) => None,
+            },
+        )
+    }
+
     /// One probe at a time, and only when [`Jam::start_probe`] says so.
     fn probe(&self, dir: &Path) {
         let mut n = 0u64;
+        self.jam().probe.abandoned();
         loop {
             std::thread::sleep(Duration::from_secs(1));
             if !self.jam().start_probe(mono_ms()) {
@@ -546,8 +627,12 @@ impl Watch {
             }
             n += 1;
             let nonce = format!("{}-{}-{n}", std::process::id(), crate::daemon::now_ms());
-            match run_probe(dir, &nonce) {
-                Ok(()) => self.jam().probe.answered(mono_ms()),
+            match run_probe(dir, &nonce, || self.jam().probe.overdue(mono_ms())) {
+                Ok(Ran::Answered(..)) => self.jam().probe.answered(mono_ms()),
+                Ok(Ran::GaveUp) => {
+                    tracing::warn!("syspolicyd probe did not run; killed it");
+                    self.jam().probe.given_up();
+                }
                 Err(e) => {
                     tracing::warn!("syspolicyd probe did not start: {e}");
                     self.jam().probe.abandoned();
@@ -561,35 +646,98 @@ impl Watch {
 /// Run a script that has never run before, which `syspolicyd` checks before it starts (a
 /// program it has seen is not checked again). It is a few bytes, so the check costs next to
 /// nothing, and it is removed only once it has run: a file deleted while it is being checked
-/// can crash `syspolicyd`.
+/// can crash `syspolicyd`, and one whose process was killed may still be in its queue. Those
+/// are left for [`clear_old_probes`].
 #[cfg(target_os = "macos")]
-fn run_probe(dir: &Path, nonce: &str) -> std::io::Result<()> {
+fn run_probe(dir: &Path, nonce: &str, give_up: impl FnMut() -> bool) -> std::io::Result<Ran> {
     use std::os::unix::fs::PermissionsExt;
     std::fs::create_dir_all(dir)?;
     let path = dir.join(format!("probe-{nonce}.sh"));
     std::fs::write(&path, format!("#!/bin/sh\n# {nonce}\nexit 0\n"))?;
     std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o755))?;
-    let status = std::process::Command::new(&path)
-        .stdin(std::process::Stdio::null())
+    let mut cmd = std::process::Command::new(&path);
+    cmd.stdin(std::process::Stdio::null())
         .stdout(std::process::Stdio::null())
-        .stderr(std::process::Stdio::null())
-        .status();
-    let _ = std::fs::remove_file(&path);
-    status.map(|_| ())
+        .stderr(std::process::Stdio::null());
+    let ran = run_limited(&mut cmd, give_up);
+    if !matches!(ran, Ok(Ran::GaveUp)) {
+        let _ = std::fs::remove_file(&path);
+    }
+    ran
 }
 
-/// `/bin/ps` with `args`, its stdout if it exited 0.
+/// Remove the probe scripts an earlier daemon left, once they are too old to be under check.
 #[cfg(target_os = "macos")]
-fn ps(args: &[&str]) -> Option<String> {
-    let out = std::process::Command::new("/bin/ps")
-        .args(args)
-        .stdin(std::process::Stdio::null())
-        .stderr(std::process::Stdio::null())
-        .output()
-        .ok()?;
-    out.status
-        .success()
-        .then(|| String::from_utf8_lossy(&out.stdout).into_owned())
+fn clear_old_probes(dir: &Path) {
+    let Ok(entries) = std::fs::read_dir(dir) else {
+        return;
+    };
+    for e in entries.flatten() {
+        let old = e
+            .metadata()
+            .and_then(|m| m.modified())
+            .ok()
+            .and_then(|t| t.elapsed().ok())
+            .is_some_and(|age| age.as_millis() >= u128::from(GIVE_UP_MS));
+        if old {
+            let _ = std::fs::remove_file(e.path());
+        }
+    }
+}
+
+/// What became of a child given a limit.
+#[cfg(any(target_os = "macos", all(test, unix)))]
+#[derive(Debug)]
+enum Ran {
+    /// It ended by itself, with what it wrote to a piped stdout.
+    Answered(std::process::ExitStatus, Vec<u8>),
+    /// It was killed, and has gone.
+    GaveUp,
+}
+
+/// A `ps` that was killed for taking too long.
+#[cfg(target_os = "macos")]
+struct GaveUp;
+
+/// Start `cmd` and look at it until it ends. Once `give_up` says so it is killed through its
+/// own handle, and this still returns only when it has gone, so the caller cannot start a
+/// second one beside it. Nothing here blocks in a wait or a read, so a kill that does not take
+/// effect at once is simply looked at again.
+#[cfg(any(target_os = "macos", all(test, unix)))]
+fn run_limited(
+    cmd: &mut std::process::Command,
+    mut give_up: impl FnMut() -> bool,
+) -> std::io::Result<Ran> {
+    use std::io::Read;
+    let mut child = cmd.spawn()?;
+    // Drained beside the wait, so a long output cannot fill the pipe and stall the child.
+    let (tx, rx) = std::sync::mpsc::channel();
+    if let Some(mut out) = child.stdout.take() {
+        start_thread("syspolicyd-read", move || {
+            let mut buf = Vec::new();
+            let _ = out.read_to_end(&mut buf);
+            let _ = tx.send(buf);
+        })?;
+    } else {
+        let _ = tx.send(Vec::new());
+    }
+    let mut nap = std::time::Duration::from_millis(1);
+    let mut killed = false;
+    loop {
+        if let Some(status) = child.try_wait()? {
+            if killed {
+                return Ok(Ran::GaveUp);
+            }
+            let out = rx.recv_timeout(std::time::Duration::from_secs(5));
+            return Ok(Ran::Answered(status, out.map_err(std::io::Error::other)?));
+        }
+        if !killed && give_up() {
+            let _ = child.kill();
+            killed = true;
+        }
+        std::thread::sleep(nap);
+        nap = (nap * 2).min(std::time::Duration::from_millis(200));
+    }
 }
 
 #[cfg(test)]
@@ -641,6 +789,43 @@ mod tests {
         assert!(!j.verdict(ANSWER_LIMIT_MS).hold, "slow, but it answered");
         assert!(j.ps.ask(100_000));
         assert!(j.verdict(100_000 + ANSWER_LIMIT_MS).stuck);
+    }
+
+    #[test]
+    fn a_request_given_up_on_stays_stuck_until_three_normal_answers() {
+        let mut j = Jam::new(300);
+        assert!(j.ps.ask(0));
+        assert!(!j.ps.overdue(GIVE_UP_MS - 1));
+        assert!(j.ps.overdue(GIVE_UP_MS));
+        assert!(j.verdict(GIVE_UP_MS).stuck);
+        assert!(!j.ps.ask(GIVE_UP_MS), "not before it has gone");
+        j.ps.given_up();
+        let mut t = GIVE_UP_MS;
+        assert!(j.verdict(t).stuck, "giving up is no answer");
+        for left in (0..CLEAR_AFTER).rev() {
+            t += 5_000;
+            assert!(j.ps.ask(t), "the next one may start");
+            j.sampled(t, false, Some(20));
+            assert_eq!(j.verdict(t).stuck, left > 0);
+        }
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn an_overdue_child_is_killed_and_a_prompt_one_is_read() {
+        use std::process::{Command, Stdio};
+        let mut c = Command::new("/bin/sleep");
+        c.arg("30").stdout(Stdio::piped());
+        assert!(matches!(run_limited(&mut c, || true), Ok(Ran::GaveUp)));
+        let mut c = Command::new("/bin/echo");
+        c.arg("here").stdout(Stdio::piped());
+        match run_limited(&mut c, || false) {
+            Ok(Ran::Answered(status, out)) => {
+                assert!(status.success());
+                assert_eq!(out, b"here\n");
+            }
+            other => panic!("{other:?}"),
+        }
     }
 
     #[test]
