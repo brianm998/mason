@@ -8212,6 +8212,8 @@ struct Evidence {
     real_ci_red: std::sync::atomic::AtomicBool,
     /// The jobs the last CI or PR verdict named as failed (decision 1329).
     ci_red_jobs: Mutex<Vec<String>>,
+    /// The failing tests the logs of those jobs name, for `OverRun::ci_failing`.
+    ci_red_tests: Mutex<BTreeMap<String, Vec<String>>>,
     /// Set by the last CI verdict when it was red and every failed job looked like infrastructure.
     ci_infra: Mutex<Option<String>>,
     /// The runs the search in hand made, oldest first ([`base_proof`] reads them).
@@ -11402,7 +11404,16 @@ impl Runner {
                                                 .filter(|t| !cleared.contains(&t.id))
                                                 .cloned()
                                                 .collect();
-                                            let b = blame_by_files(&files, &open, &self.fps);
+                                            // A compile red of a suite that is no lint:
+                                            // a file two tasks change blames neither.
+                                            let b = if compile_red_text(&vr, &log_dir).is_some() {
+                                                sole_touchers(&files, &active, &self.fps)
+                                                    .into_iter()
+                                                    .filter(|t| !cleared.contains(t))
+                                                    .collect()
+                                            } else {
+                                                blame_by_files(&files, &open, &self.fps)
+                                            };
                                             let e = vec![
                                                 format!("lint file {}", files.join(", "));
                                                 b.len()
@@ -11661,6 +11672,7 @@ impl Runner {
                                         // A different red: the ladder goes on with that one.
                                         vr.failed = r2.failed;
                                         vr.failing = r2.failing;
+                                        vr.ci_failing = r2.ci_failing;
                                         vr.unfinished = r2.unfinished;
                                         vr.timed_out = r2.timed_out;
                                         vr.cut_logs = r2.cut_logs;
@@ -11835,16 +11847,18 @@ impl Runner {
                                     if floor
                                         || !vr.unfinished.is_empty()
                                         || !vr.timed_out.is_empty()
-                                        || vr.failed.is_empty()
-                                        || !vr.failed.iter().all(|s| {
-                                            vr.failing.get(s).is_some_and(|t| !t.is_empty())
-                                        })
                                     {
                                         continue;
                                     }
-                                    let Some(found) =
-                                        self.blame_by_author(&vr, &active, &int_wt, &asm.base_tip)
-                                    else {
+                                    let Some(named) = named_failures(&vr) else {
+                                        continue;
+                                    };
+                                    let Some(found) = self.blame_by_author(
+                                        &named,
+                                        &active,
+                                        &int_wt,
+                                        &asm.base_tip,
+                                    ) else {
                                         continue;
                                     };
                                     capped!('outer);
@@ -12087,6 +12101,7 @@ impl Runner {
                                     if cut_left {
                                         vr.failed = r2.failed;
                                         vr.failing = r2.failing;
+                                        vr.ci_failing = r2.ci_failing;
                                         vr.unfinished = r2.unfinished;
                                         vr.timed_out = r2.timed_out;
                                         vr.cut_logs = r2.cut_logs;
@@ -16431,6 +16446,13 @@ impl Runner {
             }
             Ok((false, notes, failed)) => {
                 r.green = false;
+                r.ci_failing = std::mem::take(
+                    &mut *self
+                        .ev
+                        .ci_red_tests
+                        .lock()
+                        .unwrap_or_else(|e| e.into_inner()),
+                );
                 *self
                     .ev
                     .ci_red_jobs
@@ -17181,7 +17203,12 @@ impl Runner {
                 .clone();
             return Some(f);
         }
-        None
+        // Any other suite whose red is compile errors alone (`windows-check`).
+        let text = compile_red_text(vr, log_dir)?;
+        let files = compile_error_files(&text, &self.union_files())?;
+        *self.ev.lint_where.lock().unwrap_or_else(|e| e.into_inner()) = lint_places(&text);
+        *self.ev.lint_text.lock().unwrap_or_else(|e| e.into_inner()) = text;
+        Some(files)
     }
 
     /// The lint tier (`[[tier]] name = "lint"` in `.mason/landing.toml`): the `command` of each
@@ -18408,6 +18435,7 @@ impl Runner {
             // A run the network stopped is never kept (it is a service error).
             network: None,
             timed_out: strs(&v["timed_out"]).into_iter().collect(),
+            ci_failing: Default::default(),
             cut_logs: Default::default(),
             passed: Default::default(),
             test_report: red_tests::Report {
@@ -19952,6 +19980,11 @@ impl Runner {
                 })
             })
             .collect();
+        *self
+            .ev
+            .ci_red_tests
+            .lock()
+            .unwrap_or_else(|e| e.into_inner()) = ci_failing_tests(jobs);
         let mut notes = vec![];
         let logged: Vec<_> = jobs.iter().filter(|j| j.log.is_some()).collect();
         let each = (60 / logged.len().max(1)).max(10);
@@ -23145,16 +23178,19 @@ impl Runner {
     /// could not say.
     fn blame_by_author(
         &self,
-        vr: &crate::suites::OverRun,
+        failing: &BTreeMap<String, Vec<String>>,
         active: &[BatchTask],
         wt: &Path,
         base: &str,
     ) -> Option<crate::blame_author::Attribution> {
+        let (foreign, rest) = crate::blame_author::split_foreign(failing);
         let mut diffs = vec![];
+        let mut other = vec![];
         for t in active {
             let range = format!("{base}...{}", t.head);
             let text =
                 git::run(wt, &["diff", "-U0", "--no-color", "--no-ext-diff", &range]).ok()?;
+            other.push((t.id, crate::blame_author::parse_foreign(&text)));
             diffs.push(crate::blame_author::MemberDiff {
                 id: t.id,
                 files: crate::blame_author::parse_diff(&text),
@@ -23185,11 +23221,45 @@ impl Runner {
                 .and_then(|from| git::run(wt, &["show", &format!("{}:{path}", from.trim())]));
             read.map_err(|_| unreadable.set(true)).ok()
         };
-        let found = crate::blame_author::attribute(&vr.failing, &diffs, &base_defs, &old_source);
-        if unreadable.get() {
+        // Is the method in the class at the base? Asked of the files that declare or extend it.
+        let at_base = |class: &str, method: &str| -> Option<bool> {
+            let pattern = format!("(class|extension|object)[[:space:]]+{class}([^A-Za-z0-9_]|$)");
+            let args = ["grep", "-l", "-E", &pattern, base, "--", "*.swift", "*.kt"];
+            let files = match git::run(wt, &args) {
+                Ok(out) => out,
+                Err(e) if e.code == Some(1) && !e.timed_out => String::new(),
+                Err(_) => return None,
+            };
+            for file in files.lines() {
+                let source = git::run(wt, &["show", file]).ok()?;
+                if crate::blame_author::declares(&source, class, method) {
+                    return Some(true);
+                }
+            }
+            Some(false)
+        };
+        let head_source = |id: u64, path: &str| -> Option<String> {
+            let head = &active.iter().find(|t| t.id == id)?.head;
+            git::run(wt, &["show", &format!("{head}:{path}")])
+                .map_err(|_| unreadable.set(true))
+                .ok()
+        };
+        // Each kind of name has its own reading; both must answer for every test of theirs.
+        let mut found = crate::blame_author::Attribution::default();
+        if !rest.is_empty() {
+            found = crate::blame_author::attribute(&rest, &diffs, &base_defs, &old_source)?;
+        }
+        if !foreign.is_empty() {
+            let more =
+                crate::blame_author::attribute_foreign(&foreign, &other, &at_base, &head_source)?;
+            for (task, tests) in more.authored {
+                found.authored.entry(task).or_default().extend(tests);
+            }
+        }
+        if unreadable.get() || (found.authored.is_empty() && found.suspected.is_empty()) {
             return None;
         }
-        found
+        Some(found)
     }
 
     /// The task a red points at, when the evidence singles one out (see `plan::rank_suspects`):
@@ -26637,6 +26707,118 @@ fn not_verified_state(why: &str) -> (CiState, Vec<mason_adapter_api::service::Ci
     )
 }
 
+/// The failing tests each red job's log names, under both names a verdict may give the job. A
+/// job judged infrastructure names none.
+fn ci_failing_tests(
+    jobs: &[mason_adapter_api::service::JobFailure],
+) -> BTreeMap<String, Vec<String>> {
+    let mut out: BTreeMap<String, Vec<String>> = BTreeMap::new();
+    for j in jobs.iter().filter(|j| j.infra.is_none()) {
+        let Some(log) = &j.log else { continue };
+        let names = crate::blame_author::ci_names(&strip_ansi(log));
+        if names.is_empty() {
+            continue;
+        }
+        for key in [j.job.clone(), format!("{}/{}", j.workflow, j.job)] {
+            let mine = out.entry(key).or_default();
+            mine.extend(names.iter().cloned());
+            mine.sort();
+            mine.dedup();
+        }
+    }
+    out
+}
+
+/// The failing tests of a red by each of its names in `failed`: a suite's own, else those its CI
+/// job's log names. `None` when one of them has none, for then not every failure is known.
+fn named_failures(vr: &crate::suites::OverRun) -> Option<BTreeMap<String, Vec<String>>> {
+    if vr.failed.is_empty() {
+        return None;
+    }
+    vr.failed
+        .iter()
+        .map(|s| {
+            vr.failing
+                .get(s)
+                .or_else(|| vr.ci_failing.get(s))
+                // A compile error's stand-in names are no test's.
+                .filter(|t| !t.is_empty() && !t.iter().all(|n| is_compile_name(n)))
+                .map(|t| (s.clone(), t.clone()))
+        })
+        .collect()
+}
+
+/// A name the regex parser gives a failure that is no test: `build`, or a compiler's `path:line`.
+fn is_compile_name(name: &str) -> bool {
+    name == "build"
+        || name.rsplit_once(':').is_some_and(|(path, line)| {
+            path.contains(['/', '\\']) && !path.contains(' ') && line.parse::<u32>().is_ok()
+        })
+}
+
+/// The output of a red that is only compile errors (`windows-check`: clippy with no test), read
+/// from the log of the run each of its red suites' verdict came from. `None` when a suite named a
+/// test, ran out of time, or its log cannot be read.
+fn compile_red_text(vr: &crate::suites::OverRun, log_dir: &Path) -> Option<String> {
+    if vr.green || vr.failed.is_empty() || !vr.unfinished.is_empty() || !vr.timed_out.is_empty() {
+        return None;
+    }
+    let mut text = String::new();
+    for suite in &vr.failed {
+        let names = vr.failing.get(suite).filter(|t| !t.is_empty())?;
+        if !names.iter().all(|n| is_compile_name(n)) {
+            return None;
+        }
+        let run = &vr
+            .test_report
+            .reds
+            .iter()
+            .find(|r| r.suite == *suite)?
+            .first_run;
+        let log = std::fs::read(log_dir.join(format!("{run}.log"))).ok()?;
+        text.push_str(&strip_ansi(&String::from_utf8_lossy(&log)));
+        text.push('\n');
+    }
+    Some(text)
+}
+
+/// The batch files (`known`) that `output`'s compile errors are in; a Windows runner prints them
+/// with backslashes. `None` when there is no such error, or one is in a file no task changed:
+/// then the batch's files do not explain the red.
+fn compile_error_files(output: &str, known: &[String]) -> Option<Vec<String>> {
+    let mut files: Vec<String> = vec![];
+    for e in compile_errors(output) {
+        let place = e.place.replace('\\', "/");
+        let path = place.rsplitn(3, ':').last()?;
+        let file = known.iter().find(|k| path_names(path, k))?;
+        let file = file.trim_start_matches("./").to_string();
+        if !files.contains(&file) {
+            files.push(file);
+        }
+    }
+    (!files.is_empty()).then_some(files)
+}
+
+/// The tasks that are the only one of `active` to change one of `files`.
+fn sole_touchers(
+    files: &[String],
+    active: &[BatchTask],
+    fps: &HashMap<u64, Footprint>,
+) -> Vec<u64> {
+    let mut out: Vec<u64> = files
+        .iter()
+        .filter_map(
+            |f| match blame_by_files(std::slice::from_ref(f), active, fps).as_slice() {
+                [task] => Some(*task),
+                _ => None,
+            },
+        )
+        .collect();
+    out.sort_unstable();
+    out.dedup();
+    out
+}
+
 fn judges(c: &crate::config::CiCfg) -> bool {
     c.infra_judge || !matches!(c.kind, crate::config::CiKind::GithubActions { .. })
 }
@@ -28624,6 +28806,95 @@ fn red_check_names(vr: &crate::suites::OverRun) -> String {
 
 /// s2891 (decision 2644): a red-on-base failure names its checks, so the owner can tell what to fix.
 #[cfg(test)]
+mod compile_and_ci_blame_tests {
+    use super::*;
+
+    const LOG: &str = "    Checking mason-adapters v0.1.2\n\
+error: function `in_dir` is never used\n\
+    --> crates\\adapters\\src\\claude.rs:2787:8\n\
+error: function `excluded` is never used\n\
+    --> crates\\adapters\\src\\claude.rs:2805:8\n\
+error: could not compile `mason-adapters` (lib test) due to 2 previous errors\n";
+
+    fn red(names: &[&str]) -> crate::suites::OverRun {
+        let mut vr = crate::suites::OverRun {
+            failed: BTreeSet::from(["windows-check".to_string()]),
+            failing: BTreeMap::from([(
+                "windows-check".to_string(),
+                names.iter().map(|n| n.to_string()).collect(),
+            )]),
+            ..Default::default()
+        };
+        vr.test_report.reds.push(mason_protocol::RedTest {
+            suite: "windows-check".into(),
+            first_run: "b1-r1-u-windows-check".into(),
+            ..Default::default()
+        });
+        vr
+    }
+
+    #[test]
+    fn a_windows_clippy_red_pins_the_file_its_backslash_paths_name() {
+        let dir = tempfile::tempdir().expect("a temp dir");
+        std::fs::write(dir.path().join("b1-r1-u-windows-check.log"), LOG).expect("the log");
+        let vr = red(&["build", "build"]);
+        let text = compile_red_text(&vr, dir.path()).expect("a compile red");
+        let known = vec![
+            "crates/adapters/src/claude.rs".to_string(),
+            "crates/daemon/src/lib.rs".to_string(),
+        ];
+        assert_eq!(
+            compile_error_files(&text, &known),
+            Some(vec![known[0].clone()])
+        );
+        // An error in a file no task changed, or no error at all: no answer.
+        assert_eq!(compile_error_files(&text, &known[1..]), None);
+        assert_eq!(compile_error_files("error: no runner\n", &known), None);
+        // A named test is no compile red, and a missing log says nothing.
+        assert!(compile_red_text(&red(&["a::tests::b"]), dir.path()).is_none());
+        std::fs::remove_file(dir.path().join("b1-r1-u-windows-check.log")).expect("removed");
+        assert!(compile_red_text(&vr, dir.path()).is_none());
+        // And its stand-in names are nobody's tests.
+        assert_eq!(named_failures(&vr), None);
+    }
+
+    #[test]
+    fn a_ci_jobs_failing_tests_name_the_red() {
+        let job =
+            |job: &str, infra: Option<&str>, log: &str| mason_adapter_api::service::JobFailure {
+                workflow: "pr-gate".into(),
+                job: job.into(),
+                infra: infra.map(str::to_string),
+                log: Some(log.into()),
+                url: None,
+            };
+        let line = "2026-12-30T12:06:45.8Z Test Case 'ATests.testX' failed (1 seconds)";
+        let found = ci_failing_tests(&[
+            job("Linux", None, line),
+            job("macOS", Some("runner lost"), line),
+            job("Gate", None, "Process completed with exit code 1."),
+        ]);
+        let tests = vec!["ATests.testX".to_string()];
+        assert_eq!(found.get("Linux"), Some(&tests));
+        assert_eq!(found.get("pr-gate/Linux"), Some(&tests));
+        assert_eq!(found.len(), 2);
+
+        let mut vr = crate::suites::OverRun {
+            failed: BTreeSet::from(["Linux".to_string()]),
+            ci_failing: found,
+            ..Default::default()
+        };
+        assert_eq!(
+            named_failures(&vr),
+            Some(BTreeMap::from([("Linux".to_string(), tests)]))
+        );
+        // One red job with no test named: not every failure is known.
+        vr.failed.insert("Gate".to_string());
+        assert_eq!(named_failures(&vr), None);
+    }
+}
+
+#[cfg(test)]
 mod excused_rerun_note_tests {
     #[test]
     fn a_rerun_green_by_excuse_is_not_called_green() {
@@ -28632,7 +28903,10 @@ mod excused_rerun_note_tests {
             green: true,
             ..Default::default()
         };
-        assert_eq!(super::excused_rerun_note("windows-check", &suites, &rerun), None);
+        assert_eq!(
+            super::excused_rerun_note("windows-check", &suites, &rerun),
+            None
+        );
         rerun.test_report.reds.push(mason_protocol::RedTest {
             suite: "windows-check".into(),
             name: "build".into(),

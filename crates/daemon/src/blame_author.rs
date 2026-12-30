@@ -11,6 +11,12 @@
 //! exact (a file two members touch, a name two members add, a test two members edit, a test
 //! whose definition no diff adds or edits) gives no answer, and the ladder goes on to its other
 //! rungs.
+//!
+//! A Swift (XCTest) or Kotlin (JUnit) name (`Suite.testX`, `Target.Suite/testX`, `-[Suite testX]`,
+//! `Class > name()`) is matched only to a test that a member *adds*: its `func`/`fun` line is in
+//! one member's diff, inside the class `Suite` of a file nobody else touches, and the base has no
+//! such method in that class. A test the base has gives no answer: nothing here can tell where a
+//! Swift or Kotlin body ends well enough to say who edited it.
 
 use std::collections::BTreeMap;
 
@@ -54,6 +60,15 @@ pub(crate) struct Authored {
 /// The Rust files of a `git diff -U0` and the lines each adds. Files the diff deletes are left
 /// out, as is everything that is not a `.rs` file.
 pub(crate) fn parse_diff(diff: &str) -> BTreeMap<String, Vec<String>> {
+    added_lines(diff, &[".rs"])
+}
+
+/// [`parse_diff`] for the Swift and Kotlin files.
+pub(crate) fn parse_foreign(diff: &str) -> BTreeMap<String, Vec<String>> {
+    added_lines(diff, &[".swift", ".kt"])
+}
+
+fn added_lines(diff: &str, kinds: &[&str]) -> BTreeMap<String, Vec<String>> {
     let mut out: BTreeMap<String, Vec<String>> = BTreeMap::new();
     let mut current: Option<String> = None;
     for line in diff.lines() {
@@ -62,7 +77,7 @@ pub(crate) fn parse_diff(diff: &str) -> BTreeMap<String, Vec<String>> {
         } else if let Some(path) = line.strip_prefix("+++ ") {
             current = path
                 .strip_prefix("b/")
-                .filter(|p| p.ends_with(".rs"))
+                .filter(|p| kinds.iter().any(|k| p.ends_with(k)))
                 .map(|p| {
                     out.entry(p.to_string()).or_default();
                     p.to_string()
@@ -315,9 +330,320 @@ pub(crate) fn attribute(
     any.then_some(out)
 }
 
+/// The class and method of a Swift or Kotlin test name; `None` for any other name, a Rust or
+/// pytest path (`a::b`) among them.
+fn foreign_name(test: &str) -> Option<(&str, &str)> {
+    if test.contains("::") {
+        return None;
+    }
+    let ident = |s: &str| {
+        !s.is_empty()
+            && !s.starts_with(|c: char| c.is_ascii_digit())
+            && s.chars().all(|c| c.is_alphanumeric() || c == '_')
+    };
+    let (class, method) = if let Some(objc) = test.strip_prefix("-[") {
+        objc.strip_suffix(']')?.split_once(' ')?
+    } else if let Some((class, method)) = test.split_once(" > ") {
+        (class, method)
+    } else if let Some((class, method)) = test.split_once('/') {
+        (class, method)
+    } else {
+        // A Kotlin name in backticks may hold spaces and dots: the method starts after the
+        // last dot before the first space.
+        let words = test.find(' ').unwrap_or(test.len());
+        let dot = test[..words].rfind('.')?;
+        (&test[..dot], &test[dot + 1..])
+    };
+    let class = class.rsplit('.').next()?;
+    let method = method.strip_suffix("()").unwrap_or(method);
+    let plain = !method.is_empty()
+        && !method.contains(['(', ')', '[', ']', '`', '/', '>'])
+        && method.trim() == method;
+    (ident(class) && plain).then_some((class, method))
+}
+
+/// The failing tests split into the Swift and Kotlin ones and the rest.
+pub(crate) fn split_foreign(
+    failing: &BTreeMap<String, Vec<String>>,
+) -> (BTreeMap<String, Vec<String>>, BTreeMap<String, Vec<String>>) {
+    let mut foreign: BTreeMap<String, Vec<String>> = BTreeMap::new();
+    let mut rest: BTreeMap<String, Vec<String>> = BTreeMap::new();
+    for (suite, tests) in failing {
+        for test in tests {
+            let into = if foreign_name(test).is_some() {
+                &mut foreign
+            } else {
+                &mut rest
+            };
+            into.entry(suite.clone()).or_default().push(test.clone());
+        }
+        if tests.is_empty() {
+            rest.entry(suite.clone()).or_default();
+        }
+    }
+    (foreign, rest)
+}
+
+/// Does `line` declare the Swift `func` or Kotlin `fun` called `method`?
+fn declares_method(line: &str, method: &str) -> bool {
+    let line = line.trim_start();
+    if line.starts_with("//") || line.starts_with('*') || line.starts_with("/*") {
+        return false;
+    }
+    ["func ", "fun "].iter().any(|key| {
+        line.match_indices(key).any(|(at, _)| {
+            let own_word = !line[..at].ends_with(|c: char| c.is_alphanumeric() || c == '_');
+            let rest = line[at + key.len()..].trim_start();
+            let after = match rest.strip_prefix('`') {
+                Some(r) => r.strip_prefix(method).and_then(|r| r.strip_prefix('`')),
+                None => rest.strip_prefix(method),
+            };
+            own_word && after.is_some_and(|r| r.trim_start().starts_with(['(', '<']))
+        })
+    })
+}
+
+/// The name of the type a line declares or extends.
+fn type_name(line: &str) -> Option<&str> {
+    const KEYS: [&str; 7] = [
+        "class",
+        "extension",
+        "struct",
+        "enum",
+        "actor",
+        "object",
+        "interface",
+    ];
+    let line = line.trim_start();
+    if line.starts_with("//") || line.starts_with('*') || line.starts_with("/*") {
+        return None;
+    }
+    let mut words = line
+        .split(|c: char| !(c.is_alphanumeric() || c == '_'))
+        .filter(|w| !w.is_empty());
+    words.find(|w| KEYS.contains(w))?;
+    // `class func`, `class var`: a member of a type, not a type.
+    words
+        .next()
+        .filter(|n| !["func", "fun", "var", "let", "val", "class"].contains(n))
+}
+
+/// Does `source` hold a method `method` directly inside the type `class` (the nearest
+/// declaration above it that is indented less)?
+pub(crate) fn declares(source: &str, class: &str, method: &str) -> bool {
+    let indent = |l: &str| l.len() - l.trim_start().len();
+    let lines: Vec<&str> = source.lines().collect();
+    lines.iter().enumerate().any(|(i, line)| {
+        declares_method(line, method)
+            && lines[..i]
+                .iter()
+                .rev()
+                .filter(|l| indent(l) < indent(line))
+                .find_map(|l| type_name(l))
+                == Some(class)
+    })
+}
+
+/// The members that added every Swift or Kotlin test of `failing`. `members` is each one's
+/// Swift and Kotlin diff ([`parse_foreign`]); `at_base` says whether the base has the method in
+/// the class (`None`: it could not be read); `head_source` is a file at a member's head.
+pub(crate) fn attribute_foreign(
+    failing: &BTreeMap<String, Vec<String>>,
+    members: &[(u64, BTreeMap<String, Vec<String>>)],
+    at_base: &dyn Fn(&str, &str) -> Option<bool>,
+    head_source: &dyn Fn(u64, &str) -> Option<String>,
+) -> Option<Attribution> {
+    let mut out = Attribution::default();
+    let mut any = false;
+    for (suite, tests) in failing {
+        for test in tests {
+            any = true;
+            let (class, method) = foreign_name(test)?;
+            if at_base(class, method)? {
+                return None;
+            }
+            let mut authors: Vec<(u64, &str)> = vec![];
+            for (id, files) in members {
+                for (file, added) in files {
+                    if added.iter().any(|l| declares_method(l, method))
+                        && head_source(*id, file).is_some_and(|s| declares(&s, class, method))
+                    {
+                        authors.push((*id, file));
+                    }
+                }
+            }
+            let [(id, file)] = authors.as_slice() else {
+                return None;
+            };
+            if members
+                .iter()
+                .any(|(other, files)| other != id && files.contains_key(*file))
+            {
+                return None;
+            }
+            out.authored.entry(*id).or_default().push(Authored {
+                suite: suite.clone(),
+                test: test.clone(),
+                file: (*file).to_string(),
+            });
+        }
+    }
+    any.then_some(out)
+}
+
+/// The failing tests a CI job's log names: the lines [`crate::rerun::failing_names`] reads and
+/// Gradle's `Class > name FAILED`, after the runner's time stamp and `##[error]` mark. A name
+/// the log also shows passing was run again and is left out.
+pub(crate) fn ci_names(log: &str) -> Vec<String> {
+    let mut text = String::new();
+    for line in log.lines() {
+        let line = line.trim_start_matches('\u{feff}');
+        let line = match line.split_once(' ') {
+            Some((stamp, rest))
+                if stamp.ends_with('Z') && stamp.starts_with(|c: char| c.is_ascii_digit()) =>
+            {
+                rest
+            }
+            _ => line,
+        };
+        text.push_str(line.strip_prefix("##[error]").unwrap_or(line));
+        text.push('\n');
+    }
+    let mut names: std::collections::BTreeSet<String> =
+        crate::rerun::failing_names(&text).into_iter().collect();
+    let suite =
+        mason_testing::model::Suite::new("ci", "", mason_testing::model::ParserKind::Gradle);
+    if let Ok(r) = mason_testing::parse::parse(suite.parser, &text, &suite) {
+        names.extend(r.failed_names());
+    }
+    names.retain(|n| {
+        let passed = [
+            format!("test {n} ... ok"),
+            format!("Test Case '{n}' passed"),
+            format!("{n} PASSED"),
+        ];
+        !passed.iter().any(|p| text.contains(p.as_str()))
+    });
+    names.into_iter().collect()
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    const SWIFT: &str = "crates/x/Tests/StarTests/GroundAlignmentTests.swift";
+    const METHOD: &str = "testDarkFramesAreRefitted";
+
+    fn swift_member(id: u64, file: &str, added: &[&str]) -> (u64, BTreeMap<String, Vec<String>>) {
+        let body: String = added.iter().map(|l| format!("+{l}\n")).collect();
+        let text = format!(
+            "diff --git a/{file} b/{file}\n--- a/{file}\n+++ b/{file}\n@@ -0,0 +1 @@\n{body}"
+        );
+        (id, parse_foreign(&text))
+    }
+
+    fn head(_: u64, _: &str) -> Option<String> {
+        Some(format!(
+            "final class GroundAlignmentTests: XCTestCase {{\n    func {METHOD}() throws {{\n    }}\n}}\n"
+        ))
+    }
+
+    fn absent(_: &str, _: &str) -> Option<bool> {
+        Some(false)
+    }
+
+    fn swift_red(name: &str) -> BTreeMap<String, Vec<String>> {
+        BTreeMap::from([("Linux".to_string(), vec![name.to_string()])])
+    }
+
+    #[test]
+    fn a_swift_test_one_member_adds_is_theirs_in_every_name_form() {
+        let added = format!("    func {METHOD}() throws {{");
+        let members = [
+            swift_member(4549, SWIFT, &[&added]),
+            swift_member(7, "Sources/Other.swift", &["    func other() {}"]),
+        ];
+        for name in [
+            format!("GroundAlignmentTests.{METHOD}"),
+            format!("GroundAlignmentTests.{METHOD}()"),
+            format!("StarTests.GroundAlignmentTests.{METHOD}"),
+            format!("StarTests.GroundAlignmentTests/{METHOD}"),
+            format!("-[StarTests.GroundAlignmentTests {METHOD}]"),
+        ] {
+            let got = attribute_foreign(&swift_red(&name), &members, &absent, &head);
+            let got = got.unwrap_or_else(|| panic!("{name}: no answer"));
+            assert_eq!(got.authored.keys().copied().collect::<Vec<_>>(), [4549]);
+            assert!(got.suspected.is_empty());
+        }
+    }
+
+    #[test]
+    fn a_swift_test_with_no_single_author_gives_no_answer() {
+        let added = format!("    func {METHOD}() throws {{");
+        let red = swift_red(&format!("GroundAlignmentTests.{METHOD}"));
+        let one = swift_member(1, SWIFT, &[&added]);
+        let ask = |members: &[(u64, BTreeMap<String, Vec<String>>)],
+                   at_base: &dyn Fn(&str, &str) -> Option<bool>| {
+            attribute_foreign(&red, members, at_base, &head).map(|a| a.authored.len())
+        };
+        assert_eq!(ask(std::slice::from_ref(&one), &absent), Some(1));
+        // The base has it, or could not be read.
+        assert_eq!(ask(std::slice::from_ref(&one), &|_, _| Some(true)), None);
+        assert_eq!(ask(std::slice::from_ref(&one), &|_, _| None), None);
+        // Two add it; another touches the file; nobody adds it.
+        let two = [one.clone(), swift_member(2, "B.swift", &[&added])];
+        assert_eq!(ask(&two, &absent), None);
+        let shared = [one.clone(), swift_member(2, SWIFT, &["// note"])];
+        assert_eq!(ask(&shared, &absent), None);
+        assert_eq!(ask(&[swift_member(3, SWIFT, &["// note"])], &absent), None);
+        // The method stands in another class of the file.
+        let other = swift_red(&format!("OtherTests.{METHOD}"));
+        assert!(attribute_foreign(&other, &[one], &absent, &head).is_none());
+    }
+
+    #[test]
+    fn kotlin_names_find_their_method_and_rust_names_are_not_taken() {
+        let kt =
+            "class DialogHotkeysTest {\n    @Test\n    fun `every dialog is known`() {\n    }\n}\n";
+        assert!(declares(kt, "DialogHotkeysTest", "every dialog is known"));
+        assert!(!declares(kt, "Other", "every dialog is known"));
+        for name in [
+            "com.star.ui.DialogHotkeysTest.every dialog is known()",
+            "DialogHotkeysTest > every dialog is known()",
+            "com.star.ui.DialogHotkeysTest > every dialog is known",
+        ] {
+            assert_eq!(
+                foreign_name(name),
+                Some(("DialogHotkeysTest", "every dialog is known")),
+                "{name}"
+            );
+        }
+        for name in [
+            "a::tests::old_one",
+            "tests/x.py::test_y",
+            "s2817",
+            "s2817 (over 900 s)",
+            "testX()",
+            "build",
+            "crates/a/src/lib.rs - f (line 3)",
+        ] {
+            assert_eq!(foreign_name(name), None, "{name}");
+        }
+    }
+
+    #[test]
+    fn a_ci_log_names_its_failing_tests_under_the_runner_marks() {
+        let log = "2026-12-30T12:06:45.8171478Z Test Case 'GroundAlignmentTests.testX' failed (3.1 seconds)\n\
+             2026-12-30T12:07:01.8503647Z ##[error]Test Case 'GroundAlignmentTests.testX' failed (3.1 seconds)\n\
+             2026-12-30T12:07:02.0000000Z DialogTest > every dialog() FAILED\n\
+             2026-12-30T12:07:03.0000000Z Executed 425 tests, with 1 failures\n";
+        assert_eq!(
+            ci_names(log),
+            ["DialogTest > every dialog()", "GroundAlignmentTests.testX"]
+        );
+        let again = "test a::flaky ... FAILED\ntest a::flaky ... ok\n";
+        assert!(ci_names(again).is_empty());
+    }
 
     fn diff(file: &str, added: &[&str]) -> BTreeMap<String, Vec<String>> {
         let text = format!(

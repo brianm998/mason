@@ -2248,7 +2248,11 @@ mod off_base_tests {
         assert!(!not_on(repo, &bases, &landed));
         assert!(not_on(repo, &bases, &unlanded));
         // A name git does not know, and a base it cannot read, say nothing.
-        assert!(!not_on(repo, &bases, "0123456789012345678901234567890123456789"));
+        assert!(!not_on(
+            repo,
+            &bases,
+            "0123456789012345678901234567890123456789"
+        ));
         assert!(!not_on(repo, &["nowhere".to_string()], &unlanded));
         run(&["merge", "-q", "--ff-only", "mason/int/ahead"]);
         assert!(!not_on(repo, &bases, &unlanded), "it landed");
