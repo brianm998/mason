@@ -18,7 +18,6 @@
 use crate::claude::{
     clip, launch_process, num, sanitized_env_for, AgentCommand, Dialect, ParseState, ResultInfo,
 };
-use mason_adapter_api::contract::preamble;
 use mason_adapter_api::{
     netguard, AdapterError, AgentAdapter, AgentCaps, AgentEvent, BillingKind, Blocked, BlockedWhy,
     SessionHandle, SessionSpec, TokenReport, UsageModel, UsageSnapshot,
@@ -57,6 +56,8 @@ pub struct OpencodeAdapter {
     pub egress: Option<std::sync::Arc<crate::egress::Proxy>>,
     /// Skip the `--version` check (tests that never start a process).
     pub skip_version_check: bool,
+    /// How a session that may write signs its commits (task 4741).
+    pub signing: mason_adapter_api::credit::Signing,
 }
 
 impl OpencodeAdapter {
@@ -74,6 +75,7 @@ impl OpencodeAdapter {
             sandbox: None,
             egress: None,
             skip_version_check: false,
+            signing: Default::default(),
         }
     }
 
@@ -176,10 +178,17 @@ impl OpencodeAdapter {
         let stdin = match resume {
             Some((id, note)) => {
                 args.extend(["--session".into(), id.into()]);
-                note.to_string()
+                match crate::commit_note(&self.signing, spec) {
+                    Some(sign) => format!("{note}\n\n{sign}"),
+                    None => note.to_string(),
+                }
             }
             // No system-prompt flag: the contract's preamble leads the prompt.
-            None => format!("{}\n\n{}", preamble(spec.step), spec.prompt),
+            None => format!(
+                "{}\n\n{}",
+                crate::prompt_lead(&self.signing, spec),
+                spec.prompt
+            ),
         };
         Ok(AgentCommand {
             program: self.bin.clone(),
@@ -753,6 +762,30 @@ mod tests {
             c.args
         );
         assert_eq!(c.stdin, "carry on");
+    }
+
+    #[test]
+    fn a_writing_session_carries_the_accounts_line_on_a_start_and_a_resume() {
+        let mut a = adapter();
+        let credit = mason_adapter_api::credit::Credit::parse("Qwen4 <noreply@qwen.ai>").unwrap();
+        let line = "`Co-Authored-By: Qwen4 <noreply@qwen.ai>`";
+        a.signing = mason_adapter_api::credit::Signing::As(credit);
+        let c = a.build_command(&spec(StepKind::Develop), None).unwrap();
+        assert!(
+            c.stdin.contains(line) && c.stdin.ends_with("do it"),
+            "{}",
+            c.stdin
+        );
+        let c = a
+            .build_command(&spec(StepKind::Develop), Some(("ses_9", "carry on")))
+            .unwrap();
+        assert!(
+            c.stdin.starts_with("carry on") && c.stdin.contains(line),
+            "{}",
+            c.stdin
+        );
+        let c = a.build_command(&spec(StepKind::Explore), None).unwrap();
+        assert!(!c.stdin.contains("Co-Authored-By"), "{}", c.stdin);
     }
 
     #[test]

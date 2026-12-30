@@ -11,7 +11,7 @@ use crate::support::*;
 use mason_core::*;
 
 const PROVIDERS: &str = "[provider.cl]\nadapter = \"claude\"\nbilling = \"free\"\npriority = 5\n\
-    [provider.oc]\nadapter = \"opencode\"\nbilling = \"free\"\npriority = 1\n";
+    [provider.oc]\nadapter = \"opencode\"\nbilling = \"free\"\nco_author = \"Qwen3-Coder <noreply@qwen.ai>\"\npriority = 1\n";
 
 fn project(s: &Scratch, extra: &str) {
     s.write_project(

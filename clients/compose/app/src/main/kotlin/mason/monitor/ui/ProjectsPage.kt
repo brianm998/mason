@@ -66,6 +66,14 @@ internal fun ProjectCardsGrid(model: MonitorModel, cards: List<ProjectCard>) {
             dismissButton = { TextButton(onClick = { model.confirmReleaseSetup(false) }, modifier = Modifier.testTag("releases-setup-no")) { Text("No") } },
         )
     }
+    model.ciSetupAsk?.let { ask ->
+        AlertDialog(
+            onDismissRequest = { model.confirmCiSetup(false) },
+            text = { Text(CiCardContent.confirmSetupText(ask.project, ask.hasWorkflow)) },
+            confirmButton = { TextButton(onClick = { model.confirmCiSetup(true) }, modifier = Modifier.testTag("ci-setup-yes")) { Text("Yes") } },
+            dismissButton = { TextButton(onClick = { model.confirmCiSetup(false) }, modifier = Modifier.testTag("ci-setup-no")) { Text("No") } },
+        )
+    }
     ProblemSheetHost(model)
     ProblemSheetHost(model)
     val width = LandingCards.defaultWidth(MasonTokens.sizeSidebarWidth.toDouble()).dp
@@ -132,7 +140,7 @@ internal fun ProjectCardView(model: MonitorModel, card: ProjectCard, width: andr
                     }
                 }
             }
-            CiCard(c)
+            CiCard(model, c)
             Column(verticalArrangement = Arrangement.spacedBy(theme.spacingSmall)) {
                 Text(
                     "Releases ›", style = theme.body().copy(fontWeight = FontWeight.SemiBold),
@@ -184,9 +192,12 @@ internal fun ProjectCardView(model: MonitorModel, card: ProjectCard, width: andr
     }
 }
 
-/** The CI card: a status dot, the word, the commit and its age, and a link to the run. Red only for a red CI. */
+/**
+ * The CI card: a status dot, the word, the commit and its age, a link to the run, and the setup's button.
+ * Red only for a red CI.
+ */
 @Composable
-internal fun CiCard(c: ProjectCardContent) {
+internal fun CiCard(model: MonitorModel, c: ProjectCardContent) {
     val theme = LocalTheme.current
     val uri = androidx.compose.ui.platform.LocalUriHandler.current
     val ci = c.ci
@@ -203,7 +214,7 @@ internal fun CiCard(c: ProjectCardContent) {
         verticalAlignment = Alignment.CenterVertically,
         horizontalArrangement = Arrangement.spacedBy(theme.spacingSmall),
     ) {
-        if (ci.tone == CiCardTone.NONE) {
+        if (ci.muted) {
             Text(ci.word, style = theme.small(color = theme.ciMuted))
         } else {
             Box(Modifier.size(10.dp).background(theme.ciDot(ci.tone), androidx.compose.foundation.shape.CircleShape))
@@ -215,6 +226,7 @@ internal fun CiCard(c: ProjectCardContent) {
             }
         }
     }
+    if (ci.note.isNotEmpty()) Text(ci.note, style = theme.small(color = theme.ciMuted))
     if (ci.fullLine.isNotEmpty()) {
         Row(verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.spacedBy(theme.spacingSmall)) {
             Text(
@@ -226,6 +238,12 @@ internal fun CiCard(c: ProjectCardContent) {
                 Link(CiCardContent.LINK_TITLE) { runCatching { uri.openUri(url) } }
             }
         }
+    }
+    if (ci.setUp) {
+        OutlinedButton(onClick = { model.askCiSetup(c.project, ci.hasWorkflow) }, modifier = Modifier.testTag("project-card:setup-ci:${c.project}")) { Text("Set up CI") }
+    }
+    if (ci.openChat) {
+        OutlinedButton(onClick = { model.openCiSetupChat(c.project) }, modifier = Modifier.testTag("project-card:setup-ci-open:${c.project}")) { Text("Open chat") }
     }
     }
 }

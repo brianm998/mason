@@ -210,4 +210,82 @@ final class ProjectViewTests: XCTestCase {
         XCTAssertEqual(c.ci.tone, .none)
         XCTAssertEqual(c.tone, .ok)
     }
+
+    // Task 4598: the Set up CI button.
+
+    private func setup(_ s: Mason_V1_CiSetup, state: String = "none", line: String = "") -> Mason_V1_CiStatus {
+        .with { $0.setup = s; $0.state = state; $0.line = line }
+    }
+
+    func testCiSetupOffersTheButtonOnlyWhenItCanHelp() {
+        let none = CiCardContent(setup(.none), canAct: true)
+        XCTAssertEqual(none.word, "No CI configured")
+        XCTAssertEqual(none.button, .setUp)
+
+        var running = ci("red")
+        running.setup = .settingUp
+        running.fullState = "red"; running.fullSha = "a1ad6d7abcdef"
+        let settingUp = CiCardContent(running, canAct: true)
+        XCTAssertEqual(settingUp.word, "Setting up")
+        XCTAssertEqual(settingUp.button, .openChat)
+        XCTAssertEqual(settingUp.tone, .none)
+        XCTAssertNil(settingUp.link)
+        XCTAssertEqual(settingUp.fullLine, "")
+
+        let off = CiCardContent(setup(.watchOff, state: "unknown", line: "CI is not watched: [watch.ci] is off"), canAct: true)
+        XCTAssertEqual(off.word, "CI is not watched: [watch.ci] is off")
+        XCTAssertEqual(off.button, .setUp)
+
+        for s in [Mason_V1_CiSetup.configured, .unavailable, .unspecified] {
+            var c = ci("green")
+            c.setup = s
+            let v = CiCardContent(c, canAct: true)
+            XCTAssertNil(v.button, "\(s)")
+            XCTAssertEqual(v.word, "Green", "\(s)")
+            XCTAssertNotNil(v.link, "\(s)")
+        }
+        // An older daemon sends no setup state, or no `ci` at all.
+        XCTAssertNil(ProjectCardContent(card(), canAct: true).ci.button)
+
+        for s in [Mason_V1_CiSetup.none, .settingUp, .watchOff] {
+            var c = card()
+            c.ci = setup(s)
+            XCTAssertNil(ProjectCardContent(c, canAct: false).ci.button, "\(s)")
+            XCTAssertNotNil(ProjectCardContent(c, canAct: true).ci.button, "\(s)")
+        }
+    }
+
+    func testSetUpCiAsksFirstAndYesStartsTheSession() {
+        let m = MonitorModel()
+        let log = Sent()
+        m.sender = { log.commands.append($0) }
+        m.project = "other"
+        m.askCiSetup(project: "app", hasWorkflow: false)
+        XCTAssertEqual(m.ciSetupAsk?.text, "This will start an LLM session to help set up CI for app. Continue?")
+        m.confirmCiSetup(false)
+        XCTAssertNil(m.ciSetupAsk)
+        XCTAssertTrue(log.commands.isEmpty)
+
+        m.askCiSetup(project: "app", hasWorkflow: true)
+        XCTAssertEqual(m.ciSetupAsk?.text,
+                       "app already has a CI workflow; MASON is not connected to it. "
+                           + "This will start an LLM session to help set up CI for app. Continue?")
+        m.confirmCiSetup(true)
+        XCTAssertEqual(log.commands.count, 1)
+        XCTAssertEqual(log.commands.last?.ciSetup.action, "start")
+        XCTAssertEqual(log.commands.last?.ciSetup.project, "app")
+        m.confirmCiSetup(true)
+        XCTAssertEqual(log.commands.count, 1, "the confirmation is spent")
+
+        XCTAssertFalse(m.openCiSetupChat(project: "app"), "no session listed")
+        m.header = .with {
+            $0.activeSessions = [
+                .with { $0.id = 1; $0.kind = "release-setup"; $0.label = "CI setup: app" },
+                .with { $0.id = 2; $0.kind = "ci-setup"; $0.label = "CI setup: other" },
+                .with { $0.id = 3; $0.kind = "ci-setup"; $0.label = "CI setup: app" },
+            ]
+        }
+        XCTAssertTrue(m.openCiSetupChat(project: "app"))
+        XCTAssertEqual(m.ownerSessionDialog, 3)
+    }
 }

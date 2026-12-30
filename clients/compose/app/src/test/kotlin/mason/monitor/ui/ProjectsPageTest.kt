@@ -118,6 +118,26 @@ class ProjectsPageTest {
         onNodeWithTag("project-card:ci-link:p-red").assertIsDisplayed()
         onNodeWithTag("project-card:ci-link:p-green").assertDoesNotExist()
         onNodeWithTag("project-card:ci-link:p-none").assertDoesNotExist()
+        onNodeWithTag("project-card:setup-ci:p-none").assertDoesNotExist()
+    }
+
+    @Test fun noCiOffersSetUpAndSettingUpOffersTheChat() = runComposeUiTest {
+        val m = MonitorModel().also { it.connected = true; it.isOwner = true }
+        val sent = mutableListOf<Command>()
+        m.sender = { sent += it }
+        fun ci(setup: mason.v1.CiSetup) = mason.v1.CiStatus(state = "none", setup = setup)
+        val cards = listOf(
+            card("bare", true, "ok").copy(ci = ci(mason.v1.CiSetup.CI_SETUP_NONE)),
+            card("busy", true, "ok").copy(ci = ci(mason.v1.CiSetup.CI_SETUP_SETTING_UP)),
+        )
+        setContent { CompositionLocalProvider(LocalTheme provides Theme(false, 1.0)) { ProjectCardsGrid(m, cards) } }
+        onNodeWithTag("project-card:setup-ci-open:busy").assertIsDisplayed()
+        onNodeWithTag("project-card:setup-ci:busy").assertDoesNotExist()
+        onNodeWithTag("project-card:setup-ci-open:bare").assertDoesNotExist()
+        onAllNodesWithText("Setting up", useUnmergedTree = true).assertCountEquals(1)
+        onNodeWithTag("project-card:setup-ci:bare").performClick()
+        onNodeWithTag("ci-setup-yes").performClick()
+        assertEquals("bare", sent.single().ci_setup?.project)
     }
 
     private fun ownerModel(mode: String = "remote") = MonitorModel().also {
