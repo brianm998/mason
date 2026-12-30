@@ -338,6 +338,15 @@ struct LandingQueueContent: View {
     @ViewBuilder private func queue(_ card: Mason_V1_ProjectLanding) -> some View {
         let groups = LandingCards.plannedGroups(card)
         let rest = LandingCards.unplanned(card)
+        // #4284: what the project card says in one line each, in full, and its landing settings.
+        ForEach(LandingCards.problems(card)) { p in
+            LandingProblemText(model: model, project: project, problem: p)
+        }
+        if let settings = LandingCards.settingsText(card) {
+            Text(settings).font(theme.small()).foregroundStyle(theme.muted)
+                .fixedSize(horizontal: false, vertical: true)
+                .accessibilityIdentifier("landing-queue-settings:\(project)")
+        }
         if !model.project.isEmpty && model.project != project {
             // The daemon sends only the selected project's landing view, so nothing is known here.
             Text("Select \(project) or all projects to see its queue.").font(theme.body()).foregroundStyle(theme.muted)

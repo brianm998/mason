@@ -5,7 +5,7 @@ import MasonProtocol
 import MasonTokens
 
 /// The pure layout rules of the Landing page's cards (#1569): which projects get a card, in
-/// what order, which are only listed in the Waiting card, how wide a card is, and how the
+/// what order, which are only named on the idle line, how wide a card is, and how the
 /// queued tasks are grouped under the daemon's planned groups. No views.
 public enum LandingCards {
     /// Tasks in a running batch.
@@ -23,7 +23,7 @@ public enum LandingCards {
         landingCount(c) + queuedCount(c) + c.debts.count
     }
 
-    /// Nothing landing, nothing queued, no debt: the project is only listed in Waiting.
+    /// Nothing landing, nothing queued, no debt: the project is only named on the idle line.
     /// A freeze keeps its own card: the owner has to see why landing stopped.
     public static func isIdle(_ c: Mason_V1_ProjectLanding) -> Bool { weight(c) == 0 && c.freezes.isEmpty }
 
@@ -42,7 +42,7 @@ public enum LandingCards {
     public static func holdLines(_ c: Mason_V1_ProjectLanding) -> [String] { c.holds.filter { !$0.isEmpty } }
 
     /// The cards to draw, most content first (ties by name, so the order is stable), and the
-    /// names of the idle projects (by name) for the Waiting card.
+    /// names of the idle projects (by name) for the idle line.
     public static func layout(_ cards: [Mason_V1_ProjectLanding]) -> (cards: [Mason_V1_ProjectLanding], waiting: [String]) {
         let busy = cards.filter { !isIdle($0) }.sorted {
             let (a, b) = (weight($0), weight($1))
@@ -60,6 +60,64 @@ public enum LandingCards {
     /// "2 fixed tests being confirmed on develop (#7 17/20, #9 1/20)" (#4728), or nil when none is.
     public static func developConfirming(_ c: Mason_V1_ProjectLanding) -> String? {
         c.developConfirming.isEmpty ? nil : c.developConfirming
+    }
+
+    /// "Idle: disk_free, djukebox": the line under the cards; nil when no project is idle.
+    public static func idleLine(_ names: [String]) -> String? {
+        names.isEmpty ? nil : "Idle: " + names.joined(separator: ", ")
+    }
+
+    // MARK: a project's problems (#4284)
+
+    /// One thing wrong (or being confirmed) with a project: its card says it on one line, cut
+    /// where it does not fit, and its queue page says all of it.
+    public struct Problem: Equatable, Sendable, Identifiable {
+        public enum Kind: String, Equatable, Sendable {
+            case drain, developRed, developConfirming, freeze, hold, settings
+        }
+        public let kind: Kind
+        /// Stable within one card.
+        public let id: String
+        /// All of it, possibly several lines.
+        public let full: String
+        /// The card's line: the whole text with its line breaks taken out.
+        public var line: String {
+            full.split(whereSeparator: \.isNewline).joined(separator: " · ")
+        }
+        /// Drawn in the attention colour; a confirmation is only news.
+        public var attention: Bool { kind != .developConfirming }
+    }
+
+    /// The project's problems, in the order they are drawn. A hold that only repeats a freeze
+    /// is left out.
+    public static func problems(_ c: Mason_V1_ProjectLanding) -> [Problem] {
+        var out: [Problem] = []
+        func add(_ kind: Problem.Kind, _ full: String?, _ n: Int = 0) {
+            if let full { out.append(Problem(kind: kind, id: "\(kind.rawValue):\(n)", full: full)) }
+        }
+        add(.drain, drainHold(c))
+        add(.developRed, developRed(c))
+        add(.developConfirming, developConfirming(c))
+        for (n, f) in c.freezes.enumerated() {
+            add(.freeze, (["Frozen: \(f.reason)"] + freezeLines(f)).joined(separator: "\n"), n)
+        }
+        let frozen = Set(c.freezes.map { "frozen: \($0.reason)" })
+        for (n, h) in holdLines(c).filter({ !frozen.contains($0) }).enumerated() {
+            add(.hold, "Held: \(h)", n)
+        }
+        add(.settings, c.modeError.isEmpty ? nil : "Landing settings: \(c.modeError)")
+        return out
+    }
+
+    /// The landing settings in words, for the top of the queue page; nil for the defaults.
+    public static func settingsText(_ c: Mason_V1_ProjectLanding) -> String? {
+        c.mode.isEmpty || c.mode == "default" ? nil : c.mode
+    }
+
+    /// "1 debt" / "3 debts": the card's link to the debts page; nil without debts.
+    public static func debtsLink(_ c: Mason_V1_ProjectLanding) -> String? {
+        let n = c.debts.count
+        return n == 0 ? nil : "\(n) debt\(n == 1 ? "" : "s")"
     }
 
     // MARK: batch cards (#4282)
@@ -120,8 +178,6 @@ public enum LandingCards {
     public static let initialWidth = Double(MasonTokens.sizeSidebarWidth) * 1.15
     public static let minWidth = Double(MasonTokens.sizeSidebarWidthMin)
     public static let maxWidth = 900.0
-    /// The key the Waiting card's width is kept under (not a project name: it has a space).
-    public static let waitingKey = "waiting card"
 
     public static func clampWidth(_ w: Double) -> Double {
         guard w.isFinite else { return initialWidth }
@@ -348,7 +404,7 @@ public enum LandingCards {
 }
 
 extension MonitorModel {
-    /// A card's kept width (the Waiting card under `LandingCards.waitingKey`).
+    /// A card's kept width.
     public func landingCardWidth(_ key: String) -> Double { LandingCards.width(key, prefs) }
 
     @discardableResult
