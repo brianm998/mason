@@ -44,6 +44,26 @@ final class ProvidersTests: XCTestCase {
         XCTAssertTrue(ProviderCard(p, timeZone: utc).availabilityText.hasPrefix("waiting until "))
     }
 
+    // Task 4594: the pacing and moved-sessions words are the daemon's.
+    func testPacingAndMovedWords() {
+        var p = status("a")
+        p.paced = true
+        p.pacingText = "Pacing: usage window will not last"
+        p.movedText = "Claude is out until 21:10; 9 sessions moved to Codex"
+        let c = ProviderCard(p, timeZone: utc)
+        XCTAssertEqual(c.availabilityText, "Pacing: usage window will not last")
+        XCTAssertTrue(c.paced)
+        XCTAssertEqual(c.movedText, "Claude is out until 21:10; 9 sessions moved to Codex")
+        // Set aside: still accepting, with the daemon's sentence.
+        p.paced = false
+        p.pacingText = "Climbing fast; used because the other accounts are out"
+        XCTAssertEqual(ProviderCard(p, timeZone: utc).availabilityText, p.pacingText)
+        XCTAssertFalse(ProviderCard(p, timeZone: utc).paced)
+        // A held account says its hold, not the pacing.
+        p.availability = "paused"
+        XCTAssertEqual(ProviderCard(p, timeZone: utc).availabilityText, "paused")
+    }
+
     func testCostingExtraAndAdapterModel() {
         var p = status("a", billing: "subscription", overage: "allow")
         p.costsExtraNow = true

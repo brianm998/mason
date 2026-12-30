@@ -65,7 +65,30 @@ pub struct Facts<'a> {
     pub sessions_used: u32,
     /// 0: no limit set.
     pub sessions_limit: u32,
+    /// The hold's check is due and no session runs it yet: the next one will try the account.
+    pub check_due: bool,
     pub now_ms: u64,
+}
+
+/// Said of a held account whose check is due (task 4594).
+pub const NEXT_SESSION_TRIES: &str = "the next session will try it";
+
+/// What a card says of pacing: whether new work is held back, and the sentence. `words` is what
+/// pacing says of the account ([`Daemon::pacing_words`](crate::daemon::Daemon::pacing_words));
+/// `lifted`: it is used all the same. Only an account that would take work is paced: a hold,
+/// a full account or an outage says its own.
+pub fn pacing(state: State, words: Option<&str>, lifted: bool) -> (bool, String) {
+    match words {
+        Some(w) if state == State::Accepting => {
+            if lifted {
+                (false, w.to_string())
+            } else {
+                let why = w.strip_prefix("Held: ").unwrap_or(w);
+                (true, format!("Pacing: {why}"))
+            }
+        }
+        _ => (false, String::new()),
+    }
 }
 
 /// The one place the state is computed.
@@ -94,7 +117,10 @@ pub fn availability(f: &Facts) -> Availability {
             _ => State::Waiting,
         };
         let reason = if h.why.is_empty() {
+            // `describe` says itself when the check is due.
             crate::holds::describe(h, f.now_ms)
+        } else if f.check_due {
+            format!("{}; {NEXT_SESSION_TRIES}", h.why)
         } else {
             h.why.clone()
         };
@@ -150,6 +176,7 @@ mod tests {
             server: Server::Unknown,
             sessions_used: 0,
             sessions_limit: 2,
+            check_due: false,
             now_ms: NOW,
         }
     }
@@ -314,5 +341,51 @@ mod tests {
         assert!(!cost(Billing::Free));
         assert!(!cost(Billing::Credits));
         assert!(!cost(Billing::Subscription));
+    }
+
+    #[test]
+    fn a_paced_account_is_reported_as_pacing_with_its_reason() {
+        let held = "Held: usage window will not last (47%); new tasks start when the pace allows";
+        assert_eq!(
+            pacing(State::Accepting, Some(held), false),
+            (
+                true,
+                "Pacing: usage window will not last (47%); new tasks start when the pace allows"
+                    .into()
+            )
+        );
+        // Set aside because the others are out: said, but not held back.
+        let lifted = "Climbing fast (47%); used because the other accounts are out";
+        assert_eq!(
+            pacing(State::Accepting, Some(lifted), true),
+            (false, lifted.into())
+        );
+        assert_eq!(
+            pacing(State::Accepting, None, false),
+            (false, String::new())
+        );
+    }
+
+    #[test]
+    fn a_held_account_stays_held_and_says_when_it_is_tried() {
+        for state in [State::Waiting, State::Paused, State::Down, State::Full] {
+            let got = pacing(state, Some("Held: pace"), false);
+            assert_eq!(got, (false, String::new()), "{state:?}");
+        }
+        let mut h = hold("limit", None);
+        h.why = "usage limit".into();
+        let said = |check_due| {
+            availability(&Facts {
+                hold: Some(&h),
+                check_due,
+                ..facts()
+            })
+        };
+        assert_eq!(said(false).reason, "usage limit");
+        assert_eq!(said(true).state, State::Waiting);
+        assert_eq!(
+            said(true).reason,
+            "usage limit; the next session will try it"
+        );
     }
 }

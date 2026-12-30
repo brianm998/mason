@@ -1442,6 +1442,7 @@ fn start_elsewhere(c: &Ctx) {
     let said = format!("moved from {from} ({why}) to {to}");
     c.d.progress_report(c.run, |p, now| p.set_message(&said, now));
     c.d.record_account(c.task, &to);
+    crate::moves::record_moved(&c.d, &from, &to);
     tracing::info!(task = c.task.0, %from, %to, "{said}");
     c.d.provider_waits.end(c.task.0);
     c.agent_wait.store(true, Ordering::SeqCst);
@@ -9619,6 +9620,7 @@ fn move_session(c: &Ctx, from: &str, to: &str) {
     let _ = std::fs::write(dir.join(RETRY_NOTE), note);
     crate::moves::count_move(&dir);
     c.d.record_account(c.task, to);
+    crate::moves::record_moved(&c.d, from, to);
     let said = format!("moved from {from} ({why}) to {to}");
     c.d.progress_report(c.run, |p, now| p.set_message(&said, now));
     tracing::info!(task = c.task.0, %from, %to, "{said}");

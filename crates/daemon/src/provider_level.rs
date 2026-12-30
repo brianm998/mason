@@ -44,6 +44,13 @@ pub struct Facts {
     pub windows: Vec<Win>,
     pub spend: Option<Spend>,
     pub sessions_limit: u32,
+    /// New work is held back for pacing, and the sentence (see [`crate::availability::pacing`]).
+    pub paced: bool,
+    pub pacing_text: String,
+    /// The hold's check is due and no session runs it yet.
+    pub check_due: bool,
+    /// The sentence saying how many sessions moved off the account, or "".
+    pub moved_text: String,
     /// The hold behind a pause or an outage: its kind, since, and next probe (epoch ms).
     pub hold_kind: String,
     pub hold_since_ms: Option<u64>,
@@ -52,6 +59,48 @@ pub struct Facts {
     pub login: String,
     /// The local offset from UTC in minutes, for the clock times in the text.
     pub tz_min: i32,
+}
+
+/// "Claude is out until 21:10; 9 sessions moved to Codex", or "" when none moved. `to` is the
+/// sessions moved by destination label; `paused`: the owner's own hold, not a provider's.
+pub fn moved_sentence(
+    label: &str,
+    paused: bool,
+    until_ms: Option<u64>,
+    to: &[(String, u32)],
+    now: u64,
+    tz_min: i32,
+) -> String {
+    let total: u32 = to.iter().map(|(_, n)| n).sum();
+    if total == 0 {
+        return String::new();
+    }
+    let out = if paused { "is paused" } else { "is out" };
+    let when = match until_ms {
+        Some(u) if u > now * 1000 => {
+            // A bare clock time names the wrong day past the next 24 hours.
+            let at = if u / 1000 - now < 86_400 {
+                words::clock(u / 1000, tz_min)
+            } else {
+                mason_core::local_time::day_hm(u, tz_min)
+            };
+            format!(" until {at}")
+        }
+        _ if paused => String::new(),
+        _ => ", reset time unknown".into(),
+    };
+    let sessions = if total == 1 { "session" } else { "sessions" };
+    let moved = match to {
+        [(one, _)] => format!("moved to {one}"),
+        many => format!(
+            "moved: {}",
+            many.iter()
+                .map(|(a, n)| format!("{n} to {a}"))
+                .collect::<Vec<_>>()
+                .join(", ")
+        ),
+    };
+    format!("{label} {out}{when}; {total} {sessions} {moved}")
 }
 
 /// Whether one window is running low: the provider's own warning, or `warn_at` reached. The
@@ -82,8 +131,30 @@ fn window_figures(ws: &[Win]) -> String {
 }
 
 /// The level and its hover text. Levels: `ok`, `low`, `extra`, `full`, `waiting`, `paused`,
-/// `down`, `not_logged_in`, `unknown`.
+/// `down`, `not_logged_in`, `unknown`. A paced account is `waiting`: new work waits.
 pub fn level(f: &Facts, now: u64) -> (&'static str, String) {
+    let (level, mut text) = base_level(f, now);
+    let mut add = |sentence: &str| {
+        if !sentence.is_empty() {
+            text = format!("{text} {}.", sentence.trim_end_matches('.'));
+        }
+    };
+    if f.check_due && matches!(level, "waiting" | "down" | "not_logged_in") {
+        let next = crate::availability::NEXT_SESSION_TRIES;
+        // The reason may say it already.
+        if !f.reason.contains(next) || level == "not_logged_in" {
+            add("The next session will try it");
+        }
+    }
+    add(&f.moved_text);
+    // Set aside: the account is used, and the sentence says why pacing does not hold it.
+    if !f.paced && f.availability == "accepting" {
+        add(&f.pacing_text);
+    }
+    (level, text)
+}
+
+fn base_level(f: &Facts, now: u64) -> (&'static str, String) {
     let now_ms = now * 1000;
     let wait = |until_ms: Option<u64>| match until_ms {
         Some(u) if u > now_ms => format!(
@@ -94,6 +165,12 @@ pub fn level(f: &Facts, now: u64) -> (&'static str, String) {
         _ => String::new(),
     };
     match f.availability.as_str() {
+        "accepting" if f.paced => {
+            return (
+                "waiting",
+                format!("{}.", f.pacing_text.trim_end_matches('.')),
+            );
+        }
         "accepting" => {}
         "full" => {
             let why = if f.sessions_limit > 0 {
@@ -503,5 +580,105 @@ mod tests {
             ..base()
         };
         assert_eq!(level(&f, NOW).0, "paused");
+    }
+
+    #[test]
+    fn a_paced_account_waits_and_a_held_one_stays_held() {
+        let f = Facts {
+            paced: true,
+            pacing_text: "Pacing: the window will not last".into(),
+            ..base()
+        };
+        assert_eq!(
+            level(&f, NOW),
+            ("waiting", "Pacing: the window will not last.".into())
+        );
+        let held = Facts {
+            availability: "paused".into(),
+            reason: "held".into(),
+            ..f
+        };
+        assert_eq!(level(&held, NOW), ("paused", "Paused: held.".into()));
+        let lifted = Facts {
+            pacing_text: "Climbing fast; used because the other accounts are out".into(),
+            ..base()
+        };
+        assert_eq!(
+            level(&lifted, NOW),
+            (
+                "ok",
+                "Can take work: 5-hour 41%, weekly 22%. \
+                 Climbing fast; used because the other accounts are out."
+                    .into()
+            )
+        );
+    }
+
+    #[test]
+    fn a_due_check_and_the_moved_sessions_are_said() {
+        let f = Facts {
+            availability: "waiting".into(),
+            reason: "rate limited".into(),
+            windows: vec![],
+            check_due: true,
+            moved_text: "Claude is out, reset time unknown; 2 sessions moved to Codex".into(),
+            ..base()
+        };
+        assert_eq!(
+            level(&f, NOW).1,
+            "Waiting: rate limited. The next session will try it. \
+             Claude is out, reset time unknown; 2 sessions moved to Codex."
+        );
+    }
+
+    #[test]
+    fn the_moved_sentence_names_the_time_and_where_to() {
+        let to = |v: &[(&str, u32)]| -> Vec<(String, u32)> {
+            v.iter().map(|(a, n)| (a.to_string(), *n)).collect()
+        };
+        // NOW is 08:00 UTC.
+        assert_eq!(
+            moved_sentence(
+                "Claude",
+                false,
+                Some((NOW + 4200) * 1000),
+                &to(&[("Codex", 9)]),
+                NOW,
+                0
+            ),
+            "Claude is out until 09:10 UTC; 9 sessions moved to Codex"
+        );
+        assert_eq!(
+            moved_sentence("Claude", false, None, &to(&[("Codex", 1)]), NOW, 0),
+            "Claude is out, reset time unknown; 1 session moved to Codex"
+        );
+        assert_eq!(
+            moved_sentence(
+                "Claude",
+                true,
+                None,
+                &to(&[("Codex", 2), ("Local", 1)]),
+                NOW,
+                0
+            ),
+            "Claude is paused; 3 sessions moved: 2 to Codex, 1 to Local"
+        );
+        // More than a day away: the weekday too.
+        let far = moved_sentence(
+            "Claude",
+            false,
+            Some((NOW + 3 * 86400) * 1000),
+            &to(&[("Codex", 1)]),
+            NOW,
+            0,
+        );
+        assert!(
+            far.starts_with(&format!(
+                "Claude is out until {}",
+                mason_core::local_time::day_hm((NOW + 3 * 86400) * 1000, 0)
+            )),
+            "{far}"
+        );
+        assert_eq!(moved_sentence("Claude", false, None, &[], NOW, 0), "");
     }
 }
