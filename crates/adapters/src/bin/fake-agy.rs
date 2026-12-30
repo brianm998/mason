@@ -169,7 +169,13 @@ fn main() {
             out(&json!({"type": "error", "severity": "warning",
                 "message": format!("Retrying... {}/5", r["attempt"])}));
         } else if let Some(cmd) = a.get("sh").and_then(Value::as_str) {
-            let _ = std::process::Command::new("sh").args(["-c", cmd]).status();
+            let mut st = std::process::Command::new("sh");
+            st.args(["-c", cmd]);
+            // A model that does what it is told signs with the line it was given.
+            if let Some(line) = mason_adapters::standin::told_line(&prompt) {
+                mason_adapters::standin::sign_commits(&mut st, &line);
+            }
+            let _ = st.status();
             items += 1;
             out(
                 &json!({"type": "tool_use", "tool_name": "run_shell_command",

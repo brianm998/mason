@@ -26,14 +26,14 @@ struct HomeLandingPreview: View {
                 let columns = [GridItem(size, spacing: theme.spacing, alignment: .topLeading)]
                 LazyVGrid(columns: columns, alignment: .leading, spacing: theme.spacing) {
                     ForEach(preview.projects, id: \.name) { project in
-                        HomeLandingProject(model: model, project: project, compact: compact)
+                        HomeLandingProject(model: model, project: project)
                     }
                 }
             }
             if preview.moreProjects > 0 {
                 Text("+\(preview.moreProjects) more projects").font(theme.small()).foregroundStyle(theme.muted)
             }
-            if let line = preview.waitingLine {
+            if let line = preview.idleLine {
                 Text(line).font(theme.body()).foregroundStyle(theme.muted)
             }
         }
@@ -42,16 +42,14 @@ struct HomeLandingPreview: View {
 
 private struct HomeLandingProject: View {
     @Environment(\.theme) private var theme
-    @State private var width: CGFloat?
     let model: MonitorModel
     let project: LandingPreview.Project
-    let compact: Bool
+
+    private func open() { model.openLanding(project: project.name) }
 
     var body: some View {
         VStack(alignment: .leading, spacing: theme.spacingSmall) {
-            Button {
-                model.openLanding(project: project.name)
-            } label: {
+            Button(action: open) {
                 VStack(alignment: .leading, spacing: theme.spacingSmall) {
                     HStack {
                         Text(project.name).font(theme.body(.semibold))
@@ -59,10 +57,6 @@ private struct HomeLandingProject: View {
                         Image(systemName: "chevron.right").font(theme.small()).foregroundStyle(theme.muted)
                     }
                     TestingPausedPill(model: model, project: project.name)
-                    Text("\(project.queuedCount) queued").font(theme.small()).foregroundStyle(theme.muted)
-                    ForEach(Array(project.attentionLines.enumerated()), id: \.offset) { _, line in
-                        Text(line).font(theme.small()).foregroundStyle(theme.attention)
-                    }
                 }
                 .multilineTextAlignment(.leading)
                 .contentShape(Rectangle())
@@ -72,42 +66,35 @@ private struct HomeLandingProject: View {
             .accessibilityIdentifier("home:landing-project:\(project.name)")
             ExpressButton(model: model, project: project.name)
 
-            // A click on a batch line opens that batch's page (#2988).
-            ForEach(Array(project.batchSummaries.enumerated()), id: \.offset) { i, summary in
-                Button {
-                    if i < project.batchIds.count { model.go(.landingBatch(project.batchIds[i])) }
-                } label: {
-                    Text(summary).font(theme.small())
-                        .foregroundStyle(batchSeverityColor(i < project.batchSeverities.count ? project.batchSeverities[i] : "", theme))
-                        .frame(maxWidth: .infinity, alignment: .leading).contentShape(Rectangle())
-                }
-                .buttonStyle(.plain)
-                .accessibilityIdentifier("home:landing-batch:\(i < project.batchIds.count ? project.batchIds[i] : 0)")
+            ForEach(project.problems) { p in
+                LandingProblemText(model: model, project: project.name, problem: p, oneLine: true)
             }
-
-            ForEach(project.batches.filter { !$0.steps.isEmpty }, id: \.id) { b in
-                LandingStepStripView(batch: b, compact: compact, epoch: model.landingEpoch)
+            // The Landing page's own card, so a batch looks and opens the same in both places.
+            ForEach(project.batches, id: \.id) { card in
+                LandingBatchCard(model: model, card: card)
             }
-
-            ForEach(Array(project.githubHeaders.enumerated()), id: \.offset) { _, g in
-                GithubHeaderLink(first: g.first, rest: g.rest)
+            if project.moreBatches > 0 {
+                link("+\(project.moreBatches) more batches", id: "home:landing-more-batches:\(project.name)")
             }
-
-            ForEach(project.tasks, id: \.task) { item in
-                TaskCard(content: LandingCards.taskContent(item), size: compact ? .m : .s,
-                         width: width, model: model, open: { model.go(.task($0)) })
-            }
-            if project.moreTasks > 0 {
-                Text("+\(project.moreTasks)").font(theme.small()).foregroundStyle(theme.muted)
-            }
+            link("\(project.queuedCount) queued", id: "home:landing-queued:\(project.name)")
         }
         .frame(maxWidth: .infinity, alignment: .leading)
-        .onGeometryChange(for: CGFloat.self) { $0.size.width } action: { width = $0 }
         .padding(theme.spacing)
         .background {
             RoundedRectangle(cornerRadius: 8).fill(theme.accent.opacity(0.06))
-                .onTapGesture { model.openLanding(project: project.name) }
+                .onTapGesture(perform: open)
                 .accessibilityHidden(true)
         }
+    }
+
+    /// A muted line that opens the project on the Landing page.
+    private func link(_ text: String, id: String) -> some View {
+        Button(action: open) {
+            Text(text).font(theme.small()).foregroundStyle(theme.muted)
+                .frame(maxWidth: .infinity, alignment: .leading).contentShape(Rectangle())
+        }
+        .buttonStyle(.plain)
+        .touchTarget()
+        .accessibilityIdentifier(id)
     }
 }

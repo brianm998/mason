@@ -266,6 +266,7 @@ pub const ROUTES: &[(&str, &str, Rule)] = &[
     ("POST", "/projects/{name}/reload", OwnerOnly),
     ("POST", "/projects/{name}/ci/setup/start", OwnerOnly),
     ("POST", "/projects/{name}/ci/setup/open", OwnerOnly),
+    ("POST", "/projects/{name}/ci/setup/connect", OwnerOnly),
     (
         "POST",
         "/projects/{name}/problems/{key}/diagnose",
@@ -365,6 +366,8 @@ pub const ROUTES: &[(&str, &str, Rule)] = &[
     ("GET", "/providers", Read),
     ("POST", "/providers", OwnerOnly),
     ("GET", "/providers/adapters", Read),
+    ("GET", "/providers/live", Read),
+    ("DELETE", "/providers/live", OwnerOnly),
     ("POST", "/providers/order", OwnerOnly),
     ("POST", "/providers/mapping/{adapter}", OwnerOnly),
     ("POST", "/providers/reload", OwnerOnly),

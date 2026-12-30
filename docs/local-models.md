@@ -13,11 +13,15 @@ billing  = "free"                      # required for a local account
 server   = "ollama"                    # ollama | llamacpp | openai
 endpoint = "http://127.0.0.1:11434"    # plain http; a trailing /v1 is dropped
 model    = "qwen3-coder:30b"           # the name the server knows
+co_author = "Qwen3-Coder <noreply@qwen.ai>"   # required: the model its commits are credited to
 # sessions = 1                         # the default for a local account
 # tier = "local", where = "local"      # the defaults when `server` is set
 ```
 
 Point a project at it with `account = "local"` in the project file.
+
+Without `co_author` the file still loads and the other accounts work, but this account takes no
+session: `mason provider list`, `mason doctor` and the Providers screens show the key to add.
 
 ## What a session gets
 
@@ -89,6 +93,7 @@ and in `providers.toml` an account that names the node instead of an `endpoint`:
 adapter = "claude"
 billing = "free"
 node    = "marmot"                # server, model and address come from [nodes.marmot.llm]
+co_author = "Qwen3-Coder <noreply@qwen.ai>"   # required (task 4741)
 # model = "other-model"           # optional: another model on the same server
 ```
 
@@ -122,6 +127,52 @@ candidate (same `node`, different `model`), run `mason provider bench <account>`
 256 GB `jobs_while_loaded` can stay high, since the model leaves most of the memory and CPU free.
 Which model wins is not known; nothing here was measured.
 
+## What the server does now: `GET /providers/live`
+
+The daemon reads every local model account (`server` + `endpoint` + `model`, or `node`) from one
+thread: every 5 s while the account has a session or a client asked in the last 30 s, else every
+60 s, with a 1 s limit on each request. It keeps 10 minutes of GPU and CPU points in memory and
+stores nothing. `GET /providers/live` answers from the last reading, `mason provider list` prints
+one line of it, and `GET /providers` lists no subscription windows for these accounts (they have
+none). A figure that is not given is absent (its `has_*` flag is false), never 0.
+
+### The server's figures
+
+| `server`   | read from | gives |
+|------------|-----------|-------|
+| `openai`   | oMLX's `/api/status`, `/v1/models/status`, `/health` (no login) | model loaded, loaded models, uptime, requests running and waiting, model memory used and its cap, the server's average prompt and generation speed, totals, the process id |
+| `ollama`   | `/api/ps` | model loaded, loaded models, memory used (`size_vram`) |
+| `llamacpp` | `/slots`, `/metrics` (only when the server has them on: `--slots`, `--metrics`) | requests running and waiting, average speeds, totals |
+| `mlx`      | nothing | up or down only |
+
+An `openai` server without `/api/status` (vLLM and the like) gives up or down only. Up or down and
+the reason come from the availability probe above.
+
+- **Last stretch speed** (`last_generation_tps`, `last_prompt_tps`): the change of the server's
+  token totals, which move when a request ends, over the time since the last reading that found
+  it idle. It includes reading the prompt and up to one reading interval, so it reads low.
+- **Cache share**: cached tokens over prompt tokens, from the totals.
+- **Context**: the input tokens of the newest message of the account's newest running session,
+  against the account's `context`.
+
+### The process and the GPU (a server on this machine)
+
+A server on a loopback `endpoint` is measured. Its process id is oMLX's `/health` `pid`, else the
+listener on the endpoint's port (`lsof` on macOS, `/proc` on Linux). Its children are included.
+
+- **CPU**: the processor time used between two readings (`proc_pid_rusage`, `/proc/<pid>/stat`),
+  in cores and as a share of the whole machine. **Memory**: the physical footprint.
+- **GPU** (macOS only): `ioreg -r -c IOAccelerator -d 2 -w0 -l`, no root. The process's share is
+  the change of its clients' `accumulatedGPUTime` over the wall time; a counter that went down
+  (a client went away) gives no figure for that reading. The machine's figure is
+  `Device Utilization %` from the same call.
+- Linux and Windows give no GPU figures; Windows gives no process figures.
+- Two accounts served by one process both get its figures, with `shared_with` naming the other:
+  a process's GPU and CPU cannot be split between its models.
+
+A server elsewhere (a `node` account, or an `endpoint` that is not loopback) gives its own figures;
+the process and GPU ones are absent with `on <host>, not measured from here`.
+
 ## Measuring: `mason provider bench <account>`
 
 For a model account (`server` + `endpoint`, or `node`). It runs, in order:
@@ -134,10 +185,12 @@ For a model account (`server` + `endpoint`, or `node`). It runs, in order:
    `--server-only` skips them; `--deadline SECS` limits each (default 900).
 
 Each run is one line in `<data dir>/bench/<account>.jsonl`; the decode speed is written into the
-account's `speed_tps` in `providers.toml` (comments kept); `mason doctor` shows the last three runs
+account's `speed_tps` in `providers.toml` (comments kept) and the daemon is asked to reload the
+providers (if it does not answer, the command says so); `mason doctor` shows the last three runs
 of each model account. Run it by hand: it uses the model for several minutes.
 
 ## Not verified
 
 No real Ollama, llama.cpp or MLX server was run against this; the probes and the Messages API
 use are from the servers' documentation as the task gave it. The tests use loopback stand-ins.
+The figures of `GET /providers/live` were likewise not read from a running model server.

@@ -424,10 +424,11 @@ fn repo_facts(p: &crate::config::ProjectCfg) -> RepoFacts {
     facts
 }
 
-/// The CI card: what the base-branch watch read at its last poll, never a request of its own.
-/// A project with no `[ci]` has none; a `github-actions` one with the watch off says so; any
-/// other with no reading yet is `unknown`.
-fn ci_card(d: &Daemon, p: &crate::config::ProjectCfg) -> CiStatus {
+/// What the CI card reads of the watch's last poll, and whether the watch is off.
+pub(crate) fn ci_reading(
+    d: &Daemon,
+    p: &crate::config::ProjectCfg,
+) -> (crate::ci_card::Reading, bool) {
     let interval = p.services.ci.as_ref().map_or(20, |c| c.poll_s);
     let saved = crate::ci_watch::load(d, &p.id);
     let pid = d.project_id_by_name(&p.id);
@@ -446,6 +447,15 @@ fn ci_card(d: &Daemon, p: &crate::config::ProjectCfg) -> CiStatus {
             interval,
         )
     };
+    (r, watch_off)
+}
+
+/// The CI card: what the base-branch watch read at its last poll, never a request of its own.
+/// A project with no `[ci]` has none; a `github-actions` one with the watch off says so; any
+/// other with no reading yet is `unknown`.
+fn ci_card(d: &Daemon, p: &crate::config::ProjectCfg) -> CiStatus {
+    let pid = d.project_id_by_name(&p.id);
+    let (r, watch_off) = ci_reading(d, p);
     let repo = repo_facts(p);
     let setting_up = pid.is_some_and(|pid| {
         d.store
@@ -453,7 +463,7 @@ fn ci_card(d: &Daemon, p: &crate::config::ProjectCfg) -> CiStatus {
             .unwrap_or_default()
             .iter()
             .any(|s| s.kind == crate::ci_setup::KIND && s.project == Some(pid.0))
-    });
+    }) && !crate::ci_connect::has_first_reading(d, p);
     let setup = if setting_up {
         CiSetup::SettingUp
     } else if watch_off {

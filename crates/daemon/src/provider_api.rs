@@ -95,6 +95,7 @@ fn commit(d: &Arc<Daemon>, text: &str) -> Result<Vec<Account>, ApiError> {
     d.broker
         .sync_llm_accounts(&accounts, d.cfg.max_concurrent as u32);
     d.poke();
+    crate::locallive::ensure(d);
     Ok(accounts)
 }
 
@@ -113,6 +114,7 @@ pub fn reload_as(d: &Arc<Daemon>, who: &str) -> Result<usize, ApiError> {
     d.broker
         .sync_llm_accounts(&accounts, d.cfg.max_concurrent as u32);
     d.poke();
+    crate::locallive::ensure(d);
     if !who.is_empty() {
         crate::attention::intervene(
             d,
@@ -387,6 +389,14 @@ pub fn add(d: &Arc<Daemon>, who: &str, body: &Value) -> Result<Value, ApiError> 
     let _g = EDIT.lock().unwrap_or_else(|e| e.into_inner());
     let text = file_text(d)?;
     let new = providers::add_text(&text, name, &fields).map_err(bad)?;
+    let edited = providers::check_text(&new, &d.cfg.config_dir).map_err(bad)?;
+    if let Some(why) = edited
+        .iter()
+        .find(|a| a.name == name)
+        .and_then(|a| a.uncredited())
+    {
+        return Err(bad(why));
+    }
     let accounts = commit(d, &new)?;
     let a = accounts
         .iter()

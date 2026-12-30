@@ -87,6 +87,24 @@ final class ProjectsPageSnapshotTests: XCTestCase {
         XCTAssertNotEqual(images["red"], images["rerunning"])
         XCTAssertNotEqual(images["red"], images["green"])
         XCTAssertNotEqual(images["none"], images["unknown"])
+
+        // Task 4598: a project with no CI draws its button, and one being set up says so.
+        var bare = card("p", active: true, level: "ok")
+        bare.ci = .with { $0.state = "none"; $0.setup = .none }
+        var settingUp = bare
+        settingUp.ci.setup = .settingUp
+        let offered = render(dark: false, cards: [bare])
+        let underWay = render(dark: false, cards: [settingUp])
+        XCTAssertNotNil(offered)
+        XCTAssertNotNil(underWay)
+        XCTAssertNotEqual(offered, images["none"])
+        XCTAssertNotEqual(underWay, offered)
+        XCTAssertNotNil(render(dark: true, cards: [bare, settingUp]))
+        for c in [bare, settingUp] {
+            let view = ProjectCardView(model: ownerModel(), content: ProjectCardContent(c, canAct: true), card: c)
+                .frame(width: CGFloat(LandingCards.initialWidth))
+            XCTAssertNotNil(frames(of: view, width: CGFloat(LandingCards.initialWidth))["ci-setup:p"])
+        }
     }
 
     // MARK: layout (frames read from the views' own preferences; nothing is put on screen)

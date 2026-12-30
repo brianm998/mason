@@ -277,11 +277,12 @@ compose = "done"
 android = "done"
 
 [feature.home-landing-preview]
-description = "Home previews up to three Landing project cards in Landing order, with batch tasks, queued counts and holds. A project opens its card on Landing and a task opens its task page"
+description = "Home previews up to three Landing project cards in Landing order, each with its problems one line each, up to three running batches as the Landing page's compact batch cards, the count of further batches and the queued count, then a line naming the idle projects. A project opens its card on Landing and a batch card opens its batch page"
 swift = "done"
 ios = "done"
-compose = "done"
+compose = "todo"
 android = "done"
+platform_reason = "The Compose monitor still draws batch lines, step strips and task cards; its own task brings it the compact batch cards. The Android phone app's older preview (batch lines and task cards) has not moved to the compact cards either"
 
 [feature.home-compilation]
 description = "Home's Compilation section: what holds a compile slot (and how long it has used no CPU), what waits for one and why, in line order (a landing marked), the CPU reading, what the daemon stopped lately, and a stepper for how many compiles may run at once"
@@ -703,12 +704,12 @@ platform_reason = "The iPhone and iPad get the Project view in a follow-up; the 
 
 [feature.project-ci-setup]
 description = "A project card with no CI connected opens an owner chat with an agent that sets it up: it reads the workflows on the base branch and their recent runs, asks which is the gate (or proposes one when there is none), files one code task for the repository and says which [ci] lines to add to the registration"
-swift = "todo"
-compose = "todo"
+swift = "done"
+compose = "done"
 ios = "todo"
-android = "todo"
-android_reason = "The Android phone's read-only Project view gets the CI setup chat with the other clients"
-platform_reason = "The daemon and CLI have the chat; every client's entry point is a follow-up task"
+android = "n/a"
+android_reason = "The Android phone's Project view is read-only: it says a project with no CI is not set up and has no button"
+platform_reason = "The Compose desktop card has the button; the Mac and iPhone follow, and the Android phone is read-only"
 
 [feature.project-problem-fix]
 description = "Beside every red problem line of a project card a button that follows the problem's diagnosis: Fix (nobody is on it; starts a strongest-tier diagnosis), Diagnosing… with the elapsed time (opens the diagnosis session page: subject, model, state, live transcript, the card when ready, Talk to it), Make fixes (a sheet with the agent's plan, evidence and options; a code change offers File tasks, Fix now with standard agents and Fix now with the strongest agent, each with its model and the recommended route marked) and the fix task's number while a fix is under way"

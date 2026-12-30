@@ -399,6 +399,15 @@ pub fn consider(d: &Arc<Daemon>, project: ProjectId, scope: &str, tests: &[Strin
     consider_at(d, project, scope, tests, now_ms(), &fixes);
 }
 
+/// When task `n` was canceled, if it is.
+fn canceled_at(d: &Daemon, n: u64) -> Option<u64> {
+    let w = d.world().ok()?;
+    w.tasks
+        .get(&TaskId(n))
+        .filter(|t| t.state == State::Canceled)
+        .map(|t| t.state_entered_at.0)
+}
+
 /// `consider` at a given time, with the landed fix tasks of each test (`(task, landed_at_ms)`).
 pub fn consider_at(
     d: &Arc<Daemon>,
@@ -426,14 +435,24 @@ pub fn consider_at(
     let active = d.store.quarantined(now).unwrap_or_default();
     for (i, test) in tests.iter().enumerate() {
         let prior = fixes.get(i).map(Vec::as_slice).unwrap_or(&[]);
-        let fixed_at = prior.iter().map(|f| f.1).max().unwrap_or(0);
+        let active_one = active.iter().find(|q| q.0 == scope && &q.1 == test);
+        // On probation after a canceled fix: only flakes after the cancel count against it.
+        let canceled_at = active_one
+            .filter(|q| q.2 == OWNER && probation_of(&q.4).is_some())
+            .and_then(|q| canceled_at(d, task_in(&q.4)?));
+        let fixed_at = prior
+            .iter()
+            .map(|f| f.1)
+            .chain(canceled_at)
+            .max()
+            .unwrap_or(0);
         let (tasks, first) = flaked_after(&rows, scope, test, now, fixed_at);
         // A flake at the base counts as one task for each commit it was seen at (#4448).
         let at_base = base_flaked_after(&base_rows, scope, test, now, fixed_at);
         let commits: Vec<&str> = at_base.0.iter().map(String::as_str).collect();
         let count = tasks.len() + commits.len();
         let first = first.into_iter().chain(at_base.1).min();
-        if let Some(q) = active.iter().find(|q| q.0 == scope && &q.1 == test) {
+        if let Some(q) = active_one {
             // A flake during probation: the fix did not hold. Keep the quarantine, send the
             // test back as a task that names the earlier fix.
             if q.2 == OWNER && probation_of(&q.4).is_some() && count > 0 {
@@ -644,7 +663,13 @@ fn file_once(
     })
 }
 
-/// The automatic quarantines (`(suite, test, owner, expires, reason)`) whose task has landed and
+/// Whether a fix task in `state` will change nothing more: it landed, or was canceled (the passes
+/// on probation are then the only proof).
+pub fn fix_is_over(state: State) -> bool {
+    matches!(state, State::Landed | State::Canceled)
+}
+
+/// The automatic quarantines (`(suite, test, owner, expires, reason)`) whose task is over and
 /// that are not on probation yet.
 pub fn to_probation(
     quarantined: &[(String, String, String, u64, String)],
@@ -658,13 +683,14 @@ pub fn to_probation(
         .collect()
 }
 
-/// Put the automatic quarantines whose task has landed on probation. Called from the sweep.
+/// Put the automatic quarantines whose task has landed or was canceled on probation. Called from
+/// the sweep.
 pub fn lift_landed(d: &Arc<Daemon>) {
     let Ok(w) = d.world() else { return };
     start_probation(d, now_ms(), |t| {
         w.tasks
             .get(&TaskId(t))
-            .is_some_and(|t| t.state == State::Landed)
+            .is_some_and(|t| fix_is_over(t.state))
     });
 }
 
@@ -682,10 +708,10 @@ pub fn start_probation(d: &Arc<Daemon>, now: u64, landed: impl Fn(u64) -> bool) 
             OWNER,
             now + QUARANTINE_DAYS * DAY_MS,
             &with_probation(&row.4, 0),
-            "its fix landed: on probation until it has passed in later runs",
+            "its fix task is over: on probation until it has passed in later runs",
             now,
         );
-        tracing::info!(%suite, %test, "fix landed: quarantine on probation for {PROBATION_PASSES} passes");
+        tracing::info!(%suite, %test, "fix task over: quarantine on probation for {PROBATION_PASSES} passes");
     }
 }
 
@@ -804,6 +830,20 @@ mod tests {
             landed
         )
         .is_empty());
+        // A canceled task is over too; one still open is not.
+        let by_state = |n: u64| {
+            fix_is_over(match n {
+                5 => State::Canceled,
+                _ => State::Developing,
+            })
+        };
+        let auto = |n: u64| {
+            q(
+                "mason",
+                &format!("auto: flaky in 3 tasks since 2026-11-01; task #{n}"),
+            )
+        };
+        assert_eq!(to_probation(&[auto(5), auto(6)], by_state).len(), 1);
     }
 
     #[test]

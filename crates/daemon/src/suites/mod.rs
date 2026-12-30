@@ -3097,6 +3097,9 @@ pub struct OverRun {
     /// The failing tests of each red suite that named some (a red that read none, a build
     /// failure or a timeout has no entry): what a rerun or a bisect can run alone (#682).
     pub failing: std::collections::BTreeMap<String, Vec<String>>,
+    /// For each red CI job (by its name in `failed`): the failing tests its log names. Only
+    /// `blame-by-author` reads it; a CI job is no suite, so nothing can run these alone.
+    pub ci_failing: std::collections::BTreeMap<String, Vec<String>>,
     /// The suites that were stopped at their time limit with no failing test named, each with
     /// the tests still running at the kill (possibly none read): a timeout is not a red to
     /// bisect (s702).
