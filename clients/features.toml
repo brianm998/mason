@@ -512,7 +512,7 @@ platform_reason = "The Swift and iOS monitors have the page; the Compose monitor
 android_reason = "Not in the Android phone app yet: it has no landing project card or queue page for it"
 
 [feature.landing-develop-red]
-description = "Each project's landing card says what is known red on its base (\"develop red at <commit>: N tests (fix #A)\"), and each red test of a batch says what is known of it on the base"
+description = "Each project's landing card says what is known red on its base (\"develop red at <commit>: N tests (fix #A)\"), lists fixed tests still being confirmed on their own line (\"N fixed tests being confirmed on develop (#A 17/20)\"), and each red test of a batch says what is known of it on the base"
 swift = "done"
 compose = "done"
 ios = "done"

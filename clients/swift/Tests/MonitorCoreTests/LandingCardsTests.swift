@@ -36,6 +36,17 @@ final class LandingCardsTests: XCTestCase {
         XCTAssertEqual(LandingCards.drainHold(c), c.drainHold, "a freeze does not hide the drain")
     }
 
+    func testTheRedAndConfirmingLinesAreSeparate() {
+        var c = Mason_V1_ProjectLanding()
+        XCTAssertNil(LandingCards.developRed(c))
+        XCTAssertNil(LandingCards.developConfirming(c))
+        c.developConfirming = "1 fixed test being confirmed on develop (#7 17/20)"
+        XCTAssertNil(LandingCards.developRed(c))
+        XCTAssertEqual(LandingCards.developConfirming(c), c.developConfirming)
+        c.developRed = "develop red at 0123456789: 1 test (fix #9)"
+        XCTAssertEqual(LandingCards.developRed(c), c.developRed)
+    }
+
     /// The fixture of the exit test: a split batch, only queued tasks, an idle project.
     static func fixture() -> [Mason_V1_ProjectLanding] {
         var split = Mason_V1_ProjectLanding()

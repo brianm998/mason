@@ -381,6 +381,7 @@ pub(crate) fn targeted(
             tasks: &tasks,
             reds: &Default::default(),
             passed: &Default::default(),
+            regression: &Default::default(),
             overlap: None,
         };
         match crate::suites::landing_groups(&at, suite, &s, &lines, false) {

@@ -7599,13 +7599,11 @@ fn conflict_graph_lines(p: &Value) -> Vec<String> {
 }
 
 /// The project's known red set on its base (#3572): one line, and with `--verbose` each test
-/// with the base it was first seen red at and its fix.
+/// with the base it was first seen red at and its fix. Under it, likewise, the fixed tests being
+/// confirmed with their pass counts (#4728).
 fn develop_red_lines(p: &Value, verbose: bool) -> Vec<String> {
     let red = &p["develop_red"];
-    let Some(line) = red["line"].as_str() else {
-        return vec![];
-    };
-    let mut out = vec![line.to_string()];
+    let mut out: Vec<String> = red["line"].as_str().map(String::from).into_iter().collect();
     for t in red["tests"]
         .as_array()
         .into_iter()
@@ -7621,6 +7619,23 @@ fn develop_red_lines(p: &Value, verbose: bool) -> Vec<String> {
             "  {} [{}]: first base {first}, fix: {}",
             t["test"].as_str().unwrap_or("?"),
             t["suite"].as_str().unwrap_or("?"),
+            t["fix"].as_str().unwrap_or("not tracked")
+        ));
+    }
+    let confirming = &p["develop_confirming"];
+    out.extend(confirming["line"].as_str().map(String::from));
+    for t in confirming["tests"]
+        .as_array()
+        .into_iter()
+        .flatten()
+        .filter(|_| verbose)
+    {
+        out.push(format!(
+            "  {} [{}]: {}/{} passes, fix: {}",
+            t["test"].as_str().unwrap_or("?"),
+            t["suite"].as_str().unwrap_or("?"),
+            t["passes"],
+            t["needed"],
             t["fix"].as_str().unwrap_or("not tracked")
         ));
     }
@@ -8645,6 +8660,23 @@ mod landing_progress_tests {
             "  a::b [u]: first base 0123456789, fix: task #3"
         );
         assert!(develop_red_lines(&serde_json::json!({"develop_red": null}), true).is_empty());
+
+        let mut p = p;
+        p["develop_confirming"] = serde_json::json!({"line": "1 fixed test being confirmed on develop (#4 17/20)",
+            "tests": [{"suite": "u", "test": "c::d", "fix": "task #4", "passes": 17, "needed": 20}]});
+        assert_eq!(
+            develop_red_lines(&p, false),
+            vec![
+                "develop red at abc: 1 test (fix #3)",
+                "1 fixed test being confirmed on develop (#4 17/20)"
+            ]
+        );
+        assert_eq!(
+            develop_red_lines(&p, true)[3],
+            "  c::d [u]: 17/20 passes, fix: task #4"
+        );
+        p["develop_red"] = serde_json::Value::Null;
+        assert_eq!(develop_red_lines(&p, false).len(), 1);
     }
 
     #[test]

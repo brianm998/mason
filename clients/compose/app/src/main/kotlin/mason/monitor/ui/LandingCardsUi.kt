@@ -108,6 +108,7 @@ private fun LandingCard(model: MonitorModel, c: ProjectLanding) {
             TestingPausedPill(model, c.project)
             LandingCards.drainHold(c)?.let { Text(it, style = theme.body(color = theme.attention), modifier = Modifier.testTag("landing:drain:${c.project}")) }
             LandingCards.developRed(c)?.let { LinkedText(model, it, theme.small(color = theme.attention)) }
+            LandingCards.developConfirming(c)?.let { LinkedText(model, it, theme.small(color = theme.muted)) }
             c.freezes.forEach { f ->
                 Text("Frozen: ${f.reason}", style = theme.body(color = theme.attention))
                 LandingCards.freezeLines(f).forEach { LinkedText(model, it, theme.small(color = theme.muted)) }
