@@ -18,8 +18,10 @@ import androidx.compose.ui.test.ExperimentalTestApi
 import androidx.compose.ui.test.assertContentDescriptionContains
 import androidx.compose.ui.test.assertHasNoClickAction
 import androidx.compose.ui.test.captureToImage
+import androidx.compose.ui.test.doubleClick
 import androidx.compose.ui.test.onNodeWithTag
 import androidx.compose.ui.test.performClick
+import androidx.compose.ui.test.performMouseInput
 import androidx.compose.ui.test.performSemanticsAction
 import androidx.compose.ui.test.runComposeUiTest
 import androidx.compose.ui.unit.dp
@@ -29,6 +31,8 @@ import mason.v1.BatchMember
 import mason.v1.PlannedGroup
 import mason.v1.ProjectLanding
 import mason.v1.ConflictInfo
+import mason.v1.LandingView
+import mason.v1.View
 import mason.v1.TaskLanding
 import kotlin.test.Test
 import kotlin.test.assertEquals
@@ -134,12 +138,15 @@ class LandingTaskCardsUiTest {
     @Test fun aLongConflictLabelIsCutAndAClickShowsItAll() = runComposeUiTest {
         val model = MonitorModel(MemoryPreferences())
         val long = "crates/daemon/src/landing/a_rather_long_module_name_that_wraps.rs:91 ".repeat(13).trim()
-        // In a batch, so a click that the label let through would open the batch page.
+        // A click that the label let through would open the task.
         fun semantic(t: Long, evidence: String) =
-            item(t, 3).copy(conflicts = listOf(ConflictInfo(with = "#9", kind = "semantic", evidence = evidence)))
-        val shown = card().copy(items = listOf(semantic(1, "a\nb\nc"), semantic(2, long)), planned = emptyList())
+            item(t).copy(conflicts = listOf(ConflictInfo(with = "#9", kind = "semantic", evidence = evidence)))
+        val shown = card().copy(
+            items = listOf(semantic(1, "a\nb\nc"), semantic(2, long)).map { it.copy(status = "queued", batch = 0) },
+            batches = emptyList(), planned = emptyList())
+        model.apply(View(landing = LandingView(cards = listOf(shown))))
         setContent {
-            CompositionLocalProvider(LocalTheme provides theme) { LandingCardRow(model, listOf(shown)) }
+            CompositionLocalProvider(LocalTheme provides theme) { LandingDetailPage(model, LandingRoute.Queue("web")) }
         }
         fun label(t: Long) = onNodeWithTag("landing:conflict:$t", useUnmergedTree = true)
         fun height(t: Long) = label(t).fetchSemanticsNode().size.height
@@ -185,19 +192,47 @@ class LandingTaskCardsUiTest {
             setContent { CompositionLocalProvider(LocalTheme provides theme) { LandingCardRow(model, listOf(card())) } }
             val inner = LandingCards.innerWidth(w - 2 * LandingCards.EDGE_WIDTH, theme.spacingLarge.value.toDouble()).toInt()
             assertEquals(w.toInt(), onNodeWithTag("landing:card:web").fetchSemanticsNode().size.width)
-            for (t in listOf(1L, 2L, 4L, 5L, 8L)) {
-                assertEquals(inner, onNodeWithTag("graph:card:$t").fetchSemanticsNode().size.width, "task $t at $w")
+            for (tag in listOf("landing:batch-card:web", "landing:planned:web:1")) {
+                assertEquals(inner, onNodeWithTag(tag).fetchSemanticsNode().size.width, "$tag at $w")
             }
-            onNodeWithTag("landing:queued:web").assertExists()
+            onNodeWithTag("landing:more:web").assertExists()
             val grip = onNodeWithTag("landing:grip:web", useUnmergedTree = true).fetchSemanticsNode().size
             assertTrue(grip.height > 0 && grip.width > 0, "the grip line is drawn: $grip")
             assertTrue(onNodeWithTag("landing:edge-left:web").fetchSemanticsNode().size.height > 0, "the left strip can be dragged")
             onNodeWithTag("landing:edge-right:web").assertExists()
             if (w == LandingCards.MIN_WIDTH) {
-                onNodeWithTag("graph:card:1").performClick()
-                assertEquals(Page.Task(1), model.page, "a click opens the task")
+                onNodeWithTag("landing:more:web").performMouseInput { doubleClick() }
+                waitForIdle()
+                assertEquals(LandingCards.queueRoute("web"), model.page, "a double-click opens the queue")
             }
         }
+    }
+
+    @Test fun theQueuePageShowsEveryWaitingTaskAndTheCardDoesNot() = runComposeUiTest {
+        val model = MonitorModel(MemoryPreferences())
+        val shown = card().copy(planned = listOf(
+            PlannedGroup(ordinal = 1, tasks = listOf(4, 8)), PlannedGroup(ordinal = 2, tasks = listOf(9)),
+            PlannedGroup(ordinal = 3, tasks = listOf(10))))
+        model.apply(View(landing = LandingView(cards = listOf(shown))))
+        var queue by mutableStateOf(false)
+        setContent {
+            CompositionLocalProvider(LocalTheme provides theme) {
+                if (queue) LandingDetailPage(model, LandingRoute.Queue("web")) else LandingCardRow(model, listOf(shown))
+            }
+        }
+        val waiting = listOf(4L, 8L, 9L, 10L, 5L)
+        for (t in waiting + 1L) onNodeWithTag("graph:card:$t").assertDoesNotExist()
+        onNodeWithTag("landing:planned:web:1").assertExists()
+        onNodeWithTag("landing:planned:web:2").assertExists()
+        onNodeWithTag("landing:planned:web:3").assertDoesNotExist()
+        onNodeWithTag("landing:more:web").assertExists()
+        onNodeWithTag("landing:planned:web:1").performMouseInput { doubleClick() }
+        waitForIdle()
+        assertEquals(LandingCards.queueRoute("web"), model.page)
+        queue = true
+        waitForIdle()
+        for (t in waiting) onNodeWithTag("graph:card:$t").assertExists()
+        onNodeWithTag("landing:queued:web").assertExists()
     }
 
     @Test fun homesLandingListUsesSmallCardsAndHasNoPerItemLandNow() = runComposeUiTest {

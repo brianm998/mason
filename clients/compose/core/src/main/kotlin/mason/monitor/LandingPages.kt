@@ -22,6 +22,7 @@ sealed class LandingRoute {
     data class Batch(val id: Long) : LandingRoute()
     data class History(val project: String) : LandingRoute()
     data class Debts(val project: String) : LandingRoute()
+    data class Queue(val project: String) : LandingRoute()
 }
 
 /** Plain logic of the batch view, the batch history and the debt page (#1572). */
@@ -32,6 +33,7 @@ object LandingPages {
     fun batchRoute(batch: Long) = Page.Section("landing-batch:$batch")
     fun historyRoute(project: String) = Page.Section("landing-history:$project")
     fun debtRoute(project: String) = Page.Section("landing-debts:$project")
+    fun queueRoute(project: String) = Page.Section("landing-queue:$project")
 
     fun route(section: String): LandingRoute? {
         val (kind, arg) = section.split(':', limit = 2).let { it[0] to it.getOrNull(1) }
@@ -40,6 +42,7 @@ object LandingPages {
             "landing-batch" -> arg.toLongOrNull()?.let { LandingRoute.Batch(it) }
             "landing-history" -> LandingRoute.History(arg)
             "landing-debts" -> LandingRoute.Debts(arg)
+            "landing-queue" -> LandingRoute.Queue(arg)
             else -> null
         }
     }
@@ -48,6 +51,7 @@ object LandingPages {
         is LandingRoute.Batch -> "Batch #${r.id}"
         is LandingRoute.History -> "Landing history: ${r.project}"
         is LandingRoute.Debts -> "Debts: ${r.project}"
+        is LandingRoute.Queue -> "Landing queue: ${r.project}"
         null -> section
     }
 
