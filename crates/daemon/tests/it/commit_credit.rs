@@ -152,6 +152,67 @@ fn a_base_merge_and_masons_own_commits_are_not_checked() {
     assert_eq!(refusal(&d), None);
 }
 
+/// Develop, a command step that commits, a second agent step.
+const STAMPED: &str = r#"schema = 1
+start = "develop"
+
+[step.develop]
+type = "agent"
+category = "developing"
+next = "stamp"
+
+[step.stamp]
+type = "command"
+category = "developing"
+command = "echo s > stamp.txt && git add -A && git -c user.name=t -c user.email=t@t commit -qm stamp"
+next = "polish"
+
+[step.polish]
+type = "agent"
+category = "developing"
+next = "test"
+
+[step.test]
+type = "test"
+category = "testing"
+next = "land"
+
+[step.land]
+type = "landing"
+category = "landing"
+"#;
+
+#[test]
+fn a_command_steps_commit_between_two_sessions_is_not_checked() {
+    let polish = "echo p > polish.txt && git add -A && git commit -qm polish";
+    let s = Scratch::new(
+        "test -f hello.txt",
+        json!({"steps": {"explore": [explore_turn()], "develop": [
+            [commit_turn(COMMIT), submit()], [commit_turn(polish), submit()]]}}),
+    );
+    s.push_files(&[(".mason/mason.toml", STAMPED)], "a command step");
+    let (d, t) = run(&s, "Stamp between sessions");
+    wait_state(&d, t, State::Landed, 90);
+    assert_eq!(refusal(&d), None);
+    assert!(sh(&s.origin, &["log", "--format=%s", "main"]).contains("stamp"));
+}
+
+#[test]
+fn a_commit_a_session_never_submitted_is_checked_in_the_next_one() {
+    let amend = format!("git commit --amend --no-edit --trailer '{QWEN}'");
+    let s = Scratch::new(
+        "test -f hello.txt",
+        json!({"no_credit": true, "steps": {"explore": [explore_turn()], "develop": [
+            [commit_turn(COMMIT), {"exit": 3}],
+            [submit(), commit_turn(&amend), submit()]]}}),
+    );
+    local_account(&s, "co_author = \"Qwen4 <noreply@qwen.ai>\"\n");
+    let (d, t) = run(&s, "Die before submitting");
+    let said = wait_refusal(&d);
+    assert!(said.contains("add hello"), "{said}");
+    wait_state(&d, t, State::Landed, 90);
+}
+
 #[test]
 fn an_account_without_a_credit_gets_no_session_and_says_why() {
     let s = Scratch::new("test -f hello.txt", happy_script());

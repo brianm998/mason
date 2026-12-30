@@ -89,12 +89,65 @@ fn named(commits: &[&Commit]) -> String {
 /// Where a note about commits left as they are goes.
 type Note = Box<dyn Fn(&str) + Send + Sync>;
 
+/// The commits MASON's own command and test steps made on the task's branch, one hash a line.
+const OWN: &str = "credit-own";
+
+/// Held while a step's command runs in the task's worktree: the commits made meanwhile are no
+/// agent's, so no later session answers for them. The tip they started at is kept in the task's
+/// folder, so a daemon that restarts under a running command still knows it.
+pub(crate) struct OwnCommits {
+    wt: PathBuf,
+    dir: PathBuf,
+    before: Option<String>,
+}
+
+impl OwnCommits {
+    pub fn watch(wt: &Path, task_dir: &Path, run: u64) -> OwnCommits {
+        let kept = task_dir.join(format!("credit-before-r{run}"));
+        let before = std::fs::read_to_string(&kept).ok().or_else(|| {
+            let head = git::rev_parse(wt, "HEAD").ok()?;
+            if let Err(e) = std::fs::write(&kept, &head) {
+                tracing::warn!("the command's starting tip could not be kept: {e}");
+            }
+            Some(head)
+        });
+        OwnCommits {
+            wt: wt.to_path_buf(),
+            dir: task_dir.to_path_buf(),
+            before: before.map(|s| s.trim().to_string()),
+        }
+    }
+}
+
+impl Drop for OwnCommits {
+    fn drop(&mut self) {
+        use std::io::Write;
+        let Some(before) = &self.before else { return };
+        let Ok(made) = git::run(&self.wt, &["rev-list", &format!("{before}..HEAD")]) else {
+            return;
+        };
+        if made.trim().is_empty() {
+            return;
+        }
+        let written = std::fs::OpenOptions::new()
+            .create(true)
+            .append(true)
+            .open(self.dir.join(OWN))
+            .and_then(|mut f| writeln!(f, "{}", made.trim()));
+        if let Err(e) = written {
+            tracing::warn!("the command's commits could not be noted: {e}");
+        }
+    }
+}
+
 /// The check of one develop or repair session's commits.
 pub(crate) struct Check {
     pub wt: PathBuf,
     pub base_ref: String,
     /// Holds the branch tip the commits already looked at end at. Written when the first
-    /// session of the branch starts, moved forward by each check that passes.
+    /// session of the branch starts, moved forward by each check that passes, so a later
+    /// session answers for what an earlier one committed and never submitted. MASON's own
+    /// commits since then are listed beside it ([`OwnCommits`]).
     pub start: PathBuf,
     pub wanted: Box<dyn Fn() -> Vec<Wanted> + Send + Sync>,
     /// The line a refusal gives.
@@ -133,7 +186,9 @@ impl Check {
             Ok(o) => o,
             Err(e) => return Some(format!("the commit messages could not be read: {e}")),
         };
-        let all = credit::parse_log(&out);
+        let own = std::fs::read_to_string(self.start.with_file_name(OWN)).unwrap_or_default();
+        let mut all = credit::parse_log(&out);
+        all.retain(|c| !own.lines().any(|h| h == c.hash));
         let wanted = (self.wanted)();
         // Newest first, as git lists them.
         let bad: Vec<&Commit> = all.iter().filter(|c| !credited(c, &wanted)).collect();

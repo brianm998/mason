@@ -10433,6 +10433,7 @@ fn command_job(c: &Ctx) {
     } else if let Err(why) = prepare_worktree_only(c) {
         return c.fail(why);
     }
+    let _own = crate::commit_credit::OwnCommits::watch(&c.wt, &c.task_dir(), c.run.0);
     let suffix = if is_test { "test" } else { "cmd" };
     let what = format!("`{}`", c.step.name);
     // The folded tree already went green for this command (a `run_check`, an earlier test
