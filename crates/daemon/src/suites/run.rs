@@ -6260,7 +6260,14 @@ pub(super) enum End {
 /// cargo-workspace run on this tree. Only a run that passed gives one, from its parsed cases: `ok`
 /// for each pass, `ignored` for each case that did not run, so a filter matching one is never
 /// credited. A red, reused, unparsed or empty run gives none: the scripts then run whole.
-pub(super) fn cargo_run_log(res: &SuiteRun) -> Option<String> {
+///
+/// `tree` is the full name of every test the tree holds, once per test. One the run has no case
+/// for (the run was narrowed, a test group or a member's pass left it out) is `ignored` too:
+/// a filter such as `module::` must not be answered by the part of the module that ran.
+pub(super) fn cargo_run_log<'a>(
+    res: &SuiteRun,
+    tree: impl IntoIterator<Item = &'a str>,
+) -> Option<String> {
     let SuiteRun::Done {
         outcome: SuiteOutcome::Proven,
         results: Some(r),
@@ -6271,6 +6278,8 @@ pub(super) fn cargo_run_log(res: &SuiteRun) -> Option<String> {
     };
     let mut out = String::new();
     let mut passed = false;
+    // How often each name has a line: two packages may each hold a test of one name.
+    let mut listed: std::collections::HashMap<&str, usize> = Default::default();
     // A case answered from another run did not run here: it is no proof for this tree's log.
     for c in r.cases.iter().filter(|c| !c.credited) {
         let word = match c.status {
@@ -6285,6 +6294,13 @@ pub(super) fn cargo_run_log(res: &SuiteRun) -> Option<String> {
             continue;
         }
         out.push_str(&format!("test {} ... {word}\n", c.name));
+        *listed.entry(c.name.as_str()).or_default() += 1;
+    }
+    for name in tree {
+        match listed.get_mut(name) {
+            Some(n) if *n > 0 => *n -= 1,
+            _ => out.push_str(&format!("test {name} ... ignored\n")),
+        }
     }
     passed.then_some(out)
 }
@@ -6473,7 +6489,8 @@ pub(crate) fn run_over(
         );
         if here && name == CARGO_SUITE {
             let file = log_dir.join(format!("{id_prefix}-cargo-run-names.log"));
-            let text = cargo_run_log(&res);
+            let tree = crate::filtercheck::universe(wt).tests;
+            let text = cargo_run_log(&res, tree.iter().map(|k| k.full.as_str()));
             let written = text
                 .as_deref()
                 .is_some_and(|t| std::fs::write(&file, t).is_ok());
@@ -7683,8 +7700,24 @@ mod cargo_run_log_tests {
             vec![("x::a", Status::Pass), ("x::b", Status::Skip)],
         );
         assert_eq!(
-            cargo_run_log(&r).as_deref(),
+            cargo_run_log(&r, ["x::a", "x::b"]).as_deref(),
             Some("test x::a ... ok\ntest x::b ... ignored\n")
+        );
+    }
+
+    #[test]
+    fn a_test_the_run_left_out_is_listed_as_not_run() {
+        let r = done(
+            SuiteOutcome::Proven,
+            vec![("x::a", Status::Pass), ("y::a", Status::Pass)],
+        );
+        // `x::b` was left out, and so was the second package's `y::a`.
+        assert_eq!(
+            cargo_run_log(&r, ["x::a", "x::b", "y::a", "y::a"]).as_deref(),
+            Some(
+                "test x::a ... ok\ntest y::a ... ok\ntest x::b ... ignored\n\
+                 test y::a ... ignored\n"
+            )
         );
     }
 
@@ -7694,18 +7727,18 @@ mod cargo_run_log_tests {
             SuiteOutcome::Proven,
             vec![("x::a", Status::Fail("no".into()))],
         );
-        assert!(cargo_run_log(&red).is_none());
+        assert!(cargo_run_log(&red, []).is_none());
         let reused = SuiteRun::Done {
             outcome: SuiteOutcome::Reused,
             results: None,
             notes: vec![],
         };
-        assert!(cargo_run_log(&reused).is_none());
+        assert!(cargo_run_log(&reused, []).is_none());
         let failed = done(SuiteOutcome::Failed, vec![("x::a", Status::Pass)]);
-        assert!(cargo_run_log(&failed).is_none());
+        assert!(cargo_run_log(&failed, []).is_none());
         let none = done(SuiteOutcome::Proven, vec![("x::a", Status::Skip)]);
-        assert!(cargo_run_log(&none).is_none());
+        assert!(cargo_run_log(&none, []).is_none());
         let empty = done(SuiteOutcome::Proven, vec![]);
-        assert!(cargo_run_log(&empty).is_none());
+        assert!(cargo_run_log(&empty, []).is_none());
     }
 }
