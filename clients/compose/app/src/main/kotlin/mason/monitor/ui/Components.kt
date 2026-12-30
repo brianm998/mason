@@ -85,6 +85,7 @@ import androidx.compose.ui.input.key.type
 import androidx.compose.ui.text.TextRange
 import androidx.compose.ui.text.input.TextFieldValue
 import mason.monitor.OpenSession
+import mason.monitor.SessionOrigin
 import mason.monitor.OwnerStepsRules
 import mason.monitor.MultiSelection
 import mason.monitor.OptionSelection
@@ -859,6 +860,7 @@ fun ActionButtons(model: MonitorModel, row: TaskRow, hasApprovalView: Boolean = 
         model.sessionNotice?.let {
             Text(it, style = theme.small(color = theme.attention), modifier = Modifier.testTag("action:${row.id}:open_session:notice"))
         }
+        HandoffNoticeLine(model) { it.origin == SessionOrigin.Task(row.id) }
         if (model.chatStepRunning == row.id) {
             AlertDialog(
                 onDismissRequest = { model.chatStepRunning = null },

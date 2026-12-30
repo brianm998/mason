@@ -218,7 +218,10 @@ internal fun MonitorModel.handleOwnerAction(r: CommandResult) {
     }
     if (r.id.startsWith("oa-help:")) {
         val o = if (r.ok) OwnerSessionOpened.parse(r.json) else null
-        if (o != null) openOwnerSession(o.id, seed = if (o.created) o.draft else null)
+        if (o != null) {
+            val task = r.id.removePrefix("oa-help:").substringBefore(':').toLongOrNull() ?: 0L
+            openSession(o.id, SessionOrigin.Help(task), kind = o.kind, seed = if (o.created) o.draft else null)
+        }
         else if (!r.ok) chatOpenError = r.error
     }
 }

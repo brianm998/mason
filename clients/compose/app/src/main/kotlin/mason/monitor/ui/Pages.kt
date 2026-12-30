@@ -1184,6 +1184,7 @@ fun SettingsPage(model: MonitorModel) {
         Text("Settings", style = theme.title())
         // Always drawn, so a save clearing and then setting the notice never moves what is below.
         Text(model.settingsNotice ?: " ", style = theme.body(color = theme.muted), modifier = Modifier.heightIn(min = 20.dp).testTag("settings:notice"))
+        if (model.canHandOff) Section("Agent sessions") { AgentSessionsBody(model) }
         Section("Pipeline review") {
             val r = model.reviewSettings
             if (r == null) Text("Loading the pipeline review.", style = theme.body(color = theme.muted))

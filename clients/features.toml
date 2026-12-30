@@ -152,10 +152,10 @@ android_phone = "phone.agent-sessions"
 
 [feature.agent-sessions-app]
 description = "Settings has a first section, Agent sessions: Open agent sessions in Native app (default) or MASON. With Native app the task page's Chat, the health banner, the Active sessions panel, the review popup, Get help and Talk to it hand the session to the Claude or Codex app (Terminal, then MASON's chat, when it cannot be opened, saying why in one line); New Project and its plan, release setup, the Instructions dialog, decision cards and Make fixes stay in MASON. A handed-off session reads open in Claude (or Codex) with Open again, Done and Continue in MASON, in the panel and in place of the chat's composer"
-platform_reason = "The phone and iPad apps have no agent sessions; the Compose monitor has its own task"
+platform_reason = "The phone and iPad apps have no agent sessions"
 android_reason = "The phone has no agent sessions"
 swift = "done"
-compose = "todo"
+compose = "done"
 ios = "n/a"
 android = "n/a"
 

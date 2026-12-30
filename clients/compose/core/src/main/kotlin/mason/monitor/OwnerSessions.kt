@@ -15,6 +15,8 @@ data class OwnerSessionTranscript(
     val kind: String = "",
     val state: String = "",
     val working: Boolean = false,
+    /** "Claude" or "Codex" while the session is handed off to that app; "" otherwise. */
+    val handoffApp: String = "",
     val account: String = "",
     val provider: String = "",
     val model: String = "",
@@ -83,6 +85,7 @@ data class OwnerSessionTranscript(
                 kind = s["kind"] as? String ?: "",
                 state = s["state"] as? String ?: "",
                 working = s["working"] as? Boolean ?: false,
+                handoffApp = (s["handoff"] as? Map<*, *>)?.get("app") as? String ?: "",
                 account = s["account"] as? String ?: "",
                 provider = s["provider"] as? String ?: "",
                 model = s["model"] as? String ?: "",
@@ -103,12 +106,12 @@ data class OwnerSessionTranscript(
 }
 
 /** The answer of opening (or reopening) a session: its id, the drafted first message and whether it is new. */
-data class OwnerSessionOpened(val id: Long, val draft: String, val created: Boolean) {
+data class OwnerSessionOpened(val id: Long, val draft: String, val created: Boolean, val kind: String = "") {
     companion object {
         fun parse(json: String): OwnerSessionOpened? {
             val s = (Codec.json(json)?.get("session") as? Map<*, *>) ?: return null
             val id = (s["id"] as? Number)?.toLong() ?: return null
-            return OwnerSessionOpened(id, s["draft"] as? String ?: "", s["created"] as? Boolean ?: false)
+            return OwnerSessionOpened(id, s["draft"] as? String ?: "", s["created"] as? Boolean ?: false, s["kind"] as? String ?: "")
         }
     }
 }
@@ -120,5 +123,10 @@ object ActiveSessions {
         if (sessions.isEmpty()) null else "Active sessions (${sessions.size})"
 
     /** The marker beside a session: replying, waiting for the owner, or none. */
-    fun marker(s: ActiveSession): String = if (s.working) "replying" else if (s.waiting) "waiting for you" else ""
+    fun marker(s: ActiveSession): String = when {
+        s.handoff_app.isNotEmpty() -> "open in ${s.handoff_app}"
+        s.working -> "replying"
+        s.waiting -> "waiting for you"
+        else -> ""
+    }
 }
