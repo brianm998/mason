@@ -156,8 +156,13 @@ A red to be proved again runs whatever its group, and so does a smoke or regress
 landing split blamed for the task runs whole.
 
 Names are left out with libtest's `--skip`, which matches substrings: a name that would also skip
-a test that runs is left in. A shard runner gets the names as `leave` in `.mason/run.json`. A list
-too long for a command line leaves nothing out, and the note says so. Filtering needs a
+a test that runs is left in. A shard runner gets the names as `leave` in `.mason/run.json`.
+
+A list too long for a command line is shortened until it fits, in `run_check`, the test step and
+at landing: the names with the longest recorded time stay left out, three quarters of the list is
+kept at each try, and a test with no recorded time is taken off first. A name taken off the list
+runs. The note says how many were left out and how many more did not fit the command. Only a list
+that cannot be shortened to fit leaves nothing out. Filtering needs a
 `dev_command` with `{tests_for_change}`: other suites (swift and other `narrow` units, exit
 scripts, a whole command of its own) run as before, doc tests are not filtered, and
 `mason check` shows and runs the unfiltered pick.
