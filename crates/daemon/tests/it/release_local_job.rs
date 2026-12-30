@@ -410,20 +410,22 @@ fn restarted_mid_job(edit_recipe: impl FnOnce(&mut Recipe)) -> (Rig, ReleaseOutc
     let mut rig = rig("macOS App", "macOS App", "true");
     edit(&mut rig, "macOS App", edit_recipe);
     let begun = rig.runner.begin(&rig.job()).unwrap();
-    rig.store
-        .append(Event {
-            at: Timestamp(1),
-            kind: EventKind::ReleaseProviderRunAttached {
-                project: PROJECT,
-                train: "scratch".into(),
-                build: begun.build,
-                step: "local".into(),
-                provider: "mason-local".into(),
-                run_id: "started · macOS App · ".into(),
-                url: String::new(),
-            },
-        })
-        .unwrap();
+    for mark in ["tried · macOS App · 1", "started · macOS App · "] {
+        rig.store
+            .append(Event {
+                at: Timestamp(1),
+                kind: EventKind::ReleaseProviderRunAttached {
+                    project: PROJECT,
+                    train: "scratch".into(),
+                    build: begun.build,
+                    step: "local".into(),
+                    provider: "mason-local".into(),
+                    run_id: mark.into(),
+                    url: String::new(),
+                },
+            })
+            .unwrap();
+    }
     let mut orphan = std::process::Command::new("sleep");
     orphan.arg("60");
     let mut orphan = mason_platform::process::spawn_group(&mut orphan).unwrap();
@@ -645,10 +647,15 @@ impl Room for Late {
 fn with_no_room_and_github_done_the_release_waits_and_says_why() {
     let mut rig = rig("macOS App", "macOS App", "true");
     rig.train.runner_wait.max_minutes = 0;
+    // Its first run fails: the wait for room before it must not have used up a try.
+    let fails_once = format!(
+        "test -f '{0}' || {{ touch '{0}'; exit 1; }}",
+        rig.root.join("flag").display()
+    );
     let mut local = builds(
         &rig.root,
         &rig.origin,
-        &[("macOS App", recipe(&rig.root, "true"))],
+        &[("macOS App", recipe(&rig.root, &fails_once))],
         Arc::default(),
     );
     let seen: Arc<Mutex<Vec<String>>> = Arc::default();
@@ -664,7 +671,7 @@ fn with_no_room_and_github_done_the_release_waits_and_says_why() {
     rig.runner.local = Some(Arc::new(local));
     let fin = rig.runner.start(&rig.job()).unwrap();
     assert_eq!(fin.outcome, ReleaseOutcome::Ready, "{fin:?}");
-    assert_eq!(times_ran(&rig.root), 1);
+    assert_eq!(times_ran(&rig.root), 2);
     let said = "GitHub had no Mac; building macOS App on this Mac";
     let seen = seen.lock().unwrap();
     assert_eq!(seen[0], said);
