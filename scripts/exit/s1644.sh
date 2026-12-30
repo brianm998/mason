@@ -126,6 +126,7 @@ cat > "$root/c/providers.toml" <<'TOML'
 adapter = "claude"
 billing = "free"
 node = "studio"
+co_author = "Qwen3-Coder <noreply@qwen.ai>"
 TOML
 # The same table on both sides: the coordinator resolves the account and sizes the node's jobs
 # from it, the node reports its server from it.

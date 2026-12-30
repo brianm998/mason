@@ -88,6 +88,7 @@ adapter = "claude"
 billing = "free"
 sessions = 1
 endpoint = "http://127.0.0.1:9"
+co_author = "Qwen3-Coder <noreply@qwen.ai>"
 env_file = "local.env"
 tier = "local"
 speed_tps = 40
