@@ -10253,6 +10253,20 @@ impl Store {
         self.set_freeze_from("known-red-ceiling", project, reason, fix_task, now_ms)
     }
 
+    /// Make MASON's `mason:exhausted` entries its own ledger entries (source `exhausted`), not an
+    /// owner's quarantine, and take the fix task from a `task #N` reason. Entries are written in
+    /// the old shape by `knownred::add` and by daemons before this. Returns how many changed.
+    pub fn ledger_adopt_exhausted(&self) -> Result<usize, StoreError> {
+        self.write(move |c| {
+            c.execute(
+                "UPDATE quarantine SET source = 'exhausted', \
+                 fix_task = CASE WHEN reason GLOB 'task #[0-9]*' THEN CAST(substr(reason, 7) AS INTEGER) ELSE fix_task END \
+                 WHERE source = 'owner' AND owner = 'mason:exhausted'",
+                [],
+            )
+        })
+    }
+
     /// Set who an entry MASON added is from (never an owner's quarantine).
     pub fn ledger_set_owner(&self, suite: &str, test: &str, owner: &str) -> Result<(), StoreError> {
         let (s, t, o) = (suite.to_string(), test.to_string(), owner.to_string());
