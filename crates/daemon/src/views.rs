@@ -2679,6 +2679,7 @@ impl<'a> Ctx<'a> {
             idle += project_idle;
             running_total += self.d.landing().running_batches(*pid);
             let cfg = crate::landing::load_config(self.d, *pid);
+            let known = crate::known_red_view::develop_known(self.d, self.w, *pid);
             cards.push(ProjectLanding {
                 project: p.id.clone(),
                 tracker,
@@ -2686,9 +2687,8 @@ impl<'a> Ctx<'a> {
                 max_size: cfg.as_ref().map_or(0, |c| c.max_size as u32),
                 window_s: cfg.as_ref().map_or(0, |c| c.window.as_secs()),
                 parallel: cfg.as_ref().map_or(0, |c| c.parallel as u32),
-                develop_red: crate::known_red_view::develop_red(self.d, self.w, *pid)
-                    .map(|r| r.line())
-                    .unwrap_or_default(),
+                develop_red: known.red.map(|r| r.line()).unwrap_or_default(),
+                develop_confirming: known.confirming.map(|c| c.line()).unwrap_or_default(),
                 ..Default::default()
             });
             modes.push(match cfg {
