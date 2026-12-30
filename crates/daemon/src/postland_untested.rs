@@ -383,6 +383,7 @@ pub(crate) fn targeted(
             passed: &Default::default(),
             regression: &Default::default(),
             overlap: None,
+            rounds: &Default::default(),
         };
         match crate::suites::landing_groups(&at, suite, &s, &lines, false) {
             LandingGroups::Same(said) => note(d, item, said),

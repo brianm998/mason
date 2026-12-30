@@ -2,7 +2,7 @@
 
 import AppKit
 import MasonProtocol
-import MonitorCore
+@testable import MonitorCore
 import SwiftUI
 import XCTest
 
@@ -204,5 +204,33 @@ final class ProvidersSnapshotTests: XCTestCase {
         XCTAssertNotNil(a)
         XCTAssertNotEqual(without, a)
         XCTAssertNotEqual(a, b)
+    }
+
+    // Task 4744: a page with one subscription account and two local ones, drawn offscreen.
+    func testLocalCardsDrawLiveFiguresAndGraph() {
+        let model = MonitorModel()
+        ProvidersPhoneFitTests.mixed(model)
+        let cards = ProviderCards.ordered(model.usage?.providers ?? [])
+        func page() -> [UInt8]? {
+            render(ProviderCardsLayout(model: model, cards: cards).frame(width: 1100, alignment: .topLeading)
+                .fixedSize(horizontal: false, vertical: true))
+        }
+        let live = page()
+        XCTAssertNotNil(live)
+        var r = Mason_V1_CommandResult()
+        r.id = "prov-live"; r.ok = true; r.json = "{}"
+        model.handleProviders(r)
+        XCTAssertNotEqual(live, page())
+        // The graph has a fixed scale: 5 % is drawn low, not at the top.
+        func graph(_ gpu: Double) -> [UInt8]? {
+            let point = Mason_V1_ProviderLivePoint.with { $0.atMs = 600_000; $0.hasGpu_p = true; $0.gpuPercent = gpu }
+            var older = point
+            older.atMs = 300_000
+            return ProviderGpuGraph(points: [older, point], endMs: 600_000).flatMap {
+                render(ProviderGpuGraphView(graph: $0).frame(width: 300).padding(.vertical, 20))
+            }
+        }
+        XCTAssertNotNil(graph(5))
+        XCTAssertNotEqual(graph(5), graph(100))
     }
 }
