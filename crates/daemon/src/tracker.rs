@@ -76,6 +76,8 @@ pub struct Hub {
     /// listing that still carries the old label does not take the task's
     /// priority back.
     owner_priority: Mutex<HashMap<(ProjectId, u64), String>>,
+    /// What says that a repository's issues did not change, without asking each one.
+    feeds: crate::tracker_feed::Feeds,
 }
 
 impl Hub {
@@ -286,6 +288,7 @@ impl Hub {
     /// Ask now: the next look does not wait for its schedule, and a stopped
     /// poll gets one more try.
     pub fn refresh(&self, p: ProjectId) {
+        self.feeds.unsettle(p);
         // The dependencies are asked about again too, whatever the ETag says.
         if let Some(seen) = self
             .seen
@@ -321,6 +324,7 @@ impl Hub {
     }
 
     pub fn refresh_all(&self) {
+        self.feeds.unsettle_all();
         for seen in self
             .seen
             .lock()
@@ -444,19 +448,7 @@ pub fn spawn(d: &Arc<Daemon>) {
         let Some(d) = weak.upgrade() else {
             return false;
         };
-        for (pid, p) in &d.projects() {
-            let Ok(Some((adapter, cfg))) = crate::services::tracker(p) else {
-                continue;
-            };
-            let due = {
-                let mut m = d.tracker.pollers.lock().unwrap_or_else(|e| e.into_inner());
-                let poller = m.entry(*pid).or_insert_with(|| Poller::new(cfg.interval_s));
-                poller.due(d.started.elapsed().as_secs())
-            };
-            if due {
-                let _ = poll_once(&d, *pid, adapter.as_ref(), &cfg);
-            }
-        }
+        poll_due(&d, d.started.elapsed().as_secs());
         let tracker = d.tracker.clone();
         let shutdown = d.shutdown.clone();
         drop(d);
@@ -466,6 +458,57 @@ pub fn spawn(d: &Arc<Daemon>) {
         }
         !shutdown.stopped()
     });
+}
+
+/// Look at every project whose poll is due at `now_s` (seconds since the start). Projects that
+/// share a GitHub token are asked only when the account's issues say theirs changed
+/// ([`crate::tracker_feed`]).
+pub fn poll_due(d: &Arc<Daemon>, now_s: u64) {
+    let projects = d.projects();
+    let key_of = |t: &TrackerCfg| t.plugin.is_none().then(|| (t.api.clone(), t.token.clone()));
+    for (pid, p) in &projects {
+        let Ok(Some((adapter, cfg))) = crate::services::tracker(p) else {
+            continue;
+        };
+        let due = {
+            let mut m = d.tracker.pollers.lock().unwrap_or_else(|e| e.into_inner());
+            let poller = m.entry(*pid).or_insert_with(|| Poller::new(cfg.interval_s));
+            poller.due(now_s)
+        };
+        if !due {
+            continue;
+        }
+        let feeds = &d.tracker.feeds;
+        let shared = |k: &crate::tracker_feed::Key| {
+            projects
+                .values()
+                .filter_map(|p| p.services.tracker.as_ref().and_then(key_of))
+                .filter(|o| o == k)
+                .count()
+                > 1
+        };
+        let look = key_of(&cfg)
+            .filter(shared)
+            .and_then(|k| Some((crate::tracker_feed::reader(&k.0, &k.1).ok()?, k)))
+            .map(|(gh, k)| {
+                let read = |e: Option<&str>| gh.account_issues(e);
+                feeds.look(&k, *pid, &cfg.repo, now_s, cfg.interval_s / 2, &read)
+            });
+        let quiet = look.is_some_and(|l| l.quiet);
+        let gated = crate::tracker_feed::Gated {
+            inner: adapter.as_ref(),
+            quiet,
+        };
+        let polled = poll_once(d, *pid, &gated, &cfg);
+        match look.and_then(|l| l.seq) {
+            _ if quiet => {}
+            // A listing cut at the page cap is not all of it: ask again each time.
+            Some(seq) if polled.is_ok() && adapter.page_cap_hit().is_none() => {
+                feeds.settle(*pid, seq, now_s)
+            }
+            _ => feeds.unsettle(*pid),
+        }
+    }
 }
 
 /// One look at the tracker: conditional, classified, and applied.
