@@ -689,7 +689,9 @@ impl LocalBuilds {
             .envs(env.iter().map(|(k, v)| (k, v)))
             .env("VERSION", run.version)
             .env("BUILD_NUMBER", run.build.to_string())
+            // Where a recipe finds the files of the jobs it needs (task 4335).
             .env("MASON_INPUTS", self.inputs_dir(run.tag, run.job))
+            // A recipe with `marks_upload` creates this file before it uploads anything.
             .env("MASON_UPLOAD_MARK", self.upload_mark(run.tag, run.job))
             .stdin(Stdio::null())
             .stdout(Stdio::piped())

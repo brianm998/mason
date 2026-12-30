@@ -434,7 +434,7 @@ MASON_HELD	env-read	crates/cli/src/hookbash.rs, crates/cli/src/resources.rs, cra
 MASON_HOLD_DIR	env-read	crates/daemon/tests/world_slots.rs	tests only	unset	test hook	directory where a world-slot test (tests/world_slots.rs) holds a slot; set by that test only; checked by hand	keep
 MASON_HOST_GRACE_MS	env-set	scripts/exit/s2659.sh	tests only	unset	gate	shortens the host grace period before a host counts as lost; checked by hand	make test-only
 MASON_HUNG_CHILD	env-read	crates/daemon/tests/world_slots.rs	tests only	unset	test hook	makes the child of a world-slot test hang so the max-hold kill can be shown; set by that test only; checked by hand	keep
-MASON_INPUTS	env-read	crates/daemon/src/releases/local_job.rs, crates/daemon/src/releases/local_run.rs, crates/daemon/tests/it/release_local_job.rs	the daemon for a child	unset	path	none found	keep
+MASON_INPUTS	env-read	crates/daemon/src/releases/local_job.rs, crates/daemon/src/releases/local_run.rs, crates/daemon/tests/it/release_local_job.rs	the daemon for a child	unset	path	Where a recipe finds the files of the jobs it needs (task 4335).	keep
 MASON_INSTALL_PROMPT	env-read	scripts/install.sh	scripts + tests only	unset	path	MASON_INSTALL_PROMPT=1 asks even when stdin is not a terminal (the tests answer on stdin).	keep
 MASON_IOS_BUNDLE_ID	env-set	.github/workflows/ios-testflight.yml, clients/swift/ios/project.yml	CI + scripts	unset	build	iOS bundle id set per run by the TestFlight workflow; never read by the daemon; checked by hand	keep
 MASON_IOS_PROFILE_SPECIFIER	env-set	.github/workflows/ios-testflight.yml, clients/swift/ios/project.yml	CI + scripts	unset	build	iOS signing setting set per run by the TestFlight workflow; never read by the daemon; checked by hand	keep
@@ -623,7 +623,7 @@ MASON_TRACE	env-read	crates/daemon/tests/it/protocol.rs	not set in the tree	unse
 MASON_UPDATE_BUILD_JOBS	env-read	crates/daemon/src/node_runtime.rs, crates/daemon/src/update.rs	not set in the tree	unset	path	How many jobs a self-update build may run at once: an eighth of the machine, at least 2,	keep
 MASON_UPDATE_SHELL_TIMEOUT_SECS	env-read	crates/daemon/src/monitor_inplace.rs, crates/daemon/src/update.rs	not set in the tree	unset	path	none found	keep
 MASON_UPDATE_WAIT_S	env-read	crates/cli/src/main.rs	tests only + the build	unset	path	The daemon's own estimate of a takeover's downtime (30 s until it tells); the env override wins.	keep
-MASON_UPLOAD_MARK	env-read	crates/daemon/src/releases/local_job.rs, crates/daemon/tests/it/release_local_job.rs	the daemon for a child	unset	path	none found	keep
+MASON_UPLOAD_MARK	env-read	crates/daemon/src/releases/local_job.rs, crates/daemon/tests/it/release_local_job.rs	the daemon for a child	unset	path	A recipe with `marks_upload` creates this file before it uploads anything.	keep
 MASON_VERSION	env-read	scripts/bundle-monitor.sh, scripts/install.sh	not set in the tree	unset	path	One version for every build: MASON_VERSION, else the workspace version in Cargo.toml.	keep
 MASON_WAIT_CHILD	env-read	crates/daemon/tests/world_slots.rs	tests only	unset	path	none found	keep
 MASON_WATCHDOG	env-read	scripts/exit/s540.sh	not set in the tree	unset	path	none found	keep
