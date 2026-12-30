@@ -7562,6 +7562,22 @@ fn tampered_note(expected: &str, found: &str, dirty: &[String]) -> String {
     )
 }
 
+/// In the run id of the second build of a fold's red floor (`<prefix>-again-floor-<suite>`):
+/// a run of its own, never one kept from before.
+const FLOOR_AGAIN: &str = "-again";
+
+/// The first error line of a build's output, for the note of a retry that passed.
+fn first_error(output: &str) -> String {
+    let output = strip_ansi(output);
+    let mut lines = output.lines().map(str::trim).filter(|l| !l.is_empty());
+    let last = lines.clone().next_back();
+    lines
+        .find(|l| l.starts_with("error"))
+        .or(last)
+        .unwrap_or("it gave no output")
+        .to_string()
+}
+
 fn base_busy_note(max_fold: u32) -> String {
     format!("the base moved more than {max_fold} times while landing")
 }
@@ -17591,6 +17607,9 @@ impl Runner {
             .filter(|n| def.testing.suite(n).is_some_and(|s| s.build.is_some()))
             .count();
         let mut build_k = 0;
+        // A fold's red floor is built once more, one suite once: a fault of the build
+        // environment passes there, a red of the tree fails again (batch #2874).
+        let mut retry_left = stoppable && prefix.ends_with("fold");
         for name in names {
             let Some(suite) = def.testing.suite(name) else {
                 continue;
@@ -17687,25 +17706,71 @@ impl Runner {
             if here {
                 crate::suites::forget_other_builds(wt);
             }
-            let result = self.retry_check(&spec, || {
-                let result = self.run_held(def, d, &spec, floor_needs.clone());
-                // #962: preserve the build floor's fallback for a GitHub outage when this Mac
-                // can run builds. A pickup wait still follows the check's placement rules.
-                if !here
-                    && !crate::place::coordinator_only(d)
-                    && result
-                        .as_ref()
-                        .is_err_and(|e| crate::hostedcheck::is_outage(e))
-                {
-                    out.notes.push(format!(
-                        "{name}: no GitHub runner took the build of {what}; building it on this Mac"
-                    ));
-                    ran_on = "on this Mac".to_string();
-                    let local = mk(format!("{prefix}-floor-{name}-here"), false);
-                    return self.run_held(def, d, &local, floor_needs.clone());
+            let mut run_build = |marker: &str| {
+                let id = format!("{prefix}{marker}-floor-{name}");
+                let spec = mk(id.clone(), !here);
+                self.retry_check(&spec, || {
+                    let result = self.run_held(def, d, &spec, floor_needs.clone());
+                    // #962: preserve the build floor's fallback for a GitHub outage when this
+                    // Mac can run builds. A pickup wait still follows the check's placement
+                    // rules.
+                    if !here
+                        && !crate::place::coordinator_only(d)
+                        && result
+                            .as_ref()
+                            .is_err_and(|e| crate::hostedcheck::is_outage(e))
+                    {
+                        out.notes.push(format!(
+                            "{name}: no GitHub runner took the build of {what}; building it on this Mac"
+                        ));
+                        ran_on = "on this Mac".to_string();
+                        let local = mk(format!("{id}-here"), false);
+                        return self.run_held(def, d, &local, floor_needs.clone());
+                    }
+                    result
+                })
+            };
+            let mut result = run_build("");
+            // Only a build that ran to its end and said no: a stopped, timed-out or
+            // unanswered one keeps its own handling.
+            let first_red = result
+                .as_ref()
+                .ok()
+                .filter(|o| retry_left && !o.passed && !o.timed_out && o.stopped.is_none())
+                .filter(|_| !d.is_shutting_down() && members.stop(d, name).is_none())
+                .map(|o| first_error(&o.full));
+            let mut passed_again = None;
+            if let Some(first) = first_red {
+                retry_left = false;
+                tracing::warn!(
+                    suite = %name,
+                    run = %prefix,
+                    "the build floor of a fold is red, building the same tree once more: {first}"
+                );
+                match run_build(FLOOR_AGAIN) {
+                    // Stopped: no verdict, so the first red stands.
+                    Ok(o) if o.stopped.is_some() => {}
+                    again => {
+                        if again.as_ref().is_ok_and(|o| o.passed) {
+                            passed_again = Some(first);
+                        }
+                        result = again;
+                    }
                 }
-                result
-            });
+            }
+            if let Some(first) = passed_again {
+                let note = format!(
+                    "{name}: the first build of {what} ({prefix}) failed and passed on a retry: {first}"
+                );
+                tracing::warn!("{note}");
+                let batch = self.batch_id.load(std::sync::atomic::Ordering::SeqCst);
+                let _ = d.store.append_batch_note(batch, &note);
+                self.sub_notes
+                    .lock()
+                    .unwrap_or_else(|e| e.into_inner())
+                    .push(note.clone());
+                out.notes.push(note);
+            }
             match result {
                 Ok(o) if o.stopped.is_some() => out.notes.push(format!(
                     "{name}: {what} not built to the end: {}",
@@ -18105,7 +18170,8 @@ impl Runner {
         // the restart, instead of running it again (#2992).
         let batch = self.batch_id.load(std::sync::atomic::Ordering::SeqCst);
         let reopened = self.d.landing.lock().green_reuse.contains(&batch);
-        if let Some(o) = crate::hostedcheck::kept_result(d, spec, reopened) {
+        let again = spec.id_prefix.contains(&format!("{FLOOR_AGAIN}-floor-"));
+        if let Some(o) = crate::hostedcheck::kept_result(d, spec, reopened && !again) {
             let text = format!(
                 "{}: result kept from before the restart (run {})",
                 spec.label, o.id
