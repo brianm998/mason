@@ -305,6 +305,13 @@ An unknown key, or a start equal to the end, is refused by name. A change needs 
 - Before a start the CI of the commit and the state of the base are read. When either would
   refuse, no build number is spent, the reason shows on the project's release schedule, and the
   train is tried again after 10 minutes, the same night.
+- **A busy pipeline goes first** (decision 4469). A release waits while task work waits for
+  GitHub runners, seen on two looks in a row (`waits: 3 tasks need a GitHub runner`), and a
+  build that would push its version bump onto the base waits while a landing batch of its
+  project is being tested (`waits: batch #2512 is being tested`). A wait for a ticket about to
+  land comes first. Still busy at the last safe start, the train is carried to the next night;
+  after two such nights with no build of it since, the third does not wait for the pipeline.
+  Runner room still applies.
 - A running build is never cancelled when the window ends.
 - **The owner's releases go first.** `mason release start`, a release plan and a retry's new
   build begin at once at any hour; while one runs, the scheduler starts nothing. A release-fix
