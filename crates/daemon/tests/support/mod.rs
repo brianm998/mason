@@ -175,13 +175,22 @@ fn phases_on() -> bool {
     *ON.get_or_init(|| std::env::var("MASON_WORLD_PHASES").is_ok_and(|v| v == "1"))
 }
 
+/// Write `line` and its newline to `out` in one write.
+///
+/// The log of a test run is the process's stdout and stderr together, and stderr is unbuffered:
+/// `writeln!` with arguments writes each piece by itself, so libtest's `test … ok` line could
+/// land inside ours. CI keeps only the lines that start with `test `, so that test then read as
+/// never run (s4720).
+pub fn write_line(out: &mut impl std::io::Write, line: &str) {
+    let _ = out.write_all(format!("{line}\n").as_bytes());
+}
+
 /// Say, on the process's stderr (past output capture, as [`report_world_wait`]), how long
 /// `phase` took for the running test. Writes nothing unless the switch is on.
 pub fn report_phase(phase: &str, ms: u128) {
-    use std::io::Write;
     let me = std::thread::current();
     if let Some(line) = format_phase(phases_on(), phase, ms, me.name().unwrap_or("?")) {
-        let _ = writeln!(std::io::stderr(), "{line}");
+        write_line(&mut std::io::stderr(), &line);
     }
 }
 
@@ -286,8 +295,10 @@ impl Slot {
 /// never saw it: the recorded time of a test that waited 600 s stayed 600 s.
 #[cfg(unix)]
 pub fn report_world_wait(ms: u128, name: &str) {
-    use std::io::Write;
-    let _ = writeln!(std::io::stderr(), "mason-world-wait {ms} {name}");
+    write_line(
+        &mut std::io::stderr(),
+        &format!("mason-world-wait {ms} {name}"),
+    );
 }
 
 /// Windows has no flock-based slots; the daemon tests only build there, never run.
