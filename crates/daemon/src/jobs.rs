@@ -8011,6 +8011,7 @@ fn agent_job(c: &Ctx) {
         StepKind::Judge => "judge",
         StepKind::Challenge => "challenge",
         StepKind::ReleaseSetup
+        | StepKind::CiSetup
         | StepKind::NewProject
         | StepKind::NewProjectPlan
         | StepKind::OwnerActionHelp
@@ -8125,6 +8126,7 @@ fn agent_job(c: &Ctx) {
             | StepKind::Challenge
             | StepKind::Steps
             | StepKind::ReleaseSetup
+            | StepKind::CiSetup
             | StepKind::NewProject
             | StepKind::NewProjectPlan
             | StepKind::OwnerActionHelp
