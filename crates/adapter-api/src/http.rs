@@ -75,46 +75,79 @@ impl std::fmt::Display for Transport {
     }
 }
 
-type CallLog = std::collections::HashMap<(&'static str, u32), Vec<std::time::Instant>>;
+/// When each caller's requests of the last minute were made.
+type CallLog = std::collections::HashMap<String, Vec<std::time::Instant>>;
 static CALLS: Mutex<Option<CallLog>> = Mutex::new(None);
+/// The same, of the requests that cost something ([`count_charged`]).
+static CHARGED: Mutex<Option<CallLog>> = Mutex::new(None);
 static CALL_TOTAL: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
 
-/// Count one HTTP request against the call site that asked for it.
-#[track_caller]
-pub fn count_call() {
-    let at = std::panic::Location::caller();
-    CALL_TOTAL.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+const MINUTE: std::time::Duration = std::time::Duration::from_secs(60);
+
+fn log_call(log: &Mutex<Option<CallLog>>, who: String) {
     let now = std::time::Instant::now();
-    let minute = std::time::Duration::from_secs(60);
-    let mut g = CALLS.lock().unwrap_or_else(|e| e.into_inner());
+    let mut g = log.lock().unwrap_or_else(|e| e.into_inner());
     let v = g
         .get_or_insert_with(Default::default)
-        .entry((at.file(), at.line()))
+        .entry(who)
         .or_default();
-    v.retain(|t| now.duration_since(*t) < minute);
+    v.retain(|t| now.duration_since(*t) < MINUTE);
     v.push(now);
 }
 
-/// HTTP requests made in the last minute by call site (`file:line`), most first; the same
-/// shape as `git::spawns_per_minute`.
-pub fn calls_per_minute() -> Vec<(String, usize)> {
+fn rates(log: &Mutex<Option<CallLog>>) -> Vec<(String, usize)> {
     let now = std::time::Instant::now();
-    let minute = std::time::Duration::from_secs(60);
-    let g = CALLS.lock().unwrap_or_else(|e| e.into_inner());
+    let g = log.lock().unwrap_or_else(|e| e.into_inner());
     let mut out: Vec<(String, usize)> = g
         .iter()
         .flatten()
-        .map(|((f, l), v)| {
-            let n = v
-                .iter()
-                .filter(|t| now.duration_since(**t) < minute)
-                .count();
-            (format!("{f}:{l}"), n)
+        .map(|(who, v)| {
+            let n = v.iter().filter(|t| now.duration_since(**t) < MINUTE);
+            (who.clone(), n.count())
         })
         .filter(|(_, n)| *n > 0)
         .collect();
     out.sort_by(|a, b| b.1.cmp(&a.1).then(a.0.cmp(&b.0)));
     out
+}
+
+/// Who a request is counted for: the thread's caller name (`tracker`, `ci-watch`; see
+/// [`github_budget::as_caller`]), or for an unnamed thread its label when the request goes to
+/// GitHub, and else the call site. Every GitHub request has the same call site (the adapter's
+/// `send`), so that says nothing about it.
+#[track_caller]
+fn who_asks(github: bool) -> String {
+    let at = std::panic::Location::caller();
+    match github_budget::named_caller() {
+        Some(n) => n.to_string(),
+        None if github => github_budget::current_caller(),
+        None => format!("{}:{}", at.file(), at.line()),
+    }
+}
+
+/// Count one HTTP request for `who`.
+fn count_call(who: &str) {
+    CALL_TOTAL.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+    log_call(&CALLS, who.to_string());
+}
+
+/// Count a request that was sent and costs something: any but one answered 304, which GitHub
+/// does not charge for.
+fn count_charged(who: &str, status: Option<u16>) {
+    if status != Some(304) {
+        log_call(&CHARGED, who.to_string());
+    }
+}
+
+/// HTTP requests made in the last minute by caller, most first; the same shape as
+/// `git::spawns_per_minute`.
+pub fn calls_per_minute() -> Vec<(String, usize)> {
+    rates(&CALLS)
+}
+
+/// [`calls_per_minute`] without the answers "not modified" (304).
+pub fn charged_per_minute() -> Vec<(String, usize)> {
+    rates(&CHARGED)
 }
 
 /// HTTP requests made since the process began.
@@ -276,8 +309,9 @@ impl Curl {
     #[track_caller]
     fn run(&self, r: &Request, output: Output) -> Result<Option<Response>, Transport> {
         netguard::check(&r.url).map_err(|e| Transport(e.to_string()))?;
-        count_call();
         let github = is_github_api(&r.url);
+        let who = who_asks(github);
+        count_call(&who);
         // `GET /rate_limit` is free (not charged to any quota) and says what the quota is, so it
         // is neither refused nor counted as a call.
         let rate_limit = github && github_budget::path_of(&r.url) == "/rate_limit";
@@ -312,6 +346,12 @@ impl Curl {
         let mut child = cmd
             .spawn()
             .map_err(|e| Transport(format!("cannot run curl: {e}")))?;
+        // `GET /rate_limit` is free.
+        let charge = |status: Option<u16>| {
+            if !rate_limit {
+                count_charged(&who, status);
+            }
+        };
         child
             .stdin
             .take()
@@ -340,6 +380,7 @@ impl Curl {
         }
         if over {
             // The request was made and answered: it counts, whatever became of the body.
+            charge(None);
             let head = std::fs::read_to_string(&hdr).unwrap_or_default();
             let _ = std::fs::remove_file(&hdr);
             if github && !rate_limit {
@@ -355,11 +396,13 @@ impl Curl {
         let head = std::fs::read_to_string(&hdr).unwrap_or_default();
         let _ = std::fs::remove_file(&hdr);
         if !out.status.success() {
+            charge(None);
             return Err(Transport(
                 String::from_utf8_lossy(&out.stderr).trim().to_string(),
             ));
         }
         let (status, headers) = parse_head(&head)?;
+        charge(Some(status));
         let body = String::from_utf8_lossy(&out.stdout).to_string();
         if rate_limit {
             if status == 200 {
@@ -602,21 +645,24 @@ mod tests {
     }
 
     #[test]
-    fn calls_are_counted_per_call_site() {
+    fn calls_are_counted_for_the_named_caller_else_the_site_and_304s_are_not_charged() {
+        let of = |rates: Vec<(String, usize)>, who: &str| {
+            rates.iter().find(|(w, _)| w == who).map_or(0, |(_, n)| *n)
+        };
         let before = call_total();
-        for _ in 0..3 {
-            count_call();
+        {
+            let _c = github_budget::as_caller("test-counts");
+            for status in [Some(200), Some(304), Some(304), None] {
+                let who = who_asks(true);
+                count_call(&who);
+                count_charged(&who, status);
+            }
         }
-        count_call();
-        count_call();
-        assert_eq!(call_total() - before, 5);
-        let rates = calls_per_minute();
-        let sites: Vec<_> = rates
-            .iter()
-            .filter(|(a, _)| a.contains("http.rs"))
-            .collect();
-        // Three lines in this test: the loop's and each of the pair.
-        assert!(sites.len() >= 3, "{sites:?}");
-        assert!(sites.iter().map(|(_, n)| n).sum::<usize>() >= 5);
+        assert!(call_total() - before >= 4);
+        assert_eq!(of(calls_per_minute(), "test-counts"), 4);
+        assert_eq!(of(charged_per_minute(), "test-counts"), 2);
+        // Without a name: the site, or the thread's label for GitHub.
+        assert!(who_asks(false).contains("http.rs:"));
+        assert!(who_asks(true).starts_with("other:"));
     }
 }

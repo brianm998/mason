@@ -5,6 +5,7 @@
 # `mason alerts` names the launch and its task; once the gate opens the alert clears and the step runs.
 set -euo pipefail
 . "$(dirname "${BASH_SOURCE[0]}")/../lib/e2e.sh"
+. "$(dirname "${BASH_SOURCE[0]}")/../lib/rm-tree.sh"
 cd "$(git rev-parse --show-toplevel)"
 root=$(mktemp -d /tmp/mason-s108.XXXXXX); daemon=""
 cleanup() {
@@ -13,7 +14,7 @@ cleanup() {
     [ -e "$f" ] || continue
     for k in host_pid child_pid; do pid=$(sed -n "s/^$k=//p" "$f"); [ "${pid:-0}" -gt 1 ] 2>/dev/null || continue; kill -9 "-$pid" 2>/dev/null || kill -9 "$pid" 2>/dev/null || true; done
   done
-  rm -rf "$root"
+  rm_tree "$root"
 }
 trap cleanup EXIT
 cargo build -q --features mason-daemon/test-config --workspace --bins

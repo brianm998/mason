@@ -20,6 +20,10 @@
 //! The rule against the pipeline: while a session is `working`, the task's next agent step does
 //! not launch and its wait reads [`HOLD_REASON`]; an open session that is idle holds nothing.
 //! Opening while the task's step is running asks first (`step_running`, then `confirm`).
+//!
+//! A session handed to the provider's app (task 4274) cannot be watched, so it holds its task's
+//! next step ([`hold`]) and takes no message until the owner says Done ([`done`]), or
+//! `idle_end_h` hours after the hand-off.
 
 use crate::contract_token::ServeSession;
 use crate::daemon::{now_ms, Daemon};
@@ -53,6 +57,17 @@ fn problem_seeds(d: &Daemon, session: u64) -> Vec<(u64, OwnerMessageRow)> {
 /// Why a task's next agent step waits while a session is replying.
 pub const HOLD_REASON: &str = "owner session replying";
 
+/// The wait class of a step held for a session that is open in an app. Health does not count
+/// such a wait as stuck: only the owner ends it.
+pub const APP_HOLD_CLASS: &str = "owner-app-session";
+
+/// The refusal for what would write to a session that is open in `app`.
+fn open_elsewhere(id: u64, app: &str) -> String {
+    format!(
+        "session #{id} is open in {app}; press Done (`mason session done {id}`) to continue it here"
+    )
+}
+
 /// A turn is cut off after this long.
 const TURN_DEADLINE: Duration = Duration::from_secs(1800);
 
@@ -70,7 +85,8 @@ pub fn on_start(d: &Arc<Daemon>) {
     });
 }
 
-/// End every idle session with no message for `idle_end_h` hours. Returns the ids.
+/// End every idle session with no message for `idle_end_h` hours. Returns the ids. A session
+/// handed off that long ago is released (not ended): it is open again.
 pub fn end_idle(d: &Arc<Daemon>, now: u64) -> Vec<u64> {
     let hours = d.cfg.idle_end_h;
     if hours == 0 {
@@ -79,7 +95,17 @@ pub fn end_idle(d: &Arc<Daemon>, now: u64) -> Vec<u64> {
     let limit = hours.saturating_mul(3_600_000);
     let mut ended = vec![];
     for s in d.store.open_owner_sessions().unwrap_or_default() {
-        if s.state == "open" && now.saturating_sub(s.last_ms) >= limit {
+        if s.handoff()
+            .is_some_and(|(_, at)| now.saturating_sub(at) >= limit)
+        {
+            release(
+                d,
+                &s,
+                &format!("the hand-off ended by itself after {hours} h; the task goes on"),
+                "mason",
+                now,
+            );
+        } else if s.state == "open" && now.saturating_sub(s.last_ms) >= limit {
             let _ = d.store.add_owner_message(
                 s.id,
                 "tool",
@@ -87,9 +113,7 @@ pub fn end_idle(d: &Arc<Daemon>, now: u64) -> Vec<u64> {
                 now,
             );
             let _ = d.store.set_owner_session_state(s.id, "ended", now);
-            if s.kind == crate::release_setup::KIND {
-                crate::release_setup::remove_checkout(d, s.id);
-            }
+            crate::setup_session::remove_checkout(d, s.id);
             crate::health::remove_checkout(d, s.id);
             crate::owneraction_help::remove_checkout(d, s.id);
             crate::newproject::remove_scratch(d, s.id);
@@ -105,13 +129,108 @@ pub fn end_idle(d: &Arc<Daemon>, now: u64) -> Vec<u64> {
     ended
 }
 
-/// Is an owner session replying about this task? Then its next agent step waits.
+/// Is an owner session replying about this task?
 pub fn replying(d: &Daemon, task: TaskId) -> bool {
     d.store
         .open_owner_sessions()
         .unwrap_or_default()
         .iter()
         .any(|s| s.task == Some(task.0) && s.state == "working")
+}
+
+/// Why the task's next agent step waits for the owner's sessions, with the wait's class: one is
+/// replying, or one is open in an app. `None`: nothing holds it.
+pub fn hold(d: &Daemon, task: TaskId) -> Option<(String, &'static str)> {
+    let mine: Vec<OwnerSessionRow> = d
+        .store
+        .open_owner_sessions()
+        .unwrap_or_default()
+        .into_iter()
+        .filter(|s| s.task == Some(task.0))
+        .collect();
+    if let Some((app, _)) = mine.iter().find_map(OwnerSessionRow::handoff) {
+        let on = format!("the session is open in {app}; Done releases it");
+        return Some((on, APP_HOLD_CLASS));
+    }
+    mine.iter()
+        .any(|s| s.state == "working")
+        .then(|| (HOLD_REASON.to_string(), "owner-session"))
+}
+
+/// Mark the session as open in its provider's app, once the caller has opened it.
+pub fn handed_off(d: &Arc<Daemon>, id: u64) -> Result<OwnerSessionRow, (u16, String)> {
+    let s = stored(d, id)?;
+    handoff::stays_in_mason(&s.kind)?;
+    let project = project_of(d, &s)
+        .ok_or_else(|| (409, "The session's project is unavailable.".to_string()))?;
+    let provider = crate::adapter_registry::desc(provider_of(d, &s.account, &project)).name;
+    let at = now_ms();
+    if !d
+        .store
+        .hand_off_owner_session(id, provider, at)
+        .map_err(|e| (500, e.to_string()))?
+    {
+        return Err((
+            409,
+            format!(
+                "session #{id} ({}) cannot be handed to a {provider} app",
+                s.state
+            ),
+        ));
+    }
+    let s = stored(d, id)?;
+    if let Some((app, _)) = s.handoff() {
+        let text = format!("the session was opened in {app}; Done releases it");
+        notice_of(d, id, &text, json!({"what": "handed_off", "app": app}), at);
+    }
+    d.poke();
+    Ok(s)
+}
+
+/// Done: end the hand-off. The session is open again.
+pub fn done(d: &Arc<Daemon>, id: u64, who: &str) -> Result<OwnerSessionRow, (u16, String)> {
+    let s = stored(d, id)?;
+    if s.handoff().is_none() {
+        return Err((409, format!("session #{id} is not handed off")));
+    }
+    release(d, &s, "Done: the session is back in MASON", who, now_ms());
+    d.poke();
+    stored(d, id)
+}
+
+fn stored(d: &Daemon, id: u64) -> Result<OwnerSessionRow, (u16, String)> {
+    d.store
+        .owner_session(id)
+        .map_err(|e| (500, e.to_string()))?
+        .ok_or_else(|| (404, format!("No session #{id}.")))
+}
+
+/// A handed off session is `open` again, with a notice saying why.
+fn release(d: &Arc<Daemon>, s: &OwnerSessionRow, text: &str, who: &str, now: u64) {
+    let _ = d.store.set_owner_session_state(s.id, "open", now);
+    notice_of(
+        d,
+        s.id,
+        text,
+        json!({"what": "handoff_ended", "by": who}),
+        now,
+    );
+}
+
+/// A stored notice with its meta, pushed to the sockets.
+fn notice_of(d: &Arc<Daemon>, id: u64, text: &str, meta: Value, at: u64) {
+    if let Ok(mid) =
+        d.store
+            .add_owner_message_kind(id, "tool", "notice", text, &meta.to_string(), at)
+    {
+        push(
+            d,
+            id,
+            mid.saturating_sub(1),
+            vec![row(mid, "tool", "notice", text, &meta, at)],
+            false,
+        );
+    }
 }
 
 /// The first message, drafted from the task. Pure over its inputs.
@@ -335,13 +454,13 @@ fn project_of(d: &Daemon, s: &OwnerSessionRow) -> Option<crate::config::ProjectC
 }
 
 /// Kinds whose chat is read-only by its own step kind (an adapter's read-only mode does not apply).
-/// A release setup is one: its step kind has no tool that edits the tree, and it changes the
+/// A release or CI setup is one: its step kind has no tool that edits the tree, and it changes the
 /// project by filing tasks through MASON's tools, which Claude's plan mode refuses.
 fn advises_only(kind: &str) -> bool {
     kind == crate::ownersteps::KIND
         || kind == crate::owneraction_help::KIND
         || kind == crate::reviewchat::KIND
-        || kind == crate::release_setup::KIND
+        || crate::setup_session::of(kind).is_some()
         || kind == crate::newproject_plan::KIND
 }
 
@@ -525,8 +644,11 @@ pub fn settings(
     {
         return Err(format!("a {} session is read-only", s.kind));
     }
-    if access == "write" && s.kind == crate::release_setup::KIND {
-        return Err("a release setup session is read-only: it files tasks instead".into());
+    if let Some(setup) = crate::setup_session::of(&s.kind).filter(|_| access == "write") {
+        return Err(format!(
+            "a {} session is read-only: it files tasks instead",
+            setup.name
+        ));
     }
     // A steps chat advises only, by its own kind: access does not apply to it.
     if access == "read_only" && !advises_only(&s.kind) {
@@ -559,6 +681,9 @@ pub fn settings(
         )
     {
         return Ok(s);
+    }
+    if let Some((app, _)) = s.handoff() {
+        return Err(open_elsewhere(id, app));
     }
     d.store
         .set_owner_session_settings(id, &account, &model, &effort, &access, &sess, seen)
@@ -634,14 +759,14 @@ pub fn reopen(d: &Arc<Daemon>, id: u64, who: &str) -> Result<OwnerSessionRow, St
                 s.seen,
             )
             .map_err(|e| e.to_string())?;
-    } else if s.kind == crate::release_setup::KIND {
+    } else if let Some(setup) = crate::setup_session::of(&s.kind) {
         if let Some(o) = s
             .project
-            .and_then(|p| crate::release_setup::open_of(d, ProjectId(p)))
+            .and_then(|p| crate::setup_session::open_of(d, setup, ProjectId(p)))
         {
             return Err(format!(
-                "release setup session #{} is already open for this project",
-                o.id
+                "{} session #{} is already open for this project",
+                setup.name, o.id
             ));
         }
     } else if s.kind == crate::reviewchat::KIND {
@@ -867,6 +992,9 @@ pub fn post_answering(
         "ended" => return Err("the session has ended".into()),
         "working" => return Err("the agent is still replying".into()),
         _ => {}
+    }
+    if let Some((app, _)) = s.handoff() {
+        return Err(open_elsewhere(id, app));
     }
     if s.access != "write" && !advises_only(&s.kind) {
         if let Some(project) = project_of(d, &s) {
@@ -1459,22 +1587,21 @@ fn target(
                 )
             })
         }
-        None if s.kind == crate::release_setup::KIND => {
-            crate::release_setup::project_of(d, s).map(|p| {
-                let wt = crate::release_setup::checkout(d, id, &p);
+        None => crate::setup_session::of(&s.kind).and_then(|setup| {
+            crate::setup_session::project_of(d, s).map(|p| {
+                let wt = crate::setup_session::checkout(d, setup, id, &p);
                 (
                     p,
                     wt,
                     Some(s.adapter_session.clone()).filter(|a| !a.is_empty()),
                 )
             })
-        }
-        None => None,
+        }),
     }
 }
 
 mod handoff;
-pub use handoff::handoff;
+pub use handoff::{handoff, STEP_RUNNING};
 
 /// One turn: the adapter's events become stored messages, in order.
 fn turn(d: &Arc<Daemon>, id: u64, text: &str, newest: u64) -> Option<String> {
@@ -1499,7 +1626,7 @@ fn turn(d: &Arc<Daemon>, id: u64, text: &str, newest: u64) -> Option<String> {
     let provider_name = crate::adapter_registry::desc(provider).name;
     // A steps chat: the agent advises, and its one tool stores revised steps.
     let steps_chat = s.kind == crate::ownersteps::KIND;
-    let setup_chat = s.kind == crate::release_setup::KIND;
+    let setup_chat = crate::setup_session::of(&s.kind);
     let review_chat = s.kind == crate::reviewchat::KIND;
     let new_project_chat = s.kind == crate::newproject::KIND;
     let plan_chat = s.kind == crate::newproject_plan::KIND;
@@ -1534,14 +1661,14 @@ fn turn(d: &Arc<Daemon>, id: u64, text: &str, newest: u64) -> Option<String> {
             );
         }
         crate::newproject_plan::contract(d, id, s.turns)
-    } else if setup_chat {
+    } else if let Some(setup) = setup_chat {
         if s.adapter_session.is_empty() && s.turns == 0 {
             owned_text = format!(
                 "{}\n\n# The owner writes\n{text}",
-                crate::release_setup::seed(d, &project)
+                (setup.seed)(d, &project)
             );
         }
-        crate::release_setup::contract(d, id, s.turns)
+        crate::setup_session::contract(d, setup, id, s.turns)
     } else if steps_chat {
         if s.adapter_session.is_empty() {
             if let Some(seed) = crate::ownersteps::seed_for_session(d, id) {
@@ -1619,8 +1746,8 @@ fn turn(d: &Arc<Daemon>, id: u64, text: &str, newest: u64) -> Option<String> {
             StepKind::OwnerHelp
         } else if help_chat {
             StepKind::OwnerActionHelp
-        } else if setup_chat {
-            StepKind::ReleaseSetup
+        } else if let Some(setup) = setup_chat {
+            setup.step
         } else if review_chat {
             StepKind::PipelineReview
         } else if new_project_chat {
@@ -1745,9 +1872,9 @@ fn turn(d: &Arc<Daemon>, id: u64, text: &str, newest: u64) -> Option<String> {
     }
     if let Some(c) = &contract {
         // A decision card the agent asked stays in the chat for the owner to answer there.
-        if setup_chat {
+        if setup_chat.is_some() {
             if let Some(card) = c.state().asked {
-                let text = crate::release_setup::card_text(&card);
+                let text = crate::setup_session::card_text(&card);
                 let meta = json!({"what": "card", "card": card});
                 let at = now_ms();
                 if let Ok(mid) = d.store.add_owner_message_kind(
@@ -1992,7 +2119,7 @@ pub fn end(d: &Arc<Daemon>, id: u64, _who: &str) -> Result<(), String> {
         .set_owner_session_state(id, "ended", now_ms())
         .map_err(|e| e.to_string())?;
     crate::health::remove_checkout(d, id);
-    crate::release_setup::remove_checkout(d, id);
+    crate::setup_session::remove_checkout(d, id);
     crate::owneraction_help::remove_checkout(d, id);
     crate::newproject::remove_scratch(d, id);
     if row.kind == crate::newproject_plan::KIND && row.state != "ended" {
@@ -2079,8 +2206,9 @@ pub fn session_json(s: &OwnerSessionRow) -> Value {
         "last_activity_ms": s.last_ms,
         "ended_ms": s.ended_ms,
         "turns": s.turns,
-        "state": s.state,
+        "state": if s.handoff().is_some() { "handed_off" } else { &s.state },
         "working": s.state == "working",
+        "handoff": s.handoff().map(|(app, at_ms)| json!({"app": app, "at_ms": at_ms})),
     })
 }
 
@@ -2114,6 +2242,7 @@ mod tests {
         let setup = crate::release_setup::KIND;
         assert_eq!(chat_access(setup, "read_only"), None);
         assert_eq!(chat_access(setup, ""), None);
+        assert_eq!(chat_access(crate::ci_setup::KIND, "read_only"), None);
         assert_eq!(chat_access(crate::reviewchat::KIND, ""), None);
         assert_eq!(chat_access(crate::ownersteps::KIND, ""), None);
         assert_eq!(chat_access(crate::owneraction_help::KIND, "write"), None);

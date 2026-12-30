@@ -205,7 +205,8 @@ message Command {
 
 // One owner command of the release runner. `action` is start, cancel, retry, watch,
 // clear-failed or last-attempt; later release commands add actions, not messages. `id` is a
-// build's record id or tag (cancel, retry, watch). A refusal's reason is the answer's error.
+// build's record id or tag (cancel, retry, watch). night-first, night-skip and night-clear are
+// the owner's requests for one release night, for `projects` in that order (#4292). A refusal's reason is the answer's error.
 message ReleaseCommand {
   string action = 1;
   string project = 2;
@@ -222,6 +223,7 @@ message ReleaseCommand {
   string plan = 10;
   string answer = 11;
   string plan_action = 12;
+  repeated string projects = 13;
 }
 
 // `action` is `start` (open a CI setup session) or `open` (show the open one). `project` is the
@@ -960,6 +962,10 @@ message OwnerSessionInfo {
   bool working = 5;
   // "task" now; a session with no task has another kind.
   string kind = 6;
+  // The app the session is open in ("Claude" or "Codex") while it is handed off, else "".
+  string handoff_app = 7;
+  // When it was handed off (0: it is not).
+  uint64 handoff_ms = 8;
 }
 
 message BlockerLink {
@@ -1086,6 +1092,10 @@ message ActiveSession {
   bool working = 5;
   // The agent has said its piece and waits for the owner.
   bool waiting = 6;
+  // The app the session is open in ("Claude" or "Codex") while it is handed off, else "".
+  string handoff_app = 7;
+  // When it was handed off (0: it is not).
+  uint64 handoff_ms = 8;
 }
 
 // What the daemon found the last time it looked at its update channel.
@@ -2410,6 +2420,9 @@ message ProjectLanding {
   // #4280: why the landing settings do not load; empty when they do. `mode` carries the same
   // text for older clients.
   string mode_error = 19;
+  // "2 fixed tests being confirmed on develop (#7 17/20, #9 1/20)" (#4728): quarantined tests on
+  // probation, which `develop_red` leaves out. Empty when there are none.
+  string develop_confirming = 20;
 }
 
 // A project's testing pause as the landing card shows it (#2814).
@@ -2932,6 +2945,13 @@ message ProviderStatus {
   string level = 41;
   // One sentence for hover and accessibility: "Running low: 5-hour 82%, resets 1 h 10 m."
   string level_text = 42;
+  // Task 4594: new work is held back for pacing while `availability` stays "accepting".
+  bool paced = 43;
+  // The daemon's sentence for the pacing state: why new work is held back, or, when `paced` is
+  // false, why pacing is set aside (the other accounts are out). "" when there is none.
+  string pacing_text = 44;
+  // While the account is out and sessions moved off it: the sentence saying how many and where.
+  string moved_text = 45;
 }
 
 // One task on an account (task 2179).

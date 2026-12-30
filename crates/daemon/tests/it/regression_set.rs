@@ -125,6 +125,85 @@ fn a_batch_that_is_not_immune_runs_the_regression_suite_beside_its_tier() {
     assert!(calls.iter().any(|c| c == "regression"), "{calls:?}");
 }
 
+#[test]
+fn a_batch_runs_each_regression_test_once_and_says_so() {
+    let probe = tempfile::tempdir().unwrap();
+    let log = probe.path().join("calls");
+    // `alpha` stands in for the cargo suite: it has a command for picked tests, which says what
+    // it was told to skip.
+    let checks = format!(
+        "#!/bin/sh\nn=\"$1\"\necho \"$*\" >> {}\necho 'test kept ... ok'\n\
+         [ \"$n\" = regression ] && echo 'test a_reg ... ok'\nexit 0\n",
+        log.display()
+    );
+    let mut def = definition().replace("\"tap\"", "\"regex\"");
+    def = def.replace(
+        "min_tests = 1",
+        "min_tests = 1\npass_regex = '^test (.+) \\.\\.\\. ok$'",
+    );
+    def = def.replace(
+        "command = \"sh checks.sh alpha\"",
+        "command = \"sh checks.sh alpha\"\ndev_command = \"sh checks.sh alpha {tests_for_change}\"",
+    );
+    // `narrow` is only allowed with a scheduled full test behind it.
+    let nightly = |_: &Scratch| {
+        "[schedule.nightly]\nkind = \"ci\"\nworkflow = \"full.yml\"\nrun_name = \"Full\"\n\
+         when_quiet = \"24h\"\n"
+            .to_string()
+    };
+    let w = world_with(
+        "window = \"5s\"\nmax_size = 1\n[[tier]]\nname = \"batch\"\nsuites = [\"alpha\"]\n\
+         narrow = true\n",
+        &nightly,
+        &[
+            ("checks.sh", &checks),
+            (".mason/mason.toml", &def),
+            (".mason/regression-tests.txt", "-p a --lib -- a_reg # why\n"),
+            (
+                "Cargo.toml",
+                "[workspace]\nresolver = \"2\"\nmembers = [\"crates/*\"]\n",
+            ),
+            (
+                "crates/a/Cargo.toml",
+                "[package]\nname = \"a\"\nversion = \"0.1.0\"\nedition = \"2021\"\n",
+            ),
+            (
+                "crates/a/src/lib.rs",
+                "#[test]\nfn a_reg() {}\n\n#[test]\nfn a_other() {}\n",
+            ),
+        ],
+    );
+    let t = w.task(
+        "one",
+        &[(
+            "crates/a/src/lib.rs",
+            "#[test]\nfn a_reg() {}\n\n#[test]\nfn a_other() {}\n\n#[test]\nfn a_new() {}\n",
+        )],
+    );
+    wait_for("it to land", 240, || w.landed(t));
+    let calls = ran(&log);
+    let n: String =
+        w.d.store
+            .batches(Some("scratch"), 10)
+            .unwrap()
+            .iter()
+            .map(|b| b.note.clone())
+            .collect();
+    assert_eq!(
+        calls.iter().filter(|c| *c == "regression").count(),
+        1,
+        "{calls:?}"
+    );
+    let cargo = calls.iter().find(|c| c.starts_with("alpha")).unwrap();
+    assert!(cargo.contains("--skip a_reg"), "{calls:?}\n{n}");
+    assert!(
+        n.contains(
+            "1 regression test(s) not run again: the regression suite passed them on this tree"
+        ),
+        "{n}"
+    );
+}
+
 /// One line of the file as (package, selector, filters).
 fn parse(line: &str) -> Result<(String, String, Vec<String>), String> {
     let mut pkg = None;

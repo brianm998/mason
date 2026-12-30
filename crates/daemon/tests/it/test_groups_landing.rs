@@ -36,7 +36,7 @@ done
 echo "test ran ... ok"
 "##;
 
-const LANDING: &str =
+pub(crate) const LANDING: &str =
     "window = \"5s\"\nmax_size = 1\n[[tier]]\nname = \"batch\"\nsuites = [\"cargo\"]\nnarrow = true\n";
 
 /// `t_slow` and `u_slow` are slow, `t_fast` fast; `t_new` has no time.
@@ -51,7 +51,7 @@ fn groups(landing: bool) -> String {
     )
 }
 
-fn world(log: &std::path::Path, landing_toml: &str, filtered: bool, a: &str) -> W {
+pub(crate) fn world(log: &std::path::Path, landing_toml: &str, filtered: bool, a: &str) -> W {
     let def = format!(
         r#"schema = 1
 start = "develop"
@@ -129,7 +129,7 @@ timeout = "5s"
     w
 }
 
-fn notes(w: &W) -> String {
+pub(crate) fn notes(w: &W) -> String {
     w.d.store
         .batches(Some("scratch"), 10)
         .unwrap()
@@ -139,7 +139,7 @@ fn notes(w: &W) -> String {
         .join("\n")
 }
 
-fn ran(log: &std::path::Path) -> Vec<String> {
+pub(crate) fn ran(log: &std::path::Path) -> Vec<String> {
     std::fs::read_to_string(log)
         .unwrap_or_default()
         .lines()
@@ -148,7 +148,7 @@ fn ran(log: &std::path::Path) -> Vec<String> {
         .collect()
 }
 
-fn land(w: &W, t: TaskId) {
+pub(crate) fn land(w: &W, t: TaskId) {
     wait_for_reporting(
         "the task to land",
         240,
@@ -158,7 +158,7 @@ fn land(w: &W, t: TaskId) {
 }
 
 /// An edit of `a`'s library that touches none of its tests.
-fn edit(base: &str) -> String {
+pub(crate) fn edit(base: &str) -> String {
     format!("{base}\npub fn more() {{}}\n")
 }
 

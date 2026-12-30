@@ -1266,6 +1266,8 @@ impl<'a> Ctx<'a> {
                     turns: s.turns,
                     working: s.state == "working",
                     kind: s.kind.clone(),
+                    handoff_app: s.handoff().map_or("", |h| h.0).to_string(),
+                    handoff_ms: s.handoff().map_or(0, |h| h.1),
                 }),
             blocker_links: self
                 .blocker_links(t)
@@ -1755,8 +1757,9 @@ impl<'a> Ctx<'a> {
                             .get(&TaskId(t))
                             .map_or_else(|| format!("#{t}"), |x| format!("#{t} {}", x.title)),
                         None if s.kind == "review" => "Pipeline review".to_string(),
-                        None if s.kind == crate::release_setup::KIND => format!(
-                            "Release setup: {}",
+                        None if crate::setup_session::of(&s.kind).is_some() => format!(
+                            "{}: {}",
+                            crate::setup_session::of(&s.kind).map_or("Setup", |k| k.title),
                             s.project
                                 .and_then(|p| self.w.projects.get(&ProjectId(p)))
                                 .map_or("?", |p| p.name.as_str())
@@ -1771,6 +1774,8 @@ impl<'a> Ctx<'a> {
                     },
                     working: s.state == "working",
                     waiting: s.state == "open" && (s.turns > 0 || s.kind == "health"),
+                    handoff_app: s.handoff().map_or("", |h| h.0).to_string(),
+                    handoff_ms: s.handoff().map_or(0, |h| h.1),
                 })
                 .collect(),
             projects: self.w.projects.values().map(|p| p.name.clone()).collect(),
@@ -2674,6 +2679,7 @@ impl<'a> Ctx<'a> {
             idle += project_idle;
             running_total += self.d.landing().running_batches(*pid);
             let cfg = crate::landing::load_config(self.d, *pid);
+            let known = crate::known_red_view::develop_known(self.d, self.w, *pid);
             cards.push(ProjectLanding {
                 project: p.id.clone(),
                 tracker,
@@ -2681,9 +2687,8 @@ impl<'a> Ctx<'a> {
                 max_size: cfg.as_ref().map_or(0, |c| c.max_size as u32),
                 window_s: cfg.as_ref().map_or(0, |c| c.window.as_secs()),
                 parallel: cfg.as_ref().map_or(0, |c| c.parallel as u32),
-                develop_red: crate::known_red_view::develop_red(self.d, self.w, *pid)
-                    .map(|r| r.line())
-                    .unwrap_or_default(),
+                develop_red: known.red.map(|r| r.line()).unwrap_or_default(),
+                develop_confirming: known.confirming.map(|c| c.line()).unwrap_or_default(),
                 ..Default::default()
             });
             modes.push(match cfg {
@@ -2708,6 +2713,9 @@ impl<'a> Ctx<'a> {
                         s.push_str(&format!(", {n}"));
                     }
                     if let Some(n) = crate::landing::unproven_note(self.d, *pid, c) {
+                        s.push_str(&format!(", {n}"));
+                    }
+                    if let Some(n) = crate::landing::combine_note(self.d, *pid) {
                         s.push_str(&format!(", {n}"));
                     }
                     s

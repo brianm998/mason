@@ -57,6 +57,24 @@ final class LandingTaskCardsRenderTests: XCTestCase {
             widths.append(rep.pixelsHigh)
         }
         XCTAssertGreaterThan(widths[0], 0)
+        // #4284: a freeze, a hold and "develop red" are one line each, however long their text.
+        func height(_ c: Mason_V1_ProjectLanding, _ w: Double) throws -> Int {
+            try XCTUnwrap(render(ProjectLandingCard(model: model, card: c).padding(8).frame(width: CGFloat(w)))).pixelsHigh
+        }
+        func troubled(_ words: String) -> Mason_V1_ProjectLanding {
+            var c = card
+            c.developRed = "develop red at 0123456789: \(words)"
+            c.freezes = [.with { $0.project = "web"; $0.reason = words; $0.fixNote = words; $0.lifting = words }]
+            c.holds = ["frozen: \(words)", "paused (\(words))"]
+            return c
+        }
+        let long = Array(repeating: "fix #4101, #4102,", count: 40).joined(separator: " ")
+        for w in [LandingCards.minWidth, LandingCards.maxWidth] {
+            let short = try height(troubled("x"), w)
+            XCTAssertGreaterThan(short, try height(card, w), "width \(w): the lines are drawn")
+            XCTAssertEqual(try height(troubled(long), w), short, "width \(w)")
+            XCTAssertEqual(try height(troubled("x\ny\nz"), w), short, "width \(w)")
+        }
         let framed = try XCTUnwrap(render(
             LandingCardFrame(model: model, key: "web") { Text("x").frame(height: 120) }.frame(height: 160)))
         // The grip line is ink at the right edge, where the card has none otherwise.
@@ -65,6 +83,42 @@ final class LandingTaskCardsRenderTests: XCTestCase {
             (framed.colorAt(x: x, y: y)?.usingColorSpace(.sRGB)?.alphaComponent ?? 0) > 0.2
         }
         XCTAssertTrue(ink, "the grip line is drawn")
+    }
+
+    /// #4283: the queue page draws a card for every waiting task, planned or not, and the
+    /// project card does not grow with them.
+    func testTheQueuePageDrawsEveryWaitingTask() throws {
+        func project(_ n: Int) -> Mason_V1_ProjectLanding {
+            var card = Mason_V1_ProjectLanding()
+            card.project = "web"
+            card.items = (1...n).map { item(UInt64($0)) }
+            card.planned = (1...3).map { o in
+                var g = Mason_V1_PlannedGroup(); g.ordinal = UInt32(o); g.tasks = [UInt64(o)]; g.endsText = "full"; return g
+            }
+            return card
+        }
+        let model = MonitorModel()
+        func page(_ n: Int, compact: Bool) throws -> Int {
+            model.landing = .with { $0.cards = n == 0 ? [] : [project(n)] }
+            let width: CGFloat = compact ? 360 : 900
+            let view = LandingQueueContent(model: model, project: "web", compact: compact)
+                .frame(width: width).fixedSize(horizontal: false, vertical: true)
+            let host = NSHostingController(rootView: view.environment(\.theme, theme))
+            return Int(host.sizeThatFits(in: CGSize(width: width, height: 100_000)).height)
+        }
+        // Three planned tasks and then unplanned ones: each further card, or row of cards, adds height.
+        for compact in [false, true] {
+            let empty = try page(0, compact: compact)
+            let few = try page(4, compact: compact), many = try page(24, compact: compact)
+            XCTAssertLessThan(empty, few, "compact \(compact)")
+            let box = TaskCardGrid.sectionDefault.box(zoom: 1)
+            let rows = compact ? 20 : 20 / TaskCardGrid.columns(width: 900, size: TaskCardGrid.sectionDefault)
+            XCTAssertGreaterThanOrEqual(many - few, (rows - 1) * Int(box.height), "compact \(compact)")
+        }
+        func cardHeight(_ n: Int) throws -> Int {
+            try XCTUnwrap(render(ProjectLandingCard(model: model, card: project(n)).frame(width: 320))).pixelsHigh
+        }
+        XCTAssertEqual(try cardHeight(24), try cardHeight(4))
     }
 
     /// Task #4277: a bordered label of `lines` lines. `text` and `border` pick what is drawn; the

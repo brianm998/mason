@@ -5,7 +5,7 @@ import XCTest
 
 @testable import MonitorCore
 
-/// The Landing cards' ordering, Waiting set, widths and planned groups: pure, nothing rendered.
+/// The Landing cards' ordering, idle set, widths and planned groups: pure, nothing rendered.
 final class LandingCardsTests: XCTestCase {
     private func item(_ t: UInt64, batch: UInt64 = 0, position: UInt32 = 0) -> Mason_V1_TaskLanding {
         var i = Mason_V1_TaskLanding()
@@ -34,6 +34,17 @@ final class LandingCardsTests: XCTestCase {
         var f = Mason_V1_FreezeLine(); f.project = "star"; f.reason = "red"
         c.freezes = [f]
         XCTAssertEqual(LandingCards.drainHold(c), c.drainHold, "a freeze does not hide the drain")
+    }
+
+    func testTheRedAndConfirmingLinesAreSeparate() {
+        var c = Mason_V1_ProjectLanding()
+        XCTAssertNil(LandingCards.developRed(c))
+        XCTAssertNil(LandingCards.developConfirming(c))
+        c.developConfirming = "1 fixed test being confirmed on develop (#7 17/20)"
+        XCTAssertNil(LandingCards.developRed(c))
+        XCTAssertEqual(LandingCards.developConfirming(c), c.developConfirming)
+        c.developRed = "develop red at 0123456789: 1 test (fix #9)"
+        XCTAssertEqual(LandingCards.developRed(c), c.developRed)
     }
 
     /// The fixture of the exit test: a split batch, only queued tasks, an idle project.
@@ -148,8 +159,89 @@ final class LandingCardsTests: XCTestCase {
         XCTAssertEqual(LandingCards.plannedGroups(c)[0].why, "full at 1 tasks · lands ~09:10")
     }
 
+    func testTwoPlannedCardsAndACountOfTheRest() {
+        func group(_ o: UInt32, _ tasks: [UInt64]) -> Mason_V1_PlannedGroup {
+            var g = Mason_V1_PlannedGroup(); g.ordinal = o; g.tasks = tasks; g.endsText = "end \(o)"; return g
+        }
+        // No groups (an older daemon, or the plan lagging the queue): only the count.
+        var none = card("p", landing: 2, queued: 3)
+        XCTAssertEqual(LandingCards.waitingSummary(none), .init(planned: [], more: "3 tasks waiting"))
+        none = card("p", queued: 1)
+        XCTAssertEqual(LandingCards.waitingSummary(none).more, "1 task waiting")
+        XCTAssertEqual(LandingCards.waitingSummary(card("p", landing: 2)), .init(planned: [], more: nil))
+
+        var one = card("p", queued: 2)
+        one.planned = [group(1, [200, 201])]
+        var w = LandingCards.waitingSummary(one)
+        XCTAssertEqual(w.planned.map { [$0.heading, $0.tasks, $0.line] }, [["Next batch", "2 tasks", "end 1"]])
+        XCTAssertNil(w.more)
+
+        var two = card("p", queued: 4)
+        var first = group(1, [200]), second = group(2, [201, 202])
+        first.starts = "now"; first.landsText = "lands ~09:10"; second.landsText = "lands ~10:00"
+        two.planned = [second, first]
+        w = LandingCards.waitingSummary(two)
+        XCTAssertEqual(w.planned.map(\.heading), ["Next batch", "Then"])
+        XCTAssertEqual(w.planned.map(\.line), ["Starts: now", "lands ~10:00"])
+        XCTAssertEqual(w.more, "+1 more task waiting", "the unplanned task")
+
+        var five = card("p", queued: 8)
+        five.planned = (1...5).map { group(UInt32($0), [UInt64(199 + $0)]) }
+        w = LandingCards.waitingSummary(five)
+        XCTAssertEqual(w.planned.map(\.ordinal), [1, 2])
+        XCTAssertEqual(w.more, "+6 more tasks waiting", "three later groups and three unplanned tasks")
+    }
+
+    func testTheCardShowsASettingsErrorButNotTheSettings() {
+        var c = card("p", queued: 1)
+        c.mode = "batches of 8, window 10 min"
+        XCTAssertTrue(LandingCards.problems(c).isEmpty, "the settings are not on the card")
+        XCTAssertEqual(LandingCards.settingsText(c), c.mode, "the queue page says them")
+        c.modeError = "p (.mason/landing.toml): unknown mode"
+        let p = LandingCards.problems(c)
+        XCTAssertEqual(p.map(\.line), ["Landing settings: p (.mason/landing.toml): unknown mode"])
+        XCTAssertEqual(p.map(\.kind), [.settings])
+        XCTAssertEqual(p.map(\.attention), [true])
+        c.mode = "default"
+        XCTAssertNil(LandingCards.settingsText(c))
+        c.mode = ""
+        XCTAssertNil(LandingCards.settingsText(c))
+    }
+
+    func testAProjectsProblemsAreOneLineEachWithTheFullTextKept() {
+        var f = Mason_V1_FreezeLine()
+        f.project = "star"; f.reason = "static red"; f.fixNote = "fix task #7 is running"
+        f.lifting = "lifting: CI running on abc1234"
+        var c = Mason_V1_ProjectLanding()
+        c.project = "star"
+        XCTAssertTrue(LandingCards.problems(c).isEmpty)
+        c.drainHold = "not forming: held for the masond update"
+        c.developRed = "develop red at 0123456789: 2 tests (fix #7, #9)"
+        c.developConfirming = "1 fixed test being confirmed on develop (#4 17/20)"
+        c.freezes = [f]
+        c.holds = ["frozen: static red", "", "paused (drain pause by owner)"]
+        let p = LandingCards.problems(c)
+        XCTAssertEqual(p.map(\.kind), [.drain, .developRed, .developConfirming, .freeze, .hold],
+                       "the hold that repeats the freeze is left out")
+        XCTAssertEqual(Set(p.map(\.id)).count, p.count)
+        XCTAssertEqual(p.map(\.attention), [true, true, false, true, true])
+        XCTAssertEqual(p[1].full, c.developRed)
+        XCTAssertEqual(p[3].full, "Frozen: static red\nfix task #7 is running\nlifting: CI running on abc1234")
+        XCTAssertEqual(p[3].line, "Frozen: static red · fix task #7 is running · lifting: CI running on abc1234")
+        XCTAssertEqual(p[4].line, "Held: paused (drain pause by owner)")
+        XCTAssertNil(LandingCards.debtsLink(c))
+        XCTAssertEqual(LandingCards.debtsLink(card("p", debts: 1)), "1 debt")
+        XCTAssertEqual(LandingCards.debtsLink(card("p", debts: 3)), "3 debts")
+    }
+
+    func testIdleProjectsAreOneLine() {
+        let l = LandingCards.layout([card("djukebox"), card("busy", queued: 1), card("disk_free")])
+        XCTAssertEqual(LandingCards.idleLine(l.waiting), "Idle: disk_free, djukebox")
+        XCTAssertNil(LandingCards.idleLine(LandingCards.layout([card("busy", queued: 1)]).waiting))
+    }
+
     func testStubRoutesRoundTripThroughUrls() {
-        for p in [Page.landingBatch(5), .landingHistory("star"), .landingDebts("disk_free")] {
+        for p in [Page.landingBatch(5), .landingHistory("star"), .landingDebts("disk_free"), .landingQueue("star")] {
             XCTAssertEqual(Page.from(url: p.url), p)
         }
     }

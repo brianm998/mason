@@ -897,14 +897,15 @@ fn since_recovered(c: &Ctx) -> Option<Duration> {
 }
 
 /// What a recovered agent step waits for when it has no live session to go back to: the
-/// pause, an owner's reply and its LLM session, as a new step does. Ends the recovery.
+/// pause, an owner's session (replying, or open in an app) and its LLM session, as a new step does.
+/// Ends the recovery.
 fn waits_after_recovery(c: &Ctx) -> Result<(), ()> {
     c.d.recovered
         .lock()
         .unwrap_or_else(|e| e.into_inner())
         .remove(&c.run);
     wait_while_paused(c)?;
-    wait_while_owner_replies(c)?;
+    wait_while_owner_holds(c)?;
     // A held account is a provider wait the owner sees and can move, as for a new step.
     get_lease_as(c, !c.alt)
 }
@@ -1018,8 +1019,9 @@ fn execute(c: &Ctx, step: State) {
             crate::selfguard::Gate::Go => {}
         }
     }
-    // An agent step does not launch while the owner's session about this task is replying.
-    if c.step.kind == StepType::Agent && wait_while_owner_replies(c).is_err() {
+    // An agent step does not launch while the owner's session about this task is replying, or
+    // is open in a provider's app.
+    if c.step.kind == StepType::Agent && wait_while_owner_holds(c).is_err() {
         return;
     }
     // Everything the step needs, acquired at once, in rank order across every
@@ -1029,9 +1031,19 @@ fn execute(c: &Ctx, step: State) {
     if c.step.kind == StepType::Agent {
         // A held account starts no new session; the task waits without a lease, or starts
         // on another account when the owner paused this one.
-        if get_lease_as(c, true).is_err() {
-            start_elsewhere(c);
-            return;
+        loop {
+            if get_lease_as(c, true).is_err() {
+                start_elsewhere(c);
+                return;
+            }
+            // A session handed off while the step queued for its lease holds it too.
+            if crate::usersession::hold(&c.d, c.task).is_none() {
+                break;
+            }
+            c.release_lease();
+            if wait_while_owner_holds(c).is_err() {
+                return;
+            }
         }
     } else if c.step.kind != StepType::Approval
         && builds_first(c).is_none()
@@ -1288,18 +1300,18 @@ fn wait_while_held(c: &Ctx) -> Result<(), ()> {
     Ok(())
 }
 
-/// Hold an agent step back while an owner session about the task has a turn in flight (s364).
-/// The wait is shown on the task; an open session that is idle holds nothing. `Err` means the
-/// task went away meanwhile.
-fn wait_while_owner_replies(c: &Ctx) -> Result<(), ()> {
-    let mut announced = false;
-    while crate::usersession::replying(&c.d, c.task) {
-        if !announced {
-            announced = true;
+/// Hold an agent step back while an owner session about the task has a turn in flight (s364) or
+/// is open in a provider's app (task 4274). The wait is shown on the task; an open session that
+/// is idle holds nothing. `Err` means the task went away meanwhile.
+fn wait_while_owner_holds(c: &Ctx) -> Result<(), ()> {
+    let mut announced = None;
+    while let Some((on, class)) = crate::usersession::hold(&c.d, c.task) {
+        if announced.as_ref() != Some(&on) {
+            announced = Some(on.clone());
             if !c.emit(EventKind::WaitStarted {
                 task: c.task,
-                on: crate::usersession::HOLD_REASON.into(),
-                class: Some("owner-session".into()),
+                on,
+                class: Some(class.into()),
             }) {
                 return Err(());
             }
@@ -1308,7 +1320,7 @@ fn wait_while_owner_replies(c: &Ctx) -> Result<(), ()> {
             return Err(());
         }
     }
-    if announced {
+    if announced.is_some() {
         c.emit(EventKind::WaitEnded { task: c.task });
     }
     Ok(())
@@ -1442,6 +1454,7 @@ fn start_elsewhere(c: &Ctx) {
     let said = format!("moved from {from} ({why}) to {to}");
     c.d.progress_report(c.run, |p, now| p.set_message(&said, now));
     c.d.record_account(c.task, &to);
+    crate::moves::record_moved(&c.d, &from, &to);
     tracing::info!(task = c.task.0, %from, %to, "{said}");
     c.d.provider_waits.end(c.task.0);
     c.agent_wait.store(true, Ordering::SeqCst);
@@ -4056,64 +4069,65 @@ impl TestChecks {
                         .as_deref()
                         .is_some_and(crate::scope::wants_tests)
                     && crate::test_groups::groups_of(&self.slots.d, &self.project).is_some();
-                let group_filter = |n: crate::scope::Narrow, suite: &mason_testing::Suite| {
-                    let crate::scope::Narrow::Targets(picked) = &n else {
-                        return (n, None);
+                // `len` is the longest command made of a pick: the list left out is shortened to
+                // fit it, and one that cannot be leaves nothing out; the pick itself still stands.
+                let grouped =
+                    |n: crate::scope::Narrow,
+                     suite: &mason_testing::Suite,
+                     len: &dyn Fn(&crate::scope::Narrow) -> usize| {
+                        let crate::scope::Narrow::Targets(picked) = &n else {
+                            return (n, None);
+                        };
+                        let pkgs = groups_apply
+                            .then(|| crate::group_run::packages_of(&self.wt))
+                            .flatten();
+                        let Some(pkgs) = pkgs else {
+                            return (n, None);
+                        };
+                        let known = crate::filtercheck::universe(&self.wt).tests;
+                        let mut forced = crate::group_run::changed_tests(&self.wt, &dev.base_ref);
+                        forced.extend(red.iter().flatten().cloned());
+                        forced.extend(
+                            self.slots
+                                .d
+                                .store
+                                .task_step_reds(self.task)
+                                .unwrap_or_default()
+                                .into_iter()
+                                .flat_map(|(_, names)| names),
+                        );
+                        forced.extend(
+                            known
+                                .iter()
+                                .filter(|k| orig_scope.tests.iter().any(|f| k.full.contains(f)))
+                                .map(|k| k.full.clone()),
+                        );
+                        let mut suites = vec![suite.name.clone()];
+                        // A light check suite's tests are mostly timed under the whole suite.
+                        if suite.check.is_some() {
+                            suites.push(crate::suites::CARGO_SUITE.to_string());
+                        }
+                        let mut plan = crate::group_run::Plan {
+                            d: &self.slots.d,
+                            project: &self.project,
+                            suites,
+                            step: mason_core::test_groups::Step::Develop,
+                            forced,
+                            credited: Default::default(),
+                        };
+                        let built = crate::group_run::fit_left_out(
+                            &mut plan,
+                            |p| {
+                                let f = crate::group_run::apply(p, &pkgs, &known, picked);
+                                (crate::scope::Narrow::Targets(f.lines.clone()), f)
+                            },
+                            |n| len(n) <= crate::suites::NARROWED_COMMAND_MAX_BYTES,
+                        );
+                        match built {
+                            Some((filtered, f)) if !f.left.is_empty() => (filtered, Some(f)),
+                            _ => (n, None),
+                        }
                     };
-                    let pkgs = groups_apply
-                        .then(|| crate::group_run::packages_of(&self.wt))
-                        .flatten();
-                    let Some(pkgs) = pkgs else {
-                        return (n, None);
-                    };
-                    let known = crate::filtercheck::universe(&self.wt).tests;
-                    let mut forced = crate::group_run::changed_tests(&self.wt, &dev.base_ref);
-                    forced.extend(red.iter().flatten().cloned());
-                    forced.extend(
-                        self.slots
-                            .d
-                            .store
-                            .task_step_reds(self.task)
-                            .unwrap_or_default()
-                            .into_iter()
-                            .flat_map(|(_, names)| names),
-                    );
-                    forced.extend(
-                        known
-                            .iter()
-                            .filter(|k| orig_scope.tests.iter().any(|f| k.full.contains(f)))
-                            .map(|k| k.full.clone()),
-                    );
-                    let mut suites = vec![suite.name.clone()];
-                    // A light check suite's tests are mostly timed under the whole suite.
-                    if suite.check.is_some() {
-                        suites.push(crate::suites::CARGO_SUITE.to_string());
-                    }
-                    let plan = crate::group_run::Plan {
-                        d: &self.slots.d,
-                        project: &self.project,
-                        suites,
-                        step: mason_core::test_groups::Step::Develop,
-                        forced,
-                        credited: Default::default(),
-                    };
-                    let f = crate::group_run::apply(&plan, &pkgs, &known, picked);
-                    if f.left.is_empty() {
-                        return (n, None);
-                    }
-                    (crate::scope::Narrow::Targets(f.lines.clone()), Some(f))
-                };
-                // A list too long to pass leaves nothing out; the pick itself still stands.
-                let grouped = |n: crate::scope::Narrow, suite: &mason_testing::Suite, dc: &str| {
-                    let (filtered, f) = group_filter(n.clone(), suite);
-                    if f.is_some()
-                        && crate::scope::expand(dc, &filtered, false).len()
-                            > crate::suites::NARROWED_COMMAND_MAX_BYTES
-                    {
-                        return (n, None);
-                    }
-                    (filtered, f)
-                };
                 // What a changed path can be named in: the commands that run and build the suite.
                 let named = [
                     Some(suite.command.as_str()),
@@ -4156,24 +4170,25 @@ impl TestChecks {
                                 .map(|n| shell_word(n))
                                 .collect::<Vec<_>>()
                                 .join(" ");
-                            let (mut pk, f) = grouped(pk, &suite, &dc);
+                            let by_name = t.replace("{tests}", &tests);
+                            // The two runs are one command, and one argument.
+                            let len = |n: &crate::scope::Narrow| {
+                                let dev = crate::scope::expand(&dc, n, false);
+                                both_commands(&by_name, &dev)
+                                    .len()
+                                    .max(crate::suites::narrowed_len(&suite, n))
+                            };
+                            let (mut pk, f) = grouped(pk, &suite, &len);
                             if let Some(f) = &f {
                                 left_some = true;
                                 narrowed.push(format!("{name}: {}", f.note()));
                             }
                             // Nothing of the change's pick is left: the reds run by name.
                             if f.is_some_and(|f| f.nothing()) {
-                                suite.command = t.replace("{tests}", &tests);
+                                suite.command = by_name;
                                 auto_narrowed = true;
                             } else {
-                                let by_name = t.replace("{tests}", &tests);
-                                // The two runs are one command, and one argument.
-                                let fit = crate::suites::fit_narrow(&mut pk, |n| {
-                                    let dev = crate::scope::expand(&dc, n, false);
-                                    both_commands(&by_name, &dev)
-                                        .len()
-                                        .max(crate::suites::narrowed_len(&suite, n))
-                                });
+                                let fit = crate::suites::fit_narrow(&mut pk, len);
                                 match fit {
                                     Ok(widened) => {
                                         narrowed
@@ -4238,8 +4253,11 @@ impl TestChecks {
                         };
                         // Only the change's own pick is filtered: named packages run whole.
                         let changed = changed.map(|n| match suite.dev_command.as_deref() {
-                            Some(dc) if tests_mode => {
-                                let (n, f) = grouped(n, &suite, dc);
+                            Some(_) if tests_mode => {
+                                let len = |n: &crate::scope::Narrow| {
+                                    crate::suites::narrowed_len(&suite, n)
+                                };
+                                let (n, f) = grouped(n, &suite, &len);
                                 if let Some(f) = f {
                                     groups_said = Some(f);
                                 }
@@ -8005,6 +8023,7 @@ fn agent_job(c: &Ctx) {
         StepKind::Judge => "judge",
         StepKind::Challenge => "challenge",
         StepKind::ReleaseSetup
+        | StepKind::CiSetup
         | StepKind::NewProject
         | StepKind::NewProjectPlan
         | StepKind::OwnerActionHelp
@@ -8119,6 +8138,7 @@ fn agent_job(c: &Ctx) {
             | StepKind::Challenge
             | StepKind::Steps
             | StepKind::ReleaseSetup
+            | StepKind::CiSetup
             | StepKind::NewProject
             | StepKind::NewProjectPlan
             | StepKind::OwnerActionHelp
@@ -9614,6 +9634,7 @@ fn move_session(c: &Ctx, from: &str, to: &str) {
     let _ = std::fs::write(dir.join(RETRY_NOTE), note);
     crate::moves::count_move(&dir);
     c.d.record_account(c.task, to);
+    crate::moves::record_moved(&c.d, from, to);
     let said = format!("moved from {from} ({why}) to {to}");
     c.d.progress_report(c.run, |p, now| p.set_message(&said, now));
     tracing::info!(task = c.task.0, %from, %to, "{said}");

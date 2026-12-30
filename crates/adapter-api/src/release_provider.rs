@@ -149,6 +149,14 @@ pub struct RunEvidence {
     pub draft_complete: bool,
 }
 
+/// A job of a build that ran to an end: the runner labels it asked for, and when it ran.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct RanJob {
+    pub labels: Vec<String>,
+    pub started_ms: u64,
+    pub ended_ms: u64,
+}
+
 /// The outcome of the evidence, or `None` while the run is still going.
 pub fn classify(e: &RunEvidence) -> Option<Outcome> {
     let attempted = e.upload_started
@@ -308,6 +316,11 @@ pub trait ReleaseProvider: Send + Sync {
     fn failures(&self, _run: &RunRef) -> Result<Option<RunFailures>, ApiError> {
         Ok(None)
     }
+    /// The jobs of every run of an ended build, from what the provider read while it followed
+    /// it: it asks nothing of the forge for this. `None`: it has none to give.
+    fn ran_jobs(&self, _run: &RunRef) -> Result<Option<Vec<RanJob>>, ApiError> {
+        Ok(None)
+    }
     /// The end of the log of the failed job `job` of the run, a bounded text (task 3853).
     /// `None`: the provider keeps no log for it. An error: there is one and it cannot be read.
     fn failed_job_log(&self, _run: &RunRef, _job: &str) -> Result<Option<String>, ApiError> {
@@ -368,6 +381,11 @@ pub trait ReleaseProvider: Send + Sync {
     }
     /// Draft, published or missing, as the forge reports it.
     fn visibility(&self, tag: &str) -> Result<Visibility, ApiError>;
+    /// [`visibility`](Self::visibility) of each tag, in order. A forge that lists its releases
+    /// answers all of them from one listing.
+    fn visibilities(&self, tags: &[String]) -> Vec<Result<Visibility, ApiError>> {
+        tags.iter().map(|t| self.visibility(t)).collect()
+    }
     /// Only on the owner's command, or by the runner for its own `failed-before-upload`
     /// build. A published release is never deleted.
     fn delete_draft(&self, tag: &str, by: DeleteBy) -> Result<(), ApiError>;

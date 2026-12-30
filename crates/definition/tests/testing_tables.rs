@@ -780,6 +780,23 @@ fn keep_on_skip_parses_and_defaults_to_false() {
     assert!(off.testing.suite("e2e").is_some_and(|s| !s.keep_on_skip));
 }
 
+#[test]
+fn jobs_key_parses_and_defaults_to_one() {
+    let line = r#"parser = "playwright""#;
+    let jobs = |value: &str| with(line, &format!("{line}\njobs = {value}"));
+    let d = parse(&jobs("4")).unwrap();
+    assert!(d.testing.suite("e2e").is_some_and(|s| s.jobs == 4));
+    let off = parse(&with(line, line)).unwrap();
+    assert!(off.testing.suite("e2e").is_some_and(|s| s.jobs == 1));
+    for bad in ["0", "-2", "\"4\""] {
+        let p = problems(&jobs(bad));
+        assert!(
+            p.iter().any(|x| x.contains("whole number of 1 or more")),
+            "{bad}: {p:?}"
+        );
+    }
+}
+
 // #4419: a skip of a task's tests leaves MASON's own buildless guards running.
 #[test]
 fn masons_own_slotless_guards_are_kept_on_a_skip() {

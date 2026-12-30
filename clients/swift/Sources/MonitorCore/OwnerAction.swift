@@ -235,7 +235,8 @@ extension MonitorModel {
         }
         if r.id.hasPrefix("oa-help:") {
             if r.ok, let o = OwnerSessionOpened(json: r.json) {
-                openOwnerSession(o.id, seed: o.created ? o.draft : nil)
+                openSession(o.id, from: .help(UInt64(r.id.dropFirst("oa-help:".count)) ?? 0), kind: o.kind,
+                            seed: o.created ? o.draft : nil)
             } else if !r.ok {
                 chatOpenError = r.error
             }

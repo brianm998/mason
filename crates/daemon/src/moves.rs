@@ -446,16 +446,72 @@ pub fn handoff_note(h: &Handoff) -> String {
 
 // ---- with the daemon ----
 
+/// The sessions moved off an account during one hold (task 4594): the hold's start, then the
+/// count by destination. Kept in `meta` so a restart keeps it.
+type Moved = (u64, BTreeMap<String, u32>);
+
+fn moved_key(account: &str) -> String {
+    format!("moved_off:{account}")
+}
+
+/// Count one session moved from `from`, which is out, to `to`. A move off an account that is
+/// not held is not counted.
+pub fn record_moved(d: &Daemon, from: &str, to: &str) {
+    let Some(hold) = crate::holds::hold_of(d, from).filter(|h| crate::holds::in_force(h, now_ms()))
+    else {
+        return;
+    };
+    let to = to.to_string();
+    let wrote = d.store.edit_meta(&moved_key(from), move |old| {
+        let mut m: Moved = old
+            .and_then(|t| serde_json::from_str(&t).ok())
+            .unwrap_or_default();
+        // An earlier hold's count is over.
+        if m.0 != hold.since_ms {
+            m = (hold.since_ms, BTreeMap::new());
+        }
+        *m.1.entry(to).or_default() += 1;
+        serde_json::to_string(&m).ok()
+    });
+    if let Err(e) = wrote {
+        tracing::warn!(from, "cannot count the moved session: {e}");
+    }
+}
+
+/// How many sessions moved off `account` since its hold at `since_ms` began, by destination,
+/// the most first.
+pub fn moved_off(d: &Daemon, account: &str, since_ms: u64) -> Vec<(String, u32)> {
+    let m: Moved = d
+        .store
+        .meta(&moved_key(account))
+        .ok()
+        .flatten()
+        .and_then(|t| serde_json::from_str(&t).ok())
+        .unwrap_or_default();
+    if m.0 != since_ms {
+        return vec![];
+    }
+    let mut out: Vec<(String, u32)> = m.1.into_iter().collect();
+    out.sort_by(|a, b| b.1.cmp(&a.1).then_with(|| a.0.cmp(&b.0)));
+    out
+}
+
 /// Ask to move the task's waiting session to another account. `Ok` is the account it will
 /// start on. `Err`: it does not wait at a limit, or no other account is accepting. `force`: the
 /// owner's move, which overrides the project's pin and agent list (see [`pick`]).
 pub fn request(d: &Daemon, task: u64, to: Option<&str>, force: bool) -> Result<String, String> {
     let _one = d.provider_waits.decide();
-    ask(d, task, to, force)
+    ask(d, task, to, force, &|_| false)
 }
 
-/// [`request`], with the deciding lock held.
-fn ask(d: &Daemon, task: u64, to: Option<&str>, force: bool) -> Result<String, String> {
+/// [`request`], with the deciding lock held; an account `shut` names is not taken.
+fn ask(
+    d: &Daemon,
+    task: u64,
+    to: Option<&str>,
+    force: bool,
+    shut: &dyn Fn(&str) -> bool,
+) -> Result<String, String> {
     let Some(wait) = d.provider_waits.get(task) else {
         return Err(not_waiting(d, task));
     };
@@ -466,6 +522,9 @@ fn ask(d: &Daemon, task: u64, to: Option<&str>, force: bool) -> Result<String, S
         .get(&TaskId(task))
         .ok_or_else(|| format!("no task #{task}"))?;
     let target = d.move_target(&w, t, &wait.account, to, force)?;
+    if shut(&target) {
+        return Err(format!("{target} opened during this pass"));
+    }
     // An account waiting for its check takes one task: claimed with the move.
     if !crate::holds::claim_check(d, &target, task, crate::daemon::now_ms()) {
         return Err(format!("another task is checking {target} now"));
@@ -540,8 +599,20 @@ pub fn offer_in(d: &Daemon, w: &mason_engine::World, task: u64) -> MoveOffer {
 /// The automatic move (see the module text), at `now_ms` (the tests inject the clock): asks for
 /// every waiting session that is due, in the order the queue ranks them, so long as its target
 /// has a session free; the rest are asked for on a later call. `true` when it asked for `task`.
+///
+/// An account that was closed to routing when the pass began is not taken in it: opened between
+/// two asks, it would go to a lower-ranked session than the one just refused.
 pub fn auto(d: &Daemon, task: u64, now_ms: u64) -> bool {
+    auto_observed(d, task, now_ms, &|_| {})
+}
+
+/// [`auto`], calling `asked` with each task right after it was asked for, moved or not (the
+/// tests change an account in the middle of a pass).
+#[doc(hidden)]
+pub fn auto_observed(d: &Daemon, task: u64, now_ms: u64, asked: &dyn Fn(u64)) -> bool {
     let _one = d.provider_waits.decide();
+    crate::holds::due_accounts(d, crate::daemon::now_ms());
+    let shut = d.proxy_holds();
     let Ok(w) = d.world() else {
         return false;
     };
@@ -567,10 +638,11 @@ pub fn auto(d: &Daemon, task: u64, now_ms: u64) -> bool {
     due.sort();
     let mut mine = false;
     for (_, id, from) in due {
-        if let Ok(to) = ask(d, id, None, false) {
+        if let Ok(to) = ask(d, id, None, false, &|a| shut.contains_key(a)) {
             tracing::info!(task = id, %from, %to, "moving a session that waited at a held account");
             mine |= id == task;
         }
+        asked(id);
     }
     mine
 }

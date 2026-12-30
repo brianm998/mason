@@ -150,6 +150,15 @@ ios_iphone = "phone.agent-sessions"
 android = "difference"
 android_phone = "phone.agent-sessions"
 
+[feature.agent-sessions-app]
+description = "Settings has a first section, Agent sessions: Open agent sessions in Native app (default) or MASON. With Native app the task page's Chat, the health banner, the Active sessions panel, the review popup, Get help and Talk to it hand the session to the Claude or Codex app (Terminal, then MASON's chat, when it cannot be opened, saying why in one line); New Project and its plan, release setup, the Instructions dialog, decision cards and Make fixes stay in MASON. A handed-off session reads open in Claude (or Codex) with Open again, Done and Continue in MASON, in the panel and in place of the chat's composer"
+platform_reason = "The phone and iPad apps have no agent sessions; the Compose monitor has its own task"
+android_reason = "The phone has no agent sessions"
+swift = "done"
+compose = "todo"
+ios = "n/a"
+android = "n/a"
+
 [feature.review-popup]
 description = "The wand button in the top bar opens a popup with two tabs: Review (default) shows the prompt from GET /sessions/review/draft in a large editable field with the chat's account, model and effort picker (effort hidden when the adapter takes none), preselected from the draft (Opus, medium), and Cancel and Start; nothing is sent until Start, which calls POST /sessions/review and opens the session in the chat dialog; a refusal is shown in the popup and keeps the edited text; an already open review chat is offered with Open it; the Active sessions panel lists it as Pipeline review. Quick idea is the one-line box that files an improvement task"
 platform_reason = "The phone and iPad apps have no agent sessions: they keep the quick-idea box only"
@@ -502,8 +511,17 @@ android = "todo"
 platform_reason = "The Swift and iOS monitors share the small cards; the Compose monitor keeps its fuller batch block and the Android phone app lists tasks as lines"
 android_reason = "Not in the Android phone app yet: it has no landing batch block or batch page for it"
 
+[feature.landing-queue-page]
+description = "A project's card on the Landing page shows the next two planned batches as small dashed cards (heading, task count, when it starts, else lands, else why it ends) and how many more tasks wait; they open the 'Landing queue' page with every planned group (badges, times, Close window) and unplanned task as task cards"
+swift = "done"
+compose = "todo"
+ios = "done"
+android = "todo"
+platform_reason = "The Swift and iOS monitors have the page; the Compose monitor lists the waiting tasks on the project card and the Android phone app lists tasks as lines"
+android_reason = "Not in the Android phone app yet: it has no landing project card or queue page for it"
+
 [feature.landing-develop-red]
-description = "Each project's landing card says what is known red on its base (\"develop red at <commit>: N tests (fix #A)\"), and each red test of a batch says what is known of it on the base"
+description = "Each project's landing card says what is known red on its base (\"develop red at <commit>: N tests (fix #A)\"), lists fixed tests still being confirmed on their own line (\"N fixed tests being confirmed on develop (#A 17/20)\"), and each red test of a batch says what is known of it on the base"
 swift = "done"
 compose = "done"
 ios = "done"
@@ -512,7 +530,7 @@ platform_reason = "The Android phone app has no landing card or batch page yet; 
 android_reason = "Not in the Android phone app yet: it has no landing batch screen for it"
 
 [feature.landing-conflict-plan]
-description = "Waiting tasks on the landing views show conflict badges (predicted, semantic, resolved ahead) with the evidence on hover or in the detail, a 'difficult' chip with its reason, and each batch line and batch page show the plan note and how many tasks it held out (Swift and iOS: the Landing page's batch card does not, the batch page does)"
+description = "Waiting tasks on the landing views show conflict badges (predicted, semantic, resolved ahead) with the evidence on hover or in the detail, a 'difficult' chip with its reason, and each batch line and batch page show the plan note and how many tasks it held out (Swift and iOS: the waiting tasks' badges are on the Landing queue page; the Landing page's batch card shows no plan note, the batch page does)"
 swift = "done"
 compose = "done"
 ios = "todo"
@@ -641,7 +659,7 @@ platform_reason = "The desktop monitors move to Express first; the iOS Land now 
 android_reason = "The Android monitor keeps its Land now buttons until a mobile follow-up"
 
 [feature.landing-close-window]
-description = "A Close window button on the Landing page's next planned group while it waits out the batch window, on owner devices where the daemon offers it (can_close_window): a one-line confirm, then the pending states; the group forms at once and lands the normal way, with its tests, no override and no debt (unlike Land now)"
+description = "A Close window button on the next planned group (Swift and iOS: on the Landing queue page; Compose: on the Landing page) while it waits out the batch window, on owner devices where the daemon offers it (can_close_window): a one-line confirm, then the pending states; the group forms at once and lands the normal way, with its tests, no override and no debt (unlike Land now)"
 swift = "done"
 compose = "done"
 ios = "done"
@@ -682,6 +700,15 @@ ios = "todo"
 android = "done"
 android_reason = "The Android phone's read-only Project view shows the CI card line"
 platform_reason = "The iPhone and iPad get the Project view in a follow-up; the Mac, Compose desktop and Android phone have the CI card"
+
+[feature.project-ci-setup]
+description = "A project card with no CI connected opens an owner chat with an agent that sets it up: it reads the workflows on the base branch and their recent runs, asks which is the gate (or proposes one when there is none), files one code task for the repository and says which [ci] lines to add to the registration"
+swift = "todo"
+compose = "todo"
+ios = "todo"
+android = "todo"
+android_reason = "The Android phone's read-only Project view gets the CI setup chat with the other clients"
+platform_reason = "The daemon and CLI have the chat; every client's entry point is a follow-up task"
 
 [feature.project-problem-fix]
 description = "Beside every red problem line of a project card a button that follows the problem's diagnosis: Fix (nobody is on it; starts a strongest-tier diagnosis), Diagnosing… with the elapsed time (opens the diagnosis session page: subject, model, state, live transcript, the card when ready, Talk to it), Make fixes (a sheet with the agent's plan, evidence and options; a code change offers File tasks, Fix now with standard agents and Fix now with the strongest agent, each with its model and the recommended route marked) and the fix task's number while a fix is under way"
@@ -1524,6 +1551,15 @@ ios = "done"
 compose = "done"
 android = "todo"
 android_reason = "Not in the first Android phone app (stage 469): the Android module has no providers screen yet"
+
+[feature.providers-pacing]
+description = "On the LLM Providers page an account held back for pacing shows Pacing and the daemon's reason (ProviderStatus.pacing_text) instead of plain accepting, and the page shows the daemon's sentence on the sessions moved off an account that is out (ProviderStatus.moved_text) above the cards; the top-bar card's hover text says the same"
+swift = "done"
+ios = "done"
+compose = "done"
+android = "todo"
+android_reason = "Not in the first Android phone app (stage 469): the Android module has no providers screen yet"
+platform_reason = "iOS shares the Swift MonitorCore and MonitorUI code"
 
 [feature.control-pending]
 description = "Every control whose effect masond reports (provider pause and resume, order, policy, routing, add, move; node switches; schedule run; settings) is disabled and says what is happening (Resuming…, Saving…, Working on it…) from the frame it is pressed until the answer and the view showing the change arrive, or the daemon refuses (the reason shows next to the control), the connection drops or 30 s pass"

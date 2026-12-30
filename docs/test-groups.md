@@ -139,6 +139,12 @@ through a helper in another file is not seen.
 A test that a smoke or regression set line names is never left out: some of them read the whole
 source tree (the config census), which the selection cannot see.
 
+A batch runs the regression set once (decision 4380). What the `regression` suite, which runs
+first, passed is left out of the `cargo-workspace` run of the same round on the same tree, and the
+note says "N regression test(s) not run again: the regression suite passed them on this tree". A
+red or cut run of that suite leaves nothing out, nor does a forced whole run, a search for the
+culprit, a member with `--testing-override full`, or a tree that changed between the two runs.
+
 It also runs when it is on the known-red ledger, when a member was filed to fix it, or when it
 was red for a member in its last round or in this batch. "Tests the batch adds or edits always
 run" holds against the groups only. Nothing is left out of a forced whole run (`whole_every`), a
@@ -156,8 +162,13 @@ A red to be proved again runs whatever its group, and so does a smoke or regress
 landing split blamed for the task runs whole.
 
 Names are left out with libtest's `--skip`, which matches substrings: a name that would also skip
-a test that runs is left in. A shard runner gets the names as `leave` in `.mason/run.json`. A list
-too long for a command line leaves nothing out, and the note says so. Filtering needs a
+a test that runs is left in. A shard runner gets the names as `leave` in `.mason/run.json`.
+
+A list too long for a command line is shortened until it fits, in `run_check`, the test step and
+at landing: the names with the longest recorded time stay left out, three quarters of the list is
+kept at each try, and a test with no recorded time is taken off first. A name taken off the list
+runs. The note says how many were left out and how many more did not fit the command. Only a list
+that cannot be shortened to fit leaves nothing out. Filtering needs a
 `dev_command` with `{tests_for_change}`: other suites (swift and other `narrow` units, exit
 scripts, a whole command of its own) run as before, doc tests are not filtered, and
 `mason check` shows and runs the unfiltered pick.

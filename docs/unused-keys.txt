@@ -6,6 +6,7 @@
 #
 # Suite keys
 env: used by other projects' suites (a device or environment name), not MASON's own
+github_only: no suite of MASON since ios-unit moved to this Mac (2026-12-29); for a command that refuses a machine without CI
 artifacts: used by other projects (star, mobile clients) to collect files from a suite
 progress: used by other projects' long suites for a progress parser
 test_paths: used by other projects to say where a suite's tests live
@@ -31,6 +32,7 @@ memory_limit_mb: optional tuning; the default limit (an eighth of the machine's 
 fast_command: PENDING owner edit of .mason/mason.toml (skipped-batch fast unit tier, #500)
 ci_jobs: PENDING owner edit of .mason/mason.toml (CI job to suite mapping, s781)
 keep_on_skip: PENDING owner edit of .mason/mason.toml (#2062)
+jobs: PENDING owner edit of .mason/mason.toml (jobs = 4 on exit-scripts-landing, once the running daemon reads the key; #4463)
 compile_only: PENDING owner edit of .mason/mason.toml (windows-check, swift-build, compose-build; s2954 follow-up)
 #
 # Landing keys

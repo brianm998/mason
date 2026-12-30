@@ -288,6 +288,12 @@ An unknown key, or a start equal to the end, is refused by name. A change needs 
   the train an ordinary candidate again, and the owner's `first` request overrides both rules.
 - **Order and room** are decision 4034's (`mason_core::release_night`). While the number of
   free runners is unknown, one release runs at a time.
+- **Runners** (decision 4201). A train needs, per platform, the median of the most jobs its last
+  five builds ran at once; with none kept it runs alone. A release starts only when that many are
+  free of the account's ceilings (`gha_ceiling`, `gha_macos_ceiling`), a full CI run counting at
+  the cap it was started with. Otherwise it waits (`It waits for macOS runners: 4 of 5 in use,
+  needs 2.`), a train that fits may go first, and at its last safe start it is carried to the
+  next night. Counts older than 10 minutes, or unreadable, are unknown: one release at a time.
 - **`off`**: each schedule keeps its own times, as before.
 - **`watch`**: nothing is started and the schedules work as before. The night's record says what
   would have been started, and when; a train that would have started is counted as running for
@@ -299,6 +305,13 @@ An unknown key, or a start equal to the end, is refused by name. A change needs 
 - Before a start the CI of the commit and the state of the base are read. When either would
   refuse, no build number is spent, the reason shows on the project's release schedule, and the
   train is tried again after 10 minutes, the same night.
+- **A busy pipeline goes first** (decision 4469). A release waits while task work waits for
+  GitHub runners, seen on two looks in a row (`waits: 3 tasks need a GitHub runner`), and a
+  build that would push its version bump onto the base waits while a landing batch of its
+  project is being tested (`waits: batch #2512 is being tested`). A wait for a ticket about to
+  land comes first. Still busy at the last safe start, the train is carried to the next night;
+  after two such nights with no build of it since, the third does not wait for the pipeline.
+  Runner room still applies.
 - A running build is never cancelled when the window ends.
 - **The owner's releases go first.** `mason release start`, a release plan and a retry's new
   build begin at once at any hour; while one runs, the scheduler starts nothing. A release-fix
@@ -310,6 +323,29 @@ An unknown key, or a start equal to the end, is refused by name. A change needs 
 - `mason schedule list` shows the night in one line, the row `release-night`. The record of this
   night and the one before is kept in the store, so a restart neither repeats nor forgets a
   night. A train is started at most once a night.
+
+### Asking for one night
+
+The owner can put projects first, or leave them out, for one night (task 4292, decision 4200):
+
+```
+mason release tonight <project>... --first | --skip | --clear [--json]
+```
+
+- A request belongs to the running night inside the window, and to the next one outside it. It
+  is kept in that night's record, survives a restart and ends when the window closes.
+- `--first` builds the named projects first, in the order given; a later `--first` goes ahead of
+  an earlier one. It does not wait for a busy pipeline or for a ticket about to land, but it
+  passes the same CI and base gates, and it does not start beside a release of the owner's.
+- `--skip` builds none of the project's trains that night. With `mode = "on"`, `when_drained`
+  and `after_run` start nothing of it either while the window is open. `mason release start` is
+  unaffected.
+- `--clear` takes back either request. The newest request for a project replaces its earlier one.
+- Refused: a project with no release train, and any request while the scheduler is `off`. A
+  project with nothing to release is accepted, and the answer says it will not build unless
+  something lands. With `watch` a request changes only what is recorded.
+- The protocol's `ReleaseCommand` has the actions `night-first`, `night-skip` and `night-clear`
+  (`projects`); they are `POST /releases/night/request` `{request, projects}`, owner only.
 
 ## Version and build rules
 

@@ -54,6 +54,7 @@ mod adopt;
 mod batch_ci;
 mod batch_red_tests;
 mod check;
+mod ci;
 mod client;
 mod definition;
 mod disk;
@@ -202,7 +203,7 @@ mason: command-line client for the MASON pipeline
   mason diagnosis show <id> [--follow]  one diagnosis: subject, state, model, the agent's transcript (--follow: keep printing as it grows); <id> is its number or the live-.. key of a running one
   mason diagnosis chat <id> [--access read_only|write]   open (or return) the owner session about it (owner only)
   mason session list [--all] [--task N] | open <task> [--confirm] [--account A] [--model M] [--effort E] [--access read_only|write]
-                                      | handoff <id> [--print] | show <id> [--after N] | send <id> <text|-> [--no-wait] [--answers <msg>] | end <id> | reopen <id>
+                                      | handoff <id> [--print] [--confirm] | done <id> | show <id> [--after N] | send <id> <text|-> [--no-wait] [--answers <msg>] | end <id> | reopen <id>
                                       | set <id> [--account A] [--model M] [--effort E] [--access read_only|write] | choices
                                       the owner's chat sessions with an agent (what the monitor's dialog does)
   mason health pipeline [--json] | health check | health history [--limit N]
@@ -347,6 +348,7 @@ mason: command-line client for the MASON pipeline
   mason llm policy [speed|fiscal-restraint]   show or set the spend policy: fiscal-restraint never starts a session that costs
                                       extra money, tasks wait for a free account; speed uses every account when work waits,
                                       including ones that bill extra
+  mason ci setup [start|open] <project> [--json]   chat with an agent that connects (or writes) a project's CI (owner only)
   mason release list [--project P] [--train T] [--json]   builds of release trains, grouped by version, the public one marked
   mason release show <id | project/train --last> [--json]   one build: steps, timings, runs, artifacts, notes, outcome
   mason release version <project> [--train T] [--check X.Y.Z] [--json]   last public release, newest build, default version, next build number, and whether a typed version is allowed
@@ -1181,6 +1183,11 @@ fn main() {
     if cmd == "release" {
         act_as_owner();
         release::run(&mut a, &d, json_out);
+        return;
+    }
+    if cmd == "ci" {
+        act_as_owner();
+        ci::run(&mut a, &d, json_out);
         return;
     }
     if cmd == "node" {
@@ -3047,13 +3054,32 @@ fn main() {
                 }
                 "handoff" => {
                     let print = a.flag("--print");
+                    let confirm = a.flag("--confirm");
                     let id = sid(&mut a);
                     finish(&a);
-                    let r = or_die(d.call("POST", &format!("/sessions/{id}/handoff"), Some(&json!({}))));
+                    let path = format!("/sessions/{id}/handoff");
+                    let r = or_die(d.call("POST", &path, Some(&json!({"confirm": confirm}))));
                     if print {
                         return println!("{r:#}");
                     }
-                    exit(handoff::run(&r));
+                    let (code, resumed) = handoff::run(&r);
+                    // Only an app that opened holds the task's next step.
+                    if code == 0 {
+                        or_die(d.call("POST", &path, Some(&json!({"opened": true}))));
+                    }
+                    if json_out {
+                        // The monitor reads this, with or without an app.
+                        println!("{}", handoff::report(&r, code, resumed));
+                    } else if code == 0 {
+                        println!("Opened. `mason session done {id}` when you are finished there.");
+                    }
+                    exit(code);
+                }
+                "done" => {
+                    let id = sid(&mut a);
+                    finish(&a);
+                    or_die(d.call("POST", &format!("/sessions/{id}/done"), Some(&json!({}))));
+                    println!("session #{id} is back in MASON");
                 }
                 "show" => {
                     let id = sid(&mut a);
@@ -3148,7 +3174,7 @@ fn main() {
                     }
                 }
                 other => die(&format!(
-                    "mason session {other:?}: list, open, handoff, show, send, stop, end, reopen, set or choices"
+                    "mason session {other:?}: list, open, handoff, done, show, send, stop, end, reopen, set or choices"
                 )),
             }
         }
@@ -4334,6 +4360,9 @@ fn main() {
                     println!("  warning: {}", w.as_str().unwrap_or("?"));
                 }
                 if let Some(l) = p["express"].as_str() {
+                    println!("  {l}");
+                }
+                if let Some(l) = p["combined"].as_str() {
                     println!("  {l}");
                 }
                 if let Some(l) = p["unproven"].as_str() {
@@ -7574,13 +7603,11 @@ fn conflict_graph_lines(p: &Value) -> Vec<String> {
 }
 
 /// The project's known red set on its base (#3572): one line, and with `--verbose` each test
-/// with the base it was first seen red at and its fix.
+/// with the base it was first seen red at and its fix. Under it, likewise, the fixed tests being
+/// confirmed with their pass counts (#4728).
 fn develop_red_lines(p: &Value, verbose: bool) -> Vec<String> {
     let red = &p["develop_red"];
-    let Some(line) = red["line"].as_str() else {
-        return vec![];
-    };
-    let mut out = vec![line.to_string()];
+    let mut out: Vec<String> = red["line"].as_str().map(String::from).into_iter().collect();
     for t in red["tests"]
         .as_array()
         .into_iter()
@@ -7596,6 +7623,23 @@ fn develop_red_lines(p: &Value, verbose: bool) -> Vec<String> {
             "  {} [{}]: first base {first}, fix: {}",
             t["test"].as_str().unwrap_or("?"),
             t["suite"].as_str().unwrap_or("?"),
+            t["fix"].as_str().unwrap_or("not tracked")
+        ));
+    }
+    let confirming = &p["develop_confirming"];
+    out.extend(confirming["line"].as_str().map(String::from));
+    for t in confirming["tests"]
+        .as_array()
+        .into_iter()
+        .flatten()
+        .filter(|_| verbose)
+    {
+        out.push(format!(
+            "  {} [{}]: {}/{} passes, fix: {}",
+            t["test"].as_str().unwrap_or("?"),
+            t["suite"].as_str().unwrap_or("?"),
+            t["passes"],
+            t["needed"],
             t["fix"].as_str().unwrap_or("not tracked")
         ));
     }
@@ -8620,6 +8664,23 @@ mod landing_progress_tests {
             "  a::b [u]: first base 0123456789, fix: task #3"
         );
         assert!(develop_red_lines(&serde_json::json!({"develop_red": null}), true).is_empty());
+
+        let mut p = p;
+        p["develop_confirming"] = serde_json::json!({"line": "1 fixed test being confirmed on develop (#4 17/20)",
+            "tests": [{"suite": "u", "test": "c::d", "fix": "task #4", "passes": 17, "needed": 20}]});
+        assert_eq!(
+            develop_red_lines(&p, false),
+            vec![
+                "develop red at abc: 1 test (fix #3)",
+                "1 fixed test being confirmed on develop (#4 17/20)"
+            ]
+        );
+        assert_eq!(
+            develop_red_lines(&p, true)[3],
+            "  c::d [u]: 17/20 passes, fix: task #4"
+        );
+        p["develop_red"] = serde_json::Value::Null;
+        assert_eq!(develop_red_lines(&p, false).len(), 1);
     }
 
     #[test]

@@ -11,6 +11,7 @@ pub mod agent;
 pub mod ahead;
 pub mod appendonly;
 pub mod audit;
+pub mod backlog;
 pub mod batch;
 pub mod config;
 pub mod direct;

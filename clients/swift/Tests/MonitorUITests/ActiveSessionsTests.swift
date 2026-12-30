@@ -33,6 +33,38 @@ final class ActiveSessionsTests: XCTestCase {
         XCTAssertGreaterThan(two, one)
     }
 
+    private func render(_ view: some View) -> CGImage? {
+        let r = ImageRenderer(content: view.environment(\.theme, Theme(dark: false, scale: 1)).frame(width: 320))
+        r.scale = 1
+        return r.cgImage
+    }
+
+    func testAHandedOffRowAndTheSettingsSectionRenderOffscreen() {
+        let model = MonitorModel()
+        model.appLauncher = { _, _ in }
+        func panelHeight(_ app: String) -> CGFloat {
+            var s = Mason_V1_ActiveSession()
+            s.id = 1
+            s.label = "#4 A task"
+            s.handoffApp = app
+            var h = Mason_V1_HeaderView()
+            h.activeSessions = [s]
+            model.header = h
+            let view = ActiveSessionsPanel(model: model).environment(\.features, .mac)
+                .environment(\.theme, Theme(dark: false, scale: 1)).frame(width: 260)
+            XCTAssertNotNil(render(view))
+            return NSHostingView(rootView: view).fittingSize.height
+        }
+        XCTAssertGreaterThan(panelHeight("Claude"), panelHeight(""))
+
+        let section = AgentSessionsSection(model: model)
+        XCTAssertNotNil(render(section.environment(\.features, .mac)))
+        for features in [PlatformFeatures.iPad, .phone] {
+            let host = NSHostingView(rootView: section.environment(\.features, features).environment(\.theme, Theme(dark: false, scale: 1)))
+            XCTAssertEqual(host.fittingSize.height, 0)
+        }
+    }
+
     func testIPadAndPhoneHideThePanel() {
         XCTAssertGreaterThan(height(2), 0)
         XCTAssertEqual(height(2, features: .iPad), 0)

@@ -172,6 +172,17 @@ pub struct GitHubRelease {
     annotations: Mutex<HashMap<u64, Annotations>>,
 }
 
+/// Whether a tag's releases are published, a draft or not there.
+fn visibility_of(rels: &[Value]) -> Visibility {
+    if rels.iter().any(|r| r["draft"].as_bool() != Some(true)) {
+        Visibility::Published
+    } else if !rels.is_empty() {
+        Visibility::Draft
+    } else {
+        Visibility::Missing
+    }
+}
+
 type Annotations = Vec<(String, String)>;
 
 /// Whether an annotation only says that something failed, not what.
@@ -181,6 +192,38 @@ fn says_nothing(message: &str) -> bool {
         || m.starts_with("Process completed with exit code ")
         || (m.starts_with("The process ") && m.contains(" failed with exit code "))
         || m == "The operation was canceled."
+}
+
+/// The jobs of builds whose runs were all seen ended, by run address. Kept for the process,
+/// because the provider that follows a build is not the one asked afterwards.
+static ENDED: Mutex<Vec<(String, Vec<RanJob>)>> = Mutex::new(Vec::new());
+const ENDED_KEPT: usize = 32;
+
+fn keep_ended(run: &Run, seen: &[Seen]) {
+    let done = |s: &Seen| s.run.as_ref().is_some_and(|x| x.status == "completed");
+    if !seen.iter().all(done) {
+        return;
+    }
+    let jobs = seen
+        .iter()
+        .flat_map(|s| &s.jobs)
+        .filter(|j| j.conclusion.as_deref() != Some("skipped"))
+        .filter_map(|j| {
+            let at = |t: &Option<String>| t.as_deref().map(iso_ms).filter(|ms| *ms > 0);
+            Some(RanJob {
+                labels: j.labels.clone(),
+                started_ms: at(&j.started_at)?,
+                ended_ms: at(&j.completed_at)?,
+            })
+        })
+        .collect();
+    let key = run.to_ref().0;
+    let mut kept = ENDED.lock().unwrap_or_else(|e| e.into_inner());
+    kept.retain(|(k, _)| *k != key);
+    kept.push((key, jobs));
+    if kept.len() > ENDED_KEPT {
+        kept.remove(0);
+    }
 }
 
 fn now_ms() -> u64 {
@@ -338,6 +381,7 @@ impl GitHubRelease {
                 jobs,
             });
         }
+        keep_ended(r, &out);
         Ok(out)
     }
 
@@ -580,10 +624,15 @@ impl GitHubRelease {
     /// The releases of `tag`. A draft that lost its tag (GitHub renames it `untagged-…`) is found
     /// by the train's name for that build and put back with a PATCH (task 2731).
     fn releases_of(&self, tag: &str) -> Result<Vec<Value>, ApiError> {
-        let all = self.gh.releases()?;
+        Ok(self.pick(&self.gh.releases()?, tag))
+    }
+
+    /// [`releases_of`](Self::releases_of) `tag`, from a listing already read.
+    fn pick(&self, all: &[Value], tag: &str) -> Vec<Value> {
         let name = build_name(tag);
         let mut out = vec![];
-        for mut r in all {
+        for r in all {
+            let mut r = r.clone();
             let t = r["tag_name"].as_str().unwrap_or_default();
             if t != tag {
                 let lost = r["draft"].as_bool() == Some(true)
@@ -605,7 +654,7 @@ impl GitHubRelease {
             }
             out.push(r);
         }
-        Ok(out)
+        out
     }
 
     /// The assets of the release (draft or published) of `tag`, with name, size, sha256 and
@@ -784,6 +833,12 @@ impl ReleaseProvider for GitHubRelease {
             }
         }
         Ok(None)
+    }
+
+    fn ran_jobs(&self, run: &RunRef) -> Result<Option<Vec<RanJob>>, ApiError> {
+        let key = Run::parse(run)?.to_ref().0;
+        let kept = ENDED.lock().unwrap_or_else(|e| e.into_inner());
+        Ok(kept.iter().find(|(k, _)| *k == key).map(|(_, j)| j.clone()))
     }
 
     fn poll(&self, run: &RunRef) -> Result<RunSnapshot, ApiError> {
@@ -1133,15 +1188,20 @@ impl ReleaseProvider for GitHubRelease {
     }
 
     fn visibility(&self, tag: &str) -> Result<Visibility, ApiError> {
-        let rels = self.releases_of(tag)?;
-        let draft = |r: &Value| r["draft"].as_bool() == Some(true);
-        Ok(if rels.iter().any(|r| !draft(r)) {
-            Visibility::Published
-        } else if !rels.is_empty() {
-            Visibility::Draft
-        } else {
-            Visibility::Missing
-        })
+        Ok(visibility_of(&self.releases_of(tag)?))
+    }
+
+    fn visibilities(&self, tags: &[String]) -> Vec<Result<Visibility, ApiError>> {
+        if tags.is_empty() {
+            return vec![];
+        }
+        match self.gh.releases() {
+            Ok(all) => tags
+                .iter()
+                .map(|t| Ok(visibility_of(&self.pick(&all, t))))
+                .collect(),
+            Err(e) => tags.iter().map(|_| Err(e.clone())).collect(),
+        }
     }
 
     fn set_notes(&self, tag: &str, body: &str) -> Result<(), ApiError> {

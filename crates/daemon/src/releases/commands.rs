@@ -83,6 +83,8 @@ pub struct Service {
     pub locks: Arc<Locks>,
     /// What the nightly scheduler last read of each base's CI (task 4296).
     pub(crate) night_ci: crate::release_night::commit::Looks,
+    /// Its last look at the runners task work waits for (task 4297).
+    pub(crate) night_busy: crate::release_night::busy::Seen,
     /// The builds the watchdog flags as lost or slow (task 3759).
     pub lost: super::lost::Watch,
     /// By (project, train). In memory only: a restart forgets it, the records do not.
@@ -1057,14 +1059,19 @@ fn take(d: &Arc<Daemon>, r: &BuildRecord, trigger: &str) -> Result<Option<Follow
     }))
 }
 
+/// The provider of the build's train.
+pub(crate) fn provider_of(d: &Arc<Daemon>, r: &BuildRecord) -> Option<Arc<dyn ReleaseProvider>> {
+    let c = ctx(d, r.project, Some(&r.train)).ok()?;
+    Some(c.runner.provider)
+}
+
 /// The daemon's side of the watchdog (task 3759): the train's own provider, and the take-over
 /// a restart uses.
 struct Watched<'a>(&'a Arc<Daemon>);
 
 impl super::lost::Probe for Watched<'_> {
     fn provider(&self, r: &BuildRecord) -> Option<Arc<dyn ReleaseProvider>> {
-        let c = ctx(self.0, r.project, Some(&r.train)).ok()?;
-        Some(c.runner.provider)
+        provider_of(self.0, r)
     }
 
     fn follow(&self, r: &BuildRecord) -> super::lost::Followed {
@@ -1279,6 +1286,17 @@ pub fn ws_call(
                 "ci_override": f.ci_override,
             })),
         ),
+        "night-first" | "night-skip" | "night-clear" => {
+            let mut projects = f.projects.clone();
+            if projects.is_empty() && !f.project.is_empty() {
+                projects.push(f.project.clone());
+            }
+            (
+                "POST",
+                "/releases/night/request".into(),
+                Some(json!({"request": &action[6..], "projects": projects})),
+            )
+        }
         "setup-start" | "setup-open" => (
             "POST",
             format!("/releases/setup/{}", &action[6..]),
@@ -1367,6 +1385,8 @@ pub struct WsFields {
     pub dry_run: bool,
     pub ci_override: String,
     pub tasks: Vec<u64>,
+    /// The projects of the `night-*` actions, in the order asked.
+    pub projects: Vec<String>,
     pub plan: String,
     pub answer: String,
     pub plan_action: String,
