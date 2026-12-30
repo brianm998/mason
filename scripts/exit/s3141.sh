@@ -32,7 +32,7 @@ else
   (cd clients/compose && gradle --console=plain :app:test --tests 'mason.monitor.ui.FontSizeGuardTest')
   # The Android module is in the build only where an Android SDK is found.
   if [ -n "${ANDROID_HOME:-}${ANDROID_SDK_ROOT:-}" ]; then
-    (cd clients/compose && gradle --console=plain :android:testDebugUnitTest --tests 'mason.android.FontSizeGuardTest' --tests 'mason.android.PhoneGraphTextTest')
+    (cd clients/compose && gradle --console=plain -Pmason.android=true :android:testDebugUnitTest --tests 'mason.android.FontSizeGuardTest' --tests 'mason.android.PhoneGraphTextTest')
   fi
 fi
 echo "s3141 OK"

@@ -6,7 +6,7 @@ set -euo pipefail
 cd "$(dirname "$0")/../.."
 [ "$(uname)" = Darwin ] && [ -z "${MASON_SKIP_SWIFT:-}" ] || { echo "s458 SKIP: needs macOS for the Swift package"; exit 0; }
 grep -q 'iPadTextScale = 0.9' clients/swift/Sources/MonitorCore/PlatformFeatures.swift
-grep -q 'features: .iPad' clients/swift/ios/MasonIOS/MasonIOSApp.swift
+grep -q 'case .pad: PadRootView(model: model)' clients/swift/ios/MasonIOS/MasonIOSApp.swift
 (cd clients/swift && swift test --filter IPadLayoutTests)
 make -C clients/swift ios
 echo "s458 OK"
