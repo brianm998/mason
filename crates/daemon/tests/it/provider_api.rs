@@ -356,6 +356,7 @@ fn the_owner_on_this_mac_still_can() {
     let d = s.start_with(|c| c.cli_bin = Some(cli.clone()));
     let mut body = account_with("endpoint", "http://127.0.0.1:9");
     body["env_file"] = json!("g.env");
+    body["co_author"] = json!("Qwen3-Coder <noreply@qwen.ai>");
     let (code, v) = call(&d, "POST", "/providers", body);
     assert_eq!(code, 200, "{v}");
     let (code, v) = call(&d, "POST", "/providers/gamma/test", json!({"bin": "x"}));

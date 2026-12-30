@@ -14,7 +14,7 @@ fn free_and_credits_accounts_show_their_description() {
     std::fs::write(
         s.config_dir.join("providers.toml"),
         "[provider.local]\nadapter = \"claude\"\nbilling = \"free\"\nmodel = \"qwen\"\n\
-         endpoint = \"http://127.0.0.1:8080\"\nenv_file = \"local.env\"\npriority = 1\n\
+         endpoint = \"http://127.0.0.1:8080\"\nenv_file = \"local.env\"\npriority = 1\nco_author = \"Qwen3-Coder <noreply@qwen.ai>\"\n\
          tier = \"local\"\nspeed_tps = 40\ncontext = 128000\n\
          [provider.prepaid]\nadapter = \"claude\"\nbilling = \"credits\"\n\
          monthly_credit_usd = 100\ncycle_day = 15\nenv_file = \"local.env\"\n",

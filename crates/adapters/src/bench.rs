@@ -8,6 +8,7 @@
 use crate::runner::{RunnerConfig, StepEnd, StepRunner};
 use crate::smoke::scratch_repo;
 use mason_adapter_api::contract::{CheckHandler, CheckRun, ContractHandle, NoChecks};
+use mason_adapter_api::credit::{self, Credit};
 use mason_adapter_api::{AgentAdapter, SessionSpec, StepKind};
 use std::path::{Path, PathBuf};
 use std::time::Duration;
@@ -66,8 +67,11 @@ pub struct Outcome {
     pub kind: StepKind,
     /// The contract accepted the session's submission.
     pub accepted: bool,
-    /// Develop only: the check passed on the repository the session left.
+    /// Develop only: the check passed on the repository the session left, and its commit
+    /// carries the account's co-author line.
     pub check_passed: Option<bool>,
+    /// Develop only: the co-author line of the session's last commit.
+    pub credit: Option<String>,
     pub detail: String,
 }
 
@@ -84,6 +88,31 @@ impl CheckHandler for RepoCheck {
             passed: ok,
             summary: if ok { "check passed" } else { "check failed" }.into(),
         }
+    }
+}
+
+/// The co-author lines of the head commit of `dir`.
+fn head_credits(dir: &Path) -> Vec<Credit> {
+    std::process::Command::new("git")
+        .args(["log", "-1", credit::LOG_FORMAT])
+        .current_dir(dir)
+        .output()
+        .ok()
+        .and_then(|o| credit::parse_log(&String::from_utf8_lossy(&o.stdout)).pop())
+        .map(|c| c.credits)
+        .unwrap_or_default()
+}
+
+/// A develop task passes only when its commit carries the account's line, so a model that
+/// ignores the instruction is seen before it gets real work.
+fn judge_credit(o: &mut Outcome, found: &[Credit], want: Option<&Credit>) {
+    if o.kind != StepKind::Develop {
+        return;
+    }
+    let ours = want.filter(|w| found.contains(w));
+    o.credit = ours.or_else(|| found.first()).map(Credit::line);
+    if want.is_some() && ours.is_none() {
+        o.check_passed = Some(false);
     }
 }
 
@@ -104,13 +133,14 @@ pub fn run_all(
     adapter: &dyn AgentAdapter,
     env: &[(String, String)],
     model: Option<&str>,
+    want: Option<&Credit>,
     deadline: Duration,
     scratch_base: &Path,
     mut progress: impl FnMut(&Outcome),
 ) -> Result<Vec<Outcome>, String> {
     let mut out = Vec::new();
     for t in TASKS {
-        let o = run_task(adapter, t, env, model, deadline, scratch_base)?;
+        let o = run_task(adapter, t, env, model, want, deadline, scratch_base)?;
         progress(&o);
         out.push(o);
     }
@@ -122,6 +152,7 @@ pub fn run_task(
     t: &Task,
     env: &[(String, String)],
     model: Option<&str>,
+    want: Option<&Credit>,
     deadline: Duration,
     scratch_base: &Path,
 ) -> Result<Outcome, String> {
@@ -153,14 +184,17 @@ pub fn run_task(
             .take(200)
             .collect(),
     };
-    let _ = std::fs::remove_dir_all(&root);
-    Ok(Outcome {
+    let mut o = Outcome {
         name: t.name,
         kind: t.kind,
         accepted,
         check_passed,
+        credit: None,
         detail,
-    })
+    };
+    judge_credit(&mut o, &head_credits(&work), want);
+    let _ = std::fs::remove_dir_all(&root);
+    Ok(o)
 }
 
 /// `(explore accepted, explore run, develop accepted, develop run, checks passed, checks run)`.
@@ -207,12 +241,40 @@ mod tests {
     }
 
     #[test]
+    fn a_develop_outcome_with_no_line_does_not_pass() {
+        let want = Credit::parse("Qwen4 <noreply@qwen.ai>").unwrap();
+        let other = Credit::parse("Claude Code <noreply@anthropic.com>").unwrap();
+        let judged = |found: &[Credit]| {
+            let mut o = Outcome {
+                name: "develop-goodbye",
+                kind: StepKind::Develop,
+                accepted: true,
+                check_passed: Some(true),
+                credit: None,
+                detail: String::new(),
+            };
+            judge_credit(&mut o, found, Some(&want));
+            (o.check_passed, o.credit)
+        };
+        assert_eq!(judged(&[]), (Some(false), None));
+        assert_eq!(
+            judged(std::slice::from_ref(&other)),
+            (Some(false), Some(other.line()))
+        );
+        assert_eq!(
+            judged(&[other, want.clone()]),
+            (Some(true), Some(want.line()))
+        );
+    }
+
+    #[test]
     fn tally_counts_each_kind() {
         let o = |name, kind, accepted, check_passed| Outcome {
             name,
             kind,
             accepted,
             check_passed,
+            credit: None,
             detail: String::new(),
         };
         let all = vec![

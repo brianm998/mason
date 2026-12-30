@@ -41,6 +41,9 @@ pub fn go(rest: &mut Vec<String>, config_dir: &Path, data_dir: &Path) -> Result<
         .iter()
         .find(|a| a.name == name)
         .ok_or_else(|| format!("no account {name:?} in providers.toml"))?;
+    if let Some(why) = acct.uncredited() {
+        return Err(why);
+    }
     let p = place(acct, config_dir, data_dir).ok_or_else(|| {
         format!(
             "account {name:?} is not a model account (it needs `server` and `endpoint`, or `node`)"
@@ -88,9 +91,17 @@ pub fn go(rest: &mut Vec<String>, config_dir: &Path, data_dir: &Path) -> Result<
             adapter.as_ref(),
             &[],
             Some(&p.model),
+            acct.co_author.as_ref(),
             Duration::from_secs(deadline),
             Path::new("/tmp"),
             |o| {
+                if o.kind == mason_adapter_api::StepKind::Develop {
+                    println!(
+                        "  task {}: commit line: {}",
+                        o.name,
+                        o.credit.as_deref().unwrap_or("none found")
+                    );
+                }
                 println!(
                     "  task {}: {}{}",
                     o.name,

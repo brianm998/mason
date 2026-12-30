@@ -59,6 +59,7 @@ const KEYS: &[(&str, Kind)] = &[
     ("cycle_day", Kind::Whole),
     ("purchased", Kind::Bool),
     ("model", Kind::Text),
+    ("co_author", Kind::Text),
     ("endpoint", Kind::Text),
     ("server", Kind::Text),
     ("node", Kind::Text),

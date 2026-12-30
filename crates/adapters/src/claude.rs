@@ -253,6 +253,8 @@ pub struct ClaudeAdapter {
     /// A local model's base URL (task 1635, no `/v1`): the session is pointed at it with a
     /// placeholder token, and inherited Anthropic credentials are removed.
     pub local_base_url: Option<String>,
+    /// How a session that may write signs its commits (task 4741).
+    pub signing: mason_adapter_api::credit::Signing,
 }
 
 /// Settings of the owner's own Anthropic login that a local model session must not see.
@@ -294,6 +296,7 @@ impl ClaudeAdapter {
             user_memory: false,
             edit_checks: vec![],
             local_base_url: None,
+            signing: Default::default(),
         }
     }
 
@@ -430,7 +433,7 @@ impl ClaudeAdapter {
             args.extend(["--plugin-dir".into(), dir.display().to_string()]);
         }
         // Added to the project's and the owner's settings, not in place of them.
-        let settings = self.write_settings(&mcp_path, &skills, &spec.workdir)?;
+        let settings = self.write_settings(&mcp_path, &skills, spec)?;
         args.extend(["--settings".into(), settings.display().to_string()]);
 
         // Built-in tools: read-only steps get no way to change the tree.
@@ -549,8 +552,9 @@ impl ClaudeAdapter {
         &self,
         mcp_path: &Path,
         skills: &skills::Prepared,
-        workdir: &Path,
+        spec: &SessionSpec,
     ) -> Result<PathBuf, AdapterError> {
+        let workdir = &spec.workdir;
         let quote = |p: &Path| format!("'{}'", p.display().to_string().replace('\'', "'\\''"));
         let mason = quote(
             &self
@@ -571,6 +575,13 @@ impl ClaudeAdapter {
         // The CLI has it on by default, and `--setting-sources` does not stop it.
         if !self.user_memory {
             settings["autoMemoryEnabled"] = json!(false);
+        }
+        // The CLI credits the model it knows; for one it does not (a local model) the
+        // account names the line.
+        if let mason_adapter_api::credit::Signing::As(c) = &self.signing {
+            if crate::may_commit(spec) {
+                settings["attribution"]["commit"] = json!(c.line());
+            }
         }
         settings["hooks"] = json!({"PreToolUse": [
             hook("Bash", guard("guard".into(), "command", "Bash")),
@@ -3110,6 +3121,30 @@ mod tests {
     fn the_claude_adapter_says_it_streams_text() {
         let a = adapter(&[("ANTHROPIC_BASE_URL", "http://127.0.0.1:1")]);
         assert!(a.capabilities().text_deltas);
+    }
+
+    #[test]
+    fn an_account_credit_is_the_commit_attribution_of_a_writing_session() {
+        let attribution = |a: &ClaudeAdapter, step, resume| {
+            let c = a.build_command(&spec(step), resume).unwrap();
+            let at = c.args.iter().position(|x| x == "--settings").unwrap();
+            let v: Value =
+                serde_json::from_str(&std::fs::read_to_string(&c.args[at + 1]).unwrap()).unwrap();
+            v["attribution"]["commit"].as_str().map(String::from)
+        };
+        let mut a = adapter(&[]);
+        assert_eq!(attribution(&a, StepKind::Develop, None), None);
+        let credit = mason_adapter_api::credit::Credit::parse("Qwen4 <noreply@qwen.ai>").unwrap();
+        a.signing = mason_adapter_api::credit::Signing::As(credit.clone());
+        for resume in [None, Some(("s1", "go on"))] {
+            assert_eq!(
+                attribution(&a, StepKind::Develop, resume),
+                Some(credit.line())
+            );
+        }
+        assert_eq!(attribution(&a, StepKind::Explore, None), None);
+        a.signing = mason_adapter_api::credit::Signing::Off;
+        assert_eq!(attribution(&a, StepKind::Develop, None), None);
     }
 
     #[test]

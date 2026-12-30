@@ -2694,6 +2694,9 @@ pub struct AgentCfg {
     /// `[agent] user_memory = true`: this project's sessions load the auto-memory index of the
     /// owner's interactive sessions (they do not by default; decision 4283).
     pub user_memory: bool,
+    /// `[agent] commit_credit = "off"`: no commit instruction and no check of the co-author
+    /// line in this project (task 4741; `"require"` is the default).
+    pub commit_credit_off: bool,
     /// `develop_attempts = true`: after a repeated red, two develop sessions run side by
     /// side and the first green one is kept (task 1392; off by default).
     pub develop_attempts: bool,
@@ -3002,16 +3005,28 @@ fn parse_network(
     }
 }
 
-/// `[agent]` of the project file: `(user_skills_off, user_memory)`.
-fn parse_agent_table(id: &str, doc: &DocumentMut) -> Result<(bool, bool), String> {
+/// `[agent]` of the project file: `(user_skills_off, user_memory, commit_credit_off)`.
+fn parse_agent_table(id: &str, doc: &DocumentMut) -> Result<(bool, bool, bool), String> {
     let Some(item) = doc.get("agent") else {
-        return Ok((false, false));
+        return Ok((false, false, false));
     };
     let table = item
         .as_table_like()
         .ok_or_else(|| format!("{id}: `[agent]` is a table"))?;
-    let (mut off, mut memory) = (false, false);
+    let (mut off, mut memory, mut no_credit) = (false, false, false);
     for (k, v) in table.iter() {
+        if k == "commit_credit" {
+            no_credit = match v.as_str() {
+                Some("require") => false,
+                Some("off") => true,
+                _ => {
+                    return Err(format!(
+                        "{id}: `[agent] commit_credit` is \"require\" or \"off\""
+                    ))
+                }
+            };
+            continue;
+        }
         match (k, v.as_bool()) {
             ("user_skills", Some(on)) => off = !on,
             ("user_memory", Some(on)) => memory = on,
@@ -3021,7 +3036,7 @@ fn parse_agent_table(id: &str, doc: &DocumentMut) -> Result<(bool, bool), String
             _ => return Err(format!("{id}: unknown key `[agent] {k}`")),
         }
     }
-    Ok((off, memory))
+    Ok((off, memory, no_credit))
 }
 
 pub fn parse_agent(id: &str, doc: &DocumentMut) -> Result<AgentCfg, String> {
@@ -3173,7 +3188,7 @@ pub fn parse_agent_with(
         }
     };
     let network_allow = parse_network(id, doc, &agents, sandbox)?;
-    let (user_skills_off, user_memory) = parse_agent_table(id, doc)?;
+    let (user_skills_off, user_memory, commit_credit_off) = parse_agent_table(id, doc)?;
     Ok(AgentCfg {
         agents,
         agents_ack,
@@ -3188,6 +3203,7 @@ pub fn parse_agent_with(
         network_allow,
         user_skills_off,
         user_memory,
+        commit_credit_off,
         provider,
         preferred,
         escalate_model,

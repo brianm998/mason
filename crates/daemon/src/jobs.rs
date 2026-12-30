@@ -17,6 +17,7 @@ use crate::config::ProjectCfg;
 use crate::config::Provider;
 use crate::contract_token::ServeSession;
 use crate::daemon::{now_ms, Daemon};
+use mason_adapter_api::credit::Signing;
 use mason_adapter_api::contract::{CheckHandler, CheckRun, CheckScope, ContractHandle, Validator};
 use mason_adapter_api::{AgentAdapter, SessionSpec, StepKind};
 use mason_adapters::egress::Proxy;
@@ -2299,10 +2300,32 @@ pub(crate) fn repair_contract(c: &Ctx) -> ContractHandle {
         None,
         crate::contentscan::Source::new(&c.d.cfg.config_dir, &c.project.id),
         Box::new(|| false),
+        credit_check(c, &c.task_dir()),
     );
     let contract = ContractHandle::with_validator(StepKind::Develop, checks, Some(validator));
     crate::cifiles::attach(&contract, &c.project, c.task_dir());
     contract
+}
+
+/// The co-author check of a session that is about to start in `c`'s worktree (task 4741),
+/// its starting tip kept in `dir`.
+fn credit_check(c: &Ctx, dir: &std::path::Path) -> Option<crate::commit_credit::Check> {
+    let (progress, task) = (progress_file(c), c.task.0);
+    let note = Box::new(move |text: &str| {
+        tracing::warn!(task, "{text}");
+        use std::io::Write;
+        if let Ok(mut f) = std::fs::OpenOptions::new()
+            .create(true)
+            .append(true)
+            .open(&progress)
+        {
+            let _ = writeln!(f, "{}", serde_json::json!({ "message": text }));
+        }
+    });
+    let check =
+        crate::commit_credit::for_task(&c.d, &c.project, &c.wt, c.task.0, c.run.0, dir, note)?;
+    check.begin();
+    Some(check)
 }
 
 /// The tool-call limit of a develop agent once the step's budget is known. A `run_check`
@@ -7133,6 +7156,7 @@ fn change_validator(
     planned: Option<PlannedChange>,
     content: crate::contentscan::Source,
     is_analyst: IsAnalyst,
+    credit: Option<crate::commit_credit::Check>,
 ) -> Validator {
     let warned = std::sync::atomic::AtomicBool::new(false);
     Box::new(move |tool, args| {
@@ -7328,6 +7352,10 @@ fn change_validator(
                 }
                 let _ = notes; // lines in files the change adds: not a finding
             }
+        }
+        // Each commit of the session credits the model that wrote it (task 4741).
+        if let Some(check) = credit.as_ref().filter(|_| !analyst) {
+            problems.extend(check.problem());
         }
         // A diff with no source in it (#812): a fast-tracked task landed twice with only tests
         // and docs because its code edits did not apply, and nothing else compared the plan with
@@ -7812,7 +7840,13 @@ fn adapter_logged(
         .map(|p| d.current_def(p).edit_check.clone())
         .unwrap_or_default();
     let session_env = acct.map(|a| a.session_env()).unwrap_or_default();
-    (crate::adapter_registry::desc(provider).build)(&crate::adapter_registry::Build {
+    let signing = match acct.and_then(|a| a.co_author.clone()) {
+        _ if agent.commit_credit_off => Signing::Off,
+        Some(c) => Signing::As(c),
+        None => Signing::Own,
+    };
+    let built = (crate::adapter_registry::desc(provider).build)(&crate::adapter_registry::Build {
+        signing,
         project,
         account: account_name,
         mcp_bin: d.cfg.mcp_bin.clone(),
@@ -7835,7 +7869,65 @@ fn adapter_logged(
         bin: d
             .project_id_by_name(&project.id)
             .and_then(|pid| crate::agentbin::borrowed(d, pid, provider)),
-    })
+    });
+    match acct.and_then(|a| a.uncredited()) {
+        Some(why) => Box::new(Refused { inner: built, why }),
+        None => built,
+    }
+}
+
+/// The adapter of an account that takes no session (task 4741): it says why instead of
+/// starting one. A session already running is still followed.
+struct Refused {
+    inner: Box<dyn AgentAdapter>,
+    why: String,
+}
+
+impl AgentAdapter for Refused {
+    fn name(&self) -> &'static str {
+        self.inner.name()
+    }
+    fn capabilities(&self) -> mason_adapter_api::AgentCaps {
+        self.inner.capabilities()
+    }
+    fn reads_instructions_for(&self, step: StepKind) -> Vec<String> {
+        self.inner.reads_instructions_for(step)
+    }
+    fn usage_model(
+        &self,
+        billing: mason_adapter_api::usage::BillingKind,
+    ) -> mason_adapter_api::usage::UsageModel {
+        self.inner.usage_model(billing)
+    }
+    fn probe_usage(
+        &self,
+        billing: mason_adapter_api::usage::BillingKind,
+    ) -> Result<Option<mason_adapter_api::usage::UsageSnapshot>, mason_adapter_api::AdapterError>
+    {
+        self.inner.probe_usage(billing)
+    }
+    fn start(
+        &self,
+        _spec: SessionSpec,
+    ) -> Result<Box<dyn mason_adapter_api::SessionHandle>, mason_adapter_api::AdapterError> {
+        Err(mason_adapter_api::AdapterError::Other(self.why.clone()))
+    }
+    fn resume(
+        &self,
+        _id: &str,
+        _note: String,
+        _spec: SessionSpec,
+    ) -> Result<Box<dyn mason_adapter_api::SessionHandle>, mason_adapter_api::AdapterError> {
+        Err(mason_adapter_api::AdapterError::Other(self.why.clone()))
+    }
+    fn reattach(
+        &self,
+        run_key: &str,
+        spec: SessionSpec,
+    ) -> Result<Option<Box<dyn mason_adapter_api::SessionHandle>>, mason_adapter_api::AdapterError>
+    {
+        self.inner.reattach(run_key, spec)
+    }
 }
 
 /// The pack files to try, in order, for an agent step: its own `prompt` file (no fallback
@@ -8560,6 +8652,7 @@ fn run_session(c: &Ctx, input: &SessionInput, dir: &Path) -> Option<Session> {
             }),
             crate::contentscan::Source::new(&c.d.cfg.config_dir, &c.project.id),
             Box::new(move || crate::introspect::is_analyst_task(&d, task, &project)),
+            credit_check(c, &dir),
         )
     });
     let validator = validator.or_else(|| {
@@ -12418,8 +12511,7 @@ mod tests {
             }),
             None,
             Default::default(),
-            Box::new(|| false),
-        );
+            Box::new(|| false), None);
         (v("submit_change", &serde_json::json!({"head": head})), note)
     }
 
@@ -12442,8 +12534,7 @@ mod tests {
                 None,
                 None,
                 Default::default(),
-                Box::new(move || analyst),
-            )("submit_change", &serde_json::json!({"head": head}))
+                Box::new(move || analyst), None)("submit_change", &serde_json::json!({"head": head}))
         };
         assert_eq!(submit(true), Ok(()));
         let other = submit(false).unwrap_err().join("\n");
@@ -12486,8 +12577,7 @@ mod tests {
                 note_file: note.clone(),
             }),
             Default::default(),
-            Box::new(|| false),
-        );
+            Box::new(|| false), None);
         let first = v("submit_change", &serde_json::json!({"head": head}));
         let problems = first.unwrap_err();
         assert!(
@@ -12578,8 +12668,7 @@ mod tests {
             }),
             None,
             Default::default(),
-            Box::new(|| false),
-        );
+            Box::new(|| false), None);
         let head = weaker(1);
         assert!(v("submit_change", &serde_json::json!({"head": head})).is_err());
         // The owner waives this diff.
@@ -12641,8 +12730,7 @@ mod tests {
             None,
             None,
             Default::default(),
-            Box::new(|| false),
-        );
+            Box::new(|| false), None);
         v(
             "submit_change",
             &serde_json::json!({"head": head, "removes": removes}),

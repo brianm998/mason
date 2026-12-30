@@ -924,7 +924,7 @@ pub fn view(d: &Daemon, now: u64, title: &dyn Fn(u64) -> String) -> UsageView {
             _ if blocked.is_some() => "blocked",
             _ => "ok",
         };
-        let avail = crate::availability::availability(&crate::availability::Facts {
+        let mut avail = crate::availability::availability(&crate::availability::Facts {
             billing: a.billing,
             overage: a.overage,
             hold,
@@ -934,6 +934,13 @@ pub fn view(d: &Daemon, now: u64, title: &dyn Fn(u64) -> String) -> UsageView {
             sessions_limit: d.broker.limit(&llm).unwrap_or(0),
             now_ms: now * 1000,
         });
+        // An account that cannot say what to credit takes no session until the owner adds
+        // the key (task 4741).
+        if let Some(why) = a.uncredited() {
+            avail.state = crate::availability::State::Paused;
+            avail.until_ms = None;
+            avail.reason = why;
+        }
         // Task 2186: the card level and its hover text.
         let cycle_spent = credit.map(|c| c.0);
         let level_facts = crate::provider_level::Facts {
