@@ -77,8 +77,10 @@ pub struct GitHub {
     pub infra: Option<Vec<String>>,
     /// The repository's workflows, by id and by file path, read once and again on a miss.
     names: Arc<std::sync::Mutex<WorkflowNames>>,
-    /// The token's own account, kept once it has been read.
-    login: Arc<std::sync::OnceLock<String>>,
+    /// Each token's own account, kept once it has been read ([`Kept::logins`]).
+    logins: Logins,
+    /// The pages of the last releases listing, for a page that answers 304.
+    release_pages: ReleasePages,
     /// The open pages of the last listing (ETag and items), for a page that answers 304.
     pages: Arc<std::sync::Mutex<KeptPages>>,
     /// Set to the cap when the last listing stopped at it.
@@ -93,6 +95,34 @@ pub struct GitHub {
     /// or above them (a daemon that restarted reuses its ref name; #2610).
     adopted: Arc<std::sync::Mutex<std::collections::HashSet<(String, u64)>>>,
 }
+
+/// Accounts by a hash of the API address and the token (never the token itself).
+type Logins = Arc<std::sync::Mutex<std::collections::HashMap<u64, String>>>;
+
+/// Releases by page: the page's ETag and its releases.
+type ReleasePages =
+    Arc<std::sync::Mutex<std::collections::BTreeMap<usize, (Option<String>, Vec<Value>)>>>;
+
+/// What outlives one [`GitHub`] of a repository. The daemon builds a `GitHub` for each look, so
+/// what one learned is given to the next through this ([`GitHub::with_kept`]).
+#[derive(Clone, Default)]
+pub struct Kept {
+    logins: Logins,
+    release_pages: ReleasePages,
+}
+
+/// An issue or pull request as the account-wide listing shows it: enough to see that it changed.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct IssueMark {
+    /// `owner/name`.
+    pub repo: String,
+    pub number: u64,
+    /// `updated_at`, as GitHub writes it (sorts by time).
+    pub updated: String,
+}
+
+/// How many [`IssueMark`]s [`GitHub::account_issues`] reads at most.
+pub const ACCOUNT_ISSUES: usize = 100;
 
 /// What `status_detail` read of a commit's runs while they were unfinished.
 struct ReadRuns {
@@ -200,13 +230,58 @@ impl GitHub {
             required: vec![],
             infra: None,
             names: Default::default(),
-            login: Default::default(),
+            logins: Default::default(),
+            release_pages: Default::default(),
             pages: Default::default(),
             cap_hit: Default::default(),
             last_read: Default::default(),
             disowned: Default::default(),
             adopted: Default::default(),
         }
+    }
+
+    /// The same, remembering in `kept` what the next `GitHub` of this repository can use.
+    pub fn with_kept(mut self, kept: &Kept) -> GitHub {
+        self.logins = kept.logins.clone();
+        self.release_pages = kept.release_pages.clone();
+        self
+    }
+
+    /// The issues and pull requests changed last in every repository the token's account sees,
+    /// newest first, at most [`ACCOUNT_ISSUES`]; `None` when nothing changed since `etag`.
+    #[allow(clippy::type_complexity)]
+    pub fn account_issues(
+        &self,
+        etag: Option<&str>,
+    ) -> Result<Option<(Vec<IssueMark>, Option<String>)>, ApiError> {
+        let mut r = Request::get(&format!(
+            "{}/issues?filter=all&state=all&sort=updated&direction=desc&per_page={ACCOUNT_ISSUES}",
+            self.api
+        ));
+        if let Some(e) = etag {
+            r = r.with("If-None-Match", e);
+        }
+        let resp = self.send(r)?;
+        if resp.status == 304 {
+            return Ok(None);
+        }
+        let bad = |m: String| ApiError::new(ErrorKind::Unavailable, m);
+        let v: Value = serde_json::from_str(&resp.body)
+            .map_err(|e| bad(format!("the answer is not JSON: {e}")))?;
+        let marks = v
+            .as_array()
+            .ok_or_else(|| bad("a list of issues was expected".into()))?
+            .iter()
+            .map(|i| {
+                Some(IssueMark {
+                    repo: i["repository"]["full_name"].as_str()?.to_string(),
+                    number: i["number"].as_u64()?,
+                    updated: i["updated_at"].as_str()?.to_string(),
+                })
+            })
+            .collect::<Option<Vec<_>>>()
+            .ok_or_else(|| bad("an issue without its repository, number or time".into()))?;
+        Ok(Some((marks, resp.header("etag").map(String::from))))
     }
 
     /// A host for the account the token belongs to, with no repository yet: what creating one
@@ -952,14 +1027,21 @@ impl TrackerAdapter for GitHub {
     }
 
     fn own_login(&self) -> Option<String> {
-        if let Some(l) = self.login.get() {
+        let key = {
+            use std::hash::{Hash, Hasher};
+            let mut h = std::collections::hash_map::DefaultHasher::new();
+            (&self.api, self.token.read().ok()?).hash(&mut h);
+            h.finish()
+        };
+        let kept = || self.logins.lock().unwrap_or_else(|e| e.into_inner());
+        if let Some(l) = kept().get(&key) {
             return Some(l.clone());
         }
         let v = self
             .json(Request::get(&format!("{}/user", self.api)))
             .ok()?;
         let l = v["login"].as_str()?.to_string();
-        let _ = self.login.set(l.clone());
+        kept().insert(key, l.clone());
         Some(l)
     }
 
@@ -3184,18 +3266,34 @@ impl GitHub {
     }
 
     /// The repository's releases, drafts included (a draft is not found by its tag), newest
-    /// first, up to 10 pages of 100.
+    /// first, up to 10 pages of 100. Every page is asked for with its last ETag, so the answer
+    /// is always current and an unchanged page costs no quota.
     pub fn releases(&self) -> Result<Vec<Value>, ApiError> {
+        let pages = || self.release_pages.lock().unwrap_or_else(|e| e.into_inner());
+        let bad = |m: String| ApiError::new(ErrorKind::Unavailable, m);
         let mut out = vec![];
         for page in 1..=10 {
-            let v = self.json(Request::get(
-                &self.url(&format!("/releases?per_page=100&page={page}")),
-            ))?;
-            let a = v.as_array().ok_or_else(|| {
-                ApiError::new(ErrorKind::Unavailable, "a list of releases was expected")
-            })?;
+            let kept = pages().get(&page).cloned();
+            let mut r = Request::get(&self.url(&format!("/releases?per_page=100&page={page}")));
+            if let Some((Some(e), _)) = &kept {
+                r = r.with("If-None-Match", e);
+            }
+            let resp = self.send(r)?;
+            let a: Vec<Value> = match kept {
+                Some((_, a)) if resp.status == 304 => a,
+                _ => {
+                    let v: Value = serde_json::from_str(&resp.body)
+                        .map_err(|e| bad(format!("the answer is not JSON: {e}")))?;
+                    let Value::Array(a) = v else {
+                        return Err(bad("a list of releases was expected".into()));
+                    };
+                    let tag = resp.header("etag").map(String::from);
+                    pages().insert(page, (tag, a.clone()));
+                    a
+                }
+            };
             let n = a.len();
-            out.extend(a.iter().cloned());
+            out.extend(a);
             if n < 100 {
                 break;
             }

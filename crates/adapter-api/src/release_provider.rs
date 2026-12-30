@@ -402,6 +402,11 @@ pub trait ReleaseProvider: Send + Sync {
     }
     /// Draft, published or missing, as the forge reports it.
     fn visibility(&self, tag: &str) -> Result<Visibility, ApiError>;
+    /// [`visibility`](Self::visibility) of each tag, in order. A forge that lists its releases
+    /// answers all of them from one listing.
+    fn visibilities(&self, tags: &[String]) -> Vec<Result<Visibility, ApiError>> {
+        tags.iter().map(|t| self.visibility(t)).collect()
+    }
     /// Only on the owner's command, or by the runner for its own `failed-before-upload`
     /// build. A published release is never deleted.
     fn delete_draft(&self, tag: &str, by: DeleteBy) -> Result<(), ApiError>;

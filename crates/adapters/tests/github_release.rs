@@ -180,6 +180,20 @@ fn visibility_draft_published_missing() {
     // A draft and a published release of one tag: published wins.
     assert_eq!(t.p.visibility("v1.0-3").unwrap(), Visibility::Published);
     assert_eq!(t.p.visibility("v9").unwrap(), Visibility::Missing);
+    // Asked together they are the same, from one listing.
+    let before = t.http.requests().len();
+    let tags = ["v1.0-1", "v1.0-2", "v1.0-3", "v9"].map(String::from);
+    let all: Vec<_> = t.p.visibilities(&tags).into_iter().flatten().collect();
+    assert_eq!(
+        all,
+        [
+            Visibility::Draft,
+            Visibility::Published,
+            Visibility::Published,
+            Visibility::Missing
+        ]
+    );
+    assert_eq!(t.http.requests().len(), before + 1);
 }
 
 #[test]
