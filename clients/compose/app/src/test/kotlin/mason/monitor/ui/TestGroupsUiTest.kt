@@ -167,7 +167,7 @@ class TestGroupsUiTest {
         for (dark in listOf(false, true)) runComposeUiTest {
             val m = model(answer)
             show(dark, 360.dp) {
-                CiCard(ProjectCardContent.of(card, true))
+                CiCard(m, ProjectCardContent.of(card, true))
                 BatchStepsSection(listOf(BatchStep(id = "suites", name = "suites", state = "done", entered_ms = 1, left_ms = 60_000, outcome = "warned")), 100_000)
                 RedTestsSection(listOf(warned, warned.copy(name = "fast::adds", outcome = "parked", parked_tasks = listOf(12L))))
                 SuiteRunsSection(listOf(BatchSuiteRun(suite = "cargo-workspace", round = "1", result = "warned")))
