@@ -1057,14 +1057,19 @@ fn take(d: &Arc<Daemon>, r: &BuildRecord, trigger: &str) -> Result<Option<Follow
     }))
 }
 
+/// The provider of the build's train.
+pub(crate) fn provider_of(d: &Arc<Daemon>, r: &BuildRecord) -> Option<Arc<dyn ReleaseProvider>> {
+    let c = ctx(d, r.project, Some(&r.train)).ok()?;
+    Some(c.runner.provider)
+}
+
 /// The daemon's side of the watchdog (task 3759): the train's own provider, and the take-over
 /// a restart uses.
 struct Watched<'a>(&'a Arc<Daemon>);
 
 impl super::lost::Probe for Watched<'_> {
     fn provider(&self, r: &BuildRecord) -> Option<Arc<dyn ReleaseProvider>> {
-        let c = ctx(self.0, r.project, Some(&r.train)).ok()?;
-        Some(c.runner.provider)
+        provider_of(self.0, r)
     }
 
     fn follow(&self, r: &BuildRecord) -> super::lost::Followed {

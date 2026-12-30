@@ -288,6 +288,12 @@ An unknown key, or a start equal to the end, is refused by name. A change needs 
   the train an ordinary candidate again, and the owner's `first` request overrides both rules.
 - **Order and room** are decision 4034's (`mason_core::release_night`). While the number of
   free runners is unknown, one release runs at a time.
+- **Runners** (decision 4201). A train needs, per platform, the median of the most jobs its last
+  five builds ran at once; with none kept it runs alone. A release starts only when that many are
+  free of the account's ceilings (`gha_ceiling`, `gha_macos_ceiling`), a full CI run counting at
+  the cap it was started with. Otherwise it waits (`It waits for macOS runners: 4 of 5 in use,
+  needs 2.`), a train that fits may go first, and at its last safe start it is carried to the
+  next night. Counts older than 10 minutes, or unreadable, are unknown: one release at a time.
 - **`off`**: each schedule keeps its own times, as before.
 - **`watch`**: nothing is started and the schedules work as before. The night's record says what
   would have been started, and when; a train that would have started is counted as running for
