@@ -6,6 +6,7 @@
 #
 # Suite keys
 env: used by other projects' suites (a device or environment name), not MASON's own
+github_only: no suite of MASON since ios-unit moved to this Mac (2026-12-29); for a command that refuses a machine without CI
 artifacts: used by other projects (star, mobile clients) to collect files from a suite
 progress: used by other projects' long suites for a progress parser
 test_paths: used by other projects to say where a suite's tests live

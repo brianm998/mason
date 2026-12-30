@@ -25,3 +25,6 @@ Status: proposed (task 3298); the budget numbers and the edits to `landing.rs` a
 **Why the gate edits.** `landing.rs` (cache size, `existing_branches`) and `attention.rs` (the
 call to `repo_state::alerts`) are needed to make idle polling cheap and to make the budget
 alert reachable. No pass decides anything differently; only how often it reads.
+
+**Amended (s901877).** The HTTP budget counts only requests that use quota (not those answered
+304) and counts them by caller name, not call site: every GitHub request has the same call site.

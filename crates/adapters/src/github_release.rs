@@ -172,6 +172,17 @@ pub struct GitHubRelease {
     annotations: Mutex<HashMap<u64, Annotations>>,
 }
 
+/// Whether a tag's releases are published, a draft or not there.
+fn visibility_of(rels: &[Value]) -> Visibility {
+    if rels.iter().any(|r| r["draft"].as_bool() != Some(true)) {
+        Visibility::Published
+    } else if !rels.is_empty() {
+        Visibility::Draft
+    } else {
+        Visibility::Missing
+    }
+}
+
 type Annotations = Vec<(String, String)>;
 
 /// Whether an annotation only says that something failed, not what.
@@ -580,10 +591,15 @@ impl GitHubRelease {
     /// The releases of `tag`. A draft that lost its tag (GitHub renames it `untagged-…`) is found
     /// by the train's name for that build and put back with a PATCH (task 2731).
     fn releases_of(&self, tag: &str) -> Result<Vec<Value>, ApiError> {
-        let all = self.gh.releases()?;
+        Ok(self.pick(&self.gh.releases()?, tag))
+    }
+
+    /// [`releases_of`](Self::releases_of) `tag`, from a listing already read.
+    fn pick(&self, all: &[Value], tag: &str) -> Vec<Value> {
         let name = build_name(tag);
         let mut out = vec![];
-        for mut r in all {
+        for r in all {
+            let mut r = r.clone();
             let t = r["tag_name"].as_str().unwrap_or_default();
             if t != tag {
                 let lost = r["draft"].as_bool() == Some(true)
@@ -605,7 +621,7 @@ impl GitHubRelease {
             }
             out.push(r);
         }
-        Ok(out)
+        out
     }
 
     /// The assets of the release (draft or published) of `tag`, with name, size, sha256 and
@@ -1133,15 +1149,20 @@ impl ReleaseProvider for GitHubRelease {
     }
 
     fn visibility(&self, tag: &str) -> Result<Visibility, ApiError> {
-        let rels = self.releases_of(tag)?;
-        let draft = |r: &Value| r["draft"].as_bool() == Some(true);
-        Ok(if rels.iter().any(|r| !draft(r)) {
-            Visibility::Published
-        } else if !rels.is_empty() {
-            Visibility::Draft
-        } else {
-            Visibility::Missing
-        })
+        Ok(visibility_of(&self.releases_of(tag)?))
+    }
+
+    fn visibilities(&self, tags: &[String]) -> Vec<Result<Visibility, ApiError>> {
+        if tags.is_empty() {
+            return vec![];
+        }
+        match self.gh.releases() {
+            Ok(all) => tags
+                .iter()
+                .map(|t| Ok(visibility_of(&self.pick(&all, t))))
+                .collect(),
+            Err(e) => tags.iter().map(|_| Err(e.clone())).collect(),
+        }
     }
 
     fn set_notes(&self, tag: &str, body: &str) -> Result<(), ApiError> {

@@ -622,35 +622,44 @@ fn ancestors(graph: &HashMap<Key, Node>, from: &Key) -> HashSet<Key> {
 /// daemon (nothing landing, no step running) stays well under it.
 pub const DEFAULT_SPAWN_BUDGET: usize = 30;
 
-/// HTTP requests per minute, over all callers, above which the rate counts as too high.
+/// HTTP requests per minute, over all callers, above which the rate counts as too high. Only
+/// those that cost something count: an answer "not modified" (304) uses no GitHub quota.
 pub const DEFAULT_HTTP_BUDGET: usize = 20;
 
 /// Consecutive looks over the budget before an alert is raised (one look is a 5-second pass).
 const SUSTAINED_LOOKS: u32 = 3;
 
-/// Watches the per-call-site rate (`git::spawns_per_minute`) against a budget and raises one
-/// alert per episode over it, naming the call site that spawned most.
+/// Watches a rate per call site or caller (`git::spawns_per_minute`,
+/// `http::charged_per_minute`) against a budget and raises one alert per episode over it, naming
+/// the one with most.
 pub struct Budget {
     over: u32,
     raised: bool,
-    /// What is counted, in the alert's words ("git is started", "HTTP is requested").
+    /// What is counted, in the alert's words ("git is started"), and what it is counted by.
     what: &'static str,
+    by: &'static str,
     /// The alert's text while the episode lasts.
     standing: Option<String>,
 }
 
 impl Default for Budget {
     fn default() -> Self {
-        Budget::of("git is started")
+        Budget::of("git is started", "call site")
     }
 }
 
 impl Budget {
-    pub fn of(what: &'static str) -> Budget {
+    /// The budget of the HTTP requests that cost something.
+    pub fn http() -> Budget {
+        Budget::of("HTTP requests that use quota are made", "caller")
+    }
+
+    pub fn of(what: &'static str, by: &'static str) -> Budget {
         Budget {
             over: 0,
             raised: false,
             what,
+            by,
             standing: None,
         }
     }
@@ -677,8 +686,8 @@ impl Budget {
         self.raised = true;
         let top = rates.iter().max_by_key(|(_, n)| *n)?;
         let text = format!(
-            "{} {total} times a minute (budget {budget}); the top call site is {} with {}",
-            self.what, top.0, top.1
+            "{} {total} times a minute (budget {budget}); the top {} is {} with {}",
+            self.what, self.by, top.0, top.1
         );
         self.standing = Some(text.clone());
         Some(text)
@@ -701,9 +710,9 @@ pub fn alerts(_d: &crate::daemon::Daemon) -> Vec<(String, String, String)> {
             out.push(("git-spawn-budget".into(), "notice".into(), t.to_string()));
         }
     }
-    let http_rates = mason_adapter_api::http::calls_per_minute();
+    let http_rates = mason_adapter_api::http::charged_per_minute();
     let mut g = HTTP_BUDGET.lock().unwrap_or_else(|e| e.into_inner());
-    let b = g.get_or_insert_with(|| Budget::of("HTTP is requested"));
+    let b = g.get_or_insert_with(Budget::http);
     b.look(&http_rates, DEFAULT_HTTP_BUDGET);
     if let Some(t) = b.standing() {
         out.push(("http-call-budget".into(), "notice".into(), t.to_string()));
@@ -775,15 +784,21 @@ mod tests {
         assert_eq!(DEFAULT_SPAWN_BUDGET, 30);
         assert_eq!(DEFAULT_HTTP_BUDGET, 20);
         // An episode's alert stands until the rate is back under the budget.
-        let mut b = Budget::of("HTTP is requested");
-        let hot = [site("x.rs:1", 40)];
+        let mut b = Budget::http();
+        let hot = [site("ci-watch", 40)];
         b.look(&hot, 20);
         b.look(&hot, 20);
         b.look(&hot, 20);
-        assert!(b.standing().is_some_and(|t| t.contains("x.rs:1")));
+        assert_eq!(
+            b.standing(),
+            Some(
+                "HTTP requests that use quota are made 40 times a minute (budget 20); \
+                 the top caller is ci-watch with 40"
+            )
+        );
         b.look(&hot, 20);
         assert!(b.standing().is_some());
-        b.look(&[site("x.rs:1", 3)], 20);
+        b.look(&[site("ci-watch", 3)], 20);
         assert!(b.standing().is_none());
     }
 }
