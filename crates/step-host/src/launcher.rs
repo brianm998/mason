@@ -263,6 +263,9 @@ pub fn spawn_host_within(o: &SpawnOptions, limit: Duration) -> io::Result<HostIn
     // The host would refuse it too, but could only say so after it was started.
     crate::host::check_sock_path(&crate::host::sock_path(&dir))
         .inspect_err(|e| eprintln!("step host {} cannot start: {e}", o.id))?;
+    // A launch waits out the hold (`syspolicyd` down or stuck) as `spawn_group` does, before
+    // anything is on disk and before `limit` starts to count.
+    mason_platform::process::wait_while_spawn_held(o.host_bin.as_os_str());
     let mut cmd = Command::new(&o.host_bin);
     cmd.arg("--dir").arg(&dir).arg("--id").arg(&o.id);
     cmd.arg("--linger-ms").arg(o.linger.as_millis().to_string());
