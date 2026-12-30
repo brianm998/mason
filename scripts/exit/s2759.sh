@@ -18,7 +18,7 @@ grep -q 'MASON_APP_STORE' clients/swift/macos/project.yml
 # The self-update code is compiled out of the store flavour.
 python3 -I - <<'PY'
 s = open('clients/swift/Sources/MasonMonitor/App.swift').read()
-a = s.index('#if !MASON_APP_STORE\n    /// The daemon has built a new monitor')
+a = s.rindex('#if !MASON_APP_STORE', 0, s.index('func runCLI('))
 b = s.index('#endif', a)
 blk = s[a:b]
 for w in ('func install(', 'func relaunchInPlace(', 'static func replace('):
