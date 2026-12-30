@@ -181,4 +181,74 @@ class ProjectViewTest {
         assertEquals(CiCardTone.NONE, p.ci.tone)
         assertEquals(ProjectCardTone.OK, p.tone)
     }
+
+    // Setting CI up from the card.
+
+    private fun setupCi(setup: mason.v1.CiSetup, state: String = "none", line: String = "No CI configured", hasWorkflow: Boolean = false) =
+        mason.v1.CiStatus(state = state, line = line, setup = setup, has_workflow = hasWorkflow)
+
+    @Test fun ciSetupOffersTheButtonOnlyWhenItCanHelp() {
+        val watchOff = "CI connected, but [watch.ci] is off in .mason/mason.toml"
+        for (setup in mason.v1.CiSetup.entries) {
+            val v = CiCardContent.of(setupCi(setup), canAct = true)
+            val offers = setup == mason.v1.CiSetup.CI_SETUP_NONE || setup == mason.v1.CiSetup.CI_SETUP_WATCH_OFF
+            assertEquals(offers, v.setUp, "$setup")
+            assertEquals(setup == mason.v1.CiSetup.CI_SETUP_SETTING_UP, v.openChat, "$setup")
+            val viewer = CiCardContent.of(setupCi(setup), canAct = false)
+            assertFalse(viewer.setUp || viewer.openChat, "$setup")
+        }
+        fun of(s: mason.v1.CiStatus) = ProjectCardContent.of(card().copy(ci = s), true).ci
+        assertEquals("No CI configured", of(setupCi(mason.v1.CiSetup.CI_SETUP_NONE)).word)
+        assertEquals("Setting up", of(setupCi(mason.v1.CiSetup.CI_SETUP_SETTING_UP)).word)
+        val off = of(setupCi(mason.v1.CiSetup.CI_SETUP_WATCH_OFF, state = "unknown", line = watchOff))
+        assertEquals(watchOff, off.word)
+        assertTrue(off.muted)
+        // A reading stays on the card, with the setup's words under it.
+        val red = of(setupCi(mason.v1.CiSetup.CI_SETUP_SETTING_UP, state = "red", line = "CI red"))
+        assertEquals("Red", red.word)
+        assertEquals("Setting up", red.note)
+        assertFalse(red.muted)
+        // An older daemon says nothing about setup: the card is as it was.
+        val old = of(ci("green"))
+        assertEquals(mason.v1.CiSetup.CI_SETUP_UNSPECIFIED, old.setup)
+        assertEquals("Green", old.word)
+        assertFalse(old.setUp || old.openChat || old.muted)
+        assertEquals("", old.note)
+        assertFalse(ProjectCardContent.of(card().copy(ci = setupCi(mason.v1.CiSetup.CI_SETUP_NONE)), false).ci.setUp)
+    }
+
+    @Test fun setUpCiAsksFirstAndYesStartsTheSession() {
+        val m = owner()
+        val sent = mutableListOf<mason.v1.Command>()
+        m.sender = { sent += it }
+        assertEquals(
+            "This will start an LLM session to help set up CI for app. Continue?",
+            CiCardContent.confirmSetupText("app", false),
+        )
+        assertEquals(
+            "app already has a CI workflow; MASON is not connected to it. This will start an LLM session to help set up CI for app. Continue?",
+            CiCardContent.confirmSetupText("app", true),
+        )
+        m.askCiSetup("app", hasWorkflow = true)
+        assertEquals(CiSetupAsk("app", true), m.ciSetupAsk)
+        m.confirmCiSetup(false)
+        assertNull(m.ciSetupAsk)
+        assertTrue(sent.isEmpty())
+        m.askCiSetup("app", hasWorkflow = false)
+        m.confirmCiSetup(true)
+        assertNull(m.ciSetupAsk)
+        assertEquals("start", sent.single().ci_setup?.action)
+        assertEquals("app", sent.single().ci_setup?.project)
+
+        assertFalse(m.openCiSetupChat("app"), "no session listed")
+        m.header = mason.v1.HeaderView(
+            active_sessions = listOf(
+                mason.v1.ActiveSession(id = 7, kind = "release-setup", label = "CI setup: app"),
+                mason.v1.ActiveSession(id = 8, kind = "ci-setup", label = "CI setup: other"),
+                mason.v1.ActiveSession(id = 9, kind = "ci-setup", label = "CI setup: app"),
+            ),
+        )
+        assertTrue(m.openCiSetupChat("app"))
+        assertEquals(9L, m.ownerSessionDialog)
+    }
 }
