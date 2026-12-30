@@ -202,7 +202,7 @@ mason: command-line client for the MASON pipeline
   mason diagnosis show <id> [--follow]  one diagnosis: subject, state, model, the agent's transcript (--follow: keep printing as it grows); <id> is its number or the live-.. key of a running one
   mason diagnosis chat <id> [--access read_only|write]   open (or return) the owner session about it (owner only)
   mason session list [--all] [--task N] | open <task> [--confirm] [--account A] [--model M] [--effort E] [--access read_only|write]
-                                      | handoff <id> [--print] | show <id> [--after N] | send <id> <text|-> [--no-wait] [--answers <msg>] | end <id> | reopen <id>
+                                      | handoff <id> [--print] [--confirm] | done <id> | show <id> [--after N] | send <id> <text|-> [--no-wait] [--answers <msg>] | end <id> | reopen <id>
                                       | set <id> [--account A] [--model M] [--effort E] [--access read_only|write] | choices
                                       the owner's chat sessions with an agent (what the monitor's dialog does)
   mason health pipeline [--json] | health check | health history [--limit N]
@@ -3047,13 +3047,27 @@ fn main() {
                 }
                 "handoff" => {
                     let print = a.flag("--print");
+                    let confirm = a.flag("--confirm");
                     let id = sid(&mut a);
                     finish(&a);
-                    let r = or_die(d.call("POST", &format!("/sessions/{id}/handoff"), Some(&json!({}))));
+                    let path = format!("/sessions/{id}/handoff");
+                    let r = or_die(d.call("POST", &path, Some(&json!({"confirm": confirm}))));
                     if print {
                         return println!("{r:#}");
                     }
-                    exit(handoff::run(&r));
+                    let code = handoff::run(&r);
+                    // Only an app that opened holds the task's next step.
+                    if code == 0 {
+                        or_die(d.call("POST", &path, Some(&json!({"opened": true}))));
+                        println!("Opened. `mason session done {id}` when you are finished there.");
+                    }
+                    exit(code);
+                }
+                "done" => {
+                    let id = sid(&mut a);
+                    finish(&a);
+                    or_die(d.call("POST", &format!("/sessions/{id}/done"), Some(&json!({}))));
+                    println!("session #{id} is back in MASON");
                 }
                 "show" => {
                     let id = sid(&mut a);
@@ -3148,7 +3162,7 @@ fn main() {
                     }
                 }
                 other => die(&format!(
-                    "mason session {other:?}: list, open, handoff, show, send, stop, end, reopen, set or choices"
+                    "mason session {other:?}: list, open, handoff, done, show, send, stop, end, reopen, set or choices"
                 )),
             }
         }

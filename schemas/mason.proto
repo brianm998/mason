@@ -960,6 +960,10 @@ message OwnerSessionInfo {
   bool working = 5;
   // "task" now; a session with no task has another kind.
   string kind = 6;
+  // The app the session is open in ("Claude" or "Codex") while it is handed off, else "".
+  string handoff_app = 7;
+  // When it was handed off (0: it is not).
+  uint64 handoff_ms = 8;
 }
 
 message BlockerLink {
@@ -1086,6 +1090,10 @@ message ActiveSession {
   bool working = 5;
   // The agent has said its piece and waits for the owner.
   bool waiting = 6;
+  // The app the session is open in ("Claude" or "Codex") while it is handed off, else "".
+  string handoff_app = 7;
+  // When it was handed off (0: it is not).
+  uint64 handoff_ms = 8;
 }
 
 // What the daemon found the last time it looked at its update channel.

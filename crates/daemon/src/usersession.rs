@@ -20,6 +20,10 @@
 //! The rule against the pipeline: while a session is `working`, the task's next agent step does
 //! not launch and its wait reads [`HOLD_REASON`]; an open session that is idle holds nothing.
 //! Opening while the task's step is running asks first (`step_running`, then `confirm`).
+//!
+//! A session handed to the provider's app (task 4274) cannot be watched, so it holds its task's
+//! next step ([`hold`]) and takes no message until the owner says Done ([`done`]), or
+//! `idle_end_h` hours after the hand-off.
 
 use crate::contract_token::ServeSession;
 use crate::daemon::{now_ms, Daemon};
@@ -53,6 +57,17 @@ fn problem_seeds(d: &Daemon, session: u64) -> Vec<(u64, OwnerMessageRow)> {
 /// Why a task's next agent step waits while a session is replying.
 pub const HOLD_REASON: &str = "owner session replying";
 
+/// The wait class of a step held for a session that is open in an app. Health does not count
+/// such a wait as stuck: only the owner ends it.
+pub const APP_HOLD_CLASS: &str = "owner-app-session";
+
+/// The refusal for what would write to a session that is open in `app`.
+fn open_elsewhere(id: u64, app: &str) -> String {
+    format!(
+        "session #{id} is open in {app}; press Done (`mason session done {id}`) to continue it here"
+    )
+}
+
 /// A turn is cut off after this long.
 const TURN_DEADLINE: Duration = Duration::from_secs(1800);
 
@@ -70,7 +85,8 @@ pub fn on_start(d: &Arc<Daemon>) {
     });
 }
 
-/// End every idle session with no message for `idle_end_h` hours. Returns the ids.
+/// End every idle session with no message for `idle_end_h` hours. Returns the ids. A session
+/// handed off that long ago is released (not ended): it is open again.
 pub fn end_idle(d: &Arc<Daemon>, now: u64) -> Vec<u64> {
     let hours = d.cfg.idle_end_h;
     if hours == 0 {
@@ -79,7 +95,17 @@ pub fn end_idle(d: &Arc<Daemon>, now: u64) -> Vec<u64> {
     let limit = hours.saturating_mul(3_600_000);
     let mut ended = vec![];
     for s in d.store.open_owner_sessions().unwrap_or_default() {
-        if s.state == "open" && now.saturating_sub(s.last_ms) >= limit {
+        if s.handoff()
+            .is_some_and(|(_, at)| now.saturating_sub(at) >= limit)
+        {
+            release(
+                d,
+                &s,
+                &format!("the hand-off ended by itself after {hours} h; the task goes on"),
+                "mason",
+                now,
+            );
+        } else if s.state == "open" && now.saturating_sub(s.last_ms) >= limit {
             let _ = d.store.add_owner_message(
                 s.id,
                 "tool",
@@ -105,13 +131,108 @@ pub fn end_idle(d: &Arc<Daemon>, now: u64) -> Vec<u64> {
     ended
 }
 
-/// Is an owner session replying about this task? Then its next agent step waits.
+/// Is an owner session replying about this task?
 pub fn replying(d: &Daemon, task: TaskId) -> bool {
     d.store
         .open_owner_sessions()
         .unwrap_or_default()
         .iter()
         .any(|s| s.task == Some(task.0) && s.state == "working")
+}
+
+/// Why the task's next agent step waits for the owner's sessions, with the wait's class: one is
+/// replying, or one is open in an app. `None`: nothing holds it.
+pub fn hold(d: &Daemon, task: TaskId) -> Option<(String, &'static str)> {
+    let mine: Vec<OwnerSessionRow> = d
+        .store
+        .open_owner_sessions()
+        .unwrap_or_default()
+        .into_iter()
+        .filter(|s| s.task == Some(task.0))
+        .collect();
+    if let Some((app, _)) = mine.iter().find_map(OwnerSessionRow::handoff) {
+        let on = format!("the session is open in {app}; Done releases it");
+        return Some((on, APP_HOLD_CLASS));
+    }
+    mine.iter()
+        .any(|s| s.state == "working")
+        .then(|| (HOLD_REASON.to_string(), "owner-session"))
+}
+
+/// Mark the session as open in its provider's app, once the caller has opened it.
+pub fn handed_off(d: &Arc<Daemon>, id: u64) -> Result<OwnerSessionRow, (u16, String)> {
+    let s = stored(d, id)?;
+    handoff::stays_in_mason(&s.kind)?;
+    let project = project_of(d, &s)
+        .ok_or_else(|| (409, "The session's project is unavailable.".to_string()))?;
+    let provider = crate::adapter_registry::desc(provider_of(d, &s.account, &project)).name;
+    let at = now_ms();
+    if !d
+        .store
+        .hand_off_owner_session(id, provider, at)
+        .map_err(|e| (500, e.to_string()))?
+    {
+        return Err((
+            409,
+            format!(
+                "session #{id} ({}) cannot be handed to a {provider} app",
+                s.state
+            ),
+        ));
+    }
+    let s = stored(d, id)?;
+    if let Some((app, _)) = s.handoff() {
+        let text = format!("the session was opened in {app}; Done releases it");
+        notice_of(d, id, &text, json!({"what": "handed_off", "app": app}), at);
+    }
+    d.poke();
+    Ok(s)
+}
+
+/// Done: end the hand-off. The session is open again.
+pub fn done(d: &Arc<Daemon>, id: u64, who: &str) -> Result<OwnerSessionRow, (u16, String)> {
+    let s = stored(d, id)?;
+    if s.handoff().is_none() {
+        return Err((409, format!("session #{id} is not handed off")));
+    }
+    release(d, &s, "Done: the session is back in MASON", who, now_ms());
+    d.poke();
+    stored(d, id)
+}
+
+fn stored(d: &Daemon, id: u64) -> Result<OwnerSessionRow, (u16, String)> {
+    d.store
+        .owner_session(id)
+        .map_err(|e| (500, e.to_string()))?
+        .ok_or_else(|| (404, format!("No session #{id}.")))
+}
+
+/// A handed off session is `open` again, with a notice saying why.
+fn release(d: &Arc<Daemon>, s: &OwnerSessionRow, text: &str, who: &str, now: u64) {
+    let _ = d.store.set_owner_session_state(s.id, "open", now);
+    notice_of(
+        d,
+        s.id,
+        text,
+        json!({"what": "handoff_ended", "by": who}),
+        now,
+    );
+}
+
+/// A stored notice with its meta, pushed to the sockets.
+fn notice_of(d: &Arc<Daemon>, id: u64, text: &str, meta: Value, at: u64) {
+    if let Ok(mid) =
+        d.store
+            .add_owner_message_kind(id, "tool", "notice", text, &meta.to_string(), at)
+    {
+        push(
+            d,
+            id,
+            mid.saturating_sub(1),
+            vec![row(mid, "tool", "notice", text, &meta, at)],
+            false,
+        );
+    }
 }
 
 /// The first message, drafted from the task. Pure over its inputs.
@@ -560,6 +681,9 @@ pub fn settings(
     {
         return Ok(s);
     }
+    if let Some((app, _)) = s.handoff() {
+        return Err(open_elsewhere(id, app));
+    }
     d.store
         .set_owner_session_settings(id, &account, &model, &effort, &access, &sess, seen)
         .map_err(|e| e.to_string())?;
@@ -867,6 +991,9 @@ pub fn post_answering(
         "ended" => return Err("the session has ended".into()),
         "working" => return Err("the agent is still replying".into()),
         _ => {}
+    }
+    if let Some((app, _)) = s.handoff() {
+        return Err(open_elsewhere(id, app));
     }
     if s.access != "write" && !advises_only(&s.kind) {
         if let Some(project) = project_of(d, &s) {
@@ -1474,7 +1601,7 @@ fn target(
 }
 
 mod handoff;
-pub use handoff::handoff;
+pub use handoff::{handoff, STEP_RUNNING};
 
 /// One turn: the adapter's events become stored messages, in order.
 fn turn(d: &Arc<Daemon>, id: u64, text: &str, newest: u64) -> Option<String> {
@@ -2079,8 +2206,9 @@ pub fn session_json(s: &OwnerSessionRow) -> Value {
         "last_activity_ms": s.last_ms,
         "ended_ms": s.ended_ms,
         "turns": s.turns,
-        "state": s.state,
+        "state": if s.handoff().is_some() { "handed_off" } else { &s.state },
         "working": s.state == "working",
+        "handoff": s.handoff().map(|(app, at_ms)| json!({"app": app, "at_ms": at_ms})),
     })
 }
 

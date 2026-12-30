@@ -9,14 +9,14 @@ use std::io::Write;
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
 
-pub fn handoff(d: &Arc<Daemon>, id: u64) -> Result<Value, (u16, String)> {
-    let s = d
-        .store
-        .owner_session(id)
-        .map_err(|e| (500, e.to_string()))?
-        .ok_or_else(|| (404, format!("No session #{id}.")))?;
+/// The refusal that asks for `confirm`.
+pub const STEP_RUNNING: &str =
+    "the task's step is running; opening a session beside it needs a confirm";
+
+/// Refuse the kinds whose agent needs MASON's own tools.
+pub(super) fn stays_in_mason(kind: &str) -> Result<(), (u16, String)> {
     if matches!(
-        s.kind.as_str(),
+        kind,
         crate::newproject::KIND
             | crate::newproject_plan::KIND
             | crate::release_setup::KIND
@@ -26,6 +26,30 @@ pub fn handoff(d: &Arc<Daemon>, id: u64) -> Result<Value, (u16, String)> {
             409,
             "This session needs MASON's own tools and must stay in MASON.".into(),
         ));
+    }
+    Ok(())
+}
+
+/// What to open in the app for a session. Nothing is marked: the caller does that with
+/// [`super::handed_off`] once the app opened. Beside a running step of its task it asks first
+/// (`Err` with `step_running`) unless `confirm`.
+pub fn handoff(d: &Arc<Daemon>, id: u64, confirm: bool) -> Result<Value, (u16, String)> {
+    let s = d
+        .store
+        .owner_session(id)
+        .map_err(|e| (500, e.to_string()))?
+        .ok_or_else(|| (404, format!("No session #{id}.")))?;
+    stays_in_mason(&s.kind)?;
+    match s.state.as_str() {
+        "ended" => return Err((409, "The session has ended; reopen it first.".into())),
+        "working" => return Err((409, "The agent is still replying.".into())),
+        _ => {}
+    }
+    if let Some(task) = s.task.map(TaskId) {
+        let w = d.world().map_err(|e| (500, e.to_string()))?;
+        if !confirm && s.handoff().is_none() && w.open_run(task).is_some_and(|r| d.has_job(r)) {
+            return Err((409, STEP_RUNNING.into()));
+        }
     }
     let (project, folder, session) = target(d, &s, u64::MAX).ok_or_else(|| {
         (
