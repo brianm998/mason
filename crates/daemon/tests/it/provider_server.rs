@@ -76,7 +76,7 @@ fn account(name: &str, url: &str) -> String {
     format!(
         "[provider.{name}]\nadapter = \"claude\"\nbilling = \"free\"\nserver = \"openai\"\n\
          endpoint = \"{url}\"\nmodel = \"m\"\nservice = \"{LABEL}\"\n\
-         co_author = \"M <noreply@example.com>\"\n"
+         co_author = \"M <noreply@example.com>\"\nsessions = 2\n"
     )
 }
 

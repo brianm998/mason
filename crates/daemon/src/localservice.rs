@@ -764,9 +764,8 @@ mod tests {
 
     #[test]
     fn service_needs_a_loopback_endpoint_and_macos() {
-        let check = |endpoint, local, macos| {
-            check_service("com.example.m", endpoint, local, macos, None)
-        };
+        let check =
+            |endpoint, local, macos| check_service("com.example.m", endpoint, local, macos, None);
         for here in [
             "http://127.0.0.1:8080",
             "http://localhost:1/v1",
