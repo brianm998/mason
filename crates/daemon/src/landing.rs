@@ -22976,6 +22976,7 @@ impl Runner {
                     n.binaries,
                     n.flags.join("; ")
                 );
+                let note = excused_rerun_note(&red, &vr.failed, &r).unwrap_or(note);
                 (r, note)
             }
             None => {
@@ -22989,7 +22990,9 @@ impl Runner {
                     run_key,
                     &format!("rerun|{}", rerun.join(",")),
                 );
-                (r, format!("{red} was red once and green on a rerun"))
+                let note = excused_rerun_note(&red, &vr.failed, &r)
+                    .unwrap_or_else(|| format!("{red} was red once and green on a rerun"));
+                (r, note)
             }
         }
     }
@@ -28566,6 +28569,29 @@ fn base_fix_not_blamed(why: &str) -> String {
 }
 
 /// Why a batch red on the base alone failed: the failing checks by name, then the evidence.
+/// The note of a rerun that came out green only because a red of it was excused: it did not
+/// pass, and the note must not say it did (batch #2848). `None` when nothing of the red suites
+/// was excused. `red`: the suites' names as the note lists them.
+fn excused_rerun_note(
+    red: &str,
+    suites: &BTreeSet<String>,
+    rerun: &crate::suites::OverRun,
+) -> Option<String> {
+    let excused: BTreeSet<&str> = rerun
+        .test_report
+        .reds
+        .iter()
+        .filter(|t| t.outcome == "excused" && suites.contains(&t.suite))
+        .map(|t| t.name.as_str())
+        .collect();
+    (!excused.is_empty()).then(|| {
+        format!(
+            "{red} was red and stayed red on a rerun; excused, not passed: {}",
+            excused.into_iter().collect::<Vec<_>>().join(", ")
+        )
+    })
+}
+
 fn base_red_why(batch_id: u64, vr: &crate::suites::OverRun, evidence: &str) -> String {
     format!(
         "batch #{batch_id}: the failing checks are red on the base alone: {}; evidence: {evidence}",
@@ -28597,6 +28623,29 @@ fn red_check_names(vr: &crate::suites::OverRun) -> String {
 }
 
 /// s2891 (decision 2644): a red-on-base failure names its checks, so the owner can tell what to fix.
+#[cfg(test)]
+mod excused_rerun_note_tests {
+    #[test]
+    fn a_rerun_green_by_excuse_is_not_called_green() {
+        let suites = std::collections::BTreeSet::from(["windows-check".to_string()]);
+        let mut rerun = crate::suites::OverRun {
+            green: true,
+            ..Default::default()
+        };
+        assert_eq!(super::excused_rerun_note("windows-check", &suites, &rerun), None);
+        rerun.test_report.reds.push(mason_protocol::RedTest {
+            suite: "windows-check".into(),
+            name: "build".into(),
+            outcome: "excused".into(),
+            ..Default::default()
+        });
+        assert_eq!(
+            super::excused_rerun_note("windows-check", &suites, &rerun).as_deref(),
+            Some("windows-check was red and stayed red on a rerun; excused, not passed: build")
+        );
+    }
+}
+
 #[cfg(test)]
 mod base_red_names_tests {
     #[test]
