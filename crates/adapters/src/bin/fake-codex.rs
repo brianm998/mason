@@ -191,10 +191,13 @@ fn main() {
             out(&json!({"type": "error",
                 "message": format!("Reconnecting... {}/5", r["attempt"])}));
         } else if let Some(cmd) = a.get("sh").and_then(Value::as_str) {
-            let st = std::process::Command::new("sh")
-                .args(["-c", cmd])
-                .env("FAKE_PROMPT", &prompt)
-                .status();
+            let mut st = std::process::Command::new("sh");
+            st.args(["-c", cmd]).env("FAKE_PROMPT", &prompt);
+            // A model that does what it is told signs with the line it was given.
+            if let Some(line) = mason_adapters::standin::told_line(&args.join(" ")) {
+                mason_adapters::standin::sign_commits(&mut st, &line);
+            }
+            let st = st.status();
             items += 1;
             out(
                 &json!({"type": "item.completed", "item": {"id": format!("item_{items}"),

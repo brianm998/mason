@@ -30,7 +30,7 @@ if [ -n "${MASON_SKIP_COMPOSE:-}" ] || ! command -v gradle >/dev/null; then
   echo "== (Compose guard tests skipped: MASON_SKIP_COMPOSE is set or gradle is missing)"
 else
   (cd clients/compose && gradle --console=plain :app:test --tests 'mason.monitor.ui.FontSizeGuardTest')
-  # The Android module is in the build only where an Android SDK is found.
+  # The Android module needs an SDK, and is in the build only with this property (settings.gradle.kts).
   if [ -n "${ANDROID_HOME:-}${ANDROID_SDK_ROOT:-}" ]; then
     (cd clients/compose && gradle --console=plain -Pmason.android=true :android:testDebugUnitTest --tests 'mason.android.FontSizeGuardTest' --tests 'mason.android.PhoneGraphTextTest')
   fi

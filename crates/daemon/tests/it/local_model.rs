@@ -30,7 +30,7 @@ fn local_account(s: &Scratch, endpoint: &str) {
         s.config_dir.join("providers.toml"),
         format!(
             "[provider.local]\nadapter = \"claude\"\nbilling = \"free\"\nserver = \"ollama\"\n\
-             endpoint = \"{endpoint}\"\nmodel = \"qwen3-coder:30b\"\n"
+             endpoint = \"{endpoint}\"\nmodel = \"qwen3-coder:30b\"\nco_author = \"Qwen3-Coder <noreply@qwen.ai>\"\n"
         ),
     )
     .unwrap();
@@ -57,6 +57,20 @@ fn a_task_lands_on_a_local_account_and_the_session_is_pointed_at_it() {
     wait_state(&d, t, State::Landed, 90);
     let got = std::fs::read_to_string(&out).unwrap();
     assert_eq!(got, format!("{url}|mason-local|"));
+    // The session was given the account's line, and the landed commit carries it.
+    let credits = sh(
+        &s.origin,
+        &[
+            "log",
+            "--no-merges",
+            "--format=%(trailers:key=Co-Authored-By,valueonly)",
+            "main",
+        ],
+    );
+    assert!(
+        credits.contains("Qwen3-Coder <noreply@qwen.ai>"),
+        "{credits}"
+    );
 }
 
 #[test]

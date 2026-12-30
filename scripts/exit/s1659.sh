@@ -21,6 +21,7 @@ cat > "$root/c/providers.toml" <<'TOML'
 [provider.cp]
 adapter = "copilot"
 billing = "free"
+co_author = "GPT-5-mini <noreply@openai.com>"
 TOML
 fx="$PWD/crates/adapters/fixtures/copilot"
 plan='{"call":{"tool":"submit_plan","args":{"summary":"Add the thing","files":["src/lib.rs"],"approach":"Write it","acceptance_criteria":["it works"]}}}'

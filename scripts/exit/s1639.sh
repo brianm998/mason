@@ -20,6 +20,7 @@ cat > "$root/c/providers.toml" <<'TOML'
 [provider.ag]
 adapter = "agy"
 billing = "free"
+co_author = "Gemini <noreply@google.com>"
 TOML
 fx="$PWD/crates/adapters/fixtures/antigravity"
 plan='{"call":{"tool":"submit_plan","args":{"summary":"Add the thing","files":["src/lib.rs"],"approach":"Write it","acceptance_criteria":["it works"]}}}'

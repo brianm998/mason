@@ -56,6 +56,7 @@ struct ProjectCardsGrid: View {
             }
         }
         .releaseSetupDialog(model)
+        .ciSetupDialog(model)
         .problemSheet(model)
     }
 }
@@ -102,6 +103,7 @@ struct ProjectCardView: View {
                     .reportFrame("tiles:\(c.project)")
                 }
                 ciCard
+                ciSetupButton
                 releases
             }
             .padding(theme.spacing)
@@ -176,7 +178,7 @@ struct ProjectCardView: View {
     }
 
     /// The CI card: a status dot, the word, the commit and its age, and a link to the run. Red only
-    /// for a red CI; "No CI configured" is muted, with no link.
+    /// for a red CI; "No CI configured" and the setup words are muted, with no link.
     private var ciCard: some View {
         let ci = content.ci
         return VStack(alignment: .leading, spacing: 2) {
@@ -213,6 +215,26 @@ struct ProjectCardView: View {
         .accessibilityElement(children: .contain)
         .accessibilityIdentifier("project-card:ci:\(content.project)")
         .accessibilityValue(String(describing: ci.tone))
+    }
+
+    /// Under the CI card: "Set up CI", or "Open chat" while it is being set up (task 4598).
+    @ViewBuilder
+    private var ciSetupButton: some View {
+        let p = content.project
+        switch content.ci.button {
+        case .setUp:
+            Button("Set up CI") { model.askCiSetup(project: p, hasWorkflow: content.ci.hasWorkflow) }
+                .buttonStyle(.bordered)
+                .reportFrame("ci-setup:\(p)")
+                .accessibilityIdentifier(CiCardContent.setUpId(p))
+        case .openChat:
+            Button("Open chat") { model.openCiSetupChat(project: p) }
+                .buttonStyle(.bordered)
+                .reportFrame("ci-setup:\(p)")
+                .accessibilityIdentifier(CiCardContent.openChatId(p))
+        case nil:
+            EmptyView()
+        }
     }
 
     private func tile(_ t: ProjectTile) -> some View {
@@ -293,6 +315,18 @@ struct ProjectCardView: View {
 }
 
 extension View {
+    /// The confirmation that starts a CI setup chat.
+    func ciSetupDialog(_ model: MonitorModel) -> some View {
+        confirmationDialog(
+            model.ciSetupAsk?.text ?? "",
+            isPresented: Binding(get: { model.ciSetupAsk != nil }, set: { if !$0 { model.ciSetupAsk = nil } }),
+            titleVisibility: .visible
+        ) {
+            Button("Yes") { model.confirmCiSetup(true) }.accessibilityIdentifier("ci-setup-yes")
+            Button("No", role: .cancel) { model.confirmCiSetup(false) }.accessibilityIdentifier("ci-setup-no")
+        }
+    }
+
     /// The confirmation that starts a release setup chat, for a page other than Releases.
     func releaseSetupDialog(_ model: MonitorModel) -> some View {
         confirmationDialog(

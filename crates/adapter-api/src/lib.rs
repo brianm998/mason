@@ -13,6 +13,7 @@ pub mod apns;
 pub mod card;
 pub mod conformance;
 pub mod contract;
+pub mod credit;
 pub mod device;
 pub mod device_kit;
 pub mod editcheck;

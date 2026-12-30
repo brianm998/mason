@@ -18,7 +18,14 @@ Steps:
    adapter that starts no session, for its usage model), `build` (from a `Build`: project,
    account, paths, step host, sandbox, egress), `login_note`, and `install` and `login` (the words
    the Providers screen shows the owner; MASON runs neither).
-4. If the CLI path is a new project-file key, parse it where `codex_bin` is parsed and add it to
+4. Say who names the model in its commits: the `credit` field of `AdapterDesc`, which has no
+   default (task 4741, decision 4413). `Cli` when the CLI adds the `Co-Authored-By` line by
+   itself (give its email and the name it uses for an unknown model), `Told` when the adapter
+   names the model with the vendor's email, `Account` when it serves many vendors' models, so
+   each account needs `co_author`. A writing session, on a start and on a resume, must be given
+   the line in the adapter's `signing` (`commit_note` / `prompt_lead` in `lib.rs`), and its
+   stand-in must sign with it (`standin.rs`).
+5. If the CLI path is a new project-file key, parse it where `codex_bin` is parsed and add it to
    `projsettings::KEYS`.
 
 `Provider` (`config.rs`) is a registered name; `Provider::Claude` and `Provider::Codex` are
