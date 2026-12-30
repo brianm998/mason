@@ -2546,7 +2546,10 @@ fn collect_placed(
             heartbeat: d.cfg.heartbeat,
             agent: false,
         };
-        spawn_host(&o).map_err(|e| format!("cannot start the command: {e}"))?;
+        crate::taskcache::spawn_in_build_dir(d, project.as_ref(), &spec.cwd, &dir, || {
+            spawn_host(&o)
+        })
+        .map_err(|e| format!("cannot start the command: {e}"))?;
         write_holds(&dir, spec);
     }
     let started = HostInfo::read(&dir).map_or_else(|_| now_ms(), |i| i.started_ms);

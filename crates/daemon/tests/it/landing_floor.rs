@@ -92,6 +92,39 @@ fn a_batch_that_does_not_build_is_not_landed_and_the_task_that_broke_it_goes_bac
     );
 }
 
+/// Two generations of one crate's object files, both older than the grace period, in the build
+/// directory of the batch's first slot: the older one is what a preparation removes.
+fn stale_objects_in(dir: &std::path::Path) -> std::path::PathBuf {
+    let deps = dir.join("debug/deps");
+    std::fs::create_dir_all(&deps).unwrap();
+    let now = std::time::SystemTime::now();
+    for (hash, hours) in [("1111111111111111", 2), ("2222222222222222", 1)] {
+        let f = std::fs::File::create(deps.join(format!("alpha-{hash}.cgu.rcgu.o"))).unwrap();
+        f.set_modified(now - std::time::Duration::from_secs(hours * 3600))
+            .unwrap();
+    }
+    deps.join("alpha-1111111111111111.cgu.rcgu.o")
+}
+
+/// The build floor prepares the batch's build directory: with no batch tier nothing else builds
+/// there first, and a slot's directory was never pruned or renamed aside.
+#[test]
+fn the_build_floor_prepares_the_batch_slots_build_directory() {
+    let cache = tempfile::tempdir().unwrap();
+    let stale = stale_objects_in(&cache.path().join("scratch-b0"));
+    let w = world_built_extra(
+        "window = \"2s\"\n",
+        &format!("task_cache = \"{}/{{task}}\"", cache.path().display()),
+        &[],
+        false,
+    );
+    let t = w.task("beta only", &[("b/ok.txt", "1")]);
+    if let Err(e) = try_wait_for_exact("the task to land", 900, 50, || w.landed(t)) {
+        panic!("{e}\n{}", logs_named(&w.s.data_dir, "-floor-"));
+    }
+    assert!(!stale.exists(), "{}", logs_named(&w.s.data_dir, "-floor-"));
+}
+
 #[test]
 fn two_changes_that_merge_cleanly_and_do_not_build_together_do_not_land() {
     // Each builds alone; the union does not (a call and the definition it calls, changed by

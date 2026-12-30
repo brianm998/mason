@@ -72,7 +72,7 @@ pub use self::ledger_group::*;
 pub use self::narrow::*;
 pub(crate) use self::once::run_once;
 pub use self::prebuild::Prebuilt;
-pub(crate) use self::prebuild::{build_first, forget_other_builds, note_built};
+pub(crate) use self::prebuild::{build_first, built_tree, forget_other_builds, note_built};
 use self::prebuild::{built_here, compile_slot, Unbuilt};
 pub use self::run::*;
 

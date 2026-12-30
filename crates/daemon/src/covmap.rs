@@ -13,6 +13,8 @@
 //! where it knows and runs the test, or the whole binary, where it does not.
 
 use crate::affected::Pkg;
+use serde::de::{DeserializeSeed, IgnoredAny, MapAccess, SeqAccess, Visitor};
+use serde::Deserializer;
 use std::collections::{BTreeMap, BTreeSet};
 use std::path::{Path, PathBuf};
 use std::process::Command;
@@ -1085,47 +1087,228 @@ pub fn covered_functions(
     json: &str,
     root: &Path,
 ) -> Result<(BTreeSet<String>, BTreeSet<String>), String> {
-    let mut fns = BTreeSet::new();
-    let mut files = BTreeSet::new();
-    let v: serde_json::Value =
-        serde_json::from_str(json).map_err(|e| format!("cannot read the llvm-cov export: {e}"))?;
-    let data = v["data"].as_array().ok_or("llvm-cov export: no `data`")?;
-    for d in data {
-        let functions = d["functions"]
-            .as_array()
-            .ok_or("llvm-cov export: no `functions`")?;
-        for f in functions {
-            if f["count"].as_u64().unwrap_or(0) == 0 {
-                continue;
-            }
-            let Some(file) = f["filenames"][0]
-                .as_str()
-                .and_then(|p| Path::new(p).strip_prefix(root).ok())
-                .map(|r| r.to_string_lossy().into_owned())
-                .filter(|r| r.ends_with(".rs") && !r.starts_with("target/"))
-            else {
-                continue;
-            };
-            files.insert(file.clone());
-            if let Some(n) = f["name"].as_str().and_then(bare_fn_name) {
-                fns.insert(fn_key(&file, &n));
-            }
-        }
-    }
-    Ok((fns, files))
+    read_export(json.as_bytes(), root, in_test_map)
 }
 
-/// Run an `llvm-cov export` and read what it printed. A child that fails is an error whatever it
-/// printed.
-fn run_export(
+/// The files (relative to the checkout) the test map keeps.
+fn in_test_map(file: &str) -> bool {
+    file.ends_with(".rs") && !file.starts_with("target/")
+}
+
+/// The functions with a nonzero count in the files of `root` that `keep` takes, as `path::fn`
+/// keys, and those files, from an `llvm-cov export` read as a stream. An export is mostly regions
+/// nobody reads here, so it is never held whole, as text or as a tree (masond's footprint reached
+/// 39.6 GB during a map run, 2026-12-29). One function is held at a time and the rest is skipped.
+/// An error on anything that is not a whole export with its `data` and `functions` lists.
+pub(crate) fn read_export(
+    json: impl std::io::Read,
+    root: &Path,
+    keep: fn(&str) -> bool,
+) -> Result<(BTreeSet<String>, BTreeSet<String>), String> {
+    let mut out = Executed {
+        root,
+        keep,
+        fns: BTreeSet::new(),
+        files: BTreeSet::new(),
+    };
+    let mut de = serde_json::Deserializer::from_reader(json);
+    Member {
+        name: "data",
+        of: Level::Export,
+        out: &mut out,
+    }
+    .deserialize(&mut de)
+    .and_then(|()| de.end())
+    .map_err(|e| format!("cannot read the llvm-cov export: {e}"))?;
+    Ok((out.fns, out.files))
+}
+
+struct Executed<'a> {
+    root: &'a Path,
+    keep: fn(&str) -> bool,
+    fns: BTreeSet<String>,
+    files: BTreeSet<String>,
+}
+
+/// The members of a function that are read; its regions and branches are skipped.
+#[derive(serde::Deserialize)]
+struct ExportFn {
+    #[serde(default)]
+    name: serde_json::Value,
+    #[serde(default)]
+    count: serde_json::Value,
+    #[serde(default)]
+    filenames: serde_json::Value,
+}
+
+impl Executed<'_> {
+    fn take(&mut self, f: &ExportFn) {
+        if f.count.as_u64().unwrap_or(0) == 0 {
+            return;
+        }
+        let Some(file) = f.filenames[0]
+            .as_str()
+            .and_then(|p| Path::new(p).strip_prefix(self.root).ok())
+            .map(|r| r.to_string_lossy().into_owned())
+            .filter(|r| (self.keep)(r))
+        else {
+            return;
+        };
+        if let Some(n) = f.name.as_str().and_then(bare_fn_name) {
+            self.fns.insert(fn_key(&file, &n));
+        }
+        self.files.insert(file);
+    }
+}
+
+/// Where in an export a value is.
+#[derive(Clone, Copy)]
+enum Level {
+    /// The whole export, an object with `data`.
+    Export,
+    /// One entry of `data`, an object with `functions`.
+    Entry,
+}
+
+/// An object whose member `name` (an array) is read and whose other members are skipped.
+struct Member<'a, 'r> {
+    name: &'static str,
+    of: Level,
+    out: &'a mut Executed<'r>,
+}
+
+impl<'de> DeserializeSeed<'de> for Member<'_, '_> {
+    type Value = ();
+    fn deserialize<D: Deserializer<'de>>(self, d: D) -> Result<(), D::Error> {
+        d.deserialize_map(self)
+    }
+}
+
+impl<'de> Visitor<'de> for Member<'_, '_> {
+    type Value = ();
+
+    fn expecting(&self, f: &mut std::fmt::Formatter) -> std::fmt::Result {
+        write!(f, "an object with `{}`", self.name)
+    }
+
+    fn visit_map<A: MapAccess<'de>>(self, mut map: A) -> Result<(), A::Error> {
+        let mut found = false;
+        while let Some(key) = map.next_key::<String>()? {
+            if key == self.name {
+                found = true;
+                map.next_value_seed(List {
+                    of: self.of,
+                    out: self.out,
+                })?;
+            } else {
+                map.next_value::<IgnoredAny>()?;
+            }
+        }
+        if found {
+            Ok(())
+        } else {
+            Err(serde::de::Error::custom(format!("no `{}`", self.name)))
+        }
+    }
+}
+
+/// The array under `data` (of the export) or under `functions` (of an entry).
+struct List<'a, 'r> {
+    of: Level,
+    out: &'a mut Executed<'r>,
+}
+
+impl<'de> DeserializeSeed<'de> for List<'_, '_> {
+    type Value = ();
+    fn deserialize<D: Deserializer<'de>>(self, d: D) -> Result<(), D::Error> {
+        d.deserialize_seq(self)
+    }
+}
+
+impl<'de> Visitor<'de> for List<'_, '_> {
+    type Value = ();
+
+    fn expecting(&self, f: &mut std::fmt::Formatter) -> std::fmt::Result {
+        f.write_str("a list")
+    }
+
+    fn visit_seq<A: SeqAccess<'de>>(self, mut seq: A) -> Result<(), A::Error> {
+        match self.of {
+            Level::Export => {
+                while seq
+                    .next_element_seed(Member {
+                        name: "functions",
+                        of: Level::Entry,
+                        out: self.out,
+                    })?
+                    .is_some()
+                {}
+            }
+            Level::Entry => {
+                while let Some(f) = seq.next_element::<ExportFn>()? {
+                    self.out.take(&f);
+                }
+            }
+        }
+        Ok(())
+    }
+}
+
+/// Run an `llvm-cov export` and read what it prints as it prints it ([`read_export`]). A child
+/// that fails is an error whatever it printed. It has ended and been reaped on every return.
+pub(crate) fn run_export(
     cmd: &mut Command,
     root: &Path,
+    keep: fn(&str) -> bool,
 ) -> Result<(BTreeSet<String>, BTreeSet<String>), String> {
-    let out = cmd.output().map_err(|e| format!("llvm-cov: {e}"))?;
-    if !out.status.success() {
-        return Err(format!("llvm-cov export failed ({})", out.status));
+    let mut child = cmd
+        .stdin(std::process::Stdio::null())
+        .stdout(std::process::Stdio::piped())
+        .stderr(std::process::Stdio::piped())
+        .spawn()
+        .map_err(|e| format!("llvm-cov: {e}"))?;
+    let (stdout, stderr) = (child.stdout.take(), child.stderr.take());
+    let (read, said) = std::thread::scope(|s| {
+        // Drained beside the export, so that a child with much to say is never stuck.
+        let said = s.spawn(move || stderr.map_or_else(String::new, last_said));
+        let read = match stdout {
+            Some(o) => {
+                let mut o = std::io::BufReader::with_capacity(1 << 16, o);
+                let read = read_export(&mut o, root, keep);
+                // After an early error the rest is taken too, so that the child can end.
+                let _ = std::io::copy(&mut o, &mut std::io::sink());
+                read
+            }
+            None => Err("llvm-cov: no output pipe".into()),
+        };
+        (read, said.join().unwrap_or_default())
+    });
+    let status = child.wait().map_err(|e| format!("llvm-cov: {e}"))?;
+    if !status.success() {
+        return Err(format!(
+            "llvm-cov export failed ({status}){}",
+            log_tail(&said, 3)
+        ));
     }
-    covered_functions(&String::from_utf8_lossy(&out.stdout), root)
+    read
+}
+
+/// The end of what `from` says, at most a few KiB of it.
+fn last_said(mut from: impl std::io::Read) -> String {
+    const KEEP: usize = 4096;
+    let (mut kept, mut buf) = (Vec::new(), [0u8; KEEP]);
+    loop {
+        match from.read(&mut buf) {
+            Ok(0) => break,
+            Ok(n) => {
+                kept.extend_from_slice(&buf[..n]);
+                kept.drain(..kept.len().saturating_sub(KEEP));
+            }
+            Err(e) if e.kind() == std::io::ErrorKind::Interrupted => {}
+            Err(_) => break,
+        }
+    }
+    String::from_utf8_lossy(&kept).into_owned()
 }
 
 /// Full test names from `<test exe> --list` output (`mod::test_name: test`).
@@ -1436,6 +1619,8 @@ pub struct Job<'a> {
     /// An older map and the files changed since its commit: a test it measured whose functions
     /// and files are unchanged is carried over, not run again.
     pub prior: Option<&'a CoverageMap>,
+    /// `prior` is this run's own progress at `commit`: every entry of it stands.
+    pub resume: bool,
     pub changed: &'a BTreeSet<String>,
     /// This run's share: (shard 1-based, shards). The tests to run are dealt out by their order;
     /// shard 1 also carries the prior map's entries over.
@@ -1857,6 +2042,8 @@ pub struct Refresh<'a> {
     /// Every test the binaries list.
     pub listed: &'a BTreeSet<String>,
     pub prior: Option<&'a CoverageMap>,
+    /// [`Job::resume`].
+    pub resume: bool,
     /// The paths changed since the prior map's commit (see [`with_changed_execs`]).
     pub changed: &'a BTreeSet<String>,
     pub cur: &'a Current<'a>,
@@ -1876,6 +2063,16 @@ pub fn measure(
     one: &(dyn Fn(usize, &str) -> Result<Ran, String> + Sync),
 ) -> Result<CoverageMap, JobError> {
     let carried = match r.prior {
+        // An earlier round measured them at this commit: none is judged, or run, again.
+        Some(p) if r.resume => {
+            let done: BTreeSet<String> =
+                r.listed.iter().filter(|k| p.has_test(k)).cloned().collect();
+            for key in &done {
+                map.copy_test(p, key);
+            }
+            map.inputs.extend(p.inputs.clone());
+            done
+        }
         Some(p) if r.shard.0 <= 1 => carry(&mut map, p, r.listed, r.changed, r.cur),
         Some(p) => {
             let mut scratch = CoverageMap {
@@ -2279,7 +2476,7 @@ pub fn run_job(j: &Job) -> Result<CoverageMap, JobError> {
         for o in objects.iter().filter(|o| **o != exe.as_str()) {
             c.arg(format!("-object={o}"));
         }
-        let ran = run_export(&mut c, &root);
+        let ran = run_export(&mut c, &root, in_test_map);
         // The profiles are large: keep none past their test.
         let _ = std::fs::remove_dir_all(&dir);
         let (fns, files) = ran?;
@@ -2290,6 +2487,7 @@ pub fn run_job(j: &Job) -> Result<CoverageMap, JobError> {
         &Refresh {
             listed: &listed,
             prior: j.prior,
+            resume: j.resume,
             changed: &changed_x,
             cur: &cur,
             shard: j.shard,
@@ -2579,6 +2777,26 @@ fn test_limit_secs(local: bool, was: Option<u32>, set: Option<u64>) -> u64 {
     })
 }
 
+/// The [`Job::workers`] of a map job on a machine of `cores` cores. `shared` is a machine that
+/// does other work too (the coordinator, a node): a sixth of its cores, at least one and at most
+/// six, because each worker runs a whole integration test and then `llvm-cov export` (several
+/// threads, hundreds of MiB). One worker per core took a 36-core coordinator to 30 exports
+/// holding 21 GB and overloaded it for over half an hour (2026-12-29). A GitHub runner is the
+/// job's alone and keeps every core (0).
+fn map_workers(cores: usize, shared: bool) -> usize {
+    if shared {
+        (cores / 6).clamp(1, 6)
+    } else {
+        0
+    }
+}
+
+/// [`map_workers`] of this machine.
+fn workers_here(shared: bool) -> usize {
+    let cores = std::thread::available_parallelism().map_or(1, |n| n.get());
+    map_workers(cores, shared)
+}
+
 /// The environment variable that marks every process a measured test started (inherited by its
 /// descendants, also by those that moved to a session of their own). Its value is
 /// `<job pid>-<test number>`.
@@ -2729,8 +2947,10 @@ pub fn job_main() -> i32 {
         work_dir: &cwd.join("target/covmap-prof"),
         now_secs: now_secs(),
         go_on: &|| std::time::Instant::now() < deadline,
-        workers: 0,
+        // A node's job environment sets `MASON_NODE`; a GitHub runner's does not.
+        workers: workers_here(std::env::var_os("MASON_NODE").is_some()),
         prior: prior.as_ref(),
+        resume: false,
         changed: &changed,
         shard: (shard, shards),
         local: false,
@@ -3433,7 +3653,97 @@ enum Made {
     NotRun,
     Whole,
     Partial,
+    /// A round made here that stopped with tests still to reach: its progress is saved beside the
+    /// map in use.
+    Cut,
     Failed(String),
+}
+
+/// How a round made here ended; `stopped`: its `go_on` said to stop; `before`: the work left in
+/// the progress it resumed. A round that left no less than that ends the map as it stands, so
+/// rounds cannot go on for ever.
+fn made_of(m: &CoverageMap, stopped: bool, before: Option<usize>) -> Made {
+    let left = m.work_left();
+    if stopped && left > 0 && before.is_none_or(|b| left < b) {
+        Made::Cut
+    } else if m.partial() {
+        Made::Partial
+    } else {
+        Made::Whole
+    }
+}
+
+/// The progress of a map being made here in rounds: a map of the commit the first round started
+/// at, with what is not reached yet pending. Selection never reads it. The map in use stays as it
+/// was until the last round, because one hash per function serves all entries of a map: an entry
+/// kept from the old map beside newly measured ones would pass for fresh and be left out.
+fn round_file(dir: &Path) -> PathBuf {
+    dir.join("covmap.round.kv")
+}
+
+fn read_round(dir: &Path) -> Option<CoverageMap> {
+    std::fs::read_to_string(round_file(dir))
+        .ok()
+        .and_then(|t| CoverageMap::decode(&t))
+}
+
+/// Keep what a round made here returned: a cut one as progress, a finished one as the map.
+pub(crate) fn keep_round(dir: &Path, m: &CoverageMap, stopped: bool) {
+    let made = made_of(m, stopped, read_round(dir).map(|r| r.work_left()));
+    if matches!(made, Made::Cut) {
+        let tmp = dir.join("covmap.round.tmp");
+        if let Err(e) =
+            std::fs::write(&tmp, m.encode()).and_then(|()| std::fs::rename(&tmp, round_file(dir)))
+        {
+            note(dir, &Made::Failed(format!("cannot save the progress: {e}")));
+            return;
+        }
+        tracing::info!("coverage map: round over, {}", counts_note(m));
+    } else {
+        store(dir, m, &m.commit);
+    }
+    note(dir, &made);
+}
+
+/// Failed tries in a row after which saved progress is dropped, so that the next one starts from
+/// the base as it is then.
+const ROUND_GIVE_UP: u32 = 3;
+
+/// How long one round of a map made on this machine measures. A run lives inside the daemon and
+/// stores its map only when it returns, so one of hours lost everything to an update. A round
+/// keeps what it reached, and the next one carries that over and measures the rest.
+const LOCAL_ROUND: std::time::Duration = std::time::Duration::from_secs(30 * 60);
+
+/// The clock of one round. It starts at the first look, which comes after the build.
+struct Round {
+    limit: std::time::Duration,
+    began: OnceLock<std::time::Instant>,
+    stopped: std::sync::atomic::AtomicBool,
+}
+
+impl Round {
+    fn new(limit: std::time::Duration) -> Round {
+        Round {
+            limit,
+            began: OnceLock::new(),
+            stopped: Default::default(),
+        }
+    }
+
+    /// May another test start at `now`?
+    fn go_on(&self, now: std::time::Instant, stopping: bool) -> bool {
+        let began = *self.began.get_or_init(|| now);
+        let on = !stopping && now.saturating_duration_since(began) < self.limit;
+        if !on {
+            self.stopped
+                .store(true, std::sync::atomic::Ordering::SeqCst);
+        }
+        on
+    }
+
+    fn stopped(&self) -> bool {
+        self.stopped.load(std::sync::atomic::Ordering::SeqCst)
+    }
 }
 
 /// The kind of hold a GitHub map run keeps: not a debt, so the debt yield never stops it.
@@ -3467,7 +3777,18 @@ fn note(dir: &Path, made: &Made) {
         Made::Failed(e) if cancelled_by_mason(e) => st.out_since = 0,
         Made::NotRun => st.out_since = 0,
         Made::Whole | Made::Partial => st.ended(now_secs(), Ok(())),
+        Made::Cut => st.ended(now_secs(), Ok(())),
         Made::Failed(e) => st.ended(now_secs(), Err(e.clone())),
+    }
+    // A map made (here or away) or no tools to make one ends any rounds; a failed try leaves the
+    // progress for after the back-off.
+    let over = match made {
+        Made::Cut => false,
+        Made::Failed(_) => st.failures >= ROUND_GIVE_UP,
+        Made::NotRun | Made::Whole | Made::Partial => true,
+    };
+    if over {
+        let _ = std::fs::remove_file(round_file(dir));
     }
     save_state(dir, &st);
 }
@@ -3872,7 +4193,7 @@ pub fn pass_in(d: &std::sync::Arc<crate::daemon::Daemon>, dir: PathBuf) {
         let changed_src = sources_changed(&p.path, old.as_ref(), &tip);
         let refresh = dir.join("remote/refresh");
         let replacing = adopted.is_none() && refresh.exists();
-        let forced = replacing || request_file(&dir).exists();
+        let forced = forced_now(&dir, replacing);
         let changed_src = changed_src || adopted.is_some();
         // Staleness is looked at only once the age floor has passed: it costs git calls.
         let stale_over = old.as_ref().is_some_and(|m| {
@@ -4010,7 +4331,7 @@ pub fn pass_in(d: &std::sync::Arc<crate::daemon::Daemon>, dir: PathBuf) {
                 .is_none_or(|m| m.made_at != h.made_at || m.commit != h.commit)
         });
         ran |= granted;
-        again |= granted && finished && wants_another(&dir);
+        again |= granted && wants_another(&dir, finished);
     }
     // Over before the next one starts, or that would find this one still at work. A pass that ran
     // nothing may have turned away one that has something to run.
@@ -4032,10 +4353,19 @@ impl Drop for CloseLease<'_> {
     }
 }
 
-/// Did the last run finish, shrink the pending list and leave more than [`REFRESH_STALE`] on it?
-fn wants_another(dir: &Path) -> bool {
+/// Are rounds under way, or did the last run `publish` a map, shrink the pending list and leave
+/// more than [`REFRESH_STALE`] on it?
+fn wants_another(dir: &Path, published: bool) -> bool {
     let st = load_state(dir);
-    st.failures == 0 && st.stalls == 0 && st.pending_left > REFRESH_STALE
+    st.failures == 0
+        && (round_file(dir).exists()
+            || (published && st.stalls == 0 && st.pending_left > REFRESH_STALE))
+}
+
+/// Is a map wanted whether or not one is [`due`], and however busy the machine: a requested
+/// refresh, the owner's request, or the rest of the rounds under way?
+fn forced_now(dir: &Path, replacing: bool) -> bool {
+    replacing || request_file(dir).exists() || round_file(dir).exists()
 }
 
 // A dispatched run is pinned to its own commit. Only an unstarted run tracks the base.
@@ -4431,6 +4761,38 @@ fn write_map(dir: &Path, m: &CoverageMap) -> std::io::Result<()> {
     Ok(())
 }
 
+/// The job of one round on this machine, which does other work too.
+fn local_job<'a>(
+    wt: &'a Path,
+    tip: &'a str,
+    // The target directory and the profiles'.
+    dirs: &'a (PathBuf, PathBuf),
+    old: Option<&'a CoverageMap>,
+    resumed: Option<&'a CoverageMap>,
+    changed: &'a BTreeSet<String>,
+    go_on: &'a (dyn Fn() -> bool + Sync),
+) -> Job<'a> {
+    fn say(l: &str) {
+        tracing::info!("coverage map: {l}");
+    }
+    Job {
+        wt,
+        commit: tip,
+        target_dir: &dirs.0,
+        work_dir: &dirs.1,
+        // The map is as old as its first round.
+        now_secs: resumed.map_or_else(now_secs, |r| r.made_at),
+        go_on,
+        workers: workers_here(true),
+        prior: resumed.or(old),
+        resume: resumed.is_some(),
+        changed,
+        shard: (1, 1),
+        say: &say,
+        local: true,
+    }
+}
+
 fn make(
     d: &std::sync::Arc<crate::daemon::Daemon>,
     pid: mason_core::ProjectId,
@@ -4441,6 +4803,10 @@ fn make(
 ) {
     use mason_landing::git;
     let _ = std::fs::create_dir_all(dir);
+    // Rounds under way go on at their own commit, so that they end whatever lands meanwhile.
+    let resumed = read_round(dir);
+    let tip = resumed.as_ref().map_or(tip, |r| r.commit.as_str());
+    let prior = resumed.as_ref().or(old);
     let wt = dir.join("wt");
     let lock = d.repo_lock(pid);
     {
@@ -4455,29 +4821,26 @@ fn make(
             return;
         }
     }
-    let changed: BTreeSet<String> = old.map_or_else(BTreeSet::new, |o| {
+    let changed: BTreeSet<String> = prior.map_or_else(BTreeSet::new, |o| {
         git::run(repo, &["diff", "--name-only", &o.commit, tip])
             .map(|t| t.lines().map(String::from).collect())
             .unwrap_or_default()
     });
     let def = d.current_def(pid);
+    let round = Round::new(LOCAL_ROUND);
+    let dirs = (dir.join("target"), dir.join("prof"));
     let r = crate::jobs::setup_own_checkout(&def, &wt)
         .map_err(JobError::Failed)
         .and_then(|()| {
-            run_job(&Job {
-                wt: &wt,
-                commit: tip,
-                target_dir: &dir.join("target"),
-                work_dir: &dir.join("prof"),
-                now_secs: now_secs(),
-                go_on: &|| !d.is_shutting_down(),
-                workers: 0,
-                prior: old,
-                changed: &changed,
-                shard: (1, 1),
-                say: &|l| tracing::info!("coverage map: {l}"),
-                local: true,
-            })
+            run_job(&local_job(
+                &wt,
+                tip,
+                &dirs,
+                old,
+                resumed.as_ref(),
+                &changed,
+                &|| round.go_on(std::time::Instant::now(), d.is_shutting_down()),
+            ))
         });
     {
         let _g = lock.lock().unwrap_or_else(|e| e.into_inner());
@@ -4485,13 +4848,7 @@ fn make(
     }
     match r {
         Ok(m) => {
-            let made = if m.partial() {
-                Made::Partial
-            } else {
-                Made::Whole
-            };
-            store(dir, &m, tip);
-            note(dir, &made);
+            keep_round(dir, &m, round.stopped());
         }
         Err(JobError::NoLlvmTools) => {
             note(dir, &Made::NotRun);
@@ -5308,6 +5665,15 @@ mod tests {
         assert_eq!(carried, set(&["c/it/t::works"]));
     }
 
+    fn map_of(commit: &str) -> CoverageMap {
+        CoverageMap {
+            commit: commit.into(),
+            made_at: 5,
+            version: FORMAT,
+            ..Default::default()
+        }
+    }
+
     fn ran(f: &str, g: &str) -> Ran {
         Ran {
             fns: set(&[&format!("{f}::{g}")]),
@@ -5364,6 +5730,118 @@ mod tests {
         );
         assert_eq!(m.file_hashes["crates/c/src/a.rs"], residue_hash(A_RS));
         assert_eq!(CoverageMap::decode(&m.encode()), Some(m));
+    }
+
+    #[test]
+    fn a_round_cut_at_its_limit_is_kept_and_the_next_measures_only_the_rest() {
+        use std::sync::atomic::{AtomicU64, Ordering};
+        let listed = set(&["c/it/a::t1", "c/it/a::t2", "c/it/b::t1", "c/it/c::t1"]);
+        let f = files();
+        let read = |p: &str| f.get(p).cloned();
+        let cur = Current::new(&read);
+        let dir = tempfile::tempdir().unwrap();
+        // One round of 10 s on a clock that each measured test moves on by 5 s.
+        let round_of = |commit: &str, prior: Option<&CoverageMap>| {
+            let round = Round::new(std::time::Duration::from_secs(10));
+            let (t0, secs) = (std::time::Instant::now(), AtomicU64::new(0));
+            let ran_now = std::sync::Mutex::new(Vec::new());
+            let map = CoverageMap {
+                commit: commit.into(),
+                made_at: 5,
+                version: FORMAT,
+                ..Default::default()
+            };
+            let refresh = Refresh {
+                listed: &listed,
+                prior,
+                resume: prior.is_some(),
+                changed: &BTreeSet::new(),
+                cur: &cur,
+                shard: (1, 1),
+                workers: 1,
+                go_on: &|| {
+                    let at = std::time::Duration::from_secs(secs.load(Ordering::SeqCst));
+                    round.go_on(t0 + at, false)
+                },
+                say: &|_| {},
+            };
+            let m = measure(map, &refresh, &|_, t| {
+                ran_now.lock().unwrap().push(t.to_string());
+                secs.fetch_add(5, Ordering::SeqCst);
+                // The first ran a function the checkout has no hash for: it never "holds".
+                Ok(ran(
+                    "crates/c/src/a.rs",
+                    if t.ends_with("t1") { "nosuch" } else { "run" },
+                ))
+            })
+            .unwrap();
+            keep_round(dir.path(), &m, round.stopped());
+            (m, ran_now.into_inner().unwrap())
+        };
+        // The map in use, of which nothing still holds.
+        let mut old = map_of("old");
+        old.insert_test(
+            "c/it",
+            "b::t1",
+            &set(&["crates/c/src/a.rs::run"]),
+            &BTreeSet::new(),
+        );
+        store(dir.path(), &old, "old");
+        let (first, ran_first) = round_of("one", None);
+        assert_eq!(ran_first, ["c/it/a::t1", "c/it/a::t2"]);
+        assert_eq!(first.pending, set(&["c/it/b::t1", "c/it/c::t1"]));
+        // It stays in use, whole; the progress is beside it.
+        assert_eq!(read_disk(dir.path()), Some(old));
+        let saved = read_round(dir.path()).unwrap();
+        assert_eq!(saved, first);
+        // The rest is wanted at once, few as they are, and after a failed try too.
+        assert!(wants_another(dir.path(), false) && forced_now(dir.path(), false));
+        note(dir.path(), &Made::Failed("own".into()));
+        assert!(forced_now(dir.path(), false) && !wants_another(dir.path(), false));
+        let (second, ran_second) = round_of("one", Some(&saved));
+        assert_eq!(ran_second, ["c/it/b::t1", "c/it/c::t1"]);
+        assert!(!second.partial() && second.has_test("c/it/a::t1"));
+        assert_eq!(read_disk(dir.path()), Some(second));
+        assert!(!wants_another(dir.path(), true) && !forced_now(dir.path(), false));
+    }
+
+    #[test]
+    fn rounds_end_without_progress_and_saved_progress_is_dropped_after_failures() {
+        let dir = tempfile::tempdir().unwrap();
+        let mut m = map_of("one");
+        m.pending = set(&["c/it/a::t1", "c/it/a::t2"]);
+        keep_round(dir.path(), &m, true);
+        assert!(read_round(dir.path()).is_some() && read_disk(dir.path()).is_none());
+        for failed in 1..=ROUND_GIVE_UP {
+            assert!(read_round(dir.path()).is_some(), "{failed}");
+            note(dir.path(), &Made::Failed("own".into()));
+        }
+        assert!(read_round(dir.path()).is_none());
+        // A round that left no less than it found publishes what there is.
+        keep_round(dir.path(), &m, true);
+        keep_round(dir.path(), &m, true);
+        assert!(read_round(dir.path()).is_none());
+        assert_eq!(read_disk(dir.path()), Some(m));
+    }
+
+    #[test]
+    fn a_map_made_here_measures_as_few_at_once_as_a_shared_machine_does() {
+        let p = Path::new("/w");
+        let changed = BTreeSet::new();
+        let dirs = (p.to_path_buf(), p.to_path_buf());
+        let j = local_job(p, "tip", &dirs, None, None, &changed, &|| true);
+        assert!(j.local);
+        assert_eq!(j.workers, workers_here(true));
+        assert!((1..=6).contains(&j.workers), "{}", j.workers);
+    }
+
+    #[test]
+    fn a_shared_machine_measures_few_tests_at_once_and_a_runner_one_per_core() {
+        for (cores, want) in [(1, 1), (5, 1), (6, 1), (12, 2), (18, 3), (36, 6), (128, 6)] {
+            assert_eq!(map_workers(cores, true), want, "{cores} cores");
+            // 0 is one per core (`collect`).
+            assert_eq!(map_workers(cores, false), 0, "{cores} cores");
+        }
     }
 
     #[test]
@@ -5783,6 +6261,11 @@ mod tests {
             "{}",
             r#"{"data":[{}]}"#,
             "no export",
+            "[]",
+            r#"{"data":{}}"#,
+            r#"{"data":[{"functions":{}}]}"#,
+            r#"{"data":[{"functions":[]},{}]}"#,
+            &format!("{EXPORT} x"),
         ] {
             assert!(covered_functions(bad, Path::new("/w")).is_err(), "{bad}");
         }
@@ -5797,7 +6280,7 @@ mod tests {
         let run = |script: &str| {
             let mut c = Command::new("sh");
             c.args(["-c", script, "sh"]).arg(&file);
-            run_export(&mut c, Path::new("/w"))
+            run_export(&mut c, Path::new("/w"), in_test_map)
         };
         assert_eq!(
             run(r#"cat "$1""#).unwrap().0,
@@ -5806,6 +6289,15 @@ mod tests {
         // A whole export and a bad exit, a cut one and a good exit.
         assert!(run(r#"cat "$1"; exit 1"#).is_err());
         assert!(run(r#"head -c 100 "$1""#).is_err());
+        assert!(run(r#"cat "$1"; echo x"#).is_err());
+        // Refused at its first byte with much more to print than a pipe holds: it still ran to
+        // its end.
+        assert!(run(r#"echo x; head -c 1000000 /dev/zero && : > "$1.done""#).is_err());
+        assert!(d.path().join("export.json.done").exists());
+        // Much on stderr does not stop it, and the end of it is said.
+        let e =
+            run(r#"head -c 1000000 /dev/zero >&2; echo >&2; echo why >&2; exit 1"#).unwrap_err();
+        assert!(e.ends_with("why") && e.len() < 8192, "{e}");
     }
 
     #[test]
