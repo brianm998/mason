@@ -112,6 +112,30 @@ final class HomePageTests: XCTestCase {
         XCTAssertNotNil(page.frames["home:open-landing"])
     }
 
+    func testLandingPreviewDrawsThreeBatchCardsAtMacAndPhoneWidth() throws {
+        let m = model(questions: 0)
+        m.landing?.cards[0].batches = (2...5).map { id in
+            .with { $0.id = id; $0.running = true; $0.cardText = "Running tests"; $0.cardProgress = 0.4; $0.tasks = [21] }
+        }
+        for (width, compact) in [(CGFloat(800), false), (CGFloat(375), true)] {
+            let view = HomeLandingPreview(model: m, compact: compact)
+                .environment(\.theme, Theme(dark: false, scale: 1)).frame(width: width)
+            let size = NSHostingController(rootView: view).sizeThatFits(in: CGSize(width: width, height: 100_000))
+            XCTAssertLessThanOrEqual(size.width, width + 0.5)
+            // Three cards of two text lines and a bar are taller than this.
+            XCTAssertGreaterThan(size.height, 150)
+            let image = try XCTUnwrap(ImageRenderer(content: view).cgImage)
+            XCTAssertGreaterThan(image.height, 150)
+            let page = render(m, compact: compact)
+            // An offscreen AppKit host can omit SwiftUI's accessibility tree.
+            guard page.frames.keys.contains("landing-batch:2") else { continue }
+            XCTAssertNotNil(page.frames["landing-batch:4"])
+            XCTAssertNil(page.frames["landing-batch:5"])
+            XCTAssertNotNil(page.frames["home:landing-more-batches:web"])
+            XCTAssertNotNil(page.frames["home:landing-queued:web"])
+        }
+    }
+
     func testHomeStagesRenderTaskCards() {
         let page = render(model(questions: 0, developingRows: 2), compact: false)
         guard page.frames.keys.contains(where: { $0.hasPrefix("section-title:") }) else { return }
