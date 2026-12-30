@@ -517,5 +517,12 @@ fn the_client_unit_suites_are_selected_by_their_paths() {
     assert!(android.contains("testDebugUnitTest") && android.contains("parser = \"junit\""));
     let ios = text.split("[suite.ios-unit]").nth(1).unwrap();
     let ios = ios.split("\n[").next().unwrap();
-    assert!(ios.contains("make ios-test") && ios.contains("parser = \"xctest\""));
+    assert!(ios.contains("bash scripts/ios-unit.sh") && ios.contains("parser = \"xctest\""));
+    assert!(ios.contains("remote = false") && !ios.contains("runs_on"));
+    let script = std::fs::read_to_string(concat!(
+        env!("CARGO_MANIFEST_DIR"),
+        "/../../scripts/ios-unit.sh"
+    ))
+    .unwrap();
+    assert!(script.contains("ios-test"));
 }
