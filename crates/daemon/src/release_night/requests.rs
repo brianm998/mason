@@ -85,8 +85,8 @@ fn idle(d: &Arc<Daemon>, pid: ProjectId, project: &ProjectCfg) -> Option<String>
     let name = &project.id;
     if trains.is_empty() {
         return Some(format!(
-            "{name} has no enabled release schedule with `at` or `after_run`, so the night does \
-             not build it."
+            "{name} has no enabled release schedule with `at`, `after_run` or \
+             `when_drained`, so the night does not build it."
         ));
     }
     let w = d.world().ok()?;

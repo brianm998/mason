@@ -17,7 +17,6 @@ mod free;
 mod needs;
 pub(crate) mod others;
 pub mod record;
-mod request;
 pub mod requests;
 mod soon;
 
@@ -25,7 +24,10 @@ use crate::config::{ProjectCfg, ReleaseWindowMode as Mode};
 use crate::daemon::Daemon;
 use crate::release_schedule::{all_specs, facts};
 use crate::releases::commands::{self, StartReq};
-use mason_core::release_auto::{armed, gap_passed, held, newer_passed, AFTER_RUN, NIGHTLY_PINNED};
+use crate::schedule::Spec;
+use mason_core::release_auto::{
+    armed, gap_passed, held, newer_passed, Settings, AFTER_RUN, NIGHTLY_PINNED,
+};
 use mason_core::release_night::{self as rules, Action, Candidate, Request, Room, Running, Window};
 use mason_core::*;
 use mason_engine::World;
@@ -106,6 +108,39 @@ fn tickets_since(
     Ok(mason_releases::accounting::landed(t, &commits).tasks.len() as u64)
 }
 
+/// The trains of a project the night looks at, each with the schedule that speaks for it.
+fn scheduled(
+    d: &Arc<Daemon>,
+    pid: ProjectId,
+    project: &ProjectCfg,
+) -> Vec<(Spec, Settings, String)> {
+    // A fixed-time schedule for the same train must never bypass its named run.
+    let mut specs = all_specs(project);
+    // Nor a drained one bypass either: the stable sort below keeps the timed ones first.
+    specs.sort_by_key(|spec| {
+        let release = spec.release.as_ref();
+        !release.is_some_and(|r| others::is_timed(&r.settings))
+    });
+    specs.sort_by_key(|spec| {
+        spec.release
+            .as_ref()
+            .is_none_or(|r| r.settings.after_run.is_none())
+    });
+    let mut seen = std::collections::BTreeSet::new();
+    specs
+        .into_iter()
+        .filter_map(|spec| {
+            let rel = spec.release.as_ref()?;
+            let s = rel.settings.clone();
+            if !s.enabled || !(others::is_timed(&s) || s.when_drained) {
+                return None;
+            }
+            let train = commands::train_name(d, pid, rel.train.as_deref()).ok()?;
+            seen.insert(train.clone()).then_some((spec, s, train))
+        })
+        .collect()
+}
+
 fn builds_of<'a>(
     w: &'a World,
     pid: ProjectId,
@@ -132,36 +167,15 @@ fn gather(
     tz_min: i32,
     end_ms: u64,
     done: &dyn Fn(&str) -> bool,
+    asked: &dyn Fn(&str) -> Request,
 ) -> Gathered {
     let mut out = Gathered::default();
     for (pid, project) in d.projects() {
         let mut next = None;
-        // A fixed-time schedule for the same train must never bypass its named run.
-        let mut specs = all_specs(project);
-        // Nor a drained one bypass either: the stable sort below keeps the timed ones first.
-        specs.sort_by_key(|spec| {
-            let release = spec.release.as_ref();
-            !release.is_some_and(|r| others::is_timed(&r.settings))
-        });
-        specs.sort_by_key(|spec| {
-            spec.release
-                .as_ref()
-                .is_none_or(|r| r.settings.after_run.is_none())
-        });
-        let mut seen = std::collections::BTreeSet::new();
-        for spec in specs {
-            let Some(rel) = spec.release.as_ref() else {
-                continue;
-            };
-            let s = &rel.settings;
-            if !s.enabled || !(others::is_timed(s) || s.when_drained) {
-                continue;
-            }
-            let Ok(train) = commands::train_name(d, pid, rel.train.as_deref()) else {
-                continue;
-            };
+        for (spec, s, train) in scheduled(d, pid, project) {
+            let s = &s;
             let k = key(&project.id, &train);
-            if done(&k) || !seen.insert(train.clone()) {
+            if done(&k) {
                 continue;
             }
             let name = crate::schedule::row_name(&project.id, &spec.name);
@@ -195,7 +209,7 @@ fn gather(
                 .as_ref()
                 .and_then(|_| newer_passed(&f))
                 .map(String::from);
-            let request = request::of(d, &project.id, &train);
+            let request = asked(&project.id);
             let failed = failures::judge(w, pid, &train, request);
             if let Some(why) = &failed.skip {
                 out.skips.insert(k.clone(), format!("skipped: {why}"));
@@ -428,13 +442,18 @@ fn act(d: &Arc<Daemon>, w: &World, r: &mut Record, window: Window, now: u64, tz_
         Mode::Watch => t.would_at.is_some() || t.started_at.is_some(),
         _ => t.started_at.is_some(),
     };
-    let mut g = gather(d, w, now, tz_min, at.end_ms, &|k| {
-        night.trains.get(k).is_some_and(had_turn)
-    });
+    let mut g = gather(
+        d,
+        w,
+        now,
+        tz_min,
+        at.end_ms,
+        &|k| night.trains.get(k).is_some_and(had_turn),
+        &|project| requests::of(night, project),
+    );
     for c in &mut g.candidates {
         let kept = night.trains.get(&key(&c.project, &c.train));
         c.not_before_ms = kept.and_then(|t| t.not_before_ms);
-        c.request = requests::of(night, &c.project);
     }
     let plan = rules::plan(&rules::Input {
         now,
