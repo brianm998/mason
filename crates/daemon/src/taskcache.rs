@@ -481,12 +481,22 @@ pub fn prepare_dir(
 /// The prefix of a directory renamed aside; the sweep finds leftovers by it.
 pub(crate) const ASIDE: &str = ".removing-";
 
+/// `c` with none of this process's own streams. A removal can outlive the process that began it,
+/// and whoever reads that process's output through a pipe would then wait for the removal too.
+fn silent(mut c: std::process::Command) -> std::process::Command {
+    use std::process::Stdio;
+    c.stdin(Stdio::null())
+        .stdout(Stdio::null())
+        .stderr(Stdio::null());
+    c
+}
+
 /// Remove `path` one at a time, at background I/O priority (`taskpolicy -b`), on a thread of its
 /// own. A million unlinks at normal priority starve the builds that share the disk.
 pub fn remove_aside_in_background(path: PathBuf) {
     let name = format!("aside-{}", path.display());
     in_background(name, move || {
-        let ok = std::process::Command::new("/usr/sbin/taskpolicy")
+        let ok = silent(std::process::Command::new("/usr/sbin/taskpolicy"))
             .args(["-b", "/bin/rm", "-rf"])
             .arg(&path)
             .status()
@@ -1456,6 +1466,19 @@ mod tests {
 
     /// A directory over the limit is renamed aside without being listed, the build sees no
     /// `deps`, and the background removal is asked for once, with the renamed path.
+    #[test]
+    fn a_removal_holds_none_of_the_callers_streams() {
+        // `output` pipes only the streams a command has not set itself.
+        let sh = |c: std::process::Command| {
+            let mut c = c;
+            let o = c.args(["-c", "echo out; echo err >&2"]).output().unwrap();
+            (o.stdout.is_empty(), o.stderr.is_empty())
+        };
+        let new = || std::process::Command::new("/bin/sh");
+        assert_eq!(sh(new()), (false, false));
+        assert_eq!(sh(silent(new())), (true, true));
+    }
+
     #[test]
     fn a_directory_over_the_limit_is_renamed_aside_and_removed_once() {
         let t = tempfile::tempdir().unwrap();
