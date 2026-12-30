@@ -177,6 +177,7 @@ pub const ROUTES: &[(&str, &str, Rule)] = &[
     ("GET", "/releases/last", Read),
     ("GET", "/releases/last-attempt", Read),
     ("POST", "/releases/start", OwnerOnly),
+    ("POST", "/releases/night/request", OwnerOnly),
     ("POST", "/releases/setup/start", OwnerOnly),
     ("POST", "/releases/setup/open", OwnerOnly),
     ("GET", "/releases/plans", Read),
