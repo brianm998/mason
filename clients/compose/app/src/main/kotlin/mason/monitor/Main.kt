@@ -38,6 +38,7 @@ fun main(args: Array<String>) = application {
             r.configure = { m ->
                 m.copier = { text -> mason.monitor.ui.copyToClipboard(text) }
                 m.launcher = { argv -> openTerminal(argv) }
+                m.cliRunner = { argv -> runCli(argv) }
                 m.background = pool
                 m.ui = java.util.concurrent.Executor { run -> javax.swing.SwingUtilities.invokeLater(run) }
                 m.onOpenUrl = { u -> runCatching { java.awt.Desktop.getDesktop().browse(java.net.URI(u)) } }
@@ -219,6 +220,33 @@ fun installMonitor(model: MonitorModel, path: String) {
         }
     }
 }
+
+/**
+ * Run `argv` to its end; blocking. The CLI starts `claude`, so the usual install directories are
+ * added to the PATH an app started from the desktop may lack. A run that hangs is ended after a
+ * minute, so the button still says what happened.
+ */
+internal fun runCli(argv: List<String>): CliResult = runCatching {
+    val out = java.io.File.createTempFile("mason-cli-", ".out")
+    val err = java.io.File.createTempFile("mason-cli-", ".err")
+    try {
+        val builder = ProcessBuilder(argv).redirectOutput(out).redirectError(err)
+        val home = System.getProperty("user.home")
+        val extra = listOf("$home/.local/bin", "$home/.claude/local", "/opt/homebrew/bin", "/usr/local/bin")
+        builder.environment().merge("PATH", extra.joinToString(java.io.File.pathSeparator)) { a, b -> a + java.io.File.pathSeparator + b }
+        val p = builder.start()
+        p.outputStream.close()
+        if (!p.waitFor(60, java.util.concurrent.TimeUnit.SECONDS)) {
+            p.destroyForcibly()
+            CliResult(-1, stderr = "mason did not answer within a minute")
+        } else {
+            CliResult(p.exitValue(), out.readText(), err.readText())
+        }
+    } finally {
+        out.delete()
+        err.delete()
+    }
+}.getOrElse { CliResult(-1, stderr = it.message ?: "mason did not start") }
 
 /**
  * A terminal running `argv`, from a temporary script: macOS `open -a Terminal`, else `$TERMINAL`

@@ -120,6 +120,7 @@ fun DiagnosisPage(model: MonitorModel, id: String) {
                 }
             }
             OutlinedButton(onClick = { model.talkToDiagnosis(id) }, enabled = model.canAct, modifier = Modifier.testTag("diagnosis:talk")) { Text("Talk to it") }
+            HandoffNoticeLine(model) { it.origin == SessionOrigin.Diagnosis(id) }
             model.diagnosisChatError?.let { Text(it, style = theme.small(color = theme.attention), modifier = Modifier.testTag("diagnosis:chat-error")) }
         }
     }

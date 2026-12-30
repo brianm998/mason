@@ -31,6 +31,9 @@ import androidx.compose.ui.layout.ContentScale
 import mason.monitor.NewProjectWords
 import mason.monitor.ProjectCardContent
 import mason.monitor.ReviewPopup
+import mason.monitor.SessionOrigin
+import mason.monitor.copyBrief
+import mason.monitor.openSession
 import mason.monitor.canStartNewProject
 import mason.monitor.openNewProjectWindow
 import mason.monitor.busiestState
@@ -307,7 +310,7 @@ private fun ProjectFilter(model: MonitorModel) {
 private fun updateRow(
     model: MonitorModel, text: String, button: String?, id: String, theme: Theme, icon: String? = null,
     detail: String = "", daemonUpdate: Boolean = false, buttonEnabled: Boolean = true, spoken: Boolean = false,
-    advice: Pair<String, String> = "" to "", action: () -> Unit,
+    advice: Pair<String, String> = "" to "", note: String = "", copyBrief: Boolean = false, action: () -> Unit,
 ) {
     val one = NoticeText.oneLine(text, detail)
     Row(
@@ -322,6 +325,8 @@ private fun updateRow(
         if (id == "daemon-update") AdviceBadge(model, theme, advice.first, advice.second)
         if (button != null) Button(onClick = action, enabled = buttonEnabled, modifier = Modifier.testTag(id)) { Text(button) }
         DetailsButton(model, one, id, button, daemonUpdate, action)
+        if (note.isNotEmpty()) Text(note, style = theme.small(color = theme.muted), modifier = Modifier.padding(horizontal = 4.dp).testTag("handoff-notice"))
+        if (copyBrief) TextButton(onClick = { model.copyBrief() }, modifier = Modifier.testTag("handoff-copy-brief")) { Text("Copy brief") }
     }
 }
 
@@ -475,8 +480,10 @@ private fun bannerRows(model: MonitorModel, theme: Theme): List<Pair<String, Ban
         } else if (b.kind == "health") {
             // The pipeline's health session needs the owner: the button opens its dialog.
             row(key) {
-                updateRow(model, b.text, "Open session", "health-session:${b.session}", theme, icon, detail = b.detail) {
-                    model.openOwnerSession(b.session)
+                val said = model.handoffNotice?.takeIf { it.session == b.session && it.origin == SessionOrigin.Banner }
+                updateRow(model, b.text, "Open session", "health-session:${b.session}", theme, icon, detail = b.detail,
+                    note = said?.text.orEmpty(), copyBrief = said?.briefFile != null) {
+                    model.openSession(b.session, SessionOrigin.Banner, kind = "health")
                 }
             }
         } else if (b.kind == mason.monitor.PairRequest.KIND) {
@@ -763,7 +770,7 @@ internal fun ReviewTab(model: MonitorModel, onClose: () -> Unit, onQuick: () -> 
                 if (p.openSession != null) {
                     Row(verticalAlignment = Alignment.CenterVertically) {
                         Text("A review chat is already open.", style = theme.body())
-                        TextButton(onClick = { model.openReviewChat(); onClose() }, modifier = Modifier.testTag("review:open")) { Text("Open it") }
+                        TextButton(onClick = { model.openReviewChat(); if (model.ownerSessionDialog != null) onClose() }, modifier = Modifier.testTag("review:open")) { Text("Open it") }
                     }
                 }
                 OutlinedTextField(
@@ -783,12 +790,13 @@ internal fun ReviewTab(model: MonitorModel, onClose: () -> Unit, onQuick: () -> 
                     }
                 }
                 p.error?.let { Text(it, style = theme.small(color = theme.attention), modifier = Modifier.testTag("review:error")) }
+                HandoffNoticeLine(model) { it.origin == SessionOrigin.Review }
             }
         },
         confirmButton = {
             TextButton(enabled = p.canStart, onClick = { model.startReview() }, modifier = Modifier.testTag("review:start")) { Text("Start") }
         },
-        dismissButton = { TextButton(onClick = { model.cancelReview(); onClose() }, modifier = Modifier.testTag("review:cancel")) { Text("Cancel") } },
+        dismissButton = { TextButton(onClick = { model.cancelReview(); onClose() }, modifier = Modifier.testTag("review:cancel")) { Text(if (p.handedOff) "Close" else "Cancel") } },
     )
 }
 
