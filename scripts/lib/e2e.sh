@@ -26,6 +26,7 @@ E2E_PIDS=""
 # for it (stage s4528): HOME, TMPDIR and PATH would otherwise name removed folders.
 _e2e_env_dir=
 _e2e_inputs=$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)/test-env.txt
+_e2e_swift_lock=$(cd "$(dirname "${BASH_SOURCE[0]}")/../.." && pwd)/target/.e2e-swift.lock
 e2e_env() {
   local dir=$1/.env name reason tool src keep extra=
   shift
@@ -44,6 +45,14 @@ e2e_env() {
     [ -d "$_e2e_env_dir" ] || _e2e_env_leave
     command cargo "$@"
   }
+  # Two SwiftPM builds in one build directory do not wait for each other as cargo's do: one ends
+  # with "database is locked" or "fatalError". Scripts run side by side, so they take turns here.
+  if [ -x /usr/bin/lockf ] && type -P swift >/dev/null; then
+    swift() {
+      mkdir -p "${_e2e_swift_lock%/*}"
+      /usr/bin/lockf -k "$_e2e_swift_lock" swift "$@"
+    }
+  fi
   export CARGO_HOME=${CARGO_HOME:-$HOME/.cargo} RUSTUP_HOME=${RUSTUP_HOME:-$HOME/.rustup}
   export GRADLE_USER_HOME=${GRADLE_USER_HOME:-$HOME/.gradle}
   for name in "$@"; do

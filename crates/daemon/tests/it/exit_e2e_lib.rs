@@ -315,6 +315,39 @@ test "$(cat calls)" = "$want"
     assert!(out.status.success(), "{out:?}");
 }
 
+/// Scripts run side by side in one checkout, and two SwiftPM builds there break each other.
+#[cfg(target_os = "macos")]
+#[test]
+fn e2e_env_runs_one_swift_command_at_a_time() {
+    let host = tempfile::tempdir().unwrap();
+    let swift = host.path().join("swift");
+    // While it runs, nobody else can take the lock; its arguments and exit code pass through.
+    std::fs::write(
+        &swift,
+        "#!/bin/sh\nif /usr/bin/lockf -s -t 0 -k \"$LOCK\" true; then echo unlocked; else echo locked; fi\necho \"$*\"\nexit 3\n",
+    )
+    .unwrap();
+    mason_platform::fs::set_executable(&swift, true).unwrap();
+    let out = bash(
+        host.path(),
+        Some(host.path()),
+        r#"
+set -eu
+_e2e_swift_lock=$PWD/target/lock
+root=$(mktemp -d /tmp/mason-envtest.XXXXXX)
+trap 'rm -rf "$root"' EXIT
+e2e_env "$root"
+rc=0
+out=$(LOCK=$_e2e_swift_lock swift test --filter 'A|B') || rc=$?
+test "$rc" = 3
+test "$out" = "locked
+test --filter A|B"
+/usr/bin/lockf -s -t 0 -k "$_e2e_swift_lock" true
+"#,
+    );
+    assert!(out.status.success(), "{out:?}");
+}
+
 #[test]
 fn e2e_env_keeps_cargo_after_the_root_is_removed() {
     let host = tempfile::tempdir().unwrap();

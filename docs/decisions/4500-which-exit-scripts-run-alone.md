@@ -10,7 +10,11 @@ with one `target/`. A script carries `# mason: alone` when it:
 - changes files of the checkout, or moves `clients/swift/.build`;
 - looks at processes or files of the whole machine that another script can also make.
 
-Not marked: cargo and SwiftPM calls, which wait on their build directory's lock; daemons on port 0
-with their own data and config directories; builds with a `--target-dir` of their own.
+Not marked: cargo calls, which wait on their build directory's lock; daemons on port 0 with their
+own data and config directories; builds with a `--target-dir` of their own.
+
+SwiftPM does not wait: two builds in one `.build` end with "database is locked" or "fatalError"
+(stage s4528). Scripts that call `e2e_env` take turns at `swift` through its lock and need no mark.
+Any other script that runs `swift` in `clients/swift` does.
 
 A new script of one of the marked kinds needs the line. Nothing checks that.

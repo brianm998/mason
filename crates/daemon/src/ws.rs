@@ -1585,18 +1585,29 @@ fn global_commands() -> &'static Arc<tokio::sync::Semaphore> {
     S.get_or_init(|| Arc::new(tokio::sync::Semaphore::new(GLOBAL_COMMANDS_IN_FLIGHT)))
 }
 
-/// The task a command is about, if it names one: commands on the same task keep their
-/// send order; all others may overlap.
-fn order_key(c: &Command) -> Option<u64> {
+/// What a command is about, for the order it runs in: a task (or proposal), or an owner session.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+enum OrderKey {
+    Task(u64),
+    Session(u64),
+}
+
+/// The task or owner session a command is about, if it names one: commands on the same one keep
+/// their send order; all others may overlap. A chat's Stop must not overtake the message whose turn
+/// it stops: it would find no turn, and the turn would run on.
+fn order_key(c: &Command) -> Option<OrderKey> {
     let call = call_for(c).ok()?;
     if let Some((t, _)) = call.needs {
-        return Some(t);
+        return Some(OrderKey::Task(t));
     }
     let mut parts = call.path.trim_start_matches('/').split('/');
-    match (parts.next(), parts.next()) {
-        (Some("tasks" | "proposals"), Some(id)) => id.split('?').next()?.parse().ok(),
-        _ => None,
-    }
+    let (what, id) = (parts.next()?, parts.next()?);
+    let key = match what {
+        "tasks" | "proposals" => OrderKey::Task,
+        "sessions" => OrderKey::Session,
+        _ => return None,
+    };
+    id.split('?').next()?.parse().ok().map(key)
 }
 
 /// Run a connection's commands: at most `cap` at a time, in send order among those with
@@ -1613,9 +1624,9 @@ async fn dispatch_commands<F, Fut>(
 {
     use std::collections::{HashSet, VecDeque};
     let (done_tx, mut done_rx) =
-        tokio::sync::mpsc::unbounded_channel::<(Option<u64>, CommandResult)>();
-    let mut waiting: VecDeque<(Option<u64>, Command)> = VecDeque::new();
-    let mut active: HashSet<u64> = HashSet::new();
+        tokio::sync::mpsc::unbounded_channel::<(Option<OrderKey>, CommandResult)>();
+    let mut waiting: VecDeque<(Option<OrderKey>, Command)> = VecDeque::new();
+    let mut active: HashSet<OrderKey> = HashSet::new();
     let mut running = 0usize;
     let mut open = true;
     loop {
@@ -2090,6 +2101,31 @@ mod tests {
     }
 
     #[tokio::test(start_paused = true)]
+    async fn a_stop_waits_for_the_message_sent_before_it() {
+        let chat = |id: &str, what: &str| {
+            cmd(
+                id,
+                Cmd::Raw(mason_protocol::Raw {
+                    method: "POST".into(),
+                    path: format!("/sessions/7/{what}"),
+                    json: "{}".into(),
+                }),
+            )
+        };
+        let fake = Fake::new(&["message"]);
+        let (tx, mut rx) = start(&fake, 4);
+        tx.send(chat("message", "messages")).unwrap();
+        tx.send(chat("stop", "stop")).unwrap();
+        // Task 7 is not session 7: it overtakes them.
+        tx.send(approve("task", 7)).unwrap();
+        assert_eq!(rx.recv().await.unwrap().id, "task");
+        assert_eq!(*fake.started.lock().unwrap(), vec!["message", "task"]);
+        fake.latch.notify_one();
+        assert_eq!(rx.recv().await.unwrap().id, "message");
+        assert_eq!(rx.recv().await.unwrap().id, "stop");
+    }
+
+    #[tokio::test(start_paused = true)]
     async fn commands_for_one_task_complete_in_send_order() {
         let fake = Fake::new(&["a"]);
         let (tx, mut rx) = start(&fake, 4);
@@ -2121,7 +2157,7 @@ mod tests {
 
     #[test]
     fn order_keys_name_the_task() {
-        assert_eq!(order_key(&approve("x", 5)), Some(5));
+        assert_eq!(order_key(&approve("x", 5)), Some(OrderKey::Task(5)));
         assert_eq!(order_key(&ssh("x")), None);
         let raw = |p: &str| {
             cmd(
@@ -2133,8 +2169,17 @@ mod tests {
                 }),
             )
         };
-        assert_eq!(order_key(&raw("/tasks/9/session")), Some(9));
-        assert_eq!(order_key(&raw("/proposals/4/publish")), Some(4));
+        assert_eq!(order_key(&raw("/tasks/9/session")), Some(OrderKey::Task(9)));
+        assert_eq!(
+            order_key(&raw("/proposals/4/publish")),
+            Some(OrderKey::Task(4))
+        );
+        // A chat's message and the Stop after it; not the same thing as task 7.
+        for p in ["/sessions/7/messages", "/sessions/7/stop", "/sessions/7"] {
+            assert_eq!(order_key(&raw(p)), Some(OrderKey::Session(7)), "{p}");
+        }
+        assert_eq!(order_key(&raw("/sessions?state=all")), None);
+        assert_eq!(order_key(&raw("/sessions/choices")), None);
     }
 
     #[tokio::test(start_paused = true)]
