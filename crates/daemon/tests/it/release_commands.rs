@@ -93,7 +93,13 @@ fn rig() -> T {
     T { w, fake, stub }
 }
 
-fn call(d: &Arc<Daemon>, method: &str, who: &str, path: &str, body: Value) -> (u16, Value) {
+pub(crate) fn call(
+    d: &Arc<Daemon>,
+    method: &str,
+    who: &str,
+    path: &str,
+    body: Value,
+) -> (u16, Value) {
     let d = d.clone();
     let (method, who, path) = (method.to_string(), who.to_string(), path.to_string());
     tokio::runtime::Builder::new_current_thread()

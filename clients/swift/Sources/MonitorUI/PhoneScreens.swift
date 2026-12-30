@@ -32,6 +32,7 @@ struct PhoneDetailScreen: View {
             case .landingBatch(let id): LandingBatchPage(model: model, id: id, compact: true)
             case .landingHistory(let p): LandingHistoryPage(model: model, project: p, compact: true)
             case .landingDebts(let p): LandingDebtsPage(model: model, project: p, compact: true)
+            case .landingQueue(let p): LandingQueuePage(model: model, project: p, compact: true)
             case .usage: ProvidersPage(model: model, compact: true)
             case .health: HealthPage(model: model, compact: true)
             case .graph: TaskGraphPage(model: model, compact: true)

@@ -167,6 +167,9 @@ pub struct Suite {
     /// A skip of the task's step or of all its testing leaves this suite running; only a skip
     /// that names the suite skips it.
     pub keep_on_skip: bool,
+    /// How many exit scripts a landing run of this suite runs side by side (`jobs`, default 1):
+    /// the runner gets it as `MASON_EXIT_JOBS`.
+    pub jobs: u32,
     /// The suite only builds or lints and runs no test (`compile_only`): a `tests:all` debt (the
     /// fast track, a testing pause, Express) does not skip it, so what lands still compiles.
     pub compile_only: bool,
@@ -356,6 +359,7 @@ impl Suite {
             isolate: vec![],
             narrow_packages: false,
             keep_on_skip: false,
+            jobs: 1,
             compile_only: false,
             selects_by_change: false,
             whole_later: None,

@@ -72,7 +72,7 @@ pub use self::ledger_group::*;
 pub use self::narrow::*;
 pub(crate) use self::once::run_once;
 pub use self::prebuild::Prebuilt;
-pub(crate) use self::prebuild::{build_first, forget_other_builds, note_built};
+pub(crate) use self::prebuild::{build_first, built_tree, forget_other_builds, note_built};
 use self::prebuild::{built_here, compile_slot, Unbuilt};
 pub use self::run::*;
 
@@ -1595,6 +1595,10 @@ fn run_suite_credited(
             _ => Default::default(),
         };
         record_test_times(who, &suite.name, &ran.host, &j.results);
+        // How long each exit script took in a landing or post-land run, for the next fit.
+        if who.task.is_none() && is_exit_runner(suite) {
+            crate::exitcov::record_exit_times(&d.cfg.landing_dir(), &who.project, &j.output);
+        }
         // A run of a develop commit's own tree counts for the rolling full test (#3750).
         if who.task.is_none() && !who.candidate {
             crate::rolling::record_run(

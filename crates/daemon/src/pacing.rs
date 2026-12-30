@@ -370,6 +370,12 @@ impl Daemon {
         }
     }
 
+    /// What pacing says of the account: its usage pace, else its parked context.
+    pub fn pacing_words(&self, w: &World, account: &str, now: u64) -> Option<String> {
+        self.pace_words(account, now)
+            .or_else(|| self.context_words(w, account))
+    }
+
     /// Why a queued task is held by pacing, if it is. An urgent task is exempt from the usage
     /// pace unless its project sets `pace_urgent`.
     pub fn pacing_hold(&self, w: &World, t: &Task, now: u64) -> Option<String> {
@@ -399,10 +405,7 @@ impl Daemon {
         for (label, p) in self.paces(account, now) {
             out += &format!("; {}", p.text(&label, now));
         }
-        if let Some(why) = self
-            .pace_words(account, now)
-            .or_else(|| self.context_words(w, account))
-        {
+        if let Some(why) = self.pacing_words(w, account, now) {
             let head = if self.pace_lifted(account) {
                 "admission open"
             } else {

@@ -377,9 +377,6 @@ pub(crate) fn red_base_problems(
     out
 }
 
-/// The kind of the owner session that sets up a project's CI.
-const CI_SETUP_KIND: &str = "ci-setup";
-
 /// What the card needs from a project's repository.
 #[derive(Clone, Copy, Default)]
 struct RepoFacts {
@@ -455,7 +452,7 @@ fn ci_card(d: &Daemon, p: &crate::config::ProjectCfg) -> CiStatus {
             .open_owner_sessions()
             .unwrap_or_default()
             .iter()
-            .any(|s| s.kind == CI_SETUP_KIND && s.project == Some(pid.0))
+            .any(|s| s.kind == crate::ci_setup::KIND && s.project == Some(pid.0))
     });
     let setup = if setting_up {
         CiSetup::SettingUp

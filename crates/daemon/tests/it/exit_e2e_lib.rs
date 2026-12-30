@@ -198,6 +198,30 @@ fn e2e_root_stays_short_under_a_long_tmpdir() {
     assert!(root.len() <= 60, "{root}");
 }
 
+/// `rm_tree` (scripts/lib/rm-tree.sh) with an `rm` that fails its first `fails` calls, as when a
+/// process still writes into the tree. The exit status, the calls made, and whether `tree` is left.
+fn rm_tree_after(fails: u32) -> (bool, usize, bool) {
+    let dir = tempfile::tempdir().unwrap();
+    std::fs::create_dir_all(dir.path().join("tree/.git/objects")).unwrap();
+    let body = format!(
+        ". '{}'\nsleep() {{ :; }}\n\
+         rm() {{ echo x >> calls; [ \"$(grep -c x calls)\" -gt {fails} ] || return 1; command rm \"$@\"; }}\n\
+         set -e\nrm_tree tree\n",
+        repo_root().join("scripts/lib/rm-tree.sh").display()
+    );
+    let ok = bash(dir.path(), None, &body).status.success();
+    let calls = std::fs::read_to_string(dir.path().join("calls")).unwrap();
+    (ok, calls.lines().count(), dir.path().join("tree").exists())
+}
+
+#[test]
+fn rm_tree_tries_again_while_the_tree_is_written_and_still_fails_when_it_stays() {
+    assert_eq!(rm_tree_after(0), (true, 1, false));
+    assert_eq!(rm_tree_after(3), (true, 4, false));
+    // 50 tries, then a last one that shows rm's message and is the result.
+    assert_eq!(rm_tree_after(1000), (false, 51, true));
+}
+
 /// The scripts the stage note lists under "## Converted" (lines `- scripts/exit/NAME.sh`).
 fn converted() -> Vec<String> {
     let note = std::fs::read_to_string(repo_root().join("docs/stages/s3145.md")).unwrap();

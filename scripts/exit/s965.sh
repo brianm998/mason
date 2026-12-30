@@ -5,10 +5,11 @@
 # (replay) b is still there with a's id.
 set -euo pipefail
 . "$(dirname "${BASH_SOURCE[0]}")/../lib/e2e.sh"
+. "$(dirname "${BASH_SOURCE[0]}")/../lib/rm-tree.sh"
 cd "$(git rev-parse --show-toplevel)"
 root=$(mktemp -d /tmp/mason-s965.XXXXXX); daemon=""
 e2e_env "$root"
-cleanup() { [ -n "$daemon" ] && kill -9 "$daemon" 2>/dev/null || true; rm -rf "$root"; }
+cleanup() { [ -n "$daemon" ] && kill -9 "$daemon" 2>/dev/null || true; rm_tree "$root"; }
 trap cleanup EXIT
 cargo build -q --features mason-daemon/test-config --workspace --bins
 bin=$PWD/target/debug
