@@ -292,20 +292,31 @@ command and file name against the release scripts in the repository first: they 
 env_file = "/Users/you/.config/mason/release/djukebox.env"
 
 [release.local.jobs."Server"]
-command = "./release_darwin.sh --server"
-files = ["dist/DJukebox-Server-{version}.dmg"]
+needs = ["Resolve version"]
+command = 'PATH="$PATH:/usr/local/bin" ./release_darwin.sh --server'
+files = ["dist/djukebox-server-macos-{version}.tar.gz", "dist/DJukebox-Server-{version}.dmg"]
+artifact = "server"
+time_limit = "90m"
 
 [release.local.jobs."macOS App"]
-command = "./release_darwin.sh --mac"
+needs = ["Resolve version"]
+command = 'PATH="$PATH:/usr/local/bin" ./release_darwin.sh --mac'
 files = ["dist/DJukebox-{version}.dmg"]
+artifact = "macos-app"
 
 [release.local.jobs."iOS App"]
-command = "./release_darwin.sh --ios"
+needs = ["Resolve version"]
+command = 'PATH="$PATH:/usr/local/bin" ./release_darwin.sh --ios --upload'
+files = []
 uploads = true
+marks_upload = true
 
 [release.local.jobs."macOS App Store"]
-command = "./release_darwin.sh --mac-app-store"
+needs = ["Resolve version"]
+command = 'PATH="$PATH:/usr/local/bin" ./release_darwin.sh --mac-appstore --upload'
+files = []
 uploads = true
+marks_upload = true
 ```
 
 ### Assets, the visibility watcher and cleanup (task 1696)
