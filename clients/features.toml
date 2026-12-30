@@ -281,9 +281,8 @@ description = "Home previews up to three Landing project cards in Landing order,
 swift = "done"
 ios = "done"
 compose = "todo"
-android = "todo"
-platform_reason = "The Compose monitor still draws batch lines, step strips and task cards; its own task brings it the compact batch cards"
-android_reason = "The Android phone app still draws batch lines and task cards on Home, not the compact batch cards"
+android = "done"
+platform_reason = "The Compose monitor still draws batch lines, step strips and task cards; its own task brings it the compact batch cards. The Android phone app's older preview (batch lines and task cards) has not moved to the compact cards either"
 
 [feature.home-compilation]
 description = "Home's Compilation section: what holds a compile slot (and how long it has used no CPU), what waits for one and why, in line order (a landing marked), the CPU reading, what the daemon stopped lately, and a stepper for how many compiles may run at once"

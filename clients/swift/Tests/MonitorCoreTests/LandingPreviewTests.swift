@@ -49,7 +49,7 @@ final class LandingPreviewTests: XCTestCase {
 
     func testHomeShowsThreeBatchCardsInLandingOrderAndCountsTheRest() throws {
         var card = project("alpha", queued: 4)
-        card.batches = [9, 3, 8, 5, 1, 2].map { id in
+        card.batches = ([9, 3, 8, 5, 1, 2] as [UInt64]).map { id in
             .with { $0.id = id; $0.running = id != 8; $0.cardText = "batch \(id)"; $0.tasks = [id] }
         }
         let first = try XCTUnwrap(LandingPreview(cards: [card]).projects.first)
