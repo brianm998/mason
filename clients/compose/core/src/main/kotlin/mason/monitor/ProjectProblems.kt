@@ -268,7 +268,8 @@ internal fun MonitorModel.handleProblems(r: CommandResult) {
         val opened = if (r.ok) OwnerSessionOpened.parse(r.json) else null
         if (opened != null) {
             diagnosisChatError = null
-            openOwnerSession(opened.id, seed = if (opened.created) opened.draft else null)
+            openSession(opened.id, SessionOrigin.Diagnosis(r.id.removePrefix("diagchat:")), kind = opened.kind,
+                seed = if (opened.created) opened.draft else null)
         } else if (!r.ok) {
             diagnosisChatError = r.error
         }

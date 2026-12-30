@@ -553,6 +553,26 @@ class MonitorModel(
         private set
     /** Starts a terminal running this argument vector; false when it could not. The app sets it. */
     var launcher: ((List<String>) -> Boolean)? = null
+    /** Runs `mason` to its end and returns what it said; blocking. The desktop app sets it. */
+    var cliRunner: ((List<String>) -> CliResult)? = null
+    /** Settings, Agent sessions: kept in this monitor's preferences and applied at once. */
+    var sessionTarget by mutableStateOf(SessionTarget.of(prefs.string(KEY_SESSION_TARGET)))
+        private set
+    /** The window registry tells the other windows' models. */
+    internal var sessionTargetChanged: (() -> Unit)? = null
+    fun chooseSessionTarget(target: SessionTarget) {
+        if (target == sessionTarget) return
+        sessionTarget = target
+        prefs.setString(KEY_SESSION_TARGET, target.wire)
+        sessionTargetChanged?.invoke()
+    }
+    internal fun reloadSessionTarget() { sessionTarget = SessionTarget.of(prefs.string(KEY_SESSION_TARGET)) }
+    /** The one line about the last session asked for, shown where the button was pressed. */
+    var handoffNotice by mutableStateOf<HandoffNotice?>(null)
+    /** Sessions asked for and not answered yet. */
+    internal val handingOff = HashMap<Long, HandoffRequest>()
+    /** Tasks whose Chat was confirmed beside a running step. */
+    private val confirmedChats = HashSet<Long>()
     /** Where process launches run. The app sets a worker pool; the default runs inline. */
     var background: java.util.concurrent.Executor = java.util.concurrent.Executor { it.run() }
     /** Where results of [background] work come back (the UI thread). The app sets it; the default runs inline. */
@@ -1270,6 +1290,7 @@ class MonitorModel(
     fun closeOwnerSession() {
         keepQueuedChat()
         chatRefreshing = false
+        if (handoffNotice?.session == ownerSessionDialog) handoffNotice = null
         ownerSessionDialog = null
         ownerSession = null
         ownerSessionError = null
@@ -1391,6 +1412,8 @@ class MonitorModel(
         chatKept.clear()
         chatSent.clear()
         chatRefreshing = false
+        handingOff.clear()
+        handoffNotice = null
     }
 
     /**
@@ -1474,6 +1497,7 @@ class MonitorModel(
 
     /** The task page's Chat button: open the task's session (or create it) and show it. */
     fun openTaskChat(task: Long, confirm: Boolean = false) {
+        if (confirm) confirmedChats.add(task) else confirmedChats.remove(task)
         chatStepRunning = null
         chatOpenError = null
         raw("POST", "/tasks/$task/owner-session", id = "osession-open:$task", json = if (confirm) "{\"confirm\":true}" else "{}")
@@ -1495,14 +1519,14 @@ class MonitorModel(
     fun startReview() {
         val p = reviewPopup?.takeIf { it.canStart } ?: return
         reviewPopup = p.copy(starting = true, error = null)
-        raw("POST", "/sessions/review", id = "review-start", json = p.body)
+        raw("POST", "/sessions/review", id = "review-start", json = p.body(start = !opensInNativeApp))
     }
 
     /** The Review tab found a review chat already open: show it. */
     fun openReviewChat() {
         val id = reviewPopup?.openSession ?: return
-        reviewPopup = null
-        openOwnerSession(id)
+        if (!opensInNativeApp) reviewPopup = null
+        openSession(id, SessionOrigin.Review, kind = "review")
     }
 
     fun changeReview(f: (ReviewPopup) -> ReviewPopup) { reviewPopup = reviewPopup?.let(f) }
@@ -1513,8 +1537,10 @@ class MonitorModel(
         if (r.id == "review-start") {
             val opened = if (r.ok) OwnerSessionOpened.parse(r.json) else null
             if (opened != null) {
-                reviewPopup = null
-                openOwnerSession(opened.id)
+                // The popup stays for the app's line; MASON's chat closes it.
+                val app = opensInNativeApp
+                if (!app) reviewPopup = null
+                openSession(opened.id, SessionOrigin.Review, kind = "review", startReview = app && opened.created)
             } else {
                 reviewPopup = p.copy(starting = false, error = if (r.ok) "The daemon's answer had no session." else r.error)
             }
@@ -1609,7 +1635,9 @@ class MonitorModel(
         if (id.startsWith("osession-open:")) {
             val opened = if (r.ok) OwnerSessionOpened.parse(r.json) else null
             if (opened != null) {
-                openOwnerSession(opened.id, seed = if (opened.created) opened.draft else null)
+                val task = id.removePrefix("osession-open:").toLongOrNull() ?: 0L
+                openSession(opened.id, SessionOrigin.Task(task), kind = opened.kind,
+                    seed = if (opened.created) opened.draft else null, confirm = confirmedChats.remove(task))
             } else if (!r.ok && r.json.contains("\"step_running\"")) {
                 chatStepRunning = id.removePrefix("osession-open:").toLongOrNull()
             } else if (!r.ok) {
@@ -1619,7 +1647,7 @@ class MonitorModel(
         }
         if (id.startsWith("osession-reopen:")) {
             val opened = if (r.ok) OwnerSessionOpened.parse(r.json) else null
-            if (opened != null) openOwnerSession(opened.id) else if (!r.ok) chatOpenError = r.error
+            if (opened != null) openSession(opened.id, SessionOrigin.History, kind = opened.kind) else if (!r.ok) chatOpenError = r.error
         }
     }
 
@@ -2290,6 +2318,7 @@ class MonitorModel(
                 }
             }
             handleChat(r)
+            handleHandoff(r)
             handleProblems(r)
             handleOwnerAction(r)
             handleInstructions(r)
@@ -2546,6 +2575,7 @@ class MonitorModel(
         const val STANDING_EVERY_MS = 15_000L
         const val KEY_SCALE = "textScale"
         const val KEY_MUTE = "muted"
+        const val KEY_SESSION_TARGET = "agentSessionsTarget"
         const val KEY_GRAPH_SCALE = "graphScale"
         const val KEY_GRAPH_VERTICAL = "graphVertical"
         const val KEY_GRAPH_LAYOUT = "taskGraph.layout"

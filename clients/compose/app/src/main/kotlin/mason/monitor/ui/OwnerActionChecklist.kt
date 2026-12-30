@@ -27,6 +27,7 @@ import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.unit.dp
 import mason.monitor.MonitorModel
 import mason.monitor.OwnerAction
+import mason.monitor.SessionOrigin
 import mason.monitor.openOwnerActionHelp
 import mason.monitor.tickOwnerItem
 import mason.monitor.untickOwnerItem
@@ -49,6 +50,7 @@ internal fun OwnerActionChecklist(model: MonitorModel, task: Long, detail: TaskD
         model.chatOpenError?.let {
             Text(it, style = theme.small(color = theme.attention), modifier = Modifier.testTag("owner-action:help:error"))
         }
+        HandoffNoticeLine(model) { it.origin == SessionOrigin.Help(task) }
         OwnerAction.rows(detail).forEach { r ->
             // A new one for another project's view or a new connection: its first state does not animate.
             key(model.headerStamp, task, r.name) {
