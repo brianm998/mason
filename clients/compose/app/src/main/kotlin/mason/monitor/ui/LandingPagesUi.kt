@@ -28,6 +28,7 @@ internal fun LandingDetailPage(model: MonitorModel, route: LandingRoute) {
         is LandingRoute.Batch -> BatchPage(model, route.id)
         is LandingRoute.History -> HistoryPage(model, route.project)
         is LandingRoute.Debts -> DebtsPage(model, route.project)
+        is LandingRoute.Queue -> LandingQueuePage(model, route.project)
     }
 }
 
