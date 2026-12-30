@@ -23,3 +23,5 @@ A dispatched workflow can read the repository's secrets, so which workflows run 
 choice. The pushed commit is the agent's, so whatever a listed workflow executes from the
 repository (scripts, build scripts) runs with those secrets: list only workflows where that is
 acceptable.
+
+Amended by decision 4328: the owner can grant one other workflow to one task from its card.

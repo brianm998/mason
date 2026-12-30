@@ -49,6 +49,9 @@ use std::path::{Path, PathBuf};
 use std::sync::{Arc, Condvar, Mutex};
 use std::time::{Duration, Instant};
 
+mod combine;
+pub(crate) use combine::note as combine_note;
+
 /// How a task's landing ended, as its landing job sees it.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum Verdict {
@@ -294,6 +297,8 @@ struct Link {
     /// A quick group: tasks landing on lint and a build alone (`verify = "after"`). It takes no
     /// lane place from a full batch.
     quick: std::sync::atomic::AtomicBool,
+    /// A combined batch (`[combine]`): nothing is stacked on it or formed beside it.
+    combined: std::sync::atomic::AtomicBool,
     /// It holds a repair commit: a base that moves before it lands has all of it verified again.
     reverifies: std::sync::atomic::AtomicBool,
     /// The tree now in `tip` was red when verified, whatever came of it after.
@@ -491,6 +496,9 @@ struct State {
     /// It no longer sends the task back: the batch's build decides. Kept from the pass that
     /// found it until the task has a verdict.
     semantic_pending: HashMap<TaskId, Vec<String>>,
+    /// The last trial pick of a combined batch, with the base and queue it was made of: not
+    /// made again until either changes.
+    combine_picked: HashMap<ProjectId, (String, mason_landing::backlog::Picked)>,
     /// The `landing` wait recorded for each queued task: its run and the text it shows.
     queue_waits: HashMap<TaskId, (StepRunId, String)>,
     /// Queued tasks that qualify to land alone and were over `solo_max_size` at the last look:
@@ -529,6 +537,8 @@ struct State {
     /// Reopened batches whose first verification may reuse a green result of the same batch
     /// over the same tree.
     green_reuse: HashSet<u64>,
+    /// What a batch's note must still say when it ends of the runs a restart cost it (#4461).
+    restart_notes: HashMap<u64, Vec<String>>,
     /// Per project, the tasks the queue is collecting for: still moving toward landing while a
     /// batch waits out its window. Empty when nothing waits on anyone.
     collecting: HashMap<ProjectId, Vec<u64>>,
@@ -1959,6 +1969,16 @@ impl Landing {
         self.wake();
     }
 
+    /// Say `text` in the note of batch `batch`, now and in the note it ends with.
+    pub(crate) fn note_restart(&self, store: &mason_store::Store, batch: u64, text: &str) {
+        let _ = store.append_batch_note(batch, text);
+        let mut g = self.lock();
+        let v = g.restart_notes.entry(batch).or_default();
+        if !v.iter().any(|x| x == text) {
+            v.push(text.to_string());
+        }
+    }
+
     pub(crate) fn set_offers(&self, p: ProjectId, v: Vec<crate::reopen::Offer>) {
         self.lock().offers.insert(p, v);
     }
@@ -2322,6 +2342,7 @@ impl Landing {
             .map(|r| &r.link)
             .find(|l| {
                 !l.failed()
+                    && !l.combined.load(std::sync::atomic::Ordering::SeqCst)
                     && matches!(l.tip(), Tip::Verifying(_))
                     && !running
                         .iter()
@@ -4406,6 +4427,39 @@ fn spawn_coordinator(d: &Arc<Daemon>, pid: ProjectId) {
     });
 }
 
+/// Where a batch keeps the logs and records of its runs.
+pub(crate) fn batch_log_dir(d: &Daemon, batch: u64) -> PathBuf {
+    d.cfg
+        .task_dir(0)
+        .parent()
+        .map_or_else(|| PathBuf::from("."), Path::to_path_buf)
+        .join("batches")
+        .join(batch.to_string())
+}
+
+/// The running batch `batch` of project `pid`, for a reopened batch stacked on it. `Err`: it is
+/// offered and not yet started, or a batch just started has not said its number yet.
+fn running_link(d: &Daemon, pid: ProjectId, batch: u64) -> Result<Option<Arc<Link>>, ()> {
+    if d.landing.offers(pid).iter().any(|o| o.batch == batch) {
+        return Err(());
+    }
+    let g = d.landing.lock();
+    let running = g.running.get(&pid).into_iter().flatten();
+    let mut unnamed = false;
+    for r in running {
+        match r.link.batch.load(std::sync::atomic::Ordering::SeqCst) {
+            n if n == batch => return Ok(Some(r.link.clone())),
+            0 => unnamed = true,
+            _ => {}
+        }
+    }
+    if unnamed {
+        Err(())
+    } else {
+        Ok(None)
+    }
+}
+
 /// One pass of the coordinator. `false` when the daemon is gone.
 fn coordinate(
     weak: &crate::bg::LoopOwner,
@@ -5966,6 +6020,10 @@ pub const POST_LAND_REVERT: &str = "revert of";
 /// The note of a verified batch whose owed exit scripts run after it (#3553).
 pub const EXIT_OWED: &str = "exit scripts owed to the post-land run";
 
+/// What the note of a batch says when the overlap rule left tests out of it (#4446): its
+/// post-land run runs the tiers on the new tip.
+pub const OVERLAP_OWED: &str = "tests left out by the overlap rule: post-land run owed";
+
 /// Files whose change on the base means a task tested before it cannot be trusted without a
 /// full run, whatever else it touches: they change what everything builds against.
 fn shifts_everything(f: &str) -> bool {
@@ -6898,7 +6956,10 @@ fn form_and_start(
     // Batches of the dead daemon that can be reopened start again as they were, before anything
     // new is formed: their tasks may not go into another batch meanwhile.
     let mut hold_for_offer = false;
-    for o in d.landing.offers(pid) {
+    let mut offers = d.landing.offers(pid);
+    // A batch stacked on another is started after it, so that it can stand on it again.
+    offers.sort_by_key(|o| o.batch);
+    for o in offers {
         match crate::reopen::decide(&o, &queued, now_ms()) {
             crate::reopen::Decision::Wait => hold_for_offer = true,
             crate::reopen::Decision::Drop(why) => {
@@ -6906,6 +6967,14 @@ fn form_and_start(
                 d.landing.remove_offer(pid, o.batch);
             }
             crate::reopen::Decision::Reopen => {
+                let ahead = match o.stacked_on.map(|n| running_link(d, pid, n)) {
+                    Some(Err(())) => {
+                        hold_for_offer = true;
+                        continue;
+                    }
+                    Some(Ok(l)) => l,
+                    None => None,
+                };
                 // A member the batch held back, landed or parked is not in `o.tasks`.
                 let members: Vec<Wait> = o
                     .tasks
@@ -6932,8 +7001,14 @@ fn form_and_start(
                     "reopened",
                     "its tasks rejoined the queue at the heads it was verified at",
                 );
+                let pname = d.project(pid).map(|p| p.id.clone()).unwrap_or_default();
+                let kind = if combine::was_combined(d, &pname, o.batch) {
+                    combine::KIND
+                } else {
+                    "batch"
+                };
                 d.landing.set_reopened(o);
-                start(d, pid, members, cfg.clone(), "batch", None);
+                start(d, pid, members, cfg.clone(), kind, ahead);
             }
         }
     }
@@ -6952,6 +7027,9 @@ fn form_and_start(
     if waiting.is_empty() {
         d.landing.lock().close_window.remove(&pid);
         return (0, None);
+    }
+    if let Some(held) = combine::step(d, pid, &cfg, &waiting) {
+        return held;
     }
     let pname = d.project(pid).map(|p| p.id.clone()).unwrap_or_default();
     let freeze = d
@@ -7601,6 +7679,8 @@ fn start(
     let link = Arc::new(Link::default());
     link.quick
         .store(kind == "solo", std::sync::atomic::Ordering::SeqCst);
+    link.combined
+        .store(kind == combine::KIND, std::sync::atomic::Ordering::SeqCst);
     link.set_ahead(ahead);
     // A reopened batch goes back to the worktree it was verified in.
     let want = d
@@ -9044,6 +9124,10 @@ impl Runner {
                     .append_batch_note(batch_id, &crate::testing_pause::note(&tp));
             }
         }
+        if self.kind == combine::KIND {
+            let line = combine::formed(d, &p.id, batch_id, reopen.is_some());
+            *self.prior_note.lock().unwrap_or_else(|e| e.into_inner()) = Some(line);
+        }
         self.point("batch_formed");
         // A reopened batch: the step the old daemon left open ended with it, and the step is
         // entered again (#2657). A new batch starts in `forming`.
@@ -9238,13 +9322,7 @@ impl Runner {
             );
         };
         let lock = d.repo_lock(self.pid);
-        let log_dir = d
-            .cfg
-            .task_dir(0)
-            .parent()
-            .map_or_else(|| PathBuf::from("."), Path::to_path_buf)
-            .join("batches")
-            .join(batch_id.to_string());
+        let log_dir = batch_log_dir(d, batch_id);
         // The base the batch is pushed onto, read just before the push (decision 1401).
         let onto = Mutex::new(String::new());
         let point = |s: &str| {
@@ -9460,6 +9538,8 @@ impl Runner {
         }
         // The typed kind of a failure that is not a plain landing service failure (#2921).
         let mut typed_fail: Option<bool> = None; // Some(true): base red, Some(false): tampered
+                                                 // A combined batch given up: why. Its members queue again and nobody is charged.
+        let mut dissolved: Option<String> = None;
         let outcome: Result<(), String> = 'outer: loop {
             if d.is_shutting_down() {
                 return;
@@ -9556,9 +9636,16 @@ impl Runner {
             let mut resumed = false;
             let asm = match reopen.take() {
                 Some(o) if rounds == o.round.max(1) as usize => {
-                    // A stacked batch's tree holds its parent's commits, which may not exist now:
-                    // it is assembled again. A promoting one finishes only on a fast-forward of
-                    // the base that does not hold its head yet (#3346).
+                    // A stacked batch's tree holds its parent's commits (`o.base`): it stands
+                    // only while they do, either as the tree the batch ahead verifies again or
+                    // landed in the base. A promoting one finishes only on a fast-forward of the
+                    // base that does not hold its head yet (#3346).
+                    let parent_kept = o.stacked_on.is_none()
+                        || match &stack {
+                            Some(s) => s.sha == o.base,
+                            None => git::rev_parse(&p.path, &batch.base_ref())
+                                .is_ok_and(|tip| git::is_ancestor(&p.path, &o.base, &tip)),
+                        };
                     let promotable = !o.promoting || {
                         let tip = git::rev_parse(&p.path, &batch.base_ref()).unwrap_or_default();
                         crate::reopen::promote_plan(
@@ -9567,8 +9654,8 @@ impl Runner {
                         ) == crate::reopen::PromotePlan::Finish
                     };
                     let there = !o.tree_stale
-                        && o.stacked_on.is_none()
-                        && stack.is_none()
+                        && parent_kept
+                        && (o.stacked_on.is_some() || stack.is_none())
                         && promotable
                         && git::rev_parse(&int_wt, "HEAD").ok().as_deref() == Some(&o.head)
                         && git::rev_parse(&p.path, &int_branch).ok().as_deref() == Some(&o.head)
@@ -9584,13 +9671,20 @@ impl Runner {
                         })
                     } else {
                         d.stop_hosts(&format!("b{batch_id}-r{}", o.round.max(1)));
-                        let _ = d.store.append_batch_note(
+                        crate::suites::discard_reassembled(
+                            d,
+                            &log_dir,
+                            &format!("b{batch_id}-r{}-", o.round.max(1)),
+                        );
+                        d.landing.note_restart(
+                            &d.store,
                             batch_id,
                             if o.tree_stale {
                                 "members landed or left it before the restart; the rest are \
                                  assembled again"
-                            } else if o.stacked_on.is_some() {
-                                "it was stacked on another batch; its tree is assembled again"
+                            } else if !parent_kept {
+                                "the tree of the batch it was stacked on is gone; its tree is \
+                                 assembled again"
                             } else if o.promoting {
                                 "it was promoting and its head is no longer a fast-forward of the \
                                  base, or its tree was not where it was left; verifying again"
@@ -9718,7 +9812,10 @@ impl Runner {
                     .join(", ");
                 // Deferral is bounded: past `max_deferrals` in a row the task goes back to
                 // development with the files and mates, as an ejected member does (#2783).
-                let times = {
+                // A combined batch's member merged when it was picked: not counted against it.
+                let times = if self.kind == combine::KIND {
+                    0
+                } else {
                     let mut g = d.landing.lock();
                     let n = g.deferrals.entry(TaskId(df.id)).or_default();
                     *n += 1;
@@ -10686,7 +10783,7 @@ impl Runner {
                         .map(|t| t.id)
                         .filter(|id| own.iter().any(|r| r.task == *id))
                         .collect();
-                    if !blamed.is_empty() {
+                    if !blamed.is_empty() && self.kind != combine::KIND {
                         let before = parked.len();
                         self.park(&mut parked, &mut active, &blamed, batch_id, &vr);
                         for p in parked.iter_mut().skip(before) {
@@ -10778,6 +10875,72 @@ impl Runner {
                     }
                     if self.yield_now() {
                         yield_batch!('outer);
+                    }
+                    // A combined batch takes out only the member the evidence names, and never
+                    // fixes forward, bisects, divides or sends everyone back.
+                    if self.kind == combine::KIND {
+                        let round = combine::Round {
+                            def: &def,
+                            active: &active,
+                            asm: &asm,
+                            batch: &batch,
+                            lock: &lock,
+                            log_dir: &log_dir,
+                            batch_id,
+                            rounds,
+                            own,
+                        };
+                        match self.combined_red(round, &mut vr) {
+                            Err(e) => break 'outer Err(e),
+                            Ok(combine::Red::Green(line)) => {
+                                note = line;
+                                vr.green = true;
+                                break 'red;
+                            }
+                            Ok(combine::Red::Dissolve(why)) => {
+                                dissolved = Some(why);
+                                break 'outer Ok(());
+                            }
+                            Ok(combine::Red::Remove(out)) => {
+                                let ids: Vec<u64> = out.iter().map(|o| o.task).collect();
+                                let before = parked.len();
+                                self.park(&mut parked, &mut active, &ids, batch_id, &vr);
+                                for p in parked.iter_mut().skip(before) {
+                                    if let Some(o) = out.iter().find(|o| o.task == p.task) {
+                                        p.reason = o.reason.clone();
+                                        p.feedback = o.feedback.clone();
+                                    }
+                                }
+                                self.combined_removed(&ids);
+                                note = format!(
+                                    "took {} out; the rest are verified again",
+                                    ids.iter()
+                                        .map(|i| format!("#{i}"))
+                                        .collect::<Vec<_>>()
+                                        .join(", ")
+                                );
+                                self.say(&format!("batch #{batch_id}: {note}"));
+                                // Only what failed and what the removal can reach runs again.
+                                let named = !vr.failed.is_empty()
+                                    && vr
+                                        .failed
+                                        .iter()
+                                        .all(|s| vr.failing.get(s).is_some_and(|t| !t.is_empty()));
+                                carry = Some(self.split_carry(
+                                    &def,
+                                    &vr,
+                                    named.then_some(&vr.failing),
+                                    &asm,
+                                    &suites,
+                                    &tested,
+                                    &active,
+                                    &early_ids,
+                                    &early_commits,
+                                ));
+                                provisional.clear();
+                                continue 'outer;
+                            }
+                        }
                     }
                     // The pre-check predicted that a member breaks code on the base, and the build
                     // is red: the prediction was right until proven otherwise. Those members are
@@ -11379,7 +11542,13 @@ impl Runner {
                                         &format!("b{batch_id}-r{rounds}x"),
                                     );
                                     self.hunt.resume(d);
-                                    capped!('outer);
+                                    // Land now still ends it here. The cap is not asked: a run
+                                    // that was only cut off shows no failure to search for, and
+                                    // a green rerun ends the reason to search (decision 4168).
+                                    if self.hunt_land_now() && self.link.abandoned().is_none() {
+                                        hunted_out = true;
+                                        break 'red;
+                                    }
                                     red_tests::record(
                                         &d.store,
                                         batch_id,
@@ -11390,6 +11559,8 @@ impl Runner {
                                         break 'outer Err(e);
                                     }
                                     if r2.green {
+                                        // What is promoted next is not stopped at the cap.
+                                        self.hunt.pause();
                                         note = format!(
                                             "{} {TIMED_OUT_ONCE} and was green on a rerun",
                                             again.join(", ")
@@ -11407,6 +11578,8 @@ impl Runner {
                                         vr.failed = r2.failed;
                                         vr.failing = r2.failing;
                                         vr.unfinished = r2.unfinished;
+                                        vr.timed_out = r2.timed_out;
+                                        vr.cut_logs = r2.cut_logs;
                                         vr.notes = r2.notes;
                                         timeout_only = false;
                                         self.hunt.start(d);
@@ -11803,7 +11976,21 @@ impl Runner {
                                         &format!("b{batch_id}-r{rounds}"),
                                         &run_key,
                                     );
-                                    capped!('outer);
+                                    // A cut-off suite stood beside others that the rerun saw
+                                    // pass: what is left is only cut off, and is treated as such
+                                    // a round, not searched or capped (decision 4168).
+                                    let cut_left = r2.only_unfinished()
+                                        && vr
+                                            .failed
+                                            .iter()
+                                            .any(|s| vr.unfinished_without_failure(s))
+                                        && vr.failed.iter().all(|s| {
+                                            vr.unfinished_without_failure(s)
+                                                || r2.passed.contains_key(s)
+                                        });
+                                    if !cut_left {
+                                        capped!('outer);
+                                    }
                                     red_tests::record(
                                         &d.store,
                                         batch_id,
@@ -11812,6 +11999,18 @@ impl Runner {
                                     );
                                     if let Some(e) = self.take_service_error() {
                                         break 'outer Err(e);
+                                    }
+                                    if cut_left {
+                                        vr.failed = r2.failed;
+                                        vr.failing = r2.failing;
+                                        vr.unfinished = r2.unfinished;
+                                        vr.timed_out = r2.timed_out;
+                                        vr.cut_logs = r2.cut_logs;
+                                        vr.notes = r2.notes;
+                                        timeout_only = true;
+                                        self.hunt.hold(d);
+                                        ladder.push_front(Some(Rung::RerunFailed));
+                                        continue;
                                     }
                                     if r2.green {
                                         note = confirmed;
@@ -12676,7 +12875,7 @@ impl Runner {
                                 &format!("batch #{batch_id} blame"),
                                 &prompt,
                                 &wanted,
-                                &mut |why| self.model_wait(batch_id, &p.account, why),
+                                &mut |account, why| self.model_wait(batch_id, account, why),
                             );
                             let _ = std::fs::write(
                                 log_dir.join(format!("b{batch_id}-r{rounds}-blame-judge.txt")),
@@ -13384,6 +13583,27 @@ impl Runner {
             Err(why) => crate::ssh_keys::hold_if_refused(d, &p.id, why),
             Ok(()) => false,
         };
+        // Only a red round dissolves a combined batch. A failure that is nobody's red (a refused
+        // push, a service that gave no result) is handled above and below as for any batch, so
+        // it starts no cooldown.
+        if self.kind == combine::KIND {
+            if let Some(why) = dissolved.take() {
+                for t in &active {
+                    if !deferred.contains(&t.id)
+                        && !landed.contains(&t.id)
+                        && !parked.iter().any(|p| p.task == t.id)
+                        && !self.left(t.id)
+                    {
+                        deferred.push(t.id);
+                        deferred_why.insert(t.id, "the combined batch was dissolved".into());
+                    }
+                }
+                note = self.combined_dissolved(&why);
+                held = true;
+            } else if !landed.is_empty() {
+                tracing::info!(batch = batch_id, "combined batch landed {landed:?}");
+            }
+        }
         self.link.end();
         d.landing.lock().green_reuse.remove(&batch_id);
         d.landing.wake();
@@ -13450,11 +13670,13 @@ impl Runner {
         } else {
             format!("{assemble_note}; {final_note}")
         };
+        let restart_notes = d.landing.lock().restart_notes.remove(&batch_id);
         let sub_notes = self
             .sub_notes
             .lock()
             .unwrap_or_else(|e| e.into_inner())
             .iter()
+            .chain(restart_notes.iter().flatten())
             .filter(|n| !final_note.contains(n.as_str()))
             .cloned()
             .collect::<Vec<_>>();
@@ -13485,6 +13707,17 @@ impl Runner {
                 || !crate::exitcov::owed_scripts(&d.cfg.landing_dir(), &p.id).is_empty());
         let final_note = if owed_after {
             format!("{final_note}; {EXIT_OWED}")
+        } else {
+            final_note
+        };
+        // What the overlap rule left out is run on the new tip, as for a task landed alone
+        // (#4446). A solo landing's post-land run below does so anyway.
+        let overlap_owed = self.kind != "solo"
+            && (outcome.is_ok() || !early_ids.is_empty())
+            && !commit.is_empty()
+            && self.overlap_mark().exists();
+        let final_note = if overlap_owed {
+            format!("{final_note}; {OVERLAP_OWED}")
         } else {
             final_note
         };
@@ -13741,7 +13974,7 @@ impl Runner {
                     let ids = [batch_id];
                     record_post_land(d, &p.id, &ids, &commit, "tier", &end, now_ms(), false);
                 }
-                if owed_after {
+                if owed_after || overlap_owed {
                     self.release_slot();
                     self.post_land_after(batch_id, &commit, &def, &log_dir);
                 }
@@ -14057,7 +14290,7 @@ impl Runner {
                 (narrowed, forced, narrowed_exit)
             }
         };
-        let narrowed = narrowed_exit.or(narrowed);
+        let mut narrowed = narrowed_exit.or(narrowed);
         if let Some(checks) = &light {
             // The exit suite a member's red names runs even with no script of the batch's to
             // select it (as selected: it was not replaced by a narrowed copy).
@@ -14076,6 +14309,23 @@ impl Runner {
             }
         }
         let local: Vec<String> = local.into_iter().filter(|s| !not_run.contains(s)).collect();
+        // This run's own name, which its ids and records start with.
+        let run = (!local.is_empty()).then(|| {
+            let n = self.runs.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+            format!("{prefix}-{n}")
+        });
+        if let Some(run) = &run {
+            self.leave_out_finished(
+                def,
+                &mut narrowed,
+                &local,
+                wt,
+                base,
+                log_dir,
+                run,
+                &mut notes,
+            );
+        }
         let reuse = base_excuses && narrowed.is_none();
         let def = narrowed.as_ref().unwrap_or(def);
         self.plan_step_suites(StepId::Suites, &local, |n| self.tier_name(n));
@@ -14084,8 +14334,7 @@ impl Runner {
             g.notes = notes;
             g
         } else {
-            let n = self.runs.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
-            let round = format!("{prefix}-{n}");
+            let round = run.unwrap_or_default();
             // Built before the slots are taken, so none is held while a build waits (#4153).
             let builds = crate::suites::build_first(
                 &self.d,
@@ -14930,9 +15179,10 @@ impl Runner {
         let mut passed = BTreeSet::new();
         // A search for the culprit runs what it is asked to.
         let searching = self.searching.load(std::sync::atomic::Ordering::SeqCst) > 0;
+        let mut overlap = None;
         if let Some(notes) = reuse.filter(|_| !searching) {
-            match self.member_passed(def, suite, wt) {
-                Ok(names) => passed = names,
+            match self.member_passed(def, suite, wt, base) {
+                Ok((names, files)) => (passed, overlap) = (names, files),
                 Err(why) => notes.push(format!(
                     "{}: could not leave out what members passed: {why}",
                     suite.name
@@ -14947,8 +15197,35 @@ impl Runner {
             tasks: &tasks,
             reds: &reds,
             passed: &passed,
+            overlap,
         };
-        crate::suites::landing_groups(&at, suite, picked, lines, binaries)
+        let groups = crate::suites::landing_groups(&at, suite, picked, lines, binaries);
+        if overlap.is_some() {
+            if let LandingGroups::Run(_, said) | LandingGroups::Nothing(said) = &groups {
+                if said.contains(crate::suites::MEMBER_PASSED) {
+                    self.mark_overlap_left();
+                }
+            }
+        }
+        groups
+    }
+
+    /// The file that says the overlap rule left tests out of this batch (#4446). On disk: a
+    /// repair leg and a daemon that takes the batch over read it too.
+    fn overlap_mark(&self) -> PathBuf {
+        let batch = self.batch_id.load(std::sync::atomic::Ordering::SeqCst);
+        self.d
+            .cfg
+            .landing_dir()
+            .join(format!("overlap-{}-{batch}", self.project().id))
+    }
+
+    fn mark_overlap_left(&self) {
+        let mark = self.overlap_mark();
+        let dir = self.d.cfg.landing_dir();
+        if let Err(e) = std::fs::create_dir_all(dir).and_then(|()| std::fs::write(&mark, "")) {
+            tracing::warn!("could not note that the overlap rule left tests out: {e}");
+        }
     }
 
     /// The suite `name`, which would run whole, under the landing step's test groups: put in
@@ -15020,19 +15297,22 @@ impl Runner {
 
     /// The tests of `suite` that members' testing steps passed and nothing since can have
     /// changed (#3133, decision 2965), or in a few words why there are none. A suite with no
-    /// command for picked tests has nothing to leave out.
+    /// command for picked tests has nothing to leave out. Under `member_passes = "overlap"`
+    /// (#4446) "can have changed" looks only at the files both sides changed since `base`, whose
+    /// number comes with the names.
     fn member_passed(
         &self,
         def: &mason_definition::Definition,
         suite: &mason_testing::Suite,
         wt: &Path,
-    ) -> Result<BTreeSet<String>, String> {
+        base: &str,
+    ) -> Result<(BTreeSet<String>, Option<usize>), String> {
         let picks = suite
             .dev_command
             .as_deref()
             .is_some_and(crate::scope::wants_tests);
         if !picks || suite.name == crate::suites::REGRESSION_SUITE {
-            return Ok(BTreeSet::new());
+            return Ok((BTreeSet::new(), None));
         }
         let project = self.project().id.clone();
         let tree_of = |rev: &str| -> Option<String> {
@@ -15052,9 +15332,37 @@ impl Runner {
         let (mut on_head, mut recorded) = (false, false);
         // Why the selection cannot say, for the members it cannot say it for.
         let mut run_whole = vec![];
+        // Under the overlap rule: what the batch wrote and edited, and the files picked over.
+        let overlap = self.cfg.member_passes == config::MemberPasses::Overlap;
+        let mut batch = crate::suites::Overlap::default();
+        let mut over = BTreeSet::new();
+        if overlap {
+            let heads: Vec<&str> = self.waits.iter().map(|w| w.head.as_str()).collect();
+            batch.own = crate::suites::batch_written(wt, base, &heads)?;
+            batch.edited = crate::group_run::changed_tests(wt, base);
+        }
         for w in &self.waits {
             let failed = self.d.store.task_step_reds(w.task.0).unwrap_or_default();
             reds.extend(failed.into_iter().flat_map(|(_, names)| names));
+            let only = if overlap {
+                let mut own = crate::suites::member_files(wt, base, &w.head)?;
+                own.extend(batch.own.iter().cloned());
+                Some(crate::suites::Overlap {
+                    own,
+                    edited: batch.edited.clone(),
+                })
+            } else {
+                None
+            };
+            let mut pick = |tree: &str| {
+                crate::suites::picked_since_over(def, suite, wt, tree, &pkgs, &known, only.as_ref())
+                    .map(|(picked, files)| {
+                        over.extend(files);
+                        picked
+                    })
+                    .map_err(|why| run_whole.push(why))
+                    .ok()
+            };
             // What the member's runs passed on trees it may have no green step on: the
             // selection says what has changed since each.
             for (tree, passed) in
@@ -15065,9 +15373,7 @@ impl Runner {
                     same_tree.extend(passed);
                     continue;
                 }
-                let picked = crate::suites::picked_since(def, suite, wt, &tree, &pkgs, &known)
-                    .map_err(|why| run_whole.push(why))
-                    .ok();
+                let picked = pick(&tree);
                 members.push(crate::cross_member::Member { passed, picked });
             }
             let green = self.d.store.last_task_step_green(w.task.0).ok().flatten();
@@ -15094,9 +15400,7 @@ impl Runner {
                 same_tree.extend(passed);
                 continue;
             }
-            let picked = crate::suites::picked_since(def, suite, wt, &gt, &pkgs, &known)
-                .map_err(|why| run_whole.push(why))
-                .ok();
+            let picked = pick(&gt);
             members.push(crate::cross_member::Member { passed, picked });
         }
         if !on_head && !recorded {
@@ -15124,7 +15428,71 @@ impl Runner {
                     .to_string(),
             });
         }
-        Ok(names)
+        Ok((names, overlap.then_some(over.len())))
+    }
+
+    /// In the first verification of a reopened batch, a suite whose run a restart stopped runs
+    /// only the test groups that had not finished green in it (the rule of a run cut off at its
+    /// limit).
+    #[allow(clippy::too_many_arguments)]
+    fn leave_out_finished(
+        &self,
+        def: &mason_definition::Definition,
+        narrowed: &mut Option<mason_definition::Definition>,
+        local: &[String],
+        wt: &Path,
+        base: &str,
+        log_dir: &Path,
+        prefix: &str,
+        notes: &mut Vec<String>,
+    ) {
+        let batch = self.batch_id.load(std::sync::atomic::Ordering::SeqCst);
+        if !self.d.landing.lock().green_reuse.contains(&batch) {
+            return;
+        }
+        let Some(out) = narrowed.as_mut() else {
+            return;
+        };
+        let picks = self.picks.lock().unwrap_or_else(|e| e.into_inner()).clone();
+        for name in local {
+            let (Some((picked, groups)), Some(whole)) = (picks.get(name), def.testing.suite(name))
+            else {
+                continue;
+            };
+            let Some(slot) = out
+                .testing
+                .suites
+                .iter_mut()
+                .find(|s| s.name == *name && s.command == picked.command)
+            else {
+                continue;
+            };
+            let quarantined: Vec<String> = crate::knownred::known_at(&self.d.store, name, base)
+                .into_iter()
+                .filter(|k| k.base_error.is_none())
+                .map(|k| k.test)
+                .collect();
+            let Some(left) = crate::suites::unfinished_of_stopped(
+                &self.d,
+                &self.project().id,
+                log_dir,
+                prefix,
+                wt,
+                whole,
+                picked,
+                groups,
+                &quarantined,
+            ) else {
+                continue;
+            };
+            *slot = left.suite;
+            self.say(&format!("batch #{batch}: {}", left.note));
+            self.d
+                .landing
+                .note_restart(&self.d.store, batch, &left.note);
+            crate::takeover_cost::suite_runs(&self.d, vec![], 1);
+            notes.push(left.note);
+        }
     }
 
     /// What the rerun of a cut-off run needs to run, suite by suite (decision 2463): the batch's
@@ -15674,7 +16042,8 @@ impl Runner {
 
     /// Has the cause hunt of this batch had its time (`on_red.cause_cap`)?
     fn cap_hit(&self) -> bool {
-        self.hunt.over(&self.d, self.cfg.cause_cap)
+        // A combined batch is bounded by `max_removals`, and never divided (`landing/combine.rs`).
+        self.kind != combine::KIND && self.hunt.over(&self.d, self.cfg.cause_cap)
     }
 
     /// Is a member forced while this batch is not a `force` one? Force does not spread: the
@@ -17932,6 +18301,10 @@ impl Runner {
         // Runs stopped because the batch ahead did not hold proved nothing; nor do runs stopped
         // because a member was forced.
         if self.superseded().is_some() || self.forced() {
+            return;
+        }
+        // Nor do runs a stopping daemon left: kept, they would be read back as a red (#4461).
+        if self.d.is_shutting_down() {
             return;
         }
         // A CI red in which every failed job was infrastructure proved nothing either.
@@ -23349,6 +23722,7 @@ impl Runner {
             tasks,
             reds,
             passed: &Default::default(),
+            overlap: None,
         };
         let mut out = def.clone();
         let mut left = vec![];
@@ -23451,6 +23825,10 @@ impl Runner {
         if r.only_unfinished() {
             ran.green = false;
             ran.unfinished = true;
+            return Ok(ran);
+        }
+        crate::suites::red_alone::sift_run(d, self.pid, &tip, &mut r);
+        if r.green {
             return Ok(ran);
         }
         ran.green = false;
@@ -23720,6 +24098,13 @@ impl Runner {
         // Only what ran and failed is red (#3388, #3552): otherwise the run is unfinished, with
         // no hold, no task and no bisect. Its scripts continue on the next post-land run, or
         // stay owed as debts.
+        let alone = crate::suites::red_alone::sift_run(d, self.pid, &tip, &mut r);
+        if !alone.is_empty() {
+            let _ = d.store.append_batch_note(last_batch, &alone);
+            if r.green {
+                return PostLandEnd::Green(alone);
+            }
+        }
         let real_red = post_land_red(&r);
         if real_red.is_empty() {
             let left = r.failed.iter().cloned().collect::<Vec<_>>().join(", ");
@@ -23752,7 +24137,11 @@ impl Runner {
             .batches(Some(name), 500)
             .ok()
             .and_then(|rows| rows.into_iter().find(|b| b.id == batch))
-            .is_some_and(|b| !b.note.starts_with(LANDED_ALONE) && b.note.contains(EXIT_OWED))
+            .is_some_and(|b| {
+                !b.note.starts_with(LANDED_ALONE)
+                    && b.note.contains(EXIT_OWED)
+                    && !b.note.contains(OVERLAP_OWED)
+            })
     }
 
     /// Owe the exit scripts a post-land run of `r` was cut before running.
@@ -23986,6 +24375,11 @@ impl Runner {
         } else {
             r
         };
+        let mut r = r;
+        let alone = crate::suites::red_alone::sift_run(d, self.pid, &tip, &mut r);
+        if !alone.is_empty() {
+            let _ = d.store.append_batch_note(last_batch, &alone);
+        }
         let real_red = post_land_red(&r);
         if r.green {
             lift_red_entries(d, &r);
@@ -28520,6 +28914,19 @@ mod red_lane_plan_tests {
             .stackable(p, 2, &Default::default())
             .expect("window counts lane holders only");
         assert!(std::sync::Arc::ptr_eq(&got, &want));
+    }
+
+    #[test]
+    fn nothing_stacks_on_a_combined_batch() {
+        let p = ProjectId(1);
+        let running = vec![running_link(super::Tip::Verifying("m1".into()))];
+        running[0]
+            .link
+            .combined
+            .store(true, std::sync::atomic::Ordering::SeqCst);
+        let l = landing_with(running, &[]);
+        l.seed_speculation(p, 2, &[]);
+        assert!(l.stackable(p, 2, &Default::default()).is_none());
     }
 
     #[test]

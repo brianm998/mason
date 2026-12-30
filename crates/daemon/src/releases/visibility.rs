@@ -81,6 +81,23 @@ pub fn pass(
     project: ProjectId,
     trains: &[String],
 ) -> Result<Vec<Applied>, String> {
+    // Every watched build's tag is asked about at once: one listing answers for all.
+    let w = ledger.world()?;
+    let mut tags: Vec<String> = w
+        .releases
+        .values()
+        .filter(|r| r.project == project && trains.contains(&r.train) && settled(r))
+        .filter(|r| watched(from_core(r.visibility)))
+        .map(|r| r.tag.clone())
+        .collect();
+    tags.sort_unstable();
+    tags.dedup();
+    let found = provider.visibilities(&tags);
+    let found: std::collections::BTreeMap<String, Visibility> = tags
+        .into_iter()
+        .zip(found)
+        .filter_map(|(t, v)| Some((t, v.ok()?)))
+        .collect();
     let mut applied = vec![];
     for train in trains {
         let w = ledger.world()?;
@@ -96,12 +113,11 @@ pub fn pass(
                 build: r.build,
                 visibility: from_core(r.visibility),
                 seen: if watched(from_core(r.visibility)) {
-                    match provider.visibility(&r.tag) {
-                        Ok(Visibility::Draft) => Some(Seen::Draft),
-                        Ok(Visibility::Published) => Some(Seen::Published),
-                        Ok(Visibility::Missing) => Some(Seen::Missing),
-                        Err(_) => None,
-                    }
+                    found.get(&r.tag).map(|v| match v {
+                        Visibility::Draft => Seen::Draft,
+                        Visibility::Published => Seen::Published,
+                        Visibility::Missing => Seen::Missing,
+                    })
                 } else {
                     None
                 },

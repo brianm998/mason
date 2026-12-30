@@ -215,19 +215,29 @@ level = "unit"
 needs = ["env:ANDROID_HOME"]
 uses = { test-suite = 1 }
 
-# The iOS app's unit bundle (#2865): `make ios-test` is a host-less XCTest bundle on a simulator (no UI test,
-# nothing on a screen) and refuses to run unless CI is set, because the coordinator's Xcode test certificate
-# hangs it; so it runs on GitHub's macOS runner only. mason-run.yml's macOS image has no
-# XcodeGen, so the command installs it when missing.
+# The iOS app's unit bundle (#2865): a host-less XCTest bundle on a simulator (no UI test, nothing on a
+# screen), run by scripts/ios-unit.sh, which the nightly `ios-macos` uses too. It runs on masond's Mac
+# only (2026-12-29, owner): GitHub often had no Mac free and checks waited over 1.5 h. `remote = false`
+# keeps it off GitHub and the nodes; marmot has no XcodeGen on its PATH and its test certificate is
+# untried. Each run makes its own simulator, so several may go at once. `uses` is `compile`, as it
+# builds the app: a `run_check` then does not wait for `test-suite` (a test step's own `uses` still
+# holds). No `ci_jobs`: ios.yml runs no job on the base branch.
+[environment.ios-tools]
+# A Mac that lacks XcodeGen, Xcode or a runtime is an environment problem, charged to no task. A
+# tree from before the script has nothing to ask.
+health = "test ! -f scripts/ios-unit.sh || bash scripts/ios-unit.sh preflight"
+health_timeout = "30s"
+
 [suite.ios-unit]
-github_only = true
-ci_jobs = ["monitor-ios"]
-command = "command -v xcodegen >/dev/null 2>&1 || brew install xcodegen; cd clients/swift && make ios-test"
+remote = false
+env = "ios-tools"
+# A run alone takes minutes; this cuts a hung one on a busy Mac.
+timeout = "30m"
+command = "bash scripts/ios-unit.sh"
 parser = "xctest"
 min_tests = 1
 level = "unit"
-runs_on = "macos-latest"
-uses = { test-suite = 1 }
+uses = { compile = 1 }
 
 [suite.swift-clients]
 # CI job names of the nightly/develop run that prove this suite (#2153, decision 1973).
@@ -335,13 +345,13 @@ level = "nightly"
 uses = { test-suite = 1 }
 
 # The nightly run of the iOS app (2026-12-29, owner), which was a schedule in ios.yml and was often
-# never given a macOS runner: the simulator build, the unit bundle and the Release build. Pull
-# requests and pushes still run ios.yml. Needs XcodeGen, an Xcode with a valid test certificate (27)
+# never given a macOS runner: the simulator build, the unit bundle and the Release build. It is the
+# only check of these on the base branch: pull requests and runs by hand use ios.yml. Needs XcodeGen, an Xcode with a valid test certificate (27)
 # and its iOS simulator runtime. No window is opened.
 [suite.ios-macos]
 remote = false
 timeout = "60m"
-command = 'MASON_NO_GUI=1 bash scripts/ios-nightly.sh'
+command = 'MASON_NO_GUI=1 bash "$PWD/scripts/ios-nightly.sh"'
 parser = "regex"
 pass_regex = '^test (.+) \.\.\. ok$'
 fail_regex = '^test (.+) \.\.\. FAILED$'
@@ -650,7 +660,7 @@ on_red = "develop"
 
 # The base branch's own GitHub CI is watched (s524, decision 0517). `gate = "CI"` is every job in the
 # CI workflow (the watch takes one workflow, or one `workflow/job`): a red there files at once. Other
-# workflows (Android, iOS) are watched with the default agreement. The freeze is off: MASON lands
+# workflows (Android; iOS only when run by hand) are watched with the default agreement. The freeze is off: MASON lands
 # `direct` and fixes its own CI through the pipeline, so freezing on a red gate would stop the tasks
 # that fix it. Turn it on with `freeze_on_gate = true`. It also needs a `[ci]` section of kind
 # `github-actions` in the machine's project file for `mason`.

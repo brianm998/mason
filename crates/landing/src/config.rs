@@ -299,6 +299,9 @@ pub struct LandingConfig {
     /// push. `After` lands a task whose own test step ran on the current base alone, with only
     /// the lint tier and a build, and runs the other tiers on the new tip.
     pub verify: Verify,
+    /// `member_passes = "selection" | "overlap"` (#4446): which of a batch member's passed tests
+    /// landing runs again.
+    pub member_passes: MemberPasses,
     /// `max_unproven` (#4319): under `verify = "after"`, how many landed-alone batches may have no
     /// green or red verdict before the next task is tested before it lands (0: no limit).
     pub max_unproven: usize,
@@ -309,9 +312,45 @@ pub struct LandingConfig {
     pub difficult_max: usize,
     /// `[plan] hotspots` (#3052): globs of files whose change makes a task difficult.
     pub hotspots: Vec<String>,
+    /// `[combine]`: form one large batch of every waiting task that merges when the queue is
+    /// backed up.
+    pub combine: Combine,
     /// Keys this build does not know, skipped by [`parse_lenient`] (a newer MASON's file). Never
     /// set by [`parse`], which refuses them. Each is a sentence for the operator.
     pub ignored: Vec<String>,
+}
+
+/// `[combine]`: when a backed-up queue is landed as one batch ([`crate::backlog`]).
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct Combine {
+    /// Off by default: nothing changes until a project turns it on.
+    pub enabled: bool,
+    /// At least this many eligible tasks must wait, and a combined batch has at least this many.
+    pub min_tasks: usize,
+    /// The oldest eligible task must have waited at least this long.
+    pub min_wait: Duration,
+    /// The normal plan must need at least this many batches.
+    pub min_batches: usize,
+    /// The most tasks in a combined batch.
+    pub max_tasks: usize,
+    /// The most rounds that take a member out of a red combined batch before it is dissolved.
+    pub max_removals: usize,
+    /// After a dissolve no combined batch forms for this long.
+    pub cooldown: Duration,
+}
+
+impl Default for Combine {
+    fn default() -> Self {
+        Combine {
+            enabled: false,
+            min_tasks: 8,
+            min_wait: Duration::from_secs(2 * 3600),
+            min_batches: 4,
+            max_tasks: 20,
+            max_removals: 3,
+            cooldown: Duration::from_secs(6 * 3600),
+        }
+    }
 }
 
 /// When the heavy tiers run for a task that qualifies to land alone.
@@ -329,6 +368,17 @@ impl Verify {
             Verify::After => "after",
         }
     }
+}
+
+/// Which changed files landing picks over to say whether a test a batch member passed runs again.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Default)]
+pub enum MemberPasses {
+    /// Every file that differs between the member's tested tree and the batch's.
+    #[default]
+    Selection,
+    /// Of those, only the files the member changed itself and those the batch wrote by resolving
+    /// a conflict or fixing forward.
+    Overlap,
 }
 
 impl Default for LandingConfig {
@@ -377,10 +427,12 @@ impl Default for LandingConfig {
             ledger_rerun_grace: Duration::from_secs(2 * 3600),
             testing_pause_hint: TestingPauseHint::default(),
             verify: Verify::Before,
+            member_passes: MemberPasses::Selection,
             max_unproven: DEFAULT_MAX_UNPROVEN,
             predict_jobs: DEFAULT_PREDICT_JOBS,
             difficult_max: DEFAULT_DIFFICULT_MAX,
             hotspots: vec![],
+            combine: Combine::default(),
             ignored: vec![],
         }
     }
@@ -524,8 +576,10 @@ pub const TOP: &[&str] = &[
     "ledger_rerun_grace",
     "testing_pause_hint",
     "verify",
+    "member_passes",
     "max_unproven",
     "plan",
+    "combine",
 ];
 
 /// Read a `landing.toml`. `Err` lists every problem, each naming its key.
@@ -598,6 +652,11 @@ fn parse_with(text: &str, lenient: bool) -> Result<LandingConfig, Vec<String>> {
                 Some("before") => c.verify = Verify::Before,
                 Some("after") => c.verify = Verify::After,
                 _ => p.push("verify: must be \"before\" or \"after\"".into()),
+            },
+            "member_passes" => match v.as_str() {
+                Some("selection") => c.member_passes = MemberPasses::Selection,
+                Some("overlap") => c.member_passes = MemberPasses::Overlap,
+                _ => p.push("member_passes: must be \"selection\" or \"overlap\"".into()),
             },
             "max_unproven" => match v.as_integer() {
                 Some(n) if n >= 0 => c.max_unproven = n as usize,
@@ -816,6 +875,65 @@ fn parse_with(text: &str, lenient: bool) -> Result<LandingConfig, Vec<String>> {
                     }
                 }
                 None => p.push("plan: must be a table".into()),
+            },
+            "combine" => match v.as_table_like() {
+                Some(t) => {
+                    for (ck, cv) in t.iter() {
+                        let number = |lo: i64, hi: i64| {
+                            cv.as_integer()
+                                .filter(|n| (lo..=hi).contains(n))
+                                .map(|n| n as usize)
+                        };
+                        let span = || cv.as_str().and_then(parse_duration);
+                        match ck {
+                            "enabled" => match cv.as_bool() {
+                                Some(b) => c.combine.enabled = b,
+                                None => p.push("combine.enabled: must be true or false".into()),
+                            },
+                            "min_tasks" => match number(2, 1000) {
+                                Some(n) => c.combine.min_tasks = n,
+                                None => p.push(
+                                    "combine.min_tasks: must be a whole number from 2 to 1000"
+                                        .into(),
+                                ),
+                            },
+                            "min_wait" => match span() {
+                                Some(d) => c.combine.min_wait = d,
+                                None => p.push("combine.min_wait: must be a duration (0s allowed)".into()),
+                            },
+                            "min_batches" => match number(1, 1000) {
+                                Some(n) => c.combine.min_batches = n,
+                                None => p.push(
+                                    "combine.min_batches: must be a whole number from 1 to 1000"
+                                        .into(),
+                                ),
+                            },
+                            "max_tasks" => match number(2, 1000) {
+                                Some(n) => c.combine.max_tasks = n,
+                                None => p.push(
+                                    "combine.max_tasks: must be a whole number from 2 to 1000"
+                                        .into(),
+                                ),
+                            },
+                            "max_removals" => match number(0, 20) {
+                                Some(n) => c.combine.max_removals = n,
+                                None => p.push(
+                                    "combine.max_removals: must be a whole number from 0 to 20"
+                                        .into(),
+                                ),
+                            },
+                            "cooldown" => match span() {
+                                Some(d) => c.combine.cooldown = d,
+                                None => p.push("combine.cooldown: must be a duration (0s allowed)".into()),
+                            },
+                            other => unknown.push(format!(
+                                "combine: unknown key `{other}`; the keys are enabled, min_tasks, \
+                                 min_wait, min_batches, max_tasks, max_removals, cooldown"
+                            )),
+                        }
+                    }
+                }
+                None => p.push("combine: must be a table".into()),
             },
             "tier" => match v.as_array_of_tables() {
                 Some(tables) => {
@@ -1069,6 +1187,9 @@ fn parse_with(text: &str, lenient: bool) -> Result<LandingConfig, Vec<String>> {
 /// two non-CI modes refuse them, pointing to the CI version of themselves.
 pub fn validate(c: &LandingConfig) -> Vec<String> {
     let mut p = vec![];
+    if c.combine.max_tasks < c.combine.min_tasks {
+        p.push("combine.max_tasks: must not be smaller than combine.min_tasks".into());
+    }
     for t in &c.tiers {
         if t.ci.is_some() && !c.mode.uses_ci() {
             p.push(format!(
@@ -1332,6 +1453,43 @@ mod tests {
             "{e:?}"
         );
         assert!(parse("floor_where = 1\n").is_err());
+    }
+
+    #[test]
+    fn combine_is_off_by_default_and_its_values_are_checked() {
+        let d = parse("").unwrap().combine;
+        assert_eq!(d, Combine::default());
+        assert!(!d.enabled);
+        assert_eq!(
+            (d.min_tasks, d.min_batches, d.max_tasks, d.max_removals),
+            (8, 4, 20, 3)
+        );
+        assert_eq!((d.min_wait.as_secs(), d.cooldown.as_secs()), (7200, 21600));
+        let c = parse(
+            "[combine]\nenabled = true\nmin_tasks = 3\nmin_wait = \"0s\"\nmin_batches = 2\n\
+             max_tasks = 5\nmax_removals = 0\ncooldown = \"1h\"\n",
+        )
+        .unwrap()
+        .combine;
+        assert!(c.enabled);
+        assert_eq!(
+            (c.min_tasks, c.min_batches, c.max_tasks, c.max_removals),
+            (3, 2, 5, 0)
+        );
+        assert_eq!((c.min_wait.as_secs(), c.cooldown.as_secs()), (0, 3600));
+        for (bad, key) in [
+            ("enabled = 1", "combine.enabled"),
+            ("min_tasks = 1", "combine.min_tasks"),
+            ("min_wait = \"soon\"", "combine.min_wait"),
+            ("min_batches = 0", "combine.min_batches"),
+            ("max_tasks = 4", "combine.max_tasks"),
+            ("max_removals = -1", "combine.max_removals"),
+            ("cooldown = 6", "combine.cooldown"),
+            ("size = 6", "combine"),
+        ] {
+            let err = parse(&format!("[combine]\n{bad}\n")).unwrap_err();
+            assert!(err.iter().any(|e| e.contains(key)), "{bad}: {err:?}");
+        }
     }
 
     #[test]
