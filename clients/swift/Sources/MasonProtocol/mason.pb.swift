@@ -7779,6 +7779,290 @@ public nonisolated struct Mason_V1_ProviderStatus: @unchecked Sendable {
   fileprivate var _storage = _StorageClass.defaultInstance
 }
 
+/// `GET /providers/live` (task 4743): what each local model account's server, process and GPU do
+/// now. A figure is there only with its `has_*` flag; one nobody gave is absent, never 0.
+public nonisolated struct Mason_V1_ProviderLiveView: Sendable {
+  // SwiftProtobuf.Message conformance is added in an extension below. See the
+  // `Message` and `Message+*Additions` files in the SwiftProtobuf library for
+  // methods supported on all messages.
+
+  public var providers: [Mason_V1_ProviderLive] = []
+
+  public var unknownFields = SwiftProtobuf.UnknownStorage()
+
+  public init() {}
+}
+
+/// One point of the last 10 minutes.
+public nonisolated struct Mason_V1_ProviderLivePoint: Sendable {
+  // SwiftProtobuf.Message conformance is added in an extension below. See the
+  // `Message` and `Message+*Additions` files in the SwiftProtobuf library for
+  // methods supported on all messages.
+
+  public var atMs: UInt64 = 0
+
+  public var hasGpu_p: Bool = false
+
+  /// the server process's share of the GPU
+  public var gpuPercent: Double = 0
+
+  public var hasCpu_p: Bool = false
+
+  /// the server process's share of the whole machine
+  public var cpuPercent: Double = 0
+
+  public var unknownFields = SwiftProtobuf.UnknownStorage()
+
+  public init() {}
+}
+
+public nonisolated struct Mason_V1_ProviderLive: @unchecked Sendable {
+  // SwiftProtobuf.Message conformance is added in an extension below. See the
+  // `Message` and `Message+*Additions` files in the SwiftProtobuf library for
+  // methods supported on all messages.
+
+  public var name: String {
+    get {_storage._name}
+    set {_uniqueStorage()._name = newValue}
+  }
+
+  public var up: Bool {
+    get {_storage._up}
+    set {_uniqueStorage()._up = newValue}
+  }
+
+  /// why the server is not answering; "" when up
+  public var downReason: String {
+    get {_storage._downReason}
+    set {_uniqueStorage()._downReason = newValue}
+  }
+
+  /// when the figures were read
+  public var atMs: UInt64 {
+    get {_storage._atMs}
+    set {_uniqueStorage()._atMs = newValue}
+  }
+
+  /// "just now", "as of 2 min ago"
+  public var age: String {
+    get {_storage._age}
+    set {_uniqueStorage()._age = newValue}
+  }
+
+  /// The server's own figures.
+  public var hasModelLoaded_p: Bool {
+    get {_storage._hasModelLoaded_p}
+    set {_uniqueStorage()._hasModelLoaded_p = newValue}
+  }
+
+  public var modelLoaded: Bool {
+    get {_storage._modelLoaded}
+    set {_uniqueStorage()._modelLoaded = newValue}
+  }
+
+  public var loadedModels: [String] {
+    get {_storage._loadedModels}
+    set {_uniqueStorage()._loadedModels = newValue}
+  }
+
+  public var hasUptime_p: Bool {
+    get {_storage._hasUptime_p}
+    set {_uniqueStorage()._hasUptime_p = newValue}
+  }
+
+  public var uptimeSeconds: UInt64 {
+    get {_storage._uptimeSeconds}
+    set {_uniqueStorage()._uptimeSeconds = newValue}
+  }
+
+  public var hasRequestsRunning_p: Bool {
+    get {_storage._hasRequestsRunning_p}
+    set {_uniqueStorage()._hasRequestsRunning_p = newValue}
+  }
+
+  public var requestsRunning: UInt32 {
+    get {_storage._requestsRunning}
+    set {_uniqueStorage()._requestsRunning = newValue}
+  }
+
+  public var hasRequestsWaiting_p: Bool {
+    get {_storage._hasRequestsWaiting_p}
+    set {_uniqueStorage()._hasRequestsWaiting_p = newValue}
+  }
+
+  public var requestsWaiting: UInt32 {
+    get {_storage._requestsWaiting}
+    set {_uniqueStorage()._requestsWaiting = newValue}
+  }
+
+  public var hasMemoryUsed_p: Bool {
+    get {_storage._hasMemoryUsed_p}
+    set {_uniqueStorage()._hasMemoryUsed_p = newValue}
+  }
+
+  public var memoryUsedBytes: UInt64 {
+    get {_storage._memoryUsedBytes}
+    set {_uniqueStorage()._memoryUsedBytes = newValue}
+  }
+
+  public var hasMemoryMax_p: Bool {
+    get {_storage._hasMemoryMax_p}
+    set {_uniqueStorage()._hasMemoryMax_p = newValue}
+  }
+
+  public var memoryMaxBytes: UInt64 {
+    get {_storage._memoryMaxBytes}
+    set {_uniqueStorage()._memoryMaxBytes = newValue}
+  }
+
+  public var hasGenerationTps_p: Bool {
+    get {_storage._hasGenerationTps_p}
+    set {_uniqueStorage()._hasGenerationTps_p = newValue}
+  }
+
+  /// the server's own average, tokens a second
+  public var generationTps: Double {
+    get {_storage._generationTps}
+    set {_uniqueStorage()._generationTps = newValue}
+  }
+
+  public var hasPromptTps_p: Bool {
+    get {_storage._hasPromptTps_p}
+    set {_uniqueStorage()._hasPromptTps_p = newValue}
+  }
+
+  public var promptTps: Double {
+    get {_storage._promptTps}
+    set {_uniqueStorage()._promptTps = newValue}
+  }
+
+  public var hasLastGenerationTps_p: Bool {
+    get {_storage._hasLastGenerationTps_p}
+    set {_uniqueStorage()._hasLastGenerationTps_p = newValue}
+  }
+
+  /// over the last finished stretch, from the server's totals
+  public var lastGenerationTps: Double {
+    get {_storage._lastGenerationTps}
+    set {_uniqueStorage()._lastGenerationTps = newValue}
+  }
+
+  public var hasLastPromptTps_p: Bool {
+    get {_storage._hasLastPromptTps_p}
+    set {_uniqueStorage()._hasLastPromptTps_p = newValue}
+  }
+
+  public var lastPromptTps: Double {
+    get {_storage._lastPromptTps}
+    set {_uniqueStorage()._lastPromptTps = newValue}
+  }
+
+  public var hasCacheShare_p: Bool {
+    get {_storage._hasCacheShare_p}
+    set {_uniqueStorage()._hasCacheShare_p = newValue}
+  }
+
+  /// 0 to 1: how much of the prompt came from the cache
+  public var cacheShare: Double {
+    get {_storage._cacheShare}
+    set {_uniqueStorage()._cacheShare = newValue}
+  }
+
+  /// The server's process and its children, on this machine only.
+  public var hasCpu_p: Bool {
+    get {_storage._hasCpu_p}
+    set {_uniqueStorage()._hasCpu_p = newValue}
+  }
+
+  /// of the whole machine
+  public var cpuPercent: Double {
+    get {_storage._cpuPercent}
+    set {_uniqueStorage()._cpuPercent = newValue}
+  }
+
+  public var cpuCoresUsed: Double {
+    get {_storage._cpuCoresUsed}
+    set {_uniqueStorage()._cpuCoresUsed = newValue}
+  }
+
+  public var cores: UInt32 {
+    get {_storage._cores}
+    set {_uniqueStorage()._cores = newValue}
+  }
+
+  public var hasProcessMemory_p: Bool {
+    get {_storage._hasProcessMemory_p}
+    set {_uniqueStorage()._hasProcessMemory_p = newValue}
+  }
+
+  public var processMemoryBytes: UInt64 {
+    get {_storage._processMemoryBytes}
+    set {_uniqueStorage()._processMemoryBytes = newValue}
+  }
+
+  public var hasGpu_p: Bool {
+    get {_storage._hasGpu_p}
+    set {_uniqueStorage()._hasGpu_p = newValue}
+  }
+
+  public var gpuPercent: Double {
+    get {_storage._gpuPercent}
+    set {_uniqueStorage()._gpuPercent = newValue}
+  }
+
+  /// why the process figures are absent; "" otherwise
+  public var notMeasuredReason: String {
+    get {_storage._notMeasuredReason}
+    set {_uniqueStorage()._notMeasuredReason = newValue}
+  }
+
+  public var hasMachineGpu_p: Bool {
+    get {_storage._hasMachineGpu_p}
+    set {_uniqueStorage()._hasMachineGpu_p = newValue}
+  }
+
+  /// this machine's `Device Utilization %`
+  public var machineGpuPercent: Double {
+    get {_storage._machineGpuPercent}
+    set {_uniqueStorage()._machineGpuPercent = newValue}
+  }
+
+  /// The current session's context.
+  public var hasContext_p: Bool {
+    get {_storage._hasContext_p}
+    set {_uniqueStorage()._hasContext_p = newValue}
+  }
+
+  public var contextUsed: UInt64 {
+    get {_storage._contextUsed}
+    set {_uniqueStorage()._contextUsed = newValue}
+  }
+
+  /// the account's `context`; 0 when it has none
+  public var contextLimit: UInt64 {
+    get {_storage._contextLimit}
+    set {_uniqueStorage()._contextLimit = newValue}
+  }
+
+  /// Other accounts served by the same process: its CPU and GPU figures are not split.
+  public var sharedWith: [String] {
+    get {_storage._sharedWith}
+    set {_uniqueStorage()._sharedWith = newValue}
+  }
+
+  /// oldest first
+  public var points: [Mason_V1_ProviderLivePoint] {
+    get {_storage._points}
+    set {_uniqueStorage()._points = newValue}
+  }
+
+  public var unknownFields = SwiftProtobuf.UnknownStorage()
+
+  public init() {}
+
+  fileprivate var _storage = _StorageClass.defaultInstance
+}
+
 /// One task on an account (task 2179).
 public nonisolated struct Mason_V1_ProviderTask: Sendable {
   // SwiftProtobuf.Message conformance is added in an extension below. See the
@@ -22878,6 +23162,453 @@ nonisolated extension Mason_V1_ProviderStatus: SwiftProtobuf.Message, SwiftProto
         if _storage._label != rhs_storage._label {return false}
         if _storage._level != rhs_storage._level {return false}
         if _storage._levelText != rhs_storage._levelText {return false}
+        return true
+      }
+      if !storagesAreEqual {return false}
+    }
+    if lhs.unknownFields != rhs.unknownFields {return false}
+    return true
+  }
+}
+
+nonisolated extension Mason_V1_ProviderLiveView: SwiftProtobuf.Message, SwiftProtobuf._MessageImplementationBase, SwiftProtobuf._ProtoNameProviding {
+  public static let protoMessageName: String = _protobuf_package + ".ProviderLiveView"
+  public static let _protobuf_nameMap = SwiftProtobuf._NameMap(bytecode: "\0\u{1}providers\0")
+
+  public mutating func decodeMessage<D: SwiftProtobuf.Decoder>(decoder: inout D) throws {
+    while let fieldNumber = try decoder.nextFieldNumber() {
+      // The use of inline closures is to circumvent an issue where the compiler
+      // allocates stack space for every case branch when no optimizations are
+      // enabled. https://github.com/apple/swift-protobuf/issues/1034
+      switch fieldNumber {
+      case 1: try { try decoder.decodeRepeatedMessageField(value: &self.providers) }()
+      default: break
+      }
+    }
+  }
+
+  public func traverse<V: SwiftProtobuf.Visitor>(visitor: inout V) throws {
+    if !self.providers.isEmpty {
+      try visitor.visitRepeatedMessageField(value: self.providers, fieldNumber: 1)
+    }
+    try unknownFields.traverse(visitor: &visitor)
+  }
+
+  public static func ==(lhs: Mason_V1_ProviderLiveView, rhs: Mason_V1_ProviderLiveView) -> Bool {
+    if lhs.providers != rhs.providers {return false}
+    if lhs.unknownFields != rhs.unknownFields {return false}
+    return true
+  }
+}
+
+nonisolated extension Mason_V1_ProviderLivePoint: SwiftProtobuf.Message, SwiftProtobuf._MessageImplementationBase, SwiftProtobuf._ProtoNameProviding {
+  public static let protoMessageName: String = _protobuf_package + ".ProviderLivePoint"
+  public static let _protobuf_nameMap = SwiftProtobuf._NameMap(bytecode: "\0\u{3}at_ms\0\u{3}has_gpu\0\u{3}gpu_percent\0\u{3}has_cpu\0\u{3}cpu_percent\0")
+
+  public mutating func decodeMessage<D: SwiftProtobuf.Decoder>(decoder: inout D) throws {
+    while let fieldNumber = try decoder.nextFieldNumber() {
+      // The use of inline closures is to circumvent an issue where the compiler
+      // allocates stack space for every case branch when no optimizations are
+      // enabled. https://github.com/apple/swift-protobuf/issues/1034
+      switch fieldNumber {
+      case 1: try { try decoder.decodeSingularUInt64Field(value: &self.atMs) }()
+      case 2: try { try decoder.decodeSingularBoolField(value: &self.hasGpu_p) }()
+      case 3: try { try decoder.decodeSingularDoubleField(value: &self.gpuPercent) }()
+      case 4: try { try decoder.decodeSingularBoolField(value: &self.hasCpu_p) }()
+      case 5: try { try decoder.decodeSingularDoubleField(value: &self.cpuPercent) }()
+      default: break
+      }
+    }
+  }
+
+  public func traverse<V: SwiftProtobuf.Visitor>(visitor: inout V) throws {
+    if self.atMs != 0 {
+      try visitor.visitSingularUInt64Field(value: self.atMs, fieldNumber: 1)
+    }
+    if self.hasGpu_p != false {
+      try visitor.visitSingularBoolField(value: self.hasGpu_p, fieldNumber: 2)
+    }
+    if self.gpuPercent.bitPattern != 0 {
+      try visitor.visitSingularDoubleField(value: self.gpuPercent, fieldNumber: 3)
+    }
+    if self.hasCpu_p != false {
+      try visitor.visitSingularBoolField(value: self.hasCpu_p, fieldNumber: 4)
+    }
+    if self.cpuPercent.bitPattern != 0 {
+      try visitor.visitSingularDoubleField(value: self.cpuPercent, fieldNumber: 5)
+    }
+    try unknownFields.traverse(visitor: &visitor)
+  }
+
+  public static func ==(lhs: Mason_V1_ProviderLivePoint, rhs: Mason_V1_ProviderLivePoint) -> Bool {
+    if lhs.atMs != rhs.atMs {return false}
+    if lhs.hasGpu_p != rhs.hasGpu_p {return false}
+    if lhs.gpuPercent != rhs.gpuPercent {return false}
+    if lhs.hasCpu_p != rhs.hasCpu_p {return false}
+    if lhs.cpuPercent != rhs.cpuPercent {return false}
+    if lhs.unknownFields != rhs.unknownFields {return false}
+    return true
+  }
+}
+
+nonisolated extension Mason_V1_ProviderLive: SwiftProtobuf.Message, SwiftProtobuf._MessageImplementationBase, SwiftProtobuf._ProtoNameProviding {
+  public static let protoMessageName: String = _protobuf_package + ".ProviderLive"
+  public static let _protobuf_nameMap = SwiftProtobuf._NameMap(bytecode: "\0\u{1}name\0\u{1}up\0\u{3}down_reason\0\u{3}at_ms\0\u{1}age\0\u{3}has_model_loaded\0\u{3}model_loaded\0\u{3}loaded_models\0\u{3}has_uptime\0\u{3}uptime_seconds\0\u{3}has_requests_running\0\u{3}requests_running\0\u{3}has_requests_waiting\0\u{3}requests_waiting\0\u{3}has_memory_used\0\u{3}memory_used_bytes\0\u{3}has_memory_max\0\u{3}memory_max_bytes\0\u{3}has_generation_tps\0\u{3}generation_tps\0\u{3}has_prompt_tps\0\u{3}prompt_tps\0\u{3}has_last_generation_tps\0\u{3}last_generation_tps\0\u{3}has_last_prompt_tps\0\u{3}last_prompt_tps\0\u{3}has_cache_share\0\u{3}cache_share\0\u{3}has_cpu\0\u{3}cpu_percent\0\u{3}cpu_cores_used\0\u{1}cores\0\u{3}has_process_memory\0\u{3}process_memory_bytes\0\u{3}has_gpu\0\u{3}gpu_percent\0\u{3}not_measured_reason\0\u{3}has_machine_gpu\0\u{3}machine_gpu_percent\0\u{3}has_context\0\u{3}context_used\0\u{3}context_limit\0\u{3}shared_with\0\u{1}points\0")
+
+  fileprivate class _StorageClass {
+    var _name: String = String()
+    var _up: Bool = false
+    var _downReason: String = String()
+    var _atMs: UInt64 = 0
+    var _age: String = String()
+    var _hasModelLoaded_p: Bool = false
+    var _modelLoaded: Bool = false
+    var _loadedModels: [String] = []
+    var _hasUptime_p: Bool = false
+    var _uptimeSeconds: UInt64 = 0
+    var _hasRequestsRunning_p: Bool = false
+    var _requestsRunning: UInt32 = 0
+    var _hasRequestsWaiting_p: Bool = false
+    var _requestsWaiting: UInt32 = 0
+    var _hasMemoryUsed_p: Bool = false
+    var _memoryUsedBytes: UInt64 = 0
+    var _hasMemoryMax_p: Bool = false
+    var _memoryMaxBytes: UInt64 = 0
+    var _hasGenerationTps_p: Bool = false
+    var _generationTps: Double = 0
+    var _hasPromptTps_p: Bool = false
+    var _promptTps: Double = 0
+    var _hasLastGenerationTps_p: Bool = false
+    var _lastGenerationTps: Double = 0
+    var _hasLastPromptTps_p: Bool = false
+    var _lastPromptTps: Double = 0
+    var _hasCacheShare_p: Bool = false
+    var _cacheShare: Double = 0
+    var _hasCpu_p: Bool = false
+    var _cpuPercent: Double = 0
+    var _cpuCoresUsed: Double = 0
+    var _cores: UInt32 = 0
+    var _hasProcessMemory_p: Bool = false
+    var _processMemoryBytes: UInt64 = 0
+    var _hasGpu_p: Bool = false
+    var _gpuPercent: Double = 0
+    var _notMeasuredReason: String = String()
+    var _hasMachineGpu_p: Bool = false
+    var _machineGpuPercent: Double = 0
+    var _hasContext_p: Bool = false
+    var _contextUsed: UInt64 = 0
+    var _contextLimit: UInt64 = 0
+    var _sharedWith: [String] = []
+    var _points: [Mason_V1_ProviderLivePoint] = []
+
+      // This property is used as the initial default value for new instances of the type.
+      // The type itself is protecting the reference to its storage via CoW semantics.
+      // This will force a copy to be made of this reference when the first mutation occurs;
+      // hence, it is safe to mark this as `nonisolated(unsafe)`.
+      static nonisolated(unsafe) let defaultInstance = _StorageClass()
+
+    private init() {}
+
+    init(copying source: _StorageClass) {
+      _name = source._name
+      _up = source._up
+      _downReason = source._downReason
+      _atMs = source._atMs
+      _age = source._age
+      _hasModelLoaded_p = source._hasModelLoaded_p
+      _modelLoaded = source._modelLoaded
+      _loadedModels = source._loadedModels
+      _hasUptime_p = source._hasUptime_p
+      _uptimeSeconds = source._uptimeSeconds
+      _hasRequestsRunning_p = source._hasRequestsRunning_p
+      _requestsRunning = source._requestsRunning
+      _hasRequestsWaiting_p = source._hasRequestsWaiting_p
+      _requestsWaiting = source._requestsWaiting
+      _hasMemoryUsed_p = source._hasMemoryUsed_p
+      _memoryUsedBytes = source._memoryUsedBytes
+      _hasMemoryMax_p = source._hasMemoryMax_p
+      _memoryMaxBytes = source._memoryMaxBytes
+      _hasGenerationTps_p = source._hasGenerationTps_p
+      _generationTps = source._generationTps
+      _hasPromptTps_p = source._hasPromptTps_p
+      _promptTps = source._promptTps
+      _hasLastGenerationTps_p = source._hasLastGenerationTps_p
+      _lastGenerationTps = source._lastGenerationTps
+      _hasLastPromptTps_p = source._hasLastPromptTps_p
+      _lastPromptTps = source._lastPromptTps
+      _hasCacheShare_p = source._hasCacheShare_p
+      _cacheShare = source._cacheShare
+      _hasCpu_p = source._hasCpu_p
+      _cpuPercent = source._cpuPercent
+      _cpuCoresUsed = source._cpuCoresUsed
+      _cores = source._cores
+      _hasProcessMemory_p = source._hasProcessMemory_p
+      _processMemoryBytes = source._processMemoryBytes
+      _hasGpu_p = source._hasGpu_p
+      _gpuPercent = source._gpuPercent
+      _notMeasuredReason = source._notMeasuredReason
+      _hasMachineGpu_p = source._hasMachineGpu_p
+      _machineGpuPercent = source._machineGpuPercent
+      _hasContext_p = source._hasContext_p
+      _contextUsed = source._contextUsed
+      _contextLimit = source._contextLimit
+      _sharedWith = source._sharedWith
+      _points = source._points
+    }
+  }
+
+  fileprivate mutating func _uniqueStorage() -> _StorageClass {
+    if !isKnownUniquelyReferenced(&_storage) {
+      _storage = _StorageClass(copying: _storage)
+    }
+    return _storage
+  }
+
+  public mutating func decodeMessage<D: SwiftProtobuf.Decoder>(decoder: inout D) throws {
+    _ = _uniqueStorage()
+    try withExtendedLifetime(_storage) { (_storage: _StorageClass) in
+      while let fieldNumber = try decoder.nextFieldNumber() {
+        // The use of inline closures is to circumvent an issue where the compiler
+        // allocates stack space for every case branch when no optimizations are
+        // enabled. https://github.com/apple/swift-protobuf/issues/1034
+        switch fieldNumber {
+        case 1: try { try decoder.decodeSingularStringField(value: &_storage._name) }()
+        case 2: try { try decoder.decodeSingularBoolField(value: &_storage._up) }()
+        case 3: try { try decoder.decodeSingularStringField(value: &_storage._downReason) }()
+        case 4: try { try decoder.decodeSingularUInt64Field(value: &_storage._atMs) }()
+        case 5: try { try decoder.decodeSingularStringField(value: &_storage._age) }()
+        case 6: try { try decoder.decodeSingularBoolField(value: &_storage._hasModelLoaded_p) }()
+        case 7: try { try decoder.decodeSingularBoolField(value: &_storage._modelLoaded) }()
+        case 8: try { try decoder.decodeRepeatedStringField(value: &_storage._loadedModels) }()
+        case 9: try { try decoder.decodeSingularBoolField(value: &_storage._hasUptime_p) }()
+        case 10: try { try decoder.decodeSingularUInt64Field(value: &_storage._uptimeSeconds) }()
+        case 11: try { try decoder.decodeSingularBoolField(value: &_storage._hasRequestsRunning_p) }()
+        case 12: try { try decoder.decodeSingularUInt32Field(value: &_storage._requestsRunning) }()
+        case 13: try { try decoder.decodeSingularBoolField(value: &_storage._hasRequestsWaiting_p) }()
+        case 14: try { try decoder.decodeSingularUInt32Field(value: &_storage._requestsWaiting) }()
+        case 15: try { try decoder.decodeSingularBoolField(value: &_storage._hasMemoryUsed_p) }()
+        case 16: try { try decoder.decodeSingularUInt64Field(value: &_storage._memoryUsedBytes) }()
+        case 17: try { try decoder.decodeSingularBoolField(value: &_storage._hasMemoryMax_p) }()
+        case 18: try { try decoder.decodeSingularUInt64Field(value: &_storage._memoryMaxBytes) }()
+        case 19: try { try decoder.decodeSingularBoolField(value: &_storage._hasGenerationTps_p) }()
+        case 20: try { try decoder.decodeSingularDoubleField(value: &_storage._generationTps) }()
+        case 21: try { try decoder.decodeSingularBoolField(value: &_storage._hasPromptTps_p) }()
+        case 22: try { try decoder.decodeSingularDoubleField(value: &_storage._promptTps) }()
+        case 23: try { try decoder.decodeSingularBoolField(value: &_storage._hasLastGenerationTps_p) }()
+        case 24: try { try decoder.decodeSingularDoubleField(value: &_storage._lastGenerationTps) }()
+        case 25: try { try decoder.decodeSingularBoolField(value: &_storage._hasLastPromptTps_p) }()
+        case 26: try { try decoder.decodeSingularDoubleField(value: &_storage._lastPromptTps) }()
+        case 27: try { try decoder.decodeSingularBoolField(value: &_storage._hasCacheShare_p) }()
+        case 28: try { try decoder.decodeSingularDoubleField(value: &_storage._cacheShare) }()
+        case 29: try { try decoder.decodeSingularBoolField(value: &_storage._hasCpu_p) }()
+        case 30: try { try decoder.decodeSingularDoubleField(value: &_storage._cpuPercent) }()
+        case 31: try { try decoder.decodeSingularDoubleField(value: &_storage._cpuCoresUsed) }()
+        case 32: try { try decoder.decodeSingularUInt32Field(value: &_storage._cores) }()
+        case 33: try { try decoder.decodeSingularBoolField(value: &_storage._hasProcessMemory_p) }()
+        case 34: try { try decoder.decodeSingularUInt64Field(value: &_storage._processMemoryBytes) }()
+        case 35: try { try decoder.decodeSingularBoolField(value: &_storage._hasGpu_p) }()
+        case 36: try { try decoder.decodeSingularDoubleField(value: &_storage._gpuPercent) }()
+        case 37: try { try decoder.decodeSingularStringField(value: &_storage._notMeasuredReason) }()
+        case 38: try { try decoder.decodeSingularBoolField(value: &_storage._hasMachineGpu_p) }()
+        case 39: try { try decoder.decodeSingularDoubleField(value: &_storage._machineGpuPercent) }()
+        case 40: try { try decoder.decodeSingularBoolField(value: &_storage._hasContext_p) }()
+        case 41: try { try decoder.decodeSingularUInt64Field(value: &_storage._contextUsed) }()
+        case 42: try { try decoder.decodeSingularUInt64Field(value: &_storage._contextLimit) }()
+        case 43: try { try decoder.decodeRepeatedStringField(value: &_storage._sharedWith) }()
+        case 44: try { try decoder.decodeRepeatedMessageField(value: &_storage._points) }()
+        default: break
+        }
+      }
+    }
+  }
+
+  public func traverse<V: SwiftProtobuf.Visitor>(visitor: inout V) throws {
+    try withExtendedLifetime(_storage) { (_storage: _StorageClass) in
+      if !_storage._name.isEmpty {
+        try visitor.visitSingularStringField(value: _storage._name, fieldNumber: 1)
+      }
+      if _storage._up != false {
+        try visitor.visitSingularBoolField(value: _storage._up, fieldNumber: 2)
+      }
+      if !_storage._downReason.isEmpty {
+        try visitor.visitSingularStringField(value: _storage._downReason, fieldNumber: 3)
+      }
+      if _storage._atMs != 0 {
+        try visitor.visitSingularUInt64Field(value: _storage._atMs, fieldNumber: 4)
+      }
+      if !_storage._age.isEmpty {
+        try visitor.visitSingularStringField(value: _storage._age, fieldNumber: 5)
+      }
+      if _storage._hasModelLoaded_p != false {
+        try visitor.visitSingularBoolField(value: _storage._hasModelLoaded_p, fieldNumber: 6)
+      }
+      if _storage._modelLoaded != false {
+        try visitor.visitSingularBoolField(value: _storage._modelLoaded, fieldNumber: 7)
+      }
+      if !_storage._loadedModels.isEmpty {
+        try visitor.visitRepeatedStringField(value: _storage._loadedModels, fieldNumber: 8)
+      }
+      if _storage._hasUptime_p != false {
+        try visitor.visitSingularBoolField(value: _storage._hasUptime_p, fieldNumber: 9)
+      }
+      if _storage._uptimeSeconds != 0 {
+        try visitor.visitSingularUInt64Field(value: _storage._uptimeSeconds, fieldNumber: 10)
+      }
+      if _storage._hasRequestsRunning_p != false {
+        try visitor.visitSingularBoolField(value: _storage._hasRequestsRunning_p, fieldNumber: 11)
+      }
+      if _storage._requestsRunning != 0 {
+        try visitor.visitSingularUInt32Field(value: _storage._requestsRunning, fieldNumber: 12)
+      }
+      if _storage._hasRequestsWaiting_p != false {
+        try visitor.visitSingularBoolField(value: _storage._hasRequestsWaiting_p, fieldNumber: 13)
+      }
+      if _storage._requestsWaiting != 0 {
+        try visitor.visitSingularUInt32Field(value: _storage._requestsWaiting, fieldNumber: 14)
+      }
+      if _storage._hasMemoryUsed_p != false {
+        try visitor.visitSingularBoolField(value: _storage._hasMemoryUsed_p, fieldNumber: 15)
+      }
+      if _storage._memoryUsedBytes != 0 {
+        try visitor.visitSingularUInt64Field(value: _storage._memoryUsedBytes, fieldNumber: 16)
+      }
+      if _storage._hasMemoryMax_p != false {
+        try visitor.visitSingularBoolField(value: _storage._hasMemoryMax_p, fieldNumber: 17)
+      }
+      if _storage._memoryMaxBytes != 0 {
+        try visitor.visitSingularUInt64Field(value: _storage._memoryMaxBytes, fieldNumber: 18)
+      }
+      if _storage._hasGenerationTps_p != false {
+        try visitor.visitSingularBoolField(value: _storage._hasGenerationTps_p, fieldNumber: 19)
+      }
+      if _storage._generationTps.bitPattern != 0 {
+        try visitor.visitSingularDoubleField(value: _storage._generationTps, fieldNumber: 20)
+      }
+      if _storage._hasPromptTps_p != false {
+        try visitor.visitSingularBoolField(value: _storage._hasPromptTps_p, fieldNumber: 21)
+      }
+      if _storage._promptTps.bitPattern != 0 {
+        try visitor.visitSingularDoubleField(value: _storage._promptTps, fieldNumber: 22)
+      }
+      if _storage._hasLastGenerationTps_p != false {
+        try visitor.visitSingularBoolField(value: _storage._hasLastGenerationTps_p, fieldNumber: 23)
+      }
+      if _storage._lastGenerationTps.bitPattern != 0 {
+        try visitor.visitSingularDoubleField(value: _storage._lastGenerationTps, fieldNumber: 24)
+      }
+      if _storage._hasLastPromptTps_p != false {
+        try visitor.visitSingularBoolField(value: _storage._hasLastPromptTps_p, fieldNumber: 25)
+      }
+      if _storage._lastPromptTps.bitPattern != 0 {
+        try visitor.visitSingularDoubleField(value: _storage._lastPromptTps, fieldNumber: 26)
+      }
+      if _storage._hasCacheShare_p != false {
+        try visitor.visitSingularBoolField(value: _storage._hasCacheShare_p, fieldNumber: 27)
+      }
+      if _storage._cacheShare.bitPattern != 0 {
+        try visitor.visitSingularDoubleField(value: _storage._cacheShare, fieldNumber: 28)
+      }
+      if _storage._hasCpu_p != false {
+        try visitor.visitSingularBoolField(value: _storage._hasCpu_p, fieldNumber: 29)
+      }
+      if _storage._cpuPercent.bitPattern != 0 {
+        try visitor.visitSingularDoubleField(value: _storage._cpuPercent, fieldNumber: 30)
+      }
+      if _storage._cpuCoresUsed.bitPattern != 0 {
+        try visitor.visitSingularDoubleField(value: _storage._cpuCoresUsed, fieldNumber: 31)
+      }
+      if _storage._cores != 0 {
+        try visitor.visitSingularUInt32Field(value: _storage._cores, fieldNumber: 32)
+      }
+      if _storage._hasProcessMemory_p != false {
+        try visitor.visitSingularBoolField(value: _storage._hasProcessMemory_p, fieldNumber: 33)
+      }
+      if _storage._processMemoryBytes != 0 {
+        try visitor.visitSingularUInt64Field(value: _storage._processMemoryBytes, fieldNumber: 34)
+      }
+      if _storage._hasGpu_p != false {
+        try visitor.visitSingularBoolField(value: _storage._hasGpu_p, fieldNumber: 35)
+      }
+      if _storage._gpuPercent.bitPattern != 0 {
+        try visitor.visitSingularDoubleField(value: _storage._gpuPercent, fieldNumber: 36)
+      }
+      if !_storage._notMeasuredReason.isEmpty {
+        try visitor.visitSingularStringField(value: _storage._notMeasuredReason, fieldNumber: 37)
+      }
+      if _storage._hasMachineGpu_p != false {
+        try visitor.visitSingularBoolField(value: _storage._hasMachineGpu_p, fieldNumber: 38)
+      }
+      if _storage._machineGpuPercent.bitPattern != 0 {
+        try visitor.visitSingularDoubleField(value: _storage._machineGpuPercent, fieldNumber: 39)
+      }
+      if _storage._hasContext_p != false {
+        try visitor.visitSingularBoolField(value: _storage._hasContext_p, fieldNumber: 40)
+      }
+      if _storage._contextUsed != 0 {
+        try visitor.visitSingularUInt64Field(value: _storage._contextUsed, fieldNumber: 41)
+      }
+      if _storage._contextLimit != 0 {
+        try visitor.visitSingularUInt64Field(value: _storage._contextLimit, fieldNumber: 42)
+      }
+      if !_storage._sharedWith.isEmpty {
+        try visitor.visitRepeatedStringField(value: _storage._sharedWith, fieldNumber: 43)
+      }
+      if !_storage._points.isEmpty {
+        try visitor.visitRepeatedMessageField(value: _storage._points, fieldNumber: 44)
+      }
+    }
+    try unknownFields.traverse(visitor: &visitor)
+  }
+
+  public static func ==(lhs: Mason_V1_ProviderLive, rhs: Mason_V1_ProviderLive) -> Bool {
+    if lhs._storage !== rhs._storage {
+      let storagesAreEqual: Bool = withExtendedLifetime((lhs._storage, rhs._storage)) { (_args: (_StorageClass, _StorageClass)) in
+        let _storage = _args.0
+        let rhs_storage = _args.1
+        if _storage._name != rhs_storage._name {return false}
+        if _storage._up != rhs_storage._up {return false}
+        if _storage._downReason != rhs_storage._downReason {return false}
+        if _storage._atMs != rhs_storage._atMs {return false}
+        if _storage._age != rhs_storage._age {return false}
+        if _storage._hasModelLoaded_p != rhs_storage._hasModelLoaded_p {return false}
+        if _storage._modelLoaded != rhs_storage._modelLoaded {return false}
+        if _storage._loadedModels != rhs_storage._loadedModels {return false}
+        if _storage._hasUptime_p != rhs_storage._hasUptime_p {return false}
+        if _storage._uptimeSeconds != rhs_storage._uptimeSeconds {return false}
+        if _storage._hasRequestsRunning_p != rhs_storage._hasRequestsRunning_p {return false}
+        if _storage._requestsRunning != rhs_storage._requestsRunning {return false}
+        if _storage._hasRequestsWaiting_p != rhs_storage._hasRequestsWaiting_p {return false}
+        if _storage._requestsWaiting != rhs_storage._requestsWaiting {return false}
+        if _storage._hasMemoryUsed_p != rhs_storage._hasMemoryUsed_p {return false}
+        if _storage._memoryUsedBytes != rhs_storage._memoryUsedBytes {return false}
+        if _storage._hasMemoryMax_p != rhs_storage._hasMemoryMax_p {return false}
+        if _storage._memoryMaxBytes != rhs_storage._memoryMaxBytes {return false}
+        if _storage._hasGenerationTps_p != rhs_storage._hasGenerationTps_p {return false}
+        if _storage._generationTps != rhs_storage._generationTps {return false}
+        if _storage._hasPromptTps_p != rhs_storage._hasPromptTps_p {return false}
+        if _storage._promptTps != rhs_storage._promptTps {return false}
+        if _storage._hasLastGenerationTps_p != rhs_storage._hasLastGenerationTps_p {return false}
+        if _storage._lastGenerationTps != rhs_storage._lastGenerationTps {return false}
+        if _storage._hasLastPromptTps_p != rhs_storage._hasLastPromptTps_p {return false}
+        if _storage._lastPromptTps != rhs_storage._lastPromptTps {return false}
+        if _storage._hasCacheShare_p != rhs_storage._hasCacheShare_p {return false}
+        if _storage._cacheShare != rhs_storage._cacheShare {return false}
+        if _storage._hasCpu_p != rhs_storage._hasCpu_p {return false}
+        if _storage._cpuPercent != rhs_storage._cpuPercent {return false}
+        if _storage._cpuCoresUsed != rhs_storage._cpuCoresUsed {return false}
+        if _storage._cores != rhs_storage._cores {return false}
+        if _storage._hasProcessMemory_p != rhs_storage._hasProcessMemory_p {return false}
+        if _storage._processMemoryBytes != rhs_storage._processMemoryBytes {return false}
+        if _storage._hasGpu_p != rhs_storage._hasGpu_p {return false}
+        if _storage._gpuPercent != rhs_storage._gpuPercent {return false}
+        if _storage._notMeasuredReason != rhs_storage._notMeasuredReason {return false}
+        if _storage._hasMachineGpu_p != rhs_storage._hasMachineGpu_p {return false}
+        if _storage._machineGpuPercent != rhs_storage._machineGpuPercent {return false}
+        if _storage._hasContext_p != rhs_storage._hasContext_p {return false}
+        if _storage._contextUsed != rhs_storage._contextUsed {return false}
+        if _storage._contextLimit != rhs_storage._contextLimit {return false}
+        if _storage._sharedWith != rhs_storage._sharedWith {return false}
+        if _storage._points != rhs_storage._points {return false}
         return true
       }
       if !storagesAreEqual {return false}

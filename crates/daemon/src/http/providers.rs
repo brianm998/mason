@@ -21,6 +21,11 @@ pub(super) fn routes() -> Router<Arc<Daemon>> {
         .route("/providers", get(providers_list).post(providers_add))
         .route("/providers/adapters", get(providers_adapters))
         .route("/providers/order", post(providers_order))
+        // The `delete` is that of an account named "live", which this path would otherwise hide.
+        .route(
+            "/providers/live",
+            get(providers_live).delete(|d| providers_remove(d, axum::extract::Path("live".into()))),
+        )
         .route("/providers/mapping/{adapter}", post(providers_mapping_set))
         .route("/providers/reload", post(providers_reload))
         .route("/providers/{name}", axum::routing::delete(providers_remove))
@@ -91,6 +96,18 @@ async fn providers_list(Shared(d): Shared<Arc<Daemon>>) -> Res {
         .await
         .map_err(pool_err)?
         .map_err(api_err)?;
+    Ok(Json(v))
+}
+
+/// `GET /providers/live`: what the local model accounts' servers do now (task 4743).
+async fn providers_live(Shared(d): Shared<Arc<Daemon>>) -> Res {
+    let d2 = d.clone();
+    let v = d
+        .view_pool
+        .run(move || serde_json::to_value(crate::locallive::view(&d2, now_ms())))
+        .await
+        .map_err(pool_err)?
+        .map_err(|e| fail(StatusCode::INTERNAL_SERVER_ERROR, e.to_string()))?;
     Ok(Json(v))
 }
 

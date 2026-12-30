@@ -81,6 +81,8 @@ pub struct Daemon {
     pub accounts: crate::providers::Accounts,
     /// The last `mason provider test` per account, started over the API (task 1647).
     pub provider_tests: Mutex<std::collections::HashMap<String, crate::provider_api::TestRun>>,
+    /// What the local model accounts' servers do now (task 4743); in memory only.
+    pub local_live: crate::locallive::Live,
     /// Blocking work for the async layer (the store, git).
     pub pool: Pool,
     /// View computation and event reads for the screens, apart from `pool` so
@@ -583,6 +585,7 @@ impl Daemon {
             broker,
             accounts: crate::providers::Accounts::new(accounts),
             provider_tests: Default::default(),
+            local_live: Default::default(),
             bus: tokio::sync::broadcast::channel(1024).0,
             progress: Default::default(),
             progress_bus: tokio::sync::broadcast::channel(1024).0,
@@ -703,6 +706,7 @@ impl Daemon {
                 crate::diskhistory::spawn(&d, history_disk);
             }
             crate::usage::spawn_probe(&d);
+            crate::locallive::ensure(&d);
             // Before the watcher: its first pass over the alert table must see these.
             crate::releases::alerts::spawn(&d);
             d.spawn_watcher();

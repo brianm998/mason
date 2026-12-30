@@ -9056,8 +9056,18 @@ fn run_session(c: &Ctx, input: &SessionInput, dir: &Path) -> Option<Session> {
         let seen = seen.clone();
         let task_dir = dir.clone();
         let alt = c.alt;
+        let account = c.project.account.clone();
+        // What the last session of this task had in its context is not this one's.
+        if !alt {
+            d.local_live.forget_context(run_task);
+        }
         spec.on_agent_event = Some(Arc::new(move |ev| {
             seen.touch();
+            if let mason_adapter_api::AgentEvent::Context { used, .. } = ev {
+                if !alt {
+                    d.local_live.note_context(run_task, &account, *used);
+                }
+            }
             if let mason_adapter_api::AgentEvent::Text(t) = ev {
                 if !alt {
                     d.provider_waits.note_text(run_task, t);

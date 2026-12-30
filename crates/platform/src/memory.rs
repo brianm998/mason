@@ -32,6 +32,27 @@ pub fn footprint(pid: u32) -> Option<u64> {
     imp::footprint(pid)
 }
 
+/// The processor time `pid` has used so far, user and system, in nanoseconds. `None` for a
+/// process that is gone or not ours to read, and on Windows.
+pub fn cpu_time_ns(pid: u32) -> Option<u64> {
+    imp::cpu_time_ns(pid)
+}
+
+/// Mach absolute time units as nanoseconds, by the machine's timebase (1/1 on Intel, 125/3 on
+/// Apple Silicon).
+pub fn mach_to_ns(units: u64, numer: u32, denom: u32) -> u64 {
+    let ns = u128::from(units) * u128::from(numer) / u128::from(denom.max(1));
+    u64::try_from(ns).unwrap_or(u64::MAX)
+}
+
+/// `utime + stime` in clock ticks from the text of `/proc/<pid>/stat`.
+pub fn parse_stat_ticks(text: &str) -> Option<u64> {
+    let mut rest = text.rsplit_once(')')?.1.split_whitespace().skip(11);
+    let user: u64 = rest.next()?.parse().ok()?;
+    let system: u64 = rest.next()?.parse().ok()?;
+    Some(user + system)
+}
+
 /// The path of the program `pid` runs, or its short name.
 pub fn program(pid: u32) -> Option<String> {
     imp::program(pid)
@@ -122,7 +143,7 @@ mod imp {
         })
     }
 
-    pub fn footprint(pid: u32) -> Option<u64> {
+    fn rusage(pid: u32) -> Option<libc::rusage_info_v2> {
         // SAFETY: an all-zero `rusage_info_v2` is a valid value of that plain C struct.
         let mut info: libc::rusage_info_v2 = unsafe { zeroed() };
         // SAFETY: the buffer is the struct the flavor RUSAGE_INFO_V2 fills in.
@@ -133,7 +154,29 @@ mod imp {
                 (&mut info as *mut libc::rusage_info_v2).cast(),
             )
         };
-        (r == 0).then_some(info.ri_phys_footprint)
+        (r == 0).then_some(info)
+    }
+
+    pub fn footprint(pid: u32) -> Option<u64> {
+        rusage(pid).map(|i| i.ri_phys_footprint)
+    }
+
+    pub fn cpu_time_ns(pid: u32) -> Option<u64> {
+        let info = rusage(pid)?;
+        static BASE: std::sync::OnceLock<(u32, u32)> = std::sync::OnceLock::new();
+        #[allow(deprecated)]
+        let (numer, denom) = *BASE.get_or_init(|| {
+            let mut b = libc::mach_timebase_info { numer: 0, denom: 0 };
+            // SAFETY: `b` is live and the call fills it in.
+            let r = unsafe { libc::mach_timebase_info(&mut b) };
+            if r == libc::KERN_SUCCESS && b.denom > 0 {
+                (b.numer, b.denom)
+            } else {
+                (1, 1)
+            }
+        });
+        let units = info.ri_user_time.saturating_add(info.ri_system_time);
+        Some(super::mach_to_ns(units, numer, denom))
     }
 
     pub fn program(pid: u32) -> Option<String> {
@@ -210,6 +253,7 @@ mod imp {
 
 #[cfg(all(unix, not(target_os = "macos")))]
 mod imp {
+    #![allow(unsafe_code)]
     use super::Machine;
     use crate::process::ProcEntry;
     use std::fs;
@@ -238,6 +282,14 @@ mod imp {
         super::parse_status(&String::from_utf8_lossy(&t))
     }
 
+    pub fn cpu_time_ns(pid: u32) -> Option<u64> {
+        let t = fs::read(format!("/proc/{pid}/stat")).ok()?;
+        let ticks = super::parse_stat_ticks(&String::from_utf8_lossy(&t))?;
+        // SAFETY: takes a plain integer.
+        let hz = u64::try_from(unsafe { nix::libc::sysconf(nix::libc::_SC_CLK_TCK) }).ok()?;
+        ticks.saturating_mul(1_000_000_000).checked_div(hz)
+    }
+
     pub fn program(pid: u32) -> Option<String> {
         match fs::read_link(format!("/proc/{pid}/exe")) {
             Ok(p) => Some(p.display().to_string()),
@@ -262,6 +314,10 @@ mod imp {
     }
 
     pub fn footprint(_pid: u32) -> Option<u64> {
+        None
+    }
+
+    pub fn cpu_time_ns(_pid: u32) -> Option<u64> {
         None
     }
 
@@ -298,6 +354,12 @@ mod tests {
         assert_eq!(parse_status("Name:\tkthreadd\n"), None);
         assert_eq!(parse_stat("7 (a) b (c) S 3 9 9 0"), Some((3, 9)));
         assert_eq!(parse_stat("nonsense"), None);
+        assert_eq!(
+            parse_stat_ticks("7 (a) b) S 3 9 9 0 -1 4 0 0 0 0 12 30 0 0"),
+            Some(42)
+        );
+        assert_eq!(mach_to_ns(24, 125, 3), 1000);
+        assert_eq!(mach_to_ns(24, 1, 1), 24);
     }
 
     #[cfg(unix)]
@@ -309,6 +371,7 @@ mod tests {
         assert_eq!(mine.ppid, crate::process::parent_pid());
         assert_eq!(mine.pgid, crate::process::own_group());
         assert!(footprint(me).is_some_and(|b| b > 0));
+        assert!(cpu_time_ns(me).is_some());
         assert!(program(me).is_some_and(|p| p.contains("mason_platform")));
         assert_eq!(footprint(u32::MAX / 4), None);
         let m = machine().expect("the machine's memory");
