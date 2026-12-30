@@ -42,6 +42,9 @@ import androidx.compose.ui.semantics.contentDescription
 import androidx.compose.ui.semantics.semantics
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.style.TextOverflow
+import androidx.compose.ui.unit.Constraints
+import androidx.compose.ui.unit.Dp
+import androidx.compose.ui.unit.IntOffset
 import androidx.compose.ui.unit.dp
 import androidx.compose.foundation.TooltipArea
 import androidx.compose.foundation.focusable
@@ -59,6 +62,8 @@ import androidx.compose.ui.input.key.key
 import androidx.compose.ui.input.key.onKeyEvent
 import androidx.compose.ui.input.key.type
 import androidx.compose.ui.input.pointer.pointerInput
+import androidx.compose.ui.layout.Layout
+import androidx.compose.ui.layout.layoutId
 import androidx.compose.ui.semantics.Role
 import androidx.compose.ui.semantics.onClick
 import androidx.compose.ui.semantics.role
@@ -395,7 +400,6 @@ private fun taskRow(model: MonitorModel, item: TaskLanding) = LandingRow(item.ta
  * keyed children of one layout. A task slides to its new place when [data] changed the order of the tasks;
  * a change that keeps the order (a time, a text) moves nothing.
  */
-@OptIn(ExperimentalLayoutApi::class)
 @Composable
 private fun LandingRows(data: ProjectLanding, rows: List<LandingRow>) {
     if (rows.isEmpty()) return
@@ -404,23 +408,46 @@ private fun LandingRows(data: ProjectLanding, rows: List<LandingRow>) {
     val order = rows.filter { it.isTask }.map { it.key }
     val last = remember { arrayOf(order) }
     val reordered = remember(data, order) { (last[0] != order).also { last[0] = order } }
-    val width = TaskCardGrid.SECTION_DEFAULT.width(theme.scale)
-    BoxWithConstraints {
-        val card = minOf(width, maxWidth.value.toDouble())
-        CompositionLocalProvider(LocalLandingInnerWidth provides card) {
-            FlowRow(
-                horizontalArrangement = Arrangement.spacedBy(TaskCardGrid.GAP.dp),
-                verticalArrangement = Arrangement.spacedBy(theme.spacing),
-            ) {
-                rows.forEach { r ->
-                    key(r.key) {
-                        if (r.isTask) {
-                            Box(Modifier.animatePlacement(reordered && motion.move(order.size) > 0) { motion.moveSpec(order.size) }) { r.content() }
-                        } else Box(Modifier.fillMaxWidth()) { r.content() }
-                    }
+    CompositionLocalProvider(LocalLandingInnerWidth provides TaskCardGrid.SECTION_DEFAULT.width(theme.scale)) {
+        WrappingRows(TaskCardGrid.GAP.dp, theme.spacing) {
+            rows.forEach { r ->
+                key(r.key) {
+                    if (r.isTask) {
+                        Box(Modifier.animatePlacement(reordered && motion.move(order.size) > 0) { motion.moveSpec(order.size) }) { r.content() }
+                    } else Box(Modifier.layoutId(WHOLE_LINE)) { r.content() }
                 }
             }
         }
+    }
+}
+
+private const val WHOLE_LINE = "line"
+
+/**
+ * Children side by side, wrapping, and one marked [WHOLE_LINE] on a line of its own. FlowRow is not used
+ * here: it left keyed children in their old places when they only changed order.
+ */
+@Composable
+private fun WrappingRows(gapX: Dp, gapY: Dp, content: @Composable () -> Unit) {
+    Layout(content) { measurables, constraints ->
+        val width = constraints.maxWidth
+        var x = 0
+        var y = 0
+        var line = 0
+        val placed = measurables.map { m ->
+            val whole = m.layoutId == WHOLE_LINE
+            val p = m.measure(Constraints(minWidth = if (whole) width else 0, maxWidth = width))
+            if (x > 0 && (whole || x + p.width > width)) {
+                y += line + gapY.roundToPx()
+                x = 0
+                line = 0
+            }
+            val at = IntOffset(x, y)
+            x += p.width + gapX.roundToPx()
+            line = maxOf(line, p.height)
+            p to at
+        }
+        layout(width, y + line) { placed.forEach { (p, at) -> p.placeRelative(at) } }
     }
 }
 

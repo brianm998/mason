@@ -1,6 +1,7 @@
 // SPDX-License-Identifier: GPL-3.0-or-later
 package mason.monitor.ui
 
+import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.Column
 import androidx.compose.foundation.layout.width
 import androidx.compose.runtime.Composable
@@ -65,9 +66,11 @@ class LandingMotionTest {
 
     /** The queue page in one column of task cards, under the step strip of the first batch when there is one. */
     private fun queuePage(m: MonitorModel): @Composable () -> Unit = {
-        Column(Modifier.width(260.dp)) {
-            m.landing!!.cards.first().batches.firstOrNull()?.let { key(m.landingFrom) { LandingStepStrip(it, m.daemonNow()) } }
-            LandingQueueContent(m, "web")
+        Column {
+            Box(Modifier.width(900.dp)) {
+                m.landing!!.cards.first().batches.firstOrNull()?.let { key(m.landingFrom) { LandingStepStrip(it, m.daemonNow()) } }
+            }
+            Box(Modifier.width(260.dp)) { LandingQueueContent(m, "web") }
         }
     }
 
