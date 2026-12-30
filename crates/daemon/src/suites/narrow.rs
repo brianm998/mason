@@ -597,6 +597,20 @@ pub(crate) fn narrowed_exit_step(suite: &Suite, list: &[String]) -> Suite {
     s
 }
 
+/// `command`, which [`exit_only_paths_command`] made, with the runner told to run `jobs` scripts
+/// side by side. The list stays first: the callers read it there.
+fn with_exit_jobs(command: &str, jobs: u32) -> String {
+    match command
+        .strip_prefix("MASON_EXIT_ONLY='")
+        .and_then(|r| r.split_once("' "))
+    {
+        Some((list, rest)) if !rest.starts_with("MASON_EXIT_JOBS=") => {
+            format!("MASON_EXIT_ONLY='{list}' MASON_EXIT_JOBS={jobs} {rest}")
+        }
+        _ => command.to_string(),
+    }
+}
+
 /// `suite` (an exit tier suite running the changed-exit-scripts runner) narrowed to `list`
 /// (decision 2200): its command and shard command get `MASON_EXIT_ONLY`. An empty list is `Err`
 /// with the note to record and runs nothing: an empty `MASON_EXIT_ONLY` must never mean "every
@@ -605,7 +619,11 @@ pub fn narrow_exit_for_landing(suite: &Suite, list: &[String]) -> Result<(Suite,
     if list.is_empty() {
         return Err(format!("{}: {BATCH_NOT_RUN}{LANDING_NO_EXIT}", suite.name));
     }
-    let s = narrowed_exit_step(suite, list);
+    let mut s = narrowed_exit_step(suite, list);
+    if suite.jobs > 1 {
+        s.command = with_exit_jobs(&s.command, suite.jobs);
+        s.shard_command = s.shard_command.map(|c| with_exit_jobs(&c, suite.jobs));
+    }
     let note = format!(
         "{}: narrowed to {} script(s) (the batch's own, its reds and the map's picks); the post-land run has the rest",
         suite.name,
