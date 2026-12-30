@@ -203,6 +203,14 @@ fn the_bulk_views_are_the_per_row_views_under_pauses_freezes_caps_and_overrides(
         .add_batch("scratch", &landing.0.to_string(), 1)
         .unwrap();
 
+    // Each admitted task's step thread turns it from running to waiting on the pause, at its own
+    // time, and a running row differs from a waiting one: build the views only once all have.
+    wait_for("the admitted tasks to wait on the pause", 60, || {
+        let w = d.world().unwrap();
+        [launched, expected, landing].iter().all(|t| {
+            matches!(w.tasks[t].activity, Activity::Waiting(_)) && w.waits.contains_key(t)
+        })
+    });
     let w = d.world().unwrap();
     let bulk = Ctx::new(&d, &w);
     let mut per = Ctx::new(&d, &w).per_row();
