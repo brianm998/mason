@@ -6408,6 +6408,13 @@ public nonisolated struct Mason_V1_ProjectLanding: @unchecked Sendable {
     set {_uniqueStorage()._modeError = newValue}
   }
 
+  /// "2 fixed tests being confirmed on develop (#7 17/20, #9 1/20)" (#4728): quarantined tests on
+  /// probation, which `develop_red` leaves out. Empty when there are none.
+  public var developConfirming: String {
+    get {_storage._developConfirming}
+    set {_uniqueStorage()._developConfirming = newValue}
+  }
+
   public var unknownFields = SwiftProtobuf.UnknownStorage()
 
   public init() {}
@@ -20332,7 +20339,7 @@ nonisolated extension Mason_V1_LandingView: SwiftProtobuf.Message, SwiftProtobuf
 
 nonisolated extension Mason_V1_ProjectLanding: SwiftProtobuf.Message, SwiftProtobuf._MessageImplementationBase, SwiftProtobuf._ProtoNameProviding {
   public static let protoMessageName: String = _protobuf_package + ".ProjectLanding"
-  public static let _protobuf_nameMap = SwiftProtobuf._NameMap(bytecode: "\0\u{1}project\0\u{1}mode\0\u{1}tracker\0\u{1}batches\0\u{1}items\0\u{1}freezes\0\u{1}debts\0\u{1}planned\0\u{3}queue_idle_ms\0\u{3}max_size\0\u{3}window_s\0\u{1}parallel\0\u{1}holds\0\u{3}drain_hold\0\u{3}testing_pause\0\u{3}offer_testing_pause\0\u{3}offer_reason\0\u{3}develop_red\0\u{3}mode_error\0")
+  public static let _protobuf_nameMap = SwiftProtobuf._NameMap(bytecode: "\0\u{1}project\0\u{1}mode\0\u{1}tracker\0\u{1}batches\0\u{1}items\0\u{1}freezes\0\u{1}debts\0\u{1}planned\0\u{3}queue_idle_ms\0\u{3}max_size\0\u{3}window_s\0\u{1}parallel\0\u{1}holds\0\u{3}drain_hold\0\u{3}testing_pause\0\u{3}offer_testing_pause\0\u{3}offer_reason\0\u{3}develop_red\0\u{3}mode_error\0\u{3}develop_confirming\0")
 
   fileprivate class _StorageClass {
     var _project: String = String()
@@ -20354,6 +20361,7 @@ nonisolated extension Mason_V1_ProjectLanding: SwiftProtobuf.Message, SwiftProto
     var _offerReason: String = String()
     var _developRed: String = String()
     var _modeError: String = String()
+    var _developConfirming: String = String()
 
       // This property is used as the initial default value for new instances of the type.
       // The type itself is protecting the reference to its storage via CoW semantics.
@@ -20383,6 +20391,7 @@ nonisolated extension Mason_V1_ProjectLanding: SwiftProtobuf.Message, SwiftProto
       _offerReason = source._offerReason
       _developRed = source._developRed
       _modeError = source._modeError
+      _developConfirming = source._developConfirming
     }
   }
 
@@ -20420,6 +20429,7 @@ nonisolated extension Mason_V1_ProjectLanding: SwiftProtobuf.Message, SwiftProto
         case 17: try { try decoder.decodeSingularStringField(value: &_storage._offerReason) }()
         case 18: try { try decoder.decodeSingularStringField(value: &_storage._developRed) }()
         case 19: try { try decoder.decodeSingularStringField(value: &_storage._modeError) }()
+        case 20: try { try decoder.decodeSingularStringField(value: &_storage._developConfirming) }()
         default: break
         }
       }
@@ -20489,6 +20499,9 @@ nonisolated extension Mason_V1_ProjectLanding: SwiftProtobuf.Message, SwiftProto
       if !_storage._modeError.isEmpty {
         try visitor.visitSingularStringField(value: _storage._modeError, fieldNumber: 19)
       }
+      if !_storage._developConfirming.isEmpty {
+        try visitor.visitSingularStringField(value: _storage._developConfirming, fieldNumber: 20)
+      }
     }
     try unknownFields.traverse(visitor: &visitor)
   }
@@ -20517,6 +20530,7 @@ nonisolated extension Mason_V1_ProjectLanding: SwiftProtobuf.Message, SwiftProto
         if _storage._offerReason != rhs_storage._offerReason {return false}
         if _storage._developRed != rhs_storage._developRed {return false}
         if _storage._modeError != rhs_storage._modeError {return false}
+        if _storage._developConfirming != rhs_storage._developConfirming {return false}
         return true
       }
       if !storagesAreEqual {return false}
