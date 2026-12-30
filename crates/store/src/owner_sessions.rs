@@ -18,7 +18,7 @@ pub struct OwnerSessionRow {
     pub opened_ms: u64,
     pub last_ms: u64,
     pub turns: u32,
-    /// `open`, `working` or `ended`.
+    /// `open`, `working`, `ended`, or handed off to an app ([`OwnerSessionRow::handoff`]).
     pub state: String,
     pub ended_ms: u64,
     /// The model the owner chose ("": the account's own default).
@@ -32,6 +32,20 @@ pub struct OwnerSessionRow {
     /// The project a session belongs to when it is about a project and not a task (a
     /// `release-setup` session, task 1692); `None` otherwise.
     pub project: Option<u64>,
+}
+
+/// The state values of a session handed to a provider's app (task 4274): the value names the app,
+/// and the row's `last_ms` is when it was handed off.
+const HANDED_OFF: &[(&str, &str)] = &[("in_claude", "Claude"), ("in_codex", "Codex")];
+
+impl OwnerSessionRow {
+    /// The app the session is open in and since when, while it is handed off.
+    pub fn handoff(&self) -> Option<(&'static str, u64)> {
+        HANDED_OFF
+            .iter()
+            .find(|(state, _)| *state == self.state)
+            .map(|(_, app)| (*app, self.last_ms))
+    }
 }
 
 /// What a session's other accounts left behind when the owner switched away from them.
@@ -246,10 +260,32 @@ impl Store {
         self.write(move |c| {
             c.execute(
                 "UPDATE owner_sessions SET state = 'open', last_ms = ?2 \
-                 WHERE id = ?1 AND state != 'ended'",
+                 WHERE id = ?1 AND state NOT IN ('ended', 'in_claude', 'in_codex')",
                 params![id as i64, now_ms as i64],
             )
             .map(|_| ())
+        })
+    }
+
+    /// Mark an open (or already handed off) session as open in `provider`'s app since `now_ms`.
+    /// `false`: it is replying, ended or gone, or `provider` has no app.
+    pub fn hand_off_owner_session(
+        &self,
+        id: u64,
+        provider: &str,
+        now_ms: u64,
+    ) -> Result<bool, StoreError> {
+        let state = format!("in_{provider}");
+        if !HANDED_OFF.iter().any(|(s, _)| *s == state) {
+            return Ok(false);
+        }
+        self.write(move |c| {
+            c.execute(
+                "UPDATE owner_sessions SET state = ?2, last_ms = ?3 \
+                 WHERE id = ?1 AND state IN ('open', 'in_claude', 'in_codex')",
+                params![id as i64, state, now_ms as i64],
+            )
+            .map(|n| n > 0)
         })
     }
 

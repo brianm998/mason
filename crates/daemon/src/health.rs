@@ -416,10 +416,14 @@ pub fn gather(d: &Arc<Daemon>, now: u64) -> Facts {
             continue;
         }
         // Held from landing by the owner (task 4179): neither stuck nor slow.
-        if w.waits
-            .get(&t.id)
-            .is_some_and(|x| x.class_name() == crate::landing_hold::CLASS)
-        {
+        // A step held for the owner's session in an app is not stuck either (task 4274).
+        if w.waits.get(&t.id).is_some_and(|x| {
+            [
+                crate::landing_hold::CLASS,
+                crate::usersession::APP_HOLD_CLASS,
+            ]
+            .contains(&x.class_name().as_ref())
+        }) {
             continue;
         }
         let in_state = age_up(&downs, t.state_entered_at.0, now);

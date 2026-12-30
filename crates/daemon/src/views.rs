@@ -1266,6 +1266,8 @@ impl<'a> Ctx<'a> {
                     turns: s.turns,
                     working: s.state == "working",
                     kind: s.kind.clone(),
+                    handoff_app: s.handoff().map_or("", |h| h.0).to_string(),
+                    handoff_ms: s.handoff().map_or(0, |h| h.1),
                 }),
             blocker_links: self
                 .blocker_links(t)
@@ -1772,6 +1774,8 @@ impl<'a> Ctx<'a> {
                     },
                     working: s.state == "working",
                     waiting: s.state == "open" && (s.turns > 0 || s.kind == "health"),
+                    handoff_app: s.handoff().map_or("", |h| h.0).to_string(),
+                    handoff_ms: s.handoff().map_or(0, |h| h.1),
                 })
                 .collect(),
             projects: self.w.projects.values().map(|p| p.name.clone()).collect(),
