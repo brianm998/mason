@@ -1,8 +1,9 @@
 # SPDX-License-Identifier: GPL-3.0-or-later
 # The regression set (decision 2756): tests that went red on develop before and were fixed. It runs
-# in the test step and the landing batch of every change that touches C0 code (`.mason/tiers.toml`),
-# and, as the `regression` suite, in every batch of a testing pause, which otherwise runs lint and
-# the build floor only. Same format as `.mason/smoke-tests.txt`: one
+# in the test step of every change that touches C0 code (`.mason/tiers.toml`), and, as the
+# `regression` suite, first in every landing batch (decision 3472; a testing pause's batch otherwise
+# runs lint and the build floor only). The batch's `cargo-workspace` run does not run again what the
+# suite passed on the same tree (decision 4380). Same format as `.mason/smoke-tests.txt`: one
 # `-p PACKAGE (--test TARGET | --lib | --bins) [-- filters]` group per line, `#` starts a comment.
 # Edited by the owner; a fix task for a develop red adds the test that failed (keep each under
 # 10 s). Seeded 2026-12-16 from the 41 cargo-test reds that reached develop since 2026-11-28.

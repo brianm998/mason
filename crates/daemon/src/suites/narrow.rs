@@ -1673,6 +1673,8 @@ pub(crate) struct AtLanding<'a> {
     pub reds: &'a std::collections::BTreeSet<String>,
     /// Tests a member passed with nothing since that reaches them: they need not run again.
     pub passed: &'a std::collections::BTreeSet<String>,
+    /// Tests the `regression` suite passed on this tree in this round (#4464).
+    pub regression: &'a std::collections::BTreeSet<String>,
     /// `passed` was found under `member_passes = "overlap"` (#4446), over this many files.
     pub overlap: Option<usize>,
 }
@@ -1680,6 +1682,9 @@ pub(crate) struct AtLanding<'a> {
 /// What the note of a run says of the tests left out because a member passed them. A batch with
 /// it settles no debt.
 pub(crate) const MEMBER_PASSED: &str = "left out because a member already passed";
+/// The same of the tests the `regression` suite passed in the batch (#4464).
+const REGRESSION_PASSED: &str =
+    "regression test(s) not run again: the regression suite passed them on this tree";
 
 /// What the landing step's test groups make of one suite.
 pub(crate) enum LandingGroups {
@@ -1724,7 +1729,7 @@ pub(crate) fn landing_groups(
         crate::test_groups::groups_of(at.d, at.project).is_some_and(|g| g.filters(Step::Landing));
     if lines.is_empty()
         || suite.name == super::REGRESSION_SUITE
-        || (!grouped && at.passed.is_empty())
+        || (!grouped && at.passed.is_empty() && at.regression.is_empty())
     {
         return same();
     }
@@ -1758,6 +1763,17 @@ pub(crate) fn landing_groups(
         );
     }
     must.extend(fixes.iter().cloned());
+    // What the regression suite passed, by a name only one test of the tree holds.
+    let mut places: std::collections::HashMap<&str, usize> = Default::default();
+    for k in &known {
+        *places.entry(k.full.as_str()).or_default() += 1;
+    }
+    let regression: std::collections::BTreeSet<String> = at
+        .regression
+        .difference(&must)
+        .filter(|n| places.get(n.as_str()) == Some(&1))
+        .cloned()
+        .collect();
     // Run whatever their group.
     let mut forced = std::collections::BTreeSet::new();
     if grouped {
@@ -1776,7 +1792,12 @@ pub(crate) fn landing_groups(
         suites,
         step: Step::Landing,
         forced,
-        credited: at.passed.difference(&must).cloned().collect(),
+        credited: at
+            .passed
+            .difference(&must)
+            .chain(&regression)
+            .cloned()
+            .collect(),
     };
     let build = |f: &crate::group_run::Filtered| -> Suite {
         let mut s = picked.clone();
@@ -1810,10 +1831,15 @@ pub(crate) fn landing_groups(
         }
         s
     };
+    let again =
+        |f: &crate::group_run::Filtered| f.left.iter().filter(|n| regression.contains(*n)).count();
+    // Left out for a member before the list is shortened to fit: the first try's count.
+    let mut passed_picked = None;
     let built = crate::group_run::fit_left_out(
         &mut plan,
         |p| {
             let f = crate::group_run::apply(p, &pkgs, &known, lines);
+            passed_picked.get_or_insert(f.credited - again(&f));
             (build(&f), f)
         },
         |s| oversized_command(s).is_none(),
@@ -1824,11 +1850,10 @@ pub(crate) fn landing_groups(
             suite.name
         )));
     };
-    let too_long = if f.unfit_credited > 0 {
-        format!(
-            "; {} more a member passed still run: the command would be too long",
-            f.unfit_credited
-        )
+    let by_member = f.credited - again(&f);
+    let unfit_member = passed_picked.unwrap_or_default().saturating_sub(by_member);
+    let too_long = if unfit_member > 0 {
+        format!("; {unfit_member} more a member passed still run: the command would be too long")
     } else {
         String::new()
     };
@@ -1851,10 +1876,10 @@ pub(crate) fn landing_groups(
             f.unfit_grouped
         ));
     }
-    if f.credited > 0 {
+    if by_member > 0 {
         parts.push(format!(
             "{} test(s) {MEMBER_PASSED} them{}{too_long}",
-            f.credited,
+            by_member,
             at.overlap
                 .map(|k| format!(" (overlap rule: {k} file(s) both sides changed)"))
                 .unwrap_or_default()
@@ -1862,11 +1887,19 @@ pub(crate) fn landing_groups(
     } else if !too_long.is_empty() {
         parts.push(too_long.trim_start_matches("; ").to_string());
     }
+    if again(&f) > 0 {
+        parts.push(format!("{} {REGRESSION_PASSED}", again(&f)));
+    }
     let said = parts.join("; ");
     if f.nothing() {
         return LandingGroups::Nothing(if f.by_group.is_empty() {
+            let by = match (by_member, again(&f)) {
+                (_, 0) => "for a member",
+                (0, _) => "in the regression suite",
+                _ => "for a member or in the regression suite",
+            };
             format!(
-                "{}: not run, every picked test passed for a member; {said}",
+                "{}: not run, every picked test passed {by}; {said}",
                 suite.name
             )
         } else {
