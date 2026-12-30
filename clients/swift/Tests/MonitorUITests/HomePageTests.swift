@@ -114,7 +114,7 @@ final class HomePageTests: XCTestCase {
 
     func testLandingPreviewDrawsThreeBatchCardsAtMacAndPhoneWidth() throws {
         let m = model(questions: 0)
-        m.landing?.cards[0].batches = (2...5).map { id in
+        m.landing?.cards[0].batches = ([2, 3, 4, 5] as [UInt64]).map { id in
             .with { $0.id = id; $0.running = true; $0.cardText = "Running tests"; $0.cardProgress = 0.4; $0.tasks = [21] }
         }
         for (width, compact) in [(CGFloat(800), false), (CGFloat(375), true)] {
