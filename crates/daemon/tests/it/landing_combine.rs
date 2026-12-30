@@ -4,10 +4,14 @@
 //! member the evidence names.
 
 use crate::support::{lw::*, *};
-use mason_core::{FailClass, State, TaskId};
+use mason_core::TaskId;
+#[cfg(unix)]
+use mason_core::{FailClass, State};
 use mason_store::BatchRow;
+#[cfg(unix)]
 use serde_json::{json, Value};
 
+#[cfg(unix)]
 const DEF: &str = r#"schema = 1
 start = "develop"
 
@@ -29,6 +33,7 @@ min_tests = 1
 level = "unit"
 "#;
 
+#[cfg(unix)]
 fn develop_script() -> Value {
     json!({"steps": {"develop": [[
         {"sh": "echo ok > file-$(basename \"$PWD\").txt; git add -A && git -c user.name=t -c user.email=t@t commit -qm \"work $(basename \"$PWD\")\""},
