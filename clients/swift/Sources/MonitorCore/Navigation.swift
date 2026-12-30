@@ -32,6 +32,8 @@ public enum Page: Hashable, Sendable {
     /// Stub routes of the Landing cards (#1569) until the detail pages land.
     case landingBatch(UInt64)
     case landingHistory(String)
+    /// Every task of a project that waits to land (#4283).
+    case landingQueue(String)
     case landingDebts(String)
     /// A detail page for one section of home: see `Page.sectionNames`.
     case section(String)
@@ -74,6 +76,7 @@ public enum Page: Hashable, Sendable {
         case .landingBatch(let id): return URL(string: "mason://landing/batch/\(id)")!
         case .landingHistory(let p): return Self.landingURL("history", p)
         case .landingDebts(let p): return Self.landingURL("debts", p)
+        case .landingQueue(let p): return Self.landingURL("queue", p)
         }
     }
 
@@ -99,6 +102,7 @@ public enum Page: Hashable, Sendable {
         case ("landing", "batch"?) where rest.count == 2: return UInt64(rest[1]).map(Page.landingBatch)
         case ("landing", "history"?) where rest.count == 2: return .landingHistory(rest[1])
         case ("landing", "debts"?) where rest.count == 2: return .landingDebts(rest[1])
+        case ("landing", "queue"?) where rest.count == 2: return .landingQueue(rest[1])
         case ("releases", nil): return .releases
         case ("release", let id?) where rest.count == 1: return UInt64(id).map(Page.release)
         case ("downloads", nil): return .downloads
