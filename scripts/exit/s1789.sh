@@ -1,5 +1,6 @@
 #!/usr/bin/env bash
 # SPDX-License-Identifier: GPL-3.0-or-later
+# mason: alone
 # s1789 exit test: an extension notice's row has its action button for an owner and none for a
 # read-only viewer, and pressing it sends the Raw POST, in each client's test harness.
 set -euo pipefail

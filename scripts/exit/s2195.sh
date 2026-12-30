@@ -1,5 +1,6 @@
 #!/usr/bin/env bash
 # SPDX-License-Identifier: GPL-3.0-or-later
+# mason: alone
 # s2195 exit test (#2119): the New Project wizard's Compose tests (core and app, filtered to
 # NewProject) ran and passed, and the window is wired in. MASON_SKIP_COMPOSE skips the gradle run.
 set -euo pipefail

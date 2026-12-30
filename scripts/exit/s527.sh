@@ -1,5 +1,6 @@
 #!/usr/bin/env bash
 # SPDX-License-Identifier: GPL-3.0-or-later
+# mason: alone
 # s527 exit test: what each task waits on is data (the real blocker, a queue-held summary, the
 # leases that belong to no task), and both clients show it. The broker and view tests always
 # run; the Swift and Compose tests run when swift / gradle are installed (MASON_SKIP_SWIFT or

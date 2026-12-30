@@ -1,5 +1,6 @@
 #!/usr/bin/env bash
 # SPDX-License-Identifier: GPL-3.0-or-later
+# mason: alone
 # Stage 15 exit test: GitHub, CI and PR landing, against a local fake git host
 # (a bare repository and a directory of files) and a fake CI (scripts over it).
 #  1. All seven landing modes land a clean batch and park only the culprit of a

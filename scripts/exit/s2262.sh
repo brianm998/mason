@@ -1,5 +1,6 @@
 #!/usr/bin/env bash
 # SPDX-License-Identifier: GPL-3.0-or-later
+# mason: alone
 # s2262 exit test: the Compose task graph card fit (#2214). Runs the core geometry tests with Gradle:
 # fixed gaps (12 / 20) at every size and orientation, an arc's top at most 14 above its lane, 5 dp
 # under the bar, the title may drop to no lines. No timing assertions.

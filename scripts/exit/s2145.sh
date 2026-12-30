@@ -1,5 +1,6 @@
 #!/usr/bin/env bash
 # SPDX-License-Identifier: GPL-3.0-or-later
+# mason: alone
 # s2145 exit test (task 2083): the wand's Review popup in the Compose monitor, against a fake
 # daemon, and the feature marked done for Compose in clients/features.toml.
 set -euo pipefail

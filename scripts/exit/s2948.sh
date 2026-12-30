@@ -1,5 +1,6 @@
 #!/usr/bin/env bash
 # SPDX-License-Identifier: GPL-3.0-or-later
+# mason: alone
 # s2948 exit test (#2949): the owner can abandon a running landing batch. The route's tests run by
 # name, and the CLI help lists `landing abandon` (a cargo test cannot see the built binary's help).
 set -euo pipefail

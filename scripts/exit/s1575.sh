@@ -1,5 +1,6 @@
 #!/usr/bin/env bash
 # SPDX-License-Identifier: GPL-3.0-or-later
+# mason: alone
 # Stage 1575 exit test: the task's own reds go first in the main run (decision 2752).
 set -euo pipefail
 cd "$(git rev-parse --show-toplevel)"

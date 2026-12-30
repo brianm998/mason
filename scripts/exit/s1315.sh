@@ -1,5 +1,6 @@
 #!/usr/bin/env bash
 # SPDX-License-Identifier: GPL-3.0-or-later
+# mason: alone
 # Stage 1315 exit test: a test daemon does not inherit the step the test suite runs in.
 # The two exit-script tests of suite_builds pass with a pipeline test step's variables set.
 set -euo pipefail

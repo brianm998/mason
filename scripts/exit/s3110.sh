@@ -1,5 +1,6 @@
 #!/usr/bin/env bash
 # SPDX-License-Identifier: GPL-3.0-or-later
+# mason: alone
 # s3110 exit test: the Express dialog tests of both desktop monitors (a cargo test cannot build the clients).
 set -euo pipefail
 cd "$(dirname "$0")/../.."

@@ -1,5 +1,6 @@
 #!/usr/bin/env bash
 # SPDX-License-Identifier: GPL-3.0-or-later
+# mason: alone
 # s2236 exit test: the Compose top bar shows one card per LLM account (#2189). The Compose core
 # maps each card level to its colour, icon and glyph; the features list names the card design.
 set -euo pipefail

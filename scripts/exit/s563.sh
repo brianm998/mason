@@ -1,5 +1,6 @@
 #!/usr/bin/env bash
 # SPDX-License-Identifier: GPL-3.0-or-later
+# mason: alone
 # s563 exit test: UiThreadTest (including isExpandedReadsEachKeyOnce) passes.
 set -euo pipefail
 cd "$(dirname "$0")/../.."

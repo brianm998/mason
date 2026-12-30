@@ -1,5 +1,6 @@
 #!/usr/bin/env bash
 # SPDX-License-Identifier: GPL-3.0-or-later
+# mason: alone
 # Stage 183 exit test: the batch union is verified locally before CI.
 #  1. Two tasks, each green alone and red together on the batch suite: the first lands, the
 #     second is sent back naming the first and does not land.
