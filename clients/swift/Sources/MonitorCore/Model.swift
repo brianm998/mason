@@ -3,6 +3,7 @@
 import Foundation
 import Observation
 import MasonProtocol
+import SwiftProtobuf
 import MasonTokens
 
 public typealias HeaderView = Mason_V1_HeaderView
@@ -244,6 +245,12 @@ public final class MonitorModel {
     /// The LLM routing mode (`GET /llm/routing`), empty until the daemon has said (or if it is older).
     public var providerRouting = ""
     public var providerNotice: String?
+    /// The live figures of the local model accounts (`GET /providers/live`, task 4744).
+    @ObservationIgnored public let providerLive = ProviderLiveStore()
+    /// How often the live view is asked for while the Providers page is on screen.
+    @ObservationIgnored public var providerLiveInterval: Duration = .seconds(5)
+    /// How many Providers pages are following the live view now.
+    @ObservationIgnored private var providerLiveFollowers = 0
     /// The Provider settings dialog (task #3314): open or not, the account tab, each account's
     /// mapping view (`GET /providers/<name>/models`) and the note of the last model choice.
     public var providerSettingsOpen = false
@@ -1991,6 +1998,19 @@ public final class MonitorModel {
         raw("GET", "/llm/routing", id: "prov-routing-get")
         if providerSettingsOpen { refreshProviderModels() }
     }
+    private func askProviderLive() {
+        raw("GET", "/providers/live", id: "prov-live")
+    }
+    /// Ask for the live view every `providerLiveInterval` while the window is visible, until the
+    /// task is cancelled: the Providers page runs this for as long as it is on screen.
+    public func followProviderLive() async {
+        providerLiveFollowers += 1
+        defer { providerLiveFollowers -= 1 }
+        while !Task.isCancelled {
+            if visible { askProviderLive() }
+            try? await Task.sleep(for: providerLiveInterval)
+        }
+    }
     public func setProviderRouting(_ m: String) {
         guard canAct else { return }
         raw("POST", "/llm/routing", json: ProviderCards.routingBody(m), id: "prov-routing")
@@ -2047,6 +2067,11 @@ public final class MonitorModel {
 
     func handleProviders(_ r: Mason_V1_CommandResult) {
         switch r.id {
+        case "prov-live":
+            // A daemon from before the call refuses it: the cards then have no live lines.
+            var opts = JSONDecodingOptions()
+            opts.ignoreUnknownFields = true
+            if r.ok, let v = try? Mason_V1_ProviderLiveView(jsonString: r.json, options: opts) { providerLive.apply(v) }
         case "prov-list":
             if r.ok, let o = (try? JSONSerialization.jsonObject(with: Data(r.json.utf8))) as? [String: Any] {
                 providerPolicy = o["policy"] as? String ?? providerPolicy
@@ -2141,7 +2166,10 @@ public final class MonitorModel {
     @ObservationIgnored public var visible = true {
         didSet {
             guard visible != oldValue else { return }
-            if visible { publishHeld() }
+            if visible {
+                publishHeld()
+                if providerLiveFollowers > 0 { askProviderLive() }
+            }
             // The daemon resends every view whole for a changed subscription, so flips are debounced:
             // only the last one in a burst resubscribes.
             resubscribeGeneration += 1

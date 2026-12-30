@@ -1,6 +1,7 @@
 // SPDX-License-Identifier: GPL-3.0-or-later
 
 import MasonProtocol
+import Observation
 import XCTest
 
 @testable import MonitorCore
@@ -366,5 +367,152 @@ final class ProvidersTests: XCTestCase {
         XCTAssertEqual(ProviderCards.rankLabel(0, routing: "preferred"), "Preferred provider")
         XCTAssertEqual(ProviderCards.rankLabel(0, routing: "balanced"), "Preferred provider (order only breaks ties)")
         XCTAssertEqual(ProviderCards.rankLabel(1, routing: "balanced"), "2nd (order only breaks ties)")
+    }
+
+    // MARK: live figures of a local model (task 4744)
+
+    private func running(_ edit: (inout Mason_V1_ProviderLive) -> Void = { _ in }) -> Mason_V1_ProviderLive {
+        var p = Mason_V1_ProviderLive()
+        p.name = "qwen"; p.up = true; p.atMs = 1_000_000
+        p.hasModelLoaded_p = true; p.modelLoaded = true
+        p.hasRequestsRunning_p = true; p.requestsRunning = 1
+        edit(&p)
+        return p
+    }
+
+    func testLiveLinesOfARunningAccount() {
+        let l = ProviderLiveLines(running { p in
+            p.hasGpu_p = true; p.gpuPercent = 70.4
+            p.hasMachineGpu_p = true; p.machineGpuPercent = 72
+            p.hasCpu_p = true; p.cpuPercent = 3.1; p.cpuCoresUsed = 1.12; p.cores = 36
+            p.hasMemoryUsed_p = true; p.memoryUsedBytes = 59 << 30
+            p.hasMemoryMax_p = true; p.memoryMaxBytes = 100 << 30
+            p.hasContext_p = true; p.contextUsed = 53_000; p.contextLimit = 200_000
+            p.hasLastGenerationTps_p = true; p.lastGenerationTps = 58
+            p.hasGenerationTps_p = true; p.generationTps = 12
+            p.hasPromptTps_p = true; p.promptTps = 650
+            p.hasCacheShare_p = true; p.cacheShare = 0.86
+            p.hasRequestsWaiting_p = true; p.requestsWaiting = 2
+        })
+        XCTAssertEqual(l.state, "running, 1 request")
+        XCTAssertFalse(l.failed)
+        XCTAssertEqual(l.gpu, "GPU 70% · whole Mac 72%")
+        XCTAssertEqual(l.cpu, "CPU 1.1 of 36 cores (3%)")
+        XCTAssertEqual(l.memory, ProviderGauge(text: "memory 59 of 100 GB", fraction: 0.59))
+        XCTAssertEqual(l.context, ProviderGauge(text: "context 53k of 200k tokens", fraction: 0.265))
+        XCTAssertEqual(l.speed, "58 tok/s writing · 650 tok/s reading · 86% of the prompt from cache")
+        XCTAssertEqual(l.waiting, "2 requests waiting")
+    }
+
+    func testLiveStatesAndMissingFigures() {
+        let idle = ProviderLiveLines(running { $0.requestsRunning = 0; $0.hasRequestsWaiting_p = true })
+        XCTAssertEqual(idle.state, "running, idle")
+        // Nothing else was given: no other line at all, and no "0 requests waiting".
+        XCTAssertNil(idle.graph)
+        XCTAssertNil(idle.notMeasured)
+        XCTAssertNil(idle.gpu)
+        XCTAssertNil(idle.shared)
+        XCTAssertNil(idle.cpu)
+        XCTAssertNil(idle.memory)
+        XCTAssertNil(idle.context)
+        XCTAssertNil(idle.speed)
+        XCTAssertNil(idle.waiting)
+
+        XCTAssertEqual(ProviderLiveLines(running { $0.modelLoaded = false }).state, "running, model not loaded")
+        let stopped = ProviderLiveLines(running { $0.up = false; $0.downReason = "connection refused" })
+        XCTAssertEqual(stopped.state, "model server not answering: connection refused")
+        XCTAssertTrue(stopped.failed)
+
+        // Only some speed parts; a memory figure with no cap draws no bar; from 85 % it warns.
+        XCTAssertEqual(ProviderLiveLines(running { $0.hasCacheShare_p = true; $0.cacheShare = 0.5 }).speed,
+                       "50% of the prompt from cache")
+        XCTAssertEqual(ProviderLiveLines(running { $0.hasMemoryUsed_p = true; $0.memoryUsedBytes = 19 << 30 }).memory,
+                       ProviderGauge(text: "memory 19 GB", fraction: nil))
+        let full = ProviderLiveLines(running {
+            $0.hasMemoryUsed_p = true; $0.memoryUsedBytes = 85 << 30
+            $0.hasMemoryMax_p = true; $0.memoryMaxBytes = 100 << 30
+        })
+        XCTAssertEqual(full.memory?.caution, true)
+    }
+
+    func testSharedAndRemoteAccounts() {
+        let point = Mason_V1_ProviderLivePoint.with { $0.atMs = 1_000_000; $0.hasGpu_p = true; $0.gpuPercent = 40 }
+        let shared = ProviderLiveLines(running { $0.sharedWith = ["b"]; $0.points = [point] }, labels: ["b": "Small model"])
+        XCTAssertEqual(shared.shared, "shared with Small model, cannot be split")
+        XCTAssertNotNil(shared.graph)
+        let remote = ProviderLiveLines(running {
+            $0.notMeasuredReason = "on marmot, not measured from here"; $0.points = [point]
+        })
+        XCTAssertEqual(remote.notMeasured, "on marmot, not measured from here")
+        XCTAssertNil(remote.graph, "the reason stands in place of the graph")
+    }
+
+    func testGpuGraphPointsAndLabel() throws {
+        func point(_ at: UInt64, _ gpu: Double?) -> Mason_V1_ProviderLivePoint {
+            .with { $0.atMs = at; $0.hasGpu_p = gpu != nil; $0.gpuPercent = gpu ?? 0 }
+        }
+        let g = try XCTUnwrap(ProviderGpuGraph(
+            points: [point(100_000, 90), point(400_000, 5), point(550_000, nil), point(700_000, 80), point(1_000_000, 70)],
+            endMs: 1_000_000))
+        // The first point is older than 10 minutes; the one with no GPU figure is not drawn as 0.
+        XCTAssertEqual(g.samples, [.init(x: 0, y: 5), .init(x: 0.5, y: 80), .init(x: 1, y: 70)])
+        XCTAssertEqual(g.label, "GPU over the last 10 minutes: now 70%, lowest 5%, highest 80%")
+        XCTAssertNil(ProviderGpuGraph(points: [point(1_000_000, nil)], endMs: 1_000_000))
+    }
+
+    func testFixedScaleGraphPoints() {
+        XCTAssertEqual(GraphLayout.fixedScale([.init(x: 0, y: 5), .init(x: 0.5, y: 100), .init(x: 1, y: 130)],
+                                              top: 100, width: 200, height: 40),
+                       [.init(x: 0, y: 38), .init(x: 100, y: 0), .init(x: 200, y: 0)])
+    }
+
+    func testASubscriptionAccountIsUnchanged() {
+        var p = status("a")
+        XCTAssertFalse(ProviderCard(p, timeZone: utc).local)
+        XCTAssertEqual(ProviderCard(p, timeZone: utc).usage.age, "nothing reported yet")
+        p.location = "local"
+        XCTAssertTrue(ProviderCard(p, timeZone: utc).local)
+    }
+
+    @MainActor
+    func testALiveAnswerChangesOnlyTheListedAccounts() {
+        let m = MonitorModel()
+        var local = false, other = false
+        withObservationTracking { _ = m.providerLive.slot("qwen").row } onChange: { local = true }
+        withObservationTracking { _ = m.providerLive.slot("claude").row } onChange: { other = true }
+        var r = Mason_V1_CommandResult()
+        r.id = "prov-live"; r.ok = true
+        r.json = #"{"providers":[{"name":"qwen","up":true,"atMs":"5","unknownLater":1}]}"#
+        m.handleProviders(r)
+        XCTAssertEqual(m.providerLive.slot("qwen").row?.atMs, 5)
+        XCTAssertTrue(local)
+        XCTAssertFalse(other)
+        // A daemon without the call: no notice, the last figures stay.
+        r.ok = false; r.error = "not found"
+        m.handleProviders(r)
+        XCTAssertNil(m.providerNotice)
+        XCTAssertNotNil(m.providerLive.slot("qwen").row)
+    }
+
+    @MainActor
+    func testFollowingAsksOnlyWhileVisibleAndStopsWhenCancelled() async {
+        let m = MonitorModel()
+        var asked = 0
+        m.sender = { c in if c.raw.path == "/providers/live" { asked += 1 } }
+        m.scheduleResubscribe = { _ in }
+        m.providerLiveInterval = .milliseconds(1)
+        m.visible = false
+        let following = Task { await m.followProviderLive() }
+        for _ in 0..<20 { try? await Task.sleep(for: .milliseconds(2)) }
+        XCTAssertEqual(asked, 0, "a hidden window asks for nothing")
+        m.visible = true
+        XCTAssertEqual(asked, 1, "becoming visible asks at once")
+        while asked < 3 { try? await Task.sleep(for: .milliseconds(1)) }
+        following.cancel()
+        await following.value
+        let after = asked
+        m.visible = false
+        m.visible = true
+        XCTAssertEqual(asked, after)
     }
 }

@@ -2,7 +2,7 @@
 
 import AppKit
 import MasonProtocol
-import MonitorCore
+@testable import MonitorCore
 import SwiftUI
 import XCTest
 
@@ -85,5 +85,107 @@ final class ProvidersPhoneFitTests: XCTestCase {
             XCTAssertGreaterThanOrEqual(f.minY, (header?.minY ?? 0) - 0.5, id)
             XCTAssertLessThanOrEqual(f.maxY, (header?.maxY ?? 0) + 0.5, id)
         }
+    }
+
+    /// One subscription account and two local ones, the second on another machine, with every
+    /// live line and long words.
+    static func mixed(_ m: MonitorModel) {
+        var u = UsageView()
+        u.providers = ["claude", "qwen", "marmot"].map { n -> Mason_V1_ProviderStatus in
+            var p = Mason_V1_ProviderStatus()
+            p.name = n; p.adapterName = "claude"; p.availability = "accepting"
+            p.billing = n == "claude" ? "subscription" : "free"
+            p.location = n == "claude" ? "remote" : "local"
+            p.label = n == "claude" ? "Claude" : "A local model with a long label on \(n)"
+            return p
+        }
+        m.usage = u
+        var r = Mason_V1_CommandResult()
+        r.id = "prov-live"; r.ok = true
+        r.json = """
+            {"providers":[
+            {"name":"qwen","up":true,"atMs":"700000","hasModelLoaded":true,"modelLoaded":true,
+             "hasRequestsRunning":true,"requestsRunning":1,"hasRequestsWaiting":true,"requestsWaiting":2,
+             "hasGpu":true,"gpuPercent":70,"hasMachineGpu":true,"machineGpuPercent":72,
+             "hasCpu":true,"cpuPercent":3,"cpuCoresUsed":1.1,"cores":36,
+             "hasMemoryUsed":true,"memoryUsedBytes":"96636764160","hasMemoryMax":true,"memoryMaxBytes":"107374182400",
+             "hasContext":true,"contextUsed":"53000","contextLimit":"200000",
+             "hasLastGenerationTps":true,"lastGenerationTps":58,"hasPromptTps":true,"promptTps":650,
+             "hasCacheShare":true,"cacheShare":0.86,"sharedWith":["marmot"],
+             "points":[{"atMs":"400000","hasGpu":true,"gpuPercent":5},{"atMs":"700000","hasGpu":true,"gpuPercent":70}]},
+            {"name":"marmot","up":false,"downReason":"no answer from http://a-rather-long-host-name.example.internal:11434 within one second",
+             "notMeasuredReason":"on a-rather-long-host-name.example.internal, not measured from here"}]}
+            """
+        m.handleProviders(r)
+    }
+
+    private static let liveIds = ["state", "graph", "gpu", "shared", "cpu", "memory", "context", "speed", "waiting"]
+        .map { "live:qwen:\($0)" } + ["live:marmot:state", "live:marmot:not-measured"]
+
+    private func assertLiveLinesInsideCards(_ p: [String: CGRect], _ what: String) {
+        for id in Self.liveIds {
+            let card = id.hasPrefix("live:qwen:") ? p["card:qwen"] : p["card:marmot"]
+            guard let f = p[id], let c = card else { XCTFail("\(id) missing, \(what)"); continue }
+            XCTAssertGreaterThan(f.height, 0, "\(id), \(what)")
+            XCTAssertGreaterThanOrEqual(f.minX, c.minX - 0.5, "\(id), \(what)")
+            XCTAssertLessThanOrEqual(f.maxX, c.maxX + 0.5, "\(id), \(what)")
+            XCTAssertLessThanOrEqual(f.maxY, c.maxY + 0.5, "\(id), \(what)")
+        }
+    }
+
+    func testLocalCardsFitThePhoneAndTheNarrowestCard() {
+        let m = model()
+        Self.mixed(m)
+        for size in PhoneSnapshot.allSizes {
+            // Tall enough that every card is laid out.
+            let p = probe(m, compact: true, width: size.width, height: 3000)
+            assertLiveLinesInsideCards(p, "phone \(size.width)")
+            for (id, f) in p where id.hasPrefix("card:") || id.hasPrefix("live:") {
+                XCTAssertLessThanOrEqual(f.maxX, size.width - theme.spacingLarge + 0.5, "\(id) at \(size)")
+            }
+        }
+        // One column of the Mac's fixed-width cards.
+        let narrow = ProviderCardsLayout.column + 2 * theme.spacingLarge
+        assertLiveLinesInsideCards(probe(m, compact: false, width: narrow, height: 3000), "narrowest Mac card")
+    }
+
+    /// The page asks while it is on screen and stops once it has gone; only local cards redraw.
+    func testPageAsksWhileOnScreenAndStopsWhenGone() async throws {
+        let m = model()
+        Self.mixed(m)
+        var asked = 0
+        m.sender = { c in if c.raw.path == "/providers/live" { asked += 1 } }
+        m.providerLiveInterval = .milliseconds(10)
+        let view = NSHostingView(rootView: AnyView(
+            ProvidersPage(model: m).environment(\.theme, theme).frame(width: 1100, height: 1500)))
+        view.frame = CGRect(x: 0, y: 0, width: 1100, height: 1500)
+        // Never ordered in: a window-less host runs no tasks.
+        let window = NSWindow(contentRect: view.frame, styleMask: .borderless, backing: .buffered, defer: true)
+        window.isReleasedWhenClosed = false
+        window.contentView = view
+        func settle() async throws {
+            view.layoutSubtreeIfNeeded()
+            try await Task.sleep(for: .milliseconds(20))
+        }
+        for _ in 0..<500 where asked < 2 { try await settle() }
+        XCTAssertGreaterThanOrEqual(asked, 2)
+
+        let before = ProviderFiguresView.evaluations
+        var next = Mason_V1_ProviderLiveView()
+        var row = try XCTUnwrap(m.providerLive.slot("qwen").row)
+        row.requestsRunning = 3
+        next.providers = [row, try XCTUnwrap(m.providerLive.slot("marmot").row)]
+        var r = Mason_V1_CommandResult()
+        r.id = "prov-live"; r.ok = true; r.json = try next.jsonString()
+        m.handleProviders(r)
+        for _ in 0..<5 { try await settle() }
+        XCTAssertGreaterThan(ProviderFiguresView.evaluations["qwen", default: 0], before["qwen", default: 0])
+        XCTAssertEqual(ProviderFiguresView.evaluations["claude"], before["claude"])
+
+        view.rootView = AnyView(Color.clear)
+        for _ in 0..<5 { try await settle() }
+        let after = asked
+        for _ in 0..<10 { try await settle() }
+        XCTAssertEqual(asked, after, "a page that has gone asks no more")
     }
 }
