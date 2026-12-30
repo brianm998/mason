@@ -1831,10 +1831,15 @@ pub(crate) fn landing_groups(
         }
         s
     };
+    let again =
+        |f: &crate::group_run::Filtered| f.left.iter().filter(|n| regression.contains(*n)).count();
+    // Left out for a member before the list is shortened to fit: the first try's count.
+    let mut passed_picked = None;
     let built = crate::group_run::fit_left_out(
         &mut plan,
         |p| {
             let f = crate::group_run::apply(p, &pkgs, &known, lines);
+            passed_picked.get_or_insert(f.credited - again(&f));
             (build(&f), f)
         },
         |s| oversized_command(s).is_none(),
@@ -1845,13 +1850,10 @@ pub(crate) fn landing_groups(
             suite.name
         )));
     };
-    let again =
-        |f: &crate::group_run::Filtered| f.left.iter().filter(|n| regression.contains(*n)).count();
-    let too_long = if f.unfit_credited > 0 {
-        format!(
-            "; {} more a member passed still run: the command would be too long",
-            f.unfit_credited
-        )
+    let by_member = f.credited - again(&f);
+    let unfit_member = passed_picked.unwrap_or_default().saturating_sub(by_member);
+    let too_long = if unfit_member > 0 {
+        format!("; {unfit_member} more a member passed still run: the command would be too long")
     } else {
         String::new()
     };
@@ -1874,7 +1876,6 @@ pub(crate) fn landing_groups(
             f.unfit_grouped
         ));
     }
-    let by_member = f.credited - again(&f);
     if by_member > 0 {
         parts.push(format!(
             "{} test(s) {MEMBER_PASSED} them{}{too_long}",
