@@ -184,6 +184,7 @@ class MonitorConnection(
             Page.Hosts -> { views += ViewKind.CPU_HISTORY; views += ViewKind.DISK_HISTORY }
             Page.Projects -> { views += ViewKind.PROJECTS; views += ViewKind.LANDING }
             Page.Pipeline -> views += ViewKind.EDITOR
+            is Page.Section -> if (LandingPages.route(page.name) is LandingRoute.Queue) views += ViewKind.LANDING
             else -> {}
         }
         if (page == Page.Home) views += ViewKind.LANDING
