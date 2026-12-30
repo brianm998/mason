@@ -288,6 +288,34 @@ command -v cargo
 }
 
 #[test]
+fn e2e_env_starts_the_compiler_cache_server_in_the_callers_environment() {
+    let host = tempfile::tempdir().unwrap();
+    let sccache = host.path().join("sccache");
+    std::fs::write(
+        &sccache,
+        "#!/bin/sh\necho \"$1 $HOME $TMPDIR\" >> \"$SCCACHE_CALLS\"\nexit 2\n",
+    )
+    .unwrap();
+    mason_platform::fs::set_executable(&sccache, true).unwrap();
+    // The fake fails, as the real one does when a server runs already: the script goes on.
+    let out = bash(
+        host.path(),
+        Some(host.path()),
+        r#"
+set -eu
+export SCCACHE_CALLS=$PWD/calls TMPDIR=$PWD
+want="--start-server $HOME $TMPDIR"
+root=$(mktemp -d /tmp/mason-envtest.XXXXXX)
+trap 'rm -rf "$root"' EXIT
+e2e_env "$root"
+test "$TMPDIR" = "$root/.env/tmp"
+test "$(cat calls)" = "$want"
+"#,
+    );
+    assert!(out.status.success(), "{out:?}");
+}
+
+#[test]
 fn e2e_env_keeps_cargo_after_the_root_is_removed() {
     let host = tempfile::tempdir().unwrap();
     let cargo = host.path().join("cargo");

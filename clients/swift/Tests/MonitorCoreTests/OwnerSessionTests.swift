@@ -181,6 +181,53 @@ final class OwnerSessionTests: XCTestCase {
         XCTAssertEqual(e.model.chatComposer.draft, "for seven")
     }
 
+    private func pushed(_ c: Chat, after: UInt64 = 0, _ rows: [(UInt64, String, String)] = [], working: Bool) {
+        var m = Mason_V1_ServerMessage()
+        m.sessionUpdate = .with {
+            $0.session = 7
+            $0.after = after
+            $0.working = working
+            $0.messages = rows.map { r in .with { $0.id = r.0; $0.role = r.1; $0.kind = r.1; $0.text = r.2 } }
+        }
+        c.model.apply(m)
+    }
+
+    func testAFetchOvertakenByTheEndOfTheTurnDoesNotBringTheTurnBack() {
+        let c = chat()
+        say(c, "go")
+        let before = c.fetches
+        // Accepted: the session is fetched. masond reads it with the turn running, but the turn's
+        // end is pushed before that answer arrives.
+        result(c, c.lastSend, ok: true)
+        XCTAssertEqual(c.fetches, before + 1)
+        pushed(c, after: 1, [(2, "owner", "go")], working: true)
+        pushed(c, after: 2, [(3, "agent", "done")], working: true)
+        pushed(c, after: 3, working: false)
+        fetched(c, [(1, "agent", "hello"), (2, "owner", "go")], working: true)
+        XCTAssertEqual(c.model.ownerSession?.messages.map(\.text), ["hello", "go", "done"])
+        XCTAssertFalse(c.model.ownerSession?.working ?? true)
+        XCTAssertEqual(c.model.ownerSession?.state, "open")
+        // A fetch nothing overtook is taken as it is.
+        c.model.refreshOwnerSession()
+        fetched(c, [(1, "agent", "hello"), (2, "owner", "go")], working: true)
+        XCTAssertEqual(c.model.ownerSession?.messages.count, 2)
+        XCTAssertTrue(c.model.ownerSession?.working ?? false)
+    }
+
+    func testAnUpdateBeforeTheFirstFetchIsAnsweredIsAskedForAgain() {
+        let c = chat()
+        c.model.closeOwnerSession()
+        c.model.openOwnerSession(7)
+        let before = c.fetches
+        pushed(c, after: 1, [(2, "agent", "done")], working: false)
+        fetched(c, [(1, "agent", "hello")], working: true)
+        XCTAssertEqual(c.fetches, before + 1)
+        fetched(c, [(1, "agent", "hello"), (2, "agent", "done")])
+        XCTAssertEqual(c.model.ownerSession?.messages.count, 2)
+        XCTAssertFalse(c.model.ownerSession?.working ?? true)
+        XCTAssertEqual(c.fetches, before + 1, "and only once")
+    }
+
     func testAReconnectClearsAStuckWorkingState() {
         let c = chat()
         say(c, "go")

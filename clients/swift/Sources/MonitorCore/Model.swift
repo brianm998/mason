@@ -1577,6 +1577,7 @@ public final class MonitorModel {
         var c = Mason_V1_Command()
         c.id = "osession:\(id)"
         c.raw = .with { $0.method = "GET"; $0.path = "/sessions/\(id)" }
+        chatFetchAsked()
         send(c)
     }
 
@@ -1728,10 +1729,12 @@ public final class MonitorModel {
         handleOwnerAction(result: r)
         if r.id == "osession-choices", r.ok { chatChoices = ChatChoices(json: r.json) }
         if r.id == "osession-history" { sessionHistory = r.ok ? SessionHistoryEntry.ended(json: r.json) : [] }
+        if r.id.hasPrefix("osession:") { chatOutbox.fetching = max(0, chatOutbox.fetching - 1) }
         if r.id.hasPrefix("osession:"), r.ok {
             // A late answer about another session is not this dialog's.
-            let t = OwnerSessionTranscript(json: r.json)
-            if t.id == ownerSessionDialog {
+            let answer = OwnerSessionTranscript(json: r.json)
+            if answer.id == ownerSessionDialog {
+                let t = chatFetched(answer)
                 let was = ownerSession?.working ?? false
                 ownerSession = t
                 chatOutbox.stale = false
@@ -2325,6 +2328,7 @@ public final class MonitorModel {
             apply(u.view)
         case .sessionUpdate(let u)?:
             newProjectObserve(update: u)
+            if u.session == ownerSessionDialog, chatOutbox.fetching > 0 { chatOutbox.overtaken = true }
             if u.session == ownerSessionDialog, var t = ownerSession {
                 let was = t.working
                 let contiguous = t.apply(update: u)

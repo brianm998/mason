@@ -32,7 +32,13 @@ e2e_env() {
   case "$dir" in /tmp/*) ;; *) echo "e2e_env: expected a root under /tmp" >&2; return 1 ;; esac
   [ "${#dir}" -le 65 ] || { echo "e2e_env: long socket root $dir" >&2; return 1; }
   mkdir -p "$dir/home" "$dir/codex" "$dir/tmp" "$dir/tools" "$dir/stubs"
-  [ -n "$_e2e_env_dir" ] || _e2e_env_save
+  if [ -z "$_e2e_env_dir" ]; then
+    _e2e_env_save
+    # The first compile starts sccache's server, which outlives this script and serves the whole
+    # machine. Started in here it would keep a TMPDIR that is about to be removed, and every cached
+    # compile after that fails. So it is started now; one that runs already is left alone.
+    ! type -P sccache >/dev/null || sccache --start-server >/dev/null 2>&1 </dev/null || true
+  fi
   _e2e_env_dir=$dir
   cargo() {
     [ -d "$_e2e_env_dir" ] || _e2e_env_leave

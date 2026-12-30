@@ -31,6 +31,10 @@ struct ChatOutbox {
     var held: [UInt64: String] = [:]
     /// The link came back and the open session has not been fetched again yet.
     var stale = false
+    /// Fetches of a session that have not been answered, and whether an update was pushed since
+    /// the oldest of them was asked: such an answer may be older than what the update said.
+    var fetching = 0
+    var overtaken = false
     var count = 0
     /// The paired daemon the above belongs to (its certificate fingerprint).
     var daemon: String?
@@ -70,8 +74,28 @@ extension MonitorModel {
         }
     }
 
+    /// An answer to a session fetch, made safe to show. masond answers commands beside its pushes, so
+    /// a fetch asked during a turn can arrive after the update that ended it; put in place whole, it
+    /// would bring back "working" and drop the last rows, with nothing left to correct it.
+    func chatFetched(_ t: OwnerSessionTranscript) -> OwnerSessionTranscript {
+        guard chatOutbox.overtaken else { return t }
+        guard let shown = ownerSession, shown.id == t.id else {
+            // The updates had no transcript to go to: ask once more for what they said.
+            refreshOwnerSession()
+            return t
+        }
+        return t.keepingUpdates(of: shown)
+    }
+
+    func chatFetchAsked() {
+        if chatOutbox.fetching == 0 { chatOutbox.overtaken = false }
+        chatOutbox.fetching += 1
+    }
+
     /// The connection went: what was not answered is now of unknown fate.
     func chatLinkLost() {
+        chatOutbox.fetching = 0
+        chatOutbox.overtaken = false
         for i in chatOutbox.sent.indices where !chatOutbox.sent[i].accepted { chatOutbox.sent[i].lost = true }
         // A row already seen settles it.
         chatOutbox.sent.removeAll { $0.lost && $0.seen }
