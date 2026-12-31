@@ -60,6 +60,27 @@ fn regressed(d: &Daemon, project: ProjectId, base: &str, test: &str) -> bool {
         .any(|g| after(d, project, g, base))
 }
 
+/// A commit on the base that comes after every one of `seen`, where `test` is green and at or
+/// after which no recorded run had it red.
+pub(crate) fn green_since(
+    d: &Daemon,
+    project: ProjectId,
+    seen: &[String],
+    test: &str,
+) -> Option<String> {
+    let p = d.project(project)?;
+    let reds = d.store.baseline_red_bases(test).ok()?;
+    d.store
+        .baseline_green_bases(test)
+        .unwrap_or_default()
+        .into_iter()
+        .find(|g| {
+            seen.iter().all(|s| after(d, project, s, g))
+                && git::is_ancestor(&p.path, g, &p.base_ref())
+                && !reds.iter().any(|r| r == g || after(d, project, g, r))
+        })
+}
+
 /// A terminal fix task of the project for `test` (a title naming it or a list in its body).
 fn terminal_fix(d: &Daemon, project: ProjectId, test: &str) -> Option<u64> {
     let w = d.world().ok()?;

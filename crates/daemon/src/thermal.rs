@@ -556,27 +556,62 @@ pub fn tied_to_parent(cmd: &[&str]) -> std::process::Command {
     c
 }
 
-/// Follow the kernel's power-limit notices with `log stream`, into `rate`; `on` is set while the
-/// stream runs. A stream that ends is started again a minute later.
-#[cfg(target_os = "macos")]
-fn follow_notices(rate: Arc<Mutex<NoticeRate>>, on: Arc<std::sync::atomic::AtomicBool>) {
+/// The followed command's standard input, shared with whoever may end it.
+#[cfg(any(target_os = "macos", all(test, unix)))]
+#[derive(Default)]
+struct Tie {
+    stopped: bool,
+    stdin: Option<std::process::ChildStdin>,
+}
+
+/// Dropping this ends the command being followed and the thread that follows it.
+#[cfg(any(target_os = "macos", all(test, unix)))]
+struct Following {
+    tie: Arc<Mutex<Tie>>,
+    /// Never sent on: dropping it cuts the pause before a restart short.
+    _stop: std::sync::mpsc::Sender<()>,
+}
+
+#[cfg(any(target_os = "macos", all(test, unix)))]
+impl Drop for Following {
+    fn drop(&mut self) {
+        let mut tie = self.tie.lock().unwrap_or_else(|e| e.into_inner());
+        tie.stopped = true;
+        // [`TIED_TO_PARENT`] stops the command; killing the shell alone would leave it.
+        tie.stdin = None;
+    }
+}
+
+/// Follow `cmd`'s lines that carry [`PLIMIT_NOTICE`], into `rate`; `on` is set while it runs. A
+/// command that ends is started again a minute later.
+#[cfg(any(target_os = "macos", all(test, unix)))]
+fn follow(
+    cmd: Vec<String>,
+    rate: Arc<Mutex<NoticeRate>>,
+    on: Arc<std::sync::atomic::AtomicBool>,
+) -> (Following, std::io::Result<std::thread::JoinHandle<()>>) {
     use std::io::BufRead;
-    let _ = std::thread::Builder::new()
+    let tie = Arc::new(Mutex::new(Tie::default()));
+    let (stop, pause) = std::sync::mpsc::channel();
+    let shared = tie.clone();
+    let thread = std::thread::Builder::new()
         .name("thermal-notices".into())
         .spawn(move || loop {
-            let predicate = format!("eventMessage CONTAINS \"{PLIMIT_NOTICE}\"");
-            // `child` keeps the stream's standard input open for as long as it is followed.
-            let child = tied_to_parent(&[
-                "/usr/bin/log",
-                "stream",
-                "--style",
-                "compact",
-                "--predicate",
-                &predicate,
-            ])
-            .stdout(std::process::Stdio::piped())
-            .stderr(std::process::Stdio::null())
-            .spawn();
+            let cmd: Vec<&str> = cmd.iter().map(String::as_str).collect();
+            let child = {
+                let mut tie = shared.lock().unwrap_or_else(|e| e.into_inner());
+                if tie.stopped {
+                    return;
+                }
+                tied_to_parent(&cmd)
+                    .stdout(std::process::Stdio::piped())
+                    .stderr(std::process::Stdio::null())
+                    .spawn()
+                    .map(|mut child| {
+                        tie.stdin = child.stdin.take();
+                        child
+                    })
+            };
             if let Ok(mut child) = child {
                 on.store(true, Ordering::SeqCst);
                 if let Some(out) = child.stdout.take() {
@@ -589,12 +624,34 @@ fn follow_notices(rate: Arc<Mutex<NoticeRate>>, on: Arc<std::sync::atomic::Atomi
                         }
                     }
                 }
+                shared.lock().unwrap_or_else(|e| e.into_inner()).stdin = None;
                 let _ = child.kill();
                 let _ = child.wait();
                 on.store(false, Ordering::SeqCst);
             }
-            std::thread::sleep(std::time::Duration::from_secs(60));
+            if !crate::policyd::nap(&pause, std::time::Duration::from_secs(60)) {
+                return;
+            }
         });
+    (Following { tie, _stop: stop }, thread)
+}
+
+/// Follow the kernel's power-limit notices with `log stream`.
+#[cfg(target_os = "macos")]
+fn follow_notices(
+    rate: Arc<Mutex<NoticeRate>>,
+    on: Arc<std::sync::atomic::AtomicBool>,
+) -> Following {
+    let predicate = format!("eventMessage CONTAINS \"{PLIMIT_NOTICE}\"");
+    let cmd = [
+        "/usr/bin/log",
+        "stream",
+        "--style",
+        "compact",
+        "--predicate",
+        &predicate,
+    ];
+    follow(cmd.map(String::from).to_vec(), rate, on).0
 }
 
 /// `pmset -g therm`, killed after ten seconds: a hung `pmset` must not freeze the sampler.
@@ -616,27 +673,35 @@ fn pmset_therm() -> Option<String> {
 }
 
 /// The real source: `pmset`, the SMC and the kernel's power-limit notices, on threads of their
-/// own.
+/// own, which end once it is dropped.
 #[derive(Debug)]
-pub struct Sampler(Arc<Mutex<Reading>>);
+pub struct Sampler {
+    reading: Arc<Mutex<Reading>>,
+    /// Never sent on: dropping it wakes the sampler thread's nap, which ends it.
+    _stop: std::sync::mpsc::Sender<()>,
+}
 
 impl Sampler {
     /// Start sampling. Off macOS it never has a reading, so the gate never holds anything.
-    pub fn start() -> Arc<Sampler> {
+    /// `track` is given the sampling thread.
+    pub fn start(track: impl FnOnce(std::thread::JoinHandle<()>)) -> Arc<Sampler> {
         let v = Arc::new(Mutex::new(Reading::default()));
+        let (stop, pause) = std::sync::mpsc::channel::<()>();
+        #[cfg(not(target_os = "macos"))]
+        let _ = (track, pause);
         #[cfg(target_os = "macos")]
         {
             let out = v.clone();
-            let _ = std::thread::Builder::new()
+            let thread = std::thread::Builder::new()
                 .name("thermal-sampler".into())
                 .spawn(move || {
                     let mut tracker = Tracker::default();
                     let mut smc = smc::Smc::open();
                     let notices = Arc::new(Mutex::new(NoticeRate::default()));
                     let following = Arc::new(std::sync::atomic::AtomicBool::new(false));
-                    if has_power_notices(std::env::consts::ARCH) {
-                        follow_notices(notices.clone(), following.clone());
-                    }
+                    // Held to the end of this thread, which ends the stream with it.
+                    let _stream = has_power_notices(std::env::consts::ARCH)
+                        .then(|| follow_notices(notices.clone(), following.clone()));
                     loop {
                         // A panic in one sample leaves the last reading to go stale, which
                         // reads as missing; the sampler goes on (#2926).
@@ -666,11 +731,19 @@ impl Sampler {
                                 "the thermal sampler panicked; its reading will go stale"
                             );
                         }
-                        std::thread::sleep(std::time::Duration::from_secs(5));
+                        if !crate::policyd::nap(&pause, std::time::Duration::from_secs(5)) {
+                            break;
+                        }
                     }
                 });
+            if let Ok(thread) = thread {
+                track(thread);
+            }
         }
-        Arc::new(Sampler(v))
+        Arc::new(Sampler {
+            reading: v,
+            _stop: stop,
+        })
     }
 
     fn get(&self) -> Reading {
@@ -679,7 +752,7 @@ impl Sampler {
 
     /// The reading as of `now`: a stale one is missing, and says so once in the log.
     fn get_at(&self, now: u64) -> Reading {
-        let r = self.0.lock().map(|r| *r).unwrap_or_default();
+        let r = self.reading.lock().map(|r| *r).unwrap_or_default();
         let f = r.fresh(now);
         if r.at_ms != 0 && f.at_ms == 0 {
             static SAID: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
@@ -794,6 +867,48 @@ mod tests {
         assert!(ended, "the command outlived its parent's pipe");
     }
 
+    /// Bounded so a regression fails instead of hanging; no duration is asserted.
+    #[cfg(unix)]
+    fn ends(thread: &std::thread::JoinHandle<()>) -> bool {
+        for _ in 0..600 {
+            if thread.is_finished() {
+                break;
+            }
+            std::thread::sleep(std::time::Duration::from_millis(100));
+        }
+        thread.is_finished()
+    }
+
+    #[cfg(target_os = "macos")]
+    #[test]
+    fn a_dropped_samplers_thread_ends() {
+        let mut thread = None;
+        let sampler = Sampler::start(|t| thread = Some(t));
+        drop(sampler);
+        assert!(ends(&thread.unwrap()), "the thread outlived its sampler");
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn a_followed_command_and_its_thread_end_when_let_go() {
+        let on = Arc::new(std::sync::atomic::AtomicBool::new(false));
+        // Says one notice, then stays silent, as a quiet `log stream` does.
+        let script = format!("echo {PLIMIT_NOTICE}; exec sleep 600");
+        let cmd = ["/bin/sh", "-c", &script].map(String::from).to_vec();
+        let rate = Arc::new(Mutex::new(NoticeRate::default()));
+        let (following, thread) = follow(cmd, rate.clone(), on);
+        for _ in 0..600 {
+            if !rate.lock().unwrap().times.is_empty() {
+                break;
+            }
+            std::thread::sleep(std::time::Duration::from_millis(100));
+        }
+        assert!(!rate.lock().unwrap().times.is_empty(), "never followed");
+        drop(following);
+        // The thread ends only once the command has closed its output.
+        assert!(ends(&thread.unwrap()), "the command outlived its follower");
+    }
+
     #[test]
     fn a_low_reading_holds_for_the_hold_time() {
         let s: VecDeque<(u64, u32)> = [(0, 40), (30_000, 100), (55_000, 100)].into();
@@ -816,7 +931,10 @@ mod stale_tests {
             notices_per_min: Some(50),
             at_ms: 1_000,
         };
-        let s = Sampler(Arc::new(Mutex::new(warm)));
+        let s = Sampler {
+            reading: Arc::new(Mutex::new(warm)),
+            _stop: std::sync::mpsc::channel().0,
+        };
         // Fresh: still hot.
         assert_eq!(s.get_at(1_000 + 30_000).speed_pct, Some(10));
         // Older than a minute: the sampler is taken to be dead.
