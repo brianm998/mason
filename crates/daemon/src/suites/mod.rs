@@ -687,7 +687,7 @@ impl Who {
             .project_id_by_name(&self.project)
             .and_then(|i| self.d.project(i))
             .map_or_else(Thresholds::default, |p| {
-                Thresholds::new(p.cont_after, p.kill_after)
+                Thresholds::new(p.cont_after, p.kill_after).with_dump(p.dump_after)
             })
     }
 
@@ -1681,7 +1681,8 @@ fn run_suite_credited(
         record_target_counts(who, &suite.name, &j.output);
         let out = |extra: &str| {
             format!(
-                "{extra}Last output of `{}`:\n{}",
+                "{extra}{}Last output of `{}`:\n{}",
+                ran.stacks.as_deref().unwrap_or_default(),
                 suite.name,
                 tail(&j.output, 40)
             )
@@ -3503,6 +3504,7 @@ mod unfinished_base_run_tests {
             stop: Stop::No,
             timed_out,
             stalled: stalled.then(|| "stalled".to_string()),
+            stacks: None,
             ran_ms: None,
             narrowed: false,
             resumed: None,
@@ -3553,6 +3555,7 @@ mod not_selectable_tests {
             stop,
             timed_out,
             stalled: None,
+            stacks: None,
             ran_ms: None,
             narrowed: false,
             resumed: None,
