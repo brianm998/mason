@@ -121,7 +121,10 @@ name   = "clients"
 # runs are fixed, see unrun_tier_problems.) A red goes down the same ladder.
 # `swift-build` and `compose-build` (#2952) only compile, and stay on when a fast track skips every
 # test suite; the impact map picks them only for a union that touches clients/.
-suites = ["swift-clients", "compose-clients", "windows-check", "swift-build", "compose-build"]
+# `android-unit` (#4804): the compose suites leave :android out, so batch 2941 landed an app that did
+# not compile. Picked for the Android module, core, the Gradle scripts and schemas/; its `build` also
+# puts it in the build floor, which a batch that lands before its tests (verify = "after") still runs.
+suites = ["swift-clients", "compose-clients", "windows-check", "swift-build", "compose-build", "android-unit"]
 
 # The exit scripts the batch can have broken, once on the merged tree (s669).
 [[tier]]

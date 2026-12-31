@@ -490,6 +490,27 @@ fn features_toml_selects_only_client_conformance() {
 }
 
 #[test]
+fn landing_compiles_the_android_module() {
+    // #4804: :android is in no Gradle build without -Pmason.android=true, so the compose suites
+    // do not compile it. The clients tier runs the suite, and its `build` puts it in the floor.
+    let landing = std::fs::read_to_string(root().join(".mason/landing.toml")).unwrap();
+    let tier = landing
+        .split("[[tier]]")
+        .find(|t| t.lines().any(|l| l.trim() == r#"name   = "clients""#))
+        .expect("a clients tier");
+    let suites = tier.lines().find(|l| l.starts_with("suites =")).unwrap();
+    assert!(suites.contains("\"android-unit\""), "{suites}");
+    let text = std::fs::read_to_string(root().join(".mason/mason.toml")).unwrap();
+    let android = text.split("[suite.android-unit]").nth(1).unwrap();
+    let android = android.split("\n[").next().unwrap();
+    let build = android.lines().find(|l| l.starts_with("build =")).unwrap();
+    assert!(
+        build.contains("-Pmason.android=true") && build.contains(":android:compileDebugUnitTestKotlin"),
+        "{build}"
+    );
+}
+
+#[test]
 fn the_client_unit_suites_are_selected_by_their_paths() {
     let text = std::fs::read_to_string(root().join(".mason/mason.toml")).unwrap();
     for path in [
