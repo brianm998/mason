@@ -38,6 +38,8 @@ data class ProviderCard(
     val paced: Boolean = false,
     /** The daemon's sentence on the sessions that moved off this account, or "". */
     val movedText: String = "",
+    /** A model that runs on the owner's own machines (`location` "local"): no subscription windows. */
+    val local: Boolean = false,
 ) {
     val paused: Boolean get() = availability == ProviderAvailability.PAUSED
 
@@ -60,6 +62,7 @@ data class ProviderCard(
                 priority = if (p.has_priority) p.priority else null,
                 paced = p.paced,
                 movedText = p.moved_text,
+                local = p.location == "local",
             )
         }
 

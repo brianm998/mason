@@ -96,8 +96,8 @@ final class SidebarScrollAfterProjectChangeTests: XCTestCase {
     private let passCap = 400
     private var lastPasses = 0
 
-    /// Jump to the end, draw, and repeat until "Settings" is realised and the extent is the same as
-    /// after the previous pass (the lazy stack's estimates have settled).
+    /// Jump to the end, draw, and repeat until "Settings" is realised, the extent is the same as
+    /// after the previous pass (the lazy stack's estimates have settled) and the view is at the end.
     private func scrollThrough(_ h: NSView) {
         guard let s = scroller(h) else { return XCTFail("no scroll view") }
         var previous: (CGFloat, CGFloat)?
@@ -112,7 +112,8 @@ final class SidebarScrollAfterProjectChangeTests: XCTestCase {
             s.reflectScrolledClipView(s.contentView)
             draw(h)
             extent = (s.documentView?.frame.height ?? 0, maxOffset(s))
-            if SidebarPane.realisedLinks.contains("Settings"), let p = previous, p == extent { return }
+            if SidebarPane.realisedLinks.contains("Settings"), let p = previous, p == extent,
+               s.contentView.bounds.origin.y >= maxOffset(s) - 1 { return }
             previous = extent
         }
         XCTFail("the extent did not settle in \(passCap) passes; last document height \(extent.0), max offset \(extent.1), links \(SidebarPane.realisedLinks.sorted())")
