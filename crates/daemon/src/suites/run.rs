@@ -2575,6 +2575,9 @@ pub(super) fn run_hosted_once(
             Some(&|| d.is_shutting_down()),
         ),
     };
+    if d.is_shutting_down() {
+        d.crash.detach_point(id);
+    }
     done.store(true, Ordering::SeqCst);
     let rec = match rec {
         Ok(r) => r,

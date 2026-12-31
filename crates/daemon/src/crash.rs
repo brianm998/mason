@@ -11,16 +11,21 @@
 //! check that a panic is contained. Points: `coordinator` (a landing coordinator's pass),
 //! `batch` (a landing batch, before it runs), `admit` (inside `admit`, after it took the
 //! flag), `loop:<name>` (one pass of the background loop of that name).
+//!
+//! [`Crash::arm_detach_hold`] makes one run slow to let go of its step host when the daemon
+//! stops, so a test can order it after the other batches' ends (s4880).
 
 use mason_platform::process::{signal_process, Signal};
 use std::collections::HashMap;
 use std::sync::Mutex;
+use std::time::Duration;
 
 #[derive(Default)]
 pub struct Crash {
     target: Option<(String, u32)>,
     panic: Mutex<Option<(String, u32)>>,
     hits: Mutex<HashMap<String, u32>>,
+    detach: Mutex<Option<(String, Duration)>>,
 }
 
 impl Crash {
@@ -43,6 +48,7 @@ impl Crash {
             target: Self::spec(spec),
             panic: Mutex::default(),
             hits: Mutex::default(),
+            detach: Mutex::default(),
         }
     }
 
@@ -52,6 +58,23 @@ impl Crash {
             target: None,
             panic: Mutex::new(Self::spec(spec)),
             hits: Mutex::default(),
+            detach: Mutex::default(),
+        }
+    }
+
+    /// Hold the runs whose host id starts with `prefix` for `hold` after a stopping daemon
+    /// detaches from their hosts.
+    pub fn arm_detach_hold(&self, prefix: &str, hold: Duration) {
+        *self.detach.lock().unwrap_or_else(|e| e.into_inner()) = Some((prefix.to_string(), hold));
+    }
+
+    /// The stopping daemon has detached from the host `id`: hold here, if armed for it.
+    pub fn detach_point(&self, id: &str) {
+        let held = self.detach.lock().unwrap_or_else(|e| e.into_inner()).clone();
+        if let Some((prefix, hold)) = held {
+            if id.starts_with(&prefix) {
+                std::thread::sleep(hold);
+            }
         }
     }
 
