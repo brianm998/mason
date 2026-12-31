@@ -234,6 +234,27 @@ final class LandingCardsTests: XCTestCase {
         XCTAssertEqual(LandingCards.debtsLink(card("p", debts: 3)), "3 debts")
     }
 
+    /// #4842: flaky tests are their own line, between the red and the confirming one, and a warning.
+    func testAFlakyLineIsAWarningBetweenRedAndConfirming() {
+        var c = card("star", queued: 1)
+        c.developRed = "develop red at 0123456789: 1 test (fix #9)"
+        c.developConfirming = "1 fixed test being confirmed on develop (#4 17/20)"
+        c.developFlaky = .with {
+            $0.line = "2 flaky tests being fixed on develop (#7)"
+            $0.tests = [.with { $0.suite = "s"; $0.test = "a" }, .with { $0.suite = "s"; $0.test = "b" }]
+        }
+        let p = LandingCards.problems(c)
+        XCTAssertEqual(p.map(\.kind), [.developRed, .developFlaky, .developConfirming])
+        XCTAssertEqual(p.map(\.attention), [true, false, false])
+        XCTAssertEqual(p.map(\.warning), [false, true, false])
+        XCTAssertEqual(p[1].full, c.developFlaky.line)
+        XCTAssertEqual(p[1].tests.map(\.test), ["a", "b"])
+        c.developFlaky = .init()
+        XCTAssertEqual(LandingCards.problems(c).map(\.kind), [.developRed, .developConfirming], "no line, nothing drawn")
+        c.clearDevelopFlaky()
+        XCTAssertNil(LandingCards.developFlaky(c))
+    }
+
     func testIdleProjectsAreOneLine() {
         let l = LandingCards.layout([card("djukebox"), card("busy", queued: 1), card("disk_free")])
         XCTAssertEqual(LandingCards.idleLine(l.waiting), "Idle: disk_free, djukebox")

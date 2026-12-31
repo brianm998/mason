@@ -1078,6 +1078,7 @@ struct LandingProblemText: View {
         switch problem.kind {
         case .drain: return "landing-drain:\(project)"
         case .developRed: return "landing-base-red:\(project)"
+        case .developFlaky: return "landing-base-flaky:\(project)"
         case .developConfirming: return "landing-base-confirming:\(project)"
         case .freeze: return "landing-freeze:\(project)"
         case .hold: return "landing-hold:\(project)"
@@ -1086,6 +1087,16 @@ struct LandingProblemText: View {
     }
 
     var body: some View {
+        if problem.warning {
+            FlakyLine(model: model, project: project, line: oneLine ? problem.line : problem.full,
+                      tests: problem.tests, oneLine: oneLine)
+                .accessibilityIdentifier(identifier)
+        } else {
+            linked
+        }
+    }
+
+    @ViewBuilder private var linked: some View {
         let text = LinkedText(model: model, text: oneLine ? problem.line : problem.full,
                               color: problem.attention ? theme.attention : theme.muted)
         Group {
@@ -1571,7 +1582,7 @@ struct PlacementControl: View {
                 Text(pending).font(theme.small()).foregroundStyle(theme.muted)
                     .accessibilityIdentifier("placement:\(id):pending")
             } else {
-                Menu("Change") {
+                Menu {
                     ForEach(placementModes, id: \.self) { m in
                         Button(m) { model.askPlacement(scope, mode: m) }
                     }
@@ -1579,6 +1590,9 @@ struct PlacementControl: View {
                         Divider()
                         Button(follow) { model.askPlacement(scope, mode: "default") }
                     }
+                } label: {
+                    // The Projects card's Change is a touch target of its own.
+                    if stacked { Text("Change").touchTarget() } else { Text("Change") }
                 }
                 .fixedSize()
                 .reportFrame("change")

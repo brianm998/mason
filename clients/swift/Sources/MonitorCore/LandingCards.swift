@@ -62,6 +62,11 @@ public enum LandingCards {
         c.developConfirming.isEmpty ? nil : c.developConfirming
     }
 
+    /// The base's flaky tests (#4842), or nil when there are none (or an older daemon).
+    public static func developFlaky(_ c: Mason_V1_ProjectLanding) -> Mason_V1_FlakyTests? {
+        c.hasDevelopFlaky && !c.developFlaky.line.isEmpty ? c.developFlaky : nil
+    }
+
     /// "Idle: disk_free, djukebox": the line under the cards; nil when no project is idle.
     public static func idleLine(_ names: [String]) -> String? {
         names.isEmpty ? nil : "Idle: " + names.joined(separator: ", ")
@@ -73,19 +78,23 @@ public enum LandingCards {
     /// where it does not fit, and its queue page says all of it.
     public struct Problem: Equatable, Sendable, Identifiable {
         public enum Kind: String, Equatable, Sendable {
-            case drain, developRed, developConfirming, freeze, hold, settings
+            case drain, developRed, developFlaky, developConfirming, freeze, hold, settings
         }
         public let kind: Kind
         /// Stable within one card.
         public let id: String
         /// All of it, possibly several lines.
         public let full: String
+        /// The tests of a flaky line; empty for every other kind.
+        public var tests: [Mason_V1_FlakyTest] = []
         /// The card's line: the whole text with its line breaks taken out.
         public var line: String {
             full.split(whereSeparator: \.isNewline).joined(separator: " · ")
         }
-        /// Drawn in the attention colour; a confirmation is only news.
-        public var attention: Bool { kind != .developConfirming }
+        /// Drawn in the attention colour; flaky tests are a warning and a confirmation only news.
+        public var attention: Bool { kind != .developConfirming && !warning }
+        /// Drawn in the warning colour, with a warning symbol.
+        public var warning: Bool { kind == .developFlaky }
     }
 
     /// The project's problems, in the order they are drawn. A hold that only repeats a freeze
@@ -97,6 +106,9 @@ public enum LandingCards {
         }
         add(.drain, drainHold(c))
         add(.developRed, developRed(c))
+        if let f = developFlaky(c) {
+            out.append(Problem(kind: .developFlaky, id: "developFlaky:0", full: f.line, tests: f.tests))
+        }
         add(.developConfirming, developConfirming(c))
         for (n, f) in c.freezes.enumerated() {
             add(.freeze, (["Frozen: \(f.reason)"] + freezeLines(f)).joined(separator: "\n"), n)

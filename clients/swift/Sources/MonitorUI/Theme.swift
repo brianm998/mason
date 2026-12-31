@@ -167,6 +167,16 @@ struct TouchTarget: ViewModifier {
 
 extension View {
     func touchTarget() -> some View { modifier(TouchTarget()) }
+
+    /// A bordered button tall enough to touch: the large control size on touch screens, where the
+    /// button itself (not padding around it) takes the tap. On the Mac it changes nothing.
+    @ViewBuilder func touchControl() -> some View {
+        #if canImport(AppKit)
+        self
+        #else
+        controlSize(.large)
+        #endif
+    }
 }
 
 /// The tooltip on the Mac (hover); on a touch screen the same words come from a long press, and

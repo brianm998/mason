@@ -103,7 +103,7 @@ fn a_fixture_listener_ends_although_its_first_wakes_fail() {
 }
 
 /// A daemon that reads the real machine starts the syspolicyd and thermal samplers: they end
-/// with it, so a test binary does not pile them up.
+/// with it, so a test binary does not pile them up. With an injected CPU reading none start.
 #[cfg(target_os = "macos")]
 #[test]
 fn a_dropped_daemon_leaves_no_machine_sampler_behind() {
@@ -129,13 +129,20 @@ fn a_dropped_daemon_leaves_no_machine_sampler_behind() {
             .collect()
     };
     let running = samplers();
+    // The exit-script runner pins the CPU reading for a whole run (s2770 runs this module there),
+    // and a daemon with an injected reading measures nothing.
+    let injected = mason_daemon::testcfg::path("cpu_file").is_some();
     for name in [
         "syspolicyd-sampler",
         "syspolicyd-probe",
         "syspolicyd-watch",
         "thermal-sampler",
     ] {
-        assert!(running.iter().any(|n| n == name), "{running:?}");
+        assert_eq!(
+            running.iter().any(|n| n == name),
+            !injected,
+            "{name}, injected CPU: {injected}: {running:?}"
+        );
     }
 
     drop(d);
