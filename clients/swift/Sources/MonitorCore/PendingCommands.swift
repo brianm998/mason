@@ -78,7 +78,7 @@ public struct PendingCommand: Equatable, Sendable {
         case "land_now_batch": return "landing page"
         case "approve", "reject", "retry", "cancel", "explore_anyway", "diagnose", "skip_test",
              "skip_all_tests", "land_now", "force", "unblock", "block", "revive", "defer", "undefer",
-             "set_placement":
+             "set_placement", "set_priority":
             return "task page"
         default: return nil
         }
@@ -205,6 +205,7 @@ public struct PendingCommand: Equatable, Sendable {
         case "pause": return ("Pausing…", "Paused")
         case "resume": return ("Resuming…", "Resumed")
         case "set_placement": return ("Changing where runs go…", "Changed")
+        case "set_priority": return ("Changing priority…", "Priority changed")
         case "set_limit": return ("Saving…", "Saved")
         case "add_task": return ("Filing…", "Filed")
         default:
@@ -233,6 +234,7 @@ public struct PendingCommand: Equatable, Sendable {
         case .revive(let x)?: return ("revive", x.task)
         case .defer(let x)?: return ("defer", x.task)
         case .undefer(let x)?: return ("undefer", x.task)
+        case .setTaskPriority(let x)?: return ("set_priority", x.task)
         case .setPlacement(let x)?:
             let scope: PlacementScope = x.scope == "task" ? .task(x.task) : x.scope == "project" ? .project(x.project) : .global
             return ("set_placement", placementKey(scope))
@@ -328,12 +330,12 @@ extension MonitorModel {
         return nil
     }
 
-    /// The state and allowed actions the sidebar (or the open task page) shows for a task.
+    /// The state, allowed actions and priority the sidebar (or the open task page) shows for a task.
     func signature(task: UInt64) -> String {
         var row = sidebarRow(task)
         if row == nil, let d = taskDetail, d.hasRow, d.row.id == task { row = d.row }
         guard let r = row else { return "" }
-        return r.state + "|" + r.allowedActions.joined(separator: ",")
+        return r.state + "|" + r.allowedActions.joined(separator: ",") + "|" + r.priority
     }
 
     /// Records the command as pending. False when one for the same control is already in flight.

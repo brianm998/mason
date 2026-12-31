@@ -261,6 +261,7 @@ final class PendingCommandTests: XCTestCase {
         add { $0.revive = .with { $0.task = 7 } }
         add { $0.defer = .with { $0.task = 7 } }
         add { $0.undefer = .with { $0.task = 7 } }
+        add { $0.setTaskPriority = .with { $0.task = 7; $0.priority = "urgent" } }
         add { $0.setPlacement = .with { $0.scope = "task"; $0.task = 7 } }
         for c in bodies {
             guard let (action, task) = PendingCommand.describe(c) else { return XCTFail("not described") }
