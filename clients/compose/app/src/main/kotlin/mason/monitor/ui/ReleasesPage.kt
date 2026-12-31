@@ -48,6 +48,8 @@ fun ReleasesPage(model: MonitorModel) {
         val unconfigured = Releases.unconfigured(views)
         if (model.releases == null) ViewLoading(model, mason.monitor.AwaitedView.Releases)
         views.filter { it.problem.isNotEmpty() }.forEach { Text(it.problem, style = theme.body(color = theme.attention)) }
+        // The night across every project, whichever one is selected.
+        model.releases?.night?.let { TonightCard(model, it) }
         Row(
             Modifier.horizontalScroll(rememberScrollState()).testTag("releases:cards"),
             horizontalArrangement = Arrangement.spacedBy(theme.spacingLarge),
@@ -58,6 +60,51 @@ fun ReleasesPage(model: MonitorModel) {
         }
         ReleaseDialogUi(model)
         ReleasePlanPickerUi(model)
+    }
+}
+
+/** Tonight (task 4299): the night's order, one row per train, then what became of last night. */
+@OptIn(ExperimentalLayoutApi::class)
+@Composable
+internal fun TonightCard(model: MonitorModel, night: mason.v1.ReleaseNight) {
+    val theme = LocalTheme.current
+    Column(
+        Modifier.fillMaxWidth().testTag(Releases.TONIGHT_CARD_ID)
+            .background(theme.surface, RoundedCornerShape(theme.radius)).padding(theme.spacingLarge),
+        verticalArrangement = Arrangement.spacedBy(theme.spacing),
+    ) {
+        Text("Tonight", style = theme.title())
+        Text(night.heading, style = theme.small(color = theme.muted))
+        if (night.note.isNotEmpty()) Text(night.note, style = theme.small(color = theme.attention))
+        if (night.rows.isEmpty()) Text("Nothing to build.", style = theme.body(color = theme.muted))
+        night.rows.forEach { r ->
+            Column(verticalArrangement = Arrangement.spacedBy(theme.spacingSmall)) {
+                Text(Releases.nightRowText(r), style = theme.body(), modifier = Modifier.testTag(Releases.nightRowId(r)))
+                Text(r.reason, style = theme.small(color = theme.muted))
+                if (r.controls) {
+                    // Below the reason, and wrapping, so that no reason or text size pushes them out.
+                    FlowRow(horizontalArrangement = Arrangement.spacedBy(theme.spacing)) {
+                        listOf(
+                            Triple("First tonight", "first", true),
+                            Triple("Skip tonight", "skip", true),
+                            Triple("Undo", "clear", r.request.isNotEmpty()),
+                        ).forEach { (title, what, on) ->
+                            TextButton(
+                                onClick = { model.askTonight(what, r.project) }, enabled = on && model.canAct,
+                                modifier = Modifier.testTag(Releases.nightButtonId(what, r.project)),
+                            ) { Text(title) }
+                        }
+                    }
+                }
+            }
+        }
+        model.releaseNightAnswer?.takeIf { it.isNotEmpty() }?.let {
+            Text(it, style = theme.small(color = theme.attention), modifier = Modifier.testTag(Releases.TONIGHT_ANSWER_ID))
+        }
+        if (night.last_night.isNotEmpty()) {
+            Text("Last night", style = theme.body())
+            night.last_night.forEach { Text(it, style = theme.small(color = theme.muted)) }
+        }
     }
 }
 

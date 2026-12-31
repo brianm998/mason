@@ -1480,6 +1480,15 @@ compose = "done"
 ios = "done"
 android = "done"
 
+[feature.releases-tonight]
+description = "The Tonight card (task 4299) at the top of the Releases page, the same for every selected project: the nightly scheduler's order with tickets, state and reason per train, last night's outcomes, and First tonight, Skip tonight and Undo for the owner; no card while the scheduler is off"
+platform_reason = "The phone apps (ios, android) stay read-only: they draw the Releases page without its actions, and do not get the card yet"
+swift = "done"
+compose = "done"
+ios = "todo"
+android = "todo"
+android_reason = "The Android Releases screen is read-only and does not get the Tonight card yet"
+
 [feature.release-now-dialog]
 description = "The Release now dialog (#1701), opened from the Releases page: what will ship (the landed lists since the last build and the last public release), a Version field the daemon fills in and checks as you type with its own refusal in red, the read-only build number, the in-flight tasks that will miss the build and the count waiting on a person, an empty-build confirmation, a Dry run button that shows the report, and the one sentence saying a private build is made and making it public stays on GitHub; a viewer sees the controls disabled"
 platform_reason = "The phone apps (ios, android) stay read-only: they draw the Releases page without Release now"

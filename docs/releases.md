@@ -347,6 +347,17 @@ mason release tonight <project>... --first | --skip | --clear [--json]
 - The protocol's `ReleaseCommand` has the actions `night-first`, `night-skip` and `night-clear`
   (`projects`); they are `POST /releases/night/request` `{request, projects}`, owner only.
 
+### Seeing the night
+
+`mason release tonight` with no project (`GET /releases/night`, `--json` for the answer itself)
+prints tonight's order as a table (tickets, days since the last ready build, state, start,
+request, reason), then last night's outcomes. The desktop monitors show the same as the Tonight
+card at the top of the Releases page, the same for every selected project, with First tonight,
+Skip tonight and Undo for the owner. The phone apps do not show the card yet. With `mode = "off"`
+there is no card; with `watch` it says that nothing is really started. Outside the window it is
+the plan for the coming night, at most five minutes old, taken without asking CI for a commit:
+at the opening the scheduler may still wait for CI.
+
 ## Version and build rules
 
 `crates/releases` (`history.rs`, `tags.rs`, `write.rs`) turns facts into answers; the daemon

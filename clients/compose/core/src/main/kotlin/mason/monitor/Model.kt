@@ -607,6 +607,8 @@ class MonitorModel(
 
     /** The project whose "set up releases?" confirmation is showing (#1692); null: none is. */
     var releaseSetupAsk by mutableStateOf<String?>(null)
+    /** The daemon's answer to the last request on the Tonight card (task 4299). */
+    var releaseNightAnswer by mutableStateOf<String?>(null)
     /** The "set up CI?" confirmation that is showing; null: none is. */
     var ciSetupAsk by mutableStateOf<CiSetupAsk?>(null)
     var ownerSession by mutableStateOf<OwnerSessionTranscript?>(null)

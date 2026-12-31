@@ -2,13 +2,20 @@
 package mason.monitor.ui
 
 import androidx.compose.runtime.CompositionLocalProvider
+import androidx.compose.ui.Modifier
+import androidx.compose.foundation.layout.Box
+import androidx.compose.foundation.layout.width
 import androidx.compose.ui.test.ExperimentalTestApi
 import androidx.compose.ui.test.assertIsEnabled
 import androidx.compose.ui.test.assertIsNotEnabled
 import androidx.compose.ui.test.assertTextContains
+import androidx.compose.ui.test.getUnclippedBoundsInRoot
+import androidx.compose.ui.test.onNodeWithText
+import androidx.compose.ui.test.performScrollTo
 import androidx.compose.ui.test.onNodeWithTag
 import androidx.compose.ui.test.performClick
 import androidx.compose.ui.test.runComposeUiTest
+import androidx.compose.ui.unit.dp
 import mason.monitor.Codec
 import mason.monitor.MonitorModel
 import mason.monitor.Page
@@ -139,5 +146,45 @@ class ReleasesPageTest {
         onNodeWithTag(Releases.setupButtonId("b")).performClick()
         onNodeWithTag("releases-setup-yes").performClick()
         assertEquals("b", sent.single().release?.project)
+    }
+
+    /** Task 4299: the Tonight card's rows, the owner-only buttons and a long reason at a narrow width. */
+    @Test
+    fun theTonightCardListsTheNightAndOnlyTheOwnerAsks() = runComposeUiTest {
+        val reason = "It waits for a ticket about to land, until 04:00 at the latest. ".repeat(6)
+        val night = mason.v1.ReleaseNight(
+            mode = "on", heading = "Plan for the coming night: the window opens at 23:00",
+            rows = listOf(
+                mason.v1.ReleaseNightRow(position = 1, project = "star", train = "app", name = "star", tickets = 3L, state = "waiting", reason = reason, controls = true),
+                mason.v1.ReleaseNightRow(position = 2, project = "mason", train = "mac", name = "mason", tickets = 1L, state = "skipped", reason = "The owner asked to skip it tonight.", request = "skip", controls = true),
+            ),
+            last_night = listOf("star/app: build 4 ready"),
+        )
+        val m = MonitorModel()
+        m.isOwner = true
+        val sent = mutableListOf<mason.v1.Command>()
+        m.sender = { sent.add(it) }
+        m.releases = mason.v1.ReleasesView(night = night)
+        setContent {
+            CompositionLocalProvider(LocalTheme provides Theme(dark = false, scale = 2.4)) {
+                Box(Modifier.width(360.dp)) { ReleasesPage(m) }
+            }
+        }
+        onNodeWithTag(Releases.nightRowId(night.rows[0])).assertTextContains("1. star · 3 tickets · waiting")
+        onNodeWithTag(Releases.nightRowId(night.rows[1])).assertTextContains("2. mason · 1 ticket · skipped")
+        onNodeWithText("star/app: build 4 ready").assertExists()
+        val card = onNodeWithTag(Releases.TONIGHT_CARD_ID).getUnclippedBoundsInRoot()
+        for (what in listOf("first", "skip", "clear")) {
+            val b = onNodeWithTag(Releases.nightButtonId(what, "star")).getUnclippedBoundsInRoot()
+            assertTrue(b.left >= card.left && b.right <= card.right && b.right > b.left, "$what: $b in $card")
+        }
+        onNodeWithTag(Releases.nightButtonId("clear", "star")).assertIsNotEnabled()
+        onNodeWithTag(Releases.nightButtonId("clear", "mason")).assertIsEnabled()
+        onNodeWithTag(Releases.nightButtonId("skip", "star")).performScrollTo().performClick()
+        assertEquals("night-skip", sent.single().release?.action)
+        assertEquals(listOf("star"), sent.single().release?.projects)
+        m.isOwner = false
+        waitForIdle()
+        for (what in listOf("first", "skip", "clear")) onNodeWithTag(Releases.nightButtonId(what, "mason")).assertIsNotEnabled()
     }
 }

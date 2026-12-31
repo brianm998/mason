@@ -11,6 +11,7 @@
 
 pub(crate) mod busy;
 mod busy_nights;
+pub mod card;
 pub(crate) mod commit;
 pub mod failures;
 pub(crate) mod others;
@@ -159,12 +160,13 @@ fn last_ready<'a>(w: &'a World, pid: ProjectId, train: &'a str) -> Option<&'a Bu
 /// The candidates: trains with an enabled release schedule that has `at`, `after_run` or
 /// (with no other such schedule for the train) `when_drained`,
 /// `every_days` still applying. A train in `done` already had its turn tonight.
+/// With `ask_ci_until` (the window's end) a train takes the commit whose CI is green.
 fn gather(
     d: &Arc<Daemon>,
     w: &World,
     now: u64,
     tz_min: i32,
-    end_ms: u64,
+    ask_ci_until: Option<u64>,
     done: &dyn Fn(&str) -> bool,
     asked: &dyn Fn(&str) -> Request,
 ) -> Gathered {
@@ -226,7 +228,9 @@ fn gather(
             let usual_ms = ready.and_then(|r| crate::releases::lost::usual_ms(w, r));
             // An `after_run` train takes its tested commit; any other, the commit whose CI is
             // green (task 4296).
-            if hold.is_none() && s.after_run.is_none() && tickets > 0 {
+            if let Some(end_ms) =
+                ask_ci_until.filter(|_| hold.is_none() && s.after_run.is_none() && tickets > 0)
+            {
                 let newest = f.newest.as_ref().map(|n| (n.build, n.base_sha.as_str()));
                 let last_safe = end_ms.checked_sub(usual_ms.unwrap_or(rules::DEFAULT_BUILD_MS));
                 match commit::choose(d, pid, project, newest, last_safe, now) {
@@ -426,7 +430,9 @@ fn attempt(d: &Arc<Daemon>, r: &mut Record, c: &Candidate, extra: &Extra, mode: 
 }
 
 /// One look inside the window: plan the night and act on it. Returns why the runner counts
-/// are unknown, when they are.
+/// are unknown, when they are. A `dry` look, for the card, starts nothing and keeps nothing: it
+/// does not ask CI for a commit, and before the window it reads as the plan at its opening.
+#[allow(clippy::too_many_arguments)]
 fn act(
     d: &Arc<Daemon>,
     w: &World,
@@ -435,6 +441,7 @@ fn act(
     now: u64,
     tz_min: i32,
     waiting: Option<String>,
+    dry: bool,
 ) -> Option<String> {
     let mode = d.cfg.release_window.mode;
     let at = window.night(now, tz_min);
@@ -457,12 +464,13 @@ fn act(
         w,
         now,
         tz_min,
-        at.end_ms,
+        (!dry).then_some(at.end_ms),
         &|k| night.trains.get(k).is_some_and(had_turn),
         &|project| requests::of(night, project),
     );
     let watch = mode == Mode::Watch;
     let day = night.day;
+    let inside = (at.start_ms..at.end_ms).contains(&now);
     for c in &mut g.candidates {
         let k = key(&c.project, &c.train);
         c.not_before_ms = night.trains.get(&k).and_then(|t| t.not_before_ms);
@@ -472,9 +480,11 @@ fn act(
         let (Some(project), Some(extra)) = (project, g.extra.get(&k)) else {
             continue;
         };
+        // What the pipeline does by day says nothing about the night to come.
         c.busy = waiting
             .clone()
-            .or_else(|| busy::batch(d, project, &c.train, extra.pinned.as_deref()));
+            .or_else(|| busy::batch(d, project, &c.train, extra.pinned.as_deref()))
+            .filter(|_| inside);
         c.busy_nights = busy_nights::of(
             d,
             &busy_nights::At {
@@ -485,7 +495,12 @@ fn act(
             },
         );
     }
-    let room = room(d, w, Some(night), mode == Mode::Watch, now);
+    let mut room = room(d, w, Some(night), mode == Mode::Watch, now);
+    // What runs by day says nothing about what will run when the window opens.
+    if !inside {
+        room.running.clear();
+    }
+    let plan_at = now.max(at.start_ms);
     // Said only while there is a release the counts would bear on: a held train cannot start.
     // Nor can a skipped one.
     let startable = g
@@ -494,7 +509,7 @@ fn act(
         .any(|c| c.hold.is_none() && c.request != Request::Skip);
     let unknown = room.unknown.clone().filter(|_| startable);
     let plan = rules::plan(&rules::Input {
-        now,
+        now: plan_at,
         tz_min,
         window,
         room,
@@ -506,6 +521,8 @@ fn act(
     for (k, why) in &g.unknown {
         let t = night.trains.entry(k.clone()).or_default();
         t.tickets = 0;
+        t.state = "unknown".into();
+        (t.expected_ms, t.latest_ms) = (None, None);
         t.say(now, why);
         night.order.push(k.clone());
     }
@@ -518,7 +535,17 @@ fn act(
             .find(|c| c.project == e.project && c.train == e.train);
         let t = night.trains.entry(k.clone()).or_default();
         t.tickets = c.map_or(0, |c| c.tickets);
-        if let Some(extra) = g.extra.get(&k).filter(|_| e.busy_skip) {
+        t.ready_ms = c
+            .and_then(|c| c.ready_age_ms)
+            .map(|a| now.saturating_sub(a));
+        (t.state, t.expected_ms) = match e.action {
+            Action::Start => ("starting".into(), Some(plan_at)),
+            Action::Wait { until_ms } => ("waiting".into(), until_ms),
+            Action::Skip => ("skipped".into(), None),
+            Action::Done => ("done".into(), None),
+        };
+        t.latest_ms = e.latest_ms;
+        if let Some(extra) = g.extra.get(&k).filter(|_| e.busy_skip && !dry) {
             busy_nights::count(
                 d,
                 &busy_nights::At {
@@ -536,7 +563,7 @@ fn act(
         let refused =
             t.not_before_ms.is_some_and(|u| u > now) && matches!(e.action, Action::Wait { .. });
         match (e.action, c) {
-            (Action::Start, Some(c)) => starting.push((k, c.clone())),
+            (Action::Start, Some(c)) if !dry => starting.push((k, c.clone())),
             _ if refused => {}
             _ => {
                 let skip = g.skips.get(&k);
@@ -553,7 +580,7 @@ fn act(
     unknown
 }
 
-fn clock(ms: u64, tz_min: i32) -> String {
+pub(super) fn clock(ms: u64, tz_min: i32) -> String {
     let m = (ms as i64 / 60_000 + i64::from(tz_min)).rem_euclid(24 * 60);
     format!("{:02}:{:02}", m / 60, m % 60)
 }
@@ -626,7 +653,7 @@ pub fn tick(d: &Arc<Daemon>, now: u64, tz_min: i32) -> String {
     let inside = at.contains(now);
     let mut unknown = None;
     if inside {
-        unknown = act(d, &w, &mut r, window, now, tz_min, waiting);
+        unknown = act(d, &w, &mut r, window, now, tz_min, waiting, false);
         // What the starts just recorded.
         if let Ok(updated) = d.world() {
             w = updated;
@@ -635,6 +662,7 @@ pub fn tick(d: &Arc<Daemon>, now: u64, tz_min: i32) -> String {
     }
     record::save(d, &r);
     failures::sync(d, &w);
+    card::keep(d, &w, inside, now, tz_min);
     let mode = cfg.mode.name();
     // A night asked about before it opens is not yet "last night".
     let line = match r.nights.iter().rev().find(|n| n.start_ms <= now) {

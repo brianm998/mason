@@ -4053,6 +4053,11 @@ impl<'a> Ctx<'a> {
                 };
                 let warnings = self.d.release_cmds.lost.warnings(self.w);
                 crate::releases::view::add_warnings(&mut view, self.w, &warnings);
+                view.night = crate::release_night::card::view(
+                    self.d,
+                    self.now,
+                    crate::ci_schedule::local_offset_min(),
+                );
                 Body::Releases(view)
             }
             ViewKind::Release => {

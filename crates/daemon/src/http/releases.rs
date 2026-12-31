@@ -16,6 +16,7 @@ pub(super) fn routes() -> Router<Arc<Daemon>> {
         .route("/releases/last", get(releases_last))
         .route("/releases/last-attempt", get(releases_last_attempt))
         .route("/releases/start", post(releases_start))
+        .route("/releases/night", get(releases_night))
         .route("/releases/night/request", post(releases_night_request))
         .route("/releases/setup/start", post(release_setup_start))
         .route("/releases/setup/open", post(release_setup_open))
@@ -178,6 +179,23 @@ async fn releases_start(
     owner_only(&d, &who_of(&headers), "start a release build")?;
     let req = crate::releases::commands::StartReq::from_json(&b);
     release_cmd(d, move |d| crate::releases::commands::start(d, &req)).await
+}
+
+/// `GET /releases/night`: the mode, the window, tonight's ordered list and last night's
+/// outcomes (task 4299); `{mode: "off"}` and empty lists while the scheduler is off.
+async fn releases_night(Shared(d): Shared<Arc<Daemon>>) -> Res {
+    let night = crate::release_night::card::view(
+        &d,
+        crate::daemon::now_ms(),
+        crate::ci_schedule::local_offset_min(),
+    )
+    .unwrap_or_else(|| mason_protocol::ReleaseNight {
+        mode: "off".into(),
+        ..Default::default()
+    });
+    serde_json::to_value(night)
+        .map(Json)
+        .map_err(|e| fail(StatusCode::INTERNAL_SERVER_ERROR, e.to_string()))
 }
 
 /// `POST /releases/night/request` `{request: "first"|"skip"|"clear", projects: [NAME]}`: what
