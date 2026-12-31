@@ -1199,13 +1199,14 @@ pub fn tick(d: &Arc<Daemon>, now: u64) -> Tick {
 }
 
 /// A `late` row's detail: `<count> worst_ms=<ms> work=<label> load=<pct|none>
-/// marks=<label,label|none>`.
+/// marks=<label,label|none> class=<user-interactive|default>`.
 pub fn late_detail(
     count: u64,
     worst_ms: u64,
     work: &str,
     load_pct: Option<u32>,
     marks: &[&str],
+    class: &str,
 ) -> String {
     let load = load_pct.map_or_else(|| "none".to_string(), |p| p.to_string());
     let marks = if marks.is_empty() {
@@ -1214,7 +1215,7 @@ pub fn late_detail(
         marks.join(",").replace(' ', "_")
     };
     format!(
-        "{count} worst_ms={worst_ms} work={} load={load} marks={marks}",
+        "{count} worst_ms={worst_ms} work={} load={load} marks={marks} class={class}",
         work.replace(' ', "_")
     )
 }
@@ -1265,7 +1266,14 @@ pub fn note_late_loop(d: &Daemon, now: u64) {
             "late",
             "",
             None,
-            &late_detail(n - last, w.worst_ms, w.work, w.load_pct, &w.marks),
+            &late_detail(
+                n - last,
+                w.worst_ms,
+                w.work,
+                w.load_pct,
+                &w.marks,
+                crate::loop_priority::loop_class(),
+            ),
             now,
         );
     }
