@@ -21,7 +21,7 @@ pub enum Ask {
     Clear,
 }
 
-fn window(d: &Daemon) -> Window {
+pub(super) fn window(d: &Daemon) -> Window {
     Window {
         start_min: d.cfg.release_window.start_min,
         end_min: d.cfg.release_window.end_min,
@@ -149,6 +149,8 @@ pub fn set(d: &Arc<Daemon>, what: Ask, projects: &[String], now: u64, tz_min: i3
     let at = window.night(now, tz_min);
     record::ask(d, at, move |night| change(night, what, &named))
         .map_err(|e| Refusal::new(500, e))?;
+    // The card shows the new order with this answer, not at the next tick.
+    super::card::refresh(d, now, tz_min);
     d.poke();
     let record = record::load(d);
     let night = record.nights.iter().find(|n| n.day == at.day);

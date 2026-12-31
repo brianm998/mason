@@ -9,7 +9,7 @@ use serde_json::Value;
 use std::collections::BTreeMap;
 
 pub const COMMANDS: &str =
-    "mason release list [--project P] [--train T] [--json] | show <id | project/train --last> [--json] | secrets <project> [--json] | version <project> [--train T] [--check X.Y.Z] [--json] | downloads <project> [--train T] [--by day|week|month] [--release TAG] [--all] [--json] | start <project> [--train T] [--version X.Y.Z] [--allow-empty] [--ci-override REASON] [--dry-run] [--json] | tonight <project>... (--first | --skip | --clear) [--json] | cancel <id|tag> | retry <id|tag> [--ci-override REASON] | watch <id|tag> [--json] | clear-failed <project> [--train T] | last-attempt <project> [--train T] [--json] | plan create <project> <task>... [--train T] [--version X.Y.Z] [--start | --ask] [--ci-override REASON] | plan add <plan> <task>... | plan drop <plan> <task>... | plan show [<plan> | <project> [--train T]] [--json] | plan cancel <plan> | plan answer <plan> drop|wait|build | cleanup <project> [--train T] [--yes] [--json] | notes show <id|tag> [--ids] [--json] | notes edit <id|tag> (--text TEXT | --file PATH) | notes regenerate <id|tag> [--force] | setup start <project> | setup open <project>";
+    "mason release list [--project P] [--train T] [--json] | show <id | project/train --last> [--json] | secrets <project> [--json] | version <project> [--train T] [--check X.Y.Z] [--json] | downloads <project> [--train T] [--by day|week|month] [--release TAG] [--all] [--json] | start <project> [--train T] [--version X.Y.Z] [--allow-empty] [--ci-override REASON] [--dry-run] [--json] | tonight [<project>... (--first | --skip | --clear)] [--json] | cancel <id|tag> | retry <id|tag> [--ci-override REASON] | watch <id|tag> [--json] | clear-failed <project> [--train T] | last-attempt <project> [--train T] [--json] | plan create <project> <task>... [--train T] [--version X.Y.Z] [--start | --ask] [--ci-override REASON] | plan add <plan> <task>... | plan drop <plan> <task>... | plan show [<plan> | <project> [--train T]] [--json] | plan cancel <plan> | plan answer <plan> drop|wait|build | cleanup <project> [--train T] [--yes] [--json] | notes show <id|tag> [--ids] [--json] | notes edit <id|tag> (--text TEXT | --file PATH) | notes regenerate <id|tag> [--force] | setup start <project> | setup open <project>";
 
 pub fn run(a: &mut Args, d: &Daemon, json_out: bool) {
     let sub = a
@@ -254,6 +254,13 @@ fn tonight(a: &mut Args, d: &Daemon, json_out: bool) {
     let clear = a.flag("--clear");
     let projects: Vec<String> = std::iter::from_fn(|| a.pos()).collect();
     finish(a);
+    if projects.is_empty() && !first && !skip && !clear {
+        let r = or_die(d.call("GET", "/releases/night", None));
+        if json_out {
+            return println!("{r:#}");
+        }
+        return print!("{}", format_night(&r));
+    }
     let body = tonight_request(&projects, first, skip, clear).unwrap_or_else(|e| die(&e));
     let r = or_die(d.call("POST", "/releases/night/request", Some(&body)));
     if json_out {
@@ -281,6 +288,67 @@ pub fn format_tonight(r: &Value) -> String {
     );
     for note in r["notes"].as_array().into_iter().flatten() {
         o.push_str(&format!("{}\n", s(note)));
+    }
+    o
+}
+
+/// Tonight's order as a table, then last night's outcomes (`GET /releases/night`). Pure.
+pub fn format_night(r: &Value) -> String {
+    if s(&r["mode"]) == "off" {
+        return "the nightly release scheduler is off (`[release_window] mode` in daemon.toml)\n"
+            .into();
+    }
+    let mut o = format!("{}\n", s(&r["heading"]));
+    if !s(&r["note"]).is_empty() {
+        o.push_str(&format!("{}\n", s(&r["note"])));
+    }
+    let mut rows = vec![[
+        "#", "NAME", "TICKETS", "READY", "STATE", "START", "REQUEST", "REASON",
+    ]
+    .map(String::from)];
+    for row in r["rows"].as_array().into_iter().flatten() {
+        // The proto3 JSON mapping writes 64-bit numbers as strings and leaves zeros out.
+        let number = |v: &Value| v.as_u64().or_else(|| v.as_str()?.parse().ok());
+        rows.push([
+            number(&row["position"]).unwrap_or(0).to_string(),
+            s(&row["name"]).into(),
+            number(&row["tickets"]).unwrap_or(0).to_string(),
+            number(&row["daysSinceReady"]).map_or_else(|| "never".into(), |n| format!("{n}d ago")),
+            s(&row["state"]).into(),
+            s(&row["start"]).into(),
+            s(&row["request"]).into(),
+            s(&row["reason"]).into(),
+        ]);
+    }
+    if rows.len() == 1 {
+        o.push_str("nothing to build\n");
+    } else {
+        let mut widths = [0; 8];
+        for row in &rows {
+            for (w, cell) in widths.iter_mut().zip(row) {
+                *w = (*w).max(cell.chars().count());
+            }
+        }
+        for row in &rows {
+            let line: Vec<String> = row
+                .iter()
+                .zip(widths)
+                .map(|(cell, w)| format!("{cell:<w$}"))
+                .collect();
+            o.push_str(&format!("{}\n", line.join("  ").trim_end()));
+        }
+    }
+    let last: Vec<&str> = r["lastNight"]
+        .as_array()
+        .into_iter()
+        .flatten()
+        .map(s)
+        .collect();
+    if !last.is_empty() {
+        o.push_str("\nlast night:\n");
+        for line in last {
+            o.push_str(&format!("  {line}\n"));
+        }
     }
     o
 }
@@ -1227,6 +1295,32 @@ mod tests {
             "{out}"
         );
         assert!(out.ends_with("unless something lands.\n"), "{out}");
+    }
+
+    #[test]
+    fn the_night_reads_as_a_table_then_last_night() {
+        let out = format_night(&json!({"mode": "watch",
+            "heading": "Tonight: the window is open until 05:00",
+            "note": "The scheduler only watches: nothing is really started.",
+            "rows": [
+                {"position": 1, "name": "star", "tickets": "3", "daysSinceReady": 2,
+                    "state": "waiting", "start": "by 04:00", "reason": "It waits."},
+                {"position": 2, "name": "mason", "tickets": "1", "state": "skipped",
+                    "request": "skip", "reason": "The owner asked to skip it tonight."}],
+            "lastNight": ["star/app: build 4 ready"]}));
+        let lines: Vec<&str> = out.lines().collect();
+        assert_eq!(lines[0], "Tonight: the window is open until 05:00", "{out}");
+        assert!(lines[1].contains("nothing is really started"), "{out}");
+        assert!(lines[2].starts_with("#  NAME   TICKETS  READY"), "{out}");
+        assert!(lines[3].starts_with("1  star   3        2d ago"), "{out}");
+        assert!(lines[4].starts_with("2  mason  1        never"), "{out}");
+        assert!(
+            out.ends_with("last night:\n  star/app: build 4 ready\n"),
+            "{out}"
+        );
+        let none = format_night(&json!({"mode": "on", "heading": "h"}));
+        assert_eq!(none, "h\nnothing to build\n");
+        assert!(format_night(&json!({"mode": "off"})).contains("is off"));
     }
 
     fn canned() -> Value {

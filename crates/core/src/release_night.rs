@@ -188,6 +188,9 @@ pub struct Entry {
     pub why: String,
     /// It is skipped because the pipeline was still busy at its last safe start.
     pub busy_skip: bool,
+    /// The latest it may start so that it, and the trains after it, end inside the window;
+    /// `None` for a train that will not build.
+    pub latest_ms: Option<u64>,
 }
 
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
@@ -467,6 +470,7 @@ pub fn plan(input: &Input) -> Plan {
             action,
             why,
             busy_skip,
+            latest_ms: slot,
         });
     }
     Plan { night, entries }

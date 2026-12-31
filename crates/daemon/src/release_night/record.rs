@@ -29,6 +29,13 @@ pub struct Train {
     pub not_before_ms: Option<u64>,
     /// Why it stands where it does.
     pub why: String,
+    /// `starting`, `waiting`, `skipped`, `done` or `unknown`: the last look's answer (task 4299).
+    pub state: String,
+    /// When it is expected to start, and the latest it may (task 4299).
+    pub expected_ms: Option<u64>,
+    pub latest_ms: Option<u64>,
+    /// When the last ready build was made (task 4299).
+    pub ready_ms: Option<u64>,
     /// Each change of reason, with when.
     pub waits: Vec<(u64, String)>,
 }
@@ -72,6 +79,8 @@ fn train_json(t: &Train) -> Value {
         "tickets": t.tickets, "would_at": t.would_at, "would_until": t.would_until,
         "started_at": t.started_at, "before_build": t.before_build, "build": t.build,
         "outcome": t.outcome, "not_before_ms": t.not_before_ms, "why": t.why, "waits": t.waits,
+        "state": t.state, "expected_ms": t.expected_ms, "latest_ms": t.latest_ms,
+        "ready_ms": t.ready_ms,
     })
 }
 
@@ -87,6 +96,10 @@ fn train_of(v: &Value) -> Train {
         outcome: text(&v["outcome"]),
         not_before_ms: v["not_before_ms"].as_u64(),
         why: text(&v["why"]).unwrap_or_default(),
+        state: text(&v["state"]).unwrap_or_default(),
+        expected_ms: v["expected_ms"].as_u64(),
+        latest_ms: v["latest_ms"].as_u64(),
+        ready_ms: v["ready_ms"].as_u64(),
         waits: v["waits"]
             .as_array()
             .into_iter()

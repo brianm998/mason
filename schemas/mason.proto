@@ -3473,6 +3473,49 @@ message ReleasesView {
   // names no project or several; each is the view that project alone would get. Empty for a
   // subscription naming exactly one project.
   repeated ReleasesView projects = 6;
+  // The night across every project (task 4299), the same whichever project is selected; unset
+  // while the nightly scheduler is off. Only the outer view carries it.
+  ReleaseNight night = 7;
+}
+
+// One train in tonight's order.
+message ReleaseNightRow {
+  uint32 position = 1;
+  string project = 2;
+  string train = 3;
+  // The project, or `project/train` when the project has several rows.
+  string name = 4;
+  // Tickets landed since the last ready build.
+  uint64 tickets = 5;
+  // Whole days since the last ready build; unset when there is none.
+  optional uint32 days_since_ready = 6;
+  // `planned`, `starting`, `waiting`, `skipped`, `done`, `unknown`, `would start`, `running`,
+  // or the outcome of tonight's build.
+  string state = 7;
+  string reason = 8;
+  // The expected or latest start in words; empty when there is none.
+  string start = 9;
+  // The owner's request for this night: `first`, `skip` or empty.
+  string request = 10;
+  // True on the first row of each project: its First, Skip and Undo act on the whole project.
+  bool controls = 11;
+}
+
+message ReleaseNight {
+  // `watch` or `on`.
+  string mode = 1;
+  // Local times of the window, `HH:MM`.
+  string opens = 2;
+  string closes = 3;
+  // Whether the window is open now.
+  bool open = 4;
+  // The card's heading line.
+  string heading = 5;
+  // In `watch`, that nothing is really started; else empty.
+  string note = 6;
+  repeated ReleaseNightRow rows = 7;
+  // One line for each outcome of the last night that has ended.
+  repeated string last_night = 8;
 }
 
 message ReleaseStepView {
