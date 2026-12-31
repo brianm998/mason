@@ -171,8 +171,9 @@ wait_state "$s" landed 60
 shown=$(m task show "$s")
 grep -E 'tests |debt' <<<"$shown"
 grep -q 'tests     unverified: .*slow: skipped by force' <<<"$shown"
-debts=$(m debt list)
-grep -q "task #$s .*suite:slow" <<<"$debts" || { echo "no open debt for suite:slow of task $s:" >&2; echo "$debts" >&2; m debt list --all >&2; exit 1; }
+# --all: landing's green of the skipped suite lets the daemon pay the debt at any moment from here.
+debts=$(m debt list --all)
+grep -q "task #$s .*suite:slow" <<<"$debts" || { echo "no debt for suite:slow of task $s:" >&2; echo "$debts" >&2; exit 1; }
 touch "$root/slow.flag"
 c=$(m task add "Cancel me" --project worker --explored --body "x" | task_id)
 wait_slow "$c"
