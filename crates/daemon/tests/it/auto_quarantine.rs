@@ -286,3 +286,105 @@ fn the_cause_is_read_from_the_fix_and_is_unknown_without_one() {
     assert_eq!(cause_in("x\n\nFlake-Cause: outside\n"), "outside");
     assert_eq!(cause_in("x\n\nFlake-Cause: luck\n"), "unknown");
 }
+
+/// `integration` is red the first time it sees a commit in a checkout and green the next, so
+/// every landing run of it that is new is a flake that passes its immediate rerun.
+fn flaking_checks() -> String {
+    support::lw::CHECKS.replacen(
+        "echo \"1..1\"\n",
+        "echo \"1..1\"\nif [ \"$n\" = integration ]; then \
+         seen=\"$(git rev-parse --git-common-dir)/flaked\"; mkdir -p \"$seen\"; \
+         k=\"$(git rev-parse HEAD)-${PWD##*/}\"; \
+         if [ ! -e \"$seen/$k\" ]; then touch \"$seen/$k\"; echo \"not ok 1 - $n\"; exit 1; fi; fi\n",
+        1,
+    )
+}
+
+/// Take task id 0, which is also what a run of no task records, so no batch task has it.
+fn unused_first_id(w: &support::lw::W) {
+    file_task_as(&w.d, "unused", "x", true, TrustSource::Owner, false);
+}
+
+const TIERS: &str = "mode = \"direct\"\nwindow = \"1s\"\nmax_size = 1\n\
+     [[tier]]\nname = \"batch\"\nsuites = [\"integration\"]\n";
+
+/// The task ids of the flake rows of `integration`, as the automatic quarantine reads them.
+fn counted(d: &std::sync::Arc<mason_daemon::Daemon>) -> Vec<u64> {
+    d.store
+        .flaky_tasks_since(now_ms() - DAY)
+        .unwrap()
+        .into_iter()
+        .filter(|r| r.0 == "integration" && r.1 == "integration")
+        .map(|r| r.2)
+        .collect()
+}
+
+#[test]
+fn a_flake_in_three_landing_batches_counts_three_times() {
+    let w = support::lw::world(TIERS, &[("checks.sh", &flaking_checks())]);
+    // Seen passing, as a landing run that was not red first would have recorded it.
+    w.d.store
+        .note_passing("integration", &["integration".into()], now_ms())
+        .unwrap();
+    unused_first_id(&w);
+    let mut tasks = vec![];
+    for n in ["one", "two", "three"] {
+        let t = w.task(n, &[(&format!("x/{n}.txt"), "1")]);
+        wait_for("it to land", 300, || w.landed(t));
+        tasks.push(t.0);
+    }
+    let mut seen = counted(&w.d);
+    seen.dedup();
+    assert_eq!(seen, tasks, "one sighting under each batch's own task");
+    // The third sighting quarantines the test and files its one task.
+    wait_for("the quarantine", 60, || {
+        w.d.store
+            .quarantined(now_ms())
+            .unwrap()
+            .iter()
+            .any(|q| q.1 == "integration")
+    });
+    wait_for("the task", 60, || {
+        titled(&w.d, "flaky: integration integration").len() == 1
+    });
+}
+
+#[test]
+fn one_batch_that_sees_a_flake_twice_counts_once() {
+    // Verified before it lands and run again by the post-land tier: two runs of one batch.
+    let tiers = format!("{TIERS}[[tier]]\nname = \"post-land\"\nsuites = [\"integration\"]\n");
+    let w = support::lw::world(&tiers, &[("checks.sh", &flaking_checks())]);
+    unused_first_id(&w);
+    let t = w.task("one", &[("x/one.txt", "1")]);
+    wait_for("it to land", 300, || w.landed(t));
+    wait_for("the post-land run to be over", 300, || {
+        !w.d.store
+            .postland_runs(Some("scratch"), 0, u64::MAX)
+            .unwrap()
+            .is_empty()
+    });
+    let seen = counted(&w.d);
+    assert!(seen.len() >= 2, "both runs saw it: {seen:?}");
+    assert!(seen.iter().all(|s| *s == t.0), "{seen:?}");
+    assert!(w.d.store.quarantined(now_ms()).unwrap().is_empty());
+    assert!(titled(&w.d, "flaky: integration integration").is_empty());
+}
+
+#[test]
+fn a_batch_keeps_the_task_its_flakes_were_first_recorded_under() {
+    let s = Scratch::new("true", happy_script());
+    let d = s.start();
+    let batch = d.store.add_batch("scratch", "4,5", now_ms()).unwrap();
+    let pick = |first| mason_daemon::autoquarantine::batch_flake_task(&d.store, batch, first);
+    assert_eq!(pick(Some(TaskId(5))), Some(TaskId(5)));
+    // Whatever is asked later: the first member parked, a restart, the post-land run.
+    assert_eq!(pick(Some(TaskId(4))), Some(TaskId(5)));
+    assert_eq!(pick(None), Some(TaskId(5)));
+    // Never settled: the first task the batch was formed with.
+    let other = d.store.add_batch("scratch", "7,8", now_ms()).unwrap();
+    let of = |b| mason_daemon::autoquarantine::batch_flake_task(&d.store, b, None);
+    assert_eq!(of(other), Some(TaskId(7)));
+    // A revert's row holds no task.
+    let none = d.store.add_batch("scratch", "", now_ms()).unwrap();
+    assert_eq!(of(none), None);
+}

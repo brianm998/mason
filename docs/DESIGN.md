@@ -408,7 +408,7 @@ Five concepts that adapt to a backend API, desktop GUI, mobile client or anythin
 - Built-in parsers: JUnit XML, TAP, xctest, Swift Testing, cargo-nextest, pytest, Gradle, Playwright, Cucumber JSON, and a regex fallback. Plugins can add more.
 - **Green requires proof:** executed count at or above the minimum, and at least one. A vacuous pass is red.
 - Red is classified before anyone is blamed:
-  - **Flaky:** passed on an immediate rerun of the failing tests. Logged, and counts toward quarantine.
+  - **Flaky:** passed on an immediate rerun of the failing tests. Logged, and counts toward quarantine: three different tasks within seven days, where a landing batch counts once, under one of its tasks.
   - **Environmental:** matches a signature such as no device or an expired certificate. Becomes a wait plus an alert, charged to no task.
   - **Baseline:** also fails at the merge base. Excused, cached per base commit, and a fix is proposed.
   - **Product:** sent back to development.

@@ -317,7 +317,7 @@ fn the_post_land_run_keeps_the_filter() {
     wait_for_reporting(
         "the post-land run",
         240,
-        || w.d.store.postland_pending().unwrap().is_empty() && !ran(&log).is_empty(),
+        || w.post_land_over() && !ran(&log).is_empty(),
         || notes(&w),
     );
     let ran = ran(&log);
