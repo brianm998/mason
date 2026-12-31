@@ -70,6 +70,7 @@ import androidx.compose.ui.semantics.role
 import androidx.compose.ui.text.style.TextDecoration
 import mason.monitor.*
 import mason.v1.BatchLine
+import mason.v1.FlakyTests
 import mason.v1.ProjectLanding
 import mason.v1.TaskLanding
 
@@ -131,7 +132,7 @@ private fun LandingCard(model: MonitorModel, c: ProjectLanding) {
                 ExpressButton(model, c.project)
             }
             LandingCards.problems(c).forEach { p ->
-                ProblemText(model, c.project, p, oneLine = true)
+                ProblemText(model, c.project, p, oneLine = true, flaky = c.develop_flaky)
                 if (p.kind == LandingCards.ProblemKind.Freeze) {
                     c.freezes.getOrNull(p.key.substringAfter(':').toInt())?.takeIf { it.fix_task > 0 }?.let { f ->
                         Row(horizontalArrangement = Arrangement.spacedBy(theme.spacing)) {
@@ -313,11 +314,14 @@ private fun Tooltip(text: String, content: @Composable () -> Unit) {
 
 /** One problem of a project (#4284): on its card one line cut with "…" and all of it in the tooltip; else all of it. */
 @Composable
-internal fun ProblemText(model: MonitorModel, project: String, p: LandingCards.Problem, oneLine: Boolean = false) {
+internal fun ProblemText(
+    model: MonitorModel, project: String, p: LandingCards.Problem, oneLine: Boolean = false, flaky: FlakyTests? = null,
+) {
     val theme = LocalTheme.current
     val kind = when (p.kind) {
         LandingCards.ProblemKind.Drain -> "drain"
         LandingCards.ProblemKind.DevelopRed -> "base-red"
+        LandingCards.ProblemKind.DevelopFlaky -> "base-flaky"
         LandingCards.ProblemKind.DevelopConfirming -> "base-confirming"
         LandingCards.ProblemKind.Freeze -> "freeze"
         LandingCards.ProblemKind.Hold -> "hold"
@@ -325,6 +329,13 @@ internal fun ProblemText(model: MonitorModel, project: String, p: LandingCards.P
     }
     val style = theme.body(color = if (p.attention) theme.attention else theme.muted)
     val tag = Modifier.testTag("landing:$kind:$project")
+    val list = if (p.warning) FlakyText.of(flaky, model.daemonNow()) else null
+    if (list != null) {
+        // The whole line opens the list, which holds the task links.
+        val line = @Composable { FlakyLine(model, list, "landing:$kind:$project", if (oneLine) 1 else Int.MAX_VALUE) }
+        if (oneLine) Tooltip(p.full) { line() } else line()
+        return
+    }
     if (oneLine) Tooltip(p.full) { LinkedText(model, p.line, style, tag, maxLines = 1) }
     else LinkedText(model, p.full, style, tag)
 }
@@ -346,7 +357,7 @@ internal fun LandingQueueContent(model: MonitorModel, project: String) {
     val landing = model.landing ?: return ViewLoading(model, AwaitedView.Landing)
     val c = landing.cards.firstOrNull { it.project == project } ?: ProjectLanding(project = project)
     Column(verticalArrangement = Arrangement.spacedBy(theme.spacing)) {
-        LandingCards.problems(c).forEach { ProblemText(model, project, it) }
+        LandingCards.problems(c).forEach { ProblemText(model, project, it, flaky = c.develop_flaky) }
         LandingCards.settingsText(c)?.let {
             Text(it, style = theme.small(color = theme.muted), modifier = Modifier.testTag("landing:settings:$project"))
         }

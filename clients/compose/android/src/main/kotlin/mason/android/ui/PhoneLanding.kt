@@ -84,6 +84,10 @@ internal fun LandingPage(model: MonitorModel, open: (Page) -> Unit) {
     if (l == null) { PhoneViewLoading(model, AwaitedView.Landing); return }
     if (l.frozen && l.cards.all { it.freezes.isEmpty() }) Text("Landing is frozen. ${l.note}", Modifier.padding(16.dp), color = MaterialTheme.colorScheme.error)
     LandingCards.drainLine(l)?.let { Text(it, Modifier.padding(horizontal = 16.dp, vertical = 2.dp), style = MaterialTheme.typography.bodySmall) }
+    // The project whose flaky list is open.
+    var flakyOf by remember { mutableStateOf<String?>(null) }
+    FlakyText.of(l.cards.firstOrNull { it.project == flakyOf }?.develop_flaky, model.daemonNow())
+        ?.let { PhoneFlakySheet(it, { flakyOf = null }, open) }
     val items = phoneLandingItems(l)
     // The items that end a project's card, to round its lower corners.
     val ends = items.indices.filter { i -> projectOf(items[i].second) != projectOf(items.getOrNull(i + 1)?.second) }.map { items[it].first }.toSet()
@@ -105,7 +109,9 @@ internal fun LandingPage(model: MonitorModel, open: (Page) -> Unit) {
         ) {
             when (item) {
                 is PhoneLandingItem.Title -> Text(item.project, Modifier.testTag("landing:title:$project"), style = MaterialTheme.typography.titleMedium)
-                is PhoneLandingItem.Problem -> Text(item.problem.line, maxLines = 1, overflow = TextOverflow.Ellipsis,
+                is PhoneLandingItem.Problem -> if (item.problem.warning) {
+                    PhoneFlakyLine(item.problem.line, "landing:base-flaky:$project", maxLines = 1) { flakyOf = item.project }
+                } else Text(item.problem.line, maxLines = 1, overflow = TextOverflow.Ellipsis,
                     style = MaterialTheme.typography.bodySmall,
                     color = if (item.problem.attention) MaterialTheme.colorScheme.error else MaterialTheme.colorScheme.onSurfaceVariant)
                 is PhoneLandingItem.Batch -> BatchCardRow(item.card)
@@ -441,7 +447,12 @@ internal fun PhoneQueuePage(model: MonitorModel, project: String, open: (Page) -
     val l = model.landing
     if (l == null) { PhoneViewLoading(model, AwaitedView.Landing); return }
     val c = model.landingCard(project) ?: ProjectLanding(project = project)
-    for (p in LandingCards.problems(c)) Line(p.full, if (p.attention) MaterialTheme.colorScheme.error else MaterialTheme.colorScheme.onSurfaceVariant)
+    var showFlaky by remember(project) { mutableStateOf(false) }
+    if (showFlaky) FlakyText.of(c.develop_flaky, model.daemonNow())?.let { PhoneFlakySheet(it, { showFlaky = false }, open) }
+    for (p in LandingCards.problems(c)) {
+        if (p.warning) Box(Modifier.padding(horizontal = 16.dp, vertical = 2.dp)) { PhoneFlakyLine(p.full, "landing:base-flaky:$project") { showFlaky = true } }
+        else Line(p.full, if (p.attention) MaterialTheme.colorScheme.error else MaterialTheme.colorScheme.onSurfaceVariant)
+    }
     for (f in c.freezes) WebLink("Open failing run", f.run_url)
     LandingCards.settingsText(c)?.let { Muted(it) }
     if (model.project.isNotEmpty() && model.project != project) {

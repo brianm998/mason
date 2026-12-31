@@ -121,6 +121,26 @@ class ProjectsPageTest {
         onNodeWithTag("project-card:setup-ci:p-none").assertDoesNotExist()
     }
 
+    @Test fun flakyAndConfirmingLinesShowAndTheFlakyOneOpensTheList() = runComposeUiTest {
+        val m = MonitorModel().also { it.connected = true; it.isOwner = true }
+        val c = card("mason", true, "ok").copy(
+            ci = mason.v1.CiStatus(state = "green"), develop_confirming = "1 fixed test being confirmed on develop",
+            develop_flaky = mason.v1.FlakyTests(line = "1 flaky test being fixed on develop (#7)", tests = listOf(
+                mason.v1.FlakyTest(suite = "cargo-workspace", test = "it::slow", flakes = 2, fix_task = 7, fix_state = "developing", cause = "race"),
+            )),
+        )
+        setContent { CompositionLocalProvider(LocalTheme provides Theme(false, 1.0)) { ProjectCardsGrid(m, listOf(c)) } }
+        onNodeWithTag("project-card:main-green:mason").assertIsDisplayed()
+        onNodeWithTag("project-card:confirming:mason").assertIsDisplayed()
+        onNodeWithTag("project-card:mason:ok").assertIsDisplayed()
+        onNodeWithTag("flaky:list").assertDoesNotExist()
+        onNodeWithTag("project-card:flaky:mason").performClick()
+        onNodeWithTag("flaky:list").assertIsDisplayed()
+        onAllNodesWithText("Race in the code", useUnmergedTree = true).assertCountEquals(1)
+        onNodeWithTag("flaky:fix:7").performClick()
+        assertEquals(Page.Task(7), m.page)
+    }
+
     @Test fun noCiOffersSetUpAndSettingUpOffersTheChat() = runComposeUiTest {
         val m = MonitorModel().also { it.connected = true; it.isOwner = true }
         val sent = mutableListOf<Command>()
