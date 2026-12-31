@@ -24,12 +24,14 @@ class ProjectScopeTest {
 
     @Test fun changingTheSelectionClearsCountsUntilTheNewViewArrives() {
         val m = MonitorModel()
-        m.apply(View(header_ = HeaderView(project = "", attention = 4, status = "4 need you", projects = listOf("a", "b"), counts = listOf(StateCount(state = "queued", count = 2)))))
+        m.apply(View(header_ = HeaderView(project = "", attention = 4, status = "4 need you", projects = listOf("a", "b"), counts = listOf(StateCount(state = "queued", count = 2)), candidates = listOf(IntakeCandidate()), pending_issues = listOf(PendingIssue()))))
+        assertEquals(2, m.intakeEntries().size)
         m.apply(View(home = HomeView(project = "")))
         m.project = "b"
         assertEquals(0, m.header?.attention)
         assertTrue(m.header?.counts.orEmpty().isEmpty())
         assertEquals(listOf("a", "b"), m.header?.projects, "the picker keeps its list")
+        assertEquals(0, m.intakeEntries().size)
         assertNull(m.home)
         m.apply(header("", 4)) // a rebuild that was in flight for the old filter
         assertEquals(0, m.header?.attention)

@@ -471,6 +471,8 @@ struct TaskGraphPage: View {
                                       openLanded: { model.go(.landed) })
                             .padding(.horizontal, upright ? pad : 0)
                         hidden(g)
+                    } else if graph == nil {
+                        ViewLoadingView(model: model, page: .taskGraph)
                     } else {
                         Text("Nothing to show").font(theme.body()).foregroundStyle(theme.muted)
                             .accessibilityIdentifier("graph:empty")
@@ -619,6 +621,11 @@ struct TaskGraphMiniView: View {
             GraphScroller(model: model, graph: graph, size: TaskGraphMini.size, vertical: TaskGraphMini.vertical,
                           fresh: true, open: { openTask($0) }, openLanded: { model.go(.landed) })
                 .frame(maxWidth: .infinity).frame(height: h)
+                .accessibilityIdentifier("home:graph-strip")
+        } else if graph == nil {
+            VStack(alignment: .leading) { ViewLoadingView(model: model, page: .taskGraph) }
+                .frame(maxWidth: .infinity, minHeight: h, alignment: .leading)
+                .accessibilityElement(children: .contain)
                 .accessibilityIdentifier("home:graph-strip")
         } else {
             Text("Nothing to show").font(theme.small()).foregroundStyle(theme.muted)
