@@ -54,7 +54,10 @@ member_passes = "overlap"
 # 2026-12-27, owner (#4319): at most this many batches that landed alone may have no green or red
 # verdict (#4318) on the base. Past it a task is tested before it lands, until a verdict on a later
 # tip settles them. A fix for a red on the base still lands alone, and so does Land now. 0: no limit.
-max_unproven = 2
+# 2026-12-31, owner: 2 -> 4. From 12-28 to 12-31 the limit sent 61 tasks to the full batch path, where a
+# batch takes a median of 72 min instead of 14, while 47 of 52 post-land runs were green and neither red
+# was traced to a landing that went alone. A real break may now have up to four landings to search.
+max_unproven = 4
 # 2026-12-17, owner (#3026): stack the next batch on the one that is verifying, inside a window
 # that starts at 2, grows by one per landing and halves on a red (decision 1446). Only 3 of 168
 # batches went red in round 1 over the last 3 days (about 2%), so stacking rarely has to be
