@@ -424,7 +424,9 @@ def run_converted(cmd, env, conv):
 
 def main():
     ap = argparse.ArgumentParser(usage="nextest-run.py [--shard K] [--shards N] -- <cargo test command>")
-    ap.add_argument("--run-json", default=".mason/run.json")
+    # The file test-shard.py reads instead of run.json, when MASON names one.
+    listed = os.environ.get("MASON_RUN_JSON")
+    ap.add_argument("--run-json", default=listed or ".mason/run.json")
     ap.add_argument("--shard", type=int, default=int(os.environ.get("MASON_SHARD", "1") or "1"))
     ap.add_argument("--shards", type=int, default=0)
     ap.add_argument("--prebuilt", default=os.environ.get("MASON_PREBUILT") or None)
@@ -455,12 +457,16 @@ def main():
                   "running the libtest engine of scripts/test-shard.py", file=sys.stderr)
             run_libtest_engine(args)
     ts = _load_shard_helpers()
+    # Not before the hand-overs above, which need it: the tests do not inherit it.
+    os.environ.pop("MASON_RUN_JSON", None)
     plan = {}
     try:
         with open(args.run_json, encoding="utf-8") as f:
             plan = json.load(f)
     except (OSError, ValueError):
         pass
+    if not isinstance(plan, dict):
+        plan = {}
     groups = [ts.parse_group(strip_config(w)) for w in ts.split_groups(words)]
     env = groups[0]["env"]
     if args.emit_manifest:
@@ -475,7 +481,9 @@ def main():
         print(f"nextest-run: the prebuilt archive {os.path.join(prebuilt, ARCHIVE)} is missing; "
               "it is never rebuilt here", file=sys.stderr)
         return 1
-    cmds = build_commands(groups, shard, shards, prebuilt, skip)
+    # In MASON's own file the test groups' names are apart from the credited ones.
+    leave = set(plan.get("leave") or []) if args.run_json == listed else set()
+    cmds = build_commands(groups, shard, shards, prebuilt, skip | leave)
     if args.plan:
         for c, _ in cmds:
             print(" ".join(c))

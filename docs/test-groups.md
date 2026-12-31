@@ -152,9 +152,10 @@ batch at testing level `full` or `smoke`, a search for the culprit of a red (its
 reruns), the post-land runs or the nightly.
 
 The note says "N test(s) left out because a member already passed them", or in a few words why
-nothing could be. When the list is too long for a command line, the slowest are left out first
-and the note says how many still run. A left-out test is not proved again: the run is a narrowed
-one, so it records no whole green, pays no debt and lifts no known red.
+nothing could be. A suite that goes through `scripts/test-shard.py` leaves out the whole list
+(see below). For any other, when the list is too long for a command line, the slowest are left out
+first and the note says how many still run. A left-out test is not proved again: the run is a
+narrowed one, so it records no whole green, pays no debt and lifts no known red.
 
 A red to be proved again runs whatever its group, and so does a smoke or regression set line.
 `develop` also runs a test the change adds or edits, and under `testing` a level widened to
@@ -164,8 +165,13 @@ landing split blamed for the task runs whole.
 Names are left out with libtest's `--skip`, which matches substrings: a name that would also skip
 a test that runs is left in. A shard runner gets the names as `leave` in `.mason/run.json`.
 
-A list too long for a command line is shortened until it fits, in `run_check`, the test step and
-at landing: the names with the longest recorded time stay left out, three quarters of the list is
+A landing command that goes through `scripts/test-shard.py` carries no names (decision 4647). A run
+on this Mac reads them from a file in the batch's log directory, named by `MASON_RUN_JSON`: `skip`
+for what a member, an earlier round or the regression suite passed, `leave` for what the groups
+leave out. A file that cannot be written or read leaves nothing out.
+
+A list too long for a command line is shortened until it fits, in `run_check`, the test step and,
+for a suite that does not go through `scripts/test-shard.py`, at landing: the names with the longest recorded time stay left out, three quarters of the list is
 kept at each try, and a test with no recorded time is taken off first. A name taken off the list
 runs. The note says how many were left out and how many more did not fit the command. Only a list
 that cannot be shortened to fit leaves nothing out. Filtering needs a
