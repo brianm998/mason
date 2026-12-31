@@ -281,16 +281,33 @@ struct PhoneMoreScreen: View {
     @Bindable var model: MonitorModel
     let improve: () -> Void
 
+    /// The rows that open a page, in the order they show.
+    struct PageRow {
+        let title: String
+        let icon: String
+        let id: String
+        let page: Page
+    }
+
+    static let pageRows: [PageRow] = [
+        PageRow(title: "Projects", icon: "square.grid.2x2", id: "more:projects", page: .projects),
+        PageRow(title: "LLM Providers", icon: "gauge", id: "more:usage", page: .usage),
+        PageRow(title: "Releases", icon: "shippingbox", id: "more:releases", page: .releases),
+        PageRow(title: "Health", icon: "heart.text.square", id: "more:health", page: .health),
+        PageRow(title: "Settings", icon: "gearshape", id: "more:settings", page: .settings),
+    ]
+
+    func open(_ row: PageRow) { model.phoneTabs.show(row.page) }
+
     var body: some View {
         List {
             NavigationLink { PhoneChatsScreen(model: model) } label: {
                 Label("Chats", systemImage: "bubble.left.and.bubble.right")
             }
             .accessibilityIdentifier("more:chats")
-            PhoneNavRow(title: "LLM Providers", icon: "gauge", id: "more:usage") { model.phoneTabs.show(.usage) }
-            PhoneNavRow(title: "Releases", icon: "shippingbox", id: "more:releases") { model.phoneTabs.show(.releases) }
-            PhoneNavRow(title: "Health", icon: "heart.text.square", id: "more:health") { model.phoneTabs.show(.health) }
-            PhoneNavRow(title: "Settings", icon: "gearshape", id: "more:settings") { model.phoneTabs.show(.settings) }
+            ForEach(Self.pageRows, id: \.id) { row in
+                PhoneNavRow(title: row.title, icon: row.icon, id: row.id) { open(row) }
+            }
             Toggle("Mute", isOn: $model.muted).accessibilityIdentifier("more:mute")
             if !model.selfProject.isEmpty {
                 Button("Improve the pipeline", action: improve).accessibilityIdentifier("more:improve")

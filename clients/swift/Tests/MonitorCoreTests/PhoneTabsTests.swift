@@ -78,4 +78,30 @@ final class PhoneTabsTests: XCTestCase {
         XCTAssertFalse(PhoneSearch.matches(r, query: "secretword"))
         XCTAssertFalse(PhoneSearch.matches(r, query: "nothing"))
     }
+
+    /// Task #4844: a project card's title goes Home, and the phone's Home tab is selected.
+    @MainActor
+    func testAProjectCardsTitleSelectsHome() {
+        let m = MonitorModel()
+        m.phoneTabs.show(.projects)
+        m.go(.projects)
+        m.showProject("web")
+        XCTAssertEqual(m.phoneTabs.selected, .home)
+        XCTAssertEqual(m.phoneTabs.stack(.more), [.projects])
+    }
+
+    /// A swipe back from the page leaves the model on Home without asking for it.
+    @MainActor
+    func testAPageChangeThatDidNotAskForHomeLeavesTheTabAlone() {
+        let m = MonitorModel()
+        m.phoneTabs.show(.projects)
+        m.go(.projects)
+        m.phoneTabs.replace([], in: .more)
+        m.go(.home)
+        m.phoneTabs.follow(m.page)
+        XCTAssertEqual(m.phoneTabs.selected, .more)
+        m.openProjectState("web", state: "failed")
+        m.phoneTabs.follow(m.page)
+        XCTAssertEqual(m.phoneTabs.selected, .tasks)
+    }
 }

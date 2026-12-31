@@ -41,10 +41,7 @@ struct PhoneDetailScreen: View {
                 // The phones keep their own navigation (`feature.hosts-page`).
                 Text("The Hosts page is in the desktop monitor.")
                     .font(theme.body()).foregroundStyle(theme.muted).padding(theme.spacingLarge)
-            case .projects:
-                // The phones get the Project view in a follow-up (`feature.project-view`).
-                Text("The Project view is in the desktop monitor.")
-                    .font(theme.body()).foregroundStyle(theme.muted).padding(theme.spacingLarge)
+            case .projects: ProjectsPage(model: model, compact: true)
             case .settings: if let ios { ios.settings(model) } else { SettingsPage(model: model, compact: true) }
             case .section(let name): SectionPage(model: model, name: name, compact: true)
             case .pipeline:
