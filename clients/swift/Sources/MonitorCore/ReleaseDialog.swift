@@ -222,6 +222,8 @@ extension MonitorModel {
             guard releaseDialog?.version == text else { return }
             releaseDialog?.verdict = r.ok ? VersionVerdict.parse(json: r.json) : VersionVerdict(ok: false, message: r.error)
             releaseDialog?.verdictFor = text
+        } else if r.id == Releases.nightCommandId {
+            releaseNightAnswer = Releases.nightAnswer(ok: r.ok, json: r.json, error: r.error)
         } else if r.id == ReleaseDialog.accountingId {
             if r.ok, let t = releaseDialog?.train { releaseDialog?.accounting = ReleaseAccounting.parse(json: r.json, train: t) }
         } else if r.id == ReleaseDialog.startId {

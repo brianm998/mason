@@ -9438,39 +9438,147 @@ public nonisolated struct Mason_V1_TrainReleases: @unchecked Sendable {
   fileprivate var _storage = _StorageClass.defaultInstance
 }
 
-public nonisolated struct Mason_V1_ReleasesView: Sendable {
+public nonisolated struct Mason_V1_ReleasesView: @unchecked Sendable {
   // SwiftProtobuf.Message conformance is added in an extension below. See the
   // `Message` and `Message+*Additions` files in the SwiftProtobuf library for
   // methods supported on all messages.
 
-  public var project: String = String()
+  public var project: String {
+    get {_storage._project}
+    set {_uniqueStorage()._project = newValue}
+  }
 
-  public var setup: Mason_V1_SetupState = .setupUnspecified
+  public var setup: Mason_V1_SetupState {
+    get {_storage._setup}
+    set {_uniqueStorage()._setup = newValue}
+  }
 
-  public var trains: [Mason_V1_TrainReleases] = []
+  public var trains: [Mason_V1_TrainReleases] {
+    get {_storage._trains}
+    set {_uniqueStorage()._trains = newValue}
+  }
 
-  public var problem: String = String()
+  public var problem: String {
+    get {_storage._problem}
+    set {_uniqueStorage()._problem = newValue}
+  }
 
   /// The project's downloads, for a project with no trains; unset when it has no GitHub repo.
   public var downloads: Mason_V1_DownloadsSummary {
-    get {_downloads ?? Mason_V1_DownloadsSummary()}
-    set {_downloads = newValue}
+    get {_storage._downloads ?? Mason_V1_DownloadsSummary()}
+    set {_uniqueStorage()._downloads = newValue}
   }
   /// Returns true if `downloads` has been explicitly set.
-  public var hasDownloads: Bool {self._downloads != nil}
+  public var hasDownloads: Bool {_storage._downloads != nil}
   /// Clears the value of `downloads`. Subsequent reads from it will return its default value.
-  public mutating func clearDownloads() {self._downloads = nil}
+  public mutating func clearDownloads() {_uniqueStorage()._downloads = nil}
 
   /// One entry per registered, unpaused project (decision 2381), filled when the subscription
   /// names no project or several; each is the view that project alone would get. Empty for a
   /// subscription naming exactly one project.
-  public var projects: [Mason_V1_ReleasesView] = []
+  public var projects: [Mason_V1_ReleasesView] {
+    get {_storage._projects}
+    set {_uniqueStorage()._projects = newValue}
+  }
+
+  /// The night across every project (task 4299), the same whichever project is selected; unset
+  /// while the nightly scheduler is off. Only the outer view carries it.
+  public var night: Mason_V1_ReleaseNight {
+    get {_storage._night ?? Mason_V1_ReleaseNight()}
+    set {_uniqueStorage()._night = newValue}
+  }
+  /// Returns true if `night` has been explicitly set.
+  public var hasNight: Bool {_storage._night != nil}
+  /// Clears the value of `night`. Subsequent reads from it will return its default value.
+  public mutating func clearNight() {_uniqueStorage()._night = nil}
 
   public var unknownFields = SwiftProtobuf.UnknownStorage()
 
   public init() {}
 
-  fileprivate var _downloads: Mason_V1_DownloadsSummary? = nil
+  fileprivate var _storage = _StorageClass.defaultInstance
+}
+
+/// One train in tonight's order.
+public nonisolated struct Mason_V1_ReleaseNightRow: Sendable {
+  // SwiftProtobuf.Message conformance is added in an extension below. See the
+  // `Message` and `Message+*Additions` files in the SwiftProtobuf library for
+  // methods supported on all messages.
+
+  public var position: UInt32 = 0
+
+  public var project: String = String()
+
+  public var train: String = String()
+
+  /// The project, or `project/train` when the project has several rows.
+  public var name: String = String()
+
+  /// Tickets landed since the last ready build.
+  public var tickets: UInt64 = 0
+
+  /// Whole days since the last ready build; unset when there is none.
+  public var daysSinceReady: UInt32 {
+    get {_daysSinceReady ?? 0}
+    set {_daysSinceReady = newValue}
+  }
+  /// Returns true if `daysSinceReady` has been explicitly set.
+  public var hasDaysSinceReady: Bool {self._daysSinceReady != nil}
+  /// Clears the value of `daysSinceReady`. Subsequent reads from it will return its default value.
+  public mutating func clearDaysSinceReady() {self._daysSinceReady = nil}
+
+  /// `planned`, `starting`, `waiting`, `skipped`, `done`, `unknown`, `would start`, `running`,
+  /// or the outcome of tonight's build.
+  public var state: String = String()
+
+  public var reason: String = String()
+
+  /// The expected or latest start in words; empty when there is none.
+  public var start: String = String()
+
+  /// The owner's request for this night: `first`, `skip` or empty.
+  public var request: String = String()
+
+  /// True on the first row of each project: its First, Skip and Undo act on the whole project.
+  public var controls: Bool = false
+
+  public var unknownFields = SwiftProtobuf.UnknownStorage()
+
+  public init() {}
+
+  fileprivate var _daysSinceReady: UInt32? = nil
+}
+
+public nonisolated struct Mason_V1_ReleaseNight: Sendable {
+  // SwiftProtobuf.Message conformance is added in an extension below. See the
+  // `Message` and `Message+*Additions` files in the SwiftProtobuf library for
+  // methods supported on all messages.
+
+  /// `watch` or `on`.
+  public var mode: String = String()
+
+  /// Local times of the window, `HH:MM`.
+  public var opens: String = String()
+
+  public var closes: String = String()
+
+  /// Whether the window is open now.
+  public var `open`: Bool = false
+
+  /// The card's heading line.
+  public var heading: String = String()
+
+  /// In `watch`, that nothing is really started; else empty.
+  public var note: String = String()
+
+  public var rows: [Mason_V1_ReleaseNightRow] = []
+
+  /// One line for each outcome of the last night that has ended.
+  public var lastNight: [String] = []
+
+  public var unknownFields = SwiftProtobuf.UnknownStorage()
+
+  public init() {}
 }
 
 public nonisolated struct Mason_V1_ReleaseStepView: Sendable {
@@ -26205,7 +26313,119 @@ nonisolated extension Mason_V1_TrainReleases: SwiftProtobuf.Message, SwiftProtob
 
 nonisolated extension Mason_V1_ReleasesView: SwiftProtobuf.Message, SwiftProtobuf._MessageImplementationBase, SwiftProtobuf._ProtoNameProviding {
   public static let protoMessageName: String = _protobuf_package + ".ReleasesView"
-  public static let _protobuf_nameMap = SwiftProtobuf._NameMap(bytecode: "\0\u{1}project\0\u{1}setup\0\u{1}trains\0\u{1}problem\0\u{1}downloads\0\u{1}projects\0")
+  public static let _protobuf_nameMap = SwiftProtobuf._NameMap(bytecode: "\0\u{1}project\0\u{1}setup\0\u{1}trains\0\u{1}problem\0\u{1}downloads\0\u{1}projects\0\u{1}night\0")
+
+  fileprivate class _StorageClass {
+    var _project: String = String()
+    var _setup: Mason_V1_SetupState = .setupUnspecified
+    var _trains: [Mason_V1_TrainReleases] = []
+    var _problem: String = String()
+    var _downloads: Mason_V1_DownloadsSummary? = nil
+    var _projects: [Mason_V1_ReleasesView] = []
+    var _night: Mason_V1_ReleaseNight? = nil
+
+      // This property is used as the initial default value for new instances of the type.
+      // The type itself is protecting the reference to its storage via CoW semantics.
+      // This will force a copy to be made of this reference when the first mutation occurs;
+      // hence, it is safe to mark this as `nonisolated(unsafe)`.
+      static nonisolated(unsafe) let defaultInstance = _StorageClass()
+
+    private init() {}
+
+    init(copying source: _StorageClass) {
+      _project = source._project
+      _setup = source._setup
+      _trains = source._trains
+      _problem = source._problem
+      _downloads = source._downloads
+      _projects = source._projects
+      _night = source._night
+    }
+  }
+
+  fileprivate mutating func _uniqueStorage() -> _StorageClass {
+    if !isKnownUniquelyReferenced(&_storage) {
+      _storage = _StorageClass(copying: _storage)
+    }
+    return _storage
+  }
+
+  public mutating func decodeMessage<D: SwiftProtobuf.Decoder>(decoder: inout D) throws {
+    _ = _uniqueStorage()
+    try withExtendedLifetime(_storage) { (_storage: _StorageClass) in
+      while let fieldNumber = try decoder.nextFieldNumber() {
+        // The use of inline closures is to circumvent an issue where the compiler
+        // allocates stack space for every case branch when no optimizations are
+        // enabled. https://github.com/apple/swift-protobuf/issues/1034
+        switch fieldNumber {
+        case 1: try { try decoder.decodeSingularStringField(value: &_storage._project) }()
+        case 2: try { try decoder.decodeSingularEnumField(value: &_storage._setup) }()
+        case 3: try { try decoder.decodeRepeatedMessageField(value: &_storage._trains) }()
+        case 4: try { try decoder.decodeSingularStringField(value: &_storage._problem) }()
+        case 5: try { try decoder.decodeSingularMessageField(value: &_storage._downloads) }()
+        case 6: try { try decoder.decodeRepeatedMessageField(value: &_storage._projects) }()
+        case 7: try { try decoder.decodeSingularMessageField(value: &_storage._night) }()
+        default: break
+        }
+      }
+    }
+  }
+
+  public func traverse<V: SwiftProtobuf.Visitor>(visitor: inout V) throws {
+    try withExtendedLifetime(_storage) { (_storage: _StorageClass) in
+      // The use of inline closures is to circumvent an issue where the compiler
+      // allocates stack space for every if/case branch local when no optimizations
+      // are enabled. https://github.com/apple/swift-protobuf/issues/1034 and
+      // https://github.com/apple/swift-protobuf/issues/1182
+      if !_storage._project.isEmpty {
+        try visitor.visitSingularStringField(value: _storage._project, fieldNumber: 1)
+      }
+      if _storage._setup != .setupUnspecified {
+        try visitor.visitSingularEnumField(value: _storage._setup, fieldNumber: 2)
+      }
+      if !_storage._trains.isEmpty {
+        try visitor.visitRepeatedMessageField(value: _storage._trains, fieldNumber: 3)
+      }
+      if !_storage._problem.isEmpty {
+        try visitor.visitSingularStringField(value: _storage._problem, fieldNumber: 4)
+      }
+      try { if let v = _storage._downloads {
+        try visitor.visitSingularMessageField(value: v, fieldNumber: 5)
+      } }()
+      if !_storage._projects.isEmpty {
+        try visitor.visitRepeatedMessageField(value: _storage._projects, fieldNumber: 6)
+      }
+      try { if let v = _storage._night {
+        try visitor.visitSingularMessageField(value: v, fieldNumber: 7)
+      } }()
+    }
+    try unknownFields.traverse(visitor: &visitor)
+  }
+
+  public static func ==(lhs: Mason_V1_ReleasesView, rhs: Mason_V1_ReleasesView) -> Bool {
+    if lhs._storage !== rhs._storage {
+      let storagesAreEqual: Bool = withExtendedLifetime((lhs._storage, rhs._storage)) { (_args: (_StorageClass, _StorageClass)) in
+        let _storage = _args.0
+        let rhs_storage = _args.1
+        if _storage._project != rhs_storage._project {return false}
+        if _storage._setup != rhs_storage._setup {return false}
+        if _storage._trains != rhs_storage._trains {return false}
+        if _storage._problem != rhs_storage._problem {return false}
+        if _storage._downloads != rhs_storage._downloads {return false}
+        if _storage._projects != rhs_storage._projects {return false}
+        if _storage._night != rhs_storage._night {return false}
+        return true
+      }
+      if !storagesAreEqual {return false}
+    }
+    if lhs.unknownFields != rhs.unknownFields {return false}
+    return true
+  }
+}
+
+nonisolated extension Mason_V1_ReleaseNightRow: SwiftProtobuf.Message, SwiftProtobuf._MessageImplementationBase, SwiftProtobuf._ProtoNameProviding {
+  public static let protoMessageName: String = _protobuf_package + ".ReleaseNightRow"
+  public static let _protobuf_nameMap = SwiftProtobuf._NameMap(bytecode: "\0\u{1}position\0\u{1}project\0\u{1}train\0\u{1}name\0\u{1}tickets\0\u{3}days_since_ready\0\u{1}state\0\u{1}reason\0\u{1}start\0\u{1}request\0\u{1}controls\0")
 
   public mutating func decodeMessage<D: SwiftProtobuf.Decoder>(decoder: inout D) throws {
     while let fieldNumber = try decoder.nextFieldNumber() {
@@ -26213,12 +26433,17 @@ nonisolated extension Mason_V1_ReleasesView: SwiftProtobuf.Message, SwiftProtobu
       // allocates stack space for every case branch when no optimizations are
       // enabled. https://github.com/apple/swift-protobuf/issues/1034
       switch fieldNumber {
-      case 1: try { try decoder.decodeSingularStringField(value: &self.project) }()
-      case 2: try { try decoder.decodeSingularEnumField(value: &self.setup) }()
-      case 3: try { try decoder.decodeRepeatedMessageField(value: &self.trains) }()
-      case 4: try { try decoder.decodeSingularStringField(value: &self.problem) }()
-      case 5: try { try decoder.decodeSingularMessageField(value: &self._downloads) }()
-      case 6: try { try decoder.decodeRepeatedMessageField(value: &self.projects) }()
+      case 1: try { try decoder.decodeSingularUInt32Field(value: &self.position) }()
+      case 2: try { try decoder.decodeSingularStringField(value: &self.project) }()
+      case 3: try { try decoder.decodeSingularStringField(value: &self.train) }()
+      case 4: try { try decoder.decodeSingularStringField(value: &self.name) }()
+      case 5: try { try decoder.decodeSingularUInt64Field(value: &self.tickets) }()
+      case 6: try { try decoder.decodeSingularUInt32Field(value: &self._daysSinceReady) }()
+      case 7: try { try decoder.decodeSingularStringField(value: &self.state) }()
+      case 8: try { try decoder.decodeSingularStringField(value: &self.reason) }()
+      case 9: try { try decoder.decodeSingularStringField(value: &self.start) }()
+      case 10: try { try decoder.decodeSingularStringField(value: &self.request) }()
+      case 11: try { try decoder.decodeSingularBoolField(value: &self.controls) }()
       default: break
       }
     }
@@ -26229,34 +26454,119 @@ nonisolated extension Mason_V1_ReleasesView: SwiftProtobuf.Message, SwiftProtobu
     // allocates stack space for every if/case branch local when no optimizations
     // are enabled. https://github.com/apple/swift-protobuf/issues/1034 and
     // https://github.com/apple/swift-protobuf/issues/1182
+    if self.position != 0 {
+      try visitor.visitSingularUInt32Field(value: self.position, fieldNumber: 1)
+    }
     if !self.project.isEmpty {
-      try visitor.visitSingularStringField(value: self.project, fieldNumber: 1)
+      try visitor.visitSingularStringField(value: self.project, fieldNumber: 2)
     }
-    if self.setup != .setupUnspecified {
-      try visitor.visitSingularEnumField(value: self.setup, fieldNumber: 2)
+    if !self.train.isEmpty {
+      try visitor.visitSingularStringField(value: self.train, fieldNumber: 3)
     }
-    if !self.trains.isEmpty {
-      try visitor.visitRepeatedMessageField(value: self.trains, fieldNumber: 3)
+    if !self.name.isEmpty {
+      try visitor.visitSingularStringField(value: self.name, fieldNumber: 4)
     }
-    if !self.problem.isEmpty {
-      try visitor.visitSingularStringField(value: self.problem, fieldNumber: 4)
+    if self.tickets != 0 {
+      try visitor.visitSingularUInt64Field(value: self.tickets, fieldNumber: 5)
     }
-    try { if let v = self._downloads {
-      try visitor.visitSingularMessageField(value: v, fieldNumber: 5)
+    try { if let v = self._daysSinceReady {
+      try visitor.visitSingularUInt32Field(value: v, fieldNumber: 6)
     } }()
-    if !self.projects.isEmpty {
-      try visitor.visitRepeatedMessageField(value: self.projects, fieldNumber: 6)
+    if !self.state.isEmpty {
+      try visitor.visitSingularStringField(value: self.state, fieldNumber: 7)
+    }
+    if !self.reason.isEmpty {
+      try visitor.visitSingularStringField(value: self.reason, fieldNumber: 8)
+    }
+    if !self.start.isEmpty {
+      try visitor.visitSingularStringField(value: self.start, fieldNumber: 9)
+    }
+    if !self.request.isEmpty {
+      try visitor.visitSingularStringField(value: self.request, fieldNumber: 10)
+    }
+    if self.controls != false {
+      try visitor.visitSingularBoolField(value: self.controls, fieldNumber: 11)
     }
     try unknownFields.traverse(visitor: &visitor)
   }
 
-  public static func ==(lhs: Mason_V1_ReleasesView, rhs: Mason_V1_ReleasesView) -> Bool {
+  public static func ==(lhs: Mason_V1_ReleaseNightRow, rhs: Mason_V1_ReleaseNightRow) -> Bool {
+    if lhs.position != rhs.position {return false}
     if lhs.project != rhs.project {return false}
-    if lhs.setup != rhs.setup {return false}
-    if lhs.trains != rhs.trains {return false}
-    if lhs.problem != rhs.problem {return false}
-    if lhs._downloads != rhs._downloads {return false}
-    if lhs.projects != rhs.projects {return false}
+    if lhs.train != rhs.train {return false}
+    if lhs.name != rhs.name {return false}
+    if lhs.tickets != rhs.tickets {return false}
+    if lhs._daysSinceReady != rhs._daysSinceReady {return false}
+    if lhs.state != rhs.state {return false}
+    if lhs.reason != rhs.reason {return false}
+    if lhs.start != rhs.start {return false}
+    if lhs.request != rhs.request {return false}
+    if lhs.controls != rhs.controls {return false}
+    if lhs.unknownFields != rhs.unknownFields {return false}
+    return true
+  }
+}
+
+nonisolated extension Mason_V1_ReleaseNight: SwiftProtobuf.Message, SwiftProtobuf._MessageImplementationBase, SwiftProtobuf._ProtoNameProviding {
+  public static let protoMessageName: String = _protobuf_package + ".ReleaseNight"
+  public static let _protobuf_nameMap = SwiftProtobuf._NameMap(bytecode: "\0\u{1}mode\0\u{1}opens\0\u{1}closes\0\u{1}open\0\u{1}heading\0\u{1}note\0\u{1}rows\0\u{3}last_night\0")
+
+  public mutating func decodeMessage<D: SwiftProtobuf.Decoder>(decoder: inout D) throws {
+    while let fieldNumber = try decoder.nextFieldNumber() {
+      // The use of inline closures is to circumvent an issue where the compiler
+      // allocates stack space for every case branch when no optimizations are
+      // enabled. https://github.com/apple/swift-protobuf/issues/1034
+      switch fieldNumber {
+      case 1: try { try decoder.decodeSingularStringField(value: &self.mode) }()
+      case 2: try { try decoder.decodeSingularStringField(value: &self.opens) }()
+      case 3: try { try decoder.decodeSingularStringField(value: &self.closes) }()
+      case 4: try { try decoder.decodeSingularBoolField(value: &self.`open`) }()
+      case 5: try { try decoder.decodeSingularStringField(value: &self.heading) }()
+      case 6: try { try decoder.decodeSingularStringField(value: &self.note) }()
+      case 7: try { try decoder.decodeRepeatedMessageField(value: &self.rows) }()
+      case 8: try { try decoder.decodeRepeatedStringField(value: &self.lastNight) }()
+      default: break
+      }
+    }
+  }
+
+  public func traverse<V: SwiftProtobuf.Visitor>(visitor: inout V) throws {
+    if !self.mode.isEmpty {
+      try visitor.visitSingularStringField(value: self.mode, fieldNumber: 1)
+    }
+    if !self.opens.isEmpty {
+      try visitor.visitSingularStringField(value: self.opens, fieldNumber: 2)
+    }
+    if !self.closes.isEmpty {
+      try visitor.visitSingularStringField(value: self.closes, fieldNumber: 3)
+    }
+    if self.`open` != false {
+      try visitor.visitSingularBoolField(value: self.`open`, fieldNumber: 4)
+    }
+    if !self.heading.isEmpty {
+      try visitor.visitSingularStringField(value: self.heading, fieldNumber: 5)
+    }
+    if !self.note.isEmpty {
+      try visitor.visitSingularStringField(value: self.note, fieldNumber: 6)
+    }
+    if !self.rows.isEmpty {
+      try visitor.visitRepeatedMessageField(value: self.rows, fieldNumber: 7)
+    }
+    if !self.lastNight.isEmpty {
+      try visitor.visitRepeatedStringField(value: self.lastNight, fieldNumber: 8)
+    }
+    try unknownFields.traverse(visitor: &visitor)
+  }
+
+  public static func ==(lhs: Mason_V1_ReleaseNight, rhs: Mason_V1_ReleaseNight) -> Bool {
+    if lhs.mode != rhs.mode {return false}
+    if lhs.opens != rhs.opens {return false}
+    if lhs.closes != rhs.closes {return false}
+    if lhs.`open` != rhs.`open` {return false}
+    if lhs.heading != rhs.heading {return false}
+    if lhs.note != rhs.note {return false}
+    if lhs.rows != rhs.rows {return false}
+    if lhs.lastNight != rhs.lastNight {return false}
     if lhs.unknownFields != rhs.unknownFields {return false}
     return true
   }

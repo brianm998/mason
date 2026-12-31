@@ -209,6 +209,7 @@ fun MonitorModel.handleReleases(r: CommandResult) {
                 verdictFor = text,
             )
         }
+        r.id == Releases.NIGHT_COMMAND_ID -> releaseNightAnswer = Releases.nightAnswer(r.ok, r.json, r.error)
         r.id == ReleaseDialog.ACCOUNTING_ID -> if (d != null && r.ok) releaseDialog = d.copy(accounting = ReleaseAccounting.parse(r.json, d.train))
         r.id == ReleaseDialog.START_ID -> if (d != null) releaseDialog = if (r.ok) null else d.copy(busy = false, error = r.error)
         r.id == ReleaseDialog.DRY_RUN_ID -> if (d != null) {
