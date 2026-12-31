@@ -1078,6 +1078,7 @@ struct LandingProblemText: View {
         switch problem.kind {
         case .drain: return "landing-drain:\(project)"
         case .developRed: return "landing-base-red:\(project)"
+        case .developFlaky: return "landing-base-flaky:\(project)"
         case .developConfirming: return "landing-base-confirming:\(project)"
         case .freeze: return "landing-freeze:\(project)"
         case .hold: return "landing-hold:\(project)"
@@ -1086,6 +1087,16 @@ struct LandingProblemText: View {
     }
 
     var body: some View {
+        if problem.warning {
+            FlakyLine(model: model, project: project, line: oneLine ? problem.line : problem.full,
+                      tests: problem.tests, oneLine: oneLine)
+                .accessibilityIdentifier(identifier)
+        } else {
+            linked
+        }
+    }
+
+    @ViewBuilder private var linked: some View {
         let text = LinkedText(model: model, text: oneLine ? problem.line : problem.full,
                               color: problem.attention ? theme.attention : theme.muted)
         Group {

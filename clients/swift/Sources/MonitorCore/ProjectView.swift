@@ -200,9 +200,23 @@ public struct ProjectCardContent: Equatable, Sendable {
     public var pauseLabel: String
     public var paused: Bool
     public var ci: CiCardContent
+    /// "Main tests green": only beside a flaky line, and only when CI is green (#4842).
+    public var mainTests: String?
+    /// The daemon's flaky tests line and the tests; nil and empty when there are none. Flaky tests
+    /// never change `tone` or `ci`.
+    public var flakyLine: String?
+    public var flakyTests: [Mason_V1_FlakyTest]
+    /// Fixed tests still being confirmed on the base; nil when none is.
+    public var confirmingLine: String?
 
     public init(_ c: Mason_V1_ProjectCard, canAct: Bool, now: Date = Date()) {
         ci = CiCardContent(c.hasCi ? c.ci : Mason_V1_CiStatus.with { $0.state = "none" }, canAct: canAct, now: now)
+        let flaky = c.hasDevelopFlaky && !c.developFlaky.line.isEmpty ? c.developFlaky : nil
+        flakyLine = flaky?.line
+        flakyTests = flaky?.tests ?? []
+        // A red full run is a red CI too, whatever the latest run says.
+        mainTests = flaky != nil && ci.tone == .green && ci.fullTone != .red ? "Main tests green" : nil
+        confirmingLine = c.developConfirming.isEmpty ? nil : c.developConfirming
         project = c.project
         isSelf = c.isSelf
         selfLabel = c.isSelf && c.project.lowercased() != "mason" ? "MASON" : nil

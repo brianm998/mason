@@ -288,4 +288,53 @@ final class ProjectViewTests: XCTestCase {
         XCTAssertTrue(m.openCiSetupChat(project: "app"))
         XCTAssertEqual(m.ownerSessionDialog, 3)
     }
+
+    /// #4842: green CI with flaky tests says so without colouring the card; any other CI state does not.
+    func testFlakyTestsBesideAGreenBaseSayMainTestsGreen() {
+        var c = card()
+        c.ci = .with { $0.state = "green" }
+        let plain = ProjectCardContent(c, canAct: true)
+        XCTAssertNil(plain.flakyLine)
+        XCTAssertNil(plain.mainTests)
+        XCTAssertNil(plain.confirmingLine)
+        c.developFlaky = .with { $0.line = "1 flaky test being fixed on develop (#7)"; $0.tests = [.with { $0.test = "a" }] }
+        c.developConfirming = "1 fixed test being confirmed on develop (#4 17/20)"
+        let flaky = ProjectCardContent(c, canAct: true)
+        XCTAssertEqual(flaky.mainTests, "Main tests green")
+        XCTAssertEqual(flaky.flakyLine, c.developFlaky.line)
+        XCTAssertEqual(flaky.flakyTests.count, 1)
+        XCTAssertEqual(flaky.confirmingLine, c.developConfirming)
+        XCTAssertEqual(flaky.tone, plain.tone)
+        XCTAssertEqual(flaky.ci, plain.ci)
+        for state in ["red", "running", "rerunning", "unknown", "warn", "none"] {
+            c.ci.state = state
+            let other = ProjectCardContent(c, canAct: true)
+            XCTAssertNil(other.mainTests, state)
+            XCTAssertEqual(other.flakyLine, c.developFlaky.line, state)
+        }
+        c.ci = .with { $0.state = "green"; $0.fullState = "red"; $0.fullSha = "0123456789" }
+        XCTAssertNil(ProjectCardContent(c, canAct: true).mainTests, "a red full run")
+    }
+
+    func testAFlakyTestRowSaysItsCauseAndFixInWords() {
+        let now = Date(timeIntervalSince1970: 10_000)
+        var t = Mason_V1_FlakyTest()
+        t.suite = "cargo-workspace"; t.test = "it::a"; t.flakes = 3; t.lastSeenMs = 2_800_000
+        t.fixTask = 7; t.fixState = "needs_attention"; t.cause = "race"
+        var r = FlakyTestRow(t, now: now)
+        XCTAssertEqual(r.flakes, "flaked in 3 tasks in 7 days")
+        XCTAssertEqual(r.lastSeen, "last seen 2 h ago")
+        XCTAssertEqual(r.fix, "fix #7 (needs attention)")
+        XCTAssertEqual(r.byPerson, "")
+        t.flakes = 1; t.lastSeenMs = 0; t.fixTask = 0; t.fixState = ""; t.byPerson = true
+        r = FlakyTestRow(t, now: now)
+        XCTAssertEqual(r.flakes, "flaked in 1 task in 7 days")
+        XCTAssertEqual(r.lastSeen, "")
+        XCTAssertEqual(r.fix, "no fix task")
+        XCTAssertEqual(r.byPerson, "Quarantined by a person")
+        XCTAssertEqual(["race", "test", "outside", "unknown", "cosmic", ""].map(FlakyTestRow.causeWords), [
+            "Race in the code", "The test itself", "Outside the code",
+            "Cause not known yet", "Cause not known yet", "Cause not known yet",
+        ])
+    }
 }
