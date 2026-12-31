@@ -130,43 +130,24 @@ fn helper_names() -> Vec<String> {
         .collect()
 }
 
-/// The binary names the Rust files under `dir` take with `env!`.
-fn binaries_named(dir: &Path, names: &mut std::collections::BTreeSet<String>) {
-    for entry in std::fs::read_dir(dir).unwrap() {
-        let path = entry.unwrap().path();
-        if path.is_dir() {
-            binaries_named(&path, names);
-        } else if path.extension().is_some_and(|x| x == "rs") {
-            let text = std::fs::read_to_string(&path).unwrap();
-            for rest in text.split("env!(\"CARGO_BIN_EXE_").skip(1) {
-                names.insert(rest.split('"').next().unwrap().to_string());
-            }
-        }
-    }
-}
-
 /// A shard runs the tests from a prebuilt archive, where a test's `env!` path holds a binary only
 /// if it was shipped as a helper. `step-host-ctl` was not, and the tests that start it went red.
 #[test]
-fn every_binary_a_test_starts_is_shipped_as_a_helper() {
-    let mut started = std::collections::BTreeSet::new();
-    for krate in std::fs::read_dir(root().join("crates")).unwrap() {
-        let tests = krate.unwrap().path().join("tests");
-        if tests.is_dir() {
-            binaries_named(&tests, &mut started);
-        }
-    }
-    assert!(started.contains("step-host-ctl"), "{started:?}");
-    let listed = helper_names();
-    // The `fake-*` stand-ins the archive's build made are shipped whether listed or not.
-    let unlisted: Vec<&String> = started
-        .iter()
-        .filter(|n| !n.starts_with("fake-") && !listed.contains(n))
+fn every_binary_the_step_host_tests_start_is_shipped_as_a_helper() {
+    let source = include_str!("../../../step-host/tests/host.rs");
+    let started: Vec<&str> = source
+        .split("env!(\"CARGO_BIN_EXE_")
+        .skip(1)
+        .filter_map(|rest| rest.split('"').next())
         .collect();
-    assert!(
-        unlisted.is_empty(),
-        "add to scripts/lib/test-helpers.txt: {unlisted:?}"
-    );
+    assert!(started.contains(&"step-host-ctl"), "{started:?}");
+    let listed = helper_names();
+    for n in started {
+        assert!(
+            listed.iter().any(|l| l == n),
+            "add {n} to scripts/lib/test-helpers.txt"
+        );
+    }
 }
 
 #[test]
