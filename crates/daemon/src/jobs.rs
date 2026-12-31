@@ -5774,6 +5774,11 @@ impl CheckHandler for TestChecks {
                 (!parts.is_empty()).then(|| parts.join("\n\n"))
             }
             (Some((pid, base)), true, None) => {
+                let _waiting = self
+                    .slots
+                    .d
+                    .check_trace
+                    .wait(self.task, "the base to be merged in");
                 let fold = {
                     let broken = self.held_back(*pid);
                     let lock = self.slots.d.repo_lock(*pid);
@@ -6166,6 +6171,7 @@ impl TestChecks {
             });
         };
         self.edit_check(|c, _| c.github = true);
+        let _waiting = d.check_trace.wait(self.task, "a CI job on GitHub");
         let proof = credit_remote_wait(&self.extra, CHECK_CREDIT_EVERY, || {
             crate::batch_jobs::prove(
                 d,
@@ -6819,6 +6825,9 @@ impl CheckSlots {
                 .then(|| crate::drainfill::typical_check(d, self.task))
                 .flatten();
             let door = crate::takeover_cost::door_enter("check", self.task.0);
+            let waiting = d
+                .check_trace
+                .wait(self.task.0, "a daemon takeover to drain");
             let (ok, held) = crate::livework::Live::hold_new_timed(
                 &|| d.landing.holds_work(expected),
                 &|| {
@@ -6829,6 +6838,7 @@ impl CheckSlots {
                 &crate::daemon::now_ms,
                 &|| std::thread::sleep(std::time::Duration::from_millis(200)),
             );
+            drop(waiting);
             crate::takeover_cost::door_leave(door, held);
             if !ok {
                 return Err(crate::sched::Cancelled);
@@ -6978,6 +6988,10 @@ impl CheckSlots {
         {
             return;
         }
+        let _waiting = self
+            .d
+            .check_trace
+            .wait(self.task.0, "the agent's session slot");
         if !self.beside {
             self.d.take_over_own_wait(self.task);
         }
@@ -7013,6 +7027,60 @@ impl crate::longwait::AgentSlot for SlotHandle {
 
     fn retake_within(&self, budget: Duration) -> bool {
         self.0.slots.retake_within(budget)
+    }
+}
+
+/// What the long wait's watchdog and interim answer see of a develop run's check (#4812).
+struct CheckProbe(Arc<TestChecks>);
+
+impl crate::longwait::Probe for CheckProbe {
+    fn begin(&self) {
+        self.0.slots.d.check_trace.begin(self.0.task);
+    }
+
+    fn standing(&self) -> crate::longwait::Standing {
+        use crate::longwait::Standing;
+        let (d, task) = (&self.0.slots.d, self.0.task);
+        let seen = d.check_trace.look(task);
+        let now = crate::daemon::now_ms();
+        if seen.running {
+            return Standing::Running {
+                for_ms: now.saturating_sub(seen.first_ms.unwrap_or(now)),
+            };
+        }
+        let broker = d.broker.task_standing(TaskId(task));
+        if let Some(q) = broker.queued {
+            return Standing::Queued {
+                class: q.class,
+                place: q.place,
+                for_ms: now.saturating_sub(q.since_ms),
+                why: q.why,
+                ran: seen.first_ms.is_some(),
+            };
+        }
+        match seen.waiting {
+            Some(on) => Standing::Waiting { on: on.into() },
+            None if !broker.held.is_empty() => Standing::Holding,
+            None => Standing::Nothing,
+        }
+    }
+
+    fn holds(&self) -> String {
+        let broker = self.0.slots.d.broker.task_standing(TaskId(self.0.task));
+        let list = |v: &[String]| match v.is_empty() {
+            true => "nothing".to_string(),
+            false => v.join(", "),
+        };
+        format!(
+            "leases held: {}; requests waiting: {}",
+            list(&broker.held),
+            list(&broker.waiting)
+        )
+    }
+
+    fn abandon(&self) {
+        let (task, run) = (TaskId(self.0.task), StepRunId(self.0.run));
+        crate::stepwait::clear(&self.0.slots.d, task, run);
     }
 }
 
@@ -8646,14 +8714,16 @@ fn run_session(c: &Ctx, input: &SessionInput, dir: &Path) -> Option<Session> {
             dir.join(format!("cache-turn-r{}.json", c.run.0)),
             time.clone(),
         );
-        let boxed: Box<dyn CheckHandler> = Box::new(crate::longwait::LongWait::new(
+        let long = crate::longwait::LongWait::new(
             checks.clone(),
-            Arc::new(SlotHandle(checks)),
+            Arc::new(SlotHandle(checks.clone())),
             facts,
             crate::longwait::Policy::default(),
             time,
             Some(early),
-        ));
+        );
+        let boxed: Box<dyn CheckHandler> =
+            Box::new(long.with_probe(c.task.0, Arc::new(CheckProbe(checks))));
         (gate, boxed)
     };
     let validator = (kind == StepKind::Develop && !review_task).then(|| {

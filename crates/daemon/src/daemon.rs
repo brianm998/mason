@@ -272,6 +272,8 @@ pub struct Daemon {
     pub provider_waits: crate::moves::Waits,
     /// The open waits of the step runs, per suite (#4272).
     pub(crate) step_waits: crate::stepwait::Book,
+    /// What checks do outside the broker (#4812).
+    pub(crate) check_trace: Arc<crate::checktrace::Book>,
     /// When each project's `max_in_flight` first held a queued task (#1715).
     pub(crate) cap_held_since: Mutex<HashMap<ProjectId, u64>>,
     pub intro: crate::introspect::Runtime,
@@ -613,6 +615,7 @@ impl Daemon {
             probes: Default::default(),
             provider_waits: Default::default(),
             step_waits: Default::default(),
+            check_trace: Default::default(),
             cap_held_since: Default::default(),
             intro: Default::default(),
             notify: Default::default(),
