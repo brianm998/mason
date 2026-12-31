@@ -109,6 +109,7 @@ struct ProjectCardView: View {
                     .reportFrame("tiles:\(c.project)")
                 }
                 ciCard
+                baseTests
                 ciSetupButton
                 releases
             }
@@ -217,6 +218,32 @@ struct ProjectCardView: View {
         .accessibilityElement(children: .contain)
         .accessibilityIdentifier("project-card:ci:\(content.project)")
         .accessibilityValue(String(describing: ci.tone))
+    }
+
+    /// Under the CI card (#4842): the flaky tests in the warning colour, then the fixed tests
+    /// still being confirmed, muted. Neither colours the card.
+    @ViewBuilder
+    private var baseTests: some View {
+        let p = content.project
+        if content.flakyLine != nil || content.confirmingLine != nil {
+            VStack(alignment: .leading, spacing: 2) {
+                if let main = content.mainTests {
+                    Text(main).font(theme.small(.semibold))
+                }
+                if let line = content.flakyLine {
+                    FlakyLine(model: model, project: p, line: line, tests: content.flakyTests,
+                              font: theme.small(.semibold))
+                        .accessibilityIdentifier("project-card:flaky:\(p)")
+                }
+                if let line = content.confirmingLine {
+                    Text(line).font(theme.small()).foregroundStyle(theme.muted)
+                        .fixedSize(horizontal: false, vertical: true)
+                        .accessibilityIdentifier("project-card:confirming:\(p)")
+                }
+            }
+            .frame(maxWidth: .infinity, alignment: .leading)
+            .reportFrame("base-tests:\(p)")
+        }
     }
 
     @ViewBuilder
