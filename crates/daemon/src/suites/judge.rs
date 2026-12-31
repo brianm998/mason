@@ -1285,6 +1285,32 @@ pub fn all_failures_missing_helper(output: &str, failures: &[String]) -> bool {
     })
 }
 
+/// The no-result line of a run that [`all_failures_missing_helper`] excuses: the first missing
+/// binary and its folder, as the panic names them. The prebuilt pack is blamed only when the
+/// folder shows the tests ran from one (#4873).
+pub fn missing_helper_reason(output: &str) -> String {
+    let tail = format!(" is missing: {MISSING_HELPER_MARK}");
+    let path = output.lines().find_map(|line| {
+        let before = &line[..line.find(&tail)?];
+        Some(Path::new(&before[before.find('/')?..]))
+    });
+    let Some((name, dir)) = path.and_then(|p| Some((p.file_name()?, p.parent()?))) else {
+        return "a helper binary is missing".to_string();
+    };
+    let (name, dir) = (name.to_string_lossy(), dir.display().to_string());
+    // Where a pack is unpacked (`mason-run.yml`, `node_split`, a nextest archive).
+    let packed = ["mason-prebuilt", ".mason/prebuilt", "nextest-archive"]
+        .iter()
+        .any(|m| dir.contains(m));
+    let pack = if packed {
+        "the prebuilt pack lacks "
+    } else {
+        ""
+    };
+    let is = if packed { "" } else { " is missing" };
+    format!("{pack}the helper binary `{name}`{is} in `{dir}`")
+}
+
 /// Like [`INFRA_MARK`], for a build that met an environmental failure: `run_build` waits.
 pub(super) const ENV_BUILD_MARK: &str = "infrastructure: environment: ";
 

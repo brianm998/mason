@@ -1244,10 +1244,13 @@ fn run_hosted_resuming_unchecked(
     // as its own step here has none when it goes remote: the build comes first in the command.
     // Held until this function returns, so for the whole local run.
     let mut fallback: Option<crate::sched::Lease> = None;
-    // A batch's run that was to go elsewhere and ends up here has had no build (#4153).
-    let unbuilt: Option<String> = crate::batch_home::batch_of(id)
-        .and(place)
-        .filter(|(task, _)| task.is_none() && !cover.base)
+    // A run that was to go elsewhere and ends up here has had no build: a landing batch's
+    // (#4153), or a task's, whose test step left the build to the remote command (#4873). One
+    // already built in this checkout is not built again.
+    let unbuilt: Option<String> = place
+        .filter(|(task, _)| {
+            !cover.base && (task.is_some() || crate::batch_home::batch_of(id).is_some())
+        })
         .and_then(|(_, s)| s.build.clone())
         .filter(|b| b != cmd);
     // A node returns the same `Ran` GitHub does (`run_on_node`, the multi-machine plan).
@@ -1517,10 +1520,22 @@ fn run_hosted_resuming_unchecked(
             run,
             None,
             th,
-            env.clone(),
+            with_memory_limit(env.clone(), place.map(|(_, s)| s)),
             None,
             &held,
         )?;
+        if let (Some((Some(task), suite)), Some(run)) = (place, run) {
+            let _ = d.store.put_step_phase(&mason_store::StepPhase {
+                task: task.0,
+                run: run.0,
+                suite: suite.name.clone(),
+                phase: "build".to_string(),
+                start_ms: from,
+                end_ms: now_ms(),
+                granted: None,
+                wanted: None,
+            });
+        }
         if let Some((round, suite)) = batch_round.zip(watch) {
             crate::batch_suite::hosted_segment(
                 &d.store,
