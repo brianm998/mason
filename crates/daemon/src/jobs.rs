@@ -542,8 +542,8 @@ impl Ctx {
         self.release_lease();
     }
 
-    /// A red suite whose definition changed on the base since this task was
-    /// pinned is not the change's fault, or not yet known to be: run the test
+    /// A red suite that changed on the base since this task was pinned (its table,
+    /// or how the step selects it) is not the change's fault, or not yet known to be: run the test
     /// step once more, in this same run (so it is the same round, and
     /// `max_rounds` still bounds it), under the current definition. Returns
     /// whether the step was rerun, in which case it has concluded.
@@ -554,7 +554,7 @@ impl Ctx {
         let cur = self.d.current_def(self.project_id);
         if cur.hash == self.def.hash
             || cur.step(&self.step.name).is_none()
-            || !crate::defs::suite_changed(&self.def, &cur, &name)
+            || !crate::defs::suite_changed(&self.def, &cur, &self.step.name, &name)
         {
             return false;
         }
