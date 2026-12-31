@@ -43,6 +43,17 @@ fn drops(def: &Definition, step: &str, suite: &str) -> bool {
         .is_some_and(|s| !s.suites.iter().any(|n| n == suite))
 }
 
+/// Whether this task is the one filed to fix this red: it cannot wait for itself.
+fn is_own_fix(c: &Ctx, suite: &str, error: &str) -> bool {
+    crate::incident::open_of(&c.d, &c.project.id)
+        .iter()
+        .any(|i| i.fix == Some(c.task.0) && i.suite == suite)
+        || matches!(
+            existing_filing(c, suite, error),
+            Some(crate::basecheck::Fix::Task(n)) if n == c.task.0
+        )
+}
+
 /// Whether the definition on the task's branch is valid and drops `suite` from the step.
 fn task_drops(c: &Ctx, suite: &str) -> bool {
     let what = ".mason/mason.toml on the task's branch";
@@ -471,6 +482,9 @@ pub(in crate::suites) fn gate(
         }
         if task_drops(c, &suite.name) {
             return excused(first_error);
+        }
+        if is_own_fix(c, &suite.name, first_error) {
+            return Gate::NotBase;
         }
         fix = file_once(c, &suite.name, tree_base, kind, first_error);
         text = format!(

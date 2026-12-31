@@ -17,6 +17,8 @@ The base is consulted only for named tests that still fail after a rerun. On 202
 - A step that holds one lease for all its suites gives it back before the base runs and takes it again when it goes on. The base run of a suite holds what the step held for it.
 - The wait also ends when the project's current definition no longer lists the suite for the step: the task is pinned to that definition and the step runs again.
 - A task whose own valid definition no longer lists the suite does not wait for a red the base has too: the suite is recorded as excused and the step goes on. No fix task is filed. Approval of the `.mason/**` change still decides whether it lands.
+- The task filed to fix a red (the fix of that suite's open incident) never waits for it: it is sent back as before.
+- A red in a suite that the current definition has changed since the task was pinned is first rerun under that definition (decision 0206), and only then compared with the base.
 
 ## Not done
 Named failures that all fail at the base keep their existing excuse (the step passes). The comparison is by first error line only: two different breakages with the same first line are treated as one, and a breakage whose first line varies is never matched (the task is then sent back as before).

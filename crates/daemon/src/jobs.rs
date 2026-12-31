@@ -551,21 +551,28 @@ impl Ctx {
         let Some(name) = red_suite_of(reason) else {
             return false;
         };
+        let Some(cur) = self.rerun_due(&name) else {
+            return false;
+        };
+        let file = self.task_dir().join(DEF_RERUNS_FILE);
+        let seen = std::fs::read_to_string(&file).unwrap_or_default();
+        let _ = std::fs::write(&file, format!("{seen}{}\n", self.run.0));
+        self.run_again_under(&cur)
+    }
+
+    /// The definition a red of suite `name` is to be rerun under, when it changed that suite
+    /// since the pin and this run has not been rerun for that yet.
+    pub(crate) fn rerun_due(&self, name: &str) -> Option<Arc<Definition>> {
         let cur = self.d.current_def(self.project_id);
         if cur.hash == self.def.hash
             || cur.step(&self.step.name).is_none()
-            || !crate::defs::suite_changed(&self.def, &cur, &name)
+            || !crate::defs::suite_changed(&self.def, &cur, name)
         {
-            return false;
+            return None;
         }
-        let file = self.task_dir().join(DEF_RERUNS_FILE);
-        let seen = std::fs::read_to_string(&file).unwrap_or_default();
+        let seen = std::fs::read_to_string(self.task_dir().join(DEF_RERUNS_FILE));
         let mine = self.run.0.to_string();
-        if seen.lines().any(|l| l == mine) {
-            return false;
-        }
-        let _ = std::fs::write(&file, format!("{seen}{mine}\n"));
-        self.run_again_under(&cur)
+        (!seen.unwrap_or_default().lines().any(|l| l == mine)).then_some(cur)
     }
 
     /// The step's definition no longer has what it waits for: pin the task to `cur` and run the

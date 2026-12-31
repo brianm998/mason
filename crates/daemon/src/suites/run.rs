@@ -4955,8 +4955,8 @@ pub(super) fn run_once(c: &Ctx, again: &std::cell::Cell<bool>, pass: u32) {
                                         c,
                                         &who,
                                         &lock,
-                                        &suite,
-                                        &base_needs(&suite),
+                                        &whole_suite,
+                                        &base_needs(&whole_suite),
                                         &tree.base,
                                         RedKind::Build,
                                         &err,
@@ -5546,13 +5546,17 @@ pub(super) fn run_once(c: &Ctx, again: &std::cell::Cell<bool>, pass: u32) {
                 failing,
                 red,
             } => {
-                if let (false, Some((kind, err))) = (sel.candidate, red) {
+                // A suite the current definition has changed is rerun under it first (s211): a
+                // red of the old one is not compared with the base.
+                let compare = !sel.candidate && c.rerun_due(&name).is_none();
+                if let (true, Some((kind, err))) = (compare, red) {
+                    // The base runs the suite whole: a narrowed command says nothing about it.
                     let gate = base_red::gate(
                         c,
                         &who,
                         &lock,
-                        &suite,
-                        &base_needs(&suite),
+                        &whole_suite,
+                        &base_needs(&whole_suite),
                         &tree.base,
                         kind,
                         &err,
