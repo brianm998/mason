@@ -10103,14 +10103,45 @@ impl Store {
         );
         let written = self.write(move |c| {
             c.execute(
-                "INSERT OR REPLACE INTO quarantine(suite, test, owner, expires_at, reason, at, source, note, last_seen_ms) \
-                 VALUES (?1,?2,?3,?4,?5,?6,'flaky',?7,?6)",
+                "INSERT OR REPLACE INTO quarantine(suite, test, owner, expires_at, reason, at, source, note, last_seen_ms, cause) \
+                 VALUES (?1,?2,?3,?4,?5,?6,'flaky',?7,?6, COALESCE((SELECT cause FROM quarantine \
+                 WHERE suite = ?1 AND test = ?2 AND expires_at > ?6), ''))",
                 params![s, t, o, expires_at_ms as i64, r, now_ms as i64, n],
             )
             .map(|_| ())
         });
         self.shared.ledger_epoch.fetch_add(1, Ordering::SeqCst);
         written
+    }
+
+    /// Why the quarantined `test` flaked, as its fix named it (decision 4575); empty when not
+    /// recorded, `None` without an entry. It goes when the quarantine is lifted.
+    pub fn quarantine_cause(&self, suite: &str, test: &str) -> Result<Option<String>, StoreError> {
+        let (s, t) = (suite.to_string(), test.to_string());
+        self.read(move |c| {
+            c.query_row(
+                "SELECT cause FROM quarantine WHERE suite = ?1 AND test = ?2",
+                params![s, t],
+                |r| r.get(0),
+            )
+            .optional()
+        })
+    }
+
+    pub fn set_quarantine_cause(
+        &self,
+        suite: &str,
+        test: &str,
+        cause: &str,
+    ) -> Result<(), StoreError> {
+        let (s, t, x) = (suite.to_string(), test.to_string(), cause.to_string());
+        self.write(move |c| {
+            c.execute(
+                "UPDATE quarantine SET cause = ?3 WHERE suite = ?1 AND test = ?2",
+                params![s, t, x],
+            )
+            .map(|_| ())
+        })
     }
 
     pub fn remove_quarantine(&self, suite: &str, test: &str) -> Result<usize, StoreError> {

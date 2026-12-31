@@ -2279,6 +2279,7 @@ fn apply_priority(
         priority: prio,
     })
     .map_err(store_err)?;
+    crate::autoquarantine::note_person_priority(&d2.store, id);
     if let Some(p) = d2.project(t.project) {
         let row = d2
             .store

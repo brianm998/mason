@@ -1736,6 +1736,8 @@ const STEPS: &[&str] = &[
     // and `task` is 0; `base_output` is what the failing run printed. Additive.
     "ALTER TABLE flaky ADD COLUMN base_commit TEXT;
      ALTER TABLE flaky ADD COLUMN base_output TEXT;",
+    // (#4841) Why a quarantined test flaked, as its fix task's commit named it. Additive.
+    "ALTER TABLE quarantine ADD COLUMN cause TEXT NOT NULL DEFAULT '';",
 ];
 
 pub const SCHEMA_VERSION: u32 = STEPS.len() as u32;

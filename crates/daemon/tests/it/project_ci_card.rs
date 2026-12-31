@@ -35,7 +35,7 @@ fn view_of(w: &W) -> ProjectsView {
     }
 }
 
-fn with_ci() -> W {
+pub(crate) fn with_ci() -> W {
     world_with(
         CFG,
         &|_| {
@@ -51,7 +51,7 @@ fn card(w: &W) -> CiStatus {
 
 /// The base branch as the host reports it: one newest push commit and its runs.
 #[derive(Default)]
-struct Host {
+pub(crate) struct Host {
     runs: Mutex<Vec<CommitRun>>,
     infra: Mutex<bool>,
     /// When not empty: the finished runs of the branch, and each commit's runs.
@@ -59,7 +59,7 @@ struct Host {
     by_sha: Mutex<Vec<(String, Vec<CommitRun>)>>,
 }
 
-fn cr(wf: &str, status: &str, conc: Option<&str>, id: &str, attempt: u32) -> CommitRun {
+pub(crate) fn cr(wf: &str, status: &str, conc: Option<&str>, id: &str, attempt: u32) -> CommitRun {
     CommitRun {
         workflow: wf.into(),
         path: String::new(),
@@ -134,7 +134,7 @@ fn rules() -> Rules {
     }
 }
 
-fn read(w: &W, h: &Host, runs: Vec<CommitRun>, infra: bool) -> CiStatus {
+pub(crate) fn read(w: &W, h: &Host, runs: Vec<CommitRun>, infra: bool) -> CiStatus {
     *h.runs.lock().unwrap() = runs;
     *h.infra.lock().unwrap() = infra;
     let pid = w.d.project_id_by_name("scratch").unwrap();

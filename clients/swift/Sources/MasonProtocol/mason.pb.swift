@@ -6415,11 +6415,70 @@ public nonisolated struct Mason_V1_ProjectLanding: @unchecked Sendable {
     set {_uniqueStorage()._developConfirming = newValue}
   }
 
+  /// The base branch's flaky tests (decision 4575): a warning beside the verdict, which
+  /// `develop_red` leaves out. Absent when there are none.
+  public var developFlaky: Mason_V1_FlakyTests {
+    get {_storage._developFlaky ?? Mason_V1_FlakyTests()}
+    set {_uniqueStorage()._developFlaky = newValue}
+  }
+  /// Returns true if `developFlaky` has been explicitly set.
+  public var hasDevelopFlaky: Bool {_storage._developFlaky != nil}
+  /// Clears the value of `developFlaky`. Subsequent reads from it will return its default value.
+  public mutating func clearDevelopFlaky() {_uniqueStorage()._developFlaky = nil}
+
   public var unknownFields = SwiftProtobuf.UnknownStorage()
 
   public init() {}
 
   fileprivate var _storage = _StorageClass.defaultInstance
+}
+
+/// The tests of a base branch that are quarantined as flaky and not on probation.
+public nonisolated struct Mason_V1_FlakyTests: Sendable {
+  // SwiftProtobuf.Message conformance is added in an extension below. See the
+  // `Message` and `Message+*Additions` files in the SwiftProtobuf library for
+  // methods supported on all messages.
+
+  /// "4 flaky tests being fixed on develop (#7, #9)", with the tests that have no open fix task
+  /// counted apart. It never says that the base is green.
+  public var line: String = String()
+
+  public var tests: [Mason_V1_FlakyTest] = []
+
+  public var unknownFields = SwiftProtobuf.UnknownStorage()
+
+  public init() {}
+}
+
+public nonisolated struct Mason_V1_FlakyTest: Sendable {
+  // SwiftProtobuf.Message conformance is added in an extension below. See the
+  // `Message` and `Message+*Additions` files in the SwiftProtobuf library for
+  // methods supported on all messages.
+
+  public var suite: String = String()
+
+  public var test: String = String()
+
+  /// Distinct tasks or base commits it flaked in during the last 7 days.
+  public var flakes: UInt32 = 0
+
+  public var lastSeenMs: UInt64 = 0
+
+  /// The open fix task; 0: none.
+  public var fixTask: UInt64 = 0
+
+  /// That task's state; empty when there is none.
+  public var fixState: String = String()
+
+  /// `race`, `test`, `outside` or `unknown`.
+  public var cause: String = String()
+
+  /// A person quarantined it.
+  public var byPerson: Bool = false
+
+  public var unknownFields = SwiftProtobuf.UnknownStorage()
+
+  public init() {}
 }
 
 /// A project's testing pause as the landing card shows it (#2814).
@@ -6571,6 +6630,21 @@ public nonisolated struct Mason_V1_ProjectCard: @unchecked Sendable {
   public var hasCi: Bool {_storage._ci != nil}
   /// Clears the value of `ci`. Subsequent reads from it will return its default value.
   public mutating func clearCi() {_uniqueStorage()._ci = nil}
+
+  /// As in `ProjectLanding`.
+  public var developFlaky: Mason_V1_FlakyTests {
+    get {_storage._developFlaky ?? Mason_V1_FlakyTests()}
+    set {_uniqueStorage()._developFlaky = newValue}
+  }
+  /// Returns true if `developFlaky` has been explicitly set.
+  public var hasDevelopFlaky: Bool {_storage._developFlaky != nil}
+  /// Clears the value of `developFlaky`. Subsequent reads from it will return its default value.
+  public mutating func clearDevelopFlaky() {_uniqueStorage()._developFlaky = nil}
+
+  public var developConfirming: String {
+    get {_storage._developConfirming}
+    set {_uniqueStorage()._developConfirming = newValue}
+  }
 
   public var unknownFields = SwiftProtobuf.UnknownStorage()
 
@@ -20754,7 +20828,7 @@ nonisolated extension Mason_V1_LandingView: SwiftProtobuf.Message, SwiftProtobuf
 
 nonisolated extension Mason_V1_ProjectLanding: SwiftProtobuf.Message, SwiftProtobuf._MessageImplementationBase, SwiftProtobuf._ProtoNameProviding {
   public static let protoMessageName: String = _protobuf_package + ".ProjectLanding"
-  public static let _protobuf_nameMap = SwiftProtobuf._NameMap(bytecode: "\0\u{1}project\0\u{1}mode\0\u{1}tracker\0\u{1}batches\0\u{1}items\0\u{1}freezes\0\u{1}debts\0\u{1}planned\0\u{3}queue_idle_ms\0\u{3}max_size\0\u{3}window_s\0\u{1}parallel\0\u{1}holds\0\u{3}drain_hold\0\u{3}testing_pause\0\u{3}offer_testing_pause\0\u{3}offer_reason\0\u{3}develop_red\0\u{3}mode_error\0\u{3}develop_confirming\0")
+  public static let _protobuf_nameMap = SwiftProtobuf._NameMap(bytecode: "\0\u{1}project\0\u{1}mode\0\u{1}tracker\0\u{1}batches\0\u{1}items\0\u{1}freezes\0\u{1}debts\0\u{1}planned\0\u{3}queue_idle_ms\0\u{3}max_size\0\u{3}window_s\0\u{1}parallel\0\u{1}holds\0\u{3}drain_hold\0\u{3}testing_pause\0\u{3}offer_testing_pause\0\u{3}offer_reason\0\u{3}develop_red\0\u{3}mode_error\0\u{3}develop_confirming\0\u{3}develop_flaky\0")
 
   fileprivate class _StorageClass {
     var _project: String = String()
@@ -20777,6 +20851,7 @@ nonisolated extension Mason_V1_ProjectLanding: SwiftProtobuf.Message, SwiftProto
     var _developRed: String = String()
     var _modeError: String = String()
     var _developConfirming: String = String()
+    var _developFlaky: Mason_V1_FlakyTests? = nil
 
       // This property is used as the initial default value for new instances of the type.
       // The type itself is protecting the reference to its storage via CoW semantics.
@@ -20807,6 +20882,7 @@ nonisolated extension Mason_V1_ProjectLanding: SwiftProtobuf.Message, SwiftProto
       _developRed = source._developRed
       _modeError = source._modeError
       _developConfirming = source._developConfirming
+      _developFlaky = source._developFlaky
     }
   }
 
@@ -20845,6 +20921,7 @@ nonisolated extension Mason_V1_ProjectLanding: SwiftProtobuf.Message, SwiftProto
         case 18: try { try decoder.decodeSingularStringField(value: &_storage._developRed) }()
         case 19: try { try decoder.decodeSingularStringField(value: &_storage._modeError) }()
         case 20: try { try decoder.decodeSingularStringField(value: &_storage._developConfirming) }()
+        case 21: try { try decoder.decodeSingularMessageField(value: &_storage._developFlaky) }()
         default: break
         }
       }
@@ -20917,6 +20994,9 @@ nonisolated extension Mason_V1_ProjectLanding: SwiftProtobuf.Message, SwiftProto
       if !_storage._developConfirming.isEmpty {
         try visitor.visitSingularStringField(value: _storage._developConfirming, fieldNumber: 20)
       }
+      try { if let v = _storage._developFlaky {
+        try visitor.visitSingularMessageField(value: v, fieldNumber: 21)
+      } }()
     }
     try unknownFields.traverse(visitor: &visitor)
   }
@@ -20946,10 +21026,111 @@ nonisolated extension Mason_V1_ProjectLanding: SwiftProtobuf.Message, SwiftProto
         if _storage._developRed != rhs_storage._developRed {return false}
         if _storage._modeError != rhs_storage._modeError {return false}
         if _storage._developConfirming != rhs_storage._developConfirming {return false}
+        if _storage._developFlaky != rhs_storage._developFlaky {return false}
         return true
       }
       if !storagesAreEqual {return false}
     }
+    if lhs.unknownFields != rhs.unknownFields {return false}
+    return true
+  }
+}
+
+nonisolated extension Mason_V1_FlakyTests: SwiftProtobuf.Message, SwiftProtobuf._MessageImplementationBase, SwiftProtobuf._ProtoNameProviding {
+  public static let protoMessageName: String = _protobuf_package + ".FlakyTests"
+  public static let _protobuf_nameMap = SwiftProtobuf._NameMap(bytecode: "\0\u{1}line\0\u{1}tests\0")
+
+  public mutating func decodeMessage<D: SwiftProtobuf.Decoder>(decoder: inout D) throws {
+    while let fieldNumber = try decoder.nextFieldNumber() {
+      // The use of inline closures is to circumvent an issue where the compiler
+      // allocates stack space for every case branch when no optimizations are
+      // enabled. https://github.com/apple/swift-protobuf/issues/1034
+      switch fieldNumber {
+      case 1: try { try decoder.decodeSingularStringField(value: &self.line) }()
+      case 2: try { try decoder.decodeRepeatedMessageField(value: &self.tests) }()
+      default: break
+      }
+    }
+  }
+
+  public func traverse<V: SwiftProtobuf.Visitor>(visitor: inout V) throws {
+    if !self.line.isEmpty {
+      try visitor.visitSingularStringField(value: self.line, fieldNumber: 1)
+    }
+    if !self.tests.isEmpty {
+      try visitor.visitRepeatedMessageField(value: self.tests, fieldNumber: 2)
+    }
+    try unknownFields.traverse(visitor: &visitor)
+  }
+
+  public static func ==(lhs: Mason_V1_FlakyTests, rhs: Mason_V1_FlakyTests) -> Bool {
+    if lhs.line != rhs.line {return false}
+    if lhs.tests != rhs.tests {return false}
+    if lhs.unknownFields != rhs.unknownFields {return false}
+    return true
+  }
+}
+
+nonisolated extension Mason_V1_FlakyTest: SwiftProtobuf.Message, SwiftProtobuf._MessageImplementationBase, SwiftProtobuf._ProtoNameProviding {
+  public static let protoMessageName: String = _protobuf_package + ".FlakyTest"
+  public static let _protobuf_nameMap = SwiftProtobuf._NameMap(bytecode: "\0\u{1}suite\0\u{1}test\0\u{1}flakes\0\u{3}last_seen_ms\0\u{3}fix_task\0\u{3}fix_state\0\u{1}cause\0\u{3}by_person\0")
+
+  public mutating func decodeMessage<D: SwiftProtobuf.Decoder>(decoder: inout D) throws {
+    while let fieldNumber = try decoder.nextFieldNumber() {
+      // The use of inline closures is to circumvent an issue where the compiler
+      // allocates stack space for every case branch when no optimizations are
+      // enabled. https://github.com/apple/swift-protobuf/issues/1034
+      switch fieldNumber {
+      case 1: try { try decoder.decodeSingularStringField(value: &self.suite) }()
+      case 2: try { try decoder.decodeSingularStringField(value: &self.test) }()
+      case 3: try { try decoder.decodeSingularUInt32Field(value: &self.flakes) }()
+      case 4: try { try decoder.decodeSingularUInt64Field(value: &self.lastSeenMs) }()
+      case 5: try { try decoder.decodeSingularUInt64Field(value: &self.fixTask) }()
+      case 6: try { try decoder.decodeSingularStringField(value: &self.fixState) }()
+      case 7: try { try decoder.decodeSingularStringField(value: &self.cause) }()
+      case 8: try { try decoder.decodeSingularBoolField(value: &self.byPerson) }()
+      default: break
+      }
+    }
+  }
+
+  public func traverse<V: SwiftProtobuf.Visitor>(visitor: inout V) throws {
+    if !self.suite.isEmpty {
+      try visitor.visitSingularStringField(value: self.suite, fieldNumber: 1)
+    }
+    if !self.test.isEmpty {
+      try visitor.visitSingularStringField(value: self.test, fieldNumber: 2)
+    }
+    if self.flakes != 0 {
+      try visitor.visitSingularUInt32Field(value: self.flakes, fieldNumber: 3)
+    }
+    if self.lastSeenMs != 0 {
+      try visitor.visitSingularUInt64Field(value: self.lastSeenMs, fieldNumber: 4)
+    }
+    if self.fixTask != 0 {
+      try visitor.visitSingularUInt64Field(value: self.fixTask, fieldNumber: 5)
+    }
+    if !self.fixState.isEmpty {
+      try visitor.visitSingularStringField(value: self.fixState, fieldNumber: 6)
+    }
+    if !self.cause.isEmpty {
+      try visitor.visitSingularStringField(value: self.cause, fieldNumber: 7)
+    }
+    if self.byPerson != false {
+      try visitor.visitSingularBoolField(value: self.byPerson, fieldNumber: 8)
+    }
+    try unknownFields.traverse(visitor: &visitor)
+  }
+
+  public static func ==(lhs: Mason_V1_FlakyTest, rhs: Mason_V1_FlakyTest) -> Bool {
+    if lhs.suite != rhs.suite {return false}
+    if lhs.test != rhs.test {return false}
+    if lhs.flakes != rhs.flakes {return false}
+    if lhs.lastSeenMs != rhs.lastSeenMs {return false}
+    if lhs.fixTask != rhs.fixTask {return false}
+    if lhs.fixState != rhs.fixState {return false}
+    if lhs.cause != rhs.cause {return false}
+    if lhs.byPerson != rhs.byPerson {return false}
     if lhs.unknownFields != rhs.unknownFields {return false}
     return true
   }
@@ -21072,7 +21253,7 @@ nonisolated extension Mason_V1_ProjectsView: SwiftProtobuf.Message, SwiftProtobu
 
 nonisolated extension Mason_V1_ProjectCard: SwiftProtobuf.Message, SwiftProtobuf._MessageImplementationBase, SwiftProtobuf._ProtoNameProviding {
   public static let protoMessageName: String = _protobuf_package + ".ProjectCard"
-  public static let _protobuf_nameMap = SwiftProtobuf._NameMap(bytecode: "\0\u{1}project\0\u{3}is_self\0\u{1}paused\0\u{3}pause_modes\0\u{1}active\0\u{1}counts\0\u{1}release\0\u{1}placement\0\u{1}health\0\u{3}offer_testing_pause\0\u{3}offer_reason\0\u{3}testing_pause\0\u{1}ci\0")
+  public static let _protobuf_nameMap = SwiftProtobuf._NameMap(bytecode: "\0\u{1}project\0\u{3}is_self\0\u{1}paused\0\u{3}pause_modes\0\u{1}active\0\u{1}counts\0\u{1}release\0\u{1}placement\0\u{1}health\0\u{3}offer_testing_pause\0\u{3}offer_reason\0\u{3}testing_pause\0\u{1}ci\0\u{3}develop_flaky\0\u{3}develop_confirming\0")
 
   fileprivate class _StorageClass {
     var _project: String = String()
@@ -21088,6 +21269,8 @@ nonisolated extension Mason_V1_ProjectCard: SwiftProtobuf.Message, SwiftProtobuf
     var _offerReason: String = String()
     var _testingPause: Mason_V1_TestingPauseState? = nil
     var _ci: Mason_V1_CiStatus? = nil
+    var _developFlaky: Mason_V1_FlakyTests? = nil
+    var _developConfirming: String = String()
 
       // This property is used as the initial default value for new instances of the type.
       // The type itself is protecting the reference to its storage via CoW semantics.
@@ -21111,6 +21294,8 @@ nonisolated extension Mason_V1_ProjectCard: SwiftProtobuf.Message, SwiftProtobuf
       _offerReason = source._offerReason
       _testingPause = source._testingPause
       _ci = source._ci
+      _developFlaky = source._developFlaky
+      _developConfirming = source._developConfirming
     }
   }
 
@@ -21142,6 +21327,8 @@ nonisolated extension Mason_V1_ProjectCard: SwiftProtobuf.Message, SwiftProtobuf
         case 11: try { try decoder.decodeSingularStringField(value: &_storage._offerReason) }()
         case 12: try { try decoder.decodeSingularMessageField(value: &_storage._testingPause) }()
         case 13: try { try decoder.decodeSingularMessageField(value: &_storage._ci) }()
+        case 14: try { try decoder.decodeSingularMessageField(value: &_storage._developFlaky) }()
+        case 15: try { try decoder.decodeSingularStringField(value: &_storage._developConfirming) }()
         default: break
         }
       }
@@ -21193,6 +21380,12 @@ nonisolated extension Mason_V1_ProjectCard: SwiftProtobuf.Message, SwiftProtobuf
       try { if let v = _storage._ci {
         try visitor.visitSingularMessageField(value: v, fieldNumber: 13)
       } }()
+      try { if let v = _storage._developFlaky {
+        try visitor.visitSingularMessageField(value: v, fieldNumber: 14)
+      } }()
+      if !_storage._developConfirming.isEmpty {
+        try visitor.visitSingularStringField(value: _storage._developConfirming, fieldNumber: 15)
+      }
     }
     try unknownFields.traverse(visitor: &visitor)
   }
@@ -21215,6 +21408,8 @@ nonisolated extension Mason_V1_ProjectCard: SwiftProtobuf.Message, SwiftProtobuf
         if _storage._offerReason != rhs_storage._offerReason {return false}
         if _storage._testingPause != rhs_storage._testingPause {return false}
         if _storage._ci != rhs_storage._ci {return false}
+        if _storage._developFlaky != rhs_storage._developFlaky {return false}
+        if _storage._developConfirming != rhs_storage._developConfirming {return false}
         return true
       }
       if !storagesAreEqual {return false}

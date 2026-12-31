@@ -4,6 +4,7 @@
 //! subscription's project filter, with counts that leave out zeros, an `active` flag that a
 //! pause clears, and a health level that a failed task turns to `error`. No timing is asserted.
 
+use crate::project_ci_card::{cr, read, with_ci, Host};
 use crate::support;
 use crate::support::release_fake::{FakeRelease, Scenario};
 use mason_adapter_api::release_provider::{ReleaseProvider, ReleaseRef};
@@ -61,6 +62,34 @@ fn counts_leave_out_zeros_and_a_quiet_project_is_ok_and_idle() {
         "{:?}",
         c.counts
     );
+}
+
+#[test]
+fn a_project_card_lists_flaky_and_confirming_tests_and_stays_green() {
+    let w = with_ci();
+    let green = vec![cr("CI", "completed", Some("success"), "1", 1)];
+    assert_eq!(read(&w, &Host::default(), green, false).state, "green");
+    let now = mason_daemon::daemon::now_ms();
+    let quarantine = |test: &str, reason: &str| {
+        w.d.store
+            .put_flaky_quarantine("alpha", test, "mason", now + 3_600_000, reason, "", now)
+            .unwrap();
+    };
+    quarantine("shaky", "auto: flaky in 3 tasks since 2026-12-01");
+    quarantine(
+        "fixed",
+        "auto: flaky in 3 tasks since 2026-12-01; task #4 [probation 2/20]",
+    );
+    let c = view_for(&w, "", &[]).cards.remove(0);
+    let flaky = c.develop_flaky.expect("the flaky tests");
+    assert_eq!(flaky.line, "1 flaky test on main has no fix task");
+    assert_eq!(flaky.tests.len(), 1);
+    assert_eq!(flaky.tests[0].test, "shaky");
+    assert_eq!(
+        c.develop_confirming,
+        "1 fixed test being confirmed on main (#4 2/20)"
+    );
+    assert_eq!(c.ci.unwrap().state, "green");
 }
 
 #[test]
