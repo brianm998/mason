@@ -76,7 +76,8 @@ pub fn result_path(dir: &Path, id: &str) -> PathBuf {
 /// the id stands for, so a kept result is only ever reused for those. A test step or landing run
 /// reuses ids for runs that must happen again.
 fn save_result(dir: &Path, id: &str, nid: &str, f: &Finished) {
-    if crate::hostedcheck::check_owner(id).is_none() {
+    // A script run too (task 4900): it is sent once, so its result must outlive the job.
+    if crate::hostedcheck::check_owner(id).is_none() && crate::agentscript::task_of(id).is_none() {
         return;
     }
     let v = json!({
@@ -240,6 +241,7 @@ pub fn keep_alive_pass(d: &Arc<Daemon>, over: &dyn Fn(u64, u64) -> bool) {
     };
     for t in tasks.flatten() {
         let dir = t.path();
+        crate::agentscript::reap_here(d, &dir, over);
         let Ok(files) = std::fs::read_dir(&dir) else {
             continue;
         };
@@ -253,7 +255,9 @@ pub fn keep_alive_pass(d: &Arc<Daemon>, over: &dyn Fn(u64, u64) -> bool) {
             else {
                 continue;
             };
-            let Some((task, run)) = crate::hostedcheck::check_owner(&id) else {
+            let Some((task, run)) =
+                crate::hostedcheck::check_owner(&id).or_else(|| crate::agentscript::owner(d, &id))
+            else {
                 continue;
             };
             if following()
@@ -1465,6 +1469,11 @@ pub fn follow(
     let mut answered_once = false;
     let end = loop {
         if let Some(why) = stop() {
+            // The daemon is stopping and the run is to outlive it: a later start attaches.
+            if why == StopWhy::Detached {
+                _ended.outcome.set("cancelled");
+                return Ok(Outcome::Stopped(why));
+            }
             let _ = block_on(client.request("DELETE", &jid.path(""), None));
             let _ = std::fs::remove_file(&rec_path);
             return Ok(Outcome::Stopped(why));

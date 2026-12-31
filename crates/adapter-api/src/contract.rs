@@ -154,7 +154,7 @@ pub const CHOICE_QUESTION_MAX: usize = 1000;
 pub const CHOICE_DETAIL_MAX: usize = 300;
 pub const SUGGESTION_MAX: usize = 500;
 
-pub const ALL_TOOLS: [&str; 43] = [
+pub const ALL_TOOLS: [&str; 44] = [
     "submit_blame",
     "submit_trust_review",
     "submit_challenge",
@@ -175,6 +175,7 @@ pub const ALL_TOOLS: [&str; 43] = [
     "request_exploration",
     "fetch_ci",
     "run_workflow",
+    "run_script",
     "task_state",
     "batch_state",
     "node_state",
@@ -282,6 +283,7 @@ impl StepKind {
                 "request_exploration",
                 "fetch_ci",
                 "run_workflow",
+                "run_script",
             ],
             StepKind::Review => &[
                 "submit_review",
@@ -1099,6 +1101,20 @@ pub fn tool_spec(tool: &str) -> Option<(String, Value)> {
                 "workflow": {"type": "string", "description": "The workflow's file name, such as release.yml"}
             }),
             &["workflow"],
+        ),
+        "run_script" => s(
+            "Run one script committed on your own branch on a machine the project lists, when \
+             only that machine can give the result (a real GPU, data on one disk). Commit the \
+             script first; it takes no arguments, and what it writes into $MASON_SCRIPT_OUT comes \
+             back to you. End your turn: you are resumed with the exit code, the end of the output \
+             and those files. Use it instead of asking the owner to run a script. It is a \
+             diagnostic: it never counts as a green for the test step or landing.",
+            json!({
+                "script": {"type": "string", "description": "The script's path in the repository, such as scripts/profile.sh"},
+                "machine": {"type": "string", "description": "One of the listed machines: a node's name, or coordinator"},
+                "minutes": {"type": "integer", "description": "Optional. The time limit; the project's longest without it, and never more"}
+            }),
+            &["script", "machine"],
         ),
         "fetch_ci" => s(
             "Ask MASON for files of a CI run in this task's own repository: a named artifact, or \
@@ -3236,6 +3252,15 @@ pub fn validate_with(tool: &str, a: &Value, task_less: bool) -> Result<(), Vec<S
         "run_workflow" => {
             text(a, "workflow", 200, &mut p);
         }
+        "run_script" => {
+            text(a, "script", 300, &mut p);
+            text(a, "machine", 100, &mut p);
+            if a.get("minutes")
+                .is_some_and(|v| !v.is_null() && v.as_u64().is_none_or(|n| n == 0))
+            {
+                p.push("minutes: a whole number from 1".into());
+            }
+        }
         "fetch_ci" => {
             match a.get("run") {
                 Some(Value::Number(n)) if n.as_u64().is_some() => {}
@@ -3456,6 +3481,9 @@ pub type OnRunWorkflow = Arc<dyn Fn(&Value) -> Result<String, String> + Send + S
 /// Why a decision card must not be recorded at all; `None`: it may.
 pub type AskRefusal = Arc<dyn Fn(&Value) -> Option<String> + Send + Sync>;
 
+/// Answers a `run_script` call: what will run, to end the turn on, or why nothing will.
+pub type OnRunScript = Arc<dyn Fn(&Value) -> Result<String, String> + Send + Sync>;
+
 /// The `suspended_check` of a turn that ends to wait for a workflow run (task 4303).
 pub const WORKFLOW_WAIT: &str = "workflow";
 
@@ -3552,6 +3580,7 @@ struct Inner {
     on_edit: Mutex<Option<OnEdit>>,
     on_fetch_ci: Mutex<Option<OnFetchCi>>,
     on_run_workflow: Mutex<Option<OnRunWorkflow>>,
+    on_run_script: Mutex<Option<OnRunScript>>,
     ask_refusal: Mutex<Option<AskRefusal>>,
     on_state: Mutex<Option<OnState>>,
     on_tried: Mutex<Option<OnTried>>,
@@ -3633,6 +3662,7 @@ impl ContractHandle {
             on_edit: Mutex::new(None),
             on_fetch_ci: Mutex::new(None),
             on_run_workflow: Mutex::new(None),
+            on_run_script: Mutex::new(None),
             ask_refusal: Mutex::new(None),
             on_state: Mutex::new(None),
             on_tried: Mutex::new(None),
@@ -3820,6 +3850,15 @@ impl ContractHandle {
         *self
             .0
             .on_run_workflow
+            .lock()
+            .unwrap_or_else(|e| e.into_inner()) = Some(f);
+    }
+
+    /// Answer `run_script` with `f`; without one the call says MASON cannot run scripts here.
+    pub fn set_on_run_script(&self, f: OnRunScript) {
+        *self
+            .0
+            .on_run_script
             .lock()
             .unwrap_or_else(|e| e.into_inner()) = Some(f);
     }
@@ -4294,17 +4333,17 @@ impl ContractHandle {
                     Err(text) => ToolReply { ok: false, text },
                 }
             }
-            "run_workflow" => {
+            "run_workflow" | "run_script" => {
                 // The push and the dispatch take a while; nothing else waits for them.
                 drop(st);
-                let hook = self
-                    .0
-                    .on_run_workflow
-                    .lock()
-                    .unwrap_or_else(|e| e.into_inner())
-                    .clone();
+                let slot = if tool == "run_script" {
+                    &self.0.on_run_script
+                } else {
+                    &self.0.on_run_workflow
+                };
+                let hook = slot.lock().unwrap_or_else(|e| e.into_inner()).clone();
                 match hook.map_or_else(
-                    || Err("MASON cannot start workflow runs in this session".to_string()),
+                    || Err("MASON cannot start such runs in this session".to_string()),
                     |h| h(args),
                 ) {
                     Ok(text) => {
