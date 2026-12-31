@@ -119,6 +119,49 @@ final class ProvidersPhoneFitTests: XCTestCase {
         m.handleProviders(r)
     }
 
+    /// The mixed page with the two local servers MASON can control: `qwen` in `state`, `marmot`
+    /// stopped by the owner.
+    static func controlled(_ m: MonitorModel, _ state: String) {
+        mixed(m)
+        m.isOwner = true
+        var rows = ["qwen", "marmot"].compactMap { m.providerLive.slot($0).row }
+        for i in rows.indices {
+            rows[i].canControl = true
+            rows[i].serverState = rows[i].name == "qwen" ? state : "stopped"
+            rows[i].serverNote = rows[i].name == "marmot" ? "stopped by the owner"
+                : state == "stopping" ? "stops when 1 session has ended" : state == "stopped" ? "stopped by the owner" : ""
+            rows[i].sessionsRunning = state == "stopping" ? 1 : 0
+        }
+        var view = Mason_V1_ProviderLiveView()
+        view.providers = rows
+        var r = Mason_V1_CommandResult()
+        r.id = "prov-live"; r.ok = true; r.json = (try? view.jsonString()) ?? ""
+        m.handleProviders(r)
+    }
+
+    func testServerControlsFitThePhoneAndTheNarrowestCard() {
+        let narrow = ProviderCardsLayout.column + 2 * theme.spacingLarge
+        let sizes = PhoneSnapshot.allSizes.map { (true, $0.width) } + [(false, narrow)]
+        for state in ["running", "stopped", "stopping"] {
+            let m = model()
+            Self.controlled(m, state)
+            for (compact, width) in sizes {
+                let p = probe(m, compact: compact, width: width, height: 3000)
+                for name in ["qwen", "marmot"] {
+                    for id in ["server:\(name)", "server-pause:\(name)", "live:\(name):server-note"] {
+                        // A running server has no note.
+                        if state == "running" && id == "live:qwen:server-note" { continue }
+                        guard let f = p[id], let c = p["card:\(name)"] else { XCTFail("\(id) missing, \(state) \(width)"); continue }
+                        XCTAssertGreaterThan(f.height, 0, "\(id), \(state) \(width)")
+                        XCTAssertGreaterThanOrEqual(f.minX, c.minX - 0.5, "\(id), \(state) \(width)")
+                        XCTAssertLessThanOrEqual(f.maxX, c.maxX + 0.5, "\(id), \(state) \(width)")
+                    }
+                }
+                XCTAssertNil(p["server:claude"], "an account without can_control has no button")
+            }
+        }
+    }
+
     private static let liveIds = ["state", "graph", "gpu", "shared", "cpu", "memory", "context", "speed", "waiting"]
         .map { "live:qwen:\($0)" } + ["live:marmot:state", "live:marmot:not-measured"]
 

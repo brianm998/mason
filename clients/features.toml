@@ -1527,6 +1527,15 @@ compose = "done"
 ios = "done"
 android = "done"
 
+[feature.provider-server-control]
+description = "The LLM Providers card of an account whose model server MASON can control has, next to Pause, Stop server (with sessions running it first asks: stop when they have finished, stop now or cancel), Start server, Starting… or Keep running by the server's state; its state line says \"server stopped\" in the ordinary text colour when the owner stopped it, and shows the daemon's note, in the error colour when a start or stop failed"
+swift = "done"
+compose = "todo"
+ios = "done"
+android = "todo"
+platform_reason = "the Compose monitor's control is a task of its own that follows"
+android_reason = "the Compose task for this control follows"
+
 [feature.provider-settings]
 description = "A gear in the upper right of the LLM Providers page opens a Provider settings dialog (full screen on the phone), one tab per account in priority order: the name (SetProviderLabel), Pause or Resume and the sessions stepper, and Models MASON uses (\"shared by every <adapter> account\"): the nine tier-level cells grouped under deep, light and strong plus diagnose and repeat diagnose, MASON's name with a ? popover of the tier's uses and last-7-days counts, an arrow, and a ? popover of the model's description, context window and tokens beside a dropdown of the adapter's models (SetTierModel), the effort read-only, a project's own override read-only and linking to that project's settings, cells unused for 30 days dimmed"
 swift = "done"
