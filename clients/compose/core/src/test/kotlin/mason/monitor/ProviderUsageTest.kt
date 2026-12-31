@@ -4,6 +4,7 @@ package mason.monitor
 import java.time.ZoneId
 import kotlin.test.Test
 import kotlin.test.assertEquals
+import kotlin.test.assertFalse
 import kotlin.test.assertNull
 import kotlin.test.assertTrue
 import mason.v1.ProviderStatus
@@ -69,6 +70,20 @@ class ProviderUsageTest {
         assertEquals("nothing reported yet", ProviderUsage.ageLine(ProviderStatus(name = "b")))
         assertEquals("a", ProviderUsage.heading(p))
         assertEquals("Main", ProviderUsage.heading(p.copy(label = "Main")))
+    }
+
+    @Test fun aLocalAccountHasOnlyItsWeeksTokens() {
+        val week = UsageTokens(by_model = listOf(TokenLine(has_input = true, input = 7_000_000, has_output = true, output = 1_000_000)))
+        val p = ProviderStatus(name = "q", location = "local", tokens_week = week)
+        assertTrue(ProviderCard.of(p).local)
+        assertEquals("", ProviderUsage.ageLine(p))
+        assertEquals("tokens this week: 8.0M", ProviderUsage.weekLine(p))
+        assertEquals("", ProviderUsage.weekLine(p.copy(tokens_week = null)))
+        // A subscription account is unchanged.
+        val s = p.copy(location = "remote")
+        assertFalse(ProviderCard.of(s).local)
+        assertEquals("nothing reported yet", ProviderUsage.ageLine(s))
+        assertEquals("tokens: 8.0M this week", ProviderUsage.tokensLine(s))
     }
 
     @Test fun policyWords() {
