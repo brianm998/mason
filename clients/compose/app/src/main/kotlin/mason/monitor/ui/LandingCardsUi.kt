@@ -204,7 +204,7 @@ private fun LandingBatches(model: MonitorModel, c: ProjectLanding) {
  * batch page.
  */
 @Composable
-private fun LandingBatchCard(model: MonitorModel, card: LandingCards.BatchCard, tag: String) {
+internal fun LandingBatchCard(model: MonitorModel, card: LandingCards.BatchCard, tag: String) {
     val theme = LocalTheme.current
     val color = batchSeverityColor(card.severity, theme)
     val warned = card.severity == "warn" || card.severity == "stuck"
@@ -313,7 +313,7 @@ private fun Tooltip(text: String, content: @Composable () -> Unit) {
 
 /** One problem of a project (#4284): on its card one line cut with "…" and all of it in the tooltip; else all of it. */
 @Composable
-private fun ProblemText(model: MonitorModel, project: String, p: LandingCards.Problem, oneLine: Boolean = false) {
+internal fun ProblemText(model: MonitorModel, project: String, p: LandingCards.Problem, oneLine: Boolean = false) {
     val theme = LocalTheme.current
     val kind = when (p.kind) {
         LandingCards.ProblemKind.Drain -> "drain"

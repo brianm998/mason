@@ -8,11 +8,14 @@ import androidx.compose.ui.Modifier
 import androidx.compose.ui.test.ExperimentalTestApi
 import androidx.compose.ui.test.assertIsDisplayed
 import androidx.compose.ui.test.assertTextContains
+import androidx.compose.ui.test.doubleClick
+import androidx.compose.ui.test.performMouseInput
 import androidx.compose.ui.test.onNodeWithTag
 import androidx.compose.ui.test.onNodeWithText
 import androidx.compose.ui.test.performClick
 import androidx.compose.ui.test.runComposeUiTest
 import androidx.compose.ui.unit.dp
+import mason.monitor.LandingCards
 import mason.monitor.MonitorModel
 import mason.monitor.Page
 import mason.monitor.TaskCardGrid
@@ -91,6 +94,32 @@ class HomePageTest {
         assertEquals(Page.Landing, model.page)
         onNodeWithText("web").assertIsDisplayed()
         assertNull(model.landingFocus)
+    }
+
+    @Test fun aBatchCardOnHomeOpensItsPageOnDoubleClick() = runComposeUiTest {
+        val model = model()
+        model.landing = LandingView(cards = listOf(ProjectLanding(project = "web",
+            batches = (2L..5L).map { BatchLine(id = it, running = true, card_text = "Running tests", card_progress = 0.4) })))
+        setContent { CompositionLocalProvider(LocalTheme provides theme) { MainPane(model) } }
+        onNodeWithTag("home:landing-batch:4").assertExists()
+        onNodeWithTag("home:landing-batch:5").assertDoesNotExist()
+        onNodeWithTag("home:landing-queued:web", useUnmergedTree = true).assertTextContains("0 queued")
+        val home = model.page
+
+        onNodeWithTag("home:landing-batch:2").performClick()
+        waitForIdle()
+        assertEquals(home, model.page, "a single click does nothing")
+        // Past the double-click time, so the click above is not the first half of one.
+        mainClock.advanceTimeBy(1_000)
+        onNodeWithTag("home:landing-batch:2").performMouseInput { doubleClick() }
+        waitForIdle()
+        assertEquals(LandingCards.batchRoute(2), model.page)
+        assertNull(model.landingFocus, "the Landing page was not opened as well")
+
+        model.go(home)
+        waitForIdle()
+        onNodeWithTag("home:landing-more-batches:web").assertTextContains("+1 more batches").performClick()
+        assertEquals(Page.Landing, model.page)
     }
 
     @Test fun homeStagesRenderTaskCards() = runComposeUiTest {
