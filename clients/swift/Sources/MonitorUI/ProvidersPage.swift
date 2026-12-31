@@ -593,6 +593,29 @@ struct ProviderTaskLink: View {
     }
 }
 
+/// Pause or Resume, with a refusal under it.
+struct ProviderPauseButton: View {
+    @Environment(\.theme) var theme
+    let model: MonitorModel
+    let card: ProviderCard
+    var alignment: HorizontalAlignment = .trailing
+    var help: String?
+
+    var body: some View {
+        let pendingLabel = model.pendingLabel(kind: "provider", name: card.name)
+        VStack(alignment: alignment, spacing: 2) {
+            let button = Button(pendingLabel ?? (card.paused ? "Resume" : "Pause")) {
+                if card.paused { model.resumeProvider(card.name) } else { model.pauseProvider(card.name) }
+            }.fixedSize().disabled(pendingLabel != nil).accessibilityIdentifier("providers:pause:\(card.name)")
+            if let help { button.hint(help) } else { button }
+            if let why = model.namedError(kind: "provider", name: card.name) {
+                Text(why).font(theme.small()).foregroundStyle(theme.attention).wraps()
+                    .accessibilityIdentifier("providers:pause-error:\(card.name)")
+            }
+        }
+    }
+}
+
 /// One account's card: a colour band and symbol from its level, its rank, its usage, its tasks.
 struct ProviderCardView: View {
     @Environment(\.theme) var theme
