@@ -15,6 +15,10 @@ final class PhoneChatsTests: XCTestCase {
         let phone = ChatSheetFit.frame(for: .phone)
         XCTAssertNil(phone.width)
         XCTAssertNil(phone.height)
+        // The sheet grows by what it lacks, up to the screen's room, and never shrinks.
+        XCTAssertEqual(ChatSheetFit.grown(520, by: 60, room: 900), 580)
+        XCTAssertEqual(ChatSheetFit.grown(520, by: 60, room: 550), 550)
+        XCTAssertEqual(ChatSheetFit.grown(520, by: 60, room: 400), 520)
     }
 
     func testLoadHistoryDoesNotOpenTheSheet() {
