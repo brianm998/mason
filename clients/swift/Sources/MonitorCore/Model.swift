@@ -614,21 +614,27 @@ public final class MonitorModel {
     public let clientId = UUID().uuidString
     /// The selected project filter ("" is all projects). Everything the daemon computes for a
     /// project is stamped with it; a change clears what was computed for the old one, and
-    /// `apply` drops any view stamped for another.
+    /// `apply` drops any view stamped for another. A change also asks the daemon for the new
+    /// project's views here, so no screen has to remember to.
     public var project = "" {
         didSet {
             attentionSeen = nil
-            if oldValue != project { clearProjectScoped() }
+            guard oldValue != project else { return }
+            clearProjectScoped()
+            subscribe?()
         }
     }
 
     /// Forget every number computed for the previous selection, so it never shows under the new
-    /// name. The header keeps its project list and banners (the picker needs them); its counts go.
+    /// name. The header keeps its project list and banners (the picker needs them); its counts and
+    /// intake lists go.
     func clearProjectScoped() {
         if var h = header {
             h.counts = []
             h.attention = 0
             h.status = ""
+            h.candidates = []
+            h.pendingIssues = []
             h.project = project
             header = h
         }
@@ -645,6 +651,7 @@ public final class MonitorModel {
         downloads = nil
         downloadsBy = "day"
         downloadsOther = false
+        taskGraph = nil
         awaitedSince = [:]
         noteAwaited()
     }
@@ -1970,7 +1977,7 @@ public final class MonitorModel {
     /// Done: select the project that was added (the picker names it once the header lists it).
     public func finishAddProject(openProofTask: Bool) {
         guard let w = addProject else { return }
-        if let id = w.appliedId { project = id; subscribe?() }
+        if let id = w.appliedId { project = id }
         if openProofTask, let t = w.proofTask { go(.task(t)) }
         addProject = nil
     }
@@ -1990,7 +1997,7 @@ public final class MonitorModel {
             } else { addProject?.planRefused(r.ok ? "The daemon sent a plan this monitor could not read." : r.error) }
         case "onb-apply":
             addProject?.applied(ok: r.ok, json: r.json, error: r.error)
-            if r.ok, let id = addProject?.appliedId { project = id; subscribe?() }
+            if r.ok, let id = addProject?.appliedId { project = id }
         default: break
         }
     }

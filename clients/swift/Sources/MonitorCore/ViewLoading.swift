@@ -6,6 +6,7 @@ import MasonProtocol
 /// Task #4213: a view that a change of project empties, and that the pages wait for.
 public enum AwaitedView: String, CaseIterable, Hashable, Sendable {
     case sidebar, home, landing, landed, timeline, releases, downloads
+    case taskGraph = "task_graph"
 
     /// The name the loading line uses; the sidebar holds the tasks.
     public var title: String {
@@ -17,6 +18,7 @@ public enum AwaitedView: String, CaseIterable, Hashable, Sendable {
         case .timeline: return "Timeline"
         case .releases: return "Releases"
         case .downloads: return "Downloads"
+        case .taskGraph: return "Task graph"
         }
     }
 
@@ -29,6 +31,7 @@ public enum AwaitedView: String, CaseIterable, Hashable, Sendable {
         case .timeline: self = .timeline
         case .releases: self = .releases
         case .downloads: self = .downloads
+        case .taskGraph: self = .taskGraph
         default: return nil
         }
     }
@@ -57,6 +60,7 @@ extension MonitorModel {
         case .timeline: return timeline == nil
         case .releases: return releases == nil
         case .downloads: return downloads == nil
+        case .taskGraph: return taskGraph == nil
         }
     }
 

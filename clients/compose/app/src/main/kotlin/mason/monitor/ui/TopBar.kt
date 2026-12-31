@@ -298,9 +298,9 @@ private fun ProjectFilter(model: MonitorModel) {
             maxLines = 1, softWrap = false,
         )
         DropdownMenu(expanded = open, onDismissRequest = { open = false }) {
-            DropdownMenuItem(text = { Text("All projects") }, onClick = { model.project = ""; model.subscribe?.invoke(); open = false })
+            DropdownMenuItem(text = { Text("All projects") }, onClick = { model.project = ""; open = false })
             model.header?.projects?.forEach { p ->
-                DropdownMenuItem(text = { Text(p) }, onClick = { model.project = p; model.subscribe?.invoke(); open = false })
+                DropdownMenuItem(text = { Text(p) }, onClick = { model.project = p; open = false })
             }
         }
     }

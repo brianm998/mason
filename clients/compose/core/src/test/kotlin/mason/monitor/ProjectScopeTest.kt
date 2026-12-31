@@ -24,12 +24,14 @@ class ProjectScopeTest {
 
     @Test fun changingTheSelectionClearsCountsUntilTheNewViewArrives() {
         val m = MonitorModel()
-        m.apply(View(header_ = HeaderView(project = "", attention = 4, status = "4 need you", projects = listOf("a", "b"), counts = listOf(StateCount(state = "queued", count = 2)))))
+        m.apply(View(header_ = HeaderView(project = "", attention = 4, status = "4 need you", projects = listOf("a", "b"), counts = listOf(StateCount(state = "queued", count = 2)), candidates = listOf(IntakeCandidate()), pending_issues = listOf(PendingIssue()))))
+        assertEquals(2, m.intakeEntries().size)
         m.apply(View(home = HomeView(project = "")))
         m.project = "b"
         assertEquals(0, m.header?.attention)
         assertTrue(m.header?.counts.orEmpty().isEmpty())
         assertEquals(listOf("a", "b"), m.header?.projects, "the picker keeps its list")
+        assertEquals(0, m.intakeEntries().size)
         assertNull(m.home)
         m.apply(header("", 4)) // a rebuild that was in flight for the old filter
         assertEquals(0, m.header?.attention)
@@ -44,6 +46,17 @@ class ProjectScopeTest {
         assertNull(m.landing)
         m.apply(View(landing = LandingView(project = "", queue = listOf(TaskRow(id = 9)))))
         assertNull(m.landing)
+    }
+
+    @Test fun aChangedProjectSubscribesOnceForTheNewOne() {
+        val m = MonitorModel()
+        m.apply(View(sidebar = SidebarView(project = "")))
+        val sent = mutableListOf<Pair<String, SidebarView?>>()
+        m.subscribe = { sent += m.project to m.sidebar }
+        m.project = "b"
+        assertEquals(listOf<Pair<String, SidebarView?>>("b" to null), sent)
+        m.project = "b"
+        assertEquals(1, sent.size, "the same project again sends nothing")
     }
 
     /** A composition that observed these reads and then wrote a view would be run again without end. */
