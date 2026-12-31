@@ -3,6 +3,9 @@
 //! A release job GitHub dropped is built on this Mac (task 4335). The release command,
 //! `security` and `xcodebuild` are small shell scripts: no real keychain, no signing.
 
+// Shell scripts and file modes: the recipes run on a Mac only.
+#![cfg(unix)]
+
 use crate::release_runner::{Rig, PROJECT};
 use crate::support::release_fake::Scenario;
 use mason_adapter_api::release_provider::*;
