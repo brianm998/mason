@@ -26,6 +26,11 @@ which cannot change the pinned definition.
   Which suite is red is read from the reason the test step already gives (``suite `x` is red`` and
   the build form); a red with no suite (a gate, a reviewer) is sent back as before.
   This lives in `jobs.rs`; `suites.rs` (protected) is unchanged.
+- **Changed means as the step uses it** (s4864). The suite also counts as changed when only one of
+  the two definitions lists it in the step's `suites`, or when the `[impact]` globs that name it
+  differ: a base that takes a suite out of the test step usually leaves its table alone. In those two
+  cases the task's recorded red of that suite is dropped before the rerun, so it is not forced back
+  into the plan; a change to the table alone keeps it.
 - **A note, not a block, for `.mason/` changes.** On a project without `[self]`, a develop prompt
   for a task whose diff touches `.mason/` says that the pipeline runs the base's definition and
   that `.mason/` changes need a task of their own. Nothing is refused.

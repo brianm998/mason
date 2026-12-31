@@ -542,8 +542,8 @@ impl Ctx {
         self.release_lease();
     }
 
-    /// A red suite whose definition changed on the base since this task was
-    /// pinned is not the change's fault, or not yet known to be: run the test
+    /// A red suite that changed on the base since this task was pinned (its table,
+    /// or how the step selects it) is not the change's fault, or not yet known to be: run the test
     /// step once more, in this same run (so it is the same round, and
     /// `max_rounds` still bounds it), under the current definition. Returns
     /// whether the step was rerun, in which case it has concluded.
@@ -557,7 +557,7 @@ impl Ctx {
         let file = self.task_dir().join(DEF_RERUNS_FILE);
         let seen = std::fs::read_to_string(&file).unwrap_or_default();
         let _ = std::fs::write(&file, format!("{seen}{}\n", self.run.0));
-        self.run_again_under(&cur)
+        self.run_again_under(&cur, Some(name.as_str()))
     }
 
     /// The definition a red of suite `name` is to be rerun under, when it changed that suite
@@ -566,7 +566,7 @@ impl Ctx {
         let cur = self.d.current_def(self.project_id);
         if cur.hash == self.def.hash
             || cur.step(&self.step.name).is_none()
-            || !crate::defs::suite_changed(&self.def, &cur, name)
+            || !crate::defs::suite_changed(&self.def, &cur, &self.step.name, name)
         {
             return None;
         }
@@ -579,13 +579,24 @@ impl Ctx {
     /// step again, in this same run, with the base folded in afresh.
     pub(crate) fn rerun_under(&self, cur: &Definition) {
         let _ = std::fs::remove_file(prepared_record(self));
-        self.run_again_under(cur);
+        self.run_again_under(cur, None);
     }
 
-    /// Returns `false` when the task could not be repinned.
-    fn run_again_under(&self, cur: &Definition) -> bool {
+    /// Returns `false` when the task could not be repinned. `red` names the suite whose red
+    /// is being rerun, when there is one: if the base changed how the step selects it, the
+    /// red on record is dropped, since the current definition decides alone.
+    fn run_again_under(&self, cur: &Definition, red: Option<&str>) -> bool {
         if !self.d.repin_to(self.task, Some(self.run), cur) {
             return false;
+        }
+        // The red on record would force the suite back into the plan; when the base changed how
+        // the step selects it, the current definition decides alone.
+        if let Some(name) = red {
+            if crate::defs::suite_use_changed(&self.def, cur, &self.step.name, name) {
+                if let Err(e) = self.d.store.clear_task_step_red(self.task.0, name) {
+                    tracing::warn!(task = self.task.0, suite = %name, "the red could not be dropped: {e}");
+                }
+            }
         }
         self.release_lease();
         match ctx(&self.d, self.task, self.run) {
