@@ -5148,6 +5148,26 @@ impl Store {
         })
     }
 
+    /// The bases of the recorded baselines in which `test` failed, in any suite.
+    pub fn baseline_red_bases(&self, test: &str) -> Result<Vec<String>, StoreError> {
+        let t = test.to_string();
+        self.read(move |c| {
+            let mut st =
+                c.prepare("SELECT base, failing FROM baselines WHERE instr(failing, ?1) > 0")?;
+            let rows = st.query_map(params![t], |r| {
+                Ok((r.get::<_, String>(0)?, r.get::<_, String>(1)?))
+            })?;
+            let mut out: Vec<String> = vec![];
+            for row in rows {
+                let (base, failing) = row?;
+                if failing.lines().any(|n| n == t) {
+                    out.push(base);
+                }
+            }
+            Ok(out)
+        })
+    }
+
     /// Every baseline recorded for `suite`, newest first: `(base, at_ms, profile, complete)`.
     /// A row that is not `complete` was written by an ordinary whole-suite run and only has
     /// `failing`, `names` and `executed`; its other fields are defaults and mean nothing.

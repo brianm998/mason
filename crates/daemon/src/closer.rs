@@ -13,7 +13,8 @@
 //! A fix task MASON filed for a red (its body says so, whatever its trust) always gets the short
 //! window. It is closed with no card when MASON can prove the close itself (decision 4072): the
 //! agent's `fixed_by` commit is on the base tip and was not in any commit the red was seen at, or
-//! the task it duplicates has landed.
+//! the task it duplicates has landed. Green test records after the red prove it too (decision
+//! 4569).
 
 use crate::daemon::{now_ms, Daemon};
 use crate::jobs::Ctx;
@@ -31,14 +32,26 @@ pub const CLOSE_NOW: &str = "Close now";
 /// The label of the option that sends it back to exploring.
 pub const REOPEN: &str = "Reopen and explore";
 
-/// Did MASON file this task for a red? Read from the body's red-fix mark or CI-watch key: MASON's
-/// red filers file with the owner's trust, so the trust value does not say.
+/// The line the scheduled-CI and coverage filers write in the body of a task for a red.
+pub(crate) const FILED_FOR_RED: &str = "MASON filed this task for a red.";
+
+/// What those filers wrote before [`FILED_FOR_RED`], for the tasks already open. Whole lines
+/// only: a ticket that merely quotes them is not one of these tasks.
+fn filed_before_the_line(line: &str) -> bool {
+    (line.starts_with("Filed by the scheduled CI run `") && line.ends_with("`."))
+        || line == "Filed from the exit-script coverage job (task 3745)."
+}
+
+/// Did MASON file this task for a red? Read from the body: MASON's red filers file with the
+/// owner's trust, so the trust value does not say.
 fn filed_for_a_red(body: &str) -> bool {
     redfix::signature_of(body).is_some()
         || body.contains(crate::ci_watch::FOUND_BY)
-        || body
-            .lines()
-            .any(|l| l.trim().starts_with(crate::ci_watch::CI_RED))
+        || body.lines().map(str::trim).any(|l| {
+            l == FILED_FOR_RED
+                || l.starts_with(crate::ci_watch::CI_RED)
+                || filed_before_the_line(l)
+        })
 }
 
 fn short_window(trust: TrustSource, body: &str) -> bool {
@@ -55,7 +68,8 @@ pub fn window(d: &Daemon, trust: TrustSource, body: &str) -> Duration {
 }
 
 /// Every commit the body says the red was seen at: the mark or CI-watch key, the watch's
-/// `Commit:` line, and the later batches that met it.
+/// `Commit:` line, the coverage job's opening line and later sightings, and the later batches
+/// that met it.
 fn seen_at(body: &str) -> Vec<&str> {
     body.lines()
         .map(str::trim)
@@ -68,6 +82,10 @@ fn seen_at(body: &str) -> Vec<&str> {
                 (!check.starts_with("release:")).then_some(sha)
             } else if let Some(sha) = l.strip_prefix("Commit: ") {
                 Some(sha)
+            } else if let Some(rest) = l.strip_prefix("These exit scripts of ") {
+                rest.split_once(" fail on `")?.1.split('`').next()
+            } else if let Some(rest) = l.strip_prefix("Also failing in the coverage run at ") {
+                rest.split(':').next()
             } else {
                 let met = l.strip_prefix("Also met by batch #")?;
                 met.split_once(" at ")?.1.split(':').next()
@@ -98,23 +116,94 @@ fn fixes_the_red(c: &Ctx, body: &str, fixed_by: &str) -> bool {
             .all(|s| commit(s).is_some_and(|s| !git::is_ancestor(repo, &fix, &s)))
 }
 
-/// Why this close of a red-fix task needs no card, when MASON can check that for itself.
-fn proven(c: &Ctx, body: &str, close: &ExploreClose, fixed_by: Option<&str>) -> Option<String> {
+/// Every test the body names: its "- `name`" lines and its "Failing:" lines, outside quoted
+/// logs and job lists. `None` when some of the red has no test name, so that green tests cannot
+/// speak for all of it: a job whose log names none, or a CI-watch red with no "Failing:" line.
+fn tests_named(body: &str) -> Option<Vec<&str>> {
+    let (mut names, mut fenced, mut jobs, mut failing) = (vec![], false, false, false);
+    for l in body.lines().map(str::trim_end) {
+        if l.starts_with("```") {
+            fenced = !fenced;
+            continue;
+        }
+        if fenced {
+            continue;
+        }
+        if l.starts_with("Log tail of ") || l.contains("its log names no test") {
+            return None;
+        }
+        let item = l.strip_prefix("- `").and_then(|n| n.strip_suffix('`'));
+        jobs = l == "Jobs:" || (jobs && item.is_some());
+        if let Some(list) = l.strip_prefix("Failing: ") {
+            failing = true;
+            names.extend(
+                list.trim_end_matches('.')
+                    .split(", ")
+                    .map(|n| n.trim_matches('`')),
+            );
+        } else if let Some(name) = item.filter(|_| !jobs) {
+            names.push(name);
+        }
+    }
+    if body.contains(crate::ci_watch::FOUND_BY) && !failing {
+        return None;
+    }
+    (!names.is_empty()).then_some(names)
+}
+
+/// The commit that shows every test the body names green after the red, with no red since.
+fn green_since(c: &Ctx, body: &str) -> Option<String> {
+    // A green run says nothing about a flake.
+    let w = c.d.world().ok()?;
+    if w.tasks.get(&c.task)?.title.contains(" flaky ") {
+        return None;
+    }
+    let commit = |rev: &str| git::rev_parse(&c.project.path, rev).ok();
+    let seen = seen_at(body)
+        .into_iter()
+        .map(|s| commit(s).map(|s| s.trim().to_string()))
+        .collect::<Option<Vec<_>>>()?;
+    if seen.is_empty() {
+        return None;
+    }
+    let mut shown = None;
+    for test in tests_named(body)? {
+        shown = Some(crate::fix_moot::green_since(
+            &c.d,
+            c.project_id,
+            &seen,
+            test,
+        )?);
+    }
+    shown
+}
+
+/// Why this close of a red-fix task needs no card, when MASON can check that for itself, and
+/// the commit that proves the red fixed, if it is a commit that does.
+fn proven(
+    c: &Ctx,
+    body: &str,
+    close: &ExploreClose,
+    fixed_by: Option<&str>,
+) -> Option<(String, Option<String>)> {
     if !filed_for_a_red(body) {
         return None;
     }
     if let Some(sha) = fixed_by.filter(|s| is_hash(s)) {
         if fixes_the_red(c, body, sha) {
-            return Some(format!(
-                "the fix {sha} is on the base and is newer than the red"
-            ));
+            let why = format!("the fix {sha} is on the base and is newer than the red");
+            return Some((why, Some(sha.to_string())));
         }
+    }
+    if let Some(sha) = green_since(c, body) {
+        let why = format!("every test it names is green after the red (at {sha}), with none since");
+        return Some((why, Some(sha)));
     }
     let other = close.duplicate_of.filter(|_| close.kind == "duplicate")?;
     let w = c.d.world().ok()?;
     let t = w.tasks.get(&TaskId(other))?;
     (other != close.task && t.project == c.project_id && t.landed == Some(LandedOutcome::Merged))
-        .then(|| format!("#{other} has landed"))
+        .then(|| (format!("#{other} has landed"), None))
 }
 
 /// What is written on the closed task: why it was closed without a change.
@@ -184,7 +273,7 @@ pub fn ask(c: &Ctx, a: &Value) {
         deadline_ms: now + window.as_millis() as u64,
         at_ms: now,
     };
-    if let Some(why) = proven(c, &body, &close, a["fixed_by"].as_str()) {
+    if let Some((why, sha)) = proven(c, &body, &close, a["fixed_by"].as_str()) {
         let reason = format!("{}; closed without a card: {why}", reason(&close));
         let closed = d.emit(EventKind::ClosedNoChange {
             task: c.task,
@@ -193,10 +282,8 @@ pub fn ask(c: &Ctx, a: &Value) {
         // Not closed: ask, as for any other close.
         if closed.is_ok() {
             // Its incident closes with it when a commit proves the fix (task 4320).
-            if let Some(sha) = a["fixed_by"].as_str().filter(|s| is_hash(s)) {
-                if fixes_the_red(c, &body, sha) {
-                    crate::incident::closed_by(d, c.project_id, c.task.0, sha);
-                }
+            if let Some(sha) = sha {
+                crate::incident::closed_by(d, c.project_id, c.task.0, &sha);
             }
             let _ = d.store.record_intervention(
                 "fix_moot",
@@ -312,6 +399,18 @@ mod tests {
         ] {
             assert!(short_window(TrustSource::Owner, body), "{body}");
         }
+        // The scheduled-CI and coverage filers, with their shared line and as they wrote
+        // before it.
+        for body in [
+            format!("`CI/x` red.\n\n{FILED_FOR_RED}\n"),
+            "Jobs:\n\nFiled by the scheduled CI run `nightly`.".to_string(),
+            "Jobs:\n\nFiled by the scheduled CI run `full`.\n<!-- m -->".to_string(),
+            "x\n\nFiled from the exit-script coverage job (task 3745).".to_string(),
+        ] {
+            assert!(short_window(TrustSource::Owner, &body), "{body}");
+        }
+        let quoting = "Bodies say \"Filed by the scheduled CI run `x`.\" and more.";
+        assert!(!short_window(TrustSource::Owner, quoting));
         assert!(!short_window(TrustSource::Owner, "Please add a button"));
         assert!(short_window(TrustSource::OwnerAgent, "Please add a button"));
     }
@@ -322,6 +421,27 @@ mod tests {
                     Also met by batch #7 at 9999999999: red\nCommit: c\n\
                     mason-red-fix: release:mason@1234567\n";
         assert_eq!(seen_at(body), ["0123456789", "abcdef0123", "9999999999"]);
+    }
+
+    #[test]
+    fn the_coverage_jobs_commits_are_read() {
+        let body = "These exit scripts of mason fail on `0123456789`, in the coverage run.\n\
+                    Also failing in the coverage run at abcdef0123: s1.\n";
+        assert_eq!(seen_at(body), ["0123456789", "abcdef0123"]);
+    }
+
+    #[test]
+    fn a_green_proof_needs_every_test_of_the_red_named() {
+        let listed = "Jobs:\n- `CI/x`\n\n- `a`\n```\n- `log`\n```\n\nFailing: b, `c`.";
+        assert_eq!(tests_named(listed), Some(vec!["a", "b", "c"]));
+        for body in [
+            "Jobs:\n- `CI/x`\n\nRun: u",
+            "- `a`\n### Job group `g`: its log names no test",
+            "- `a`\nLog tail of the rerun:",
+            "- `a`\n\nFound by the base-branch CI watch.",
+        ] {
+            assert_eq!(tests_named(body), None, "{body}");
+        }
     }
 
     #[test]

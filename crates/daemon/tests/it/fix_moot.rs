@@ -424,3 +424,83 @@ fn a_duplicate_of_a_landed_task_closes_without_a_card() {
     wait_state(&d, t, State::Landed, 60);
     assert_eq!(task_of(&d, t).landed, Some(LandedOutcome::ClosedNoChange));
 }
+
+/// Close a task with `body` (made from the red's commit), naming the landed fix.
+fn closes_without_a_card(body: impl FnOnce(&str) -> String) {
+    let mut commits = (String::new(), String::new());
+    let (_s, d) = closing_world(|s| {
+        commits = (land(s, "red"), land(s, "fix"));
+        already_done(&commits.1)
+    });
+    let t = file_owned(&d, &body(&commits.0));
+    wait_state(&d, t, State::Landed, 120);
+    assert_eq!(task_of(&d, t).landed, Some(LandedOutcome::ClosedNoChange));
+    assert_eq!(d.store.explore_close(t.0).unwrap(), None);
+}
+
+/// The body the scheduled CI run filed before the shared line.
+fn scheduled_body(red: &str) -> String {
+    format!(
+        "These 1 tests and exit scripts failed.\n\n- `{T}`\n\nJobs:\n- `CI/unit`\n\n\
+         Run: u\nCommit: {red}\nBranch: `main`\n\nFiled by the scheduled CI run `nightly`."
+    )
+}
+
+fn coverage_body(red: &str) -> String {
+    format!(
+        "These exit scripts of scratch fail on `{red}`, in the coverage run.\n\n- `s1`\n\n\
+         Filed from the exit-script coverage job (task 3745)."
+    )
+}
+
+#[test]
+fn a_close_of_a_scheduled_ci_task_naming_the_fix_closes_without_a_card() {
+    closes_without_a_card(scheduled_body);
+}
+
+#[test]
+fn a_close_of_a_coverage_job_task_naming_the_fix_closes_without_a_card() {
+    closes_without_a_card(coverage_body);
+}
+
+/// The fix is in the commit the red was seen at, so `fixed_by` proves nothing; `runs` then
+/// records test runs on the two later commits, and the close is filed for `scheduled_body`.
+fn close_after_runs(
+    runs: impl FnOnce(&Arc<mason_daemon::Daemon>, &str, &str),
+) -> (Scratch, Arc<mason_daemon::Daemon>, TaskId) {
+    let mut commits = (String::new(), String::new(), String::new());
+    let (s, d) = closing_world(|s| {
+        let fix = land(s, "fix");
+        commits = (land(s, "red"), land(s, "green"), land(s, "later"));
+        already_done(&fix)
+    });
+    let (red, green, later) = commits;
+    runs(&d, &green, &later);
+    let t = file_owned(&d, &scheduled_body(&red));
+    (s, d, t)
+}
+
+#[test]
+fn a_close_whose_tests_are_green_at_a_later_commit_closes_without_a_card() {
+    let (_s, d, t) = close_after_runs(|d, green, _| green_at(d, green));
+    wait_state(&d, t, State::Landed, 120);
+    assert_eq!(task_of(&d, t).landed, Some(LandedOutcome::ClosedNoChange));
+}
+
+#[test]
+fn a_close_whose_test_was_red_after_the_green_still_asks() {
+    let (_s, d, t) = close_after_runs(|d, green, later| {
+        green_at(d, green);
+        let p = BaseProfile {
+            names: vec![T.to_string()],
+            failing: vec![T.to_string()],
+            executed: 1,
+            red: true,
+            ..Default::default()
+        };
+        d.store
+            .put_baseline_profile(later, "unit", &p, 2_000)
+            .unwrap();
+    });
+    assert_eq!(asked(&d, t), 2);
+}
