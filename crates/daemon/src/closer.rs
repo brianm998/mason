@@ -48,9 +48,7 @@ fn filed_for_a_red(body: &str) -> bool {
     redfix::signature_of(body).is_some()
         || body.contains(crate::ci_watch::FOUND_BY)
         || body.lines().map(str::trim).any(|l| {
-            l == FILED_FOR_RED
-                || l.starts_with(crate::ci_watch::CI_RED)
-                || filed_before_the_line(l)
+            l == FILED_FOR_RED || l.starts_with(crate::ci_watch::CI_RED) || filed_before_the_line(l)
         })
 }
 
