@@ -3018,6 +3018,11 @@ message ProviderLive {
   // Other accounts served by the same process: its CPU and GPU figures are not split.
   repeated string shared_with = 43;
   repeated ProviderLivePoint points = 44; // oldest first
+  // Task 4779: the owner can stop and start this server (the account names a `service`).
+  bool can_control = 45;
+  string server_state = 46; // "running" | "starting" | "stopping" | "stopped" | "failed"; "" without `service`
+  string server_note = 47;  // one sentence: "stops when 1 session has ended", "did not start: ..."
+  uint32 sessions_running = 48;
 }
 
 // One task on an account (task 2179).

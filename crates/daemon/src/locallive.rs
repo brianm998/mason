@@ -424,6 +424,7 @@ pub fn ensure(d: &Arc<Daemon>) {
         let Some(d) = weak.upgrade() else {
             return false;
         };
+        crate::localservice::background(&d);
         if due(&d) {
             sample(&d);
         }
@@ -450,7 +451,7 @@ fn due(d: &Daemon) -> bool {
 }
 
 /// The host of an `http://` endpoint, without brackets.
-fn host_of(endpoint: &str) -> String {
+pub(crate) fn host_of(endpoint: &str) -> String {
     let hp = localmodel::host_port(endpoint).unwrap_or_default();
     let host = hp.rsplit_once(':').map_or(hp.as_str(), |h| h.0);
     host.trim_start_matches('[')
@@ -458,7 +459,7 @@ fn host_of(endpoint: &str) -> String {
         .to_string()
 }
 
-fn is_loopback(host: &str) -> bool {
+pub(crate) fn is_loopback(host: &str) -> bool {
     host == "localhost"
         || host
             .parse::<std::net::IpAddr>()
@@ -512,6 +513,7 @@ fn listener(d: &Daemon, endpoint: &str) -> Option<u32> {
 
 /// One pass over every local account.
 pub fn sample(d: &Daemon) {
+    let asked_ms = now_ms();
     let mut reads = vec![];
     for a in d.accounts.iter().filter(|a| is_local(a)) {
         let place = localmodel::place(d, a);
@@ -614,6 +616,10 @@ pub fn sample(d: &Daemon) {
         .collect();
     let mut shared = shared_with(&keys);
 
+    for r in &reads {
+        crate::localservice::sampled(d, &r.name, r.down.is_none(), asked_ms);
+    }
+
     let at_ms = now_ms();
     let cores = cores();
     let mut s = d.local_live.lock();
@@ -682,10 +688,10 @@ fn percent_of(cores_used: f64, cores: u32) -> f64 {
 pub fn view(d: &Daemon, now: u64) -> ProviderLiveView {
     let sessions = d.broker.llm_sessions();
     let cores = cores();
-    let mut s = d.local_live.lock();
-    s.asked = Some(Instant::now());
-    let s = &*s;
-    let providers = d
+    let mut guard = d.local_live.lock();
+    guard.asked = Some(Instant::now());
+    let s = &*guard;
+    let mut providers: Vec<ProviderLive> = d
         .accounts
         .iter()
         .filter(|a| is_local(a))
@@ -706,6 +712,17 @@ pub fn view(d: &Daemon, now: u64) -> ProviderLiveView {
             Some(row(a, kept, context, cores, now))
         })
         .collect();
+    drop(guard);
+    for p in &mut providers {
+        if let Some(a) = d.accounts.iter().find(|a| a.name == p.name) {
+            (
+                p.can_control,
+                p.server_state,
+                p.server_note,
+                p.sessions_running,
+            ) = crate::localservice::live_fields(d, a, p.up);
+        }
+    }
     ProviderLiveView { providers }
 }
 
@@ -759,6 +776,11 @@ fn row(a: &Account, kept: &Kept, context: Option<u64>, cores: u32, now: u64) -> 
         context_limit: context.and(a.context).unwrap_or(0),
         shared_with: s.shared_with.clone(),
         points: kept.points.iter().cloned().collect(),
+        // Filled in by `view`, without the sampler's lock.
+        can_control: false,
+        server_state: String::new(),
+        server_note: String::new(),
+        sessions_running: 0,
     }
 }
 
