@@ -206,6 +206,23 @@ final class ProvidersSnapshotTests: XCTestCase {
         XCTAssertNotEqual(a, b)
     }
 
+    // Task 4780: a running, a stopped and a stopping server each draw their own card; a user who
+    // may not act gets no button.
+    func testServerControlStatesRenderAndDiffer() {
+        func page(_ state: String, owner: Bool = true) -> [UInt8]? {
+            let model = MonitorModel()
+            ProvidersPhoneFitTests.controlled(model, state)
+            model.isOwner = owner
+            let cards = ProviderCards.ordered(model.usage?.providers ?? [])
+            return render(ProviderCardsLayout(model: model, cards: cards).frame(width: 1100, alignment: .topLeading)
+                .fixedSize(horizontal: false, vertical: true))
+        }
+        let pages = ["running", "stopped", "stopping"].map { page($0) }
+        XCTAssertFalse(pages.contains(nil))
+        XCTAssertEqual(Set(pages).count, 3)
+        XCTAssertNotEqual(page("running"), page("running", owner: false))
+    }
+
     // Task 4744: a page with one subscription account and two local ones, drawn offscreen.
     func testLocalCardsDrawLiveFiguresAndGraph() {
         let model = MonitorModel()

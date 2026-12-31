@@ -2003,7 +2003,7 @@ public final class MonitorModel {
         raw("GET", "/llm/routing", id: "prov-routing-get")
         if providerSettingsOpen { refreshProviderModels() }
     }
-    private func askProviderLive() {
+    func askProviderLive() {
         raw("GET", "/providers/live", id: "prov-live")
     }
     /// Ask for the live view every `providerLiveInterval` while the window is visible, until the
@@ -2028,6 +2028,20 @@ public final class MonitorModel {
     public func resumeProvider(_ name: String) {
         guard canAct else { return }
         raw("POST", "/providers/\(name)/resume", json: "{}", id: "prov-resume")
+    }
+    /// Stop the account's model server (task 4780): when its sessions have ended, or `now`.
+    public func stopProviderServer(_ name: String, now: Bool = false) {
+        guard canAct else { return }
+        raw("POST", "/providers/\(name)/server/stop", json: "{\"now\":\(now)}")
+    }
+    public func startProviderServer(_ name: String) {
+        guard canAct else { return }
+        raw("POST", "/providers/\(name)/server/start", json: "{}")
+    }
+    /// Cancel a stop that still waits for its sessions: the daemon's start call does that.
+    public func keepProviderServer(_ name: String) {
+        guard canAct else { return }
+        raw("POST", "/providers/\(name)/server/start", json: PendingCommand.keepRunningBody)
     }
     /// Save the new order, the names top to bottom.
     public func orderProviders(_ names: [String]) {
@@ -2076,7 +2090,10 @@ public final class MonitorModel {
             // A daemon from before the call refuses it: the cards then have no live lines.
             var opts = JSONDecodingOptions()
             opts.ignoreUnknownFields = true
-            if r.ok, let v = try? Mason_V1_ProviderLiveView(jsonString: r.json, options: opts) { providerLive.apply(v) }
+            if r.ok, let v = try? Mason_V1_ProviderLiveView(jsonString: r.json, options: opts) {
+                providerLive.apply(v)
+                settleAfterView(usage: true, live: true)
+            }
         case "prov-list":
             if r.ok, let o = (try? JSONSerialization.jsonObject(with: Data(r.json.utf8))) as? [String: Any] {
                 providerPolicy = o["policy"] as? String ?? providerPolicy

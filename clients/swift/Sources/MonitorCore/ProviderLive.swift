@@ -42,6 +42,10 @@ public struct ProviderGpuGraph: Equatable, Sendable {
 public struct ProviderLiveLines: Equatable, Sendable {
     public var state: String
     public var failed: Bool
+    /// The daemon's sentence on the server's start or stop (task 4779), or nil.
+    public var serverNote: String?
+    /// The last start or stop failed: the note is drawn as an error.
+    public var serverFailed: Bool
     public var graph: ProviderGpuGraph?
     /// The daemon's reason, in the graph's place, when the server's process is not measured.
     public var notMeasured: String?
@@ -55,8 +59,13 @@ public struct ProviderLiveLines: Equatable, Sendable {
 
     /// `labels` are the accounts' headings by name, for "shared with".
     public init(_ p: Mason_V1_ProviderLive, labels: [String: String] = [:]) {
-        failed = !p.up
-        if !p.up {
+        serverFailed = p.canControl && p.serverState == "failed"
+        serverNote = p.canControl && !p.serverNote.isEmpty ? p.serverNote : nil
+        let ownerStopped = ProviderServerControl.ownerStopped(p)
+        failed = serverFailed || (!p.up && !ownerStopped)
+        if ownerStopped {
+            state = "server stopped"
+        } else if !p.up {
             state = "model server not answering: \(p.downReason)"
         } else if p.hasModelLoaded_p && !p.modelLoaded {
             state = "running, model not loaded"
@@ -119,6 +128,59 @@ public struct ProviderLiveLines: Equatable, Sendable {
         if n < 1000 { return String(n) }
         if n < 999_500 { return String(format: "%.0fk", Double(n) / 1e3) }
         return String(format: "%.1fM", Double(n) / 1e6)
+    }
+}
+
+/// The server button on the card of an account whose server the owner can stop and start (task
+/// 4780), as plain values made from the live row.
+public struct ProviderServerControl: Equatable, Sendable {
+    public enum Action: Equatable, Sendable {
+        case stop, start
+        /// Cancels a stop that waits for its sessions.
+        case keepRunning
+    }
+
+    /// What "Stop server" asks first while sessions are running.
+    public struct Ask: Equatable, Sendable {
+        public var question: String
+        public var whenFinished: String
+        public static let now = "Stop now"
+        public static let cancel = "Cancel"
+    }
+
+    public static let stopHelp = "Frees the model's memory. It starts again at the next login."
+    public static let pauseHelp = "No new work; the model stays in memory."
+
+    public var title: String
+    /// nil: the button is disabled (the server is starting).
+    public var action: Action?
+    public var ask: Ask?
+
+    public var help: String? { action == .stop ? Self.stopHelp : nil }
+
+    /// nil when the card has no such button: no row yet, an account MASON cannot control, or a
+    /// user who may not act.
+    public init?(_ row: Mason_V1_ProviderLive?, canAct: Bool) {
+        guard canAct, let row, row.canControl else { return nil }
+        switch row.serverState {
+        case "running":
+            title = "Stop server"; action = .stop
+            let n = row.sessionsRunning
+            if n > 0 {
+                ask = Ask(question: n == 1 ? "1 task is using this model." : "\(n) tasks are using this model.",
+                          whenFinished: n == 1 ? "Stop when it has finished" : "Stop when they have finished")
+            }
+        case "stopped", "failed": title = "Start server"; action = .start
+        case "starting": title = "Starting…"
+        case "stopping": title = "Keep running"; action = .keepRunning
+        default: return nil
+        }
+    }
+
+    /// Stopped because the owner asked, not because it fell over: the daemon's note says which.
+    public static func ownerStopped(_ row: Mason_V1_ProviderLive?) -> Bool {
+        guard let row, row.canControl, row.serverState == "stopped" else { return false }
+        return row.serverNote.hasPrefix("stopped by the owner")
     }
 }
 

@@ -466,6 +466,52 @@ final class ProvidersTests: XCTestCase {
                        [.init(x: 0, y: 38), .init(x: 100, y: 0), .init(x: 200, y: 0)])
     }
 
+    func testServerButtonByStateSessionsAndPermission() {
+        func row(_ state: String, sessions: UInt32 = 0, note: String = "") -> Mason_V1_ProviderLive {
+            running { $0.canControl = true; $0.serverState = state; $0.sessionsRunning = sessions; $0.serverNote = note }
+        }
+        func control(_ r: Mason_V1_ProviderLive) -> ProviderServerControl? { ProviderServerControl(r, canAct: true) }
+
+        let idle = control(row("running"))
+        XCTAssertEqual(idle?.title, "Stop server")
+        XCTAssertEqual(idle?.action, .stop)
+        XCTAssertNil(idle?.ask, "no session: it stops at once")
+        XCTAssertEqual(idle?.help, "Frees the model's memory. It starts again at the next login.")
+        XCTAssertEqual(control(row("running", sessions: 1))?.ask,
+                       .init(question: "1 task is using this model.", whenFinished: "Stop when it has finished"))
+        XCTAssertEqual(control(row("running", sessions: 2))?.ask,
+                       .init(question: "2 tasks are using this model.", whenFinished: "Stop when they have finished"))
+        for state in ["stopped", "failed"] {
+            XCTAssertEqual(control(row(state, sessions: 1))?.title, "Start server")
+            XCTAssertEqual(control(row(state))?.action, .start)
+            XCTAssertNil(control(row(state))?.help)
+        }
+        XCTAssertEqual(control(row("starting"))?.title, "Starting…")
+        XCTAssertNil(control(row("starting"))?.action)
+        XCTAssertEqual(control(row("stopping", sessions: 1))?.title, "Keep running")
+        XCTAssertEqual(control(row("stopping", sessions: 1))?.action, .keepRunning)
+
+        XCTAssertNil(ProviderServerControl(row("running"), canAct: false))
+        XCTAssertNil(ProviderServerControl(nil, canAct: true))
+        XCTAssertNil(control(running { $0.serverState = "running" }), "no can_control")
+
+        // Stopped by the owner is not a fault; a server that fell over or a failed start is.
+        let byOwner = ProviderLiveLines(running {
+            $0.up = false; $0.canControl = true; $0.serverState = "stopped"; $0.serverNote = "stopped by the owner"
+        })
+        XCTAssertEqual(byOwner.state, "server stopped")
+        XCTAssertEqual(byOwner.serverNote, "stopped by the owner")
+        XCTAssertFalse(byOwner.failed)
+        XCTAssertTrue(ProviderLiveLines(running {
+            $0.up = false; $0.canControl = true; $0.serverState = "stopped"; $0.serverNote = "the server is not answering"
+        }).failed)
+        let failed = ProviderLiveLines(row("failed", note: "did not stop: busy"))
+        XCTAssertTrue(failed.failed)
+        XCTAssertTrue(failed.serverFailed)
+        XCTAssertEqual(failed.serverNote, "did not stop: busy")
+        XCTAssertNil(ProviderLiveLines(running()).serverNote)
+    }
+
     func testASubscriptionAccountIsUnchanged() {
         var p = status("a")
         XCTAssertFalse(ProviderCard(p, timeZone: utc).local)

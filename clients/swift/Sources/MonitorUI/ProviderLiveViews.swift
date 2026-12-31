@@ -54,6 +54,7 @@ struct ProviderLiveBlock: View {
     var body: some View {
         VStack(alignment: .leading, spacing: 4) {
             line("state", lines.state, color: lines.failed ? theme.attention : nil)
+            if let t = lines.serverNote { line("server-note", t, color: lines.serverFailed ? theme.attention : nil) }
             if let g = lines.graph {
                 ProviderGpuGraphView(graph: g)
                     .accessibilityIdentifier("providers:gpu-graph:\(name)")
