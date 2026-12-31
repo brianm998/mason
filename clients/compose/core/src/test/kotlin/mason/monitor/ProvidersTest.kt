@@ -7,8 +7,12 @@ import kotlin.test.assertEquals
 import kotlin.test.assertFalse
 import kotlin.test.assertNull
 import kotlin.test.assertTrue
+import mason.v1.CommandResult
+import mason.v1.ProviderLive
+import mason.v1.ProviderLivePoint
 import mason.v1.ProviderStatus
 import mason.v1.ProviderTask
+import mason.v1.ServerMessage
 import mason.v1.TaskRow
 import org.json.JSONObject
 
@@ -190,5 +194,103 @@ class ProvidersTest {
         assertEquals("fiscal-restraint", ProviderCards.otherPolicy("speed"))
         assertEquals("speed", ProviderCards.otherPolicy("fiscal-restraint"))
         assertEquals("speed", ProviderCards.otherPolicy("spending"))
+    }
+
+    // ---- live figures of a local model: the inputs and results of the Swift monitor's tests ----
+
+    private fun running() = ProviderLive(
+        name = "qwen", up = true, at_ms = 1_000_000, has_model_loaded = true, model_loaded = true,
+        has_requests_running = true, requests_running = 1,
+    )
+
+    @Test fun liveLinesOfARunningAccount() {
+        val l = ProviderLiveLines.of(running().copy(
+            has_gpu = true, gpu_percent = 70.4, has_machine_gpu = true, machine_gpu_percent = 72.0,
+            has_cpu = true, cpu_percent = 3.1, cpu_cores_used = 1.12, cores = 36,
+            has_memory_used = true, memory_used_bytes = 59L shl 30, has_memory_max = true, memory_max_bytes = 100L shl 30,
+            has_context = true, context_used = 53_000, context_limit = 200_000,
+            has_last_generation_tps = true, last_generation_tps = 58.0, has_generation_tps = true, generation_tps = 12.0,
+            has_prompt_tps = true, prompt_tps = 650.0, has_cache_share = true, cache_share = 0.86,
+            has_requests_waiting = true, requests_waiting = 2,
+        ))
+        assertEquals("running, 1 request", l.state)
+        assertFalse(l.failed)
+        assertEquals("GPU 70% · whole Mac 72%", l.gpu)
+        assertEquals("CPU 1.1 of 36 cores (3%)", l.cpu)
+        assertEquals(ProviderGauge("memory 59 of 100 GB", 0.59), l.memory)
+        assertEquals(ProviderGauge("context 53k of 200k tokens", 0.265), l.context)
+        assertEquals("58 tok/s writing · 650 tok/s reading · 86% of the prompt from cache", l.speed)
+        assertEquals("2 requests waiting", l.waiting)
+    }
+
+    @Test fun liveStatesAndMissingFigures() {
+        // Idle, with nothing else given: no other line at all, and no "0 requests waiting".
+        val idle = ProviderLiveLines.of(running().copy(requests_running = 0, has_requests_waiting = true))
+        assertEquals(
+            ProviderLiveLines("running, idle", false, null, null, null, null, null, null, null, null, null), idle,
+        )
+        assertEquals("running, model not loaded", ProviderLiveLines.of(running().copy(model_loaded = false)).state)
+        val stopped = ProviderLiveLines.of(running().copy(up = false, down_reason = "connection refused"))
+        assertEquals("model server not answering: connection refused", stopped.state)
+        assertTrue(stopped.failed)
+
+        // Only some speed parts; a memory figure with no cap draws no bar; from 85 % it warns.
+        assertEquals("50% of the prompt from cache", ProviderLiveLines.of(running().copy(has_cache_share = true, cache_share = 0.5)).speed)
+        assertEquals(
+            ProviderGauge("memory 19 GB", null),
+            ProviderLiveLines.of(running().copy(has_memory_used = true, memory_used_bytes = 19L shl 30)).memory,
+        )
+        val full = ProviderLiveLines.of(running().copy(
+            has_memory_used = true, memory_used_bytes = 85L shl 30, has_memory_max = true, memory_max_bytes = 100L shl 30,
+        ))
+        assertTrue(full.memory!!.caution)
+    }
+
+    @Test fun sharedAndRemoteAccounts() {
+        val point = ProviderLivePoint(at_ms = 1_000_000, has_gpu = true, gpu_percent = 40.0)
+        val shared = ProviderLiveLines.of(running().copy(shared_with = listOf("b"), points = listOf(point)), mapOf("b" to "Small model"))
+        assertEquals("shared with Small model, cannot be split", shared.shared)
+        assertTrue(shared.graph != null)
+        val remote = ProviderLiveLines.of(running().copy(not_measured_reason = "on marmot, not measured from here", points = listOf(point)))
+        assertEquals("on marmot, not measured from here", remote.notMeasured)
+        assertNull(remote.graph, "the reason stands in place of the graph")
+    }
+
+    @Test fun gpuGraphPointsAndLabel() {
+        fun point(at: Long, gpu: Double?) = ProviderLivePoint(at_ms = at, has_gpu = gpu != null, gpu_percent = gpu ?: 0.0)
+        val g = ProviderGpuGraph.of(
+            listOf(point(100_000, 90.0), point(400_000, 5.0), point(550_000, null), point(700_000, 80.0), point(1_000_000, 70.0)),
+            1_000_000,
+        )!!
+        // The first point is older than 10 minutes; the one with no GPU figure is not drawn as 0.
+        assertEquals(listOf(GraphLayout.Point(0.0, 5.0), GraphLayout.Point(0.5, 80.0), GraphLayout.Point(1.0, 70.0)), g.samples)
+        assertEquals("GPU over the last 10 minutes: now 70%, lowest 5%, highest 80%", g.label)
+        assertNull(ProviderGpuGraph.of(listOf(point(1_000_000, null)), 1_000_000))
+    }
+
+    @Test fun fixedScaleGraphPoints() {
+        assertEquals(
+            listOf(GraphLayout.Point(0.0, 38.0), GraphLayout.Point(100.0, 0.0), GraphLayout.Point(200.0, 0.0)),
+            GraphLayout.fixedScale(
+                listOf(GraphLayout.Point(0.0, 5.0), GraphLayout.Point(0.5, 100.0), GraphLayout.Point(1.0, 130.0)), 100.0, 200.0, 40.0,
+            ),
+        )
+    }
+
+    @Test fun aLiveAnswerFillsOnlyTheListedAccounts() {
+        val m = MonitorModel()
+        val sent = mutableListOf<mason.v1.Command>()
+        m.sender = { sent += it }
+        fun answer(ok: Boolean, json: String = "", error: String = "") =
+            m.apply(ServerMessage(result = CommandResult(id = "prov-live", ok = ok, json = json, error = error)))
+        answer(true, """{"providers":[{"name":"qwen","up":true,"atMs":"5","unknownLater":1}]}""")
+        assertEquals(5L, m.providerLive.slot("qwen").value?.at_ms)
+        assertNull(m.providerLive.slot("claude").value)
+        // A daemon without the call: no notice, the last figures stay.
+        answer(false, error = "not found")
+        assertNull(m.providerNotice)
+        assertEquals(5L, m.providerLive.slot("qwen").value?.at_ms)
+        answer(true, """{"providers":[]}""")
+        assertNull(m.providerLive.slot("qwen").value)
     }
 }

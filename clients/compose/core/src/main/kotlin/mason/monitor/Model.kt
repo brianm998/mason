@@ -116,6 +116,10 @@ class MonitorModel(
     var providerPolicy by mutableStateOf("")
     var providerRouting by mutableStateOf("")
     var providerNotice by mutableStateOf<String?>(null)
+    /** The live figures of the local model accounts (`GET /providers/live`). */
+    val providerLive = ProviderLiveStore()
+    /** How often the live view is asked for while a page shows it. */
+    var providerLiveIntervalMs = 5_000L
     /** The Provider settings dialog: open or not, and each account's model view as last read. */
     var providerSettingsOpen by mutableStateOf(false)
     val providerModels = androidx.compose.runtime.mutableStateMapOf<String, ProviderModels>()
@@ -1889,6 +1893,14 @@ class MonitorModel(
         raw("GET", "/llm/routing", id = "prov-routing")
     }
 
+    /** Ask for the live view until the caller is cancelled (the page that shows it leaves the front). */
+    suspend fun followProviderLive() {
+        while (true) {
+            if (connected && readOnlyReason == null) raw("GET", "/providers/live", id = "prov-live")
+            kotlinx.coroutines.delay(providerLiveIntervalMs)
+        }
+    }
+
     fun switchProviderRouting(m: String) {
         if (canAct && ProviderRouting.isKnown(m)) raw("POST", "/llm/routing", id = "prov-routing-set", json = ProviderRouting.body(m))
     }
@@ -1968,6 +1980,8 @@ class MonitorModel(
             "prov-list" -> if (r.ok) try {
                 org.json.JSONObject(r.json).optString("policy").takeIf { it.isNotEmpty() }?.let { providerPolicy = it }
             } catch (e: org.json.JSONException) { }
+            // A daemon from before the call refuses it: the cards then have no live lines.
+            "prov-live" -> if (r.ok) Codec.message(r.json, mason.v1.ProviderLiveView::class.java)?.let { providerLive.apply(it) }
             "prov-adapters" -> addProvider?.let { if (r.ok) it.adapters = AdapterInfo.list(r.json) else it.refusal = r.error }
             "prov-add", "prov-add-test" -> addProvider?.let { f ->
                 f.busy = false

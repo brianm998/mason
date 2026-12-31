@@ -16,6 +16,7 @@ import androidx.compose.ui.unit.dp
 import androidx.compose.ui.window.Dialog
 import androidx.compose.ui.window.DialogProperties
 import mason.monitor.*
+import mason.monitor.ui.FollowProviderLive
 
 /**
  * The Provider settings, full screen on the phone (task 3315): a tab per account in priority order,
@@ -25,6 +26,8 @@ import mason.monitor.*
 @Composable
 fun ProviderSettingsScreen(model: MonitorModel, openProject: (String) -> Unit) {
     Dialog(onDismissRequest = { model.closeProviderSettings() }, properties = DialogProperties(usePlatformDefaultWidth = false)) {
+        // Inside the dialog, so that "in front" is this window's focus.
+        FollowProviderLive(model)
         Surface(Modifier.fillMaxSize().testTag("provider-settings-dialog")) {
             val statuses = model.usage?.providers.orEmpty()
             val accounts = remember(statuses) { ProviderSettings.accounts(statuses) }
@@ -52,6 +55,7 @@ fun ProviderSettingsScreen(model: MonitorModel, openProject: (String) -> Unit) {
 @Composable
 private fun AccountSettings(model: MonitorModel, account: String, openProject: (String) -> Unit) {
     val status = model.usage?.providers?.firstOrNull { it.name == account }
+    model.providerLive.slot(account).value?.let { LiveLines(model, it) }
     var name by remember(account, status?.label) { mutableStateOf(status?.label.orEmpty()) }
     OutlinedTextField(name, { name = it }, label = { Text("Name") }, singleLine = true, modifier = Modifier.fillMaxWidth().testTag("provider-settings:name"))
     val labelPending = model.pendingLabel("provider-label", account)
@@ -80,6 +84,25 @@ private fun AccountSettings(model: MonitorModel, account: String, openProject: (
     for ((group, rows) in ProviderSettings.groups(view.rows)) {
         Text(group, style = MaterialTheme.typography.labelLarge, fontWeight = FontWeight.SemiBold)
         for (row in rows) TierLine(model, view, row, openProject)
+    }
+}
+
+/** A local model's state, GPU and memory, in the desktop card's words; the phone draws no graph. */
+@Composable
+private fun LiveLines(model: MonitorModel, row: mason.v1.ProviderLive) {
+    val labels = model.usage?.providers.orEmpty().associate { it.name to ProviderUsage.heading(it) }
+    val lines = ProviderLiveLines.of(row, labels)
+    val small = MaterialTheme.typography.bodySmall
+    val error = MaterialTheme.colorScheme.error
+    Column(Modifier.testTag("provider-settings:live"), verticalArrangement = Arrangement.spacedBy(4.dp)) {
+        Text(lines.state, style = small, color = if (lines.failed) error else MaterialTheme.colorScheme.onSurface)
+        listOfNotNull(lines.notMeasured, lines.gpu, lines.shared).forEach { Text(it, style = small) }
+        lines.memory?.let { m ->
+            Text(m.text, style = small, color = if (m.caution) error else MaterialTheme.colorScheme.onSurface)
+            m.fraction?.let { f ->
+                LinearProgressIndicator(progress = { f.toFloat() }, color = if (m.caution) error else MaterialTheme.colorScheme.primary, modifier = Modifier.fillMaxWidth())
+            }
+        }
     }
 }
 

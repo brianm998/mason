@@ -1541,11 +1541,9 @@ android_reason = "Not in the first Android phone app (stage 469): the Android mo
 [feature.provider-live]
 description = "The LLM Providers card of a local model account shows, in place of subscription windows: a state line (running with its requests, idle, model not loaded, or model server not answering with why), a 10 minute GPU line graph at a fixed 0 to 100 % scale with the whole Mac's figure, shared-process note, CPU cores, memory against the server's cap, context use, speeds and cache share, and waiting requests; read every 5 s while the page is on screen"
 swift = "done"
-compose = "todo"
+compose = "done"
 ios = "done"
-android = "todo"
-platform_reason = "The Compose monitor's card is a task of its own that follows this one (task 4744)"
-android_reason = "Not in the first Android phone app (stage 469): the Android module has no Providers screen yet"
+android = "done"
 
 [feature.provider-settings]
 description = "A gear in the upper right of the LLM Providers page opens a Provider settings dialog (full screen on the phone), one tab per account in priority order: the name (SetProviderLabel), Pause or Resume and the sessions stepper, and Models MASON uses (\"shared by every <adapter> account\"): the nine tier-level cells grouped under deep, light and strong plus diagnose and repeat diagnose, MASON's name with a ? popover of the tier's uses and last-7-days counts, an arrow, and a ? popover of the model's description, context window and tokens beside a dropdown of the adapter's models (SetTierModel), the effort read-only, a project's own override read-only and linking to that project's settings, cells unused for 30 days dimmed"

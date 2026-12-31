@@ -805,10 +805,11 @@ fun tokenLineText(l: mason.v1.TokenLine): String {
 
 /**
  * One provider account: its slots, each window as a bar with its reset, overage and blocked
- * text, spend for an api account, and tokens. Every figure carries its age.
+ * text, spend for an api account, and tokens. Every figure carries its age. A [local] model has no
+ * subscription limits: no warning level, age or windows.
  */
 @Composable
-fun UsageAccount(p: mason.v1.ProviderStatus) {
+fun UsageAccount(p: mason.v1.ProviderStatus, local: Boolean = p.location == "local") {
     val theme = LocalTheme.current
     Column(verticalArrangement = Arrangement.spacedBy(theme.spacingSmall)) {
         val budget = if (p.monthly_budget_usd > 0) ", budget \$${p.monthly_budget_usd.toInt()}/month" else ""
@@ -818,9 +819,11 @@ fun UsageAccount(p: mason.v1.ProviderStatus) {
             fontWeight = FontWeight.SemiBold,
             modifier = Modifier.testTag("usage:${p.name}"),
         )
-        Text("warn at ${(p.warn_at * 100).toInt()}%, overage ${p.overage}$budget", style = theme.small(color = theme.muted))
-        Text(if (p.has_snapshot) p.age else "nothing reported yet", style = theme.small(color = theme.muted))
-        p.windows.forEach { w ->
+        if (!local) {
+            Text("warn at ${(p.warn_at * 100).toInt()}%, overage ${p.overage}$budget", style = theme.small(color = theme.muted))
+            Text(if (p.has_snapshot) p.age else "nothing reported yet", style = theme.small(color = theme.muted))
+        }
+        (if (local) emptyList() else p.windows).forEach { w ->
             Column(Modifier.testTag("usage-window:${p.name}:${w.id}")) {
                 Text("${w.label}: ${windowPercentText(w)}" + (if (w.reported) ", ${w.state}" else ""), style = theme.body())
                 if (w.reported && w.has_percent) {
