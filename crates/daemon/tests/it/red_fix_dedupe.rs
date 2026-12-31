@@ -730,3 +730,60 @@ fn two_test_classes_that_fail_in_one_run_stay_two_causes() {
         .collect();
     assert_eq!(fixes.len(), 2, "two known-red causes");
 }
+
+#[test]
+fn a_red_seen_off_the_base_closes_once_a_green_commit_holds_the_landed_fix() {
+    let (s, d) = held();
+    let (old, fixed) = around_a_fix(&s);
+    // A batch's temporary merge: it resolves, and no commit of the base will ever hold it.
+    let commit = |parents: &[&str], message: &str| {
+        let mut args = vec!["commit-tree", "-m", message];
+        for p in parents {
+            args.extend(["-p", p]);
+        }
+        args.push("HEAD^{tree}");
+        sh(&s.repo, &args).trim().to_string()
+    };
+    let member = commit(&[&old], "a batch member");
+    let merge = commit(&[&old, &member], "the batch's merge");
+    let off = named(&d, "lint", "no row for A", &merge, "off::a");
+    let unlanded = named(&d, "tests", "no row for B", &merge, "unlanded::b");
+    let known = named(&d, "regression", "no row for C", &merge, "known::c");
+    let newer = named(&d, "coverage", "no row for D", &fixed, "newer::d");
+    for (n, head) in [(off, &fixed), (known, &fixed), (newer, &old)] {
+        land(&d, n);
+        landed_as(&d, n, head);
+    }
+    d.store
+        .ledger_seen_red_with(
+            "regression",
+            "known::c",
+            "base",
+            &old,
+            mason_daemon::daemon::now_ms(),
+            "",
+            "scratch",
+            u64::MAX / 4,
+        )
+        .unwrap();
+    let open = || -> Vec<Option<u64>> {
+        incident::open_of(&d, "scratch")
+            .iter()
+            .map(|i| i.fix)
+            .collect()
+    };
+    let green =
+        |at: &str| incident::on_verdict(&d, pid(&d), &verdict(VerdictState::Green, at, &[]));
+    green(&old);
+    assert_eq!(
+        open(),
+        [Some(off), Some(unlanded), Some(known), Some(newer)]
+    );
+    green(&fixed);
+    // The red on the base is in `fixed`, so that one is answered too.
+    assert_eq!(open(), [Some(unlanded), Some(known)]);
+    let all = incident::all_of(&d, "scratch");
+    let closed = all.iter().find(|i| i.fix == Some(off)).unwrap();
+    assert_eq!(closed.state, Status::Closed);
+    assert_eq!(closed.closed_by, fixed);
+}

@@ -15,6 +15,7 @@
 //! The incidents of a project are one JSON value in the store's `meta` table. Nothing here
 //! excuses a red: a red that joins is still red.
 
+use crate::config::ProjectCfg;
 use crate::daemon::{now_ms, Daemon};
 use mason_core::failure_cause::reports_no_failure;
 use mason_core::{Effect, EventKind, LandedOutcome, Priority, ProjectId, State, TaskId};
@@ -951,8 +952,39 @@ pub(crate) fn take_over(d: &Daemon, project: &str, id: u64, task: u64) {
     save(d, project, &list);
 }
 
-/// The tip's verdict `v` is in. A green one closes every incident it covers: one seen no later
-/// than that commit with none of its names still in the known-red ledger. A red one that names a
+/// Why the green verdict of `green` does not answer what incident `i` last saw at its commit, or
+/// `None` when it does. A commit on the base must be in `green`. One that never reached the base
+/// (a batch's temporary merge) can be in no commit of it, so `green` must hold what the landed
+/// fix task landed. Anything that cannot be told about such a fix keeps the incident open.
+fn unanswered(
+    d: &Daemon,
+    p: &ProjectCfg,
+    pid: ProjectId,
+    i: &Incident,
+    green: &str,
+) -> Option<&'static str> {
+    let commit = |rev: &str| {
+        git::rev_parse(&p.path, &format!("{rev}^{{commit}}"))
+            .ok()
+            .map(|s| s.trim().to_string())
+    };
+    let at = commit(&i.last_bad)?;
+    if git::is_ancestor(&p.path, &at, green) {
+        return None;
+    }
+    if commit(&p.base_ref()).is_none_or(|tip| git::is_ancestor(&p.path, &at, &tip)) {
+        return Some("newer red");
+    }
+    let held = i.state == Status::FixLanded
+        && i.fix
+            .and_then(|task| landed_commit(d, pid, task))
+            .and_then(|c| commit(&c))
+            .is_some_and(|fix| git::is_ancestor(&p.path, &fix, green));
+    (!held).then_some("commit not on the base and no landed fix in the verdict")
+}
+
+/// The tip's verdict `v` is in. A green one closes every incident it covers: none of its names
+/// still in the known-red ledger, and its last red answered ([`unanswered`]). A red one that names a
 /// test of an incident whose fix has landed reopens that fix, unless its commit does not hold what
 /// the fix landed.
 pub fn on_verdict(d: &Arc<Daemon>, pid: ProjectId, v: &crate::base_verdict::Verdict) {
@@ -974,12 +1006,16 @@ pub fn on_verdict(d: &Arc<Daemon>, pid: ProjectId, v: &crate::base_verdict::Verd
                     r.source == "base" && r.project == p.id && r.expires_at > now && &r.test == n
                 })
             };
-            let real_commit =
-                |rev: &str| git::rev_parse(&p.path, &format!("{rev}^{{commit}}")).ok();
             for i in list.iter_mut().filter(|i| i.state != Status::Closed) {
-                let newer = real_commit(&i.last_bad)
-                    .is_some_and(|at| !git::is_ancestor(&p.path, at.trim(), &v.sha));
-                if newer || i.names.iter().any(known) {
+                let why = unanswered(d, &p, pid, i, &v.sha)
+                    .or_else(|| i.names.iter().any(known).then_some("name still known red"));
+                if let Some(why) = why {
+                    tracing::info!(
+                        project = %p.id,
+                        incident = i.id,
+                        at = %v.sha,
+                        "left open by a green verdict: {why}"
+                    );
                     continue;
                 }
                 i.state = Status::Closed;
