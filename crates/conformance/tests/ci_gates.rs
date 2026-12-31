@@ -505,7 +505,8 @@ fn landing_compiles_the_android_module() {
     let android = android.split("\n[").next().unwrap();
     let build = android.lines().find(|l| l.starts_with("build =")).unwrap();
     assert!(
-        build.contains("-Pmason.android=true") && build.contains(":android:compileDebugUnitTestKotlin"),
+        build.contains("-Pmason.android=true")
+            && build.contains(":android:compileDebugUnitTestKotlin"),
         "{build}"
     );
 }
