@@ -118,8 +118,16 @@ class MonitorModel(
     var providerNotice by mutableStateOf<String?>(null)
     /** The live figures of the local model accounts (`GET /providers/live`). */
     val providerLive = ProviderLiveStore()
-    /** How often the live view is asked for while a page shows it. */
-    var providerLiveIntervalMs = 5_000L
+    /**
+     * The wait between two asks of the live view. It waits off the caller's dispatcher: a wait on the
+     * composition's clock would keep a UI test of the page from ever going idle.
+     */
+    var providerLivePause: suspend () -> Unit = {
+        kotlinx.coroutines.withContext(kotlinx.coroutines.Dispatchers.Default) { kotlinx.coroutines.delay(5_000) }
+    }
+    /** An account is, or was last listed as, a local model: there are live figures to keep asking for. */
+    val hasLocalProviders: Boolean
+        get() = providerLive.listsAccounts || usage?.providers.orEmpty().any { it.location == "local" }
     /** The Provider settings dialog: open or not, and each account's model view as last read. */
     var providerSettingsOpen by mutableStateOf(false)
     val providerModels = androidx.compose.runtime.mutableStateMapOf<String, ProviderModels>()
@@ -1893,12 +1901,17 @@ class MonitorModel(
         raw("GET", "/llm/routing", id = "prov-routing")
     }
 
-    /** Ask for the live view until the caller is cancelled (the page that shows it leaves the front). */
+    /**
+     * Ask for the live view once, and again after each pause while there is a local model, until the
+     * caller is cancelled (the page that shows it leaves the front). The one ask finds a local model
+     * that the usage does not call "local".
+     */
     suspend fun followProviderLive() {
-        while (true) {
+        do {
             if (connected && readOnlyReason == null) raw("GET", "/providers/live", id = "prov-live")
-            kotlinx.coroutines.delay(providerLiveIntervalMs)
-        }
+            if (!hasLocalProviders) return
+            providerLivePause()
+        } while (true)
     }
 
     fun switchProviderRouting(m: String) {

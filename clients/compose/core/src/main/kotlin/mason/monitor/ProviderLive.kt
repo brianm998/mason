@@ -2,6 +2,8 @@
 package mason.monitor
 
 import androidx.compose.runtime.MutableState
+import androidx.compose.runtime.getValue
+import androidx.compose.runtime.setValue
 import androidx.compose.runtime.mutableStateOf
 import java.util.Locale
 import kotlin.math.min
@@ -145,9 +147,14 @@ data class ProviderLiveLines(
 class ProviderLiveStore {
     private val slots = HashMap<String, MutableState<ProviderLive?>>()
 
+    /** The last view listed an account. */
+    var listsAccounts by mutableStateOf(false)
+        private set
+
     fun slot(name: String): MutableState<ProviderLive?> = slots.getOrPut(name) { mutableStateOf(null) }
 
     fun apply(view: ProviderLiveView) {
+        listsAccounts = view.providers.isNotEmpty()
         val listed = view.providers.map { it.name }.toSet()
         view.providers.forEach { slot(it.name).value = it }
         slots.forEach { (name, s) -> if (name !in listed) s.value = null }

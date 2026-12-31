@@ -21,8 +21,10 @@ import mason.v1.CommandResult
 import mason.v1.ProviderStatus
 import mason.v1.ServerMessage
 import mason.v1.UsageView
+import kotlinx.coroutines.channels.Channel
 import kotlin.test.Test
 import kotlin.test.assertEquals
+import kotlin.test.assertFalse
 import kotlin.test.assertTrue
 
 /** A local model's card shows the live view, which is asked for only while the page is in front. Offscreen. */
@@ -42,7 +44,9 @@ class ProviderLiveUiTest {
         val m = MonitorModel()
         m.connected = true
         m.isOwner = true
-        m.providerLiveIntervalMs = 100
+        // The test ends each pause itself. A rendezvous: a tick is taken only by a page that is waiting.
+        val ticks = Channel<Unit>()
+        m.providerLivePause = { ticks.receive() }
         var asked = 0
         m.sender = { c -> if (c.raw?.path == "/providers/live") asked++ }
         m.usage = UsageView(providers = listOf(
@@ -52,23 +56,21 @@ class ProviderLiveUiTest {
         ))
         val focus = Focus()
         var shown by mutableStateOf(true)
-        // The refresh loop waits on the test's clock, which with auto advance would never go idle: step it by hand.
-        mainClock.autoAdvance = false
         setContent {
             CompositionLocalProvider(LocalTheme provides Theme(dark = false, scale = 1.0), LocalWindowInfo provides focus) {
                 Box(Modifier.width(1100.dp)) { if (shown) ProvidersPage(m) }
             }
         }
-        fun pass() { mainClock.advanceTimeBy(500); waitForIdle() }
-        /** A write the page follows: publish it and draw the frames that act on it. */
         fun change(write: () -> Unit) {
             runOnUiThread { write(); Snapshot.sendApplyNotifications() }
-            repeat(2) { mainClock.advanceTimeByFrame() }
             waitForIdle()
         }
-        pass()
-        // Every 100 ms for 500 ms: not once, and not on each of the thirty frames.
-        assertTrue(asked in 2..8, "asked at once and then on the interval: $asked")
+        /** Ends the page's pause, if it is in one, and says whether it was. */
+        fun tick(): Boolean = ticks.trySend(Unit).isSuccess.also { waitForIdle() }
+        waitForIdle()
+        assertEquals(1, asked, "asked at once")
+        assertTrue(tick())
+        assertEquals(2, asked, "and again after the pause")
         change { m.apply(ServerMessage(result = CommandResult(id = "prov-live", ok = true, json = answer))) }
 
         onNodeWithTag("providers:live-state:qwen", useUnmergedTree = true).assertTextEquals("running, 1 request")
@@ -83,15 +85,14 @@ class ProviderLiveUiTest {
 
         change { focus.isWindowFocused = false }
         var before = asked
-        pass()
-        assertEquals(before, asked, "a window that is not in front asks for nothing")
+        assertFalse(tick(), "a window that is not in front waits for nothing")
+        assertEquals(before, asked)
         change { focus.isWindowFocused = true }
-        pass()
         assertTrue(asked > before)
 
         change { shown = false }
         before = asked
-        pass()
-        assertEquals(before, asked, "a page that has gone stops asking")
+        assertFalse(tick(), "a page that has gone stops asking")
+        assertEquals(before, asked)
     }
 }
