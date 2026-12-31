@@ -3408,6 +3408,18 @@ fn gate_suites(def: &mason_definition::Definition, step: &mason_definition::Step
         .collect()
 }
 
+/// The suites this session's submit is checked with (#1670), none when the gate is off: only a
+/// first develop attempt's submit is checked, and only on a step with `submit_gate = true`.
+fn session_gate(c: &Ctx, kind: StepKind, review_task: bool) -> Vec<String> {
+    let on =
+        kind == StepKind::Develop && !review_task && !c.alt && c.step.submit_gate == Some(true);
+    if on {
+        gate_suites(&c.def, &c.step)
+    } else {
+        vec![]
+    }
+}
+
 /// The suites the gate runs among `names`, as a view: the test step's own, and the project's
 /// `build` and `unit` check suites (#2237; their level is bound to nothing, so the view binds them
 /// to development under a level of their own, as `check_view` does). `None` when it has none.
@@ -8232,14 +8244,7 @@ fn agent_job(c: &Ctx) {
         crate::reviewcap::note_pack(&dir, used.as_ref());
     }
     let fence = crate::prompts::Fence::random();
-    // The submit gate (#1670): a first develop attempt's submit is checked by the daemon.
-    let gate_on =
-        kind == StepKind::Develop && !review_task && !c.alt && c.step.submit_gate == Some(true);
-    let gate_names = if gate_on {
-        gate_suites(&c.def, &c.step)
-    } else {
-        vec![]
-    };
+    let gate_names = session_gate(c, kind, review_task);
     let prompt = if let Some(pack) = found {
         crate::prompts::from_pack(
             &pack,
@@ -8702,9 +8707,10 @@ fn run_session(c: &Ctx, input: &SessionInput, dir: &Path) -> Option<Session> {
         (None, Box::new(checks))
     } else {
         let checks = Arc::new(checks);
-        let gate = gate_on.then(|| SubmitGate {
+        let suites = session_gate(c, kind, review_task);
+        let gate = (!suites.is_empty()).then(|| SubmitGate {
             checks: checks.clone(),
-            suites: gate_names.clone(),
+            suites,
             max_reds: gate_max_reds(&c.step),
             reds: Default::default(),
             note_file: dir.join(format!("submit-gate-r{}.txt", c.run.0)),
