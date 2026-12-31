@@ -1135,10 +1135,11 @@ fn a_round_after_a_member_left_runs_what_that_member_changed() {
     let mut other = None;
     let (t, task) = rounds(&[theirs], false, |ids| {
         other = Some(ids[0]);
-        vec![base_moves("moved.md", "x")]
+        // The batch can start before `rounds` returns, so the first run itself holds lint,
+        // before `lintred` is there for lint to find.
+        vec![": > \"$log.hold\"\n".to_string() + &base_moves("moved.md", "x")]
     });
     // The member is canceled while the lint check of the folded tree is held.
-    std::fs::write(t.log.with_extension("hold"), "").unwrap();
     wait_for_reporting(
         "the lint check after the base moved",
         240,
