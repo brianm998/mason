@@ -2175,13 +2175,20 @@ pub fn skip_env_value(kind: &str, names: &[String]) -> String {
 /// The tests a run's test groups leave out, one name per line (`.mason/run.json` `leave`).
 pub const LEAVE_TESTS_ENV: &str = "MASON_LEAVE_TESTS";
 
+/// The file a landing run on this Mac reads the names it leaves out from, in the form of
+/// `.mason/run.json` (`scripts/test-shard.py`).
+pub const RUN_JSON_ENV: &str = "MASON_RUN_JSON";
+
 /// Move the leave list out of a spec's env into `spec.leave`.
 pub fn take_leave(spec: &mut RunSpec) {
+    // The list file is this machine's: a runner reads the names from its own `run.json`.
+    spec.env.retain(|(k, _)| k != RUN_JSON_ENV);
     let Some(at) = spec.env.iter().position(|(k, _)| k == LEAVE_TESTS_ENV) else {
         return;
     };
     let (_, v) = spec.env.remove(at);
-    if spec.shard_command.is_some() {
+    // A run that is not split reads them too: a landing command does not carry the names.
+    if spec.shard_command.is_some() || spec.command.contains("test-shard.py") {
         spec.leave = v.lines().map(str::to_string).collect();
     }
 }
@@ -14314,6 +14321,16 @@ mod tests {
             assert_eq!(v["skip"], serde_json::json!([]));
             assert!(v["env"].get(LEAVE_TESTS_ENV).is_none());
         }
+        // A landing command does not carry the names: a run of the shard script that is not
+        // split reads them from run.json, and never looks for this machine's list file.
+        let mut s = spec("x2");
+        s.command = "python3 -I scripts/test-shard.py -- cargo test".into();
+        for (k, v) in [(LEAVE_TESTS_ENV, "a::b"), (RUN_JSON_ENV, "/here.json")] {
+            s.env.push((k.to_string(), v.to_string()));
+        }
+        take_leave(&mut s);
+        assert_eq!(s.leave, ["a::b"]);
+        assert!(s.env.iter().all(|(k, _)| k != RUN_JSON_ENV));
     }
 
     fn sharded_spec(id: &str, lists: &[&[&str]]) -> RunSpec {

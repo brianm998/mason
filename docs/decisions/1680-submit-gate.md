@@ -37,3 +37,18 @@ lets a change through before the limit. After the limit the test step runs every
 - The exit scripts the task itself adds or edits are not a gate leg yet: the `exit-scripts` suite
   selects by the coverage map and is not narrowed to the task's own scripts here. Name it in
   `submit_gate_suites` to include it.
+
+## Amendment (#4869, stage s4865)
+
+- `submit_gate_suites`, when set, is the whole list: the gate runs exactly those suites. Before,
+  every `check = "build"` or `"unit"` suite was added to it, so the gate could not be limited to
+  quick suites. When it is empty the default is unchanged (`fmt`, `clippy`, the `build`/`unit`
+  checks).
+- MASON's own `.mason/mason.toml` switches the gate on with `fmt`, `guards`, `exit-guards`,
+  `exit-census` and `repo-scan`, none of which compiles. It had never been switched on. Test steps
+  red only on `guards` were costing a whole round each.
+- Consequence for decision 2055: MASON's gate does not build the Swift or Compose clients, because
+  its list names no `build` check. `run_check build` still does, and so does a project whose list
+  is empty.
+- The develop prompt says the daemon checks a submitted change only when the gate is on for that
+  run, and names the suites.

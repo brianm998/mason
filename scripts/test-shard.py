@@ -758,7 +758,10 @@ def main():
         target = os.path.join(here, "nextest-run.py")
         os.execv(sys.executable, [sys.executable, "-I", target] + sys.argv[1:])
     ap = argparse.ArgumentParser(usage="test-shard.py [--run-json F] [--shard K] [--shards N] -- <cargo test command>")
-    ap.add_argument("--run-json", default=".mason/run.json")
+    # A landing run on this Mac is told the names it leaves out in this file, not in run.json.
+    # Popped, so that the tests and what they start do not inherit it.
+    listed = os.environ.pop("MASON_RUN_JSON", None)
+    ap.add_argument("--run-json", default=listed or ".mason/run.json")
     ap.add_argument("--shard", type=int, default=int(os.environ.get("MASON_SHARD", "0") or "0"))
     ap.add_argument("--shards", type=int, default=0)
     ap.add_argument("--prebuilt", default=os.environ.get("MASON_PREBUILT") or None,
@@ -774,8 +777,14 @@ def main():
     try:
         with open(args.run_json, encoding="utf-8") as f:
             plan = json.load(f)
+        if not isinstance(plan, dict):
+            raise ValueError("not an object")
     except (OSError, ValueError) as e:
-        raise SystemExit(f"test-shard: cannot read {args.run_json}: {e}")
+        if args.run_json != listed:
+            raise SystemExit(f"test-shard: cannot read {args.run_json}: {e}")
+        # A list that cannot be read leaves nothing out.
+        print(f"test-shard: cannot read {args.run_json}: {e}; running every test")
+        plan = {}
     groups = [parse_group(w) for w in split_groups(words)]
     if args.emit_manifest:
         helpers = []

@@ -27,6 +27,10 @@ type = "agent"
 category = "developing"
 agent = "deep"
 budget = "4h"
+# The submit gate (#1670, decision 1680): the daemon runs these suites, and no other, on a
+# submitted change and refuses a red one. None of them compiles anything.
+submit_gate = true
+submit_gate_suites = ["fmt", "guards", "exit-guards", "exit-census", "repo-scan"]
 next = "test"
 
 # Workspace test runs, after their build. Two at once; the owner's limit

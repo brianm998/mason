@@ -1046,6 +1046,21 @@ fn run_suite_observed(
     res
 }
 
+/// The names a run leaves out, written to `file` in the form of `.mason/run.json`: `skip` for
+/// those of `left` in `passed`, `leave` for the rest. Read by `scripts/test-shard.py`. The file
+/// appears whole or not at all.
+fn write_left_list(file: &Path, passed: &[String], left: &[String]) -> std::io::Result<()> {
+    let passed_set: std::collections::BTreeSet<&String> = passed.iter().collect();
+    let leave: Vec<&String> = left.iter().filter(|n| !passed_set.contains(n)).collect();
+    let text = serde_json::json!({"skip": passed, "leave": leave}).to_string();
+    if let Some(dir) = file.parent() {
+        std::fs::create_dir_all(dir)?;
+    }
+    let tmp = file.with_extension("json.tmp");
+    std::fs::write(&tmp, text)?;
+    std::fs::rename(&tmp, file)
+}
+
 /// [`run_suite_observed`], and the note of the credit it used, if any (decision 2893).
 #[allow(clippy::too_many_arguments)]
 fn run_suite_credited(
@@ -1189,6 +1204,27 @@ fn run_suite_credited(
             };
         }
     }
+    // A landing command without the names left out: the run on this Mac reads them from a file.
+    // A run without the known-red tests is the whole suite and leaves nothing else out.
+    let left_file = suite
+        .left_by_file
+        .as_deref()
+        .filter(|_| !suite.left_out.is_empty() && skipped_cmd.is_none())
+        .and_then(|passed| {
+            let file = who
+                .log_dir
+                .join(format!("{}-{}.left.json", who.id_prefix, suite.name));
+            write_left_list(&file, passed, &suite.left_out)
+                .map_err(|e| {
+                    tracing::warn!(
+                        suite = %suite.name,
+                        "cannot write {}: {e}; every picked test runs",
+                        file.display()
+                    )
+                })
+                .ok()
+                .map(|()| file)
+        });
     let run_env: Vec<(String, String)> = {
         let mut e = who.env.clone();
         if let Some(v) = credit.as_ref().and_then(|p| p.skip_env()) {
@@ -1198,6 +1234,12 @@ fn run_suite_credited(
             e.push((
                 crate::remote::LEAVE_TESTS_ENV.into(),
                 suite.left_out.join("\n"),
+            ));
+        }
+        if let Some(file) = &left_file {
+            e.push((
+                crate::remote::RUN_JSON_ENV.into(),
+                file.display().to_string(),
             ));
         }
         e
@@ -1330,8 +1372,12 @@ fn run_suite_credited(
             RunInfo {
                 cmd: run_cmd.clone(),
                 sel: suite_sel(suite, dev_id(dev.as_ref())),
+                // The names in the file are not in the command: an earlier run that left out
+                // more of them does not stand for this one.
                 skips: if skipped_cmd.is_some() {
                     quarantined.clone()
+                } else if left_file.is_some() {
+                    suite.left_out.clone()
                 } else {
                     vec![]
                 },

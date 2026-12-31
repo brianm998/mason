@@ -6,6 +6,10 @@
 //! the project reproduces the same test with the same first error, its members are all other
 //! tasks, and the two bases are in line, the red is neither batch's: it goes into the known-red
 //! ledger, gets one fix task and is excused in both.
+//!
+//! A batch whose base the base branch does not hold is stacked on the batch that base belongs
+//! to and holds its changes, so it is no second witness: its reds are neither kept nor compared
+//! (#4902).
 
 use crate::basecheck::{self, Seen};
 use crate::daemon::{now_ms, Daemon};
@@ -214,6 +218,15 @@ pub(crate) fn settle(
     if mine.is_empty() {
         return found;
     }
+    let unlanded =
+        |base: &str| crate::landing_base_first::unlanded_base(d, b.project, b.project_name, base);
+    if let Some(ahead) = unlanded(b.base) {
+        found.notes.push(format!(
+            "cross-batch: not compared: the base is the unlanded tree of {ahead}, not the base \
+             branch's"
+        ));
+        return found;
+    }
     // Kept and read in one step: of two batches that look at once, one sees the other.
     let others = Arc::new(std::sync::Mutex::new(Vec::new()));
     let (out, new, id) = (others.clone(), mine.clone(), b.id);
@@ -225,7 +238,11 @@ pub(crate) fn settle(
         *out.lock().unwrap_or_else(|e| e.into_inner()) = all.clone();
         all.extend(new);
     });
-    let others = std::mem::take(&mut *others.lock().unwrap_or_else(|e| e.into_inner()));
+    let mut others = std::mem::take(&mut *others.lock().unwrap_or_else(|e| e.into_inner()));
+    others.retain(|o| {
+        !mine.iter().any(|m| m.suite == o.suite && m.test == o.test)
+            || !crate::basecheck::off_base(d, b.project, &o.base)
+    });
     let ancestor = |a: &str, c: &str| crate::anc::is_ancestor(b.repo, a, c);
     for m in &mine {
         let (other, older) = match matching(&others, m, now, &ancestor) {

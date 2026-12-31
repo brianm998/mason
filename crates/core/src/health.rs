@@ -502,19 +502,22 @@ pub fn parse_ps(text: &str) -> Vec<ProcFact> {
         .collect()
 }
 
-/// The directory a rustc command searches (`-L dependency=<dir>`).
+/// The directory a rustc command searches (`-L dependency=<dir>`). `ps` prints arguments without
+/// quotes, so a directory may hold spaces: it ends at the next option, or at the end. A source
+/// file (`.rs`) that follows it instead of an option is not part of it.
 pub fn dependency_dir(command: &str) -> Option<&str> {
-    let mut it = command.split_whitespace();
-    while let Some(w) = it.next() {
-        if w == "-L" {
-            if let Some(d) = it.next().and_then(|a| a.strip_prefix("dependency=")) {
-                return Some(d);
-            }
-        } else if let Some(d) = w.strip_prefix("-Ldependency=") {
-            return Some(d);
-        }
+    let (at, flag) = ["-L dependency=", "-Ldependency="]
+        .iter()
+        .filter_map(|flag| Some((command.find(&format!(" {flag}"))? + 1, flag)))
+        .min()?;
+    let rest = &command[at + flag.len()..];
+    let dir = &rest[..rest.find(" -").unwrap_or(rest.len())];
+    if !dir.ends_with(".rs") {
+        return Some(dir);
     }
-    None
+    // An absolute source path may hold spaces too: it starts at the first " /".
+    let end = dir.find(" /").or_else(|| dir.rfind(' '));
+    Some(&dir[..end.unwrap_or(dir.len())])
 }
 
 /// Compiles stuck in uninterruptible wait with next to no CPU, grouped by the directory their
@@ -1529,6 +1532,27 @@ mod tests {
             ..Default::default()
         };
         assert!(judge(&x, &l()).is_empty());
+        // A space in a folder's name: two folders, each under the limit, are not counted as one.
+        let a = "/u/Library/Application Support/mason/a/debug/deps";
+        let b = "/u/Library/Application Support/mason/b/debug/deps";
+        let mut procs: Vec<ProcFact> = (1..=3).map(|i| rustc(i, "U", 2760, 3, a)).collect();
+        procs.extend((4..=6).map(|i| rustc(i, "U", 2760, 3, b)));
+        let x = Facts {
+            procs: procs.clone(),
+            ..Default::default()
+        };
+        assert!(judge(&x, &l()).is_empty());
+        // One over the limit is named in full.
+        procs.push(rustc(7, "U", 2760, 3, a));
+        let x = Facts {
+            procs,
+            ..Default::default()
+        };
+        let out = judge(&x, &l());
+        assert_eq!(out.len(), 1);
+        assert_eq!(out[0].key, format!("overloaded:blocked-compiles:{a}"));
+        assert!(out[0].summary.starts_with("4 compiles"));
+        assert!(out[0].summary.contains(a));
     }
 
     #[test]
@@ -1537,6 +1561,16 @@ mod tests {
         assert_eq!(v.len(), 2);
         assert_eq!((v[0].pid, v[0].elapsed_s, v[0].cpu_s), (42, 2760, 1));
         assert_eq!(dependency_dir(&v[0].command), Some("/d/deps"));
+        for (command, dir) in [
+            (
+                "rustc -Ldependency=/a b/deps --cap-lints allow",
+                "/a b/deps",
+            ),
+            ("rustc -L dependency=/a b/deps", "/a b/deps"),
+            ("rustc -L dependency=/a b/deps /s t/a.rs", "/a b/deps"),
+        ] {
+            assert_eq!(dependency_dir(command), Some(dir), "{command}");
+        }
         assert_eq!(v[1].elapsed_s, 93_784);
     }
 

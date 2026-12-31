@@ -551,28 +551,51 @@ impl Ctx {
         let Some(name) = red_suite_of(reason) else {
             return false;
         };
+        let Some(cur) = self.rerun_due(&name) else {
+            return false;
+        };
+        let file = self.task_dir().join(DEF_RERUNS_FILE);
+        let seen = std::fs::read_to_string(&file).unwrap_or_default();
+        let _ = std::fs::write(&file, format!("{seen}{}\n", self.run.0));
+        self.run_again_under(&cur, Some(name.as_str()))
+    }
+
+    /// The definition a red of suite `name` is to be rerun under, when it changed that suite
+    /// since the pin and this run has not been rerun for that yet.
+    pub(crate) fn rerun_due(&self, name: &str) -> Option<Arc<Definition>> {
         let cur = self.d.current_def(self.project_id);
         if cur.hash == self.def.hash
             || cur.step(&self.step.name).is_none()
-            || !crate::defs::suite_changed(&self.def, &cur, &self.step.name, &name)
+            || !crate::defs::suite_changed(&self.def, &cur, &self.step.name, name)
         {
-            return false;
+            return None;
         }
-        let file = self.task_dir().join(DEF_RERUNS_FILE);
-        let seen = std::fs::read_to_string(&file).unwrap_or_default();
+        let seen = std::fs::read_to_string(self.task_dir().join(DEF_RERUNS_FILE));
         let mine = self.run.0.to_string();
-        if seen.lines().any(|l| l == mine) {
-            return false;
-        }
-        let _ = std::fs::write(&file, format!("{seen}{mine}\n"));
-        if !self.d.repin_to(self.task, Some(self.run), &cur) {
+        (!seen.unwrap_or_default().lines().any(|l| l == mine)).then_some(cur)
+    }
+
+    /// The step's definition no longer has what it waits for: pin the task to `cur` and run the
+    /// step again, in this same run, with the base folded in afresh.
+    pub(crate) fn rerun_under(&self, cur: &Definition) {
+        let _ = std::fs::remove_file(prepared_record(self));
+        self.run_again_under(cur, None);
+    }
+
+    /// Returns `false` when the task could not be repinned. `red` names the suite whose red
+    /// is being rerun, when there is one: if the base changed how the step selects it, the
+    /// red on record is dropped, since the current definition decides alone.
+    fn run_again_under(&self, cur: &Definition, red: Option<&str>) -> bool {
+        if !self.d.repin_to(self.task, Some(self.run), cur) {
             return false;
         }
         // The red on record would force the suite back into the plan; when the base changed how
         // the step selects it, the current definition decides alone.
-        if crate::defs::suite_use_changed(&self.def, &cur, &self.step.name, &name) {
-            if let Err(e) = self.d.store.clear_task_step_red(self.task.0, &name) {
-                tracing::warn!(task = self.task.0, suite = %name, "the red could not be dropped: {e}");
+        if let Some(name) = red {
+            if crate::defs::suite_use_changed(&self.def, cur, &self.step.name, name) {
+                if let Err(e) = self.d.store.clear_task_step_red(self.task.0, name) {
+                    tracing::warn!(task = self.task.0, suite = %name, "the red could not be dropped: {e}");
+                }
             }
         }
         self.release_lease();
@@ -1368,7 +1391,7 @@ fn hold_reason(h: &mason_store::AccountHold) -> String {
 }
 
 /// Wait while the step's account is held (see `holds`). Says why in the task's
-/// wait, once; no lease is held and no time is charged. `Err` when the task
+/// wait, and again when the hold changes (see [`crate::holds::wait_changed`]); no lease is held and no time is charged. `Err` when the task
 /// went away meanwhile. `movable`: the step has no session here (it is about to start, or resumes
 /// after a limit), so every wait at the gate is a provider wait the owner sees and can move,
 /// and a pause or owner hold sends it to another account that is accepting (task 2579).
@@ -1380,15 +1403,22 @@ fn wait_open_as(c: &Ctx, movable: bool) -> Result<(), ()> {
 /// moves at once (see [`crate::moves::auto`]).
 fn wait_open_with(c: &Ctx, movable: bool, pause_moves: bool) -> Result<(), ()> {
     use crate::holds::Gate;
-    let mut announced = false;
+    // The hold the task's wait was last told about; `None` until it is told.
+    let mut told: Option<Option<mason_store::AccountHold>> = None;
     let mut began = false;
     let mut n = 0u32;
     loop {
+        // Read before the gate words it, so a change in between is told on the next poll;
+        // the gate itself may put the first hold.
+        let before = crate::holds::hold_of(&c.d, &c.project.account);
         match crate::holds::gate(&c.d, &c.project.account, c.task.0) {
             Gate::Open | Gate::Probe => break,
             Gate::Wait(on) => {
+                let hold = before.or_else(|| crate::holds::hold_of(&c.d, &c.project.account));
+                let changed = told
+                    .as_ref()
+                    .is_some_and(|t| crate::holds::wait_changed(t.as_ref(), hold.as_ref()));
                 if movable && !c.alt {
-                    let hold = crate::holds::hold_of(&c.d, &c.project.account);
                     let have = c.d.provider_waits.get(c.task.0);
                     if have.as_ref().is_none_or(|w| w.account != c.project.account) {
                         if let Some(h) = &hold {
@@ -1405,14 +1435,22 @@ fn wait_open_with(c: &Ctx, movable: bool, pause_moves: bool) -> Result<(), ()> {
                             began = true;
                         }
                     }
+                    if let Some(h) = hold.as_ref().filter(|_| changed) {
+                        c.d.provider_waits.refresh(
+                            c.task.0,
+                            hold_reason(h),
+                            h.kind.clone(),
+                            h.until_ms,
+                        );
+                    }
                     c.d.provider_waits.set_pause_moves(c.task.0, pause_moves);
                     // At once when the wait begins, then on the slow beat below.
                     if n == 0 {
                         crate::moves::auto(&c.d, c.task.0, now_ms());
                     }
                 }
-                if !announced {
-                    announced = true;
+                if told.is_none() || changed {
+                    told = Some(hold);
                     if !c.emit(EventKind::WaitStarted {
                         task: c.task,
                         on,
@@ -1448,7 +1486,7 @@ fn wait_open_with(c: &Ctx, movable: bool, pause_moves: bool) -> Result<(), ()> {
         }
         c.d.provider_waits.end(c.task.0);
     }
-    if announced {
+    if told.is_some() {
         c.emit(EventKind::WaitEnded { task: c.task });
     }
     Ok(())
@@ -3395,23 +3433,36 @@ fn check_view(
 /// names are `tests`, the project's check kinds and its CI jobs.
 const GATE_CHECK: &str = "submit-gate";
 
-/// The suites the submit gate runs (#1670): those of the test step whose `check` key is `build`
-/// or `unit`, and the ones the develop step's `submit_gate_suites` names (`fmt` and `clippy`
-/// when it names none).
+/// The suites the submit gate runs (#1670): exactly the ones the develop step's
+/// `submit_gate_suites` names. When it names none: `fmt`, `clippy` and every suite whose `check`
+/// key is `build` or `unit`.
 fn gate_suites(def: &mason_definition::Definition, step: &mason_definition::Step) -> Vec<String> {
-    let listed: Vec<String> = if step.submit_gate_suites.is_empty() {
-        vec!["fmt".into(), "clippy".into()]
-    } else {
-        step.submit_gate_suites.clone()
-    };
+    let listed = &step.submit_gate_suites;
     def.testing
         .suites
         .iter()
         .filter(|s| {
-            matches!(s.check.as_deref(), Some("build" | "unit")) || listed.contains(&s.name)
+            if listed.is_empty() {
+                matches!(s.name.as_str(), "fmt" | "clippy")
+                    || matches!(s.check.as_deref(), Some("build" | "unit"))
+            } else {
+                listed.contains(&s.name)
+            }
         })
         .map(|s| s.name.clone())
         .collect()
+}
+
+/// The suites this session's submit is checked with (#1670), none when the gate is off: only a
+/// first develop attempt's submit is checked, and only on a step with `submit_gate = true`.
+fn session_gate(c: &Ctx, kind: StepKind, review_task: bool) -> Vec<String> {
+    let on =
+        kind == StepKind::Develop && !review_task && !c.alt && c.step.submit_gate == Some(true);
+    if on {
+        gate_suites(&c.def, &c.step)
+    } else {
+        vec![]
+    }
 }
 
 /// The suites the gate runs among `names`, as a view: the test step's own, and the project's
@@ -8238,6 +8289,7 @@ fn agent_job(c: &Ctx) {
         crate::reviewcap::note_pack(&dir, used.as_ref());
     }
     let fence = crate::prompts::Fence::random();
+    let gate_names = session_gate(c, kind, review_task);
     let prompt = if let Some(pack) = found {
         crate::prompts::from_pack(
             &pack,
@@ -8274,6 +8326,7 @@ fn agent_job(c: &Ctx) {
                     feedback: feedback.as_deref(),
                     tried: tried.as_deref(),
                 },
+                &gate_names,
                 &fence,
             ),
             StepKind::Review => {
@@ -8694,17 +8747,15 @@ fn run_session(c: &Ctx, input: &SessionInput, dir: &Path) -> Option<Session> {
     }
     let mut checks = test_checks(c, &dir, deadline_extra.clone());
     checks.base_fold = (kind == StepKind::Develop).then(|| (c.project_id, c.project.base_ref()));
-    // The submit gate (#1670): a first develop attempt's submit is checked by the daemon.
-    let gate_on =
-        kind == StepKind::Develop && !review_task && !c.alt && c.step.submit_gate == Some(true);
     // A long wait renews the agent's prompt cache or continues in a fresh session (#1525).
     let (gate, checks): (Option<SubmitGate>, Box<dyn CheckHandler>) = if c.alt {
         (None, Box::new(checks))
     } else {
         let checks = Arc::new(checks);
-        let gate = gate_on.then(|| SubmitGate {
+        let suites = session_gate(c, kind, review_task);
+        let gate = (!suites.is_empty()).then(|| SubmitGate {
             checks: checks.clone(),
-            suites: gate_suites(&c.def, &c.step),
+            suites,
             max_reds: gate_max_reds(&c.step),
             reds: Default::default(),
             note_file: dir.join(format!("submit-gate-r{}.txt", c.run.0)),
