@@ -22,7 +22,9 @@
 //! and `manual` (the owner held it). `credits` (a credits account used up its prepaid
 //! amount for the cycle) ends by itself on the next cycle day. `budget` and `manual` end only when the
 //! owner releases the account (or, for a manual hold given a duration, when it
-//! runs out).
+//! runs out). `stopped` (task 4779: the owner stopped the local model's server) is no outage:
+//! nothing alerts or probes it on the backoff, and it ends when the server answers again. A
+//! pause in force at the stop, or made during it, is kept inside it and comes back then.
 
 use crate::attention::intervene;
 use crate::daemon::{now_ms, Daemon};
@@ -159,6 +161,7 @@ fn label_of(kind: &str) -> &'static str {
         "budget" => "monthly budget reached",
         "credits" => "prepaid credits used up",
         "manual" => "held by the owner",
+        STOPPED => STOPPED_WHY,
         _ => "usage limit",
     }
 }
@@ -185,6 +188,9 @@ pub fn describe_with(h: &AccountHold, now_ms: u64, probe_owner: Option<u64>) -> 
             words::span(u / 1000 - now)
         ),
         Some(_) => format!("{why}, reset due"),
+        None if h.kind == STOPPED => {
+            format!("{why}; `mason provider start {}` starts it", h.account)
+        }
         None if h.kind == "budget" => format!(
             "{why}; raise the budget or `mason account release {}`",
             h.account
@@ -306,7 +312,9 @@ fn put(
         },
         Some(e) => {
             // The owner's holds and the budget are the owner's to lift.
-            if matches!(e.kind.as_str(), "manual" | "budget" | "credits") && e.kind != kind {
+            if matches!(e.kind.as_str(), "manual" | "budget" | "credits" | STOPPED)
+                && e.kind != kind
+            {
                 return;
             }
             match until_ms {
@@ -603,7 +611,9 @@ pub fn in_force(h: &AccountHold, now_ms: u64) -> bool {
 /// Is the hold's check due at `now_ms`: it has no end time, it is not the owner's to lift and
 /// the backoff has passed?
 fn check_due(h: &AccountHold, now_ms: u64) -> bool {
-    h.until_ms.is_none() && !matches!(h.kind.as_str(), "manual" | "budget") && now_ms >= h.probe_ms
+    h.until_ms.is_none()
+        && !matches!(h.kind.as_str(), "manual" | "budget" | STOPPED)
+        && now_ms >= h.probe_ms
 }
 
 /// Is the account waiting for a session to check it: its check is due and `probing` (the task
@@ -736,10 +746,20 @@ fn local_model_gate(d: &Daemon, account: &str) -> Option<Gate> {
             return None;
         }
     }
+    // A server just started is not out because it does not answer yet (task 4779).
+    if old.is_none() && crate::localservice::is_starting(d, account) {
+        return Some(Gate::Wait(format!(
+            "waiting for {account}: its model server is starting"
+        )));
+    }
     let asked = place.and_then(|p| crate::localmodel::probe(&p.endpoint, p.server, &p.model));
     match asked {
         Ok(()) => {
-            if old.is_some() && d.store.clear_account_hold(account).unwrap_or(false) {
+            // The hold as it is now: the owner may have stopped the server during the probe.
+            if old.is_some()
+                && hold_of(d, account).is_some_and(|h| h.kind == "outage")
+                && d.store.clear_account_hold(account).unwrap_or(false)
+            {
                 d.probes.clear(account);
                 changed(d);
             }
@@ -912,7 +932,7 @@ pub fn probe_ok(d: &Daemon, account: &str, task: u64) {
     }
     d.probes.release(account, task);
     if let Some(h) = hold_of(d, account) {
-        if !matches!(h.kind.as_str(), "manual" | "budget")
+        if !matches!(h.kind.as_str(), "manual" | "budget" | STOPPED)
             && d.store.clear_account_hold(account).unwrap_or(false)
         {
             changed(d);
@@ -929,7 +949,7 @@ pub fn session_ended(d: &Daemon, account: &str, task: u64, refused: bool) {
     d.probes.release(account, task);
     if !refused {
         if let Some(h) = hold_of(d, account) {
-            if !matches!(h.kind.as_str(), "manual" | "budget")
+            if !matches!(h.kind.as_str(), "manual" | "budget" | STOPPED)
                 && d.store.clear_account_hold(account).unwrap_or(false)
             {
                 changed(d);
@@ -950,6 +970,25 @@ pub fn release(d: &Daemon, account: &str, who: &str) -> Result<bool, String> {
     let Some(h) = hold_of(d, account) else {
         return Ok(false);
     };
+    if h.kind == STOPPED && a.service.is_some() {
+        // Resuming lifts a pause kept inside the stop; the server stays the owner's to start.
+        let Some((head, _)) = h.why.split_once(ALSO) else {
+            return Err(format!(
+                "the server of {account} is stopped; `mason provider start {account}` starts it"
+            ));
+        };
+        let why = head.to_string();
+        d.store
+            .put_account_hold(AccountHold {
+                why,
+                backoff_ms: 0,
+                ..h.clone()
+            })
+            .map_err(|e| e.to_string())?;
+        intervene(d, "account_release", None, who, account, "manual");
+        changed(d);
+        return Ok(true);
+    }
     let _ = d.store.clear_account_hold(account);
     d.probes.clear(account);
     if h.kind == "budget" && a.monthly_budget_usd.is_some() {
@@ -1005,21 +1044,133 @@ fn put_manual(
     } else {
         format!("{head}: {reason}")
     };
-    d.store
-        .put_account_hold(AccountHold {
+    let until_ms = for_secs.map(|s| now + s * 1000);
+    let hold = match hold_of(d, account).filter(|h| h.kind == STOPPED) {
+        // A stopped server stays stopped; the pause is kept inside the stop.
+        Some(h) => {
+            let head = h.why.split_once(ALSO).map_or(h.why.as_str(), |x| x.0);
+            AccountHold {
+                why: format!("{head}{ALSO}{why}"),
+                backoff_ms: until_ms.unwrap_or(0),
+                ..h
+            }
+        }
+        None => AccountHold {
             account: account.into(),
             kind: "manual".into(),
             why,
             since_ms: now,
-            until_ms: for_secs.map(|s| now + s * 1000),
+            until_ms,
             backoff_ms: 0,
             probe_ms: 0,
             by: who.into(),
-        })
-        .map_err(|e| e.to_string())?;
+        },
+    };
+    d.store.put_account_hold(hold).map_err(|e| e.to_string())?;
     intervene(d, "account_hold", None, who, account, reason);
     changed(d);
     Ok(())
+}
+
+// ---- a server the owner stopped (task 4779) ----
+
+/// The kind of the hold on an account whose server the owner stopped.
+pub const STOPPED: &str = "stopped";
+const STOPPED_WHY: &str = "stopped by the owner";
+const STOPPING_WHY: &str = "stopped by the owner, the server stops when its sessions end";
+/// Between the stop's words and those of a pause kept inside it (its end is in `backoff_ms`).
+const ALSO: &str = "; also ";
+
+/// The owner stopped the server of `account`; `waiting`: it runs until its sessions end.
+pub(crate) fn hold_stopped(d: &Daemon, account: &str, waiting: bool, who: &str) {
+    let now = now_ms();
+    let old = hold_of(d, account);
+    let head = if waiting { STOPPING_WHY } else { STOPPED_WHY };
+    let (pause, pause_until) = match &old {
+        Some(h) if h.kind == "manual" => (Some(h.why.clone()), h.until_ms.unwrap_or(0)),
+        Some(h) if h.kind == STOPPED => (
+            h.why.split_once(ALSO).map(|x| x.1.to_string()),
+            h.backoff_ms,
+        ),
+        _ => (None, 0),
+    };
+    let why = match pause {
+        Some(p) => format!("{head}{ALSO}{p}"),
+        None => head.to_string(),
+    };
+    let new = AccountHold {
+        account: account.into(),
+        kind: STOPPED.into(),
+        why,
+        since_ms: old.map_or(now, |h| if h.kind == STOPPED { h.since_ms } else { now }),
+        until_ms: None,
+        backoff_ms: pause_until,
+        probe_ms: 0,
+        by: who.into(),
+    };
+    if let Err(e) = d.store.put_account_hold(new) {
+        tracing::warn!(account, "cannot store the account hold: {e}");
+        return;
+    }
+    d.probes.clear(account);
+    changed(d);
+}
+
+/// Is the account's server stopped by the owner, or waiting to be?
+pub(crate) fn is_stopped(d: &Daemon, account: &str) -> bool {
+    hold_of(d, account).is_some_and(|h| h.kind == STOPPED)
+}
+
+/// Is the account's server waiting for its sessions to end before it stops?
+pub(crate) fn is_stopping(d: &Daemon, account: &str) -> bool {
+    hold_of(d, account).is_some_and(|h| h.kind == STOPPED && h.why.starts_with(STOPPING_WHY))
+}
+
+/// End the stop's hold, bringing back a pause that was kept inside it.
+fn end_stop(d: &Daemon, h: AccountHold) {
+    let pause = h.why.split_once(ALSO).map(|x| x.1.to_string());
+    let until = (h.backoff_ms > 0).then_some(h.backoff_ms);
+    let done = match pause.filter(|_| until.is_none_or(|u| u > now_ms())) {
+        Some(why) => d
+            .store
+            .put_account_hold(AccountHold {
+                kind: "manual".into(),
+                why,
+                until_ms: until,
+                backoff_ms: 0,
+                ..h.clone()
+            })
+            .is_ok(),
+        None => d.store.clear_account_hold(&h.account).unwrap_or(false),
+    };
+    if done {
+        d.probes.clear(&h.account);
+        changed(d);
+    }
+}
+
+/// The owner started the server again before it was stopped.
+pub(crate) fn cancel_stop(d: &Daemon, account: &str) {
+    if let Some(h) = hold_of(d, account).filter(|h| h.kind == STOPPED) {
+        end_stop(d, h);
+    }
+}
+
+/// The server of `account` answers: its stop is over; `outage_too` (it was just started): so
+/// is an outage.
+pub(crate) fn server_answered(d: &Daemon, account: &str, outage_too: bool) {
+    let Some(h) = hold_of(d, account) else {
+        return;
+    };
+    if h.kind == STOPPED {
+        end_stop(d, h);
+    } else if outage_too
+        && h.kind == "outage"
+        && d.store.clear_account_hold(account).unwrap_or(false)
+    {
+        d.probes.clear(account);
+        changed(d);
+    }
 }
 
 // ---- telling the owner ----
@@ -1048,7 +1199,8 @@ pub fn alerts(d: &Daemon) -> Vec<(String, String, String)> {
         }
     }
     for h in d.store.account_holds().unwrap_or_default() {
-        if !in_force(&h, now) {
+        // What the owner stopped is nothing to tell the owner about (task 4779).
+        if !in_force(&h, now) || h.kind == STOPPED {
             continue;
         }
         let tail = match h.kind.as_str() {
