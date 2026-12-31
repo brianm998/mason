@@ -38,3 +38,42 @@ fn can_set_priority_follows_the_rule_the_daemon_applies() {
     assert_eq!(d.world().unwrap().tasks[&t].state, State::Canceled);
     assert!(!can(&d));
 }
+
+#[test]
+fn a_monitors_priority_command_changes_a_waiting_task_and_is_refused_for_a_canceled_one() {
+    let s = Scratch::new("true", json!({"steps": {}}));
+    s.write_project("scratch", "true", "");
+    let d = s.start();
+    mason_daemon::attention::pause(&d, "", "claims", "test", 3600).unwrap();
+    let t = file_task(&d, "x");
+    let send = |priority: &str| {
+        let cmd = mason_protocol::Command {
+            id: priority.into(),
+            actor: d.cfg.owner_names[0].clone(),
+            body: Some(mason_protocol::command::Body::SetTaskPriority(
+                mason_protocol::SetTaskPriority {
+                    task: t.0,
+                    priority: priority.into(),
+                },
+            )),
+            ..Default::default()
+        };
+        tokio::runtime::Builder::new_current_thread()
+            .enable_all()
+            .build()
+            .unwrap()
+            .block_on(mason_daemon::ws::run_command(&d, cmd))
+    };
+    let r = send("urgent");
+    assert!(r.ok, "{}", r.error);
+    assert_eq!(task_of(&d, t).priority, Priority::Urgent);
+    d.emit(EventKind::Canceled {
+        task: t,
+        delete_branch: false,
+    })
+    .unwrap();
+    let r = send("low");
+    assert!(!r.ok);
+    assert!(r.error.contains("is over"), "{}", r.error);
+    assert_eq!(task_of(&d, t).priority, Priority::Urgent);
+}

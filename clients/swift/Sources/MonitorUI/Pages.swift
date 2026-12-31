@@ -2126,7 +2126,8 @@ struct StandingNotice: View {
 
 /// The detail page's "Priority" row: a menu while the daemon accepts a change and the viewer is the
 /// owner, plain text otherwise. It shows `TaskRow.priority` only: a choice sends the command and the
-/// row follows the daemon's next update; a refusal shows the daemon's message.
+/// row follows the daemon's next update. While the command is pending the menu is disabled and says
+/// so; a refusal shows the daemon's message.
 struct TaskPriorityRow: View {
     @Environment(\.theme) private var theme
     let model: MonitorModel
@@ -2160,11 +2161,16 @@ struct TaskPriorityRow: View {
                         .foregroundStyle(theme.priorityColor(level))
                 }
                 .fixedSize()
+                .disabled(model.pendingLabel(task: task, action: "set_priority") != nil)
                 .accessibilityIdentifier("detail:priority-menu")
             } else {
                 Text(TaskPriorityLevel.title(level)).font(theme.body(.semibold))
                     .foregroundStyle(theme.priorityColor(level))
                     .accessibilityIdentifier("detail:priority")
+            }
+            if let p = model.pendingLabel(task: task, action: "set_priority") {
+                Text(p).font(theme.small()).foregroundStyle(theme.muted)
+                    .accessibilityIdentifier("detail:priority-pending")
             }
             if let e = model.actionErrors[task], !e.isEmpty {
                 Text(e).font(theme.small()).foregroundStyle(theme.attention)
