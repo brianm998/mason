@@ -51,6 +51,38 @@ final class TopBarFitTests: XCTestCase {
         NSHostingController(rootView: TopBar(model: model).environment(\.theme, Theme(dark: false, scale: 1)))
     }
 
+    /// #4866: a project change empties the counts, so `ViewThatFits` may swap the bar's form and
+    /// drop the old picker; the new views must be asked for all the same.
+    func testAProjectChangeAsksOnceAtEveryBarWidth() {
+        for width: CGFloat in [1000, 1200, 1400, 2000] {
+            let model = crowdedModel(attention: 3)
+            var header = model.header!
+            header.counts = header.counts.map { var c = $0; c.count = max(c.count, 1); return c }
+            model.header = header
+            var asked: [String] = []
+            model.subscribe = { asked.append(model.project) }
+            let view = NSHostingView(rootView: AnyView(TopBar(model: model).environment(\.theme, Theme(dark: false, scale: 1))))
+            view.frame = NSRect(x: 0, y: 0, width: width, height: 400)
+            // A window that is never ordered in: a window-less host evaluates no bodies on the CI runner.
+            let window = NSWindow(contentRect: view.frame, styleMask: [.titled], backing: .buffered, defer: true)
+            window.isReleasedWhenClosed = false
+            window.contentView = view
+            func settle() {
+                for _ in 0..<5 {
+                    view.layoutSubtreeIfNeeded()
+                    if let rep = view.bitmapImageRepForCachingDisplay(in: view.bounds) { view.cacheDisplay(in: view.bounds, to: rep) }
+                    RunLoop.main.run(until: Date().addingTimeInterval(0.02))
+                }
+            }
+            settle()
+            asked = []
+            model.project = "mason"
+            settle()
+            XCTAssertEqual(asked, ["mason"], "\(width) pt")
+            window.contentView = nil
+        }
+    }
+
     func testCrowdedTopBarFitsTheMainWindowMinimum() {
         for attention: UInt32 in [0, 3] {
             // Width 0 asks for the least the bar can be: the text may truncate, nothing else gives.

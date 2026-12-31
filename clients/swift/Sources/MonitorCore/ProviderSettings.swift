@@ -202,7 +202,6 @@ extension MonitorModel {
     public func openProjectSettings(_ p: String) {
         providerSettingsOpen = false
         project = p
-        subscribe?()
         go(.settings)
     }
 
