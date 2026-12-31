@@ -142,6 +142,21 @@ final class PhoneCompactPagesTests: XCTestCase {
         return m
     }
 
+    /// The named frames of a view laid out in a hosting view that is never put in a window.
+    private func frames<V: View>(_ view: V, width: CGFloat) -> [String: CGRect] {
+        var got: [String: CGRect] = [:]
+        let host = NSHostingView(rootView: AnyView(
+            view.environment(\.theme, Theme(dark: false, scale: 1)).environment(\.features, .phone)
+                .frame(width: width, height: 3000)
+                .onPreferenceChange(LayoutFrames.self) { got = $0 }))
+        host.frame = CGRect(x: 0, y: 0, width: width, height: 3000)
+        for _ in 0..<8 {
+            host.layoutSubtreeIfNeeded()
+            RunLoop.main.run(until: Date().addingTimeInterval(0.03))
+        }
+        return got
+    }
+
     func testProjectsPageFitsTheScreen() {
         let m = projectsModel()
         let cards = m.projectCards?.cards ?? []
@@ -154,10 +169,18 @@ final class PhoneCompactPagesTests: XCTestCase {
         for (i, c) in m.projectCardContents.enumerated() {
             check("card \(c.project)", ProjectCardView(model: m, content: c, card: cards[i]).environment(\.features, .phone))
         }
-        // The column takes the width it is given (the landscape split's right pane).
-        XCTAssertEqual(needed(grid(compact: true), width: 600, dark: false).width, 600, accuracy: 0.5)
-        // The measure sees the Mac's fixed card width, so the checks above can fail.
-        XCTAssertGreaterThan(needed(grid(compact: false), width: 375, dark: false).width, 375.5)
+        // A lazy grid answers any proposed width, so the cards' own laid-out frames are read: each
+        // is as wide as the screen (or the landscape split's right pane) less the page padding.
+        let pad = Theme(dark: false, scale: 1).spacingLarge
+        for width in widths + [600] {
+            let f = frames(ProjectsPage(model: m, compact: true), width: width)
+            for c in cards {
+                XCTAssertEqual(f["card:\(c.project)"]?.width ?? 0, width - 2 * pad, accuracy: 0.5, "\(c.project) at \(width)")
+            }
+        }
+        // The Mac's fixed width does not fit a phone, so the measure above can fail.
+        let mac = frames(ProjectsPage(model: m), width: 375)
+        XCTAssertGreaterThan(mac["card:green"]?.width ?? 0, 375)
 
         // The sheets a card opens.
         m.openProblemSheet(project: "a-project-with-a-long-name", key: "k", diagnosis: 5)
