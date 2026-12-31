@@ -311,7 +311,9 @@ fn explore_anyway_before_a_task_starts_and_after_it_skipped_exploring() {
     assert_eq!(task_of(&d2, u).route, Some(Route::Flag));
     // Developing is entered before the host launches, and a running host has not committed
     // yet: wait for both, so the stop cannot land before the commit.
-    wait_for("the first develop turn to commit", 60, || committed.exists());
+    wait_for("the first develop turn to commit", 60, || {
+        committed.exists()
+    });
     // The old host is remembered by id: its replacement is a session host of the same task,
     // so a count of the task's hosts cannot tell whether the old one was stopped.
     let mut old = Vec::new();
