@@ -1390,6 +1390,7 @@ mod tests {
             &proj(),
             None,
             Earlier::default(),
+            &[],
             fx()
         )
         .contains("You are developing"));
@@ -1431,7 +1432,6 @@ mod tests {
                 tried: Some(&block),
             },
             &[],
-                        &[],
             fx(),
         );
         let at = |s: &str| p.find(s).unwrap_or_else(|| panic!("no {s:?} in {p}"));

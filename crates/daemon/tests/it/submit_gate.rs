@@ -222,7 +222,10 @@ fn a_gate_that_lists_its_suites_runs_only_those_and_a_red_in_one_refuses_the_sub
     // is always red, so had the gate run it the fixed submit would have been refused too, and
     // the note would name it.
     let note = fx.gate_note();
-    assert!(note.contains("fmt") && !note.contains("unit-check"), "{note}");
+    assert!(
+        note.contains("fmt") && !note.contains("unit-check"),
+        "{note}"
+    );
     let notes = fx.test_notes_with("green at the submit gate on this tree, not run again");
     assert!(
         notes.contains("fmt: green at the submit gate on this tree, not run again"),
