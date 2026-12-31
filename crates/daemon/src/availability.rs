@@ -113,7 +113,7 @@ pub fn availability(f: &Facts) -> Availability {
         let state = match h.kind.as_str() {
             "outage" => State::Down,
             "credentials" => State::NotLoggedIn,
-            "manual" | "budget" => State::Paused,
+            "manual" | "budget" | "stopped" => State::Paused,
             _ => State::Waiting,
         };
         let reason = if h.why.is_empty() {
@@ -233,6 +233,7 @@ mod tests {
             ("outage", State::Down),
             ("credentials", State::NotLoggedIn),
             ("manual", State::Paused),
+            ("stopped", State::Paused),
             ("budget", State::Paused),
         ] {
             let h = hold(kind, Some(NOW + 5000));

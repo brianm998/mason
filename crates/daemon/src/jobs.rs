@@ -924,7 +924,11 @@ fn lease_after_recovery(c: &Ctx) -> Result<(), ()> {
         // A recovered session waiting at a held account is a provider wait like any other: it
         // is recorded (so `task move`, the offer and `[llm] move_after` see it after a restart),
         // but a pause does not cut a running session off by itself.
-        wait_open_with(c, !c.alt, false)?;
+        // A server the owner asked to stop waits for its running sessions, this one included
+        // (task 4779).
+        if !crate::holds::is_stopping(&c.d, &c.project.account) {
+            wait_open_with(c, !c.alt, false)?;
+        }
         if !still_open(c) {
             c.release_lease();
             return Err(());
@@ -947,10 +951,12 @@ fn lease_after_recovery(c: &Ctx) -> Result<(), ()> {
             }
             Err(_) => return Err(()),
         }
-        if matches!(
-            crate::holds::gate(&c.d, &c.project.account, c.task.0),
-            crate::holds::Gate::Wait(_)
-        ) {
+        if !crate::holds::is_stopping(&c.d, &c.project.account)
+            && matches!(
+                crate::holds::gate(&c.d, &c.project.account, c.task.0),
+                crate::holds::Gate::Wait(_)
+            )
+        {
             c.release_lease();
             continue;
         }

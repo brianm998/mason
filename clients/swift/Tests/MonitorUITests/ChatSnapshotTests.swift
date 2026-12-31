@@ -1,7 +1,7 @@
 // SPDX-License-Identifier: GPL-3.0-or-later
 
 import AppKit
-import MonitorCore
+@testable import MonitorCore
 import SwiftUI
 import XCTest
 
@@ -149,6 +149,91 @@ final class ChatSnapshotTests: XCTestCase {
         }
         guard let jump = transcript(up), let pinned = transcript(ChatFollow()) else { return XCTFail("did not render") }
         XCTAssertNotEqual(jump, pinned)
+    }
+
+    // MARK: the sheet's layout (task 4809)
+
+    private static let longTitle = String(repeating: "Set up CI for keylapse with every runner it needs ", count: 4)
+
+    private func longSession() -> MonitorModel {
+        let rows = (1...60).map { #"{"id":\#($0),"role":"agent","kind":"agent","text":"line \#($0)"}"# }
+        return model(#"{"session":{"id":7,"kind":"task","state":"open","working":false,"account":"work","provider":"claude","model":"sonnet","access":"write","messages":[\#(rows.joined(separator: ","))]}}"#)
+    }
+
+    /// A first owner message long enough to make the header two lines.
+    private func twoLineHeader() -> MonitorModel {
+        let m = longSession()
+        m.ownerSession?.model = Self.longTitle
+        return m
+    }
+
+    private final class Frames { var all: [ChatSheetPart: CGRect] = [:] }
+
+    /// The Mac sheet in an offscreen host. A nil height takes the sheet's own fitting height.
+    private func layout(_ m: MonitorModel, scale: Double = 1, height: CGFloat?) -> (CGFloat, [ChatSheetPart: CGRect]) {
+        let seen = Frames()
+        let host = NSHostingView(rootView: OwnerSessionSheet(model: m)
+            .environment(\.features, .mac)
+            .environment(\.theme, Theme(dark: false, scale: scale))
+            .environment(\.chatLazy, false)
+            .onPreferenceChange(ChatSheetFramesKey.self) { value in MainActor.assumeIsolated { seen.all = value } })
+        let h = height ?? host.fittingSize.height
+        host.frame = CGRect(x: 0, y: 0, width: 600, height: h)
+        for _ in 0..<3 {
+            host.layoutSubtreeIfNeeded()
+            RunLoop.main.run(until: Date(timeIntervalSinceNow: 0.02))
+        }
+        return (h, seen.all)
+    }
+
+    private func assertInside(
+        _ parts: [ChatSheetPart], _ frames: [ChatSheetPart: CGRect], height: CGFloat, _ name: String,
+        line: UInt = #line
+    ) {
+        let bounds = CGRect(x: 0, y: 0, width: 600, height: height).insetBy(dx: -0.5, dy: -0.5)
+        for part in parts {
+            guard let f = frames[part] else { XCTFail("\(name): no \(part)", line: line); continue }
+            XCTAssertGreaterThan(f.height, 0, "\(name): \(part)", line: line)
+            XCTAssertTrue(bounds.contains(f), "\(name): \(part) at \(f) is outside \(bounds)", line: line)
+        }
+    }
+
+    func testCloseStaysInsideTheSheetAtItsMinimumSize() {
+        let draft = longSession()
+        draft.chatComposer.draft = String(repeating: "a line\n", count: 20)
+        draft.chatComposer.queue("one more thing", answers: nil)
+        draft.chatComposer.queue("and another", answers: nil)
+        draft.ownerSessionError = "The message was not sent."
+        let cases: [(String, MonitorModel, Double)] = [
+            ("long transcript", longSession(), 1),
+            ("two-line header", twoLineHeader(), 1),
+            ("larger text", twoLineHeader(), 1.6),
+            ("draft, queue and error", draft, 1.3),
+            ("choices card", withRows(Self.card), 2),
+        ]
+        for (name, m, scale) in cases {
+            let (h, frames) = layout(m, scale: scale, height: 520)
+            assertInside([.header, .close, .buttons], frames, height: h, name)
+        }
+    }
+
+    func testTheSheetAsksForRoomForAllItsContent() {
+        func check(_ name: String, _ m: MonitorModel, scale: Double = 1) -> CGFloat {
+            let (h, frames) = layout(m, scale: scale, height: nil)
+            let order: [ChatSheetPart] = [.header, .transcript, .composer, .buttons]
+            assertInside(order + [.close], frames, height: h, name)
+            XCTAssertGreaterThanOrEqual(frames[.transcript]?.height ?? 0, ChatTranscriptView.normalHeight - 0.5, name)
+            for (above, below) in zip(order, order.dropFirst()) {
+                XCTAssertLessThanOrEqual(frames[above]?.maxY ?? 0, (frames[below]?.minY ?? 0) + 0.5, "\(name): \(above) over \(below)")
+            }
+            return h
+        }
+        let plain = check("plain", longSession(), scale: 1.3)
+        XCTAssertGreaterThan(check("two-line header", twoLineHeader(), scale: 1.3), plain)
+        let queued = longSession()
+        for i in 1...3 { queued.chatComposer.queue("queued \(i)", answers: nil) }
+        XCTAssertGreaterThan(check("queued", queued, scale: 1.3), plain)
+        XCTAssertGreaterThan(check("larger text", longSession(), scale: 1.6), plain)
     }
 
     // MARK: choices card and suggestion (task 2266)
