@@ -1106,7 +1106,7 @@ fn run_suite_credited(
         .then(|| adopt_earlier_green(who, c_repo, def, orig_suite, tree))
         .flatten();
     // Identical code never tests twice.
-    if let Some((executed, _, task)) = (!who.fresh)
+    if let Some((executed, _, task)) = (!who.fresh && !evidence::is_ledger_run(&suite.name))
         .then(|| d.store.evidence(&tree.tree, &suite.name).ok().flatten())
         .flatten()
     {
