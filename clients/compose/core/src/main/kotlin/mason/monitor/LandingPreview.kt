@@ -7,7 +7,7 @@ import mason.v1.TaskLanding
 /**
  * The bounded preview of the Landing page shown on Home. The desktop's Home draws [Project.problems],
  * [Project.batches], the two counts and [idleLine] (#4288); the Android phone's draws the lines and task
- * rows ([Project.batchSummaries], [Project.attentionLines], [Project.tasks], [waitingLine]).
+ * rows ([Project.batchSummaries], [Project.batchIds], [Project.attentionLines], [Project.tasks], [waitingLine]).
  */
 class LandingPreview(cards: List<ProjectLanding>) {
     companion object {
@@ -47,6 +47,8 @@ class LandingPreview(cards: List<ProjectLanding>) {
             val count = "${ids.size} task${if (ids.size == 1) "" else "s"}"
             listOf("Batch #${batch.id}", phase, count).filter { it.isNotEmpty() }.joinToString(" · ")
         }
+        /** The batch each line of [batchSummaries] is about, in the same order. */
+        val batchIds = lines.map { (batch, _) -> batch.id }
         private val taskIds = lines.flatMap { it.second }
         val tasks: List<TaskLanding> = taskIds.take(4).map { id ->
             card.items.firstOrNull { it.task == id }
