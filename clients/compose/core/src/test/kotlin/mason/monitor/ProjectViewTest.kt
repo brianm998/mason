@@ -1,6 +1,9 @@
 // SPDX-License-Identifier: GPL-3.0-or-later
 package mason.monitor
 
+import mason.v1.CiStatus
+import mason.v1.FlakyTest
+import mason.v1.FlakyTests
 import mason.v1.ProjectCard
 import mason.v1.ProjectHealth
 import mason.v1.ProjectReleaseCard
@@ -53,6 +56,45 @@ class ProjectViewTest {
         assertEquals("2 tasks failed", e.healthLine)
         assertEquals("mason://section/failed", e.healthOpen)
         assertEquals("2 tasks failed", ProjectCardContent.of(card(active = false, level = "warn"), true).healthLine)
+    }
+
+    @Test fun flakyTestsAreAWarningBesideAGreenCi() {
+        fun test(cause: String) = FlakyTest(suite = "cargo-workspace", test = "it::slow", flakes = 3, last_seen_ms = 1_000, fix_task = 7, fix_state = "developing", cause = cause)
+        val line = "1 flaky test being fixed on develop (#7)"
+        val c = card().copy(
+            ci = CiStatus(state = "green"), develop_confirming = "confirming",
+            develop_flaky = FlakyTests(line = line, tests = listOf(test("race"), test("test"), test("outside"), test("unknown"), test("cosmic"))),
+        )
+        val v = ProjectCardContent.of(c, true, nowMs = 7_201_000)
+        assertEquals("Main tests green", v.mainGreen)
+        assertEquals("\u26A0\uFE0E $line", v.flaky?.line)
+        assertEquals("confirming", v.confirming)
+        assertEquals(ProjectCardTone.OK, v.tone)
+        assertEquals(CiCardTone.GREEN, v.ci.tone)
+        val rows = v.flaky!!.rows
+        assertEquals(
+            listOf("Race in the code", "The test itself", "Outside the code", "Cause not known yet", "Cause not known yet"),
+            rows.map { it.cause },
+        )
+        assertEquals("flaked in 3 tasks in 7 days", rows[0].flaked)
+        assertEquals("last seen 2 h ago", rows[0].lastSeen)
+        assertEquals("developing", rows[0].fixText)
+        assertEquals("", rows[0].quarantined)
+        val held = FlakyText.row(FlakyTest(flakes = 1, by_person = true), 0)
+        assertEquals("flaked in 1 task in 7 days", held.flaked)
+        assertEquals("no fix task", held.fixText)
+        assertEquals("", held.lastSeen)
+        assertEquals("Quarantined by a person", held.quarantined)
+        for (state in listOf("red", "running", "unknown", "warn", "none")) {
+            val other = ProjectCardContent.of(c.copy(ci = CiStatus(state = state)), true)
+            assertNull(other.mainGreen, state)
+            assertEquals(v.flaky?.line, other.flaky?.line)
+        }
+        // An older daemon, or no flaky tests: nothing.
+        val none = ProjectCardContent.of(card().copy(ci = CiStatus(state = "green")), true)
+        assertNull(none.flaky)
+        assertNull(none.mainGreen)
+        assertNull(none.confirming)
     }
 
     @Test fun unknownReleaseStateOffersNoSetup() {

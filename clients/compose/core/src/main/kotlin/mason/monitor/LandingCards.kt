@@ -112,6 +112,9 @@ object LandingCards {
     /** "2 fixed tests being confirmed on develop (#7 17/20, #9 1/20)" (#4728), or null when none is. */
     fun developConfirming(c: ProjectLanding): String? = c.develop_confirming.ifEmpty { null }
 
+    /** "4 flaky tests being fixed on develop (#7, #9)" behind the warning sign (decision 4575), or null when none is. */
+    fun developFlaky(c: ProjectLanding): String? = FlakyText.of(c.develop_flaky, 0)?.line
+
     /** The page line about a drain holding landing, or null when none runs. */
     fun drainLine(v: LandingView): String? = v.drain.ifEmpty { null }
 
@@ -258,7 +261,7 @@ object LandingCards {
     }
 
     // ---- a project's problems (#4284) ----
-    enum class ProblemKind { Drain, DevelopRed, DevelopConfirming, Freeze, Hold, Settings }
+    enum class ProblemKind { Drain, DevelopRed, DevelopFlaky, DevelopConfirming, Freeze, Hold, Settings }
 
     /**
      * One thing wrong (or being confirmed) with a project: its card says it on one line, cut where it
@@ -267,8 +270,10 @@ object LandingCards {
     data class Problem(val kind: ProblemKind, val key: String, val full: String) {
         /** The card's line: the whole text with its line breaks taken out. */
         val line: String get() = full.lines().filter { it.isNotEmpty() }.joinToString(" · ")
-        /** Drawn in the attention colour; a confirmation is only news. */
-        val attention: Boolean get() = kind != ProblemKind.DevelopConfirming
+        /** Drawn in the attention colour; a confirmation is only news and flaky tests are a warning. */
+        val attention: Boolean get() = kind != ProblemKind.DevelopConfirming && !warning
+        /** Drawn in the warning colour; its text starts with the warning sign. */
+        val warning: Boolean get() = kind == ProblemKind.DevelopFlaky
     }
 
     /** The project's problems, in the order they are drawn. A hold that only repeats a freeze is left out. */
@@ -278,6 +283,7 @@ object LandingCards {
         }
         add(ProblemKind.Drain, drainHold(c))
         add(ProblemKind.DevelopRed, developRed(c))
+        add(ProblemKind.DevelopFlaky, developFlaky(c))
         add(ProblemKind.DevelopConfirming, developConfirming(c))
         c.freezes.forEachIndexed { n, f ->
             add(ProblemKind.Freeze, (listOf("Frozen: ${f.reason}") + freezeLines(f)).joinToString("\n"), n)

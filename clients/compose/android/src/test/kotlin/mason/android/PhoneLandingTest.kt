@@ -31,6 +31,7 @@ import mason.monitor.canLandNow
 import mason.v1.BatchDetail
 import mason.v1.BatchLine
 import mason.v1.Command
+import mason.v1.FlakyTests
 import mason.v1.LandingView
 import mason.v1.PlannedGroup
 import mason.v1.ProjectLanding
@@ -68,6 +69,18 @@ class PhoneLandingTest {
         val kinds = items.map { it::class.simpleName }
         assertTrue(kinds.indexOf("Problem") < kinds.indexOf("Batch") && kinds.indexOf("Batch") < kinds.indexOf("Planned"))
         assertTrue("is PhoneLandingItem.Batch -> BatchCardRow(item.card)" in page)
+    }
+
+    @Test fun flakyTestsAreAWarningLineThatOpensTheList() {
+        val items = phoneLandingItems(LandingView(cards = listOf(
+            ProjectLanding(project = "alpha", batches = listOf(batch(1)), develop_flaky = FlakyTests(line = "2 flaky tests on develop")),
+        ))).map { it.second }
+        val line = items.filterIsInstance<PhoneLandingItem.Problem>().single().problem
+        assertTrue(line.warning)
+        assertFalse(line.attention)
+        assertEquals("\u26A0\uFE0E 2 flaky tests on develop", line.line)
+        assertTrue("if (item.problem.warning) {" in page && "PhoneFlakyLine(item.problem.line" in page)
+        assertTrue("if (p.warning)" in page && "PhoneFlakySheet(it," in page)
     }
 
     @Test fun tappingABatchCardOpensItsPageAndBackReturns() {

@@ -3,6 +3,7 @@ package mason.monitor
 
 import mason.v1.BatchLine
 import mason.v1.DebtLine
+import mason.v1.FlakyTests
 import mason.v1.FreezeLine
 import mason.v1.Blocker
 import mason.v1.KeptApart
@@ -250,6 +251,16 @@ class LandingCardsTest {
         )
         assertEquals("Frozen: static red\nfix task #2 is running\nfailing run: https://example.test/1", p[3].full)
         assertEquals(listOf(true, true, false, true, true, true), p.map { it.attention })
+        assertEquals(List(p.size) { false }, p.map { it.warning })
+        val flaky = LandingCards.problems(c.copy(develop_flaky = FlakyTests(line = "2 flaky tests being fixed on develop (#7)")))
+        assertEquals(
+            listOf("draining", "develop red", "\u26A0\uFE0E 2 flaky tests being fixed on develop (#7)", "confirming"),
+            flaky.take(4).map { it.line },
+        )
+        assertEquals(LandingCards.ProblemKind.DevelopFlaky, flaky[2].kind)
+        assertEquals(listOf(true, true, false, false), flaky.take(4).map { it.attention })
+        assertEquals(listOf(false, false, true, false), flaky.take(4).map { it.warning })
+        assertEquals(null, LandingCards.developFlaky(c.copy(develop_flaky = FlakyTests())))
         assertEquals(null, LandingCards.settingsText(c))
         assertEquals("batch of 3", LandingCards.settingsText(c.copy(mode = "batch of 3")))
         assertEquals("Idle: a, b", LandingCards.idleLine(listOf("a", "b")))
