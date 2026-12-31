@@ -178,9 +178,9 @@ final class PhoneCompactPagesTests: XCTestCase {
                 XCTAssertEqual(f["card:\(c.project)"]?.width ?? 0, width - 2 * pad, accuracy: 0.5, "\(c.project) at \(width)")
             }
         }
-        // The Mac's fixed width does not fit a phone, so the measure above can fail.
-        let mac = frames(ProjectsPage(model: m), width: 375)
-        XCTAssertGreaterThan(mac["card:green"]?.width ?? 0, 375)
+        // The Mac's cards keep one fixed width whatever they are given.
+        let mac = frames(ProjectsPage(model: m), width: 600)
+        XCTAssertEqual(mac["card:green"]?.width ?? 0, CGFloat(LandingCards.initialWidth), accuracy: 0.5)
 
         // The sheets a card opens.
         m.openProblemSheet(project: "a-project-with-a-long-name", key: "k", diagnosis: 5)
