@@ -51,10 +51,14 @@ impl Rig {
             env!("CARGO_BIN_EXE_mason-mcp"),
             self.dir.path().join("state"),
         );
-        a.parent_env = Some(vec![(
-            "PATH".into(),
-            std::env::var("PATH").unwrap_or_default(),
-        )]);
+        a.parent_env = Some(vec![
+            ("PATH".into(), std::env::var("PATH").unwrap_or_default()),
+            // Never the machine's `~/.codex`.
+            (
+                "CODEX_HOME".into(),
+                self.dir.path().join("codex-home").display().to_string(),
+            ),
+        ]);
         Box::new(a)
     }
 
