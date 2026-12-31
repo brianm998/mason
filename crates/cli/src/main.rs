@@ -213,6 +213,8 @@ mason: command-line client for the MASON pipeline
   mason resume [--project P] [--mode M] | mason pause list
   mason provider pause <account> [--for 2h] [--reason R] | mason provider resume <account>
                                       pause an LLM provider (no new session starts on it; running ones finish), or resume it
+  mason provider stop <account> [--now] | mason provider start <account>
+                                      stop or start a local model's server (its `service`); a stop waits for running sessions unless --now
   mason account hold <name> [--for 2h] [--reason R] | mason account release <name>
                                       hold an LLM account by hand, or release a hold now (try again at once)
   mason alerts [--all]                what needs a look right now (and, with --all, what already cleared)

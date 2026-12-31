@@ -10,7 +10,7 @@
 use std::path::{Path, PathBuf};
 
 /// The launchd label (and plist file stem).
-pub const LABEL: &str = "io.github.brianm998.masond";
+pub const LABEL: &str = mason_daemon::localservice::MASOND_LABEL;
 /// The systemd unit file name.
 pub const UNIT: &str = "masond.service";
 /// Every unit this command writes contains this text; it is how we know a unit is ours.

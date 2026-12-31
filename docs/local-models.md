@@ -173,6 +173,53 @@ listener on the endpoint's port (`lsof` on macOS, `/proc` on Linux). Its childre
 A server elsewhere (a `node` account, or an `endpoint` that is not loopback) gives its own figures;
 the process and GPU ones are absent with `on <host>, not measured from here`.
 
+## Stopping and starting the server (macOS)
+
+A local account may name the launchd agent of your user that runs its server:
+
+```toml
+service = "com.example.model-server"   # the file is ~/Library/LaunchAgents/<label>.plist
+```
+
+It is a label, never a command: letters, digits, `.`, `-` and `_`. MASON's own service is
+refused. It needs `server` and a loopback `endpoint`, and only the owner on this Mac can set it
+over the API. Other systems refuse the key.
+
+- `mason provider stop <account> [--now]`: from that moment no new session starts on the account.
+  With sessions running the server is *stopping* and is unloaded (`launchctl bootout`) when the
+  last one ends; `--now` unloads it at once and those sessions end as at an outage. A server
+  started by hand is not launchd's, so it keeps running.
+- `mason provider start <account>`: `launchctl bootstrap`, or `kickstart` (never `-k`) for a
+  loaded agent that is not running. A start while the server is stopping cancels the stop. It is
+  *starting* until the server answers; after 2 minutes it *did not start*, with the reason and the
+  end of the log file the plist names. A running server is left alone.
+
+Accounts that name the same `service` share all of this. A stopped server is not an outage: its
+hold says "stopped by the owner", raises no alert and is not asked again on the backoff. It ends
+when the server answers again for any reason, for example when you start it by hand or at the next
+login: **a stopped server comes back at the next login** when its plist has `RunAtLoad`.
+`mason provider list` and `GET /providers/live` (`server_state`, `server_note`) say the state.
+
+A server that starts at login:
+
+```xml
+<?xml version="1.0" encoding="UTF-8"?>
+<!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
+<plist version="1.0">
+<dict>
+  <key>Label</key><string>com.example.model-server</string>
+  <key>ProgramArguments</key>
+  <array><string>/opt/homebrew/bin/ollama</string><string>serve</string></array>
+  <key>RunAtLoad</key><true/>
+  <key>KeepAlive</key><true/>
+  <key>ProcessType</key><string>Interactive</string>
+  <key>StandardErrorPath</key><string>/Users/you/Library/Logs/model-server.log</string>
+</dict>
+</plist>
+```
+
+`KeepAlive` brings a killed server back, which is why MASON unloads the agent instead.
+
 ## Measuring: `mason provider bench <account>`
 
 For a model account (`server` + `endpoint`, or `node`). It runs, in order:

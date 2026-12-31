@@ -8097,6 +8097,29 @@ public nonisolated struct Mason_V1_ProviderLive: @unchecked Sendable {
     set {_uniqueStorage()._points = newValue}
   }
 
+  /// Task 4779: the owner can stop and start this server (the account names a `service`).
+  public var canControl: Bool {
+    get {_storage._canControl}
+    set {_uniqueStorage()._canControl = newValue}
+  }
+
+  /// "running" | "starting" | "stopping" | "stopped" | "failed"; "" without `service`
+  public var serverState: String {
+    get {_storage._serverState}
+    set {_uniqueStorage()._serverState = newValue}
+  }
+
+  /// one sentence: "stops when 1 session has ended", "did not start: ..."
+  public var serverNote: String {
+    get {_storage._serverNote}
+    set {_uniqueStorage()._serverNote = newValue}
+  }
+
+  public var sessionsRunning: UInt32 {
+    get {_storage._sessionsRunning}
+    set {_uniqueStorage()._sessionsRunning = newValue}
+  }
+
   public var unknownFields = SwiftProtobuf.UnknownStorage()
 
   public init() {}
@@ -23347,7 +23370,7 @@ nonisolated extension Mason_V1_ProviderLivePoint: SwiftProtobuf.Message, SwiftPr
 
 nonisolated extension Mason_V1_ProviderLive: SwiftProtobuf.Message, SwiftProtobuf._MessageImplementationBase, SwiftProtobuf._ProtoNameProviding {
   public static let protoMessageName: String = _protobuf_package + ".ProviderLive"
-  public static let _protobuf_nameMap = SwiftProtobuf._NameMap(bytecode: "\0\u{1}name\0\u{1}up\0\u{3}down_reason\0\u{3}at_ms\0\u{1}age\0\u{3}has_model_loaded\0\u{3}model_loaded\0\u{3}loaded_models\0\u{3}has_uptime\0\u{3}uptime_seconds\0\u{3}has_requests_running\0\u{3}requests_running\0\u{3}has_requests_waiting\0\u{3}requests_waiting\0\u{3}has_memory_used\0\u{3}memory_used_bytes\0\u{3}has_memory_max\0\u{3}memory_max_bytes\0\u{3}has_generation_tps\0\u{3}generation_tps\0\u{3}has_prompt_tps\0\u{3}prompt_tps\0\u{3}has_last_generation_tps\0\u{3}last_generation_tps\0\u{3}has_last_prompt_tps\0\u{3}last_prompt_tps\0\u{3}has_cache_share\0\u{3}cache_share\0\u{3}has_cpu\0\u{3}cpu_percent\0\u{3}cpu_cores_used\0\u{1}cores\0\u{3}has_process_memory\0\u{3}process_memory_bytes\0\u{3}has_gpu\0\u{3}gpu_percent\0\u{3}not_measured_reason\0\u{3}has_machine_gpu\0\u{3}machine_gpu_percent\0\u{3}has_context\0\u{3}context_used\0\u{3}context_limit\0\u{3}shared_with\0\u{1}points\0")
+  public static let _protobuf_nameMap = SwiftProtobuf._NameMap(bytecode: "\0\u{1}name\0\u{1}up\0\u{3}down_reason\0\u{3}at_ms\0\u{1}age\0\u{3}has_model_loaded\0\u{3}model_loaded\0\u{3}loaded_models\0\u{3}has_uptime\0\u{3}uptime_seconds\0\u{3}has_requests_running\0\u{3}requests_running\0\u{3}has_requests_waiting\0\u{3}requests_waiting\0\u{3}has_memory_used\0\u{3}memory_used_bytes\0\u{3}has_memory_max\0\u{3}memory_max_bytes\0\u{3}has_generation_tps\0\u{3}generation_tps\0\u{3}has_prompt_tps\0\u{3}prompt_tps\0\u{3}has_last_generation_tps\0\u{3}last_generation_tps\0\u{3}has_last_prompt_tps\0\u{3}last_prompt_tps\0\u{3}has_cache_share\0\u{3}cache_share\0\u{3}has_cpu\0\u{3}cpu_percent\0\u{3}cpu_cores_used\0\u{1}cores\0\u{3}has_process_memory\0\u{3}process_memory_bytes\0\u{3}has_gpu\0\u{3}gpu_percent\0\u{3}not_measured_reason\0\u{3}has_machine_gpu\0\u{3}machine_gpu_percent\0\u{3}has_context\0\u{3}context_used\0\u{3}context_limit\0\u{3}shared_with\0\u{1}points\0\u{3}can_control\0\u{3}server_state\0\u{3}server_note\0\u{3}sessions_running\0")
 
   fileprivate class _StorageClass {
     var _name: String = String()
@@ -23394,6 +23417,10 @@ nonisolated extension Mason_V1_ProviderLive: SwiftProtobuf.Message, SwiftProtobu
     var _contextLimit: UInt64 = 0
     var _sharedWith: [String] = []
     var _points: [Mason_V1_ProviderLivePoint] = []
+    var _canControl: Bool = false
+    var _serverState: String = String()
+    var _serverNote: String = String()
+    var _sessionsRunning: UInt32 = 0
 
       // This property is used as the initial default value for new instances of the type.
       // The type itself is protecting the reference to its storage via CoW semantics.
@@ -23448,6 +23475,10 @@ nonisolated extension Mason_V1_ProviderLive: SwiftProtobuf.Message, SwiftProtobu
       _contextLimit = source._contextLimit
       _sharedWith = source._sharedWith
       _points = source._points
+      _canControl = source._canControl
+      _serverState = source._serverState
+      _serverNote = source._serverNote
+      _sessionsRunning = source._sessionsRunning
     }
   }
 
@@ -23510,6 +23541,10 @@ nonisolated extension Mason_V1_ProviderLive: SwiftProtobuf.Message, SwiftProtobu
         case 42: try { try decoder.decodeSingularUInt64Field(value: &_storage._contextLimit) }()
         case 43: try { try decoder.decodeRepeatedStringField(value: &_storage._sharedWith) }()
         case 44: try { try decoder.decodeRepeatedMessageField(value: &_storage._points) }()
+        case 45: try { try decoder.decodeSingularBoolField(value: &_storage._canControl) }()
+        case 46: try { try decoder.decodeSingularStringField(value: &_storage._serverState) }()
+        case 47: try { try decoder.decodeSingularStringField(value: &_storage._serverNote) }()
+        case 48: try { try decoder.decodeSingularUInt32Field(value: &_storage._sessionsRunning) }()
         default: break
         }
       }
@@ -23650,6 +23685,18 @@ nonisolated extension Mason_V1_ProviderLive: SwiftProtobuf.Message, SwiftProtobu
       if !_storage._points.isEmpty {
         try visitor.visitRepeatedMessageField(value: _storage._points, fieldNumber: 44)
       }
+      if _storage._canControl != false {
+        try visitor.visitSingularBoolField(value: _storage._canControl, fieldNumber: 45)
+      }
+      if !_storage._serverState.isEmpty {
+        try visitor.visitSingularStringField(value: _storage._serverState, fieldNumber: 46)
+      }
+      if !_storage._serverNote.isEmpty {
+        try visitor.visitSingularStringField(value: _storage._serverNote, fieldNumber: 47)
+      }
+      if _storage._sessionsRunning != 0 {
+        try visitor.visitSingularUInt32Field(value: _storage._sessionsRunning, fieldNumber: 48)
+      }
     }
     try unknownFields.traverse(visitor: &visitor)
   }
@@ -23703,6 +23750,10 @@ nonisolated extension Mason_V1_ProviderLive: SwiftProtobuf.Message, SwiftProtobu
         if _storage._contextLimit != rhs_storage._contextLimit {return false}
         if _storage._sharedWith != rhs_storage._sharedWith {return false}
         if _storage._points != rhs_storage._points {return false}
+        if _storage._canControl != rhs_storage._canControl {return false}
+        if _storage._serverState != rhs_storage._serverState {return false}
+        if _storage._serverNote != rhs_storage._serverNote {return false}
+        if _storage._sessionsRunning != rhs_storage._sessionsRunning {return false}
         return true
       }
       if !storagesAreEqual {return false}

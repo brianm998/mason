@@ -1359,10 +1359,12 @@ fn call_for(c: &Command) -> Result<Call, String> {
             (!t.priority.is_empty()).then(|| json!({"priority": t.priority})),
             Some((t.task, "approve")),
         ),
+        // No `needs`: a priority is not one of the task's `allowed_actions`
+        // (clients draw buttons from those); the route checks who and when.
         Cmd::SetTaskPriority(p) => post(
             format!("/tasks/{}/priority", p.task),
             Some(json!({"priority": p.priority})),
-            Some((p.task, "priority")),
+            None,
         ),
         Cmd::Defer(t) => post(
             format!("/tasks/{}/defer", t.task),
