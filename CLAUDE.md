@@ -78,6 +78,8 @@ Hand-made stage and decision numbers must be reserved in `number_reservations` f
 them against open questions on tasks, because an owner answer may already have used the number
 (s61 collided with #27's 61/0041).
 
+- Every new `docs/stages/sN.md` needs a line that starts with `Summary: ` (one sentence on what changed); run `bash scripts/check-stage-notes.sh` before `submit_change`, or `guards` sends the task back.
+
 ## Filing tasks
 
 ```
