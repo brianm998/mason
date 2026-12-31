@@ -47,9 +47,9 @@ final class EditorSubscriptionTests: XCTestCase {
         model.project = "web"
         model.selectStep("test")
         model.go(.pipeline)
-        try await wait(for: 3, on: socket)
+        try await wait(for: 4, on: socket)
 
-        XCTAssertEqual(socket.delivered.map { $0.views.contains(.editor) }, [false, false, true])
+        XCTAssertEqual(socket.delivered.map { $0.views.contains(.editor) }, [false, false, false, true])
         XCTAssertEqual(socket.delivered.last?.editorStep, "test")
     }
 
