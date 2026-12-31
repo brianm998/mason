@@ -242,6 +242,13 @@ pub(super) fn reusable_task_green(
     None
 }
 
+/// Is this run of `suite` a known-red re-run (`<suite>~ledger`)? It runs a chosen few tests under
+/// one name whatever they are, so its green says nothing about the suite or about another test:
+/// it neither reads nor writes whole-suite evidence (s4787).
+pub(super) fn is_ledger_run(suite: &str) -> bool {
+    suite.ends_with("~ledger")
+}
+
 /// Record evidence for `tree` from an earlier round's green, when one stands. Never for a
 /// landing batch or a debt run, which belong to no task. Returns the note to report.
 pub(super) fn adopt_earlier_green(
@@ -252,6 +259,9 @@ pub(super) fn adopt_earlier_green(
     tree: &Tree,
 ) -> Option<String> {
     let (task, run) = who.task?;
+    if is_ledger_run(&suite.name) {
+        return None;
+    }
     let d = &who.d;
     if matches!(d.store.evidence(&tree.tree, &suite.name), Ok(Some(_))) {
         return None;
@@ -395,7 +405,11 @@ pub(super) fn record_proof(
 ) {
     // A suite whose command selects by change proves only what a task's run executed (#1720):
     // no suite green at the base, so no debt is paid by it.
-    if who.candidate || suite.narrowed || (suite.selects_by_change && who.task.is_some()) {
+    if who.candidate
+        || suite.narrowed
+        || is_ledger_run(&suite.name)
+        || (suite.selects_by_change && who.task.is_some())
+    {
         return;
     }
     let d = &who.d;
@@ -1567,6 +1581,19 @@ fn ledger_run_tasks(
         let mut reopen = reopened(&remaining, &r);
         reopen.extend(early_red.iter().cloned());
         let red = match r {
+            // Answered from elsewhere: nothing ran here, so nothing is lifted and it is not
+            // "not green". An earlier round's red still reopens.
+            SuiteRun::Done {
+                outcome: SuiteOutcome::Reused,
+                notes,
+                ..
+            } => {
+                report.push(format!("{name}: not run; left in place"));
+                if early_red.is_empty() {
+                    continue;
+                }
+                notes.join("; ")
+            }
             SuiteRun::Done {
                 outcome: SuiteOutcome::Proven,
                 results: Some(res),
