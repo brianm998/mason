@@ -14,7 +14,14 @@ use mason_engine::World;
 pub fn is_gate(class: &str) -> bool {
     matches!(
         class,
-        "cpu" | "thermal" | "disk-stall" | "syspolicyd" | "memory" | "disk-floor" | "base-red"
+        "cpu"
+            | "thermal"
+            | "disk-stall"
+            | "syspolicyd"
+            | "memory"
+            | "disk-floor"
+            | "base-red"
+            | "suite-problem"
     )
 }
 
@@ -26,6 +33,7 @@ fn gate_words(class: &str) -> &'static str {
         "syspolicyd" => "macOS checking new programs",
         "memory" => "low free memory",
         "disk-floor" => "low free disk",
+        "suite-problem" => "a suite has a machine problem",
         _ => "the base is red",
     }
 }

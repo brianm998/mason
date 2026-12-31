@@ -2254,6 +2254,7 @@ pub fn alerts(d: &Daemon) -> Vec<(String, String, String)> {
         ))
         .chain(crate::recovery::alerts(d))
         .chain(crate::diagproblem::alerts(d))
+        .chain(crate::suiteproblem::alerts(d))
         .chain(applied_alerts(d))
         .collect()
 }

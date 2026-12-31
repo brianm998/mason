@@ -38,7 +38,7 @@ pub(in crate::suites) enum Gate {
 }
 
 /// Whether `def` has this step and no longer lists `suite` in it.
-fn drops(def: &Definition, step: &str, suite: &str) -> bool {
+pub(super) fn drops(def: &Definition, step: &str, suite: &str) -> bool {
     def.step(step)
         .is_some_and(|s| !s.suites.iter().any(|n| n == suite))
 }
@@ -100,16 +100,26 @@ pub(in crate::suites) fn live_base_host(hosts_dir: &Path, wt: &Path) -> Option<S
 
 /// The suite at `base`: from the cache, or by building and running it in a throwaway worktree.
 /// `None` when it could not be told (no device, the run was stopped).
-fn profile(
+///
+/// With `no_result` the suite is run afresh, not read from the cache, and the slot is given why
+/// its run could give no result (a memory stop, a command that could not run; decision 4648).
+#[allow(clippy::too_many_arguments)]
+pub(super) fn profile(
     c: &Ctx,
     who: &Who,
     lock: &crate::daemon::RepoLock,
     suite: &Suite,
     needs: &Needs,
     base: &str,
+    mut no_result: Option<&mut Option<String>>,
 ) -> Option<BaseProfile> {
     let d = &who.d;
-    let cached = || d.store.baseline_profile(base, &suite.name).ok().flatten();
+    let fresh = no_result.is_some();
+    let cached = || {
+        (!fresh)
+            .then(|| d.store.baseline_profile(base, &suite.name).ok().flatten())
+            .flatten()
+    };
     if let Some(p) = cached() {
         return Some(p);
     }
@@ -120,14 +130,24 @@ fn profile(
         return Some(p);
     }
     let dev = lease_dev(who, &c.def, suite).ok()?;
-    let wt = who.log_dir.join(format!("base-{}", suite.name));
+    let wt = who.log_dir.join(format!(
+        "base-{}{}",
+        suite.name,
+        if fresh { "-hold" } else { "" }
+    ));
     // A run of this base that a live step host still holds (a restarted daemon resuming the step,
     // or a second caller) owns the directory: it is neither removed nor set up again, and the run
     // below attaches to that host's result (#1962).
     let live = live_base_host(&d.cfg.hosts_dir(), &wt);
+    // A fresh look never attaches to the host of an earlier one.
+    let again = if fresh {
+        format!("-h{}", now_ms())
+    } else {
+        String::new()
+    };
     let run_id = live
         .clone()
-        .unwrap_or_else(|| format!("{}-bp{}-{}", who.id_prefix, short(base), suite.name));
+        .unwrap_or_else(|| format!("{}-bp{}-{}{again}", who.id_prefix, short(base), suite.name));
     if live.is_none() {
         {
             let _g = lock.lock().unwrap_or_else(|e| e.into_inner());
@@ -171,12 +191,22 @@ fn profile(
                 return None;
             }
             // Host ids are per command: one for each base, or a second base would get the first's result.
-            let n = 100 + usize::from_str_radix(&base[..base.len().min(6)], 16).unwrap_or(0);
+            let mut n = 100 + usize::from_str_radix(&base[..base.len().min(6)], 16).unwrap_or(0);
+            if fresh {
+                n += now_ms() as usize;
+            }
             let ran = run_build(&who, suite, b, n, &wt);
             c.release_lease();
             match ran {
                 // No network: the base says nothing either way.
-                Built::Gone | Built::Network { .. } => return None,
+                Built::Gone => return None,
+                Built::Network { line, .. } => {
+                    if let Some(slot) = no_result.as_deref_mut() {
+                        let why = line.strip_prefix(super::INFRA_MARK).unwrap_or(&line);
+                        *slot = Some(why.to_string());
+                    }
+                    return None;
+                }
                 Built::Red(fb) => {
                     return Some(BaseProfile {
                         build_error: Some(basered::first_error(output_of(&fb))),
@@ -193,7 +223,12 @@ fn profile(
             }
         }
         let out = (|| {
-            env_up(&who, &c.def, suite, &wt, dev.as_ref()).ok()?;
+            if let Err(e) = env_up(&who, &c.def, suite, &wt, dev.as_ref()) {
+                if let Some(slot) = no_result.as_deref_mut() {
+                    *slot = Some(e.to_string());
+                }
+                return None;
+            }
             if let Some(f) = &suite.results_file {
                 super::remove_results(&wt, f);
             }
@@ -215,8 +250,16 @@ fn profile(
                 who.env.clone(),
                 who.place(&at_base),
                 &who.cover,
-            )
-            .ok()?;
+            );
+            let ran = match ran {
+                Ok(ran) => ran,
+                Err(e) => {
+                    if let Some(slot) = no_result.as_deref_mut() {
+                        *slot = Some(e);
+                    }
+                    return None;
+                }
+            };
             if ran.stop != Stop::No {
                 return None;
             }
@@ -471,7 +514,7 @@ pub(in crate::suites) fn gate(
         text = w.text.clone();
         fix = None;
     } else {
-        let Some(p) = profile(c, who, lock, suite, needs, tree_base) else {
+        let Some(p) = profile(c, who, lock, suite, needs, tree_base, None) else {
             return Gate::NotBase;
         };
         let base_side = side(&p);
@@ -551,7 +594,7 @@ pub(in crate::suites) fn gate(
         }
         // No profile (no device, a fetch error, an unfinished run): the tip is not marked seen,
         // so the next poll tries it again.
-        let Some(p) = profile(c, who, lock, suite, needs, &tip) else {
+        let Some(p) = profile(c, who, lock, suite, needs, &tip, None) else {
             continue;
         };
         seen = tip.clone();

@@ -1426,6 +1426,7 @@ pub(super) fn network_again(who: &Who, suite: &str, seen: &mut usize, line: &str
 }
 
 pub(super) mod base_red;
+pub(super) mod suite_hold;
 
 /// The gates the step names. Returns feedback if one fails.
 pub(super) fn gates_failed(

@@ -65,7 +65,7 @@ pub use self::evidence::*;
 pub use self::full::*;
 pub use self::green::*;
 pub use self::judge::*;
-use self::judge::{base_ask, base_red, reason_names};
+use self::judge::{base_ask, base_red, reason_names, suite_hold};
 pub use self::keeppass::sweep_kept_passes;
 pub(crate) use self::keeppass::{earlier_passes, open as keep_passes, passes_in, record_passes};
 pub use self::kept::*;
@@ -76,6 +76,7 @@ pub use self::prebuild::Prebuilt;
 pub(crate) use self::prebuild::{build_first, built_tree, forget_other_builds, note_built};
 use self::prebuild::{built_here, compile_slot, Unbuilt};
 pub use self::run::*;
+use crate::suiteproblem;
 
 /// The project of a landing batch's own run (`task` is `None`), for the drain's door (#1601).
 fn batch_project(who: &Who) -> Option<ProjectId> {
