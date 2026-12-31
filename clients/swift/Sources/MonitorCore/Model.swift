@@ -626,12 +626,15 @@ public final class MonitorModel {
     }
 
     /// Forget every number computed for the previous selection, so it never shows under the new
-    /// name. The header keeps its project list and banners (the picker needs them); its counts go.
+    /// name. The header keeps its project list and banners (the picker needs them); its counts and
+    /// intake lists go.
     func clearProjectScoped() {
         if var h = header {
             h.counts = []
             h.attention = 0
             h.status = ""
+            h.candidates = []
+            h.pendingIssues = []
             h.project = project
             header = h
         }
@@ -648,6 +651,7 @@ public final class MonitorModel {
         downloads = nil
         downloadsBy = "day"
         downloadsOther = false
+        taskGraph = nil
         awaitedSince = [:]
         noteAwaited()
     }
