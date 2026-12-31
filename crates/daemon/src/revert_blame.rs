@@ -504,6 +504,7 @@ mod tests {
             WorkflowState {
                 last_run: 0,
                 jobs: BTreeMap::from([("c".to_string(), red("1", "9"))]),
+                ..Default::default()
             },
         );
         let all = [batch(1, "4", "landed", "7,8")];
