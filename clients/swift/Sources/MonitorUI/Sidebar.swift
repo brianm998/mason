@@ -603,7 +603,8 @@ struct OwnerSessionSheet: View {
             .layoutPriority(1)
         }
         .padding(theme.spacingLarge)
-        .frame(minWidth: fit.width, minHeight: fit.height)
+        // The ideal width too, so the height asked for counts a header that wraps at that width.
+        .frame(minWidth: fit.width, idealWidth: fit.width, minHeight: fit.height)
         .frame(maxWidth: fit.width == nil ? .infinity : nil, maxHeight: fit.height == nil ? .infinity : nil)
         .chatSheetPart(.sheet)
         .onPreferenceChange(ChatSheetFramesKey.self) { frames in
