@@ -127,6 +127,28 @@ fn bases_that_are_not_ancestors_do_not_count() {
     does_not_count(&f);
 }
 
+/// A base made on top of the base branch is in line with the other batch's, but it is the tree of
+/// a batch that has not landed (#4902).
+#[test]
+fn a_base_the_base_branch_does_not_hold_does_not_count() {
+    let (f, _) = first_batch();
+    sh(&f.w.s.repo, &["fetch", "-q", "origin"]);
+    let unlanded = sh(
+        &f.w.s.repo,
+        &[
+            "commit-tree",
+            "origin/main^{tree}",
+            "-p",
+            "origin/main",
+            "-m",
+            "unlanded",
+        ],
+    );
+    let unlanded = unlanded.trim().to_string();
+    cross_batch_red::edit(&f.w.d, "scratch", move |all| all[0].base = unlanded);
+    does_not_count(&f);
+}
+
 /// The batch that saw the red first may still be searching: it is told once, and only when all
 /// of its red was shown to be somebody else's.
 #[test]

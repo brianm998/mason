@@ -14,6 +14,9 @@ Over 7 days, 66 of 210 red rows of mason batches ended without the base having b
 - "Red at the base" means red there with the same first error (normalised) as in the batch. It goes
   into the ledger (`source = base`, `first_base`), gets one "<test> fails on <sha>" fix task and is
   excused. Another error is the batch's (#2387), recorded as `red_different` and not ledgered.
+- Only a commit the base branch holds can be the base (#4902). At the unlanded tree of the batch
+  ahead the red is excused for the stacked batch's members, with no ledger entry, flaky row or
+  fix task.
 - A test whose fix task is a member of the batch is not excused: that fix did not fix it.
 - A test the base does not have counts as green there.
 - A test the base run could not judge is run once more, then the search goes on with
