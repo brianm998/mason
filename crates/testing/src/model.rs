@@ -153,6 +153,10 @@ pub struct Suite {
     /// Such a run is narrowed and none of these names is evidence. Never read from a definition
     /// file.
     pub left_out: Vec<String>,
+    /// Set on a landing run whose command does not carry `left_out`: a run on this Mac writes the
+    /// names to a file for `scripts/test-shard.py`. Holds those of `left_out` that already
+    /// passed; the rest were left out by the test groups. Never read from a definition file.
+    pub left_by_file: Option<Vec<String>>,
     /// Set by the test step's base check for its run at the base commit (#3737): the base holds
     /// no workflow edit of the task, so placement does not restrict it for one. Never read from a
     /// definition file.
@@ -355,6 +359,7 @@ impl Suite {
             narrowed: false,
             selected_tests: vec![],
             left_out: vec![],
+            left_by_file: None,
             base_run: false,
             isolate: vec![],
             narrow_packages: false,

@@ -109,8 +109,28 @@ fn world(members: usize, extra_toml: &str, ladder: &str, turns: Value) -> World 
 
 /// [`world`] with `top`, top-level keys of `landing.toml`.
 fn world_with(top: &str, members: usize, extra_toml: &str, ladder: &str, turns: Value) -> World {
-    world_full(top, members, extra_toml, ladder, turns, None)
+    world_full(top, members, extra_toml, ladder, turns, None, "run.sh")
 }
+
+/// [`world`] of one member, its suite going through the shard script's stand-in.
+fn scripted_world(extra_toml: &str) -> World {
+    world_full("", 1, extra_toml, "", json!([]), None, "test-shard.py")
+}
+
+/// The list file the stand-in was given: its `skip` and its `leave`.
+fn list_file(log: &Path) -> (Vec<String>, Vec<String>) {
+    let text = std::fs::read_to_string(log.with_extension("list")).expect("a list file");
+    let v: Value = serde_json::from_str(&text).unwrap();
+    let names = |k: &str| serde_json::from_value(v[k].clone()).unwrap();
+    (names("skip"), names("leave"))
+}
+
+/// A stand-in for a suite that goes through `scripts/test-shard.py`: it keeps the list file it
+/// was pointed at as `<log>.list`, then does what `run.sh` does.
+const SHARD: &str = r##"#!/bin/sh
+[ -n "$MASON_RUN_JSON" ] && cp "$MASON_RUN_JSON" "$1.list"
+exec sh run.sh "$@"
+"##;
 
 /// The `regression` suite's stand-in: it says it ran and prints `reg.out`; red on a `FAILED` or
 /// a `cut` line in it. With `fold` it commits to the tree under test first.
@@ -145,7 +165,8 @@ struct Reg {
     fold: bool,
 }
 
-/// [`world_with`], with a `regression` suite when `reg` is given.
+/// [`world_with`], with a `regression` suite when `reg` is given. `script` is what the suite's
+/// `dev_command` runs.
 fn world_full(
     top: &str,
     members: usize,
@@ -153,6 +174,7 @@ fn world_full(
     ladder: &str,
     turns: Value,
     reg: Option<&Reg>,
+    script: &str,
 ) -> World {
     map();
     let dir = tempfile::tempdir().unwrap();
@@ -180,7 +202,7 @@ max_rounds = 3
 
 [suite.cargo]
 command = "sh run.sh {log} whole"
-dev_command = "sh run.sh {log} {{tests_for_change}}"
+dev_command = "sh {script} {log} {{tests_for_change}}"
 rerun = "sh run.sh {log} rerun {{tests}}"
 parser = "regex"
 pass_regex = '^test (.+) \.\.\. ok$'
@@ -231,6 +253,7 @@ timeout = "5s"
             (".mason/mason.toml", &definition),
             (".mason/landing.toml", &landing),
             ("run.sh", RUN),
+            ("test-shard.py", SHARD),
             ("lint.sh", LINT),
             (
                 "Cargo.toml",
@@ -688,7 +711,6 @@ fn a_test_the_member_edited_and_passed_is_left_out_though_the_groups_force_it() 
 
 #[test]
 fn a_list_too_long_for_a_command_leaves_out_what_fits_and_says_so() {
-    let t = world(1, "", "", json!([]));
     let names: Vec<String> = (0..1600)
         .map(|i| format!("a_long_{i:04}_{}", "x".repeat(60)))
         .collect();
@@ -697,16 +719,19 @@ fn a_list_too_long_for_a_command_leaves_out_what_fits_and_says_so() {
         .map(|n| format!("#[test]\nfn {n}() {{}}\n\n"))
         .collect();
     let a = format!("{A}\n{many}");
-    let task =
-        t.w.task_with("one", &[("crates/a/src/lib.rs", &a)], |w, id| {
-            let names: Vec<&str> = names.iter().map(String::as_str).collect();
-            passed(w, id, "tree", &names)
-        });
-    land(&t, task);
-    let ran = ran(&t.log);
-    let left = ran[0].matches("--skip ").count();
+    let landed = |t: &World| {
+        let task =
+            t.w.task_with("one", &[("crates/a/src/lib.rs", &a)], |w, id| {
+                let names: Vec<&str> = names.iter().map(String::as_str).collect();
+                passed(w, id, "tree", &names)
+            });
+        land(t, task);
+        (ran(&t.log), notes(&t.w))
+    };
+    // A command that carries the names holds only so many.
+    let (ran_, n) = landed(&world(1, "", "", json!([])));
+    let left = ran_[0].matches("--skip ").count();
     assert!(left > 500 && left < 1600, "{left}");
-    let n = notes(&t.w);
     assert!(
         n.contains(&format!(
             "{left} test(s) left out because a member already passed them; {} more a member \
@@ -715,6 +740,111 @@ fn a_list_too_long_for_a_command_leaves_out_what_fits_and_says_so() {
         )),
         "{n}"
     );
+    // The shard script reads them from a file, so all of them are left out.
+    let t = scripted_world("");
+    let (ran_, n) = landed(&t);
+    assert!(!ran_[0].contains("--skip "), "{}", ran_[0]);
+    let (skip, leave) = list_file(&t.log);
+    assert_eq!(skip, names);
+    assert!(leave.is_empty(), "{leave:?}");
+    assert!(
+        n.contains("1600 test(s) left out because a member already passed them"),
+        "{n}"
+    );
+    assert!(!n.contains("too long"), "{n}");
+}
+
+#[test]
+fn the_list_file_keeps_what_the_test_groups_leave_out_apart_from_what_passed() {
+    let groups =
+        "\n[test_groups.fast]\nup_to_s = 1\nsteps = [\"develop\", \"testing\", \"landing\", \"nightly\"]\n\n\
+                  [test_groups.slow]\nsteps = [\"nightly\"]\n";
+    let t = scripted_world(groups);
+    let times = [("a_one".to_string(), 10), ("a_two".to_string(), 100_000)];
+    let now = mason_daemon::daemon::now_ms();
+    t.w.d
+        .store
+        .record_test_times("scratch", "cargo", "local", &times, now)
+        .unwrap();
+    let a = changed(A, "fa");
+    let task =
+        t.w.task_with("one", &[("crates/a/src/lib.rs", &a)], |w, id| {
+            passed(w, id, "tree", &["a_one"])
+        });
+    land(&t, task);
+    let (skip, leave) = list_file(&t.log);
+    assert_eq!(skip, ["a_one"], "{}", notes(&t.w));
+    assert!(leave.contains(&"a_two".to_string()), "{leave:?}");
+    assert!(!leave.contains(&"a_one".to_string()), "{leave:?}");
+}
+
+#[test]
+fn a_list_that_cannot_be_read_runs_every_test() {
+    use std::os::unix::fs::PermissionsExt;
+    let dir = tempfile::tempdir().unwrap();
+    let root = dir.path();
+    let script = |name: &str, text: &str| {
+        let path = root.join(name);
+        std::fs::write(&path, text).unwrap();
+        std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o755)).unwrap();
+        path
+    };
+    // A cargo that "builds" one test executable, which prints what it is asked to run.
+    let exe = script(
+        "alpha",
+        "#!/bin/sh\nif [ \"$1\" = --list ]; then printf 'a1: test\\nb1: test\\n'; exit 0; fi\n\
+         for a in \"$@\"; do case $a in -*) ;; *) echo \"test $a ... ok\";; esac; done\n",
+    );
+    let artifact = json!({
+        "reason": "compiler-artifact",
+        "profile": {"test": true},
+        "executable": exe,
+        "manifest_path": root.join("Cargo.toml"),
+        "package_id": "path+file:///x#pkg@0.1.0",
+        "target": {"name": "alpha", "src_path": root.join("src/alpha.rs"), "kind": ["lib"]},
+    });
+    script("cargo", &format!("#!/bin/sh\necho '{artifact}'\n"));
+    let scripts = Path::new(env!("CARGO_MANIFEST_DIR")).join("../../scripts");
+    let path = format!("{}:{}", root.display(), std::env::var("PATH").unwrap());
+    let list = root.join("list.json");
+    let run = |py: &str, extra: &[&str]| {
+        let mut c = std::process::Command::new("python3");
+        for (k, _) in std::env::vars().filter(|(k, _)| k.starts_with("MASON_")) {
+            c.env_remove(k);
+        }
+        let out = c
+            .arg("-I")
+            .arg(scripts.join(py))
+            .args(extra)
+            .args(["--", "cargo", "test", "--lib"])
+            .current_dir(root)
+            .env("PATH", &path)
+            .env("MASON_RUN_JSON", &list)
+            .output()
+            .unwrap();
+        let said = String::from_utf8_lossy(&out.stdout).into_owned();
+        assert!(out.status.success(), "{said}\n{out:?}");
+        said
+    };
+    let ran = |said: &str| ["a1", "b1"].map(|n| said.contains(&format!("test {n} ... ok")));
+    std::fs::write(&list, r#"{"skip": ["a1"], "leave": ["b1"]}"#).unwrap();
+    assert_eq!(
+        ran(&run("test-shard.py", &["--shard", "1"])),
+        [false, false]
+    );
+    // nextest reads both keys of the file too.
+    let plan = run("nextest-run.py", &["--plan"]);
+    assert!(plan.contains("test(=a1) | test(=b1)"), "{plan}");
+    for broken in [None, Some("{\"skip\": [\"a1\""), Some("[\"a1\"]")] {
+        match broken {
+            Some(text) => std::fs::write(&list, text).unwrap(),
+            None => std::fs::remove_file(&list).unwrap(),
+        }
+        let said = run("test-shard.py", &["--shard", "1"]);
+        assert_eq!(ran(&said), [true, true], "{broken:?}: {said}");
+        let plan = run("nextest-run.py", &["--plan"]);
+        assert!(!plan.contains("test(="), "{broken:?}: {plan}");
+    }
 }
 
 /// A testing step that ended red or cut leaves its passes and no green tree of the member's.
@@ -887,7 +1017,7 @@ const BOTH_OK: &str = "test a_one ... ok\ntest a_two ... ok\n";
 /// One task that edits `a` in a world with the `regression` suite, its testing step having passed
 /// the two tests of the set; `seed` runs once it exists.
 fn with_regression(reg: Reg, ladder: &str, seed: impl FnOnce(&W, TaskId)) -> (World, TaskId) {
-    let t = world_full("", 1, "", ladder, json!([]), Some(&reg));
+    let t = world_full("", 1, "", ladder, json!([]), Some(&reg), "run.sh");
     let a = changed(A, "fa");
     let task =
         t.w.task_with("one", &[("crates/a/src/lib.rs", &a)], |w, id| {

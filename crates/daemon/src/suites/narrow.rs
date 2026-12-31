@@ -1722,7 +1722,9 @@ fn set_names(
 
 /// What a landing run of `picked` (`suite` as narrowed, its command lines `lines`) leaves out:
 /// by the landing step's test groups, and what a member already passed. `binaries` is a command
-/// that names test binaries, which is only added to.
+/// that names test binaries, which is only added to. A command that goes through
+/// `scripts/test-shard.py` does not carry the names, so their number has no limit: the run reads
+/// them from a file ([`Suite::left_by_file`]) or its `run.json`. Any other gets them as `--skip`.
 pub(crate) fn landing_groups(
     at: &AtLanding<'_>,
     suite: &Suite,
@@ -1806,9 +1808,13 @@ pub(crate) fn landing_groups(
             .cloned()
             .collect(),
     };
+    let by_file = if binaries { &picked.command } else { dc }.contains("test-shard.py");
     let build = |f: &crate::group_run::Filtered| -> Suite {
         let mut s = picked.clone();
         if binaries {
+            if by_file {
+                return s;
+            }
             let dashes = if s.command.contains(" -- ") {
                 ""
             } else {
@@ -1818,9 +1824,9 @@ pub(crate) fn landing_groups(
             s.command = format!("{}{dashes}{skips}", s.command);
             return s;
         }
-        let run = crate::scope::Narrow::Targets(f.lines.clone());
         // A shard runner reads the names left out from its `run.json`.
         let bare = crate::scope::Narrow::Targets(f.bare.clone());
+        let run = crate::scope::Narrow::Targets(if by_file { &f.bare } else { &f.lines }.clone());
         s.command = crate::scope::expand(dc, &run, false);
         if let Some(db) = &suite.dev_build {
             s.build = Some(crate::scope::expand(db, &run, true));
@@ -1934,6 +1940,14 @@ pub(crate) fn landing_groups(
     s.selected_tests
         .retain(|x| f.kept.iter().any(|k| k.contains(x.as_str())));
     let note = format!("{}: {said}", suite.name);
+    s.left_by_file = by_file.then(|| {
+        let grouped: std::collections::BTreeSet<&String> = f.grouped.iter().collect();
+        f.left
+            .iter()
+            .filter(|n| !grouped.contains(n))
+            .cloned()
+            .collect()
+    });
     s.left_out = f.left;
     LandingGroups::Run(Box::new(s), note)
 }

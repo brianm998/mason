@@ -49,6 +49,8 @@ pub struct Filtered {
     pub picked: usize,
     /// Left out by their group, per group.
     pub by_group: BTreeMap<String, usize>,
+    /// Those of [`Filtered::left`] that their group leaves out.
+    pub grouped: Vec<String>,
     /// Left out because this tree already has them green.
     pub credited: usize,
     /// Would have been left out by their group, but the command had no room ([`fit_left_out`]).
@@ -315,6 +317,7 @@ pub fn apply(plan: &Plan<'_>, pkgs: &[Pkg], known: &[Known], lines: &[String]) -
             .collect(),
         ..Filtered::default()
     };
+    out.grouped = label.keys().map(|n| n.to_string()).collect();
     for g in label.values() {
         *out.by_group.entry(g.clone()).or_default() += 1;
     }
