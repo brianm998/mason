@@ -194,8 +194,20 @@ object ProviderUsage {
     /** "costing extra" while work started now is billed beyond the plan. */
     fun extraLine(p: ProviderStatus): String = if (p.costs_extra_now) "costing extra" else ""
 
-    /** The age of the figures: the daemon's text, or that nothing was reported. */
-    fun ageLine(p: ProviderStatus): String = if (p.has_snapshot) p.age else "nothing reported yet"
+    /** "tokens this week: 8.0M", a local model's only usage line; empty when nothing was counted. */
+    fun weekLine(p: ProviderStatus): String {
+        val t = p.tokens_week ?: return ""
+        val lines = t.by_model.ifEmpty { t.by_project }.filter { it.has_input || it.has_output }
+        if (lines.isEmpty()) return ""
+        return "tokens this week: " + tokensText(lines.sumOf { (if (it.has_input) it.input else 0L) + (if (it.has_output) it.output else 0L) })
+    }
+
+    /** The age of the figures: the daemon's text, or that nothing was reported; a local model has neither. */
+    fun ageLine(p: ProviderStatus): String = when {
+        p.location == "local" -> ""
+        p.has_snapshot -> p.age
+        else -> "nothing reported yet"
+    }
 
     /** The card heading: the owner's label, else the name. */
     fun heading(p: ProviderStatus): String = p.label.ifEmpty { p.name }

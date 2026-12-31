@@ -37,6 +37,11 @@ pub(super) fn routes() -> Router<Arc<Daemon>> {
         .route("/providers/{name}/label", post(provider_label))
         .route("/providers/{name}/pause", post(provider_pause))
         .route("/providers/{name}/resume", post(provider_resume))
+        .route("/providers/{name}/server/stop", post(provider_server_stop))
+        .route(
+            "/providers/{name}/server/start",
+            post(provider_server_start),
+        )
         .route("/usage", get(usage_status))
         .route("/provider/stats", get(provider_stats))
 }
@@ -78,6 +83,40 @@ async fn provider_pause(
         .map_err(pool_err)?
         .map_err(|e| fail(StatusCode::BAD_REQUEST, e))?;
     Ok(Json(json!({"ok": true})))
+}
+
+/// `POST /providers/{name}/server/stop`: `{"now": true}` does not wait for running sessions.
+async fn provider_server_stop(
+    Shared(d): Shared<Arc<Daemon>>,
+    axum::extract::Path(name): axum::extract::Path<String>,
+    Json(b): Json<Value>,
+) -> Res {
+    let at_once = b["now"].as_bool().unwrap_or(false);
+    let who = account_actor(&d, &b);
+    let d2 = d.clone();
+    let v = d
+        .pool
+        .run(move || crate::localservice::stop(&d2, &name, at_once, &who))
+        .await
+        .map_err(pool_err)?
+        .map_err(api_err)?;
+    Ok(Json(v))
+}
+
+/// `POST /providers/{name}/server/start`.
+async fn provider_server_start(
+    Shared(d): Shared<Arc<Daemon>>,
+    axum::extract::Path(name): axum::extract::Path<String>,
+) -> Res {
+    let who = account_actor(&d, &Value::Null);
+    let d2 = d.clone();
+    let v = d
+        .pool
+        .run(move || crate::localservice::start(&d2, &name, &who))
+        .await
+        .map_err(pool_err)?
+        .map_err(api_err)?;
+    Ok(Json(v))
 }
 
 fn api_err(e: crate::provider_api::ApiError) -> (StatusCode, Json<Value>) {
@@ -178,7 +217,7 @@ async fn providers_order(Shared(d): Shared<Arc<Daemon>>, Json(b): Json<Value>) -
 }
 
 /// SR-16: keys of an add or a test that only the owner on this Mac sends.
-const LOCAL_KEYS: [&str; 3] = ["bin", "endpoint", "env_file"];
+const LOCAL_KEYS: [&str; 4] = ["bin", "endpoint", "env_file", "service"];
 
 fn check_local_keys(p: &Principal, body: &Value) -> Result<(), (StatusCode, Json<Value>)> {
     for key in LOCAL_KEYS {

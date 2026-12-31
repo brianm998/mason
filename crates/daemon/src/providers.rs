@@ -237,6 +237,8 @@ pub struct Account {
     /// `node`: the model server runs on this MASON node (`[nodes.<name>.llm]`, task 1636); the
     /// endpoint, server kind and default model come from there.
     pub node: Option<String>,
+    /// `service`: the label of the launchd agent that runs this account's server (task 4779).
+    pub service: Option<String>,
     /// A file of environment lines the adapter reads; as written in the file (`load`
     /// makes a relative path absolute against the config directory).
     pub env_file: Option<PathBuf>,
@@ -304,6 +306,7 @@ impl Account {
             endpoint: None,
             server: None,
             node: None,
+            service: None,
             env_file: None,
             priority: None,
             tier: d.default_tier,
@@ -437,6 +440,7 @@ pub fn parse_providers(text: &str) -> Result<Vec<Account>, String> {
                         | "endpoint"
                         | "server"
                         | "node"
+                        | "service"
                         | "env_file"
                         | "priority"
                         | "tier"
@@ -447,7 +451,7 @@ pub fn parse_providers(text: &str) -> Result<Vec<Account>, String> {
                     return Err(err(
                         name,
                         format!(
-                        "unknown key `{k}` (keys: label, adapter, billing, sessions, warn_at, critical_at, monthly_budget_usd, overage, monthly_credit_usd, cycle_day, purchased, model, co_author, endpoint, server, node, env_file, priority, tier, speed_tps, context, where; credentials never go in this file)"
+                        "unknown key `{k}` (keys: label, adapter, billing, sessions, warn_at, critical_at, monthly_budget_usd, overage, monthly_credit_usd, cycle_day, purchased, model, co_author, endpoint, server, node, service, env_file, priority, tier, speed_tps, context, where; credentials never go in this file)"
                     ),
                     ));
                 }
@@ -680,6 +684,19 @@ pub fn parse_providers(text: &str) -> Result<Vec<Account>, String> {
                     ));
                 }
             }
+            let service = text_of("service")?;
+            if let Some(s) = &service {
+                // What launchd says this process runs as, when it started it.
+                let own = std::env::var("XPC_SERVICE_NAME").ok();
+                crate::localservice::check_service(
+                    s,
+                    endpoint.as_deref(),
+                    server.is_some(),
+                    cfg!(target_os = "macos"),
+                    own.as_deref(),
+                )
+                .map_err(|w| err(name, w))?;
+            }
             let desc = crate::adapter_registry::desc(adapter);
             let env_file = text_of("env_file")?;
             if let Some(f) = &env_file {
@@ -774,6 +791,7 @@ pub fn parse_providers(text: &str) -> Result<Vec<Account>, String> {
                 endpoint,
                 server,
                 node,
+                service,
                 env_file: env_file.map(PathBuf::from),
                 priority,
                 tier,
@@ -880,6 +898,7 @@ const ADD_KEYS: &[&str] = &[
     "endpoint",
     "server",
     "node",
+    "service",
     "env_file",
     "priority",
     "tier",

@@ -83,6 +83,8 @@ pub struct Daemon {
     pub provider_tests: Mutex<std::collections::HashMap<String, crate::provider_api::TestRun>>,
     /// What the local model accounts' servers do now (task 4743); in memory only.
     pub local_live: crate::locallive::Live,
+    /// The local model servers the owner stops and starts (task 4779).
+    pub model_servers: crate::localservice::Servers,
     /// Blocking work for the async layer (the store, git).
     pub pool: Pool,
     /// View computation and event reads for the screens, apart from `pool` so
@@ -587,6 +589,7 @@ impl Daemon {
             accounts: crate::providers::Accounts::new(accounts),
             provider_tests: Default::default(),
             local_live: Default::default(),
+            model_servers: Default::default(),
             bus: tokio::sync::broadcast::channel(1024).0,
             progress: Default::default(),
             progress_bus: tokio::sync::broadcast::channel(1024).0,
@@ -2341,7 +2344,7 @@ impl Daemon {
     /// Will this task's current step want an LLM session? Only an agent step
     /// does; a test or landing step that has not yet asked for its resources
     /// must not hold a session back from a task that is waiting for one.
-    fn step_needs_session(&self, t: &Task) -> bool {
+    pub(crate) fn step_needs_session(&self, t: &Task) -> bool {
         let def = self
             .pinned_def(&t.def)
             .filter(|_| !t.def.is_empty())
