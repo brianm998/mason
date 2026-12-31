@@ -535,7 +535,9 @@ fn act(
             .find(|c| c.project == e.project && c.train == e.train);
         let t = night.trains.entry(k.clone()).or_default();
         t.tickets = c.map_or(0, |c| c.tickets);
-        t.ready_ms = c.and_then(|c| c.ready_age_ms).map(|a| now.saturating_sub(a));
+        t.ready_ms = c
+            .and_then(|c| c.ready_age_ms)
+            .map(|a| now.saturating_sub(a));
         (t.state, t.expected_ms) = match e.action {
             Action::Start => ("starting".into(), Some(plan_at)),
             Action::Wait { until_ms } => ("waiting".into(), until_ms),
