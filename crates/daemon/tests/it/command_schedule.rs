@@ -163,6 +163,24 @@ fn a_failing_command_raises_one_alert_however_often_it_fails_and_a_success_clear
 }
 
 #[test]
+fn a_removed_or_renamed_schedule_ends_its_alert_and_a_returning_one_raises_it_again() {
+    let (s, d) = world(&extra("false", ""));
+    run_at(&d, T0);
+    assert_eq!(alerts(&d), 1);
+    let reload = |more: &str| {
+        s.write_project("scratch", "true", more);
+        d.reload_registration("scratch").unwrap();
+    };
+    reload("");
+    assert_eq!(alerts(&d), 0, "removed");
+    reload(&extra("false", "").replace("[schedule.cmd]", "[schedule.other]"));
+    assert_eq!(alerts(&d), 0, "renamed");
+    assert_eq!(d.store.schedule(NAME).unwrap().unwrap().failures, 1);
+    reload(&extra("false", ""));
+    assert_eq!(alerts(&d), 1, "back under the same name, with its history");
+}
+
+#[test]
 fn a_command_that_outlives_its_timeout_is_killed_and_fails() {
     let (_s, d) = world(&extra("sleep 60", "timeout = \"1s\""));
     let said = run_at(&d, T0);
