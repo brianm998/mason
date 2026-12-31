@@ -141,9 +141,18 @@ impl Fx {
 
 /// A task whose agent runs `turns`, one per session turn, in a project with the gate on.
 fn start(turns: Vec<serde_json::Value>, reds: Option<u32>) -> Fx {
+    start_with(turns, reds, |def| def)
+}
+
+/// [`start`] with the definition changed by `edit`.
+fn start_with(
+    turns: Vec<serde_json::Value>,
+    reds: Option<u32>,
+    edit: impl FnOnce(String) -> String,
+) -> Fx {
     let g = tempfile::tempdir().unwrap();
     let s = Scratch::new("false", json!({"steps": {"develop": turns}}));
-    let def = definition(g.path(), reds);
+    let def = edit(definition(g.path(), reds));
     s.push_files(
         &[
             (".mason/mason.toml", def.as_str()),
@@ -185,6 +194,41 @@ fn a_red_gate_sends_the_note_back_and_the_fixed_submit_goes_through_with_its_sui
     // suite is no gate suite, so the test step ran it.
     assert_eq!(fx.count("fmt"), 2, "{:?}", fx.events());
     assert_eq!(fx.count("cargo"), 1, "{:?}", fx.events());
+}
+
+#[test]
+fn a_gate_that_lists_its_suites_runs_only_those_and_a_red_in_one_refuses_the_submit() {
+    let first = json!([
+        {"sh": format!("echo hello > hello.txt && echo x > bad.txt && {COMMIT}")},
+        submit()
+    ]);
+    let second = json!([
+        {"sh": format!("git rm -q bad.txt && {COMMIT}")},
+        submit()
+    ]);
+    let fx = start_with(vec![first, second], None, |def| {
+        def.replace(
+            "submit_gate = true\n",
+            "submit_gate = true\nsubmit_gate_suites = [\"fmt\"]\n",
+        )
+        .replace(
+            r#""hello.txt" = ["fmt", "cargo-workspace"]"#,
+            r#""hello.txt" = ["fmt", "cargo-workspace", "unit-check"]"#,
+        ) + "\n[suite.unit-check]\ncheck = \"unit\"\ncommand = \"echo 'test u ... FAILED'; exit 1\"\n\
+             parser = \"regex\"\npass_regex = '^test (.+) \\.\\.\\. ok$'\n\
+             fail_regex = '^test (.+) \\.\\.\\. FAILED$'\nmin_tests = 1\nlevel = \"check\"\n"
+    });
+    // The listed suite's red refused the first submit. The `unit` check suite is not listed: it
+    // is always red, so had the gate run it the fixed submit would have been refused too, and
+    // the note would name it.
+    let note = fx.gate_note();
+    assert!(note.contains("fmt") && !note.contains("unit-check"), "{note}");
+    let notes = fx.test_notes_with("green at the submit gate on this tree, not run again");
+    assert!(
+        notes.contains("fmt: green at the submit gate on this tree, not run again"),
+        "{notes}"
+    );
+    assert_eq!(fx.count("fmt"), 2, "{:?}", fx.events());
 }
 
 #[test]

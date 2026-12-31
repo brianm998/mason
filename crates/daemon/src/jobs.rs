@@ -3388,20 +3388,21 @@ fn check_view(
 /// names are `tests`, the project's check kinds and its CI jobs.
 const GATE_CHECK: &str = "submit-gate";
 
-/// The suites the submit gate runs (#1670): those of the test step whose `check` key is `build`
-/// or `unit`, and the ones the develop step's `submit_gate_suites` names (`fmt` and `clippy`
-/// when it names none).
+/// The suites the submit gate runs (#1670): exactly the ones the develop step's
+/// `submit_gate_suites` names. When it names none: `fmt`, `clippy` and every suite whose `check`
+/// key is `build` or `unit`.
 fn gate_suites(def: &mason_definition::Definition, step: &mason_definition::Step) -> Vec<String> {
-    let listed: Vec<String> = if step.submit_gate_suites.is_empty() {
-        vec!["fmt".into(), "clippy".into()]
-    } else {
-        step.submit_gate_suites.clone()
-    };
+    let listed = &step.submit_gate_suites;
     def.testing
         .suites
         .iter()
         .filter(|s| {
-            matches!(s.check.as_deref(), Some("build" | "unit")) || listed.contains(&s.name)
+            if listed.is_empty() {
+                matches!(s.name.as_str(), "fmt" | "clippy")
+                    || matches!(s.check.as_deref(), Some("build" | "unit"))
+            } else {
+                listed.contains(&s.name)
+            }
         })
         .map(|s| s.name.clone())
         .collect()
@@ -8231,6 +8232,14 @@ fn agent_job(c: &Ctx) {
         crate::reviewcap::note_pack(&dir, used.as_ref());
     }
     let fence = crate::prompts::Fence::random();
+    // The submit gate (#1670): a first develop attempt's submit is checked by the daemon.
+    let gate_on =
+        kind == StepKind::Develop && !review_task && !c.alt && c.step.submit_gate == Some(true);
+    let gate_names = if gate_on {
+        gate_suites(&c.def, &c.step)
+    } else {
+        vec![]
+    };
     let prompt = if let Some(pack) = found {
         crate::prompts::from_pack(
             &pack,
@@ -8267,6 +8276,7 @@ fn agent_job(c: &Ctx) {
                     feedback: feedback.as_deref(),
                     tried: tried.as_deref(),
                 },
+                &gate_names,
                 &fence,
             ),
             StepKind::Review => {
@@ -8687,9 +8697,6 @@ fn run_session(c: &Ctx, input: &SessionInput, dir: &Path) -> Option<Session> {
     }
     let mut checks = test_checks(c, &dir, deadline_extra.clone());
     checks.base_fold = (kind == StepKind::Develop).then(|| (c.project_id, c.project.base_ref()));
-    // The submit gate (#1670): a first develop attempt's submit is checked by the daemon.
-    let gate_on =
-        kind == StepKind::Develop && !review_task && !c.alt && c.step.submit_gate == Some(true);
     // A long wait renews the agent's prompt cache or continues in a fresh session (#1525).
     let (gate, checks): (Option<SubmitGate>, Box<dyn CheckHandler>) = if c.alt {
         (None, Box::new(checks))
@@ -8697,7 +8704,7 @@ fn run_session(c: &Ctx, input: &SessionInput, dir: &Path) -> Option<Session> {
         let checks = Arc::new(checks);
         let gate = gate_on.then(|| SubmitGate {
             checks: checks.clone(),
-            suites: gate_suites(&c.def, &c.step),
+            suites: gate_names.clone(),
             max_reds: gate_max_reds(&c.step),
             reds: Default::default(),
             note_file: dir.join(format!("submit-gate-r{}.txt", c.run.0)),
