@@ -617,35 +617,45 @@ struct OwnerSessionSheet: View {
 }
 
 #if os(macOS)
-/// A sheet's window does not follow its content once it is open, so this makes it taller by what
-/// the content lacks. It acts only when that changes, and never while the owner is resizing.
+/// A sheet's window does not follow its content, so this makes it taller by what the content
+/// lacks. It acts only when that changes, and never while the owner is resizing.
 private struct SheetGrower: NSViewRepresentable {
     let lacking: CGFloat
 
-    final class Coordinator { var last: CGFloat = 0 }
+    final class GrowerView: NSView {
+        var lacking: CGFloat = 0 {
+            didSet { if lacking != oldValue { schedule() } }
+        }
 
-    func makeCoordinator() -> Coordinator { Coordinator() }
-    func makeNSView(context: Context) -> NSView { NSView() }
+        override func viewDidMoveToWindow() {
+            super.viewDidMoveToWindow()
+            schedule()
+        }
 
-    func updateNSView(_ view: NSView, context: Context) {
-        let seen = context.coordinator
-        guard lacking != seen.last else { return }
-        seen.last = lacking
-        guard lacking > 0 else { return }
-        let add = lacking
-        DispatchQueue.main.async { [weak view] in
-            guard let window = view?.window, window.sheetParent != nil, !window.inLiveResize,
-                  let screen = window.screen ?? window.sheetParent?.screen else { return }
-            var frame = window.frame
-            // The top edge stays where it is, so the room is what is left below it.
-            let height = ChatSheetFit.grown(
-                frame.height, by: add, room: frame.maxY - screen.visibleFrame.minY)
-            guard height > frame.height else { return }
-            frame.origin.y -= height - frame.height
-            frame.size.height = height
-            window.setFrame(frame, display: true, animate: false)
+        /// The first measurement can arrive before the sheet is attached to its parent, so a
+        /// few later turns try again.
+        private func schedule(tries: Int = 10) {
+            guard lacking > 0, tries > 0 else { return }
+            DispatchQueue.main.asyncAfter(deadline: .now() + 0.05) { [weak self] in
+                guard let self, self.lacking > 0 else { return }
+                guard let window = self.window, let parent = window.sheetParent,
+                      let screen = window.screen ?? parent.screen
+                else { return self.schedule(tries: tries - 1) }
+                guard !window.inLiveResize else { return }
+                var frame = window.frame
+                // The top edge stays where it is, so the room is what is left below it.
+                let height = ChatSheetFit.grown(
+                    frame.height, by: self.lacking, room: frame.maxY - screen.visibleFrame.minY)
+                guard height > frame.height else { return }
+                frame.origin.y -= height - frame.height
+                frame.size.height = height
+                window.setFrame(frame, display: true, animate: false)
+            }
         }
     }
+
+    func makeNSView(context: Context) -> GrowerView { GrowerView() }
+    func updateNSView(_ view: GrowerView, context: Context) { view.lacking = lacking }
 }
 #endif
 
