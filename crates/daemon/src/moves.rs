@@ -147,6 +147,16 @@ impl Waits {
         );
     }
 
+    /// The hold a waiting task waits on has changed: show the new one. The wait keeps its
+    /// start, its `pause_moves` and any move already asked for.
+    pub fn refresh(&self, task: u64, reason: String, kind: String, until_ms: Option<u64>) {
+        if let Some(e) = self.lock().waits.get_mut(&task) {
+            e.wait.reason = reason;
+            e.wait.kind = kind;
+            e.wait.until_ms = until_ms;
+        }
+    }
+
     /// Say whether a pause moves the waiting task at once (see [`auto`]).
     pub fn set_pause_moves(&self, task: u64, on: bool) {
         if let Some(e) = self.lock().waits.get_mut(&task) {

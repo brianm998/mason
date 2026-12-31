@@ -1123,7 +1123,18 @@ pub(crate) fn is_stopped(d: &Daemon, account: &str) -> bool {
 
 /// Is the account's server waiting for its sessions to end before it stops?
 pub(crate) fn is_stopping(d: &Daemon, account: &str) -> bool {
-    hold_of(d, account).is_some_and(|h| h.kind == STOPPED && h.why.starts_with(STOPPING_WHY))
+    hold_of(d, account).is_some_and(|h| stopping(&h))
+}
+
+fn stopping(h: &AccountHold) -> bool {
+    h.kind == STOPPED && h.why.starts_with(STOPPING_WHY)
+}
+
+/// Has the hold a waiting task was told about really changed: another kind, or a stop that
+/// went from waiting for its sessions to done (or back)? The rest of the text counts down.
+pub(crate) fn wait_changed(told: Option<&AccountHold>, now: Option<&AccountHold>) -> bool {
+    let stage = |h: &AccountHold| (h.kind.clone(), stopping(h));
+    told.map(stage) != now.map(stage)
 }
 
 /// End the stop's hold, bringing back a pause that was kept inside it.
@@ -1348,6 +1359,28 @@ pub fn doing_with_pacing(d: &Daemon, account: &str) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_wait_is_told_again_only_when_its_hold_changes_kind_or_the_server_stops() {
+        let h = unknown("limit");
+        let mut later = h.clone();
+        later.probe_ms += 60_000;
+        later.backoff_ms *= 2;
+        assert!(!wait_changed(Some(&h), Some(&later)));
+        assert!(wait_changed(Some(&h), Some(&unknown("outage"))));
+        assert!(wait_changed(None, Some(&h)));
+        assert!(!wait_changed(None, None));
+
+        let mut stopping = unknown(STOPPED);
+        stopping.why = STOPPING_WHY.into();
+        let mut stopped = stopping.clone();
+        stopped.why = STOPPED_WHY.into();
+        assert!(wait_changed(Some(&stopping), Some(&stopped)));
+        assert!(wait_changed(Some(&stopped), Some(&stopping)));
+        let mut paused = stopping.clone();
+        paused.why = format!("{STOPPING_WHY}{ALSO}paused by ann");
+        assert!(!wait_changed(Some(&stopping), Some(&paused)));
+    }
 
     #[test]
     fn backoff_starts_at_the_base_doubles_and_caps() {
