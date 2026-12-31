@@ -397,12 +397,10 @@ fn an_incident_closes_only_when_the_tip_proves_every_name() {
     assert_eq!(all[0].closed_by, tip);
 }
 
-#[test]
-fn a_name_still_red_after_the_fix_reopens_the_incident() {
-    let (_s, d) = held();
-    let n = named(&d, "lint", "no row for X", BASE, "census::rows");
+/// Move task `n` to landed, as a merge.
+fn land(d: &Arc<mason_daemon::Daemon>, n: u64) {
     let t = TaskId(n);
-    let def = d.current_def(pid(&d));
+    let def = d.current_def(pid(d));
     d.emit(EventKind::Admitted {
         task: t,
         entry: Some(Entry {
@@ -421,6 +419,40 @@ fn a_name_still_red_after_the_fix_reopens_the_incident() {
         }),
     })
     .unwrap();
+}
+
+/// Keep a batch that landed task `n` as the commit `head`.
+fn landed_as(d: &Arc<mason_daemon::Daemon>, n: u64, head: &str) {
+    let now = mason_daemon::daemon::now_ms();
+    let b = d.store.add_batch("scratch", &n.to_string(), now).unwrap();
+    d.store
+        .set_batch(b, "landed", &n.to_string(), "", "", head, true, now)
+        .unwrap();
+}
+
+/// Two commits of the base: the one before a fix, and the one that holds it.
+fn around_a_fix(s: &Scratch) -> (String, String) {
+    let rev = || {
+        sh(&s.repo, &["rev-parse", "origin/main"])
+            .trim()
+            .to_string()
+    };
+    let old = rev();
+    s.push_files(&[("fixed.txt", "x\n")], "the fix");
+    sh(&s.repo, &["fetch", "-q", "origin"]);
+    (old, rev())
+}
+
+fn state_of(d: &Arc<mason_daemon::Daemon>, n: u64) -> State {
+    d.world().unwrap().tasks[&TaskId(n)].state
+}
+
+#[test]
+fn a_name_still_red_after_the_fix_reopens_the_incident() {
+    let (_s, d) = held();
+    let n = named(&d, "lint", "no row for X", BASE, "census::rows");
+    let t = TaskId(n);
+    land(&d, n);
     let open = incident::open_of(&d, "scratch");
     assert_eq!(open[0].state, Status::FixLanded, "{open:?}");
     assert_eq!(named(&d, "lint", "no row for X", BASE, "census::rows"), n);
@@ -428,6 +460,56 @@ fn a_name_still_red_after_the_fix_reopens_the_incident() {
     assert_ne!(d.world().unwrap().tasks[&t].state, State::Landed);
     let open = incident::open_of(&d, "scratch");
     assert_eq!((open.len(), open[0].state), (1, Status::Open));
+}
+
+#[test]
+fn a_report_without_the_landed_fix_reopens_nothing_and_one_with_it_reopens() {
+    let (s, d) = held();
+    let (old, fixed) = around_a_fix(&s);
+    let report = |at: &str| {
+        let mut red = incident::Red::new(pid(&d), "lint", at);
+        red.error = "no row for MASON_X in census.tsv";
+        incident::report(
+            &d,
+            &red,
+            || None,
+            || {
+                Some(incident::Filing::urgent(
+                    "census is red".into(),
+                    "body".into(),
+                ))
+            },
+        )
+    };
+    let n = report(&old).unwrap();
+    land(&d, n);
+    landed_as(&d, n, &fixed);
+    assert_eq!(report(&old), None);
+    assert_eq!(state_of(&d, n), State::Landed);
+    assert_eq!(count(&d), 1);
+    assert_eq!(incident::open_of(&d, "scratch")[0].state, Status::FixLanded);
+    assert_eq!(report(&fixed), Some(n));
+    assert_ne!(state_of(&d, n), State::Landed);
+    assert_eq!(count(&d), 1);
+}
+
+#[test]
+fn a_verdict_without_the_landed_fix_reopens_nothing_and_one_with_it_reopens() {
+    let (s, d) = held();
+    let (old, fixed) = around_a_fix(&s);
+    let n = named(&d, "lint", "no row for X", BASE, "census::rows");
+    land(&d, n);
+    landed_as(&d, n, &fixed);
+    let judge = |at: &str| {
+        let v = verdict(VerdictState::Red, at, &["census::rows"]);
+        incident::on_verdict(&d, pid(&d), &v);
+    };
+    judge(&old);
+    assert_eq!(state_of(&d, n), State::Landed);
+    assert_eq!(count(&d), 1);
+    assert_eq!(incident::open_of(&d, "scratch")[0].state, Status::FixLanded);
+    judge(&fixed);
+    assert_ne!(state_of(&d, n), State::Landed);
 }
 
 // ---- what got past the incidents (task 4755) --------------------------------------------------
