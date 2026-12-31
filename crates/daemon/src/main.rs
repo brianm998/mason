@@ -483,6 +483,8 @@ fn main() {
     }
     // One event loop, as the design says (Part 2): it only dispatches. Anything
     // that blocks belongs on a pool, and the watchdog proves nothing blocks it.
+    // This thread runs the loop: rank it above the builds and tests beside it.
+    mason_daemon::loop_priority::raise_loop_thread();
     let rt = tokio::runtime::Builder::new_current_thread()
         .enable_all()
         .build()

@@ -44,10 +44,22 @@ fn a_late_row_carries_the_load_and_the_marks_of_its_stall() {
     let rows = d.store.health_since(&["late"], 0).unwrap();
     let (_, marks) = health::parse_late_context(&rows.last().unwrap().detail);
     assert_eq!(marks, ["disk-probe", "GET_/api/tasks"]);
-    let row = health::late_detail(1, 5, "x", Some(100), &["a", "b c"]);
+    // No loop was raised in this process, so the row says so.
+    let detail = &rows.last().unwrap().detail;
+    assert!(detail.ends_with(" class=default"), "{detail}");
+    let row = health::late_detail(1, 5, "x", Some(100), &["a", "b c"], "user-interactive");
+    assert!(row.ends_with(" class=user-interactive"), "{row}");
+    assert_eq!(health::parse_late_detail(&row), (1, 5, "x".to_string()));
     assert_eq!(
         health::parse_late_context(&row),
         (Some(100), vec!["a".to_string(), "b_c".to_string()])
     );
     assert_eq!(health::parse_late_context("2"), (None, vec![]));
+    // A row written before the class was recorded still reads.
+    let old = "3 worst_ms=900 work=x load=100 marks=a,b";
+    assert_eq!(health::parse_late_detail(old), (3, 900, "x".to_string()));
+    assert_eq!(
+        health::parse_late_context(old),
+        (Some(100), vec!["a".to_string(), "b".to_string()])
+    );
 }
