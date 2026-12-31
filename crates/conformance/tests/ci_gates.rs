@@ -551,3 +551,32 @@ fn the_client_unit_suites_are_selected_by_their_paths() {
     .unwrap();
     assert!(script.contains("ios-test"));
 }
+
+/// s4843: the names the exit-scripts job reads keep a test whose result a stderr line split from
+/// its name, and both `names` steps of `ci.yml` take them that way.
+#[cfg(unix)]
+#[test]
+fn test_names_survive_a_line_written_between_name_and_result() {
+    let out = Command::new("python3")
+        .args(["-I", "scripts/tests/test_test_names.py"])
+        .current_dir(root())
+        .output()
+        .expect("python3 runs");
+    assert!(
+        out.status.success(),
+        "{}",
+        String::from_utf8_lossy(&out.stderr)
+    );
+    let t = ci();
+    // As below: a remote run's snapshot holds the base branch's `ci.yml`.
+    if root().join(".mason/run.json").exists() && !t.contains("test-names.sh") {
+        eprintln!("ci.yml is the base branch's copy (trust overlay): real file not checked");
+        return;
+    }
+    for name in ["test", "test-macos"] {
+        assert!(
+            job(&t, name).contains("bash scripts/test-names.sh"),
+            "{name} writes its names another way"
+        );
+    }
+}

@@ -267,7 +267,7 @@ jobs:
         if: matrix.scope == 'daemon'
       - run: |
           touch "$RUNNER_TEMP/libtest.txt"
-          sed -n -E '/^test .+ \.\.\. (ok|FAILED|ignored)/p' "$RUNNER_TEMP/libtest.txt" > test-names.txt
+          bash scripts/test-names.sh < "$RUNNER_TEMP/libtest.txt" > test-names.txt
         shell: bash
         if: ${{ !cancelled() }}
       - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4.6.2
@@ -323,7 +323,7 @@ jobs:
         if: matrix.scope == 'daemon'
       - run: |
           touch "$RUNNER_TEMP/libtest.txt"
-          sed -n -E '/^test .+ \.\.\. (ok|FAILED|ignored)/p' "$RUNNER_TEMP/libtest.txt" > test-names.txt
+          bash scripts/test-names.sh < "$RUNNER_TEMP/libtest.txt" > test-names.txt
         shell: bash
         if: ${{ !cancelled() }}
       - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4.6.2
