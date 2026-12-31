@@ -7,7 +7,9 @@
 //! merge base, once per (base commit, suite). If the base is red the same way, the change is not
 //! to blame: the task is not sent back and no round is spent. It waits in its test step with the
 //! wait class `base-red`, one urgent task is filed for the base, and when the base branch moves
-//! and the suite is green there the new base is folded in and the step runs again.
+//! and the suite is green there the new base is folded in and the step runs again. The wait also
+//! ends when the project's current definition no longer lists the suite for the step, and a task
+//! whose own definition drops the suite does not wait at all: the suite is excused (s4866).
 //!
 //! The wait is recorded in the `base_red` table, so a restarted daemon finds it again without
 //! running the suite a second time.
@@ -27,6 +29,38 @@ pub(in crate::suites) enum Gate {
     Gone,
     /// The owner skipped the suite while it waited.
     Skipped,
+    /// The base is red the same way and the task's own definition takes the suite out of the
+    /// step: the step goes on. The line says so.
+    Excused(String),
+    /// The project's current definition no longer lists the suite for the step: run the step
+    /// again under it.
+    Dropped(Arc<Definition>),
+}
+
+/// Whether `def` has this step and no longer lists `suite` in it.
+fn drops(def: &Definition, step: &str, suite: &str) -> bool {
+    def.step(step)
+        .is_some_and(|s| !s.suites.iter().any(|n| n == suite))
+}
+
+/// Whether this task is the one filed to fix this red: it cannot wait for itself.
+fn is_own_fix(c: &Ctx, suite: &str, error: &str) -> bool {
+    crate::incident::open_of(&c.d, &c.project.id)
+        .iter()
+        .any(|i| i.fix == Some(c.task.0) && i.suite == suite)
+        || matches!(
+            existing_filing(c, suite, error),
+            Some(crate::basecheck::Fix::Task(n)) if n == c.task.0
+        )
+}
+
+/// Whether the definition on the task's branch is valid and drops `suite` from the step.
+fn task_drops(c: &Ctx, suite: &str) -> bool {
+    let what = ".mason/mason.toml on the task's branch";
+    git::run(&c.wt, &["show", "HEAD:.mason/mason.toml"])
+        .ok()
+        .and_then(|text| crate::defs::check_text(&text, &c.d.caps_for(&c.project), what).ok())
+        .is_some_and(|def| drops(&def, &c.step.name, suite))
 }
 
 fn side(p: &BaseProfile) -> BaseSide {
@@ -71,6 +105,7 @@ fn profile(
     who: &Who,
     lock: &crate::daemon::RepoLock,
     suite: &Suite,
+    needs: &Needs,
     base: &str,
 ) -> Option<BaseProfile> {
     let d = &who.d;
@@ -151,10 +186,9 @@ fn profile(
                 Built::Ok => {}
             }
         }
-        let needs = run_needs(&c.def, &c.step, suite);
         if !off {
-            who.env = held_env(c, &needs);
-            if !lease(c, needs) {
+            who.env = held_env(c, needs);
+            if !lease(c, needs.clone()) {
                 return None;
             }
         }
@@ -399,12 +433,15 @@ fn judged_same(
 
 /// Compare a red with the base. If the base is red the same way, wait for it to be fixed.
 /// `resume` is the wait a restarted daemon found recorded: no new filing, no new comparison.
+/// The step's lease is given back first, as the runs at the base take their own (`needs` for the
+/// suite's) and a wait holds nothing: a caller that goes on takes it again.
 #[allow(clippy::too_many_arguments)]
 pub(in crate::suites) fn gate(
     c: &Ctx,
     who: &Who,
     lock: &crate::daemon::RepoLock,
     suite: &Suite,
+    needs: &Needs,
     tree_base: &str,
     kind: RedKind,
     first_error: &str,
@@ -412,21 +449,41 @@ pub(in crate::suites) fn gate(
     resume: Option<BaseRedWait>,
 ) -> Gate {
     let d = &c.d;
+    c.release_lease();
+    let excused = |first_error: &str| {
+        let _ = d.store.clear_base_red(c.task.0);
+        Gate::Excused(format!(
+            "{}: excused, red on {} too ({}), and the task takes it out of the step",
+            suite.name,
+            short(tree_base),
+            first_error.split_whitespace().collect::<Vec<_>>().join(" ")
+        ))
+    };
     let mut seen = tree_base.to_string();
     let text;
     let fix;
     if let Some(w) = &resume {
+        if task_drops(c, &suite.name) {
+            c.emit(EventKind::WaitEnded { task: c.task });
+            return excused(first_error);
+        }
         seen = w.base.clone();
         text = w.text.clone();
         fix = None;
     } else {
-        let Some(p) = profile(c, who, lock, suite, tree_base) else {
+        let Some(p) = profile(c, who, lock, suite, needs, tree_base) else {
             return Gate::NotBase;
         };
         let base_side = side(&p);
         if !same_red(kind, first_error, &base_side)
             && !judged_same(c, who, suite, first_error, task_output, &base_side)
         {
+            return Gate::NotBase;
+        }
+        if task_drops(c, &suite.name) {
+            return excused(first_error);
+        }
+        if is_own_fix(c, &suite.name, first_error) {
             return Gate::NotBase;
         }
         fix = file_once(c, &suite.name, tree_base, kind, first_error);
@@ -449,8 +506,6 @@ pub(in crate::suites) fn gate(
             at_ms: now_ms(),
         });
     }
-    // The step holds nothing while it waits.
-    c.release_lease();
     let wait_text = match &fix {
         Some(f) => format!("{text} (fix: {})", f.text()),
         None => text.clone(),
@@ -482,6 +537,12 @@ pub(in crate::suites) fn gate(
         }
         first = false;
         let _ = d.fetch_remote(c.project_id);
+        let cur = d.current_def(c.project_id);
+        if cur.hash != c.def.hash && drops(&cur, &c.step.name, &suite.name) {
+            end(waiting);
+            let _ = d.store.clear_base_red(c.task.0);
+            return Gate::Dropped(cur);
+        }
         let Ok(tip) = git::rev_parse(&c.project.path, &c.project.base_ref()) else {
             continue;
         };
@@ -490,7 +551,7 @@ pub(in crate::suites) fn gate(
         }
         // No profile (no device, a fetch error, an unfinished run): the tip is not marked seen,
         // so the next poll tries it again.
-        let Some(p) = profile(c, who, lock, suite, &tip) else {
+        let Some(p) = profile(c, who, lock, suite, needs, &tip) else {
             continue;
         };
         seen = tip.clone();

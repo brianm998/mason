@@ -113,6 +113,15 @@ pub fn run(
     Ok(0)
 }
 
+/// The line `mason schedule list` prints under a row: what a release schedule is waiting for.
+/// `None` when the daemon gave no outlook (another kind, or not looked at since it started).
+pub fn outlook_line(row: &Value) -> Option<String> {
+    row["release_outlook"]
+        .as_str()
+        .filter(|s| !s.is_empty())
+        .map(|s| format!("    next build: {s}"))
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -146,6 +155,22 @@ mod tests {
     fn state(finished: Option<u64>, said: &str, failed: bool) -> Result<Value, &'static str> {
         Ok(json!({"manual_runs": [{"name": "p/s", "started_at": 1000,
             "finished_at": finished, "said": said, "failed": failed}]}))
+    }
+
+    #[test]
+    fn a_release_outlook_is_listed_and_no_outlook_adds_no_line() {
+        let say = "nothing newer than build 7 has passed Gherkin: full";
+        assert_eq!(
+            outlook_line(&json!({"release_outlook": say})),
+            Some(format!("    next build: {say}"))
+        );
+        for row in [
+            json!({"release_outlook": null}),
+            json!({}),
+            json!({"release_outlook": ""}),
+        ] {
+            assert_eq!(outlook_line(&row), None, "{row}");
+        }
     }
 
     #[test]

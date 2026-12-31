@@ -198,6 +198,13 @@ fn a_red_in_a_suite_that_changed_is_rerun_once_on_the_current_definition() {
     assert!(r[0].2.contains("suites: s"), "{}", r[0].2);
 }
 
+/// Suite `s` red only where the change's `hello.txt` is, so the base is green.
+fn branch_red_suite_def(g: &str, rounds: u32) -> String {
+    suite_def(g, true, rounds)
+        .replace("echo clean", "test ! -f hello.txt && echo clean")
+        .replace("fail_regex = \"NEVER-PRINTED\"", "pass_regex = \"^clean$\"")
+}
+
 /// A test step over a red suite `s` and a green suite `t`, both selected for `*.txt`. `s` waits
 /// for the gate file, so the definition can change while it runs.
 fn two_suite_def(g: &str, step_suites: &str, s_impact: &str) -> String {
@@ -269,14 +276,14 @@ fn a_red_in_a_suite_that_did_not_change_is_sent_back_as_before() {
     let g = gates.path().display().to_string();
     let (s, d) = start(
         vec![commit("echo hi > hello.txt"), commit("echo two > two.txt")],
-        &suite_def(&g, true, 2),
+        &branch_red_suite_def(&g, 2),
     );
     let t = file_task_as(&d, "Still red", "Do it.", true, TrustSource::Owner, false);
     wait_for("the suite to start", 90, || {
         exists(&gates.path().join("started"))
     });
     // Only the step changes (more rounds); suite `s` is as it was.
-    let new = apply(&s, &d, &suite_def(&g, true, 3));
+    let new = apply(&s, &d, &branch_red_suite_def(&g, 3));
     std::fs::write(gates.path().join("go"), "").unwrap();
     // (d) Sent back, not rerun: a second develop step follows the first test step.
     wait_for("the task to be sent back", 120, || {

@@ -4520,8 +4520,7 @@ pub(super) fn run_once(c: &Ctx, again: &std::cell::Cell<bool>, pass: u32) {
     // gives it back, then its run holds the rest. The step then holds nothing between suites.
     // So does a step with a suite that needs the whole machine (s340): only that suite's run
     // holds `exclusive`; and one with two or more suites that only build (s345), which run
-    // side by side below. Base-red checks still go with builds, as before.
-    let builds = sels.iter().any(|s| s.selected && s.suite.build.is_some());
+    // side by side below.
     let chosen: Vec<Suite> = sels
         .iter()
         .filter(|s| s.selected)
@@ -4537,6 +4536,9 @@ pub(super) fn run_once(c: &Ctx, again: &std::cell::Cell<bool>, pass: u32) {
     if per_suite {
         c.release_lease();
     }
+    // What the step holds when one lease covers all its suites: taken again after a base check,
+    // which holds nothing while it waits.
+    let mut step_needs = None;
     if !per_suite {
         // The step holds one lease for all its suites (see `jobs::acquire`).
         let mut needs = needs_of(&c.step.uses, None);
@@ -4547,33 +4549,66 @@ pub(super) fn run_once(c: &Ctx, again: &std::cell::Cell<bool>, pass: u32) {
             *have = (*have).max(v);
         }
         who.env = held_env(c, &needs);
+        // A later pass follows a base-red wait, which gave the lease back.
+        let held = c.lease.lock().unwrap_or_else(|e| e.into_inner()).is_some();
+        if pass > 0 && !held && !lease(c, needs.clone()) {
+            return;
+        }
+        step_needs = Some(needs);
     }
+    // What a suite's run at the base holds: as much as its run for the task did.
+    let base_needs = |suite: &Suite| {
+        if per_suite {
+            run_needs(&c.def, &c.step, suite)
+        } else {
+            needs_for_plan(c, std::slice::from_ref(suite))
+        }
+    };
     let project_test =
         crate::jobs::test_commands(d, &c.def, c.project_id, Some(c.task)).map(|t| t.test);
     let mut built: Vec<String> = vec![];
     // A restarted daemon finds the wait it was in: no second run of the suite to learn the same.
-    if builds {
-        if let Ok(Some(w)) = d.store.base_red(c.task.0) {
-            let suite = sels
-                .iter()
-                .find(|s| s.suite.name == w.suite && !s.candidate)
-                .and_then(|s| with_project_test(&s.suite, project_test.as_deref()).ok());
-            match (suite, RedKind::parse(&w.kind)) {
-                (Some(suite), Some(kind)) => {
-                    let fe = w.first_error.clone();
-                    match base_red::gate(c, &who, &lock, &suite, &tree.base, kind, &fe, "", Some(w))
-                    {
-                        base_red::Gate::Cleared => {
-                            again.set(true);
-                            return;
-                        }
-                        base_red::Gate::Gone => return,
-                        base_red::Gate::NotBase | base_red::Gate::Skipped => {}
+    // The suite a resumed wait excused: it is not run again.
+    let mut excused = None;
+    if let Ok(Some(w)) = d.store.base_red(c.task.0) {
+        let suite = sels
+            .iter()
+            .find(|s| s.suite.name == w.suite && !s.candidate)
+            .and_then(|s| with_project_test(&s.suite, project_test.as_deref()).ok());
+        match (suite, RedKind::parse(&w.kind)) {
+            (Some(suite), Some(kind)) => {
+                let fe = w.first_error.clone();
+                let needs = base_needs(&suite);
+                let gate = base_red::gate(
+                    c,
+                    &who,
+                    &lock,
+                    &suite,
+                    &needs,
+                    &tree.base,
+                    kind,
+                    &fe,
+                    "",
+                    Some(w),
+                );
+                match gate {
+                    base_red::Gate::Cleared => {
+                        again.set(true);
+                        return;
+                    }
+                    base_red::Gate::Gone => return,
+                    base_red::Gate::Dropped(cur) => return c.rerun_under(&cur),
+                    base_red::Gate::Excused(line) => excused = Some((suite.name.clone(), line)),
+                    base_red::Gate::NotBase | base_red::Gate::Skipped => {}
+                }
+                if let Some(needs) = &step_needs {
+                    if !lease(c, needs.clone()) {
+                        return;
                     }
                 }
-                _ => {
-                    let _ = d.store.clear_base_red(c.task.0);
-                }
+            }
+            _ => {
+                let _ = d.store.clear_base_red(c.task.0);
             }
         }
     }
@@ -4667,6 +4702,12 @@ pub(super) fn run_once(c: &Ctx, again: &std::cell::Cell<bool>, pass: u32) {
         if !sel.selected {
             notes.push(format!("{name}: not run, {}", sel.why));
             outcomes.push((name, SuiteOutcome::NotSelected));
+            continue;
+        }
+        if let Some((_, line)) = excused.as_ref().filter(|(n, _)| *n == name) {
+            details.push(line.clone());
+            notes.push(line.clone());
+            outcomes.push((name, SuiteOutcome::Excused));
             continue;
         }
         let suite = match with_project_test(&sel.suite, project_test.as_deref()) {
@@ -4923,7 +4964,8 @@ pub(super) fn run_once(c: &Ctx, again: &std::cell::Cell<bool>, pass: u32) {
                                         c,
                                         &who,
                                         &lock,
-                                        &suite,
+                                        &whole_suite,
+                                        &base_needs(&whole_suite),
                                         &tree.base,
                                         RedKind::Build,
                                         &err,
@@ -4936,6 +4978,13 @@ pub(super) fn run_once(c: &Ctx, again: &std::cell::Cell<bool>, pass: u32) {
                                         return;
                                     }
                                     base_red::Gate::Gone => return,
+                                    base_red::Gate::Dropped(cur) => return c.rerun_under(&cur),
+                                    base_red::Gate::Excused(line) => {
+                                        details.push(line.clone());
+                                        notes.push(line);
+                                        outcomes.push((name, SuiteOutcome::Excused));
+                                        continue;
+                                    }
                                     base_red::Gate::Skipped => {
                                         let _ = record_skip_debt(d, c, &name);
                                         notes.push(format!("{name}: skipped by force"));
@@ -5031,17 +5080,7 @@ pub(super) fn run_once(c: &Ctx, again: &std::cell::Cell<bool>, pass: u32) {
                 }
             }
         }
-        {
-            let held = c.lease.lock().unwrap_or_else(|e| e.into_inner());
-            who.cover.giver = held.as_ref().map(|l| l.giver());
-            who.cover.runners = held.as_ref().and_then(|l| l.granted_runners());
-            // A step lease that holds the suite's needs covers a fallback run here: it must not
-            // queue for the same slots again (#2163).
-            let wanted = run_needs(&c.def, &c.step, &suite);
-            who.cover.covered = held
-                .as_ref()
-                .is_some_and(|l| l.shortfall(&wanted.amounts).is_empty());
-        }
+        cover_from_lease(c, &mut who, &suite);
         // The exit scripts leave out the cargo parts that this step's cargo suite ran (#1291).
         // The cargo suite itself also runs the cargo-only scripts' lines when exit scripts run
         // beside it, and the exit scripts are told which of them passed (#1281).
@@ -5516,30 +5555,53 @@ pub(super) fn run_once(c: &Ctx, again: &std::cell::Cell<bool>, pass: u32) {
                 failing,
                 red,
             } => {
-                if let (true, Some((kind, err))) = (builds && !sel.candidate, red) {
-                    match base_red::gate(
+                // A suite the current definition has changed is rerun under it first (s211): a
+                // red of the old one is not compared with the base.
+                let compare = !sel.candidate && c.rerun_due(&name).is_none();
+                if let (true, Some((kind, err))) = (compare, red) {
+                    // The base runs the suite whole: a narrowed command says nothing about it.
+                    let gate = base_red::gate(
                         c,
                         &who,
                         &lock,
-                        &suite,
+                        &whole_suite,
+                        &base_needs(&whole_suite),
                         &tree.base,
                         kind,
                         &err,
                         base_red::output_of(&feedback),
                         None,
-                    ) {
+                    );
+                    match gate {
                         base_red::Gate::Cleared => {
                             again.set(true);
                             return;
                         }
                         base_red::Gate::Gone => return,
+                        base_red::Gate::Dropped(cur) => return c.rerun_under(&cur),
+                        _ => {}
+                    }
+                    // The check gave the step's lease back; the step goes on with it.
+                    if let Some(needs) = &step_needs {
+                        if !lease(c, needs.clone()) {
+                            return;
+                        }
+                        cover_from_lease(c, &mut who, &suite);
+                    }
+                    match gate {
                         base_red::Gate::Skipped => {
                             let _ = record_skip_debt(d, c, &name);
                             notes.push(format!("{name}: skipped by force"));
                             outcomes.push((name, SuiteOutcome::Skipped));
                             continue;
                         }
-                        base_red::Gate::NotBase => {}
+                        base_red::Gate::Excused(line) => {
+                            details.push(line.clone());
+                            notes.push(line);
+                            outcomes.push((name, SuiteOutcome::Excused));
+                            continue;
+                        }
+                        _ => {}
                     }
                 }
                 let mut reason = format!("suite `{name}` is red");
@@ -5710,6 +5772,19 @@ pub(super) fn run_once(c: &Ctx, again: &std::cell::Cell<bool>, pass: u32) {
         .store
         .put_task_step_green(c.task.0, &tree.tree, &tree.base, c.run.0, now_ms());
     c.green();
+}
+
+/// What the step's lease covers for a run of `suite` that falls back to this machine.
+fn cover_from_lease(c: &Ctx, who: &mut Who, suite: &Suite) {
+    let held = c.lease.lock().unwrap_or_else(|e| e.into_inner());
+    who.cover.giver = held.as_ref().map(|l| l.giver());
+    who.cover.runners = held.as_ref().and_then(|l| l.granted_runners());
+    // A step lease that holds the suite's needs covers a fallback run here: it must not
+    // queue for the same slots again (#2163).
+    let wanted = run_needs(&c.def, &c.step, suite);
+    who.cover.covered = held
+        .as_ref()
+        .is_some_and(|l| l.shortfall(&wanted.amounts).is_empty());
 }
 
 /// Run the suite at the base with the change's test files laid over it.
