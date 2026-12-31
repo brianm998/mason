@@ -3399,6 +3399,9 @@ fn main() {
                         if let Some(l) = s["runs_here_line"].as_str() {
                             println!("    {l}");
                         }
+                        if let Some(l) = schedule_run::outlook_line(&s) {
+                            println!("{l}");
+                        }
                         print_command_run(&s["command"]);
                     }
                 }

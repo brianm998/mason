@@ -472,6 +472,8 @@ An unknown key, or a start equal to the end, is refused by name. A change needs 
 - `mason schedule list` shows the night in one line, the row `release-night`. The record of this
   night and the one before is kept in the store, so a restart neither repeats nor forgets a
   night. A train is started at most once a night.
+- Under each release schedule, `mason schedule list` shows what it is waiting for on a
+  `next build:` line, once the daemon has looked at it since it started.
 
 ### Asking for one night
 
