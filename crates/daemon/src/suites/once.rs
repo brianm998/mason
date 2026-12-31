@@ -273,6 +273,7 @@ fn run_on_tip(
                 ..Cover::default()
             },
             local_passes: false,
+            flake_task: None,
         };
         let tree = Tree {
             tree: git::run(&wt, &["rev-parse", "HEAD^{tree}"])

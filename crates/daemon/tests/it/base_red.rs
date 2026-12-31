@@ -268,3 +268,135 @@ fn a_build_red_only_on_the_branch_is_still_sent_back() {
     assert!(waits(&d, "base-red").is_empty());
     assert!(filed(&d).is_empty());
 }
+
+/// One case, skipped, and exit status 1: a red that names no test (the keylapse `corpus-small`).
+const SKIPPED_CHECKS: &str =
+    "#!/bin/sh\necho \"1..1\"\necho \"ok 1 - corpus # SKIP no corpus\"\nexit 1\n";
+
+/// Suites that build and run in one command, so the step holds one lease for both.
+const NO_BUILD: &str = r#"schema = 1
+start = "develop"
+
+[resource.compile]
+count = 1
+
+[resource.test-suite]
+count = 1
+
+[step.develop]
+type = "agent"
+category = "developing"
+next = "test"
+
+[step.test]
+type = "test"
+category = "testing"
+uses = { compile = 1, test-suite = 1 }
+suites = ["checks", "other"]
+on_red = "develop"
+max_rounds = 3
+next = "land"
+
+[suite.checks]
+command = "sh checks.sh"
+parser = "tap"
+level = "unit"
+
+[suite.other]
+command = "sh other.sh"
+parser = "tap"
+level = "unit"
+
+[step.land]
+type = "landing"
+category = "landing"
+"#;
+
+fn start_without_build(change: &str, checks: &str) -> (Scratch, Arc<mason_daemon::Daemon>) {
+    start(
+        change,
+        &[
+            (".mason/mason.toml", NO_BUILD),
+            ("checks.sh", checks),
+            ("other.sh", GOOD_CHECKS),
+        ],
+    )
+}
+
+fn file(d: &Arc<mason_daemon::Daemon>, title: &str) -> TaskId {
+    file_task_as(d, title, "Please do it.", true, TrustSource::Owner, false)
+}
+
+#[test]
+fn a_nameless_red_without_a_build_waits_until_the_base_drops_the_suite() {
+    let (s, d) = start_without_build(
+        "echo hi > hello.txt && echo x > u-$(basename \"$PWD\").txt",
+        SKIPPED_CHECKS,
+    );
+    let a = file(&d, "First");
+    let b = file(&d, "Second");
+    let report = || format!("{}\n{}", describe_task(&d, a), describe_task(&d, b));
+    wait_for_reporting(
+        "both to wait",
+        180,
+        || waits(&d, "base-red").len() >= 2,
+        report,
+    );
+    let f = filed(&d);
+    assert_eq!(
+        f.len(),
+        1,
+        "{:?}",
+        f.iter().map(|t| &t.title).collect::<Vec<_>>()
+    );
+    assert_eq!(develop_runs(&d, a), 1, "no send-back, no round spent");
+    assert_eq!(develop_runs(&d, b), 1);
+    // The suite stays red; the base takes it out of the step.
+    let dropped = NO_BUILD.replace(r#"["checks", "other"]"#, r#"["other"]"#);
+    s.push_files(&[(".mason/mason.toml", &dropped)], "drop the suite");
+    wait_for_reporting(
+        "both to land",
+        360,
+        || state_of(&d, a) == State::Landed && state_of(&d, b) == State::Landed,
+        report,
+    );
+    assert_eq!(develop_runs(&d, a), 1);
+    assert_eq!(develop_runs(&d, b), 1);
+    assert!(d.store.base_red(a.0).unwrap().is_none());
+}
+
+#[test]
+fn a_nameless_red_without_a_build_only_on_the_branch_is_sent_back() {
+    let (_s, d) = start_without_build(
+        "printf 'exit 1\\n' > checks.sh && echo x > u-$(basename \"$PWD\").txt",
+        GOOD_CHECKS,
+    );
+    let t = file(&d, "Breaks");
+    wait_for("the send-back to develop", 180, || develop_runs(&d, t) >= 2);
+    assert!(waits(&d, "base-red").is_empty());
+    assert!(filed(&d).is_empty());
+}
+
+#[test]
+fn a_task_that_drops_the_broken_suite_goes_on_with_it_excused() {
+    let (_s, d) = start_without_build(
+        "sed 's/\"checks\", //' .mason/mason.toml > m && mv m .mason/mason.toml",
+        SKIPPED_CHECKS,
+    );
+    let t = file(&d, "Drops");
+    // A `.mason/` change waits for the owner before its tests.
+    wait_for("the hold", 180, || d.store.hold(t.0).unwrap().is_some());
+    let owner = &d.cfg.owner_names[0];
+    assert!(mason_daemon::selfguard::approve(&d, t, owner).unwrap());
+    let notes =
+        || std::fs::read_to_string(d.task_dir(t).join("test-notes.txt")).unwrap_or_default();
+    wait_for_reporting(
+        "the step to go on",
+        180,
+        || notes().contains("checks: excused, red on "),
+        || describe_task(&d, t),
+    );
+    assert!(waits(&d, "base-red").is_empty(), "it waits for nothing");
+    assert!(filed(&d).is_empty());
+    assert_eq!(develop_runs(&d, t), 1);
+}

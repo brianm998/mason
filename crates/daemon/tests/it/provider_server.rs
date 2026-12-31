@@ -150,6 +150,14 @@ fn hold_why(d: &Daemon, account: &str) -> String {
     holds::hold_of(d, account).map_or_else(String::new, |h| format!("{}: {}", h.kind, h.why))
 }
 
+/// The text of the task's wait; empty when it does not wait.
+fn waiting_on(d: &Daemon, t: TaskId) -> String {
+    match &d.world().unwrap().tasks[&t].activity {
+        Activity::Waiting(WaitReason::On(on)) => on.clone(),
+        _ => String::new(),
+    }
+}
+
 fn waits_for_the_owner(d: &Arc<Daemon>, t: TaskId) {
     wait_for("the task to say the server is stopped", 60, || {
         matches!(
@@ -244,6 +252,14 @@ fn a_stop_waits_for_the_last_session_and_a_start_cancels_it() {
     localservice::stop(&w.d, "local", false, "ann").unwrap();
     let b = file_task(&w.d, "Waiting");
     waits_for_the_owner(&w.d, b);
+    let said = waiting_on(&w.d, b);
+    assert!(said.contains("when its sessions end"), "{said}");
+    let wait = w.d.provider_waits.get(b.0).unwrap();
+    assert!(
+        wait.reason.contains("when its sessions end"),
+        "{}",
+        wait.reason
+    );
     assert!(w.d.store.launches_for_task(b.0).unwrap().is_empty());
     assert!(w.launchd.actions().is_empty());
     std::fs::write(&w.go, "").unwrap();
@@ -253,6 +269,19 @@ fn a_stop_waits_for_the_last_session_and_a_start_cancels_it() {
     assert_eq!(w.launchd.actions(), [format!("bootout gui/501/{LABEL}")]);
     wait_state(&w.d, a, State::Landed, 120);
     assert_eq!(hold_why(&w.d, "local"), "stopped: stopped by the owner");
+    // The task that waited through it says so too.
+    wait_for("the waiting task to say the server has stopped", 60, || {
+        let said = waiting_on(&w.d, b);
+        said.contains("stopped by the owner") && !said.contains("when its sessions end")
+    });
+    let after = w.d.provider_waits.get(b.0).unwrap();
+    assert!(
+        after.reason.starts_with("stopped by the owner")
+            && !after.reason.contains("when its sessions end"),
+        "{}",
+        after.reason
+    );
+    assert_eq!(after.since_ms, wait.since_ms);
 }
 
 #[test]

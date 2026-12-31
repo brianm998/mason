@@ -551,28 +551,51 @@ impl Ctx {
         let Some(name) = red_suite_of(reason) else {
             return false;
         };
+        let Some(cur) = self.rerun_due(&name) else {
+            return false;
+        };
+        let file = self.task_dir().join(DEF_RERUNS_FILE);
+        let seen = std::fs::read_to_string(&file).unwrap_or_default();
+        let _ = std::fs::write(&file, format!("{seen}{}\n", self.run.0));
+        self.run_again_under(&cur, Some(name.as_str()))
+    }
+
+    /// The definition a red of suite `name` is to be rerun under, when it changed that suite
+    /// since the pin and this run has not been rerun for that yet.
+    pub(crate) fn rerun_due(&self, name: &str) -> Option<Arc<Definition>> {
         let cur = self.d.current_def(self.project_id);
         if cur.hash == self.def.hash
             || cur.step(&self.step.name).is_none()
-            || !crate::defs::suite_changed(&self.def, &cur, &self.step.name, &name)
+            || !crate::defs::suite_changed(&self.def, &cur, &self.step.name, name)
         {
-            return false;
+            return None;
         }
-        let file = self.task_dir().join(DEF_RERUNS_FILE);
-        let seen = std::fs::read_to_string(&file).unwrap_or_default();
+        let seen = std::fs::read_to_string(self.task_dir().join(DEF_RERUNS_FILE));
         let mine = self.run.0.to_string();
-        if seen.lines().any(|l| l == mine) {
-            return false;
-        }
-        let _ = std::fs::write(&file, format!("{seen}{mine}\n"));
-        if !self.d.repin_to(self.task, Some(self.run), &cur) {
+        (!seen.unwrap_or_default().lines().any(|l| l == mine)).then_some(cur)
+    }
+
+    /// The step's definition no longer has what it waits for: pin the task to `cur` and run the
+    /// step again, in this same run, with the base folded in afresh.
+    pub(crate) fn rerun_under(&self, cur: &Definition) {
+        let _ = std::fs::remove_file(prepared_record(self));
+        self.run_again_under(cur, None);
+    }
+
+    /// Returns `false` when the task could not be repinned. `red` names the suite whose red
+    /// is being rerun, when there is one: if the base changed how the step selects it, the
+    /// red on record is dropped, since the current definition decides alone.
+    fn run_again_under(&self, cur: &Definition, red: Option<&str>) -> bool {
+        if !self.d.repin_to(self.task, Some(self.run), cur) {
             return false;
         }
         // The red on record would force the suite back into the plan; when the base changed how
         // the step selects it, the current definition decides alone.
-        if crate::defs::suite_use_changed(&self.def, &cur, &self.step.name, &name) {
-            if let Err(e) = self.d.store.clear_task_step_red(self.task.0, &name) {
-                tracing::warn!(task = self.task.0, suite = %name, "the red could not be dropped: {e}");
+        if let Some(name) = red {
+            if crate::defs::suite_use_changed(&self.def, cur, &self.step.name, name) {
+                if let Err(e) = self.d.store.clear_task_step_red(self.task.0, name) {
+                    tracing::warn!(task = self.task.0, suite = %name, "the red could not be dropped: {e}");
+                }
             }
         }
         self.release_lease();
@@ -1368,7 +1391,7 @@ fn hold_reason(h: &mason_store::AccountHold) -> String {
 }
 
 /// Wait while the step's account is held (see `holds`). Says why in the task's
-/// wait, once; no lease is held and no time is charged. `Err` when the task
+/// wait, and again when the hold changes (see [`crate::holds::wait_changed`]); no lease is held and no time is charged. `Err` when the task
 /// went away meanwhile. `movable`: the step has no session here (it is about to start, or resumes
 /// after a limit), so every wait at the gate is a provider wait the owner sees and can move,
 /// and a pause or owner hold sends it to another account that is accepting (task 2579).
@@ -1380,15 +1403,22 @@ fn wait_open_as(c: &Ctx, movable: bool) -> Result<(), ()> {
 /// moves at once (see [`crate::moves::auto`]).
 fn wait_open_with(c: &Ctx, movable: bool, pause_moves: bool) -> Result<(), ()> {
     use crate::holds::Gate;
-    let mut announced = false;
+    // The hold the task's wait was last told about; `None` until it is told.
+    let mut told: Option<Option<mason_store::AccountHold>> = None;
     let mut began = false;
     let mut n = 0u32;
     loop {
+        // Read before the gate words it, so a change in between is told on the next poll;
+        // the gate itself may put the first hold.
+        let before = crate::holds::hold_of(&c.d, &c.project.account);
         match crate::holds::gate(&c.d, &c.project.account, c.task.0) {
             Gate::Open | Gate::Probe => break,
             Gate::Wait(on) => {
+                let hold = before.or_else(|| crate::holds::hold_of(&c.d, &c.project.account));
+                let changed = told
+                    .as_ref()
+                    .is_some_and(|t| crate::holds::wait_changed(t.as_ref(), hold.as_ref()));
                 if movable && !c.alt {
-                    let hold = crate::holds::hold_of(&c.d, &c.project.account);
                     let have = c.d.provider_waits.get(c.task.0);
                     if have.as_ref().is_none_or(|w| w.account != c.project.account) {
                         if let Some(h) = &hold {
@@ -1405,14 +1435,22 @@ fn wait_open_with(c: &Ctx, movable: bool, pause_moves: bool) -> Result<(), ()> {
                             began = true;
                         }
                     }
+                    if let Some(h) = hold.as_ref().filter(|_| changed) {
+                        c.d.provider_waits.refresh(
+                            c.task.0,
+                            hold_reason(h),
+                            h.kind.clone(),
+                            h.until_ms,
+                        );
+                    }
                     c.d.provider_waits.set_pause_moves(c.task.0, pause_moves);
                     // At once when the wait begins, then on the slow beat below.
                     if n == 0 {
                         crate::moves::auto(&c.d, c.task.0, now_ms());
                     }
                 }
-                if !announced {
-                    announced = true;
+                if told.is_none() || changed {
+                    told = Some(hold);
                     if !c.emit(EventKind::WaitStarted {
                         task: c.task,
                         on,
@@ -1448,7 +1486,7 @@ fn wait_open_with(c: &Ctx, movable: bool, pause_moves: bool) -> Result<(), ()> {
         }
         c.d.provider_waits.end(c.task.0);
     }
-    if announced {
+    if told.is_some() {
         c.emit(EventKind::WaitEnded { task: c.task });
     }
     Ok(())

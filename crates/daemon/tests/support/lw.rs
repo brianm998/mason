@@ -623,6 +623,19 @@ impl W {
     pub fn landed(&self, t: TaskId) -> bool {
         state_of(&self.d, t) == State::Landed
     }
+
+    /// A post-land run has been recorded and no landing is owed one. "Nothing owed" alone is
+    /// also true between a landing and the registration of its run. The record is written once,
+    /// with its final outcome.
+    pub fn post_land_over(&self) -> bool {
+        !self
+            .d
+            .store
+            .postland_runs(Some("scratch"), 0, u64::MAX)
+            .unwrap()
+            .is_empty()
+            && self.d.store.postland_pending().unwrap().is_empty()
+    }
 }
 
 /// Fake CI: `trigger` runs the integration suite over the pushed commit and records
