@@ -43,9 +43,11 @@ fn land(w: &W, files: &[(&str, &str)]) -> PostlandRun {
     let t = w.task("one", files);
     wait_for("it to land", 300, || w.landed(t));
     wait_for("the post-land run to be recorded", 300, || {
-        // A run with no result leaves its landing owed one.
+        // A run with no result leaves its landing owed one. The row is written before the
+        // batch's note and the end of its step, which comes last.
         runs(w).first().is_some_and(|r| {
-            r.outcome == "no_result" || w.d.store.postland_pending().unwrap().is_empty()
+            (r.outcome == "no_result" || w.d.store.postland_pending().unwrap().is_empty())
+                && batch_of(w, r).2.iter().all(Option::is_some)
         })
     });
     let mut all = runs(w);
