@@ -12,7 +12,7 @@
 use crate::support::*;
 use crate::update::{source, start, status, wait_status};
 use serde_json::{json, Value};
-use std::process::{Child, Command, Stdio};
+use std::process::{Child, Stdio};
 use std::time::{Duration, Instant};
 
 /// What the restart loop came to.
@@ -26,7 +26,8 @@ enum Outcome {
 fn restart_until_settled(s: &Scratch, attempts: usize) -> (Outcome, usize) {
     for tries in 1..=attempts {
         let cfg = s.config();
-        let mut c = Command::new(env!("CARGO_BIN_EXE_masond"))
+        let mut c = s
+            .command(env!("CARGO_BIN_EXE_masond"))
             .args(["--managed", "--healthy-after-ms", "1500", "--port", "0"])
             .args([
                 "--data-dir",
@@ -244,7 +245,8 @@ fn a_build_refuses_a_newer_schema_naming_both_numbers() {
         .pragma_update(None, "user_version", ours + 1)
         .unwrap();
     let cfg = s.config();
-    let out = Command::new(env!("CARGO_BIN_EXE_masond"))
+    let out = s
+        .command(env!("CARGO_BIN_EXE_masond"))
         .args(["--port", "0"])
         .args([
             "--data-dir",
@@ -279,7 +281,8 @@ fn a_missing_database_beside_a_stranded_one_is_not_started_empty() {
     std::fs::write(backups.join("stranded-42.db"), "what was set aside").unwrap();
     let cfg = s.config();
     let said = s.data_dir.join("stderr.txt");
-    let mut c = Command::new(env!("CARGO_BIN_EXE_masond"))
+    let mut c = s
+        .command(env!("CARGO_BIN_EXE_masond"))
         .args(["--port", "0"])
         .args([
             "--data-dir",

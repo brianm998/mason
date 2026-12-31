@@ -156,7 +156,7 @@ fn a_mason_run_whose_parent_exits_drops_its_waiting_request() {
     s.wait_daemon(&mut m);
     s.mason_ok(&["resources", "limit", "compile", "1"]);
     let run = |args: &[&str]| {
-        let mut c = Command::new(&mason);
+        let mut c = s.command(&mason);
         c.args(["--data-dir", &s.data_dir.display().to_string()])
             .args(["--config-dir", &s.config_dir.display().to_string()])
             .args(["run", "--needs", "compile"])
@@ -184,7 +184,8 @@ fn a_mason_run_whose_parent_exits_drops_its_waiting_request() {
         errfile.display(),
         pidfile.display()
     );
-    let mut shell = Command::new("sh")
+    let mut shell = s
+        .command("sh")
         .args(["-c", &script])
         .stdin(Stdio::null())
         .spawn()

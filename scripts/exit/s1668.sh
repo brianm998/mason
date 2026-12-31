@@ -16,6 +16,7 @@ cd "$(git rev-parse --show-toplevel)"
 cargo build -q --features mason-daemon/test-config -p mason-daemon --bin masond
 masond=$PWD/target/debug/masond
 tmp=$(mktemp -d /tmp/mason-s1668.XXXXXX)
+e2e_env "$tmp"
 trap 'rm -rf "$tmp" "$tmp.map.kv"' EXIT
 fail() { echo "s1668 FAIL: $*" >&2; exit 1; }
 cd "$tmp"

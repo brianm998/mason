@@ -19,6 +19,7 @@ fi
 swift_ok=0
 if [ "$(uname)" = Darwin ] && command -v swift >/dev/null && [ -z "${MASON_SKIP_SWIFT:-}" ]; then swift_ok=1; fi
 root=$(mktemp -d /tmp/mason-s13.XXXXXX); daemon=""
+e2e_env "$root"
 cleanup() {
   [ -n "$daemon" ] && kill -9 "$daemon" 2>/dev/null || true
   # Verified before it is killed: a stale pid in a registry may belong to someone else now.

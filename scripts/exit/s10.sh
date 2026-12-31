@@ -10,6 +10,7 @@ set -euo pipefail
 . "$(dirname "${BASH_SOURCE[0]}")/../lib/e2e.sh"
 cd "$(git rev-parse --show-toplevel)"
 root=$(mktemp -d /tmp/mason-s10.XXXXXX); daemon=""
+e2e_env "$root"
 cleanup() {
   [ -n "$daemon" ] && kill -9 "$daemon" 2>/dev/null || true
   # Verified before it is killed: a stale pid in a registry may belong to someone else now.
@@ -175,6 +176,9 @@ m --reason "changed my mind" task cancel "$c"
 wait_state "$c" canceled 30
 rm -f "$root/slow.flag"
 echo "== land now and force are recorded as an override and a debt"
+# While another batch is open, land now says it runs beside that one.
+no_open_batch() { local l; l=$(m landing --json) && ! grep -q '"finished_at": null' <<<"$l"; }
+wait_for 60 no_open_batch
 m task land-now "$s" --reason "in a hurry" | tee "$root/ln.out"
 grep -q "recorded. marked; its own batch starts at once" "$root/ln.out"
 # force on a task that has landed is refused

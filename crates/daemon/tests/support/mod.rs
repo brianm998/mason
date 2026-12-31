@@ -4,6 +4,7 @@
 //! A scratch world for end-to-end tests: a bare "origin", a clone, a project
 //! file pointing at the scripted stand-in for `claude`, and a daemon config.
 
+pub mod clean;
 pub mod listener;
 pub mod lw;
 pub mod release_fake;
@@ -1087,6 +1088,7 @@ impl Scratch {
             .unwrap();
         let owner = timed("claim", || claim(root.path()));
         let r = std::fs::canonicalize(root.path()).unwrap();
+        clean::prepare(root.path());
         let origin = r.join("o.git");
         let repo = r.join("repo");
         let git_started = Instant::now();
@@ -1220,11 +1222,57 @@ impl Scratch {
         self.start_with(|_| {})
     }
 
+    /// In-process daemons share libtest's environment. Set the world's paths at
+    /// the step-host boundary instead of changing HOME or PATH under other tests.
+    /// exec preserves host PIDs and the launcher still controls --clear-env and
+    /// the explicitly passed step values. A node puts its own CLI shims first.
+    #[cfg(unix)]
+    fn isolated_host(&self, host: &Path) -> PathBuf {
+        use std::io::Write;
+        let mut script = tempfile::NamedTempFile::new_in(self.root.path()).unwrap();
+        writeln!(
+            script,
+            "#!/bin/sh\ncase $PATH in {}/node/shims:*) shims=\"${{PATH%%:*}}:\" ;; *) shims= ;; esac", self.data_dir.display()
+        )
+        .unwrap();
+        let mut pass = String::new();
+        let cmd = self.command(host);
+        for (key, value) in cmd.get_envs() {
+            let key = key.to_str().unwrap();
+            if matches!(
+                key,
+                "HOME"
+                    | "CODEX_HOME"
+                    | "TMPDIR"
+                    | "PATH"
+                    | "CARGO_HOME"
+                    | "RUSTUP_HOME"
+                    | "GRADLE_USER_HOME"
+            ) {
+                let value = value.unwrap().to_string_lossy().replace('\'', "'\\''");
+                writeln!(script, "export {key}='{value}'").unwrap();
+                pass.push_str(&format!(" --env-pass {key}"));
+            }
+        }
+        let host = host.to_string_lossy().replace('\'', "'\\''");
+        writeln!(
+            script,
+            "export PATH=\"$shims$PATH\"\nexec '{host}'{pass} \"$@\""
+        )
+        .unwrap();
+        mason_platform::fs::set_executable(script.path(), true).unwrap();
+        script.into_temp_path().keep().unwrap()
+    }
+
     /// Start a daemon after letting `f` adjust its configuration.
     pub fn start_with(&self, f: impl FnOnce(&mut DaemonConfig)) -> Arc<Daemon> {
         scrub_step_env();
         self.prefetch();
         let mut c = self.config();
+        #[cfg(unix)]
+        {
+            c.host_bin = self.isolated_host(&c.host_bin);
+        }
         f(&mut c);
         git::keep_global_config();
         let d = timed("daemon_start", || Daemon::start(c).expect("daemon starts"));
@@ -1959,7 +2007,7 @@ impl Scratch {
 
     fn masond_with(&self, free_port: bool, extra_args: &[&str], env: &[(&str, &str)]) -> Masond {
         self.prefetch();
-        let mut cmd = Command::new(env!("CARGO_BIN_EXE_masond"));
+        let mut cmd = self.command(env!("CARGO_BIN_EXE_masond"));
         let cfg = self.config();
         cmd.args(["--data-dir", &self.data_dir.display().to_string()])
             .args(["--config-dir", &self.config_dir.display().to_string()])
@@ -2020,10 +2068,6 @@ impl Scratch {
         let config_file = self.root.path().join(format!("test-config-for-masond-{n}"));
         let _ = std::fs::write(&config_file, lines);
         cmd.env("MASON_TEST_CONFIG", &config_file);
-        // See [`STEP_ENV`].
-        for k in STEP_ENV {
-            cmd.env_remove(k);
-        }
         for (k, v) in env.iter().filter(|(k, _)| *k != "MASON_TEST_STDERR") {
             cmd.env(k, v);
         }
@@ -2051,8 +2095,17 @@ impl Scratch {
         });
     }
 
-    fn mason_cmd(&self, args: &[&str]) -> Command {
-        let mut c = Command::new(bin("mason-pipeline", "mason"));
+    /// Add fixture executables here, or opt in to a host value by name with Command::env.
+    pub fn stubs(&self) -> PathBuf {
+        self.root.path().join("stubs")
+    }
+
+    pub fn command(&self, program: impl AsRef<std::ffi::OsStr>) -> Command {
+        clean::command(self.root.path(), program)
+    }
+
+    pub fn mason_cmd(&self, args: &[&str]) -> Command {
+        let mut c = self.command(bin("mason-pipeline", "mason"));
         c.env("MASON_UPDATE_WAIT_S", "8")
             .args(["--data-dir", &self.data_dir.display().to_string()])
             .args(["--config-dir", &self.config_dir.display().to_string()])

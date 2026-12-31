@@ -261,3 +261,120 @@ fn converted_exit_scripts_source_the_harness_and_have_no_sleep() {
         }
     }
 }
+
+#[test]
+fn e2e_root_exposes_only_named_tools_and_private_homes() {
+    let host = tempfile::tempdir().unwrap();
+    let agent = host.path().join("codex");
+    std::fs::write(&agent, "#!/bin/sh\nexit 0\n").unwrap();
+    mason_platform::fs::set_executable(&agent, true).unwrap();
+    let out = bash(
+        host.path(),
+        Some(host.path()),
+        r#"
+set -eu
+command -v codex
+export HOST_BAIT=bad
+e2e_root probe
+! command -v codex || exit 1
+test "$HOME" = "$E2E_ROOT/.env/home"
+test "$CODEX_HOME" = "$E2E_ROOT/.env/codex"
+test "$TMPDIR" = "$E2E_ROOT/.env/tmp"
+sh -c 'test -z "${HOST_BAIT+set}"'
+command -v cargo
+"#,
+    );
+    assert!(out.status.success(), "{out:?}");
+}
+
+#[test]
+fn e2e_env_starts_the_compiler_cache_server_in_the_callers_environment() {
+    let host = tempfile::tempdir().unwrap();
+    let sccache = host.path().join("sccache");
+    std::fs::write(
+        &sccache,
+        "#!/bin/sh\necho \"$1 $HOME $TMPDIR\" >> \"$SCCACHE_CALLS\"\nexit 2\n",
+    )
+    .unwrap();
+    mason_platform::fs::set_executable(&sccache, true).unwrap();
+    // The fake fails, as the real one does when a server runs already: the script goes on.
+    let out = bash(
+        host.path(),
+        Some(host.path()),
+        r#"
+set -eu
+export SCCACHE_CALLS=$PWD/calls TMPDIR=$PWD
+want="--start-server $HOME $TMPDIR"
+root=$(mktemp -d /tmp/mason-envtest.XXXXXX)
+trap 'rm -rf "$root"' EXIT
+e2e_env "$root"
+test "$TMPDIR" = "$root/.env/tmp"
+test "$(cat calls)" = "$want"
+"#,
+    );
+    assert!(out.status.success(), "{out:?}");
+}
+
+/// Scripts run side by side in one checkout, and two SwiftPM builds there break each other.
+#[cfg(target_os = "macos")]
+#[test]
+fn e2e_env_runs_one_swift_command_at_a_time() {
+    let host = tempfile::tempdir().unwrap();
+    let swift = host.path().join("swift");
+    // While it runs, nobody else can take the lock; its arguments and exit code pass through.
+    std::fs::write(
+        &swift,
+        "#!/bin/sh\nif /usr/bin/lockf -s -t 0 -k \"$LOCK\" true; then echo unlocked; else echo locked; fi\necho \"$*\"\nexit 3\n",
+    )
+    .unwrap();
+    mason_platform::fs::set_executable(&swift, true).unwrap();
+    let out = bash(
+        host.path(),
+        Some(host.path()),
+        r#"
+set -eu
+_e2e_swift_lock=$PWD/target/lock
+root=$(mktemp -d /tmp/mason-envtest.XXXXXX)
+trap 'rm -rf "$root"' EXIT
+e2e_env "$root"
+rc=0
+out=$(LOCK=$_e2e_swift_lock swift test --filter 'A|B') || rc=$?
+test "$rc" = 3
+test "$out" = "locked
+test --filter A|B"
+/usr/bin/lockf -s -t 0 -k "$_e2e_swift_lock" true
+"#,
+    );
+    assert!(out.status.success(), "{out:?}");
+}
+
+#[test]
+fn e2e_env_keeps_cargo_after_the_root_is_removed() {
+    let host = tempfile::tempdir().unwrap();
+    let cargo = host.path().join("cargo");
+    // The fake cargo says it ran, and fails in an environment that names a removed folder, or has lost a variable.
+    std::fs::write(
+        &cargo,
+        "#!/bin/sh\necho ran\ntest -d \"$HOME\" && test -d \"${TMPDIR:-/tmp}\" && test \"$HOST_SETTING\" = kept\n",
+    )
+    .unwrap();
+    mason_platform::fs::set_executable(&cargo, true).unwrap();
+    let python = host.path().join("python3");
+    std::fs::write(&python, "#!/bin/sh\necho the-host-python\n").unwrap();
+    mason_platform::fs::set_executable(&python, true).unwrap();
+    let out = bash(
+        host.path(),
+        Some(host.path()),
+        r#"
+set -eu
+export HOST_SETTING=kept
+root=$(mktemp -d /tmp/mason-envtest.XXXXXX)
+e2e_env "$root"
+test "$(python3)" = the-host-python
+test "$(command cargo || true)" = ran
+rm -rf "$root"
+cargo test
+"#,
+    );
+    assert!(out.status.success(), "{out:?}");
+}

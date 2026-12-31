@@ -76,6 +76,19 @@ public struct OwnerSessionTranscript: Equatable, Sendable {
     /// The newest row's id the transcript has (0 when none).
     public var newestId: UInt64 { messages.map(\.id).max() ?? 0 }
 
+    /// This fetched transcript with what the pushed updates said to `shown` since the fetch was asked:
+    /// their rows, the live text and whether a turn runs. An ended session stays ended.
+    func keepingUpdates(of shown: OwnerSessionTranscript) -> OwnerSessionTranscript {
+        var t = self
+        let known = Set(shown.messages.map(\.id))
+        t.messages = (messages.filter { !known.contains($0.id) } + shown.messages).sorted { $0.id < $1.id }
+        guard !ended else { return t }
+        t.partial = shown.partial
+        t.working = shown.working
+        if state == "open" || state == "working" { t.state = shown.working ? "working" : "open" }
+        return t
+    }
+
     /// Apply a pushed `SessionUpdate` (rows by id: a stored row replaces the one it changes, a new
     /// one is added). Returns false when rows between what the transcript has and what the update
     /// follows are missing: the caller fetches the session again.
