@@ -319,6 +319,8 @@ fn acquire(
     let th = mason_daemon::watch::Thresholds {
         cont_after_ms: opened["cont_after_s"].as_u64().unwrap_or(0) * 1000,
         kill_after_ms: opened["kill_after_s"].as_u64().unwrap_or(0) * 1000,
+        // Its output goes straight to the terminal: there is no silence in it to see.
+        dump_after_ms: 0,
     };
     let locks = Locks::new(PathBuf::from(
         granted["locks_dir"].as_str().unwrap_or_default(),
@@ -638,7 +640,7 @@ fn run_watched(
                 mason_daemon::watch::kill_group(root);
                 return child.wait();
             }
-            Some(Action::Spared) | None => {}
+            Some(Action::Spared | Action::Dump(_)) | None => {}
         }
     }
 }

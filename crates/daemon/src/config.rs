@@ -65,6 +65,8 @@ pub struct DaemonConfig {
     pub heartbeat: Duration,
     /// How often the stall watcher reads a silent tree (`--watch-tick-ms` sets it for tests).
     pub watch_tick: Duration,
+    /// Run with a pid in place of the platform's stack dump tools; tests set it.
+    pub dump_cmd: Option<PathBuf>,
     pub host_bin: PathBuf,
     pub mcp_bin: PathBuf,
     /// The `mason` CLI the daemon runs for `POST /providers/{name}/test` (task 1647); `None`:
@@ -2266,6 +2268,7 @@ impl DaemonConfig {
             retention_days: DEFAULT_RETENTION_DAYS,
             heartbeat: Duration::from_secs(1),
             watch_tick: Duration::from_secs(5),
+            dump_cmd: None,
             host_bin,
             mcp_bin,
             cli_bin: None,
@@ -2478,6 +2481,9 @@ pub struct ProjectCfg {
     /// ... and one silent this long with nothing waiting on a lease is killed and judged red
     /// (`kill_after_s`, default 0 = off). Held or waiting time is not silence here either.
     pub kill_after: Duration,
+    /// A suite or command that has written no output this long, whatever its CPU does, gets a
+    /// stack dump saved beside its log, once (`dump_after_s`, default 600, 0 = off).
+    pub dump_after: Duration,
     pub test_timeout: Duration,
     /// Run a diagnosis session for a task that fails on its own code (`diagnose`, default true;
     /// s250).
@@ -4435,6 +4441,7 @@ impl ProjectCfg {
             ("agent_idle_stop_s", off_at_zero(self.agent_idle_stop)),
             ("cont_after_s", off_at_zero(self.cont_after)),
             ("kill_after_s", off_at_zero(self.kill_after)),
+            ("dump_after_s", off_at_zero(self.dump_after)),
             ("test_reruns", self.test_reruns.to_string()),
             ("auto_retry", self.auto_retry.to_string()),
             ("diagnose", self.diagnose.to_string()),
@@ -4687,6 +4694,11 @@ pub fn parse_project(id: &str, text: &str) -> Result<ProjectCfg, String> {
         ),
         cont_after: Duration::from_secs(secs("cont_after_s", 0)),
         kill_after: Duration::from_secs(secs("kill_after_s", 0)),
+        dump_after: Duration::from_secs(
+            doc.get("dump_after_s")
+                .and_then(|v| v.as_integer())
+                .map_or(600, |n| n.max(0) as u64),
+        ),
         test_timeout: Duration::from_secs(secs("test_timeout_s", 1800)),
         diagnose: doc
             .get("diagnose")
@@ -5323,6 +5335,9 @@ mod tests {
             (p.cont_after, p.kill_after),
             (Duration::ZERO, Duration::ZERO)
         );
+        assert_eq!(p.dump_after, Duration::from_secs(600));
+        let off = parse_project("p", &format!("{base}dump_after_s=0\n")).unwrap();
+        assert_eq!(off.dump_after, Duration::ZERO);
         let p =
             parse_project("p", &format!("{base}cont_after_s=600\nkill_after_s=1800\n")).unwrap();
         assert_eq!(

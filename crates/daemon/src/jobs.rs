@@ -11549,7 +11549,8 @@ fn run_command_on(
         &c.d,
         &id,
         log.clone(),
-        crate::watch::Thresholds::new(c.project.cont_after, c.project.kill_after),
+        crate::watch::Thresholds::new(c.project.cont_after, c.project.kill_after)
+            .with_dump(c.project.dump_after),
         {
             let (d, run, what) = (c.d.clone(), c.run, c.step.name.clone());
             move |text| {
@@ -11604,12 +11605,14 @@ fn run_command_on(
     if let Some(stop) = mason_step_host::memory::Stop::of_step(&dir) {
         return Err(format!("{what} was {}", stop.text()).into());
     }
+    // The stacks of a run that wrote nothing for a while, for a red one's feedback.
+    let stacks = stall.as_ref().and_then(|w| w.stacks()).unwrap_or_default();
     if let Some(why) = stall.as_ref().and_then(|w| w.stalled()) {
         let output = tail(&read_tail_lossy(&log).unwrap_or_default(), 60);
         return Ok(CommandRun {
             verdict: RunVerdict::Red {
                 reason: format!("{what} failed ({why})"),
-                feedback: format!("{what} failed ({why}). Last output:\n{output}"),
+                feedback: format!("{what} failed ({why}). {stacks}Last output:\n{output}"),
                 rerun: false,
             },
             log,
@@ -11639,7 +11642,7 @@ fn run_command_on(
             return Ok(CommandRun {
                 verdict: RunVerdict::Red {
                     reason: format!("{what} failed: {why}"),
-                    feedback: format!("{what} failed: {why}"),
+                    feedback: format!("{what} failed: {why}\n{stacks}"),
                     rerun: false,
                 },
                 log,
@@ -11662,7 +11665,7 @@ fn run_command_on(
     Ok(CommandRun {
         verdict: RunVerdict::Red {
             reason: format!("{what} failed ({how})"),
-            feedback: format!("{what} failed ({how}). Last output:\n{output}"),
+            feedback: format!("{what} failed ({how}). {stacks}Last output:\n{output}"),
             rerun: rec.signal == 0,
         },
         log,

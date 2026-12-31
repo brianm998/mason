@@ -21,6 +21,8 @@ pub(super) struct Ran {
     pub(super) timed_out: bool,
     /// The stall watcher killed the tree: why.
     pub(super) stalled: Option<String>,
+    /// What feedback says of the stack dump taken when the run wrote no output (s4860).
+    pub(super) stacks: Option<String>,
     /// How long the command ran, from its host's own records (so a run collected late, after
     /// a daemon restart, is not counted as instant). `None` when they cannot be read.
     pub(super) ran_ms: Option<u64>,
@@ -1791,6 +1793,7 @@ fn stopped_here(stop: Stop) -> Ran {
         stop,
         timed_out: false,
         stalled: None,
+        stacks: None,
         ran_ms: None,
         narrowed: false,
         resumed: None,
@@ -2063,6 +2066,7 @@ pub(super) fn run_remote(
                 },
                 timed_out: false,
                 stalled: None,
+                stacks: None,
                 ran_ms: None,
                 narrowed: false,
                 resumed: None,
@@ -2260,6 +2264,7 @@ pub(super) fn run_on_node(
             },
             timed_out: false,
             stalled: None,
+            stacks: None,
             ran_ms: None,
             narrowed: false,
             resumed: None,
@@ -2327,6 +2332,7 @@ pub(super) fn remote_ran(mut f: crate::remote::Finished, suite: Option<&Suite>) 
         stop: Stop::No,
         timed_out: f.timed_out,
         stalled: None,
+        stacks: None,
         ran_ms: f.ran_ms,
         narrowed: false,
         resumed: None,
@@ -2628,6 +2634,7 @@ pub(super) fn run_hosted_once(
         timed_out: why.load(Ordering::SeqCst) == 1
             && mason_step_host::registry::ran_past(limit, &dir),
         stalled: stall.as_ref().and_then(|w| w.stalled()),
+        stacks: stall.as_ref().and_then(|w| w.stacks()),
         ran_ms: match (
             mason_step_host::registry::HostInfo::read(&dir),
             mason_step_host::registry::ExitRecord::read(&dir),
@@ -6773,6 +6780,7 @@ mod lossy_tests {
             stop: Stop::No,
             timed_out: false,
             stalled: None,
+            stacks: None,
             ran_ms: None,
             narrowed: false,
             resumed: None,
@@ -6831,6 +6839,7 @@ mod remote_tests {
             stop: Stop::No,
             timed_out: false,
             stalled: None,
+            stacks: None,
             ran_ms: Some(12_000),
             narrowed: false,
             resumed: None,
