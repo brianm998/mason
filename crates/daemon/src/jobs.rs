@@ -8440,6 +8440,10 @@ fn agent_job(c: &Ctx) {
         Some(b) if kind == StepKind::Develop => format!("{prompt}\n\n{b}"),
         _ => prompt,
     };
+    let prompt = match crate::agentscript::prompt_block(&c.def.agent_scripts) {
+        Some(b) if kind == StepKind::Develop => format!("{prompt}\n\n{b}"),
+        _ => prompt,
+    };
 
     // The numbers MASON reserved for this task (a task claimed before numbers existed gets
     // them now), stated as facts in every explore and develop prompt. A review is told the
@@ -8950,7 +8954,7 @@ fn run_session(c: &Ctx, input: &SessionInput, dir: &Path) -> Option<Session> {
     crate::cifiles::attach(&contract, &c.project, c.task_dir());
     // The listed workflows a develop agent may start on its branch (task 4303).
     if kind == StepKind::Develop && !review_task && !c.alt {
-        crate::agentrun::attach(&contract, workflow_request(c));
+        crate::agentrun::attach(&contract, workflow_request(c), script_request(c));
     }
     // MASON's own state, for the read-only kinds that have no Bash (task 1495).
     crate::statetools::attach_in(&contract, &c.d, &c.wt);
@@ -10022,12 +10026,25 @@ fn settle_all(
                 if check_id == mason_adapter_api::contract::WORKFLOW_WAIT =>
             {
                 c.release_lease();
+                let script = crate::agentrun::pending_script(&c.d, c.task.0);
+                let (on, class) = if script {
+                    ("a script run the agent started", "environment")
+                } else {
+                    ("a workflow run the agent started", "ci")
+                };
                 c.emit(EventKind::WaitStarted {
                     task: c.task,
-                    on: "a workflow run the agent started".into(),
-                    class: Some("ci".into()),
+                    on: on.into(),
+                    class: Some(class.into()),
                 });
                 let began = Instant::now();
+                // A script run holds a slot of its own class while it goes, so that nothing
+                // landing needs waits behind hours of it.
+                let _slot = match script.then(|| script_slot(c)) {
+                    Some(Ok(lease)) => Some(lease),
+                    Some(Err(_)) => return None,
+                    None => None,
+                };
                 let note = crate::agentrun::await_result(
                     &c.d,
                     &c.project,
@@ -13584,6 +13601,37 @@ mod check_view_tests {
         let d = def(&[("full", None)]);
         assert!(check_view(&d, &dev(), "build").is_none());
         assert!(check_view(&d, &dev(), "unit").is_none());
+    }
+}
+
+/// The unit of `agent-script` a script run holds (`[resource.agent-script]`, one by default).
+fn script_slot(c: &Ctx) -> Result<crate::sched::Lease, crate::sched::Cancelled> {
+    let slot = crate::agentscript::SLOT;
+    c.d.broker
+        .declare(slot, c.def.resources.get(slot).copied().unwrap_or(1));
+    let task = c.d.world().ok().and_then(|w| w.tasks.get(&c.task).cloned());
+    let task = task.ok_or(crate::sched::Cancelled)?;
+    let uses = std::collections::BTreeMap::from([(slot.to_string(), 1)]);
+    c.d.broker.acquire(
+        c.task,
+        &format!("#{} script", c.task.0),
+        c.d.rank_for(&task, &c.def, &c.step.name),
+        crate::sched::needs_of(&uses, None),
+        &|| still_open(c),
+        &mut |_why| {},
+    )
+}
+
+/// What this step run may run with `run_script`.
+fn script_request(c: &Ctx) -> crate::agentscript::Request {
+    crate::agentscript::Request {
+        d: c.d.clone(),
+        project: c.project.clone(),
+        scripts: c.def.agent_scripts.clone(),
+        task: c.task.0,
+        run: c.run.0,
+        trust: c.trust,
+        wt: c.wt.clone(),
     }
 }
 

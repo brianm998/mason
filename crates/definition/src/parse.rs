@@ -26,6 +26,7 @@ const TOP_KEYS: &[&str] = &[
     "watch",
     "edit_check",
     "ci",
+    "agent_scripts",
 ];
 pub const STEP_KEYS: &[&str] = &[
     "type",
@@ -410,6 +411,78 @@ fn parse_edit_check(item: &Item, out: &mut Vec<Problem>) -> Vec<EditCheck> {
     checks
 }
 
+/// `[agent_scripts]` (task 4900). The rules of its values are here, with the reading.
+fn parse_agent_scripts(item: &Item, out: &mut Vec<Problem>) -> AgentScripts {
+    let mut s = AgentScripts::default();
+    let Some(t) = item.as_table_like() else {
+        out.push(Problem::new(
+            "agent_scripts",
+            "must be a table, [agent_scripts]",
+        ));
+        return s;
+    };
+    for (k, v) in t.iter() {
+        let path = format!("agent_scripts.{k}");
+        match k {
+            "machines" => {
+                s.machines = strings(v, &path, out).unwrap_or_default();
+                let plain = |m: &String| {
+                    !m.is_empty()
+                        && m.chars()
+                            .all(|c| c.is_ascii_alphanumeric() || matches!(c, '.' | '_' | '-'))
+                };
+                if !s.machines.iter().all(plain) {
+                    out.push(Problem::new(
+                        path,
+                        "each must be a node's name or `coordinator`",
+                    ));
+                }
+            }
+            "max_minutes" | "max_per_task" => {
+                match v.as_integer().and_then(|n| u32::try_from(n).ok()) {
+                    Some(n) if n > 0 && n <= 24 * 60 => {
+                        if k == "max_minutes" {
+                            s.max_minutes = n;
+                        } else {
+                            s.max_per_task = n;
+                        }
+                    }
+                    _ => out.push(Problem::new(path, "must be a whole number from 1 to 1440")),
+                }
+            }
+            "folders_read" | "folders_write" => {
+                let folders = strings(v, &path, out).unwrap_or_default();
+                let absolute = |f: &String| {
+                    f.starts_with('/') && f.len() > 1 && !f.split('/').any(|c| c == "..")
+                };
+                if !folders.iter().all(absolute) {
+                    out.push(Problem::new(
+                        path,
+                        "each must be an absolute folder, not `/` and without `..`",
+                    ));
+                }
+                if k == "folders_read" {
+                    s.folders_read = folders;
+                } else {
+                    s.folders_write = folders;
+                }
+            }
+            other => out.push(unknown_key(
+                "agent_scripts",
+                other,
+                &[
+                    "machines",
+                    "max_minutes",
+                    "max_per_task",
+                    "folders_read",
+                    "folders_write",
+                ],
+            )),
+        }
+    }
+    s
+}
+
 /// A step that `extends` another takes every key the other has (and what that one
 /// extends) that it does not set itself. One level of inheritance at a time, followed
 /// to the end; a missing step or a loop is a problem on the `extends` key.
@@ -539,6 +612,7 @@ pub fn parse_with(text: &str, plugins: Plugins<'_>) -> Result<Definition, Vec<Pr
     let mut max_check_queue = None;
     let mut edit_check = vec![];
     let mut agent_runs = BTreeMap::new();
+    let mut agent_scripts = AgentScripts::default();
 
     for (k, v) in doc.iter() {
         match k {
@@ -650,6 +724,7 @@ pub fn parse_with(text: &str, plugins: Plugins<'_>) -> Result<Definition, Vec<Pr
             "watch" => watch_ci = crate::watch::parse(v, &mut out),
             "edit_check" => edit_check = parse_edit_check(v, &mut out),
             "ci" => agent_runs = parse_ci(v, &mut out),
+            "agent_scripts" => agent_scripts = parse_agent_scripts(v, &mut out),
             // Read together below.
             "suite" | "environment" | "binding" | "impact" | "signature" | "testing" => {}
             other => out.push(unknown_key("", other, TOP_KEYS)),
@@ -683,6 +758,7 @@ pub fn parse_with(text: &str, plugins: Plugins<'_>) -> Result<Definition, Vec<Pr
         watch_ci,
         edit_check,
         agent_runs,
+        agent_scripts,
         hash: hash(text),
     })
 }
@@ -691,6 +767,35 @@ pub fn parse_with(text: &str, plugins: Plugins<'_>) -> Result<Definition, Vec<Pr
 mod tests {
     use super::*;
     use mason_core::State;
+
+    #[test]
+    fn the_agent_scripts_table_parses_and_its_bad_values_are_refused() {
+        let base = crate::builtin::BUILTIN;
+        assert!(parse(base).unwrap().agent_scripts.machines.is_empty());
+        let d = parse(&format!(
+            "{base}[agent_scripts]\nmachines = [\"marmot\", \"coordinator\"]\nmax_minutes = 90\n\
+             folders_write = [\"/Volumes/qp\"]\n"
+        ))
+        .unwrap();
+        assert_eq!(d.agent_scripts.machines, ["marmot", "coordinator"]);
+        assert_eq!(d.agent_scripts.max_minutes, 90);
+        assert_eq!(d.agent_scripts.max_per_task, AGENT_RUNS_PER_TASK);
+        assert_eq!(d.agent_scripts.folders_write, ["/Volumes/qp"]);
+        for bad in [
+            "machines = [\"a b\"]\n",
+            "max_minutes = 0\n",
+            "max_per_task = -1\n",
+            "folders_read = [\"relative\"]\n",
+            "folders_write = [\"/a/../b\"]\n",
+            "folders_write = [\"/\"]\n",
+            "arguments = []\n",
+        ] {
+            assert!(
+                parse(&format!("{base}[agent_scripts]\n{bad}")).is_err(),
+                "{bad}"
+            );
+        }
+    }
 
     #[test]
     fn a_ci_table_lists_the_workflows_agents_may_start() {

@@ -205,6 +205,7 @@ fn shown(kind: &str) -> String {
         "check" => "agent check",
         "test_step" => "test step",
         "debt" => "debt payment",
+        "script" => "agent script",
         k => k,
     }
     .to_string()
@@ -669,6 +670,8 @@ fn is_node_run(e: &Entry) -> bool {
 pub fn node_started(scope: &Path, id: &str, suite: &str, node: &str, record: &Path) {
     let kind = if crate::sweep::parse_batch_host_id(id).is_some() {
         "batch"
+    } else if id.contains("-script") {
+        "script"
     } else if id.contains("check") {
         "check"
     } else {

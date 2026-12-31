@@ -232,6 +232,37 @@ pub struct AgentRun {
 /// `max_per_task` when a listed workflow names none.
 pub const AGENT_RUNS_PER_TASK: u32 = 3;
 
+/// `[agent_scripts]` (task 4900): where a develop agent may run a script committed on its
+/// branch. No machine listed: nowhere.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct AgentScripts {
+    /// Node names, or `coordinator` for this machine.
+    pub machines: Vec<String>,
+    /// The longest a run may take.
+    pub max_minutes: u32,
+    /// How many runs one task may start.
+    pub max_per_task: u32,
+    /// Absolute folders outside the checkout the script may read, on the coordinator.
+    pub folders_read: Vec<String>,
+    /// Absolute folders outside the checkout the script may write, on the coordinator.
+    pub folders_write: Vec<String>,
+}
+
+/// `max_minutes` when the table names none.
+pub const AGENT_SCRIPT_MINUTES: u32 = 120;
+
+impl Default for AgentScripts {
+    fn default() -> Self {
+        AgentScripts {
+            machines: vec![],
+            max_minutes: AGENT_SCRIPT_MINUTES,
+            max_per_task: AGENT_RUNS_PER_TASK,
+            folders_read: vec![],
+            folders_write: vec![],
+        }
+    }
+}
+
 #[derive(Clone, Debug, PartialEq)]
 pub struct Definition {
     pub schema: u32,
@@ -256,6 +287,8 @@ pub struct Definition {
     /// `[ci.agent_runs."<file>"]` (task 4303): the workflows a develop agent may start on
     /// its own branch, by file name, with the inputs MASON passes. Empty: none.
     pub agent_runs: BTreeMap<String, AgentRun>,
+    /// `[agent_scripts]` (task 4900): where a develop agent may run its branch's scripts.
+    pub agent_scripts: AgentScripts,
     /// Identity of the definition text it was parsed from.
     pub hash: String,
 }
@@ -275,6 +308,7 @@ impl Definition {
             watch_ci: None,
             edit_check: vec![],
             agent_runs: BTreeMap::new(),
+            agent_scripts: AgentScripts::default(),
             hash: String::new(),
         }
     }

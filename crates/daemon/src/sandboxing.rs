@@ -299,6 +299,30 @@ pub fn confine(
     crate::runenv::sandboxed_argv(argv, env, policy.as_ref())
 }
 
+/// [`confine`] for a command that may also read `read` and write `write`, folders the project
+/// lists (`[agent_scripts]`, task 4900). A project without a sandbox gets `argv` back unchanged.
+#[allow(clippy::too_many_arguments)]
+pub fn confine_folders(
+    d: &Daemon,
+    project: &ProjectCfg,
+    cwd: &Path,
+    argv: Vec<String>,
+    env: &mut Vec<(String, String)>,
+    egress: &Egress,
+    read: &[PathBuf],
+    write: &[PathBuf],
+) -> Result<Vec<String>, String> {
+    let policy = command_policy(d, project, cwd, env, egress).map(|mut p| {
+        for q in both(write.to_vec()) {
+            p.allow_read.push(q.clone());
+            p.extra.push(q);
+        }
+        p.allow_read.extend(both(read.to_vec()));
+        p
+    });
+    crate::runenv::sandboxed_argv(argv, env, policy.as_ref())
+}
+
 /// Each path as named and, where that differs, as it really is: a profile matches real paths,
 /// and a symlink on the way has to be readable to be followed.
 fn both(paths: Vec<PathBuf>) -> Vec<PathBuf> {
