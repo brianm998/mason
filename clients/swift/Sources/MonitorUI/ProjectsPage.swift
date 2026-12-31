@@ -23,20 +23,31 @@ extension Theme {
 }
 
 /// The Project view (decision 2889): one card per registered project in a wrapping grid, each as
-/// wide as a landing card. `compact` (the iPhone) is one column as wide as the screen allows.
+/// wide as a landing card. `compact` (the iPhone) is one column as wide as the screen allows, and
+/// so is any page too narrow for one card at that width (a small iPad window beside its sidebar).
 struct ProjectsPage: View {
     @Environment(\.theme) var theme
     let model: MonitorModel
     var compact = false
+    @State private var width: CGFloat = 0
+
+    /// Whether a page `width` points wide lacks room for one card at its normal width.
+    static func isNarrow(width: CGFloat, spacing: CGFloat) -> Bool {
+        width > 0 && width < CGFloat(LandingCards.initialWidth) + 2 * spacing
+    }
 
     var body: some View {
         RestoringScroll(model: model, ready: model.projectCards != nil) {
             VStack(alignment: .leading, spacing: theme.spacing) {
                 Text("Projects").font(theme.title()).padding([.horizontal, .top], theme.spacingLarge)
-                ProjectCardsGrid(model: model, contents: model.projectCardContents, cards: model.projectCards?.cards ?? [], compact: compact)
+                ProjectCardsGrid(model: model, contents: model.projectCardContents, cards: model.projectCards?.cards ?? [],
+                    compact: compact || Self.isNarrow(width: width, spacing: theme.spacingLarge))
                     .padding(theme.spacingLarge)
             }
         }
+        // Measured on a background that fills the proposal, not on the content (#2752).
+        .frame(maxWidth: .infinity)
+        .background { Color.clear.onGeometryChange(for: CGFloat.self) { $0.size.width } action: { width = $0 } }
         .accessibilityIdentifier("projects-page")
     }
 }
@@ -83,8 +94,10 @@ struct ProjectCardView: View {
                         Text(c.project).font(theme.title())
                         if let label = c.selfLabel { Text(label).font(theme.small()).foregroundStyle(theme.muted) }
                     }
+                    .touchTarget()
+                    .reportFrame("title:\(c.project)")
                 }
-                .buttonStyle(.plain).touchTarget()
+                .buttonStyle(.plain)
                 .hint("Show only \(c.project) and go Home")
                 .accessibilityIdentifier("project-card:title:\(c.project)")
                 if c.showsHealthLine {
@@ -92,6 +105,8 @@ struct ProjectCardView: View {
                         Text(c.healthLine).font(theme.body(.semibold))
                             .foregroundStyle(c.healthLevel == "error" ? theme.attention : theme.slow)
                             .multilineTextAlignment(.leading)
+                            .touchTarget()
+                            .reportFrame("health:\(c.project)")
                     }
                     .buttonStyle(.plain)
                     .accessibilityIdentifier("project-card:health:\(c.project)")
@@ -147,6 +162,8 @@ struct ProjectCardView: View {
                 Text(p.line).font(theme.body(.semibold)).foregroundStyle(theme.attention)
                     .multilineTextAlignment(.leading)
                     .frame(maxWidth: .infinity, alignment: .leading)
+                    .touchTarget()
+                    .reportFrame("problem:\(p.key)")
             }
             .buttonStyle(.plain)
             .accessibilityIdentifier("project-card:problem:\(content.project):\(p.key)")
@@ -161,18 +178,22 @@ struct ProjectCardView: View {
         case .fix:
             if model.canAct {
                 Button("Fix") { model.fixProblem(project: content.project, key: p.key) }
-                    .buttonStyle(.bordered)
+                    .buttonStyle(.bordered).touchControl()
+                    .reportFrame("fix:\(p.key)")
                     .hint("Start a diagnosis of this problem with the strongest agent")
                     .accessibilityIdentifier(id)
             }
         case .makeFixes(let d):
             Button("Make fixes") { model.openProblemSheet(project: content.project, key: p.key, diagnosis: d) }
-                .buttonStyle(.borderedProminent)
+                .buttonStyle(.borderedProminent).touchControl()
+                .reportFrame("make-fixes:\(p.key)")
                 .accessibilityIdentifier(id)
         case .diagnosing, .fixing:
             if let a = model.problemAddress(project: content.project, p) {
                 Button { model.openHealth(a) } label: {
                     Text(control.label).font(theme.small(.semibold)).foregroundStyle(theme.accent).underline()
+                        .touchTarget()
+                        .reportFrame("diagnosing:\(p.key)")
                 }
                 .buttonStyle(.plain)
                 .accessibilityIdentifier(id)
@@ -199,12 +220,16 @@ struct ProjectCardView: View {
             }
         }
         if !ci.fullLine.isEmpty {
-            HStack(spacing: theme.spacingSmall) {
-                Text(ci.fullLine).font(theme.small())
-                    .foregroundStyle(ci.fullTone.redBackground ? theme.ciRed : ci.fullTone == .warn ? theme.slow : theme.ciMuted)
-                    .accessibilityIdentifier("project-card:ci-full:\(content.project)")
-                if let url = ci.fullLink {
-                    Link(CiCardContent.linkTitle, destination: url).font(theme.small()).fixedSize()
+            // The link beside the line, or under it where the two do not fit: the link's own
+            // width must never widen the card.
+            ViewThatFits(in: .horizontal) {
+                HStack(spacing: theme.spacingSmall) {
+                    ciFullText(ci).frame(minWidth: 80, idealWidth: 80, maxWidth: .infinity, alignment: .leading)
+                    ciFullLink(ci).fixedSize()
+                }
+                VStack(alignment: .leading, spacing: 2) {
+                    ciFullText(ci)
+                    ciFullLink(ci)
                 }
             }
         }
@@ -217,6 +242,20 @@ struct ProjectCardView: View {
         .accessibilityElement(children: .contain)
         .accessibilityIdentifier("project-card:ci:\(content.project)")
         .accessibilityValue(String(describing: ci.tone))
+    }
+
+    private func ciFullText(_ ci: CiCardContent) -> some View {
+        Text(ci.fullLine).font(theme.small())
+            .foregroundStyle(ci.fullTone.redBackground ? theme.ciRed : ci.fullTone == .warn ? theme.slow : theme.ciMuted)
+            .accessibilityIdentifier("project-card:ci-full:\(content.project)")
+    }
+
+    @ViewBuilder
+    private func ciFullLink(_ ci: CiCardContent) -> some View {
+        if let url = ci.fullLink {
+            Link(destination: url) { Text(CiCardContent.linkTitle).touchTarget().reportFrame("ci-full-link:\(content.project)") }
+                .font(theme.small())
+        }
     }
 
     @ViewBuilder
@@ -234,7 +273,8 @@ struct ProjectCardView: View {
     @ViewBuilder
     private func ciLink(_ ci: CiCardContent) -> some View {
         if ci.tone != .none, let url = ci.link {
-            Link(CiCardContent.linkTitle, destination: url).font(theme.small())
+            Link(destination: url) { Text(CiCardContent.linkTitle).touchTarget().reportFrame("ci-link:\(content.project)") }
+                .font(theme.small())
                 .accessibilityIdentifier("project-card:ci-link:\(content.project)")
         }
     }
@@ -246,12 +286,12 @@ struct ProjectCardView: View {
         switch content.ci.button {
         case .setUp:
             Button("Set up CI") { model.askCiSetup(project: p, hasWorkflow: content.ci.hasWorkflow) }
-                .buttonStyle(.bordered)
+                .buttonStyle(.bordered).touchControl()
                 .reportFrame("ci-setup:\(p)")
                 .accessibilityIdentifier(CiCardContent.setUpId(p))
         case .openChat:
             Button("Open chat") { model.openCiSetupChat(project: p) }
-                .buttonStyle(.bordered)
+                .buttonStyle(.bordered).touchControl()
                 .reportFrame("ci-setup:\(p)")
                 .accessibilityIdentifier(CiCardContent.openChatId(p))
         case nil:
@@ -270,6 +310,7 @@ struct ProjectCardView: View {
             .frame(minHeight: theme.tileHeight / 2)
             .background(RoundedRectangle(cornerRadius: theme.radius).fill(theme.surface))
             .overlay(RoundedRectangle(cornerRadius: theme.radius).stroke(t.wantsYou ? theme.attention : theme.border))
+            .touchTarget()
         }
         .buttonStyle(.plain)
         .hint("\(t.count) \(t.label)")
@@ -282,8 +323,10 @@ struct ProjectCardView: View {
         VStack(alignment: .leading, spacing: theme.spacingSmall) {
             Button { model.openProjectReleases(content.project) } label: {
                 Text("Releases ›").font(theme.body(.semibold))
+                    .touchTarget()
+                    .reportFrame("releases:\(content.project)")
             }
-            .buttonStyle(.plain).touchTarget()
+            .buttonStyle(.plain)
             .accessibilityIdentifier("project-card:releases:\(content.project)")
             if !content.releaseProgress.isEmpty {
                 Text("Building " + content.releaseProgress).font(theme.small()).foregroundStyle(theme.muted)
@@ -297,7 +340,8 @@ struct ProjectCardView: View {
             }
             if content.setUpReleases && model.canAct && features.releaseActions {
                 Button("Set up releases") { model.openReleaseSetup(project: content.project) }
-                    .buttonStyle(.bordered)
+                    .buttonStyle(.bordered).touchControl()
+                    .reportFrame("setup-releases:\(content.project)")
                     .accessibilityIdentifier("project-card:setup-releases:\(content.project)")
             }
         }
@@ -310,7 +354,7 @@ struct ProjectCardView: View {
                 HStack(spacing: theme.spacing) {
                     if content.showPause {
                         Button(content.pauseLabel) { pausing = true }
-                            .buttonStyle(.bordered)
+                            .buttonStyle(.bordered).touchControl()
                             .reportFrame("pause")
                             .accessibilityIdentifier("project-card:pause:\(content.project)")
                             .confirmationDialog(content.pauseConfirm, isPresented: $pausing, titleVisibility: .visible) {
@@ -325,7 +369,7 @@ struct ProjectCardView: View {
                                 model.askResumeTesting(project: content.project)
                             } else if let card { model.askExpress(card: card) } else { model.askExpress(project: content.project) }
                         }
-                        .buttonStyle(.bordered)
+                        .buttonStyle(.bordered).touchControl()
                         .reportFrame("express")
                         .accessibilityIdentifier("express:\(content.project)")
                         .help("Land tasks now or pause testing")

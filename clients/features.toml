@@ -661,17 +661,17 @@ platform_reason = "The Android phone lists tasks as its task rows; the Mac, iPad
 description = "The Project view (mason://projects): one card per registered project, the self project first, with its task counts, releases, health and the project's Express, Pause / Resume and placement controls; the card is red or yellow by health whether or not the project is active, else green while active and plain when paused or idle, and the control band is grey when paused or idle; a failed or unconfirmed release build is named with its reason and time (also while the next build runs) until a later build is ready or the owner discards it; a top-bar button opens it"
 swift = "done"
 compose = "done"
-ios = "todo"
+ios = "done"
 android = "done"
 android_reason = "The Android phone has the page read-only: counts (tiles wrap), health, CI, releases and the placement text; no Express, Pause or placement change"
-platform_reason = "The iPhone and iPad have the page with its controls (no release setup on the iPhone); ios is set to done once the iPad is covered by tests too. The Android phone has it read-only (no Express, Pause or placement change)"
+platform_reason = "The iPhone and iPad have the page with its controls; the iPhone leaves out the release actions (no \"Set up releases\"). The Android phone has it read-only (no Express, Pause or placement change)"
 
 [feature.project-card-double-click]
 description = "A double-click (double-tap) anywhere on a Project view card sets the project selector to just that project and goes Home; the card's own controls still take a single click at once, and a single click on empty card space does nothing"
 swift = "done"
 compose = "done"
-ios = "todo"
-platform_reason = "The iPhone and iPad have the gesture with the Project view; ios is set to done once the iPad is covered by tests too"
+ios = "done"
+platform_reason = "The Android phone has the Project view read-only and no gesture yet"
 android = "todo"
 android_reason = "The Android phone has the Project view read-only; its cards are not given the gesture yet"
 
@@ -679,27 +679,25 @@ android_reason = "The Android phone has the Project view read-only; its cards ar
 description = "A CI card inside each project card on the Project view: whether the base branch's latest CI is green, running, red or rerunning (runner-less jobs), the commit and its age, and an Open on GitHub link to the run; the card turns red only when CI is red (the push runs or the newest finished full run), a Full CI line under it shows that full run with its commit, age and how many commits behind it is, and a project with no CI says so"
 swift = "done"
 compose = "done"
-ios = "todo"
+ios = "done"
 android = "done"
 android_reason = "The Android phone's read-only Project view shows the CI card line"
-platform_reason = "The iPhone and iPad have the CI card with the Project view; ios is set to done once the iPad is covered by tests too"
 
 [feature.project-ci-setup]
 description = "A project card with no CI connected opens an owner chat with an agent that sets it up: it reads the workflows on the base branch and their recent runs, asks which is the gate (or proposes one when there is none), files one code task for the repository and says which [ci] lines to add to the registration"
 swift = "done"
 compose = "done"
-ios = "todo"
+ios = "done"
 android = "n/a"
 android_reason = "The Android phone's Project view is read-only: it says a project with no CI is not set up and has no button"
-platform_reason = "The iPhone and iPad have the button with the Project view; ios is set to done once the iPad is covered by tests too. The Android phone is read-only"
+platform_reason = "The Android phone's Project view is read-only and has no button"
 
 [feature.project-problem-fix]
 description = "Beside every red problem line of a project card a button that follows the problem's diagnosis: Fix (nobody is on it; starts a strongest-tier diagnosis), Diagnosing… with the elapsed time (opens the diagnosis session page: subject, model, state, live transcript, the card when ready, Talk to it), Make fixes (a sheet with the agent's plan, evidence and options; a code change offers File tasks, Fix now with standard agents and Fix now with the strongest agent, each with its model and the recommended route marked) and the fix task's number while a fix is under way"
 swift = "done"
 compose = "done"
-ios = "todo"
+ios = "done"
 android = "done"
-platform_reason = "The iPhone and iPad have the buttons with the Project view; ios is set to done once the iPad is covered by tests too"
 
 [feature.tracker-state]
 description = "The landing page shows one tracker line per project: off (with the config path to add [tracker] to), polling with imported, ignored, unchanged and waiting-for-a-slot counts, or stopped with the reason"
