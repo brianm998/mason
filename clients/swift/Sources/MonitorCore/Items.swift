@@ -72,17 +72,23 @@ extension TaskRow {
 }
 
 extension Mason_V1_DecisionCard {
+    /// True for the option (counted from 0) the owner picked, while its answer waits for other tasks.
+    public func isChosen(_ i: Int) -> Bool { hasWaiting && Int(waiting.option) == i + 1 }
+
     func item(task: UInt64, owner: Bool = true) -> Item {
         var texts = [ask, why]
         for (i, o) in options.enumerated() {
             texts.append("\(i + 1). \(o.label)\(o.recommended ? " (recommended)" : "")")
         }
         texts.append(contentsOf: evidence)
+        // An answered card that waits says so, and its chosen option is not a button.
+        if hasWaiting { texts.append(waiting.text) }
         var actions: [String] = []
         if owner {
-            actions = (1...max(options.count, 1)).prefix(options.count).map { "option:\($0)" }
+            actions = (1...max(options.count, 1)).prefix(options.count).filter { !isChosen($0 - 1) }.map { "option:\($0)" }
             actions.append("other")
             if multiSelect { actions.append("send") }
+            if hasWaiting { actions.append("drop_wait") }
         }
         return Item(id: "card:\(task)", texts: texts, actions: actions)
     }

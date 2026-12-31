@@ -22,6 +22,8 @@ pub struct GraphTask {
     pub state: State,
     /// The sidebar's Needs attention section holds it (asks the owner, or waits for approval).
     pub attention: bool,
+    /// The owner answered its question and the answer waits for `waits_for`: it needs nobody.
+    pub answered: bool,
     /// The activity is waiting, held or paused.
     pub waiting: bool,
     /// When it entered its state (ms).
@@ -51,6 +53,7 @@ impl Default for GraphTask {
             title: String::new(),
             state: State::Queued,
             attention: false,
+            answered: false,
             waiting: false,
             entered_ms: 0,
             order: 0,
@@ -309,6 +312,9 @@ fn zone_of(t: &GraphTask) -> Option<usize> {
     if t.attention {
         return Some(6);
     }
+    if t.answered {
+        return Some(0);
+    }
     Some(match t.state {
         State::Queued => 0,
         State::Exploring => 1,
@@ -480,29 +486,31 @@ pub fn layout_folded(
         .map(|t| {
             let fb = failed_blocker(t);
             let live = !matches!(t.state, State::Landed | State::Canceled);
-            let (status, text) =
-                if t.attention || matches!(t.state, State::Failed | State::NeedsAttention) {
-                    (Status::Problem, t.text.clone())
-                } else if let Some(s) = t.stuck.as_ref().filter(|_| live) {
-                    (Status::Problem, s.clone())
-                } else if let Some(b) = fb.filter(|_| live) {
-                    let st = by_id[&b].state;
-                    let what = if st == State::Failed {
-                        "failed"
-                    } else {
-                        "canceled"
-                    };
-                    (
-                        Status::Problem,
-                        format!("blocked by #{}, which {what}", b.0),
-                    )
-                } else if !live {
-                    (Status::Done, t.text.clone())
-                } else if t.state == State::Queued || t.waiting {
-                    (Status::Waiting, t.text.clone())
+            let (status, text) = if t.attention
+                || t.state == State::Failed
+                || (t.state == State::NeedsAttention && !t.answered)
+            {
+                (Status::Problem, t.text.clone())
+            } else if let Some(s) = t.stuck.as_ref().filter(|_| live) {
+                (Status::Problem, s.clone())
+            } else if let Some(b) = fb.filter(|_| live) {
+                let st = by_id[&b].state;
+                let what = if st == State::Failed {
+                    "failed"
                 } else {
-                    (Status::Running, t.text.clone())
+                    "canceled"
                 };
+                (
+                    Status::Problem,
+                    format!("blocked by #{}, which {what}", b.0),
+                )
+            } else if !live {
+                (Status::Done, t.text.clone())
+            } else if t.state == State::Queued || t.waiting {
+                (Status::Waiting, t.text.clone())
+            } else {
+                (Status::Running, t.text.clone())
+            };
             Node {
                 id: t.id,
                 project: t.project.clone(),
@@ -1063,6 +1071,7 @@ mod tests {
             title: format!("t{id}"),
             state,
             attention: false,
+            answered: false,
             waiting: false,
             entered_ms: NOW - H,
             order: 0,
@@ -1243,8 +1252,12 @@ mod tests {
         let after = blocked(9, State::Queued, &[8]);
         let gone = t(10, State::Canceled);
         let after_gone = blocked(11, State::Queued, &[10]);
+        // An answered question that waits for another task is nobody's problem (task 4302).
+        let mut answered = t(12, State::NeedsAttention);
+        answered.answered = true;
+        answered.waiting = true;
         let g = lay(&[
-            run, held, q, landed, failed, att, stuck, bad, after, gone, after_gone,
+            run, held, q, landed, failed, att, stuck, bad, after, gone, after_gone, answered,
         ]);
         let s = |i: u64| node(&g, i).status;
         assert_eq!(s(1), Status::Running);
@@ -1260,6 +1273,7 @@ mod tests {
         assert_eq!(s(11), Status::Problem);
         // The canceled blocker is shown because it still blocks, and is neutral.
         assert_eq!(s(10), Status::Done);
+        assert_eq!(node(&g, 12).status, Status::Waiting);
         // A stuck task keeps its stage's zone.
         assert_eq!(node(&g, 7).state, State::Developing);
     }

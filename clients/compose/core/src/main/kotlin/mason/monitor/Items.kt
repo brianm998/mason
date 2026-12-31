@@ -60,11 +60,18 @@ fun TaskRow.progressItems(now: Long): List<Item> =
     progress.filter { it.state == CellState.PART && it.run != 0L }
         .map { Item("progress:$id:${it.step}", it.progressTexts(now)) }
 
+/** True for the option (counted from 0) the owner picked, while its answer waits for other tasks. */
+fun DecisionCard.isChosen(index: Int): Boolean = waiting?.option == index + 1
+
 fun DecisionCard.item(task: Long, owner: Boolean = true): Item {
     val texts = mutableListOf(ask, why)
     options.forEachIndexed { i, o -> texts += "${i + 1}. ${o.label}${if (o.recommended) " (recommended)" else ""}" }
     texts += evidence
-    val actions = if (owner) options.indices.map { "option:${it + 1}" } + "other" + (if (multi_select) listOf("send") else emptyList()) else emptyList()
+    // An answered card that waits says so, and its chosen option is not a button.
+    waiting?.let { texts += it.text }
+    val actions = if (!owner) emptyList() else
+        options.indices.filterNot { isChosen(it) }.map { "option:${it + 1}" } + "other" +
+            (if (multi_select) listOf("send") else emptyList()) + (if (waiting != null) listOf("drop_wait") else emptyList())
     return Item("card:$task", texts, actions)
 }
 

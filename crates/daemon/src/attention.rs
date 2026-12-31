@@ -2064,10 +2064,11 @@ pub fn alerts_now(d: &Daemon) -> Vec<(String, String, String)> {
     let mut out = vec![];
     let Ok(w) = d.world() else { return out };
     let (bursts, in_outage) = crate::autoretry::burst_alerts(d, &w);
+    let answered = crate::deferred::waits(d, &w);
     for t in w.tasks.values() {
         match t.state {
             // Answered, and waiting for another task (task 4302): nothing for the owner to do.
-            State::NeedsAttention if crate::deferred::card_wait(d, t).is_some() => {}
+            State::NeedsAttention | State::Failed if answered.contains_key(&t.id.0) => {}
             State::NeedsAttention => {
                 let ask = card_of(d, t).map_or_else(String::new, |(c, _)| c.ask);
                 out.push((
@@ -2146,7 +2147,7 @@ pub fn alerts_now(d: &Daemon) -> Vec<(String, String, String)> {
                 ));
             }
         }
-        if let Some(text) = crate::blockers::alert_text(&w, t) {
+        if let Some(text) = crate::blockers::alert_text(&w, t, &answered) {
             // One per task, from the world as it is: it clears when the task is released
             // or the blocker is revived or retried.
             out.push((format!("held-blocker:{}", t.id.0), "blocked".into(), text));

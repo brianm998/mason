@@ -529,6 +529,8 @@ struct DecisionCardView: View {
     }
 
     private func sendOption(_ i: Int) {
+        // The chosen option is already the answer.
+        if card.isChosen(i) { return }
         // An option with owner steps opens the Instructions dialog; the answer is sent from there.
         if model.openInstructions(task: task, card: card, option: i) { return }
         model.answer(task: task, .option(i, context: context), cardHash: card.hash)
@@ -536,7 +538,7 @@ struct DecisionCardView: View {
     }
 
     private func resetSelection() {
-        let rec = card.options.firstIndex { $0.recommended }
+        let rec = card.options.indices.first { card.isChosen($0) } ?? card.options.firstIndex { $0.recommended }
         selection = OptionSelection(count: card.options.count, recommended: rec)
         multi = MultiSelection(count: card.options.count, recommended: rec)
     }
@@ -544,12 +546,13 @@ struct DecisionCardView: View {
     var body: some View {
         VStack(alignment: .leading, spacing: theme.spacing) {
             HStack(alignment: .firstTextBaseline, spacing: theme.spacingSmall) {
-                StateIcon(state: "needs_attention")
+                StateIcon(state: card.hasWaiting ? "queued" : "needs_attention")
                 LinkedText(model: model, text: card.ask, font: theme.title()).fixedSize(horizontal: false, vertical: true)
             }
             if !card.why.isEmpty {
                 LinkedText(model: model, text: card.why, color: theme.muted).fixedSize(horizontal: false, vertical: true)
             }
+            if card.hasWaiting { waitLine }
             if let preface = OwnerStepsRules.cardPreface(card) {
                 Text(preface).font(theme.small()).foregroundStyle(theme.muted)
                     .fixedSize(horizontal: false, vertical: true)
@@ -557,14 +560,19 @@ struct DecisionCardView: View {
             }
             VStack(alignment: .leading, spacing: theme.spacingSmall) {
                 ForEach(Array(card.options.enumerated()), id: \.offset) { i, o in
-                    if model.canAct && card.multiSelect {
+                    if card.isChosen(i) {
+                        // What was picked: shown as chosen, not offered again.
+                        optionLabel(i, o).pill(prominent: true)
+                            .accessibilityElement(children: .combine)
+                            .accessibilityIdentifier("card:\(task):option:\(i + 1)")
+                    } else if model.canAct && card.multiSelect {
                         // Several answers: a checkbox per option; Send sends the checked ones.
                         Button { multi.toggle(i) } label: {
                             HStack {
                                 Image(systemName: multi.checked.contains(i) ? "checkmark.square.fill" : "square")
                                 optionLabel(i, o)
                             }
-                            .pill(prominent: o.recommended)
+                            .pill(prominent: highlighted(o))
                             .overlay(RoundedRectangle(cornerRadius: theme.radius)
                                 .stroke(theme.text, lineWidth: multi.index == i ? 2 : 0))
                         }
@@ -575,7 +583,7 @@ struct DecisionCardView: View {
                     } else if model.canAct {
                         Button { sendOption(i) } label: {
                             optionLabel(i, o)
-                                .pill(prominent: o.recommended)
+                                .pill(prominent: highlighted(o))
                                 .overlay(RoundedRectangle(cornerRadius: theme.radius)
                                     .stroke(theme.text, lineWidth: selection.index == i ? 2 : 0))
                                 .overlay(RoundedRectangle(cornerRadius: theme.radius)
@@ -666,8 +674,8 @@ struct DecisionCardView: View {
             }
         }
         .padding(theme.spacingLarge)
-        .background(RoundedRectangle(cornerRadius: theme.radius).fill(theme.attentionTint))
-        .overlay(RoundedRectangle(cornerRadius: theme.radius).stroke(theme.attention, lineWidth: 1))
+        .background(RoundedRectangle(cornerRadius: theme.radius).fill(card.hasWaiting ? theme.surface : theme.attentionTint))
+        .overlay(RoundedRectangle(cornerRadius: theme.radius).stroke(card.hasWaiting ? theme.border : theme.attention, lineWidth: 1))
         // Arrow keys move the selection and Return answers with it, as in Claude Code's prompts.
         .focusable()
         .focused($cardFocused)
@@ -695,12 +703,41 @@ struct DecisionCardView: View {
         }
         .onAppear { resetSelection() }
         .onChange(of: card.hash) { _, _ in resetSelection() }
+        .onChange(of: card.hasWaiting) { _, _ in resetSelection() }
         // The Instructions dialog of an option with owner steps (s1685), on the card it belongs to.
         .sheet(isPresented: Binding(get: { model.instructions?.task == task }, set: { if !$0 { model.closeInstructions() } })) {
             InstructionsDialog(model: model)
         }
         .accessibilityElement(children: .contain)
         .accessibilityIdentifier("card:\(task)")
+    }
+
+    /// The recommendation stands out only while nothing has been picked.
+    private func highlighted(_ o: Mason_V1_CardOption) -> Bool { o.recommended && !card.hasWaiting }
+
+    /// "Option 1 chosen, waits for #4554 to land", with the task linked, and the way out of it.
+    private var waitLine: some View {
+        VStack(alignment: .leading, spacing: theme.spacingSmall) {
+            LinkedText(model: model, text: card.waiting.text, font: theme.body(.semibold))
+                .fixedSize(horizontal: false, vertical: true)
+                .accessibilityIdentifier("card:\(task):waiting")
+            if model.canAct {
+                Text("To change your mind, pick another option or stop waiting.")
+                    .font(theme.small()).foregroundStyle(theme.muted)
+                    .fixedSize(horizontal: false, vertical: true)
+                Button { model.dropWait(task: task) } label: {
+                    Text(dropLabel).pill()
+                }
+                .buttonStyle(.plain)
+                .disabled(busy)
+                .accessibilityIdentifier("card:\(task):drop-wait")
+            }
+        }
+    }
+
+    private var dropLabel: String {
+        guard let p = model.pendingCommand(task: task, action: "answer"), p.answerText == PendingCommand.dropWaitText else { return "Stop waiting" }
+        return p.label
     }
 
     private func optionLabel(_ i: Int, _ o: Mason_V1_CardOption) -> some View {
@@ -751,8 +788,13 @@ struct DecisionCardView: View {
                 Text(m).font(theme.small(.semibold))
                     .accessibilityIdentifier("card:\(task):option:\(i + 1):needs-you")
             }
-            if o.recommended {
-                Text("recommended").font(theme.small()).foregroundStyle(Color.white.opacity(0.85))
+            if card.isChosen(i) {
+                Text("chosen").font(theme.small(.semibold)).foregroundStyle(Color.white)
+                    .accessibilityIdentifier("card:\(task):option:\(i + 1):chosen")
+            }
+            // Once picked, "chosen" says it, and the label keeps the width on a narrow card.
+            if o.recommended && !card.isChosen(i) {
+                Text("recommended").font(theme.small()).foregroundStyle(highlighted(o) ? Color.white.opacity(0.85) : theme.muted)
             }
             Spacer(minLength: 0)
         }

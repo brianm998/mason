@@ -1395,6 +1395,10 @@ public final class MonitorModel {
         }
     }
 
+    /// Drop the answer that waits for other tasks: the card is a question again. Owner only.
+    public func dropWait(task: UInt64) {
+        command { $0.answer = .with { $0.task = task; $0.cancelWait = true } }
+    }
     public func answer(task: UInt64, _ r: AnswerRequest, cardHash: String) {
         answer(task: task, r.answer, cardHash: cardHash, context: r.context)
     }

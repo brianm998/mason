@@ -303,7 +303,9 @@ pub fn base_work(d: &Daemon, w: &World, project: &str, key: &str) -> BaseWork {
             }
             State::Canceled | State::Deferred => continue,
             state => {
-                if matches!(state, State::NeedsAttention | State::Proposed) {
+                if matches!(state, State::NeedsAttention | State::Proposed)
+                    && crate::deferred::card_wait(d, t).is_none()
+                {
                     out.stopped.push(id);
                 }
                 out.open.push(id);

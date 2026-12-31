@@ -1385,6 +1385,10 @@ public nonisolated struct Mason_V1_Answer: Sendable {
   /// `{version, session?, steps: [{status, note?}]}`; empty: none. Additive (#1624).
   public var stepsRun: String = String()
 
+  /// Drop the answer that waits for other tasks and give the card back; `answer` and
+  /// `card_hash` are not read then. Additive.
+  public var cancelWait: Bool = false
+
   public var unknownFields = SwiftProtobuf.UnknownStorage()
 
   public init() {}
@@ -3962,6 +3966,39 @@ public nonisolated struct Mason_V1_DecisionCard: Sendable {
   /// Why the last answer to this card was refused (some actions of a compound option may have
   /// run); empty until one is, and cleared by the next answer (task 2515).
   public var lastRefusal: String = String()
+
+  /// Set when the owner has answered and the answer waits for other tasks: the card is not a
+  /// question any more until the wait is dropped or ends. Additive.
+  public var waiting: Mason_V1_CardWait {
+    get {_waiting ?? Mason_V1_CardWait()}
+    set {_waiting = newValue}
+  }
+  /// Returns true if `waiting` has been explicitly set.
+  public var hasWaiting: Bool {self._waiting != nil}
+  /// Clears the value of `waiting`. Subsequent reads from it will return its default value.
+  public mutating func clearWaiting() {self._waiting = nil}
+
+  public var unknownFields = SwiftProtobuf.UnknownStorage()
+
+  public init() {}
+
+  fileprivate var _waiting: Mason_V1_CardWait? = nil
+}
+
+/// What was picked on a card whose answer waits.
+public nonisolated struct Mason_V1_CardWait: Sendable {
+  // SwiftProtobuf.Message conformance is added in an extension below. See the
+  // `Message` and `Message+*Additions` files in the SwiftProtobuf library for
+  // methods supported on all messages.
+
+  /// The picked option, counted from 1.
+  public var option: UInt32 = 0
+
+  /// The tasks still waited for.
+  public var tasks: [UInt64] = []
+
+  /// "answered: option 1, waits for #4554 to land".
+  public var text: String = String()
 
   public var unknownFields = SwiftProtobuf.UnknownStorage()
 
@@ -12048,7 +12085,7 @@ nonisolated extension Mason_V1_Reject: SwiftProtobuf.Message, SwiftProtobuf._Mes
 
 nonisolated extension Mason_V1_Answer: SwiftProtobuf.Message, SwiftProtobuf._MessageImplementationBase, SwiftProtobuf._ProtoNameProviding {
   public static let protoMessageName: String = _protobuf_package + ".Answer"
-  public static let _protobuf_nameMap = SwiftProtobuf._NameMap(bytecode: "\0\u{1}task\0\u{1}answer\0\u{3}card_hash\0\u{1}context\0\u{3}steps_run\0")
+  public static let _protobuf_nameMap = SwiftProtobuf._NameMap(bytecode: "\0\u{1}task\0\u{1}answer\0\u{3}card_hash\0\u{1}context\0\u{3}steps_run\0\u{3}cancel_wait\0")
 
   public mutating func decodeMessage<D: SwiftProtobuf.Decoder>(decoder: inout D) throws {
     while let fieldNumber = try decoder.nextFieldNumber() {
@@ -12061,6 +12098,7 @@ nonisolated extension Mason_V1_Answer: SwiftProtobuf.Message, SwiftProtobuf._Mes
       case 3: try { try decoder.decodeSingularStringField(value: &self.cardHash) }()
       case 4: try { try decoder.decodeSingularStringField(value: &self.context) }()
       case 5: try { try decoder.decodeSingularStringField(value: &self.stepsRun) }()
+      case 6: try { try decoder.decodeSingularBoolField(value: &self.cancelWait) }()
       default: break
       }
     }
@@ -12082,6 +12120,9 @@ nonisolated extension Mason_V1_Answer: SwiftProtobuf.Message, SwiftProtobuf._Mes
     if !self.stepsRun.isEmpty {
       try visitor.visitSingularStringField(value: self.stepsRun, fieldNumber: 5)
     }
+    if self.cancelWait != false {
+      try visitor.visitSingularBoolField(value: self.cancelWait, fieldNumber: 6)
+    }
     try unknownFields.traverse(visitor: &visitor)
   }
 
@@ -12091,6 +12132,7 @@ nonisolated extension Mason_V1_Answer: SwiftProtobuf.Message, SwiftProtobuf._Mes
     if lhs.cardHash != rhs.cardHash {return false}
     if lhs.context != rhs.context {return false}
     if lhs.stepsRun != rhs.stepsRun {return false}
+    if lhs.cancelWait != rhs.cancelWait {return false}
     if lhs.unknownFields != rhs.unknownFields {return false}
     return true
   }
@@ -16725,7 +16767,7 @@ nonisolated extension Mason_V1_CardOption: SwiftProtobuf.Message, SwiftProtobuf.
 
 nonisolated extension Mason_V1_DecisionCard: SwiftProtobuf.Message, SwiftProtobuf._MessageImplementationBase, SwiftProtobuf._ProtoNameProviding {
   public static let protoMessageName: String = _protobuf_package + ".DecisionCard"
-  public static let _protobuf_nameMap = SwiftProtobuf._NameMap(bytecode: "\0\u{1}ask\0\u{1}why\0\u{1}options\0\u{1}evidence\0\u{1}hash\0\u{1}origin\0\u{3}multi_select\0\u{3}last_refusal\0")
+  public static let _protobuf_nameMap = SwiftProtobuf._NameMap(bytecode: "\0\u{1}ask\0\u{1}why\0\u{1}options\0\u{1}evidence\0\u{1}hash\0\u{1}origin\0\u{3}multi_select\0\u{3}last_refusal\0\u{1}waiting\0")
 
   public mutating func decodeMessage<D: SwiftProtobuf.Decoder>(decoder: inout D) throws {
     while let fieldNumber = try decoder.nextFieldNumber() {
@@ -16741,12 +16783,17 @@ nonisolated extension Mason_V1_DecisionCard: SwiftProtobuf.Message, SwiftProtobu
       case 6: try { try decoder.decodeSingularStringField(value: &self.origin) }()
       case 7: try { try decoder.decodeSingularBoolField(value: &self.multiSelect) }()
       case 8: try { try decoder.decodeSingularStringField(value: &self.lastRefusal) }()
+      case 9: try { try decoder.decodeSingularMessageField(value: &self._waiting) }()
       default: break
       }
     }
   }
 
   public func traverse<V: SwiftProtobuf.Visitor>(visitor: inout V) throws {
+    // The use of inline closures is to circumvent an issue where the compiler
+    // allocates stack space for every if/case branch local when no optimizations
+    // are enabled. https://github.com/apple/swift-protobuf/issues/1034 and
+    // https://github.com/apple/swift-protobuf/issues/1182
     if !self.ask.isEmpty {
       try visitor.visitSingularStringField(value: self.ask, fieldNumber: 1)
     }
@@ -16771,6 +16818,9 @@ nonisolated extension Mason_V1_DecisionCard: SwiftProtobuf.Message, SwiftProtobu
     if !self.lastRefusal.isEmpty {
       try visitor.visitSingularStringField(value: self.lastRefusal, fieldNumber: 8)
     }
+    try { if let v = self._waiting {
+      try visitor.visitSingularMessageField(value: v, fieldNumber: 9)
+    } }()
     try unknownFields.traverse(visitor: &visitor)
   }
 
@@ -16783,6 +16833,47 @@ nonisolated extension Mason_V1_DecisionCard: SwiftProtobuf.Message, SwiftProtobu
     if lhs.origin != rhs.origin {return false}
     if lhs.multiSelect != rhs.multiSelect {return false}
     if lhs.lastRefusal != rhs.lastRefusal {return false}
+    if lhs._waiting != rhs._waiting {return false}
+    if lhs.unknownFields != rhs.unknownFields {return false}
+    return true
+  }
+}
+
+nonisolated extension Mason_V1_CardWait: SwiftProtobuf.Message, SwiftProtobuf._MessageImplementationBase, SwiftProtobuf._ProtoNameProviding {
+  public static let protoMessageName: String = _protobuf_package + ".CardWait"
+  public static let _protobuf_nameMap = SwiftProtobuf._NameMap(bytecode: "\0\u{1}option\0\u{1}tasks\0\u{1}text\0")
+
+  public mutating func decodeMessage<D: SwiftProtobuf.Decoder>(decoder: inout D) throws {
+    while let fieldNumber = try decoder.nextFieldNumber() {
+      // The use of inline closures is to circumvent an issue where the compiler
+      // allocates stack space for every case branch when no optimizations are
+      // enabled. https://github.com/apple/swift-protobuf/issues/1034
+      switch fieldNumber {
+      case 1: try { try decoder.decodeSingularUInt32Field(value: &self.option) }()
+      case 2: try { try decoder.decodeRepeatedUInt64Field(value: &self.tasks) }()
+      case 3: try { try decoder.decodeSingularStringField(value: &self.text) }()
+      default: break
+      }
+    }
+  }
+
+  public func traverse<V: SwiftProtobuf.Visitor>(visitor: inout V) throws {
+    if self.option != 0 {
+      try visitor.visitSingularUInt32Field(value: self.option, fieldNumber: 1)
+    }
+    if !self.tasks.isEmpty {
+      try visitor.visitPackedUInt64Field(value: self.tasks, fieldNumber: 2)
+    }
+    if !self.text.isEmpty {
+      try visitor.visitSingularStringField(value: self.text, fieldNumber: 3)
+    }
+    try unknownFields.traverse(visitor: &visitor)
+  }
+
+  public static func ==(lhs: Mason_V1_CardWait, rhs: Mason_V1_CardWait) -> Bool {
+    if lhs.option != rhs.option {return false}
+    if lhs.tasks != rhs.tasks {return false}
+    if lhs.text != rhs.text {return false}
     if lhs.unknownFields != rhs.unknownFields {return false}
     return true
   }

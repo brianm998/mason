@@ -5543,9 +5543,19 @@ fn main() {
                             );
                         }
                         if let Some(wt) = c.get("waiting").filter(|w| w.is_object()) {
+                            // An agent's option may name more than one task.
+                            let on = wt["tasks"].as_array().map_or_else(
+                                || format!("#{}", wt["task"]),
+                                |l| {
+                                    l.iter()
+                                        .map(|b| format!("#{b}"))
+                                        .collect::<Vec<_>>()
+                                        .join(", ")
+                                },
+                            );
                             println!(
-                                "  waiting   for #{}, then option {} (drop it with `mason task answer {} --cancel-wait`)",
-                                wt["task"], wt["option"], t["id"]
+                                "  waiting   for {on}, then option {} (drop it with `mason task answer {} --cancel-wait`)",
+                                wt["option"], t["id"]
                             );
                         }
                         println!(

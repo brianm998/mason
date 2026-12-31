@@ -673,7 +673,16 @@ pub(super) fn branch_files(p: &ProjectCfg, base: &str, branch: &str) -> Vec<Stri
 }
 
 /// The group a task waits in, if it waits on a person. First match wins.
-fn group_of(w: &World, t: &Task, owner_action: &BTreeSet<u64>) -> Option<Group> {
+fn group_of(
+    w: &World,
+    t: &Task,
+    owner_action: &BTreeSet<u64>,
+    answered: &crate::deferred::Waits,
+) -> Option<Group> {
+    // The owner has answered: it is held behind other tasks, not waiting on a person.
+    if t.state == State::NeedsAttention && answered.contains_key(&t.id.0) {
+        return Some(Group::Held);
+    }
     let open_card = w
         .decisions
         .values()
@@ -699,17 +708,21 @@ fn group_of(w: &World, t: &Task, owner_action: &BTreeSet<u64>) -> Option<Group> 
 /// The open tasks of the project: those moving (in flight) and those waiting on a person.
 fn open_tasks(d: &Daemon, w: &World, pid: ProjectId, p: &ProjectCfg) -> (Vec<Pred>, Vec<Waiter>) {
     let owner = owner_action_tasks(d, pid);
+    let answered = crate::deferred::waits(d, w);
     let (mut preds, mut waiters) = (vec![], vec![]);
     for t in w.tasks.values().filter(|t| t.project == pid) {
         if t.state.is_terminal() || matches!(t.state, State::Failed | State::Deferred) {
             continue;
         }
         let placement = placement(d, p, t);
-        match group_of(w, t, &owner) {
+        match group_of(w, t, &owner, &answered) {
             Some(group) => waiters.push(Waiter {
                 task: t.id.0,
                 group,
-                chain: chain_of(w, t),
+                chain: answered
+                    .get(&t.id.0)
+                    .filter(|_| t.state == State::NeedsAttention)
+                    .map_or_else(|| chain_of(w, t), |a| a.tasks.clone()),
                 placement,
             }),
             None => preds.push(Pred {

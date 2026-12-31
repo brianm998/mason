@@ -55,12 +55,16 @@ public struct PendingCommand: Equatable, Sendable {
     /// For an answer, the text sent ("1", "2", ...), so the card can tell which option row is pending.
     public var answerText = ""
 
+    /// `answerText` of the command that drops an answer's wait.
+    public static let dropWaitText = "drop_wait"
+
     /// How long a command may go without any result before it is given up as lost.
     public static let answerTimeout: TimeInterval = 30
     public static let timeoutMessage = "No answer from masond in 30 s; press again to resend"
 
     /// What the control says while this is pending.
     public var label: String {
+        if answerText == PendingCommand.dropWaitText, stage == .sending { return "Dropping the wait…" }
         let v = named == nil ? Self.verbs(action) : Self.namedVerbs(action)
         switch stage {
         case .sending: return v.now
@@ -350,7 +354,7 @@ extension MonitorModel {
         c.id = "act:\(action):\(task):\(nextActionId)"
         actionErrors[task] = nil
         pending[c.id] = PendingCommand(id: c.id, action: action, task: task, sent: Date(), baseline: signature(task: task))
-        if case .answer(let a)? = c.body { pending[c.id]?.answerText = a.answer }
+        if case .answer(let a)? = c.body { pending[c.id]?.answerText = a.cancelWait ? PendingCommand.dropWaitText : a.answer }
         return true
     }
 

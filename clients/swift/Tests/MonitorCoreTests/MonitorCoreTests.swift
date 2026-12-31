@@ -1296,6 +1296,26 @@ final class MonitorCoreTests: XCTestCase {
         XCTAssertEqual([r.task, UInt64(r.reason == "too broad" ? 1 : 0)], [3, 1])
     }
 
+    /// Task 4302: an answered card that waits says what was picked and offers only a change of mind.
+    func testACardThatWaitsOffersTheOtherOptionsAndStoppingTheWait() {
+        let (m, sent) = ownerModel()
+        var c = card()
+        c.waiting = .with { $0.option = 1; $0.tasks = [9]; $0.text = "Option 1 chosen, waits for #9 to land" }
+        let item = c.item(task: 3)
+        XCTAssertTrue(item.texts.contains("Option 1 chosen, waits for #9 to land"))
+        XCTAssertEqual(Set(item.actions), ["option:2", "other", "drop_wait"])
+        XCTAssertTrue(c.isChosen(0))
+        XCTAssertFalse(c.isChosen(1))
+        XCTAssertFalse(card().isChosen(0))
+        XCTAssertTrue(c.item(task: 3, owner: false).actions.isEmpty)
+        m.dropWait(task: 3)
+        guard case .answer(let a)? = sent()[0].body else { return XCTFail("no answer command") }
+        XCTAssertTrue(a.cancelWait)
+        XCTAssertEqual(a.task, 3)
+        XCTAssertEqual(a.answer, "")
+        XCTAssertEqual(m.pendingLabel(task: 3, action: "answer"), "Dropping the wait…")
+    }
+
     func homeWith(card c: Mason_V1_DecisionCard?, approval a: Mason_V1_Approval?) -> Mason_V1_ServerMessage {
         var item = Mason_V1_AttentionItem()
         item.task = row(3, state: "needs_attention")

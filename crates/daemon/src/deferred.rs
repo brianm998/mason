@@ -131,21 +131,91 @@ pub(crate) fn hold(
     )))
 }
 
-/// The tasks a task's answered question still waits for, and the words that say so.
-pub fn card_wait(d: &Daemon, t: &Task) -> Option<(Vec<u64>, String)> {
-    if t.state != State::NeedsAttention {
+/// An answered card whose wait is on: what the owner picked and what it waits for. The task
+/// does not need the owner until the wait ends or is delivered.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct Wait {
+    /// The picked option's index on the card.
+    pub option: usize,
+    /// The tasks that have not landed.
+    pub tasks: Vec<u64>,
+    /// When the owner picked it.
+    pub at_ms: u64,
+}
+
+impl Wait {
+    /// "answered: option 1, waits for #4554 to land".
+    pub fn text(&self) -> String {
+        format!(
+            "answered: option {}, waits for {} to land",
+            self.option + 1,
+            names(&self.tasks)
+        )
+    }
+
+    /// The card's own line: "Option 1 chosen, waits for #4554 to land".
+    pub fn chosen_text(&self) -> String {
+        format!(
+            "Option {} chosen, waits for {} to land",
+            self.option + 1,
+            names(&self.tasks)
+        )
+    }
+}
+
+/// Every answered card that waits, by task: the one rule for "the owner has answered". The rows
+/// are read once, so a view pass makes one call for all its tasks.
+pub type Waits = std::collections::BTreeMap<u64, Wait>;
+
+pub fn waits(d: &Daemon, w: &World) -> Waits {
+    d.store
+        .deferred_answers()
+        .unwrap_or_default()
+        .into_iter()
+        .filter_map(|row| {
+            let t = w.tasks.get(&TaskId(row.task))?;
+            wait_of(d, w, t, &row).map(|x| (row.task, x))
+        })
+        .collect()
+}
+
+/// The wait of `row`, while the card it answered is still the task's and something is open.
+fn wait_of(d: &Daemon, w: &World, t: &Task, row: &DeferredRow) -> Option<Wait> {
+    if row.status != WAITING {
         return None;
     }
-    let row = row_of(d, t.id.0).filter(|r| r.status == WAITING)?;
-    let (card, hash) = attention::card_of(d, t)?;
+    let (card, hash) = match t.state {
+        State::NeedsAttention => attention::card_of(d, t)?,
+        // A failed task's diagnosis card, answered with `--after`.
+        State::Failed => crate::diagnose::pending_card(d, t)
+            .as_ref()
+            .and_then(crate::diagnose::row_card)?,
+        _ => return None,
+    };
     if hash != row.hash {
         return None;
     }
-    let w = d.world().ok()?;
-    let open = not_landed(&w, &card.options.get(row.option)?.wait_for);
+    let waits = match t.state {
+        State::Failed => vec![row.blocker],
+        _ => card.options.get(row.option)?.wait_for.clone(),
+    };
     // All landed: the pass is about to deliver the answer.
-    let text = format!("waits for {} to land", names(&open));
-    (!open.is_empty()).then_some((open, text))
+    let open = not_landed(w, &waits);
+    (!open.is_empty()).then_some(Wait {
+        option: row.option,
+        tasks: open,
+        at_ms: row.at_ms,
+    })
+}
+
+/// The wait of one task's answered card. For many tasks use [`waits`].
+pub fn card_wait(d: &Daemon, t: &Task) -> Option<Wait> {
+    if !matches!(t.state, State::NeedsAttention | State::Failed) {
+        return None;
+    }
+    let row = row_of(d, t.id.0)?;
+    let w = d.world().ok()?;
+    wait_of(d, &w, t, &row)
 }
 
 /// The automatic retry of `task` is held while its deferred answer waits.

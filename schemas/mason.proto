@@ -371,6 +371,9 @@ message Answer {
   // What the owner did with the picked option's owner steps, as a JSON object
   // `{version, session?, steps: [{status, note?}]}`; empty: none. Additive (#1624).
   string steps_run = 5;
+  // Drop the answer that waits for other tasks and give the card back; `answer` and
+  // `card_hash` are not read then. Additive.
+  bool cancel_wait = 6;
 }
 
 message ApproveHold {
@@ -1430,6 +1433,19 @@ message DecisionCard {
   // Why the last answer to this card was refused (some actions of a compound option may have
   // run); empty until one is, and cleared by the next answer (task 2515).
   string last_refusal = 8;
+  // Set when the owner has answered and the answer waits for other tasks: the card is not a
+  // question any more until the wait is dropped or ends. Additive.
+  CardWait waiting = 9;
+}
+
+// What was picked on a card whose answer waits.
+message CardWait {
+  // The picked option, counted from 1.
+  uint32 option = 1;
+  // The tasks still waited for.
+  repeated uint64 tasks = 2;
+  // The line the card shows: "Option 1 chosen, waits for #4554 to land".
+  string text = 3;
 }
 
 // What a task waiting for the owner's approval is waiting on, in full.

@@ -110,7 +110,7 @@ pub(crate) fn cards(ctx: &Ctx, incidents: bool) -> ProjectsView {
             failed: tasks.iter().filter(|t| t.state == State::Failed).count() as u32,
             stuck: tasks
                 .iter()
-                .filter(|t| t.state == State::NeedsAttention)
+                .filter(|t| t.state == State::NeedsAttention && ctx.answered(t).is_none())
                 .count() as u32,
             red_batches: card_landing.map_or(0, |c| {
                 c.batches

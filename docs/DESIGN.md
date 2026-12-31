@@ -511,6 +511,7 @@ Evidence: at most 10 lines, plus links to stored logs
 - Answers are tied to a hash of the question, so a late tap on a stale card is refused.
 - If the same gate fails after your answer, it's recorded as acknowledged rather than asked again, so there are no loops.
 - You can answer from any monitor, the CLI or a tracker comment. Only the owner's identity counts as an answer.
+- An option may name tasks to wait for. Once you pick it the task no longer counts as needing you: it is listed with the queued tasks, held, and its card shows the choice and what it waits for. You can pick another option or stop waiting; if a waited task will not land, the question is yours again.
 
 ### Triage before it reaches you
 

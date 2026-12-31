@@ -440,6 +440,13 @@ compose = "done"
 ios = "done"
 android = "done"
 
+[feature.decision-card-waiting]
+description = "A card whose answer waits for other tasks shows the picked option as chosen with \"Option 1 chosen, waits for #4554 to land\", the task linked, and is not an unanswered question: picking another option changes the answer and Stop waiting drops the wait (owner only)"
+swift = "done"
+compose = "done"
+ios = "done"
+android = "done"
+
 [feature.decision-card-context]
 description = "Every decision card has an optional \"Add context\" field under the options; an option click, or Return on the selected one, sends the option with the field's text as `context`, Other sends free text with it, an empty field sends none; Tab reaches the field, Enter sends the selected option, Shift-Enter a new line; monitor tools take `answer --context TEXT`"
 swift = "done"
