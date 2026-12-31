@@ -169,8 +169,7 @@ final class ChatSnapshotTests: XCTestCase {
 
     private final class Frames { var all: [ChatSheetPart: CGRect] = [:] }
 
-    /// The Mac sheet in an offscreen host. A nil height takes the height the sheet asks for, its
-    /// ideal one (`fittingSize` is only its minimum).
+    /// The Mac sheet in an offscreen host. A nil height takes the sheet's own fitting height.
     private func layout(_ m: MonitorModel, scale: Double = 1, height: CGFloat?) -> (CGFloat, [ChatSheetPart: CGRect]) {
         let seen = Frames()
         let host = NSHostingView(rootView: OwnerSessionSheet(model: m)
@@ -178,7 +177,7 @@ final class ChatSnapshotTests: XCTestCase {
             .environment(\.theme, Theme(dark: false, scale: scale))
             .environment(\.chatLazy, false)
             .onPreferenceChange(ChatSheetFramesKey.self) { value in MainActor.assumeIsolated { seen.all = value } })
-        let h = height ?? host.intrinsicContentSize.height
+        let h = height ?? host.fittingSize.height
         host.frame = CGRect(x: 0, y: 0, width: 600, height: h)
         for _ in 0..<3 {
             host.layoutSubtreeIfNeeded()

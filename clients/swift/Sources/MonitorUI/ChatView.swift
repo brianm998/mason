@@ -672,6 +672,7 @@ struct ChatComposerView: View {
     @Environment(\.theme) var theme
     let model: MonitorModel
     let session: OwnerSessionTranscript
+    @Environment(\.chatInSheet) var inSheet
     @FocusState private var composerFocused: Bool
 
     private var suggestion: String? {
@@ -688,7 +689,11 @@ struct ChatComposerView: View {
         VStack(alignment: .leading, spacing: theme.spacing / 2) {
             TextEditor(text: draft)
                 .font(theme.body()).scrollContentBackground(.hidden)
-                .frame(minHeight: theme.spacingLarge * 2.5, maxHeight: theme.spacingLarge * 7)
+                // In the sheet the height asked for has the editor at its largest, so it does not
+                // take from the transcript's normal height there.
+                .frame(
+                    minHeight: theme.spacingLarge * 2.5, idealHeight: inSheet ? theme.spacingLarge * 7 : nil,
+                    maxHeight: theme.spacingLarge * 7)
                 .padding(theme.spacing / 2)
                 .background(RoundedRectangle(cornerRadius: theme.radius).fill(theme.surface))
                 .overlay(alignment: .topLeading) {
