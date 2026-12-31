@@ -380,6 +380,72 @@ fn a_base_entry_whose_fix_was_canceled_is_run_again_and_not_lifted_without_a_pas
     );
 }
 
+/// A `rerun.sh` that runs only the tests it is asked for; `t_two` is red while `flag` exists.
+fn rerun_asked(flag: &std::path::Path) -> String {
+    format!(
+        "#!/bin/sh\ni=0\nrc=0\nfor n in \"$@\"; do i=$((i + 1)); if [ \"$n\" = t_two ] && [ -f {f} ]; then echo \"not ok $i - $n\"; rc=1; else echo \"ok $i - $n\"; fi; done\necho \"1..$i\"\nexit $rc\n",
+        f = flag.display()
+    )
+}
+
+/// An entry whose fix is `fix`, seeded now.
+fn base_entry(w: &W, test: &str, fix: TaskId) {
+    let t = now();
+    w.d.store
+        .ledger_seen_red_with(
+            "integration",
+            test,
+            "base",
+            "0123456789abcdef",
+            t,
+            "e",
+            "scratch",
+            t + mason_store::KNOWN_RED_TTL_MS,
+        )
+        .unwrap();
+    w.d.store
+        .ledger_set_fix("integration", test, fix.0)
+        .unwrap();
+}
+
+/// A world where `t_one`'s re-run has gone green, so the tree now holds its green, and `t_two`
+/// has an entry with another landed fix. `t_two` is red from then on when `second_red`.
+fn after_anothers_green(flag: &std::path::Path, second_red: bool) -> (W, TaskId) {
+    let rerun = rerun_asked(flag);
+    let w = world_rerun(TOML, &[("checks.sh", CHECKS_OK), ("rerun.sh", &rerun)]);
+    let (one, two) = (landed_fix(&w, "one"), landed_fix(&w, "two"));
+    base_entry(&w, "t_one", one);
+    wait_for("t_one to be lifted", 240, || {
+        mason_daemon::suites::resume_owed_reruns(&w.d);
+        entry(&w, "t_one").is_none()
+    });
+    if second_red {
+        std::fs::write(flag, "").unwrap();
+    }
+    base_entry(&w, "t_two", two);
+    (w, two)
+}
+
+#[test]
+fn a_rerun_of_one_test_is_not_answered_by_anothers_green_on_the_same_tree() {
+    let dir = tempfile::tempdir().unwrap();
+    let (w, _) = after_anothers_green(&dir.path().join("red"), false);
+    wait_for("t_two to be lifted by its own run", 240, || {
+        mason_daemon::suites::resume_owed_reruns(&w.d);
+        entry(&w, "t_two").is_none()
+    });
+}
+
+#[test]
+fn a_rerun_whose_own_test_fails_keeps_its_entry_after_anothers_green() {
+    let dir = tempfile::tempdir().unwrap();
+    let (w, two) = after_anothers_green(&dir.path().join("red"), true);
+    wait_for("t_two to be reopened by its own run", 240, || {
+        mason_daemon::suites::resume_owed_reruns(&w.d);
+        entry(&w, "t_two").is_some_and(|e| e.fix_task != Some(two.0))
+    });
+}
+
 #[test]
 fn a_persons_quarantine_is_never_run_again_or_lifted() {
     let w = world_rerun(TOML, &[("checks.sh", CHECKS_OK)]);
