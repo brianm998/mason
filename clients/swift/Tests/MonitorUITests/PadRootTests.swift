@@ -20,6 +20,19 @@ final class PadRootTests: XCTestCase {
         }
     }
 
+    /// The grid button's action, and the pad's main pane drawing the cards for it. The button is
+    /// compiled for touch platforms only, so it is not pressed here.
+    func testTheProjectsButtonOpensTheCards() {
+        let m = IPadSnapshotTests.projectsModel()
+        XCTAssertEqual(ProjectCardContent.buttonIdentifier, "nav:projects")
+        m.go(.projects)
+        XCTAssertEqual(m.page, .projects)
+        let frames = IPadSnapshotTests.frames(MainPane(model: m), width: 1024, scale: 1, features: .iPad)
+        for name in ["a-project-with-a-long-name", "green", "paused"] {
+            XCTAssertEqual(frames["card:\(name)"]?.width ?? 0, CGFloat(LandingCards.initialWidth), accuracy: 0.5, name)
+        }
+    }
+
     func testLandscapeSidebarAndMainFit() {
         let model = MonitorModel()
         for size in IPadSnapshot.sizes {

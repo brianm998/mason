@@ -1,5 +1,6 @@
 // SPDX-License-Identifier: GPL-3.0-or-later
 
+import MasonProtocol
 import MonitorCore
 import SwiftUI
 import UIKit
@@ -34,6 +35,60 @@ final class IOSOnlyTests: XCTestCase {
         let big = size(Color.clear.frame(width: 100, height: 80).touchTarget())
         XCTAssertEqual(big.width, 100, accuracy: 0.5)
         XCTAssertEqual(big.height, 80, accuracy: 0.5)
+    }
+
+    /// Every control of a Project view card is at least 44 points high, as laid out under UIKit.
+    func testProjectCardControlsAreTouchSized() {
+        let m = MonitorModel()
+        var w = Mason_V1_ServerMessage()
+        w.welcome = .with { $0.protocol = 2; $0.owner = true }
+        m.apply(w)
+        m.header = .with {
+            $0.projectPlacements = [.with {
+                $0.project = "p"
+                $0.placement = .with { $0.mode = "remote"; $0.source = "project"; $0.own = true; $0.settable = true }
+            }]
+        }
+        var c = Mason_V1_ProjectCard()
+        c.project = "p"
+        c.active = true
+        c.counts = [.with { $0.state = "developing"; $0.count = 1; $0.label = "Developing" }]
+        c.health = .with {
+            $0.level = "error"; $0.line = "The base is red"; $0.open = "mason://landing"
+            $0.problems = ["none", "ready", "diagnosing"].map { state in
+                .with { $0.kind = "red_base"; $0.key = state; $0.line = "Red"; $0.open = "mason://landing"; $0.fixState = state; $0.diagnosisID = 5 }
+            }
+        }
+        c.ci = .with {
+            $0.state = "red"; $0.sha = "0374173"; $0.url = "https://github.com/o/r/actions/runs/7"
+            $0.fullState = "red"; $0.fullLine = "Full CI: red"; $0.fullURL = "https://github.com/o/r/actions/runs/8"
+        }
+        c.release = .with { $0.known = true; $0.configured = false }
+        var bare = c
+        bare.ci = .with { $0.state = "none"; $0.setup = .none }
+
+        var frames: [String: CGRect] = [:]
+        for card in [c, bare] {
+            let view = ProjectCardView(model: m, content: ProjectCardContent(card, canAct: true), card: card)
+                .environment(\.features, .iPad)
+                .environment(\.theme, Theme(dark: false, scale: 1))
+                .frame(width: 345)
+                .onPreferenceChange(LayoutFrames.self) { frames.merge($0) { _, new in new } }
+            let window = UIWindow(frame: CGRect(x: 0, y: 0, width: 400, height: 2000))
+            window.rootViewController = UIHostingController(rootView: view)
+            window.isHidden = false
+            for _ in 0..<8 {
+                window.layoutIfNeeded()
+                RunLoop.main.run(until: Date().addingTimeInterval(0.03))
+            }
+            window.isHidden = true
+        }
+        let controls = ["title:p", "problem:none", "fix:none", "make-fixes:ready", "diagnosing:diagnosing",
+                        "tile:p:developing", "ci-link:p", "ci-full-link:p", "ci-setup:p", "releases:p",
+                        "setup-releases:p", "change", "pause", "express"]
+        for name in controls {
+            XCTAssertGreaterThanOrEqual(frames[name]?.height ?? 0, CGFloat(PlatformFeatures.minTouchTarget) - 0.5, name)
+        }
     }
 
     func testPasteboardCopierWritesTheSystemPasteboard() {

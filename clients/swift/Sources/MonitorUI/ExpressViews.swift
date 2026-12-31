@@ -59,17 +59,35 @@ struct ExpressDialogView: View {
     private var choose: some View {
         VStack(alignment: .leading, spacing: theme.spacing) {
             Text(ExpressDialog.question).font(theme.body()).fixedSize(horizontal: false, vertical: true)
-            HStack {
-                Button("Land now") { dialog.screen = .landNow }.accessibilityIdentifier("express:choose-land-now")
-                if dialog.pauseActive {
-                    Button("End the testing pause", action: end).accessibilityIdentifier("express:end-pause")
-                } else {
-                    Button("Testing pause", action: pause).accessibilityIdentifier("express:choose-pause")
+            // One row, Cancel at the far edge; one above the other where they do not fit.
+            ViewThatFits(in: .horizontal) {
+                HStack {
+                    choices
+                    Spacer()
+                    chooseCancel
                 }
-                Spacer()
-                Button("Cancel", role: .cancel, action: cancel).accessibilityIdentifier("express:cancel")
+                VStack(alignment: .leading, spacing: theme.spacing) {
+                    choices
+                    chooseCancel
+                }
             }
         }
+    }
+
+    @ViewBuilder private var choices: some View {
+        Button("Land now") { dialog.screen = .landNow }.reportFrame("express-land-now")
+            .accessibilityIdentifier("express:choose-land-now")
+        if dialog.pauseActive {
+            Button("End the testing pause", action: end).accessibilityIdentifier("express:end-pause")
+        } else {
+            Button("Testing pause", action: pause).accessibilityIdentifier("express:choose-pause")
+        }
+    }
+
+    private var chooseCancel: some View {
+        Button("Cancel", role: .cancel, action: cancel)
+            .reportFrame("express-cancel")
+            .accessibilityIdentifier("express:cancel")
     }
 
     private var list: some View {

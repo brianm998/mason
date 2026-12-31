@@ -1582,7 +1582,7 @@ struct PlacementControl: View {
                 Text(pending).font(theme.small()).foregroundStyle(theme.muted)
                     .accessibilityIdentifier("placement:\(id):pending")
             } else {
-                Menu("Change") {
+                Menu {
                     ForEach(placementModes, id: \.self) { m in
                         Button(m) { model.askPlacement(scope, mode: m) }
                     }
@@ -1590,6 +1590,9 @@ struct PlacementControl: View {
                         Divider()
                         Button(follow) { model.askPlacement(scope, mode: "default") }
                     }
+                } label: {
+                    // The Projects card's Change is a touch target of its own.
+                    if stacked { Text("Change").touchTarget() } else { Text("Change") }
                 }
                 .fixedSize()
                 .reportFrame("change")
