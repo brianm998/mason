@@ -176,6 +176,9 @@ m --reason "changed my mind" task cancel "$c"
 wait_state "$c" canceled 30
 rm -f "$root/slow.flag"
 echo "== land now and force are recorded as an override and a debt"
+# While another batch is open, land now says it runs beside that one.
+no_open_batch() { local l; l=$(m landing --json) && ! grep -q '"finished_at": null' <<<"$l"; }
+wait_for 60 no_open_batch
 m task land-now "$s" --reason "in a hurry" | tee "$root/ln.out"
 grep -q "recorded. marked; its own batch starts at once" "$root/ln.out"
 # force on a task that has landed is refused
