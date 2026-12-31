@@ -198,6 +198,71 @@ fn a_red_in_a_suite_that_changed_is_rerun_once_on_the_current_definition() {
     assert!(r[0].2.contains("suites: s"), "{}", r[0].2);
 }
 
+/// A test step over a red suite `s` and a green suite `t`, both selected for `*.txt`. `s` waits
+/// for the gate file, so the definition can change while it runs.
+fn two_suite_def(g: &str, step_suites: &str, s_impact: &str) -> String {
+    format!(
+        r#"{HEAD}
+[step.test]
+type = "test"
+category = "testing"
+suites = [{step_suites}]
+max_rounds = 3
+on_red = "develop"
+next = "land"
+
+[suite.s]
+command = "touch {g}/started; while [ ! -f {g}/go ] && kill -0 {owner} 2>/dev/null; do sleep 0.1; done; echo clean"
+parser = "regex"
+fail_regex = "NEVER-PRINTED"
+level = "unit"
+
+[suite.t]
+command = "echo clean"
+parser = "regex"
+pass_regex = "^clean$"
+level = "unit"
+
+[impact]
+"*.txt" = ["t"]
+"{s_impact}" = ["s"]
+"#,
+        owner = std::process::id()
+    )
+}
+
+/// Suite `s` is red under the pinned definition; `new` leaves its table alone but no longer
+/// runs it, so the step is rerun in the same run and the task lands.
+fn lands_after_the_red_suite_is_taken_out(step_suites: &str, s_impact: &str) {
+    let gates = tempfile::tempdir().unwrap();
+    let g = gates.path().display().to_string();
+    let both = r#""s", "t""#;
+    let (s, d) = start(
+        vec![commit("echo hi > hello.txt")],
+        &two_suite_def(&g, both, "*.txt*"),
+    );
+    let t = file_task_as(&d, "Taken out", "Do it.", true, TrustSource::Owner, false);
+    wait_for("the suite to start", 90, || {
+        exists(&gates.path().join("started"))
+    });
+    let new = apply(&s, &d, &two_suite_def(&g, step_suites, s_impact));
+    std::fs::write(gates.path().join("go"), "").unwrap();
+    wait_state(&d, t, State::Landed, 120);
+    assert_eq!(steps_run(&d, t), vec!["develop", "test", "land"]);
+    assert_eq!(task_of(&d, t).def, new);
+    assert_eq!(repins(&d, t).len(), 1);
+}
+
+#[test]
+fn a_red_in_a_suite_the_step_no_longer_lists_is_rerun_on_the_current_definition() {
+    lands_after_the_red_suite_is_taken_out(r#""t""#, "*.txt*");
+}
+
+#[test]
+fn a_red_in_a_suite_whose_impact_lines_changed_is_rerun_on_the_current_definition() {
+    lands_after_the_red_suite_is_taken_out(r#""s", "t""#, "never/**");
+}
+
 #[test]
 fn a_red_in_a_suite_that_did_not_change_is_sent_back_as_before() {
     let gates = tempfile::tempdir().unwrap();

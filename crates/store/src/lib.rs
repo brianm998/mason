@@ -2973,6 +2973,18 @@ impl Store {
 
     /// Forget the suites recorded red for `task`: it landed or was canceled, so no test step
     /// will read them.
+    /// Forget the red of one suite of `task`.
+    pub fn clear_task_step_red(&self, task: u64, suite: &str) -> Result<(), StoreError> {
+        let suite = suite.to_string();
+        self.write(move |c| {
+            c.execute(
+                "DELETE FROM task_step_reds WHERE task = ?1 AND suite = ?2",
+                params![task as i64, suite],
+            )
+            .map(|_| ())
+        })
+    }
+
     pub fn clear_task_step_reds(&self, task: u64) -> Result<(), StoreError> {
         self.write(move |c| {
             c.execute(
