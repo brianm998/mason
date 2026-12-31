@@ -183,7 +183,13 @@ impl DevelopRed {
 
 /// True when the ledger entry counts for this project: by the project it was seen in, else by its
 /// fix task's, else by the project's definition holding its suite (a quarantine names neither).
-pub(crate) fn belongs(d: &Daemon, w: &mason_engine::World, pid: ProjectId, name: &str, r: &LedgerRow) -> bool {
+pub(crate) fn belongs(
+    d: &Daemon,
+    w: &mason_engine::World,
+    pid: ProjectId,
+    name: &str,
+    r: &LedgerRow,
+) -> bool {
     if !r.project.is_empty() {
         return r.project == name;
     }

@@ -210,7 +210,11 @@ fn a_fix_that_did_not_hold_is_filed_high_and_a_waiting_one_is_raised_once() {
     let task = |name: &str| titled(&d, &format!("flaky: unit {name}"))[0];
     let priority = |name: &str| task_of(&d, task(name)).priority;
     assert_eq!(priority("first"), Priority::Normal);
-    assert_eq!(priority("again"), Priority::High, "an earlier fix did not hold");
+    assert_eq!(
+        priority("again"),
+        Priority::High,
+        "an earlier fix did not hold"
+    );
     set_priority(&d, task("lowered"), "low");
 
     // One with no task, and a person's: the first gets one at high, the other is left alone.
@@ -266,7 +270,9 @@ fn cause_after_fix(message: &str) -> String {
     }
     consider(&d, pid, "unit", &["t".into()]);
     let fix = titled(&d, "flaky: unit t")[0];
-    assert!(task_of(&d, fix).body.contains("Flake-Cause: race|test|outside"));
+    assert!(task_of(&d, fix)
+        .body
+        .contains("Flake-Cause: race|test|outside"));
     let cause = || d.store.quarantine_cause("unit", "t").unwrap().unwrap();
     wait_for("the submission to be accepted", 240, || !cause().is_empty());
     cause()

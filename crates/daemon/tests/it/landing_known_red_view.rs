@@ -233,9 +233,8 @@ fn only_flaky_tests_leave_the_base_not_red_and_are_listed_apart() {
     let p = scratch(port);
     assert!(p["develop_red"].is_null(), "{p}");
     let flaky = &p["develop_flaky"];
-    let line = format!(
-        "1 flaky test being fixed on main (#{fix}); 1 flaky test on main has no fix task"
-    );
+    let line =
+        format!("1 flaky test being fixed on main (#{fix}); 1 flaky test on main has no fix task");
     assert_eq!(flaky["line"], line.as_str(), "{flaky}");
     assert_eq!(names(flaky), ["b::auto", "b::mine"], "{flaky}");
     let t = &flaky["tests"][0];

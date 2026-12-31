@@ -851,9 +851,7 @@ pub fn consider_at(
             continue;
         }
         let priority = filing_priority(prior);
-        let task = file_once(
-            d, project, scope, test, &q.reason, prior, &tasks, priority,
-        );
+        let task = file_once(d, project, scope, test, &q.reason, prior, &tasks, priority);
         let full = match task {
             Some(t) => format!("{}; task #{}", q.reason, t.0),
             None => q.reason.clone(),
@@ -1070,7 +1068,12 @@ pub fn count_passes(d: &Arc<Daemon>, scope: &str, names: &[String], now: u64) {
         if q.0 != scope || q.2 != OWNER || !names.contains(&q.1) {
             continue;
         }
-        if d.store.meta(&checks_key(&q.0, &q.1)).ok().flatten().is_some() {
+        if d.store
+            .meta(&checks_key(&q.0, &q.1))
+            .ok()
+            .flatten()
+            .is_some()
+        {
             edit_checks(&d.store, &q.0, &q.1, |c| c.failed.clear());
         }
         let Some(n) = probation_of(&q.4) else {

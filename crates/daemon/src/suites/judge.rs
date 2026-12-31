@@ -799,9 +799,7 @@ pub(super) fn held_at_base(
         .collect();
     let loose: Vec<&String> = held
         .iter()
-        .filter(|t| {
-            crate::autoquarantine::claim_base_check(store, &suite.name, t, base, now_ms())
-        })
+        .filter(|t| crate::autoquarantine::claim_base_check(store, &suite.name, t, base, now_ms()))
         .collect();
     let names: Vec<String> = fixed
         .iter()
@@ -819,12 +817,7 @@ pub(super) fn held_at_base(
         }
         return;
     };
-    let error_of = |test: &str| {
-        failing
-            .iter()
-            .find(|f| f.0 == test)
-            .map(|f| f.1.as_str())
-    };
+    let error_of = |test: &str| failing.iter().find(|f| f.0 == test).map(|f| f.1.as_str());
     for (test, fix, merge) in &fixed {
         let Some(error) = error_of(test) else {
             continue;

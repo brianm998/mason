@@ -158,7 +158,13 @@ fn a_quarantined_test_that_fails_alone_at_two_bases_is_red() {
             .put_flaky_quarantine("integration", test, owner, now + DAY, "why", "", now)
             .unwrap();
     }
-    assert!(!claim_base_check(&w.d.store, "integration", "mine", "a", now));
+    assert!(!claim_base_check(
+        &w.d.store,
+        "integration",
+        "mine",
+        "a",
+        now
+    ));
     for (base, error) in [("a", Some("boom")), ("b", None), ("c", Some("boom"))] {
         assert!(claim_base_check(&w.d.store, "integration", "t", base, now));
         assert!(!claim_base_check(&w.d.store, "integration", "t", base, now));
