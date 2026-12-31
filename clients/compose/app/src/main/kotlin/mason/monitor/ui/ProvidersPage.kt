@@ -59,6 +59,7 @@ import mason.v1.ProviderStatus
 fun ProvidersPage(model: MonitorModel) {
     val theme = LocalTheme.current
     LaunchedEffect(Unit) { model.refreshProviders() }
+    FollowProviderLive(model)
     val statuses = model.usage?.providers.orEmpty()
     val ordered = remember(statuses) { ProviderCards.ordered(statuses) }
     val waits = ProviderCards.waits(model.sidebar?.sections.orEmpty().flatMap { it.rows })
@@ -446,7 +447,7 @@ private fun ProviderCardView(
                 style = theme.body(color = if (card.availability == ProviderAvailability.ACCEPTING && !card.paced) theme.ok else theme.attention),
                 modifier = Modifier.testTag("providers:availability:${card.name}"),
             )
-            if (status != null) CardUsage(card, status)
+            if (status != null) CardFigures(model, card, status)
             Text("${card.adapterModel} · ${card.priceCategory}", style = theme.small())
             Text(card.tierSpeed, style = theme.small(color = theme.muted))
             if (card.measured.isNotEmpty()) Text("measured: ${card.measured}", style = theme.small(color = theme.muted))
@@ -460,9 +461,27 @@ private fun ProviderCardView(
             if (status != null) ServingList(model, card.name, status)
             if (status != null) {
                 Pill(if (expanded) "Hide usage details" else "Usage details", modifier = Modifier.testTag("providers:details:${card.name}")) { expanded = !expanded }
-                Disclosure(expanded) { UsageAccount(status) }
+                Disclosure(expanded) { UsageAccount(status, local = card.local || model.providerLive.slot(card.name).value != null) }
             }
         }
+    }
+}
+
+/**
+ * The middle of an account's card: its usage, or for a local model its live figures. It is the only
+ * part that reads the account's live slot, so an answer redraws only the local cards' figures.
+ */
+@Composable
+private fun CardFigures(model: MonitorModel, card: ProviderCard, p: ProviderStatus) {
+    val theme = LocalTheme.current
+    val row = model.providerLive.slot(card.name).value
+    if (!card.local && row == null) { CardUsage(card, p); return }
+    if (row != null) {
+        val labels = model.usage?.providers.orEmpty().associate { it.name to ProviderUsage.heading(it) }
+        ProviderLiveBlock(card.name, ProviderLiveLines.of(row, labels))
+    }
+    ProviderUsage.weekLine(p).takeIf { it.isNotEmpty() }?.let {
+        Text(it, style = theme.small(), modifier = Modifier.testTag("providers:live-tokens:${card.name}"))
     }
 }
 
@@ -489,7 +508,7 @@ private fun CardUsage(card: ProviderCard, p: ProviderStatus) {
     ProviderUsage.extraLine(p).takeIf { it.isNotEmpty() }?.let {
         Text(it, style = theme.small(color = theme.attention), modifier = Modifier.testTag("providers:extra:${card.name}"))
     }
-    Text(ProviderUsage.ageLine(p), style = theme.small(color = theme.muted))
+    ProviderUsage.ageLine(p).takeIf { it.isNotEmpty() }?.let { Text(it, style = theme.small(color = theme.muted)) }
 }
 
 /** Hover help on [content]: the text shows as a tooltip. */

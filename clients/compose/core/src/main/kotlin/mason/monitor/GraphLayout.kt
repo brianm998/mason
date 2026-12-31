@@ -44,4 +44,14 @@ object GraphLayout {
         val step = width / (values.size - 1)
         return values.mapIndexed { i, v -> Point(step * i, if (top == 0.0) height else height * (1 - v / top)) }
     }
+
+    /**
+     * The points of a graph with a fixed scale in a `width` x `height` box: each sample's x is a
+     * place from 0 to 1 across the width, its y a value from 0 (the bottom) to [top] (the top),
+     * clamped to that range. Unlike [sparkline], a small value stays small.
+     */
+    fun fixedScale(samples: List<Point>, top: Double, width: Double, height: Double): List<Point> {
+        if (top <= 0) return emptyList()
+        return samples.map { Point(width * it.x.coerceIn(0.0, 1.0), height * (1 - it.y.coerceIn(0.0, top) / top)) }
+    }
 }
