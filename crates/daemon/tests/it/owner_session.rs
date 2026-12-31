@@ -232,9 +232,10 @@ fn provider_flow(codex: bool) {
             format!(
                 "path = \"{}\"\nbase = \"main\"\nremote = \"origin\"\ntest = \"true\"\n\
                  provider = \"codex\"\ncodex_bin = \"{}\"\nstep_timeout_s = 120\ntest_timeout_s = 60\n\
-                 [agent_env]\nFAKE_CODEX_SCRIPT = \"{}\"\n",
+                 [agent_env]\nCODEX_HOME = \"{}\"\nFAKE_CODEX_SCRIPT = \"{}\"\n",
                 s.repo.display(),
                 bin("mason-adapters", "fake-codex").display(),
+                s.codex_home().display(),
                 s.script.display()
             ),
         )
