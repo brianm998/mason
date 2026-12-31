@@ -63,6 +63,28 @@ fn a_project_with_no_provider_keys_runs_on_codex_when_claude_cannot_start() {
 }
 
 #[test]
+fn a_commit_carries_the_name_the_codex_model_list_gives() {
+    let s = Scratch::new("test -f hello.txt", happy_script());
+    project(&s, "", true);
+    std::fs::create_dir_all(s.codex_home()).unwrap();
+    std::fs::write(
+        s.codex_home().join("models_cache.json"),
+        r#"{"models": [{"slug": "gpt-scratch", "display_name": "GPT-Scratch",
+            "visibility": "list", "priority": 1, "supported_reasoning_levels": []}]}"#,
+    )
+    .unwrap();
+    let d = s.start();
+    let t = file_task(&d, "Run on a listed codex model");
+    wait_state(&d, t, State::Landed, 180);
+    assert_eq!(d.chosen_account(t).as_deref(), Some("codex"));
+    let log = sh(&s.origin, &["log", "--format=%B", "main"]);
+    assert!(
+        log.contains("Co-Authored-By: GPT-Scratch <noreply@openai.com>"),
+        "{log}"
+    );
+}
+
+#[test]
 fn a_project_that_denies_codex_never_runs_on_it() {
     let s = Scratch::new("test -f hello.txt", happy_script());
     project(&s, "agents_deny = [\"codex\"]", false);
