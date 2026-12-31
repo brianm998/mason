@@ -16,6 +16,7 @@
 
 use std::path::PathBuf;
 use std::process::Command;
+use std::time::Duration;
 
 /// A level above this is pressure (macOS: 1 normal, 2 warning, 4 critical).
 pub const NORMAL_PRESSURE: u32 = 1;
@@ -221,12 +222,11 @@ pub fn parse_lsof(text: &str) -> Vec<Row> {
 
 /// Linux: the rows from `/proc`, with the owner's numeric id as the user.
 #[cfg(unix)]
-fn list_proc() -> Vec<Row> {
+fn list_proc() -> Option<Vec<Row>> {
     use std::os::unix::fs::MetadataExt;
-    let Ok(dir) = std::fs::read_dir("/proc") else {
-        return Vec::new();
-    };
-    dir.flatten()
+    let dir = std::fs::read_dir("/proc").ok()?;
+    let rows = dir
+        .flatten()
         .filter_map(|e| {
             let pid: u32 = e.file_name().to_str()?.parse().ok()?;
             let p = e.path();
@@ -237,11 +237,14 @@ fn list_proc() -> Vec<Row> {
                 cwd: std::fs::read_link(p.join("cwd")).ok(),
             })
         })
-        .collect()
+        .collect();
+    Some(rows)
 }
 
+/// The user's processes, or `None` when they could not be listed (`lsof` ran past its limit or
+/// failed, or `/proc` could not be read).
 #[cfg(unix)]
-fn list(user: &str) -> Vec<Row> {
+fn list(user: &str) -> Option<Vec<Row>> {
     if cfg!(target_os = "linux") {
         return list_proc();
     }
@@ -250,7 +253,28 @@ fn list(user: &str) -> Vec<Row> {
         &["-w", "-a", "-u", user, "-d", "cwd,txt", "-F", "pLfn"],
     )
     .map(|t| parse_lsof(&t))
-    .unwrap_or_default()
+}
+
+/// How often a job's end tries to list the processes, and how long it waits in between.
+const LIST_TRIES: u32 = 3;
+const LIST_PAUSE: Duration = Duration::from_secs(1);
+
+/// The first listing that `list` gives in at most `tries` calls, `pause` apart. A busy machine
+/// can fail one listing, and a job's leftovers are only looked for once, when it ends.
+fn listing_with_retry(
+    mut list: impl FnMut() -> Option<Vec<Row>>,
+    tries: u32,
+    pause: Duration,
+) -> Option<Vec<Row>> {
+    for left in (0..tries).rev() {
+        if let Some(rows) = list() {
+            return Some(rows);
+        }
+        if left > 0 {
+            std::thread::sleep(pause);
+        }
+    }
+    None
 }
 
 /// Is `pid` running? A zombie (stopped, not yet collected by its parent) is not.
@@ -298,7 +322,12 @@ pub fn stop_leftovers(roots: &[PathBuf]) -> u32 {
     if roots.is_empty() {
         return 0;
     }
-    let rows = list(&user);
+    let Some(rows) = listing_with_retry(|| list(&user), LIST_TRIES, LIST_PAUSE) else {
+        eprintln!(
+            "node: could not list processes in {LIST_TRIES} tries; what a finished job left was not stopped"
+        );
+        return 0;
+    };
     let pids = choose_leftovers(&rows, &user, std::process::id(), &roots);
     for r in rows.iter().filter(|r| pids.contains(&r.pid)) {
         eprintln!(
@@ -460,6 +489,37 @@ mod tests {
         assert_eq!(parse_etime("x"), None);
         let rows = parse_ps("  42     1  42  02:00 sleep 900\n");
         assert_eq!(rows, vec![proc(42, 1, 42, 120, "sleep 900")]);
+    }
+
+    #[test]
+    fn a_listing_that_fails_is_tried_again() {
+        let mut calls = 0;
+        let rows = listing_with_retry(
+            || {
+                calls += 1;
+                (calls > 1).then(|| vec![row(10, "me", "/r/d", "/r")])
+            },
+            3,
+            Duration::ZERO,
+        )
+        .expect("the second try lists");
+        assert_eq!(calls, 2);
+        let roots = [PathBuf::from("/r")];
+        assert_eq!(choose_leftovers(&rows, "me", 1, &roots), vec![10]);
+    }
+
+    #[test]
+    fn a_listing_that_keeps_failing_gives_up_after_its_tries() {
+        let mut calls = 0;
+        let rows = listing_with_retry(
+            || {
+                calls += 1;
+                None
+            },
+            3,
+            Duration::ZERO,
+        );
+        assert_eq!((rows, calls), (None, 3));
     }
 
     #[test]
