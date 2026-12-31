@@ -54,11 +54,18 @@ data class ProviderLiveLines(
     val context: ProviderGauge?,
     val speed: String?,
     val waiting: String?,
+    /** The daemon's sentence on the server's start or stop, for an account MASON can control. */
+    val serverNote: String? = null,
+    /** The last start or stop failed: the note is drawn as an error. */
+    val serverFailed: Boolean = false,
 ) {
     companion object {
         /** [labels] are the accounts' headings by name, for "shared with". */
         fun of(p: ProviderLive, labels: Map<String, String> = emptyMap()): ProviderLiveLines {
+            val serverFailed = p.can_control && p.server_state == "failed"
+            val ownerStopped = ProviderServerControl.ownerStopped(p)
             val state = when {
+                ownerStopped -> "server stopped"
                 !p.up -> "model server not answering: ${p.down_reason}"
                 p.has_model_loaded && !p.model_loaded -> "running, model not loaded"
                 p.has_requests_running -> when (val n = p.requests_running) {
@@ -110,7 +117,9 @@ data class ProviderLiveLines(
             val w = p.requests_waiting
             return ProviderLiveLines(
                 state = state,
-                failed = !p.up,
+                failed = serverFailed || (!p.up && !ownerStopped),
+                serverNote = if (p.can_control) p.server_note.ifEmpty { null } else null,
+                serverFailed = serverFailed,
                 graph = if (notMeasured == null) ProviderGpuGraph.of(p.points, p.at_ms) else null,
                 notMeasured = notMeasured,
                 gpu = gpu,
@@ -137,6 +146,64 @@ data class ProviderLiveLines(
             n < 999_500 -> "${whole(n / 1e3)}k"
             else -> String.format(Locale.ROOT, "%.1fM", n / 1e6)
         }
+    }
+}
+
+/**
+ * The server button on the card of an account whose model server the owner can stop and start, as
+ * plain values made from the live row, in the words of the Swift monitor.
+ */
+data class ProviderServerControl(
+    val title: String,
+    /** null: the button is disabled (the server is starting). */
+    val action: Action?,
+    /** What "Stop server" asks first; null when no session is running. */
+    val ask: Ask? = null,
+) {
+    enum class Action {
+        STOP, START,
+
+        /** Cancels a stop that waits for its sessions. */
+        KEEP_RUNNING,
+    }
+
+    data class Ask(val question: String, val whenFinished: String) {
+        companion object {
+            const val NOW = "Stop now"
+            const val CANCEL = "Cancel"
+        }
+    }
+
+    /** The button's hover help. */
+    val help: String? get() = if (action == Action.STOP) STOP_HELP else null
+
+    companion object {
+        const val STOP_HELP = "Frees the model's memory. It starts again at the next login."
+        const val PAUSE_HELP = "No new work; the model stays in memory."
+
+        /** null when the card has no such button: no row yet, an account MASON cannot control, or a user who may not act. */
+        fun of(row: ProviderLive?, canAct: Boolean): ProviderServerControl? {
+            if (!canAct || row == null || !row.can_control) return null
+            return when (row.server_state) {
+                "running" -> {
+                    val n = row.sessions_running
+                    val ask = when {
+                        n <= 0 -> null
+                        n == 1 -> Ask("1 task is using this model.", "Stop when it has finished")
+                        else -> Ask("$n tasks are using this model.", "Stop when they have finished")
+                    }
+                    ProviderServerControl("Stop server", Action.STOP, ask)
+                }
+                "stopped", "failed" -> ProviderServerControl("Start server", Action.START)
+                "starting" -> ProviderServerControl("Starting…", null)
+                "stopping" -> ProviderServerControl("Keep running", Action.KEEP_RUNNING)
+                else -> null
+            }
+        }
+
+        /** Stopped because the owner asked, not because it fell over: the daemon's note says which. */
+        fun ownerStopped(row: ProviderLive?): Boolean =
+            row != null && row.can_control && row.server_state == "stopped" && row.server_note.startsWith("stopped by the owner")
     }
 }
 

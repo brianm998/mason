@@ -23,16 +23,17 @@ extension Theme {
 }
 
 /// The Project view (decision 2889): one card per registered project in a wrapping grid, each as
-/// wide as a landing card.
+/// wide as a landing card. `compact` (the iPhone) is one column as wide as the screen allows.
 struct ProjectsPage: View {
     @Environment(\.theme) var theme
     let model: MonitorModel
+    var compact = false
 
     var body: some View {
         RestoringScroll(model: model, ready: model.projectCards != nil) {
             VStack(alignment: .leading, spacing: theme.spacing) {
                 Text("Projects").font(theme.title()).padding([.horizontal, .top], theme.spacingLarge)
-                ProjectCardsGrid(model: model, contents: model.projectCardContents, cards: model.projectCards?.cards ?? [])
+                ProjectCardsGrid(model: model, contents: model.projectCardContents, cards: model.projectCards?.cards ?? [], compact: compact)
                     .padding(theme.spacingLarge)
             }
         }
@@ -46,11 +47,15 @@ struct ProjectCardsGrid: View {
     let model: MonitorModel
     let contents: [ProjectCardContent]
     let cards: [Mason_V1_ProjectCard]
+    var compact = false
+
+    private var columns: [GridItem] {
+        let w = CGFloat(LandingCards.initialWidth)
+        return [GridItem(compact ? .flexible() : .adaptive(minimum: w, maximum: w), spacing: theme.spacingLarge, alignment: .topLeading)]
+    }
 
     var body: some View {
-        let w = CGFloat(LandingCards.initialWidth)
-        LazyVGrid(columns: [GridItem(.adaptive(minimum: w, maximum: w), spacing: theme.spacingLarge, alignment: .topLeading)],
-                  alignment: .leading, spacing: theme.spacingLarge) {
+        LazyVGrid(columns: columns, alignment: .leading, spacing: theme.spacingLarge) {
             ForEach(Array(contents.enumerated()), id: \.offset) { i, c in
                 ProjectCardView(model: model, content: c, card: i < cards.count ? cards[i] : nil)
             }
@@ -63,6 +68,7 @@ struct ProjectCardsGrid: View {
 
 struct ProjectCardView: View {
     @Environment(\.theme) var theme
+    @Environment(\.features) private var features
     let model: MonitorModel
     let content: ProjectCardContent
     let card: Mason_V1_ProjectCard?
@@ -182,18 +188,14 @@ struct ProjectCardView: View {
     private var ciCard: some View {
         let ci = content.ci
         return VStack(alignment: .leading, spacing: 2) {
-        HStack(spacing: theme.spacingSmall) {
-            if ci.tone == .none {
-                Text(ci.word).font(theme.small()).foregroundStyle(theme.ciMuted)
-            } else {
-                Circle().fill(theme.ciDot(ci.tone)).frame(width: 10, height: 10)
-                Text(ci.word).font(theme.small(.semibold))
-                if !ci.sha.isEmpty { Text(ci.sha).font(theme.small()).foregroundStyle(theme.ciMuted) }
-                if !ci.age.isEmpty { Text(ci.age).font(theme.small()).foregroundStyle(theme.ciMuted) }
-                if let url = ci.link {
-                    Link(CiCardContent.linkTitle, destination: url).font(theme.small())
-                        .accessibilityIdentifier("project-card:ci-link:\(content.project)")
-                }
+        ViewThatFits(in: .horizontal) {
+            HStack(spacing: theme.spacingSmall) {
+                ciStatus(ci)
+                ciLink(ci)
+            }
+            VStack(alignment: .leading, spacing: 2) {
+                HStack(spacing: theme.spacingSmall) { ciStatus(ci) }
+                ciLink(ci)
             }
         }
         if !ci.fullLine.isEmpty {
@@ -202,7 +204,7 @@ struct ProjectCardView: View {
                     .foregroundStyle(ci.fullTone.redBackground ? theme.ciRed : ci.fullTone == .warn ? theme.slow : theme.ciMuted)
                     .accessibilityIdentifier("project-card:ci-full:\(content.project)")
                 if let url = ci.fullLink {
-                    Link(CiCardContent.linkTitle, destination: url).font(theme.small())
+                    Link(CiCardContent.linkTitle, destination: url).font(theme.small()).fixedSize()
                 }
             }
         }
@@ -215,6 +217,26 @@ struct ProjectCardView: View {
         .accessibilityElement(children: .contain)
         .accessibilityIdentifier("project-card:ci:\(content.project)")
         .accessibilityValue(String(describing: ci.tone))
+    }
+
+    @ViewBuilder
+    private func ciStatus(_ ci: CiCardContent) -> some View {
+        if ci.tone == .none {
+            Text(ci.word).font(theme.small()).foregroundStyle(theme.ciMuted)
+        } else {
+            Circle().fill(theme.ciDot(ci.tone)).frame(width: 10, height: 10)
+            Text(ci.word).font(theme.small(.semibold))
+            if !ci.sha.isEmpty { Text(ci.sha).font(theme.small()).foregroundStyle(theme.ciMuted) }
+            if !ci.age.isEmpty { Text(ci.age).font(theme.small()).foregroundStyle(theme.ciMuted) }
+        }
+    }
+
+    @ViewBuilder
+    private func ciLink(_ ci: CiCardContent) -> some View {
+        if ci.tone != .none, let url = ci.link {
+            Link(CiCardContent.linkTitle, destination: url).font(theme.small())
+                .accessibilityIdentifier("project-card:ci-link:\(content.project)")
+        }
     }
 
     /// Under the CI card: "Set up CI", or "Open chat" while it is being set up (task 4598).
@@ -273,7 +295,7 @@ struct ProjectCardView: View {
                 Text("Loading…").font(theme.small()).foregroundStyle(theme.muted)
                     .accessibilityIdentifier("project-card:release-loading:\(content.project)")
             }
-            if content.setUpReleases && model.canAct {
+            if content.setUpReleases && model.canAct && features.releaseActions {
                 Button("Set up releases") { model.openReleaseSetup(project: content.project) }
                     .buttonStyle(.bordered)
                     .accessibilityIdentifier("project-card:setup-releases:\(content.project)")

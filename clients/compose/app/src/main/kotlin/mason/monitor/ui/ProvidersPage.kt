@@ -434,19 +434,12 @@ private fun ProviderCardView(
                     modifier = Modifier.weight(1f).testTag("providers:heading:${card.name}"),
                 )
                 Text(ProviderLevels.symbol(level), style = theme.body(color = band), modifier = Modifier.testTag("providers:level:${card.name}"))
-                if (model.canAct) {
-                    NamedPill(model, "provider", card.name, if (card.paused) "Resume" else "Pause", modifier = Modifier.testTag("providers:pause:${card.name}")) {
-                        if (card.paused) model.resumeProvider(card.name) else model.pauseProvider(card.name)
-                    }
-                }
+                if (model.canAct) HeaderPause(model, card)
             }
             // A paced card's level text is the pacing sentence itself, shown on the line below.
             if (status != null && status.level_text.isNotEmpty() && !card.paced) Text(status.level_text, style = theme.small())
-            Text(
-                card.availabilityText,
-                style = theme.body(color = if (card.availability == ProviderAvailability.ACCEPTING && !card.paced) theme.ok else theme.attention),
-                modifier = Modifier.testTag("providers:availability:${card.name}"),
-            )
+            if (model.canAct) ServerRow(model, card)
+            AvailabilityLine(model, card)
             if (status != null) CardFigures(model, card, status)
             Text("${card.adapterModel} · ${card.priceCategory}", style = theme.small())
             Text(card.tierSpeed, style = theme.small(color = theme.muted))
@@ -465,6 +458,95 @@ private fun ProviderCardView(
             }
         }
     }
+}
+
+// The parts of a card that depend on whether the owner can stop its server. Like [CardFigures], each
+// reads the account's live slot itself, so a live answer redraws them and not the whole card.
+
+/** Pause in the card's top-right corner, for an account whose server MASON cannot control. */
+@Composable
+private fun HeaderPause(model: MonitorModel, card: ProviderCard) {
+    if (model.providerLive.slot(card.name).value?.can_control != true) PauseButton(model, card)
+}
+
+@Composable
+private fun PauseButton(model: MonitorModel, card: ProviderCard) {
+    NamedPill(model, "provider", card.name, if (card.paused) "Resume" else "Pause", modifier = Modifier.testTag("providers:pause:${card.name}")) {
+        if (card.paused) model.resumeProvider(card.name) else model.pauseProvider(card.name)
+    }
+}
+
+/** The server button next to Pause, on a row of their own so both fit the narrowest card. */
+@OptIn(ExperimentalLayoutApi::class)
+@Composable
+private fun ServerRow(model: MonitorModel, card: ProviderCard) {
+    val row = model.providerLive.slot(card.name).value
+    if (row?.can_control != true) return
+    val theme = LocalTheme.current
+    var asking by remember { mutableStateOf<ProviderServerControl.Ask?>(null) }
+    FlowRow(horizontalArrangement = Arrangement.spacedBy(theme.spacingSmall), verticalArrangement = Arrangement.spacedBy(theme.spacingSmall)) {
+        ProviderServerControl.of(row, model.canAct)?.let { control ->
+            val pending = model.pendingNamed(PendingCommand.SERVER_KIND, card.name)
+            Column {
+                val button = @Composable {
+                    Pill(
+                        pending?.label ?: control.title, modifier = Modifier.testTag("providers:server:${card.name}"),
+                        enabled = pending == null && control.action != null, working = pending?.stage == PendingStage.SENDING,
+                    ) {
+                        when (control.action) {
+                            ProviderServerControl.Action.STOP -> if (control.ask != null) asking = control.ask else model.stopProviderServer(card.name)
+                            ProviderServerControl.Action.START -> model.startProviderServer(card.name)
+                            ProviderServerControl.Action.KEEP_RUNNING -> model.keepProviderServer(card.name)
+                            null -> {}
+                        }
+                    }
+                }
+                val help = control.help
+                if (help != null) HoverHelp(help, button) else button()
+                model.namedError(PendingCommand.SERVER_KIND, card.name)?.let {
+                    Text(it, style = theme.small(color = theme.attention), modifier = Modifier.testTag("providers:server-error:${card.name}"))
+                }
+            }
+        }
+        HoverHelp(ProviderServerControl.PAUSE_HELP) { PauseButton(model, card) }
+    }
+    asking?.let { ask ->
+        StopServerDialog(card.name, ask, dismiss = { asking = null }) { now ->
+            asking = null
+            model.stopProviderServer(card.name, now)
+        }
+    }
+}
+
+/** What "Stop server" asks while sessions are running. Waiting for them has the focus: it is the default. */
+@Composable
+private fun StopServerDialog(name: String, ask: ProviderServerControl.Ask, dismiss: () -> Unit, stop: (now: Boolean) -> Unit) {
+    val focus = remember { FocusRequester() }
+    AlertDialog(
+        onDismissRequest = dismiss,
+        text = { Text(ask.question, modifier = Modifier.testTag("providers:server-ask:$name")) },
+        confirmButton = {
+            Button(onClick = { stop(false) }, modifier = Modifier.focusRequester(focus).testTag("providers:server-ask-finished:$name")) { Text(ask.whenFinished) }
+            // Here, not above: the dialog composes its buttons apart, and focus needs the button to be there.
+            LaunchedEffect(Unit) { focus.requestFocus() }
+        },
+        dismissButton = {
+            OutlinedButton(onClick = { stop(true) }, modifier = Modifier.testTag("providers:server-ask-now:$name")) { Text(ProviderServerControl.Ask.NOW) }
+            OutlinedButton(onClick = dismiss, modifier = Modifier.testTag("providers:server-ask-cancel:$name")) { Text(ProviderServerControl.Ask.CANCEL) }
+        },
+    )
+}
+
+/** Whether the account takes a session now. A server the owner stopped is not drawn as a fault. */
+@Composable
+private fun AvailabilityLine(model: MonitorModel, card: ProviderCard) {
+    val theme = LocalTheme.current
+    val color = when {
+        ProviderServerControl.ownerStopped(model.providerLive.slot(card.name).value) -> theme.text
+        card.availability == ProviderAvailability.ACCEPTING && !card.paced -> theme.ok
+        else -> theme.attention
+    }
+    Text(card.availabilityText, style = theme.body(color = color), modifier = Modifier.testTag("providers:availability:${card.name}"))
 }
 
 /**

@@ -277,6 +277,87 @@ class ProvidersTest {
         )
     }
 
+    @Test fun serverButtonByStateSessionsAndPermission() {
+        fun row(state: String, sessions: Int = 0, note: String = "") =
+            running().copy(can_control = true, server_state = state, sessions_running = sessions, server_note = note)
+        fun control(r: ProviderLive) = ProviderServerControl.of(r, canAct = true)
+        val stop = ProviderServerControl.Action.STOP
+
+        val idle = control(row("running"))!!
+        assertEquals("Stop server", idle.title)
+        assertEquals(stop, idle.action)
+        assertNull(idle.ask, "no session: it stops at once")
+        assertEquals("Frees the model's memory. It starts again at the next login.", idle.help)
+        assertEquals(
+            ProviderServerControl.Ask("1 task is using this model.", "Stop when it has finished"),
+            control(row("running", sessions = 1))?.ask,
+        )
+        assertEquals(
+            ProviderServerControl.Ask("2 tasks are using this model.", "Stop when they have finished"),
+            control(row("running", sessions = 2))?.ask,
+        )
+        for (state in listOf("stopped", "failed")) {
+            assertEquals(ProviderServerControl("Start server", ProviderServerControl.Action.START), control(row(state, sessions = 1)))
+            assertNull(control(row(state))?.help)
+        }
+        assertEquals(ProviderServerControl("Starting…", null), control(row("starting")))
+        assertEquals(
+            ProviderServerControl("Keep running", ProviderServerControl.Action.KEEP_RUNNING),
+            control(row("stopping", sessions = 1)),
+        )
+
+        assertNull(ProviderServerControl.of(row("running"), canAct = false))
+        assertNull(ProviderServerControl.of(null, canAct = true))
+        assertNull(control(running().copy(server_state = "running")), "no can_control")
+
+        // Stopped by the owner is not a fault; a server that fell over or a failed start is.
+        val byOwner = ProviderLiveLines.of(row("stopped", note = "stopped by the owner").copy(up = false))
+        assertEquals("server stopped", byOwner.state)
+        assertEquals("stopped by the owner", byOwner.serverNote)
+        assertFalse(byOwner.failed)
+        assertTrue(ProviderLiveLines.of(row("stopped", note = "the server is not answering").copy(up = false)).failed)
+        val failed = ProviderLiveLines.of(row("failed", note = "did not stop: busy"))
+        assertTrue(failed.failed)
+        assertTrue(failed.serverFailed)
+        assertEquals("did not stop: busy", failed.serverNote)
+        assertNull(ProviderLiveLines.of(running().copy(server_note = "ignored")).serverNote)
+    }
+
+    @Test fun aServerCommandEndsOnALiveAnswerThatShowsTheChange() {
+        val m = MonitorModel()
+        val sent = mutableListOf<mason.v1.Command>()
+        m.connected = true
+        m.isOwner = true
+        m.sender = { sent += it }
+        fun result(id: String, json: String = "", ok: Boolean = true, error: String = "") =
+            m.apply(ServerMessage(result = CommandResult(id = id, ok = ok, json = json, error = error)))
+        fun live(state: String) = result("prov-live", """{"providers":[{"name":"q","canControl":true,"serverState":"$state"}]}""")
+        fun label() = m.pendingLabel(PendingCommand.SERVER_KIND, "q")
+
+        live("running")
+        m.stopProviderServer("q", now = true)
+        assertEquals("/providers/q/server/stop", sent.last().raw?.path)
+        assertEquals("{\"now\":true}", sent.last().raw?.json)
+        assertEquals("Stopping…", label())
+        result(sent.last().id)
+        assertEquals("/providers/live", sent.last().raw?.path, "the live view is asked at once")
+        m.apply(ServerMessage(view = mason.v1.ViewUpdate(view = mason.v1.View(usage = mason.v1.UsageView()))))
+        live("running")
+        assertTrue(m.isPending(PendingCommand.SERVER_KIND, "q"), "the live view still says running")
+        live("stopping")
+        assertFalse(m.isPending(PendingCommand.SERVER_KIND, "q"))
+
+        m.keepProviderServer("q")
+        assertEquals("/providers/q/server/start", sent.last().raw?.path)
+        assertEquals("Keeping it running…", label())
+        result(sent.last().id, ok = false, error = "did not start")
+        assertNull(label())
+        assertEquals("did not start", m.namedError(PendingCommand.SERVER_KIND, "q"))
+
+        m.startProviderServer("q")
+        assertEquals("Starting…", label())
+    }
+
     @Test fun aLiveAnswerFillsOnlyTheListedAccounts() {
         val m = MonitorModel()
         val sent = mutableListOf<mason.v1.Command>()

@@ -26,4 +26,21 @@ final class PhoneTabsSnapshotTests: XCTestCase {
             }
         }
     }
+
+    /// Task #4844: the More tab's first page row is Projects, and it opens the page.
+    func testTheMoreTabsProjectsRowOpensThePage() throws {
+        let m = MonitorModel()
+        m.connected = true
+        m.header = HeaderView()
+        let row = try XCTUnwrap(PhoneMoreScreen.pageRows.first)
+        XCTAssertEqual(row.title, "Projects")
+        XCTAssertEqual(row.icon, "square.grid.2x2")
+        XCTAssertEqual(row.id, "more:projects")
+        PhoneMoreScreen(model: m, improve: {}).open(row)
+        XCTAssertEqual(m.phoneTabs.selected, .more)
+        XCTAssertEqual(m.phoneTabs.stack(.more), [.projects])
+        for size in PhoneSnapshot.allSizes {
+            XCTAssertNotNil(PhoneSnapshot.image(m, pushed: [.projects], size: size, dark: false, tab: .more))
+        }
+    }
 }

@@ -42,6 +42,7 @@ struct ExpressDialogView: View {
     let confirm: () -> Void
     let cancel: () -> Void
     @Environment(\.theme) private var theme
+    @Environment(\.features) private var features
 
     var body: some View {
         VStack(alignment: .leading, spacing: theme.spacing) {
@@ -52,7 +53,7 @@ struct ExpressDialogView: View {
             }
         }
         .padding(theme.spacingLarge)
-        .frame(minWidth: 460, maxHeight: dialogMaxHeight)
+        .frame(minWidth: features.sheetMinimum(460).map { CGFloat($0) }, maxHeight: dialogMaxHeight)
     }
 
     private var choose: some View {
@@ -138,6 +139,7 @@ struct ResumeTestingDialogView: View {
     let confirm: () -> Void
     let cancel: () -> Void
     @Environment(\.theme) private var theme
+    @Environment(\.features) private var features
 
     var body: some View {
         VStack(alignment: .leading, spacing: theme.spacing) {
@@ -155,6 +157,6 @@ struct ResumeTestingDialogView: View {
             }
         }
         .padding(theme.spacingLarge)
-        .frame(minWidth: 460)
+        .frame(minWidth: features.sheetMinimum(460).map { CGFloat($0) })
     }
 }
