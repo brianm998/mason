@@ -79,3 +79,66 @@ fn shutdown_detaches_a_running_agent_without_stopping_its_host() {
         .any(|host| host.state == HostState::Running));
     assert_eq!(d.world().unwrap().tasks[&task].state, State::Developing);
 }
+
+#[test]
+fn a_fixture_listener_ends_although_its_first_wakes_fail() {
+    use crate::support::listener::Listener;
+
+    // Stands for a blocked `accept`: it returns only when a wake gets through.
+    let (through, blocked) = std::sync::mpsc::channel();
+    let (_, mut server) = Listener::start(move |_| blocked.recv().unwrap());
+    // Beside the test thread, so a listener that stops trying fails the wait, not hangs.
+    let ending = std::thread::spawn(move || {
+        let mut tries = 0;
+        server.end(|_| {
+            tries += 1;
+            if tries == 4 {
+                through.send(()).unwrap();
+            }
+        });
+        tries
+    });
+    wait_for("the listener to end", 30, || ending.is_finished());
+    assert!(ending.join().unwrap() >= 4);
+}
+
+/// A daemon that reads the real machine starts the syspolicyd and thermal samplers: they end
+/// with it, so a test binary does not pile them up.
+#[cfg(target_os = "macos")]
+#[test]
+fn a_dropped_daemon_leaves_no_machine_sampler_behind() {
+    use crate::support::bin;
+    use mason_daemon::config::DaemonConfig;
+
+    let dir = tempfile::tempdir().unwrap();
+    // No injected CPU or disk: this is what makes the daemon measure the machine.
+    let cfg = DaemonConfig::new(
+        dir.path().join("d"),
+        dir.path().join("c"),
+        bin("mason-step-host", "step-host"),
+        bin("mason-adapters", "mason-mcp"),
+    );
+    std::fs::create_dir_all(&cfg.data_dir).unwrap();
+    mason_landing::git::keep_global_config();
+    let d = mason_daemon::Daemon::start(cfg).unwrap();
+    let threads = d.thread_probe();
+    let samplers = || -> Vec<String> {
+        threads()
+            .into_iter()
+            .filter(|n| n.starts_with("syspolicyd-") || n == "thermal-sampler")
+            .collect()
+    };
+    let running = samplers();
+    for name in [
+        "syspolicyd-sampler",
+        "syspolicyd-probe",
+        "syspolicyd-watch",
+        "thermal-sampler",
+    ] {
+        assert!(running.iter().any(|n| n == name), "{running:?}");
+    }
+
+    drop(d);
+
+    wait_for("the samplers to end", 30, || samplers().is_empty());
+}
