@@ -265,6 +265,9 @@ impl Launchctl {
 
 #[derive(Default)]
 struct Svc {
+    /// When the owner last asked for a stop or a start. A reading asked before then says
+    /// nothing about what that action left.
+    acted: u64,
     /// When the start was asked for, until the server answers or the limit passes.
     starting: Option<u64>,
     /// The last start or stop did not work.
@@ -338,6 +341,16 @@ impl Servers {
 
     fn edit(&self, label: &str, f: impl FnOnce(&mut Svc)) {
         f(lock(&self.state).entry(label.to_string()).or_default());
+    }
+
+    /// The owner asked for something: what was known of the service is replaced by `s`.
+    fn acted(&self, label: &str, s: Svc) {
+        self.edit(label, |old| {
+            *old = Svc {
+                acted: now_ms(),
+                ..s
+            }
+        });
     }
 
     fn starting(&self, label: &str) -> Option<u64> {
@@ -433,13 +446,14 @@ fn boot_out(d: &Daemon, label: &str, who: &str) -> Result<bool, String> {
     for a in group(d, label) {
         crate::holds::hold_stopped(d, &a.name, false, who);
     }
-    d.model_servers.edit(label, |s| {
-        *s = Svc {
+    d.model_servers.acted(
+        label,
+        Svc {
             stopped_at: Some(now_ms()),
             failed: done.as_ref().err().map(|e| format!("did not stop: {e}")),
             ..Svc::default()
-        }
-    });
+        },
+    );
     done
 }
 
@@ -507,7 +521,7 @@ pub fn stop(d: &Arc<Daemon>, name: &str, at_once: bool, who: &str) -> Result<Val
     for a in &accounts {
         crate::holds::hold_stopped(d, &a.name, true, who);
     }
-    d.model_servers.edit(label, |s| *s = Svc::default());
+    d.model_servers.acted(label, Svc::default());
     crate::attention::intervene(
         d,
         "provider_server_stop",
@@ -551,7 +565,7 @@ pub fn start(d: &Arc<Daemon>, name: &str, who: &str) -> Result<Value, ApiError> 
     };
     if stopping(d, &accounts) {
         record();
-        d.model_servers.edit(label, |s| *s = Svc::default());
+        d.model_servers.acted(label, Svc::default());
         for a in &accounts {
             crate::holds::cancel_stop(d, &a.name);
         }
@@ -576,21 +590,23 @@ pub fn start(d: &Arc<Daemon>, name: &str, who: &str) -> Result<Value, ApiError> 
     });
     if let Err(e) = launched {
         let why = format!("did not start: {e}");
-        d.model_servers.edit(label, |s| {
-            *s = Svc {
+        d.model_servers.acted(
+            label,
+            Svc {
                 failed: Some(why.clone()),
                 ..Svc::default()
-            }
-        });
+            },
+        );
         d.poke();
         return Err(fail(502, format!("the server of {name} {why}")));
     }
-    d.model_servers.edit(label, |s| {
-        *s = Svc {
+    d.model_servers.acted(
+        label,
+        Svc {
             starting: Some(now_ms()),
             ..Svc::default()
-        }
-    });
+        },
+    );
     d.poke();
     let msg = format!("Starting the server of {name}.");
     Ok(reply(d, name, label, msg))
@@ -642,10 +658,8 @@ pub fn tick(d: &Daemon, now: u64) {
                 why.push_str(&format!("; its log ends: {log}"));
             }
             d.model_servers.edit(label, |s| {
-                *s = Svc {
-                    failed: Some(why),
-                    ..Svc::default()
-                }
+                s.starting = None;
+                s.failed = Some(why);
             });
             d.poke();
         }
@@ -666,7 +680,7 @@ pub(crate) fn background(d: &Daemon) {
 
 /// The live view's reading of `account`'s server, asked at `asked_ms`: `up` ends the owner's
 /// stop, however the server came back.
-pub(crate) fn sampled(d: &Daemon, account: &str, up: bool, asked_ms: u64) {
+pub fn sampled(d: &Daemon, account: &str, up: bool, asked_ms: u64) {
     let Some(label) = service_of(d, account) else {
         // The key was taken out of the file: a hold it left still ends by itself.
         if up {
@@ -678,10 +692,10 @@ pub(crate) fn sampled(d: &Daemon, account: &str, up: bool, asked_ms: u64) {
     {
         let mut state = lock(&d.model_servers.state);
         let s = state.entry(label.to_string()).or_default();
+        if asked_ms <= s.acted {
+            return;
+        }
         if let Some(at) = s.stopped_at {
-            if asked_ms <= at {
-                return;
-            }
             if !up {
                 s.seen_down = true;
             } else if !s.seen_down && asked_ms < at.saturating_add(LINGER_MS) {

@@ -755,7 +755,11 @@ fn local_model_gate(d: &Daemon, account: &str) -> Option<Gate> {
     let asked = place.and_then(|p| crate::localmodel::probe(&p.endpoint, p.server, &p.model));
     match asked {
         Ok(()) => {
-            if old.is_some() && d.store.clear_account_hold(account).unwrap_or(false) {
+            // The hold as it is now: the owner may have stopped the server during the probe.
+            if old.is_some()
+                && hold_of(d, account).is_some_and(|h| h.kind == "outage")
+                && d.store.clear_account_hold(account).unwrap_or(false)
+            {
                 d.probes.clear(account);
                 changed(d);
             }

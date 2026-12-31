@@ -268,8 +268,11 @@ fn a_stop_now_does_not_wait_for_the_session() {
 #[test]
 fn a_server_that_never_answers_did_not_start() {
     let w = world(&["local"], false);
+    let before = now_ms();
     localservice::stop(&w.d, "local", false, "ann").unwrap();
     localservice::start(&w.d, "local", "ann").unwrap();
+    // A reading asked before the stop that says the server is up, and arrives only now.
+    localservice::sampled(&w.d, "local", true, before);
     localservice::tick(&w.d, now_ms());
     assert_eq!(state(&w.d).0, "starting");
     localservice::tick(&w.d, now_ms() + START_LIMIT_MS);
