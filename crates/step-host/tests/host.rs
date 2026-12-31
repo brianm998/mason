@@ -278,37 +278,81 @@ fn state(reg: &Registry, id: &str) -> HostState {
         .state
 }
 
-fn ctl(args: &[&str]) -> Child {
+/// Start a controller whose standard error goes to `err`, so a failure can say why.
+fn ctl(args: &[&str], err: &Path) -> Child {
     Command::new(CTL)
         .env("STEP_HOST_BIN", HOST)
         .args(args)
         .stdout(Stdio::null())
-        .stderr(Stdio::null())
+        .stderr(std::fs::File::create(err).unwrap())
         .spawn()
         .unwrap()
 }
 
-fn ctl_wait(args: &[&str]) -> bool {
-    ctl(args).wait().unwrap().success()
+/// Run a controller to its end. An error says how it ended and what it printed.
+fn ctl_wait(args: &[&str], err: &Path) -> Result<(), String> {
+    let mut c = ctl(args, err);
+    let end = Instant::now() + Duration::from_secs(60);
+    let ended = loop {
+        if let Some(st) = c.try_wait().unwrap() {
+            if st.success() {
+                return Ok(());
+            }
+            break st.to_string();
+        }
+        if Instant::now() >= end {
+            let _ = c.kill();
+            let _ = c.wait();
+            break "still running after 60s".to_string();
+        }
+        std::thread::sleep(Duration::from_millis(10));
+    };
+    let said = std::fs::read_to_string(err).unwrap_or_default();
+    Err(format!("controller {args:?}: {ended}: {said}"))
 }
 
 /// Kill the controller `after_ms` into the run, then let a fresh one finish.
 fn kill_then_resume(id: &str, script: &str, after_ms: u64) -> (String, String) {
     let (d, r) = root();
     let rs = r.to_str().unwrap();
-    let mut c = ctl(&["run", rs, id, "--hb-ms", "50", "--", "sh", "-c", script]);
+    let first_err = d.path().join("run.err");
+    let mut c = ctl(
+        &["run", rs, id, "--hb-ms", "50", "--", "sh", "-c", script],
+        &first_err,
+    );
     // The daemon would have recorded its intent before launching; a host that
     // is not yet up has nothing to reattach to, so the kill points start once
-    // it is.
-    wait_until("host up", || r.join(id).join("host.kv").exists());
+    // it is. A busy machine can take far longer than `wait_until`'s 10 s to
+    // start a new binary, so wait longer, and stop at once if the controller
+    // gave up.
+    let end = Instant::now() + Duration::from_secs(120);
+    while !r.join(id).join("host.kv").exists() {
+        let ended = c.try_wait().unwrap();
+        // Looked at again: a quick controller may have written it and ended.
+        if r.join(id).join("host.kv").exists() {
+            break;
+        }
+        assert!(
+            ended.is_none() && Instant::now() < end,
+            "no host (killed at {after_ms}ms; first controller: {ended:?}): {}",
+            std::fs::read_to_string(&first_err).unwrap_or_default()
+        );
+        std::thread::sleep(Duration::from_millis(5));
+    }
     std::thread::sleep(Duration::from_millis(after_ms));
     let _ = c.kill();
     let _ = c.wait();
-    assert!(
-        ctl_wait(&["attach", rs, id]),
-        "the replacement controller finishes (killed at {after_ms}ms)"
-    );
     let dir = r.join(id);
+    if let Err(e) = ctl_wait(&["attach", rs, id], &d.path().join("attach.err")) {
+        let read = |p: &Path| std::fs::read_to_string(p).unwrap_or_default();
+        panic!(
+            "the replacement controller did not finish (killed at {after_ms}ms): {e}\n\
+             first controller: {}\nhost: {}\nexit.kv: {}",
+            read(&first_err),
+            read(&dir.join(HOST_ERR)),
+            read(&dir.join("exit.kv")),
+        );
+    }
     let out = std::fs::read_to_string(dir.join("received")).unwrap();
     let exit = std::fs::read_to_string(dir.join("exit_status")).unwrap();
     drop(d);

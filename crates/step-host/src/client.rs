@@ -273,6 +273,15 @@ pub fn drop_foreign_log(host_dir: &Path, received: &Path, exit_path: &Path) -> i
     Ok(true)
 }
 
+/// The connection to collect from, attached at `offset`; none when there is no host to read.
+/// A host that has been released can exit between its HelloAck and our Attach, so an Attach it
+/// will not take is a host gone mid-stream: the caller reads what it left on disk.
+fn attached(live: Result<HostClient, ClientError>, offset: u64) -> Option<HostClient> {
+    let mut c = live.ok()?;
+    c.attach(offset).ok()?;
+    Some(c)
+}
+
 /// Bring `received` up to date with the host's output and report how the
 /// child ended. Resumes from `received`'s current length, so it can be called
 /// again after the controller itself was killed at any point; a `received` that
@@ -326,8 +335,7 @@ pub fn collect_to_file_until(
         protocol::CURRENT,
         "step-host-ctl",
     );
-    if let Ok(mut c) = live {
-        c.attach(have)?;
+    if let Some(mut c) = attached(live, have) {
         loop {
             let next = match stop {
                 Some(stop) => c.next_event_until(stop),
@@ -427,5 +435,20 @@ mod handshake_tests {
         assert!(r.is_err());
         t.join().unwrap();
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn a_host_gone_before_the_attach_is_left_for_the_files_on_disk() {
+        let (stream, _host) = std::os::unix::net::UnixStream::pair().unwrap();
+        // The handshake is done, and the Attach cannot be written.
+        stream.shutdown(std::net::Shutdown::Write).unwrap();
+        let client = HostClient {
+            stream,
+            version: protocol::CURRENT,
+            host_pid: 1,
+            child_pid: 1,
+        };
+        assert!(attached(Ok(client), 0).is_none());
     }
 }

@@ -651,9 +651,46 @@ pub fn attach(d: &Arc<Daemon>, task: u64, red: &Red) {
     save(d, &project, &list);
 }
 
+/// The commit `task` last landed as: the head of the newest batch that lists it as landed.
+fn landed_commit(d: &Daemon, pid: ProjectId, task: u64) -> Option<String> {
+    let rows = d.store.batches(Some(&name_of(d, pid)?), 500).ok()?;
+    rows.into_iter()
+        .find(|b| {
+            !b.head.is_empty()
+                && b.landed
+                    .split(',')
+                    .any(|t| t.trim().parse::<u64>() == Ok(task))
+        })
+        .map(|b| b.head)
+}
+
+/// Was a red seen at `at` without what the fix task `task` landed? `false` when either commit
+/// cannot be resolved.
+fn predates_fix(d: &Daemon, pid: ProjectId, at: &str, task: u64) -> bool {
+    let Some(p) = d.project(pid) else {
+        return false;
+    };
+    if at.len() < 7 || !at.bytes().all(|b| b.is_ascii_hexdigit()) {
+        return false;
+    }
+    let commit = |rev: &str| {
+        git::rev_parse(&p.path, &format!("{rev}^{{commit}}"))
+            .ok()
+            .map(|s| s.trim().to_string())
+    };
+    let (Some(at), Some(fix)) = (
+        commit(at),
+        landed_commit(d, pid, task).and_then(|c| commit(&c)),
+    ) else {
+        return false;
+    };
+    !git::is_ancestor(&p.path, &fix, &at)
+}
+
 /// The one way a red of the base is filed. `known` is the filer's own look for a task that
 /// already covers it; `make` builds the task for a red nothing holds, or `None` to file nothing.
-/// Returns the task the red is on now; `None` when it is fixed on the tip or nothing was filed.
+/// Returns the task the red is on now; `None` when it is fixed on the tip, was seen at a commit
+/// without its incident's landed fix, or nothing was filed.
 ///
 /// Must not be called with [`crate::basecheck::FILING`] held: it may run tests.
 pub fn report(
@@ -687,6 +724,20 @@ pub fn report(
         .position(|i| i.state != Status::Closed && matches(i, red));
     if let Some(at) = found {
         let fix = list[at].fix.and_then(|n| task_of(d, n));
+        if let Some(t) = fix
+            .as_ref()
+            .filter(|t| landed(t) && predates_fix(d, red.project, red.at, t.id.0))
+        {
+            tracing::info!(
+                project = %project,
+                suite = red.suite,
+                at = red.at,
+                names = ?red.names,
+                fix = t.id.0,
+                "red of a commit without the landed fix: nothing reopened or filed"
+            );
+            return None;
+        }
         let joined = match fix {
             // A ticket still waiting for the owner's approval fixes nothing that stops work.
             Some(t) if !(t.state.is_terminal() || red.urgent && t.state == State::Proposed) => {
@@ -902,7 +953,8 @@ pub(crate) fn take_over(d: &Daemon, project: &str, id: u64, task: u64) {
 
 /// The tip's verdict `v` is in. A green one closes every incident it covers: one seen no later
 /// than that commit with none of its names still in the known-red ledger. A red one that names a
-/// test of an incident whose fix has landed reopens that fix.
+/// test of an incident whose fix has landed reopens that fix, unless its commit does not hold what
+/// the fix landed.
 pub fn on_verdict(d: &Arc<Daemon>, pid: ProjectId, v: &crate::base_verdict::Verdict) {
     let Some(p) = d.project(pid).cloned() else {
         return;
@@ -949,6 +1001,16 @@ pub fn on_verdict(d: &Arc<Daemon>, pid: ProjectId, v: &crate::base_verdict::Verd
                     continue;
                 };
                 let mut red = Red::new(pid, &first.suite, &v.sha);
+                if predates_fix(d, pid, &v.sha, task) {
+                    tracing::info!(
+                        project = %p.id,
+                        incident = i.id,
+                        at = %v.sha,
+                        fix = task,
+                        "red of a commit without the landed fix: not reopened"
+                    );
+                    continue;
+                }
                 red.names = still;
                 red.evidence = format!(
                     "Still red at {} after this fix landed.",

@@ -226,7 +226,11 @@ fn a_surviving_command_is_stopped_at_its_limit_while_its_recovered_job_is_still_
     });
     let rec = ExitRecord::read(&dir).unwrap();
     assert!(rec.signal != 0, "the command ended by itself: {rec:?}");
-    // The job had no lease when its command was stopped: the rival still holds the slot.
+    // The job has no lease: the rival still holds the slot. The new daemon can stop the command
+    // before the recovered job's thread has asked for one, so wait for the request.
+    wait_for("the recovered job to be queued", 60, || {
+        labelled(&resources(&s), "waiting", "#0") == 1
+    });
     let v = resources(&s);
     assert_eq!(labelled(&v, "waiting", "#0"), 1, "{v}");
     assert_eq!(labelled(&v, "holders", "#0"), 0, "{v}");
