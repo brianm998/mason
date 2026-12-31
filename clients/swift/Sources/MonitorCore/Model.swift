@@ -3,6 +3,7 @@
 import Foundation
 import Observation
 import MasonProtocol
+import SwiftProtobuf
 import MasonTokens
 
 public typealias HeaderView = Mason_V1_HeaderView
@@ -244,6 +245,12 @@ public final class MonitorModel {
     /// The LLM routing mode (`GET /llm/routing`), empty until the daemon has said (or if it is older).
     public var providerRouting = ""
     public var providerNotice: String?
+    /// The live figures of the local model accounts (`GET /providers/live`, task 4744).
+    @ObservationIgnored public let providerLive = ProviderLiveStore()
+    /// How often the live view is asked for while the Providers page is on screen.
+    @ObservationIgnored public var providerLiveInterval: Duration = .seconds(5)
+    /// How many Providers pages are following the live view now.
+    @ObservationIgnored public private(set) var providerLiveFollowers = 0
     /// The Provider settings dialog (task #3314): open or not, the account tab, each account's
     /// mapping view (`GET /providers/<name>/models`) and the note of the last model choice.
     public var providerSettingsOpen = false
@@ -607,21 +614,27 @@ public final class MonitorModel {
     public let clientId = UUID().uuidString
     /// The selected project filter ("" is all projects). Everything the daemon computes for a
     /// project is stamped with it; a change clears what was computed for the old one, and
-    /// `apply` drops any view stamped for another.
+    /// `apply` drops any view stamped for another. A change also asks the daemon for the new
+    /// project's views here, so no screen has to remember to.
     public var project = "" {
         didSet {
             attentionSeen = nil
-            if oldValue != project { clearProjectScoped() }
+            guard oldValue != project else { return }
+            clearProjectScoped()
+            subscribe?()
         }
     }
 
     /// Forget every number computed for the previous selection, so it never shows under the new
-    /// name. The header keeps its project list and banners (the picker needs them); its counts go.
+    /// name. The header keeps its project list and banners (the picker needs them); its counts and
+    /// intake lists go.
     func clearProjectScoped() {
         if var h = header {
             h.counts = []
             h.attention = 0
             h.status = ""
+            h.candidates = []
+            h.pendingIssues = []
             h.project = project
             header = h
         }
@@ -638,6 +651,7 @@ public final class MonitorModel {
         downloads = nil
         downloadsBy = "day"
         downloadsOther = false
+        taskGraph = nil
         awaitedSince = [:]
         noteAwaited()
     }
@@ -682,6 +696,31 @@ public final class MonitorModel {
     @ObservationIgnored public var copier: ((String) -> Void)?
     /// The CLI by its full path.
     @ObservationIgnored public var cliPath = OpenSession.defaultCLI()
+    /// Settings, Agent sessions: kept in this monitor's preferences and applied at once.
+    public var sessionTarget: SessionTarget = .nativeApp {
+        didSet {
+            guard sessionTarget != oldValue, sessionTarget != Self.storedSessionTarget(prefs) else { return }
+            prefs.setString(sessionTarget.rawValue, for: Keys.sessionTarget)
+            sessionTargetChanged?()
+        }
+    }
+    /// The window registry tells the other windows' models.
+    @ObservationIgnored var sessionTargetChanged: (() -> Void)?
+    /// The one line about the last session asked for, shown where the button was pressed.
+    public var handoffNotice: HandoffNotice?
+    /// Sessions asked for and not answered yet.
+    @ObservationIgnored var handingOff: [HandoffRequest] = []
+    /// Tasks whose Chat was confirmed beside a running step.
+    @ObservationIgnored var confirmedChats: Set<UInt64> = []
+    /// Runs the CLI off the main thread and answers on it. The Mac app sets it.
+    @ObservationIgnored public var appLauncher: (([String], @escaping @MainActor (CLIResult) -> Void) -> Void)?
+    /// The App Store build opens a link itself; false when no app takes it.
+    @ObservationIgnored public var linkOpener: ((URL) -> Bool)?
+    /// Terminal for a missing app; calls `failed` later when Terminal refuses.
+    @ObservationIgnored public var terminalFallback: (([String], _ failed: @escaping @MainActor () -> Void) -> Bool)?
+    /// The daemon is reached over the network, not on this Mac.
+    @ObservationIgnored public var daemonIsRemote = false
+    @ObservationIgnored public var localHostName: () -> String = { MonitorModel.hostName() }
     /// What `mason proposal publish --preview` would send, in the daemon's words, once asked for.
     public var publishPreview: PublishPreview?
     /// The SSH key sheet after a refused push: the project it is for, the keys offered, and what
@@ -696,6 +735,10 @@ public final class MonitorModel {
     public var ownerSessionError: String?
     /// The project whose "set up releases?" confirmation is showing (#1692); nil: none is.
     public var releaseSetupAsk: String?
+    /// The daemon's answer to the last request on the Tonight card (task 4299).
+    public var releaseNightAnswer: String?
+    /// The "set up CI?" confirmation that is showing (task 4598); nil: none is.
+    public var ciSetupAsk: CiSetupAsk?
     /// The chat's composer (s1661), the picker's choices, the ended sessions and the task whose
     /// Chat button found its step running (it needs the owner's confirm).
     public var chatComposer = ChatComposer()
@@ -721,6 +764,7 @@ public final class MonitorModel {
     public enum Keys {
         static let scale = "textScale"
         static let mute = "muted"
+        static let sessionTarget = "agentSessionsTarget"
         static let sidebarWidth = "sidebarWidth"
         static let sidebarHidden = "sidebarHidden"
         /// What one window keeps for itself (see WindowPreferences); everything else is shared.
@@ -742,6 +786,7 @@ public final class MonitorModel {
         disk = DiskModel(preferences: preferences)
         textScale = preferences.double(Keys.scale) ?? defaultTextScale
         muted = preferences.bool(Keys.mute) ?? false
+        sessionTarget = Self.storedSessionTarget(preferences)
         sidebarWidth = Self.clampSidebar(preferences.double(Keys.sidebarWidth) ?? Double(MasonTokens.sizeSidebarWidth))
         sidebarHidden = preferences.bool(Keys.sidebarHidden) ?? false
         let box = MuteBox()
@@ -1537,6 +1582,7 @@ public final class MonitorModel {
 
     public func closeOwnerSession() {
         holdChat()
+        if handoffNotice?.session == ownerSessionDialog { handoffNotice = nil }
         ownerSessionDialog = nil
         ownerSession = nil
         ownerSessionError = nil
@@ -1549,6 +1595,7 @@ public final class MonitorModel {
         var c = Mason_V1_Command()
         c.id = "osession:\(id)"
         c.raw = .with { $0.method = "GET"; $0.path = "/sessions/\(id)" }
+        chatFetchAsked()
         send(c)
     }
 
@@ -1615,6 +1662,7 @@ public final class MonitorModel {
 
     /// The task page's Chat button: open the task's session (or create it) and show it.
     public func openTaskChat(_ task: UInt64, confirm: Bool = false) {
+        if confirm { confirmedChats.insert(task) } else { confirmedChats.remove(task) }
         chatStepRunning = nil
         chatOpenError = nil
         raw("POST", "/tasks/\(task)/owner-session", json: confirm ? "{\"confirm\":true}" : "{}", id: "osession-open:\(task)")
@@ -1666,14 +1714,14 @@ public final class MonitorModel {
         p.starting = true
         p.error = nil
         reviewPopup = p
-        raw("POST", "/sessions/review", json: p.body, id: "review-start")
+        raw("POST", "/sessions/review", json: opensInNativeApp ? p.body(start: false) : p.body, id: "review-start")
     }
 
     /// The Review tab found a review chat already open: show it.
     public func openReviewChat() {
         guard let id = reviewPopup?.openSession else { return }
-        reviewPopup = nil
-        openOwnerSession(id)
+        if !opensInNativeApp { reviewPopup = nil }
+        openSession(id, from: .review, kind: "review")
     }
 
     func handleReview(result r: Mason_V1_CommandResult) {
@@ -1684,8 +1732,9 @@ public final class MonitorModel {
         if r.id == "review-start", var p = reviewPopup {
             p.starting = false
             if r.ok, let o = OwnerSessionOpened(json: r.json) {
-                reviewPopup = nil
-                openOwnerSession(o.id)
+                // The popup stays for the app's line; MASON's chat closes it.
+                if opensInNativeApp { p.starting = true; reviewPopup = p } else { reviewPopup = nil }
+                openSession(o.id, from: .review, kind: "review", startReview: opensInNativeApp && o.created)
                 return
             }
             p.error = r.ok ? "The daemon's answer had no session." : r.error
@@ -1698,10 +1747,12 @@ public final class MonitorModel {
         handleOwnerAction(result: r)
         if r.id == "osession-choices", r.ok { chatChoices = ChatChoices(json: r.json) }
         if r.id == "osession-history" { sessionHistory = r.ok ? SessionHistoryEntry.ended(json: r.json) : [] }
+        if r.id.hasPrefix("osession:") { chatOutbox.fetching = max(0, chatOutbox.fetching - 1) }
         if r.id.hasPrefix("osession:"), r.ok {
             // A late answer about another session is not this dialog's.
-            let t = OwnerSessionTranscript(json: r.json)
-            if t.id == ownerSessionDialog {
+            let answer = OwnerSessionTranscript(json: r.json)
+            if answer.id == ownerSessionDialog {
+                let t = chatFetched(answer)
                 let was = ownerSession?.working ?? false
                 ownerSession = t
                 chatOutbox.stale = false
@@ -1726,7 +1777,9 @@ public final class MonitorModel {
         if r.id.hasPrefix("osession-end:"), r.ok { closeOwnerSession() }
         if r.id.hasPrefix("osession-open:") {
             if r.ok, let o = OwnerSessionOpened(json: r.json) {
-                openOwnerSession(o.id, seed: o.created ? o.draft : nil)
+                let task = UInt64(r.id.dropFirst("osession-open:".count)) ?? 0
+                openSession(o.id, from: .task(task), kind: o.kind, seed: o.created ? o.draft : nil,
+                            confirm: confirmedChats.remove(task) != nil)
             } else if !r.ok, r.json.contains("\"step_running\"") {
                 chatStepRunning = UInt64(r.id.dropFirst("osession-open:".count))
             } else if !r.ok {
@@ -1735,7 +1788,7 @@ public final class MonitorModel {
             }
         }
         if r.id.hasPrefix("osession-reopen:") {
-            if r.ok, let o = OwnerSessionOpened(json: r.json) { openOwnerSession(o.id) }
+            if r.ok, let o = OwnerSessionOpened(json: r.json) { openSession(o.id, from: .history, kind: o.kind) }
             else if !r.ok { chatOpenError = r.error }
         }
     }
@@ -1924,7 +1977,7 @@ public final class MonitorModel {
     /// Done: select the project that was added (the picker names it once the header lists it).
     public func finishAddProject(openProofTask: Bool) {
         guard let w = addProject else { return }
-        if let id = w.appliedId { project = id; subscribe?() }
+        if let id = w.appliedId { project = id }
         if openProofTask, let t = w.proofTask { go(.task(t)) }
         addProject = nil
     }
@@ -1944,7 +1997,7 @@ public final class MonitorModel {
             } else { addProject?.planRefused(r.ok ? "The daemon sent a plan this monitor could not read." : r.error) }
         case "onb-apply":
             addProject?.applied(ok: r.ok, json: r.json, error: r.error)
-            if r.ok, let id = addProject?.appliedId { project = id; subscribe?() }
+            if r.ok, let id = addProject?.appliedId { project = id }
         default: break
         }
     }
@@ -1956,6 +2009,19 @@ public final class MonitorModel {
         raw("GET", "/providers", id: "prov-list")
         raw("GET", "/llm/routing", id: "prov-routing-get")
         if providerSettingsOpen { refreshProviderModels() }
+    }
+    func askProviderLive() {
+        raw("GET", "/providers/live", id: "prov-live")
+    }
+    /// Ask for the live view every `providerLiveInterval` while the window is visible, until the
+    /// task is cancelled: the Providers page runs this for as long as it is on screen.
+    public func followProviderLive() async {
+        providerLiveFollowers += 1
+        defer { providerLiveFollowers -= 1 }
+        while !Task.isCancelled {
+            if visible { askProviderLive() }
+            try? await Task.sleep(for: providerLiveInterval)
+        }
     }
     public func setProviderRouting(_ m: String) {
         guard canAct else { return }
@@ -1969,6 +2035,20 @@ public final class MonitorModel {
     public func resumeProvider(_ name: String) {
         guard canAct else { return }
         raw("POST", "/providers/\(name)/resume", json: "{}", id: "prov-resume")
+    }
+    /// Stop the account's model server (task 4780): when its sessions have ended, or `now`.
+    public func stopProviderServer(_ name: String, now: Bool = false) {
+        guard canAct else { return }
+        raw("POST", "/providers/\(name)/server/stop", json: "{\"now\":\(now)}")
+    }
+    public func startProviderServer(_ name: String) {
+        guard canAct else { return }
+        raw("POST", "/providers/\(name)/server/start", json: "{}")
+    }
+    /// Cancel a stop that still waits for its sessions: the daemon's start call does that.
+    public func keepProviderServer(_ name: String) {
+        guard canAct else { return }
+        raw("POST", "/providers/\(name)/server/start", json: PendingCommand.keepRunningBody)
     }
     /// Save the new order, the names top to bottom.
     public func orderProviders(_ names: [String]) {
@@ -2013,6 +2093,14 @@ public final class MonitorModel {
 
     func handleProviders(_ r: Mason_V1_CommandResult) {
         switch r.id {
+        case "prov-live":
+            // A daemon from before the call refuses it: the cards then have no live lines.
+            var opts = JSONDecodingOptions()
+            opts.ignoreUnknownFields = true
+            if r.ok, let v = try? Mason_V1_ProviderLiveView(jsonString: r.json, options: opts) {
+                providerLive.apply(v)
+                settleAfterView(usage: true, live: true)
+            }
         case "prov-list":
             if r.ok, let o = (try? JSONSerialization.jsonObject(with: Data(r.json.utf8))) as? [String: Any] {
                 providerPolicy = o["policy"] as? String ?? providerPolicy
@@ -2107,7 +2195,10 @@ public final class MonitorModel {
     @ObservationIgnored public var visible = true {
         didSet {
             guard visible != oldValue else { return }
-            if visible { publishHeld() }
+            if visible {
+                publishHeld()
+                if providerLiveFollowers > 0 { askProviderLive() }
+            }
             // The daemon resends every view whole for a changed subscription, so flips are debounced:
             // only the last one in a burst resubscribes.
             resubscribeGeneration += 1
@@ -2293,6 +2384,7 @@ public final class MonitorModel {
             apply(u.view)
         case .sessionUpdate(let u)?:
             newProjectObserve(update: u)
+            if u.session == ownerSessionDialog, chatOutbox.fetching > 0 { chatOutbox.overtaken = true }
             if u.session == ownerSessionDialog, var t = ownerSession {
                 let was = t.working
                 let contiguous = t.apply(update: u)
@@ -2466,6 +2558,7 @@ public final class MonitorModel {
             }
         }
         handleChat(result: r)
+        handleHandoff(result: r)
         handleProblems(result: r)
         handleInstructions(result: r)
         if r.id.hasPrefix("use-ssh:") {

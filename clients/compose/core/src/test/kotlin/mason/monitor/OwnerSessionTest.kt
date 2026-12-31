@@ -232,4 +232,29 @@ class OwnerSessionTest {
         refuse(e, posts(edited)[1])
         assertEquals("b\nreworded", e.chatComposer.draft)
     }
+
+    @Test
+    fun doneAndContinueInMasonEndTheHandOff() {
+        val sent = mutableListOf<Command>()
+        val m = MonitorModel()
+        m.sender = { sent += it }
+        m.header = HeaderView(active_sessions = listOf(ActiveSession(id = 7, kind = "task", handoff_app = "Claude")))
+        assertEquals("open in Claude", ActiveSessions.marker(m.header!!.active_sessions[0]))
+        assertEquals("Claude", m.handoffApp(7))
+        fun paths() = sent.mapNotNull { c -> c.raw?.let { "${it.method} ${it.path}" } }
+        fun ok(id: String) = m.apply(ServerMessage(result = CommandResult(id = id, ok = true, json = "{}")))
+
+        m.endHandoff(7)
+        ok("handoff-done:7")
+        assertEquals(listOf("POST /sessions/7/done"), paths())
+        assertNull(m.ownerSessionDialog)
+
+        sent.clear()
+        m.continueInMason(7)
+        assertEquals(listOf("POST /sessions/7/done"), paths())
+        assertNull(m.ownerSessionDialog, "the chat waits for the daemon")
+        ok("handoff-continue:7")
+        assertEquals(7L, m.ownerSessionDialog)
+        assertEquals(listOf("POST /sessions/7/done", "GET /sessions/7", "GET /sessions/choices"), paths())
+    }
 }

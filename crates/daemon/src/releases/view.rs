@@ -333,6 +333,7 @@ pub fn releases_view(w: &World, project: &str, snap: Option<ProjectSnap>) -> pb:
         problem,
         downloads: None,
         projects: vec![],
+        night: None,
     }
 }
 
@@ -421,6 +422,7 @@ pub fn setting_up_view(project: &str, items: &[(&str, String)]) -> pb::ReleasesV
         problem: String::new(),
         downloads: None,
         projects: vec![],
+        night: None,
     }
 }
 

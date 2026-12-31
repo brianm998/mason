@@ -30,6 +30,7 @@ struct MainPane: View {
             case .landingBatch(let id): LandingBatchPage(model: model, id: id)
             case .landingHistory(let p): LandingHistoryPage(model: model, project: p)
             case .landingDebts(let p): LandingDebtsPage(model: model, project: p)
+            case .landingQueue(let p): LandingQueuePage(model: model, project: p)
             case .usage: ProvidersPage(model: model)
             case .pipeline: EditorPage(model: model)
             case .health: HealthPage(model: model)
@@ -768,24 +769,21 @@ struct LandingPage: View {
                     Text(l.note).font(theme.body()).foregroundStyle(l.frozen ? theme.attention : theme.muted)
                         .padding(.horizontal, theme.spacingLarge)
                 }
-                if l.queue.isEmpty {
+                let lay = LandingCards.layout(l.cards)
+                if l.queue.isEmpty || lay.cards.isEmpty {
                     VStack(spacing: theme.spacing) {
                         MascotPicture(id: "nothing_landing", points: MasonTokens.sizeMascotEmpty)
                         Text("Nothing is landing.").font(theme.body()).foregroundStyle(theme.muted)
                     }
                     .frame(maxWidth: .infinity)
                 }
-                let lay = LandingCards.layout(l.cards)
-                if compact {
+                if lay.cards.isEmpty {
+                    EmptyView()
+                } else if compact {
                     VStack(alignment: .leading, spacing: theme.spacing) {
                         ForEach(lay.cards, id: \.project) { c in
                             LandingCardFrame(model: model, key: c.project, compact: true) { ProjectLandingCard(model: model, card: c) }
                                 .id("landing-card:\(c.project)")
-                        }
-                        if !lay.waiting.isEmpty || lay.cards.isEmpty {
-                            LandingCardFrame(model: model, key: LandingCards.waitingKey, compact: true) {
-                                WaitingCard(model: model, projects: lay.waiting)
-                            }
                         }
                     }
                     .padding(theme.spacing)
@@ -797,16 +795,17 @@ struct LandingPage: View {
                                     LandingCardFrame(model: model, key: c.project) { ProjectLandingCard(model: model, card: c) }
                                         .id("landing-card:\(c.project)")
                                 }
-                                if !lay.waiting.isEmpty || lay.cards.isEmpty {
-                                    LandingCardFrame(model: model, key: LandingCards.waitingKey) {
-                                        WaitingCard(model: model, projects: lay.waiting)
-                                    }
-                                }
                             }
                             .padding(theme.spacingLarge)
                         }
                         .scrollToLandingFocus(model: model, proxy: proxy, anchor: .leading)
                     }
+                }
+                if let idle = LandingCards.idleLine(lay.waiting) {
+                    Text(idle).font(theme.body()).foregroundStyle(theme.muted)
+                        .fixedSize(horizontal: false, vertical: true)
+                        .padding([.horizontal, .bottom], theme.spacingLarge)
+                        .accessibilityIdentifier("landing-idle")
                 }
             } else {
                 ViewLoadingView(model: model, page: .landing).padding(.horizontal, theme.spacingLarge)
@@ -986,23 +985,7 @@ struct ConflictBadges: View {
     }
 }
 
-/// Every idle project, by name, and nothing else.
-struct WaitingCard: View {
-    let model: MonitorModel
-    let projects: [String]
-    @Environment(\.theme) private var theme
-
-    var body: some View {
-        VStack(alignment: .leading, spacing: theme.spacing) {
-            Text("Waiting").font(theme.title())
-            if projects.isEmpty { Text("No project is idle.").font(theme.body()).foregroundStyle(theme.muted) }
-            ForEach(projects, id: \.self) { Text($0).font(theme.body()).foregroundStyle(theme.muted) }
-        }
-        .accessibilityIdentifier("landing-waiting")
-    }
-}
-
-/// One project: freeze, mode, current batches, planned groups, history, debts.
+/// One project: its problems (a line each), current batches, planned groups, history, debts.
 struct ProjectLandingCard: View {
     let model: MonitorModel
     let card: Mason_V1_ProjectLanding
@@ -1017,87 +1000,192 @@ struct ProjectLandingCard: View {
         }()
     }
 
+    /// The freeze a freeze problem says, when it has a fix task to offer.
+    private func fixOf(_ p: LandingCards.Problem) -> Mason_V1_FreezeLine? {
+        card.freezes.enumerated().first { "freeze:\($0.offset)" == p.id && $0.element.fixTask > 0 }?.element
+    }
+
     var body: some View {
         let key = LandingCardKey(card)
         let animation = cardMotion.step(key, batch: 0, epoch: model.landingEpoch) { motion.move(count: key.moved(from: $0)) }
         return VStack(alignment: .leading, spacing: theme.spacing) {
             HStack(alignment: .firstTextBaseline, spacing: theme.spacing) {
+                // The queue page holds the settings and every problem in full, waiting tasks or not.
                 Text(card.project).font(theme.title())
+                    .opensLandingPage("Open queue", label: card.project, menu: "Open queue") {
+                        model.go(.landingQueue(card.project))
+                    }
+                    .accessibilityIdentifier("landing-title:\(card.project)")
                 Spacer(minLength: 0)
                 ExpressButton(model: model, project: card.project)
             }
-            if let h = LandingCards.drainHold(card) {
-                Text(h).font(theme.body()).foregroundStyle(theme.attention)
-                    .fixedSize(horizontal: false, vertical: true)
-                    .accessibilityIdentifier("landing-drain:\(card.project)")
-            }
-            if let red = LandingCards.developRed(card) {
-                LinkedText(model: model, text: red, color: theme.attention)
-                    .accessibilityIdentifier("landing-base-red:\(card.project)")
-            }
-            ForEach(card.freezes, id: \.project) { f in
-                VStack(alignment: .leading, spacing: theme.spacingSmall) {
-                    LinkedText(model: model, text: "Frozen: \(f.reason)", color: theme.attention)
-                    ForEach(LandingCards.freezeLines(f), id: \.self) { line in
-                        LinkedText(model: model, text: line, color: theme.muted)
-                    }
-                    if f.fixTask > 0 {
-                        HStack {
-                            if LandingCards.canApproveFix(f) {
-                                Button("Approve") { model.approve(f.fixTask) }
-                                    .accessibilityIdentifier("landing-fix-approve:\(f.project)")
-                            }
-                            Button("Open") { model.go(.task(f.fixTask)) }
-                                .accessibilityIdentifier("landing-fix-open:\(f.project)")
+            ForEach(LandingCards.problems(card)) { p in
+                LandingProblemText(model: model, project: card.project, problem: p, oneLine: true)
+                if p.kind == .freeze, let f = fixOf(p) {
+                    HStack {
+                        if LandingCards.canApproveFix(f) {
+                            Button("Approve") { model.approve(f.fixTask) }
+                                .accessibilityIdentifier("landing-fix-approve:\(f.project)")
                         }
+                        Button("Open") { model.go(.task(f.fixTask)) }
+                            .accessibilityIdentifier("landing-fix-open:\(f.project)")
                     }
                 }
-            }
-            ForEach(LandingCards.holdLines(card), id: \.self) { h in
-                Text("Held: \(h)").font(theme.small()).foregroundStyle(theme.attention)
-            }
-            if !card.mode.isEmpty && card.mode != "default" {
-                Text(card.mode).font(theme.small()).foregroundStyle(theme.muted)
             }
             TestingPausedPill(model: model, project: card.project)
             ForEach(LandingCards.runningBatches(card.batches), id: \.id) { b in
                 LandingBatchCard(model: model, card: LandingCards.batchCard(b))
             }
             planned
-            Button("History") { model.go(.landingHistory(card.project)) }
-                .accessibilityIdentifier("landing-history:\(card.project)")
-            if !card.debts.isEmpty {
-                Divider()
-                Text("\(card.debts.count) unresolved debt\(card.debts.count == 1 ? "" : "s")")
-                    .font(theme.body()).foregroundStyle(theme.attention)
-                Button("Debts") { model.go(.landingDebts(card.project)) }
+            HStack(alignment: .firstTextBaseline, spacing: theme.spacingLarge) {
+                Button { model.go(.landingHistory(card.project)) } label: { Text("History").touchTarget() }
+                    .accessibilityIdentifier("landing-history:\(card.project)")
+                if let debts = LandingCards.debtsLink(card) {
+                    Button { model.go(.landingDebts(card.project)) } label: {
+                        Text(debts).foregroundStyle(theme.attention).touchTarget()
+                    }
                     .accessibilityIdentifier("landing-debts:\(card.project)")
+                }
             }
+            .buttonStyle(.borderless)
+            .font(theme.small())
         }
         .animation(animation, value: key)
     }
 
+    /// #4283: the next two planned batches, and how many more wait; the list is on the queue page.
     @ViewBuilder private var planned: some View {
-        ForEach(LandingCards.plannedGroups(card), id: \.ordinal) { g in
-            VStack(alignment: .leading, spacing: theme.spacingSmall) {
-                Text("\(g.heading) · \(g.size) · \(g.why)").font(theme.body(.semibold))
-                CloseWindowButton(model: model, project: card.project, tasks: g.tasks.count, shown: model.canCloseWindow(g))
-                BadgeRow(model: model, chips: groupChips(g),
-                         lines: g.keptApart + (g.waitsOn.isEmpty || g.waitsOn == g.starts ? [] : ["waits on: \(g.waitsOn)"]),
-                         rankText: g.rankText)
-                if !g.starts.isEmpty { Text("Starts: \(g.starts)").font(theme.small()).foregroundStyle(theme.muted) }
-                ForEach(g.tasks, id: \.self) { t in
-                    LandingTaskCard(model: model, item: item(t))
-                }
+        let waiting = LandingCards.waitingSummary(card)
+        ForEach(waiting.planned, id: \.ordinal) { g in
+            PlannedBatchCard(model: model, project: card.project, card: g)
+        }
+        if let more = waiting.more {
+            WaitingMoreLine(model: model, project: card.project, text: more)
+        }
+    }
+}
+
+/// One problem of a project (#4284): on its card one line cut with "…", the whole text on hover
+/// (a long press on touch); on its queue page all of it.
+struct LandingProblemText: View {
+    let model: MonitorModel
+    let project: String
+    let problem: LandingCards.Problem
+    var oneLine = false
+    @Environment(\.theme) private var theme
+
+    private var identifier: String {
+        switch problem.kind {
+        case .drain: return "landing-drain:\(project)"
+        case .developRed: return "landing-base-red:\(project)"
+        case .developFlaky: return "landing-base-flaky:\(project)"
+        case .developConfirming: return "landing-base-confirming:\(project)"
+        case .freeze: return "landing-freeze:\(project)"
+        case .hold: return "landing-hold:\(project)"
+        case .settings: return "landing-settings:\(project)"
+        }
+    }
+
+    var body: some View {
+        if problem.warning {
+            FlakyLine(model: model, project: project, line: oneLine ? problem.line : problem.full,
+                      tests: problem.tests, oneLine: oneLine)
+                .accessibilityIdentifier(identifier)
+        } else {
+            linked
+        }
+    }
+
+    @ViewBuilder private var linked: some View {
+        let text = LinkedText(model: model, text: oneLine ? problem.line : problem.full,
+                              color: problem.attention ? theme.attention : theme.muted)
+        Group {
+            if oneLine {
+                text.lineLimit(1).truncationMode(.tail).hint(problem.full)
+            } else {
+                text.fixedSize(horizontal: false, vertical: true)
             }
         }
-        let rest = LandingCards.unplanned(card)
-        if !rest.isEmpty {
-            Text("Queued").font(theme.body(.semibold))
-            ForEach(rest, id: \.task) { i in
-                LandingTaskCard(model: model, item: i)
+        .accessibilityIdentifier(identifier)
+    }
+}
+
+/// A planned batch on the Landing page (#4283): the shape of a running batch's card with a dashed
+/// border, and no number or bar since it has neither yet. It opens the project's queue page.
+struct PlannedBatchCard: View {
+    let model: MonitorModel
+    let project: String
+    let card: LandingCards.PlannedCard
+    @Environment(\.theme) private var theme
+
+    func open() { model.go(.landingQueue(project)) }
+
+    var body: some View {
+        VStack(alignment: .leading, spacing: theme.spacingSmall) {
+            HStack(alignment: .firstTextBaseline, spacing: theme.spacing) {
+                Text(card.heading).font(theme.body(.semibold))
+                Spacer(minLength: 0)
+                Text(card.tasks).font(theme.small()).foregroundStyle(theme.muted)
+            }
+            if !card.line.isEmpty {
+                Text(card.line).font(theme.body())
+                    .lineLimit(2).fixedSize(horizontal: false, vertical: true)
             }
         }
+        .padding(theme.spacing)
+        .frame(maxWidth: .infinity, alignment: .leading)
+        .background(RoundedRectangle(cornerRadius: theme.radius).fill(theme.surface))
+        .overlay(RoundedRectangle(cornerRadius: theme.radius)
+            .stroke(theme.muted.opacity(0.6), style: StrokeStyle(lineWidth: 1, dash: [4, 3])))
+        .opensLandingPage(card.hover, label: "\(card.heading), \(card.tasks), \(card.line)",
+                          menu: "Open queue", open: open)
+        .accessibilityIdentifier("landing-planned:\(project):\(card.ordinal)")
+    }
+}
+
+/// "+N more tasks waiting" under the planned cards, or "N tasks waiting" without them.
+struct WaitingMoreLine: View {
+    let model: MonitorModel
+    let project: String
+    let text: String
+    @Environment(\.theme) private var theme
+
+    func open() { model.go(.landingQueue(project)) }
+
+    var body: some View {
+        Text(text).font(theme.body()).foregroundStyle(theme.muted)
+            .frame(maxWidth: .infinity, minHeight: CGFloat(PlatformFeatures.minTouchTarget), alignment: .leading)
+            .opensLandingPage("", label: text, menu: "Open queue", open: open)
+            .accessibilityIdentifier("landing-more:\(project)")
+    }
+}
+
+extension View {
+    /// How a card of the Landing page opens its page: a double-click on the Mac (also Return, the
+    /// context menu and the accessibility action), a tap on iPhone and iPad. `hover` is the hover
+    /// text without "Double-click to open", which the Mac adds.
+    @ViewBuilder func opensLandingPage(_ hover: String, label: String, menu: String,
+                                       open: @escaping () -> Void) -> some View {
+        #if canImport(AppKit)
+        let hint = [hover, "Double-click to open"].filter { !$0.isEmpty }.joined(separator: "\n")
+        #else
+        let hint = hover
+        #endif
+        let box = contentShape(Rectangle())
+            .hint(hint)
+            .accessibilityElement(children: .ignore)
+            .accessibilityLabel(label)
+            .accessibilityAddTraits(.isButton)
+            .accessibilityAction { open() }
+        #if canImport(AppKit)
+        box
+            .onTapGesture(count: 2) { open() }
+            .focusable()
+            .onKeyPress(.return) { open(); return .handled }
+            .contextMenu { Button(menu) { open() } }
+        #else
+        box.onTapGesture { open() }
+        #endif
     }
 }
 
@@ -1113,18 +1201,10 @@ struct LandingBatchCard: View {
 
     func open() { model.go(.landingBatch(card.id)) }
 
-    private var hover: String {
-        #if canImport(AppKit)
-        card.hover(open: "Double-click to open")
-        #else
-        card.hover()
-        #endif
-    }
-
     var body: some View {
         let color = batchSeverityColor(card.severity, theme)
         let warned = card.severity == "warn" || card.severity == "stuck"
-        let box = VStack(alignment: .leading, spacing: theme.spacingSmall) {
+        return VStack(alignment: .leading, spacing: theme.spacingSmall) {
             HStack(alignment: .firstTextBaseline, spacing: theme.spacing) {
                 Text(card.title).font(theme.body(.semibold))
                 Spacer(minLength: 0)
@@ -1142,22 +1222,9 @@ struct LandingBatchCard: View {
         .frame(maxWidth: .infinity, alignment: .leading)
         .background(RoundedRectangle(cornerRadius: theme.radius).fill(theme.surface))
         .overlay(RoundedRectangle(cornerRadius: theme.radius).stroke(warned ? color : theme.muted.opacity(0.3)))
-        .contentShape(Rectangle())
-        .hint(hover)
-        .accessibilityElement(children: .ignore)
-        .accessibilityLabel("\(card.title), \(card.tasks), \(card.hover())")
-        .accessibilityAddTraits(.isButton)
-        .accessibilityAction { open() }
+        .opensLandingPage(card.hover(), label: "\(card.title), \(card.tasks), \(card.hover())",
+                          menu: "Open batch", open: open)
         .accessibilityIdentifier("landing-batch:\(card.id)")
-        #if canImport(AppKit)
-        box
-            .onTapGesture(count: 2) { open() }
-            .focusable()
-            .onKeyPress(.return) { open(); return .handled }
-            .contextMenu { Button("Open batch") { open() } }
-        #else
-        box.onTapGesture { open() }
-        #endif
     }
 }
 
@@ -1515,7 +1582,7 @@ struct PlacementControl: View {
                 Text(pending).font(theme.small()).foregroundStyle(theme.muted)
                     .accessibilityIdentifier("placement:\(id):pending")
             } else {
-                Menu("Change") {
+                Menu {
                     ForEach(placementModes, id: \.self) { m in
                         Button(m) { model.askPlacement(scope, mode: m) }
                     }
@@ -1523,6 +1590,9 @@ struct PlacementControl: View {
                         Divider()
                         Button(follow) { model.askPlacement(scope, mode: "default") }
                     }
+                } label: {
+                    // The Projects card's Change is a touch target of its own.
+                    if stacked { Text("Change").touchTarget() } else { Text("Change") }
                 }
                 .fixedSize()
                 .reportFrame("change")
@@ -2070,7 +2140,8 @@ struct StandingNotice: View {
 
 /// The detail page's "Priority" row: a menu while the daemon accepts a change and the viewer is the
 /// owner, plain text otherwise. It shows `TaskRow.priority` only: a choice sends the command and the
-/// row follows the daemon's next update; a refusal shows the daemon's message.
+/// row follows the daemon's next update. While the command is pending the menu is disabled and says
+/// so; a refusal shows the daemon's message.
 struct TaskPriorityRow: View {
     @Environment(\.theme) private var theme
     let model: MonitorModel
@@ -2104,11 +2175,16 @@ struct TaskPriorityRow: View {
                         .foregroundStyle(theme.priorityColor(level))
                 }
                 .fixedSize()
+                .disabled(model.pendingLabel(task: task, action: "set_priority") != nil)
                 .accessibilityIdentifier("detail:priority-menu")
             } else {
                 Text(TaskPriorityLevel.title(level)).font(theme.body(.semibold))
                     .foregroundStyle(theme.priorityColor(level))
                     .accessibilityIdentifier("detail:priority")
+            }
+            if let p = model.pendingLabel(task: task, action: "set_priority") {
+                Text(p).font(theme.small()).foregroundStyle(theme.muted)
+                    .accessibilityIdentifier("detail:priority-pending")
             }
             if let e = model.actionErrors[task], !e.isEmpty {
                 Text(e).font(theme.small()).foregroundStyle(theme.attention)

@@ -1,5 +1,6 @@
 #!/usr/bin/env bash
 # SPDX-License-Identifier: GPL-3.0-or-later
+# mason: alone
 # s1659 exit test: a `copilot` (GitHub Copilot CLI) account on the stand-in CLI passes `mason
 # provider test` (explore, MASON MCP, plan accepted) and the session had no GitHub MCP server: the
 # stand-in logs the servers it would have loaded and that is `mason` alone, even with the
@@ -9,6 +10,7 @@ set -euo pipefail
 . "$(dirname "${BASH_SOURCE[0]}")/../lib/e2e.sh"
 cd "$(git rev-parse --show-toplevel)"
 root=$(mktemp -d /tmp/mason-s1659.XXXXXX)
+e2e_env "$root"
 trap 'rm -rf "$root"' EXIT
 cargo test -q -p mason-adapters --lib copilot::
 cargo test -q -p mason-adapters --test copilot a_session_loads_the_mason_server_and_never_githubs
@@ -20,6 +22,7 @@ cat > "$root/c/providers.toml" <<'TOML'
 [provider.cp]
 adapter = "copilot"
 billing = "free"
+co_author = "GPT-5-mini <noreply@openai.com>"
 TOML
 fx="$PWD/crates/adapters/fixtures/copilot"
 plan='{"call":{"tool":"submit_plan","args":{"summary":"Add the thing","files":["src/lib.rs"],"approach":"Write it","acceptance_criteria":["it works"]}}}'

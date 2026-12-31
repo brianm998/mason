@@ -32,6 +32,7 @@ struct PhoneDetailScreen: View {
             case .landingBatch(let id): LandingBatchPage(model: model, id: id, compact: true)
             case .landingHistory(let p): LandingHistoryPage(model: model, project: p, compact: true)
             case .landingDebts(let p): LandingDebtsPage(model: model, project: p, compact: true)
+            case .landingQueue(let p): LandingQueuePage(model: model, project: p, compact: true)
             case .usage: ProvidersPage(model: model, compact: true)
             case .health: HealthPage(model: model, compact: true)
             case .graph: TaskGraphPage(model: model, compact: true)
@@ -40,10 +41,7 @@ struct PhoneDetailScreen: View {
                 // The phones keep their own navigation (`feature.hosts-page`).
                 Text("The Hosts page is in the desktop monitor.")
                     .font(theme.body()).foregroundStyle(theme.muted).padding(theme.spacingLarge)
-            case .projects:
-                // The phones get the Project view in a follow-up (`feature.project-view`).
-                Text("The Project view is in the desktop monitor.")
-                    .font(theme.body()).foregroundStyle(theme.muted).padding(theme.spacingLarge)
+            case .projects: ProjectsPage(model: model, compact: true)
             case .settings: if let ios { ios.settings(model) } else { SettingsPage(model: model, compact: true) }
             case .section(let name): SectionPage(model: model, name: name, compact: true)
             case .pipeline:

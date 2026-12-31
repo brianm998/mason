@@ -183,6 +183,9 @@ pub(crate) fn cards(ctx: &Ctx, incidents: bool) -> ProjectsView {
             offer_testing_pause: card_landing.is_some_and(|c| c.offer_testing_pause),
             offer_reason: card_landing.map_or_else(String::new, |c| c.offer_reason.clone()),
             testing_pause: card_landing.and_then(|c| c.testing_pause.clone()),
+            develop_flaky: card_landing.and_then(|c| c.develop_flaky.clone()),
+            develop_confirming: card_landing
+                .map_or_else(String::new, |c| c.develop_confirming.clone()),
             release: Some(release),
             ci: Some(ci),
             project: name,
@@ -377,9 +380,6 @@ pub(crate) fn red_base_problems(
     out
 }
 
-/// The kind of the owner session that sets up a project's CI.
-const CI_SETUP_KIND: &str = "ci-setup";
-
 /// What the card needs from a project's repository.
 #[derive(Clone, Copy, Default)]
 struct RepoFacts {
@@ -427,10 +427,11 @@ fn repo_facts(p: &crate::config::ProjectCfg) -> RepoFacts {
     facts
 }
 
-/// The CI card: what the base-branch watch read at its last poll, never a request of its own.
-/// A project with no `[ci]` has none; a `github-actions` one with the watch off says so; any
-/// other with no reading yet is `unknown`.
-fn ci_card(d: &Daemon, p: &crate::config::ProjectCfg) -> CiStatus {
+/// What the CI card reads of the watch's last poll, and whether the watch is off.
+pub(crate) fn ci_reading(
+    d: &Daemon,
+    p: &crate::config::ProjectCfg,
+) -> (crate::ci_card::Reading, bool) {
     let interval = p.services.ci.as_ref().map_or(20, |c| c.poll_s);
     let saved = crate::ci_watch::load(d, &p.id);
     let pid = d.project_id_by_name(&p.id);
@@ -449,14 +450,23 @@ fn ci_card(d: &Daemon, p: &crate::config::ProjectCfg) -> CiStatus {
             interval,
         )
     };
+    (r, watch_off)
+}
+
+/// The CI card: what the base-branch watch read at its last poll, never a request of its own.
+/// A project with no `[ci]` has none; a `github-actions` one with the watch off says so; any
+/// other with no reading yet is `unknown`.
+fn ci_card(d: &Daemon, p: &crate::config::ProjectCfg) -> CiStatus {
+    let pid = d.project_id_by_name(&p.id);
+    let (r, watch_off) = ci_reading(d, p);
     let repo = repo_facts(p);
     let setting_up = pid.is_some_and(|pid| {
         d.store
             .open_owner_sessions()
             .unwrap_or_default()
             .iter()
-            .any(|s| s.kind == CI_SETUP_KIND && s.project == Some(pid.0))
-    });
+            .any(|s| s.kind == crate::ci_setup::KIND && s.project == Some(pid.0))
+    }) && !crate::ci_connect::has_first_reading(d, p);
     let setup = if setting_up {
         CiSetup::SettingUp
     } else if watch_off {
@@ -512,7 +522,21 @@ fn ci_card(d: &Daemon, p: &crate::config::ProjectCfg) -> CiStatus {
     own_full_red(d, p, &mut out);
     follow_verdict(d, p, &push_state, &mut out);
     say_goes_on(d, p, &mut out);
+    if !watch_off {
+        say_untested(d, p, &mut out);
+    }
     out
+}
+
+/// A workflow that keeps failing without testing is named beside the push result, whose state
+/// it does not change (#4813).
+fn say_untested(d: &Daemon, p: &crate::config::ProjectCfg, card: &mut CiStatus) {
+    if let Some(said) = crate::ci_watch::untested_note(d, &p.id) {
+        if !card.line.is_empty() {
+            card.line.push_str(" \u{b7} ");
+        }
+        card.line.push_str(&said);
+    }
 }
 
 /// A red of MASON's own full test (a `suites` schedule: its newest finished run) shows on the

@@ -43,6 +43,36 @@ final class OwnerSessionTests: XCTestCase {
         XCTAssertNil(model.ownerSessionDialog)
     }
 
+    func testDoneAndContinueOnAHandedOffSessionSendTheirRequestsInOrder() {
+        var row = session(7, kind: "task", label: "#4 Fix it")
+        row.handoffApp = "Codex"
+        XCTAssertEqual(ActiveSessions.marker(row), "open in Codex")
+        let t = OwnerSessionTranscript(json: #"{"session":{"id":7,"state":"handed_off","handoff":{"app":"Claude","at_ms":1}}}"#)
+        XCTAssertEqual(t.handoffApp, "Claude")
+        XCTAssertFalse(ChatControls.canWrite(t))
+
+        let model = MonitorModel()
+        var sent: [Mason_V1_Command] = []
+        model.sender = { sent.append($0) }
+        func ok(_ id: String) {
+            var r = Mason_V1_CommandResult()
+            r.id = id; r.ok = true; r.json = "{}"
+            model.handle(result: r)
+        }
+        model.endHandoff(7)
+        XCTAssertEqual(sent.map { "\($0.raw.method) \($0.raw.path)" }, ["POST /sessions/7/done"])
+        ok(sent[0].id)
+        XCTAssertNil(model.ownerSessionDialog)
+
+        sent = []
+        model.continueInMason(7)
+        XCTAssertNil(model.ownerSessionDialog, "the chat waits for the hand-off to end")
+        ok(sent[0].id)
+        XCTAssertEqual(model.ownerSessionDialog, 7)
+        XCTAssertEqual(sent.prefix(2).map { "\($0.raw.method) \($0.raw.path)" },
+                       ["POST /sessions/7/done", "GET /sessions/7"])
+    }
+
     func testATranscriptIsReadFromTheDaemonsAnswer() {
         let t = OwnerSessionTranscript(json: #"{"session":{"id":7,"kind":"health","state":"open","working":false,"messages":[{"id":1,"role":"agent","text":"hello"}]}}"#)
         XCTAssertEqual(t.id, 7)
@@ -149,6 +179,53 @@ final class OwnerSessionTests: XCTestCase {
         XCTAssertNil(e.model.ownerSessionError)
         e.model.openOwnerSession(7)
         XCTAssertEqual(e.model.chatComposer.draft, "for seven")
+    }
+
+    private func pushed(_ c: Chat, after: UInt64 = 0, _ rows: [(UInt64, String, String)] = [], working: Bool) {
+        var m = Mason_V1_ServerMessage()
+        m.sessionUpdate = .with {
+            $0.session = 7
+            $0.after = after
+            $0.working = working
+            $0.messages = rows.map { r in .with { $0.id = r.0; $0.role = r.1; $0.kind = r.1; $0.text = r.2 } }
+        }
+        c.model.apply(m)
+    }
+
+    func testAFetchOvertakenByTheEndOfTheTurnDoesNotBringTheTurnBack() {
+        let c = chat()
+        say(c, "go")
+        let before = c.fetches
+        // Accepted: the session is fetched. masond reads it with the turn running, but the turn's
+        // end is pushed before that answer arrives.
+        result(c, c.lastSend, ok: true)
+        XCTAssertEqual(c.fetches, before + 1)
+        pushed(c, after: 1, [(2, "owner", "go")], working: true)
+        pushed(c, after: 2, [(3, "agent", "done")], working: true)
+        pushed(c, after: 3, working: false)
+        fetched(c, [(1, "agent", "hello"), (2, "owner", "go")], working: true)
+        XCTAssertEqual(c.model.ownerSession?.messages.map(\.text), ["hello", "go", "done"])
+        XCTAssertFalse(c.model.ownerSession?.working ?? true)
+        XCTAssertEqual(c.model.ownerSession?.state, "open")
+        // A fetch nothing overtook is taken as it is.
+        c.model.refreshOwnerSession()
+        fetched(c, [(1, "agent", "hello"), (2, "owner", "go")], working: true)
+        XCTAssertEqual(c.model.ownerSession?.messages.count, 2)
+        XCTAssertTrue(c.model.ownerSession?.working ?? false)
+    }
+
+    func testAnUpdateBeforeTheFirstFetchIsAnsweredIsAskedForAgain() {
+        let c = chat()
+        c.model.closeOwnerSession()
+        c.model.openOwnerSession(7)
+        let before = c.fetches
+        pushed(c, after: 1, [(2, "agent", "done")], working: false)
+        fetched(c, [(1, "agent", "hello")], working: true)
+        XCTAssertEqual(c.fetches, before + 1)
+        fetched(c, [(1, "agent", "hello"), (2, "agent", "done")])
+        XCTAssertEqual(c.model.ownerSession?.messages.count, 2)
+        XCTAssertFalse(c.model.ownerSession?.working ?? true)
+        XCTAssertEqual(c.fetches, before + 1, "and only once")
     }
 
     func testAReconnectClearsAStuckWorkingState() {

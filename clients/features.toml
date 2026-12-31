@@ -150,6 +150,15 @@ ios_iphone = "phone.agent-sessions"
 android = "difference"
 android_phone = "phone.agent-sessions"
 
+[feature.agent-sessions-app]
+description = "Settings has a first section, Agent sessions: Open agent sessions in Native app (default) or MASON. With Native app the task page's Chat, the health banner, the Active sessions panel, the review popup, Get help and Talk to it hand the session to the Claude or Codex app (Terminal, then MASON's chat, when it cannot be opened, saying why in one line); New Project and its plan, release setup, the Instructions dialog, decision cards and Make fixes stay in MASON. A handed-off session reads open in Claude (or Codex) with Open again, Done and Continue in MASON, in the panel and in place of the chat's composer"
+platform_reason = "The phone and iPad apps have no agent sessions"
+android_reason = "The phone has no agent sessions"
+swift = "done"
+compose = "done"
+ios = "n/a"
+android = "n/a"
+
 [feature.review-popup]
 description = "The wand button in the top bar opens a popup with two tabs: Review (default) shows the prompt from GET /sessions/review/draft in a large editable field with the chat's account, model and effort picker (effort hidden when the adapter takes none), preselected from the draft (Opus, medium), and Cancel and Start; nothing is sent until Start, which calls POST /sessions/review and opens the session in the chat dialog; a refusal is shown in the popup and keeps the edited text; an already open review chat is offered with Open it; the Active sessions panel lists it as Pipeline review. Quick idea is the one-line box that files an improvement task"
 platform_reason = "The phone and iPad apps have no agent sessions: they keep the quick-idea box only"
@@ -268,11 +277,12 @@ compose = "done"
 android = "done"
 
 [feature.home-landing-preview]
-description = "Home previews up to three Landing project cards in Landing order, with batch tasks, queued counts and holds. A project opens its card on Landing and a task opens its task page"
+description = "Home previews up to three Landing project cards in Landing order, each with its problems one line each, up to three running batches as the Landing page's compact batch cards, the count of further batches and the queued count, then a line naming the idle projects. A project opens its card on Landing and a batch card opens its batch page"
 swift = "done"
 ios = "done"
 compose = "done"
 android = "done"
+platform_reason = "The Android phone app's older preview (batch lines and task cards) has not moved to the compact batch cards"
 
 [feature.home-compilation]
 description = "Home's Compilation section: what holds a compile slot (and how long it has used no CPU), what waits for one and why, in line order (a landing marked), the CPU reading, what the daemon stopped lately, and a stepper for how many compiles may run at once"
@@ -494,67 +504,68 @@ ios = "done"
 android = "done"
 
 [feature.landing-batch-cards]
-description = "Each running batch on the Landing page is one small card, closest to landing on top (the daemon's order): its number, its task count, one line on what it is doing and a progress bar, with the warned or stuck colour and reason. A double-click (also Return, the 'Open batch' menu item and the accessibility action) on the Mac, or a tap on iPhone and iPad, opens the batch page; the batch's tasks, suites, CI, badges, steps and estimate are only there"
-swift = "done"
-compose = "todo"
-ios = "done"
-android = "todo"
-platform_reason = "The Swift and iOS monitors share the small cards; the Compose monitor keeps its fuller batch block and the Android phone app lists tasks as lines"
-android_reason = "Not in the Android phone app yet: it has no landing batch block or batch page for it"
-
-[feature.landing-develop-red]
-description = "Each project's landing card says what is known red on its base (\"develop red at <commit>: N tests (fix #A)\"), and each red test of a batch says what is known of it on the base"
+description = "Each running batch on the Landing page is one small card, closest to landing on top (the daemon's order): its number, its task count, one line on what it is doing and a progress bar, with the warned or stuck colour and reason. A double-click (also Return, the 'Open batch' menu item and the accessibility action) on the Mac and in Compose, or a tap on iPhone and iPad, opens the batch page; the batch's tasks, suites, CI, badges, steps and estimate are only there"
 swift = "done"
 compose = "done"
 ios = "done"
-android = "todo"
-platform_reason = "The Android phone app has no landing card or batch page yet; the Swift, iOS and Compose monitors show it"
-android_reason = "Not in the Android phone app yet: it has no landing batch screen for it"
+android = "done"
+
+[feature.landing-queue-page]
+description = "A project's card on the Landing page shows the next two planned batches as small dashed cards (heading, task count, when it starts, else lands, else why it ends) and how many more tasks wait; they open the 'Landing queue' page with every planned group (badges, times, Close window) and unplanned task as task cards"
+swift = "done"
+compose = "done"
+ios = "done"
+android = "done"
+
+[feature.landing-develop-red]
+description = "Each project's landing card says what is known red on its base (\"develop red at <commit>: N tests (fix #A)\"), lists fixed tests still being confirmed on their own line (\"N fixed tests being confirmed on develop (#A 17/20)\"), and each red test of a batch says what is known of it on the base"
+swift = "done"
+compose = "done"
+ios = "done"
+android = "done"
+
+[feature.flaky-tests]
+description = "A base branch's flaky tests are a warning line with a warning symbol, in the warning colour, apart from the red line: on the landing card and queue page, and on the project card under CI (with \"Main tests green\" when CI is green, then the confirming line muted), never colouring the card; opening it lists each test (name, suite, how often it flaked in 7 days, last seen, fix task and state, cause, quarantined by a person) in a popover, or a sheet on a phone"
+swift = "done"
+compose = "done"
+ios = "done"
+android = "done"
 
 [feature.landing-conflict-plan]
-description = "Waiting tasks on the landing views show conflict badges (predicted, semantic, resolved ahead) with the evidence on hover or in the detail, a 'difficult' chip with its reason, and each batch line and batch page show the plan note and how many tasks it held out (Swift and iOS: the Landing page's batch card does not, the batch page does)"
+description = "Waiting tasks on the landing views show conflict badges (predicted, semantic, resolved ahead) with the evidence on hover or in the detail, a 'difficult' chip with its reason, and each batch line and batch page show the plan note and how many tasks it held out (the waiting tasks' badges are on the Landing queue page; the Landing page's batch card shows no plan note, the batch page does)"
 swift = "done"
 compose = "done"
 ios = "todo"
-android = "todo"
+android = "done"
 platform_reason = "Swift and Compose draw it first; the iOS and Android phone apps follow"
-android_reason = "Not in the Android phone app yet: it has no landing batch screen for it"
 
 [feature.landing-batch-steps]
-description = "The batch page lists the steps the batch went through, earliest first: name, round (when there is more than one), local start time, duration (a live 'running for' on the open step) and outcome; fix-forward is a step of its own; the page header has the 'Nothing reported for' line; a running batch's card (a double-click on the Mac, a tap on iPhone and iPad, a click in Compose), or its line in Home's landing preview, opens the page"
+description = "The batch page lists the steps the batch went through, earliest first: name, round (when there is more than one), local start time, duration (a live 'running for' on the open step) and outcome; fix-forward is a step of its own; the page header has the 'Nothing reported for' line; a running batch's card (a double-click on the Mac and in Compose, a tap on iPhone and iPad), or its line in Home's landing preview, opens the page"
 swift = "done"
 compose = "done"
 ios = "done"
-android = "todo"
-platform_reason = "The Android phone app has no batch page yet; the Swift, iOS and Compose monitors draw the steps"
-android_reason = "Not in the Android phone app yet: it has no landing batch page for it"
+android = "done"
 
 [feature.landing-batch-explain]
 description = "The batch page explains itself: a Red tests section (verdict chips real/flaky and green/red at base, suspects, outcome, first failure line, the split runs that reproduced it) and per suite its scope, placement and a wait-versus-run bar"
 swift = "done"
 compose = "done"
 ios = "done"
-android = "todo"
-platform_reason = "The Android phone app has no batch page yet"
-android_reason = "Not in the Android phone app yet: it has no landing batch page for it"
+android = "done"
 
 [feature.landing-batch-page]
 description = "The batch page reads state and progress first (card line, progress bar, landing estimate, stuck or warned reason, Express), then the step strip, what is happening now, the batch's tasks as task cards, red tests and repairs, the steps, suite runs and split, why these tasks (rank, plan, tasks kept out, conflict resolver runs), and links and commits; two columns on a wide window"
 swift = "done"
 compose = "done"
 ios = "done"
-android = "todo"
-platform_reason = "The Swift, iOS and Compose monitors have the page; the Android phone app has no landing batch page"
-android_reason = "Not in the Android phone app yet: it has no landing batch page for it"
+android = "done"
 
 [feature.landing-eta]
-description = "A running batch shows (Swift and iOS: on its batch page) when it lands if green and what each red round adds ('lands ~07:25 if green, +~40 min per red round'; while red it counts from the next round), and each planned group of the queue shows 'lands ~HH:MM'"
+description = "A running batch shows (on its batch page) when it lands if green and what each red round adds ('lands ~07:25 if green, +~40 min per red round'; while red it counts from the next round), and each planned group of the queue shows 'lands ~HH:MM'"
 swift = "done"
 compose = "done"
 ios = "done"
-android = "todo"
-platform_reason = "The Android phone app has no landing batch screen yet; the Swift, iOS and Compose monitors show the estimates"
-android_reason = "The Android phone app has no landing batch screen for it yet"
+android = "done"
 
 [feature.phone-compact-pages]
 description = "Landing, Landed, Health, Settings and the task graph have compact phone pages (one column, disclosure sections) instead of the wide pages"
@@ -568,29 +579,27 @@ platform_reason = "Deliberate: the wide pages do not fit a phone; the iPad and d
 android_reason = "Deliberately not required: the Android phone app has its own navigation and the iOS series does not ask it to copy this"
 
 [feature.landing-batch-ci]
-description = "Each batch's CI is shown (Swift and iOS: on the batch page; Compose: under the batch on the landing page): per workflow the jobs queued, running, passed and failed (failed in the alert colour), 'queued for a runner' while none has started, and a link that opens the run's http(s) address"
+description = "Each batch's CI is shown (on the batch page): per workflow the jobs queued, running, passed and failed (failed in the alert colour), 'queued for a runner' while none has started, and a link that opens the run's http(s) address"
 swift = "done"
 compose = "done"
 ios = "done"
-android = "todo"
-android_reason = "Not in the first Android phone app (stage 469): the Android module has no screen for it yet"
+android = "done"
 
 [feature.landing-step-strip]
-description = "Each running batch shows the canonical landing steps with the current one's progress, time in step against its usual time, and a stuck step in the alert colour (Swift and iOS: on the batch page and Home's landing preview, not the Landing page's batch card; Compose: on the batch block too); the batch page lists every step and round"
+description = "Each running batch shows the canonical landing steps with the current one's progress, time in step against its usual time, and a stuck step in the alert colour (on the batch page and Home's landing preview, not the Landing page's batch card); the batch page lists every step and round"
 swift = "done"
 compose = "done"
 ios = "done"
 android = "todo"
-android_reason = "The phone's Landing screen lists tasks as lines, with no batch block to hold a strip"
+android_reason = "The Android batch page shows the strip; its Home landing preview lists each running batch as one line, without it"
 
 [feature.landing-lint-step-bar]
 description = "A landing batch's lint run shows which of its seven checks is running and, for clippy, how many crates are built (\"step 6 of 7 (clippy), 120 of 253 crates\"); where a suite's activity reads \"step K of N\" a thin bar is drawn for K/N, with the crate fraction inside the step"
 swift = "done"
 compose = "done"
 ios = "todo"
-android = "todo"
+android = "done"
 platform_reason = "Phone apps follow the desktop monitors"
-android_reason = "Not in the first Android phone app (stage 469): the Android module has no screen for it yet"
 
 [feature.github-links]
 description = "Every live GitHub run of a landing batch or a task has a clickable link: suites, CI (also while queued), PRs, and the runners page while a run waits for a runner unit; task cards carry a GitHub chip"
@@ -608,12 +617,11 @@ ios = "done"
 android = "done"
 
 [feature.landing-batch-badges]
-description = "Every landing batch (Swift and iOS: on the batch page) and planned group shows its rank and priority, a client-only badge, and which batch or task it is kept apart from or waits on, with the reason (predicted conflict, overlap, lane, cap)"
+description = "Every landing batch (on the batch page) and planned group shows its rank and priority, a client-only badge, and which batch or task it is kept apart from or waits on, with the reason (predicted conflict, overlap, lane, cap)"
 swift = "done"
 ios = "done"
 compose = "done"
-android = "todo"
-android_reason = "The phone's own Landing screen lists tasks as lines, as for landing-task-cards"
+android = "done"
 
 [feature.landing-land-now]
 description = "Moved into Express (landing-express): the per-item, per-batch and Land now for all buttons are gone from the desktop monitors, which land from the Express dialog; the phones keep the buttons described here until a follow-up. A Land now button on each landing item and each running batch (Home's landing queue, the Landing page and the Landing stage view, which also has Land now for all: one land_now_batch per running batch, one land_now per other queued task), on owner devices where the daemon offers land_now: a one-line confirm, then the pending states; the batch lands past its remaining tests, which run on the base after the merge as debts"
@@ -641,36 +649,36 @@ platform_reason = "The desktop monitors move to Express first; the iOS Land now 
 android_reason = "The Android monitor keeps its Land now buttons until a mobile follow-up"
 
 [feature.landing-close-window]
-description = "A Close window button on the Landing page's next planned group while it waits out the batch window, on owner devices where the daemon offers it (can_close_window): a one-line confirm, then the pending states; the group forms at once and lands the normal way, with its tests, no override and no debt (unlike Land now)"
+description = "A Close window button on the next planned group (on the Landing queue page) while it waits out the batch window, on owner devices where the daemon offers it (can_close_window): a one-line confirm, then the pending states; the group forms at once and lands the normal way, with its tests, no override and no debt (unlike Land now)"
 swift = "done"
 compose = "done"
 ios = "done"
 android = "done"
 
 [feature.landing-task-cards]
-description = "Landing shows tasks as cards (Swift and iOS: the planned and queued ones; a batch's tasks are on its page); a visible drag edge widens a project's card and its task cards grow"
+description = "Landing shows tasks as cards (the planned and queued ones on the Landing queue page; a batch's tasks are on its page); a visible drag edge widens a project's card and its task cards grow"
 swift = "done"
 ios = "done"
 compose = "done"
 android = "todo"
-android_reason = "The phone's own Landing screen still lists tasks as lines and has no resizable project cards; it moves to the shared card in a later task"
-platform_reason = "The Android phone's Landing screen still lists tasks as lines; the Mac, iPad and Compose desktop monitors have the Landing task cards and the visible drag edge"
+android_reason = "The Android phone lists tasks as its task rows and has no resizable project cards"
+platform_reason = "The Android phone lists tasks as its task rows; the Mac, iPad and Compose desktop monitors have the Landing task cards and the visible drag edge"
 
 [feature.project-view]
 description = "The Project view (mason://projects): one card per registered project, the self project first, with its task counts, releases, health and the project's Express, Pause / Resume and placement controls; the card is red or yellow by health whether or not the project is active, else green while active and plain when paused or idle, and the control band is grey when paused or idle; a failed or unconfirmed release build is named with its reason and time (also while the next build runs) until a later build is ready or the owner discards it; a top-bar button opens it"
 swift = "done"
 compose = "done"
-ios = "todo"
+ios = "done"
 android = "done"
 android_reason = "The Android phone has the page read-only: counts (tiles wrap), health, CI, releases and the placement text; no Express, Pause or placement change"
-platform_reason = "The iPhone and iPad get the page in a follow-up; the Mac and Compose desktop monitors have it with its controls, and the Android phone has it read-only (no Express, Pause or placement change)"
+platform_reason = "The iPhone and iPad have the page with its controls; the iPhone leaves out the release actions (no \"Set up releases\"). The Android phone has it read-only (no Express, Pause or placement change)"
 
 [feature.project-card-double-click]
 description = "A double-click (double-tap) anywhere on a Project view card sets the project selector to just that project and goes Home; the card's own controls still take a single click at once, and a single click on empty card space does nothing"
 swift = "done"
 compose = "done"
-ios = "todo"
-platform_reason = "The iPhone and iPad get the Project view in a follow-up"
+ios = "done"
+platform_reason = "The Android phone has the Project view read-only and no gesture yet"
 android = "todo"
 android_reason = "The Android phone has the Project view read-only; its cards are not given the gesture yet"
 
@@ -678,18 +686,25 @@ android_reason = "The Android phone has the Project view read-only; its cards ar
 description = "A CI card inside each project card on the Project view: whether the base branch's latest CI is green, running, red or rerunning (runner-less jobs), the commit and its age, and an Open on GitHub link to the run; the card turns red only when CI is red (the push runs or the newest finished full run), a Full CI line under it shows that full run with its commit, age and how many commits behind it is, and a project with no CI says so"
 swift = "done"
 compose = "done"
-ios = "todo"
+ios = "done"
 android = "done"
 android_reason = "The Android phone's read-only Project view shows the CI card line"
-platform_reason = "The iPhone and iPad get the Project view in a follow-up; the Mac, Compose desktop and Android phone have the CI card"
+
+[feature.project-ci-setup]
+description = "A project card with no CI connected opens an owner chat with an agent that sets it up: it reads the workflows on the base branch and their recent runs, asks which is the gate (or proposes one when there is none), files one code task for the repository and says which [ci] lines to add to the registration"
+swift = "done"
+compose = "done"
+ios = "done"
+android = "n/a"
+android_reason = "The Android phone's Project view is read-only: it says a project with no CI is not set up and has no button"
+platform_reason = "The Android phone's Project view is read-only and has no button"
 
 [feature.project-problem-fix]
 description = "Beside every red problem line of a project card a button that follows the problem's diagnosis: Fix (nobody is on it; starts a strongest-tier diagnosis), Diagnosing… with the elapsed time (opens the diagnosis session page: subject, model, state, live transcript, the card when ready, Talk to it), Make fixes (a sheet with the agent's plan, evidence and options; a code change offers File tasks, Fix now with standard agents and Fix now with the strongest agent, each with its model and the recommended route marked) and the fix task's number while a fix is under way"
 swift = "done"
 compose = "done"
-ios = "todo"
+ios = "done"
 android = "done"
-platform_reason = "The iPhone and iPad follow the Mac, Compose desktop and Android phone"
 
 [feature.tracker-state]
 description = "The landing page shows one tracker line per project: off (with the config path to add [tracker] to), polling with imported, ignored, unchanged and waiting-for-a-slot counts, or stopped with the reason"
@@ -1470,6 +1485,15 @@ compose = "done"
 ios = "done"
 android = "done"
 
+[feature.releases-tonight]
+description = "The Tonight card (task 4299) at the top of the Releases page, the same for every selected project: the nightly scheduler's order with tickets, state and reason per train, last night's outcomes, and First tonight, Skip tonight and Undo for the owner; no card while the scheduler is off"
+platform_reason = "The phone apps (ios, android) stay read-only: they draw the Releases page without its actions, and do not get the card yet"
+swift = "done"
+compose = "done"
+ios = "todo"
+android = "todo"
+android_reason = "The Android Releases screen is read-only and does not get the Tonight card yet"
+
 [feature.release-now-dialog]
 description = "The Release now dialog (#1701), opened from the Releases page: what will ship (the landed lists since the last build and the last public release), a Version field the daemon fills in and checks as you type with its own refusal in red, the read-only build number, the in-flight tasks that will miss the build and the count waiting on a person, an empty-build confirmation, a Dry run button that shows the report, and the one sentence saying a private build is made and making it public stays on GitHub; a viewer sees the controls disabled"
 platform_reason = "The phone apps (ios, android) stay read-only: they draw the Releases page without Release now"
@@ -1510,6 +1534,20 @@ ios = "done"
 android = "todo"
 android_reason = "Not in the first Android phone app (stage 469): the Android module has no screen for it yet"
 
+[feature.provider-live]
+description = "The LLM Providers card of a local model account shows, in place of subscription windows: a state line (running with its requests, idle, model not loaded, or model server not answering with why), a 10 minute GPU line graph at a fixed 0 to 100 % scale with the whole Mac's figure, shared-process note, CPU cores, memory against the server's cap, context use, speeds and cache share, and waiting requests; read every 5 s while the page is on screen"
+swift = "done"
+compose = "done"
+ios = "done"
+android = "done"
+
+[feature.provider-server-control]
+description = "The LLM Providers card of an account whose model server MASON can control has, next to Pause, Stop server (with sessions running it first asks: stop when they have finished, stop now or cancel), Start server, Starting… or Keep running by the server's state; its state line says \"server stopped\" in the ordinary text colour when the owner stopped it, and shows the daemon's note, in the error colour when a start or stop failed"
+swift = "done"
+compose = "done"
+ios = "done"
+android = "done"
+
 [feature.provider-settings]
 description = "A gear in the upper right of the LLM Providers page opens a Provider settings dialog (full screen on the phone), one tab per account in priority order: the name (SetProviderLabel), Pause or Resume and the sessions stepper, and Models MASON uses (\"shared by every <adapter> account\"): the nine tier-level cells grouped under deep, light and strong plus diagnose and repeat diagnose, MASON's name with a ? popover of the tier's uses and last-7-days counts, an arrow, and a ? popover of the model's description, context window and tokens beside a dropdown of the adapter's models (SetTierModel), the effort read-only, a project's own override read-only and linking to that project's settings, cells unused for 30 days dimmed"
 swift = "done"
@@ -1524,6 +1562,15 @@ ios = "done"
 compose = "done"
 android = "todo"
 android_reason = "Not in the first Android phone app (stage 469): the Android module has no providers screen yet"
+
+[feature.providers-pacing]
+description = "On the LLM Providers page an account held back for pacing shows Pacing and the daemon's reason (ProviderStatus.pacing_text) instead of plain accepting, and the page shows the daemon's sentence on the sessions moved off an account that is out (ProviderStatus.moved_text) above the cards; the top-bar card's hover text says the same"
+swift = "done"
+ios = "done"
+compose = "done"
+android = "todo"
+android_reason = "Not in the first Android phone app (stage 469): the Android module has no providers screen yet"
+platform_reason = "iOS shares the Swift MonitorCore and MonitorUI code"
 
 [feature.control-pending]
 description = "Every control whose effect masond reports (provider pause and resume, order, policy, routing, add, move; node switches; schedule run; settings) is disabled and says what is happening (Resuming…, Saving…, Working on it…) from the frame it is pressed until the answer and the view showing the change arrive, or the daemon refuses (the reason shows next to the control), the connection drops or 30 s pass"

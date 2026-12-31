@@ -68,9 +68,12 @@ struct State {
     archive_zip: Option<Vec<u8>>,
     /// The jobs the run skipped, and what earlier attempts of a job ran.
     skipped: Vec<String>,
-    ran: Vec<(String, Ran)>,
+    earlier: Vec<(String, Ran)>,
     /// What `upload_asset` was given: the name and the bytes.
     uploads: Vec<(String, Vec<u8>)>,
+    /// What `ran_jobs` answers, and how often it was asked.
+    ran: Vec<RanJob>,
+    ran_asked: u32,
 }
 
 impl State {
@@ -114,6 +117,15 @@ impl FakeRelease {
         FakeRelease {
             s: Mutex::new(State::default()),
         }
+    }
+
+    /// The jobs every build from here on is said to have run.
+    pub fn script_jobs(&self, jobs: Vec<RanJob>) {
+        self.s.lock().unwrap().ran = jobs;
+    }
+
+    pub fn ran_jobs_asked(&self) -> u32 {
+        self.s.lock().unwrap().ran_asked
     }
 
     /// What the next `outcome` reports, and the draft that goes with it.
@@ -311,7 +323,7 @@ impl FakeRelease {
 
     /// What an earlier attempt of `job` ran.
     pub fn set_ran(&self, job: &str, ran: Ran) {
-        self.s.lock().unwrap().ran.push((job.into(), ran));
+        self.s.lock().unwrap().earlier.push((job.into(), ran));
     }
 
     pub fn uploads(&self) -> Vec<(String, Vec<u8>)> {
@@ -377,6 +389,11 @@ impl Default for FakeRelease {
 impl ReleaseProvider for FakeRelease {
     fn name(&self) -> &'static str {
         "fake"
+    }
+    fn ran_jobs(&self, _run: &RunRef) -> Result<Option<Vec<RanJob>>, ApiError> {
+        let mut s = self.s.lock().unwrap();
+        s.ran_asked += 1;
+        Ok(Some(s.ran.clone()))
     }
     fn create_draft(&self, r: &ReleaseRef) -> Result<Draft, ApiError> {
         let mut s = self.s.lock().unwrap();
@@ -656,7 +673,7 @@ impl ReleaseProvider for FakeRelease {
     }
     fn ran_before(&self, _run: &RunRef, job: &str) -> Result<Option<Ran>, ApiError> {
         let s = self.s.lock().unwrap();
-        let found = s.ran.iter().find(|x| x.0 == job);
+        let found = s.earlier.iter().find(|x| x.0 == job);
         Ok(Some(found.map_or(Ran::Nothing, |x| x.1)))
     }
     fn artifact_archives(

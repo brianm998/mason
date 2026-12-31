@@ -298,6 +298,126 @@ struct LandingHistoryPage: View {
     }
 }
 
+/// Every task of a project that waits to land (#4283): the planned groups in landing order, then
+/// the tasks no group covers. It draws the landing view, so it follows it live.
+struct LandingQueuePage: View {
+    let model: MonitorModel
+    let project: String
+    /// The phone: one column of full-width cards.
+    var compact = false
+
+    var body: some View {
+        RestoringScroll(model: model, ready: model.landing != nil) {
+            LandingQueueContent(model: model, project: project, compact: compact)
+        }
+        .accessibilityIdentifier("landing-queue-page")
+    }
+}
+
+/// The queue page without its scroll view.
+struct LandingQueueContent: View {
+    @Environment(\.theme) private var theme
+    let model: MonitorModel
+    let project: String
+    var compact = false
+
+    var body: some View {
+        VStack(alignment: .leading, spacing: theme.spacingLarge) {
+            Button("Back") { model.goBack() }.accessibilityIdentifier("landing-queue-back")
+            Text("Landing queue: \(project)").font(theme.title())
+            if let l = model.landing {
+                queue(l.cards.first { $0.project == project } ?? Mason_V1_ProjectLanding())
+            } else {
+                ViewLoadingView(model: model, page: .landing)
+            }
+        }
+        .padding(theme.spacingLarge)
+        .frame(maxWidth: .infinity, alignment: .leading)
+    }
+
+    @ViewBuilder private func queue(_ card: Mason_V1_ProjectLanding) -> some View {
+        let groups = LandingCards.plannedGroups(card)
+        let rest = LandingCards.unplanned(card)
+        // #4284: what the project card says in one line each, in full, and its landing settings.
+        ForEach(LandingCards.problems(card)) { p in
+            LandingProblemText(model: model, project: project, problem: p)
+        }
+        if let settings = LandingCards.settingsText(card) {
+            Text(settings).font(theme.small()).foregroundStyle(theme.muted)
+                .fixedSize(horizontal: false, vertical: true)
+                .accessibilityIdentifier("landing-queue-settings:\(project)")
+        }
+        if !model.project.isEmpty && model.project != project {
+            // The daemon sends only the selected project's landing view, so nothing is known here.
+            Text("Select \(project) or all projects to see its queue.").font(theme.body()).foregroundStyle(theme.muted)
+        } else if groups.isEmpty && rest.isEmpty {
+            Text("Nothing is waiting to land.").font(theme.body()).foregroundStyle(theme.muted)
+        }
+        ForEach(groups, id: \.ordinal) { g in
+            VStack(alignment: .leading, spacing: theme.spacingSmall) {
+                Text("\(g.heading) · \(g.size) · \(g.why)").font(theme.body(.semibold))
+                    .fixedSize(horizontal: false, vertical: true)
+                CloseWindowButton(model: model, project: project, tasks: g.tasks.count, shown: model.canCloseWindow(g))
+                BadgeRow(model: model, chips: groupChips(g),
+                         lines: g.keptApart + (g.waitsOn.isEmpty || g.waitsOn == g.starts ? [] : ["waits on: \(g.waitsOn)"]),
+                         rankText: g.rankText)
+                if !g.starts.isEmpty { Text("Starts: \(g.starts)").font(theme.small()).foregroundStyle(theme.muted) }
+                cards(g.tasks.map { item($0, card) })
+            }
+        }
+        if !rest.isEmpty {
+            VStack(alignment: .leading, spacing: theme.spacingSmall) {
+                Text("Queued").font(theme.body(.semibold))
+                cards(rest)
+            }
+        }
+    }
+
+    /// The project's item for a task, or one made from the id alone (a task the items lack).
+    private func item(_ task: UInt64, _ card: Mason_V1_ProjectLanding) -> Mason_V1_TaskLanding {
+        card.items.first { $0.task == task } ?? .with { $0.task = task; $0.key = "#\(task)"; $0.project = project }
+    }
+
+    private func cards(_ items: [Mason_V1_TaskLanding]) -> some View {
+        LandingQueueGrid(model: model, items: items, compact: compact)
+    }
+}
+
+/// The task cards of one group, on the grid of the other task pages: cards of one width side by
+/// side, or one column of the screen's width on a phone.
+private struct LandingQueueGrid: View {
+    @Environment(\.theme) private var theme
+    let model: MonitorModel
+    let items: [Mason_V1_TaskLanding]
+    let compact: Bool
+    @State private var width: CGFloat = 0
+
+    var body: some View {
+        let size = compact ? TaskCardSize.m : TaskCardGrid.sectionDefault
+        let box = size.box(zoom: theme.scale).width
+        Group {
+            if compact {
+                VStack(alignment: .leading, spacing: TaskCardGrid.gap) {
+                    ForEach(items, id: \.task) { i in
+                        LandingTaskCard(model: model, item: i, size: size)
+                            .environment(\.landingInnerWidth, Double(width > 0 ? width : box))
+                    }
+                }
+                .frame(minWidth: 0, maxWidth: .infinity, alignment: .leading)
+                .onGeometryChange(for: CGFloat.self) { $0.size.width } action: { width = $0 }
+            } else {
+                LazyVGrid(columns: [GridItem(.adaptive(minimum: box, maximum: box), spacing: TaskCardGrid.gap, alignment: .topLeading)],
+                          alignment: .leading, spacing: TaskCardGrid.gap) {
+                    ForEach(items, id: \.task) { i in
+                        LandingTaskCard(model: model, item: i, size: size)
+                            .environment(\.landingInnerWidth, Double(box))
+                    }
+                }
+            }
+        }
+    }
+}
+
 /// A project's unresolved debts, each with Pay now and (owner only) Waive.
 struct LandingDebtsPage: View {
     @Environment(\.theme) private var theme

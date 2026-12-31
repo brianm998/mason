@@ -16,6 +16,8 @@ public struct ReviewPopup: Equatable, Sendable {
     /// The draft has arrived (or failed to).
     public var loaded = false
     public var starting = false
+    /// The session went to the provider's app: the popup only says so.
+    public var handedOff = false
     /// A refusal or a failed draft; the edited text stays.
     public var error: String?
 
@@ -35,7 +37,7 @@ public struct ReviewPopup: Equatable, Sendable {
     }
 
     public var canStart: Bool {
-        !starting && openSession == nil && !prompt.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty
+        !starting && !handedOff && openSession == nil && !prompt.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty
     }
 
     /// Effort is offered only where the account's adapter takes some.
@@ -51,8 +53,12 @@ public struct ReviewPopup: Equatable, Sendable {
     }
 
     /// The body of `POST /sessions/review`: the prompt as edited, and the choice.
-    public var body: String {
-        var o: [String: String] = ["prompt": prompt]
+    public var body: String { body(start: true) }
+
+    /// With `start` false the daemon stores the prompt and starts no turn.
+    public func body(start: Bool) -> String {
+        var o: [String: Any] = ["prompt": prompt]
+        if !start { o["start"] = false }
         if !account.isEmpty { o["account"] = account }
         if !model.isEmpty { o["model"] = model }
         if !effort.isEmpty { o["effort"] = effort }

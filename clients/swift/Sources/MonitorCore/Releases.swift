@@ -62,6 +62,29 @@ public enum Releases {
         }
     }
 
+    // The Tonight card (task 4299): the daemon decides every value; these only word and name them.
+    public static let tonightCardId = "releases-tonight"
+    public static let tonightAnswerId = "releases-tonight:answer"
+    /// The command id of First tonight, Skip tonight and Undo, whose answer the card shows.
+    public static let nightCommandId = "release-night"
+    /// `what`: `first`, `skip` or `clear`.
+    public static func nightButtonId(_ what: String, _ project: String) -> String { "releases-tonight:\(what):\(project)" }
+    public static func nightRowId(_ r: Mason_V1_ReleaseNightRow) -> String { "releases-tonight:row:\(r.project)/\(r.train)" }
+
+    /// "1. star · 3 tickets · waiting".
+    public static func nightRowText(_ r: Mason_V1_ReleaseNightRow) -> String {
+        let tickets = r.tickets == 1 ? "1 ticket" : "\(r.tickets) tickets"
+        let asked = r.request == "first" ? " · asked first" : ""
+        return "\(r.position). \(r.name) · \(tickets) · \(r.state)\(asked)"
+    }
+
+    /// What to show of the daemon's answer to a request: its notes, or why it refused.
+    public static func nightAnswer(ok: Bool, json: String, error: String) -> String {
+        guard ok else { return error }
+        let object = (try? JSONSerialization.jsonObject(with: Data(json.utf8))) as? [String: Any]
+        return (object?["notes"] as? [String] ?? []).joined(separator: "\n")
+    }
+
     public static let unconfiguredCardId = "releases-unconfigured"
     public static func setupButtonId(_ project: String) -> String { "releases-setup-button:\(project)" }
     public static let unconfiguredTitle = "Not set up"
@@ -242,6 +265,16 @@ extension MonitorModel {
         guard yes else { return }
         var c = Mason_V1_Command()
         c.release = .with { $0.action = "setup-start"; $0.project = p }
+        send(c)
+    }
+
+    /// First tonight (`first`), Skip tonight (`skip`) or Undo (`clear`) on a row of the Tonight card.
+    public func askTonight(_ what: String, project p: String) {
+        guard canAct else { return }
+        releaseNightAnswer = nil
+        var c = Mason_V1_Command()
+        c.id = Releases.nightCommandId
+        c.release = .with { $0.action = "night-\(what)"; $0.projects = [p] }
         send(c)
     }
 

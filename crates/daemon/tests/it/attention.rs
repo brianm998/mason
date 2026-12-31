@@ -523,7 +523,8 @@ fn a_moved_task_opens_with_its_own_accounts_provider_and_binary() {
     assert_eq!(v["provider"], "codex", "{v}");
     assert_eq!(v["bin"], "/x/codex", "{v}");
     assert_eq!(v["argv"], json!(["/x/codex"]), "{v}");
-    assert_eq!(v["missing"], json!([]), "{v}");
+    // The scratch project moves the Codex home (`write_project`), which a shell lacks.
+    assert_eq!(v["missing"], json!(["CODEX_HOME"]), "{v}");
 }
 
 #[test]

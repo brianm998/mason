@@ -39,8 +39,16 @@ cat "$work/out"
 grep -q "left running after" "$work/out"
 grep -q "sleep 600" "$work/out"
 grep -q "test result: ok\|leaves_a_sleep" "$work/out"
-if pgrep -f "sleep 600" -P 1 >/dev/null 2>&1 && ps -axo ppid=,command= | awk '$1==1 && /sleep 600/' | grep -q .; then
-    echo "a leftover sleep 600 is still running" >&2
-    exit 1
-fi
+# Only the sleep this run started: the machine may hold other people's `sleep 600`.
+pid="$(sed -n 's/.*left running after .*: pid \([0-9][0-9]*\) `sleep 600`.*/\1/p' "$work/out")"
+test -n "$pid"
+n=0
+while kill -0 "$pid" 2>/dev/null; do
+    n=$((n + 1))
+    if [ "$n" -gt 100 ]; then
+        echo "a leftover sleep 600 is still running (pid $pid)" >&2
+        exit 1
+    fi
+    sleep 0.1
+done
 echo "s2594 OK"

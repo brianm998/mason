@@ -1,5 +1,6 @@
 #!/usr/bin/env bash
 # SPDX-License-Identifier: GPL-3.0-or-later
+# mason: alone
 # Stage 2837 exit test: `mason new --design --prompt-file <multi-paragraph file>` against a test
 # daemon (scripted stand-in agent) opens a design-mode session whose first message holds every
 # paragraph of the file; `--design --skeleton` is refused; the new in-chat commands answer.
@@ -7,6 +8,7 @@ set -euo pipefail
 . "$(dirname "${BASH_SOURCE[0]}")/../lib/e2e.sh"
 cd "$(git rev-parse --show-toplevel)"
 root=$(mktemp -d /tmp/mason-s2837.XXXXXX); daemon=""
+e2e_env "$root"
 cleanup() {
   [ -n "$daemon" ] && kill -9 "$daemon" 2>/dev/null || true
   for hd in "$root"/d/h; do target/debug/step-host-ctl reap "$hd" >/dev/null 2>&1 || true; done

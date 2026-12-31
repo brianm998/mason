@@ -2973,6 +2973,18 @@ impl Store {
 
     /// Forget the suites recorded red for `task`: it landed or was canceled, so no test step
     /// will read them.
+    /// Forget the red of one suite of `task`.
+    pub fn clear_task_step_red(&self, task: u64, suite: &str) -> Result<(), StoreError> {
+        let suite = suite.to_string();
+        self.write(move |c| {
+            c.execute(
+                "DELETE FROM task_step_reds WHERE task = ?1 AND suite = ?2",
+                params![task as i64, suite],
+            )
+            .map(|_| ())
+        })
+    }
+
     pub fn clear_task_step_reds(&self, task: u64) -> Result<(), StoreError> {
         self.write(move |c| {
             c.execute(
@@ -5141,6 +5153,26 @@ impl Store {
                     && !failing.lines().any(|n| n == t)
                     && !out.contains(&base)
                 {
+                    out.push(base);
+                }
+            }
+            Ok(out)
+        })
+    }
+
+    /// The bases of the recorded baselines in which `test` failed, in any suite.
+    pub fn baseline_red_bases(&self, test: &str) -> Result<Vec<String>, StoreError> {
+        let t = test.to_string();
+        self.read(move |c| {
+            let mut st =
+                c.prepare("SELECT base, failing FROM baselines WHERE instr(failing, ?1) > 0")?;
+            let rows = st.query_map(params![t], |r| {
+                Ok((r.get::<_, String>(0)?, r.get::<_, String>(1)?))
+            })?;
+            let mut out: Vec<String> = vec![];
+            for row in rows {
+                let (base, failing) = row?;
+                if failing.lines().any(|n| n == t) {
                     out.push(base);
                 }
             }
@@ -10083,14 +10115,45 @@ impl Store {
         );
         let written = self.write(move |c| {
             c.execute(
-                "INSERT OR REPLACE INTO quarantine(suite, test, owner, expires_at, reason, at, source, note, last_seen_ms) \
-                 VALUES (?1,?2,?3,?4,?5,?6,'flaky',?7,?6)",
+                "INSERT OR REPLACE INTO quarantine(suite, test, owner, expires_at, reason, at, source, note, last_seen_ms, cause) \
+                 VALUES (?1,?2,?3,?4,?5,?6,'flaky',?7,?6, COALESCE((SELECT cause FROM quarantine \
+                 WHERE suite = ?1 AND test = ?2 AND expires_at > ?6), ''))",
                 params![s, t, o, expires_at_ms as i64, r, now_ms as i64, n],
             )
             .map(|_| ())
         });
         self.shared.ledger_epoch.fetch_add(1, Ordering::SeqCst);
         written
+    }
+
+    /// Why the quarantined `test` flaked, as its fix named it (decision 4575); empty when not
+    /// recorded, `None` without an entry. It goes when the quarantine is lifted.
+    pub fn quarantine_cause(&self, suite: &str, test: &str) -> Result<Option<String>, StoreError> {
+        let (s, t) = (suite.to_string(), test.to_string());
+        self.read(move |c| {
+            c.query_row(
+                "SELECT cause FROM quarantine WHERE suite = ?1 AND test = ?2",
+                params![s, t],
+                |r| r.get(0),
+            )
+            .optional()
+        })
+    }
+
+    pub fn set_quarantine_cause(
+        &self,
+        suite: &str,
+        test: &str,
+        cause: &str,
+    ) -> Result<(), StoreError> {
+        let (s, t, x) = (suite.to_string(), test.to_string(), cause.to_string());
+        self.write(move |c| {
+            c.execute(
+                "UPDATE quarantine SET cause = ?3 WHERE suite = ?1 AND test = ?2",
+                params![s, t, x],
+            )
+            .map(|_| ())
+        })
     }
 
     pub fn remove_quarantine(&self, suite: &str, test: &str) -> Result<usize, StoreError> {
@@ -10251,6 +10314,20 @@ impl Store {
         now_ms: u64,
     ) -> Result<(), StoreError> {
         self.set_freeze_from("known-red-ceiling", project, reason, fix_task, now_ms)
+    }
+
+    /// Make MASON's `mason:exhausted` entries its own ledger entries (source `exhausted`), not an
+    /// owner's quarantine, and take the fix task from a `task #N` reason. Entries are written in
+    /// the old shape by `knownred::add` and by daemons before this. Returns how many changed.
+    pub fn ledger_adopt_exhausted(&self) -> Result<usize, StoreError> {
+        self.write(move |c| {
+            c.execute(
+                "UPDATE quarantine SET source = 'exhausted', \
+                 fix_task = CASE WHEN reason GLOB 'task #[0-9]*' THEN CAST(substr(reason, 7) AS INTEGER) ELSE fix_task END \
+                 WHERE source = 'owner' AND owner = 'mason:exhausted'",
+                [],
+            )
+        })
     }
 
     /// Set who an entry MASON added is from (never an owner's quarantine).

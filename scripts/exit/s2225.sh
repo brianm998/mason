@@ -9,12 +9,14 @@
 # No model, no network.
 set -euo pipefail
 . "$(dirname "${BASH_SOURCE[0]}")/../lib/e2e.sh"
+. "$(dirname "${BASH_SOURCE[0]}")/../lib/rm-tree.sh"
 cd "$(git rev-parse --show-toplevel)"
 root=$(mktemp -d /tmp/mason-s2225.XXXXXX); daemon=""
+e2e_env "$root"
 cleanup() {
   if [ -n "$daemon" ]; then kill -9 "$daemon" 2>/dev/null || true; wait "$daemon" 2>/dev/null || true; fi
   [ -x target/debug/step-host-ctl ] && target/debug/step-host-ctl reap "$root/d/h" >/dev/null 2>&1 || true
-  rm -rf "$root"
+  rm_tree "$root"
 }
 trap cleanup EXIT
 cargo build -q --features mason-daemon/test-config --workspace --bins

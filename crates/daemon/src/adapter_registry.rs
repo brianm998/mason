@@ -11,6 +11,7 @@
 
 use crate::config::{ProjectCfg, Provider};
 use crate::providers::{Billing, Tier, Where};
+use mason_adapter_api::credit::Signing;
 use mason_adapter_api::editcheck::EditCheck;
 use mason_adapter_api::AgentAdapter;
 use mason_adapters::claude::Dialect;
@@ -42,9 +43,30 @@ pub struct Build<'a> {
     /// A local model account's base URL (task 1635): the Claude adapter points at it, gives
     /// a placeholder token and reads no default env file.
     pub local_endpoint: Option<String>,
+    /// How a writing session signs its commits (task 4741).
+    pub signing: Signing,
     /// A binary to run instead of the project's own key or the bare name: the one another
     /// project uses for the adapter, when this project has none that resolves.
     pub bin: Option<PathBuf>,
+}
+
+/// Who names the model in an adapter's commits (task 4741). A new adapter has to say: the
+/// field has no default.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum CreditSource {
+    /// The CLI adds the line by itself, with this email; `bare` is the name it uses when
+    /// it does not know the model.
+    Cli {
+        email: &'static str,
+        bare: &'static str,
+    },
+    /// The adapter tells the session the line, with the vendor's email.
+    Told {
+        email: &'static str,
+        bare: &'static str,
+    },
+    /// The adapter serves many vendors' models, so each account says (`co_author`).
+    Account,
 }
 
 /// One adapter's description.
@@ -83,6 +105,8 @@ pub struct AdapterDesc {
     pub install: &'static str,
     /// The command the owner runs to log the CLI in. MASON never performs a login.
     pub login: &'static str,
+    /// Who names the model in its commits.
+    pub credit: CreditSource,
 }
 
 fn claude_bin(p: &ProjectCfg) -> Option<PathBuf> {
@@ -110,6 +134,7 @@ fn build_agy(b: &Build) -> Box<dyn AgentAdapter> {
     }
     a.sandbox = b.sandbox.clone();
     a.egress = b.egress.clone();
+    a.signing = b.signing.clone();
     Box::new(a)
 }
 
@@ -130,6 +155,7 @@ fn build_copilot(b: &Build) -> Box<dyn AgentAdapter> {
     }
     a.sandbox = b.sandbox.clone();
     a.egress = b.egress.clone();
+    a.signing = b.signing.clone();
     Box::new(a)
 }
 
@@ -163,6 +189,7 @@ fn build_claude(b: &Build) -> Box<dyn AgentAdapter> {
     }
     a.user_memory = b.user_memory;
     a.edit_checks = b.edit_checks.clone();
+    a.signing = b.signing.clone();
     Box::new(a)
 }
 
@@ -174,11 +201,21 @@ fn build_codex(b: &Build) -> Box<dyn AgentAdapter> {
         .or_else(|| codex_bin(b.project))
         .unwrap_or_else(|| PathBuf::from("codex"));
     let mut a = CodexAdapter::new(bin, b.mcp_bin.clone(), b.state_dir.clone());
+    // The CLI runs with the project's `CODEX_HOME`, so the adapter reads the model list
+    // there too: the model it names is the one that runs.
+    let home = b.project.agent_env.iter().find(|(k, _)| k == "CODEX_HOME");
+    if let Some(home) = home.filter(|(_, v)| !v.is_empty()) {
+        let mut env: Vec<(String, String)> = std::env::vars().collect();
+        env.retain(|(k, _)| k != "CODEX_HOME");
+        env.push(home.clone());
+        a.parent_env = Some(env);
+    }
     if let Some(h) = b.host.clone() {
         a = a.with_host(h);
     }
     a.sandbox = b.sandbox.clone();
     a.egress = b.egress.clone();
+    a.signing = b.signing.clone();
     Box::new(a)
 }
 
@@ -195,6 +232,7 @@ fn build_opencode(b: &Build) -> Box<dyn AgentAdapter> {
     }
     a.sandbox = b.sandbox.clone();
     a.egress = b.egress.clone();
+    a.signing = b.signing.clone();
     Box::new(a)
 }
 
@@ -228,6 +266,10 @@ pub static ADAPTERS: &[AdapterDesc] = &[
         endpoint_env: "ANTHROPIC_BASE_URL",
         install: "npm install -g @anthropic-ai/claude-code",
         login: "claude  (then /login)",
+        credit: CreditSource::Cli {
+            email: "noreply@anthropic.com",
+            bare: "Claude Code",
+        },
     },
     AdapterDesc {
         name: "codex",
@@ -257,6 +299,10 @@ pub static ADAPTERS: &[AdapterDesc] = &[
         endpoint_env: "OPENAI_BASE_URL",
         install: "npm install -g @openai/codex",
         login: "codex login",
+        credit: CreditSource::Told {
+            email: mason_adapters::codex::VENDOR_EMAIL,
+            bare: "Codex",
+        },
     },
     // Google Antigravity CLI on a personal account's free plan. Not checked against the
     // real CLI (docs/stages/s1639.md). The host is the one Gemini CLI used for the same
@@ -288,6 +334,7 @@ pub static ADAPTERS: &[AdapterDesc] = &[
         endpoint_env: "GOOGLE_GEMINI_BASE_URL",
         install: "install the Antigravity CLI (`agy`) from Google",
         login: "agy  (sign in when asked)",
+        credit: CreditSource::Account,
     },
     AdapterDesc {
         name: "opencode",
@@ -317,6 +364,7 @@ pub static ADAPTERS: &[AdapterDesc] = &[
         endpoint_env: "OPENCODE_BASE_URL",
         install: "npm install -g opencode-ai",
         login: "opencode auth login",
+        credit: CreditSource::Account,
     },
     // GitHub Copilot CLI on the Copilot Free plan (monthly credit allowance). Not checked
     // against the real CLI (docs/stages/s1659.md). The host is the Copilot API's, never
@@ -348,6 +396,7 @@ pub static ADAPTERS: &[AdapterDesc] = &[
         endpoint_env: "COPILOT_PROVIDER_BASE_URL",
         install: "npm install -g @github/copilot",
         login: "copilot login",
+        credit: CreditSource::Account,
     },
 ];
 

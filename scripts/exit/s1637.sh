@@ -1,11 +1,13 @@
 #!/usr/bin/env bash
 # SPDX-License-Identifier: GPL-3.0-or-later
+# mason: alone
 # s1637 exit test: a codex account with the stand-in CLI replaying the (synthetic) usage-limit
 # fixture is held as a usage limit with the reset time. No real Codex run: none was possible.
 set -euo pipefail
 . "$(dirname "${BASH_SOURCE[0]}")/../lib/e2e.sh"
 cd "$(git rev-parse --show-toplevel)"
 root=$(mktemp -d /tmp/mason-s1637.XXXXXX)
+e2e_env "$root"
 trap 'rm -rf "$root"' EXIT
 cargo test -q -p mason-adapters --lib codex::
 cargo build -q --workspace --bins

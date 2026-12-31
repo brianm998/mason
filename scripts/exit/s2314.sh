@@ -1,5 +1,6 @@
 #!/usr/bin/env bash
 # SPDX-License-Identifier: GPL-3.0-or-later
+# mason: alone
 # s2314 exit test: the Compose chat follows new content at the bottom (ChatFollow) and walks Up/Down
 # through earlier messages (ChatComposer history). Runs the core tests of the two classes and fails
 # if either class is missing, ran no tests, or has a failure. Needs java and gradle; skipped without

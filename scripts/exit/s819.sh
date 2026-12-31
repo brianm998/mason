@@ -1,5 +1,6 @@
 #!/usr/bin/env bash
 # SPDX-License-Identifier: GPL-3.0-or-later
+# mason: alone
 # s819 exit test: the monitors set the placement mode for MASON, a project and a task (#834).
 # A real masond; the three owner set commands go through HTTP exactly as masond maps a monitor's
 # typed `SetPlacement` command (POST /remote, POST /remote with a project, POST /tasks/N/run_on).
@@ -11,6 +12,7 @@ set -euo pipefail
 trap 'rc=$?; [ "$rc" -eq 0 ] || echo "FAILED (exit $rc) at line $LINENO: $BASH_COMMAND" >&2' ERR
 cd "$(git rev-parse --show-toplevel)"
 root=$(mktemp -d /tmp/mason-s819.XXXXXX); daemon=""
+e2e_env "$root"
 cleanup() { [ -n "$daemon" ] && kill -9 "$daemon" 2>/dev/null || true; rm -rf "$root"; }
 trap cleanup EXIT
 cargo build -q --features mason-daemon/test-config --workspace --bins

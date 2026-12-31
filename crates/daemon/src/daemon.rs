@@ -81,6 +81,10 @@ pub struct Daemon {
     pub accounts: crate::providers::Accounts,
     /// The last `mason provider test` per account, started over the API (task 1647).
     pub provider_tests: Mutex<std::collections::HashMap<String, crate::provider_api::TestRun>>,
+    /// What the local model accounts' servers do now (task 4743); in memory only.
+    pub local_live: crate::locallive::Live,
+    /// The local model servers the owner stops and starts (task 4779).
+    pub model_servers: crate::localservice::Servers,
     /// Blocking work for the async layer (the store, git).
     pub pool: Pool,
     /// View computation and event reads for the screens, apart from `pool` so
@@ -268,6 +272,8 @@ pub struct Daemon {
     pub provider_waits: crate::moves::Waits,
     /// The open waits of the step runs, per suite (#4272).
     pub(crate) step_waits: crate::stepwait::Book,
+    /// What checks do outside the broker (#4812).
+    pub(crate) check_trace: Arc<crate::checktrace::Book>,
     /// When each project's `max_in_flight` first held a queued task (#1715).
     pub(crate) cap_held_since: Mutex<HashMap<ProjectId, u64>>,
     pub intro: crate::introspect::Runtime,
@@ -467,14 +473,23 @@ impl Daemon {
         // A daemon whose CPU reading is injected is a test's: like the sampler, the
         // disk probe would add one set of threads per daemon, to no use.
         let measures_machine = cfg.cpu.is_none() && crate::testcfg::path("cpu_file").is_none();
+        // Tracked so a test can see that these end with their daemon.
+        let shutdown = Arc::new(crate::bg::Shutdown::default());
         // Started even when the gate is off, so the owner can turn it on while masond runs.
         if measures_machine {
             broker.set_stall(
                 crate::stall::Prober::start(disk_paths.clone()),
                 rcfg.disk_stall_ms,
             );
-            broker.set_policy(crate::policyd::Sampler::start(), rcfg.syspolicyd_max_pct);
-            broker.set_thermal(crate::thermal::Sampler::start(), rcfg.thermal_min_pct);
+            let policy =
+                crate::policyd::Sampler::start(&cfg.data_dir, rcfg.syspolicyd_max_pct, |t| {
+                    shutdown.track(t)
+                });
+            broker.set_policy(policy, rcfg.syspolicyd_max_pct);
+            broker.set_thermal(
+                crate::thermal::Sampler::start(|t| shutdown.track(t)),
+                rcfg.thermal_min_pct,
+            );
         }
         broker.set_disk(disk, disk_paths, rcfg.disk_floor_gb, disk_every);
         let targets = crate::targets::Targets::new(
@@ -492,7 +507,6 @@ impl Daemon {
             .map(|(k, v)| (k, &*Box::leak(Box::new(v))))
             .collect();
         crate::ssh_keys::apply_registrations(&cfg.data_dir, registry.values().copied());
-        let shutdown = Arc::new(crate::bg::Shutdown::default());
         let d = Arc::new(Daemon {
             report_rollup: Default::default(),
             store,
@@ -583,6 +597,8 @@ impl Daemon {
             broker,
             accounts: crate::providers::Accounts::new(accounts),
             provider_tests: Default::default(),
+            local_live: Default::default(),
+            model_servers: Default::default(),
             bus: tokio::sync::broadcast::channel(1024).0,
             progress: Default::default(),
             progress_bus: tokio::sync::broadcast::channel(1024).0,
@@ -599,6 +615,7 @@ impl Daemon {
             probes: Default::default(),
             provider_waits: Default::default(),
             step_waits: Default::default(),
+            check_trace: Default::default(),
             cap_held_since: Default::default(),
             intro: Default::default(),
             notify: Default::default(),
@@ -703,6 +720,7 @@ impl Daemon {
                 crate::diskhistory::spawn(&d, history_disk);
             }
             crate::usage::spawn_probe(&d);
+            crate::locallive::ensure(&d);
             // Before the watcher: its first pass over the alert table must see these.
             crate::releases::alerts::spawn(&d);
             d.spawn_watcher();
@@ -2226,7 +2244,9 @@ impl Daemon {
 
     /// The accounts that hold: name -> why (any hold kind).
     /// Each with its reset and whether it is a spent amount (`credits` or `budget`).
-    fn proxy_holds(&self) -> std::collections::HashMap<String, (String, Option<u64>, bool)> {
+    pub(crate) fn proxy_holds(
+        &self,
+    ) -> std::collections::HashMap<String, (String, Option<u64>, bool)> {
         let now = now_ms();
         self.store
             .account_holds()
@@ -2334,7 +2354,7 @@ impl Daemon {
     /// Will this task's current step want an LLM session? Only an agent step
     /// does; a test or landing step that has not yet asked for its resources
     /// must not hold a session back from a task that is waiting for one.
-    fn step_needs_session(&self, t: &Task) -> bool {
+    pub(crate) fn step_needs_session(&self, t: &Task) -> bool {
         let def = self
             .pinned_def(&t.def)
             .filter(|_| !t.def.is_empty())

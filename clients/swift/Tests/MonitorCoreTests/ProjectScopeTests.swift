@@ -36,8 +36,18 @@ final class ProjectScopeTests: XCTestCase {
     func testChangingTheSelectionClearsCountsUntilTheNewViewArrives() {
         let m = MonitorModel()
         var h = header("", attention: 4)
-        if case .header(var x)? = h.body { x.counts = [StateCount()]; h.body = .header(x) }
+        if case .header(var x)? = h.body {
+            x.counts = [StateCount()]
+            x.candidates = [Mason_V1_IntakeCandidate()]
+            x.pendingIssues = [Mason_V1_PendingIssue()]
+            h.body = .header(x)
+        }
         m.apply(h)
+        XCTAssertEqual(m.intakeEntries().count, 2)
+        var g = Mason_V1_View()
+        g.body = .taskGraph(Mason_V1_TaskGraphView())
+        m.apply(g)
+        XCTAssertNotNil(m.taskGraph)
         let home = Mason_V1_HomeView()
         var hv = Mason_V1_View()
         hv.body = .home(home)
@@ -46,11 +56,38 @@ final class ProjectScopeTests: XCTestCase {
         XCTAssertEqual(m.header?.attention, 0)
         XCTAssertTrue(m.header?.counts.isEmpty ?? false)
         XCTAssertEqual(m.header?.projects, ["a", "b"])
+        XCTAssertEqual(m.intakeEntries().count, 0)
         XCTAssertNil(m.home)
+        XCTAssertNil(m.taskGraph)
+        m.apply(g) // stamped for the old filter
+        XCTAssertNil(m.taskGraph)
+        var new = Mason_V1_TaskGraphView()
+        new.project = "b"
+        var nv = Mason_V1_View()
+        nv.body = .taskGraph(new)
+        m.apply(nv)
+        XCTAssertEqual(m.taskGraph, new)
         m.apply(header("", attention: 4))
         XCTAssertEqual(m.header?.attention, 0)
         m.apply(header("b", attention: 1))
         XCTAssertEqual(m.header?.attention, 1)
+    }
+
+    func testAChangedProjectAsksForItsViewsOnce() {
+        let m = MonitorModel()
+        var side = Mason_V1_View()
+        side.body = .sidebar(Mason_V1_SidebarView())
+        m.apply(side)
+        XCTAssertNotNil(m.sidebar)
+        var asked: [(project: String, cleared: Bool)] = []
+        m.subscribe = { asked.append((m.project, m.sidebar == nil)) }
+        m.project = "b"
+        XCTAssertEqual(asked.map(\.project), ["b"])
+        XCTAssertEqual(asked.map(\.cleared), [true])
+        m.project = "b"
+        XCTAssertEqual(asked.count, 1)
+        XCTAssertTrue(m.openReleaseSetup(.setupConfigured, project: "a"))
+        XCTAssertEqual(asked.map(\.project), ["b", "a"])
     }
 
     func testAStaleLandingViewIsNeverKept() {

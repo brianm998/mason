@@ -8,12 +8,17 @@ import androidx.compose.material3.MaterialTheme
 import androidx.compose.material3.Surface
 import androidx.compose.material3.Text
 import androidx.compose.runtime.Composable
+import androidx.compose.runtime.getValue
+import androidx.compose.runtime.mutableStateOf
+import androidx.compose.runtime.remember
+import androidx.compose.runtime.setValue
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.platform.testTag
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.unit.dp
 import mason.monitor.*
+import mason.v1.CiSetup
 
 /** What the phone's read-only project card shows. It has no control entries by construction. */
 data class PhoneProjectCard(
@@ -22,6 +27,8 @@ data class PhoneProjectCard(
     val controls: List<String>,
     /** "Not set up" (muted) when the project has no releases; null otherwise. */
     val releasesNote: String?,
+    /** "Not set up" (muted) beside "No CI configured" when CI could be set up; null otherwise. */
+    val ciNote: String?,
     /** "Runs on" text for the bottom band; null hides the band. */
     val runsOn: String?,
     val bandLabel: String?,
@@ -37,6 +44,7 @@ fun phoneProjects(model: MonitorModel): List<PhoneProjectCard> = model.projectCa
         content = c,
         controls = emptyList(),
         releasesNote = if (c.setUpReleases) "Not set up" else null,
+        ciNote = if (c.ci.setup == CiSetup.CI_SETUP_NONE) "Not set up" else null,
         runsOn = model.placementText(PlacementScope.Project(c.project)),
         bandLabel = if (c.paused) "Paused" else null,
     )
@@ -58,6 +66,9 @@ fun ProjectsPage(model: MonitorModel, onOpen: (Page) -> Unit) {
         return
     }
     PhoneProblemSheet(model)
+    // The project whose flaky list is open.
+    var flakyOf by remember { mutableStateOf<String?>(null) }
+    cards.firstOrNull { it.content.project == flakyOf }?.content?.flaky?.let { PhoneFlakySheet(it, { flakyOf = null }, onOpen) }
     Column(Modifier.fillMaxWidth().padding(12.dp), verticalArrangement = Arrangement.spacedBy(12.dp)) {
         for (p in cards) {
             val c = p.content
@@ -92,10 +103,16 @@ fun ProjectsPage(model: MonitorModel, onOpen: (Page) -> Unit) {
                             }
                         }
                         val ci = c.ci
-                        Text(
-                            listOf("CI ${ci.word}", ci.sha, ci.age, ci.line).filter { it.isNotEmpty() }.joinToString(" · "),
-                            style = MaterialTheme.typography.bodySmall,
-                        )
+                        FlowRow(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+                            Text(
+                                listOf("CI ${ci.word}", ci.sha, ci.age, ci.line.takeIf { it != ci.word }.orEmpty()).filter { it.isNotEmpty() }.joinToString(" · "),
+                                style = MaterialTheme.typography.bodySmall,
+                            )
+                            p.ciNote?.let { Text(it, style = MaterialTheme.typography.bodySmall, color = MaterialTheme.colorScheme.onSurfaceVariant) }
+                        }
+                        c.mainGreen?.let { Text(it, style = MaterialTheme.typography.bodySmall) }
+                        c.flaky?.let { f -> PhoneFlakyLine(f.line, "project-card:flaky:${c.project}") { flakyOf = c.project } }
+                        c.confirming?.let { Text(it, style = MaterialTheme.typography.bodySmall, color = MaterialTheme.colorScheme.onSurfaceVariant) }
                         // A warning is yellow and says so; a red or warned full run is on the desktop monitor's card.
                         if (ci.tone == CiCardTone.WARN || ci.fullTone == CiCardTone.WARN) Text(
                             (if (ci.tone == CiCardTone.WARN) "CI" else "Full CI") + " warning: only tests of a warning-only group failed",

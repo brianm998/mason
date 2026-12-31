@@ -1,5 +1,6 @@
 #!/usr/bin/env bash
 # SPDX-License-Identifier: GPL-3.0-or-later
+# mason: alone
 # s662 exit test: the Compose monitor's task numbers are links, and the source scan passes.
 set -euo pipefail
 if [ -n "${MASON_SKIP_COMPOSE:-}" ]; then echo "s662 skipped: MASON_SKIP_COMPOSE is set (CI's Rust job)"; exit 0; fi

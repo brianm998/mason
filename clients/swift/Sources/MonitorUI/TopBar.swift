@@ -155,7 +155,6 @@ struct TopBar: View {
                 }
                 .labelsHidden()
                 .frame(width: 120 * min(CGFloat(theme.scale), 1.4))
-                .onChange(of: model.project) { _, _ in model.subscribe?() }
 
                 #if os(macOS)
                 ProjectAddButtons(model: model)
@@ -684,6 +683,11 @@ struct BannersView: View {
                 let working = row.uiID.hasPrefix("notice:") && model.noticeWorking
                 Button(working ? "Working…" : button) { press(row) }.disabled(working).accessibilityIdentifier(row.uiID)
             }
+            if row.kind == .health, let n = model.handoffNotice, n.origin == .banner {
+                Text(n.text).font(theme.body(.medium)).foregroundStyle(theme.muted).lineLimit(1)
+                    .accessibilityIdentifier("handoff-notice")
+                if n.briefFile != nil { Button("Copy brief") { model.copyBrief() } }
+            }
             if row.uiID.hasPrefix("notice:"), let result = model.noticeResult {
                 Text(result).font(theme.body(.medium)).foregroundStyle(theme.muted).lineLimit(1)
                     .accessibilityIdentifier("notice-result")
@@ -730,7 +734,7 @@ struct BannersView: View {
         let b = row.bannerIndex.flatMap { i in (model.header?.banners ?? []).indices.contains(i) ? model.header?.banners[i] : nil }
         switch row.kind {
         case .push: if let b { model.chooseSSHKey(project: MonitorModel.pushAuthProject(b)) }
-        case .health: if let b { model.openOwnerSession(b.session) }
+        case .health: if let b { model.openSession(b.session, from: .banner, kind: "health") }
         default:
             if row.kind == .spoken, let url = URL(string: row.spokenTarget) {
                 model.open(url: url)

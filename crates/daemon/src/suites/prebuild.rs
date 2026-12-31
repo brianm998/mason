@@ -79,6 +79,14 @@ pub(super) fn built_here(wt: &Path, build: &str) -> bool {
     })
 }
 
+/// Has any build passed in `wt` on the tree it now holds? Its programs may be about to run.
+pub(crate) fn built_tree(wt: &Path) -> bool {
+    marker(wt).is_some_and(|(file, tree)| {
+        let text = std::fs::read_to_string(file).unwrap_or_default();
+        text.lines().next() == Some(tree.as_str())
+    })
+}
+
 /// A build is about to run in `wt`: what was built of another tree is being written over.
 pub(crate) fn forget_other_builds(wt: &Path) {
     if let Some((file, tree)) = marker(wt) {

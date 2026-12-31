@@ -223,6 +223,11 @@ fn attempt(
     spec.run_key = Some(key.clone());
     let mut tracker =
         live.map(|(k, kind)| crate::fixvisible::Tracker::start(&d.cfg.data_dir, &k, &kind, &key));
+    // A session MASON cannot send back gets a missing co-author line added (task 4741).
+    let signed = (!agent.commit_credit_off)
+        .then(|| d.accounts.iter().find(|a| a.name == p.account))
+        .flatten()
+        .zip(mason_landing::git::rev_parse(wt, "HEAD").ok());
     let mut h = match adapter.start(spec) {
         Ok(h) => h,
         Err(e) => {
@@ -236,6 +241,8 @@ fn attempt(
     let mut text = Vec::new();
     let cancel = h.canceller();
     let mut refused = None;
+    // The model the session names, never the one asked for: the adapter may have dropped it.
+    let mut ran = None;
     let end = supervise(stop, cancel, STOP_POLL, || {
         drive(
             d,
@@ -245,6 +252,7 @@ fn attempt(
             &mut text,
             &mut tokens,
             &mut refused,
+            &mut ran,
             &sess,
             &key,
             started,
@@ -252,6 +260,12 @@ fn attempt(
     });
     if let Some(t) = tracker {
         t.finish();
+    }
+    if let Some((account, before)) = signed {
+        if let Some(line) = crate::commit_credit::line_of(account, ran.as_deref()) {
+            let wanted = crate::commit_credit::wanted(account, &[], ran.is_some());
+            crate::commit_credit::add_missing(wt, &before, &line, &wanted);
+        }
     }
     (end, text, refused)
 }
@@ -310,6 +324,7 @@ fn drive(
     text: &mut Vec<String>,
     tokens: &mut mason_adapters::runner::TokenTotals,
     refused: &mut Option<HoldReason>,
+    model: &mut Option<String>,
     sess: &crate::holds::SideSession,
     key: &str,
     started: std::time::Instant,
@@ -320,6 +335,7 @@ fn drive(
         }
         match ev {
             AgentEvent::Text(s) => text.push(s),
+            AgentEvent::Model(m) => *model = Some(m),
             AgentEvent::Tokens(t) => {
                 tokens.input = Some(tokens.input.unwrap_or(0) + t.input.unwrap_or(0));
                 tokens.output = Some(tokens.output.unwrap_or(0) + t.output.unwrap_or(0));

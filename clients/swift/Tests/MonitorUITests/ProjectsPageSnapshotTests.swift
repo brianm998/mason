@@ -87,6 +87,65 @@ final class ProjectsPageSnapshotTests: XCTestCase {
         XCTAssertNotEqual(images["red"], images["rerunning"])
         XCTAssertNotEqual(images["red"], images["green"])
         XCTAssertNotEqual(images["none"], images["unknown"])
+
+        // Task 4598: a project with no CI draws its button, and one being set up says so.
+        var bare = card("p", active: true, level: "ok")
+        bare.ci = .with { $0.state = "none"; $0.setup = .none }
+        var settingUp = bare
+        settingUp.ci.setup = .settingUp
+        let offered = render(dark: false, cards: [bare])
+        let underWay = render(dark: false, cards: [settingUp])
+        XCTAssertNotNil(offered)
+        XCTAssertNotNil(underWay)
+        XCTAssertNotEqual(offered, images["none"])
+        XCTAssertNotEqual(underWay, offered)
+        XCTAssertNotNil(render(dark: true, cards: [bare, settingUp]))
+        for c in [bare, settingUp] {
+            let view = ProjectCardView(model: ownerModel(), content: ProjectCardContent(c, canAct: true), card: c)
+                .frame(width: CGFloat(LandingCards.initialWidth))
+            XCTAssertNotNil(frames(of: view, width: CGFloat(LandingCards.initialWidth))["ci-setup:p"])
+        }
+    }
+
+    /// #4842: the card draws the flaky and confirming lines (also at the phone's width), and the
+    /// list draws a test with and without a fix task.
+    func testFlakyLinesAndTheListDraw() {
+        var c = card("mason", active: true, level: "ok")
+        c.ci = .with { $0.state = "green" }
+        let bare = render(dark: false, cards: [c])
+        c.developConfirming = "1 fixed test being confirmed on develop (#4 17/20)"
+        let confirming = render(dark: false, cards: [c])
+        c.developFlaky = .with { $0.line = "2 flaky tests being fixed on develop (#7), 1 with no fix task" }
+        let both = render(dark: false, cards: [c])
+        XCTAssertNotNil(both)
+        XCTAssertNotEqual(bare, confirming)
+        XCTAssertNotEqual(confirming, both)
+        XCTAssertNotNil(render(dark: true, cards: [c]))
+        for width in [CGFloat(LandingCards.initialWidth), 343] {
+            let view = ProjectCardView(model: ownerModel(), content: ProjectCardContent(c, canAct: true), card: c)
+            let f = frames(of: view, width: width)
+            guard let lines = f["base-tests:mason"], let box = f["card:mason"] else { return XCTFail("no frames: \(f.keys)") }
+            XCTAssertGreaterThanOrEqual(lines.minX, box.minX, "\(width)")
+            XCTAssertLessThanOrEqual(lines.maxX, box.maxX + 0.5, "\(width)")
+        }
+
+        func list(_ t: Mason_V1_FlakyTest) -> [UInt8]? {
+            let theme = Theme(dark: false, scale: 1)
+            let view = FlakyTestsList(model: ownerModel(), project: "mason", rows: [FlakyTestRow(t)])
+                .frame(width: 343).background(theme.background)
+            let r = ImageRenderer(content: view.environment(\.theme, theme))
+            r.scale = 1
+            guard let cg = r.cgImage else { return nil }
+            return NSBitmapImageRep(cgImage: cg).representation(using: .png, properties: [:]).map { [UInt8]($0) }
+        }
+        var t = Mason_V1_FlakyTest()
+        t.suite = "cargo-workspace"; t.test = "it::flaky::sometimes"; t.flakes = 3; t.cause = "race"
+        let unfixed = list(t)
+        t.fixTask = 7; t.fixState = "developing"
+        let fixed = list(t)
+        XCTAssertNotNil(unfixed)
+        XCTAssertNotNil(fixed)
+        XCTAssertNotEqual(unfixed, fixed)
     }
 
     // MARK: layout (frames read from the views' own preferences; nothing is put on screen)

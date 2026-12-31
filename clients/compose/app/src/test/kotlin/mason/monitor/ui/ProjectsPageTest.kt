@@ -118,6 +118,46 @@ class ProjectsPageTest {
         onNodeWithTag("project-card:ci-link:p-red").assertIsDisplayed()
         onNodeWithTag("project-card:ci-link:p-green").assertDoesNotExist()
         onNodeWithTag("project-card:ci-link:p-none").assertDoesNotExist()
+        onNodeWithTag("project-card:setup-ci:p-none").assertDoesNotExist()
+    }
+
+    @Test fun flakyAndConfirmingLinesShowAndTheFlakyOneOpensTheList() = runComposeUiTest {
+        val m = MonitorModel().also { it.connected = true; it.isOwner = true }
+        val c = card("mason", true, "ok").copy(
+            ci = mason.v1.CiStatus(state = "green"), develop_confirming = "1 fixed test being confirmed on develop",
+            develop_flaky = mason.v1.FlakyTests(line = "1 flaky test being fixed on develop (#7)", tests = listOf(
+                mason.v1.FlakyTest(suite = "cargo-workspace", test = "it::slow", flakes = 2, fix_task = 7, fix_state = "developing", cause = "race"),
+            )),
+        )
+        setContent { CompositionLocalProvider(LocalTheme provides Theme(false, 1.0)) { ProjectCardsGrid(m, listOf(c)) } }
+        onNodeWithTag("project-card:main-green:mason").assertIsDisplayed()
+        onNodeWithTag("project-card:confirming:mason").assertIsDisplayed()
+        onNodeWithTag("project-card:mason:ok").assertIsDisplayed()
+        onNodeWithTag("flaky:list").assertDoesNotExist()
+        onNodeWithTag("project-card:flaky:mason").performClick()
+        onNodeWithTag("flaky:list").assertIsDisplayed()
+        onAllNodesWithText("Race in the code", useUnmergedTree = true).assertCountEquals(1)
+        onNodeWithTag("flaky:fix:7").performClick()
+        assertEquals(Page.Task(7), m.page)
+    }
+
+    @Test fun noCiOffersSetUpAndSettingUpOffersTheChat() = runComposeUiTest {
+        val m = MonitorModel().also { it.connected = true; it.isOwner = true }
+        val sent = mutableListOf<Command>()
+        m.sender = { sent += it }
+        fun ci(setup: mason.v1.CiSetup) = mason.v1.CiStatus(state = "none", setup = setup)
+        val cards = listOf(
+            card("bare", true, "ok").copy(ci = ci(mason.v1.CiSetup.CI_SETUP_NONE)),
+            card("busy", true, "ok").copy(ci = ci(mason.v1.CiSetup.CI_SETUP_SETTING_UP)),
+        )
+        setContent { CompositionLocalProvider(LocalTheme provides Theme(false, 1.0)) { ProjectCardsGrid(m, cards) } }
+        onNodeWithTag("project-card:setup-ci-open:busy").assertIsDisplayed()
+        onNodeWithTag("project-card:setup-ci:busy").assertDoesNotExist()
+        onNodeWithTag("project-card:setup-ci-open:bare").assertDoesNotExist()
+        onAllNodesWithText("Setting up", useUnmergedTree = true).assertCountEquals(1)
+        onNodeWithTag("project-card:setup-ci:bare").performClick()
+        onNodeWithTag("ci-setup-yes").performClick()
+        assertEquals("bare", sent.single().ci_setup?.project)
     }
 
     private fun ownerModel(mode: String = "remote") = MonitorModel().also {

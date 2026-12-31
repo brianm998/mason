@@ -166,6 +166,364 @@ pub fn reason(tasks: usize, since_ms: u64) -> String {
     format!("auto: flaky in {tasks} tasks since {}", date_of(since_ms))
 }
 
+/// The open fix task of `(suite, test)`: the one `named` by its quarantine, else the oldest
+/// open task filed under its title.
+pub(crate) fn open_fix<'a>(
+    w: &'a mason_engine::World,
+    project: ProjectId,
+    suite: &str,
+    test: &str,
+    named: Option<u64>,
+) -> Option<&'a Task> {
+    let open = |t: &&Task| !t.state.is_terminal();
+    if let Some(t) = named.and_then(|n| w.tasks.get(&TaskId(n))).filter(open) {
+        return Some(t);
+    }
+    let title = title(suite, test);
+    w.tasks
+        .values()
+        .filter(open)
+        .filter(|t| t.project == project && t.title == title)
+        .min_by_key(|t| t.id.0)
+}
+
+/// The causes a fix task may name in a `Flake-Cause:` line.
+const CAUSES: [&str; 3] = ["race", "test", "outside"];
+const CAUSE_TRAILER: &str = "Flake-Cause:";
+
+/// What a fix task's body asks for.
+const CAUSE_ASK: &str = "\n\nEnd one commit message with `Flake-Cause: race|test|outside`: `race` \
+    (the fault is in the code), `test` (in the test itself, such as a time assumption) or \
+    `outside` (the machine, the network or a service).";
+
+/// The cause the commit messages `log` (newest first) name; `unknown` when none is named or
+/// the value is not one of [`CAUSES`].
+pub fn cause_in(log: &str) -> &'static str {
+    log.lines()
+        .find_map(|l| l.trim().strip_prefix(CAUSE_TRAILER))
+        .and_then(|v| CAUSES.into_iter().find(|c| *c == v.trim()))
+        .unwrap_or("unknown")
+}
+
+/// The submission of `task` was accepted: when quarantines name it as their fix, keep the cause
+/// its own commits (`base..HEAD` in `wt`) name with each. Never refuses anything.
+pub fn note_cause(d: &Daemon, task: u64, wt: &Path, base: &str) {
+    let mine: Vec<(String, String)> = d
+        .store
+        .quarantined(now_ms())
+        .unwrap_or_default()
+        .into_iter()
+        .filter(|q| task_in(&q.4) == Some(task))
+        .map(|q| (q.0, q.1))
+        .collect();
+    if mine.is_empty() {
+        return;
+    }
+    let range = format!("{base}..HEAD");
+    let log = git::run(wt, &["log", "--no-merges", "--format=%B", &range]).unwrap_or_default();
+    let cause = cause_in(&log);
+    for (suite, test) in mine {
+        if let Err(e) = d.store.set_quarantine_cause(&suite, &test, cause) {
+            tracing::warn!(%suite, %test, "flake cause not stored: {e}");
+        }
+    }
+}
+
+fn person_key(task: u64) -> String {
+    format!("priority_by_person:{task}")
+}
+
+/// A person set the priority of `task`: MASON never changes it again.
+pub(crate) fn note_person_priority(store: &Store, task: u64) {
+    if let Err(e) = store.edit_meta(&person_key(task), |_| Some("1".into())) {
+        tracing::warn!(task, "a person's priority not noted: {e}");
+    }
+}
+
+/// Raise `task` to `to`. Never lowers one, and never changes one a person set.
+fn raise(d: &Arc<Daemon>, task: TaskId, to: Priority) -> bool {
+    let Ok(w) = d.world() else { return false };
+    let Some(t) = w.tasks.get(&task) else {
+        return false;
+    };
+    // The order of `Priority` is the queue's: the more urgent is the smaller.
+    if t.priority <= to
+        || !t.state.priority_changeable()
+        || d.store.meta(&person_key(task.0)).ok().flatten().is_some()
+    {
+        return false;
+    }
+    let done = d
+        .emit(EventKind::TrackerEdited {
+            task,
+            title: t.title.clone(),
+            body: t.body.clone(),
+            priority: to,
+        })
+        .is_ok();
+    if done {
+        d.broker.set_task_priority(task, to as u8);
+        tracing::info!(task = task.0, "flaky fix task raised to {to:?}");
+    }
+    done
+}
+
+/// How long a fix task may wait in the queue at normal priority before it is raised.
+const QUEUED_TOO_LONG_MS: u64 = 2 * DAY_MS;
+
+/// What is left lying: an automatic quarantine that is not on probation gets a fix task (at
+/// high priority) when it has none, and its task still queued at normal priority after 48 hours
+/// is raised to high. Called from the sweep.
+pub fn raise_lying(d: &Arc<Daemon>, now: u64) {
+    let _g = GATE.lock().unwrap_or_else(|e| e.into_inner());
+    let Ok(w) = d.world() else { return };
+    let flakes = d
+        .store
+        .flaky_since_with_project(now.saturating_sub(QUARANTINE_DAYS * DAY_MS))
+        .unwrap_or_default();
+    let ledger = d.store.ledger().unwrap_or_default();
+    for q in d.store.quarantined(now).unwrap_or_default() {
+        let (suite, test, owner, expires, why) = q;
+        if owner != OWNER || probation_of(&why).is_some() {
+            continue;
+        }
+        let named = task_in(&why);
+        if let Some(t) = named.and_then(|n| w.tasks.get(&TaskId(n))) {
+            // A task that is over puts the quarantine on probation ([`lift_landed`]).
+            if t.state == State::Queued
+                && t.priority == Priority::Normal
+                && now.saturating_sub(t.state_entered_at.0) >= QUEUED_TOO_LONG_MS
+            {
+                raise(d, t.id, Priority::High);
+            }
+            continue;
+        }
+        // A quarantine names no project: the one its flakes were seen in, else the one whose
+        // definition holds the suite.
+        let seen = flakes
+            .iter()
+            .filter(|r| r.0 == suite && r.1 == test)
+            .find_map(|r| d.project_id_by_name(r.4.as_deref()?));
+        let project = seen.or_else(|| {
+            let row = ledger.iter().find(|r| r.suite == suite && r.test == test)?;
+            d.projects()
+                .iter()
+                .find(|(pid, p)| crate::known_red_view::belongs(d, &w, **pid, &p.id, row))
+                .map(|(pid, _)| *pid)
+        });
+        let Some(project) = project else { continue };
+        let base = strip_task(&why).to_string();
+        let none = BTreeSet::new();
+        let filed = file_once(d, project, &suite, &test, &base, &[], &none, Priority::High);
+        let Some(task) = filed else { continue };
+        let reason = format!("{base}; task #{}", task.0);
+        let _ = d.store.put_flaky_quarantine(
+            &suite,
+            &test,
+            OWNER,
+            expires,
+            &reason,
+            "it had no fix task",
+            now,
+        );
+    }
+}
+
+/// What the check at the base has seen of one quarantined test that is not on probation.
+#[derive(Default, serde::Serialize, serde::Deserialize)]
+struct BaseChecks {
+    /// The base commits it was run at.
+    checked: Vec<String>,
+    /// The base commit it failed at since it last passed; empty when none.
+    failed: String,
+}
+
+/// The base commits kept as checked.
+const CHECKED_KEPT: usize = 50;
+
+fn checks_key(suite: &str, test: &str) -> String {
+    format!("flake_base:{suite}\u{1f}{test}")
+}
+
+fn edit_checks(store: &Store, suite: &str, test: &str, edit: impl FnOnce(&mut BaseChecks)) {
+    let key = checks_key(suite, test);
+    let old = store.meta(&key).ok().flatten();
+    let mut c: BaseChecks = old
+        .and_then(|t| serde_json::from_str(&t).ok())
+        .unwrap_or_default();
+    edit(&mut c);
+    if let Ok(new) = serde_json::to_string(&c) {
+        if let Err(e) = store.edit_meta(&key, move |_| Some(new)) {
+            tracing::warn!(%suite, %test, "base check not noted: {e}");
+        }
+    }
+}
+
+/// Whether `(suite, test)` is to be run at `base`: it is held by an automatic quarantine that is
+/// not on probation, is not in the ledger as red at the base, and was not yet checked at this
+/// commit. A `true` claims the commit; [`unclaim_base`] gives it back when the run said nothing.
+pub fn claim_base_check(store: &Store, suite: &str, test: &str, base: &str, now: u64) -> bool {
+    let _g = GATE.lock().unwrap_or_else(|e| e.into_inner());
+    let automatic = store
+        .quarantined(now)
+        .unwrap_or_default()
+        .iter()
+        .any(|q| q.0 == suite && q.1 == test && q.2 == OWNER && probation_of(&q.4).is_none());
+    let rerun = format!("{}~ledger", crate::baselift::base_suite(suite));
+    let red = store.ledger().unwrap_or_default().iter().any(|r| {
+        r.source == "base"
+            && r.expires_at > now
+            && r.test == test
+            && (r.suite == suite || r.suite == rerun)
+    });
+    if !automatic || red {
+        return false;
+    }
+    let mut claimed = false;
+    edit_checks(store, suite, test, |c| {
+        if !c.checked.iter().any(|b| b == base) {
+            c.checked.push(base.to_string());
+            let over = c.checked.len().saturating_sub(CHECKED_KEPT);
+            c.checked.drain(..over);
+            claimed = true;
+        }
+    });
+    claimed
+}
+
+/// The run at `base` said nothing of the test: it may be checked there again.
+pub fn unclaim_base(store: &Store, suite: &str, test: &str, base: &str) {
+    let _g = GATE.lock().unwrap_or_else(|e| e.into_inner());
+    edit_checks(store, suite, test, |c| c.checked.retain(|b| b != base));
+}
+
+/// The claimed check of `test` at `base` answered: `error` is how it failed there, `None` when it
+/// passed. Failing at two base commits with no pass between them it is no longer just flaky: it
+/// is entered in the ledger as red at the base, beside its quarantine, and its fix task becomes
+/// urgent (one is filed if none is open).
+pub fn base_checked(
+    d: &Arc<Daemon>,
+    project: ProjectId,
+    suite: &str,
+    test: &str,
+    base: &str,
+    error: Option<&str>,
+) {
+    let _g = GATE.lock().unwrap_or_else(|e| e.into_inner());
+    let mut first = String::new();
+    edit_checks(&d.store, suite, test, |c| match error {
+        None => c.failed.clear(),
+        Some(_) if c.failed.is_empty() => c.failed = base.to_string(),
+        Some(_) if c.failed != base => first = std::mem::take(&mut c.failed),
+        Some(_) => {}
+    });
+    let Some(error) = error.filter(|_| !first.is_empty()) else {
+        return;
+    };
+    let now = now_ms();
+    let Some(name) = d.project(project).map(|p| p.id.clone()) else {
+        return;
+    };
+    let Some(row) = d
+        .store
+        .quarantined(now)
+        .unwrap_or_default()
+        .into_iter()
+        .find(|q| q.0 == suite && q.1 == test && q.2 == OWNER)
+    else {
+        return;
+    };
+    let ledger = format!("{}~ledger", crate::baselift::base_suite(suite));
+    let _ = d.store.ledger_lift(&ledger, &[test.to_string()]);
+    let _ = d.store.ledger_seen_red_with(
+        &ledger,
+        test,
+        "base",
+        &first,
+        now,
+        error,
+        &name,
+        now.saturating_add(crate::knownred::AUTO_ENTRY_DAYS * DAY_MS),
+    );
+    let said = format!(
+        "This test no longer just flakes: it failed the run and its rerun, and failed alone at \
+         the base commits {} and {} with no pass between them. It is now in the known-red ledger. \
+         Error at the base: {error}",
+        crate::basecheck::short(&first),
+        crate::basecheck::short(base)
+    );
+    let named = task_in(&row.4);
+    let open = d
+        .world()
+        .ok()
+        .and_then(|w| open_fix(&w, project, suite, test, named).map(|t| t.id));
+    let task = match open {
+        Some(t) => {
+            raise(d, t, Priority::Urgent);
+            crate::ownernotes::append_as(
+                &d.task_dir(t),
+                now,
+                crate::ownernotes::NOTE_STEP,
+                &said,
+                "reporter",
+                "mason",
+            );
+            Some(t)
+        }
+        None => {
+            let body = format!(
+                "`{test}` of suite `{suite}` is quarantined as flaky. {said}\n\nFix the test or \
+                 the code under it. Until this task lands the test stays quarantined; this task's \
+                 own runs are not excused for it.{CAUSE_ASK}\n\nFiled by the automatic \
+                 quarantine."
+            );
+            file(d, project, title(suite, test), body, Priority::Urgent)
+        }
+    };
+    let Some(task) = task else { return };
+    let _ = d.store.ledger_set_fix(&ledger, test, task.0);
+    if named != Some(task.0) {
+        let reason = format!("{}; task #{}", strip_task(&row.4), task.0);
+        let _ = d.store.put_flaky_quarantine(
+            suite,
+            test,
+            OWNER,
+            row.3,
+            &reason,
+            "red at the base",
+            now,
+        );
+    }
+    tracing::info!(%suite, %test, "flaky test red at two bases: entered as red at the base");
+}
+
+/// File a task of the automatic quarantine.
+fn file(
+    d: &Arc<Daemon>,
+    project: ProjectId,
+    title: String,
+    body: String,
+    priority: Priority,
+) -> Option<TaskId> {
+    let a = d
+        .emit(EventKind::TaskFiled {
+            project,
+            title,
+            body,
+            priority,
+            trust: TrustSource::Owner,
+            explored: false,
+            proposed: false,
+            blockers: vec![],
+            not_before: None,
+        })
+        .ok()?;
+    a.effects.iter().find_map(|e| match e {
+        Effect::TaskCreated { task } => Some(*task),
+        _ => None,
+    })
+}
+
 /// The title of the task filed for a flake.
 pub fn title(suite: &str, test: &str) -> String {
     format!("flaky: {suite} {test}")
@@ -333,7 +691,7 @@ pub fn regressed(d: &Arc<Daemon>, project: ProjectId, r: &Regression) {
              the merge changed (`git show -m --first-parent {merge}`) and fix the test or the code \
              under it. Until this task lands the test stays quarantined and in the known-red \
              ledger; this task's own runs are not excused for it.\n\nError at the base: \
-             {error}\n\nFiled by the automatic quarantine.",
+             {error}{CAUSE_ASK}\n\nFiled by the automatic quarantine.",
             test = r.test,
             suite = r.suite,
             base = r.base,
@@ -341,23 +699,13 @@ pub fn regressed(d: &Arc<Daemon>, project: ProjectId, r: &Regression) {
             merge = r.merge,
             error = r.error,
         );
-        let applied = d
-            .emit(EventKind::TaskFiled {
-                project,
-                title: regression_title(r.test, r.base, r.fix),
-                body,
-                priority: Priority::Urgent,
-                trust: TrustSource::Owner,
-                explored: false,
-                proposed: false,
-                blockers: vec![],
-                not_before: None,
-            })
-            .ok()?;
-        applied.effects.iter().find_map(|e| match e {
-            Effect::TaskCreated { task } => Some(*task),
-            _ => None,
-        })
+        file(
+            d,
+            project,
+            regression_title(r.test, r.base, r.fix),
+            body,
+            Priority::Urgent,
+        )
     });
     let Some(task) = task else { return };
     let _ = d.store.ledger_set_fix(&ledger, r.test, task.0);
@@ -399,6 +747,15 @@ pub fn consider(d: &Arc<Daemon>, project: ProjectId, scope: &str, tests: &[Strin
     consider_at(d, project, scope, tests, now_ms(), &fixes);
 }
 
+/// When task `n` was canceled, if it is.
+fn canceled_at(d: &Daemon, n: u64) -> Option<u64> {
+    let w = d.world().ok()?;
+    w.tasks
+        .get(&TaskId(n))
+        .filter(|t| t.state == State::Canceled)
+        .map(|t| t.state_entered_at.0)
+}
+
 /// `consider` at a given time, with the landed fix tasks of each test (`(task, landed_at_ms)`).
 pub fn consider_at(
     d: &Arc<Daemon>,
@@ -426,19 +783,30 @@ pub fn consider_at(
     let active = d.store.quarantined(now).unwrap_or_default();
     for (i, test) in tests.iter().enumerate() {
         let prior = fixes.get(i).map(Vec::as_slice).unwrap_or(&[]);
-        let fixed_at = prior.iter().map(|f| f.1).max().unwrap_or(0);
+        let active_one = active.iter().find(|q| q.0 == scope && &q.1 == test);
+        // On probation after a canceled fix: only flakes after the cancel count against it.
+        let canceled_at = active_one
+            .filter(|q| q.2 == OWNER && probation_of(&q.4).is_some())
+            .and_then(|q| canceled_at(d, task_in(&q.4)?));
+        let fixed_at = prior
+            .iter()
+            .map(|f| f.1)
+            .chain(canceled_at)
+            .max()
+            .unwrap_or(0);
         let (tasks, first) = flaked_after(&rows, scope, test, now, fixed_at);
         // A flake at the base counts as one task for each commit it was seen at (#4448).
         let at_base = base_flaked_after(&base_rows, scope, test, now, fixed_at);
         let commits: Vec<&str> = at_base.0.iter().map(String::as_str).collect();
         let count = tasks.len() + commits.len();
         let first = first.into_iter().chain(at_base.1).min();
-        if let Some(q) = active.iter().find(|q| q.0 == scope && &q.1 == test) {
+        if let Some(q) = active_one {
             // A flake during probation: the fix did not hold. Keep the quarantine, send the
             // test back as a task that names the earlier fix.
             if q.2 == OWNER && probation_of(&q.4).is_some() && count > 0 {
                 let base = without_probation(&q.4).to_string();
-                let task = file_once(d, project, scope, test, &base, prior, &tasks);
+                let priority = filing_priority(prior);
+                let task = file_once(d, project, scope, test, &base, prior, &tasks, priority);
                 let reason = match task {
                     Some(t) => format!("{}; task #{}", strip_task(&base), t.0),
                     None => base,
@@ -482,7 +850,8 @@ pub fn consider_at(
             tracing::warn!(%scope, %test, "automatic quarantine refused: {e}");
             continue;
         }
-        let task = file_once(d, project, scope, test, &q.reason, prior, &tasks);
+        let priority = filing_priority(prior);
+        let task = file_once(d, project, scope, test, &q.reason, prior, &tasks, priority);
         let full = match task {
             Some(t) => format!("{}; task #{}", q.reason, t.0),
             None => q.reason.clone(),
@@ -572,8 +941,18 @@ fn strip_task(reason: &str) -> &str {
     reason.rsplit_once("; task #").map_or(reason, |x| x.0)
 }
 
-/// The open task for this flake, or a new one at normal priority. When fix tasks of this test
-/// had landed, the body names them and says they did not hold.
+/// High when an earlier fix did not hold, else normal.
+fn filing_priority(prior: &[(u64, u64)]) -> Priority {
+    if prior.is_empty() {
+        Priority::Normal
+    } else {
+        Priority::High
+    }
+}
+
+/// The open task for this flake, or a new one at `priority`. When fix tasks of this test had
+/// landed, the body names them and says they did not hold.
+#[allow(clippy::too_many_arguments)]
 fn file_once(
     d: &Arc<Daemon>,
     project: ProjectId,
@@ -582,6 +961,7 @@ fn file_once(
     why: &str,
     prior: &[(u64, u64)],
     since_fix: &BTreeSet<u64>,
+    priority: Priority,
 ) -> Option<TaskId> {
     let title = title(suite, test);
     if let Ok(w) = d.world() {
@@ -625,26 +1005,16 @@ fn file_once(
              the automatic quarantine."
         )
     };
-    let a = d
-        .emit(EventKind::TaskFiled {
-            project,
-            title,
-            body,
-            priority: Priority::Normal,
-            trust: TrustSource::Owner,
-            explored: false,
-            proposed: false,
-            blockers: vec![],
-            not_before: None,
-        })
-        .ok()?;
-    a.effects.iter().find_map(|e| match e {
-        Effect::TaskCreated { task } => Some(*task),
-        _ => None,
-    })
+    file(d, project, title, format!("{body}{CAUSE_ASK}"), priority)
 }
 
-/// The automatic quarantines (`(suite, test, owner, expires, reason)`) whose task has landed and
+/// Whether a fix task in `state` will change nothing more: it landed, or was canceled (the passes
+/// on probation are then the only proof).
+pub fn fix_is_over(state: State) -> bool {
+    matches!(state, State::Landed | State::Canceled)
+}
+
+/// The automatic quarantines (`(suite, test, owner, expires, reason)`) whose task is over and
 /// that are not on probation yet.
 pub fn to_probation(
     quarantined: &[(String, String, String, u64, String)],
@@ -658,13 +1028,14 @@ pub fn to_probation(
         .collect()
 }
 
-/// Put the automatic quarantines whose task has landed on probation. Called from the sweep.
+/// Put the automatic quarantines whose task has landed or was canceled on probation. Called from
+/// the sweep.
 pub fn lift_landed(d: &Arc<Daemon>) {
     let Ok(w) = d.world() else { return };
     start_probation(d, now_ms(), |t| {
         w.tasks
             .get(&TaskId(t))
-            .is_some_and(|t| t.state == State::Landed)
+            .is_some_and(|t| fix_is_over(t.state))
     });
 }
 
@@ -682,10 +1053,10 @@ pub fn start_probation(d: &Arc<Daemon>, now: u64, landed: impl Fn(u64) -> bool) 
             OWNER,
             now + QUARANTINE_DAYS * DAY_MS,
             &with_probation(&row.4, 0),
-            "its fix landed: on probation until it has passed in later runs",
+            "its fix task is over: on probation until it has passed in later runs",
             now,
         );
-        tracing::info!(%suite, %test, "fix landed: quarantine on probation for {PROBATION_PASSES} passes");
+        tracing::info!(%suite, %test, "fix task over: quarantine on probation for {PROBATION_PASSES} passes");
     }
 }
 
@@ -696,6 +1067,14 @@ pub fn count_passes(d: &Arc<Daemon>, scope: &str, names: &[String], now: u64) {
     for q in d.store.quarantined(now).unwrap_or_default() {
         if q.0 != scope || q.2 != OWNER || !names.contains(&q.1) {
             continue;
+        }
+        if d.store
+            .meta(&checks_key(&q.0, &q.1))
+            .ok()
+            .flatten()
+            .is_some()
+        {
+            edit_checks(&d.store, &q.0, &q.1, |c| c.failed.clear());
         }
         let Some(n) = probation_of(&q.4) else {
             continue;
@@ -804,6 +1183,20 @@ mod tests {
             landed
         )
         .is_empty());
+        // A canceled task is over too; one still open is not.
+        let by_state = |n: u64| {
+            fix_is_over(match n {
+                5 => State::Canceled,
+                _ => State::Developing,
+            })
+        };
+        let auto = |n: u64| {
+            q(
+                "mason",
+                &format!("auto: flaky in 3 tasks since 2026-11-01; task #{n}"),
+            )
+        };
+        assert_eq!(to_probation(&[auto(5), auto(6)], by_state).len(), 1);
     }
 
     #[test]

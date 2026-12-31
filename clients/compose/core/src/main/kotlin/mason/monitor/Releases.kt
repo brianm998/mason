@@ -14,6 +14,31 @@ import mason.v1.TrainReleases
  * re-derives a pipeline rule. The Swift core has the same rules in `Releases.swift`.
  */
 object Releases {
+    // The Tonight card (task 4299): the daemon decides every value; these only word and name them.
+    const val TONIGHT_CARD_ID = "releases-tonight"
+    const val TONIGHT_ANSWER_ID = "releases-tonight:answer"
+    /** The command id of First tonight, Skip tonight and Undo, whose answer the card shows. */
+    const val NIGHT_COMMAND_ID = "release-night"
+
+    /** [what]: `first`, `skip` or `clear`. */
+    fun nightButtonId(what: String, project: String) = "releases-tonight:$what:$project"
+
+    fun nightRowId(r: mason.v1.ReleaseNightRow) = "releases-tonight:row:${r.project}/${r.train}"
+
+    /** "1. star · 3 tickets · waiting". */
+    fun nightRowText(r: mason.v1.ReleaseNightRow): String {
+        val tickets = if (r.tickets == 1L) "1 ticket" else "${r.tickets} tickets"
+        val asked = if (r.request == "first") " · asked first" else ""
+        return "${r.position}. ${r.name} · $tickets · ${r.state}$asked"
+    }
+
+    /** What to show of the daemon's answer to a request: its notes, or why it refused. */
+    fun nightAnswer(ok: Boolean, json: String, error: String): String {
+        if (!ok) return error
+        val notes = (Codec.json(json)?.get("notes") as? List<*>).orEmpty()
+        return notes.filterIsInstance<String>().joinToString("\n")
+    }
+
     enum class Dot { Idle, Running, Failed, Unconfirmed, Unconfigured }
 
     data class Gear(val enabled: Boolean, val label: String)
@@ -235,6 +260,13 @@ fun MonitorModel.confirmReleaseSetup(yes: Boolean) {
     releaseSetupAsk = null
     if (!yes) return
     send(mason.v1.Command(release = mason.v1.ReleaseCommand(action = "setup-start", project = p)))
+}
+
+/** First tonight (`first`), Skip tonight (`skip`) or Undo (`clear`) on a row of the Tonight card. */
+fun MonitorModel.askTonight(what: String, p: String) {
+    if (!canAct) return
+    releaseNightAnswer = null
+    send(mason.v1.Command(id = Releases.NIGHT_COMMAND_ID, release = mason.v1.ReleaseCommand(action = "night-$what", projects = listOf(p))))
 }
 
 /** The card's Open chat button: the project's setup session, when the header lists one. */

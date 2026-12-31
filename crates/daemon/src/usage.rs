@@ -735,6 +735,7 @@ pub fn view(d: &Daemon, now: u64, title: &dyn Fn(u64) -> String) -> UsageView {
     let runs = d.store.usage_runs_since(since).unwrap_or_default();
     let readings = d.store.readings_since(week_ago).unwrap_or_default();
     let holds = d.store.account_holds().unwrap_or_default();
+    let world = d.world().ok();
     let mut providers = vec![];
     let mut top_bar = vec![];
     for a in &d.accounts {
@@ -772,6 +773,9 @@ pub fn view(d: &Daemon, now: u64, title: &dyn Fn(u64) -> String) -> UsageView {
                             windows.push(l);
                         }
                     }
+                    // A local model has no subscription limits and never will report
+                    // them (task 4743).
+                    None if a.local_model().is_some() || a.is_node_model() => {}
                     None => {
                         let w = Window {
                             id: spec.id.clone(),
@@ -924,7 +928,9 @@ pub fn view(d: &Daemon, now: u64, title: &dyn Fn(u64) -> String) -> UsageView {
             _ if blocked.is_some() => "blocked",
             _ => "ok",
         };
-        let avail = crate::availability::availability(&crate::availability::Facts {
+        let check_due = hold
+            .is_some_and(|h| crate::holds::awaiting_check(h, now * 1000, d.probes.owner(&a.name)));
+        let mut avail = crate::availability::availability(&crate::availability::Facts {
             billing: a.billing,
             overage: a.overage,
             hold,
@@ -932,7 +938,43 @@ pub fn view(d: &Daemon, now: u64, title: &dyn Fn(u64) -> String) -> UsageView {
             server: crate::availability::Server::Unknown,
             sessions_used: d.broker.used(&llm),
             sessions_limit: d.broker.limit(&llm).unwrap_or(0),
+            check_due,
             now_ms: now * 1000,
+        });
+        // An account that cannot say what to credit takes no session until the owner adds
+        // the key (task 4741).
+        if let Some(why) = a.uncredited() {
+            avail.state = crate::availability::State::Paused;
+            avail.until_ms = None;
+            avail.reason = why;
+        }
+        let words = world.as_ref().and_then(|w| d.pacing_words(w, &a.name, now));
+        let (paced, pacing_text) = crate::availability::pacing(
+            avail.state,
+            words.as_deref(),
+            words.is_some() && d.pace_lifted(&a.name),
+        );
+        let tz_min = crate::localtime::offset_min_at(now.saturating_mul(1000));
+        let moved_text = hold.map_or(String::new(), |h| {
+            let to: Vec<(String, u32)> = crate::moves::moved_off(d, &a.name, h.since_ms)
+                .into_iter()
+                .map(|(name, n)| {
+                    let label = d
+                        .accounts
+                        .iter()
+                        .find(|x| x.name == name)
+                        .map_or(name.clone(), |x| x.shown_label().to_string());
+                    (label, n)
+                })
+                .collect();
+            crate::provider_level::moved_sentence(
+                a.shown_label(),
+                matches!(h.kind.as_str(), "manual" | "stopped"),
+                h.until_ms,
+                &to,
+                now,
+                tz_min,
+            )
         });
         // Task 2186: the card level and its hover text.
         let cycle_spent = credit.map(|c| c.0);
@@ -977,17 +1019,24 @@ pub fn view(d: &Daemon, now: u64, title: &dyn Fn(u64) -> String) -> UsageView {
                 }
             }),
             sessions_limit: d.broker.limit(&llm).unwrap_or(0),
+            paced,
+            pacing_text: pacing_text.clone(),
+            check_due,
+            moved_text: moved_text.clone(),
             hold_kind: hold.map_or(String::new(), |h| h.kind.clone()),
             hold_since_ms: hold.map(|h| h.since_ms),
             probe_ms: hold.map(|h| h.probe_ms),
             login: crate::adapter_registry::desc(a.adapter).login.into(),
-            tz_min: crate::localtime::offset_min_at(now.saturating_mul(1000)),
+            tz_min,
         };
         let (level, level_text) = crate::provider_level::level(&level_facts, now);
         providers.push(ProviderStatus {
             label: a.shown_label().into(),
             level: level.into(),
             level_text,
+            paced,
+            pacing_text,
+            moved_text,
             measured: measured
                 .as_ref()
                 .and_then(|m| crate::provider_stats::for_status(m, &a.name)),

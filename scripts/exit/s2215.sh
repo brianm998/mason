@@ -1,5 +1,6 @@
 #!/usr/bin/env bash
 # SPDX-License-Identifier: GPL-3.0-or-later
+# mason: alone
 # s2215 exit test: the task graph card's text column never overlaps its bar block, in both monitor clients.
 set -euo pipefail
 cd "$(dirname "$0")/../.."

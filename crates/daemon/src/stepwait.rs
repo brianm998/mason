@@ -292,6 +292,14 @@ impl Drop for Waiting {
     }
 }
 
+/// Close every open wait of the run: its check is over without ending them (#4812).
+pub fn clear(d: &Arc<Daemon>, task: TaskId, run: StepRunId) {
+    apply(d, task, run, |w| {
+        w.open.clear();
+        ((), w.settle())
+    });
+}
+
 /// The wait `suite` has open says something else now (a request moved to a node).
 pub fn relabel(d: &Arc<Daemon>, task: TaskId, suite: &str, on: String, class: &str) {
     let Some(run) = d.world().ok().and_then(|w| w.open_run(task)) else {

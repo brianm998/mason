@@ -1,6 +1,7 @@
 // SPDX-License-Identifier: GPL-3.0-or-later
 
 import MasonProtocol
+import Observation
 import XCTest
 
 @testable import MonitorCore
@@ -42,6 +43,26 @@ final class ProvidersTests: XCTestCase {
         XCTAssertEqual(ProviderCard(p, timeZone: utc).availabilityText, "waiting, end time unknown (no answer)")
         p.availabilityReason = ""; p.hasAvailableUntil_p = true; p.availableUntilMs = 1_800_000_000_000
         XCTAssertTrue(ProviderCard(p, timeZone: utc).availabilityText.hasPrefix("waiting until "))
+    }
+
+    // Task 4594: the pacing and moved-sessions words are the daemon's.
+    func testPacingAndMovedWords() {
+        var p = status("a")
+        p.paced = true
+        p.pacingText = "Pacing: usage window will not last"
+        p.movedText = "Claude is out until 21:10; 9 sessions moved to Codex"
+        let c = ProviderCard(p, timeZone: utc)
+        XCTAssertEqual(c.availabilityText, "Pacing: usage window will not last")
+        XCTAssertTrue(c.paced)
+        XCTAssertEqual(c.movedText, "Claude is out until 21:10; 9 sessions moved to Codex")
+        // Set aside: still accepting, with the daemon's sentence.
+        p.paced = false
+        p.pacingText = "Climbing fast; used because the other accounts are out"
+        XCTAssertEqual(ProviderCard(p, timeZone: utc).availabilityText, p.pacingText)
+        XCTAssertFalse(ProviderCard(p, timeZone: utc).paced)
+        // A held account says its hold, not the pacing.
+        p.availability = "paused"
+        XCTAssertEqual(ProviderCard(p, timeZone: utc).availabilityText, "paused")
     }
 
     func testCostingExtraAndAdapterModel() {
@@ -346,5 +367,209 @@ final class ProvidersTests: XCTestCase {
         XCTAssertEqual(ProviderCards.rankLabel(0, routing: "preferred"), "Preferred provider")
         XCTAssertEqual(ProviderCards.rankLabel(0, routing: "balanced"), "Preferred provider (order only breaks ties)")
         XCTAssertEqual(ProviderCards.rankLabel(1, routing: "balanced"), "2nd (order only breaks ties)")
+    }
+
+    // MARK: live figures of a local model (task 4744)
+
+    private func running(_ edit: (inout Mason_V1_ProviderLive) -> Void = { _ in }) -> Mason_V1_ProviderLive {
+        var p = Mason_V1_ProviderLive()
+        p.name = "qwen"; p.up = true; p.atMs = 1_000_000
+        p.hasModelLoaded_p = true; p.modelLoaded = true
+        p.hasRequestsRunning_p = true; p.requestsRunning = 1
+        edit(&p)
+        return p
+    }
+
+    func testLiveLinesOfARunningAccount() {
+        let l = ProviderLiveLines(running { p in
+            p.hasGpu_p = true; p.gpuPercent = 70.4
+            p.hasMachineGpu_p = true; p.machineGpuPercent = 72
+            p.hasCpu_p = true; p.cpuPercent = 3.1; p.cpuCoresUsed = 1.12; p.cores = 36
+            p.hasMemoryUsed_p = true; p.memoryUsedBytes = 59 << 30
+            p.hasMemoryMax_p = true; p.memoryMaxBytes = 100 << 30
+            p.hasContext_p = true; p.contextUsed = 53_000; p.contextLimit = 200_000
+            p.hasLastGenerationTps_p = true; p.lastGenerationTps = 58
+            p.hasGenerationTps_p = true; p.generationTps = 12
+            p.hasPromptTps_p = true; p.promptTps = 650
+            p.hasCacheShare_p = true; p.cacheShare = 0.86
+            p.hasRequestsWaiting_p = true; p.requestsWaiting = 2
+        })
+        XCTAssertEqual(l.state, "running, 1 request")
+        XCTAssertFalse(l.failed)
+        XCTAssertEqual(l.gpu, "GPU 70% · whole Mac 72%")
+        XCTAssertEqual(l.cpu, "CPU 1.1 of 36 cores (3%)")
+        XCTAssertEqual(l.memory, ProviderGauge(text: "memory 59 of 100 GB", fraction: 0.59))
+        XCTAssertEqual(l.context, ProviderGauge(text: "context 53k of 200k tokens", fraction: 0.265))
+        XCTAssertEqual(l.speed, "58 tok/s writing · 650 tok/s reading · 86% of the prompt from cache")
+        XCTAssertEqual(l.waiting, "2 requests waiting")
+    }
+
+    func testLiveStatesAndMissingFigures() {
+        let idle = ProviderLiveLines(running { $0.requestsRunning = 0; $0.hasRequestsWaiting_p = true })
+        XCTAssertEqual(idle.state, "running, idle")
+        // Nothing else was given: no other line at all, and no "0 requests waiting".
+        XCTAssertNil(idle.graph)
+        XCTAssertNil(idle.notMeasured)
+        XCTAssertNil(idle.gpu)
+        XCTAssertNil(idle.shared)
+        XCTAssertNil(idle.cpu)
+        XCTAssertNil(idle.memory)
+        XCTAssertNil(idle.context)
+        XCTAssertNil(idle.speed)
+        XCTAssertNil(idle.waiting)
+
+        XCTAssertEqual(ProviderLiveLines(running { $0.modelLoaded = false }).state, "running, model not loaded")
+        let stopped = ProviderLiveLines(running { $0.up = false; $0.downReason = "connection refused" })
+        XCTAssertEqual(stopped.state, "model server not answering: connection refused")
+        XCTAssertTrue(stopped.failed)
+
+        // Only some speed parts; a memory figure with no cap draws no bar; from 85 % it warns.
+        XCTAssertEqual(ProviderLiveLines(running { $0.hasCacheShare_p = true; $0.cacheShare = 0.5 }).speed,
+                       "50% of the prompt from cache")
+        XCTAssertEqual(ProviderLiveLines(running { $0.hasMemoryUsed_p = true; $0.memoryUsedBytes = 19 << 30 }).memory,
+                       ProviderGauge(text: "memory 19 GB", fraction: nil))
+        let full = ProviderLiveLines(running {
+            $0.hasMemoryUsed_p = true; $0.memoryUsedBytes = 85 << 30
+            $0.hasMemoryMax_p = true; $0.memoryMaxBytes = 100 << 30
+        })
+        XCTAssertEqual(full.memory?.caution, true)
+    }
+
+    func testSharedAndRemoteAccounts() {
+        let point = Mason_V1_ProviderLivePoint.with { $0.atMs = 1_000_000; $0.hasGpu_p = true; $0.gpuPercent = 40 }
+        let shared = ProviderLiveLines(running { $0.sharedWith = ["b"]; $0.points = [point] }, labels: ["b": "Small model"])
+        XCTAssertEqual(shared.shared, "shared with Small model, cannot be split")
+        XCTAssertNotNil(shared.graph)
+        let remote = ProviderLiveLines(running {
+            $0.notMeasuredReason = "on marmot, not measured from here"; $0.points = [point]
+        })
+        XCTAssertEqual(remote.notMeasured, "on marmot, not measured from here")
+        XCTAssertNil(remote.graph, "the reason stands in place of the graph")
+    }
+
+    func testGpuGraphPointsAndLabel() throws {
+        func point(_ at: UInt64, _ gpu: Double?) -> Mason_V1_ProviderLivePoint {
+            .with { $0.atMs = at; $0.hasGpu_p = gpu != nil; $0.gpuPercent = gpu ?? 0 }
+        }
+        let g = try XCTUnwrap(ProviderGpuGraph(
+            points: [point(100_000, 90), point(400_000, 5), point(550_000, nil), point(700_000, 80), point(1_000_000, 70)],
+            endMs: 1_000_000))
+        // The first point is older than 10 minutes; the one with no GPU figure is not drawn as 0.
+        XCTAssertEqual(g.samples, [.init(x: 0, y: 5), .init(x: 0.5, y: 80), .init(x: 1, y: 70)])
+        XCTAssertEqual(g.label, "GPU over the last 10 minutes: now 70%, lowest 5%, highest 80%")
+        XCTAssertNil(ProviderGpuGraph(points: [point(1_000_000, nil)], endMs: 1_000_000))
+    }
+
+    func testFixedScaleGraphPoints() {
+        XCTAssertEqual(GraphLayout.fixedScale([.init(x: 0, y: 5), .init(x: 0.5, y: 100), .init(x: 1, y: 130)],
+                                              top: 100, width: 200, height: 40),
+                       [.init(x: 0, y: 38), .init(x: 100, y: 0), .init(x: 200, y: 0)])
+    }
+
+    func testServerButtonByStateSessionsAndPermission() {
+        func row(_ state: String, sessions: UInt32 = 0, note: String = "") -> Mason_V1_ProviderLive {
+            running { $0.canControl = true; $0.serverState = state; $0.sessionsRunning = sessions; $0.serverNote = note }
+        }
+        func control(_ r: Mason_V1_ProviderLive) -> ProviderServerControl? { ProviderServerControl(r, canAct: true) }
+
+        let idle = control(row("running"))
+        XCTAssertEqual(idle?.title, "Stop server")
+        XCTAssertEqual(idle?.action, .stop)
+        XCTAssertNil(idle?.ask, "no session: it stops at once")
+        XCTAssertEqual(idle?.help, "Frees the model's memory. It starts again at the next login.")
+        XCTAssertEqual(control(row("running", sessions: 1))?.ask,
+                       .init(question: "1 task is using this model.", whenFinished: "Stop when it has finished"))
+        XCTAssertEqual(control(row("running", sessions: 2))?.ask,
+                       .init(question: "2 tasks are using this model.", whenFinished: "Stop when they have finished"))
+        for state in ["stopped", "failed"] {
+            XCTAssertEqual(control(row(state, sessions: 1))?.title, "Start server")
+            XCTAssertEqual(control(row(state))?.action, .start)
+            XCTAssertNil(control(row(state))?.help)
+        }
+        XCTAssertEqual(control(row("starting"))?.title, "Starting…")
+        XCTAssertNil(control(row("starting"))?.action)
+        XCTAssertEqual(control(row("stopping", sessions: 1))?.title, "Keep running")
+        XCTAssertEqual(control(row("stopping", sessions: 1))?.action, .keepRunning)
+
+        XCTAssertNil(ProviderServerControl(row("running"), canAct: false))
+        XCTAssertNil(ProviderServerControl(nil, canAct: true))
+        XCTAssertNil(control(running { $0.serverState = "running" }), "no can_control")
+
+        // Stopped by the owner is not a fault; a server that fell over or a failed start is.
+        let byOwner = ProviderLiveLines(running {
+            $0.up = false; $0.canControl = true; $0.serverState = "stopped"; $0.serverNote = "stopped by the owner"
+        })
+        XCTAssertEqual(byOwner.state, "server stopped")
+        XCTAssertEqual(byOwner.serverNote, "stopped by the owner")
+        XCTAssertFalse(byOwner.failed)
+        XCTAssertTrue(ProviderLiveLines(running {
+            $0.up = false; $0.canControl = true; $0.serverState = "stopped"; $0.serverNote = "the server is not answering"
+        }).failed)
+        let failed = ProviderLiveLines(row("failed", note: "did not stop: busy"))
+        XCTAssertTrue(failed.failed)
+        XCTAssertTrue(failed.serverFailed)
+        XCTAssertEqual(failed.serverNote, "did not stop: busy")
+        XCTAssertNil(ProviderLiveLines(running()).serverNote)
+    }
+
+    func testASubscriptionAccountIsUnchanged() {
+        var p = status("a")
+        XCTAssertFalse(ProviderCard(p, timeZone: utc).local)
+        XCTAssertEqual(ProviderCard(p, timeZone: utc).usage.age, "nothing reported yet")
+        p.location = "local"
+        XCTAssertTrue(ProviderCard(p, timeZone: utc).local)
+    }
+
+    @MainActor
+    func testALiveAnswerChangesOnlyTheListedAccounts() {
+        let m = MonitorModel()
+        var local = false, other = false
+        withObservationTracking { _ = m.providerLive.slot("qwen").row } onChange: { local = true }
+        withObservationTracking { _ = m.providerLive.slot("claude").row } onChange: { other = true }
+        var r = Mason_V1_CommandResult()
+        r.id = "prov-live"; r.ok = true
+        r.json = #"{"providers":[{"name":"qwen","up":true,"atMs":"5","unknownLater":1}]}"#
+        m.handleProviders(r)
+        XCTAssertEqual(m.providerLive.slot("qwen").row?.atMs, 5)
+        XCTAssertTrue(local)
+        XCTAssertFalse(other)
+        // A daemon without the call: no notice, the last figures stay.
+        r.ok = false; r.error = "not found"
+        m.handleProviders(r)
+        XCTAssertNil(m.providerNotice)
+        XCTAssertNotNil(m.providerLive.slot("qwen").row)
+    }
+
+    @MainActor
+    func testFollowingAsksOnlyWhileVisibleAndStopsWhenCancelled() async {
+        let m = MonitorModel()
+        var asked = 0
+        m.sender = { c in if c.raw.path == "/providers/live" { asked += 1 } }
+        m.scheduleResubscribe = { _ in }
+        m.providerLiveInterval = .milliseconds(1)
+        m.visible = false
+        let following = Task { await m.followProviderLive() }
+        // Once it follows, its first turn has run: it counts itself and looks in one step.
+        await waitUntil("the follower") { m.providerLiveFollowers == 1 }
+        XCTAssertEqual(asked, 0, "a hidden window asks for nothing")
+        m.visible = true
+        XCTAssertEqual(asked, 1, "becoming visible asks at once")
+        await waitUntil("asking again") { asked >= 3 }
+        following.cancel()
+        await following.value
+        let after = asked
+        m.visible = false
+        m.visible = true
+        XCTAssertEqual(asked, after)
+        XCTAssertEqual(m.providerLiveFollowers, 0)
+    }
+
+    @MainActor
+    private func waitUntil(_ what: String, _ f: () -> Bool) async {
+        for _ in 0..<3000 {
+            if f() { return }
+            try? await Task.sleep(for: .milliseconds(10))
+        }
+        XCTFail("timed out waiting for \(what)")
     }
 }

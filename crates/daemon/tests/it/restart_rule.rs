@@ -178,7 +178,7 @@ fn a_task_waiting_for_capacity_is_not_restarted_by_health_and_a_failed_one_is_re
 fn a_task_whose_own_mason_run_waits_for_a_slot_is_not_restarted_by_health() {
     // By the facts the held agent is silent, as in `health_restarts_a_round_that_shows_no_progress`.
     let (_s, d, t, _gate) = developing(Some(0));
-    crate::health_slot_wait::queued_run(&d, t);
+    let _run = crate::health_slot_wait::queued_run(&d, t);
     let before = runs(&d, t);
     for action in ["restart_round", "release_holder"] {
         let told = health_acts(&d, action, t);

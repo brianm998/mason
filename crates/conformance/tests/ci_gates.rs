@@ -303,6 +303,13 @@ fn a_dispatch_without_macos_needs_no_macos_runner() {
     }
 }
 
+/// A remote run of #4721 gets the base branch's mason.toml (the trust overlay), which still runs
+/// the iOS unit suite by a bare path.
+fn base_copy_with_the_bare_ios_path(text: &str) -> bool {
+    root().join(".mason/run.json").exists()
+        && text.contains("command = \"bash scripts/ios-unit.sh\"")
+}
+
 /// The macOS suites run on this Mac only, and nothing but a run that names them starts them.
 #[test]
 fn the_macos_suites_stay_on_this_mac_and_are_bound_to_no_step() {
@@ -325,8 +332,31 @@ fn the_macos_suites_stay_on_this_mac_and_are_bound_to_no_step() {
         assert!(suite.contains("MASON_NO_GUI=1"), "{name}");
         assert!(!step.contains(&format!("\"{name}\"")), "{name}");
     }
-    assert!(text.contains("bash scripts/ios-nightly.sh"));
+    assert!(text.contains(r#"bash "$PWD/scripts/ios-nightly.sh""#));
     assert!(!text.contains("[binding.nightly]"));
+}
+
+/// Mirrors scripts/exit/s2500.sh, so that the regression set holds it: no suite command runs a
+/// gate script by a bare `scripts/` path.
+#[test]
+fn no_suite_command_runs_a_script_by_a_bare_path() {
+    let text = std::fs::read_to_string(root().join(".mason/mason.toml")).unwrap();
+    if base_copy_with_the_bare_ios_path(&text) {
+        eprintln!("mason.toml is the base branch's copy (trust overlay): not checked");
+        return;
+    }
+    let keys = [
+        "command = ",
+        "dev_command = ",
+        "shard_command = ",
+        "dev_shard_command = ",
+    ];
+    let bare: Vec<&str> = text
+        .lines()
+        .filter(|l| keys.iter().any(|k| l.starts_with(k)))
+        .filter(|l| l.contains("bash scripts/") || l.contains("python3 -I scripts/"))
+        .collect();
+    assert!(bare.is_empty(), "{bare:#?}");
 }
 
 /// #1655: what keeps a workflow text from capping every macOS matrix job by
@@ -460,6 +490,28 @@ fn features_toml_selects_only_client_conformance() {
 }
 
 #[test]
+fn landing_compiles_the_android_module() {
+    // #4804: :android is in no Gradle build without -Pmason.android=true, so the compose suites
+    // do not compile it. The clients tier runs the suite, and its `build` puts it in the floor.
+    let landing = std::fs::read_to_string(root().join(".mason/landing.toml")).unwrap();
+    let tier = landing
+        .split("[[tier]]")
+        .find(|t| t.lines().any(|l| l.trim() == r#"name   = "clients""#))
+        .expect("a clients tier");
+    let suites = tier.lines().find(|l| l.starts_with("suites =")).unwrap();
+    assert!(suites.contains("\"android-unit\""), "{suites}");
+    let text = std::fs::read_to_string(root().join(".mason/mason.toml")).unwrap();
+    let android = text.split("[suite.android-unit]").nth(1).unwrap();
+    let android = android.split("\n[").next().unwrap();
+    let build = android.lines().find(|l| l.starts_with("build =")).unwrap();
+    assert!(
+        build.contains("-Pmason.android=true")
+            && build.contains(":android:compileDebugUnitTestKotlin"),
+        "{build}"
+    );
+}
+
+#[test]
 fn the_client_unit_suites_are_selected_by_their_paths() {
     let text = std::fs::read_to_string(root().join(".mason/mason.toml")).unwrap();
     for path in [
@@ -486,5 +538,45 @@ fn the_client_unit_suites_are_selected_by_their_paths() {
     assert!(android.contains("testDebugUnitTest") && android.contains("parser = \"junit\""));
     let ios = text.split("[suite.ios-unit]").nth(1).unwrap();
     let ios = ios.split("\n[").next().unwrap();
-    assert!(ios.contains("make ios-test") && ios.contains("parser = \"xctest\""));
+    assert!(
+        ios.contains(r#"bash "$PWD/scripts/ios-unit.sh""#)
+            || base_copy_with_the_bare_ios_path(&text)
+    );
+    assert!(ios.contains("parser = \"xctest\""));
+    assert!(ios.contains("remote = false") && !ios.contains("runs_on"));
+    let script = std::fs::read_to_string(concat!(
+        env!("CARGO_MANIFEST_DIR"),
+        "/../../scripts/ios-unit.sh"
+    ))
+    .unwrap();
+    assert!(script.contains("ios-test"));
+}
+
+/// s4843: the names the exit-scripts job reads keep a test whose result a stderr line split from
+/// its name, and both `names` steps of `ci.yml` take them that way.
+#[cfg(unix)]
+#[test]
+fn test_names_survive_a_line_written_between_name_and_result() {
+    let out = Command::new("python3")
+        .args(["-I", "scripts/tests/test_test_names.py"])
+        .current_dir(root())
+        .output()
+        .expect("python3 runs");
+    assert!(
+        out.status.success(),
+        "{}",
+        String::from_utf8_lossy(&out.stderr)
+    );
+    let t = ci();
+    // As below: a remote run's snapshot holds the base branch's `ci.yml`.
+    if root().join(".mason/run.json").exists() && !t.contains("test-names.sh") {
+        eprintln!("ci.yml is the base branch's copy (trust overlay): real file not checked");
+        return;
+    }
+    for name in ["test", "test-macos"] {
+        assert!(
+            job(&t, name).contains("bash scripts/test-names.sh"),
+            "{name} writes its names another way"
+        );
+    }
 }

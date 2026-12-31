@@ -39,6 +39,7 @@ final class Session: ObservableObject {
             #if MASON_APP_STORE
             // The sandbox cannot run the CLI or replace the app: copy the line, and let the store update.
             model.flavour = .store
+            model.linkOpener = { NSWorkspace.shared.urlForApplication(toOpen: $0) != nil && NSWorkspace.shared.open($0) }
             #else
             model.launcher = { [weak model] argv in
                 Self.openTerminal(running: argv) { line in
@@ -47,6 +48,8 @@ final class Session: ObservableObject {
                     model?.sessionNotice = OpenSession.copiedNotice(line)
                 }
             }
+            model.appLauncher = { argv, done in Self.runCLI(argv, done: done) }
+            model.terminalFallback = { argv, failed in Self.openTerminal(running: argv) { _ in failed() } }
             #endif
         }
         #if !MASON_APP_STORE
@@ -116,6 +119,41 @@ final class Session: ObservableObject {
     }
 
 #if !MASON_APP_STORE
+    /// Run `argv` off the main thread and answer on it. The CLI starts `claude`, so the usual
+    /// install directories are added to the PATH an app started from Finder lacks. A run that
+    /// hangs is ended after a minute, so the button still says what happened.
+    static func runCLI(_ argv: [String], done: @escaping @MainActor (CLIResult) -> Void) {
+        DispatchQueue.global(qos: .userInitiated).async {
+            let p = Process()
+            p.executableURL = URL(fileURLWithPath: argv[0])
+            p.arguments = Array(argv.dropFirst())
+            var env = ProcessInfo.processInfo.environment
+            let home = NSHomeDirectory()
+            env["PATH"] = [env["PATH"] ?? "/usr/bin:/bin", "\(home)/.local/bin", "\(home)/.claude/local",
+                           "/opt/homebrew/bin", "/usr/local/bin"].joined(separator: ":")
+            p.environment = env
+            let out = Pipe(), err = Pipe()
+            p.standardOutput = out
+            p.standardError = err
+            p.standardInput = FileHandle.nullDevice
+            let result: CLIResult
+            do {
+                try p.run()
+                let limit = DispatchWorkItem { p.terminate() }
+                DispatchQueue.global().asyncAfter(deadline: .now() + 60, execute: limit)
+                let said = out.fileHandleForReading.readDataToEndOfFile()
+                let complained = err.fileHandleForReading.readDataToEndOfFile()
+                p.waitUntilExit()
+                limit.cancel()
+                result = CLIResult(code: p.terminationStatus, stdout: String(decoding: said, as: UTF8.self),
+                                   stderr: String(decoding: complained, as: UTF8.self))
+            } catch {
+                result = CLIResult(code: -1, stderr: error.localizedDescription)
+            }
+            DispatchQueue.main.async { MainActor.assumeIsolated { done(result) } }
+        }
+    }
+
     /// The daemon has built a new monitor at `path`: put it where this one is, so
     /// that the Dock and `mason://` links get it too, start it, and close this one.
     func install(_ path: String) {

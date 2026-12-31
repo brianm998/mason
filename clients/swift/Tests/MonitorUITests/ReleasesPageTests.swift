@@ -2,7 +2,7 @@
 
 import AppKit
 import MasonProtocol
-import MonitorCore
+@testable import MonitorCore
 import SwiftUI
 import XCTest
 
@@ -117,5 +117,59 @@ final class ReleasesPageTests: XCTestCase {
         XCTAssertTrue(draws(ReleasesPage(model: try model("build-assets", dir: "downloads"), readOnly: true)))
         XCTAssertNil(ReleaseDownloads.line(try releases("idle-train").trains[0]))
         XCTAssertTrue(draws(ReleasesPage(model: try model("idle-train"))))
+    }
+
+    /// Task 4299: the Tonight card's rows, the owner-only buttons and a long reason at a narrow width.
+    func testTonightCardListsTheNightAndOnlyTheOwnerAsks() throws {
+        let reason = String(repeating: "It waits for a ticket about to land, until 04:00 at the latest. ", count: 6)
+        let night = Mason_V1_ReleaseNight.with {
+            $0.mode = "watch"
+            $0.heading = "Plan for the coming night: the window opens at 23:00"
+            $0.note = "The scheduler only watches: nothing is really started."
+            $0.rows = [
+                .with { $0.position = 1; $0.project = "star"; $0.train = "app"; $0.name = "star"; $0.tickets = 3
+                    $0.state = "waiting"; $0.reason = reason; $0.controls = true },
+                .with { $0.position = 2; $0.project = "mason"; $0.train = "mac"; $0.name = "mason"; $0.tickets = 1
+                    $0.state = "skipped"; $0.reason = "The owner asked to skip it tonight."; $0.request = "skip"
+                    $0.controls = true },
+            ]
+            $0.lastNight = ["star/app: build 4 ready"]
+        }
+        XCTAssertEqual(night.rows.map(Releases.nightRowText), ["1. star · 3 tickets · waiting", "2. mason · 1 ticket · skipped"])
+        XCTAssertEqual(Releases.nightRowId(night.rows[0]), "releases-tonight:row:star/app")
+
+        let m = MonitorModel()
+        var sent: [Mason_V1_Command] = []
+        m.sender = { sent.append($0) }
+        m.isOwner = false
+        m.askTonight("first", project: "star")
+        XCTAssertTrue(sent.isEmpty, "a viewer asks nothing")
+        m.isOwner = true
+        m.askTonight("first", project: "star")
+        XCTAssertEqual(sent.map(\.release.action), ["night-first"])
+        XCTAssertEqual(sent.first?.release.projects, ["star"])
+        m.handle(result: .with { $0.id = Releases.nightCommandId; $0.ok = false; $0.error = "only the owner can" })
+        XCTAssertEqual(m.releaseNightAnswer, "only the owner can")
+        XCTAssertEqual(Releases.nightAnswer(ok: true, json: #"{"notes":["a","b"]}"#, error: ""), "a\nb")
+
+        // The largest text size at a narrow width: the card keeps its width, so nothing leaves it.
+        for owner in [true, false] {
+            m.isOwner = owner
+            let card = TonightCard(model: m, night: night).background(Color.white)
+                .environment(\.theme, Theme(dark: false, scale: MonitorModel.scaleRange.upperBound))
+            // Offered 360 points and not forced to them: a child that will not wrap draws wider.
+            let r = ImageRenderer(content: card)
+            r.proposedSize = ProposedViewSize(width: 360, height: nil)
+            r.scale = 1
+            let image = try XCTUnwrap(r.cgImage)
+            XCTAssertLessThanOrEqual(image.width, 360)
+            if let dir = ProcessInfo.processInfo.environment["MASON_SHOT_DIR"] {
+                let png = NSBitmapImageRep(cgImage: image).representation(using: .png, properties: [:])
+                try png?.write(to: URL(fileURLWithPath: dir).appendingPathComponent("releases-tonight-\(owner).png"))
+            }
+        }
+        m.releases = .with { $0.night = night }
+        XCTAssertTrue(draws(ReleasesPage(model: m)))
+        XCTAssertTrue(draws(ReleasesPage(model: m, readOnly: true)))
     }
 }

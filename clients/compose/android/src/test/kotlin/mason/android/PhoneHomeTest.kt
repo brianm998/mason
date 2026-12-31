@@ -51,7 +51,7 @@ class PhoneHomeTest {
         val actions = src.substringAfter("private fun TaskActions").substringBefore("private fun DecisionCardView")
         assertTrue("LandNowButton(model, LandNowTarget.Task(row.id)" in actions)
         assertFalse("model.landNow(" in actions)
-        val button = src.substringAfter("private fun LandNowButton").substringBefore("private fun LandingPage")
+        val button = src.substringAfter("internal fun LandNowButton").substringBefore("What the phone Releases page draws")
         assertTrue("model.askLandNow(target)" in button && "model.confirmLandNow()" in button)
     }
 

@@ -1,6 +1,7 @@
 // SPDX-License-Identifier: GPL-3.0-or-later
 package mason.monitor
 
+import mason.v1.BatchCi
 import mason.v1.BatchDetail
 import mason.v1.BatchHistory
 import mason.v1.BatchHistoryLine
@@ -22,6 +23,7 @@ sealed class LandingRoute {
     data class Batch(val id: Long) : LandingRoute()
     data class History(val project: String) : LandingRoute()
     data class Debts(val project: String) : LandingRoute()
+    data class Queue(val project: String) : LandingRoute()
 }
 
 /** Plain logic of the batch view, the batch history and the debt page (#1572). */
@@ -32,6 +34,7 @@ object LandingPages {
     fun batchRoute(batch: Long) = Page.Section("landing-batch:$batch")
     fun historyRoute(project: String) = Page.Section("landing-history:$project")
     fun debtRoute(project: String) = Page.Section("landing-debts:$project")
+    fun queueRoute(project: String) = Page.Section("landing-queue:$project")
 
     fun route(section: String): LandingRoute? {
         val (kind, arg) = section.split(':', limit = 2).let { it[0] to it.getOrNull(1) }
@@ -40,6 +43,7 @@ object LandingPages {
             "landing-batch" -> arg.toLongOrNull()?.let { LandingRoute.Batch(it) }
             "landing-history" -> LandingRoute.History(arg)
             "landing-debts" -> LandingRoute.Debts(arg)
+            "landing-queue" -> LandingRoute.Queue(arg)
             else -> null
         }
     }
@@ -48,6 +52,7 @@ object LandingPages {
         is LandingRoute.Batch -> "Batch #${r.id}"
         is LandingRoute.History -> "Landing history: ${r.project}"
         is LandingRoute.Debts -> "Debts: ${r.project}"
+        is LandingRoute.Queue -> "Landing queue: ${r.project}"
         null -> section
     }
 
@@ -164,6 +169,39 @@ object LandingPages {
         if (s.activity.isNotEmpty()) add(s.activity)
         if (s.done > 0) add(if (s.total == 0L) "${s.done} tests" else "${s.done} of ${if (s.total_expected) "~" else ""}${s.total} tests")
     }.joinToString(" · ")
+
+    /** Each CI workflow's jobs, or "queued for a runner" while none has started. */
+    fun ciText(ci: BatchCi): String {
+        val parts = ci.workflows.map { w ->
+            val total = w.queued + w.running + w.passed + w.failed
+            if (w.running + w.passed + w.failed == 0) {
+                "${w.workflow}: queued for a runner"
+            } else {
+                "${w.workflow}: $total jobs · ${w.queued} queued · ${w.running} running · ${w.passed} passed" +
+                    if (w.failed > 0) " · ${w.failed} failed" else ""
+            }
+        }
+        return "CI: " + (if (parts.isEmpty()) "queued for a runner" else parts.joinToString("; "))
+    }
+
+    private val stepOf = Regex("^step (\\d+) of (\\d+)")
+    private val cratesOf = Regex(", (\\d+) of (\\d+) crates")
+
+    /**
+     * How far a suite's "step K of N (name)" activity has got, 0..1: the steps before K are done, and
+     * "A of B crates" says how much of step K is. Null for any other activity ("running").
+     */
+    fun stepFraction(activity: String): Double? {
+        val m = stepOf.find(activity) ?: return null
+        val k = m.groupValues[1].toDouble()
+        val n = m.groupValues[2].toDouble()
+        if (n <= 0.0 || k < 1.0 || k > n) return null
+        val u = cratesOf.find(activity)
+        val inner = if (u != null && u.groupValues[2].toDouble() > 0.0) {
+            minOf(u.groupValues[1].toDouble() / u.groupValues[2].toDouble(), 1.0)
+        } else 0.0
+        return (k - 1 + inner) / n
+    }
 
     // ---- batch page tasks ----
 

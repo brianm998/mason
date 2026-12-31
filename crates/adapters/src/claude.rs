@@ -7,6 +7,7 @@
 //! captured fixtures. Launching is a thin step on top, so a later stage can
 //! run the same command under a step host.
 
+use crate::instructions;
 use crate::skills::{self, Skills};
 use mason_adapter_api::contract::preamble;
 use mason_adapter_api::editcheck::{EditCheck, Policy as EditPolicy};
@@ -253,6 +254,8 @@ pub struct ClaudeAdapter {
     /// A local model's base URL (task 1635, no `/v1`): the session is pointed at it with a
     /// placeholder token, and inherited Anthropic credentials are removed.
     pub local_base_url: Option<String>,
+    /// How a session that may write signs its commits (task 4741).
+    pub signing: mason_adapter_api::credit::Signing,
 }
 
 /// Settings of the owner's own Anthropic login that a local model session must not see.
@@ -294,6 +297,7 @@ impl ClaudeAdapter {
             user_memory: false,
             edit_checks: vec![],
             local_base_url: None,
+            signing: Default::default(),
         }
     }
 
@@ -429,8 +433,26 @@ impl ClaudeAdapter {
         if let Some(dir) = &skills.plugin_dir {
             args.extend(["--plugin-dir".into(), dir.display().to_string()]);
         }
+        // The instruction files go in the system prompt, which the agents of a project
+        // read from one cache entry (decision 4336). A judging step gets the owner's file
+        // only. A resume follows what its conversation began with.
+        let config = claude_config_dir(&env);
+        let project = (!reads_user_settings_only(spec.step)).then_some(spec.workdir.as_path());
+        let disabled = env.iter().any(|(k, v)| {
+            matches!(
+                k.as_str(),
+                "CLAUDE_CODE_DISABLE_CLAUDE_MDS" | "CLAUDE_CODE_SIMPLE"
+            ) && !v.is_empty()
+        });
+        let carried = config
+            .as_deref()
+            .filter(|_| !disabled)
+            .and_then(|c| Some((c, instructions::carried(c, project)?)))
+            .filter(|(c, carried)| resume.is_none_or(|(id, _)| carried.recorded_in(c, id)))
+            .map(|(_, carried)| carried);
         // Added to the project's and the owner's settings, not in place of them.
-        let settings = self.write_settings(&mcp_path, &skills, &spec.workdir)?;
+        let excluded = carried.as_ref().map_or(&[][..], |c| &c.files);
+        let settings = self.write_settings(&mcp_path, &skills, spec, excluded)?;
         args.extend(["--settings".into(), settings.display().to_string()]);
 
         // Built-in tools: read-only steps get no way to change the tree.
@@ -490,7 +512,19 @@ impl ClaudeAdapter {
         if reads_user_settings_only(spec.step) {
             args.extend(["--setting-sources".into(), "user".into()]);
         }
-        args.extend(["--append-system-prompt".into(), preamble(spec.step)]);
+        match &carried {
+            // A file, so its length is not an argument's.
+            Some(c) => {
+                let path = mcp_path.with_file_name("system_prompt.md");
+                std::fs::write(&path, preamble(spec.step) + &c.text)
+                    .map_err(AdapterError::Spawn)?;
+                args.extend([
+                    "--append-system-prompt-file".into(),
+                    path.display().to_string(),
+                ]);
+            }
+            None => args.extend(["--append-system-prompt".into(), preamble(spec.step)]),
+        }
 
         let stdin = match resume {
             Some((_, note)) => note.to_string(),
@@ -542,15 +576,18 @@ impl ClaudeAdapter {
     /// The settings file beside `mcp.json`. It puts the command guard (`mason hook
     /// guard`, s1107) in front of every Bash call and the skill guard (`mason hook
     /// skill`, s1153) in front of every Skill call, and carries what `skills` turns off.
-    /// It also turns auto-memory off unless `user_memory` is set.
+    /// It also turns auto-memory off unless `user_memory` is set, and excludes the
+    /// instruction files the system prompt already carries.
     /// `mason` is the binary installed next to the MCP bridge. A guard that cannot run
     /// refuses the call (exit 2): any other failure of a hook lets it through.
     fn write_settings(
         &self,
         mcp_path: &Path,
         skills: &skills::Prepared,
-        workdir: &Path,
+        spec: &SessionSpec,
+        excluded: &[PathBuf],
     ) -> Result<PathBuf, AdapterError> {
+        let workdir = &spec.workdir;
         let quote = |p: &Path| format!("'{}'", p.display().to_string().replace('\'', "'\\''"));
         let mason = quote(
             &self
@@ -571,6 +608,17 @@ impl ClaudeAdapter {
         // The CLI has it on by default, and `--setting-sources` does not stop it.
         if !self.user_memory {
             settings["autoMemoryEnabled"] = json!(false);
+        }
+        // The CLI credits the model it knows; for one it does not (a local model) the
+        // account names the line.
+        if let mason_adapter_api::credit::Signing::As(c) = &self.signing {
+            if crate::may_commit(spec) {
+                settings["attribution"]["commit"] = json!(c.line());
+            }
+        }
+        if !excluded.is_empty() {
+            settings["claudeMdExcludes"] =
+                excluded.iter().map(|p| p.display().to_string()).collect();
         }
         settings["hooks"] = json!({"PreToolUse": [
             hook("Bash", guard("guard".into(), "command", "Bash")),
@@ -2729,10 +2777,59 @@ mod tests {
         assert!(caps.read_only_mode && caps.model_on_resume);
     }
 
+    /// An owner's home and a worktree, each with its `CLAUDE.md`.
+    fn home_and_worktree() -> (tempfile::TempDir, PathBuf, PathBuf) {
+        let root = tempfile::tempdir().unwrap();
+        let (home, work) = (root.path().join("home"), root.path().join("w (1)"));
+        std::fs::create_dir_all(home.join(".claude")).unwrap();
+        std::fs::create_dir_all(&work).unwrap();
+        std::fs::write(home.join(".claude/CLAUDE.md"), "OWNER RULE\n").unwrap();
+        std::fs::write(work.join("CLAUDE.md"), "PROJECT RULE, see `@docs`\n").unwrap();
+        (root, home, work)
+    }
+
+    fn at_home(home: &Path) -> ClaudeAdapter {
+        adapter(&[
+            ("ANTHROPIC_BASE_URL", "http://127.0.0.1:1"),
+            ("HOME", &home.display().to_string()),
+        ])
+    }
+
+    #[cfg(unix)]
+    fn in_dir(step: StepKind, work: &Path) -> SessionSpec {
+        let mut s = spec(step);
+        s.workdir = work.to_path_buf();
+        s
+    }
+
+    /// The appended system prompt, from the argument or the file the CLI is given.
+    fn appended(c: &AgentCommand) -> String {
+        let after = |flag: &str| {
+            let at = c.args.iter().position(|x| x == flag)?;
+            Some(c.args[at + 1].clone())
+        };
+        after("--append-system-prompt").unwrap_or_else(|| {
+            std::fs::read_to_string(after("--append-system-prompt-file").unwrap()).unwrap()
+        })
+    }
+
+    /// What the settings file excludes; nothing is excluded without the key.
+    #[cfg(unix)]
+    fn excluded(c: &AgentCommand) -> Vec<PathBuf> {
+        settings_of(c)["claudeMdExcludes"]
+            .as_array()
+            .map(|a| a.iter().map(|v| v.as_str().unwrap().into()).collect())
+            .unwrap_or_default()
+    }
+
+    #[cfg(unix)]
     #[test]
     fn read_only_sessions_load_user_settings_only() {
-        let a = adapter(&[("ANTHROPIC_BASE_URL", "http://127.0.0.1:1")]);
-        let c = a.build_command(&spec(StepKind::Develop), None).unwrap();
+        let (_root, home, work) = home_and_worktree();
+        let a = at_home(&home);
+        let c = a
+            .build_command(&in_dir(StepKind::Develop, &work), None)
+            .unwrap();
         assert!(!c.args.iter().any(|x| x == "--setting-sources"));
         for step in [
             StepKind::Review,
@@ -2746,7 +2843,7 @@ mod tests {
             StepKind::Judge,
             StepKind::Challenge,
         ] {
-            let c = a.build_command(&spec(step), None).unwrap();
+            let c = a.build_command(&in_dir(step, &work), None).unwrap();
             let at = c
                 .args
                 .iter()
@@ -2754,11 +2851,101 @@ mod tests {
                 .unwrap();
             assert_eq!(c.args[at + 1], "user", "{step:?}");
             assert!(a.reads_instructions_for(step).is_empty());
+            let p = appended(&c);
+            assert!(
+                p.contains("OWNER RULE") && !p.contains("PROJECT RULE"),
+                "{step:?}"
+            );
+            assert_eq!(excluded(&c), [home.join(".claude/CLAUDE.md")], "{step:?}");
         }
         assert_eq!(
             a.reads_instructions_for(StepKind::Develop),
             vec!["CLAUDE.md".to_string()]
         );
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn sessions_in_different_worktrees_get_the_same_instructions_and_exclude_them() {
+        let (root, home, work) = home_and_worktree();
+        let other = root.path().join("other");
+        std::fs::create_dir_all(&other).unwrap();
+        std::fs::copy(work.join("CLAUDE.md"), other.join("CLAUDE.md")).unwrap();
+        let a = at_home(&home);
+        let build = |w: &Path| {
+            a.build_command(&in_dir(StepKind::Develop, w), None)
+                .unwrap()
+        };
+        let (one, two) = (build(&work), build(&other));
+        let p = appended(&one);
+        assert_eq!(p, appended(&two));
+        let at = |s: &str| p.find(s).unwrap_or_else(|| panic!("{s}: {p}"));
+        assert!(at("OWNER RULE") < at("PROJECT RULE"));
+        let owner = home.join(".claude/CLAUDE.md");
+        at(&owner.display().to_string());
+        assert_eq!(excluded(&one), [owner.clone(), work.join("CLAUDE.md")]);
+        assert_eq!(excluded(&two), [owner, other.join("CLAUDE.md")]);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn what_cannot_be_carried_is_left_to_the_cli() {
+        let (_root, home, work) = home_and_worktree();
+        let a = at_home(&home);
+        let sp = in_dir(StepKind::Develop, &work);
+        let left = |why: &str| {
+            let c = a.build_command(&sp, None).unwrap();
+            assert!(excluded(&c).is_empty(), "{why}");
+            assert_eq!(appended(&c), preamble(StepKind::Develop), "{why}");
+        };
+        let project = work.join("CLAUDE.md");
+        for text in ["see @docs/more.md\n", "<!-- a note -->\n"] {
+            std::fs::write(&project, text).unwrap();
+            left(text);
+        }
+        std::fs::write(&project, "x".repeat(200_000)).unwrap();
+        left("too long");
+        std::fs::write(&project, [0xff, 0xfe]).unwrap();
+        left("not text");
+        std::fs::write(&project, "plain\n").unwrap();
+        assert_eq!(
+            excluded(&a.build_command(&sp, None).unwrap()).len(),
+            2,
+            "carried again"
+        );
+        for name in ["CLAUDE.local.md", "AGENTS.md", "../AGENTS.md"] {
+            std::fs::write(work.join(name), "x").unwrap();
+            left(name);
+            std::fs::remove_file(work.join(name)).unwrap();
+        }
+        std::fs::create_dir_all(home.join(".claude/rules")).unwrap();
+        left("rules");
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn a_resume_excludes_what_its_conversation_began_with() {
+        let (_root, home, work) = home_and_worktree();
+        let a = at_home(&home);
+        let sp = in_dir(StepKind::Develop, &work);
+        let new = a.build_command(&sp, None).unwrap();
+        let dir = home.join(".claude/projects/-w");
+        std::fs::create_dir_all(&dir).unwrap();
+        let record = |id: &str, prompt: &str| {
+            let line = json!({"type": "attachment", "attachment":
+                {"type": "prompt_snapshot", "systemPrompt": ["base", prompt]}});
+            std::fs::write(dir.join(format!("{id}.jsonl")), format!("{line}\n")).unwrap();
+        };
+        record("new", &appended(&new));
+        record("before", &preamble(StepKind::Develop));
+        let resumed = |id: &str| a.build_command(&sp, Some((id, "go on"))).unwrap();
+        let c = resumed("new");
+        assert_eq!(excluded(&c), excluded(&new));
+        assert_eq!(appended(&c), appended(&new));
+        // Begun before the files were carried, or with no record: the CLI keeps them.
+        for id in ["before", "unknown"] {
+            assert!(excluded(&resumed(id)).is_empty(), "{id}");
+        }
     }
 
     #[test]
@@ -2788,19 +2975,18 @@ mod tests {
 
     #[test]
     fn the_preamble_is_always_appended() {
-        let a = adapter(&[("ANTHROPIC_BASE_URL", "http://127.0.0.1:1")]);
-        let c = a.build_command(&spec(StepKind::Explore), None).unwrap();
-        let at = c
-            .args
-            .iter()
-            .position(|x| x == "--append-system-prompt")
-            .unwrap();
-        let p = &c.args[at + 1];
-        assert!(
-            p.contains("No human is watching")
-                && p.contains("submit_plan")
-                && p.contains("read-only step")
-        );
+        let (_root, home, _work) = home_and_worktree();
+        let none = adapter(&[("ANTHROPIC_BASE_URL", "http://127.0.0.1:1")]);
+        for a in [none, at_home(&home)] {
+            let c = a.build_command(&spec(StepKind::Explore), None).unwrap();
+            let p = appended(&c);
+            assert!(
+                p.starts_with(&preamble(StepKind::Explore))
+                    && p.contains("No human is watching")
+                    && p.contains("submit_plan")
+                    && p.contains("read-only step")
+            );
+        }
     }
 
     #[test]
@@ -3110,6 +3296,30 @@ mod tests {
     fn the_claude_adapter_says_it_streams_text() {
         let a = adapter(&[("ANTHROPIC_BASE_URL", "http://127.0.0.1:1")]);
         assert!(a.capabilities().text_deltas);
+    }
+
+    #[test]
+    fn an_account_credit_is_the_commit_attribution_of_a_writing_session() {
+        let attribution = |a: &ClaudeAdapter, step, resume| {
+            let c = a.build_command(&spec(step), resume).unwrap();
+            let at = c.args.iter().position(|x| x == "--settings").unwrap();
+            let v: Value =
+                serde_json::from_str(&std::fs::read_to_string(&c.args[at + 1]).unwrap()).unwrap();
+            v["attribution"]["commit"].as_str().map(String::from)
+        };
+        let mut a = adapter(&[]);
+        assert_eq!(attribution(&a, StepKind::Develop, None), None);
+        let credit = mason_adapter_api::credit::Credit::parse("Qwen4 <noreply@qwen.ai>").unwrap();
+        a.signing = mason_adapter_api::credit::Signing::As(credit.clone());
+        for resume in [None, Some(("s1", "go on"))] {
+            assert_eq!(
+                attribution(&a, StepKind::Develop, resume),
+                Some(credit.line())
+            );
+        }
+        assert_eq!(attribution(&a, StepKind::Explore, None), None);
+        a.signing = mason_adapter_api::credit::Signing::Off;
+        assert_eq!(attribution(&a, StepKind::Develop, None), None);
     }
 
     #[test]

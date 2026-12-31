@@ -130,6 +130,26 @@ fn helper_names() -> Vec<String> {
         .collect()
 }
 
+/// A shard runs the tests from a prebuilt archive, where a test's `env!` path holds a binary only
+/// if it was shipped as a helper. `step-host-ctl` was not, and the tests that start it went red.
+#[test]
+fn every_binary_the_step_host_tests_start_is_shipped_as_a_helper() {
+    let source = include_str!("../../../step-host/tests/host.rs");
+    let started: Vec<&str> = source
+        .split("env!(\"CARGO_BIN_EXE_")
+        .skip(1)
+        .filter_map(|rest| rest.split('"').next())
+        .collect();
+    assert!(started.contains(&"step-host-ctl"), "{started:?}");
+    let listed = helper_names();
+    for n in started {
+        assert!(
+            listed.iter().any(|l| l == n),
+            "add {n} to scripts/lib/test-helpers.txt"
+        );
+    }
+}
+
 #[test]
 fn a_narrowed_pick_without_adapters_still_packs_fake_claude() {
     let r = emit(&["-p", "mason-daemon", "--test", "it"], "");
@@ -180,4 +200,23 @@ fn all_shards_failing_on_a_missing_helper_is_an_infra_verdict() {
     assert!(!missing(&mixed, &both));
     assert!(!missing(&out, &[]));
     assert!(!missing("no sections here", &both));
+}
+
+#[test]
+fn the_no_result_line_names_the_missing_binary() {
+    use mason_daemon::suites::missing_helper_reason as reason;
+    let panic = "is missing: the helper binaries are built by the suite's build step";
+    let here = format!(
+        "thread 'a' panicked at x.rs:1:2:\n/a b/target/4761/debug/fake-claude {panic}; run it\n"
+    );
+    assert_eq!(
+        reason(&here),
+        "the helper binary `fake-claude` is missing in `/a b/target/4761/debug`"
+    );
+    let packed = format!("/w/_temp/mason-prebuilt/debug/fake-claude {panic}\n");
+    assert_eq!(
+        reason(&packed),
+        "the prebuilt pack lacks the helper binary `fake-claude` in `/w/_temp/mason-prebuilt/debug`"
+    );
+    assert_eq!(reason("nothing"), "a helper binary is missing");
 }

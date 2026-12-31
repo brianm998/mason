@@ -238,17 +238,23 @@ fn is_session_host(id: &str, task: u64) -> bool {
     digits(run) && moved.is_none_or(digits)
 }
 
-/// How many session hosts of the task are `Running` now.
-fn running_session_hosts(d: &mason_daemon::Daemon, task: TaskId) -> usize {
+/// The ids of the task's session hosts that are `Running` now.
+fn running_session_host_ids(d: &mason_daemon::Daemon, task: TaskId) -> Vec<String> {
     mason_step_host::registry::Registry::new(d.cfg.hosts_dir())
         .scan()
         .unwrap()
-        .iter()
+        .into_iter()
         .filter(|h| {
             is_session_host(&h.info.id, task.0)
                 && h.state == mason_step_host::registry::HostState::Running
         })
-        .count()
+        .map(|h| h.info.id)
+        .collect()
+}
+
+/// How many session hosts of the task are `Running` now.
+fn running_session_hosts(d: &mason_daemon::Daemon, task: TaskId) -> usize {
+    running_session_host_ids(d, task).len()
 }
 
 #[test]
@@ -285,21 +291,37 @@ fn explore_anyway_before_a_task_starts_and_after_it_skipped_exploring() {
     wait_state(&d, held, State::Landed, 90);
 
     // After a skip: a long-running develop, interrupted by "Explore anyway".
+    let s2 = scratch_with(Some(DEF_SKIP), happy_script());
+    // Written by the first turn once its commit is made. The second turn only adds to that
+    // commit, and the test step wants its file.
+    let committed = s2.root.path().join("first-turn-committed");
+    let mark = format!("touch '{}'", committed.display());
     let develop = json!([
-        [{"sh": UNIQUE_COMMIT}, {"sleep_ms": 60000}],
+        [{"sh": UNIQUE_COMMIT}, {"sh": mark}, {"sleep_ms": 600000}],
         [{"sh": "echo again > again.txt && git add -A && git -c user.name=t -c user.email=t@t commit -qm again"}, {"call": {"tool": "submit_change", "args": {"summary": "done", "head": "$HEAD"}}}]
     ]);
-    let s2 = scratch_with(
-        Some(DEF_SKIP),
-        json!({"steps": {"explore": [explore_turn()], "develop": develop}}),
-    );
+    std::fs::write(
+        &s2.script,
+        json!({"steps": {"explore": [explore_turn()], "develop": develop}}).to_string(),
+    )
+    .unwrap();
     let d2 = s2.start();
     let u = flagged(&d2, "Skips, then explores anyway");
     wait_state(&d2, u, State::Developing, 60);
     assert_eq!(task_of(&d2, u).route, Some(Route::Flag));
-    // Developing is entered before the host launches: wait until it is really running.
-    let host_running = || running_session_hosts(&d2, u) == 1;
-    wait_for("the first develop host to run", 60, host_running);
+    // Developing is entered before the host launches, and a running host has not committed
+    // yet: wait for both, so the stop cannot land before the commit.
+    wait_for("the first develop turn to commit", 60, || {
+        committed.exists()
+    });
+    // The old host is remembered by id: its replacement is a session host of the same task,
+    // so a count of the task's hosts cannot tell whether the old one was stopped.
+    let mut old = Vec::new();
+    wait_for("the first develop host to run", 60, || {
+        old = running_session_host_ids(&d2, u);
+        old.len() == 1
+    });
+    let old_host = old.remove(0);
     d2.emit(EventKind::ExploreAnyway {
         task: u,
         step: "explore".into(),
@@ -310,7 +332,10 @@ fn explore_anyway_before_a_task_starts_and_after_it_skipped_exploring() {
         (after.state, after.route, after.failures),
         (State::Exploring, Some(Route::ExploreAnyway), 0)
     );
-    wait_for("the old agent to be stopped", 20, || !host_running());
+    // The first develop turn sleeps far past this bound, so only the stop ends it in time.
+    wait_for("the old agent to be stopped", 90, || {
+        !running_session_host_ids(&d2, u).contains(&old_host)
+    });
     wait_state(&d2, u, State::Landed, 90);
     assert_eq!(steps_run(&d2, u)[..3], ["develop", "explore", "develop"]);
 }

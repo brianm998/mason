@@ -12,6 +12,7 @@ if [ -z "${MASON_TESTS_ALREADY_RAN:-}" ]; then
   printf '%s\n' "$out" | grep 'test result'
 fi
 root=$(mktemp -d /tmp/mason-s53.XXXXXX); daemon=""
+e2e_env "$root"
 cleanup() {
   [ -n "$daemon" ] && kill -9 "$daemon" 2>/dev/null || true
   # Verified before it is killed: a stale pid in a registry may belong to someone else now.

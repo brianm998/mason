@@ -34,6 +34,12 @@ data class ProviderCard(
     val costsExtra: Boolean,
     val sessions: String,
     val priority: Long?,
+    /** New work is held back for pacing (the daemon's `paced`): not drawn as plain accepting. */
+    val paced: Boolean = false,
+    /** The daemon's sentence on the sessions that moved off this account, or "". */
+    val movedText: String = "",
+    /** A model that runs on the owner's own machines (`location` "local"): no subscription windows. */
+    val local: Boolean = false,
 ) {
     val paused: Boolean get() = availability == ProviderAvailability.PAUSED
 
@@ -54,6 +60,9 @@ data class ProviderCard(
                 costsExtra = p.costs_extra_now,
                 sessions = "${p.sessions_used} of ${p.sessions_limit} sessions",
                 priority = if (p.has_priority) p.priority else null,
+                paced = p.paced,
+                movedText = p.moved_text,
+                local = p.location == "local",
             )
         }
 
@@ -70,7 +79,8 @@ data class ProviderCard(
         fun describe(a: ProviderAvailability, p: ProviderStatus, zone: ZoneId): String {
             val why = if (p.availability_reason.isEmpty()) "" else " (${p.availability_reason})"
             return when (a) {
-                ProviderAvailability.ACCEPTING -> "can take a session now"
+                // Pacing, or why it is set aside: the daemon's words.
+                ProviderAvailability.ACCEPTING -> p.pacing_text.ifEmpty { "can take a session now" }
                 ProviderAvailability.FULL -> "all sessions in use$why"
                 ProviderAvailability.WAITING ->
                     if (p.has_available_until) {

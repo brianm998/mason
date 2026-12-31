@@ -523,7 +523,18 @@ pub fn encode(s: &Saved) -> String {
                     )
                 })
                 .collect();
-            (w.clone(), json!({"last_run": ws.last_run, "jobs": jobs}))
+            let untested: Vec<Value> = ws
+                .untested
+                .iter()
+                .map(|u| {
+                    json!({"full": u.full, "runs": u.runs, "since_ms": u.since_ms,
+                           "url": u.url, "jobs": u.jobs, "filed": u.filed})
+                })
+                .collect();
+            (
+                w.clone(),
+                json!({"last_run": ws.last_run, "jobs": jobs, "untested": untested}),
+            )
         })
         .collect();
     let filed: Vec<Value> = s
@@ -620,6 +631,21 @@ pub fn decode(text: &str) -> Saved {
             last_run: u(&wv["last_run"]),
             ..Default::default()
         };
+        for uv in wv["untested"].as_array().into_iter().flatten() {
+            ws.untested.push(rules::Untested {
+                full: uv["full"].as_bool().unwrap_or(false),
+                runs: u(&uv["runs"]) as u32,
+                since_ms: u(&uv["since_ms"]),
+                url: uv["url"].as_str().unwrap_or_default().to_string(),
+                jobs: uv["jobs"]
+                    .as_object()
+                    .into_iter()
+                    .flatten()
+                    .filter_map(|(k, v)| Some((k.clone(), v.as_str()?.to_string())))
+                    .collect(),
+                filed: uv["filed"].as_bool().unwrap_or(false),
+            });
+        }
         for (j, jv) in wv["jobs"].as_object().into_iter().flatten() {
             ws.jobs.insert(
                 j.clone(),
@@ -712,9 +738,14 @@ fn save(d: &Daemon, project: &str, s: &Saved) {
 /// which this then is. Each project has its own clock: with one for all, the first project of a
 /// pass took every turn.
 fn ci_proof_due(last: &mut BTreeMap<ProjectId, u64>, pid: ProjectId, now: u64) -> bool {
+    look_due(last, pid, 300, now)
+}
+
+/// Whether `every_s` have passed since the project's last look, which this then is.
+fn look_due(last: &mut BTreeMap<ProjectId, u64>, pid: ProjectId, every_s: u64, now: u64) -> bool {
     let due = last
         .get(&pid)
-        .is_none_or(|at| now.saturating_sub(*at) >= 300_000);
+        .is_none_or(|at| now.saturating_sub(*at) >= every_s.saturating_mul(1000));
     if due {
         last.insert(pid, now);
     }
@@ -730,11 +761,16 @@ fn base_sha(repo: &std::path::Path, base: &str) -> Result<String, mason_landing:
     }
 }
 
+/// Seconds between two turns of the loop at most. A turn asks the CI host only about the projects
+/// whose `[ci] poll_s` has passed.
+const TICK_S: u64 = 20;
+
 /// Start the watch. One loop looks at every project; a project whose definition has no
 /// `[watch.ci]` costs nothing (no call to the CI host).
 pub fn spawn(d: &Arc<Daemon>) {
     let memory = Arc::new(Memory::default());
     let mut proof_at = BTreeMap::new();
+    let mut looked_at = BTreeMap::new();
     crate::bg::spawn_loop(d, "ci-watch", move |weak| {
         let Some(d) = weak.upgrade() else {
             return false;
@@ -746,7 +782,7 @@ pub fn spawn(d: &Arc<Daemon>) {
             crate::bg::sleep(Duration::from_secs(w.min(60)));
             return true;
         }
-        let mut every = 20;
+        let mut tick = TICK_S;
         for (pid, p) in &d.projects() {
             // A post-land hold on tests that only warn now is not waited for.
             crate::landing::lift_warned_hold(&d, *pid);
@@ -793,7 +829,14 @@ pub fn spawn(d: &Arc<Daemon>) {
             }
             let gh = match watched(p, "[watch.ci]", &memory) {
                 Ok((gh, poll_s)) => {
-                    every = every.min(poll_s.max(1));
+                    let poll_s = poll_s.max(1);
+                    tick = tick.min(poll_s);
+                    // Each project is asked as often as its own `[ci] poll_s` says, and less
+                    // when the quota runs short: the CI history is the first to slow down.
+                    let every = github_budget::paced(poll_s, github_budget::Priority::Background);
+                    if !look_due(&mut looked_at, *pid, every, now_ms()) {
+                        continue;
+                    }
                     gh
                 }
                 Err(e) => {
@@ -820,11 +863,7 @@ pub fn spawn(d: &Arc<Daemon>) {
             }
         }
         drop(d);
-        // The CI history is the first to slow down when the quota runs short.
-        crate::bg::sleep(Duration::from_secs(github_budget::paced(
-            every,
-            github_budget::Priority::Background,
-        )));
+        crate::bg::sleep(Duration::from_secs(tick));
         true
     });
 }
@@ -1485,7 +1524,7 @@ fn soften(d: &Daemon, pid: ProjectId, project: &str, src: &dyn Source, jobs: &mu
         if j.conclusion.as_deref() == Some("failure")
             && job_warned(d, pid, project, src, (j.id, &j.name)).is_some()
         {
-            j.conclusion = Some("neutral".into());
+            j.conclusion = Some(rules::WARNED.into());
         }
     }
 }
@@ -1648,6 +1687,9 @@ pub fn pass(
         let f = &f;
         let task = file_task(d, pid, &p.base, f, src)?;
         rules::filed(&mut saved.state, f, task, now, &f.at.url);
+    }
+    for (workflow, u) in rules::untested_due(&saved.state, r) {
+        file_untested(d, pid, &p.base, &mut saved.state, &workflow, &u, now)?;
     }
     // A red that one landed batch may have caused (decision 1401).
     crate::revert_blame::consider(d, pid, r, &saved.state);
@@ -2011,11 +2053,13 @@ fn file_task(
         .filter(|s| !s.starts_with(rules::ERROR_SIG))
         .map(|s| rules::short(s).to_string())
         .collect();
+    // Every compiler error, one per line: a suite may see them in another order (task 4755).
     let compile = f
         .signatures
         .iter()
-        .find_map(|s| s.strip_prefix(rules::ERROR_SIG))
-        .unwrap_or("");
+        .filter_map(|s| s.strip_prefix(rules::ERROR_SIG))
+        .collect::<Vec<_>>()
+        .join("\n");
     let red_of = |error: &str, output: &str| {
         let mut red = crate::incident::Red::new(pid, &f.workflow, &at);
         red.names = named.clone();
@@ -2029,7 +2073,7 @@ fn file_task(
         crate::incident::attach(d, t, &red);
     };
     if let Some(t) = attach_to_run(d, pid, &attached) {
-        join(t, compile, "");
+        join(t, &compile, "");
         return Ok(Some(t));
     }
     // One ticket per workflow and commit: another run of it, or another job, is listed there.
@@ -2042,7 +2086,7 @@ fn file_task(
                 ..attached.clone()
             },
         );
-        join(t, compile, "");
+        join(t, &compile, "");
         return Ok(Some(t));
     }
     let (heading, tail) = failure_text(src, f.at.job);
@@ -2050,7 +2094,7 @@ fn file_task(
     let first = if f.signatures.is_empty() && heading.starts_with("Error lines") {
         crate::base_fix_once::first_error(std::slice::from_ref(&tail))
     } else {
-        compile.to_string()
+        compile.clone()
     };
     // The same failure as an open ticket of this run: attach, file nothing (task 1577).
     if f.signatures.is_empty() {
@@ -2561,6 +2605,88 @@ fn file_timeout(
     Ok(task)
 }
 
+/// The proposed task for a workflow that keeps failing with no failed job (#4813), unless one
+/// is open for it already.
+fn file_untested(
+    d: &Arc<Daemon>,
+    pid: ProjectId,
+    base: &str,
+    state: &mut rules::State,
+    workflow: &str,
+    u: &rules::Untested,
+    now: u64,
+) -> Result<(), String> {
+    let head = format!("{workflow} ends in failure without testing");
+    let open = d.world().is_ok_and(|w| {
+        w.tasks.values().any(|t| {
+            t.project == pid && !t.state.is_terminal() && t.title.starts_with(&format!("{head}:"))
+        })
+    });
+    if !open {
+        let names: Vec<&str> = u.jobs.keys().map(String::as_str).collect();
+        let named = match names.len() {
+            0 => "no job says why".to_string(),
+            n if n > 6 => format!("{}, and {} more", names[..6].join(", "), n - 6),
+            _ => names.join(", "),
+        };
+        let list: String = u
+            .jobs
+            .iter()
+            .map(|(j, c)| format!("- `{j}`: {c}\n"))
+            .collect();
+        let body = format!(
+            "`{workflow}` ended in `failure` on `{base}` in {} runs in a row (since {}) with no \
+             job failed or timed out, so nothing was judged and no job is red.\n\n\
+             Jobs that did not succeed:\n{list}\nRun: {}\n\n{FOUND_BY}\n",
+            u.runs,
+            crate::autoquarantine::date_of(u.since_ms),
+            u.url,
+        );
+        let task = emit_task(
+            d,
+            pid,
+            format!("{head}: {named}"),
+            body,
+            Priority::Normal,
+            true,
+        )?;
+        state.filed.push(Filed {
+            key: workflow.to_string(),
+            task,
+            at: now,
+            urgent: false,
+            proposed: true,
+            auto: false,
+            url: u.url.clone(),
+        });
+    }
+    rules::untested_filed(state, workflow, u.full);
+    Ok(())
+}
+
+/// What the project card says of the workflows reported as not tested, leaving out the ones the
+/// definition no longer watches.
+pub(crate) fn untested_note(d: &Daemon, project: &str) -> Option<String> {
+    let watch = d
+        .project_id_by_name(project)
+        .and_then(|pid| d.current_def(pid).watch_ci.clone());
+    let said: Vec<String> = rules::untested_since(&load(d, project).state)
+        .into_iter()
+        .filter(|(w, _)| {
+            watch
+                .as_ref()
+                .is_none_or(|r| r.watches(w) && !r.excluded(w))
+        })
+        .map(|(w, at)| {
+            format!(
+                "{w} not tested since {}",
+                crate::autoquarantine::date_of(at)
+            )
+        })
+        .collect();
+    (!said.is_empty()).then(|| said.join(" \u{b7} "))
+}
+
 /// File one owner-trust task for a red job. Shared with the scheduled CI runs.
 pub(crate) fn emit_task(
     d: &Arc<Daemon>,
@@ -2700,6 +2826,18 @@ mod tests {
         assert!(ci_proof_due(&mut last, b, 1_000_000));
         assert!(!ci_proof_due(&mut last, a, 1_299_999));
         assert!(ci_proof_due(&mut last, a, 1_300_000));
+    }
+
+    #[test]
+    fn a_project_is_asked_as_often_as_its_own_poll_s_not_every_turn_of_the_loop() {
+        let mut last = BTreeMap::new();
+        let mut looks = |pid: u64, poll_s: u64| {
+            (0..10)
+                .filter(|turn| look_due(&mut last, ProjectId(pid), poll_s, turn * TICK_S * 1000))
+                .count()
+        };
+        // 200 s of turns: at 0, 60, 120 and 180 s for one, on every turn for the other.
+        assert_eq!((looks(1, 60), looks(2, 20)), (4, 10));
     }
 
     use super::*;

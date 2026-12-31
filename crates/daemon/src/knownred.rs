@@ -38,6 +38,13 @@ pub fn known_at_time(store: &Store, suite: &str, now_ms: u64) -> Vec<Known> {
     for r in rows {
         let (base_error, fix) = match r.source.as_str() {
             "owner" | "flaky" => (None, Some(r.reason).filter(|x| !x.trim().is_empty())),
+            // Excuses by name, as when it was written; a re-run may since have filed the next fix.
+            "exhausted" => (
+                None,
+                r.fix_task
+                    .map(|n| format!("task #{n}"))
+                    .or(Some(r.reason).filter(|x| !x.trim().is_empty())),
+            ),
             "base" => (
                 // An entry from before the parser's placeholder stopped counting as an error.
                 Some(r.first_error).map(|e| match e.as_str() {
@@ -110,10 +117,12 @@ pub fn add(store: &Store, scope: &str, test: &str, fix: &str) {
     if let Some(r) = rows.iter().find(|r| r.suite == scope && r.test == test) {
         // The caller found or filed this fix just now, so it is the live one: an entry still
         // naming a fix that landed moves to it (#3285). An owner's quarantine is left alone.
-        if r.source == "owner" && r.owner == "mason:exhausted" {
-            if r.reason != fix {
+        if r.owner == "mason:exhausted" && matches!(r.source.as_str(), "owner" | "exhausted") {
+            let named = r.fix_task.map(|n| format!("task #{n}"));
+            if named.as_deref().unwrap_or(&r.reason) != fix {
                 let _ = store.put_quarantine(scope, test, &r.owner, r.expires_at, fix, now);
             }
+            let _ = store.ledger_adopt_exhausted();
         } else if let Some(n) = fix
             .strip_prefix("task #")
             .and_then(|n| n.parse::<u64>().ok())
@@ -130,6 +139,7 @@ pub fn add(store: &Store, scope: &str, test: &str, fix: &str) {
         fix,
         now,
     );
+    let _ = store.ledger_adopt_exhausted();
 }
 
 /// Split failing tests into those that are the change's (`new`) and those in the ledger.

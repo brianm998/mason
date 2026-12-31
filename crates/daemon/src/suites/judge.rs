@@ -761,12 +761,16 @@ pub(super) fn exit_at_base(
     }
 }
 
-/// `held` are quarantined tests that failed this run and its rerun. Those on probation whose fix
-/// `base` contains are run alone at `base`; each that fails there too is the fix's regression
-/// ([`crate::autoquarantine::regressed`]). The run at the base tells a fix that broke the test
-/// from a change under test that did.
+/// `held` are quarantined tests that failed this run and its rerun. Some are run alone at
+/// `base`, which tells a test that is broken there from a change under test that broke it:
+///
+/// - those on probation whose fix `base` contains: each that fails there too is the fix's
+///   regression ([`crate::autoquarantine::regressed`]);
+/// - those of an automatic quarantine not on probation, once per base commit: one that fails at
+///   two of them with no pass between is red at the base
+///   ([`crate::autoquarantine::base_checked`], decision 4575).
 #[allow(clippy::too_many_arguments)]
-pub(super) fn probation_at_base(
+pub(super) fn held_at_base(
     who: &Who,
     c_repo: &Path,
     def: &Definition,
@@ -781,26 +785,41 @@ pub(super) fn probation_at_base(
         return;
     };
     let Some(p) = who.d.project(pid) else { return };
+    if held.is_empty() || ahead_tree(who, base) {
+        return;
+    }
+    let store = &who.d.store;
     let fixed: Vec<(String, u64, String)> = held
         .iter()
         .filter_map(|t| {
-            let fix =
-                crate::autoquarantine::fix_on_probation(&who.d.store, &suite.name, t, now_ms())?;
+            let fix = crate::autoquarantine::fix_on_probation(store, &suite.name, t, now_ms())?;
             let merge = super::branch_merge(c_repo, &p.branch(fix), base)?;
             Some((t.clone(), fix, merge))
         })
         .collect();
-    if fixed.is_empty() {
+    let loose: Vec<&String> = held
+        .iter()
+        .filter(|t| crate::autoquarantine::claim_base_check(store, &suite.name, t, base, now_ms()))
+        .collect();
+    let names: Vec<String> = fixed
+        .iter()
+        .map(|f| f.0.clone())
+        .chain(loose.iter().map(|t| (*t).clone()))
+        .collect();
+    if names.is_empty() {
         return;
     }
-    let names: Vec<String> = fixed.iter().map(|f| f.0.clone()).collect();
     let AtBase::Failing(failing, ..) =
         failing_at_base(who, c_repo, def, suite, base, lock, dev, template, &names)
     else {
+        for test in &loose {
+            crate::autoquarantine::unclaim_base(store, &suite.name, test, base);
+        }
         return;
     };
+    let error_of = |test: &str| failing.iter().find(|f| f.0 == test).map(|f| f.1.as_str());
     for (test, fix, merge) in &fixed {
-        let Some((_, error)) = failing.iter().find(|f| &f.0 == test) else {
+        let Some(error) = error_of(test) else {
             continue;
         };
         crate::autoquarantine::regressed(
@@ -815,6 +834,9 @@ pub(super) fn probation_at_base(
                 error,
             },
         );
+    }
+    for test in loose {
+        crate::autoquarantine::base_checked(&who.d, pid, &suite.name, test, base, error_of(test));
     }
 }
 
@@ -1023,6 +1045,12 @@ pub(super) struct SeenAtBase {
     pub cmd: String,
 }
 
+/// Is `base`, for a landing batch's run, a commit the base branch does not hold
+/// ([`crate::basecheck::off_base`])?
+fn ahead_tree(who: &Who, base: &str) -> bool {
+    batch_project(who).is_some_and(|p| crate::basecheck::off_base(&who.d, p, base))
+}
+
 /// Add the tests seen red at the base to the ledger and file one fix task each (the first
 /// time only). Returns a note naming the fixes, or nothing.
 ///
@@ -1043,6 +1071,18 @@ pub(super) fn record_known_red(
     errors: &[(String, String)],
     at_base: Option<&SeenAtBase>,
 ) -> String {
+    // A batch stacked on another reads "the base" from the tree of the batch ahead: what is red
+    // there excuses this batch's members, and nothing is kept of it for the base branch.
+    if ahead_tree(who, base) {
+        return if tests.is_empty() {
+            String::new()
+        } else {
+            format!(
+                " Red at {}, the unlanded tree of the batch ahead: no known-red entry and no fix task.",
+                &base[..base.len().min(10)]
+            )
+        };
+    }
     let at_base = at_base.filter(|b| b.reds.iter().any(|(n, _)| tests.contains(n)));
     let mut errors = errors.to_vec();
     // A `~ledger` re-run's name is its own, not a suite's: the entries go under the suite's.
@@ -1243,6 +1283,32 @@ pub fn all_failures_missing_helper(output: &str, failures: &[String]) -> bool {
         let end = rest[..end].find("\nfailures:").unwrap_or(end);
         rest[..end].contains(MISSING_HELPER_MARK)
     })
+}
+
+/// The no-result line of a run that [`all_failures_missing_helper`] excuses: the first missing
+/// binary and its folder, as the panic names them. The prebuilt pack is blamed only when the
+/// folder shows the tests ran from one (#4873).
+pub fn missing_helper_reason(output: &str) -> String {
+    let tail = format!(" is missing: {MISSING_HELPER_MARK}");
+    let path = output.lines().find_map(|line| {
+        let before = &line[..line.find(&tail)?];
+        Some(Path::new(&before[before.find('/')?..]))
+    });
+    let Some((name, dir)) = path.and_then(|p| Some((p.file_name()?, p.parent()?))) else {
+        return "a helper binary is missing".to_string();
+    };
+    let (name, dir) = (name.to_string_lossy(), dir.display().to_string());
+    // Where a pack is unpacked (`mason-run.yml`, `node_split`, a nextest archive).
+    let packed = ["mason-prebuilt", ".mason/prebuilt", "nextest-archive"]
+        .iter()
+        .any(|m| dir.contains(m));
+    let pack = if packed {
+        "the prebuilt pack lacks "
+    } else {
+        ""
+    };
+    let is = if packed { "" } else { " is missing" };
+    format!("{pack}the helper binary `{name}`{is} in `{dir}`")
 }
 
 /// Like [`INFRA_MARK`], for a build that met an environmental failure: `run_build` waits.
@@ -1583,6 +1649,7 @@ pub(super) fn batch_ran_whole(filter: &str, detail: &str, suite: &str) -> Option
             || n.contains("not selected")
             || n.contains("picked tests left out (")
             || n.contains(super::MEMBER_PASSED)
+            || n.contains(super::ROUND_PASSED)
     }) {
         return None;
     }
@@ -2068,6 +2135,7 @@ mod executed_proof_tests {
             stop: Stop::No,
             timed_out: false,
             stalled: None,
+            stacks: None,
             ran_ms: None,
             narrowed: true,
             resumed: None,
@@ -2098,6 +2166,7 @@ mod executed_proof_tests {
             stop: Stop::No,
             timed_out: false,
             stalled: None,
+            stacks: None,
             ran_ms: None,
             narrowed: false,
             resumed: None,
@@ -2148,6 +2217,7 @@ mod executed_proof_tests {
             stop: Stop::No,
             timed_out: false,
             stalled: None,
+            stacks: None,
             ran_ms: None,
             narrowed: false,
             resumed: None,

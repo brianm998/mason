@@ -11,7 +11,9 @@ use mason_adapters::github::{ActionsJob, ActionsRun, GitHub, TokenRef};
 use mason_core::ci_watch::Rules;
 use mason_core::*;
 use mason_daemon::ci_watch::{pass, Conditional, Memory, Source};
+use mason_daemon::views::Ctx;
 use mason_daemon::Daemon;
+use mason_protocol::{CiStatus, ViewKind};
 use mason_store::TrackerItemRow;
 use serde_json::json;
 use std::collections::BTreeMap;
@@ -279,6 +281,75 @@ fn infrastructure_and_excluded_workflows_file_nothing() {
     pass(&d, pid, &r, &b, 100 * 3_600_000).unwrap();
     assert!(tasks(&d).is_empty(), "{:?}", tasks(&d));
     assert!(freezes(&d).is_empty());
+}
+
+#[test]
+fn a_workflow_that_fails_without_testing_is_filed_once_and_named_on_the_card() {
+    let w = lw::world_with(CARD_LANDING, &|_| CARD_CI.to_string(), &[]);
+    let (d, pid) = (&w.d, w.d.project_id_by_name("scratch").unwrap());
+    let (b, r) = (Base::default(), rules());
+    let ok = [("live", "success"), ("pack", "success")];
+    b.run(1000, "Nightly", "success", &ok);
+    pass(d, pid, &r, &b, mason_daemon::daemon::now_ms()).unwrap();
+    let bad = [("live", "cancelled")];
+    b.run(1001, "Nightly", "failure", &bad);
+    pass(d, pid, &r, &b, mason_daemon::daemon::now_ms()).unwrap();
+    assert!(titled(d, "without testing").is_empty());
+    assert!(!card(d).line.contains("not tested"), "{}", card(d).line);
+    // The count survives a restart: it is read back from the store.
+    b.run(1002, "Nightly", "failure", &bad);
+    pass(d, pid, &r, &b, mason_daemon::daemon::now_ms()).unwrap();
+    let t = titled(d, "without testing");
+    assert_eq!(t.len(), 1, "{:?}", tasks(d));
+    assert_eq!(
+        t[0].title,
+        "Nightly ends in failure without testing: live, pack"
+    );
+    assert_eq!(t[0].state, State::Proposed);
+    assert!(
+        t[0].body.contains("- `pack`: not in the run"),
+        "{}",
+        t[0].body
+    );
+    let c = card(d);
+    // The run ids are their creation times in seconds, so the streak began minutes after the epoch.
+    assert!(
+        c.line.contains("Nightly not tested since 1970-01-01"),
+        "{}",
+        c.line
+    );
+    assert_ne!(c.state, "red", "{}", c.line);
+    let saved =
+        mason_daemon::ci_watch::decode(&d.store.ci_watch_state("scratch").unwrap().unwrap());
+    assert_eq!(saved.state.workflows["Nightly"].untested[0].runs, 2);
+    assert_eq!(
+        mason_daemon::ci_watch::decode(&mason_daemon::ci_watch::encode(&saved)),
+        saved
+    );
+    // The streak goes on: no second task. A success clears the line.
+    b.run(1003, "Nightly", "failure", &bad);
+    pass(d, pid, &r, &b, mason_daemon::daemon::now_ms()).unwrap();
+    assert_eq!(titled(d, "without testing").len(), 1);
+    b.run(1004, "Nightly", "success", &ok);
+    pass(d, pid, &r, &b, mason_daemon::daemon::now_ms()).unwrap();
+    assert!(!card(d).line.contains("not tested"), "{}", card(d).line);
+}
+
+const CARD_LANDING: &str =
+    "window = \"1s\"\nmax_size = 10\n[[tier]]\nname = \"batch\"\nsuites = [\"alpha\"]\n";
+const CARD_CI: &str = "[ci]\nkind = \"command\"\ntrigger = \"true\"\nstatus = \"true\"\ncancel = \"true\"\npoll_s = 100000\ntimeout_s = 120\n";
+
+fn card(d: &Arc<Daemon>) -> CiStatus {
+    let world = d.world().unwrap();
+    match Ctx::new(d, &world)
+        .view(ViewKind::Projects, "", 0, "", 0, 0)
+        .and_then(|v| v.body)
+    {
+        Some(mason_protocol::view::Body::Projects(mut p)) => {
+            p.cards.remove(0).ci.expect("a ci field")
+        }
+        other => panic!("no projects view: {other:?}"),
+    }
 }
 
 #[test]

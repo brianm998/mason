@@ -15,6 +15,9 @@
 //! - `listing-status`: when present, an HTTP status code (e.g. `404`) the issue listing
 //!   answers with instead of the issues, to show a stopped poll.
 //!
+//! - `user.json` and `account-issues.json`: when present, what `GET /user` and the
+//!   account-wide `GET /issues` (with an ETag) answer with.
+//!
 //! - `runs.json`: the array of workflow runs on the base branch, in GitHub's shape, answered at
 //!   `GET /repos/o/r/actions/runs`.
 //! - `jobs-N.json`: the array of jobs of run N, answered at `.../actions/runs/N/jobs`.
@@ -321,6 +324,19 @@ fn serve(dir: &Path, stream: std::net::TcpStream) {
             }
             if inm.as_deref() == Some(etag.as_str()) {
                 return reply(&mut out, "304 Not Modified", &headers[..1], "");
+            }
+            reply(&mut out, "200 OK", &headers, &text);
+        }
+        ("GET", ["user"]) if dir.join("user.json").exists() => {
+            let text = std::fs::read_to_string(dir.join("user.json")).unwrap_or_default();
+            reply(&mut out, "200 OK", &[], &text);
+        }
+        ("GET", ["issues"]) if dir.join("account-issues.json").exists() => {
+            let file = dir.join("account-issues.json");
+            let text = std::fs::read_to_string(file).unwrap_or_default();
+            let headers = [("ETag", hash(&text))];
+            if inm.as_deref() == Some(headers[0].1.as_str()) {
+                return reply(&mut out, "304 Not Modified", &headers, "");
             }
             reply(&mut out, "200 OK", &headers, &text);
         }

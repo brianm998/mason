@@ -21,7 +21,7 @@ const TOML: &str =
 
 const FIX: u64 = 700;
 
-fn world(once: &str) -> W {
+pub(crate) fn world(once: &str) -> W {
     let s = Scratch::new("true", json!({"steps": {}}));
     s.write_project("scratch", "true", "");
     let definition = r#"schema = 1
@@ -73,7 +73,7 @@ echo "ok 1 - known_red"
 }
 
 /// The fix task's merge, on the base: it adds `file` there. Returns the merge commit.
-fn fix_merged(w: &W, file: &str) -> String {
+pub(crate) fn fix_merged(w: &W, file: &str) -> String {
     let branch = format!("mason/scratch/t{FIX}");
     let repo = &w.s.repo;
     let tree = w.s.root.path().join("fix-merge");
@@ -100,7 +100,7 @@ fn now_ms() -> u64 {
     mason_daemon::daemon::now_ms()
 }
 
-fn quarantine(w: &W, reason: &str) {
+pub(crate) fn quarantine(w: &W, reason: &str) {
     let now = now_ms();
     w.d.store
         .put_flaky_quarantine(
@@ -132,7 +132,7 @@ fn reason(w: &W) -> String {
         .4
 }
 
-fn base_entries(w: &W) -> Vec<mason_store::LedgerRow> {
+pub(crate) fn base_entries(w: &W) -> Vec<mason_store::LedgerRow> {
     w.d.store
         .ledger()
         .unwrap()
@@ -151,7 +151,7 @@ fn filed(w: &W) -> Vec<Task> {
         .collect()
 }
 
-fn land(w: &W, name: &str, path: &str) {
+pub(crate) fn land(w: &W, name: &str, path: &str) {
     let t = w.task(name, &[(path, "1")]);
     wait_for("the task to land", 240, || w.landed(t));
 }

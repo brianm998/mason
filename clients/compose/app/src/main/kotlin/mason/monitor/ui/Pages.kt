@@ -755,18 +755,7 @@ fun batchText(b: mason.v1.BatchLine): String {
 }
 
 /** The CI line under a batch: per workflow "pr-gate: 11 jobs · 1 queued · 2 running · 7 passed". */
-fun batchCiText(ci: mason.v1.BatchCi): String {
-    val parts = ci.workflows.map { w ->
-        val total = w.queued + w.running + w.passed + w.failed
-        if (w.running + w.passed + w.failed == 0) {
-            "${w.workflow}: queued for a runner"
-        } else {
-            "${w.workflow}: $total jobs · ${w.queued} queued · ${w.running} running · ${w.passed} passed" +
-                if (w.failed > 0) " · ${w.failed} failed" else ""
-        }
-    }
-    return "CI: " + (if (parts.isEmpty()) "queued for a runner" else parts.joinToString("; "))
-}
+fun batchCiText(ci: mason.v1.BatchCi): String = mason.monitor.LandingPages.ciText(ci)
 
 fun batchCiFailed(ci: mason.v1.BatchCi): Boolean = ci.workflows.any { it.failed > 0 }
 
@@ -805,10 +794,11 @@ fun tokenLineText(l: mason.v1.TokenLine): String {
 
 /**
  * One provider account: its slots, each window as a bar with its reset, overage and blocked
- * text, spend for an api account, and tokens. Every figure carries its age.
+ * text, spend for an api account, and tokens. Every figure carries its age. A [local] model has no
+ * subscription limits: no warning level, age or windows.
  */
 @Composable
-fun UsageAccount(p: mason.v1.ProviderStatus) {
+fun UsageAccount(p: mason.v1.ProviderStatus, local: Boolean = p.location == "local") {
     val theme = LocalTheme.current
     Column(verticalArrangement = Arrangement.spacedBy(theme.spacingSmall)) {
         val budget = if (p.monthly_budget_usd > 0) ", budget \$${p.monthly_budget_usd.toInt()}/month" else ""
@@ -818,9 +808,11 @@ fun UsageAccount(p: mason.v1.ProviderStatus) {
             fontWeight = FontWeight.SemiBold,
             modifier = Modifier.testTag("usage:${p.name}"),
         )
-        Text("warn at ${(p.warn_at * 100).toInt()}%, overage ${p.overage}$budget", style = theme.small(color = theme.muted))
-        Text(if (p.has_snapshot) p.age else "nothing reported yet", style = theme.small(color = theme.muted))
-        p.windows.forEach { w ->
+        if (!local) {
+            Text("warn at ${(p.warn_at * 100).toInt()}%, overage ${p.overage}$budget", style = theme.small(color = theme.muted))
+            Text(if (p.has_snapshot) p.age else "nothing reported yet", style = theme.small(color = theme.muted))
+        }
+        (if (local) emptyList() else p.windows).forEach { w ->
             Column(Modifier.testTag("usage-window:${p.name}:${w.id}")) {
                 Text("${w.label}: ${windowPercentText(w)}" + (if (w.reported) ", ${w.state}" else ""), style = theme.body())
                 if (w.reported && w.has_percent) {
@@ -1115,24 +1107,8 @@ fun batchSuiteCount(s: mason.v1.BatchSuiteProgress): String {
     return "${grouped(s.done)} of ${if (s.total_expected) "~" else ""}${grouped(s.total)} tests"
 }
 
-private val stepOf = Regex("^step (\\d+) of (\\d+)")
-private val cratesOf = Regex(", (\\d+) of (\\d+) crates")
-
-/**
- * How far a suite's "step K of N (name)" activity has got, 0..1: the steps before K are done, and
- * "A of B crates" says how much of step K is. Null for any other activity ("running").
- */
-fun batchStepFraction(activity: String): Double? {
-    val m = stepOf.find(activity) ?: return null
-    val k = m.groupValues[1].toDouble()
-    val n = m.groupValues[2].toDouble()
-    if (n <= 0.0 || k < 1.0 || k > n) return null
-    val u = cratesOf.find(activity)
-    val inner = if (u != null && u.groupValues[2].toDouble() > 0.0) {
-        minOf(u.groupValues[1].toDouble() / u.groupValues[2].toDouble(), 1.0)
-    } else 0.0
-    return (k - 1 + inner) / n
-}
+/** [mason.monitor.LandingPages.stepFraction]. */
+fun batchStepFraction(activity: String): Double? = mason.monitor.LandingPages.stepFraction(activity)
 
 /** The step bar of a batch's first suite that reports a step; null when none does. */
 fun batchStepBar(g: LandingBatchGroup): Double? =
@@ -1184,6 +1160,7 @@ fun SettingsPage(model: MonitorModel) {
         Text("Settings", style = theme.title())
         // Always drawn, so a save clearing and then setting the notice never moves what is below.
         Text(model.settingsNotice ?: " ", style = theme.body(color = theme.muted), modifier = Modifier.heightIn(min = 20.dp).testTag("settings:notice"))
+        if (model.canHandOff) Section("Agent sessions") { AgentSessionsBody(model) }
         Section("Pipeline review") {
             val r = model.reviewSettings
             if (r == null) Text("Loading the pipeline review.", style = theme.body(color = theme.muted))

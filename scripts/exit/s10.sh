@@ -7,9 +7,12 @@
 #  4. Skip and cancel work through the CLI and leave the right records.
 #  5. Pause holds claims back; alerts follow their conditions; the metric counts it all.
 set -euo pipefail
+# A check that fails says nothing itself: name its line, so a red run can be read.
+trap 'echo "s10: line $LINENO failed: $BASH_COMMAND" >&2' ERR
 . "$(dirname "${BASH_SOURCE[0]}")/../lib/e2e.sh"
 cd "$(git rev-parse --show-toplevel)"
 root=$(mktemp -d /tmp/mason-s10.XXXXXX); daemon=""
+e2e_env "$root"
 cleanup() {
   [ -n "$daemon" ] && kill -9 "$daemon" 2>/dev/null || true
   # Verified before it is killed: a stale pid in a registry may belong to someone else now.
@@ -165,9 +168,12 @@ s=$(m task add "Skip the slow suite" --project worker --explored --body "x" | ta
 wait_slow "$s"
 m --reason "not worth two minutes" task skip "$s" --suite slow
 wait_state "$s" landed 60
-m task show "$s" | grep -E 'tests |debt'
-m task show "$s" | grep -q 'tests     unverified: .*slow: skipped by force'
-m debt list | grep -q "task #$s .*suite:slow"
+shown=$(m task show "$s")
+grep -E 'tests |debt' <<<"$shown"
+grep -q 'tests     unverified: .*slow: skipped by force' <<<"$shown"
+# --all: landing's green of the skipped suite lets the daemon pay the debt at any moment from here.
+debts=$(m debt list --all)
+grep -q "task #$s .*suite:slow" <<<"$debts" || { echo "no debt for suite:slow of task $s:" >&2; echo "$debts" >&2; exit 1; }
 touch "$root/slow.flag"
 c=$(m task add "Cancel me" --project worker --explored --body "x" | task_id)
 wait_slow "$c"
@@ -175,6 +181,9 @@ m --reason "changed my mind" task cancel "$c"
 wait_state "$c" canceled 30
 rm -f "$root/slow.flag"
 echo "== land now and force are recorded as an override and a debt"
+# While another batch is open, land now says it runs beside that one.
+no_open_batch() { local l; l=$(m landing --json) && ! grep -q '"finished_at": null' <<<"$l"; }
+wait_for 60 no_open_batch
 m task land-now "$s" --reason "in a hurry" | tee "$root/ln.out"
 grep -q "recorded. marked; its own batch starts at once" "$root/ln.out"
 # force on a task that has landed is refused

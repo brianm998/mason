@@ -228,19 +228,29 @@ pub fn run_whole_ranked(
     let dir = d.cfg.task_dir(0).join(format!("full-{}", p.id));
     let wt = dir.join("wt");
     let lock = d.repo_lock(pid);
-    {
-        let _g = lock.lock().unwrap_or_else(|e| e.into_inner());
-        git::remove_worktree(&p.path, &wt);
-        git::run(
-            &p.path,
-            &["worktree", "add", "--detach", &wt.to_string_lossy(), &tip],
-        )
-        .map_err(|e| e.to_string())?;
-    }
-    if let Err(e) = crate::jobs::setup_own_checkout(&def, &wt) {
-        let _g = lock.lock().unwrap_or_else(|e| e.into_inner());
-        git::remove_worktree(&p.path, &wt);
-        return Err(e);
+    // A step host outlives its daemon (#4856). One an earlier daemon left running in this
+    // checkout keeps it when it is of this commit, and the run below attaches to it; one of
+    // another commit is stopped before the tree goes.
+    let keep = full_host_running(d, &p.id)
+        && git::run(&wt, &["rev-parse", "HEAD"]).is_ok_and(|head| head.trim() == tip);
+    if !keep {
+        {
+            let _g = lock.lock().unwrap_or_else(|e| e.into_inner());
+            for prefix in full_host_prefixes(&p.id) {
+                d.stop_hosts(&prefix);
+            }
+            git::remove_worktree(&p.path, &wt);
+            git::run(
+                &p.path,
+                &["worktree", "add", "--detach", &wt.to_string_lossy(), &tip],
+            )
+            .map_err(|e| e.to_string())?;
+        }
+        if let Err(e) = crate::jobs::setup_own_checkout(&def, &wt) {
+            let _g = lock.lock().unwrap_or_else(|e| e.into_inner());
+            git::remove_worktree(&p.path, &wt);
+            return Err(e);
+        }
     }
     let who = Who {
         d: d.clone(),
@@ -329,7 +339,8 @@ pub fn run_whole_ranked(
         }
         out.suites.push(part);
     }
-    {
+    // A daemon that is stopping leaves its hosts running: the tree stays for the next one.
+    if !full_host_running(d, &p.id) {
         let _g = lock.lock().unwrap_or_else(|e| e.into_inner());
         git::remove_worktree(&p.path, &wt);
     }
@@ -350,6 +361,21 @@ pub fn run_whole_ranked(
         return Err(why);
     }
     Ok(out)
+}
+
+/// What the ids of a project's full-test step hosts start with: first attempts and reruns.
+fn full_host_prefixes(project: &str) -> [String; 2] {
+    ["u", "r"].map(|tag| format!("full-{project}-{tag}"))
+}
+
+/// Is a step host of the project's full test still running its command?
+fn full_host_running(d: &Daemon, project: &str) -> bool {
+    let prefixes = full_host_prefixes(project);
+    mason_step_host::registry::Registry::new(d.cfg.hosts_dir())
+        .scan_where(|id| prefixes.iter().any(|p| id.starts_with(p.as_str())))
+        .unwrap_or_default()
+        .iter()
+        .any(|h| h.state == mason_step_host::registry::HostState::Running)
 }
 
 /// The name a CI debt's scope carries: the workflow when the CI system names one, else `ci`.

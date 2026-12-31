@@ -21,6 +21,8 @@ pub(super) struct Ran {
     pub(super) timed_out: bool,
     /// The stall watcher killed the tree: why.
     pub(super) stalled: Option<String>,
+    /// What feedback says of the stack dump taken when the run wrote no output (s4860).
+    pub(super) stacks: Option<String>,
     /// How long the command ran, from its host's own records (so a run collected late, after
     /// a daemon restart, is not counted as instant). `None` when they cannot be read.
     pub(super) ran_ms: Option<u64>,
@@ -1244,10 +1246,13 @@ fn run_hosted_resuming_unchecked(
     // as its own step here has none when it goes remote: the build comes first in the command.
     // Held until this function returns, so for the whole local run.
     let mut fallback: Option<crate::sched::Lease> = None;
-    // A batch's run that was to go elsewhere and ends up here has had no build (#4153).
-    let unbuilt: Option<String> = crate::batch_home::batch_of(id)
-        .and(place)
-        .filter(|(task, _)| task.is_none() && !cover.base)
+    // A run that was to go elsewhere and ends up here has had no build: a landing batch's
+    // (#4153), or a task's, whose test step left the build to the remote command (#4873). One
+    // already built in this checkout is not built again.
+    let unbuilt: Option<String> = place
+        .filter(|(task, _)| {
+            !cover.base && (task.is_some() || crate::batch_home::batch_of(id).is_some())
+        })
         .and_then(|(_, s)| s.build.clone())
         .filter(|b| b != cmd);
     // A node returns the same `Ran` GitHub does (`run_on_node`, the multi-machine plan).
@@ -1517,10 +1522,22 @@ fn run_hosted_resuming_unchecked(
             run,
             None,
             th,
-            env.clone(),
+            with_memory_limit(env.clone(), place.map(|(_, s)| s)),
             None,
             &held,
         )?;
+        if let (Some((Some(task), suite)), Some(run)) = (place, run) {
+            let _ = d.store.put_step_phase(&mason_store::StepPhase {
+                task: task.0,
+                run: run.0,
+                suite: suite.name.clone(),
+                phase: "build".to_string(),
+                start_ms: from,
+                end_ms: now_ms(),
+                granted: None,
+                wanted: None,
+            });
+        }
         if let Some((round, suite)) = batch_round.zip(watch) {
             crate::batch_suite::hosted_segment(
                 &d.store,
@@ -1776,6 +1793,7 @@ fn stopped_here(stop: Stop) -> Ran {
         stop,
         timed_out: false,
         stalled: None,
+        stacks: None,
         ran_ms: None,
         narrowed: false,
         resumed: None,
@@ -2048,6 +2066,7 @@ pub(super) fn run_remote(
                 },
                 timed_out: false,
                 stalled: None,
+                stacks: None,
                 ran_ms: None,
                 narrowed: false,
                 resumed: None,
@@ -2245,6 +2264,7 @@ pub(super) fn run_on_node(
             },
             timed_out: false,
             stalled: None,
+            stacks: None,
             ran_ms: None,
             narrowed: false,
             resumed: None,
@@ -2312,6 +2332,7 @@ pub(super) fn remote_ran(mut f: crate::remote::Finished, suite: Option<&Suite>) 
         stop: Stop::No,
         timed_out: f.timed_out,
         stalled: None,
+        stacks: None,
         ran_ms: f.ran_ms,
         narrowed: false,
         resumed: None,
@@ -2415,7 +2436,8 @@ pub(super) fn run_hosted_once(
             heartbeat: d.cfg.heartbeat,
             agent: false,
         };
-        spawn_host(&o).map_err(|e| HostedErr::Other(format!("cannot start `{cmd}`: {e}")))?;
+        crate::taskcache::spawn_in_build_dir(d, project.as_ref(), cwd, &dir, || spawn_host(&o))
+            .map_err(|e| HostedErr::Other(format!("cannot start `{cmd}`: {e}")))?;
         if !key.is_empty() {
             let _ = std::fs::write(host_key_file(&dir), key);
         }
@@ -2609,6 +2631,7 @@ pub(super) fn run_hosted_once(
         timed_out: why.load(Ordering::SeqCst) == 1
             && mason_step_host::registry::ran_past(limit, &dir),
         stalled: stall.as_ref().and_then(|w| w.stalled()),
+        stacks: stall.as_ref().and_then(|w| w.stacks()),
         ran_ms: match (
             mason_step_host::registry::HostInfo::read(&dir),
             mason_step_host::registry::ExitRecord::read(&dir),
@@ -3054,10 +3077,6 @@ pub(super) fn run_on_base(
             remove_results(&wt, f);
         }
         let id = format!("{}-{tag}-{}", who.id_prefix, suite.name);
-        // The develop comparison's directory (`base-<suite>`) is never a task's: prepare it (#556).
-        if let Some(p) = who.project_cfg().filter(|_| build.is_none()) {
-            crate::taskcache::prepare_for_build(&who.d, &p, &wt, now_ms());
-        }
         let ran = run_hosted(
             &who.d,
             &who.project,
@@ -3697,6 +3716,7 @@ pub(crate) fn run_alone_until(
         unfinished: Default::default(),
         network: None,
         timed_out: Default::default(),
+        ci_failing: Default::default(),
         cut_logs: Default::default(),
         passed: Default::default(),
         test_report: Default::default(),
@@ -4295,13 +4315,11 @@ pub(super) fn run_build_once(
     cwd: &Path,
 ) -> Built {
     let limit = suite.timeout.unwrap_or(Duration::from_secs(1800));
-    // Object sets of older crate hashes pile up in a build directory (#476). Every directory a
-    // build runs in is prepared: a task's, a landing slot's, `wt`'s (#556).
-    if let Some(p) = who.project_cfg() {
-        crate::taskcache::prepare_for_build(&who.d, &p, cwd, now_ms());
-        if let Some((task, _)) = who.task {
-            crate::taskcache::prune_task_objects(&who.d, &p, task.0, now_ms());
-        }
+    // Object sets of older crate hashes pile up in a build directory (#476). The directory
+    // `cwd` builds in is prepared as the host starts ([`crate::taskcache::spawn_in_build_dir`]);
+    // a task's own, which may be another, here.
+    if let (Some(p), Some((task, _))) = (who.project_cfg(), who.task) {
+        crate::taskcache::prune_task_objects(&who.d, &p, task.0, now_ms());
     }
     forget_other_builds(cwd);
     let counting = crate::buildfeed::Building::of(&suite.name);
@@ -6265,7 +6283,14 @@ pub(super) enum End {
 /// cargo-workspace run on this tree. Only a run that passed gives one, from its parsed cases: `ok`
 /// for each pass, `ignored` for each case that did not run, so a filter matching one is never
 /// credited. A red, reused, unparsed or empty run gives none: the scripts then run whole.
-pub(super) fn cargo_run_log(res: &SuiteRun) -> Option<String> {
+///
+/// `tree` is the full name of every test the tree holds, once per test. One the run has no case
+/// for (the run was narrowed, a test group or a member's pass left it out) is `ignored` too:
+/// a filter such as `module::` must not be answered by the part of the module that ran.
+pub(super) fn cargo_run_log<'a>(
+    res: &SuiteRun,
+    tree: impl IntoIterator<Item = &'a str>,
+) -> Option<String> {
     let SuiteRun::Done {
         outcome: SuiteOutcome::Proven,
         results: Some(r),
@@ -6276,6 +6301,8 @@ pub(super) fn cargo_run_log(res: &SuiteRun) -> Option<String> {
     };
     let mut out = String::new();
     let mut passed = false;
+    // How often each name has a line: two packages may each hold a test of one name.
+    let mut listed: std::collections::HashMap<&str, usize> = Default::default();
     // A case answered from another run did not run here: it is no proof for this tree's log.
     for c in r.cases.iter().filter(|c| !c.credited) {
         let word = match c.status {
@@ -6290,6 +6317,13 @@ pub(super) fn cargo_run_log(res: &SuiteRun) -> Option<String> {
             continue;
         }
         out.push_str(&format!("test {} ... {word}\n", c.name));
+        *listed.entry(c.name.as_str()).or_default() += 1;
+    }
+    for name in tree {
+        match listed.get_mut(name) {
+            Some(n) if *n > 0 => *n -= 1,
+            _ => out.push_str(&format!("test {name} ... ignored\n")),
+        }
     }
     passed.then_some(out)
 }
@@ -6345,6 +6379,7 @@ pub(crate) fn run_over(
         unfinished: Default::default(),
         network: None,
         timed_out: Default::default(),
+        ci_failing: Default::default(),
         cut_logs: Default::default(),
         passed: Default::default(),
         test_report: Default::default(),
@@ -6478,7 +6513,8 @@ pub(crate) fn run_over(
         );
         if here && name == CARGO_SUITE {
             let file = log_dir.join(format!("{id_prefix}-cargo-run-names.log"));
-            let text = cargo_run_log(&res);
+            let tree = crate::filtercheck::universe(wt).tests;
+            let text = cargo_run_log(&res, tree.iter().map(|k| k.full.as_str()));
             let written = text
                 .as_deref()
                 .is_some_and(|t| std::fs::write(&file, t).is_ok());
@@ -6741,6 +6777,7 @@ mod lossy_tests {
             stop: Stop::No,
             timed_out: false,
             stalled: None,
+            stacks: None,
             ran_ms: None,
             narrowed: false,
             resumed: None,
@@ -6799,6 +6836,7 @@ mod remote_tests {
             stop: Stop::No,
             timed_out: false,
             stalled: None,
+            stacks: None,
             ran_ms: Some(12_000),
             narrowed: false,
             resumed: None,
@@ -7688,8 +7726,24 @@ mod cargo_run_log_tests {
             vec![("x::a", Status::Pass), ("x::b", Status::Skip)],
         );
         assert_eq!(
-            cargo_run_log(&r).as_deref(),
+            cargo_run_log(&r, ["x::a", "x::b"]).as_deref(),
             Some("test x::a ... ok\ntest x::b ... ignored\n")
+        );
+    }
+
+    #[test]
+    fn a_test_the_run_left_out_is_listed_as_not_run() {
+        let r = done(
+            SuiteOutcome::Proven,
+            vec![("x::a", Status::Pass), ("y::a", Status::Pass)],
+        );
+        // `x::b` was left out, and so was the second package's `y::a`.
+        assert_eq!(
+            cargo_run_log(&r, ["x::a", "x::b", "y::a", "y::a"]).as_deref(),
+            Some(
+                "test x::a ... ok\ntest y::a ... ok\ntest x::b ... ignored\n\
+                 test y::a ... ignored\n"
+            )
         );
     }
 
@@ -7699,18 +7753,18 @@ mod cargo_run_log_tests {
             SuiteOutcome::Proven,
             vec![("x::a", Status::Fail("no".into()))],
         );
-        assert!(cargo_run_log(&red).is_none());
+        assert!(cargo_run_log(&red, []).is_none());
         let reused = SuiteRun::Done {
             outcome: SuiteOutcome::Reused,
             results: None,
             notes: vec![],
         };
-        assert!(cargo_run_log(&reused).is_none());
+        assert!(cargo_run_log(&reused, []).is_none());
         let failed = done(SuiteOutcome::Failed, vec![("x::a", Status::Pass)]);
-        assert!(cargo_run_log(&failed).is_none());
+        assert!(cargo_run_log(&failed, []).is_none());
         let none = done(SuiteOutcome::Proven, vec![("x::a", Status::Skip)]);
-        assert!(cargo_run_log(&none).is_none());
+        assert!(cargo_run_log(&none, []).is_none());
         let empty = done(SuiteOutcome::Proven, vec![]);
-        assert!(cargo_run_log(&empty).is_none());
+        assert!(cargo_run_log(&empty, []).is_none());
     }
 }

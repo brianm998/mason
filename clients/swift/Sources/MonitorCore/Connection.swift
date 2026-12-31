@@ -47,6 +47,8 @@ public final class MonitorConnection {
     private let decode: MessageDecoder
     private var timing: ConnectionTiming
     private var socket: MonitorSocket?
+    /// The newest write on `socket`; the next one waits for it, so messages go out in order.
+    private var lastWrite: Task<Void, Never>?
     private var running = false
     private var nextId = 1
     let liveness = Liveness()
@@ -137,8 +139,10 @@ public final class MonitorConnection {
     /// One connection, from open to the first failure. Returns by throwing.
     private func session(welcomed: inout Bool) async throws {
         guard let info = await findDaemon() else { throw Down.noDaemon }
+        model.daemonIsRemote = info.host != nil
         let s = makeSocket()
         socket = s
+        lastWrite = nil
         s.open(info: info)
         defer { s.close() }
         let box = WelcomeBox()
@@ -244,7 +248,7 @@ public final class MonitorConnection {
         if !model.visible { views = [.header, .sidebar] }
         else { switch model.page {
         case .task(let id): views.append(.taskDetail); taskId = id
-        case .landing: views.append(.landing)
+        case .landing, .landingQueue: views.append(.landing)
         case .landed: views.append(.landed)
         case .projects: views.append(contentsOf: [.projects, .landing])
         case .timeline: views.append(.timeline)
@@ -311,9 +315,13 @@ public final class MonitorConnection {
 
     /// `notSent` is called when the message was not handed to the socket: at once without one,
     /// later when the send fails.
+    /// Each send starts only when the one before it has ended: two sends started side by side can
+    /// reach the socket in either order, and the daemon keeps whichever subscription arrives last (#4635).
     private func write(_ m: Mason_V1_ClientMessage, notSent: (@MainActor () -> Void)? = nil) {
         guard let t = socket, let text = try? m.jsonString() else { notSent?(); return }
-        Task {
+        let before = lastWrite
+        lastWrite = Task {
+            await before?.value
             do { try await t.send(text) } catch { notSent?() }
         }
     }

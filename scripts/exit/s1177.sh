@@ -1,5 +1,6 @@
 #!/usr/bin/env bash
 # SPDX-License-Identifier: GPL-3.0-or-later
+# mason: alone
 # s1177 exit test: the diagnosis card on a failed task and the context field on every decision
 # card (#1046). The daemon forwards `context`; MonitorCore and the Compose core build the answer
 # request and choose the failed page; both clients' features lists name the new features.

@@ -205,7 +205,8 @@ message Command {
 
 // One owner command of the release runner. `action` is start, cancel, retry, watch,
 // clear-failed or last-attempt; later release commands add actions, not messages. `id` is a
-// build's record id or tag (cancel, retry, watch). A refusal's reason is the answer's error.
+// build's record id or tag (cancel, retry, watch). night-first, night-skip and night-clear are
+// the owner's requests for one release night, for `projects` in that order (#4292). A refusal's reason is the answer's error.
 message ReleaseCommand {
   string action = 1;
   string project = 2;
@@ -222,6 +223,7 @@ message ReleaseCommand {
   string plan = 10;
   string answer = 11;
   string plan_action = 12;
+  repeated string projects = 13;
 }
 
 // `action` is `start` (open a CI setup session) or `open` (show the open one). `project` is the
@@ -960,6 +962,10 @@ message OwnerSessionInfo {
   bool working = 5;
   // "task" now; a session with no task has another kind.
   string kind = 6;
+  // The app the session is open in ("Claude" or "Codex") while it is handed off, else "".
+  string handoff_app = 7;
+  // When it was handed off (0: it is not).
+  uint64 handoff_ms = 8;
 }
 
 message BlockerLink {
@@ -1086,6 +1092,10 @@ message ActiveSession {
   bool working = 5;
   // The agent has said its piece and waits for the owner.
   bool waiting = 6;
+  // The app the session is open in ("Claude" or "Codex") while it is handed off, else "".
+  string handoff_app = 7;
+  // When it was handed off (0: it is not).
+  uint64 handoff_ms = 8;
 }
 
 // What the daemon found the last time it looked at its update channel.
@@ -2410,6 +2420,36 @@ message ProjectLanding {
   // #4280: why the landing settings do not load; empty when they do. `mode` carries the same
   // text for older clients.
   string mode_error = 19;
+  // "2 fixed tests being confirmed on develop (#7 17/20, #9 1/20)" (#4728): quarantined tests on
+  // probation, which `develop_red` leaves out. Empty when there are none.
+  string develop_confirming = 20;
+  // The base branch's flaky tests (decision 4575): a warning beside the verdict, which
+  // `develop_red` leaves out. Absent when there are none.
+  FlakyTests develop_flaky = 21;
+}
+
+// The tests of a base branch that are quarantined as flaky and not on probation.
+message FlakyTests {
+  // "4 flaky tests being fixed on develop (#7, #9)", with the tests that have no open fix task
+  // counted apart. It never says that the base is green.
+  string line = 1;
+  repeated FlakyTest tests = 2;
+}
+
+message FlakyTest {
+  string suite = 1;
+  string test = 2;
+  // Distinct tasks or base commits it flaked in during the last 7 days.
+  uint32 flakes = 3;
+  uint64 last_seen_ms = 4;
+  // The open fix task; 0: none.
+  uint64 fix_task = 5;
+  // That task's state; empty when there is none.
+  string fix_state = 6;
+  // `race`, `test`, `outside` or `unknown`.
+  string cause = 7;
+  // A person quarantined it.
+  bool by_person = 8;
 }
 
 // A project's testing pause as the landing card shows it (#2814).
@@ -2459,6 +2499,9 @@ message ProjectCard {
   TestingPauseState testing_pause = 12;
   // The base branch's latest CI (task 3061).
   CiStatus ci = 13;
+  // As in `ProjectLanding`.
+  FlakyTests develop_flaky = 14;
+  string develop_confirming = 15;
 }
 
 // `green`, `running`, `red`, `rerunning`, `unknown` or `none` (no CI configured).
@@ -2932,6 +2975,84 @@ message ProviderStatus {
   string level = 41;
   // One sentence for hover and accessibility: "Running low: 5-hour 82%, resets 1 h 10 m."
   string level_text = 42;
+  // Task 4594: new work is held back for pacing while `availability` stays "accepting".
+  bool paced = 43;
+  // The daemon's sentence for the pacing state: why new work is held back, or, when `paced` is
+  // false, why pacing is set aside (the other accounts are out). "" when there is none.
+  string pacing_text = 44;
+  // While the account is out and sessions moved off it: the sentence saying how many and where.
+  string moved_text = 45;
+}
+
+// `GET /providers/live` (task 4743): what each local model account's server, process and GPU do
+// now. A figure is there only with its `has_*` flag; one nobody gave is absent, never 0.
+message ProviderLiveView {
+  repeated ProviderLive providers = 1;
+}
+
+// One point of the last 10 minutes.
+message ProviderLivePoint {
+  uint64 at_ms = 1;
+  bool has_gpu = 2;
+  double gpu_percent = 3; // the server process's share of the GPU
+  bool has_cpu = 4;
+  double cpu_percent = 5; // the server process's share of the whole machine
+}
+
+message ProviderLive {
+  string name = 1;
+  bool up = 2;
+  string down_reason = 3; // why the server is not answering; "" when up
+  uint64 at_ms = 4;       // when the figures were read
+  string age = 5;         // "just now", "as of 2 min ago"
+  // The server's own figures.
+  bool has_model_loaded = 6;
+  bool model_loaded = 7;
+  repeated string loaded_models = 8;
+  bool has_uptime = 9;
+  uint64 uptime_seconds = 10;
+  bool has_requests_running = 11;
+  uint32 requests_running = 12;
+  bool has_requests_waiting = 13;
+  uint32 requests_waiting = 14;
+  bool has_memory_used = 15;
+  uint64 memory_used_bytes = 16;
+  bool has_memory_max = 17;
+  uint64 memory_max_bytes = 18;
+  bool has_generation_tps = 19;
+  double generation_tps = 20; // the server's own average, tokens a second
+  bool has_prompt_tps = 21;
+  double prompt_tps = 22;
+  bool has_last_generation_tps = 23;
+  double last_generation_tps = 24; // over the last finished stretch, from the server's totals
+  bool has_last_prompt_tps = 25;
+  double last_prompt_tps = 26;
+  bool has_cache_share = 27;
+  double cache_share = 28; // 0 to 1: how much of the prompt came from the cache
+  // The server's process and its children, on this machine only.
+  bool has_cpu = 29;
+  double cpu_percent = 30; // of the whole machine
+  double cpu_cores_used = 31;
+  uint32 cores = 32;
+  bool has_process_memory = 33;
+  uint64 process_memory_bytes = 34;
+  bool has_gpu = 35;
+  double gpu_percent = 36;
+  string not_measured_reason = 37; // why the process figures are absent; "" otherwise
+  bool has_machine_gpu = 38;
+  double machine_gpu_percent = 39; // this machine's `Device Utilization %`
+  // The current session's context.
+  bool has_context = 40;
+  uint64 context_used = 41;
+  uint64 context_limit = 42; // the account's `context`; 0 when it has none
+  // Other accounts served by the same process: its CPU and GPU figures are not split.
+  repeated string shared_with = 43;
+  repeated ProviderLivePoint points = 44; // oldest first
+  // Task 4779: the owner can stop and start this server (the account names a `service`).
+  bool can_control = 45;
+  string server_state = 46; // "running" | "starting" | "stopping" | "stopped" | "failed"; "" without `service`
+  string server_note = 47;  // one sentence: "stops when 1 session has ended", "did not start: ..."
+  uint32 sessions_running = 48;
 }
 
 // One task on an account (task 2179).
@@ -3387,6 +3508,49 @@ message ReleasesView {
   // names no project or several; each is the view that project alone would get. Empty for a
   // subscription naming exactly one project.
   repeated ReleasesView projects = 6;
+  // The night across every project (task 4299), the same whichever project is selected; unset
+  // while the nightly scheduler is off. Only the outer view carries it.
+  ReleaseNight night = 7;
+}
+
+// One train in tonight's order.
+message ReleaseNightRow {
+  uint32 position = 1;
+  string project = 2;
+  string train = 3;
+  // The project, or `project/train` when the project has several rows.
+  string name = 4;
+  // Tickets landed since the last ready build.
+  uint64 tickets = 5;
+  // Whole days since the last ready build; unset when there is none.
+  optional uint32 days_since_ready = 6;
+  // `planned`, `starting`, `waiting`, `skipped`, `done`, `unknown`, `would start`, `running`,
+  // or the outcome of tonight's build.
+  string state = 7;
+  string reason = 8;
+  // The expected or latest start in words; empty when there is none.
+  string start = 9;
+  // The owner's request for this night: `first`, `skip` or empty.
+  string request = 10;
+  // True on the first row of each project: its First, Skip and Undo act on the whole project.
+  bool controls = 11;
+}
+
+message ReleaseNight {
+  // `watch` or `on`.
+  string mode = 1;
+  // Local times of the window, `HH:MM`.
+  string opens = 2;
+  string closes = 3;
+  // Whether the window is open now.
+  bool open = 4;
+  // The card's heading line.
+  string heading = 5;
+  // In `watch`, that nothing is really started; else empty.
+  string note = 6;
+  repeated ReleaseNightRow rows = 7;
+  // One line for each outcome of the last night that has ended.
+  repeated string last_night = 8;
 }
 
 message ReleaseStepView {

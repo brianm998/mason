@@ -1,5 +1,6 @@
 #!/usr/bin/env bash
 # SPDX-License-Identifier: GPL-3.0-or-later
+# mason: alone
 # s64 exit test: LLM usage is recorded and shown (windows with resets, overage,
 # spend, tokens by project/task/step/model), kept across a restart with its age,
 # and `mason usage --json` is the view. Then the usage page of both monitors is
@@ -29,6 +30,7 @@ root=$(mktemp -d /tmp/mason-s64.XXXXXX); daemon=""
 cleanup() { [ -n "$daemon" ] && kill -9 "$daemon" 2>/dev/null || true; rm -rf "$root"; }
 trap cleanup EXIT
 . scripts/lib/e2e.sh
+e2e_env "$root"
 e2e_build --features mason-daemon/test-config --workspace --bins
 bin=target/debug
 mkdir -p "$root/d" "$root/c"

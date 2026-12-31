@@ -2165,6 +2165,7 @@ fn wait_after_pickup(
     waiting: &dyn Fn(&str),
 ) -> Shared {
     use crate::remote as rm;
+    let _waiting = check_owner(id).map(|(t, _)| d.check_trace.wait(t, "a GitHub runner"));
     let project = rm::project_of(d, &spec.cwd).unwrap_or_default();
     let pickup = rm::remote_cfg(d, &project)
         .map_or(spec.limit, |cfg| Duration::from_secs(cfg.pickup_timeout_s));
@@ -2292,11 +2293,18 @@ fn collect_placed(
     let (mut rest, mut since) = (Duration::ZERO, std::time::Instant::now());
     let mut failed = 0u32;
     let mut no_runner_since: Option<Instant> = None;
+    // What the check's watchdog is told (#4812).
+    let task_of_check = check_owner(id).map(|(t, _)| t);
+    let commanding = || task_of_check.map(|t| d.check_trace.command(t));
+    let mut resting = None;
     loop {
         if since.elapsed() >= rest {
+            drop(resting.take());
+            let out = commanding();
             if let Some(r) = node_check(d, spec, id, progress, grant.node(), grant, node_failed) {
                 return r;
             }
+            drop(out);
             // Also a check that was never on a node: a run bound for GitHub with no lease behind it
             // asks for its runner units here, before anything is pushed (#3116).
             if own.is_none()
@@ -2357,6 +2365,7 @@ fn collect_placed(
                                 &label,
                             ) {
                                 let g = crate::remote::Grant::of(l);
+                                let _out = commanding();
                                 if let Some(r) =
                                     node_check(d, spec, id, progress, g.node(), &g, node_failed)
                                 {
@@ -2381,15 +2390,18 @@ fn collect_placed(
             {
                 return wait_after_pickup(d, spec, id, progress, active_grant, waiting);
             }
+            let out = commanding();
             if let Some(r) = remote_check(d, spec, id, progress, active_grant, None, node_failed) {
                 return r;
             }
+            drop(out);
             // GitHub gave the check back (it waited too long for a runner): a node with room takes it
             // before this machine does.
             if runs_on_github(d, spec).is_some() {
                 let project = crate::remote::project_of(d, &spec.cwd);
                 let suite = spec.place.as_ref().map(|(_, s)| &**s);
                 if let Some(room) = project.and_then(|p| crate::nodes::best_room(d, &p, suite)) {
+                    let _out = commanding();
                     if let Some(r) =
                         node_check(d, spec, id, progress, Some(room.nid), grant, node_failed)
                     {
@@ -2445,8 +2457,12 @@ fn collect_placed(
         if let Some(r) = placement_interrupted(d, spec, id) {
             return r;
         }
+        if resting.is_none() {
+            resting = task_of_check.map(|t| d.check_trace.wait(t, "a node or a GitHub runner"));
+        }
         std::thread::sleep(step);
     }
+    drop(resting);
     // Meant for GitHub but sent here (`fallback = "local"`): it skipped this machine's queue,
     // so it takes the slots it holds when placed here before it starts, under the same limits
     // and CPU and thermal holds as any local run. What the caller's lease already holds is not
@@ -2546,12 +2562,16 @@ fn collect_placed(
             heartbeat: d.cfg.heartbeat,
             agent: false,
         };
-        spawn_host(&o).map_err(|e| format!("cannot start the command: {e}"))?;
+        crate::taskcache::spawn_in_build_dir(d, project.as_ref(), &spec.cwd, &dir, || {
+            spawn_host(&o)
+        })
+        .map_err(|e| format!("cannot start the command: {e}"))?;
         write_holds(&dir, spec);
     }
     let started = HostInfo::read(&dir).map_or_else(|_| now_ms(), |i| i.started_ms);
     // Listed as running here until this returns (#1155).
     let _running = crate::running::start(&hosts, local_run(d, spec, id, started));
+    let _out = check_owner(id).map(|(t, _)| d.check_trace.command(t));
     let deadline = started.saturating_add(spec.limit.as_millis() as u64);
     // Stop it when the limit, counted from the host's start, has passed.
     let done = Arc::new(AtomicBool::new(false));

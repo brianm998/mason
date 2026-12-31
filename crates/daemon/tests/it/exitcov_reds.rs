@@ -42,8 +42,8 @@ min_tests = 1
 level = "unit"
 "#;
 
-struct X {
-    w: W,
+pub(crate) struct X {
+    pub(crate) w: W,
     /// One line per script run without instrumentation.
     ran: PathBuf,
     _tmp: tempfile::TempDir,
@@ -53,7 +53,7 @@ fn path(id: &str) -> String {
     format!("scripts/exit/{id}.sh")
 }
 
-fn world_of(scripts: &[(&str, &str)]) -> X {
+pub(crate) fn world_of(scripts: &[(&str, &str)]) -> X {
     let tmp = tempfile::tempdir().unwrap();
     let ran = tmp.path().join("ran");
     let runner = format!(
@@ -94,7 +94,7 @@ impl X {
     }
 
     /// The coverage run of `scripts` failed with `why`.
-    fn wave_failed(&self, scripts: &[(&str, &str)], why: &str) {
+    pub(crate) fn wave_failed(&self, scripts: &[(&str, &str)], why: &str) {
         let mut m = ExitMap {
             commit: self.tip(),
             ..ExitMap::default()
@@ -114,7 +114,7 @@ impl X {
     }
 
     /// Confirm what waits, and wait until nothing does.
-    fn confirm(&self) {
+    pub(crate) fn confirm(&self) {
         confirm_pending(&self.w.d);
         wait_for("every suspect to have a verdict", 240, || {
             records(&self.w.d).values().all(|r| r.verdict.is_some())
@@ -135,7 +135,7 @@ impl X {
             .and_then(|r| r.verdict)
     }
 
-    fn entries(&self) -> Vec<mason_store::LedgerRow> {
+    pub(crate) fn entries(&self) -> Vec<mason_store::LedgerRow> {
         self.w.d.store.ledger().unwrap()
     }
 

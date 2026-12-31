@@ -116,6 +116,18 @@ class MonitorModel(
     var providerPolicy by mutableStateOf("")
     var providerRouting by mutableStateOf("")
     var providerNotice by mutableStateOf<String?>(null)
+    /** The live figures of the local model accounts (`GET /providers/live`). */
+    val providerLive = ProviderLiveStore()
+    /**
+     * The wait between two asks of the live view. It waits off the caller's dispatcher: a wait on the
+     * composition's clock would keep a UI test of the page from ever going idle.
+     */
+    var providerLivePause: suspend () -> Unit = {
+        kotlinx.coroutines.withContext(kotlinx.coroutines.Dispatchers.Default) { kotlinx.coroutines.delay(5_000) }
+    }
+    /** An account is, or was last listed as, a local model: there are live figures to keep asking for. */
+    val hasLocalProviders: Boolean
+        get() = providerLive.listsAccounts || usage?.providers.orEmpty().any { it.location == "local" }
     /** The Provider settings dialog: open or not, and each account's model view as last read. */
     var providerSettingsOpen by mutableStateOf(false)
     val providerModels = androidx.compose.runtime.mutableStateMapOf<String, ProviderModels>()
@@ -496,7 +508,10 @@ class MonitorModel(
             val changed = v != projectState
             projectState = v
             attentionSeen = null
-            if (changed) clearProjectScoped()
+            if (changed) {
+                clearProjectScoped()
+                subscribe?.invoke() // here, so no caller can leave the cleared views unasked for
+            }
         }
     private var projectState by mutableStateOf("")
     /** Called when something new needs the owner and the monitor is not muted: a task asked a
@@ -553,6 +568,26 @@ class MonitorModel(
         private set
     /** Starts a terminal running this argument vector; false when it could not. The app sets it. */
     var launcher: ((List<String>) -> Boolean)? = null
+    /** Runs `mason` to its end and returns what it said; blocking. The desktop app sets it. */
+    var cliRunner: ((List<String>) -> CliResult)? = null
+    /** Settings, Agent sessions: kept in this monitor's preferences and applied at once. */
+    var sessionTarget by mutableStateOf(SessionTarget.of(prefs.string(KEY_SESSION_TARGET)))
+        private set
+    /** The window registry tells the other windows' models. */
+    internal var sessionTargetChanged: (() -> Unit)? = null
+    fun chooseSessionTarget(target: SessionTarget) {
+        if (target == sessionTarget) return
+        sessionTarget = target
+        prefs.setString(KEY_SESSION_TARGET, target.wire)
+        sessionTargetChanged?.invoke()
+    }
+    internal fun reloadSessionTarget() { sessionTarget = SessionTarget.of(prefs.string(KEY_SESSION_TARGET)) }
+    /** The one line about the last session asked for, shown where the button was pressed. */
+    var handoffNotice by mutableStateOf<HandoffNotice?>(null)
+    /** Sessions asked for and not answered yet. */
+    internal val handingOff = HashMap<Long, HandoffRequest>()
+    /** Tasks whose Chat was confirmed beside a running step. */
+    private val confirmedChats = HashSet<Long>()
     /** Where process launches run. The app sets a worker pool; the default runs inline. */
     var background: java.util.concurrent.Executor = java.util.concurrent.Executor { it.run() }
     /** Where results of [background] work come back (the UI thread). The app sets it; the default runs inline. */
@@ -575,6 +610,10 @@ class MonitorModel(
 
     /** The project whose "set up releases?" confirmation is showing (#1692); null: none is. */
     var releaseSetupAsk by mutableStateOf<String?>(null)
+    /** The daemon's answer to the last request on the Tonight card (task 4299). */
+    var releaseNightAnswer by mutableStateOf<String?>(null)
+    /** The "set up CI?" confirmation that is showing; null: none is. */
+    var ciSetupAsk by mutableStateOf<CiSetupAsk?>(null)
     var ownerSession by mutableStateOf<OwnerSessionTranscript?>(null)
     var ownerSessionError by mutableStateOf<String?>(null)
 
@@ -1268,6 +1307,7 @@ class MonitorModel(
     fun closeOwnerSession() {
         keepQueuedChat()
         chatRefreshing = false
+        if (handoffNotice?.session == ownerSessionDialog) handoffNotice = null
         ownerSessionDialog = null
         ownerSession = null
         ownerSessionError = null
@@ -1389,6 +1429,8 @@ class MonitorModel(
         chatKept.clear()
         chatSent.clear()
         chatRefreshing = false
+        handingOff.clear()
+        handoffNotice = null
     }
 
     /**
@@ -1472,6 +1514,7 @@ class MonitorModel(
 
     /** The task page's Chat button: open the task's session (or create it) and show it. */
     fun openTaskChat(task: Long, confirm: Boolean = false) {
+        if (confirm) confirmedChats.add(task) else confirmedChats.remove(task)
         chatStepRunning = null
         chatOpenError = null
         raw("POST", "/tasks/$task/owner-session", id = "osession-open:$task", json = if (confirm) "{\"confirm\":true}" else "{}")
@@ -1493,14 +1536,14 @@ class MonitorModel(
     fun startReview() {
         val p = reviewPopup?.takeIf { it.canStart } ?: return
         reviewPopup = p.copy(starting = true, error = null)
-        raw("POST", "/sessions/review", id = "review-start", json = p.body)
+        raw("POST", "/sessions/review", id = "review-start", json = p.body(start = !opensInNativeApp))
     }
 
     /** The Review tab found a review chat already open: show it. */
     fun openReviewChat() {
         val id = reviewPopup?.openSession ?: return
-        reviewPopup = null
-        openOwnerSession(id)
+        if (!opensInNativeApp) reviewPopup = null
+        openSession(id, SessionOrigin.Review, kind = "review")
     }
 
     fun changeReview(f: (ReviewPopup) -> ReviewPopup) { reviewPopup = reviewPopup?.let(f) }
@@ -1511,8 +1554,10 @@ class MonitorModel(
         if (r.id == "review-start") {
             val opened = if (r.ok) OwnerSessionOpened.parse(r.json) else null
             if (opened != null) {
-                reviewPopup = null
-                openOwnerSession(opened.id)
+                // The popup stays for the app's line; MASON's chat closes it.
+                val app = opensInNativeApp
+                if (!app) reviewPopup = null
+                openSession(opened.id, SessionOrigin.Review, kind = "review", startReview = app && opened.created)
             } else {
                 reviewPopup = p.copy(starting = false, error = if (r.ok) "The daemon's answer had no session." else r.error)
             }
@@ -1607,7 +1652,9 @@ class MonitorModel(
         if (id.startsWith("osession-open:")) {
             val opened = if (r.ok) OwnerSessionOpened.parse(r.json) else null
             if (opened != null) {
-                openOwnerSession(opened.id, seed = if (opened.created) opened.draft else null)
+                val task = id.removePrefix("osession-open:").toLongOrNull() ?: 0L
+                openSession(opened.id, SessionOrigin.Task(task), kind = opened.kind,
+                    seed = if (opened.created) opened.draft else null, confirm = confirmedChats.remove(task))
             } else if (!r.ok && r.json.contains("\"step_running\"")) {
                 chatStepRunning = id.removePrefix("osession-open:").toLongOrNull()
             } else if (!r.ok) {
@@ -1617,7 +1664,7 @@ class MonitorModel(
         }
         if (id.startsWith("osession-reopen:")) {
             val opened = if (r.ok) OwnerSessionOpened.parse(r.json) else null
-            if (opened != null) openOwnerSession(opened.id) else if (!r.ok) chatOpenError = r.error
+            if (opened != null) openSession(opened.id, SessionOrigin.History, kind = opened.kind) else if (!r.ok) chatOpenError = r.error
         }
     }
 
@@ -1792,7 +1839,6 @@ class MonitorModel(
             "onboard-plan" -> if (r.ok) { if (w.planArrived(r.json)) addProjectPlan() } else w.planFailed(r.error)
             "onboard-apply" -> w.applyArrived(r.ok, r.json, r.error)?.let { id ->
                 project = id
-                subscribe?.invoke()
             }
         }
     }
@@ -1859,6 +1905,23 @@ class MonitorModel(
         raw("GET", "/llm/routing", id = "prov-routing")
     }
 
+    /**
+     * Ask for the live view once, and again after each pause while there is a local model, until the
+     * caller is cancelled (the page that shows it leaves the front). The one ask finds a local model
+     * that the usage does not call "local".
+     */
+    suspend fun followProviderLive() {
+        do {
+            askProviderLive()
+            if (!hasLocalProviders) return
+            providerLivePause()
+        } while (true)
+    }
+
+    internal fun askProviderLive() {
+        if (connected && readOnlyReason == null) raw("GET", "/providers/live", id = "prov-live")
+    }
+
     fun switchProviderRouting(m: String) {
         if (canAct && ProviderRouting.isKnown(m)) raw("POST", "/llm/routing", id = "prov-routing-set", json = ProviderRouting.body(m))
     }
@@ -1890,6 +1953,15 @@ class MonitorModel(
 
     fun pauseProvider(name: String) { if (canAct) raw("POST", "/providers/$name/pause", id = "prov-pause", json = "{}") }
     fun resumeProvider(name: String) { if (canAct) raw("POST", "/providers/$name/resume", id = "prov-resume", json = "{}") }
+    /** Stop the account's model server: when its sessions have ended, or [now]. */
+    fun stopProviderServer(name: String, now: Boolean = false) {
+        if (canAct) raw("POST", "/providers/$name/server/stop", json = "{\"now\":$now}")
+    }
+    fun startProviderServer(name: String) { if (canAct) raw("POST", "/providers/$name/server/start", json = "{}") }
+    /** Cancel a stop that still waits for its sessions: the daemon's start call does that. */
+    fun keepProviderServer(name: String) {
+        if (canAct) raw("POST", "/providers/$name/server/start", json = PendingCommand.KEEP_RUNNING_BODY)
+    }
 
     /** Save the new order, the names top to bottom. */
     fun orderProviders(names: List<String>) {
@@ -1938,6 +2010,11 @@ class MonitorModel(
             "prov-list" -> if (r.ok) try {
                 org.json.JSONObject(r.json).optString("policy").takeIf { it.isNotEmpty() }?.let { providerPolicy = it }
             } catch (e: org.json.JSONException) { }
+            // A daemon from before the call refuses it: the cards then have no live lines.
+            "prov-live" -> if (r.ok) Codec.message(r.json, mason.v1.ProviderLiveView::class.java)?.let {
+                providerLive.apply(it)
+                settleAfterView(usage = true, live = true)
+            }
             "prov-adapters" -> addProvider?.let { if (r.ok) it.adapters = AdapterInfo.list(r.json) else it.refusal = r.error }
             "prov-add", "prov-add-test" -> addProvider?.let { f ->
                 f.busy = false
@@ -2288,6 +2365,7 @@ class MonitorModel(
                 }
             }
             handleChat(r)
+            handleHandoff(r)
             handleProblems(r)
             handleOwnerAction(r)
             handleInstructions(r)
@@ -2370,9 +2448,10 @@ class MonitorModel(
     }
 
     /** Forget every number computed for the previous selection, so it never shows under the new
-     *  name. The header keeps its project list and banners (the picker needs them); its counts go. */
+     *  name. The header keeps its project list and banners (the picker needs them); its counts and
+     *  intake lists go. */
     internal fun clearProjectScoped() {
-        header = header?.copy(counts = emptyList(), attention = 0, status = "", project = projectState)
+        header = header?.copy(counts = emptyList(), attention = 0, status = "", candidates = emptyList(), pending_issues = emptyList(), project = projectState)
         sidebar = null
         home = null
         landing = null
@@ -2544,6 +2623,7 @@ class MonitorModel(
         const val STANDING_EVERY_MS = 15_000L
         const val KEY_SCALE = "textScale"
         const val KEY_MUTE = "muted"
+        const val KEY_SESSION_TARGET = "agentSessionsTarget"
         const val KEY_GRAPH_SCALE = "graphScale"
         const val KEY_GRAPH_VERTICAL = "graphVertical"
         const val KEY_GRAPH_LAYOUT = "taskGraph.layout"

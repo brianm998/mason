@@ -1,5 +1,6 @@
 #!/usr/bin/env bash
 # SPDX-License-Identifier: GPL-3.0-or-later
+# mason: alone
 # s2304 exit test (#2260): the Compose LLM Providers cards are dragged by a handle, with drop strips and
 # a dotted placeholder, and their text wraps: the pure helpers' core tests and the headless UI tests pass.
 set -euo pipefail

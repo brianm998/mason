@@ -206,6 +206,14 @@ pub static KEYS: &[K] = &[
     k("agent.user_skills", "models", Bool, "true", Guard, Step),
     k("agent.user_memory", "models", Bool, "false", Guard, Step),
     k(
+        "agent.commit_credit",
+        "models",
+        Choice(&["require", "off"]),
+        "\"require\"",
+        Guard,
+        Step,
+    ),
+    k(
         "autocompact_window",
         "models",
         Int(0, NOLIM),
@@ -272,6 +280,7 @@ pub static KEYS: &[K] = &[
     ),
     k("cont_after_s", "limits", Int(1, NOLIM), "0", Plain, Step),
     k("kill_after_s", "limits", Int(1, NOLIM), "0", Plain, Step),
+    k("dump_after_s", "limits", Int(0, NOLIM), "600", Plain, Step),
     k("auto_retry", "limits", Bool, "true", Plain, Live),
     k(
         "priority_jumps_progress",
@@ -1048,6 +1057,11 @@ fn effective_special(cfg: &crate::config::ProjectCfg, path: &str, legacy: &Value
         "network_hosts" => json!(agent.network_allow),
         "agent.user_skills" => json!(!agent.user_skills_off),
         "agent.user_memory" => json!(agent.user_memory),
+        "agent.commit_credit" => json!(if agent.commit_credit_off {
+            "off"
+        } else {
+            "require"
+        }),
         "introspect.enabled" => json!(intro.enabled),
         "introspect.analyst" => json!(intro.analyst),
         "introspect.min_samples" => json!(intro.th.min_samples),

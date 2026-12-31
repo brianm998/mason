@@ -108,12 +108,12 @@ struct Tool {
         exit(2)
     }
 
-    /// Wait for a condition on the main actor.
+    /// Wait for a condition on the main actor. `held`, when given, says what the model had at the timeout.
     @MainActor
-    static func until(_ what: String, seconds: Double = 15, _ cond: @MainActor () -> Bool) async {
+    static func until(_ what: String, seconds: Double = 15, held: (@MainActor () -> String)? = nil, _ cond: @MainActor () -> Bool) async {
         let end = Date().addingTimeInterval(seconds)
         while !cond() {
-            if Date() > end { fail("timed out waiting for \(what)") }
+            if Date() > end { fail("timed out waiting for \(what)" + (held.map { " (\($0()))" } ?? "")) }
             try? await Task.sleep(nanoseconds: 50_000_000)
         }
     }
@@ -273,7 +273,12 @@ struct Tool {
         print("stopped: the session stays \(session().ended ? "ended" : "open")")
         let first = agentTexts().count
         model.sendOwnerMessage(opt("--say-again") ?? "go on")
-        await until("the answer after the stop") { agentTexts().count == first + 1 && !session().working }
+        // What the model held at a timeout: a lost answer and a turn that never ended look the same.
+        func held() -> String {
+            let s = session()
+            return "state \(s.state), working \(s.working), error \(model.ownerSessionError ?? "none"), rows \(s.messages.map { "\($0.id):\($0.kind)" }.joined(separator: " "))"
+        }
+        await until("the answer after the stop", held: held) { agentTexts().count == first + 1 && !session().working }
         print("agent: \(agentTexts().last ?? "")")
         // 3. Switch the account: another provider's agent has no memory of the conversation.
         let before = session().messages.count
@@ -283,7 +288,7 @@ struct Tool {
         print("switched account: \(from) -> \(session().provider) (\(other))")
         print("transcript kept: \(session().messages.count >= before ? "yes" : "no"), notice: \(session().messages.contains { $0.kind == "notice" && $0.what == "settings" })")
         model.sendOwnerMessage(opt("--say-after") ?? "continue")
-        await until("the other provider's answer") { agentTexts().count == first + 2 && !session().working }
+        await until("the other provider's answer", held: held) { agentTexts().count == first + 2 && !session().working }
         print("agent: \(agentTexts().last ?? "")")
     }
 
@@ -424,12 +429,19 @@ struct Tool {
         model.project = project
         model.selectStep(step)
         model.go(.pipeline)
-        await until("the editor for \(project)") { model.editor?.project == project && model.editor?.selected == step }
+        await until("the editor for \(project)", held: { editorHeld(model) }) { model.editor?.project == project && model.editor?.selected == step }
         await settle(model)
         let items = model.visibleItems().map(\.json)
         let data = try! JSONSerialization.data(withJSONObject: items, options: [.prettyPrinted, .sortedKeys])
         try! data.write(to: out.appendingPathComponent("checkpoint-0.json"))
         print("the editor shows \(items.count) items")
+    }
+
+    /// What the model holds while the editor is awaited, for the timeout message.
+    @MainActor
+    static func editorHeld(_ model: MonitorModel) -> String {
+        let shown = model.editor.map { "editor project '\($0.project)' step '\($0.selected)'" } ?? "no editor view"
+        return "connected \(model.connected), project '\(model.project)', asked step '\(model.editorStep)', page \(model.page), \(shown), last view seq \(model.lastViewSeq)"
     }
 
     // MARK: conformance

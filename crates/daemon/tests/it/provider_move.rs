@@ -85,6 +85,11 @@ fn a_limit_is_a_wait_with_the_reset_and_a_move_restarts_it_on_the_other_account(
     wait_state(&d, t, State::Landed, 90);
     assert_eq!(d.chosen_account(t).as_deref(), Some("b"));
     assert!(d.provider_waits.get(t.0).is_none());
+    let hold = mason_daemon::holds::hold_of(&d, "a").expect("a is still held");
+    assert_eq!(
+        moves::moved_off(&d, "a", hold.since_ms),
+        [("b".to_string(), 1)]
+    );
     let note = std::fs::read_to_string(prompts.path().join("moved")).unwrap();
     assert!(
         note.contains("moved from account a to b")
@@ -230,11 +235,27 @@ fn with_one_session_free_the_first_by_rank_moves_and_the_others_follow() {
     wait_for("three provider waits", 90, || {
         d.provider_waits.all().len() == 3
     });
-    mason_daemon::holds::release(&d, "b", "test").unwrap();
+    // `b` opens in the middle of a pass, after the first by rank was refused it: the sessions
+    // ranked behind must not take it (s4646).
+    let now = mason_daemon::daemon::now_ms();
+    moves::auto_observed(&d, urgent.0, now, &|_| {
+        mason_daemon::holds::release(&d, "b", "test").unwrap();
+    });
+    for t in [first, second] {
+        assert!(d.provider_waits.moving(t.0).is_none());
+    }
     wait_for("the first by rank to move", 90, || {
         d.chosen_account(urgent).as_deref() == Some("b")
+            && d.provider_waits.get(urgent.0).is_none()
+            && d.provider_waits.moving(urgent.0).is_none()
+    });
+    wait_for("the others to stay on a", 90, || {
+        [first, second].iter().all(|t| {
+            d.chosen_account(*t).as_deref() == Some("a") && d.provider_waits.moving(t.0).is_none()
+        })
     });
     // Its session holds the one free place (it sits at the explore gate).
+    assert_eq!(moves::offered(&d, first.0), None);
     let since = mason_daemon::daemon::now_ms();
     assert!(!moves::auto(&d, first.0, since));
     for t in [first, second] {

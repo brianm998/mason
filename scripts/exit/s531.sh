@@ -1,5 +1,6 @@
 #!/usr/bin/env bash
 # SPDX-License-Identifier: GPL-3.0-or-later
+# mason: alone
 # s531 exit test: in both monitors a click shows at once that it was taken, and again when masond
 # answers. Driven headless with a fake sender: the pending entry and its "Approving…" label exist
 # before the command is sent; a failure shows the error on that task; a success keeps the controls

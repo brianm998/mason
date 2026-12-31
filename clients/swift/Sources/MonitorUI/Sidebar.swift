@@ -513,7 +513,17 @@ struct ActiveSessionsPanel: View {
             return
         }
         #endif
-        model.openOwnerSession(s.id)
+        model.openSession(s.id, from: .panel, kind: s.kind)
+    }
+
+    /// The panel's own lines, the banner's, and those of a popup or sheet that has closed.
+    private func showsHere(_ n: HandoffNotice) -> Bool {
+        switch n.origin {
+        case .panel, .banner: return true
+        case .review: return model.reviewPopup == nil
+        case .history: return !model.sessionHistoryOpen
+        case .task, .help, .diagnosis: return false
+        }
     }
 
     var body: some View {
@@ -539,7 +549,13 @@ struct ActiveSessionsPanel: View {
                     }
                     .buttonStyle(.plain).touchTarget()
                     .accessibilityIdentifier("active-session:\(s.id)")
+                    if !s.handoffApp.isEmpty {
+                        HandoffControls(model: model, session: s.id, origin: .panel)
+                            .padding(.horizontal, theme.spacing).padding(.bottom, theme.spacingSmall)
+                    }
                 }
+                HandoffNoticeLine(model: model) { showsHere($0) }
+                    .padding(.horizontal, theme.spacing)
                 Button { model.showSessionHistory() } label: {
                     Text("History…").font(theme.small()).foregroundStyle(theme.link)
                         .padding(.horizontal, theme.spacing).padding(.vertical, theme.spacing / 2)
@@ -553,16 +569,24 @@ struct ActiveSessionsPanel: View {
     }
 }
 
-/// The owner-session dialog (s364, s1661): the chat, then End session and Close.
+/// The owner-session dialog (s364, s1661): the chat, then End session and Close. The button row
+/// and the chat header stay inside the sheet at any size; the sheet opens, and grows, to give the
+/// transcript its normal height while the screen has room (s4806).
 struct OwnerSessionSheet: View {
     @Environment(\.theme) var theme
     @Environment(\.features) var features
     let model: MonitorModel
+    /// How far the transcript is below its normal height.
+    @State private var lacking: CGFloat = 0
 
     var body: some View {
         let fit = ChatSheetFit.frame(for: features)
         VStack(alignment: .leading, spacing: theme.spacing) {
+            // Takes what the button row leaves; what still does not fit is cut from the bottom.
             ChatView(model: model)
+                .environment(\.chatInSheet, true)
+                .frame(minHeight: 0, maxHeight: .infinity, alignment: .top)
+                .clipped()
             HStack {
                 Spacer(minLength: 0)
                 Button("End session") { model.endOwnerSession() }
@@ -571,14 +595,70 @@ struct OwnerSessionSheet: View {
                 // While a turn runs Esc is Stop's.
                 Button("Close") { model.closeOwnerSession() }
                     .keyboardShortcut(model.ownerSession.map(ChatControls.escapeStops) == true ? nil : .cancelAction)
+                    .accessibilityIdentifier("chat-close")
+                    .chatSheetPart(.close)
             }
+            .fixedSize(horizontal: false, vertical: true)
+            .chatSheetPart(.buttons)
+            .layoutPriority(1)
         }
         .padding(theme.spacingLarge)
-        .frame(minWidth: fit.width, minHeight: fit.height)
+        // The ideal width too, so the height asked for counts a header that wraps at that width.
+        .frame(minWidth: fit.width, idealWidth: fit.width, minHeight: fit.height)
         .frame(maxWidth: fit.width == nil ? .infinity : nil, maxHeight: fit.height == nil ? .infinity : nil)
+        .chatSheetPart(.sheet)
+        .onPreferenceChange(ChatSheetFramesKey.self) { frames in
+            lacking = frames[.transcript].map { max(0, (ChatTranscriptView.normalHeight - $0.height).rounded(.up)) } ?? 0
+        }
+        #if os(macOS)
+        .background { if fit.height != nil { SheetGrower(lacking: lacking) } }
+        #endif
         .accessibilityIdentifier("owner-session-sheet")
     }
 }
+
+#if os(macOS)
+/// A sheet's window does not follow its content, so this makes it taller by what the content
+/// lacks. It acts only when that changes, and never while the owner is resizing.
+private struct SheetGrower: NSViewRepresentable {
+    let lacking: CGFloat
+
+    final class GrowerView: NSView {
+        var lacking: CGFloat = 0 {
+            didSet { if lacking != oldValue { schedule() } }
+        }
+
+        override func viewDidMoveToWindow() {
+            super.viewDidMoveToWindow()
+            schedule()
+        }
+
+        /// The first measurement can arrive before the sheet is attached to its parent, so a
+        /// few later turns try again.
+        private func schedule(tries: Int = 10) {
+            guard lacking > 0, tries > 0 else { return }
+            DispatchQueue.main.asyncAfter(deadline: .now() + 0.05) { [weak self] in
+                guard let self, self.lacking > 0 else { return }
+                guard let window = self.window, let parent = window.sheetParent,
+                      let screen = window.screen ?? parent.screen
+                else { return self.schedule(tries: tries - 1) }
+                guard !window.inLiveResize else { return }
+                var frame = window.frame
+                // The top edge stays where it is, so the room is what is left below it.
+                let height = ChatSheetFit.grown(
+                    frame.height, by: self.lacking, room: frame.maxY - screen.visibleFrame.minY)
+                guard height > frame.height else { return }
+                frame.origin.y -= height - frame.height
+                frame.size.height = height
+                window.setFrame(frame, display: true, animate: false)
+            }
+        }
+    }
+
+    func makeNSView(context: Context) -> GrowerView { GrowerView() }
+    func updateNSView(_ view: GrowerView, context: Context) { view.lacking = lacking }
+}
+#endif
 
 /// Task #2218: the sidebar task card's own measures (the rest come from `TaskCardLayout`).
 enum SidebarCardLook {

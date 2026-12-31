@@ -1,5 +1,6 @@
 #!/usr/bin/env bash
 # SPDX-License-Identifier: GPL-3.0-or-later
+# mason: alone
 # s2915 exit test: the owner changes a node's CPU and swap ceilings. A real coordinator and one
 # paired node on loopback. `mason node set NODE max_other_cpu_pct 60` and `max_swap_used_gb 8`
 # change daemon.toml (with a backup) and `mason node list` reports them; out-of-range values
@@ -10,6 +11,7 @@ trap 'rc=$?; [ "$rc" -eq 0 ] || echo "FAILED (exit $rc) at line $LINENO: $BASH_C
 cd "$(git rev-parse --show-toplevel)"
 command -v python3 >/dev/null || { echo "s2915 needs python3" >&2; exit 1; }
 root=$(mktemp -d /tmp/mason-s2915.XXXXXX); daemon=""; node=""
+e2e_env "$root"
 cleanup() {
   [ -n "$daemon" ] && kill -9 "$daemon" 2>/dev/null || true
   [ -n "$node" ] && kill -9 "$node" 2>/dev/null || true

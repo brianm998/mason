@@ -1,5 +1,6 @@
 #!/usr/bin/env bash
 # SPDX-License-Identifier: GPL-3.0-or-later
+# mason: alone
 # s2105 exit test (#1702): the release build page in both monitors. The pure rules and the page
 # are tested against the golden release views (running, ready draft, public with superseded
 # drafts, failed before upload, failed after upload): only the safe buttons are shown.

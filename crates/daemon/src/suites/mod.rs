@@ -54,6 +54,7 @@ mod nextest;
 mod once;
 mod prebuild;
 pub(crate) mod red_alone;
+pub(crate) mod round_passes;
 mod run;
 pub mod since;
 mod unrun;
@@ -72,7 +73,7 @@ pub use self::ledger_group::*;
 pub use self::narrow::*;
 pub(crate) use self::once::run_once;
 pub use self::prebuild::Prebuilt;
-pub(crate) use self::prebuild::{build_first, forget_other_builds, note_built};
+pub(crate) use self::prebuild::{build_first, built_tree, forget_other_builds, note_built};
 use self::prebuild::{built_here, compile_slot, Unbuilt};
 pub use self::run::*;
 
@@ -686,7 +687,7 @@ impl Who {
             .project_id_by_name(&self.project)
             .and_then(|i| self.d.project(i))
             .map_or_else(Thresholds::default, |p| {
-                Thresholds::new(p.cont_after, p.kill_after)
+                Thresholds::new(p.cont_after, p.kill_after).with_dump(p.dump_after)
             })
     }
 
@@ -1105,7 +1106,7 @@ fn run_suite_credited(
         .then(|| adopt_earlier_green(who, c_repo, def, orig_suite, tree))
         .flatten();
     // Identical code never tests twice.
-    if let Some((executed, _, task)) = (!who.fresh)
+    if let Some((executed, _, task)) = (!who.fresh && !evidence::is_ledger_run(&suite.name))
         .then(|| d.store.evidence(&tree.tree, &suite.name).ok().flatten())
         .flatten()
     {
@@ -1595,6 +1596,10 @@ fn run_suite_credited(
             _ => Default::default(),
         };
         record_test_times(who, &suite.name, &ran.host, &j.results);
+        // How long each exit script took in a landing or post-land run, for the next fit.
+        if who.task.is_none() && is_exit_runner(suite) {
+            crate::exitcov::record_exit_times(&d.cfg.landing_dir(), &who.project, &j.output);
+        }
         // A run of a develop commit's own tree counts for the rolling full test (#3750).
         if who.task.is_none() && !who.candidate {
             crate::rolling::record_run(
@@ -1676,7 +1681,8 @@ fn run_suite_credited(
         record_target_counts(who, &suite.name, &j.output);
         let out = |extra: &str| {
             format!(
-                "{extra}Last output of `{}`:\n{}",
+                "{extra}{}Last output of `{}`:\n{}",
+                ran.stacks.as_deref().unwrap_or_default(),
                 suite.name,
                 tail(&j.output, 40)
             )
@@ -1953,15 +1959,17 @@ fn run_suite_credited(
                         feedback: out(""),
                     };
                 }
-                // Every failure is the missing-helper panic: the prebuilt pack was incomplete, so
-                // no test ran for real. No rerun, no base check, not charged to the task (#3327).
+                // Every failure is the missing-helper panic: a helper binary was not there (in the
+                // prebuilt pack, or not built here), so no test ran for real. No rerun, no base
+                // check, not charged to the task (#3327).
                 if all_failures_missing_helper(&j.output, failures) {
                     end_note.void();
                     env_down(who, def, suite, cwd, dev.as_ref());
+                    let why = missing_helper_reason(&j.output);
                     return infra_run(
-                        "the prebuilt pack lacks a helper binary",
+                        &why,
                         format!(
-                            "`{}`: every failed test panicked because a helper binary was missing from the pack; no result.\n",
+                            "`{}`: every failed test panicked because a helper binary was missing: {why}; no result.\n",
                             suite.name
                         ),
                     );
@@ -2277,8 +2285,8 @@ fn run_suite_credited(
                     vec![]
                 };
                 let ledger_note = ledger_excused_note(d, &suite.name, &ledger_red);
-                // A test on probation that still fails after the rerun may be red at the base:
-                // its fix did not hold (s3748).
+                // A quarantined test that still fails after the rerun may be red at the base:
+                // its fix did not hold (s3748), or it no longer just flakes (decision 4575).
                 if let (true, false, true, Some(tpl)) = (
                     who.trust_base,
                     yielding,
@@ -2290,7 +2298,7 @@ fn run_suite_credited(
                         .filter(|t| quarantined.contains(t))
                         .cloned()
                         .collect();
-                    probation_at_base(
+                    held_at_base(
                         who,
                         c_repo,
                         def,
@@ -3092,6 +3100,9 @@ pub struct OverRun {
     /// The failing tests of each red suite that named some (a red that read none, a build
     /// failure or a timeout has no entry): what a rerun or a bisect can run alone (#682).
     pub failing: std::collections::BTreeMap<String, Vec<String>>,
+    /// For each red CI job (by its name in `failed`): the failing tests its log names. Only
+    /// `blame-by-author` reads it; a CI job is no suite, so nothing can run these alone.
+    pub ci_failing: std::collections::BTreeMap<String, Vec<String>>,
     /// The suites that were stopped at their time limit with no failing test named, each with
     /// the tests still running at the kill (possibly none read): a timeout is not a red to
     /// bisect (s702).
@@ -3495,6 +3506,7 @@ mod unfinished_base_run_tests {
             stop: Stop::No,
             timed_out,
             stalled: stalled.then(|| "stalled".to_string()),
+            stacks: None,
             ran_ms: None,
             narrowed: false,
             resumed: None,
@@ -3545,6 +3557,7 @@ mod not_selectable_tests {
             stop,
             timed_out,
             stalled: None,
+            stacks: None,
             ran_ms: None,
             narrowed: false,
             resumed: None,

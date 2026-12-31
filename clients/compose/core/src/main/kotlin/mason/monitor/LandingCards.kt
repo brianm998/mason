@@ -8,7 +8,7 @@ import mason.v1.PlannedGroup
 import mason.v1.ProjectLanding
 import mason.v1.TaskLanding
 
-/** Plain logic of the Landing page's cards (#1570): order, the Waiting card, widths, the split and the planned groups. */
+/** Plain logic of the Landing page's cards (#1570): order, the idle line, widths, the split and the planned groups. */
 object LandingCards {
     data class Layout(val cards: List<ProjectLanding>, val waiting: List<String>)
 
@@ -27,13 +27,56 @@ object LandingCards {
 
     fun isLive(b: BatchLine) = b.running || b.phase !in finished
 
-    /** The batches still going, lowest number first. */
-    fun liveBatches(c: ProjectLanding): List<BatchLine> = c.batches.filter(::isLive).sortedBy { it.id }
+    /**
+     * The batches still going, in the daemon's order (closest to landing first), or from an older daemon
+     * (no card line on any of them) lowest number first.
+     */
+    fun liveBatches(c: ProjectLanding): List<BatchLine> {
+        val live = c.batches.filter(::isLive)
+        return if (live.all { it.card_text.isEmpty() }) live.sortedBy { it.id } else live
+    }
+
+    // ---- batch cards (#4282) ----
+    /** The running batches in the order their cards are drawn: the daemon's, or from an older daemon by id (as [liveBatches]). */
+    fun runningBatches(batches: List<BatchLine>): List<BatchLine> {
+        val running = batches.filter { it.running }
+        return if (running.all { it.card_text.isEmpty() }) running.sortedBy { it.id } else running
+    }
+
+    /** All that a running batch's small card on the Landing page says. */
+    data class BatchCard(
+        val id: Long,
+        /** "Batch #7". */
+        val title: String,
+        /** "12 tasks". */
+        val tasks: String,
+        /** The daemon's card line; from an older daemon its phase or state in words. */
+        val line: String,
+        /** 0..1; null draws no bar. */
+        val progress: Double?,
+        /** "ok", "warn" or "stuck". */
+        val severity: String,
+        /** Why the batch is warned or stuck; empty when it is neither. */
+        val reason: String,
+    ) {
+        /** The tooltip: the whole line and the reason. */
+        val hover: String get() = listOf(line, reason).filter { it.isNotEmpty() }.joinToString("\n")
+    }
+
+    fun batchCard(b: BatchLine): BatchCard {
+        val line = listOf(b.card_text, b.phase_words, b.state_text, b.phase).firstOrNull { it.isNotEmpty() }.orEmpty()
+        val warned = b.severity == "stuck" || b.severity == "warn"
+        return BatchCard(
+            b.id, "Batch #${b.id}", batchSizeText(b), line,
+            b.card_progress?.takeIf { it.isFinite() }?.coerceIn(0.0, 1.0), b.severity,
+            if (warned) b.severity_reason else "",
+        )
+    }
 
     /** Tasks the card lists: those in batches and those waiting. */
     fun taskCount(c: ProjectLanding) = maxOf(c.items.size, c.planned.sumOf { it.tasks.size })
 
-    /** A project with nothing going on goes to the Waiting card; a debt or a freeze keeps its own card. */
+    /** A project with nothing going on is only named on the idle line; a debt or a freeze keeps its own card. */
     fun isIdle(c: ProjectLanding) =
         liveBatches(c).isEmpty() && c.items.isEmpty() && c.planned.isEmpty() && c.debts.isEmpty() && c.freezes.isEmpty()
 
@@ -56,7 +99,7 @@ object LandingCards {
                 .thenBy { it.project },
         )
 
-    /** The projects of the Waiting card, by name. */
+    /** The idle projects, by name. */
     fun waiting(cards: List<ProjectLanding>): List<String> = cards.filter(::isIdle).map { it.project }.sorted()
 
     // ---- masond update drain (#2048) ----
@@ -65,6 +108,12 @@ object LandingCards {
 
     /** "develop red at 0123456789: 2 tests (fix #7, #9)" (#3572), or null when nothing is known red. */
     fun developRed(c: ProjectLanding): String? = c.develop_red.ifEmpty { null }
+
+    /** "2 fixed tests being confirmed on develop (#7 17/20, #9 1/20)" (#4728), or null when none is. */
+    fun developConfirming(c: ProjectLanding): String? = c.develop_confirming.ifEmpty { null }
+
+    /** "4 flaky tests being fixed on develop (#7, #9)" behind the warning sign (decision 4575), or null when none is. */
+    fun developFlaky(c: ProjectLanding): String? = FlakyText.of(c.develop_flaky, 0)?.line
 
     /** The page line about a drain holding landing, or null when none runs. */
     fun drainLine(v: LandingView): String? = v.drain.ifEmpty { null }
@@ -135,7 +184,7 @@ object LandingCards {
             c.items.filter { it.batch == b.id }
         }
 
-    /** Queued tasks in no planned group, in queue order: the card's "Queued" list. */
+    /** Queued tasks in no planned group, in queue order: the queue page's "Queued" list. */
     fun unplanned(c: ProjectLanding): List<TaskLanding> {
         val planned = c.planned.flatMap { it.tasks }.toSet()
         return c.items.filter { it.status != "in_batch" && it.task !in planned }.sortedBy { it.position }
@@ -162,14 +211,97 @@ object LandingCards {
     /** Planned groups in landing order, the first to land first. */
     fun plannedOrdered(c: ProjectLanding): List<PlannedGroup> = c.planned.sortedBy { it.ordinal }
 
-    fun plannedText(g: PlannedGroup, first: Boolean): String {
-        val tasks = g.tasks.joinToString(" ") { "#$it" }
-        val parts = mutableListOf(if (first) "Next: $tasks" else "Then: $tasks")
-        if (g.ends_text.isNotEmpty()) parts += g.ends_text
-        if (g.lands_text.isNotEmpty()) parts += g.lands_text
-        if (first && g.starts.isNotEmpty()) parts += "starts ${g.starts}"
-        return parts.joinToString(" · ")
+    /** The queue page's heading of a planned group: "Next batch · 2 tasks · full at 2 tasks · lands ~09:10". */
+    fun plannedText(g: PlannedGroup, first: Boolean): String = listOf(
+        if (first) "Next batch" else "Then",
+        tasksWord(g.tasks.size),
+        g.ends_text.ifEmpty { g.ends },
+        g.lands_text,
+    ).filter { it.isNotEmpty() }.joinToString(" · ")
+
+    private fun tasksWord(n: Int) = "$n task${if (n == 1) "" else "s"}"
+
+    // ---- waiting tasks on a project card (#4283) ----
+    /** How many planned groups a project card draws. */
+    const val PLANNED_CARDS = 2
+
+    /** All that a planned batch's small card says: it has no number or progress yet. */
+    data class PlannedCard(
+        val ordinal: Int,
+        /** "Next batch" or "Then". */
+        val heading: String,
+        /** "3 tasks". */
+        val tasks: String,
+        /** When it starts, else when it lands, else why it ends there; empty when none is said. */
+        val line: String,
+    )
+
+    /** What waits to land, as a project card says it. */
+    data class WaitingSummary(
+        val planned: List<PlannedCard>,
+        /** "+N more tasks waiting" after the planned cards, "N tasks waiting" without any; null when N is 0. */
+        val more: String?,
+    )
+
+    fun waitingSummary(c: ProjectLanding): WaitingSummary {
+        val groups = plannedOrdered(c)
+        val planned = groups.take(PLANNED_CARDS).mapIndexed { i, g ->
+            val starts = if (g.starts.isEmpty()) "" else "Starts: ${g.starts}"
+            PlannedCard(g.ordinal, if (i == 0) "Next batch" else "Then", tasksWord(g.tasks.size),
+                listOf(starts, g.lands_text, g.ends_text.ifEmpty { g.ends }).firstOrNull { it.isNotEmpty() }.orEmpty())
+        }
+        val rest = unplanned(c).size + groups.drop(PLANNED_CARDS).sumOf { it.tasks.size }
+        val tasks = if (rest == 1) "task" else "tasks"
+        val more = when {
+            rest == 0 -> null
+            planned.isEmpty() -> "$rest $tasks waiting"
+            else -> "+$rest more $tasks waiting"
+        }
+        return WaitingSummary(planned, more)
     }
+
+    // ---- a project's problems (#4284) ----
+    enum class ProblemKind { Drain, DevelopRed, DevelopFlaky, DevelopConfirming, Freeze, Hold, Settings }
+
+    /**
+     * One thing wrong (or being confirmed) with a project: its card says it on one line, cut where it
+     * does not fit, and its queue page says all of it. [key] is stable within one card.
+     */
+    data class Problem(val kind: ProblemKind, val key: String, val full: String) {
+        /** The card's line: the whole text with its line breaks taken out. */
+        val line: String get() = full.lines().filter { it.isNotEmpty() }.joinToString(" · ")
+        /** Drawn in the attention colour; a confirmation is only news and flaky tests are a warning. */
+        val attention: Boolean get() = kind != ProblemKind.DevelopConfirming && !warning
+        /** Drawn in the warning colour; its text starts with the warning sign. */
+        val warning: Boolean get() = kind == ProblemKind.DevelopFlaky
+    }
+
+    /** The project's problems, in the order they are drawn. A hold that only repeats a freeze is left out. */
+    fun problems(c: ProjectLanding): List<Problem> = buildList {
+        fun add(kind: ProblemKind, full: String?, n: Int = 0) {
+            if (full != null) add(Problem(kind, "$kind:$n", full))
+        }
+        add(ProblemKind.Drain, drainHold(c))
+        add(ProblemKind.DevelopRed, developRed(c))
+        add(ProblemKind.DevelopFlaky, developFlaky(c))
+        add(ProblemKind.DevelopConfirming, developConfirming(c))
+        c.freezes.forEachIndexed { n, f ->
+            add(ProblemKind.Freeze, (listOf("Frozen: ${f.reason}") + freezeLines(f)).joinToString("\n"), n)
+        }
+        val frozen = c.freezes.map { "frozen: ${it.reason}" }.toSet()
+        holdLines(c).filter { it !in frozen }.forEachIndexed { n, h -> add(ProblemKind.Hold, "Held: $h", n) }
+        add(ProblemKind.Settings, c.mode_error.ifEmpty { null }?.let { "Landing settings: $it" })
+    }
+
+    /** The landing settings in words, for the top of the queue page; null for the defaults. */
+    fun settingsText(c: ProjectLanding): String? = c.mode.takeIf { it.isNotEmpty() && it != "default" }
+
+    /** "1 debt" / "3 debts": the card's link to the debts page; null without debts. */
+    fun debtsLink(c: ProjectLanding): String? =
+        c.debts.size.takeIf { it > 0 }?.let { "$it debt${if (it == 1) "" else "s"}" }
+
+    /** "Idle: disk_free, djukebox": the line under the cards; null when no project is idle. */
+    fun idleLine(names: List<String>): String? = if (names.isEmpty()) null else "Idle: " + names.joinToString(", ")
 
     // ---- badges (#2960, the Compose side of #2959) ----
     /** The chips and lines a batch or planned group adds; empty from an older daemon. */
@@ -199,10 +331,9 @@ object LandingCards {
         )
     }
 
-    fun debtLine(count: Int) = "$count unresolved debt${if (count == 1) "" else "s"}"
-
     // ---- the pages the buttons open (#1572); see [LandingPages] ----
     fun batchRoute(batch: Long) = LandingPages.batchRoute(batch)
     fun historyRoute(project: String) = LandingPages.historyRoute(project)
     fun debtRoute(project: String) = LandingPages.debtRoute(project)
+    fun queueRoute(project: String) = LandingPages.queueRoute(project)
 }

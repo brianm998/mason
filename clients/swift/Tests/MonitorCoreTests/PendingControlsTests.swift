@@ -98,6 +98,35 @@ final class PendingControlsTests: XCTestCase {
         XCTAssertNotNil(m.namedError(kind: "provider", name: "x"))
     }
 
+    func testServerStopIsPendingUntilTheLiveViewShowsIt() throws {
+        let (m, sent) = fixture()
+        func live(_ state: String) {
+            var r = Mason_V1_CommandResult()
+            r.id = "prov-live"; r.ok = true
+            r.json = #"{"providers":[{"name":"q","canControl":true,"serverState":"\#(state)"}]}"#
+            m.handleProviders(r)
+        }
+        live("running")
+        m.stopProviderServer("q", now: true)
+        XCTAssertEqual(sent.commands.last?.raw.path, "/providers/q/server/stop")
+        XCTAssertEqual(sent.commands.last?.raw.json, #"{"now":true}"#)
+        XCTAssertEqual(m.pendingLabel(kind: "provider-server", name: "q"), "Stopping…")
+        m.apply(result(try XCTUnwrap(sent.commands.last?.id), ok: true))
+        XCTAssertEqual(sent.commands.last?.raw.path, "/providers/live", "asks for the live view at once")
+        m.apply(usage("q", availability: "waiting"))
+        live("running")
+        XCTAssertTrue(m.isPending(kind: "provider-server", name: "q"), "the live view still says running")
+        live("stopping")
+        XCTAssertFalse(m.isPending(kind: "provider-server", name: "q"))
+
+        m.keepProviderServer("q")
+        XCTAssertEqual(sent.commands.last?.raw.path, "/providers/q/server/start")
+        XCTAssertEqual(m.pendingLabel(kind: "provider-server", name: "q"), "Keeping it running…")
+        m.apply(result(try XCTUnwrap(sent.commands.last?.id), ok: false, error: "did not start"))
+        XCTAssertFalse(m.isPending(kind: "provider-server", name: "q"))
+        XCTAssertEqual(m.namedError(kind: "provider-server", name: "q"), "did not start")
+    }
+
     func testSettingsWithoutAViewEndOnTheAnswer() throws {
         let (m, sent) = fixture()
         m.setProviderPolicy("speed")

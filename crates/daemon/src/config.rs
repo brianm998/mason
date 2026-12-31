@@ -65,6 +65,8 @@ pub struct DaemonConfig {
     pub heartbeat: Duration,
     /// How often the stall watcher reads a silent tree (`--watch-tick-ms` sets it for tests).
     pub watch_tick: Duration,
+    /// Run with a pid in place of the platform's stack dump tools; tests set it.
+    pub dump_cmd: Option<PathBuf>,
     pub host_bin: PathBuf,
     pub mcp_bin: PathBuf,
     /// The `mason` CLI the daemon runs for `POST /providers/{name}/test` (task 1647); `None`:
@@ -2266,6 +2268,7 @@ impl DaemonConfig {
             retention_days: DEFAULT_RETENTION_DAYS,
             heartbeat: Duration::from_secs(1),
             watch_tick: Duration::from_secs(5),
+            dump_cmd: None,
             host_bin,
             mcp_bin,
             cli_bin: None,
@@ -2478,6 +2481,9 @@ pub struct ProjectCfg {
     /// ... and one silent this long with nothing waiting on a lease is killed and judged red
     /// (`kill_after_s`, default 0 = off). Held or waiting time is not silence here either.
     pub kill_after: Duration,
+    /// A suite or command that has written no output this long, whatever its CPU does, gets a
+    /// stack dump saved beside its log, once (`dump_after_s`, default 600, 0 = off).
+    pub dump_after: Duration,
     pub test_timeout: Duration,
     /// Run a diagnosis session for a task that fails on its own code (`diagnose`, default true;
     /// s250).
@@ -2694,6 +2700,9 @@ pub struct AgentCfg {
     /// `[agent] user_memory = true`: this project's sessions load the auto-memory index of the
     /// owner's interactive sessions (they do not by default; decision 4283).
     pub user_memory: bool,
+    /// `[agent] commit_credit = "off"`: no commit instruction and no check of the co-author
+    /// line in this project (task 4741; `"require"` is the default).
+    pub commit_credit_off: bool,
     /// `develop_attempts = true`: after a repeated red, two develop sessions run side by
     /// side and the first green one is kept (task 1392; off by default).
     pub develop_attempts: bool,
@@ -3002,16 +3011,28 @@ fn parse_network(
     }
 }
 
-/// `[agent]` of the project file: `(user_skills_off, user_memory)`.
-fn parse_agent_table(id: &str, doc: &DocumentMut) -> Result<(bool, bool), String> {
+/// `[agent]` of the project file: `(user_skills_off, user_memory, commit_credit_off)`.
+fn parse_agent_table(id: &str, doc: &DocumentMut) -> Result<(bool, bool, bool), String> {
     let Some(item) = doc.get("agent") else {
-        return Ok((false, false));
+        return Ok((false, false, false));
     };
     let table = item
         .as_table_like()
         .ok_or_else(|| format!("{id}: `[agent]` is a table"))?;
-    let (mut off, mut memory) = (false, false);
+    let (mut off, mut memory, mut no_credit) = (false, false, false);
     for (k, v) in table.iter() {
+        if k == "commit_credit" {
+            no_credit = match v.as_str() {
+                Some("require") => false,
+                Some("off") => true,
+                _ => {
+                    return Err(format!(
+                        "{id}: `[agent] commit_credit` is \"require\" or \"off\""
+                    ))
+                }
+            };
+            continue;
+        }
         match (k, v.as_bool()) {
             ("user_skills", Some(on)) => off = !on,
             ("user_memory", Some(on)) => memory = on,
@@ -3021,7 +3042,7 @@ fn parse_agent_table(id: &str, doc: &DocumentMut) -> Result<(bool, bool), String
             _ => return Err(format!("{id}: unknown key `[agent] {k}`")),
         }
     }
-    Ok((off, memory))
+    Ok((off, memory, no_credit))
 }
 
 pub fn parse_agent(id: &str, doc: &DocumentMut) -> Result<AgentCfg, String> {
@@ -3173,7 +3194,7 @@ pub fn parse_agent_with(
         }
     };
     let network_allow = parse_network(id, doc, &agents, sandbox)?;
-    let (user_skills_off, user_memory) = parse_agent_table(id, doc)?;
+    let (user_skills_off, user_memory, commit_credit_off) = parse_agent_table(id, doc)?;
     Ok(AgentCfg {
         agents,
         agents_ack,
@@ -3188,6 +3209,7 @@ pub fn parse_agent_with(
         network_allow,
         user_skills_off,
         user_memory,
+        commit_credit_off,
         provider,
         preferred,
         escalate_model,
@@ -4505,6 +4527,7 @@ impl ProjectCfg {
             ("agent_idle_stop_s", off_at_zero(self.agent_idle_stop)),
             ("cont_after_s", off_at_zero(self.cont_after)),
             ("kill_after_s", off_at_zero(self.kill_after)),
+            ("dump_after_s", off_at_zero(self.dump_after)),
             ("test_reruns", self.test_reruns.to_string()),
             ("auto_retry", self.auto_retry.to_string()),
             ("diagnose", self.diagnose.to_string()),
@@ -4757,6 +4780,11 @@ pub fn parse_project(id: &str, text: &str) -> Result<ProjectCfg, String> {
         ),
         cont_after: Duration::from_secs(secs("cont_after_s", 0)),
         kill_after: Duration::from_secs(secs("kill_after_s", 0)),
+        dump_after: Duration::from_secs(
+            doc.get("dump_after_s")
+                .and_then(|v| v.as_integer())
+                .map_or(600, |n| n.max(0) as u64),
+        ),
         test_timeout: Duration::from_secs(secs("test_timeout_s", 1800)),
         diagnose: doc
             .get("diagnose")
@@ -5393,6 +5421,9 @@ mod tests {
             (p.cont_after, p.kill_after),
             (Duration::ZERO, Duration::ZERO)
         );
+        assert_eq!(p.dump_after, Duration::from_secs(600));
+        let off = parse_project("p", &format!("{base}dump_after_s=0\n")).unwrap();
+        assert_eq!(off.dump_after, Duration::ZERO);
         let p =
             parse_project("p", &format!("{base}cont_after_s=600\nkill_after_s=1800\n")).unwrap();
         assert_eq!(

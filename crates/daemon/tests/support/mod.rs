@@ -4,6 +4,7 @@
 //! A scratch world for end-to-end tests: a bare "origin", a clone, a project
 //! file pointing at the scripted stand-in for `claude`, and a daemon config.
 
+pub mod clean;
 pub mod listener;
 pub mod lw;
 pub mod release_fake;
@@ -175,13 +176,22 @@ fn phases_on() -> bool {
     *ON.get_or_init(|| std::env::var("MASON_WORLD_PHASES").is_ok_and(|v| v == "1"))
 }
 
+/// Write `line` and its newline to `out` in one write.
+///
+/// The log of a test run is the process's stdout and stderr together, and stderr is unbuffered:
+/// `writeln!` with arguments writes each piece by itself, so libtest's `test … ok` line could
+/// land inside ours. CI keeps only the lines that start with `test `, so that test then read as
+/// never run (s4720).
+pub fn write_line(out: &mut impl std::io::Write, line: &str) {
+    let _ = out.write_all(format!("{line}\n").as_bytes());
+}
+
 /// Say, on the process's stderr (past output capture, as [`report_world_wait`]), how long
 /// `phase` took for the running test. Writes nothing unless the switch is on.
 pub fn report_phase(phase: &str, ms: u128) {
-    use std::io::Write;
     let me = std::thread::current();
     if let Some(line) = format_phase(phases_on(), phase, ms, me.name().unwrap_or("?")) {
-        let _ = writeln!(std::io::stderr(), "{line}");
+        write_line(&mut std::io::stderr(), &line);
     }
 }
 
@@ -286,8 +296,10 @@ impl Slot {
 /// never saw it: the recorded time of a test that waited 600 s stayed 600 s.
 #[cfg(unix)]
 pub fn report_world_wait(ms: u128, name: &str) {
-    use std::io::Write;
-    let _ = writeln!(std::io::stderr(), "mason-world-wait {ms} {name}");
+    write_line(
+        &mut std::io::stderr(),
+        &format!("mason-world-wait {ms} {name}"),
+    );
 }
 
 /// Windows has no flock-based slots; the daemon tests only build there, never run.
@@ -1076,6 +1088,7 @@ impl Scratch {
             .unwrap();
         let owner = timed("claim", || claim(root.path()));
         let r = std::fs::canonicalize(root.path()).unwrap();
+        clean::prepare(root.path());
         let origin = r.join("o.git");
         let repo = r.join("repo");
         let git_started = Instant::now();
@@ -1114,6 +1127,11 @@ impl Scratch {
     /// default. With them on, a task that fails gets a recovery session; the scripted agent has
     /// no turn for it, and a session with no verdict retries the task from develop, so a test
     /// that looks late reads the retry instead of the failure (s1187, s69).
+    /// The Codex home of this world's sessions: tests never read the machine's `~/.codex`.
+    pub fn codex_home(&self) -> std::path::PathBuf {
+        self.config_dir.join("codex-home")
+    }
+
     pub fn write_project(&self, id: &str, test_cmd: &str, extra: &str) {
         let says = |l: &str| {
             l.trim_start()
@@ -1126,11 +1144,12 @@ impl Scratch {
         };
         let toml = format!(
             "path = \"{repo}\"\nbase = \"main\"\nremote = \"origin\"\ntest = \"{test}\"\nclaude_bin = \"{fake}\"\n\
-             step_timeout_s = 120\ntest_timeout_s = 60\n{diagnose}{extra}\n[agent_env]\nFAKE_CLAUDE_SCRIPT = \"{script}\"\n",
+             step_timeout_s = 120\ntest_timeout_s = 60\n{diagnose}{extra}\n[agent_env]\nCODEX_HOME = \"{codex}\"\nFAKE_CLAUDE_SCRIPT = \"{script}\"\n",
             repo = self.repo.display(),
             test = test_cmd,
             fake = bin("mason-adapters", "fake-claude").display(),
             script = self.script.display(),
+            codex = self.codex_home().display(),
         );
         std::fs::write(
             self.config_dir.join("projects").join(format!("{id}.toml")),
@@ -1203,11 +1222,57 @@ impl Scratch {
         self.start_with(|_| {})
     }
 
+    /// In-process daemons share libtest's environment. Set the world's paths at
+    /// the step-host boundary instead of changing HOME or PATH under other tests.
+    /// exec preserves host PIDs and the launcher still controls --clear-env and
+    /// the explicitly passed step values. A node puts its own CLI shims first.
+    #[cfg(unix)]
+    fn isolated_host(&self, host: &Path) -> PathBuf {
+        use std::io::Write;
+        let mut script = tempfile::NamedTempFile::new_in(self.root.path()).unwrap();
+        writeln!(
+            script,
+            "#!/bin/sh\ncase $PATH in {}/node/shims:*) shims=\"${{PATH%%:*}}:\" ;; *) shims= ;; esac", self.data_dir.display()
+        )
+        .unwrap();
+        let mut pass = String::new();
+        let cmd = self.command(host);
+        for (key, value) in cmd.get_envs() {
+            let key = key.to_str().unwrap();
+            if matches!(
+                key,
+                "HOME"
+                    | "CODEX_HOME"
+                    | "TMPDIR"
+                    | "PATH"
+                    | "CARGO_HOME"
+                    | "RUSTUP_HOME"
+                    | "GRADLE_USER_HOME"
+            ) {
+                let value = value.unwrap().to_string_lossy().replace('\'', "'\\''");
+                writeln!(script, "export {key}='{value}'").unwrap();
+                pass.push_str(&format!(" --env-pass {key}"));
+            }
+        }
+        let host = host.to_string_lossy().replace('\'', "'\\''");
+        writeln!(
+            script,
+            "export PATH=\"$shims$PATH\"\nexec '{host}'{pass} \"$@\""
+        )
+        .unwrap();
+        mason_platform::fs::set_executable(script.path(), true).unwrap();
+        script.into_temp_path().keep().unwrap()
+    }
+
     /// Start a daemon after letting `f` adjust its configuration.
     pub fn start_with(&self, f: impl FnOnce(&mut DaemonConfig)) -> Arc<Daemon> {
         scrub_step_env();
         self.prefetch();
         let mut c = self.config();
+        #[cfg(unix)]
+        {
+            c.host_bin = self.isolated_host(&c.host_bin);
+        }
         f(&mut c);
         git::keep_global_config();
         let d = timed("daemon_start", || Daemon::start(c).expect("daemon starts"));
@@ -1942,7 +2007,7 @@ impl Scratch {
 
     fn masond_with(&self, free_port: bool, extra_args: &[&str], env: &[(&str, &str)]) -> Masond {
         self.prefetch();
-        let mut cmd = Command::new(env!("CARGO_BIN_EXE_masond"));
+        let mut cmd = self.command(env!("CARGO_BIN_EXE_masond"));
         let cfg = self.config();
         cmd.args(["--data-dir", &self.data_dir.display().to_string()])
             .args(["--config-dir", &self.config_dir.display().to_string()])
@@ -2003,10 +2068,6 @@ impl Scratch {
         let config_file = self.root.path().join(format!("test-config-for-masond-{n}"));
         let _ = std::fs::write(&config_file, lines);
         cmd.env("MASON_TEST_CONFIG", &config_file);
-        // See [`STEP_ENV`].
-        for k in STEP_ENV {
-            cmd.env_remove(k);
-        }
         for (k, v) in env.iter().filter(|(k, _)| *k != "MASON_TEST_STDERR") {
             cmd.env(k, v);
         }
@@ -2034,8 +2095,17 @@ impl Scratch {
         });
     }
 
-    fn mason_cmd(&self, args: &[&str]) -> Command {
-        let mut c = Command::new(bin("mason-pipeline", "mason"));
+    /// Add fixture executables here, or opt in to a host value by name with Command::env.
+    pub fn stubs(&self) -> PathBuf {
+        self.root.path().join("stubs")
+    }
+
+    pub fn command(&self, program: impl AsRef<std::ffi::OsStr>) -> Command {
+        clean::command(self.root.path(), program)
+    }
+
+    pub fn mason_cmd(&self, args: &[&str]) -> Command {
+        let mut c = self.command(bin("mason-pipeline", "mason"));
         c.env("MASON_UPDATE_WAIT_S", "8")
             .args(["--data-dir", &self.data_dir.display().to_string()])
             .args(["--config-dir", &self.config_dir.display().to_string()])

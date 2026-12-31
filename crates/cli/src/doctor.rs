@@ -1029,6 +1029,9 @@ fn check_accounts(
             Ok(b) => out.push(ok(format!("{head}; CLI {}", b.display()))),
             Err(e) => out.push(warn(format!("{head}; CLI not found: {e}"))),
         }
+        if let Some(why) = a.uncredited() {
+            out.push(warn(why));
+        }
         let mut more = vec![a.describe()];
         if let Some(m) = &a.model {
             more.push(format!("model {m}"));

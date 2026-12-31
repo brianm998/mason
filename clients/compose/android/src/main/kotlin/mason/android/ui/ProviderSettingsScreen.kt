@@ -16,6 +16,7 @@ import androidx.compose.ui.unit.dp
 import androidx.compose.ui.window.Dialog
 import androidx.compose.ui.window.DialogProperties
 import mason.monitor.*
+import mason.monitor.ui.FollowProviderLive
 
 /**
  * The Provider settings, full screen on the phone (task 3315): a tab per account in priority order,
@@ -25,6 +26,8 @@ import mason.monitor.*
 @Composable
 fun ProviderSettingsScreen(model: MonitorModel, openProject: (String) -> Unit) {
     Dialog(onDismissRequest = { model.closeProviderSettings() }, properties = DialogProperties(usePlatformDefaultWidth = false)) {
+        // Inside the dialog, so that "in front" is this window's focus.
+        FollowProviderLive(model)
         Surface(Modifier.fillMaxSize().testTag("provider-settings-dialog")) {
             val statuses = model.usage?.providers.orEmpty()
             val accounts = remember(statuses) { ProviderSettings.accounts(statuses) }
@@ -52,6 +55,7 @@ fun ProviderSettingsScreen(model: MonitorModel, openProject: (String) -> Unit) {
 @Composable
 private fun AccountSettings(model: MonitorModel, account: String, openProject: (String) -> Unit) {
     val status = model.usage?.providers?.firstOrNull { it.name == account }
+    model.providerLive.slot(account).value?.let { LiveLines(model, it) }
     var name by remember(account, status?.label) { mutableStateOf(status?.label.orEmpty()) }
     OutlinedTextField(name, { name = it }, label = { Text("Name") }, singleLine = true, modifier = Modifier.fillMaxWidth().testTag("provider-settings:name"))
     val labelPending = model.pendingLabel("provider-label", account)
@@ -61,9 +65,16 @@ private fun AccountSettings(model: MonitorModel, account: String, openProject: (
         val paused = ProviderAvailability.of(status.availability) == ProviderAvailability.PAUSED
         val pausing = model.pendingLabel("provider", account)
         FlowRow(horizontalArrangement = Arrangement.spacedBy(8.dp), verticalArrangement = Arrangement.spacedBy(4.dp)) {
-            OutlinedButton(onClick = { if (paused) model.resumeProvider(account) else model.pauseProvider(account) }, enabled = pausing == null, modifier = Modifier.testTag("provider-settings:pause")) {
-                Text(pausing ?: if (paused) "Resume" else "Pause")
+            val pause = @Composable {
+                OutlinedButton(onClick = { if (paused) model.resumeProvider(account) else model.pauseProvider(account) }, enabled = pausing == null, modifier = Modifier.testTag("provider-settings:pause")) {
+                    Text(pausing ?: if (paused) "Resume" else "Pause")
+                }
             }
+            val row = model.providerLive.slot(account).value
+            if (row?.can_control == true && model.canAct) {
+                ServerButton(model, account, row)
+                LongPressHelp(ProviderServerControl.PAUSE_HELP, pause)
+            } else pause()
             val limit = status.sessions_limit.toInt()
             Text("Sessions")
             OutlinedButton(onClick = { model.stepProviderSessionLimit(account, -1) }, enabled = limit > 0, modifier = Modifier.testTag("provider-settings:sessions:decrease")) { Text("−") }
@@ -71,6 +82,9 @@ private fun AccountSettings(model: MonitorModel, account: String, openProject: (
             OutlinedButton(onClick = { model.stepProviderSessionLimit(account, 1) }, modifier = Modifier.testTag("provider-settings:sessions:increase")) { Text("+") }
         }
         model.namedError("provider", account)?.let { Text(it, color = MaterialTheme.colorScheme.error, style = MaterialTheme.typography.bodySmall) }
+        model.namedError(PendingCommand.SERVER_KIND, account)?.let {
+            Text(it, color = MaterialTheme.colorScheme.error, style = MaterialTheme.typography.bodySmall, modifier = Modifier.testTag("provider-settings:server-error"))
+        }
     }
     Text("Models MASON uses", style = MaterialTheme.typography.titleMedium, fontWeight = FontWeight.SemiBold)
     val view = model.providerModels[account]
@@ -80,6 +94,73 @@ private fun AccountSettings(model: MonitorModel, account: String, openProject: (
     for ((group, rows) in ProviderSettings.groups(view.rows)) {
         Text(group, style = MaterialTheme.typography.labelLarge, fontWeight = FontWeight.SemiBold)
         for (row in rows) TierLine(model, view, row, openProject)
+    }
+}
+
+/** Stop, start or keep the account's model server; Stop asks first while sessions are running. */
+@Composable
+private fun ServerButton(model: MonitorModel, account: String, row: mason.v1.ProviderLive) {
+    val control = ProviderServerControl.of(row, model.canAct) ?: return
+    var asking by remember(account) { mutableStateOf<ProviderServerControl.Ask?>(null) }
+    val pending = model.pendingLabel(PendingCommand.SERVER_KIND, account)
+    val button = @Composable {
+        OutlinedButton(
+            onClick = {
+                when (control.action) {
+                    ProviderServerControl.Action.STOP -> if (control.ask != null) asking = control.ask else model.stopProviderServer(account)
+                    ProviderServerControl.Action.START -> model.startProviderServer(account)
+                    ProviderServerControl.Action.KEEP_RUNNING -> model.keepProviderServer(account)
+                    null -> {}
+                }
+            },
+            enabled = pending == null && control.action != null,
+            modifier = Modifier.testTag("provider-settings:server"),
+        ) { Text(pending ?: control.title) }
+    }
+    val help = control.help
+    if (help != null) LongPressHelp(help, button) else button()
+    asking?.let { ask ->
+        fun stop(now: Boolean) { asking = null; model.stopProviderServer(account, now) }
+        AlertDialog(
+            onDismissRequest = { asking = null },
+            text = { Text(ask.question) },
+            confirmButton = { Button(onClick = { stop(false) }, modifier = Modifier.testTag("provider-settings:server-ask-finished")) { Text(ask.whenFinished) } },
+            dismissButton = {
+                TextButton(onClick = { stop(true) }, modifier = Modifier.testTag("provider-settings:server-ask-now")) { Text(ProviderServerControl.Ask.NOW) }
+                TextButton(onClick = { asking = null }, modifier = Modifier.testTag("provider-settings:server-ask-cancel")) { Text(ProviderServerControl.Ask.CANCEL) }
+            },
+        )
+    }
+}
+
+/** The desktop's hover help, on a phone: a long press shows it. */
+@OptIn(ExperimentalMaterial3Api::class)
+@Composable
+private fun LongPressHelp(text: String, content: @Composable () -> Unit) {
+    TooltipBox(
+        positionProvider = TooltipDefaults.rememberPlainTooltipPositionProvider(),
+        tooltip = { PlainTooltip { Text(text) } },
+        state = rememberTooltipState(),
+    ) { content() }
+}
+
+/** A local model's state, GPU and memory, in the desktop card's words; the phone draws no graph. */
+@Composable
+private fun LiveLines(model: MonitorModel, row: mason.v1.ProviderLive) {
+    val labels = model.usage?.providers.orEmpty().associate { it.name to ProviderUsage.heading(it) }
+    val lines = ProviderLiveLines.of(row, labels)
+    val small = MaterialTheme.typography.bodySmall
+    val error = MaterialTheme.colorScheme.error
+    Column(Modifier.testTag("provider-settings:live"), verticalArrangement = Arrangement.spacedBy(4.dp)) {
+        Text(lines.state, style = small, color = if (lines.failed) error else MaterialTheme.colorScheme.onSurface)
+        lines.serverNote?.let { Text(it, style = small, color = if (lines.serverFailed) error else MaterialTheme.colorScheme.onSurface) }
+        listOfNotNull(lines.notMeasured, lines.gpu, lines.shared).forEach { Text(it, style = small) }
+        lines.memory?.let { m ->
+            Text(m.text, style = small, color = if (m.caution) error else MaterialTheme.colorScheme.onSurface)
+            m.fraction?.let { f ->
+                LinearProgressIndicator(progress = { f.toFloat() }, color = if (m.caution) error else MaterialTheme.colorScheme.primary, modifier = Modifier.fillMaxWidth())
+            }
+        }
     }
 }
 

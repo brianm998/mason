@@ -1,5 +1,6 @@
 #!/usr/bin/env bash
 # SPDX-License-Identifier: GPL-3.0-or-later
+# mason: alone
 # s3141 exit test (#2835): task-card text uses the theme's styles in every client. Greps the client UI
 # sources for literal font sizes outside the theme files (fails on any hit, shell only), then runs the
 # Swift and Compose guard tests (the cargo suite cannot drive them; skipped by MASON_SKIP_SWIFT / MASON_SKIP_COMPOSE).
@@ -29,9 +30,9 @@ if [ -n "${MASON_SKIP_COMPOSE:-}" ] || ! command -v gradle >/dev/null; then
   echo "== (Compose guard tests skipped: MASON_SKIP_COMPOSE is set or gradle is missing)"
 else
   (cd clients/compose && gradle --console=plain :app:test --tests 'mason.monitor.ui.FontSizeGuardTest')
-  # The Android module is in the build only where an Android SDK is found.
+  # The Android module needs an SDK, and is in the build only with this property (settings.gradle.kts).
   if [ -n "${ANDROID_HOME:-}${ANDROID_SDK_ROOT:-}" ]; then
-    (cd clients/compose && gradle --console=plain :android:testDebugUnitTest --tests 'mason.android.FontSizeGuardTest' --tests 'mason.android.PhoneGraphTextTest')
+    (cd clients/compose && gradle --console=plain -Pmason.android=true :android:testDebugUnitTest --tests 'mason.android.FontSizeGuardTest' --tests 'mason.android.PhoneGraphTextTest')
   fi
 fi
 echo "s3141 OK"

@@ -32,14 +32,28 @@ impl Listener {
     }
 }
 
-impl Drop for Listener {
-    fn drop(&mut self) {
+impl Listener {
+    /// Stop the accept loop and join it. `wake` is tried until the thread has ended: a connect
+    /// can fail on a loaded Mac, and one that fails leaves `accept` blocked for ever. A `serve`
+    /// still busy in a handler is waited for.
+    pub fn end(&mut self, mut wake: impl FnMut(SocketAddr)) {
         self.stop.store(true, Ordering::Release);
         if let Some(thread) = self.thread.take() {
-            // Wake the blocked accept; the loop sees the flag and ends.
-            let _ = TcpStream::connect(self.addr);
+            while !thread.is_finished() {
+                wake(self.addr);
+                thread::sleep(Duration::from_millis(10));
+            }
             let _ = thread.join();
         }
+    }
+}
+
+impl Drop for Listener {
+    fn drop(&mut self) {
+        // The connection wakes the blocked accept; the loop sees the flag and ends.
+        self.end(|addr| {
+            let _ = TcpStream::connect_timeout(&addr, Duration::from_secs(1));
+        });
     }
 }
 

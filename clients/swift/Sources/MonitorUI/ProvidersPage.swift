@@ -30,6 +30,11 @@ struct ProvidersPage: View {
                     ProviderWaitView(model: model, wait: w, compact: compact)
                         .providersProbe("wait:\(w.task)")
                 }
+                ForEach(cards.filter { !$0.movedText.isEmpty }) { c in
+                    ProviderMovedNote(text: c.movedText)
+                        .accessibilityIdentifier("providers:moved:\(c.name)")
+                        .providersProbe("moved:\(c.name)")
+                }
                 ProviderCardsLayout(model: model, cards: cards, compact: compact)
                 if cards.isEmpty { Text("No providers yet. Press + to add one.").font(theme.body()).foregroundStyle(theme.muted) }
                 if let n = model.providerNotice { Text(n).font(theme.body()).foregroundStyle(theme.attention) }
@@ -41,6 +46,8 @@ struct ProvidersPage: View {
         }
         .onPreferenceChange(ProvidersProbe.self) { onProbe?($0) }
         .onAppear { model.refreshProviders() }
+        // Cancelled when the page leaves the screen, which stops the asking.
+        .task { await model.followProviderLive() }
         .sheet(isPresented: Binding(get: { model.addProvider != nil }, set: { if !$0 { model.closeAddProvider() } })) {
             AddProviderSheet(model: model)
         }
@@ -135,6 +142,16 @@ struct ProvidersHeader: View {
             }
             .providersProbe("header")
         }
+    }
+}
+
+/// The daemon's sentence on the sessions moved off an account that is out (task 4594).
+struct ProviderMovedNote: View {
+    @Environment(\.theme) var theme
+    let text: String
+
+    var body: some View {
+        Text(text).font(theme.body()).foregroundStyle(theme.attention).wraps()
     }
 }
 
@@ -576,6 +593,29 @@ struct ProviderTaskLink: View {
     }
 }
 
+/// Pause or Resume, with a refusal under it.
+struct ProviderPauseButton: View {
+    @Environment(\.theme) var theme
+    let model: MonitorModel
+    let card: ProviderCard
+    var alignment: HorizontalAlignment = .trailing
+    var help: String?
+
+    var body: some View {
+        let pendingLabel = model.pendingLabel(kind: "provider", name: card.name)
+        VStack(alignment: alignment, spacing: 2) {
+            let button = Button(pendingLabel ?? (card.paused ? "Resume" : "Pause")) {
+                if card.paused { model.resumeProvider(card.name) } else { model.pauseProvider(card.name) }
+            }.fixedSize().disabled(pendingLabel != nil).accessibilityIdentifier("providers:pause:\(card.name)")
+            if let help { button.hint(help) } else { button }
+            if let why = model.namedError(kind: "provider", name: card.name) {
+                Text(why).font(theme.small()).foregroundStyle(theme.attention).wraps()
+                    .accessibilityIdentifier("providers:pause-error:\(card.name)")
+            }
+        }
+    }
+}
+
 /// One account's card: a colour band and symbol from its level, its rank, its usage, its tasks.
 struct ProviderCardView: View {
     @Environment(\.theme) var theme
@@ -629,23 +669,11 @@ struct ProviderCardView: View {
                 }
                 .layoutPriority(1)
                 Spacer(minLength: 0)
-                if model.canAct {
-                    let pendingLabel = model.pendingLabel(kind: "provider", name: card.name)
-                    VStack(alignment: .trailing, spacing: 2) {
-                        Button(pendingLabel ?? (card.paused ? "Resume" : "Pause")) {
-                            if card.paused { model.resumeProvider(card.name) } else { model.pauseProvider(card.name) }
-                        }.fixedSize().disabled(pendingLabel != nil).accessibilityIdentifier("providers:pause:\(card.name)")
-                        if let why = model.namedError(kind: "provider", name: card.name) {
-                            Text(why).font(theme.small()).foregroundStyle(theme.attention).wraps()
-                                .accessibilityIdentifier("providers:pause-error:\(card.name)")
-                        }
-                    }
-                }
+                if model.canAct { ProviderPauseInHeader(model: model, card: card) }
             }
-            Text(card.availabilityText).font(theme.body()).wraps()
-                .foregroundStyle(card.availability == .accepting ? theme.ok : theme.attention)
-                .accessibilityIdentifier("providers:availability:\(card.name)")
-            ProviderUsageView(name: card.name, usage: card.usage)
+            ProviderServerRow(model: model, card: card)
+            ProviderAvailabilityLine(model: model, card: card)
+            ProviderFiguresView(model: model, card: card)
             Text("\(card.adapterModel) · \(card.priceCategory)").font(theme.small()).wraps()
             Text(card.tierSpeed).font(theme.small()).foregroundStyle(theme.muted).wraps()
             if !card.measured.isEmpty {

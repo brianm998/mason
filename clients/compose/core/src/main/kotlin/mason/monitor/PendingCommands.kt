@@ -65,6 +65,12 @@ data class PendingCommand(
             else -> null
         }
 
+        /** The kind of a model server's start and stop: they end on the live view, not the usage view. */
+        const val SERVER_KIND = "provider-server"
+
+        /** The body that marks a start as cancelling a waiting stop, for the control's words. */
+        const val KEEP_RUNNING_BODY = "{\"keep\":true}"
+
         /** A batch's place among the task ids a pending command is kept under: batch and task ids are both small numbers, so a batch's is lifted clear of every task's. */
         fun batchKey(batch: Long): Long = (1L shl 62) or batch
 
@@ -75,6 +81,9 @@ data class PendingCommand(
         fun namedVerbs(action: String): Pair<String, String> = when (action) {
             "pause", "pause_provider" -> "Pausing…" to "Paused"
             "resume", "resume_provider" -> "Resuming…" to "Resumed"
+            "stop_server" -> "Stopping…" to "Stopped"
+            "start_server" -> "Starting…" to "Started"
+            "keep_server" -> "Keeping it running…" to "Kept running"
             "order_providers" -> "Saving order…" to "Order saved"
             "close_window" -> "Closing window…" to "Window closed"
             "add_provider" -> "Adding…" to "Added"
@@ -114,6 +123,8 @@ data class PendingCommand(
                 first == "providers" && seg.size == 2 && seg[1] == "order" -> t("order_providers", "providers", "order")
                 first == "providers" && seg.size == 3 && seg[2] == "pause" -> t("pause_provider", "provider", seg[1], true)
                 first == "providers" && seg.size == 3 && seg[2] == "resume" -> t("resume_provider", "provider", seg[1], false)
+                first == "providers" && seg.size == 4 && seg[2] == "server" && (seg[3] == "stop" || seg[3] == "start") ->
+                    t(seg[3] + "_server", SERVER_KIND, seg[1])
                 first == "providers" && seg.size == 3 && seg[2] == "test" -> t("test_provider", "provider", seg[1])
                 first == "llm" && seg.size == 2 && seg[1] == "routing" -> t("set_routing", "setting", "routing")
                 first == "llm" && seg.size == 2 && seg[1] == "policy" -> t("set_policy", "setting", "policy")
@@ -142,7 +153,9 @@ data class PendingCommand(
             c.pay_debt != null -> NamedTarget("pay_debt", "debt", c.pay_debt!!.debt.toString())
             c.waive_debt != null -> NamedTarget("waive_debt", "debt", c.waive_debt!!.debt.toString())
             c.release != null -> c.release!!.let { x -> NamedTarget("release_" + x.action, "release", listOf(x.project, x.train, x.action, x.id).joinToString("/")) }
-            c.raw != null -> describeRaw(c.raw!!.method, c.raw!!.path)
+            c.raw != null -> describeRaw(c.raw!!.method, c.raw!!.path)?.let {
+                if (it.action == "start_server" && c.raw!!.json == KEEP_RUNNING_BODY) it.copy(action = "keep_server") else it
+            }
             else -> null
         }
 
@@ -284,12 +297,23 @@ private fun MonitorModel.beginNamedPending(c: Command): Command {
     nextActionId += 1
     val id = c.id.ifEmpty { "act:${n.action}:$key:$nextActionId" }
     namedErrors = namedErrors - key
-    pending = pending + (id to PendingCommand(id, n.action, 0L, System.currentTimeMillis(), named = key, expectPaused = n.expectPaused))
+    val baseline = if (n.kind == PendingCommand.SERVER_KIND) providerServerState(n.name) else ""
+    pending = pending + (id to PendingCommand(id, n.action, 0L, System.currentTimeMillis(), baseline = baseline, named = key, expectPaused = n.expectPaused))
     return c.copy(id = id)
+}
+
+/** The server state the live view shows for an account, "" when it shows none. */
+private fun MonitorModel.providerServerState(name: String): String = providerLive.slot(name).value?.server_state.orEmpty()
+
+/** The account a pending server start or stop is about; null for any other command. */
+private fun serverName(p: PendingCommand): String? {
+    val prefix = PendingCommand.SERVER_KIND + ":"
+    return p.named?.takeIf { it.startsWith(prefix) }?.removePrefix(prefix)
 }
 
 /** True when the view now shows what a named command was after. */
 private fun MonitorModel.namedShowsChange(p: PendingCommand): Boolean {
+    serverName(p)?.let { return providerServerState(it) != p.baseline }
     val want = p.expectPaused ?: return true
     val key = p.named ?: return true
     if (!key.startsWith("provider:")) return true
@@ -308,7 +332,11 @@ private fun MonitorModel.settleOne(r: CommandResult) {
         if (!r.ok) {
             namedErrors = namedErrors + (key to r.error)
             pending = pending - r.id
-        } else pending = if (namedShowsChange(p)) pending - r.id else pending + (r.id to p.copy(stage = PendingStage.ACCEPTED))
+            return
+        }
+        // The live view shows the change; ask now rather than at its next turn.
+        if (serverName(p) != null) askProviderLive()
+        pending = if (namedShowsChange(p)) pending - r.id else pending + (r.id to p.copy(stage = PendingStage.ACCEPTED))
         return
     }
     pending = when {
@@ -321,11 +349,11 @@ private fun MonitorModel.settleOne(r: CommandResult) {
     }
 }
 
-/** A sidebar or task view arrived: an accepted command ends when its task changed, or after VIEWS_TO_WAIT views that did not change it. */
-internal fun MonitorModel.settleAfterView(usage: Boolean = false) {
+/** A sidebar, task or usage view, or a live answer ([live]), arrived: an accepted command ends when its task changed, or after VIEWS_TO_WAIT views that did not change it. */
+internal fun MonitorModel.settleAfterView(usage: Boolean = false, live: Boolean = false) {
     var next = pending
     for ((id, p) in pending) {
-        if (p.stage != PendingStage.ACCEPTED || (p.named != null) != usage) continue
+        if (p.stage != PendingStage.ACCEPTED || (p.named != null) != usage || (serverName(p) != null) != live) continue
         val seen = p.viewsSeen + 1
         if (p.named != null) {
             next = if (namedShowsChange(p) || seen >= PendingCommand.VIEWS_TO_WAIT) next - id else next + (id to p.copy(viewsSeen = seen))

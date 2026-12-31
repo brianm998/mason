@@ -15,7 +15,9 @@
 //! The incidents of a project are one JSON value in the store's `meta` table. Nothing here
 //! excuses a red: a red that joins is still red.
 
+use crate::config::ProjectCfg;
 use crate::daemon::{now_ms, Daemon};
+use mason_core::failure_cause::reports_no_failure;
 use mason_core::{Effect, EventKind, LandedOutcome, Priority, ProjectId, State, TaskId};
 use mason_core::{Task, TrustSource};
 use mason_landing::git;
@@ -322,6 +324,7 @@ pub fn telling(error: &str) -> Option<String> {
         "test failed, to rerun",
         "build failed",
         "test result:",
+        "aborting due to",
         "exit status",
         "process completed with exit code",
         "operation was canceled",
@@ -336,20 +339,139 @@ pub fn telling(error: &str) -> Option<String> {
     (!empty).then_some(n)
 }
 
-/// The lines of `output` that report a failure.
+/// The lines of `output` that report a failure, and the names listed under a `failures:` line
+/// (up to the next blank or `test result:` line), which say so without the word. A runner's `|`
+/// in front is removed.
 fn failing_lines(output: &str) -> String {
+    let mut listed = false;
+    let mut out: Vec<&str> = vec![];
+    for l in output.lines() {
+        let t = l.trim_start();
+        let t = t.strip_prefix('|').unwrap_or(t).trim();
+        if listed && !t.is_empty() && !t.starts_with("test result:") {
+            out.push(t);
+            continue;
+        }
+        listed = t == "failures:";
+        let low = t.to_lowercase();
+        if !reports_no_failure(t)
+            && ["fail", "panicked", "error"]
+                .iter()
+                .any(|w| low.contains(w))
+        {
+            out.push(t);
+        }
+    }
+    out.join("\n")
+}
+
+/// The first word of a runner's `FAIL sNNN` or `NOT RUN sNNN` line.
+fn failed_script(line: &str) -> Option<&str> {
+    let rest = line
+        .strip_prefix("FAIL ")
+        .or_else(|| line.strip_prefix("NOT RUN "))?;
+    Some(crate::suites::exit_id(rest)).filter(|id| crate::suites::is_script_id(id))
+}
+
+/// The part of `output` that belongs to the scripts `ids`. A runner's output holds several
+/// scripts: each one's lines are indented `    | ` after its `FAIL` line. Indented lines ahead of
+/// every runner line lost their `FAIL` line to the tail's cut: they are `ids`' when none of those
+/// has a `FAIL` line of its own. Output with no such lines is one script's log, whole.
+fn script_part(output: &str, ids: &[&str]) -> String {
+    const INDENT: &str = "    | ";
+    let indented = |l: &str| l.starts_with(INDENT) || l == INDENT.trim_end();
+    if ids.is_empty() || !output.lines().any(indented) {
+        return output.to_string();
+    }
+    let headed = output
+        .lines()
+        .filter_map(failed_script)
+        .any(|s| ids.contains(&s));
+    let mut mine = !headed;
+    let mut out: Vec<&str> = vec![];
+    for l in output.lines() {
+        if let Some(id) = failed_script(l) {
+            mine = ids.contains(&id);
+        } else if l.starts_with("PASS ") || l.starts_with("MASON-EXIT-TIME ") {
+            mine = false;
+        } else if mine && indented(l) {
+            out.push(l);
+        }
+    }
+    out.join("\n")
+}
+
+/// The ids of the exit scripts `red` names.
+fn scripts_of<'a>(red: &'a Red) -> Vec<&'a str> {
+    red.names
+        .iter()
+        .map(|n| crate::suites::exit_id(n))
+        .filter(|id| crate::suites::is_script_id(id))
+        .collect()
+}
+
+/// The error lines of a compile failure in `output`; empty when it is none.
+fn compile_errors(output: &str) -> Vec<&str> {
+    if !output.contains("could not compile") && !output.contains("error[E") {
+        return vec![];
+    }
     output
         .lines()
+        .map(str::trim)
         .filter(|l| {
-            let low = l.to_lowercase();
-            !low.contains("0 failed")
-                && !l.trim_start().starts_with("PASS")
-                && ["fail", "panicked", "error"]
-                    .iter()
-                    .any(|w| low.contains(w))
+            let t = l.strip_prefix('|').unwrap_or(l).trim_start();
+            t.starts_with("error:") || t.starts_with("error[")
         })
-        .collect::<Vec<_>>()
-        .join("\n")
+        .collect()
+}
+
+/// What a red's output says went wrong, for [`Red::error`]: every compiler error line of a
+/// compile failure, one per line, else the first failing line that [`telling`] accepts and that
+/// is this red's own: it names one of the red's tests, or stands in a red script's part of a
+/// runner's output. A run's other failures are other causes. Empty when nothing tells.
+pub(crate) fn error_of(red: &Red) -> String {
+    let scripts = scripts_of(red);
+    let part = script_part(red.output, &scripts);
+    let cut_out = !scripts.is_empty() && part != red.output;
+    let own = |l: &str| {
+        cut_out
+            || red
+                .names
+                .iter()
+                .any(|n| mason_core::ci_watch::mentions(l, n))
+    };
+    let lines = compile_errors(&part);
+    if !lines.is_empty() {
+        let told: Vec<&str> = lines.into_iter().filter(|l| telling(l).is_some()).collect();
+        return told.join("\n");
+    }
+    failing_lines(&part)
+        .lines()
+        .find(|l| !l.starts_with("FAIL ") && own(l) && telling(l).is_some())
+        .unwrap_or("")
+        .to_string()
+}
+
+/// A normalised error without what only one reporter puts in front of it: the compiler's
+/// `error:` or `error[..]:`, and the file the CI watch names.
+fn bare(mut e: &str) -> &str {
+    loop {
+        let rest = if let Some(r) = e.strip_prefix("error: ") {
+            r
+        } else if let Some(r) = e.strip_prefix("<path> ") {
+            r
+        } else if let Some((_, r)) = e.strip_prefix("error[").and_then(|r| r.split_once(": ")) {
+            r
+        } else {
+            return e;
+        };
+        e = rest;
+    }
+}
+
+/// Each line of `error` that [`telling`] accepts.
+fn told(error: &str) -> impl Iterator<Item = String> + '_ {
+    error.lines().filter_map(telling)
 }
 
 fn matches(i: &Incident, red: &Red) -> bool {
@@ -357,7 +479,7 @@ fn matches(i: &Incident, red: &Red) -> bool {
     if names.iter().any(|n| i.names.contains(n)) {
         return true;
     }
-    if telling(red.error).is_some_and(|e| i.errors.contains(&e)) {
+    if told(red.error).any(|e| i.errors.iter().any(|x| bare(x) == bare(&e))) {
         return true;
     }
     let script = names
@@ -366,7 +488,7 @@ fn matches(i: &Incident, red: &Red) -> bool {
     let text = if red.by_mention {
         red.output.to_string()
     } else if script {
-        failing_lines(red.output)
+        failing_lines(&script_part(red.output, &scripts_of(red)))
     } else {
         return false;
     };
@@ -382,7 +504,7 @@ fn absorb(i: &mut Incident, red: &Red) {
             i.names.push(n.clone());
         }
     }
-    if let Some(e) = telling(red.error) {
+    for e in told(red.error) {
         if !i.errors.contains(&e) {
             i.errors.push(e);
         }
@@ -530,9 +652,46 @@ pub fn attach(d: &Arc<Daemon>, task: u64, red: &Red) {
     save(d, &project, &list);
 }
 
+/// The commit `task` last landed as: the head of the newest batch that lists it as landed.
+fn landed_commit(d: &Daemon, pid: ProjectId, task: u64) -> Option<String> {
+    let rows = d.store.batches(Some(&name_of(d, pid)?), 500).ok()?;
+    rows.into_iter()
+        .find(|b| {
+            !b.head.is_empty()
+                && b.landed
+                    .split(',')
+                    .any(|t| t.trim().parse::<u64>() == Ok(task))
+        })
+        .map(|b| b.head)
+}
+
+/// Was a red seen at `at` without what the fix task `task` landed? `false` when either commit
+/// cannot be resolved.
+fn predates_fix(d: &Daemon, pid: ProjectId, at: &str, task: u64) -> bool {
+    let Some(p) = d.project(pid) else {
+        return false;
+    };
+    if at.len() < 7 || !at.bytes().all(|b| b.is_ascii_hexdigit()) {
+        return false;
+    }
+    let commit = |rev: &str| {
+        git::rev_parse(&p.path, &format!("{rev}^{{commit}}"))
+            .ok()
+            .map(|s| s.trim().to_string())
+    };
+    let (Some(at), Some(fix)) = (
+        commit(at),
+        landed_commit(d, pid, task).and_then(|c| commit(&c)),
+    ) else {
+        return false;
+    };
+    !git::is_ancestor(&p.path, &fix, &at)
+}
+
 /// The one way a red of the base is filed. `known` is the filer's own look for a task that
 /// already covers it; `make` builds the task for a red nothing holds, or `None` to file nothing.
-/// Returns the task the red is on now; `None` when it is fixed on the tip or nothing was filed.
+/// Returns the task the red is on now; `None` when it is fixed on the tip, was seen at a commit
+/// without its incident's landed fix, or nothing was filed.
 ///
 /// Must not be called with [`crate::basecheck::FILING`] held: it may run tests.
 pub fn report(
@@ -566,6 +725,20 @@ pub fn report(
         .position(|i| i.state != Status::Closed && matches(i, red));
     if let Some(at) = found {
         let fix = list[at].fix.and_then(|n| task_of(d, n));
+        if let Some(t) = fix
+            .as_ref()
+            .filter(|t| landed(t) && predates_fix(d, red.project, red.at, t.id.0))
+        {
+            tracing::info!(
+                project = %project,
+                suite = red.suite,
+                at = red.at,
+                names = ?red.names,
+                fix = t.id.0,
+                "red of a commit without the landed fix: nothing reopened or filed"
+            );
+            return None;
+        }
         let joined = match fix {
             // A ticket still waiting for the owner's approval fixes nothing that stops work.
             Some(t) if !(t.state.is_terminal() || red.urgent && t.state == State::Proposed) => {
@@ -588,10 +761,92 @@ pub fn report(
         save(d, &project, &list);
         return joined;
     }
+    if older_than_a_close(d, &list, red) {
+        tracing::info!(
+            project = %project,
+            suite = red.suite,
+            at = red.at,
+            names = ?red.names,
+            "red of a commit older than what closed its incident: nothing filed"
+        );
+        return None;
+    }
     let task = emit(d, red.project, make()?)?;
     open_new(&mut list, Some(task), red);
     save(d, &project, &list);
     Some(task)
+}
+
+/// Was `red` seen at a commit that the commit which closed its matching incident descends from?
+/// Then that close answered it. A red at or after the closing commit is a new break.
+fn older_than_a_close(d: &Daemon, list: &[Incident], red: &Red) -> bool {
+    let Some(p) = d.project(red.project) else {
+        return false;
+    };
+    if red.at.len() < 7 || !red.at.bytes().all(|b| b.is_ascii_hexdigit()) {
+        return false;
+    }
+    let commit = |rev: &str| {
+        git::rev_parse(&p.path, &format!("{rev}^{{commit}}"))
+            .ok()
+            .map(|s| s.trim().to_string())
+    };
+    let Some(at) = commit(red.at) else {
+        return false;
+    };
+    list.iter()
+        .filter(|i| i.state == Status::Closed && !i.closed_by.is_empty() && matches(i, red))
+        .filter_map(|i| commit(&i.closed_by))
+        .any(|closed| closed != at && git::is_ancestor(&p.path, &at, &closed))
+}
+
+/// An agent's report `said` names a test of an open incident of `project`: add it, quoted so that
+/// none of it reads as a marker or a list of the task's own, to that incident's fix task. The
+/// reporter's own task `from` is not given its own report back. Returns the fix task, and whether
+/// it holds the report: one task adds at most `most` to it.
+pub(crate) fn add_report(
+    d: &Arc<Daemon>,
+    project: &str,
+    from: u64,
+    said: &str,
+    most: u32,
+) -> Option<(u64, bool)> {
+    let _g = lock();
+    let mut list = load(d, project);
+    refresh(d, &mut list);
+    let task = list
+        .iter()
+        .filter(|i| i.state == Status::Open)
+        .filter(|i| {
+            i.names
+                .iter()
+                .any(|n| mason_core::ci_watch::mentions(said, n))
+        })
+        .filter_map(|i| i.fix)
+        .find(|n| *n != from && task_of(d, *n).is_some_and(|t| !t.state.is_terminal()))?;
+    let quoted: Vec<String> = said.lines().take(60).map(|l| format!("> {l}")).collect();
+    let by = format!("Also reported by #{from}:\n");
+    let note = format!("{by}{}", quoted.join("\n"));
+    let t = task_of(d, task)?;
+    if !t.body.contains(&note) {
+        if t.body.matches(&by).count() >= most as usize {
+            return Some((task, false));
+        }
+        d.emit(EventKind::TrackerEdited {
+            task: t.id,
+            title: t.title.clone(),
+            body: format!("{}\n\n{note}\n", t.body.trim_end()),
+            priority: t.priority,
+        })
+        .map_err(|e| tracing::warn!("#{task}: report not added: {e}"))
+        .ok()?;
+    }
+    Some((task, true))
+}
+
+/// Is `task` the fix of one of the incidents kept for `project`?
+pub(crate) fn is_fix_of_one(d: &Daemon, project: &str, task: u64) -> bool {
+    load(d, project).iter().any(|i| i.fix == Some(task))
 }
 
 // ---- the tip ----------------------------------------------------------------------------------
@@ -697,9 +952,41 @@ pub(crate) fn take_over(d: &Daemon, project: &str, id: u64, task: u64) {
     save(d, project, &list);
 }
 
-/// The tip's verdict `v` is in. A green one closes every incident it covers: one seen no later
-/// than that commit with none of its names still in the known-red ledger. A red one that names a
-/// test of an incident whose fix has landed reopens that fix.
+/// Why the green verdict of `green` does not answer what incident `i` last saw at its commit, or
+/// `None` when it does. A commit on the base must be in `green`. One that never reached the base
+/// (a batch's temporary merge) can be in no commit of it, so `green` must hold what the landed
+/// fix task landed. Anything that cannot be told about such a fix keeps the incident open.
+fn unanswered(
+    d: &Daemon,
+    p: &ProjectCfg,
+    pid: ProjectId,
+    i: &Incident,
+    green: &str,
+) -> Option<&'static str> {
+    let commit = |rev: &str| {
+        git::rev_parse(&p.path, &format!("{rev}^{{commit}}"))
+            .ok()
+            .map(|s| s.trim().to_string())
+    };
+    let at = commit(&i.last_bad)?;
+    if git::is_ancestor(&p.path, &at, green) {
+        return None;
+    }
+    if commit(&p.base_ref()).is_none_or(|tip| git::is_ancestor(&p.path, &at, &tip)) {
+        return Some("newer red");
+    }
+    let held = i.state == Status::FixLanded
+        && i.fix
+            .and_then(|task| landed_commit(d, pid, task))
+            .and_then(|c| commit(&c))
+            .is_some_and(|fix| git::is_ancestor(&p.path, &fix, green));
+    (!held).then_some("commit not on the base and no landed fix in the verdict")
+}
+
+/// The tip's verdict `v` is in. A green one closes every incident it covers: none of its names
+/// still in the known-red ledger, and its last red answered ([`unanswered`]). A red one that names a
+/// test of an incident whose fix has landed reopens that fix, unless its commit does not hold what
+/// the fix landed.
 pub fn on_verdict(d: &Arc<Daemon>, pid: ProjectId, v: &crate::base_verdict::Verdict) {
     let Some(p) = d.project(pid).cloned() else {
         return;
@@ -719,12 +1006,16 @@ pub fn on_verdict(d: &Arc<Daemon>, pid: ProjectId, v: &crate::base_verdict::Verd
                     r.source == "base" && r.project == p.id && r.expires_at > now && &r.test == n
                 })
             };
-            let real_commit =
-                |rev: &str| git::rev_parse(&p.path, &format!("{rev}^{{commit}}")).ok();
             for i in list.iter_mut().filter(|i| i.state != Status::Closed) {
-                let newer = real_commit(&i.last_bad)
-                    .is_some_and(|at| !git::is_ancestor(&p.path, at.trim(), &v.sha));
-                if newer || i.names.iter().any(known) {
+                let why = unanswered(d, &p, pid, i, &v.sha)
+                    .or_else(|| i.names.iter().any(known).then_some("name still known red"));
+                if let Some(why) = why {
+                    tracing::info!(
+                        project = %p.id,
+                        incident = i.id,
+                        at = %v.sha,
+                        "left open by a green verdict: {why}"
+                    );
                     continue;
                 }
                 i.state = Status::Closed;
@@ -746,6 +1037,16 @@ pub fn on_verdict(d: &Arc<Daemon>, pid: ProjectId, v: &crate::base_verdict::Verd
                     continue;
                 };
                 let mut red = Red::new(pid, &first.suite, &v.sha);
+                if predates_fix(d, pid, &v.sha, task) {
+                    tracing::info!(
+                        project = %p.id,
+                        incident = i.id,
+                        at = %v.sha,
+                        fix = task,
+                        "red of a commit without the landed fix: not reopened"
+                    );
+                    continue;
+                }
                 red.names = still;
                 red.evidence = format!(
                     "Still red at {} after this fix landed.",
@@ -809,7 +1110,42 @@ pub fn closed_by(d: &Daemon, pid: ProjectId, task: u64, commit: &str) {
 
 #[cfg(test)]
 mod tests {
-    use super::telling;
+    use super::{bare, failing_lines, script_part, telling};
+
+    /// The tail of #4750: the `panicked` line is cut off, and the name stands alone under
+    /// `failures:`, behind the runner's `|`.
+    const TAIL: &str = "s1080: test the_step_selects_it ... ok\n\
+        \x20   |     \"command = \\\"bash scripts/ios-unit.sh\\\"\",\n\
+        \x20   | ]\n\
+        \x20   | \n\
+        \x20   | failures:\n\
+        \x20   |     no_suite_command_runs_a_script_by_a_bare_path\n\
+        \x20   | \n\
+        \x20   | test result: FAILED. 15 passed; 1 failed; 0 ignored\n\
+        MASON-EXIT-TIME s1088 36\n\
+        PASS s1088\n\
+        exit-scripts: 17 passed, 1 failed, 0 not run";
+
+    #[test]
+    fn a_name_listed_under_failures_is_kept_without_the_word() {
+        let name = "no_suite_command_runs_a_script_by_a_bare_path";
+        let kept = failing_lines(&script_part(TAIL, &["s1080"]));
+        assert!(kept.lines().any(|l| l == name), "{kept}");
+        // Another script's part of the same run is not this one's.
+        let two = format!(
+            "FAIL s7\n    | error: mine\n{}\nFAIL s9\n    | error: theirs",
+            "PASS s8"
+        );
+        assert_eq!(script_part(&two, &["s7"]), "    | error: mine");
+        assert_eq!(script_part(&two, &["s9"]), "    | error: theirs");
+    }
+
+    #[test]
+    fn one_compile_error_reads_alike_from_both_reporters() {
+        let ci = telling("crates/daemon/tests/it/x.rs: constant `DEF` is never used").unwrap();
+        let suite = telling("error: constant `DEF` is never used").unwrap();
+        assert_eq!(bare(&ci), bare(&suite));
+    }
 
     #[test]
     fn a_line_every_red_shows_tells_nothing() {

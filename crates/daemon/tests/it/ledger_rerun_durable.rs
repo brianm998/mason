@@ -5,7 +5,7 @@
 //! have all landed does not hold landing.
 
 use crate::support;
-use mason_core::TaskId;
+use mason_core::{Effect, EventKind, Priority, TaskId, TrustSource};
 use mason_daemon::update_plan;
 use support::lw::*;
 use support::*;
@@ -240,4 +240,234 @@ fn an_entry_whose_fix_failed_is_refixed_without_waiting_a_week() {
     assert!(!open_fixes(&w).is_empty(), "a fix was filed at once");
     let f = w.d.store.freezes().unwrap();
     assert!(f.iter().all(|f| f.fix_task.is_some()), "{f:?}");
+}
+
+fn landed_fix(w: &W, name: &str) -> TaskId {
+    let path = format!("x/{name}.txt");
+    let fix = w.task(name, &[(path.as_str(), "1")]);
+    wait_for("the fix to land", 240, || w.landed(fix));
+    fix
+}
+
+/// A fix task that was filed and then canceled.
+fn canceled_fix(w: &W) -> TaskId {
+    let applied =
+        w.d.emit(EventKind::TaskFiled {
+            project: w.d.project_id_by_name("scratch").unwrap(),
+            title: "a fix nobody needs".into(),
+            body: String::new(),
+            priority: Priority::Normal,
+            trust: TrustSource::Owner,
+            explored: false,
+            proposed: true,
+            blockers: vec![],
+            not_before: None,
+        })
+        .unwrap();
+    let task = applied
+        .effects
+        .iter()
+        .find_map(|e| match e {
+            Effect::TaskCreated { task } => Some(*task),
+            _ => None,
+        })
+        .unwrap();
+    w.d.emit(EventKind::Canceled {
+        task,
+        delete_branch: false,
+    })
+    .unwrap();
+    task
+}
+
+fn entry(w: &W, test: &str) -> Option<mason_store::LedgerRow> {
+    w.d.store
+        .ledger()
+        .unwrap()
+        .into_iter()
+        .find(|r| r.test == test)
+}
+
+/// An exhausted entry in the shape daemons before this one left in the store.
+fn old_exhausted(w: &W, test: &str, fix: TaskId) {
+    w.d.store
+        .put_quarantine(
+            "integration",
+            test,
+            "mason:exhausted",
+            now() + 86_400_000,
+            &format!("task #{}", fix.0),
+            now(),
+        )
+        .unwrap();
+}
+
+#[test]
+fn an_exhausted_entry_whose_fix_landed_is_run_again_and_lifted_by_a_pass() {
+    let w = world_rerun(TOML, &[("checks.sh", CHECKS_OK)]);
+    let (one, two) = (landed_fix(&w, "one"), landed_fix(&w, "two"));
+    mason_daemon::knownred::add(
+        &w.d.store,
+        "integration",
+        "t_one",
+        &format!("task #{}", one.0),
+    );
+    let e = entry(&w, "t_one").expect("written");
+    assert_eq!((e.source.as_str(), e.fix_task), ("exhausted", Some(one.0)));
+    old_exhausted(&w, "t_two", two);
+    mason_daemon::suites::resume_owed_reruns(&w.d);
+    wait_for("both entries to be lifted", 240, || {
+        entry(&w, "t_one").is_none() && entry(&w, "t_two").is_none()
+    });
+}
+
+#[test]
+fn an_exhausted_entry_still_red_after_its_fix_landed_stays_and_gets_a_fix() {
+    let dir = tempfile::tempdir().unwrap();
+    let flag = dir.path().join("red");
+    let checks = checks_flagged(&flag);
+    let w = world_rerun(TOML, &[("checks.sh", &checks)]);
+    let fix = landed_fix(&w, "the-fix");
+    std::fs::write(&flag, "").unwrap();
+    old_exhausted(&w, "t_one", fix);
+    mason_daemon::suites::resume_owed_reruns(&w.d);
+    wait_for("the next fix", 240, || {
+        entry(&w, "t_one").is_some_and(|e| e.fix_task != Some(fix.0))
+    });
+    let e = entry(&w, "t_one").unwrap();
+    assert_eq!(e.source, "exhausted");
+    let next = TaskId(e.fix_task.unwrap());
+    assert!(open_fixes(&w).contains(&next), "{e:?}");
+}
+
+#[test]
+fn a_base_entry_whose_fix_was_canceled_is_run_again_and_not_lifted_without_a_pass() {
+    let dir = tempfile::tempdir().unwrap();
+    let flag = dir.path().join("red");
+    std::fs::write(&flag, "").unwrap();
+    let checks = checks_flagged(&flag);
+    let w = world_rerun(TOML, &[("checks.sh", &checks)]);
+    let fix = canceled_fix(&w);
+    let t = now();
+    for test in ["t_one", "t_two"] {
+        w.d.store
+            .ledger_seen_red_with(
+                "integration",
+                test,
+                "base",
+                "0123456789abcdef",
+                t,
+                "e",
+                "scratch",
+                t + mason_store::KNOWN_RED_TTL_MS,
+            )
+            .unwrap();
+        w.d.store
+            .ledger_set_fix("integration", test, fix.0)
+            .unwrap();
+    }
+    mason_daemon::suites::resume_owed_reruns(&w.d);
+    // t_two passes and goes; t_one is red and stays, with a new fix that names the old one.
+    wait_for("the re-run to settle", 240, || {
+        entry(&w, "t_two").is_none()
+            && entry(&w, "t_one").is_some_and(|e| e.fix_task != Some(fix.0))
+    });
+    let next = TaskId(entry(&w, "t_one").unwrap().fix_task.unwrap());
+    let body = w.d.world().unwrap().tasks[&next].body.clone();
+    assert!(
+        body.contains(&format!("task #{}, which was canceled", fix.0)),
+        "{body}"
+    );
+}
+
+/// A `rerun.sh` that runs only the tests it is asked for; `t_two` is red while `flag` exists.
+fn rerun_asked(flag: &std::path::Path) -> String {
+    format!(
+        "#!/bin/sh\ni=0\nrc=0\nfor n in \"$@\"; do i=$((i + 1)); if [ \"$n\" = t_two ] && [ -f {f} ]; then echo \"not ok $i - $n\"; rc=1; else echo \"ok $i - $n\"; fi; done\necho \"1..$i\"\nexit $rc\n",
+        f = flag.display()
+    )
+}
+
+/// An entry whose fix is `fix`, seeded now.
+fn base_entry(w: &W, test: &str, fix: TaskId) {
+    let t = now();
+    w.d.store
+        .ledger_seen_red_with(
+            "integration",
+            test,
+            "base",
+            "0123456789abcdef",
+            t,
+            "e",
+            "scratch",
+            t + mason_store::KNOWN_RED_TTL_MS,
+        )
+        .unwrap();
+    w.d.store
+        .ledger_set_fix("integration", test, fix.0)
+        .unwrap();
+}
+
+/// A world where `t_one`'s re-run has gone green, so the tree now holds its green, and `t_two`
+/// has an entry with another landed fix. `t_two` is red from then on when `second_red`.
+fn after_anothers_green(flag: &std::path::Path, second_red: bool) -> (W, TaskId) {
+    let rerun = rerun_asked(flag);
+    let w = world_rerun(TOML, &[("checks.sh", CHECKS_OK), ("rerun.sh", &rerun)]);
+    let (one, two) = (landed_fix(&w, "one"), landed_fix(&w, "two"));
+    base_entry(&w, "t_one", one);
+    wait_for("t_one to be lifted", 240, || {
+        mason_daemon::suites::resume_owed_reruns(&w.d);
+        entry(&w, "t_one").is_none()
+    });
+    if second_red {
+        std::fs::write(flag, "").unwrap();
+    }
+    base_entry(&w, "t_two", two);
+    (w, two)
+}
+
+#[test]
+fn a_rerun_of_one_test_is_not_answered_by_anothers_green_on_the_same_tree() {
+    let dir = tempfile::tempdir().unwrap();
+    let (w, _) = after_anothers_green(&dir.path().join("red"), false);
+    wait_for("t_two to be lifted by its own run", 240, || {
+        mason_daemon::suites::resume_owed_reruns(&w.d);
+        entry(&w, "t_two").is_none()
+    });
+}
+
+#[test]
+fn a_rerun_whose_own_test_fails_keeps_its_entry_after_anothers_green() {
+    let dir = tempfile::tempdir().unwrap();
+    let (w, two) = after_anothers_green(&dir.path().join("red"), true);
+    wait_for("t_two to be reopened by its own run", 240, || {
+        mason_daemon::suites::resume_owed_reruns(&w.d);
+        entry(&w, "t_two").is_some_and(|e| e.fix_task != Some(two.0))
+    });
+}
+
+#[test]
+fn a_persons_quarantine_is_never_run_again_or_lifted() {
+    let w = world_rerun(TOML, &[("checks.sh", CHECKS_OK)]);
+    let landed = landed_fix(&w, "one");
+    let canceled = canceled_fix(&w);
+    for (test, fix) in [("t_one", landed), ("t_two", canceled)] {
+        w.d.store
+            .put_quarantine(
+                "integration",
+                test,
+                "brian",
+                now() + 86_400_000,
+                &format!("task #{}", fix.0),
+                now(),
+            )
+            .unwrap();
+    }
+    assert!(mason_daemon::suites::resume_owed_reruns(&w.d).is_empty());
+    assert!(mason_daemon::suites::owed_reruns(&w.d).is_empty());
+    mason_daemon::attention::alert_pass(&w.d);
+    for test in ["t_one", "t_two"] {
+        let e = entry(&w, test).expect("kept");
+        assert_eq!((e.source.as_str(), e.fix_task), ("owner", None), "{e:?}");
+    }
 }

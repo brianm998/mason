@@ -242,6 +242,13 @@ pub(super) fn reusable_task_green(
     None
 }
 
+/// Is this run of `suite` a known-red re-run (`<suite>~ledger`)? It runs a chosen few tests under
+/// one name whatever they are, so its green says nothing about the suite or about another test:
+/// it neither reads nor writes whole-suite evidence (s4787).
+pub(super) fn is_ledger_run(suite: &str) -> bool {
+    suite.ends_with("~ledger")
+}
+
 /// Record evidence for `tree` from an earlier round's green, when one stands. Never for a
 /// landing batch or a debt run, which belong to no task. Returns the note to report.
 pub(super) fn adopt_earlier_green(
@@ -252,6 +259,9 @@ pub(super) fn adopt_earlier_green(
     tree: &Tree,
 ) -> Option<String> {
     let (task, run) = who.task?;
+    if is_ledger_run(&suite.name) {
+        return None;
+    }
     let d = &who.d;
     if matches!(d.store.evidence(&tree.tree, &suite.name), Ok(Some(_))) {
         return None;
@@ -395,7 +405,11 @@ pub(super) fn record_proof(
 ) {
     // A suite whose command selects by change proves only what a task's run executed (#1720):
     // no suite green at the base, so no debt is paid by it.
-    if who.candidate || suite.narrowed || (suite.selects_by_change && who.task.is_some()) {
+    if who.candidate
+        || suite.narrowed
+        || is_ledger_run(&suite.name)
+        || (suite.selects_by_change && who.task.is_some())
+    {
         return;
     }
     let d = &who.d;
@@ -665,8 +679,55 @@ pub fn reopened_note_of(fix: u64) -> String {
     format!("task #{fix} landed but this test is still red")
 }
 
-/// The fix tasks whose landed fix still owes a ledger re-run: a base or exhausted entry naming a
-/// landed task, not already reopened by a re-run of that task, oldest entry first (#2655).
+/// The note [`ledger_run`] leaves on an entry whose fix was canceled and whose test is red.
+fn canceled_note_of(fix: u64) -> String {
+    format!("task #{fix} was canceled and this test is still red")
+}
+
+/// The name a re-run asks for: a script killed at its limit (`s07 (over 900 s)`) is run as the
+/// script; any other entry by its own name.
+fn run_name(test: &str) -> String {
+    crate::basecheck::over_limit(test).map_or_else(|| test.to_string(), |(id, _)| id)
+}
+
+/// The names a re-run of `rows` in `suite` asks for, once each.
+fn rerun_names(rows: &[mason_store::LedgerRow], suite: &str) -> Vec<String> {
+    let mut names: Vec<String> = rows
+        .iter()
+        .filter(|r| base_suite(&r.suite) == suite)
+        .map(|r| run_name(&r.test))
+        .collect();
+    names.sort();
+    names.dedup();
+    names
+}
+
+/// Lift the timed-out entries (`s07 (over 900 s)`) whose script is among `passed`; a lift by the
+/// run's own names does not match them. How many were lifted.
+fn lift_timed(
+    d: &Daemon,
+    stored: &[String],
+    rows: &[mason_store::LedgerRow],
+    passed: &[String],
+) -> usize {
+    let timed: Vec<String> = rows
+        .iter()
+        .filter(|r| {
+            let run = run_name(&r.test);
+            run != r.test && passed.contains(&run)
+        })
+        .map(|r| r.test.clone())
+        .collect();
+    stored
+        .iter()
+        .map(|s| d.store.ledger_lift(s, &timed).map_or(0, |l| l.len()))
+        .sum()
+}
+
+/// The fix tasks whose ledger re-run is still owed: a base or exhausted entry naming a task that
+/// landed or was canceled (a pass is the only proof either way), not already reopened by a re-run
+/// of that task, oldest entry first (#2655). A canceled fix owes one only where the suite can be
+/// run; an owner's or a flaky quarantine never does.
 pub fn owed_reruns(d: &Daemon) -> Vec<(u64, String, String)> {
     let Ok(w) = d.world() else { return vec![] };
     let mut rows: Vec<_> = d
@@ -677,11 +738,19 @@ pub fn owed_reruns(d: &Daemon) -> Vec<(u64, String, String)> {
         .filter(|r| r.source != "owner" && r.source != "flaky")
         .filter_map(|r| {
             let n = r.fix_task?;
-            let landed = w
-                .tasks
-                .get(&TaskId(n))
-                .is_some_and(|t| t.state == State::Landed);
-            (landed && !r.note.starts_with(&reopened_note_of(n))).then_some((r.at, n, r))
+            let fix = w.tasks.get(&TaskId(n))?;
+            let over = match fix.state {
+                State::Landed => true,
+                State::Canceled => d
+                    .current_def(fix.project)
+                    .testing
+                    .suite(base_suite(&r.suite))
+                    .is_some(),
+                _ => false,
+            };
+            let ran = r.note.starts_with(&reopened_note_of(n))
+                || r.note.starts_with(&canceled_note_of(n));
+            (over && !ran).then_some((r.at, n, r))
         })
         .collect();
     rows.sort_by_key(|(at, n, _)| (*at, *n));
@@ -765,6 +834,7 @@ pub(super) fn start_ledger_rerun(d: &Arc<Daemon>, task: TaskId, fresh: bool) -> 
 /// or not (`mason quarantine rerun`, #2978). The fix tasks whose re-run was started.
 pub fn rerun_owed_for(d: &Arc<Daemon>, project: &str) -> Vec<u64> {
     let Ok(w) = d.world() else { return vec![] };
+    let _ = d.store.ledger_adopt_exhausted();
     let mut seen = std::collections::BTreeSet::new();
     owed_reruns(d)
         .into_iter()
@@ -786,6 +856,7 @@ pub fn resume_owed_reruns(d: &Arc<Daemon>) -> Vec<u64> {
     if d.is_shutting_down() {
         return vec![];
     }
+    let _ = d.store.ledger_adopt_exhausted();
     let mut tasks: Vec<u64> = owed_reruns(d).into_iter().map(|(n, ..)| n).collect();
     tasks.dedup();
     let mut seen = std::collections::BTreeSet::new();
@@ -802,6 +873,7 @@ pub fn after_landing(d: &Arc<Daemon>, task: TaskId) {
     lift_deleted_scripts(d);
     // The ledger's tests this task was filed for run once at the new base. The re-run is owed
     // until it settles, so a restart that kills it is made up for by `resume_owed_reruns`.
+    let _ = d.store.ledger_adopt_exhausted();
     if d.store.ledger().is_ok_and(|l| {
         l.iter()
             .any(|r| r.fix_task == Some(task.0) && r.source != "owner")
@@ -1163,7 +1235,7 @@ pub(super) fn reopened(tests: &[String], run: &SuiteRun) -> Vec<String> {
             if crate::baselift::is_pseudo(t) {
                 whole_failure
             } else {
-                named.contains(&t.as_str())
+                named.iter().any(|n| run_name(n) == run_name(t))
             }
         })
         .cloned()
@@ -1314,12 +1386,6 @@ fn ledger_run_tasks(
     if rows.is_empty() {
         return Ok("nothing left in the ledger for these tasks".into());
     }
-    let fix_of = |test: &str| {
-        rows.iter()
-            .find(|r| r.test == test)
-            .and_then(|r| r.fix_task)
-            .unwrap_or(task.0)
-    };
     let dir = d.cfg.task_dir(task.0).join("ledger");
     let wt = dir.join("wt");
     let lock = d.repo_lock(pid);
@@ -1384,13 +1450,12 @@ fn ledger_run_tasks(
     suites.sort();
     suites.dedup();
     for name in suites {
-        let mut tests: Vec<String> = rows
+        let tests = rerun_names(&rows, &name);
+        let suite_rows: Vec<_> = rows
             .iter()
             .filter(|r| base_suite(&r.suite) == name)
-            .map(|r| r.test.clone())
+            .cloned()
             .collect();
-        tests.sort();
-        tests.dedup();
         // A pass lifts the test under both names an entry may be stored by.
         let stored = [name.clone(), format!("{name}~ledger")];
         let Some(suite) = def.testing.suite(&name) else {
@@ -1498,6 +1563,7 @@ fn ledger_run_tasks(
                             for s in &stored {
                                 let _ = d.store.ledger_lift(s, &passed);
                             }
+                            lift_timed(d, &stored, &suite_rows, &held);
                         }
                         early_red.extend(red);
                         report.push(format!(
@@ -1515,19 +1581,40 @@ fn ledger_run_tasks(
         let mut reopen = reopened(&remaining, &r);
         reopen.extend(early_red.iter().cloned());
         let red = match r {
+            // Answered from elsewhere: nothing ran here, so nothing is lifted and it is not
+            // "not green". An earlier round's red still reopens.
+            SuiteRun::Done {
+                outcome: SuiteOutcome::Reused,
+                notes,
+                ..
+            } => {
+                report.push(format!("{name}: not run; left in place"));
+                if early_red.is_empty() {
+                    continue;
+                }
+                notes.join("; ")
+            }
             SuiteRun::Done {
                 outcome: SuiteOutcome::Proven,
                 results: Some(res),
                 ..
             } => {
-                let n: usize = stored.iter().map(|s| lift_proven(d, s, &res).len()).sum();
+                let n: usize = stored
+                    .iter()
+                    .map(|s| lift_proven(d, s, &res).len())
+                    .sum::<usize>()
+                    + lift_timed(d, &stored, &suite_rows, &ran_and_passed(&tests, &res));
                 report.push(format!("{name}: green, lifted {n} entries"));
                 continue;
             }
             SuiteRun::Done { notes, results, .. } => {
                 // A red run still answers for the tests that passed in it (#2655).
                 let n: usize = results.as_ref().map_or(0, |res| {
-                    stored.iter().map(|s| lift_proven(d, s, res).len()).sum()
+                    stored
+                        .iter()
+                        .map(|s| lift_proven(d, s, res).len())
+                        .sum::<usize>()
+                        + lift_timed(d, &stored, &suite_rows, &ran_and_passed(&tests, res))
                 });
                 report.push(format!("{name}: not green, lifted {n} entries"));
                 tracing::info!(suite = %name, lifted = n, "ledger re-run lifted entries");
@@ -1562,14 +1649,23 @@ fn ledger_run_tasks(
             ));
             continue;
         }
-        for row in rows
-            .iter()
-            .filter(|r| base_suite(&r.suite) == name && tests.contains(&r.test))
-            .filter(|r| reopen.contains(&r.test))
-        {
+        for row in suite_rows.iter().filter(|r| {
+            let run = run_name(&r.test);
+            tests.contains(&run) && reopen.contains(&run)
+        }) {
             let t = &row.test;
-            let fix = fix_of(t);
-            let note = format!("{} at {}", reopened_note_of(fix), &tip[..tip.len().min(10)]);
+            let fix = row.fix_task.unwrap_or(task.0);
+            let canceled = d.world().is_ok_and(|w| {
+                w.tasks
+                    .get(&TaskId(fix))
+                    .is_some_and(|x| x.state == State::Canceled)
+            });
+            let why = if canceled {
+                canceled_note_of(fix)
+            } else {
+                reopened_note_of(fix)
+            };
+            let note = format!("{why} at {}", &tip[..tip.len().min(10)]);
             let _ = d.store.ledger_reopen(&row.suite, t, &note, now_ms());
             let _ = std::fs::write(
                 d.cfg.task_dir(fix).join(format!(
@@ -1936,6 +2032,7 @@ pub(crate) fn record_develop_passes(
         stop: Stop::No,
         timed_out: false,
         stalled: None,
+        stacks: None,
         ran_ms: None,
         narrowed: true,
         resumed: None,
@@ -1992,6 +2089,7 @@ pub fn record_check_evidence(
         stop: Stop::No,
         timed_out: false,
         stalled: None,
+        stacks: None,
         ran_ms: None,
         narrowed: !whole,
         resumed: None,
@@ -2240,6 +2338,7 @@ mod reuse_tests {
             stop: Stop::No,
             timed_out: false,
             stalled: None,
+            stacks: None,
             ran_ms: Some(1000),
             narrowed: false,
             resumed: None,
@@ -2565,6 +2664,22 @@ mod reuse_tests {
             assert_eq!(flaky_after_follow_up(&first(), &second), strs(&["s40"]));
             let again = Results::new(vec![fail("s40"), pass("s30")]);
             assert!(flaky_after_follow_up(&first(), &again).is_empty());
+        }
+
+        #[test]
+        fn a_script_killed_at_its_limit_is_rerun_as_the_script() {
+            let dir = tempfile::tempdir().unwrap();
+            let store = mason_store::Store::open(dir.path().join("s.db")).unwrap();
+            for t in ["s07 (over 900 s)", "s07", "a::b (over there)"] {
+                store
+                    .ledger_seen_red("exit-scripts", t, "base", "abc", 1)
+                    .unwrap();
+            }
+            let rows = store.ledger().unwrap();
+            assert_eq!(
+                rerun_names(&rows, "exit-scripts"),
+                ["a::b (over there)", "s07"]
+            );
         }
 
         #[test]
@@ -3260,6 +3375,7 @@ mod credit_tests {
             stop: Stop::No,
             timed_out: false,
             stalled: None,
+            stacks: None,
             ran_ms: Some(1),
             narrowed: false,
             resumed: None,

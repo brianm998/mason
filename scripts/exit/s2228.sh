@@ -15,6 +15,7 @@ echo "== 1. the rules"
 
 echo "== 2. a scratch daemon"
 root=$(mktemp -d /tmp/mason-s2228.XXXXXX); daemon=""
+e2e_env "$root"
 cleanup() { [ -n "$daemon" ] && kill -9 "$daemon" 2>/dev/null || true; rm -rf "$root"; }
 trap cleanup EXIT
 cargo build -q --features mason-daemon/test-config -p mason-daemon -p mason-pipeline --bins

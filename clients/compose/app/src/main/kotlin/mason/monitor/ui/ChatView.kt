@@ -56,8 +56,15 @@ fun ChatView(model: MonitorModel, modifier: Modifier = Modifier) {
         ChatHeaderView(model, session)
         ChatTranscript(model, session, Modifier.weight(1f, fill = true).heightIn(min = 240.dp))
         model.ownerSessionError?.let { Text(it, style = theme.small(color = theme.attention), modifier = Modifier.testTag("chat-error")) }
-        ChatQueued(model)
-        ChatComposerView(model, session)
+        HandoffNoticeLine(model) { it.session == model.ownerSessionDialog }
+        val app = model.handoffApp(session.id)
+        if (app.isEmpty()) {
+            ChatQueued(model)
+            ChatComposerView(model, session)
+        } else {
+            Text("This session is open in $app.", style = theme.body(), modifier = Modifier.testTag("chat-handed-off"))
+            HandoffControls(model, session.id, SessionOrigin.Panel)
+        }
     }
 }
 
@@ -547,6 +554,7 @@ internal fun SessionHistoryDialog(model: MonitorModel) {
                     }
                 }
                 model.chatOpenError?.let { Text(it, style = theme.small(color = theme.attention)) }
+                HandoffNoticeLine(model) { it.origin == SessionOrigin.History }
             }
         },
         confirmButton = { TextButton(onClick = { model.sessionHistoryOpen = false }) { Text("Close") } },

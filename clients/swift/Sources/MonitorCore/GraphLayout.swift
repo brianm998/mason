@@ -54,4 +54,14 @@ public enum GraphLayout {
             Point(x: step * Double(i), y: top == 0 ? height : height * (1 - Double(v) / top))
         }
     }
+
+    /// The points of a graph with a fixed scale in a `width` x `height` box: each sample's x is a
+    /// place from 0 to 1 across the width, its y a value from 0 (the bottom) to `top` (the top),
+    /// clamped to that range. Unlike `sparkline`, a small value stays small.
+    public static func fixedScale(_ samples: [Point], top: Double, width: Double, height: Double) -> [Point] {
+        guard top > 0 else { return [] }
+        return samples.map {
+            Point(x: width * min(max($0.x, 0), 1), y: height * (1 - min(max($0.y, 0), top) / top))
+        }
+    }
 }

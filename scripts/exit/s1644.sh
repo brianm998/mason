@@ -12,6 +12,7 @@ set -euo pipefail
 trap 'rc=$?; [ "$rc" -eq 0 ] || echo "FAILED (exit $rc) at line $LINENO: $BASH_COMMAND" >&2' ERR
 cd "$(git rev-parse --show-toplevel)"
 root=$(mktemp -d /tmp/mason-s1644.XXXXXX); daemon=""; node=""; server=""
+e2e_env "$root"
 cleanup() {
   [ -n "$daemon" ] && kill -9 "$daemon" 2>/dev/null || true
   [ -n "$node" ] && kill -9 "$node" 2>/dev/null || true
@@ -126,6 +127,7 @@ cat > "$root/c/providers.toml" <<'TOML'
 adapter = "claude"
 billing = "free"
 node = "studio"
+co_author = "Qwen3-Coder <noreply@qwen.ai>"
 TOML
 # The same table on both sides: the coordinator resolves the account and sizes the node's jobs
 # from it, the node reports its server from it.

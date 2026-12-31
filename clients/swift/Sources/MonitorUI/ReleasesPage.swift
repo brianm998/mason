@@ -27,6 +27,15 @@ struct ReleasesPage: View {
             if model.releases == nil {
                 ViewLoadingView(model: model, page: .releases).padding(.horizontal, theme.spacingLarge)
             }
+            // The night across every project; the phone's read-only page has no card yet.
+            if !isReadOnly, let v = model.releases, v.hasNight {
+                ViewThatFits(in: .vertical) {
+                    TonightCard(model: model, night: v.night)
+                    ScrollView { TonightCard(model: model, night: v.night) }
+                }
+                .frame(maxHeight: CGFloat(LandingCards.initialWidth))
+                .padding([.horizontal, .top], theme.spacingLarge)
+            }
             ScrollView(.horizontal) {
                 HStack(alignment: .top, spacing: theme.spacingLarge) {
                     ForEach(cards, id: \.train.name) { c in
@@ -68,6 +77,62 @@ extension ReleasesPage {
         .background(RoundedRectangle(cornerRadius: 8).fill(theme.accent.opacity(0.06)))
         .overlay(RoundedRectangle(cornerRadius: 8).stroke(theme.muted.opacity(0.3)))
         .accessibilityIdentifier(id)
+    }
+}
+
+/// Tonight (task 4299): the night's order, one row per train, then what became of last night.
+struct TonightCard: View {
+    @Environment(\.theme) var theme
+    let model: MonitorModel
+    let night: Mason_V1_ReleaseNight
+
+    var body: some View {
+        VStack(alignment: .leading, spacing: theme.spacing) {
+            Text("Tonight").font(theme.title())
+            line(night.heading, theme.small(), theme.muted)
+            if !night.note.isEmpty { line(night.note, theme.small(), theme.attention) }
+            if night.rows.isEmpty { line("Nothing to build.", theme.body(), theme.muted) }
+            ForEach(night.rows, id: \.position) { r in row(r) }
+            if let answer = model.releaseNightAnswer, !answer.isEmpty {
+                line(answer, theme.small(), theme.attention).accessibilityIdentifier(Releases.tonightAnswerId)
+            }
+            if !night.lastNight.isEmpty {
+                Text("Last night").font(theme.body(.semibold))
+                ForEach(Array(night.lastNight.enumerated()), id: \.offset) { _, l in line(l, theme.small(), theme.muted) }
+            }
+        }
+        .padding(theme.spacing)
+        .frame(maxWidth: .infinity, alignment: .topLeading)
+        .background(RoundedRectangle(cornerRadius: 8).fill(theme.accent.opacity(0.06)))
+        .overlay(RoundedRectangle(cornerRadius: 8).stroke(theme.muted.opacity(0.3)))
+        .accessibilityIdentifier(Releases.tonightCardId)
+    }
+
+    /// Text that wraps instead of widening the card.
+    private func line(_ text: String, _ font: Font, _ color: Color) -> some View {
+        Text(text).font(font).foregroundStyle(color).fixedSize(horizontal: false, vertical: true)
+    }
+
+    private func row(_ r: Mason_V1_ReleaseNightRow) -> some View {
+        VStack(alignment: .leading, spacing: theme.spacingSmall) {
+            Text(Releases.nightRowText(r)).font(theme.body(.semibold)).fixedSize(horizontal: false, vertical: true)
+                .accessibilityIdentifier(Releases.nightRowId(r))
+            line(r.reason, theme.small(), theme.muted)
+            if r.controls {
+                // Below the reason, and wrapping, so that no reason or text size pushes them out.
+                WrapLayout(spacing: theme.spacing) {
+                    button("First tonight", "first", r.project, enabled: true)
+                    button("Skip tonight", "skip", r.project, enabled: true)
+                    button("Undo", "clear", r.project, enabled: !r.request.isEmpty)
+                }
+            }
+        }
+    }
+
+    private func button(_ title: String, _ what: String, _ project: String, enabled: Bool) -> some View {
+        Button(title) { model.askTonight(what, project: project) }
+            .disabled(!enabled || !model.canAct)
+            .accessibilityIdentifier(Releases.nightButtonId(what, project))
     }
 }
 

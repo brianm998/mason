@@ -8,14 +8,14 @@ import XCTest
 final class PhoneTabsTests: XCTestCase {
     private let pages: [Page] = [
         .home, .task(1), .landing, .landed, .releases, .release(2), .downloads, .usage, .pipeline, .health,
-        .settings, .graph, .timeline, .landingBatch(3), .landingHistory("p"), .landingDebts("p"), .section("failed"),
+        .settings, .graph, .timeline, .landingBatch(3), .landingHistory("p"), .landingQueue("p"), .landingDebts("p"), .section("failed"),
     ]
 
     func testEveryPageHasOneTab() {
         let expected: [Page: PhoneTab] = [
             .home: .home, .task(1): .tasks, .graph: .tasks, .timeline: .tasks, .section("failed"): .tasks,
             .landing: .landing, .landed: .landing, .landingBatch(3): .landing,
-            .landingHistory("p"): .landing, .landingDebts("p"): .landing,
+            .landingHistory("p"): .landing, .landingQueue("p"): .landing, .landingDebts("p"): .landing,
             .usage: .more, .releases: .more, .release(2): .more, .downloads: .more,
             .health: .more, .settings: .more, .pipeline: .more,
         ]
@@ -77,5 +77,31 @@ final class PhoneTabsTests: XCTestCase {
         XCTAssertTrue(PhoneSearch.matches(r, query: "MASON"))
         XCTAssertFalse(PhoneSearch.matches(r, query: "secretword"))
         XCTAssertFalse(PhoneSearch.matches(r, query: "nothing"))
+    }
+
+    /// Task #4844: a project card's title goes Home, and the phone's Home tab is selected.
+    @MainActor
+    func testAProjectCardsTitleSelectsHome() {
+        let m = MonitorModel()
+        m.phoneTabs.show(.projects)
+        m.go(.projects)
+        m.showProject("web")
+        XCTAssertEqual(m.phoneTabs.selected, .home)
+        XCTAssertEqual(m.phoneTabs.stack(.more), [.projects])
+    }
+
+    /// A swipe back from the page leaves the model on Home without asking for it.
+    @MainActor
+    func testAPageChangeThatDidNotAskForHomeLeavesTheTabAlone() {
+        let m = MonitorModel()
+        m.phoneTabs.show(.projects)
+        m.go(.projects)
+        m.phoneTabs.replace([], in: .more)
+        m.go(.home)
+        m.phoneTabs.follow(m.page)
+        XCTAssertEqual(m.phoneTabs.selected, .more)
+        m.openProjectState("web", state: "failed")
+        m.phoneTabs.follow(m.page)
+        XCTAssertEqual(m.phoneTabs.selected, .tasks)
     }
 }

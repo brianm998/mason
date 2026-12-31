@@ -10,6 +10,7 @@ set -euo pipefail
 . "$(dirname "${BASH_SOURCE[0]}")/../lib/e2e.sh"
 cd "$(git rev-parse --show-toplevel)"
 root=$(mktemp -d /tmp/mason-s1626.XXXXXX); daemon=""
+e2e_env "$root"
 cleanup() {
   [ -n "$daemon" ] && kill -9 "$daemon" 2>/dev/null || true
   # Verified before it is killed: a stale pid in a registry may belong to someone else now.
@@ -88,6 +89,7 @@ adapter = "claude"
 billing = "free"
 sessions = 1
 endpoint = "http://127.0.0.1:9"
+co_author = "Qwen3-Coder <noreply@qwen.ai>"
 env_file = "local.env"
 tier = "local"
 speed_tps = 40

@@ -3,6 +3,7 @@ package mason.monitor
 
 import mason.v1.BatchLine
 import mason.v1.DebtLine
+import mason.v1.FlakyTests
 import mason.v1.FreezeLine
 import mason.v1.Blocker
 import mason.v1.KeptApart
@@ -39,6 +40,19 @@ class LandingCardsTest {
             freezes = listOf(FreezeLine(project = "star", reason = "red")),
         )
         assertEquals("not forming: held for the masond update (since 18:48)", LandingCards.drainHold(held))
+    }
+
+    @Test
+    fun theRedAndConfirmingLinesAreSeparate() {
+        val none = ProjectLanding(project = "star")
+        assertEquals(null, LandingCards.developRed(none))
+        assertEquals(null, LandingCards.developConfirming(none))
+        val line = "1 fixed test being confirmed on develop (#7 17/20)"
+        val confirming = ProjectLanding(project = "star", develop_confirming = line)
+        assertEquals(null, LandingCards.developRed(confirming))
+        assertEquals(line, LandingCards.developConfirming(confirming))
+        val red = "develop red at 0123456789: 1 test (fix #9)"
+        assertEquals(red, LandingCards.developRed(confirming.copy(develop_red = red)))
     }
 
     @Test
@@ -111,14 +125,14 @@ class LandingCardsTest {
         ))
         val g = LandingCards.plannedOrdered(c)
         assertEquals(listOf(1, 2), g.map { it.ordinal })
-        assertEquals("Next: #1 #2 · full at 2 tasks · starts now", LandingCards.plannedText(g[0], true))
-        assertEquals("Then: #3 · end of the queue", LandingCards.plannedText(g[1], false))
+        assertEquals("Next batch · 2 tasks · full at 2 tasks", LandingCards.plannedText(g[0], true))
+        assertEquals("Then · 1 task · end of the queue", LandingCards.plannedText(g[1], false))
     }
 
     @Test
     fun aPlannedGroupShowsWhenItLandsAndABatchShowsItsFinish() {
         val g = PlannedGroup(ordinal = 1, tasks = listOf(1L), ends_text = "full at 1 tasks", lands_text = "lands ~09:10")
-        assertEquals("Next: #1 · full at 1 tasks · lands ~09:10", LandingCards.plannedText(g, true))
+        assertEquals("Next batch · 1 task · full at 1 tasks · lands ~09:10", LandingCards.plannedText(g, true))
         val b = mason.v1.BatchLine(id = 7, eta_text = "lands ~07:25 if green, +~40 min per red round")
         assertEquals("lands ~07:25 if green, +~40 min per red round", LandingPages.etaText(b))
         assertEquals(null, LandingPages.etaText(mason.v1.BatchLine(id = 8)))
@@ -126,8 +140,8 @@ class LandingCardsTest {
 
     @Test
     fun debtLineAndRoutes() {
-        assertEquals("1 unresolved debt", LandingCards.debtLine(1))
-        assertEquals("3 unresolved debts", LandingCards.debtLine(3))
+        assertEquals("1 debt", LandingCards.debtsLink(ProjectLanding(project = "p", debts = listOf(DebtLine(id = 1)))))
+        assertEquals("3 debts", LandingCards.debtsLink(ProjectLanding(project = "p", debts = (1L..3L).map { DebtLine(id = it) })))
         assertEquals(Page.Section("landing-debts:p"), LandingCards.debtRoute("p"))
     }
 
@@ -183,5 +197,73 @@ class LandingCardsTest {
     fun olderDaemonShowsNoBadges() {
         assertTrue(LandingCards.plannedBadges(PlannedGroup(ordinal = 1, tasks = listOf(1L))).isEmpty)
         assertTrue(LandingCards.batchBadges(BatchLine(id = 1)).isEmpty)
+    }
+
+    @Test
+    fun batchCardsKeepTheDaemonsOrderAndSortByIdWithoutIt() {
+        fun c(vararg b: BatchLine) = ProjectLanding(project = "p", batches = b.toList())
+        val told = c(live(8).copy(card_text = "Testing"), live(3), BatchLine(id = 1, phase = "landed"))
+        assertEquals(listOf(8L, 3L), LandingCards.liveBatches(told).map { it.id })
+        assertEquals(listOf(3L, 8L), LandingCards.liveBatches(c(live(8), live(3))).map { it.id })
+        val card = LandingCards.batchCard(live(8).copy(card_text = "Testing", card_progress = 1.5, severity = "stuck", severity_reason = "lint"))
+        assertEquals(LandingCards.BatchCard(8, "Batch #8", "1 task", "Testing", 1.0, "stuck", "lint"), card)
+        val old = LandingCards.batchCard(live(3).copy(severity = "ok", severity_reason = "fine"))
+        assertEquals(LandingCards.BatchCard(3, "Batch #3", "1 task", "verifying", null, "ok", ""), old)
+    }
+
+    @Test
+    fun twoPlannedCardsAndACountOfTheRest() {
+        val groups = listOf(
+            PlannedGroup(ordinal = 3, tasks = listOf(4L, 5L)),
+            PlannedGroup(ordinal = 1, tasks = listOf(1L, 2L), starts = "now", lands_text = "lands ~09:10"),
+            PlannedGroup(ordinal = 2, tasks = listOf(3L), ends_text = "end of the queue"),
+        )
+        val c = ProjectLanding(project = "p", planned = groups, items = listOf(queued(6)))
+        val s = LandingCards.waitingSummary(c)
+        assertEquals(
+            listOf(
+                LandingCards.PlannedCard(1, "Next batch", "2 tasks", "Starts: now"),
+                LandingCards.PlannedCard(2, "Then", "1 task", "end of the queue"),
+            ),
+            s.planned,
+        )
+        assertEquals("+3 more tasks waiting", s.more)
+        assertEquals("1 task waiting", LandingCards.waitingSummary(ProjectLanding(project = "p", items = listOf(queued(6)))).more)
+        assertEquals(null, LandingCards.waitingSummary(ProjectLanding(project = "p")).more)
+    }
+
+    @Test
+    fun aProjectsProblemsAreOneLineEachWithTheFullTextKept() {
+        val f = FreezeLine(project = "star", reason = "static red", fix_note = "fix task #2 is running", run_url = "https://example.test/1")
+        val c = ProjectLanding(
+            project = "star", drain_hold = "draining", develop_red = "develop red", develop_confirming = "confirming",
+            freezes = listOf(f), holds = listOf("frozen: static red", "held for the takeover"),
+            mode = "default", mode_error = "bad mode",
+        )
+        val p = LandingCards.problems(c)
+        assertEquals(
+            listOf(
+                "draining", "develop red", "confirming",
+                "Frozen: static red · fix task #2 is running · failing run: https://example.test/1",
+                "Held: held for the takeover", "Landing settings: bad mode",
+            ),
+            p.map { it.line },
+        )
+        assertEquals("Frozen: static red\nfix task #2 is running\nfailing run: https://example.test/1", p[3].full)
+        assertEquals(listOf(true, true, false, true, true, true), p.map { it.attention })
+        assertEquals(List(p.size) { false }, p.map { it.warning })
+        val flaky = LandingCards.problems(c.copy(develop_flaky = FlakyTests(line = "2 flaky tests being fixed on develop (#7)")))
+        assertEquals(
+            listOf("draining", "develop red", "\u26A0\uFE0E 2 flaky tests being fixed on develop (#7)", "confirming"),
+            flaky.take(4).map { it.line },
+        )
+        assertEquals(LandingCards.ProblemKind.DevelopFlaky, flaky[2].kind)
+        assertEquals(listOf(true, true, false, false), flaky.take(4).map { it.attention })
+        assertEquals(listOf(false, false, true, false), flaky.take(4).map { it.warning })
+        assertEquals(null, LandingCards.developFlaky(c.copy(develop_flaky = FlakyTests())))
+        assertEquals(null, LandingCards.settingsText(c))
+        assertEquals("batch of 3", LandingCards.settingsText(c.copy(mode = "batch of 3")))
+        assertEquals("Idle: a, b", LandingCards.idleLine(listOf("a", "b")))
+        assertEquals(null, LandingCards.idleLine(emptyList()))
     }
 }

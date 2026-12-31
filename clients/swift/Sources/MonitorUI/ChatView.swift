@@ -13,6 +13,35 @@ extension EnvironmentValues {
     }
 }
 
+/// True inside `OwnerSessionSheet`: the transcript may go below its normal minimum, so the header
+/// and the sheet's button row are never pushed out (s4806).
+private struct ChatInSheetKey: EnvironmentKey { static let defaultValue = false }
+extension EnvironmentValues {
+    var chatInSheet: Bool {
+        get { self[ChatInSheetKey.self] }
+        set { self[ChatInSheetKey.self] = newValue }
+    }
+}
+
+/// Where the sheet's parts are drawn, in global coordinates: the sheet grows by what the
+/// transcript lacks, and the layout tests read the rest (s4806).
+enum ChatSheetPart: Hashable { case sheet, header, transcript, composer, buttons, close }
+
+struct ChatSheetFramesKey: PreferenceKey {
+    static let defaultValue: [ChatSheetPart: CGRect] = [:]
+    static func reduce(value: inout [ChatSheetPart: CGRect], nextValue: () -> [ChatSheetPart: CGRect]) {
+        value.merge(nextValue()) { _, new in new }
+    }
+}
+
+extension View {
+    func chatSheetPart(_ part: ChatSheetPart) -> some View {
+        background(GeometryReader { g in
+            Color.clear.preference(key: ChatSheetFramesKey.self, value: [part: g.frame(in: .global)])
+        })
+    }
+}
+
 /// The owner's chat with an agent (s1661), the same for every provider: the transcript from
 /// `ChatRows`, the composer, Stop, and a header with the provider, model and access. The logic is
 /// in MonitorCore (`ChatComposer`, `ChatControls`, `ChatHeader`); this draws it. It shows the
@@ -20,6 +49,7 @@ extension EnvironmentValues {
 /// give it only a session id and an optional first message.
 struct ChatView: View {
     @Environment(\.theme) var theme
+    @Environment(\.chatInSheet) var inSheet
     let model: MonitorModel
     /// Follows new content unless the owner scrolled up (`ChatFollow`, s2294).
     @State private var follow = ChatFollow()
@@ -29,13 +59,26 @@ struct ChatView: View {
     var body: some View {
         VStack(alignment: .leading, spacing: theme.spacing) {
             ChatHeaderView(model: model, session: session)
+                .fixedSize(horizontal: false, vertical: inSheet)
+                .chatSheetPart(.header)
+            // In the sheet the transcript gives way first, before the composer's editor.
             ChatTranscriptView(model: model, session: session, follow: $follow)
+                .chatSheetPart(.transcript)
+                .layoutPriority(inSheet ? -1 : 0)
             if let e = model.ownerSessionError {
                 Text(e).font(theme.small()).foregroundStyle(theme.attention)
                     .accessibilityIdentifier("chat-error")
             }
-            ChatQueuedView(model: model)
-            ChatComposerView(model: model, session: session)
+            HandoffNoticeLine(model: model) { $0.session == model.ownerSessionDialog }
+            if session.handoffApp.isEmpty {
+                ChatQueuedView(model: model)
+                ChatComposerView(model: model, session: session)
+                    .chatSheetPart(.composer)
+            } else {
+                Text("This session is open in \(session.handoffApp).").font(theme.body())
+                    .accessibilityIdentifier("chat-handed-off")
+                HandoffControls(model: model, session: session.id, origin: .panel)
+            }
         }
         .accessibilityIdentifier("chat-view")
     }
@@ -262,6 +305,7 @@ extension EnvironmentValues {
 struct ChatTranscriptView: View {
     @Environment(\.theme) var theme
     @Environment(\.chatLazy) var lazy
+    @Environment(\.chatInSheet) var inSheet
     let model: MonitorModel
     let session: OwnerSessionTranscript
     @Binding var follow: ChatFollow
@@ -271,6 +315,9 @@ struct ChatTranscriptView: View {
     @State private var metrics = ChatScrollMetrics()
 
     private static let space = "chat-scroll"
+    static let normalHeight: CGFloat = 280
+    /// The least the transcript keeps in a sheet with no room for its normal height.
+    static let leastHeight: CGFloat = 40
 
     private var content: ChatTranscriptContent { ChatTranscriptContent(model: model, session: session, cache: cache) }
 
@@ -294,7 +341,9 @@ struct ChatTranscriptView: View {
             .coordinateSpace(name: Self.space)
             .environment(\.chatScrollHold, ChatScrollHold { scroll.begin(at: metrics.content) })
             .background(GeometryReader { g in Color.clear.preference(key: ChatViewportKey.self, value: g.size.height) })
-            .frame(minHeight: 280)
+            .frame(
+                minHeight: inSheet ? Self.leastHeight : Self.normalHeight,
+                idealHeight: inSheet ? Self.normalHeight : nil)
             .overlay(alignment: .bottom) {
                 if follow.showsJump {
                     Button {
@@ -623,6 +672,7 @@ struct ChatComposerView: View {
     @Environment(\.theme) var theme
     let model: MonitorModel
     let session: OwnerSessionTranscript
+    @Environment(\.chatInSheet) var inSheet
     @FocusState private var composerFocused: Bool
 
     private var suggestion: String? {
@@ -639,7 +689,11 @@ struct ChatComposerView: View {
         VStack(alignment: .leading, spacing: theme.spacing / 2) {
             TextEditor(text: draft)
                 .font(theme.body()).scrollContentBackground(.hidden)
-                .frame(minHeight: theme.spacingLarge * 2.5, maxHeight: theme.spacingLarge * 7)
+                // In the sheet the height asked for has the editor at its largest, so it does not
+                // take from the transcript's normal height there.
+                .frame(
+                    minHeight: theme.spacingLarge * 2.5, idealHeight: inSheet ? theme.spacingLarge * 7 : nil,
+                    maxHeight: theme.spacingLarge * 7)
                 .padding(theme.spacing / 2)
                 .background(RoundedRectangle(cornerRadius: theme.radius).fill(theme.surface))
                 .overlay(alignment: .topLeading) {
@@ -730,6 +784,7 @@ struct SessionHistoryList: View {
                 }
             }
             if let e = model.chatOpenError { Text(e).font(theme.small()).foregroundStyle(theme.attention) }
+            HandoffNoticeLine(model: model) { $0.origin == .history }
             HStack { Spacer(); Button("Close") { model.sessionHistoryOpen = false }.keyboardShortcut(.cancelAction) }
         }
         .padding(theme.spacingLarge).frame(minWidth: 480, minHeight: 280)

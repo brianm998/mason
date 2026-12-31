@@ -46,11 +46,26 @@ class PhoneProjectsTest {
         assertTrue(p.controls.isEmpty())
         assertEquals("Not set up", p.releasesNote)
         assertNull(phoneProjects(model(card("a"))).single().releasesNote)
+        val noCi = phoneProjects(model(card("a").copy(ci = CiStatus(state = "none", setup = CiSetup.CI_SETUP_NONE)))).single()
+        assertEquals("Not set up", noCi.ciNote)
+        assertTrue(noCi.controls.isEmpty())
+        assertNull(phoneProjects(model(card("a"))).single().ciNote)
     }
 
     @Test fun unknownReleaseStateShowsNoNotSetUpNote() {
         val c = card("a", configured = false).copy(release = ProjectReleaseCard(known = false))
         assertNull(phoneProjects(model(c)).single().releasesNote)
+    }
+
+    @Test fun flakyTestsShowAsAWarningBesideAGreenCi() {
+        val c = card("a").copy(ci = CiStatus(state = "green"), develop_flaky = FlakyTests(line = "1 flaky test being fixed on develop (#7)"))
+        val got = phoneProjects(model(c)).single().content
+        assertEquals("\u26A0\uFE0E 1 flaky test being fixed on develop (#7)", got.flaky?.line)
+        assertEquals("Main tests green", got.mainGreen)
+        assertEquals(ProjectCardTone.OK, got.tone)
+        val page = java.io.File("src/main/kotlin/mason/android/ui/PhoneProjects.kt").readText()
+        assertTrue("PhoneFlakyLine(f.line, \"project-card:flaky:" in page)
+        assertTrue("PhoneFlakySheet(it," in page)
     }
 
     @Test fun placementLineShowsWhenKnown() {

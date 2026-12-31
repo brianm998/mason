@@ -26,6 +26,10 @@ public struct ProviderCard: Equatable, Sendable, Identifiable {
     public var measured: String
     public var availability: ProviderAvailability
     public var availabilityText: String
+    /// New work is held back for pacing (the daemon's `paced`): not drawn as plain accepting.
+    public var paced: Bool
+    /// The daemon's sentence on the sessions that moved off this account, or "".
+    public var movedText: String
     public var costsExtra: Bool
     public var sessions: String
     public var paused: Bool
@@ -39,6 +43,8 @@ public struct ProviderCard: Equatable, Sendable, Identifiable {
     public var levelText: String
     /// The account's usage, drawn on the card without a fold (task 2190).
     public var usage: ProviderUsage
+    /// A model that runs on the owner's own machines (`location` "local"): no subscription windows.
+    public var local: Bool
 
     /// `now` is epoch ms (the daemon's clock), for how long each serving task has been on it.
     public init(_ p: Mason_V1_ProviderStatus, timeZone: TimeZone = .current, now: UInt64 = UInt64(Date().timeIntervalSince1970 * 1000)) {
@@ -53,6 +59,8 @@ public struct ProviderCard: Equatable, Sendable, Identifiable {
         let a = ProviderAvailability(rawValue: p.availability) ?? .unknown
         availability = a
         availabilityText = Self.describe(a, p, timeZone: timeZone)
+        paced = p.paced
+        movedText = p.movedText
         costsExtra = p.costsExtraNow
         sessions = "\(p.sessionsUsed) of \(p.sessionsLimit) sessions"
         paused = a == .paused
@@ -62,6 +70,7 @@ public struct ProviderCard: Equatable, Sendable, Identifiable {
         level = ProviderLevel(rawValue: p.level) ?? .unknown
         levelText = p.levelText
         usage = ProviderUsage(p, timeZone: timeZone, now: now / 1000)
+        local = p.location == "local"
     }
 
     public static func category(billing: String, overage: String) -> String {
@@ -77,7 +86,8 @@ public struct ProviderCard: Equatable, Sendable, Identifiable {
     static func describe(_ a: ProviderAvailability, _ p: Mason_V1_ProviderStatus, timeZone: TimeZone) -> String {
         let why = p.availabilityReason.isEmpty ? "" : " (\(p.availabilityReason))"
         switch a {
-        case .accepting: return "can take a session now"
+        // Pacing, or why it is set aside: the daemon's words.
+        case .accepting: return p.pacingText.isEmpty ? "can take a session now" : p.pacingText
         case .full: return "all sessions in use" + why
         case .waiting:
             if p.hasAvailableUntil_p {

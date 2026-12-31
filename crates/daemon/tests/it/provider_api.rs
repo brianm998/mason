@@ -356,6 +356,7 @@ fn the_owner_on_this_mac_still_can() {
     let d = s.start_with(|c| c.cli_bin = Some(cli.clone()));
     let mut body = account_with("endpoint", "http://127.0.0.1:9");
     body["env_file"] = json!("g.env");
+    body["co_author"] = json!("Qwen3-Coder <noreply@qwen.ai>");
     let (code, v) = call(&d, "POST", "/providers", body);
     assert_eq!(code, 200, "{v}");
     let (code, v) = call(&d, "POST", "/providers/gamma/test", json!({"bin": "x"}));
@@ -398,4 +399,106 @@ fn a_task_lands_on_an_account_added_while_the_daemon_runs() {
     let t = file_task(&d, "Add a hello file");
     wait_state(&d, t, State::Landed, 90);
     assert_eq!(d.chosen_account(t).as_deref(), Some("fake"));
+}
+
+fn statuses(d: &Arc<Daemon>) -> Vec<mason_protocol::ProviderStatus> {
+    let w = d.world().unwrap();
+    mason_daemon::views::Ctx::new(d, &w).usage().providers
+}
+
+fn status_of(d: &Arc<Daemon>, name: &str) -> mason_protocol::ProviderStatus {
+    statuses(d).into_iter().find(|p| p.name == name).unwrap()
+}
+
+/// Task 4594: a window that will run out before its reset reads as pacing, not plain accepting.
+#[test]
+fn the_status_of_a_paced_account_says_why() {
+    use mason_adapter_api::{UsageSnapshot, Window, WindowState};
+    let (_s, d) = world(PROVIDERS);
+    let t = mason_daemon::daemon::now_ms() / 1000;
+    for (u, at) in [(0.02, t - 720), (0.22, t - 300), (0.47, t - 5)] {
+        let snap = UsageSnapshot {
+            windows: vec![Window {
+                id: "five_hour".into(),
+                label: "5-hour".into(),
+                length_secs: Some(18000),
+                utilization: Some(u),
+                resets_at: Some(t + 4 * 3600),
+                state: WindowState::Warning,
+            }],
+            observed_at: Some(at),
+            ..Default::default()
+        };
+        mason_daemon::usage::record_snapshot(&d, "alpha", &snap);
+    }
+    let a = status_of(&d, "alpha");
+    assert_eq!(a.availability, "accepting");
+    assert!(a.paced, "{}", a.pacing_text);
+    assert!(
+        a.pacing_text
+            .starts_with("Pacing: usage window will not last"),
+        "{}",
+        a.pacing_text
+    );
+    assert_eq!(a.level, "waiting");
+    assert!(a.level_text.starts_with("Pacing: "), "{}", a.level_text);
+    let other = status_of(&d, "beta");
+    assert!(!other.paced && other.pacing_text.is_empty());
+
+    // The only other account is out: pacing is set aside, and the sentence says so.
+    mason_daemon::holds::hold(&d, "beta", "test", None, "at its limit").unwrap();
+    let a = status_of(&d, "alpha");
+    assert!(!a.paced, "{}", a.pacing_text);
+    assert!(
+        a.pacing_text
+            .contains("used because the other accounts are out"),
+        "{}",
+        a.pacing_text
+    );
+}
+
+/// Task 4594: the sentence on the sessions moved off an account that is out.
+#[test]
+fn moved_sessions_are_counted_while_the_account_is_out() {
+    let (_s, d) = world(PROVIDERS);
+    let hold = |until_ms: Option<u64>, since_ms: u64| mason_store::AccountHold {
+        account: "alpha".into(),
+        kind: "limit".into(),
+        why: "usage limit".into(),
+        since_ms,
+        until_ms,
+        backoff_ms: 0,
+        probe_ms: u64::MAX / 2,
+        by: "test".into(),
+    };
+    let now = mason_daemon::daemon::now_ms();
+    // Not held: a move is not counted.
+    mason_daemon::moves::record_moved(&d, "alpha", "beta");
+    d.store
+        .put_account_hold(hold(Some(now + 3_600_000), now))
+        .unwrap();
+    assert_eq!(status_of(&d, "alpha").moved_text, "");
+    mason_daemon::moves::record_moved(&d, "alpha", "beta");
+    mason_daemon::moves::record_moved(&d, "alpha", "beta");
+    let a = status_of(&d, "alpha");
+    assert!(
+        a.moved_text.starts_with("alpha is out until ")
+            && a.moved_text.ends_with("; 2 sessions moved to beta"),
+        "{}",
+        a.moved_text
+    );
+    assert!(a.level_text.contains(&a.moved_text), "{}", a.level_text);
+    assert_eq!(status_of(&d, "beta").moved_text, "");
+
+    // A new hold, with no reset time, counts afresh.
+    d.store.put_account_hold(hold(None, now + 1)).unwrap();
+    assert_eq!(status_of(&d, "alpha").moved_text, "");
+    mason_daemon::moves::record_moved(&d, "alpha", "beta");
+    assert_eq!(
+        status_of(&d, "alpha").moved_text,
+        "alpha is out, reset time unknown; 1 session moved to beta"
+    );
+
+    d.store.clear_account_hold("alpha").unwrap();
+    assert_eq!(status_of(&d, "alpha").moved_text, "");
 }

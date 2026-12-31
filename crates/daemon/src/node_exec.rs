@@ -1230,6 +1230,8 @@ struct Waiting<'a> {
     task: Option<mason_core::TaskId>,
     suite: String,
     on: Option<crate::stepwait::Waiting>,
+    /// What the check's watchdog is told (#4812).
+    seen: Option<crate::checktrace::Guard>,
 }
 
 impl<'a> Waiting<'a> {
@@ -1240,10 +1242,14 @@ impl<'a> Waiting<'a> {
             task: crate::nodewait::task_of_run(id).map(mason_core::TaskId),
             suite: suite.to_string(),
             on: None,
+            seen: None,
         }
     }
 
     fn start(&mut self, why: &crate::nodewait::Why) {
+        if self.seen.is_none() {
+            self.seen = self.task.map(|t| self.d.check_trace.wait(t.0, "a node"));
+        }
         crate::nodewait::set_waiting(&self.id, Some((why.clone(), now_ms())));
         if self.on.is_some() {
             return;
@@ -1280,6 +1286,7 @@ impl<'a> Waiting<'a> {
     }
 
     fn end(&mut self) {
+        self.seen = None;
         crate::nodewait::set_waiting(&self.id, None);
         // Dropping the wait ends it.
         self.on = None;

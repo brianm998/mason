@@ -5,7 +5,7 @@ import MasonProtocol
 import MasonTokens
 
 /// The pure layout rules of the Landing page's cards (#1569): which projects get a card, in
-/// what order, which are only listed in the Waiting card, how wide a card is, and how the
+/// what order, which are only named on the idle line, how wide a card is, and how the
 /// queued tasks are grouped under the daemon's planned groups. No views.
 public enum LandingCards {
     /// Tasks in a running batch.
@@ -23,7 +23,7 @@ public enum LandingCards {
         landingCount(c) + queuedCount(c) + c.debts.count
     }
 
-    /// Nothing landing, nothing queued, no debt: the project is only listed in Waiting.
+    /// Nothing landing, nothing queued, no debt: the project is only named on the idle line.
     /// A freeze keeps its own card: the owner has to see why landing stopped.
     public static func isIdle(_ c: Mason_V1_ProjectLanding) -> Bool { weight(c) == 0 && c.freezes.isEmpty }
 
@@ -42,7 +42,7 @@ public enum LandingCards {
     public static func holdLines(_ c: Mason_V1_ProjectLanding) -> [String] { c.holds.filter { !$0.isEmpty } }
 
     /// The cards to draw, most content first (ties by name, so the order is stable), and the
-    /// names of the idle projects (by name) for the Waiting card.
+    /// names of the idle projects (by name) for the idle line.
     public static func layout(_ cards: [Mason_V1_ProjectLanding]) -> (cards: [Mason_V1_ProjectLanding], waiting: [String]) {
         let busy = cards.filter { !isIdle($0) }.sorted {
             let (a, b) = (weight($0), weight($1))
@@ -55,6 +55,81 @@ public enum LandingCards {
     /// "develop red at 0123456789: 2 tests (fix #7, #9)" (#3572), or nil when nothing is known red.
     public static func developRed(_ c: Mason_V1_ProjectLanding) -> String? {
         c.developRed.isEmpty ? nil : c.developRed
+    }
+
+    /// "2 fixed tests being confirmed on develop (#7 17/20, #9 1/20)" (#4728), or nil when none is.
+    public static func developConfirming(_ c: Mason_V1_ProjectLanding) -> String? {
+        c.developConfirming.isEmpty ? nil : c.developConfirming
+    }
+
+    /// The base's flaky tests (#4842), or nil when there are none (or an older daemon).
+    public static func developFlaky(_ c: Mason_V1_ProjectLanding) -> Mason_V1_FlakyTests? {
+        c.hasDevelopFlaky && !c.developFlaky.line.isEmpty ? c.developFlaky : nil
+    }
+
+    /// "Idle: disk_free, djukebox": the line under the cards; nil when no project is idle.
+    public static func idleLine(_ names: [String]) -> String? {
+        names.isEmpty ? nil : "Idle: " + names.joined(separator: ", ")
+    }
+
+    // MARK: a project's problems (#4284)
+
+    /// One thing wrong (or being confirmed) with a project: its card says it on one line, cut
+    /// where it does not fit, and its queue page says all of it.
+    public struct Problem: Equatable, Sendable, Identifiable {
+        public enum Kind: String, Equatable, Sendable {
+            case drain, developRed, developFlaky, developConfirming, freeze, hold, settings
+        }
+        public let kind: Kind
+        /// Stable within one card.
+        public let id: String
+        /// All of it, possibly several lines.
+        public let full: String
+        /// The tests of a flaky line; empty for every other kind.
+        public var tests: [Mason_V1_FlakyTest] = []
+        /// The card's line: the whole text with its line breaks taken out.
+        public var line: String {
+            full.split(whereSeparator: \.isNewline).joined(separator: " · ")
+        }
+        /// Drawn in the attention colour; flaky tests are a warning and a confirmation only news.
+        public var attention: Bool { kind != .developConfirming && !warning }
+        /// Drawn in the warning colour, with a warning symbol.
+        public var warning: Bool { kind == .developFlaky }
+    }
+
+    /// The project's problems, in the order they are drawn. A hold that only repeats a freeze
+    /// is left out.
+    public static func problems(_ c: Mason_V1_ProjectLanding) -> [Problem] {
+        var out: [Problem] = []
+        func add(_ kind: Problem.Kind, _ full: String?, _ n: Int = 0) {
+            if let full { out.append(Problem(kind: kind, id: "\(kind.rawValue):\(n)", full: full)) }
+        }
+        add(.drain, drainHold(c))
+        add(.developRed, developRed(c))
+        if let f = developFlaky(c) {
+            out.append(Problem(kind: .developFlaky, id: "developFlaky:0", full: f.line, tests: f.tests))
+        }
+        add(.developConfirming, developConfirming(c))
+        for (n, f) in c.freezes.enumerated() {
+            add(.freeze, (["Frozen: \(f.reason)"] + freezeLines(f)).joined(separator: "\n"), n)
+        }
+        let frozen = Set(c.freezes.map { "frozen: \($0.reason)" })
+        for (n, h) in holdLines(c).filter({ !frozen.contains($0) }).enumerated() {
+            add(.hold, "Held: \(h)", n)
+        }
+        add(.settings, c.modeError.isEmpty ? nil : "Landing settings: \(c.modeError)")
+        return out
+    }
+
+    /// The landing settings in words, for the top of the queue page; nil for the defaults.
+    public static func settingsText(_ c: Mason_V1_ProjectLanding) -> String? {
+        c.mode.isEmpty || c.mode == "default" ? nil : c.mode
+    }
+
+    /// "1 debt" / "3 debts": the card's link to the debts page; nil without debts.
+    public static func debtsLink(_ c: Mason_V1_ProjectLanding) -> String? {
+        let n = c.debts.count
+        return n == 0 ? nil : "\(n) debt\(n == 1 ? "" : "s")"
     }
 
     // MARK: batch cards (#4282)
@@ -115,8 +190,6 @@ public enum LandingCards {
     public static let initialWidth = Double(MasonTokens.sizeSidebarWidth) * 1.15
     public static let minWidth = Double(MasonTokens.sizeSidebarWidthMin)
     public static let maxWidth = 900.0
-    /// The key the Waiting card's width is kept under (not a project name: it has a space).
-    public static let waitingKey = "waiting card"
 
     public static func clampWidth(_ w: Double) -> Double {
         guard w.isFinite else { return initialWidth }
@@ -190,6 +263,10 @@ public enum LandingCards {
         public let size: String
         public let why: String
         public let starts: String
+        /// Why the group ends where it does, or empty.
+        public let ends: String
+        /// "lands ~09:10", or empty.
+        public let lands: String
         /// The daemon offers Close window on this group (the first, still in its window).
         public let canCloseWindow: Bool
         /// "1st", "2nd": the group's place among the planned ones (the daemon's ordinal).
@@ -247,11 +324,12 @@ public enum LandingCards {
     public static func plannedGroups(_ c: Mason_V1_ProjectLanding) -> [PlannedGroupRows] {
         c.planned.sorted { $0.ordinal < $1.ordinal }.enumerated().map { (i, g) in
             let n = g.tasks.count
+            let ends = g.endsText.isEmpty ? g.ends : g.endsText
             return PlannedGroupRows(
                 heading: i == 0 ? "Next batch" : "Then", ordinal: g.ordinal, tasks: g.tasks,
                 size: "\(n) task\(n == 1 ? "" : "s")",
-                why: [g.endsText.isEmpty ? g.ends : g.endsText, g.landsText].filter { !$0.isEmpty }.joined(separator: " · "),
-                starts: g.starts.isEmpty ? "" : g.starts, canCloseWindow: g.canCloseWindow,
+                why: [ends, g.landsText].filter { !$0.isEmpty }.joined(separator: " · "),
+                starts: g.starts, ends: ends, lands: g.landsText, canCloseWindow: g.canCloseWindow,
                 rank: g.ordinal > 0 ? ordinalWord(g.ordinal) : ordinalWord(UInt32(i + 1)),
                 rankText: g.rankText, priority: g.priority, clientOnly: g.lane == "clients",
                 keptApart: g.keptApart.map(\.text).filter { !$0.isEmpty },
@@ -264,6 +342,46 @@ public enum LandingCards {
     public static func unplanned(_ c: Mason_V1_ProjectLanding) -> [Mason_V1_TaskLanding] {
         let planned = Set(c.planned.flatMap(\.tasks))
         return c.items.filter { $0.status != "in_batch" && !planned.contains($0.task) }.sorted { $0.position < $1.position }
+    }
+
+    // MARK: waiting tasks on a project card (#4283)
+
+    /// How many planned groups a project card draws.
+    public static let plannedCardCount = 2
+
+    /// All that a planned batch's small card says: it has no number or progress yet.
+    public struct PlannedCard: Equatable, Sendable {
+        public let ordinal: UInt32
+        /// "Next batch" or "Then".
+        public let heading: String
+        /// "3 tasks".
+        public let tasks: String
+        /// When it starts, else when it lands, else why it ends there; empty when none is said.
+        public let line: String
+        /// The hover text: the whole line.
+        public var hover: String { line }
+    }
+
+    /// What waits to land, as a project card says it.
+    public struct WaitingSummary: Equatable, Sendable {
+        /// The first planned groups.
+        public let planned: [PlannedCard]
+        /// "+N more tasks waiting" for the tasks on none of `planned`, "N tasks waiting" when
+        /// there is no planned group; nil when N is 0.
+        public let more: String?
+    }
+
+    public static func waitingSummary(_ c: Mason_V1_ProjectLanding) -> WaitingSummary {
+        let groups = plannedGroups(c)
+        let planned = groups.prefix(plannedCardCount).map { g in
+            let starts = g.starts.isEmpty ? "" : "Starts: \(g.starts)"
+            return PlannedCard(ordinal: g.ordinal, heading: g.heading, tasks: g.size,
+                               line: [starts, g.lands, g.ends].first { !$0.isEmpty } ?? "")
+        }
+        let rest = groups.dropFirst(plannedCardCount).reduce(unplanned(c).count) { $0 + $1.tasks.count }
+        let tasks = "task\(rest == 1 ? "" : "s")"
+        let more = rest == 0 ? nil : planned.isEmpty ? "\(rest) \(tasks) waiting" : "+\(rest) more \(tasks) waiting"
+        return WaitingSummary(planned: planned, more: more)
     }
 
     // MARK: split batch
@@ -298,7 +416,7 @@ public enum LandingCards {
 }
 
 extension MonitorModel {
-    /// A card's kept width (the Waiting card under `LandingCards.waitingKey`).
+    /// A card's kept width.
     public func landingCardWidth(_ key: String) -> Double { LandingCards.width(key, prefs) }
 
     @discardableResult

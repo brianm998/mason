@@ -42,6 +42,7 @@ struct ExpressDialogView: View {
     let confirm: () -> Void
     let cancel: () -> Void
     @Environment(\.theme) private var theme
+    @Environment(\.features) private var features
 
     var body: some View {
         VStack(alignment: .leading, spacing: theme.spacing) {
@@ -52,23 +53,41 @@ struct ExpressDialogView: View {
             }
         }
         .padding(theme.spacingLarge)
-        .frame(minWidth: 460, maxHeight: dialogMaxHeight)
+        .frame(minWidth: features.sheetMinimum(460).map { CGFloat($0) }, maxHeight: dialogMaxHeight)
     }
 
     private var choose: some View {
         VStack(alignment: .leading, spacing: theme.spacing) {
             Text(ExpressDialog.question).font(theme.body()).fixedSize(horizontal: false, vertical: true)
-            HStack {
-                Button("Land now") { dialog.screen = .landNow }.accessibilityIdentifier("express:choose-land-now")
-                if dialog.pauseActive {
-                    Button("End the testing pause", action: end).accessibilityIdentifier("express:end-pause")
-                } else {
-                    Button("Testing pause", action: pause).accessibilityIdentifier("express:choose-pause")
+            // One row, Cancel at the far edge; one above the other where they do not fit.
+            ViewThatFits(in: .horizontal) {
+                HStack {
+                    choices
+                    Spacer()
+                    chooseCancel
                 }
-                Spacer()
-                Button("Cancel", role: .cancel, action: cancel).accessibilityIdentifier("express:cancel")
+                VStack(alignment: .leading, spacing: theme.spacing) {
+                    choices
+                    chooseCancel
+                }
             }
         }
+    }
+
+    @ViewBuilder private var choices: some View {
+        Button("Land now") { dialog.screen = .landNow }.reportFrame("express-land-now")
+            .accessibilityIdentifier("express:choose-land-now")
+        if dialog.pauseActive {
+            Button("End the testing pause", action: end).accessibilityIdentifier("express:end-pause")
+        } else {
+            Button("Testing pause", action: pause).accessibilityIdentifier("express:choose-pause")
+        }
+    }
+
+    private var chooseCancel: some View {
+        Button("Cancel", role: .cancel, action: cancel)
+            .reportFrame("express-cancel")
+            .accessibilityIdentifier("express:cancel")
     }
 
     private var list: some View {
@@ -138,6 +157,7 @@ struct ResumeTestingDialogView: View {
     let confirm: () -> Void
     let cancel: () -> Void
     @Environment(\.theme) private var theme
+    @Environment(\.features) private var features
 
     var body: some View {
         VStack(alignment: .leading, spacing: theme.spacing) {
@@ -155,6 +175,6 @@ struct ResumeTestingDialogView: View {
             }
         }
         .padding(theme.spacingLarge)
-        .frame(minWidth: 460)
+        .frame(minWidth: features.sheetMinimum(460).map { CGFloat($0) })
     }
 }

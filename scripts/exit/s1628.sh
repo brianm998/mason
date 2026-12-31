@@ -1,5 +1,6 @@
 #!/usr/bin/env bash
 # SPDX-License-Identifier: GPL-3.0-or-later
+# mason: alone
 # Task 1633 exit test: `mason provider test` on a fake-claude and a fake-codex account. Stand-in
 # CLIs only: no network, no real provider. Checks the report and the exit status for success,
 # a logged-out CLI, a CLI that never reaches MCP, and --record's scrubbed output.
@@ -7,6 +8,7 @@ set -euo pipefail
 . "$(dirname "${BASH_SOURCE[0]}")/../lib/e2e.sh"
 cd "$(git rev-parse --show-toplevel)"
 root=$(mktemp -d /tmp/mason-s1628.XXXXXX)
+e2e_env "$root"
 trap 'rm -rf "$root"' EXIT
 cargo build -q --workspace --bins
 bin=target/debug

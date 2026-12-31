@@ -80,7 +80,7 @@ fn names_in(body: &str, list: &str, key: &str) -> Vec<String> {
 
 /// Does a model name match one the server lists? Ollama lists `name:tag` and takes a bare
 /// name for `:latest`.
-fn has_model(listed: &[String], model: &str) -> bool {
+pub(crate) fn has_model(listed: &[String], model: &str) -> bool {
     listed.iter().any(|n| {
         n == model || n.strip_suffix(":latest") == Some(model) || n == &format!("{model}:latest")
     })
@@ -180,7 +180,8 @@ pub fn ollama_loaded(endpoint: &str, limit: Duration) -> Option<Vec<String>> {
 /// One plain GET: the status and the body.
 pub fn get(endpoint: &str, path: &str, limit: Duration) -> Result<(u16, String), String> {
     let hp = host_port(endpoint).ok_or_else(|| format!("endpoint {endpoint:?} has no host"))?;
-    let mut s = mason_adapter_api::netguard::connect(&hp).map_err(|e| e.to_string())?;
+    mason_adapter_api::netguard::check(&hp).map_err(|e| e.to_string())?;
+    let mut s = connect_within(&hp, limit).map_err(|e| e.to_string())?;
     let _ = s.set_read_timeout(Some(limit));
     let _ = s.set_write_timeout(Some(limit));
     let host = hp.rsplit_once(':').map_or(hp.as_str(), |h| h.0);

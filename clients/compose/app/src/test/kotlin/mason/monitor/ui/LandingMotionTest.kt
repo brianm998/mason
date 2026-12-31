@@ -1,7 +1,14 @@
 // SPDX-License-Identifier: GPL-3.0-or-later
 package mason.monitor.ui
 
+import androidx.compose.foundation.layout.Box
+import androidx.compose.foundation.layout.Column
+import androidx.compose.foundation.layout.width
+import androidx.compose.runtime.Composable
 import androidx.compose.runtime.CompositionLocalProvider
+import androidx.compose.runtime.key
+import androidx.compose.ui.Modifier
+import androidx.compose.ui.unit.dp
 import androidx.compose.ui.geometry.Rect
 import androidx.compose.ui.test.ComposeUiTest
 import androidx.compose.ui.test.ExperimentalTestApi
@@ -51,12 +58,20 @@ class LandingMotionTest {
         it.apply(view(card))
     }
 
-    private fun ComposeUiTest.show(m: MonitorModel, motion: Motion) {
+    private fun ComposeUiTest.show(m: MonitorModel, motion: Motion, content: @Composable () -> Unit = { LandingCardRow(m, m.landing!!.cards) }) {
         mainClock.autoAdvance = false
-        setContent {
-            CompositionLocalProvider(LocalTheme provides theme, LocalMotion provides motion) { LandingCardRow(m, m.landing!!.cards) }
-        }
+        setContent { CompositionLocalProvider(LocalTheme provides theme, LocalMotion provides motion) { content() } }
         settle()
+    }
+
+    /** The queue page in one column of task cards, under the step strip of the first batch when there is one. */
+    private fun queuePage(m: MonitorModel): @Composable () -> Unit = {
+        Column {
+            Box(Modifier.width(900.dp)) {
+                m.landing!!.cards.first().batches.firstOrNull()?.let { key(m.landingFrom) { LandingStepStrip(it, m.daemonNow()) } }
+            }
+            Box(Modifier.width(260.dp)) { LandingQueueContent(m, "web") }
+        }
     }
 
     private fun ComposeUiTest.settle() = repeat(3) { mainClock.advanceTimeByFrame() }
@@ -81,7 +96,7 @@ class LandingMotionTest {
 
     @Test fun theHighlightMovesFromTheOldStepToTheNewOne() = runComposeUiTest {
         val m = model(card(batches = listOf(batch(3, 1))))
-        show(m, on)
+        show(m, on, queuePage(m))
         val start = highlight()
         assertSame(chip("merging"), start)
         m.apply(view(card(batches = listOf(batch(3, 3)))))
@@ -94,7 +109,7 @@ class LandingMotionTest {
     @Test fun withMotionOffOrReducedTheHighlightIsThereAtOnce() {
         for (motion in still) runComposeUiTest {
             val m = model(card(batches = listOf(batch(3, 1))))
-            show(m, motion)
+            show(m, motion, queuePage(m))
             m.apply(view(card(batches = listOf(batch(3, 3)))))
             settle()
             assertSame(chip("suites"), highlight())
@@ -103,7 +118,7 @@ class LandingMotionTest {
 
     @Test fun aReorderedTaskKeepsItsNodeAndSlides() = runComposeUiTest {
         val m = model(card(listOf(4, 5)))
-        show(m, on)
+        show(m, on, queuePage(m))
         val first = top(4)
         val second = top(5)
         val ids = listOf(4L, 5L).map { node("graph:card:$it").id }
@@ -117,21 +132,24 @@ class LandingMotionTest {
     }
 
     @Test fun aReorderedMemberKeepsItsNode() = runComposeUiTest {
-        val m = model(card(emptyList(), listOf(batch(3, 1, listOf(1, 2)))))
+        // The card's rows are its batch cards, in the daemon's order.
+        fun told(vararg ids: Long) = card(emptyList(), ids.map { batch(it, 1).copy(card_text = "Testing") })
+        val m = model(told(3, 4))
         show(m, on)
-        val second = top(2)
-        val id = node("graph:card:1").id
-        m.apply(view(card(emptyList(), listOf(batch(3, 1, listOf(2, 1))))))
+        fun y(tag: String) = node(tag).positionInRoot.y
+        val second = y("batch-progress-card:4")
+        val id = node("batch-progress-card:3").id
+        m.apply(view(told(4, 3)))
         settle()
-        assertEquals(id, node("graph:card:1").id)
+        assertEquals(id, node("batch-progress-card:3").id)
         finish()
-        assertEquals(second, top(1), 1f)
+        assertEquals(second, y("batch-progress-card:3"), 1f)
     }
 
     @Test fun withMotionOffOrReducedAReorderIsImmediate() {
         for (motion in still) runComposeUiTest {
             val m = model(card(listOf(4, 5)))
-            show(m, motion)
+            show(m, motion, queuePage(m))
             val second = top(5)
             m.apply(view(card(listOf(5, 4))))
             settle()
@@ -141,7 +159,7 @@ class LandingMotionTest {
 
     @Test fun aChangedTextMovesNothing() = runComposeUiTest {
         val m = model(card())
-        show(m, on)
+        show(m, on, queuePage(m))
         val before = top(4)
         m.apply(view(card(ends = "ends when the window closes, ".repeat(8))))
         settle()
@@ -153,7 +171,7 @@ class LandingMotionTest {
 
     @Test fun theFirstViewAfterAReconnectDoesNotAnimate() = runComposeUiTest {
         val m = model(card(listOf(4, 5), listOf(batch(3, 1))))
-        show(m, on)
+        show(m, on, queuePage(m))
         val second = top(5)
         m.apply(ServerMessage(welcome = Welcome()))
         m.apply(view(card(listOf(5, 4), listOf(batch(3, 3)))))
@@ -165,13 +183,13 @@ class LandingMotionTest {
     @Test fun aBatchThatEndsCollapses() = runComposeUiTest {
         val m = model(card(batches = listOf(batch(3, 1))))
         show(m, on)
-        val before = top(4)
+        val before = node("landing:planned:web:1").positionInRoot.y
         m.apply(view(card()))
         settle()
-        assertTrue(shown("landing-step-strip:3"), "still collapsing")
+        assertTrue(shown("batch-progress-card:3"), "still collapsing")
         finish()
-        assertFalse(shown("landing-step-strip:3"))
-        assertTrue(top(4) < before)
+        assertFalse(shown("batch-progress-card:3"))
+        assertTrue(node("landing:planned:web:1").positionInRoot.y < before)
     }
 
     @Test fun withMotionOffABatchThatEndsIsGoneAtOnce() = runComposeUiTest {
@@ -179,6 +197,6 @@ class LandingMotionTest {
         show(m, Motion())
         m.apply(view(card()))
         settle()
-        assertFalse(shown("landing-step-strip:3"))
+        assertFalse(shown("batch-progress-card:3"))
     }
 }

@@ -73,6 +73,7 @@ fn refresh(
         &Refresh {
             listed,
             prior: Some(prior),
+            resume: false,
             changed: &BTreeSet::new(),
             cur: &cur,
             shard: (1, 1),

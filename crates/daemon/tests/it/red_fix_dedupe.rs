@@ -397,12 +397,10 @@ fn an_incident_closes_only_when_the_tip_proves_every_name() {
     assert_eq!(all[0].closed_by, tip);
 }
 
-#[test]
-fn a_name_still_red_after_the_fix_reopens_the_incident() {
-    let (_s, d) = held();
-    let n = named(&d, "lint", "no row for X", BASE, "census::rows");
+/// Move task `n` to landed, as a merge.
+fn land(d: &Arc<mason_daemon::Daemon>, n: u64) {
     let t = TaskId(n);
-    let def = d.current_def(pid(&d));
+    let def = d.current_def(pid(d));
     d.emit(EventKind::Admitted {
         task: t,
         entry: Some(Entry {
@@ -421,6 +419,40 @@ fn a_name_still_red_after_the_fix_reopens_the_incident() {
         }),
     })
     .unwrap();
+}
+
+/// Keep a batch that landed task `n` as the commit `head`.
+fn landed_as(d: &Arc<mason_daemon::Daemon>, n: u64, head: &str) {
+    let now = mason_daemon::daemon::now_ms();
+    let b = d.store.add_batch("scratch", &n.to_string(), now).unwrap();
+    d.store
+        .set_batch(b, "landed", &n.to_string(), "", "", head, true, now)
+        .unwrap();
+}
+
+/// Two commits of the base: the one before a fix, and the one that holds it.
+fn around_a_fix(s: &Scratch) -> (String, String) {
+    let rev = || {
+        sh(&s.repo, &["rev-parse", "origin/main"])
+            .trim()
+            .to_string()
+    };
+    let old = rev();
+    s.push_files(&[("fixed.txt", "x\n")], "the fix");
+    sh(&s.repo, &["fetch", "-q", "origin"]);
+    (old, rev())
+}
+
+fn state_of(d: &Arc<mason_daemon::Daemon>, n: u64) -> State {
+    d.world().unwrap().tasks[&TaskId(n)].state
+}
+
+#[test]
+fn a_name_still_red_after_the_fix_reopens_the_incident() {
+    let (_s, d) = held();
+    let n = named(&d, "lint", "no row for X", BASE, "census::rows");
+    let t = TaskId(n);
+    land(&d, n);
     let open = incident::open_of(&d, "scratch");
     assert_eq!(open[0].state, Status::FixLanded, "{open:?}");
     assert_eq!(named(&d, "lint", "no row for X", BASE, "census::rows"), n);
@@ -428,4 +460,330 @@ fn a_name_still_red_after_the_fix_reopens_the_incident() {
     assert_ne!(d.world().unwrap().tasks[&t].state, State::Landed);
     let open = incident::open_of(&d, "scratch");
     assert_eq!((open.len(), open[0].state), (1, Status::Open));
+}
+
+#[test]
+fn a_report_without_the_landed_fix_reopens_nothing_and_one_with_it_reopens() {
+    let (s, d) = held();
+    let (old, fixed) = around_a_fix(&s);
+    let report = |at: &str| {
+        let mut red = incident::Red::new(pid(&d), "lint", at);
+        red.error = "no row for MASON_X in census.tsv";
+        incident::report(
+            &d,
+            &red,
+            || None,
+            || {
+                Some(incident::Filing::urgent(
+                    "census is red".into(),
+                    "body".into(),
+                ))
+            },
+        )
+    };
+    let n = report(&old).unwrap();
+    land(&d, n);
+    landed_as(&d, n, &fixed);
+    assert_eq!(report(&old), None);
+    assert_eq!(state_of(&d, n), State::Landed);
+    assert_eq!(count(&d), 1);
+    assert_eq!(incident::open_of(&d, "scratch")[0].state, Status::FixLanded);
+    assert_eq!(report(&fixed), Some(n));
+    assert_ne!(state_of(&d, n), State::Landed);
+    assert_eq!(count(&d), 1);
+}
+
+#[test]
+fn a_verdict_without_the_landed_fix_reopens_nothing_and_one_with_it_reopens() {
+    let (s, d) = held();
+    let (old, fixed) = around_a_fix(&s);
+    let n = named(&d, "lint", "no row for X", BASE, "census::rows");
+    land(&d, n);
+    landed_as(&d, n, &fixed);
+    let judge = |at: &str| {
+        let v = verdict(VerdictState::Red, at, &["census::rows"]);
+        incident::on_verdict(&d, pid(&d), &v);
+    };
+    judge(&old);
+    assert_eq!(state_of(&d, n), State::Landed);
+    assert_eq!(count(&d), 1);
+    assert_eq!(incident::open_of(&d, "scratch")[0].state, Status::FixLanded);
+    judge(&fixed);
+    assert_ne!(state_of(&d, n), State::Landed);
+}
+
+// ---- what got past the incidents (task 4755) --------------------------------------------------
+
+const BARE_PATH: &str = "no_suite_command_runs_a_script_by_a_bare_path";
+
+/// The output tail of #4746, as the script printed it.
+const TAIL_4746: &str = r#"Ignoring ffi-1.15.4 because its extensions are not built. Try: gem pristine ffi --version 1.15.4
+workflows parse ok
+
+running 16 tests
+...... 6/16
+no_suite_command_runs_a_script_by_a_bare_path --- FAILED
+.........
+failures:
+
+---- no_suite_command_runs_a_script_by_a_bare_path stdout ----
+
+thread 'no_suite_command_runs_a_script_by_a_bare_path' (278753816) panicked at crates/conformance/tests/ci_gates.rs:360:5:
+[
+    "command = \"bash scripts/ios-unit.sh\"",
+]
+
+failures:
+    no_suite_command_runs_a_script_by_a_bare_path
+
+test result: FAILED. 15 passed; 1 failed; 0 ignored; 0 measured; 0 filtered out; finished in 2.34s
+
+error: test failed, to rerun pass `-p mason-conformance --test ci_gates`"#;
+
+/// The output tail of #4747: passing summaries first, then the same failure.
+const TAIL_4747: &str = r#"...........................
+test result: ok. 27 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.05s
+
+running 16 tests
+...... 6/16
+no_suite_command_runs_a_script_by_a_bare_path --- FAILED
+.........
+failures:
+    no_suite_command_runs_a_script_by_a_bare_path
+
+test result: FAILED. 15 passed; 1 failed; 0 ignored; 0 measured; 0 filtered out; finished in 1.93s"#;
+
+/// The tail of #4750: the `panicked` line and the `FAIL s1080` line are cut off.
+const TAIL_4750: &str = r#"s1080: test the_test_step_runs_the_client_conformance_check ... ok
+    |     "command = \"bash scripts/ios-unit.sh\"",
+    | ]
+    | note: run with `RUST_BACKTRACE=1` environment variable to display a backtrace
+    | 
+    | failures:
+    |     no_suite_command_runs_a_script_by_a_bare_path
+    | 
+    | test result: FAILED. 15 passed; 1 failed; 0 ignored; 0 measured; 0 filtered out; finished in 1.26s
+    | 
+    | error: test failed, to rerun pass `-p mason-conformance --test ci_gates`
+MASON-EXIT-TIME s1088 36
+PASS s1088
+exit-scripts: 17 passed, 1 failed, 0 not run (time budget 1200 s)"#;
+
+/// The tail of #4748.
+const TAIL_4748: &str = r#"   Compiling mason-pipeline v0.1.2 (D:\a\mason\mason\crates\cli)
+error: unused imports: `FailClass` and `State`
+ --> crates\daemon\tests\it\landing_combine.rs:7:18
+  |
+  = note: `-D unused-imports` implied by `-D warnings`
+
+error: constant `DEF` is never used
+  --> crates\daemon\tests\it\landing_combine.rs:11:7
+
+error: could not compile `mason-daemon` (test "it") due to 3 previous errors"#;
+
+fn red_tail(d: &Arc<mason_daemon::Daemon>, step: &str, test: &str, tail: &str) -> Option<Fix> {
+    let seen = Seen {
+        project: pid(d),
+        project_name: "scratch",
+        task: 0,
+        step,
+        base: BASE,
+        cmd: "cargo test",
+        log_tail: tail,
+        run: None,
+        follows: None,
+    };
+    record_red(d, step, &seen, &[test.to_string()])[0].1.clone()
+}
+
+fn count(d: &Arc<mason_daemon::Daemon>) -> usize {
+    d.world().unwrap().tasks.len()
+}
+
+#[test]
+fn an_exit_script_joins_the_incident_of_the_test_its_output_names() {
+    // The coverage job: two scripts whose output names the test an incident already holds.
+    let script = |tail: &str| format!("cat <<'END'\n{tail}\nEND\nexit 1\n");
+    let (a, b) = (script(TAIL_4746), script(TAIL_4747));
+    let scripts = [("s1631", a.as_str()), ("s2168", b.as_str())];
+    let x = crate::exitcov_reds::world_of(&scripts);
+    mason_daemon::attention::pause(&x.w.d, "", "claims", "test", 3600).unwrap();
+    let n = named(&x.w.d, "lint", "one first error", BASE, BARE_PATH);
+    x.wave_failed(&scripts, "exited 1: boom");
+    x.confirm();
+    let entries = x.entries();
+    assert_eq!(entries.len(), 2, "{entries:?}");
+    assert!(entries.iter().all(|r| r.fix_task == Some(n)), "{entries:?}");
+    assert_eq!(count(&x.w.d), 1);
+    // The base check: a tail that has lost all but the list of failures.
+    let (_s, d) = held();
+    let n = named(&d, "lint", "one first error", BASE, BARE_PATH);
+    let fix = red_tail(&d, "exit-scripts-landing", "s1080", TAIL_4750);
+    assert_eq!(fix, Some(Fix::Task(n)));
+    assert_eq!(count(&d), 1);
+}
+
+#[test]
+fn one_compile_error_seen_by_ci_and_a_suite_files_one_task() {
+    let (_s, d) = held();
+    // As the CI watch reports it: each error with its file, in the order of its log.
+    let mut ci = incident::Red::new(pid(&d), "CI", BASE);
+    ci.error = "crates/daemon/tests/it/landing_combine.rs: constant `DEF` is never used\n\
+                crates/daemon/tests/it/landing_combine.rs: unused imports: `FailClass` and `State`";
+    let n = incident::report(
+        &d,
+        &ci,
+        || None,
+        || {
+            Some(incident::Filing::urgent(
+                "CI/windows red".into(),
+                "body".into(),
+            ))
+        },
+    )
+    .unwrap();
+    let fix = red_tail(&d, "windows-check", "build", TAIL_4748);
+    assert_eq!(fix, Some(Fix::Task(n)));
+    assert_eq!(count(&d), 1);
+}
+
+#[test]
+fn a_red_older_than_the_closing_commit_files_nothing_and_a_newer_one_files() {
+    let (s, d) = held();
+    let rev = || {
+        sh(&s.repo, &["rev-parse", "origin/main"])
+            .trim()
+            .to_string()
+    };
+    let report = |at: &str| {
+        let mut red = incident::Red::new(pid(&d), "lint", at);
+        red.error = "no row for MASON_X in census.tsv";
+        incident::report(
+            &d,
+            &red,
+            || None,
+            || {
+                Some(incident::Filing::urgent(
+                    "census is red".into(),
+                    "body".into(),
+                ))
+            },
+        )
+    };
+    let old = rev();
+    s.push_files(&[("fixed.txt", "x\n")], "the fix");
+    sh(&s.repo, &["fetch", "-q", "origin"]);
+    let fixed = rev();
+    let n = report(&old).unwrap();
+    incident::closed_by(&d, pid(&d), n, &fixed);
+    assert!(incident::open_of(&d, "scratch").is_empty());
+    assert_eq!(report(&old), None);
+    assert_eq!(count(&d), 1);
+    // At the closing commit the red is a new break.
+    assert!(report(&fixed).is_some_and(|m| m != n));
+    assert_eq!(count(&d), 2);
+}
+
+#[test]
+fn two_scripts_with_different_causes_in_one_run_stay_two_incidents() {
+    let (_s, d) = held();
+    let run = "FAIL s10\n    | thread 'alpha' panicked at a.rs:1:1: alpha is wrong\n\
+               PASS s12\n\
+               FAIL s11\n    | error: no socket to speak of\n\
+               exit-scripts: 1 passed, 2 failed";
+    let a = red_tail(&d, "exit-scripts", "s10", run);
+    let b = red_tail(&d, "exit-scripts", "s11", run);
+    assert!(a.is_some() && b.is_some());
+    assert_ne!(a, b);
+    assert_eq!(incident::open_of(&d, "scratch").len(), 2);
+}
+
+#[test]
+fn two_test_classes_that_fail_in_one_run_stay_two_causes() {
+    let (_s, d) = held();
+    // The run's first failing line belongs to neither class in particular.
+    let run = "error: no socket to speak of\n\
+               thread 'beta::two' panicked at b.rs:1:1: beta is wrong\n\
+               test result: FAILED. 0 passed; 2 failed";
+    let seen = Seen {
+        project: pid(&d),
+        project_name: "scratch",
+        task: 0,
+        step: "regression",
+        base: BASE,
+        cmd: "cargo test",
+        log_tail: run,
+        run: None,
+        follows: None,
+    };
+    let tests = ["alpha::one".to_string(), "beta::two".to_string()];
+    let out = record_red(&d, "regression", &seen, &tests);
+    assert!(out.iter().all(|(_, f)| f.is_some()), "{out:?}");
+    assert_ne!(out[0].1, out[1].1, "one fix task per class");
+    assert_eq!(incident::open_of(&d, "scratch").len(), 2);
+    let fixes: std::collections::BTreeSet<Option<u64>> = d
+        .store
+        .ledger()
+        .unwrap()
+        .iter()
+        .map(|r| r.fix_task)
+        .collect();
+    assert_eq!(fixes.len(), 2, "two known-red causes");
+}
+
+#[test]
+fn a_red_seen_off_the_base_closes_once_a_green_commit_holds_the_landed_fix() {
+    let (s, d) = held();
+    let (old, fixed) = around_a_fix(&s);
+    // A batch's temporary merge: it resolves, and no commit of the base will ever hold it.
+    let commit = |parents: &[&str], message: &str| {
+        let mut args = vec!["commit-tree", "-m", message];
+        for p in parents {
+            args.extend(["-p", p]);
+        }
+        args.push("HEAD^{tree}");
+        sh(&s.repo, &args).trim().to_string()
+    };
+    let member = commit(&[&old], "a batch member");
+    let merge = commit(&[&old, &member], "the batch's merge");
+    let off = named(&d, "lint", "no row for A", &merge, "off::a");
+    let unlanded = named(&d, "tests", "no row for B", &merge, "unlanded::b");
+    let known = named(&d, "regression", "no row for C", &merge, "known::c");
+    let newer = named(&d, "coverage", "no row for D", &fixed, "newer::d");
+    for (n, head) in [(off, &fixed), (known, &fixed), (newer, &old)] {
+        land(&d, n);
+        landed_as(&d, n, head);
+    }
+    d.store
+        .ledger_seen_red_with(
+            "regression",
+            "known::c",
+            "base",
+            &old,
+            mason_daemon::daemon::now_ms(),
+            "",
+            "scratch",
+            u64::MAX / 4,
+        )
+        .unwrap();
+    let open = || -> Vec<Option<u64>> {
+        incident::open_of(&d, "scratch")
+            .iter()
+            .map(|i| i.fix)
+            .collect()
+    };
+    let green =
+        |at: &str| incident::on_verdict(&d, pid(&d), &verdict(VerdictState::Green, at, &[]));
+    green(&old);
+    assert_eq!(
+        open(),
+        [Some(off), Some(unlanded), Some(known), Some(newer)]
+    );
+    green(&fixed);
+    // The red on the base is in `fixed`, so that one is answered too.
+    assert_eq!(open(), [Some(unlanded), Some(known)]);
+    let all = incident::all_of(&d, "scratch");
+    let closed = all.iter().find(|i| i.fix == Some(off)).unwrap();
+    assert_eq!(closed.state, Status::Closed);
+    assert_eq!(closed.closed_by, fixed);
 }

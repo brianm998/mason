@@ -49,6 +49,27 @@ fn lines(p: &Path) -> usize {
 }
 
 #[test]
+fn hosted_commands_use_the_scratch_environment() {
+    let s = Scratch::new("true", happy_script());
+    let d = s.start();
+    let root = s.root.path();
+    let cmd = r#"echo "$HOME"; echo "$CODEX_HOME"; echo "$TMPDIR"; echo "${PATH%%:*}""#;
+    let result = run(&d, &spec(&d, root, cmd, "tree", 60), &grant()).unwrap();
+    assert!(result.passed, "{}", result.output);
+    for name in ["home", "codex", "tmp", "stubs"] {
+        let path = root.join(name);
+        assert!(
+            result
+                .output
+                .lines()
+                .any(|line| line == path.to_str().unwrap()),
+            "{}",
+            result.output
+        );
+    }
+}
+
+#[test]
 fn a_second_call_attaches_and_a_different_tree_runs_afresh() {
     let s = Scratch::new("true", happy_script());
     let d = s.start();
@@ -468,4 +489,97 @@ fn a_call_without_a_hold_delivers_at_once_as_before() {
     let r2 = run(&d, &sp, &grant()).unwrap();
     assert_ne!(r1.id, r2.id);
     assert_eq!(lines(&marker), 2);
+}
+
+/// Is a request of task 0 for a `test-suite` slot waiting in the broker?
+fn waits_for_a_suite_slot(s: &Scratch) -> bool {
+    let o = s.mason(&["resources", "--json"]);
+    let v: serde_json::Value = serde_json::from_slice(&o.stdout).unwrap_or_default();
+    v["waiting"].as_array().is_some_and(|w| {
+        w.iter()
+            .any(|r| r["task"] == 0 && r["uses"]["test-suite"] == 1)
+    })
+}
+
+#[test]
+fn a_check_waiting_for_a_slot_across_a_restart_is_granted_one_and_gets_a_verdict() {
+    // #4812 (c): the waiting request is made again by the new daemon, and a slot that frees
+    // afterwards goes to it.
+    let work = tempfile::tempdir().unwrap();
+    let marker = work.path().join("checks");
+    // Only a run_check lacks MASON_STEP.
+    let suite = format!(
+        "case ${{MASON_STEP+set}} in set) ;; *) echo c >> {};; esac; echo 'test full ... ok'",
+        marker.display()
+    );
+    let def = format!(
+        r#"schema = 1
+start = "develop"
+
+[resource.test-suite]
+count = 1
+
+[step.develop]
+type = "agent"
+category = "developing"
+next = "test"
+
+[step.test]
+type = "test"
+category = "testing"
+uses = {{ test-suite = 1 }}
+suites = ["full"]
+on_red = "develop"
+max_rounds = 2
+next = "land"
+
+[step.land]
+type = "landing"
+category = "landing"
+
+[suite.full]
+command = '''{suite}'''
+parser = "regex"
+pass_regex = '^test (.+) \.\.\. ok$'
+fail_regex = '^test (.+) \.\.\. FAILED$'
+min_tests = 1
+level = "unit"
+
+[binding.unit]
+when = ["development", "test_step"]
+"#
+    );
+    let script = json!({"steps": {"develop": [[
+        {"sh": TASK_SCRIPT_COMMIT},
+        // The first call is cut by the restart; the real bridge sends it again, the scripted
+        // agent has to make it twice.
+        {"call": {"tool": "run_check", "args": {"name": "tests"}}},
+        {"call": {"tool": "run_check", "args": {"name": "tests"}}},
+        {"call": {"tool": "submit_change", "args": {"summary": "ok", "head": "$HEAD"}}}
+    ]]}});
+    let s = Scratch::new("false", script);
+    s.push_files(&[(".mason/mason.toml", def.as_str())], "project setup");
+    let mut m = s.masond(&[], &[]);
+    s.wait_daemon(&mut m);
+    s.mason_ok(&["resources", "limit", "test-suite", "0"]);
+    s.mason_ok(&[
+        "task",
+        "add",
+        "Waits for a slot",
+        "--body",
+        "Do it.",
+        "--explored",
+    ]);
+    wait_for("the check to queue", 240, || waits_for_a_suite_slot(&s));
+    m.child.kill().unwrap();
+    m.child.wait().unwrap();
+    let mut m2 = s.masond(&[], &[]);
+    s.wait_daemon(&mut m2);
+    wait_for("the check to queue again", 240, || {
+        waits_for_a_suite_slot(&s)
+    });
+    assert_eq!(lines(&marker), 0, "no slot, no command");
+    s.mason_ok(&["resources", "limit", "test-suite", "1"]);
+    s.wait_task(0, "landed", 240);
+    assert_eq!(lines(&marker), 1, "the check ran once and was answered");
 }

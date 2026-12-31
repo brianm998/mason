@@ -33,6 +33,11 @@ public struct PendingCommand: Equatable, Sendable {
     /// How many later sidebar or task views are waited for before the action is offered again.
     public static let viewsToWait = 3
 
+    /// The kind of a model server's start and stop: they end on the live view, not the usage view.
+    public static let serverKind = "provider-server"
+    /// The body that marks a start as cancelling a waiting stop, for the control's words.
+    static let keepRunningBody = "{\"keep\":true}"
+
     public let id: String
     /// The row's action name: "approve", "retry", "cancel", "land_now", ...
     public let action: String
@@ -73,7 +78,7 @@ public struct PendingCommand: Equatable, Sendable {
         case "land_now_batch": return "landing page"
         case "approve", "reject", "retry", "cancel", "explore_anyway", "diagnose", "skip_test",
              "skip_all_tests", "land_now", "force", "unblock", "block", "revive", "defer", "undefer",
-             "set_placement":
+             "set_placement", "set_priority":
             return "task page"
         default: return nil
         }
@@ -87,6 +92,9 @@ public struct PendingCommand: Equatable, Sendable {
         switch action {
         case "pause", "pause_provider": return ("Pausing…", "Paused")
         case "resume", "resume_provider": return ("Resuming…", "Resumed")
+        case "stop_server": return ("Stopping…", "Stopped")
+        case "start_server": return ("Starting…", "Started")
+        case "keep_server": return ("Keeping it running…", "Kept running")
         case "order_providers": return ("Saving order…", "Order saved")
         case "close_window": return ("Closing window…", "Window closed")
         case "add_provider": return ("Adding…", "Added")
@@ -133,7 +141,10 @@ public struct PendingCommand: Equatable, Sendable {
         case .answer(let x)?: return NamedTarget(action: "answer", kind: "answer", name: String(x.task))
         case .release(let x)?:
             return NamedTarget(action: "release_" + x.action, kind: "release", name: [x.project, x.train, x.action, x.id].joined(separator: "/"))
-        case .raw(let r)?: return describeRaw(method: r.method, path: r.path)
+        case .raw(let r)?:
+            var n = describeRaw(method: r.method, path: r.path)
+            if n?.action == "start_server" && r.json == keepRunningBody { n?.action = "keep_server" }
+            return n
         default: return nil
         }
     }
@@ -155,6 +166,8 @@ public struct PendingCommand: Equatable, Sendable {
         case ("providers", 2) where seg[1] == "order": return t("order_providers", "providers", "order")
         case ("providers", 3) where seg[2] == "pause": return t("pause_provider", "provider", seg[1], paused: true)
         case ("providers", 3) where seg[2] == "resume": return t("resume_provider", "provider", seg[1], paused: false)
+        case ("providers", 4) where seg[2] == "server" && (seg[3] == "stop" || seg[3] == "start"):
+            return t(seg[3] + "_server", serverKind, seg[1])
         case ("providers", 3) where seg[2] == "test": return t("test_provider", "provider", seg[1])
         case ("llm", 2) where seg[1] == "routing": return t("set_routing", "setting", "routing")
         case ("llm", 2) where seg[1] == "policy": return t("set_policy", "setting", "policy")
@@ -192,6 +205,7 @@ public struct PendingCommand: Equatable, Sendable {
         case "pause": return ("Pausing…", "Paused")
         case "resume": return ("Resuming…", "Resumed")
         case "set_placement": return ("Changing where runs go…", "Changed")
+        case "set_priority": return ("Changing priority…", "Priority changed")
         case "set_limit": return ("Saving…", "Saved")
         case "add_task": return ("Filing…", "Filed")
         default:
@@ -220,6 +234,7 @@ public struct PendingCommand: Equatable, Sendable {
         case .revive(let x)?: return ("revive", x.task)
         case .defer(let x)?: return ("defer", x.task)
         case .undefer(let x)?: return ("undefer", x.task)
+        case .setTaskPriority(let x)?: return ("set_priority", x.task)
         case .setPlacement(let x)?:
             let scope: PlacementScope = x.scope == "task" ? .task(x.task) : x.scope == "project" ? .project(x.project) : .global
             return ("set_placement", placementKey(scope))
@@ -270,8 +285,18 @@ extension MonitorModel {
         usage?.providers.first { $0.name == name }.map { ProviderAvailability(rawValue: $0.availability) == .paused }
     }
 
+    /// The server state the live view shows for an account, "" when it shows none.
+    func providerServerState(_ name: String) -> String { providerLive.slot(name).row?.serverState ?? "" }
+
+    private func serverName(_ p: PendingCommand) -> String? {
+        let prefix = PendingCommand.serverKind + ":"
+        guard let key = p.named, key.hasPrefix(prefix) else { return nil }
+        return String(key.dropFirst(prefix.count))
+    }
+
     /// True when the view now shows what a named command was after.
     func namedShowsChange(_ p: PendingCommand) -> Bool {
+        if let name = serverName(p) { return providerServerState(name) != p.baseline }
         guard let want = p.expectPaused, let key = p.named, key.hasPrefix("provider:") else { return true }
         return providerPaused(String(key.dropFirst("provider:".count))) == want
     }
@@ -305,12 +330,12 @@ extension MonitorModel {
         return nil
     }
 
-    /// The state and allowed actions the sidebar (or the open task page) shows for a task.
+    /// The state, allowed actions and priority the sidebar (or the open task page) shows for a task.
     func signature(task: UInt64) -> String {
         var row = sidebarRow(task)
         if row == nil, let d = taskDetail, d.hasRow, d.row.id == task { row = d.row }
         guard let r = row else { return "" }
-        return r.state + "|" + r.allowedActions.joined(separator: ",")
+        return r.state + "|" + r.allowedActions.joined(separator: ",") + "|" + r.priority
     }
 
     /// Records the command as pending. False when one for the same control is already in flight.
@@ -338,7 +363,8 @@ extension MonitorModel {
         nextActionId += 1
         if c.id.isEmpty { c.id = "act:\(n.action):\(key):\(nextActionId)" }
         namedErrors[key] = nil
-        var p = PendingCommand(id: c.id, action: n.action, task: 0, sent: Date(), baseline: "")
+        let baseline = n.kind == PendingCommand.serverKind ? providerServerState(n.name) : ""
+        var p = PendingCommand(id: c.id, action: n.action, task: 0, sent: Date(), baseline: baseline)
         p.named = key
         p.expectPaused = n.expectPaused
         pending[c.id] = p
@@ -352,7 +378,11 @@ extension MonitorModel {
             if !r.ok {
                 pending[r.id] = nil
                 namedErrors[key] = r.error
-            } else if namedShowsChange(p) {
+                return
+            }
+            // The live view shows the change; ask now rather than at its next turn.
+            if serverName(p) != nil { askProviderLive() }
+            if namedShowsChange(p) {
                 pending[r.id] = nil
             } else {
                 p.stage = .accepted
@@ -373,8 +403,8 @@ extension MonitorModel {
 
     /// A sidebar or task view arrived: an accepted command ends when its task changed, or after
     /// `viewsToWait` views that did not change it.
-    func settleAfterView(usage: Bool = false) {
-        for (id, var p) in pending where p.stage == .accepted && (p.named != nil) == usage {
+    func settleAfterView(usage: Bool = false, live: Bool = false) {
+        for (id, var p) in pending where p.stage == .accepted && (p.named != nil) == usage && (serverName(p) != nil) == live {
             p.viewsSeen += 1
             if p.named != nil {
                 if namedShowsChange(p) || p.viewsSeen >= PendingCommand.viewsToWait { pending[id] = nil } else { pending[id] = p }
