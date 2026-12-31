@@ -126,6 +126,7 @@ struct TestingPauseDialogView: View {
     let cancel: () -> Void
     @Environment(\.theme) private var theme
 
+    @Environment(\.features) private var features
     var body: some View {
         VStack(alignment: .leading, spacing: theme.spacing) {
             Text(dialog.title).font(theme.title())
@@ -148,7 +149,7 @@ struct TestingPauseDialogView: View {
             }
         }
         .padding(theme.spacingLarge)
-        .frame(minWidth: 420, maxHeight: dialogMaxHeight)
+        .frame(minWidth: features.sheetMinimum(420).map { CGFloat($0) }, maxHeight: dialogMaxHeight)
     }
 
     private var scrollBody: some View {

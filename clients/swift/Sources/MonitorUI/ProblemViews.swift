@@ -117,6 +117,7 @@ struct ProblemCardBody: View {
 /// Make fixes: the proposal of the diagnosis, the choices, and a way into its session.
 struct MakeFixesSheet: View {
     @Environment(\.theme) var theme
+    @Environment(\.features) private var features
     let model: MonitorModel
 
     var body: some View {
@@ -152,7 +153,7 @@ struct MakeFixesSheet: View {
             }
         }
         .padding(theme.spacingLarge)
-        .frame(minWidth: 520, minHeight: 420)
+        .frame(minWidth: features.sheetMinimum(520).map { CGFloat($0) }, minHeight: features.sheetMinimum(420).map { CGFloat($0) })
         .accessibilityIdentifier("problem-sheet")
     }
 }

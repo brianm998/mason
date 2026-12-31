@@ -23,6 +23,10 @@ public struct PlatformFeatures: Equatable, Sendable {
     /// The iPhone layout: no terminal, a read-only graph, no release actions, chat on.
     public static let phone = PlatformFeatures(agentSessions: false, graphEditing: false, releaseActions: false, ownerChat: true)
 
+    /// A sheet's minimum size where windows have room for it (the Mac); none on a touch screen,
+    /// where the sheet takes what the screen gives.
+    public func sheetMinimum(_ points: Double) -> Double? { agentSessions ? points : nil }
+
     /// The single source for the release pages' read-only state: an explicit override wins,
     /// otherwise they are read-only exactly when `releaseActions` is off.
     public func releasesReadOnly(override: Bool? = nil) -> Bool { override ?? !releaseActions }

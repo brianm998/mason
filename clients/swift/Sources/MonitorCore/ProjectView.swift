@@ -258,14 +258,14 @@ extension MonitorModel {
     public func showProject(_ p: String) {
         project = p
         subscribe?()
-        go(.home)
+        goFromCard(.home)
     }
 
     /// A state tile: that state's page, filtered to the project.
     public func openProjectState(_ p: String, state: String) {
         project = p
         subscribe?()
-        go(Page.sectionPage(state) ?? .home)
+        goFromCard(Page.sectionPage(state) ?? .home)
     }
 
     /// "Releases": the Releases page for the project.
@@ -278,7 +278,14 @@ extension MonitorModel {
     /// The health line's link, when it is a `mason://` address.
     public func openHealth(_ address: String) {
         guard let u = URL(string: address), let page = Page.from(url: u) else { return }
+        goFromCard(page)
+    }
+
+    /// The owner asked for `page` from a card. The phone's tabs follow the model's page, but Home
+    /// also is where the model rests (a swipe back), so only an asked-for Home selects its tab.
+    private func goFromCard(_ page: Page) {
         go(page)
+        if page == .home { phoneTabs.selected = .home }
     }
 
     /// Pause or resume one project. `PauseWork` for all work, `ResumeWork` for every mode.
