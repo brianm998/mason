@@ -119,6 +119,65 @@ fn run_on_tip(d: &Arc<Daemon>, pid: ProjectId) -> String {
     at
 }
 
+/// A full-test host an earlier daemon left running in the full test's checkout at `at`. It
+/// waits for `go`, then writes to `said` whether its tree is still there.
+fn left_running(s: &Scratch, d: &Arc<Daemon>, pid: ProjectId, at: &str) -> String {
+    use mason_step_host::launcher::{spawn_host, SpawnOptions};
+    let p = d.project(pid).unwrap().clone();
+    let wt = d.cfg.task_dir(0).join(format!("full-{}", p.id)).join("wt");
+    let add = ["worktree", "add", "--detach", &wt.to_string_lossy(), at];
+    mason_landing::git::run(&p.path, &add).unwrap();
+    let id = format!("full-{}-u-earlier", p.id);
+    let script = format!(
+        "while [ ! -f '{dir}/go' ]; do sleep 0.05; done; \
+         if [ -f checks.sh ]; then echo kept; else echo gone; fi > '{dir}/said'",
+        dir = s.root.path().display()
+    );
+    spawn_host(&SpawnOptions {
+        host_bin: d.cfg.host_bin.clone(),
+        root: d.cfg.hosts_dir(),
+        id: id.clone(),
+        cmd: vec!["sh".into(), "-c".into(), script],
+        cwd: Some(wt),
+        env: vec![],
+        clear_env: false,
+        stdin: None,
+        linger: Duration::from_secs(5),
+        heartbeat: d.cfg.heartbeat,
+        agent: false,
+    })
+    .unwrap();
+    wait_for("the earlier host to run", 60, || host_running(d, &id));
+    id
+}
+
+fn host_running(d: &Daemon, id: &str) -> bool {
+    matches!(
+        mason_step_host::registry::status_of(&d.cfg.hosts_dir().join(id)),
+        Ok(s) if s.state == mason_step_host::registry::HostState::Running
+    )
+}
+
+#[test]
+fn a_full_test_keeps_the_tree_a_surviving_host_runs_in() {
+    let (s, d, pid) = world();
+    let id = left_running(&s, &d, pid, &tip(&d, pid));
+    run_on_tip(&d, pid);
+    std::fs::write(s.root.path().join("go"), "").unwrap();
+    wait_for("the earlier host to end", 60, || !host_running(&d, &id));
+    let said = std::fs::read_to_string(s.root.path().join("said")).unwrap();
+    assert_eq!(said.trim(), "kept");
+}
+
+#[test]
+fn a_full_test_stops_a_surviving_host_of_another_commit() {
+    let (s, d, pid) = world();
+    let id = left_running(&s, &d, pid, &tip(&d, pid));
+    s.push_files(&[("more.txt", "more\n")], "move the tip");
+    run_on_tip(&d, pid);
+    assert!(!host_running(&d, &id));
+}
+
 fn spec() -> CiSpec {
     CiSpec {
         suites: vec!["checks".into()],
