@@ -11,6 +11,10 @@
 //!   known-red ledger.
 //! - **Passed over.** A run that ended otherwise (cancelled by a newer push, ...) says
 //!   nothing about the code. A job that is now `skipped` or `neutral` is no longer red.
+//! - **A failure that tested nothing.** A finished run that says `failure` with no job `failure`
+//!   or `timed_out` is kept on the workflow with the jobs that did not succeed (decision 4570).
+//!   `agreement` of them in a row, of one kind (push or full), file one proposed task; any
+//!   other finished run of that kind clears it. A `cancelled` run is passed over as before.
 //! - **Infrastructure is not a regression.** `cancelled` and `startup_failure` are never
 //!   filed. A job that hit its GitHub time limit is not infrastructure on the base branch:
 //!   the daemon reads it as `timed_out` (a `cancelled` job inside a finished run whose
@@ -508,6 +512,111 @@ pub struct JobState {
 pub struct WorkflowState {
     pub last_run: u64,
     pub jobs: BTreeMap<String, JobState>,
+    /// At most one for each kind of run.
+    pub untested: Vec<Untested>,
+}
+
+/// The latest finished runs of one kind, in a row, that ended in `failure` with no job
+/// `failure` or `timed_out`: nothing was judged and no job is red.
+#[derive(Clone, Debug, PartialEq, Eq, Default)]
+pub struct Untested {
+    /// Full runs (true) or push runs.
+    pub full: bool,
+    /// How many runs in a row.
+    pub runs: u32,
+    /// When the first of them was created (ms).
+    pub since_ms: u64,
+    /// The latest of them.
+    pub url: String,
+    /// The jobs that have not succeeded in them, to their latest conclusion ([`ABSENT`]: not in
+    /// the run at all). A forgotten job stays named here.
+    pub jobs: BTreeMap<String, String>,
+    /// The task was filed (or found open), at the agreement count.
+    pub filed: bool,
+}
+
+/// The conclusion given to a known job that a run does not have.
+pub const ABSENT: &str = "not in the run";
+
+/// The conclusion the daemon gives a failed job whose failures only warn: neither red nor a
+/// proven green, but it did test.
+pub const WARNED: &str = "warned";
+
+/// Keep or clear the workflow's record of failures that tested nothing, for one finished run.
+fn note_untested(ws: &mut WorkflowState, r: &RunRec) {
+    let judged = |j: &JobRec| {
+        matches!(
+            j.conclusion.as_deref(),
+            Some("failure" | "timed_out" | WARNED)
+        )
+    };
+    if r.conclusion.as_deref() != Some("failure") || r.jobs.iter().any(judged) {
+        ws.untested.retain(|u| u.full != r.full);
+        return;
+    }
+    let i = match ws.untested.iter().position(|u| u.full == r.full) {
+        Some(i) => i,
+        None => {
+            ws.untested.push(Untested {
+                full: r.full,
+                since_ms: r.created_ms,
+                ..Untested::default()
+            });
+            ws.untested.len() - 1
+        }
+    };
+    let u = &mut ws.untested[i];
+    u.runs += 1;
+    u.url = r.url.clone();
+    for (name, js) in &ws.jobs {
+        if js.full == r.full && !r.jobs.iter().any(|j| &j.name == name) {
+            u.jobs.insert(name.clone(), ABSENT.into());
+        }
+    }
+    for j in &r.jobs {
+        match j.conclusion.as_deref() {
+            Some("success") => {
+                u.jobs.remove(&j.name);
+            }
+            c => {
+                u.jobs
+                    .insert(j.name.clone(), c.unwrap_or("no conclusion").into());
+            }
+        }
+    }
+}
+
+/// The records that reached the agreement count and have no task yet, by workflow.
+pub fn untested_due(state: &State, rules: &Rules) -> Vec<(String, Untested)> {
+    state
+        .workflows
+        .iter()
+        .filter(|(w, _)| rules.watches(w) && !rules.excluded(w))
+        .flat_map(|(w, ws)| ws.untested.iter().map(move |u| (w, u)))
+        .filter(|(_, u)| !u.filed && u.runs >= rules.agreement.max(1))
+        .map(|(w, u)| (w.clone(), u.clone()))
+        .collect()
+}
+
+/// The task for a due record was filed, or one is open.
+pub fn untested_filed(state: &mut State, workflow: &str, full: bool) {
+    if let Some(ws) = state.workflows.get_mut(workflow) {
+        for u in ws.untested.iter_mut().filter(|u| u.full == full) {
+            u.filed = true;
+        }
+    }
+}
+
+/// The workflows that have been reported as not tested, to since when (ms).
+pub fn untested_since(state: &State) -> Vec<(String, u64)> {
+    state
+        .workflows
+        .iter()
+        .filter_map(|(w, ws)| {
+            let since = ws.untested.iter().filter(|u| u.filed).map(|u| u.since_ms);
+            since.min().map(|at| (w.clone(), at))
+        })
+        .collect()
 }
 
 /// Something filed, for the status.
@@ -1209,6 +1318,7 @@ pub fn step(state: &mut State, runs: &[RunRec], ctx: &Ctx) -> Vec<File> {
                     _ => {}
                 }
             }
+            note_untested(ws, r);
             continue;
         }
         for r in todo {
@@ -1221,7 +1331,7 @@ pub fn step(state: &mut State, runs: &[RunRec], ctx: &Ctx) -> Vec<File> {
                 ws.jobs.entry(j.name.clone()).or_default().full = r.full;
                 match j.conclusion.as_deref() {
                     // A job that now skips (a workflow change, an `if:`) is no longer red.
-                    Some(c @ ("success" | "skipped" | "neutral")) => {
+                    Some(c @ ("success" | "skipped" | "neutral" | WARNED)) => {
                         let js = ws.jobs.entry(j.name.clone()).or_default();
                         // A skipped run proves nothing: the last proven green stays.
                         let green_sha = if c == "success" {
@@ -1373,6 +1483,7 @@ pub fn step(state: &mut State, runs: &[RunRec], ctx: &Ctx) -> Vec<File> {
             // After `agreement + 2` runs in a row without it, it was removed or renamed:
             // its state, banner and freeze go.
             if let Some(ws) = state.workflows.get_mut(&w) {
+                note_untested(ws, r);
                 let limit = rules.agreement + 2;
                 for (name, js) in ws.jobs.iter_mut() {
                     if r.jobs.iter().any(|j| &j.name == name) {
@@ -1881,6 +1992,66 @@ mod tests {
         assert!(f.is_empty());
         assert!(s.workflows["CI"].jobs["pr-gate"].known);
         assert!(freezing(&s).is_empty());
+    }
+
+    #[test]
+    fn failed_runs_with_no_failed_job_are_due_at_agreement_and_a_success_clears() {
+        let mut s = State::default();
+        let ok = &[("a", "success"), ("live", "success"), ("pack", "success")];
+        go(&mut s, &[run(1, "CI", "success", ok)], 5000, &none(), 0);
+        // One cancelled run says nothing.
+        let cancelled = run(2, "CI", "cancelled", &[("a", "cancelled")]);
+        go(&mut s, &[cancelled], 6000, &none(), 0);
+        assert!(s.workflows["CI"].untested.is_empty());
+        // `pack` does not appear at all, `live` is cancelled, `a` is skipped.
+        let bad = &[("a", "skipped"), ("live", "cancelled")];
+        let f = go(&mut s, &[run(3, "CI", "failure", bad)], 7000, &none(), 0);
+        assert!(f.is_empty());
+        assert!(untested_due(&s, &rules()).is_empty());
+        assert!(untested_since(&s).is_empty());
+        go(&mut s, &[run(4, "CI", "failure", bad)], 8000, &none(), 0);
+        let due = untested_due(&s, &rules());
+        assert_eq!(due.len(), 1);
+        let (w, u) = &due[0];
+        assert_eq!((w.as_str(), u.runs, u.since_ms), ("CI", 2, 3000));
+        let jobs: Vec<(&str, &str)> = u
+            .jobs
+            .iter()
+            .map(|(j, c)| (j.as_str(), c.as_str()))
+            .collect();
+        assert_eq!(
+            jobs,
+            [("a", "skipped"), ("live", "cancelled"), ("pack", ABSENT)]
+        );
+        untested_filed(&mut s, "CI", false);
+        assert!(untested_due(&s, &rules()).is_empty());
+        assert_eq!(untested_since(&s), [("CI".to_string(), 3000)]);
+        // A full run that passed says nothing about the push runs.
+        let mut full = run(5, "CI", "success", ok);
+        full.full = true;
+        go(&mut s, &[full], 9000, &none(), 0);
+        assert_eq!(untested_since(&s).len(), 1);
+        go(&mut s, &[run(6, "CI", "success", ok)], 10_000, &none(), 0);
+        assert!(s.workflows["CI"].untested.is_empty());
+    }
+
+    #[test]
+    fn a_failed_timed_out_or_warned_job_is_a_tested_run() {
+        for judged in ["failure", "timed_out", WARNED] {
+            let mut s = State::default();
+            let skipped = &[("a", "skipped")];
+            go(
+                &mut s,
+                &[run(1, "CI", "failure", skipped)],
+                5000,
+                &none(),
+                0,
+            );
+            assert_eq!(s.workflows["CI"].untested[0].runs, 1, "seeding counts");
+            let r = run(2, "CI", "failure", &[("a", judged), ("b", "cancelled")]);
+            go(&mut s, &[r], 6000, &none(), 0);
+            assert!(s.workflows["CI"].untested.is_empty(), "{judged}");
+        }
     }
 
     #[test]

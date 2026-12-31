@@ -550,9 +550,11 @@ fn cause_task(
          once paths, numbers and hashes are masked, so they are taken as one cause:\n\n\
          `{}`\n\n{list}\nThey are in the known-red ledger, so no task or batch is blamed for \
          them, and they do not count toward `known_red_max`. Make each of them pass.\n\n\
-         Output tail of `{from}`:\n```\n{}\n```\n\n{marker}\n\nFiled from the exit-script \
+         Output tail of `{from}`:\n```\n{}\n```\n\n{marker}\n\n{}\nFiled from the exit-script \
          coverage job (task 3745).",
-        cause.line, cause.log
+        cause.line,
+        cause.log,
+        crate::closer::FILED_FOR_RED
     );
     let mut red = crate::incident::Red::new(pid, suite, tip);
     red.names = cause.names.clone();

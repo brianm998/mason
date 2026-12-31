@@ -519,7 +519,21 @@ fn ci_card(d: &Daemon, p: &crate::config::ProjectCfg) -> CiStatus {
     own_full_red(d, p, &mut out);
     follow_verdict(d, p, &push_state, &mut out);
     say_goes_on(d, p, &mut out);
+    if !watch_off {
+        say_untested(d, p, &mut out);
+    }
     out
+}
+
+/// A workflow that keeps failing without testing is named beside the push result, whose state
+/// it does not change (#4813).
+fn say_untested(d: &Daemon, p: &crate::config::ProjectCfg, card: &mut CiStatus) {
+    if let Some(said) = crate::ci_watch::untested_note(d, &p.id) {
+        if !card.line.is_empty() {
+            card.line.push_str(" \u{b7} ");
+        }
+        card.line.push_str(&said);
+    }
 }
 
 /// A red of MASON's own full test (a `suites` schedule: its newest finished run) shows on the
