@@ -331,10 +331,7 @@ pub fn sweep(d: &Arc<Daemon>, pid: ProjectId, project: &str, now: u64) {
     let closed: Vec<Problem> = update(d, project, |b| {
         let mut closed = vec![];
         for p in b.problems.iter_mut().filter(|p| p.status == Status::Open) {
-            let fix = p
-                .fix
-                .and_then(|n| w.tasks.get(&TaskId(n)))
-                .map(|t| t.state);
+            let fix = p.fix.and_then(|n| w.tasks.get(&TaskId(n))).map(|t| t.state);
             if let Some((status, why)) = ended(p, now, fix, shape(&def, &p.suite).as_ref()) {
                 p.status = status;
                 p.why = why;
