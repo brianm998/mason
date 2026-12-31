@@ -236,21 +236,18 @@ val MonitorModel.projectCardContents: List<ProjectCardContent>
 /** A card's title: filter to the project and go Home. */
 fun MonitorModel.showProject(p: String) {
     project = p
-    subscribe?.invoke()
     go(Page.Home)
 }
 
 /** A state tile: that state's page, filtered to the project. */
 fun MonitorModel.openProjectState(p: String, state: String) {
     project = p
-    subscribe?.invoke()
     go(Page.sectionPage(state) ?: Page.Home)
 }
 
 /** "Releases": the Releases page for the project. */
 fun MonitorModel.openProjectReleases(p: String) {
     project = p
-    subscribe?.invoke()
     go(Page.Releases)
 }
 
