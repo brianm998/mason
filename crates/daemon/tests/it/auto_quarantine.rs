@@ -162,6 +162,7 @@ fn the_threshold_the_window_and_the_seen_passing_guard_hold() {
 }
 
 fn set_priority(d: &std::sync::Arc<mason_daemon::Daemon>, task: TaskId, priority: &str) {
+    let owner = d.cfg.owner_names[0].clone();
     let d = d.clone();
     let body = json!({ "priority": priority }).to_string();
     let path = format!("/tasks/{}/priority", task.0);
@@ -175,7 +176,7 @@ fn set_priority(d: &std::sync::Arc<mason_daemon::Daemon>, task: TaskId, priority
                 .method("POST")
                 .uri(path)
                 .header("content-type", "application/json")
-                .header("x-mason-as", "owner")
+                .header("x-mason-as", owner)
                 .body(axum::body::Body::from(body))
                 .unwrap();
             mason_daemon::http::api_router(d)

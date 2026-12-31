@@ -217,6 +217,8 @@ fn scratch(port: u16) -> Value {
 fn only_flaky_tests_leave_the_base_not_red_and_are_listed_apart() {
     let (_s, d) = start_with_suite();
     let port = serve(&d);
+    // Task ids start at 0, which the view's `fix_task` reads as none.
+    file_task(&d, "another");
     let fix = file_task(&d, "flaky: integration b::auto").0;
     quarantined(&d, "b::auto", "mason", fix, None);
     quarantined(&d, "b::mine", "brian", 999_999, None);
