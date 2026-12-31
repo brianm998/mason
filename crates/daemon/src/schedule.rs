@@ -732,11 +732,14 @@ pub fn parse(id: &str, doc: &DocumentMut) -> Result<Vec<Spec>, String> {
 impl ProjectCfg {
     /// The project's recurring jobs (validated when the project loaded).
     pub fn schedules(&self) -> Vec<Spec> {
-        self.overlay_text
-            .parse::<DocumentMut>()
-            .ok()
-            .and_then(|d| parse(&self.id, &d).ok())
-            .unwrap_or_default()
+        self.try_schedules().unwrap_or_default()
+    }
+
+    /// As [`ProjectCfg::schedules`], but `None` when the registration cannot be read, so that
+    /// is not taken for a project with no schedules.
+    pub fn try_schedules(&self) -> Option<Vec<Spec>> {
+        let doc = self.overlay_text.parse::<DocumentMut>().ok()?;
+        parse(&self.id, &doc).ok()
     }
 }
 

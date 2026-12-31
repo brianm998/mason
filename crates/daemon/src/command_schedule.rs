@@ -311,16 +311,29 @@ pub fn view(d: &Daemon, row: &ScheduleRow) -> Value {
     })
 }
 
-/// One alert for each command schedule whose last run failed; it ends with the next success.
+/// Has the registered `project` dropped its command schedule `name`? Not when the project is
+/// unknown or its registration cannot be read.
+fn retired(d: &Daemon, project: &str, name: &str) -> bool {
+    d.project_id_by_name(project)
+        .and_then(|id| d.project(id))
+        .and_then(|p| p.try_schedules())
+        .is_some_and(|specs| !specs.iter().any(|s| s.name == name && s.kind == "command"))
+}
+
+/// One alert for each command schedule whose last run failed; it ends with the next success,
+/// or when the schedule is no longer registered (the row is kept, should it come back).
 pub fn alerts(d: &Daemon) -> Vec<(String, String, String)> {
     d.store
         .schedules()
         .unwrap_or_default()
         .iter()
         .filter(|r| r.kind == "command" && r.failures > 0)
-        .map(|r| {
+        .filter_map(|r| {
             let (project, name) = r.name.split_once('/').unwrap_or(("", &r.name));
-            (
+            if retired(d, project, name) {
+                return None;
+            }
+            Some((
                 format!("schedule-failed:{}", r.name),
                 "failed".to_string(),
                 format!(
@@ -328,7 +341,7 @@ pub fn alerts(d: &Daemon) -> Vec<(String, String, String)> {
                     r.name,
                     log_path(d, project, name).display()
                 ),
-            )
+            ))
         })
         .collect()
 }
