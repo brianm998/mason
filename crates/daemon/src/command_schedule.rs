@@ -311,13 +311,20 @@ pub fn view(d: &Daemon, row: &ScheduleRow) -> Value {
     })
 }
 
-/// Has the registered `project` dropped its command schedule `name`? Not when the project is
-/// unknown or its registration cannot be read.
-fn retired(d: &Daemon, project: &str, name: &str) -> bool {
+/// Has its registered project dropped the schedule of this row? Not for a row of no project,
+/// when the project is unknown or its registration cannot be read, or for a `release-<train>`
+/// row, which the repository may declare without a `[schedule.*]` table.
+pub(crate) fn retired(d: &Daemon, row: &ScheduleRow) -> bool {
+    let Some((project, name)) = row.name.split_once('/') else {
+        return false;
+    };
+    if row.kind == "release" && name.starts_with("release-") {
+        return false;
+    }
     d.project_id_by_name(project)
         .and_then(|id| d.project(id))
         .and_then(|p| p.try_schedules())
-        .is_some_and(|specs| !specs.iter().any(|s| s.name == name && s.kind == "command"))
+        .is_some_and(|specs| !specs.iter().any(|s| s.name == name))
 }
 
 /// One alert for each command schedule whose last run failed; it ends with the next success,
@@ -330,7 +337,7 @@ pub fn alerts(d: &Daemon) -> Vec<(String, String, String)> {
         .filter(|r| r.kind == "command" && r.failures > 0)
         .filter_map(|r| {
             let (project, name) = r.name.split_once('/').unwrap_or(("", &r.name));
-            if retired(d, project, name) {
+            if retired(d, r) {
                 return None;
             }
             Some((
