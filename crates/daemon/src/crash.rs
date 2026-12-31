@@ -70,7 +70,11 @@ impl Crash {
 
     /// The stopping daemon has detached from the host `id`: hold here, if armed for it.
     pub fn detach_point(&self, id: &str) {
-        let held = self.detach.lock().unwrap_or_else(|e| e.into_inner()).clone();
+        let held = self
+            .detach
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .clone();
         if let Some((prefix, hold)) = held {
             if id.starts_with(&prefix) {
                 std::thread::sleep(hold);
