@@ -157,11 +157,12 @@ final class ReleasesPageTests: XCTestCase {
             m.isOwner = owner
             let card = TonightCard(model: m, night: night).background(Color.white)
                 .environment(\.theme, Theme(dark: false, scale: MonitorModel.scaleRange.upperBound))
-                .frame(width: 360)
+            // Offered 360 points and not forced to them: a child that will not wrap draws wider.
             let r = ImageRenderer(content: card)
+            r.proposedSize = ProposedViewSize(width: 360, height: nil)
             r.scale = 1
             let image = try XCTUnwrap(r.cgImage)
-            XCTAssertEqual(image.width, 360)
+            XCTAssertLessThanOrEqual(image.width, 360)
             if let dir = ProcessInfo.processInfo.environment["MASON_SHOT_DIR"] {
                 let png = NSBitmapImageRep(cgImage: image).representation(using: .png, properties: [:])
                 try png?.write(to: URL(fileURLWithPath: dir).appendingPathComponent("releases-tonight-\(owner).png"))
