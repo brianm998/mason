@@ -163,8 +163,8 @@ pub struct Step {
     /// Gate reds in one develop run after which the next submit goes through and the test step
     /// decides. `None`: 3.
     pub submit_gate_reds: Option<u32>,
-    /// The test step's suites the gate runs, besides those whose `check` key is `build` or
-    /// `unit`. Empty: `fmt` and `clippy`.
+    /// The suites the gate runs, and no other: suites of the test step, or ones whose `check` key
+    /// is `build` or `unit`. Empty: `fmt`, `clippy` and every `build` and `unit` suite.
     pub submit_gate_suites: Vec<String>,
     /// For a plugin step: the step type's name, as written in `type = "..."`.
     pub plugin: Option<String>,

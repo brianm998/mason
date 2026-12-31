@@ -2412,8 +2412,10 @@ pub fn health(d: &Daemon) -> Value {
         .lock()
         .unwrap_or_else(|e| e.into_inner())
         .clone();
+    // A removed schedule keeps its row, for its history should it return, but is not listed.
     let sched: Vec<Value> = rows
         .iter()
+        .filter(|r| !crate::command_schedule::retired(d, r))
         .map(|r| {
             json!({
                 "runs_here_line": here.contains(&r.name).then_some(
