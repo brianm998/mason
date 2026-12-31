@@ -191,14 +191,18 @@ fun DetailScreen(model: MonitorModel, page: Page, onOpen: (Page) -> Unit, settin
         when (page) {
             Page.Home -> HomePage(model, onOpen)
             is Page.Task -> TaskPage(model, page.id)
-            Page.Landing -> LandingPage(model)
+            Page.Landing -> LandingPage(model, onOpen)
             Page.Landed -> Text("The landed page opens on the Mac or desktop monitor.", Modifier.padding(16.dp))
             Page.Releases -> ReleasesPage(model, onOpen)
             is Page.Release -> Text("A release build opens on the Mac or desktop monitor.", Modifier.padding(16.dp))
             Page.Downloads -> Text("The downloads page opens on the Mac or desktop monitor.", Modifier.padding(16.dp))
             Page.Usage -> UsagePage(model, onOpen)
             Page.Settings -> settings()
-            is Page.Section -> SectionPage(model, page.name, onOpen)
+            is Page.Section -> when (val r = LandingPages.route(page.name)) {
+                is LandingRoute.Batch -> key(r.id) { PhoneBatchPage(model, r.id, onOpen) }
+                is LandingRoute.Queue -> PhoneQueuePage(model, r.project, onOpen)
+                else -> SectionPage(model, page.name, onOpen)
+            }
             Page.Graph -> CompositionLocalProvider(LocalPageScroll provides scroll) { GraphPage(model, onOpen) }
             Page.Timeline -> TimelinePage(model, onOpen)
             Page.Hosts -> Text("The Hosts page opens on the Mac or desktop monitor.", Modifier.padding(16.dp))
@@ -268,7 +272,11 @@ private fun HomeLanding(model: MonitorModel, open: (Page) -> Unit) {
     MovingList(distinctRows(preview.projects.map { "p:${it.name}" to it }), epoch) { p, _ ->
         Column(Modifier.padding(horizontal = 16.dp, vertical = 4.dp).testTag("home:landing-project:${p.name}")) {
             Text(p.name, style = MaterialTheme.typography.titleSmall)
-            p.batchSummaries.forEach { Text(it, style = MaterialTheme.typography.bodySmall) }
+            p.batchSummaries.forEachIndexed { i, line ->
+                val id = p.batchIds[i]
+                Text(line, Modifier.fillMaxWidth().clickable { open(LandingCards.batchRoute(id)) }.testTag("home:batch:$id").padding(vertical = 4.dp),
+                    style = MaterialTheme.typography.bodySmall)
+            }
             Text("${p.queuedCount} queued", style = MaterialTheme.typography.bodySmall, color = MaterialTheme.colorScheme.onSurfaceVariant)
             p.attentionLines.forEach { Text(it, style = MaterialTheme.typography.bodySmall, color = MaterialTheme.colorScheme.error) }
             MovingList(distinctRows(p.tasks.map { "t:${it.task}" to it }), epoch) { t, _ ->
@@ -361,7 +369,7 @@ private fun SectionPage(model: MonitorModel, name: String, open: (Page) -> Unit)
 
 /** Land now on the lists and the task page: owner devices only, a one-line confirm, then the pending-command label. */
 @Composable
-private fun LandNowButton(model: MonitorModel, target: LandNowTarget, shown: Boolean, modifier: Modifier = Modifier.padding(horizontal = 24.dp), busy: Boolean = false, asks: Boolean = true) {
+internal fun LandNowButton(model: MonitorModel, target: LandNowTarget, shown: Boolean, modifier: Modifier = Modifier.padding(horizontal = 24.dp), busy: Boolean = false, asks: Boolean = true) {
     if (!shown) return
     val pending = model.landNowLabel(target)
     OutlinedButton(onClick = { model.askLandNow(target) }, modifier, enabled = pending == null && !busy) { Text(pending ?: "Land now") }
@@ -375,58 +383,6 @@ private fun LandNowButton(model: MonitorModel, target: LandNowTarget, shown: Boo
         )
     }
 }
-
-@Composable
-private fun LandingPage(model: MonitorModel) {
-    val l = model.landing
-    if (l == null) { PhoneViewLoading(model, AwaitedView.Landing); return }
-    if (l.frozen) Text("Landing is frozen. ${l.note}", Modifier.padding(16.dp), color = MaterialTheme.colorScheme.error)
-    for (m in l.modes) Text(m, Modifier.padding(horizontal = 16.dp, vertical = 2.dp), style = MaterialTheme.typography.bodySmall)
-    MovingList(phoneLandingItems(l), model.project to model.landingFrom) { item, leaving ->
-        when (item) {
-            is PhoneLandingItem.Title -> Heading(item.text)
-            PhoneLandingItem.QueueEmpty -> Text("Nothing is waiting to land.", Modifier.padding(horizontal = 16.dp))
-            is PhoneLandingItem.Queued -> {
-                val r = item.row
-                TaskRowItem(r, model.accountCount) {}
-                LandNowButton(model, LandNowTarget.Task(r.id), model.canAct && "land_now" in r.allowed_actions, asks = !leaving)
-            }
-            is PhoneLandingItem.Batch -> {
-                val b = item.batch
-                Text("Batch #${b.id} · ${mason.monitor.LandingCards.batchSizeText(b)} ${b.phase}${if (b.running) " (running)" else ""}: ${b.tasks.joinToString(" ") { "#$it" }}", Modifier.padding(horizontal = 24.dp, vertical = 2.dp), style = MaterialTheme.typography.bodySmall)
-                LandNowButton(model, LandNowTarget.Batch(b.id), model.canLandNow(b), asks = !leaving)
-            }
-            is PhoneLandingItem.Debt -> {
-                val d = item.debt
-                Text("#${d.task}  ${d.scope}  ${d.status}: ${d.reason}", Modifier.padding(horizontal = 24.dp, vertical = 2.dp), style = MaterialTheme.typography.bodySmall)
-            }
-        }
-    }
-}
-
-/** One thing in the Landing page's lists, headings included, so that they move with what is under them. */
-internal sealed interface PhoneLandingItem {
-    data class Title(val text: String) : PhoneLandingItem
-    data object QueueEmpty : PhoneLandingItem
-    data class Queued(val row: TaskRow) : PhoneLandingItem
-    data class Batch(val batch: BatchLine) : PhoneLandingItem
-    data class Debt(val debt: DebtLine) : PhoneLandingItem
-}
-
-/** The Landing page's queue, batches and debts in reading order, each under a key that says what it is. */
-internal fun phoneLandingItems(l: LandingView): List<Pair<String, PhoneLandingItem>> = distinctRows(buildList {
-    add("h:queue" to PhoneLandingItem.Title("Queue (${l.queue.size})"))
-    if (l.queue.isEmpty()) add("q:none" to PhoneLandingItem.QueueEmpty)
-    for (r in l.queue) add("q:${r.id}" to PhoneLandingItem.Queued(r))
-    if (l.batches.isNotEmpty()) {
-        add("h:batches" to PhoneLandingItem.Title("Batches"))
-        for (b in l.batches) add("b:${b.id}" to PhoneLandingItem.Batch(b))
-    }
-    if (l.debts.isNotEmpty()) {
-        add("h:debts" to PhoneLandingItem.Title("Debts"))
-        for (d in l.debts) add("d:${d.id}" to PhoneLandingItem.Debt(d))
-    }
-})
 
 /** What the phone Releases page draws: the configured trains as cards, then the projects with no train (read-only, no buttons). */
 class PhoneReleases(val cards: List<Releases.Card>, val notSetUp: List<Releases.Card>, val problems: List<String>)

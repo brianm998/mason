@@ -1,5 +1,6 @@
 #!/usr/bin/env bash
 # SPDX-License-Identifier: GPL-3.0-or-later
+# mason: alone
 # s1637 exit test: a codex account with the stand-in CLI replaying the (synthetic) usage-limit
 # fixture is held as a usage limit with the reset time. No real Codex run: none was possible.
 set -euo pipefail

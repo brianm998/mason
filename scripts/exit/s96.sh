@@ -1,5 +1,6 @@
 #!/usr/bin/env bash
 # SPDX-License-Identifier: GPL-3.0-or-later
+# mason: alone
 # s96 exit test: the mascot manifest is enforced and a built MASON.app carries its art.
 #   1. `conformance mascot --check` passes; fails on a removed listed file and on an unlisted one;
 #   2. the Swift and Compose tests load every id (skipped when swift/gradle are missing);

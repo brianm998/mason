@@ -1,5 +1,6 @@
 #!/usr/bin/env bash
 # SPDX-License-Identifier: GPL-3.0-or-later
+# mason: alone
 # s2221 exit test (task #2175): the zone-heading double-click tests exist in both clients and pass.
 set -euo pipefail
 cd "$(dirname "$0")/../.."

@@ -1,5 +1,6 @@
 #!/usr/bin/env bash
 # SPDX-License-Identifier: GPL-3.0-or-later
+# mason: alone
 # s2241 exit test: the Compose LLM Providers page words and its core tests.
 set -euo pipefail
 cd "$(dirname "$0")/../.."

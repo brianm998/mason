@@ -1,5 +1,6 @@
 #!/usr/bin/env bash
 # SPDX-License-Identifier: GPL-3.0-or-later
+# mason: alone
 # s1605 exit test (#1572): the Compose batch view, batch history and debt page. LandingPagesTest
 # holds the fixtures shared with the Swift detail pages: history paging, debt row text, the split
 # tree and action visibility. Skipped when java or gradle is missing, or with MASON_SKIP_COMPOSE.

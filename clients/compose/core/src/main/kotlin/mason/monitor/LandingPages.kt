@@ -1,6 +1,7 @@
 // SPDX-License-Identifier: GPL-3.0-or-later
 package mason.monitor
 
+import mason.v1.BatchCi
 import mason.v1.BatchDetail
 import mason.v1.BatchHistory
 import mason.v1.BatchHistoryLine
@@ -168,6 +169,39 @@ object LandingPages {
         if (s.activity.isNotEmpty()) add(s.activity)
         if (s.done > 0) add(if (s.total == 0L) "${s.done} tests" else "${s.done} of ${if (s.total_expected) "~" else ""}${s.total} tests")
     }.joinToString(" · ")
+
+    /** Each CI workflow's jobs, or "queued for a runner" while none has started. */
+    fun ciText(ci: BatchCi): String {
+        val parts = ci.workflows.map { w ->
+            val total = w.queued + w.running + w.passed + w.failed
+            if (w.running + w.passed + w.failed == 0) {
+                "${w.workflow}: queued for a runner"
+            } else {
+                "${w.workflow}: $total jobs · ${w.queued} queued · ${w.running} running · ${w.passed} passed" +
+                    if (w.failed > 0) " · ${w.failed} failed" else ""
+            }
+        }
+        return "CI: " + (if (parts.isEmpty()) "queued for a runner" else parts.joinToString("; "))
+    }
+
+    private val stepOf = Regex("^step (\\d+) of (\\d+)")
+    private val cratesOf = Regex(", (\\d+) of (\\d+) crates")
+
+    /**
+     * How far a suite's "step K of N (name)" activity has got, 0..1: the steps before K are done, and
+     * "A of B crates" says how much of step K is. Null for any other activity ("running").
+     */
+    fun stepFraction(activity: String): Double? {
+        val m = stepOf.find(activity) ?: return null
+        val k = m.groupValues[1].toDouble()
+        val n = m.groupValues[2].toDouble()
+        if (n <= 0.0 || k < 1.0 || k > n) return null
+        val u = cratesOf.find(activity)
+        val inner = if (u != null && u.groupValues[2].toDouble() > 0.0) {
+            minOf(u.groupValues[1].toDouble() / u.groupValues[2].toDouble(), 1.0)
+        } else 0.0
+        return (k - 1 + inner) / n
+    }
 
     // ---- batch page tasks ----
 

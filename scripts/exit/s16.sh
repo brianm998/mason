@@ -1,5 +1,6 @@
 #!/usr/bin/env bash
 # SPDX-License-Identifier: GPL-3.0-or-later
+# mason: alone
 # Stage 16 exit test: self-reload and updates, against the real masond.
 #  1. An update while a fake-agent session runs: the daemon is replaced by exec
 #     (same pid), the session's step host is the very same process, the task lands

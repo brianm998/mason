@@ -1,5 +1,6 @@
 #!/usr/bin/env bash
 # SPDX-License-Identifier: GPL-3.0-or-later
+# mason: alone
 # s3073 exit test: the Compose desktop monitor's testing pause dialog and banner (#2816). Gradle is the
 # only thing that can run the Compose unit and offscreen render tests, so this is a script and not a cargo test.
 set -euo pipefail

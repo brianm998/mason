@@ -1,5 +1,6 @@
 #!/usr/bin/env bash
 # SPDX-License-Identifier: GPL-3.0-or-later
+# mason: alone
 # s2282 exit test (task #2221): the Compose sidebar's task rows are task cards at the panel's width. The pure
 # parts (the card's pieces from a row, the meta line's give-way order) pass their core JVM tests, and the
 # sidebar card's offscreen Compose tests and the shared card's tests pass.

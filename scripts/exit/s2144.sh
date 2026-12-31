@@ -1,5 +1,6 @@
 #!/usr/bin/env bash
 # SPDX-License-Identifier: GPL-3.0-or-later
+# mason: alone
 # s2144 exit test: the Compose monitor has the Intake page, the parity gate passes with `intake`
 # done in swift and compose, and the Compose core tests (IntakeTest) pass.
 set -euo pipefail

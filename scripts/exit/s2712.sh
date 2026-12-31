@@ -1,5 +1,6 @@
 #!/usr/bin/env bash
 # SPDX-License-Identifier: GPL-3.0-or-later
+# mason: alone
 # Node job cleanup leaves an unrelated Gradle daemon running.
 set -euo pipefail
 

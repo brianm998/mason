@@ -755,18 +755,7 @@ fun batchText(b: mason.v1.BatchLine): String {
 }
 
 /** The CI line under a batch: per workflow "pr-gate: 11 jobs · 1 queued · 2 running · 7 passed". */
-fun batchCiText(ci: mason.v1.BatchCi): String {
-    val parts = ci.workflows.map { w ->
-        val total = w.queued + w.running + w.passed + w.failed
-        if (w.running + w.passed + w.failed == 0) {
-            "${w.workflow}: queued for a runner"
-        } else {
-            "${w.workflow}: $total jobs · ${w.queued} queued · ${w.running} running · ${w.passed} passed" +
-                if (w.failed > 0) " · ${w.failed} failed" else ""
-        }
-    }
-    return "CI: " + (if (parts.isEmpty()) "queued for a runner" else parts.joinToString("; "))
-}
+fun batchCiText(ci: mason.v1.BatchCi): String = mason.monitor.LandingPages.ciText(ci)
 
 fun batchCiFailed(ci: mason.v1.BatchCi): Boolean = ci.workflows.any { it.failed > 0 }
 
@@ -1118,24 +1107,8 @@ fun batchSuiteCount(s: mason.v1.BatchSuiteProgress): String {
     return "${grouped(s.done)} of ${if (s.total_expected) "~" else ""}${grouped(s.total)} tests"
 }
 
-private val stepOf = Regex("^step (\\d+) of (\\d+)")
-private val cratesOf = Regex(", (\\d+) of (\\d+) crates")
-
-/**
- * How far a suite's "step K of N (name)" activity has got, 0..1: the steps before K are done, and
- * "A of B crates" says how much of step K is. Null for any other activity ("running").
- */
-fun batchStepFraction(activity: String): Double? {
-    val m = stepOf.find(activity) ?: return null
-    val k = m.groupValues[1].toDouble()
-    val n = m.groupValues[2].toDouble()
-    if (n <= 0.0 || k < 1.0 || k > n) return null
-    val u = cratesOf.find(activity)
-    val inner = if (u != null && u.groupValues[2].toDouble() > 0.0) {
-        minOf(u.groupValues[1].toDouble() / u.groupValues[2].toDouble(), 1.0)
-    } else 0.0
-    return (k - 1 + inner) / n
-}
+/** [mason.monitor.LandingPages.stepFraction]. */
+fun batchStepFraction(activity: String): Double? = mason.monitor.LandingPages.stepFraction(activity)
 
 /** The step bar of a batch's first suite that reports a step; null when none does. */
 fun batchStepBar(g: LandingBatchGroup): Double? =
