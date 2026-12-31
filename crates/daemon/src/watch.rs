@@ -3,8 +3,10 @@
 //! The stall watcher: a suite, a command step or a `mason run` child whose
 //! process tree has gone silent. Processes under a test run are sometimes left
 //! stopped (state `T`), and the run then sits until its time limit with its slot
-//! held. Two rules, each off at zero:
+//! held. Three rules, each off at zero:
 //!
+//! * no new output for `dump_after`, whatever the CPU does: once per run, a stack
+//!   dump of the busiest processes is saved beside the log (`stacks.rs`, s4860);
 //! * silent for `cont_after` with a stopped process in the tree: SIGCONT every
 //!   stopped process (counted);
 //! * silent for `kill_after`: the tree is killed, unless a member of it is
@@ -30,11 +32,12 @@ use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
-/// The two project keys, in milliseconds. Zero turns a rule off.
+/// The project's stall keys, in milliseconds. Zero turns a rule off.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub struct Thresholds {
     pub cont_after_ms: u64,
     pub kill_after_ms: u64,
+    pub dump_after_ms: u64,
 }
 
 impl Thresholds {
@@ -42,10 +45,16 @@ impl Thresholds {
         Thresholds {
             cont_after_ms: cont_after.as_millis() as u64,
             kill_after_ms: kill_after.as_millis() as u64,
+            dump_after_ms: 0,
         }
     }
+    /// With the stack dump after `dump_after` without output (`dump_after_s`).
+    pub fn with_dump(mut self, dump_after: Duration) -> Thresholds {
+        self.dump_after_ms = dump_after.as_millis() as u64;
+        self
+    }
     pub fn off(&self) -> bool {
-        self.cont_after_ms == 0 && self.kill_after_ms == 0
+        self.cont_after_ms == 0 && self.kill_after_ms == 0 && self.dump_after_ms == 0
     }
 }
 
@@ -58,6 +67,9 @@ pub struct State {
     cpu: Option<u64>,
     bytes: u64,
     last_cont: Option<u64>,
+    /// The last new output, or the end of the last hold: CPU does not move it.
+    last_output: u64,
+    dumped: bool,
 }
 
 impl State {
@@ -68,12 +80,15 @@ impl State {
             cpu: None,
             bytes: 0,
             last_cont: None,
+            last_output: now,
+            dumped: false,
         }
     }
     /// A spawn hold (syspolicyd down) is on: the time is not silence, so the clock restarts.
     pub fn hold(&mut self, now: u64) {
         self.last_progress = now;
         self.real_progress = now;
+        self.last_output = now;
     }
     /// Milliseconds with no progress, as of the last reading.
     pub fn silent_ms(&self, now: u64) -> u64 {
@@ -89,6 +104,8 @@ pub enum Action {
     Kill(u64),
     /// Silent long enough to kill, but a member waits on a lease: spared.
     Spared,
+    /// No output for this many ms: save the tree's stacks (once per run).
+    Dump(u64),
 }
 
 /// One reading of the tree under `root`. `bytes` is the output so far;
@@ -112,14 +129,23 @@ pub fn tick(
         st.last_progress = now;
         st.real_progress = now;
     }
+    if bytes != st.bytes {
+        st.last_output = now;
+    }
     st.cpu = Some(cpu);
     st.bytes = bytes;
     // A hold restarts the silence clock; the spared count still marks a hold that
     // covered a silence long enough to kill.
     if tree.iter().any(|p| waiting.contains(&p.pid)) {
         st.last_progress = now;
+        st.last_output = now;
         let quiet = now.saturating_sub(st.real_progress);
         return (th.kill_after_ms > 0 && quiet >= th.kill_after_ms).then_some(Action::Spared);
+    }
+    let unheard = now.saturating_sub(st.last_output);
+    if th.dump_after_ms > 0 && unheard >= th.dump_after_ms && !st.dumped {
+        st.dumped = true;
+        return Some(Action::Dump(unheard));
     }
     let silent = st.silent_ms(now);
     let stopped: Vec<u32> = tree.iter().filter(|p| p.stopped).map(|p| p.pid).collect();
@@ -146,13 +172,16 @@ pub fn unheld(pids: Vec<u32>, held: &HashSet<u32>) -> Vec<u32> {
 
 /// "no output or CPU for 30 min" (seconds when under a minute).
 pub fn stalled_text(silent_ms: u64) -> String {
-    let s = silent_ms / 1000;
-    let n = if s >= 60 {
+    format!("stalled: no output or CPU for {}", span_text(silent_ms))
+}
+
+fn span_text(ms: u64) -> String {
+    let s = ms / 1000;
+    if s >= 60 {
         format!("{} min", s / 60)
     } else {
         format!("{s} s")
-    };
-    format!("stalled: no output or CPU for {n}")
+    }
 }
 
 /// SIGCONT one process. False when it could not be signalled.
@@ -173,6 +202,8 @@ pub struct Watch {
     done: Arc<AtomicBool>,
     thread: std::thread::Thread,
     stalled: Arc<Mutex<Option<String>>>,
+    /// Locked while a dump is taken, so a reader waits for one in progress.
+    stacks: Arc<Mutex<Option<String>>>,
     d: Arc<Daemon>,
     host: String,
     log: PathBuf,
@@ -181,7 +212,7 @@ pub struct Watch {
 impl Watch {
     /// Watch the child of step host `host_id` (its pid is read from the host's own
     /// record) with `log` as its output. `note` is told what was done. `None` when
-    /// both rules are off.
+    /// every rule is off.
     pub fn start(
         d: &Arc<Daemon>,
         host_id: &str,
@@ -194,6 +225,7 @@ impl Watch {
         }
         let done = Arc::new(AtomicBool::new(false));
         let stalled = Arc::new(Mutex::new(None));
+        let stacks = Arc::new(Mutex::new(None));
         if th.kill_after_ms > 0 {
             d.watched
                 .lock()
@@ -207,6 +239,7 @@ impl Watch {
             host_id.to_string(),
         );
         let watched_log = log.clone();
+        let stacks2 = stacks.clone();
         let thread = std::thread::spawn(move || {
             // A panic is recorded and the watch starts over: a dead watcher never kills its hung
             // step (#2926).
@@ -260,6 +293,26 @@ impl Watch {
                                 mason_step_host::client::stop_or_reap(&dir, 1000, "daemon");
                                 return;
                             }
+                            Some(Action::Dump(unheard)) => {
+                                let mut slot = stacks2.lock().unwrap_or_else(|e| e.into_inner());
+                                let cmd = d2.cfg.dump_cmd.as_deref();
+                                let Some(path) = crate::stacks::dump(cmd, &procs, root, &log)
+                                else {
+                                    tracing::warn!(host = %id, "no stack dump could be saved");
+                                    continue;
+                                };
+                                let said = format!("no output for {}", span_text(unheard));
+                                let text = format!("{said}; stack saved to {}", path.display());
+                                tracing::warn!(host = %id, "{text}");
+                                let frames = std::fs::read_to_string(&path)
+                                    .map(|t| crate::stacks::excerpt(&t))
+                                    .unwrap_or_default();
+                                *slot = Some(format!(
+                                    "{text}. Frames of the main or test thread then:\n```\n{frames}\n```\n"
+                                ));
+                                drop(slot);
+                                note(text);
+                            }
                             Some(Action::Spared) => {
                                 d2.stall_spared.fetch_add(1, Ordering::SeqCst);
                             }
@@ -281,6 +334,7 @@ impl Watch {
             done,
             thread: thread.thread().clone(),
             stalled,
+            stacks,
             d: d.clone(),
             host: host_id.to_string(),
             log: watched_log,
@@ -290,6 +344,14 @@ impl Watch {
     /// Why the watcher killed the tree, if it did.
     pub fn stalled(&self) -> Option<String> {
         self.stalled
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .clone()
+    }
+
+    /// What feedback says of the stack dump, if one was saved; waits for one being taken.
+    pub fn stacks(&self) -> Option<String> {
+        self.stacks
             .lock()
             .unwrap_or_else(|e| e.into_inner())
             .clone()
@@ -329,6 +391,7 @@ mod tests {
     const TH: Thresholds = Thresholds {
         cont_after_ms: 100,
         kill_after_ms: 300,
+        dump_after_ms: 0,
     };
 
     #[test]
@@ -374,6 +437,7 @@ mod tests {
         let th = Thresholds {
             cont_after_ms: 0,
             kill_after_ms: 100,
+            dump_after_ms: 0,
         };
         assert_eq!(tick(&mut st, &th, 90, &a, 10, 0, &none), None);
         // CPU moved at 150: the silence starts over.
@@ -438,6 +502,7 @@ mod tests {
         let th = Thresholds {
             cont_after_ms: 0,
             kill_after_ms: 300,
+            dump_after_ms: 0,
         };
         tick(&mut st, &th, 0, &procs, 10, 0, &held);
         assert_eq!(
@@ -467,6 +532,7 @@ mod tests {
         let only_kill = Thresholds {
             cont_after_ms: 0,
             kill_after_ms: 300,
+            dump_after_ms: 0,
         };
         assert_eq!(
             tick(
@@ -496,6 +562,7 @@ mod tests {
         let th = Thresholds {
             cont_after_ms: 0,
             kill_after_ms: 300,
+            dump_after_ms: 0,
         };
         let procs = [p(10, 1, 5, false), p(11, 10, 0, true)];
         for held in [HashSet::from([11]), HashSet::from([10])] {
@@ -533,6 +600,53 @@ mod tests {
         assert_eq!(
             tick(&mut st, &TH, 300, &plain, 10, 0, &none),
             Some(Action::Kill(300))
+        );
+    }
+
+    #[test]
+    fn a_dump_comes_once_after_silence_in_output_although_cpu_moves() {
+        let th = Thresholds::default().with_dump(Duration::from_millis(100));
+        let none = HashSet::new();
+        let mut st = State::new(0);
+        let mut at = |now, cpu, bytes| {
+            let procs = [p(10, 1, cpu, false)];
+            tick(&mut st, &th, now, &procs, 10, bytes, &none)
+        };
+        assert_eq!(at(0, 1, 3), None);
+        assert_eq!(at(99, 2, 3), None);
+        assert_eq!(at(100, 3, 3), Some(Action::Dump(100)));
+        assert_eq!(at(500, 4, 3), None);
+        // Once per run: not again after new output either.
+        assert_eq!(at(600, 5, 9), None);
+        assert_eq!(at(900, 6, 9), None);
+    }
+
+    #[test]
+    fn held_time_does_not_count_toward_a_dump() {
+        let th = Thresholds::default().with_dump(Duration::from_millis(100));
+        let procs = [p(10, 1, 5, false), p(11, 10, 0, false)];
+        let (none, held) = (HashSet::new(), HashSet::from([11]));
+        let mut st = State::new(0);
+        assert_eq!(tick(&mut st, &th, 0, &procs, 10, 0, &none), None);
+        assert_eq!(tick(&mut st, &th, 500, &procs, 10, 0, &held), None);
+        assert_eq!(tick(&mut st, &th, 599, &procs, 10, 0, &none), None);
+        st.hold(650); // a spawn hold restarts the clock too
+        assert_eq!(tick(&mut st, &th, 749, &procs, 10, 0, &none), None);
+        assert_eq!(
+            tick(&mut st, &th, 750, &procs, 10, 0, &none),
+            Some(Action::Dump(100))
+        );
+    }
+
+    #[test]
+    fn zero_turns_the_dump_off() {
+        let th = Thresholds::new(Duration::ZERO, Duration::from_secs(9)).with_dump(Duration::ZERO);
+        let procs = [p(10, 1, 5, false)];
+        let mut st = State::new(0);
+        tick(&mut st, &th, 0, &procs, 10, 0, &HashSet::new());
+        assert_eq!(
+            tick(&mut st, &th, 8_000, &procs, 10, 0, &HashSet::new()),
+            None
         );
     }
 }

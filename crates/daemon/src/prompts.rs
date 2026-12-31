@@ -1091,6 +1091,7 @@ mod tests {
             agent_idle_stop: Duration::ZERO,
             cont_after: Duration::ZERO,
             kill_after: Duration::ZERO,
+            dump_after: Duration::ZERO,
             test_timeout: Duration::from_secs(1),
             auto_retry: true,
             diagnose: true,

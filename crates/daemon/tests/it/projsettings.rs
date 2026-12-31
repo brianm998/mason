@@ -329,6 +329,7 @@ fn every_writable_key_sets_and_unsets_with_comments_intact() {
         ("step_timeout_s", json!(300)),
         ("agent_idle_stop_s", json!(0)),
         ("cont_after_s", json!(60)),
+        ("dump_after_s", json!(0)),
         ("auto_retry", json!(false)),
         ("hold_back_ignore", json!(["a"])),
         ("park_extra", json!(2)),

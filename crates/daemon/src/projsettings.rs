@@ -280,6 +280,7 @@ pub static KEYS: &[K] = &[
     ),
     k("cont_after_s", "limits", Int(1, NOLIM), "0", Plain, Step),
     k("kill_after_s", "limits", Int(1, NOLIM), "0", Plain, Step),
+    k("dump_after_s", "limits", Int(0, NOLIM), "600", Plain, Step),
     k("auto_retry", "limits", Bool, "true", Plain, Live),
     k(
         "priority_jumps_progress",
