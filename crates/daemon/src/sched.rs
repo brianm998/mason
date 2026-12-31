@@ -601,6 +601,27 @@ pub fn needs_of(uses: &BTreeMap<String, u32>, account: Option<&str>) -> Needs {
 #[derive(Debug, PartialEq, Eq)]
 pub struct Cancelled;
 
+/// What the broker holds for one task ([`Broker::task_standing`]).
+#[derive(Clone, Debug, Default)]
+pub struct TaskStanding {
+    /// Its oldest waiting request.
+    pub queued: Option<QueuedPlace>,
+    /// Its granted leases, one line each.
+    pub held: Vec<String>,
+    /// Its waiting requests, one line each.
+    pub waiting: Vec<String>,
+}
+
+/// Where a waiting request is in line.
+#[derive(Clone, Debug)]
+pub struct QueuedPlace {
+    pub class: String,
+    /// 1 is next.
+    pub place: usize,
+    pub since_ms: u64,
+    pub why: String,
+}
+
 /// A task's `mason run` lease found when its step ended (s688).
 #[derive(Clone, Debug)]
 pub struct TaskLease {
@@ -842,6 +863,9 @@ struct State {
     /// Adopted host entries a recovered step took over: its lease owns them now, and
     /// releases them; the sweep for ended hosts leaves them alone.
     host_owned: HashSet<u64>,
+    /// The task of each request made through `acquire` that is still held or waiting. Unlike
+    /// `by_task`, a later request of the task does not take an earlier one's place (#4812).
+    asked: HashMap<u64, TaskId>,
     /// The task a `mason run` lease was opened for, when it names one.
     lease_tasks: HashMap<u64, TaskId>,
     /// Requests that keep a lease their own caller holds from being released until they end
@@ -1159,6 +1183,8 @@ pub struct Broker {
     pass_count: std::sync::atomic::AtomicUsize,
     /// A waiter's pass interval in ms.
     tick_ms: std::sync::atomic::AtomicU64,
+    /// The least time between two tellings of a wait (#4812).
+    say_every_ms: std::sync::atomic::AtomicU64,
     /// The heat shed has work stopped (`shed.rs`): a power or speed limit keeps holding new
     /// work then, even with the CPU quiet, so stopping the heat does not let more in.
     shed_holding: std::sync::atomic::AtomicBool,
@@ -1736,6 +1762,7 @@ impl Broker {
                 cpu_max: cfg.compile_cpu_max,
                 cpu,
                 cpu_busy: None,
+                asked: HashMap::new(),
                 lease_tasks: HashMap::new(),
                 self_waits: BTreeMap::new(),
                 deadlocks_logged: BTreeSet::new(),
@@ -1792,6 +1819,7 @@ impl Broker {
             cpu_held_ms: Default::default(),
             pass_count: Default::default(),
             tick_ms: std::sync::atomic::AtomicU64::new(100),
+            say_every_ms: std::sync::atomic::AtomicU64::new(60_000),
             shed_holding: std::sync::atomic::AtomicBool::new(false),
             #[cfg(test)]
             probe_hook: Mutex::new(None),
@@ -4393,6 +4421,11 @@ impl Broker {
             let id = st.ledger.submit(rank, needs.clone(), label, asked_ms);
             st.ledger.set_expected(id, expected_ms);
             st.meta.insert(id, Meta::Task);
+            {
+                let State { asked, ledger, .. } = &mut *st;
+                asked.retain(|i, _| ledger.holds(*i) || ledger.is_waiting(*i));
+                asked.insert(id, task);
+            }
             if let Some(h) = hop {
                 st.hops.insert(id, h);
             }
@@ -4417,7 +4450,8 @@ impl Broker {
             task,
             armed: true,
         };
-        let mut announced = false;
+        // What the caller was last told, and when the explanation was last looked at.
+        let mut told: Option<(String, Instant)> = None;
         let mut last_check = Instant::now();
         loop {
             // The check and the wait share one hold of the lock, so a release
@@ -4456,7 +4490,9 @@ impl Broker {
                     return Err(Cancelled);
                 }
             }
-            if !announced {
+            let again =
+                Duration::from_millis(self.say_every_ms.load(std::sync::atomic::Ordering::Relaxed));
+            if told.as_ref().is_none_or(|(_, at)| at.elapsed() >= again) {
                 let (floor, free) = self.memory_gate(&mut st);
                 let now = crate::daemon::now_ms();
                 let gate = self.cpu_gate(&mut st);
@@ -4468,10 +4504,12 @@ impl Broker {
                     .unwrap_or_else(|| "Waiting for resources".into());
                 let class = waits.waits.get(&id).map(|w| w.class());
                 drop(st);
-                announced = true;
-                self.say_class(task, class);
-                on_wait(&text);
-                self.say_class(task, None);
+                if told.as_ref().is_none_or(|(t, _)| *t != text) {
+                    self.say_class(task, class);
+                    on_wait(&text);
+                    self.say_class(task, None);
+                }
+                told = Some((text, Instant::now()));
                 continue;
             }
             if last_check.elapsed() > Duration::from_millis(400) {
@@ -4750,6 +4788,56 @@ impl Broker {
         self.cv.notify_all();
     }
 
+    /// What the broker holds for `task` now: every request of it, whichever took its place in
+    /// `by_task`.
+    pub fn task_standing(&self, task: TaskId) -> TaskStanding {
+        let mut st = lock(&self.st);
+        let (floor, free) = self.memory_gate(&mut st);
+        let now = crate::daemon::now_ms();
+        let gate = self.cpu_gate(&mut st);
+        let waits = st.ledger.waits_gated(now, free, floor, gate);
+        let snap = st.ledger.snapshot();
+        let ids: HashSet<u64> = st
+            .asked
+            .iter()
+            .chain(st.lease_tasks.iter())
+            .filter(|(_, t)| **t == task)
+            .map(|(id, _)| *id)
+            .chain(st.by_task.get(&task).copied())
+            .collect();
+        let line = |label: &str, needs: &Needs| {
+            let uses: Vec<String> = needs
+                .amounts
+                .iter()
+                .map(|(k, n)| format!("{k}={n}"))
+                .collect();
+            format!("{label} ({})", uses.join(" "))
+        };
+        let mut out = TaskStanding {
+            held: snap
+                .holders
+                .iter()
+                .filter(|h| ids.contains(&h.id))
+                .map(|h| line(&h.label, &h.needs))
+                .collect(),
+            ..Default::default()
+        };
+        for r in snap.waiting.iter().filter(|r| ids.contains(&r.id)) {
+            out.waiting.push(line(&r.label, &r.needs));
+            if out.queued.as_ref().is_some_and(|q| q.since_ms <= r.since) {
+                continue;
+            }
+            let wait = waits.waits.get(&r.id);
+            out.queued = Some(QueuedPlace {
+                class: wait.map_or_else(|| "resources".into(), |w| w.class()),
+                place: wait.map_or(1, |w| w.position),
+                since_ms: r.since,
+                why: wait.map_or_else(|| "Waiting for resources".into(), |w| explain(w, now)),
+            });
+        }
+        out
+    }
+
     /// Does this task have a lease, waiting or held?
     pub fn has_lease(&self, task: TaskId) -> bool {
         lock(&self.st).by_task.contains_key(&task)
@@ -4771,6 +4859,12 @@ impl Broker {
     }
 
     /// Test seams for the shared pass.
+    #[cfg(test)]
+    fn set_say_every_for_test(&self, d: Duration) {
+        self.say_every_ms
+            .store(d.as_millis() as u64, std::sync::atomic::Ordering::Relaxed);
+    }
+
     #[cfg(test)]
     fn set_tick_for_test(&self, d: Duration) {
         self.tick_ms
@@ -6268,10 +6362,12 @@ impl Broker {
         let gate = self.cpu_gate(&mut st);
         let waits = st.ledger.waits_gated(now, free, floor, gate);
         let snap = st.ledger.snapshot_at(now);
+        // `asked` first: the monitor names the task of every waiting request.
         let task_of: HashMap<u64, u64> = st
-            .by_task
+            .asked
             .iter()
-            .map(|(t, id)| (*id, t.0))
+            .map(|(id, t)| (*id, t.0))
+            .chain(st.by_task.iter().map(|(t, id)| (*id, t.0)))
             .chain(st.lease_tasks.iter().map(|(id, t)| (*id, t.0)))
             .collect();
         let kind = |k: Kind| match k {
@@ -6712,6 +6808,63 @@ pub(crate) mod tests {
         if let Some(old) = Instant::now().checked_sub(PASS_EVERY * 2) {
             assert!(pass_due(Some(old)));
         }
+    }
+
+    /// #4812: the wait is told again when its explanation changes, and a later request of the
+    /// task does not make the broker forget the one still waiting.
+    #[test]
+    fn a_waiting_request_is_told_again_and_stays_its_tasks() {
+        let dir = tempfile::tempdir().unwrap();
+        let b = host_broker(dir.path());
+        b.set_say_every_for_test(Duration::from_millis(1));
+        let rank = |t: u64| Rank::new(false, 1, 2, t, t, false);
+        let suite = || Needs::of(&[("test-suite", 1)]);
+        let holder = b
+            .acquire(TaskId(1), "#1", rank(1), suite(), &|| true, &mut |_| {})
+            .unwrap();
+        let (tx, rx) = std::sync::mpsc::channel::<String>();
+        let waiter = |task: u64, rank: Rank, tx: std::sync::mpsc::Sender<String>| {
+            let b = b.clone();
+            std::thread::spawn(move || {
+                let needs = Needs::of(&[("test-suite", 1)]);
+                drop(
+                    b.acquire(TaskId(task), "w", rank, needs, &|| true, &mut |why| {
+                        let _ = tx.send(why.to_string());
+                    }),
+                );
+            })
+        };
+        let late = waiter(5, rank(5), tx);
+        let first = rx.recv().unwrap();
+        assert_eq!(b.task_standing(TaskId(5)).queued.map(|q| q.place), Some(1));
+        let early = waiter(2, rank(2), std::sync::mpsc::channel().0);
+        let second = loop {
+            let text = rx.recv().unwrap();
+            if text != first {
+                break text;
+            }
+        };
+        assert_ne!(first, second);
+        // The agent's own slot takes the task's place in `by_task`, and goes back.
+        let agent = b
+            .acquire(
+                TaskId(5),
+                "#5",
+                rank(5),
+                Needs::of(&[("compile", 1)]),
+                &|| true,
+                &mut |_| {},
+            )
+            .unwrap();
+        assert_eq!(b.task_standing(TaskId(5)).held.len(), 1);
+        drop(agent);
+        let standing = b.task_standing(TaskId(5));
+        assert!(standing.held.is_empty());
+        assert_eq!(standing.queued.map(|q| q.place), Some(2));
+        drop(holder);
+        early.join().unwrap();
+        late.join().unwrap();
+        assert!(b.task_standing(TaskId(5)).queued.is_none());
     }
 
     #[test]

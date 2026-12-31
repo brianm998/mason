@@ -147,6 +147,8 @@ impl ResumeRecord {
     }
 }
 
+type Watcher = (Arc<dyn Probe>, Arc<dyn Time>);
+
 #[derive(Default)]
 struct FactsInner {
     ttl_s: Option<u64>,
@@ -158,6 +160,8 @@ struct FactsInner {
     /// A wait ended: the next model turn is the resume it caused.
     mark: Option<(&'static str, u64, bool)>,
     pending: Option<Arc<Pending>>,
+    /// What watches the pending check of a fresh continuation.
+    watcher: Option<Watcher>,
     /// Where the last turn is kept, and the clock that says when a turn happens.
     keep: Option<(PathBuf, Arc<dyn Time>)>,
     last_turn: Option<LastTurn>,
@@ -303,15 +307,20 @@ impl Facts {
         self.lock().mark = Some((kind, gap_ms, restart));
     }
 
-    fn set_pending(&self, p: Arc<Pending>) {
-        self.lock().pending = Some(p);
+    fn set_pending(&self, p: Arc<Pending>, watcher: Option<Watcher>) {
+        let mut g = self.lock();
+        g.pending = Some(p);
+        g.watcher = watcher;
     }
 
     /// The check a fresh continuation waits for, taken: its name, scope and reply text.
     /// Waits while `still_open` says the step is wanted; `None` when it is not, or when no
     /// check was left pending.
     pub fn await_fresh(&self, still_open: &dyn Fn() -> bool) -> Option<Finished> {
-        let p = self.lock().pending.clone()?;
+        let (p, watcher) = {
+            let g = self.lock();
+            (g.pending.clone()?, g.watcher.clone())
+        };
         loop {
             if let Some(f) = p.take_if_done(Duration::from_secs(2)) {
                 self.lock().pending = None;
@@ -320,8 +329,38 @@ impl Facts {
             if !still_open() {
                 return None;
             }
+            // No second start here: the new session is told and asks again.
+            if let Some((probe, time)) = &watcher {
+                if p.orphaned(&**probe, &**time) {
+                    let holds = probe.holds();
+                    tracing::warn!(check = %p.name, %holds, "the check has nothing left to start it");
+                    probe.abandon();
+                    self.lock().pending = None;
+                    return Some(Finished {
+                        name: p.name.clone(),
+                        scope: p.scope.clone(),
+                        passed: None,
+                        text: lost_text(&holds, false),
+                    });
+                }
+            }
         }
     }
+}
+
+/// What the agent is told of a check that was given up.
+fn lost_text(holds: &str, twice: bool) -> String {
+    format!(
+        "The check could not be run{}: for {} min it had no command, no lease and no request \
+         waiting in the broker ({holds}). This is a fault of MASON, not of your change. Call \
+         `run_check` again.",
+        if twice {
+            ", and neither could the one started in its place"
+        } else {
+            ""
+        },
+        ORPHAN_AFTER.as_secs() / 60
+    )
 }
 
 /// The facts of one step run's session, made on first use.
@@ -355,6 +394,12 @@ pub struct Pending {
     result: Mutex<Option<CheckRun>>,
     cv: Condvar,
     taken: AtomicBool,
+    /// The call, to start it again.
+    call: (String, CheckScope),
+    /// This run is the second: the first was given up.
+    again: bool,
+    /// Since when every look found nothing, and when the last look was.
+    watch: Mutex<(Option<u64>, Option<u64>)>,
 }
 
 impl Pending {
@@ -369,6 +414,30 @@ impl Pending {
             self.taken.store(true, Ordering::SeqCst);
         }
         r
+    }
+
+    /// Has the check had nothing at all for [`ORPHAN_AFTER`], by `time`?
+    fn orphaned(&self, probe: &dyn Probe, time: &dyn Time) -> bool {
+        let now = time.now_ms();
+        let mut w = self.watch.lock().unwrap_or_else(|e| e.into_inner());
+        if w.1
+            .is_some_and(|t| now.saturating_sub(t) < LOOK_EVERY.as_millis() as u64)
+        {
+            return false;
+        }
+        w.1 = Some(now);
+        let nothing = probe.standing() == Standing::Nothing
+            && self
+                .result
+                .lock()
+                .unwrap_or_else(|e| e.into_inner())
+                .is_none();
+        if !nothing {
+            w.0 = None;
+            return false;
+        }
+        let since = *w.0.get_or_insert(now);
+        now.saturating_sub(since) >= ORPHAN_AFTER.as_millis() as u64
     }
 
     fn take_if_done(&self, limit: Duration) -> Option<Finished> {
@@ -432,6 +501,46 @@ impl Time for RealTime {
     }
 }
 
+/// Where the check in hand stands now, from the daemon's live view (#4812).
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum Standing {
+    /// A command of it is out; the first one started `for_ms` ago.
+    Running { for_ms: u64 },
+    /// A request of it waits in the broker. `ran`: an earlier command of it did run.
+    Queued {
+        class: String,
+        /// 1 is next in line.
+        place: usize,
+        for_ms: u64,
+        why: String,
+        ran: bool,
+    },
+    /// It waits on something the broker does not queue (a node, a takeover).
+    Waiting { on: String },
+    /// It holds a lease and has no command out.
+    Holding,
+    /// No command, no lease, no waiting request and no named wait.
+    Nothing,
+}
+
+/// The daemon's view of the check, injected so that tests fake it.
+pub trait Probe: Send + Sync {
+    /// A new run of the check begins.
+    fn begin(&self);
+    fn standing(&self) -> Standing;
+    /// What the broker holds for the task, for the log.
+    fn holds(&self) -> String;
+    /// The run in hand is given up: close what it left open.
+    fn abandon(&self);
+}
+
+/// How long a check may have no command, lease or waiting request before it is started again.
+pub const ORPHAN_AFTER: Duration = Duration::from_secs(600);
+/// The longest a wait goes without looking for such a check.
+const WATCH_SLICE: Duration = Duration::from_secs(30);
+/// The shortest time between two looks: each one reads the broker.
+const LOOK_EVERY: Duration = Duration::from_secs(5);
+
 /// What the wrapper needs of the agent's session slot.
 pub trait AgentSlot: Send + Sync {
     /// The agent waits on a check again: its slot goes back.
@@ -482,6 +591,8 @@ pub struct LongWait<H: CheckHandler + 'static> {
     interim: AtomicBool,
     /// Failures seen while the check runs, told to the waiting call (#1610).
     early: Option<crate::earlyred::Early>,
+    /// The daemon's view of the check, and the task it is of (for the log).
+    probe: Option<(u64, Arc<dyn Probe>)>,
 }
 
 /// How a wait for a run ended.
@@ -489,6 +600,8 @@ enum Waited {
     Done,
     News(String),
     Timeout,
+    /// The check was given up twice: the answer says so.
+    Lost(CheckRun),
 }
 
 /// How often a wait looks for news of a failure.
@@ -517,7 +630,15 @@ impl<H: CheckHandler + 'static> LongWait<H> {
             pending: Mutex::new(None),
             interim: AtomicBool::new(false),
             early,
+            probe: None,
         }
+    }
+
+    /// Watch the check of `task` through `probe` (#4812): the interim answer says where it
+    /// stands, and one with nothing to start it is started again.
+    pub fn with_probe(mut self, task: u64, probe: Arc<dyn Probe>) -> Self {
+        self.probe = Some((task, probe));
+        self
     }
 
     /// How long the agent has had no model turn, and whether the daemon restarted meanwhile.
@@ -533,26 +654,35 @@ impl<H: CheckHandler + 'static> LongWait<H> {
         self.facts.mark_resume(kind, gap, restart);
     }
 
-    /// Wait for `p` for at most `limit`, looking for news of a failure on the way.
-    fn wait_news(&self, p: &Pending, limit: Duration) -> Waited {
-        let Some(e) = &self.early else {
-            return if self.time.wait(p, limit) {
-                Waited::Done
-            } else {
-                Waited::Timeout
-            };
+    /// Wait for `p` for at most `limit`, looking for news of a failure on the way, and for a
+    /// check that nothing will start: `p` then becomes the run started in its place.
+    fn wait_news(&self, p: &mut Arc<Pending>, limit: Duration) -> Waited {
+        let step = match (&self.early, &self.probe) {
+            (Some(_), _) => NEWS_SLICE,
+            (None, Some(_)) => WATCH_SLICE,
+            (None, None) => limit,
         };
         let mut left = limit;
         loop {
-            let slice = left.min(NEWS_SLICE);
+            let slice = left.min(step);
             if self.time.wait(p, slice) {
                 return Waited::Done;
             }
             // `news` marks the news told, so it is asked for only once the check is old enough.
-            let age = self.time.now_ms().saturating_sub(p.started_ms);
-            if age >= NEWS_AFTER.as_millis() as u64 {
-                if let Some(n) = e.watch.news(p.gen) {
-                    return Waited::News(n);
+            if let Some(e) = &self.early {
+                let age = self.time.now_ms().saturating_sub(p.started_ms);
+                if age >= NEWS_AFTER.as_millis() as u64 {
+                    if let Some(n) = e.watch.news(p.gen) {
+                        return Waited::News(n);
+                    }
+                }
+            }
+            if let Some((task, probe)) = &self.probe {
+                if p.orphaned(&**probe, &*self.time) {
+                    match self.start_again(*task, &**probe, p) {
+                        Ok(new) => *p = new,
+                        Err(r) => return Waited::Lost(r),
+                    }
                 }
             }
             left = left.saturating_sub(slice);
@@ -560,6 +690,105 @@ impl<H: CheckHandler + 'static> LongWait<H> {
                 return Waited::Timeout;
             }
         }
+    }
+
+    /// `p` has nothing to start it. The first time, it is given up and the same call is run
+    /// again (which also ends whatever of `p` still waits); the second time, `Err` is the
+    /// answer for the agent.
+    fn start_again(
+        &self,
+        task: u64,
+        probe: &dyn Probe,
+        p: &Arc<Pending>,
+    ) -> Result<Arc<Pending>, CheckRun> {
+        let holds = probe.holds();
+        tracing::warn!(
+            task,
+            check = %p.name,
+            scope = %p.scope,
+            again = p.again,
+            %holds,
+            "the check has no command, lease or waiting request"
+        );
+        probe.abandon();
+        if p.again {
+            p.taken.store(true, Ordering::SeqCst);
+            return Err(CheckRun::Done {
+                passed: false,
+                summary: lost_text(&holds, true),
+            });
+        }
+        let (name, scope) = &p.call;
+        let new = self.start(name, scope, p.started_ms, true);
+        *self.pending.lock().unwrap_or_else(|e| e.into_inner()) = Some(new.clone());
+        Ok(new)
+    }
+
+    /// Run `name` in a worker of its own.
+    fn start(&self, name: &str, scope: &CheckScope, started_ms: u64, again: bool) -> Arc<Pending> {
+        if let Some((_, probe)) = &self.probe {
+            probe.begin();
+        }
+        let gen = self.early.as_ref().map_or(0, |e| e.watch.begin((e.tree)()));
+        let p = Arc::new(Pending {
+            key: key_of(name, scope),
+            name: name.to_string(),
+            scope: scope_words(scope),
+            started_ms,
+            gen,
+            result: Mutex::new(None),
+            cv: Condvar::new(),
+            taken: AtomicBool::new(false),
+            call: (name.to_string(), scope.clone()),
+            again,
+            watch: Mutex::new((None, None)),
+        });
+        let (inner, worker) = (self.inner.clone(), p.clone());
+        std::thread::spawn(move || {
+            let (name, scope) = &worker.call;
+            let r = inner.run_scoped(name, scope);
+            worker.finish(r);
+        });
+        p
+    }
+
+    /// The interim answer: where the check stands, not how long the call has waited.
+    fn interim_text(&self, elapsed: Duration) -> String {
+        const AGAIN: &str = "Nothing is lost. Call `run_check` again with the same arguments: \
+                             the call attaches to this run. Do not start other work meanwhile.";
+        let min = |ms: u64| ms / 60_000;
+        let at = match self.probe.as_ref().map(|(_, p)| p.standing()) {
+            None => format!("It has run {} min and goes on.", elapsed.as_secs() / 60),
+            Some(Standing::Running { for_ms }) => {
+                format!("It has run {} min and goes on.", min(for_ms))
+            }
+            Some(Standing::Queued {
+                class,
+                place,
+                for_ms,
+                why,
+                ran,
+            }) => format!(
+                "It is queued for {class}, {} in line, for {} min; {}.\n{why}\n",
+                mason_scheduler::ordinal(place),
+                min(for_ms),
+                if ran {
+                    "no command is running now"
+                } else {
+                    "no command has started"
+                }
+            ),
+            Some(Standing::Waiting { on }) => {
+                format!("It is waiting for {on}; no command is running.")
+            }
+            Some(Standing::Holding) => "It holds its slot; no command is running yet.".into(),
+            Some(Standing::Nothing) => format!(
+                "It has no command, lease or waiting request. If that lasts {} min it is started \
+                 again.",
+                ORPHAN_AFTER.as_secs() / 60
+            ),
+        };
+        format!("{at} {AGAIN}")
     }
 
     /// The answer that tells the agent of a failure while the check goes on, when its session
@@ -583,7 +812,7 @@ impl<H: CheckHandler + 'static> LongWait<H> {
 
     /// Wait until the run is done, answering early with news of a failure when there is one.
     /// `Err` is the early answer; `Ok` means the run is done.
-    fn wait_done(&self, p: &Pending, call_start: u64) -> Result<(), CheckRun> {
+    fn wait_done(&self, p: &mut Arc<Pending>, call_start: u64) -> Result<(), CheckRun> {
         loop {
             match self.wait_news(p, Duration::from_secs(3600)) {
                 Waited::Done => return Ok(()),
@@ -593,6 +822,7 @@ impl<H: CheckHandler + 'static> LongWait<H> {
                     }
                 }
                 Waited::Timeout => {}
+                Waited::Lost(r) => return Err(r),
             }
         }
     }
@@ -621,28 +851,8 @@ impl<H: CheckHandler + 'static> LongWait<H> {
                 }
             }
         }
-        let gen = self.early.as_ref().map_or(0, |e| e.watch.begin((e.tree)()));
-        let p = Arc::new(Pending {
-            key,
-            name: name.to_string(),
-            scope: scope_words(scope),
-            started_ms: self.time.now_ms(),
-            gen,
-            result: Mutex::new(None),
-            cv: Condvar::new(),
-            taken: AtomicBool::new(false),
-        });
+        let p = self.start(name, scope, self.time.now_ms(), false);
         *g = Some(p.clone());
-        let (inner, worker, name, scope) = (
-            self.inner.clone(),
-            p.clone(),
-            name.to_string(),
-            scope.clone(),
-        );
-        std::thread::spawn(move || {
-            let r = inner.run_scoped(&name, &scope);
-            worker.finish(r);
-        });
         (p, false)
     }
 
@@ -665,7 +875,7 @@ impl<H: CheckHandler + 'static> CheckHandler for LongWait<H> {
     fn run_scoped(&self, name: &str, scope: &CheckScope) -> CheckRun {
         self.interim.store(false, Ordering::SeqCst);
         let call_start = self.time.now_ms();
-        let (p, attached) = self.find_or_start(name, scope);
+        let (mut p, attached) = self.find_or_start(name, scope);
         if attached {
             // The agent is awake and holds its slot; it waits again.
             self.slot.give_back();
@@ -684,13 +894,13 @@ impl<H: CheckHandler + 'static> CheckHandler for LongWait<H> {
             .map(|i| i.saturating_sub(passed));
         let Some(first) = first else {
             // No lifetime to renew: the call returns when the check is done.
-            return match self.wait_done(&p, call_start) {
+            return match self.wait_done(&mut p, call_start) {
                 Ok(()) => self.reply_of(&p, call_start),
                 Err(r) => r,
             };
         };
         loop {
-            match self.wait_news(&p, first) {
+            match self.wait_news(&mut p, first) {
                 Waited::Done => return self.reply_of(&p, call_start),
                 Waited::News(n) => {
                     if let Some(r) = self.news_reply(&n, call_start) {
@@ -698,6 +908,7 @@ impl<H: CheckHandler + 'static> CheckHandler for LongWait<H> {
                     }
                 }
                 Waited::Timeout => break,
+                Waited::Lost(r) => return r,
             }
         }
         let now = self.time.now_ms();
@@ -706,7 +917,11 @@ impl<H: CheckHandler + 'static> CheckHandler for LongWait<H> {
         let (context, model) = (self.facts.context(), self.facts.model());
         match self.policy.plan(ttl, context, elapsed, None, &model) {
             Plan::Fresh => {
-                self.facts.set_pending(p);
+                let watcher = self
+                    .probe
+                    .as_ref()
+                    .map(|(_, probe)| (probe.clone(), self.time.clone()));
+                self.facts.set_pending(p, watcher);
                 self.mark("fresh", call_start);
                 self.interim.store(true, Ordering::SeqCst);
                 CheckRun::Long { id: "fresh".into() }
@@ -716,16 +931,11 @@ impl<H: CheckHandler + 'static> CheckHandler for LongWait<H> {
                     self.mark("interim", call_start);
                     self.interim.store(true, Ordering::SeqCst);
                     CheckRun::Running {
-                        summary: format!(
-                            "It has run {} min and goes on; nothing is lost. Call `run_check` \
-                             again with the same arguments: the call attaches to this run. Do \
-                             not start other work meanwhile.",
-                            elapsed.as_secs() / 60
-                        ),
+                        summary: self.interim_text(elapsed),
                     }
                 } else {
                     // No session in time: an answer now would renew nothing. Wait as before.
-                    match self.wait_done(&p, call_start) {
+                    match self.wait_done(&mut p, call_start) {
                         Ok(()) => self.reply_of(&p, call_start),
                         Err(r) => r,
                     }
@@ -1267,5 +1477,132 @@ mod tests {
         assert_eq!(r.inner.runs.load(Ordering::SeqCst), 2);
         // The ended run was never answered as a check result: the marker was never written.
         assert!(!r.inner.marker.exists());
+    }
+
+    /// The daemon's view, set by the test. With `tick`, each look moves the clock that much.
+    struct View {
+        at: Mutex<Standing>,
+        abandoned: AtomicU64,
+        tick: Option<(Arc<Fake>, u64)>,
+    }
+
+    impl Probe for View {
+        fn begin(&self) {}
+        fn standing(&self) -> Standing {
+            if let Some((time, ms)) = &self.tick {
+                time.now.fetch_add(*ms, Ordering::SeqCst);
+            }
+            self.at.lock().unwrap().clone()
+        }
+        fn holds(&self) -> String {
+            "leases held: nothing".into()
+        }
+        fn abandon(&self) {
+            self.abandoned.fetch_add(1, Ordering::SeqCst);
+        }
+    }
+
+    fn watched(ttl: Option<u64>, at: Standing) -> (Rig, Arc<View>) {
+        let mut r = rig(ttl, 100_000);
+        let view = Arc::new(View {
+            at: Mutex::new(at),
+            abandoned: AtomicU64::new(0),
+            tick: None,
+        });
+        r.lw = r.lw.with_probe(7, view.clone());
+        (r, view)
+    }
+
+    fn summary_of(r: CheckRun) -> String {
+        match r {
+            CheckRun::Running { summary } => summary,
+            CheckRun::Done { summary, .. } => summary,
+            other => panic!("{}", text_of(&other)),
+        }
+    }
+
+    #[test]
+    fn a_check_that_has_not_started_is_queued_and_a_started_one_is_running() {
+        let (r, view) = watched(
+            Some(3600),
+            Standing::Queued {
+                class: "test-suite".into(),
+                place: 2,
+                for_ms: 58 * 60_000,
+                why: "behind #9".into(),
+                ran: false,
+            },
+        );
+        let queued = summary_of(r.lw.run("tests"));
+        assert!(
+            queued.starts_with(
+                "It is queued for test-suite, 2nd in line, for 58 min; no command has started."
+            ),
+            "{queued}"
+        );
+        assert!(
+            queued.contains("behind #9") && !queued.contains("has run"),
+            "{queued}"
+        );
+        *view.at.lock().unwrap() = Standing::Running { for_ms: 7 * 60_000 };
+        let running = summary_of(r.lw.run("tests"));
+        assert!(running.starts_with("It has run 7 min"), "{running}");
+        // A check with somewhere to go is never started again.
+        assert_eq!(view.abandoned.load(Ordering::SeqCst), 0);
+        r.release();
+        assert!(matches!(
+            r.lw.run("tests"),
+            CheckRun::Done { passed: true, .. }
+        ));
+        assert_eq!(r.inner.runs.load(Ordering::SeqCst), 1);
+    }
+
+    #[test]
+    fn a_check_with_nothing_to_start_it_is_started_again_once_then_refused() {
+        let (r, view) = watched(None, Standing::Nothing);
+        let out = r.lw.run("tests");
+        assert!(matches!(out, CheckRun::Done { passed: false, .. }));
+        let text = summary_of(out);
+        assert!(
+            text.contains("could not be run") && text.contains("leases held: nothing"),
+            "{text}"
+        );
+        assert!(r.time.now_ms() >= 2 * ORPHAN_AFTER.as_millis() as u64);
+        assert_eq!(view.abandoned.load(Ordering::SeqCst), 2);
+        while r.inner.runs.load(Ordering::SeqCst) < 2 {
+            std::thread::yield_now();
+        }
+        assert_eq!(r.inner.runs.load(Ordering::SeqCst), 2);
+        // The next call is a check of its own.
+        *view.at.lock().unwrap() = Standing::Holding;
+        r.time.open.store(true, Ordering::SeqCst);
+        for _ in 0..3 {
+            r.gate.send(()).unwrap();
+        }
+        assert!(matches!(
+            r.lw.run("tests"),
+            CheckRun::Done { passed: true, .. }
+        ));
+        assert_eq!(r.inner.runs.load(Ordering::SeqCst), 3);
+    }
+
+    #[test]
+    fn a_fresh_continuation_is_told_of_a_check_with_nothing_to_start_it() {
+        let mut r = rig(Some(3600), 900_000);
+        let view = Arc::new(View {
+            at: Mutex::new(Standing::Nothing),
+            abandoned: AtomicU64::new(0),
+            tick: Some((r.time.clone(), ORPHAN_AFTER.as_millis() as u64)),
+        });
+        // Watched only once the session has ended, so that the call itself starts nothing again.
+        assert_eq!(text_of(&r.lw.run("tests")), "fresh");
+        r.lw = r.lw.with_probe(7, view.clone());
+        let p = r.facts.lock().pending.clone().expect("the pending check");
+        r.facts.set_pending(p, Some((view.clone(), r.time.clone())));
+        let done = r.facts.await_fresh(&|| true).expect("an answer");
+        assert_eq!(done.passed, None);
+        assert!(done.text.contains("could not be run"), "{}", done.text);
+        assert_eq!(view.abandoned.load(Ordering::SeqCst), 1);
+        r.release();
     }
 }
