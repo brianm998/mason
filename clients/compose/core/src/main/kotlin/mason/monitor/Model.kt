@@ -508,7 +508,10 @@ class MonitorModel(
             val changed = v != projectState
             projectState = v
             attentionSeen = null
-            if (changed) clearProjectScoped()
+            if (changed) {
+                clearProjectScoped()
+                subscribe?.invoke() // here, so no caller can leave the cleared views unasked for
+            }
         }
     private var projectState by mutableStateOf("")
     /** Called when something new needs the owner and the monitor is not muted: a task asked a
@@ -1836,7 +1839,6 @@ class MonitorModel(
             "onboard-plan" -> if (r.ok) { if (w.planArrived(r.json)) addProjectPlan() } else w.planFailed(r.error)
             "onboard-apply" -> w.applyArrived(r.ok, r.json, r.error)?.let { id ->
                 project = id
-                subscribe?.invoke()
             }
         }
     }

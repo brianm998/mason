@@ -46,6 +46,17 @@ class ProjectScopeTest {
         assertNull(m.landing)
     }
 
+    @Test fun aChangedProjectSubscribesOnceForTheNewOne() {
+        val m = MonitorModel()
+        m.apply(View(sidebar = SidebarView(project = "")))
+        val sent = mutableListOf<Pair<String, SidebarView?>>()
+        m.subscribe = { sent += m.project to m.sidebar }
+        m.project = "b"
+        assertEquals(listOf<Pair<String, SidebarView?>>("b" to null), sent)
+        m.project = "b"
+        assertEquals(1, sent.size, "the same project again sends nothing")
+    }
+
     /** A composition that observed these reads and then wrote a view would be run again without end. */
     @Test fun notingWhatIsAwaitedObservesNoState() {
         val m = MonitorModel()
