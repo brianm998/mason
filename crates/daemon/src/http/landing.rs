@@ -139,6 +139,7 @@ async fn landing_status(Shared(d): Shared<Arc<Daemon>>) -> Res {
                         .unwrap_or_default();
                     json!({
                         "develop_red": known.red.map(|r| r.json()),
+                        "develop_flaky": known.flaky.as_ref().map(crate::known_red_view::flaky_json),
                         "develop_confirming": known.confirming.map(|c| c.json()),
                         "goes_on": world
                             .as_ref()

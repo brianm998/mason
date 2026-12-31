@@ -1096,6 +1096,9 @@ pub fn sync_with_rule(
         let text_changed = row.title != it.title || row.body != it.body;
         let pinned = text_changed && outside_pin_differs(d, TaskId(row.task), &it.title, &it.body);
         if changed {
+            if row.priority != tracker_priority {
+                crate::autoquarantine::note_person_priority(&d.store, row.task);
+            }
             if pinned {
                 // Priority may still sync; the text stays as approved.
                 if row.priority != tracker_priority {

@@ -7605,9 +7605,9 @@ fn conflict_graph_lines(p: &Value) -> Vec<String> {
     out
 }
 
-/// The project's known red set on its base (#3572): one line, and with `--verbose` each test
-/// with the base it was first seen red at and its fix. Under it, likewise, the fixed tests being
-/// confirmed with their pass counts (#4728).
+/// The project's known set on its base (#3572): a line for the red tests, and with `--verbose`
+/// each with the base it was first seen red at and its fix. Under it, likewise, the flaky tests
+/// (decision 4575) and the fixed tests being confirmed with their pass counts (#4728).
 fn develop_red_lines(p: &Value, verbose: bool) -> Vec<String> {
     let red = &p["develop_red"];
     let mut out: Vec<String> = red["line"].as_str().map(String::from).into_iter().collect();
@@ -7627,6 +7627,35 @@ fn develop_red_lines(p: &Value, verbose: bool) -> Vec<String> {
             t["test"].as_str().unwrap_or("?"),
             t["suite"].as_str().unwrap_or("?"),
             t["fix"].as_str().unwrap_or("not tracked")
+        ));
+    }
+    let flaky = &p["develop_flaky"];
+    out.extend(flaky["line"].as_str().map(String::from));
+    for t in flaky["tests"]
+        .as_array()
+        .into_iter()
+        .flatten()
+        .filter(|_| verbose)
+    {
+        let last = match t["last_seen_ms"].as_u64() {
+            Some(ms) if ms > 0 => ago(ms),
+            _ => "not recorded".into(),
+        };
+        let fix = match t["fix_task"].as_u64() {
+            Some(n) if n > 0 => format!("#{n} ({})", t["fix_state"].as_str().unwrap_or("?")),
+            _ => "none".into(),
+        };
+        out.push(format!(
+            "  {} [{}]: flaked {} times in 7 days, last seen {last}, fix: {fix}, cause: {}{}",
+            t["test"].as_str().unwrap_or("?"),
+            t["suite"].as_str().unwrap_or("?"),
+            t["flakes"],
+            t["cause"].as_str().unwrap_or("unknown"),
+            if t["by_person"] == true {
+                ", quarantined by a person"
+            } else {
+                ""
+            }
         ));
     }
     let confirming = &p["develop_confirming"];
@@ -8684,6 +8713,29 @@ mod landing_progress_tests {
         );
         p["develop_red"] = serde_json::Value::Null;
         assert_eq!(develop_red_lines(&p, false).len(), 1);
+
+        p["develop_flaky"] = serde_json::json!({
+            "line": "1 flaky test being fixed on develop (#5)",
+            "tests": [{"suite": "u", "test": "e::f", "flakes": 3, "last_seen_ms": 0,
+                "fix_task": 5, "fix_state": "queued", "cause": "race", "by_person": false},
+                {"suite": "u", "test": "g::h", "flakes": 0, "last_seen_ms": 0,
+                "fix_task": 0, "fix_state": "", "cause": "unknown", "by_person": true}]});
+        assert_eq!(
+            develop_red_lines(&p, false),
+            vec![
+                "1 flaky test being fixed on develop (#5)",
+                "1 fixed test being confirmed on develop (#4 17/20)"
+            ]
+        );
+        let all = develop_red_lines(&p, true);
+        assert_eq!(
+            all[1],
+            "  e::f [u]: flaked 3 times in 7 days, last seen not recorded, fix: #5 (queued), cause: race"
+        );
+        assert_eq!(
+            all[2],
+            "  g::h [u]: flaked 0 times in 7 days, last seen not recorded, fix: none, cause: unknown, quarantined by a person"
+        );
     }
 
     #[test]

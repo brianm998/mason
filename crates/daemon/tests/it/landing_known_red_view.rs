@@ -188,14 +188,105 @@ fn only_tests_being_confirmed_leave_the_base_not_red() {
         .unwrap();
     quarantined(&d, "mine", "brian", 8, Some(3));
     let (red, confirming) = both(port);
-    let names: Vec<&str> = red["tests"]
+    assert_eq!(names(&red), ["c::one"], "{red}");
+    assert!(confirming.is_null(), "{confirming}");
+    let flaky = scratch(port)["develop_flaky"].clone();
+    assert_eq!(names(&flaky), ["mine"], "{flaky}");
+}
+
+fn names(group: &Value) -> Vec<String> {
+    group["tests"]
+        .as_array()
+        .into_iter()
+        .flatten()
+        .map(|t| t["test"].as_str().unwrap().to_string())
+        .collect()
+}
+
+fn scratch(port: u16) -> Value {
+    landing(port)["projects"]
         .as_array()
         .unwrap()
         .iter()
-        .map(|t| t["test"].as_str().unwrap())
-        .collect();
-    assert_eq!(names, ["c::one", "mine"], "{red}");
-    assert!(confirming.is_null(), "{confirming}");
+        .find(|p| p["project"] == "scratch")
+        .expect("the project")
+        .clone()
+}
+
+#[test]
+fn only_flaky_tests_leave_the_base_not_red_and_are_listed_apart() {
+    let (_s, d) = start_with_suite();
+    let port = serve(&d);
+    // Task ids start at 0, which the view's `fix_task` reads as none.
+    file_task(&d, "another");
+    let fix = file_task(&d, "flaky: integration b::auto").0;
+    quarantined(&d, "b::auto", "mason", fix, None);
+    quarantined(&d, "b::mine", "brian", 999_999, None);
+    let now = now_ms();
+    for task in [1, 2, 2] {
+        d.store
+            .record_flaky("integration", "b::auto", task, now - 1000, false)
+            .unwrap();
+    }
+    d.store
+        .record_base_flaky("integration", "b::auto", "abc", "scratch", "", now)
+        .unwrap();
+
+    let p = scratch(port);
+    assert!(p["develop_red"].is_null(), "{p}");
+    let flaky = &p["develop_flaky"];
+    let line =
+        format!("1 flaky test being fixed on main (#{fix}); 1 flaky test on main has no fix task");
+    assert_eq!(flaky["line"], line.as_str(), "{flaky}");
+    assert_eq!(names(flaky), ["b::auto", "b::mine"], "{flaky}");
+    let t = &flaky["tests"][0];
+    assert_eq!(
+        (&t["flakes"], &t["last_seen_ms"], &t["fix_task"]),
+        (&json!(3), &json!(now), &json!(fix)),
+        "{t}"
+    );
+    assert_eq!(
+        (&t["cause"], &t["by_person"]),
+        (&json!("unknown"), &json!(false)),
+        "{t}"
+    );
+    assert!(!t["fix_state"].as_str().unwrap().is_empty(), "{t}");
+    assert_eq!(flaky["tests"][1]["fix_task"], 0, "{flaky}");
+    assert_eq!(flaky["tests"][1]["by_person"], true, "{flaky}");
+
+    // The monitors' card says the same.
+    let world = d.world().unwrap();
+    let view = Ctx::new(&d, &world).landing("");
+    let card = view.cards.iter().find(|c| c.project == "scratch").unwrap();
+    assert_eq!(card.develop_red, "");
+    assert_eq!(card.develop_flaky.as_ref().unwrap().line, line);
+}
+
+#[test]
+fn a_quarantined_test_that_is_also_red_at_the_base_is_red() {
+    let (_s, d) = start_with_suite();
+    let port = serve(&d);
+    quarantined(&d, "d::both", "mason", 7, None);
+    let now = now_ms();
+    d.store
+        .ledger_seen_red_with(
+            "integration~ledger",
+            "d::both",
+            "base",
+            "abc",
+            now,
+            "boom",
+            "scratch",
+            now + 3_600_000,
+        )
+        .unwrap();
+    d.store
+        .ledger_set_fix("integration~ledger", "d::both", 8)
+        .unwrap();
+    let p = scratch(port);
+    assert_eq!(names(&p["develop_red"]), ["d::both"], "{p}");
+    assert_eq!(p["develop_red"]["tests"][0]["fix"], "task #8", "{p}");
+    assert!(p["develop_flaky"].is_null(), "{p}");
 }
 
 /// The verdict of each red of batch `id`, as `/landing` and the batch page both give it.

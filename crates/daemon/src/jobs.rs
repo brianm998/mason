@@ -10220,6 +10220,13 @@ fn finish_agent_inner(c: &Ctx, report: StepReport, dir: &Path) {
                     let _ = std::fs::write(dir.join("change.json"), submission.to_string());
                     let _ = std::fs::remove_file(dir.join("feedback.txt"));
                     crate::reviewfindings::advice_given(dir);
+                    // The cause a flaky test's fix names (decision 4575).
+                    crate::autoquarantine::note_cause(
+                        &c.d,
+                        task.0,
+                        &c.wt,
+                        &c.project.base_ref(),
+                    );
                     // What this round's checks used of the runners, kept with the step's record.
                     let used = read_runner_time(dir, c.run.0);
                     if !used.is_empty() {

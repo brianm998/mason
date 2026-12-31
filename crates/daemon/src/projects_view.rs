@@ -183,6 +183,9 @@ pub(crate) fn cards(ctx: &Ctx, incidents: bool) -> ProjectsView {
             offer_testing_pause: card_landing.is_some_and(|c| c.offer_testing_pause),
             offer_reason: card_landing.map_or_else(String::new, |c| c.offer_reason.clone()),
             testing_pause: card_landing.and_then(|c| c.testing_pause.clone()),
+            develop_flaky: card_landing.and_then(|c| c.develop_flaky.clone()),
+            develop_confirming: card_landing
+                .map_or_else(String::new, |c| c.develop_confirming.clone()),
             release: Some(release),
             ci: Some(ci),
             project: name,

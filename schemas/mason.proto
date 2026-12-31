@@ -2423,6 +2423,33 @@ message ProjectLanding {
   // "2 fixed tests being confirmed on develop (#7 17/20, #9 1/20)" (#4728): quarantined tests on
   // probation, which `develop_red` leaves out. Empty when there are none.
   string develop_confirming = 20;
+  // The base branch's flaky tests (decision 4575): a warning beside the verdict, which
+  // `develop_red` leaves out. Absent when there are none.
+  FlakyTests develop_flaky = 21;
+}
+
+// The tests of a base branch that are quarantined as flaky and not on probation.
+message FlakyTests {
+  // "4 flaky tests being fixed on develop (#7, #9)", with the tests that have no open fix task
+  // counted apart. It never says that the base is green.
+  string line = 1;
+  repeated FlakyTest tests = 2;
+}
+
+message FlakyTest {
+  string suite = 1;
+  string test = 2;
+  // Distinct tasks or base commits it flaked in during the last 7 days.
+  uint32 flakes = 3;
+  uint64 last_seen_ms = 4;
+  // The open fix task; 0: none.
+  uint64 fix_task = 5;
+  // That task's state; empty when there is none.
+  string fix_state = 6;
+  // `race`, `test`, `outside` or `unknown`.
+  string cause = 7;
+  // A person quarantined it.
+  bool by_person = 8;
 }
 
 // A project's testing pause as the landing card shows it (#2814).
@@ -2472,6 +2499,9 @@ message ProjectCard {
   TestingPauseState testing_pause = 12;
   // The base branch's latest CI (task 3061).
   CiStatus ci = 13;
+  // As in `ProjectLanding`.
+  FlakyTests develop_flaky = 14;
+  string develop_confirming = 15;
 }
 
 // `green`, `running`, `red`, `rerunning`, `unknown` or `none` (no CI configured).
