@@ -1127,6 +1127,11 @@ impl Scratch {
     /// default. With them on, a task that fails gets a recovery session; the scripted agent has
     /// no turn for it, and a session with no verdict retries the task from develop, so a test
     /// that looks late reads the retry instead of the failure (s1187, s69).
+    /// The Codex home of this world's sessions: tests never read the machine's `~/.codex`.
+    pub fn codex_home(&self) -> std::path::PathBuf {
+        self.config_dir.join("codex-home")
+    }
+
     pub fn write_project(&self, id: &str, test_cmd: &str, extra: &str) {
         let says = |l: &str| {
             l.trim_start()
@@ -1139,11 +1144,12 @@ impl Scratch {
         };
         let toml = format!(
             "path = \"{repo}\"\nbase = \"main\"\nremote = \"origin\"\ntest = \"{test}\"\nclaude_bin = \"{fake}\"\n\
-             step_timeout_s = 120\ntest_timeout_s = 60\n{diagnose}{extra}\n[agent_env]\nFAKE_CLAUDE_SCRIPT = \"{script}\"\n",
+             step_timeout_s = 120\ntest_timeout_s = 60\n{diagnose}{extra}\n[agent_env]\nCODEX_HOME = \"{codex}\"\nFAKE_CLAUDE_SCRIPT = \"{script}\"\n",
             repo = self.repo.display(),
             test = test_cmd,
             fake = bin("mason-adapters", "fake-claude").display(),
             script = self.script.display(),
+            codex = self.codex_home().display(),
         );
         std::fs::write(
             self.config_dir.join("projects").join(format!("{id}.toml")),

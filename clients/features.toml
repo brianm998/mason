@@ -280,9 +280,9 @@ android = "done"
 description = "Home previews up to three Landing project cards in Landing order, each with its problems one line each, up to three running batches as the Landing page's compact batch cards, the count of further batches and the queued count, then a line naming the idle projects. A project opens its card on Landing and a batch card opens its batch page"
 swift = "done"
 ios = "done"
-compose = "todo"
+compose = "done"
 android = "done"
-platform_reason = "The Compose monitor still draws batch lines, step strips and task cards; its own task brings it the compact batch cards. The Android phone app's older preview (batch lines and task cards) has not moved to the compact cards either"
+platform_reason = "The Android phone app's older preview (batch lines and task cards) has not moved to the compact batch cards"
 
 [feature.home-compilation]
 description = "Home's Compilation section: what holds a compile slot (and how long it has used no CPU), what waits for one and why, in line order (a landing marked), the CPU reading, what the daemon stopped lately, and a stepper for how many compiles may run at once"
@@ -508,72 +508,57 @@ description = "Each running batch on the Landing page is one small card, closest
 swift = "done"
 compose = "done"
 ios = "done"
-android = "todo"
-platform_reason = "The Swift, iOS and Compose monitors have the small cards; the Android phone app lists tasks as lines"
-android_reason = "Not in the Android phone app yet: it has no landing batch block or batch page for it"
+android = "done"
 
 [feature.landing-queue-page]
 description = "A project's card on the Landing page shows the next two planned batches as small dashed cards (heading, task count, when it starts, else lands, else why it ends) and how many more tasks wait; they open the 'Landing queue' page with every planned group (badges, times, Close window) and unplanned task as task cards"
 swift = "done"
 compose = "done"
 ios = "done"
-android = "todo"
-platform_reason = "The Swift, iOS and Compose monitors have the page; the Android phone app lists tasks as lines"
-android_reason = "Not in the Android phone app yet: it has no landing project card or queue page for it"
+android = "done"
 
 [feature.landing-develop-red]
 description = "Each project's landing card says what is known red on its base (\"develop red at <commit>: N tests (fix #A)\"), lists fixed tests still being confirmed on their own line (\"N fixed tests being confirmed on develop (#A 17/20)\"), and each red test of a batch says what is known of it on the base"
 swift = "done"
 compose = "done"
 ios = "done"
-android = "todo"
-platform_reason = "The Android phone app has no landing card or batch page yet; the Swift, iOS and Compose monitors show it"
-android_reason = "Not in the Android phone app yet: it has no landing batch screen for it"
+android = "done"
 
 [feature.landing-conflict-plan]
 description = "Waiting tasks on the landing views show conflict badges (predicted, semantic, resolved ahead) with the evidence on hover or in the detail, a 'difficult' chip with its reason, and each batch line and batch page show the plan note and how many tasks it held out (the waiting tasks' badges are on the Landing queue page; the Landing page's batch card shows no plan note, the batch page does)"
 swift = "done"
 compose = "done"
 ios = "todo"
-android = "todo"
+android = "done"
 platform_reason = "Swift and Compose draw it first; the iOS and Android phone apps follow"
-android_reason = "Not in the Android phone app yet: it has no landing batch screen for it"
 
 [feature.landing-batch-steps]
 description = "The batch page lists the steps the batch went through, earliest first: name, round (when there is more than one), local start time, duration (a live 'running for' on the open step) and outcome; fix-forward is a step of its own; the page header has the 'Nothing reported for' line; a running batch's card (a double-click on the Mac and in Compose, a tap on iPhone and iPad), or its line in Home's landing preview, opens the page"
 swift = "done"
 compose = "done"
 ios = "done"
-android = "todo"
-platform_reason = "The Android phone app has no batch page yet; the Swift, iOS and Compose monitors draw the steps"
-android_reason = "Not in the Android phone app yet: it has no landing batch page for it"
+android = "done"
 
 [feature.landing-batch-explain]
 description = "The batch page explains itself: a Red tests section (verdict chips real/flaky and green/red at base, suspects, outcome, first failure line, the split runs that reproduced it) and per suite its scope, placement and a wait-versus-run bar"
 swift = "done"
 compose = "done"
 ios = "done"
-android = "todo"
-platform_reason = "The Android phone app has no batch page yet"
-android_reason = "Not in the Android phone app yet: it has no landing batch page for it"
+android = "done"
 
 [feature.landing-batch-page]
 description = "The batch page reads state and progress first (card line, progress bar, landing estimate, stuck or warned reason, Express), then the step strip, what is happening now, the batch's tasks as task cards, red tests and repairs, the steps, suite runs and split, why these tasks (rank, plan, tasks kept out, conflict resolver runs), and links and commits; two columns on a wide window"
 swift = "done"
 compose = "done"
 ios = "done"
-android = "todo"
-platform_reason = "The Swift, iOS and Compose monitors have the page; the Android phone app has no landing batch page"
-android_reason = "Not in the Android phone app yet: it has no landing batch page for it"
+android = "done"
 
 [feature.landing-eta]
 description = "A running batch shows (on its batch page) when it lands if green and what each red round adds ('lands ~07:25 if green, +~40 min per red round'; while red it counts from the next round), and each planned group of the queue shows 'lands ~HH:MM'"
 swift = "done"
 compose = "done"
 ios = "done"
-android = "todo"
-platform_reason = "The Android phone app has no landing batch screen yet; the Swift, iOS and Compose monitors show the estimates"
-android_reason = "The Android phone app has no landing batch screen for it yet"
+android = "done"
 
 [feature.phone-compact-pages]
 description = "Landing, Landed, Health, Settings and the task graph have compact phone pages (one column, disclosure sections) instead of the wide pages"
@@ -591,8 +576,7 @@ description = "Each batch's CI is shown (on the batch page): per workflow the jo
 swift = "done"
 compose = "done"
 ios = "done"
-android = "todo"
-android_reason = "Not in the first Android phone app (stage 469): the Android module has no screen for it yet"
+android = "done"
 
 [feature.landing-step-strip]
 description = "Each running batch shows the canonical landing steps with the current one's progress, time in step against its usual time, and a stuck step in the alert colour (on the batch page and Home's landing preview, not the Landing page's batch card); the batch page lists every step and round"
@@ -600,16 +584,15 @@ swift = "done"
 compose = "done"
 ios = "done"
 android = "todo"
-android_reason = "The phone's Landing screen lists tasks as lines, with no batch block to hold a strip"
+android_reason = "The Android batch page shows the strip; its Home landing preview lists each running batch as one line, without it"
 
 [feature.landing-lint-step-bar]
 description = "A landing batch's lint run shows which of its seven checks is running and, for clippy, how many crates are built (\"step 6 of 7 (clippy), 120 of 253 crates\"); where a suite's activity reads \"step K of N\" a thin bar is drawn for K/N, with the crate fraction inside the step"
 swift = "done"
 compose = "done"
 ios = "todo"
-android = "todo"
+android = "done"
 platform_reason = "Phone apps follow the desktop monitors"
-android_reason = "Not in the first Android phone app (stage 469): the Android module has no screen for it yet"
 
 [feature.github-links]
 description = "Every live GitHub run of a landing batch or a task has a clickable link: suites, CI (also while queued), PRs, and the runners page while a run waits for a runner unit; task cards carry a GitHub chip"
@@ -631,8 +614,7 @@ description = "Every landing batch (on the batch page) and planned group shows i
 swift = "done"
 ios = "done"
 compose = "done"
-android = "todo"
-android_reason = "The phone's own Landing screen lists tasks as lines, as for landing-task-cards"
+android = "done"
 
 [feature.landing-land-now]
 description = "Moved into Express (landing-express): the per-item, per-batch and Land now for all buttons are gone from the desktop monitors, which land from the Express dialog; the phones keep the buttons described here until a follow-up. A Land now button on each landing item and each running batch (Home's landing queue, the Landing page and the Landing stage view, which also has Land now for all: one land_now_batch per running batch, one land_now per other queued task), on owner devices where the daemon offers land_now: a one-line confirm, then the pending states; the batch lands past its remaining tests, which run on the base after the merge as debts"
@@ -672,8 +654,8 @@ swift = "done"
 ios = "done"
 compose = "done"
 android = "todo"
-android_reason = "The phone's own Landing screen still lists tasks as lines and has no resizable project cards; it moves to the shared card in a later task"
-platform_reason = "The Android phone's Landing screen still lists tasks as lines; the Mac, iPad and Compose desktop monitors have the Landing task cards and the visible drag edge"
+android_reason = "The Android phone lists tasks as its task rows and has no resizable project cards"
+platform_reason = "The Android phone lists tasks as its task rows; the Mac, iPad and Compose desktop monitors have the Landing task cards and the visible drag edge"
 
 [feature.project-view]
 description = "The Project view (mason://projects): one card per registered project, the self project first, with its task counts, releases, health and the project's Express, Pause / Resume and placement controls; the card is red or yellow by health whether or not the project is active, else green while active and plain when paused or idle, and the control band is grey when paused or idle; a failed or unconfirmed release build is named with its reason and time (also while the next build runs) until a later build is ready or the owner discards it; a top-bar button opens it"

@@ -201,6 +201,15 @@ fn build_codex(b: &Build) -> Box<dyn AgentAdapter> {
         .or_else(|| codex_bin(b.project))
         .unwrap_or_else(|| PathBuf::from("codex"));
     let mut a = CodexAdapter::new(bin, b.mcp_bin.clone(), b.state_dir.clone());
+    // The CLI runs with the project's `CODEX_HOME`, so the adapter reads the model list
+    // there too: the model it names is the one that runs.
+    let home = b.project.agent_env.iter().find(|(k, _)| k == "CODEX_HOME");
+    if let Some(home) = home.filter(|(_, v)| !v.is_empty()) {
+        let mut env: Vec<(String, String)> = std::env::vars().collect();
+        env.retain(|(k, _)| k != "CODEX_HOME");
+        env.push(home.clone());
+        a.parent_env = Some(env);
+    }
     if let Some(h) = b.host.clone() {
         a = a.with_host(h);
     }
