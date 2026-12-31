@@ -7,8 +7,9 @@
 
 use crate::support;
 use mason_core::*;
-use mason_daemon::autoquarantine::{consider, OWNER};
+use mason_daemon::autoquarantine::{cause_in, consider, consider_at, raise_lying, OWNER};
 use mason_daemon::daemon::now_ms;
+use serde_json::{json, Value};
 use support::*;
 
 const DAY: u64 = 86_400_000;
@@ -158,4 +159,123 @@ fn the_threshold_the_window_and_the_seen_passing_guard_hold() {
         .unwrap()
         .iter()
         .any(|q| q.1 == "from_the_base"));
+}
+
+fn set_priority(d: &std::sync::Arc<mason_daemon::Daemon>, task: TaskId, priority: &str) {
+    let d = d.clone();
+    let body = json!({ "priority": priority }).to_string();
+    let path = format!("/tasks/{}/priority", task.0);
+    let status = tokio::runtime::Builder::new_current_thread()
+        .enable_all()
+        .build()
+        .unwrap()
+        .block_on(async move {
+            use tower::ServiceExt;
+            let req = axum::http::Request::builder()
+                .method("POST")
+                .uri(path)
+                .header("content-type", "application/json")
+                .header("x-mason-as", "owner")
+                .body(axum::body::Body::from(body))
+                .unwrap();
+            mason_daemon::http::api_router(d)
+                .oneshot(req)
+                .await
+                .unwrap()
+                .status()
+                .as_u16()
+        });
+    assert_eq!(status, 200);
+}
+
+#[test]
+fn a_fix_that_did_not_hold_is_filed_high_and_a_waiting_one_is_raised_once() {
+    const HOUR: u64 = 3_600_000;
+    let s = Scratch::new("true", happy_script());
+    let d = s.start();
+    mason_daemon::attention::pause(&d, "", "claims", "test", 3600).unwrap();
+    let pid = d.project_id_by_name("scratch").unwrap();
+    let now = now_ms();
+    let all: Vec<String> = ["first", "again", "lowered"].map(String::from).to_vec();
+    for t in &all {
+        d.store
+            .note_passing("unit", std::slice::from_ref(t), now)
+            .unwrap();
+        for task in [1, 2, 3] {
+            flake(&d, "unit", t, task, 1);
+        }
+    }
+    let landed = vec![(900, now - 3 * DAY)];
+    consider_at(&d, pid, "unit", &all, now, &[vec![], landed, vec![]]);
+    let task = |name: &str| titled(&d, &format!("flaky: unit {name}"))[0];
+    let priority = |name: &str| task_of(&d, task(name)).priority;
+    assert_eq!(priority("first"), Priority::Normal);
+    assert_eq!(priority("again"), Priority::High, "an earlier fix did not hold");
+    set_priority(&d, task("lowered"), "low");
+
+    // One with no task, and a person's: the first gets one at high, the other is left alone.
+    for (test, owner) in [("orphan", OWNER), ("persons", "brian")] {
+        d.store
+            .record_flaky_in("unit", test, 1, Some("scratch"), now, false)
+            .unwrap();
+        d.store
+            .put_flaky_quarantine("unit", test, owner, now + 10 * DAY, "why", "", now)
+            .unwrap();
+    }
+
+    raise_lying(&d, now + 47 * HOUR);
+    assert_eq!(priority("first"), Priority::Normal);
+    assert_eq!(priority("orphan"), Priority::High);
+    assert!(titled(&d, "flaky: unit persons").is_empty());
+    let orphan = task("orphan");
+    let q = d.store.quarantined(now).unwrap();
+    let why = &q.iter().find(|q| q.1 == "orphan").unwrap().4;
+    assert_eq!(why, &format!("why; task #{}", orphan.0));
+
+    raise_lying(&d, now + 49 * HOUR);
+    assert_eq!(priority("first"), Priority::High);
+    assert_eq!(priority("lowered"), Priority::Low, "a person set it");
+    // Once: a person who puts it back is not overruled.
+    set_priority(&d, task("first"), "normal");
+    raise_lying(&d, now + 100 * HOUR);
+    assert_eq!(priority("first"), Priority::Normal);
+    assert_eq!(titled(&d, "flaky: unit orphan").len(), 1);
+}
+
+/// The cause kept with the quarantine once the fix task's submission, whose commit message is
+/// `message`, was accepted.
+fn cause_after_fix(message: &str) -> String {
+    let commit = format!(
+        "echo fixed > fixed.txt && git add -A && git -c user.name=t -c user.email=t@t commit -qm '{message}'"
+    );
+    let develop: Value = json!([
+        {"sh": commit},
+        {"call": {"tool": "submit_change", "args": {"summary": "fixed", "head": "$HEAD"}}}
+    ]);
+    let s = Scratch::new(
+        "true",
+        json!({"steps": {"explore": [explore_turn()], "develop": [develop]}}),
+    );
+    let d = s.start();
+    let pid = d.project_id_by_name("scratch").unwrap();
+    d.store
+        .note_passing("unit", &["t".into()], now_ms())
+        .unwrap();
+    for task in [1, 2, 3] {
+        flake(&d, "unit", "t", task, 1);
+    }
+    consider(&d, pid, "unit", &["t".into()]);
+    let fix = titled(&d, "flaky: unit t")[0];
+    assert!(task_of(&d, fix).body.contains("Flake-Cause: race|test|outside"));
+    let cause = || d.store.quarantine_cause("unit", "t").unwrap().unwrap();
+    wait_for("the submission to be accepted", 240, || !cause().is_empty());
+    cause()
+}
+
+#[test]
+fn the_cause_is_read_from_the_fix_and_is_unknown_without_one() {
+    assert_eq!(cause_after_fix("fix the wait\n\nFlake-Cause: test"), "test");
+    assert_eq!(cause_after_fix("fix the wait"), "unknown");
+    assert_eq!(cause_in("x\n\nFlake-Cause: outside\n"), "outside");
+    assert_eq!(cause_in("x\n\nFlake-Cause: luck\n"), "unknown");
 }

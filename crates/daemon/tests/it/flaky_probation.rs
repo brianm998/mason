@@ -4,6 +4,7 @@
 //! `PROBATION_PASSES` later passes, and a flake during probation keeps it and files a task that
 //! names the earlier fix. The clock is driven by hand.
 
+use crate::probation_regression::{base_entries, fix_merged, land, quarantine, world};
 use crate::support;
 use mason_core::*;
 use mason_daemon::autoquarantine::*;
@@ -126,4 +127,48 @@ fn a_canceled_fix_puts_the_quarantine_on_probation_and_flakes_before_the_cancel_
     let tasks = titled(&d, "flaky: unit t");
     assert_eq!(tasks.len(), 2);
     assert_eq!(task_in(&r), Some(tasks[1].id.0), "{r}");
+}
+
+#[test]
+fn a_quarantined_test_that_fails_alone_at_two_bases_is_red() {
+    // Through landing: the test is broken on the base and its quarantine is not on probation.
+    let dir = tempfile::tempdir().unwrap();
+    let w = world(dir.path().join("once").to_str().unwrap());
+    let first = fix_merged(&w, "broken");
+    quarantine(&w, "auto: flaky in 3 tasks since 2026-12-01");
+    land(&w, "one", "x/one.txt");
+    assert!(base_entries(&w).is_empty(), "one base is not enough");
+    land(&w, "two", "x/two.txt");
+    let rows = base_entries(&w);
+    assert_eq!(rows.len(), 1, "{rows:?}");
+    assert_eq!(
+        (rows[0].suite.as_str(), rows[0].first_base.as_str()),
+        ("integration~ledger", first.as_str())
+    );
+    let tasks = titled(&w.d, "flaky: integration known_red");
+    assert_eq!(tasks.len(), 1);
+    assert_eq!(tasks[0].priority, Priority::Urgent);
+    assert_eq!(rows[0].fix_task, Some(tasks[0].id.0));
+
+    // A pass between two failures starts the count again, and one base is checked once.
+    let pid = w.d.project_id_by_name("scratch").unwrap();
+    let now = mason_daemon::daemon::now_ms();
+    for (test, owner) in [("t", "mason"), ("mine", "brian")] {
+        w.d.store
+            .put_flaky_quarantine("integration", test, owner, now + DAY, "why", "", now)
+            .unwrap();
+    }
+    assert!(!claim_base_check(&w.d.store, "integration", "mine", "a", now));
+    for (base, error) in [("a", Some("boom")), ("b", None), ("c", Some("boom"))] {
+        assert!(claim_base_check(&w.d.store, "integration", "t", base, now));
+        assert!(!claim_base_check(&w.d.store, "integration", "t", base, now));
+        base_checked(&w.d, pid, "integration", "t", base, error);
+    }
+    assert_eq!(base_entries(&w).len(), 1, "{:?}", base_entries(&w));
+    assert!(claim_base_check(&w.d.store, "integration", "t", "d", now));
+    base_checked(&w.d, pid, "integration", "t", "d", Some("boom"));
+    let rows = base_entries(&w);
+    let t = rows.iter().find(|r| r.test == "t").expect("red now");
+    assert_eq!(t.first_base, "c");
+    assert_eq!(titled(&w.d, "flaky: integration t").len(), 1);
 }

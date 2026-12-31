@@ -2282,8 +2282,8 @@ fn run_suite_credited(
                     vec![]
                 };
                 let ledger_note = ledger_excused_note(d, &suite.name, &ledger_red);
-                // A test on probation that still fails after the rerun may be red at the base:
-                // its fix did not hold (s3748).
+                // A quarantined test that still fails after the rerun may be red at the base:
+                // its fix did not hold (s3748), or it no longer just flakes (decision 4575).
                 if let (true, false, true, Some(tpl)) = (
                     who.trust_base,
                     yielding,
@@ -2295,7 +2295,7 @@ fn run_suite_credited(
                         .filter(|t| quarantined.contains(t))
                         .cloned()
                         .collect();
-                    probation_at_base(
+                    held_at_base(
                         who,
                         c_repo,
                         def,

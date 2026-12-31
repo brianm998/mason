@@ -1,15 +1,15 @@
 // SPDX-License-Identifier: GPL-3.0-or-later
 
 //! What the landing views say of the base branch's known red set (#3572): a line per project for
-//! the tests that are red and one for the fixed tests still being confirmed (#4728), and for each
-//! red of a batch what is known of the base. Display only: no landing verdict reads anything from
-//! here.
+//! the tests that are red, one for the flaky tests (decision 4575) and one for the fixed tests
+//! still being confirmed (#4728), and for each red of a batch what is known of the base. Display
+//! only: no landing verdict reads anything from here.
 
 use crate::autoquarantine::{self, PROBATION_PASSES};
 use crate::daemon::{now_ms, Daemon};
 use crate::knownred::{self, Known};
 use mason_core::{ProjectId, TaskId};
-use mason_protocol::RedTest;
+use mason_protocol::{FlakyTest, FlakyTests, RedTest};
 use mason_store::LedgerRow;
 use serde_json::{json, Value};
 use std::collections::{BTreeMap, BTreeSet};
@@ -50,11 +50,54 @@ pub(crate) struct DevelopConfirming {
     pub tests: Vec<ConfirmingTest>,
 }
 
-/// The base branch's known red set, split by what still needs work.
-#[derive(Clone, Debug, Default, PartialEq, Eq)]
+/// The base branch's known set, split by what still needs work: what is red, what is flaky and
+/// what is fixed and being confirmed.
+#[derive(Clone, Debug, Default, PartialEq)]
 pub(crate) struct DevelopKnown {
     pub red: Option<DevelopRed>,
+    pub flaky: Option<FlakyTests>,
     pub confirming: Option<DevelopConfirming>,
+}
+
+/// "4 flaky tests being fixed on develop (#7, #9)", and the tests with no open fix task counted
+/// apart. It says nothing of whether the base is green.
+pub(crate) fn flaky_line(branch: &str, tests: &[FlakyTest]) -> String {
+    let fixes: BTreeSet<u64> = tests
+        .iter()
+        .map(|t| t.fix_task)
+        .filter(|n| *n != 0)
+        .collect();
+    let fixing = tests.iter().filter(|t| t.fix_task != 0).count();
+    let s = |n: usize| if n == 1 { "" } else { "s" };
+    let mut parts = vec![];
+    if fixing > 0 {
+        let list: Vec<String> = fixes.iter().map(|n| format!("#{n}")).collect();
+        parts.push(format!(
+            "{fixing} flaky test{} being fixed on {branch} ({})",
+            s(fixing),
+            list.join(", ")
+        ));
+    }
+    let loose = tests.len() - fixing;
+    if loose > 0 {
+        parts.push(format!(
+            "{loose} flaky test{} on {branch} {} no fix task",
+            s(loose),
+            if loose == 1 { "has" } else { "have" }
+        ));
+    }
+    parts.join("; ")
+}
+
+pub(crate) fn flaky_json(f: &FlakyTests) -> Value {
+    json!({
+        "line": f.line,
+        "tests": f.tests.iter().map(|t| json!({
+            "suite": t.suite, "test": t.test, "flakes": t.flakes,
+            "last_seen_ms": t.last_seen_ms, "fix_task": t.fix_task, "fix_state": t.fix_state,
+            "cause": t.cause, "by_person": t.by_person,
+        })).collect::<Vec<_>>(),
+    })
 }
 
 impl DevelopConfirming {
@@ -140,7 +183,7 @@ impl DevelopRed {
 
 /// True when the ledger entry counts for this project: by the project it was seen in, else by its
 /// fix task's, else by the project's definition holding its suite (a quarantine names neither).
-fn belongs(d: &Daemon, w: &mason_engine::World, pid: ProjectId, name: &str, r: &LedgerRow) -> bool {
+pub(crate) fn belongs(d: &Daemon, w: &mason_engine::World, pid: ProjectId, name: &str, r: &LedgerRow) -> bool {
     if !r.project.is_empty() {
         return r.project == name;
     }
@@ -163,10 +206,20 @@ fn probation_passes(r: &LedgerRow) -> Option<u32> {
     autoquarantine::probation_of(&r.reason)
 }
 
-/// Split the unexpired ledger `rows` of one project into the tests that are red and the fixed
-/// ones being confirmed: those held only by automatic quarantines on probation. The rows of one
-/// test are merged as [`knownred::known_at_time`] merges them.
-fn split(rows: &[LedgerRow]) -> (Vec<KnownTest>, Vec<ConfirmingTest>) {
+/// The known set of one project: the tests that are red, the flaky ones with the rows that hold
+/// them, and the fixed ones being confirmed.
+#[derive(Default)]
+struct Split<'a> {
+    red: Vec<KnownTest>,
+    flaky: Vec<(&'a str, &'a str, Vec<&'a LedgerRow>)>,
+    confirming: Vec<ConfirmingTest>,
+}
+
+/// Split the unexpired ledger `rows` of one project. A test with a row of the base is red, also
+/// when it is quarantined as well. Of those held only by quarantines, the automatic ones on
+/// probation are being confirmed and the rest are flaky. The rows of one test are merged as
+/// [`knownred::known_at_time`] merges them.
+fn split(rows: &[LedgerRow]) -> Split<'_> {
     let mut held: BTreeMap<(&str, &str), Vec<&LedgerRow>> = BTreeMap::new();
     for r in rows {
         if matches!(r.source.as_str(), "owner" | "flaky" | "base") {
@@ -174,23 +227,17 @@ fn split(rows: &[LedgerRow]) -> (Vec<KnownTest>, Vec<ConfirmingTest>) {
             held.entry((suite, &r.test)).or_default().push(r);
         }
     }
-    let (mut red, mut confirming) = (vec![], vec![]);
+    let mut out = Split::default();
     for ((suite, test), mut rows) in held {
-        // A quarantine first, the suite's own name before `~ledger`.
-        rows.sort_by_key(|r| (r.source == "base", r.suite != suite));
+        // The base's row first (its fix task is the one for the red), the suite's own name
+        // before `~ledger`.
+        rows.sort_by_key(|r| (r.source != "base", r.suite != suite));
         let fix = rows.iter().find_map(|r| match r.source.as_str() {
             "base" => r.fix_task.map(|n| format!("task #{n}")),
             _ => Some(r.reason.clone()).filter(|x| !x.trim().is_empty()),
         });
-        let passes: Option<Vec<u32>> = rows.iter().map(|r| probation_passes(r)).collect();
-        match passes.and_then(|p| p.into_iter().min()) {
-            Some(passes) => confirming.push(ConfirmingTest {
-                suite: suite.to_string(),
-                test: test.to_string(),
-                fix: autoquarantine::without_probation(&fix.unwrap_or_default()).to_string(),
-                passes,
-            }),
-            None => red.push(KnownTest {
+        if rows.iter().any(|r| r.source == "base") {
+            out.red.push(KnownTest {
                 suite: suite.to_string(),
                 test: test.to_string(),
                 first_base: rows
@@ -199,13 +246,76 @@ fn split(rows: &[LedgerRow]) -> (Vec<KnownTest>, Vec<ConfirmingTest>) {
                     .find(|b| !b.is_empty())
                     .unwrap_or_default(),
                 fix,
+            });
+            continue;
+        }
+        let passes: Option<Vec<u32>> = rows.iter().map(|r| probation_passes(r)).collect();
+        match passes.and_then(|p| p.into_iter().min()) {
+            Some(passes) => out.confirming.push(ConfirmingTest {
+                suite: suite.to_string(),
+                test: test.to_string(),
+                fix: autoquarantine::without_probation(&fix.unwrap_or_default()).to_string(),
+                passes,
             }),
+            None => out.flaky.push((suite, test, rows)),
         }
     }
-    (red, confirming)
+    out
 }
 
-/// The known red set of the project's base, from one read of the ledger.
+/// What the views say of each flaky test.
+fn flaky_tests(
+    d: &Daemon,
+    w: &mason_engine::World,
+    pid: ProjectId,
+    held: &[(&str, &str, Vec<&LedgerRow>)],
+    now: u64,
+) -> Vec<FlakyTest> {
+    let since = now.saturating_sub(autoquarantine::WINDOW_DAYS * 86_400_000);
+    let by_task = d.store.flaky_tasks_since(since).unwrap_or_default();
+    let at_base = d.store.base_flaky_since(since).unwrap_or_default();
+    let seen = d.store.flaky_since(since).unwrap_or_default();
+    held.iter()
+        .map(|(suite, test, rows)| {
+            let tasks: BTreeSet<u64> = by_task
+                .iter()
+                .filter(|r| r.0 == *suite && r.1 == *test)
+                .map(|r| r.2)
+                .collect();
+            let commits: BTreeSet<&str> = at_base
+                .iter()
+                .filter(|r| r.0 == *suite && r.1 == *test)
+                .map(|r| r.2.as_str())
+                .collect();
+            let last_seen_ms = seen
+                .iter()
+                .filter(|r| r.0 == *suite && r.1 == *test)
+                .map(|r| r.2)
+                .max()
+                .unwrap_or_else(|| rows.iter().map(|r| r.last_seen_ms).max().unwrap_or(0));
+            let named = rows.iter().find_map(|r| fix_number(&r.reason));
+            let fix = autoquarantine::open_fix(w, pid, suite, test, named);
+            FlakyTest {
+                suite: suite.to_string(),
+                test: test.to_string(),
+                flakes: (tasks.len() + commits.len()) as u32,
+                last_seen_ms,
+                fix_task: fix.map_or(0, |t| t.id.0),
+                fix_state: fix.map_or_else(String::new, |t| {
+                    mason_store::state_name(t.state).to_string()
+                }),
+                cause: rows
+                    .iter()
+                    .filter_map(|r| d.store.quarantine_cause(&r.suite, &r.test).ok().flatten())
+                    .find(|c| !c.is_empty())
+                    .unwrap_or_else(|| "unknown".into()),
+                by_person: rows.iter().any(|r| r.owner != autoquarantine::OWNER),
+            }
+        })
+        .collect()
+}
+
+/// The known set of the project's base, from one read of the ledger.
 pub(crate) fn develop_known(d: &Daemon, w: &mason_engine::World, pid: ProjectId) -> DevelopKnown {
     let projects = d.projects();
     let Some(p) = projects.get(&pid) else {
@@ -219,7 +329,18 @@ pub(crate) fn develop_known(d: &Daemon, w: &mason_engine::World, pid: ProjectId)
         .into_iter()
         .filter(|r| r.expires_at > now && belongs(d, w, pid, &p.id, r))
         .collect();
-    let (red, confirming) = split(&rows);
+    let Split {
+        red,
+        flaky,
+        confirming,
+    } = split(&rows);
+    let flaky = (!flaky.is_empty()).then(|| {
+        let tests = flaky_tests(d, w, pid, &flaky, now);
+        FlakyTests {
+            line: flaky_line(&p.base, &tests),
+            tests,
+        }
+    });
     let red = (!red.is_empty()).then(|| {
         let base_ref = p.base_ref();
         let tip = crate::file_hold::read_ref(&p.path, &base_ref)
@@ -239,7 +360,11 @@ pub(crate) fn develop_known(d: &Daemon, w: &mason_engine::World, pid: ProjectId)
         branch: p.base.clone(),
         tests: confirming,
     });
-    DevelopKnown { red, confirming }
+    DevelopKnown {
+        red,
+        flaky,
+        confirming,
+    }
 }
 
 fn same_test(known: &str, red: &str) -> bool {

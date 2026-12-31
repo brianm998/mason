@@ -197,6 +197,7 @@ pub fn parse_batch_host_id(id: &str) -> Option<u64> {
 pub fn sweep_once(d: &Arc<Daemon>) -> Vec<String> {
     let mut filed = vec![];
     crate::autoquarantine::lift_landed(d);
+    crate::autoquarantine::raise_lying(d, crate::daemon::now_ms());
     crate::baselift::lift_by_baselines(d);
     crate::fix_moot::sweep(d);
     crate::releases::commands::prune_dead_base_reds(d);

@@ -2688,6 +2688,7 @@ impl<'a> Ctx<'a> {
                 window_s: cfg.as_ref().map_or(0, |c| c.window.as_secs()),
                 parallel: cfg.as_ref().map_or(0, |c| c.parallel as u32),
                 develop_red: known.red.map(|r| r.line()).unwrap_or_default(),
+                develop_flaky: known.flaky,
                 develop_confirming: known.confirming.map(|c| c.line()).unwrap_or_default(),
                 ..Default::default()
             });

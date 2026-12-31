@@ -761,12 +761,16 @@ pub(super) fn exit_at_base(
     }
 }
 
-/// `held` are quarantined tests that failed this run and its rerun. Those on probation whose fix
-/// `base` contains are run alone at `base`; each that fails there too is the fix's regression
-/// ([`crate::autoquarantine::regressed`]). The run at the base tells a fix that broke the test
-/// from a change under test that did.
+/// `held` are quarantined tests that failed this run and its rerun. Some are run alone at
+/// `base`, which tells a test that is broken there from a change under test that broke it:
+///
+/// - those on probation whose fix `base` contains: each that fails there too is the fix's
+///   regression ([`crate::autoquarantine::regressed`]);
+/// - those of an automatic quarantine not on probation, once per base commit: one that fails at
+///   two of them with no pass between is red at the base
+///   ([`crate::autoquarantine::base_checked`], decision 4575).
 #[allow(clippy::too_many_arguments)]
-pub(super) fn probation_at_base(
+pub(super) fn held_at_base(
     who: &Who,
     c_repo: &Path,
     def: &Definition,
@@ -781,26 +785,48 @@ pub(super) fn probation_at_base(
         return;
     };
     let Some(p) = who.d.project(pid) else { return };
+    if held.is_empty() || ahead_tree(who, base) {
+        return;
+    }
+    let store = &who.d.store;
     let fixed: Vec<(String, u64, String)> = held
         .iter()
         .filter_map(|t| {
-            let fix =
-                crate::autoquarantine::fix_on_probation(&who.d.store, &suite.name, t, now_ms())?;
+            let fix = crate::autoquarantine::fix_on_probation(store, &suite.name, t, now_ms())?;
             let merge = super::branch_merge(c_repo, &p.branch(fix), base)?;
             Some((t.clone(), fix, merge))
         })
         .collect();
-    if fixed.is_empty() || ahead_tree(who, base) {
+    let loose: Vec<&String> = held
+        .iter()
+        .filter(|t| {
+            crate::autoquarantine::claim_base_check(store, &suite.name, t, base, now_ms())
+        })
+        .collect();
+    let names: Vec<String> = fixed
+        .iter()
+        .map(|f| f.0.clone())
+        .chain(loose.iter().map(|t| (*t).clone()))
+        .collect();
+    if names.is_empty() {
         return;
     }
-    let names: Vec<String> = fixed.iter().map(|f| f.0.clone()).collect();
     let AtBase::Failing(failing, ..) =
         failing_at_base(who, c_repo, def, suite, base, lock, dev, template, &names)
     else {
+        for test in &loose {
+            crate::autoquarantine::unclaim_base(store, &suite.name, test, base);
+        }
         return;
     };
+    let error_of = |test: &str| {
+        failing
+            .iter()
+            .find(|f| f.0 == test)
+            .map(|f| f.1.as_str())
+    };
     for (test, fix, merge) in &fixed {
-        let Some((_, error)) = failing.iter().find(|f| &f.0 == test) else {
+        let Some(error) = error_of(test) else {
             continue;
         };
         crate::autoquarantine::regressed(
@@ -815,6 +841,9 @@ pub(super) fn probation_at_base(
                 error,
             },
         );
+    }
+    for test in loose {
+        crate::autoquarantine::base_checked(&who.d, pid, &suite.name, test, base, error_of(test));
     }
 }
 
