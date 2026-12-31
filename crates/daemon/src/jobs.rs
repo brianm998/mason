@@ -568,6 +568,13 @@ impl Ctx {
         if !self.d.repin_to(self.task, Some(self.run), &cur) {
             return false;
         }
+        // The red on record would force the suite back into the plan; when the base changed how
+        // the step selects it, the current definition decides alone.
+        if crate::defs::suite_use_changed(&self.def, &cur, &self.step.name, &name) {
+            if let Err(e) = self.d.store.clear_task_step_red(self.task.0, &name) {
+                tracing::warn!(task = self.task.0, suite = %name, "the red could not be dropped: {e}");
+            }
+        }
         self.release_lease();
         match ctx(&self.d, self.task, self.run) {
             Ok(c) => execute(&c, c.state),

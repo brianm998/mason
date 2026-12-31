@@ -627,9 +627,19 @@ pub(crate) fn def_changes(old: &Definition, new: &Definition) -> String {
 }
 
 /// Did suite `name`, as step `step` uses it, change between two definitions? Its table differs
-/// (added and removed count), only one of the two lists it in the step's `suites`, or the
-/// `[impact]` globs that name it differ.
+/// (added and removed count), or how the step selects it does ([`suite_use_changed`]).
 pub(crate) fn suite_changed(old: &Definition, new: &Definition, step: &str, name: &str) -> bool {
+    old.testing.suite(name) != new.testing.suite(name) || suite_use_changed(old, new, step, name)
+}
+
+/// Does only one of the two definitions list suite `name` in the `suites` of step `step`, or do
+/// the `[impact]` globs that name it differ?
+pub(crate) fn suite_use_changed(
+    old: &Definition,
+    new: &Definition,
+    step: &str,
+    name: &str,
+) -> bool {
     let listed = |d: &Definition| {
         d.step(step)
             .is_some_and(|s| s.suites.iter().any(|x| x == name))
@@ -642,8 +652,7 @@ pub(crate) fn suite_changed(old: &Definition, new: &Definition, step: &str, name
             .collect()
     }
     let (a, b) = (&old.testing.impact, &new.testing.impact);
-    old.testing.suite(name) != new.testing.suite(name)
-        || listed(old) != listed(new)
+    listed(old) != listed(new)
         || globs(&a.entries, name) != globs(&b.entries, name)
         || globs(&a.overrides, name) != globs(&b.overrides, name)
 }
