@@ -1958,15 +1958,17 @@ fn run_suite_credited(
                         feedback: out(""),
                     };
                 }
-                // Every failure is the missing-helper panic: the prebuilt pack was incomplete, so
-                // no test ran for real. No rerun, no base check, not charged to the task (#3327).
+                // Every failure is the missing-helper panic: a helper binary was not there (in the
+                // prebuilt pack, or not built here), so no test ran for real. No rerun, no base
+                // check, not charged to the task (#3327).
                 if all_failures_missing_helper(&j.output, failures) {
                     end_note.void();
                     env_down(who, def, suite, cwd, dev.as_ref());
+                    let why = missing_helper_reason(&j.output);
                     return infra_run(
-                        "the prebuilt pack lacks a helper binary",
+                        &why,
                         format!(
-                            "`{}`: every failed test panicked because a helper binary was missing from the pack; no result.\n",
+                            "`{}`: every failed test panicked because a helper binary was missing: {why}; no result.\n",
                             suite.name
                         ),
                     );

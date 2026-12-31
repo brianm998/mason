@@ -2448,9 +2448,10 @@ class MonitorModel(
     }
 
     /** Forget every number computed for the previous selection, so it never shows under the new
-     *  name. The header keeps its project list and banners (the picker needs them); its counts go. */
+     *  name. The header keeps its project list and banners (the picker needs them); its counts and
+     *  intake lists go. */
     internal fun clearProjectScoped() {
-        header = header?.copy(counts = emptyList(), attention = 0, status = "", project = projectState)
+        header = header?.copy(counts = emptyList(), attention = 0, status = "", candidates = emptyList(), pending_issues = emptyList(), project = projectState)
         sidebar = null
         home = null
         landing = null

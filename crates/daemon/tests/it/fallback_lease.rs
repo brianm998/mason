@@ -6,9 +6,11 @@
 //! GitHub and started here at once, beside everything else. No duration is asserted.
 
 use crate::support;
+use mason_core::{State, TrustSource};
+use serde_json::json;
 use std::collections::BTreeMap;
 use support::lw::*;
-use support::wait_for;
+use support::{file_task_as, state_of, wait_for, Scratch};
 
 fn compile() -> BTreeMap<String, u32> {
     BTreeMap::from([("compile".to_string(), 1)])
@@ -493,4 +495,111 @@ fn checks_waiting_on_their_own_slots_are_alerted_and_explained() {
         assert!(c.join().unwrap().is_err());
     }
     assert!(d.broker.deadlock_alerts().is_empty());
+}
+
+/// A suite that is red unless its build ran in the checkout, sharded so that a step granted too
+/// few runner units runs it here. The build notes each run in `log`.
+fn built_def(log: &std::path::Path) -> String {
+    format!(
+        r#"schema = 1
+start = "develop"
+
+[resource.test-suite]
+count = 1
+
+[step.develop]
+type = "agent"
+category = "developing"
+next = "test"
+
+[step.test]
+type = "test"
+category = "testing"
+suites = ["checks"]
+uses = {{ test-suite = 1 }}
+on_red = "develop"
+max_rounds = 1
+next = "land"
+
+[step.land]
+type = "landing"
+category = "landing"
+
+[suite.checks]
+build = "echo b >> '{log}' && touch built.marker"
+command = "[ -f built.marker ] && sh checks.sh"
+shard_command = "[ -f built.marker ] && sh checks.sh {{shard}}"
+shards = 4
+parser = "tap"
+min_tests = 1
+level = "unit"
+"#,
+        log = log.display()
+    )
+}
+
+/// Run one task to landed and return how often the suite was built and the builds its step runs
+/// recorded. `remote` places the suite on a silent GitHub with one runner unit free of the four.
+fn built_task(remote: bool) -> (usize, usize) {
+    std::env::set_var("MASON_SHORT_GRANT_TOKEN", "x");
+    let out = tempfile::tempdir().unwrap();
+    let log = out.path().join("builds");
+    let s = Scratch::new(
+        "true",
+        json!({"steps": {"develop": [[
+            {"sh": "echo hello > hello.txt && git add -A && git -c user.name=t -c user.email=t@t commit -qm hello"},
+            {"call": {"tool": "submit_change", "args": {"summary": "hello", "head": "$HEAD"}}}
+        ]]}}),
+    );
+    let github = remote.then(crate::landing::silent_github);
+    let extra = github.as_ref().map_or_else(String::new, |(url, ..)| {
+        format!(
+            "[remote_runs]\nkind = \"github-actions\"\napi = \"{url}\"\nrepo = \"o/r\"\n\
+             token = \"env:MASON_SHORT_GRANT_TOKEN\"\nruns_on = \"macos-latest\"\n\
+             fallback = \"local\"\nspill_after = 86400\n"
+        )
+    });
+    s.write_project("scratch", "true", &extra);
+    s.push_files(
+        &[
+            (".mason/mason.toml", &built_def(&log)),
+            (".gitignore", "built.marker\n"),
+            ("checks.sh", "echo 1..1\necho 'ok 1 - a'\n"),
+        ],
+        "setup",
+    );
+    let mode = if remote { "favor-remote" } else { "local" };
+    std::fs::write(
+        s.config_dir.join("remote.toml"),
+        format!("mode = \"{mode}\"\n"),
+    )
+    .unwrap();
+    let d = s.start();
+    d.broker.set_limit("gha", 3).unwrap();
+    d.broker.set_limit("gha-macos", 3).unwrap();
+    // One of the two runner units work may have (the third is kept for landing).
+    let _runner = remote.then(|| step_lease(&d, 901, &[("gha", 1)]));
+    let t = file_task_as(
+        &d,
+        "Add hello",
+        "Please do it.",
+        true,
+        TrustSource::Owner,
+        false,
+    );
+    wait_for("the task to land", 180, || state_of(&d, t) == State::Landed);
+    let builds = std::fs::read_to_string(&log).unwrap_or_default();
+    let phases = d.store.step_phases(t.0).unwrap();
+    let recorded = phases.iter().filter(|p| p.phase == "build").count();
+    (builds.lines().count(), recorded)
+}
+
+#[test]
+fn a_tasks_suite_sent_back_from_github_is_built_before_it_runs_here() {
+    assert_eq!(built_task(true), (1, 1));
+}
+
+#[test]
+fn a_tasks_suite_placed_here_from_the_start_is_built_once() {
+    assert_eq!(built_task(false), (1, 1));
 }

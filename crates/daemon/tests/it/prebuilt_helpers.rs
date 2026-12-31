@@ -201,3 +201,22 @@ fn all_shards_failing_on_a_missing_helper_is_an_infra_verdict() {
     assert!(!missing(&out, &[]));
     assert!(!missing("no sections here", &both));
 }
+
+#[test]
+fn the_no_result_line_names_the_missing_binary() {
+    use mason_daemon::suites::missing_helper_reason as reason;
+    let panic = "is missing: the helper binaries are built by the suite's build step";
+    let here = format!(
+        "thread 'a' panicked at x.rs:1:2:\n/a b/target/4761/debug/fake-claude {panic}; run it\n"
+    );
+    assert_eq!(
+        reason(&here),
+        "the helper binary `fake-claude` is missing in `/a b/target/4761/debug`"
+    );
+    let packed = format!("/w/_temp/mason-prebuilt/debug/fake-claude {panic}\n");
+    assert_eq!(
+        reason(&packed),
+        "the prebuilt pack lacks the helper binary `fake-claude` in `/w/_temp/mason-prebuilt/debug`"
+    );
+    assert_eq!(reason("nothing"), "a helper binary is missing");
+}
