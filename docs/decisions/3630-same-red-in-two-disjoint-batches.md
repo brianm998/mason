@@ -17,6 +17,8 @@ common failed on one assertion and each searched for about 4 h before the ledger
 - It is then ledgered (`source = base`, `first_base` = the older base, the note naming both
   batches), one fix task is filed or joined, and both batches' records show it excused.
 - A test a member of either batch was filed to fix is not excused.
+- Only a commit the base branch holds can be the base (#4902): a sighting whose base is not one is
+  neither kept nor compared.
 - It does not wait for a base run: a test that fails at the base only some of the time reads green
   there, and that is the case that cost the most.
 
