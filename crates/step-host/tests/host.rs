@@ -285,7 +285,7 @@ fn ctl(args: &[&str]) -> Child {
         .stdout(Stdio::null())
         .stderr(Stdio::null())
         .spawn()
-        .unwrap()
+        .unwrap_or_else(|e| panic!("cannot start {CTL}: {e}"))
 }
 
 fn ctl_wait(args: &[&str]) -> bool {
