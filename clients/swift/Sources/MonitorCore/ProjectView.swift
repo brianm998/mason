@@ -271,21 +271,18 @@ extension MonitorModel {
     /// A card's title: filter to the project and go Home.
     public func showProject(_ p: String) {
         project = p
-        subscribe?()
         goFromCard(.home)
     }
 
     /// A state tile: that state's page, filtered to the project.
     public func openProjectState(_ p: String, state: String) {
         project = p
-        subscribe?()
         goFromCard(Page.sectionPage(state) ?? .home)
     }
 
     /// "Releases": the Releases page for the project.
     public func openProjectReleases(_ p: String) {
         project = p
-        subscribe?()
         go(.releases)
     }
 

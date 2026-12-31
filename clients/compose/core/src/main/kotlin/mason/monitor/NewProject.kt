@@ -725,7 +725,6 @@ fun MonitorModel.approveStarterTasks(all: Boolean = false) {
 fun MonitorModel.openNewProjectCreated() {
     val c = newProject?.created ?: return
     project = c.project
-    subscribe?.invoke()
     goHome()
     newProjectWindow = false
 }

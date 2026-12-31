@@ -53,6 +53,23 @@ final class ProjectScopeTests: XCTestCase {
         XCTAssertEqual(m.header?.attention, 1)
     }
 
+    func testAChangedProjectAsksForItsViewsOnce() {
+        let m = MonitorModel()
+        var side = Mason_V1_View()
+        side.body = .sidebar(Mason_V1_SidebarView())
+        m.apply(side)
+        XCTAssertNotNil(m.sidebar)
+        var asked: [(project: String, cleared: Bool)] = []
+        m.subscribe = { asked.append((m.project, m.sidebar == nil)) }
+        m.project = "b"
+        XCTAssertEqual(asked.map(\.project), ["b"])
+        XCTAssertEqual(asked.map(\.cleared), [true])
+        m.project = "b"
+        XCTAssertEqual(asked.count, 1)
+        XCTAssertTrue(m.openReleaseSetup(.setupConfigured, project: "a"))
+        XCTAssertEqual(asked.map(\.project), ["b", "a"])
+    }
+
     func testAStaleLandingViewIsNeverKept() {
         let m = MonitorModel()
         var l = Mason_V1_LandingView()

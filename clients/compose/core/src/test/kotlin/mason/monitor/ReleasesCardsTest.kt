@@ -80,6 +80,15 @@ class ReleasesCardsTest {
     }
 
     @Test
+    fun theGearAsksForTheViewsOfTheProjectItSelects() {
+        val m = MonitorModel()
+        val asked = mutableListOf<String>()
+        m.subscribe = { asked += m.project }
+        assertTrue(m.openReleaseSetup(SetupState.SETUP_CONFIGURED, "b"))
+        assertEquals(listOf("b"), asked)
+    }
+
+    @Test
     fun theSheetLinksToTheReleaseTab() {
         val m = MonitorModel()
         m.openReleaseSetup(SetupState.SETUP_CONFIGURED)
