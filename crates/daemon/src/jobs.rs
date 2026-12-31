@@ -565,7 +565,19 @@ impl Ctx {
             return false;
         }
         let _ = std::fs::write(&file, format!("{seen}{mine}\n"));
-        if !self.d.repin_to(self.task, Some(self.run), &cur) {
+        self.run_again_under(&cur)
+    }
+
+    /// The step's definition no longer has what it waits for: pin the task to `cur` and run the
+    /// step again, in this same run, with the base folded in afresh.
+    pub(crate) fn rerun_under(&self, cur: &Definition) {
+        let _ = std::fs::remove_file(prepared_record(self));
+        self.run_again_under(cur);
+    }
+
+    /// Returns `false` when the task could not be repinned.
+    fn run_again_under(&self, cur: &Definition) -> bool {
+        if !self.d.repin_to(self.task, Some(self.run), cur) {
             return false;
         }
         self.release_lease();
