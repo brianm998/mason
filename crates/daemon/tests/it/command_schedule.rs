@@ -171,13 +171,21 @@ fn a_removed_or_renamed_schedule_ends_its_alert_and_a_returning_one_raises_it_ag
         s.write_project("scratch", "true", more);
         d.reload_registration("scratch").unwrap();
     };
+    let listed = || {
+        let health = mason_daemon::introspect::health(&d);
+        let rows = health["schedules"].as_array().unwrap();
+        rows.iter().find(|r| r["name"] == NAME).cloned()
+    };
+    assert!(listed().is_some());
     reload("");
     assert_eq!(alerts(&d), 0, "removed");
+    assert!(listed().is_none(), "removed");
     reload(&extra("false", "").replace("[schedule.cmd]", "[schedule.other]"));
     assert_eq!(alerts(&d), 0, "renamed");
     assert_eq!(d.store.schedule(NAME).unwrap().unwrap().failures, 1);
     reload(&extra("false", ""));
     assert_eq!(alerts(&d), 1, "back under the same name, with its history");
+    assert_eq!(listed().unwrap()["command"]["failures"], 1);
 }
 
 #[test]
