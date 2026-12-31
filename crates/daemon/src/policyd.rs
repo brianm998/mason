@@ -24,9 +24,18 @@
 
 use std::collections::VecDeque;
 use std::path::Path;
-use std::sync::atomic::{AtomicU32, Ordering};
-use std::sync::{Arc, Mutex, OnceLock};
 #[cfg(target_os = "macos")]
+use std::sync::atomic::AtomicBool;
+use std::sync::atomic::{AtomicU32, Ordering};
+#[cfg(target_os = "macos")]
+use std::sync::mpsc::{channel, Sender};
+#[cfg(any(target_os = "macos", all(test, unix)))]
+use std::sync::mpsc::{Receiver, RecvTimeoutError};
+#[cfg(target_os = "macos")]
+use std::sync::Weak;
+use std::sync::{Arc, Mutex, OnceLock};
+use std::thread::JoinHandle;
+#[cfg(any(target_os = "macos", all(test, unix)))]
 use std::time::Duration;
 use std::time::Instant;
 
@@ -431,10 +440,14 @@ impl Meter {
     }
 }
 
-/// The real reading: a thread samples `syspolicyd` every few seconds.
+/// The real reading: a thread samples `syspolicyd` every few seconds. Its threads end once it is
+/// dropped, so one process that starts many daemons does not collect them.
 #[derive(Debug)]
 pub struct Sampler {
     pct: AtomicU32,
+    /// Never sent on: dropping these wakes each thread's nap, which ends it.
+    #[cfg(target_os = "macos")]
+    _stop: [Sender<()>; 3],
 }
 
 impl PolicySource for Sampler {
@@ -446,34 +459,70 @@ impl PolicySource for Sampler {
 
 impl Sampler {
     /// Start sampling. `limit` is `syspolicyd_max_pct`; probes are written under `data_dir`.
-    /// On anything but macOS the reading is always `None` and no thread starts.
-    pub fn start(data_dir: &Path, limit: u32) -> Arc<Sampler> {
-        let s = Arc::new(Sampler {
-            pct: AtomicU32::new(NONE),
-        });
+    /// `track` is given each thread started. On anything but macOS the reading is always `None`
+    /// and no thread starts.
+    pub fn start(
+        data_dir: &Path,
+        limit: u32,
+        mut track: impl FnMut(JoinHandle<()>),
+    ) -> Arc<Sampler> {
         #[cfg(target_os = "macos")]
         {
+            let (sample_stop, sample_nap) = channel();
+            let (probe_stop, probe_nap) = channel();
+            let (watch_stop, watch_nap) = channel();
+            let s = Arc::new(Sampler {
+                pct: AtomicU32::new(NONE),
+                _stop: [sample_stop, probe_stop, watch_stop],
+            });
             let watch = Arc::new(Watch {
-                out: s.clone(),
+                // Weak: a thread holding the sampler would keep it, and itself, for ever.
+                out: Arc::downgrade(&s),
                 jam: Mutex::new(Jam::new(limit)),
+                held: AtomicBool::new(false),
             });
             let dir = data_dir.join("syspolicyd-probe");
             clear_old_probes(&dir);
+            let mut spawned = |t: std::io::Result<JoinHandle<()>>| {
+                if let Ok(t) = t {
+                    track(t);
+                }
+            };
             let me = watch.clone();
-            let _ = start_thread("syspolicyd-sampler", move || forever(|| me.sample()));
+            spawned(start_thread("syspolicyd-sampler", move || {
+                forever(|| me.sample(&sample_nap))
+            }));
             let me = watch.clone();
-            let _ = start_thread("syspolicyd-probe", move || forever(|| me.probe(&dir)));
-            let _ = start_thread("syspolicyd-watch", move || forever(|| watch.watch()));
+            spawned(start_thread("syspolicyd-probe", move || {
+                forever(|| me.probe(&dir, &probe_nap))
+            }));
+            spawned(start_thread("syspolicyd-watch", move || {
+                forever(|| watch.watch(&watch_nap))
+            }));
+            s
         }
         #[cfg(not(target_os = "macos"))]
-        let _ = (data_dir, limit);
-        s
+        {
+            let _ = (data_dir, limit, &mut track);
+            Arc::new(Sampler {
+                pct: AtomicU32::new(NONE),
+            })
+        }
     }
+}
+
+/// Wait `dur`; false, at once, when the other end of `stop` is dropped.
+#[cfg(any(target_os = "macos", all(test, unix)))]
+pub(crate) fn nap(stop: &Receiver<()>, dur: Duration) -> bool {
+    matches!(stop.recv_timeout(dur), Err(RecvTimeoutError::Timeout))
 }
 
 /// The one place this module starts a thread: a panic is logged, never a silent death.
 #[cfg(any(target_os = "macos", all(test, unix)))]
-fn start_thread(name: &str, body: impl FnOnce() + Send + 'static) -> std::io::Result<()> {
+fn start_thread(
+    name: &str,
+    body: impl FnOnce() + Send + 'static,
+) -> std::io::Result<JoinHandle<()>> {
     std::thread::Builder::new()
         .name(name.into())
         .spawn(move || {
@@ -481,17 +530,15 @@ fn start_thread(name: &str, body: impl FnOnce() + Send + 'static) -> std::io::Re
                 tracing::error!("a syspolicyd thread panicked");
             }
         })
-        .map(|_| ())
 }
 
 /// Run `body` again whenever it panics: a dead watch thread would leave the hold as it was.
+/// `body` returns only when its sampler has been dropped.
 #[cfg(target_os = "macos")]
 fn forever(body: impl Fn()) {
-    loop {
-        if std::panic::catch_unwind(std::panic::AssertUnwindSafe(&body)).is_err() {
-            tracing::error!("a syspolicyd thread panicked; starting it again");
-            std::thread::sleep(Duration::from_secs(1));
-        }
+    while std::panic::catch_unwind(std::panic::AssertUnwindSafe(&body)).is_err() {
+        tracing::error!("a syspolicyd thread panicked; starting it again");
+        std::thread::sleep(Duration::from_secs(1));
     }
 }
 
@@ -499,8 +546,10 @@ fn forever(body: impl Fn()) {
 /// start, so the watch thread goes on while the other two hang.
 #[cfg(target_os = "macos")]
 struct Watch {
-    out: Arc<Sampler>,
+    out: Weak<Sampler>,
     jam: Mutex<Jam>,
+    /// Whether the last [`Watch::apply`] held new processes.
+    held: AtomicBool,
 }
 
 #[cfg(target_os = "macos")]
@@ -512,13 +561,18 @@ impl Watch {
     /// Set the hold, the gate's number and the alert from what is known now.
     fn apply(&self) {
         let mut jam = self.jam();
+        // Looked at under the lock, so nothing is set after `release`.
+        let Some(out) = self.out.upgrade() else {
+            return;
+        };
         let now = mono_ms();
         let v = jam.verdict(now);
         STATUS
             .lock()
             .unwrap_or_else(|e| e.into_inner())
             .set(now, v.stuck);
-        self.out.pct.store(v.pct.unwrap_or(NONE), Ordering::SeqCst);
+        out.pct.store(v.pct.unwrap_or(NONE), Ordering::SeqCst);
+        self.held.store(v.hold, Ordering::SeqCst);
         if mason_platform::process::set_spawn_hold(v.hold) != v.hold {
             tracing::warn!(
                 hold = v.hold,
@@ -533,23 +587,32 @@ impl Watch {
         }
     }
 
+    /// The sampler is gone: nothing will lift a hold it left, so lift it now.
+    fn release(&self) {
+        let _jam = self.jam();
+        if self.held.swap(false, Ordering::SeqCst) {
+            *STATUS.lock().unwrap_or_else(|e| e.into_inner()) = Status::default();
+            mason_platform::process::set_spawn_hold(false);
+        }
+    }
+
     /// Starts no process, so it goes on in a jam.
-    fn watch(&self) {
-        loop {
-            std::thread::sleep(Duration::from_secs(1));
+    fn watch(&self, stop: &Receiver<()>) {
+        while nap(stop, Duration::from_secs(1)) {
             self.apply();
         }
+        self.release();
     }
 
     /// One `ps` at a time: a hung one is waited for, then killed, and no other is started until
     /// it has gone.
-    fn sample(&self) {
+    fn sample(&self, stop: &Receiver<()>) {
         let mut meter = Meter::default();
         let mut pid: Option<u32> = None;
         let mut down = Down::default();
         // Nothing is outstanding when this starts, also after a panic.
         self.jam().ps.abandoned();
-        loop {
+        while self.out.strong_count() > 0 {
             let sample = match self.cpu_seconds(&mut pid) {
                 Ok(sample) => sample,
                 Err(GaveUp) => {
@@ -575,7 +638,9 @@ impl Watch {
             let reading = sample.and_then(|_| meter.reading(now));
             self.jam().sampled(mono_ms(), hold, reading);
             self.apply();
-            std::thread::sleep(EVERY);
+            if !nap(stop, EVERY) {
+                return;
+            }
         }
     }
 
@@ -617,11 +682,10 @@ impl Watch {
     }
 
     /// One probe at a time, and only when [`Jam::start_probe`] says so.
-    fn probe(&self, dir: &Path) {
+    fn probe(&self, dir: &Path, stop: &Receiver<()>) {
         let mut n = 0u64;
         self.jam().probe.abandoned();
-        loop {
-            std::thread::sleep(Duration::from_secs(1));
+        while nap(stop, Duration::from_secs(1)) {
             if !self.jam().start_probe(mono_ms()) {
                 continue;
             }
@@ -923,6 +987,27 @@ mod tests {
         s.set(40, false);
         assert_eq!(keys(false, s, 40), ["syspolicyd_unstuck"]);
         assert!(keys(false, s, 30 + CLEARED_ALERT_MS).is_empty());
+    }
+
+    #[cfg(target_os = "macos")]
+    #[test]
+    fn a_dropped_samplers_threads_end() {
+        let dir = tempfile::tempdir().unwrap();
+        let mut threads = Vec::new();
+        let sampler = Sampler::start(dir.path(), 300, |t| threads.push(t));
+        assert_eq!(threads.len(), 3);
+        drop(sampler);
+        // Bounded so a regression fails instead of hanging; no duration is asserted.
+        for _ in 0..600 {
+            if threads.iter().all(JoinHandle::is_finished) {
+                break;
+            }
+            std::thread::sleep(Duration::from_millis(100));
+        }
+        assert!(
+            threads.iter().all(JoinHandle::is_finished),
+            "a thread outlived its sampler"
+        );
     }
 
     #[test]
