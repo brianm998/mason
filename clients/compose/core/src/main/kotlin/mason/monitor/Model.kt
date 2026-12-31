@@ -1910,10 +1910,14 @@ class MonitorModel(
      */
     suspend fun followProviderLive() {
         do {
-            if (connected && readOnlyReason == null) raw("GET", "/providers/live", id = "prov-live")
+            askProviderLive()
             if (!hasLocalProviders) return
             providerLivePause()
         } while (true)
+    }
+
+    internal fun askProviderLive() {
+        if (connected && readOnlyReason == null) raw("GET", "/providers/live", id = "prov-live")
     }
 
     fun switchProviderRouting(m: String) {
@@ -1947,6 +1951,15 @@ class MonitorModel(
 
     fun pauseProvider(name: String) { if (canAct) raw("POST", "/providers/$name/pause", id = "prov-pause", json = "{}") }
     fun resumeProvider(name: String) { if (canAct) raw("POST", "/providers/$name/resume", id = "prov-resume", json = "{}") }
+    /** Stop the account's model server: when its sessions have ended, or [now]. */
+    fun stopProviderServer(name: String, now: Boolean = false) {
+        if (canAct) raw("POST", "/providers/$name/server/stop", json = "{\"now\":$now}")
+    }
+    fun startProviderServer(name: String) { if (canAct) raw("POST", "/providers/$name/server/start", json = "{}") }
+    /** Cancel a stop that still waits for its sessions: the daemon's start call does that. */
+    fun keepProviderServer(name: String) {
+        if (canAct) raw("POST", "/providers/$name/server/start", json = PendingCommand.KEEP_RUNNING_BODY)
+    }
 
     /** Save the new order, the names top to bottom. */
     fun orderProviders(names: List<String>) {
@@ -1996,7 +2009,10 @@ class MonitorModel(
                 org.json.JSONObject(r.json).optString("policy").takeIf { it.isNotEmpty() }?.let { providerPolicy = it }
             } catch (e: org.json.JSONException) { }
             // A daemon from before the call refuses it: the cards then have no live lines.
-            "prov-live" -> if (r.ok) Codec.message(r.json, mason.v1.ProviderLiveView::class.java)?.let { providerLive.apply(it) }
+            "prov-live" -> if (r.ok) Codec.message(r.json, mason.v1.ProviderLiveView::class.java)?.let {
+                providerLive.apply(it)
+                settleAfterView(usage = true, live = true)
+            }
             "prov-adapters" -> addProvider?.let { if (r.ok) it.adapters = AdapterInfo.list(r.json) else it.refusal = r.error }
             "prov-add", "prov-add-test" -> addProvider?.let { f ->
                 f.busy = false

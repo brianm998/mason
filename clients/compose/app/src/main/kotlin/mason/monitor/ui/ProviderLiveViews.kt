@@ -43,6 +43,7 @@ internal fun ProviderLiveBlock(name: String, lines: ProviderLiveLines) {
 
     Column(Modifier.fillMaxWidth(), verticalArrangement = Arrangement.spacedBy(theme.spacingSmall)) {
         line("state", lines.state, failed = lines.failed)
+        line("server-note", lines.serverNote, failed = lines.serverFailed)
         lines.graph?.let { ProviderGpuGraphView(it, Modifier.testTag("providers:gpu-graph:$name")) }
         line("not-measured", lines.notMeasured, muted = true)
         line("gpu", lines.gpu)
