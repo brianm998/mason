@@ -291,19 +291,27 @@ fn explore_anyway_before_a_task_starts_and_after_it_skipped_exploring() {
     wait_state(&d, held, State::Landed, 90);
 
     // After a skip: a long-running develop, interrupted by "Explore anyway".
+    let s2 = scratch_with(Some(DEF_SKIP), happy_script());
+    // Written by the first turn once its commit is made. The second turn only adds to that
+    // commit, and the test step wants its file.
+    let committed = s2.root.path().join("first-turn-committed");
+    let mark = format!("touch '{}'", committed.display());
     let develop = json!([
-        [{"sh": UNIQUE_COMMIT}, {"sleep_ms": 600000}],
+        [{"sh": UNIQUE_COMMIT}, {"sh": mark}, {"sleep_ms": 600000}],
         [{"sh": "echo again > again.txt && git add -A && git -c user.name=t -c user.email=t@t commit -qm again"}, {"call": {"tool": "submit_change", "args": {"summary": "done", "head": "$HEAD"}}}]
     ]);
-    let s2 = scratch_with(
-        Some(DEF_SKIP),
-        json!({"steps": {"explore": [explore_turn()], "develop": develop}}),
-    );
+    std::fs::write(
+        &s2.script,
+        json!({"steps": {"explore": [explore_turn()], "develop": develop}}).to_string(),
+    )
+    .unwrap();
     let d2 = s2.start();
     let u = flagged(&d2, "Skips, then explores anyway");
     wait_state(&d2, u, State::Developing, 60);
     assert_eq!(task_of(&d2, u).route, Some(Route::Flag));
-    // Developing is entered before the host launches: wait until it is really running.
+    // Developing is entered before the host launches, and a running host has not committed
+    // yet: wait for both, so the stop cannot land before the commit.
+    wait_for("the first develop turn to commit", 60, || committed.exists());
     // The old host is remembered by id: its replacement is a session host of the same task,
     // so a count of the task's hosts cannot tell whether the old one was stopped.
     let mut old = Vec::new();
