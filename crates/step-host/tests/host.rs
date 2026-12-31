@@ -286,7 +286,7 @@ fn ctl(args: &[&str], err: &Path) -> Child {
         .stdout(Stdio::null())
         .stderr(std::fs::File::create(err).unwrap())
         .spawn()
-        .unwrap()
+        .unwrap_or_else(|e| panic!("cannot start {CTL}: {e}"))
 }
 
 /// Run a controller to its end. An error says how it ended and what it printed.

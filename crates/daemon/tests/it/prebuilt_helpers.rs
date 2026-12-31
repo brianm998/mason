@@ -130,6 +130,26 @@ fn helper_names() -> Vec<String> {
         .collect()
 }
 
+/// A shard runs the tests from a prebuilt archive, where a test's `env!` path holds a binary only
+/// if it was shipped as a helper. `step-host-ctl` was not, and the tests that start it went red.
+#[test]
+fn every_binary_the_step_host_tests_start_is_shipped_as_a_helper() {
+    let source = include_str!("../../../step-host/tests/host.rs");
+    let started: Vec<&str> = source
+        .split("env!(\"CARGO_BIN_EXE_")
+        .skip(1)
+        .filter_map(|rest| rest.split('"').next())
+        .collect();
+    assert!(started.contains(&"step-host-ctl"), "{started:?}");
+    let listed = helper_names();
+    for n in started {
+        assert!(
+            listed.iter().any(|l| l == n),
+            "add {n} to scripts/lib/test-helpers.txt"
+        );
+    }
+}
+
 #[test]
 fn a_narrowed_pick_without_adapters_still_packs_fake_claude() {
     let r = emit(&["-p", "mason-daemon", "--test", "it"], "");
