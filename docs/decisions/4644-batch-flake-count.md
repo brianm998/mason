@@ -1,6 +1,6 @@
-# XXXX: a landing batch is one flake sighting
+# 4644: a landing batch is one flake sighting
 
-Amends 0248. The number is not reserved yet.
+Amends 0248.
 
 ## Context
 A suite run for a landing batch has no task, so its flakes were recorded as task 0. The automatic
