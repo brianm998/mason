@@ -473,15 +473,23 @@ impl Daemon {
         // A daemon whose CPU reading is injected is a test's: like the sampler, the
         // disk probe would add one set of threads per daemon, to no use.
         let measures_machine = cfg.cpu.is_none() && crate::testcfg::path("cpu_file").is_none();
+        // Tracked so a test can see that these end with their daemon.
+        let shutdown = Arc::new(crate::bg::Shutdown::default());
         // Started even when the gate is off, so the owner can turn it on while masond runs.
         if measures_machine {
             broker.set_stall(
                 crate::stall::Prober::start(disk_paths.clone()),
                 rcfg.disk_stall_ms,
             );
-            let policy = crate::policyd::Sampler::start(&cfg.data_dir, rcfg.syspolicyd_max_pct);
+            let policy =
+                crate::policyd::Sampler::start(&cfg.data_dir, rcfg.syspolicyd_max_pct, |t| {
+                    shutdown.track(t)
+                });
             broker.set_policy(policy, rcfg.syspolicyd_max_pct);
-            broker.set_thermal(crate::thermal::Sampler::start(), rcfg.thermal_min_pct);
+            broker.set_thermal(
+                crate::thermal::Sampler::start(|t| shutdown.track(t)),
+                rcfg.thermal_min_pct,
+            );
         }
         broker.set_disk(disk, disk_paths, rcfg.disk_floor_gb, disk_every);
         let targets = crate::targets::Targets::new(
@@ -499,7 +507,6 @@ impl Daemon {
             .map(|(k, v)| (k, &*Box::leak(Box::new(v))))
             .collect();
         crate::ssh_keys::apply_registrations(&cfg.data_dir, registry.values().copied());
-        let shutdown = Arc::new(crate::bg::Shutdown::default());
         let d = Arc::new(Daemon {
             report_rollup: Default::default(),
             store,

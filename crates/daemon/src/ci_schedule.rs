@@ -1727,11 +1727,12 @@ fn body_of(
         ),
     };
     format!(
-        "`{}` {what}.\n\nJobs:\n{}\n\nRun: {}\nCommit: {}\nBranch: `{base}`\n\nLog tail of {which}:\n\n{tail_of}\n\nFiled by the scheduled CI run `{name}`.",
+        "`{}` {what}.\n\nJobs:\n{}\n\nRun: {}\nCommit: {}\nBranch: `{base}`\n\nLog tail of {which}:\n\n{tail_of}\n\n{}\nFiled by the scheduled CI run `{name}`.",
         mason_core::ci_watch::key(workflow, &g.group),
         keys.join("\n"),
         run.url,
         run.sha,
+        crate::closer::FILED_FOR_RED,
     )
 }
 

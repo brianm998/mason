@@ -284,7 +284,8 @@ impl Run<'_> {
     fn footer(&self, range: &str, units: &[Unit]) -> String {
         let marks: String = units.iter().map(|u| format!("{}\n", marker(u))).collect();
         format!(
-            "{range}\n\n{marks}\nFiled by the scheduled CI run `{}`.",
+            "{range}\n\n{marks}\n{}\nFiled by the scheduled CI run `{}`.",
+            crate::closer::FILED_FOR_RED,
             self.schedule
         )
     }

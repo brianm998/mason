@@ -1338,7 +1338,7 @@ impl Giver {
         let mut u = units.clone();
         if let (true, Some(n)) = (self.rank.is_debt(), units.get(GHA)) {
             // Never more than the pool holds, or the request could never be granted (#3390).
-            let cap = self.b.limit(mason_scheduler::GHA_DEBT).unwrap_or(*n);
+            let cap = Broker::declare_debt_pool(&mut lock(&self.b.st));
             u.insert(mason_scheduler::GHA_DEBT.to_string(), (*n).min(cap));
         }
         u
@@ -3540,11 +3540,23 @@ impl Broker {
         })
     }
 
+    /// The size of the `gha-debt` pool, which is declared here if it is not yet. A payment
+    /// makes the pool, so after a restart a request may name it before any payment has asked: it
+    /// gets the default size, and the payment sets the project's own when it asks.
+    fn declare_debt_pool(st: &mut State) -> u32 {
+        let name = mason_scheduler::GHA_DEBT;
+        if let Some(c) = st.ledger.capacity(name) {
+            return c.units;
+        }
+        st.ledger
+            .set_capacity(name, DEFAULT_DEBT_CAP_UNITS, Kind::Pool);
+        st.pools.insert(name.to_string());
+        DEFAULT_DEBT_CAP_UNITS
+    }
+
     /// A debt payment's `gha` units count against the `gha-debt` cap too, as the lease that held
-    /// them did before a restart (#821). The cap's pool may not exist yet at a start (it is made
-    /// when the first payment asks); it gets the default size here, and the payment sets the
-    /// project's own when it asks. Adopted debts may together exceed the cap, being already out:
-    /// no new payment is granted until they end.
+    /// them did before a restart (#821). Adopted debts may together exceed the cap, being already
+    /// out: no new payment is granted until they end.
     fn count_against_debt_cap(
         st: &mut State,
         kind: &str,
@@ -3560,16 +3572,10 @@ impl Broker {
         if kind != "debt" {
             return;
         }
-        let name = mason_scheduler::GHA_DEBT;
-        if st.ledger.capacity(name).is_none() {
-            st.ledger
-                .set_capacity(name, DEFAULT_DEBT_CAP_UNITS, Kind::Pool);
-            st.pools.insert(name.to_string());
-        }
         // Clamped to the pool: an adopted run with more units than the pool is counted at the
         // pool's size, not left to wait forever (#3390).
-        let cap = st.ledger.capacity(name).map_or(gha, |c| c.units);
-        amounts.insert(name.to_string(), gha.min(cap));
+        let cap = Self::declare_debt_pool(st);
+        amounts.insert(mason_scheduler::GHA_DEBT.to_string(), gha.min(cap));
     }
 
     /// Count, as held, the runner units of every remote run whose record says it is still in
@@ -4418,6 +4424,9 @@ impl Broker {
         let id = {
             let mut st = lock(&self.st);
             Self::add_work_share(&st, rank.is_landing(), &mut needs.amounts);
+            if needs.amounts.contains_key(mason_scheduler::GHA_DEBT) {
+                Self::declare_debt_pool(&mut st);
+            }
             let id = st.ledger.submit(rank, needs.clone(), label, asked_ms);
             st.ledger.set_expected(id, expected_ms);
             st.meta.insert(id, Meta::Task);
@@ -9050,6 +9059,41 @@ pub(crate) mod tests {
         let giver = lease.giver();
         let capped = giver.with_debt_cap(&BTreeMap::from([("gha".to_string(), 8)]));
         assert_eq!(capped.get("gha-debt"), Some(&2));
+    }
+
+    #[test]
+    fn a_debt_request_before_any_payment_finds_the_pool() {
+        let dir = tempfile::tempdir().unwrap();
+        let b = runner_broker(dir.path(), 16, 1, 0);
+        let debt = Rank::new(false, 0, 0, 1, 1, false).debt();
+        let two = BTreeMap::from([("gha".to_string(), 2)]);
+        let lease = b
+            .try_acquire_beside(TaskId(1), "debt", debt, Needs::of(&[("gha", 4)]))
+            .unwrap();
+        let giver = lease.giver();
+        giver.shrink(&two);
+        // Not alive: a request that has to wait is withdrawn rather than waited out.
+        let again = giver.ask_again(two, &|| false, &mut |_| {});
+        assert!(again.is_ok(), "it is granted at once");
+        assert_eq!(
+            b.limit(mason_scheduler::GHA_DEBT),
+            Some(DEFAULT_DEBT_CAP_UNITS)
+        );
+        assert_eq!(b.wait_alerts(0), vec![]);
+        // A request that names the pool itself declares it too.
+        let other = tempfile::tempdir().unwrap();
+        let fresh = runner_broker(other.path(), 16, 1, 0);
+        let both = Needs::of(&[("gha", 1), (mason_scheduler::GHA_DEBT, 1)]);
+        assert!(fresh
+            .try_acquire_beside(TaskId(2), "debt", debt, both)
+            .is_ok());
+        // A resource that is no built-in pool is still never granted, and says so.
+        // (`lease_open` would declare the name itself.)
+        let id = queue_ranked(&b, 3, false, &BTreeMap::from([("widget".to_string(), 1)]));
+        assert!(!held(&b, id));
+        let alerts = b.wait_alerts(0);
+        assert_eq!(alerts.len(), 1, "{alerts:?}");
+        assert!(alerts[0].never && alerts[0].resource == "widget");
     }
 
     #[test]
