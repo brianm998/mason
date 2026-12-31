@@ -7,6 +7,8 @@
 #  4. Skip and cancel work through the CLI and leave the right records.
 #  5. Pause holds claims back; alerts follow their conditions; the metric counts it all.
 set -euo pipefail
+# A check that fails says nothing itself: name its line, so a red run can be read.
+trap 'echo "s10: line $LINENO failed: $BASH_COMMAND" >&2' ERR
 . "$(dirname "${BASH_SOURCE[0]}")/../lib/e2e.sh"
 cd "$(git rev-parse --show-toplevel)"
 root=$(mktemp -d /tmp/mason-s10.XXXXXX); daemon=""
@@ -166,9 +168,11 @@ s=$(m task add "Skip the slow suite" --project worker --explored --body "x" | ta
 wait_slow "$s"
 m --reason "not worth two minutes" task skip "$s" --suite slow
 wait_state "$s" landed 60
-m task show "$s" | grep -E 'tests |debt'
-m task show "$s" | grep -q 'tests     unverified: .*slow: skipped by force'
-m debt list | grep -q "task #$s .*suite:slow"
+shown=$(m task show "$s")
+grep -E 'tests |debt' <<<"$shown"
+grep -q 'tests     unverified: .*slow: skipped by force' <<<"$shown"
+debts=$(m debt list)
+grep -q "task #$s .*suite:slow" <<<"$debts" || { echo "no open debt for suite:slow of task $s:" >&2; echo "$debts" >&2; m debt list --all >&2; exit 1; }
 touch "$root/slow.flag"
 c=$(m task add "Cancel me" --project worker --explored --body "x" | task_id)
 wait_slow "$c"
