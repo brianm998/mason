@@ -8,6 +8,10 @@ import androidx.compose.material3.MaterialTheme
 import androidx.compose.material3.Surface
 import androidx.compose.material3.Text
 import androidx.compose.runtime.Composable
+import androidx.compose.runtime.getValue
+import androidx.compose.runtime.mutableStateOf
+import androidx.compose.runtime.remember
+import androidx.compose.runtime.setValue
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.platform.testTag
@@ -62,6 +66,9 @@ fun ProjectsPage(model: MonitorModel, onOpen: (Page) -> Unit) {
         return
     }
     PhoneProblemSheet(model)
+    // The project whose flaky list is open.
+    var flakyOf by remember { mutableStateOf<String?>(null) }
+    cards.firstOrNull { it.content.project == flakyOf }?.content?.flaky?.let { PhoneFlakySheet(it, { flakyOf = null }, onOpen) }
     Column(Modifier.fillMaxWidth().padding(12.dp), verticalArrangement = Arrangement.spacedBy(12.dp)) {
         for (p in cards) {
             val c = p.content
@@ -103,6 +110,9 @@ fun ProjectsPage(model: MonitorModel, onOpen: (Page) -> Unit) {
                             )
                             p.ciNote?.let { Text(it, style = MaterialTheme.typography.bodySmall, color = MaterialTheme.colorScheme.onSurfaceVariant) }
                         }
+                        c.mainGreen?.let { Text(it, style = MaterialTheme.typography.bodySmall) }
+                        c.flaky?.let { f -> PhoneFlakyLine(f.line, "project-card:flaky:${c.project}") { flakyOf = c.project } }
+                        c.confirming?.let { Text(it, style = MaterialTheme.typography.bodySmall, color = MaterialTheme.colorScheme.onSurfaceVariant) }
                         // A warning is yellow and says so; a red or warned full run is on the desktop monitor's card.
                         if (ci.tone == CiCardTone.WARN || ci.fullTone == CiCardTone.WARN) Text(
                             (if (ci.tone == CiCardTone.WARN) "CI" else "Full CI") + " warning: only tests of a warning-only group failed",

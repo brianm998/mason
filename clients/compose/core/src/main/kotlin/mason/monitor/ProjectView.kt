@@ -174,6 +174,12 @@ data class ProjectCardContent(
     val ci: CiCardContent = CiCardContent.of(null),
     /** One row per red problem, worst first; empty means the card draws the single [healthLine] as before (task 3294). */
     val problems: List<ProjectProblemRow> = emptyList(),
+    /** The flaky tests left on the base (decision 4575); null when none. It never changes [tone] or [ci]. */
+    val flaky: FlakyList? = null,
+    /** "Main tests green", said only beside [flaky] and a green CI. */
+    val mainGreen: String? = null,
+    /** The fixed tests still being confirmed; null when none. */
+    val confirming: String? = null,
     /** Not paused, and work or a release build is in flight: the band is grey otherwise. */
     val active: Boolean = true,
 ) {
@@ -191,6 +197,8 @@ data class ProjectCardContent(
             val shows = level == "warn" || level == "error"
             val r = c.release
             val pause = c.testing_pause?.takeIf { it.active }
+            val ci = CiCardContent.of(c.ci, nowMs, canAct)
+            val flaky = FlakyText.of(c.develop_flaky, nowMs)
             return ProjectCardContent(
                 project = c.project,
                 isSelf = c.is_self,
@@ -211,7 +219,10 @@ data class ProjectCardContent(
                 showPause = canAct,
                 pauseLabel = if (c.paused) "Resume" else "Pause",
                 paused = c.paused,
-                ci = CiCardContent.of(c.ci, nowMs, canAct),
+                ci = ci,
+                flaky = flaky,
+                mainGreen = FlakyText.MAIN_GREEN.takeIf { flaky != null && ci.tone == CiCardTone.GREEN },
+                confirming = c.develop_confirming.ifEmpty { null },
                 problems = if (shows) c.health?.problems.orEmpty().map { ProjectProblemRow.of(it, nowMs) } else emptyList(),
             )
         }

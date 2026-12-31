@@ -57,6 +57,17 @@ class PhoneProjectsTest {
         assertNull(phoneProjects(model(c)).single().releasesNote)
     }
 
+    @Test fun flakyTestsShowAsAWarningBesideAGreenCi() {
+        val c = card("a").copy(ci = CiStatus(state = "green"), develop_flaky = FlakyTests(line = "1 flaky test being fixed on develop (#7)"))
+        val got = phoneProjects(model(c)).single().content
+        assertEquals("\u26A0\uFE0E 1 flaky test being fixed on develop (#7)", got.flaky?.line)
+        assertEquals("Main tests green", got.mainGreen)
+        assertEquals(ProjectCardTone.OK, got.tone)
+        val page = java.io.File("src/main/kotlin/mason/android/ui/PhoneProjects.kt").readText()
+        assertTrue("PhoneFlakyLine(f.line, \"project-card:flaky:" in page)
+        assertTrue("PhoneFlakySheet(it," in page)
+    }
+
     @Test fun placementLineShowsWhenKnown() {
         val m = model(card("a"), card("b"))
         m.header = HeaderView(project_placements = listOf(ProjectPlacement(project = "a", placement = Placement(mode = "favor-remote", source = "project"))))

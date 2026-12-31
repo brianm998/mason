@@ -141,6 +141,13 @@ internal fun ProjectCardView(model: MonitorModel, card: ProjectCard, width: andr
                 }
             }
             CiCard(model, c)
+            if (c.flaky != null || c.confirming != null) {
+                Column(verticalArrangement = Arrangement.spacedBy(theme.spacingSmall)) {
+                    c.mainGreen?.let { Text(it, style = theme.small(), modifier = Modifier.testTag("project-card:main-green:${c.project}")) }
+                    c.flaky?.let { FlakyLine(model, it, "project-card:flaky:${c.project}") }
+                    c.confirming?.let { Text(it, style = theme.small(color = theme.muted), modifier = Modifier.testTag("project-card:confirming:${c.project}")) }
+                }
+            }
             Column(verticalArrangement = Arrangement.spacedBy(theme.spacingSmall)) {
                 Text(
                     "Releases ›", style = theme.body().copy(fontWeight = FontWeight.SemiBold),

@@ -524,6 +524,14 @@ compose = "done"
 ios = "done"
 android = "done"
 
+[feature.flaky-tests]
+description = "Flaky tests are a yellow warning line beside the base's state on the landing card, the queue page and the project card (with \"Main tests green\" when CI is green, and the confirming line muted); the line opens a list with each test's count, last seen, fix task, cause and quarantine"
+swift = "todo"
+compose = "done"
+ios = "todo"
+android = "done"
+platform_reason = "Compose and Android draw it first; the Swift clients follow"
+
 [feature.landing-conflict-plan]
 description = "Waiting tasks on the landing views show conflict badges (predicted, semantic, resolved ahead) with the evidence on hover or in the detail, a 'difficult' chip with its reason, and each batch line and batch page show the plan note and how many tasks it held out (the waiting tasks' badges are on the Landing queue page; the Landing page's batch card shows no plan note, the batch page does)"
 swift = "done"
