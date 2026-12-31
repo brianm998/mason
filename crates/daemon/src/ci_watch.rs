@@ -523,7 +523,18 @@ pub fn encode(s: &Saved) -> String {
                     )
                 })
                 .collect();
-            (w.clone(), json!({"last_run": ws.last_run, "jobs": jobs}))
+            let untested: Vec<Value> = ws
+                .untested
+                .iter()
+                .map(|u| {
+                    json!({"full": u.full, "runs": u.runs, "since_ms": u.since_ms,
+                           "url": u.url, "jobs": u.jobs, "filed": u.filed})
+                })
+                .collect();
+            (
+                w.clone(),
+                json!({"last_run": ws.last_run, "jobs": jobs, "untested": untested}),
+            )
         })
         .collect();
     let filed: Vec<Value> = s
@@ -620,6 +631,21 @@ pub fn decode(text: &str) -> Saved {
             last_run: u(&wv["last_run"]),
             ..Default::default()
         };
+        for uv in wv["untested"].as_array().into_iter().flatten() {
+            ws.untested.push(rules::Untested {
+                full: uv["full"].as_bool().unwrap_or(false),
+                runs: u(&uv["runs"]) as u32,
+                since_ms: u(&uv["since_ms"]),
+                url: uv["url"].as_str().unwrap_or_default().to_string(),
+                jobs: uv["jobs"]
+                    .as_object()
+                    .into_iter()
+                    .flatten()
+                    .filter_map(|(k, v)| Some((k.clone(), v.as_str()?.to_string())))
+                    .collect(),
+                filed: uv["filed"].as_bool().unwrap_or(false),
+            });
+        }
         for (j, jv) in wv["jobs"].as_object().into_iter().flatten() {
             ws.jobs.insert(
                 j.clone(),
@@ -1498,7 +1524,7 @@ fn soften(d: &Daemon, pid: ProjectId, project: &str, src: &dyn Source, jobs: &mu
         if j.conclusion.as_deref() == Some("failure")
             && job_warned(d, pid, project, src, (j.id, &j.name)).is_some()
         {
-            j.conclusion = Some("neutral".into());
+            j.conclusion = Some(rules::WARNED.into());
         }
     }
 }
@@ -1661,6 +1687,9 @@ pub fn pass(
         let f = &f;
         let task = file_task(d, pid, &p.base, f, src)?;
         rules::filed(&mut saved.state, f, task, now, &f.at.url);
+    }
+    for (workflow, u) in rules::untested_due(&saved.state, r) {
+        file_untested(d, pid, &p.base, &mut saved.state, &workflow, &u, now)?;
     }
     // A red that one landed batch may have caused (decision 1401).
     crate::revert_blame::consider(d, pid, r, &saved.state);
@@ -2574,6 +2603,88 @@ fn file_timeout(
     )?;
     save_logs(d, pid, task, &[(key, f.at.run, f.at.job)]);
     Ok(task)
+}
+
+/// The proposed task for a workflow that keeps failing with no failed job (#4813), unless one
+/// is open for it already.
+fn file_untested(
+    d: &Arc<Daemon>,
+    pid: ProjectId,
+    base: &str,
+    state: &mut rules::State,
+    workflow: &str,
+    u: &rules::Untested,
+    now: u64,
+) -> Result<(), String> {
+    let head = format!("{workflow} ends in failure without testing");
+    let open = d.world().is_ok_and(|w| {
+        w.tasks.values().any(|t| {
+            t.project == pid && !t.state.is_terminal() && t.title.starts_with(&format!("{head}:"))
+        })
+    });
+    if !open {
+        let names: Vec<&str> = u.jobs.keys().map(String::as_str).collect();
+        let named = match names.len() {
+            0 => "no job says why".to_string(),
+            n if n > 6 => format!("{}, and {} more", names[..6].join(", "), n - 6),
+            _ => names.join(", "),
+        };
+        let list: String = u
+            .jobs
+            .iter()
+            .map(|(j, c)| format!("- `{j}`: {c}\n"))
+            .collect();
+        let body = format!(
+            "`{workflow}` ended in `failure` on `{base}` in {} runs in a row (since {}) with no \
+             job failed or timed out, so nothing was judged and no job is red.\n\n\
+             Jobs that did not succeed:\n{list}\nRun: {}\n\n{FOUND_BY}\n",
+            u.runs,
+            crate::autoquarantine::date_of(u.since_ms),
+            u.url,
+        );
+        let task = emit_task(
+            d,
+            pid,
+            format!("{head}: {named}"),
+            body,
+            Priority::Normal,
+            true,
+        )?;
+        state.filed.push(Filed {
+            key: workflow.to_string(),
+            task,
+            at: now,
+            urgent: false,
+            proposed: true,
+            auto: false,
+            url: u.url.clone(),
+        });
+    }
+    rules::untested_filed(state, workflow, u.full);
+    Ok(())
+}
+
+/// What the project card says of the workflows reported as not tested, leaving out the ones the
+/// definition no longer watches.
+pub(crate) fn untested_note(d: &Daemon, project: &str) -> Option<String> {
+    let watch = d
+        .project_id_by_name(project)
+        .and_then(|pid| d.current_def(pid).watch_ci.clone());
+    let said: Vec<String> = rules::untested_since(&load(d, project).state)
+        .into_iter()
+        .filter(|(w, _)| {
+            watch
+                .as_ref()
+                .is_none_or(|r| r.watches(w) && !r.excluded(w))
+        })
+        .map(|(w, at)| {
+            format!(
+                "{w} not tested since {}",
+                crate::autoquarantine::date_of(at)
+            )
+        })
+        .collect();
+    (!said.is_empty()).then(|| said.join(" \u{b7} "))
 }
 
 /// File one owner-trust task for a red job. Shared with the scheduled CI runs.
