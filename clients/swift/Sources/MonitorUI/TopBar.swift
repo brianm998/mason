@@ -155,7 +155,6 @@ struct TopBar: View {
                 }
                 .labelsHidden()
                 .frame(width: 120 * min(CGFloat(theme.scale), 1.4))
-                .onChange(of: model.project) { _, _ in model.subscribe?() }
 
                 #if os(macOS)
                 ProjectAddButtons(model: model)

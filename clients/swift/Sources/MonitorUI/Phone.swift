@@ -159,7 +159,6 @@ struct PhoneChrome: ViewModifier {
                             Text("All projects").tag("")
                             ForEach(model.header?.projects ?? [], id: \.self) { Text($0).tag($0) }
                         }
-                        .onChange(of: model.project) { _, _ in model.subscribe?() }
                         Button("Add task", action: add)
                         if !model.selfProject.isEmpty { Button("Improve the pipeline", action: improve) }
                         Toggle("Mute", isOn: $model.muted)

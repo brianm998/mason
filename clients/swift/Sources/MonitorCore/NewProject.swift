@@ -799,7 +799,6 @@ extension MonitorModel {
     public func openNewProject() {
         guard let c = newProject?.created else { return }
         project = c.project
-        subscribe?()
         goHome()
     }
 
