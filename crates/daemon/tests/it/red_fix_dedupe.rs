@@ -424,10 +424,7 @@ fn land(d: &Arc<mason_daemon::Daemon>, n: u64) {
 /// Keep a batch that landed task `n` as the commit `head`.
 fn landed_as(d: &Arc<mason_daemon::Daemon>, n: u64, head: &str) {
     let now = mason_daemon::daemon::now_ms();
-    let b = d
-        .store
-        .add_batch("scratch", &n.to_string(), now)
-        .unwrap();
+    let b = d.store.add_batch("scratch", &n.to_string(), now).unwrap();
     d.store
         .set_batch(b, "landed", &n.to_string(), "", "", head, true, now)
         .unwrap();
