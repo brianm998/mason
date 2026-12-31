@@ -2341,8 +2341,9 @@ fn credit_check(c: &Ctx, dir: &std::path::Path) -> Option<crate::commit_credit::
             let _ = writeln!(f, "{}", serde_json::json!({ "message": text }));
         }
     });
+    let ran = c.ran.clone();
     let check =
-        crate::commit_credit::for_task(&c.d, &c.project, &c.wt, c.task.0, c.run.0, dir, note)?;
+        crate::commit_credit::for_task(&c.d, &c.project, &c.wt, c.task.0, c.run.0, dir, ran, note)?;
     check.begin();
     Some(check)
 }

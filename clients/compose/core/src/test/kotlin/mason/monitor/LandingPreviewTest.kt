@@ -53,6 +53,8 @@ class LandingPreviewTest {
         assertEquals(LandingCards.batchCard(card.batches.first()), first.batches.first())
         assertEquals(2, first.moreBatches)
         assertEquals(4, first.queuedCount)
+        assertEquals(listOf(9L, 3L, 5L, 1L, 2L), first.batchIds)
+        assertEquals(first.batchSummaries.size, first.batchIds.size)
 
         // An older daemon sends no card line: lowest number first.
         val old = card.copy(batches = card.batches.map { it.copy(card_text = "") })
@@ -98,6 +100,7 @@ class LandingPreviewTest {
         ))
         val project = LandingPreview(listOf(card)).projects.single()
         assertEquals(listOf("Batch #7 · running lint · 1 task"), project.batchSummaries)
+        assertEquals(listOf(7L), project.batchIds)
         assertEquals(TaskLanding(task = 3L, key = "#3", project = "web", status = "in_batch"), project.tasks.single())
     }
 
