@@ -164,10 +164,22 @@ fn a_free_text_hold_escalates_and_the_task_stays_waiting() {
         "auto_retry = false\n[triage]\nanswer = true\n",
     );
     let d = s.start_with(|c| c.reload_interval = Duration::from_millis(100));
-    // The task waited for is #1 (numbers start at 0); both are only proposed, so neither runs.
-    file_task_as(&d, "Other", "Later.", true, TrustSource::Owner, true);
-    let blocker = file_task_as(&d, "Blocker", "Later.", true, TrustSource::Owner, true);
-    assert_eq!(blocker.0, 1);
+    // The task waited for is #1 (numbers start at 0): open, but it depends on a proposed task, so
+    // neither ever runs.
+    let other = file_task_as(&d, "Other", "Later.", true, TrustSource::Owner, true);
+    let pid = d.project_id_by_name("scratch").unwrap();
+    d.emit(EventKind::TaskFiled {
+        project: pid,
+        title: "Blocker".into(),
+        body: "Later.".into(),
+        priority: Priority::Normal,
+        trust: TrustSource::Owner,
+        explored: true,
+        proposed: false,
+        blockers: vec![other],
+        not_before: None,
+    })
+    .unwrap();
     let t = file_it(&d);
     wait_rows(&d, t, 1);
     let r = &rows(&d, t)[0];
