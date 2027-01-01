@@ -6,6 +6,7 @@
 
 use crate::support::*;
 use mason_daemon::proxy::Routing;
+use mason_store::AccountHold;
 
 const PROVIDERS: &str =
     "[provider.a]\nadapter = \"claude\"\nbilling = \"subscription\"\nsessions = 1\npriority = 1\n\
@@ -45,4 +46,52 @@ fn a_project_override_beats_the_daemon_mode() {
     let project = d.world().unwrap().tasks[&t].project;
     assert_eq!(d.llm_routing(), Routing::PreferredAlways);
     assert_eq!(d.llm_routing_for(project), Routing::Preferred);
+}
+
+#[test]
+fn a_local_model_account_takes_only_what_the_hosted_accounts_cannot() {
+    let s = Scratch::new("test -f hello.txt", unique_script());
+    // The local account is on the preferred adapter, so the walk reaches it before codex.
+    std::fs::write(
+        s.config_dir.join("providers.toml"),
+        "[provider.claude]\nadapter = \"claude\"\nbilling = \"subscription\"\npriority = 1\n\
+         [provider.codex]\nadapter = \"codex\"\nbilling = \"subscription\"\npriority = 2\n\
+         [provider.local]\nadapter = \"claude\"\nbilling = \"free\"\nserver = \"ollama\"\n\
+         endpoint = \"http://127.0.0.1:1\"\nmodel = \"m\"\nco_author = \"M <noreply@example.com>\"\n\
+         priority = 9\n",
+    )
+    .unwrap();
+    s.write_project(
+        "scratch",
+        "test -f hello.txt",
+        "agents = [\"claude\", \"codex\"]\nagents_ack = [\"codex-without-guard-hook\"]\n\
+         llm_routing = \"preferred-normally\"",
+    );
+    let d = s.start();
+    let hold = |account: &str| {
+        d.store
+            .put_account_hold(AccountHold {
+                account: account.into(),
+                kind: "limit".into(),
+                why: "usage limit".into(),
+                since_ms: 0,
+                until_ms: Some(u64::MAX / 2),
+                backoff_ms: 0,
+                probe_ms: u64::MAX / 2,
+                by: "test".into(),
+            })
+            .unwrap();
+    };
+    // No task is admitted while the choices are read.
+    d.with_admission_held(|| {
+        let t = file_task(&d, "routed past the local model");
+        let choose = || {
+            let w = d.world().unwrap();
+            d.proxy_choice(&w, &w.tasks[&t])
+        };
+        hold("claude");
+        assert_eq!(choose().account(), Some("codex"));
+        hold("codex");
+        assert_eq!(choose().account(), Some("local"));
+    });
 }
