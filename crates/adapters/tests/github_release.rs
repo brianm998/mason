@@ -940,3 +940,70 @@ fn a_green_run_without_the_draft_job_is_told_apart_from_a_failed_one() {
     assert_eq!(u.mapped, ["Publish Release (draft)"]);
     assert_eq!(u.jobs, ["ios.yml / build", "store.yml / store"]);
 }
+
+#[test]
+fn an_asset_goes_only_into_a_draft() {
+    let releases = |draft: bool| {
+        serde_json::json!([{
+            "method": "GET", "url": "/releases?per_page=100&page=1",
+            "response": {"status": 200, "body": [{
+                "id": 9, "tag_name": "v1.0-1", "draft": draft,
+                "upload_url": "https://uploads.github.com/repos/o/r/releases/9/assets{?name,label}",
+                "assets": [{"id": 4, "name": "App 1.dmg"}],
+            }]},
+        }, {
+            "method": "DELETE", "url": "/releases/assets/4",
+            "response": {"status": 204},
+        }, {
+            "method": "POST", "url": "uploads.github.com",
+            "response": {"status": 201, "body": {}},
+        }])
+        .to_string()
+    };
+    let d = tempfile::tempdir().unwrap();
+    let file = d.path().join("app");
+    std::fs::write(&file, b"bytes").unwrap();
+
+    let published = provider_of(&releases(false), false);
+    let e = published
+        .p
+        .upload_asset("v1.0-1", "App 1.dmg", &file)
+        .unwrap_err();
+    assert_eq!(e.kind, ErrorKind::Invalid);
+    assert_eq!(published.http.requests().len(), 1);
+
+    let draft = provider_of(&releases(true), false);
+    draft.p.upload_asset("v1.0-1", "App 1.dmg", &file).unwrap();
+    let asked: Vec<String> = draft
+        .http
+        .requests()
+        .iter()
+        .skip(1)
+        .map(|r| format!("{} {}", r.method, r.url))
+        .collect();
+    assert_eq!(
+        asked,
+        [
+            "DELETE https://api.github.com/repos/o/r/releases/assets/4",
+            "POST https://uploads.github.com/repos/o/r/releases/9/assets?name=App%201.dmg",
+        ]
+    );
+}
+
+/// What the runner asks before it builds a dropped job itself (task 4335).
+#[test]
+fn passed_and_skipped_jobs_and_what_any_attempt_ran_are_read() {
+    let t = provider_of(&beside_a_failure(true), false);
+    let ends = t.p.job_ends(&run_at(0)).unwrap().unwrap();
+    assert_eq!(ends.passed, ["macOS App Store"]);
+    let ran = |job: &str| t.p.ran_before(&run_at(0), job).unwrap().unwrap();
+    assert_eq!(ran("macOS App Store"), Ran::Upload);
+    assert_eq!(ran("Lint"), Ran::Steps);
+    assert_eq!(ran("iOS App"), Ran::Nothing);
+    let all = t.http.requests();
+    assert!(all.iter().any(|q| q.url.contains("jobs?filter=all")));
+
+    let t = provider("runnerless.json", false);
+    let ends = t.p.job_ends(&run_at(0)).unwrap().unwrap();
+    assert_eq!(ends.skipped, [("Upload assets".to_string(), 1)]);
+}

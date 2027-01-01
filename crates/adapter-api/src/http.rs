@@ -159,6 +159,11 @@ pub trait Http: Send + Sync {
     #[track_caller]
     fn send(&self, r: &Request) -> Result<Response, Transport>;
 
+    /// [`Http::send`] with the bytes of `file` as the request's body.
+    fn upload(&self, r: &Request, _file: &std::path::Path) -> Result<Response, Transport> {
+        self.send(r)
+    }
+
     /// Like [`Http::send`], but a 2xx answer's body is written byte for byte to `dest` (the
     /// response then carries an empty body): for a binary download such as an artifact's zip,
     /// which a `String` cannot hold. Any other answer is returned as `send` would.
@@ -264,6 +269,17 @@ impl Http for Curl {
     }
 
     #[track_caller]
+    fn upload(&self, r: &Request, file: &std::path::Path) -> Result<Response, Transport> {
+        // A disk image takes longer than an API call.
+        let slow = Curl {
+            timeout_s: UPLOAD_TIMEOUT_S,
+            http2: self.http2,
+        };
+        slow.run(r, Output::Upload(file))?
+            .ok_or_else(|| Transport("the answer is over the size limit".into()))
+    }
+
+    #[track_caller]
     fn download(&self, r: &Request, dest: &std::path::Path) -> Result<Response, Transport> {
         // A non-2xx answer (a redirect, an error) is written to `dest` too: the caller reads
         // the headers and ignores the file then.
@@ -289,7 +305,12 @@ enum Output<'a> {
     File(&'a std::path::Path),
     /// A file of at most this many bytes.
     Capped(&'a std::path::Path, u64),
+    /// The answer is text; this file is the request's body.
+    Upload(&'a std::path::Path),
 }
+
+/// Seconds an upload may take.
+const UPLOAD_TIMEOUT_S: u32 = 1800;
 
 impl Curl {
     /// One request. With `out`, curl writes the body there (binary-safe) and the response's
@@ -339,6 +360,11 @@ impl Curl {
             .args(["-K", "-"]);
         if let Output::File(f) = output {
             cmd.arg("-o").arg(f);
+        }
+        if let Output::Upload(f) = output {
+            let mut body = std::ffi::OsString::from("@");
+            body.push(f);
+            cmd.arg("--data-binary").arg(body);
         }
         cmd.stdin(Stdio::piped())
             .stdout(Stdio::piped())

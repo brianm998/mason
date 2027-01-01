@@ -85,7 +85,7 @@ pub struct PlatformRule {
 }
 
 /// `*` matches any run of characters, `?` one character; case-sensitive.
-pub(crate) fn glob_match(glob: &str, name: &str) -> bool {
+pub fn glob_match(glob: &str, name: &str) -> bool {
     let g: Vec<char> = glob.chars().collect();
     let n: Vec<char> = name.chars().collect();
     let (mut gi, mut ni, mut star, mut mark) = (0, 0, None, 0);

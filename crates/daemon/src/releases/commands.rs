@@ -15,9 +15,10 @@
 
 use super::ci_read::{self, CiReading, Which};
 use super::githost::{GitHost, Judge};
+use super::local_job::{BrokerRoom, LocalBuilds, Slot};
 use super::runner::{retry_trigger, Asked, Drive, Job, Ledger, LockGuard, Locks, RunError, Runner};
 use super::version::{config_in, Repo};
-use crate::config::ProjectCfg;
+use crate::config::{ProjectCfg, ReleaseCfg};
 use crate::Daemon;
 use mason_adapter_api::release_provider::{DeleteBy, ReleaseProvider, ReleaseRef};
 use mason_adapter_api::service::{CommitRun, ErrorKind};
@@ -81,6 +82,8 @@ pub(crate) type LandedLook = (String, u64, Option<u64>);
 #[derive(Default)]
 pub struct Service {
     pub locks: Arc<Locks>,
+    /// One release job is built on this Mac at a time (task 4335).
+    pub local_slot: Arc<Slot>,
     /// What the nightly scheduler last read of each base's CI (task 4296).
     pub(crate) night_ci: crate::release_night::commit::Looks,
     /// Its last look at the runners task work waits for (task 4297).
@@ -358,6 +361,7 @@ fn ctx(d: &Arc<Daemon>, pid: ProjectId, train: Option<&str>) -> Result<Ctx, Refu
         }
     };
     let kit = lock(&d.release_cmds.kit).clone();
+    let local = kit.is_none().then(|| local_builds(d, p, &t.name)).flatten();
     let pause = kit.as_ref().map_or(Duration::from_secs(60), |k| k.poll);
     let (provider, judge, poll): (Arc<dyn ReleaseProvider>, Arc<dyn Judge>, Duration) = match kit {
         Some(k) => (k.provider, k.judge, k.poll),
@@ -388,8 +392,34 @@ fn ctx(d: &Arc<Daemon>, pid: ProjectId, train: Option<&str>) -> Result<Ctx, Refu
             poll,
             wait: Duration::from_secs(6 * 3600),
             hook: Arc::new(|_| {}),
+            local,
         },
     })
+}
+
+/// The recipes of the project's registration file, ready to run (task 4335).
+fn local_builds(d: &Arc<Daemon>, p: &ProjectCfg, train: &str) -> Option<Arc<LocalBuilds>> {
+    let Some(ReleaseCfg::GithubActions { local, .. }) = &p.services.release else {
+        return None;
+    };
+    let cfg = local.clone()?;
+    // `remote` is a remote's name in the project's repository; the clone needs its address.
+    let url = p.remote.as_deref().and_then(|r| {
+        let got = mason_landing::git::run(&p.path, &["remote", "get-url", r]);
+        got.ok().map(|u| u.trim().to_string())
+    });
+    Some(Arc::new(LocalBuilds {
+        cfg,
+        releases: d.cfg.data_dir.join("releases"),
+        project: p.id.clone(),
+        source: url.clone().unwrap_or_else(|| p.path.display().to_string()),
+        remote: url,
+        branches: vec![p.base.clone(), format!("release/{train}")],
+        security: "/usr/bin/security".into(),
+        xcodebuild: "/usr/bin/xcodebuild".into(),
+        room: Arc::new(BrokerRoom(d.broker.clone())),
+        slot: d.release_cmds.local_slot.clone(),
+    }))
 }
 
 /// The same CI judge used at the release gate, including an injected test judge.

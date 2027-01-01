@@ -75,6 +75,7 @@ paths = [
   "scripts/package/**",
   "scripts/install.sh",
   "scripts/release-version.sh",
+  "crates/daemon/src/releases/local_job.rs",
   ".github/actions/**",
   "Cargo.toml",
   "crates/*/Cargo.toml",
