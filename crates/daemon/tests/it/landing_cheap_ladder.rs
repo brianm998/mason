@@ -261,15 +261,13 @@ const GRADLE: &str = "2027-01-01T20:36:00.0Z w: file:///D:/a/r/r/Other.kt:9:1 de
     2027-01-01T20:36:57.2Z PrivateFilesTest > a private temp file(Path) FAILED\n\
     2027-01-01T20:36:57.3Z     java.nio.file.InvalidPathException at PlatformTest.kt:2\n";
 
-#[test]
-fn a_ci_trace_that_names_one_members_line_tries_the_batch_without_it_first() {
+/// Lands the three tasks of [`JVM`] over GitHub's red with `ladder`, `flaky` on record as a
+/// flaky test. The reason `bad` went back, the split runs made and `bad` itself.
+fn traced(ladder: &str, flaky: Option<&str>) -> (String, Vec<Vec<u64>>, u64, Vec<String>) {
     // GitHub's red: the trace names the line only `bad` added, and one failing test the base
     // already has, so authorship cannot say.
     let f = crate::ci_fetch::Fake::start();
-    let toml = format!(
-        "{}[on_red]\nladder = [\"rerun-failed\", \"blame-by-author\", \"bisect\"]\n",
-        ci_toml(3)
-    );
+    let toml = format!("{}[on_red]\nladder = [{ladder}]\n", ci_toml(3));
     let w = world_with(&toml, &|_| f.ci_section(), &[("PlatformTest.kt", JVM)]);
     let job = |run: u64, job: u64, end: &str| {
         f.put(&format!("run-{run}.json"), format!("{{\"id\": {run}}}"));
@@ -290,6 +288,11 @@ fn a_ci_trace_that_names_one_members_line_tries_the_batch_without_it_first() {
         "ci-red.json",
         "{\"marker\": \"t/bad.marker\", \"red\": 7, \"green\": 8}",
     );
+    if let Some(test) = flaky {
+        w.d.store
+            .record_flaky("linux", test, 99, mason_daemon::daemon::now_ms(), false)
+            .unwrap();
+    }
     let adds = JVM.replacen("// set-up\n", "private val awkward = 1\n", 1);
     let edits = JVM.replacen("    // end\n", "    // the end\n", 1);
     let bad = w.task(
@@ -306,11 +309,35 @@ fn a_ci_trace_that_names_one_members_line_tries_the_batch_without_it_first() {
     );
     wait_for("the culprit to go back", 60, || w.sent_back(bad).is_some());
     let why = w.sent_back(bad).unwrap();
+    (why, split_runs(&w), bad.0, batch_notes(&w))
+}
+
+#[test]
+fn a_ci_trace_that_names_one_members_line_tries_the_batch_without_it_first() {
+    let (why, splits, _, notes) = traced("\"rerun-failed\", \"blame-by-author\", \"bisect\"", None);
     assert!(
         why.contains("PlatformTest.kt:2") && why.contains("green without it"),
-        "{why}\n{:?}",
-        batch_notes(&w)
+        "{why}\n{notes:?}"
     );
     // No split and no run of the suspect alone.
-    assert!(split_runs(&w).is_empty(), "{:?}", split_runs(&w));
+    assert!(splits.is_empty(), "{splits:?}");
+}
+
+#[test]
+fn a_ci_trace_sends_nobody_back_on_one_run_for_a_test_on_record_as_flaky() {
+    let (why, splits, bad, notes) = traced(
+        "\"rerun-failed\", \"blame-by-author\", \"bisect\"",
+        // As the records name it: the log says `PrivateFilesTest > opens()`.
+        Some("io.github.r.PrivateFilesTest.opens()"),
+    );
+    // The trace only picks whom the search asks first.
+    assert!(!why.contains("green without it"), "{why}\n{notes:?}");
+    assert_eq!(splits.first(), Some(&vec![bad]), "{splits:?}");
+}
+
+#[test]
+fn a_ci_trace_sends_nobody_back_on_one_run_for_a_red_seen_once() {
+    let (why, splits, bad, notes) = traced("\"blame-by-author\", \"bisect\"", None);
+    assert!(!why.contains("green without it"), "{why}\n{notes:?}");
+    assert_eq!(splits.first(), Some(&vec![bad]), "{splits:?}");
 }

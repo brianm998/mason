@@ -3565,6 +3565,21 @@ fn same_failures(vr: &crate::suites::OverRun, again: &crate::suites::OverRun) ->
     }
 }
 
+/// Are `a` and `b` one test? A CI log names a JVM test `Class > method()` and the records
+/// name it `package.Class.method`, so one may be the other without its package.
+fn same_test(a: &str, b: &str) -> bool {
+    let key = |n: &str| {
+        let n = n.replace(" > ", ".").replace('$', ".");
+        n.strip_suffix("()").map(str::to_string).unwrap_or(n)
+    };
+    let (a, b) = (key(a), key(b));
+    let ends = |long: &str, short: &str| {
+        long.strip_suffix(short)
+            .is_some_and(|rest| rest.is_empty() || rest.ends_with('.'))
+    };
+    ends(&a, &b) || ends(&b, &a)
+}
+
 /// A split run of this round's search: who it held, how it ended, and the failing tests it
 /// named. A run cut off or stopped names none.
 struct CauseRun {
@@ -10469,6 +10484,8 @@ impl Runner {
             // does. A pass alone is confirmed as the ladder's `rerun-failed` confirms it
             // (decision 2625), and that rung is then not run again.
             let mut triaged = false;
+            // The triage's runs of the whole batch's tests that failed them all again.
+            let mut triage_reds = 0;
             if !vr.green
                 && !force
                 && !self.ev.floor_red.load(std::sync::atomic::Ordering::SeqCst)
@@ -10501,6 +10518,7 @@ impl Runner {
                 if let Some(e) = self.take_service_error() {
                     break Err(e);
                 }
+                triage_reds += usize::from(same_failures(&vr, &r1));
                 // A rerun that could not say (a build failure, no names) triages nothing.
                 if r1.green || r1.failing.values().any(|t| !t.is_empty()) {
                     let still = landing_triage::still_red(&vr.failing, &r1.failed, &r1.failing);
@@ -10610,6 +10628,7 @@ impl Runner {
                         if let Some(e) = self.take_service_error() {
                             break Err(e);
                         }
+                        triage_reds += usize::from(same_failures(&vr, &r2));
                         if r2.green {
                             confirmed = Some(line);
                         } else {
@@ -10792,9 +10811,9 @@ impl Runner {
                     );
                     // What the ladder's blame has narrowed the red to, while it is not proven.
                     let mut suspects: Option<Vec<u64>> = None;
-                    // What the proof at the cause cap counts: this round's split runs, and the
-                    // runs of the whole batch that failed these tests (the triage reran them).
-                    let mut batch_reds = 1 + usize::from(triaged);
+                    // What proves a member short of a search: this round's split runs, and the
+                    // runs of the whole batch that failed these tests, the triage's among them.
+                    let mut batch_reds = 1 + triage_reds;
                     self.ev
                         .cause_runs
                         .lock()
@@ -12068,20 +12087,26 @@ impl Runner {
                                         .as_ref()
                                         .map(|f| f.suspected.clone())
                                         .unwrap_or_default();
+                                    // The suspects a run without them did not cure.
+                                    let mut tried_without = BTreeSet::new();
                                     if !suspected.is_empty() {
                                         capped!('outer);
-                                        let cured =
-                                            !vr.failed.iter().any(|s| definition_impact.whole(s))
-                                                && self.cured_without(
-                                                    &def, &batch, &lock, &active, &suspected,
-                                                    &log_dir, batch_id, rounds,
-                                                );
+                                        let whole =
+                                            vr.failed.iter().any(|s| definition_impact.whole(s));
+                                        let cured = !whole
+                                            && self.cured_without(
+                                                &def, &batch, &lock, &active, &suspected, &log_dir,
+                                                batch_id, rounds,
+                                            );
                                         if let Some(e) = self.take_service_error() {
                                             break 'outer Err(e);
                                         }
                                         // A finished proof stands whatever the clock says.
                                         if !cured {
                                             capped!('outer);
+                                            if !whole {
+                                                tried_without.extend(suspected.keys().copied());
+                                            }
                                             by_author = None;
                                         }
                                     }
@@ -12095,6 +12120,21 @@ impl Runner {
                                             continue;
                                         };
                                         let id = pointed.id;
+                                        // Already run without, and still red: not paid for twice.
+                                        if tried_without.contains(&id) {
+                                            place_tried = true;
+                                            continue;
+                                        }
+                                        // One green run without it can be a flaky test's luck: a
+                                        // red seen once, or of a test on record, sends nobody back.
+                                        // The bisect still asks this member first.
+                                        if batch_reds < 2 || self.on_record_as_flaky(&named) {
+                                            self.say(&format!(
+                                                "batch #{batch_id} is red: {}; not enough to send #{id} back on one run without it",
+                                                pointed.why
+                                            ));
+                                            continue;
+                                        }
                                         let whole =
                                             vr.failed.iter().any(|s| definition_impact.whole(s));
                                         let ci_only = self.red_is_ci_only(&vr);
@@ -22515,7 +22555,7 @@ impl Runner {
         })
     }
 
-    /// Keep a run of the failing suites on the base alone: what a base red is proven by.
+    /// Keep a split run for the proof at the cause cap ([`member_proven`]).
     fn note_cause_run(&self, subset: &[u64], r: &crate::suites::OverRun) {
         let finished = r.unfinished.is_empty() && r.timed_out.is_empty() && r.network.is_none();
         self.ev
@@ -22550,17 +22590,28 @@ impl Runner {
             return None;
         }
         let names: BTreeSet<&String> = failing.values().flatten().collect();
+        (!self.on_record_as_flaky(&failing)).then(|| (id, names.into_iter().cloned().collect()))
+    }
+
+    /// Is a test of `failing` on record as flaky in this project in the last 30 days, or in
+    /// the known-red ledger? A record that cannot be read counts as one.
+    fn on_record_as_flaky(&self, failing: &BTreeMap<String, Vec<String>>) -> bool {
+        let names: BTreeSet<&String> = failing.values().flatten().collect();
         let project = &self.project().id;
         let month_ago = now_ms().saturating_sub(30 * 24 * 60 * 60 * 1000);
-        let flaked = self.d.store.flaky_since_with_project(month_ago).ok()?;
-        let ledger = self.d.store.ledger().ok()?;
-        let known = flaked
+        let (Ok(flaked), Ok(ledger)) = (
+            self.d.store.flaky_since_with_project(month_ago),
+            self.d.store.ledger(),
+        ) else {
+            return true;
+        };
+        let named = |t: &str| names.iter().any(|n| same_test(n, t));
+        flaked
             .iter()
-            .any(|(_, t, _, _, p)| p.as_ref().is_none_or(|p| p == project) && names.contains(t))
+            .any(|(_, t, _, _, p)| p.as_ref().is_none_or(|p| p == project) && named(t))
             || ledger
                 .iter()
-                .any(|r| r.expires_at > now_ms() && names.contains(&r.test));
-        (!known).then(|| (id, names.into_iter().cloned().collect()))
+                .any(|r| r.expires_at > now_ms() && named(&r.test))
     }
 
     /// The one member the failure's source lines point at ([`crate::blame_author`]), read from
@@ -22681,6 +22732,7 @@ impl Runner {
             })
     }
 
+    /// Keep a run of the failing suites on the base alone: what a base red is proven by.
     fn note_probe_run(&self, run: BaseRun) {
         self.ev
             .probe_runs
@@ -29891,6 +29943,18 @@ error: could not compile `mason-adapters` (lib test) due to 2 previous errors\n"
             member_proven(&failing, 2, &[base(), red(), stopped]),
             Some(1)
         );
+    }
+
+    #[test]
+    fn a_ci_logs_test_name_is_the_recorded_one_without_its_package() {
+        assert!(same_test("ATest > reads(Path)", "io.x.ATest.reads(Path)"));
+        assert!(same_test("ATest > reads()", "io.x.ATest.reads"));
+        assert!(same_test(
+            "Outer > Inner > reads()",
+            "io.x.Outer$Inner.reads()"
+        ));
+        assert!(!same_test("ATest > reads()", "io.x.BTest.reads()"));
+        assert!(!same_test("ATest > reads()", "io.x.OtherATest.reads()"));
     }
 
     #[test]
