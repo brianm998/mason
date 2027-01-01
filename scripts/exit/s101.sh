@@ -83,7 +83,11 @@ claude_bin = "$PWD/$bin/fake-claude"
 FAKE_CLAUDE_SCRIPT = "$root/script.json"
 TOML
 
+admitting() { m status --json | grep -q '"admitting": true'; }
 take() {  # a filed task takes its number
+  # A young daemon admits nothing until its first definitions pass is over, or 30 s have passed.
+  # Wait for that first, so the number's deadline below does not race it.
+  wait_for 30 admitting || fail "the daemon never started admitting: $(m status --json 2>&1)"
   local t; t=$(add "$1" "x")
   has_number() { [ -n "$(num "$t" exit)" ]; }
   wait_for 30 has_number || fail "task #$t got no number"
