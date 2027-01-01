@@ -61,11 +61,16 @@ fn a_local_model_account_takes_only_what_the_hosted_accounts_cannot() {
          priority = 9\n",
     )
     .unwrap();
+    // Unnamed, `codex` is looked up on this process's PATH, which other tests change: a machine
+    // without one then routes past the codex account.
     s.write_project(
         "scratch",
         "test -f hello.txt",
-        "agents = [\"claude\", \"codex\"]\nagents_ack = [\"codex-without-guard-hook\"]\n\
-         llm_routing = \"preferred-normally\"",
+        &format!(
+            "codex_bin = \"{}\"\nagents = [\"claude\", \"codex\"]\n\
+             agents_ack = [\"codex-without-guard-hook\"]\nllm_routing = \"preferred-normally\"",
+            bin("mason-adapters", "fake-codex").display()
+        ),
     );
     let d = s.start();
     let hold = |account: &str| {
