@@ -38,6 +38,9 @@ pub struct Needs {
     /// sets them aside while it waits) instead of holding a grant it cannot use. 0 or 1: any
     /// one unit. Never more than the request asks for or than a pool's limit.
     pub floor: u32,
+    /// An exclusive request that needs a quiet machine (a measurement): no landing build is
+    /// ever run beside it ([`World::exclusive_landing_wait`]).
+    pub quiet: bool,
 }
 
 impl Needs {
@@ -162,6 +165,12 @@ pub struct World<'a> {
     /// freeze (s552): ordinary work may start again as long as it is done before the machine
     /// has drained. `None`: the freeze has no bound.
     pub exclusive_max_wait: Option<u64>,
+    /// How long an exclusive request may keep a landing's work back (same unit as `now`). A
+    /// waiting one that has waited this long no longer does, and one that has held the machine
+    /// this long lets one short landing build run beside it, unless it asked for a quiet
+    /// machine. `None`: neither. Landing work queued no later than an exclusive request, or
+    /// queued when it could be granted, goes first whatever this says.
+    pub exclusive_landing_wait: Option<u64>,
     /// A waiting non-flexible runner request (`gha`, `gha-macos`, `gha-debt` only) that does not
     /// fit sets its units aside for this long (same unit as `now`, #1960). After it, later
     /// requests that fit in what is free may pass it, in rank order; the waiter keeps its place
@@ -521,6 +530,7 @@ impl Blocked {
         now: u64,
         expected_ms: Option<u64>,
         drains_compile: bool,
+        beside: bool,
     ) -> Option<Touch> {
         let short = n.amounts.iter().find(|(r, a)| {
             let reserved = self.reserved.get(*r).copied().unwrap_or(0);
@@ -540,7 +550,7 @@ impl Blocked {
             (self.drain_end, expected_ms),
             (Some(end), Some(e)) if !n.exclusive && now.saturating_add(e) <= end
         );
-        if (self.machine_all && uses_machine(capacity, n) && !done_in_time)
+        if (self.machine_all && uses_machine(capacity, n) && !done_in_time && !beside)
             || (n.exclusive && self.machine_any)
         {
             return Some(Touch::Machine);
@@ -722,7 +732,7 @@ fn debt_budget(
                 && o.needs.amounts.contains_key(&res)
                 // A waiter that needs more of a pool than its limit can never start: it keeps
                 // nothing back (#3390).
-                && !matches!(fit(world.capacity, usage, &o.needs), Fit::Never(_))
+                && !matches!(fit(world.capacity, usage, &o.needs, false), Fit::Never(_))
                 && blocked_only_on(world.capacity, usage, &o.needs, &res)
         });
         if !owed_waits {
@@ -828,7 +838,60 @@ fn blocked_only_on(
     })
 }
 
-fn fit(capacity: &BTreeMap<String, Capacity>, usage: &Usage, n: &Needs) -> Fit {
+/// Whether `r` is a short landing build (the folded-tree build, lint): a landing's request
+/// that uses `compile` and no other resource of this machine.
+fn is_landing_build(capacity: &BTreeMap<String, Capacity>, r: &Request, n: &Needs) -> bool {
+    r.rank.is_landing()
+        && !n.exclusive
+        && n.amounts.contains_key(COMPILE)
+        && n.amounts
+            .keys()
+            .all(|k| k == COMPILE || kind_of(capacity, k) != Some(Kind::Machine))
+}
+
+/// Whether `r` may run beside the whole-machine run that holds the machine: it is a short
+/// landing build, every exclusive holder has had the machine for the bound and did not ask for
+/// a quiet one, and no other build is beside it already.
+fn runs_beside(world: &World, holders: &[Holder], r: &Request, n: &Needs) -> bool {
+    let Some(bound) = world.exclusive_landing_wait else {
+        return false;
+    };
+    let (exclusive, others): (Vec<&Holder>, Vec<&Holder>) =
+        holders.iter().partition(|h| h.needs.exclusive);
+    is_landing_build(world.capacity, r, n)
+        && !exclusive.is_empty()
+        && exclusive
+            .iter()
+            .all(|h| !h.needs.quiet && world.now.saturating_sub(h.since) >= bound)
+        && !others
+            .iter()
+            .any(|h| uses_machine(world.capacity, &h.needs))
+}
+
+/// Landing work goes ahead of an exclusive request that ranks before it when it was queued no
+/// later than that request, when the request has waited past the bound, or when the request
+/// could be granted now (#5011). Otherwise the request keeps its place, and drains the machine.
+fn landing_first(world: &World, usage: &Usage, order: &mut [&Request]) {
+    for i in 1..order.len() {
+        let l = order[i];
+        if !l.rank.is_landing() || l.needs.exclusive || !uses_machine(world.capacity, &l.needs) {
+            continue;
+        }
+        let passes = |e: &&Request| {
+            e.needs.exclusive
+                && (l.since <= e.since
+                    || world
+                        .exclusive_landing_wait
+                        .is_some_and(|m| world.now.saturating_sub(e.since) >= m)
+                    || matches!(fit(world.capacity, usage, &e.needs, false), Fit::Yes))
+        };
+        if let Some(j) = order[..i].iter().position(passes) {
+            order[j..=i].rotate_right(1);
+        }
+    }
+}
+
+fn fit(capacity: &BTreeMap<String, Capacity>, usage: &Usage, n: &Needs, beside: bool) -> Fit {
     for (r, a) in &n.amounts {
         match capacity.get(r) {
             None => {
@@ -857,7 +920,7 @@ fn fit(capacity: &BTreeMap<String, Capacity>, usage: &Usage, n: &Needs) -> Fit {
     if n.exclusive && usage.machine_any {
         return Fit::Full(WaitCause::Exclusive);
     }
-    if !n.exclusive && usage.exclusive && uses_machine(capacity, n) {
+    if !n.exclusive && usage.exclusive && uses_machine(capacity, n) && !beside {
         return Fit::Full(WaitCause::Exclusive);
     }
     Fit::Yes
@@ -896,6 +959,7 @@ pub fn plan(world: &World, waiting: &[Request]) -> Plan {
     let mut order: Vec<&Request> = waiting.iter().collect();
     order.sort_by_key(|r| (rank_of(r), r.id));
     let mut usage = Usage::new(capacity, world.holders);
+    landing_first(world, &usage, &mut order);
     let mut blocked = Blocked::default();
     let mut out = Plan::default();
     let mut ahead: Vec<(&Request, WaitCause)> = vec![];
@@ -941,6 +1005,7 @@ pub fn plan(world: &World, waiting: &[Request]) -> Plan {
             _ => None,
         };
         let compiles = needs.amounts.contains_key(COMPILE);
+        let beside = runs_beside(world, &holders, r, &needs);
         let touch = blocked.touches(
             capacity,
             &usage,
@@ -948,8 +1013,9 @@ pub fn plan(world: &World, waiting: &[Request]) -> Plan {
             world.now,
             r.expected_ms,
             r.drains_compile,
+            beside,
         );
-        let fitted = fit(capacity, &usage, &needs);
+        let fitted = fit(capacity, &usage, &needs, beside);
         let low_memory = match (world.free_memory_mb, world.memory_floor_mb) {
             // A remote run uses none of this machine, so memory here does not hold it (#700).
             (Some(free), Some(floor)) if usage.any && free < floor && !only_gha_pools(&needs) => {
@@ -1372,5 +1438,114 @@ fn build_wait(
         reserve_again_ms: None,
         passed_by: 0,
         aged: None,
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::ledger::Ledger;
+
+    const MIN: u64 = 60_000;
+
+    fn ledger() -> Ledger {
+        let mut l = Ledger::new();
+        l.set_capacity(COMPILE, 4, Kind::Machine);
+        l.set_capacity("test-suite", 2, Kind::Machine);
+        l.set_exclusive_landing_wait(Some(5 * MIN));
+        l
+    }
+
+    fn ask(l: &mut Ledger, rank: Rank, needs: Needs, now: u64) -> u64 {
+        l.submit(rank, needs, "r", now)
+    }
+
+    fn person() -> Rank {
+        Rank::new(true, 0, 0, 0, 0, false)
+    }
+
+    fn landing() -> Rank {
+        Rank::new(false, 0, 2, 0, 1, false).landing()
+    }
+
+    fn work() -> Rank {
+        Rank::new(false, 0, 2, 0, 2, false)
+    }
+
+    fn build() -> Needs {
+        Needs::of(&[(COMPILE, 1)])
+    }
+
+    fn suite() -> Needs {
+        Needs::of(&[("test-suite", 1)])
+    }
+
+    #[test]
+    fn a_queued_landing_build_is_granted_before_a_waiting_exclusive_request() {
+        // Queued together, on a free machine.
+        let mut l = ledger();
+        let b = ask(&mut l, landing(), build(), 0);
+        let e = ask(&mut l, person(), Needs::exclusive(), 0);
+        assert_eq!(l.schedule(0, None, None).grants, vec![b]);
+        assert!(l.is_waiting(e));
+
+        // Queued while the machine drained: still first when the machine comes free.
+        let mut l = ledger();
+        let holder = ask(&mut l, work(), suite(), 0);
+        l.schedule(0, None, None);
+        let e = ask(&mut l, person(), Needs::exclusive(), 1);
+        let s = ask(&mut l, landing(), suite(), 2);
+        assert!(l.schedule(MIN, None, None).grants.is_empty());
+        l.release(holder);
+        assert_eq!(l.schedule(MIN, None, None).grants, vec![s]);
+        assert!(l.is_waiting(e));
+    }
+
+    #[test]
+    fn a_landing_build_waiting_behind_an_exclusive_request_passes_after_the_limit() {
+        let mut l = ledger();
+        ask(&mut l, work(), suite(), 0);
+        l.schedule(0, None, None);
+        let e = ask(&mut l, person(), Needs::exclusive(), 0);
+        let b = ask(&mut l, landing(), build(), 1);
+        let w = ask(&mut l, work(), build(), 1);
+        assert!(l.schedule(5 * MIN - 1, None, None).grants.is_empty());
+        assert_eq!(l.schedule(5 * MIN, None, None).grants, vec![b]);
+        assert!(l.is_waiting(e) && l.is_waiting(w));
+
+        // A limit of `None` never lets it past.
+        let mut l = ledger();
+        l.set_exclusive_landing_wait(None);
+        ask(&mut l, work(), suite(), 0);
+        l.schedule(0, None, None);
+        ask(&mut l, person(), Needs::exclusive(), 0);
+        ask(&mut l, landing(), build(), 1);
+        assert!(l.schedule(60 * MIN, None, None).grants.is_empty());
+    }
+
+    #[test]
+    fn one_landing_build_runs_beside_a_long_whole_machine_run_and_a_test_suite_does_not() {
+        let mut l = ledger();
+        let e = ask(&mut l, person(), Needs::exclusive(), 0);
+        assert_eq!(l.schedule(0, None, None).grants, vec![e]);
+        let s = ask(&mut l, landing(), suite(), 0);
+        let w = ask(&mut l, work(), build(), 0);
+        let b1 = ask(&mut l, landing(), build(), 0);
+        let b2 = ask(&mut l, landing(), build(), 0);
+        assert!(l.schedule(5 * MIN - 1, None, None).grants.is_empty());
+        assert_eq!(l.schedule(5 * MIN, None, None).grants, vec![b1]);
+        assert!(l.is_waiting(s) && l.is_waiting(w) && l.is_waiting(b2));
+        l.release(b1);
+        assert_eq!(l.schedule(6 * MIN, None, None).grants, vec![b2]);
+    }
+
+    #[test]
+    fn a_quiet_whole_machine_run_keeps_the_machine() {
+        let mut l = ledger();
+        let e = ask(&mut l, person(), Needs::exclusive(), 0);
+        l.set_quiet(e);
+        l.schedule(0, None, None);
+        ask(&mut l, landing(), build(), 0);
+        assert!(l.schedule(60 * MIN, None, None).grants.is_empty());
     }
 }

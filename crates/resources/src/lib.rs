@@ -176,11 +176,37 @@ impl Locks {
         want: &Take,
         capacity: &BTreeMap<String, u32>,
     ) -> Result<Held, TakeError> {
+        let uses_machine = want.exclusive || !want.classes.is_empty();
+        self.take_slots(lease, label, since_ms, want, capacity, uses_machine)
+    }
+
+    /// [`Locks::take`] for a holder that the scheduler lets run beside a whole-machine holder:
+    /// it takes its slots and marker, and leaves `machine.lock` to the exclusive holder. Only
+    /// for a grant the scheduler made so; every other take keeps the two apart.
+    pub fn take_beside(
+        &self,
+        lease: u64,
+        label: &str,
+        since_ms: u64,
+        want: &Take,
+        capacity: &BTreeMap<String, u32>,
+    ) -> Result<Held, TakeError> {
+        self.take_slots(lease, label, since_ms, want, capacity, false)
+    }
+
+    fn take_slots(
+        &self,
+        lease: u64,
+        label: &str,
+        since_ms: u64,
+        want: &Take,
+        capacity: &BTreeMap<String, u32>,
+        machine_lock: bool,
+    ) -> Result<Held, TakeError> {
         let mut locks: Vec<Flock> = vec![];
         let mut paths: Vec<PathBuf> = vec![];
         let machine = self.dir.join("machine.lock");
-        let uses_machine = want.exclusive || !want.classes.is_empty();
-        if uses_machine {
+        if machine_lock {
             match lock(&machine, want.exclusive)? {
                 Some(l) => locks.push(l),
                 None => return Err(TakeError::Busy),
@@ -461,6 +487,24 @@ mod tests {
         assert!(l
             .take(3, "#3", 0, &want(&[("compile", 1)], false), &cap)
             .is_ok());
+    }
+
+    #[test]
+    fn share_machine_keeps_exclusive_takes_out() {
+        let d = tempfile::tempdir().unwrap();
+        let l = Locks::new(d.path()).unwrap();
+        let cap = caps(&[("compile", 2)]);
+        let e = l.take(1, "#1", 0, &want(&[], true), &cap).unwrap();
+        let one = want(&[("compile", 1)], false);
+        let beside = l.take_beside(2, "#2", 0, &one, &cap).unwrap();
+        assert!(matches!(
+            l.take(3, "#3", 0, &one, &cap),
+            Err(TakeError::Busy)
+        ));
+        assert!(l.slots("compile", 2)[0].is_some() && l.alive(2));
+        drop(e);
+        drop(beside);
+        assert!(l.take(3, "#3", 0, &want(&[], true), &cap).is_ok());
     }
 
     #[test]

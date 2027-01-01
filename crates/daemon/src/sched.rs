@@ -103,6 +103,10 @@ pub struct ResourceCfg {
     /// Seconds a waiting exclusive request freezes ordinary work before it gives that up, and
     /// work runs again until the machine drains (0: no bound), `[order] exclusive_max_wait_s`.
     pub exclusive_max_wait_s: u64,
+    /// Seconds an exclusive request may keep a landing's work back: a waiting one then lets it
+    /// past, and one that has held the machine that long lets one short landing build run
+    /// beside it (0: neither), `[order] exclusive_landing_wait_s` (#5011).
+    pub exclusive_landing_wait_s: u64,
     /// How long a waiting runner-pool request sets its units aside before smaller requests that
     /// fit may pass it (0: no bound), `[order] pool_reserve_max_s` (#1960).
     pub pool_reserve_max_s: u64,
@@ -217,6 +221,8 @@ pub const DEFAULT_LANDING_KEEP_IDLE_S: u64 = 600;
 
 /// The default `order.exclusive_max_wait_s`: ten minutes.
 pub const DEFAULT_EXCLUSIVE_MAX_WAIT_S: u64 = 600;
+/// The default `order.exclusive_landing_wait_s`: five minutes.
+pub const DEFAULT_EXCLUSIVE_LANDING_WAIT_S: u64 = 300;
 
 /// The default `compile_cpu_max`: half the machine.
 pub const DEFAULT_COMPILE_CPU_MAX: u32 = 50;
@@ -336,6 +342,7 @@ impl Default for ResourceCfg {
             thermal_max_c: DEFAULT_THERMAL_MAX_C,
             from_file: Default::default(),
             exclusive_max_wait_s: DEFAULT_EXCLUSIVE_MAX_WAIT_S,
+            exclusive_landing_wait_s: DEFAULT_EXCLUSIVE_LANDING_WAIT_S,
             pool_reserve_max_s: DEFAULT_POOL_RESERVE_MAX_S,
             landing_keep_idle_s: DEFAULT_LANDING_KEEP_IDLE_S,
             class_order: Default::default(),
@@ -366,6 +373,14 @@ pub fn parse_resource_cfg(text: &str) -> Result<ResourceCfg, String> {
                 c.exclusive_max_wait_s = v.as_integer().filter(|n| *n >= 0).ok_or_else(|| {
                     "resources.toml: order.exclusive_max_wait_s must be a whole number".to_string()
                 })? as u64;
+                continue;
+            }
+            if key == "order" && name == "exclusive_landing_wait_s" {
+                c.exclusive_landing_wait_s =
+                    v.as_integer().filter(|n| *n >= 0).ok_or_else(|| {
+                        "resources.toml: order.exclusive_landing_wait_s must be a whole number"
+                            .to_string()
+                    })? as u64;
                 continue;
             }
             if key == "order" && name == "task_run_hold_max_s" {
@@ -980,6 +995,8 @@ struct State {
     update_leases: HashMap<u64, bool>,
     /// What a task run that was stopped for holding the machine says, by lease (#1955).
     stopped_runs: HashMap<u64, String>,
+    /// Per whole-machine lease: what ran beside it, for its run to say when it ends (#5011).
+    shared_runs: HashMap<u64, Vec<String>>,
     /// When the last scheduling pass ran. A waiter skips its own pass while this is
     /// younger than the broker's tick (see `acquire`).
     last_pass: Option<Instant>,
@@ -1725,6 +1742,11 @@ impl Broker {
         if cfg.exclusive_max_wait_s > 0 {
             ledger.set_exclusive_max_wait(Some(cfg.exclusive_max_wait_s.saturating_mul(1000)));
         }
+        if cfg.exclusive_landing_wait_s > 0 {
+            ledger.set_exclusive_landing_wait(Some(
+                cfg.exclusive_landing_wait_s.saturating_mul(1000),
+            ));
+        }
         ledger.set_class_order(cfg.class_order);
         if let Some(n) = cfg.maintenance_min {
             ledger.set_maintenance_min(n);
@@ -1807,6 +1829,7 @@ impl Broker {
                 ceiling_why: None,
                 update_leases: HashMap::new(),
                 stopped_runs: HashMap::new(),
+                shared_runs: HashMap::new(),
                 last_pass: None,
                 pass_running: false,
                 passes: 0,
@@ -4552,8 +4575,8 @@ impl Broker {
             granted
         };
         // The grant is accounting; the kernel locks make it real.
-        let (take, caps) = {
-            let st = lock(&self.st);
+        let (take, caps, beside) = {
+            let mut st = lock(&self.st);
             let snap = st.ledger.snapshot();
             let machine = |r: &String| {
                 snap.capacity
@@ -4575,6 +4598,11 @@ impl Broker {
                     .filter(|(_, c)| c.kind == Kind::Machine)
                     .map(|(r, c)| (r.clone(), c.units))
                     .collect::<BTreeMap<_, _>>(),
+                // The scheduler grants machine work while the machine is held whole only to a
+                // landing build that runs beside the holder (#5011).
+                !needs.exclusive
+                    && needs.amounts.keys().any(&machine)
+                    && Self::note_beside(&mut st, &snap.holders, label),
             )
         };
         let began = Instant::now();
@@ -4586,10 +4614,15 @@ impl Broker {
         let mut said = false;
         let mut last_io: Option<String> = None;
         let held = loop {
-            match self
-                .locks
-                .take(id, label, crate::daemon::now_ms(), &take, &caps)
-            {
+            let now = crate::daemon::now_ms();
+            let taken = match self.locks.take(id, label, now, &take, &caps) {
+                // The whole-machine holder keeps `machine.lock`.
+                Err(TakeError::Busy) if beside => {
+                    self.locks.take_beside(id, label, now, &take, &caps)
+                }
+                taken => taken,
+            };
+            match taken {
                 Ok(h) => break h,
                 Err(TakeError::Busy) => {}
                 Err(TakeError::Io(e)) => {
@@ -4644,6 +4677,36 @@ impl Broker {
             flex: needs.flex,
             exclusive: needs.exclusive,
         })
+    }
+
+    /// A landing build was granted beside whatever holds the whole machine: say so on each such
+    /// holder, for its run's own output. Returns whether there was one. Wait reasons name both
+    /// already, as holders.
+    fn note_beside(st: &mut State, holders: &[mason_scheduler::Holder], build: &str) -> bool {
+        let now = crate::daemon::now_ms();
+        let mut any = false;
+        for h in holders.iter().filter(|h| h.needs.exclusive) {
+            any = true;
+            let mins = now.saturating_sub(h.since) / 60_000;
+            let note = format!(
+                "a landing build ({build}) ran beside this whole-machine run once it had held \
+                 the machine {mins} min; ask with --quiet when a measurement needs the machine \
+                 to itself"
+            );
+            tracing::info!(lease = h.id, run = %h.label, "{note}");
+            st.shared_runs.entry(h.id).or_default().push(note);
+        }
+        any
+    }
+
+    /// Say that request `id` needs a quiet machine: no landing build is run beside it.
+    pub fn lease_set_quiet(&self, id: u64) {
+        lock(&self.st).ledger.set_quiet(id);
+    }
+
+    /// What ran beside lease `id`, once; taken when it releases its lease.
+    pub fn take_shared(&self, id: u64) -> Vec<String> {
+        lock(&self.st).shared_runs.remove(&id).unwrap_or_default()
     }
 
     /// What a grant that cannot take its kernel locks is waiting for, and a name for it.
@@ -8052,6 +8115,74 @@ pub(crate) mod tests {
             &[],
         )
         .unwrap()
+    }
+
+    /// A person's whole-machine run, granted and holding its kernel lock, with the bound on
+    /// keeping landing work back already over.
+    fn whole_machine_run(b: &Arc<Broker>) -> (u64, Held) {
+        lock(&b.st).ledger.set_exclusive_landing_wait(Some(0));
+        let uses = BTreeMap::from([("exclusive".to_string(), 1)]);
+        let id = b.lease_open("interactive `starpipe heavy`", &uses);
+        let LeaseState::Granted {
+            classes,
+            exclusive,
+            capacity,
+            locks_dir,
+        } = b.lease_poll(id)
+        else {
+            panic!("the run was not granted");
+        };
+        let take = Take { classes, exclusive };
+        let held = Locks::new(locks_dir)
+            .unwrap()
+            .take(id, "starpipe heavy", 0, &take, &capacity)
+            .unwrap();
+        (id, held)
+    }
+
+    fn landing_build(b: &Arc<Broker>) -> Result<Lease, Cancelled> {
+        b.try_acquire_beside(
+            NO_TASK,
+            "b7-r1-fold-floor build",
+            Rank::new(false, 0, 0, 1, 1, false).landing(),
+            Needs::of(&[("compile", 1)]),
+        )
+    }
+
+    #[test]
+    fn a_shared_whole_machine_run_names_itself_in_the_wait_reason() {
+        let dir = tempfile::tempdir().unwrap();
+        let b = compile_broker(dir.path(), 6);
+        let (run, _held) = whole_machine_run(&b);
+        let build = landing_build(&b).expect("the landing build runs beside the run");
+        queue_task(&b, 1, &BTreeMap::from([("compile".to_string(), 1)]));
+        let v = b.wait_view();
+        let sentence = &v.tasks[&1].sentence;
+        assert!(sentence.contains("starpipe heavy"), "{sentence}");
+        assert!(sentence.contains("b7-r1-fold-floor build"), "{sentence}");
+        let said = b.take_shared(run);
+        assert_eq!(said.len(), 1, "{said:?}");
+        assert!(said[0].contains("b7-r1-fold-floor build"), "{said:?}");
+        drop(build);
+    }
+
+    #[test]
+    fn a_quiet_whole_machine_run_is_never_shared_with_a_landing_build() {
+        let dir = tempfile::tempdir().unwrap();
+        let b = compile_broker(dir.path(), 6);
+        let (run, _held) = whole_machine_run(&b);
+        b.lease_set_quiet(run);
+        assert!(landing_build(&b).is_err());
+        assert!(b.take_shared(run).is_empty());
+    }
+
+    #[test]
+    fn the_bound_on_keeping_landing_work_back_is_a_setting() {
+        let wait = |text: &str| parse_resource_cfg(text).map(|c| c.exclusive_landing_wait_s);
+        assert_eq!(wait(""), Ok(DEFAULT_EXCLUSIVE_LANDING_WAIT_S));
+        assert_eq!(DEFAULT_EXCLUSIVE_LANDING_WAIT_S, 300);
+        assert_eq!(wait("[order]\nexclusive_landing_wait_s = 0\n"), Ok(0));
+        assert!(wait("[order]\nexclusive_landing_wait_s = -1\n").is_err());
     }
 
     #[test]
