@@ -5,8 +5,10 @@
 //! allows its origin; a person at a terminal keeps the top rank and the machine. Nothing
 //! here asserts on timing.
 
+use mason_core::TaskId;
 use mason_daemon::cpu::FakeCpu;
-use mason_daemon::sched::{parse_resource_cfg, Broker, LeaseState, ResourceCfg};
+use mason_daemon::sched::{parse_resource_cfg, Broker, Lease, LeaseState, ResourceCfg};
+use mason_scheduler::{Needs, Rank};
 use std::collections::BTreeMap;
 use std::path::Path;
 use std::sync::Arc;
@@ -34,8 +36,74 @@ fn uses(items: &[(&str, u32)]) -> BTreeMap<String, u32> {
     items.iter().map(|(k, n)| (k.to_string(), *n)).collect()
 }
 
+/// A landing's build asking for one `compile` unit: its lease if it is granted at once.
+fn landing_build(b: &Arc<Broker>) -> Option<Lease> {
+    let rank = Rank::new(false, 0, 2, mason_daemon::daemon::now_ms(), 0, false).landing();
+    let needs = Needs::of(&[("compile", 1)]);
+    b.try_acquire_expecting(TaskId(0), "landing build", rank, needs, None)
+        .ok()
+}
+
+fn granted_compile(b: &Broker, id: u64) -> u32 {
+    match b.lease_poll(id) {
+        LeaseState::Granted { classes, .. } => classes["compile"],
+        other => panic!("not granted: {other:?}"),
+    }
+}
+
 #[test]
-fn a_non_person_exclusive_request_becomes_all_compile_units() {
+fn an_agents_exclusive_leaves_one_compile_unit() {
+    for (capacity, units) in [(8, 7), (1, 1)] {
+        let b = broker(
+            &scratch(&format!("leaves-{capacity}")),
+            &ResourceCfg::default(),
+        );
+        b.declare("compile", capacity);
+        let o = b.lease_open_from(
+            "measure",
+            &uses(&[("exclusive", 1)]),
+            None,
+            None,
+            Some("agent"),
+        );
+        assert_eq!(granted_compile(&b, o.id), units, "{capacity} units");
+        assert_eq!(
+            landing_build(&b).is_some(),
+            capacity > units,
+            "{capacity} units"
+        );
+        assert!(b.lease_close(o.id));
+    }
+}
+
+#[test]
+fn a_landing_takes_the_kept_unit_while_a_converted_request_waits() {
+    // No pacing: the request is granted in the pass that frees its units.
+    let cfg = ResourceCfg {
+        compile_settle_s: 0,
+        ..Default::default()
+    };
+    let b = broker(&scratch("kept"), &cfg);
+    b.declare("compile", 8);
+    let held = b.lease_open("holder", &uses(&[("compile", 2)]));
+    assert_eq!(granted_compile(&b, held), 2);
+    let agent = |label: &str, uses: &BTreeMap<String, u32>| {
+        b.lease_open_from(label, uses, None, None, Some("agent")).id
+    };
+    let measure = agent("measure", &uses(&[("exclusive", 1)]));
+    let build = agent("agent build", &uses(&[("compile", 1)]));
+    assert!(matches!(b.lease_poll(measure), LeaseState::Waiting { .. }));
+    // `compile` is draining for the request: other work waits, a landing does not.
+    assert!(matches!(b.lease_poll(build), LeaseState::Waiting { .. }));
+    let landing = landing_build(&b).expect("the landing takes a unit");
+    assert!(b.lease_close(held));
+    // It starts beside the landing's build: the unit it leaves is the one the landing holds.
+    assert_eq!(granted_compile(&b, measure), 7);
+    drop(landing);
+}
+
+#[test]
+fn a_non_person_exclusive_request_becomes_all_compile_units_but_one() {
     let b = broker(&scratch("convert"), &ResourceCfg::default());
     b.declare("compile", 3);
     for origin in ["agent", "hook", "no-terminal"] {
@@ -48,7 +116,7 @@ fn a_non_person_exclusive_request_becomes_all_compile_units() {
         );
         assert_eq!(o.rank, "pipeline", "{origin}");
         let c = o.converted.clone().expect("converted");
-        assert!(c.contains("all 3 compile units"), "{c}");
+        assert!(c.contains("all but one of the 3 compile units"), "{c}");
         assert!(b.lease_close(o.id));
     }
 }

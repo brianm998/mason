@@ -7887,6 +7887,15 @@ fn cap_why(cap: Duration) -> String {
     )
 }
 
+/// A duration for a batch's note: `54s`, `17m00s`.
+fn short_secs(s: u64) -> String {
+    if s >= 60 {
+        format!("{}m{:02}s", s / 60, s % 60)
+    } else {
+        format!("{s}s")
+    }
+}
+
 /// Clears a batch's slot in `running` when its thread ends, however it ends.
 struct SlotGuard {
     d: Arc<Daemon>,
@@ -17498,13 +17507,6 @@ impl Runner {
             } else {
                 "on this Mac".to_string()
             };
-            let took = |s: u64| {
-                if s >= 60 {
-                    format!("{}m{:02}s", s / 60, s % 60)
-                } else {
-                    format!("{s}s")
-                }
-            };
             let known = self.union_files();
             let result = match injected(&self.project().path, "lint") {
                 Some(e) => Err(e),
@@ -17533,7 +17535,7 @@ impl Runner {
                     clean += 1;
                     out.notes.push(format!(
                         "{name}: clean ({ran_on}, {})",
-                        took(began.elapsed().as_secs())
+                        short_secs(began.elapsed().as_secs())
                     ))
                 }
                 Ok(o) => {
@@ -17864,13 +17866,15 @@ impl Runner {
                 "on this Mac".to_string()
             };
             let began = std::time::Instant::now();
+            // #4973: the wait for a unit is not build time, and hid how long landing queued.
+            let waited = std::cell::Cell::new(Duration::ZERO);
             let took = || {
-                let s = began.elapsed().as_secs();
-                if s >= 60 {
-                    format!("{}m{:02}s", s / 60, s % 60)
-                } else {
-                    format!("{s}s")
-                }
+                let built = began.elapsed().saturating_sub(waited.get());
+                format!(
+                    "{}, waited {}",
+                    short_secs(built.as_secs()),
+                    short_secs(waited.get().as_secs())
+                )
             };
             let mut ran_on = ran_on;
             if here {
@@ -17880,7 +17884,8 @@ impl Runner {
                 let id = format!("{prefix}{marker}-floor-{name}");
                 let spec = mk(id.clone(), !here);
                 self.retry_check(&spec, || {
-                    let result = self.run_held(def, d, &spec, floor_needs.clone());
+                    let result =
+                        self.run_held_timed(def, d, &spec, floor_needs.clone(), &waited);
                     // #962: preserve the build floor's fallback for a GitHub outage when this
                     // Mac can run builds. A pickup wait still follows the check's placement
                     // rules.
@@ -17895,7 +17900,7 @@ impl Runner {
                         ));
                         ran_on = "on this Mac".to_string();
                         let local = mk(format!("{id}-here"), false);
-                        return self.run_held(def, d, &local, floor_needs.clone());
+                        return self.run_held_timed(def, d, &local, floor_needs.clone(), &waited);
                     }
                     result
                 })
@@ -18294,12 +18299,25 @@ impl Runner {
         spec: &crate::hostedcheck::CheckSpec,
         local: mason_scheduler::Needs,
     ) -> Result<crate::hostedcheck::CheckOutcome, String> {
+        self.run_held_timed(def, d, spec, local, &Default::default())
+    }
+
+    /// [`Self::run_held`], adding to `waited` the time spent waiting for what the run holds.
+    fn run_held_timed(
+        &self,
+        def: &mason_definition::Definition,
+        d: &Arc<Daemon>,
+        spec: &crate::hostedcheck::CheckSpec,
+        local: mason_scheduler::Needs,
+        waited: &std::cell::Cell<Duration>,
+    ) -> Result<crate::hostedcheck::CheckOutcome, String> {
         // A check bound for GitHub holds runner units and one bound for a node holds that node's
         // unit; neither takes a slot here while it is out, so a heat hold on this Mac does not
         // stop it. A run already out is followed and takes nothing new.
         let units = crate::hostedcheck::pool_units(d, spec)
             .or_else(|| crate::hostedcheck::node_units(d, spec))
             .filter(|_| !crate::hostedcheck::pending(d, spec));
+        let asked = std::time::Instant::now();
         let (lease, grant) = match units {
             Some(u) => {
                 // Queued for GitHub runner units, a check of a suite (the build floor) is also
@@ -18336,6 +18354,7 @@ impl Runner {
                 crate::remote::Grant::attached(),
             ),
         };
+        waited.set(waited.get() + asked.elapsed());
         // A batch reopened in its first verification keeps what a check of it finished before
         // the restart, instead of running it again (#2992).
         let batch = self.batch_id.load(std::sync::atomic::Ordering::SeqCst);
