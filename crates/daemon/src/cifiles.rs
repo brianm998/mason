@@ -490,6 +490,19 @@ fn ordinary(mode: u32) -> bool {
 /// would leave the folder refuses the whole archive; links and files over the per-file limit are
 /// left out and named in the notes.
 fn unpack(s: &Site, zip: &[u8], into: &Path, left: u64) -> Result<Vec<String>, String> {
+    let scrub = |p: &Path| scrub_file(&s.gh, p).map(|_| ());
+    unpack_capped(zip, into, left, s.file_max, s.task_max, &scrub)
+}
+
+/// [`unpack`] with its limits given: the largest file, and the limit the whole was taken from.
+pub(crate) fn unpack_capped(
+    zip: &[u8],
+    into: &Path,
+    left: u64,
+    file_max: u64,
+    task_max: u64,
+    each: &dyn Fn(&Path) -> Result<(), String>,
+) -> Result<Vec<String>, String> {
     let all = entries(zip)?;
     let mut notes = vec![];
     let mut take = vec![];
@@ -507,11 +520,11 @@ fn unpack(s: &Site, zip: &[u8], into: &Path, left: u64) -> Result<Vec<String>, S
         } else if e.name.ends_with('/') || e.mode & 0o170_000 == 0o040_000 {
         } else if e.flags & 1 != 0 || !matches!(e.method, 0 | 8) {
             notes.push(format!("`{name}` left out: MASON cannot unpack it"));
-        } else if e.size > s.file_max {
+        } else if e.size > file_max {
             notes.push(format!(
                 "`{name}` left out: {}, over the limit of {} per file",
                 size(e.size),
-                size(s.file_max)
+                size(file_max)
             ));
         } else {
             total = total.saturating_add(e.size);
@@ -523,7 +536,7 @@ fn unpack(s: &Site, zip: &[u8], into: &Path, left: u64) -> Result<Vec<String>, S
             "unpacked it is {}, over what is left of this task's limit for CI files ({} of {})",
             size(total),
             size(left),
-            size(s.task_max)
+            size(task_max)
         ));
     }
     if take.is_empty() {
@@ -569,7 +582,7 @@ fn unpack(s: &Site, zip: &[u8], into: &Path, left: u64) -> Result<Vec<String>, S
             inflate(data, e.crc, e.size, &mut file)?;
         }
         drop(file);
-        scrub_file(&s.gh, &to)?;
+        each(&to)?;
     }
     Ok(notes)
 }

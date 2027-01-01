@@ -137,6 +137,7 @@ pub fn release(
             repo,
             token,
             train,
+            ..
         }) => Some(Arc::new(
             mason_adapters::github_release::GitHubRelease::new(
                 github(api, repo, token, None)?,

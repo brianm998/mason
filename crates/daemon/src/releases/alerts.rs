@@ -213,7 +213,7 @@ fn release_key_of(key: &str) -> Option<(u64, u64)> {
     let project = parts.next()?.parse().ok()?;
     matches!(
         parts.next()?,
-        "release" | "release-fix" | "release-lost" | "release-repeat"
+        "release" | "release-fix" | "release-lost" | "release-repeat" | "release-local"
     )
     .then_some(())?;
     Some((project, parts.next()?.parse().ok()?))
@@ -234,6 +234,17 @@ pub fn text_of(w: &World, r: &BuildRecord, c: FailureClass) -> String {
 /// keeps the alert it has, so the same failure is not announced again.
 pub fn sync(w: &World, landing: &Landing) {
     for r in w.releases.values() {
+        // While this Mac stands in for a runner GitHub did not give (task 4335).
+        let here = format!("release-local:{}", r.id.0);
+        let said = super::runner::waiting_for_runner(r)
+            .filter(|s| !r.finished() && s.starts_with(super::local_run::NO_MAC));
+        match said {
+            Some(said) => {
+                let text = format!("{}: {said}", title(w, r));
+                landing.raise(r.project, &here, KIND, &text);
+            }
+            None => landing.clear(r.project, &here),
+        }
         let speaks = head(w, r.project, &r.train).is_some_and(|h| h.id == r.id);
         if speaks && retrying(r) {
             continue;

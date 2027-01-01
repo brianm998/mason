@@ -46,16 +46,16 @@ files = [{ path = "BUILD", pattern = '^(\d+)$' }]
 workflows = [{ file = ".github/workflows/release.yml", required = true }]
 "#;
 
-const PROJECT: ProjectId = ProjectId(1);
+pub(crate) const PROJECT: ProjectId = ProjectId(1);
 const MINUTE: u64 = 60_000;
 /// Where the fake clock starts.
 const START: u64 = 1_800_000_000_000;
 
-fn gi(dir: &Path, args: &[&str]) -> String {
+pub(crate) fn gi(dir: &Path, args: &[&str]) -> String {
     git::run(dir, args).unwrap_or_else(|e| panic!("{e}"))
 }
 
-fn now() -> u64 {
+pub(crate) fn now() -> u64 {
     std::time::SystemTime::now()
         .duration_since(std::time::UNIX_EPOCH)
         .map_or(0, |d| d.as_millis() as u64)
@@ -78,7 +78,7 @@ impl Ledger for StoreLedger {
     }
 }
 
-struct Stub {
+pub(crate) struct Stub {
     red: Mutex<bool>,
     ci: Mutex<Ci>,
     secret: Mutex<Option<String>>,
@@ -205,19 +205,19 @@ impl Host for Spy {
     }
 }
 
-struct Rig {
-    root: PathBuf,
-    origin: PathBuf,
-    repo: PathBuf,
-    other: PathBuf,
-    store: Arc<Store>,
-    stub: Arc<Stub>,
-    fake: Arc<FakeRelease>,
-    spy_log: Arc<Mutex<Vec<String>>>,
-    clock: Arc<AtomicU64>,
-    runner: Runner,
-    train: Train,
-    _tmp: Option<tempfile::TempDir>,
+pub(crate) struct Rig {
+    pub(crate) root: PathBuf,
+    pub(crate) origin: PathBuf,
+    pub(crate) repo: PathBuf,
+    pub(crate) other: PathBuf,
+    pub(crate) store: Arc<Store>,
+    pub(crate) stub: Arc<Stub>,
+    pub(crate) fake: Arc<FakeRelease>,
+    pub(crate) spy_log: Arc<Mutex<Vec<String>>>,
+    pub(crate) clock: Arc<AtomicU64>,
+    pub(crate) runner: Runner,
+    pub(crate) train: Train,
+    pub(crate) _tmp: Option<tempfile::TempDir>,
 }
 
 fn build_runner(
@@ -258,6 +258,7 @@ fn build_runner(
             poll: Duration::from_millis(5),
             wait,
             hook,
+            local: None,
         },
         log,
     )
@@ -281,7 +282,7 @@ fn train() -> Train {
 
 impl Rig {
     /// A fresh scratch world.
-    fn new() -> Rig {
+    pub(crate) fn new() -> Rig {
         let tmp = tempfile::tempdir().unwrap();
         let root = tmp.path().to_path_buf();
         let origin = root.join("origin.git");
@@ -316,7 +317,7 @@ impl Rig {
     }
 
     /// The rig over an existing scratch world (after a restart, or in the child process).
-    fn at(
+    pub(crate) fn at(
         root: &Path,
         store: Arc<Store>,
         hook: Arc<dyn Fn(&str) + Send + Sync>,
@@ -343,7 +344,7 @@ impl Rig {
         }
     }
 
-    fn job(&self) -> Job {
+    pub(crate) fn job(&self) -> Job {
         Job {
             project: PROJECT,
             train: self.train.clone(),
@@ -354,7 +355,7 @@ impl Rig {
         }
     }
 
-    fn records(&self) -> Vec<BuildRecord> {
+    pub(crate) fn records(&self) -> Vec<BuildRecord> {
         let mut v: Vec<_> = self
             .store
             .world()

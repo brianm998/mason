@@ -326,6 +326,12 @@ impl Account {
         ))
     }
 
+    /// A local model account: its model server is here, at an endpoint, or on a MASON node.
+    /// Such an account reports no usage windows.
+    pub fn is_local_model(&self) -> bool {
+        self.server.is_some() || self.node.is_some()
+    }
+
     /// The account runs on a model server hosted on a MASON node.
     pub fn is_node_model(&self) -> bool {
         self.node.is_some()

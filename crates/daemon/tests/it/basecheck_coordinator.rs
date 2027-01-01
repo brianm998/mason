@@ -6,7 +6,7 @@ use serde_json::Value;
 use std::path::Path;
 use std::process::Stdio;
 
-fn coordinator(s: &Scratch, only: bool) {
+pub(crate) fn coordinator(s: &Scratch, only: bool) {
     std::fs::write(
         s.config_dir.join("daemon.toml"),
         format!(
@@ -20,7 +20,7 @@ fn coordinator(s: &Scratch, only: bool) {
 
 /// A loopback stand-in for a runner. It receives the real snapshot and job but runs only the
 /// scratch project's scripted test. Use the built binaries in place, without copying them.
-fn start_node(s: &Scratch) -> GroupChild {
+pub(crate) fn start_node(s: &Scratch) -> GroupChild {
     let data = s.root.path().join("node-data");
     let config = s.root.path().join("node-config");
     let log = std::fs::File::create(s.root.path().join("node.log")).unwrap();

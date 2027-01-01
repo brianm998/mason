@@ -64,6 +64,8 @@ async fn status(Shared(d): Shared<Arc<Daemon>>) -> Res {
             Ok::<_, (StatusCode, Json<Value>)>(json!({
                 "pid": std::process::id(),
                 "uptime_s": d2.started.elapsed().as_secs(),
+                // False while admission still waits for the first definitions pass.
+                "admitting": d2.ready_to_admit(),
                 "seq": d2.store.last_seq().unwrap_or(0),
                 // Events the start-up reduced to rebuild the world: the tail after a world
                 // snapshot, or the whole log when there was none to use.

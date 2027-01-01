@@ -63,23 +63,49 @@ pub struct Request {
     pub wt: PathBuf,
 }
 
+/// The record of one run a task's agent started: a workflow, or a script (`run_script`,
+/// [`crate::agentscript`]). Both share the record, the wait and the resume.
 #[derive(Clone, Debug, PartialEq, Eq)]
-struct Started {
-    workflow: String,
-    sha: String,
-    git_ref: String,
+pub(crate) struct Started {
+    /// The workflow's file, or the script's path.
+    pub(crate) workflow: String,
+    pub(crate) sha: String,
+    /// The run ref pushed for a workflow; empty for a script.
+    pub(crate) git_ref: String,
     /// The step run that asked.
-    run: u64,
-    /// The dispatch was accepted by GitHub.
-    dispatched: bool,
+    pub(crate) run: u64,
+    /// The dispatch was accepted by GitHub, or the script was sent to its machine.
+    pub(crate) dispatched: bool,
     /// Its result has not been given to the agent.
-    pending: bool,
+    pub(crate) pending: bool,
+    /// Set for a script run.
+    pub(crate) script: Option<ScriptRun>,
+}
+
+/// What a script run adds to the record.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub(crate) struct ScriptRun {
+    pub(crate) machine: String,
+    pub(crate) limit_s: u64,
+    /// The id of its job and files.
+    pub(crate) id: String,
+    /// The folders granted when it was asked for, from the task's pinned definition.
+    pub(crate) folders_read: Vec<String>,
+    pub(crate) folders_write: Vec<String>,
 }
 
 impl Started {
     fn to_json(&self) -> Value {
-        json!({"workflow": self.workflow, "sha": self.sha, "ref": self.git_ref,
-               "run": self.run, "dispatched": self.dispatched, "pending": self.pending})
+        let mut v = json!({"workflow": self.workflow, "sha": self.sha, "ref": self.git_ref,
+               "run": self.run, "dispatched": self.dispatched, "pending": self.pending});
+        if let Some(s) = &self.script {
+            v["machine"] = json!(s.machine);
+            v["limit_s"] = json!(s.limit_s);
+            v["id"] = json!(s.id);
+            v["folders_read"] = json!(s.folders_read);
+            v["folders_write"] = json!(s.folders_write);
+        }
+        v
     }
 
     fn from_json(v: &Value) -> Option<Started> {
@@ -90,11 +116,28 @@ impl Started {
             run: v["run"].as_u64()?,
             dispatched: v["dispatched"].as_bool()?,
             pending: v["pending"].as_bool()?,
+            script: v["machine"].as_str().and_then(|m| {
+                Some(ScriptRun {
+                    machine: m.to_string(),
+                    limit_s: v["limit_s"].as_u64()?,
+                    id: v["id"].as_str()?.to_string(),
+                    folders_read: strings(&v["folders_read"]),
+                    folders_write: strings(&v["folders_write"]),
+                })
+            }),
         })
     }
 }
 
-fn load(d: &Daemon, task: u64) -> Result<Vec<Started>, String> {
+fn strings(v: &Value) -> Vec<String> {
+    v.as_array()
+        .into_iter()
+        .flatten()
+        .filter_map(|s| s.as_str().map(String::from))
+        .collect()
+}
+
+pub(crate) fn load(d: &Daemon, task: u64) -> Result<Vec<Started>, String> {
     let row = d
         .store
         .task_override_row(task, RUNS)
@@ -110,7 +153,7 @@ fn load(d: &Daemon, task: u64) -> Result<Vec<Started>, String> {
         .collect())
 }
 
-fn save(d: &Daemon, task: u64, all: &[Started]) -> Result<(), String> {
+pub(crate) fn save(d: &Daemon, task: u64, all: &[Started]) -> Result<(), String> {
     let text = Value::Array(all.iter().map(Started::to_json).collect()).to_string();
     d.store
         .set_task_override(task, RUNS, &text, "mason", now_ms())
@@ -226,7 +269,7 @@ pub fn grant(d: &Daemon, task: u64, offer: &Offer) -> Result<String, String> {
     }
     let used = load(d, task)?
         .iter()
-        .filter(|s| s.workflow == offer.workflow && s.dispatched)
+        .filter(|s| s.script.is_none() && s.workflow == offer.workflow && s.dispatched)
         .count();
     let mut all = grants(d, task);
     all.retain(|g| g.workflow != offer.workflow);
@@ -300,10 +343,20 @@ pub fn offer_grant(request: &Request, card: &mut Card) {
     }
 }
 
-fn head_of(wt: &Path) -> Result<String, String> {
+pub(crate) fn head_of(wt: &Path) -> Result<String, String> {
     git::run(wt, &["rev-parse", "HEAD"])
         .map(|s| s.trim().to_string())
         .map_err(|e| format!("cannot read the branch head: {e}"))
+}
+
+/// Did a person approve the protected files of `head`, whose content is `changed`?
+pub(crate) fn approved(d: &Daemon, task: u64, head: &str, changed: &str) -> bool {
+    crate::definition_selection::approved_head(d, task, head)
+        || d.store
+            .task_override_row(task, APPROVED)
+            .ok()
+            .flatten()
+            .is_some_and(|(content, _, _)| content == changed)
 }
 
 impl Request {
@@ -360,7 +413,7 @@ impl Request {
         };
         let used = load(&self.d, self.task)?
             .iter()
-            .filter(|s| s.workflow == workflow && s.dispatched)
+            .filter(|s| s.script.is_none() && s.workflow == workflow && s.dispatched)
             .count();
         if used >= entry.max_per_task as usize {
             return Err(format!(
@@ -429,14 +482,7 @@ impl Request {
     }
 
     fn approved(&self, head: &str, changed: &str) -> bool {
-        crate::definition_selection::approved_head(&self.d, self.task, head)
-            || self
-                .d
-                .store
-                .task_override_row(self.task, APPROVED)
-                .ok()
-                .flatten()
-                .is_some_and(|(content, _, _)| content == changed)
+        approved(&self.d, self.task, head, changed)
     }
 
     fn remote(&self) -> Result<&str, String> {
@@ -451,6 +497,9 @@ impl Request {
         let workflow = workflow.trim();
         let mut all = load(&self.d, self.task)?;
         let head = head_of(&self.wt)?;
+        if all.iter().any(|s| s.pending && s.script.is_some()) {
+            return Err("a script run you started is not answered yet".into());
+        }
         // The same call again (a restart, a repeat): the run that is already under way.
         if let Some(s) = all
             .iter_mut()
@@ -485,6 +534,7 @@ impl Request {
             run: self.run,
             dispatched: false,
             pending: true,
+            script: None,
         };
         let refspec = format!("{head}:refs/heads/{}", s.git_ref);
         git::run(
@@ -608,7 +658,7 @@ fn started_text(s: &Started) -> String {
     )
 }
 
-fn short(sha: &str) -> &str {
+pub(crate) fn short(sha: &str) -> &str {
     sha.get(..10).unwrap_or(sha)
 }
 
@@ -626,11 +676,21 @@ pub fn waiting(d: &Daemon, task: u64, run: u64) -> bool {
     load(d, task).is_ok_and(|all| all.iter().any(|s| s.pending && s.run == run))
 }
 
+/// Is the run waited for a script, and not a workflow?
+pub(crate) fn pending_script(d: &Daemon, task: u64) -> bool {
+    load(d, task).is_ok_and(|all| {
+        all.iter()
+            .rev()
+            .find(|s| s.pending)
+            .is_some_and(|s| s.script.is_some())
+    })
+}
+
 /// Wait for the task's pending run and say what became of it. `None`: the step is no longer
-/// wanted (the run stays recorded and is waited for again). `task_dir` takes the failed jobs'
-/// logs.
+/// wanted (a workflow run stays recorded and is waited for again). `task_dir` takes the failed
+/// jobs' logs, or the script's record, log and output files.
 pub fn await_result(
-    d: &Daemon,
+    d: &Arc<Daemon>,
     project: &ProjectCfg,
     task: u64,
     task_dir: &Path,
@@ -639,14 +699,26 @@ pub fn await_result(
 ) -> Option<String> {
     let all = load(d, task).unwrap_or_default();
     let Some(s) = all.iter().rev().find(|s| s.pending).cloned() else {
-        return Some("No workflow run is recorded for this task; carry on.".into());
+        return Some("No run is recorded for this task; carry on.".into());
     };
-    let _caller = github_budget::as_caller("agent workflow runs");
-    let answer = match cifiles::site(project) {
-        Ok(site) => follow(d, project, &site, &s, task_dir, open)?,
-        Err(e) => format!("MASON cannot read the run of `{}`: {e}", s.workflow),
+    let (what, answer) = match &s.script {
+        Some(script) => (
+            format!(
+                "The script `{}` you started on {}",
+                s.workflow, script.machine
+            ),
+            crate::agentscript::follow(d, project, task, &s, script, task_dir, wt, open)?,
+        ),
+        None => {
+            let _caller = github_budget::as_caller("agent workflow runs");
+            let answer = match cifiles::site(project) {
+                Ok(site) => follow(d, project, &site, &s, task_dir, open)?,
+                Err(e) => format!("MASON cannot read the run of `{}`: {e}", s.workflow),
+            };
+            delete_ref(project, &s.git_ref);
+            (format!("The workflow `{}` you started", s.workflow), answer)
+        }
     };
-    delete_ref(project, &s.git_ref);
     let head = head_of(wt).unwrap_or_default();
     let moved = if head == s.sha || head.is_empty() {
         String::new()
@@ -657,9 +729,9 @@ pub fn await_result(
         )
     };
     Some(format!(
-        "The workflow `{}` you started tested commit {}.{moved}\n{answer}\nThis run is a \
-         diagnostic: it is not a green for the test step or for landing.",
-        s.workflow, s.sha
+        "{what} tested commit {}.{moved}\n{answer}\nThis run is a diagnostic: it is not a \
+         green for the test step or for landing.",
+        s.sha
     ))
 }
 
@@ -762,14 +834,26 @@ fn report(
     out
 }
 
-/// Let a develop session call `run_workflow`, and refuse the card that asks the owner to do
-/// what it does.
-pub fn attach(contract: &ContractHandle, request: Request) {
+/// Let a develop session call `run_workflow` and `run_script`, and refuse the card that asks
+/// the owner to do what they do.
+pub fn attach(contract: &ContractHandle, request: Request, scripts: crate::agentscript::Request) {
     let r = request.clone();
     contract.set_on_run_workflow(Arc::new(move |args| {
         r.start(args["workflow"].as_str().unwrap_or_default())
     }));
-    contract.set_ask_refusal(Arc::new(move |card| request.ask_refusal(card)));
+    let s = scripts.clone();
+    contract.set_on_run_script(Arc::new(move |args| {
+        s.start(
+            args["script"].as_str().unwrap_or_default(),
+            args["machine"].as_str().unwrap_or_default(),
+            args["minutes"].as_u64(),
+        )
+    }));
+    contract.set_ask_refusal(Arc::new(move |card| {
+        request
+            .ask_refusal(card)
+            .or_else(|| scripts.ask_refusal(card))
+    }));
 }
 
 /// What a develop prompt says of the listed workflows; `None` with none.

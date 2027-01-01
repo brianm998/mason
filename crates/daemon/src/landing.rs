@@ -16152,7 +16152,8 @@ impl Runner {
         let hunt = self.hunt.clone();
         let cap = self.cfg.cause_cap;
         m.superseded = Some(Arc::new(move || {
-            link.abandoned()
+            let why = link
+                .abandoned()
                 .map(|why| format!("abandoned by the owner: {why}"))
                 .or_else(|| {
                     (hunt.hunting()
@@ -16174,7 +16175,11 @@ impl Runner {
                     run_departed(&d, &live).then(|| {
                         "a member left the batch (canceled or retried): its runs stop and the rest verify again".to_string()
                     })
-                })
+                });
+            // A stopping daemon ends the batches ahead without landing them, so the stack reads
+            // as lost. That stops nothing: the runs go on for the daemon that takes over. Asked
+            // after `why`, as the flag is set before any batch ends for it.
+            why.filter(|_| !d.is_shutting_down())
         }) as crate::hostedcheck::StopFn);
         m
     }

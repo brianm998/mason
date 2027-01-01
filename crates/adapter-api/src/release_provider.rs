@@ -278,6 +278,24 @@ pub struct DraftUnseen {
     pub jobs: Vec<String>,
 }
 
+/// The jobs of a run that did not fail: by name, a skipped one with its run's attempt.
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct JobEnds {
+    pub passed: Vec<String>,
+    pub skipped: Vec<(String, u32)>,
+}
+
+/// The most any attempt of a job ever ran.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Ran {
+    /// No attempt ran a step.
+    Nothing,
+    /// Steps ran, none of them an upload.
+    Steps,
+    /// A step of an upload started.
+    Upload,
+}
+
 /// A way of building a release. Every method takes `&self`; errors are [`ApiError`].
 pub trait ReleaseProvider: Send + Sync {
     fn name(&self) -> &'static str;
@@ -351,6 +369,49 @@ pub trait ReleaseProvider: Send + Sync {
         Err(ApiError::new(
             crate::service::ErrorKind::Invalid,
             "this provider cannot run single jobs again",
+        ))
+    }
+    /// The release step `[release.steps]` maps the job `job` to, when the provider maps names.
+    fn mapped_step(&self, _job: &str) -> Option<String> {
+        None
+    }
+    /// The run's evidence as if the jobs `passed`, built outside the provider, had succeeded.
+    /// Its run is `Succeeded` when nothing else is left undone. `None`: the provider cannot say.
+    fn settled_with(
+        &self,
+        _run: &RunRef,
+        _passed: &[String],
+    ) -> Result<Option<RunEvidence>, ApiError> {
+        Ok(None)
+    }
+    /// Which jobs of the run passed and which were skipped. `None`: the provider cannot say.
+    fn job_ends(&self, _run: &RunRef) -> Result<Option<JobEnds>, ApiError> {
+        Ok(None)
+    }
+    /// What any attempt of the job `job` ever ran. `None`: the provider cannot say.
+    fn ran_before(&self, _run: &RunRef, _job: &str) -> Result<Option<Ran>, ApiError> {
+        Ok(None)
+    }
+    /// Download the archives of the run's artifacts into the existing directory `dir`, each
+    /// with the artifact's name.
+    fn artifact_archives(
+        &self,
+        _run: &RunRef,
+        _dir: &std::path::Path,
+    ) -> Result<Vec<(String, std::path::PathBuf)>, ApiError> {
+        Ok(vec![])
+    }
+    /// Put `file` into the draft of `tag` as the asset `name`, replacing one of that name. A
+    /// release that is not a draft is refused.
+    fn upload_asset(
+        &self,
+        tag: &str,
+        _name: &str,
+        _file: &std::path::Path,
+    ) -> Result<(), ApiError> {
+        Err(ApiError::new(
+            crate::service::ErrorKind::Invalid,
+            format!("this provider cannot upload an asset to {tag}"),
         ))
     }
     /// Stop the run. False when it was already over.

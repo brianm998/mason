@@ -125,6 +125,10 @@ pub const PROTECTED: &[(&str, &str)] = &[
         ".github/actions/**",
         "trust: local actions that run with release secrets",
     ),
+    (
+        "crates/daemon/src/releases/local_job.rs",
+        "trust: reads the signing credentials and runs the release command with them",
+    ),
     // store: the migration history and the lock that guards it
     (
         "crates/store/src/migrations.rs",

@@ -2581,6 +2581,9 @@ pub(super) fn run_hosted_once(
             Some(&|| d.is_shutting_down()),
         ),
     };
+    if d.is_shutting_down() {
+        d.crash.detach_point(id);
+    }
     done.store(true, Ordering::SeqCst);
     let rec = match rec {
         Ok(r) => r,
@@ -4650,6 +4653,41 @@ pub(super) fn run_once(c: &Ctx, again: &std::cell::Cell<bool>, pass: u32) {
                     .is_some_and(|impact| impact_leaves_alone(&c.def, &sel.suite, impact))
         })
     };
+    // A suite with a machine problem holds the step before anything of it runs (decision 4648).
+    for sel in sels.iter().filter(|s| s.selected && !s.candidate) {
+        if carried(sel) {
+            continue;
+        }
+        let Ok(suite) = with_project_test(&sel.suite, project_test.as_deref()) else {
+            continue;
+        };
+        let held = suite_hold::before(&suite_hold::Look {
+            c,
+            who: &who,
+            lock: &lock,
+            suite: &suite,
+            needs: &base_needs(&suite),
+            base: &tree.base,
+        });
+        match held {
+            suite_hold::Held::No => {}
+            suite_hold::Held::Released => {
+                again.set(true);
+                return;
+            }
+            suite_hold::Held::Gone => return,
+            suite_hold::Held::Changed(cur) => return c.rerun_under(&cur),
+            suite_hold::Held::Failed(cause, reason) => return c.fail_cause(cause, reason),
+            // The suite's turn below reports the skip.
+            suite_hold::Held::Skipped => {
+                if let Some(needs) = &step_needs {
+                    if !lease(c, needs.clone()) {
+                        return;
+                    }
+                }
+            }
+        }
+    }
     // Suites whose run needs nothing but `compile` (star's `build-*`) run side by side first,
     // each on its own lease (s345): as many at once as the broker grants `compile` slots. The
     // suites that need nothing go with them (s4259). The loop below then takes their results in
@@ -5005,7 +5043,43 @@ pub(super) fn run_once(c: &Ctx, again: &std::cell::Cell<bool>, pass: u32) {
                                     c.task_dir().join("network-failure.txt"),
                                     feedback,
                                 );
-                                return c.fail(network_reason(&name, &line));
+                                let reason = network_reason(&name, &line);
+                                let limit = mason_step_host::memory::is_limit_stop(&line);
+                                let held = if limit && !sel.candidate {
+                                    suite_hold::stopped(
+                                        &suite_hold::Look {
+                                            c,
+                                            who: &who,
+                                            lock: &lock,
+                                            suite: &whole_suite,
+                                            needs: &base_needs(&whole_suite),
+                                            base: &tree.base,
+                                        },
+                                        suiteproblem::Kind::Limit,
+                                        &line,
+                                        &reason,
+                                    )
+                                } else {
+                                    suite_hold::Held::No
+                                };
+                                match held {
+                                    suite_hold::Held::No => return c.fail(reason),
+                                    suite_hold::Held::Released => {
+                                        again.set(true);
+                                        return;
+                                    }
+                                    suite_hold::Held::Gone => return,
+                                    suite_hold::Held::Changed(cur) => return c.rerun_under(&cur),
+                                    suite_hold::Held::Failed(cause, reason) => {
+                                        return c.fail_cause(cause, reason)
+                                    }
+                                    suite_hold::Held::Skipped => {
+                                        let _ = record_skip_debt(d, c, &name);
+                                        notes.push(format!("{name}: skipped by force"));
+                                        outcomes.push((name, SuiteOutcome::Skipped));
+                                        continue;
+                                    }
+                                }
                             }
                             Built::Ok => built.push(b.clone()),
                         }
@@ -5480,6 +5554,54 @@ pub(super) fn run_once(c: &Ctx, again: &std::cell::Cell<bool>, pass: u32) {
             // Not a red round: the step fails outside the code, and is retried (#1185).
             SuiteRun::Network { line, feedback } => {
                 let _ = std::fs::write(c.task_dir().join("network-failure.txt"), feedback);
+                // A stop that is the machine's and not this change's, when unrelated tasks meet
+                // it too: the task waits for it (decision 4648).
+                let limit = mason_step_host::memory::is_limit_stop(&line);
+                let machine = line.strip_prefix(INFRA_MARK);
+                if !sel.candidate && (limit || machine.is_some()) {
+                    let kind = if limit {
+                        suiteproblem::Kind::Limit
+                    } else {
+                        suiteproblem::Kind::NoResult
+                    };
+                    let held = suite_hold::stopped(
+                        &suite_hold::Look {
+                            c,
+                            who: &who,
+                            lock: &lock,
+                            suite: &whole_suite,
+                            needs: &base_needs(&whole_suite),
+                            base: &tree.base,
+                        },
+                        kind,
+                        machine.unwrap_or(&line),
+                        &network_reason(&name, &line),
+                    );
+                    match held {
+                        suite_hold::Held::No => {}
+                        suite_hold::Held::Released => {
+                            again.set(true);
+                            return;
+                        }
+                        suite_hold::Held::Gone => return,
+                        suite_hold::Held::Changed(cur) => return c.rerun_under(&cur),
+                        suite_hold::Held::Failed(cause, reason) => {
+                            return c.fail_cause(cause, reason)
+                        }
+                        suite_hold::Held::Skipped => {
+                            if let Some(needs) = &step_needs {
+                                if !lease(c, needs.clone()) {
+                                    return;
+                                }
+                                cover_from_lease(c, &mut who, &suite);
+                            }
+                            let _ = record_skip_debt(d, c, &name);
+                            notes.push(format!("{name}: skipped by force"));
+                            outcomes.push((name, SuiteOutcome::Skipped));
+                            continue;
+                        }
+                    }
+                }
                 // It would pass its memory limit again: not retried, and the reason says where.
                 if mason_step_host::memory::is_limit_stop(&line) {
                     return c.fail_cause(FailCause::MemoryLimit, network_reason(&name, &line));

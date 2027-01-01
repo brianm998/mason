@@ -1551,6 +1551,8 @@ pub fn pass(d: &Arc<Daemon>) {
     pass_waits(d);
     // Every red problem of a project that nobody is on (task 3292).
     crate::diagproblem::pass(d);
+    // A machine problem of a suite whose cause is gone releases its holds (decision 4648).
+    crate::suiteproblem::pass(d);
     let Ok(w) = d.world() else { return };
     // A batch whose CI has not changed: the `ci-stuck` alert of landing.
     for (key, _kind, text) in d.landing.attention() {
