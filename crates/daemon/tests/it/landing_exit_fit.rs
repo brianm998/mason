@@ -48,6 +48,7 @@ fn fit(
         &map(weights),
         &map(fails),
         budget,
+        budget,
     )
 }
 

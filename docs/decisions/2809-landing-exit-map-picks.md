@@ -2,7 +2,7 @@
 
 Amends decision 2200 (the landing exit tier runs only the batch's own scripts). Owner-approved
 (testing audit 2026-12-14, item A8): it changes a gate (what landing runs) and a budget (the exit
-tier's time).
+tier's time). The picks' budget is now the target of decision 4757.
 
 Rule: `exit-scripts-landing` runs the batch's own scripts and reds (as in 2200) plus the scripts the
 exit-coverage map picks for the batch's changed paths (`exitcov::decide` with `only` = the diff's
