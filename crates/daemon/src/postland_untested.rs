@@ -501,7 +501,8 @@ fn check(d: &Arc<Daemon>, pid: ProjectId, project: &str, item: &Item) -> Option<
         .join(format!("{}-untested", item.batch));
     let run = |commit: &str, label: &str, pick: &crate::landing::UntestedPick| {
         let label = format!("b{}-untested{label}", item.batch);
-        crate::landing::run_untested(d, pid, &tasks, commit, &log_dir, &label, pick)
+        let batch = item.batch;
+        crate::landing::run_untested(d, pid, &tasks, batch, commit, &log_dir, &label, pick)
     };
     // What was picked, kept for the reruns.
     let picked: std::cell::RefCell<Option<Definition>> = Default::default();

@@ -20,9 +20,7 @@ fn land(checks: &str, files: &[(&str, &str)]) -> (W, ProjectId, PostlandRun) {
     let pid = w.d.project_id_by_name("scratch").unwrap();
     let t = w.task("one", files);
     wait_for("it to land", 300, || w.landed(t));
-    wait_for("the post-land run to be over", 300, || {
-        w.d.store.postland_pending().unwrap().is_empty()
-    });
+    wait_for("the post-land run to be over", 300, || w.post_land_over());
     let mut runs =
         w.d.store
             .postland_runs(Some("scratch"), 0, u64::MAX)

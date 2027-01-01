@@ -126,15 +126,15 @@ pub fn task_graph(ctx: &Ctx, project: &str) -> TaskGraphView {
                     None => f,
                 }
             } else if attention {
-                if let Some((_, w)) = crate::deferred::card_wait(ctx.d, t) {
-                    w
-                } else if t.state == State::NeedsAttention {
+                if t.state == State::NeedsAttention {
                     one_line(t.failure.as_deref().unwrap_or("needs your attention"))
                 } else if ctx.waits_on_owner_action(t) {
                     "waits for steps only you can do".to_string()
                 } else {
                     "waits for your approval".to_string()
                 }
+            } else if let Some(a) = ctx.answered(t) {
+                a.text()
             } else if live && (waiting || t.state == State::Queued) {
                 let (why, hold) = ctx.why_waiting_held(t);
                 held_for.extend(hold);
@@ -160,11 +160,13 @@ pub fn task_graph(ctx: &Ctx, project: &str) -> TaskGraphView {
                 title: t.title.clone(),
                 state: t.state,
                 attention,
+                answered: t.state == State::NeedsAttention && ctx.answered(t).is_some(),
                 waiting,
                 entered_ms: t.state_entered_at.0,
                 order: match t.state {
                     State::Queued => queue_pos.get(&t.id).copied().unwrap_or(u64::MAX / 2),
                     State::Landing => landing_pos.get(&t.id.0).copied().unwrap_or(1_000_000),
+                    State::NeedsAttention => u64::MAX / 2,
                     _ => 0,
                 },
                 blockers: t.blockers.iter().copied().collect(),
@@ -173,7 +175,12 @@ pub fn task_graph(ctx: &Ctx, project: &str) -> TaskGraphView {
                 text,
                 step: t.step.clone(),
                 held_for,
-                waits_for: wait.map(|(b, _)| TaskId(*b)).into_iter().collect(),
+                waits_for: match ctx.answered(t) {
+                    Some(a) if t.state == State::NeedsAttention => {
+                        a.tasks.iter().map(|b| TaskId(*b)).collect()
+                    }
+                    _ => wait.map(|(b, _)| TaskId(*b)).into_iter().collect(),
+                },
             }
         })
         .collect();

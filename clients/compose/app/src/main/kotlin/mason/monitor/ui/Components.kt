@@ -43,6 +43,7 @@ import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.unit.dp
 import mason.monitor.AnswerRequest
 import mason.monitor.AttachmentSource
+import mason.monitor.isChosen
 import mason.monitor.askLandNowFromTask
 import mason.monitor.CellFill
 import mason.monitor.FailedPage
@@ -449,8 +450,11 @@ fun DecisionCardView(model: MonitorModel, task: Long, card: DecisionCard) {
     var other by remember { mutableStateOf(TextFieldValue("")) }
     var context by remember { mutableStateOf(TextFieldValue("")) }
     var inOther by remember { mutableStateOf(false) }
-    var selection by remember(card.hash) {
-        mutableStateOf(OptionSelection.starting(card.options.size, card.options.indexOfFirst { it.recommended }.takeIf { it >= 0 }))
+    // Once picked, the selection starts on what was picked, not on the recommendation.
+    val start = card.options.indices.firstOrNull { card.isChosen(it) }
+        ?: card.options.indexOfFirst { it.recommended }.takeIf { it >= 0 }
+    var selection by remember(card.hash, card.waiting) {
+        mutableStateOf(OptionSelection.starting(card.options.size, start))
     }
     var multi by remember(card.hash) {
         mutableStateOf(MultiSelection.starting(card.options.size, card.options.indexOfFirst { it.recommended }.takeIf { it >= 0 }))
@@ -484,6 +488,8 @@ fun DecisionCardView(model: MonitorModel, task: Long, card: DecisionCard) {
         val a = (if (card.multi_select) multi.answer else selection.answer) ?: return false
         if (!card.multi_select) {
             val i = selection.index
+            // The chosen option is already the answer.
+            if (i != null && card.isChosen(i)) return false
             if (i != null && model.openInstructions(task, card, i)) return true
         }
         send(AnswerRequest.multi(a, context.text))
@@ -492,8 +498,8 @@ fun DecisionCardView(model: MonitorModel, task: Long, card: DecisionCard) {
     Column(
         verticalArrangement = Arrangement.spacedBy(theme.spacing),
         modifier = Modifier.fillMaxWidth()
-            .background(theme.attentionTint, shape)
-            .border(BorderStroke(1.dp, theme.attention), shape)
+            .background(if (card.waiting != null) theme.surface else theme.attentionTint, shape)
+            .border(BorderStroke(1.dp, if (card.waiting != null) theme.border else theme.attention), shape)
             .padding(theme.spacingLarge)
             .attachmentInput(model.canAttach) { attach(it) }
             // Arrow keys move the selection and Return answers with it, as in Claude Code's prompts.
@@ -513,10 +519,23 @@ fun DecisionCardView(model: MonitorModel, task: Long, card: DecisionCard) {
             .testTag("card:$task"),
     ) {
         Row(verticalAlignment = Alignment.Top, horizontalArrangement = Arrangement.spacedBy(theme.spacingSmall)) {
-            StateIcon("needs_attention")
+            StateIcon(if (card.waiting != null) "queued" else "needs_attention")
             LinkedText(model, card.ask, theme.title())
         }
         if (card.why.isNotEmpty()) LinkedText(model, card.why, theme.body(color = theme.muted))
+        card.waiting?.let { w ->
+            // "Option 1 chosen, waits for #4554 to land", with the task linked, and the way out of it.
+            LinkedText(model, w.text, theme.body(FontWeight.SemiBold), Modifier.testTag("card:$task:waiting"))
+            if (model.canAct) {
+                Text("To change your mind, pick another option or stop waiting.", style = theme.small(color = theme.muted))
+                val dropping = model.pendingCommand(task, "answer")?.takeIf { it.answerText == PendingCommand.DROP_WAIT_TEXT }
+                Pill(
+                    dropping?.label ?: "Stop waiting",
+                    enabled = !model.isBusy(task), working = dropping != null,
+                    modifier = Modifier.testTag("card:$task:drop-wait"),
+                ) { model.dropWait(task) }
+            }
+        }
         Column(verticalArrangement = Arrangement.spacedBy(theme.spacingSmall)) {
             OwnerStepsRules.cardPreface(card)?.let {
                 Text(it, style = theme.small(color = theme.attention), modifier = Modifier.testTag("card:$task:owner-preface"))
@@ -527,7 +546,16 @@ fun DecisionCardView(model: MonitorModel, task: Long, card: DecisionCard) {
                 val hint = OwnerStepsRules.hint(o)
                 val label = if (hint == null) first else
                     first + "\n" + hint + (OwnerStepsRules.preview(o)?.let { "\n$it" } ?: "")
-                if (model.canAct && card.multi_select) {
+                if (card.isChosen(i)) {
+                    // What was picked: shown as chosen, not offered again.
+                    Row(
+                        modifier = Modifier.fillMaxWidth().background(theme.accent, shape)
+                            .padding(horizontal = theme.spacing, vertical = theme.spacingSmall)
+                            .testTag("card:$task:option:${i + 1}"),
+                    ) {
+                        Text("$label   chosen", style = theme.body(FontWeight.SemiBold, Color.White))
+                    }
+                } else if (model.canAct && card.multi_select) {
                     // Several answers: a checkbox per option; Send sends the checked ones.
                     Row(
                         verticalAlignment = Alignment.CenterVertically,
@@ -543,7 +571,7 @@ fun DecisionCardView(model: MonitorModel, task: Long, card: DecisionCard) {
                     val optionPending = model.optionPendingLabel(task, i)
                     Pill(
                         if (optionPending != null) "${i + 1}.  $optionPending" else label,
-                        prominent = o.recommended,
+                        prominent = o.recommended && card.waiting == null,
                         working = optionPending != null,
                         badge = OwnerStepsRules.youDoThisBadge(o),
                         modifier = Modifier.fillMaxWidth()

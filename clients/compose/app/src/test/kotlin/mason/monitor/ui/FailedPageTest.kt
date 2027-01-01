@@ -5,6 +5,11 @@ import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.width
 import androidx.compose.runtime.CompositionLocalProvider
 import androidx.compose.ui.Modifier
+import androidx.compose.ui.graphics.toArgb
+import androidx.compose.ui.graphics.toPixelMap
+import androidx.compose.ui.platform.testTag
+import androidx.compose.ui.test.captureToImage
+import androidx.compose.ui.test.performClick
 import androidx.compose.ui.test.ExperimentalTestApi
 import androidx.compose.ui.test.assertIsDisplayed
 import androidx.compose.ui.test.onNodeWithTag
@@ -31,5 +36,38 @@ class FailedPageTest {
         onNodeWithTag("card:1").assertIsDisplayed()
         onNodeWithTag("card:1:option:1").assertIsDisplayed()
         onNodeWithTag("card:1:option:2").assertIsDisplayed()
+    }
+
+    /** Task 4302: an answered card that waits shows the pick as chosen and offers to stop waiting.
+     *  Set DIAGNOSIS_SNAPSHOT_DIR to keep the picture, drawn offscreen. */
+    @Test fun anAnsweredCardThatWaitsShowsTheChosenOption() = runComposeUiTest {
+        val m = MonitorModel(MemoryPreferences())
+        m.connected = true
+        m.isOwner = true
+        val sent = mutableListOf<Command>()
+        m.sender = { sent += it }
+        val card = DecisionCard(
+            ask = "Hold this task until the other task's fix lands?",
+            why = "The red test belongs to another task, which already has a fix on its way.",
+            options = listOf(
+                CardOption(label = "Hold this task until #4554 lands, then resubmit unchanged, without changing the code here or asking for a waiver", recommended = true),
+                CardOption(label = "Change the code here"),
+            ),
+            hash = "w",
+            waiting = CardWait(option = 1, tasks = listOf(4554L), text = "Option 1 chosen, waits for #4554 to land"),
+        )
+        setContent { CompositionLocalProvider(LocalTheme provides theme) { Box(Modifier.width(420.dp).testTag("shot")) { DecisionCardView(m, 9, card) } } }
+        onNodeWithTag("card:9:waiting").assertIsDisplayed()
+        onNodeWithTag("card:9:option:1").assertIsDisplayed()
+        onNodeWithTag("card:9:option:2").assertIsDisplayed()
+        System.getenv("DIAGNOSIS_SNAPSHOT_DIR")?.let { dir ->
+            val map = onNodeWithTag("shot").captureToImage().toPixelMap()
+            val img = java.awt.image.BufferedImage(map.width, map.height, java.awt.image.BufferedImage.TYPE_INT_ARGB)
+            for (y in 0 until map.height) for (x in 0 until map.width) img.setRGB(x, y, map[x, y].toArgb())
+            java.io.File(dir).mkdirs()
+            javax.imageio.ImageIO.write(img, "png", java.io.File(dir, "waiting-card-compose.png"))
+        }
+        onNodeWithTag("card:9:drop-wait").performClick()
+        kotlin.test.assertTrue(sent.single().answer!!.cancel_wait)
     }
 }

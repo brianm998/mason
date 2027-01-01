@@ -190,7 +190,7 @@ fun DetailScreen(model: MonitorModel, page: Page, onOpen: (Page) -> Unit, settin
         }
         when (page) {
             Page.Home -> HomePage(model, onOpen)
-            is Page.Task -> TaskPage(model, page.id)
+            is Page.Task -> TaskPage(model, page.id, onOpen)
             Page.Landing -> LandingPage(model, onOpen)
             Page.Landed -> Text("The landed page opens on the Mac or desktop monitor.", Modifier.padding(16.dp))
             Page.Releases -> ReleasesPage(model, onOpen)
@@ -471,7 +471,7 @@ private fun UsagePage(model: MonitorModel, open: (Page) -> Unit) {
 
 /** The task: where it is, its decision card (options and Other), the actions the daemon allows, the plan and the log tail. */
 @Composable
-private fun TaskPage(model: MonitorModel, id: Long) {
+private fun TaskPage(model: MonitorModel, id: Long, open: (Page) -> Unit) {
     val d = model.taskDetail?.takeIf { it.row?.id == id }
     if (d == null) { Text("Loading task #$id…", Modifier.padding(16.dp)); return }
     val row = d.row ?: return
@@ -492,7 +492,7 @@ private fun TaskPage(model: MonitorModel, id: Long) {
         Text(mason.monitor.QueueWait.badge(w.cause), Modifier.padding(horizontal = 16.dp), color = MaterialTheme.colorScheme.error, style = MaterialTheme.typography.labelMedium)
         for (line in mason.monitor.QueueWait.chain(w, row.key)) Text(line, Modifier.padding(horizontal = 24.dp, vertical = 1.dp), style = MaterialTheme.typography.bodySmall)
     }
-    d.card?.takeIf { it.ask.isNotEmpty() || it.options.isNotEmpty() }?.let { DecisionCardView(model, id, it) }
+    d.card?.takeIf { it.ask.isNotEmpty() || it.options.isNotEmpty() }?.let { DecisionCardView(model, id, it, open) }
     if (d.failure.isNotEmpty()) Text(d.failure, Modifier.padding(16.dp), color = MaterialTheme.colorScheme.error)
     if (d.closing.isNotEmpty()) Text(d.closing, Modifier.padding(horizontal = 16.dp, vertical = 4.dp))
     val failedPage = if (row.state == "failed") mason.monitor.FailedPage.choose(d.card != null, d.diagnosis_running != null, row.allowed_actions) else null
@@ -596,7 +596,7 @@ internal fun tapWhileOpen(open: Boolean, action: () -> Unit) {
 
 /** A question: each option is a button (several can be checked on a multi-select card), and Other takes free text. */
 @Composable
-private fun DecisionCardView(model: MonitorModel, task: Long, card: DecisionCard) {
+private fun DecisionCardView(model: MonitorModel, task: Long, card: DecisionCard, open: (Page) -> Unit) {
     var selection by remember(card.hash) { mutableStateOf(MultiSelection.starting(card.options.size, card.options.indexOfFirst { it.recommended }.takeIf { it >= 0 })) }
     var other by remember(card.hash) { mutableStateOf("") }
     var context by remember(card.hash) { mutableStateOf("") }
@@ -605,9 +605,20 @@ private fun DecisionCardView(model: MonitorModel, task: Long, card: DecisionCard
             Text(card.ask, style = MaterialTheme.typography.titleMedium)
             if (card.why.isNotEmpty()) Text(card.why, style = MaterialTheme.typography.bodyMedium)
             for (e in card.evidence) Text(e, style = MaterialTheme.typography.bodySmall)
+            card.waiting?.let { w ->
+                // What was picked and what it waits for, each waited task a way to it, and the way out.
+                Text(w.text, Modifier.testTag("card:$task:waiting"), style = MaterialTheme.typography.titleSmall)
+                for (b in w.tasks) TextButton(onClick = { open(Page.Task(b)) }, Modifier.testTag("card:$task:waiting:$b")) { Text("Open #$b") }
+                if (model.canAct) {
+                    Text("To change your mind, pick another option or stop waiting.", style = MaterialTheme.typography.bodySmall)
+                    OutlinedButton(onClick = { model.dropWait(task) }, Modifier.testTag("card:$task:drop-wait"), enabled = !model.isBusy(task)) { Text("Stop waiting") }
+                }
+            }
             card.options.forEachIndexed { i, o ->
                 val label = if (o.recommended) "${o.label} (recommended)" else o.label
-                if (card.multi_select) {
+                if (card.isChosen(i)) {
+                    Button(onClick = {}, Modifier.fillMaxWidth().testTag("card:$task:option:${i + 1}"), enabled = false) { Text("$label: chosen") }
+                } else if (card.multi_select) {
                     Row(Modifier.fillMaxWidth().clickable(enabled = model.canAct) { selection = selection.toggle(i) }, verticalAlignment = androidx.compose.ui.Alignment.CenterVertically) {
                         Checkbox(checked = i in selection.checked, onCheckedChange = { selection = selection.toggle(i) }, enabled = model.canAct)
                         Text(label)

@@ -55,6 +55,13 @@ class PhoneHomeTest {
         assertTrue("model.askLandNow(target)" in button && "model.confirmLandNow()" in button)
     }
 
+    /** Task 4302: the phone's card shows an answered wait, links the waited tasks and drops it. */
+    @Test fun theCardShowsAWaitAndDropsIt() {
+        val card = src.substringAfter("private fun DecisionCardView")
+        assertTrue("card:\$task:waiting" in card && "open(Page.Task(b))" in card)
+        assertTrue("model.dropWait(task)" in card && "card.isChosen(i)" in card)
+    }
+
     @Test fun aHostCardPerTaskAndIdleWithNone() {
         val run = HostRun(kind = "agent", name = "develop", task = TaskRow(id = 7, key = "mason #7", title = "T"))
         val busy = HostView(kind = "node", name = "marmot", runs = listOf(run))

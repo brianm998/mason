@@ -2234,6 +2234,36 @@ pub fn with_changed_execs(changed: &BTreeSet<String>, pkgs: &[Pkg]) -> BTreeSet<
     out
 }
 
+/// Build the test binaries into `target`, which is first prepared as every build directory is
+/// (pruned, or over the limit renamed aside): nothing of an earlier round is run from it before
+/// this build. `size` reads the `deps` size.
+fn build_tests(
+    root: &Path,
+    target: &Path,
+    flags: &str,
+    size: &dyn Fn(&Path) -> Option<u64>,
+    say: &dyn Fn(&str),
+) -> Result<std::process::Output, JobError> {
+    if let Some(crate::taskcache::Prepared::RenamedAside { size, aside }) =
+        crate::taskcache::prepare_own_build_dir(target, size)
+    {
+        say(&format!(
+            "the build directory had a deps listing of {} MB; renamed to {}: this build is cold",
+            size / (1024 * 1024),
+            aside.display()
+        ));
+    }
+    sh(
+        Command::new("cargo")
+            .args(["test", "--workspace", "--no-run"])
+            .arg("--message-format=json")
+            .current_dir(root)
+            .env("CARGO_TARGET_DIR", target)
+            .env("RUSTFLAGS", flags),
+        "cargo build",
+    )
+}
+
 pub fn run_job(j: &Job) -> Result<CoverageMap, JobError> {
     let (profdata, cov) = llvm_tools().ok_or(JobError::NoLlvmTools)?;
     // The profiles carry the paths the compiler saw: use the canonical root throughout.
@@ -2249,14 +2279,12 @@ pub fn run_job(j: &Job) -> Result<CoverageMap, JobError> {
         .map_err(|e| JobError::Failed(format!("cargo metadata: {e}")))?;
     let pkgs: Vec<Pkg> = crate::affected::packages(&meta, &root)
         .ok_or_else(|| JobError::Failed("cargo metadata gave no packages".into()))?;
-    let built = sh(
-        Command::new("cargo")
-            .args(["test", "--workspace", "--no-run"])
-            .arg("--message-format=json")
-            .current_dir(&root)
-            .env("CARGO_TARGET_DIR", j.target_dir)
-            .env("RUSTFLAGS", flags),
-        "cargo build",
+    let built = build_tests(
+        &root,
+        j.target_dir,
+        flags,
+        &crate::taskcache::deps_size,
+        j.say,
     )?;
     if !built.status.success() {
         let why = build_error(&String::from_utf8_lossy(&built.stderr));
@@ -4946,6 +4974,33 @@ mod tests {
         assert_eq!(build_error(text), ": error: could not read `x.rs`");
         assert_eq!(build_error("  Compiling a\nkilled\n"), ": killed");
         assert_eq!(build_error(""), "");
+    }
+
+    #[test]
+    fn the_coverage_build_starts_afresh_over_the_deps_limit_and_keeps_a_directory_in_use() {
+        let t = tempfile::tempdir().unwrap();
+        // Cargo stops at this manifest: only what happens before it is looked at.
+        std::fs::write(t.path().join("Cargo.toml"), "not a manifest").unwrap();
+        let target = t.path().join("target");
+        let kept = target.join("debug").join("deps").join("it-aaaa");
+        std::fs::create_dir_all(kept.parent().unwrap()).unwrap();
+        std::fs::write(&kept, "a test binary").unwrap();
+        let build = |size: &dyn Fn(&Path) -> Option<u64>| {
+            let out = build_tests(t.path(), &target, "", size, &|_| {}).unwrap();
+            assert!(!out.status.success());
+        };
+        build(&crate::taskcache::deps_size);
+        assert!(kept.exists(), "under the limit");
+        let over = |_: &Path| Some(crate::taskcache::DEPS_LIMIT_BYTES + 1);
+        let lock = std::fs::File::create(target.join("debug").join(".cargo-lock")).unwrap();
+        lock.lock().unwrap();
+        build(&over);
+        assert!(kept.exists(), "a build is running in it");
+        lock.unlock().unwrap();
+        // Windows renames no directory that holds an open file.
+        drop(lock);
+        build(&over);
+        assert!(!kept.exists(), "renamed aside before cargo starts");
     }
 
     /// A broker whose `gha` pool (`n` units) is all held.

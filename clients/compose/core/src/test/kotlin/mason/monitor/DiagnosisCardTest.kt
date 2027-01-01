@@ -70,4 +70,31 @@ class DiagnosisCardTest {
         assertTrue(OwnerStepsRules.opensDialog(card.options[0]))
         assertFalse(OwnerStepsRules.opensDialog(card.options[1]))
     }
+
+    /** Task 4302: an answered card that waits says what was picked and offers only a change of mind. */
+    @Test
+    fun aCardThatWaitsOffersTheOtherOptionsAndStoppingTheWait() {
+        val card = mason.v1.DecisionCard(
+            ask = "Hold?",
+            options = listOf(mason.v1.CardOption(label = "Hold"), mason.v1.CardOption(label = "Change")),
+            waiting = mason.v1.CardWait(option = 1, tasks = listOf(9L), text = "Option 1 chosen, waits for #9 to land"),
+        )
+        val item = card.item(task = 3)
+        kotlin.test.assertTrue("Option 1 chosen, waits for #9 to land" in item.texts)
+        kotlin.test.assertEquals(setOf("option:2", "other", "drop_wait"), item.actions.toSet())
+        kotlin.test.assertTrue(card.isChosen(0))
+        kotlin.test.assertFalse(card.isChosen(1))
+        kotlin.test.assertFalse(card.copy(waiting = null).isChosen(0))
+        kotlin.test.assertTrue(card.item(task = 3, owner = false).actions.isEmpty())
+        val m = MonitorModel(MemoryPreferences())
+        m.connected = true
+        val sent = mutableListOf<mason.v1.Command>()
+        m.sender = { sent += it }
+        m.dropWait(3)
+        val a = kotlin.test.assertNotNull(sent.single().answer)
+        kotlin.test.assertTrue(a.cancel_wait)
+        kotlin.test.assertEquals(3L, a.task)
+        kotlin.test.assertEquals("", a.answer)
+        kotlin.test.assertEquals("Dropping the wait…", m.pendingLabel(3L, "answer"))
+    }
 }

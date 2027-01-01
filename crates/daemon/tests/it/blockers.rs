@@ -98,7 +98,7 @@ fn a_task_held_by_a_canceled_blocker_is_shown_as_held_and_the_alert_clears_on_re
     let y = file_after(&d, "y", vec![x]);
     cancel(&d, x, false);
     let w = d.world().unwrap();
-    let line = blockers::held_line(&w, &w.tasks[&y]).unwrap();
+    let line = blockers::held_line(&w, &w.tasks[&y], &Default::default()).unwrap();
     assert!(
         line.contains("held: blocked by #") && line.contains("(cancelled)"),
         "{line}"
@@ -152,7 +152,7 @@ fn a_failed_blocker_is_retried_not_revived() {
     })
     .unwrap();
     let w = d.world().unwrap();
-    let line = blockers::held_line(&w, &w.tasks[&y]).unwrap();
+    let line = blockers::held_line(&w, &w.tasks[&y], &Default::default()).unwrap();
     assert!(
         line.contains("(failed)") && line.contains("mason task retry"),
         "{line}"
