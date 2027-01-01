@@ -145,12 +145,13 @@ pub(crate) fn rig_with(
         judge: judge.clone(),
         poll: Duration::from_millis(5),
     }));
-    // The next UTC midnight: after every record the real clock stamps, so gaps are positive.
+    // A UTC midnight at least two hours ahead: the night window opens an hour before `t0`, and it
+    // must open after every record the real clock stamps, at any time of day.
     let real = std::time::SystemTime::now()
         .duration_since(std::time::UNIX_EPOCH)
         .unwrap()
         .as_millis() as u64;
-    let t0 = (real / DAY + 1) * DAY;
+    let t0 = ((real + 2 * HOUR) / DAY + 1) * DAY;
     // The rows the tick would have made when the schedules were first seen.
     for name in names {
         w.d.store
