@@ -118,7 +118,13 @@ pub fn activity_text(a: &Activity) -> String {
     }
 }
 
-fn task_json(d: &Daemon, w: &World, t: &Task, detail: bool) -> Value {
+fn task_json(
+    d: &Daemon,
+    w: &World,
+    t: &Task,
+    detail: bool,
+    answered: &crate::deferred::Waits,
+) -> Value {
     let project = d.project(t.project);
     let mut v = json!({
         "id": t.id.0,
@@ -128,7 +134,11 @@ fn task_json(d: &Daemon, w: &World, t: &Task, detail: bool) -> Value {
         ),
         "title": t.title,
         "state": state_name(t.state),
-        "activity": d.queued_wait_text(w, t).unwrap_or_else(|| activity_text(&t.activity)),
+        "activity": answered
+            .get(&t.id.0)
+            .map(crate::deferred::Wait::text)
+            .or_else(|| d.queued_wait_text(w, t))
+            .unwrap_or_else(|| activity_text(&t.activity)),
         "landed": t.landed.map(|l| match l { LandedOutcome::Merged => "merged", LandedOutcome::ClosedNoChange => "closed with no change" }),
         "enqueued_at": t.enqueued_at.0,
         "failures": t.failures,
@@ -294,7 +304,8 @@ fn task_json(d: &Daemon, w: &World, t: &Task, detail: bool) -> Value {
         v["unblock_credit"] = d
             .unblock_credit_line(t.id)
             .map_or(Value::Null, |s| json!(s));
-        v["held_line"] = crate::blockers::held_line(w, t).map_or(Value::Null, |s| json!(s));
+        v["held_line"] =
+            crate::blockers::held_line(w, t, answered).map_or(Value::Null, |s| json!(s));
         // An open diagnosis wait: the task is held until another lands, then retried (#2744).
         if let Some((_, blocker, then)) = d
             .store
@@ -316,8 +327,8 @@ fn task_json(d: &Daemon, w: &World, t: &Task, detail: bool) -> Value {
             });
         }
         // An answered question that waits for other tasks (task 4302).
-        if let Some((open, text)) = crate::deferred::card_wait(d, t) {
-            v["waits_for"] = json!({"task": open[0], "tasks": open, "text": text});
+        if let Some(a) = answered.get(&t.id.0) {
+            v["waits_for"] = json!({"task": a.tasks[0], "tasks": a.tasks, "text": a.text()});
         }
         v["places"] = json!(crate::place::seen(Some(t.id.0)));
         if let Some(p) = d.project(t.project) {
@@ -486,7 +497,8 @@ async fn list_tasks(
             }
             let mut tasks: Vec<&Task> = w.tasks.values().filter(|t| want.is_none_or(|s| t.state == s)).collect();
             tasks.sort_by_key(|t| t.id);
-            Ok(json!({"tasks": tasks.iter().map(|t| task_json(&d2, &w, t, false)).collect::<Vec<_>>()}))
+            let answered = crate::deferred::waits(&d2, &w);
+            Ok(json!({"tasks": tasks.iter().map(|t| task_json(&d2, &w, t, false, &answered)).collect::<Vec<_>>()}))
         })
         .await
         .map_err(pool_err)??;
@@ -970,7 +982,13 @@ async fn task_detail(Shared(d): Shared<Arc<Daemon>>, Path(id): Path<u64>) -> Res
         .run(move || {
             let w = d2.world().map_err(store_err)?;
             match w.tasks.get(&TaskId(id)) {
-                Some(t) => Ok(task_json(&d2, &w, t, true)),
+                Some(t) => Ok(task_json(
+                    &d2,
+                    &w,
+                    t,
+                    true,
+                    &crate::deferred::waits(&d2, &w),
+                )),
                 None => Err(fail(StatusCode::NOT_FOUND, format!("no task #{id}"))),
             }
         })

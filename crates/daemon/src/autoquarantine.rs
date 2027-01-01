@@ -13,6 +13,10 @@
 //! fixes and says they did not hold. A quarantine expires by itself otherwise. A quarantined test
 //! still runs and is reported; it only stops deciding the step (`RedClass::Quarantined`).
 //!
+//! A landing batch counts as one sighting: a flake seen in its runs, its post-land run included,
+//! is recorded under one of its tasks ([`batch_flake_task`]). Runs of no task and no batch
+//! (scheduled full runs, base checks, debt repayment) record task 0, one sighting between them.
+//!
 //! A test on probation that fails again on a rerun and on a base that holds the fix's merge is
 //! not flaky: the fix broke it (s3748, decision 3501). It is entered in the ledger as red at the
 //! base, under `<suite>~ledger` beside the quarantine, and one urgent task names the fix.
@@ -737,6 +741,28 @@ pub fn task_in(reason: &str) -> Option<u64> {
         .ok()
 }
 
+/// The task a flake seen in a run for landing batch `batch` is recorded under, so that the batch
+/// is one sighting however many rounds, reruns or post-land runs it takes, and three batches are
+/// three. The first caller settles it: `first` (the batch's first active member as it first
+/// verifies), else the first task the batch was formed with. Kept in the store, so a restart
+/// and the batch's post-land run give the same answer. `None`: the batch has no task (a revert's
+/// row, or an unknown batch).
+pub fn batch_flake_task(store: &Store, batch: u64, first: Option<TaskId>) -> Option<TaskId> {
+    let key = format!("batch_flake_task:{batch}");
+    let kept = || store.meta(&key).ok().flatten()?.parse().ok().map(TaskId);
+    if let Some(t) = kept() {
+        return Some(t);
+    }
+    let formed = || {
+        let row = store.batch(batch).ok().flatten()?;
+        let id = row.tasks.split(',').next()?.trim().trim_start_matches('#');
+        id.parse().ok().map(TaskId)
+    };
+    let pick = first.or_else(formed)?;
+    let _ = store.edit_meta(&key, move |old| old.is_none().then(|| pick.0.to_string()));
+    kept().or(Some(pick))
+}
+
 /// Called after flakes were recorded for `tests` of `scope` (a suite, or a test step's name):
 /// quarantines each one that has reached the threshold.
 pub fn consider(d: &Arc<Daemon>, project: ProjectId, scope: &str, tests: &[String]) {
@@ -978,7 +1004,8 @@ fn file_once(
     }
     let body = if prior.is_empty() {
         format!(
-            "`{test}` of suite `{suite}` flaked in tasks that did not touch it ({why}). It is \
+            "`{test}` of suite `{suite}` flaked in tasks that did not touch it ({why}; a flake seen \
+             while landing is listed under one task of its batch). It is \
              quarantined for {QUARANTINE_DAYS} days: it still runs and is reported, but it no longer \
              decides a test step. Find why it flakes and fix it; once this task has landed the \
              quarantine stays on probation until the test has passed in {PROBATION_PASSES} later \
@@ -998,7 +1025,7 @@ fn file_once(
         format!(
             "`{test}` of suite `{suite}` flaked again after an earlier fix landed ({why}). The \
              earlier fix did not hold. Earlier fix tasks: {fixes}. Flakes since the last one, in \
-             tasks: {flakes}. Read what those tasks changed (`git log --merges --grep` for their \
+             tasks: {flakes} (a landing batch's flake is listed under one of its tasks). Read what those tasks changed (`git log --merges --grep` for their \
              branch names `mason/mason/t<N>`) and find what they missed, rather than starting \
              again. The test stays quarantined (it still runs and is reported, but does not \
              decide a test step) and goes on probation again when this task lands.\n\nFiled by \

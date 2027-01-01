@@ -277,14 +277,21 @@ fn card_item(task: u64, c: &DecisionCard, owner: bool) -> Item {
         ));
     }
     texts.extend(c.evidence.iter().cloned());
+    // An answered card that waits says so, and its chosen option is not a button.
+    let chosen = c.waiting.as_ref().map(|x| x.option as usize);
+    texts.extend(c.waiting.iter().map(|x| x.text.clone()));
     // Pick an option, or type an answer: what the card offers the owner. Anyone
     // else sees the card and no buttons.
     let mut actions: Vec<String> = vec![];
     if owner {
         actions = (1..=c.options.len())
+            .filter(|i| Some(*i) != chosen)
             .map(|i| format!("option:{i}"))
             .collect();
         actions.push("other".into());
+        if chosen.is_some() {
+            actions.push("drop_wait".into());
+        }
         if c.multi_select {
             actions.push("send".into());
         }
@@ -883,6 +890,7 @@ mod tests {
             origin: "agent".into(),
             multi_select: false,
             last_refusal: String::new(),
+            waiting: None,
         };
         let owner = card_item(7, &card, true);
         assert_eq!(owner.actions, vec!["option:1", "option:2", "other"]);
@@ -895,6 +903,19 @@ mod tests {
             vec!["option:1", "option:2", "other", "send"]
         );
         assert!(owner.texts.contains(&"1. A (recommended)".to_string()));
+        let waiting = DecisionCard {
+            waiting: Some(mason_protocol::CardWait {
+                option: 1,
+                tasks: vec![9],
+                text: "Option 1 chosen, waits for #9 to land".into(),
+            }),
+            ..card.clone()
+        };
+        let held = card_item(7, &waiting, true);
+        assert_eq!(held.actions, vec!["drop_wait", "option:2", "other"]);
+        assert!(held
+            .texts
+            .contains(&"Option 1 chosen, waits for #9 to land".to_string()));
         let other = card_item(7, &card, false);
         assert!(other.actions.is_empty(), "a non-owner sees the card only");
         assert_eq!(other.texts, owner.texts);

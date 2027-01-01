@@ -117,6 +117,7 @@ fn batch_who(
         cut: Default::default(),
         cover: Cover::default(),
         local_passes: false,
+        flake_task: None,
     }
 }
 
@@ -184,6 +185,9 @@ struct Who {
     /// A task's testing step: the passes of its runs on this Mac are kept for its landing
     /// ([`record_local_passes`]).
     local_passes: bool,
+    /// For a landing batch's run (`task` is `None`): the task its flakes are recorded under
+    /// ([`BatchCover::flake_task`]). Nothing else reads it.
+    flake_task: Option<TaskId>,
 }
 
 /// A run stopped at its time limit, as the test step's rerun of what is left reads it.
@@ -332,6 +336,10 @@ pub struct BatchCover {
     pub builds: Prebuilt,
     /// The runs are the batch's before the landing: its tests are told so (#4337).
     pub landing: bool,
+    /// The task a flake seen in these runs is recorded under, so that each batch counts once
+    /// toward the automatic quarantine (see [`crate::autoquarantine::batch_flake_task`]).
+    /// Only that: the runs still belong to no task.
+    pub flake_task: Option<TaskId>,
 }
 
 impl BatchCover {
@@ -648,6 +656,15 @@ pub(crate) fn test_step_name(def: &Definition) -> Option<String> {
 }
 
 impl Who {
+    /// The task id a flake of this run is recorded under: the run's own task, else its batch's
+    /// ([`BatchCover::flake_task`]), else 0, one sighting shared by every run of no batch.
+    fn flaky_row_task(&self) -> u64 {
+        self.task
+            .map(|(t, _)| t)
+            .or(self.flake_task)
+            .map_or(0, |t| t.0)
+    }
+
     /// What the executor needs to decide where a run goes: a task's own suite names its task, a
     /// run no task owns (a landing tier, a bisect half) follows the global switch (#702).
     fn place<'a>(&self, suite: &'a Suite) -> Option<(Option<TaskId>, &'a Suite)> {
@@ -2715,7 +2732,7 @@ fn run_suite_credited(
                             let _ = d.store.record_flaky_in(
                                 &suite.name,
                                 t,
-                                who.task.map_or(0, |t| t.0 .0),
+                                who.flaky_row_task(),
                                 Some(&who.project),
                                 now_ms(),
                                 own_failing.contains(t),
@@ -2807,7 +2824,7 @@ fn run_suite_credited(
                             let _ = d.store.record_flaky_in(
                                 &suite.name,
                                 t,
-                                who.task.map_or(0, |t| t.0 .0),
+                                who.flaky_row_task(),
                                 Some(&who.project),
                                 now_ms(),
                                 own_failing.contains(t),

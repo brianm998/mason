@@ -43,9 +43,7 @@ fn fix_tasks(w: &W) -> Vec<(String, Priority)> {
 }
 
 fn run_over(w: &W) {
-    wait_for("the post-land run to be over", 300, || {
-        w.d.store.postland_pending().unwrap().is_empty()
-    });
+    wait_for("the post-land run to be over", 300, || w.post_land_over());
 }
 
 #[test]

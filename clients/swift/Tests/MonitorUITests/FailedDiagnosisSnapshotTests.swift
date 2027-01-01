@@ -53,6 +53,46 @@ final class FailedDiagnosisSnapshotTests: XCTestCase {
         }
     }
 
+    /// Task 4302: the card of an answered question that waits, on the task page and as the
+    /// phone's entry. Set `DIAGNOSIS_SNAPSHOT_DIR` to keep the pictures.
+    func testACardThatWaitsRendersOffscreen() {
+        let m = MonitorModel()
+        m.connected = true
+        m.isOwner = true
+        let c = Mason_V1_DecisionCard.with {
+            $0.ask = "Hold this task until the other task's fix lands?"
+            $0.why = "The red test belongs to another task, which already has a fix on its way."
+            $0.hash = "w"; $0.origin = "agent"
+            $0.options = [
+                .with { $0.label = "Hold this task until #4554 lands, then resubmit unchanged, without changing the code here or asking for a waiver"; $0.recommended = true },
+                .with { $0.label = "Change the code here" },
+            ]
+            $0.waiting = .with { $0.option = 1; $0.tasks = [4554, 4560]; $0.text = "Option 1 chosen, waits for #4554, #4560 to land" }
+        }
+        var other = c
+        other.waiting.option = 2
+        let views: [(String, AnyView, CGFloat)] = [
+            ("waiting-card-wide", AnyView(DecisionCardView(model: m, task: 9, card: c)), 700),
+            ("waiting-card-narrow", AnyView(DecisionCardView(model: m, task: 9, card: c)), 360),
+            ("waiting-card-second", AnyView(DecisionCardView(model: m, task: 9, card: other)), 700),
+            ("waiting-phone-entry", AnyView(PhoneDecisionEntry(model: m, task: 9, card: c)), 360),
+        ]
+        for dark in [false, true] {
+            for (name, v, width) in views {
+                let view = v.padding(12).environment(\.theme, Theme(dark: dark, scale: 1))
+                    .frame(width: width).background(dark ? Color.black : Color.white)
+                let r = ImageRenderer(content: view)
+                r.scale = 2
+                guard let cg = r.cgImage else { return XCTFail("no picture for \(name)") }
+                if let dir = ProcessInfo.processInfo.environment["DIAGNOSIS_SNAPSHOT_DIR"],
+                   let png = NSBitmapImageRep(cgImage: cg).representation(using: .png, properties: [:]) {
+                    try? FileManager.default.createDirectory(atPath: dir, withIntermediateDirectories: true)
+                    try? png.write(to: URL(fileURLWithPath: dir).appendingPathComponent("\(name)\(dark ? "-dark" : "").png"))
+                }
+            }
+        }
+    }
+
     func testAFailedPageWithARefusalAndAPendingAnswerRendersOffscreen() {
         let m = MonitorModel()
         m.connected = true

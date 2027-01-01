@@ -458,6 +458,7 @@ fn run_each(
         cut: Default::default(),
         cover: Cover::default(),
         local_passes: false,
+        flake_task: None,
     };
     let answers = tests
         .iter()

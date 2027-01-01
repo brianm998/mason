@@ -154,6 +154,29 @@ fn a_deferred_answer_keeps_the_card_pending_and_holds_the_retry() {
     diagcause::pass_waits(&d);
     assert_eq!(statuses(&d, t), ["pending"]);
     assert!(alert_of(&d, t).is_none());
+    // The owner has answered: not counted or alerted, still listed as failed, and the card
+    // says what was picked.
+    let failed = |d: &Arc<Daemon>| {
+        let w = d.world().unwrap();
+        let ctx = mason_daemon::views::Ctx::new(d, &w);
+        let listed = ctx
+            .home("")
+            .failed
+            .iter()
+            .any(|a| a.task.as_ref().is_some_and(|r| r.id == t.0));
+        (ctx.header("").attention, listed)
+    };
+    let alerted = |d: &Arc<Daemon>| {
+        let key = format!("failed:{}", t.0);
+        attention::alerts_now(d).iter().any(|a| a.0 == key)
+    };
+    assert_eq!(failed(&d), (0, true));
+    assert!(!alerted(&d));
+    assert_eq!(wait_on_page(&d, t).expect("a wait").tasks, vec![b.0]);
+    let who = d.cfg.owner_names[0].clone();
+    assert_eq!(call(&d, t, json!({"cancel_wait": true, "as": who})).0, 200);
+    assert_eq!(failed(&d), (1, true));
+    assert!(alerted(&d));
 }
 
 #[test]
@@ -338,6 +361,102 @@ fn question_alert(d: &Arc<Daemon>, t: TaskId) -> bool {
     attention::alerts_now(d).iter().any(|a| a.0 == key)
 }
 
+/// Every place that lists or counts what needs the owner, for one asking task.
+struct Owner {
+    section: bool,
+    queued: bool,
+    home: bool,
+    count: u32,
+    tile: u32,
+    project: u32,
+    graph: bool,
+    badge: String,
+}
+
+fn owner_view(d: &Arc<Daemon>, t: TaskId) -> Owner {
+    let w = d.world().unwrap();
+    let ctx = mason_daemon::views::Ctx::new(d, &w);
+    let sidebar = ctx.sidebar("");
+    let listed = |state: &str| {
+        sidebar
+            .sections
+            .iter()
+            .filter(|s| s.state == state)
+            .any(|s| s.rows.iter().any(|r| r.id == t.0))
+    };
+    let header = ctx.header("");
+    Owner {
+        section: listed("needs_attention"),
+        queued: listed("queued"),
+        home: ctx
+            .home("")
+            .attention
+            .iter()
+            .any(|a| a.task.as_ref().is_some_and(|r| r.id == t.0)),
+        count: header.attention,
+        tile: header
+            .counts
+            .iter()
+            .find(|c| c.state == "needs_attention")
+            .map_or(0, |c| c.count),
+        project: mason_daemon::projects_view::projects(&ctx)
+            .cards
+            .iter()
+            .flat_map(|p| p.counts.iter())
+            .filter(|c| c.state == "needs_attention")
+            .map(|c| c.count)
+            .sum(),
+        graph: mason_daemon::task_graph_view::task_graph(&ctx, "")
+            .zones
+            .iter()
+            .any(|z| z.state == "needs_attention" && z.count > 0),
+        badge: ctx
+            .row(&w.tasks[&t])
+            .badge
+            .map_or_else(String::new, |b| b.kind),
+    }
+}
+
+#[track_caller]
+fn needs_the_owner(d: &Arc<Daemon>, t: TaskId) {
+    let o = owner_view(d, t);
+    assert!(
+        o.section && o.home && o.graph,
+        "listed as needing the owner"
+    );
+    assert!(!o.queued);
+    assert_eq!((o.count, o.tile, o.project), (1, 1, 1));
+    assert_eq!(o.badge, "needs_you");
+    assert!(question_alert(d, t));
+    assert_eq!(wait_on_page(d, t), None);
+}
+
+#[track_caller]
+fn held_not_asking(d: &Arc<Daemon>, t: TaskId, blocker: TaskId) {
+    let o = owner_view(d, t);
+    assert!(!o.section && !o.home && !o.graph, "nothing for the owner");
+    assert!(o.queued, "still listed, with the tasks that wait");
+    assert_eq!((o.count, o.tile, o.project), (0, 0, 0));
+    assert_eq!(o.badge, "held");
+    assert!(!question_alert(d, t));
+    let wait = wait_on_page(d, t).expect("the card carries the wait");
+    assert_eq!((wait.option, wait.tasks), (1, vec![blocker.0]));
+    assert_eq!(
+        wait.text,
+        format!("Option 1 chosen, waits for #{} to land", blocker.0)
+    );
+}
+
+/// The wait on the card of the task's page.
+fn wait_on_page(d: &Arc<Daemon>, t: TaskId) -> Option<mason_protocol::CardWait> {
+    let w = d.world().unwrap();
+    let ctx = mason_daemon::views::Ctx::new(d, &w);
+    ctx.task_detail(t.0)
+        .and_then(|v| v.card)
+        .expect("a card on the page")
+        .waiting
+}
+
 fn land(d: &Arc<Daemon>, t: TaskId) {
     d.emit(EventKind::ClosedNoChange {
         task: t,
@@ -354,7 +473,7 @@ fn decisions(d: &Arc<Daemon>, t: TaskId) -> String {
 fn an_agents_card_with_wait_for_holds_the_task_until_the_blocker_lands() {
     let (_s, d) = world();
     let (t, b, hash) = asked(&d);
-    assert!(question_alert(&d, t));
+    needs_the_owner(&d, t);
     // Only the owner starts the wait.
     assert_eq!(
         attention::answer_as_triage(&d, t, "1", &hash)
@@ -372,12 +491,15 @@ fn an_agents_card_with_wait_for_holds_the_task_until_the_blocker_lands() {
     assert_eq!(code, 200, "{body}");
     diagcause::pass_waits(&d);
     assert_eq!(state_of(&d, t), State::NeedsAttention);
-    assert!(!question_alert(&d, t));
+    held_not_asking(&d, t, b);
     let wait = mason_daemon::deferred::card_wait(&d, &task_of(&d, t)).expect("a wait");
-    assert_eq!(wait.1, format!("waits for #{} to land", b.0));
+    assert_eq!(
+        wait.text(),
+        format!("answered: option 1, waits for #{} to land", b.0)
+    );
     let w = d.world().unwrap();
     let row = mason_daemon::views::Ctx::new(&d, &w).row(&w.tasks[&t]);
-    assert_eq!(row.why_waiting, wait.1);
+    assert_eq!(row.why_waiting, wait.text());
     assert_eq!(waiting_json(&d, t)["waiting"]["tasks"], json!([b.0]));
     assert!(decisions(&d, t).is_empty(), "not delivered yet");
     land(&d, b);
@@ -417,7 +539,7 @@ fn a_canceled_blocker_gives_an_agents_card_back_to_the_owner() {
     let text = alert_of(&d, t).expect("an alert");
     assert!(text.contains(&format!("#{}", b.0)), "{text}");
     assert_eq!(state_of(&d, t), State::NeedsAttention);
-    assert!(question_alert(&d, t));
+    needs_the_owner(&d, t);
     assert_eq!(waiting_json(&d, t).get("waiting"), None);
     // Picking the wait again is refused; a new answer replaces the ended wait.
     assert_eq!(answer(&d, t, "1", &hash).0, 409);
@@ -426,4 +548,16 @@ fn a_canceled_blocker_gives_an_agents_card_back_to_the_owner() {
     assert_ne!(state_of(&d, t), State::NeedsAttention);
     assert!(d.store.deferred_answers().unwrap().is_empty());
     assert!(alert_of(&d, t).is_none());
+}
+
+#[test]
+fn dropping_the_wait_gives_an_agents_card_back_to_the_owner() {
+    let (_s, d) = world();
+    let (t, b, hash) = asked(&d);
+    assert_eq!(answer(&d, t, "1", &hash).0, 200);
+    held_not_asking(&d, t, b);
+    let who = d.cfg.owner_names[0].clone();
+    let (code, body) = call(&d, t, json!({"cancel_wait": true, "as": who}));
+    assert_eq!(code, 200, "{body}");
+    needs_the_owner(&d, t);
 }

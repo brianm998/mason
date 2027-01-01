@@ -24,15 +24,21 @@ struct PhoneDecisionEntry: View {
     var body: some View {
         VStack(alignment: .leading, spacing: theme.spacing) {
             HStack(alignment: .firstTextBaseline, spacing: theme.spacingSmall) {
-                StateIcon(state: "needs_attention")
+                StateIcon(state: card.hasWaiting ? "queued" : "needs_attention")
                 LinkedText(model: model, text: card.ask, font: theme.title()).fixedSize(horizontal: false, vertical: true)
             }
             if !card.why.isEmpty {
                 LinkedText(model: model, text: card.why, color: theme.muted)
                     .lineLimit(3).fixedSize(horizontal: false, vertical: true)
             }
+            if card.hasWaiting {
+                LinkedText(model: model, text: card.waiting.text, font: theme.body(.semibold))
+                    .fixedSize(horizontal: false, vertical: true)
+                    .accessibilityIdentifier("phone-decision:\(task):waiting")
+            }
             Button { open = true } label: {
-                Text(model.canAct ? "Decide" : "View decision").pill(prominent: true).frame(maxWidth: .infinity)
+                Text(!model.canAct ? "View decision" : card.hasWaiting ? "Change answer" : "Decide")
+                    .pill(prominent: !card.hasWaiting).frame(maxWidth: .infinity)
             }
             .buttonStyle(.plain).touchTarget()
             .accessibilityIdentifier("phone-decision:\(task)")
