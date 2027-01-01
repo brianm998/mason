@@ -493,6 +493,13 @@ fn window(
     }
 }
 
+/// When the demo's runs happened: 25 minutes ago, but never before this month
+/// began, so their spend counts as this month's just after a month turns.
+fn seeded_at(now: u64) -> u64 {
+    now.saturating_sub(25 * 60)
+        .max(crate::usage::month_start(now))
+}
+
 /// Put the demo's usage into the store.
 pub fn seed_usage(d: &Daemon) {
     use mason_adapter_api::usage::{
@@ -602,6 +609,7 @@ pub fn seed_usage(d: &Daemon) {
             });
         }
     }
+    let at = seeded_at(now);
     let run = |attempt: &str,
                task,
                project: &str,
@@ -623,7 +631,7 @@ pub fn seed_usage(d: &Daemon) {
             cache_read: Some(inp * 4),
             cache_create: None,
             cost_usd: cost,
-            at: now - 25 * 60,
+            at,
             ..Default::default()
         });
     };
@@ -653,4 +661,24 @@ pub fn seed_usage(d: &Daemon) {
         5_000,
         Some(0.2),
     );
+}
+
+#[cfg(test)]
+mod tests {
+    use super::seeded_at;
+    use crate::usage::month_start;
+
+    #[test]
+    fn seeded_runs_stay_in_the_current_month() {
+        // The start of a fixed month (January 2026).
+        let first = month_start(1_767_484_800);
+        // Within the first 25 minutes, and exactly at their end.
+        for now in [first, first + 5 * 60, first + 25 * 60] {
+            assert_eq!(month_start(now), first);
+            assert_eq!(seeded_at(now), first);
+        }
+        // Later in the month: 25 minutes ago.
+        let now = first + 2 * 86_400;
+        assert_eq!(seeded_at(now), now - 25 * 60);
+    }
 }
