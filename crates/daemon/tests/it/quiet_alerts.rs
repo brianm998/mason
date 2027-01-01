@@ -28,6 +28,13 @@ fn failed_task(title: &str) -> (Scratch, D, TaskId) {
     let d = s.start();
     let t = file_task(&d, title);
     wait_state(&d, t, State::Failed, 300);
+    // The state shows before the daemon writes its own recovery row for the failure; a test's
+    // rows must come after it, or it is the last word and the alert is not held.
+    let failed_at = task_of(&d, t).state_entered_at.0;
+    wait_for("the daemon's own look at the failure", 60, || {
+        let rows = d.store.recoveries(Some(t.0)).unwrap();
+        rows.iter().any(|r| r.failed_at == failed_at)
+    });
     (s, d, t)
 }
 
