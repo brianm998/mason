@@ -408,14 +408,10 @@ impl Live {
     }
 }
 
-fn is_local(a: &Account) -> bool {
-    a.local_model().is_some() || a.is_node_model()
-}
-
 /// Start the sampler's thread, once, when there is a local model account.
 pub fn ensure(d: &Arc<Daemon>) {
     if d.demo
-        || !d.accounts.iter().any(is_local)
+        || !d.accounts.iter().any(Account::is_local_model)
         || d.local_live.started.swap(true, Ordering::SeqCst)
     {
         return;
@@ -435,7 +431,7 @@ pub fn ensure(d: &Arc<Daemon>) {
 }
 
 fn due(d: &Daemon) -> bool {
-    let local: Vec<&Account> = d.accounts.iter().filter(|a| is_local(a)).collect();
+    let local: Vec<&Account> = d.accounts.iter().filter(|a| a.is_local_model()).collect();
     if local.is_empty() {
         return false;
     }
@@ -515,7 +511,7 @@ fn listener(d: &Daemon, endpoint: &str) -> Option<u32> {
 pub fn sample(d: &Daemon) {
     let asked_ms = now_ms();
     let mut reads = vec![];
-    for a in d.accounts.iter().filter(|a| is_local(a)) {
+    for a in d.accounts.iter().filter(|a| a.is_local_model()) {
         let place = localmodel::place(d, a);
         let mut r = Read {
             name: a.name.clone(),
@@ -694,7 +690,7 @@ pub fn view(d: &Daemon, now: u64) -> ProviderLiveView {
     let mut providers: Vec<ProviderLive> = d
         .accounts
         .iter()
-        .filter(|a| is_local(a))
+        .filter(|a| a.is_local_model())
         .filter_map(|a| {
             let kept = s.accounts.get(&a.name)?;
             // The session that started last, of those that have said.
