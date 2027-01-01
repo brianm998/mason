@@ -457,10 +457,10 @@ android = "done"
 [feature.task-attachments]
 description = "Attach files to a task: an \"Attach file…\" button, paste and drop on the question card and Add task, and an Attachments section (size, image thumbnail, open, remove) on the task page; a file on a card is sent when chosen and the answer waits for it; a paste with text stays a text paste; Add task files the task held until its files are stored"
 swift = "done"
-compose = "todo"
+compose = "done"
 ios = "todo"
 android = "todo"
-platform_reason = "The Compose desktop monitor follows in part 3 of 3; iPhone and iPad are not part of this change"
+platform_reason = "iPhone and iPad are not part of this change: files go over the daemon's loopback listener, so only a monitor on its machine sends them"
 android_reason = "Android is not part of this change"
 
 [feature.failed-task-diagnosis]

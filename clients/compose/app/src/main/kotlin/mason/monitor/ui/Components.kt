@@ -42,6 +42,7 @@ import androidx.compose.ui.semantics.semantics
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.unit.dp
 import mason.monitor.AnswerRequest
+import mason.monitor.AttachmentSource
 import mason.monitor.isChosen
 import mason.monitor.askLandNowFromTask
 import mason.monitor.CellFill
@@ -461,10 +462,23 @@ fun DecisionCardView(model: MonitorModel, task: Long, card: DecisionCard) {
     val shape = RoundedCornerShape(theme.radius)
     val focus = remember { FocusRequester() }
     fun sent() { context = TextFieldValue("") }
+    /**
+     * Send the answer, after any upload still running; [clear] empties what was sent. A refused answer,
+     * or a failed upload, keeps the owner's words.
+     */
+    fun send(r: AnswerRequest, clear: () -> Unit = ::sent) {
+        val hash = card.hash
+        model.attachments.whenIdle(task) {
+            if (model.answer(task, r, hash)) {
+                model.attachments.cardAnswered(task)
+                clear()
+            }
+        }
+    }
+    fun attach(sources: List<AttachmentSource>) = model.attachments.attach(task, sources, fromCard = true)
     fun sendOther() {
         val r = AnswerRequest.other(other.text, context.text) ?: return
-        // A refused answer keeps the owner's words; they are cleared only once it was sent.
-        if (model.answer(task, r, card.hash)) {
+        send(r) {
             other = TextFieldValue("")
             sent()
         }
@@ -478,7 +492,7 @@ fun DecisionCardView(model: MonitorModel, task: Long, card: DecisionCard) {
             if (i != null && card.isChosen(i)) return false
             if (i != null && model.openInstructions(task, card, i)) return true
         }
-        if (model.answer(task, AnswerRequest.multi(a, context.text), card.hash)) sent()
+        send(AnswerRequest.multi(a, context.text))
         return true
     }
     Column(
@@ -487,6 +501,7 @@ fun DecisionCardView(model: MonitorModel, task: Long, card: DecisionCard) {
             .background(if (card.waiting != null) theme.surface else theme.attentionTint, shape)
             .border(BorderStroke(1.dp, if (card.waiting != null) theme.border else theme.attention), shape)
             .padding(theme.spacingLarge)
+            .attachmentInput(model.canAttach) { attach(it) }
             // Arrow keys move the selection and Return answers with it, as in Claude Code's prompts.
             .focusRequester(focus)
             .focusable()
@@ -570,7 +585,7 @@ fun DecisionCardView(model: MonitorModel, task: Long, card: DecisionCard) {
                             .testTag("card:$task:option:${i + 1}"),
                     ) {
                         // An option with owner steps opens the Instructions dialog; the answer is sent from there.
-                        if (!model.openInstructions(task, card, i)) { if (model.answer(task, AnswerRequest.option(i, context.text), card.hash)) sent() }
+                        if (!model.openInstructions(task, card, i)) send(AnswerRequest.option(i, context.text))
                     }
                 } else {
                     Text(label, style = theme.body())
@@ -585,36 +600,40 @@ fun DecisionCardView(model: MonitorModel, task: Long, card: DecisionCard) {
             if (model.canAct) {
                 // Optional words that go with whichever answer is sent. Tab reaches it from the options;
                 // Enter sends the selected option (the card's key handler), Shift-Enter starts a new line.
-                androidx.compose.foundation.text.BasicTextField(
-                    value = context,
-                    onValueChange = { context = it },
-                    textStyle = theme.body(),
-                    singleLine = false,
-                    decorationBox = { inner ->
-                        Box(
-                            Modifier.fillMaxWidth().background(theme.background, RoundedCornerShape(theme.radius))
-                                .border(1.dp, theme.border, RoundedCornerShape(theme.radius)).padding(theme.spacing),
-                        ) {
-                            if (context.text.isEmpty()) Text("Add context (optional)", style = theme.body(color = theme.muted))
-                            inner()
-                        }
-                    },
-                    modifier = Modifier.fillMaxWidth()
-                        .onPreviewKeyEvent { e ->
-                            if (e.type == KeyEventType.KeyDown && (e.key == Key.Enter || e.key == Key.NumPadEnter)) {
-                                when (otherBoxKey(e.isShiftPressed)) {
-                                    OtherKey.SEND -> { sendSelected(); true }
-                                    OtherKey.NEWLINE -> {
-                                        val t = context
-                                        val text = t.text.replaceRange(t.selection.min, t.selection.max, "\n")
-                                        context = TextFieldValue(text, TextRange(t.selection.min + 1))
-                                        true
+                Row(horizontalArrangement = Arrangement.spacedBy(theme.spacingSmall), verticalAlignment = Alignment.Top) {
+                    androidx.compose.foundation.text.BasicTextField(
+                        value = context,
+                        onValueChange = { context = it },
+                        textStyle = theme.body(),
+                        singleLine = false,
+                        decorationBox = { inner ->
+                            Box(
+                                Modifier.fillMaxWidth().background(theme.background, RoundedCornerShape(theme.radius))
+                                    .border(1.dp, theme.border, RoundedCornerShape(theme.radius)).padding(theme.spacing),
+                            ) {
+                                if (context.text.isEmpty()) Text("Add context (optional)", style = theme.body(color = theme.muted))
+                                inner()
+                            }
+                        },
+                        modifier = Modifier.weight(1f)
+                            .onPreviewKeyEvent { e ->
+                                if (e.type == KeyEventType.KeyDown && (e.key == Key.Enter || e.key == Key.NumPadEnter)) {
+                                    when (otherBoxKey(e.isShiftPressed)) {
+                                        OtherKey.SEND -> { sendSelected(); true }
+                                        OtherKey.NEWLINE -> {
+                                            val t = context
+                                            val text = t.text.replaceRange(t.selection.min, t.selection.max, "\n")
+                                            context = TextFieldValue(text, TextRange(t.selection.min + 1))
+                                            true
+                                        }
                                     }
-                                }
-                            } else false
-                        }
-                        .testTag("card:$task:context"),
-                )
+                                } else false
+                            }
+                            .testTag("card:$task:context"),
+                    )
+                    if (model.canAttach) AttachFileButton("card:$task:attach") { attach(it) }
+                }
+                if (model.canAttach) CardAttachments(model, task)
             }
             if (model.canAct) Row(horizontalArrangement = Arrangement.spacedBy(theme.spacing), verticalAlignment = Alignment.Top) {
                 // Multi-line: Enter sends, Shift-Enter starts a new line.

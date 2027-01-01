@@ -232,6 +232,11 @@ class MonitorModel(
     var isOwner by mutableStateOf(false)
     val canAct: Boolean get() = isOwner && readOnlyReason == null
 
+    /** The files attached to tasks, their uploads and failures. */
+    val attachments = AttachmentStore()
+    /** Files go over the local daemon's HTTP listener, so only a monitor on its machine sends them. */
+    val canAttach: Boolean get() = canAct && localDaemon && attachments.transport != null
+
     /** Add Project is offered by the desktop monitors only; the Android app has no such control. */
     val addProjectAvailable: Boolean get() = !System.getProperty("java.vm.vendor").orEmpty().contains("Android") &&
         !System.getProperty("java.runtime.name").orEmpty().contains("Android")
@@ -1731,8 +1736,10 @@ class MonitorModel(
         finishInstructions(s, false, context)
     }
 
-    private fun finishInstructions(s: InstructionsState, withSteps: Boolean, context: String) =
-        send(Command(id = "answer-steps:${s.task}", answer = s.answer(context, withSteps)))
+    private fun finishInstructions(s: InstructionsState, withSteps: Boolean, context: String) {
+        val c = Command(id = "answer-steps:${s.task}", answer = s.answer(context, withSteps))
+        attachments.whenIdle(s.task) { if (send(c)) attachments.cardAnswered(s.task) }
+    }
 
     /** The owner writes in the dialog's chat: the steps session is opened now (the first time), and the message goes into it once it is open. */
     fun writeToStepsChat(text: String) {
