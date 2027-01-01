@@ -3545,6 +3545,67 @@ pub fn base_proof(batch: &RedShape, runs: &[BaseRun]) -> Result<String, String> 
     }
 }
 
+/// Does `there` name every test of `failing`, suite by suite?
+fn holds_all(
+    there: &BTreeMap<String, Vec<String>>,
+    failing: &BTreeMap<String, Vec<String>>,
+) -> bool {
+    failing.iter().all(|(suite, tests)| {
+        there
+            .get(suite)
+            .is_some_and(|t| tests.iter().all(|n| t.contains(n)))
+    })
+}
+
+/// Did the run `again` fail every test the red `vr` named?
+fn same_failures(vr: &crate::suites::OverRun, again: &crate::suites::OverRun) -> bool {
+    match (named_failures(vr), named_failures(again)) {
+        (Some(first), Some(now)) => !again.green && holds_all(&now, &first),
+        _ => false,
+    }
+}
+
+/// A split run of this round's search: who it held, how it ended, and the failing tests it
+/// named. A run cut off or stopped names none.
+struct CauseRun {
+    subset: Vec<u64>,
+    green: bool,
+    failing: Option<BTreeMap<String, Vec<String>>>,
+}
+
+/// Red runs of the same tests, the whole batch's and one member's alone together, that prove
+/// that member at the cause cap.
+const CAP_PROOF_REDS: usize = 3;
+
+/// Do the runs already made prove one member, when no more may be started? The base alone was
+/// green and never red by name, exactly one member alone failed every test of `failing` (and
+/// was never green alone), and with the `batch_reds` runs of the whole batch that failed them
+/// there are [`CAP_PROOF_REDS`]. One red of a member is not enough on one red of the batch: a
+/// flaky test gives that much.
+fn member_proven(
+    failing: &BTreeMap<String, Vec<String>>,
+    batch_reds: usize,
+    runs: &[CauseRun],
+) -> Option<u64> {
+    let same = |r: &CauseRun| r.failing.as_ref().is_some_and(|t| holds_all(t, failing));
+    let base = || runs.iter().filter(|r| r.subset.is_empty());
+    if failing.is_empty() || !base().any(|r| r.green) || base().any(|r| r.failing.is_some()) {
+        return None;
+    }
+    let mut proven = BTreeSet::new();
+    for r in runs.iter().filter(|r| r.subset.len() == 1 && !r.green) {
+        if same(r) {
+            proven.insert(r.subset[0]);
+        }
+    }
+    let [id] = proven.into_iter().collect::<Vec<_>>()[..] else {
+        return None;
+    };
+    let alone = || runs.iter().filter(|r| r.subset == [id]);
+    let reds = alone().filter(|r| !r.green && same(r)).count();
+    (!alone().any(|r| r.green) && batch_reds + reds >= CAP_PROOF_REDS).then_some(id)
+}
+
 /// Why a split run came out as it did, in a line, for the batch's detail (#1568).
 /// The red suites and tests in one line, for a batch note.
 fn still_red_names(
@@ -8267,6 +8328,8 @@ struct Evidence {
     ci_red_tests: Mutex<BTreeMap<String, Vec<String>>>,
     /// The source lines the failures in those logs point at ([`crate::blame_author`]).
     ci_red_places: Mutex<BTreeSet<crate::blame_author::Place>>,
+    /// The split runs of this round's searches, for the proof at the cause cap.
+    cause_runs: Mutex<Vec<CauseRun>>,
     /// Set by the last CI verdict when it was red and every failed job looked like infrastructure.
     ci_infra: Mutex<Option<String>>,
     /// The runs the search in hand made, oldest first ([`base_proof`] reads them).
@@ -10729,6 +10792,14 @@ impl Runner {
                     );
                     // What the ladder's blame has narrowed the red to, while it is not proven.
                     let mut suspects: Option<Vec<u64>> = None;
+                    // What the proof at the cause cap counts: this round's split runs, and the
+                    // runs of the whole batch that failed these tests (the triage reran them).
+                    let mut batch_reds = 1 + usize::from(triaged);
+                    self.ev
+                        .cause_runs
+                        .lock()
+                        .unwrap_or_else(|e| e.into_inner())
+                        .clear();
                     // The source lines the red points at, read before another run replaces them.
                     let mut red_places = self
                         .ev
@@ -10901,6 +10972,29 @@ impl Runner {
                                 break 'red;
                             }
                             if self.cap_hit() {
+                                // The runs already made may prove one member: it goes back and
+                                // the others are verified again, nothing divided.
+                                if let Some((id, tests)) =
+                                    self.proven_at_cap(&vr, &active, batch_reds)
+                                {
+                                    self.hunt.pause();
+                                    self.yielded
+                                        .store(false, std::sync::atomic::Ordering::SeqCst);
+                                    let why = format!(
+                                        "{}, but its runs already prove #{id}: alone it failed the batch's failing test(s) ({}), and the base alone is green",
+                                        cap_why(self.cfg.cause_cap),
+                                        tests.join(", ")
+                                    );
+                                    self.park(&mut parked, &mut active, &[id], batch_id, &vr);
+                                    if let Some(p) = parked.last_mut() {
+                                        p.reason.push_str(&format!("; red alone; {why}"));
+                                        p.feedback.push_str(&format!("\n\nWhy you: {why}"));
+                                    }
+                                    note = format!("{why}; it was sent back and the others go on");
+                                    self.say(&format!("batch #{batch_id}: {note}"));
+                                    split_note = note.clone();
+                                    continue $l;
+                                }
                                 end_hunt!($l, cap_why(self.cfg.cause_cap));
                             }
                         };
@@ -12252,6 +12346,7 @@ impl Runner {
                                             &r1.test_report,
                                             TestRun::Rerun,
                                         );
+                                        batch_reds += usize::from(same_failures(&vr, &r1));
                                         capped!('outer);
                                         if let Some(e) = self.take_service_error() {
                                             break 'outer Err(e);
@@ -12290,6 +12385,7 @@ impl Runner {
                                             vr.unfinished_without_failure(s)
                                                 || r2.passed.contains_key(s)
                                         });
+                                    batch_reds += usize::from(same_failures(&vr, &r2));
                                     if !cut_left {
                                         capped!('outer);
                                     }
@@ -22418,6 +22514,53 @@ impl Runner {
     }
 
     /// Keep a run of the failing suites on the base alone: what a base red is proven by.
+    fn note_cause_run(&self, subset: &[u64], r: &crate::suites::OverRun) {
+        let finished = r.unfinished.is_empty() && r.timed_out.is_empty() && r.network.is_none();
+        self.ev
+            .cause_runs
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .push(CauseRun {
+                subset: subset.to_vec(),
+                green: r.green && finished,
+                failing: finished.then(|| named_failures(r)).flatten(),
+            });
+    }
+
+    /// The member the runs already made prove, when the cause cap ends the hunt
+    /// ([`member_proven`]). A test known to be flaky or red anyway proves nobody.
+    fn proven_at_cap(
+        &self,
+        vr: &crate::suites::OverRun,
+        active: &[BatchTask],
+        batch_reds: usize,
+    ) -> Option<(u64, Vec<String>)> {
+        if active.len() < 2 || self.kind == combine::KIND {
+            return None;
+        }
+        let failing = named_failures(vr)?;
+        let id = member_proven(
+            &failing,
+            batch_reds,
+            &self.ev.cause_runs.lock().unwrap_or_else(|e| e.into_inner()),
+        )?;
+        if !active.iter().any(|t| t.id == id) || self.left(id) {
+            return None;
+        }
+        let names: BTreeSet<&String> = failing.values().flatten().collect();
+        let project = &self.project().id;
+        let month_ago = now_ms().saturating_sub(30 * 24 * 60 * 60 * 1000);
+        let flaked = self.d.store.flaky_since_with_project(month_ago).ok()?;
+        let ledger = self.d.store.ledger().ok()?;
+        let known = flaked
+            .iter()
+            .any(|(_, t, _, _, p)| p.as_ref().is_none_or(|p| p == project) && names.contains(t))
+            || ledger
+                .iter()
+                .any(|r| r.expires_at > now_ms() && names.contains(&r.test));
+        (!known).then(|| (id, names.into_iter().cloned().collect()))
+    }
+
     /// The one member the failure's source lines point at ([`crate::blame_author`]), read from
     /// the tree that failed.
     fn place_suspect(
@@ -23045,6 +23188,7 @@ impl Runner {
                     "batch #{batch_id} is red: reusing an earlier run of {} task(s)",
                     subset.len()
                 ));
+                self.note_cause_run(subset, &r);
                 self.note_probe_run(BaseRun::of(
                     &r,
                     subset,
@@ -23198,6 +23342,7 @@ impl Runner {
                 r
             };
             self.keep_run(&j.a.base_tip, &j.run_key, &j.run_filter, &r);
+            self.note_cause_run(&j.subset, &r);
             self.note_probe_run(BaseRun::of(&r, &j.subset, &j.prefix, log_dir, false));
             // A run that went the whole way green.
             if r.green && mapped.is_none() {
@@ -29707,6 +29852,43 @@ error: could not compile `mason-adapters` (lib test) due to 2 previous errors\n"
         assert!(compile_red_text(&vr, dir.path()).is_none());
         // And its stand-in names are nobody's tests.
         assert_eq!(named_failures(&vr), None);
+    }
+
+    #[test]
+    fn the_cap_proves_a_member_only_on_repeated_reds_and_a_green_base() {
+        let failing = BTreeMap::from([("ci".to_string(), vec!["a".to_string(), "b".to_string()])]);
+        let run = |subset: &[u64], green: bool, named: &[&str]| CauseRun {
+            subset: subset.to_vec(),
+            green,
+            failing: (!named.is_empty()).then(|| {
+                BTreeMap::from([(
+                    "ci".to_string(),
+                    named.iter().map(|n| n.to_string()).collect(),
+                )])
+            }),
+        };
+        let base = || run(&[], true, &[]);
+        let red = || run(&[1], false, &["a", "b", "c"]);
+        assert_eq!(member_proven(&failing, 2, &[base(), red()]), Some(1));
+        assert_eq!(member_proven(&failing, 1, &[base(), red(), red()]), Some(1));
+        // One red of the batch and one of the member is what a flaky test gives.
+        assert_eq!(member_proven(&failing, 1, &[base(), red()]), None);
+        // No base, a red base, the member green once, other tests, or two members.
+        assert_eq!(member_proven(&failing, 2, &[red()]), None);
+        let based = run(&[], false, &["a"]);
+        assert_eq!(member_proven(&failing, 2, &[base(), based, red()]), None);
+        let flaked = run(&[1], true, &[]);
+        assert_eq!(member_proven(&failing, 2, &[base(), red(), flaked]), None);
+        let partly = run(&[1], false, &["a"]);
+        assert_eq!(member_proven(&failing, 2, &[base(), partly]), None);
+        let other = run(&[2], false, &["a", "b"]);
+        assert_eq!(member_proven(&failing, 2, &[base(), red(), other]), None);
+        // A run the cap stopped names nothing and changes nothing.
+        let stopped = run(&[2], false, &[]);
+        assert_eq!(
+            member_proven(&failing, 2, &[base(), red(), stopped]),
+            Some(1)
+        );
     }
 
     #[test]
