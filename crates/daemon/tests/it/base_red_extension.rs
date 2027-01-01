@@ -180,11 +180,11 @@ fn an_approval_given_after_the_base_moved_lets_the_wait_end() {
         "mend the base and change the parser",
     );
     let mended = tip(&d);
-    // Several polls: the base is looked at while its parser is not approved.
-    std::thread::sleep(Duration::from_secs(3));
+    // The base-red wait becomes the approval wait, with the owner's alert.
+    wait_for("the approval alert", 120, || alerted(&d, t));
     assert_eq!(stored(&d, &mended), None, "no verdict without the parser");
     assert_eq!(state_of(&d, t), State::Testing, "not blamed, not passed");
-    assert!(d.store.base_red(t.0).unwrap().is_some());
+    assert!(d.store.base_red(t.0).unwrap().is_none());
     approve(&s, &d);
     wait_state(&d, t, State::Landed, 120);
 }
@@ -241,4 +241,129 @@ fn a_restart_drops_the_wrong_row_and_the_tasks_own_red_sends_it_back() {
     assert!(d.store.base_red(t.0).unwrap().is_none());
     assert!(stored(&d, &base).is_some_and(|p| !p.vacuous && p.executed == 3));
     assert!(marker.exists(), "done once");
+}
+
+fn alerted(d: &Arc<mason_daemon::Daemon>, t: TaskId) -> bool {
+    let key = format!("extension-approval:{}", t.0);
+    mason_daemon::attention::alerts_now(d)
+        .iter()
+        .any(|(k, _, _)| *k == key)
+}
+
+fn develop_runs(d: &Arc<mason_daemon::Daemon>, t: TaskId) -> usize {
+    steps_run(d, t).iter().filter(|s| *s == "develop").count()
+}
+
+/// A task filed while the parser is not approved, once it waits for the approval. Each run of
+/// the suite adds a line to the returned file.
+fn unapproved() -> (
+    Scratch,
+    Arc<mason_daemon::Daemon>,
+    TaskId,
+    tempfile::TempDir,
+) {
+    let runs = tempfile::tempdir().unwrap();
+    let checks = format!(
+        "{GOOD}echo run >> '{}'\n",
+        runs.path().join("runs").display()
+    );
+    let (s, d) = world(&checks, "echo hi > hello.txt");
+    // Take the approval away again: new parser bytes on the base.
+    let changed = format!("{PARSER}# changed\n");
+    s.push_files(&[(PARSER_PATH, &changed)], "change the parser");
+    tip(&d);
+    let t = file_task_as(
+        &d,
+        "Waits",
+        "Please do it.",
+        true,
+        TrustSource::Owner,
+        false,
+    );
+    wait_for("the approval alert", 120, || alerted(&d, t));
+    (s, d, t, runs)
+}
+
+#[test]
+fn an_unapproved_parser_makes_the_task_wait_and_the_approval_runs_the_suite() {
+    let (s, d, t, runs) = unapproved();
+    assert_eq!(state_of(&d, t), State::Testing);
+    assert_eq!(develop_runs(&d, t), 1, "no send-back, no round spent");
+    assert!(!runs.path().join("runs").exists(), "no run is wasted");
+    // The wait is found again after a restart.
+    d.shut_down();
+    drop(d);
+    let d = daemon(&s);
+    wait_for("the approval alert again", 120, || alerted(&d, t));
+    assert!(!runs.path().join("runs").exists());
+    approve(&s, &d);
+    wait_state(&d, t, State::Landed, 120);
+    assert_eq!(develop_runs(&d, t), 1);
+}
+
+#[test]
+fn a_skip_ends_the_wait_for_the_parsers_approval() {
+    let (_s, d, t, _runs) = unapproved();
+    mason_daemon::suites::skip(&d, t, "suite:checks", "not now", "owner", false).unwrap();
+    wait_state(&d, t, State::Landed, 120);
+    // The test step never ran it: its notes say so. (Landing and debts may run it later.)
+    let notes = std::fs::read_to_string(d.task_dir(t).join("test-notes.txt")).unwrap_or_default();
+    assert!(notes.contains("checks: skipped"), "{notes}");
+    assert!(!alerted(&d, t));
+}
+
+#[test]
+fn dropping_the_suite_ends_the_wait_for_the_parsers_approval() {
+    let (s, d, t, _runs) = unapproved();
+    let other =
+        "[suite.other]\ncommand = \"echo 'ok 1 - a'\"\nparser = \"tap\"\nmin_tests = 0\nlevel = \"unit\"\n";
+    let dropped = DEFINITION.replace(r#"suites = ["checks"]"#, r#"suites = ["other"]"#) + other;
+    s.push_files(&[(".mason/mason.toml", &dropped)], "drop the suite");
+    wait_for("the wait to end", 120, || !alerted(&d, t));
+    wait_state(&d, t, State::Landed, 120);
+    assert_eq!(develop_runs(&d, t), 1);
+}
+
+#[test]
+fn a_cancel_ends_the_wait_for_the_parsers_approval() {
+    let (_s, d, t, _runs) = unapproved();
+    d.emit(EventKind::Canceled {
+        task: t,
+        delete_branch: false,
+    })
+    .unwrap();
+    wait_state(&d, t, State::Canceled, 120);
+    assert!(!alerted(&d, t));
+}
+
+/// The base changes the parser while the suite runs: its red says only that the parser is not
+/// approved, so the task is not sent back for it.
+#[test]
+fn a_parser_changed_while_the_suite_runs_sends_nothing_back() {
+    let dir = tempfile::tempdir().unwrap();
+    let (started, go) = (dir.path().join("started"), dir.path().join("go"));
+    let checks = format!(
+        "{GOOD}touch '{}'\nwhile [ ! -e '{}' ]; do sleep 0.1; done\n",
+        started.display(),
+        go.display()
+    );
+    let (s, d) = world(&checks, "echo hi > hello.txt");
+    let t = file_task_as(
+        &d,
+        "Waits",
+        "Please do it.",
+        true,
+        TrustSource::Owner,
+        false,
+    );
+    wait_for("the suite to run", 120, || started.exists());
+    let changed = format!("{PARSER}# changed\n");
+    s.push_files(&[(PARSER_PATH, &changed)], "change the parser");
+    tip(&d);
+    std::fs::write(&go, "").unwrap();
+    wait_for("the approval alert", 120, || alerted(&d, t));
+    assert_eq!(develop_runs(&d, t), 1, "not sent back");
+    approve(&s, &d);
+    wait_state(&d, t, State::Landed, 120);
+    assert_eq!(develop_runs(&d, t), 1);
 }

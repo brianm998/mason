@@ -40,7 +40,8 @@ fn parser_copy(who: &Who, name: &str) -> Result<PathBuf, String> {
 pub(in crate::suites) enum Gate {
     /// The base is not red the same way: the task's red stands.
     NotBase,
-    /// The base is green again: the base is folded in and the step runs again.
+    /// The base is green again, or the suite's parser now waits for the owner's approval: the
+    /// step runs again.
     Cleared,
     /// The task went away while it waited.
     Gone,
@@ -113,6 +114,51 @@ pub(in crate::suites) fn live_base_host(hosts_dir: &Path, wt: &Path) -> Option<S
     let id = std::fs::read_to_string(host_marker(wt)).ok()?;
     let id = id.trim();
     (!id.is_empty() && hosts_dir.join(id).join("host.kv").exists()).then(|| id.to_string())
+}
+
+/// The extension the suite's parser comes from, when it is on the project's base and not
+/// approved as it stands: its name and hash.
+pub(in crate::suites) fn unapproved_parser(c: &Ctx, suite: &Suite) -> Option<(String, String)> {
+    let name = suite.plugin_parser.as_deref()?;
+    crate::plugins::unapproved_provider(&c.d, &c.project, &format!("parser:{name}"))
+}
+
+/// What a wait for a parser's approval came to.
+pub(in crate::suites) enum ParserWait {
+    /// The task went away while it waited.
+    Gone,
+    /// The wait is over (approved, skipped, or the parser changed): the step starts over.
+    Restart,
+    /// The project's current definition no longer lists the suite: run the step under it.
+    Dropped(Arc<Definition>),
+}
+
+/// A suite whose parser the owner has not approved would be red for that alone, which no agent
+/// can fix: the step waits as a plugin step does. `None` when there is nothing to wait for.
+pub(in crate::suites) fn wait_for_parser(c: &Ctx, suite: &Suite) -> Option<ParserWait> {
+    let want = unapproved_parser(c, suite)?;
+    let mut looked = Instant::now();
+    let mut dropped = None;
+    let waited = crate::plugins::wait_for_approval(c, &want.0, &want.1, &mut || {
+        if super::skip_for(&c.d, c.task, &suite.name, &c.step.name).is_some() {
+            return true;
+        }
+        if looked.elapsed() < c.d.cfg.base_red_poll {
+            return false;
+        }
+        looked = Instant::now();
+        let _ = c.d.fetch_remote(c.project_id);
+        let cur = c.d.current_def(c.project_id);
+        if cur.hash != c.def.hash && drops(&cur, &c.step.name, &suite.name) {
+            dropped = Some(cur);
+            return true;
+        }
+        unapproved_parser(c, suite).as_ref() != Some(&want)
+    });
+    Some(match waited {
+        crate::plugins::Waited::Gone => ParserWait::Gone,
+        _ => dropped.map_or(ParserWait::Restart, ParserWait::Dropped),
+    })
 }
 
 /// The suite at `base`: from the cache, or by building and running it in a throwaway worktree.
@@ -639,6 +685,13 @@ pub(in crate::suites) fn gate(
             end(waiting);
             let _ = d.store.clear_base_red(c.task.0);
             return Gate::Dropped(cur);
+        }
+        // No base can be read until the parser is approved: the step starts over and waits for
+        // that, with the owner's alert.
+        if unapproved_parser(c, suite).is_some() {
+            end(waiting);
+            let _ = d.store.clear_base_red(c.task.0);
+            return Gate::Cleared;
         }
         let Ok(tip) = git::rev_parse(&c.project.path, &c.project.base_ref()) else {
             continue;

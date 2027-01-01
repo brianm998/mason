@@ -740,11 +740,43 @@ pub fn is_approval_wait(why: &str) -> bool {
     why.starts_with("extension ") && why.ends_with(" needs approval")
 }
 
+/// The extension on the project's base that provides `what`, when the owner has not approved it
+/// as it stands: its name and hash. `None` when it is approved, and when there is none.
+pub(crate) fn unapproved_provider(
+    d: &Daemon,
+    p: &ProjectCfg,
+    what: &str,
+) -> Option<(String, String)> {
+    let scan = d.extensions(p);
+    let ext = scan
+        .extensions
+        .iter()
+        .find(|e| e.manifest.as_ref().is_ok_and(|m| m.provides_extra(what)))?;
+    approved(&d.cfg.config_dir, &p.id, &ext.dir, &ext.hash)
+        .is_none()
+        .then(|| (ext.dir.clone(), ext.hash.clone()))
+}
+
+/// How [`wait_for_approval`] ended.
+#[derive(PartialEq, Eq)]
+pub(crate) enum Waited {
+    Approved,
+    /// The task went away, or the daemon is stopping.
+    Gone,
+    /// The caller's `moot` said the approval is no longer what the step waits for.
+    Moot,
+}
+
 /// A step on an extension the owner has not approved is not a red: the agent cannot fix it and
 /// no round is spent. The task waits, holding no slot, and the step goes on when exactly these
-/// bytes are approved (by the Approve action or `mason extension approve`). `false` when the
-/// task went away meanwhile (task 1496).
-fn wait_for_approval(c: &crate::jobs::Ctx, name: &str, hash: &str) -> bool {
+/// bytes are approved (by the Approve action or `mason extension approve`), or when `moot` says
+/// there is nothing left to wait for (task 1496).
+pub(crate) fn wait_for_approval(
+    c: &crate::jobs::Ctx,
+    name: &str,
+    hash: &str,
+    moot: &mut dyn FnMut() -> bool,
+) -> Waited {
     c.release_lease();
     let on = approval_wait_reason(name, hash);
     if !c.emit(EventKind::WaitStarted {
@@ -752,18 +784,24 @@ fn wait_for_approval(c: &crate::jobs::Ctx, name: &str, hash: &str) -> bool {
         on: on.clone(),
         class: Some("extension-approval".into()),
     }) {
-        return false;
+        return Waited::Gone;
     }
     c.d.progress_report(c.run, |p, now| p.set_message(&on, now));
     loop {
         if approved(&c.d.cfg.config_dir, &c.project.id, name, hash).is_some() {
             c.emit(EventKind::WaitEnded { task: c.task });
-            return true;
+            return Waited::Approved;
         }
-        std::thread::sleep(Duration::from_millis(250));
+        if c.d.wait_for_shutdown(Duration::from_millis(250)) {
+            return Waited::Gone;
+        }
         match c.d.world() {
             Ok(w) if w.open_run(c.task) == Some(c.run) => {}
-            _ => return false,
+            _ => return Waited::Gone,
+        }
+        if moot() {
+            c.emit(EventKind::WaitEnded { task: c.task });
+            return Waited::Moot;
         }
     }
 }
@@ -811,7 +849,7 @@ pub fn plugin_job(c: &crate::jobs::Ctx) {
     };
     let name = ext.dir.clone();
     if approved(&c.d.cfg.config_dir, &c.project.id, &name, &ext.hash).is_none()
-        && !wait_for_approval(c, &name, &ext.hash)
+        && wait_for_approval(c, &name, &ext.hash, &mut || false) != Waited::Approved
     {
         return; // the task went away while it waited
     }

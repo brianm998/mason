@@ -4653,6 +4653,26 @@ pub(super) fn run_once(c: &Ctx, again: &std::cell::Cell<bool>, pass: u32) {
                     .is_some_and(|impact| impact_leaves_alone(&c.def, &sel.suite, impact))
         })
     };
+    // A suite whose extension parser is not approved waits for the approval before anything of
+    // the step runs, and the step then starts over.
+    for sel in sels.iter().filter(|s| s.selected) {
+        let name = &sel.suite.name;
+        if carried(sel)
+            || (!sel.whole && proven(d, &tree, name))
+            || skip_for(d, c.task, name, &c.step.name).is_some()
+        {
+            continue;
+        }
+        match base_red::wait_for_parser(c, &sel.suite) {
+            None => {}
+            Some(base_red::ParserWait::Gone) => return,
+            Some(base_red::ParserWait::Restart) => {
+                again.set(true);
+                return;
+            }
+            Some(base_red::ParserWait::Dropped(cur)) => return c.rerun_under(&cur),
+        }
+    }
     // A suite with a machine problem holds the step before anything of it runs (decision 4648).
     for sel in sels.iter().filter(|s| s.selected && !s.candidate) {
         if carried(sel) {
@@ -5677,6 +5697,12 @@ pub(super) fn run_once(c: &Ctx, again: &std::cell::Cell<bool>, pass: u32) {
                 failing,
                 red,
             } => {
+                // The parser changed on the base while the suite ran: this red says only that
+                // it is not approved. The step starts over and waits for that.
+                if base_red::unapproved_parser(c, &sel.suite).is_some() {
+                    again.set(true);
+                    return;
+                }
                 // A suite the current definition has changed is rerun under it first (s211): a
                 // red of the old one is not compared with the base.
                 let compare = !sel.candidate && c.rerun_due(&name).is_none();
