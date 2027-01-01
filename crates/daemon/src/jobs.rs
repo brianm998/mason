@@ -8390,6 +8390,20 @@ fn agent_job(c: &Ctx) {
         _ => prompt,
     };
 
+    // The files the owner attached to the task (task 4940). Every session of these steps runs
+    // on this machine (a local step host), so the paths are there to read.
+    let prompt = match crate::attachments::block(&dir) {
+        Some(b)
+            if matches!(
+                kind,
+                StepKind::Explore | StepKind::Develop | StepKind::Review
+            ) =>
+        {
+            format!("{prompt}\n\n{b}")
+        }
+        _ => prompt,
+    };
+
     // A refined brief the owner approved is the plan, and the owner's: the issue above stays
     // outside text (#1749).
     let prompt = match crate::prompts::approved_brief_block(&dir) {
@@ -9736,6 +9750,23 @@ pub(crate) fn record_usage_on(c: &Ctx, account: &str, spec: &SessionSpec, report
     }
 }
 
+/// `note`, for a resumed session, followed by the task's attached files when one was added
+/// since this run started (task 4940): the prompt it holds does not name it.
+fn with_new_attachments(c: &Ctx, kind: StepKind, note: String) -> String {
+    let started =
+        c.d.world()
+            .ok()
+            .and_then(|w| w.step_runs.get(&c.run).map(|r| r.started_at.0));
+    let takes = matches!(
+        kind,
+        StepKind::Explore | StepKind::Develop | StepKind::Review
+    );
+    match started.and_then(|at| crate::attachments::block_since(&c.task_dir(), at)) {
+        Some(b) if takes => format!("{note}\n\n{b}"),
+        _ => note,
+    }
+}
+
 /// A provider hold is a wait, never a failure: show it, wait, resume. `None`
 /// when the task went away while waiting.
 fn settle_holds(
@@ -9790,7 +9821,8 @@ fn settle_holds(
             report = runner.run(spec.clone(), contract);
         } else {
             rec.write(c, "resume", spec);
-            report = runner.resume(report, hold_note(), spec.clone(), contract);
+            let note = with_new_attachments(c, spec.step, hold_note());
+            report = runner.resume(report, note, spec.clone(), contract);
         }
     }
     let account = &c.project.account;
@@ -10223,7 +10255,7 @@ fn settle_all(
             contract.clear_pending();
             let mut next = spec.clone();
             if let Some(b) = brief.take() {
-                next.prompt = b;
+                next.prompt = with_new_attachments(c, spec.step, b);
             }
             report = runner.run(next, contract);
             resumed = false;
@@ -10244,6 +10276,7 @@ fn settle_all(
                 Some(q) => format!("{note} {q}"),
                 None => note,
             };
+            let note = with_new_attachments(c, spec.step, note);
             report = runner.resume(report, note, spec.clone(), contract);
             resumed = true;
         }
@@ -12050,6 +12083,10 @@ pub fn cleanup(d: &Arc<Daemon>, task: TaskId, delete_branch: bool) {
     // The CI files fetched for it go with the task (task 1466).
     if landed || t.state == State::Canceled {
         crate::cifiles::remove(&d.task_dir(task));
+    }
+    // Attached files go only when it lands: a canceled task can be revived.
+    if landed {
+        crate::attachments::clear(&d.task_dir(task));
     }
     // So do the reds a landing round left for its next test step.
     if landed || t.state == State::Canceled {
