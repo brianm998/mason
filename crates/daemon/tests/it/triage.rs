@@ -145,6 +145,52 @@ fn an_answer_that_carries_out_an_excluded_action_is_refused_and_escalates() {
 }
 
 #[test]
+fn a_free_text_hold_escalates_and_the_task_stays_waiting() {
+    let ask = json!([{"call": {"tool": "ask", "args": {
+        "ask": "Should this task wait for the other one?",
+        "why": "The red is the other task's.",
+        "options": [
+            {"label": "Hold this task until #1 lands", "recommended": true, "wait_for": [1]},
+            {"label": "Change the code here"}
+        ],
+        "evidence": ["the same test is red on the base"],
+        "key": ""}}}]);
+    let steps = json!({"explore": [explore_turn()], "develop": [ask, develop_turn()],
+        "triage": [answer("Yes: hold until #1 lands (option 1's hold)")]});
+    let s = Scratch::new("test -f hello.txt", json!({ "steps": steps }));
+    s.write_project(
+        "scratch",
+        "test -f hello.txt",
+        "auto_retry = false\n[triage]\nanswer = true\n",
+    );
+    let d = s.start_with(|c| c.reload_interval = Duration::from_millis(100));
+    // The task waited for is #1 (numbers start at 0): open, but it depends on a proposed task, so
+    // neither ever runs.
+    let other = file_task_as(&d, "Other", "Later.", true, TrustSource::Owner, true);
+    let pid = d.project_id_by_name("scratch").unwrap();
+    d.emit(EventKind::TaskFiled {
+        project: pid,
+        title: "Blocker".into(),
+        body: "Later.".into(),
+        priority: Priority::Normal,
+        trust: TrustSource::Owner,
+        explored: true,
+        proposed: false,
+        blockers: vec![other],
+        not_before: None,
+    })
+    .unwrap();
+    let t = file_it(&d);
+    wait_rows(&d, t, 1);
+    let r = &rows(&d, t)[0];
+    assert_eq!(r.action, "escalated", "{r:?}");
+    assert!(r.evidence.contains("starts a wait"), "{}", r.evidence);
+    assert_eq!(task_of(&d, t).state, State::NeedsAttention);
+    assert!(decisions(&d, t).is_empty());
+    assert!(d.store.deferred_answers().unwrap().is_empty());
+}
+
+#[test]
 fn an_escalation_keeps_the_owners_card_and_carries_the_reasoning() {
     let (_s, d) = start(
         SAFE,
