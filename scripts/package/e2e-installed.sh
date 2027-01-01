@@ -119,7 +119,8 @@ world land "$bin"
 # git before 2.48 (Apple's, on the release runners) records no origin/HEAD, so `--prove-only` from
 # owner-work must take the base from the registration. Newer git records it on fetch: stop that here.
 git -C "$W/repo" config remote.origin.followRemoteHEAD never
-git -C "$W/repo" remote set-head origin --delete
+git -C "$W/repo" remote set-head origin --delete 2>/dev/null || true   # an old git may have none to delete
+! git -C "$W/repo" symbolic-ref -q refs/remotes/origin/HEAD >/dev/null || fail "origin/HEAD is still recorded"
 start_daemon "$bin"
 doctor_clean
 land "installed"
