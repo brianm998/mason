@@ -11,7 +11,10 @@
 //!
 //! Tasks filed before the marker existed are still known by their titles.
 
+use crate::scope::REGRESSION_FILE;
 use mason_core::{ProjectId, Task};
+use mason_landing::git;
+use std::path::Path;
 
 /// The marker that starts the line.
 pub const MARK: &str = "mason-red-fix:";
@@ -153,16 +156,57 @@ pub fn checks_of<'a>(bodies: impl IntoIterator<Item = &'a str>) -> Vec<String> {
     out
 }
 
+/// A member of a red-fix batch, as [`light_batch`] reads it.
+pub struct Member<'a> {
+    /// The task's body: its red markers and its list of failing tests.
+    pub body: &'a str,
+    /// The paths the member's own change touches.
+    pub paths: Vec<String>,
+}
+
+/// A file at the base and at the batch's head; `None` where it is not there.
+pub struct Versions {
+    pub base: Option<String>,
+    pub head: Option<String>,
+}
+
+/// One test group of the regression set: `-p PACKAGE TARGET [-- FILTERS]`.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct Group {
+    pub package: String,
+    /// `--lib`, `--bins` or `--test NAME`.
+    pub target: String,
+    pub filters: Vec<String>,
+    pub exact: bool,
+}
+
+/// What a light run accepted, and so must include.
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct Light {
+    /// The groups the change adds to the regression list.
+    pub added: Vec<Group>,
+    /// The exit script the change edits.
+    pub script: Option<String>,
+    /// Each protected file accepted and why, for the batch's note.
+    pub accepted: Vec<String>,
+}
+
 /// May a landing batch of red fixes run less than a normal batch (the red check, lint, the build
 /// and what the change selects, the rest owed as a debt)? `Err` says why it runs the full set:
 /// a member is no red fix, an owner testing override stands on a member, the change cannot be
 /// read, or it touches a protected path or the testing and landing definition (`.mason/`).
+///
+/// Two edits of protected files are accepted: lines added to the regression list, and one exit
+/// script that is on the base and is the red its task was filed to fix. An owner's own `protect`
+/// glob still refuses both.
 pub fn light_batch(
     all_red_fixes: bool,
     overridden: bool,
     paths: Option<&[String]>,
     protect_extra: &[String],
-) -> Result<(), String> {
+    members: &[Member],
+    versions: &dyn Fn(&str) -> Versions,
+) -> Result<Light, String> {
     if !all_red_fixes {
         return Err("a member is not a red fix".into());
     }
@@ -172,14 +216,203 @@ pub fn light_batch(
     let Some(paths) = paths else {
         return Err("the batch's change cannot be read".into());
     };
+    let mut light = Light::default();
     for p in paths {
-        if let Some(why) = crate::protect::protected_because(p, protect_extra) {
+        let list = p == REGRESSION_FILE;
+        let script = exit_script_id(p);
+        let owners = protect_extra
+            .iter()
+            .any(|g| crate::protect::glob(g, p.trim_start_matches("./")));
+        if !owners && list {
+            let v = versions(p);
+            light.added = added_groups(&v).map_err(|why| format!("`{p}` {why}"))?;
+            light.accepted.push(format!("`{p}` (only adds lines)"));
+        } else if let Some(id) = script.filter(|_| !owners) {
+            if light.script.is_some() {
+                return Err(format!("`{p}` is a second exit script"));
+            }
+            let v = versions(p);
+            if v.base.is_none() {
+                return Err(format!("`{p}` is a new exit script"));
+            }
+            if v.head.is_none() {
+                return Err(format!("`{p}` is deleted"));
+            }
+            let mut touching = members.iter().filter(|m| m.paths.contains(p)).peekable();
+            if touching.peek().is_none() || !touching.all(|m| names_script(m.body, id)) {
+                return Err(format!(
+                    "`{p}` is not the red its task was filed to fix (a gate: the exit tests)"
+                ));
+            }
+            light.script = Some(p.clone());
+            light
+                .accepted
+                .push(format!("`{p}` (the red its task was filed to fix)"));
+        } else if let Some(why) = crate::protect::protected_because(p, protect_extra) {
             return Err(format!("`{p}` is protected ({why})"));
-        }
-        if p.starts_with(".mason/") {
+        } else if p.starts_with(".mason/") {
             return Err(format!(
                 "`{p}` is part of the testing or landing definition"
             ));
+        }
+    }
+    Ok(light)
+}
+
+/// `sNNNN` when `path` is `scripts/exit/sNNNN.sh`: no helper, no `-real` or `-manual` script.
+fn exit_script_id(path: &str) -> Option<&str> {
+    let id = path.strip_prefix("scripts/exit/")?.strip_suffix(".sh")?;
+    let digits = id.strip_prefix('s')?;
+    (!digits.is_empty() && digits.bytes().all(|b| b.is_ascii_digit())).then_some(id)
+}
+
+/// Whether the task with this body was filed to fix the exit script `id`: its red marker names
+/// it, or its list of failing tests does.
+fn names_script(body: &str, id: &str) -> bool {
+    let path = format!("scripts/exit/{id}.sh");
+    signatures_of(body).filter_map(check_of).any(|c| c == id)
+        || body
+            .lines()
+            .filter_map(|l| l.trim().strip_prefix("- "))
+            .filter_map(|l| l.split_whitespace().next())
+            .map(|w| w.trim_matches('`'))
+            .any(|w| w == id || w == path)
+}
+
+/// The groups `v.head` adds to the regression list `v.base`. `Err` when the change does more
+/// than add lines, or adds a line that is not a plain test group or that changes what the lines
+/// already there run.
+fn added_groups(v: &Versions) -> Result<Vec<Group>, String> {
+    let (Some(base), Some(head)) = (&v.base, &v.head) else {
+        return Err("is new or deleted".into());
+    };
+    let mut old = base.split_terminator('\n').peekable();
+    let mut new = vec![];
+    for line in head.split_terminator('\n') {
+        if old.peek() == Some(&line) {
+            old.next();
+        } else {
+            new.push(line);
+        }
+    }
+    if old.peek().is_some() {
+        return Err("has a removed or changed line".into());
+    }
+    let before: Vec<Group> = base
+        .lines()
+        .filter_map(|l| group_of(l).ok().flatten())
+        .collect();
+    let mut out = vec![];
+    for line in new {
+        let Some(g) = group_of(line).map_err(|()| format!("adds `{line}`, not a test group"))?
+        else {
+            continue;
+        };
+        // `--exact` holds for every name of the group, so it must not arrive on old names.
+        if g.exact
+            && before
+                .iter()
+                .any(|b| b.package == g.package && b.target == g.target && !b.exact)
+        {
+            return Err(format!("adds `--exact` to the names of `{line}`'s group"));
+        }
+        out.push(g);
+    }
+    Ok(out)
+}
+
+/// A line of the regression list: `Ok(None)` for a blank or comment line, `Err` for a line that
+/// is not `-p PACKAGE (--test NAME | --lib | --bins) [-- filters]` in plain words.
+fn group_of(line: &str) -> Result<Option<Group>, ()> {
+    let line = line.split('#').next().unwrap_or_default();
+    let plain = |w: &str| {
+        w.bytes()
+            .all(|b| b.is_ascii_alphanumeric() || b"_-:".contains(&b))
+    };
+    let mut words = line.split_whitespace();
+    let mut package = None;
+    let mut target = None;
+    let mut filters = vec![];
+    let mut exact = false;
+    let mut any = false;
+    while let Some(w) = words.next() {
+        any = true;
+        let name = |w: Option<&str>| {
+            w.filter(|n| plain(n) && !n.starts_with('-'))
+                .map(String::from)
+                .ok_or(())
+        };
+        match w {
+            "-p" if package.is_none() => package = Some(name(words.next())?),
+            "--lib" | "--bins" if target.is_none() => target = Some(w.to_string()),
+            "--test" if target.is_none() => {
+                target = Some(format!("--test {}", name(words.next())?))
+            }
+            "--" => {
+                for f in words.by_ref() {
+                    if f == "--exact" {
+                        exact = true;
+                    } else {
+                        filters.push(name(Some(f))?);
+                    }
+                }
+            }
+            _ => return Err(()),
+        }
+    }
+    match (package, target) {
+        (Some(package), Some(target)) => Ok(Some(Group {
+            package,
+            target,
+            filters,
+            exact,
+        })),
+        _ if !any => Ok(None),
+        _ => Err(()),
+    }
+}
+
+/// Whether the tree checked out in `wt` has what `g` names: the package, its target, and for
+/// each part of each filter a function or module of that name there. A filter that matches
+/// nothing runs no test and stays green, so the added line would prove nothing.
+pub fn group_exists(wt: &Path, g: &Group) -> Result<(), String> {
+    let manifests = git::run(wt, &["ls-files", "--", "Cargo.toml", "*/Cargo.toml"])
+        .map_err(|e| format!("the manifests cannot be listed: {e}"))?;
+    let named = format!("name = \"{}\"", g.package);
+    let dir = manifests
+        .lines()
+        .find(|m| {
+            std::fs::read_to_string(wt.join(m)).is_ok_and(|t| t.lines().any(|l| l.trim() == named))
+        })
+        .map(|m| m.strip_suffix("Cargo.toml").unwrap_or_default())
+        .ok_or_else(|| format!("no package {} in the tree", g.package))?;
+    let there = |p: &str| wt.join(format!("{dir}{p}")).exists();
+    let sources: Vec<String> = match g.target.strip_prefix("--test ") {
+        Some(t) => [format!("tests/{t}.rs"), format!("tests/{t}")]
+            .into_iter()
+            .filter(|p| there(p))
+            .collect(),
+        None if g.target == "--lib" && there("src/lib.rs") => vec!["src".into()],
+        None if g.target == "--bins" && (there("src/main.rs") || there("src/bin")) => {
+            vec!["src".into()]
+        }
+        None => vec![],
+    };
+    if sources.is_empty() {
+        return Err(format!("{} has no target {}", g.package, g.target));
+    }
+    let sources: Vec<String> = sources.iter().map(|p| format!("{dir}{p}")).collect();
+    for part in g.filters.iter().flat_map(|f| f.split("::")) {
+        if part.is_empty() {
+            continue;
+        }
+        let (function, module) = (format!("fn {part}"), format!("mod {part}"));
+        let mut args = vec![
+            "grep", "-q", "-w", "-e", &function, "-e", &module, "HEAD", "--",
+        ];
+        args.extend(sources.iter().map(String::as_str));
+        if git::run(wt, &args).is_err() {
+            return Err(format!("{} {} has no `{part}`", g.package, g.target));
         }
     }
     Ok(())
@@ -209,16 +442,98 @@ mod tests {
     #[test]
     fn only_plain_red_fix_batches_run_light() {
         let p = |v: &[&str]| v.iter().map(|s| s.to_string()).collect::<Vec<_>>();
+        let none = |_: &str| Versions {
+            base: None,
+            head: None,
+        };
         let plain = p(&["crates/daemon/src/foo.rs", "docs/x.md"]);
-        assert_eq!(light_batch(true, false, Some(&plain), &[]), Ok(()));
-        assert!(light_batch(false, false, Some(&plain), &[]).is_err());
-        assert!(light_batch(true, true, Some(&plain), &[]).is_err());
-        assert!(light_batch(true, false, None, &[]).is_err());
-        let protected = p(&["crates/daemon/src/protect.rs"]);
-        assert!(light_batch(true, false, Some(&protected), &[]).is_err());
-        let def = p(&[".mason/landing.toml"]);
-        assert!(light_batch(true, false, Some(&def), &[]).is_err());
-        assert!(light_batch(true, false, Some(&plain), &["docs/**".to_string()]).is_err());
+        let run = |red, over, paths: Option<&[String]>, extra: &[String]| {
+            light_batch(red, over, paths, extra, &[], &none)
+        };
+        assert_eq!(run(true, false, Some(&plain), &[]), Ok(Light::default()));
+        assert!(run(false, false, Some(&plain), &[]).is_err());
+        assert!(run(true, true, Some(&plain), &[]).is_err());
+        assert!(run(true, false, None, &[]).is_err());
+        for path in [
+            "crates/daemon/src/protect.rs",
+            ".mason/landing.toml",
+            ".mason/mason.toml",
+            ".github/workflows/ci.yml",
+            "scripts/exit/lib.sh",
+            "scripts/exit/s12-real.sh",
+        ] {
+            assert!(run(true, false, Some(&p(&[path])), &[]).is_err(), "{path}");
+        }
+        assert!(run(true, false, Some(&plain), &["docs/**".to_string()]).is_err());
+
+        // The regression list: added lines only.
+        let old = "# set\n-p a --lib -- one # why\n-p a --test it -- m::two --exact\n";
+        let list = |head: &str, extra: &[String]| {
+            let head = head.to_string();
+            light_batch(
+                true,
+                false,
+                Some(&p(&[REGRESSION_FILE])),
+                extra,
+                &[],
+                &|_| Versions {
+                    base: Some(old.into()),
+                    head: Some(head.clone()),
+                },
+            )
+        };
+        let added = list(&format!("{old}# new\n-p a --lib -- t::three\n"), &[]).unwrap();
+        assert_eq!(
+            added.added,
+            [Group {
+                package: "a".into(),
+                target: "--lib".into(),
+                filters: vec!["t::three".into()],
+                exact: false,
+            }]
+        );
+        assert!(added.accepted[0].contains("only adds lines"));
+        assert!(list(&format!("-p b --lib\n{old}"), &[]).is_ok());
+        assert!(list(&format!("{old}-p a --test it -- x --exact\n"), &[]).is_ok());
+        for head in [
+            old.replace("# set\n", ""),
+            old.replace("# set", "# the set"),
+            old.replace("-- one", "-- one three"),
+            format!("{old}-p a --lib -- three --exact\n"),
+            format!("{old}-p a --lib -- --skip one\n"),
+            format!("{old}-p $(x) --lib\n"),
+            format!("{old}-p a\n"),
+        ] {
+            assert!(list(&head, &[]).is_err(), "{head}");
+        }
+        assert!(list(old, &[".mason/**".to_string()]).is_err());
+
+        // An exit script: only the one its task was filed to fix, and only when it is on the base.
+        let own = format!("red\n- `s10`\n\n{}\n", mark_line("exit-scripts@0123456789"));
+        let script = |body: &str, paths: &[&str], base: bool, head: bool| {
+            let member = Member {
+                body,
+                paths: p(paths),
+            };
+            light_batch(true, false, Some(&p(paths)), &[], &[member], &|_| {
+                Versions {
+                    base: base.then(String::new),
+                    head: head.then(String::new),
+                }
+            })
+        };
+        let s10 = "scripts/exit/s10.sh";
+        let got = script(&own, &[s10], true, true).unwrap();
+        assert_eq!(got.script.as_deref(), Some(s10));
+        assert!(script("- s10 (suite exit-scripts)", &[s10], true, true).is_ok());
+        assert!(script(&mark_line("s10@0123456789"), &[s10], true, true).is_ok());
+        assert!(script(&own, &["scripts/exit/s11.sh"], true, true).is_err());
+        assert!(script(&own, &[s10], false, true).is_err(), "new");
+        assert!(script(&own, &[s10], true, false).is_err(), "deleted");
+        let two = "- `s10`\n- `s11`\n";
+        assert!(script(two, &[s10, "scripts/exit/s11.sh"], true, true).is_err());
+        let toml = [s10, ".mason/mason.toml"];
+        assert!(script(&own, &toml, true, true).is_err());
     }
 
     #[test]

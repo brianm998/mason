@@ -5,6 +5,7 @@
 //! lands after. A batch of red fixes runs less than the full set and owes the rest as a debt,
 //! unless a member has an owner testing override (a change to a protected or definition path is
 //! covered by `redfix::tests`: a task that changes one is held for the owner before it lands).
+//! A test added to the regression list keeps the run light and is run.
 //! No timing assertions: each step waits for a state, and the red fix's suite is held at a gate file the test removes.
 
 use crate::support;
@@ -232,6 +233,77 @@ fn a_red_fix_with_an_owner_testing_override_runs_the_full_set() {
     let debts = w.d.store.debts(Some(fix.0), false).unwrap();
     assert!(
         !debts.iter().any(|d| d.reason.contains("red-fix batch")),
+        "{debts:?}"
+    );
+}
+
+#[test]
+fn a_red_fix_that_adds_its_test_to_the_regression_list_runs_light() {
+    let probe = tempfile::tempdir().unwrap();
+    let log = probe.path().join("list");
+    // `regression` records the list it was run with.
+    let checks = CHECKS.replacen(
+        "echo \"1..1\"\n",
+        &format!(
+            "[ \"$n\" = regression ] && cat .mason/regression-tests.txt >> '{}'\necho \"1..1\"\n",
+            log.display()
+        ),
+        1,
+    );
+    let definition = format!(
+        "{}\n[suite.regression]\ncommand = \"sh checks.sh regression\"\nparser = \"tap\"\n\
+         min_tests = 1\nlevel = \"unit\"\nkeep_on_skip = true\n",
+        def()
+    );
+    let (list, added) = ("-p a --lib -- a_old\n", "-p a --lib -- a_new\n");
+    let w = world(
+        TOML,
+        &[
+            ("checks.sh", &checks),
+            (".mason/mason.toml", &definition),
+            (".mason/regression-tests.txt", list),
+            (
+                "crates/a/Cargo.toml",
+                "[package]\nname = \"a\"\nversion = \"0.1.0\"\n",
+            ),
+            ("crates/a/src/lib.rs", "fn a_old() {}\n"),
+        ],
+    );
+    let both = format!("{list}{added}");
+    let fix = w.task_with(
+        "the fix",
+        &[
+            ("crates/a/src/lib.rs", "fn a_old() {}\nfn a_new() {}\n"),
+            (".mason/regression-tests.txt", &both),
+        ],
+        mark_red,
+    );
+    // The list is protected, so the change waits for the owner before it lands.
+    let owner = w.d.cfg.owner_names[0].clone();
+    wait_for("the fix to be held for the owner", 120, || {
+        mason_daemon::selfguard::approve(&w.d, fix, &owner).unwrap_or(false)
+    });
+    wait_for("the fix to land", 300, || w.landed(fix));
+    let notes: String =
+        w.d.store
+            .batches(Some("scratch"), 20)
+            .unwrap()
+            .into_iter()
+            .map(|b| b.note)
+            .collect();
+    assert!(
+        notes.contains("red-fix batch: runs lint, the build"),
+        "{notes}"
+    );
+    assert!(
+        notes.contains("`.mason/regression-tests.txt` (only adds lines)"),
+        "{notes}"
+    );
+    let ran = std::fs::read_to_string(&log).unwrap_or_default();
+    assert!(ran.contains(added), "{ran}\n{notes}");
+    let debts = w.d.store.debts(Some(fix.0), false).unwrap();
+    assert!(
+        debts.iter().any(|d| d.reason.contains("red-fix batch")),
         "{debts:?}"
     );
 }

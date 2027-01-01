@@ -14422,7 +14422,7 @@ impl Runner {
             .as_ref()
             .is_none_or(|e| e.level == mason_core::testing_level::TestingLevel::Medium)
         {
-            self.red_fix_light(paths.as_deref(), &mut notes)
+            self.red_fix_light(def, wt, base, paths.as_deref(), &mut notes)
         } else {
             None
         };
@@ -14990,6 +14990,9 @@ impl Runner {
     /// batch that runs whole). The full test is owed for each member as for a lower testing level.
     fn red_fix_light(
         &self,
+        def: &mason_definition::Definition,
+        wt: &Path,
+        base: &str,
         paths: Option<&[String]>,
         notes: &mut Vec<String>,
     ) -> Option<Vec<String>> {
@@ -15013,9 +15016,18 @@ impl Runner {
             .as_ref()
             .map(|c| c.protect.clone())
             .unwrap_or_default();
-        if let Err(why) = crate::redfix::light_batch(true, overridden, paths, &extra) {
-            notes.push(format!("red-fix batch: runs the full set: {why}"));
-            return None;
+        let light = match self.light_run(def, wt, base, paths, &extra, &tasks, overridden) {
+            Ok(l) => l,
+            Err(why) => {
+                notes.push(format!("red-fix batch: runs the full set: {why}"));
+                return None;
+            }
+        };
+        if !light.accepted.is_empty() {
+            notes.push(format!(
+                "red-fix batch: accepted protected edit(s), which the light run includes: {}",
+                light.accepted.join(", ")
+            ));
         }
         let checks = crate::redfix::checks_of(tasks.iter().map(|t| t.body.as_str()));
         notes.push(format!(
@@ -15027,6 +15039,87 @@ impl Runner {
             let _ = crate::suites::ensure_red_fix_debt(&self.d, *t, "selected tests only");
         }
         Some(checks)
+    }
+
+    /// [`crate::redfix::light_batch`] for the batch's tree, and whether its run can include the
+    /// protected edits it accepts: the added tests through the `regression` suite, the exit
+    /// script through the exit tier.
+    #[allow(clippy::too_many_arguments)]
+    fn light_run(
+        &self,
+        def: &mason_definition::Definition,
+        wt: &Path,
+        base: &str,
+        paths: Option<&[String]>,
+        extra: &[String],
+        tasks: &[Task],
+        overridden: bool,
+    ) -> Result<crate::redfix::Light, String> {
+        // A rename lists only its destination in `paths`: the source must be judged too.
+        let changed = |from: &str, to: &str| -> Option<Vec<String>> {
+            git::run(wt, &["diff", "--name-only", "--no-renames", from, to])
+                .ok()
+                .map(|d| d.lines().map(String::from).collect())
+        };
+        let all: Option<Vec<String>> = paths.zip(changed(base, "HEAD")).map(|(p, more)| {
+            p.iter()
+                .cloned()
+                .chain(more)
+                .collect::<BTreeSet<_>>()
+                .into_iter()
+                .collect()
+        });
+        let members: Vec<crate::redfix::Member> = tasks
+            .iter()
+            .map(|t| crate::redfix::Member {
+                body: &t.body,
+                // A diff that cannot be read touches nothing, so no script is accepted for it.
+                paths: self
+                    .waits
+                    .iter()
+                    .find(|w| w.task == t.id)
+                    .and_then(|w| {
+                        let from = git::run(wt, &["merge-base", base, &w.head]).ok()?;
+                        changed(from.trim(), &w.head)
+                    })
+                    .unwrap_or_default(),
+            })
+            .collect();
+        let versions = |p: &str| {
+            let at = |rev: &str| git::run(wt, &["show", &format!("{rev}:{p}")]).ok();
+            crate::redfix::Versions {
+                base: at(base),
+                head: at("HEAD"),
+            }
+        };
+        let light = crate::redfix::light_batch(
+            true,
+            overridden,
+            all.as_deref(),
+            extra,
+            &members,
+            &versions,
+        )?;
+        if !light.added.is_empty() {
+            if def.testing.suite(crate::suites::REGRESSION_SUITE).is_none() {
+                return Err("no `regression` suite runs the added tests".into());
+            }
+            for g in &light.added {
+                crate::redfix::group_exists(wt, g)
+                    .map_err(|why| format!("an added test cannot be run: {why}"))?;
+            }
+        }
+        if let Some(script) = &light.script {
+            let runs = self.cfg.exit_suites().unwrap_or_default().iter().any(|n| {
+                def.testing
+                    .suite(n)
+                    .is_some_and(crate::suites::is_exit_runner)
+            });
+            if !runs {
+                return Err(format!("no exit tier runs `{script}`"));
+            }
+        }
+        Ok(light)
     }
 
     /// The effective testing level of the batch: the widest of its members' (#3303). A member that
