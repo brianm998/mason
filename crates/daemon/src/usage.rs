@@ -479,9 +479,13 @@ fn model_of(a: &crate::providers::Account) -> mason_adapter_api::UsageModel {
     (crate::adapter_registry::desc(a.adapter).bare)().usage_model(billing)
 }
 
-/// Does the account's adapter promise no usage windows at all (task 2195)? Routing can still
-/// derive a window from a configured spending limit.
+/// Does the account report no usage windows at all (task 2195)? A local model never does,
+/// whatever its adapter promises for its billing; for any other account the adapter says.
+/// Routing can still derive a window from a configured spending limit.
 pub fn reports_no_usage(a: &crate::providers::Account) -> bool {
+    if a.is_local_model() {
+        return true;
+    }
     // A credits account with a prepaid amount has a window of its own: the amount spent this
     // cycle (`pressure::credit_window`), so routing can weigh it like any other account.
     if a.billing == crate::providers::Billing::Credits && a.monthly_credit_usd.is_some() {
@@ -985,11 +989,7 @@ pub fn view(d: &Daemon, now: u64, title: &dyn Fn(u64) -> String) -> UsageView {
             costs_extra_now: avail.costs_extra_now,
             metered_always: a.billing == crate::providers::Billing::Api,
             // Metered accounts and local models report no windows by nature.
-            reported: snap.is_some()
-                || api
-                || a.server.is_some()
-                || a.node.is_some()
-                || model.windows.is_empty(),
+            reported: snap.is_some() || api || a.is_local_model() || model.windows.is_empty(),
             warn_at: a.warn_at,
             windows: windows
                 .iter()
@@ -1212,6 +1212,20 @@ mod tests {
             crate::providers::Billing::Subscription,
         );
         assert!(!super::reports_no_usage(&a));
+    }
+
+    #[test]
+    fn a_local_model_account_reports_no_usage_though_its_adapter_promises_windows() {
+        use crate::providers::{Account, Billing, ServerKind};
+        let claude = |billing| Account::plain("c", crate::config::Provider::Claude, billing);
+        let mut served = claude(Billing::Free);
+        served.server = Some(ServerKind::Ollama);
+        assert!(super::reports_no_usage(&served));
+        let mut on_node = claude(Billing::Free);
+        on_node.node = Some("marmot".into());
+        assert!(super::reports_no_usage(&on_node));
+        assert!(!super::reports_no_usage(&claude(Billing::Free)));
+        assert!(!super::reports_no_usage(&claude(Billing::Subscription)));
     }
 
     #[test]
