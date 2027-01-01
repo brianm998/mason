@@ -159,6 +159,10 @@ fn restarted(tamper: impl FnOnce(&Stacked)) -> (usize, String) {
         tasks,
         batches,
     } = st;
+    // The stacked batch's run lets go of its host last, after the batch ahead has ended on the
+    // stopping daemon: its watcher must not take that for a lost stack and stop the suite.
+    d.crash
+        .arm_detach_hold(&format!("b{}-", batches[1]), Duration::from_secs(3));
     stop(d);
     let d = restart(&s);
     wait_for("the second batch to be reopened", 90, || {
