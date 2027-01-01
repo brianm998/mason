@@ -117,6 +117,26 @@ function on_windows_the_monitor_is_first_and_the_daemon_is_a_preview() {
   });
   eq(P(d(UA.iphone), FIXTURE).cards.length, 0, "phones get no cards");
 }
+function tagged(tag) { return { tag_name: tag, assets: [] }; }
+function a_live_release_replaces_an_out_of_date_copy() {
+  var live = tagged("v0.1.3-20");
+  eq(MasonPick.newerRelease(tagged("v0.1.0-7"), live), live, "live replaces old copy");
+}
+function a_withdrawn_release_falls_back_to_the_live_one() {
+  var live = tagged("v0.1.2-19");
+  eq(MasonPick.newerRelease(tagged("v0.1.3-20"), live), live, "older live wins");
+}
+function the_same_release_changes_nothing() {
+  eq(MasonPick.newerRelease(tagged("v0.1.3-20"), tagged("v0.1.3-20")), null, "same tag");
+}
+function no_live_answer_keeps_the_copy() {
+  eq(MasonPick.newerRelease(tagged("v0.1.3-20"), null), null, "no answer");
+  eq(MasonPick.newerRelease(tagged("v0.1.3-20"), { message: "Not Found" }), null, "no tag_name");
+}
+a_live_release_replaces_an_out_of_date_copy();
+a_withdrawn_release_falls_back_to_the_live_one();
+the_same_release_changes_nothing();
+no_live_answer_keeps_the_copy();
 on_windows_the_monitor_is_first_and_the_daemon_is_a_preview();
 a_build_tag_finds_the_assets_named_without_the_build();
 an_rc_tag_keeps_its_suffix();

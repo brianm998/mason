@@ -152,7 +152,16 @@
     return out;
   }
 
-  var api = { detectPlatform: detectPlatform, pickAssets: pickAssets, statusFor: statusFor, assetNames: names };
+  // GitHub's latest release when it is not the one the deploy copy holds, else null. Its answer
+  // wins even with an older tag: the copy's release was then withdrawn after the deploy.
+  function newerRelease(copy, live) {
+    var tag = live && live.tag_name;
+    if (typeof tag !== "string" || !tag) return null;
+    return tag === (copy && copy.tag_name) ? null : live;
+  }
+
+  var api = { detectPlatform: detectPlatform, pickAssets: pickAssets, statusFor: statusFor, assetNames: names,
+    newerRelease: newerRelease };
   if (typeof module !== "undefined" && module.exports) module.exports = api;
   else root.MasonPick = api;
 })(typeof globalThis !== "undefined" ? globalThis : this);
