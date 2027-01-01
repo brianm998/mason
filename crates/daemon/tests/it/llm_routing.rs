@@ -62,6 +62,8 @@ fn a_local_model_account_takes_only_what_the_hosted_accounts_cannot() {
     )
     .unwrap();
     // `codex_bin` is set: with no `codex` on PATH the daemon leaves that adapter out.
+    // Unnamed, `codex` is looked up on this process's PATH, which other tests change: a machine
+    // without one then routes past the codex account.
     s.write_project(
         "scratch",
         "test -f hello.txt",
