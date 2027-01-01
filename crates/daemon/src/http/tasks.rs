@@ -6,7 +6,9 @@ use super::{
     who_of, Changed, Res,
 };
 use crate::daemon::{now_ms, Daemon};
-use axum::extract::{Path, Query, State as Shared};
+use axum::body::Bytes;
+use axum::extract::rejection::BytesRejection;
+use axum::extract::{DefaultBodyLimit, Path, Query, State as Shared};
 use axum::http::StatusCode;
 use axum::response::IntoResponse;
 use axum::routing::{get, post};
@@ -36,6 +38,19 @@ pub(super) fn routes() -> Router<Arc<Daemon>> {
         .route("/tasks/{id}/edits", get(task_edits))
         .route("/tasks/{id}/owner-notes", get(owner_notes))
         .route("/tasks/{id}/notes", post(owner_note_add))
+        .route(
+            "/tasks/{id}/attachments",
+            get(attachment_list)
+                .post(attachment_add)
+                // Only this route takes a file; one byte over, so that the handler names the limit.
+                .layer(DefaultBodyLimit::max(
+                    crate::attachments::MAX_BYTES as usize + 1,
+                )),
+        )
+        .route(
+            "/tasks/{id}/attachments/{name}",
+            get(attachment_read).delete(attachment_remove),
+        )
         .route("/tasks/{id}/refine", post(refine_task))
         .route(
             "/tasks/{id}/split",
@@ -211,6 +226,7 @@ fn task_json(d: &Daemon, w: &World, t: &Task, detail: bool) -> Value {
         }
         v["triage"] = crate::triage::view(d, t.id.0);
         v["owner_notes"] = json!(crate::ownernotes::list(&d.task_dir(t.id)));
+        v["attachments"] = attachments_json(d, t.id);
         v["refine"] = crate::refine::view(d, t);
         v["reply_wait"] = crate::replies::view(d, t, crate::daemon::now_ms());
         v["review_findings"] = json!(crate::reviewfindings::lines(&d.task_dir(t.id)));
@@ -807,6 +823,9 @@ fn file_as(
     let after = parse_after(&b["after"])
         .and_then(|ids| check_after(d, &ids).map(|()| ids))
         .map_err(|e| fail(StatusCode::BAD_REQUEST, e))?;
+    // A filing with files to follow waits, proposed, until the last one is stored; one the
+    // filer proposed anyway stays proposed.
+    let hold = !proposed && from_owner && b["hold_for_attachments"].as_bool().unwrap_or(false);
     let appended = d
         .emit(EventKind::TaskFiled {
             project: pid,
@@ -815,7 +834,7 @@ fn file_as(
             priority,
             trust,
             explored,
-            proposed,
+            proposed: proposed || hold,
             blockers: after,
             not_before: None,
         })
@@ -838,6 +857,11 @@ fn file_as(
     };
     if let Some(t) = task {
         record_testing(d, t, level, exact, &by).map_err(store_err)?;
+        if hold {
+            d.store
+                .set_task_override(t, crate::attachments::HOLD, "1", &by, now_ms())
+                .map_err(store_err)?;
+        }
         if step_agent.is_some() {
             d.store
                 .set_task_override(t, crate::selfguard::FILED_BY, &by, &by, now_ms())
@@ -953,6 +977,160 @@ async fn task_detail(Shared(d): Shared<Arc<Daemon>>, Path(id): Path<u64>) -> Res
         .await
         .map_err(pool_err)??;
     Ok(Json(v))
+}
+
+// ---- files attached to a task (task 4940) ----
+
+fn attachments_json(d: &Daemon, id: TaskId) -> Value {
+    Value::Array(
+        crate::attachments::list(&d.task_dir(id))
+            .iter()
+            .map(crate::attachments::Attachment::json)
+            .collect(),
+    )
+}
+
+fn attachment_error(e: crate::attachments::Error) -> (StatusCode, Json<Value>) {
+    use crate::attachments::Error;
+    let status = match e {
+        Error::Name(_) => StatusCode::BAD_REQUEST,
+        Error::Limit(_) => StatusCode::PAYLOAD_TOO_LARGE,
+        Error::Missing(_) => StatusCode::NOT_FOUND,
+        Error::Io(_) => StatusCode::INTERNAL_SERVER_ERROR,
+    };
+    fail(status, e.to_string())
+}
+
+/// The task, if it exists; with `open`, only while its files can still change.
+fn attachment_task(d: &Daemon, id: u64, open: bool) -> Result<(), (StatusCode, Json<Value>)> {
+    let w = d.world().map_err(store_err)?;
+    let t = w
+        .tasks
+        .get(&TaskId(id))
+        .ok_or_else(|| fail(StatusCode::NOT_FOUND, format!("no task #{id}")))?;
+    if open && t.state.is_terminal() {
+        return Err(fail(
+            StatusCode::CONFLICT,
+            format!("task #{id} is over ({})", state_name(t.state)),
+        ));
+    }
+    Ok(())
+}
+
+async fn attachment_list(Shared(d): Shared<Arc<Daemon>>, Path(id): Path<u64>) -> Res {
+    let d2 = d.clone();
+    d.pool
+        .run(move || {
+            attachment_task(&d2, id, false)?;
+            Ok(json!({"attachments": attachments_json(&d2, TaskId(id))}))
+        })
+        .await
+        .map_err(pool_err)?
+        .map(Json)
+}
+
+#[derive(serde::Deserialize)]
+struct AttachmentQuery {
+    name: Option<String>,
+    /// The last file of a filing: release the task that was held for them.
+    release: Option<String>,
+}
+
+async fn attachment_add(
+    Shared(d): Shared<Arc<Daemon>>,
+    Path(id): Path<u64>,
+    headers: axum::http::HeaderMap,
+    Query(q): Query<AttachmentQuery>,
+    body: Result<Bytes, BytesRejection>,
+) -> Res {
+    let who = who_of(&headers);
+    owner_only(&d, &who, "attach a file to a task")?;
+    let name = q.name.unwrap_or_default();
+    let body = body.map_err(|e| {
+        if e.status() == StatusCode::PAYLOAD_TOO_LARGE {
+            fail(e.status(), crate::attachments::too_large(&name))
+        } else {
+            fail(e.status(), e.body_text())
+        }
+    })?;
+    let release = q.release.is_some_and(|v| v == "1");
+    let d2 = d.clone();
+    d.pool
+        .run(move || {
+            attachment_task(&d2, id, true)?;
+            let a = crate::attachments::add(&d2.task_dir(TaskId(id)), &name, &body)
+                .map_err(attachment_error)?;
+            let released = release && release_attachment_hold(&d2, id)?;
+            Ok(json!({"attachment": a.json(), "released": released}))
+        })
+        .await
+        .map_err(pool_err)?
+        .map(Json)
+}
+
+/// Approve a task that was filed proposed only until its files were stored.
+fn release_attachment_hold(d: &Arc<Daemon>, id: u64) -> Result<bool, (StatusCode, Json<Value>)> {
+    let held = d
+        .store
+        .task_overrides(id)
+        .map_err(store_err)?
+        .iter()
+        .any(|(k, _)| k == crate::attachments::HOLD);
+    if !held {
+        return Ok(false);
+    }
+    d.store
+        .clear_task_override(id, crate::attachments::HOLD)
+        .map_err(store_err)?;
+    let w = d.world().map_err(store_err)?;
+    let proposed = w
+        .tasks
+        .get(&TaskId(id))
+        .is_some_and(|t| t.state == State::Proposed);
+    if proposed {
+        d.emit(EventKind::Approved { task: TaskId(id) })
+            .map_err(store_err)?;
+    }
+    Ok(proposed)
+}
+
+async fn attachment_read(
+    Shared(d): Shared<Arc<Daemon>>,
+    Path((id, name)): Path<(u64, String)>,
+) -> Result<impl IntoResponse, (StatusCode, Json<Value>)> {
+    let d2 = d.clone();
+    let bytes = d
+        .pool
+        .run(move || {
+            attachment_task(&d2, id, false)?;
+            crate::attachments::read(&d2.task_dir(TaskId(id)), &name).map_err(attachment_error)
+        })
+        .await
+        .map_err(pool_err)??;
+    Ok((
+        [(axum::http::header::CONTENT_TYPE, "application/octet-stream")],
+        bytes,
+    ))
+}
+
+async fn attachment_remove(
+    Shared(d): Shared<Arc<Daemon>>,
+    Path((id, name)): Path<(u64, String)>,
+    headers: axum::http::HeaderMap,
+) -> Res {
+    let who = who_of(&headers);
+    owner_only(&d, &who, "remove a file from a task")?;
+    let d2 = d.clone();
+    d.pool
+        .run(move || {
+            attachment_task(&d2, id, true)?;
+            crate::attachments::remove(&d2.task_dir(TaskId(id)), &name)
+                .map_err(attachment_error)?;
+            Ok(json!({"ok": true}))
+        })
+        .await
+        .map_err(pool_err)?
+        .map(Json)
 }
 
 /// The owner's notes on a task's retries (task 988).
