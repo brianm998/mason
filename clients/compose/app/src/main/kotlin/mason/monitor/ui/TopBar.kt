@@ -41,6 +41,7 @@ import mason.monitor.topBarMascot
 import mason.monitor.topBarMascotTooltip
 import mason.monitor.topBarMascotClicked
 import mason.monitor.MonitorModel
+import mason.monitor.NewTaskFiling
 import mason.monitor.Page
 import mason.monitor.TopBarShortcut
 import mason.monitor.SpeechSettings
@@ -706,22 +707,35 @@ internal fun AddTaskDialog(model: MonitorModel, onClose: () -> Unit) {
     var project by remember { mutableStateOf(model.header?.projects?.firstOrNull() ?: "") }
     var title by remember { mutableStateOf("") }
     var text by remember { mutableStateOf("") }
+    val filing = remember { NewTaskFiling() }
+    // Filed already (a file then failed): the project, title and text are the task's now.
+    val editable = filing.filed == null && !filing.busy
+    fun add() {
+        if (filing.filed == null && filing.pending.isEmpty()) {
+            model.addTask(project, title, text)
+            onClose()
+        } else {
+            filing.file(project, title, text, model.attachments, onClose)
+        }
+    }
     AlertDialog(
         onDismissRequest = onClose,
+        modifier = Modifier.attachmentInput(model.canAttach && !filing.busy) { filing.add(it) },
         title = { Text("Add task", style = theme.title()) },
         text = {
             Column(verticalArrangement = Arrangement.spacedBy(theme.spacing)) {
                 Row(horizontalArrangement = Arrangement.spacedBy(theme.spacing)) {
                     model.header?.projects?.forEach { p ->
-                        Pill(p, prominent = p == project) { project = p }
+                        Pill(p, prominent = p == project, enabled = editable) { project = p }
                     }
                 }
-                OutlinedTextField(title, { title = it }, label = { Text("Title") }, singleLine = true)
-                OutlinedTextField(text, { text = it }, label = { Text("Details") }, minLines = 4)
+                OutlinedTextField(title, { title = it }, label = { Text("Title") }, singleLine = true, enabled = editable)
+                OutlinedTextField(text, { text = it }, label = { Text("Details") }, minLines = 4, enabled = editable)
+                if (model.canAttach) NewTaskAttachments(filing)
             }
         },
         confirmButton = {
-            TextButton(enabled = title.isNotBlank(), onClick = { model.addTask(project, title, text); onClose() }) { Text("Add") }
+            TextButton(enabled = title.isNotBlank() && !filing.busy, onClick = ::add, modifier = Modifier.testTag("add-task:add")) { Text("Add") }
         },
         dismissButton = { TextButton(onClick = onClose) { Text("Cancel") } },
     )

@@ -48,6 +48,10 @@ class MonitorConnection(
         model.deliver = ::send
         model.subscribe = ::sendSubscription
         model.chatLinkDown = true  // until the first welcome
+        if (model.attachments.transport == null) {
+            model.attachments.ui = ui
+            model.attachments.transport = LoopbackAttachmentTransport({ model.identity }, discover)
+        }
     }
 
     fun start() {
