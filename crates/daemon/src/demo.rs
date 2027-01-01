@@ -669,6 +669,16 @@ mod tests {
     use crate::usage::month_start;
 
     #[test]
+    fn the_demo_spend_stays_in_the_current_month_just_after_midnight() {
+        // 2027-02-01 00:00 UTC
+        let first = 1_801_440_000;
+        let just_after = first + 600;
+        assert!(seeded_at(just_after) >= month_start(just_after));
+        let mid_month = first + 10 * 86_400;
+        assert_eq!(seeded_at(mid_month), mid_month - 1_500);
+    }
+
+    #[test]
     fn seeded_runs_stay_in_the_current_month() {
         // The start of a fixed month (January 2026).
         let first = month_start(1_767_484_800);
