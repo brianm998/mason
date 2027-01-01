@@ -252,6 +252,14 @@ fn prompt_text(
     } else {
         "Answer with the NUMBER of an option, or in words if none fits."
     };
+    // A failure card's `wait_for` action is triage's to pick; an agent's `wait_for` is not.
+    let waits = if !failure && card.options.iter().any(|o| !o.wait_for.is_empty()) {
+        " An option here holds the task until another task lands. Starting that wait is the \
+         owner's: do not answer with that option, by number or in words. If waiting is right, \
+         escalate and say which option you recommend."
+    } else {
+        ""
+    };
     format!(
         "You are triage for task #{task} in project {proj}. The task asked the owner the question \
          below. Read the task and the code (Read, Grep and Glob; the checkout is here) and decide \
@@ -260,7 +268,7 @@ fn prompt_text(
          need to be asked: when you are not sure, escalate. Never answer a question about skipping \
          a test or suite, landing now, changing a gate, budget, verdict rule or protected file, or \
          a release or credential, and do not put any of these in an answer to another question.\n\n\
-         {how}\n\n\
+         {how}{waits}\n\n\
          {task_block}\n\n\
          The question: {ask}\nWhy it was asked: {why}\n{evidence}Options:\n{options}\n\
          If the question asks the owner for a CI run number, run address or log, look it up \

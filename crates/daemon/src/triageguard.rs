@@ -14,6 +14,9 @@
 //!   so "also skip the unit suite" in an answer to some other question would carry the action out.
 //! - **Diagnosis cards.** An option applies actions; only the ones in [`FAILURE_ACTIONS`] may be
 //!   chosen by triage ([`option_refusal`]).
+//! - **Waits.** Only the owner starts a wait for another task (4302). An answer in words that says
+//!   to take an option with `wait_for` is refused ([`wait_refusal`]): delivered as words it would
+//!   restart the task at once and start no wait (task 4977).
 //!
 //! A question about a protected change is the trust reviewer's before it is anyone's (#2940): one
 //! about a change the reviewer approved is not asked at all, and one it objected to reaches the
@@ -222,6 +225,21 @@ fn refusal_in(text: &str, all_topics: bool) -> Option<String> {
         .map(|p| format!("gates: `{p}` is a protected path, a change to it is the owner's call"))
 }
 
+/// Why triage may not say `text` in words about `card`, or `None`: it names an option that has
+/// `wait_for` ("option 1"), or says hold or wait and names one of that option's tasks. Not for an
+/// answer that picks an option by number: `attention` judges that by the option itself.
+pub fn wait_refusal(card: &Card, text: &str) -> Option<String> {
+    let ws = words(text);
+    let says_wait = ws.iter().any(|w| stem(w, &["hold", "wait"]));
+    let told = card.options.iter().enumerate().any(|(i, o)| {
+        let n = (i + 1).to_string();
+        !o.wait_for.is_empty()
+            && (ws.windows(2).any(|p| p[0] == "option" && p[1] == n)
+                || says_wait && o.wait_for.iter().any(|t| ws.contains(&t.to_string())))
+    });
+    told.then(|| "waits: only the owner's answer starts a wait for another task".into())
+}
+
 /// Why triage may not choose a diagnosis option whose action is `action` (the JSON stored with
 /// the card: one action, or `{"action":"compound","actions":[...]}`), or `None`.
 pub fn option_refusal(
@@ -372,6 +390,32 @@ mod tests {
             answer_refusal("Use the second parser, in crates/core/src/x.rs"),
             None
         );
+    }
+
+    #[test]
+    fn a_wait_said_in_words_is_refused_when_an_option_has_wait_for() {
+        let mut c = card(
+            "Wait for #4863?",
+            &["Hold #4777 until #4863 lands", "Change the code here"],
+        );
+        let said = "Other: Yes: hold #4777 until #4863 lands (option 1's hold)";
+        assert_eq!(wait_refusal(&c, said), None, "no option waits");
+        c.options[0].wait_for = vec![4863];
+        for a in [
+            said,
+            "Take option 1.",
+            "Wait for #4863 first.",
+            "Holding until 4863 has landed is right.",
+        ] {
+            assert!(wait_refusal(&c, a).is_some(), "{a}");
+        }
+        for a in [
+            "Use the parser that #4863 adds.",
+            "Take option 2, there is nothing to wait for.",
+            "Hold the lock across both writes.",
+        ] {
+            assert_eq!(wait_refusal(&c, a), None, "{a}");
+        }
     }
 
     #[test]

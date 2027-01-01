@@ -765,6 +765,10 @@ fn triage_may_answer(
         }
     } else if let Some(why) = crate::triageguard::answer_refusal(text) {
         return refuse(why);
+    } else if picked.is_none() {
+        if let Some(why) = crate::triageguard::wait_refusal(card, text) {
+            return refuse(why);
+        }
     }
     Ok(())
 }
