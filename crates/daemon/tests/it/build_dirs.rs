@@ -112,6 +112,11 @@ fn disk_counts_build_directories_and_the_sweep_takes_only_those_of_runs_that_are
     for n in planted {
         plant(&cache.join(n));
     }
+    // What a restart left beside the coverage map's target directory, and one the owner set
+    // aside by hand.
+    let covmap = s.data_dir.join("covmap");
+    plant(&covmap.join(".removing-target-1"));
+    plant(&covmap.join("target.aside-20261231"));
     let r = worktrees::report(&d, now_ms());
     let count = |state: &str| {
         r["totals"]
@@ -142,7 +147,9 @@ fn disk_counts_build_directories_and_the_sweep_takes_only_those_of_runs_that_are
         !names(&cache)
             .iter()
             .any(|n| n.ends_with(&over) || n.starts_with(".removing-"))
+            && !covmap.join(".removing-target-1").exists()
     });
+    assert!(covmap.join("target.aside-20261231/debug/artifact").exists());
     for n in planted.iter().filter(|n| **n != over) {
         assert!(cache.join(n).join("debug/artifact").exists(), "{n}");
     }
