@@ -515,17 +515,28 @@ struct DecisionCardView: View {
     @FocusState private var otherFocused: Bool
     @FocusState private var contextFocused: Bool
 
+    /// Send the answer, after any upload still running; `clear` empties what was sent. A failed
+    /// upload drops the answer, so the fields keep what was typed.
+    private func send(_ r: AnswerRequest, clear: @escaping @MainActor () -> Void) {
+        let (model, task, hash) = (model, task, card.hash)
+        model.attachments.whenIdle(task: task) {
+            model.answer(task: task, r, cardHash: hash)
+            model.attachments.cardAnswered(task: task)
+            clear()
+        }
+    }
+
     private func sendOther() {
         guard let r = AnswerRequest.other(other, context: context) else { return }
-        model.answer(task: task, r, cardHash: card.hash)
-        other = ""
-        context = ""
+        send(r) {
+            other = ""
+            context = ""
+        }
     }
 
     private func sendMulti() {
         guard let a = multi.answer else { return }
-        model.answer(task: task, .multi(a, context: context), cardHash: card.hash)
-        context = ""
+        send(.multi(a, context: context)) { context = "" }
     }
 
     private func sendOption(_ i: Int) {
@@ -533,8 +544,11 @@ struct DecisionCardView: View {
         if card.isChosen(i) { return }
         // An option with owner steps opens the Instructions dialog; the answer is sent from there.
         if model.openInstructions(task: task, card: card, option: i) { return }
-        model.answer(task: task, .option(i, context: context), cardHash: card.hash)
-        context = ""
+        send(.option(i, context: context)) { context = "" }
+    }
+
+    private func attach(_ sources: [AttachmentSource]) {
+        model.attachments.attach(task: task, sources, fromCard: true)
     }
 
     private func resetSelection() {
@@ -605,6 +619,7 @@ struct DecisionCardView: View {
                 if model.canAct {
                     // Optional words that go with whichever answer is sent. Tab reaches it from the
                     // options; Enter sends the selected option, Shift-Enter starts a new line.
+                    HStack(alignment: .firstTextBaseline, spacing: theme.spacingSmall) {
                     TextField("Add context (optional)", text: $context, axis: .vertical)
                         .textFieldStyle(.roundedBorder)
                         .lineLimit(1...6)
@@ -620,6 +635,15 @@ struct DecisionCardView: View {
                             }
                         }
                         .accessibilityIdentifier("card:\(task):context")
+                    #if os(macOS)
+                    if model.canAttach {
+                        AttachFileButton(identifier: "card:\(task):attach") { attach($0) }
+                    }
+                    #endif
+                    }
+                    #if os(macOS)
+                    CardAttachments(model: model, task: task)
+                    #endif
                     HStack(alignment: .top) {
                         ZStack(alignment: .topLeading) {
                             // Multi-line: Enter sends, Shift-Enter starts a new line.
@@ -701,6 +725,9 @@ struct DecisionCardView: View {
             sendOption(i)
             return .handled
         }
+        #if os(macOS)
+        .attachmentInput(enabled: model.canAttach, pasting: cardFocused || otherFocused || contextFocused) { attach($0) }
+        #endif
         .onAppear { resetSelection() }
         .onChange(of: card.hash) { _, _ in resetSelection() }
         .onChange(of: card.hasWaiting) { _, _ in resetSelection() }

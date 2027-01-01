@@ -819,6 +819,35 @@ struct AddTaskSheet: View {
     @State private var project = ""
     @State private var title = ""
     @State private var text = ""
+    #if os(macOS)
+    @State private var filing = NewTaskFiling()
+    #endif
+
+    private var chosenProject: String { project.isEmpty ? (model.header?.projects.first ?? "") : project }
+
+    /// Filed already (a file then failed): the project, title and text are the task's now.
+    private var isFiled: Bool {
+        #if os(macOS)
+        return filing.filed != nil || filing.busy
+        #else
+        return false
+        #endif
+    }
+
+    private func add() {
+        #if os(macOS)
+        if filing.filed != nil || !filing.pending.isEmpty {
+            Task {
+                if await filing.file(project: chosenProject, title: title, body: text, store: model.attachments) {
+                    isPresented = false
+                }
+            }
+            return
+        }
+        #endif
+        model.addTask(project: chosenProject, title: title, body: text)
+        isPresented = false
+    }
 
     var body: some View {
         VStack(alignment: .leading, spacing: theme.spacing) {
@@ -826,24 +855,37 @@ struct AddTaskSheet: View {
             Picker("Project", selection: $project) {
                 ForEach(model.header?.projects ?? [], id: \.self) { Text($0).tag($0) }
             }
-            TextField("Title", text: $title).textFieldStyle(.roundedBorder)
+            .disabled(isFiled)
+            TextField("Title", text: $title).textFieldStyle(.roundedBorder).disabled(isFiled)
             TextEditor(text: $text)
                 .font(theme.body())
                 .frame(minHeight: 120)
                 .overlay(RoundedRectangle(cornerRadius: theme.radius).stroke(theme.border))
+                .disabled(isFiled)
+            #if os(macOS)
+            if model.canAttach { NewTaskAttachments(filing: filing) }
+            #endif
             HStack {
                 Spacer()
                 Button("Cancel") { isPresented = false }
-                Button("Add") {
-                    model.addTask(project: project.isEmpty ? (model.header?.projects.first ?? "") : project, title: title, body: text)
-                    isPresented = false
-                }
-                .keyboardShortcut(.defaultAction)
-                .disabled(title.trimmingCharacters(in: .whitespaces).isEmpty)
+                Button("Add") { add() }
+                    .keyboardShortcut(.defaultAction)
+                    .disabled(title.trimmingCharacters(in: .whitespaces).isEmpty || isBusy)
             }
         }
         .padding(theme.spacingLarge)
         .sheetWidth(460)
+        #if os(macOS)
+        .attachmentInput(enabled: model.canAttach && !filing.busy, pasting: true) { filing.add($0) }
+        #endif
+    }
+
+    private var isBusy: Bool {
+        #if os(macOS)
+        return filing.busy
+        #else
+        return false
+        #endif
     }
 }
 
