@@ -552,6 +552,22 @@ fn the_client_unit_suites_are_selected_by_their_paths() {
     assert!(script.contains("ios-test"));
 }
 
+/// s4984: the shard script runs its first lists before the other tests, under both engines.
+#[cfg(unix)]
+#[test]
+fn the_first_list_of_a_cargo_run_runs_before_the_other_tests() {
+    let out = Command::new("python3")
+        .args(["-I", "scripts/tests/test_shard_first.py"])
+        .current_dir(root())
+        .output()
+        .expect("python3 runs");
+    assert!(
+        out.status.success(),
+        "{}",
+        String::from_utf8_lossy(&out.stderr)
+    );
+}
+
 /// s4843: the names the exit-scripts job reads keep a test whose result a stderr line split from
 /// its name, and both `names` steps of `ci.yml` take them that way.
 #[cfg(unix)]

@@ -33,6 +33,13 @@ other executable and no doc test runs, `test-shard: stopped at a red from the fi
 and the exit status is 1. Names a shard does not own run on their own shard. With no `first`, the
 order is the listing's.
 
+`first_lines` and `first_report`, in the file MASON_RUN_JSON names (s4984, decision 4737), give the
+regression set: its lines, as `.mason/regression-tests.txt` has them. Their tests run before all
+others, across every executable, built with the lines' own `-p` and target selection. A red there
+does not stop the rest, and no test run there runs again. `first_report` is written when the script
+starts (`"done": false`) and again once the set has run, with the names that passed and failed and
+the parts of the lines that no test ran for. A rerun by exact name and a split run ignore both keys.
+
 Several cargo commands (a narrowed pick of several test targets, decision 2924) come as one
 invocation, the commands in a row with a `+++` word between them. The executables of all of them
 are listed once each, the tests each command picks (its own name filters included) are united, and
@@ -189,7 +196,10 @@ def list_executables(flags, root, env, helpers=None):
                for k in target.get("kind", [])):
             src = "unittests " + src
         pkg = m.get("package_id", "").split("#")[-1].split("@")[0].split("/")[-1].split(" ")[0]
-        found.append({"name": target["name"], "src": src, "exe": exe, "dir": pkg_dir, "pkg": pkg})
+        kinds = target.get("kind", [])
+        kind = "test" if "test" in kinds else "bin" if "bin" in kinds else "lib"
+        found.append({"name": target["name"], "src": src, "exe": exe, "dir": pkg_dir, "pkg": pkg,
+                      "kind": kind})
     rc = p.wait()
     if rc != 0:
         raise SystemExit(f"test-shard: `{' '.join(cmd)}` failed with status {rc}")
@@ -750,6 +760,168 @@ def run_doc_tests(g, root, shard, shards, lists, skip, doc_done):
     return kept_total, credited_total, failed
 
 
+# Flags of a `cargo test` command that select packages or targets, with and without a value.
+SELECT_VALUE_FLAGS = {"-p", "--package", "--exclude", "--test", "--bin", "--example", "--bench"}
+SELECT_FLAGS = {"--workspace", "--all", "--lib", "--bins", "--tests", "--benches", "--examples",
+                "--all-targets", "--doc"}
+
+
+def first_line(line):
+    """One line of the first list, `-p PKG (--test T | --lib | --bins) [-- names]`, or None."""
+    words = line.split()
+    names, pkg, targets = [], None, []
+    if "--" in words:
+        at = words.index("--")
+        words, names = words[:at], words[at + 1:]
+    i = 0
+    while i < len(words):
+        w, nxt = words[i], words[i + 1] if i + 1 < len(words) else None
+        if w == "-p" and nxt:
+            pkg = nxt
+            i += 2
+            continue
+        if w == "--test" and nxt:
+            targets.append(("test", nxt))
+            i += 2
+            continue
+        if w not in ("--lib", "--bins"):
+            return None
+        targets.append(("lib" if w == "--lib" else "bin", None))
+        i += 1
+    if not pkg or not targets:
+        return None
+    return {"line": line, "pkg": pkg, "targets": targets, "exact": "--exact" in names,
+            "names": [n for n in names if n != "--exact"]}
+
+
+class FirstSet:
+    """The tests a run runs before all others: what they are, and what became of them."""
+
+    def __init__(self, lines, report):
+        self.report = report
+        parsed = [(l, first_line(l)) for l in lines]
+        self.lines = [p for _, p in parsed if p]
+        self.missing = [l for l, p in parsed if not p]
+        self.passed, self.failed = set(), set()
+        self.ran = set()      # (line index, name part or "") that a test with a verdict answered
+        self.write(False)
+
+    def select(self):
+        """The cargo words that build every target the lines name."""
+        words = []
+        for p in dict.fromkeys(l["pkg"] for l in self.lines):
+            words += ["-p", p]
+        for kind, name in dict.fromkeys(t for l in self.lines for t in l["targets"]):
+            words += ["--test", name] if kind == "test" else ["--lib" if kind == "lib" else "--bins"]
+        return words
+
+    def flags(self, flags):
+        """`flags` (a group's cargo command) with its own selection replaced by the lines'."""
+        out, i = [], 0
+        while i < len(flags):
+            f = flags[i]
+            if f in SELECT_VALUE_FLAGS:
+                i += 2
+                continue
+            if f not in SELECT_FLAGS and f.split("=", 1)[0] not in SELECT_VALUE_FLAGS:
+                out.append(f)
+            i += 1
+        return out + self.select()
+
+    def note(self, pkg, kind, target, name, ok):
+        """A verdict of test `name` of that executable, from whatever the lines pick there."""
+        hit = False
+        for k, l in enumerate(self.lines):
+            if l["pkg"] != pkg or not any(a == kind and (b is None or b == target) for a, b in l["targets"]):
+                continue
+            for part in l["names"] or [""]:
+                if part == "" or (name == part if l["exact"] else part in name):
+                    self.ran.add((k, part))
+                    hit = True
+        if hit:
+            (self.passed if ok else self.failed).add(name)
+
+    def picks(self, item, names):
+        """The names of `item` (an executable's listing) that the lines pick."""
+        out = []
+        for n in names:
+            for l in self.lines:
+                if l["pkg"] == item["pkg"] and any(
+                        a == item["kind"] and (b is None or b == item["name"]) for a, b in l["targets"]) and (
+                        not l["names"] or name_matches(n, l["names"], l["exact"])):
+                    out.append(n)
+                    break
+        return out
+
+    def write(self, done):
+        """The report, whole or not at all. The parts no test answered are `missing`."""
+        if not self.report:
+            return
+        missing = list(self.missing)
+        for k, l in enumerate(self.lines):
+            missing += [f"{l['line']}: {part}" for part in (l["names"] or [""]) if (k, part) not in self.ran]
+        body = {"done": done, "passed": sorted(self.passed - self.failed), "failed": sorted(self.failed),
+                "missing": missing if done else []}
+        tmp = self.report + ".tmp"
+        try:
+            with open(tmp, "w", encoding="utf-8") as f:
+                json.dump(body, f)
+            os.replace(tmp, self.report)
+        except OSError as e:
+            print(f"test-shard: cannot write {self.report}: {e}")
+
+
+def first_set(plan, groups, shards):
+    """The first list of this run, or None: none is named, the run is split, or it reruns tests by
+    name (the set has run in the run it follows)."""
+    lines = plan.get("first_lines") or []
+    if not lines or shards != 1 or any(g["exact"] and g["wanted"] for g in groups):
+        return None
+    return FirstSet(lines, plan.get("first_report"))
+
+
+def run_first(first, groups, root):
+    """Run the first list across every executable it names. Returns ((pkg, kind, target) to the
+    names run, executables that failed, names rerun in place). A red stops nothing."""
+    g = groups[0]
+    env = dict(g["env"])
+    # The run's build may have built the helper binaries of its own pick only.
+    if not needs_helpers(groups):
+        env.pop("MASON_TEST_HELPERS_BUILT", None)
+    ran, failed, retried = {}, [], 0
+    if not first.lines:
+        return ran, failed, retried
+    try:
+        items = list_executables(first.flags(g["flags"]), root, env)
+    except SystemExit as e:
+        print(f"{e}; the first list runs with the rest")
+        return ran, failed, retried
+    libtest, lt = g["libtest"], g["lt_flags"]
+    for item in items:
+        e = exe_env(item, env, libtest)
+        rc, out = run([item["exe"], "--list"], item["dir"], e)
+        names = listing(out) if rc == 0 else None
+        mine = first.picks(item, names or [])
+        if not mine:
+            continue
+        ran[(item["pkg"], item["kind"], item["name"])] = set(mine)
+        # Not cargo's `Running` line: what reads those takes the executable as finished.
+        emit(f"test-shard: first list: {item['pkg']} {item['name']}")
+        rc, out = run([item["exe"], "--exact"] + mine + lt, item["dir"], e, exe_limit(), echo=emit)
+        ok = set(re.findall(r"^test (.+?) \.\.\. ok" + TIMED + "$", out, re.M))
+        red = failed_names(out)
+        if rc != 0:
+            emit(f"error: test failed, to rerun pass `-p {item['pkg']} --test {item['name']}` (exit status {rc})"
+                 + (f" (timed out after {exe_limit():g} s)" if rc == 124 and exe_limit() else ""))
+            failed.append(item["name"])
+            if rc != 124 and 0 < len(red) <= IN_PLACE_MAX:
+                retried += rerun_in_place(item, red, lt, e, exe_limit())
+        for n in mine:
+            if n in ok or n in red:
+                first.note(item["pkg"], item["kind"], item["name"], n, n in ok)
+    return ran, failed, retried
+
+
 def main():
     if os.environ.get("MASON_TEST_ENGINE") == "nextest":
         # #3347, decision 3137: the same command line, run by cargo-nextest. This file stays the
@@ -812,6 +984,8 @@ def main():
     # A name filter that matched a listed test in any binary this shard listed, per group.
     for g in groups:
         g["matched"] = set()
+    # Before any build of the run's own: the report is there for as long as the set runs.
+    first_of = None if args.prebuilt else first_set(plan, groups, shards)
     # Executables of every group, once each (decision 2924). Cargo refuses `--doc` with --no-run
     # and with a target selector.
     prebuilt = args.prebuilt if not all(g["doc_only"] for g in groups) else None
@@ -844,6 +1018,12 @@ def main():
         print("test-shard: no test executable found", file=sys.stderr)
         return 1
     failed, ran_exes, kept_total, retried = [], 0, 0, 0
+    ran_first = {}
+    if first_of:
+        ran_first, failed, retried = run_first(first_of, groups, root)
+        first_of.write(True)
+        ran_exes += len(ran_first)
+        kept_total += sum(len(v) for v in ran_first.values())
     for item in items:
         gs = [groups[k] for k in item.get("groups", [0]) if k < len(groups)] or [groups[0]]
         g0 = gs[0]
@@ -885,6 +1065,9 @@ def main():
             if skip:
                 credited_total += sum(1 for n in mine if n in skip)
                 mine = [n for n in mine if n not in skip]
+            done = ran_first.get((item["pkg"], item.get("kind"), item["name"]))
+            if done:
+                mine = [n for n in mine if n not in done]
             if not mine:
                 continue
             kept = len(mine)

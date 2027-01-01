@@ -73,6 +73,7 @@ pub use self::kept::*;
 pub use self::ledger_group::*;
 pub use self::narrow::*;
 pub(crate) use self::once::run_once;
+pub(crate) use self::prebuild::runs_off;
 pub use self::prebuild::Prebuilt;
 pub(crate) use self::prebuild::{build_first, built_tree, forget_other_builds, note_built};
 use self::prebuild::{built_here, compile_slot, Unbuilt};
@@ -514,6 +515,41 @@ pub struct Members {
     /// For a batch stacked on another (task 1385): says why its result no longer counts, once
     /// it does not. Its runs are then stopped, and the batch throws them away.
     pub superseded: Option<crate::hostedcheck::StopFn>,
+    /// The regression set, while the batch's `cargo-workspace` run is to run it before its
+    /// other tests (s4984). Land now waits for that part.
+    pub first: Option<Arc<FirstSet>>,
+}
+
+/// Tests a batch's `cargo-workspace` run on this Mac runs before all others (decision 4737):
+/// the lines of `.mason/regression-tests.txt`, and the file the runner says in what became of
+/// them (`scripts/test-shard.py`).
+#[derive(Debug)]
+pub struct FirstSet {
+    pub lines: Vec<String>,
+    pub report: PathBuf,
+}
+
+/// What the runner wrote of a [`FirstSet`].
+#[derive(Debug, Default, serde::Deserialize)]
+#[serde(default)]
+pub struct FirstReport {
+    /// The set has run; `false` while it is running.
+    pub done: bool,
+    pub passed: Vec<String>,
+    pub failed: Vec<String>,
+    /// Lines, or names of lines, that no test ran for.
+    pub missing: Vec<String>,
+}
+
+impl FirstSet {
+    /// The runner's report; `None` when no run that takes the list has started.
+    pub fn read(&self) -> Option<FirstReport> {
+        serde_json::from_str(&std::fs::read_to_string(&self.report).ok()?).ok()
+    }
+
+    fn running(&self) -> bool {
+        self.read().is_some_and(|r| !r.done)
+    }
 }
 
 impl Members {
@@ -524,6 +560,7 @@ impl Members {
             project: String::new(),
             stopped: Default::default(),
             superseded: None,
+            first: None,
         }
     }
 
@@ -635,7 +672,10 @@ impl Members {
     /// minimum by name.
     pub fn stop_running(&self, d: &Daemon, suite: &str) -> Option<String> {
         self.stop(d, suite).or_else(|| {
-            if suite == REGRESSION_SUITE && !self.minimum_bypassed(d) {
+            // So is the part of the cargo run that runs the set (s4984).
+            let set = suite == REGRESSION_SUITE
+                || (suite == CARGO_SUITE && self.first.as_ref().is_some_and(|f| f.running()));
+            if set && !self.minimum_bypassed(d) {
                 return None;
             }
             self.land_now(d)
@@ -1066,12 +1106,23 @@ fn run_suite_observed(
 }
 
 /// The names a run leaves out, written to `file` in the form of `.mason/run.json`: `skip` for
-/// those of `left` in `passed`, `leave` for the rest. Read by `scripts/test-shard.py`. The file
-/// appears whole or not at all.
-fn write_left_list(file: &Path, passed: &[String], left: &[String]) -> std::io::Result<()> {
+/// those of `left` in `passed`, `leave` for the rest; and the tests it runs before all others
+/// (`first_lines`, `first_report`). Read by `scripts/test-shard.py`. The file appears whole or
+/// not at all.
+fn write_left_list(
+    file: &Path,
+    passed: &[String],
+    left: &[String],
+    first: Option<&FirstSet>,
+) -> std::io::Result<()> {
     let passed_set: std::collections::BTreeSet<&String> = passed.iter().collect();
     let leave: Vec<&String> = left.iter().filter(|n| !passed_set.contains(n)).collect();
-    let text = serde_json::json!({"skip": passed, "leave": leave}).to_string();
+    let mut list = serde_json::json!({"skip": passed, "leave": leave});
+    if let Some(f) = first {
+        list["first_lines"] = serde_json::json!(f.lines);
+        list["first_report"] = serde_json::json!(f.report);
+    }
+    let text = list.to_string();
     if let Some(dir) = file.parent() {
         std::fs::create_dir_all(dir)?;
     }
@@ -1225,15 +1276,27 @@ fn run_suite_credited(
     }
     // A landing command without the names left out: the run on this Mac reads them from a file.
     // A run without the known-red tests is the whole suite and leaves nothing else out.
-    let left_file = suite
+    let left_passed = suite
         .left_by_file
         .as_deref()
-        .filter(|_| !suite.left_out.is_empty() && skipped_cmd.is_none())
-        .and_then(|passed| {
+        .filter(|_| !suite.left_out.is_empty() && skipped_cmd.is_none());
+    // The regression set, for a batch's cargo run through the script that reads the file.
+    let first = who.members.first.as_deref().filter(|_| {
+        who.task.is_none()
+            && suite.name == CARGO_SUITE
+            && skipped_cmd.is_none()
+            && suite.command.contains("test-shard.py")
+    });
+    let left_file = (left_passed.is_some() || first.is_some())
+        .then(|| {
             let file = who
                 .log_dir
                 .join(format!("{}-{}.left.json", who.id_prefix, suite.name));
-            write_left_list(&file, passed, &suite.left_out)
+            let left: &[String] = match left_passed {
+                Some(_) => &suite.left_out,
+                None => &[],
+            };
+            write_left_list(&file, left_passed.unwrap_or_default(), left, first)
                 .map_err(|e| {
                     tracing::warn!(
                         suite = %suite.name,
@@ -1243,7 +1306,8 @@ fn run_suite_credited(
                 })
                 .ok()
                 .map(|()| file)
-        });
+        })
+        .flatten();
     let run_env: Vec<(String, String)> = {
         let mut e = who.env.clone();
         if let Some(v) = credit.as_ref().and_then(|p| p.skip_env()) {
@@ -1395,7 +1459,7 @@ fn run_suite_credited(
                 // more of them does not stand for this one.
                 skips: if skipped_cmd.is_some() {
                     quarantined.clone()
-                } else if left_file.is_some() {
+                } else if left_file.is_some() && left_passed.is_some() {
                     suite.left_out.clone()
                 } else {
                     vec![]

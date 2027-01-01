@@ -128,7 +128,11 @@ fn list_file(log: &Path) -> (Vec<String>, Vec<String>) {
 /// A stand-in for a suite that goes through `scripts/test-shard.py`: it keeps the list file it
 /// was pointed at as `<log>.list`, then does what `run.sh` does.
 const SHARD: &str = r##"#!/bin/sh
-[ -n "$MASON_RUN_JSON" ] && cp "$MASON_RUN_JSON" "$1.list"
+if [ -n "$MASON_RUN_JSON" ]; then
+  cp "$MASON_RUN_JSON" "$1.list"
+  r=$(sed -n 's/.*"first_report":"\([^"]*\)".*/\1/p' "$MASON_RUN_JSON")
+  [ -n "$r" ] && [ -e "$1.first" ] && cp "$1.first" "$r"
+fi
 exec sh run.sh "$@"
 "##;
 
@@ -213,6 +217,15 @@ timeout = "5s"
 "#,
         log = log.display()
     );
+    // A `regression` suite with the shard script's stand-in: the suite is the one the daemon
+    // gives a first list.
+    let cargo = match reg {
+        Some(_) if script == "test-shard.py" => "cargo-workspace",
+        _ => "cargo",
+    };
+    let definition = definition
+        .replace("[suite.cargo]", &format!("[suite.{cargo}]"))
+        .replace("[\"cargo\"]", &format!("[\"{cargo}\"]"));
     let definition = match reg {
         Some(r) => format!(
             "{definition}\n[suite.regression]\ncommand = \"sh reg.sh {} {}\"\nparser = \"regex\"\n\
@@ -233,7 +246,7 @@ timeout = "5s"
         definition
     };
     let landing = format!(
-        "window = \"5s\"\nmax_size = {members}\n{top}[[tier]]\nname = \"batch\"\nsuites = [\"cargo\"]\n\
+        "window = \"5s\"\nmax_size = {members}\n{top}[[tier]]\nname = \"batch\"\nsuites = [\"{cargo}\"]\n\
          narrow = true\n{ladder}"
     );
     let manifest =
@@ -1027,6 +1040,29 @@ fn with_regression(reg: Reg, ladder: &str, seed: impl FnOnce(&W, TaskId)) -> (Wo
     (t, task)
 }
 
+/// A world whose cargo run is given the regression set to run first, and says `report` of it
+/// (nothing when `None`). `hook` is shell the first cargo run sources.
+fn with_first(report: Option<&str>, hook: Option<&str>) -> (World, TaskId) {
+    let reg = Reg {
+        out: BOTH_OK,
+        fold: false,
+    };
+    let t = world_full("", 1, "", "", json!([]), Some(&reg), "test-shard.py");
+    if let Some(r) = report {
+        std::fs::write(t.log.with_extension("first"), r).unwrap();
+    }
+    if let Some(h) = hook {
+        std::fs::write(t.log.with_extension("print"), "").unwrap();
+        std::fs::write(t.log.with_extension("hook1"), h).unwrap();
+    }
+    let a = changed(A, "fa");
+    let task =
+        t.w.task_with("one", &[("crates/a/src/lib.rs", &a)], |_, _| {});
+    (t, task)
+}
+
+const SET_PASSED: &str = r#"{"done":true,"passed":["a_one","a_two"],"failed":[],"missing":[]}"#;
+
 /// The first run of the cargo suite.
 fn first_cargo(t: &World) -> String {
     let ran = ran(&t.log);
@@ -1058,6 +1094,22 @@ fn a_regression_test_the_regression_suite_passed_is_not_run_again_in_the_same_ro
         "{n}"
     );
     assert!(!n.contains("a member already passed"), "{n}");
+
+    // Decision 4737: a cargo run through the shard script holds the set itself, and no stage
+    // of its own runs.
+    let (t, task) = with_first(Some(SET_PASSED), None);
+    land(&t, task);
+    let n = notes(&t.w);
+    assert_eq!(regression_runs(&t), 0, "{:?}\n{n}", ran(&t.log));
+    assert_eq!(ran(&t.log).len(), 1, "{:?}\n{n}", ran(&t.log));
+    let list: Value =
+        serde_json::from_str(&std::fs::read_to_string(t.log.with_extension("list")).unwrap())
+            .unwrap();
+    assert_eq!(list["first_lines"], json!(["-p a --lib -- a_one a_two"]));
+    assert!(
+        n.contains("regression: 2 test(s) passed as the first part of the cargo-workspace run"),
+        "{n}"
+    );
 }
 
 #[test]
@@ -1104,6 +1156,35 @@ fn a_regression_test_that_failed_or_was_cut_still_runs_in_the_cargo_suite() {
             ran(&t.log)
         );
     }
+    // A set the cargo run says too little of (a name that did not run, no report, a red the
+    // run does not name) runs by itself after it.
+    for report in [
+        Some(r#"{"done":true,"passed":["a_one"],"missing":["-p a --lib: a_two"]}"#),
+        None,
+        Some(r#"{"done":true,"passed":["a_one"],"failed":["a_two"]}"#),
+    ] {
+        let (t, task) = with_first(report, None);
+        land(&t, task);
+        let ran = ran(&t.log);
+        assert_eq!(
+            regression_runs(&t),
+            1,
+            "{report:?}: {ran:?}\n{}",
+            notes(&t.w)
+        );
+        assert_eq!(ran.last().map(String::as_str), Some("reg"), "{report:?}");
+    }
+    // A red of the set is rerun by the cargo run, by its name alone: passing there it passed,
+    // and the set does not run again.
+    let failed = r#"{"done":true,"passed":["a_one"],"failed":["a_two"]}"#;
+    let (t, task) = with_first(Some(failed), Some("flaky=a_two\n"));
+    land(&t, task);
+    let n = notes(&t.w);
+    assert_eq!(regression_runs(&t), 0, "{:?}\n{n}", ran(&t.log));
+    assert!(
+        n.contains("regression: 2 test(s) passed as the first part"),
+        "{n}"
+    );
 }
 
 #[test]
