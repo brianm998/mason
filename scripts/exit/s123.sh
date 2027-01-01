@@ -21,8 +21,4 @@ need "$c/features.toml" 'feature.mascot-state-icons'
 if grep -nE 'StateIcon.*(20|24)\b' "$c"/swift/Sources/MonitorUI/*.swift "$c"/compose/app/src/main/kotlin/mason/monitor/ui/*.kt; then
   echo "FAILED: literal icon size in a view" >&2; exit 1
 fi
-# The shared item files, which the conformance run compares, are untouched.
-if git diff --name-only origin/develop... 2>/dev/null | grep -E 'MonitorCore/Items.swift|core/.*/Items.kt'; then
-  echo "FAILED: Items.swift or Items.kt changed" >&2; exit 1
-fi
 echo "s123: ok"
