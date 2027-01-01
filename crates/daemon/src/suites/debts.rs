@@ -2470,7 +2470,7 @@ fn names_after(notes: &[String], marker: &str) -> Vec<String> {
 }
 
 /// Tests a run saw fail and then pass on a rerun.
-fn flaky_names(notes: &[String]) -> Vec<String> {
+pub(crate) fn flaky_names(notes: &[String]) -> Vec<String> {
     let mut v = names_after(notes, "flaky, passed on an immediate rerun: ");
     v.extend(names_after(notes, "flaky, passed on an in-place rerun: "));
     v.sort();

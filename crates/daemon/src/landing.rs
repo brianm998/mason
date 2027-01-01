@@ -8201,6 +8201,8 @@ impl Runner {
             group_reds: Default::default(),
             searching: Default::default(),
             regression_passed: Default::default(),
+            first_set: Default::default(),
+            set_red: Default::default(),
             forced_why: Default::default(),
             forced_run: Default::default(),
             red_light: Default::default(),
@@ -8289,6 +8291,22 @@ struct RegressionPass {
 }
 
 /// The tree at the head of `wt`.
+/// Add what the `regression` suite alone found (`set`) to the run of the other suites, its
+/// notes first.
+fn add_regression_run(r: &mut crate::suites::OverRun, set: crate::suites::OverRun) {
+    r.green &= set.green;
+    r.failed.extend(set.failed);
+    r.failing.extend(set.failing);
+    r.unfinished.extend(set.unfinished);
+    r.timed_out.extend(set.timed_out);
+    r.cut_logs.extend(set.cut_logs);
+    r.passed.extend(set.passed);
+    r.network = r.network.take().or(set.network);
+    r.test_report.reds.extend(set.test_report.reds);
+    r.test_report.passes.extend(set.test_report.passes);
+    r.notes.splice(0..0, set.notes);
+}
+
 fn head_tree(wt: &Path) -> Option<String> {
     let tree = git::run(wt, &["rev-parse", "HEAD^{tree}"]).ok()?;
     Some(tree.trim().to_string())
@@ -8366,6 +8384,10 @@ struct Runner {
     /// What the `regression` suite last ran green (#4464): the cargo run of the same round on
     /// the same tree does not run it again.
     regression_passed: Mutex<Option<RegressionPass>>,
+    /// The regression set while a `cargo-workspace` run is to run it first (decision 4737).
+    first_set: Mutex<Option<Arc<crate::suites::FirstSet>>>,
+    /// A test of the set failed in that run, which names it: Land now does not pass it.
+    set_red: std::sync::atomic::AtomicBool,
     /// Why the batch tier runs whole for this batch (`whole_every`, #2388), once a run was forced.
     forced_why: Mutex<Option<String>>,
     /// Set by `narrowed_def` when the run being set up is a forced whole one.
@@ -16247,6 +16269,11 @@ impl Runner {
         let mut m =
             crate::suites::Members::new(&self.member_tasks, def).in_project(&self.project().id);
         m.stopped = self.stopped.clone();
+        m.first = self
+            .first_set
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .clone();
         let live = self.live_members();
         if !live.is_empty() {
             m.tasks = live;
@@ -16343,7 +16370,9 @@ impl Runner {
             .is_some_and(|t| t.suites.iter().any(|s| failed.contains(s)))
         {
             Some("a red lint")
-        } else if failed.contains(crate::suites::REGRESSION_SUITE)
+        } else if (failed.contains(crate::suites::REGRESSION_SUITE)
+            || (failed.contains(crate::suites::CARGO_SUITE)
+                && self.set_red.load(std::sync::atomic::Ordering::SeqCst)))
             && !self.members(def).minimum_bypassed(&self.d)
         {
             Some("a red regression set")
@@ -17002,9 +17031,11 @@ impl Runner {
             .collect()
     }
 
-    /// The batch's suites, the regression set first and on its own: its waits are the
-    /// minimum's, so a Land now meanwhile neither drops it nor runs it twice. The other suites
-    /// run even when it is red: a rerun reruns only the red ones, and counts the rest as run.
+    /// The batch's suites and its regression set. Where the round runs `cargo-workspace` on
+    /// this Mac, that run is given the set to run before its other tests (decision 4737);
+    /// anywhere else the set is first and on its own. The set's waits are the minimum's either
+    /// way, so a Land now meanwhile neither drops it nor runs it twice. The other suites run
+    /// even when it is red: a rerun reruns only the red ones, and counts the rest as run.
     fn run_batch_suites(
         &self,
         def: &mason_definition::Definition,
@@ -17015,38 +17046,184 @@ impl Runner {
         prefix: &str,
     ) -> crate::suites::OverRun {
         let name = crate::suites::REGRESSION_SUITE;
+        self.set_red
+            .store(false, std::sync::atomic::Ordering::SeqCst);
         if !suites.iter().any(|s| s == name) || def.testing.suite(name).is_none() {
             return self.run_local(def, &suites, wt, base, log_dir, prefix);
         }
         suites.retain(|s| s != name);
+        if let Some(set) = self.first_set(def, &suites, wt, log_dir, prefix) {
+            return self.run_with_set(def, suites, set, wt, base, log_dir, prefix);
+        }
         let tree = head_tree(wt);
-        let first = {
-            let _kept = KeptGuard::new(&self.kept, crate::remote::Kept::UntilBypass);
-            self.run_local(
-                def,
-                &[name.to_string()],
-                wt,
-                base,
-                log_dir,
-                &format!("{prefix}-min"),
-            )
-        };
+        let first = self.run_regression_alone(def, wt, base, log_dir, prefix);
         if self.forced() {
             return first;
         }
         self.note_regression(tree, &first);
         let mut r = self.run_local(def, &suites, wt, base, log_dir, prefix);
-        r.green &= first.green;
-        r.failed.extend(first.failed);
-        r.failing.extend(first.failing);
-        r.unfinished.extend(first.unfinished);
-        r.timed_out.extend(first.timed_out);
-        r.cut_logs.extend(first.cut_logs);
-        r.passed.extend(first.passed);
-        r.network = r.network.take().or(first.network);
-        r.test_report.reds.extend(first.test_report.reds);
-        r.test_report.passes.extend(first.test_report.passes);
-        r.notes.splice(0..0, first.notes);
+        add_regression_run(&mut r, first);
+        r
+    }
+
+    /// The `regression` suite by itself; Land now does not end its waits.
+    fn run_regression_alone(
+        &self,
+        def: &mason_definition::Definition,
+        wt: &Path,
+        base: &str,
+        log_dir: &Path,
+        prefix: &str,
+    ) -> crate::suites::OverRun {
+        let _kept = KeptGuard::new(&self.kept, crate::remote::Kept::UntilBypass);
+        self.run_local(
+            def,
+            &[crate::suites::REGRESSION_SUITE.to_string()],
+            wt,
+            base,
+            log_dir,
+            &format!("{prefix}-min"),
+        )
+    }
+
+    /// The set for the `cargo-workspace` run of `suites` to run first, when there is such a run
+    /// on this Mac: not on the quick route, not when testing was skipped, not under Land now,
+    /// and not when the set is already green on this tree.
+    fn first_set(
+        &self,
+        def: &mason_definition::Definition,
+        suites: &[String],
+        wt: &Path,
+        log_dir: &Path,
+        prefix: &str,
+    ) -> Option<Arc<crate::suites::FirstSet>> {
+        let cargo = crate::suites::CARGO_SUITE;
+        if !suites.iter().any(|s| s == cargo)
+            || self.link.quick()
+            || self.forced()
+            || self.land_now()
+        {
+            return None;
+        }
+        let suite = def.testing.suite(cargo)?;
+        let scripted = |c: &str| c.contains("test-shard.py");
+        if !(scripted(&suite.command) || suite.dev_command.as_deref().is_some_and(scripted))
+            || crate::suites::runs_off(&self.d, &self.project().id, prefix, suite)
+            || self.members(def).stop(&self.d, cargo).is_some()
+        {
+            return None;
+        }
+        let tree = head_tree(wt)?;
+        let green = self
+            .d
+            .store
+            .evidence(&tree, crate::suites::REGRESSION_SUITE);
+        if matches!(green, Ok(Some(_))) {
+            return None;
+        }
+        let lines: Vec<String> = std::fs::read_to_string(wt.join(crate::scope::REGRESSION_FILE))
+            .ok()?
+            .lines()
+            .map(|l| l.split('#').next().unwrap_or("").trim())
+            .filter(|l| !l.is_empty())
+            .map(String::from)
+            .collect();
+        if lines.is_empty() {
+            return None;
+        }
+        let report = log_dir.join(format!("first-{prefix}-{tree}.json"));
+        let _ = std::fs::remove_file(&report);
+        Some(Arc::new(crate::suites::FirstSet { lines, report }))
+    }
+
+    /// Run `suites` with `set` first in the cargo run, and judge the `regression` suite by what
+    /// the runner says of it, whatever became of the rest of the run. Where it says too little,
+    /// the suite runs by itself after.
+    #[allow(clippy::too_many_arguments)]
+    fn run_with_set(
+        &self,
+        def: &mason_definition::Definition,
+        suites: Vec<String>,
+        set: Arc<crate::suites::FirstSet>,
+        wt: &Path,
+        base: &str,
+        log_dir: &Path,
+        prefix: &str,
+    ) -> crate::suites::OverRun {
+        let name = crate::suites::REGRESSION_SUITE;
+        let tree = head_tree(wt);
+        let slot = |v| *self.first_set.lock().unwrap_or_else(|e| e.into_inner()) = v;
+        slot(Some(set.clone()));
+        let mut r = self.run_local(def, &suites, wt, base, log_dir, prefix);
+        slot(None);
+        if self.forced() {
+            return r;
+        }
+        let report = set
+            .read()
+            .filter(|p| p.done && p.missing.is_empty() && !p.passed.is_empty())
+            .map(|mut p| {
+                // A red that passed the cargo run's own rerun passed.
+                let cargo: Vec<String> = r
+                    .notes
+                    .iter()
+                    .filter(|n| n.starts_with(crate::suites::CARGO_SUITE))
+                    .cloned()
+                    .collect();
+                let later = crate::suites::flaky_names(&cargo);
+                let (ok, red): (Vec<String>, Vec<String>) = std::mem::take(&mut p.failed)
+                    .into_iter()
+                    .partition(|t| later.contains(t));
+                p.passed.extend(ok);
+                p.failed = red;
+                p
+            });
+        match report {
+            Some(p) if p.failed.is_empty() => {
+                let n = p.passed.len();
+                if let Some(tree) = &tree {
+                    if let Err(e) =
+                        self.d
+                            .store
+                            .put_evidence(tree, name, n, n, 0, crate::daemon::now_ms())
+                    {
+                        tracing::warn!("could not record the regression set as passed: {e}");
+                    }
+                }
+                r.passed.insert(name.to_string(), p.passed);
+                let green = crate::suites::OverRun {
+                    green: true,
+                    passed: r.passed.clone(),
+                    ..Default::default()
+                };
+                self.note_regression(tree, &green);
+                r.notes.push(format!(
+                    "{name}: {n} test(s) passed as the first part of the {} run",
+                    crate::suites::CARGO_SUITE
+                ));
+            }
+            // A red the cargo run names is judged and rerun there, by its failing tests alone.
+            Some(p)
+                if r.failing
+                    .get(crate::suites::CARGO_SUITE)
+                    .is_some_and(|red| p.failed.iter().all(|t| red.contains(t))) =>
+            {
+                self.set_red
+                    .store(true, std::sync::atomic::Ordering::SeqCst);
+                r.notes.push(format!(
+                    "{name}: red in the first part of the {} run: {}",
+                    crate::suites::CARGO_SUITE,
+                    p.failed.join(", ")
+                ));
+            }
+            _ => {
+                let alone = self.run_regression_alone(def, wt, base, log_dir, prefix);
+                if !self.forced() {
+                    self.note_regression(tree, &alone);
+                }
+                add_regression_run(&mut r, alone);
+            }
+        }
         r
     }
 
