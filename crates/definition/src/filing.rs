@@ -316,6 +316,16 @@ what the task changes: a typo in one label is `smoke`; a change to landing's mer
 `full`. If it is not clear, ask before filing; a filer that cannot ask uses `medium`.
 See docs/testing-levels.md.
 
+FILES
+A task can carry files: a screenshot, a log, a design. If the request came with a
+screenshot or other file, pass it with --attach (repeatable):
+
+  mason task add --attach shot.png \"Title\" --body \"...\"
+
+The task starts once its files are stored, and its steps are told their paths. If the
+request names a file that did not arrive, ask for it before filing. Later files go on
+with `mason task attach <id> FILE...` (the owner only).
+
 ORDER
 Say a task waits for others:  mason task add --after 3,4 \"Title\"
 On a tracker, GitHub's \"blocked by\" relationship counts, and so does a body line
@@ -474,6 +484,7 @@ mod tests {
             "explored_entry",
             "ignored until you approve",
             "--after",
+            "--attach",
         ] {
             assert!(HELP.contains(must), "{must}");
         }

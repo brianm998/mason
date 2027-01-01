@@ -172,6 +172,72 @@ impl Daemon {
     }
 }
 
+impl Daemon {
+    /// `POST path` with `bytes` as the body (a file for a task): the client socket carries JSON
+    /// only, so this one request is plain HTTP on the loopback listener.
+    pub fn upload(&self, path: &str, bytes: &[u8]) -> Result<Value, CallError> {
+        use std::io::{Read, Write};
+        let io = |e: std::io::Error| CallError::Io(format!("cannot send the file to masond: {e}"));
+        let mut s = std::net::TcpStream::connect(("127.0.0.1", self.port)).map_err(io)?;
+        s.set_read_timeout(Some(Duration::from_secs(120)))
+            .map_err(io)?;
+        s.set_write_timeout(Some(Duration::from_secs(120)))
+            .map_err(io)?;
+        let (name, value) = if self.token.is_empty() {
+            ("x-mason-secret", &self.secret)
+        } else {
+            ("x-mason-run-token", &self.token)
+        };
+        let head = format!(
+            "POST {path} HTTP/1.1\r\nhost: 127.0.0.1:{}\r\n{name}: {value}\r\n\
+             content-type: application/octet-stream\r\ncontent-length: {}\r\n\
+             connection: close\r\n\r\n",
+            self.port,
+            bytes.len()
+        );
+        // A refusal may come before the body is read: the answer says why, not the write error.
+        let sent = s
+            .write_all(head.as_bytes())
+            .and_then(|()| s.write_all(bytes));
+        let mut raw = Vec::new();
+        let read = s.read_to_end(&mut raw);
+        answer(&raw).ok_or_else(|| {
+            sent.and(read.map(drop))
+                .err()
+                .map_or_else(|| CallError::Io("masond sent no answer".into()), io)
+        })?
+    }
+}
+
+/// The result an HTTP response carries; `None` when it is not one.
+fn answer(raw: &[u8]) -> Option<Result<Value, CallError>> {
+    let text = String::from_utf8_lossy(raw);
+    let (head, body) = text.split_once("\r\n\r\n")?;
+    let status: u16 = head.split_whitespace().nth(1)?.parse().ok()?;
+    let v: Option<Value> = serde_json::from_str(body).ok();
+    Some(if (200..300).contains(&status) {
+        Ok(v.unwrap_or(Value::Null))
+    } else {
+        let why = v
+            .and_then(|v| v["error"].as_str().map(String::from))
+            .unwrap_or_else(|| body.trim().to_string());
+        Err(CallError::Api(status, why))
+    })
+}
+
+/// `s` as one path segment or query value.
+pub fn percent_encode(s: &str) -> String {
+    s.bytes()
+        .map(|b| {
+            if b.is_ascii_alphanumeric() || b"-._~".contains(&b) {
+                (b as char).to_string()
+            } else {
+                format!("%{b:02X}")
+            }
+        })
+        .collect()
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -192,6 +258,19 @@ mod tests {
         std::fs::write(dir.path().join("owner.secret"), "abc\n").unwrap();
         let d = find(dir.path()).ok().unwrap();
         assert_eq!((d.port, d.secret.as_str()), (4000, "abc"));
+    }
+
+    #[test]
+    fn an_upload_answer_is_read_and_a_name_is_encoded() {
+        let ok = b"HTTP/1.1 200 OK\r\ncontent-length: 8\r\n\r\n{\"a\": 1}";
+        assert_eq!(answer(ok).unwrap().ok().unwrap()["a"], 1);
+        let no = b"HTTP/1.1 413 Payload Too Large\r\n\r\n{\"error\": \"25 MB\"}";
+        match answer(no).unwrap() {
+            Err(CallError::Api(413, m)) => assert_eq!(m, "25 MB"),
+            _ => panic!("a refusal is an error"),
+        }
+        assert!(answer(b"").is_none());
+        assert_eq!(percent_encode("a b (2)+.png"), "a%20b%20%282%29%2B.png");
     }
 
     #[test]

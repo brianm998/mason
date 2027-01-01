@@ -737,7 +737,7 @@ dependencies = [
 
 [[package]]
 name = "mason-adapter-api"
-version = "0.1.3"
+version = "0.1.4"
 dependencies = [
  "base64",
  "libc",
@@ -750,7 +750,7 @@ dependencies = [
 
 [[package]]
 name = "mason-adapters"
-version = "0.1.3"
+version = "0.1.4"
 dependencies = [
  "mason-adapter-api",
  "mason-core",
@@ -765,7 +765,7 @@ dependencies = [
 
 [[package]]
 name = "mason-conformance"
-version = "0.1.3"
+version = "0.1.4"
 dependencies = [
  "mason-core",
  "mason-plugins",
@@ -778,14 +778,14 @@ dependencies = [
 
 [[package]]
 name = "mason-core"
-version = "0.1.3"
+version = "0.1.4"
 dependencies = [
  "mason-workspace-hack",
 ]
 
 [[package]]
 name = "mason-daemon"
-version = "0.1.3"
+version = "0.1.4"
 dependencies = [
  "axum",
  "base64",
@@ -842,7 +842,7 @@ dependencies = [
 
 [[package]]
 name = "mason-definition"
-version = "0.1.3"
+version = "0.1.4"
 dependencies = [
  "mason-adapter-api",
  "mason-core",
@@ -857,7 +857,7 @@ dependencies = [
 
 [[package]]
 name = "mason-devices"
-version = "0.1.3"
+version = "0.1.4"
 dependencies = [
  "mason-adapter-api",
  "mason-workspace-hack",
@@ -867,7 +867,7 @@ dependencies = [
 
 [[package]]
 name = "mason-engine"
-version = "0.1.3"
+version = "0.1.4"
 dependencies = [
  "mason-core",
  "mason-workspace-hack",
@@ -876,7 +876,7 @@ dependencies = [
 
 [[package]]
 name = "mason-it-modules"
-version = "0.1.3"
+version = "0.1.4"
 dependencies = [
  "mason-modlist",
  "mason-workspace-hack",
@@ -884,7 +884,7 @@ dependencies = [
 
 [[package]]
 name = "mason-landing"
-version = "0.1.3"
+version = "0.1.4"
 dependencies = [
  "libc",
  "mason-platform",
@@ -897,7 +897,7 @@ dependencies = [
 
 [[package]]
 name = "mason-modlist"
-version = "0.1.3"
+version = "0.1.4"
 dependencies = [
  "mason-workspace-hack",
  "tempfile",
@@ -905,7 +905,7 @@ dependencies = [
 
 [[package]]
 name = "mason-onboard"
-version = "0.1.3"
+version = "0.1.4"
 dependencies = [
  "mason-adapter-api",
  "mason-adapters",
@@ -922,7 +922,7 @@ dependencies = [
 
 [[package]]
 name = "mason-pipeline"
-version = "0.1.3"
+version = "0.1.4"
 dependencies = [
  "mason-adapter-api",
  "mason-adapters",
@@ -945,7 +945,7 @@ dependencies = [
 
 [[package]]
 name = "mason-platform"
-version = "0.1.3"
+version = "0.1.4"
 dependencies = [
  "mason-workspace-hack",
  "nix",
@@ -955,7 +955,7 @@ dependencies = [
 
 [[package]]
 name = "mason-plugins"
-version = "0.1.3"
+version = "0.1.4"
 dependencies = [
  "mason-adapter-api",
  "mason-workspace-hack",
@@ -966,7 +966,7 @@ dependencies = [
 
 [[package]]
 name = "mason-protocol"
-version = "0.1.3"
+version = "0.1.4"
 dependencies = [
  "mason-workspace-hack",
  "pbjson",
@@ -981,7 +981,7 @@ dependencies = [
 
 [[package]]
 name = "mason-releases"
-version = "0.1.3"
+version = "0.1.4"
 dependencies = [
  "mason-workspace-hack",
  "regex",
@@ -991,7 +991,7 @@ dependencies = [
 
 [[package]]
 name = "mason-resources"
-version = "0.1.3"
+version = "0.1.4"
 dependencies = [
  "mason-workspace-hack",
  "tempfile",
@@ -999,7 +999,7 @@ dependencies = [
 
 [[package]]
 name = "mason-scheduler"
-version = "0.1.3"
+version = "0.1.4"
 dependencies = [
  "mason-workspace-hack",
  "proptest",
@@ -1007,7 +1007,7 @@ dependencies = [
 
 [[package]]
 name = "mason-step-host"
-version = "0.1.3"
+version = "0.1.4"
 dependencies = [
  "mason-platform",
  "mason-workspace-hack",
@@ -1017,7 +1017,7 @@ dependencies = [
 
 [[package]]
 name = "mason-store"
-version = "0.1.3"
+version = "0.1.4"
 dependencies = [
  "mason-core",
  "mason-engine",
@@ -1029,7 +1029,7 @@ dependencies = [
 
 [[package]]
 name = "mason-telemetry"
-version = "0.1.3"
+version = "0.1.4"
 dependencies = [
  "mason-core",
  "mason-engine",
@@ -1040,7 +1040,7 @@ dependencies = [
 
 [[package]]
 name = "mason-testing"
-version = "0.1.3"
+version = "0.1.4"
 dependencies = [
  "mason-workspace-hack",
  "proptest",
@@ -1050,7 +1050,7 @@ dependencies = [
 
 [[package]]
 name = "mason-workspace-hack"
-version = "0.1.3"
+version = "0.1.4"
 dependencies = [
  "bitflags 2.13.2",
  "digest",

@@ -18,6 +18,18 @@ regex = true
 reason = "the Pages workflow runs configure-pages pinned to a commit SHA"
 
 [[row]]
+id = "pages_release_does_not_deploy_from_the_tag"
+glob = ".github/workflows/pages.yml"
+must_contain = "if: github.event_name != 'release'"
+reason = "the github-pages environment rejects a tag, so a release run must not deploy"
+
+[[row]]
+id = "pages_release_redeploys_from_develop"
+glob = ".github/workflows/pages.yml"
+must_contain = "gh workflow run pages.yml --ref develop"
+reason = "a published release deploys the download page by starting the workflow on develop"
+
+[[row]]
 id = "ios_testflight_no_event_name"
 glob = ".github/workflows/ios-testflight.yml"
 must_not_contain = "github.event_name"

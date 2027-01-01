@@ -107,6 +107,11 @@ mason: command-line client for the MASON pipeline
                             how much testing it needs (none: lint and build only; smoke: plus
                             the smoke set; medium: the default, selected tests; full: full
                             regression); the override (owner only) makes the level exact
+  mason task add <title> ... --attach FILE   a screenshot or other file for it (repeatable, owner
+                         only); the task starts once the files are stored
+  mason task attach <id> FILE...      add files to a task (owner only; 25 MB each, 20 a task);
+                                      its steps are told their paths
+  mason task detach <id> NAME         remove an attached file (owner only)
   mason task testing <id> <none|smoke|medium|full> [--override]   owner: change it before testing
   mason task add <title> --owner-action ITEMS.json --body SUMMARY   an owner-action task
                          (owner only): a checklist of items {name, scope (repo, var,
@@ -547,6 +552,54 @@ fn die(msg: &str) -> ! {
 
 fn or_die<T>(r: Result<T, CallError>) -> T {
     r.unwrap_or_else(|e| die(&e.to_string()))
+}
+
+/// The files named for a task, each as the name it is stored under and its bytes. Ends the
+/// command when one cannot be read or is over a limit.
+fn read_attachments(paths: &[String]) -> Vec<(String, Vec<u8>)> {
+    use mason_daemon::attachments as at;
+    if paths.is_empty() {
+        return vec![];
+    }
+    if std::env::var("MASON_RUN_TOKEN").is_ok_and(|t| !t.trim().is_empty()) {
+        die("only the owner can attach files; a step's agent cannot");
+    }
+    if paths.len() > at::MAX_FILES {
+        die(&at::too_many());
+    }
+    paths
+        .iter()
+        .map(|p| {
+            let cannot = |e: std::io::Error| -> String { format!("cannot read {p}: {e}") };
+            let name = at::clean_name(p).unwrap_or_else(|e| die(&e.to_string()));
+            let meta = std::fs::metadata(p).unwrap_or_else(|e| die(&cannot(e)));
+            if !meta.is_file() {
+                die(&format!("{p} is not a file"));
+            }
+            if meta.len() > at::MAX_BYTES {
+                die(&at::too_large(&name));
+            }
+            (name, std::fs::read(p).unwrap_or_else(|e| die(&cannot(e))))
+        })
+        .collect()
+}
+
+/// Send one file to task `id`; `release` starts a task that was held for its files.
+fn upload(
+    d: &client::Daemon,
+    id: u64,
+    name: &str,
+    bytes: &[u8],
+    release: bool,
+) -> Result<Value, CallError> {
+    let release = if release { "&release=1" } else { "" };
+    d.upload(
+        &format!(
+            "/tasks/{id}/attachments?name={}{release}",
+            client::percent_encode(name)
+        ),
+        bytes,
+    )
 }
 
 /// The words after `mason task answer <id>` as one answer: `1,3` stays as
@@ -5033,10 +5086,16 @@ fn main() {
                             die("--run-on takes local, remote, favor-local or favor-remote (leave it out to follow the project or global mode)");
                         }
                     }
+                    let mut attach = vec![];
+                    while let Some(f) = a.opt("--attach") {
+                        attach.push(f);
+                    }
                     let title = a.pos().unwrap_or_else(|| {
                         die("give the task a title: mason task add \"Fix the thing\"")
                     });
                     finish(&a);
+                    // Every file is read and checked before anything is filed.
+                    let files = read_attachments(&attach);
                     let project = project.unwrap_or_else(|| {
                         let s = or_die(d.call("GET", "/status", None));
                         let ps: Vec<String> = s["projects"]
@@ -5063,12 +5122,29 @@ fn main() {
                     let r = if owner_action.is_some() {
                         or_die(d.call("POST", "/tasks", Some(&req)))
                     } else {
-                        or_die(d.call("POST", "/tasks", Some(&json!({"project": project, "title": title, "body": body, "priority": priority, "proposed": proposed, "explored": explored, "after": after, "run_on": run_on, "strict_after": strict_after, "testing": testing, "testing_override": testing_override}))))
+                        or_die(d.call("POST", "/tasks", Some(&json!({"project": project, "title": title, "body": body, "priority": priority, "proposed": proposed, "explored": explored, "after": after, "run_on": run_on, "strict_after": strict_after, "testing": testing, "testing_override": testing_override, "hold_for_attachments": !files.is_empty()}))))
                     };
+                    let id = r["task"].as_u64().unwrap_or(0);
+                    for (i, (name, bytes)) in files.iter().enumerate() {
+                        // The last one releases the task the daemon held back for them.
+                        if let Err(e) = upload(&d, id, name, bytes, i + 1 == files.len()) {
+                            let then = if owner_action.is_some() {
+                                String::new()
+                            } else {
+                                format!(" It is left proposed: attach the rest with `mason task attach {id} FILE`, then `mason task approve {id}`.")
+                            };
+                            die(&format!(
+                                "filed task #{id}, but {name:?} was not stored: {e}.{then}"
+                            ));
+                        }
+                    }
                     if json_out {
                         return println!("{r:#}");
                     }
                     println!("Filed task #{} in {project}", r["task"]);
+                    for (name, _) in &files {
+                        println!("attached {name}");
+                    }
                     if let Some(w) = r["warning"].as_str() {
                         println!("warning: {w}");
                     }
@@ -5469,6 +5545,13 @@ fn main() {
                             second["state"].as_str().unwrap_or("?"),
                             secs("elapsed_ms"),
                             second["tokens"].as_u64().unwrap_or(0),
+                        );
+                    }
+                    for f in t["attachments"].as_array().into_iter().flatten() {
+                        println!(
+                            "  attached  {} ({} bytes)",
+                            f["path"].as_str().unwrap_or("?"),
+                            f["bytes"]
                         );
                     }
                     for n in t["owner_notes"].as_array().into_iter().flatten() {
@@ -6310,6 +6393,34 @@ fn main() {
                     finish(&a);
                     or_die(d.call("POST", &format!("/tasks/{id}/overrides"), Some(&json!({"key": key, "value": value, "owner": std::env::var("USER").unwrap_or_else(|_| "owner".into())}))));
                     println!("Task #{id}: {key} = {value}");
+                }
+                "attach" => {
+                    let id = task_id(&mut a);
+                    let mut paths = vec![];
+                    while let Some(p) = a.pos() {
+                        paths.push(p);
+                    }
+                    finish(&a);
+                    if paths.is_empty() {
+                        die("which files? mason task attach <id> FILE...");
+                    }
+                    for (name, bytes) in read_attachments(&paths) {
+                        let r = upload(&d, id, &name, &bytes, false)
+                            .unwrap_or_else(|e| die(&format!("{name:?} was not stored: {e}")));
+                        println!(
+                            "Task #{id}: attached {}",
+                            r["attachment"]["name"].as_str().unwrap_or(&name)
+                        );
+                    }
+                }
+                "detach" => {
+                    let id = task_id(&mut a);
+                    let name = a.pos().unwrap_or_else(|| die("which file? give its name"));
+                    finish(&a);
+                    act_as_owner();
+                    let path = format!("/tasks/{id}/attachments/{}", client::percent_encode(&name));
+                    or_die(d.call("DELETE", &path, None));
+                    println!("Task #{id}: removed {name}");
                 }
                 "note" => {
                     let id = task_id(&mut a);

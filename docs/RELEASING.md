@@ -142,5 +142,6 @@ to notarize and staple through `scripts/package/notarize.sh`. No entitlements ar
 ## Download page
 
 The page at `site/` reads `release.json`, a copy of the latest release that the `pages` workflow
-makes at deploy. The workflow re-runs on every published release, so the copy follows each
-release. Only when the copy is missing does the page call the GitHub API from the browser.
+makes at deploy. Publishing a release starts a deploy from `develop`, so the copy follows each
+release (the release run itself does not deploy: the `github-pages` environment accepts only
+`develop`). To start a deploy by hand: `gh workflow run pages.yml --ref develop`. Only when the copy is missing does the page call the GitHub API from the browser.
