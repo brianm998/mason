@@ -287,6 +287,8 @@ async fn lease_open(Shared(d): Shared<Arc<Daemon>>, Json(b): Json<Value>) -> Res
     // Who is really waiting (s552): `person` or any other origin (`agent`, `hook`, `task`,
     // `no-terminal`, ...). A request that names none is a person's, as before.
     let origin = b["origin"].as_str().map(str::to_string);
+    // The run needs the machine to itself (#5011).
+    let quiet = b["quiet"].as_bool().unwrap_or(false);
     // A request made again after a restart (#3989) keeps its place, within the broker's bound.
     let resume = &b["resume"];
     let since = resume["lease"]
@@ -326,6 +328,9 @@ async fn lease_open(Shared(d): Shared<Arc<Daemon>>, Json(b): Json<Value>) -> Res
                 }
                 d2.broker.lease_set_pid(id, pid);
                 d2.broker.lease_set_origin(id, &shown);
+                if quiet {
+                    d2.broker.lease_set_quiet(id);
+                }
                 remember_uses(&d2, id, uses);
                 id
             })
@@ -364,6 +369,9 @@ async fn lease_open(Shared(d): Shared<Arc<Daemon>>, Json(b): Json<Value>) -> Res
             remember_uses(&d2, id, uses);
             d2.broker.lease_set_pid(id, pid);
             d2.broker.lease_set_origin(id, &shown);
+            if quiet {
+                d2.broker.lease_set_quiet(id);
+            }
             if let (Some(t), Some(_)) = (task, standing) {
                 d2.broker.lease_set_task(id, TaskId(t));
             }
@@ -548,6 +556,7 @@ async fn lease_release(
             }
             let task = d2.broker.lease_task(id);
             let stopped = d2.broker.take_stopped(id);
+            let shared = d2.broker.take_shared(id);
             let had = match d2.broker.lease_close_external(id) {
                 Ok(had) => had,
                 Err(_) => return None,
@@ -556,18 +565,18 @@ async fn lease_release(
             // An agent that gave its session back for the command takes one before the
             // command returns to it (decision 1485).
             let resume = task.filter(|t| d2.resume_after_run(*t)).map(|t| t.0);
-            Some((had, resume, stopped))
+            Some((had, resume, stopped, shared))
         })
         .await
         .map_err(pool_err)?;
-    let Some((had, resume, stopped)) = closed else {
+    let Some((had, resume, stopped, shared)) = closed else {
         return Err(fail(
             StatusCode::CONFLICT,
             "that lease is not a `mason run` lease; nothing was released",
         ));
     };
     Ok(Json(
-        json!({"released": had, "resume_task": resume, "stopped": stopped}),
+        json!({"released": had, "resume_task": resume, "stopped": stopped, "shared": shared}),
     ))
 }
 
