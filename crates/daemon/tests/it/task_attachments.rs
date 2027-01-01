@@ -256,7 +256,13 @@ fn a_task_filed_with_files_does_not_start_before_they_are_stored() {
     let d = start(&s);
     let filing = json!({"project": "scratch", "title": "With files", "body": "Do it.",
                         "explored": true, "hold_for_attachments": true});
-    let (code, body) = call(&d, "POST", "owner", "/tasks", filing.to_string().into_bytes());
+    let (code, body) = call(
+        &d,
+        "POST",
+        "owner",
+        "/tasks",
+        filing.to_string().into_bytes(),
+    );
     assert_eq!(code, 200, "{}", json_of(&body));
     let t = TaskId(json_of(&body)["task"].as_u64().unwrap());
     assert_eq!(task_of(&d, t).state, State::Proposed);
@@ -275,7 +281,10 @@ fn a_task_filed_with_files_does_not_start_before_they_are_stored() {
     assert_eq!(v["released"], true);
     wait_state(&d, t, State::Landed, 600);
     let prompt = std::fs::read_to_string(rec.path().join("dev")).unwrap();
-    assert!(prompt.contains("a.txt") && prompt.contains("b.txt"), "{prompt}");
+    assert!(
+        prompt.contains("a.txt") && prompt.contains("b.txt"),
+        "{prompt}"
+    );
 }
 
 #[test]
