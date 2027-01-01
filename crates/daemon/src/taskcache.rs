@@ -621,6 +621,27 @@ pub(crate) fn spawn_in_build_dir<T, E>(
     Ok(started)
 }
 
+/// [`spawn_in_build_dir`]'s preparation for a build directory no host serves (the coverage
+/// map's own), for a caller that builds there before it runs anything from it. Left while
+/// cargo is building in it. Also queues what a restart left renamed aside beside it.
+pub(crate) fn prepare_own_build_dir(
+    dir: &Path,
+    size: &dyn Fn(&Path) -> Option<u64>,
+) -> Option<Prepared> {
+    if let Some(parent) = dir.parent() {
+        resume_removals(parent);
+    }
+    prepare_unused(
+        dir,
+        crate::daemon::now_ms(),
+        DEPS_LIMIT_BYTES,
+        size,
+        false,
+        &|| false,
+        &mut remove_aside_in_background,
+    )
+}
+
 /// [`prepare_dir`], unless `dir` is in use: `built` says a build of the tree about to be used
 /// has passed, cargo's locks say a build is running, and `used` (asked only over the limit, when
 /// the directory would be renamed) says a command that may run its programs is. `None`: left.
@@ -834,6 +855,8 @@ pub fn sweep_runs(d: &Daemon, w: &mason_engine::World) -> usize {
     {
         resume_removals(&parent);
     }
+    // The coverage map's target directory is renamed aside there.
+    resume_removals(&d.cfg.data_dir.join("covmap"));
     build_dirs(d)
         .into_iter()
         .filter(|b| match b.kind {

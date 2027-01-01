@@ -1495,10 +1495,12 @@ pub(crate) type UntestedPick<'a> =
 /// it is ahead of debt repay work. `pick` chooses the definition and suites over the checkout.
 /// Returns as [`Runner::run_checkout`] does.
 #[allow(clippy::type_complexity)]
+#[allow(clippy::too_many_arguments)]
 pub(crate) fn run_untested(
     d: &Arc<Daemon>,
     pid: ProjectId,
     tasks: &[TaskId],
+    batch: u64,
     commit: &str,
     log_dir: &Path,
     label: &str,
@@ -1523,6 +1525,8 @@ pub(crate) fn run_untested(
         host,
     );
     r.member_tasks = tasks.to_vec();
+    r.flake_batch
+        .store(batch, std::sync::atomic::Ordering::SeqCst);
     r.run_checkout("untested", &def, commit, log_dir, label, &|wt| {
         pick(wt, &cfg, &def)
     })
@@ -8170,6 +8174,7 @@ impl Runner {
             dropped: Default::default(),
             runs: Default::default(),
             batch_id: Default::default(),
+            flake_batch: Default::default(),
             landed: Default::default(),
             steps: Default::default(),
             step_round: Default::default(),
@@ -8316,6 +8321,9 @@ struct Runner {
     /// Makes each suite run's host id its own: a host id names one run.
     runs: std::sync::atomic::AtomicU64,
     batch_id: std::sync::atomic::AtomicU64,
+    /// The batch whose landings a post-land or untested-landing run is checking, where that is
+    /// not this runner's own batch (0: it is). See [`Runner::flake_task`].
+    flake_batch: std::sync::atomic::AtomicU64,
     /// The batch has landed: what it runs from now on is a run after a landing.
     landed: std::sync::atomic::AtomicBool,
     /// The landing step the batch is in (#2657): reporting only.
@@ -10042,6 +10050,12 @@ impl Runner {
                 std::sync::atomic::Ordering::SeqCst,
             );
 
+            // Settled before the first suite runs: the first member that is in the union.
+            crate::autoquarantine::batch_flake_task(
+                &d.store,
+                batch_id,
+                active.first().map(|t| TaskId(t.id)),
+            );
             tested = active.iter().map(|t| (t.id, t.head.clone())).collect();
             // -- verify the union once
             let mut suites = if force {
@@ -10512,9 +10526,9 @@ impl Runner {
                     // Only a test the rerun saw pass is filed: one that a stopped suite never
                     // ran is no flake.
                     let seen = t.flaky_seen(&r1.test_report.passes);
-                    if let Some(first) = active.first().filter(|_| !seen.is_empty()) {
+                    if let Some(first) = self.flake_task().filter(|_| !seen.is_empty()) {
                         for (suite, test, task) in
-                            landing_triage::file_flaky(d, self.pid, first.id, &seen)
+                            landing_triage::file_flaky(d, self.pid, first.0, &seen)
                         {
                             self.say(&format!(
                                 "batch #{batch_id}: {suite} {test} is flaky: {}",
@@ -18490,6 +18504,19 @@ impl Runner {
         )
     }
 
+    /// What a flake seen in the runs of this batch is recorded under
+    /// ([`crate::autoquarantine::batch_flake_task`]); `None` for a run that is no batch's.
+    fn flake_task(&self) -> Option<TaskId> {
+        let of = self.flake_batch.load(std::sync::atomic::Ordering::SeqCst);
+        let batch = match of {
+            0 => self.batch_id.load(std::sync::atomic::Ordering::SeqCst),
+            b => b,
+        };
+        (batch != 0)
+            .then(|| crate::autoquarantine::batch_flake_task(&self.d.store, batch, None))
+            .flatten()
+    }
+
     /// Hold the slots of the suites of `names` that run on this machine, and say what the lease
     /// holds, for `suites::run_over`/`run_alone` (s943).
     fn hold_suites(
@@ -18537,6 +18564,7 @@ impl Runner {
             owner: self.owner(def, watch)?.map(Arc::new),
             landing: watch && !self.landed.load(std::sync::atomic::Ordering::SeqCst),
             held: (lease.is_some() || bound).then_some(needs),
+            flake_task: self.flake_task(),
             ..Default::default()
         };
         Ok((lease, cover))
@@ -24443,6 +24471,10 @@ impl Runner {
     fn post_land_loop(&self, def: &mason_definition::Definition, log_dir: &Path) {
         let name = self.project().id.clone();
         while let Some(range) = self.d.landing.postland_take(self.pid) {
+            // A folded run is one run: its flakes are the newest landing's batch's.
+            let newest = range.last().map_or(0, |l| l.0);
+            self.flake_batch
+                .store(newest, std::sync::atomic::Ordering::SeqCst);
             // A batch that was verified before it landed has only owed exit scripts to run.
             let verify = range.iter().any(|(b, _)| !self.verified_before_landing(*b));
             // Set by a range run that is a verdict of its landings (#4462).
@@ -26390,6 +26422,7 @@ fn run_for_revert(
         let cover = crate::suites::BatchCover {
             held: lease.as_ref().map(|_| needs),
             builds,
+            flake_task: crate::autoquarantine::batch_flake_task(&d.store, batch, None),
             ..Default::default()
         };
         let r = crate::suites::run_over(

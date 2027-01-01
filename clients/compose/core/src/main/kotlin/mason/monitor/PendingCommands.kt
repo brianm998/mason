@@ -40,7 +40,7 @@ data class PendingCommand(
 ) {
     /** What the control says while this is pending. */
     val label: String
-        get() = when (stage) {
+        get() = if (answerText == DROP_WAIT_TEXT && stage == PendingStage.SENDING) "Dropping the wait…" else when (stage) {
             PendingStage.SENDING -> if (named == null) verbs(action).first else namedVerbs(action).first
             PendingStage.ACCEPTED ->
                 if (named == null) verbs(action).second + ", waiting for the pipeline…" else namedVerbs(action).second + ", waiting for the view…"
@@ -48,6 +48,9 @@ data class PendingCommand(
         }
 
     companion object {
+        /** [answerText] of the command that drops an answer's wait. */
+        const val DROP_WAIT_TEXT = "drop_wait"
+
         /** How many later sidebar or task views are waited for before the action is offered again. */
         const val VIEWS_TO_WAIT = 3
 
@@ -286,7 +289,7 @@ internal fun MonitorModel.beginPending(c: Command): Command? {
     nextActionId += 1
     val id = "act:$action:$task:$nextActionId"
     actionErrors = actionErrors - task
-    pending = pending + (id to PendingCommand(id, action, task, System.currentTimeMillis(), baseline = signature(task), answerText = c.answer?.answer ?: ""))
+    pending = pending + (id to PendingCommand(id, action, task, System.currentTimeMillis(), baseline = signature(task), answerText = c.answer?.let { if (it.cancel_wait) PendingCommand.DROP_WAIT_TEXT else it.answer } ?: ""))
     return c.copy(id = id)
 }
 

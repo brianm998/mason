@@ -3705,6 +3705,7 @@ pub(crate) fn run_alone_until(
         cut: Default::default(),
         cover: Cover::default(),
         local_passes: false,
+        flake_task: cover.flake_task,
     };
     let _ = std::fs::create_dir_all(log_dir);
     let project_test = d
@@ -4456,6 +4457,7 @@ pub(super) fn run_once(c: &Ctx, again: &std::cell::Cell<bool>, pass: u32) {
         cut: Default::default(),
         cover: Cover::default(),
         local_passes: true,
+        flake_task: None,
     };
     let head = |rev: &str| git::run(&c.wt, &["rev-parse", rev]).map(|s| s.trim().to_string());
     let (Ok(tree_hash), Ok(head_sha)) = (head("HEAD^{tree}"), head("HEAD")) else {
@@ -6567,6 +6569,7 @@ pub(crate) fn run_over(
     };
     let mut who = batch_who(d, &p.id, log_dir, id_prefix, sink, members, base_excuses);
     who.env = crate::testrun::batch_env(cover.landing, &p.id, id_prefix);
+    who.flake_task = cover.flake_task;
     let _ = std::fs::create_dir_all(log_dir);
     let mut out = OverRun {
         green: true,

@@ -21,9 +21,16 @@ pub(crate) trait RowReads {
     fn last_launch(&self, run: u64) -> Option<LaunchRow>;
     /// The task's own overrides, as `(key, value)`.
     fn task_overrides(&self, task: u64) -> Vec<(String, String)>;
+    /// The wait of the task's answered card, [`crate::deferred::card_wait`].
+    fn answered(&self, task: u64) -> Option<crate::deferred::Wait>;
 }
 
 impl RowReads for Daemon {
+    fn answered(&self, task: u64) -> Option<crate::deferred::Wait> {
+        let w = self.world().ok()?;
+        crate::deferred::card_wait(self, w.tasks.get(&mason_core::TaskId(task))?)
+    }
+
     fn limit(&self, class: &str) -> Option<u32> {
         self.broker.limit(class)
     }

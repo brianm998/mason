@@ -183,6 +183,9 @@ async fn send(d: &Daemon, sock: &mut WebSocket, m: ServerMessage, e: Encoding) -
 
 /// The body of `POST /tasks/{id}/answer` for an Answer command. An empty `context` is left out.
 fn answer_body(a: &Answer, actor: &str) -> Value {
+    if a.cancel_wait {
+        return json!({"cancel_wait": true, "as": actor});
+    }
     let mut b = json!({"answer": a.answer, "hash": a.card_hash, "as": actor});
     if !a.context.trim().is_empty() {
         b["context"] = json!(a.context);
@@ -1883,6 +1886,7 @@ mod tests {
             card_hash: "h".into(),
             context: String::new(),
             steps_run: String::new(),
+            cancel_wait: false,
         };
         assert!(answer_body(&a, "me").get("context").is_none());
         a.context = "the flaky one".into();
@@ -1902,6 +1906,12 @@ mod tests {
         assert!(answer_body(&a, "me").get("steps_run").is_none());
         a.steps_run = r#"{"version":1,"steps":[{"status":"done"}]}"#.into();
         assert_eq!(answer_body(&a, "me")["steps_run"]["version"], 1);
+        // Dropping a wait sends no answer and no card hash (task 4302).
+        a.cancel_wait = true;
+        assert_eq!(
+            answer_body(&a, "me"),
+            json!({"cancel_wait": true, "as": "me"})
+        );
     }
 
     use super::*;

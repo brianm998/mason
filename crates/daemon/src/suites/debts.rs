@@ -2788,6 +2788,7 @@ fn pay_inner(
             ..Cover::default()
         },
         local_passes: false,
+        flake_task: None,
     };
     let tree_hash = git::run(&wt, &["rev-parse", "HEAD^{tree}"])
         .map(|s| s.trim().to_string())

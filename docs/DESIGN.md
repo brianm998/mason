@@ -408,7 +408,7 @@ Five concepts that adapt to a backend API, desktop GUI, mobile client or anythin
 - Built-in parsers: JUnit XML, TAP, xctest, Swift Testing, cargo-nextest, pytest, Gradle, Playwright, Cucumber JSON, and a regex fallback. Plugins can add more.
 - **Green requires proof:** executed count at or above the minimum, and at least one. A vacuous pass is red.
 - Red is classified before anyone is blamed:
-  - **Flaky:** passed on an immediate rerun of the failing tests. Logged, and counts toward quarantine.
+  - **Flaky:** passed on an immediate rerun of the failing tests. Logged, and counts toward quarantine: three different tasks within seven days, where a landing batch counts once, under one of its tasks.
   - **Environmental:** matches a signature such as no device or an expired certificate. Becomes a wait plus an alert, charged to no task.
   - **Baseline:** also fails at the merge base. Excused, cached per base commit, and a fix is proposed.
   - **Product:** sent back to development.
@@ -511,6 +511,7 @@ Evidence: at most 10 lines, plus links to stored logs
 - Answers are tied to a hash of the question, so a late tap on a stale card is refused.
 - If the same gate fails after your answer, it's recorded as acknowledged rather than asked again, so there are no loops.
 - You can answer from any monitor, the CLI or a tracker comment. Only the owner's identity counts as an answer.
+- An option may name tasks to wait for. Once you pick it the task no longer counts as needing you: it is listed with the queued tasks, held, and its card shows the choice and what it waits for. You can pick another option or stop waiting; if a waited task will not land, the question is yours again.
 
 ### Triage before it reaches you
 

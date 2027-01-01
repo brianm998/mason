@@ -274,6 +274,7 @@ pub fn run_whole_ranked(
         cut: Default::default(),
         cover: Cover::default(),
         local_passes: false,
+        flake_task: None,
     };
     let tree_hash = git::run(&wt, &["rev-parse", "HEAD^{tree}"])
         .map(|s| s.trim().to_string())

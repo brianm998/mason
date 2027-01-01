@@ -1194,6 +1194,8 @@ class MonitorModel(
     fun answer(task: Long, text: String, cardHash: String, context: String = "") =
         send(Command(answer = Answer(task = task, answer = text, card_hash = cardHash, context = context)))
     fun answer(task: Long, r: AnswerRequest, cardHash: String) = answer(task, r.answer, cardHash, r.context)
+    /** Drop the answer that waits for other tasks: the card is a question again. Owner only. */
+    fun dropWait(task: Long) = send(Command(answer = Answer(task = task, cancel_wait = true)))
     /** Ask for a diagnosis of a failed task (owner only). */
     fun diagnose(task: Long) = send(Command(diagnose = TaskRef(task = task)))
     fun addTask(project: String, title: String, body: String) =

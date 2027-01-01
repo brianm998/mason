@@ -703,6 +703,7 @@ fn an_answer_carries_the_card_hash_over_the_socket_too() {
             card_hash: hash.into(),
             context: String::new(),
             steps_run: String::new(),
+            cancel_wait: false,
         })),
         actor: actor.into(),
         reason: String::new(),

@@ -214,9 +214,7 @@ fn a_confirming_run_red_on_another_test_reverts_nothing() {
     let w = world_built(&toml(true), &[("checks.sh", c.as_str())]);
     let t = w.task("lands", &[("state.integration", dir.to_str().unwrap())]);
     wait_for("it to land", 300, || w.landed(t));
-    wait_for("the post-land run to be over", 300, || {
-        w.d.store.postland_pending().unwrap().is_empty()
-    });
+    wait_for("the post-land run to be over", 300, || w.post_land_over());
     assert!(w.on_main("state.integration"), "nothing was reverted");
     assert!(reopened(&w, t).is_none());
     assert_eq!(filed(&w, "Fix or revert"), 1);

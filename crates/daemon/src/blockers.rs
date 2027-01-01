@@ -41,6 +41,17 @@ pub fn dead_blockers(w: &World, t: &Task) -> Vec<(TaskId, State)> {
         .collect()
 }
 
+/// A blocker whose question the owner has answered is not waiting for the owner: its answer is
+/// delivered when its own wait lands.
+fn unanswered(
+    dead: Vec<(TaskId, State)>,
+    answered: &crate::deferred::Waits,
+) -> Vec<(TaskId, State)> {
+    dead.into_iter()
+        .filter(|(b, s)| *s != State::NeedsAttention || !answered.contains_key(&b.0))
+        .collect()
+}
+
 /// How long a blocker may sit deferred or waiting for the owner before it counts as one that
 /// will not land by itself.
 pub const STUCK_BLOCKER_MS: u64 = 24 * 60 * 60 * 1000;
@@ -238,8 +249,8 @@ fn names(dead: &[(TaskId, State)]) -> String {
 }
 
 /// "held: blocked by #8 (cancelled)" with the commands, for a task held by dead blockers.
-pub fn held_line(w: &World, t: &Task) -> Option<String> {
-    let dead = dead_blockers(w, t);
+pub fn held_line(w: &World, t: &Task, answered: &crate::deferred::Waits) -> Option<String> {
+    let dead = unanswered(dead_blockers(w, t), answered);
     if dead.is_empty() {
         return None;
     }
@@ -251,8 +262,8 @@ pub fn held_line(w: &World, t: &Task) -> Option<String> {
 }
 
 /// The alert for a task held by a blocker that can no longer land.
-pub fn alert_text(w: &World, t: &Task) -> Option<String> {
-    let dead = dead_blockers(w, t);
+pub fn alert_text(w: &World, t: &Task, answered: &crate::deferred::Waits) -> Option<String> {
+    let dead = unanswered(dead_blockers(w, t), answered);
     if dead.is_empty() {
         return None;
     }
@@ -710,6 +721,36 @@ mod credit_tests {
             w.tasks.insert(t.id, t);
         }
         w
+    }
+
+    #[test]
+    fn a_blocker_whose_question_was_answered_is_not_waiting_for_the_owner() {
+        let dead = vec![
+            (TaskId(1), State::NeedsAttention),
+            (TaskId(2), State::NeedsAttention),
+            (TaskId(3), State::Failed),
+        ];
+        let answered = [1, 3]
+            .into_iter()
+            .map(|id| {
+                (
+                    id,
+                    crate::deferred::Wait {
+                        option: 0,
+                        tasks: vec![9],
+                        at_ms: 0,
+                    },
+                )
+            })
+            .collect();
+        // A failed blocker stays dead whatever was answered.
+        assert_eq!(
+            unanswered(dead, &answered),
+            vec![
+                (TaskId(2), State::NeedsAttention),
+                (TaskId(3), State::Failed)
+            ]
+        );
     }
 
     #[test]

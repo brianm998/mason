@@ -69,7 +69,9 @@ pub(crate) fn tooltip_of(s: State) -> &'static str {
         State::NeedsAttention => {
             "A task has asked you a question, waits for your approval of a change, or waits for steps only you can do."
         }
-        State::Queued => "Waiting for a free session or for its turn.",
+        State::Queued => {
+            "Waiting for a free session or for its turn, or answered by you and waiting for another task."
+        }
         State::Exploring => "An agent is reading the repository to plan the work.",
         State::Developing => "An agent is making the change.",
         State::Testing => "Suites are proving the change.",
@@ -99,6 +101,8 @@ pub struct Ctx<'a> {
     runs: RunIndex,
     /// Task to the tasks it blocks, in id order.
     blocks: std::collections::HashMap<TaskId, Vec<u64>>,
+    /// The answered cards whose wait is on (task 4302), read once per build.
+    answered: crate::deferred::Waits,
     /// The broker's wait reasons, taken once per build.
     waits: std::sync::Arc<std::collections::BTreeMap<TaskId, String>>,
     /// Whether history rows keep their body (default); the sidebar search asks for them.
@@ -415,6 +419,10 @@ impl RowReads for Ctx<'_> {
             .cloned()
     }
 
+    fn answered(&self, task: u64) -> Option<crate::deferred::Wait> {
+        self.answered.get(&task).cloned()
+    }
+
     fn task_overrides(&self, task: u64) -> Vec<(String, String)> {
         if self.bulk.off {
             return RowReads::task_overrides(self.d, task);
@@ -462,6 +470,7 @@ impl<'a> Ctx<'a> {
             owner_sessions: d.store.open_owner_sessions().unwrap_or_default(),
             runs: RunIndex::of_world(w),
             blocks,
+            answered: crate::deferred::waits(d, w),
             waits: d.broker.waits_snapshot(),
             row_bodies: true,
             release: 0,
@@ -815,7 +824,17 @@ impl<'a> Ctx<'a> {
     /// Everything that wants the owner and is not a failed or proposed task: the one rule
     /// behind the section, the stuck tile, the header count, Home's list and the task graph.
     pub(crate) fn wants_owner(&self, t: &Task) -> bool {
-        t.state == State::NeedsAttention || self.needs_approval(t) || self.waits_on_owner_action(t)
+        self.asks_owner(t) || self.needs_approval(t) || self.waits_on_owner_action(t)
+    }
+
+    /// The wait of the task's answered card, if it has one.
+    pub(crate) fn answered(&self, t: &Task) -> Option<&crate::deferred::Wait> {
+        self.answered.get(&t.id.0)
+    }
+
+    /// Has the task a question the owner has not answered?
+    fn asks_owner(&self, t: &Task) -> bool {
+        t.state == State::NeedsAttention && self.answered(t).is_none()
     }
 
     /// Is the task in the "Needs you" section: it asked a question, or it waits for the
@@ -823,7 +842,7 @@ impl<'a> Ctx<'a> {
     /// sections, which are marked as wanting you.) A held task is in a step state, so
     /// without this it counted in the header but never showed in the section or the tile.
     pub(crate) fn needs_you(&self, t: &Task) -> bool {
-        t.state == State::NeedsAttention
+        self.asks_owner(t)
             || (t.state != State::Proposed && self.needs_approval(t))
             || self.waits_on_owner_action(t)
             || self.circling(t)
@@ -839,7 +858,14 @@ impl<'a> Ctx<'a> {
         if s == State::NeedsAttention {
             self.needs_you(t)
         } else {
-            t.state == s && !self.needs_you(t)
+            // An answered question that waits for other tasks is listed with the tasks that
+            // wait their turn, so it never drops out of every section.
+            let at = if t.state == State::NeedsAttention && self.answered(t).is_some() {
+                State::Queued
+            } else {
+                t.state
+            };
+            at == s && !self.needs_you(t)
         }
     }
 
@@ -1037,8 +1063,8 @@ impl<'a> Ctx<'a> {
     /// owner, or held only by `--after` blockers): one call, so the words and the kind agree.
     pub(crate) fn why_waiting_kind(&self, t: &Task) -> (String, Option<TaskId>, &'static str) {
         let plain = |s: String, k: &'static str| (s, None, k);
-        if let Some((_, text)) = crate::deferred::card_wait(self.d, t) {
-            return plain(text, "other");
+        if let Some(a) = self.answered(t) {
+            return plain(a.text(), "other");
         }
         let red = || self.red_wait(t).map(|i| i.sentence);
         let (view, waits) = (&self.wait_view, &self.waits);
@@ -1078,10 +1104,14 @@ impl<'a> Ctx<'a> {
                 plain("Waiting for its start time".into(), "other")
             }
             Activity::Waiting(WaitReason::Owner) => plain("Waiting for your answer".into(), ""),
-            Activity::Held(_) if crate::blockers::held_line(self.w, t).is_some() => plain(
-                crate::blockers::held_line(self.w, t).unwrap_or_default(),
-                "",
-            ),
+            Activity::Held(_)
+                if crate::blockers::held_line(self.w, t, &self.answered).is_some() =>
+            {
+                plain(
+                    crate::blockers::held_line(self.w, t, &self.answered).unwrap_or_default(),
+                    "",
+                )
+            }
             Activity::Held(by) => plain(
                 format!(
                     "Held, blocked by {}",
@@ -1525,10 +1555,8 @@ impl<'a> Ctx<'a> {
         let attention = tasks
             .iter()
             .filter(|t| {
-                matches!(
-                    t.state,
-                    State::NeedsAttention | State::Failed | State::Proposed
-                ) || self.needs_approval(t)
+                (wants_you(t.state) && self.answered(t).is_none())
+                    || self.needs_approval(t)
                     || self.waits_on_owner_action(t)
                     || self.circling(t)
             })
@@ -1948,6 +1976,11 @@ impl<'a> Ctx<'a> {
             last_refusal: crate::diagnose::pending_for(self.d, t)
                 .and_then(|r| crate::diagnose::last_refusal(&r))
                 .unwrap_or_default(),
+            waiting: self.answered(t).map(|a| CardWait {
+                option: a.option as u32 + 1,
+                tasks: a.tasks.clone(),
+                text: a.chosen_text(),
+            }),
         })
     }
 

@@ -82,7 +82,11 @@ fn inputs(
     let project = d.project(t.project);
     let pid = project.map_or("", |p| p.id.as_str());
 
-    if matches!(t.activity, Activity::Waiting(WaitReason::Owner))
+    // An answered question that waits for other tasks is a hold, not a question.
+    let answered = (t.state == State::NeedsAttention)
+        .then(|| reads.answered(t.id.0))
+        .flatten();
+    if (matches!(t.activity, Activity::Waiting(WaitReason::Owner)) && answered.is_none())
         || crate::views::owner_action_open(d, w, t).is_some()
     {
         let why = if crate::views::owner_action_open(d, w, t).is_some() {
@@ -100,7 +104,12 @@ fn inputs(
     let wait = w.waits.get(&t.id);
     let class = wait.map(|x| x.class_name()).unwrap_or_default();
     let step_wait = matches!(t.activity, Activity::Waiting(WaitReason::On(_)));
-    if matches!(t.activity, Activity::Paused) || t.paused {
+    if let Some(a) = &answered {
+        i.held = Some(HeldIn {
+            reason: a.text(),
+            since_ms: a.at_ms,
+        });
+    } else if matches!(t.activity, Activity::Paused) || t.paused {
         i.held = Some(HeldIn {
             reason: "paused by you".into(),
             since_ms: state_since,
