@@ -5947,7 +5947,11 @@ fn env_wait_count(project: &str, base: &str) -> u32 {
 }
 
 pub(crate) fn env_build_red(r: &crate::suites::OverRun) -> bool {
+    // A CI red's tests are in `ci_failing`, read from its jobs' logs.
     if r.green || r.failed.is_empty() || !r.failing.is_empty() || !r.unfinished.is_empty() {
+        return false;
+    }
+    if named_failures(r).is_some() {
         return false;
     }
     if !r
@@ -8261,6 +8265,8 @@ struct Evidence {
     ci_red_jobs: Mutex<Vec<String>>,
     /// The failing tests the logs of those jobs name, for `OverRun::ci_failing`.
     ci_red_tests: Mutex<BTreeMap<String, Vec<String>>>,
+    /// The source lines the failures in those logs point at ([`crate::blame_author`]).
+    ci_red_places: Mutex<BTreeSet<crate::blame_author::Place>>,
     /// Set by the last CI verdict when it was red and every failed job looked like infrastructure.
     ci_infra: Mutex<Option<String>>,
     /// The runs the search in hand made, oldest first ([`base_proof`] reads them).
@@ -10723,6 +10729,18 @@ impl Runner {
                     );
                     // What the ladder's blame has narrowed the red to, while it is not proven.
                     let mut suspects: Option<Vec<u64>> = None;
+                    // The source lines the red points at, read before another run replaces them.
+                    let mut red_places = self
+                        .ev
+                        .ci_red_places
+                        .lock()
+                        .unwrap_or_else(|e| e.into_inner())
+                        .clone();
+                    red_places.extend(crate::blame_author::failure_places(&strip_ansi(
+                        &vr.notes.join("\n"),
+                    )));
+                    // The member those lines point at was already tried without.
+                    let mut place_tried = false;
                     // The hunt is over with no proven culprit: nobody is sent back. The suspects stay
                     // queued, divided into two halves that are tested apart, and the others land in
                     // the next batch (#4325, decision 4052). A suspect that is all that is left of
@@ -11944,33 +11962,128 @@ impl Runner {
                                     let Some(named) = named_failures(&vr) else {
                                         continue;
                                     };
-                                    let Some(found) = self.blame_by_author(
+                                    let mut by_author = self.blame_by_author(
                                         &named,
                                         &active,
                                         &int_wt,
                                         &asm.base_tip,
-                                    ) else {
-                                        continue;
-                                    };
-                                    capped!('outer);
+                                    );
                                     // An edited test names a suspect only: its failing tests have to
                                     // pass on the tree without the suspects.
-                                    let suspected = found.suspected;
+                                    let suspected = by_author
+                                        .as_ref()
+                                        .map(|f| f.suspected.clone())
+                                        .unwrap_or_default();
                                     if !suspected.is_empty() {
+                                        capped!('outer);
                                         let cured =
                                             !vr.failed.iter().any(|s| definition_impact.whole(s))
                                                 && self.cured_without(
                                                     &def, &batch, &lock, &active, &suspected,
                                                     &log_dir, batch_id, rounds,
                                                 );
-                                        capped!('outer);
                                         if let Some(e) = self.take_service_error() {
                                             break 'outer Err(e);
                                         }
+                                        // A finished proof stands whatever the clock says.
                                         if !cured {
-                                            continue;
+                                            capped!('outer);
+                                            by_author = None;
                                         }
                                     }
+                                    let Some(found) = by_author else {
+                                        // No author: the member the failure's own lines point at is
+                                        // tried first, by a run without it.
+                                        capped!('outer);
+                                        let Some(pointed) =
+                                            self.place_suspect(&red_places, &active, &int_wt, &asm)
+                                        else {
+                                            continue;
+                                        };
+                                        let id = pointed.id;
+                                        let whole =
+                                            vr.failed.iter().any(|s| definition_impact.whole(s));
+                                        let ci_only = self.red_is_ci_only(&vr);
+                                        let by_name = !whole
+                                            && crate::suites::can_run_alone(
+                                                &def, &vr.failed, &named,
+                                            );
+                                        // Neither way to run without it: the bisect asks it first.
+                                        if !ci_only && !by_name {
+                                            continue;
+                                        }
+                                        place_tried = true;
+                                        self.say(&format!(
+                                            "batch #{batch_id} is red: {}; running the red without #{id} first",
+                                            pointed.why
+                                        ));
+                                        let green = if ci_only {
+                                            self.jobs_green_without(
+                                                &def, &batch, &lock, &active, id, &vr, &log_dir,
+                                                batch_id, rounds,
+                                            )
+                                        } else {
+                                            let tests = named
+                                                .iter()
+                                                .flat_map(|(suite, tests)| {
+                                                    tests.iter().map(|t| {
+                                                        crate::blame_author::Authored {
+                                                            suite: suite.clone(),
+                                                            test: t.clone(),
+                                                            file: String::new(),
+                                                        }
+                                                    })
+                                                })
+                                                .collect();
+                                            self.cured_without(
+                                                &def,
+                                                &batch,
+                                                &lock,
+                                                &active,
+                                                &BTreeMap::from([(id, tests)]),
+                                                &log_dir,
+                                                batch_id,
+                                                rounds,
+                                            )
+                                        };
+                                        if let Some(e) = self.take_service_error() {
+                                            break 'outer Err(e);
+                                        }
+                                        if !green {
+                                            capped!('outer);
+                                            continue;
+                                        }
+                                        let why = format!(
+                                            "{}, and the red is green without it",
+                                            pointed.why
+                                        );
+                                        red_tests::suspects(
+                                            &d.store,
+                                            batch_id,
+                                            &named,
+                                            named
+                                                .keys()
+                                                .map(|suite| {
+                                                    (
+                                                        suite.clone(),
+                                                        vec![mason_protocol::RedTestSuspect {
+                                                            task: id,
+                                                            reason: why.clone(),
+                                                        }],
+                                                    )
+                                                })
+                                                .collect(),
+                                        );
+                                        self.park(&mut parked, &mut active, &[id], batch_id, &vr);
+                                        if let Some(p) = parked.last_mut() {
+                                            p.reason.push_str(&format!("; evidence: {why}"));
+                                            p.feedback.push_str(&format!("\n\nWhy you: {why}"));
+                                        }
+                                        note = format!("#{id} sent back: {why}");
+                                        self.say(&format!("batch #{batch_id}: {note}"));
+                                        split_note = note.clone();
+                                        continue 'outer;
+                                    };
                                     let mut authors = found.authored;
                                     for (task, tests) in &suspected {
                                         authors.entry(*task).or_default().extend(tests.clone());
@@ -12765,8 +12878,16 @@ impl Runner {
                                     // The task the failure points at, tried alone first: one round, and
                                     // when it is red alone nothing else is run. Green alone, or nobody
                                     // singled out, the search goes on over every task.
-                                    let guess =
-                                        self.suspect_of(&vr, &active, &int_wt, &asm.base_tip);
+                                    // The member the failure's lines point at comes first.
+                                    let guess = (!place_tried)
+                                        .then(|| {
+                                            self.place_suspect(&red_places, &active, &int_wt, &asm)
+                                        })
+                                        .flatten()
+                                        .map(|p| p.id)
+                                        .or_else(|| {
+                                            self.suspect_of(&vr, &active, &int_wt, &asm.base_tip)
+                                        });
                                     // The failing tests the red run named, when every red suite
                                     // has some and a `rerun` template: the search runs just those.
                                     let alone = (!floor
@@ -16599,6 +16720,11 @@ impl Runner {
             .clear();
         self.ev
             .ci_red_pages
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .clear();
+        self.ev
+            .ci_red_places
             .lock()
             .unwrap_or_else(|e| e.into_inner())
             .clear();
@@ -20560,6 +20686,16 @@ impl Runner {
             .ci_red_tests
             .lock()
             .unwrap_or_else(|e| e.into_inner()) = ci_failing_tests(jobs);
+        *self
+            .ev
+            .ci_red_places
+            .lock()
+            .unwrap_or_else(|e| e.into_inner()) = jobs
+            .iter()
+            .filter(|j| j.infra.is_none())
+            .filter_map(|j| j.log.as_deref())
+            .flat_map(|l| crate::blame_author::failure_places(&strip_ansi(l)))
+            .collect();
         let mut notes = vec![];
         let logged: Vec<_> = jobs.iter().filter(|j| j.log.is_some()).collect();
         let each = (60 / logged.len().max(1)).max(10);
@@ -21139,6 +21275,7 @@ impl Runner {
         preserve!(
             ci_red_jobs,
             ci_red_pages,
+            ci_red_places,
             ci_unproven,
             ci_infra,
             lint_files,
@@ -22281,6 +22418,124 @@ impl Runner {
     }
 
     /// Keep a run of the failing suites on the base alone: what a base red is proven by.
+    /// The one member the failure's source lines point at ([`crate::blame_author`]), read from
+    /// the tree that failed.
+    fn place_suspect(
+        &self,
+        places: &BTreeSet<crate::blame_author::Place>,
+        active: &[BatchTask],
+        wt: &Path,
+        asm: &Assembled,
+    ) -> Option<crate::blame_author::Pointed> {
+        if places.is_empty() || active.len() < 2 {
+            return None;
+        }
+        let lines = |args: &[&str]| -> Option<Vec<String>> {
+            let out = git::run(wt, args).ok()?;
+            Some(out.lines().map(str::to_string).collect())
+        };
+        let tree = lines(&["ls-tree", "-r", "--name-only", &asm.head])?;
+        let mut members = vec![];
+        let mut commits: Vec<(u64, BTreeSet<String>)> = vec![];
+        for t in active {
+            let three = format!("{}...{}", asm.base_tip, t.head);
+            let two = format!("{}..{}", asm.base_tip, t.head);
+            let files = lines(&["diff", "--name-only", "--no-renames", &three])?;
+            members.push((t.id, files.into_iter().collect()));
+            commits.push((t.id, lines(&["rev-list", &two])?.into_iter().collect()));
+        }
+        let line_owner = |file: &str, line: u32| -> Option<u64> {
+            let range = format!("{line},{line}");
+            let args = ["blame", "--porcelain", "-L", &range, &asm.head, "--", file];
+            let out = lines(&args)?;
+            let commit = out.first()?.split(' ').next()?.to_string();
+            let of: Vec<u64> = commits
+                .iter()
+                .filter(|(_, c)| c.contains(&commit))
+                .map(|(id, _)| *id)
+                .collect();
+            match of[..] {
+                [id] => Some(id),
+                _ => None,
+            }
+        };
+        crate::blame_author::suspect_by_place(places, &tree, &members, &line_owner)
+    }
+
+    /// Is the red of CI jobs alone? Then the jobs decide a probe, and nothing local runs.
+    fn red_is_ci_only(&self, vr: &crate::suites::OverRun) -> bool {
+        let jobs = self.ci_red_first.lock().unwrap_or_else(|e| e.into_inner());
+        self.cfg.mode.uses_candidate_ref()
+            && !vr.failed.is_empty()
+            && vr.failed.iter().all(|f| jobs.contains(f))
+    }
+
+    /// Do the red CI jobs pass on the batch's tree without `suspect`? The run is judged by those
+    /// jobs alone, each of which has to have passed. False for anything else.
+    #[allow(clippy::too_many_arguments)]
+    fn jobs_green_without(
+        &self,
+        def: &mason_definition::Definition,
+        batch: &Batch,
+        lock: &crate::daemon::RepoLock,
+        active: &[BatchTask],
+        suspect: u64,
+        vr: &crate::suites::OverRun,
+        log_dir: &Path,
+        batch_id: u64,
+        round: usize,
+    ) -> bool {
+        let sub: Vec<BatchTask> = active
+            .iter()
+            .filter(|t| t.id != suspect && !self.left(t.id))
+            .cloned()
+            .collect();
+        let mut wt = batch.int_wt.as_os_str().to_owned();
+        wt.push("-author");
+        let wt = PathBuf::from(wt);
+        let branch = format!("{}-author", batch.int_branch);
+        let _extra = ExtraWorktrees {
+            repo: &self.project().path,
+            lock,
+            items: vec![(wt.clone(), branch.clone())],
+        };
+        let assembled = {
+            let _g = lock.lock().unwrap_or_else(|e| e.into_inner());
+            Batch {
+                int_wt: &wt,
+                int_branch: &branch,
+                ..batch.clone()
+            }
+            .assemble(&sub, &|_| {})
+        };
+        let Ok(a) = assembled else {
+            return false;
+        };
+        if a.merged.len() + a.already.len() != sub.len() {
+            return false;
+        }
+        if let Err(e) = crate::jobs::setup_own_checkout(def, &wt) {
+            tracing::warn!(batch = batch_id, "{e}");
+        }
+        let failed: Vec<String> = vr.failed.iter().cloned().collect();
+        let r = self.with_red_evidence(|| {
+            let _focus = FocusGuard::set(&self.ci_focus, Some(failed.clone()));
+            self.verify(
+                def,
+                &failed,
+                &wt,
+                &a.base_tip,
+                log_dir,
+                &format!("b{batch_id}-r{round}-without"),
+            )
+        });
+        // A run that was stopped or skipped is green without CI having said so.
+        r.green
+            && r.notes.iter().any(|n| {
+                n.starts_with("CI on ") && (n.ends_with(": green") || n.contains(": green ("))
+            })
+    }
+
     fn note_probe_run(&self, run: BaseRun) {
         self.ev
             .probe_runs
@@ -28829,6 +29084,14 @@ mod tests {
             &[],
         );
         assert!(env_build_red(&env));
+        // The same build output from a CI job whose log names its failing tests.
+        let mut named = red_copy(&env);
+        named.ci_failing = named
+            .failed
+            .iter()
+            .map(|s| (s.clone(), vec!["ATests.testX".to_string()]))
+            .collect();
+        assert!(!env_build_red(&named));
         // A compile error in a source file is the change's, whatever else the log says.
         let own = red_with(
             &["test-gui: Foo.swift:3:4: error: cannot find x\n** TEST BUILD FAILED **"],
