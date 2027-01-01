@@ -1860,10 +1860,16 @@ pub(super) fn hold_for_debt(
     } else {
         "behind task work"
     };
-    // Beside: the task may still hold a step's own request (a debt paid by hand).
+    // Beside: the task may still hold a step's own request (a debt paid by hand). A payment for
+    // no task is passed as task 0 (its run record's "none").
+    let asks = if task.0 == 0 {
+        crate::sched::NO_TASK
+    } else {
+        task
+    };
     d.broker
         .acquire_beside(
-            task,
+            asks,
             &format!("{what} ({place})"),
             rank,
             needs,

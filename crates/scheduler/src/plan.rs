@@ -104,8 +104,8 @@ pub struct Request {
     /// How long it is expected to hold what it asks for, at most (s385): known for a suite's
     /// build or run from its recorded times. `None`: unknown.
     pub expected_ms: Option<u64>,
-    /// A converted request (s681): an agent's `--exclusive` turned into all `compile` units. It
-    /// freezes `compile` like an exclusive request freezes the machine, with the same bound
+    /// A converted request (s681): an agent's `--exclusive` turned into all `compile` units but
+    /// one (#4973). It freezes `compile` like an exclusive request freezes the machine, with the same bound
     /// (`exclusive_max_wait`) and backfill, scoped to `compile`.
     pub drains_compile: bool,
     /// The owner's self-update build (s868): the CPU, stall, syspolicyd, thermal and pacing

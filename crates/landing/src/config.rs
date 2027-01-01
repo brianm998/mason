@@ -242,6 +242,9 @@ pub struct LandingConfig {
     /// `[resolve]` (#1674): files a known resolver merges (migrations, sorted lines, append
     /// lists), at the test-step fold and at landing.
     pub resolve: crate::resolve::Resolvers,
+    /// `table_lists = [globs]`: TOML files that are lists with one `[<group>.<name>]` table per
+    /// entry. A task and the base that changed different entries of one may still land alone.
+    pub table_lists: Vec<String>,
     /// `[resolve] parallel = n` (task 2818): resolver sessions of independent conflicts that
     /// run at once while a batch forms. 1: one after another.
     pub resolve_parallel: usize,
@@ -409,6 +412,7 @@ impl Default for LandingConfig {
             agent_resolver: false,
             append_only: vec![],
             json_union: vec![],
+            table_lists: vec![],
             resolve: Default::default(),
             resolve_parallel: 1,
             resolve_check: None,
@@ -564,6 +568,7 @@ pub const TOP: &[&str] = &[
     "append_only",
     "json_union",
     "resolve",
+    "table_lists",
     "max_fold",
     "fix_task_rounds",
     "ci",
@@ -738,6 +743,14 @@ fn parse_with(text: &str, lenient: bool) -> Result<LandingConfig, Vec<String>> {
             }) {
                 Some(Some(g)) => c.json_union = g.into_iter().map(String::from).collect(),
                 _ => p.push("json_union: must be a list of glob strings".into()),
+            },
+            "table_lists" => match v.as_array().map(|a| {
+                a.iter()
+                    .map(|x| x.as_str().filter(|s| !s.trim().is_empty()))
+                    .collect::<Option<Vec<_>>>()
+            }) {
+                Some(Some(g)) => c.table_lists = g.into_iter().map(String::from).collect(),
+                _ => p.push("table_lists: must be a list of glob strings".into()),
             },
             "resolve" => match v.as_table_like() {
                 Some(t) => {

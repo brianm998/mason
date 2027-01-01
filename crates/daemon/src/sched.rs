@@ -118,7 +118,7 @@ pub struct ResourceCfg {
     pub gha_task_share_pct: Option<u32>,
     /// Origins (`[order] exclusive_origins`) that may take the whole machine with `--exclusive`
     /// when they are not a person. Any other non-person request is bounded to all `compile`
-    /// units instead.
+    /// units but one instead (#4973).
     pub exclusive_origins: Vec<String>,
     /// Seconds a task's `mason run` may hold `compile` or `test-suite` units while a test step,
     /// a check or a landing waits for them before it is stopped (`[order] task_run_hold_max_s`,
@@ -1436,7 +1436,7 @@ impl Lease {
         Giver {
             b: self.b.clone(),
             id: self.id,
-            task: self.task.unwrap_or(TaskId(0)),
+            task: self.task.unwrap_or(NO_TASK),
             rank: self.rank,
             asked_ms: self.asked_ms,
             label: self.label.clone(),
@@ -1465,6 +1465,11 @@ pub struct Standing {
     /// The task fixes a red on the base: its requests go ahead of all other pipeline work.
     pub red_fix: bool,
 }
+
+/// The task of a broker request that is for none (a landing's own runs, a schedule, `mason
+/// push`): the broker files it under no task, so its wait is nobody's. Not `TaskId(0)`, which is
+/// a real task, the first one ever filed (s4967).
+pub const NO_TASK: TaskId = TaskId(u64::MAX);
 
 /// The origin of a request made by a person at a terminal (s552).
 pub const PERSON: &str = "person";
@@ -3112,13 +3117,12 @@ impl Broker {
                 .max_by_key(|w| (w.since, w.id))
                 .map(|w| w.id);
             let Some(id) = youngest else { continue };
-            let task = st.lease_tasks.get(&id).copied();
+            // A request for no task asks under `NO_TASK` why it failed.
+            let task = st.lease_tasks.get(&id).copied().unwrap_or(NO_TASK);
             tracing::error!(%resource, id, "self-deadlock: failing the youngest self-waiting check ({DEADLOCK_RETRY})");
             st.ledger.release(id);
             st.self_waits.remove(&id);
-            if let Some(t) = task {
-                st.deadlock_failed.insert(t);
-            }
+            st.deadlock_failed.insert(task);
             st.deadlock_failed_at.insert(resource.clone(), now);
             st.deadlock_since.remove(resource);
             self.cv.notify_all();
@@ -4433,7 +4437,9 @@ impl Broker {
             {
                 let State { asked, ledger, .. } = &mut *st;
                 asked.retain(|i, _| ledger.holds(*i) || ledger.is_waiting(*i));
-                asked.insert(id, task);
+                if task != NO_TASK {
+                    asked.insert(id, task);
+                }
             }
             if let Some(h) = hop {
                 st.hops.insert(id, h);
@@ -4441,7 +4447,8 @@ impl Broker {
             if let Some(held) = blocks {
                 st.self_waits.insert(id, held);
             }
-            if beside {
+            if task == NO_TASK {
+            } else if beside {
                 st.lease_tasks.insert(id, task);
             } else {
                 st.by_task.insert(task, id);
@@ -5110,7 +5117,7 @@ impl Broker {
     /// `person` for a person at a terminal: ranked first, and `--exclusive` takes the whole
     /// machine. Any other origin (an agent, a hook, no terminal, a task's environment) is
     /// ranked as pipeline work, next after landings (the task's own standing when it has one),
-    /// and its `--exclusive` becomes all `compile` units unless `[order] exclusive_origins`
+    /// and its `--exclusive` becomes all `compile` units but one unless `[order] exclusive_origins`
     /// names the origin. What was chosen is returned and shown on the request's label.
     pub fn lease_open_from(
         &self,
@@ -5187,7 +5194,7 @@ impl Broker {
     }
 
     /// A non-person request for the whole machine, unless the owner allows `origin`, asks for
-    /// every `compile` unit instead (s552). Returns the uses to queue and what was changed.
+    /// all `compile` units but one instead (s552, #4973). Returns the uses to queue and what was changed.
     pub fn bound_exclusive(
         &self,
         uses: &BTreeMap<String, u32>,
@@ -5214,13 +5221,20 @@ impl Broker {
                 )),
             );
         }
+        // One unit stays free (#4973), so a landing's build can run beside it: the request was
+        // never promised a quiet machine. With one unit there is nothing to keep.
         let all = st.ledger.capacity(COMPILE).map_or(1, |c| c.units.max(1));
+        let (units, share) = if all >= 2 {
+            (all - 1, format!("all but one of the {all} compile units"))
+        } else {
+            (all, "the only compile unit".to_string())
+        };
         out.remove(EXCLUSIVE);
-        out.insert(COMPILE.to_string(), all);
+        out.insert(COMPILE.to_string(), units);
         (
             out,
             Some(format!(
-                "exclusive from {origin} is all {all} compile units, not the machine"
+                "exclusive from {origin} is {share}, not the machine"
             )),
         )
     }

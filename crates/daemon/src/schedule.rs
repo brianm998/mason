@@ -1070,7 +1070,7 @@ fn local_lease(
     let alive = || !d.is_shutting_down();
     d.broker
         .acquire_beside(
-            TaskId(0),
+            crate::sched::NO_TASK,
             &format!("schedule {}/{}", project.id, spec.name),
             rank,
             needs,

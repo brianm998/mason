@@ -6032,13 +6032,21 @@ pub const EXIT_OWED: &str = "exit scripts owed to the post-land run";
 pub const OVERLAP_OWED: &str = "tests left out by the overlap rule: post-land run owed";
 
 /// Files whose change on the base means a task tested before it cannot be trusted without a
-/// full run, whatever else it touches: they change what everything builds against.
-fn shifts_everything(f: &str) -> bool {
-    let name = f.rsplit('/').next().unwrap_or(f);
-    matches!(
-        name,
-        "Cargo.toml" | "Cargo.lock" | "build.rs" | "rust-toolchain.toml"
-    )
+/// full run: they change what everything builds against. A changed `Cargo.lock` counts only for
+/// a task that changed it or a `Cargo.toml` (#4990), or whose files are not known: the build and
+/// the regression set run on the merged tree before such a landing, the full run after it.
+fn shifts_everything(f: &str, task: &BTreeSet<String>) -> bool {
+    let name = |f: &str| f.rsplit('/').next().unwrap_or(f).to_string();
+    match name(f).as_str() {
+        "Cargo.toml" | "build.rs" | "rust-toolchain.toml" => true,
+        "Cargo.lock" => {
+            task.is_empty()
+                || task
+                    .iter()
+                    .any(|t| matches!(name(t).as_str(), "Cargo.toml" | "Cargo.lock"))
+        }
+        _ => false,
+    }
 }
 
 /// Whether a change to `files` touches the landing code itself (#3025).
@@ -6327,8 +6335,8 @@ pub fn unproven_note(d: &Daemon, pid: ProjectId, cfg: &LandingConfig) -> Option<
 
 /// May this task land alone, with only the cheap tiers, under `verify = "after"`? `Ok` when its
 /// head sits on the base's current tip, or the base moved only in files the task does not touch
-/// or in other functions of files it does ([`mason_landing::funcs::apart`], not with a `semantic`
-/// finding), and in none that shifts every build, or its test step was skipped (nothing to go
+/// or in other functions or list entries of files it does ([`mason_landing::funcs::apart`], not
+/// with a `semantic` finding), and in none that shifts the task's build, or its test step was skipped (nothing to go
 /// stale). `Err` says why not, and the task goes through the batch path as it would under
 /// `verify = "before"`.
 fn qualifies_alone(
@@ -6452,7 +6460,10 @@ fn qualifies_alone(
             m?
         }
     };
-    if let Some(f) = moved.lines().find(|f| shifts_everything(f)) {
+    if let Some(f) = moved
+        .lines()
+        .find(|f| shifts_everything(f, &w.footprint.files))
+    {
         return Err(format!("the base moved in {f}"));
     }
     let shared: Vec<&str> = moved
@@ -6468,7 +6479,11 @@ fn qualifies_alone(
     }
     // Asked once per head and tip: it reads each shared file three times.
     let apart = git_said.apart.clone().unwrap_or_else(|| {
-        let answer = mason_landing::funcs::apart(&p.path, &mb, &tip, &w.head, &shared);
+        let lists = mason_landing::funcs::Lists {
+            lines: &cfg.resolve,
+            tables: &cfg.table_lists,
+        };
+        let answer = mason_landing::funcs::apart(&p.path, &mb, &tip, &w.head, &shared, lists);
         git_said.moved = Some(moved.clone());
         git_said.apart = Some(answer.clone());
         d.landing
@@ -7885,6 +7900,15 @@ fn cap_why(cap: Duration) -> String {
         "the cause of the red was not found within {} s (on_red.cause_cap)",
         cap.as_secs()
     )
+}
+
+/// A duration for a batch's note: `54s`, `17m00s`.
+fn short_secs(s: u64) -> String {
+    if s >= 60 {
+        format!("{}m{:02}s", s / 60, s % 60)
+    } else {
+        format!("{s}s")
+    }
 }
 
 /// Clears a batch's slot in `running` when its thread ends, however it ends.
@@ -17498,13 +17522,6 @@ impl Runner {
             } else {
                 "on this Mac".to_string()
             };
-            let took = |s: u64| {
-                if s >= 60 {
-                    format!("{}m{:02}s", s / 60, s % 60)
-                } else {
-                    format!("{s}s")
-                }
-            };
             let known = self.union_files();
             let result = match injected(&self.project().path, "lint") {
                 Some(e) => Err(e),
@@ -17533,7 +17550,7 @@ impl Runner {
                     clean += 1;
                     out.notes.push(format!(
                         "{name}: clean ({ran_on}, {})",
-                        took(began.elapsed().as_secs())
+                        short_secs(began.elapsed().as_secs())
                     ))
                 }
                 Ok(o) => {
@@ -17864,13 +17881,15 @@ impl Runner {
                 "on this Mac".to_string()
             };
             let began = std::time::Instant::now();
+            // #4973: the wait for a unit is not build time, and hid how long landing queued.
+            let waited = std::cell::Cell::new(Duration::ZERO);
             let took = || {
-                let s = began.elapsed().as_secs();
-                if s >= 60 {
-                    format!("{}m{:02}s", s / 60, s % 60)
-                } else {
-                    format!("{s}s")
-                }
+                let built = began.elapsed().saturating_sub(waited.get());
+                format!(
+                    "{}, waited {}",
+                    short_secs(built.as_secs()),
+                    short_secs(waited.get().as_secs())
+                )
             };
             let mut ran_on = ran_on;
             if here {
@@ -17880,7 +17899,8 @@ impl Runner {
                 let id = format!("{prefix}{marker}-floor-{name}");
                 let spec = mk(id.clone(), !here);
                 self.retry_check(&spec, || {
-                    let result = self.run_held(def, d, &spec, floor_needs.clone());
+                    let result =
+                        self.run_held_timed(def, d, &spec, floor_needs.clone(), &waited);
                     // #962: preserve the build floor's fallback for a GitHub outage when this
                     // Mac can run builds. A pickup wait still follows the check's placement
                     // rules.
@@ -17895,7 +17915,7 @@ impl Runner {
                         ));
                         ran_on = "on this Mac".to_string();
                         let local = mk(format!("{id}-here"), false);
-                        return self.run_held(def, d, &local, floor_needs.clone());
+                        return self.run_held_timed(def, d, &local, floor_needs.clone(), &waited);
                     }
                     result
                 })
@@ -18200,7 +18220,7 @@ impl Runner {
         let rank = mason_scheduler::Rank::new(true, 0, 0, now_ms(), 0, false);
         d.broker
             .acquire(
-                TaskId(0),
+                crate::sched::NO_TASK,
                 "interactive `mason push`",
                 rank,
                 needs,
@@ -18294,12 +18314,25 @@ impl Runner {
         spec: &crate::hostedcheck::CheckSpec,
         local: mason_scheduler::Needs,
     ) -> Result<crate::hostedcheck::CheckOutcome, String> {
+        self.run_held_timed(def, d, spec, local, &Default::default())
+    }
+
+    /// [`Self::run_held`], adding to `waited` the time spent waiting for what the run holds.
+    fn run_held_timed(
+        &self,
+        def: &mason_definition::Definition,
+        d: &Arc<Daemon>,
+        spec: &crate::hostedcheck::CheckSpec,
+        local: mason_scheduler::Needs,
+        waited: &std::cell::Cell<Duration>,
+    ) -> Result<crate::hostedcheck::CheckOutcome, String> {
         // A check bound for GitHub holds runner units and one bound for a node holds that node's
         // unit; neither takes a slot here while it is out, so a heat hold on this Mac does not
         // stop it. A run already out is followed and takes nothing new.
         let units = crate::hostedcheck::pool_units(d, spec)
             .or_else(|| crate::hostedcheck::node_units(d, spec))
             .filter(|_| !crate::hostedcheck::pending(d, spec));
+        let asked = std::time::Instant::now();
         let (lease, grant) = match units {
             Some(u) => {
                 // Queued for GitHub runner units, a check of a suite (the build floor) is also
@@ -18336,6 +18369,7 @@ impl Runner {
                 crate::remote::Grant::attached(),
             ),
         };
+        waited.set(waited.get() + asked.elapsed());
         // A batch reopened in its first verification keeps what a check of it finished before
         // the restart, instead of running it again (#2992).
         let batch = self.batch_id.load(std::sync::atomic::Ordering::SeqCst);
@@ -26368,7 +26402,7 @@ fn run_for_revert(
             &crate::suites::Members::default(),
             // No members to wait for: ranked as a landing, as the suites' own slots are below.
             Some(Arc::new(crate::remote::BatchOwner {
-                task: TaskId(0),
+                task: crate::sched::NO_TASK,
                 rank: mason_scheduler::Rank::new(false, 0, 0, now_ms(), 0, false).landing(),
                 tasks: vec![],
                 runs: vec![],
@@ -26396,7 +26430,14 @@ fn run_for_revert(
             let alive = || !d.landing.draining();
             let lease = d
                 .broker
-                .acquire_beside(TaskId(0), &label, rank, needs.clone(), &alive, &mut |_| {})
+                .acquire_beside(
+                    crate::sched::NO_TASK,
+                    &label,
+                    rank,
+                    needs.clone(),
+                    &alive,
+                    &mut |_| {},
+                )
                 .map_err(|_| "an update is waiting to take over".to_string())?;
             Some(lease)
         };

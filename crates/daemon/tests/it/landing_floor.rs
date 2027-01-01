@@ -212,6 +212,38 @@ fn a_base_that_does_not_build_holds_the_batch_and_blames_nobody() {
 }
 
 #[test]
+fn the_floor_note_says_the_wait_apart_from_the_build() {
+    // The test step takes no `compile`, so the floor's build is what waits for the held unit.
+    let w = world_built_tweaked("window = \"2s\"\n", "", &[], false, &|d| {
+        d.replace("uses = { compile = 1 }\nnext = \"land\"", "next = \"land\"")
+    });
+    let held =
+        w.d.broker
+            .lease_open("holder", &[("compile".to_string(), 1)].into());
+    let t = w.task("beta only", &[("b/ok.txt", "1")]);
+    let queued = || {
+        let reading = w.d.broker.load_reading(mason_daemon::daemon::now_ms());
+        reading
+            .waiting
+            .iter()
+            .any(|(res, _)| res.iter().any(|r| r == "compile"))
+    };
+    wait_for("the floor's build to queue for the unit", 900, queued);
+    // A lower bound only: the wait the note reports can be longer than this, never shorter.
+    std::thread::sleep(std::time::Duration::from_millis(1100));
+    assert!(w.d.broker.lease_close(held));
+    wait_for("the task to land", 900, || w.landed(t));
+    let rows = w.d.store.batches(Some("scratch"), 10).unwrap();
+    let note = rows
+        .iter()
+        .flat_map(|b| b.note.lines())
+        .find(|l| l.contains("builds (on this Mac, "))
+        .unwrap_or_else(|| panic!("no build note: {rows:?}"));
+    let waited = note.split(", waited ").nth(1).unwrap_or_default();
+    assert!(!waited.is_empty() && !waited.starts_with("0s"), "{note}");
+}
+
+#[test]
 fn a_base_build_that_gives_no_result_once_is_looked_at_again() {
     let w = world_built(
         "window = \"2s\"\n",

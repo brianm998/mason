@@ -748,7 +748,7 @@ fn lease(
     let alive = || !d.is_shutting_down();
     d.broker
         .acquire_beside(
-            mason_core::TaskId(0),
+            crate::sched::NO_TASK,
             label,
             rank,
             needs,

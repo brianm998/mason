@@ -703,7 +703,9 @@ pub fn gather(d: &Arc<Daemon>, now: u64) -> Facts {
                 x.pool_urgent.push((t.id.0, now.saturating_sub(since)));
             }
         }
-        if let Some(r) = wait {
+        // Only a task that could be in line: a finished one waits for nothing (s4967).
+        let in_line = t.state == State::Queued || t.state.is_step();
+        if let Some(r) = wait.filter(|_| in_line) {
             let ms = if t.state.is_step() {
                 since_run
             } else {

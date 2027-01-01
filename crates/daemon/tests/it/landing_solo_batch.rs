@@ -6,6 +6,9 @@
 //!
 //! #4319: under `verify = "after"` at most `max_unproven` landings that went alone may lack a
 //! verdict; past that a task is tested before it lands.
+//!
+//! #4990: a task still lands alone when the base moved in `Cargo.lock` and it changed no Cargo
+//! file, or in another entry of a list file it changed.
 
 use crate::support;
 use mason_core::*;
@@ -101,4 +104,45 @@ fn a_lone_task_fills_a_max_size_one_batch_and_lands_inside_the_window() {
     let t = w.task("solo", &[("x/solo.txt", "1")]);
     wait_for("the lone task to land", 20, || w.landed(t));
     assert!(w.on_main("x/solo.txt"));
+}
+
+/// Push to the base and fetch, so that the daemon reads the new tip when it next looks.
+fn base_moves(w: &W, file: &str, body: &str) {
+    w.s.push_files(&[(file, body)], "the base moves");
+    sh(&w.s.repo, &["fetch", "-q", "origin"]);
+}
+
+/// A task that changes `file`, tested before the base changed `moved`.
+fn land_past(w: &W, file: (&str, &str), moved: (&str, &str)) {
+    let t = w.task_with("past a moved base", &[file], |w, _| {
+        base_moves(w, moved.0, moved.1);
+    });
+    wait_for("the task to land", 300, || w.landed(t));
+}
+
+#[test]
+fn a_moved_cargo_lock_does_not_stop_a_task_that_changed_no_cargo_file() {
+    let w = world_built(AFTER, &[]);
+    land_past(&w, ("a/one.txt", "1"), ("Cargo.lock", "moved\n"));
+    assert_eq!(alone(&w), 1, "{:?}", notes(&w));
+}
+
+#[test]
+fn a_moved_cargo_lock_stops_a_task_that_changed_a_cargo_toml() {
+    let w = world_built(AFTER, &[]);
+    land_past(&w, ("a/Cargo.toml", "# mine\n"), ("Cargo.lock", "moved\n"));
+    assert_eq!(alone(&w), 0, "{:?}", notes(&w));
+}
+
+#[test]
+fn a_task_and_the_base_that_added_different_lines_to_a_list_still_land_alone() {
+    let toml = format!("{AFTER}[resolve]\ntoken_lines = [\"names.txt\"]\n");
+    let base: String = (0..12).map(|i| format!("-p k{i} -- one\n")).collect();
+    let w = world_built(&toml, &[("names.txt", base.as_str())]);
+    land_past(
+        &w,
+        ("names.txt", &format!("-p mine -- x\n{base}")),
+        ("names.txt", &format!("{base}-p theirs -- y\n")),
+    );
+    assert_eq!(alone(&w), 1, "{:?}", notes(&w));
 }

@@ -1,36 +1,55 @@
 // SPDX-License-Identifier: GPL-3.0-or-later
 
-//! Do two changes of one file touch different functions? Asked before a task whose file the base
-//! has moved in lands without its tests being run again. Every answer but a certain yes is a no:
-//! a file that is not Rust, a change outside a function (an import, a type, a comment that
-//! belongs to none), a file added or removed, or anything that cannot be read.
+//! Do two changes of one file touch different functions, or in a shared list different entries?
+//! Asked before a task whose file the base has moved in lands without its tests being run again.
+//! Every answer but a certain yes is a no: a file that is neither Rust nor a list the project
+//! names, a Rust change outside a function (an import, a type, a comment that belongs to none),
+//! a file added or removed, or anything that cannot be read.
 //!
 //! git's diff is not used: its hunk headers name the enclosing `impl` block or nothing, and a
 //! hunk can put an added line beside a function it belongs to. The functions are found in the
 //! file as it was at the merge base and as each side left it, and their text is compared.
 
 use crate::git;
-use std::collections::{BTreeSet, HashMap};
+use crate::jsonunion::glob_match;
+use crate::resolve::Resolvers;
+use std::collections::{BTreeMap, BTreeSet, HashMap};
 use std::path::Path;
 
 /// The first and last line of a function (from 1, both in it), with its attributes, doc
 /// comments and signature. A function inside another belongs to the outer one.
 type Span = (usize, usize);
 
+/// The files, other than Rust, that are lists of entries, as globs: what the project's
+/// `.mason/landing.toml` says of them.
+#[derive(Clone, Copy, Debug)]
+pub struct Lists<'a> {
+    /// `[resolve]`: the `sorted_rows`, `token_lines` and `generated` files. An entry is a line.
+    pub lines: &'a Resolvers,
+    /// `table_lists`: TOML files whose entries are their `[<group>.<name>]` tables.
+    pub tables: &'a [String],
+}
+
+/// Files that say how a task is tested: never a list, whatever the project names.
+const NEVER_LISTS: [&str; 2] = [".mason/mason.toml", ".mason/landing.toml"];
+
 /// May `ours` (the base as it is now) and `theirs` (the task's head) be taken to work together
 /// as far as the `shared` files go: the two merge without a conflict, and in each shared file
-/// they touch different functions of what it was at `merge_base`? `Err` says why not.
+/// they touch different functions, or entries of a list, of what it was at `merge_base`? `Err`
+/// says why not.
 pub fn apart(
     repo: &Path,
     merge_base: &str,
     ours: &str,
     theirs: &str,
     shared: &[&str],
+    lists: Lists,
 ) -> Result<(), String> {
     git::run(repo, &["merge-tree", "--write-tree", ours, theirs])
         .map_err(|_| "the two do not merge cleanly".to_string())?;
     for path in shared {
-        apart_in(repo, merge_base, ours, theirs, path).map_err(|why| format!("{path}: {why}"))?;
+        apart_in(repo, merge_base, ours, theirs, path, lists)
+            .map_err(|why| format!("{path}: {why}"))?;
     }
     Ok(())
 }
@@ -41,24 +60,178 @@ fn apart_in(
     ours: &str,
     theirs: &str,
     path: &str,
+    lists: Lists,
 ) -> Result<(), String> {
-    if !path.ends_with(".rs") {
-        return Err("functions are only told apart in Rust files".into());
-    }
-    let read = |rev: &str| -> Result<Parts, String> {
+    let kind =
+        kind_of(path, lists).ok_or("only Rust files and the project's lists can be told apart")?;
+    let read = |rev: &str| -> Result<String, String> {
         let bytes = git::show_raw(repo, rev, path)
             .map_err(|_| "it was added, removed or renamed".to_string())?;
-        let text = String::from_utf8(bytes).map_err(|_| "it is not text".to_string())?;
-        parts(&text).ok_or_else(|| "its functions could not be read".to_string())
+        String::from_utf8(bytes).map_err(|_| "it is not text".to_string())
     };
-    let base = read(merge_base)?;
-    let a = touched(&base, &read(ours)?)?;
-    let b = touched(&base, &read(theirs)?)?;
-    if a.is_disjoint(&b) {
-        Ok(())
-    } else {
-        Err("both change the same function".into())
+    let (base, a, b) = (read(merge_base)?, read(ours)?, read(theirs)?);
+    match kind {
+        Kind::Rust => {
+            let read = |text: &str| -> Result<Parts, String> {
+                parts(text).ok_or_else(|| "its functions could not be read".to_string())
+            };
+            let base = read(&base)?;
+            let a = touched(&base, &read(&a)?)?;
+            let b = touched(&base, &read(&b)?)?;
+            if a.is_disjoint(&b) {
+                Ok(())
+            } else {
+                Err("both change the same function".into())
+            }
+        }
+        Kind::Lines(key) => {
+            let a = touched_lines(&base, &a, key);
+            let b = touched_lines(&base, &b, key);
+            none_in_both(&a, &b)
+        }
+        Kind::Tables => {
+            let read = |text: &str| -> Result<Tables, String> {
+                tables(text).ok_or_else(|| "its tables could not be read".to_string())
+            };
+            let base = read(&base)?;
+            let a = touched_tables(&base, &read(&a)?)?;
+            let b = touched_tables(&base, &read(&b)?)?;
+            none_in_both(&a, &b)
+        }
     }
+}
+
+/// What a line of a list is known by, beside its whole text.
+type Key = fn(&str) -> Option<&str>;
+
+#[derive(Clone, Copy)]
+enum Kind {
+    Rust,
+    Lines(Key),
+    Tables,
+}
+
+fn kind_of(path: &str, lists: Lists) -> Option<Kind> {
+    if path.ends_with(".rs") {
+        return Some(Kind::Rust);
+    }
+    if NEVER_LISTS.contains(&path) {
+        return None;
+    }
+    let named = |globs: &[String]| globs.iter().any(|g| glob_match(g, path));
+    if named(lists.tables) {
+        Some(Kind::Tables)
+    } else if named(&lists.lines.sorted_rows) {
+        // A row of a sorted table is named by its first column.
+        Some(Kind::Lines(|l| l.split('\t').next()))
+    } else if named(&lists.lines.token_lines) {
+        // A `<key> -- <names...>` line is named by its key.
+        Some(Kind::Lines(|l| {
+            Some(l.split_once(" -- ").map_or(l, |(k, _)| k).trim())
+        }))
+    } else if lists.lines.is_generated_file(path) {
+        Some(Kind::Lines(|_| None))
+    } else {
+        None
+    }
+}
+
+fn none_in_both(a: &BTreeSet<String>, b: &BTreeSet<String>) -> Result<(), String> {
+    match a.intersection(b).next() {
+        Some(entry) => Err(format!("both change the entry `{entry}`")),
+        None => Ok(()),
+    }
+}
+
+/// The entries of a list of lines that `new` added, changed or removed: each line it has more or
+/// fewer of than `base`, and the key of an added line that `base` had no line of (two sides may
+/// add one entry in different words). Blank lines are no entries.
+fn touched_lines(base: &str, new: &str, key: Key) -> BTreeSet<String> {
+    let mut count: BTreeMap<&str, i64> = BTreeMap::new();
+    for (text, by) in [(base, -1), (new, 1)] {
+        for l in text.lines().filter(|l| !l.trim().is_empty()) {
+            *count.entry(l).or_default() += by;
+        }
+    }
+    let had: BTreeSet<&str> = base.lines().filter_map(key).collect();
+    let mut out = BTreeSet::new();
+    for (line, n) in count {
+        if n == 0 {
+            continue;
+        }
+        match key(line) {
+            // A line the base had, or a second one of its key: the line itself is the entry.
+            Some(k) if !had.contains(k) => out.insert(k.to_string()),
+            _ => out.insert(line.to_string()),
+        };
+    }
+    out
+}
+
+/// A TOML list: what stands before its first table, and each table by its header's name.
+struct Tables {
+    outside: String,
+    entries: BTreeMap<String, String>,
+}
+
+/// The `[<group>.<name>]` tables of `source`, each with the comment lines right above its header.
+/// `None` when the file is not TOML, holds any other kind of table, or cannot be cut at its
+/// headers (a value with a line that looks like one).
+fn tables(source: &str) -> Option<Tables> {
+    source.parse::<toml_edit::DocumentMut>().ok()?;
+    let lines: Vec<&str> = source.lines().collect();
+    let mut cuts = vec![];
+    for (i, l) in lines.iter().enumerate() {
+        if !l.starts_with('[') {
+            continue;
+        }
+        let mut first = i;
+        while first > 0 && lines[first - 1].starts_with('#') {
+            first -= 1;
+        }
+        cuts.push((first, i));
+    }
+    let text = |from: usize, to: usize| lines[from..to].join("\n").trim().to_string();
+    let outside = text(0, cuts.first().map_or(lines.len(), |c| c.0));
+    outside.parse::<toml_edit::DocumentMut>().ok()?;
+    let mut entries = BTreeMap::new();
+    for (n, &(first, header)) in cuts.iter().enumerate() {
+        let next = cuts.get(n + 1).map_or(lines.len(), |c| c.0);
+        let entry = text(first, next);
+        // Alone it must read as that one table.
+        let doc = entry.parse::<toml_edit::DocumentMut>().ok()?;
+        let (group, item) = only(doc.as_table())?;
+        let (name, item) = only(item.as_table()?)?;
+        item.as_table()?;
+        lines[header]
+            .strip_prefix('[')
+            .filter(|h| !h.starts_with('['))?;
+        if entries.insert(format!("{group}.{name}"), entry).is_some() {
+            return None;
+        }
+    }
+    Some(Tables { outside, entries })
+}
+
+/// The one item of a table that holds exactly one.
+fn only(table: &toml_edit::Table) -> Option<(&str, &toml_edit::Item)> {
+    let mut items = table.iter();
+    let one = items.next()?;
+    items.next().is_none().then_some(one)
+}
+
+/// The entries `new` added, changed or removed. `Err` when what stands outside them differs.
+fn touched_tables(base: &Tables, new: &Tables) -> Result<BTreeSet<String>, String> {
+    if base.outside != new.outside {
+        return Err("a change outside any entry".into());
+    }
+    Ok(base
+        .entries
+        .keys()
+        .chain(new.entries.keys())
+        .filter(|k| base.entries.get(*k) != new.entries.get(*k))
+        .cloned()
+        .collect())
 }
 
 /// A source file as its functions and everything else.
@@ -458,7 +631,9 @@ mod tests {
             git::run(dir.path(), &all).unwrap()
         };
         let put = |body: &str| {
-            std::fs::write(dir.path().join(name), body).unwrap();
+            let file = dir.path().join(name);
+            std::fs::create_dir_all(file.parent().unwrap()).unwrap();
+            std::fs::write(file, body).unwrap();
             run(&["add", "-A"]);
             run(&["commit", "-qm", "x", "--allow-empty"]);
         };
@@ -482,7 +657,12 @@ mod tests {
         let base = file("x", "y");
         let check = |name: &str, ours: &str, theirs: &str| {
             let r = repo_with(name, &base, ours, theirs);
-            apart(r.path(), "base", "ours", "theirs", &[name])
+            let none = Resolvers::default();
+            let lists = Lists {
+                lines: &none,
+                tables: &[],
+            };
+            apart(r.path(), "base", "ours", "theirs", &[name], lists)
         };
         assert_eq!(
             check("f.rs", &file("ours", "y"), &file("x", "theirs")),
@@ -495,5 +675,126 @@ mod tests {
         assert!(why.contains("merge cleanly"), "{why}");
         let why = check("f.txt", &file("ours", "y"), &file("x", "theirs")).unwrap_err();
         assert!(why.contains("Rust"), "{why}");
+    }
+
+    /// `apart` on the one file `name`, in a project whose lists are `rows.tsv`, `names.txt`,
+    /// `census.tsv`, `features.toml` and, wrongly, `.mason/landing.toml`.
+    fn listed(name: &str, base: &str, ours: &str, theirs: &str) -> Result<(), String> {
+        let lines = Resolvers {
+            sorted_rows: vec!["rows.tsv".into(), ".mason/landing.toml".into()],
+            token_lines: vec!["names.txt".into()],
+            generated: vec![crate::resolve::Generated {
+                file: "census.tsv".into(),
+                command: "true".into(),
+            }],
+            ..Default::default()
+        };
+        let tables = ["features.toml".to_string()];
+        let lists = Lists {
+            lines: &lines,
+            tables: &tables,
+        };
+        let r = repo_with(name, base, ours, theirs);
+        apart(r.path(), "base", "ours", "theirs", &[name], lists)
+    }
+
+    #[test]
+    fn two_sides_of_a_list_of_lines_are_apart_in_different_entries() {
+        // Eight lines that stay between the places two sides change, so that git merges them.
+        let gap = |n: u8| (0..8).map(|i| format!("g{n}{i}\t-\n")).collect::<String>();
+        let base = format!("k\tv\nb\t1\n{}m\t1\n{}z\t1\n", gap(1), gap(2));
+        let add = |at: &str, line: &str| base.replacen(at, &format!("{line}\n{at}"), 1);
+        for name in ["rows.tsv", "names.txt", "census.tsv"] {
+            assert_eq!(
+                listed(name, &base, &add("b\t1", "a\t2"), &add("z\t1", "y\t2")),
+                Ok(()),
+                "{name}"
+            );
+        }
+        // A removed entry beside a changed one.
+        let removed = base.replace("b\t1\n", "");
+        let changed = base.replace("z\t1", "z\t2");
+        assert_eq!(listed("rows.tsv", &base, &removed, &changed), Ok(()));
+        // The same entry added by both: in the same words, and in others.
+        for (other, entry) in [("a\t2", "`a`"), ("a\t3", "`a`")] {
+            let why =
+                listed("rows.tsv", &base, &add("b\t1", "a\t2"), &add("z\t1", other)).unwrap_err();
+            assert!(why.starts_with("rows.tsv: both change the entry"), "{why}");
+            assert!(why.contains(entry), "{why}");
+        }
+        // Both removed it.
+        let moved = add("z\t1", "y\t2").replace("b\t1\n", "");
+        let why = listed("rows.tsv", &base, &removed, &moved).unwrap_err();
+        assert!(why.contains("the entry `b\t1`"), "{why}");
+        let why = listed("rows.tsv", &base, &changed, &base.replace("z\t1", "z\t3")).unwrap_err();
+        assert!(why.contains("merge cleanly"), "{why}");
+        // A name appended to one key's line by one side, and a line of that key by the other.
+        let tokens = format!("-p a -- one\n{}", gap(1));
+        let why = listed(
+            "names.txt",
+            &tokens,
+            &format!("-p b -- x\n{tokens}"),
+            &format!("{tokens}-p b -- y\n"),
+        )
+        .unwrap_err();
+        assert!(why.contains("the entry `-p b`"), "{why}");
+        // A file no rule names, and one that says how a task is tested though a rule does.
+        let why = listed(
+            "other.tsv",
+            &base,
+            &add("b\t1", "a\t2"),
+            &add("z\t1", "y\t2"),
+        )
+        .unwrap_err();
+        assert!(why.contains("lists"), "{why}");
+        let none = Resolvers {
+            sorted_rows: vec![".mason/*.toml".into()],
+            ..Default::default()
+        };
+        for name in NEVER_LISTS {
+            let lists = Lists {
+                lines: &none,
+                tables: &[name.to_string()],
+            };
+            assert!(kind_of(name, lists).is_none(), "{name}");
+        }
+    }
+
+    #[test]
+    fn two_sides_of_a_list_of_tables_are_apart_in_different_entries() {
+        let table = |n: &str, v: &str| {
+            let gap = "#\n".repeat(8);
+            format!("[feature.{n}]\nx = \"{v}\"\n{gap}y = 1\n")
+        };
+        let file = |t: &[(&str, &str)]| {
+            let tables: Vec<String> = t.iter().map(|(n, v)| table(n, v)).collect();
+            format!("# A list.\n\n{}", tables.join("\n"))
+        };
+        let base = file(&[("a", "1"), ("b", "1"), ("c", "1")]);
+        let check = |ours: &str, theirs: &str| listed("features.toml", &base, ours, theirs);
+        // Different entries: one changed, one added after a comment of its own.
+        let changed = file(&[("a", "2"), ("b", "1"), ("c", "1")]);
+        let added = format!("{base}\n# About d.\n{}", table("d", "1"));
+        assert_eq!(check(&changed, &added), Ok(()));
+        // A removed entry beside a changed one.
+        let removed = file(&[("b", "1"), ("c", "1")]);
+        let last = file(&[("a", "1"), ("b", "1"), ("c", "2")]);
+        assert_eq!(check(&removed, &last), Ok(()));
+        // The same entry, in two places that merge.
+        let also = base.replacen("y = 1", "y = 2", 1);
+        let why = check(&changed, &also).unwrap_err();
+        assert_eq!(why, "features.toml: both change the entry `feature.a`");
+        // Removed by both.
+        let why = check(&removed, &file(&[("b", "1"), ("c", "2")])).unwrap_err();
+        assert!(why.contains("`feature.a`"), "{why}");
+        let why = check(&changed, &file(&[("a", "3"), ("b", "1"), ("c", "1")])).unwrap_err();
+        assert!(why.contains("merge cleanly"), "{why}");
+        let why = check(&base.replace("# A list.", "# The list."), &last).unwrap_err();
+        assert!(why.contains("outside any entry"), "{why}");
+        let why = check(&base.replacen("y = 1", "y = ", 1), &last).unwrap_err();
+        assert!(why.contains("could not be read"), "{why}");
+        assert!(tables("[a]\nx = 1\n").is_none());
+        assert!(tables("[[a.b]]\nx = 1\n").is_none());
+        assert!(tables("[a.b]\nx = \"\"\"\n[c.d]\n\"\"\"\n").is_none());
     }
 }
