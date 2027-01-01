@@ -12,6 +12,8 @@ pub mod downloads;
 pub mod drafts;
 pub mod fix;
 pub mod githost;
+pub mod local_job;
+pub mod local_run;
 pub mod lost;
 pub mod notes;
 pub mod plans;

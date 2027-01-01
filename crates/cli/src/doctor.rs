@@ -582,6 +582,26 @@ fn check_local_base(p: &ProjectCfg, remote: &str, out: &mut Vec<Finding>) {
     }
 }
 
+/// The credentials file of `[release.local]` (task 4335): there, the user's, and private.
+fn check_release_credentials(p: &ProjectCfg, out: &mut Vec<Finding>) {
+    use mason_daemon::config::ReleaseCfg;
+    let Some(ReleaseCfg::GithubActions {
+        local: Some(local), ..
+    }) = &p.services.release
+    else {
+        return;
+    };
+    out.push(
+        match mason_daemon::releases::local_job::env_file_values(&local.env_file) {
+            Ok(_) => ok(format!(
+                "project {}: the release credentials file is private",
+                p.id
+            )),
+            Err(e) => fail(format!("project {}: release credentials: {e}", p.id)),
+        },
+    );
+}
+
 fn check_project(p: &ProjectCfg, agents: Option<&serde_json::Value>, out: &mut Vec<Finding>) {
     let name = &p.id;
     if !p.path.join(".git").exists() && !p.path.is_dir() {
@@ -602,6 +622,7 @@ fn check_project(p: &ProjectCfg, agents: Option<&serde_json::Value>, out: &mut V
         "project {name}: {} is a git repository",
         p.path.display()
     )));
+    check_release_credentials(p, out);
     if let Some(parent) = mason_daemon::taskcache::shared_parent(p) {
         for (dir, bytes) in mason_daemon::taskcache::shared_deps_sizes(&parent) {
             let text = mason_daemon::taskcache::deps_note(&format!("{name}/{dir}"), bytes);
