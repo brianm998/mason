@@ -13,5 +13,8 @@ Tests: `bash scripts/tests/pick.sh` (node, else jsc). `assets/NOTICE.md` is the 
 
 Release data: the Pages workflow copies the latest release (tag, date, asset names, sizes and
 URLs) into `release.json` at deploy, using its own token, and it re-runs on every published
-release. `app.js` reads that copy first and calls the GitHub API from the browser only when the
-copy is missing. `release.json` is not committed (`site/.gitignore`).
+release. `app.js` shows that copy at once, then asks the GitHub API from the browser for the
+latest release, and shows GitHub's instead when its tag differs (a deploy that failed or was
+missed, or a release withdrawn since). A refused call, such as a rate limit, leaves the copy on the
+page. When the copy is missing the page shows only the API's answer, or why it could not get one.
+With `?release=` the API is not called. `release.json` is not committed (`site/.gitignore`).
