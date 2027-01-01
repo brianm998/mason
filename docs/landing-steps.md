@@ -49,6 +49,19 @@ contains. At the limit a task takes the ordinary batch path, tested before it la
 batch note says so. A fix for a red on the base and the owner's Land now are not held. The
 landing page's project line shows the count and the limit.
 
+"Tested on the base as it stands" also covers a base that has moved, when the move does not
+reach the task:
+
+- a changed `Cargo.toml`, `build.rs` or `rust-toolchain.toml` always does; a changed
+  `Cargo.lock` only for a task that changed it or a `Cargo.toml`;
+- a file both changed must merge cleanly, and the two must differ from the merge base in
+  different functions of a Rust file, different lines of a `[resolve]` `sorted_rows`,
+  `token_lines` or `generated` file, or different `[<group>.<name>]` tables of a TOML file named
+  in `table_lists`. A line of a `sorted_rows` file is also known by its first column, and of a
+  `token_lines` file by the text before ` -- `, so two sides cannot each add one entry;
+- any other file both changed does not qualify, `.mason/mason.toml` and `.mason/landing.toml`
+  included, and neither does a file one side added or removed.
+
 ## A backed-up queue (`[combine]`)
 
 When the queue backs up, the normal plan lands it in many small batches: red fixes first and
