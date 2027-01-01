@@ -779,6 +779,9 @@ pub fn tool_spec(tool: &str) -> Option<(String, Value)> {
              an option may also 'file_task' (a ticket for the cause), 'land_now' (the owner's Land \
              now, with its debt), 'wait_for' (hold behind an open task) or 'open_session' (an owner \
              session seeded with your findings), and carries several as `actions`, applied in order. \
+             On a card for several tasks an action may carry `tasks` (a list of their numbers) and \
+             applies only to them; left out, it applies to every task on the card, and a number not \
+             on the card is refused. \
              Splitting, landing a part or re-scoping are notes on a retry or explore. When the cause \
              is in the task's own branch or worktree state and a small change puts it right, an \
              option may 'repair' it (a separate session makes the change under the develop step's \
@@ -796,6 +799,7 @@ pub fn tool_spec(tool: &str) -> Option<(String, Value)> {
                     "action": {"type": "string", "enum": ["retry", "explore", "close", "cancel", "file_task", "land_now", "wait_for", "open_session", "repair", "unblock", "release_holder", "fix", "rebuild_release", "rerun_ci", "dismiss"]},
                     "actions": {"type": "array", "minItems": 1, "maxItems": 4, "description": "Instead of `action`: several actions applied in order, each an object with its own `action` and fields, e.g. file_task then land_now", "items": {"type": "object", "properties": {
                         "action": {"type": "string", "enum": ["retry", "explore", "close", "cancel", "file_task", "land_now", "wait_for", "open_session", "repair", "unblock", "release_holder", "fix", "rebuild_release", "rerun_ci", "dismiss"]},
+                        "tasks": {"type": "array", "items": {"type": "integer"}, "description": "A card for several tasks: the ones this action applies to (default: all of them)"},
                         "step": {"type": "string"}, "note": {"type": "string"}, "reason": {"type": "string"},
                         "kind": {"type": "string"}, "duplicate_of": {"type": "integer"}, "evidence": {"type": "string"},
                         "project": {"type": "string", "description": "file_task: the project the ticket goes to (MASON's own for a pipeline defect)"},
@@ -811,6 +815,7 @@ pub fn tool_spec(tool: &str) -> Option<(String, Value)> {
                         "route_hint": {"type": "string", "enum": ["tasks", "deep", "strong"], "description": "fix: the route you recommend; say why in `route_why`"},
                         "route_why": {"type": "string", "description": "fix: one line on why that route"}},
                         "required": ["action"]}},
+                    "tasks": {"type": "array", "items": {"type": "integer"}, "description": "With `action` on a card for several tasks: the ones it applies to (default: all of them)"},
                     "step": {"type": "string", "description": "retry: the step to run again from (default: the step that failed)"},
                     "note": {"type": "string", "description": "retry: what the next agent must know, up to 2000 characters"},
                     "reason": {"type": "string", "description": "explore: why the plan does not hold, and what to do instead"},
@@ -1752,6 +1757,9 @@ fn diagnosis_problems(a: &Value, p: &mut Vec<String>, task_less: bool) {
                 "actions: must be a list of 1 to {MAX_ACTIONS} actions, applied in order"
             )),
         }
+        if o.get("actions").is_some() && o.get("tasks").is_some() {
+            q.push("tasks: give it on each of the `actions`, not on the option".into());
+        }
         if has_open_session && steps.is_empty() {
             q.push(
                 "owner_steps: an option with `open_session` needs `owner_steps` listing what the \
@@ -1854,6 +1862,12 @@ pub const FIX_NOW: [&str; 9] = [
 /// One action of an option: its name, or `None` when it has problems (pushed to `q`).
 fn one_action(o: &Value, q: &mut Vec<String>) -> Option<String> {
     let before = q.len();
+    if o.get("tasks").is_some_and(|t| {
+        !t.as_array()
+            .is_some_and(|l| !l.is_empty() && l.iter().all(|n| n.as_u64().is_some()))
+    }) {
+        q.push("tasks: must be a non-empty list of task numbers".into());
+    }
     let name = match o.get("action").and_then(Value::as_str) {
         Some("retry") => {
             text(o, "note", 2000, q);
@@ -3571,6 +3585,7 @@ fn steps_of(tool: &str, a: &Value) -> Vec<(String, Vec<crate::card::OwnerStep>)>
 struct Inner {
     ask_rewriter: Mutex<Option<AskRewriter>>,
     host_lister: Mutex<Option<HostLister>>,
+    card_tasks: Mutex<Vec<u64>>,
     steps_hook: Mutex<Option<StepsHook>>,
     wait_check: Mutex<Option<WaitCheck>>,
     shell_check: Mutex<Option<ShellCheck>>,
@@ -3653,6 +3668,7 @@ impl ContractHandle {
         ContractHandle(Arc::new(Inner {
             ask_rewriter: Mutex::new(None),
             host_lister: Mutex::new(None),
+            card_tasks: Mutex::new(Vec::new()),
             steps_hook: Mutex::new(None),
             wait_check: Mutex::new(None),
             shell_check: Mutex::new(None),
@@ -3742,6 +3758,40 @@ impl ContractHandle {
     /// Without it hosts are not checked against nodes.
     pub fn set_host_lister(&self, f: HostLister) {
         *self.0.host_lister.lock().unwrap_or_else(|e| e.into_inner()) = Some(f);
+    }
+
+    /// The tasks the diagnosis card of this session speaks for: an action that names another in
+    /// its `tasks` is refused. Without it any number is taken.
+    pub fn set_card_tasks(&self, tasks: Vec<u64>) {
+        *self.0.card_tasks.lock().unwrap_or_else(|e| e.into_inner()) = tasks;
+    }
+
+    /// Problems with the task numbers the actions of a diagnosis name.
+    fn card_task_problems(&self, tool: &str, args: &Value) -> Vec<String> {
+        let card = self.0.card_tasks.lock().unwrap_or_else(|e| e.into_inner());
+        if tool != "submit_diagnosis" || card.is_empty() {
+            return vec![];
+        }
+        let mut out = vec![];
+        for (i, o) in args["options"].as_array().into_iter().flatten().enumerate() {
+            let acts: Vec<&Value> = match o["actions"].as_array() {
+                Some(l) => l.iter().collect(),
+                None => vec![o],
+            };
+            for n in acts
+                .iter()
+                .flat_map(|a| a["tasks"].as_array().into_iter().flatten())
+                .filter_map(Value::as_u64)
+                .filter(|n| !card.contains(n))
+            {
+                let on: Vec<String> = card.iter().map(|t| format!("#{t}")).collect();
+                out.push(format!(
+                    "options[{i}].tasks: #{n} is not a task of this card ({})",
+                    on.join(", ")
+                ));
+            }
+        }
+        out
     }
 
     /// Says why a step's `run` does not parse as shell; it must not execute the text. With it,
@@ -4211,7 +4261,8 @@ impl ContractHandle {
             return reject(&mut st, problems);
         }
         if matches!(tool, "submit_diagnosis" | "submit_health") {
-            let bad = self.host_problems(tool, args);
+            let mut bad = self.host_problems(tool, args);
+            bad.extend(self.card_task_problems(tool, args));
             if !bad.is_empty() {
                 return reject(&mut st, bad);
             }
@@ -5459,6 +5510,34 @@ mod tests {
         }
         let why = review("approve", json!([blocking])).unwrap_err().join("\n");
         assert!(why.contains("'approve' cannot carry"), "{why}");
+    }
+
+    #[test]
+    fn an_action_naming_a_task_off_the_card_is_refused() {
+        let args = |tasks: Value| {
+            json!({"summary": "s", "quote": "q", "cause": "code_defect", "evidence_lines": ["e"],
+            "options": [
+                {"label": "Retry", "recommended": true, "action": "retry", "note": "n",
+                 "tasks": tasks},
+                {"label": "Cancel", "recommended": false, "action": "cancel"}]})
+        };
+        let c = ContractHandle::new(StepKind::Diagnose, Box::new(NoChecks));
+        c.set_card_tasks(vec![4, 5]);
+        let r = c.call("submit_diagnosis", &args(json!([5, 999])));
+        assert!(
+            !r.ok && r.text.contains("#999 is not a task of this card (#4, #5)"),
+            "{}",
+            r.text
+        );
+        for bad in [json!([]), json!("4"), json!(["4"])] {
+            let r = c.call("submit_diagnosis", &args(bad));
+            assert!(
+                !r.ok && r.text.contains("non-empty list of task numbers"),
+                "{}",
+                r.text
+            );
+        }
+        assert!(c.call("submit_diagnosis", &args(json!([5]))).ok);
     }
 
     #[test]
