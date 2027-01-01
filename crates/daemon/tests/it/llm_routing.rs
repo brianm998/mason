@@ -61,6 +61,7 @@ fn a_local_model_account_takes_only_what_the_hosted_accounts_cannot() {
          priority = 9\n",
     )
     .unwrap();
+    // The stand-in keeps codex startable whether or not the machine has one installed.
     // `codex_bin` is set: with no `codex` on PATH the daemon leaves that adapter out.
     // Unnamed, `codex` is looked up on this process's PATH, which other tests change: a machine
     // without one then routes past the codex account.
