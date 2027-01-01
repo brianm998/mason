@@ -81,6 +81,26 @@ final class SpeechTests: XCTestCase {
         XCTAssertEqual(sink.voiceQueries, 1)
     }
 
+    /// The Xcode app targets (macos/, ios/) compile outside this package, so a `package` symbol
+    /// in a library builds with SwiftPM and fails in the TestFlight build: declare it `public`.
+    func testNoLibrarySymbolIsLimitedToThePackage() throws {
+        let sources = URL(fileURLWithPath: #filePath).deletingLastPathComponent()
+            .appendingPathComponent("../../Sources").standardized
+        let declaration = try NSRegularExpression(pattern: #"^\s*(@\S+\s+)*package(\(set\))?\s"#)
+        var read = 0
+        var found: [String] = []
+        for case let file as URL in FileManager.default.enumerator(at: sources, includingPropertiesForKeys: nil)!
+        where file.pathExtension == "swift" {
+            read += 1
+            for (n, line) in try String(contentsOf: file, encoding: .utf8).components(separatedBy: "\n").enumerated()
+            where declaration.firstMatch(in: line, range: NSRange(line.startIndex..., in: line)) != nil {
+                found.append("\(file.lastPathComponent):\(n + 1)")
+            }
+        }
+        XCTAssertGreaterThan(read, 10)
+        XCTAssertEqual(found, [])
+    }
+
     func announcer(_ sink: FakeSink, muted: @escaping () -> Bool = { false }) -> Announcer {
         Announcer(sink: sink, isMuted: muted, preferences: MemoryPreferences())
     }

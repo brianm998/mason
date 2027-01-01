@@ -14930,7 +14930,8 @@ impl Runner {
 
     /// The definition with the `exit` tier's suites narrowed to the scripts of `wt` against `base`
     /// (decisions 2200, 2809 and 3456): the ones the diff adds or edits, then the ones red for a
-    /// member in its last round and the coverage map's picks, as far as the tier's budget goes.
+    /// member in its last round, as far as the tier's budget goes, and the coverage map's picks,
+    /// as far as its target goes (decision 4757).
     /// What the map selects and does not fit, or with no fresh map every other script, is kept in
     /// `exit_left` for the post-land run. Never "every script", whatever the testing level or the
     /// definition change. A suite with no script is left out (`not_run`) with a note. `None` when
@@ -15094,6 +15095,7 @@ impl Runner {
             &crate::exitcov_job::weights(&|p| read(p), finished),
             &crate::exitcov::failure_counts(&|p| read(p)),
             crate::exitcov::LANDING_BUDGET_S,
+            crate::exitcov::LANDING_TARGET_S,
             jobs,
         )
     }
