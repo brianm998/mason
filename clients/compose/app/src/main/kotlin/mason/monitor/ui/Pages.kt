@@ -615,6 +615,7 @@ private fun TaskDetail(model: MonitorModel, d: TaskDetailView, loading: Boolean 
         )
     }
     d.card?.let { DecisionCardView(model, r.id, it) }
+    if (!loading) TaskAttachmentsSection(model, r.id, r.state)
     d.approval?.let { ApprovalView(model, r.id, it, r.project) }
     d.review?.let { if (it.verdict == "approve" && d.approval == null) ReviewLine(r.id, it) }
     if (d.holds == "owner" && model.canAct) ProtectedApprovalToggle(model, r.id, d.protected_approval)
