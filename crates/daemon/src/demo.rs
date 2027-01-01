@@ -493,6 +493,13 @@ fn window(
     }
 }
 
+/// When the demo's runs happened: 25 minutes ago, but never before this UTC month began,
+/// so the month's spend is not empty just after midnight on the 1st.
+fn recent_run_at(now: u64) -> u64 {
+    now.saturating_sub(25 * 60)
+        .max(crate::usage::month_start(now))
+}
+
 /// Put the demo's usage into the store.
 pub fn seed_usage(d: &Daemon) {
     use mason_adapter_api::usage::{
@@ -500,6 +507,7 @@ pub fn seed_usage(d: &Daemon) {
     };
     let now = crate::usage::now_secs();
     let ago = now - 12 * 60;
+    let recent = recent_run_at(now);
     let snap = |windows, overage, blocked| UsageSnapshot {
         windows,
         overage: Overage {
@@ -623,7 +631,7 @@ pub fn seed_usage(d: &Daemon) {
             cache_read: Some(inp * 4),
             cache_create: None,
             cost_usd: cost,
-            at: now - 25 * 60,
+            at: recent,
             ..Default::default()
         });
     };
@@ -653,4 +661,19 @@ pub fn seed_usage(d: &Daemon) {
         5_000,
         Some(0.2),
     );
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn the_demo_spend_stays_in_the_current_month_just_after_midnight() {
+        // 2027-02-01 00:00 UTC
+        let first = 1_801_440_000;
+        let just_after = first + 600;
+        assert!(recent_run_at(just_after) >= crate::usage::month_start(just_after));
+        let mid_month = first + 10 * 86_400;
+        assert_eq!(recent_run_at(mid_month), mid_month - 1_500);
+    }
 }
