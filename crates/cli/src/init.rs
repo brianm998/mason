@@ -59,7 +59,14 @@ pub fn run(mut args: Vec<String>, data_dir: &Path, config_dir: &Path) -> i32 {
     };
     if flags.prove_only {
         let id = flags.id.clone().unwrap_or_else(|| d.id.clone());
-        let base = flags.base.clone().unwrap_or_else(|| d.branch.clone());
+        // The project's own base: the branch checked out now may be the owner's own work.
+        let base = match flags.base.clone() {
+            Some(b) => b,
+            None => match registered_base(config_dir, &id) {
+                Ok(b) => b.unwrap_or_else(|| d.branch.clone()),
+                Err(e) => return fail(&e),
+            },
+        };
         return match prove(&d, &id, &base, data_dir) {
             Ok(()) => 0,
             Err(e) => fail(&e),
@@ -217,6 +224,16 @@ fn open_monitor(data_dir: &Path) {
 /// The daemon's own parser: the overlay is checked as masond will read it.
 pub fn validate_overlay(id: &str, text: &str) -> Result<(), String> {
     mason_daemon::config::parse_project(id, text).map(|_| ())
+}
+
+/// The base in project `id`'s file, `None` when `id` has no file.
+fn registered_base(config_dir: &Path, id: &str) -> Result<Option<String>, String> {
+    let file = overlay_path(config_dir, id);
+    match std::fs::read_to_string(&file) {
+        Ok(text) => mason_daemon::config::parse_project(id, &text).map(|p| Some(p.base)),
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(None),
+        Err(e) => Err(format!("{}: {e}", file.display())),
+    }
 }
 
 fn fail(msg: &str) -> i32 {

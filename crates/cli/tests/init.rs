@@ -1033,4 +1033,9 @@ fn a_merge_that_is_not_pushed_warns_names_the_push_and_prove_waits_for_the_remot
     git(&f.repo, &["push", "-q", "origin", "main"]);
     // Past the check: it now stops only because no masond is running here.
     refused(&f.mason(&["init", "--prove-only"]), "masond is not running");
+    // From the owner's own branch too, with no origin/HEAD to name the base (git before 2.48
+    // records none): the project's file does.
+    git(&f.repo, &["remote", "set-head", "origin", "--delete"]);
+    git(&f.repo, &["checkout", "-q", "-b", "owner-work", "HEAD~1"]);
+    refused(&f.mason(&["init", "--prove-only"]), "masond is not running");
 }
