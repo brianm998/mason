@@ -20,6 +20,13 @@ co_author = "Qwen3-Coder <noreply@qwen.ai>"   # required: the model its commits 
 
 Point a project at it with `account = "local"` in the project file.
 
+A project that is not pinned to it may still use it. Under the `preferred-normally`, `preferred`
+and `balanced` routing modes a local account (`server` or `node`) takes only overflow: a task goes
+to it when every other account it could use is held, full, paused or past the mode's usage
+threshold. Under `preferred-always` it follows the walk order instead, where the project's
+preferred agent comes before `priority`: a local account on that agent is tried before any account
+of another, even with the last `priority`.
+
 Without `co_author` the file still loads and the other accounts work, but this account takes no
 session: `mason provider list`, `mason doctor` and the Providers screens show the key to add.
 
