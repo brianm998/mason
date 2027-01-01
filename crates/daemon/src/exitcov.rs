@@ -1767,6 +1767,21 @@ pub const LANDING_MARGIN_S: u64 = 120;
 /// The seconds of serial script time the landing tier may spend.
 pub const LANDING_BUDGET_S: u64 = LANDING_LIMIT_S - LANDING_MARGIN_S;
 
+/// The wall time the landing tier plans the map's picks for, seconds (decision 4757). The run's
+/// limit stays [`LANDING_LIMIT_S`]: a plan that ends at the limit is cut off by any script slower
+/// than its weight, and then needs a second pass before the batch can land.
+pub const LANDING_TARGET_S: u64 = 600;
+
+/// How much of each job after the first the plan counts on, in percent (decision 4757). Scripts of
+/// unequal length do not pack perfectly, and a lane may wait for a slot.
+pub const LANDING_PACKING_PERCENT: u64 = 75;
+
+/// The seconds of script time that `jobs` side by side are planned to do in `target_s`.
+fn target_capacity_s(target_s: u64, jobs: u64) -> u64 {
+    let percent = 100 + LANDING_PACKING_PERCENT * jobs.saturating_sub(1);
+    target_s.saturating_mul(percent) / 100
+}
+
 /// The scripts the map picks for a landing batch, beyond its own.
 #[derive(Debug, Default, PartialEq, Eq)]
 pub struct LandingPicks {
@@ -1888,9 +1903,10 @@ pub struct LandingFit {
     pub left: Vec<String>,
 }
 
-/// The landing exit list, fitted to `budget_s` by the weights estimate. `own` (the batch's new or
-/// edited scripts) always runs. `red` (scripts that ran and failed for a member) and then the
-/// map's picks fill what is left of the budget, highest failure count first. `sel` is the map's
+/// The landing exit list, fitted by the weights estimate. `own` (the batch's new or edited
+/// scripts) always runs. `red` (scripts that ran and failed for a member) fills what is left of
+/// `budget_s`, the hard limit, highest failure count first. The map's picks then fill what own and
+/// red leave of `target_s` (never more than `budget_s`). `sel` is the map's
 /// selection over the changed paths, `None` with no fresh map; `picks` off (a red-fix batch) adds
 /// none of them. `all` is every runnable script: with no map, or a selection of "every script",
 /// it is what is left over, never what runs.
@@ -1905,6 +1921,7 @@ pub fn landing_fit(
     weights: &BTreeMap<String, u64>,
     fails: &BTreeMap<String, u64>,
     budget_s: u64,
+    target_s: u64,
 ) -> LandingFit {
     let w = |p: &str| weights.get(script_id(p)).copied().unwrap_or(60);
     let f = |p: &str| fails.get(script_id(p)).copied().unwrap_or(0);
@@ -1926,7 +1943,8 @@ pub fn landing_fit(
     }
     let map = sel.filter(|s| s.all.is_none());
     if let Some(sel) = map.filter(|_| picks) {
-        let mut more = landing_picks(sel, &run, cargo_only, weights, fails, budget_s).run;
+        let target = target_s.min(budget_s);
+        let mut more = landing_picks(sel, &run, cargo_only, weights, fails, target).run;
         priority(&mut more);
         run.extend(more);
     }
@@ -1941,8 +1959,9 @@ pub fn landing_fit(
 }
 
 /// [`landing_fit`] for a tier that runs `jobs` scripts side by side: each of them has `budget_s`
-/// seconds, so the list has `jobs` times that. A script `alone` marks holds every other one up,
-/// so its time counts against each of them.
+/// seconds, so the hard limit has `jobs` times that. The plan for the map's picks counts only
+/// [`LANDING_PACKING_PERCENT`] of each job after the first, of `target_s` each. A script `alone`
+/// marks holds every other one up, so its time counts against each of them.
 #[allow(clippy::too_many_arguments)]
 pub fn landing_fit_jobs(
     own: &[String],
@@ -1955,6 +1974,7 @@ pub fn landing_fit_jobs(
     weights: &BTreeMap<String, u64>,
     fails: &BTreeMap<String, u64>,
     budget_s: u64,
+    target_s: u64,
     jobs: u32,
 ) -> LandingFit {
     let jobs = u64::from(jobs.max(1));
@@ -1968,8 +1988,9 @@ pub fn landing_fit_jobs(
         }
     }
     let budget = budget_s.saturating_mul(jobs);
+    let target = target_capacity_s(target_s, jobs);
     landing_fit(
-        own, red, sel, picks, all, cargo_only, &weights, fails, budget,
+        own, red, sel, picks, all, cargo_only, &weights, fails, budget, target,
     )
 }
 
@@ -1980,11 +2001,12 @@ pub fn is_alone(text: &str) -> bool {
 }
 
 /// The batch note of a fitted list: how much of the selection runs at landing, how many scripts
-/// at a time, and how many of those that run have a measured time.
+/// at a time, how many of those that run have a measured time, how many are left and the target
+/// the map's picks were held to.
 pub fn landing_fit_note(fit: &LandingFit, jobs: u32, measured: &dyn Fn(&str) -> bool) -> String {
     format!(
         "exit scripts: {} of {} at landing, {} at a time, {} with measured times; {} owed to \
-         the post-land run",
+         the post-land run; map picks planned for {LANDING_TARGET_S} s",
         fit.run.len(),
         fit.run.len() + fit.left.len(),
         jobs.max(1),
@@ -2878,7 +2900,7 @@ mod tests {
         assert!(no_map.all.is_some());
     }
 
-    fn fit_jobs(own: &[&str], picks: &[&str], alone: &str, jobs: u32) -> LandingFit {
+    fn fit_jobs(own: &[&str], picks: &[&str], alone: &str, target_s: u64, jobs: u32) -> LandingFit {
         let mut sel = Selection::default();
         for p in paths(picks) {
             sel.picked.insert(p, "executed".into());
@@ -2899,6 +2921,7 @@ mod tests {
             &weights,
             &BTreeMap::new(),
             200,
+            target_s,
             jobs,
         )
     }
@@ -2906,23 +2929,93 @@ mod tests {
     #[test]
     fn landing_fit_counts_the_limit_for_each_of_the_jobs() {
         let ids = ["s1", "s2", "s3", "s4", "s5"];
-        assert_eq!(fit_jobs(&[], &ids, "", 1).run, paths(&["s1", "s2"]));
-        let two = fit_jobs(&[], &ids, "", 2);
-        assert_eq!(two.run, paths(&["s1", "s2", "s3", "s4"]));
-        assert_eq!(two.left, paths(&["s5"]));
+        assert_eq!(fit_jobs(&[], &ids, "", 200, 1).run, paths(&["s1", "s2"]));
+        // A second job counts for three quarters of its 200 s: 350 s in all.
+        let two = fit_jobs(&[], &ids, "", 200, 2);
+        assert_eq!(two.run, paths(&["s1", "s2", "s3"]));
+        assert_eq!(two.left, paths(&["s4", "s5"]));
     }
 
     #[test]
     fn landing_fit_counts_an_alone_script_against_every_job() {
         let picks = ["s2", "s3", "s4", "s5", "s6"];
-        // Three lanes of 200 s: the batch's own s1 alone takes 3 x 100 of them, so three others
-        // fit beside it; unmarked it takes 100 and all five do.
-        let got = fit_jobs(&["s1"], &picks, "s1", 3);
+        // Three lanes planned for 240 s are 600 s of script time: the batch's own s1 alone takes
+        // 3 x 100 of them, so three others fit beside it; unmarked it takes 100 and all five do.
+        let got = fit_jobs(&["s1"], &picks, "s1", 240, 3);
         assert_eq!(got.run, paths(&["s1", "s2", "s3", "s4"]));
         assert_eq!(got.left, paths(&["s5", "s6"]));
-        assert!(fit_jobs(&["s1"], &picks, "", 3).left.is_empty());
+        assert!(fit_jobs(&["s1"], &picks, "", 240, 3).left.is_empty());
         // With one job the mark costs nothing extra.
-        assert_eq!(fit_jobs(&["s1"], &picks, "s1", 1).run, paths(&["s1", "s2"]));
+        assert_eq!(
+            fit_jobs(&["s1"], &picks, "s1", 240, 1).run,
+            paths(&["s1", "s2"])
+        );
+    }
+
+    /// The tier as landing calls it: four jobs, the real limit and target, every script 100 s.
+    fn fit_landing(own: &[String], red: &[String], picks: &[String]) -> LandingFit {
+        let mut sel = Selection::default();
+        for p in picks {
+            sel.picked.insert(p.clone(), "executed".into());
+        }
+        let weights = own
+            .iter()
+            .chain(red)
+            .chain(picks)
+            .map(|p| (script_id(p).to_string(), 100))
+            .collect();
+        landing_fit_jobs(
+            own,
+            red,
+            Some(&sel),
+            true,
+            &[],
+            &|_| false,
+            &|_| false,
+            &weights,
+            &BTreeMap::new(),
+            LANDING_BUDGET_S,
+            LANDING_TARGET_S,
+            4,
+        )
+    }
+
+    fn numbered(ids: std::ops::Range<u32>) -> Vec<String> {
+        ids.map(|i| format!("scripts/exit/s{i}.sh")).collect()
+    }
+
+    fn sorted(mut v: Vec<String>) -> Vec<String> {
+        v.sort();
+        v
+    }
+
+    #[test]
+    fn landing_fit_holds_the_maps_picks_to_the_target() {
+        let picks = numbered(100..200);
+        let got = fit_landing(&[], &[], &picks);
+        // 600 s x (1 + 3 x 0.75) = 1950 s of script time: 19 scripts, not the 43 of the limit.
+        assert_eq!(got.run.len(), 19);
+        assert!(got.run.len() as u64 * 100 / 4 < LANDING_TARGET_S);
+        assert_eq!(sorted([got.run, got.left].concat()), picks);
+    }
+
+    #[test]
+    fn landing_fit_runs_own_and_red_scripts_beyond_the_target() {
+        // The batch's own alone are over the target: all run, and no pick joins them.
+        let own = numbered(100..125);
+        let picks = numbered(200..203);
+        let got = fit_landing(&own, &[], &picks);
+        assert_eq!(sorted(got.run), own);
+        assert_eq!(sorted(got.left), picks);
+        // Reds run beyond the target, up to the limit (4 x 1080 s: 43 scripts).
+        let red = numbered(300..350);
+        let got = fit_landing(&[], &red, &picks);
+        assert_eq!(got.run.len(), 43);
+        assert!(got.run.iter().all(|p| red.contains(p)));
+        assert_eq!(
+            sorted([got.run, got.left].concat()),
+            sorted([picks, red].concat())
+        );
     }
 
     #[test]
@@ -2934,7 +3027,7 @@ mod tests {
         assert_eq!(
             landing_fit_note(&fit, 4, &|id| id == "s1" || id == "s3" || id == "s4"),
             "exit scripts: 3 of 5 at landing, 4 at a time, 2 with measured times; 2 owed to the \
-             post-land run"
+             post-land run; map picks planned for 600 s"
         );
     }
 }
