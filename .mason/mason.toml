@@ -554,12 +554,11 @@ parser = "regex"
 pass_regex = '^\s*(Finished) '
 fail_regex = '^error'
 min_tests = 1
-# Its own level: a task's test step and `run_check` run it (decision 4756).
+# Its own level: a task's test step and `run_check` run it. The step waits for its runner only
+# the project's `pickup_timeout`, at most 5 min; with none, or when GitHub fails, it goes on without
+# a verdict and landing decides: never a red, never a long wait (decision 4756).
 level = "portability"
 runs_on = "windows-2022"
-# A task's step waits this long for a runner. With none, or when GitHub fails, it goes on without a
-# verdict and landing decides: never a red, never a wait (decision 4756).
-no_runner_wait = "5m"
 # The CI job that runs the same clippy step (after its own `cargo build`): a base-red freeze on this
 # suite lifts when it is green on a later commit (task 3005). The job's tests and its `masond --demo`
 # smoke are CI-only: this suite does not run them.

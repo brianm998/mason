@@ -1140,10 +1140,10 @@ fn write_left_list(
     std::fs::rename(&tmp, file)
 }
 
-/// A task's own run of a suite with `no_runner_wait`: rather than wait, the step goes on and
+/// A task's own run of a suite that may be left to landing: rather than wait, the step goes on and
 /// leaves the suite to landing (decision 4756). A landing batch's run waits as any run does.
 fn may_leave_to_landing(who: &Who, suite: &Suite) -> bool {
-    who.task.is_some() && suite.no_runner_wait.is_some()
+    who.task.is_some() && suite.may_be_left_to_landing()
 }
 
 /// [`run_suite_observed`], and the note of the credit it used, if any (decision 2893).

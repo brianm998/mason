@@ -211,10 +211,6 @@ pub struct Suite {
     /// `runs_on = "macos-15"`: the runner kind when the suite runs on GitHub Actions; without
     /// it the project's `[remote_runs] runs_on`.
     pub runs_on: Option<String>,
-    /// `no_runner_wait = "5m"`: how long a task's test step waits for a GitHub runner for this
-    /// suite. With none by then, or when GitHub fails, the step goes on without a verdict and
-    /// the landing tier decides (decision 4756). Landing's own run is not bounded by it.
-    pub no_runner_wait: Option<Duration>,
     /// `shards = 8`: when the suite runs on GitHub Actions, split its whole `command` run across
     /// this many runners, balanced by recorded per-test times (#701). A local run ignores it.
     /// 0 and 1 mean one runner.
@@ -237,6 +233,29 @@ pub struct Suite {
     /// `check = "build"` or `"unit"`: the suite belongs to that `run_check` name and to no other
     /// run. A project that names none keeps `run_check`'s one full check.
     pub check: Option<String>,
+}
+
+/// The `level` of a suite that checks the build for a system this pipeline mostly does not run on
+/// (`windows-check`). A task's test step runs it but never waits long for it: with no runner in
+/// time, or when GitHub fails, the step goes on without a verdict and the landing tier decides
+/// (decision 4756).
+pub const PORTABILITY_LEVEL: &str = "portability";
+
+/// The longest a task's test step waits for a runner for a [`PORTABILITY_LEVEL`] suite.
+pub const NO_RUNNER_CAP: Duration = Duration::from_secs(300);
+
+impl Suite {
+    /// How long a task's test step waits for a runner for this suite, for a project whose
+    /// `[remote_runs] pickup_timeout` is `pickup`: at most [`NO_RUNNER_CAP`]. `None`: as long as
+    /// for any suite. Landing's own run is not bounded by it.
+    pub fn no_runner_wait(&self, pickup: Duration) -> Option<Duration> {
+        (self.level == PORTABILITY_LEVEL).then(|| pickup.min(NO_RUNNER_CAP))
+    }
+
+    /// May a task's test step leave this suite to landing ([`Suite::no_runner_wait`])?
+    pub fn may_be_left_to_landing(&self) -> bool {
+        self.level == PORTABILITY_LEVEL
+    }
 }
 
 /// The `run_check` names a suite's `check` key may take.
@@ -380,7 +399,6 @@ impl Suite {
             github: true,
             github_only: false,
             runs_on: None,
-            no_runner_wait: None,
             shards: 0,
             shard_command: None,
             dev_shard_command: None,

@@ -2,9 +2,9 @@
 #![cfg(unix)]
 
 //! Decision 4756: a Windows suite in the test step never makes the step wait, and a green it
-//! gets there is not run again for the same tree at landing. GitHub is the fake one; the step's
-//! own bound on the wait is the suite's `no_runner_wait`, far below the project's
-//! `pickup_timeout`, so a wait that ignored it would hang until `wait_state` gave up.
+//! gets there is not run again for the same tree at landing. GitHub is the fake one, and the
+//! project's `pickup_timeout` is short: a suite the step waited for as for any other would be
+//! asked for again and again, and the step would never end.
 
 use crate::support;
 use crate::support::{bin, GroupChild};
@@ -36,6 +36,9 @@ category = "landing"
 [binding.unit]
 when = ["development", "test_step"]
 
+[binding.portability]
+when = ["development", "test_step"]
+
 [impact]
 "hello.txt" = ["unit", "win"]
 
@@ -50,9 +53,8 @@ remote = false
 command = "true"
 parser = "tap"
 min_tests = 1
-level = "unit"
+level = "portability"
 runs_on = "windows-2022"
-no_runner_wait = "2s"
 "#;
 
 const LANDING: &str = r#"mode = "direct"
@@ -125,7 +127,7 @@ fn start(fake: &GitHub, runners: bool) -> (Scratch, Arc<Daemon>, TaskId) {
         "scratch",
         "true",
         &format!(
-            "[remote_runs]\nkind = \"github-actions\"\napi = \"{}\"\nrepo = \"o/r\"\ntoken = \"env:MASON_T2800_TOKEN\"\nruns_on = \"ubuntu-latest\"\nmode = \"remote\"\npickup_timeout = 3600\n",
+            "[remote_runs]\nkind = \"github-actions\"\napi = \"{}\"\nrepo = \"o/r\"\ntoken = \"env:MASON_T2800_TOKEN\"\nruns_on = \"ubuntu-latest\"\nmode = \"remote\"\npickup_timeout = 3\n",
             fake.api
         ),
     );

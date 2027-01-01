@@ -659,10 +659,12 @@ fn masons_own_impact_map_selects_suites_by_path() {
     assert_eq!(d.testing.bound(When::Development).len(), 14);
     assert_eq!(d.testing.bound(When::TestStep).len(), 14);
     let win = d.testing.suite("windows-check").expect("windows-check");
-    assert_eq!(
-        win.no_runner_wait,
-        Some(std::time::Duration::from_secs(300))
-    );
+    // The step never waits long for its runner: the project's pickup timeout, at most 5 minutes.
+    let secs = std::time::Duration::from_secs;
+    assert_eq!(win.no_runner_wait(secs(1200)), Some(secs(300)));
+    assert_eq!(win.no_runner_wait(secs(60)), Some(secs(60)));
+    let cargo = d.testing.suite("cargo-workspace").expect("cargo-workspace");
+    assert_eq!(cargo.no_runner_wait(secs(1200)), None);
     // It holds no slot of this machine.
     assert!(win.uses.is_empty() && win.build.is_none());
 }
@@ -949,20 +951,6 @@ fn remote_and_runs_on_parse_and_their_mistakes_are_named() {
         let p = problems(&with(base, &format!("{base}\n{extra}")));
         assert!(p.iter().any(|x| x.contains(want)), "{extra}: {p:?}");
     }
-}
-
-#[test]
-fn no_runner_wait_parses_and_is_a_duration() {
-    // Decision 4756.
-    let base = r#"rerun = "cargo nextest run {tests}""#;
-    let with_key = |v: &str| with(base, &format!("{base}\nno_runner_wait = {v}"));
-    let d = parse(&with_key("\"5m\"")).unwrap();
-    let s = d.testing.suite("unit").unwrap();
-    assert_eq!(s.no_runner_wait, Some(std::time::Duration::from_secs(300)));
-    let plain = parse(&with(base, base)).unwrap();
-    assert_eq!(plain.testing.suite("unit").unwrap().no_runner_wait, None);
-    let p = problems(&with_key("\"soon\""));
-    assert!(p.iter().any(|x| x.contains("no_runner_wait")), "{p:?}");
 }
 
 #[test]

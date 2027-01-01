@@ -30,8 +30,7 @@ fn windows_check_runs_in_the_test_step_and_in_landing_on_windows() {
         .unwrap()
         .iter()
         .any(|v| v.as_str() == Some("test_step")));
-    // With no runner the step does not wait; it holds no slot of this machine.
-    assert!(s.get("no_runner_wait").is_some());
+    // The level is what makes the step leave it to landing; it holds no slot of this machine.
     assert!(s.get("uses").is_none());
     assert!(d["step"]["test"]["suites"]
         .as_array()

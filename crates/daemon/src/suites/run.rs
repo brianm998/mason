@@ -1899,8 +1899,13 @@ pub(super) fn run_remote(
     // A build or a rerun watches no suite: the one it was placed for still says what it needs.
     site = site.for_suite(placed.or(watch));
     // A task's step does not wait long for this suite's runner (decision 4756).
-    if let (Some(_), Some(w)) = (task, placed.or(watch).and_then(|s| s.no_runner_wait)) {
-        site.pickup_timeout = site.pickup_timeout.min(w);
+    if let (Some(_), Some(w)) = (
+        task,
+        placed
+            .or(watch)
+            .and_then(|s| s.no_runner_wait(site.pickup_timeout)),
+    ) {
+        site.pickup_timeout = w;
     }
     // A run no runner picks up moves to a node that has room for it (#2523).
     site.node_move = crate::nodes::queued_move(d, project, task.map(|t| t.0), watch);
@@ -3964,10 +3969,11 @@ pub(super) fn lease_suite(
     }
 }
 
-/// When a suite with `no_runner_wait` placed on GitHub stops waiting for a runner unit. `None`:
-/// it waits as any suite does.
+/// When a suite that may be left to landing, placed on GitHub, stops waiting for a runner unit.
+/// `None`: it waits as any suite does.
 fn runner_deadline(d: &Daemon, task: u64, project: &str, suite: &Suite) -> Option<Instant> {
-    let wait = suite.no_runner_wait?;
+    let pickup = crate::remote::remote_cfg(d, project)?.pickup_timeout_s;
+    let wait = suite.no_runner_wait(Duration::from_secs(pickup))?;
     matches!(
         crate::place::place_of(d, project, Some(task), suite, "suite"),
         crate::place::Place::GitHub { .. }
@@ -4690,7 +4696,7 @@ pub(super) fn run_once(c: &Ctx, again: &std::cell::Cell<bool>, pass: u32) {
             (!s.paths.is_empty() || s.base_only > 0)
                 && !reds.contains_key(&sel.suite.name)
                 // A suite that may be left to landing is carried only where a run proved it.
-                && (sel.suite.no_runner_wait.is_none()
+                && (!sel.suite.may_be_left_to_landing()
                     || proven(d, &tree, &sel.suite.name)
                     || reusable_task_green(
                         &d.store, &c.wt, &c.def, &sel.suite, c.task.0, &tree.tree,
@@ -4704,7 +4710,7 @@ pub(super) fn run_once(c: &Ctx, again: &std::cell::Cell<bool>, pass: u32) {
     // A suite with a machine problem holds the step before anything of it runs (decision 4648).
     for sel in sels.iter().filter(|s| s.selected && !s.candidate) {
         // A suite that never makes the step wait is not held either (decision 4756).
-        if carried(sel) || sel.suite.no_runner_wait.is_some() {
+        if carried(sel) || sel.suite.may_be_left_to_landing() {
             continue;
         }
         let Ok(suite) = with_project_test(&sel.suite, project_test.as_deref()) else {
