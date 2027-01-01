@@ -451,7 +451,7 @@ fn restarted_mid_job(edit_recipe: impl FnOnce(&mut Recipe)) -> (Rig, ReleaseOutc
 }
 
 #[test]
-fn a_job_a_restart_interrupted_is_started_again_here() {
+fn a_restart_does_not_start_a_local_job_twice() {
     let (rig, outcome) = restarted_mid_job(|_| {});
     assert_eq!(outcome, ReleaseOutcome::Ready);
     assert_eq!((times_ran(&rig.root), rig.fake.reruns()), (1, 0));
