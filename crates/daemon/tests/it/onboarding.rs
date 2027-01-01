@@ -10,7 +10,7 @@ use std::process::Command;
 use std::sync::Arc;
 use support::*;
 
-fn call(
+pub(crate) fn call(
     d: &Arc<mason_daemon::Daemon>,
     method: &str,
     who: &str,

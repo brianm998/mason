@@ -61,8 +61,8 @@
     if ($("picker").querySelector('option[value="' + key + '"]')) $("picker").value = key;
   }
 
-  // Live API, only when the copy made at deploy is missing. Rejects with {kind: ...} for
-  // MasonPick.statusFor.
+  // Live API. Rejects with {kind: ...} for MasonPick.statusFor, which is shown only when there is
+  // no deploy copy.
   function fetchApi() {
     return fetch(API, { headers: { Accept: "application/vnd.github+json" } }).then(function (r) {
       if (r.status === 404) return null;
@@ -75,11 +75,14 @@
     }, function () { throw { kind: "network" }; });
   }
 
+  // Set when the release load() gave is the copy made at deploy, which may be out of date.
+  var fromCopy = false;
+
   function load() {
     var fixture = params.get("release");
     if (!fixture) return fetch("release.json", { cache: "no-cache" })
       .then(function (r) { if (!r.ok) throw new Error("no copy"); return r.json(); })
-      .then(function (j) { if (!j || !j.tag_name) throw new Error("bad copy"); return j; })
+      .then(function (j) { if (!j || !j.tag_name) throw new Error("bad copy"); fromCopy = true; return j; })
       .catch(function () { return fetchApi(); });
     if (/\.js$/.test(fixture)) return new Promise(function (ok, bad) {
       var s = document.createElement("script"); s.src = fixture;
@@ -111,8 +114,17 @@
       render(platform, rel);
       $("picker").addEventListener("change", function () {
         var v = this.value;
-        render(v.indexOf("linux") === 0 ? { os: "linux", arch: v.slice(6) } : { os: v, arch: "unknown" }, rel);
+        platform = v.indexOf("linux") === 0 ? { os: "linux", arch: v.slice(6) } : { os: v, arch: "unknown" };
+        render(platform, rel);
       });
+      if (!fromCopy) return;
+      // Check the copy against GitHub. Any failure (rate limit too) leaves the copy on the page.
+      fetchApi().then(function (live) {
+        var newer = MasonPick.newerRelease(rel, live);
+        if (!newer) return;
+        rel = newer;
+        render(platform, rel);
+      }, function () {});
     });
   }
   start();
