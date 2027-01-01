@@ -116,6 +116,10 @@ for f in mason masond step-host mason-mcp fake-claude; do [ -e "$bin/$f" ] || fa
 "$bin/mason" --version
 "$bin/masond" --version
 world land "$bin"
+# git before 2.48 (Apple's, on the release runners) records no origin/HEAD, so `--prove-only` from
+# owner-work must take the base from the registration. Newer git records it on fetch: stop that here.
+git -C "$W/repo" config remote.origin.followRemoteHEAD never
+git -C "$W/repo" remote set-head origin --delete
 start_daemon "$bin"
 doctor_clean
 land "installed"
@@ -176,6 +180,9 @@ printf '{"tag_name":"v%s","assets":[{"name":"%s","browser_download_url":"%s/%s"}
   "$label" "$asset" "$url" "$asset" "$url" "$url" > "$up/rel/api/releases/latest"
 
 world update "$up/prefix/bin"
+# 0.1.4 and earlier read the base from the checked-out branch unless origin/HEAD names it: record it
+# for the previous release, as a newer git would. LAND above checks this build without it.
+git -C "$W/repo" remote set-head origin main
 printf 'channel = "release"\nrelease_api = "file://%s/rel/api"\ncheck_interval_s = 0\n' "$up" > "$W/c/update.toml"
 export MASON_MINISIGN_PUBKEY
 MASON_MINISIGN_PUBKEY=$(sed -n 2p "$up/key/pub")
