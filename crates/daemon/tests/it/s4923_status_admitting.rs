@@ -25,7 +25,7 @@ fn status_says_when_the_daemon_admits() {
         "http://127.0.0.1:{}/repo.git",
         silent.local_addr().unwrap().port()
     );
-    git(&s.repo, &["remote", "set-url", "origin", &url]);
+    mason_landing::git::run(&s.repo, &["remote", "set-url", "origin", &url]).unwrap();
     // Not `s.start()`, which returns only once admission is open.
     let d = Daemon::start(s.config()).expect("daemon starts");
     assert_eq!(admitting(&d), json!(false));
