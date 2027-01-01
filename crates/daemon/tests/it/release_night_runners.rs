@@ -100,7 +100,9 @@ fn a_release_waits_for_macos_runners_and_starts_when_they_free_up() {
     mason_daemon::releases::commands::start(&t.w.d, &req).expect("started");
     t.until(1, ReleaseOutcome::Ready);
     crate::release_night::ticket(&t, 2);
-    let at = t.opens();
+    // The real clock stamped that build, maybe after 23:00, when tonight's window opens: look
+    // on the next night, so that it is never one of tonight's builds.
+    let at = t.opens() + DAY;
     account(&t, 4, at);
     t.night_tick(at);
     assert_eq!(t.records().len(), 1);
