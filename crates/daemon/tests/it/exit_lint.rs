@@ -210,6 +210,8 @@ macro_rules! rows {
 
 rows!(
     pages_configure_pages_pinned,
+    pages_release_does_not_deploy_from_the_tag,
+    pages_release_redeploys_from_develop,
     ios_testflight_no_event_name,
     wait_share_default,
     thermal_default_die_limit,

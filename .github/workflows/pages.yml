@@ -17,7 +17,20 @@ concurrency:
   group: pages
   cancel-in-progress: false
 jobs:
+  # A release run's ref is the tag, and the github-pages environment accepts only develop, which
+  # is also the branch whose site/ the page must be deployed from. So a published release does not
+  # deploy: it starts this workflow again on develop (a workflow_dispatch, so it cannot loop).
+  redeploy:
+    if: github.event_name == 'release'
+    runs-on: ubuntu-latest
+    permissions:
+      actions: write
+    steps:
+      - env:
+          GH_TOKEN: ${{ github.token }}
+        run: gh workflow run pages.yml --ref develop -R "$GITHUB_REPOSITORY"
   deploy:
+    if: github.event_name != 'release'
     runs-on: ubuntu-latest
     environment:
       name: github-pages
