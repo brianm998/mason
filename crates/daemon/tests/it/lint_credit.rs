@@ -1,6 +1,6 @@
 // SPDX-License-Identifier: GPL-3.0-or-later
 
-//! Decision 2967 (T5): `windows-check` is landing's alone, and the landing lint tier leaves out
+//! Decision 4756: the test step runs `windows-check` as well as landing. Decision 2967 (T5): the landing lint tier leaves out
 //! what is already proved on its tree. Nothing is timed; runs are recorded through the function
 //! the daemon uses for a check's run, and the definition is the real one.
 
@@ -63,16 +63,15 @@ fn rust() -> Vec<String> {
 }
 
 #[test]
-fn the_test_step_does_not_run_windows_check() {
+fn the_test_step_and_landing_both_run_windows_check() {
     let d = parse(&root(".mason/mason.toml")).unwrap();
     let step = d.step("test").unwrap();
-    assert!(!step.suites.iter().any(|s| s == "windows-check"));
-    assert!(!d
+    assert!(step.suites.iter().any(|s| s == "windows-check"));
+    assert!(d
         .testing
         .bound(When::TestStep)
         .iter()
         .any(|s| s.name == "windows-check"));
-    assert!(d.testing.suite("windows-check").is_some());
     // Landing's clients tier still runs it, once per batch.
     let l = root(".mason/landing.toml");
     let clients = l

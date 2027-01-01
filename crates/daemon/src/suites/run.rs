@@ -1898,6 +1898,10 @@ pub(super) fn run_remote(
     };
     // A build or a rerun watches no suite: the one it was placed for still says what it needs.
     site = site.for_suite(placed.or(watch));
+    // A task's step does not wait long for this suite's runner (decision 4756).
+    if let (Some(_), Some(w)) = (task, placed.or(watch).and_then(|s| s.no_runner_wait)) {
+        site.pickup_timeout = site.pickup_timeout.min(w);
+    }
     // A run no runner picks up moves to a node that has room for it (#2523).
     site.node_move = crate::nodes::queued_move(d, project, task.map(|t| t.0), watch);
     // A suite whose build runs as its own step here goes in `RunSpec.build`, which the runner
@@ -3874,6 +3878,9 @@ pub(super) enum Leased {
     /// nothing, and its own run reports the skip at once.
     Skipped,
     Gone,
+    /// No runner unit within the suite's `no_runner_wait`: it holds nothing and is left to
+    /// landing (decision 4756).
+    NoRunner,
 }
 
 /// Wait for `needs` for one suite and hold them as the step's lease, unless the suite
@@ -3931,10 +3938,13 @@ pub(super) fn lease_suite(
         place,
         crate::daemon::now_ms(),
     );
-    if !needs.exclusive && needs.amounts.is_empty() {
+    // A suite with a bounded wait asks for its runner unit here even with nothing else to hold:
+    // asked for as the run starts, the wait would have no bound.
+    let until = runner_deadline(d, c.task.0, &c.project.id, suite);
+    if until.is_none() && !needs.exclusive && needs.amounts.is_empty() {
         return Leased::Got;
     }
-    let wanted = || check() == Stop::No;
+    let wanted = || check() == Stop::No && !past(until);
     match crate::jobs::acquire_needs_labeled(
         c,
         needs,
@@ -3949,7 +3959,32 @@ pub(super) fn lease_suite(
             Leased::Got
         }
         Err(_) if check() == Stop::Skipped => Leased::Skipped,
+        Err(_) if check() == Stop::No && past(until) => Leased::NoRunner,
         Err(_) => Leased::Gone,
+    }
+}
+
+/// When a suite with `no_runner_wait` placed on GitHub stops waiting for a runner unit. `None`:
+/// it waits as any suite does.
+fn runner_deadline(d: &Daemon, task: u64, project: &str, suite: &Suite) -> Option<Instant> {
+    let wait = suite.no_runner_wait?;
+    matches!(
+        crate::place::place_of(d, project, Some(task), suite, "suite"),
+        crate::place::Place::GitHub { .. }
+    )
+    .then(|| Instant::now() + wait)
+}
+
+fn past(until: Option<Instant>) -> bool {
+    until.is_some_and(|t| Instant::now() >= t)
+}
+
+/// A suite left to landing: nothing was run or proven, nothing is owed and nothing is red.
+pub(super) fn left_to_landing(name: &str, why: &str) -> SuiteRun {
+    SuiteRun::Done {
+        outcome: SuiteOutcome::LeftToLanding,
+        results: None,
+        notes: vec![format!("{name}: left to landing: {why}")],
     }
 }
 
@@ -4219,7 +4254,8 @@ pub(super) fn run_side_by_side(
                             None
                         }
                         Stop::No => {
-                            let wanted = || check() == Stop::No;
+                            let until = runner_deadline(&c.d, c.task.0, &c.project.id, suite);
+                            let wanted = || check() == Stop::No && !past(until);
                             let expected = estimate(&who, &suite.name, "run");
                             let wait_from = now_ms();
                             let got = crate::jobs::acquire_needs_expecting(
@@ -4234,6 +4270,11 @@ pub(super) fn run_side_by_side(
                             match got {
                                 Ok(l) => Some(l),
                                 Err(_) if check() == Stop::Skipped => None,
+                                Err(_) if check() == Stop::No && past(until) => {
+                                    let ran =
+                                        left_to_landing(&suite.name, "no GitHub runner in time");
+                                    return (suite.name.clone(), ran);
+                                }
                                 Err(_) => return (suite.name.clone(), SuiteRun::Gone),
                             }
                         }
@@ -4648,6 +4689,13 @@ pub(super) fn run_once(c: &Ctx, again: &std::cell::Cell<bool>, pass: u32) {
             // An identical tree is left to the exact-tree reuse below (#677).
             (!s.paths.is_empty() || s.base_only > 0)
                 && !reds.contains_key(&sel.suite.name)
+                // A suite that may be left to landing is carried only where a run proved it.
+                && (sel.suite.no_runner_wait.is_none()
+                    || proven(d, &tree, &sel.suite.name)
+                    || reusable_task_green(
+                        &d.store, &c.wt, &c.def, &sel.suite, c.task.0, &tree.tree,
+                    )
+                    .is_some())
                 && since_impact
                     .as_ref()
                     .is_some_and(|impact| impact_leaves_alone(&c.def, &sel.suite, impact))
@@ -4655,7 +4703,8 @@ pub(super) fn run_once(c: &Ctx, again: &std::cell::Cell<bool>, pass: u32) {
     };
     // A suite with a machine problem holds the step before anything of it runs (decision 4648).
     for sel in sels.iter().filter(|s| s.selected && !s.candidate) {
-        if carried(sel) {
+        // A suite that never makes the step wait is not held either (decision 4756).
+        if carried(sel) || sel.suite.no_runner_wait.is_some() {
             continue;
         }
         let Ok(suite) = with_project_test(&sel.suite, project_test.as_deref()) else {
@@ -4906,6 +4955,8 @@ pub(super) fn run_once(c: &Ctx, again: &std::cell::Cell<bool>, pass: u32) {
             suite.narrowed = true;
         }
         let mut reused_whole: Option<usize> = None;
+        // No runner unit in time (decision 4756): the suite does not run in this step.
+        let mut no_runner = false;
         // The tests an earlier daemon-run run of this tree passed, for this suite and host kind
         // (decision 2864): a whole suite of them is not run, a sharded run leaves them out.
         let mut credit_env: Option<String> = None;
@@ -4986,7 +5037,7 @@ pub(super) fn run_once(c: &Ctx, again: &std::cell::Cell<bool>, pass: u32) {
                 match leased {
                     Leased::Gone => return,
                     // Nothing is built; the suite's run below reports the skip.
-                    Leased::Skipped => {}
+                    Leased::Skipped | Leased::NoRunner => {}
                     Leased::Got => {
                         let ran = run_build(&who, &suite, b, built.len(), &c.wt);
                         note_phase(&who, &name, "build", build_from, now_ms(), None);
@@ -5149,8 +5200,12 @@ pub(super) fn run_once(c: &Ctx, again: &std::cell::Cell<bool>, pass: u32) {
                     batch_project(&who),
                 );
                 note_phase(&who, &name, "wait", wait_from, now_ms(), None);
-                if let Leased::Gone = leased {
-                    return;
+                match leased {
+                    Leased::Gone => return,
+                    Leased::NoRunner => {
+                        no_runner = true;
+                    }
+                    Leased::Got | Leased::Skipped => {}
                 }
             }
         }
@@ -5266,6 +5321,7 @@ pub(super) fn run_once(c: &Ctx, again: &std::cell::Cell<bool>, pass: u32) {
         let mut whole_again = false;
         let ran = match ran_beside {
             Some(r) => r,
+            None if no_runner => left_to_landing(&name, "no GitHub runner in time"),
             None if reused_whole.is_some() => SuiteRun::Done {
                 outcome: SuiteOutcome::Reused,
                 results: None,

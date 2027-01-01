@@ -8509,7 +8509,7 @@ fn run_or_fallback_inner(
 }
 
 /// Is `runs_on` a Windows or Linux runner that a machine of OS `host` cannot stand in for?
-fn foreign_os(runs_on: &str, host: crate::nodes::Os) -> bool {
+pub(crate) fn foreign_os(runs_on: &str, host: crate::nodes::Os) -> bool {
     crate::nodes::os_of(runs_on).is_some_and(|o| o != crate::nodes::Os::Macos && o != host)
 }
 

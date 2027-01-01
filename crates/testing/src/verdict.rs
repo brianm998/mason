@@ -233,6 +233,8 @@ pub enum SuiteOutcome {
     Warned,
     /// Force-skipped. A debt was recorded.
     Skipped,
+    /// No runner took it in time, or GitHub failed: no verdict, the landing tier decides it.
+    LeftToLanding,
     /// Ran but proved nothing.
     Vacuous,
     /// The machine's fault; no verdict was reached.
@@ -287,7 +289,8 @@ impl SuiteOutcome {
             SuiteOutcome::Flaky
             | SuiteOutcome::Excused
             | SuiteOutcome::Warned
-            | SuiteOutcome::Skipped => Some(Closing::Unverified),
+            | SuiteOutcome::Skipped
+            | SuiteOutcome::LeftToLanding => Some(Closing::Unverified),
             SuiteOutcome::Vacuous | SuiteOutcome::Environmental | SuiteOutcome::Failed => {
                 Some(Closing::Unproven)
             }
@@ -303,6 +306,7 @@ impl SuiteOutcome {
             SuiteOutcome::Excused => "failures excused (baseline or quarantine)",
             SuiteOutcome::Warned => "warning: long tests failed",
             SuiteOutcome::Skipped => "skipped by force, a debt was recorded",
+            SuiteOutcome::LeftToLanding => "left to landing, no verdict",
             SuiteOutcome::Vacuous => "ran but proved nothing",
             SuiteOutcome::Environmental => "could not run: the environment's fault",
             SuiteOutcome::Failed => "red",
@@ -726,6 +730,11 @@ mod tests {
             Closing::Unverified
         );
         assert_eq!(o(&[("unit", Flaky)]), Closing::Unverified);
+        // Left to landing is no proof and no red.
+        assert_eq!(
+            o(&[("unit", Proven), ("win", LeftToLanding)]),
+            Closing::Unverified
+        );
         assert_eq!(o(&[("unit", Proven), ("e2e", Vacuous)]), Closing::Unproven);
         assert_eq!(
             o(&[("unit", Skipped), ("e2e", Environmental)]),

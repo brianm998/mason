@@ -534,7 +534,6 @@ fn masons_own_impact_map_selects_suites_by_path() {
         let p: Vec<String> = paths.iter().map(|s| s.to_string()).collect();
         d.testing.impact.select(&p, &all)
     };
-    let two = |a: &str, b: &str| Selection::Some(vec![a.to_string(), b.to_string()]);
     // A client change also runs `guards` (the repository's own checks).
     assert_eq!(
         pick(&["clients/swift/Sources/A.swift"]),
@@ -559,18 +558,33 @@ fn masons_own_impact_map_selects_suites_by_path() {
             "rust-toolchain.toml"
         ]),
         Selection::Some(
-            ["cargo-workspace", "fmt", "clippy", "guards", "repo-scan"]
+            [
+                "cargo-workspace",
+                "fmt",
+                "clippy",
+                "guards",
+                "repo-scan",
+                "windows-check"
+            ]
+            .map(String::from)
+            .to_vec()
+        )
+    );
+    assert_eq!(
+        pick(&["Cargo.lock"]),
+        Selection::Some(
+            ["cargo-workspace", "repo-scan", "windows-check"]
                 .map(String::from)
                 .to_vec()
         )
     );
-    assert_eq!(pick(&["Cargo.lock"]), two("cargo-workspace", "repo-scan"));
-    // `windows-check` (#2648) is not a test-step suite (decision 2967): no path selects it there.
+    // `windows-check` (#2648) is a test-step suite (decision 4756): a Rust or manifest change
+    // selects it, a docs or client change does not.
     let windows = |paths: &[&str]| match pick(paths) {
         Selection::Some(v) => v.contains(&"windows-check".to_string()),
         Selection::All => true,
     };
-    assert!(!windows(&["crates/store/src/lib.rs"]));
+    assert!(windows(&["crates/store/src/lib.rs"]));
     assert!(!windows(&["docs/x.md"]));
     assert!(!windows(&["clients/swift/Sources/A.swift"]));
     // Shared client inputs run the build suites (and android-unit); `exit-scripts` (s249) runs only for a
@@ -635,25 +649,22 @@ fn masons_own_impact_map_selects_suites_by_path() {
     assert!(picked(&["crates/daemon/src/a.rs"]));
     assert!(!picked(&["clients/swift/Sources/A.swift"]));
     assert!(!picked(&["docs/x.md"]));
-    // `[step.test] suites` lists all thirteen unit-level suites: `guards`, `exit-guards` and
+    // `[step.test] suites` lists all thirteen unit-level suites and `windows-check`: `guards`, `exit-guards` and
     // `exit-census` joined the step's list so a task's test step runs what its impact map
     // selects (2026-12-15), as run_check already did (s998, decision 0991). This follows the
     // definition as written; a change to the bindings updates the number on purpose.
     // `repo-scan` is the thirteenth (decision 4051).
-    // `windows-check` left the test step (2026-12-17, decision 2967): only landing runs it.
-    assert_eq!(all.len(), 13);
-    assert_eq!(d.testing.bound(When::Development).len(), 13);
-    assert_eq!(d.testing.bound(When::TestStep).len(), 13);
-    assert!(!d
-        .testing
-        .bound(When::TestStep)
-        .iter()
-        .any(|s| s.name == "windows-check"));
-    assert!(!d
-        .testing
-        .bound(When::Development)
-        .iter()
-        .any(|s| s.name == "windows-check"));
+    // `windows-check` is back, on a level of its own (decision 4756).
+    assert_eq!(all.len(), 14);
+    assert_eq!(d.testing.bound(When::Development).len(), 14);
+    assert_eq!(d.testing.bound(When::TestStep).len(), 14);
+    let win = d.testing.suite("windows-check").expect("windows-check");
+    assert_eq!(
+        win.no_runner_wait,
+        Some(std::time::Duration::from_secs(300))
+    );
+    // It holds no slot of this machine.
+    assert!(win.uses.is_empty() && win.build.is_none());
 }
 
 #[test]
@@ -938,6 +949,20 @@ fn remote_and_runs_on_parse_and_their_mistakes_are_named() {
         let p = problems(&with(base, &format!("{base}\n{extra}")));
         assert!(p.iter().any(|x| x.contains(want)), "{extra}: {p:?}");
     }
+}
+
+#[test]
+fn no_runner_wait_parses_and_is_a_duration() {
+    // Decision 4756.
+    let base = r#"rerun = "cargo nextest run {tests}""#;
+    let with_key = |v: &str| with(base, &format!("{base}\nno_runner_wait = {v}"));
+    let d = parse(&with_key("\"5m\"")).unwrap();
+    let s = d.testing.suite("unit").unwrap();
+    assert_eq!(s.no_runner_wait, Some(std::time::Duration::from_secs(300)));
+    let plain = parse(&with(base, base)).unwrap();
+    assert_eq!(plain.testing.suite("unit").unwrap().no_runner_wait, None);
+    let p = problems(&with_key("\"soon\""));
+    assert!(p.iter().any(|x| x.contains("no_runner_wait")), "{p:?}");
 }
 
 #[test]

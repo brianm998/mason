@@ -211,6 +211,10 @@ pub struct Suite {
     /// `runs_on = "macos-15"`: the runner kind when the suite runs on GitHub Actions; without
     /// it the project's `[remote_runs] runs_on`.
     pub runs_on: Option<String>,
+    /// `no_runner_wait = "5m"`: how long a task's test step waits for a GitHub runner for this
+    /// suite. With none by then, or when GitHub fails, the step goes on without a verdict and
+    /// the landing tier decides (decision 4756). Landing's own run is not bounded by it.
+    pub no_runner_wait: Option<Duration>,
     /// `shards = 8`: when the suite runs on GitHub Actions, split its whole `command` run across
     /// this many runners, balanced by recorded per-test times (#701). A local run ignores it.
     /// 0 and 1 mean one runner.
@@ -376,6 +380,7 @@ impl Suite {
             github: true,
             github_only: false,
             runs_on: None,
+            no_runner_wait: None,
             shards: 0,
             shard_command: None,
             dev_shard_command: None,

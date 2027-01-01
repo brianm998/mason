@@ -123,6 +123,8 @@ narrow = true
 # only for a batch whose union touches their paths; a red goes down the same ladder.
 [[tier]]
 name   = "clients"
+# A task's test step runs `windows-check` too (decision 4756): a green of exactly the batch tree is
+# reused here, and a suite the step left to landing is decided here.
 # The Windows build (#2648) rides here: one `cargo check` on a Windows runner per batch, picked by
 # the impact map only when the union touches crates/ or a Cargo manifest. (The tier names landing
 # runs are fixed, see unrun_tier_problems.) A red goes down the same ladder.

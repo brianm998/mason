@@ -19,3 +19,5 @@ Limits: the folded batch tree equals a test step's tree only for a lone landing 
 test step narrows clippy to the changed packages, which records no complete listing, so clippy is
 credited only after a whole clippy run. Protected paths (`.mason/**`, landing.rs, suites/**) need the
 owner's approval.
+
+Superseded in part by 4756: `windows-check` is back in the test step. The lint credit stands.

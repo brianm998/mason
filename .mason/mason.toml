@@ -57,7 +57,7 @@ count = 2
 type = "test"
 category = "testing"
 uses = { compile = 1, test-suite = 1 }
-suites = ["cargo-workspace", "swift-clients", "compose-clients", "android-unit", "ios-unit", "exit-scripts", "fmt", "clippy", "client-conformance", "guards", "exit-guards", "exit-census", "repo-scan"]
+suites = ["cargo-workspace", "swift-clients", "compose-clients", "android-unit", "ios-unit", "exit-scripts", "fmt", "clippy", "client-conformance", "guards", "exit-guards", "exit-census", "repo-scan", "windows-check"]
 max_rounds = 3
 on_red = "develop"
 next = "land"
@@ -539,10 +539,12 @@ level = "landing"
 # errors (it does the same compile as `cargo check`; #3982: a Windows-only lint passed landing and
 # turned develop's CI red), no tests, on a
 # native Windows runner: it sees MSVC-specific errors that a `x86_64-pc-windows-gnu` cross check on
-# ubuntu would not (decision 2429). Run only by the landing `clients` tier (.mason/landing.toml) once
-# per batch, when the impact map picks it, and by the post-land CI's `windows` job (decision 2967): a
-# task's test step no longer runs it (up to 40 min on every Rust change). The `Run cargo clippy` step of
-# CI's `windows` job took 3 min 49 s (run 52008256426, 2026-12-26), well inside the 40 min.
+# ubuntu would not (decision 2429). Run by a task's test step (decision 4756, which ends the
+# landing-only rule of decision 2967), by the landing `clients` tier (.mason/landing.toml) once per
+# batch when the impact map picks it, and by the post-land CI's `windows` job. Beside the longer
+# suites, on GitHub alone: it names no `uses`, so it holds no slot of this machine. A green of the
+# exact tree that lands is not run again there. The `Run cargo clippy` step of CI's `windows` job
+# took 3 min 49 s (run 52008256426, 2026-12-26), well inside the 40 min.
 [suite.windows-check]
 command = "cargo clippy --workspace --all-targets -- -D warnings"
 timeout = "40m"
@@ -552,10 +554,12 @@ parser = "regex"
 pass_regex = '^\s*(Finished) '
 fail_regex = '^error'
 min_tests = 1
-# Its own level, bound to nothing (2026-12-17, decision 2967): only the landing tier runs it, as with
-# `lint` (level "landing"). A Windows-only compile error is caught by that tier and the post-land CI.
+# Its own level: a task's test step and `run_check` run it (decision 4756).
 level = "portability"
 runs_on = "windows-2022"
+# A task's step waits this long for a runner. With none, or when GitHub fails, it goes on without a
+# verdict and landing decides: never a red, never a wait (decision 4756).
+no_runner_wait = "5m"
 # The CI job that runs the same clippy step (after its own `cargo build`): a base-red freeze on this
 # suite lifts when it is green on a later commit (task 3005). The job's tests and its `masond --demo`
 # smoke are CI-only: this suite does not run them.
@@ -587,6 +591,9 @@ min_tests = 1
 level = "landing"
 
 [binding.unit]
+when = ["development", "test_step"]
+
+[binding.portability]
 when = ["development", "test_step"]
 
 # Which suites a change needs. A path no line names runs everything. Every line names `repo-scan`
